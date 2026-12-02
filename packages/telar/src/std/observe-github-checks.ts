@@ -264,8 +264,8 @@ function resolveAfterMs(
   return parsed;
 }
 
-const CHECK_RUNS_PER_PAGE = 100;
-const MAX_CHECK_RUN_PAGES = 10;
+const GITHUB_PAGE_SIZE = 100;
+const MAX_GITHUB_PAGES = 10;
 
 interface CheckRunCandidate {
   readonly state: CheckState;
@@ -332,19 +332,25 @@ function selectLatestCandidate(
   return best;
 }
 
-function fetchAllCheckRuns(powers: WorldPowers, base: string): readonly unknown[] {
+function fetchAllPagedItems(
+  powers: WorldPowers,
+  base: string,
+  endpoint: "check-runs" | "status",
+  listKey: "check_runs" | "statuses",
+  itemLabel: string,
+): readonly unknown[] {
   const all: unknown[] = [];
   let expectedTotal: number | undefined;
-  for (let page = 1; page <= MAX_CHECK_RUN_PAGES; page++) {
+  for (let page = 1; page <= MAX_GITHUB_PAGES; page++) {
     const doc = getGithubJsonObject(
       powers,
-      `${base}/check-runs?per_page=${String(CHECK_RUNS_PER_PAGE)}&page=${String(page)}`,
+      `${base}/${endpoint}?per_page=${String(GITHUB_PAGE_SIZE)}&page=${String(page)}`,
     );
-    const list: unknown = doc["check_runs"];
+    const list: unknown = doc[listKey];
     if (!Array.isArray(list)) {
       throw new ObserverError(
         "GITHUB_API_ERROR",
-        `GitHub check-runs page ${String(page)} returned non-array "check_runs"`,
+        `GitHub ${endpoint} page ${String(page)} returned non-array "${listKey}"`,
       );
     }
     const pageTotal =
@@ -357,7 +363,7 @@ function fetchAllCheckRuns(powers: WorldPowers, base: string): readonly unknown[
       if (totalCount !== undefined && all.length < totalCount) {
         throw new ObserverError(
           "GITHUB_API_ERROR",
-          `GitHub check-runs page ${String(page)} returned empty "check_runs" with ${String(all.length)}/${String(totalCount)} runs fetched`,
+          `GitHub ${endpoint} page ${String(page)} returned empty "${listKey}" with ${String(all.length)}/${String(totalCount)} ${itemLabel} fetched`,
         );
       }
       return all;
@@ -365,14 +371,22 @@ function fetchAllCheckRuns(powers: WorldPowers, base: string): readonly unknown[
     for (const item of list as readonly unknown[]) all.push(item);
     if (totalCount !== undefined) {
       if (all.length >= totalCount) return all;
-    } else if (list.length < CHECK_RUNS_PER_PAGE) {
+    } else if (list.length < GITHUB_PAGE_SIZE) {
       return all;
     }
   }
   throw new ObserverError(
     "GITHUB_API_ERROR",
-    `GitHub check-runs pagination exceeded ${String(MAX_CHECK_RUN_PAGES)} pages (${String(all.length)} runs fetched)`,
+    `GitHub ${endpoint} pagination exceeded ${String(MAX_GITHUB_PAGES)} pages (${String(all.length)} ${itemLabel} fetched)`,
   );
+}
+
+function fetchAllCheckRuns(powers: WorldPowers, base: string): readonly unknown[] {
+  return fetchAllPagedItems(powers, base, "check-runs", "check_runs", "runs");
+}
+
+function fetchAllStatuses(powers: WorldPowers, base: string): readonly unknown[] {
+  return fetchAllPagedItems(powers, base, "status", "statuses", "statuses");
 }
 
 function collectCheckRuns(
@@ -432,13 +446,11 @@ function collectCheckRuns(
 }
 
 function collectStatuses(
-  doc: Readonly<Record<string, unknown>>,
+  list: readonly unknown[],
   states: Map<string, CheckState>,
   runs: RunDetail[],
   afterMs: number | undefined,
 ): void {
-  const list = doc["statuses"];
-  if (!Array.isArray(list)) return;
   for (const item of list) {
     if (!isRec(item)) continue;
     const ctx = item["context"];
@@ -573,7 +585,7 @@ export const githubChecksObserver: Observer<typeof GITHUB_CHECKS_OBSERVER_ID, Gi
       const states = new Map<string, CheckState>();
       const runs: RunDetail[] = [];
       collectCheckRuns(fetchAllCheckRuns(powers, base), states, runs, afterMs);
-      collectStatuses(getGithubJsonObject(powers, `${base}/status`), states, runs, afterMs);
+      collectStatuses(fetchAllStatuses(powers, base), states, runs, afterMs);
       return evaluateChecks(entry, states, runs);
     },
   });

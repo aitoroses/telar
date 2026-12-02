@@ -128,6 +128,21 @@ function observeCheckRuns(checkRuns: readonly Record<string, unknown>[]) {
   );
 }
 
+function makeStatusesPage(page: number, count: number, totalCount?: number): Stub {
+  return {
+    path: `/repos/acme/api/commits/abc1234/status?per_page=100&page=${String(page)}`,
+    status: 200,
+    body: {
+      ...(totalCount !== undefined ? { total_count: totalCount } : {}),
+      statuses: Array.from({ length: count }, (_, idx) => ({
+        id: page * 1000 + idx,
+        context: `ci/s-${String(page)}-${String(idx)}`,
+        state: "success",
+      })),
+    },
+  };
+}
+
 function makeCheckRunsPage(page: number, totalCount?: number): Stub {
   return {
     path: `/repos/acme/api/commits/abc1234/check-runs?per_page=100&page=${String(page)}`,
@@ -653,7 +668,7 @@ describe("std HTTP observers (github-checks and http-status)", () => {
     expect(seen.map((r) => `${new URL(r.url).pathname}${new URL(r.url).search}`)).toEqual([
       "/repos/acme/api/commits/abc1234/check-runs?per_page=100&page=1",
       "/repos/acme/api/commits/abc1234/check-runs?per_page=100&page=2",
-      "/repos/acme/api/commits/abc1234/status",
+      "/repos/acme/api/commits/abc1234/status?per_page=100&page=1",
     ]);
     expect(observed).toEqual({
       ok: true,
@@ -1320,5 +1335,118 @@ describe("std HTTP observers (github-checks and http-status)", () => {
         ],
       },
     });
+  });
+
+  it("paginates /status across pages and observes page-2 failures under allReported and requiredPrefixes", () => {
+    const emptyCheckRuns: Stub = {
+      path: "/repos/acme/api/commits/abc1234/check-runs",
+      status: 200,
+      body: { check_runs: [] },
+    };
+    const page1Statuses = Array.from({ length: 30 }, (_, idx) => ({
+      id: idx + 1,
+      context: `ci/job-${String(idx + 1)}`,
+      state: "success",
+    }));
+    const statusStubs: readonly Stub[] = [
+      emptyCheckRuns,
+      {
+        path: "/repos/acme/api/commits/abc1234/status?per_page=100&page=1",
+        status: 200,
+        body: { total_count: 31, statuses: page1Statuses },
+      },
+      {
+        path: "/repos/acme/api/commits/abc1234/status?per_page=100&page=2",
+        status: 200,
+        body: {
+          total_count: 31,
+          statuses: [{ id: 31, context: "ci/page2-fail", state: "failure" }],
+        },
+      },
+    ];
+
+    for (const params of [
+      { owner: "acme", name: "api", allReported: true },
+      { owner: "acme", name: "api", requiredPrefixes: ["ci/"] },
+    ] satisfies readonly GithubChecksParams[]) {
+      const seen: WorldNetworkRequest[] = [];
+      const observed = githubChecksObserver.dispatch(
+        { check: "ci.green", args: { head: "abc1234" }, params },
+        netWorld(statusStubs, seen),
+      );
+      expect(seen.map((r) => `${new URL(r.url).pathname}${new URL(r.url).search}`)).toEqual([
+        "/repos/acme/api/commits/abc1234/check-runs?per_page=100&page=1",
+        "/repos/acme/api/commits/abc1234/status?per_page=100&page=1",
+        "/repos/acme/api/commits/abc1234/status?per_page=100&page=2",
+      ]);
+      expect(observed.ok).toBe(false);
+      expect(observed.evidence?.refs?.some((ref) => ref.id === "31")).toBe(true);
+    }
+  });
+
+  it("refuses to certify green on truncated, capped, or malformed /status pages", () => {
+    const emptyCheckRuns: Stub = {
+      path: "/repos/acme/api/commits/abc1234/check-runs",
+      status: 200,
+      body: { check_runs: [] },
+    };
+    const expectStatusApiError = (params: GithubChecksParams, stubs: readonly Stub[]) => {
+      expectObserverErrorCode(
+        () =>
+          githubChecksObserver.dispatch(
+            { check: "ci.green", args: { head: "abc1234" }, params },
+            netWorld([emptyCheckRuns, ...stubs]),
+          ),
+        "GITHUB_API_ERROR",
+      );
+    };
+
+    const selectors: readonly GithubChecksParams[] = [
+      { owner: "acme", name: "api", allReported: true },
+      { owner: "acme", name: "api", requiredPrefixes: ["ci/"] },
+    ];
+
+    for (const params of selectors) {
+      // Contradictory empty page 2 while total_count reports 31 statuses
+      expectStatusApiError(params, [
+        makeStatusesPage(1, 30, 31),
+        {
+          path: "/repos/acme/api/commits/abc1234/status?per_page=100&page=2",
+          status: 200,
+          body: { total_count: 31, statuses: [] },
+        },
+      ]);
+
+      // Exceeds 10-page cap with total_count remaining
+      expectStatusApiError(
+        params,
+        Array.from({ length: 10 }, (_, idx) => makeStatusesPage(idx + 1, 100, 1050)),
+      );
+
+      // Exceeds 10-page cap with full pages and no total_count
+      expectStatusApiError(
+        params,
+        Array.from({ length: 10 }, (_, idx) => makeStatusesPage(idx + 1, 100)),
+      );
+
+      // Non-array statuses on page 1
+      expectStatusApiError(params, [
+        {
+          path: "/repos/acme/api/commits/abc1234/status?per_page=100&page=1",
+          status: 200,
+          body: { total_count: 1, statuses: null },
+        },
+      ]);
+
+      // Non-array statuses on page 2 (must not certify green from page 1)
+      expectStatusApiError(params, [
+        makeStatusesPage(1, 30, 31),
+        {
+          path: "/repos/acme/api/commits/abc1234/status?per_page=100&page=2",
+          status: 200,
+          body: { total_count: 31, statuses: "malformed" },
+        },
+      ]);
+    }
   });
 });
