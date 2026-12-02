@@ -497,4 +497,86 @@ mod tests {
         assert_eq!(state(&c_both_false), "open");
         assert_eq!(state(&c_gated), "done");
     }
+
+    #[derive(Debug)]
+    struct PluginGate(Option<bool>);
+
+    impl CheckEvaluator for PluginGate {
+        fn evaluate(
+            &mut self,
+            id: &EvaluatorId,
+            _: &DataMap,
+        ) -> Result<Evaluation, EvaluatorError> {
+            let Some(ok) = self.0 else {
+                return Err(EvaluatorError {
+                    evaluator: id.clone(),
+                    reason: String::from("replay must not invoke plugin"),
+                });
+            };
+            Ok(if ok {
+                Evaluation::pass(None)
+            } else {
+                Evaluation::fail(None)
+            })
+        }
+    }
+
+    fn plugin_expect_false_spec() -> InstallationSpec {
+        let req_str = json!({"schema": {"kind": "string", "nonEmpty": true}});
+        let raw = json!({
+            "format": "telar.spec/1", "name": "plugin-expect-false",
+            "schemas": {
+                "empty": {"kind": "struct", "fields": {}},
+                "gate-in": {"kind": "struct", "fields": {"tag": req_str}}
+            },
+            "classes": {}, "roles": {"lead": {"view": "all"}},
+            "checks": {"acme.gate": {"input": "gate-in", "evaluator": "acme.gate"}},
+            "actions": {}, "messages": {}, "root": "work",
+            "protocols": {
+                "work": {
+                    "states": ["open", "failed", "done"], "start": "open", "final": ["done"],
+                    "data": "gate-in", "children": [],
+                    "steps": [
+                        {"name": "auto-fail", "from": "open", "to": "failed",
+                         "needs": [{"kind": "check", "check": "acme.gate",
+                             "args": {"tag": {"$field": "tag"}}, "expect": false}],
+                         "then": []},
+                        {"name": "manual-done", "from": "open", "to": "done",
+                         "needs": [answer(&["lead"], "empty", &[])], "then": []},
+                        {"name": "recover", "from": "failed", "to": "done",
+                         "needs": [answer(&["lead"], "empty", &[])], "then": []}
+                    ]
+                }
+            },
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": {}}
+        });
+        InstallationSpec::from_json(&raw.to_string()).unwrap()
+    }
+
+    #[test]
+    fn replay_keeps_missing_plugin_check_distinct_from_false() {
+        let work = ProtocolName::new("work").unwrap();
+        let run_and_replay = |gate_ok: bool, tag: &str, expected_state: &str| {
+            let mut eng = Engine::new(
+                plugin_expect_false_spec(),
+                MemoryTrailStore::default(),
+                ManualClock::new(TimestampMs::new(100)),
+                ValidatorRegistry::new(),
+                (Box::new(PluginGate(Some(gate_ok))), None),
+            )
+            .unwrap();
+            let cid = eng.open_case(&work, text(&[("tag", tag)])).unwrap().case_id;
+            assert_eq!(eng.snapshot(&cid).unwrap().state().as_str(), expected_state);
+            let mut replay_eval = PluginGate(None);
+            let replayed =
+                replay_from_store_with(eng.store(), &ValidatorRegistry::new(), &mut replay_eval)
+                    .unwrap();
+            assert_eq!(
+                replayed.cases().get(&cid).unwrap().state().as_str(),
+                expected_state
+            );
+        };
+        run_and_replay(true, "ok", "open");
+        run_and_replay(false, "bad", "failed");
+    }
 }

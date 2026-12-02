@@ -105,6 +105,22 @@ function observeCheckRuns(checkRuns: readonly Record<string, unknown>[]) {
   );
 }
 
+function makeCheckRunsPage(page: number, totalCount?: number): Stub {
+  return {
+    path: `/repos/acme/api/commits/abc1234/check-runs?per_page=100&page=${String(page)}`,
+    status: 200,
+    body: {
+      ...(totalCount !== undefined ? { total_count: totalCount } : {}),
+      check_runs: Array.from({ length: 100 }, (_, idx) => ({
+        id: page * 1000 + idx,
+        name: page === 1 && idx === 0 ? "build" : `job-${String(page)}-${String(idx)}`,
+        status: "completed",
+        conclusion: "success",
+      })),
+    },
+  };
+}
+
 const fixtures = loadFixtures();
 
 describe("std HTTP observers (github-checks and http-status)", () => {
@@ -537,5 +553,36 @@ describe("std HTTP observers (github-checks and http-status)", () => {
         ],
       },
     });
+  });
+
+  it("refuses to certify green when /check-runs hits the 10-page cap with unread runs remaining", () => {
+    const statusStub: Stub = {
+      path: "/repos/acme/api/commits/abc1234/status",
+      status: 200,
+      body: { statuses: [] },
+    };
+    const pagesWithTotal = Array.from({ length: 10 }, (_, idx) => makeCheckRunsPage(idx + 1, 1050));
+    expect(() =>
+      githubChecksObserver.observe(
+        {
+          check: "ci.green",
+          args: { head: "abc1234" },
+          params: { owner: "acme", name: "api", required: ["build"] },
+        },
+        netWorld([...pagesWithTotal, statusStub]),
+      ),
+    ).toThrowError(ObserverError);
+
+    const pagesWithoutTotal = Array.from({ length: 10 }, (_, idx) => makeCheckRunsPage(idx + 1));
+    expect(() =>
+      githubChecksObserver.observe(
+        {
+          check: "ci.green",
+          args: { head: "abc1234" },
+          params: { owner: "acme", name: "api", required: ["build"] },
+        },
+        netWorld([...pagesWithoutTotal, statusStub]),
+      ),
+    ).toThrowError(ObserverError);
   });
 });

@@ -3,14 +3,14 @@ use super::admission::{Admission, Candidate, admit_seated};
 use super::adoption::{AdoptionPlan, plan};
 use super::answer::AdmittedAnswer;
 use super::brief::{SeatBrief, compute_seat_brief};
-use super::computed::{BatchEvaluator, Memo, Selector};
+use super::computed::{BatchEvaluator, LiveEvaluator, Memo, Selector};
 use super::engine_commands;
 use super::engine_commit::run_send_message;
 use super::engine_errors::{
     BoundSeat, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability, SendMessageRequest,
 };
 use super::engine_ops::{run_admit_answer, run_submit_answer};
-use super::engine_stager::{HookGate, StagedBatch, Stager, pair_send_gate};
+use super::engine_stager::{HookGate, StagedBatch, Stager, StagerEval, pair_send_gate};
 use super::inbox::{SeatMessage, compute_seat_cases, compute_seat_messages};
 use super::queries::{
     AnswerNeed, DebtSubject, MessageMove, OpenDebt, OpenReceipt, compute_answer_needs,
@@ -249,7 +249,8 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         f: impl FnOnce(&mut Selector<'_>) -> R,
     ) -> R {
         let mut inner = self.evaluators.borrow_mut();
-        let mut batch = BatchEvaluator::new(&mut **inner, memo);
+        let mut live = LiveEvaluator(&mut **inner);
+        let mut batch = BatchEvaluator::new(&mut live, memo);
         f(&mut Selector {
             validators: &self.validators,
             evaluators: &mut batch,
@@ -670,7 +671,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             cases: &self.cases,
             artifacts: self.reducer.artifacts(),
             validators: &self.validators,
-            evaluators: &mut **self.evaluators.get_mut(),
+            evaluators: StagerEval::Live(&mut **self.evaluators.get_mut()),
             gate: self.send_gate.as_mut(),
         }
     }

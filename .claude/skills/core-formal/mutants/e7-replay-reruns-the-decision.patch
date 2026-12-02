@@ -5,7 +5,7 @@ diff --git a/crates/telar-core/src/case/lib/steps.rs b/crates/telar-core/src/cas
 index b21aec8..2cda445 100644
 --- a/crates/telar-core/src/case/lib/steps.rs
 +++ b/crates/telar-core/src/case/lib/steps.rs
-@@ -474,10 +474,6 @@ fn verify_step_decision(
+@@ -520,10 +520,6 @@ fn verify_step_decision(
      } else if used.0 & USED_ANS == 0 {
          let decision = select_step(table, (spec, proto), case_id, sel)
              .map_err(|e| undecided(e.to_string()))?;
@@ -15,4 +15,4 @@ index b21aec8..2cda445 100644
 -        }
          expected = decision.facts;
      }
-     if expected != recorded {
+     if evaluated.missing_plugins || expected != recorded {

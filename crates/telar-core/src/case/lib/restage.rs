@@ -8,7 +8,7 @@ use super::engine_commit::{AnswerFacts, stage_answer_step, stage_direct_message}
 use super::engine_errors::EngineError;
 use super::engine_ops::{admitted_step, parse_bound_resolution, stage_bound_answer};
 use super::engine_stager::{
-    HookGate, StagedBatch, Stager, WorldCheck, check_recipients, opened_fact,
+    HookGate, StagedBatch, Stager, StagerEval, WorldCheck, check_recipients, opened_fact,
 };
 use super::rule_version::RuleVersion;
 use super::{CaseTable, ReplayError, WorldReducer};
@@ -442,7 +442,7 @@ pub(super) fn restage_batch(
         cases: spec,
         artifacts,
         validators,
-        evaluators: plugins,
+        evaluators: StagerEval::Recorded(plugins),
         gate: gate.as_mut(),
     };
     let before = Before {

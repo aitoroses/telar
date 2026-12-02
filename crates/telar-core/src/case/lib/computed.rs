@@ -23,6 +23,7 @@ pub(super) struct ResolvedComputed<'a> {
 pub(super) struct Evaluated {
     pub holds: ComputedHolds,
     pub facts: Vec<Fact>,
+    pub missing_plugins: bool,
 }
 
 pub(super) struct Candidate<'a> {
@@ -50,38 +51,68 @@ impl<'a> Decision<'a> {
 
 pub(super) type Memo = BTreeMap<(EvaluatorId, ExactCheckArgs), Evaluation>;
 
-#[derive(Debug)]
+pub(super) type CaseSeams<'a> = (&'a ValidatorRegistry, &'a mut dyn CaseEvaluator);
+
+pub(super) trait CaseEvaluator {
+    fn evaluate_case(
+        &mut self,
+        id: &EvaluatorId,
+        args: &DataMap,
+    ) -> Result<Option<Evaluation>, EvaluatorError>;
+}
+
+pub(super) struct LiveEvaluator<'e>(pub &'e mut dyn CheckEvaluator);
+
+impl CaseEvaluator for LiveEvaluator<'_> {
+    fn evaluate_case(
+        &mut self,
+        id: &EvaluatorId,
+        args: &DataMap,
+    ) -> Result<Option<Evaluation>, EvaluatorError> {
+        self.0.evaluate(id, args).map(Some)
+    }
+}
+
 pub(super) struct BatchEvaluator<'e> {
-    inner: &'e mut dyn CheckEvaluator,
+    inner: &'e mut dyn CaseEvaluator,
     memo: &'e mut Memo,
 }
 
 impl<'e> BatchEvaluator<'e> {
-    pub(super) fn new(inner: &'e mut dyn CheckEvaluator, memo: &'e mut Memo) -> Self {
+    pub(super) fn new(inner: &'e mut dyn CaseEvaluator, memo: &'e mut Memo) -> Self {
         Self { inner, memo }
     }
 }
 
-impl CheckEvaluator for BatchEvaluator<'_> {
-    fn evaluate(&mut self, id: &EvaluatorId, args: &DataMap) -> Result<Evaluation, EvaluatorError> {
+impl CaseEvaluator for BatchEvaluator<'_> {
+    fn evaluate_case(
+        &mut self,
+        id: &EvaluatorId,
+        args: &DataMap,
+    ) -> Result<Option<Evaluation>, EvaluatorError> {
         let key = (id.clone(), ExactCheckArgs(args.clone()));
         if let Some(found) = self.memo.get(&key) {
-            return Ok(found.clone());
+            return Ok(Some(found.clone()));
         }
-        let found = self.inner.evaluate(id, args)?;
+        let Some(found) = self.inner.evaluate_case(id, args)? else {
+            return Ok(None);
+        };
         self.memo.insert(key, found.clone());
-        Ok(found)
+        Ok(Some(found))
     }
 }
 
-#[derive(Debug)]
 pub(super) struct RecordedPlugins<'e>(pub &'e mut dyn CheckEvaluator);
 
-impl CheckEvaluator for RecordedPlugins<'_> {
-    fn evaluate(&mut self, id: &EvaluatorId, args: &DataMap) -> Result<Evaluation, EvaluatorError> {
+impl CaseEvaluator for RecordedPlugins<'_> {
+    fn evaluate_case(
+        &mut self,
+        id: &EvaluatorId,
+        args: &DataMap,
+    ) -> Result<Option<Evaluation>, EvaluatorError> {
         match id {
-            EvaluatorId::Std(_) => self.0.evaluate(id, args),
-            EvaluatorId::Plugin(_) => Ok(Evaluation::fail(None)),
+            EvaluatorId::Std(_) => self.0.evaluate(id, args).map(Some),
+            EvaluatorId::Plugin(_) => Ok(None),
         }
     }
 }
@@ -124,7 +155,7 @@ pub(super) fn recorded_answers(batch: &[Entry]) -> Result<Memo, ReplayError> {
 
 pub(super) struct Selector<'e> {
     pub validators: &'e ValidatorRegistry,
-    pub evaluators: &'e mut dyn CheckEvaluator,
+    pub evaluators: &'e mut dyn CaseEvaluator,
 }
 
 #[derive(Debug, Error)]
@@ -296,10 +327,14 @@ fn evaluate_resolved(
             check: rc.check.clone(),
             reason,
         };
-        let evaluation = sel
+        let maybe_eval = sel
             .evaluators
-            .evaluate(rc.evaluator, &rc.args)
+            .evaluate_case(rc.evaluator, &rc.args)
             .map_err(|err| failed(err.to_string()))?;
+        let Some(evaluation) = maybe_eval else {
+            out.missing_plugins = true;
+            continue;
+        };
         let method = CheckMethod::Computed {
             evaluator: rc.evaluator.clone(),
         };
@@ -391,7 +426,7 @@ pub(super) fn verify_check_method(
     spec: &CasesSpec,
     (case_id, check, args, ok): (&CaseId, &CheckId, &DataMap, bool),
     method: &CheckMethod,
-    evaluators: &mut dyn CheckEvaluator,
+    evaluators: &mut dyn CaseEvaluator,
 ) -> Result<(), ReplayError> {
     let bad = |reason: &str| ReplayError::InvalidCheckMethod {
         case_id: case_id.as_str().to_owned(),
@@ -411,9 +446,12 @@ pub(super) fn verify_check_method(
         return Err(bad("evaluator disagrees with the check"));
     }
     if let EvaluatorId::Std(_) = evaluator {
-        let again = evaluators
-            .evaluate(evaluator, args)
-            .map_err(|err| bad(&err.to_string()))?;
+        let Some(again) = evaluators
+            .evaluate_case(evaluator, args)
+            .map_err(|err| bad(&err.to_string()))?
+        else {
+            return Err(bad("std evaluator returned no answer"));
+        };
         if again.holds() != ok {
             return Err(bad(&format!(
                 "recorded ok={ok}, {evaluator} gives {}",

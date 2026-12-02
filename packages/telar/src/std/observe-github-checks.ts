@@ -1,5 +1,6 @@
 import { parseIsoUtc } from "../iso.js";
 import {
+  ObserverError,
   defineObserver,
   type Evidence,
   type EvidenceRef,
@@ -159,19 +160,22 @@ function fetchAllCheckRuns(powers: WorldPowers, base: string): readonly unknown[
       `${base}/check-runs?per_page=${String(CHECK_RUNS_PER_PAGE)}&page=${String(page)}`,
     );
     const list: unknown = doc["check_runs"];
-    if (!Array.isArray(list) || list.length === 0) break;
+    if (!Array.isArray(list) || list.length === 0) return all;
     for (const item of list as readonly unknown[]) all.push(item);
     const totalCount =
       typeof doc["total_count"] === "number" && Number.isFinite(doc["total_count"])
         ? doc["total_count"]
         : undefined;
     if (totalCount !== undefined) {
-      if (all.length >= totalCount) break;
+      if (all.length >= totalCount) return all;
     } else if (list.length < CHECK_RUNS_PER_PAGE) {
-      break;
+      return all;
     }
   }
-  return all;
+  throw new ObserverError(
+    "GITHUB_API_ERROR",
+    `GitHub check-runs pagination exceeded ${String(MAX_CHECK_RUN_PAGES)} pages (${String(all.length)} runs fetched)`,
+  );
 }
 
 function collectCheckRuns(

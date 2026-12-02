@@ -1,4 +1,7 @@
-use super::computed::{BatchEvaluator, Decision, Memo, RecordedPlugins, Selector, select_step};
+use super::computed::{
+    BatchEvaluator, CaseSeams, Decision, LiveEvaluator, Memo, RecordedPlugins, Selector,
+    select_step,
+};
 use super::delivery::build_message_send_input;
 use super::effects::PendingEffect;
 use super::engine_errors::EngineError;
@@ -120,11 +123,16 @@ pub(super) fn check_recipients(
     Ok(recipients)
 }
 
+pub(super) enum StagerEval<'a> {
+    Live(&'a mut dyn CheckEvaluator),
+    Recorded(&'a mut dyn CheckEvaluator),
+}
+
 pub(super) struct Stager<'a> {
     pub(super) cases: &'a CasesSpec,
     pub(super) artifacts: &'a BTreeMap<CasesHash, CasesSpec>,
     pub(super) validators: &'a ValidatorRegistry,
-    pub(super) evaluators: &'a mut dyn CheckEvaluator,
+    pub(super) evaluators: StagerEval<'a>,
     pub(super) gate: Option<&'a mut HookGate>,
 }
 
@@ -323,11 +331,24 @@ impl<'a> Stager<'a> {
         memo: &mut Memo,
         f: impl FnOnce(&mut Selector<'_>) -> R,
     ) -> R {
-        let mut batch = BatchEvaluator::new(&mut *self.evaluators, memo);
-        f(&mut Selector {
-            validators: self.validators,
-            evaluators: &mut batch,
-        })
+        match &mut self.evaluators {
+            StagerEval::Live(inner) => {
+                let mut live = LiveEvaluator(&mut **inner);
+                let mut batch = BatchEvaluator::new(&mut live, memo);
+                f(&mut Selector {
+                    validators: self.validators,
+                    evaluators: &mut batch,
+                })
+            }
+            StagerEval::Recorded(inner) => {
+                let mut recorded = RecordedPlugins(&mut **inner);
+                let mut batch = BatchEvaluator::new(&mut recorded, memo);
+                f(&mut Selector {
+                    validators: self.validators,
+                    evaluators: &mut batch,
+                })
+            }
+        }
     }
 
     pub(super) fn stage_cascade_and_deliveries(
@@ -347,9 +368,12 @@ impl<'a> Stager<'a> {
     pub(super) fn with_recorded<R>(
         &mut self,
         memo: &mut Memo,
-        f: impl FnOnce(super::Seams<'_>) -> R,
+        f: impl FnOnce(CaseSeams<'_>) -> R,
     ) -> R {
-        let mut plugins = RecordedPlugins(&mut *self.evaluators);
+        let inner = match &mut self.evaluators {
+            StagerEval::Live(e) | StagerEval::Recorded(e) => &mut **e,
+        };
+        let mut plugins = RecordedPlugins(inner);
         f((
             self.validators,
             &mut BatchEvaluator::new(&mut plugins, memo),
