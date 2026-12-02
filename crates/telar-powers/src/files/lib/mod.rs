@@ -116,6 +116,7 @@ impl FilesPower {
 
     pub fn write_string(&self, relative_path: &str, content: &str) -> Result<(), FilesError> {
         let rel = parse_relative_path(relative_path)?;
+        reject_if_symlink(&self.root)?;
         let canonical_root = canonical_root_dir(&self.root)?;
         let target = prepare_sqlite_target(&canonical_root, &rel, relative_path)?;
         reject_if_symlink(&target)?;
@@ -181,6 +182,51 @@ impl FilesPower {
         })?;
         drop(canonical_root_dir(&self.root)?);
         Ok(())
+    }
+
+    pub fn resolve_subroot(&self, relative_dir: &str) -> Result<PathBuf, FilesError> {
+        let rel = parse_relative_path(relative_dir)?;
+        let Some(canonical_base) = canonical_root_if_present(&self.root)? else {
+            return Ok(self.root.join(&rel));
+        };
+        let candidate = walk_existing_without_symlinks(&canonical_base, &rel)?;
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => Err(FilesError::SymlinkRejected {
+                path: candidate.display().to_string(),
+            }),
+            Ok(_) => {
+                let canonical_target = canonical_root_dir(&candidate)?;
+                if !canonical_target.starts_with(&canonical_base) {
+                    return Err(FilesError::PathEscape {
+                        path: relative_dir.to_owned(),
+                    });
+                }
+                Ok(canonical_target)
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(candidate),
+            Err(err) => Err(FilesError::Io {
+                message: err.to_string(),
+            }),
+        }
+    }
+
+    pub fn ensure_subroot(&self, relative_dir: &str) -> Result<PathBuf, FilesError> {
+        let rel = parse_relative_path(relative_dir)?;
+        self.ensure_root()?;
+        let canonical_base = canonical_root_dir(&self.root)?;
+        drop(walk_existing_without_symlinks(&canonical_base, &rel)?);
+        let mut current = canonical_base.clone();
+        for comp in rel.components() {
+            current.push(comp);
+            ensure_dir_component(&current)?;
+        }
+        let canonical_target = canonical_root_dir(&current)?;
+        if !canonical_target.starts_with(&canonical_base) {
+            return Err(FilesError::PathEscape {
+                path: relative_dir.to_owned(),
+            });
+        }
+        Ok(canonical_target)
     }
 
     pub fn exists(&self, relative_path: &str) -> Result<bool, FilesError> {
@@ -276,6 +322,7 @@ impl FilesPower {
             message: err.to_string(),
         };
         let rel = parse_relative_path(relative_path)?;
+        reject_if_symlink(&self.root)?;
         let canonical_root = canonical_root_dir(&self.root)?;
         let target = prepare_sqlite_target(&canonical_root, &rel, relative_path)?;
         let parent = target.parent().ok_or_else(|| FilesError::PathEscape {
@@ -527,10 +574,36 @@ fn canonical_root_dir(root: &Path) -> Result<PathBuf, FilesError> {
 }
 
 fn canonical_root_if_present(root: &Path) -> Result<Option<PathBuf>, FilesError> {
-    match fs::metadata(root) {
+    reject_if_symlink(root)?;
+    match fs::symlink_metadata(root) {
         Ok(_) => canonical_root_dir(root).map(Some),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
         Err(err) => Err(FilesError::InvalidRoot {
+            message: err.to_string(),
+        }),
+    }
+}
+
+fn ensure_dir_component(dir: &Path) -> Result<(), FilesError> {
+    reject_if_symlink(dir)?;
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(FilesError::InvalidRoot {
+            message: format!("{} is not a directory", dir.display()),
+        }),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            match fs::create_dir(dir) {
+                Ok(()) => {}
+                Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {}
+                Err(create_err) => {
+                    return Err(FilesError::Io {
+                        message: create_err.to_string(),
+                    });
+                }
+            }
+            reject_if_symlink(dir)
+        }
+        Err(err) => Err(FilesError::Io {
             message: err.to_string(),
         }),
     }

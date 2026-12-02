@@ -1,7 +1,7 @@
 use super::refusal::cli_refusal;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Mutex;
 use telar_core::case::Refusal;
 use telar_core::protocol::{FilesGrantDecl, FilesGrantMode, RosterSpec};
@@ -9,6 +9,12 @@ use telar_core::world::{GrantIssuer, PowerKind};
 use telar_js::JsFilesBridge;
 use telar_powers::files::{FilesError, FilesPower};
 use telar_std::host::{GrantedBridge, PieceId, WorldRoots};
+
+#[derive(Clone, Copy)]
+enum RootAccess {
+    ReadExisting,
+    CreateWrite,
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
@@ -70,6 +76,7 @@ impl GrantedJsFilesBridge {
         &self,
         root_name: &str,
         required: FilesGrantMode,
+        access: RootAccess,
     ) -> Result<FilesPower, Refusal> {
         let Some(grantee) = self.grantee.lock().ok().and_then(|g| g.clone()) else {
             return Err(cli_refusal(
@@ -86,30 +93,23 @@ impl GrantedJsFilesBridge {
         if required == FilesGrantMode::ReadWrite && decl.mode != FilesGrantMode::ReadWrite {
             return Err(write_not_granted(&grantee, decl));
         }
-        let dir = self.root_path(&decl.root);
-        let root_str = dir
-            .to_str()
-            .ok_or_else(|| files_err("granted root path is not valid UTF-8"))?
-            .to_owned();
-        let kind = PowerKind::Files { root: root_str };
-        let grant = GrantIssuer::new(vec![kind.clone()])
-            .issue(kind)
-            .map_err(|err| files_err(&err.to_string()))?;
-        FilesPower::from_grant(grant).map_err(|err| files_err(&err.to_string()))
-    }
-
-    fn root_path(&self, root_name: &str) -> PathBuf {
-        if root_name == "config" {
-            self.roots.config.clone()
-        } else {
-            self.roots.granted.join(root_name)
+        if decl.root == "config" {
+            return files_power_for_dir(&self.roots.config);
         }
+        let base = files_power_for_dir(&self.roots.granted)?;
+        let resolved = match access {
+            RootAccess::ReadExisting => base.resolve_subroot(&decl.root),
+            RootAccess::CreateWrite => base.ensure_subroot(&decl.root),
+        }
+        .map_err(|err| map_files_err(&err))?;
+        files_power_for_dir(&resolved)
     }
 
     fn execute(&self, req: &JsFilesReq) -> Result<String, Refusal> {
         match req {
             JsFilesReq::Read { root, path } => {
-                let power = self.resolve_power(root, FilesGrantMode::Read)?;
+                let power =
+                    self.resolve_power(root, FilesGrantMode::Read, RootAccess::ReadExisting)?;
                 match power.read_to_string(path) {
                     Ok(content) => Ok(json!({ "ok": true, "content": content }).to_string()),
                     Err(FilesError::NotFound { .. }) => {
@@ -123,20 +123,33 @@ impl GrantedJsFilesBridge {
                 path,
                 content,
             } => {
-                let power = self.resolve_power(root, FilesGrantMode::ReadWrite)?;
-                power.ensure_root().map_err(|err| map_files_err(&err))?;
+                let power =
+                    self.resolve_power(root, FilesGrantMode::ReadWrite, RootAccess::CreateWrite)?;
                 power
                     .replace_string(path, content)
                     .map_err(|err| map_files_err(&err))?;
                 Ok(json!({ "ok": true }).to_string())
             }
             JsFilesReq::Remove { root, path } => {
-                let power = self.resolve_power(root, FilesGrantMode::ReadWrite)?;
+                let power =
+                    self.resolve_power(root, FilesGrantMode::ReadWrite, RootAccess::ReadExisting)?;
                 let removed = power.remove_file(path).map_err(|err| map_files_err(&err))?;
                 Ok(json!({ "ok": true, "removed": removed }).to_string())
             }
         }
     }
+}
+
+fn files_power_for_dir(dir: &Path) -> Result<FilesPower, Refusal> {
+    let root_str = dir
+        .to_str()
+        .ok_or_else(|| files_err("granted root path is not valid UTF-8"))?
+        .to_owned();
+    let kind = PowerKind::Files { root: root_str };
+    let grant = GrantIssuer::new(vec![kind.clone()])
+        .issue(kind)
+        .map_err(|err| files_err(&err.to_string()))?;
+    FilesPower::from_grant(grant).map_err(|err| files_err(&err.to_string()))
 }
 
 impl JsFilesBridge for GrantedJsFilesBridge {
@@ -363,5 +376,65 @@ mod tests {
             serde_json::from_str::<Value>(&bridge.run_files("{bad")).unwrap()["code"],
             json!("FILES_ERROR")
         );
+    }
+
+    const NESTED_GRANTS: &str = r#"{
+      "acme": {
+        "roots": [{"root": "workspaces"}, {"root": "a/b"}],
+        "files": [
+          {"root": "config", "mode": "read"},
+          {"root": "workspaces"},
+          {"root": "a/b"}
+        ]
+      }
+    }"#;
+
+    #[test]
+    fn granted_files_bridge_refuses_symlinked_root_leaves_and_nested_ancestors() {
+        let (dir, outside, bridge) = make_bridge("files-bridge-symroot", NESTED_GRANTS);
+        bridge.call_as(PieceId::parse("acme/runner/r/1"));
+        fs::create_dir_all(dir.join("roots")).unwrap();
+        symlink(&outside, dir.join("roots/workspaces")).unwrap();
+        symlink(&outside, dir.join("roots/a")).unwrap();
+        for root in ["workspaces", "a/b"] {
+            for req in [
+                json!({"op":"read","root":root,"path":"secret.txt"}),
+                json!({"op":"write","root":root,"path":"pwn.txt","content":"x"}),
+                json!({"op":"remove","root":root,"path":"secret.txt"}),
+            ] {
+                assert_eq!(call(&bridge, &req)["code"], json!("GRANT_REFUSED"), "{req}");
+            }
+        }
+        assert!(outside.join("secret.txt").exists());
+        assert!(!outside.join("pwn.txt").exists());
+        assert!(!outside.join("b").exists());
+    }
+
+    #[test]
+    fn granted_files_bridge_refuses_symlinked_roots_base_and_config_root() {
+        let dir = scratch("files-bridge-symbase").unwrap();
+        let outside = scratch("files-bridge-symbase-out").unwrap();
+        fs::write(outside.join("secret.txt"), "keep").unwrap();
+        let sym_cfg = dir.join("config");
+        let sym_base = dir.join("roots");
+        symlink(&outside, &sym_cfg).unwrap();
+        symlink(&outside, &sym_base).unwrap();
+        let roots = WorldRoots {
+            config: sym_cfg,
+            granted: sym_base,
+            artifacts: dir.join("artifacts"),
+        };
+        let bridge = GrantedJsFilesBridge::new(roster_from_grants(NESTED_GRANTS), roots);
+        bridge.call_as(PieceId::parse("acme/runner/r/1"));
+        for req in [
+            json!({"op":"read","root":"config","path":"secret.txt"}),
+            json!({"op":"read","root":"workspaces","path":"secret.txt"}),
+            json!({"op":"write","root":"workspaces","path":"pwn.txt","content":"x"}),
+            json!({"op":"remove","root":"workspaces","path":"secret.txt"}),
+        ] {
+            assert_eq!(call(&bridge, &req)["code"], json!("GRANT_REFUSED"), "{req}");
+        }
+        assert!(outside.join("secret.txt").exists());
+        assert!(!outside.join("pwn.txt").exists());
     }
 }

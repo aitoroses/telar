@@ -98,6 +98,41 @@ mod tests {
     }
 
     #[test]
+    fn symlinked_root_leaf_and_subroot_ancestors_are_rejected_on_read_write_and_remove() {
+        let dir = scratch("files-sym-root").unwrap();
+        let outside = scratch("files-sym-root-out").unwrap();
+        fs::write(outside.join("secret.txt"), "keep").unwrap();
+
+        let sym_root = dir.join("sym-root");
+        symlink(&outside, &sym_root).unwrap();
+        let sym_power = files_power_for(&sym_root);
+        for err in [
+            sym_power.read_to_string("secret.txt").unwrap_err(),
+            sym_power.ensure_root().unwrap_err(),
+            sym_power.replace_string("new.txt", "no").unwrap_err(),
+            sym_power.remove_file("secret.txt").unwrap_err(),
+            sym_power.resolve_subroot("child").unwrap_err(),
+            sym_power.ensure_subroot("child").unwrap_err(),
+        ] {
+            assert!(matches!(err, FilesError::SymlinkRejected { .. }), "{err:?}");
+        }
+        assert!(outside.join("secret.txt").exists());
+        assert!(!outside.join("new.txt").exists());
+
+        let base = dir.join("roots");
+        fs::create_dir_all(&base).unwrap();
+        symlink(&outside, base.join("a")).unwrap();
+        let base_power = files_power_for(&base);
+        for err in [
+            base_power.resolve_subroot("a/b").unwrap_err(),
+            base_power.ensure_subroot("a/b").unwrap_err(),
+        ] {
+            assert!(matches!(err, FilesError::SymlinkRejected { .. }), "{err:?}");
+        }
+        assert!(!outside.join("b").exists());
+    }
+
+    #[test]
     fn open_sqlite_creates_wal_inside_root_blocks_symlinks_and_blocks_attach() {
         let dir = scratch("sqlite-scope").unwrap();
         let outside = scratch("sqlite-outside").unwrap();

@@ -46,6 +46,15 @@ export interface WorldNetworkResponse {
   readonly endedAt: string;
 }
 
+/**
+ * Root-scoped pathname containment over granted directories.
+ *
+ * Enforces lexical traversal rejection (`..`, absolute paths, control characters) and
+ * pre-operation symlink checks across the root base, root path components, and descendant
+ * path components via `std::fs` pathname operations. Intended for trusted local single-host
+ * state directories; not an fd-anchored (`openat`/`O_NOFOLLOW`) kernel sandbox against
+ * concurrent adversarial local filesystem mutations (TOCTOU).
+ */
 export interface WorldFilesPower {
   readonly read: (root: string, path: string) => string | undefined;
   readonly write: (root: string, path: string, content: string) => void;

@@ -483,16 +483,15 @@ fn declares_read(declaration: &StdioFrame) -> bool {
 }
 
 fn create_granted_roots(config: &HostConfig, granted: &Path) -> Result<(), String> {
+    let base = files_for_dir(granted)?;
     for grants in config.spec.roster().grants.values() {
         for decl in &grants.roots {
-            files_for_dir(&granted.join(&decl.root))
-                .and_then(|root| root.ensure_root().map_err(|e| e.to_string()))
-                .map_err(|e| {
-                    format!(
-                        "HOME_ERROR: cannot create granted root {:?}: {e}",
-                        decl.root
-                    )
-                })?;
+            base.ensure_subroot(&decl.root).map_err(|e| {
+                format!(
+                    "HOME_ERROR: cannot create granted root {:?}: {e}",
+                    decl.root
+                )
+            })?;
         }
     }
     Ok(())

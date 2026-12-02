@@ -171,4 +171,29 @@ export const {{ declare, call }} = acme;
         let refusal = w.host_refusal();
         assert_eq!(refusal["code"], json!("GRANT_REFUSED"), "{refusal}");
     }
+
+    #[test]
+    fn host_refuses_symlinked_state_root_leaf_and_nested_root_ancestor() {
+        for (tag, root, link_name) in [
+            ("host-files-leaf-sym", "workspaces", "workspaces"),
+            ("host-files-nested-sym", "a/b", "a"),
+        ] {
+            let outside = scratch(&format!("{tag}-out")).unwrap();
+            fs::write(outside.join("secret.txt"), "keep").unwrap();
+            let grants = format!(r#"roots: [{{ root: "{root}" }}], files: [{{ root: "{root}" }}]"#);
+            let body = format!(
+                r#"powers.files.write("{root}", "pwn.txt", "no"); return {{ ref: "r", state: "idle" }};"#
+            );
+            let inst = installation(r#""files""#, &grants, &body);
+            let w = World::new(tag, &inst, CONFIG);
+            let roots_base = w.xdg[2].join("telar/acme/roots");
+            fs::create_dir_all(&roots_base).unwrap();
+            symlink(&outside, roots_base.join(link_name)).unwrap();
+            let out = w.telar().args(["host", "--once"]).assert().code(0);
+            let stderr = String::from_utf8_lossy(&out.get_output().stderr);
+            assert!(stderr.contains("symlink rejected"), "{tag}: {stderr}");
+            assert!(!outside.join("b").exists(), "{tag}");
+            assert!(!outside.join("pwn.txt").exists(), "{tag}");
+        }
+    }
 }
