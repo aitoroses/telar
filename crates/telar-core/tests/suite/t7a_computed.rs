@@ -635,7 +635,7 @@ mod tests {
     }
 
     #[test]
-    fn deciding_state_with_anyof_computed_checks() {
+    fn anyof_computed_only_state_preserves_base_write_and_replay_semantics() {
         let any_gt = format!(
             r#"{{"kind":"any","of":[{},{}]}}"#,
             cmp("cmp.gt"),
@@ -643,7 +643,7 @@ mod tests {
         );
         let mut single = engine(&[step("a", "left", &[&any_gt])]);
         assert!(
-            single
+            !single
                 .cases_spec()
                 .protocols()
                 .get(&proto())
@@ -652,12 +652,16 @@ mod tests {
                 .iter()
                 .any(|s| s.as_str() == "waiting")
         );
+        let stayed = single.open_case(&proto(), data("1")).unwrap().case_id;
         assert_eq!(
-            single.open_case(&proto(), data("1")).unwrap_err().code(),
-            "NO_DECISION"
+            single.snapshot(&stayed).unwrap().state().as_str(),
+            "waiting"
         );
-        let ok_case = single.open_case(&proto(), data("5")).unwrap().case_id;
-        assert_eq!(single.snapshot(&ok_case).unwrap().state().as_str(), "left");
+        assert_eq!(replay(&single).cases(), &single.snapshots());
+
+        let taken = single.open_case(&proto(), data("5")).unwrap().case_id;
+        assert_eq!(single.snapshot(&taken).unwrap().state().as_str(), "left");
+        assert_eq!(replay(&single).cases(), &single.snapshots());
 
         let mut two = engine(&[
             step("a", "left", &[&any_gt]),
