@@ -615,4 +615,83 @@ export function call(frame) {
         assert!(String::from_utf8_lossy(&escalated.stdout).contains("ANSWER_RECORDED"));
         replay(&home);
     }
+
+    fn iso_utc_bound_scenario() -> Value {
+        json!({
+            "format": "telar.scenario/1", "id": "t6a/cli-iso-utc-bound",
+            "title": "CLI iso-utc validator refusal preserves state and bound",
+            "spec": {
+                "format": "telar.spec/1", "name": "iso-utc-cli",
+                "schemas": {
+                    "d": { "kind": "struct", "fields": { "project": { "schema": { "kind": "string", "nonEmpty": true } } } },
+                    "ans": {
+                        "kind": "union", "tag": "_tag",
+                        "variants": { "Schedule": { "kind": "struct", "fields": {
+                            "_tag": { "schema": { "kind": "literal", "value": "Schedule" } },
+                            "after": { "schema": { "kind": "string", "nonEmpty": true, "validator": "telar.std/iso-utc/1" } }
+                        } } }
+                    }
+                },
+                "classes": { "ops": { "authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false } },
+                "roles": { "lead": { "view": "all" } },
+                "checks": {}, "actions": {}, "messages": {}, "root": "p",
+                "protocols": { "p": {
+                    "states": ["open", "done"], "start": "open", "final": ["done"], "data": "d", "children": [],
+                    "steps": [{
+                        "name": "schedule", "from": "open", "to": "done",
+                        "bound": { "max": 1, "onLimit": "lead" },
+                        "needs": [{ "kind": "answer", "roles": ["lead"], "shape": "ans", "variants": ["Schedule"] }],
+                        "then": []
+                    }]
+                } },
+                "roster": { "seating": {}, "bindings": { "lead": { "by": "all" } }, "caps": {}, "grants": {} }
+            },
+            "steps": [
+                { "input": { "kind": "open", "protocol": "p", "scope": "alpha", "data": { "project": "alpha" }, "as": "c" } },
+                { "input": { "kind": "bind-seat", "role": "lead", "binding": "all", "as": "l" } }
+            ]
+        })
+    }
+
+    fn show_case_state(home: &Home) -> String {
+        let out = home.seat(LEAD).arg("show").output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        let view: Value = serde_json::from_slice(&out.stdout).unwrap();
+        view["cases"][0]["state"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn iso_utc_validator_refuses_bad_answer_before_transition_or_bound_charge() {
+        let home = seed("t6a-cli-iso-utc", &iso_utc_bound_scenario(), None);
+        let trail = home.trail();
+        let initial_facts = fact_count(&trail);
+        let draft_path = home.root.join("schedule.draft.json");
+        assert!(run_draft(&home, &draft_path).status.success());
+
+        for bad in ["now", "2026-12-02T14:00:00", "2026-02-30T00:00:00Z"] {
+            write_answer(&draft_path, json!({ "_tag": "Schedule", "after": bad }));
+            let refused = answer_file(&home, &draft_path, &[]);
+            assert_eq!(refused.status.code(), Some(1), "bad value {bad}");
+            let body: Value = serde_json::from_slice(&refused.stdout).unwrap();
+            let fields = body["fields"].as_array().unwrap();
+            assert_eq!(fields.len(), 1, "{body}");
+            assert_eq!(fields[0]["path"], "/after");
+            assert_eq!(fields[0]["code"], "validator:telar.std/iso-utc/1");
+            assert_eq!(fact_count(&trail), initial_facts);
+            assert_eq!(bound_fact_count(&trail), 0);
+            assert_eq!(show_case_state(&home), "open");
+        }
+
+        write_answer(
+            &draft_path,
+            json!({ "_tag": "Schedule", "after": "2026-12-02T14:00:00.123Z" }),
+        );
+        let accepted = answer_file(&home, &draft_path, &[]);
+        assert_eq!(accepted.status.code(), Some(0), "{}", stderr(&accepted));
+        assert!(String::from_utf8_lossy(&accepted.stdout).starts_with("ANSWER_RECORDED"));
+        assert!(fact_count(&trail) > initial_facts);
+        assert_eq!(bound_fact_count(&trail), 0);
+        assert_eq!(show_case_state(&home), "done");
+        replay(&home);
+    }
 }

@@ -60,4 +60,4 @@ A bundle that still declares a `check:<ns>.<name>` fill is refused when telar lo
 
 ## Validators are not a seam yet
 
-Validators (`telar.std/prose/1`, `telar.std/brief/1`, `telar.std/brief/2`) are core vocabulary too. Replay runs them again on every answer and message payload, and core rendering uses `brief/2` to render text. Making them fillable needs a change to a core trait and a prototype. That waits for an installation that needs its own validator.
+Validators (`telar.std/prose/1`, `telar.std/brief/1`, `telar.std/brief/2`, `telar.std/iso-utc/1`) are core vocabulary too. Replay runs them again on every answer and message payload, and core rendering uses `brief/2` to render text. Making them fillable needs a change to a core trait and a prototype. That waits for an installation that needs its own validator.
