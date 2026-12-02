@@ -1,5 +1,5 @@
 use super::engine_errors::EngineError;
-use super::steps::{step_blocked, step_needs_hold};
+use super::needs::{step_blocked, step_needs_hold};
 use super::table_apply::{join_display, resolve_args};
 use super::{CasePhase, CaseRecord, CaseTable, ComputedHolds, ExactCheckArgs, ReplayError, Seams};
 use crate::protocol::{

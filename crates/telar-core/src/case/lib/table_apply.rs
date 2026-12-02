@@ -2,10 +2,9 @@ use super::acks::{apply_ack_missed, apply_miss_open_refused};
 use super::adoption;
 use super::computed::{Selector, eval_std_computed, select_step, verify_check_method};
 use super::delivery::{apply_delivery_fact, apply_hook_observed};
+use super::needs::{NeedInputs, UsedNeeds, cases_awaiting, eval_need, step_bound_blocked};
 use super::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
-use super::steps::{
-    NeedInputs, UsedNeeds, apply_step_taken_t5a, cases_awaiting, eval_need, step_bound_blocked,
-};
+use super::steps::apply_step_taken_t5a;
 use super::{
     AwaitedCheck, CasePhase, CaseRecord, CaseSnapshot, CaseTable, CheckArgProblem, ComputedHolds,
     ExactCheckArgs, ReplayError, Seams, StepMove, WorldReducer,

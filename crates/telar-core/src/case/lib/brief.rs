@@ -1,13 +1,13 @@
 use super::answer::answer_instructions;
 use super::computed::eval_std_computed;
 use super::inbox::{SeatDelivery, SeatMessage, compute_seat_messages};
+use super::needs::{NeedInputs, UsedNeeds, eval_need};
 use super::queries::{
     DebtReason, DebtSubject, OpenDebt, compute_seat_debts, compute_table_seat_view,
 };
 use super::refusal::{
     bound_guide, contract_guide_for_debt, render_need_guide, role_guide, step_guide,
 };
-use super::steps::{NeedInputs, UsedNeeds, eval_need};
 use super::table_apply::resolve_args;
 use super::{CasePhase, CaseRecord, CaseTable, ComputedHolds, Seams};
 use crate::protocol::{
