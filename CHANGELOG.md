@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.11.0](https://github.com/aitoroses/telar/compare/v0.10.0...v0.11.0) (2026-12-02)
+
+
+### Features
+
+* **host,sdk:** root-scoped powers.files bridge and host local-import watch ([#355](https://github.com/aitoroses/telar/issues/355)) ([5b55dba](https://github.com/aitoroses/telar/commit/5b55dba2201ec6c805749a1d185b92dd1cb72188))
+* **std:** non-brittle github-checks matching and commandObserver roots ([#353](https://github.com/aitoroses/telar/issues/353)) ([9c00fba](https://github.com/aitoroses/telar/commit/9c00fba54abc665e3cedac8bb9fca861e10b6c89))
+
 ## [0.10.0](https://github.com/aitoroses/telar/compare/v0.9.1...v0.10.0) (2026-12-02)
 
 
