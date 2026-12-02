@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.2](https://github.com/aitoroses/telar/compare/v0.8.1...v0.8.2) (2026-12-02)
+
+
+### Bug Fixes
+
+* **core,cli,std:** evaluate std computed checks in anyOf, poll before settling seats, allow judgment extraData ([#332](https://github.com/aitoroses/telar/issues/332)) ([90cc3c5](https://github.com/aitoroses/telar/commit/90cc3c59ffdaeebfb3ab742bce7e2ba1d40d4b01))
+
 ## [0.8.1](https://github.com/aitoroses/telar/compare/v0.8.0...v0.8.1) (2026-12-01)
 
 
