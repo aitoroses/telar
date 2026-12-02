@@ -18,17 +18,26 @@ import {
   parseGithubRepoParams,
   resolveGithubCommitTarget,
   type GithubRepoEntry,
-  type GithubRepoParams,
   type Parsed,
 } from "./github-api.js";
 
 /** One GitHub repo check-runs configuration. */
 export interface GithubChecksEntry extends GithubRepoEntry {
   readonly required: readonly string[];
+  readonly after?: string;
 }
 
 /** Direct GitHub repo config or a table keyed by the check's `repo`. */
-export type GithubChecksParams = GithubRepoParams<GithubChecksEntry>;
+export type GithubChecksParams =
+  | GithubChecksEntry
+  | {
+      readonly byRepo: Readonly<Record<string, GithubChecksEntry>>;
+      readonly repo?: string;
+      readonly head?: string;
+      readonly after?: string;
+      readonly apiScheme?: "http" | "https";
+      readonly apiAuthority?: string;
+    };
 
 export const GITHUB_CHECKS_OBSERVER_ID = "telar.std/observe/github-checks/1";
 
@@ -40,6 +49,55 @@ interface RunDetail {
   readonly url?: string;
   readonly startedAtMs?: number;
   readonly completedAtMs?: number;
+  readonly updatedAtMs?: number;
+}
+
+const ISO_TS_RE =
+  /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+function parseIsoMs(value: unknown): number | undefined {
+  if (typeof value !== "string") return undefined;
+  const direct = parseIsoUtc(value);
+  if (direct !== undefined) return direct;
+  const m = ISO_TS_RE.exec(value);
+  if (m === null) return undefined;
+  const base = m[1];
+  const frac = m[2];
+  const tz = m[3];
+  if (base === undefined || tz === undefined) return undefined;
+  const normalized =
+    frac === undefined ? `${base}Z` : `${base}.${frac.slice(0, 3).padEnd(3, "0")}Z`;
+  const utcBaseMs = parseIsoUtc(normalized);
+  if (utcBaseMs === undefined) return undefined;
+  if (tz === "Z") return utcBaseMs;
+  const sign = m[4];
+  const offH = Number(m[5]);
+  const offM = Number(m[6]);
+  if (offH > 23 || offM > 59) return undefined;
+  const offsetMs = (offH * 60 + offM) * 60_000;
+  return sign === "+" ? utcBaseMs - offsetMs : utcBaseMs + offsetMs;
+}
+
+function parseAfter(
+  raw: Readonly<Record<string, unknown>>,
+  path: readonly string[],
+): Parsed<{ readonly after?: string }> {
+  const value = raw["after"];
+  if (value === undefined) return { value: {} };
+  if (typeof value !== "string") {
+    return { issues: [{ path: [...path, "after"], message: "after must be a string" }] };
+  }
+  if (value.length > 0 && parseIsoMs(value) === undefined) {
+    return {
+      issues: [
+        {
+          path: [...path, "after"],
+          message: "after must be an ISO-8601 timestamp with explicit timezone (Z or ±HH:MM)",
+        },
+      ],
+    };
+  }
+  return { value: { after: value } };
 }
 
 function parseEntry(raw: unknown, path: readonly string[]): Parsed<GithubChecksEntry> {
@@ -58,14 +116,23 @@ function parseEntry(raw: unknown, path: readonly string[]): Parsed<GithubChecksE
       ],
     };
   }
-  return { value: { ...base.value, required: reqList } };
+  const after = parseAfter(raw, path);
+  if ("issues" in after) return after;
+  return { value: { ...base.value, required: reqList, ...after.value } };
 }
 
 const params: StandardSchema<GithubChecksParams> = {
   "~standard": {
     version: 1,
     vendor: "telar.std",
-    validate: (raw) => parseGithubRepoParams(raw, "github-checks", parseEntry),
+    validate: (raw) => {
+      const parsed = parseGithubRepoParams(raw, "github-checks", parseEntry);
+      if ("issues" in parsed) return parsed;
+      if (!isRec(raw) || !("byRepo" in parsed.value)) return parsed;
+      const after = parseAfter(raw, []);
+      if ("issues" in after) return after;
+      return { value: { ...parsed.value, ...after.value } };
+    },
   },
 };
 
@@ -80,8 +147,41 @@ function mergeState(states: Map<string, CheckState>, name: string, next: CheckSt
   states.set(name, combined);
 }
 
-function parseIsoMs(value: unknown): number | undefined {
-  return typeof value === "string" ? parseIsoUtc(value) : undefined;
+function applyAfterFloor(
+  state: CheckState,
+  timestampMs: number | undefined,
+  afterMs: number | undefined,
+): CheckState {
+  if (
+    afterMs !== undefined &&
+    state === "failed" &&
+    timestampMs !== undefined &&
+    timestampMs <= afterMs
+  ) {
+    return "pending";
+  }
+  return state;
+}
+
+function resolveAfterMs(
+  entry: GithubChecksEntry,
+  p: GithubChecksParams,
+  args: Readonly<Record<string, unknown>>,
+): number | undefined {
+  const raw: unknown =
+    entry.after !== undefined ? entry.after : p.after !== undefined ? p.after : args["after"];
+  if (raw === undefined || raw === "") return undefined;
+  if (typeof raw !== "string") {
+    throw new ObserverError("INVALID_OBSERVER_PARAMS", 'field "after" must be a string');
+  }
+  const parsed = parseIsoMs(raw);
+  if (parsed === undefined) {
+    throw new ObserverError(
+      "INVALID_OBSERVER_PARAMS",
+      `invalid ISO-8601 timestamp for "after": ${JSON.stringify(raw)}`,
+    );
+  }
+  return parsed;
 }
 
 const CHECK_RUNS_PER_PAGE = 100;
@@ -154,18 +254,35 @@ function selectLatestCandidate(
 
 function fetchAllCheckRuns(powers: WorldPowers, base: string): readonly unknown[] {
   const all: unknown[] = [];
+  let expectedTotal: number | undefined;
   for (let page = 1; page <= MAX_CHECK_RUN_PAGES; page++) {
     const doc = getGithubJsonObject(
       powers,
       `${base}/check-runs?per_page=${String(CHECK_RUNS_PER_PAGE)}&page=${String(page)}`,
     );
     const list: unknown = doc["check_runs"];
-    if (!Array.isArray(list) || list.length === 0) return all;
-    for (const item of list as readonly unknown[]) all.push(item);
-    const totalCount =
+    if (!Array.isArray(list)) {
+      throw new ObserverError(
+        "GITHUB_API_ERROR",
+        `GitHub check-runs page ${String(page)} returned non-array "check_runs"`,
+      );
+    }
+    const pageTotal =
       typeof doc["total_count"] === "number" && Number.isFinite(doc["total_count"])
         ? doc["total_count"]
         : undefined;
+    if (pageTotal !== undefined) expectedTotal = pageTotal;
+    const totalCount = pageTotal ?? expectedTotal;
+    if (list.length === 0) {
+      if (totalCount !== undefined && all.length < totalCount) {
+        throw new ObserverError(
+          "GITHUB_API_ERROR",
+          `GitHub check-runs page ${String(page)} returned empty "check_runs" with ${String(all.length)}/${String(totalCount)} runs fetched`,
+        );
+      }
+      return all;
+    }
+    for (const item of list as readonly unknown[]) all.push(item);
     if (totalCount !== undefined) {
       if (all.length >= totalCount) return all;
     } else if (list.length < CHECK_RUNS_PER_PAGE) {
@@ -182,6 +299,7 @@ function collectCheckRuns(
   list: readonly unknown[],
   states: Map<string, CheckState>,
   runs: RunDetail[],
+  afterMs: number | undefined,
 ): void {
   const candidatesByName = new Map<string, [CheckRunCandidate, ...CheckRunCandidate[]]>();
   let index = 0;
@@ -223,7 +341,12 @@ function collectCheckRuns(
   }
   for (const [name, candidates] of candidatesByName) {
     const latest = selectLatestCandidate(candidates);
-    mergeState(states, name, latest.state);
+    const effectiveState = applyAfterFloor(
+      latest.state,
+      latest.detail.completedAtMs ?? latest.detail.startedAtMs,
+      afterMs,
+    );
+    mergeState(states, name, effectiveState);
     runs.push(latest.detail);
   }
 }
@@ -232,6 +355,7 @@ function collectStatuses(
   doc: Readonly<Record<string, unknown>>,
   states: Map<string, CheckState>,
   runs: RunDetail[],
+  afterMs: number | undefined,
 ): void {
   const list = doc["statuses"];
   if (!Array.isArray(list)) return;
@@ -242,13 +366,15 @@ function collectStatuses(
     const rawState = item["state"];
     const state: CheckState =
       rawState === "success" ? "green" : rawState === "pending" ? "pending" : "failed";
-    mergeState(states, ctx, state);
+    const updatedAtMs = parseIsoMs(item["updated_at"]) ?? parseIsoMs(item["created_at"]);
+    mergeState(states, ctx, applyAfterFloor(state, updatedAtMs, afterMs));
     const runId = jsonId(item["id"]);
     const url = nonEmpty(item["target_url"]);
     runs.push({
       name: ctx,
       ...(runId !== undefined ? { runId } : {}),
       ...(url !== undefined ? { url } : {}),
+      ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
     });
   }
 }
@@ -304,10 +430,11 @@ export const githubChecksObserver: Observer<typeof GITHUB_CHECKS_OBSERVER_ID, Gi
     params,
     observe: ({ args, params: p }, powers): Observed => {
       const { entry, base } = resolveGithubCommitTarget(p, args);
+      const afterMs = resolveAfterMs(entry, p, args);
       const states = new Map<string, CheckState>();
       const runs: RunDetail[] = [];
-      collectCheckRuns(fetchAllCheckRuns(powers, base), states, runs);
-      collectStatuses(getGithubJsonObject(powers, `${base}/status`), states, runs);
+      collectCheckRuns(fetchAllCheckRuns(powers, base), states, runs, afterMs);
+      collectStatuses(getGithubJsonObject(powers, `${base}/status`), states, runs, afterMs);
 
       let allGreen = true;
       for (const reqName of entry.required) {
