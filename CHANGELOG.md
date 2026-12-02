@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.0](https://github.com/aitoroses/telar/compare/v0.9.1...v0.10.0) (2026-12-02)
+
+
+### Features
+
+* **std:** add telar.std/iso-utc/1 value validator ([#351](https://github.com/aitoroses/telar/issues/351)) ([0158974](https://github.com/aitoroses/telar/commit/01589742bdf070d53722c044c4780b61217be8a8))
+
 ## [0.9.1](https://github.com/aitoroses/telar/compare/v0.9.0...v0.9.1) (2026-12-02)
 
 
