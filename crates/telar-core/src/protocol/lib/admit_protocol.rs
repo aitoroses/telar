@@ -221,7 +221,7 @@ fn verify_need(
     acc: &mut NeedAcc<'_>,
 ) {
     match need {
-        NeedSpec::Check { check, args } => verify_check_need(v, ctx, (check, args), path),
+        NeedSpec::Check { check, args, .. } => verify_check_need(v, ctx, (check, args), path),
         NeedSpec::Any { of } => {
             for (i, sub) in of.iter().enumerate() {
                 verify_need(v, ctx, sub, &format!("{path}.of[{i}]"), acc);

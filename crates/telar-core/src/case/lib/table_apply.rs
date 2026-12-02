@@ -677,7 +677,11 @@ pub(super) fn need_ruled_out(
     need: &NeedSpec,
 ) -> bool {
     match need {
-        NeedSpec::Check { check, args } => {
+        NeedSpec::Check {
+            check,
+            args,
+            expect,
+        } => {
             let is_std = spec
                 .checks()
                 .get(check)
@@ -685,7 +689,7 @@ pub(super) fn need_ruled_out(
             is_std
                 && resolve_args(args, &rec.snapshot.data).is_some_and(|resolved| {
                     let key = (check.clone(), ExactCheckArgs(resolved));
-                    computed.get(&key) == Some(&false)
+                    computed.get(&key) == Some(&!*expect)
                 })
         }
         NeedSpec::Any { of } => {
@@ -767,8 +771,12 @@ fn collect_awaited_in_needs(
 ) {
     for need in needs {
         match need {
-            NeedSpec::Check { check, args } => {
-                push_awaited_check(spec, rec, (check, args), (seen, out));
+            NeedSpec::Check {
+                check,
+                args,
+                expect,
+            } => {
+                push_awaited_check(spec, rec, (check, args, *expect), (seen, out));
             }
             NeedSpec::Any { of } => {
                 if !any_need_already_met((proto, step_from), need, table, rec, computed) {
@@ -785,10 +793,12 @@ fn collect_awaited_in_needs(
     }
 }
 
+type CheckNeedRef<'a> = (&'a CheckId, &'a BTreeMap<String, ArgValue>, bool);
+
 fn push_awaited_check(
     spec: &CasesSpec,
     rec: &CaseRecord,
-    (check, args): (&CheckId, &BTreeMap<String, ArgValue>),
+    (check, args, expect): CheckNeedRef<'_>,
     (seen, out): AwaitedAcc<'_>,
 ) {
     let observed = spec
@@ -802,7 +812,13 @@ fn push_awaited_check(
         return;
     };
     let key = (check.clone(), ExactCheckArgs(resolved.clone()));
-    if rec.observations.get(&key) != Some(&true) && seen.insert(key) {
+    let obs = rec.observations.get(&key);
+    let awaited = if expect {
+        obs != Some(&true)
+    } else {
+        obs.is_none()
+    };
+    if awaited && seen.insert(key) {
         out.push(AwaitedCheck::new(check.clone(), resolved));
     }
 }
@@ -827,7 +843,7 @@ fn resolved_step_checks(proto: &ProtocolSpec, record: &CaseRecord) -> Vec<Resolv
 fn collect_resolved_checks(needs: &[NeedSpec], data: &DataMap, out: &mut Vec<ResolvedCheck>) {
     for need in needs {
         match need {
-            NeedSpec::Check { check, args } => {
+            NeedSpec::Check { check, args, .. } => {
                 if let Some(args) = resolve_args(args, data) {
                     out.push(ResolvedCheck {
                         check: check.clone(),

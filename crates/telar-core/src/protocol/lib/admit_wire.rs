@@ -223,6 +223,10 @@ struct RawChildFilter {
     parent_field: FieldName,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 #[serde(
     tag = "kind",
@@ -235,6 +239,8 @@ enum RawNeed {
         check: CheckId,
         #[serde(rename = "args")]
         _args: IgnoredAny,
+        #[serde(default = "default_true")]
+        expect: bool,
         #[serde(rename = "guide")]
         _guide: Option<String>,
     },
@@ -956,10 +962,9 @@ fn convert_need(
     npath: &str,
 ) -> Result<NeedSpec, SpecProblem> {
     match raw {
-        RawNeed::Check { check, .. } => Ok(NeedSpec::Check {
-            check,
-            args: parse_arg_map(exact_need, "args", npath)?,
-        }),
+        RawNeed::Check { check, expect, .. } => {
+            convert_check_need((check, expect), exact_need, npath)
+        }
         RawNeed::Any { of, .. } => convert_any_need(of, exact_need, npath),
         RawNeed::Answer {
             roles,
@@ -1005,6 +1010,18 @@ fn convert_need(
         RawNeed::BoundReached { step, .. } => Ok(NeedSpec::BoundReached { step }),
         RawNeed::CasesEnded { field, .. } => Ok(NeedSpec::CasesEnded { field }),
     }
+}
+
+fn convert_check_need(
+    (check, expect): (CheckId, bool),
+    exact: Option<&ExactJson>,
+    npath: &str,
+) -> Result<NeedSpec, SpecProblem> {
+    Ok(NeedSpec::Check {
+        check,
+        args: parse_arg_map(exact, "args", npath)?,
+        expect,
+    })
 }
 
 fn convert_any_need(

@@ -1,0 +1,404 @@
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use telar_core::case::{
+        CheckOutcome, DebtSubject, Engine, OpenDebt, replay_from_store, replay_from_store_with,
+    };
+    use telar_core::protocol::{
+        CaseId, CheckId, DataMap, EvaluatorId, ExactJson, InstallationSpec, NeedSpec, ProtocolName,
+        RoleName, ValidatorRegistry,
+    };
+    use telar_core::seat::{SeatId, SeatKey};
+    use telar_core::trail::MemoryTrailStore;
+    use telar_core::world::{
+        CheckEvaluator, Evaluation, EvaluatorError, ManualClock, NoEvaluators, TimestampMs,
+    };
+
+    type Eng = Engine<MemoryTrailStore, ManualClock>;
+
+    #[derive(Debug)]
+    struct EqEval;
+
+    impl CheckEvaluator for EqEval {
+        fn evaluate(
+            &mut self,
+            _: &EvaluatorId,
+            args: &DataMap,
+        ) -> Result<Evaluation, EvaluatorError> {
+            let holds = args.get("left") == args.get("right");
+            Ok(if holds {
+                Evaluation::pass(None)
+            } else {
+                Evaluation::fail(None)
+            })
+        }
+    }
+
+    fn text(pairs: &[(&str, &str)]) -> DataMap {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), ExactJson::String((*v).to_owned())))
+            .collect()
+    }
+
+    fn answer(roles: &[&str], shape: &str, variants: &[&str]) -> Value {
+        if variants.is_empty() {
+            json!({"kind": "answer", "roles": roles, "shape": shape})
+        } else {
+            json!({"kind": "answer", "roles": roles, "shape": shape, "variants": variants})
+        }
+    }
+
+    fn ci_check(expect: Option<bool>) -> Value {
+        let mut obj =
+            json!({"kind": "check", "check": "ci.green", "args": {"head": {"$field": "head"}}});
+        if let Some(exp) = expect
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert(String::from("expect"), Value::Bool(exp));
+        }
+        obj
+    }
+
+    fn base_spec_json(states: &Value, steps: &Value) -> Value {
+        let empty = json!({"kind": "struct", "fields": {}});
+        let req_str = json!({"schema": {"kind": "string", "nonEmpty": true}});
+        let lead_vars = json!({"Finish": empty, "Retry": empty, "Escalate": empty});
+        json!({
+            "format": "telar.spec/1",
+            "name": "check-expect",
+            "schemas": {
+                "empty": empty,
+                "case-data": {"kind": "struct", "fields": {"head": req_str}},
+                "head-args": {"kind": "struct", "fields": {"head": req_str}},
+                "lead-ans": {"kind": "union", "tag": "_tag", "variants": lead_vars}
+            },
+            "classes": {},
+            "roles": {"lead": {"view": "all"}},
+            "checks": {"ci.green": {"input": "head-args"}},
+            "actions": {},
+            "messages": {},
+            "root": "work",
+            "protocols": {
+                "work": {
+                    "states": states,
+                    "start": "running",
+                    "final": ["done"],
+                    "data": "case-data",
+                    "children": [],
+                    "steps": steps
+                }
+            },
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": {}}
+        })
+    }
+
+    fn recovery_spec() -> InstallationSpec {
+        let steps = json!([
+            {"name": "finish", "from": "running", "to": "done",
+             "needs": [answer(&["lead"], "lead-ans", &["Finish"]), ci_check(None)], "then": []},
+            {"name": "escalate", "from": "running", "to": "running",
+             "bound": {"max": 1, "onLimit": "lead"},
+             "needs": [answer(&["lead"], "lead-ans", &["Escalate"])], "then": []},
+            {"name": "ci-failed", "from": "running", "to": "failed",
+             "needs": [ci_check(Some(false))], "then": []},
+            {"name": "retry", "from": "failed", "to": "running",
+             "bound": {"max": 3, "onLimit": "lead"},
+             "needs": [answer(&["lead"], "lead-ans", &["Retry"])], "then": []}
+        ]);
+        let states = json!(["running", "failed", "done"]);
+        InstallationSpec::from_json(&base_spec_json(&states, &steps).to_string()).unwrap()
+    }
+
+    fn manual_fail_spec() -> InstallationSpec {
+        let steps = json!([
+            {"name": "recover", "from": "running", "to": "done",
+             "needs": [answer(&["lead"], "lead-ans", &["Retry"]), ci_check(Some(false))], "then": []},
+            {"name": "escalate", "from": "running", "to": "running",
+             "bound": {"max": 1, "onLimit": "lead"},
+             "needs": [answer(&["lead"], "lead-ans", &["Escalate"])], "then": []}
+        ]);
+        let states = json!(["running", "done"]);
+        InstallationSpec::from_json(&base_spec_json(&states, &steps).to_string()).unwrap()
+    }
+
+    fn computed_expect_false_spec() -> InstallationSpec {
+        let req_str = json!({"schema": {"kind": "string", "nonEmpty": true}});
+        let cmp = json!({"kind": "check", "check": "cmp.eq",
+            "args": {"left": {"$field": "repo"}, "right": {"$literal": "skip"}},
+            "expect": false});
+        let raw = json!({
+            "format": "telar.spec/1",
+            "name": "computed-expect-false",
+            "schemas": {
+                "empty": {"kind": "struct", "fields": {}},
+                "cmp": {"kind": "struct", "fields": {"left": req_str, "right": req_str}},
+                "case-data": {"kind": "struct", "fields": {"repo": req_str, "head": req_str}},
+                "head-args": {"kind": "struct", "fields": {"head": req_str}}
+            },
+            "classes": {},
+            "roles": {"lead": {"view": "all"}},
+            "checks": {
+                "ci.green": {"input": "head-args"},
+                "cmp.eq": {"input": "cmp", "evaluator": "telar.std/compare/1"}
+            },
+            "actions": {},
+            "messages": {},
+            "root": "work",
+            "protocols": {
+                "work": {
+                    "states": ["running", "failed", "done"],
+                    "start": "running",
+                    "final": ["done"],
+                    "data": "case-data",
+                    "children": [],
+                    "steps": [
+                        {"name": "ci-failed", "from": "running", "to": "failed",
+                         "needs": [ci_check(Some(false)), cmp], "then": []},
+                        {"name": "finish", "from": "running", "to": "done",
+                         "needs": [answer(&["lead"], "empty", &[])], "then": []},
+                        {"name": "recover", "from": "failed", "to": "done",
+                         "needs": [answer(&["lead"], "empty", &[])], "then": []}
+                    ]
+                }
+            },
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": {}}
+        });
+        InstallationSpec::from_json(&raw.to_string()).unwrap()
+    }
+
+    fn new_engine(spec: InstallationSpec) -> Eng {
+        Engine::new(
+            spec,
+            MemoryTrailStore::default(),
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
+        )
+        .unwrap()
+    }
+
+    fn seat_lead(eng: &mut Eng) -> SeatId {
+        eng.bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id
+    }
+
+    fn pay(eng: &mut Eng, case: &CaseId, seat: &SeatId, tag: &str) {
+        let admitted = eng
+            .admit_answer(case, seat, DebtSubject::State, &text(&[("_tag", tag)]))
+            .unwrap();
+        eng.submit_answer(seat, admitted).unwrap();
+    }
+
+    fn try_pay(eng: &mut Eng, case: &CaseId, seat: &SeatId, tag: &str) -> bool {
+        let Ok(admitted) =
+            eng.admit_answer(case, seat, DebtSubject::State, &text(&[("_tag", tag)]))
+        else {
+            return false;
+        };
+        eng.submit_answer(seat, admitted).is_ok()
+    }
+
+    fn state_debt<'a>(debts: &'a [OpenDebt], cid: &CaseId, role: &str) -> &'a OpenDebt {
+        debts
+            .iter()
+            .find(|d| {
+                d.case_id() == cid
+                    && d.role().as_str() == role
+                    && matches!(d.subject(), DebtSubject::State)
+            })
+            .unwrap()
+    }
+
+    fn assert_replay_matches(eng: &Eng, lead: &SeatId) {
+        let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(replayed.awaited_checks(), eng.awaited_checks());
+        assert_eq!(replayed.seat_debts(lead), eng.seat_debts(lead));
+        assert_eq!(replayed.seat_brief(lead), eng.seat_brief(lead).as_ref());
+    }
+
+    #[test]
+    fn default_expect_is_true_and_omitted_keeps_canonical_hash() {
+        let steps_default = json!([
+            {"name": "finish", "from": "running", "to": "done",
+             "needs": [ci_check(None)], "then": []}
+        ]);
+        let steps_false = json!([
+            {"name": "finish", "from": "running", "to": "done",
+             "needs": [ci_check(Some(false))], "then": []}
+        ]);
+        let states = json!(["running", "done"]);
+        let spec_default =
+            InstallationSpec::from_json(&base_spec_json(&states, &steps_default).to_string())
+                .unwrap();
+        let spec_false =
+            InstallationSpec::from_json(&base_spec_json(&states, &steps_false).to_string())
+                .unwrap();
+
+        let proto = spec_default
+            .cases()
+            .protocols()
+            .get(&ProtocolName::new("work").unwrap())
+            .unwrap();
+        assert!(matches!(
+            proto.steps[0].needs[0],
+            NeedSpec::Check { expect: true, .. }
+        ));
+        assert!(
+            !spec_default
+                .cases()
+                .canonical_cases_json()
+                .contains("\"expect\"")
+        );
+        assert_ne!(
+            spec_default.cases().cases_hash(),
+            spec_false.cases().cases_hash()
+        );
+        let proto_false = spec_false
+            .cases()
+            .protocols()
+            .get(&ProtocolName::new("work").unwrap())
+            .unwrap();
+        assert!(matches!(
+            proto_false.steps[0].needs[0],
+            NeedSpec::Check { expect: false, .. }
+        ));
+    }
+
+    #[test]
+    fn expect_false_auto_fires_on_failed_and_never_traps_awaited_on_passed() {
+        let mut eng = new_engine(recovery_spec());
+        let lead = seat_lead(&mut eng);
+        let cid = eng
+            .open_case(&ProtocolName::new("work").unwrap(), text(&[("head", "h1")]))
+            .unwrap()
+            .case_id;
+        let ci = CheckId::new("ci.green").unwrap();
+        let args = text(&[("head", "h1")]);
+
+        assert_eq!(eng.awaited_checks().len(), 1);
+        assert!(!state_debt(&eng.seat_debts(&lead), &cid, "lead").is_waiting());
+
+        eng.observe_check(&ci, &args, CheckOutcome::Failed, None)
+            .unwrap();
+        assert_eq!(eng.snapshot(&cid).unwrap().state().as_str(), "failed");
+        assert_eq!(eng.awaited_checks(), Vec::new());
+        assert!(state_debt(&eng.seat_debts(&lead), &cid, "lead").is_waiting());
+        assert_replay_matches(&eng, &lead);
+
+        pay(&mut eng, &cid, &lead, "Retry");
+        assert_eq!(eng.snapshot(&cid).unwrap().state().as_str(), "running");
+        assert_eq!(eng.awaited_checks().len(), 1);
+        assert!(!state_debt(&eng.seat_debts(&lead), &cid, "lead").is_waiting());
+
+        eng.observe_check(&ci, &args, CheckOutcome::Passed, None)
+            .unwrap();
+        assert_eq!(eng.snapshot(&cid).unwrap().state().as_str(), "running");
+        assert_eq!(eng.awaited_checks(), Vec::new());
+        assert!(state_debt(&eng.seat_debts(&lead), &cid, "lead").is_waiting());
+        assert_replay_matches(&eng, &lead);
+
+        pay(&mut eng, &cid, &lead, "Finish");
+        assert_eq!(eng.snapshot(&cid).unwrap().state().as_str(), "done");
+        assert_replay_matches(&eng, &lead);
+    }
+
+    #[test]
+    fn manual_expect_false_blocks_on_absent_or_passed_and_formats_brief() {
+        let mut eng = new_engine(manual_fail_spec());
+        let lead = seat_lead(&mut eng);
+        let work = ProtocolName::new("work").unwrap();
+        let c1 = eng
+            .open_case(&work, text(&[("head", "h1")]))
+            .unwrap()
+            .case_id;
+        let ci = CheckId::new("ci.green").unwrap();
+
+        assert_eq!(eng.awaited_checks().len(), 1);
+        assert!(!try_pay(&mut eng, &c1, &lead, "Retry"));
+        assert_eq!(
+            state_debt(&eng.seat_debts(&lead), &c1, "lead").variants(),
+            Some(&["Escalate".to_owned()][..])
+        );
+
+        eng.observe_check(&ci, &text(&[("head", "h1")]), CheckOutcome::Passed, None)
+            .unwrap();
+        assert_eq!(eng.awaited_checks(), Vec::new());
+        assert!(!try_pay(&mut eng, &c1, &lead, "Retry"));
+        assert_replay_matches(&eng, &lead);
+
+        let c2 = eng
+            .open_case(&work, text(&[("head", "h2")]))
+            .unwrap()
+            .case_id;
+        eng.observe_check(&ci, &text(&[("head", "h2")]), CheckOutcome::Failed, None)
+            .unwrap();
+        assert_eq!(eng.awaited_checks(), Vec::new());
+        assert!(state_debt(&eng.seat_debts(&lead), &c2, "lead").is_waiting());
+        let brief_after = eng.seat_brief(&lead).unwrap();
+        let debt_c2 = brief_after
+            .owes
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|d| d.debt.case_id() == &c2)
+            .unwrap();
+        let recover = debt_c2
+            .steps
+            .iter()
+            .find(|s| s.name.as_str() == "recover")
+            .unwrap();
+        assert_eq!(recover.conditions[0].detail, "ci.green failed (1 args)");
+        assert!(recover.conditions[0].met);
+        pay(&mut eng, &c2, &lead, "Retry");
+        assert_eq!(eng.snapshot(&c2).unwrap().state().as_str(), "done");
+        assert_replay_matches(&eng, &lead);
+    }
+
+    #[test]
+    fn computed_expect_false_rules_out_when_true_and_fires_when_false() {
+        let mut eng = Engine::new(
+            computed_expect_false_spec(),
+            MemoryTrailStore::default(),
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+            (Box::new(EqEval), None),
+        )
+        .unwrap();
+        let work = ProtocolName::new("work").unwrap();
+        let skipped = eng
+            .open_case(&work, text(&[("repo", "skip"), ("head", "h1")]))
+            .unwrap()
+            .case_id;
+        assert_eq!(eng.awaited_checks(), Vec::new());
+        assert!(state_debt(&eng.debts(&skipped), &skipped, "lead").is_waiting());
+
+        let active = eng
+            .open_case(&work, text(&[("repo", "api"), ("head", "h2")]))
+            .unwrap()
+            .case_id;
+        assert_eq!(eng.awaited_checks().len(), 1);
+        assert!(!state_debt(&eng.debts(&active), &active, "lead").is_waiting());
+
+        eng.observe_check(
+            &CheckId::new("ci.green").unwrap(),
+            &text(&[("head", "h2")]),
+            CheckOutcome::Failed,
+            None,
+        )
+        .unwrap();
+        assert_eq!(eng.snapshot(&active).unwrap().state().as_str(), "failed");
+        assert_eq!(eng.awaited_checks(), Vec::new());
+
+        let mut replay_eval = EqEval;
+        let replayed =
+            replay_from_store_with(eng.store(), &ValidatorRegistry::new(), &mut replay_eval)
+                .unwrap();
+        assert_eq!(replayed.awaited_checks(), eng.awaited_checks());
+        assert_eq!(
+            replayed.cases().get(&active).unwrap().state().as_str(),
+            "failed"
+        );
+    }
+}

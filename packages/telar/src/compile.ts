@@ -774,6 +774,7 @@ function lowerNeed(
         kind: "check",
         check: id,
         args: lowerArgMap(need.args, `${path}.args`),
+        ...(need.expect === false ? { expect: false } : {}),
         ...guideProp(extra),
       };
     }

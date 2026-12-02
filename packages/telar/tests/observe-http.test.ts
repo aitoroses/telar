@@ -80,6 +80,28 @@ function loadFixtures(): readonly FixtureSuite[] {
   return raw as readonly FixtureSuite[];
 }
 
+function observeCheckRuns(checkRuns: readonly Record<string, unknown>[]) {
+  return githubChecksObserver.observe(
+    {
+      check: "ci.green",
+      args: { head: "abc1234" },
+      params: { owner: "acme", name: "api", required: ["build", "test"] },
+    },
+    netWorld([
+      {
+        path: "/repos/acme/api/commits/abc1234/check-runs",
+        status: 200,
+        body: { check_runs: checkRuns },
+      },
+      {
+        path: "/repos/acme/api/commits/abc1234/status",
+        status: 200,
+        body: { statuses: [] },
+      },
+    ]),
+  );
+}
+
 const fixtures = loadFixtures();
 
 describe("std HTTP observers (github-checks and http-status)", () => {
@@ -273,5 +295,119 @@ describe("std HTTP observers (github-checks and http-status)", () => {
       ],
     }).map((v) => v.rule);
     expect(grantRules).toContain("grant");
+  });
+
+  it("uses the latest check-run per name so reruns supersede earlier failures", () => {
+    const rerunPassedOldestFirst = observeCheckRuns([
+      {
+        id: 100,
+        name: "build",
+        status: "completed",
+        conclusion: "success",
+        html_url: "https://github.com/acme/api/runs/100",
+        started_at: "2026-11-30T10:00:00Z",
+        completed_at: "2026-11-30T10:01:00Z",
+      },
+      {
+        id: 101,
+        name: "test",
+        status: "completed",
+        conclusion: "cancelled",
+        html_url: "https://github.com/acme/api/runs/101",
+        started_at: "2026-11-30T10:00:00Z",
+        completed_at: "2026-11-30T10:15:00Z",
+      },
+      {
+        id: 205,
+        name: "test",
+        status: "completed",
+        conclusion: "success",
+        html_url: "https://github.com/acme/api/runs/205",
+        started_at: "2026-11-30T10:20:00Z",
+        completed_at: "2026-11-30T10:22:00Z",
+      },
+    ]);
+    expect(rerunPassedOldestFirst).toEqual({
+      ok: true,
+      evidence: {
+        refs: [
+          { kind: "check-run", id: "100", url: "https://github.com/acme/api/runs/100" },
+          { kind: "check-run", id: "205", url: "https://github.com/acme/api/runs/205" },
+        ],
+        durationMs: 1320000,
+      },
+    });
+
+    const rerunPassedNewestFirst = observeCheckRuns([
+      {
+        id: 205,
+        name: "test",
+        status: "completed",
+        conclusion: "success",
+        html_url: "https://github.com/acme/api/runs/205",
+      },
+      {
+        id: 101,
+        name: "test",
+        status: "completed",
+        conclusion: "failure",
+        html_url: "https://github.com/acme/api/runs/101",
+      },
+      {
+        id: 100,
+        name: "build",
+        status: "completed",
+        conclusion: "success",
+        html_url: "https://github.com/acme/api/runs/100",
+      },
+    ]);
+    expect(rerunPassedNewestFirst).toEqual({
+      ok: true,
+      evidence: {
+        refs: [
+          { kind: "check-run", id: "205", url: "https://github.com/acme/api/runs/205" },
+          { kind: "check-run", id: "100", url: "https://github.com/acme/api/runs/100" },
+        ],
+      },
+    });
+
+    const rerunInProgress = observeCheckRuns([
+      { id: 100, name: "build", status: "completed", conclusion: "success" },
+      { id: 101, name: "test", status: "completed", conclusion: "failure" },
+      { id: 206, name: "test", status: "in_progress", conclusion: null },
+    ]);
+    expect(rerunInProgress).toEqual({ ok: null });
+
+    const latestFailed = observeCheckRuns([
+      { id: 100, name: "build", status: "completed", conclusion: "success" },
+      { id: 101, name: "test", status: "completed", conclusion: "success" },
+      { id: 207, name: "test", status: "completed", conclusion: "cancelled" },
+    ]);
+    expect(latestFailed).toEqual({
+      ok: false,
+      evidence: {
+        refs: [
+          { kind: "check-run", id: "100" },
+          { kind: "check-run", id: "207" },
+        ],
+      },
+    });
+
+    const byStartedAtFallback = observeCheckRuns([
+      { name: "build", status: "completed", conclusion: "success" },
+      {
+        name: "test",
+        status: "completed",
+        conclusion: "success",
+        started_at: "2026-11-30T10:20:00Z",
+      },
+      {
+        name: "test",
+        status: "completed",
+        conclusion: "timed_out",
+        started_at: "2026-11-30T10:00:00Z",
+      },
+    ]);
+    expect(byStartedAtFallback.ok).toBe(true);
   });
 });

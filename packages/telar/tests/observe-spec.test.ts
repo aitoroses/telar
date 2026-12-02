@@ -3,18 +3,23 @@ import {
   type Check,
   SpecCompileError,
   answer,
+  bound,
   check,
+  checkFailed,
   compile,
   contract,
   defineClass,
   fields,
+  guide,
   installation,
   protocol,
   role,
   step,
   t,
+  withGuide,
 } from "../src/spec.js";
 import { scenario } from "../src/scenario.js";
+import { admitWithTelar } from "./telar-bin.js";
 
 const lead = role("lead", { view: "all" });
 const ops = defineClass("ops", { authorized: [lead] });
@@ -144,5 +149,82 @@ describe("check observe declarations", () => {
       },
     });
     expect(() => makeSpec(both)).toThrow(/both evaluator and observe/);
+  });
+
+  it("omits expect on default check needs and emits expect: false for checkFailed", () => {
+    const ciGreen = check("ci.green", { input: repoHead });
+    const data = fields({
+      repo: t.string({ nonEmpty: true }),
+      head: t.string({ nonEmpty: true }),
+    });
+    const ship = protocol("ship", {
+      states: ["merging", "ci-failed", "done"],
+      start: "merging",
+      final: ["done"],
+      data,
+      steps: [
+        step("merge", {
+          from: "merging",
+          to: "done",
+          needs: [answer(lead, empty), ciGreen({ repo: data.repo, head: data.head })],
+        }),
+        step("ci-failed", {
+          from: "merging",
+          to: "ci-failed",
+          needs: [
+            checkFailed(
+              ciGreen(
+                { repo: data.repo, head: data.head },
+                { guide: (i) => guide`CI failed for ${i.head}` },
+              ),
+            ),
+          ],
+        }),
+        step("retry", {
+          from: "ci-failed",
+          to: "merging",
+          bound: bound("ci-retries", { max: 3, onLimit: lead }),
+          needs: [
+            answer(lead, empty),
+            withGuide(
+              checkFailed(ciGreen({ repo: data.repo, head: data.head })),
+              guide`Retrying ${data.head}`,
+            ),
+          ],
+        }),
+      ],
+    });
+    const spec = compile(
+      installation({
+        name: "check-failed-demo",
+        roles: [lead],
+        classes: [ops],
+        root: ship,
+        protocols: [ship],
+        roster: { seating: {}, caps: {} },
+      }),
+    );
+    const steps = spec.protocols["ship"]?.steps;
+    const mergeCheck = steps?.[0]?.needs[1];
+    const failedCheck = steps?.[1]?.needs[0];
+    const retryCheck = steps?.[2]?.needs[1];
+    expect(mergeCheck).toBeDefined();
+    expect("expect" in (mergeCheck ?? {})).toBe(false);
+    expect(failedCheck).toEqual({
+      kind: "check",
+      check: "ci.green",
+      args: { repo: { $field: "repo" }, head: { $field: "head" } },
+      expect: false,
+      guide: "CI failed for {{head}}",
+    });
+    expect(retryCheck).toEqual({
+      kind: "check",
+      check: "ci.green",
+      args: { repo: { $field: "repo" }, head: { $field: "head" } },
+      expect: false,
+      guide: "Retrying {{head}}",
+    });
+    const { showJson } = admitWithTelar(spec);
+    expect(showJson.length).toBeGreaterThan(0);
   });
 });

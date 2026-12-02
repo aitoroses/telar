@@ -17,6 +17,7 @@ pub(super) struct ResolvedComputed<'a> {
     evaluator: &'a EvaluatorId,
     input: &'a SchemaName,
     args: DataMap,
+    expect: bool,
 }
 
 #[derive(Default)]
@@ -165,12 +166,16 @@ impl From<SelectError> for EngineError {
     }
 }
 
-type RawComputed<'a> = (&'a CheckId, &'a BTreeMap<String, ArgValue>);
+type RawComputed<'a> = (&'a CheckId, &'a BTreeMap<String, ArgValue>, bool);
 
 fn collect_computed<'a>(needs: &'a [NeedSpec], out: &mut Vec<RawComputed<'a>>) {
     for need in needs {
         match need {
-            NeedSpec::Check { check, args } => out.push((check, args)),
+            NeedSpec::Check {
+                check,
+                args,
+                expect,
+            } => out.push((check, args, *expect)),
             NeedSpec::Any { of } => collect_computed(of, out),
             NeedSpec::Answer { .. }
             | NeedSpec::Authorization(_)
@@ -191,7 +196,7 @@ fn resolve_computed<'a>(
     collect_computed(&step.needs, &mut raw);
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    for (check, args) in raw {
+    for (check, args, expect) in raw {
         let Some(decl) = spec.checks().get(check) else {
             continue;
         };
@@ -207,6 +212,7 @@ fn resolve_computed<'a>(
                 evaluator,
                 input: &decl.input_schema,
                 args,
+                expect,
             });
         }
     }
@@ -217,8 +223,11 @@ fn holds_key(rc: &ResolvedComputed<'_>) -> (CheckId, ExactCheckArgs) {
     (rc.check.clone(), ExactCheckArgs(rc.args.clone()))
 }
 
-fn assume_pass(resolved: &[ResolvedComputed<'_>]) -> ComputedHolds {
-    resolved.iter().map(|rc| (holds_key(rc), true)).collect()
+fn assume_expected(resolved: &[ResolvedComputed<'_>]) -> ComputedHolds {
+    resolved
+        .iter()
+        .map(|rc| (holds_key(rc), rc.expect))
+        .collect()
 }
 
 pub(super) fn possible_computed(
@@ -226,7 +235,7 @@ pub(super) fn possible_computed(
     rec: &CaseRecord,
     step: &StepSpec,
 ) -> ComputedHolds {
-    assume_pass(&resolve_computed(spec, rec, step))
+    assume_expected(&resolve_computed(spec, rec, step))
 }
 
 pub(super) fn eval_std_computed(
@@ -239,7 +248,7 @@ pub(super) fn eval_std_computed(
     collect_computed(needs, &mut raw);
     let mut seen = BTreeSet::new();
     let mut holds = ComputedHolds::new();
-    for (check, args) in raw {
+    for (check, args, _) in raw {
         let Some(decl) = spec.checks().get(check) else {
             continue;
         };
@@ -327,7 +336,7 @@ fn holding_steps<'a>(
     for step in proto.steps.iter().filter(|s| s.from == rec.snapshot.state) {
         let resolved = resolve_computed(spec, rec, step);
         let holds = |overlay| step_needs_hold((proto, step), table, case_id, overlay);
-        let assumed = assume_pass(&resolved);
+        let assumed = assume_expected(&resolved);
         if !holds((!assumed.is_empty()).then_some(&assumed)) {
             continue;
         }

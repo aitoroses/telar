@@ -82,6 +82,45 @@ function parseIsoMs(value: unknown): number | undefined {
   return typeof value === "string" ? parseIsoUtc(value) : undefined;
 }
 
+interface LatestCheckRun {
+  readonly state: CheckState;
+  readonly detail: RunDetail;
+  readonly numericId?: string;
+}
+
+function parseNumericId(value: unknown): string | undefined {
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
+    return String(value);
+  }
+  if (typeof value === "string" && /^\d+$/.test(value)) {
+    return value.replace(/^0+(?=\d)/, "");
+  }
+  return undefined;
+}
+
+function compareUnsignedIntStrings(a: string, b: string): number {
+  if (a.length !== b.length) return a.length - b.length;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function isNewerCheckRun(prev: LatestCheckRun, next: LatestCheckRun): boolean {
+  if (
+    prev.numericId !== undefined &&
+    next.numericId !== undefined &&
+    prev.numericId !== next.numericId
+  ) {
+    return compareUnsignedIntStrings(next.numericId, prev.numericId) > 0;
+  }
+  if (
+    prev.detail.startedAtMs !== undefined &&
+    next.detail.startedAtMs !== undefined &&
+    prev.detail.startedAtMs !== next.detail.startedAtMs
+  ) {
+    return next.detail.startedAtMs > prev.detail.startedAtMs;
+  }
+  return true;
+}
+
 function collectCheckRuns(
   doc: Readonly<Record<string, unknown>>,
   states: Map<string, CheckState>,
@@ -89,6 +128,7 @@ function collectCheckRuns(
 ): void {
   const list = doc["check_runs"];
   if (!Array.isArray(list)) return;
+  const latestByName = new Map<string, LatestCheckRun>();
   for (const item of list) {
     if (!isRec(item)) continue;
     const name = item["name"];
@@ -101,18 +141,30 @@ function collectCheckRuns(
         : conclusion === "success" || conclusion === "neutral" || conclusion === "skipped"
           ? "green"
           : "failed";
-    mergeState(states, name, state);
     const runId = jsonId(item["id"]);
+    const numericId = parseNumericId(item["id"]);
     const url = nonEmpty(item["html_url"]) ?? nonEmpty(item["details_url"]);
     const startedAtMs = parseIsoMs(item["started_at"]);
     const completedAtMs = parseIsoMs(item["completed_at"]);
-    runs.push({
-      name,
-      ...(runId !== undefined ? { runId } : {}),
-      ...(url !== undefined ? { url } : {}),
-      ...(startedAtMs !== undefined ? { startedAtMs } : {}),
-      ...(completedAtMs !== undefined ? { completedAtMs } : {}),
-    });
+    const candidate: LatestCheckRun = {
+      state,
+      detail: {
+        name,
+        ...(runId !== undefined ? { runId } : {}),
+        ...(url !== undefined ? { url } : {}),
+        ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+        ...(completedAtMs !== undefined ? { completedAtMs } : {}),
+      },
+      ...(numericId !== undefined ? { numericId } : {}),
+    };
+    const prev = latestByName.get(name);
+    if (prev === undefined || isNewerCheckRun(prev, candidate)) {
+      latestByName.set(name, candidate);
+    }
+  }
+  for (const [name, latest] of latestByName) {
+    mergeState(states, name, latest.state);
+    runs.push(latest.detail);
   }
 }
 

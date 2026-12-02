@@ -265,7 +265,7 @@ pub(super) fn render_need_guide(
     data: &DataMap,
 ) -> Option<String> {
     match need {
-        NeedSpec::Check { check, args } => {
+        NeedSpec::Check { check, args, .. } => {
             let merged = merged_check_data(args, data);
             step.need_guide(path)
                 .map(|g| g.render_lenient(&merged))

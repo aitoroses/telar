@@ -198,6 +198,7 @@ export {
   authorize,
   boundReached,
   casesEnded,
+  checkFailed,
   childrenEnded,
   childrenEndedIn,
   childrenIn,

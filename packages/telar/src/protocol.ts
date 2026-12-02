@@ -415,6 +415,10 @@ export function anyOf(first: Need, second: Need, ...rest: readonly Need[]): Need
   return Object.freeze({ kind: "any-need", of });
 }
 
+export function checkFailed(need: CheckNeedNode): CheckNeedNode {
+  return Object.freeze({ ...need, expect: false });
+}
+
 export function withGuide(need: Need, g: Guide): Need {
   return Object.freeze({ ...need, guide: g.template });
 }

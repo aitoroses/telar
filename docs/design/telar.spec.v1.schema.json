@@ -609,6 +609,7 @@
               "type": "object",
               "additionalProperties": { "$ref": "#/$defs/argValue" }
             },
+            "expect": { "type": "boolean" },
             "guide": { "$ref": "#/$defs/guideText" }
           }
         },

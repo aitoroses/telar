@@ -7,9 +7,9 @@ use super::{
     ComputedHolds, ExactCheckArgs, ReplayError,
 };
 use crate::protocol::{
-    AdmittedRoleAnswerShape, AuthorizationTarget, CaseId, CasesHash, CasesSpec, ChildFilter,
-    ChildrenCondition, ExactJson, FieldName, NeedSpec, ProtocolName, ProtocolSpec, RoleName,
-    SchemaName, SeatLabel, StateName, StepName, StepSpec, cmp_exact_json,
+    AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, CaseId, CasesHash, CasesSpec, CheckId,
+    ChildFilter, ChildrenCondition, ExactJson, FieldName, MessageKindName, NeedSpec, ProtocolName,
+    ProtocolSpec, RoleName, SchemaName, SeatLabel, StateName, StepName, StepSpec, cmp_exact_json,
 };
 use crate::trail::Fact;
 use core::cmp::Ordering;
@@ -70,13 +70,15 @@ pub(super) fn eval_need(
         return Ok(false);
     };
     match need {
-        NeedSpec::Check { check, args } => {
-            Ok(resolve_args(args, &rec.snapshot.data).is_some_and(|r| {
-                let key = (check.clone(), ExactCheckArgs(r));
-                rec.observations.get(&key) == Some(&true)
-                    || inputs.computed.is_some_and(|c| c.get(&key) == Some(&true))
-            }))
-        }
+        NeedSpec::Check {
+            check,
+            args,
+            expect,
+        } => Ok(eval_check_need(
+            rec,
+            inputs.computed,
+            (check, args, *expect),
+        )),
         NeedSpec::Any { of } => {
             eval_any_need((proto, step_from), of, table, (case_id, inputs), used)
         }
@@ -105,17 +107,41 @@ pub(super) fn eval_need(
         NeedSpec::Message {
             message_kind,
             from_roles,
-        } => {
-            let ok = inputs.message.is_some_and(|m| {
-                &m.message_kind == message_kind
-                    && m.from_role.as_ref().is_some_and(|r| from_roles.contains(r))
-            });
-            used.0 |= if ok { USED_MSG } else { 0 };
-            Ok(ok)
-        }
+        } => Ok(eval_message_need(
+            inputs.message,
+            (message_kind, from_roles),
+            used,
+        )),
         NeedSpec::BoundReached { step } => Ok(bound_reached_met(proto, rec, step)),
         NeedSpec::CasesEnded { field } => Ok(cases_ended_met(table, rec, field)),
     }
+}
+
+type CheckNeed<'a> = (&'a CheckId, &'a BTreeMap<String, ArgValue>, bool);
+
+fn eval_check_need(
+    rec: &CaseRecord,
+    computed: Option<&ComputedHolds>,
+    (check, args, expect): CheckNeed<'_>,
+) -> bool {
+    resolve_args(args, &rec.snapshot.data).is_some_and(|r| {
+        let key = (check.clone(), ExactCheckArgs(r));
+        rec.observations.get(&key) == Some(&expect)
+            || computed.is_some_and(|c| c.get(&key) == Some(&expect))
+    })
+}
+
+fn eval_message_need(
+    message: Option<&BatchMessage>,
+    (message_kind, from_roles): (&MessageKindName, &[RoleName]),
+    used: &mut UsedNeeds,
+) -> bool {
+    let ok = message.is_some_and(|m| {
+        &m.message_kind == message_kind
+            && m.from_role.as_ref().is_some_and(|r| from_roles.contains(r))
+    });
+    used.0 |= if ok { USED_MSG } else { 0 };
+    ok
 }
 
 fn eval_any_need(
