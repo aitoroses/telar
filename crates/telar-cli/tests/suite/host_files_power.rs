@@ -196,4 +196,46 @@ export const {{ declare, call }} = acme;
             assert!(!outside.join("pwn.txt").exists(), "{tag}");
         }
     }
+
+    #[test]
+    fn host_provisions_legacy_dot_root_while_files_grant_refuses_dot() {
+        let legacy_inst = installation(
+            "",
+            r#"roots: [{ root: "." }]"#,
+            r#"return { ref: "r-dot", state: "working", holder: { summary: "ok" } };"#,
+        );
+        let w = World::new("host-legacy-dot-root", &legacy_inst, CONFIG);
+        w.telar().arg("check").assert().code(0);
+        w.telar().args(["host", "--once"]).assert().code(0);
+        assert_eq!(w.last_holder()["summary"], json!("ok"));
+        assert!(w.xdg[2].join("telar/acme/roots").is_dir());
+
+        let bad_files_inst = installation(
+            r#""files""#,
+            r#"roots: [{ root: "." }], files: [{ root: "." }]"#,
+            r#"return { ref: "r-bad", state: "idle" };"#,
+        );
+        let root = scratch("host-files-dot-refused").unwrap();
+        let dir = root.join("team");
+        let xdg = [root.join("c"), root.join("d"), root.join("s")];
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("installation.ts"), bad_files_inst).unwrap();
+        let cfg = format!(
+            "import {{ acme as i }} from \"./installation.ts\";\nexport default i.config({{{CONFIG}}} as never);\n"
+        );
+        fs::write(dir.join("telar.config.ts"), cfg).unwrap();
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
+        let out = cmd
+            .current_dir(&dir)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("XDG_CONFIG_HOME", &xdg[0])
+            .env("XDG_DATA_HOME", &xdg[1])
+            .env("XDG_STATE_HOME", &xdg[2])
+            .arg("check")
+            .assert()
+            .failure();
+        let stderr = String::from_utf8_lossy(&out.get_output().stderr);
+        assert!(stderr.contains("must name a subdirectory"), "{stderr}");
+    }
 }

@@ -261,6 +261,14 @@ fn convert_files_grants(
                     "files grant on root \"config\" only allows mode \"read\"",
                 ));
             }
+        } else if item.root.split('/').all(|seg| seg.is_empty() || seg == ".") {
+            problems.push(schema_err(
+                &format!("{path}.root"),
+                format!(
+                    "files grant root {:?} must name a subdirectory under {base}.roots",
+                    item.root
+                ),
+            ));
         } else if !declared.contains(item.root.as_str()) {
             problems.push(schema_err(
                 &format!("{path}.root"),

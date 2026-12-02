@@ -165,5 +165,11 @@ describe("compile() files grants", () => {
         files: [{ root: "workspaces" }, { root: "workspaces", mode: "read" }],
       }),
     ).toThrow(/duplicate files grant/);
+    expect(() =>
+      compileWithGrants({
+        roots: [{ root: "." }],
+        files: [{ root: "." }],
+      }),
+    ).toThrow(/must name a subdirectory/);
   });
 });

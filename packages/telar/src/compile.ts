@@ -1355,6 +1355,11 @@ function lowerFilesGrants(
       if (effectiveMode !== "read") {
         fail(`${entryPath}.mode`, 'files grant on root "config" only allows mode "read"');
       }
+    } else if (item.root.split("/").every((seg) => seg === "" || seg === ".")) {
+      fail(
+        `${entryPath}.root`,
+        `files grant root ${JSON.stringify(item.root)} must name a subdirectory under ${path}.roots`,
+      );
     } else if (!declaredRoots.has(item.root)) {
       fail(
         `${entryPath}.root`,

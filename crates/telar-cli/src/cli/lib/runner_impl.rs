@@ -486,7 +486,12 @@ fn create_granted_roots(config: &HostConfig, granted: &Path) -> Result<(), Strin
     let base = files_for_dir(granted)?;
     for grants in config.spec.roster().grants.values() {
         for decl in &grants.roots {
-            base.ensure_subroot(&decl.root).map_err(|e| {
+            let result = if decl.root.split('/').all(|seg| seg.is_empty() || seg == ".") {
+                base.ensure_root()
+            } else {
+                base.ensure_subroot(&decl.root).map(|_| ())
+            };
+            result.map_err(|e| {
                 format!(
                     "HOME_ERROR: cannot create granted root {:?}: {e}",
                     decl.root

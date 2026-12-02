@@ -387,6 +387,14 @@ mod tests {
                 "invalid mode",
                 r#"{"acme":{"roots":[{"root":"workspaces"}],"files":[{"root":"workspaces","mode":"write"}]}}"#,
             ),
+            (
+                "dot root in files",
+                r#"{"acme":{"roots":[{"root":"."}],"files":[{"root":"."}]}}"#,
+            ),
+            (
+                "dot-slash root in files",
+                r#"{"acme":{"roots":[{"root":"./."}],"files":[{"root":"./."}]}}"#,
+            ),
         ] {
             let err = StoredInstallationSpec::from_json_str(&spec_with_grants(bad))
                 .unwrap()
