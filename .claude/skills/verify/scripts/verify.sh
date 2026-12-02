@@ -2,21 +2,22 @@
 set -euo pipefail
 
 resolve_target() {
+    local dir=""
     if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-        printf '%s\n' "$CARGO_TARGET_DIR"
-        return
-    fi
-    if command -v cargo >/dev/null && command -v jq >/dev/null; then
-        local meta dir
-        if meta="$(cargo metadata --format-version 1 --no-deps --locked --manifest-path "$root/Cargo.toml" 2>/dev/null)"; then
+        dir="$CARGO_TARGET_DIR"
+    elif command -v cargo >/dev/null && command -v jq >/dev/null; then
+        local meta
+        if meta="$(cd "$root" && env -u CARGO_TARGET_DIR cargo metadata --format-version 1 --no-deps --locked 2>/dev/null)"; then
             dir="$(jq -r '.target_directory // empty' <<<"$meta" 2>/dev/null || true)"
-            if [ -n "$dir" ]; then
-                printf '%s\n' "$dir"
-                return
-            fi
         fi
     fi
-    printf '%s\n' "$root/target"
+    if [ -z "$dir" ]; then
+        dir="$root/target"
+    fi
+    case "$dir" in
+        /*) printf '%s\n' "$dir" ;;
+        *) printf '%s\n' "$root/$dir" ;;
+    esac
 }
 
 root="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
@@ -36,7 +37,13 @@ scratch_of() {
 }
 
 cmd_build() {
-    cargo build --quiet --locked -p telar-cli --manifest-path "$root/Cargo.toml"
+    (
+        cd "$root"
+        if [ -z "${CARGO_TARGET_DIR:-}" ]; then
+            unset CARGO_TARGET_DIR
+        fi
+        cargo build --quiet --locked -p telar-cli
+    )
     touch "$bin"
     "$bin" --version
 }
@@ -47,7 +54,7 @@ cmd_doctor() {
         command -v "$tool" >/dev/null || { echo "MISSING tool $tool"; problems=1; }
     done
     [ "$problems" -eq 0 ] || exit 1
-    pkgid="$(cargo pkgid --offline --manifest-path "$root/Cargo.toml" -p telar-cli)"
+    pkgid="$(cd "$root" && env -u CARGO_TARGET_DIR cargo pkgid --offline -p telar-cli)"
     want="telar ${pkgid##*[#@]}"
     if [ ! -x "$bin" ]; then
         echo "MISSING binary $bin: run verify.sh build"

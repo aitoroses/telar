@@ -1,7 +1,7 @@
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { resolveCargoTargetDir, resolveTelarBin } from "./global-setup.js";
+import { ensureTelarBin, resolveCargoTargetDir, resolveTelarBin } from "./global-setup.js";
 import { withScratchDir } from "./telar-bin.js";
 
 describe("resolveTelarBin", () => {
@@ -141,5 +141,57 @@ describe("resolveTelarBin", () => {
         readCargoMetadata: () => JSON.stringify({ target_directory: "" }),
       }),
     ).toBe(expected);
+  });
+});
+
+describe("ensureTelarBin", () => {
+  const repoRoot = "/workspace/telar";
+
+  it("strips empty CARGO_TARGET_DIR when building a missing binary", () => {
+    const buildTelar = vi.fn<(repoRoot: string, env: NodeJS.ProcessEnv) => void>();
+    const bin = ensureTelarBin({
+      repoRoot,
+      env: { PATH: "/usr/bin", CARGO_TARGET_DIR: "" },
+      platform: "linux",
+      exists: () => false,
+      readCargoMetadata: () => JSON.stringify({ target_directory: "/meta/target" }),
+      buildTelar,
+    });
+    expect(bin).toBe(join("/meta/target", "debug", "telar"));
+    expect(buildTelar).toHaveBeenCalledTimes(1);
+    const call = buildTelar.mock.calls[0];
+    expect(call?.[0]).toBe(repoRoot);
+    expect(call?.[1]).toEqual({ PATH: "/usr/bin" });
+    expect(call?.[1] !== undefined && "CARGO_TARGET_DIR" in call[1]).toBe(false);
+  });
+
+  it("preserves non-empty CARGO_TARGET_DIR when building a missing binary", () => {
+    const buildTelar = vi.fn();
+    const bin = ensureTelarBin({
+      repoRoot,
+      env: { PATH: "/usr/bin", CARGO_TARGET_DIR: "/shared/target" },
+      platform: "linux",
+      exists: () => false,
+      buildTelar,
+    });
+    expect(bin).toBe(join("/shared/target", "debug", "telar"));
+    expect(buildTelar).toHaveBeenCalledWith(repoRoot, {
+      PATH: "/usr/bin",
+      CARGO_TARGET_DIR: "/shared/target",
+    });
+  });
+
+  it("skips cargo build when the resolved binary already exists", () => {
+    const buildTelar = vi.fn();
+    const bin = ensureTelarBin({
+      repoRoot,
+      env: { CARGO_TARGET_DIR: "" },
+      platform: "linux",
+      exists: (path) => path === join("/meta/target", "debug", "telar"),
+      readCargoMetadata: () => JSON.stringify({ target_directory: "/meta/target" }),
+      buildTelar,
+    });
+    expect(bin).toBe(join("/meta/target", "debug", "telar"));
+    expect(buildTelar).not.toHaveBeenCalled();
   });
 });

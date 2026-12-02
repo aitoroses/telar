@@ -24,15 +24,32 @@ export interface ResolveTelarBinOptions extends ResolveCargoTargetDirOptions {
   readonly exists?: (path: string) => boolean;
 }
 
+export interface EnsureTelarBinOptions extends ResolveTelarBinOptions {
+  readonly buildTelar?: (repoRoot: string, env: NodeJS.ProcessEnv) => void;
+}
+
+function normalizedCargoEnv(env: Readonly<Record<string, string | undefined>>): NodeJS.ProcessEnv {
+  const fromTargetEnv = env["CARGO_TARGET_DIR"];
+  if (fromTargetEnv !== undefined && fromTargetEnv.length > 0) {
+    return { ...env };
+  }
+  return Object.fromEntries(Object.entries(env).filter(([key]) => key !== "CARGO_TARGET_DIR"));
+}
+
 function readCargoMetadataFromCli(repoRoot: string): string {
-  const env: NodeJS.ProcessEnv = Object.fromEntries(
-    Object.entries(process.env).filter(([key]) => key !== "CARGO_TARGET_DIR"),
-  );
   return execFileSync("cargo", ["metadata", "--format-version", "1", "--no-deps", "--locked"], {
     cwd: repoRoot,
-    env,
+    env: normalizedCargoEnv({ ...process.env, CARGO_TARGET_DIR: undefined }),
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+function buildTelarFromCli(repoRoot: string, env: NodeJS.ProcessEnv): void {
+  execFileSync("cargo", ["build", "--locked", "-p", "telar-cli"], {
+    cwd: repoRoot,
+    env,
+    stdio: "pipe",
   });
 }
 
@@ -76,13 +93,18 @@ export function resolveTelarBin(options: ResolveTelarBinOptions = {}): string {
   return join(resolveCargoTargetDir(options), "debug", binaryName);
 }
 
-export function setup(project: TestProject): void {
-  const candidate = resolveTelarBin();
-  if (!existsSync(candidate)) {
-    execFileSync("cargo", ["build", "--locked", "-p", "telar-cli"], {
-      cwd: REPO_ROOT,
-      stdio: "pipe",
-    });
+export function ensureTelarBin(options: EnsureTelarBinOptions = {}): string {
+  const repoRoot = options.repoRoot ?? REPO_ROOT;
+  const env = options.env ?? process.env;
+  const exists = options.exists ?? existsSync;
+  const candidate = resolveTelarBin(options);
+  if (!exists(candidate)) {
+    const buildTelar = options.buildTelar ?? buildTelarFromCli;
+    buildTelar(repoRoot, normalizedCargoEnv(env));
   }
-  project.provide("telarBin", candidate);
+  return candidate;
+}
+
+export function setup(project: TestProject): void {
+  project.provide("telarBin", ensureTelarBin());
 }
