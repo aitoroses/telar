@@ -148,7 +148,7 @@ Validates `raw` against a `StandardSchema` v1 validator, returning `{ ok: true, 
 
 ### `mergeSeating`
 ```ts
-import { mergeSeating, type AnyRunner, type Runner, type Seating } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type R = readonly [Runner<"a/runner/r/1", { readonly m: string }>]; mergeSeating satisfies <const Runners extends readonly AnyRunner[] = readonly []>(defaults: Seating<Runners> | undefined, team: Seating<Runners> | undefined) => Seating<Runners> | undefined; export const check: [Eq<Parameters<typeof mergeSeating<R>>, [defaults: Seating<R> | undefined, team: Seating<R> | undefined]>, Eq<ReturnType<typeof mergeSeating<R>>, Seating<R> | undefined>] = [true, true];
+import { mergeSeating, type AnyRunner, type RoleSeatingBase, type Seating } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type RuntimeSeating = { readonly runner?: string | undefined; readonly options?: unknown; readonly roles?: Readonly<Record<string, RoleSeatingBase & { readonly runner?: string | undefined; readonly options?: unknown }>> | undefined }; export const check: Eq<typeof mergeSeating, { <const Runners extends readonly AnyRunner[] = readonly []>(defaults: Seating<Runners> | undefined, team: Seating<Runners> | undefined): Seating<Runners> | undefined; (defaults: RuntimeSeating | undefined, team: RuntimeSeating | undefined): RuntimeSeating | undefined }> = true;
 ```
 Merges installation default [`Seating`](#seating) under team overrides, combining top-level and per-role `options` objects shallowly. See [Seat](../learn/03-roles-seats-and-views.md#seat) and [Runner](../learn/04-world-and-powers.md#runner).
 
