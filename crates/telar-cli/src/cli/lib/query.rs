@@ -1,11 +1,12 @@
 use super::Streams;
 use super::configuration::installation_call_with;
-use super::context::Context;
+use super::context::{Context, authorize_cross_instance};
 use super::home::{CliEnv, InstallationHome, TRAIL_FILE, files_for_dir};
 use super::installation::verified_installation_in;
 use super::js_transport::JsTransport;
 use super::read_model::{Now, select_with_read_model};
 use super::refusal::{cli_refusal, render_refusal};
+use super::table::{OutputFormat, render_query_all_table, wants_json};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
@@ -17,8 +18,46 @@ use telar_powers::process::{CallDeadline, ExitCode};
 use telar_store::sqlite::{SelectError, SqliteTrailStore};
 
 const FIX: &str = "Run telar query <name> [<arg>...] with a query the installation declares.";
+const QUERY_USAGE: &str = "usage: telar query [--all] [--json] <name> [<arg>...]";
 
 pub(super) type QueryFailure = (&'static str, String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum QueryScope {
+    Single,
+    All,
+}
+
+pub(super) struct QueryArgs {
+    pub scope: QueryScope,
+    pub format: OutputFormat,
+    pub name: String,
+    pub args: Vec<String>,
+}
+
+pub(super) fn parse_query_args(rest: &[String]) -> Result<QueryArgs, String> {
+    let (mut scope, mut format) = (QueryScope::Single, OutputFormat::Auto);
+    let mut name: Option<String> = None;
+    let mut query_args = Vec::new();
+    for arg in rest {
+        match arg.as_str() {
+            "--all" if name.is_none() && scope == QueryScope::Single => scope = QueryScope::All,
+            "--json" if format == OutputFormat::Auto => format = OutputFormat::Json,
+            other if other.starts_with('-') => return Err(String::from(QUERY_USAGE)),
+            other if name.is_none() => name = Some(other.to_owned()),
+            other => query_args.push(other.to_owned()),
+        }
+    }
+    let Some(name) = name else {
+        return Err(String::from(QUERY_USAGE));
+    };
+    Ok(QueryArgs {
+        scope,
+        format,
+        name,
+        args: query_args,
+    })
+}
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -35,15 +74,18 @@ enum Resolved {
 }
 
 pub(super) fn cmd_query<O: Write, E: Write>(
-    name: &str,
-    args: &[String],
+    query: &QueryArgs,
     (context, dir): (&Context, &Path),
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    match run_query(name, args, (context, dir), cli_env) {
+    match run_query(&query.name, &query.args, (context, dir), cli_env) {
         Ok(rows) => {
-            writeln!(streams.out, "{}", json!({ "query": name, "rows": rows }))?;
+            writeln!(
+                streams.out,
+                "{}",
+                json!({ "query": query.name, "rows": rows })
+            )?;
             Ok(ExitCode::SUCCESS)
         }
         Err(refusal) => {
@@ -51,6 +93,89 @@ pub(super) fn cmd_query<O: Write, E: Write>(
             Ok(ExitCode::from(1))
         }
     }
+}
+
+pub(super) fn cmd_query_all<O: Write, E: Write>(
+    query: &QueryArgs,
+    cli_env: &CliEnv,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    match run_query_all(query, cli_env) {
+        Ok(rendered) => {
+            writeln!(streams.out, "{rendered}")?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(refusal) => {
+            writeln!(streams.err, "{}", render_refusal(&refusal))?;
+            Ok(ExitCode::from(1))
+        }
+    }
+}
+
+fn run_query_all(query: &QueryArgs, cli_env: &CliEnv) -> Result<String, Refusal> {
+    authorize_cross_instance(cli_env)?;
+    let registered = InstallationHome::list_registered(cli_env)
+        .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check HOME and the XDG directories."))?;
+    let mut rows = Vec::new();
+    let mut skipped = Vec::new();
+    for reg in registered {
+        if !reg.home.has_trail() {
+            skipped.push(json!({ "instance": reg.home.name, "reason": "NO_TRAIL" }));
+            continue;
+        }
+        let ctx = QueryContext {
+            home: reg.home.clone(),
+            principal: Principal::Installation,
+        };
+        match run_query_in(&query.name, &query.args, &ctx, &reg.config_dir) {
+            Ok(decoded) => append_instance_rows(&reg.home.name, decoded, &mut rows),
+            Err(refusal) if matches!(refusal.code(), "UNKNOWN_QUERY" | "NO_TRAIL") => {
+                skipped.push(json!({ "instance": reg.home.name, "reason": refusal.code() }));
+            }
+            Err(refusal) => return Err(refusal),
+        }
+    }
+    if wants_json(query.format, cli_env.terminal) {
+        Ok(json!({ "query": query.name, "rows": rows, "skipped": skipped }).to_string())
+    } else {
+        Ok(render_query_all_table(&query.name, &rows, &skipped))
+    }
+}
+
+fn append_instance_rows(instance: &str, decoded: Value, out: &mut Vec<Value>) {
+    let items = match decoded {
+        Value::Array(items) => items,
+        other @ (Value::Null
+        | Value::Bool(_)
+        | Value::Number(_)
+        | Value::String(_)
+        | Value::Object(_)) => vec![other],
+    };
+    for item in items {
+        out.push(attach_instance_field(instance, item));
+    }
+}
+
+fn attach_instance_field(instance: &str, item: Value) -> Value {
+    let mut map = Map::new();
+    map.insert(String::from("instance"), json!(instance));
+    match item {
+        Value::Object(fields) => {
+            for (k, v) in fields {
+                if k != "instance" {
+                    map.insert(k, v);
+                }
+            }
+        }
+        other @ (Value::Null
+        | Value::Bool(_)
+        | Value::Number(_)
+        | Value::String(_)
+        | Value::Array(_)) => {
+            map.insert(String::from("value"), other);
+        }
+    }
+    Value::Object(map)
 }
 
 fn failure((code, message): QueryFailure) -> Refusal {
@@ -91,6 +216,15 @@ fn run_query(
     cli_env: &CliEnv,
 ) -> Result<Value, Refusal> {
     let context = query_context(resolved, cli_env)?;
+    run_query_in(name, args, &context, dir)
+}
+
+fn run_query_in(
+    name: &str,
+    args: &[String],
+    context: &QueryContext,
+    dir: &Path,
+) -> Result<Value, Refusal> {
     let failed = |message: String| failure(("QUERY_FAILED", message));
     let verified = verified_installation_in(dir);
     let Some((_, module)) = verified.map_err(|r| failed(render_refusal(&r)))? else {
@@ -113,7 +247,7 @@ fn run_query(
             return Err(cli_refusal(refusal_code(&code), message, fix));
         }
     };
-    let rows = select(&context, &sql, &params)?;
+    let rows = select(context, &sql, &params)?;
     installation_call_with(
         &mut transport,
         "install:query-rows",

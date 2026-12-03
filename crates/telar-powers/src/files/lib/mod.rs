@@ -125,6 +125,23 @@ impl FilesPower {
         })
     }
 
+    pub fn append_string(&self, relative_path: &str, content: &str) -> Result<(), FilesError> {
+        let rel = parse_relative_path(relative_path)?;
+        reject_if_symlink(&self.root)?;
+        let canonical_root = canonical_root_dir(&self.root)?;
+        let target = prepare_sqlite_target(&canonical_root, &rel, relative_path)?;
+        reject_if_symlink(&target)?;
+        let io = |err: io::Error| FilesError::Io {
+            message: err.to_string(),
+        };
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&target)
+            .map_err(io)?;
+        file.write_all(content.as_bytes()).map_err(io)
+    }
+
     pub fn try_lock(&self, relative_path: &str) -> Result<Option<HeldLock>, FilesError> {
         let rel = parse_relative_path(relative_path)?;
         let canonical_root = canonical_root_dir(&self.root)?;
@@ -263,6 +280,33 @@ impl FilesPower {
                 message: err.to_string(),
             })?;
             if !meta.is_dir()
+                && !meta.file_type().is_symlink()
+                && let Some(name) = entry.file_name().to_str()
+            {
+                names.push(name.to_owned());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    pub fn list_subdirs(&self, relative_path: &str) -> Result<Vec<String>, FilesError> {
+        let Some(canonical_root) = canonical_root_if_present(&self.root)? else {
+            return Ok(Vec::new());
+        };
+        let (target, _) = match resolve_entry_under_root(&canonical_root, relative_path) {
+            Ok(pair) => pair,
+            Err(FilesError::NotFound { .. }) => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        let io = |err: io::Error| FilesError::Io {
+            message: err.to_string(),
+        };
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&target).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let meta = fs::symlink_metadata(entry.path()).map_err(io)?;
+            if meta.is_dir()
                 && !meta.file_type().is_symlink()
                 && let Some(name) = entry.file_name().to_str()
             {

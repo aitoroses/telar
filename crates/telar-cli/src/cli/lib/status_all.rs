@@ -1,0 +1,283 @@
+use super::context::authorize_cross_instance;
+use super::home::{CliEnv, HostLastError, InstallationHome, PauseState, RegisteredInstance};
+use super::host::mint_clock_power;
+use super::query::open_readonly_store;
+use super::refusal::cli_refusal;
+use super::table::{OutputFormat, format_age, render_table, truncate_cell, wants_json};
+use super::{default_evaluators, default_validators};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use telar_core::case::{OpenDebt, Refusal, replay_from_store_with};
+use telar_core::seat::SeatHolder;
+use telar_core::world::{Clock, TimestampMs};
+
+struct InstanceStatus {
+    instance: String,
+    config_dir: PathBuf,
+    host_status: &'static str,
+    last_pass_at: Option<i64>,
+    last_error: Option<HostLastError>,
+    waiting_debts: usize,
+    stuck_seats: Vec<Value>,
+    seats: Vec<Value>,
+}
+
+struct TrailSummary {
+    waiting_debts: usize,
+    stuck_seats: Vec<Value>,
+    seats: Vec<Value>,
+    error: Option<HostLastError>,
+}
+
+pub(super) fn cmd_status_all(format: OutputFormat, cli_env: &CliEnv) -> Result<String, Refusal> {
+    authorize_cross_instance(cli_env)?;
+    let registered = InstallationHome::list_registered(cli_env)
+        .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check HOME and the XDG directories."))?;
+    let items: Vec<InstanceStatus> = registered.iter().map(inspect_instance).collect();
+    if wants_json(format, cli_env.terminal) {
+        let rows: Vec<Value> = items.iter().map(instance_status_json).collect();
+        return Ok(json!({ "instances": rows }).to_string());
+    }
+    let now_ms = mint_clock_power().map_or(0, |clock| clock.now_utc_ms().as_i64());
+    Ok(render_status_all_table(&items, now_ms))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LockState {
+    Held,
+    Free,
+}
+
+fn inspect_instance(reg: &RegisteredInstance) -> InstanceStatus {
+    let lock = if reg.home.is_host_running().unwrap_or(false) {
+        LockState::Held
+    } else {
+        LockState::Free
+    };
+    let last_pass_at = reg
+        .home
+        .read_last_pass()
+        .ok()
+        .flatten()
+        .map(TimestampMs::as_i64);
+    let mut last_error = reg.home.read_last_error().ok().flatten();
+    let trail = inspect_trail(&reg.home);
+    if last_error.is_none() {
+        last_error = trail.error;
+    }
+    let host_status = classify_host_status(reg.paused, lock, last_error.as_ref());
+    InstanceStatus {
+        instance: reg.home.name.clone(),
+        config_dir: reg.config_dir.clone(),
+        host_status,
+        last_pass_at,
+        last_error,
+        waiting_debts: trail.waiting_debts,
+        stuck_seats: trail.stuck_seats,
+        seats: trail.seats,
+    }
+}
+
+fn classify_host_status(
+    paused: PauseState,
+    lock: LockState,
+    last_error: Option<&HostLastError>,
+) -> &'static str {
+    if paused == PauseState::Paused {
+        "paused"
+    } else if last_error.is_some() {
+        "error"
+    } else if lock == LockState::Held {
+        "running"
+    } else {
+        "stopped"
+    }
+}
+
+fn inspect_trail(home: &InstallationHome) -> TrailSummary {
+    if !home.has_trail() {
+        return TrailSummary {
+            waiting_debts: 0,
+            stuck_seats: Vec::new(),
+            seats: Vec::new(),
+            error: None,
+        };
+    }
+    let store = match open_readonly_store(home) {
+        Ok(store) => store,
+        Err((code, message)) => return trail_error(code, message),
+    };
+    let world =
+        match replay_from_store_with(&store, &default_validators(), &mut default_evaluators()) {
+            Ok(world) => world,
+            Err(err) => return trail_error("REPLAY_ERROR", err.to_string()),
+        };
+    let waiting_debts = world
+        .cases()
+        .keys()
+        .flat_map(|cid| world.debts(cid))
+        .filter(|debt| OpenDebt::is_waiting(debt))
+        .count();
+    let mut active_ids = BTreeSet::new();
+    let mut seats = Vec::new();
+    for (id, rec) in world.seats() {
+        if rec.as_active().is_none() {
+            continue;
+        }
+        active_ids.insert(id.as_str().to_owned());
+        seats.push(json!({
+            "seat": id.as_str(),
+            "role": rec.role().as_str(),
+            "holder": holder_value(rec.holder()),
+        }));
+    }
+    let stuck_seats = home
+        .read_stuck_seats(&active_ids)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|rec| json!({"seat": rec.seat, "thread": rec.thread, "digest": rec.digest}))
+        .collect();
+    TrailSummary {
+        waiting_debts,
+        stuck_seats,
+        seats,
+        error: None,
+    }
+}
+
+fn trail_error(code: &str, message: String) -> TrailSummary {
+    TrailSummary {
+        waiting_debts: 0,
+        stuck_seats: Vec::new(),
+        seats: Vec::new(),
+        error: Some(HostLastError {
+            at: 0,
+            code: code.to_owned(),
+            message,
+        }),
+    }
+}
+
+fn holder_value(holder: &SeatHolder) -> Value {
+    let map: Map<String, Value> = holder
+        .iter()
+        .map(|(k, v)| (k.as_str().to_owned(), json!(v.as_str())))
+        .collect();
+    Value::Object(map)
+}
+
+fn instance_status_json(item: &InstanceStatus) -> Value {
+    let mut map = Map::new();
+    map.insert(String::from("instance"), json!(item.instance));
+    map.insert(String::from("configDir"), json!(item.config_dir));
+    map.insert(String::from("hostStatus"), json!(item.host_status));
+    map.insert(String::from("lastPassAt"), json!(item.last_pass_at));
+    if let Some(err) = &item.last_error {
+        map.insert(String::from("lastError"), json!(err));
+    }
+    map.insert(String::from("waitingDebts"), json!(item.waiting_debts));
+    map.insert(
+        String::from("stuckSeats"),
+        Value::Array(item.stuck_seats.clone()),
+    );
+    map.insert(String::from("seats"), Value::Array(item.seats.clone()));
+    Value::Object(map)
+}
+
+fn render_status_all_table(items: &[InstanceStatus], now_ms: i64) -> String {
+    if items.is_empty() {
+        return String::from("No registered instances.");
+    }
+    let headers = ["INSTANCE", "HOST", "LAST PASS", "WAITING", "SEATS", "ERROR"];
+    let rows: Vec<Vec<String>> = items
+        .iter()
+        .map(|item| status_table_row(item, now_ms))
+        .collect();
+    render_table(&headers, &rows)
+}
+
+fn status_table_row(item: &InstanceStatus, now_ms: i64) -> Vec<String> {
+    let last_pass = item
+        .last_pass_at
+        .map_or_else(|| String::from("-"), |at| format_age(now_ms, at));
+    let seats = if item.stuck_seats.is_empty() {
+        item.seats.len().to_string()
+    } else {
+        format!("{} ({} stuck)", item.seats.len(), item.stuck_seats.len())
+    };
+    let error = item.last_error.as_ref().map_or_else(
+        || String::from("-"),
+        |err| truncate_cell(&format!("{}: {}", err.code, err.message), 50),
+    );
+    vec![
+        item.instance.clone(),
+        item.host_status.to_owned(),
+        last_pass,
+        item.waiting_debts.to_string(),
+        seats,
+        error,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cmd_status_all;
+    use crate::cli::lib::home::{
+        CliEnv, HostLastError, InstallationHome, PauseState, TerminalMode,
+    };
+    use crate::cli::lib::table::OutputFormat;
+    use serde_json::Value;
+    use telar_scratch::scratch;
+
+    #[test]
+    fn status_all_renders_tty_table_and_json_flag_overrides_tty() {
+        let root = scratch("status-all-tty").unwrap();
+        let env = CliEnv {
+            xdg_config_home: Some(root.join("config").to_str().unwrap().to_owned()),
+            xdg_data_home: Some(root.join("data").to_str().unwrap().to_owned()),
+            xdg_state_home: Some(root.join("state").to_str().unwrap().to_owned()),
+            home: None,
+            telar_seat: None,
+            cwd: None,
+            explicit_instance: None,
+            terminal: TerminalMode::Tty,
+        };
+        let alpha = InstallationHome::resolve("alpha", &env).unwrap();
+        alpha.ensure_created(&root.join("team-alpha")).unwrap();
+        let beta = InstallationHome::resolve("beta", &env).unwrap();
+        beta.ensure_created(&root.join("team-beta")).unwrap();
+        beta.set_paused(PauseState::Paused).unwrap();
+        alpha
+            .write_last_error(&HostLastError {
+                at: 1_700_000_000_000,
+                code: String::from("CONFIG_TYPES"),
+                message: String::from("bad config"),
+            })
+            .unwrap();
+
+        let table = cmd_status_all(OutputFormat::Auto, &env).unwrap();
+        assert!(
+            table.contains("INSTANCE")
+                && table.contains("HOST")
+                && table.contains("LAST PASS")
+                && table.contains("WAITING")
+                && table.contains("SEATS")
+                && table.contains("ERROR"),
+            "{table}"
+        );
+        assert!(
+            table.contains("alpha") && table.contains("error"),
+            "{table}"
+        );
+        assert!(
+            table.contains("beta") && table.contains("paused"),
+            "{table}"
+        );
+
+        let raw_json = cmd_status_all(OutputFormat::Json, &env).unwrap();
+        let parsed: Value = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(parsed["instances"][0]["hostStatus"], "error");
+        assert_eq!(parsed["instances"][1]["hostStatus"], "paused");
+    }
+}

@@ -196,4 +196,35 @@ mod tests {
         let power = ClockPower::from_grant(grant).unwrap();
         assert!(power.now_utc_ms().as_i64() > 1_700_000_000_000);
     }
+
+    #[test]
+    fn list_subdirs_returns_sorted_real_directories_and_skips_files_and_symlinks() {
+        let dir = scratch("files-list-subdirs").unwrap();
+        let outside = scratch("files-list-subdirs-outside").unwrap();
+        fs::create_dir_all(dir.join("beta")).unwrap();
+        fs::create_dir_all(dir.join("alpha")).unwrap();
+        fs::write(dir.join("context.json"), "{}\n").unwrap();
+        #[cfg(unix)]
+        symlink(outside.as_ref(), dir.join("linked")).unwrap();
+
+        let files = files_power_for(&dir);
+        assert_eq!(
+            files.list_subdirs(".").unwrap(),
+            vec![String::from("alpha"), String::from("beta")]
+        );
+        let missing_root = dir.join("absent");
+        assert_eq!(
+            files_power_for(&missing_root).list_subdirs(".").unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn append_string_creates_and_appends_under_root() {
+        let dir = scratch("files-append").unwrap();
+        let files = files_power_for(&dir);
+        files.append_string("host.log", "line1\n").unwrap();
+        files.append_string("host.log", "line2\n").unwrap();
+        assert_eq!(files.read_to_string("host.log").unwrap(), "line1\nline2\n");
+    }
 }

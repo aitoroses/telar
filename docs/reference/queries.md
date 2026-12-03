@@ -3,10 +3,10 @@
 Queries read an installation's trail (`telar.trail/1`) without mutating it ([ADR 0038](../adr/0038-telar-runs-the-queries-an-installation-declares.md), [ADR 0043](../adr/0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md)). Run any query from the team's configuration directory:
 
 ```sh
-telar query <name> [<arg>...]
+telar query [--all] [--json] <name> [<arg>...]
 ```
 
-Every query prints `{"query":"<name>","rows":[...]}` on stdout. Without `TELAR_SEAT`, a query reads the whole trail as the host. With `TELAR_SEAT` set, it reads only that seat's view ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md) D2, D4):
+Every single-instance query prints `{"query":"<name>","rows":[...]}` on stdout (target another registered instance with `-i <instance>` before `query`). With `--all`, `telar query` runs `<name>` read-only across every registered instance, attaching `"instance": "<name>"` to each row and recording instances that have no trail (`NO_TRAIL`) or do not declare `<name>` (`UNKNOWN_QUERY`) in `skipped`; it prints an aligned table on a TTY and `{"query":"<name>","rows":[...],"skipped":[...]}` when piped or given `--json`. Without `TELAR_SEAT`, a query reads the whole trail as the host. With `TELAR_SEAT` set, a single-instance query reads only that seat's view ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md) D2, D4), and cross-instance `query --all` or `-i <other>` requires an active seat whose role declares `view: "all"` (`SEAT_VIEW_REFUSED` otherwise):
 
 - The SQL runs on an in-memory copy of the trail; the home trail is not attached. The copy holds every `spec_artifacts` row and the facts of the cases in the seat's view, except a `child-ended` fact whose child is out of view and the message facts of messages not delivered or withheld to this seat (the messages `telar show` gives it). It also holds the case-less `seat-bound` and `seat-closed` facts of the seat and of the seats eligible for a case in its view.
 - The read-model tables hold only the cases in the view, and `facts` only their facts, so the std `cases` and `case-story` queries do too. A case out of view reads the same as a case that does not exist.

@@ -137,7 +137,11 @@ export const { declare, call } = demo;
 
     fn telar(dir: &Path) -> Command {
         let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
-        cmd.current_dir(dir).env("PATH", "/usr/bin:/bin");
+        cmd.current_dir(dir)
+            .env("PATH", "/usr/bin:/bin")
+            .env("XDG_CONFIG_HOME", dir.join(".xdg-config"))
+            .env("XDG_DATA_HOME", dir.join(".xdg-data"))
+            .env("XDG_STATE_HOME", dir.join(".xdg-state"));
         cmd
     }
 

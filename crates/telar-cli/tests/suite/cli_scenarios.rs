@@ -47,7 +47,11 @@ mod tests {
         fs::write(dir.join("installation.mjs"), module).unwrap();
         let telar = || {
             let mut cmd = telar_cmd();
-            cmd.current_dir(&dir).env("PATH", "");
+            cmd.current_dir(&dir)
+                .env("PATH", "")
+                .env("XDG_CONFIG_HOME", dir.join(".xdg-config"))
+                .env("XDG_DATA_HOME", dir.join(".xdg-data"))
+                .env("XDG_STATE_HOME", dir.join(".xdg-state"));
             cmd
         };
         telar()

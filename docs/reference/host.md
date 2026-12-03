@@ -1,6 +1,16 @@
 # Running the host
 
-`telar host` drives an installation in a loop (`telar host --once` runs one pass and exits). It holds an exclusive lock at `$XDG_STATE_HOME/telar/<name>/host.lock` so only one host runs per installation.
+`telar host` drives one installation in a loop (`telar host --once` runs one pass and exits). `telar host --all` supervises every non-paused registered installation in one process (`telar host --all --once` runs one pass across every non-paused unlocked installation and exits). Each installation holds an exclusive lock at `$XDG_STATE_HOME/telar/<name>/host.lock` so only one host runs per installation.
+
+## Multi-instance supervision, pause and resume
+
+`telar init` and `telar check` register an installation in `$XDG_CONFIG_HOME/telar/<name>/host.json` (`format: "telar.home/1"`). `telar host --all` rescans registered instances on each scheduler tick:
+
+- **Dynamic discovery:** newly registered or resumed instances start automatically.
+- **Pause and resume:** `telar pause [instance]` writes `"paused": true` into `host.json` (preserving `configDir`), causing `telar host --all` to release `host.lock` and stop polling that instance immediately. `telar resume [instance]` clears `"paused"`.
+- **Fault isolation:** each instance maintains its own loaded config, `pollIntervalMs` schedule, `host.lock`, and `$XDG_STATE_HOME/telar/<name>/host.log`. A config, observer, or runner error on one instance writes `$XDG_STATE_HOME/telar/<name>/last-error.json` and backs off that instance without affecting sibling instances. A healthy pass clears `last-error.json`.
+- **Lock cooperation:** if another process already holds an instance's `host.lock` (for example a manual `telar -i <name> host`), `telar host --all` skips it cleanly without contention.
+- **Explicit targeting:** pass `-i <instance>` or `--instance <instance>` before a verb to target a registered instance from any directory without changing `context.json`.
 
 ## Live reload and auto-adoption
 
@@ -14,11 +24,13 @@ Before each pass, `telar host` checks whether `telar.config.ts` or `telar.lock` 
 
 ## Liveness in `telar status`
 
-At the end of each pass, `telar host` records the UTC millisecond timestamp in `$XDG_STATE_HOME/telar/<name>/last-pass.json`. `telar status` reads the trail read-only and reports:
+At the end of each pass, `telar host` records the UTC millisecond timestamp in `$XDG_STATE_HOME/telar/<name>/last-pass.json` and clears `last-error.json`. `telar status` reads the trail read-only and reports:
 
 - `hostRunning`: `true` while `host.lock` is held, `false` otherwise.
 - `lastPassAt`: UTC ms timestamp of the last completed pass, or `null` if none is recorded.
 - `hint`: present when `hostRunning` is `false` and work is waiting.
+
+`telar status --all` inspects every registered instance read-only (never creating locks or trails), rendering an aligned table on a TTY or `{ "instances": [...] }` JSON when piped or given `--json`. Each entry includes `instance`, `configDir`, `hostStatus` (`running`, `paused`, `stopped`, or `error`), `lastPassAt`, optional `lastError`, `waitingDebts`, `stuckSeats`, and active `seats` with their `holder`. Under `TELAR_SEAT`, cross-instance `status --all`, `-i <other>`, `pause`, and `resume` require an active seat whose role declares `view: "all"` and refuse with `SEAT_VIEW_REFUSED` otherwise.
 
 ## Running outside a terminal
 

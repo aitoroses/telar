@@ -1,6 +1,7 @@
 use super::actions::execute_pending_actions;
 use super::config::{HostConfig, SeatingMode, parse_host_config_from_value};
 use super::configuration::admit_config_for_host;
+use super::context::refuse_seat_host;
 use super::draft::{
     MaybeSendGate, OpenedTrail, TrailMode, build_send_gate, close_plugins, engine_err, fail_err,
     live_clock, lock_for_write, open_trail_with, send_gate_for_spec,
@@ -51,23 +52,39 @@ pub(super) enum HostMode {
     Loop,
 }
 
-const HOST_USAGE: &str = "usage: telar host [--once]";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HostScope {
+    Single,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HostArgs {
+    pub mode: HostMode,
+    pub scope: HostScope,
+}
+
+const HOST_USAGE: &str = "usage: telar host [--all] [--once]";
 
 type ConfigFingerprint = BTreeMap<String, Option<String>>;
 
-struct LoadedHost {
-    config: HostConfig,
-    plugins: PluginSet,
-    watched_locals: Vec<String>,
-    fingerprint: ConfigFingerprint,
+pub(super) struct LoadedHost {
+    pub config: HostConfig,
+    pub plugins: PluginSet,
+    pub watched_locals: Vec<String>,
+    pub fingerprint: ConfigFingerprint,
 }
 
-pub(super) fn parse_host_args(rest: &[String]) -> Result<HostMode, String> {
-    match rest {
-        [] => Ok(HostMode::Loop),
-        [flag] if flag == "--once" => Ok(HostMode::Once),
-        [other, ..] => Err(format!("unknown argument {other}; {HOST_USAGE}")),
+pub(super) fn parse_host_args(rest: &[String]) -> Result<HostArgs, String> {
+    let (mut mode, mut scope) = (HostMode::Loop, HostScope::Single);
+    for arg in rest {
+        match arg.as_str() {
+            "--once" if mode == HostMode::Loop => mode = HostMode::Once,
+            "--all" if scope == HostScope::Single => scope = HostScope::All,
+            other => return Err(format!("unknown argument {other}; {HOST_USAGE}")),
+        }
     }
+    Ok(HostArgs { mode, scope })
 }
 
 fn read_config_fingerprint(dir: &Path, watched_locals: &[String]) -> ConfigFingerprint {
@@ -90,7 +107,7 @@ fn read_config_fingerprint(dir: &Path, watched_locals: &[String]) -> ConfigFinge
     fingerprint
 }
 
-fn load_host_state(dir: &Path) -> Result<LoadedHost, String> {
+pub(super) fn load_host_state(dir: &Path) -> Result<LoadedHost, String> {
     let lock_hash = files_for_dir(dir)
         .ok()
         .and_then(|files| files.read_bytes(LOCK).ok())
@@ -121,6 +138,11 @@ pub(super) fn cmd_host<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
+    if cli_env.explicit_instance.is_some()
+        && let Err(refusal) = refuse_seat_host(cli_env)
+    {
+        return fail_err(streams.err, &render_refusal(&refusal));
+    }
     let loaded = match load_host_state(dir) {
         Ok(loaded) => loaded,
         Err(msg) => return fail_err(streams.err, &msg),
@@ -162,7 +184,7 @@ fn run_once<O: Write, E: Write>(
     }
 }
 
-fn reload_if_changed(
+pub(super) fn reload_if_changed(
     dir: &Path,
     home: &InstallationHome,
     loaded: &mut LoadedHost,
@@ -212,14 +234,14 @@ fn run_loop<O: Write, E: Write>(
     }
 }
 
-fn mint_clock_power() -> Result<ClockPower, String> {
+pub(super) fn mint_clock_power() -> Result<ClockPower, String> {
     let grant = GrantIssuer::new(vec![PowerKind::Clock])
         .issue(PowerKind::Clock)
         .map_err(|e| e.to_string())?;
     ClockPower::from_grant(grant).map_err(|e| e.to_string())
 }
 
-fn ensure_trail_initialized(
+pub(super) fn ensure_trail_initialized(
     config: &HostConfig,
     plugin_set: &PluginSet,
     home: &InstallationHome,
@@ -298,7 +320,7 @@ fn auto_adopt_spec(
     opened.sync_from_store(slice::from_ref(spec.cases()))
 }
 
-fn execute_pass(
+pub(super) fn execute_pass(
     config: &HostConfig,
     plugin_set: &PluginSet,
     home: &InstallationHome,
@@ -323,7 +345,8 @@ fn execute_opened_pass(
     let seats = prepare_pass_state(opened, config, home, (reports, &mut *err))?;
     run_seat_nudge_pass(config, home, (opened, &mut *err), &seats)?;
     close_ended_seats(opened, config, home, &mut *err, &attempted_displaced)?;
-    home.write_last_pass(mint_clock_power()?.now_utc_ms())
+    home.write_last_pass(mint_clock_power()?.now_utc_ms())?;
+    home.clear_last_error()
 }
 
 fn close_displaced_seats(

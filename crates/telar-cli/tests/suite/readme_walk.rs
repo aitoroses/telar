@@ -389,6 +389,8 @@ mod tests {
                 "init",
                 "use",
                 "context",
+                "pause",
+                "resume",
                 "update",
                 "check",
                 "host",
@@ -412,8 +414,8 @@ mod tests {
         assert_eq!(
             verbs,
             vec![
-                "init", "use", "context", "update", "check", "build", "test", "explore", "host",
-                "replay", "status", "query", "show", "read", "answer"
+                "init", "use", "context", "pause", "resume", "update", "check", "build", "test",
+                "explore", "host", "replay", "status", "query", "show", "read", "answer"
             ]
         );
         check_verbs_against_binary(&verbs, "readme-verbs-live").unwrap();

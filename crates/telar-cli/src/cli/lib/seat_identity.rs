@@ -1,4 +1,4 @@
-use super::context::Context;
+use super::context::{Context, seat_address};
 use super::draft::{TrailMode, open_trail_from};
 use super::home::{CliEnv, InstallationHome, read_env};
 use super::plugins::InstallationSource;
@@ -31,6 +31,19 @@ pub(super) fn resolve_seat_context(
     explicit_seat: Option<&str>,
     cli_env: &CliEnv,
 ) -> Result<Context, String> {
+    if let Some(target) = cli_env.explicit_instance.as_deref()
+        && let Some(address) = seat_address(cli_env).map_err(|r| render_refusal(&r))?
+        && target != address.installation
+    {
+        return Err(render_refusal(&cli_refusal(
+            "SEAT_VIEW_REFUSED",
+            format!(
+                "seat {}/{} cannot run a seat verb on foreign instance {target}",
+                address.installation, address.seat
+            ),
+            "Unset TELAR_SEAT to act as a manual seat on another instance.",
+        )));
+    }
     if let Some(raw) = explicit_seat {
         return explicit_seat_context(raw, cli_env);
     }
