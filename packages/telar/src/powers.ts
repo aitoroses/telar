@@ -6,7 +6,7 @@ import {
   type QueryArgInput,
   type QueryArgs,
 } from "./query.js";
-import type { Read, ReadSeatsFilter } from "./read.js";
+import type { InstanceCaseStatus, Read, ReadSeatsFilter } from "./read.js";
 import type { ShowCase, ShowSeat } from "./show.js";
 
 export interface WorldProcessRequest {
@@ -139,7 +139,7 @@ function readHeaders(raw: unknown): Readonly<Record<string, string>> {
 const hostRead = (request: Readonly<Record<string, unknown>>): unknown =>
   callBridge(
     "__telar_read",
-    'read is not granted; declare capabilities: ["read"] and set roster.grants[<namespace>].read to true',
+    'read is not granted; declare capabilities: ["read"] and grant read or instances in roster.grants[<namespace>]',
     request,
   )["value"];
 
@@ -152,6 +152,22 @@ function isShowCase(v: unknown): v is ShowCase {
 
 function isShowSeat(v: unknown): v is ShowSeat {
   return isRec(v) && hasStrings(v, ["id", "role", "phase"]) && isRec(v["binding"]);
+}
+
+const isInstanceCasePhase = (v: unknown): v is "open" | "closed" | "cancelled" =>
+  v === "open" || v === "closed" || v === "cancelled";
+
+function isInstanceCaseStatus(v: unknown): v is InstanceCaseStatus {
+  if (!isRec(v) || typeof v["exists"] !== "boolean") return false;
+  if (v["phase"] !== undefined && !isInstanceCasePhase(v["phase"])) return false;
+  if (v["state"] !== undefined && typeof v["state"] !== "string") return false;
+  if (
+    v["waitingOn"] !== undefined &&
+    (!Array.isArray(v["waitingOn"]) || !v["waitingOn"].every((s) => typeof s === "string"))
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function readReply<T>(value: unknown, guard: (v: unknown) => v is T): readonly T[] {
@@ -184,6 +200,11 @@ const HOST_READ: Read = Object.freeze({
   rules: (): unknown => {
     const value = hostRead({ op: "rules" });
     if (isRec(value)) return value;
+    throw new PowerError("POWER_ERROR", "host read bridge returned an unexpected value");
+  },
+  instanceCase: (instance: string, caseId: string): InstanceCaseStatus => {
+    const value = hostRead({ op: "instanceCase", instance, caseId });
+    if (isInstanceCaseStatus(value)) return value;
     throw new PowerError("POWER_ERROR", "host read bridge returned an unexpected value");
   },
 });

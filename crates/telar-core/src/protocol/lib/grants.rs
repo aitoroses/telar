@@ -1,4 +1,4 @@
-use super::ids::CaseId;
+use super::ids::{CaseId, is_identifier};
 use super::spec::{SpecProblem, SpecProblemKind};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,7 +53,19 @@ pub struct GranteeGrants {
     pub network: Vec<NetworkGrantDecl>,
     pub clock: bool,
     pub read: Option<ReadGrant>,
+    pub instances: Vec<String>,
     pub git: Option<GitGrantDecl>,
+}
+
+impl GranteeGrants {
+    #[must_use]
+    pub fn allows_instance(&self, instance: &str) -> bool {
+        is_valid_instance_name(instance)
+            && self
+                .instances
+                .iter()
+                .any(|entry| entry == "*" || entry == instance)
+    }
 }
 
 #[derive(Deserialize)]
@@ -119,6 +131,8 @@ pub(super) struct RawGranteeGrants {
     #[serde(default)]
     read: Option<bool>,
     #[serde(default)]
+    instances: Vec<String>,
+    #[serde(default)]
     git: Option<RawGitGrant>,
 }
 
@@ -152,6 +166,7 @@ fn convert_grantee(
     let roots = convert_root_grants(base, raw.roots, problems);
     let files = convert_files_grants(base, raw.files, &roots, problems);
     let network = convert_network_grants(base, raw.network, problems);
+    let instances = convert_instance_grants(base, raw.instances, problems);
     let git = raw.git.map(|g| convert_git_grant(base, g, problems));
     GranteeGrants {
         process,
@@ -160,8 +175,37 @@ fn convert_grantee(
         network,
         clock: raw.clock,
         read: raw.read.unwrap_or_default().then_some(ReadGrant),
+        instances,
         git,
     }
+}
+
+fn convert_instance_grants(
+    base: &str,
+    raw: Vec<String>,
+    problems: &mut Vec<SpecProblem>,
+) -> Vec<String> {
+    for (idx, entry) in raw.iter().enumerate() {
+        if !is_valid_instance_grant(entry) {
+            problems.push(schema_err(
+                &format!("{base}.instances[{idx}]"),
+                format!(
+                    "invalid instance grant {entry:?}: expected \"*\" or a valid instance name"
+                ),
+            ));
+        }
+    }
+    raw
+}
+
+#[must_use]
+pub fn is_valid_instance_name(raw: &str) -> bool {
+    is_identifier(raw)
+}
+
+#[must_use]
+pub fn is_valid_instance_grant(raw: &str) -> bool {
+    raw == "*" || is_identifier(raw)
 }
 
 fn convert_process_grants(
@@ -477,4 +521,86 @@ fn is_valid_path_prefix(raw: &str) -> bool {
 
 fn schema_err(path: &str, msg: impl Into<String>) -> SpecProblem {
     SpecProblem::new(path, msg, SpecProblemKind::SchemaViolation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        GranteeGrants, convert_instance_grants, is_valid_instance_grant, is_valid_instance_name,
+    };
+
+    #[test]
+    fn instance_grant_validation_allows_star_and_valid_names_and_rejects_traversal() {
+        assert!(is_valid_instance_name("alpha"));
+        assert!(is_valid_instance_name("product-team-os"));
+        assert!(is_valid_instance_name("team-1"));
+        for bad in [
+            "",
+            " ",
+            " alpha",
+            ".",
+            "..",
+            "../etc",
+            "a/b",
+            "a\\b",
+            "a\nb",
+            "Alpha",
+            "BETA",
+            "team_1",
+            "team.prod",
+            "1team",
+            "-team",
+            "alpha\u{0085}",
+            "alpha\u{009b}",
+        ] {
+            assert!(!is_valid_instance_name(bad), "expected invalid: {bad:?}");
+            assert!(!is_valid_instance_grant(bad), "expected invalid: {bad:?}");
+        }
+        assert!(is_valid_instance_grant("*"));
+        assert!(!is_valid_instance_grant("alpha*"));
+
+        let mut problems = Vec::new();
+        let ok = convert_instance_grants(
+            "roster.grants.telar.std",
+            vec![String::from("*"), String::from("alpha")],
+            &mut problems,
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(ok, vec!["*", "alpha"]);
+
+        let mut bad_problems = Vec::new();
+        drop(convert_instance_grants(
+            "roster.grants.telar.std",
+            vec![
+                String::from("../escape"),
+                String::from("Alpha"),
+                String::from("alpha\u{0085}"),
+                String::new(),
+            ],
+            &mut bad_problems,
+        ));
+        assert_eq!(bad_problems.len(), 4);
+    }
+
+    #[test]
+    fn grantee_grants_allows_instance_enforces_wildcard_and_named_entries() {
+        let empty = GranteeGrants::default();
+        assert!(!empty.allows_instance("alpha"));
+
+        let named = GranteeGrants {
+            instances: vec![String::from("alpha")],
+            ..GranteeGrants::default()
+        };
+        assert!(named.allows_instance("alpha"));
+        assert!(!named.allows_instance("beta"));
+        assert!(!named.allows_instance("../alpha"));
+
+        let wildcard = GranteeGrants {
+            instances: vec![String::from("*")],
+            ..GranteeGrants::default()
+        };
+        assert!(wildcard.allows_instance("alpha"));
+        assert!(wildcard.allows_instance("beta"));
+        assert!(!wildcard.allows_instance("../alpha"));
+    }
 }

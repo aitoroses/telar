@@ -2,6 +2,7 @@
 mod tests {
     use assert_cmd::Command;
     use serde_json::{Value, json};
+    use std::collections::BTreeMap;
     use std::fs::{self, File, OpenOptions};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -306,8 +307,10 @@ export default installation.config({{
     fn assert_cross_instance_refused(fleet: &Fleet, seat: &str) {
         let cases: &[&[&str]] = &[
             &["status", "--all"],
+            &["check", "--all"],
             &["query", "--all", "cases"],
             &["-i", "spoke", "status"],
+            &["-i", "spoke", "check"],
             &["-i", "spoke", "query", "cases"],
             &["pause", "spoke"],
             &["resume", "spoke"],
@@ -384,6 +387,7 @@ export default installation.config({{
         assert_eq!(fs::read_to_string(&ctx_file).unwrap(), ctx_before);
         for bad in [
             &["-i", "beta", "status", "--all"][..],
+            &["-i", "beta", "check", "--all"][..],
             &["-i", "beta", "query", "--all", "cases"][..],
             &["-i", "beta", "host", "--all", "--once"][..],
         ] {
@@ -395,7 +399,6 @@ export default installation.config({{
         let denied_cases: &[&[&str]] = &[
             &["host", "--all", "--once"],
             &["-i", "spoke", "update"],
-            &["-i", "spoke", "check"],
             &["-i", "spoke", "replay"],
             &["-i", "spoke", "test"],
             &["-i", "spoke", "explore", "--depth", "1"],
@@ -437,8 +440,11 @@ export default installation.config({{
         );
         let all_q = json_stdout(fleet.telar_seat(&op_seat).args(["query", "--all", "cases"]));
         assert_eq!(all_q["rows"].as_array().unwrap().len(), 2);
+        let all_chk = json_stdout(fleet.telar_seat(&op_seat).args(["check", "--all"]));
+        assert_eq!(all_chk["instances"].as_array().unwrap().len(), 2);
         for ok in [
             &["-i", "spoke", "status"][..],
+            &["-i", "spoke", "check"][..],
             &["-i", "spoke", "query", "cases"][..],
             &["pause", "spoke"][..],
             &["resume", "spoke"][..],
@@ -694,5 +700,467 @@ export default installation.config({{
             status_entry(&fleet.status_all(), "alpha")["hostStatus"],
             "stopped"
         );
+    }
+
+    const STANDING_MODULE: &str = r#"import { answer, contract, defineClass, defineInstallation, fields, installation, protocol, role, step, t } from "telar/spec";
+const op = role("operator", { view: "all" });
+const ops = defineClass("ops", { authorized: [op] });
+const done = contract("done", { note: t.string({ nonEmpty: true }) });
+const desk = protocol("desk", {
+  data: fields({}),
+  states: ["idle", "done"],
+  start: "idle",
+  final: ["done"],
+  standing: ["idle"],
+  steps: [step("close", { from: "idle", to: "done", needs: [answer(op, done)], then: [] })],
+});
+const work = protocol("work", {
+  data: fields({}),
+  states: ["open", "done"],
+  start: "open",
+  final: ["done"],
+  steps: [step("finish", { from: "open", to: "done", needs: [answer(op, done)], then: [] })],
+});
+const inst = defineInstallation({
+  name: "__NAME__",
+  spec: ({ name }: { readonly name: string }) => installation({
+    name, roles: [op], classes: [ops], root: desk, protocols: [desk, work],
+    roster: { bindings: { operator: { by: "all" } }, seating: {}, caps: {}, grants: {} },
+  }),
+});
+export { inst as "__NAME__" };
+export const declare = inst.declare;
+export const call = inst.call;
+"#;
+
+    #[test]
+    fn status_all_splits_actionable_and_standing_debts() {
+        let fleet = Fleet::new("mi-standing-debts");
+        let calm_cfg = r#"import { "calm" as installation } from "./installation.ts";
+export default installation.config({
+  name: "calm",
+  initialCases: [{ kind: "open", protocol: "desk", data: {} }],
+  seating: { roles: { operator: { manual: true } } },
+} as never);
+"#;
+        let busy_cfg = r#"import { "busy" as installation } from "./installation.ts";
+export default installation.config({
+  name: "busy",
+  initialCases: [
+    { kind: "open", protocol: "desk", data: {} },
+    { kind: "open", protocol: "work", data: {} },
+  ],
+  seating: { roles: { operator: { manual: true } } },
+} as never);
+"#;
+        fleet.add_instance(
+            "calm",
+            &STANDING_MODULE.replace("__NAME__", "calm"),
+            Some(calm_cfg),
+        );
+        fleet.add_instance(
+            "busy",
+            &STANDING_MODULE.replace("__NAME__", "busy"),
+            Some(busy_cfg),
+        );
+        fleet.run_ok(&["host", "--all", "--once"]);
+
+        let st = fleet.run_json(&["status", "--all", "--json"]);
+        let calm = status_entry(&st, "calm");
+        assert_eq!(calm["actionableDebts"], 0, "{calm}");
+        assert_eq!(calm["standingDebts"], 1, "{calm}");
+        assert_eq!(calm["waitingDebts"], 1, "{calm}");
+
+        let busy = status_entry(&st, "busy");
+        assert_eq!(busy["actionableDebts"], 1, "{busy}");
+        assert_eq!(busy["standingDebts"], 1, "{busy}");
+        assert_eq!(busy["waitingDebts"], 2, "{busy}");
+    }
+
+    #[test]
+    fn check_all_checks_active_skips_paused_isolates_faults_and_exits_one_on_failure() {
+        let fleet = Fleet::new("mi-check-all");
+        fleet.add_manual("alpha", QuerySet::StandardOnly);
+        let paused_dir = fleet.add_manual("beta", QuerySet::StandardOnly);
+        let broken_dir = fleet.add_manual("broken", QuerySet::StandardOnly);
+        let missing_dir = fleet.add_manual("missing", QuerySet::StandardOnly);
+        let good_broken = fs::read_to_string(broken_dir.join("telar.config.ts")).unwrap();
+
+        fleet.run_ok(&["pause", "beta"]);
+        fs::write(paused_dir.join("telar.config.ts"), "export default bad(;\n").unwrap();
+        fs::write(broken_dir.join("telar.config.ts"), "export default bad(;\n").unwrap();
+        fs::remove_dir_all(&missing_dir).unwrap();
+
+        let failed = fleet
+            .telar(&fleet.outside)
+            .args(["check", "--all", "--json"])
+            .assert()
+            .code(1)
+            .get_output()
+            .stdout
+            .clone();
+        let report: Value = serde_json::from_slice(&failed).unwrap();
+        assert_eq!(status_entry(&report, "alpha")["ok"], true, "{report}");
+        let beta = status_entry(&report, "beta");
+        assert_eq!((&beta["ok"], &beta["paused"]), (&json!(true), &json!(true)));
+        assert_eq!(status_entry(&report, "broken")["ok"], false, "{report}");
+        assert!(status_entry(&report, "broken")["error"].is_string());
+        assert_eq!(status_entry(&report, "missing")["ok"], false, "{report}");
+        assert!(status_entry(&report, "missing")["error"].is_string());
+
+        fs::write(broken_dir.join("telar.config.ts"), good_broken).unwrap();
+        fleet.run_ok(&["pause", "missing"]);
+        let ok = fleet.run_json(&["check", "--all", "--json"]);
+        assert_eq!(status_entry(&ok, "alpha")["ok"], true);
+        assert_eq!(status_entry(&ok, "broken")["ok"], true);
+        assert_eq!(status_entry(&ok, "missing")["paused"], true);
+    }
+
+    #[test]
+    fn query_all_isolates_missing_config_dir_and_broken_config() {
+        let fleet = Fleet::new("mi-query-all-faults");
+        fleet.add_manual("alpha", QuerySet::StandardOnly);
+        let missing_dir = fleet.add_manual("missing", QuerySet::StandardOnly);
+        let broken_dir = fleet.add_manual("broken", QuerySet::StandardOnly);
+        fleet.run_ok(&["host", "--all", "--once"]);
+
+        fs::remove_dir_all(&missing_dir).unwrap();
+        fs::write(broken_dir.join("telar.config.ts"), "export default {};\n").unwrap();
+
+        let qr = fleet.run_json(&["query", "--all", "cases", "--json"]);
+        assert_eq!(qr["rows"].as_array().unwrap().len(), 1, "{qr}");
+        assert_eq!(qr["rows"][0]["instance"], "alpha", "{qr}");
+        let skipped = qr["skipped"].as_array().unwrap();
+        assert_eq!(skipped.len(), 2, "{qr}");
+        let find_skip = |name: &str| skipped.iter().find(|s| s["instance"] == name).unwrap();
+        assert_eq!(find_skip("missing")["reason"], "CONFIG_NOT_FOUND", "{qr}");
+        assert_eq!(find_skip("broken")["reason"], "QUERY_FAILED", "{qr}");
+    }
+
+    const SPOKE_CASE_MODULE: &str = r#"import { answer, contract, defineClass, defineInstallation, fields, installation, protocol, role, step, t } from "telar/spec";
+const op = role("operator", { view: "all" });
+const ops = defineClass("ops", { authorized: [op] });
+const act = contract("act", t.union({ Escalate: {}, Finish: {} }, { tag: "kind" }));
+const work = protocol("work", {
+  data: fields({ secret: t.string({ nonEmpty: true }) }),
+  states: ["working", "escalated", "done"],
+  start: "working",
+  final: ["done"],
+  steps: [
+    step("escalate", { from: "working", to: "escalated", needs: [answer(op, act, { variants: ["Escalate"] })], then: [] }),
+    step("finish", { from: "working", to: "done", needs: [answer(op, act, { variants: ["Finish"] })], then: [] }),
+    step("finish-esc", { from: "escalated", to: "done", needs: [answer(op, act, { variants: ["Finish"] })], then: [] }),
+  ],
+});
+const inst = defineInstallation({
+  name: "spoke",
+  spec: ({ name }: { readonly name: string }) => installation({
+    name, roles: [op], classes: [ops], root: work, protocols: [work],
+    roster: { bindings: { operator: { by: "all" } }, seating: {}, caps: {}, grants: {} },
+  }),
+});
+export { inst as "spoke" };
+export const declare = inst.declare;
+export const call = inst.call;
+"#;
+
+    const HUB_OBSERVER_MODULE: &str = r#"import { answer, check, checkFailed, contract, defineClass, defineInstallation, fields, installation, protocol, role, step, t } from "telar/spec";
+import { INSTANCE_CASE_OBSERVER_ID, cases, instanceCaseObserver } from "telar/std";
+const op = role("operator", { view: "all" });
+const ops = defineClass("ops", { authorized: [op] });
+const doneAns = contract("done-ans", {});
+const targetIn = contract("target-in", {
+  instance: t.string({ nonEmpty: true }),
+  case: t.string({ nonEmpty: true }),
+});
+const remoteCase = check("instance.case", {
+  input: targetIn,
+  observe: {
+    observer: INSTANCE_CASE_OBSERVER_ID,
+    params: { instance: { $check: "instance" }, case: { $check: "case" }, failStates: ["escalated"] },
+  },
+});
+const data = fields({ targetInstance: t.string({ nonEmpty: true }), targetCase: t.string({ nonEmpty: true }) });
+const track = protocol("track", {
+  data,
+  states: ["tracking", "attention", "done"],
+  start: "tracking",
+  final: ["done"],
+  steps: [
+    step("complete", { from: "tracking", to: "done", needs: [remoteCase({ instance: data.targetInstance, case: data.targetCase })], then: [] }),
+    step("alert", { from: "tracking", to: "attention", needs: [checkFailed(remoteCase({ instance: data.targetInstance, case: data.targetCase }))], then: [] }),
+    step("resolve", { from: "attention", to: "done", needs: [answer(op, doneAns)], then: [] }),
+  ],
+});
+const inst = defineInstallation({
+  name: "hub",
+  capabilities: ["read"],
+  observers: [instanceCaseObserver],
+  queries: [cases],
+  spec: ({ name }: { readonly name: string }) => installation({
+    name, roles: [op], classes: [ops], root: track, protocols: [track], checks: [remoteCase],
+    roster: { bindings: { operator: { by: "all" } }, seating: {}, caps: {}, grants: { "telar.std": { __GRANT__ } } },
+  }),
+});
+export { inst as "hub" };
+export const declare = inst.declare;
+export const call = inst.call;
+"#;
+
+    fn hub_observer_config(cases_json: &str) -> String {
+        format!(
+            r#"import {{ "hub" as installation }} from "./installation.ts";
+export default installation.config({{
+  name: "hub",
+  initialCases: [{cases_json}],
+  seating: {{ roles: {{ operator: {{ manual: true }} }} }},
+}} as never);
+"#
+        )
+    }
+
+    fn answer_spoke(fleet: &Fleet, case_id: &str, kind: &str) {
+        let payload = fleet.root.join(format!("ans-{case_id}-{kind}.json"));
+        fs::write(&payload, format!(r#"{{"kind":"{kind}"}}"#)).unwrap();
+        fleet
+            .telar(&fleet.outside)
+            .args(["-i", "spoke", "answer", case_id, payload.to_str().unwrap()])
+            .assert()
+            .success();
+    }
+
+    fn setup_observer_fleet(tag: &str) -> (Fleet, PathBuf) {
+        let fleet = Fleet::new(tag);
+        let spoke_cfg = r#"import { "spoke" as installation } from "./installation.ts";
+export default installation.config({
+  name: "spoke",
+  initialCases: [
+    { kind: "open", protocol: "work", data: { secret: "top-secret-1" } },
+    { kind: "open", protocol: "work", data: { secret: "top-secret-2" } },
+  ],
+  seating: { roles: { operator: { manual: true } } },
+} as never);
+"#;
+        fleet.add_instance("spoke", SPOKE_CASE_MODULE, Some(spoke_cfg));
+        fleet.run_ok(&["-i", "spoke", "host", "--once"]);
+        let cases_cfg = r#"{ kind: "open", protocol: "track", data: { targetInstance: "spoke", targetCase: "c-000001" } }, { kind: "open", protocol: "track", data: { targetInstance: "spoke", targetCase: "c-000002" } }, { kind: "open", protocol: "track", data: { targetInstance: "spoke", targetCase: "c-000099" } }"#;
+        let hub_dir = fleet.add_instance(
+            "hub",
+            &HUB_OBSERVER_MODULE.replace("__GRANT__", ""),
+            Some(&hub_observer_config(cases_cfg)),
+        );
+        (fleet, hub_dir)
+    }
+
+    #[test]
+    fn instance_case_observer_enforces_grant_and_tracks_missing_open_fail_and_closed() {
+        let (fleet, hub_dir) = setup_observer_fleet("mi-instance-case-observer");
+        fleet.run_ok(&["-i", "hub", "host", "--once"]);
+        let denied = fleet.run_json(&["-i", "hub", "status"]);
+        assert_eq!(denied["awaitedChecks"][0]["error"]["code"], "GRANT_REFUSED");
+
+        fs::write(
+            hub_dir.join("installation.ts"),
+            HUB_OBSERVER_MODULE.replace("__GRANT__", r#"instances: ["spoke"]"#),
+        )
+        .unwrap();
+        fleet.telar(&hub_dir).arg("update").assert().success();
+        fleet.telar(&hub_dir).arg("check").assert().success();
+        fleet.run_ok(&["-i", "hub", "host", "--once"]);
+        let pending = fleet.run_json(&["-i", "hub", "status"]);
+        assert_eq!(pending["awaitedChecks"].as_array().unwrap().len(), 3);
+        assert!(pending["awaitedChecks"][0].get("error").is_none());
+
+        answer_spoke(&fleet, "c-000001", "Escalate");
+        answer_spoke(&fleet, "c-000002", "Finish");
+        fleet.run_ok(&["-i", "hub", "host", "--once"]);
+        let after = fleet.run_json(&["-i", "hub", "status"]);
+        assert_eq!(after["awaitedChecks"].as_array().unwrap().len(), 1);
+        assert_eq!(after["awaitedChecks"][0]["args"]["case"], "c-000099");
+
+        let rows = fleet.run_json(&["-i", "hub", "query", "cases"])["rows"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let row = |cid: &str| rows.iter().find(|r| r["case"] == cid).unwrap();
+        assert_eq!(row("c-000001")["state"], "attention");
+        assert_eq!(row("c-000002")["phase"], "closed");
+        assert_eq!(row("c-000003")["state"], "tracking");
+        let trail =
+            String::from_utf8_lossy(&fs::read(fleet.trail_path("hub")).unwrap()).into_owned();
+        assert!(!trail.contains("top-secret-"));
+        fleet.run_ok(&["-i", "hub", "replay"]);
+    }
+
+    fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            record_entries(root, entries, &mut out, &mut stack);
+        }
+        out
+    }
+
+    fn record_entries(
+        root: &Path,
+        entries: fs::ReadDir,
+        out: &mut BTreeMap<PathBuf, Vec<u8>>,
+        stack: &mut Vec<PathBuf>,
+    ) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let rel = path.strip_prefix(root).unwrap().to_path_buf();
+            if path.is_dir() {
+                out.insert(rel, Vec::new());
+                stack.push(path);
+            } else {
+                out.insert(rel, fs::read(&path).unwrap());
+            }
+        }
+    }
+
+    fn snapshot_tree_without_wal(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        snapshot_tree(root)
+            .into_iter()
+            .filter(|(rel, _)| {
+                let name = rel.to_string_lossy();
+                !name.ends_with("-wal") && !name.ends_with("-shm")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn check_all_and_foreign_seat_check_do_not_write_xdg_config_data_or_cold_cache() {
+        let fleet = Fleet::new("mi-check-readonly-xdg");
+        fleet.add_manual("hub", QuerySet::StandardOnly);
+        fleet.add_manual("spoke", QuerySet::StandardOnly);
+        fleet.run_ok(&["host", "--all", "--once"]);
+        fleet.add_manual("fresh", QuerySet::StandardOnly);
+        let hub_status = fleet.run_json(&["-i", "hub", "status"]);
+        let op_seat = format!("hub/{}", seat_id_for_role(&hub_status, "operator"));
+        let cold_cache = fleet.root.join("cold-xdg-cache");
+        assert!(!cold_cache.exists());
+
+        let before_cfg = snapshot_tree(&fleet.xdg_config);
+        let before_data = snapshot_tree_without_wal(&fleet.xdg_data);
+        let before_state = snapshot_tree(&fleet.xdg_state);
+
+        fleet
+            .telar(&fleet.outside)
+            .env("XDG_CACHE_HOME", &cold_cache)
+            .args(["check", "--all", "--json"])
+            .assert()
+            .success();
+        fleet
+            .telar_seat(&op_seat)
+            .env("XDG_CACHE_HOME", &cold_cache)
+            .args(["-i", "spoke", "check"])
+            .assert()
+            .success();
+
+        assert!(
+            !cold_cache.exists(),
+            "cold cache directory must not be created"
+        );
+        assert!(!fleet.trail_path("fresh").exists());
+        assert_eq!(snapshot_tree(&fleet.xdg_config), before_cfg);
+        assert_eq!(snapshot_tree_without_wal(&fleet.xdg_data), before_data);
+        assert_eq!(snapshot_tree(&fleet.xdg_state), before_state);
+    }
+
+    #[test]
+    fn check_all_rejects_renamed_installation_and_unreadable_trail() {
+        let fleet = Fleet::new("mi-check-all-mismatch-and-trail");
+        let alpha_dir = fleet.add_manual("alpha", QuerySet::StandardOnly);
+        fleet.add_manual("beta", QuerySet::StandardOnly);
+        fleet.run_ok(&["host", "--all", "--once"]);
+
+        let renamed_mod = multi_role_module("renamed", QuerySet::StandardOnly);
+        fs::write(alpha_dir.join("installation.ts"), renamed_mod).unwrap();
+        let renamed_cfg =
+            manual_config("renamed", r#"{ kind: "open", protocol: "task", data: {} }"#);
+        fs::write(alpha_dir.join("telar.config.ts"), renamed_cfg).unwrap();
+        fleet.telar(&alpha_dir).arg("update").assert().success();
+
+        let check_err = |f: &Fleet| -> Value {
+            let out = f
+                .telar(&f.outside)
+                .args(["check", "--all", "--json"])
+                .assert()
+                .code(1)
+                .get_output()
+                .stdout
+                .clone();
+            serde_json::from_slice(&out).unwrap()
+        };
+        let report = check_err(&fleet);
+        let alpha = status_entry(&report, "alpha");
+        assert_eq!(alpha["ok"], false, "{report}");
+        assert!(
+            alpha["error"]
+                .as_str()
+                .unwrap()
+                .contains("CONFIG_NAME_CHANGED")
+        );
+        assert_eq!(status_entry(&report, "beta")["ok"], true, "{report}");
+
+        #[cfg(unix)]
+        {
+            let guard = ModeGuard::lock_down(fleet.xdg_data.join("telar/beta"), 0o755);
+            let report = check_err(&fleet);
+            drop(guard);
+            let beta = status_entry(&report, "beta");
+            assert_eq!(beta["ok"], false, "{report}");
+            assert!(beta["error"].as_str().unwrap().contains("TRAIL_ERROR"));
+        }
+    }
+
+    #[test]
+    fn instance_case_observer_surfaces_registration_mismatch_malformed_and_trail_errors() {
+        let (fleet, hub_dir) = setup_observer_fleet("mi-instance-case-faults");
+        fs::write(
+            hub_dir.join("installation.ts"),
+            HUB_OBSERVER_MODULE.replace("__GRANT__", r#"instances: ["spoke"]"#),
+        )
+        .unwrap();
+        fleet.telar(&hub_dir).arg("update").assert().success();
+        fleet.telar(&hub_dir).arg("check").assert().success();
+
+        let spoke_host = fleet.xdg_config.join("telar/spoke/host.json");
+        let original_host = fs::read_to_string(&spoke_host).unwrap();
+
+        fs::write(&spoke_host, "{not-valid-json").unwrap();
+        fleet.run_ok(&["-i", "hub", "host", "--once"]);
+        let bad_json = fleet.run_json(&["-i", "hub", "status"]);
+        assert_eq!(
+            bad_json["awaitedChecks"][0]["error"]["code"], "INVALID_REGISTRATION",
+            "{bad_json}"
+        );
+
+        let mismatched = original_host.replace(r#""name": "spoke""#, r#""name": "other""#);
+        fs::write(&spoke_host, mismatched).unwrap();
+        fleet.run_ok(&["-i", "hub", "host", "--once"]);
+        let bad_name = fleet.run_json(&["-i", "hub", "status"]);
+        assert_eq!(
+            bad_name["awaitedChecks"][0]["error"]["code"], "INVALID_REGISTRATION",
+            "{bad_name}"
+        );
+
+        fs::write(&spoke_host, original_host).unwrap();
+        #[cfg(unix)]
+        {
+            let spoke_share = fleet.xdg_data.join("telar/spoke");
+            let guard = ModeGuard::lock_down(spoke_share, 0o755);
+            fleet.run_ok(&["-i", "hub", "host", "--once"]);
+            drop(guard);
+            let bad_trail = fleet.run_json(&["-i", "hub", "status"]);
+            assert_eq!(
+                bad_trail["awaitedChecks"][0]["error"]["code"], "TRAIL_ERROR",
+                "{bad_trail}"
+            );
+        }
     }
 }

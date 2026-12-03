@@ -1377,6 +1377,19 @@ function lowerFilesGrants(
   });
 }
 
+function lowerInstanceGrants(instances: readonly string[], path: string): readonly string[] {
+  return instances.map((entry, i) => {
+    const valid = entry === "*" || ID_RE.test(entry);
+    if (!valid) {
+      fail(
+        `${path}.instances[${i}]`,
+        `invalid instance grant ${JSON.stringify(entry)}: expected "*" or canonical installation id matching ^[a-z][a-z0-9-]*$`,
+      );
+    }
+    return entry;
+  });
+}
+
 function lowerGranteeGrants(g: GranteeGrantsDecl, path: string): GranteeGrantsDecl {
   const roots =
     g.roots !== undefined
@@ -1396,6 +1409,9 @@ function lowerGranteeGrants(g: GranteeGrantsDecl, path: string): GranteeGrantsDe
       : {}),
     ...(g.clock !== undefined ? { clock: g.clock } : {}),
     ...(g.read !== undefined ? { read: g.read } : {}),
+    ...(g.instances !== undefined && g.instances.length > 0
+      ? { instances: lowerInstanceGrants(g.instances, path) }
+      : {}),
     ...(g.git !== undefined ? { git: lowerGitGrant(g.git, `${path}.git`) } : {}),
   };
 }

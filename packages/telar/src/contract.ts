@@ -271,6 +271,7 @@ const UNGRANTED_POWERS: WorldPowers = {
     seats: refuseRead,
     query: refuseRead,
     rules: refuseRead,
+    instanceCase: refuseRead,
   },
 };
 

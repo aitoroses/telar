@@ -18,7 +18,7 @@ Every context-aware verb resolves its instance by the first match of: `-i`/`--in
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `TELAR_SEAT` | Unset (host view) | Acts as `<instance>/<seat>`. Limits cross-instance `status`, `query`, `pause`, and `resume` to active seats with `view: "all"` ([Multi-instance supervision, pause and resume](host.md#multi-instance-supervision-pause-and-resume)). |
+| `TELAR_SEAT` | Unset (host view) | Acts as `<instance>/<seat>`. Limits cross-instance `status`, `check`, `query`, `pause`, and `resume` to active seats with `view: "all"` ([Multi-instance supervision, pause and resume](host.md#multi-instance-supervision-pause-and-resume)). |
 | `XDG_CONFIG_HOME` | `$HOME/.config` | Stores `telar/context.json` and per-instance `telar/<instance>/host.json`. |
 | `XDG_DATA_HOME` | `$HOME/.local/share` | Stores each instance's `telar/<instance>/trail.sqlite` ([Trail](trail.md)). |
 | `XDG_STATE_HOME` | `$HOME/.local/state` | Stores `telar/<instance>/host.lock`, `host.log`, `last-pass.json`, `last-error.json`, `check-errors.json`, `seat-key-errors.json`, `seat-runners.json`, and granted roots. |
@@ -77,10 +77,10 @@ Re-hashes every installation module imported by `telar.config.ts`, prints each s
 ### `telar check`
 
 ```sh
-telar check
+telar check [--all] [--json]
 ```
 
-Type-checks `telar.config.ts`, verifies [`telar.lock`](lock.md), admits the installation spec and world seams (seating, sources, observers, actions), runs `pack` scenarios, checks trail adoption readiness ([Live reload and auto-adoption](host.md#live-reload-and-auto-adoption)), registers `host.json`, and prints `CHECKED <name> (<n> scenarios, replay ok, cases <hash>)`. Refuses with `LOCK_STALE`, `ADOPTION_REFUSED`, `PLUGIN_REQUIRED`, `CHECK_FAILED`, `INVALID_CONFIG`, `NO_INSTANCE`, `NO_CONFIG`, or `SEAT_VIEW_REFUSED`. See [Installation](../learn/01-why-telar.md#installation) and [Trail](../learn/01-why-telar.md#trail).
+Type-checks `telar.config.ts`, verifies [`telar.lock`](lock.md), admits the installation spec and world seams (seating, sources, observers, actions), runs `pack` scenarios, checks trail adoption readiness ([Live reload and auto-adoption](host.md#live-reload-and-auto-adoption)), registers `host.json` (when run without `TELAR_SEAT`), and prints `CHECKED <name> (<n> scenarios, replay ok, cases <hash>)`. With `--all`, checks every non-paused registered instance read-only in one shot (never writing `host.json`, type-check cache markers, or downloading uncached GitHub release assets into `XDG_CACHE_HOME`), skips paused instances cleanly, verifies each checkout still declares its registered name (`CONFIG_NAME_CHANGED`), surfaces trail probe errors (`TRAIL_ERROR`), isolates per-instance errors (missing `configDir`, bad config, check failures, invalid registration), prints an aligned table on a TTY or `{"instances":[{"instance":...,"ok":...,"paused"?:true,"error"?:...}]}` when piped or given `--json`, and exits `1` if any non-paused instance fails. Cross-instance `TELAR_SEAT` checks (`-i <other> check` and `check --all`) use the same read-only cache policy. Combining `-i`/`--instance` with `--all` is refused. Refuses with `LOCK_STALE`, `ADOPTION_REFUSED`, `PLUGIN_REQUIRED`, `CONFIG_NAME_CHANGED`, `CHECK_FAILED`, `INVALID_CONFIG`, `NO_INSTANCE`, `NO_CONFIG`, `HOME_ERROR`, or `SEAT_VIEW_REFUSED`. See [Installation](../learn/01-why-telar.md#installation) and [Trail](../learn/01-why-telar.md#trail).
 
 ### `telar host`
 

@@ -7,6 +7,14 @@ export interface ReadSeatsFilter {
   readonly eligibleFor?: string | undefined;
 }
 
+/** Read-only metadata snapshot of a case in another registered instance (never leaks case data). */
+export interface InstanceCaseStatus {
+  readonly exists: boolean;
+  readonly phase?: "open" | "closed" | "cancelled";
+  readonly state?: string;
+  readonly waitingOn?: readonly string[];
+}
+
 /**
  * The read-only view of the engine an extension gets, limited to its principal's view (ADR 0050).
  * A case out of view reads the same as a case that does not exist.
@@ -27,6 +35,8 @@ export interface Read {
   ) => readonly Row[];
   /** The adopted live rules object from the trail (ADR 0009); not filtered by view. */
   readonly rules: () => unknown;
+  /** Read-only metadata for a case in another registered instance, gated by `roster.grants[<namespace>].instances`. */
+  readonly instanceCase: (instance: string, caseId: string) => InstanceCaseStatus;
 }
 
 /** A seat for `fakeRead`, with the cases it is eligible for. */
@@ -46,11 +56,14 @@ export function fakeRead(
     readonly rows?: Readonly<Record<string, readonly unknown[]>>;
     /** Adopted rules object returned by `read.rules()`. Defaults to `{}`. */
     readonly rules?: unknown;
+    /** Remote instance case metadata keyed by instance name, then case id. */
+    readonly instanceCases?: Readonly<Record<string, Readonly<Record<string, InstanceCaseStatus>>>>;
   } = {},
 ): Read {
   const cases = new Map((input.cases ?? []).map((c) => [c.id, c]));
   const seats = input.seats ?? [];
   const rules = input.rules ?? Object.freeze({});
+  const instanceCases = input.instanceCases ?? {};
   const lineage = (id: string): readonly ShowCase[] => {
     const chain: ShowCase[] = [];
     let next = cases.get(id);
@@ -73,5 +86,7 @@ export function fakeRead(
     query: <Row, A extends QueryArgs>(query: Query<Row, A>, _args: QueryArgInput<A>) =>
       decodeQueryRows(query, input.rows?.[query.name] ?? []),
     rules: () => rules,
+    instanceCase: (instance: string, caseId: string): InstanceCaseStatus =>
+      instanceCases[instance]?.[caseId] ?? { exists: false },
   });
 }

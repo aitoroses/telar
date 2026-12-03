@@ -27,7 +27,8 @@ pub use self::computed::{
 };
 pub use self::grants::{
     FilesGrantDecl, FilesGrantMode, GitGrantDecl, GranteeGrants, NetworkGrantDecl,
-    ProcessGrantDecl, ReadGrant, parse_env_secret_ref,
+    ProcessGrantDecl, ReadGrant, is_valid_instance_grant, is_valid_instance_name,
+    parse_env_secret_ref,
 };
 pub use self::ids::RulesHash;
 pub use self::ids::{

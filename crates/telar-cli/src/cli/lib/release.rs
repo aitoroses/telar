@@ -10,6 +10,12 @@ use telar_powers::network::{HttpRequest, HttpResponse, NetworkPower};
 const MODULE: &str = "installation.mjs";
 const TYPES: &str = "installation.d.mts";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CachePolicy {
+    ReadWrite,
+    ReadOnly,
+}
+
 pub(super) struct GitHubRelease<'a> {
     source: &'a str,
     owner: &'a str,
@@ -46,21 +52,35 @@ impl<'a> GitHubRelease<'a> {
         )
     }
 
-    pub(super) fn module(&self) -> Result<Vec<u8>, String> {
-        self.asset(MODULE).map(|(text, _)| text.into_bytes())
+    pub(super) fn module_with(&self, policy: CachePolicy) -> Result<Vec<u8>, String> {
+        self.asset(MODULE, policy)
+            .map(|(text, _)| text.into_bytes())
     }
 
     pub(super) fn declarations(&self) -> Result<(String, PathBuf), String> {
-        self.asset(TYPES)
+        self.declarations_with(CachePolicy::ReadWrite)
     }
 
-    fn asset(&self, asset: &str) -> Result<(String, PathBuf), String> {
+    pub(super) fn declarations_with(
+        &self,
+        policy: CachePolicy,
+    ) -> Result<(String, PathBuf), String> {
+        self.asset(TYPES, policy)
+    }
+
+    fn asset(&self, asset: &str, policy: CachePolicy) -> Result<(String, PathBuf), String> {
         let (files, relative) = self.cache_path(asset)?;
         let path = files.root().join(&relative);
         match files.read_to_string(&relative) {
             Ok(contents) => return Ok((contents, path)),
             Err(FilesError::NotFound { .. }) => {}
             Err(error) => return Err(error.to_string()),
+        }
+        if policy == CachePolicy::ReadOnly {
+            return Err(format!(
+                "INSTALLATION_RELEASE_UNCACHED: {} ({asset}) is not in the local cache; run telar check or telar update directly first",
+                self.source
+            ));
         }
         let url = format!(
             "https://github.com/{}/{}/releases/download/{}/{asset}",
@@ -171,7 +191,7 @@ fn valid_segment(segment: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::GitHubRelease;
+    use super::{CachePolicy, GitHubRelease};
 
     #[test]
     fn missing_fix_names_the_repo_and_tag_and_asks_for_a_published_tag() {
@@ -183,5 +203,24 @@ mod tests {
         assert!(fix.contains("release main"), "{fix}");
         assert!(fix.contains("Name a published release tag"), "{fix}");
         assert!(!fix.contains("path and working directory"), "{fix}");
+    }
+
+    #[test]
+    fn read_only_cache_policy_refuses_uncached_release_without_downloading() {
+        let release = GitHubRelease::parse("github:nonexistent-owner/nonexistent-repo@v0.0.0-none")
+            .unwrap()
+            .unwrap();
+        let mod_err = release.module_with(CachePolicy::ReadOnly).unwrap_err();
+        assert!(
+            mod_err.starts_with("INSTALLATION_RELEASE_UNCACHED:"),
+            "{mod_err}"
+        );
+        let decl_err = release
+            .declarations_with(CachePolicy::ReadOnly)
+            .unwrap_err();
+        assert!(
+            decl_err.starts_with("INSTALLATION_RELEASE_UNCACHED:"),
+            "{decl_err}"
+        );
     }
 }
