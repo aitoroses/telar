@@ -113,23 +113,44 @@ telar test
 
 ## 4. Build a release bundle
 
-Install the SDK under the `telar` package name along with `rolldown`, bundle the module with `telar-module`, emit declarations, and pack `<name>.telar.json` with `telar build`.
+Write `installation.d.mts` declaring the exported configuration surface. It must import only `telar/spec`, `telar/std`, or `telar/scenario`.
+
+```ts
+import type { Seating } from "telar/spec";
+
+export declare const demo: {
+  config(config: { readonly name: string; readonly seating?: Seating }): {
+    readonly name: string;
+    readonly seating?: Seating;
+  };
+};
+```
+
+Install the SDK under the `telar` package name matching your `telar` binary version along with `rolldown`, bundle the module with `telar-module`, and pack `dist/demo.telar.json` with `telar build`.
 
 ```sh
-pnpm add -D telar@npm:@aitoroses/telar@<version> rolldown
+TELAR_VERSION="$(telar --version | awk '{print $2}')"
+pnpm add -D "telar@npm:@aitoroses/telar@${TELAR_VERSION}" rolldown
 pnpm exec telar-module installation.ts --out installation.mjs
 telar build installation.mjs installation.d.mts --out dist
 ```
 
-`telar build` verifies that `installation.mjs` imports only `telar/spec`, `telar/std`, and `telar/scenario`, checks `installation.d.mts`, and writes `dist/demo.telar.json`.
+```text
+BUILT dist/demo.telar.json
+```
+
+`telar build` verifies the SDK stamp on `installation.mjs`, checks that both files import only `telar/spec`, `telar/std`, and `telar/scenario`, type-checks `installation.d.mts`, and writes `dist/demo.telar.json`.
 
 ## Complete result
 
-With `installation.ts` saved from step 1, run the full author loop:
+With `installation.ts` from step 1 and `installation.d.mts` from step 4 saved in your directory, run the full author loop:
 
 ```sh
 telar init ./installation.ts
 telar check
 telar test
-pnpm exec telar-module installation.ts --out installation.mjs && telar build installation.mjs installation.d.mts --out dist
+TELAR_VERSION="$(telar --version | awk '{print $2}')"
+pnpm add -D "telar@npm:@aitoroses/telar@${TELAR_VERSION}" rolldown
+pnpm exec telar-module installation.ts --out installation.mjs
+telar build installation.mjs installation.d.mts --out dist
 ```

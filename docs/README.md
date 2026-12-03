@@ -14,7 +14,7 @@ Read in order. Each page introduces concepts using only concepts from earlier pa
 
 - [01. Why telar](learn/01-why-telar.md) — installations, trails, cases, protocols, and steps.
 - [02. Protocols and needs](learn/02-protocols-and-needs.md) — schemas, contracts, roles, classes, needs, effects, actions, bounds, and refs.
-- [03. Roles, seats, and views](learn/03-roles-seats-and-views.md) — debts, seats, views, messages, acknowledgments, and send hooks.
+- [03. Roles, seats, and views](learn/03-roles-seats-and-views.md) — seats, debts, views, messages, acknowledgments, and send hooks.
 
 ## Guides
 

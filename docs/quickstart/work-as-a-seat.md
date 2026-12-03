@@ -7,38 +7,44 @@ Inspect a [seat](../learn/03-roles-seats-and-views.md#seat)'s open [debts](../le
 Export the seat identifier the host assigned you and run `telar show`.
 
 ```sh
-export TELAR_SEAT=<name>/<seat>
+export TELAR_SEAT="demo/s-000001"
 telar show
 ```
 
-`telar show` prints a `telar.show/1` JSON document listing your `debts`, the [cases](../learn/01-why-telar.md#case) visible under your [view](../learn/03-roles-seats-and-views.md#view), and your `messages`.
+`telar show` prints a `telar.show/1` JSON document listing your `debts`, the [cases](../learn/01-why-telar.md#case) visible under your [view](../learn/03-roles-seats-and-views.md#view), and your `messages`, including each delivered message's rendered `text`.
 
 ## 2. Mark delivered messages read
 
 For every delivered message with `"read": false`, run `telar read`.
 
 ```sh
-telar read <message>
+MESSAGE="f-000002"
+telar read "$MESSAGE"
 ```
 
-`telar read` prints the rendered message and records the read on the [trail](../learn/01-why-telar.md#trail). That read also satisfies a `read` [acknowledgment](../learn/03-roles-seats-and-views.md#acknowledgment).
+```text
+READ_RECORDED c-000001 s-000001 f-000002 (1 entries)
+```
+
+`telar read` records the read on the [trail](../learn/01-why-telar.md#trail) and prints `READ_RECORDED` (the message text is already in `telar show`). That read also satisfies a `read` [acknowledgment](../learn/03-roles-seats-and-views.md#acknowledgment).
 
 ## 3. Print a draft for an open debt
 
-Print the `telar.draft/1` document for the case you owe an answer on. For a message acknowledgment debt, pass `<message>` instead of `<case>`.
+Set `TARGET` to the case id for a state debt, or to the message id (for example `f-000002`) for a message acknowledgment debt. Use that same `TARGET` for drafting, checking, and submitting.
 
 ```sh
-telar answer <case> > answer.json
+TARGET="c-000001"
+telar answer "$TARGET" > answer.json
 ```
 
-Fill the `answer` object in `answer.json` using the field instructions in the draft.
+Edit `answer.json` to fill its `answer` object using the field instructions in the draft.
 
 ## 4. Check the draft with `--dry-run`
 
 Validate `answer.json` without writing to the trail. `--dry-run` checks the [contract](../learn/02-protocols-and-needs.md#contract) and runs any declared [send hook](../learn/03-roles-seats-and-views.md#send-hook).
 
 ```sh
-telar answer <case> answer.json --dry-run
+telar answer "$TARGET" answer.json --dry-run
 ```
 
 Fix every reported field problem until stdout prints:
@@ -52,18 +58,24 @@ Fix every reported field problem until stdout prints:
 Submit the checked file, then run `telar show` again to see any new debts or messages.
 
 ```sh
-telar answer <case> answer.json
+telar answer "$TARGET" answer.json
 telar show
 ```
 
 ## Complete result
 
+Replace `TELAR_SEAT`, `MESSAGE`, and `TARGET` with ids from `telar show` (set `TARGET` to the message id for an acknowledgment debt):
+
 ```sh
-export TELAR_SEAT=<name>/<seat>
+export TELAR_SEAT="demo/s-000001"
+MESSAGE="f-000002"
+TARGET="c-000001"
+
 telar show
-telar read <message>
-telar answer <case> > answer.json
-telar answer <case> answer.json --dry-run
-telar answer <case> answer.json
+telar read "$MESSAGE"
+telar answer "$TARGET" > answer.json
+"${EDITOR:-vi}" answer.json
+telar answer "$TARGET" answer.json --dry-run
+telar answer "$TARGET" answer.json
 telar show
 ```

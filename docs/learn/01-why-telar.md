@@ -1,6 +1,6 @@
 # 01. Why telar
 
-Work involving multiple participants and external checks breaks down when its rules live only in prompts, chat logs, or ad-hoc scripts. State drifts from what actually happened, skipped gates go unnoticed, and no one can prove why a decision took place.
+Work involving multiple participants and outside conditions breaks down when its rules live only in prompts, chat logs, or ad-hoc scripts. State drifts from what actually happened, skipped gates go unnoticed, and no one can prove why a decision took place.
 
 `telar` solves this by separating a generic engine from your team's rules. You declare states and valid transitions as data, and `telar` records every move in one append-only log. Any transition that violates the declared rules is refused before it enters the log.
 
@@ -42,46 +42,18 @@ A **step** is a move from one state to another inside a [protocol](#protocol).
 A step moves a [case](#case) only when its declared requirements hold. When it moves, `telar` records the transition and its updates as facts on the [trail](#trail) in one atomic batch.
 
 ```ts
-import {
-  answer,
-  compile,
-  contract,
-  defineClass,
-  installation,
-  protocol,
-  role,
-  step,
-  t,
-} from "telar/spec";
+import { protocol, step } from "telar/spec";
 
-const reviewer = role("reviewer", { view: "all" });
-const ops = defineClass("ops", { authorized: [reviewer] });
-const approval = contract("approval", { approved: t.boolean() });
-
-const review = protocol("review", {
-  data: { title: t.string({ nonEmpty: true }) },
-  states: ["open", "done"],
+export const review = protocol("review", {
+  data: {},
+  states: ["open", "in-review", "done"],
   start: "open",
   final: ["done"],
   steps: [
-    step("finish", {
-      from: "open",
-      to: "done",
-      needs: [answer(reviewer, approval)],
-    }),
+    step("start", { from: "open", to: "in-review" }),
+    step("finish", { from: "in-review", to: "done" }),
   ],
 });
-
-export const spec = compile(
-  installation({
-    name: "demo",
-    roles: [reviewer],
-    classes: [ops],
-    root: review,
-    protocols: [review],
-    roster: { seating: {}, caps: {}, grants: {} },
-  }),
-);
 ```
 
 ## What this unlocks

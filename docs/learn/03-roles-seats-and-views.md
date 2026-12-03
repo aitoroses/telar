@@ -1,29 +1,29 @@
 # 03. Roles, seats, and views
 
-A [protocol](01-why-telar.md#protocol) names [roles](02-protocols-and-needs.md#role) and [answers](02-protocols-and-needs.md#answer), but running work live raises four problems: knowing what a role owes right now, proving who may speak for it, limiting what a participant sees of the [trail](01-why-telar.md#trail), and delivering text that requires receipt or filtering.
-
-## Debt
-
-A **debt** is what a [role](02-protocols-and-needs.md#role) owes now on a [case](01-why-telar.md#case), together with the [contract](02-protocols-and-needs.md#contract) shape of the [answer](02-protocols-and-needs.md#answer).
-
-`telar` computes debts from the case's current state and outgoing [steps](01-why-telar.md#step) ([ADR 0034](../adr/0034-a-debt-is-a-step-its-seat-can-pay-now.md)). A step whose other [needs](02-protocols-and-needs.md#need) are unmet does not appear as a payable debt.
+A [protocol](01-why-telar.md#protocol) names [roles](02-protocols-and-needs.md#role) and [answers](02-protocols-and-needs.md#answer), but running work live raises four problems: proving who may speak for a role, knowing what it owes right now, limiting what a participant sees of the [trail](01-why-telar.md#trail), and delivering text that requires receipt or filtering.
 
 ## Seat
 
 A **seat** is a credential to answer for a [role](02-protocols-and-needs.md#role) on a [case](01-why-telar.md#case), a scope, or the whole [installation](01-why-telar.md#installation).
 
-Whoever holds the seat answers: a person, an agent, or a program. `telar` does not tell them apart. Authority comes strictly from the seat, never from fields inside an answer payload ([ADR 0022](../adr/0022-authority-comes-from-the-seat-never-from-the-payload.md)).
+Whoever holds the seat answers: a person, an agent, or a program. `telar` does not tell them apart. Authority comes strictly from the seat, never from fields inside an [answer](02-protocols-and-needs.md#answer) payload ([ADR 0022](../adr/0022-authority-comes-from-the-seat-never-from-the-payload.md)).
 
 <details>
 <summary>Aside: seat labels as authority (ADR 0029)</summary>
 
-A role can declare `seatLabels` mapping a key to allowed string values ([ADR 0029](../adr/0029-a-seat-label-is-a-source-of-authority.md)). Binding a seat attaches a label value in `seat-bound`, and an `answer` need can require `seatLabel: { key, values }`. Seats without a matching label are neither shown the debt nor allowed to pay it (`WRONG_SEAT_LABEL`).
+A role can declare `seatLabels` mapping a key to allowed string values ([ADR 0029](../adr/0029-a-seat-label-is-a-source-of-authority.md)). Binding a seat attaches a label value in `seat-bound`, and an `answer` need can require `seatLabel: { key, values }`. Seats without a matching label cannot satisfy that answer need (`WRONG_SEAT_LABEL`).
 
 </details>
 
+## Debt
+
+A **debt** is what a [role](02-protocols-and-needs.md#role) owes now on a [case](01-why-telar.md#case), together with the [contract](02-protocols-and-needs.md#contract) shape of the [answer](02-protocols-and-needs.md#answer).
+
+`telar` computes debts from the case's current state and outgoing [steps](01-why-telar.md#step) ([ADR 0034](../adr/0034-a-debt-is-a-step-its-seat-can-pay-now.md)). A step whose other [needs](02-protocols-and-needs.md#need) are unmet does not appear as a payable debt, and a [seat](#seat) sees only the debts it is eligible to pay.
+
 ## View
 
-A **view** is what a [seat](#seat) sees of the [trail](01-why-telar.md#trail). The [installation](01-why-telar.md#installation) declares each role's default view on `role`, and a protocol can override it with `roleView` ([ADR 0014](../adr/0014-a-seats-view-is-declared-by-the-installation.md)):
+A **view** is what a [seat](#seat) sees of the [trail](01-why-telar.md#trail). Declare each [role](02-protocols-and-needs.md#role) and its default view with `role`, and override it per [protocol](01-why-telar.md#protocol) with `roleView` ([ADR 0014](../adr/0014-a-seats-view-is-declared-by-the-installation.md)):
 
 - `all`: sees every case in the trail.
 - `lineage`: sees its anchored case, ancestors, and descendants.
@@ -77,9 +77,12 @@ Deadlines are judged on the batch clock. Each miss records `ack-missed` and runs
 
 ## Send hook
 
-A **send hook** (`hooks.send`) is an optional installation gate over rendered text before delivery to a [seat](#seat) or acceptance of a draft ([ADR 0030](../adr/0030-message-delivery-is-a-fact-gated-by-a-send-hook.md)).
+A **send hook** (`hooks.send`) is an optional installation gate over rendered text before delivery of a [message](#message) to a [seat](#seat) or before draft handling on `telar answer` ([ADR 0030](../adr/0030-message-delivery-is-a-fact-gated-by-a-send-hook.md)).
 
-Each call records `extension-observed` followed by `message-delivered` or `message-withheld` on the [trail](01-why-telar.md#trail). Parse hook input with `decodeSendHookArgs` and return a `SendVerdict` (`{ allow: true }` or `{ allow: false, reason }`). Message inputs carry `subject.origin` (`Step` for step-emitted messages, `Seat` for direct sends, [ADR 0032](../adr/0032-a-send-hook-sees-where-a-message-came-from.md)). A hook can therefore require a message kind to pass through a declared step.
+Parse hook input with `decodeSendHookArgs` and return a `SendVerdict` (`{ allow: true }` or `{ allow: false, reason }`):
+
+- **Message delivery** (`subject._tag === "Message"`): each hook call records `extension-observed` followed by `message-delivered` or `message-withheld` on the [trail](01-why-telar.md#trail). Message inputs carry `subject.origin` (`Step` for step-emitted messages, `Seat` for direct sends, [ADR 0032](../adr/0032-a-send-hook-sees-where-a-message-came-from.md)), so a hook can require a message kind to pass through a declared [step](01-why-telar.md#step).
+- **Draft gate** (`subject._tag === "Draft"`): `telar answer` runs the same hook before printing a draft, checking with `--dry-run`, or accepting a submitted answer file, refusing with `SEND_DENIED` when the hook denies. Printing a draft and `--dry-run` open the trail read-only, and draft gate calls do not write `extension-observed` or delivery facts.
 
 ```ts
 import {

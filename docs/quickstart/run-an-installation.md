@@ -15,7 +15,8 @@ curl -fsSL https://github.com/aitoroses/telar/releases/latest/download/install.s
 Run `telar init` in an empty directory, naming the installation's GitHub Release tag.
 
 ```sh
-telar init github:<owner>/<repo>@<tag>
+RELEASE="github:owner/repo@v1.0.0"
+telar init "$RELEASE"
 ```
 
 `telar init` writes `telar.config.ts`, `telar.lock` ([The lock](../reference/lock.md)), and `tsconfig.json` with editor types in `.telar/types/`.
@@ -69,7 +70,8 @@ Run `telar host` without `--once` to keep a continuous loop running, or supervis
 ## Complete result
 
 ```sh
-telar init github:<owner>/<repo>@<tag>
+RELEASE="github:owner/repo@v1.0.0"
+telar init "$RELEASE"
 telar check
 telar host --once
 telar status

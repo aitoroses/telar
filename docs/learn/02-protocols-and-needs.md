@@ -1,6 +1,6 @@
 # 02. Protocols and needs
 
-A bare state graph cannot reject malformed input, enforce who holds authority, require outside evidence, or stop infinite loops. `telar/spec` adds typed data, participants, gates, effects, and loop limits as plain data on each [protocol](01-why-telar.md#protocol).
+A bare state graph cannot reject malformed input, enforce who holds authority, require outside evidence, or stop infinite loops. `telar/spec` adds typed data, participants, gates, state updates, and loop limits as plain data on each [protocol](01-why-telar.md#protocol).
 
 ## Schema
 
@@ -33,7 +33,7 @@ export const changeData = fields({
 
 ## Role
 
-A **role** is what a participant answers for, and the replies it may give. Declare each role with `role`.
+A **role** is what a participant answers for, and the replies it may give.
 
 ## Class
 
@@ -45,7 +45,7 @@ A **need** is a requirement that must hold before a [step](01-why-telar.md#step)
 
 ### Check
 
-A **check** reads evidence from outside `telar` or runs a named evaluator, returning pass or fail ([ADR 0028](../adr/0028-a-check-is-observed-from-the-world-or-computed-by-a-named-evaluator.md)). Declare a check with `check` and call it inside a step's `needs`.
+A **check** reads evidence from outside `telar` or computes a pass/fail result from case data ([ADR 0028](../adr/0028-a-check-is-observed-from-the-world-or-computed-by-a-named-evaluator.md)). Declare a check with `check` and call it inside a step's `needs`.
 
 ### Answer
 
@@ -89,14 +89,12 @@ import {
   fields,
   fromAnswer,
   protocol,
-  role,
   set,
   step,
   t,
+  type Role,
 } from "telar/spec";
 
-const lead = role("lead", { view: "all" });
-const releaseClass = defineClass("release", { authorized: [lead] });
 const repoHead = contract("repo-head", {
   repo: t.string({ nonEmpty: true }),
   head: t.string({ nonEmpty: true }),
@@ -110,43 +108,47 @@ const decision = contract(
   }),
 );
 const ciGreen = check("ci.green", { input: repoHead });
-const deploy = defineAction({
-  id: "demo/action/deploy/1",
-  input: repoHead,
-  output: empty,
-  class: releaseClass,
-  run: () => ({}),
-});
 const data = fields({
   repo: t.string({ nonEmpty: true }),
   head: t.string({ nonEmpty: true }),
   note: engine(t.optional(t.string({ nonEmpty: true }))),
 });
 
-export const release = protocol("release", {
-  data,
-  states: ["open", "shipped"],
-  start: "open",
-  final: ["shipped"],
-  steps: [
-    step("retry", {
-      from: "open",
-      to: "open",
-      needs: [answer(lead, decision, ["Retry"])],
-      bound: bound({ max: 2, onLimit: lead }),
-    }),
-    step("ship", {
-      from: "open",
-      to: "shipped",
-      needs: [
-        ciGreen({ repo: data.repo, head: data.head }),
-        answer(lead, decision, ["Ship"]),
-        authorize(releaseClass),
-      ],
-      then: [set(data.note, fromAnswer("note")), deploy({ repo: data.repo, head: data.head })],
-    }),
-  ],
-});
+export function releaseProtocol(lead: Role) {
+  const releaseClass = defineClass("release", { authorized: [lead] });
+  const deploy = defineAction({
+    id: "demo/action/deploy/1",
+    input: repoHead,
+    output: empty,
+    class: releaseClass,
+    run: () => ({}),
+  });
+
+  return protocol("release", {
+    data,
+    states: ["open", "shipped"],
+    start: "open",
+    final: ["shipped"],
+    steps: [
+      step("retry", {
+        from: "open",
+        to: "open",
+        needs: [answer(lead, decision, ["Retry"])],
+        bound: bound({ max: 2, onLimit: lead }),
+      }),
+      step("ship", {
+        from: "open",
+        to: "shipped",
+        needs: [
+          ciGreen({ repo: data.repo, head: data.head }),
+          answer(lead, decision, ["Ship"]),
+          authorize(releaseClass),
+        ],
+        then: [set(data.note, fromAnswer("note")), deploy({ repo: data.repo, head: data.head })],
+      }),
+    ],
+  });
+}
 ```
 
 ## Ref
