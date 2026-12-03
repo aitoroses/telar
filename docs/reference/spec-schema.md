@@ -83,12 +83,12 @@ engine satisfies {
 };
 ```
 
-Marks a [case](../learn/01-why-telar.md#case) field inside [`fields`](#fields) as engine-managed so callers cannot set it when opening a case; [`compile`](spec-core.md#compile) omits it from `openData` and records its `engineManagedFields` policy.
+Marks a [case](../learn/01-why-telar.md#case) field inside [`fields`](#fields) as engine-managed. [`compile`](spec-core.md#compile) always omits the field from the public `openData` schema so external callers cannot set it when opening a case, and records an `engineManagedFields` policy only when one is attached (when `opts` specifies `default` or `allowFromParentEffect`, or via `byField`, `fromPredecessor`, or `digestOf`; bare `engine(schema)` creates no policy). When a policy is present, a parent effect ([`openChild`](spec-core.md#openchild), [`openOnMiss`](spec-core.md#openonmiss)) may supply the field when opening a child only if `allowFromParentEffect: true` is set.
 
-- `engine(schema, opts?)` sets optional `default` and `allowFromParentEffect` (default `false`).
-- `engine.byField(schema, { field, values, default })` derives the initial value from another open-data field with a fallback `default`.
-- `engine.fromPredecessor(schema, sourceField)` copies the initial value from the predecessor case's `sourceField`.
-- `engine.digestOf(schema, sourceField, opts?)` computes a deterministic content digest of `sourceField`.
+- `engine(schema, opts?)` omits the field from `openData`; passing `opts` (`default` and/or `allowFromParentEffect`, defaulting `allowFromParentEffect` to `false`) attaches an `engineManagedFields` policy.
+- `engine.byField(schema, { field, values, default })` derives the initial value from another open-data field with a fallback `default` (`allowFromParentEffect: false`).
+- `engine.fromPredecessor(schema, sourceField)` copies the initial value from the predecessor case's `sourceField` (`allowFromParentEffect: false`).
+- `engine.digestOf(schema, sourceField, opts?)` computes a deterministic content digest of `sourceField`, with optional `allowFromParentEffect` (default `false`).
 
 Returns a frozen `EngineFieldDef<S>`; throws no errors directly. See [Schema](../learn/02-protocols-and-needs.md#schema).
 

@@ -11,7 +11,7 @@ Whoever holds the seat answers: a person, an agent, or a program. `telar` does n
 <details>
 <summary>Aside: seat labels as authority (ADR 0029)</summary>
 
-A role can declare `seatLabels` mapping a key to allowed string values ([ADR 0029](../adr/0029-a-seat-label-is-a-source-of-authority.md)). Binding a seat attaches a label value in `seat-bound`, and an `answer` need can require `seatLabel: { key, values }`. Seats without a matching label cannot satisfy that answer need (`WRONG_SEAT_LABEL`).
+A role can declare `seatLabels` mapping a key to allowed string values ([ADR 0029](../adr/0029-a-seat-label-is-a-source-of-authority.md)). Binding a seat attaches a label value in `seat-bound`, and an [`answer`](../reference/spec-core.md#answer) need can require `seatLabel: { key, values }`. Seats without a matching label cannot satisfy that answer need (`WRONG_SEAT_LABEL`).
 
 </details>
 
@@ -23,7 +23,7 @@ A **debt** is what a [role](02-protocols-and-needs.md#role) owes now on a [case]
 
 ## View
 
-A **view** is what a [seat](#seat) sees of the [trail](01-why-telar.md#trail). Declare each [role](02-protocols-and-needs.md#role) and its default view with `role`, and override it per [protocol](01-why-telar.md#protocol) with `roleView` ([ADR 0014](../adr/0014-a-seats-view-is-declared-by-the-installation.md)):
+A **view** is what a [seat](#seat) sees of the [trail](01-why-telar.md#trail). Declare each [role](02-protocols-and-needs.md#role) and its default view with [`role`](../reference/spec-core.md#role), and override it per [protocol](01-why-telar.md#protocol) with [`roleView`](../reference/spec-core.md#roleview) ([ADR 0014](../adr/0014-a-seats-view-is-declared-by-the-installation.md)):
 
 - `all`: sees every case in the trail.
 - `lineage`: sees its anchored case, ancestors, and descendants.
@@ -63,23 +63,23 @@ export const blindCheck = protocol("blind-check", {
 
 ## Message
 
-A **message** is a fact of the [trail](01-why-telar.md#trail) addressed to a [role](02-protocols-and-needs.md#role) on a [case](01-why-telar.md#case). Messages carry a typed payload [contract](02-protocols-and-needs.md#contract) and a `guide` template that renders the text. Messages are what travel between seats and across installations.
+A **message** is a fact of the [trail](01-why-telar.md#trail) addressed to a [role](02-protocols-and-needs.md#role) on a [case](01-why-telar.md#case). Messages carry a typed payload [contract](02-protocols-and-needs.md#contract) and a [`guide`](../reference/spec-core.md#guide) template that renders the text. Messages are what travel between seats and across installations.
 
 ## Acknowledgment
 
-An **acknowledgment** is a receipt obligation declared on a [message](#message) with `ack`:
+An **acknowledgment** is a receipt obligation declared on a [message](#message) with [`ack`](../reference/spec-core.md#ack):
 
 - `ack.none()`: no receipt is owed.
 - `ack.read({ within, onMiss })`: the target [seat](#seat) must mark the message read at or before the deadline.
 - `ack.answer({ shape, within, onMiss })`: opens a message [debt](#debt) payable by the target role at or before the deadline. The receipt outlives the case if the case closes first ([ADR 0031](../adr/0031-an-ack-is-a-debt-on-a-message-and-a-miss-is-judged-on-the-clock.md)).
 
-Deadlines are judged on the batch clock, and a receipt arriving at or before the deadline meets the obligation. A miss triggers only strictly after the deadline (`deadline < at`), recording `ack-missed` and running the single `onMiss` action for that missed attempt (such as `redeliver()` or `openOnMiss`), advancing through `onMiss` one action per miss.
+Deadlines are judged on the batch clock, and a receipt arriving at or before the deadline meets the obligation. A miss triggers only strictly after the deadline (`deadline < at`), recording `ack-missed` and running the single `onMiss` action for that missed attempt (such as [`redeliver()`](../reference/spec-core.md#redeliver) or [`openOnMiss`](../reference/spec-core.md#openonmiss)), advancing through `onMiss` one action per miss.
 
 ## Send hook
 
 A **send hook** (`hooks.send`) is an optional installation gate over rendered text before delivery of a [message](#message) to a [seat](#seat) or before draft handling on `telar answer` ([ADR 0030](../adr/0030-message-delivery-is-a-fact-gated-by-a-send-hook.md)).
 
-Parse hook input with `decodeSendHookArgs` and return a `SendVerdict` (`{ allow: true }` or `{ allow: false, reason }`):
+Parse hook input with [`decodeSendHookArgs`](../reference/spec-core.md#decodesendhookargs) and return a `SendVerdict` (`{ allow: true }` or `{ allow: false, reason }`):
 
 - **Message delivery** (`subject._tag === "Message"`): each hook call records `extension-observed` followed by `message-delivered` or `message-withheld` on the [trail](01-why-telar.md#trail). Message inputs carry `subject.origin` (`Step` for step-emitted messages, `Seat` for direct sends, [ADR 0032](../adr/0032-a-send-hook-sees-where-a-message-came-from.md)), so a hook can require a message kind to pass through a declared [step](01-why-telar.md#step).
 - **Draft gate** (`subject._tag === "Draft"`): `telar answer` runs the same hook before printing a draft, checking with `--dry-run`, or accepting a submitted answer file, refusing with `SEND_DENIED` when the hook denies. Printing a draft and `--dry-run` open the trail read-only, and draft gate calls do not write `extension-observed` or delivery facts.
