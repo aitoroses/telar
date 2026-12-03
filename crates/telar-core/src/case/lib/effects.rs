@@ -423,10 +423,10 @@ fn parent_children_needs_compatible(
     child_proto: &ProtocolSpec,
     adopted: &CasesSpec,
 ) -> bool {
-    parent_proto
-        .steps
-        .iter()
-        .all(|step| needs_compatible_with_child(&step.needs, child_protocol, child_proto, adopted))
+    parent_proto.children.contains(child_protocol)
+        && parent_proto.steps.iter().all(|step| {
+            needs_compatible_with_child(&step.needs, child_protocol, child_proto, adopted)
+        })
 }
 
 fn resolve_scope_field(
@@ -493,6 +493,42 @@ pub(super) fn resolve_child_open(
         .into_inner();
     let scope = resolve_scope_field(&admitted, target.scope_field)?;
     Ok((parent_spec.cases_hash().clone(), admitted, scope))
+}
+
+pub(super) fn resolve_miss_open(
+    target: &ChildOpenTarget<'_>,
+    raw_data: DataMap,
+    cases: &BTreeMap<CaseId, CaseRecord>,
+    (owner_spec, attach_spec, validators): (&CasesSpec, Option<&CasesSpec>, &ValidatorRegistry),
+    policy: ChildOpenPolicy<'_>,
+) -> Result<ResolvedChildOpen, OpenDataProblem> {
+    if !policy.rule_version.adopts_child_version() {
+        let child_proto = owner_spec.protocols().get(target.protocol).ok_or_else(|| {
+            OpenDataProblem::InvalidData(format!("unknown child protocol {}", target.protocol))
+        })?;
+        let admitted =
+            admit_child_open_data(child_proto, raw_data, cases, (owner_spec, validators))?
+                .into_inner();
+        return Ok((owner_spec.cases_hash().clone(), admitted, None));
+    }
+    let candidates = [policy.adopted, attach_spec, Some(owner_spec)];
+    let mut tried: Vec<&CasesHash> = Vec::new();
+    for spec in candidates.into_iter().flatten() {
+        if tried.contains(&spec.cases_hash()) {
+            continue;
+        }
+        tried.push(spec.cases_hash());
+        if let Some(resolved) = try_adopt_child_open(target, &raw_data, cases, (spec, validators)) {
+            return Ok(resolved);
+        }
+    }
+    if let Some(child_proto) = owner_spec.protocols().get(target.protocol) {
+        admit_child_open_data(child_proto, raw_data, cases, (owner_spec, validators))?;
+    }
+    Err(OpenDataProblem::InvalidData(format!(
+        "no spec version compatible with attachment parent for child protocol {}",
+        target.protocol
+    )))
 }
 
 pub(super) struct EffectContext<'a> {

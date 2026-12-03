@@ -1,8 +1,6 @@
 use super::answer::{AdmittedAnswer, check_answer};
 use super::delivery::{AckStatus, RecordedMessage, checked_hook_verdict, queue_message_deliveries};
-use super::effects::{
-    ChildOpenPolicy, ChildOpenTarget, EffectProblem, PendingEffect, resolve_child_open,
-};
+use super::effects::{ChildOpenPolicy, ChildOpenTarget, PendingEffect, resolve_miss_open};
 use super::engine_errors::EngineError;
 use super::engine_ops::check_receipt_case_and_seat;
 use super::engine_stager::{StagedBatch, Stager};
@@ -116,6 +114,22 @@ fn resolve_miss_open_data(
         .collect()
 }
 
+fn attachment_parent<'a>(
+    table: &CaseTable,
+    artifacts: &'a Artifacts,
+    parent: &CaseId,
+) -> (Option<&'a CasesSpec>, Option<&'a ProtocolSpec>) {
+    table
+        .cases
+        .get(parent)
+        .and_then(|rec| {
+            let parent_spec = artifacts.get(rec.snapshot.spec_version())?;
+            let proto = parent_spec.protocols().get(rec.snapshot.protocol())?;
+            Some((parent_spec, proto))
+        })
+        .unzip()
+}
+
 fn miss_open_effect(
     (table, artifacts): (&CaseTable, &Artifacts),
     (case_id, msg, attempt): (&CaseId, &RecordedMessage, Attempt),
@@ -133,11 +147,7 @@ fn miss_open_effect(
     let _ = proto_for(spec, protocol)?;
     let data = resolve_miss_open_data(msg, case_id, data_map);
     let parent = nearest_open(table, case_id);
-    let parent_proto = table.cases.get(&parent).and_then(|rec| {
-        artifacts
-            .get(rec.snapshot.spec_version())
-            .and_then(|parent_spec| parent_spec.protocols().get(rec.snapshot.protocol()))
-    });
+    let (attach_spec, parent_proto) = attachment_parent(table, artifacts, &parent);
     let target = ChildOpenTarget {
         parent_proto,
         protocol,
@@ -145,7 +155,13 @@ fn miss_open_effect(
         scope_field: None,
     };
     let (case_id, message) = (case_id.clone(), msg.fact_id.clone());
-    match resolve_child_open(&target, data, &table.cases, (spec, validators), policy) {
+    match resolve_miss_open(
+        &target,
+        data,
+        &table.cases,
+        (spec, attach_spec, validators),
+        policy,
+    ) {
         Ok((spec_version, data, _)) => Ok(Some(PendingEffect::OpenForMiss {
             spec_version,
             case_id,
@@ -156,7 +172,7 @@ fn miss_open_effect(
             for_role: for_role.clone(),
             data,
         })),
-        Err(EffectProblem::ChildOpen(problem)) => {
+        Err(problem) => {
             let (code, problem) = problem.refusal();
             Ok(Some(PendingEffect::MissOpenRefused {
                 case_id,
@@ -166,10 +182,6 @@ fn miss_open_effect(
                 problems: vec![NonEmptyString::fallback_non_empty(&problem, code)],
             }))
         }
-        Err(EffectProblem::Unjustified(reason)) => Err(ReplayError::UnjustifiedAckFact {
-            kind: String::from("ack-missed"),
-            reason,
-        }),
     }
 }
 

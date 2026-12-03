@@ -1973,4 +1973,118 @@ mod tests {
             CasePhase::Closed
         );
     }
+
+    #[test]
+    fn ack_missed_on_closed_v2_child_under_v1_ancestor_falls_back_to_v1() {
+        let v1 = ack_miss_ended_in_spec("resolved", Some("sub"));
+        let v2 = ack_miss_ended_in_spec("closed-v2", Some("sub"));
+        let (v1_hash, v2_hash) = (
+            v1.cases().cases_hash().clone(),
+            v2.cases().cases_hash().clone(),
+        );
+
+        let (mut eng, lead, worker, root) = seed_parent_v1(v1);
+        eng.adopt_spec(v2, None).unwrap();
+
+        let sub_batch = answer_empty(&mut eng, &root, &lead);
+        let (sub_id, sub_ver) = one_opened_child(&sub_batch);
+        assert_eq!(sub_ver, v2_hash);
+
+        send_text(&mut eng, (&sub_id, &worker), "alert", "overdue-from-v2-sub");
+        answer_empty(&mut eng, &sub_id, &worker);
+        assert_eq!(eng.snapshot(&sub_id).unwrap().phase(), CasePhase::Closed);
+
+        eng.clock_mut().advance_ms(20).unwrap();
+        let ticked = eng.advance_clock().unwrap();
+        let (esc_id, esc_ver) = one_opened_child(&ticked);
+        assert_eq!(esc_ver, v1_hash);
+        assert_eq!(eng.snapshot(&esc_id).unwrap().parent(), Some(&root));
+
+        answer_empty(&mut eng, &esc_id, &lead);
+        assert_eq!(eng.snapshot(&root).unwrap().phase(), CasePhase::Closed);
+        let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(
+            replayed.cases().get(&sub_id).unwrap().spec_version(),
+            &v2_hash
+        );
+        assert_eq!(
+            replayed.cases().get(&esc_id).unwrap().spec_version(),
+            &v1_hash
+        );
+        assert_eq!(
+            replayed.cases().get(&root).unwrap().phase(),
+            CasePhase::Closed
+        );
+    }
+
+    fn ack_miss_legacy_field_spec(esc_final: &str, legacy_tag: Option<&str>) -> InstallationSpec {
+        let (esc_data, data_map) = legacy_tag.map_or_else(
+            || {
+                (
+                    json!({"kind": "struct", "fields": {"msg": {"schema": {"kind": "ref", "schema": "str"}}}}),
+                    json!({"msg": {"$message": "id"}}),
+                )
+            },
+            |tag| {
+                (
+                    json!({"kind": "struct", "fields": {
+                        "msg": {"schema": {"kind": "ref", "schema": "str"}},
+                        "legacy_tag": {"schema": {"kind": "ref", "schema": "str"}}
+                    }}),
+                    json!({"msg": {"$message": "id"}, "legacy_tag": {"$literal": tag}}),
+                )
+            },
+        );
+        let on_miss = json!([{"kind": "open", "protocol": "escalate", "forRole": "lead", "dataMap": data_map}]);
+        let raw = json!({
+            "format": "telar.spec/1", "name": "ack-miss-refuse-incompatible-test",
+            "schemas": {
+                "str": {"kind": "string", "nonEmpty": true}, "empty": {"kind": "struct", "fields": {}},
+                "msg": {"kind": "struct", "fields": {"text": {"schema": {"kind": "ref", "schema": "str"}}}},
+                "esc-data": esc_data, "ans": {"kind": "struct", "fields": {}}
+            },
+            "classes": {}, "roles": {"lead": {"view": "all"}, "worker": {"view": "all"}},
+            "checks": {}, "actions": {},
+            "messages": {"alert": {"payload": "msg", "template": "{{text}}", "ack": {"kind": "read", "within": 10, "onMiss": on_miss}}},
+            "root": "board", "protocols": ack_miss_ended_in_protocols(esc_final, Some("sub")),
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}, "worker": {"by": "all"}}, "caps": {}, "grants": {}}
+        });
+        StoredInstallationSpec::from_exact(parse_exact_json(&raw.to_string()).unwrap())
+            .admit()
+            .unwrap()
+    }
+
+    #[test]
+    fn ack_missed_on_closed_v2_child_under_v1_ancestor_refuses_when_no_version_compatible() {
+        let v1 = ack_miss_legacy_field_spec("resolved", Some("legacy"));
+        let v2 = ack_miss_legacy_field_spec("closed-v2", None);
+        let v2_hash = v2.cases().cases_hash().clone();
+
+        let (mut eng, lead, worker, root) = seed_parent_v1(v1);
+        eng.adopt_spec(v2, None).unwrap();
+
+        let sub_batch = answer_empty(&mut eng, &root, &lead);
+        let (sub_id, sub_ver) = one_opened_child(&sub_batch);
+        assert_eq!(sub_ver, v2_hash);
+
+        send_text(&mut eng, (&sub_id, &worker), "alert", "unopenable-miss");
+        answer_empty(&mut eng, &sub_id, &worker);
+
+        eng.clock_mut().advance_ms(20).unwrap();
+        let ticked = eng.advance_clock().unwrap();
+        assert!(opened_children(&ticked).is_empty(), "{ticked:?}");
+        assert!(
+            ticked
+                .iter()
+                .any(|e| matches!(e.fact(), Fact::AckMissOpenRefused { .. })),
+            "{ticked:?}"
+        );
+
+        let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(replayed.cases().len(), 2);
+        assert_eq!(
+            replayed.cases().get(&root).unwrap().phase(),
+            CasePhase::Open
+        );
+    }
 }
