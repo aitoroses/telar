@@ -788,11 +788,16 @@ Frozen discriminated-union schema AST returned by `t.union(variants, opts?)` on 
 ### `VariantsOf`
 
 ```ts
-import type { Contract, TypeDef, UnionType, VariantsOf } from "telar/spec";
-export const check = (v: VariantsOf<Contract<"r", UnionType<{ Go: { x: TypeDef<string> }; Stop: {} }>>>): "Go" | "Stop" => v;
+import { contract, t, type VariantsOf } from "telar/spec";
+const decision = contract("r", t.union({ Go: { x: t.string() }, Stop: {} }));
+const rawTagged = t.tagged("Go", { x: t.string() });
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
+export const checkUnion: Eq<VariantsOf<typeof decision>, "Go" | "Stop"> = true;
+export const assigned: VariantsOf<typeof decision> = "Go";
+export const checkRawTagged: Eq<VariantsOf<typeof rawTagged>, never> = true;
 ```
 
-Type-level extractor returning the union of variant tag names carried by a union or tagged [`TypeDef`](#typedef) or [`Contract`](#contract), used to type-check [`answer`](spec-core.md#answer) variant filters. See [Contract](../learn/02-protocols-and-needs.md#contract).
+Type-level extractor returning the union of variant tag names carried by a `t.union`/`t.unionOf` schema ([`UnionType`](#uniontype), [`FlattenedUnionType`](#flatteneduniontype)) or a [`Contract`](#contract) constructed with [`contract`](spec-schema.md#contract) over a union (such as `contract("r", t.union(...))`), used to type-check [`answer`](spec-core.md#answer) variant filters. A raw `t.tagged(...)` schema ([`TaggedStructType`](#taggedstructtype)) does not carry the internal variant symbol, so `VariantsOf` evaluates to `never`; similarly, `Contract<Name, S>` without its fourth `V` type parameter defaults `V` to `never`. See [Contract](../learn/02-protocols-and-needs.md#contract).
 
 ## Case fields and value refs
 

@@ -73,7 +73,7 @@ interface PowersRead {
 
 ## Standard runner: `telar.std/runner/claude-code/1`
 
-Exported as `claudeCodeRunner` from `telar/std` (`packages/telar/src/std/claude-code.ts`), written on `defineRunner` and `powers.process` like any installation runner. There is no implicit default runner: an installation opts into it by listing `runners: [claudeCodeRunner]` and `capabilities: ["process"]` on `defineInstallation`.
+Exported as [`claudeCodeRunner`](#claudecoderunner) from `telar/std` (`packages/telar/src/std/claude-code.ts`), written on `defineRunner` and `powers.process` like any installation runner. There is no implicit default runner: an installation opts into it by listing `runners: [claudeCodeRunner]` and `capabilities: ["process"]` on `defineInstallation`.
 
 Synchronous: `wake` runs `claude -p <prompt> --output-format json` (adding `--resume <ref>`, `--model`, and `--effort` when set, with `TELAR_SEAT=<installation>/<seat>`) and returns `state: "idle"` with parsed session id, holder, work (`startedAt` and `endedAt` from `WorldProcessResult`), and cost/token readings. `poll` returns `"idle"`; `end` is a no-op.
 
@@ -324,7 +324,7 @@ Constant runner identifier `"telar.std/runner/claude-code/1"` for [`claudeCodeRu
 ```ts
 import { claudeCodeRunner, type CLAUDE_CODE_RUNNER_ID, type ClaudeCodeRunnerOptions } from "telar/std"; import type { Runner } from "telar/spec"; claudeCodeRunner satisfies Runner<typeof CLAUDE_CODE_RUNNER_ID, ClaudeCodeRunnerOptions>;
 ```
-Standard synchronous Claude Code runner running `claude -p <prompt> --output-format json` under `powers.process` with `TELAR_SEAT`. See [Runner](../learn/04-world-and-powers.md#runner) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
+Standard Claude Code runner exported by `telar/std`; invocation, options, and process grant live in [Standard runner: `telar.std/runner/claude-code/1`](#standard-runner-telarstdrunnerclaude-code1). See [Runner](../learn/04-world-and-powers.md#runner) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
 
 ### `ClaudeCodeRunnerId`
 ```ts
