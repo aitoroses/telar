@@ -12,21 +12,20 @@ curl -fsSL https://github.com/aitoroses/telar/releases/latest/download/install.s
 
 ## 2. Initialize from a published release
 
-Run `telar init` in an empty directory, naming the installation's GitHub Release tag.
+Run `telar init` in an empty directory with a published GitHub Release tag (this guide uses `github:aitoroses/telar-guild@v0.15.0`).
 
 ```sh
-RELEASE="github:owner/repo@v1.0.0"
-telar init "$RELEASE"
+telar init github:aitoroses/telar-guild@v0.15.0
 ```
 
 `telar init` writes `telar.config.ts`, `telar.lock` ([The lock](../reference/lock.md)), and `tsconfig.json` with editor types in `.telar/types/`.
 
 ## 3. Configure your instance
 
-Edit `telar.config.ts` to set the instance name and seating for each [role](../learn/02-protocols-and-needs.md#role).
+Edit `telar.config.ts` to set the instance name and seating for any [role](../learn/02-protocols-and-needs.md#role) you want to override (here, `guild`'s `reviewer` role).
 
-```text
-import { "<name>" as installation } from "github:<owner>/<repo>@<tag>";
+```ts
+import { "guild" as installation } from "github:aitoroses/telar-guild@v0.15.0";
 
 export default installation.config({
   name: "my-team",
@@ -47,7 +46,7 @@ telar check
 ```
 
 ```text
-CHECKED my-team (1 scenarios, replay ok, cases <sha256>)
+CHECKED my-team (2 scenarios, replay ok, cases a1d3e1eda21d2cdfdf035546dee5cb0effea1daa130c1010a956053e7b43af38)
 ```
 
 `telar check` never modifies `telar.lock`. After changing an installation import, run `telar update` to refresh the lock, then run `telar check` again.
@@ -62,7 +61,7 @@ telar status
 ```
 
 ```json
-{"awaitedChecks":[],"endedSeats":[],"format":"telar.show/1","hostRunning":false,"lastPassAt":1700000000000,"nextDeadline":null,"openReceipts":[],"seats":[],"stuckSeats":[],"unreadSeats":[],"unseatedDebts":[],"view":"host"}
+{"awaitedChecks":[],"endedSeats":[],"format":"telar.show/1","hint":"No telar host is running. Start it with `telar host`, or run it under launchd, systemd, or cron (see docs/reference/host.md).","hostRunning":false,"lastPassAt":1700000000000,"nextDeadline":null,"openReceipts":[],"seats":[{"role":"chief-of-staff","seat":"s-000001"},{"role":"user","seat":"s-000002"}],"stuckSeats":[],"unreadSeats":[],"unseatedDebts":[],"view":"host"}
 ```
 
 Run `telar host` without `--once` to keep a continuous loop running, or supervise it with `launchd`, `systemd`, or `cron` ([Running outside a terminal](../reference/host.md#running-outside-a-terminal)).
@@ -70,8 +69,19 @@ Run `telar host` without `--once` to keep a continuous loop running, or supervis
 ## Complete result
 
 ```sh
-RELEASE="github:owner/repo@v1.0.0"
-telar init "$RELEASE"
+telar init github:aitoroses/telar-guild@v0.15.0
+cat <<'EOF' > telar.config.ts
+import { "guild" as installation } from "github:aitoroses/telar-guild@v0.15.0";
+
+export default installation.config({
+  name: "my-team",
+  seating: {
+    roles: {
+      reviewer: { manual: true },
+    },
+  },
+});
+EOF
 telar check
 telar host --once
 telar status

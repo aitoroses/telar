@@ -19,7 +19,7 @@ The **trail** is the append-only record of everything that happened, stored in o
 <details>
 <summary>Aside: deterministic replay</summary>
 
-Live execution and replay run the same pure reducer ([ADR 0024](../adr/0024-replay-and-live-share-one-evidence-reducer.md)). Replaying a trail calls no external tools or plugins and verifies every fact against the rules pinned when the work opened. Editing or dropping a fact causes `telar replay` to fail.
+Live execution and replay run the same pure reducer ([ADR 0024](../adr/0024-replay-and-live-share-one-evidence-reducer.md)). Replaying a trail calls no external tools or plugins. `telar replay` validates the available batches against the rules recorded in the trail and refuses inconsistencies it detects, such as invalid sequences, split or incomplete batches, hash mismatches, or transitions that violate those rules. Because replay checks only the entries present in the file, it does not certify that later batches are present or detect every missing or edited fact (for example, a cleanly truncated tail).
 
 </details>
 
