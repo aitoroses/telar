@@ -8,7 +8,7 @@ Value exports from `telar/std` for [verdicts](../learn/06-std-patterns.md#verdic
 ```ts
 import type { Query } from "telar/spec"; import { judgmentAccuracy, type JudgmentAccuracyRow } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof judgmentAccuracy, Query<JudgmentAccuracyRow>> = true;
 ```
-Standard `"judgment-accuracy"` [query](../learn/05-versions-and-queries.md#query) reporting labeled, confirmed, and unlabeled confident answers plus accuracy per question, version, and rung; see [Judgment](../learn/06-std-patterns.md#judgment) and [`JudgmentAccuracyRow`](std-types.md#judgmentaccuracyrow).
+Standard `"judgment-accuracy"` [query](../learn/05-versions-and-queries.md#query) returning [`JudgmentAccuracyRow`](std-types.md#judgmentaccuracyrow) rows from judgment and override facts; see [Judgment](../learn/06-std-patterns.md#judgment).
 
 ## Acknowledgments and missed-ack
 

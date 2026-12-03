@@ -790,14 +790,18 @@ Frozen discriminated-union schema AST returned by `t.union(variants, opts?)` on 
 ```ts
 import { contract, t, type VariantsOf } from "telar/spec";
 const decision = contract("r", t.union({ Go: { x: t.string() }, Stop: {} }));
-const rawTagged = t.tagged("Go", { x: t.string() });
+const singleEmpty = contract("empty", t.tagged("Go", {}));
+const singleWithFields = contract("single", t.tagged("Go", { x: t.string() }));
+const rawTagged = t.tagged("Go", {});
 type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
 export const checkUnion: Eq<VariantsOf<typeof decision>, "Go" | "Stop"> = true;
 export const assigned: VariantsOf<typeof decision> = "Go";
+export const checkSingleEmpty: Eq<VariantsOf<typeof singleEmpty>, "Go"> = true;
+export const checkSingleWithFields: Eq<VariantsOf<typeof singleWithFields>, never> = true;
 export const checkRawTagged: Eq<VariantsOf<typeof rawTagged>, never> = true;
 ```
 
-Type-level extractor returning the union of variant tag names carried by a `t.union`/`t.unionOf` schema ([`UnionType`](#uniontype), [`FlattenedUnionType`](#flatteneduniontype)) or a [`Contract`](#contract) constructed with [`contract`](spec-schema.md#contract) over a union (such as `contract("r", t.union(...))`), used to type-check [`answer`](spec-core.md#answer) variant filters. A raw `t.tagged(...)` schema ([`TaggedStructType`](#taggedstructtype)) does not carry the internal variant symbol, so `VariantsOf` evaluates to `never`; similarly, `Contract<Name, S>` without its fourth `V` type parameter defaults `V` to `never`. See [Contract](../learn/02-protocols-and-needs.md#contract).
+Type-level extractor returning the union of variant tag names carried by a `t.union`/`t.unionOf` schema ([`UnionType`](#uniontype), [`FlattenedUnionType`](#flatteneduniontype)) or a [`Contract`](#contract) whose fourth `V` type parameter is populated, used to type-check [`answer`](spec-core.md#answer) variant filters. [`contract`](spec-schema.md#contract) populates `V` for unions (such as `contract("r", t.union(...))`) and for single tagged schemas matching `TaggedStructType<Tag, FieldSchemaMap, string>` (such as `contract("empty", t.tagged("Go", {}))`, yielding `"Go"` — when a single tagged schema carries fields whose value types are not assignable to the tag literal, such as `contract("single", t.tagged("Go", { x: t.string() }))`, that conditional check fails and `V` falls back to `never` unless annotated explicitly on [`Contract`](#contract)). A raw `t.tagged(...)` schema ([`TaggedStructType`](#taggedstructtype)) does not carry the internal variant symbol, so `VariantsOf` evaluates to `never`; similarly, `Contract<Name, S>` without its fourth `V` type parameter defaults `V` to `never`. See [Contract](../learn/02-protocols-and-needs.md#contract).
 
 ## Case fields and value refs
 

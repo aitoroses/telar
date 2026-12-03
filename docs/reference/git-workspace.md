@@ -63,7 +63,7 @@ Each is a `GitWorkspaceError` with that `code`.
 
 ## Grant
 
-[`GIT_WORKSPACE_GRANT`](#gitworkspacegrant) lists one `{ executable: "git", argsPrefix: [<subcommand>] }` per subcommand the helper runs (`init`, `config`, `fetch`, `hash-object`, `update-ref`, `cat-file`, `worktree`, `rev-parse`, and `check-ref-format`) plus `{ executable: "rmdir", argsPrefix: [] }` for empty seat directory cleanup in `remove`. Spread it into `roster.grants[<namespace>].process` for the namespace of the piece that calls the helper.
+See [`GIT_WORKSPACE_GRANT`](#gitworkspacegrant) for the process grants required by [`gitWorkspace`](#gitworkspace).
 
 ## API entries
 
@@ -71,7 +71,7 @@ Each is a `GitWorkspaceError` with that `code`.
 ```ts
 import { GIT_WORKSPACE_GRANT } from "telar/std"; import type { ProcessGrantDecl } from "telar/spec"; GIT_WORKSPACE_GRANT satisfies readonly ProcessGrantDecl[];
 ```
-Process grant entries for the `git` subcommands and `rmdir` called by [`gitWorkspace`](#gitworkspace); spread into `roster.grants[<namespace>].process`. See [Git workspace](../learn/06-std-patterns.md#git-workspace) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
+Process grant entries required by [`gitWorkspace`](#gitworkspace): one `{ executable: "git", argsPrefix: [<subcommand>] }` for each `git` subcommand (`init`, `config`, `fetch`, `hash-object`, `update-ref`, `cat-file`, `worktree`, `rev-parse`, and `check-ref-format`) plus `{ executable: "rmdir", argsPrefix: [] }` for empty seat directory cleanup in `remove`. Spread it into `roster.grants[<namespace>].process` for the namespace of the piece that calls the helper. See [Git workspace](../learn/06-std-patterns.md#git-workspace) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
 
 ### `GIT_WORKSPACE_LOCK_REF`
 ```ts
