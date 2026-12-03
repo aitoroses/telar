@@ -101,10 +101,23 @@ In TypeScript, `bindQuery(query, { kind: "case-opened" })` decodes the arguments
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { checkQuery } from "telar/contract";
-import type { Query, QueryArg } from "telar/spec";
-declare const factsOf: Query<{ readonly n: number }, { readonly kind: QueryArg<string> }>;
+import { defineQuery, type QueryRowSchema, type StandardSchema } from "telar/spec";
 
-const db = new DatabaseSync(":memory:"); // create facts and insert the rows the query reads
+const nonEmpty: StandardSchema<string> = {
+  "~standard": { version: 1, vendor: "demo", validate: (v) => (typeof v === "string" && v.length > 0 ? { value: v } : { issues: [{ message: "non-empty" }] }) },
+};
+const countRow: QueryRowSchema<{ readonly n: number }> = {
+  "~standard": { version: 1, vendor: "demo", validate: (v) => { const n: unknown = typeof v === "object" && v !== null ? Reflect.get(v, "n") : undefined; return typeof n === "number" ? { value: { n } } : { issues: [{ path: ["n"], message: "number" }] }; } },
+};
+const factsOf = defineQuery({
+  name: "facts-of",
+  args: { kind: { schema: nonEmpty, description: "a fact kind, such as case-opened" } },
+  sql: "SELECT COUNT(*) AS n FROM facts WHERE kind = :kind",
+  row: countRow,
+});
+
+const db = new DatabaseSync(":memory:");
+db.exec("CREATE TABLE facts (kind TEXT); INSERT INTO facts VALUES ('case-opened');");
 assert.deepEqual(checkQuery(factsOf, {
   select: (sql, params) => db.prepare(sql).all(params),
   args: { kind: "case-opened" },

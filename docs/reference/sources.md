@@ -5,15 +5,21 @@ A [source](../learn/04-world-and-powers.md#source) turns events in the [world](.
 ## Shape
 
 ```ts
-import type { StandardSchema, WorldPowers } from "telar/spec";
-type SourceId = `${string}/source/${string}/${number}`;
-interface Source<Id extends SourceId, Options, Fields extends Record<string, StandardSchema>> {
-  readonly id: Id;
-  readonly options: StandardSchema<Options>;
-  readonly event: Fields;                    // one schema per field of the event data
-  poll(input: { now: string; last?: { key: string; at: string }; options: Options }, powers: WorldPowers): SourceEvent<Fields>[];
-}
-interface SourceEvent<Fields extends Record<string, StandardSchema>> { readonly key: string; readonly at: string; readonly data: { readonly [field in keyof Fields]: unknown } }
+import { defineSource, type Source, type SourceEvent, type SourceEventData, type SourcePollInput, type StandardSchema, type WorldPowers } from "telar/spec";
+
+const nonEmpty: StandardSchema<string> = {
+  "~standard": { version: 1, vendor: "acme", validate: (v) => (typeof v === "string" && v.length > 0 ? { value: v } : { issues: [{ message: "non-empty" }] }) },
+};
+const event = { title: nonEmpty } as const;
+
+export const feed: Source<"acme/source/feed/1", string, typeof event> = defineSource({
+  id: "acme/source/feed/1",
+  options: nonEmpty,
+  event,
+  poll({ now, last, options }: SourcePollInput<string>, _powers: WorldPowers): readonly SourceEvent<SourceEventData<typeof event>>[] {
+    return last?.key === options ? [] : [{ key: options, at: now, data: { title: options } }];
+  },
+});
 ```
 
 - **`key`**: unique per instance, forever. The host opens at most one case per key.
@@ -21,7 +27,7 @@ interface SourceEvent<Fields extends Record<string, StandardSchema>> { readonly 
 - **`data`**: exactly the declared fields, each decoded by its schema. An event that does not decode is reported as `SOURCE_EVENT_INVALID` and opens nothing.
 - **`now`**: the engine clock of the pass. **`last`**: the newest event this instance opened, as the engine's table knows it from the trail.
 
-Fill the seam with `defineSource` from `telar/spec` and list the source in `defineInstallation({ sources: [...] })`. std's sources are listed the same way.
+Fill the seam with [`defineSource`](#definesource) from `telar/spec` and list the source in `defineInstallation({ sources: [...] })`. For the full signatures, see [`Source`](#source), [`SourceId`](#sourceid), [`SourcePollInput`](#sourcepollinput), [`SourceEvent`](#sourceevent), and [`SourceEventData`](#sourceeventdata). std's sources are listed the same way.
 
 ## Team config
 
