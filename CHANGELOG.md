@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.12.0](https://github.com/aitoroses/telar/compare/v0.11.0...v0.12.0) (2026-12-03)
+
+
+### Features
+
+* **cli:** multi-instance targeting, pause/resume, status/query/host --all ([#356](https://github.com/aitoroses/telar/issues/356)) ([61ed113](https://github.com/aitoroses/telar/commit/61ed1138be695b8363cd53e089683320f495d564))
+
 ## [0.11.0](https://github.com/aitoroses/telar/compare/v0.10.0...v0.11.0) (2026-12-02)
 
 
