@@ -54,13 +54,33 @@ function baseFixture(root: string, extra: Readonly<Record<string, string>> = {})
   expect(runDocsCheck({ repoRoot: root, writeUrls: true }).ok).toBe(true);
 }
 
+function redirectsFixture(root: string, extra: Readonly<Record<string, string>> = {}): void {
+  writeFiles(root, {
+    "docs/README.md": "# Overview\n\nStart in [learn](learn/concepts.md#roles).\n",
+    "docs/learn/concepts.md": "# Roles\n\nOverview.\n",
+    "docs/guides/run.md": "# Run Setup\n\nGuide.\n",
+    ...extra,
+  });
+  expect(runDocsCheck({ repoRoot: root, writeUrls: true }).ok).toBe(true);
+}
+
 describe("docs-check", () => {
-  it("slugifies GitHub headings and passes a clean fixture with case-only pairs", () => {
+  it("slugifies GitHub headings preserving underscores and passes a clean fixture with case-only pairs", () => {
     expect(slugifyHeading("`telar init`")).toBe("telar-init");
     expect(slugifyHeading("Quick start & setup (v2)")).toBe("quick-start--setup-v2");
+    expect(slugifyHeading("SDK_STAMP")).toBe("sdk_stamp");
+    expect(slugifyHeading("`GIT_WORKSPACE_GRANT`")).toBe("git_workspace_grant");
     withScratchDir("telar-docs-clean-", (dir) => {
-      baseFixture(dir);
+      baseFixture(dir, {
+        "docs/guides/run.md":
+          "# `SDK_STAMP`\n\n## `SDK_STAMP`\n\n## `SDK_STAMP`\n\nSee [first](#sdk_stamp), [second](#sdk_stamp-1), [third](#sdk_stamp-2), and [`telar-module`](../reference/cli.md#telar-module).\n",
+      });
       expect(runDocsCheck({ repoRoot: dir }).findings).toEqual([]);
+      writeFiles(dir, {
+        "docs/guides/run.md":
+          "# `SDK_STAMP`\n\nSee [wrong](#sdkstamp) and [`telar-module`](../reference/cli.md#telar-module).\n",
+      });
+      expect(hasMsg(byCheck(dir, "links"), 'broken anchor "#sdkstamp"', 3)).toBe(true);
     });
   });
 
@@ -159,10 +179,7 @@ describe("docs-check", () => {
 
   it("checks URL manifest, writeUrls removal guard, removed-page anchors, and dangling redirects", () => {
     withScratchDir("telar-docs-redir-", (dir) => {
-      baseFixture(dir, {
-        "docs/guides/run.md":
-          "# Run Setup\n\nRun [`telar-module`](../reference/cli.md#telar-module).\n",
-      });
+      redirectsFixture(dir);
       const urlsFile = join(dir, "docs", "urls.json");
       rmSync(urlsFile);
       expect(byCheck(dir, "redirects").length).toBeGreaterThan(0);
@@ -195,12 +212,130 @@ describe("docs-check", () => {
       expect(byCheck(dir, "redirects")).toEqual([]);
       writeFiles(dir, { "docs/redirects.json": '{"docs/guides/run.md":"docs/README.md#missing"}' });
       expect(hasMsg(byCheck(dir, "redirects"), "dangling redirect")).toBe(true);
-      writeFiles(dir, { "docs/redirects.json": "{}", "docs/learn/concepts.md": "# Renamed\n" });
+      writeFiles(dir, { "docs/redirects.json": "{}" });
+      const dropped = runDocsCheck({ repoRoot: dir, writeUrls: true });
+      expect(dropped.ok).toBe(false);
+      expect(hasMsg(dropped.findings, 'retired page "docs/guides/run.md"')).toBe(true);
+      writeFiles(dir, {
+        "docs/redirects.json":
+          '{"docs/guides/run.md":"docs/README.md#overview","docs/guides/run.md#run-setup":"docs/README.md#overview"}',
+        "docs/learn/concepts.md": "# Renamed\n",
+      });
       expect(hasMsg(byCheck(dir, "redirects"), "retired anchor")).toBe(true);
       writeFiles(dir, { "docs/learn/concepts.md": '# Renamed\n\n<a id="roles"></a>\n' });
       const alias = byCheck(dir, "redirects");
       expect(hasMsg(alias, "retired anchor")).toBe(false);
       expect(hasMsg(alias, "unrecorded anchor")).toBe(true);
+    });
+  });
+
+  it("checks list-indented and blockquote code fences at exact file:line", () => {
+    withScratchDir("telar-docs-nested-fences-", (dir) => {
+      baseFixture(dir);
+      writeFiles(dir, {
+        "docs/learn/concepts.md":
+          '# Roles\n\n1. Valid:\n\n   ```ts\n   import { role } from "telar/spec";\n   const ok = role("worker");\n   void ok;\n   ```\n\n2. Broken:\n\n   ```ts\n   import { role } from "telar/spec";\n   const bad: number = role("worker");\n   void bad;\n   ```\n\n   ```\n   untagged\n   ```\n\n   ```javascript\n   const x = 1;\n   ```\n\n> ```ts\n> const q: number = "bad";\n> void q;\n> ```\n',
+      });
+      const ex = byCheck(dir, "examples");
+      expect(hasMsg(ex, "TS2322", 15)).toBe(true);
+      expect(hasMsg(ex, "untagged", 19)).toBe(true);
+      expect(hasMsg(ex, 'unsupported code fence tag "javascript"', 23)).toBe(true);
+      expect(hasMsg(ex, "TS2322", 28)).toBe(true);
+
+      writeFiles(dir, {
+        "docs/learn/concepts.md":
+          '# Roles\n\n1. Clean:\n\n   ```ts\n   import { role } from "telar/spec";\n   const ok = role("worker");\n   void ok;\n   ```\n',
+      });
+      expect(byCheck(dir, "examples")).toEqual([]);
+    });
+  });
+
+  it("checks multi-line links, reference links, and inline-code spans at exact file:line", () => {
+    withScratchDir("telar-docs-multiline-", (dir) => {
+      baseFixture(dir);
+      writeFiles(dir, {
+        "docs/learn/concepts.md":
+          "# Roles\n\nRun `telar\ninit` and see [\n`Role`\n](../reference/spec.md#role).\n\nBad [multi\ntarget](docs/missing.md) and [multi\nanchor](\n  ../README.md#nope\n).\n\nRef [multi\nref][bad\nref] and [undef\nlabel][missing\ndef].\n\n[bad\nref]: ../README.md#missing\n",
+      });
+      const xr = byCheck(dir, "cross-links");
+      expect(hasMsg(xr, "unlinked `telar init`", 3)).toBe(true);
+      expect(hasMsg(xr, "`Role` links to ../reference/spec.md#role", 5)).toBe(true);
+      const links = byCheck(dir, "links");
+      expect(hasMsg(links, 'broken link target "docs/missing.md"', 8)).toBe(true);
+      expect(hasMsg(links, 'broken anchor "#nope"', 9)).toBe(true);
+      expect(hasMsg(links, 'broken anchor "#missing"', 14)).toBe(true);
+      expect(hasMsg(links, 'unresolved reference link "[missing def]"', 16)).toBe(true);
+
+      writeFiles(dir, {
+        "docs/learn/concepts.md":
+          "# Roles\n\nRun [`telar\ninit`](\n  ../reference/cli.md#telar-init\n) and [\n`Role`\n][role\nref].\n\n[role\nref]: ../reference/types.md#role\n",
+      });
+      expect(byCheck(dir, "cross-links")).toEqual([]);
+      expect(byCheck(dir, "links")).toEqual([]);
+    });
+  });
+
+  it("requires rendered <a id> alias on surviving page and preserves append-only redirects baseline", () => {
+    withScratchDir("telar-docs-alias-baseline-", (dir) => {
+      redirectsFixture(dir, {
+        "docs/redirects.json": '{"docs/how-to/old.md":"docs/guides/run.md"}',
+      });
+      const urlsFile = join(dir, "docs", "urls.json");
+      const redirFile = join(dir, "docs", "redirects.json");
+
+      expect(JSON.parse(readFileSync(urlsFile, "utf8"))).toMatchObject({
+        "docs/how-to/old.md": [],
+      });
+
+      const missingAlias =
+        'retired anchor "docs/guides/run.md#run-setup" on surviving page lacks rendered <a id="run-setup"> alias';
+      writeFiles(dir, {
+        "docs/guides/run.md": "# Run Now\n",
+        "docs/redirects.json":
+          '{"docs/how-to/old.md":"docs/guides/run.md","docs/guides/run.md#run-setup":"docs/guides/run.md#run-now"}',
+      });
+      const noAlias = runDocsCheck({ repoRoot: dir, writeUrls: true });
+      expect(noAlias.ok).toBe(false);
+      expect(hasMsg(noAlias.findings, missingAlias)).toBe(true);
+
+      writeFiles(dir, {
+        "docs/guides/run.md":
+          '# Run Now\n\n<!-- <a id="run-setup"></a> -->\n<div><!-- <a id="hidden"></a> --><a id="live"></a></div>\n\nSee [old](#run-setup), [hidden](#hidden), and [live](#live).\n',
+        "docs/redirects.json": '{"docs/how-to/old.md":"docs/guides/run.md"}',
+      });
+      const commented = runDocsCheck({ repoRoot: dir, writeUrls: true });
+      expect(commented.ok).toBe(false);
+      expect(hasMsg(commented.findings, 'broken anchor "#run-setup"', 6)).toBe(true);
+      expect(hasMsg(commented.findings, 'broken anchor "#hidden"', 6)).toBe(true);
+      expect(hasMsg(commented.findings, 'broken anchor "#live"')).toBe(false);
+      expect(hasMsg(commented.findings, missingAlias)).toBe(true);
+
+      const withFrag =
+        '{"docs/how-to/old.md":"docs/guides/run.md","docs/gone.md#legacy":"docs/README.md#overview"}';
+      writeFiles(dir, {
+        "docs/guides/run.md": '# Run Now\n\n<a id="run-setup"></a>\n\nSee [old](#run-setup).\n',
+        "docs/redirects.json": withFrag,
+      });
+      expect(runDocsCheck({ repoRoot: dir, writeUrls: true }).ok).toBe(true);
+      expect(runDocsCheck({ repoRoot: dir }).findings).toEqual([]);
+      expect(JSON.parse(readFileSync(urlsFile, "utf8"))).toMatchObject({
+        "docs/gone.md#legacy": [],
+      });
+      expect(JSON.parse(readFileSync(redirFile, "utf8"))).toEqual(JSON.parse(withFrag));
+
+      writeFiles(dir, { "docs/redirects.json": '{"docs/how-to/old.md":"docs/guides/run.md"}' });
+      const droppedFrag = runDocsCheck({ repoRoot: dir, writeUrls: true });
+      expect(droppedFrag.ok).toBe(false);
+      expect(
+        hasMsg(droppedFrag.findings, 'retired anchor "docs/gone.md#legacy" lacks redirect'),
+      ).toBe(true);
+
+      writeFiles(dir, { "docs/redirects.json": "{}" });
+      const dropped = runDocsCheck({ repoRoot: dir, writeUrls: true });
+      expect(dropped.ok).toBe(false);
+      expect(hasMsg(dropped.findings, 'retired page "docs/how-to/old.md" lacks redirect')).toBe(
+        true,
+      );
     });
   });
 

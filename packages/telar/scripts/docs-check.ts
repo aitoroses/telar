@@ -3,6 +3,8 @@ import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { Nodes, PhrasingContent, Root } from "mdast";
+import { fromMarkdown } from "mdast-util-from-markdown";
 
 const SCRATCH_ROOT: string = fs.existsSync("/dev/shm") ? "/dev/shm" : tmpdir();
 const SCRIPT_DIR: string = dirname(fileURLToPath(import.meta.url));
@@ -14,9 +16,9 @@ const CROSSLINK_PREFIXES = ["docs/quickstart/", "docs/learn/", "docs/guides/"] a
 const LINK_SCAN = ["docs", "README.md", "packages/telar/README.md"] as const;
 const TS_LANGS = new Set(["ts", "typescript"]);
 const NON_CODE_LANGS = new Set("sh text json jsonc sql toml yaml mermaid pseudo".split(" "));
-const DEF_LABEL_RE = /^ {0,3}\[((?:\\.|[^[\]\\])+)\]:[ \t]*(.*)$/;
-const DEF_DEST_RE = /^[ \t]*(?:<([^>\n]+)>|([^\s<>]+))(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*$/;
-const FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const HTML_TOKEN_RE = /<!--(?:>|->|[\s\S]*?(?:-->|$))|<[a-zA-Z](?:"[^"]*"|'[^']*'|[^'">])*>/g;
+const HTML_ATTR_RE = /([a-zA-Z_:][\w:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`/]+)))?/g;
+const UNRESOLVED_REF_RE = /\[([^[\]]+)\]\[([^[\]]*)\]/g;
 const LINE_ANCHOR_RE = /^L\d+(?:-L\d+)?$/;
 
 export type DocsCheckName = "examples" | "coverage" | "cross-links" | "links" | "redirects";
@@ -44,13 +46,30 @@ export interface ExtractedPackageExports {
   readonly bins: readonly string[];
 }
 
+interface MdCodeSpan {
+  readonly code: string;
+  readonly line: number;
+}
+interface MdLink {
+  readonly target: string;
+  readonly line: number;
+  readonly refKey?: string;
+  readonly codeSpans: readonly MdCodeSpan[];
+}
 interface ParsedMd {
   readonly relPath: string;
   readonly lineCount: number;
   readonly fences: readonly { lang: string; code: string; line: number; codeLine: number }[];
-  readonly headings: readonly { level: number; rawText: string; slug: string; line: number }[];
+  readonly headings: readonly {
+    level: number;
+    sym: string | undefined;
+    slug: string;
+    line: number;
+  }[];
   readonly anchors: ReadonlySet<string>;
-  readonly nonFenceLines: readonly { line: number; text: string }[];
+  readonly bareCode: readonly MdCodeSpan[];
+  readonly links: readonly MdLink[];
+  readonly unresolvedRefs: readonly { readonly name: string; readonly line: number }[];
   readonly refDefs: ReadonlyMap<string, { readonly target: string; readonly line: number }>;
 }
 interface RefEntry {
@@ -126,80 +145,211 @@ function collectMd(root: string, paths: readonly string[]): string[] {
   return [...out].toSorted(cmp);
 }
 
-export function slugifyHeading(text: string): string {
-  return stripHtml(text)
-    .replace(/\[([^\]]+)\](?:\([^)]*\)|\[[^\]]*\])/g, "$1")
-    .replace(/[`*_~]/g, "")
+const normCode = (s: string): string => s.replace(/\s+/g, " ").trim();
+const nodeLine = (node: Nodes): number => node.position?.start.line ?? 1;
+
+function slugifyPlain(text: string): string {
+  return text
     .trim()
     .toLowerCase()
     .replace(/[^\p{L}\p{N}\s_-]/gu, "")
-    .replace(/ /g, "-");
+    .replace(/\s/g, "-");
+}
+
+export function slugifyHeading(text: string): string {
+  return slugifyPlain(
+    stripHtml(text)
+      .replace(/\[([^\]]+)\](?:\([^)]*\)|\[[^\]]*\])/g, "$1")
+      .replace(/[`*~]/g, ""),
+  );
+}
+
+function phrasingText(nodes: readonly PhrasingContent[]): string {
+  let out = "";
+  for (const n of nodes) {
+    if (n.type === "text" || n.type === "inlineCode") out += n.value;
+    else if (n.type === "break") out += " ";
+    else if (n.type === "image" || n.type === "imageReference") out += n.alt ?? "";
+    else if ("children" in n) out += phrasingText(n.children);
+  }
+  return out;
+}
+
+function collectHtmlAnchors(nodes: readonly Nodes[], anchors: Set<string>): void {
+  for (const n of nodes) {
+    if (n.type === "html") {
+      for (const tok of n.value.matchAll(HTML_TOKEN_RE)) {
+        const tag = tok[0];
+        if (!/^<a[\s>]/i.test(tag)) continue;
+        for (const m of tag.slice(2, -1).matchAll(HTML_ATTR_RE)) {
+          const attr = m[1]?.toLowerCase();
+          if (attr !== "id" && attr !== "name") continue;
+          const id = (m[2] ?? m[3] ?? m[4])?.trim();
+          if (id !== undefined && id.length > 0) anchors.add(id);
+        }
+      }
+    } else if ("children" in n) collectHtmlAnchors(n.children, anchors);
+  }
+}
+
+function collectInlineCode(nodes: readonly PhrasingContent[]): MdCodeSpan[] {
+  const out: MdCodeSpan[] = [];
+  const walk = (list: readonly PhrasingContent[]): void => {
+    for (const n of list) {
+      if (n.type === "inlineCode") out.push({ code: normCode(n.value), line: nodeLine(n) });
+      else if ("children" in n) walk(n.children);
+    }
+  };
+  walk(nodes);
+  return out;
+}
+
+function collectUnresolvedRefs(
+  nodes: readonly PhrasingContent[],
+  out: { name: string; line: number }[],
+): void {
+  const runs: { text: string; line: number }[][] = [[]];
+  const push = (seg: { text: string; line: number }): void => {
+    runs.at(-1)?.push(seg);
+  };
+  const visit = (n: PhrasingContent): void => {
+    if (
+      n.type === "link" ||
+      n.type === "linkReference" ||
+      n.type === "image" ||
+      n.type === "imageReference" ||
+      n.type === "html"
+    ) {
+      if ((runs.at(-1)?.length ?? 0) > 0) runs.push([]);
+    } else if (n.type === "text") push({ text: n.value, line: nodeLine(n) });
+    else if (n.type === "inlineCode")
+      push({ text: n.value.replace(/[[\]]/g, " "), line: nodeLine(n) });
+    else if (n.type === "break") push({ text: "\n", line: nodeLine(n) });
+    else if ("children" in n) for (const c of n.children) visit(c);
+  };
+  for (const n of nodes) visit(n);
+  for (const run of runs) {
+    if (run.length === 0) continue;
+    const joined = run.map((s) => s.text).join("");
+    for (const m of joined.matchAll(UNRESOLVED_REF_RE)) {
+      const idx = m.index;
+      if (idx > 0 && /[A-Za-z0-9_$!]/.test(joined[idx - 1] ?? "")) continue;
+      const rawLabel = (m[1] ?? "").replace(/\s+/g, " ").trim();
+      if (rawLabel.length === 0) continue;
+      const rawRef = (m[2] ?? "").replace(/\s+/g, " ").trim();
+      let pos = 0;
+      let line = run[0]?.line ?? 1;
+      for (const seg of run) {
+        if (idx < pos + seg.text.length) {
+          line = seg.line + (seg.text.slice(0, idx - pos).match(/\n/g)?.length ?? 0);
+          break;
+        }
+        pos += seg.text.length;
+      }
+      out.push({ name: rawRef.length > 0 ? rawRef : rawLabel, line });
+    }
+  }
 }
 
 function parseMd(relPath: string, content: string): ParsedMd {
-  const lines = content.replace(/\r\n/g, "\n").split("\n");
+  const normalized = content.replace(/\r\n/g, "\n");
+  const lineCount = normalized.split("\n").length;
+  const tree: Root = fromMarkdown(normalized);
   const fences: { lang: string; code: string; line: number; codeLine: number }[] = [];
-  const headings: { level: number; rawText: string; slug: string; line: number }[] = [];
+  const headings: { level: number; sym: string | undefined; slug: string; line: number }[] = [];
   const anchors = new Set<string>();
-  const nonFenceLines: { line: number; text: string }[] = [];
+  const bareCode: MdCodeSpan[] = [];
+  const links: MdLink[] = [];
+  const unresolvedRefs: { name: string; line: number }[] = [];
   const refDefs = new Map<string, { target: string; line: number }>();
   const counts = new Map<string, number>();
-  let open: { ch: string; len: number; lang: string; line: number; body: string[] } | undefined;
-  const flushFence = (): void => {
-    if (open === undefined) return;
-    fences.push({
-      lang: open.lang,
-      code: open.body.join("\n"),
-      line: open.line,
-      codeLine: open.line + 1,
-    });
-    open = undefined;
-  };
 
-  for (let i = 0; i < lines.length; i += 1) {
-    const raw = lines[i] ?? "";
-    const line = i + 1;
-    if (open !== undefined) {
-      const close = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(raw)?.[1];
-      if (close !== undefined && close[0] === open.ch && close.length >= open.len) flushFence();
-      else open.body.push(raw);
-      continue;
+  const collectDefs = (node: Nodes): void => {
+    if (node.type === "definition") {
+      const key = normRef(node.identifier);
+      if (!refDefs.has(key)) refDefs.set(key, { target: node.url.trim(), line: nodeLine(node) });
+    } else if ("children" in node) for (const c of node.children) collectDefs(c);
+  };
+  collectDefs(tree);
+
+  const walk = (node: Nodes): void => {
+    if (node.type === "code") {
+      const line = nodeLine(node);
+      const off = node.position?.start.offset;
+      const ch = off !== undefined ? normalized[off] : undefined;
+      const codeLine = ch === "`" || ch === "~" ? line + 1 : line;
+      fences.push({
+        lang: (node.lang ?? "").trim().toLowerCase(),
+        code: node.value,
+        line,
+        codeLine,
+      });
+      return;
     }
-    const fm = FENCE_RE.exec(raw);
-    if (fm?.[1] !== undefined && (fm[1][0] !== "`" || !(fm[2] ?? "").includes("`"))) {
-      const lang = ((fm[2] ?? "").trim().split(/\s+/)[0] ?? "").toLowerCase();
-      open = { ch: fm[1][0] ?? "`", len: fm[1].length, lang, line, body: [] };
-      continue;
+    if (node.type === "html") {
+      collectHtmlAnchors([node], anchors);
+      return;
     }
-    const dm = DEF_LABEL_RE.exec(raw);
-    if (dm?.[1] !== undefined) {
-      const nextRaw = (dm[2] ?? "").length === 0 ? lines[i + 1] : undefined;
-      const src = nextRaw !== undefined && !FENCE_RE.test(nextRaw) ? nextRaw : (dm[2] ?? "");
-      const destM = src.length > 0 ? DEF_DEST_RE.exec(src) : null;
-      const dest = destM?.[1] ?? destM?.[2];
-      if (dest !== undefined) {
-        const key = normRef(dm[1]);
-        if (!refDefs.has(key)) refDefs.set(key, { target: dest.trim(), line });
-        if (nextRaw !== undefined) i += 1;
-        continue;
+    if (node.type === "inlineCode") {
+      bareCode.push({ code: normCode(node.value), line: nodeLine(node) });
+      return;
+    }
+    if (node.type === "link") {
+      links.push({
+        target: node.url.trim(),
+        line: nodeLine(node),
+        codeSpans: collectInlineCode(node.children),
+      });
+      collectHtmlAnchors(node.children, anchors);
+      return;
+    }
+    if (node.type === "linkReference") {
+      const refKey = normRef(node.identifier);
+      const def = refDefs.get(refKey);
+      const codeSpans = collectInlineCode(node.children);
+      if (def !== undefined)
+        links.push({ target: def.target, line: nodeLine(node), refKey, codeSpans });
+      else {
+        unresolvedRefs.push({ name: node.label ?? node.identifier, line: nodeLine(node) });
+        bareCode.push(...codeSpans);
       }
+      collectHtmlAnchors(node.children, anchors);
+      return;
     }
-    nonFenceLines.push({ line, text: raw });
-    for (const m of raw.matchAll(/<a\b[^>]*\b(?:id|name)=["']([^"']+)["'][^>]*>/gi))
-      if (m[1]?.trim()) anchors.add(m[1].trim());
-    const hm = /^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$/.exec(raw);
-    if (hm?.[1] !== undefined && hm[2] !== undefined) {
-      const base = slugifyHeading(hm[2]);
+    if (node.type === "heading") {
+      const base = slugifyPlain(phrasingText(node.children));
       const n = counts.get(base) ?? 0;
       counts.set(base, n + 1);
       const slug = n === 0 ? base : `${base}-${String(n)}`;
       if (slug.length > 0) anchors.add(slug);
-      headings.push({ level: hm[1].length, rawText: hm[2].trim(), slug, line });
-    }
-  }
-  flushFence();
-  const lineCount = lines.length;
-  return { relPath, lineCount, fences, headings, anchors, nonFenceLines, refDefs };
+      const meaningful = node.children.filter(
+        (c) => c.type !== "html" && !(c.type === "text" && c.value.trim().length === 0),
+      );
+      const only = meaningful.length === 1 ? meaningful[0] : undefined;
+      const rawSym = only?.type === "inlineCode" ? normCode(only.value) : "";
+      headings.push({
+        level: node.depth,
+        sym: rawSym.length > 0 ? rawSym : undefined,
+        slug,
+        line: nodeLine(node),
+      });
+      collectUnresolvedRefs(node.children, unresolvedRefs);
+    } else if (node.type === "paragraph") collectUnresolvedRefs(node.children, unresolvedRefs);
+    if ("children" in node) for (const c of node.children) walk(c);
+  };
+  walk(tree);
+
+  return {
+    relPath,
+    lineCount,
+    fences,
+    headings,
+    anchors,
+    bareCode,
+    links,
+    unresolvedRefs,
+    refDefs,
+  };
 }
 
 function parseDtsExports(dts: string, label: string): string[] {
@@ -355,9 +505,8 @@ function collectRefEntries(docs: readonly ParsedMd[]): {
     if (!doc.relPath.startsWith("docs/reference/")) continue;
     for (let i = 0; i < doc.headings.length; i += 1) {
       const h = doc.headings[i];
-      if (h === undefined || (h.level !== 2 && h.level !== 3)) continue;
-      const sym = /^`([^`]+)`$/.exec(stripHtml(h.rawText).trim())?.[1]?.trim();
-      if (sym === undefined || sym.length === 0) continue;
+      if (h === undefined || (h.level !== 2 && h.level !== 3) || h.sym === undefined) continue;
+      const sym = h.sym;
       const next = doc.headings.slice(i + 1).find((n) => n.level <= h.level);
       const endLine = next !== undefined ? next.line - 1 : doc.lineCount;
       const prev = seen.get(sym);
@@ -411,112 +560,6 @@ function checkCoverage(
   return out;
 }
 
-function readCodeSpan(text: string, start: number): { code: string; end: number } | undefined {
-  let ticks = 0;
-  while (text[start + ticks] === "`") ticks += 1;
-  if (ticks === 0) return undefined;
-  for (let pos = start + ticks; pos < text.length;) {
-    if (text[pos] !== "`") pos += 1;
-    else {
-      let run = 0;
-      while (text[pos + run] === "`") run += 1;
-      if (run === ticks) return { code: text.slice(start + ticks, pos), end: pos + run };
-      pos += run;
-    }
-  }
-  return undefined;
-}
-
-function scanBalanced(
-  text: string,
-  start: number,
-  open: string,
-  close: string,
-  skipCode: boolean,
-): number {
-  let i = start + 1;
-  let d = 1;
-  while (i < text.length && d > 0) {
-    if (text[i] === "\\") i += 2;
-    else if (skipCode && text[i] === "`") i = readCodeSpan(text, i)?.end ?? i + 1;
-    else {
-      if (text[i] === open) d += 1;
-      else if (text[i] === close) d -= 1;
-      i += 1;
-    }
-  }
-  return d === 0 ? i : -1;
-}
-
-function tokenizeLine(
-  text: string,
-  refDefs?: ReadonlyMap<string, { readonly target: string; readonly line: number }>,
-): {
-  links: { label: string; target: string; refKey?: string }[];
-  bareCode: string[];
-  unresolvedRefs: string[];
-} {
-  const links: { label: string; target: string; refKey?: string }[] = [];
-  const bareCode: string[] = [];
-  const unresolvedRefs: string[] = [];
-  const useRef = (label: string, name: string): boolean => {
-    const key = normRef(name);
-    const def = refDefs?.get(key);
-    if (def === undefined) return false;
-    links.push({ label, target: def.target, refKey: key });
-    return true;
-  };
-  for (let i = 0; i < text.length;) {
-    const ch = text[i];
-    if (ch === "\\") i += 2;
-    else if (ch === "`") {
-      const span = readCodeSpan(text, i);
-      if (span !== undefined) {
-        bareCode.push(span.code);
-        i = span.end;
-      } else i += 1;
-    } else if (ch === "[") {
-      const endL = scanBalanced(text, i, "[", "]", true);
-      const label = endL > 0 ? text.slice(i + 1, endL - 1) : "";
-      const next = endL > 0 ? text[endL] : undefined;
-      if (endL > 0 && next === "(") {
-        const endD = scanBalanced(text, endL, "(", ")", false);
-        if (endD > 0) {
-          const raw = text.slice(endL + 1, endD - 1).trim();
-          const gt = raw.startsWith("<") ? raw.indexOf(">") : -1;
-          links.push({
-            label,
-            target: gt > 0 ? raw.slice(1, gt).trim() : (raw.split(/\s+/)[0] ?? ""),
-          });
-          i = endD;
-          continue;
-        }
-      } else if (endL > 0 && next === "[" && refDefs !== undefined) {
-        const endR = scanBalanced(text, endL, "[", "]", false);
-        if (endR > 0) {
-          const rawRef = text.slice(endL + 1, endR - 1);
-          const name = rawRef.length > 0 ? rawRef : label;
-          if (useRef(label, name)) {
-            i = endR;
-            continue;
-          }
-          if (i === 0 || !/[A-Za-z0-9_$]/.test(text[i - 1] ?? "")) {
-            unresolvedRefs.push(name);
-            bareCode.push(...tokenizeLine(label).bareCode);
-            i = endR;
-            continue;
-          }
-        }
-      } else if (endL > 0 && refDefs !== undefined && next !== ":" && useRef(label, label)) {
-        i = endL;
-        continue;
-      }
-      i += 1;
-    } else i += 1;
-  }
-  return { links, bareCode, unresolvedRefs };
-}
-
 function resolveDocTarget(
   fromRel: string,
   rawTarget: string,
@@ -548,35 +591,29 @@ function checkCrossLinks(docs: readonly ParsedMd[], refs: readonly RefEntry[]): 
   };
   for (const doc of docs) {
     if (!CROSSLINK_PREFIXES.some((p) => doc.relPath.startsWith(p))) continue;
-    for (const { line, text } of doc.nonFenceLines) {
-      const { links, bareCode } = tokenizeLine(text, doc.refDefs);
-      for (const code of bareCode) {
-        const ref = refByName.get(code.trim());
-        if (ref !== undefined)
-          add(doc.relPath, line, `unlinked \`${ref.name}\`; link to ${ref.file}#${ref.anchor}`);
-      }
-      for (const l of links) {
-        for (const code of tokenizeLine(l.label).bareCode) {
-          const ref = refByName.get(code.trim());
-          if (ref === undefined) continue;
-          const res = isExternal(l.target) ? undefined : resolveDocTarget(doc.relPath, l.target);
-          if (res?.file !== ref.file || res.anchor !== ref.anchor)
-            add(
-              doc.relPath,
-              line,
-              `\`${ref.name}\` links to ${l.target}, expected ${ref.file}#${ref.anchor}`,
-            );
-        }
+    for (const span of doc.bareCode) {
+      const ref = refByName.get(span.code);
+      if (ref !== undefined)
+        add(doc.relPath, span.line, `unlinked \`${ref.name}\`; link to ${ref.file}#${ref.anchor}`);
+    }
+    for (const l of doc.links) {
+      for (const span of l.codeSpans) {
+        const ref = refByName.get(span.code);
+        if (ref === undefined) continue;
+        const res = isExternal(l.target) ? undefined : resolveDocTarget(doc.relPath, l.target);
+        if (res?.file !== ref.file || res.anchor !== ref.anchor)
+          add(
+            doc.relPath,
+            span.line,
+            `\`${ref.name}\` links to ${l.target}, expected ${ref.file}#${ref.anchor}`,
+          );
       }
     }
   }
   for (const e of refs) {
     const refDoc = docByPath.get(e.file);
-    const ok = refDoc?.nonFenceLines.some(
-      ({ line, text }) =>
-        line > e.line &&
-        line <= e.endLine &&
-        tokenizeLine(text, refDoc.refDefs).links.some((l) => isLearnHeading(e.file, l.target)),
+    const ok = refDoc?.links.some(
+      (l) => l.line > e.line && l.line <= e.endLine && isLearnHeading(e.file, l.target),
     );
     if (ok !== true)
       add(e.file, e.line, `Reference entry \`${e.name}\` must link to a Learn heading`);
@@ -617,13 +654,11 @@ function checkInternalLinks(
     const doc = load(relPath);
     if (doc === undefined) continue;
     const usedDefs = new Set<string>();
-    for (const { line, text } of doc.nonFenceLines) {
-      const { links, unresolvedRefs } = tokenizeLine(text, doc.refDefs);
-      for (const u of unresolvedRefs) add(relPath, line, `unresolved reference link "[${u}]"`);
-      for (const link of links) {
-        if (link.refKey !== undefined) usedDefs.add(link.refKey);
-        checkTarget(relPath, line, link.target);
-      }
+    for (const u of doc.unresolvedRefs)
+      add(relPath, u.line, `unresolved reference link "[${u.name}]"`);
+    for (const link of doc.links) {
+      if (link.refKey !== undefined) usedDefs.add(link.refKey);
+      checkTarget(relPath, link.line, link.target);
     }
     for (const [key, def] of doc.refDefs)
       if (!usedDefs.has(key)) checkTarget(relPath, def.line, def.target);
@@ -640,6 +675,46 @@ function readJsonObj(filePath: string): Readonly<Record<string, unknown>> | stri
   }
 }
 
+function mergeUrlBaseline(
+  committed: Readonly<Record<string, readonly string[]>>,
+  currentUrls: Readonly<Record<string, readonly string[]>>,
+  redirects: Readonly<Record<string, string>>,
+): Record<string, readonly string[]> {
+  const byPage = new Map<string, Set<string>>();
+  const fragmentKeys = new Set<string>();
+  const ensure = (page: string): Set<string> => {
+    let set = byPage.get(page);
+    if (set === undefined) {
+      set = new Set<string>();
+      byPage.set(page, set);
+    }
+    return set;
+  };
+  for (const [key, anchors] of [...Object.entries(committed), ...Object.entries(currentUrls)]) {
+    const [page, anchor] = splitHash(key);
+    if (anchor !== undefined && anchor.length > 0) fragmentKeys.add(key);
+    else {
+      const set = ensure(page);
+      for (const a of anchors) set.add(a);
+    }
+  }
+  for (const from of Object.keys(redirects)) {
+    const [fromPage, fromAnchor] = splitHash(from);
+    if (fromAnchor === undefined) ensure(fromPage);
+    else if (fromAnchor.length > 0) fragmentKeys.add(from);
+  }
+  const standalone: string[] = [];
+  for (const key of fragmentKeys) {
+    const [page, anchor] = splitHash(key);
+    if (anchor !== undefined && byPage.has(page)) byPage.get(page)?.add(anchor);
+    else standalone.push(key);
+  }
+  const merged: Record<string, readonly string[]> = {};
+  for (const key of [...byPage.keys(), ...standalone].toSorted(cmp))
+    merged[key] = [...(byPage.get(key) ?? [])].toSorted(cmp);
+  return merged;
+}
+
 function checkRedirects(
   root: string,
   currentUrls: Readonly<Record<string, readonly string[]>>,
@@ -650,6 +725,7 @@ function checkRedirects(
   const [UF, RF] = ["docs/urls.json", "docs/redirects.json"] as const;
   const [urlsPath, redirPath] = [join(root, UF), join(root, RF)];
   const redirects: Record<string, string> = {};
+  const reportedSurviving = new Set<string>();
 
   if (fs.existsSync(redirPath)) {
     const raw = readJsonObj(redirPath);
@@ -660,19 +736,35 @@ function checkRedirects(
         else redirects[from] = to;
   }
   for (const [from, to] of Object.entries(redirects)) {
-    const [page, anchor] = splitHash(to);
-    const anchors = currentUrls[page];
-    if (from === to) add(RF, 1, `redirect "${from}" points to itself`);
-    else if (anchors === undefined)
+    const [fromPage, fromAnchor] = splitHash(from);
+    const [toPage, toAnchor] = splitHash(to);
+    const toAnchors = currentUrls[toPage];
+    if (fromPage.length === 0 || fromAnchor === "") add(RF, 1, `invalid redirect source "${from}"`);
+    else if (from === to) add(RF, 1, `redirect "${from}" points to itself`);
+    else if (toAnchors === undefined)
       add(RF, 1, `dangling redirect "${from}" -> "${to}" (missing page)`);
-    else if (anchor !== undefined && (anchor.length === 0 || !anchors.includes(anchor)))
+    else if (toAnchor !== undefined && (toAnchor.length === 0 || !toAnchors.includes(toAnchor)))
       add(RF, 1, `dangling redirect "${from}" -> "${to}" (missing anchor)`);
+    else if (fromAnchor === undefined && currentUrls[fromPage] !== undefined)
+      add(RF, 1, `redirect "${from}" conflicts with live page`);
+    else if (
+      fromAnchor !== undefined &&
+      currentUrls[fromPage] !== undefined &&
+      !currentUrls[fromPage].includes(fromAnchor)
+    ) {
+      reportedSurviving.add(from);
+      add(
+        RF,
+        1,
+        `retired anchor "${from}" on surviving page lacks rendered <a id="${fromAnchor}"> alias`,
+      );
+    }
   }
 
+  const committed: Record<string, readonly string[]> = {};
   if (fs.existsSync(urlsPath)) {
     const raw = readJsonObj(urlsPath);
     if (typeof raw === "string") return add(UF, 1, raw);
-    const committed: Record<string, readonly string[]> = {};
     for (const [page, val] of Object.entries(raw)) {
       if (!Array.isArray(val) || !val.every((x): x is string => typeof x === "string"))
         return add(UF, 1, `entry "${page}" must be a string array`);
@@ -687,30 +779,38 @@ function checkRedirects(
             if (!prev.includes(a)) add(UF, 1, `unrecorded anchor "${page}#${a}"`);
       }
     }
-    for (const [page, prevAnchors] of Object.entries(committed)) {
+    for (const [key, prevAnchors] of Object.entries(committed)) {
+      const [page, keyAnchor] = splitHash(key);
       const curr = currentUrls[page];
+      const anchors = keyAnchor !== undefined && keyAnchor.length > 0 ? [keyAnchor] : prevAnchors;
       if (curr === undefined) {
         const pageTo = redirects[page];
-        if (pageTo === undefined) add(RF, 1, `retired page "${page}" lacks redirect`);
+        if (keyAnchor === undefined && pageTo === undefined)
+          add(RF, 1, `retired page "${page}" lacks redirect`);
         const [toPage, toAnchor] =
           pageTo !== undefined ? splitHash(pageTo) : [undefined, undefined];
         const toAnchors = toPage !== undefined ? currentUrls[toPage] : undefined;
-        for (const a of prevAnchors) {
+        for (const a of anchors) {
           const ok =
             redirects[`${page}#${a}`] !== undefined ||
             (toAnchors?.includes(a) === true && (toAnchor === undefined || toAnchor === a));
           if (!ok) add(RF, 1, `retired anchor "${page}#${a}" lacks redirect or target anchor`);
         }
       } else
-        for (const a of prevAnchors)
-          if (!curr.includes(a) && redirects[`${page}#${a}`] === undefined)
-            add(RF, 1, `retired anchor "${page}#${a}" lacks <a id="${a}"> alias or redirect`);
+        for (const a of anchors)
+          if (!curr.includes(a) && !reportedSurviving.has(`${page}#${a}`))
+            add(
+              RF,
+              1,
+              `retired anchor "${page}#${a}" on surviving page lacks rendered <a id="${a}"> alias`,
+            );
     }
   } else if (!writeUrls) return add(UF, 1, "docs/urls.json is missing; run --write-urls");
 
   if (writeUrls && out.length === 0) {
+    const merged = mergeUrlBaseline(committed, currentUrls, redirects);
     fs.mkdirSync(dirname(urlsPath), { recursive: true });
-    fs.writeFileSync(urlsPath, `${JSON.stringify(currentUrls, null, 2)}\n`, "utf8");
+    fs.writeFileSync(urlsPath, `${JSON.stringify(merged, null, 2)}\n`, "utf8");
   }
   return out;
 }
