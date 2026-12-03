@@ -45,7 +45,9 @@
     "lint": "oxlint --type-aware --deny-warnings",
     "fmt": "oxfmt",
     "fmt:check": "oxfmt --check",
-    "test": "pnpm build && vitest run"
+    "test": "pnpm build && vitest run",
+    "docs:check": "node scripts/docs-check.ts",
+    "docs:urls": "node scripts/docs-check.ts --write-urls"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
