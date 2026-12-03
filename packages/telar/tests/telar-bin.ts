@@ -79,12 +79,19 @@ export function spawnTelarTest(dir: string, scenarioJson: string): SpawnSyncRetu
     installationModule(specOf(scenario), [scenario]),
     "utf8",
   );
+  const env = {
+    ...process.env,
+    XDG_CONFIG_HOME: join(dir, ".xdg-config"),
+    XDG_DATA_HOME: join(dir, ".xdg-data"),
+    XDG_STATE_HOME: join(dir, ".xdg-state"),
+  };
   execFileSync(bin, ["init", "./installation.mjs"], {
     cwd: dir,
+    env,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   });
-  return spawnSync(bin, ["test"], { cwd: dir, encoding: "utf8" });
+  return spawnSync(bin, ["test"], { cwd: dir, env, encoding: "utf8" });
 }
 
 /** Runs the scenario with `telar test` in a fresh installation and returns its stdout; throws if it fails. */

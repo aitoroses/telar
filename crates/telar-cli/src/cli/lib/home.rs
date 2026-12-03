@@ -1,13 +1,16 @@
+use core::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use telar_core::protocol::{
     DataMap, ExactJson, canonicalize_json, data_map_to_value, parse_exact_json,
 };
 use telar_core::world::{GrantIssuer, PowerKind, TimestampMs};
-use telar_powers::files::FilesPower;
+use telar_powers::clock::ClockPower;
+use telar_powers::files::{FilesPower, HeldLock};
 use telar_std::host::{NudgePhase, SeatAddress, TELAR_SEAT_ENV, ToldRecord};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +18,50 @@ pub(super) struct ErrorRecord {
     pub code: String,
     pub message: String,
     pub fix: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct HostLastError {
+    pub at: i64,
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum PauseState {
+    #[default]
+    Active,
+    Paused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum TerminalMode {
+    #[default]
+    Pipe,
+    Tty,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct HostMeta {
+    pub config_dir: PathBuf,
+    pub paused: PauseState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RegisteredInstance {
+    pub home: InstallationHome,
+    pub config_dir: PathBuf,
+    pub paused: PauseState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RegisteredEntry {
+    Valid(RegisteredInstance),
+    Invalid {
+        home: InstallationHome,
+        error: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,7 +79,14 @@ pub(super) struct SeatRunnerRoute {
 pub(super) const HOST_LOCK: &str = "host.lock";
 pub(super) const CHECK_ERRORS: &str = "check-errors.json";
 pub(super) const SEAT_KEY_ERRORS: &str = "seat-key-errors.json";
+const HOST_META: &str = "host.json";
+const HOST_META_LOCK: &str = "host.json.lock";
+const HOST_META_LOCK_RETRIES: u32 = 200;
+const HOST_META_LOCK_WAIT_MS: u64 = 10;
+const HOST_LOCK_PROBE_RETRY_MS: u64 = 15;
 const LAST_PASS: &str = "last-pass.json";
+const LAST_ERROR: &str = "last-error.json";
+const HOST_LOG: &str = "host.log";
 const SEAT_RUNNERS: &str = "seat-runners.json";
 
 pub(super) fn seat_key_error_key(role: &str, case_id: &str) -> String {
@@ -53,6 +107,8 @@ pub(super) struct CliEnv {
     pub home: Option<String>,
     pub telar_seat: Option<String>,
     pub cwd: Option<PathBuf>,
+    pub explicit_instance: Option<String>,
+    pub terminal: TerminalMode,
 }
 
 impl CliEnv {
@@ -64,6 +120,12 @@ impl CliEnv {
             home: read_env("HOME"),
             telar_seat: read_env(TELAR_SEAT_ENV),
             cwd: env::current_dir().ok(),
+            explicit_instance: None,
+            terminal: if io::stdout().is_terminal() {
+                TerminalMode::Tty
+            } else {
+                TerminalMode::Pipe
+            },
         }
     }
 
@@ -128,9 +190,13 @@ impl InstallationHome {
     }
 
     pub(super) fn has_trail(&self) -> bool {
-        self.share_files()
-            .and_then(|files| files.exists(TRAIL_FILE).map_err(|e| e.to_string()))
-            .unwrap_or(false)
+        self.probe_trail().unwrap_or(false)
+    }
+
+    pub(super) fn probe_trail(&self) -> Result<bool, String> {
+        self.share_files()?
+            .probe_exists(TRAIL_FILE)
+            .map_err(|e| format!("TRAIL_ERROR: {e}"))
     }
 
     pub(super) fn trail_path_str(&self) -> Result<String, String> {
@@ -140,52 +206,114 @@ impl InstallationHome {
             .ok_or_else(|| String::from("non-UTF-8 trail path"))
     }
 
-    pub(super) fn ensure_created(&self, config_checkout: &Path) -> Result<(), String> {
-        let config_files = files_for_dir(&self.config_dir)?;
+    pub(super) fn ensure_data_and_state_dirs(&self) -> Result<(), String> {
         let share_files = files_for_dir(&self.share_dir)?;
         let state_files = files_for_dir(&self.state_dir)?;
-        config_files
-            .ensure_root()
-            .map_err(|e| format!("HOME_ERROR: {e}"))?;
         share_files
             .ensure_root()
             .map_err(|e| format!("HOME_ERROR: {e}"))?;
         state_files
             .ensure_root()
-            .map_err(|e| format!("HOME_ERROR: {e}"))?;
-        let checkout = config_checkout
-            .to_str()
-            .ok_or_else(|| String::from("non-UTF-8 config checkout path"))?;
-        let meta = json!({
-            "format": "telar.home/1",
-            "name": self.name,
-            "configDir": checkout,
-        });
-        let text = format!(
-            "{}\n",
-            serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?
-        );
-        config_files
-            .write_string("host.json", &text)
             .map_err(|e| format!("HOME_ERROR: {e}"))
     }
 
-    pub(super) fn read_config_dir(&self) -> Result<Option<PathBuf>, String> {
+    pub(super) fn ensure_created(&self, config_checkout: &Path) -> Result<(), String> {
         let config_files = files_for_dir(&self.config_dir)?;
-        if !config_files.exists("host.json").unwrap_or(false) {
+        config_files
+            .ensure_root()
+            .map_err(|e| format!("HOME_ERROR: {e}"))?;
+        self.ensure_data_and_state_dirs()?;
+        let _meta_lock = lock_host_meta(&config_files)?;
+        let existing = self.read_host_meta().ok().flatten();
+        if existing
+            .as_ref()
+            .is_some_and(|meta| meta.config_dir == config_checkout)
+        {
+            return Ok(());
+        }
+        let paused = existing.map_or(PauseState::Active, |meta| meta.paused);
+        let checkout = config_checkout
+            .to_str()
+            .ok_or_else(|| String::from("non-UTF-8 config checkout path"))?;
+        self.write_host_meta(&config_files, checkout, paused)
+    }
+
+    pub(super) fn read_host_meta(&self) -> Result<Option<HostMeta>, String> {
+        let config_files = files_for_dir(&self.config_dir)?;
+        if !config_files
+            .probe_exists(HOST_META)
+            .map_err(|e| format!("HOME_ERROR: {e}"))?
+        {
             return Ok(None);
         }
         let raw = config_files
-            .read_to_string("host.json")
+            .read_to_string(HOST_META)
             .map_err(|e| format!("HOME_ERROR: {e}"))?;
-        let parsed =
-            parse_exact_json(&raw).map_err(|e| format!("HOME_ERROR: invalid host.json: {e}"))?;
-        let dir = parsed
-            .get("configDir")
-            .and_then(ExactJson::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| String::from("HOME_ERROR: host.json missing configDir"))?;
-        Ok(Some(PathBuf::from(dir)))
+        parse_host_meta(&raw).map(Some)
+    }
+
+    pub(super) fn read_config_dir(&self) -> Result<Option<PathBuf>, String> {
+        Ok(self.read_host_meta()?.map(|meta| meta.config_dir))
+    }
+
+    pub(super) fn set_paused(&self, paused: PauseState) -> Result<(), String> {
+        let config_files = files_for_dir(&self.config_dir)?;
+        let _meta_lock = lock_host_meta(&config_files)?;
+        let meta = self
+            .read_host_meta()?
+            .ok_or_else(|| format!("HOME_ERROR: instance {} has no host.json", self.name))?;
+        let checkout = meta
+            .config_dir
+            .to_str()
+            .ok_or_else(|| String::from("non-UTF-8 config checkout path"))?;
+        self.write_host_meta(&config_files, checkout, paused)
+    }
+
+    pub(super) fn list_registered(cli_env: &CliEnv) -> Result<Vec<RegisteredEntry>, String> {
+        let root = cli_env.telar_config_root()?;
+        let root_files = files_for_dir(&root)?;
+        let dirs = root_files
+            .list_subdirs(".")
+            .map_err(|e| format!("HOME_ERROR: {e}"))?;
+        let mut entries = Vec::new();
+        for name in dirs {
+            if validate_installation_name(&name).is_err() {
+                continue;
+            }
+            let home = Self::resolve(&name, cli_env)?;
+            match home.read_host_meta() {
+                Ok(Some(meta)) => entries.push(RegisteredEntry::Valid(RegisteredInstance {
+                    home,
+                    config_dir: meta.config_dir,
+                    paused: meta.paused,
+                })),
+                Ok(None) => {}
+                Err(error) => entries.push(RegisteredEntry::Invalid { home, error }),
+            }
+        }
+        Ok(entries)
+    }
+
+    fn write_host_meta(
+        &self,
+        config_files: &FilesPower,
+        checkout: &str,
+        paused: PauseState,
+    ) -> Result<(), String> {
+        let mut map = Map::new();
+        map.insert(String::from("format"), json!("telar.home/1"));
+        map.insert(String::from("name"), json!(self.name));
+        map.insert(String::from("configDir"), json!(checkout));
+        if paused == PauseState::Paused {
+            map.insert(String::from("paused"), json!(true));
+        }
+        let text = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&Value::Object(map)).map_err(|e| e.to_string())?
+        );
+        config_files
+            .replace_string(HOST_META, &text)
+            .map_err(|e| format!("HOME_ERROR: {e}"))
     }
 
     pub(super) fn share_files(&self) -> Result<FilesPower, String> {
@@ -230,7 +358,10 @@ impl InstallationHome {
         active: &BTreeSet<String>,
     ) -> Result<Vec<ToldRecord>, String> {
         let state = self.state_files()?;
-        if !state.exists("told").unwrap_or(false) {
+        if !state
+            .probe_exists("told")
+            .map_err(|e| format!("STATE_ERROR: {e}"))?
+        {
             return Ok(Vec::new());
         }
         let files = state
@@ -293,7 +424,10 @@ impl InstallationHome {
 
     pub(super) fn read_last_pass(&self) -> Result<Option<TimestampMs>, String> {
         let state = self.state_files()?;
-        if !state.exists(LAST_PASS).unwrap_or(false) {
+        if !state
+            .probe_exists(LAST_PASS)
+            .map_err(|e| format!("STATE_ERROR: {e}"))?
+        {
             return Ok(None);
         }
         let raw = state
@@ -315,6 +449,54 @@ impl InstallationHome {
         );
         state
             .replace_string(LAST_PASS, &text)
+            .map_err(|e| format!("STATE_ERROR: {e}"))
+    }
+
+    pub(super) fn read_last_error(&self) -> Result<Option<HostLastError>, String> {
+        let state = self.state_files()?;
+        if !state
+            .probe_exists(LAST_ERROR)
+            .map_err(|e| format!("STATE_ERROR: {e}"))?
+        {
+            return Ok(None);
+        }
+        let raw = state
+            .read_to_string(LAST_ERROR)
+            .map_err(|e| format!("STATE_ERROR: {e}"))?;
+        let rec: HostLastError = serde_json::from_str(&raw)
+            .map_err(|e| format!("STATE_ERROR: invalid {LAST_ERROR}: {e}"))?;
+        Ok(Some(rec))
+    }
+
+    pub(super) fn write_last_error(&self, record: &HostLastError) -> Result<(), String> {
+        let state = self.state_files()?;
+        state
+            .ensure_root()
+            .map_err(|e| format!("STATE_ERROR: {e}"))?;
+        let text = format!(
+            "{}\n",
+            serde_json::to_string_pretty(record).map_err(|e| e.to_string())?
+        );
+        state
+            .replace_string(LAST_ERROR, &text)
+            .map_err(|e| format!("STATE_ERROR: {e}"))
+    }
+
+    pub(super) fn clear_last_error(&self) -> Result<(), String> {
+        let state = self.state_files()?;
+        let _ = state
+            .remove_file(LAST_ERROR)
+            .map_err(|e| format!("STATE_ERROR: {e}"))?;
+        Ok(())
+    }
+
+    pub(super) fn append_host_log(&self, text: &str) -> Result<(), String> {
+        let state = self.state_files()?;
+        state
+            .ensure_root()
+            .map_err(|e| format!("STATE_ERROR: {e}"))?;
+        state
+            .append_string(HOST_LOG, text)
             .map_err(|e| format!("STATE_ERROR: {e}"))
     }
 
@@ -409,6 +591,74 @@ fn parse_seat_runners(raw: &str) -> Result<BTreeMap<String, SeatRunnerRoute>, St
     Ok(routes)
 }
 
+pub(super) fn try_lock_host_with_retry(
+    state: &FilesPower,
+    clock: &ClockPower,
+) -> Result<Option<HeldLock>, String> {
+    if let Some(held) = state
+        .try_lock(HOST_LOCK)
+        .map_err(|e| format!("HOME_ERROR: {e}"))?
+    {
+        return Ok(Some(held));
+    }
+    clock.wait_interval(Duration::from_millis(HOST_LOCK_PROBE_RETRY_MS));
+    state
+        .try_lock(HOST_LOCK)
+        .map_err(|e| format!("HOME_ERROR: {e}"))
+}
+
+fn lock_host_meta(config_files: &FilesPower) -> Result<HeldLock, String> {
+    let grant = GrantIssuer::new(vec![PowerKind::Clock])
+        .issue(PowerKind::Clock)
+        .map_err(|e| e.to_string())?;
+    let clock = ClockPower::from_grant(grant).map_err(|e| e.to_string())?;
+    for _ in 0..HOST_META_LOCK_RETRIES {
+        if let Some(held) = config_files
+            .try_lock(HOST_META_LOCK)
+            .map_err(|e| format!("HOME_ERROR: {e}"))?
+        {
+            return Ok(held);
+        }
+        clock.wait_interval(Duration::from_millis(HOST_META_LOCK_WAIT_MS));
+    }
+    Err(format!(
+        "HOME_ERROR: timed out waiting for {HOST_META_LOCK}"
+    ))
+}
+
+pub(super) fn register_home(
+    name: &str,
+    config_checkout: &Path,
+    cli_env: &CliEnv,
+) -> Result<(), String> {
+    let Ok(home) = InstallationHome::resolve(name, cli_env) else {
+        return Ok(());
+    };
+    home.ensure_created(config_checkout)
+}
+
+fn parse_host_meta(raw: &str) -> Result<HostMeta, String> {
+    let doc = parse_exact_json(raw).map_err(|e| format!("HOME_ERROR: invalid {HOST_META}: {e}"))?;
+    let dir = doc
+        .get("configDir")
+        .and_then(ExactJson::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("HOME_ERROR: {HOST_META} missing configDir"))?;
+    let paused = match doc.get("paused") {
+        None | Some(ExactJson::Bool(false)) => PauseState::Active,
+        Some(ExactJson::Bool(true)) => PauseState::Paused,
+        Some(_) => {
+            return Err(format!(
+                "HOME_ERROR: {HOST_META} field paused must be a boolean"
+            ));
+        }
+    };
+    Ok(HostMeta {
+        config_dir: PathBuf::from(dir),
+        paused,
+    })
+}
+
 pub(super) fn files_for_dir(dir: &Path) -> Result<FilesPower, String> {
     let root = dir
         .to_str()
@@ -449,4 +699,89 @@ fn resolve_xdg(
         ));
     };
     Ok(PathBuf::from(home_dir).join(suffix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CliEnv, InstallationHome, PauseState, RegisteredEntry, TerminalMode};
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+    use telar_scratch::scratch;
+
+    fn test_env(root: &Path) -> CliEnv {
+        CliEnv {
+            xdg_config_home: Some(root.join("config").to_str().unwrap().to_owned()),
+            xdg_data_home: Some(root.join("data").to_str().unwrap().to_owned()),
+            xdg_state_home: Some(root.join("state").to_str().unwrap().to_owned()),
+            home: None,
+            telar_seat: None,
+            cwd: None,
+            explicit_instance: None,
+            terminal: TerminalMode::Pipe,
+        }
+    }
+
+    #[test]
+    fn list_registered_sorts_isolates_invalid_and_ignores_non_instances_and_symlinks() {
+        let root = scratch("home-list-registered").unwrap();
+        let env = test_env(&root);
+        let beta_dir = root.join("checkout-beta");
+        let alpha_dir = root.join("checkout-alpha");
+        let beta = InstallationHome::resolve("beta", &env).unwrap();
+        let alpha = InstallationHome::resolve("alpha", &env).unwrap();
+        beta.ensure_created(&beta_dir).unwrap();
+        alpha.ensure_created(&alpha_dir).unwrap();
+        beta.set_paused(PauseState::Paused).unwrap();
+
+        let cfg_root = env.telar_config_root().unwrap();
+        fs::create_dir_all(cfg_root.join("_archive")).unwrap();
+        fs::create_dir_all(cfg_root.join("installations")).unwrap();
+        fs::create_dir_all(cfg_root.join("corrupt")).unwrap();
+        fs::write(cfg_root.join("corrupt/host.json"), "{not-json").unwrap();
+        fs::write(cfg_root.join("context.json"), "{}\n").unwrap();
+        #[cfg(unix)]
+        symlink(alpha.config_dir.as_path(), cfg_root.join("linked")).unwrap();
+
+        let found = InstallationHome::list_registered(&env).unwrap();
+        assert_eq!(found.len(), 3);
+        assert!(matches!(
+            &found[0],
+            RegisteredEntry::Valid(r) if r.home.name == "alpha" && r.config_dir == alpha_dir && r.paused == PauseState::Active
+        ));
+        assert!(matches!(
+            &found[1],
+            RegisteredEntry::Valid(r) if r.home.name == "beta" && r.config_dir == beta_dir && r.paused == PauseState::Paused
+        ));
+        assert!(matches!(
+            &found[2],
+            RegisteredEntry::Invalid { home, .. } if home.name == "corrupt"
+        ));
+    }
+
+    #[test]
+    fn ensure_created_preserves_paused_and_set_paused_preserves_config_dir() {
+        let root = scratch("home-pause-preserve").unwrap();
+        let env = test_env(&root);
+        let checkout = root.join("checkout");
+        let home = InstallationHome::resolve("alpha", &env).unwrap();
+        home.ensure_created(&checkout).unwrap();
+        let raw_active = fs::read_to_string(home.config_dir.join("host.json")).unwrap();
+        assert!(!raw_active.contains("\"paused\""), "{raw_active}");
+
+        home.set_paused(PauseState::Paused).unwrap();
+        let raw_paused = fs::read_to_string(home.config_dir.join("host.json")).unwrap();
+        assert!(raw_paused.contains("\"paused\": true"), "{raw_paused}");
+
+        home.ensure_created(&checkout).unwrap();
+        let meta = home.read_host_meta().unwrap().unwrap();
+        assert_eq!(meta.config_dir, checkout);
+        assert_eq!(meta.paused, PauseState::Paused);
+
+        home.set_paused(PauseState::Active).unwrap();
+        let raw_resumed = fs::read_to_string(home.config_dir.join("host.json")).unwrap();
+        assert!(!raw_resumed.contains("\"paused\""), "{raw_resumed}");
+        assert_eq!(home.read_config_dir().unwrap(), Some(checkout));
+    }
 }

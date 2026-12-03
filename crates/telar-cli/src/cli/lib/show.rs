@@ -12,6 +12,8 @@ use super::refusal::{cli_refusal, render_refusal};
 use super::seat_identity::{
     resolve_manual_seat_for_read, resolve_manual_seat_for_show, resolve_seat_context,
 };
+use super::status_all::cmd_status_all;
+use super::table::OutputFormat;
 use super::{Streams, req_flag_val};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,6 +41,7 @@ pub(super) enum ShowArgs {
         seat: Option<String>,
     },
     Status,
+    StatusAll(OutputFormat),
 }
 
 #[derive(Clone, Copy)]
@@ -58,10 +61,19 @@ pub(super) fn parse_show_args(rest: &[String], verb: Verb) -> Result<ShowArgs, S
 }
 
 fn parse_status_args(rest: &[String]) -> Result<ShowArgs, String> {
-    if rest.is_empty() {
-        Ok(ShowArgs::Status)
+    const USAGE: &str = "usage: telar status [--all] [--json]";
+    let (mut all, mut format) = (false, OutputFormat::Auto);
+    for arg in rest {
+        match arg.as_str() {
+            "--all" if !all => all = true,
+            "--json" if format == OutputFormat::Auto => format = OutputFormat::Json,
+            _ => return Err(USAGE.to_owned()),
+        }
+    }
+    if all {
+        Ok(ShowArgs::StatusAll(format))
     } else {
-        Err(String::from("usage: telar status"))
+        Ok(ShowArgs::Status)
     }
 }
 
@@ -98,6 +110,9 @@ pub(super) fn cmd_show<O: Write, E: Write>(
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
     let res = match args {
+        ShowArgs::StatusAll(format) => {
+            cmd_status_all(*format, cli_env).map_err(|refusal| render_refusal(&refusal))
+        }
         ShowArgs::Status => Context::resolve(cli_env)
             .map_err(|refusal| render_refusal(&refusal))
             .and_then(|context| match context.seat() {
@@ -149,7 +164,7 @@ fn seat_command(
     let home = context.home(cli_env).map_err(|r| render_refusal(&r))?;
     let mode = match args {
         ShowArgs::Read { .. } => TrailMode::ReadWrite,
-        ShowArgs::Show { .. } | ShowArgs::Status => TrailMode::ReadOnly,
+        ShowArgs::Show { .. } | ShowArgs::Status | ShowArgs::StatusAll(_) => TrailMode::ReadOnly,
     };
     let mut opened = match context.seat() {
         Some(address) => open_seat_trail(&home, &address.seat, mode)?,
@@ -160,13 +175,13 @@ fn seat_command(
         (None, ShowArgs::Read { message, .. }) => {
             resolve_manual_seat_for_read(&opened.engine, &home.name, message)
         }
-        (None, ShowArgs::Show { .. } | ShowArgs::Status) => {
+        (None, ShowArgs::Show { .. } | ShowArgs::Status | ShowArgs::StatusAll(_)) => {
             resolve_manual_seat_for_show(&opened.engine, &home.name)
         }
     };
     let res = seat_id.and_then(|sid| match args {
         ShowArgs::Read { message, .. } => record_read(&mut opened, &sid, message),
-        ShowArgs::Show { .. } | ShowArgs::Status => {
+        ShowArgs::Show { .. } | ShowArgs::Status | ShowArgs::StatusAll(_) => {
             seat_view(&opened.engine, &sid).map(|v| v.to_string())
         }
     });

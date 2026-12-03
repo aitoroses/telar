@@ -17,6 +17,7 @@ mod host_network_power;
 mod host_observers;
 mod host_runners;
 mod host_sources;
+mod multi_instance_cli;
 mod query_cli;
 mod read_power;
 mod readme_walk;

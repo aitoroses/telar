@@ -385,13 +385,21 @@ describe("telar/scenario type safety and runtime validation", () => {
         "",
       ].join("\n");
       writeFileSync(join(dir, "installation.mjs"), installSrc, "utf8");
+      const env = {
+        ...process.env,
+        XDG_CONFIG_HOME: join(dir, ".xdg-config"),
+        XDG_DATA_HOME: join(dir, ".xdg-data"),
+        XDG_STATE_HOME: join(dir, ".xdg-state"),
+      };
       const initRes = spawnSync(bin, ["init", "./installation.mjs"], {
         cwd: dir,
+        env,
         encoding: "utf8",
       });
       expect(initRes.status).toBe(0);
       const checkRes = spawnSync(bin, ["check"], {
         cwd: dir,
+        env,
         encoding: "utf8",
       });
       expect(checkRes.status).toBe(1);

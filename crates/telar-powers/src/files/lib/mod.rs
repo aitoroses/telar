@@ -125,6 +125,23 @@ impl FilesPower {
         })
     }
 
+    pub fn append_string(&self, relative_path: &str, content: &str) -> Result<(), FilesError> {
+        let rel = parse_relative_path(relative_path)?;
+        reject_if_symlink(&self.root)?;
+        let canonical_root = canonical_root_dir(&self.root)?;
+        let target = prepare_sqlite_target(&canonical_root, &rel, relative_path)?;
+        reject_if_symlink(&target)?;
+        let io = |err: io::Error| FilesError::Io {
+            message: err.to_string(),
+        };
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&target)
+            .map_err(io)?;
+        file.write_all(content.as_bytes()).map_err(io)
+    }
+
     pub fn try_lock(&self, relative_path: &str) -> Result<Option<HeldLock>, FilesError> {
         let rel = parse_relative_path(relative_path)?;
         let canonical_root = canonical_root_dir(&self.root)?;
@@ -149,7 +166,7 @@ impl FilesPower {
     pub fn is_locked(&self, relative_path: &str) -> Result<bool, FilesError> {
         let canonical_target = match self.resolve_readable_file(relative_path) {
             Ok(path) => path,
-            Err(FilesError::NotFound { .. } | FilesError::InvalidRoot { .. }) => return Ok(false),
+            Err(FilesError::NotFound { .. }) => return Ok(false),
             Err(err) => return Err(err),
         };
         let io = |err: io::Error| FilesError::Io {
@@ -242,6 +259,21 @@ impl FilesPower {
         }
     }
 
+    pub fn probe_exists(&self, relative_path: &str) -> Result<bool, FilesError> {
+        let rel = parse_relative_path(relative_path)?;
+        let Some(canonical_root) = canonical_root_if_present(&self.root)? else {
+            return Ok(false);
+        };
+        let candidate = walk_existing_without_symlinks(&canonical_root, &rel)?;
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(FilesError::Io {
+                message: err.to_string(),
+            }),
+        }
+    }
+
     pub fn list_files(&self, relative_path: &str) -> Result<Vec<String>, FilesError> {
         let canonical_root = canonical_root_dir(&self.root)?;
         let (target, _) = match resolve_entry_under_root(&canonical_root, relative_path) {
@@ -263,6 +295,33 @@ impl FilesPower {
                 message: err.to_string(),
             })?;
             if !meta.is_dir()
+                && !meta.file_type().is_symlink()
+                && let Some(name) = entry.file_name().to_str()
+            {
+                names.push(name.to_owned());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    pub fn list_subdirs(&self, relative_path: &str) -> Result<Vec<String>, FilesError> {
+        let Some(canonical_root) = canonical_root_if_present(&self.root)? else {
+            return Ok(Vec::new());
+        };
+        let (target, _) = match resolve_entry_under_root(&canonical_root, relative_path) {
+            Ok(pair) => pair,
+            Err(FilesError::NotFound { .. }) => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        let io = |err: io::Error| FilesError::Io {
+            message: err.to_string(),
+        };
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&target).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let meta = fs::symlink_metadata(entry.path()).map_err(io)?;
+            if meta.is_dir()
                 && !meta.file_type().is_symlink()
                 && let Some(name) = entry.file_name().to_str()
             {
@@ -576,9 +635,18 @@ fn canonical_root_dir(root: &Path) -> Result<PathBuf, FilesError> {
 fn canonical_root_if_present(root: &Path) -> Result<Option<PathBuf>, FilesError> {
     reject_if_symlink(root)?;
     match fs::symlink_metadata(root) {
-        Ok(_) => canonical_root_dir(root).map(Some),
+        Ok(_) => match fs::canonicalize(root) {
+            Ok(canonical) if canonical.is_dir() => Ok(Some(canonical)),
+            Ok(canonical) => Err(FilesError::InvalidRoot {
+                message: format!("{} is not a directory", canonical.display()),
+            }),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(FilesError::Io {
+                message: err.to_string(),
+            }),
+        },
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(FilesError::InvalidRoot {
+        Err(err) => Err(FilesError::Io {
             message: err.to_string(),
         }),
     }

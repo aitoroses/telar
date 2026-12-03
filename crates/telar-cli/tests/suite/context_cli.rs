@@ -92,7 +92,10 @@ mod tests {
             .stdout("USING fixture\n");
         let found = context(&mut in_dir(&home, &dir));
         assert_eq!(found["rule"], json!("active"));
-        assert_eq!(found["configDir"], json!(home.config));
+        assert_eq!(
+            found["configDir"],
+            json!(home.config.canonicalize().unwrap())
+        );
         in_dir(&home, &dir).arg("check").assert().success();
     }
 

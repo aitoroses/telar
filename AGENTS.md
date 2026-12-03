@@ -2,6 +2,8 @@
 
 telar is the engine, the only CLI and the only runtime for installations. An installation, such as guild, is a specification that telar loads. A team writes only its `telar.config.ts` and needs no source ([ADR 0042](docs/adr/0042-a-team-writes-telar-config-ts-and-telar-locks-and-homes-the-installation.md), [ADR 0043](docs/adr/0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md)).
 
+Never patch around missing engine ergonomics with ad-hoc external CLIs or wrapper scripts. Redesign `telar`'s generic core and single CLI for clean human and agent UX while keeping all installation concepts out of `telar`.
+
 ## The truth
 
 Decisions decide, and everything else derives from them: designs, issues, PR text and briefs. Before you design, write a ticket, or call a question open, search these, newest first:
@@ -17,6 +19,7 @@ A User decision that lives anywhere else is written into an ADR before work reli
 - **Core words, spec or scenario format, powers, trail store:** read [GLOSSARY.md](GLOSSARY.md) and [docs/adr/](docs/adr/). Rules A1–A7 are in the table below.
 - **A verb, a flag or a published format** (`telar.show/1`, `telar.trail/1`, `telar.scenario/1`, `telar.lock/1`, `telar.bundle/1`): read [ADR 0043](docs/adr/0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md). A change that adds a verb, a flag or a step for a team starts with an ADR.
 - **Holding a trail and a seat:** follow [skills/telar/SKILL.md](skills/telar/SKILL.md).
+- **Writing, restructuring, or auditing docs:** follow the `perfect-docs` skill (`/perfect-docs`) — Quick starts, Learn, Guides, Reference, one home per fact, checked examples, export coverage, and cross-links.
 - **Proving a change on the real binary:** follow [.claude/skills/verify/SKILL.md](.claude/skills/verify/SKILL.md). Run `just check` before every review.
 - **After a change to a core case, the trail or JCS:** follow [.claude/skills/core-formal/SKILL.md](.claude/skills/core-formal/SKILL.md). Whenever a change touches `crates/telar-core/src/case/` (including pure code-motion refactors or file splits), verify every `.claude/skills/core-formal/mutants/*.patch` still applies cleanly with `git apply --check` before opening a PR, and update patch paths or context if moved code shifts a hunk.
 

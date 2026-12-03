@@ -178,22 +178,24 @@ telar host
 
 ## Commands
 
-Every verb runs from any directory. It finds its instance from `TELAR_SEAT`, then `telar.config.ts` found by walking up from the working directory, then the instance chosen with `telar use` ([ADR 0043](docs/adr/0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md), [ADR 0051](docs/adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)):
+Every verb runs from any directory. It finds its instance from `-i`/`--instance`, then `TELAR_SEAT`, then `telar.config.ts` found by walking up from the working directory, then the instance chosen with `telar use` ([ADR 0043](docs/adr/0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md), [ADR 0051](docs/adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)):
 
 | Who | Command | Purpose |
 |---|---|---|
 | Team | `telar init <installation>` | Writes starting `telar.config.ts`, `telar.lock` and `tsconfig.json` |
 | Anyone | `telar use <instance>` | Makes an instance the active one, for commands run outside its configuration directory |
 | Anyone | `telar context` | Prints the instance and seat a command resolves to here, and by which rule |
+| Operator | `telar pause [instance]` | Marks an instance paused in `host.json` so `telar host --all` skips it |
+| Operator | `telar resume [instance]` | Clears paused in `host.json` so `telar host --all` resumes it |
 | Team | `telar update` | Pins the installation imports again in `telar.lock` and refreshes their editor types |
 | Team, CI | `telar check` | Verifies the lock, checks types, admits the spec, runs scenarios, replays, and checks open-case compatibility against an existing trail. It never writes the lock |
 | Author, CI | `telar build <module.mjs> <types.d.mts> [--out <dir>]` | Packs the installation's module and types into `<name>.telar.json` (`telar.bundle/1`, canonical JSON). It checks that the module loads and exports the installation under its declared name, that both import only `telar/spec`, `telar/std` and `telar/scenario`, and that the types type-check. `telar-module` from the npm package `@aitoroses/telar`, installed as `telar` with `pnpm add -D telar@npm:@aitoroses/telar@<version>`, makes the module |
 | Author, CI | `telar test` | Runs every scenario the installation's `test` returns, concurrently, and checks each trail proof's SQL rows against the trail. A test with `failsWith` must fail, and its failure must contain that text: it prints `HELD`, and it fails the run if it passes or fails another way |
 | Author, debug | `telar explore --depth <n>` | Explores every world the installation's scenarios reach and prints one `telar.explore.v1` report per scenario |
-| Operator | `telar host [--once]` | Creates the installation home, reloads config changes, auto-adopts compatible `(cases, roster, rules)` versions, and runs the host loop (or one pass) under `host.lock` |
+| Operator | `telar host [--all] [--once]` | Creates the installation home, reloads config changes, auto-adopts compatible `(cases, roster, rules)` versions, and runs one host loop or supervises all non-paused registered instances under `host.lock` |
 | Operator, seat | `telar replay` | Replays the installation's trail from its home |
-| Operator | `telar status` | Shows the host view, liveness (`hostRunning`, `lastPassAt`), and a stopped-host hint when work is waiting, read-only on the trail |
-| Operator | `telar query <name> [args]` | Runs a query the installation lists (std ships `cases` and `case-story <id>`) read-only on the trail, as the seat's view under `TELAR_SEAT` |
+| Operator | `telar status [--all]` | Shows the host view, liveness (`hostRunning`, `lastPassAt`), and a stopped-host hint when work is waiting, or all registered instances with `--all`, read-only on the trail |
+| Operator | `telar query [--all] <name> [args]` | Runs a query the installation lists (std ships `cases` and `case-story <id>`) read-only on the trail, as the seat's view under `TELAR_SEAT`, or across all registered instances with `--all` |
 | Seat | `telar show` | Shows the seat's debts, cases and messages |
 | Seat | `telar read <message>` | Prints a message and records the read |
 | Seat | `telar answer <case> [file]` | Prints a draft (no file) or checks and submits an answer (`--dry-run` checks only) |

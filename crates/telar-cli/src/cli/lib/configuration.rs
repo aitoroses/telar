@@ -1,7 +1,7 @@
 use super::config::parse_seating;
 use super::config_imports::{ImportRef, exports_declare, exports_value, parse_imports};
 use super::draft::{OpenedTrail, TrailMode, close_plugins, open_trail_with};
-use super::home::{CliEnv, InstallationHome, files_for_dir};
+use super::home::{CliEnv, InstallationHome, files_for_dir, register_home};
 use super::host_runner::check_displaced_cleanup_routes;
 use super::installation::{
     CONFIG, LOCK, LoadedImport, candidate_lock, locked_hashes, plugin_factory,
@@ -81,10 +81,19 @@ struct EvaluatedCheck {
 pub(super) fn cmd_init(
     source: &str,
     cwd: &Path,
+    cli_env: &CliEnv,
     streams: &mut Streams<'_, impl Write, impl Write>,
 ) -> io::Result<ExitCode> {
     match init(source, cwd) {
-        Ok(()) => {
+        Ok(namespace) => {
+            if let Err(error) = register_home(namespace.as_str(), cwd, cli_env) {
+                return refuse(
+                    streams.err,
+                    "INIT_FAILED",
+                    &error,
+                    "Check HOME and the XDG directories.",
+                );
+            }
             writeln!(streams.out, "INITIALIZED {CONFIG}")?;
             Ok(ExitCode::SUCCESS)
         }
@@ -105,6 +114,9 @@ pub(super) fn cmd_check_config(
 ) -> io::Result<ExitCode> {
     match check_config(dir, cli_env, streams.err) {
         Ok(checked) => {
+            if let Err(error) = register_home(checked.name.as_str(), dir, cli_env) {
+                return refused(streams.err, &check_refusal(ConfigFailure::Failed(error)));
+            }
             for line in checked.delta_lines {
                 writeln!(streams.out, "{line}")?;
             }
@@ -188,7 +200,7 @@ pub(super) fn require_named_export(
     )))
 }
 
-fn init(source: &str, cwd: &Path) -> Result<(), ConfigFailure> {
+fn init(source: &str, cwd: &Path) -> Result<Namespace, ConfigFailure> {
     let files = files_for_dir(cwd)?;
     let path = CONFIG;
     match files.read_to_string(path) {
@@ -213,7 +225,8 @@ fn init(source: &str, cwd: &Path) -> Result<(), ConfigFailure> {
     let ts_config = add_types_paths(&path_mappings)?;
     write_if_same(&files, TS_CONFIG_PATH, &ts_config)?;
     write_if_same(&files, LOCK, &lock)?;
-    Ok(write_if_same(&files, path, &config)?)
+    write_if_same(&files, path, &config)?;
+    Ok(namespace)
 }
 
 fn init_uncovered_roles(

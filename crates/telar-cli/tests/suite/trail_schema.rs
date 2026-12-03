@@ -173,7 +173,11 @@ export function call(frame) {{
         .unwrap();
         let telar = || {
             let mut cmd = Command::cargo_bin("telar").unwrap();
-            cmd.current_dir(&*dir).env("PATH", "");
+            cmd.current_dir(&*dir)
+                .env("PATH", "")
+                .env("XDG_CONFIG_HOME", dir.join(".xdg-config"))
+                .env("XDG_DATA_HOME", dir.join(".xdg-data"))
+                .env("XDG_STATE_HOME", dir.join(".xdg-state"));
             cmd
         };
         telar()

@@ -61,7 +61,11 @@ export function call(frame) {
 
     fn telar(path: &Path) -> Command {
         let mut cmd = Command::cargo_bin("telar").unwrap();
-        cmd.current_dir(path).env("PATH", "");
+        cmd.current_dir(path)
+            .env("PATH", "")
+            .env("XDG_CONFIG_HOME", path.join(".xdg-config"))
+            .env("XDG_DATA_HOME", path.join(".xdg-data"))
+            .env("XDG_STATE_HOME", path.join(".xdg-state"));
         cmd
     }
 

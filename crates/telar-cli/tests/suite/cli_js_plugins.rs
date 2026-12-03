@@ -48,7 +48,10 @@ export function call(frame) {
         fs::write(dir.join("installation.mjs"), module()).unwrap();
         let telar = || {
             let mut cmd = Command::cargo_bin("telar").unwrap();
-            cmd.current_dir(&dir);
+            cmd.current_dir(&dir)
+                .env("XDG_CONFIG_HOME", dir.join(".xdg-config"))
+                .env("XDG_DATA_HOME", dir.join(".xdg-data"))
+                .env("XDG_STATE_HOME", dir.join(".xdg-state"));
             cmd
         };
         let run = || {
