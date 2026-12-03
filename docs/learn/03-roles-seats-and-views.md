@@ -1,0 +1,132 @@
+# 03. Roles, seats, and views
+
+A [protocol](01-why-telar.md#protocol) names [roles](02-protocols-and-needs.md#role) and [answers](02-protocols-and-needs.md#answer), but running work live raises four problems: knowing what a role owes right now, proving who may speak for it, limiting what a participant sees of the [trail](01-why-telar.md#trail), and delivering text that requires receipt or filtering.
+
+## Debt
+
+A **debt** is what a [role](02-protocols-and-needs.md#role) owes now on a [case](01-why-telar.md#case), together with the [contract](02-protocols-and-needs.md#contract) shape of the [answer](02-protocols-and-needs.md#answer).
+
+`telar` computes debts from the case's current state and outgoing [steps](01-why-telar.md#step) ([ADR 0034](../adr/0034-a-debt-is-a-step-its-seat-can-pay-now.md)). A step whose other [needs](02-protocols-and-needs.md#need) are unmet does not appear as a payable debt.
+
+## Seat
+
+A **seat** is a credential to answer for a [role](02-protocols-and-needs.md#role) on a [case](01-why-telar.md#case), a scope, or the whole [installation](01-why-telar.md#installation).
+
+Whoever holds the seat answers: a person, an agent, or a program. `telar` does not tell them apart. Authority comes strictly from the seat, never from fields inside an answer payload ([ADR 0022](../adr/0022-authority-comes-from-the-seat-never-from-the-payload.md)).
+
+<details>
+<summary>Aside: seat labels as authority (ADR 0029)</summary>
+
+A role can declare `seatLabels` mapping a key to allowed string values ([ADR 0029](../adr/0029-a-seat-label-is-a-source-of-authority.md)). Binding a seat attaches a label value in `seat-bound`, and an `answer` need can require `seatLabel: { key, values }`. Seats without a matching label are neither shown the debt nor allowed to pay it (`WRONG_SEAT_LABEL`).
+
+</details>
+
+## View
+
+A **view** is what a [seat](#seat) sees of the [trail](01-why-telar.md#trail). The [installation](01-why-telar.md#installation) declares each role's default view on `role`, and a protocol can override it with `roleView` ([ADR 0014](../adr/0014-a-seats-view-is-declared-by-the-installation.md)):
+
+- `all`: sees every case in the trail.
+- `lineage`: sees its anchored case, ancestors, and descendants.
+- `blind`: sees only its own case and that case's parent.
+
+<details>
+<summary>Aside: blind-view admission rules (ADR 0033)</summary>
+
+On a case whose effective view for a role is `blind` (from `roleViews` or the role default), only a seat with a `case` binding to that exact case is eligible to see debts, answer, authorize, or act on it ([ADR 0033](../adr/0033-a-blind-view-admits-only-a-seat-bound-to-that-case.md)). A seat bound to `all` or a scope cannot answer a blind case.
+
+</details>
+
+```ts
+import { answer, contract, protocol, role, roleView, step, t } from "telar/spec";
+
+const reviewer = role("reviewer", {
+  view: "lineage",
+  seatLabels: { tier: ["fast", "deep"] },
+});
+const verdict = contract("verdict", { ok: t.boolean() });
+
+export const blindCheck = protocol("blind-check", {
+  data: { target: t.string({ nonEmpty: true }) },
+  states: ["open", "done"],
+  start: "open",
+  final: ["done"],
+  roleViews: [roleView(reviewer, "blind")],
+  steps: [
+    step("judge", {
+      from: "open",
+      to: "done",
+      needs: [answer(reviewer, verdict, { seatLabel: { key: "tier", values: ["deep"] } })],
+    }),
+  ],
+});
+```
+
+## Message
+
+A **message** is a fact of the [trail](01-why-telar.md#trail) addressed to a [role](02-protocols-and-needs.md#role) on a [case](01-why-telar.md#case). Messages carry a typed payload [contract](02-protocols-and-needs.md#contract) and a `guide` template that renders the text. Messages are what travel between seats and across installations.
+
+## Acknowledgment
+
+An **acknowledgment** is a receipt obligation declared on a [message](#message) with `ack`:
+
+- `ack.none()`: no receipt is owed.
+- `ack.read({ within, onMiss })`: the target [seat](#seat) must mark the message read before the deadline.
+- `ack.answer({ shape, within, onMiss })`: opens a message [debt](#debt) payable by the target role before the deadline. The receipt outlives the case if the case closes first ([ADR 0031](../adr/0031-an-ack-is-a-debt-on-a-message-and-a-miss-is-judged-on-the-clock.md)).
+
+Deadlines are judged on the batch clock. Each miss records `ack-missed` and runs its `onMiss` actions in order, such as `redeliver()` or `openOnMiss`.
+
+## Send hook
+
+A **send hook** (`hooks.send`) is an optional installation gate over rendered text before delivery to a [seat](#seat) or acceptance of a draft ([ADR 0030](../adr/0030-message-delivery-is-a-fact-gated-by-a-send-hook.md)).
+
+Each call records `extension-observed` followed by `message-delivered` or `message-withheld` on the [trail](01-why-telar.md#trail). Parse hook input with `decodeSendHookArgs` and return a `SendVerdict` (`{ allow: true }` or `{ allow: false, reason }`). Message inputs carry `subject.origin` (`Step` for step-emitted messages, `Seat` for direct sends, [ADR 0032](../adr/0032-a-send-hook-sees-where-a-message-came-from.md)). A hook can therefore require a message kind to pass through a declared step.
+
+```ts
+import {
+  ack,
+  contract,
+  decodeSendHookArgs,
+  guide,
+  message,
+  msg,
+  openOnMiss,
+  protocolRef,
+  redeliver,
+  role,
+  t,
+  type SendVerdict,
+} from "telar/spec";
+
+const lead = role("lead", { view: "all" });
+const missedAck = protocolRef("missed-ack");
+const noticePayload = contract("notice-payload", {
+  summary: t.string({ nonEmpty: true }),
+});
+
+export const notice = message("notice", {
+  payload: noticePayload,
+  template: (p) => guide`Notice: ${p.summary}`,
+  ack: ack.read({
+    within: 3_600_000,
+    onMiss: [
+      redeliver(),
+      openOnMiss(missedAck, {
+        for: lead,
+        data: { message: msg.id, messageKind: msg.kind, toRole: msg.toRole },
+      }),
+    ],
+  }),
+});
+
+export function checkSend(rawArgs: unknown): SendVerdict {
+  const input = decodeSendHookArgs(rawArgs);
+  if (input.subject._tag === "Message" && input.subject.origin?._tag !== "Step") {
+    return { allow: false, reason: "messages must be emitted by a protocol step" };
+  }
+  return { allow: true };
+}
+```
+
+## What this unlocks
+
+You now hold the core model of cases, protocols, needs, seats, views, and messages. Put it into practice with [Work as a seat](../quickstart/work-as-a-seat.md) or inspect how the runtime drives installations in [Running the host](../reference/host.md).

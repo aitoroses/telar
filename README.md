@@ -202,6 +202,7 @@ Every verb runs from any directory. It finds its instance from `-i`/`--instance`
 
 ## Further reading
 
+- [docs/README.md](docs/README.md) is the documentation index (Quick starts, Learn, Guides, and Reference).
 - [GLOSSARY.md](GLOSSARY.md) defines core concepts and vocabulary.
 - [docs/what-you-can-build.md](docs/what-you-can-build.md) explains patterns built on the three needs.
 - [docs/reference/lock.md](docs/reference/lock.md) describes `telar.lock/1`, what it pins, and which verb writes it.
