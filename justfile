@@ -73,6 +73,7 @@ hygiene:
     scripts/ci-lint.sh
     awk -f scripts/adr-status.awk docs/adr/*.md
     scripts/just-recipes.sh "{{justfile()}}"
+    pnpm --dir packages/telar docs:check
 
 map:
     #!/usr/bin/env bash

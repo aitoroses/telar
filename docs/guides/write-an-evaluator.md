@@ -1,6 +1,7 @@
+<a id="how-to-write-an-evaluator"></a>
 # Write an evaluator
 
-Write a pure installation evaluator for a computed [check](../learn/02-protocols-and-needs.md#check), prove it with [`checkEvaluator`](../reference/evaluators.md#the-contract), and wire it into an [installation](../learn/01-why-telar.md#installation).
+Write a pure installation evaluator for a computed [check](../learn/02-protocols-and-needs.md#check), prove it with [`checkEvaluator`](../reference/contract.md#checkevaluator), and wire it into an [installation](../learn/01-why-telar.md#installation).
 
 ## What it assumes
 
@@ -8,9 +9,10 @@ Write a pure installation evaluator for a computed [check](../learn/02-protocols
 - [02. Protocols and needs](../learn/02-protocols-and-needs.md) — contracts, needs, and checks.
 - [Build an installation](../quickstart/build-an-installation.md#4-build-a-release-bundle) — the `telar` SDK alias installed and Node 22.18+ (or 24+) to run TypeScript contract proofs.
 
+<a id="1-write-it"></a>
 ## 1. Declare the evaluator
 
-Declare the evaluator with [`defineEvaluator`](../reference/evaluators.md#declare-an-installation-evaluator). Throw [`EvaluatorError`](../reference/evaluators.md#declare-an-installation-evaluator) for arguments it cannot judge. See [Evaluators](../reference/evaluators.md#declare-an-installation-evaluator) for purity, replay trust, return shape, and why std's [`ladder`](../reference/std.md#ladder) and `compare` stay in Rust ([Two kinds](../reference/evaluators.md#two-kinds)).
+Declare the evaluator with [`defineEvaluator`](../reference/evaluators.md#defineevaluator). Throw [`EvaluatorError`](../reference/evaluators.md#evaluatorerror) for arguments it cannot judge. See [Evaluators](../reference/evaluators.md#declare-an-installation-evaluator) for purity, replay trust, return shape, and why std's [`ladder`](../reference/std.md#ladder) and `compare` stay in Rust ([Two kinds](../reference/evaluators.md#two-kinds)).
 
 ```ts
 import { defineEvaluator } from "telar/spec";
@@ -25,9 +27,10 @@ export const majority = defineEvaluator({
 });
 ```
 
+<a id="2-prove-it"></a>
 ## 2. Prove it with the evaluator contract
 
-Save a Node test module (`evaluator.test.ts`), separate from the QuickJS installation module, and run [`checkEvaluator`](../reference/evaluators.md#the-contract) with cases reaching both `holds: true` and `holds: false` ([The contract](../reference/evaluators.md#the-contract)).
+Save a Node test module (`evaluator.test.ts`), separate from the QuickJS installation module, and run [`checkEvaluator`](../reference/contract.md#checkevaluator) with cases reaching both `holds: true` and `holds: false` ([The contract](../reference/evaluators.md#the-contract)).
 
 ```ts
 import assert from "node:assert/strict";
@@ -42,6 +45,7 @@ export function proveMajority(evaluator: AnyEvaluator): void {
 }
 ```
 
+<a id="3-wire-it"></a>
 ## 3. Wire it into a check and installation
 
 Name the evaluator's id in a computed [check](../learn/02-protocols-and-needs.md#check) whose input [contract](../learn/02-protocols-and-needs.md#contract) types the arguments, then list the evaluator in the [installation](../learn/01-why-telar.md#installation) ([Refusals](../reference/evaluators.md#refusals)).

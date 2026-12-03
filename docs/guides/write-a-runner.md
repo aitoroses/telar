@@ -1,6 +1,7 @@
+<a id="how-to-use-and-write-a-seat-runner"></a>
 # Write a seat runner
 
-Wire std's [`claudeCodeRunner`](../reference/runners.md#standard-runner-telarstdrunnerclaude-code1), write a custom [runner](../learn/04-world-and-powers.md#runner) with [`defineRunner`](../reference/runners.md#installation-runners-and-typing-chain), and prove it with [`checkRunner`](../reference/contract.md#checkrunner).
+Wire std's [`claudeCodeRunner`](../reference/runners.md#claudecoderunner), write a custom [runner](../learn/04-world-and-powers.md#runner) with [`defineRunner`](../reference/runners.md#definerunner), and prove it with [`checkRunner`](../reference/contract.md#checkrunner).
 
 ## What it assumes
 
@@ -9,9 +10,10 @@ Wire std's [`claudeCodeRunner`](../reference/runners.md#standard-runner-telarstd
 - [04. World and powers](../learn/04-world-and-powers.md#runner) — world, powers, grants, and runners.
 - [Build an installation](../quickstart/build-an-installation.md#4-build-a-release-bundle) — the `telar` SDK alias installed and Node 22.18+ (or 24+) to run TypeScript contract proofs.
 
+<a id="0-use-claudecoderunner-from-telarstd"></a>
 ## 1. Wire std's Claude Code runner
 
-List [`claudeCodeRunner`](../reference/runners.md#standard-runner-telarstdrunnerclaude-code1) in `defineInstallation` with `capabilities: ["process"]` and grant `claude` under `roster.grants["telar.std"]` ([Standard runner](../reference/runners.md#standard-runner-telarstdrunnerclaude-code1)).
+List [`claudeCodeRunner`](../reference/runners.md#claudecoderunner) in [`defineInstallation`](../reference/spec-core.md#defineinstallation) with `capabilities: ["process"]` and grant `claude` under `roster.grants["telar.std"]` ([Standard runner](../reference/runners.md#standard-runner-telarstdrunnerclaude-code1)).
 
 ```ts
 // fold-start
@@ -43,9 +45,10 @@ EOF
 telar check
 ```
 
+<a id="1-define-a-custom-runner-following-claudecoderunner"></a>
 ## 2. Write a custom runner
 
-Pick a [`RunnerId`](../reference/runners.md#shape) (`<installation>/runner/<name>/<v>`), supply a synchronous [`StandardSchema`](../reference/spec-wire-types.md#standardschema) v1 validator for `options`, and implement `wake`, `poll`, and an idempotent `end` with [`defineRunner`](../reference/runners.md#installation-runners-and-typing-chain) ([Shape](../reference/runners.md#shape), [When the host calls wake, poll, and end](../reference/runners.md#when-the-host-calls-wake-poll-and-end)).
+Pick a [`RunnerId`](../reference/runners.md#runnerid) (`<installation>/runner/<name>/<v>`), supply a synchronous [`StandardSchema`](../reference/spec-wire-types.md#standardschema) v1 validator for `options`, and implement `wake`, `poll`, and an idempotent `end` with [`defineRunner`](../reference/runners.md#definerunner) ([Shape](../reference/runners.md#shape), [When the host calls wake, poll, and end](../reference/runners.md#when-the-host-calls-wake-poll-and-end)).
 
 ```ts
 import { defineRunner, RunnerError, type RunnerState, type RunnerWork, type StandardSchema } from "telar/spec";
@@ -88,6 +91,7 @@ export const fakeRunner = defineRunner({
 });
 ```
 
+<a id="4-verify-with-the-runner-contract-suite"></a>
 ## 3. Prove it with the runner contract
 
 Save a Node test module (`runner.test.ts`), separate from the QuickJS installation module, and run [`checkRunner`](../reference/contract.md#checkrunner) across `"work"` and `"ended"` phases ([Contract suite](../reference/runners.md#contract-suite-telarcontract)).
@@ -119,6 +123,7 @@ export function proveFakeRunner(runner: RunnerSubject<{ readonly model?: string 
 }
 ```
 
+<a id="2-register-the-runner-capability-and-grant"></a><a id="3-select-the-runner-and-prove-it-against-a-fake-binary"></a>
 ## Complete result
 
 Save `installation.ts` with `runners`, `capabilities: ["process"]`, a process grant under each runner's namespace ([Installation runners and typing chain](../reference/runners.md#installation-runners-and-typing-chain)), and the plugin entry points (`declare` and `call`):

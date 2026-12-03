@@ -69,7 +69,7 @@ interface PowersRead {
 - **Rules:** `read.rules()` returns the adopted `rules` object from the trail ([ADR 0009](../adr/0009-a-version-has-a-cases-part-and-a-roster-part.md)), `{}` before any non-empty rules are adopted. Every piece granted `read` (runners, observers, sources, actions) may call it, and it is not filtered by view.
 - **No view:** `end` for a seat the host has already closed has no view, and view-scoped calls (`case`, `lineage`, `seats`, `query`) fail with `READ_NO_VIEW`.
 - **Queries:** `read.query` takes the value `defineQuery` returns and one string per argument. It binds them as `telar show <query>` does (`INVALID_QUERY_ARGS` when an argument is refused), and runs the SQL on the trail as the seat sees it: the same view a seat's `telar show <query>` gets ([Queries](queries.md)). It reads the trail as the call's snapshot holds it: a fact committed during the call appears in neither `read.query` nor `read.case`, and the query replays nothing.
-- **Tests:** `fakeRead({ cases, seats, rows, rules, instanceCases })` from `telar/spec` gives an installation's unit tests a fixed `Read`; `rows` maps a query's name to its raw rows, `rules` defaults to `{}`, and `instanceCases` maps instance name and case id to `InstanceCaseStatus` (defaulting to `{ exists: false }`). It enforces no view.
+- **Tests:** use [`fakeRead`](spec-core.md#fakeread) from `telar/spec` to give unit tests a fixed `Read`.
 
 ## Standard runner: `telar.std/runner/claude-code/1`
 

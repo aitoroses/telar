@@ -1,3 +1,4 @@
+<a id="how-to-write-an-action"></a>
 # Write an action
 
 Write an idempotent [action](../learn/02-protocols-and-needs.md#action) that creates a git tag, prove it with [`checkAction`](../reference/contract.md#checkaction), and wire it into an [installation](../learn/01-why-telar.md#installation) with process grants.
@@ -8,9 +9,10 @@ Write an idempotent [action](../learn/02-protocols-and-needs.md#action) that cre
 - [02. Protocols and needs](../learn/02-protocols-and-needs.md) — contracts, roles, classes, effects, and actions.
 - [Build an installation](../quickstart/build-an-installation.md#4-build-a-release-bundle) — the `telar` SDK alias installed and Node 22.18+ (or 24+) to run TypeScript contract proofs.
 
+<a id="1-write-it"></a>
 ## 1. Declare the action
 
-Declare the [action](../learn/02-protocols-and-needs.md#action) with [`defineAction`](../reference/actions.md#declare-an-action), input and output [contracts](../learn/02-protocols-and-needs.md#contract), and [`ActionError`](../reference/actions.md#error-codes) refusals. Require `commit` to be a full 40-character lowercase hex SHA so retries never re-resolve a moving ref such as `HEAD` into `TAG_CONFLICT`, and compare and tag the peeled commit SHA ([Declare an action](../reference/actions.md#declare-an-action)).
+Declare the [action](../learn/02-protocols-and-needs.md#action) with [`defineAction`](../reference/actions.md#defineaction), input and output [contracts](../learn/02-protocols-and-needs.md#contract), and [`ActionError`](../reference/actions.md#actionerror) refusals. Require `commit` to be a full 40-character lowercase hex SHA so retries never re-resolve a moving ref such as `HEAD` into `TAG_CONFLICT`, and compare and tag the peeled commit SHA ([Declare an action](../reference/actions.md#declare-an-action)).
 
 ```ts
 import { ActionError, contract, defineAction, t } from "telar/spec";
@@ -35,6 +37,7 @@ export const tag = defineAction({
 });
 ```
 
+<a id="2-prove-it"></a>
 ## 2. Prove it with the action contract
 
 Save a Node test module (`action.test.ts`), separate from the QuickJS installation module, and run [`checkAction`](../reference/contract.md#checkaction) with a stateful fake that advances `HEAD` after creating the tag and peels an annotated tag object to its commit so the proof covers retries, annotated-tag object IDs, and symbolic-ref refusals ([Actions](../reference/actions.md#declare-an-action)).
@@ -83,9 +86,10 @@ export function proveTag(action: RunnableAction): void {
 }
 ```
 
+<a id="3-wire-it"></a>
 ## 3. Wire it and grant powers
 
-List the action and any [`stdActions`](../reference/actions.md#std-actions) a [step](../learn/01-why-telar.md#step) calls in the [installation](../learn/01-why-telar.md#installation), declare `capabilities: ["process"]`, and grant each executable under `roster.grants` ([Admission](../reference/actions.md#admission), [Grants and secrets](../reference/actions.md#grants-and-secrets), [Error codes](../reference/actions.md#error-codes)).
+List the action and any [`stdActions`](../reference/actions.md#stdactions) a [step](../learn/01-why-telar.md#step) calls in the [installation](../learn/01-why-telar.md#installation), declare `capabilities: ["process"]`, and grant each executable under `roster.grants` ([Admission](../reference/actions.md#admission), [Grants and secrets](../reference/actions.md#grants-and-secrets), [Error codes](../reference/actions.md#error-codes)).
 
 ```ts
 // fold-start

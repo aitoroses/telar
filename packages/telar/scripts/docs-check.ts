@@ -19,6 +19,8 @@ const NON_CODE_LANGS = new Set("sh text json jsonc sql toml yaml mermaid pseudo"
 const HTML_TOKEN_RE = /<!--(?:>|->|[\s\S]*?(?:-->|$))|<[a-zA-Z](?:"[^"]*"|'[^']*'|[^'">])*>/g;
 const HTML_ATTR_RE = /([a-zA-Z_:][\w:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`/]+)))?/g;
 const UNRESOLVED_REF_RE = /\[([^[\]]+)\]\[([^[\]]*)\]/g;
+const ESCAPED_PUNCT_RE = /\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g;
+const QUOTE_PREFIX_RE = /\n(?:[ \t]*>[ \t]?)+/g;
 const LINE_ANCHOR_RE = /^L\d+(?:-L\d+)?$/;
 
 export type DocsCheckName = "examples" | "coverage" | "cross-links" | "links" | "redirects";
@@ -204,8 +206,31 @@ function collectInlineCode(nodes: readonly PhrasingContent[]): MdCodeSpan[] {
   return out;
 }
 
+function rawUnescapedText(
+  node: { readonly value: string; readonly position?: Nodes["position"] },
+  source: string,
+): string {
+  const start = node.position?.start.offset;
+  const end = node.position?.end.offset;
+  if (start === undefined || end === undefined) return node.value;
+  return source
+    .slice(start, end)
+    .replace(QUOTE_PREFIX_RE, "\n")
+    .replace(ESCAPED_PUNCT_RE, (_m, ch: string) =>
+      ch === "[" ? "\uFFFC" : ch === "]" ? "\uFFFD" : ch,
+    );
+}
+
+const restoreEscapedBrackets = (s: string): string =>
+  s
+    .replace(/\uFFFC/g, "[")
+    .replace(/\uFFFD/g, "]")
+    .replace(/\s+/g, " ")
+    .trim();
+
 function collectUnresolvedRefs(
   nodes: readonly PhrasingContent[],
+  source: string,
   out: { name: string; line: number }[],
 ): void {
   const runs: { text: string; line: number }[][] = [[]];
@@ -221,7 +246,7 @@ function collectUnresolvedRefs(
       n.type === "html"
     ) {
       if ((runs.at(-1)?.length ?? 0) > 0) runs.push([]);
-    } else if (n.type === "text") push({ text: n.value, line: nodeLine(n) });
+    } else if (n.type === "text") push({ text: rawUnescapedText(n, source), line: nodeLine(n) });
     else if (n.type === "inlineCode")
       push({ text: n.value.replace(/[[\]]/g, " "), line: nodeLine(n) });
     else if (n.type === "break") push({ text: "\n", line: nodeLine(n) });
@@ -234,9 +259,9 @@ function collectUnresolvedRefs(
     for (const m of joined.matchAll(UNRESOLVED_REF_RE)) {
       const idx = m.index;
       if (idx > 0 && /[A-Za-z0-9_$!]/.test(joined[idx - 1] ?? "")) continue;
-      const rawLabel = (m[1] ?? "").replace(/\s+/g, " ").trim();
+      const rawLabel = restoreEscapedBrackets(m[1] ?? "");
       if (rawLabel.length === 0) continue;
-      const rawRef = (m[2] ?? "").replace(/\s+/g, " ").trim();
+      const rawRef = restoreEscapedBrackets(m[2] ?? "");
       let pos = 0;
       let line = run[0]?.line ?? 1;
       for (const seg of run) {
@@ -333,8 +358,9 @@ function parseMd(relPath: string, content: string): ParsedMd {
         slug,
         line: nodeLine(node),
       });
-      collectUnresolvedRefs(node.children, unresolvedRefs);
-    } else if (node.type === "paragraph") collectUnresolvedRefs(node.children, unresolvedRefs);
+      collectUnresolvedRefs(node.children, normalized, unresolvedRefs);
+    } else if (node.type === "paragraph")
+      collectUnresolvedRefs(node.children, normalized, unresolvedRefs);
     if ("children" in node) for (const c of node.children) walk(c);
   };
   walk(tree);
@@ -715,6 +741,14 @@ function mergeUrlBaseline(
   return merged;
 }
 
+function formatUrlsManifest(urls: Readonly<Record<string, readonly string[]>>): string {
+  const entries = Object.entries(urls).map(
+    ([page, anchors]) =>
+      `  ${JSON.stringify(page)}: [${anchors.map((a) => JSON.stringify(a)).join(", ")}]`,
+  );
+  return entries.length === 0 ? "{}\n" : `{\n${entries.join(",\n")}\n}\n`;
+}
+
 function checkRedirects(
   root: string,
   currentUrls: Readonly<Record<string, readonly string[]>>,
@@ -810,7 +844,7 @@ function checkRedirects(
   if (writeUrls && out.length === 0) {
     const merged = mergeUrlBaseline(committed, currentUrls, redirects);
     fs.mkdirSync(dirname(urlsPath), { recursive: true });
-    fs.writeFileSync(urlsPath, `${JSON.stringify(merged, null, 2)}\n`, "utf8");
+    fs.writeFileSync(urlsPath, formatUrlsManifest(merged), "utf8");
   }
   return out;
 }

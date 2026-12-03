@@ -69,7 +69,7 @@ Person-facing enum schema (`"low" | "normal" | "blocking"`) for brief urgency; s
 ```ts
 import type { TypeDef } from "telar/spec"; import { engineeringText } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof engineeringText, (maxLength?: number, description?: string) => TypeDef<string>> = true;
 ```
-Builds a non-empty, agent-audience string schema bounded by `maxLength` (default [`ENGINEERING_TEXT_MAX`](#engineeringtextmax)); see [Brief](../learn/06-std-patterns.md#brief).
+Builds a non-empty, agent-audience string schema bounded by `maxLength` (default [`ENGINEERING_TEXT_MAX`](#engineering_text_max)); see [Brief](../learn/06-std-patterns.md#brief).
 ### `optionId`
 ```ts
 import type { Brand, TypeDef } from "telar/spec"; import { optionId } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof optionId, TypeDef<Brand<string, "OptionId">>> = true;
@@ -79,12 +79,12 @@ Non-empty, agent-audience string schema branded `"OptionId"` for stable option i
 ```ts
 import type { Brand, TypeDef } from "telar/spec"; import { personText } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof personText, TypeDef<Brand<string, "PersonText">>> = true;
 ```
-Non-empty, person-audience string schema branded `"PersonText"` and validated by [`PROSE_VALIDATOR_ID`](#prosevalidatorid); see [Brief](../learn/06-std-patterns.md#brief).
+Non-empty, person-audience string schema branded `"PersonText"` and validated by [`PROSE_VALIDATOR_ID`](#prose_validator_id); see [Brief](../learn/06-std-patterns.md#brief).
 ### `stdBrief`
 ```ts
 import type { StructContract, TypeDef } from "telar/spec"; import { briefRecommendation, briefUrgency, stdBrief, type StdBriefOption, type StdTypedRef } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof stdBrief, StructContract<"std-brief", { readonly headline: TypeDef<string>; readonly context: TypeDef<string>; readonly ask: TypeDef<string>; readonly options: TypeDef<readonly [StdBriefOption, ...StdBriefOption[]]>; readonly recommendation: typeof briefRecommendation; readonly evidence: TypeDef<readonly StdTypedRef[]>; readonly urgency: typeof briefUrgency }>> = true;
 ```
-Standard `"std-brief"` contract validated by [`BRIEF_VALIDATOR_ID`](#briefvalidatorid) with prose fields, non-empty `options`, `recommendation`, `evidence`, and `urgency`; see [Brief](../learn/06-std-patterns.md#brief) and [`StdBrief`](std-types.md#stdbrief).
+Standard `"std-brief"` contract validated by [`BRIEF_VALIDATOR_ID`](#brief_validator_id) with prose fields, non-empty `options`, `recommendation`, `evidence`, and `urgency`; see [Brief](../learn/06-std-patterns.md#brief) and [`StdBrief`](std-types.md#stdbrief).
 ### `typedRef`
 ```ts
 import type { StructContract, TypeDef } from "telar/spec"; import { typedRef } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof typedRef, StructContract<"typed-ref", { readonly kind: TypeDef<string>; readonly id: TypeDef<string>; readonly title: TypeDef<string> }>> = true;
@@ -102,7 +102,7 @@ Built-in evaluator id `"telar.std/compare/1"` backing the standard comparison ch
 ```ts
 import type { Check } from "telar/spec"; import { compareBool, compareBoolArgs } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof compareBool, Check<"telar.compare-bool", typeof compareBoolArgs>> = true;
 ```
-Prebuilt `"telar.compare-bool"` check comparing two booleans (`eq` or `ne`) under [`COMPARE_EVALUATOR_ID`](#compareevaluatorid); see [Check](../learn/02-protocols-and-needs.md#check).
+Prebuilt `"telar.compare-bool"` check comparing two booleans (`eq` or `ne`) under [`COMPARE_EVALUATOR_ID`](#compare_evaluator_id); see [Check](../learn/02-protocols-and-needs.md#check).
 ### `compareBoolArgs`
 ```ts
 import type { StructContract, TypeDef } from "telar/spec"; import { compareBoolArgs, type EqCompareOp } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof compareBoolArgs, StructContract<"compare-bool-args", { readonly left: TypeDef<boolean>; readonly op: TypeDef<EqCompareOp>; readonly right: TypeDef<boolean> }>> = true;
@@ -112,7 +112,7 @@ import type { StructContract, TypeDef } from "telar/spec"; import { compareBoolA
 ```ts
 import type { Check } from "telar/spec"; import { compareNumber, compareNumberArgs } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof compareNumber, Check<"telar.compare-number", typeof compareNumberArgs>> = true;
 ```
-Prebuilt `"telar.compare-number"` check comparing two non-negative integers (`eq`, `ne`, `lt`, `le`, `gt`, `ge`) under [`COMPARE_EVALUATOR_ID`](#compareevaluatorid); see [Check](../learn/02-protocols-and-needs.md#check).
+Prebuilt `"telar.compare-number"` check comparing two non-negative integers (`eq`, `ne`, `lt`, `le`, `gt`, `ge`) under [`COMPARE_EVALUATOR_ID`](#compare_evaluator_id); see [Check](../learn/02-protocols-and-needs.md#check).
 ### `compareNumberArgs`
 ```ts
 import type { StructContract, TypeDef } from "telar/spec"; import { compareNumberArgs, type OrderCompareOp } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof compareNumberArgs, StructContract<"compare-number-args", { readonly left: TypeDef<number>; readonly op: TypeDef<OrderCompareOp>; readonly right: TypeDef<number> }>> = true;
@@ -122,7 +122,7 @@ import type { StructContract, TypeDef } from "telar/spec"; import { compareNumbe
 ```ts
 import type { Check } from "telar/spec"; import { compareString, compareStringArgs } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof compareString, Check<"telar.compare-string", typeof compareStringArgs>> = true;
 ```
-Prebuilt `"telar.compare-string"` check comparing two non-empty strings (`eq` or `ne`) under [`COMPARE_EVALUATOR_ID`](#compareevaluatorid); see [Check](../learn/02-protocols-and-needs.md#check).
+Prebuilt `"telar.compare-string"` check comparing two non-empty strings (`eq` or `ne`) under [`COMPARE_EVALUATOR_ID`](#compare_evaluator_id); see [Check](../learn/02-protocols-and-needs.md#check).
 ### `compareStringArgs`
 ```ts
 import type { StructContract, TypeDef } from "telar/spec"; import { compareStringArgs, type EqCompareOp } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof compareStringArgs, StructContract<"compare-string-args", { readonly left: TypeDef<string>; readonly op: TypeDef<EqCompareOp>; readonly right: TypeDef<string> }>> = true;
@@ -145,7 +145,7 @@ Validator id `"telar.std/iso-utc/1"` enforcing strict UTC ISO-8601 timestamps en
 ```ts
 import type { AnnotationsInput, TypeDef } from "telar/spec"; import { isoUtcTimestamp, type IsoUtcTimestamp } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof isoUtcTimestamp, (opts?: AnnotationsInput) => TypeDef<IsoUtcTimestamp>> = true;
 ```
-Builds a non-empty string schema branded `"IsoUtcTimestamp"` and validated by [`ISO_UTC_VALIDATOR_ID`](#isoutcvalidatorid) with optional metadata overrides; see [Schema](../learn/02-protocols-and-needs.md#schema) and [`IsoUtcTimestamp`](std-types.md#isoutctimestamp).
+Builds a non-empty string schema branded `"IsoUtcTimestamp"` and validated by [`ISO_UTC_VALIDATOR_ID`](#iso_utc_validator_id) with optional metadata overrides; see [Schema](../learn/02-protocols-and-needs.md#schema) and [`IsoUtcTimestamp`](std-types.md#isoutctimestamp).
 
 ## Judgment ladders
 
@@ -183,7 +183,7 @@ Builds a multi-rung judgment protocol (`asking-k` -> `deciding-k` -> `settled-<o
 ```ts
 import { ladder, type JudgmentRung, type LadderPolicy, type LadderRung } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof ladder, (rungs: readonly LadderRung[], last: JudgmentRung) => LadderPolicy> = true;
 ```
-Composes thresholded intermediate rungs plus a final rung into a [`LadderPolicy`](std-types.md#ladderpolicy) evaluated by [`LADDER_EVALUATOR_ID`](#ladderevaluatorid), throwing [`SpecCompileError`](spec-core.md#speccompileerror) on out-of-range thresholds or duplicate `role/label` rungs; see [Judgment](../learn/06-std-patterns.md#judgment).
+Composes thresholded intermediate rungs plus a final rung into a [`LadderPolicy`](std-types.md#ladderpolicy) evaluated by [`LADDER_EVALUATOR_ID`](#ladder_evaluator_id), throwing [`SpecCompileError`](spec-core.md#speccompileerror) on out-of-range thresholds or duplicate `role/label` rungs; see [Judgment](../learn/06-std-patterns.md#judgment).
 ### `withRungLabels`
 ```ts
 import type { NonEmpty, Role } from "telar/spec"; import { withRungLabels } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof withRungLabels, <const Name extends string>(base: Role<Name>, labels: NonEmpty<string>) => Role<Name, { readonly rung: NonEmpty<string> }>> = true;

@@ -1,6 +1,7 @@
+<a id="how-to-write-an-observer"></a>
 # Write an observer
 
-Wire std's [`commandObserver`](../reference/observers.md#telarstdobservecommand1), write a custom observer with [`defineObserver`](../reference/observers.md#an-installations-observers), prove it with [`checkObserver`](../reference/observers.md#the-contract-checkobserver), and test it in a scenario.
+Wire std's [`commandObserver`](../reference/observers.md#commandobserver), write a custom observer with [`defineObserver`](../reference/observers.md#defineobserver), prove it with [`checkObserver`](../reference/contract.md#checkobserver), and test it in a scenario.
 
 ## What it assumes
 
@@ -8,9 +9,10 @@ Wire std's [`commandObserver`](../reference/observers.md#telarstdobservecommand1
 - [02. Protocols and needs](../learn/02-protocols-and-needs.md) — contracts, needs, checks, and refs.
 - [Build an installation](../quickstart/build-an-installation.md#4-build-a-release-bundle) — the `telar` SDK alias installed and Node 22.18+ (or 24+) to run TypeScript contract proofs.
 
+<a id="1-read-stds-command-observer"></a><a id="2-run-it"></a>
 ## 1. Wire std's command observer
 
-Bind [`telar.std/observe/command/1`](../reference/observers.md#telarstdobservecommand1) on an observed [check](../learn/02-protocols-and-needs.md#check), list [`commandObserver`](../reference/observers.md#telarstdobservecommand1) in the [installation](../learn/01-why-telar.md#installation), and grant the executable under `roster.grants["telar.std"]` ([Contract](../reference/observers.md#contract), [Standard observers](../reference/observers.md#telarstdobservecommand1)).
+Bind [`telar.std/observe/command/1`](../reference/observers.md#telarstdobservecommand1) on an observed [check](../learn/02-protocols-and-needs.md#check), list [`commandObserver`](../reference/observers.md#commandobserver) in the [installation](../learn/01-why-telar.md#installation), and grant the executable under `roster.grants["telar.std"]` ([Contract](../reference/observers.md#contract), [Standard observers](../reference/observers.md#telarstdobservecommand1)).
 
 ```ts
 // fold-start
@@ -39,9 +41,10 @@ export const acme = defineInstallation({
 export const { declare, call } = acme;
 ```
 
+<a id="3-write-your-own"></a>
 ## 2. Write a custom observer
 
-Declare a Standard Schema for params and pass it to [`defineObserver`](../reference/observers.md#an-installations-observers). Return `{ ok: null }` for "not yet", throw [`ObserverError`](../reference/observers.md#an-installations-observers) on failure, and use [`parseIsoUtc`](../reference/spec-core.md#parseisoutc) and [`formatIsoUtc`](../reference/spec-core.md#formatisoutc) for timestamps in QuickJS.
+Declare a Standard Schema for params and pass it to [`defineObserver`](../reference/observers.md#defineobserver). Return `{ ok: null }` for "not yet", throw [`ObserverError`](../reference/observers.md#observererror) on failure, and use [`parseIsoUtc`](../reference/spec-core.md#parseisoutc) and [`formatIsoUtc`](../reference/spec-core.md#formatisoutc) for timestamps in QuickJS.
 
 ```ts
 import { defineObserver, ObserverError, type StandardSchema } from "telar/spec";
@@ -65,11 +68,12 @@ export const flag = defineObserver({
 });
 ```
 
-List the observer in the installation and grant its executable under `roster.grants.acme` (process grants compare whole `argv` elements, so passing `launch.flag` as one argument requires granting `args: ["launch.flag"]`). For HTTP observers such as [`httpStatusObserver`](../reference/observers.md#telarstdobservehttp-status1), [`githubChecksObserver`](../reference/observers.md#telarstdobservegithub-checks1), and [`githubPullObserver`](../reference/observers.md#telarstdobservegithub-pull1), declare `capabilities: ["network"]` and grant each `(method, pathPrefixes)` entry under the observer's namespace ([Standard observers](../reference/observers.md#standard-observers)).
+List the observer in the installation and grant its executable under `roster.grants.acme` (process grants compare whole `argv` elements, so passing `launch.flag` as one argument requires granting `args: ["launch.flag"]`). For HTTP observers such as [`httpStatusObserver`](../reference/observers.md#httpstatusobserver), [`githubChecksObserver`](../reference/observers.md#githubchecksobserver), and [`githubPullObserver`](../reference/observers.md#githubpullobserver), declare `capabilities: ["network"]` and grant each `(method, pathPrefixes)` entry under the observer's namespace ([Standard observers](../reference/observers.md#standard-observers)).
 
+<a id="4-prove-it"></a>
 ## 3. Prove it and test it in a scenario
 
-Save a Node test module (`observer.test.ts`), separate from the QuickJS installation module, to run [`checkObserver`](../reference/observers.md#the-contract-checkobserver) with valid params, `invalidParams`, and cases for `true`, `false`, and `null` ([The contract](../reference/observers.md#the-contract-checkobserver)), then supply `world.process` stubs in a `pack` scenario ([An installation's observers](../reference/observers.md#an-installations-observers)).
+Save a Node test module (`observer.test.ts`), separate from the QuickJS installation module, to run [`checkObserver`](../reference/contract.md#checkobserver) with valid params, `invalidParams`, and cases for `true`, `false`, and `null` ([The contract](../reference/observers.md#the-contract-checkobserver)), then supply `world.process` stubs in a `pack` scenario ([An installation's observers](../reference/observers.md#an-installations-observers)).
 
 ```ts
 // fold-start

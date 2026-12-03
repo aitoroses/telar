@@ -1,6 +1,6 @@
 # Build an installation
 
-Author a minimal [installation](../learn/01-why-telar.md#installation) with one [protocol](../learn/01-why-telar.md#protocol) on `telar/spec` and one scenario on `telar/scenario`, verify it with `telar check` and `telar test`, and build a distributable bundle.
+Author a minimal [installation](../learn/01-why-telar.md#installation) with one [protocol](../learn/01-why-telar.md#protocol) on `telar/spec` and one scenario on `telar/scenario`, verify it with [`telar check`](../reference/cli.md#telar-check) and [`telar test`](../reference/cli.md#telar-test), and build a distributable bundle.
 
 ## 1. Write `installation.ts`
 
@@ -126,7 +126,7 @@ export declare const demo: {
 };
 ```
 
-Install the SDK under the `telar` package name matching your `telar` binary version along with `rolldown`, bundle the module with `telar-module`, and pack `dist/demo.telar.json` with `telar build`.
+Install the SDK under the `telar` package name matching your `telar` binary version along with `rolldown`, bundle the module with [`telar-module`](../reference/cli.md#telar-module), and pack `dist/demo.telar.json` with [`telar build`](../reference/cli.md#telar-build).
 
 ```sh
 TELAR_VERSION="$(telar --version | awk '{print $2}')"
@@ -139,7 +139,7 @@ telar build installation.mjs installation.d.mts --out dist
 BUILT dist/demo.telar.json
 ```
 
-`telar build` verifies the SDK stamp on `installation.mjs`, checks that both files import only `telar/spec`, `telar/std`, and `telar/scenario`, type-checks `installation.d.mts`, and writes `dist/demo.telar.json`.
+[`telar build`](../reference/cli.md#telar-build) verifies the SDK stamp on `installation.mjs`, checks that both files import only `telar/spec`, `telar/std`, and `telar/scenario`, type-checks `installation.d.mts`, and writes `dist/demo.telar.json`.
 
 ## Complete result
 

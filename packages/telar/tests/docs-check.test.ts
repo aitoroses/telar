@@ -177,6 +177,31 @@ describe("docs-check", () => {
     });
   });
 
+  it("ignores backslash-escaped reference links and writes compact one-page-per-line urls.json", () => {
+    withScratchDir("telar-docs-esc-compact-", (dir) => {
+      baseFixture(dir, {
+        "docs/guides/run.md":
+          "# Run\n\n## Second\n\nLiteral \\[label][key], [label]\\[key], [label\\][key], \\[`x`][y], and [`telar-module`](../reference/cli.md#telar-module).\n\nTrailing [label][key\\].\n",
+      });
+      expect(byCheck(dir, "links")).toEqual([]);
+      const urlsText = readFileSync(join(dir, "docs", "urls.json"), "utf8");
+      const lines = urlsText.trimEnd().split("\n");
+      expect(lines[0]).toBe("{");
+      expect(lines.at(-1)).toBe("}");
+      expect(lines).toContain('  "docs/guides/run.md": ["run", "second"],');
+      expect(runDocsCheck({ repoRoot: dir, writeUrls: true }).ok).toBe(true);
+      expect(readFileSync(join(dir, "docs", "urls.json"), "utf8")).toBe(urlsText);
+
+      writeFiles(dir, {
+        "docs/guides/run.md":
+          "# Run\n\nEscaped backslash \\\\[real][missing-key] and [`telar-module`](../reference/cli.md#telar-module).\n",
+      });
+      expect(hasMsg(byCheck(dir, "links"), 'unresolved reference link "[missing-key]"', 3)).toBe(
+        true,
+      );
+    });
+  });
+
   it("checks URL manifest, writeUrls removal guard, removed-page anchors, and dangling redirects", () => {
     withScratchDir("telar-docs-redir-", (dir) => {
       redirectsFixture(dir);

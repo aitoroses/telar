@@ -1,3 +1,4 @@
+<a id="how-to-give-a-seat-a-git-workspace"></a>
 # Give a seat a Git workspace
 
 Give each [seat](../learn/03-roles-seats-and-views.md#seat) an isolated [Git workspace](../learn/06-std-patterns.md#git-workspace) in a [runner](../learn/04-world-and-powers.md#runner)'s `wake`, grant its commands and [granted roots](../learn/05-versions-and-queries.md#granted-root), and remove the worktree in `end`.
@@ -10,9 +11,10 @@ Give each [seat](../learn/03-roles-seats-and-views.md#seat) an isolated [Git wor
 - [06. Standard patterns](../learn/06-std-patterns.md#git-workspace) — Git workspaces.
 - [Write a seat runner](write-a-runner.md) — custom runner structure and process grants.
 
+<a id="1-prepare-the-workspace-on-wake"></a><a id="2-let-a-busy-repo-wait"></a><a id="4-remove-it-when-the-seat-is-done"></a>
 ## 1. Prepare the workspace in wake and remove it in end
 
-Read the granted `repos` and `workspaces` paths from `powers.roots` ([Powers](../reference/runners.md#powers)), call [`gitWorkspace`](../reference/git-workspace.md#shape)'s [`prepare`](../reference/git-workspace.md#prepare) in `wake`, start the agent inside the worktree directory, and call [`remove`](../reference/git-workspace.md#remove) in `end`. Let `WORKSPACE_BUSY` ([`GitWorkspaceError`](../reference/git-workspace.md#refusals)) propagate from `wake` so the host retries on the next pass ([The lock](../reference/git-workspace.md#the-lock)).
+Read the granted `repos` and `workspaces` paths from `powers.roots` ([Powers](../reference/runners.md#powers)), call [`gitWorkspace`](../reference/git-workspace.md#gitworkspace)'s [`prepare`](../reference/git-workspace.md#prepare) in `wake`, start the agent inside the worktree directory, and call [`remove`](../reference/git-workspace.md#remove) in `end`. Let `WORKSPACE_BUSY` ([`GitWorkspaceError`](../reference/git-workspace.md#gitworkspaceerror)) propagate from `wake` so the host retries on the next pass ([The lock](../reference/git-workspace.md#the-lock)).
 
 ```ts
 // fold-start
@@ -56,9 +58,10 @@ export const codeRunner = defineRunner({
 });
 ```
 
+<a id="3-grant-git"></a>
 ## 2. Grant git commands and roots
 
-Declare `capabilities: ["process"]`, spread [`GIT_WORKSPACE_GRANT`](../reference/git-workspace.md#grant) into `roster.grants.acme.process` alongside the agent executable, and grant `repos` and `workspaces` under `roster.grants.acme.roots` ([Grant](../reference/git-workspace.md#grant), [Powers](../reference/runners.md#powers)).
+Declare `capabilities: ["process"]`, spread [`GIT_WORKSPACE_GRANT`](../reference/git-workspace.md#git_workspace_grant) into `roster.grants.acme.process` alongside the agent executable, and grant `repos` and `workspaces` under `roster.grants.acme.roots` ([Grant](../reference/git-workspace.md#grant), [Powers](../reference/runners.md#powers)).
 
 ```ts
 // fold-start
@@ -80,13 +83,14 @@ export const wireAcme = (runner: AnyRunner) => defineInstallation({
 });
 ```
 
+<a id="5-test-it"></a>
 ## 3. Test against real git
 
-[packages/telar/tests/git-workspace.test.ts](../../packages/telar/tests/git-workspace.test.ts) exercises [`gitWorkspace`](../reference/git-workspace.md#shape) against real `git` and local origin repos through a `process` power that rejects any `cwd` outside the two granted roots. Copy its `box` helper to test your runner against real worktrees, and combine it with [`checkRunner`](../reference/contract.md#checkrunner) to verify lifecycle and grant handling.
+[packages/telar/tests/git-workspace.test.ts](../../packages/telar/tests/git-workspace.test.ts) exercises [`gitWorkspace`](../reference/git-workspace.md#gitworkspace) against real `git` and local origin repos through a `process` power that rejects any `cwd` outside the two granted roots. Copy its `box` helper to test your runner against real worktrees, and combine it with [`checkRunner`](../reference/contract.md#checkrunner) to verify lifecycle and grant handling.
 
 ## Complete result
 
-Save `installation.ts` with `codeRunner`, `GIT_WORKSPACE_GRANT`, the granted roots, and the plugin entry points (`declare` and `call`):
+Save `installation.ts` with `codeRunner`, [`GIT_WORKSPACE_GRANT`](../reference/git-workspace.md#git_workspace_grant), the granted roots, and the plugin entry points (`declare` and `call`):
 
 ```ts
 // fold-start
