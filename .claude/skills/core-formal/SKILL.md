@@ -51,7 +51,7 @@ Each property has a seeded bug in `mutants/` that makes it fail. The `expect:` l
 
 `mutants/expected-misses.tsv` lists each patch the checks miss today, one line per patch with three tab-separated fields: the patch, why it is missed, and where the fix is tracked. Add a line only for a miss you cannot fix in the same change. Delete it in the change that makes the patch caught; the recipe fails until you do.
 
-Run `just formal` on every change to the covered files, and `just formal-mutants` after you change a check or when a patch stops applying.
+CI runs this gate: `.github/workflows/formal.yml` runs `just formal` and every patch in 14 shards on each pull request whose change touches a path its `affected` step lists (that list is the only one; it covers all of `crates/telar-core`). Its `formal-gate` check must be green before merge, so you no longer run `just formal-mutants` locally. Run `just formal` or name a few patches locally when you want an answer before CI.
 
 ## Read a failure
 

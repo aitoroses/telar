@@ -14,7 +14,7 @@ Some CI waste is visible in a workflow file without measuring a run: a push run 
 
 1. A `push` trigger is exactly `branches: [main]`. A branch is checked by its `pull_request` run.
 2. A workflow on `push` or `pull_request` has `concurrency`. When it cancels runs in progress, its group keys main by commit (`github.ref == 'refs/heads/main' && github.sha`), so every main commit keeps its own run.
-3. Every job has `timeout-minutes`. In a workflow that runs on every pull request (a `pull_request` trigger with no paths or branches filter), it is at most 10. A release build may need longer.
+3. Every job has `timeout-minutes`. In a workflow that runs on every pull request (a `pull_request` trigger with no paths or branches filter), it is at most 10. A release build may need longer. The formal gate (`formal.yml`) filters `pull_request` to `branches: [main]` on purpose: it must report its required check on every pull request, it works only when a core path changed and costs seconds otherwise, and a mutant shard cannot fit in 10 minutes. Its jobs take ceil(1.3 x a measured cold run) instead.
 4. Every `jdx/mise-action` step sets `install_args` to the tools its job's recipe uses.
 5. In a workflow that runs on every pull request, a job that builds Rust has a step `id: affected` and a step named `docs only`, so a change to Markdown that no code reads skips it. Jobs that check docs (`hygiene`) keep running.
 
