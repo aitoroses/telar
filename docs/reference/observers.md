@@ -151,7 +151,7 @@ Written in TypeScript on `defineObserver`, as `commandObserver` in `telar/std` (
 - **Evidence (when `ok` is boolean):**
   - Optional `evidence` object from stdout JSON, validated against the `Evidence` shape (`refs`, `status`, `durationMs`, `readings`). Malformed evidence fails with `INVALID_OBSERVER_RESPONSE`.
 
-### `telar.std/observe/instance-case/1`
+### telar.std/observe/instance-case/1
 
 Exported as `instanceCaseObserver` (`INSTANCE_CASE_OBSERVER_ID`) from `telar/std` ([packages/telar/src/std/observe-instance-case.ts](../../packages/telar/src/std/observe-instance-case.ts)). Written on `defineObserver` over `powers.read.instanceCase` ([Reading the trail](runners.md#reading-the-trail-powersread)) for [check](../learn/02-protocols-and-needs.md#check) observations. Observes a case's phase and state in another registered `telar` instance on the same machine without reading case payloads.
 
@@ -382,3 +382,27 @@ Direct endpoint specification (`url`, `expectStatus`, optional `versionField`, `
 import type { HttpStatusEntry, HttpStatusParams } from "telar/std"; export const asHttpParams = (p: HttpStatusParams): HttpStatusEntry | { readonly byProject: Readonly<Record<string, HttpStatusEntry>>; readonly project?: string; readonly head?: string; readonly secretRef?: string } | { readonly byRepo: Readonly<Record<string, HttpStatusEntry>>; readonly repo?: string; readonly head?: string; readonly secretRef?: string } => p;
 ```
 Direct [`HttpStatusEntry`](#httpstatusentry) or `byProject`/`byRepo` lookup table accepted by [`httpStatusObserver`](#httpstatusobserver). See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `INSTANCE_CASE_OBSERVER_ID`
+```ts
+import { INSTANCE_CASE_OBSERVER_ID } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof INSTANCE_CASE_OBSERVER_ID, "telar.std/observe/instance-case/1"> = true;
+```
+Constant observer identifier `"telar.std/observe/instance-case/1"` for [`instanceCaseObserver`](#instancecaseobserver). See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `instanceCaseObserver`
+```ts
+import type { Observer } from "telar/spec"; import { INSTANCE_CASE_OBSERVER_ID, instanceCaseObserver, type InstanceCaseParams } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof instanceCaseObserver, Observer<typeof INSTANCE_CASE_OBSERVER_ID, InstanceCaseParams>> = true;
+```
+Standard cross-instance observer over `powers.read.instanceCase` (see [`telar.std/observe/instance-case/1`](#telarstdobserveinstance-case1) for params, grants, result rules, and evidence). See [Observer](../learn/04-world-and-powers.md#observer) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
+
+### `InstanceCaseDonePhase`
+```ts
+import type { InstanceCaseDonePhase } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<InstanceCaseDonePhase, "closed" | "cancelled"> = true;
+```
+Terminal case phases (`"closed" | "cancelled"`) accepted in [`InstanceCaseParams`](#instancecaseparams)`.donePhases`. See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `InstanceCaseParams`
+```ts
+import type { InstanceCaseDonePhase, InstanceCaseParams } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<InstanceCaseParams, { readonly instance?: string; readonly case?: string; readonly donePhases?: readonly InstanceCaseDonePhase[]; readonly failStates?: readonly string[] }> = true;
+```
+Optional parameters (`instance`, `case`, `donePhases`, `failStates`) accepted by [`instanceCaseObserver`](#instancecaseobserver) via check `params` or check `args`. See [Observer](../learn/04-world-and-powers.md#observer).
