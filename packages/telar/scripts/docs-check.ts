@@ -22,6 +22,7 @@ const UNRESOLVED_REF_RE = /\[([^[\]]+)\]\[([^[\]]*)\]/g;
 const ESCAPED_PUNCT_RE = /\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g;
 const QUOTE_PREFIX_RE = /\n(?:[ \t]*>[ \t]?)+/g;
 const LINE_ANCHOR_RE = /^L\d+(?:-L\d+)?$/;
+const CALL_HEAD_RE = /^([A-Za-z_$][A-Za-z0-9_$]*)(?:<[^<>]*>)?\s*\(/;
 
 export type DocsCheckName = "examples" | "coverage" | "cross-links" | "links" | "redirects";
 export interface DocsCheckOptions {
@@ -601,6 +602,36 @@ function resolveDocTarget(
   return { file, anchor };
 }
 
+function callSpanHead(code: string): string | undefined {
+  const m = CALL_HEAD_RE.exec(code);
+  if (m?.[1] === undefined || !code.endsWith(")")) return undefined;
+  let depth = 0;
+  let quote: string | undefined;
+  for (let i = m[0].length - 1; i < code.length; i += 1) {
+    const ch = code[i];
+    if (quote !== undefined) {
+      if (ch === "\\") i += 1;
+      else if (ch === quote) quote = undefined;
+    } else if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return i === code.length - 1 ? m[1] : undefined;
+    }
+  }
+  return undefined;
+}
+
+function lookupRefEntry(
+  code: string,
+  refByName: ReadonlyMap<string, RefEntry>,
+): RefEntry | undefined {
+  const exact = refByName.get(code);
+  if (exact !== undefined) return exact;
+  const head = callSpanHead(code);
+  return head !== undefined ? refByName.get(head) : undefined;
+}
+
 function checkCrossLinks(docs: readonly ParsedMd[], refs: readonly RefEntry[]): DocsFinding[] {
   const out: DocsFinding[] = [];
   const add = adder("cross-links", out);
@@ -618,13 +649,13 @@ function checkCrossLinks(docs: readonly ParsedMd[], refs: readonly RefEntry[]): 
   for (const doc of docs) {
     if (!CROSSLINK_PREFIXES.some((p) => doc.relPath.startsWith(p))) continue;
     for (const span of doc.bareCode) {
-      const ref = refByName.get(span.code);
+      const ref = lookupRefEntry(span.code, refByName);
       if (ref !== undefined)
         add(doc.relPath, span.line, `unlinked \`${ref.name}\`; link to ${ref.file}#${ref.anchor}`);
     }
     for (const l of doc.links) {
       for (const span of l.codeSpans) {
-        const ref = refByName.get(span.code);
+        const ref = lookupRefEntry(span.code, refByName);
         if (ref === undefined) continue;
         const res = isExternal(l.target) ? undefined : resolveDocTarget(doc.relPath, l.target);
         if (res?.file !== ref.file || res.anchor !== ref.anchor)

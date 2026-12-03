@@ -7,13 +7,13 @@
   "docs/guides/write-an-action.md": ["1-declare-the-action", "1-write-it", "2-prove-it", "2-prove-it-with-the-action-contract", "3-wire-it", "3-wire-it-and-grant-powers", "complete-result", "how-to-write-an-action", "what-it-assumes", "write-an-action"],
   "docs/guides/write-an-evaluator.md": ["1-declare-the-evaluator", "1-write-it", "2-prove-it", "2-prove-it-with-the-evaluator-contract", "3-wire-it", "3-wire-it-into-a-check-and-installation", "complete-result", "how-to-write-an-evaluator", "what-it-assumes", "write-an-evaluator"],
   "docs/guides/write-an-observer.md": ["1-read-stds-command-observer", "1-wire-stds-command-observer", "2-run-it", "2-write-a-custom-observer", "3-prove-it-and-test-it-in-a-scenario", "3-write-your-own", "4-prove-it", "complete-result", "how-to-write-an-observer", "what-it-assumes", "write-an-observer"],
-  "docs/how-to/declare-a-query.md": [],
-  "docs/how-to/give-a-seat-a-git-workspace.md": [],
-  "docs/how-to/write-a-runner.md": [],
-  "docs/how-to/write-a-source.md": [],
-  "docs/how-to/write-an-action.md": [],
-  "docs/how-to/write-an-evaluator.md": [],
-  "docs/how-to/write-an-observer.md": [],
+  "docs/how-to/declare-a-query.md": ["1-define-the-row-schema-and-sql", "2-register-the-query-and-prove-it-on-a-scenario-trail", "3-check-the-querys-contract-in-a-unit-test", "4-run-the-proof-and-query-a-live-trail", "how-to-declare-and-test-a-query"],
+  "docs/how-to/give-a-seat-a-git-workspace.md": ["1-prepare-the-workspace-on-wake", "2-let-a-busy-repo-wait", "3-grant-git", "4-remove-it-when-the-seat-is-done", "5-test-it", "how-to-give-a-seat-a-git-workspace"],
+  "docs/how-to/write-a-runner.md": ["0-use-claudecoderunner-from-telarstd", "1-define-a-custom-runner-following-claudecoderunner", "2-register-the-runner-capability-and-grant", "3-select-the-runner-and-prove-it-against-a-fake-binary", "4-verify-with-the-runner-contract-suite", "how-to-use-and-write-a-seat-runner"],
+  "docs/how-to/write-a-source.md": ["1-read-stds-schedule", "2-run-it", "3-write-your-own", "4-prove-it-with-the-source-contract", "how-to-write-a-source"],
+  "docs/how-to/write-an-action.md": ["1-write-it", "2-prove-it", "3-wire-it", "how-to-write-an-action"],
+  "docs/how-to/write-an-evaluator.md": ["1-write-it", "2-prove-it", "3-wire-it", "how-to-write-an-evaluator"],
+  "docs/how-to/write-an-observer.md": ["1-read-stds-command-observer", "2-run-it", "3-write-your-own", "4-prove-it", "how-to-write-an-observer"],
   "docs/learn/01-why-telar.md": ["01-why-telar", "case", "installation", "protocol", "step", "trail", "what-this-unlocks"],
   "docs/learn/02-protocols-and-needs.md": ["02-protocols-and-needs", "action", "answer", "authorization", "bound", "check", "class", "contract", "effect", "need", "ref", "role", "schema", "what-this-unlocks"],
   "docs/learn/03-roles-seats-and-views.md": ["03-roles-seats-and-views", "acknowledgment", "debt", "message", "seat", "send-hook", "view", "what-this-unlocks"],
@@ -45,5 +45,5 @@
   "docs/reference/std.md": ["accuracy-query", "acknowledgments-and-missed-ack", "brief_validator_id", "briefoption", "briefrecommendation", "briefs-text-and-typed-refs", "briefurgency", "choicekind", "compare_evaluator_id", "comparebool", "compareboolargs", "comparenumber", "comparenumberargs", "comparestring", "comparestringargs", "comparison-checks", "compilejudgmentfragment", "customkind", "defaultmisspolicy", "engineering_text_max", "engineeringtext", "hour_ms", "iso-utc-timestamps", "iso_utc_validator_id", "isoutctimestamp", "judgment-ladders", "judgmentaccuracy", "judgmentoverrideprotocol", "judgmentprotocol", "ladder", "ladder_evaluator_id", "missedackanswer", "missedackprotocol", "optionid", "persontext", "planprotocol", "plans-readings-and-verdicts", "prose_validator_id", "readingprotocol", "standard-library-values", "stdbrief", "stdcomparechecks", "typedref", "verdictcontract", "withrunglabels"],
   "docs/reference/trail.md": ["example", "fact-kinds", "facts", "rules_artifacts", "seat-labels-and-holder", "spec_artifacts", "storage-and-tables", "trail", "versioning", "work-and-its-cost", "world-evidence-and-readings"],
   "docs/structure.md": ["a1", "a2", "a3", "a4", "a5", "a6", "a7", "structure"],
-  "docs/what-you-can-build.md": []
+  "docs/what-you-can-build.md": ["alerts", "changing-a-running-installation", "judgment-a-closed-question-with-a-ladder-of-seats", "measures-queries-and-views", "other-kinds-of-answer", "programmable-approvals", "reactions-automations-that-route-events", "seen-in-production", "the-three-needs", "what-you-can-build-with-telar", "whole-installations"]
 }

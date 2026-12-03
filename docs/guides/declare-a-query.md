@@ -74,7 +74,7 @@ export function proveClosedOf(query: Query<{ readonly closed: number }, { readon
 <a id="2-register-the-query-and-prove-it-on-a-scenario-trail"></a>
 ## 3. Register the query and prove it on a scenario trail
 
-Register your queries alongside std's [`cases`](../reference/queries.md#cases) and [`caseStory`](../reference/queries.md#casestory) in `defineInstallation({ queries })`, and return a [`TrailProof`](../reference/spec-types.md#trailproof) from `test` to prove the SQL on a [scenario](../learn/05-versions-and-queries.md#scenario) trail. To prove a refusal bites, return a mutant `{ scenario, failsWith: "<text>" }` alongside it ([`telar explore`](../reference/cli.md#telar-explore) skips mutants).
+Register your queries alongside std's [`cases`](../reference/queries.md#cases) and [`caseStory`](../reference/queries.md#casestory) in [`defineInstallation({ queries })`](../reference/spec-core.md#defineinstallation), and return a [`TrailProof`](../reference/spec-types.md#trailproof) from `test` to prove the SQL on a [scenario](../learn/05-versions-and-queries.md#scenario) trail. To prove a refusal bites, return a mutant `{ scenario, failsWith: "<text>" }` alongside it ([`telar explore`](../reference/cli.md#telar-explore) skips mutants).
 
 ```ts
 // fold-start

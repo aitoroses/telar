@@ -144,15 +144,27 @@ describe("docs-check", () => {
 
       writeFiles(dir, {
         "docs/learn/concepts.md": "# Roles [`telar init`](../reference/cli.md#telar-init)\n",
+        "docs/guides/run.md":
+          'Call `role("worker")` and wrong [`role("a)b")`](../reference/types.md#role), plus [`telar-module`](../reference/cli.md#telar-module).\n',
         "docs/reference/types.md":
           "# Types\n\n### `Role`\n\nSee [Roles][r].\n\n[r]: ../learn/concepts.md#roles-telar-init\n",
       });
-      const xrOk = byCheck(dir, "cross-links");
+      const xrCalls = byCheck(dir, "cross-links");
+      expect(hasMsg(xrCalls, "unlinked `role`", 1)).toBe(true);
+      expect(hasMsg(xrCalls, "`role` links to ../reference/types.md#role", 1)).toBe(true);
       expect(
-        xrOk.some(
+        xrCalls.some(
           (f) => f.file === "docs/learn/concepts.md" || f.file === "docs/reference/types.md",
         ),
       ).toBe(false);
+
+      writeFiles(dir, {
+        "docs/guides/run.md":
+          'Call [`role("worker")`](../reference/spec.md#role) and [`telar-module`](../reference/cli.md#telar-module).\n',
+      });
+      expect(byCheck(dir, "cross-links").filter((f) => f.file === "docs/guides/run.md")).toEqual(
+        [],
+      );
     });
   });
 
