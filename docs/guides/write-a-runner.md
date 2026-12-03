@@ -45,7 +45,7 @@ telar check
 
 ## 2. Write a custom runner
 
-Pick a [`RunnerId`](../reference/runners.md#shape) (`<installation>/runner/<name>/<v>`), supply a synchronous `StandardSchema` v1 validator for `options`, and implement `wake`, `poll`, and an idempotent `end` with [`defineRunner`](../reference/runners.md#installation-runners-and-typing-chain) ([Shape](../reference/runners.md#shape), [When the host calls wake, poll, and end](../reference/runners.md#when-the-host-calls-wake-poll-and-end)).
+Pick a [`RunnerId`](../reference/runners.md#shape) (`<installation>/runner/<name>/<v>`), supply a synchronous [`StandardSchema`](../reference/spec-wire-types.md#standardschema) v1 validator for `options`, and implement `wake`, `poll`, and an idempotent `end` with [`defineRunner`](../reference/runners.md#installation-runners-and-typing-chain) ([Shape](../reference/runners.md#shape), [When the host calls wake, poll, and end](../reference/runners.md#when-the-host-calls-wake-poll-and-end)).
 
 ```ts
 import { defineRunner, RunnerError, type RunnerState, type RunnerWork, type StandardSchema } from "telar/spec";

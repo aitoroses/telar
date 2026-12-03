@@ -10,7 +10,7 @@ Declare a read-only [query](../learn/05-versions-and-queries.md#query) over the 
 
 ## 1. Define the row schema and SQL
 
-Declare each query with [`defineQuery`](../reference/queries.md#declaring-installation-queries), supplying synchronous `StandardSchema` v1 validators for `row` and any `args` bound in SQL as `:<name>` ([Declaring installation queries](../reference/queries.md#declaring-installation-queries), [The read model](../reference/queries.md#the-read-model), [Trail](../reference/trail.md)).
+Declare each query with [`defineQuery`](../reference/queries.md#declaring-installation-queries), supplying synchronous [`StandardSchema`](../reference/spec-wire-types.md#standardschema) v1 validators for `row` and any `args` bound in SQL as `:<name>` ([Declaring installation queries](../reference/queries.md#declaring-installation-queries), [The read model](../reference/queries.md#the-read-model), [Trail](../reference/trail.md)).
 
 ```ts
 import { defineQuery, type StandardSchema } from "telar/spec";
