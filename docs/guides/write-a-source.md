@@ -52,7 +52,7 @@ telar query cases
 
 ## 2. Write a custom source
 
-Declare Standard Schemas for `options` and each `event` field, and pass them to [`defineSource`](../reference/sources.md#shape). Return stable `key` values, ISO-UTC `at` timestamps no later than `now`, and decoded `data`, throwing [`SourceError`](../reference/sources.md#refusals) on unrecoverable failures. In QuickJS (which has no `Date`), use [`parseIsoUtc`](../reference/sources.md#time-helpers), [`formatIsoUtc`](../reference/sources.md#time-helpers), and [`zoneOffset`](../reference/sources.md#time-helpers).
+Declare Standard Schemas for `options` and each `event` field, and pass them to [`defineSource`](../reference/sources.md#shape). Return stable `key` values, ISO-UTC `at` timestamps no later than `now`, and decoded `data`, throwing [`SourceError`](../reference/sources.md#refusals) on unrecoverable failures. In QuickJS (which has no `Date`), use [`parseIsoUtc`](../reference/spec-core.md#parseisoutc), [`formatIsoUtc`](../reference/spec-core.md#formatisoutc), and [`zoneOffset`](../reference/spec-core.md#zoneoffset).
 
 ```ts
 import { defineSource, formatIsoUtc, parseIsoUtc, SourceError, type StandardSchema } from "telar/spec";

@@ -7,20 +7,49 @@ The `telar/spec` schema and value-ref surface declares [schemas](../learn/02-pro
 ### `t`
 
 ```ts
-import { t, type FieldSchemaMap, type OptionalType, type StructType, type TypeDef } from "telar/spec";
+import {
+  t,
+  type AnnotationsInput, type AnyStructType, type AnyTypeDef, type ArrayOpts,
+  type BooleanOpts, type Brand, type FieldSchemaMap, type FlattenedUnionType,
+  type Infer, type NonEmpty, type NumberOpts, type OptionalType, type StringOpts,
+  type StructGuideOpts, type StructType, type TaggedGuideOpts, type TaggedStructType,
+  type TypeDef, type UnionMemberInput, type UnionOpts, type UnionType,
+} from "telar/spec";
 
-const builders = [
-  t.string, t.number, t.int, t.boolean, t.literal, t.enum,
-  t.array, t.struct, t.tagged, t.union, t.unionOf, t.optional, t.ref,
-] as const;
-t.string satisfies (opts?: { readonly nonEmpty?: boolean; readonly maxLength?: number }) => TypeDef<string>;
-t.int satisfies (opts?: { readonly min?: number; readonly max?: number }) => TypeDef<number>;
-t.struct satisfies <F extends FieldSchemaMap>(fields: F) => StructType<F>;
-t.optional satisfies <S extends TypeDef>(schema: S) => OptionalType<S>;
-void builders;
+t satisfies {
+  readonly string: <const B extends string = never>(opts?: StringOpts<B>) => TypeDef<[B] extends [never] ? string : Brand<string, B>>;
+  readonly number: <const B extends string = never>(opts?: NumberOpts<B>) => TypeDef<[B] extends [never] ? number : Brand<number, B>>;
+  readonly int: <const B extends string = never>(opts?: Omit<NumberOpts<B>, "integer">) => TypeDef<[B] extends [never] ? number : Brand<number, B>>;
+  readonly boolean: <const B extends string = never>(opts?: BooleanOpts<B>) => TypeDef<[B] extends [never] ? boolean : Brand<boolean, B>>;
+  readonly literal: <const V extends string | number | boolean>(value: V, opts?: AnnotationsInput) => TypeDef<V>;
+  readonly enum: <const V extends string>(values: NonEmpty<V>, opts?: AnnotationsInput) => TypeDef<V>;
+  readonly array: <S extends AnyTypeDef, const NE extends boolean = false>(item: S, opts?: ArrayOpts<NE>) => TypeDef<NE extends true ? NonEmpty<Infer<S>> : readonly Infer<S>[]>;
+  readonly struct: <F extends FieldSchemaMap>(fields: F, opts?: StructGuideOpts<F>) => StructType<F>;
+  readonly tagged: <const Tag extends string, F extends FieldSchemaMap, const TagKey extends string = "_tag">(tagValue: Tag, fields: F, opts?: TaggedGuideOpts<F, TagKey>) => TaggedStructType<Tag, F, TagKey>;
+  readonly union: <V extends Readonly<Record<string, FieldSchemaMap | AnyStructType>>, const TagKey extends string = "_tag">(variants: V, opts?: UnionOpts & { readonly tag?: TagKey | undefined }) => UnionType<V, TagKey>;
+  readonly unionOf: (members: NonEmpty<UnionMemberInput>, opts?: UnionOpts) => FlattenedUnionType;
+  readonly optional: <S extends AnyTypeDef>(schema: S) => OptionalType<S>;
+  readonly ref: <T = unknown>(schema: string, opts?: AnnotationsInput) => TypeDef<T>;
+};
 ```
 
-Frozen namespace of schema builders (`string`, `number`, `int`, `boolean`, `literal`, `enum`, `array`, `struct`, `tagged`, `union`, `unionOf`, `optional`, `ref`). Each takes optional constraints and annotations (`description`, `examples`, `audience`, `guide`) and returns a frozen `TypeDef` (`OptionalType` for `t.optional`). `t.unionOf` throws `Error` on a tag-key mismatch or duplicate variant; invalid constraints fail in [`compile`](spec-core.md#compile) with [`SpecCompileError`](spec-core.md#speccompileerror). See [Schema](../learn/02-protocols-and-needs.md#schema).
+Frozen namespace of schema builders returning frozen `TypeDef` objects (`OptionalType` for `t.optional`). Every builder except `t.optional` accepts `AnnotationsInput` fields (`description`, `examples`, `audience`, `guide`) in `opts`:
+
+- `t.string(opts?)`: `StringOpts` (`brand`, `nonEmpty`, `maxLength`, `validator`, plus annotations).
+- `t.number(opts?)`: `NumberOpts` (`brand`, `integer`, `min`, `max`, `exclusiveMin`, `exclusiveMax`, plus annotations).
+- `t.int(opts?)`: `Omit<NumberOpts, "integer">`; sets `integer: true`.
+- `t.boolean(opts?)`: `BooleanOpts` (`brand`, plus annotations).
+- `t.literal(value, opts?)`: required primitive `value` (`string | number | boolean`) and optional `AnnotationsInput`.
+- `t.enum(values, opts?)`: required non-empty tuple `values` of allowed strings and optional `AnnotationsInput`.
+- `t.array(item, opts?)`: required element schema `item` (`AnyTypeDef`) and optional `ArrayOpts` (`nonEmpty`, plus annotations).
+- `t.struct(fields, opts?)`: required `fields` map (`FieldSchemaMap`, accepting `AnyTypeDef` or `t.optional(...)`) and optional `StructGuideOpts<F>` (`validator`, `guide` as a [`guide`](spec-core.md#guide) or `(fields) => Guide`, plus `description`, `examples`, `audience`).
+- `t.tagged(tagValue, fields, opts?)`: required discriminant string `tagValue`, required `fields` map, and optional `TaggedGuideOpts<F, TagKey>` (`tag` discriminant key defaulting to `"_tag"`, `validator`, `guide` as a [`guide`](spec-core.md#guide) or `(fields) => Guide`, plus `description`, `examples`, `audience`).
+- `t.union(variants, opts?)`: required `variants` record mapping variant names to `FieldSchemaMap` or `StructType` values, and optional `UnionOpts` (`tag` discriminant key defaulting to `"_tag"`, plus annotations).
+- `t.unionOf(members, opts?)`: required non-empty tuple `members` of tagged structs, unions, or contracts wrapping them (`UnionMemberInput`), and optional `UnionOpts` (`tag` defaulting to `"_tag"`, plus annotations). Throws `Error` on a tag-key mismatch or duplicate variant name.
+- `t.optional(schema)`: required `schema` (`AnyTypeDef`) with no options argument; marks a struct or protocol field optional and returns `OptionalType<S>`.
+- `t.ref(schema, opts?)`: required registered contract name `schema` (`string`) and optional `AnnotationsInput`.
+
+Invalid constraints or unknown `t.ref` targets fail in [`compile`](spec-core.md#compile) with [`SpecCompileError`](spec-core.md#speccompileerror). See [Schema](../learn/02-protocols-and-needs.md#schema).
 
 ### `contract`
 
@@ -83,12 +112,12 @@ engine satisfies {
 };
 ```
 
-Marks a [case](../learn/01-why-telar.md#case) field inside [`fields`](#fields) as engine-managed. [`compile`](spec-core.md#compile) always omits the field from the public `openData` schema so external callers cannot set it when opening a case, and records an `engineManagedFields` policy only when one is attached (when `opts` specifies `default` or `allowFromParentEffect`, or via `byField`, `fromPredecessor`, or `digestOf`; bare `engine(schema)` creates no policy). When a policy is present, a parent effect ([`openChild`](spec-core.md#openchild), [`openOnMiss`](spec-core.md#openonmiss)) may supply the field when opening a child only if `allowFromParentEffect: true` is set.
+Marks a [case](../learn/01-why-telar.md#case) field inside [`fields`](#fields) as engine-managed. [`compile`](spec-core.md#compile) always omits the field from the public `openData` schema so external callers cannot set it when opening a case. Omission from public `openData` by itself does not prohibit a parent effect ([`openChild`](spec-core.md#openchild), [`openOnMiss`](spec-core.md#openonmiss)) from supplying the field when opening a child case: child admission applies the parent-effect restriction only to fields that have an `engineManagedFields` policy, rejecting parent-supplied values unless `allowFromParentEffect: true` is set.
 
-- `engine(schema, opts?)` omits the field from `openData`; passing `opts` (`default` and/or `allowFromParentEffect`, defaulting `allowFromParentEffect` to `false`) attaches an `engineManagedFields` policy.
-- `engine.byField(schema, { field, values, default })` derives the initial value from another open-data field with a fallback `default` (`allowFromParentEffect: false`).
-- `engine.fromPredecessor(schema, sourceField)` copies the initial value from the predecessor case's `sourceField` (`allowFromParentEffect: false`).
-- `engine.digestOf(schema, sourceField, opts?)` computes a deterministic content digest of `sourceField`, with optional `allowFromParentEffect` (default `false`).
+- `engine(schema, opts?)` omits the field from public `openData`. It attaches an `engineManagedFields` policy only when `opts.default` or `opts.allowFromParentEffect` is defined (defaulting `allowFromParentEffect` to `false` when only `default` is given); calling `engine(schema)` or `engine(schema, {})` attaches no policy and therefore does not prohibit a parent from supplying the field.
+- `engine.byField(schema, { field, values, default })` attaches a policy deriving the initial value from another open-data field with a fallback `default` (`allowFromParentEffect: false`).
+- `engine.fromPredecessor(schema, sourceField)` attaches a policy copying the initial value from the predecessor case's `sourceField` (`allowFromParentEffect: false`).
+- `engine.digestOf(schema, sourceField, opts?)` attaches a policy computing a deterministic content digest of `sourceField`, with optional `allowFromParentEffect` (default `false`).
 
 Returns a frozen `EngineFieldDef<S>`; throws no errors directly. See [Schema](../learn/02-protocols-and-needs.md#schema).
 
