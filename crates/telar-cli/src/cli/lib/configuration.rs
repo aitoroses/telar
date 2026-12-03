@@ -1,7 +1,10 @@
 use super::config::parse_seating;
 use super::config_imports::{ImportRef, exports_declare, exports_value, parse_imports};
+use super::context::authorize_cross_instance;
 use super::draft::{OpenedTrail, TrailMode, close_plugins, open_trail_with};
-use super::home::{CliEnv, InstallationHome, files_for_dir, register_home};
+use super::home::{
+    CliEnv, InstallationHome, PauseState, RegisteredEntry, files_for_dir, register_home,
+};
 use super::host_runner::check_displaced_cleanup_routes;
 use super::installation::{
     CONFIG, LOCK, LoadedImport, candidate_lock, locked_hashes, plugin_factory,
@@ -21,6 +24,7 @@ use super::sdk::{
 };
 use super::seam_ids::{admit_installation_actions, admit_seam_ids};
 use super::sources::validate_sources_with_installation;
+use super::table::{OutputFormat, render_table, truncate_cell, wants_json};
 use super::typescript::{TS_CONFIG, TSRS_VERSION, check_types, strip_types};
 use super::{
     Streams, default_evaluators, default_validators, grant_for_path, normalize_lexical,
@@ -114,7 +118,9 @@ pub(super) fn cmd_check_config(
 ) -> io::Result<ExitCode> {
     match check_config(dir, cli_env, streams.err) {
         Ok(checked) => {
-            if let Err(error) = register_home(checked.name.as_str(), dir, cli_env) {
+            if cli_env.telar_seat.is_none()
+                && let Err(error) = register_home(checked.name.as_str(), dir, cli_env)
+            {
                 return refused(streams.err, &check_refusal(ConfigFailure::Failed(error)));
             }
             for line in checked.delta_lines {
@@ -131,6 +137,124 @@ pub(super) fn cmd_check_config(
         }
         Err(failure) => refused(streams.err, &check_refusal(failure)),
     }
+}
+
+enum InstanceCheckOutcome {
+    Ok,
+    Paused,
+    Error(String),
+}
+
+struct InstanceCheck {
+    instance: String,
+    outcome: InstanceCheckOutcome,
+}
+
+pub(super) fn cmd_check_all<O: Write, E: Write>(
+    format: OutputFormat,
+    cli_env: &CliEnv,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    if let Err(refusal) = authorize_cross_instance(cli_env) {
+        return refused(streams.err, &refusal);
+    }
+    let entries = match InstallationHome::list_registered(cli_env) {
+        Ok(entries) => entries,
+        Err(msg) => {
+            return refused(
+                streams.err,
+                &cli_refusal("HOME_ERROR", msg, "Check HOME and the XDG directories."),
+            );
+        }
+    };
+    let items: Vec<InstanceCheck> = entries
+        .iter()
+        .map(|entry| check_registered_entry(entry, cli_env))
+        .collect();
+    let any_failed = items
+        .iter()
+        .any(|item| matches!(item.outcome, InstanceCheckOutcome::Error(_)));
+    let rendered = if wants_json(format, cli_env.terminal) {
+        let rows: Vec<Value> = items.iter().map(instance_check_json).collect();
+        json!({ "instances": rows }).to_string()
+    } else {
+        render_check_all_table(&items)
+    };
+    writeln!(streams.out, "{rendered}")?;
+    Ok(if any_failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn check_registered_entry(entry: &RegisteredEntry, cli_env: &CliEnv) -> InstanceCheck {
+    match entry {
+        RegisteredEntry::Invalid { home, error } => InstanceCheck {
+            instance: home.name.clone(),
+            outcome: InstanceCheckOutcome::Error(format!("INVALID_REGISTRATION: {error}")),
+        },
+        RegisteredEntry::Valid(reg) if reg.paused == PauseState::Paused => InstanceCheck {
+            instance: reg.home.name.clone(),
+            outcome: InstanceCheckOutcome::Paused,
+        },
+        RegisteredEntry::Valid(reg) => {
+            let mut scratch_err = Vec::new();
+            let outcome = match check_config(&reg.config_dir, cli_env, &mut scratch_err) {
+                Ok(_) => InstanceCheckOutcome::Ok,
+                Err(failure) => {
+                    let refusal = check_refusal(failure);
+                    InstanceCheckOutcome::Error(format!(
+                        "{}: {}",
+                        refusal.code(),
+                        refusal.message()
+                    ))
+                }
+            };
+            InstanceCheck {
+                instance: reg.home.name.clone(),
+                outcome,
+            }
+        }
+    }
+}
+
+fn instance_check_json(item: &InstanceCheck) -> Value {
+    let mut map = Map::new();
+    map.insert(String::from("instance"), json!(item.instance));
+    match &item.outcome {
+        InstanceCheckOutcome::Ok => {
+            map.insert(String::from("ok"), json!(true));
+        }
+        InstanceCheckOutcome::Paused => {
+            map.insert(String::from("ok"), json!(true));
+            map.insert(String::from("paused"), json!(true));
+        }
+        InstanceCheckOutcome::Error(error) => {
+            map.insert(String::from("ok"), json!(false));
+            map.insert(String::from("error"), json!(error));
+        }
+    }
+    Value::Object(map)
+}
+
+fn render_check_all_table(items: &[InstanceCheck]) -> String {
+    if items.is_empty() {
+        return String::from("No registered instances.");
+    }
+    let headers = ["INSTANCE", "STATUS", "ERROR"];
+    let rows: Vec<Vec<String>> = items
+        .iter()
+        .map(|item| {
+            let (status, error) = match &item.outcome {
+                InstanceCheckOutcome::Ok => ("ok", String::from("-")),
+                InstanceCheckOutcome::Paused => ("paused", String::from("-")),
+                InstanceCheckOutcome::Error(e) => ("error", truncate_cell(e, 60)),
+            };
+            vec![item.instance.clone(), status.to_owned(), error]
+        })
+        .collect();
+    render_table(&headers, &rows)
 }
 
 fn check_refusal(failure: ConfigFailure) -> Refusal {

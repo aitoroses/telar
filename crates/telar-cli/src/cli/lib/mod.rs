@@ -38,7 +38,7 @@ mod table;
 mod typescript;
 
 use self::build::{BuildArgs, cmd_build, parse_build_args};
-use self::configuration::{cmd_check_config, cmd_init, cmd_update};
+use self::configuration::{cmd_check_all, cmd_check_config, cmd_init, cmd_update};
 use self::context::{
     Context, describe, pause_instance, resume_instance, seat_address, use_instance,
 };
@@ -52,6 +52,7 @@ use self::refusal::{cli_refusal, render_refusal};
 use self::replay::cmd_replay;
 use self::show::{ShowArgs, Verb, cmd_show, parse_show_args};
 use self::suite::cmd_test;
+use self::table::OutputFormat;
 use core::slice;
 use std::env;
 use std::io::{self, Write};
@@ -86,7 +87,7 @@ const HELP: &str = "usage: telar <verb>  (global: -i, --instance <instance>)
   pause [instance]           mark an instance paused so host --all skips it
   resume [instance]          clear paused on an instance so host --all runs it
   update                     pin the installation imports again in telar.lock and refresh their types
-  check                      check telar.config.ts against its installation and telar.lock
+  check [--all] [--json]     check telar.config.ts, or check all non-paused registered instances
   host [--all] [--once]      run one installation, or supervise all non-paused registered instances
   status [--all] [--json]    the host view: awaited checks, seats and unseated debts
   query [--all] <name> [args] run a query the installation declares (std ships cases, case-story <id>)
@@ -111,6 +112,7 @@ enum Command {
     Replay,
     Answer(SeatAnswerArgs),
     Show(ShowArgs),
+    CheckAll(OutputFormat),
     QueryAll(QueryArgs),
     HostAll(HostMode),
     InConfig(ConfigVerb),
@@ -185,6 +187,7 @@ fn dispatch<O: Write, E: Write>(
         Command::Context => print_line(describe(cli_env), streams),
         Command::Answer(answer_cmd) => cmd_answer(&answer_cmd, cli_env, streams),
         Command::Show(show_args) => cmd_show(&show_args, cli_env, streams),
+        Command::CheckAll(format) => cmd_check_all(format, cli_env, streams),
         Command::QueryAll(query_args) => cmd_query_all(&query_args, cli_env, streams),
         Command::HostAll(mode) => cmd_host_all(mode, cli_env, streams),
         Command::Replay => cmd_replay(cli_env, streams),
@@ -209,7 +212,7 @@ fn authorize_seat_command(command: &Command, cli_env: &CliEnv) -> Result<(), Ref
         Command::Help
             | Command::Version
             | Command::Show(ShowArgs::Status)
-            | Command::InConfig(ConfigVerb::Query(_))
+            | Command::InConfig(ConfigVerb::Query(_) | ConfigVerb::Check)
             | Command::Pause(_)
             | Command::Resume(_)
     );
@@ -229,7 +232,7 @@ fn foreign_verb_refusal(address: &SeatAddress, target: &str) -> Refusal {
             "seat {}/{} cannot run this verb on foreign instance {target}",
             address.installation, address.seat
         ),
-        "Under TELAR_SEAT, cross-instance access is limited to status, query, pause, and resume for view \"all\" seats. Run without TELAR_SEAT for other verbs.",
+        "Under TELAR_SEAT, cross-instance access is limited to status, check, query, pause, and resume for view \"all\" seats. Run without TELAR_SEAT for other verbs.",
     )
 }
 
@@ -318,9 +321,10 @@ fn strip_global_instance(args: &[String]) -> Result<StrippedInstance<'_>, String
 
 fn validate_instance_flag_target(command: &Command) -> Result<(), String> {
     match command {
-        Command::Show(ShowArgs::StatusAll(_)) | Command::QueryAll(_) | Command::HostAll(_) => {
-            Err(String::from("-i/--instance cannot be combined with --all"))
-        }
+        Command::Show(ShowArgs::StatusAll(_))
+        | Command::CheckAll(_)
+        | Command::QueryAll(_)
+        | Command::HostAll(_) => Err(String::from("-i/--instance cannot be combined with --all")),
         Command::Pause(Some(_)) | Command::Resume(Some(_)) => Err(String::from(
             "pass either -i <instance> or an instance argument, not both",
         )),
@@ -366,9 +370,27 @@ fn parse_pause_args(verb: &str, rest: &[String]) -> Result<Command, String> {
 fn bare_verb(verb: &str) -> Command {
     match verb {
         "update" => Command::InConfig(ConfigVerb::Update),
-        "check" => Command::InConfig(ConfigVerb::Check),
         "test" => Command::InConfig(ConfigVerb::Test),
         _ => Command::Replay,
+    }
+}
+
+fn parse_check_args(rest: &[String]) -> Result<Command, String> {
+    const USAGE: &str = "usage: telar check [--all] [--json]";
+    let (mut all, mut format) = (false, OutputFormat::Auto);
+    for arg in rest {
+        match arg.as_str() {
+            "--all" if !all => all = true,
+            "--json" if format == OutputFormat::Auto => format = OutputFormat::Json,
+            _ => return Err(USAGE.to_owned()),
+        }
+    }
+    if all {
+        Ok(Command::CheckAll(format))
+    } else if format == OutputFormat::Json {
+        Err(USAGE.to_owned())
+    } else {
+        Ok(Command::InConfig(ConfigVerb::Check))
     }
 }
 
@@ -404,10 +426,9 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         (Some("use" | "context"), _) => parse_context_args(args),
         (Some(verb @ ("pause" | "resume")), _) => parse_pause_args(verb, rest),
         (Some("build"), _) => parse_build_args(rest).map(Command::Build),
-        (Some(verb @ ("update" | "check" | "test" | "replay")), None) => Ok(bare_verb(verb)),
-        (Some(verb @ ("update" | "check" | "test" | "replay")), _) => {
-            Err(format!("usage: telar {verb}"))
-        }
+        (Some("check"), _) => parse_check_args(rest),
+        (Some(verb @ ("update" | "test" | "replay")), None) => Ok(bare_verb(verb)),
+        (Some(verb @ ("update" | "test" | "replay")), _) => Err(format!("usage: telar {verb}")),
         (Some("explore"), _) => {
             parse_explore_args(rest).map(|explore| Command::InConfig(ConfigVerb::Explore(explore)))
         }

@@ -21,12 +21,16 @@ struct InstanceStatus {
     last_pass_at: Option<i64>,
     last_error: Option<HostLastError>,
     waiting_debts: usize,
+    actionable_debts: usize,
+    standing_debts: usize,
     stuck_seats: Vec<Value>,
     seats: Vec<Value>,
 }
 
 struct TrailSummary {
     waiting_debts: usize,
+    actionable_debts: usize,
+    standing_debts: usize,
     stuck_seats: Vec<Value>,
     seats: Vec<Value>,
     error: Option<HostLastError>,
@@ -75,6 +79,8 @@ fn inspect_invalid(home: &InstallationHome, error: &str) -> InstanceStatus {
             message: error.to_owned(),
         }),
         waiting_debts: 0,
+        actionable_debts: 0,
+        standing_debts: 0,
         stuck_seats: Vec::new(),
         seats: Vec::new(),
     }
@@ -118,6 +124,8 @@ fn inspect_instance(reg: &RegisteredInstance) -> InstanceStatus {
         last_pass_at,
         last_error,
         waiting_debts: trail.waiting_debts,
+        actionable_debts: trail.actionable_debts,
+        standing_debts: trail.standing_debts,
         stuck_seats: trail.stuck_seats,
         seats: trail.seats,
     }
@@ -155,6 +163,8 @@ fn inspect_trail(home: &InstallationHome) -> TrailSummary {
         Ok(false) => {
             return TrailSummary {
                 waiting_debts: 0,
+                actionable_debts: 0,
+                standing_debts: 0,
                 stuck_seats: Vec::new(),
                 seats: Vec::new(),
                 error: None,
@@ -172,12 +182,8 @@ fn inspect_trail(home: &InstallationHome) -> TrailSummary {
             Ok(world) => world,
             Err(err) => return trail_error("REPLAY_ERROR", err.to_string()),
         };
-    let waiting_debts = world
-        .cases()
-        .keys()
-        .flat_map(|cid| world.debts(cid))
-        .filter(|debt| OpenDebt::is_waiting(debt))
-        .count();
+    let (actionable_debts, standing_debts) = count_waiting_debts(&world);
+    let waiting_debts = actionable_debts.saturating_add(standing_debts);
     let (active_ids, seats) = collect_active_seats(&world);
     let (stuck_seats, stuck_err) = match home.read_stuck_seats(&active_ids) {
         Ok(records) => (
@@ -191,10 +197,28 @@ fn inspect_trail(home: &InstallationHome) -> TrailSummary {
     };
     TrailSummary {
         waiting_debts,
+        actionable_debts,
+        standing_debts,
         stuck_seats,
         seats,
         error: stuck_err,
     }
+}
+
+fn count_waiting_debts(world: &ReplayedWorld) -> (usize, usize) {
+    let mut actionable = 0usize;
+    let mut standing = 0usize;
+    for debt in world.cases().keys().flat_map(|cid| world.debts(cid)) {
+        if !OpenDebt::is_waiting(debt) {
+            continue;
+        }
+        if debt.is_standing() {
+            standing = standing.saturating_add(1);
+        } else {
+            actionable = actionable.saturating_add(1);
+        }
+    }
+    (actionable, standing)
 }
 
 fn collect_active_seats(world: &ReplayedWorld) -> (BTreeSet<String>, Vec<Value>) {
@@ -217,6 +241,8 @@ fn collect_active_seats(world: &ReplayedWorld) -> (BTreeSet<String>, Vec<Value>)
 fn trail_error(code: &str, message: String) -> TrailSummary {
     TrailSummary {
         waiting_debts: 0,
+        actionable_debts: 0,
+        standing_debts: 0,
         stuck_seats: Vec::new(),
         seats: Vec::new(),
         error: Some(probe_error(code, message)),
@@ -241,6 +267,11 @@ fn instance_status_json(item: &InstanceStatus) -> Value {
         map.insert(String::from("lastError"), json!(err));
     }
     map.insert(String::from("waitingDebts"), json!(item.waiting_debts));
+    map.insert(
+        String::from("actionableDebts"),
+        json!(item.actionable_debts),
+    );
+    map.insert(String::from("standingDebts"), json!(item.standing_debts));
     map.insert(
         String::from("stuckSeats"),
         Value::Array(item.stuck_seats.clone()),
@@ -278,7 +309,7 @@ fn status_table_row(item: &InstanceStatus, now_ms: i64) -> Vec<String> {
         item.instance.clone(),
         item.host_status.to_owned(),
         last_pass,
-        item.waiting_debts.to_string(),
+        item.actionable_debts.to_string(),
         seats,
         error,
     ]
@@ -342,6 +373,48 @@ mod tests {
         let raw_json = cmd_status_all(OutputFormat::Json, &env).unwrap();
         let parsed: Value = serde_json::from_str(&raw_json).unwrap();
         assert_eq!(parsed["instances"][0]["hostStatus"], "error");
+        assert_eq!(parsed["instances"][0]["actionableDebts"], 0);
+        assert_eq!(parsed["instances"][0]["standingDebts"], 0);
+        assert_eq!(parsed["instances"][0]["waitingDebts"], 0);
         assert_eq!(parsed["instances"][1]["hostStatus"], "paused");
+    }
+
+    #[test]
+    fn status_all_table_renders_actionable_debts_not_standing_debts() {
+        let calm = super::InstanceStatus {
+            instance: String::from("calm"),
+            config_dir: None,
+            host_status: "running",
+            last_pass_at: None,
+            last_error: None,
+            waiting_debts: 3,
+            actionable_debts: 0,
+            standing_debts: 3,
+            stuck_seats: Vec::new(),
+            seats: Vec::new(),
+        };
+        let busy = super::InstanceStatus {
+            instance: String::from("busy"),
+            config_dir: None,
+            host_status: "running",
+            last_pass_at: None,
+            last_error: None,
+            waiting_debts: 4,
+            actionable_debts: 1,
+            standing_debts: 3,
+            stuck_seats: Vec::new(),
+            seats: Vec::new(),
+        };
+        let table = super::render_status_all_table(&[calm, busy], 0);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 3, "{table}");
+        assert!(
+            lines[1].starts_with("calm") && lines[1].contains("running  -          0"),
+            "{table}"
+        );
+        assert!(
+            lines[2].starts_with("busy") && lines[2].contains("running  -          1"),
+            "{table}"
+        );
     }
 }

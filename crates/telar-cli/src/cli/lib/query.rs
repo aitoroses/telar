@@ -4,7 +4,7 @@ use super::context::{Context, authorize_cross_instance};
 use super::home::{
     CliEnv, InstallationHome, RegisteredEntry, RegisteredInstance, TRAIL_FILE, files_for_dir,
 };
-use super::installation::verified_installation_in;
+use super::installation::{CONFIG, verified_installation_in};
 use super::js_transport::JsTransport;
 use super::read_model::{Now, select_with_read_model};
 use super::refusal::{cli_refusal, render_refusal};
@@ -141,26 +141,46 @@ fn run_query_all(query: &QueryArgs, cli_env: &CliEnv) -> Result<String, Refusal>
     }
 }
 
+fn probe_query_inputs(reg: &RegisteredInstance) -> Option<Value> {
+    match reg.home.probe_trail() {
+        Ok(false) => return Some(json!({ "instance": reg.home.name, "reason": "NO_TRAIL" })),
+        Err(msg) => {
+            return Some(json!({
+                "instance": reg.home.name,
+                "reason": "TRAIL_ERROR",
+                "message": msg,
+            }));
+        }
+        Ok(true) => {}
+    }
+    match files_for_dir(&reg.config_dir).and_then(|files| {
+        files
+            .probe_exists(CONFIG)
+            .map_err(|e| format!("{CONFIG}: {e}"))
+    }) {
+        Ok(false) => Some(json!({
+            "instance": reg.home.name,
+            "reason": "CONFIG_NOT_FOUND",
+            "message": format!("{} has no {CONFIG}", reg.config_dir.display()),
+        })),
+        Err(msg) => Some(json!({
+            "instance": reg.home.name,
+            "reason": "CONFIG_ERROR",
+            "message": msg,
+        })),
+        Ok(true) => None,
+    }
+}
+
 fn query_registered_instance(
     query: &QueryArgs,
     reg: &RegisteredInstance,
     rows: &mut Vec<Value>,
     skipped: &mut Vec<Value>,
 ) -> Result<(), Refusal> {
-    match reg.home.probe_trail() {
-        Ok(false) => {
-            skipped.push(json!({ "instance": reg.home.name, "reason": "NO_TRAIL" }));
-            return Ok(());
-        }
-        Err(msg) => {
-            skipped.push(json!({
-                "instance": reg.home.name,
-                "reason": "TRAIL_ERROR",
-                "message": msg,
-            }));
-            return Ok(());
-        }
-        Ok(true) => {}
+    if let Some(skip) = probe_query_inputs(reg) {
+        skipped.push(skip);
+        return Ok(());
     }
     let ctx = QueryContext {
         home: reg.home.clone(),
@@ -171,14 +191,14 @@ fn query_registered_instance(
         Err(refusal) if matches!(refusal.code(), "UNKNOWN_QUERY" | "NO_TRAIL") => {
             skipped.push(json!({ "instance": reg.home.name, "reason": refusal.code() }));
         }
-        Err(refusal) if refusal.code() == "TRAIL_ERROR" => {
+        Err(refusal) if refusal.code() == "INVALID_QUERY_ARGS" => return Err(refusal),
+        Err(refusal) => {
             skipped.push(json!({
                 "instance": reg.home.name,
-                "reason": "TRAIL_ERROR",
+                "reason": refusal.code(),
                 "message": refusal.message(),
             }));
         }
-        Err(refusal) => return Err(refusal),
     }
     Ok(())
 }

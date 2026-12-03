@@ -20,9 +20,9 @@ Every verb finds the trail from its context, replays it, does one thing and exit
 
 ## Host verbs
 
-Run these with no `TELAR_SEAT` (or from an active `view: "all"` seat for cross-instance `status`, `query`, `pause`, and `resume`), from under the directory of `telar.config.ts`, with `-i <installation>`, or after `telar use <installation>`.
+Run these with no `TELAR_SEAT` (or from an active `view: "all"` seat for cross-instance `status`, `check`, `query`, `pause`, and `resume`), from under the directory of `telar.config.ts`, with `-i <installation>`, or after `telar use <installation>`.
 
-`telar host [--all] [--once]` runs one installation, or with `--all` supervises every non-paused registered installation in one loop (see [docs/reference/host.md](https://github.com/aitoroses/telar/blob/main/docs/reference/host.md)). `telar pause [instance]` and `telar resume [instance]` toggle paused state in `host.json`. `--once` runs one pass and prints nothing. Each instance holds its own `host.lock`, so a second single-instance host is refused with `HOST_RUNNING`.
+`telar host [--all] [--once]` runs one installation, or with `--all` supervises every non-paused registered installation in one loop (see [docs/reference/host.md](https://github.com/aitoroses/telar/blob/main/docs/reference/host.md)). `telar pause [instance]` and `telar resume [instance]` toggle paused state in `host.json`. `telar check [--all] [--json]` validates one installation's `telar.config.ts` and lock, or with `--all` checks every non-paused registered instance in one shot. `--once` runs one pass and prints nothing. Each instance holds its own `host.lock`, so a second single-instance host is refused with `HOST_RUNNING`.
 
 1. Show the host view, a `telar.show/1` JSON document ([schema](https://github.com/aitoroses/telar/blob/main/docs/design/telar.show.v1.schema.json)). Pass `--all` for all registered instances (TTY table or piped/`--json` `{ "instances": [...] }` including each active seat's `holder`), or `telar query --all <name> [args]` to run a declared query across all registered instances.
 
@@ -113,7 +113,7 @@ A refusal exits 1 and prints `<CODE>: <detail>` on stderr. Field problems are th
 | `NO_TRAIL` | The installation has no trail on this machine yet. | Run `telar host` first. |
 | `NO_SEAT` | `show` or `read` ran with no seat. | Set the `TELAR_SEAT` the host gave you. For the host view, run `telar status`. |
 | `STATUS_NEEDS_HOST` | A seat asked for the host view, which reads every case. | Use `telar show` for your own view. |
-| `SEAT_VIEW_REFUSED` | A seat asked for cross-instance access outside its view, a disallowed foreign-instance verb, or `telar host` supervision. | Run `telar host` or foreign-instance mutating verbs without `TELAR_SEAT`; cross-instance `status`, `query`, `pause`, and `resume` require an active `view: "all"` seat or no `TELAR_SEAT`. |
+| `SEAT_VIEW_REFUSED` | A seat asked for cross-instance access outside its view, a disallowed foreign-instance verb, or `telar host` supervision. | Run `telar host` or foreign-instance mutating verbs without `TELAR_SEAT`; cross-instance `status`, `check`, `query`, `pause`, and `resume` require an active `view: "all"` seat or no `TELAR_SEAT`. |
 | `HOST_RUNNING` | Another `telar host` holds this installation's `host.lock`. | Read it with `telar status`. Stop that host before starting another. |
 | `NO_INSTANCE`, `NO_CONFIG`, `UNKNOWN_INSTANCE`, `INVALID_CONTEXT` | No instance, or no configuration directory, resolves from here, or `telar use` names an instance with no home on this machine. | Set `TELAR_SEAT`, run from under `telar.config.ts`, or run `telar use <installation>`. |
 | `READ_ERROR`, `TRAIL_ERROR`, `REPLAY_ERROR`, `REPLAY_FAILED`, `INTERNAL` | A file or the trail cannot be read or written. | Stop and report the full line. |

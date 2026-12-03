@@ -175,6 +175,10 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../packages/telar/src/std/observe-http-status.ts"),
     ),
     (
+        "std/observe-instance-case.ts",
+        include_str!("../../../../../packages/telar/src/std/observe-instance-case.ts"),
+    ),
+    (
         "std/plan.ts",
         include_str!("../../../../../packages/telar/src/std/plan.ts"),
     ),

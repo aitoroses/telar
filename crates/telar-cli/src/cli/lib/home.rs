@@ -185,6 +185,28 @@ impl InstallationHome {
         })
     }
 
+    pub(super) fn sibling(&self, name: &str) -> Result<Self, String> {
+        validate_installation_name(name)?;
+        let config_root = self
+            .config_dir
+            .parent()
+            .ok_or_else(|| String::from("HOME_ERROR: missing config root"))?;
+        let share_root = self
+            .share_dir
+            .parent()
+            .ok_or_else(|| String::from("HOME_ERROR: missing share root"))?;
+        let state_root = self
+            .state_dir
+            .parent()
+            .ok_or_else(|| String::from("HOME_ERROR: missing state root"))?;
+        Ok(Self {
+            name: name.to_owned(),
+            config_dir: config_root.join(name),
+            share_dir: share_root.join(name),
+            state_dir: state_root.join(name),
+        })
+    }
+
     pub(super) fn trail_path(&self) -> PathBuf {
         self.share_dir.join(TRAIL_FILE)
     }

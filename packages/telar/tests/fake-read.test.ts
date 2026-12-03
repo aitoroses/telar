@@ -38,4 +38,30 @@ describe("fakeRead", () => {
     const rules = { projects: { demo: { repos: [{ id: "app", defaultBranch: "main" }] } } };
     expect(fakeRead({ rules }).rules()).toEqual(rules);
   });
+
+  it("answers read.instanceCase with configured metadata and defaults to exists: false", () => {
+    expect(fakeRead().instanceCase("alpha", "c-000001")).toEqual({ exists: false });
+    const read = fakeRead({
+      instanceCases: {
+        alpha: {
+          "c-000001": { exists: true, phase: "open", state: "working", waitingOn: ["lead"] },
+          "c-000002": { exists: true, phase: "closed", state: "done", waitingOn: [] },
+        },
+      },
+    });
+    expect(read.instanceCase("alpha", "c-000001")).toEqual({
+      exists: true,
+      phase: "open",
+      state: "working",
+      waitingOn: ["lead"],
+    });
+    expect(read.instanceCase("alpha", "c-000002")).toEqual({
+      exists: true,
+      phase: "closed",
+      state: "done",
+      waitingOn: [],
+    });
+    expect(read.instanceCase("alpha", "c-999999")).toEqual({ exists: false });
+    expect(read.instanceCase("beta", "c-000001")).toEqual({ exists: false });
+  });
 });

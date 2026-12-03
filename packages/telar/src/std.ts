@@ -94,6 +94,12 @@ export {
   type HttpStatusEntry,
   type HttpStatusParams,
 } from "./std/observe-http-status.js";
+export {
+  INSTANCE_CASE_OBSERVER_ID,
+  instanceCaseObserver,
+  type InstanceCaseDonePhase,
+  type InstanceCaseParams,
+} from "./std/observe-instance-case.js";
 export { planProtocol } from "./std/plan.js";
 export { CaseStoryRow, CasesRow, caseStory, cases } from "./std/queries.js";
 export { readingProtocol, verdictContract, type BlindReaderSpec } from "./std/reading.js";

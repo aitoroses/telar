@@ -1130,6 +1130,7 @@
         "network": { "type": "array", "items": { "$ref": "#/$defs/networkGrantDecl" } },
         "clock": { "type": "boolean" },
         "read": { "type": "boolean" },
+        "instances": { "type": "array", "items": { "type": "string", "minLength": 1 } },
         "git": { "$ref": "#/$defs/gitGrantDecl" }
       }
     },

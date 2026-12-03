@@ -375,6 +375,7 @@ export interface GranteeGrantsDecl {
   readonly network?: readonly NetworkGrantDecl[] | undefined;
   readonly clock?: boolean | undefined;
   readonly read?: boolean | undefined;
+  readonly instances?: readonly string[] | undefined;
   readonly git?: GitGrantDecl | undefined;
 }
 

@@ -3,11 +3,15 @@ use super::query::open_readonly_store;
 use super::read_model::{Now, Viewed, select_in_view};
 use super::refusal::cli_refusal;
 use super::show::{case_doc_value, seat_doc_value};
+use super::{default_evaluators, default_validators};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 use std::sync::Mutex;
-use telar_core::case::{Refusal, SeatDoc, SeatFilter};
-use telar_core::protocol::{CaseId, RoleName, RosterSpec, data_map_to_value};
+use telar_core::case::{CasePhase, OpenDebt, Refusal, SeatDoc, SeatFilter, replay_from_store_with};
+use telar_core::protocol::{
+    CaseId, RoleName, RosterSpec, data_map_to_value, is_valid_instance_name,
+};
 use telar_core::seat::Principal;
 use telar_core::trail::{Fact, TrailStore};
 use telar_js::JsReadBridge;
@@ -36,6 +40,11 @@ enum ReadRequest {
         params: Map<String, Value>,
     },
     Rules,
+    #[serde(rename_all = "camelCase")]
+    InstanceCase {
+        instance: String,
+        case_id: String,
+    },
 }
 
 pub(super) struct View {
@@ -117,17 +126,24 @@ impl GrantedReadBridge {
         f(view)
     }
 
-    fn granted(&self) -> Result<(), String> {
-        let Some(grantee) = self.grantee.lock().ok().and_then(|g| g.clone()) else {
-            return Err(self.record(cli_refusal(
-                "GRANT_REFUSED",
-                "a read outside a runner, source or observer call is not granted",
-                "Call powers.read only from a piece's operation.",
-            )));
-        };
+    fn require_grantee(&self) -> Result<String, String> {
+        self.grantee
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| {
+                self.record(cli_refusal(
+                    "GRANT_REFUSED",
+                    "a read outside a runner, source or observer call is not granted",
+                    "Call powers.read only from a piece's operation.",
+                ))
+            })
+    }
+
+    fn check_read_grant(&self, grantee: &str) -> Result<(), String> {
         if self
             .roster
-            .grants_for(&grantee)
+            .grants_for(grantee)
             .is_some_and(|g| g.read.is_some())
         {
             return Ok(());
@@ -139,6 +155,28 @@ impl GrantedReadBridge {
         )))
     }
 
+    fn check_instance_grant(&self, grantee: &str, instance: &str) -> Result<(), String> {
+        if !is_valid_instance_name(instance) {
+            return Err(self.record(cli_refusal(
+                "INVALID_INSTANCE",
+                format!("invalid instance name {instance:?}"),
+                "Pass a registered instance name without path separators, '..' segments, or control characters.",
+            )));
+        }
+        if self
+            .roster
+            .grants_for(grantee)
+            .is_some_and(|g| g.allows_instance(instance))
+        {
+            return Ok(());
+        }
+        Err(self.record(cli_refusal(
+            "GRANT_REFUSED",
+            format!("grantee {grantee:?} is not granted read access to instance {instance:?}"),
+            format!("Add \"*\" or {instance:?} to roster.grants[{grantee:?}].instances."),
+        )))
+    }
+
     fn record(&self, refusal: Refusal) -> String {
         let reply = refusal_reply(refusal.code(), refusal.message());
         if let Ok(mut guard) = self.last_refusal.lock() {
@@ -146,18 +184,8 @@ impl GrantedReadBridge {
         }
         reply
     }
-}
-
-impl JsReadBridge for GrantedReadBridge {
-    fn read(&self, request_json: &str) -> String {
-        if let Err(reply) = self.granted() {
-            return reply;
-        }
-        let req = match serde_json::from_str::<ReadRequest>(request_json) {
-            Ok(r) => r,
-            Err(e) => return refusal_reply("READ_ERROR", &format!("invalid read request: {e}")),
-        };
-        let result = match req {
+    fn dispatch_local_read(&self, req: ReadRequest) -> Result<Value, (&'static str, String)> {
+        match req {
             ReadRequest::Rules => self.answer_rules(),
             ReadRequest::Case { id } => self.with_view(|view| {
                 let scope = view.viewed.snapshot.scope();
@@ -183,12 +211,86 @@ impl JsReadBridge for GrantedReadBridge {
             ReadRequest::Query { sql, params } => {
                 self.with_view(|view| query_rows(&self.home, view, &sql, &params))
             }
+            ReadRequest::InstanceCase { .. } => Ok(json!({ "exists": false })),
+        }
+    }
+}
+
+impl JsReadBridge for GrantedReadBridge {
+    fn read(&self, request_json: &str) -> String {
+        let grantee = match self.require_grantee() {
+            Ok(grantee) => grantee,
+            Err(reply) => return reply,
         };
-        match result {
+        let req = match serde_json::from_str::<ReadRequest>(request_json) {
+            Ok(r) => r,
+            Err(e) => return refusal_reply("READ_ERROR", &format!("invalid read request: {e}")),
+        };
+        if let ReadRequest::InstanceCase { instance, case_id } = req {
+            if let Err(reply) = self.check_instance_grant(&grantee, &instance) {
+                return reply;
+            }
+            return match lookup_instance_case(&self.home, &instance, &case_id) {
+                Ok(value) => json!({ "ok": true, "value": value }).to_string(),
+                Err((code, message)) => refusal_reply(code, &message),
+            };
+        }
+        if let Err(reply) = self.check_read_grant(&grantee) {
+            return reply;
+        }
+        match self.dispatch_local_read(req) {
             Ok(value) => json!({ "ok": true, "value": value }).to_string(),
             Err((code, message)) => refusal_reply(code, &message),
         }
     }
+}
+
+fn lookup_instance_case(
+    home: &InstallationHome,
+    instance: &str,
+    raw_case_id: &str,
+) -> Result<Value, (&'static str, String)> {
+    let Ok(sibling) = home.sibling(instance) else {
+        return Ok(json!({ "exists": false }));
+    };
+    if !matches!(sibling.read_host_meta(), Ok(Some(_))) {
+        return Ok(json!({ "exists": false }));
+    }
+    if !matches!(sibling.probe_trail(), Ok(true)) {
+        return Ok(json!({ "exists": false }));
+    }
+    let Some(cid) = case_id(raw_case_id) else {
+        return Ok(json!({ "exists": false }));
+    };
+    let store = match open_readonly_store(&sibling) {
+        Ok(store) => store,
+        Err(("NO_TRAIL", _)) => return Ok(json!({ "exists": false })),
+        Err(err) => return Err(err),
+    };
+    let world = replay_from_store_with(&store, &default_validators(), &mut default_evaluators())
+        .map_err(|err| ("REPLAY_ERROR", err.to_string()))?;
+    let Some(snapshot) = world.cases().get(&cid) else {
+        return Ok(json!({ "exists": false }));
+    };
+    let phase = match snapshot.phase() {
+        CasePhase::Open | CasePhase::FinalPendingEffects => "open",
+        CasePhase::Closed => "closed",
+        CasePhase::Cancelled => "cancelled",
+    };
+    let waiting_on: Vec<String> = world
+        .debts(&cid)
+        .iter()
+        .filter(|debt| OpenDebt::is_waiting(debt))
+        .map(|debt| debt.role().as_str().to_owned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    Ok(json!({
+        "exists": true,
+        "phase": phase,
+        "state": snapshot.state().as_str(),
+        "waitingOn": waiting_on,
+    }))
 }
 
 fn rules_from_store(home: &InstallationHome) -> Result<Value, (&'static str, String)> {
