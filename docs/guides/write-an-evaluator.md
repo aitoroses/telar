@@ -1,0 +1,104 @@
+# Write an evaluator
+
+Write a pure installation evaluator for a computed [check](../learn/02-protocols-and-needs.md#check), prove it with [`checkEvaluator`](../reference/evaluators.md#the-contract), and wire it into an [installation](../learn/01-why-telar.md#installation).
+
+## What it assumes
+
+- [01. Why telar](../learn/01-why-telar.md) — installations, trails, protocols, and steps.
+- [02. Protocols and needs](../learn/02-protocols-and-needs.md) — contracts, needs, and checks.
+
+## 1. Declare the evaluator
+
+Declare the evaluator with [`defineEvaluator`](../reference/evaluators.md#declare-an-installation-evaluator). Throw [`EvaluatorError`](../reference/evaluators.md#declare-an-installation-evaluator) for arguments it cannot judge. See [Evaluators](../reference/evaluators.md#declare-an-installation-evaluator) for purity, replay trust, return shape, and why std's [`ladder`](../reference/evaluators.md#two-kinds) and `compare` stay in Rust ([Two kinds](../reference/evaluators.md#two-kinds)).
+
+```ts
+import { defineEvaluator } from "telar/spec";
+
+export const majority = defineEvaluator({
+  id: "acme/evaluator/majority/1",
+  evaluate: ({ votes }) => {
+    const list = Array.isArray(votes) ? votes : [];
+    const yes = list.filter((v) => v === true).length;
+    return yes * 2 > list.length ? { holds: true, evidence: `${String(yes)} of ${String(list.length)}` } : { holds: false };
+  },
+});
+```
+
+## 2. Prove it with the evaluator contract
+
+Run [`checkEvaluator`](../reference/evaluators.md#the-contract) with cases reaching both `holds: true` and `holds: false` ([The contract](../reference/evaluators.md#the-contract)).
+
+```ts
+import assert from "node:assert/strict";
+import { checkEvaluator } from "telar/contract";
+import type { AnyEvaluator } from "telar/spec";
+
+export function proveMajority(evaluator: AnyEvaluator): void {
+  assert.deepEqual(checkEvaluator(evaluator, { cases: [
+    { args: { votes: [true, true, false] }, holds: true },
+    { args: { votes: [true, false] }, holds: false },
+  ] }), []);
+}
+```
+
+## 3. Wire it into a check and installation
+
+Name the evaluator's id in a computed [check](../learn/02-protocols-and-needs.md#check) whose input [contract](../learn/02-protocols-and-needs.md#contract) types the arguments, then list the evaluator in the [installation](../learn/01-why-telar.md#installation).
+
+```ts
+// fold-start
+import { check, contract, defineClass, defineInstallation, fields, installation, protocol, role, step, t, type AnyEvaluator } from "telar/spec";
+const lead = role("lead", { view: "all" });
+const ops = defineClass("ops", { authorized: [lead] });
+// fold-end
+const votesInput = contract("votes", { votes: t.array(t.boolean(), { nonEmpty: true }) });
+export function wireAcme(evaluator: AnyEvaluator) {
+  const decided = check("acme.majority", { input: votesInput, evaluator: evaluator.id });
+  const voteData = fields({ votes: t.array(t.boolean(), { nonEmpty: true }) });
+  const vote = protocol("vote", {
+    data: voteData, states: ["open", "passed"], start: "open", final: ["passed"],
+    steps: [step("pass", { from: "open", to: "passed", needs: [decided({ votes: voteData.votes })] })],
+  });
+  return defineInstallation({
+    name: "acme", evaluators: [evaluator],
+    spec: ({ name }) => installation({ name, roles: [lead], classes: [ops], root: vote, protocols: [vote], roster: { seating: {}, caps: {}, grants: {} } }),
+  });
+}
+```
+
+`telar check` runs scenarios through the evaluator and refuses a retired `ns.name` id with `EVALUATOR_ID_RENAMED` ([Refusals](../reference/evaluators.md#refusals)).
+
+## Complete result
+
+```ts
+// fold-start
+import assert from "node:assert/strict";
+import { checkEvaluator } from "telar/contract";
+import { check, contract, defineClass, defineEvaluator, defineInstallation, fields, installation, protocol, role, step, t } from "telar/spec";
+const lead = role("lead", { view: "all" });
+const ops = defineClass("ops", { authorized: [lead] });
+const votesInput = contract("votes", { votes: t.array(t.boolean(), { nonEmpty: true }) });
+const voteData = fields({ votes: t.array(t.boolean(), { nonEmpty: true }) });
+// fold-end
+export const majority = defineEvaluator({
+  id: "acme/evaluator/majority/1",
+  evaluate: ({ votes }) => {
+    const list = Array.isArray(votes) ? votes : [];
+    const yes = list.filter((v) => v === true).length;
+    return yes * 2 > list.length ? { holds: true, evidence: `${String(yes)} of ${String(list.length)}` } : { holds: false };
+  },
+});
+const decided = check("acme.majority", { input: votesInput, evaluator: majority.id });
+const vote = protocol("vote", {
+  data: voteData, states: ["open", "passed"], start: "open", final: ["passed"],
+  steps: [step("pass", { from: "open", to: "passed", needs: [decided({ votes: voteData.votes })] })],
+});
+export const acme = defineInstallation({
+  name: "acme", evaluators: [majority],
+  spec: ({ name }) => installation({ name, roles: [lead], classes: [ops], root: vote, protocols: [vote], roster: { seating: {}, caps: {}, grants: {} } }),
+});
+assert.deepEqual(checkEvaluator(majority, { cases: [
+  { args: { votes: [true, true, false] }, holds: true },
+  { args: { votes: [true, false] }, holds: false },
+] }), []);
+```

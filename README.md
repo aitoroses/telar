@@ -210,9 +210,9 @@ Every verb runs from any directory. It finds its instance from `-i`/`--instance`
 - [docs/reference/runners.md](docs/reference/runners.md) describes the runner shape, `telar.std/runner/claude-code/1`, typing chain, and refusals.
 - [docs/reference/observers.md](docs/reference/observers.md) describes standard observers, evidence shape, and readings vocabulary.
 - [docs/reference/actions.md](docs/reference/actions.md) describes `defineAction`, admission, grants, and the std actions.
-- [docs/how-to/write-an-action.md](docs/how-to/write-an-action.md) walks through writing, proving and wiring an installation action.
+- [docs/guides/write-an-action.md](docs/guides/write-an-action.md) walks through writing, proving and wiring an installation action.
 - [docs/reference/evaluators.md](docs/reference/evaluators.md) describes installation evaluators, the evaluator contract, and why std evaluators and validators are core vocabulary.
-- [docs/how-to/write-an-evaluator.md](docs/how-to/write-an-evaluator.md) walks through writing, proving and wiring an installation evaluator.
+- [docs/guides/write-an-evaluator.md](docs/guides/write-an-evaluator.md) walks through writing, proving and wiring an installation evaluator.
 - [docs/reference/queries.md](docs/reference/queries.md) describes declared queries and the std queries an installation can list.
 - [docs/how-to/declare-a-query.md](docs/how-to/declare-a-query.md) walks through declaring and testing a query on a scenario trail.
 - [docs/reference/trail.md](docs/reference/trail.md) describes `telar.trail/1` tables and fact kinds.

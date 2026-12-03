@@ -1,0 +1,144 @@
+# Write a source
+
+Wire std's [`schedule`](../reference/sources.md#std-source-telarstdsourceschedule1) source, write a custom source with [`defineSource`](../reference/sources.md#shape), and prove it with [`checkSource`](../reference/sources.md#the-contract).
+
+## What it assumes
+
+- [01. Why telar](../learn/01-why-telar.md) — installations, trails, cases, and protocols.
+- [02. Protocols and needs](../learn/02-protocols-and-needs.md) — schemas and contracts.
+
+## 1. Wire std's schedule source
+
+List [`schedule`](../reference/sources.md#std-source-telarstdsourceschedule1) in the [installation](../learn/01-why-telar.md#installation), then configure an instance in `telar.config.ts`. The configuration's `sources` map is typed by [`SourcesFor`](../reference/sources.md#team-config) so invalid options or clashing `opens.data` keys fail typechecking ([Team config](../reference/sources.md#team-config)).
+
+```ts
+// fold-start
+import { defineClass, defineInstallation, installation, protocol, role, step, t } from "telar/spec";
+import { cases, schedule } from "telar/std";
+const lead = role("lead", { view: "all" });
+const ops = defineClass("ops", { authorized: [lead] });
+const healthRound = protocol("health-round", { data: { slot: t.string({ nonEmpty: true }), area: t.string({ nonEmpty: true }) }, states: ["open", "done"], start: "open", final: ["done"], steps: [step("close", { from: "open", to: "done" })] });
+// fold-end
+export const acme = defineInstallation({
+  name: "acme", sources: [schedule], queries: [cases],
+  spec: ({ name }) => installation({ name, roles: [lead], classes: [ops], root: healthRound, protocols: [healthRound], roster: { seating: {}, caps: {}, grants: {} } }),
+});
+export const instanceConfig = acme.config({
+  name: "acme",
+  sources: {
+    "weekly-health": { source: "telar.std/source/schedule/1", options: { at: "09:00", tz: "Europe/Madrid", on: ["mon"] }, opens: { protocol: "health-round", data: { area: "telar" } } },
+  },
+});
+```
+
+Check the configuration, poll once, and inspect opened [cases](../learn/01-why-telar.md#case):
+
+```sh
+telar check
+telar host --once
+telar query cases
+```
+
+## 2. Write a custom source
+
+Declare Standard Schemas for `options` and each `event` field, and pass them to [`defineSource`](../reference/sources.md#shape). Return stable `key` values, ISO-UTC `at` timestamps no later than `now`, and decoded `data`, throwing [`SourceError`](../reference/sources.md#refusals) on unrecoverable failures. In QuickJS (which has no `Date`), use [`parseIsoUtc`](../reference/sources.md#time-helpers), [`formatIsoUtc`](../reference/sources.md#time-helpers), and [`zoneOffset`](../reference/sources.md#time-helpers).
+
+```ts
+import { defineSource, SourceError, type StandardSchema } from "telar/spec";
+
+const schema = <T>(validate: StandardSchema<T>["~standard"]["validate"]): StandardSchema<T> => ({
+  "~standard": { version: 1, vendor: "acme", validate },
+});
+const feedOptions = schema<{ readonly url: string }>((raw) => {
+  const url: unknown = typeof raw === "object" && raw !== null ? Reflect.get(raw, "url") : undefined;
+  return typeof url === "string" && url.length > 0 ? { value: { url } } : { issues: [{ path: ["url"], message: "url required" }] };
+});
+const titleSchema = schema<string>((raw) => (typeof raw === "string" && raw.length > 0 ? { value: raw } : { issues: [{ message: "title required" }] }));
+
+export const feed = defineSource({
+  id: "acme/source/feed/1", options: feedOptions, event: { title: titleSchema },
+  poll: ({ now, last, options }, powers) => {
+    const out = powers.process({ executable: "acme-feed", args: [options.url] });
+    if (out.exitCode !== 0) throw new SourceError("FEED_UNREADABLE", out.stderr.trim());
+    const parsed: unknown = JSON.parse(out.stdout);
+    return (Array.isArray(parsed) ? parsed : []).flatMap((entry: unknown) => {
+      if (typeof entry !== "object" || entry === null) return [];
+      const [id, at, title] = [Reflect.get(entry, "id"), Reflect.get(entry, "at"), Reflect.get(entry, "title")];
+      return typeof id === "string" && typeof at === "string" && typeof title === "string" && at <= now && (last === undefined || at > last.at) ? [{ key: id, at, data: { title } }] : [];
+    });
+  },
+});
+```
+
+Declare `capabilities: ["process"]` on the installation and grant `acme-feed` under `roster.grants.acme.process`.
+
+## 3. Prove it with the source contract
+
+Run [`checkSource`](../reference/sources.md#the-contract) across a clock sequence with `invalidOptions` and fake powers ([The contract](../reference/sources.md#the-contract)). To verify case opening and cursor deduplication in a scenario, see [In a scenario](../reference/sources.md#in-a-scenario).
+
+```ts
+// fold-start
+import assert from "node:assert/strict";
+import { checkSource } from "telar/contract";
+import { fakeFiles, fakeRead, type AnySource, type WorldPowers } from "telar/spec";
+const feedJson = JSON.stringify([{ id: "a", at: "2026-12-01T09:00:00.000Z", title: "first" }, { id: "b", at: "2026-12-02T09:00:00.000Z", title: "second" }]);
+const fakePowers: WorldPowers = {
+  roots: {}, files: fakeFiles(), read: fakeRead(), network: () => { throw new Error("unused"); },
+  process: () => ({ exitCode: 0, stdout: feedJson, stderr: "", startedAt: "2026-12-01T00:00:00Z", endedAt: "2026-12-01T00:00:01Z" }),
+};
+// fold-end
+export function proveFeed(source: AnySource): void {
+  assert.deepEqual(checkSource(source, {
+    options: { url: "https://example.test/feed" }, invalidOptions: [{ options: { url: 3 }, path: ["url"] }],
+    clock: ["2026-12-01T10:00:00Z", "2026-12-03T00:00:00Z"], events: 2, powers: fakePowers,
+  }), []);
+}
+```
+
+## Complete result
+
+```ts
+// fold-start
+import assert from "node:assert/strict";
+import { checkSource } from "telar/contract";
+import { defineClass, defineInstallation, defineSource, fakeFiles, fakeRead, installation, protocol, role, SourceError, step, t, type StandardSchema, type WorldPowers } from "telar/spec";
+const schema = <T>(validate: StandardSchema<T>["~standard"]["validate"]): StandardSchema<T> => ({ "~standard": { version: 1, vendor: "acme", validate } });
+const feedOptions = schema<{ readonly url: string }>((raw) => {
+  const url: unknown = typeof raw === "object" && raw !== null ? Reflect.get(raw, "url") : undefined;
+  return typeof url === "string" && url.length > 0 ? { value: { url } } : { issues: [{ path: ["url"], message: "url required" }] };
+});
+const titleSchema = schema<string>((raw) => (typeof raw === "string" && raw.length > 0 ? { value: raw } : { issues: [{ message: "title required" }] }));
+const lead = role("lead", { view: "all" });
+const ops = defineClass("ops", { authorized: [lead] });
+const item = protocol("item", { data: { title: t.string({ nonEmpty: true }) }, states: ["open", "done"], start: "open", final: ["done"], steps: [step("close", { from: "open", to: "done" })] });
+const feedJson = JSON.stringify([{ id: "a", at: "2026-12-01T09:00:00.000Z", title: "first" }, { id: "b", at: "2026-12-02T09:00:00.000Z", title: "second" }]);
+const fakePowers: WorldPowers = {
+  roots: {}, files: fakeFiles(), read: fakeRead(), network: () => { throw new Error("unused"); },
+  process: () => ({ exitCode: 0, stdout: feedJson, stderr: "", startedAt: "2026-12-01T00:00:00Z", endedAt: "2026-12-01T00:00:01Z" }),
+};
+// fold-end
+export const feed = defineSource({
+  id: "acme/source/feed/1", options: feedOptions, event: { title: titleSchema },
+  poll: ({ now, last, options }, powers) => {
+    const out = powers.process({ executable: "acme-feed", args: [options.url] });
+    if (out.exitCode !== 0) throw new SourceError("FEED_UNREADABLE", out.stderr.trim());
+    const parsed: unknown = JSON.parse(out.stdout);
+    return (Array.isArray(parsed) ? parsed : []).flatMap((entry: unknown) => {
+      if (typeof entry !== "object" || entry === null) return [];
+      const [id, at, title] = [Reflect.get(entry, "id"), Reflect.get(entry, "at"), Reflect.get(entry, "title")];
+      return typeof id === "string" && typeof at === "string" && typeof title === "string" && at <= now && (last === undefined || at > last.at) ? [{ key: id, at, data: { title } }] : [];
+    });
+  },
+});
+export const acme = defineInstallation({
+  name: "acme", sources: [feed], capabilities: ["process"],
+  spec: ({ name }) => installation({
+    name, roles: [lead], classes: [ops], root: item, protocols: [item],
+    roster: { seating: {}, caps: {}, grants: { acme: { process: [{ executable: "acme-feed", argsPrefix: ["https://"] }] } } },
+  }),
+});
+assert.deepEqual(checkSource(feed, {
+  options: { url: "https://example.test/feed" }, invalidOptions: [{ options: { url: 3 }, path: ["url"] }],
+  clock: ["2026-12-01T10:00:00Z", "2026-12-03T00:00:00Z"], events: 2, powers: fakePowers,
+}), []);
+```

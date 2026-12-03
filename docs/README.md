@@ -20,10 +20,10 @@ Read in order. Each page introduces concepts using only concepts from earlier pa
 
 Step-by-step guides for extending an installation.
 
-- [Write an action](how-to/write-an-action.md)
-- [Write an evaluator](how-to/write-an-evaluator.md)
-- [Write an observer](how-to/write-an-observer.md)
-- [Write a source](how-to/write-a-source.md)
+- [Write an action](guides/write-an-action.md)
+- [Write an evaluator](guides/write-an-evaluator.md)
+- [Write an observer](guides/write-an-observer.md)
+- [Write a source](guides/write-a-source.md)
 - [Write a seat runner](how-to/write-a-runner.md)
 - [Declare and test a query](how-to/declare-a-query.md)
 - [Give a seat a Git workspace](how-to/give-a-seat-a-git-workspace.md)
