@@ -16,7 +16,8 @@ const CROSSLINK_PREFIXES = ["docs/quickstart/", "docs/learn/", "docs/guides/"] a
 const LINK_SCAN = ["docs", "README.md", "packages/telar/README.md"] as const;
 const TS_LANGS = new Set(["ts", "typescript"]);
 const NON_CODE_LANGS = new Set("sh text json jsonc sql toml yaml mermaid pseudo".split(" "));
-const ANCHOR_HTML_RE = /<a\b[^>]*\b(?:id|name)=["']([^"']+)["'][^>]*>/gi;
+const HTML_TOKEN_RE = /<!--(?:>|->|[\s\S]*?(?:-->|$))|<[a-zA-Z](?:"[^"]*"|'[^']*'|[^'">])*>/g;
+const HTML_ATTR_RE = /([a-zA-Z_:][\w:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`/]+)))?/g;
 const UNRESOLVED_REF_RE = /\[([^[\]]+)\]\[([^[\]]*)\]/g;
 const LINE_ANCHOR_RE = /^L\d+(?:-L\d+)?$/;
 
@@ -177,9 +178,15 @@ function phrasingText(nodes: readonly PhrasingContent[]): string {
 function collectHtmlAnchors(nodes: readonly Nodes[], anchors: Set<string>): void {
   for (const n of nodes) {
     if (n.type === "html") {
-      for (const m of n.value.matchAll(ANCHOR_HTML_RE)) {
-        const id = m[1]?.trim();
-        if (id !== undefined && id.length > 0) anchors.add(id);
+      for (const tok of n.value.matchAll(HTML_TOKEN_RE)) {
+        const tag = tok[0];
+        if (!/^<a[\s>]/i.test(tag)) continue;
+        for (const m of tag.slice(2, -1).matchAll(HTML_ATTR_RE)) {
+          const attr = m[1]?.toLowerCase();
+          if (attr !== "id" && attr !== "name") continue;
+          const id = (m[2] ?? m[3] ?? m[4])?.trim();
+          if (id !== undefined && id.length > 0) anchors.add(id);
+        }
       }
     } else if ("children" in n) collectHtmlAnchors(n.children, anchors);
   }
@@ -674,6 +681,7 @@ function mergeUrlBaseline(
   redirects: Readonly<Record<string, string>>,
 ): Record<string, readonly string[]> {
   const byPage = new Map<string, Set<string>>();
+  const fragmentKeys = new Set<string>();
   const ensure = (page: string): Set<string> => {
     let set = byPage.get(page);
     if (set === undefined) {
@@ -682,22 +690,28 @@ function mergeUrlBaseline(
     }
     return set;
   };
-  for (const [page, anchors] of [...Object.entries(committed), ...Object.entries(currentUrls)]) {
-    const set = ensure(page);
-    for (const a of anchors) set.add(a);
+  for (const [key, anchors] of [...Object.entries(committed), ...Object.entries(currentUrls)]) {
+    const [page, anchor] = splitHash(key);
+    if (anchor !== undefined && anchor.length > 0) fragmentKeys.add(key);
+    else {
+      const set = ensure(page);
+      for (const a of anchors) set.add(a);
+    }
   }
   for (const from of Object.keys(redirects)) {
     const [fromPage, fromAnchor] = splitHash(from);
     if (fromAnchor === undefined) ensure(fromPage);
+    else if (fromAnchor.length > 0) fragmentKeys.add(from);
   }
-  for (const from of Object.keys(redirects)) {
-    const [fromPage, fromAnchor] = splitHash(from);
-    if (fromAnchor !== undefined && fromAnchor.length > 0 && byPage.has(fromPage))
-      byPage.get(fromPage)?.add(fromAnchor);
+  const standalone: string[] = [];
+  for (const key of fragmentKeys) {
+    const [page, anchor] = splitHash(key);
+    if (anchor !== undefined && byPage.has(page)) byPage.get(page)?.add(anchor);
+    else standalone.push(key);
   }
   const merged: Record<string, readonly string[]> = {};
-  for (const page of [...byPage.keys()].toSorted(cmp))
-    merged[page] = [...(byPage.get(page) ?? [])].toSorted(cmp);
+  for (const key of [...byPage.keys(), ...standalone].toSorted(cmp))
+    merged[key] = [...(byPage.get(key) ?? [])].toSorted(cmp);
   return merged;
 }
 
@@ -725,7 +739,8 @@ function checkRedirects(
     const [fromPage, fromAnchor] = splitHash(from);
     const [toPage, toAnchor] = splitHash(to);
     const toAnchors = currentUrls[toPage];
-    if (from === to) add(RF, 1, `redirect "${from}" points to itself`);
+    if (fromPage.length === 0 || fromAnchor === "") add(RF, 1, `invalid redirect source "${from}"`);
+    else if (from === to) add(RF, 1, `redirect "${from}" points to itself`);
     else if (toAnchors === undefined)
       add(RF, 1, `dangling redirect "${from}" -> "${to}" (missing page)`);
     else if (toAnchor !== undefined && (toAnchor.length === 0 || !toAnchors.includes(toAnchor)))
@@ -764,22 +779,25 @@ function checkRedirects(
             if (!prev.includes(a)) add(UF, 1, `unrecorded anchor "${page}#${a}"`);
       }
     }
-    for (const [page, prevAnchors] of Object.entries(committed)) {
+    for (const [key, prevAnchors] of Object.entries(committed)) {
+      const [page, keyAnchor] = splitHash(key);
       const curr = currentUrls[page];
+      const anchors = keyAnchor !== undefined && keyAnchor.length > 0 ? [keyAnchor] : prevAnchors;
       if (curr === undefined) {
         const pageTo = redirects[page];
-        if (pageTo === undefined) add(RF, 1, `retired page "${page}" lacks redirect`);
+        if (keyAnchor === undefined && pageTo === undefined)
+          add(RF, 1, `retired page "${page}" lacks redirect`);
         const [toPage, toAnchor] =
           pageTo !== undefined ? splitHash(pageTo) : [undefined, undefined];
         const toAnchors = toPage !== undefined ? currentUrls[toPage] : undefined;
-        for (const a of prevAnchors) {
+        for (const a of anchors) {
           const ok =
             redirects[`${page}#${a}`] !== undefined ||
             (toAnchors?.includes(a) === true && (toAnchor === undefined || toAnchor === a));
           if (!ok) add(RF, 1, `retired anchor "${page}#${a}" lacks redirect or target anchor`);
         }
       } else
-        for (const a of prevAnchors)
+        for (const a of anchors)
           if (!curr.includes(a) && !reportedSurviving.has(`${page}#${a}`))
             add(
               RF,

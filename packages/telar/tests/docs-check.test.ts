@@ -287,6 +287,8 @@ describe("docs-check", () => {
         "docs/how-to/old.md": [],
       });
 
+      const missingAlias =
+        'retired anchor "docs/guides/run.md#run-setup" on surviving page lacks rendered <a id="run-setup"> alias';
       writeFiles(dir, {
         "docs/guides/run.md": "# Run Now\n",
         "docs/redirects.json":
@@ -294,22 +296,39 @@ describe("docs-check", () => {
       });
       const noAlias = runDocsCheck({ repoRoot: dir, writeUrls: true });
       expect(noAlias.ok).toBe(false);
-      expect(
-        hasMsg(
-          noAlias.findings,
-          'retired anchor "docs/guides/run.md#run-setup" on surviving page lacks rendered <a id="run-setup"> alias',
-        ),
-      ).toBe(true);
+      expect(hasMsg(noAlias.findings, missingAlias)).toBe(true);
 
       writeFiles(dir, {
-        "docs/guides/run.md": '# Run Now\n\n<a id="run-setup"></a>\n',
+        "docs/guides/run.md":
+          '# Run Now\n\n<!-- <a id="run-setup"></a> -->\n<div><!-- <a id="hidden"></a> --><a id="live"></a></div>\n\nSee [old](#run-setup), [hidden](#hidden), and [live](#live).\n',
         "docs/redirects.json": '{"docs/how-to/old.md":"docs/guides/run.md"}',
+      });
+      const commented = runDocsCheck({ repoRoot: dir, writeUrls: true });
+      expect(commented.ok).toBe(false);
+      expect(hasMsg(commented.findings, 'broken anchor "#run-setup"', 6)).toBe(true);
+      expect(hasMsg(commented.findings, 'broken anchor "#hidden"', 6)).toBe(true);
+      expect(hasMsg(commented.findings, 'broken anchor "#live"')).toBe(false);
+      expect(hasMsg(commented.findings, missingAlias)).toBe(true);
+
+      const withFrag =
+        '{"docs/how-to/old.md":"docs/guides/run.md","docs/gone.md#legacy":"docs/README.md#overview"}';
+      writeFiles(dir, {
+        "docs/guides/run.md": '# Run Now\n\n<a id="run-setup"></a>\n\nSee [old](#run-setup).\n',
+        "docs/redirects.json": withFrag,
       });
       expect(runDocsCheck({ repoRoot: dir, writeUrls: true }).ok).toBe(true);
       expect(runDocsCheck({ repoRoot: dir }).findings).toEqual([]);
-      expect(JSON.parse(readFileSync(redirFile, "utf8"))).toEqual({
-        "docs/how-to/old.md": "docs/guides/run.md",
+      expect(JSON.parse(readFileSync(urlsFile, "utf8"))).toMatchObject({
+        "docs/gone.md#legacy": [],
       });
+      expect(JSON.parse(readFileSync(redirFile, "utf8"))).toEqual(JSON.parse(withFrag));
+
+      writeFiles(dir, { "docs/redirects.json": '{"docs/how-to/old.md":"docs/guides/run.md"}' });
+      const droppedFrag = runDocsCheck({ repoRoot: dir, writeUrls: true });
+      expect(droppedFrag.ok).toBe(false);
+      expect(
+        hasMsg(droppedFrag.findings, 'retired anchor "docs/gone.md#legacy" lacks redirect'),
+      ).toBe(true);
 
       writeFiles(dir, { "docs/redirects.json": "{}" });
       const dropped = runDocsCheck({ repoRoot: dir, writeUrls: true });
