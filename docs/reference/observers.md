@@ -199,187 +199,187 @@ Exported as `instanceCaseObserver` (`INSTANCE_CASE_OBSERVER_ID`) from `telar/std
 
 ### `ObserverError`
 ```ts
-import { ObserverError } from "telar/spec"; ObserverError satisfies new (code: string, message: string) => Error & { readonly name: string; readonly code: string };
+import { ObserverError } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: [Eq<ConstructorParameters<typeof ObserverError>, [code: string, message: string]>, Eq<Flat<ObserverError>, Flat<Omit<Error, "name"> & { readonly name: string; readonly code: string }>>] = [true, true];
 ```
 Typed refusal (`name: "ObserverError"`) thrown by an observer or [`defineObserver`](#defineobserver) with `code` and `message`. See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `defineObserver`
 ```ts
-import { defineObserver, type DefineObserverInput, type Observer, type ObserverId } from "telar/spec"; defineObserver satisfies <const Id extends ObserverId, Params>(input: DefineObserverInput<Id, Params>) => Observer<Id, Params>;
+import { defineObserver, type DefineObserverInput, type Observer, type ObserverId } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof defineObserver, <const Id extends ObserverId, Params>(input: DefineObserverInput<Id, Params>) => Observer<Id, Params>> = true;
 ```
 Declares a frozen [`Observer`](#observer) validating `params` synchronously; throws [`ObserverError`](#observererror) (`INVALID_OBSERVER`, `INVALID_INPUT`, or `INVALID_OBSERVER_PARAMS`). See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `isValidObserverId`
 ```ts
-import { isValidObserverId } from "telar/spec"; isValidObserverId satisfies (id: string) => boolean;
+import { isValidObserverId } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof isValidObserverId, (id: string) => boolean> = true;
 ```
 Returns `true` when `id` matches `<namespace>/observe/<name>/<v>` (lowercase alphanumeric/hyphens, dotted namespace, positive integer version). See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `evidenceProblems`
 ```ts
-import { evidenceProblems } from "telar/spec"; evidenceProblems satisfies (raw: unknown) => string[];
+import { evidenceProblems } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof evidenceProblems, (raw: unknown) => string[]> = true;
 ```
 Validates a raw [`Evidence`](#evidence) payload (keys, canonical UTC `at`, `refs`, HTTP `status`, `durationMs`, finite `readings`) and returns problem descriptions (`[]` when valid). See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `workEvidenceProblems`
 ```ts
-import { workEvidenceProblems } from "telar/spec"; workEvidenceProblems satisfies (raw: unknown) => string[];
+import { workEvidenceProblems } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof workEvidenceProblems, (raw: unknown) => string[]> = true;
 ```
 Validates a raw [`WorkEvidence`](#workevidence) payload, additionally refusing `at` and `durationMs` because work records carry `startedAt`/`endedAt`. See [Runner](../learn/04-world-and-powers.md#runner).
 
 ### `AnyObserver`
 ```ts
-import type { AnyObserver, Observed, ObserverId, RunnerOptionValidation, WorldPowers } from "telar/spec"; export const asAnyObserver = (o: AnyObserver): { readonly id: ObserverId; readonly admitParams: (raw: unknown) => RunnerOptionValidation<unknown>; readonly dispatch: (args: unknown, powers: WorldPowers) => Observed } => o;
+import type { AnyObserver, Observed, ObserverId, RunnerOptionValidation, WorldPowers } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AnyObserver, { readonly id: ObserverId; readonly admitParams: (raw: unknown) => RunnerOptionValidation<unknown>; readonly dispatch: (args: unknown, powers: WorldPowers) => Observed }> = true;
 ```
 Type-erased observer contract interface accepted by `defineInstallation({ observers })` and `checkObserver`. See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `DefineObserverInput`
 ```ts
-import type { DefineObserverInput, Observed, ObserveInput, ObserverId, StandardSchema, WorldPowers } from "telar/spec"; export const asObsInput = <Id extends ObserverId, Params>(i: DefineObserverInput<Id, Params>): { readonly id: Id; readonly params: StandardSchema<Params>; readonly observe: (input: ObserveInput<Params>, powers: WorldPowers) => Observed } => i;
+import type { DefineObserverInput, Observed, ObserveInput, StandardSchema, WorldPowers } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<DefineObserverInput<"acme/observe/o/1", string>, { readonly id: "acme/observe/o/1"; readonly params: StandardSchema<string>; readonly observe: (input: ObserveInput<string>, powers: WorldPowers) => Observed }> = true;
 ```
 Declaration input passed to [`defineObserver`](#defineobserver), pairing `id`, `params` schema, and `observe`. See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `ObserveInput`
 ```ts
-import type { ObserveInput } from "telar/spec"; export const asObserveIn = <Params>(i: ObserveInput<Params>): { readonly check: string; readonly args: Readonly<Record<string, unknown>>; readonly params: Params } => i;
+import type { ObserveInput } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ObserveInput<string>, { readonly check: string; readonly args: Readonly<Record<string, unknown>>; readonly params: string }> = true;
 ```
 Argument object passed to `Observer.observe` with the check id, resolved check `args`, and decoded `params`. See [Observer](../learn/04-world-and-powers.md#observer) and [Check](../learn/02-protocols-and-needs.md#check).
 
 ### `Observed`
 ```ts
-import type { Evidence, Observed } from "telar/spec"; export const asObserved = (o: Observed): { readonly ok: boolean | null; readonly evidence?: Evidence } => o;
+import type { Evidence, Observed } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<Observed, { readonly ok: boolean | null; readonly evidence?: Evidence }> = true;
 ```
 Observation verdict returned by an observer: `ok: true | false` with optional [`Evidence`](#evidence), or `ok: null` for "not yet". See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `Observer`
 ```ts
-import type { AnyObserver, DefineObserverInput, Observer, ObserverId, StandardSchema } from "telar/spec"; export const asObserver = <Id extends ObserverId, Params>(o: Observer<Id, Params>): AnyObserver & { readonly id: Id; readonly params: StandardSchema<Params>; readonly observe: DefineObserverInput<Id, Params>["observe"] } => o;
+import type { AnyObserver, DefineObserverInput, Observer, StandardSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: Eq<Flat<Observer<"acme/observe/o/1", string>>, Flat<Omit<AnyObserver, "id"> & { readonly id: "acme/observe/o/1"; readonly params: StandardSchema<string>; readonly observe: DefineObserverInput<"acme/observe/o/1", string>["observe"] }>> = true;
 ```
 Typed observer object returned by [`defineObserver`](#defineobserver), preserving `id`, `params`, and `observe` alongside [`AnyObserver`](#anyobserver). See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `ObserverId`
 ```ts
-import type { ObserverId } from "telar/spec"; export const asObserverId = (id: ObserverId): `${string}/observe/${string}/${number}` => id;
+import type { ObserverId } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ObserverId, `${string}/observe/${string}/${number}`> = true;
 ```
 Template literal string type `<namespace>/observe/<name>/<v>` identifying a declared observer. See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `Evidence`
 ```ts
-import type { Evidence, EvidenceRef, Readings } from "telar/spec"; export const asEvidence = (e: Evidence): { readonly at?: string | undefined; readonly refs?: readonly EvidenceRef[] | undefined; readonly status?: number | undefined; readonly durationMs?: number | undefined; readonly readings?: Readings | undefined } => e;
+import type { Evidence, EvidenceRef, Readings } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<Evidence, { readonly at?: string | undefined; readonly refs?: readonly EvidenceRef[] | undefined; readonly status?: number | undefined; readonly durationMs?: number | undefined; readonly readings?: Readings | undefined }> = true;
 ```
 Structured observation evidence recorded on `check-observed` (`at`, `refs`, `status`, `durationMs`, `readings`). See [Observer](../learn/04-world-and-powers.md#observer) and [Trail](../learn/01-why-telar.md#trail).
 
 ### `EvidenceRef`
 ```ts
-import type { EvidenceRef } from "telar/spec"; export const asEvidenceRef = (r: EvidenceRef): { readonly kind: string; readonly id?: string | undefined; readonly url?: string | undefined } => r;
+import type { EvidenceRef } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<EvidenceRef, { readonly kind: string; readonly id?: string | undefined; readonly url?: string | undefined }> = true;
 ```
 External reference backing an observation (`kind`, optional `id` and `url`, such as a check run or pull request). See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `Readings`
 ```ts
-import type { Readings } from "telar/spec"; export const asReadings = (r: Readings): { readonly "tokens.input"?: number | undefined; readonly "tokens.output"?: number | undefined; readonly "tokens.cacheRead"?: number | undefined; readonly "tokens.cacheWrite"?: number | undefined; readonly usd?: number | undefined; readonly [key: string]: number | undefined } => r;
+import type { Readings } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<Readings, { readonly "tokens.input"?: number | undefined; readonly "tokens.output"?: number | undefined; readonly "tokens.cacheRead"?: number | undefined; readonly "tokens.cacheWrite"?: number | undefined; readonly usd?: number | undefined; readonly [key: string]: number | undefined }> = true;
 ```
 Open map of finite numeric measure readings (`tokens.*`, `usd`, and custom installation measures). See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `WorkEvidence`
 ```ts
-import type { Evidence, WorkEvidence } from "telar/spec"; export const asWorkEvidence = (w: WorkEvidence): Omit<Evidence, "at" | "durationMs"> => w;
+import type { Evidence, WorkEvidence } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<WorkEvidence, Omit<Evidence, "at" | "durationMs">> = true;
 ```
 Subset of [`Evidence`](#evidence) attached to runner work records, omitting `at` and `durationMs`. See [Runner](../learn/04-world-and-powers.md#runner).
 
 ### `COMMAND_OBSERVER_ID`
 ```ts
-import { COMMAND_OBSERVER_ID } from "telar/std"; COMMAND_OBSERVER_ID satisfies "telar.std/observe/command/1";
+import { COMMAND_OBSERVER_ID } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof COMMAND_OBSERVER_ID, "telar.std/observe/command/1"> = true;
 ```
 Constant observer identifier `"telar.std/observe/command/1"` for [`commandObserver`](#commandobserver). See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `commandObserver`
 ```ts
-import { commandObserver, type COMMAND_OBSERVER_ID, type CommandParams } from "telar/std"; import type { Observer } from "telar/spec"; commandObserver satisfies Observer<typeof COMMAND_OBSERVER_ID, CommandParams>;
+import { commandObserver, type COMMAND_OBSERVER_ID, type CommandParams } from "telar/std"; import type { Observer } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof commandObserver, Observer<typeof COMMAND_OBSERVER_ID, CommandParams>> = true;
 ```
 Standard command observer running a granted executable with `{ check, args, roots }` on stdin and parsing `{ ok, evidence? }` from stdout. See [Observer](../learn/04-world-and-powers.md#observer) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
 
 ### `CommandEntry`
 ```ts
-import type { CommandEntry } from "telar/std"; export const asCmdEntry = (e: CommandEntry): { readonly executable: string; readonly args?: readonly string[]; readonly cwd?: string } => e;
+import type { CommandEntry } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<CommandEntry, { readonly executable: string; readonly args?: readonly string[]; readonly cwd?: string }> = true;
 ```
 Direct command specification (`executable`, optional `args` and `cwd`) for [`commandObserver`](#commandobserver). See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `CommandParams`
 ```ts
-import type { CommandEntry, CommandParams } from "telar/std"; export const asCmdParams = (p: CommandParams): CommandEntry | { readonly byRepo: Readonly<Record<string, CommandEntry>>; readonly repo?: string; readonly cwd?: string } | { readonly byProject: Readonly<Record<string, CommandEntry>>; readonly project?: string; readonly cwd?: string } => p;
+import type { CommandEntry, CommandParams } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<CommandParams, CommandEntry | { readonly byRepo: Readonly<Record<string, CommandEntry>>; readonly repo?: string; readonly cwd?: string } | { readonly byProject: Readonly<Record<string, CommandEntry>>; readonly project?: string; readonly cwd?: string }> = true;
 ```
 Direct [`CommandEntry`](#commandentry) or `byRepo`/`byProject` lookup table accepted by [`commandObserver`](#commandobserver). See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `GITHUB_CHECKS_OBSERVER_ID`
 ```ts
-import { GITHUB_CHECKS_OBSERVER_ID } from "telar/std"; GITHUB_CHECKS_OBSERVER_ID satisfies "telar.std/observe/github-checks/1";
+import { GITHUB_CHECKS_OBSERVER_ID } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof GITHUB_CHECKS_OBSERVER_ID, "telar.std/observe/github-checks/1"> = true;
 ```
 Constant observer identifier `"telar.std/observe/github-checks/1"` for [`githubChecksObserver`](#githubchecksobserver). See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `githubChecksObserver`
 ```ts
-import { githubChecksObserver, type GITHUB_CHECKS_OBSERVER_ID, type GithubChecksParams } from "telar/std"; import type { Observer } from "telar/spec"; githubChecksObserver satisfies Observer<typeof GITHUB_CHECKS_OBSERVER_ID, GithubChecksParams>;
+import { githubChecksObserver, type GITHUB_CHECKS_OBSERVER_ID, type GithubChecksParams } from "telar/std"; import type { Observer } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof githubChecksObserver, Observer<typeof GITHUB_CHECKS_OBSERVER_ID, GithubChecksParams>> = true;
 ```
 Standard observer reading GitHub commit check-runs and statuses under `powers.network` against `required`, `requiredPrefixes`, or `allReported`. See [Observer](../learn/04-world-and-powers.md#observer) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
 
 ### `GithubChecksEntry`
 ```ts
-import type { GithubChecksEntry } from "telar/std"; export const asChecksEntry = (e: GithubChecksEntry): { readonly owner: string; readonly name: string; readonly head?: string; readonly apiScheme?: "http" | "https"; readonly apiAuthority?: string; readonly required?: readonly string[]; readonly requiredPrefixes?: readonly string[]; readonly allReported?: boolean; readonly minChecks?: number; readonly exclude?: readonly string[]; readonly after?: string } => e;
+import type { GithubChecksEntry } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: Eq<Flat<GithubChecksEntry>, { readonly owner: string; readonly name: string; readonly head?: string; readonly apiScheme?: "http" | "https"; readonly apiAuthority?: string; readonly required?: readonly string[]; readonly requiredPrefixes?: readonly string[]; readonly allReported?: boolean; readonly minChecks?: number; readonly exclude?: readonly string[]; readonly after?: string }> = true;
 ```
 Direct repository configuration for [`githubChecksObserver`](#githubchecksobserver), requiring at least one of `required`, `requiredPrefixes`, or `allReported: true`. See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `GithubChecksParams`
 ```ts
-import type { GithubChecksEntry, GithubChecksParams } from "telar/std"; export const asChecksParams = (p: GithubChecksParams): GithubChecksEntry | { readonly byRepo: Readonly<Record<string, GithubChecksEntry>>; readonly repo?: string; readonly head?: string; readonly after?: string; readonly apiScheme?: "http" | "https"; readonly apiAuthority?: string } => p;
+import type { GithubChecksEntry, GithubChecksParams } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<GithubChecksParams, GithubChecksEntry | { readonly byRepo: Readonly<Record<string, GithubChecksEntry>>; readonly repo?: string; readonly head?: string; readonly after?: string; readonly apiScheme?: "http" | "https"; readonly apiAuthority?: string }> = true;
 ```
 Direct [`GithubChecksEntry`](#githubchecksentry) or `byRepo` lookup table accepted by [`githubChecksObserver`](#githubchecksobserver). See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `GITHUB_PULL_OBSERVER_ID`
 ```ts
-import { GITHUB_PULL_OBSERVER_ID } from "telar/std"; GITHUB_PULL_OBSERVER_ID satisfies "telar.std/observe/github-pull/1";
+import { GITHUB_PULL_OBSERVER_ID } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof GITHUB_PULL_OBSERVER_ID, "telar.std/observe/github-pull/1"> = true;
 ```
 Constant observer identifier `"telar.std/observe/github-pull/1"` for [`githubPullObserver`](#githubpullobserver). See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `githubPullObserver`
 ```ts
-import { githubPullObserver, type GITHUB_PULL_OBSERVER_ID, type GithubPullParams } from "telar/std"; import type { Observer } from "telar/spec"; githubPullObserver satisfies Observer<typeof GITHUB_PULL_OBSERVER_ID, GithubPullParams>;
+import { githubPullObserver, type GITHUB_PULL_OBSERVER_ID, type GithubPullParams } from "telar/std"; import type { Observer } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof githubPullObserver, Observer<typeof GITHUB_PULL_OBSERVER_ID, GithubPullParams>> = true;
 ```
 Standard observer checking GitHub pull requests for a commit SHA (`ok: true` when merged, `ok: false` when closed unmerged, `ok: null` while open or absent). See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `GithubPullEntry`
 ```ts
-import type { GithubPullEntry } from "telar/std"; export const asPullEntry = (e: GithubPullEntry): { readonly owner: string; readonly name: string; readonly head?: string; readonly apiScheme?: "http" | "https"; readonly apiAuthority?: string } => e;
+import type { GithubPullEntry } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<GithubPullEntry, { readonly owner: string; readonly name: string; readonly head?: string; readonly apiScheme?: "http" | "https"; readonly apiAuthority?: string }> = true;
 ```
 Direct repository configuration (`owner`, `name`, optional `head`, `apiScheme`, `apiAuthority`) for [`githubPullObserver`](#githubpullobserver). See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `GithubPullParams`
 ```ts
-import type { GithubPullEntry, GithubPullParams } from "telar/std"; export const asPullParams = (p: GithubPullParams): GithubPullEntry | { readonly byRepo: Readonly<Record<string, GithubPullEntry>>; readonly repo?: string; readonly head?: string; readonly apiScheme?: "http" | "https"; readonly apiAuthority?: string } => p;
+import type { GithubPullEntry, GithubPullParams } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<GithubPullParams, GithubPullEntry | { readonly byRepo: Readonly<Record<string, GithubPullEntry>>; readonly repo?: string; readonly head?: string; readonly apiScheme?: "http" | "https"; readonly apiAuthority?: string }> = true;
 ```
 Direct [`GithubPullEntry`](#githubpullentry) or `byRepo` lookup table accepted by [`githubPullObserver`](#githubpullobserver). See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `HTTP_STATUS_OBSERVER_ID`
 ```ts
-import { HTTP_STATUS_OBSERVER_ID } from "telar/std"; HTTP_STATUS_OBSERVER_ID satisfies "telar.std/observe/http-status/1";
+import { HTTP_STATUS_OBSERVER_ID } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof HTTP_STATUS_OBSERVER_ID, "telar.std/observe/http-status/1"> = true;
 ```
 Constant observer identifier `"telar.std/observe/http-status/1"` for [`httpStatusObserver`](#httpstatusobserver). See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `httpStatusObserver`
 ```ts
-import { httpStatusObserver, type HTTP_STATUS_OBSERVER_ID, type HttpStatusParams } from "telar/std"; import type { Observer } from "telar/spec"; httpStatusObserver satisfies Observer<typeof HTTP_STATUS_OBSERVER_ID, HttpStatusParams>;
+import { httpStatusObserver, type HTTP_STATUS_OBSERVER_ID, type HttpStatusParams } from "telar/std"; import type { Observer } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof httpStatusObserver, Observer<typeof HTTP_STATUS_OBSERVER_ID, HttpStatusParams>> = true;
 ```
 Standard observer performing an HTTP GET under `powers.network`, checking `expectStatus` and optionally matching a JSON `versionField` against `head`. See [Observer](../learn/04-world-and-powers.md#observer) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
 
 ### `HttpStatusEntry`
 ```ts
-import type { HttpStatusEntry } from "telar/std"; export const asHttpEntry = (e: HttpStatusEntry): { readonly url: string; readonly expectStatus: number; readonly versionField?: string; readonly head?: string; readonly secretRef?: string } => e;
+import type { HttpStatusEntry } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<HttpStatusEntry, { readonly url: string; readonly expectStatus: number; readonly versionField?: string; readonly head?: string; readonly secretRef?: string }> = true;
 ```
 Direct endpoint specification (`url`, `expectStatus`, optional `versionField`, `head`, `secretRef`) for [`httpStatusObserver`](#httpstatusobserver). See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `HttpStatusParams`
 ```ts
-import type { HttpStatusEntry, HttpStatusParams } from "telar/std"; export const asHttpParams = (p: HttpStatusParams): HttpStatusEntry | { readonly byProject: Readonly<Record<string, HttpStatusEntry>>; readonly project?: string; readonly head?: string; readonly secretRef?: string } | { readonly byRepo: Readonly<Record<string, HttpStatusEntry>>; readonly repo?: string; readonly head?: string; readonly secretRef?: string } => p;
+import type { HttpStatusEntry, HttpStatusParams } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<HttpStatusParams, HttpStatusEntry | { readonly byProject: Readonly<Record<string, HttpStatusEntry>>; readonly project?: string; readonly head?: string; readonly secretRef?: string } | { readonly byRepo: Readonly<Record<string, HttpStatusEntry>>; readonly repo?: string; readonly head?: string; readonly secretRef?: string }> = true;
 ```
 Direct [`HttpStatusEntry`](#httpstatusentry) or `byProject`/`byRepo` lookup table accepted by [`httpStatusObserver`](#httpstatusobserver). See [Observer](../learn/04-world-and-powers.md#observer).
 

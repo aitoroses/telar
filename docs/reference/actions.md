@@ -274,54 +274,54 @@ sqlite3 -readonly -list "$HOME/.local/share/telar/action-demo/trail.sqlite" \
 
 ### `ActionError`
 ```ts
-import { ActionError } from "telar/spec"; ActionError satisfies new (code: string, detail: string) => Error & { readonly name: string; readonly code: string };
+import { ActionError } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: [Eq<ConstructorParameters<typeof ActionError>, [code: string, detail: string]>, Eq<Flat<ActionError>, Flat<Omit<Error, "name"> & { readonly name: string; readonly code: string }>>] = [true, true];
 ```
 Typed refusal (`name: "ActionError"`) thrown by an action's `run` handler or [`defineAction`](#defineaction) with an `UPPER_SNAKE` `code` and message. See [Action](../learn/02-protocols-and-needs.md#action).
 
 ### `defineAction`
 ```ts
-import { defineAction, type ActionId, type AnyAuthClass, type AnyAction, type AnyContract, type FieldHandlesOf, type FieldSchemaMap, type Guide, type Infer, type RunnableAction, type StructContract, type WorldPowers } from "telar/spec"; defineAction satisfies <const Id extends ActionId, InName extends string, F extends FieldSchemaMap, Out extends AnyContract>(def: { readonly id: Id; readonly input: StructContract<InName, F>; readonly output: Out; readonly class?: AnyAuthClass; readonly revert?: AnyAction; readonly release?: AnyAction; readonly reversible?: boolean; readonly guide?: Guide | ((input: FieldHandlesOf<F>) => Guide); readonly run: (input: Infer<StructContract<InName, F>>, powers: WorldPowers) => Infer<Out> }) => RunnableAction<Id, StructContract<InName, F>, Out>;
+import { defineAction, type ActionId, type AnyAuthClass, type AnyAction, type AnyContract, type FieldHandlesOf, type FieldSchemaMap, type Guide, type Infer, type RunnableAction, type StructContract, type WorldPowers } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof defineAction, <const Id extends ActionId, InName extends string, F extends FieldSchemaMap, Out extends AnyContract>(def: { readonly id: Id; readonly input: StructContract<InName, F>; readonly output: Out; readonly class?: AnyAuthClass | undefined; readonly revert?: AnyAction | undefined; readonly release?: AnyAction | undefined; readonly reversible?: boolean | undefined; readonly guide?: Guide | ((input: FieldHandlesOf<F>) => Guide) | undefined } & { readonly run: (input: Infer<StructContract<InName, F>>, powers: WorldPowers) => Infer<Out> }) => RunnableAction<Id, StructContract<InName, F>, Out>> = true;
 ```
 Declares a frozen callable [`RunnableAction`](#runnableaction) with `input`/`output` contracts, optional `class`/`revert`/`release`/`reversible`/`guide`, and `run`; throws [`ActionError`](#actionerror) (`INVALID_ACTION`) on a bad id. See [Action](../learn/02-protocols-and-needs.md#action).
 
 ### `isValidActionId`
 ```ts
-import { isValidActionId } from "telar/spec"; isValidActionId satisfies (id: string) => boolean;
+import { isValidActionId } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof isValidActionId, (id: string) => boolean> = true;
 ```
 Returns `true` when `id` matches `<namespace>/action/<name>/<version>` (lowercase alphanumeric/hyphens, dotted namespace segments, positive integer version). See [Action](../learn/02-protocols-and-needs.md#action).
 
 ### `Action`
 ```ts
-import type { Action, AnyAction, AnyAuthClass, AnyContract, AnyStructContract, ArgsForContract, CallActionEffectNode, Infer, WorldPowers } from "telar/spec"; export const asAction = <Id extends string, In extends AnyStructContract, Out extends AnyContract>(a: Action<Id, In, Out>): { readonly kind: "action"; readonly id: Id; readonly input: In; readonly output: Out; readonly class?: AnyAuthClass; readonly revert?: AnyAction; readonly release?: AnyAction; readonly reversible?: boolean; readonly guide?: string; run?(input: Infer<In>, powers: WorldPowers): Infer<Out>; (args: ArgsForContract<In>): CallActionEffectNode } => a;
+import type { Action, AnyAction, AnyAuthClass, ArgsForContract, CallActionEffectNode, Contract, Infer, StructContract, TypeDef, WorldPowers } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type In = StructContract<"in", { readonly a: TypeDef<string> }>; type Out = Contract<"out", TypeDef<number>, number>; export const check: Eq<Action<"a/action/x/1", In, Out>, { readonly kind: "action"; readonly id: "a/action/x/1"; readonly input: In; readonly output: Out; readonly class?: AnyAuthClass; readonly revert?: AnyAction; readonly release?: AnyAction; readonly reversible?: boolean; readonly guide?: string; run?(input: Infer<In>, powers: WorldPowers): number; (args: ArgsForContract<In>): CallActionEffectNode }> = true;
 ```
 Callable action handle type carrying metadata, optional `revert`/`release` hooks, optional `run`, and call signature producing a [`CallActionEffectNode`](#callactioneffectnode). See [Action](../learn/02-protocols-and-needs.md#action), [Revert](../learn/04-world-and-powers.md#revert), and [Release](../learn/04-world-and-powers.md#release).
 
 ### `ActionId`
 ```ts
-import type { ActionId } from "telar/spec"; export const asActionId = (id: ActionId): `${string}/action/${string}/${number}` => id;
+import type { ActionId } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ActionId, `${string}/action/${string}/${number}`> = true;
 ```
 Template literal string type `<namespace>/action/<name>/<version>` identifying a declared action. See [Action](../learn/02-protocols-and-needs.md#action).
 
 ### `AnyAction`
 ```ts
-import type { Action, AnyAction } from "telar/spec"; export const asAnyAction = (a: AnyAction): Action => a;
+import type { Action, AnyAction } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AnyAction, Action> = true;
 ```
 Type-erased alias for `Action` used in heterogeneous action lists and `revert`/`release` references. See [Action](../learn/02-protocols-and-needs.md#action).
 
 ### `CallActionEffectNode`
 ```ts
-import type { AnyAction, CallActionEffectNode } from "telar/spec"; export const asCallNode = (n: CallActionEffectNode): { readonly kind: "call-action-effect"; readonly action: AnyAction; readonly args: Readonly<Record<string, unknown>> } => n;
+import type { AnyAction, CallActionEffectNode } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<CallActionEffectNode, { readonly kind: "call-action-effect"; readonly action: AnyAction; readonly args: Readonly<Record<string, unknown>> }> = true;
 ```
 AST effect node returned when calling an [`Action`](#action) handle inside a step's `then` array. See [Effect](../learn/02-protocols-and-needs.md#effect) and [Action](../learn/02-protocols-and-needs.md#action).
 
 ### `RunnableAction`
 ```ts
-import type { Action, AnyContract, AnyStructContract, Infer, RunnableAction, WorldPowers } from "telar/spec"; export const asRunnable = <Id extends string, In extends AnyStructContract, Out extends AnyContract>(a: RunnableAction<Id, In, Out>): Action<Id, In, Out> & { run(input: Infer<In>, powers: WorldPowers): Infer<Out> } => a;
+import type { AnyAction, AnyAuthClass, ArgsForContract, CallActionEffectNode, Contract, Infer, RunnableAction, StructContract, TypeDef, WorldPowers } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type In = StructContract<"in", { readonly a: TypeDef<string> }>; type Out = Contract<"out", TypeDef<number>, number>; export const check: Eq<RunnableAction<"a/action/x/1", In, Out>, { readonly kind: "action"; readonly id: "a/action/x/1"; readonly input: In; readonly output: Out; readonly class?: AnyAuthClass; readonly revert?: AnyAction; readonly release?: AnyAction; readonly reversible?: boolean; readonly guide?: string; run(input: Infer<In>, powers: WorldPowers): number; (args: ArgsForContract<In>): CallActionEffectNode }> = true;
 ```
 Narrowed [`Action`](#action) with a required `run` implementation, returned by [`defineAction`](#defineaction) and accepted by `defineInstallation({ actions })` and `checkAction`. See [Action](../learn/02-protocols-and-needs.md#action).
 
 ### `stdActions`
 ```ts
-import { stdActions, type StdActions } from "telar/std"; stdActions satisfies StdActions;
+import { stdActions, type StdActions } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof stdActions, StdActions> = true;
 ```
 Frozen `telar/std` bundle exposing the standard actions specified in [std actions](#std-actions). See [Action](../learn/02-protocols-and-needs.md#action) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
