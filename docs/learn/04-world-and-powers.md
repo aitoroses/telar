@@ -49,6 +49,8 @@ Declare a runner with [`defineRunner`](../reference/runners.md) with three opera
 
 ```ts
 import {
+  ObserverError,
+  RunnerError,
   defineEvaluator,
   defineObserver,
   defineRunner,
@@ -75,9 +77,18 @@ export const flagObserver = defineObserver({
   params: emptyObj,
   observe: ({ check }, powers) => {
     const out = powers.process({ executable: "flags", args: [check] });
+    if (out.exitCode !== 0) {
+      throw new ObserverError(
+        "OBSERVER_COMMAND_FAILED",
+        `flags exited ${String(out.exitCode)}: ${out.stderr.trim()}`,
+      );
+    }
     const state = out.stdout.trim();
     if (state === "pending") return { ok: null };
-    return { ok: state === "on", evidence: { refs: [{ kind: "flag", id: check }] } };
+    if (state === "on" || state === "off") {
+      return { ok: state === "on", evidence: { refs: [{ kind: "flag", id: check }] } };
+    }
+    throw new ObserverError("INVALID_OBSERVER_RESPONSE", `unexpected flag output: ${state}`);
   },
 });
 
@@ -104,12 +115,27 @@ export const workerRunner = defineRunner({
   wake: ({ seat, prompt, ref }, powers) => {
     const args = ref === undefined ? ["start", seat.seat] : ["resume", ref];
     const out = powers.process({ executable: "worker", args, stdin: prompt });
-    const sessionRef = ref ?? (out.stdout.trim() || seat.seat);
+    if (out.exitCode !== 0) {
+      throw new RunnerError(
+        "RUNNER_ERROR",
+        `worker wake exited ${String(out.exitCode)}: ${out.stderr.trim()}`,
+      );
+    }
+    const sessionRef = ref ?? out.stdout.trim();
+    if (sessionRef.length === 0) {
+      throw new RunnerError("RUNNER_ERROR", "worker start returned no session ref");
+    }
     return { ref: sessionRef, state: "idle" };
   },
   poll: ({ ref }) => ({ ref, state: "idle" }),
   end: ({ ref }, powers) => {
-    powers.process({ executable: "worker", args: ["end", ref] });
+    const out = powers.process({ executable: "worker", args: ["end", ref] });
+    if (out.exitCode !== 0) {
+      throw new RunnerError(
+        "RUNNER_ERROR",
+        `worker end exited ${String(out.exitCode)}: ${out.stderr.trim()}`,
+      );
+    }
   },
 });
 ```
@@ -118,13 +144,13 @@ export const workerRunner = defineRunner({
 
 A **revert** undoes an [action](02-protocols-and-needs.md#action) because its [case](01-why-telar.md#case) was cancelled.
 
-Mark an action reversible and attach its compensating action via `revert` on [`defineAction`](../reference/actions.md). When a case is cancelled, the engine requests the declared revert actions rather than leaving external state stranded.
+Mark an action `reversible` and name its compensating action with `revert` on [`defineAction`](../reference/actions.md). Spec admission verifies that the named revert action exists in the installation.
 
 ## Release
 
-A **release** cleans up after an [action](02-protocols-and-needs.md#action) when its [case](01-why-telar.md#case) ends, whether the case closes or is cancelled.
+A **release** cleans up after an [action](02-protocols-and-needs.md#action) when its [case](01-why-telar.md#case) ends, however it ends (closed or cancelled).
 
-Attach a cleanup action via `release` on [`defineAction`](../reference/actions.md) to free temporary resources such as locks or staging branches once the case finishes.
+Name a cleanup action with `release` on [`defineAction`](../reference/actions.md) to declare how temporary resources such as locks or staging branches are freed once the case finishes. Spec admission verifies that the named release action exists in the installation.
 
 ## What this unlocks
 

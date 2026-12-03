@@ -6,13 +6,13 @@ Running an [installation](01-why-telar.md#installation) over weeks creates four 
 
 An **instance** is one [installation](01-why-telar.md#installation) running on one machine under the name its configuration gives ([ADR 0051](../adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)).
 
-Each instance owns four XDG folders separated by durability: `config` (registration pointing to the configuration directory), `share` (durable `trail.sqlite` and `artifacts/`), `state` (regenerable locks, logs, runner state, and installation-owned directories), and `cache` (downloaded installation bundles). Deleting `state` while no host runs loses no fact.
+Each instance owns three per-instance XDG folders separated by durability: `config` (registration pointing to the configuration directory), `share` (durable `trail.sqlite` and `artifacts/`), and `state` (regenerable locks, logs, runner state, and installation-owned directories). Deleting `state` while no host runs loses no fact. Downloaded installation bundles live separately in a shared `cache` folder keyed by hash rather than by instance.
 
 ## Home Repo
 
 A **Home Repo** is a person's own repository of context ([ADR 0042](../adr/0042-a-team-writes-telar-config-ts-and-telar-locks-and-homes-the-installation.md), [ADR 0051](../adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)).
 
-It holds `telar.config.ts` and `telar.lock` ([The lock](../reference/lock.md)) beside the person's instructions, docs, and skills. `telar` reads the Home Repo and never writes its instructions. A CLI verb resolves its [instance](#instance) first, in order, from `-i`/`--instance`, `TELAR_SEAT`, `telar.config.ts` walking up from the working directory, or the default chosen with `telar use`. For seat verbs when neither `--seat` nor `TELAR_SEAT` names a seat, the CLI then looks for a matching [runner](04-world-and-powers.md#runner) `identity` inside that resolved instance ([Seat runners](../reference/runners.md#shape)).
+It holds `telar.config.ts` and `telar.lock` ([The lock](../reference/lock.md)) beside the person's instructions, docs, and skills. `telar` reads the Home Repo and never writes its instructions. Ordinary CLI resolution picks the [instance](#instance) in order from `-i`/`--instance`, `TELAR_SEAT`, `telar.config.ts` walking up from the working directory, or the default chosen with `telar use`. On seat verbs (`telar show`, `telar read`, `telar answer`), a qualified `--seat <instance>/<seat>` bypasses ordinary resolution and supplies both instance and seat directly (refused if `TELAR_SEAT` conflicts). When neither `--seat` nor `TELAR_SEAT` names a seat, seat verbs resolve the instance first and then look for a matching [runner](04-world-and-powers.md#runner) `identity` inside it ([Seat runners](../reference/runners.md#shape)).
 
 ## Granted root
 
@@ -24,17 +24,10 @@ The `process` and `files` [powers](04-world-and-powers.md#powers-and-grants) may
 
 A **version** is one state of an [installation](01-why-telar.md#installation)'s spec, named by the SHA-256 content hash of its canonical JSON, split into two parts ([ADR 0008](../adr/0008-a-version-is-a-content-hash-and-open-cases-end-on-theirs.md), [ADR 0009](../adr/0009-a-version-has-a-cases-part-and-a-roster-part.md)):
 
-- **Cases part** ([protocols](01-why-telar.md#protocol), [classes](02-protocols-and-needs.md#class), [schemas](02-protocols-and-needs.md#schema), [effects](02-protocols-and-needs.md#effect)): every fact on the [trail](01-why-telar.md#trail) carries its cases hash, and an open [case](01-why-telar.md#case) finishes on the version it started on unless migrated.
+- **Cases part** ([protocols](01-why-telar.md#protocol), [classes](02-protocols-and-needs.md#class), [schemas](02-protocols-and-needs.md#schema), [effects](02-protocols-and-needs.md#effect)): every fact on the [trail](01-why-telar.md#trail) carries its cases hash, and an open [case](01-why-telar.md#case) stays pinned to the cases version it started on until it closes.
 - **Roster part** (seating, caps, and [grants](04-world-and-powers.md#powers-and-grants)): applies to every open case at once so revoking a grant or changing a seat reaches active work immediately.
 
 An installation's optional live `rules` sit outside both hashes, stored once in the trail's rules-artifact table ([Trail](../reference/trail.md#storage-and-tables)) and tracked by `rules-adopted` facts so every case sees the current rules immediately.
-
-<details>
-<summary>Aside: open-case version pinning and live reload</summary>
-
-Before each pass, `telar host` checks whether `telar.config.ts` or `telar.lock` changed on disk ([Running the host](../reference/host.md#live-reload-and-auto-adoption)). When compatible with every open case, it adopts the new `(cases, roster, rules)` tuple automatically. Existing open cases stay pinned to their starting cases version until they close, while new cases start on the newly adopted version. Incompatible changes (such as altering a [send hook](03-roles-seats-and-views.md#send-hook) or displacing an active seat with no cleanup route) refuse with `ADOPTION_REFUSED` and leave the trail unchanged.
-
-</details>
 
 ## Migration
 
@@ -46,7 +39,14 @@ A migration must be total or it is refused, and it is removed once no open case 
 
 **Adoption** makes a [version](#version) govern new [cases](01-why-telar.md#case) by recording `spec-adopted` on the [trail](01-why-telar.md#trail) ([ADR 0008](../adr/0008-a-version-is-a-content-hash-and-open-cases-end-on-theirs.md)).
 
-`telar host` auto-adopts compatible configuration changes from the [Home Repo](#home-repo), and `telar check` previews compatibility beforehand. Reverting an adoption sends new cases back to the previous version. Cases already open on the newer version finish on it so no backward migration is needed.
+Before each pass, `telar host` auto-adopts compatible changes to `telar.config.ts` and `telar.lock` from the [Home Repo](#home-repo), and `telar check` previews compatibility beforehand. Reverting an adoption sends new cases back to the previous version without needing a backward [migration](#migration), because open cases follow [version](#version) pinning.
+
+<details>
+<summary>Aside: live-reload compatibility checks</summary>
+
+When configuration or lock files change on disk, `telar host` re-admits the `(cases, roster, rules)` tuple against open cases ([Running the host](../reference/host.md#live-reload-and-auto-adoption)). Incompatible changes (such as altering a [send hook](03-roles-seats-and-views.md#send-hook) or displacing an active seat with no cleanup route) refuse with `ADOPTION_REFUSED` and leave the trail unchanged.
+
+</details>
 
 ## Query
 
