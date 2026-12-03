@@ -713,6 +713,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct NextCounters {
     pub(super) case: u64,
     pub(super) seat: u64,

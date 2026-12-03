@@ -3,7 +3,7 @@ use super::computed::{
     select_step,
 };
 use super::delivery::build_message_send_input;
-use super::effects::PendingEffect;
+use super::effects::{ChildOpenPolicy, PendingEffect};
 use super::engine_errors::EngineError;
 use super::reducer::has_open_children;
 use super::rule_version::{Marker, RuleVersion};
@@ -179,12 +179,21 @@ impl<'a> Stager<'a> {
         staged: &mut StagedBatch,
     ) -> Result<(), EngineError> {
         while let Some(effect) = staged.table.pending_effects.front().cloned() {
-            let effect_cases = staged
-                .table
-                .cases
-                .get(effect.owner_case_id())
-                .and_then(|rec| self.artifacts.get(rec.snapshot.spec_version()))
-                .unwrap_or(self.cases);
+            let effect_cases = match &effect {
+                PendingEffect::OpenChild { spec_version, .. }
+                | PendingEffect::OpenForMiss { spec_version, .. } => {
+                    self.artifacts.get(spec_version).unwrap_or(self.cases)
+                }
+                PendingEffect::RecordData { .. }
+                | PendingEffect::EmitMessage { .. }
+                | PendingEffect::MissOpenRefused { .. }
+                | PendingEffect::CallAction { .. } => staged
+                    .table
+                    .cases
+                    .get(effect.owner_case_id())
+                    .and_then(|rec| self.artifacts.get(rec.snapshot.spec_version()))
+                    .unwrap_or(self.cases),
+            };
             let (method, fact) = pending_effect_to_fact(effect, staged, effect_cases);
             self.stage(staged, method, fact)?;
         }
@@ -409,17 +418,27 @@ impl<'a> Stager<'a> {
         })
     }
 
-    fn entry_spec_version(&self, staged: &StagedBatch, fact: &Fact) -> CasesHash {
-        if let Fact::CaseOpened { origin, .. } = fact {
-            return match origin {
-                OpenOrigin::External | OpenOrigin::Source(_) => self.cases.cases_hash().clone(),
-                OpenOrigin::ChildEffect { parent_case_id, .. } => {
-                    staged.table.cases.get(parent_case_id).map_or_else(
-                        || self.cases.cases_hash().clone(),
-                        |rec| rec.snapshot.spec_version().clone(),
-                    )
+    fn open_spec_version(&self, staged: &StagedBatch, origin: &OpenOrigin) -> CasesHash {
+        match origin {
+            OpenOrigin::External | OpenOrigin::Source(_) => self.cases.cases_hash().clone(),
+            OpenOrigin::ChildEffect { parent_case_id, .. } => {
+                if let Some(PendingEffect::OpenChild { spec_version, .. }) =
+                    staged.table.pending_effects.front()
+                {
+                    return spec_version.clone();
                 }
-                OpenOrigin::AckMissed { message, .. } => staged
+                staged.table.cases.get(parent_case_id).map_or_else(
+                    || self.cases.cases_hash().clone(),
+                    |rec| rec.snapshot.spec_version().clone(),
+                )
+            }
+            OpenOrigin::AckMissed { message, .. } => {
+                if let Some(PendingEffect::OpenForMiss { spec_version, .. }) =
+                    staged.table.pending_effects.front()
+                {
+                    return spec_version.clone();
+                }
+                staged
                     .table
                     .cases
                     .values()
@@ -427,8 +446,14 @@ impl<'a> Stager<'a> {
                     .map_or_else(
                         || self.cases.cases_hash().clone(),
                         |rec| rec.snapshot.spec_version().clone(),
-                    ),
-            };
+                    )
+            }
+        }
+    }
+
+    fn entry_spec_version(&self, staged: &StagedBatch, fact: &Fact) -> CasesHash {
+        if let Fact::CaseOpened { origin, .. } = fact {
+            return self.open_spec_version(staged, origin);
         }
         if let Fact::SeatBound { binding, .. } = fact {
             return match binding {
@@ -475,8 +500,12 @@ impl<'a> Stager<'a> {
     ) -> Result<(), EngineError> {
         let entry = self.entry_for(staged, provenance, fact);
         let artifacts = self.artifacts;
+        let policy = ChildOpenPolicy {
+            adopted: Some(self.cases),
+            rule_version: staged.rule_version,
+        };
         self.with_recorded(&mut staged.memo, |seams| {
-            apply_entry_to_table(artifacts, &mut staged.table, &entry, seams)
+            apply_entry_to_table(artifacts, &mut staged.table, &entry, seams, policy)
         })
         .map_err(EngineError::from_staged)?;
         staged.entries.push(entry);
@@ -672,6 +701,7 @@ fn open_child_effect_to_fact(
         for_role,
         scope,
         data,
+        ..
     } = effect
     {
         let origin = OpenOrigin::ChildEffect {

@@ -271,8 +271,8 @@ fn verify_open_origin(
             }
             Ok(())
         }
-        OpenOrigin::ChildEffect { .. } => verify_child_effect_open(table, fact),
-        OpenOrigin::AckMissed { .. } => verify_miss_open(table, proto, fact),
+        OpenOrigin::ChildEffect { .. } => verify_child_effect_open(table, spec, fact),
+        OpenOrigin::AckMissed { .. } => verify_miss_open(table, spec, proto, fact),
     }
 }
 

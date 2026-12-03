@@ -4,8 +4,10 @@ use super::computed::{
     CaseEvaluator, CaseSeams, Selector, eval_std_computed, select_step, verify_check_method,
 };
 use super::delivery::{apply_delivery_fact, apply_hook_observed};
+use super::effects::ChildOpenPolicy;
 use super::needs::{NeedInputs, UsedNeeds, cases_awaiting, eval_need};
 use super::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
+use super::rule_version::RuleVersion;
 use super::steps::{apply_step_taken_t5a, step_bound_blocked};
 use super::{
     AwaitedCheck, CasePhase, CaseRecord, CaseSnapshot, CaseTable, CheckArgProblem, ComputedHolds,
@@ -70,6 +72,20 @@ impl WorldReducer {
         self.adoption.as_ref()
     }
 
+    pub(super) fn snapshot_batch_state(
+        &self,
+    ) -> (CaseTable, BTreeMap<StepIndex, ExtensionObservation>) {
+        (self.table.clone(), self.extension_observations.clone())
+    }
+
+    pub(super) fn restore_batch_state(
+        &mut self,
+        (table, extension_observations): (CaseTable, BTreeMap<StepIndex, ExtensionObservation>),
+    ) {
+        self.table = table;
+        self.extension_observations = extension_observations;
+    }
+
     pub(super) fn record_adoption(&mut self, version: adoption::AdoptedVersion) {
         self.adoption = Some(version);
     }
@@ -107,6 +123,7 @@ impl WorldReducer {
         entry: &Entry,
         validators: &ValidatorRegistry,
         evaluators: &mut dyn CaseEvaluator,
+        rule_version: RuleVersion,
     ) -> Result<(), ReplayError> {
         if let Fact::ExtensionObserved(obs) = entry.fact()
             && matches!(obs.point(), ExtensionPoint::Input(_))
@@ -118,6 +135,13 @@ impl WorldReducer {
             &mut self.table,
             entry,
             (validators, evaluators),
+            ChildOpenPolicy {
+                adopted: self
+                    .adoption
+                    .as_ref()
+                    .and_then(|adopted| self.artifacts.get(&adopted.cases)),
+                rule_version,
+            },
         )
     }
 
@@ -290,6 +314,7 @@ pub(super) fn apply_entry_to_table(
     table: &mut CaseTable,
     entry: &Entry,
     seams: CaseSeams<'_>,
+    policy: ChildOpenPolicy<'_>,
 ) -> Result<(), ReplayError> {
     let spec_hash = entry.spec_version();
     let spec = artifacts
@@ -298,7 +323,7 @@ pub(super) fn apply_entry_to_table(
             cases_hash: spec_hash.as_str().to_owned(),
         })?;
     let target = (entry.fact(), entry.id());
-    apply_fact_to_table(artifacts, table, (spec, entry.at()), target, seams)?;
+    apply_fact_to_table(artifacts, table, (spec, entry.at(), policy), target, seams)?;
     if let Fact::CaseOpened { case_id, .. } | Fact::StepTaken { case_id, .. } = entry.fact() {
         table.batch_entered.insert(case_id.clone());
     }
@@ -367,7 +392,7 @@ fn unjustified_ack_fact(fact: &Fact) -> ReplayError {
 fn apply_fact_to_table(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &mut CaseTable,
-    (spec, at): (&CasesSpec, TimestampMs),
+    (spec, at, policy): (&CasesSpec, TimestampMs, ChildOpenPolicy<'_>),
     (fact, fact_id): (&Fact, &FactId),
     seams: CaseSeams<'_>,
 ) -> Result<(), ReplayError> {
@@ -385,7 +410,7 @@ fn apply_fact_to_table(
             method,
             ..
         } => apply_check_observed(table, spec, (fact, (id, check, args, *ok)), method, seams),
-        Fact::StepTaken { .. } => apply_step_fact(table, spec, fact, seams),
+        Fact::StepTaken { .. } => apply_step_fact(table, (spec, policy), fact, seams),
         Fact::CaseClosed { case_id, state } => apply_case_closed(table, spec, case_id, state),
         Fact::CaseCancelled { case_id, reason } => {
             apply_case_cancelled(table, spec, case_id, reason.as_str())
@@ -394,7 +419,9 @@ fn apply_fact_to_table(
         Fact::MessageDelivered(_) | Fact::MessageWithheld { .. } => {
             apply_delivery_fact(table, spec, at, fact)
         }
-        Fact::AckMissed { .. } => apply_ack_missed(table, artifacts, (spec, seams.0), at, fact),
+        Fact::AckMissed { .. } => {
+            apply_ack_missed(table, artifacts, (spec, seams.0, policy), at, fact)
+        }
         Fact::AckMissOpenRefused { .. } => apply_miss_open_refused(table, fact),
         Fact::ClockAdvanced { .. } | Fact::MessageRead { .. } | Fact::MessageAcked { .. } => {
             Err(unjustified_ack_fact(fact))
@@ -417,7 +444,7 @@ fn apply_fact_to_table(
 
 fn apply_step_fact(
     table: &mut CaseTable,
-    spec: &CasesSpec,
+    (spec, policy): (&CasesSpec, ChildOpenPolicy<'_>),
     fact: &Fact,
     seams: CaseSeams<'_>,
 ) -> Result<(), ReplayError> {
@@ -437,7 +464,7 @@ fn apply_step_fact(
         to,
         visit: *visit,
     };
-    apply_step_taken_t5a(table, spec, case_id, &mv, seams)
+    apply_step_taken_t5a(table, (spec, policy), case_id, &mv, seams)
 }
 
 pub(super) fn join_display<T: Display>(items: Vec<T>) -> String {

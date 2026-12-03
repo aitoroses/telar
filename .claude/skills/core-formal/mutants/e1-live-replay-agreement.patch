@@ -5,8 +5,8 @@ diff --git a/crates/telar-core/src/case/lib/engine_stager.rs b/crates/telar-core
 index 7a49eb0d..de5f0f08 100644
 --- a/crates/telar-core/src/case/lib/engine_stager.rs
 +++ b/crates/telar-core/src/case/lib/engine_stager.rs
-@@ -455,7 +455,9 @@ impl<'a> Stager<'a> {
-             apply_entry_to_table(artifacts, &mut staged.table, &entry, seams)
+@@ -505,7 +505,9 @@ impl<'a> Stager<'a> {
+             apply_entry_to_table(artifacts, &mut staged.table, &entry, seams, policy)
          })
          .map_err(EngineError::from_staged)?;
 -        staged.entries.push(entry);

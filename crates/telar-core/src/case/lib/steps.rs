@@ -1,6 +1,8 @@
 use super::computed::{CaseSeams, Selector, evaluate_step_computed, select_step};
 use super::digest::digest_effects;
-use super::effects::{EffectContext, EffectProblem, PendingEffect, recompute_step_effects};
+use super::effects::{
+    ChildOpenPolicy, EffectContext, EffectProblem, PendingEffect, recompute_step_effects,
+};
 use super::needs::{
     NeedInputs, USED_ANS, USED_AUTH, USED_MSG, UsedNeeds, closes_over_open_children,
     eval_step_needs,
@@ -41,6 +43,7 @@ fn unj_eff(cid: &CaseId, reason: impl Into<String>) -> ReplayError {
 
 pub(super) fn verify_child_effect_open(
     table: &mut CaseTable,
+    spec: &CasesSpec,
     fact: &Fact,
 ) -> Result<(), ReplayError> {
     let Fact::CaseOpened {
@@ -67,6 +70,7 @@ pub(super) fn verify_child_effect_open(
             reason: String::from("missing for_role"),
         })?;
     let expected = PendingEffect::OpenChild {
+        spec_version: spec.cases_hash().clone(),
         parent_case_id: parent_case_id.clone(),
         parent_step: parent_step.clone(),
         protocol: protocol.clone(),
@@ -435,7 +439,7 @@ pub(super) fn apply_child_ended(
 
 pub(super) fn apply_step_taken_t5a(
     table: &mut CaseTable,
-    spec: &CasesSpec,
+    (spec, policy): (&CasesSpec, ChildOpenPolicy<'_>),
     case_id: &CaseId,
     mv: &StepMove<'_>,
     (validators, evaluators): CaseSeams<'_>,
@@ -459,12 +463,13 @@ pub(super) fn apply_step_taken_t5a(
     };
     let ctx = EffectContext {
         case_id,
+        proto,
         case_data: &rec.snapshot.data,
         case_for_role: rec.snapshot.for_role.as_ref(),
         batch_answer: ans.as_ref(),
         batch_message: msg.as_ref(),
     };
-    let effects = recompute_step_effects(step_spec, &ctx, &table.cases, (spec, validators))
+    let effects = recompute_step_effects(step_spec, &ctx, &table.cases, (spec, validators), policy)
         .map_err(|p| match p {
             EffectProblem::ChildOpen(err) => map_open_data_problem(case_id, err),
             EffectProblem::Unjustified(reason) => unj_eff(case_id, reason),

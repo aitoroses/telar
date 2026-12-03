@@ -11,6 +11,7 @@ pub(in crate::case) enum RuleVersion {
     SendOrigin,
     BlindCaseBound,
     MissChild,
+    AdoptedChild,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -57,15 +58,16 @@ impl Marker {
 }
 
 impl RuleVersion {
-    pub(super) const CURRENT: Self = Self::MissChild;
+    pub(super) const CURRENT: Self = Self::AdoptedChild;
 
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Unmarked,
         Self::LinkedBounds,
         Self::TrackedDelivery,
         Self::SendOrigin,
         Self::BlindCaseBound,
         Self::MissChild,
+        Self::AdoptedChild,
     ];
 
     pub(super) fn markers(self, proto: &ProtocolSpec) -> OpenMarkers {
@@ -117,18 +119,25 @@ impl RuleVersion {
         match self {
             Self::Unmarked | Self::LinkedBounds => DeliveryRule::PreT6a,
             Self::TrackedDelivery => DeliveryRule::Tracked(TrackedRule::PRE_ORIGIN),
-            Self::SendOrigin | Self::BlindCaseBound | Self::MissChild => {
+            Self::SendOrigin | Self::BlindCaseBound | Self::MissChild | Self::AdoptedChild => {
                 DeliveryRule::Tracked(TrackedRule::SEND_ORIGIN)
             }
         }
     }
 
     pub(super) const fn binds_blind_cases(self) -> bool {
-        matches!(self, Self::BlindCaseBound | Self::MissChild)
+        matches!(
+            self,
+            Self::BlindCaseBound | Self::MissChild | Self::AdoptedChild
+        )
     }
 
     pub(super) const fn opens_miss_as_child(self) -> bool {
-        matches!(self, Self::MissChild)
+        matches!(self, Self::MissChild | Self::AdoptedChild)
+    }
+
+    pub(super) const fn adopts_child_version(self) -> bool {
+        matches!(self, Self::AdoptedChild)
     }
 }
 

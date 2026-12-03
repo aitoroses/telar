@@ -1,14 +1,16 @@
 use super::digest::fill_digests;
+use super::rule_version::RuleVersion;
 use super::table_apply::join_display;
 use super::{BatchAnswer, BatchMessage, CasePhase, CaseRecord, CaseTable};
 use crate::protocol::{
-    ActionId, ArgValue, Attempt, BoundKey, BoundLimit, BoundSpec, CaseId, CasesSpec, CauseField,
-    ClassAuthority, ClassName, DataMap, EffectSpec, ExactJson, FactId, ManagedFieldSource,
-    MessageKindName, NonEmptyString, ProtocolName, ProtocolSpec, RecordDataSource, RecordMode,
-    RoleName, SeatField, StepBound, StepName, StepSpec, ValidatorRegistry, validate_data_map,
+    ActionId, ArgValue, Attempt, BoundKey, BoundLimit, BoundSpec, CaseId, CasesHash, CasesSpec,
+    CauseField, ChildrenCondition, ClassAuthority, ClassName, DataMap, EffectSpec, ExactJson,
+    FactId, ManagedFieldSource, MessageKindName, NeedSpec, NonEmptyString, ProtocolName,
+    ProtocolSpec, RecordDataSource, RecordMode, RoleName, SchemaName, SeatField, StepBound,
+    StepName, StepSpec, TypeSchema, TypeSchemaKind, ValidatorRegistry, validate_data_map,
 };
 use crate::seat::{EligibleSeat, SeatId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct AdmittedCaseData(DataMap);
@@ -292,6 +294,7 @@ pub(in crate::case) enum PendingEffect {
         value: ExactJson,
     },
     OpenChild {
+        spec_version: CasesHash,
         parent_case_id: CaseId,
         parent_step: StepName,
         protocol: ProtocolName,
@@ -309,6 +312,7 @@ pub(in crate::case) enum PendingEffect {
         rendered: String,
     },
     OpenForMiss {
+        spec_version: CasesHash,
         case_id: CaseId,
         message: FactId,
         attempt: Attempt,
@@ -345,8 +349,191 @@ impl PendingEffect {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ChildOpenPolicy<'a> {
+    pub adopted: Option<&'a CasesSpec>,
+    pub rule_version: RuleVersion,
+}
+
+pub(super) struct ChildOpenTarget<'a> {
+    pub parent_proto: Option<&'a ProtocolSpec>,
+    pub protocol: &'a ProtocolName,
+    pub for_role: &'a RoleName,
+    pub scope_field: Option<&'a str>,
+}
+
+fn struct_has_field(spec: &CasesSpec, schema: &SchemaName, field: &str) -> bool {
+    let mut cur = spec.schemas().get(schema);
+    let mut seen = BTreeSet::new();
+    while let Some(TypeSchema {
+        kind: TypeSchemaKind::Ref(target),
+        ..
+    }) = cur
+    {
+        if !seen.insert(target) {
+            return false;
+        }
+        cur = spec.schemas().get(target);
+    }
+    matches!(
+        cur.map(|s| &s.kind),
+        Some(TypeSchemaKind::Struct { fields, .. }) if fields.contains_key(field)
+    )
+}
+
+fn needs_compatible_with_child(
+    needs: &[NeedSpec],
+    child_protocol: &ProtocolName,
+    child_proto: &ProtocolSpec,
+    adopted: &CasesSpec,
+) -> bool {
+    needs.iter().all(|need| match need {
+        NeedSpec::Any { of } => {
+            needs_compatible_with_child(of, child_protocol, child_proto, adopted)
+        }
+        NeedSpec::Children {
+            protocol,
+            condition,
+            filter,
+            ..
+        } if protocol.as_ref().is_none_or(|p| p == child_protocol) => {
+            let cond_ok = match condition {
+                ChildrenCondition::Ended => true,
+                ChildrenCondition::State(st) => child_proto.states.contains(st),
+                ChildrenCondition::EndedIn(fs) => child_proto.is_final(fs.as_state()),
+            };
+            let filter_ok = filter.as_ref().is_none_or(|f| {
+                struct_has_field(adopted, &child_proto.data_schema, f.child_field().as_str())
+            });
+            cond_ok && filter_ok
+        }
+        NeedSpec::Children { .. }
+        | NeedSpec::Check { .. }
+        | NeedSpec::Answer { .. }
+        | NeedSpec::Authorization(_)
+        | NeedSpec::Message { .. }
+        | NeedSpec::BoundReached { .. }
+        | NeedSpec::CasesEnded { .. } => true,
+    })
+}
+
+fn parent_children_needs_compatible(
+    parent_proto: &ProtocolSpec,
+    child_protocol: &ProtocolName,
+    child_proto: &ProtocolSpec,
+    adopted: &CasesSpec,
+) -> bool {
+    parent_proto.children.contains(child_protocol)
+        && parent_proto.steps.iter().all(|step| {
+            needs_compatible_with_child(&step.needs, child_protocol, child_proto, adopted)
+        })
+}
+
+fn resolve_scope_field(
+    admitted: &DataMap,
+    scope_field: Option<&str>,
+) -> Result<Option<NonEmptyString>, EffectProblem> {
+    scope_field
+        .map(|sf| {
+            let s = admitted
+                .get(sf)
+                .and_then(ExactJson::as_str)
+                .ok_or_else(|| format!("missing child string scope field {sf:?}"))?;
+            NonEmptyString::new(s).map_err(|e| EffectProblem::Unjustified(e.to_string()))
+        })
+        .transpose()
+}
+
+pub(super) type ResolvedChildOpen = (CasesHash, DataMap, Option<NonEmptyString>);
+
+fn try_adopt_child_open(
+    target: &ChildOpenTarget<'_>,
+    raw_data: &DataMap,
+    cases: &BTreeMap<CaseId, CaseRecord>,
+    (adopted, validators): (&CasesSpec, &ValidatorRegistry),
+) -> Option<ResolvedChildOpen> {
+    let child_proto = adopted.protocols().get(target.protocol)?;
+    if !adopted.roles().contains_key(target.for_role) {
+        return None;
+    }
+    if target.parent_proto.is_some_and(|pp| {
+        !parent_children_needs_compatible(pp, target.protocol, child_proto, adopted)
+    }) {
+        return None;
+    }
+    let admitted =
+        admit_child_open_data(child_proto, raw_data.clone(), cases, (adopted, validators))
+            .ok()?
+            .into_inner();
+    let scope = resolve_scope_field(&admitted, target.scope_field).ok()?;
+    Some((adopted.cases_hash().clone(), admitted, scope))
+}
+
+pub(super) fn resolve_child_open(
+    target: &ChildOpenTarget<'_>,
+    raw_data: DataMap,
+    cases: &BTreeMap<CaseId, CaseRecord>,
+    (parent_spec, validators): (&CasesSpec, &ValidatorRegistry),
+    policy: ChildOpenPolicy<'_>,
+) -> Result<ResolvedChildOpen, EffectProblem> {
+    if policy.rule_version.adopts_child_version()
+        && let Some(adopted) = policy.adopted
+        && adopted.cases_hash() != parent_spec.cases_hash()
+        && let Some(resolved) =
+            try_adopt_child_open(target, &raw_data, cases, (adopted, validators))
+    {
+        return Ok(resolved);
+    }
+    let child_proto = parent_spec
+        .protocols()
+        .get(target.protocol)
+        .ok_or_else(|| format!("unknown child protocol {}", target.protocol))?;
+    let admitted = admit_child_open_data(child_proto, raw_data, cases, (parent_spec, validators))
+        .map_err(EffectProblem::ChildOpen)?
+        .into_inner();
+    let scope = resolve_scope_field(&admitted, target.scope_field)?;
+    Ok((parent_spec.cases_hash().clone(), admitted, scope))
+}
+
+pub(super) fn resolve_miss_open(
+    target: &ChildOpenTarget<'_>,
+    raw_data: DataMap,
+    cases: &BTreeMap<CaseId, CaseRecord>,
+    (owner_spec, attach_spec, validators): (&CasesSpec, Option<&CasesSpec>, &ValidatorRegistry),
+    policy: ChildOpenPolicy<'_>,
+) -> Result<ResolvedChildOpen, OpenDataProblem> {
+    if !policy.rule_version.adopts_child_version() {
+        let child_proto = owner_spec.protocols().get(target.protocol).ok_or_else(|| {
+            OpenDataProblem::InvalidData(format!("unknown child protocol {}", target.protocol))
+        })?;
+        let admitted =
+            admit_child_open_data(child_proto, raw_data, cases, (owner_spec, validators))?
+                .into_inner();
+        return Ok((owner_spec.cases_hash().clone(), admitted, None));
+    }
+    let candidates = [policy.adopted, attach_spec, Some(owner_spec)];
+    let mut tried: Vec<&CasesHash> = Vec::new();
+    for spec in candidates.into_iter().flatten() {
+        if tried.contains(&spec.cases_hash()) {
+            continue;
+        }
+        tried.push(spec.cases_hash());
+        if let Some(resolved) = try_adopt_child_open(target, &raw_data, cases, (spec, validators)) {
+            return Ok(resolved);
+        }
+    }
+    if let Some(child_proto) = owner_spec.protocols().get(target.protocol) {
+        admit_child_open_data(child_proto, raw_data, cases, (owner_spec, validators))?;
+    }
+    Err(OpenDataProblem::InvalidData(format!(
+        "no spec version compatible with attachment parent for child protocol {}",
+        target.protocol
+    )))
+}
+
 pub(super) struct EffectContext<'a> {
     pub case_id: &'a CaseId,
+    pub proto: &'a ProtocolSpec,
     pub case_data: &'a DataMap,
     pub case_for_role: Option<&'a RoleName>,
     pub batch_answer: Option<&'a BatchAnswer>,
@@ -358,10 +545,11 @@ pub(super) fn recompute_step_effects(
     ctx: &EffectContext<'_>,
     cases: &BTreeMap<CaseId, CaseRecord>,
     seams: (&CasesSpec, &ValidatorRegistry),
+    policy: ChildOpenPolicy<'_>,
 ) -> Result<Vec<PendingEffect>, EffectProblem> {
     step.then
         .iter()
-        .map(|effect| recompute_one_effect(step, ctx, effect, cases, seams))
+        .map(|effect| recompute_one_effect(step, ctx, effect, cases, (seams.0, seams.1, policy)))
         .collect()
 }
 
@@ -370,7 +558,7 @@ fn recompute_one_effect(
     ctx: &EffectContext<'_>,
     effect: &EffectSpec,
     cases: &BTreeMap<CaseId, CaseRecord>,
-    (spec, validators): (&CasesSpec, &ValidatorRegistry),
+    (spec, validators, policy): (&CasesSpec, &ValidatorRegistry, ChildOpenPolicy<'_>),
 ) -> Result<PendingEffect, EffectProblem> {
     let ans = ctx.batch_answer;
     match effect {
@@ -390,7 +578,7 @@ fn recompute_one_effect(
             seat_scope_from_field,
             data_map,
         } => build_open_child(
-            (ctx.case_id, &step.name),
+            (ctx.case_id, ctx.proto, &step.name),
             (
                 protocol,
                 for_role,
@@ -399,7 +587,7 @@ fn recompute_one_effect(
             ),
             (ctx.case_data, ans),
             cases,
-            (spec, validators),
+            (spec, validators, policy),
         ),
         EffectSpec::EmitMessage {
             message_kind,
@@ -483,30 +671,23 @@ type EmitSpecTuple<'a> = (
 );
 
 fn build_open_child(
-    (parent_case_id, parent_step): (&CaseId, &StepName),
+    (parent_case_id, parent_proto, parent_step): (&CaseId, &ProtocolSpec, &StepName),
     (protocol, for_role, scope_field, data_map): ChildSpecTuple<'_>,
     (case_data, answer): (&DataMap, Option<&BatchAnswer>),
     cases: &BTreeMap<CaseId, CaseRecord>,
-    (spec, validators): (&CasesSpec, &ValidatorRegistry),
+    (spec, validators, policy): (&CasesSpec, &ValidatorRegistry, ChildOpenPolicy<'_>),
 ) -> Result<PendingEffect, EffectProblem> {
-    let child_proto = spec
-        .protocols()
-        .get(protocol)
-        .ok_or_else(|| format!("unknown child protocol {protocol}"))?;
     let raw_data = eval_arg_map(data_map, case_data, answer)?;
-    let admitted = admit_child_open_data(child_proto, raw_data, cases, (spec, validators))
-        .map_err(EffectProblem::ChildOpen)?
-        .into_inner();
-    let scope = scope_field
-        .map(|sf| {
-            let s = admitted
-                .get(sf)
-                .and_then(ExactJson::as_str)
-                .ok_or_else(|| format!("missing child string scope field {sf:?}"))?;
-            NonEmptyString::new(s).map_err(|e| EffectProblem::Unjustified(e.to_string()))
-        })
-        .transpose()?;
+    let target = ChildOpenTarget {
+        parent_proto: Some(parent_proto),
+        protocol,
+        for_role,
+        scope_field,
+    };
+    let (spec_version, admitted, scope) =
+        resolve_child_open(&target, raw_data, cases, (spec, validators), policy)?;
     Ok(PendingEffect::OpenChild {
+        spec_version,
         parent_case_id: parent_case_id.clone(),
         parent_step: parent_step.clone(),
         protocol: protocol.clone(),
