@@ -86,11 +86,13 @@ export const feed = defineSource({
 });
 ```
 
+This `(at, key)` cursor requires the upstream feed to publish newly visible events in strictly increasing `(at, key)` order: every event becoming visible after a poll must satisfy `(atMs, id) > (lastMs, last.key)`. Events arriving late at or below `last` (for example, key `"a"` appearing on a later poll after `"b"` at the same timestamp) are skipped; if an upstream feed can deliver late equal- or earlier-timestamp items out of order, use a monotonic upstream cursor or a lookback strategy instead of a single `(at, key)` watermark.
+
 Declare `capabilities: ["process"]` on the installation and grant `acme-feed` under `roster.grants.acme.process`. Process grants compare whole `argv` elements rather than string prefixes, so passing `options.url` as one argument requires granting the exact configured URL.
 
 ## 3. Prove it with the source contract
 
-Save a Node test module (`source.test.ts`), separate from the QuickJS installation module, and run [`checkSource`](../reference/contract.md#checksource) across 3 clock ticks with 3 equal-timestamp events (including mixed millisecond precision), `invalidOptions`, and fake powers ([The contract](../reference/sources.md#the-contract)). Sorting by `(atMs, id)` and filtering with `atMs > lastMs || (atMs === lastMs && id > last.key)` advances the cursor monotonically so each equal-timestamp sibling is emitted exactly once. To verify case opening and cursor deduplication in a scenario, see [In a scenario](../reference/sources.md#in-a-scenario).
+Save a Node test module (`source.test.ts`), separate from the QuickJS installation module, and run [`checkSource`](../reference/contract.md#checksource) across 3 clock ticks with 3 equal-timestamp events arriving in key order (`a`, `b`, `c`, including mixed millisecond precision), `invalidOptions`, and fake powers ([The contract](../reference/sources.md#the-contract)). Under that upstream ordering guarantee, sorting each poll by `(atMs, id)` and filtering with `atMs > lastMs || (atMs === lastMs && id > last.key)` advances the cursor monotonically so each equal-timestamp sibling is emitted once. To verify case opening and cursor deduplication in a scenario, see [In a scenario](../reference/sources.md#in-a-scenario).
 
 ```ts
 // fold-start

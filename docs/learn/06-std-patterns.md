@@ -51,7 +51,7 @@ A **judgment** answers a closed question across a **ladder** of seats, starting 
 In `telar/std`, pair [`choiceKind`](../reference/std.md#choicekind), [`ladder`](../reference/std.md#ladder), and [`judgmentProtocol`](../reference/std.md#judgmentprotocol) to build a judgment protocol evaluated by the standard ladder [evaluator](04-world-and-powers.md#evaluator). Each answer is recorded as a fact with its option, probability, rung, and question version. [`judgmentOverrideProtocol`](../reference/std.md#judgmentoverrideprotocol) builds a predecessor-linked override protocol (`<question>-override`) that routes a settled judgment to higher rungs; the installation explicitly opens an override case (for example via [`openChild`](../reference/spec-core.md#openchild) passing `judgment`) whenever a higher rung overrides the settled option, and the [`judgment-accuracy`](../reference/queries.md#judgment-accuracy) [query](05-versions-and-queries.md#query) measures each rung's confirmed accuracy over the [trail](01-why-telar.md#trail).
 
 ```ts
-import { answer, contract, fields, fromAnswer, openChild, protocol, role, step, t } from "telar/spec";
+import { answer, childrenEnded, contract, fields, fromAnswer, openChild, protocol, role, step, t } from "telar/spec";
 import { choiceKind, judgmentOverrideProtocol, judgmentProtocol, ladder, withRungLabels } from "telar/std";
 
 const classifier = withRungLabels(role("classifier", { view: "lineage" }), ["fast"]);
@@ -81,15 +81,20 @@ const reviewData = fields({ summary: t.string({ nonEmpty: true }) });
 
 export const splitReview = protocol("split-review", {
   data: reviewData,
-  states: ["settled", "overriding"],
+  states: ["settled", "overriding", "done"],
   start: "settled",
-  final: ["overriding"],
+  final: ["done"],
   steps: [
     step("open-override", {
       from: "settled",
       to: "overriding",
       needs: [answer(owner, dispute)],
       then: [openChild(splitOverride, { for: owner, data: { judgment: fromAnswer("judgment") } })],
+    }),
+    step("finish-override", {
+      from: "overriding",
+      to: "done",
+      needs: [childrenEnded({ protocol: splitOverride, allowEmpty: false })],
     }),
   ],
 });
