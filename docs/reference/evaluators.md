@@ -1,6 +1,6 @@
 # Evaluators
 
-An evaluator decides a computed check. A check names it with `check(id, { input, evaluator })`. When a step needs the check, the engine resolves the need's arguments, calls the evaluator, and records the answer as `check-observed` with method `computed` ([ADR 0028](../adr/0028-a-check-is-observed-from-the-world-or-computed-by-a-named-evaluator.md)).
+An [evaluator](../learn/04-world-and-powers.md#evaluator) decides a computed [check](../learn/02-protocols-and-needs.md#check). A check names it with `check(id, { input, evaluator })`; when a [step](../learn/01-why-telar.md#step) needs the check, the engine resolves the arguments, calls the evaluator, and records `check-observed` with method `computed` ([ADR 0028](../adr/0028-a-check-is-observed-from-the-world-or-computed-by-a-named-evaluator.md)). For a walkthrough, see [Write an evaluator](../guides/write-an-evaluator.md).
 
 ## Two kinds
 
@@ -16,6 +16,9 @@ The std evaluators are core vocabulary, not a seam. Replay re-proves them, so a 
 Declare it with `defineEvaluator` from `telar/spec`, list it in `defineInstallation({ evaluators })`, and name it in a check:
 
 ```ts
+import { check, defineEvaluator, defineInstallation, type Installation, type StructContract, type TypeDef } from "telar/spec";
+declare const votesInput: StructContract<"votes", { readonly votes: TypeDef<readonly boolean[]> }>;
+declare const spec: () => Installation;
 const majority = defineEvaluator({
   id: "acme/evaluator/majority/1",
   evaluate: ({ votes }) => {
@@ -27,7 +30,8 @@ const majority = defineEvaluator({
 
 const majorityCheck = check("acme.majority", { input: votesInput, evaluator: majority.id });
 
-export const acme = defineInstallation({ name: "acme", evaluators: [majority], spec: … });
+export const acme = defineInstallation({ name: "acme", evaluators: [majority], spec });
+void majorityCheck;
 ```
 
 | Field | Type | Rule |
@@ -61,3 +65,59 @@ A bundle that still declares a `check:<ns>.<name>` fill is refused when telar lo
 ## Validators are not a seam yet
 
 Validators (`telar.std/prose/1`, `telar.std/brief/1`, `telar.std/brief/2`, `telar.std/iso-utc/1`) are core vocabulary too. Replay runs them again on every answer and message payload, and core rendering uses `brief/2` to render text. Making them fillable needs a change to a core trait and a prototype. That waits for an installation that needs its own validator.
+
+## API entries
+
+### `EvaluatorError`
+```ts
+import { EvaluatorError } from "telar/spec"; EvaluatorError satisfies new (code: string, message: string) => Error & { readonly name: string; readonly code: string };
+```
+Typed refusal (`name: "EvaluatorError"`) thrown by an evaluator or [`defineEvaluator`](#defineevaluator) with `code` (such as `INVALID_EVALUATOR` or `INVALID_EVALUATION`) and `message`. See [Evaluator](../learn/04-world-and-powers.md#evaluator).
+
+### `defineEvaluator`
+```ts
+import { defineEvaluator, type Evaluation, type Evaluator, type EvaluatorArgs, type EvaluatorId } from "telar/spec"; defineEvaluator satisfies <const Id extends EvaluatorId>(input: { readonly id: Id; readonly evaluate: (args: EvaluatorArgs) => Evaluation }) => Evaluator<Id>;
+```
+Declares a frozen pure [`Evaluator`](#evaluator) from `id` (`<installation>/evaluator/<name>/<v>`) and `evaluate`; throws [`EvaluatorError`](#evaluatorerror) (`INVALID_EVALUATOR`) on a bad id. See [Evaluator](../learn/04-world-and-powers.md#evaluator).
+
+### `isValidEvaluatorId`
+```ts
+import { isValidEvaluatorId } from "telar/spec"; isValidEvaluatorId satisfies (id: string) => boolean;
+```
+Returns `true` when `id` matches `<installation>/evaluator/<name>/<v>` (lowercase alphanumeric/hyphens and positive integer version). See [Evaluator](../learn/04-world-and-powers.md#evaluator).
+
+### `AnyEvaluator`
+```ts
+import type { AnyEvaluator, Evaluator } from "telar/spec"; export const asAnyEvaluator = (e: AnyEvaluator): Evaluator => e;
+```
+Type-erased alias for [`Evaluator`](#evaluator) accepted by `defineInstallation({ evaluators })` and `checkEvaluator`. See [Evaluator](../learn/04-world-and-powers.md#evaluator).
+
+### `Evaluation`
+```ts
+import type { Evaluation } from "telar/spec"; export const asEvaluation = (e: Evaluation): { readonly holds: boolean; readonly evidence?: string } => e;
+```
+Result returned by an evaluator (`holds: boolean` and optional non-empty `evidence` string). See [Evaluator](../learn/04-world-and-powers.md#evaluator) and [Check](../learn/02-protocols-and-needs.md#check).
+
+### `Evaluator`
+```ts
+import type { Evaluation, Evaluator, EvaluatorArgs, EvaluatorId } from "telar/spec"; export const asEvaluator = <Id extends EvaluatorId>(e: Evaluator<Id>): { readonly id: Id; readonly evaluate: (args: EvaluatorArgs) => Evaluation } => e;
+```
+Declared installation evaluator interface pairing a typed [`EvaluatorId`](#evaluatorid) with a pure `evaluate(args)` function. See [Evaluator](../learn/04-world-and-powers.md#evaluator).
+
+### `EvaluatorArgs`
+```ts
+import type { EvaluatorArgs } from "telar/spec"; export const asEvaluatorArgs = (a: EvaluatorArgs): Readonly<Record<string, unknown>> => a;
+```
+Readonly argument map passed to an evaluator's `evaluate` function after the engine resolves a check's input fields. See [Check](../learn/02-protocols-and-needs.md#check) and [Evaluator](../learn/04-world-and-powers.md#evaluator).
+
+### `EvaluatorId`
+```ts
+import type { EvaluatorId } from "telar/spec"; export const asEvaluatorId = (id: EvaluatorId): `${string}/evaluator/${string}/${number}` => id;
+```
+Template literal string type `<installation>/evaluator/<name>/<v>` identifying an installation evaluator. See [Evaluator](../learn/04-world-and-powers.md#evaluator).
+
+### `StdEvaluatorId`
+```ts
+import type { StdEvaluatorId } from "telar/spec"; export const asStdEvaluatorId = (id: StdEvaluatorId): `telar.std/${string}/${number}` => id;
+```
+Template literal string type `telar.std/<name>/<v>` identifying a built-in Rust evaluator (`telar.std/ladder/1`, `telar.std/compare/1`). See [Evaluator](../learn/04-world-and-powers.md#evaluator).
