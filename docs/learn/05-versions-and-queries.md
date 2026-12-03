@@ -12,7 +12,7 @@ Each instance owns three per-instance XDG folders separated by durability: `conf
 
 A **Home Repo** is a person's own repository of context ([ADR 0042](../adr/0042-a-team-writes-telar-config-ts-and-telar-locks-and-homes-the-installation.md), [ADR 0051](../adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)).
 
-It holds `telar.config.ts` and `telar.lock` ([The lock](../reference/lock.md)) beside the person's instructions, docs, and skills. `telar` reads the Home Repo and never writes its instructions. Ordinary CLI resolution picks the [instance](#instance) in order from `-i`/`--instance`, `TELAR_SEAT`, `telar.config.ts` walking up from the working directory, or the default chosen with `telar use`. On seat verbs (`telar show`, `telar read`, `telar answer`), a qualified `--seat <instance>/<seat>` bypasses ordinary resolution and supplies both instance and seat directly (refused if `TELAR_SEAT` conflicts). When neither `--seat` nor `TELAR_SEAT` names a seat, seat verbs resolve the instance first and then look for a matching [runner](04-world-and-powers.md#runner) `identity` inside it ([Seat runners](../reference/runners.md#shape)).
+It holds `telar.config.ts` and `telar.lock` ([The lock](../reference/lock.md)) beside the person's instructions, docs, and skills. `telar` reads the Home Repo and never writes its instructions. Ordinary CLI resolution picks the [instance](#instance) in order from `-i`/`--instance`, `TELAR_SEAT`, `telar.config.ts` walking up from the working directory, or the default chosen with [`telar use`](../reference/cli.md#telar-use). On seat verbs ([`telar show`](../reference/cli.md#telar-show), [`telar read`](../reference/cli.md#telar-read), [`telar answer`](../reference/cli.md#telar-answer)), a qualified `--seat <instance>/<seat>` bypasses ordinary resolution and supplies both instance and seat directly (refused if `TELAR_SEAT` conflicts). When neither `--seat` nor `TELAR_SEAT` names a seat, seat verbs resolve the instance first and then look for a matching [runner](04-world-and-powers.md#runner) `identity` inside it ([Seat runners](../reference/runners.md#shape)).
 
 ## Granted root
 
@@ -27,7 +27,7 @@ A **version** is one state of an [installation](01-why-telar.md#installation)'s 
 - **Cases part** ([protocols](01-why-telar.md#protocol), [classes](02-protocols-and-needs.md#class), [schemas](02-protocols-and-needs.md#schema), [effects](02-protocols-and-needs.md#effect)): every fact on the [trail](01-why-telar.md#trail) carries its cases hash, and an open [case](01-why-telar.md#case) stays pinned to the cases version it started on until it closes.
 - **Roster part** (seating, caps, and [grants](04-world-and-powers.md#powers-and-grants)): applies to every open case at once so revoking a grant or changing a seat reaches active work immediately.
 
-An installation's optional live `rules` sit outside both hashes, stored once in the trail's rules-artifact table ([Trail](../reference/trail.md#storage-and-tables)) and tracked by `rules-adopted` facts so every case sees the current rules immediately.
+An installation's optional live `rules` sit outside both hashes so every case sees the current rules immediately; see [Trail](../reference/trail.md#storage-and-tables) for how rules are persisted.
 
 ## Migration
 
@@ -39,20 +39,13 @@ A migration must be total or it is refused, and it is removed once no open case 
 
 **Adoption** makes a [version](#version) govern new [cases](01-why-telar.md#case) by recording `spec-adopted` on the [trail](01-why-telar.md#trail) ([ADR 0008](../adr/0008-a-version-is-a-content-hash-and-open-cases-end-on-theirs.md)).
 
-Before each pass, `telar host` auto-adopts compatible changes to `telar.config.ts` and `telar.lock` from the [Home Repo](#home-repo), and `telar check` previews compatibility beforehand. Reverting an adoption sends new cases back to the previous version without needing a backward [migration](#migration), because open cases follow [version](#version) pinning.
-
-<details>
-<summary>Aside: live-reload compatibility checks</summary>
-
-When configuration or lock files change on disk, `telar host` re-admits the `(cases, roster, rules)` tuple against open cases ([Running the host](../reference/host.md#live-reload-and-auto-adoption)). Incompatible changes (such as altering a [send hook](03-roles-seats-and-views.md#send-hook) or displacing an active seat with no cleanup route) refuse with `ADOPTION_REFUSED` and leave the trail unchanged.
-
-</details>
+Reverting an adoption sends new cases back to the previous version without needing a backward [migration](#migration), because open cases follow [version](#version) pinning. For automatic adoption on file changes and compatibility checks with [`telar host`](../reference/cli.md#telar-host) and [`telar check`](../reference/cli.md#telar-check), see [Live reload and auto-adoption](../reference/host.md#live-reload-and-auto-adoption).
 
 ## Query
 
 A **query** reads an [instance](#instance)'s [trail](01-why-telar.md#trail) ([Trail](../reference/trail.md)) through a single read-only SQL `SELECT` statement with a synchronous Standard Schema v1 row decoder ([ADR 0038](../adr/0038-telar-runs-the-queries-an-installation-declares.md)).
 
-Declare a query with [`defineQuery`](../reference/queries.md) and list it in the installation. Queries can read [`facts`](../reference/trail.md#facts) and spec-artifact tables ([Trail](../reference/trail.md#storage-and-tables)) alongside the computed [read-model tables](../reference/queries.md#the-read-model) (cases, debts, and clock). When run under a [seat](03-roles-seats-and-views.md#seat), a query sees only the cases permitted by that seat's [view](03-roles-seats-and-views.md#view) ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md)).
+Declare a query with [`defineQuery`](../reference/queries.md#definequery) and list it in the installation. Queries can read [`facts`](../reference/trail.md#facts) and spec-artifact tables ([Trail](../reference/trail.md#storage-and-tables)) alongside the computed [read-model tables](../reference/queries.md#the-read-model) (cases, debts, and clock). When run under a [seat](03-roles-seats-and-views.md#seat), a query sees only the cases permitted by that seat's [view](03-roles-seats-and-views.md#view) ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md)).
 
 ```ts
 import { defineQuery, type QueryRowSchema, type StandardSchema } from "telar/spec";

@@ -2,16 +2,21 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { bindCase, scenario } from "../src/scenario.js";
 import {
   SpecCompileError,
   ack,
+  answer,
+  childrenEnded,
   compile,
   contract,
   defineClass,
   fields,
+  fromAnswer,
   guide,
   installation,
   message,
+  openChild,
   protocol,
   protocolRef,
   role,
@@ -41,7 +46,7 @@ import {
   verdictContract,
   withRungLabels,
 } from "../src/std.js";
-import { REPO_ROOT, admitWithTelar } from "./telar-bin.js";
+import { REPO_ROOT, admitWithTelar, runScenarioWithTelar } from "./telar-bin.js";
 
 function canonicalize(value: unknown): string {
   if (value === null || typeof value !== "object") {
@@ -476,5 +481,136 @@ describe("telar/std protocols (judgment + override, brief, ack, reading, plan)",
         }),
       ).toThrow(SpecCompileError);
     }
+  });
+
+  it("opens a judgmentOverrideProtocol child from a non-final state and closes the parent after override ends", () => {
+    const classifier = withRungLabels(role("classifier", { view: "lineage" }), ["fast"]);
+    const owner = withRungLabels(role("owner", { view: "all" }), ["final"]);
+    const ops = defineClass("ops", { authorized: [owner] });
+    const policy = ladder([{ role: classifier, label: "fast", threshold: 0.85 }], {
+      role: owner,
+      label: "final",
+    });
+
+    const splitJudgment = judgmentProtocol({
+      question: "split-change",
+      questionVersion: "1",
+      input: t.struct({ summary: t.string({ nonEmpty: true }) }),
+      kind: choiceKind({ options: ["one", "split"] }),
+      ...policy,
+    });
+
+    const splitOverride = judgmentOverrideProtocol({
+      question: "split-change",
+      outcomes: ["one", "split"],
+      rungs: policy.rungs,
+    });
+    expect(splitOverride).toBeDefined();
+    if (splitOverride === undefined) return;
+
+    const dispute = contract("dispute-split", { judgment: t.string({ nonEmpty: true }) });
+    const reviewData = fields({ summary: t.string({ nonEmpty: true }) });
+
+    const splitReview = protocol("split-review", {
+      data: reviewData,
+      states: ["settled", "overriding", "done"],
+      start: "settled",
+      final: ["done"],
+      steps: [
+        step("open-override", {
+          from: "settled",
+          to: "overriding",
+          needs: [answer(owner, dispute)],
+          then: [
+            openChild(splitOverride, { for: owner, data: { judgment: fromAnswer("judgment") } }),
+          ],
+        }),
+        step("finish-override", {
+          from: "overriding",
+          to: "done",
+          needs: [childrenEnded({ protocol: splitOverride, allowEmpty: false })],
+        }),
+      ],
+    });
+
+    const spec = compile(
+      installation({
+        name: "split-override-flow",
+        roles: [classifier, owner],
+        classes: [ops],
+        root: splitReview,
+        protocols: [splitReview, splitJudgment.protocol, splitOverride],
+        roster: {
+          seating: {},
+          bindings: { owner: { by: "all" } },
+          caps: {},
+          grants: {},
+        },
+      }),
+    );
+
+    const sc = scenario({
+      id: "std/judgment-override-child",
+      title: "a non-final parent opens a judgment override child and closes once it ends",
+      spec,
+      world: { clockStart: "2026-01-01T00:00:00Z" },
+    })
+      .open("$j", {
+        protocol: splitJudgment.protocol,
+        data: {
+          question: "split-change",
+          questionVersion: "1",
+          outcomes: ["one", "split"],
+          input: { summary: "Refactor parser" },
+        },
+      })
+      .open("$r", { protocol: splitReview, data: { summary: "Refactor parser" } })
+      .bindSeat("$fast", {
+        binding: "case",
+        role: classifier,
+        case: "$j",
+        labels: { rung: "fast" },
+      })
+      .bindSeat("$final", { binding: "all", role: owner, labels: { rung: "final" } })
+      .answer(
+        {
+          case: "$j",
+          seat: "$fast",
+          payload: {
+            option: "one",
+            probability: 0.95,
+            cost: 0.01,
+            rationale: "Single cohesive module",
+          },
+        },
+        { expect: { states: { $j: "settled-one" }, data: { $j: { settledRungIndex: 0 } } } },
+      )
+      .answer(
+        { case: "$r", seat: "$final", payload: { judgment: "$j" } },
+        {
+          bind: { $ov: bindCase(splitOverride) },
+          expect: {
+            states: { $r: "overriding", $ov: "overriding-0" },
+            phases: { $r: "open", $ov: "open" },
+          },
+        },
+      )
+      .answer(
+        {
+          case: "$ov",
+          seat: "$final",
+          payload: { option: "split", rationale: "Touches two independent crates" },
+        },
+        {
+          expect: {
+            states: { $ov: "overridden", $r: "done" },
+            phases: { $ov: "closed", $r: "closed" },
+            data: { $ov: { option: "split" } },
+          },
+        },
+      )
+      .build();
+
+    expect(runScenarioWithTelar(sc)).toContain("PASS");
   });
 });
