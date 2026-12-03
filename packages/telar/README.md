@@ -10,6 +10,14 @@ pnpm add -D telar@npm:@aitoroses/telar@<version>
 
 > Note for repositories using `oxlint` with `unicorn`: disable `"unicorn/no-thenable": "off"` so steps can write `then: [...]` without `[THEN]` shims (`then` is an array of effects, not a Promise).
 
+## Documentation
+
+Canonical documentation lives in [docs/README.md](../../docs/README.md):
+
+- `telar/spec`: [Spec core](../../docs/reference/spec-core.md), [Spec schema and values](../../docs/reference/spec-schema.md), [Spec types](../../docs/reference/spec-types.md), [Spec wire types](../../docs/reference/spec-wire-types.md)
+- `telar/std`: [Standard library values](../../docs/reference/std.md), [Standard library types](../../docs/reference/std-types.md)
+- `telar/scenario`: [Scenario values](../../docs/reference/scenario.md), [Scenario types](../../docs/reference/scenario-types.md)
+
 ## One example per construct
 
 ### 1. Type language (`t`) and named `contract`

@@ -10,7 +10,7 @@ Write a pure installation evaluator for a computed [check](../learn/02-protocols
 
 ## 1. Declare the evaluator
 
-Declare the evaluator with [`defineEvaluator`](../reference/evaluators.md#declare-an-installation-evaluator). Throw [`EvaluatorError`](../reference/evaluators.md#declare-an-installation-evaluator) for arguments it cannot judge. See [Evaluators](../reference/evaluators.md#declare-an-installation-evaluator) for purity, replay trust, return shape, and why std's [`ladder`](../reference/evaluators.md#two-kinds) and `compare` stay in Rust ([Two kinds](../reference/evaluators.md#two-kinds)).
+Declare the evaluator with [`defineEvaluator`](../reference/evaluators.md#declare-an-installation-evaluator). Throw [`EvaluatorError`](../reference/evaluators.md#declare-an-installation-evaluator) for arguments it cannot judge. See [Evaluators](../reference/evaluators.md#declare-an-installation-evaluator) for purity, replay trust, return shape, and why std's [`ladder`](../reference/std.md#ladder) and `compare` stay in Rust ([Two kinds](../reference/evaluators.md#two-kinds)).
 
 ```ts
 import { defineEvaluator } from "telar/spec";
