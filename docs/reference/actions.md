@@ -35,7 +35,7 @@ export const acme = defineInstallation({ name: "acme", actions: [deploy], capabi
 | `reversible` | boolean | No | Marks whether the action can be reverted (defaults to `false`) |
 | `guide` | guide template | No | Renders context text for the action |
 
-A protocol step invokes an action inside `then` by calling the handle (`deploy({ ... })`). When the step runs, the engine validates the evaluated arguments against `input` and appends an `action-requested` fact. `telar host` runs each pending action and appends an `action-completed` fact. See [Trail](trail.md) for both fact payloads. A host that stops between the effect and the record runs the action again, so `run` must give the same kind of outcome for the same input. `checkAction` from `telar/contract` tests that, and the rest of what the host relies on. See [Write an action](../how-to/write-an-action.md).
+A protocol step invokes an action inside `then` by calling the handle (`deploy({ ... })`). When the step runs, the engine validates the evaluated arguments against `input` and appends an `action-requested` fact. `telar host` runs each pending action and appends an `action-completed` fact. See [Trail](trail.md) for both fact payloads. A host that stops between the effect and the record runs the action again, so `run` must give the same kind of outcome for the same input. `checkAction` from `telar/contract` tests that, and the rest of what the host relies on. See [Write an action](../guides/write-an-action.md).
 
 In scenarios (`telar check` and `telar test`), `world.actions` supplies stub return values for called actions instead of running them.
 

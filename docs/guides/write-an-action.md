@@ -1,0 +1,155 @@
+# Write an action
+
+Write an idempotent [action](../learn/02-protocols-and-needs.md#action) that creates a git tag, prove it with [`checkAction`](../reference/actions.md#declare-an-action), and wire it into an [installation](../learn/01-why-telar.md#installation) with process grants.
+
+## What it assumes
+
+- [01. Why telar](../learn/01-why-telar.md) — installations, cases, protocols, and steps.
+- [02. Protocols and needs](../learn/02-protocols-and-needs.md) — contracts, roles, classes, effects, and actions.
+- [Build an installation](../quickstart/build-an-installation.md#4-build-a-release-bundle) — the `telar` SDK alias installed and Node 22.18+ (or 24+) to run TypeScript contract proofs.
+
+## 1. Declare the action
+
+Declare the [action](../learn/02-protocols-and-needs.md#action) with [`defineAction`](../reference/actions.md#declare-an-action), input and output [contracts](../learn/02-protocols-and-needs.md#contract), and [`ActionError`](../reference/actions.md#error-codes) refusals. Check whether the tag already points at the intended commit so a host retry gives the same outcome ([Declare an action](../reference/actions.md#declare-an-action)).
+
+```ts
+import { ActionError, contract, defineAction, t } from "telar/spec";
+
+export const tag = defineAction({
+  id: "acme/action/tag/1",
+  input: contract("tag-in", { repoDir: t.string({ nonEmpty: true }), name: t.string({ nonEmpty: true }), commit: t.string({ nonEmpty: true }) }),
+  output: contract("tagged", { name: t.string() }),
+  run: ({ repoDir, name, commit }, powers) => {
+    if (name.startsWith("-") || commit.startsWith("-")) throw new ActionError("INVALID_INPUT", "flag-like argument");
+    const want = powers.process({ executable: "git", args: ["rev-parse", "--verify", `${commit}^{commit}`], cwd: repoDir });
+    if (want.exitCode !== 0) throw new ActionError("GIT_COMMAND_FAILED", want.stderr.trim());
+    const sha = want.stdout.trim();
+    const existing = powers.process({ executable: "git", args: ["rev-parse", "--verify", `refs/tags/${name}^{commit}`], cwd: repoDir });
+    if (existing.exitCode === 0 && existing.stdout.trim() === sha) return { name };
+    if (existing.exitCode === 0) throw new ActionError("TAG_CONFLICT", `tag ${name} points to ${existing.stdout.trim()}`);
+    const out = powers.process({ executable: "git", args: ["tag", name, sha], cwd: repoDir });
+    if (out.exitCode !== 0) throw new ActionError("GIT_COMMAND_FAILED", out.stderr.trim());
+    return { name };
+  },
+});
+```
+
+## 2. Prove it with the action contract
+
+Save a Node test module (`action.test.ts`), separate from the QuickJS installation module, and run [`checkAction`](../reference/actions.md#declare-an-action) with a stateful fake so its repeat call exercises retrying after the tag exists ([Actions](../reference/actions.md#declare-an-action)).
+
+```ts
+// fold-start
+import assert from "node:assert/strict";
+import { checkAction } from "telar/contract";
+import { fakeFiles, fakeRead, type RunnableAction, type WorldPowers } from "telar/spec";
+const out = (exitCode: number, stdout = "", stderr = "") => ({ exitCode, stdout, stderr, startedAt: "2026-01-01T00:00:00Z", endedAt: "2026-01-01T00:00:01Z" });
+const git = (initial: readonly (readonly [string, string])[] = []): WorldPowers => {
+  const tags = new Map(initial);
+  return {
+    roots: {}, files: fakeFiles(), read: fakeRead(), network: () => { throw new Error("unused"); },
+    process: ({ args = [] }) => {
+      const [cmd, a1 = "", a2 = ""] = args;
+      if (cmd === "rev-parse") {
+        if (a2.startsWith("refs/tags/")) { const hit = tags.get(a2.slice(10, -9)); return hit === undefined ? out(128, "", "fatal: missing") : out(0, `${hit}\n`); }
+        return a2.startsWith("bad") ? out(128, "", "fatal: unknown") : out(0, `${a2.slice(0, -9)}\n`);
+      }
+      if (tags.has(a1)) return out(128, "", "fatal: tag exists");
+      tags.set(a1, a2);
+      return out(0);
+    },
+  };
+};
+// fold-end
+export function proveTag(action: RunnableAction): void {
+  assert.deepEqual(checkAction(action, { cases: [
+    { input: { repoDir: "repo", name: "v1", commit: "aaa" }, powers: git() },
+    { input: { repoDir: "repo", name: "v1", commit: "bbb" }, powers: git([["v1", "aaa"]]), code: "TAG_CONFLICT" },
+    { input: { repoDir: "repo", name: "v1", commit: "bad" }, powers: git(), code: "GIT_COMMAND_FAILED" },
+    { input: { repoDir: "repo", name: "--force", commit: "aaa" }, powers: git(), code: "INVALID_INPUT" },
+  ] }), []);
+}
+```
+
+## 3. Wire it and grant powers
+
+List the action and any [`stdActions`](../reference/actions.md#std-actions) a [step](../learn/01-why-telar.md#step) calls in the [installation](../learn/01-why-telar.md#installation), declare `capabilities: ["process"]`, and grant each executable under `roster.grants` ([Admission](../reference/actions.md#admission), [Grants and secrets](../reference/actions.md#grants-and-secrets), [Error codes](../reference/actions.md#error-codes)).
+
+```ts
+// fold-start
+import { defineClass, defineInstallation, installation, protocol, role, step, type RunnableAction } from "telar/spec";
+import { stdActions } from "telar/std";
+const lead = role("lead", { view: "all" });
+const ops = defineClass("ops", { authorized: [lead] });
+const root = protocol("root", { data: {}, states: ["open", "done"], start: "open", final: ["done"], steps: [step("close", { from: "open", to: "done" })] });
+// fold-end
+export const wireAcme = (tagAction: RunnableAction) => defineInstallation({
+  name: "acme", actions: [tagAction, stdActions.gitFetch], capabilities: ["process"],
+  spec: ({ name }) => installation({
+    name, roles: [lead], classes: [ops], root, protocols: [root],
+    roster: { seating: {}, caps: {}, grants: {
+      acme: { process: [{ executable: "git", argsPrefix: ["rev-parse", "--verify"] }, { executable: "git", argsPrefix: ["tag"] }] },
+      "telar.std": { process: [{ executable: "git", argsPrefix: ["fetch"] }] },
+    } },
+  }),
+});
+```
+
+## Complete result
+
+Save `installation.ts` with the plugin entry points (`declare` and `call`) and no Node-only imports:
+
+```ts
+// fold-start
+import { ActionError, contract, defineAction, defineClass, defineInstallation, fields, installation, protocol, role, step, t } from "telar/spec";
+import { stdActions } from "telar/std";
+const lead = role("lead", { view: "all" });
+const ops = defineClass("ops", { authorized: [lead] });
+const releaseData = fields({ repoDir: t.string({ nonEmpty: true }), name: t.string({ nonEmpty: true }), commit: t.string({ nonEmpty: true }) });
+// fold-end
+export const tag = defineAction({
+  id: "acme/action/tag/1",
+  input: contract("tag-in", { repoDir: t.string({ nonEmpty: true }), name: t.string({ nonEmpty: true }), commit: t.string({ nonEmpty: true }) }),
+  output: contract("tagged", { name: t.string() }),
+  run: ({ repoDir, name, commit }, powers) => {
+    if (name.startsWith("-") || commit.startsWith("-")) throw new ActionError("INVALID_INPUT", "flag-like argument");
+    const want = powers.process({ executable: "git", args: ["rev-parse", "--verify", `${commit}^{commit}`], cwd: repoDir });
+    if (want.exitCode !== 0) throw new ActionError("GIT_COMMAND_FAILED", want.stderr.trim());
+    const sha = want.stdout.trim();
+    const existing = powers.process({ executable: "git", args: ["rev-parse", "--verify", `refs/tags/${name}^{commit}`], cwd: repoDir });
+    if (existing.exitCode === 0 && existing.stdout.trim() === sha) return { name };
+    if (existing.exitCode === 0) throw new ActionError("TAG_CONFLICT", `tag ${name} points to ${existing.stdout.trim()}`);
+    const out = powers.process({ executable: "git", args: ["tag", name, sha], cwd: repoDir });
+    if (out.exitCode !== 0) throw new ActionError("GIT_COMMAND_FAILED", out.stderr.trim());
+    return { name };
+  },
+});
+const release = protocol("release", {
+  data: releaseData, states: ["open", "done"], start: "open", final: ["done"],
+  steps: [step("tag", { from: "open", to: "done", then: [tag({ repoDir: releaseData.repoDir, name: releaseData.name, commit: releaseData.commit })] })],
+});
+export const acme = defineInstallation({
+  name: "acme", actions: [tag, stdActions.gitFetch], capabilities: ["process"],
+  spec: ({ name }) => installation({
+    name, roles: [lead], classes: [ops], root: release, protocols: [release],
+    roster: { seating: {}, caps: {}, grants: {
+      acme: { process: [{ executable: "git", argsPrefix: ["rev-parse", "--verify"] }, { executable: "git", argsPrefix: ["tag"] }] },
+      "telar.std": { process: [{ executable: "git", argsPrefix: ["fetch"] }] },
+    } },
+  }),
+});
+export const { declare, call } = acme;
+```
+
+Initialize `telar.config.ts`, check the installation, and run the Node contract proof (`action.test.ts` from step 2) separately:
+
+```sh
+telar init ./installation.ts
+cat <<'EOF' > telar.config.ts
+import { "acme" as installation } from "./installation.ts";
+
+export default installation.config({ name: "acme" });
+EOF
+telar check
+node --input-type=module -e 'import { tag } from "./installation.ts"; import { proveTag } from "./action.test.ts"; proveTag(tag);'
+```
