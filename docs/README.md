@@ -41,6 +41,7 @@ Contracts and CLI surfaces for operating and extending telar.
 - [Spec core](reference/spec-core.md)
 - [Spec schema and values](reference/spec-schema.md)
 - [Spec types](reference/spec-types.md)
+- [Spec wire types](reference/spec-wire-types.md)
 - [Running the host](reference/host.md)
 - [The lock](reference/lock.md)
 - [Trail](reference/trail.md)
