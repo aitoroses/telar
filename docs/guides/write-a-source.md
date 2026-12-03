@@ -1,6 +1,6 @@
 # Write a source
 
-Wire std's [`schedule`](../reference/sources.md#std-source-telarstdsourceschedule1) source, write a custom source with [`defineSource`](../reference/sources.md#shape), and prove it with [`checkSource`](../reference/contract.md#checksource).
+Wire std's [`schedule`](../reference/sources.md#schedule) source, write a custom source with [`defineSource`](../reference/sources.md#definesource), and prove it with [`checkSource`](../reference/contract.md#checksource).
 
 ## What it assumes
 
@@ -10,7 +10,7 @@ Wire std's [`schedule`](../reference/sources.md#std-source-telarstdsourceschedul
 
 ## 1. Wire std's schedule source
 
-List [`schedule`](../reference/sources.md#std-source-telarstdsourceschedule1) in `installation.ts` with the plugin entry points (`declare` and `call`), then configure an instance in `telar.config.ts` with a default export. The configuration's `sources` map is typed by [`SourcesFor`](../reference/spec-types.md#sourcesfor) so invalid options or clashing `opens.data` keys fail typechecking ([Team config](../reference/sources.md#team-config)).
+List [`schedule`](../reference/sources.md#schedule) in `installation.ts` with the plugin entry points (`declare` and `call`), then configure an instance in `telar.config.ts` with a default export. The configuration's `sources` map is typed by [`SourcesFor`](../reference/spec-types.md#sourcesfor) so invalid options or clashing `opens.data` keys fail typechecking ([Team config](../reference/sources.md#team-config)).
 
 ```ts
 // fold-start
@@ -52,7 +52,7 @@ telar query cases
 
 ## 2. Write a custom source
 
-Declare Standard Schemas for `options` and each `event` field, and pass them to [`defineSource`](../reference/sources.md#shape). Return stable `key` values, ISO-UTC `at` timestamps no later than `now`, and decoded `data`, throwing [`SourceError`](../reference/sources.md#refusals) on unrecoverable failures. In QuickJS (which has no `Date`), use [`parseIsoUtc`](../reference/spec-core.md#parseisoutc), [`formatIsoUtc`](../reference/spec-core.md#formatisoutc), and [`zoneOffset`](../reference/spec-core.md#zoneoffset).
+Declare Standard Schemas for `options` and each `event` field, and pass them to [`defineSource`](../reference/sources.md#definesource). Return stable `key` values, ISO-UTC `at` timestamps no later than `now`, and decoded `data`, throwing [`SourceError`](../reference/sources.md#sourceerror) on unrecoverable failures. In QuickJS (which has no `Date`), use [`parseIsoUtc`](../reference/spec-core.md#parseisoutc), [`formatIsoUtc`](../reference/spec-core.md#formatisoutc), and [`zoneOffset`](../reference/spec-core.md#zoneoffset).
 
 ```ts
 import { defineSource, formatIsoUtc, parseIsoUtc, SourceError, type StandardSchema } from "telar/spec";
@@ -72,13 +72,16 @@ export const feed = defineSource({
     const out = powers.process({ executable: "acme-feed", args: [options.url] });
     if (out.exitCode !== 0) throw new SourceError("FEED_UNREADABLE", out.stderr.trim());
     const parsed: unknown = JSON.parse(out.stdout);
-    return (Array.isArray(parsed) ? parsed : []).flatMap((entry: unknown) => {
+    const items = (Array.isArray(parsed) ? parsed : []).flatMap((entry: unknown) => {
       if (typeof entry !== "object" || entry === null) return [];
       const [id, at, title] = [Reflect.get(entry, "id"), Reflect.get(entry, "at"), Reflect.get(entry, "title")];
       const atMs = typeof at === "string" ? parseIsoUtc(at) : undefined;
-      return typeof id === "string" && atMs !== undefined && typeof title === "string" && atMs <= nowMs && (lastMs === undefined || (atMs >= lastMs && id !== last?.key))
-        ? [{ key: id, at: formatIsoUtc(atMs), data: { title } }] : [];
+      if (typeof id !== "string" || atMs === undefined || typeof title !== "string" || atMs > nowMs) return [];
+      if (last !== undefined && lastMs !== undefined && !(atMs > lastMs || (atMs === lastMs && id > last.key))) return [];
+      return [{ atMs, key: id, at: formatIsoUtc(atMs), data: { title } }];
     });
+    items.sort((a, b) => a.atMs - b.atMs || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    return items.map(({ key, at, data }) => ({ key, at, data }));
   },
 });
 ```
@@ -87,24 +90,32 @@ Declare `capabilities: ["process"]` on the installation and grant `acme-feed` un
 
 ## 3. Prove it with the source contract
 
-Save a Node test module (`source.test.ts`), separate from the QuickJS installation module, and run [`checkSource`](../reference/contract.md#checksource) across a mixed-precision clock sequence with equal timestamps across two polls, `invalidOptions`, and fake powers ([The contract](../reference/sources.md#the-contract)). The `atMs >= lastMs && id !== last?.key` filter emits distinct events sharing `last.at` while the host deduplicates by `key`. To verify case opening and cursor deduplication in a scenario, see [In a scenario](../reference/sources.md#in-a-scenario).
+Save a Node test module (`source.test.ts`), separate from the QuickJS installation module, and run [`checkSource`](../reference/contract.md#checksource) across 3 clock ticks with 3 equal-timestamp events (including mixed millisecond precision), `invalidOptions`, and fake powers ([The contract](../reference/sources.md#the-contract)). Sorting by `(atMs, id)` and filtering with `atMs > lastMs || (atMs === lastMs && id > last.key)` advances the cursor monotonically so each equal-timestamp sibling is emitted exactly once. To verify case opening and cursor deduplication in a scenario, see [In a scenario](../reference/sources.md#in-a-scenario).
 
 ```ts
 // fold-start
 import assert from "node:assert/strict";
 import { checkSource } from "telar/contract";
 import { fakeFiles, fakeRead, type AnySource, type WorldPowers } from "telar/spec";
-const firstPoll = JSON.stringify([{ id: "a", at: "2026-12-01T09:00:00Z", title: "first" }]);
-const secondPoll = JSON.stringify([
+const tick1 = JSON.stringify([{ id: "a", at: "2026-12-01T09:00:00Z", title: "first" }]);
+const tick2 = JSON.stringify([
+  { id: "b", at: "2026-12-01T09:00:00.000Z", title: "second" },
   { id: "a", at: "2026-12-01T09:00:00Z", title: "first" },
-  { id: "b", at: "2026-12-01T09:00:00.000Z", title: "same-instant" },
-  { id: "c", at: "2026-12-01T09:00:00.250Z", title: "later" },
+]);
+const tick3 = JSON.stringify([
+  { id: "c", at: "2026-12-01T09:00:00Z", title: "third" },
+  { id: "a", at: "2026-12-01T09:00:00Z", title: "first" },
+  { id: "b", at: "2026-12-01T09:00:00.000Z", title: "second" },
 ]);
 const makePowers = (): WorldPowers => {
   let calls = 0;
   return {
     roots: {}, files: fakeFiles(), read: fakeRead(), network: () => { throw new Error("unused"); },
-    process: () => ({ exitCode: 0, stdout: ++calls <= 2 ? firstPoll : secondPoll, stderr: "", startedAt: "2026-12-01T00:00:00Z", endedAt: "2026-12-01T00:00:01Z" }),
+    process: () => {
+      calls += 1;
+      const stdout = calls <= 2 ? tick1 : calls <= 4 ? tick2 : tick3;
+      return { exitCode: 0, stdout, stderr: "", startedAt: "2026-12-01T00:00:00Z", endedAt: "2026-12-01T00:00:01Z" };
+    },
   };
 };
 // fold-end
@@ -146,13 +157,16 @@ export const feed = defineSource({
     const out = powers.process({ executable: "acme-feed", args: [options.url] });
     if (out.exitCode !== 0) throw new SourceError("FEED_UNREADABLE", out.stderr.trim());
     const parsed: unknown = JSON.parse(out.stdout);
-    return (Array.isArray(parsed) ? parsed : []).flatMap((entry: unknown) => {
+    const items = (Array.isArray(parsed) ? parsed : []).flatMap((entry: unknown) => {
       if (typeof entry !== "object" || entry === null) return [];
       const [id, at, title] = [Reflect.get(entry, "id"), Reflect.get(entry, "at"), Reflect.get(entry, "title")];
       const atMs = typeof at === "string" ? parseIsoUtc(at) : undefined;
-      return typeof id === "string" && atMs !== undefined && typeof title === "string" && atMs <= nowMs && (lastMs === undefined || (atMs >= lastMs && id !== last?.key))
-        ? [{ key: id, at: formatIsoUtc(atMs), data: { title } }] : [];
+      if (typeof id !== "string" || atMs === undefined || typeof title !== "string" || atMs > nowMs) return [];
+      if (last !== undefined && lastMs !== undefined && !(atMs > lastMs || (atMs === lastMs && id > last.key))) return [];
+      return [{ atMs, key: id, at: formatIsoUtc(atMs), data: { title } }];
     });
+    items.sort((a, b) => a.atMs - b.atMs || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    return items.map(({ key, at, data }) => ({ key, at, data }));
   },
 });
 export const acme = defineInstallation({

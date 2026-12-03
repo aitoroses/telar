@@ -48,10 +48,10 @@ export const blindReading = readingProtocol({
 
 A **judgment** answers a closed question across a **ladder** of seats, starting with the cheapest rung and escalating only when confidence falls below that rung's threshold.
 
-In `telar/std`, pair choiceKind, ladder, and judgmentProtocol to build a judgment protocol evaluated by the standard ladder [evaluator](04-world-and-powers.md#evaluator). Each answer is recorded as a fact with its option, probability, rung, and question version. When a higher rung later disagrees with a settled judgment, judgmentOverrideProtocol opens a linked override case recording the corrected option as ground truth, and the [`judgment-accuracy`](../reference/queries.md#judgment-accuracy) [query](05-versions-and-queries.md#query) measures each rung's confirmed accuracy over the [trail](01-why-telar.md#trail).
+In `telar/std`, pair [`choiceKind`](../reference/std.md#choicekind), [`ladder`](../reference/std.md#ladder), and [`judgmentProtocol`](../reference/std.md#judgmentprotocol) to build a judgment protocol evaluated by the standard ladder [evaluator](04-world-and-powers.md#evaluator). Each answer is recorded as a fact with its option, probability, rung, and question version. [`judgmentOverrideProtocol`](../reference/std.md#judgmentoverrideprotocol) builds a predecessor-linked override protocol (`<question>-override`) that routes a settled judgment to higher rungs; the installation explicitly opens an override case (for example via [`openChild`](../reference/spec-core.md#openchild) passing `judgment`) whenever a higher rung overrides the settled option, and the [`judgment-accuracy`](../reference/queries.md#judgment-accuracy) [query](05-versions-and-queries.md#query) measures each rung's confirmed accuracy over the [trail](01-why-telar.md#trail).
 
 ```ts
-import { role, t } from "telar/spec";
+import { answer, contract, fields, fromAnswer, openChild, protocol, role, step, t } from "telar/spec";
 import { choiceKind, judgmentOverrideProtocol, judgmentProtocol, ladder, withRungLabels } from "telar/std";
 
 const classifier = withRungLabels(role("classifier", { view: "lineage" }), ["fast"]);
@@ -73,6 +73,25 @@ export const splitOverride = judgmentOverrideProtocol({
   question: "split-change",
   outcomes: ["one", "split"],
   rungs: policy.rungs,
+});
+if (splitOverride === undefined) throw new Error("expected at least two rungs");
+
+const dispute = contract("dispute-split", { judgment: t.string({ nonEmpty: true }) });
+const reviewData = fields({ summary: t.string({ nonEmpty: true }) });
+
+export const splitReview = protocol("split-review", {
+  data: reviewData,
+  states: ["settled", "overriding"],
+  start: "settled",
+  final: ["overriding"],
+  steps: [
+    step("open-override", {
+      from: "settled",
+      to: "overriding",
+      needs: [answer(owner, dispute)],
+      then: [openChild(splitOverride, { for: owner, data: { judgment: fromAnswer("judgment") } })],
+    }),
+  ],
 });
 ```
 
@@ -110,7 +129,7 @@ export const escalation = protocol("escalation", {
 
 ## Git workspace
 
-`telar`'s engine knows nothing about Git ([ADR 0051](../adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)). Instead, [`gitWorkspace`](../reference/git-workspace.md) from `telar/std` runs in user land over the `process` [power](04-world-and-powers.md#powers-and-grants) inside [granted roots](05-versions-and-queries.md#granted-root).
+`telar`'s engine knows nothing about Git ([ADR 0051](../adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)). Instead, [`gitWorkspace`](../reference/git-workspace.md#gitworkspace) from `telar/std` runs in user land over the `process` [power](04-world-and-powers.md#powers-and-grants) inside [granted roots](05-versions-and-queries.md#granted-root).
 
 It keeps one shared bare repository per repo id, serializes `git fetch` with a per-repo ref lock, and prepares or removes an isolated worktree per [seat](03-roles-seats-and-views.md#seat) inside a [runner](04-world-and-powers.md#runner).
 
