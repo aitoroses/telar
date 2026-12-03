@@ -803,7 +803,7 @@ import type { AnswerRef } from "telar/spec";
 export const check = (v: AnswerRef<string>): { readonly kind: "answer-ref"; readonly name: string } => v;
 ```
 
-Frozen authoring reference `{ kind: "answer-ref", name }` returned by [`fromAnswer`](spec-schema.md#fromanswer) for field `name` of the step's paying answer; [`compile`](spec-core.md#compile) lowers it to the compiled wire `ArgValue` `{ $answer: name }`. See [Effect](../learn/02-protocols-and-needs.md#effect).
+Frozen authoring reference `{ kind: "answer-ref", name }` for field `name` of the step's paying answer; see [`fromAnswer`](spec-schema.md#fromanswer) for the constructor and compiled wire mapping. See [Effect](../learn/02-protocols-and-needs.md#effect).
 
 ### `AnyArgRef`
 
@@ -839,7 +839,7 @@ import type { CauseRef } from "telar/spec";
 export const check = (v: CauseRef): { readonly kind: "cause-ref"; readonly part: "fact" } => v;
 ```
 
-Frozen authoring reference `{ kind: "cause-ref", part: "fact" }` exposed as `cause.fact` on [`cause`](spec-schema.md#cause) for the causing trail fact id; [`compile`](spec-core.md#compile) lowers it to the compiled wire `ArgValue` `{ $cause: "fact" }`. See [Trail](../learn/01-why-telar.md#trail).
+Frozen authoring reference `{ kind: "cause-ref", part: "fact" }` for the causing trail fact id; see [`cause`](spec-schema.md#cause) for the `cause.fact` handle and compiled wire mapping. See [Trail](../learn/01-why-telar.md#trail).
 
 ### `EngineByFieldOpts`
 
@@ -884,7 +884,7 @@ import type { FieldRef } from "telar/spec";
 export const check = <N extends string>(v: FieldRef<N, string>): { readonly kind: "field"; readonly name: N } => v;
 ```
 
-Frozen authoring reference `{ kind: "field", name }` created by [`field`](spec-schema.md#field), [`fields`](spec-schema.md#fields), or [`contract`](spec-schema.md#contract) for case or contract field `name`; [`compile`](spec-core.md#compile) lowers it to the compiled wire `ArgValue` `{ $field: name }`. See [Schema](../learn/02-protocols-and-needs.md#schema).
+Frozen authoring reference `{ kind: "field", name }` created by [`field`](spec-schema.md#field), [`fields`](spec-schema.md#fields), or [`contract`](spec-schema.md#contract) for case or contract field `name`; see [`field`](spec-schema.md#field) for the compiled wire mapping. See [Schema](../learn/02-protocols-and-needs.md#schema).
 
 ### `FieldTable`
 
@@ -902,7 +902,7 @@ import type { JsonValue, LiteralRef } from "telar/spec";
 export const check = <T extends JsonValue>(v: LiteralRef<T>): { readonly kind: "literal-ref"; readonly value: T } => v;
 ```
 
-Frozen authoring wrapper `{ kind: "literal-ref", value }` returned by [`literal`](spec-schema.md#literal) for an explicit JSON literal (including `null` or objects carrying a ref-like `kind`); [`compile`](spec-core.md#compile) lowers it to the compiled wire `ArgValue` `{ $literal: value }`. See [Effect](../learn/02-protocols-and-needs.md#effect).
+Frozen authoring wrapper `{ kind: "literal-ref", value }` for an explicit JSON literal (including `null` or objects carrying a ref-like `kind`); see [`literal`](spec-schema.md#literal) for the constructor and compiled wire mapping. See [Effect](../learn/02-protocols-and-needs.md#effect).
 
 ### `ProtocolFieldEntry`
 
@@ -938,4 +938,4 @@ import type { SeatRef } from "telar/spec";
 export const check = (v: SeatRef): { readonly kind: "seat-ref"; readonly part: "id" | "role" } => v;
 ```
 
-Frozen authoring reference `{ kind: "seat-ref", part: "id" | "role" }` exposed as `seat.id` and `seat.role` on [`seat`](spec-schema.md#seat) for the acting seat's id or role; [`compile`](spec-core.md#compile) lowers it to the compiled wire `ArgValue` `{ $seat: part }`. See [Seat](../learn/03-roles-seats-and-views.md#seat).
+Frozen authoring reference `{ kind: "seat-ref", part: "id" | "role" }` for the acting seat's id or role; see [`seat`](spec-schema.md#seat) for the `seat.id` / `seat.role` handles and compiled wire mapping. See [Seat](../learn/03-roles-seats-and-views.md#seat).
