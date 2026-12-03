@@ -3,8 +3,8 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use telar_core::case::{
-        CasePhase, CheckOutcome, DebtSubject, Engine, EngineError, ReplayError, SendMessageRequest,
-        replay_from_store,
+        CasePhase, CheckOutcome, DebtSubject, Engine, EngineError, OpenCaseRequest, ReplayError,
+        SendMessageRequest, replay_from_store,
     };
     use telar_core::protocol::{
         CaseId, CasesHash, CheckId, DataMap, InstallationSpec, MessageKindName, ProtocolName,
@@ -2086,5 +2086,57 @@ mod tests {
             replayed.cases().get(&root).unwrap().phase(),
             CasePhase::Open
         );
+    }
+
+    #[test]
+    fn legacy_miss_child_v2_ack_open_from_external_v2_child_under_v1_ancestor_replays() {
+        let v1 = ack_miss_ended_in_spec("resolved", Some("sub"));
+        let v2 = ack_miss_ended_in_spec("closed-v2", Some("sub"));
+        let (v1_hash, v2_hash) = (
+            v1.cases().cases_hash().clone(),
+            v2.cases().cases_hash().clone(),
+        );
+
+        let (mut eng, _lead, worker, root) = seed_parent_v1(v1);
+        eng.adopt_spec(v2, None).unwrap();
+
+        let sub_id = eng
+            .open_case_with(OpenCaseRequest {
+                protocol: ProtocolName::new("sub").unwrap(),
+                parent: Some(root.clone()),
+                for_role: Some(RoleName::new("worker").unwrap()),
+                scope: None,
+                data: DataMap::new(),
+            })
+            .unwrap()
+            .case_id;
+        assert_eq!(eng.snapshot(&sub_id).unwrap().spec_version(), &v2_hash);
+
+        send_text(&mut eng, (&sub_id, &worker), "alert", "pre-upgrade-miss");
+        answer_empty(&mut eng, &sub_id, &worker);
+        assert_eq!(eng.snapshot(&sub_id).unwrap().phase(), CasePhase::Closed);
+
+        eng.clock_mut().advance_ms(20).unwrap();
+        let ticked = eng.advance_clock().unwrap();
+        let (esc_id, esc_ver) = one_opened_child(&ticked);
+        assert_eq!(esc_ver, v1_hash);
+
+        let legacy_store = rewrite_open_spec_version(eng.store(), &esc_id, &v2_hash);
+        let replayed = replay_from_store(&legacy_store, &ValidatorRegistry::new()).unwrap();
+        assert_eq!(
+            replayed.cases().get(&root).unwrap().spec_version(),
+            &v1_hash
+        );
+        assert_eq!(
+            replayed.cases().get(&sub_id).unwrap().spec_version(),
+            &v2_hash
+        );
+        assert_eq!(
+            replayed.cases().get(&esc_id).unwrap().spec_version(),
+            &v2_hash
+        );
+        assert_eq!(replayed.cases().get(&esc_id).unwrap().parent(), Some(&root));
+        let reopened = reopen_engine(legacy_store);
+        assert_eq!(reopened.snapshot(&esc_id).unwrap().spec_version(), &v2_hash);
     }
 }

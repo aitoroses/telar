@@ -251,14 +251,20 @@ fn can_fallback_to_miss_child(
         return false;
     };
     batch.iter().any(|entry| {
-        entry.spec_version() != &adopted.cases
+        matches!(
+            entry.fact(),
+            Fact::CaseOpened {
+                origin: OpenOrigin::AckMissed { .. },
+                ..
+            } | Fact::AckMissOpenRefused { .. }
+        ) || (entry.spec_version() != &adopted.cases
             && matches!(
                 entry.fact(),
                 Fact::CaseOpened {
-                    origin: OpenOrigin::ChildEffect { .. } | OpenOrigin::AckMissed { .. },
+                    origin: OpenOrigin::ChildEffect { .. },
                     ..
-                } | Fact::AckMissOpenRefused { .. }
-            )
+                }
+            ))
     })
 }
 
