@@ -22,6 +22,6 @@ The team's own modules, such as helpers that `telar.config.ts` imports, are not 
 
 When the installation imports no longer match the lock, [`telar check`](cli.md#telar-check) refuses with `LOCK_STALE`. Run [`telar update`](cli.md#telar-update), review the hashes it prints, then run `telar check`.
 
-`telar check` also checks open-[case](../learn/01-why-telar.md#case) compatibility against an existing [trail](../learn/01-why-telar.md#trail) and prints any `(cases, roster, rules)` version delta. [`telar host`](cli.md#telar-host) reloads `telar.config.ts` and `telar.lock` when they change on disk and auto-adopts compatible changes onto the trail, refusing incompatible changes with `ADOPTION_REFUSED`.
+For open-[case](../learn/01-why-telar.md#case) compatibility, version-delta previews in [`telar check`](cli.md#telar-check), and automatic reload and adoption in [`telar host`](cli.md#telar-host) against an existing [trail](../learn/01-why-telar.md#trail), see [Live reload and auto-adoption](host.md#live-reload-and-auto-adoption).
 
 An older lock can hold entries for modules that this scope no longer pins. Until `telar update` drops them, a module that still has an entry is checked against it when `telar` loads it, and `telar check` refuses with `LOCK_STALE`.
