@@ -38,6 +38,8 @@ Contracts and CLI surfaces for operating and extending telar.
 - [CLI](reference/cli.md)
 - [Build](reference/build.md)
 - [Contract checks](reference/contract.md)
+- [Spec core](reference/spec-core.md)
+- [Spec schema and values](reference/spec-schema.md)
 - [Running the host](reference/host.md)
 - [The lock](reference/lock.md)
 - [Trail](reference/trail.md)

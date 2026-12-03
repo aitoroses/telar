@@ -41,7 +41,7 @@ export const { declare, call } = acme;
 
 ## 2. Write a custom observer
 
-Declare a Standard Schema for params and pass it to [`defineObserver`](../reference/observers.md#an-installations-observers). Return `{ ok: null }` for "not yet", throw [`ObserverError`](../reference/observers.md#an-installations-observers) on failure, and use [`parseIsoUtc`](../reference/sources.md#time-helpers) and [`formatIsoUtc`](../reference/sources.md#time-helpers) for timestamps in QuickJS.
+Declare a Standard Schema for params and pass it to [`defineObserver`](../reference/observers.md#an-installations-observers). Return `{ ok: null }` for "not yet", throw [`ObserverError`](../reference/observers.md#an-installations-observers) on failure, and use [`parseIsoUtc`](../reference/spec-core.md#parseisoutc) and [`formatIsoUtc`](../reference/spec-core.md#formatisoutc) for timestamps in QuickJS.
 
 ```ts
 import { defineObserver, ObserverError, type StandardSchema } from "telar/spec";

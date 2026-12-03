@@ -37,7 +37,7 @@ TARGET="c-000001"
 telar answer "$TARGET" > answer.json
 ```
 
-Edit `answer.json` to fill its `answer` object using the field instructions in the draft.
+Edit `answer.json` to fill the draft's top-level `"answer"` JSON object using the field instructions in the file.
 
 ## 4. Check the draft with `--dry-run`
 
