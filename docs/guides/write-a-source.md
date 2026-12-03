@@ -1,6 +1,6 @@
 # Write a source
 
-Wire std's [`schedule`](../reference/sources.md#std-source-telarstdsourceschedule1) source, write a custom source with [`defineSource`](../reference/sources.md#shape), and prove it with [`checkSource`](../reference/sources.md#the-contract).
+Wire std's [`schedule`](../reference/sources.md#std-source-telarstdsourceschedule1) source, write a custom source with [`defineSource`](../reference/sources.md#shape), and prove it with [`checkSource`](../reference/contract.md#checksource).
 
 ## What it assumes
 
@@ -76,7 +76,7 @@ export const feed = defineSource({
       if (typeof entry !== "object" || entry === null) return [];
       const [id, at, title] = [Reflect.get(entry, "id"), Reflect.get(entry, "at"), Reflect.get(entry, "title")];
       const atMs = typeof at === "string" ? parseIsoUtc(at) : undefined;
-      return typeof id === "string" && atMs !== undefined && typeof title === "string" && atMs <= nowMs && (lastMs === undefined || atMs > lastMs)
+      return typeof id === "string" && atMs !== undefined && typeof title === "string" && atMs <= nowMs && (lastMs === undefined || (atMs >= lastMs && id !== last?.key))
         ? [{ key: id, at: formatIsoUtc(atMs), data: { title } }] : [];
     });
   },
@@ -87,23 +87,32 @@ Declare `capabilities: ["process"]` on the installation and grant `acme-feed` un
 
 ## 3. Prove it with the source contract
 
-Save a Node test module (`source.test.ts`), separate from the QuickJS installation module, and run [`checkSource`](../reference/sources.md#the-contract) across a mixed-precision clock sequence with `invalidOptions` and fake powers ([The contract](../reference/sources.md#the-contract)). To verify case opening and cursor deduplication in a scenario, see [In a scenario](../reference/sources.md#in-a-scenario).
+Save a Node test module (`source.test.ts`), separate from the QuickJS installation module, and run [`checkSource`](../reference/contract.md#checksource) across a mixed-precision clock sequence with equal timestamps across two polls, `invalidOptions`, and fake powers ([The contract](../reference/sources.md#the-contract)). The `atMs >= lastMs && id !== last?.key` filter emits distinct events sharing `last.at` while the host deduplicates by `key`. To verify case opening and cursor deduplication in a scenario, see [In a scenario](../reference/sources.md#in-a-scenario).
 
 ```ts
 // fold-start
 import assert from "node:assert/strict";
 import { checkSource } from "telar/contract";
 import { fakeFiles, fakeRead, type AnySource, type WorldPowers } from "telar/spec";
-const feedJson = JSON.stringify([{ id: "a", at: "2026-12-01T09:00:00Z", title: "first" }, { id: "b", at: "2026-12-01T09:00:00.250Z", title: "second" }]);
-const fakePowers: WorldPowers = {
-  roots: {}, files: fakeFiles(), read: fakeRead(), network: () => { throw new Error("unused"); },
-  process: () => ({ exitCode: 0, stdout: feedJson, stderr: "", startedAt: "2026-12-01T00:00:00Z", endedAt: "2026-12-01T00:00:01Z" }),
+const firstPoll = JSON.stringify([{ id: "a", at: "2026-12-01T09:00:00Z", title: "first" }]);
+const secondPoll = JSON.stringify([
+  { id: "a", at: "2026-12-01T09:00:00Z", title: "first" },
+  { id: "b", at: "2026-12-01T09:00:00.000Z", title: "same-instant" },
+  { id: "c", at: "2026-12-01T09:00:00.250Z", title: "later" },
+]);
+const makePowers = (): WorldPowers => {
+  let calls = 0;
+  return {
+    roots: {}, files: fakeFiles(), read: fakeRead(), network: () => { throw new Error("unused"); },
+    process: () => ({ exitCode: 0, stdout: ++calls <= 2 ? firstPoll : secondPoll, stderr: "", startedAt: "2026-12-01T00:00:00Z", endedAt: "2026-12-01T00:00:01Z" }),
+  };
 };
 // fold-end
 export function proveFeed(source: AnySource): void {
   assert.deepEqual(checkSource(source, {
     options: { url: "https://example.test/feed" }, invalidOptions: [{ options: { url: 3 }, path: ["url"] }],
-    clock: ["2026-12-01T09:00:00.100Z", "2026-12-01T09:00:00.500Z"], events: 2, powers: fakePowers,
+    clock: ["2026-12-01T09:00:00.100Z", "2026-12-01T09:00:00.500Z", "2026-12-01T09:00:01.000Z"],
+    events: 3, powers: makePowers(),
   }), []);
 }
 ```
@@ -141,7 +150,7 @@ export const feed = defineSource({
       if (typeof entry !== "object" || entry === null) return [];
       const [id, at, title] = [Reflect.get(entry, "id"), Reflect.get(entry, "at"), Reflect.get(entry, "title")];
       const atMs = typeof at === "string" ? parseIsoUtc(at) : undefined;
-      return typeof id === "string" && atMs !== undefined && typeof title === "string" && atMs <= nowMs && (lastMs === undefined || atMs > lastMs)
+      return typeof id === "string" && atMs !== undefined && typeof title === "string" && atMs <= nowMs && (lastMs === undefined || (atMs >= lastMs && id !== last?.key))
         ? [{ key: id, at: formatIsoUtc(atMs), data: { title } }] : [];
     });
   },
