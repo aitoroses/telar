@@ -20,6 +20,8 @@ Bundles `entry` into one minified ESM module (`platform: "neutral"`, `treeshake:
 
 See [Installation](../learn/01-why-telar.md#installation) and [`telar-module`](cli.md#telar-module).
 
+<a id="sdk_stamp"></a>
+
 ### `SDK_STAMP`
 
 ```ts

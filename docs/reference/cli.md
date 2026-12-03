@@ -104,7 +104,7 @@ Reads the trail read-only and prints the host view (`telar.show/1` JSON with `se
 telar query [--all] [--json] <name> [<arg>...]
 ```
 
-Runs declared read-only SQL query `<name>` with positional `<arg>` values against the trail and read model. Single-instance mode prints `{"query":"<name>","rows":[...]}` and filters rows by the seat's view when `TELAR_SEAT` is set. `--all` runs across every registered instance, attaches `"instance"`, records skipped instances in `skipped`, and prints a TTY table or JSON when piped or given `--json`. Refuses with `UNKNOWN_QUERY`, `INVALID_QUERY`, `NO_TRAIL`, `SEAT_VIEW_REFUSED`, `NO_INSTANCE`, `NO_CONFIG`, or `TRAIL_ERROR`. See [Queries](queries.md), [Trail](../learn/01-why-telar.md#trail), and [View](../learn/03-roles-seats-and-views.md#view).
+Runs a declared read-only SQL query `<name>` with positional `<arg>` values against the trail and read model. Output formats, `--all` / `--json` handling, `TELAR_SEAT` view filtering, and query refusal codes live in [Queries](queries.md) and [Refusal codes](queries.md#refusal-codes). Instance resolution and seat-guard refusals (`NO_INSTANCE`, `NO_CONFIG`, `SEAT_VIEW_REFUSED`, `HOME_ERROR`) follow [Multi-instance supervision, pause and resume](host.md#multi-instance-supervision-pause-and-resume). See [Trail](../learn/01-why-telar.md#trail) and [View](../learn/03-roles-seats-and-views.md#view).
 
 ## Seat acts
 
@@ -172,7 +172,7 @@ Replays the resolved instance's `trail.sqlite` read-only from entry `1` with no 
 telar explore --depth <n> [--max-states <m>]
 ```
 
-Seeds each passing scenario in the installation and explores reachable worlds up to required `--depth <n>` and `--max-states <m>` (default `10000`), printing one `telar.explore.v1` JSON report per line. Skips `failsWith` tests. Exits `0` with zero violations, `1` when a violation is found, or `2` on bad usage or a scenario that fails to seed. Refuses with `NO_INSTANCE`, `NO_CONFIG`, `LOCK_STALE`, or `SEAT_VIEW_REFUSED`. See [Protocol](../learn/01-why-telar.md#protocol) and [Bound](../learn/02-protocols-and-needs.md#bound).
+Seeds each passing scenario in the installation and explores reachable worlds up to required `--depth <n>` and `--max-states <m>` (default `10000`). Only explored scenarios emit a `telar.explore.v1` JSON report line on stdout; `failsWith` tests are skipped and write a plain-text `SKIPPED test <index> (<id>): must fail` line to stdout, so stdout is a mixed stream rather than pure JSON Lines when expected-failure scenarios are present. Exits `0` with zero violations, `1` when a violation is found, or `2` on bad usage or a scenario that fails to seed. Refuses with `NO_INSTANCE`, `NO_CONFIG`, `LOCK_STALE`, or `SEAT_VIEW_REFUSED`. See [Protocol](../learn/01-why-telar.md#protocol) and [Bound](../learn/02-protocols-and-needs.md#bound).
 
 ### `telar-module`
 
