@@ -1,5 +1,7 @@
 use super::context::authorize_cross_instance;
-use super::home::{CliEnv, HostLastError, InstallationHome, PauseState, RegisteredInstance};
+use super::home::{
+    CliEnv, HostLastError, InstallationHome, PauseState, RegisteredEntry, RegisteredInstance,
+};
 use super::host::mint_clock_power;
 use super::query::open_readonly_store;
 use super::refusal::cli_refusal;
@@ -8,13 +10,13 @@ use super::{default_evaluators, default_validators};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use telar_core::case::{OpenDebt, Refusal, replay_from_store_with};
+use telar_core::case::{OpenDebt, Refusal, ReplayedWorld, replay_from_store_with};
 use telar_core::seat::SeatHolder;
 use telar_core::world::{Clock, TimestampMs};
 
 struct InstanceStatus {
     instance: String,
-    config_dir: PathBuf,
+    config_dir: Option<PathBuf>,
     host_status: &'static str,
     last_pass_at: Option<i64>,
     last_error: Option<HostLastError>,
@@ -32,9 +34,9 @@ struct TrailSummary {
 
 pub(super) fn cmd_status_all(format: OutputFormat, cli_env: &CliEnv) -> Result<String, Refusal> {
     authorize_cross_instance(cli_env)?;
-    let registered = InstallationHome::list_registered(cli_env)
+    let entries = InstallationHome::list_registered(cli_env)
         .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check HOME and the XDG directories."))?;
-    let items: Vec<InstanceStatus> = registered.iter().map(inspect_instance).collect();
+    let items: Vec<InstanceStatus> = entries.iter().map(inspect_entry).collect();
     if wants_json(format, cli_env.terminal) {
         let rows: Vec<Value> = items.iter().map(instance_status_json).collect();
         return Ok(json!({ "instances": rows }).to_string());
@@ -49,27 +51,68 @@ enum LockState {
     Free,
 }
 
-fn inspect_instance(reg: &RegisteredInstance) -> InstanceStatus {
-    let lock = if reg.home.is_host_running().unwrap_or(false) {
-        LockState::Held
-    } else {
-        LockState::Free
-    };
-    let last_pass_at = reg
-        .home
+fn inspect_entry(entry: &RegisteredEntry) -> InstanceStatus {
+    match entry {
+        RegisteredEntry::Valid(reg) => inspect_instance(reg),
+        RegisteredEntry::Invalid { home, error } => inspect_invalid(home, error),
+    }
+}
+
+fn inspect_invalid(home: &InstallationHome, error: &str) -> InstanceStatus {
+    let last_pass_at = home
         .read_last_pass()
         .ok()
         .flatten()
         .map(TimestampMs::as_i64);
-    let mut last_error = reg.home.read_last_error().ok().flatten();
+    InstanceStatus {
+        instance: home.name.clone(),
+        config_dir: None,
+        host_status: "error",
+        last_pass_at,
+        last_error: Some(HostLastError {
+            at: 0,
+            code: String::from("INVALID_REGISTRATION"),
+            message: error.to_owned(),
+        }),
+        waiting_debts: 0,
+        stuck_seats: Vec::new(),
+        seats: Vec::new(),
+    }
+}
+
+fn inspect_instance(reg: &RegisteredInstance) -> InstanceStatus {
+    let mut probe_err: Option<HostLastError> = None;
+    let lock = match reg.home.is_host_running() {
+        Ok(true) => LockState::Held,
+        Ok(false) => LockState::Free,
+        Err(msg) => {
+            probe_err = Some(probe_error("STATE_ERROR", msg));
+            LockState::Free
+        }
+    };
+    let last_pass_at = match reg.home.read_last_pass() {
+        Ok(at) => at.map(TimestampMs::as_i64),
+        Err(msg) => {
+            probe_err.get_or_insert_with(|| probe_error("STATE_ERROR", msg));
+            None
+        }
+    };
+    let mut last_error = match reg.home.read_last_error() {
+        Ok(err) => err,
+        Err(msg) => {
+            probe_err.get_or_insert_with(|| probe_error("STATE_ERROR", msg));
+            None
+        }
+    };
     let trail = inspect_trail(&reg.home);
     if last_error.is_none() {
-        last_error = trail.error;
+        last_error = probe_err.clone().or(trail.error);
     }
-    let host_status = classify_host_status(reg.paused, lock, last_error.as_ref());
+    let host_status =
+        classify_host_status(reg.paused, lock, probe_err.as_ref(), last_error.as_ref());
     InstanceStatus {
         instance: reg.home.name.clone(),
-        config_dir: reg.config_dir.clone(),
+        config_dir: Some(reg.config_dir.clone()),
         host_status,
         last_pass_at,
         last_error,
@@ -79,12 +122,21 @@ fn inspect_instance(reg: &RegisteredInstance) -> InstanceStatus {
     }
 }
 
+fn probe_error(code: &str, message: String) -> HostLastError {
+    HostLastError {
+        at: 0,
+        code: code.to_owned(),
+        message,
+    }
+}
+
 fn classify_host_status(
     paused: PauseState,
     lock: LockState,
+    probe_error: Option<&HostLastError>,
     last_error: Option<&HostLastError>,
 ) -> &'static str {
-    if paused == PauseState::Paused {
+    if paused == PauseState::Paused && probe_error.is_none() {
         "paused"
     } else if last_error.is_some() {
         "error"
@@ -96,13 +148,17 @@ fn classify_host_status(
 }
 
 fn inspect_trail(home: &InstallationHome) -> TrailSummary {
-    if !home.has_trail() {
-        return TrailSummary {
-            waiting_debts: 0,
-            stuck_seats: Vec::new(),
-            seats: Vec::new(),
-            error: None,
-        };
+    match home.probe_trail() {
+        Ok(false) => {
+            return TrailSummary {
+                waiting_debts: 0,
+                stuck_seats: Vec::new(),
+                seats: Vec::new(),
+                error: None,
+            };
+        }
+        Ok(true) => {}
+        Err(msg) => return trail_error("TRAIL_ERROR", msg),
     }
     let store = match open_readonly_store(home) {
         Ok(store) => store,
@@ -119,6 +175,26 @@ fn inspect_trail(home: &InstallationHome) -> TrailSummary {
         .flat_map(|cid| world.debts(cid))
         .filter(|debt| OpenDebt::is_waiting(debt))
         .count();
+    let (active_ids, seats) = collect_active_seats(&world);
+    let (stuck_seats, stuck_err) = match home.read_stuck_seats(&active_ids) {
+        Ok(records) => (
+            records
+                .into_iter()
+                .map(|rec| json!({"seat": rec.seat, "thread": rec.thread, "digest": rec.digest}))
+                .collect(),
+            None,
+        ),
+        Err(msg) => (Vec::new(), Some(probe_error("STATE_ERROR", msg))),
+    };
+    TrailSummary {
+        waiting_debts,
+        stuck_seats,
+        seats,
+        error: stuck_err,
+    }
+}
+
+fn collect_active_seats(world: &ReplayedWorld) -> (BTreeSet<String>, Vec<Value>) {
     let mut active_ids = BTreeSet::new();
     let mut seats = Vec::new();
     for (id, rec) in world.seats() {
@@ -132,18 +208,7 @@ fn inspect_trail(home: &InstallationHome) -> TrailSummary {
             "holder": holder_value(rec.holder()),
         }));
     }
-    let stuck_seats = home
-        .read_stuck_seats(&active_ids)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|rec| json!({"seat": rec.seat, "thread": rec.thread, "digest": rec.digest}))
-        .collect();
-    TrailSummary {
-        waiting_debts,
-        stuck_seats,
-        seats,
-        error: None,
-    }
+    (active_ids, seats)
 }
 
 fn trail_error(code: &str, message: String) -> TrailSummary {
@@ -151,11 +216,7 @@ fn trail_error(code: &str, message: String) -> TrailSummary {
         waiting_debts: 0,
         stuck_seats: Vec::new(),
         seats: Vec::new(),
-        error: Some(HostLastError {
-            at: 0,
-            code: code.to_owned(),
-            message,
-        }),
+        error: Some(probe_error(code, message)),
     }
 }
 

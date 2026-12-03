@@ -8,7 +8,7 @@ use super::draft::{
 };
 use super::home::{
     CHECK_ERRORS, CliEnv, ErrorRecord, HOST_LOCK, InstallationHome, SEAT_KEY_ERRORS,
-    check_error_key, files_for_dir, seat_key_error_key,
+    check_error_key, files_for_dir, seat_key_error_key, try_lock_host_with_retry,
 };
 use super::host_openings::open_initial_cases;
 use super::host_runner::{
@@ -377,13 +377,10 @@ fn hold_host_lock(home: &InstallationHome) -> Result<HeldLock, Refusal> {
     let state = home
         .state_files()
         .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check the XDG state directory."))?;
-    let held = state.try_lock(HOST_LOCK).map_err(|err| {
-        cli_refusal(
-            "HOME_ERROR",
-            err.to_string(),
-            "Check the XDG state directory.",
-        )
-    })?;
+    let clock = mint_clock_power()
+        .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check the system clock."))?;
+    let held = try_lock_host_with_retry(&state, &clock)
+        .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check the XDG state directory."))?;
     held.ok_or_else(|| {
         cli_refusal(
             "HOST_RUNNING",

@@ -39,14 +39,16 @@ mod typescript;
 
 use self::build::{BuildArgs, cmd_build, parse_build_args};
 use self::configuration::{cmd_check_config, cmd_init, cmd_update};
-use self::context::{Context, describe, pause_instance, resume_instance, use_instance};
+use self::context::{
+    Context, describe, pause_instance, resume_instance, seat_address, use_instance,
+};
 use self::draft::{SeatAnswerArgs, cmd_answer, parse_answer_args};
 use self::explore::{ExploreArgs, cmd_explore, parse_explore_args};
 use self::home::CliEnv;
 use self::host::{HostMode, HostScope, cmd_host, parse_host_args};
 use self::multi_host::cmd_host_all;
 use self::query::{QueryArgs, QueryScope, cmd_query, cmd_query_all, parse_query_args};
-use self::refusal::render_refusal;
+use self::refusal::{cli_refusal, render_refusal};
 use self::replay::cmd_replay;
 use self::show::{ShowArgs, Verb, cmd_show, parse_show_args};
 use self::suite::cmd_test;
@@ -61,6 +63,7 @@ use telar_powers::files::FilesPower;
 use telar_powers::process::ExitCode;
 use telar_scenario::loader::ValidationIssue;
 use telar_scenario::runner::ScenarioOutcome;
+use telar_std::host::SeatAddress;
 use telar_std::{register_evaluators, register_validators};
 
 pub(super) fn default_validators() -> ValidatorRegistry {
@@ -156,6 +159,9 @@ fn dispatch<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
+    if let Err(refusal) = authorize_seat_command(&command, cli_env) {
+        return print_line(Err(refusal), streams);
+    }
     match command {
         Command::Help => {
             writeln!(streams.out, "{HELP}")?;
@@ -184,6 +190,47 @@ fn dispatch<O: Write, E: Write>(
         Command::Replay => cmd_replay(cli_env, streams),
         Command::InConfig(verb) => in_config_dir(verb, cli_env, streams),
     }
+}
+
+fn authorize_seat_command(command: &Command, cli_env: &CliEnv) -> Result<(), Refusal> {
+    let Some(address) = seat_address(cli_env)? else {
+        return Ok(());
+    };
+    if let Command::Use(target) = command
+        && target != &address.installation
+    {
+        return Err(foreign_verb_refusal(&address, target));
+    }
+    let Some(target) = cli_env.explicit_instance.as_deref() else {
+        return Ok(());
+    };
+    let allowed = matches!(
+        command,
+        Command::Help
+            | Command::Version
+            | Command::Show(ShowArgs::Status)
+            | Command::InConfig(ConfigVerb::Query(_))
+            | Command::Pause(_)
+            | Command::Resume(_)
+    );
+    if allowed {
+        return Ok(());
+    }
+    if target != address.installation || matches!(command, Command::InConfig(ConfigVerb::Host(_))) {
+        return Err(foreign_verb_refusal(&address, target));
+    }
+    Ok(())
+}
+
+fn foreign_verb_refusal(address: &SeatAddress, target: &str) -> Refusal {
+    cli_refusal(
+        "SEAT_VIEW_REFUSED",
+        format!(
+            "seat {}/{} cannot run this verb on foreign instance {target}",
+            address.installation, address.seat
+        ),
+        "Under TELAR_SEAT, cross-instance access is limited to status, query, pause, and resume for view \"all\" seats. Run without TELAR_SEAT for other verbs.",
+    )
 }
 
 fn in_config_dir<O: Write, E: Write>(

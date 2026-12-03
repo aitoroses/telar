@@ -2,7 +2,8 @@ use super::Streams;
 use super::context::refuse_seat_host;
 use super::draft::fail_err;
 use super::home::{
-    CliEnv, HOST_LOCK, HostLastError, InstallationHome, PauseState, RegisteredInstance,
+    CliEnv, HostLastError, InstallationHome, PauseState, RegisteredEntry, RegisteredInstance,
+    try_lock_host_with_retry,
 };
 use super::host::{
     HostMode, LoadedHost, ensure_trail_initialized, execute_pass, load_host_state,
@@ -54,27 +55,56 @@ impl SupervisedInstance {
 
 struct Supervisor {
     instances: BTreeMap<String, SupervisedInstance>,
+    reported_invalid: BTreeMap<String, String>,
 }
 
 impl Supervisor {
     const fn new() -> Self {
         Self {
             instances: BTreeMap::new(),
+            reported_invalid: BTreeMap::new(),
         }
     }
 
-    fn sync_registered(&mut self, cli_env: &CliEnv) -> Result<(), String> {
-        let registered = InstallationHome::list_registered(cli_env)?;
-        let active: BTreeMap<String, RegisteredInstance> = registered
-            .into_iter()
-            .filter(|reg| reg.paused == PauseState::Active)
-            .map(|reg| (reg.home.name.clone(), reg))
-            .collect();
+    fn sync_registered(&mut self, cli_env: &CliEnv, clock: &ClockPower) -> Result<(), String> {
+        let entries = InstallationHome::list_registered(cli_env)?;
+        let mut active = BTreeMap::new();
+        let mut invalid = BTreeMap::new();
+        for entry in entries {
+            match entry {
+                RegisteredEntry::Valid(reg) if reg.paused == PauseState::Active => {
+                    active.insert(reg.home.name.clone(), reg);
+                }
+                RegisteredEntry::Valid(_) => {}
+                RegisteredEntry::Invalid { home, error } => {
+                    self.record_invalid(&home, &error, clock);
+                    invalid.insert(home.name, error);
+                }
+            }
+        }
+        self.reported_invalid
+            .retain(|name, _| invalid.contains_key(name));
         self.instances.retain(|name, _| active.contains_key(name));
         for (name, reg) in active {
             self.upsert_registered(name, reg);
         }
         Ok(())
+    }
+
+    fn record_invalid(&mut self, home: &InstallationHome, error: &str, clock: &ClockPower) {
+        if self.reported_invalid.get(&home.name).map(String::as_str) == Some(error) {
+            return;
+        }
+        let now = clock.now_utc_ms().as_i64();
+        let record = HostLastError {
+            at: now,
+            code: String::from("INVALID_REGISTRATION"),
+            message: error.to_owned(),
+        };
+        drop(home.write_last_error(&record));
+        drop(home.append_host_log(&format!("[{now}] {}: {}\n", record.code, record.message)));
+        self.reported_invalid
+            .insert(home.name.clone(), error.to_owned());
     }
 
     fn upsert_registered(&mut self, name: String, reg: RegisteredInstance) {
@@ -90,15 +120,33 @@ impl Supervisor {
     }
 
     fn tick(&mut self, cli_env: &CliEnv, clock: &ClockPower) -> Result<(), String> {
-        self.sync_registered(cli_env)?;
-        for inst in self.instances.values_mut() {
-            let now = clock.now_utc_ms().as_i64();
-            if now < inst.next_due_ms {
-                continue;
-            }
-            tick_instance(inst, clock);
+        self.sync_registered(cli_env, clock)?;
+        let names: Vec<String> = self.instances.keys().cloned().collect();
+        for name in names {
+            self.tick_named(&name, clock);
         }
         Ok(())
+    }
+
+    fn tick_named(&mut self, name: &str, clock: &ClockPower) {
+        let now = clock.now_utc_ms().as_i64();
+        let Some(inst) = self.instances.get_mut(name) else {
+            return;
+        };
+        if now < inst.next_due_ms {
+            return;
+        }
+        match inst.home.is_paused() {
+            Ok(true) => {
+                self.instances.remove(name);
+            }
+            Ok(false) => tick_instance(inst, clock),
+            Err(error) => {
+                let home = inst.home.clone();
+                self.instances.remove(name);
+                self.record_invalid(&home, &error, clock);
+            }
+        }
     }
 
     fn next_wait_ms(&self, now: i64) -> u64 {
@@ -184,7 +232,7 @@ fn acquire_lock(inst: &mut SupervisedInstance, clock: &ClockPower) -> bool {
         record_fault(inst, clock, &format!("HOME_ERROR: {err}"));
         return false;
     }
-    match state.try_lock(HOST_LOCK) {
+    match try_lock_host_with_retry(&state, clock) {
         Ok(Some(held)) => {
             inst.lock = Some(held);
             true
@@ -196,8 +244,8 @@ fn acquire_lock(inst: &mut SupervisedInstance, clock: &ClockPower) -> bool {
                 .saturating_add(DISCOVERY_POLL_MS);
             false
         }
-        Err(err) => {
-            record_fault(inst, clock, &format!("HOME_ERROR: {err}"));
+        Err(msg) => {
+            record_fault(inst, clock, &msg);
             false
         }
     }
@@ -276,4 +324,39 @@ fn parse_error_parts(raw: &str) -> (String, String) {
         return (head.to_owned(), rest.to_owned());
     }
     (String::from("HOST_ERROR"), trimmed.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Supervisor;
+    use crate::cli::lib::home::{CliEnv, InstallationHome, PauseState, TerminalMode};
+    use crate::cli::lib::host::mint_clock_power;
+    use telar_scratch::scratch;
+
+    #[test]
+    fn tick_named_skips_and_drops_instance_paused_before_its_pass() {
+        let root = scratch("multi-host-midtick-pause").unwrap();
+        let env = CliEnv {
+            xdg_config_home: Some(root.join("config").to_str().unwrap().to_owned()),
+            xdg_data_home: Some(root.join("data").to_str().unwrap().to_owned()),
+            xdg_state_home: Some(root.join("state").to_str().unwrap().to_owned()),
+            home: None,
+            telar_seat: None,
+            cwd: None,
+            explicit_instance: None,
+            terminal: TerminalMode::Pipe,
+        };
+        let home = InstallationHome::resolve("alpha", &env).unwrap();
+        home.ensure_created(&root.join("missing-checkout")).unwrap();
+        let clock = mint_clock_power().unwrap();
+        let mut sup = Supervisor::new();
+        sup.sync_registered(&env, &clock).unwrap();
+        assert!(sup.instances.contains_key("alpha"));
+
+        home.set_paused(PauseState::Paused).unwrap();
+        sup.tick_named("alpha", &clock);
+        assert!(!sup.instances.contains_key("alpha"));
+        assert!(!home.state_dir.join("host.lock").exists());
+        assert!(home.read_last_error().unwrap().is_none());
+    }
 }

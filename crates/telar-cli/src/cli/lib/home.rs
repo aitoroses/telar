@@ -1,3 +1,4 @@
+use core::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,7 +9,8 @@ use telar_core::protocol::{
     DataMap, ExactJson, canonicalize_json, data_map_to_value, parse_exact_json,
 };
 use telar_core::world::{GrantIssuer, PowerKind, TimestampMs};
-use telar_powers::files::FilesPower;
+use telar_powers::clock::ClockPower;
+use telar_powers::files::{FilesPower, HeldLock};
 use telar_std::host::{NudgePhase, SeatAddress, TELAR_SEAT_ENV, ToldRecord};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +55,15 @@ pub(super) struct RegisteredInstance {
     pub paused: PauseState,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RegisteredEntry {
+    Valid(RegisteredInstance),
+    Invalid {
+        home: InstallationHome,
+        error: String,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LastPassRecord {
@@ -69,6 +80,10 @@ pub(super) const HOST_LOCK: &str = "host.lock";
 pub(super) const CHECK_ERRORS: &str = "check-errors.json";
 pub(super) const SEAT_KEY_ERRORS: &str = "seat-key-errors.json";
 const HOST_META: &str = "host.json";
+const HOST_META_LOCK: &str = "host.json.lock";
+const HOST_META_LOCK_RETRIES: u32 = 200;
+const HOST_META_LOCK_WAIT_MS: u64 = 10;
+const HOST_LOCK_PROBE_RETRY_MS: u64 = 15;
 const LAST_PASS: &str = "last-pass.json";
 const LAST_ERROR: &str = "last-error.json";
 const HOST_LOG: &str = "host.log";
@@ -175,9 +190,13 @@ impl InstallationHome {
     }
 
     pub(super) fn has_trail(&self) -> bool {
-        self.share_files()
-            .and_then(|files| files.exists(TRAIL_FILE).map_err(|e| e.to_string()))
-            .unwrap_or(false)
+        self.probe_trail().unwrap_or(false)
+    }
+
+    pub(super) fn probe_trail(&self) -> Result<bool, String> {
+        self.share_files()?
+            .probe_exists(TRAIL_FILE)
+            .map_err(|e| format!("TRAIL_ERROR: {e}"))
     }
 
     pub(super) fn trail_path_str(&self) -> Result<String, String> {
@@ -200,11 +219,15 @@ impl InstallationHome {
         state_files
             .ensure_root()
             .map_err(|e| format!("HOME_ERROR: {e}"))?;
-        let paused = self
-            .read_host_meta()
-            .ok()
-            .flatten()
-            .map_or(PauseState::Active, |meta| meta.paused);
+        let _meta_lock = lock_host_meta(&config_files)?;
+        let existing = self.read_host_meta().ok().flatten();
+        if existing
+            .as_ref()
+            .is_some_and(|meta| meta.config_dir == config_checkout)
+        {
+            return Ok(());
+        }
+        let paused = existing.map_or(PauseState::Active, |meta| meta.paused);
         let checkout = config_checkout
             .to_str()
             .ok_or_else(|| String::from("non-UTF-8 config checkout path"))?;
@@ -213,7 +236,10 @@ impl InstallationHome {
 
     pub(super) fn read_host_meta(&self) -> Result<Option<HostMeta>, String> {
         let config_files = files_for_dir(&self.config_dir)?;
-        if !config_files.exists(HOST_META).unwrap_or(false) {
+        if !config_files
+            .probe_exists(HOST_META)
+            .map_err(|e| format!("HOME_ERROR: {e}"))?
+        {
             return Ok(None);
         }
         let raw = config_files
@@ -222,11 +248,19 @@ impl InstallationHome {
         parse_host_meta(&raw).map(Some)
     }
 
+    pub(super) fn is_paused(&self) -> Result<bool, String> {
+        Ok(self
+            .read_host_meta()?
+            .is_some_and(|meta| meta.paused == PauseState::Paused))
+    }
+
     pub(super) fn read_config_dir(&self) -> Result<Option<PathBuf>, String> {
         Ok(self.read_host_meta()?.map(|meta| meta.config_dir))
     }
 
     pub(super) fn set_paused(&self, paused: PauseState) -> Result<(), String> {
+        let config_files = files_for_dir(&self.config_dir)?;
+        let _meta_lock = lock_host_meta(&config_files)?;
         let meta = self
             .read_host_meta()?
             .ok_or_else(|| format!("HOME_ERROR: instance {} has no host.json", self.name))?;
@@ -234,32 +268,32 @@ impl InstallationHome {
             .config_dir
             .to_str()
             .ok_or_else(|| String::from("non-UTF-8 config checkout path"))?;
-        let config_files = files_for_dir(&self.config_dir)?;
         self.write_host_meta(&config_files, checkout, paused)
     }
 
-    pub(super) fn list_registered(cli_env: &CliEnv) -> Result<Vec<RegisteredInstance>, String> {
+    pub(super) fn list_registered(cli_env: &CliEnv) -> Result<Vec<RegisteredEntry>, String> {
         let root = cli_env.telar_config_root()?;
         let root_files = files_for_dir(&root)?;
         let dirs = root_files
             .list_subdirs(".")
             .map_err(|e| format!("HOME_ERROR: {e}"))?;
-        let mut instances = Vec::new();
+        let mut entries = Vec::new();
         for name in dirs {
             if validate_installation_name(&name).is_err() {
                 continue;
             }
             let home = Self::resolve(&name, cli_env)?;
-            let Some(meta) = home.read_host_meta()? else {
-                continue;
-            };
-            instances.push(RegisteredInstance {
-                home,
-                config_dir: meta.config_dir,
-                paused: meta.paused,
-            });
+            match home.read_host_meta() {
+                Ok(Some(meta)) => entries.push(RegisteredEntry::Valid(RegisteredInstance {
+                    home,
+                    config_dir: meta.config_dir,
+                    paused: meta.paused,
+                })),
+                Ok(None) => {}
+                Err(error) => entries.push(RegisteredEntry::Invalid { home, error }),
+            }
         }
-        Ok(instances)
+        Ok(entries)
     }
 
     fn write_host_meta(
@@ -326,7 +360,10 @@ impl InstallationHome {
         active: &BTreeSet<String>,
     ) -> Result<Vec<ToldRecord>, String> {
         let state = self.state_files()?;
-        if !state.exists("told").unwrap_or(false) {
+        if !state
+            .probe_exists("told")
+            .map_err(|e| format!("STATE_ERROR: {e}"))?
+        {
             return Ok(Vec::new());
         }
         let files = state
@@ -389,7 +426,10 @@ impl InstallationHome {
 
     pub(super) fn read_last_pass(&self) -> Result<Option<TimestampMs>, String> {
         let state = self.state_files()?;
-        if !state.exists(LAST_PASS).unwrap_or(false) {
+        if !state
+            .probe_exists(LAST_PASS)
+            .map_err(|e| format!("STATE_ERROR: {e}"))?
+        {
             return Ok(None);
         }
         let raw = state
@@ -416,7 +456,10 @@ impl InstallationHome {
 
     pub(super) fn read_last_error(&self) -> Result<Option<HostLastError>, String> {
         let state = self.state_files()?;
-        if !state.exists(LAST_ERROR).unwrap_or(false) {
+        if !state
+            .probe_exists(LAST_ERROR)
+            .map_err(|e| format!("STATE_ERROR: {e}"))?
+        {
             return Ok(None);
         }
         let raw = state
@@ -550,6 +593,41 @@ fn parse_seat_runners(raw: &str) -> Result<BTreeMap<String, SeatRunnerRoute>, St
     Ok(routes)
 }
 
+pub(super) fn try_lock_host_with_retry(
+    state: &FilesPower,
+    clock: &ClockPower,
+) -> Result<Option<HeldLock>, String> {
+    if let Some(held) = state
+        .try_lock(HOST_LOCK)
+        .map_err(|e| format!("HOME_ERROR: {e}"))?
+    {
+        return Ok(Some(held));
+    }
+    clock.wait_interval(Duration::from_millis(HOST_LOCK_PROBE_RETRY_MS));
+    state
+        .try_lock(HOST_LOCK)
+        .map_err(|e| format!("HOME_ERROR: {e}"))
+}
+
+fn lock_host_meta(config_files: &FilesPower) -> Result<HeldLock, String> {
+    let grant = GrantIssuer::new(vec![PowerKind::Clock])
+        .issue(PowerKind::Clock)
+        .map_err(|e| e.to_string())?;
+    let clock = ClockPower::from_grant(grant).map_err(|e| e.to_string())?;
+    for _ in 0..HOST_META_LOCK_RETRIES {
+        if let Some(held) = config_files
+            .try_lock(HOST_META_LOCK)
+            .map_err(|e| format!("HOME_ERROR: {e}"))?
+        {
+            return Ok(held);
+        }
+        clock.wait_interval(Duration::from_millis(HOST_META_LOCK_WAIT_MS));
+    }
+    Err(format!(
+        "HOME_ERROR: timed out waiting for {HOST_META_LOCK}"
+    ))
+}
+
 pub(super) fn register_home(
     name: &str,
     config_checkout: &Path,
@@ -627,7 +705,7 @@ fn resolve_xdg(
 
 #[cfg(test)]
 mod tests {
-    use super::{CliEnv, InstallationHome, PauseState, TerminalMode};
+    use super::{CliEnv, InstallationHome, PauseState, RegisteredEntry, TerminalMode};
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
@@ -648,7 +726,7 @@ mod tests {
     }
 
     #[test]
-    fn list_registered_sorts_and_ignores_non_instances_and_symlinks() {
+    fn list_registered_sorts_isolates_invalid_and_ignores_non_instances_and_symlinks() {
         let root = scratch("home-list-registered").unwrap();
         let env = test_env(&root);
         let beta_dir = root.join("checkout-beta");
@@ -662,22 +740,26 @@ mod tests {
         let cfg_root = env.telar_config_root().unwrap();
         fs::create_dir_all(cfg_root.join("_archive")).unwrap();
         fs::create_dir_all(cfg_root.join("installations")).unwrap();
+        fs::create_dir_all(cfg_root.join("corrupt")).unwrap();
+        fs::write(cfg_root.join("corrupt/host.json"), "{not-json").unwrap();
         fs::write(cfg_root.join("context.json"), "{}\n").unwrap();
         #[cfg(unix)]
         symlink(alpha.config_dir.as_path(), cfg_root.join("linked")).unwrap();
 
         let found = InstallationHome::list_registered(&env).unwrap();
-        let summary: Vec<_> = found
-            .iter()
-            .map(|r| (r.home.name.as_str(), r.config_dir.as_path(), r.paused))
-            .collect();
-        assert_eq!(
-            summary,
-            vec![
-                ("alpha", alpha_dir.as_path(), PauseState::Active),
-                ("beta", beta_dir.as_path(), PauseState::Paused),
-            ]
-        );
+        assert_eq!(found.len(), 3);
+        assert!(matches!(
+            &found[0],
+            RegisteredEntry::Valid(r) if r.home.name == "alpha" && r.config_dir == alpha_dir && r.paused == PauseState::Active
+        ));
+        assert!(matches!(
+            &found[1],
+            RegisteredEntry::Valid(r) if r.home.name == "beta" && r.config_dir == beta_dir && r.paused == PauseState::Paused
+        ));
+        assert!(matches!(
+            &found[2],
+            RegisteredEntry::Invalid { home, .. } if home.name == "corrupt"
+        ));
     }
 
     #[test]

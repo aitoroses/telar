@@ -31,24 +31,36 @@ pub(super) fn resolve_seat_context(
     explicit_seat: Option<&str>,
     cli_env: &CliEnv,
 ) -> Result<Context, String> {
-    if let Some(target) = cli_env.explicit_instance.as_deref()
-        && let Some(address) = seat_address(cli_env).map_err(|r| render_refusal(&r))?
+    let env_seat = seat_address(cli_env).map_err(|r| render_refusal(&r))?;
+    if let (Some(target), Some(address)) = (cli_env.explicit_instance.as_deref(), &env_seat)
         && target != address.installation
     {
-        return Err(render_refusal(&cli_refusal(
-            "SEAT_VIEW_REFUSED",
-            format!(
-                "seat {}/{} cannot run a seat verb on foreign instance {target}",
-                address.installation, address.seat
-            ),
-            "Unset TELAR_SEAT to act as a manual seat on another instance.",
-        )));
+        return Err(foreign_seat_verb_refusal(address, target));
     }
-    if let Some(raw) = explicit_seat {
-        return explicit_seat_context(raw, cli_env);
+    let context = if let Some(raw) = explicit_seat {
+        explicit_seat_context(raw, cli_env)?
+    } else {
+        let resolved = Context::resolve(cli_env).map_err(|r| render_refusal(&r))?;
+        with_identity_seat(resolved, cli_env)?
+    };
+    if let Some(address) = &env_seat {
+        let target = context.instance().map_err(|r| render_refusal(&r))?;
+        if target != address.installation {
+            return Err(foreign_seat_verb_refusal(address, &target));
+        }
     }
-    let context = Context::resolve(cli_env).map_err(|r| render_refusal(&r))?;
-    with_identity_seat(context, cli_env)
+    Ok(context)
+}
+
+fn foreign_seat_verb_refusal(address: &SeatAddress, target: &str) -> String {
+    render_refusal(&cli_refusal(
+        "SEAT_VIEW_REFUSED",
+        format!(
+            "seat {}/{} cannot run a seat verb on foreign instance {target}",
+            address.installation, address.seat
+        ),
+        "Unset TELAR_SEAT to act as a manual seat on another instance.",
+    ))
 }
 
 pub(super) fn parse_seat_for_context(raw: &str, context: &Context) -> Result<SeatAddress, String> {

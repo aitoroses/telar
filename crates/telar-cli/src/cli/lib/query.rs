@@ -1,7 +1,9 @@
 use super::Streams;
 use super::configuration::installation_call_with;
 use super::context::{Context, authorize_cross_instance};
-use super::home::{CliEnv, InstallationHome, TRAIL_FILE, files_for_dir};
+use super::home::{
+    CliEnv, InstallationHome, RegisteredEntry, RegisteredInstance, TRAIL_FILE, files_for_dir,
+};
 use super::installation::verified_installation_in;
 use super::js_transport::JsTransport;
 use super::read_model::{Now, select_with_read_model};
@@ -114,25 +116,22 @@ pub(super) fn cmd_query_all<O: Write, E: Write>(
 
 fn run_query_all(query: &QueryArgs, cli_env: &CliEnv) -> Result<String, Refusal> {
     authorize_cross_instance(cli_env)?;
-    let registered = InstallationHome::list_registered(cli_env)
+    let entries = InstallationHome::list_registered(cli_env)
         .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check HOME and the XDG directories."))?;
     let mut rows = Vec::new();
     let mut skipped = Vec::new();
-    for reg in registered {
-        if !reg.home.has_trail() {
-            skipped.push(json!({ "instance": reg.home.name, "reason": "NO_TRAIL" }));
-            continue;
-        }
-        let ctx = QueryContext {
-            home: reg.home.clone(),
-            principal: Principal::Installation,
-        };
-        match run_query_in(&query.name, &query.args, &ctx, &reg.config_dir) {
-            Ok(decoded) => append_instance_rows(&reg.home.name, decoded, &mut rows),
-            Err(refusal) if matches!(refusal.code(), "UNKNOWN_QUERY" | "NO_TRAIL") => {
-                skipped.push(json!({ "instance": reg.home.name, "reason": refusal.code() }));
+    for entry in entries {
+        match entry {
+            RegisteredEntry::Invalid { home, error } => {
+                skipped.push(json!({
+                    "instance": home.name,
+                    "reason": "INVALID_REGISTRATION",
+                    "message": error,
+                }));
             }
-            Err(refusal) => return Err(refusal),
+            RegisteredEntry::Valid(reg) => {
+                query_registered_instance(query, &reg, &mut rows, &mut skipped)?;
+            }
         }
     }
     if wants_json(query.format, cli_env.terminal) {
@@ -140,6 +139,48 @@ fn run_query_all(query: &QueryArgs, cli_env: &CliEnv) -> Result<String, Refusal>
     } else {
         Ok(render_query_all_table(&query.name, &rows, &skipped))
     }
+}
+
+fn query_registered_instance(
+    query: &QueryArgs,
+    reg: &RegisteredInstance,
+    rows: &mut Vec<Value>,
+    skipped: &mut Vec<Value>,
+) -> Result<(), Refusal> {
+    match reg.home.probe_trail() {
+        Ok(false) => {
+            skipped.push(json!({ "instance": reg.home.name, "reason": "NO_TRAIL" }));
+            return Ok(());
+        }
+        Err(msg) => {
+            skipped.push(json!({
+                "instance": reg.home.name,
+                "reason": "TRAIL_ERROR",
+                "message": msg,
+            }));
+            return Ok(());
+        }
+        Ok(true) => {}
+    }
+    let ctx = QueryContext {
+        home: reg.home.clone(),
+        principal: Principal::Installation,
+    };
+    match run_query_in(&query.name, &query.args, &ctx, &reg.config_dir) {
+        Ok(decoded) => append_instance_rows(&reg.home.name, decoded, rows),
+        Err(refusal) if matches!(refusal.code(), "UNKNOWN_QUERY" | "NO_TRAIL") => {
+            skipped.push(json!({ "instance": reg.home.name, "reason": refusal.code() }));
+        }
+        Err(refusal) if refusal.code() == "TRAIL_ERROR" => {
+            skipped.push(json!({
+                "instance": reg.home.name,
+                "reason": "TRAIL_ERROR",
+                "message": refusal.message(),
+            }));
+        }
+        Err(refusal) => return Err(refusal),
+    }
+    Ok(())
 }
 
 fn append_instance_rows(instance: &str, decoded: Value, out: &mut Vec<Value>) {
@@ -286,7 +327,7 @@ fn select(
 pub(super) fn open_readonly_store(
     home: &InstallationHome,
 ) -> Result<SqliteTrailStore, QueryFailure> {
-    let failed = |message: String| ("QUERY_FAILED", message);
+    let failed = |message: String| ("TRAIL_ERROR", message);
     let path = home.trail_path_str().map_err(failed)?;
     let no_trail = || {
         (
@@ -294,13 +335,13 @@ pub(super) fn open_readonly_store(
             format!("{path} does not exist; run telar host first"),
         )
     };
-    if !home.has_trail() {
+    if !home.probe_trail().map_err(failed)? {
         return Err(no_trail());
     }
     let files = files_for_dir(&home.share_dir).map_err(failed)?;
     let db = match files.open_existing_sqlite(TRAIL_FILE) {
         Ok(db) => db,
-        Err(FilesError::NotFound { .. } | FilesError::InvalidRoot { .. }) => return Err(no_trail()),
+        Err(FilesError::NotFound { .. }) => return Err(no_trail()),
         Err(err) => return Err(failed(format!("{path}: {err}"))),
     };
     SqliteTrailStore::open_existing_granted(db).map_err(|e| failed(e.to_string()))

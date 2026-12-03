@@ -3,6 +3,8 @@ mod tests {
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs::{self, File, OpenOptions};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command as StdCommand, Stdio};
     use std::time::Duration;
@@ -389,6 +391,33 @@ export default installation.config({{
         }
     }
 
+    fn assert_all_view_foreign_verbs_refused(fleet: &Fleet, seat: &str) {
+        let denied_cases: &[&[&str]] = &[
+            &["host", "--all", "--once"],
+            &["-i", "spoke", "update"],
+            &["-i", "spoke", "check"],
+            &["-i", "spoke", "replay"],
+            &["-i", "spoke", "test"],
+            &["-i", "spoke", "explore", "--depth", "1"],
+            &["-i", "spoke", "host", "--once"],
+            &["-i", "spoke", "context"],
+            &["use", "spoke"],
+            &["-i", "spoke", "show"],
+            &["-i", "spoke", "read", "f-000001"],
+            &["-i", "spoke", "answer", "c-000001"],
+            &["show", "--seat", "spoke/s-000001"],
+            &["read", "f-000001", "--seat", "spoke/s-000001"],
+            &["answer", "c-000001", "--seat", "spoke/s-000001"],
+        ];
+        for denied in denied_cases {
+            assert_eq!(
+                refusal_code(fleet.telar_seat(seat).args(*denied)),
+                "SEAT_VIEW_REFUSED",
+                "all-view seat must be refused on {denied:?}"
+            );
+        }
+    }
+
     #[test]
     fn cross_instance_seat_guard_allows_all_view_and_refuses_blind_and_lineage() {
         let fleet = Fleet::new("mi-seat-guard");
@@ -416,16 +445,7 @@ export default installation.config({{
         ] {
             fleet.telar_seat(&op_seat).args(ok).assert().success();
         }
-        for denied in [
-            &["host", "--all", "--once"][..],
-            &["-i", "spoke", "show"][..],
-        ] {
-            assert_eq!(
-                refusal_code(fleet.telar_seat(&op_seat).args(denied)),
-                "SEAT_VIEW_REFUSED"
-            );
-        }
-
+        assert_all_view_foreign_verbs_refused(&fleet, &op_seat);
         assert_cross_instance_refused(&fleet, &lead_seat);
         assert_cross_instance_refused(&fleet, &rev_seat);
         assert_cross_instance_refused(&fleet, "hub/s-999999");
@@ -558,5 +578,84 @@ export default installation.config({{
             instance_host_status(&fleet, "beta").as_deref() == Some("running")
         })
         .unwrap();
+    }
+
+    #[test]
+    fn malformed_host_json_is_isolated_in_status_query_and_host_all() {
+        let fleet = Fleet::new("mi-malformed-host-json");
+        fleet.add_manual("alpha", QuerySet::StandardOnly);
+        let corrupt_dir = fleet.xdg_config.join("telar/corrupt");
+        fs::create_dir_all(&corrupt_dir).unwrap();
+        fs::write(corrupt_dir.join("host.json"), "{not-valid-json").unwrap();
+
+        fleet.run_ok(&["host", "--all", "--once"]);
+        assert!(fleet.trail_path("alpha").is_file());
+        assert!(fleet.state_dir("corrupt").join("last-error.json").is_file());
+
+        let st = fleet.status_all();
+        assert_eq!(status_entry(&st, "alpha")["hostStatus"], "stopped");
+        let corrupt_st = status_entry(&st, "corrupt");
+        assert_eq!(corrupt_st["hostStatus"], "error");
+        assert_eq!(corrupt_st["lastError"]["code"], "INVALID_REGISTRATION");
+
+        let qr = fleet.run_json(&["query", "--all", "cases"]);
+        assert_eq!(qr["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(qr["rows"][0]["instance"], "alpha");
+        let skipped = qr["skipped"].as_array().unwrap();
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0]["instance"], "corrupt");
+        assert_eq!(skipped[0]["reason"], "INVALID_REGISTRATION");
+    }
+
+    #[cfg(unix)]
+    struct ModeGuard {
+        path: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl ModeGuard {
+        fn lock_down(path: PathBuf) -> Self {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            Self { path }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            drop(fs::set_permissions(
+                &self.path,
+                fs::Permissions::from_mode(0o755),
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_state_dir_and_trail_surface_error_not_stopped_or_no_trail() {
+        let fleet = Fleet::new("mi-probe-io-errors");
+        fleet.add_manual("alpha", QuerySet::StandardOnly);
+        fleet.run_ok(&["host", "--all", "--once"]);
+
+        let state_guard = ModeGuard::lock_down(fleet.state_dir("alpha"));
+        let st_state = status_entry(&fleet.status_all(), "alpha");
+        assert_eq!(st_state["hostStatus"], "error", "{st_state}");
+        assert_eq!(st_state["lastError"]["code"], "STATE_ERROR", "{st_state}");
+        drop(state_guard);
+
+        let share_dir = fleet.xdg_data.join("telar/alpha");
+        let share_guard = ModeGuard::lock_down(share_dir);
+        let st_trail = status_entry(&fleet.status_all(), "alpha");
+        assert_eq!(st_trail["hostStatus"], "error", "{st_trail}");
+        assert_eq!(st_trail["lastError"]["code"], "TRAIL_ERROR", "{st_trail}");
+        let qr = fleet.run_json(&["query", "--all", "cases"]);
+        assert_eq!(qr["skipped"][0]["instance"], "alpha");
+        assert_eq!(qr["skipped"][0]["reason"], "TRAIL_ERROR", "{qr}");
+        drop(share_guard);
+
+        assert_eq!(
+            status_entry(&fleet.status_all(), "alpha")["hostStatus"],
+            "stopped"
+        );
     }
 }
