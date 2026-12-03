@@ -32,6 +32,9 @@ Step-by-step guides for extending an installation.
 
 Contracts and CLI surfaces for operating and extending telar.
 
+- [CLI](reference/cli.md)
+- [Build](reference/build.md)
+- [Contract checks](reference/contract.md)
 - [Running the host](reference/host.md)
 - [The lock](reference/lock.md)
 - [Trail](reference/trail.md)
