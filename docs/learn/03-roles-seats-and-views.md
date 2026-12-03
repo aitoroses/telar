@@ -81,7 +81,7 @@ A **send hook** (`hooks.send`) is an optional installation gate over rendered te
 
 Parse hook input with [`decodeSendHookArgs`](../reference/spec-core.md#decodesendhookargs) and return a `SendVerdict` (`{ allow: true }` or `{ allow: false, reason }`):
 
-- **Message delivery** (`subject._tag === "Message"`): each hook call records `extension-observed` followed by `message-delivered` or `message-withheld` on the [trail](01-why-telar.md#trail). Message inputs carry `subject.origin` (`Step` for step-emitted messages, `Seat` for direct sends, [ADR 0032](../adr/0032-a-send-hook-sees-where-a-message-came-from.md)), so a hook can require a message kind to pass through a declared [step](01-why-telar.md#step).
+- **Message delivery** (`subject._tag === "Message"`): each hook call records `extension-observed` followed by `message-delivered` or `message-withheld` on the [trail](01-why-telar.md#trail). Message inputs carry `subject.origin` (`_tag: "Step"` for step-emitted messages, `_tag: "Seat"` for direct sends, [ADR 0032](../adr/0032-a-send-hook-sees-where-a-message-came-from.md)), so a hook can require a message kind to pass through a declared [step](01-why-telar.md#step).
 - **Draft gate** (`subject._tag === "Draft"`): `telar answer` runs the same hook before printing a draft, checking with `--dry-run`, or accepting a submitted answer file, refusing with `SEND_DENIED` when the hook denies. Printing a draft and `--dry-run` open the trail read-only, and draft gate calls do not write `extension-observed` or delivery facts.
 
 ```ts

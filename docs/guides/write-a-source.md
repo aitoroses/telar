@@ -10,7 +10,7 @@ Wire std's [`schedule`](../reference/sources.md#std-source-telarstdsourceschedul
 
 ## 1. Wire std's schedule source
 
-List [`schedule`](../reference/sources.md#std-source-telarstdsourceschedule1) in `installation.ts` with the plugin entry points (`declare` and `call`), then configure an instance in `telar.config.ts` with a default export. The configuration's `sources` map is typed by [`SourcesFor`](../reference/sources.md#team-config) so invalid options or clashing `opens.data` keys fail typechecking ([Team config](../reference/sources.md#team-config)).
+List [`schedule`](../reference/sources.md#std-source-telarstdsourceschedule1) in `installation.ts` with the plugin entry points (`declare` and `call`), then configure an instance in `telar.config.ts` with a default export. The configuration's `sources` map is typed by [`SourcesFor`](../reference/spec-types.md#sourcesfor) so invalid options or clashing `opens.data` keys fail typechecking ([Team config](../reference/sources.md#team-config)).
 
 ```ts
 // fold-start
