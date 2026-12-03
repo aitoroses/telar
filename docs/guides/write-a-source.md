@@ -9,7 +9,7 @@ Wire std's [`schedule`](../reference/sources.md#std-source-telarstdsourceschedul
 
 ## 1. Wire std's schedule source
 
-List [`schedule`](../reference/sources.md#std-source-telarstdsourceschedule1) in the [installation](../learn/01-why-telar.md#installation), then configure an instance in `telar.config.ts`. The configuration's `sources` map is typed by [`SourcesFor`](../reference/sources.md#team-config) so invalid options or clashing `opens.data` keys fail typechecking ([Team config](../reference/sources.md#team-config)).
+List [`schedule`](../reference/sources.md#std-source-telarstdsourceschedule1) in `installation.ts` with the plugin entry points (`declare` and `call`), then configure an instance in `telar.config.ts` with a default export. The configuration's `sources` map is typed by [`SourcesFor`](../reference/sources.md#team-config) so invalid options or clashing `opens.data` keys fail typechecking ([Team config](../reference/sources.md#team-config)).
 
 ```ts
 // fold-start
@@ -23,17 +23,27 @@ export const acme = defineInstallation({
   name: "acme", sources: [schedule], queries: [cases],
   spec: ({ name }) => installation({ name, roles: [lead], classes: [ops], root: healthRound, protocols: [healthRound], roster: { seating: {}, caps: {}, grants: {} } }),
 });
-export const instanceConfig = acme.config({
-  name: "acme",
-  sources: {
-    "weekly-health": { source: "telar.std/source/schedule/1", options: { at: "09:00", tz: "Europe/Madrid", on: ["mon"] }, opens: { protocol: "health-round", data: { area: "telar" } } },
-  },
-});
+export const { declare, call } = acme;
 ```
 
-Check the configuration, poll once, and inspect opened [cases](../learn/01-why-telar.md#case):
+Initialize, write `telar.config.ts`, check the configuration, poll once, and inspect opened [cases](../learn/01-why-telar.md#case):
 
 ```sh
+telar init ./installation.ts
+cat <<'EOF' > telar.config.ts
+import { "acme" as installation } from "./installation.ts";
+
+export default installation.config({
+  name: "acme",
+  sources: {
+    "weekly-health": {
+      source: "telar.std/source/schedule/1",
+      options: { at: "09:00", tz: "Europe/Madrid", on: ["mon"] },
+      opens: { protocol: "health-round", data: { area: "telar" } },
+    },
+  },
+});
+EOF
 telar check
 telar host --once
 telar query cases
@@ -70,11 +80,11 @@ export const feed = defineSource({
 });
 ```
 
-Declare `capabilities: ["process"]` on the installation and grant `acme-feed` under `roster.grants.acme.process`.
+Declare `capabilities: ["process"]` on the installation and grant `acme-feed` under `roster.grants.acme.process`. Process grants compare whole `argv` elements rather than string prefixes, so passing `options.url` as one argument requires granting the exact configured URL.
 
 ## 3. Prove it with the source contract
 
-Run [`checkSource`](../reference/sources.md#the-contract) across a clock sequence with `invalidOptions` and fake powers ([The contract](../reference/sources.md#the-contract)). To verify case opening and cursor deduplication in a scenario, see [In a scenario](../reference/sources.md#in-a-scenario).
+Save a Node test module (`source.test.ts`), separate from the QuickJS installation module, and run [`checkSource`](../reference/sources.md#the-contract) across a clock sequence with `invalidOptions` and fake powers ([The contract](../reference/sources.md#the-contract)). To verify case opening and cursor deduplication in a scenario, see [In a scenario](../reference/sources.md#in-a-scenario).
 
 ```ts
 // fold-start
@@ -97,11 +107,13 @@ export function proveFeed(source: AnySource): void {
 
 ## Complete result
 
+Save `installation.ts` with the plugin entry points (`declare` and `call`), the exact URL grant, a `pack` scenario, and no Node-only imports:
+
 ```ts
 // fold-start
-import assert from "node:assert/strict";
-import { checkSource } from "telar/contract";
-import { defineClass, defineInstallation, defineSource, fakeFiles, fakeRead, installation, protocol, role, SourceError, step, t, type StandardSchema, type WorldPowers } from "telar/spec";
+import { scenario } from "telar/scenario";
+import { defineClass, defineInstallation, defineSource, installation, protocol, role, SourceError, step, t, type StandardSchema } from "telar/spec";
+import { cases } from "telar/std";
 const schema = <T>(validate: StandardSchema<T>["~standard"]["validate"]): StandardSchema<T> => ({ "~standard": { version: 1, vendor: "acme", validate } });
 const feedOptions = schema<{ readonly url: string }>((raw) => {
   const url: unknown = typeof raw === "object" && raw !== null ? Reflect.get(raw, "url") : undefined;
@@ -111,11 +123,8 @@ const titleSchema = schema<string>((raw) => (typeof raw === "string" && raw.leng
 const lead = role("lead", { view: "all" });
 const ops = defineClass("ops", { authorized: [lead] });
 const item = protocol("item", { data: { title: t.string({ nonEmpty: true }) }, states: ["open", "done"], start: "open", final: ["done"], steps: [step("close", { from: "open", to: "done" })] });
-const feedJson = JSON.stringify([{ id: "a", at: "2026-12-01T09:00:00.000Z", title: "first" }, { id: "b", at: "2026-12-02T09:00:00.000Z", title: "second" }]);
-const fakePowers: WorldPowers = {
-  roots: {}, files: fakeFiles(), read: fakeRead(), network: () => { throw new Error("unused"); },
-  process: () => ({ exitCode: 0, stdout: feedJson, stderr: "", startedAt: "2026-12-01T00:00:00Z", endedAt: "2026-12-01T00:00:01Z" }),
-};
+const feedUrl = "https://example.test/feed";
+const feedJson = JSON.stringify([{ id: "a", at: "2026-12-01T09:00:00.000Z", title: "first" }]);
 // fold-end
 export const feed = defineSource({
   id: "acme/source/feed/1", options: feedOptions, event: { title: titleSchema },
@@ -131,14 +140,42 @@ export const feed = defineSource({
   },
 });
 export const acme = defineInstallation({
-  name: "acme", sources: [feed], capabilities: ["process"],
+  name: "acme", sources: [feed], queries: [cases], capabilities: ["process"],
   spec: ({ name }) => installation({
     name, roles: [lead], classes: [ops], root: item, protocols: [item],
-    roster: { seating: {}, caps: {}, grants: { acme: { process: [{ executable: "acme-feed", argsPrefix: ["https://"] }] } } },
+    roster: { seating: {}, caps: {}, grants: { acme: { process: [{ executable: "acme-feed", args: [feedUrl] }] } } },
   }),
+  pack: (_cfg, spec) => [
+    scenario({
+      id: "acme/feed", title: "the feed opens an item", spec,
+      config: { sources: { feed: { source: feed.id, options: { url: feedUrl }, opens: { protocol: "item" } } } },
+      world: { clockStart: "2026-12-01T10:00:00Z", process: [{ executable: "acme-feed", stdout: feedJson }] },
+    }).worldEvent({ kind: "source", instance: "feed" }, { bind: { $first: { kind: "case", protocol: item } }, expect: { states: { $first: "done" } } }).build(),
+  ],
 });
-assert.deepEqual(checkSource(feed, {
-  options: { url: "https://example.test/feed" }, invalidOptions: [{ options: { url: 3 }, path: ["url"] }],
-  clock: ["2026-12-01T10:00:00Z", "2026-12-03T00:00:00Z"], events: 2, powers: fakePowers,
-}), []);
+export const { declare, call } = acme;
+```
+
+Initialize, write `telar.config.ts`, check the installation and scenario, poll once with `acme-feed` on `PATH`, and run the Node contract proof (`source.test.ts` from step 3) separately:
+
+```sh
+telar init ./installation.ts
+cat <<'EOF' > telar.config.ts
+import { "acme" as installation } from "./installation.ts";
+
+export default installation.config({
+  name: "acme",
+  sources: {
+    feed: {
+      source: "acme/source/feed/1",
+      options: { url: "https://example.test/feed" },
+      opens: { protocol: "item" },
+    },
+  },
+});
+EOF
+telar check
+telar host --once
+telar query cases
+node --input-type=module -e 'import { feed } from "./installation.ts"; import { proveFeed } from "./source.test.ts"; proveFeed(feed);'
 ```

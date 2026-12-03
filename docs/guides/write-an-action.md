@@ -29,7 +29,7 @@ export const tag = defineAction({
 
 ## 2. Prove it with the action contract
 
-Run [`checkAction`](../reference/actions.md#declare-an-action) with fake powers covering success and each refusal code ([Actions](../reference/actions.md#declare-an-action)).
+Save a Node test module (`action.test.ts`), separate from the QuickJS installation module, and run [`checkAction`](../reference/actions.md#declare-an-action) with fake powers covering success and each refusal code ([Actions](../reference/actions.md#declare-an-action)).
 
 ```ts
 // fold-start
@@ -87,19 +87,15 @@ export const wireAcme = (tagAction: RunnableAction) => defineInstallation({
 
 ## Complete result
 
+Save `installation.ts` with the plugin entry points (`declare` and `call`) and no Node-only imports:
+
 ```ts
 // fold-start
-import assert from "node:assert/strict";
-import { checkAction } from "telar/contract";
-import { ActionError, contract, defineAction, defineClass, defineInstallation, fakeFiles, fakeRead, fields, installation, protocol, role, step, t, type WorldPowers } from "telar/spec";
+import { ActionError, contract, defineAction, defineClass, defineInstallation, fields, installation, protocol, role, step, t } from "telar/spec";
 import { stdActions } from "telar/std";
 const lead = role("lead", { view: "all" });
 const ops = defineClass("ops", { authorized: [lead] });
 const releaseData = fields({ repoDir: t.string({ nonEmpty: true }), name: t.string({ nonEmpty: true }) });
-const git = (exitCode: number): WorldPowers => ({
-  roots: {}, files: fakeFiles(), read: fakeRead(), network: () => { throw new Error("unused"); },
-  process: () => ({ exitCode, stdout: "", stderr: exitCode === 0 ? "" : "fatal: tag exists", startedAt: "2026-01-01T00:00:00Z", endedAt: "2026-01-01T00:00:01Z" }),
-});
 // fold-end
 export const tag = defineAction({
   id: "acme/action/tag/1",
@@ -129,9 +125,18 @@ export const acme = defineInstallation({
     },
   }),
 });
-assert.deepEqual(checkAction(tag, { cases: [
-  { input: { repoDir: "repo", name: "v1" }, powers: git(0) },
-  { input: { repoDir: "repo", name: "v1" }, powers: git(128), code: "GIT_COMMAND_FAILED" },
-  { input: { repoDir: "repo", name: "--force" }, powers: git(0), code: "INVALID_INPUT" },
-] }), []);
+export const { declare, call } = acme;
+```
+
+Initialize `telar.config.ts`, check the installation, and run the Node contract proof (`action.test.ts` from step 2) separately:
+
+```sh
+telar init ./installation.ts
+cat <<'EOF' > telar.config.ts
+import { "acme" as installation } from "./installation.ts";
+
+export default installation.config({ name: "acme" });
+EOF
+telar check
+node --input-type=module -e 'import { tag } from "./installation.ts"; import { proveTag } from "./action.test.ts"; proveTag(tag);'
 ```

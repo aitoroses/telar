@@ -26,7 +26,7 @@ export const majority = defineEvaluator({
 
 ## 2. Prove it with the evaluator contract
 
-Run [`checkEvaluator`](../reference/evaluators.md#the-contract) with cases reaching both `holds: true` and `holds: false` ([The contract](../reference/evaluators.md#the-contract)).
+Save a Node test module (`evaluator.test.ts`), separate from the QuickJS installation module, and run [`checkEvaluator`](../reference/evaluators.md#the-contract) with cases reaching both `holds: true` and `holds: false` ([The contract](../reference/evaluators.md#the-contract)).
 
 ```ts
 import assert from "node:assert/strict";
@@ -70,10 +70,10 @@ export function wireAcme(evaluator: AnyEvaluator) {
 
 ## Complete result
 
+Save `installation.ts` with the plugin entry points (`declare` and `call`) and no Node-only imports:
+
 ```ts
 // fold-start
-import assert from "node:assert/strict";
-import { checkEvaluator } from "telar/contract";
 import { check, contract, defineClass, defineEvaluator, defineInstallation, fields, installation, protocol, role, step, t } from "telar/spec";
 const lead = role("lead", { view: "all" });
 const ops = defineClass("ops", { authorized: [lead] });
@@ -97,8 +97,18 @@ export const acme = defineInstallation({
   name: "acme", evaluators: [majority],
   spec: ({ name }) => installation({ name, roles: [lead], classes: [ops], root: vote, protocols: [vote], roster: { seating: {}, caps: {}, grants: {} } }),
 });
-assert.deepEqual(checkEvaluator(majority, { cases: [
-  { args: { votes: [true, true, false] }, holds: true },
-  { args: { votes: [true, false] }, holds: false },
-] }), []);
+export const { declare, call } = acme;
+```
+
+Initialize `telar.config.ts`, check the installation, and run the Node contract proof (`evaluator.test.ts` from step 2) separately:
+
+```sh
+telar init ./installation.ts
+cat <<'EOF' > telar.config.ts
+import { "acme" as installation } from "./installation.ts";
+
+export default installation.config({ name: "acme" });
+EOF
+telar check
+node --input-type=module -e 'import { majority } from "./installation.ts"; import { proveMajority } from "./evaluator.test.ts"; proveMajority(majority);'
 ```
