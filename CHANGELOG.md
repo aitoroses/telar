@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.14.0](https://github.com/aitoroses/telar/compare/v0.13.0...v0.14.0) (2026-12-03)
+
+
+### Features
+
+* **core:** adopt current spec version for compatible child cases ([#374](https://github.com/aitoroses/telar/issues/374)) ([d7f92e0](https://github.com/aitoroses/telar/commit/d7f92e0557fb36d460090aa19f6b405cbdbe3755))
+
+
+### Bug Fixes
+
+* **docs:** harden docs-check.ts with CommonMark AST, underscore slugs, and retired-URL alias baseline ([#373](https://github.com/aitoroses/telar/issues/373)) ([6dca85b](https://github.com/aitoroses/telar/commit/6dca85bcbb77a34955b488d323ecdae03b17f79b))
+
 ## [0.13.0](https://github.com/aitoroses/telar/compare/v0.12.0...v0.13.0) (2026-12-03)
 
 
