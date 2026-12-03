@@ -1,3 +1,4 @@
+<a id="how-to-declare-and-test-a-query"></a>
 # Declare and test a query
 
 Declare a read-only [query](../learn/05-versions-and-queries.md#query) over the [trail](../learn/01-why-telar.md#trail), prove its SQL with [`checkQuery`](../reference/contract.md#checkquery) and [`telar test`](../reference/cli.md#telar-test), and run it with [`telar query`](../reference/cli.md#telar-query).
@@ -10,7 +11,7 @@ Declare a read-only [query](../learn/05-versions-and-queries.md#query) over the 
 
 ## 1. Define the row schema and SQL
 
-Declare each query with [`defineQuery`](../reference/queries.md#declaring-installation-queries), supplying synchronous [`StandardSchema`](../reference/spec-wire-types.md#standardschema) v1 validators for `row` and any `args` bound in SQL as `:<name>` ([Declaring installation queries](../reference/queries.md#declaring-installation-queries), [The read model](../reference/queries.md#the-read-model), [Trail](../reference/trail.md)).
+Declare each query with [`defineQuery`](../reference/queries.md#definequery), supplying synchronous [`StandardSchema`](../reference/spec-wire-types.md#standardschema) v1 validators for `row` and any `args` bound in SQL as `:<name>` ([Declaring installation queries](../reference/queries.md#declaring-installation-queries), [The read model](../reference/queries.md#the-read-model), [Trail](../reference/trail.md)).
 
 ```ts
 import { defineQuery, type StandardSchema } from "telar/spec";
@@ -46,6 +47,7 @@ export const closedOf = defineQuery({
 });
 ```
 
+<a id="3-check-the-querys-contract-in-a-unit-test"></a>
 ## 2. Prove the query contract in a unit test
 
 Save a Node test module (`query.test.ts`), separate from the QuickJS installation module, and run [`checkQuery`](../reference/contract.md#checkquery) against an in-memory `node:sqlite` database ([The contract](../reference/queries.md#the-contract)).
@@ -69,9 +71,10 @@ export function proveClosedOf(query: Query<{ readonly closed: number }, { readon
 }
 ```
 
+<a id="2-register-the-query-and-prove-it-on-a-scenario-trail"></a>
 ## 3. Register the query and prove it on a scenario trail
 
-Register your queries alongside std's [`cases`](../reference/queries.md#cases) and [`caseStory`](../reference/queries.md#case-story) in `defineInstallation({ queries })`, and return a `TrailProof` from `test` to prove the SQL on a [scenario](../learn/05-versions-and-queries.md#scenario) trail. To prove a refusal bites, return a mutant `{ scenario, failsWith: "<text>" }` alongside it ([`telar explore`](../reference/cli.md#telar-explore) skips mutants).
+Register your queries alongside std's [`cases`](../reference/queries.md#cases) and [`caseStory`](../reference/queries.md#casestory) in [`defineInstallation({ queries })`](../reference/spec-core.md#defineinstallation), and return a [`TrailProof`](../reference/spec-types.md#trailproof) from `test` to prove the SQL on a [scenario](../learn/05-versions-and-queries.md#scenario) trail. To prove a refusal bites, return a mutant `{ scenario, failsWith: "<text>" }` alongside it ([`telar explore`](../reference/cli.md#telar-explore) skips mutants).
 
 ```ts
 // fold-start
@@ -107,9 +110,10 @@ export function wireDemo(
 }
 ```
 
+<a id="4-run-the-proof-and-query-a-live-trail"></a>
 ## Complete result
 
-Save `installation.ts` with the exported queries, `TrailProof` scenario, and plugin entry points (`declare` and `call`):
+Save `installation.ts` with the exported queries, [`TrailProof`](../reference/spec-types.md#trailproof) scenario, and plugin entry points (`declare` and `call`):
 
 ```ts
 // fold-start

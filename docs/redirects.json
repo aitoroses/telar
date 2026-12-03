@@ -5,5 +5,17 @@
   "docs/how-to/write-a-source.md": "docs/guides/write-a-source.md",
   "docs/how-to/write-an-action.md": "docs/guides/write-an-action.md",
   "docs/how-to/write-an-evaluator.md": "docs/guides/write-an-evaluator.md",
-  "docs/how-to/write-an-observer.md": "docs/guides/write-an-observer.md"
+  "docs/how-to/write-an-observer.md": "docs/guides/write-an-observer.md",
+  "docs/what-you-can-build.md": "docs/learn/06-std-patterns.md",
+  "docs/what-you-can-build.md#alerts": "docs/learn/05-versions-and-queries.md#query",
+  "docs/what-you-can-build.md#changing-a-running-installation": "docs/learn/05-versions-and-queries.md#adoption",
+  "docs/what-you-can-build.md#judgment-a-closed-question-with-a-ladder-of-seats": "docs/learn/06-std-patterns.md#judgment",
+  "docs/what-you-can-build.md#measures-queries-and-views": "docs/learn/05-versions-and-queries.md#query",
+  "docs/what-you-can-build.md#other-kinds-of-answer": "docs/learn/02-protocols-and-needs.md#answer",
+  "docs/what-you-can-build.md#programmable-approvals": "docs/learn/02-protocols-and-needs.md#authorization",
+  "docs/what-you-can-build.md#reactions-automations-that-route-events": "docs/learn/04-world-and-powers.md#source",
+  "docs/what-you-can-build.md#seen-in-production": "docs/learn/04-world-and-powers.md#observer",
+  "docs/what-you-can-build.md#the-three-needs": "docs/learn/02-protocols-and-needs.md#need",
+  "docs/what-you-can-build.md#what-you-can-build-with-telar": "docs/learn/06-std-patterns.md#06-standard-patterns",
+  "docs/what-you-can-build.md#whole-installations": "docs/learn/01-why-telar.md#installation"
 }

@@ -68,7 +68,7 @@ An **effect** is what a [step](01-why-telar.md#step) makes happen once its [need
 
 ## Action
 
-An **action** is an [effect](#effect) that changes something outside `telar`, declared with `defineAction`. Each action declares its input and output [contracts](#contract), an optional governing [class](#class), and its `run` implementation.
+An **action** is an [effect](#effect) that changes something outside `telar`, declared with [`defineAction`](../reference/actions.md#defineaction). Each action declares its input and output [contracts](#contract), an optional governing [class](#class), and its `run` implementation.
 
 ## Bound
 

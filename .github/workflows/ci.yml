@@ -33,7 +33,7 @@ jobs:
           - recipe: test
             tools: just node pnpm cargo-nextest cargo:ast-bro
           - recipe: hygiene
-            tools: just typos taplo actionlint zizmor yq
+            tools: just node pnpm typos taplo actionlint zizmor yq
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -74,7 +74,7 @@ jobs:
         uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
         with:
           install_args: ${{ matrix.tools }}
-      - if: steps.affected.outputs.code == 'true' && matrix.recipe != 'hygiene'
+      - if: steps.affected.outputs.code == 'true'
         run: pnpm --dir packages/telar install --frozen-lockfile
       - if: steps.affected.outputs.code == 'true' && (matrix.recipe == 'lint' || matrix.recipe == 'test')
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

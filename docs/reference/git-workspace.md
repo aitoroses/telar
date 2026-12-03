@@ -48,7 +48,7 @@ The lock is the ref `refs/telar-workspace/lock` in the bare repo. It points at a
 
 ## remove
 
-Removes the seat's worktree of each repo with `git worktree remove --force`, then runs `rmdir <seat>` in `roots.workspaces` to remove the empty `<workspaces>/<seat>/` directory (granted by [`GIT_WORKSPACE_GRANT`](#gitworkspacegrant)). The branch stays, so committed work is never lost. Uncommitted work is lost: a workspace holds temporary work, and what must last goes to a commit, a PR or a URL. A repo or worktree that does not exist is skipped.
+Removes the seat's worktree of each repo with `git worktree remove --force`, then runs `rmdir <seat>` in `roots.workspaces` to remove the empty `<workspaces>/<seat>/` directory (granted by [`GIT_WORKSPACE_GRANT`](#git_workspace_grant)). The branch stays, so committed work is never lost. Uncommitted work is lost: a workspace holds temporary work, and what must last goes to a commit, a PR or a URL. A repo or worktree that does not exist is skipped.
 
 ## Refusals
 
@@ -63,7 +63,7 @@ Each is a `GitWorkspaceError` with that `code`.
 
 ## Grant
 
-See [`GIT_WORKSPACE_GRANT`](#gitworkspacegrant) for the process grants required by [`gitWorkspace`](#gitworkspace).
+See [`GIT_WORKSPACE_GRANT`](#git_workspace_grant) for the process grants required by [`gitWorkspace`](#gitworkspace).
 
 ## API entries
 

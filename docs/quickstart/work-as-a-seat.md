@@ -4,18 +4,18 @@ Inspect a [seat](../learn/03-roles-seats-and-views.md#seat)'s open [debts](../le
 
 ## 1. Set `TELAR_SEAT` and inspect your view
 
-Export the seat identifier the host assigned you and run `telar show`.
+Export the seat identifier the host assigned you and run [`telar show`](../reference/cli.md#telar-show).
 
 ```sh
 export TELAR_SEAT="demo/s-000001"
 telar show
 ```
 
-`telar show` prints a `telar.show/1` JSON document listing your `debts`, the [cases](../learn/01-why-telar.md#case) visible under your [view](../learn/03-roles-seats-and-views.md#view), and your `messages`, including each delivered message's rendered `text`.
+[`telar show`](../reference/cli.md#telar-show) prints a `telar.show/1` JSON document listing your `debts`, the [cases](../learn/01-why-telar.md#case) visible under your [view](../learn/03-roles-seats-and-views.md#view), and your `messages`, including each delivered message's rendered `text`.
 
 ## 2. Mark delivered messages read
 
-For every delivered message with `"read": false`, run `telar read`.
+For every delivered message with `"read": false`, run [`telar read`](../reference/cli.md#telar-read).
 
 ```sh
 MESSAGE="f-000002"
@@ -26,7 +26,7 @@ telar read "$MESSAGE"
 READ_RECORDED c-000001 s-000001 f-000002 (1 entries)
 ```
 
-`telar read` records the read on the [trail](../learn/01-why-telar.md#trail) and prints `READ_RECORDED` (the message text is already in `telar show`). That read also satisfies a `read` [acknowledgment](../learn/03-roles-seats-and-views.md#acknowledgment).
+[`telar read`](../reference/cli.md#telar-read) records the read on the [trail](../learn/01-why-telar.md#trail) and prints `READ_RECORDED` (the message text is already in [`telar show`](../reference/cli.md#telar-show)). That read also satisfies a `read` [acknowledgment](../learn/03-roles-seats-and-views.md#acknowledgment).
 
 ## 3. Print a draft for an open debt
 
@@ -55,7 +55,7 @@ Fix every reported field problem until stdout prints:
 
 ## 5. Submit and inspect updated debts
 
-Submit the checked file, then run `telar show` again to see any new debts or messages.
+Submit the checked file, then run [`telar show`](../reference/cli.md#telar-show) again to see any new debts or messages.
 
 ```sh
 telar answer "$TARGET" answer.json
@@ -64,7 +64,7 @@ telar show
 
 ## Complete result
 
-Replace `TELAR_SEAT`, `MESSAGE`, and `TARGET` with ids from `telar show` (set `TARGET` to the message id for an acknowledgment debt):
+Replace `TELAR_SEAT`, `MESSAGE`, and `TARGET` with ids from [`telar show`](../reference/cli.md#telar-show) (set `TARGET` to the message id for an acknowledgment debt):
 
 ```sh
 export TELAR_SEAT="demo/s-000001"
