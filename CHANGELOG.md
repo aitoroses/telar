@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.13.0](https://github.com/aitoroses/telar/compare/v0.12.0...v0.13.0) (2026-12-03)
+
+
+### Features
+
+* **cli,std:** add actionable waiting debts, check --all, and instance-case observer ([#367](https://github.com/aitoroses/telar/issues/367)) ([50b58d2](https://github.com/aitoroses/telar/commit/50b58d2fb169991650300c3304dfe412e37be8d1))
+* **docs:** add packages/telar/scripts/docs-check.ts and unit tests ([#359](https://github.com/aitoroses/telar/issues/359)) ([7d31150](https://github.com/aitoroses/telar/commit/7d311507184ec6c10b187d36c57641527421dedb))
+
 ## [0.12.0](https://github.com/aitoroses/telar/compare/v0.11.0...v0.12.0) (2026-12-03)
 
 
