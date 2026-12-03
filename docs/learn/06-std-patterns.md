@@ -84,7 +84,7 @@ The standard brief [contract](02-protocols-and-needs.md#contract) (stdBrief in `
 
 ## Plan
 
-A **plan** is a parent [protocol](01-why-telar.md#protocol) that moves from planning to running once a planner approves it, then closes only after every child item [case](01-why-telar.md#case) has ended.
+A **plan** is a parent [protocol](01-why-telar.md#protocol) that moves from `planning` to `running` once a planner approves it, then closes only after at least one child item [case](01-why-telar.md#case) exists and every child item case has ended. Because planProtocol requires at least one item (`allowEmpty: false`), an approved plan with no item cases stays `running`.
 
 ```ts
 import { answer, protocol, protocolRef, role, step, t } from "telar/spec";

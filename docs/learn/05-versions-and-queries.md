@@ -12,7 +12,7 @@ Each instance owns four XDG folders separated by durability: `config` (registrat
 
 A **Home Repo** is a person's own repository of context ([ADR 0042](../adr/0042-a-team-writes-telar-config-ts-and-telar-locks-and-homes-the-installation.md), [ADR 0051](../adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)).
 
-It holds `telar.config.ts` and `telar.lock` ([The lock](../reference/lock.md)) beside the person's instructions, docs, and skills. `telar` reads the Home Repo and never writes its instructions. A CLI verb finds its [instance](#instance) from `-i`/`--instance`, `TELAR_SEAT`, a [runner](04-world-and-powers.md#runner)'s declared identity, `telar.config.ts` walking up from the working directory, or `telar use`.
+It holds `telar.config.ts` and `telar.lock` ([The lock](../reference/lock.md)) beside the person's instructions, docs, and skills. `telar` reads the Home Repo and never writes its instructions. A CLI verb resolves its [instance](#instance) first, in order, from `-i`/`--instance`, `TELAR_SEAT`, `telar.config.ts` walking up from the working directory, or the default chosen with `telar use`. For seat verbs when neither `--seat` nor `TELAR_SEAT` names a seat, the CLI then looks for a matching [runner](04-world-and-powers.md#runner) `identity` inside that resolved instance ([Seat runners](../reference/runners.md#shape)).
 
 ## Granted root
 

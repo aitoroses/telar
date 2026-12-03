@@ -45,7 +45,7 @@ Declare a source with [`defineSource`](../reference/sources.md). On each pass, t
 
 A **runner** executes a [seat](03-roles-seats-and-views.md#seat)'s work in an external runtime or tool ([ADR 0046](../adr/0046-seat-runners-are-world.md)).
 
-Declare a runner with [`defineRunner`](../reference/runners.md) with three operations: `wake` starts or resumes work, `poll` reports progress and completed work readings, and `end` tears down the external session idempotently once the seat closes.
+Declare a runner with [`defineRunner`](../reference/runners.md) with three operations: `wake` starts a session (without `ref`) or resumes an existing one (with `ref`), `poll` reports progress and completed work readings, and `end` tears down the external session idempotently. When a seat's cases end or a binding change displaces it, the host runs `end` before committing the seat's closure and retries `end` on the next pass if cleanup fails.
 
 ```ts
 import {
@@ -101,9 +101,11 @@ export const inboxSource = defineSource({
 export const workerRunner = defineRunner({
   id: "acme/runner/worker/1",
   options: emptyObj,
-  wake: ({ seat, prompt }, powers) => {
-    const out = powers.process({ executable: "worker", args: [seat.seat], stdin: prompt });
-    return { ref: out.stdout.trim() || seat.seat, state: "idle" };
+  wake: ({ seat, prompt, ref }, powers) => {
+    const args = ref === undefined ? ["start", seat.seat] : ["resume", ref];
+    const out = powers.process({ executable: "worker", args, stdin: prompt });
+    const sessionRef = ref ?? (out.stdout.trim() || seat.seat);
+    return { ref: sessionRef, state: "idle" };
   },
   poll: ({ ref }) => ({ ref, state: "idle" }),
   end: ({ ref }, powers) => {
