@@ -67,7 +67,7 @@ A `powers.network` request's optional `bearerSecret` uses `"env:NAME"`, resolved
 
 ## std actions
 
-`stdActions` from `telar/std` holds the three std actions (`process`, `gitFetch`, and `gitGrepCount`). All three run in the installation, so list each one a step calls in `defineInstallation({ actions })`.
+[`stdActions`](#stdactions) from `telar/std` holds the three std actions (`process`, `gitFetch`, and `gitGrepCount`). All three run in the installation, so list each one a step calls in `defineInstallation({ actions })`.
 
 `gitFetch` and `gitGrepCount` run `git` in `repoDir`, which the checkout contains, so their `process` grant pins the subcommand, not the directory: `{ executable: "git", argsPrefix: ["fetch"] }` or `["grep"]`, no longer `["-C", <dir>]`.
 
@@ -324,4 +324,4 @@ Narrowed [`Action`](#action) with a required `run` implementation, returned by [
 ```ts
 import { stdActions, type StdActions } from "telar/std"; stdActions satisfies StdActions;
 ```
-Frozen bundle of standard actions (`process`, `gitFetch`, `gitGrepCount`) in `telar/std`, each listed in `defineInstallation({ actions })` when called by a step. See [Action](../learn/02-protocols-and-needs.md#action) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
+Frozen `telar/std` bundle exposing the standard actions specified in [std actions](#std-actions). See [Action](../learn/02-protocols-and-needs.md#action) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).

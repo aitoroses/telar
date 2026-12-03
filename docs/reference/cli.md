@@ -148,7 +148,7 @@ Refuses with `DEBT_NOT_OPEN`, `INVALID_DRAFT`, `INVALID_CASE`, `INVALID_MESSAGE`
 telar build <module.mjs> <types.d.mts> [--out <dir>]
 ```
 
-Verifies `<module.mjs>` carries the current [`SDK_STAMP`](build.md#sdk_stamp) and imports only `telar/spec`, `telar/std`, and `telar/scenario`, checks its `declare`/`call` exports and matching named export, type-checks `<types.d.mts>` against the embedded SDK types, writes canonical `<name>.telar.json` (`telar.bundle/1`) into `<dir>` (default `.`), and prints `BUILT <path>`. Does not accept `-i`/`--instance`. Refuses with `BUILD_INPUT`, `BUILD_SDK`, `BUILD_IMPORT`, `BUILD_MODULE`, `BUILD_TYPES`, `BUILD_WRITE`, or `INSTALLATION_EXPORT_MISSING`. See [Installation](../learn/01-why-telar.md#installation) and [Build](build.md#buildmodule).
+Verifies `<module.mjs>` carries the current [`SDK_STAMP`](build.md#sdk_stamp), verifies both `<module.mjs>` and `<types.d.mts>` import only `telar/spec`, `telar/std`, and `telar/scenario`, checks `<module.mjs>`'s `declare`/`call` exports and matching named export, type-checks `<types.d.mts>` against the embedded SDK types, writes canonical `<name>.telar.json` (`telar.bundle/1`) into `<dir>` (default `.`), and prints `BUILT <path>`. Does not accept `-i`/`--instance`. Refuses with `BUILD_INPUT`, `BUILD_SDK`, `BUILD_IMPORT`, `BUILD_MODULE`, `BUILD_TYPES`, `BUILD_WRITE`, or `INSTALLATION_EXPORT_MISSING`. See [Installation](../learn/01-why-telar.md#installation) and [Build](build.md#buildmodule).
 
 ### `telar test`
 

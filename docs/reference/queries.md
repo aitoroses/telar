@@ -57,7 +57,7 @@ import { cases, type CasesRow } from "telar/std"; import type { Query } from "te
 
 ### judgment-accuracy
 
-`judgmentAccuracy` (`name: "judgment-accuracy"`) counts, per question, version and rung, the labelled, confirmed and unlabelled confident answers, and computes accuracy.
+[`judgmentAccuracy`](std.md#judgmentaccuracy) (`name: "judgment-accuracy"`) queries judgment accuracy as [`JudgmentAccuracyRow`](std-types.md#judgmentaccuracyrow) rows.
 
 ## Declaring installation queries
 

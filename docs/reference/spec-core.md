@@ -110,7 +110,7 @@ defineClass satisfies <const Name extends string>(
 ) => AuthClass<Name>;
 ```
 
-Declares a frozen authorization `AuthClass<Name>` naming non-empty `authorized` [roles](../learn/02-protocols-and-needs.md#role), optional `delegatedWhenAway` entries, required [checks](../learn/02-protocols-and-needs.md#check), `admitsImpossible` (default `false`), and optional `guide`. Unknown roles or invalid checks fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Class](../learn/02-protocols-and-needs.md#class) and [Authorization](../learn/02-protocols-and-needs.md#authorization).
+Declares a frozen authorization `AuthClass<Name>` naming non-empty `authorized` [roles](../learn/02-protocols-and-needs.md#role), optional `delegatedWhenAway` entries, optional `requires` [checks](../learn/02-protocols-and-needs.md#check) (default `[]`), `admitsImpossible` (default `false`), and optional `guide`. Unknown roles or invalid checks fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Class](../learn/02-protocols-and-needs.md#class) and [Authorization](../learn/02-protocols-and-needs.md#authorization).
 
 ### `check`
 
@@ -383,7 +383,7 @@ import { received, type AnyMessageKind, type AnyRole, type Guide, type Need, typ
 received satisfies (msgKind: AnyMessageKind, opts: { readonly from: AnyRole | NonEmpty<AnyRole>; readonly guide?: Guide }) => Need;
 ```
 
-Returns a frozen `Need` (`kind: "message-need"`) that holds when a [message](../learn/03-roles-seats-and-views.md#message) of kind `msgKind` from `opts.from` has been recorded on the [case](../learn/01-why-telar.md#case). Unknown roles or invalid messages fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Message](../learn/03-roles-seats-and-views.md#message) and [Need](../learn/02-protocols-and-needs.md#need).
+Returns a frozen `Need` (`kind: "message-need"`) that holds only when the triggering [message](../learn/03-roles-seats-and-views.md#message) in the current batch has kind `msgKind` and comes from a role in `opts.from`; it does not match historical messages recorded on the [case](../learn/01-why-telar.md#case) in earlier batches. Unknown roles or invalid messages fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Message](../learn/03-roles-seats-and-views.md#message) and [Need](../learn/02-protocols-and-needs.md#need).
 
 ### `set`
 
@@ -480,17 +480,18 @@ Returns the frozen live `WorldPowers` facade (`process`, `files`, `network`, `re
 ### `fakeRead`
 
 ```ts
-import { fakeRead, type FakeReadSeat, type Read, type ShowCase } from "telar/spec";
+import { fakeRead, type FakeReadSeat, type InstanceCaseStatus, type Read, type ShowCase } from "telar/spec";
 
 fakeRead satisfies (input?: {
   readonly cases?: readonly ShowCase[];
   readonly seats?: readonly FakeReadSeat[];
   readonly rows?: Readonly<Record<string, readonly unknown[]>>;
   readonly rules?: unknown;
+  readonly instanceCases?: Readonly<Record<string, Readonly<Record<string, InstanceCaseStatus>>>>;
 }) => Read;
 ```
 
-Returns a frozen in-memory `Read` (`case`, `lineage`, `seats`, `query`, `rules`) test double over fixed data (`rules` defaults to `{}`). Enforces no [view](../learn/03-roles-seats-and-views.md#view) filtering; `read.query` throws `QueryError` if `rows[query.name]` fails row decoding. See [View](../learn/03-roles-seats-and-views.md#view) and [Trail](../learn/01-why-telar.md#trail).
+Returns a frozen in-memory `Read` (`case`, `lineage`, `seats`, `query`, `rules`, `instanceCase`) test double over fixed data (`rules` defaults to `{}`; missing `instanceCases` default to `{ exists: false }`). Enforces no [view](../learn/03-roles-seats-and-views.md#view) filtering; `read.query` throws `QueryError` if `rows[query.name]` fails row decoding. See [View](../learn/03-roles-seats-and-views.md#view) and [Trail](../learn/01-why-telar.md#trail).
 
 ### `formatIsoUtc`
 

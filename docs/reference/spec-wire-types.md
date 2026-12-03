@@ -546,10 +546,10 @@ Git repository and push-branch allowlist `{ repos?, pushBranches? }` inside [`Gr
 ```ts
 import type { FilesGrantDecl, GitGrantDecl, GranteeGrantsDecl, NetworkGrantDecl, ProcessGrantDecl, RootGrantDecl } from "telar/spec";
 type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
-export const check: Eq<GranteeGrantsDecl, { readonly process?: readonly ProcessGrantDecl[] | undefined; readonly roots?: readonly RootGrantDecl[] | undefined; readonly files?: readonly FilesGrantDecl[] | undefined; readonly network?: readonly NetworkGrantDecl[] | undefined; readonly clock?: boolean | undefined; readonly read?: boolean | undefined; readonly git?: GitGrantDecl | undefined }> = true;
+export const check: Eq<GranteeGrantsDecl, { readonly process?: readonly ProcessGrantDecl[] | undefined; readonly roots?: readonly RootGrantDecl[] | undefined; readonly files?: readonly FilesGrantDecl[] | undefined; readonly network?: readonly NetworkGrantDecl[] | undefined; readonly clock?: boolean | undefined; readonly read?: boolean | undefined; readonly instances?: readonly string[] | undefined; readonly git?: GitGrantDecl | undefined }> = true;
 ```
 
-Per-namespace power grant bundle in [`RosterDecl`](#rosterdecl)`.grants` and [`RosterInput`](spec-types.md#rosterinput)`.grants`, authorizing `process`, `roots`, `files`, `network`, `clock`, `read`, and `git`. See [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
+Per-namespace power grant bundle in [`RosterDecl`](#rosterdecl)`.grants` and [`RosterInput`](spec-types.md#rosterinput)`.grants`, authorizing `process`, `roots`, `files`, `network`, `clock`, `read`, `instances`, and `git`. See [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
 
 ### `RoleBindingDecl`
 
@@ -665,15 +665,25 @@ export const check: Eq<ReadSeatsFilter, { readonly role?: string | undefined; re
 
 Optional filter `{ role?, eligibleFor? }` accepted by [`Read`](#read)`.seats` to narrow returned active seats. See [Seat](../learn/03-roles-seats-and-views.md#seat) and [View](../learn/03-roles-seats-and-views.md#view).
 
+### `InstanceCaseStatus`
+
+```ts
+import type { InstanceCaseStatus } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
+export const check: Eq<InstanceCaseStatus, { readonly exists: boolean; readonly phase?: "open" | "closed" | "cancelled"; readonly state?: string; readonly waitingOn?: readonly string[] }> = true;
+```
+
+Read-only metadata snapshot returned by [`Read`](#read)`.instanceCase(instance, caseId)` for a case in another registered instance without exposing case data (`exists`, plus optional `phase`, `state`, and `waitingOn` roles when present). See [Instance](../learn/05-versions-and-queries.md#instance) and [View](../learn/03-roles-seats-and-views.md#view).
+
 ### `Read`
 
 ```ts
-import type { Query, QueryArgInput, QueryArgs, Read, ReadSeatsFilter, ShowCase, ShowSeat } from "telar/spec";
+import type { InstanceCaseStatus, Query, QueryArgInput, QueryArgs, Read, ReadSeatsFilter, ShowCase, ShowSeat } from "telar/spec";
 type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
-export const check: Eq<Read, { readonly case: (id: string) => ShowCase | undefined; readonly lineage: (id: string) => readonly ShowCase[]; readonly seats: (filter?: ReadSeatsFilter) => readonly ShowSeat[]; readonly query: <Row, A extends QueryArgs>(query: Query<Row, A>, args: QueryArgInput<A>) => readonly Row[]; readonly rules: () => unknown }> = true;
+export const check: Eq<Read, { readonly case: (id: string) => ShowCase | undefined; readonly lineage: (id: string) => readonly ShowCase[]; readonly seats: (filter?: ReadSeatsFilter) => readonly ShowSeat[]; readonly query: <Row, A extends QueryArgs>(query: Query<Row, A>, args: QueryArgInput<A>) => readonly Row[]; readonly rules: () => unknown; readonly instanceCase: (instance: string, caseId: string) => InstanceCaseStatus }> = true;
 ```
 
-Principal-scoped read-only trail facade (`case`, `lineage`, `seats`, `query`, `rules`) exposed on [`WorldPowers`](#worldpowers)`.read` and constructed in tests by [`fakeRead`](spec-core.md#fakeread). See [View](../learn/03-roles-seats-and-views.md#view) and [Query](../learn/05-versions-and-queries.md#query).
+Principal-scoped read-only trail facade (`case`, `lineage`, `seats`, `query`, `rules`, `instanceCase`) exposed on [`WorldPowers`](#worldpowers)`.read` and constructed in tests by [`fakeRead`](spec-core.md#fakeread). See [View](../learn/03-roles-seats-and-views.md#view) and [Query](../learn/05-versions-and-queries.md#query).
 
 ### `FakeReadSeat`
 
@@ -809,7 +819,7 @@ type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 
 export const check: Eq<StandardSchemaResult<{ readonly id: string }>, { readonly value: { readonly id: string }; readonly issues?: undefined } | { readonly issues: readonly StandardSchemaIssue[] }> = true;
 ```
 
-Return union of [`StandardSchema`](#standardschema)`["~standard"].validate(value)`: either `{ value }` on success or `{ issues }` on validation failure. See [Schema](../learn/02-protocols-and-needs.md#schema).
+Resolved result union of [`StandardSchema`](#standardschema)`["~standard"].validate(value)` (`validate(value)` itself may return `StandardSchemaResult<Output>` or `PromiseLike<StandardSchemaResult<Output>>`): either `{ value }` on success or `{ issues }` on validation failure. See [Schema](../learn/02-protocols-and-needs.md#schema).
 
 ### `StandardSchema`
 
@@ -819,4 +829,4 @@ type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 
 export const check: Eq<StandardSchema<{ readonly id: string }>, { readonly "~standard": { readonly version: 1; readonly vendor: string; readonly validate: (value: unknown) => StandardSchemaResult<{ readonly id: string }> | PromiseLike<StandardSchemaResult<{ readonly id: string }>> } }> = true;
 ```
 
-Standard Schema v1 validator contract accepted by runners ([Seat runners](runners.md)), sources ([Sources](sources.md)), and queries ([Queries](queries.md)); telar requires synchronous results at runtime. See [Schema](../learn/02-protocols-and-needs.md#schema), [Runner](../learn/04-world-and-powers.md#runner), and [Query](../learn/05-versions-and-queries.md#query).
+Standard Schema v1 validator contract accepted by runners ([Seat runners](runners.md)), sources ([Sources](sources.md)), observer `params` ([Observers](observers.md)), and query arguments (`QueryArg.schema` in [Queries](queries.md); query rows use the separate [`QueryRowSchema`](queries.md#queryrowschema)). At runtime, telar requires synchronous validation results and rejects async `PromiseLike` returns across all of these seams, including observer `params` (which throw `ObserverError` with code `INVALID_OBSERVER`). See [Schema](../learn/02-protocols-and-needs.md#schema), [Runner](../learn/04-world-and-powers.md#runner), [Observer](../learn/04-world-and-powers.md#observer), and [Query](../learn/05-versions-and-queries.md#query).

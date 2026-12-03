@@ -8,7 +8,7 @@ TypeScript types exported by `telar/std` for [verdicts](../learn/06-std-patterns
 ```ts
 import type { JudgmentAccuracyRow } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<JudgmentAccuracyRow, { readonly question: string; readonly questionVersion: string; readonly rung: number; readonly labelled: number; readonly correct: number; readonly unlabelled: number; readonly accuracy: number | null }> = true;
 ```
-Decoded row returned by [`judgmentAccuracy`](std.md#judgmentaccuracy), aggregating confirmed and unconfirmed counts plus `accuracy` (`null` when zero answers are labeled); see [Judgment](../learn/06-std-patterns.md#judgment).
+Decoded row returned by [`judgmentAccuracy`](std.md#judgmentaccuracy) grouped by `question`, `questionVersion`, and `rung`, reporting `labelled` (confident predictions with an override truth), `correct` (labelled predictions matching that truth), and `unlabelled` (confident predictions without one) counts plus `accuracy` (`correct / labelled`, or `null` when `labelled === 0`); see [Judgment](../learn/06-std-patterns.md#judgment).
 ### `StdBrief`
 ```ts
 import type { StdBrief, StdBriefOption, StdBriefRecommendation, StdBriefUrgency, StdTypedRef } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: Eq<Flat<StdBrief>, { readonly headline: string; readonly context: string; readonly ask: string; readonly options: readonly [StdBriefOption, ...StdBriefOption[]]; readonly recommendation: StdBriefRecommendation; readonly evidence: readonly StdTypedRef[]; readonly urgency: StdBriefUrgency }> = true;
