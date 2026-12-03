@@ -6,10 +6,11 @@ Wire std's [`commandObserver`](../reference/observers.md#telarstdobservecommand1
 
 - [01. Why telar](../learn/01-why-telar.md) — installations, trails, cases, protocols, and steps.
 - [02. Protocols and needs](../learn/02-protocols-and-needs.md) — contracts, needs, checks, and refs.
+- [Build an installation](../quickstart/build-an-installation.md#4-build-a-release-bundle) — the `telar` SDK alias installed and Node 22.18+ (or 24+) to run TypeScript contract proofs.
 
 ## 1. Wire std's command observer
 
-Bind [`telar.std/observe/command/1`](../reference/observers.md#telarstdobservecommand1) on an observed [check](../learn/02-protocols-and-needs.md#check), list [`commandObserver`](../reference/observers.md#telarstdobservecommand1) in the [installation](../learn/01-why-telar.md#installation), and grant the executable under `roster.grants["telar.std"]` ([Standard observers](../reference/observers.md#telarstdobservecommand1)).
+Bind [`telar.std/observe/command/1`](../reference/observers.md#telarstdobservecommand1) on an observed [check](../learn/02-protocols-and-needs.md#check), list [`commandObserver`](../reference/observers.md#telarstdobservecommand1) in the [installation](../learn/01-why-telar.md#installation), and grant the executable under `roster.grants["telar.std"]` ([Contract](../reference/observers.md#contract), [Standard observers](../reference/observers.md#telarstdobservecommand1)).
 
 ```ts
 // fold-start
@@ -38,8 +39,6 @@ export const acme = defineInstallation({
 export const { declare, call } = acme;
 ```
 
-`telar check` admits `observe.params`, and `telar host` records `check-observed` with its evidence on each pass ([Contract](../reference/observers.md#contract)).
-
 ## 2. Write a custom observer
 
 Declare a Standard Schema for params and pass it to [`defineObserver`](../reference/observers.md#an-installations-observers). Return `{ ok: null }` for "not yet", throw [`ObserverError`](../reference/observers.md#an-installations-observers) on failure, and use [`parseIsoUtc`](../reference/sources.md#time-helpers) and [`formatIsoUtc`](../reference/sources.md#time-helpers) for timestamps in QuickJS.
@@ -48,15 +47,10 @@ Declare a Standard Schema for params and pass it to [`defineObserver`](../refere
 import { defineObserver, ObserverError, type StandardSchema } from "telar/spec";
 
 const flagParams: StandardSchema<{ readonly executable: string }> = {
-  "~standard": {
-    version: 1, vendor: "acme",
-    validate: (raw) => {
-      const executable: unknown = typeof raw === "object" && raw !== null ? Reflect.get(raw, "executable") : undefined;
-      return typeof executable === "string" && executable.length > 0
-        ? { value: { executable } }
-        : { issues: [{ path: ["executable"], message: "executable must be a non-empty string" }] };
-    },
-  },
+  "~standard": { version: 1, vendor: "acme", validate: (raw) => {
+    const executable: unknown = typeof raw === "object" && raw !== null ? Reflect.get(raw, "executable") : undefined;
+    return typeof executable === "string" && executable.length > 0 ? { value: { executable } } : { issues: [{ path: ["executable"], message: "required" }] };
+  } },
 };
 
 export const flag = defineObserver({
@@ -112,13 +106,10 @@ Save `installation.ts` with the plugin entry points (`declare` and `call`) and n
 import { scenario } from "telar/scenario";
 import { check, contract, defineClass, defineInstallation, defineObserver, fields, installation, ObserverError, protocol, role, step, t, type StandardSchema } from "telar/spec";
 const flagParams: StandardSchema<{ readonly executable: string }> = {
-  "~standard": {
-    version: 1, vendor: "acme",
-    validate: (raw) => {
-      const executable: unknown = typeof raw === "object" && raw !== null ? Reflect.get(raw, "executable") : undefined;
-      return typeof executable === "string" && executable.length > 0 ? { value: { executable } } : { issues: [{ path: ["executable"], message: "required" }] };
-    },
-  },
+  "~standard": { version: 1, vendor: "acme", validate: (raw) => {
+    const executable: unknown = typeof raw === "object" && raw !== null ? Reflect.get(raw, "executable") : undefined;
+    return typeof executable === "string" && executable.length > 0 ? { value: { executable } } : { issues: [{ path: ["executable"], message: "required" }] };
+  } },
 };
 const lead = role("lead", { view: "all" });
 const ops = defineClass("ops", { authorized: [lead] });

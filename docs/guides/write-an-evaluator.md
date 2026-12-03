@@ -6,6 +6,7 @@ Write a pure installation evaluator for a computed [check](../learn/02-protocols
 
 - [01. Why telar](../learn/01-why-telar.md) — installations, trails, protocols, and steps.
 - [02. Protocols and needs](../learn/02-protocols-and-needs.md) — contracts, needs, and checks.
+- [Build an installation](../quickstart/build-an-installation.md#4-build-a-release-bundle) — the `telar` SDK alias installed and Node 22.18+ (or 24+) to run TypeScript contract proofs.
 
 ## 1. Declare the evaluator
 
@@ -43,7 +44,7 @@ export function proveMajority(evaluator: AnyEvaluator): void {
 
 ## 3. Wire it into a check and installation
 
-Name the evaluator's id in a computed [check](../learn/02-protocols-and-needs.md#check) whose input [contract](../learn/02-protocols-and-needs.md#contract) types the arguments, then list the evaluator in the [installation](../learn/01-why-telar.md#installation).
+Name the evaluator's id in a computed [check](../learn/02-protocols-and-needs.md#check) whose input [contract](../learn/02-protocols-and-needs.md#contract) types the arguments, then list the evaluator in the [installation](../learn/01-why-telar.md#installation) ([Refusals](../reference/evaluators.md#refusals)).
 
 ```ts
 // fold-start
@@ -65,8 +66,6 @@ export function wireAcme(evaluator: AnyEvaluator) {
   });
 }
 ```
-
-`telar check` runs scenarios through the evaluator and refuses a retired `ns.name` id with `EVALUATOR_ID_RENAMED` ([Refusals](../reference/evaluators.md#refusals)).
 
 ## Complete result
 

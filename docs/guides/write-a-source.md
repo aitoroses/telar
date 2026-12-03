@@ -6,6 +6,7 @@ Wire std's [`schedule`](../reference/sources.md#std-source-telarstdsourceschedul
 
 - [01. Why telar](../learn/01-why-telar.md) — installations, trails, cases, and protocols.
 - [02. Protocols and needs](../learn/02-protocols-and-needs.md) — schemas and contracts.
+- [Build an installation](../quickstart/build-an-installation.md#4-build-a-release-bundle) — the `telar` SDK alias installed and Node 22.18+ (or 24+) to run TypeScript contract proofs.
 
 ## 1. Wire std's schedule source
 
@@ -54,11 +55,9 @@ telar query cases
 Declare Standard Schemas for `options` and each `event` field, and pass them to [`defineSource`](../reference/sources.md#shape). Return stable `key` values, ISO-UTC `at` timestamps no later than `now`, and decoded `data`, throwing [`SourceError`](../reference/sources.md#refusals) on unrecoverable failures. In QuickJS (which has no `Date`), use [`parseIsoUtc`](../reference/sources.md#time-helpers), [`formatIsoUtc`](../reference/sources.md#time-helpers), and [`zoneOffset`](../reference/sources.md#time-helpers).
 
 ```ts
-import { defineSource, SourceError, type StandardSchema } from "telar/spec";
+import { defineSource, formatIsoUtc, parseIsoUtc, SourceError, type StandardSchema } from "telar/spec";
 
-const schema = <T>(validate: StandardSchema<T>["~standard"]["validate"]): StandardSchema<T> => ({
-  "~standard": { version: 1, vendor: "acme", validate },
-});
+const schema = <T>(validate: StandardSchema<T>["~standard"]["validate"]): StandardSchema<T> => ({ "~standard": { version: 1, vendor: "acme", validate } });
 const feedOptions = schema<{ readonly url: string }>((raw) => {
   const url: unknown = typeof raw === "object" && raw !== null ? Reflect.get(raw, "url") : undefined;
   return typeof url === "string" && url.length > 0 ? { value: { url } } : { issues: [{ path: ["url"], message: "url required" }] };
@@ -68,13 +67,17 @@ const titleSchema = schema<string>((raw) => (typeof raw === "string" && raw.leng
 export const feed = defineSource({
   id: "acme/source/feed/1", options: feedOptions, event: { title: titleSchema },
   poll: ({ now, last, options }, powers) => {
+    const [nowMs, lastMs] = [parseIsoUtc(now), last === undefined ? undefined : parseIsoUtc(last.at)];
+    if (nowMs === undefined || (last !== undefined && lastMs === undefined)) throw new SourceError("INVALID_CLOCK", "invalid ISO-UTC timestamp");
     const out = powers.process({ executable: "acme-feed", args: [options.url] });
     if (out.exitCode !== 0) throw new SourceError("FEED_UNREADABLE", out.stderr.trim());
     const parsed: unknown = JSON.parse(out.stdout);
     return (Array.isArray(parsed) ? parsed : []).flatMap((entry: unknown) => {
       if (typeof entry !== "object" || entry === null) return [];
       const [id, at, title] = [Reflect.get(entry, "id"), Reflect.get(entry, "at"), Reflect.get(entry, "title")];
-      return typeof id === "string" && typeof at === "string" && typeof title === "string" && at <= now && (last === undefined || at > last.at) ? [{ key: id, at, data: { title } }] : [];
+      const atMs = typeof at === "string" ? parseIsoUtc(at) : undefined;
+      return typeof id === "string" && atMs !== undefined && typeof title === "string" && atMs <= nowMs && (lastMs === undefined || atMs > lastMs)
+        ? [{ key: id, at: formatIsoUtc(atMs), data: { title } }] : [];
     });
   },
 });
@@ -84,14 +87,14 @@ Declare `capabilities: ["process"]` on the installation and grant `acme-feed` un
 
 ## 3. Prove it with the source contract
 
-Save a Node test module (`source.test.ts`), separate from the QuickJS installation module, and run [`checkSource`](../reference/sources.md#the-contract) across a clock sequence with `invalidOptions` and fake powers ([The contract](../reference/sources.md#the-contract)). To verify case opening and cursor deduplication in a scenario, see [In a scenario](../reference/sources.md#in-a-scenario).
+Save a Node test module (`source.test.ts`), separate from the QuickJS installation module, and run [`checkSource`](../reference/sources.md#the-contract) across a mixed-precision clock sequence with `invalidOptions` and fake powers ([The contract](../reference/sources.md#the-contract)). To verify case opening and cursor deduplication in a scenario, see [In a scenario](../reference/sources.md#in-a-scenario).
 
 ```ts
 // fold-start
 import assert from "node:assert/strict";
 import { checkSource } from "telar/contract";
 import { fakeFiles, fakeRead, type AnySource, type WorldPowers } from "telar/spec";
-const feedJson = JSON.stringify([{ id: "a", at: "2026-12-01T09:00:00.000Z", title: "first" }, { id: "b", at: "2026-12-02T09:00:00.000Z", title: "second" }]);
+const feedJson = JSON.stringify([{ id: "a", at: "2026-12-01T09:00:00Z", title: "first" }, { id: "b", at: "2026-12-01T09:00:00.250Z", title: "second" }]);
 const fakePowers: WorldPowers = {
   roots: {}, files: fakeFiles(), read: fakeRead(), network: () => { throw new Error("unused"); },
   process: () => ({ exitCode: 0, stdout: feedJson, stderr: "", startedAt: "2026-12-01T00:00:00Z", endedAt: "2026-12-01T00:00:01Z" }),
@@ -100,7 +103,7 @@ const fakePowers: WorldPowers = {
 export function proveFeed(source: AnySource): void {
   assert.deepEqual(checkSource(source, {
     options: { url: "https://example.test/feed" }, invalidOptions: [{ options: { url: 3 }, path: ["url"] }],
-    clock: ["2026-12-01T10:00:00Z", "2026-12-03T00:00:00Z"], events: 2, powers: fakePowers,
+    clock: ["2026-12-01T09:00:00.100Z", "2026-12-01T09:00:00.500Z"], events: 2, powers: fakePowers,
   }), []);
 }
 ```
@@ -112,7 +115,7 @@ Save `installation.ts` with the plugin entry points (`declare` and `call`), the 
 ```ts
 // fold-start
 import { scenario } from "telar/scenario";
-import { defineClass, defineInstallation, defineSource, installation, protocol, role, SourceError, step, t, type StandardSchema } from "telar/spec";
+import { defineClass, defineInstallation, defineSource, formatIsoUtc, installation, parseIsoUtc, protocol, role, SourceError, step, t, type StandardSchema } from "telar/spec";
 import { cases } from "telar/std";
 const schema = <T>(validate: StandardSchema<T>["~standard"]["validate"]): StandardSchema<T> => ({ "~standard": { version: 1, vendor: "acme", validate } });
 const feedOptions = schema<{ readonly url: string }>((raw) => {
@@ -124,18 +127,22 @@ const lead = role("lead", { view: "all" });
 const ops = defineClass("ops", { authorized: [lead] });
 const item = protocol("item", { data: { title: t.string({ nonEmpty: true }) }, states: ["open", "done"], start: "open", final: ["done"], steps: [step("close", { from: "open", to: "done" })] });
 const feedUrl = "https://example.test/feed";
-const feedJson = JSON.stringify([{ id: "a", at: "2026-12-01T09:00:00.000Z", title: "first" }]);
+const feedJson = JSON.stringify([{ id: "a", at: "2026-12-01T09:00:00Z", title: "first" }]);
 // fold-end
 export const feed = defineSource({
   id: "acme/source/feed/1", options: feedOptions, event: { title: titleSchema },
   poll: ({ now, last, options }, powers) => {
+    const [nowMs, lastMs] = [parseIsoUtc(now), last === undefined ? undefined : parseIsoUtc(last.at)];
+    if (nowMs === undefined || (last !== undefined && lastMs === undefined)) throw new SourceError("INVALID_CLOCK", "invalid ISO-UTC timestamp");
     const out = powers.process({ executable: "acme-feed", args: [options.url] });
     if (out.exitCode !== 0) throw new SourceError("FEED_UNREADABLE", out.stderr.trim());
     const parsed: unknown = JSON.parse(out.stdout);
     return (Array.isArray(parsed) ? parsed : []).flatMap((entry: unknown) => {
       if (typeof entry !== "object" || entry === null) return [];
       const [id, at, title] = [Reflect.get(entry, "id"), Reflect.get(entry, "at"), Reflect.get(entry, "title")];
-      return typeof id === "string" && typeof at === "string" && typeof title === "string" && at <= now && (last === undefined || at > last.at) ? [{ key: id, at, data: { title } }] : [];
+      const atMs = typeof at === "string" ? parseIsoUtc(at) : undefined;
+      return typeof id === "string" && atMs !== undefined && typeof title === "string" && atMs <= nowMs && (lastMs === undefined || atMs > lastMs)
+        ? [{ key: id, at: formatIsoUtc(atMs), data: { title } }] : [];
     });
   },
 });
@@ -149,7 +156,7 @@ export const acme = defineInstallation({
     scenario({
       id: "acme/feed", title: "the feed opens an item", spec,
       config: { sources: { feed: { source: feed.id, options: { url: feedUrl }, opens: { protocol: "item" } } } },
-      world: { clockStart: "2026-12-01T10:00:00Z", process: [{ executable: "acme-feed", stdout: feedJson }] },
+      world: { clockStart: "2026-12-01T09:00:00.100Z", process: [{ executable: "acme-feed", stdout: feedJson }] },
     }).worldEvent({ kind: "source", instance: "feed" }, { bind: { $first: { kind: "case", protocol: item } }, expect: { states: { $first: "done" } } }).build(),
   ],
 });
