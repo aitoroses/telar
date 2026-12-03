@@ -44,6 +44,9 @@ describe("instanceCaseObserver", () => {
       invalidParams: [
         { params: { instance: "", case: "c-000001" }, path: ["instance"] },
         { params: { instance: "../escape", case: "c-000001" }, path: ["instance"] },
+        { params: { instance: "Spoke", case: "c-000001" }, path: ["instance"] },
+        { params: { instance: "spoke_1", case: "c-000001" }, path: ["instance"] },
+        { params: { instance: "spoke\u0085", case: "c-000001" }, path: ["instance"] },
         { params: { instance: "spoke", case: "" }, path: ["case"] },
         { params: { instance: "spoke", case: "c-000001", donePhases: [] }, path: ["donePhases"] },
         {
@@ -191,7 +194,22 @@ describe("instanceCaseObserver", () => {
     const emptySpec = compileGrants({ instances: [] });
     expect(emptySpec.roster.grants["telar.std"]?.instances).toBeUndefined();
 
-    for (const bad of ["", "../escape", "a/b", "a\\b", "telar*", "a\nb"]) {
+    for (const bad of [
+      "",
+      "../escape",
+      "a/b",
+      "a\\b",
+      "telar*",
+      "a\nb",
+      "Telar",
+      "TEAM",
+      "team_1",
+      "team.prod",
+      "1team",
+      "-team",
+      "telar\u0085",
+      "telar\u009b",
+    ]) {
       expect(() => compileGrants({ instances: [bad] })).toThrow(SpecCompileError);
     }
   });

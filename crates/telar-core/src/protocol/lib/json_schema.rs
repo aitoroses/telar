@@ -1,4 +1,4 @@
-use super::grants::parse_env_secret_ref;
+use super::grants::{is_valid_instance_grant, parse_env_secret_ref};
 use super::ids::{
     is_action_or_retired_id, is_evaluator_id, is_identifier, is_namespaced, is_namespaced_or_id,
     is_observer_id, is_validator_id,
@@ -296,6 +296,7 @@ fn matches_known_pattern(ctx: SchemaCtx<'_>, pattern: &str, value: &str) -> bool
             is_observer_id(value)
         }
         "^env:[A-Za-z_][A-Za-z0-9_]*$" => parse_env_secret_ref(value).is_some(),
+        "^(\\*|[a-z][a-z0-9-]*)$" => is_valid_instance_grant(value),
         _ => false,
     }
 }

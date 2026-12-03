@@ -2,6 +2,7 @@
 mod tests {
     use assert_cmd::Command;
     use serde_json::{Value, json};
+    use std::collections::BTreeMap;
     use std::fs::{self, File, OpenOptions};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -989,5 +990,177 @@ export default installation.config({
             String::from_utf8_lossy(&fs::read(fleet.trail_path("hub")).unwrap()).into_owned();
         assert!(!trail.contains("top-secret-"));
         fleet.run_ok(&["-i", "hub", "replay"]);
+    }
+
+    fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            record_entries(root, entries, &mut out, &mut stack);
+        }
+        out
+    }
+
+    fn record_entries(
+        root: &Path,
+        entries: fs::ReadDir,
+        out: &mut BTreeMap<PathBuf, Vec<u8>>,
+        stack: &mut Vec<PathBuf>,
+    ) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let rel = path.strip_prefix(root).unwrap().to_path_buf();
+            if path.is_dir() {
+                out.insert(rel, Vec::new());
+                stack.push(path);
+            } else {
+                out.insert(rel, fs::read(&path).unwrap());
+            }
+        }
+    }
+
+    fn snapshot_tree_without_wal(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        snapshot_tree(root)
+            .into_iter()
+            .filter(|(rel, _)| {
+                let name = rel.to_string_lossy();
+                !name.ends_with("-wal") && !name.ends_with("-shm")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn check_all_and_foreign_seat_check_do_not_write_xdg_config_data_or_cold_cache() {
+        let fleet = Fleet::new("mi-check-readonly-xdg");
+        fleet.add_manual("hub", QuerySet::StandardOnly);
+        fleet.add_manual("spoke", QuerySet::StandardOnly);
+        fleet.run_ok(&["host", "--all", "--once"]);
+        fleet.add_manual("fresh", QuerySet::StandardOnly);
+        let hub_status = fleet.run_json(&["-i", "hub", "status"]);
+        let op_seat = format!("hub/{}", seat_id_for_role(&hub_status, "operator"));
+        let cold_cache = fleet.root.join("cold-xdg-cache");
+        assert!(!cold_cache.exists());
+
+        let before_cfg = snapshot_tree(&fleet.xdg_config);
+        let before_data = snapshot_tree_without_wal(&fleet.xdg_data);
+        let before_state = snapshot_tree(&fleet.xdg_state);
+
+        fleet
+            .telar(&fleet.outside)
+            .env("XDG_CACHE_HOME", &cold_cache)
+            .args(["check", "--all", "--json"])
+            .assert()
+            .success();
+        fleet
+            .telar_seat(&op_seat)
+            .env("XDG_CACHE_HOME", &cold_cache)
+            .args(["-i", "spoke", "check"])
+            .assert()
+            .success();
+
+        assert!(
+            !cold_cache.exists(),
+            "cold cache directory must not be created"
+        );
+        assert!(!fleet.trail_path("fresh").exists());
+        assert_eq!(snapshot_tree(&fleet.xdg_config), before_cfg);
+        assert_eq!(snapshot_tree_without_wal(&fleet.xdg_data), before_data);
+        assert_eq!(snapshot_tree(&fleet.xdg_state), before_state);
+    }
+
+    #[test]
+    fn check_all_rejects_renamed_installation_and_unreadable_trail() {
+        let fleet = Fleet::new("mi-check-all-mismatch-and-trail");
+        let alpha_dir = fleet.add_manual("alpha", QuerySet::StandardOnly);
+        fleet.add_manual("beta", QuerySet::StandardOnly);
+        fleet.run_ok(&["host", "--all", "--once"]);
+
+        let renamed_mod = multi_role_module("renamed", QuerySet::StandardOnly);
+        fs::write(alpha_dir.join("installation.ts"), renamed_mod).unwrap();
+        let renamed_cfg =
+            manual_config("renamed", r#"{ kind: "open", protocol: "task", data: {} }"#);
+        fs::write(alpha_dir.join("telar.config.ts"), renamed_cfg).unwrap();
+        fleet.telar(&alpha_dir).arg("update").assert().success();
+
+        let check_err = |f: &Fleet| -> Value {
+            let out = f
+                .telar(&f.outside)
+                .args(["check", "--all", "--json"])
+                .assert()
+                .code(1)
+                .get_output()
+                .stdout
+                .clone();
+            serde_json::from_slice(&out).unwrap()
+        };
+        let report = check_err(&fleet);
+        let alpha = status_entry(&report, "alpha");
+        assert_eq!(alpha["ok"], false, "{report}");
+        assert!(
+            alpha["error"]
+                .as_str()
+                .unwrap()
+                .contains("CONFIG_NAME_CHANGED")
+        );
+        assert_eq!(status_entry(&report, "beta")["ok"], true, "{report}");
+
+        #[cfg(unix)]
+        {
+            let guard = ModeGuard::lock_down(fleet.xdg_data.join("telar/beta"), 0o755);
+            let report = check_err(&fleet);
+            drop(guard);
+            let beta = status_entry(&report, "beta");
+            assert_eq!(beta["ok"], false, "{report}");
+            assert!(beta["error"].as_str().unwrap().contains("TRAIL_ERROR"));
+        }
+    }
+
+    #[test]
+    fn instance_case_observer_surfaces_registration_mismatch_malformed_and_trail_errors() {
+        let (fleet, hub_dir) = setup_observer_fleet("mi-instance-case-faults");
+        fs::write(
+            hub_dir.join("installation.ts"),
+            HUB_OBSERVER_MODULE.replace("__GRANT__", r#"instances: ["spoke"]"#),
+        )
+        .unwrap();
+        fleet.telar(&hub_dir).arg("update").assert().success();
+        fleet.telar(&hub_dir).arg("check").assert().success();
+
+        let spoke_host = fleet.xdg_config.join("telar/spoke/host.json");
+        let original_host = fs::read_to_string(&spoke_host).unwrap();
+
+        fs::write(&spoke_host, "{not-valid-json").unwrap();
+        fleet.run_ok(&["-i", "hub", "host", "--once"]);
+        let bad_json = fleet.run_json(&["-i", "hub", "status"]);
+        assert_eq!(
+            bad_json["awaitedChecks"][0]["error"]["code"], "INVALID_REGISTRATION",
+            "{bad_json}"
+        );
+
+        let mismatched = original_host.replace(r#""name": "spoke""#, r#""name": "other""#);
+        fs::write(&spoke_host, mismatched).unwrap();
+        fleet.run_ok(&["-i", "hub", "host", "--once"]);
+        let bad_name = fleet.run_json(&["-i", "hub", "status"]);
+        assert_eq!(
+            bad_name["awaitedChecks"][0]["error"]["code"], "INVALID_REGISTRATION",
+            "{bad_name}"
+        );
+
+        fs::write(&spoke_host, original_host).unwrap();
+        #[cfg(unix)]
+        {
+            let spoke_share = fleet.xdg_data.join("telar/spoke");
+            let guard = ModeGuard::lock_down(spoke_share, 0o755);
+            fleet.run_ok(&["-i", "hub", "host", "--once"]);
+            drop(guard);
+            let bad_trail = fleet.run_json(&["-i", "hub", "status"]);
+            assert_eq!(
+                bad_trail["awaitedChecks"][0]["error"]["code"], "TRAIL_ERROR",
+                "{bad_trail}"
+            );
+        }
     }
 }

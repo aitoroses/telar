@@ -8,13 +8,13 @@ use super::home::{
 use super::host_runner::check_displaced_cleanup_routes;
 use super::installation::{
     CONFIG, LOCK, LoadedImport, candidate_lock, locked_hashes, plugin_factory,
-    plugin_factory_with_transport, prepare_module, read_module_in, require_current_lock,
-    verify_source,
+    plugin_factory_with_transport, prepare_module, read_module_in, read_module_in_with,
+    require_current_lock, verify_source,
 };
 use super::js_transport::{JsFactory, JsTransport, WorldStubs, installation_capabilities};
 use super::observers::validate_observers_with_installation;
 use super::refusal::{cli_refusal, render_refusal};
-use super::release::{GitHubRelease, telar_cache};
+use super::release::{CachePolicy, GitHubRelease, telar_cache};
 use super::runner_impl::{
     uncovered_owing_roles, validate_seating_with_installation, verify_runner_route_on_transport,
 };
@@ -111,12 +111,32 @@ pub(super) fn cmd_init(
     }
 }
 
+#[derive(Clone, Copy)]
+struct CheckOptions<'a> {
+    cache: CachePolicy,
+    expected_name: Option<&'a str>,
+    registered_home: Option<&'a InstallationHome>,
+}
+
 pub(super) fn cmd_check_config(
     dir: &Path,
     cli_env: &CliEnv,
     streams: &mut Streams<'_, impl Write, impl Write>,
 ) -> io::Result<ExitCode> {
-    match check_config(dir, cli_env, streams.err) {
+    let cache = if cli_env.telar_seat.is_some() {
+        CachePolicy::ReadOnly
+    } else {
+        CachePolicy::ReadWrite
+    };
+    let expected_name = cli_env.explicit_instance.as_deref();
+    let registered_home =
+        expected_name.and_then(|name| InstallationHome::resolve(name, cli_env).ok());
+    let options = CheckOptions {
+        cache,
+        expected_name,
+        registered_home: registered_home.as_ref(),
+    };
+    match check_config(dir, cli_env, options, streams.err) {
         Ok(checked) => {
             if cli_env.telar_seat.is_none()
                 && let Err(error) = register_home(checked.name.as_str(), dir, cli_env)
@@ -200,7 +220,12 @@ fn check_registered_entry(entry: &RegisteredEntry, cli_env: &CliEnv) -> Instance
         },
         RegisteredEntry::Valid(reg) => {
             let mut scratch_err = Vec::new();
-            let outcome = match check_config(&reg.config_dir, cli_env, &mut scratch_err) {
+            let options = CheckOptions {
+                cache: CachePolicy::ReadOnly,
+                expected_name: Some(&reg.home.name),
+                registered_home: Some(&reg.home),
+            };
+            let outcome = match check_config(&reg.config_dir, cli_env, options, &mut scratch_err) {
                 Ok(_) => InstanceCheckOutcome::Ok,
                 Err(failure) => {
                     let refusal = check_refusal(failure);
@@ -483,13 +508,17 @@ fn admit_world(
 }
 
 fn admitted_config(dir: &Path) -> Result<AdmittedConfig, ConfigFailure> {
+    admitted_config_with(dir, CachePolicy::ReadWrite)
+}
+
+fn admitted_config_with(dir: &Path, cache: CachePolicy) -> Result<AdmittedConfig, ConfigFailure> {
     let files = files_for_dir(dir)?;
     let config_text = files
         .read_to_string(CONFIG)
         .map_err(|err| format!("{CONFIG}: {err}"))?;
     let config_hash = sha256_bytes_hex(config_text.as_bytes());
-    let collected = collect_modules(dir, &config_text)?;
-    check_config_types(dir, &config_text, &collected)?;
+    let collected = collect_modules_with(dir, &config_text, cache)?;
+    check_config_types(dir, &config_text, &collected, cache)?;
     let evaluated = evaluate_for_check(&config_text, &collected)?;
     for source in &evaluated.loaded_imports {
         if !collected.contains_key(source) {
@@ -540,9 +569,22 @@ fn local_import_hashes(collected: &BTreeMap<String, CollectedModule>) -> BTreeMa
 fn check_config(
     dir: &Path,
     cli_env: &CliEnv,
+    options: CheckOptions<'_>,
     err: &mut impl Write,
 ) -> Result<CheckedInstallation, ConfigFailure> {
-    let mut admitted = admitted_config(dir)?;
+    let mut admitted = admitted_config_with(dir, options.cache)?;
+    if let Some(expected) = options.expected_name
+        && admitted.name.as_str() != expected
+    {
+        return Err(ConfigFailure::Refused(cli_refusal(
+            "CONFIG_NAME_CHANGED",
+            format!(
+                "host.json names {expected} but telar.config.ts names {}",
+                admitted.name
+            ),
+            "Run telar check in the configuration directory to re-register it.",
+        )));
+    }
     require_current_lock(dir, &admitted.lock).map_err(ConfigFailure::Refused)?;
     let pack = installation_call(&mut admitted.transport, "install:pack", &admitted.config)?;
     let plugins = ScenarioPlugins::from_transport(
@@ -554,6 +596,7 @@ fn check_config(
     let delta_lines = check_trail_compatibility(
         (&admitted.name, &admitted.spec, &admitted.module),
         &plugins.default,
+        options.registered_home,
         cli_env,
         err,
     )?;
@@ -568,14 +611,21 @@ fn check_config(
 fn check_trail_compatibility(
     (name, spec, module): (&Namespace, &InstallationSpec, &VerifiedModule),
     plugin_set: &PluginSet,
+    registered_home: Option<&InstallationHome>,
     cli_env: &CliEnv,
     err: &mut impl Write,
 ) -> Result<Vec<String>, ConfigFailure> {
-    let Ok(home) = InstallationHome::resolve(name.as_str(), cli_env) else {
-        return Ok(Vec::new());
+    let home = match registered_home {
+        Some(home) => home.clone(),
+        None => match InstallationHome::resolve(name.as_str(), cli_env) {
+            Ok(home) => home,
+            Err(_) => return Ok(Vec::new()),
+        },
     };
-    if !home.has_trail() {
-        return Ok(Vec::new());
+    match home.probe_trail() {
+        Ok(false) => return Ok(Vec::new()),
+        Ok(true) => {}
+        Err(msg) => return Err(ConfigFailure::Failed(msg)),
     }
     let trail = home.trail_path_str()?;
     let plugins = Rc::new(RefCell::new(PluginHost::new(Some(plugin_set))));
@@ -732,6 +782,14 @@ fn lock_for(pinned: &[LoadedImport]) -> Result<String, String> {
 }
 
 fn collect_modules(dir: &Path, config: &str) -> Result<BTreeMap<String, CollectedModule>, String> {
+    collect_modules_with(dir, config, CachePolicy::ReadWrite)
+}
+
+fn collect_modules_with(
+    dir: &Path,
+    config: &str,
+    cache: CachePolicy,
+) -> Result<BTreeMap<String, CollectedModule>, String> {
     let mut modules: BTreeMap<String, CollectedModule> = BTreeMap::new();
     let mut visited = BTreeSet::from([String::from(CONFIG)]);
     let mut queue = VecDeque::new();
@@ -749,7 +807,7 @@ fn collect_modules(dir: &Path, config: &str) -> Result<BTreeMap<String, Collecte
         if !visited.insert(item.source.clone()) {
             continue;
         }
-        let bytes = read_module_in(dir, &item.source)?;
+        let bytes = read_module_in_with(dir, &item.source, cache)?;
         let text = str::from_utf8(&bytes)
             .map_err(|err| format!("{}: {err}", item.source))?
             .to_owned();
@@ -844,13 +902,14 @@ fn check_config_types(
     dir: &Path,
     text: &str,
     collected: &BTreeMap<String, CollectedModule>,
+    cache_policy: CachePolicy,
 ) -> Result<(), String> {
     let mut files = vec![(String::from("/team/telar.config.ts"), text.to_owned())];
     let mut path_mappings = Vec::new();
     add_sdk_types(&mut files, &mut path_mappings);
     for (source, module) in collected {
         if let Some(release) = GitHubRelease::parse(source)? {
-            let (types, _) = release.declarations()?;
+            let (types, _) = release.declarations_with(cache_policy)?;
             let decl_path = format!("/team/.telar-types/{}.d.mts", sha256_hex(source));
             files.push((decl_path.clone(), types));
             path_mappings.push(PathMapping {
@@ -864,12 +923,14 @@ fn check_config_types(
     let ts_config = add_types_paths(&path_mappings)?;
     let passed = telar_cache(&["types-passed", &types_key(&files, &ts_config)]).ok();
     if let Some((cache, marker)) = &passed
-        && cache.exists(marker).unwrap_or(false)
+        && cache.probe_exists(marker).unwrap_or(false)
     {
         return Ok(());
     }
     check_types(files, ts_config)?;
-    if let Some((cache, marker)) = &passed {
+    if cache_policy == CachePolicy::ReadWrite
+        && let Some((cache, marker)) = &passed
+    {
         drop(
             cache
                 .ensure_root()

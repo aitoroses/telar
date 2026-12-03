@@ -160,7 +160,7 @@ impl GrantedReadBridge {
             return Err(self.record(cli_refusal(
                 "INVALID_INSTANCE",
                 format!("invalid instance name {instance:?}"),
-                "Pass a registered instance name without path separators, '..' segments, or control characters.",
+                "Pass a canonical installation identifier matching ^[a-z][a-z0-9-]*$.",
             )));
         }
         if self
@@ -232,7 +232,11 @@ impl JsReadBridge for GrantedReadBridge {
             }
             return match lookup_instance_case(&self.home, &instance, &case_id) {
                 Ok(value) => json!({ "ok": true, "value": value }).to_string(),
-                Err((code, message)) => refusal_reply(code, &message),
+                Err((code, message)) => self.record(cli_refusal(
+                    code,
+                    message,
+                    "Check the target instance registration and trail permissions.",
+                )),
             };
         }
         if let Err(reply) = self.check_read_grant(&grantee) {
@@ -245,20 +249,42 @@ impl JsReadBridge for GrantedReadBridge {
     }
 }
 
+type ReadFailure = (&'static str, String);
+
+fn resolve_registered_sibling(
+    home: &InstallationHome,
+    instance: &str,
+) -> Result<Option<InstallationHome>, ReadFailure> {
+    let sibling = home.sibling(instance).map_err(|msg| ("HOME_ERROR", msg))?;
+    let meta = match sibling.read_host_meta() {
+        Ok(Some(meta)) => meta,
+        Ok(None) => return Ok(None),
+        Err(msg) => return Err(("INVALID_REGISTRATION", msg)),
+    };
+    if meta.name.as_deref() != Some(instance) {
+        return Err((
+            "INVALID_REGISTRATION",
+            format!(
+                "host.json for {instance:?} names {:?} instead of {instance:?}",
+                meta.name
+            ),
+        ));
+    }
+    match sibling.probe_trail() {
+        Ok(true) => Ok(Some(sibling)),
+        Ok(false) => Ok(None),
+        Err(msg) => Err(("TRAIL_ERROR", msg)),
+    }
+}
+
 fn lookup_instance_case(
     home: &InstallationHome,
     instance: &str,
     raw_case_id: &str,
 ) -> Result<Value, (&'static str, String)> {
-    let Ok(sibling) = home.sibling(instance) else {
+    let Some(sibling) = resolve_registered_sibling(home, instance)? else {
         return Ok(json!({ "exists": false }));
     };
-    if !matches!(sibling.read_host_meta(), Ok(Some(_))) {
-        return Ok(json!({ "exists": false }));
-    }
-    if !matches!(sibling.probe_trail(), Ok(true)) {
-        return Ok(json!({ "exists": false }));
-    }
     let Some(cid) = case_id(raw_case_id) else {
         return Ok(json!({ "exists": false }));
     };

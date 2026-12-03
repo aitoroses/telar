@@ -1377,32 +1377,13 @@ function lowerFilesGrants(
   });
 }
 
-function isValidInstanceName(raw: string): boolean {
-  if (
-    raw.length === 0 ||
-    raw.trim() !== raw ||
-    raw === "." ||
-    raw === ".." ||
-    raw.includes("/") ||
-    raw.includes("\\") ||
-    raw.includes("..")
-  ) {
-    return false;
-  }
-  for (let i = 0; i < raw.length; i += 1) {
-    const code = raw.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) return false;
-  }
-  return true;
-}
-
 function lowerInstanceGrants(instances: readonly string[], path: string): readonly string[] {
   return instances.map((entry, i) => {
-    const valid = entry === "*" || (!entry.includes("*") && isValidInstanceName(entry));
+    const valid = entry === "*" || ID_RE.test(entry);
     if (!valid) {
       fail(
         `${path}.instances[${i}]`,
-        `invalid instance grant ${JSON.stringify(entry)}: expected "*" or a valid instance name`,
+        `invalid instance grant ${JSON.stringify(entry)}: expected "*" or canonical installation id matching ^[a-z][a-z0-9-]*$`,
       );
     }
     return entry;

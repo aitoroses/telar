@@ -24,24 +24,10 @@ type Parsed<T> = { readonly value: T } | { readonly issues: Issues };
 const isRec = (value: unknown): value is Readonly<Record<string, unknown>> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+const INSTANCE_NAME_RE = /^[a-z][a-z0-9-]*$/;
+
 function isValidInstanceName(raw: unknown): raw is string {
-  if (
-    typeof raw !== "string" ||
-    raw.length === 0 ||
-    raw.trim() !== raw ||
-    raw === "." ||
-    raw === ".." ||
-    raw.includes("/") ||
-    raw.includes("\\") ||
-    raw.includes("..")
-  ) {
-    return false;
-  }
-  for (let i = 0; i < raw.length; i += 1) {
-    const code = raw.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) return false;
-  }
-  return true;
+  return typeof raw === "string" && INSTANCE_NAME_RE.test(raw);
 }
 
 const isDonePhase = (value: unknown): value is InstanceCaseDonePhase =>

@@ -4,10 +4,11 @@ use super::context::{Context, authorize_cross_instance};
 use super::home::{
     CliEnv, InstallationHome, RegisteredEntry, RegisteredInstance, TRAIL_FILE, files_for_dir,
 };
-use super::installation::{CONFIG, verified_installation_in};
+use super::installation::{CONFIG, verified_installation_in_with};
 use super::js_transport::JsTransport;
 use super::read_model::{Now, select_with_read_model};
 use super::refusal::{cli_refusal, render_refusal};
+use super::release::CachePolicy;
 use super::table::{OutputFormat, render_query_all_table, wants_json};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -186,7 +187,13 @@ fn query_registered_instance(
         home: reg.home.clone(),
         principal: Principal::Installation,
     };
-    match run_query_in(&query.name, &query.args, &ctx, &reg.config_dir) {
+    match run_query_in(
+        &query.name,
+        &query.args,
+        &ctx,
+        &reg.config_dir,
+        CachePolicy::ReadOnly,
+    ) {
         Ok(decoded) => append_instance_rows(&reg.home.name, decoded, rows),
         Err(refusal) if matches!(refusal.code(), "UNKNOWN_QUERY" | "NO_TRAIL") => {
             skipped.push(json!({ "instance": reg.home.name, "reason": refusal.code() }));
@@ -277,7 +284,12 @@ fn run_query(
     cli_env: &CliEnv,
 ) -> Result<Value, Refusal> {
     let context = query_context(resolved, cli_env)?;
-    run_query_in(name, args, &context, dir)
+    let cache = if cli_env.telar_seat.is_some() {
+        CachePolicy::ReadOnly
+    } else {
+        CachePolicy::ReadWrite
+    };
+    run_query_in(name, args, &context, dir, cache)
 }
 
 fn run_query_in(
@@ -285,9 +297,10 @@ fn run_query_in(
     args: &[String],
     context: &QueryContext,
     dir: &Path,
+    cache: CachePolicy,
 ) -> Result<Value, Refusal> {
     let failed = |message: String| failure(("QUERY_FAILED", message));
-    let verified = verified_installation_in(dir);
+    let verified = verified_installation_in_with(dir, cache);
     let Some((_, module)) = verified.map_err(|r| failed(render_refusal(&r)))? else {
         return Err(failed(String::from(
             "telar.config.ts imports no installation",

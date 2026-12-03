@@ -6,7 +6,8 @@ use std::env;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use telar_core::protocol::{
-    DataMap, ExactJson, canonicalize_json, data_map_to_value, parse_exact_json,
+    DataMap, ExactJson, canonicalize_json, data_map_to_value, is_valid_instance_name,
+    parse_exact_json,
 };
 use telar_core::world::{GrantIssuer, PowerKind, TimestampMs};
 use telar_powers::clock::ClockPower;
@@ -44,6 +45,7 @@ pub(super) enum TerminalMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct HostMeta {
+    pub name: Option<String>,
     pub config_dir: PathBuf,
     pub paused: PauseState,
 }
@@ -186,7 +188,11 @@ impl InstallationHome {
     }
 
     pub(super) fn sibling(&self, name: &str) -> Result<Self, String> {
-        validate_installation_name(name)?;
+        if !is_valid_instance_name(name) {
+            return Err(format!(
+                "INVALID_INSTANCE: invalid instance name {name:?}: expected ^[a-z][a-z0-9-]*$"
+            ));
+        }
         let config_root = self
             .config_dir
             .parent()
@@ -661,6 +667,16 @@ pub(super) fn register_home(
 
 fn parse_host_meta(raw: &str) -> Result<HostMeta, String> {
     let doc = parse_exact_json(raw).map_err(|e| format!("HOME_ERROR: invalid {HOST_META}: {e}"))?;
+    let name = match doc.get("name") {
+        None => None,
+        Some(value) => {
+            let parsed = value
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("HOME_ERROR: {HOST_META} field name must be a string"))?;
+            Some(parsed.to_owned())
+        }
+    };
     let dir = doc
         .get("configDir")
         .and_then(ExactJson::as_str)
@@ -676,6 +692,7 @@ fn parse_host_meta(raw: &str) -> Result<HostMeta, String> {
         }
     };
     Ok(HostMeta {
+        name,
         config_dir: PathBuf::from(dir),
         paused,
     })

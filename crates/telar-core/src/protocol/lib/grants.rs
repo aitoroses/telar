@@ -1,4 +1,4 @@
-use super::ids::CaseId;
+use super::ids::{CaseId, is_identifier};
 use super::spec::{SpecProblem, SpecProblemKind};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -200,19 +200,12 @@ fn convert_instance_grants(
 
 #[must_use]
 pub fn is_valid_instance_name(raw: &str) -> bool {
-    !raw.is_empty()
-        && raw.trim() == raw
-        && raw != "."
-        && raw != ".."
-        && !raw.contains('/')
-        && !raw.contains('\\')
-        && !raw.contains("..")
-        && !raw.chars().any(char::is_control)
+    is_identifier(raw)
 }
 
 #[must_use]
 pub fn is_valid_instance_grant(raw: &str) -> bool {
-    raw == "*" || (!raw.contains('*') && is_valid_instance_name(raw))
+    raw == "*" || is_identifier(raw)
 }
 
 fn convert_process_grants(
@@ -540,9 +533,25 @@ mod tests {
     fn instance_grant_validation_allows_star_and_valid_names_and_rejects_traversal() {
         assert!(is_valid_instance_name("alpha"));
         assert!(is_valid_instance_name("product-team-os"));
-        assert!(is_valid_instance_name("team_1.prod"));
+        assert!(is_valid_instance_name("team-1"));
         for bad in [
-            "", " ", " alpha", ".", "..", "../etc", "a/b", "a\\b", "a\nb",
+            "",
+            " ",
+            " alpha",
+            ".",
+            "..",
+            "../etc",
+            "a/b",
+            "a\\b",
+            "a\nb",
+            "Alpha",
+            "BETA",
+            "team_1",
+            "team.prod",
+            "1team",
+            "-team",
+            "alpha\u{0085}",
+            "alpha\u{009b}",
         ] {
             assert!(!is_valid_instance_name(bad), "expected invalid: {bad:?}");
             assert!(!is_valid_instance_grant(bad), "expected invalid: {bad:?}");
@@ -562,10 +571,15 @@ mod tests {
         let mut bad_problems = Vec::new();
         drop(convert_instance_grants(
             "roster.grants.telar.std",
-            vec![String::from("../escape"), String::new()],
+            vec![
+                String::from("../escape"),
+                String::from("Alpha"),
+                String::from("alpha\u{0085}"),
+                String::new(),
+            ],
             &mut bad_problems,
         ));
-        assert_eq!(bad_problems.len(), 2);
+        assert_eq!(bad_problems.len(), 4);
     }
 
     #[test]

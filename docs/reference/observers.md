@@ -150,14 +150,15 @@ Written in TypeScript on `defineObserver`, as `commandObserver` in `telar/std` (
 
 ### `telar.std/observe/instance-case/1`
 
-Exported as `instanceCaseObserver` (`INSTANCE_CASE_OBSERVER_ID`) from `telar/std` ([packages/telar/src/std/observe-instance-case.ts](../../packages/telar/src/std/observe-instance-case.ts)). Written on `defineObserver` over `powers.read.instanceCase` ([Reading the trail](runners.md#reading-the-trail-powersread)) for [check](../learn/02-protocols-and-needs.md#check) observations. Observes a case's phase and state in another registered `telar` instance on the same machine without reading case data.
+Exported as `instanceCaseObserver` (`INSTANCE_CASE_OBSERVER_ID`) from `telar/std` ([packages/telar/src/std/observe-instance-case.ts](../../packages/telar/src/std/observe-instance-case.ts)). Written on `defineObserver` over `powers.read.instanceCase` ([Reading the trail](runners.md#reading-the-trail-powersread)) for [check](../learn/02-protocols-and-needs.md#check) observations. Observes a case's phase and state in another registered `telar` instance on the same machine without reading case payloads.
 
-- **Params (or check `args`):** `{ instance, case, donePhases?: ("closed" | "cancelled")[], failStates?: string[] }`.
-- **Grants:** `capabilities: ["read"]` on `defineInstallation` and `instances` (e.g. `["*"]` or named instances) on `roster.grants["telar.std"]`.
+- **Params (or check `args`):** `{ instance, case, donePhases?: ("closed" | "cancelled")[], failStates?: string[] }`. `instance` must match the canonical installation identifier `^[a-z][a-z0-9-]*$`.
+- **Grants:** `capabilities: ["read"]` on `defineInstallation` and `instances` (`"*"` or canonical installation names) on `roster.grants["telar.std"]`.
 - **Result:**
   - `ok: true` when the case exists and `phase` is in `donePhases` (default `["closed", "cancelled"]`).
   - `ok: false` when the case exists, `phase === "open"`, and `state` is in `failStates`.
-  - `ok: null` when the instance or case does not exist, or the case is open in any other state.
+  - `ok: null` when the instance is unregistered, has no trail, the case does not exist, or the case is open in any other state.
+  - Registration, path, symlink, or trail access faults (`INVALID_REGISTRATION`, `TRAIL_ERROR`, `HOME_ERROR`, `INVALID_INSTANCE`) surface as failing check probes rather than `ok: null` ([Reading the trail](runners.md#reading-the-trail-powersread)).
 - **Evidence (when `ok` is boolean):**
   - `refs`: `[{ kind: "instance-case", id: "<instance>/<case>" }, { kind: "case-phase", id: "<phase>" }, { kind: "case-state", id: "<state>" }]`.
 
@@ -166,6 +167,9 @@ Exported as `instanceCaseObserver` (`INSTANCE_CASE_OBSERVER_ID`) from `telar/std
 | Code | Meaning |
 |---|---|
 | `GRANT_REFUSED` | The observer's namespace lacks the required `network`, `process`, `read`, or `instances` grant in `roster.grants`. |
+| `INVALID_INSTANCE` | `instance` does not match the canonical installation identifier `^[a-z][a-z0-9-]*$`. |
+| `INVALID_REGISTRATION` | Target instance `host.json` is malformed, unreadable, or declares a different `name`. |
+| `TRAIL_ERROR` | Target instance trail directory or `trail.sqlite` cannot be probed or read. |
 | `UNKNOWN_OBSERVER` | `observe.observer` is not declared by the installation (at `telar check`). |
 | `SECRET_NOT_GRANTED` | Named `secretRef` is not listed in `secrets` on the matching `(method, pathPrefixes)` grant entry in `roster.grants`. |
 | `SECRET_NOT_FOUND` | Environment variable named by `env:NAME` is unset or empty. |

@@ -4,7 +4,7 @@ use super::home::files_for_dir;
 use super::js_transport::{JsFactory, JsTransport, installation_capabilities};
 use super::lock_schema::validate_lock_document;
 use super::refusal::cli_refusal;
-use super::release::GitHubRelease;
+use super::release::{CachePolicy, GitHubRelease};
 use super::sdk::{is_sdk_module_key, is_sdk_specifier, sdk_js_modules};
 use super::typescript::strip_types;
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,13 @@ pub(super) fn load_installation_in(dir: &Path) -> Result<Option<InstallationPlug
 pub(super) fn verified_installation_in(
     dir: &Path,
 ) -> Result<Option<VerifiedInstallation>, Refusal> {
+    verified_installation_in_with(dir, CachePolicy::ReadWrite)
+}
+
+pub(super) fn verified_installation_in_with(
+    dir: &Path,
+    cache: CachePolicy,
+) -> Result<Option<VerifiedInstallation>, Refusal> {
     let files = files_for_dir(dir).map_err(installation_error)?;
     let config = match files.read_to_string(CONFIG) {
         Ok(config) => config,
@@ -71,7 +78,7 @@ pub(super) fn verified_installation_in(
         Err(err) => return Err(installation_error(format!("{CONFIG}: {err}"))),
     };
     let lock = read_lock(&files)?;
-    let modules = load_locked_modules(dir, &config, &lock)?;
+    let modules = load_locked_modules(dir, &config, &lock, cache)?;
     let mut plugins = modules
         .into_iter()
         .filter(|module| exports_declare(module.verified.source()));
@@ -100,7 +107,7 @@ pub(super) fn evaluate_locked_config_in(dir: &Path) -> Result<EvaluatedConfig, R
         Err(err) => return Err(installation_error(format!("{CONFIG}: {err}"))),
     };
     let lock = read_lock(&files)?;
-    let loaded = load_locked_modules(dir, &config, &lock)?;
+    let loaded = load_locked_modules(dir, &config, &lock, CachePolicy::ReadWrite)?;
     let compiled = strip_types(CONFIG, &config).map_err(installation_error)?;
     let mut sources = vec![ModuleSource {
         path: CONFIG.to_owned(),
@@ -133,13 +140,14 @@ fn load_locked_modules(
     dir: &Path,
     config: &str,
     lock: &LockFile,
+    cache: CachePolicy,
 ) -> Result<Vec<LockedModule>, Refusal> {
     let mut seen = BTreeSet::from([String::from(CONFIG)]);
     let mut queue = VecDeque::new();
     enqueue_runtime_imports(CONFIG, config, &mut seen, &mut queue)?;
     let mut modules = Vec::new();
     while let Some(source) = queue.pop_front() {
-        let bytes = read_module_in(dir, &source).map_err(installation_error)?;
+        let bytes = read_module_in_with(dir, &source, cache).map_err(installation_error)?;
         let verified = pinned_module(lock, &source, &bytes)?;
         let prepared = prepare_module(&source, verified.clone()).map_err(installation_error)?;
         if !source.starts_with("github:") {
@@ -296,8 +304,16 @@ fn invalid_lock(message: String) -> Refusal {
 }
 
 pub(super) fn read_module_in(dir: &Path, source: &str) -> Result<Vec<u8>, String> {
+    read_module_in_with(dir, source, CachePolicy::ReadWrite)
+}
+
+pub(super) fn read_module_in_with(
+    dir: &Path,
+    source: &str,
+    cache: CachePolicy,
+) -> Result<Vec<u8>, String> {
     if let Some(release) = GitHubRelease::parse(source)? {
-        return release.module();
+        return release.module_with(cache);
     }
     if !source.starts_with("./") && !source.starts_with("../") {
         return Err(String::from(
