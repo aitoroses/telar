@@ -1,0 +1,181 @@
+# CLI
+
+The `telar` binary drives every [installation](../learn/01-why-telar.md#installation), its [trail](../learn/01-why-telar.md#trail), and its [seats](../learn/03-roles-seats-and-views.md#seat). One verb performs one act and exits ([ADR 0043](../adr/0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md)). `@aitoroses/telar` also ships `telar-module` for bundling installation modules before `telar build`.
+
+## Global flags
+
+Pass instance targeting before the verb.
+
+| Flag | Placement | Behavior |
+| --- | --- | --- |
+| `-i <instance>`, `--instance <instance>`, `--instance=<instance>` | Before the verb | Targets a registered instance from any directory without changing `context.json`. Refused with `--all`, with a positional instance on `pause`/`resume`, and with `init`, `use`, `build`, `--version`, or `--help`. |
+| `--version` | Alone | Prints `telar <version>` and exits `0`. |
+| `-h`, `--help`, `help` | Alone | Prints the verb summary and exits `0`. |
+
+## Environment variables
+
+Every context-aware verb resolves its instance by the first match of: `-i`/`--instance`, `TELAR_SEAT`, the nearest ancestor `telar.config.ts`, or the active instance written by `telar use`.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `TELAR_SEAT` | Unset (host view) | Acts as `<instance>/<seat>`. Limits cross-instance `status`, `query`, `pause`, and `resume` to active seats with `view: "all"` ([Multi-instance supervision, pause and resume](host.md#multi-instance-supervision-pause-and-resume)). |
+| `XDG_CONFIG_HOME` | `$HOME/.config` | Stores `telar/context.json` and per-instance `telar/<instance>/host.json`. |
+| `XDG_DATA_HOME` | `$HOME/.local/share` | Stores each instance's `telar/<instance>/trail.sqlite` ([Trail](trail.md)). |
+| `XDG_STATE_HOME` | `$HOME/.local/state` | Stores `telar/<instance>/host.lock`, `host.log`, `last-pass.json`, `last-error.json`, `check-errors.json`, `seat-key-errors.json`, `seat-runners.json`, and granted roots. |
+| `XDG_CACHE_HOME` | `$HOME/.cache` | Caches downloaded `github:<owner>/<repo>@<tag>` release assets under `telar/releases/`. |
+
+## Instance setup and supervision
+
+### `telar init`
+
+```sh
+telar init <installation>
+```
+
+Creates `telar.config.ts`, `telar.lock` ([The lock](lock.md)), `tsconfig.json`, and editor types under `.telar/types/` for `<installation>` (a local file path or `github:<owner>/<repo>@<tag>`), registers the instance in `host.json`, and prints `INITIALIZED telar.config.ts`. Does not accept `-i`/`--instance`. Refuses with `INIT_FAILED` (including when `telar.config.ts` already exists), `INSTALLATION_EXPORT_MISSING`, `INVALID_INSTALLATION`, or `INSTALLATION_RELEASE`. See [Installation](../learn/01-why-telar.md#installation).
+
+### `telar use`
+
+```sh
+telar use <instance>
+```
+
+Writes `<instance>` to `$XDG_CONFIG_HOME/telar/context.json` (`telar.context/1`) as the fallback active instance and prints `USING <instance>`. Does not accept `-i`/`--instance`. Refuses with `UNKNOWN_INSTANCE` when the instance is not registered on this machine, `SEAT_VIEW_REFUSED` when `TELAR_SEAT` names another instance, `HOME_ERROR`, or `INVALID_CONTEXT`. See [Installation](../learn/01-why-telar.md#installation).
+
+### `telar context`
+
+```sh
+telar context
+```
+
+Prints one JSON object naming the resolved `instance`, optional `seat`, resolution `rule` (`explicit`, `TELAR_SEAT`, `config`, or `active`), optional `configDir`, and `trail` path. Refuses with `NO_INSTANCE`, `INVALID_SEAT`, `INVALID_CONFIG`, `INVALID_CONTEXT`, `CONFIG_MISMATCH`, `SEAT_VIEW_REFUSED`, or `HOME_ERROR`. See [Trail](../learn/01-why-telar.md#trail) and [Seat](../learn/03-roles-seats-and-views.md#seat).
+
+### `telar pause`
+
+```sh
+telar pause [instance]
+```
+
+Sets `"paused": true` in `host.json` for `[instance]` (or the resolved instance) so `telar host --all` skips it, and prints `PAUSED <instance>`. Cannot combine `[instance]` with `-i`/`--instance`. Refuses with `UNKNOWN_INSTANCE`, `NO_INSTANCE`, `SEAT_VIEW_REFUSED`, or `HOME_ERROR`. See [Multi-instance supervision, pause and resume](host.md#multi-instance-supervision-pause-and-resume), [Installation](../learn/01-why-telar.md#installation), and [View](../learn/03-roles-seats-and-views.md#view).
+
+### `telar resume`
+
+```sh
+telar resume [instance]
+```
+
+Clears `"paused"` in `host.json` for `[instance]` (or the resolved instance) so `telar host --all` supervises it again, and prints `RESUMED <instance>`. Cannot combine `[instance]` with `-i`/`--instance`. Refuses with `UNKNOWN_INSTANCE`, `NO_INSTANCE`, `SEAT_VIEW_REFUSED`, or `HOME_ERROR`. See [Multi-instance supervision, pause and resume](host.md#multi-instance-supervision-pause-and-resume), [Installation](../learn/01-why-telar.md#installation), and [View](../learn/03-roles-seats-and-views.md#view).
+
+### `telar update`
+
+```sh
+telar update
+```
+
+Re-hashes every installation module imported by `telar.config.ts`, prints each source with its unchanged, changed (`<old> -> <new>`), or `new` SHA-256, rewrites `telar.lock`, refreshes `.telar/types/` if present, and prints `UPDATED telar.lock`. Refuses with `CONFIG_NOT_FOUND`, `CHECK_FAILED`, `NO_INSTANCE`, `NO_CONFIG`, or `SEAT_VIEW_REFUSED`. See [The lock](lock.md) and [Installation](../learn/01-why-telar.md#installation).
+
+### `telar check`
+
+```sh
+telar check
+```
+
+Type-checks `telar.config.ts`, verifies `telar.lock`, admits the installation spec and world seams (seating, sources, observers, actions), runs `pack` scenarios, verifies open-case compatibility and displaced runner cleanup routes against any existing trail, registers `host.json`, prints any `(cases, roster, rules)` version delta, and prints `CHECKED <name> (<n> scenarios, replay ok, cases <hash>)`. Refuses with `LOCK_STALE`, `ADOPTION_REFUSED`, `PLUGIN_REQUIRED`, `CHECK_FAILED`, `INVALID_CONFIG`, `NO_INSTANCE`, `NO_CONFIG`, or `SEAT_VIEW_REFUSED`. See [Installation](../learn/01-why-telar.md#installation) and [Trail](../learn/01-why-telar.md#trail).
+
+### `telar host`
+
+```sh
+telar host [--all] [--once]
+```
+
+Runs one installation continuously, or runs one pass and exits with `--once`. With `--all`, supervises every non-paused registered installation in one loop (or runs one pass across every non-paused unlocked instance with `--all --once`). Acquires an exclusive `host.lock` per instance and reloads `telar.config.ts`, `telar.lock`, and local imports automatically. Refused under `TELAR_SEAT` and when combining `-i`/`--instance` with `--all`. Refuses with `HOST_RUNNING`, `ADOPTION_REFUSED`, `LOCK_STALE`, `SEAT_VIEW_REFUSED`, `NO_INSTANCE`, or `NO_CONFIG`. See [Running the host](host.md), [Installation](../learn/01-why-telar.md#installation), and [Trail](../learn/01-why-telar.md#trail).
+
+### `telar status`
+
+```sh
+telar status [--all] [--json]
+```
+
+Reads the trail read-only and prints the host view (`telar.show/1` JSON with `hostRunning`, `lastPassAt`, `hint`, `seats`, `awaitedChecks`, `unseatedDebts`, `unreadSeats`, `openReceipts`, `nextDeadline`, `endedSeats`, and `stuckSeats`). With `--all`, inspects every registered instance read-only and prints an aligned table on a TTY or `{"instances":[...]}` when piped or given `--json`. Refuses with `STATUS_NEEDS_HOST` (single-instance under `TELAR_SEAT`), `SEAT_VIEW_REFUSED`, `NO_TRAIL`, `NO_INSTANCE`, `NO_CONFIG`, or `HOME_ERROR`. See [Liveness in telar status](host.md#liveness-in-telar-status), [Debt](../learn/03-roles-seats-and-views.md#debt), [Seat](../learn/03-roles-seats-and-views.md#seat), and [View](../learn/03-roles-seats-and-views.md#view).
+
+### `telar query`
+
+```sh
+telar query [--all] [--json] <name> [<arg>...]
+```
+
+Runs declared read-only SQL query `<name>` with positional `<arg>` values against the trail and read model. Single-instance mode prints `{"query":"<name>","rows":[...]}` and filters rows by the seat's view when `TELAR_SEAT` is set. `--all` runs across every registered instance, attaches `"instance"`, records skipped instances in `skipped`, and prints a TTY table or JSON when piped or given `--json`. Refuses with `UNKNOWN_QUERY`, `INVALID_QUERY`, `NO_TRAIL`, `SEAT_VIEW_REFUSED`, `NO_INSTANCE`, `NO_CONFIG`, or `TRAIL_ERROR`. See [Queries](queries.md), [Trail](../learn/01-why-telar.md#trail), and [View](../learn/03-roles-seats-and-views.md#view).
+
+## Seat acts
+
+### `telar show`
+
+```sh
+telar show [--seat <seat>]
+```
+
+Reads the trail read-only without marking messages read and prints the seat view (`telar.show/1` JSON with `brief`, `cases`, `debts`, `messages`, and `seat`). Resolves the seat from `--seat`, `TELAR_SEAT`, a matching runner `identity` environment variable, or a single manual seat. Refuses with `NO_SEAT`, `UNKNOWN_SEAT`, `INVALID_SEAT`, `AMBIGUOUS_SEAT`, `SEAT_VIEW_REFUSED`, or `NO_INSTANCE`. See [Seat](../learn/03-roles-seats-and-views.md#seat), [Debt](../learn/03-roles-seats-and-views.md#debt), and [View](../learn/03-roles-seats-and-views.md#view).
+
+### `telar read`
+
+```sh
+telar read <message> [--seat <seat>]
+```
+
+Records a `message-read` fact on the trail for delivered message fact id `<message>` (`f-...`) and prints `READ_RECORDED <case> <seat> <message> (<n> entries)`. Satisfies a `read` acknowledgment. Refuses with `INVALID_MESSAGE`, `UNKNOWN_MESSAGE`, `MESSAGE_NOT_DELIVERED`, `NO_SEAT`, `UNKNOWN_SEAT`, `AMBIGUOUS_SEAT`, `SEAT_VIEW_REFUSED`, or `TRAIL_ERROR`. See [Message](../learn/03-roles-seats-and-views.md#message) and [Acknowledgment](../learn/03-roles-seats-and-views.md#acknowledgment).
+
+### `telar answer`
+
+```sh
+telar answer <case-or-message> [file] [--dry-run] [--seat <seat>]
+```
+
+Targets a case id (`c-...`) for a state debt or a message fact id (`f-...`) for a message acknowledgment debt.
+
+- Without `[file]`: prints a `telar.draft/1` JSON document with field instructions and an `answer` skeleton (read-only).
+- With `[file]` (or `-` for stdin) and `--dry-run`: checks the payload against the debt contract and any declared send hook without writing, printing `{"ok":true,"fields":[]}` or `{"ok":false,"fields":[...]}` (exit `1` on field problems).
+- With `[file]` and no `--dry-run`: checks and commits the answer, printing `ANSWER_RECORDED <case> <seat> (<n> entries)`.
+
+Refuses with `DEBT_NOT_OPEN`, `INVALID_DRAFT`, `INVALID_CASE`, `INVALID_MESSAGE`, `SEND_DENIED`, `PLUGIN_REQUIRED`, `BOUND_REACHED` (records `bound-limit-reached` on first live submission), `WRONG_ROLE`, `WRONG_SEAT_LABEL`, `SEAT_NOT_ELIGIBLE`, `SEAT_CLOSED`, `CASE_NOT_OPEN`, `UNSATISFIED_NEED`, `OPEN_CHILDREN_REMAIN`, `UNAUTHORIZED_CLASS`, `READ_ERROR`, or `TRAIL_ERROR`. See [Answer](../learn/02-protocols-and-needs.md#answer), [Debt](../learn/03-roles-seats-and-views.md#debt), and [Send hook](../learn/03-roles-seats-and-views.md#send-hook).
+
+## Authoring and verification
+
+### `telar build`
+
+```sh
+telar build <module.mjs> <types.d.mts> [--out <dir>]
+```
+
+Verifies `<module.mjs>` carries the current [`SDK_STAMP`](build.md#sdk_stamp) and imports only `telar/spec`, `telar/std`, and `telar/scenario`, checks its `declare`/`call` exports and matching named export, type-checks `<types.d.mts>` against the embedded SDK types, writes canonical `<name>.telar.json` (`telar.bundle/1`) into `<dir>` (default `.`), and prints `BUILT <path>`. Does not accept `-i`/`--instance`. Refuses with `BUILD_INPUT`, `BUILD_SDK`, `BUILD_IMPORT`, `BUILD_MODULE`, `BUILD_TYPES`, `BUILD_WRITE`, or `INSTALLATION_EXPORT_MISSING`. See [Installation](../learn/01-why-telar.md#installation) and [Build](build.md#buildmodule).
+
+### `telar test`
+
+```sh
+telar test
+```
+
+Runs every scenario and trail proof declared by the installation in `telar.config.ts`, replays every produced trail, and prints `TESTED <name> (<n> scenarios, <p> trail proofs)` or `FAILED <name> (...)`. Exits `0` on pass, `1` on failure, or `2` on unsupported scenario features. Refuses with `LOCK_STALE`, `NO_INSTANCE`, `NO_CONFIG`, or `SEAT_VIEW_REFUSED`. See [Protocol](../learn/01-why-telar.md#protocol) and [Trail](../learn/01-why-telar.md#trail).
+
+### `telar replay`
+
+```sh
+telar replay
+```
+
+Replays the resolved instance's `trail.sqlite` read-only from entry `1` with no external tools or plugins and prints `REPLAY_OK <instance> (<trail>): <n> cases, <n> entries`. Works with or without `TELAR_SEAT`. Refuses with `NO_TRAIL`, `REPLAY_FAILED`, `NO_INSTANCE`, or `SEAT_VIEW_REFUSED`. See [Trail](../learn/01-why-telar.md#trail).
+
+### `telar explore`
+
+```sh
+telar explore --depth <n> [--max-states <m>]
+```
+
+Seeds each passing scenario in the installation and explores reachable worlds up to required `--depth <n>` and `--max-states <m>` (default `10000`), printing one `telar.explore.v1` JSON report per line. Skips `failsWith` tests. Exits `0` with zero violations, `1` when a violation is found, or `2` on bad usage or a scenario that fails to seed. Refuses with `NO_INSTANCE`, `NO_CONFIG`, `LOCK_STALE`, or `SEAT_VIEW_REFUSED`. See [Protocol](../learn/01-why-telar.md#protocol) and [Bound](../learn/02-protocols-and-needs.md#bound).
+
+### `telar-module`
+
+```sh
+telar-module <entry> [--out <file>]
+```
+
+Node CLI exposed by `@aitoroses/telar`. Calls [`buildModule`](build.md#buildmodule) to bundle `<entry>` into a single minified ESM module stamped with [`SDK_STAMP`](build.md#sdk_stamp), keeping `telar/spec`, `telar/std`, and `telar/scenario` external. Writes the module to stdout or to `<file>` when `--out <file>` is passed. Exits `0` on success, `1` on bundle or write errors (including `TELAR_MODULE_NO_ROLLDOWN`), or `2` on invalid arguments. See [Installation](../learn/01-why-telar.md#installation).

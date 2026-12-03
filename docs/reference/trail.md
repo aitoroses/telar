@@ -1,12 +1,12 @@
 # Trail
 
-The trail is the append-only SQLite record of everything that ran in an installation (`telar.trail/1`, [ADR 0007](../adr/0007-the-core-fixes-each-interfaces-shape-and-the-installation-fills-it.md), [ADR 0017](../adr/0017-the-trail-store-is-its-own-crate-reached-through-the-files-power.md), [ADR 0038](../adr/0038-telar-runs-the-queries-an-installation-declares.md)). Its JSON Schema lives in [telar.trail.v1.schema.json](../design/telar.trail.v1.schema.json). Tests hold `Fact::KINDS` in `telar-core` to that schema in both directions.
+The [trail](../learn/01-why-telar.md#trail) is the append-only SQLite record of everything that ran in an [installation](../learn/01-why-telar.md#installation) (`telar.trail/1`, [ADR 0007](../adr/0007-the-core-fixes-each-interfaces-shape-and-the-installation-fills-it.md), [ADR 0017](../adr/0017-the-trail-store-is-its-own-crate-reached-through-the-files-power.md), [ADR 0038](../adr/0038-telar-runs-the-queries-an-installation-declares.md)). Its JSON Schema lives in [telar.trail.v1.schema.json](../design/telar.trail.v1.schema.json). Tests hold `Fact::KINDS` in `telar-core` to that schema in both directions.
 
 ## Storage and tables
 
-`telar host` stores each installation's trail at `$XDG_DATA_HOME/telar/<name>/trail.sqlite` (default `~/.local/share/telar/<name>/trail.sqlite`). The database contains three `STRICT` append-only tables guarded by `BEFORE UPDATE` and `BEFORE DELETE` triggers. A query also reads the engine's read model (`cases`, `debts`, `clock`), which is computed from the trail and not stored in it: see [Queries](queries.md#the-read-model).
+[`telar host`](cli.md#telar-host) stores each installation's trail at `$XDG_DATA_HOME/telar/<name>/trail.sqlite` (default `~/.local/share/telar/<name>/trail.sqlite`). The database contains three `STRICT` append-only tables guarded by `BEFORE UPDATE` and `BEFORE DELETE` triggers. A query also reads the engine's read model ([cases](../learn/01-why-telar.md#case), [debts](../learn/03-roles-seats-and-views.md#debt), `clock`), which is computed from the trail and not stored in it: see [Queries](queries.md#the-read-model).
 
-### `spec_artifacts`
+### spec_artifacts
 
 Stores each adopted installation spec as canonical JCS JSON.
 
@@ -16,7 +16,7 @@ Stores each adopted installation spec as canonical JCS JSON.
 | `canonical_json` | `TEXT` | `NOT NULL` | Canonical JCS text of the spec's cases part |
 | `stored_at_ms` | `INTEGER` | `NOT NULL` | Engine clock timestamp in Unix milliseconds |
 
-### `rules_artifacts`
+### rules_artifacts
 
 Stores each adopted set of live rules as canonical JCS JSON. The rules sit outside `cases_hash` and `roster_hash`, and a `rules-adopted` fact names the row in force ([ADR 0009](../adr/0009-a-version-has-a-cases-part-and-a-roster-part.md)). Replay re-hashes each row and refuses a `rules-adopted` whose row is missing or does not match its hash. A trail written before this table existed gets it with its first `rules-adopted`.
 
@@ -26,7 +26,7 @@ Stores each adopted set of live rules as canonical JCS JSON. The rules sit outsi
 | `canonical_json` | `TEXT` | `NOT NULL` | Canonical JCS text of the spec's `rules` object |
 | `stored_at_ms` | `INTEGER` | `NOT NULL` | Engine clock timestamp in Unix milliseconds |
 
-### `facts`
+### facts
 
 Stores every engine fact in strict append order.
 
@@ -85,11 +85,11 @@ Each row in `facts` uses one of the `Fact::KINDS` values below.
 
 ## Seat labels and holder
 
-A `seat-bound` fact carries two optional maps of string keys to string values:
+A `seat-bound` fact for a [seat](../learn/03-roles-seats-and-views.md#seat) carries two optional maps of string keys to string values:
 
 | Field | Written by | Meaning |
 | --- | --- | --- |
-| `labels` | the binding | Authority. Each key and value must be one the role declares in `seatLabels`, and an answer need can require one ([ADR 0029](../adr/0029-a-seat-label-is-a-source-of-authority.md)). It never changes for a seat. |
+| `labels` | the binding | Authority. Each key and value must be one the [role](../learn/02-protocols-and-needs.md#role) declares in `seatLabels`, and an [answer](../learn/02-protocols-and-needs.md#answer) need can require one ([ADR 0029](../adr/0029-a-seat-label-is-a-source-of-authority.md)). It never changes for a seat. |
 | `holder` | `telar host`, from each runner report's `holder` and `ref` | Who holds the seat: `runner`, `model`, `effort`, `account`, `runtime`, `thread`, and any other key the runner reports. `ref` is reserved: the host writes the report's `ref` there, and removes it when the runner ends the thread, so the trail is the one home of each seat's runner ref. A report whose `holder` carries `ref` is refused. `telar-core` does not interpret the holder, and it grants no authority. |
 | `identity` | `telar host`, from each runner report's `identity` | `{ env, value }`: the environment variable a command in the runner's thread reads and its value for this seat. A command with no `TELAR_SEAT` resolves to the active seat whose identity matches its environment ([Runners](runners.md)). |
 
@@ -147,7 +147,7 @@ Adding a fact kind or an optional payload field keeps `telar.trail/1`. Removing 
 
 ## Example
 
-After running the installation in [Actions](actions.md) with `telar host --once`, replay the trail to verify every fact:
+After running the installation in [Actions](actions.md) with [`telar host`](cli.md#telar-host) `--once`, replay the trail with [`telar replay`](cli.md#telar-replay) to verify every fact:
 
 ```sh
 telar replay

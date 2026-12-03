@@ -1,50 +1,50 @@
 # Running the host
 
-`telar host` drives one installation in a loop (`telar host --once` runs one pass and exits). `telar host --all` supervises every non-paused registered installation in one process (`telar host --all --once` runs one pass across every non-paused unlocked installation and exits). Each installation holds an exclusive lock at `$XDG_STATE_HOME/telar/<name>/host.lock` so only one host runs per installation.
+[`telar host`](cli.md#telar-host) drives one [installation](../learn/01-why-telar.md#installation) in a loop (`telar host --once` runs one pass and exits). `telar host --all` supervises every non-paused registered installation in one process (`telar host --all --once` runs one pass across every non-paused unlocked installation and exits). Each installation holds an exclusive lock at `$XDG_STATE_HOME/telar/<name>/host.lock` so only one host runs per installation.
 
 ## Multi-instance supervision, pause and resume
 
-`telar init` and `telar check` register an installation in `$XDG_CONFIG_HOME/telar/<name>/host.json` (`format: "telar.home/1"`). Concurrent `host.json` updates (`ensure_created`, `pause`, `resume`) serialize on `$XDG_CONFIG_HOME/telar/<name>/host.json.lock`, and `ensure_created` skips rewriting `host.json` when `configDir` is unchanged. `telar host --all` rescans registered instances on each scheduler tick:
+[`telar init`](cli.md#telar-init) and [`telar check`](cli.md#telar-check) register an [installation](../learn/01-why-telar.md#installation) in `$XDG_CONFIG_HOME/telar/<name>/host.json` (`format: "telar.home/1"`). Concurrent `host.json` updates (`ensure_created`, `pause`, `resume`) serialize on `$XDG_CONFIG_HOME/telar/<name>/host.json.lock`, and `ensure_created` skips rewriting `host.json` when `configDir` is unchanged. `telar host --all` rescans registered instances on each scheduler tick:
 
 - **Dynamic discovery and isolation:** newly registered or resumed instances start automatically. A malformed or unreadable `<name>/host.json` is isolated as `INVALID_REGISTRATION` (recorded in `last-error.json` / `host.log` for `host --all`, reported as `error` in `status --all`, and skipped in `query --all`) without blocking healthy sibling instances.
-- **Pause and resume:** `telar pause [instance]` writes `"paused": true` into `host.json` (preserving `configDir`); `telar resume [instance]` clears it. `telar host --all` drops `host.lock` on sync and re-checks pause immediately before starting each due instance's pass. An already-running synchronous pass finishes before pause takes effect.
-- **Fault isolation:** each instance maintains its own loaded config, `pollIntervalMs` schedule, `host.lock`, and `$XDG_STATE_HOME/telar/<name>/host.log`. Supervisor-level config, load, or pass errors write `$XDG_STATE_HOME/telar/<name>/last-error.json` and trigger exponential backoff for that instance without affecting sibling instances; a healthy pass clears `last-error.json`. Observer errors go to `check-errors.json`, seat-key lookup errors go to `seat-key-errors.json`, and runner errors go to the pass log (`host.log`) without stalling healthy checks or seats.
-- **Lock cooperation and shared probing:** `telar status` and `telar status --all` probe `host.lock` read-only with a non-blocking shared `flock` (never creating `host.lock`). `telar host` and `telar host --all` briefly retry (15 ms) when acquiring the exclusive `host.lock` so a concurrent shared probe does not cause a spurious skip; if another host holds `host.lock`, `telar host --all` skips that instance cleanly without contention.
+- **Pause and resume:** [`telar pause`](cli.md#telar-pause) writes `"paused": true` into `host.json` (preserving `configDir`); [`telar resume`](cli.md#telar-resume) clears it. `telar host --all` drops `host.lock` on sync and re-checks pause immediately before starting each due instance's pass. An already-running synchronous pass finishes before pause takes effect.
+- **Fault isolation:** each instance maintains its own loaded config, `pollIntervalMs` schedule, `host.lock`, and `$XDG_STATE_HOME/telar/<name>/host.log`. Supervisor-level config, load, or pass errors write `$XDG_STATE_HOME/telar/<name>/last-error.json` and trigger exponential backoff for that instance without affecting sibling instances; a healthy pass clears `last-error.json`. Observer errors go to `check-errors.json`, seat-key lookup errors go to `seat-key-errors.json`, and runner errors go to the pass log (`host.log`) without stalling healthy [checks](../learn/02-protocols-and-needs.md#check) or [seats](../learn/03-roles-seats-and-views.md#seat).
+- **Lock cooperation and shared probing:** [`telar status`](cli.md#telar-status) and `telar status --all` probe `host.lock` read-only with a non-blocking shared `flock` (never creating `host.lock`). `telar host` and `telar host --all` briefly retry (15 ms) when acquiring the exclusive `host.lock` so a concurrent shared probe does not cause a spurious skip; if another host holds `host.lock`, `telar host --all` skips that instance cleanly without contention.
 - **Explicit targeting:** pass `-i <instance>` or `--instance <instance>` before a verb to target a registered instance from any directory without changing `context.json`.
-- **Cross-instance seat guard (`TELAR_SEAT`):** under [ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md), `TELAR_SEAT` enforces the cooperative CLI seat-view convention of the local host model, not OS process authentication. Without `TELAR_SEAT`, all multi-instance operations are allowed. With `TELAR_SEAT` set, only an active seat whose role declares `view: "all"` may run cross-instance `status`, `query`, `pause`, and `resume` (`--all` or `-i <other>`). All other verbs on a foreign instance (`update`, `check`, `use`, `replay`, `test`, `explore`, `context`, `host`, and seat verbs `show`/`read`/`answer`, including foreign `--seat <other>/<id>` selectors), `host --all`, and all cross-instance access from `blind`, `lineage`, closed, or unverifiable seats fail closed with `SEAT_VIEW_REFUSED`.
+- **Cross-instance seat guard (`TELAR_SEAT`):** under [ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md), `TELAR_SEAT` enforces the cooperative CLI [seat](../learn/03-roles-seats-and-views.md#seat)-[view](../learn/03-roles-seats-and-views.md#view) convention of the local host model, not OS process authentication. Without `TELAR_SEAT`, all multi-instance operations are allowed. With `TELAR_SEAT` set, only an active seat whose [role](../learn/02-protocols-and-needs.md#role) declares `view: "all"` may run cross-instance `status`, `query`, `pause`, and `resume` (`--all` or `-i <other>`). All other verbs on a foreign instance (`update`, `check`, `use`, `replay`, `test`, `explore`, `context`, `host`, and seat verbs `show`/`read`/`answer`, including foreign `--seat <other>/<id>` selectors), `host --all`, and all cross-instance access from `blind`, `lineage`, closed, or unverifiable seats fail closed with `SEAT_VIEW_REFUSED`.
 
 ## Live reload and auto-adoption
 
-Before each pass, `telar host` checks whether `telar.config.ts` or `telar.lock` changed on disk. When either changes, it re-admits the configuration and lock, then adopts any change to `(cases, roster, rules)` onto `trail.sqlite` automatically when compatible with open cases.
+Before each pass, `telar host` checks whether `telar.config.ts` or `telar.lock` changed on disk. When either changes, it re-admits the configuration and lock, then adopts any change to `(cases, roster, rules)` onto `trail.sqlite` automatically when compatible with open [cases](../learn/01-why-telar.md#case).
 
 - Open cases keep the `cases` version they started on ([ADR 0008](../adr/0008-a-version-is-a-content-hash-and-open-cases-end-on-theirs.md)).
-- Incompatible changes (such as changing `hooks.send` or an incompatible role binding while open cases exist) are refused with `ADOPTION_REFUSED` and a fix, leaving the trail unchanged.
+- Incompatible changes (such as changing `hooks.send` ([Send hook](../learn/03-roles-seats-and-views.md#send-hook)) or an incompatible role binding while open cases exist) are refused with `ADOPTION_REFUSED` and a fix, leaving the [trail](../learn/01-why-telar.md#trail) unchanged.
 - Before adopting a binding change that displaces active runner-backed seats, `telar check` and `telar host` require each displaced live `holder.ref` to have a recorded cleanup route in `seat-runners.json` whose runner and options remain declared and valid. A displaced live ref with no recorded cleanup route (such as a pre-route upgraded seat) or an unavailable runner refuses with `ADOPTION_REFUSED` and leaves the trail unchanged.
 - Displaced and ended seats are settled per seat: the host calls `runner.end`, then immediately commits clearing `holder.ref` (`hold_ref(None)`) and closing the seat (`close_seat`) in SQLite. Because `runner.end` runs before that commit, delivery is at-least-once: if the host stops or the SQLite commit fails in that window, the next host pass retries `runner.end` with the same `ref`, so every runner's `end` must be idempotent on an already-ended `ref` ([Seat runners](runners.md#when-the-host-calls-wake-poll-and-end)).
-- Run `telar check` before editing or updating a live installation to preview the `(cases, roster, rules)` version delta and verify open-case compatibility against the existing trail.
+- Run [`telar check`](cli.md#telar-check) before editing or updating a live installation to preview the `(cases, roster, rules)` version delta and verify open-case compatibility against the existing trail.
 
-## Liveness in `telar status`
+## Liveness in telar status
 
-At the end of each pass, `telar host` records the UTC millisecond timestamp in `$XDG_STATE_HOME/telar/<name>/last-pass.json` and clears `last-error.json`. `telar status` reads the trail read-only and reports:
+At the end of each pass, `telar host` records the UTC millisecond timestamp in `$XDG_STATE_HOME/telar/<name>/last-pass.json` and clears `last-error.json`. [`telar status`](cli.md#telar-status) reads the [trail](../learn/01-why-telar.md#trail) read-only and reports:
 
 - `hostRunning`: `true` while `host.lock` is held, `false` otherwise.
 - `lastPassAt`: UTC ms timestamp of the last completed pass, or `null` if none is recorded.
 - `hint`: present when `hostRunning` is `false` and work is waiting.
 
-`telar status --all` inspects every registered instance read-only (never creating locks or trails), rendering an aligned table on a TTY or `{ "instances": [...] }` JSON when piped or given `--json`. Each entry includes `instance`, `configDir`, `hostStatus` (`running`, `paused`, `stopped`, or `error`), `lastPassAt`, optional `lastError`, `waitingDebts`, `stuckSeats`, and active `seats` with their `holder`. Genuine `NotFound` on `host.lock` reports `stopped`, while real I/O or permission errors on `host.lock`, `last-pass.json`, `last-error.json`, `host.json`, or `trail.sqlite` surface as `hostStatus: "error"` with `lastError`.
+`telar status --all` inspects every registered instance read-only (never creating locks or trails), rendering an aligned table on a TTY or `{ "instances": [...] }` JSON when piped or given `--json`. Each entry includes `instance`, `configDir`, `hostStatus` (`running`, `paused`, `stopped`, or `error`), `lastPassAt`, optional `lastError`, `waitingDebts` ([Debt](../learn/03-roles-seats-and-views.md#debt)), `stuckSeats`, and active `seats` with their `holder`. Genuine `NotFound` on `host.lock` reports `stopped`, while real I/O or permission errors on `host.lock`, `last-pass.json`, `last-error.json`, `host.json`, or `trail.sqlite` surface as `hostStatus: "error"` with `lastError`.
 
 ## Running outside a terminal
 
 `telar` installs no background service. Run `telar host` in a terminal, or supervise it with your host OS.
 
-### macOS (`launchd`)
+### macOS (launchd)
 
 Save a LaunchAgent under `~/Library/LaunchAgents/dev.telar.<name>.plist` with `WorkingDirectory` set to the configuration directory and `ProgramArguments` set to `["/path/to/telar", "host"]` with `KeepAlive` enabled, then load it with `launchctl load`.
 
-### Linux (`systemd` user service)
+### Linux (systemd user service)
 
 Create `~/.config/systemd/user/telar-<name>.service` with `WorkingDirectory=/path/to/config`, `ExecStart=/path/to/telar host`, and `Restart=on-failure`, then enable it with `systemctl --user enable --now telar-<name>.service`.
 
-### Periodic pass (`cron`)
+### Periodic pass (cron)
 
 For low-frequency installations, schedule `cd /path/to/config && /path/to/telar host --once` on a cron interval. `host.lock` prevents overlapping runs.
