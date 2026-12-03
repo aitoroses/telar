@@ -1,6 +1,6 @@
 # Queries
 
-Queries read an installation's trail (`telar.trail/1`) without mutating it ([ADR 0038](../adr/0038-telar-runs-the-queries-an-installation-declares.md), [ADR 0043](../adr/0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md)). Run any query from the team's configuration directory:
+[Queries](../learn/05-versions-and-queries.md#query) read an [installation](../learn/01-why-telar.md#installation)'s [trail](../learn/01-why-telar.md#trail) (`telar.trail/1`) without mutating it ([ADR 0038](../adr/0038-telar-runs-the-queries-an-installation-declares.md), [ADR 0043](../adr/0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md)). For a walkthrough, see [Declare and test a query](../guides/declare-a-query.md). Run any query from the team's configuration directory:
 
 ```sh
 telar query [--all] [--json] <name> [<arg>...]
@@ -17,15 +17,18 @@ Every single-instance query prints `{"query":"<name>","rows":[...]}` on stdout (
 `telar/std` exports queries that an installation lists in `defineInstallation({ queries })`, like any query it declares. Telar runs only the queries an installation lists, and std queries get nothing a declared query does not. `telar/std` also exports their row schemas, `CasesRow` and `CaseStoryRow`, as Standard Schema v1 validators.
 
 ```ts
-import { defineInstallation } from "telar/spec";
+import { defineInstallation, type Installation } from "telar/spec";
 import { caseStory, cases, judgmentAccuracy } from "telar/std";
+declare const spec: () => Installation;
 
-export const acme = defineInstallation({ name: "acme", queries: [cases, caseStory, judgmentAccuracy] /* , ... */ });
+export const acme = defineInstallation({ name: "acme", queries: [cases, caseStory, judgmentAccuracy], spec });
 ```
 
 ### `cases`
-
-`telar query cases` lists every case on the trail in case-id order. It reads the `cases`, `debts` and `clock` tables of [the read model](#the-read-model).
+```ts
+import { cases, type CasesRow } from "telar/std"; import type { Query } from "telar/spec"; cases satisfies Query<CasesRow>;
+```
+`telar query cases` lists every [case](../learn/01-why-telar.md#case) on the [trail](../learn/01-why-telar.md#trail) in case-id order. It reads the `cases`, `debts` and `clock` tables of [the read model](#the-read-model). See [Query](../learn/05-versions-and-queries.md#query).
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -38,7 +41,7 @@ export const acme = defineInstallation({ name: "acme", queries: [cases, caseStor
 | `timeInStateMs` | `integer` | Milliseconds in `state` (until now if open, or until close/cancel if ended) |
 | `waitingOn` | `string[]` | Sorted distinct roles the case currently waits on |
 
-### `case-story <case>`
+### case-story <case>
 
 `telar query case-story <case>` lists every fact recorded for one case (`facts.case_id = :case`) in append order, or an empty `rows` array when the case has no facts. It reads only `facts`, so it does not replay the trail. An argument that is not a case identifier (`c-` and at least six digits) is refused with `INVALID_QUERY_ARGS`.
 
@@ -52,7 +55,7 @@ export const acme = defineInstallation({ name: "acme", queries: [cases, caseStor
 | `what` | `string` | Summary of what the fact recorded |
 | `why` | `string` | Trigger, step, origin, reason, or provenance method |
 
-### `judgment-accuracy`
+### judgment-accuracy
 
 `judgmentAccuracy` (`name: "judgment-accuracy"`) counts, per question, version and rung, the labelled, confirmed and unlabelled confident answers, and computes accuracy.
 
@@ -66,19 +69,21 @@ Declare custom queries with `defineQuery({ name, args, sql, row })` from `telar/
 - `row`: Standard Schema v1 decoding each row synchronously (pass an Effect schema through `Schema.toStandardSchemaV1`).
 
 ```ts
-import * as Schema from "effect/Schema";
-import { defineInstallation, defineQuery } from "telar/spec";
+import { defineInstallation, defineQuery, type Installation, type QueryRowSchema, type StandardSchema } from "telar/spec";
+declare const nonEmpty: StandardSchema<string>;
+declare const countRow: QueryRowSchema<{ readonly n: number }>;
+declare const spec: () => Installation;
 
 const factsOf = defineQuery({
   name: "facts-of",
   args: {
     kind: {
-      schema: Schema.toStandardSchemaV1(Schema.NonEmptyString),
+      schema: nonEmpty,
       description: "a fact kind, such as case-opened",
     },
   },
   sql: "SELECT COUNT(*) AS n FROM facts WHERE kind = :kind",
-  row: Schema.toStandardSchemaV1(Schema.Struct({ n: Schema.Number })),
+  row: countRow,
 });
 
 export const demo = defineInstallation({ name: "demo", spec, queries: [factsOf] });
@@ -93,16 +98,19 @@ In TypeScript, `bindQuery(query, { kind: "case-opened" })` decodes the arguments
 `checkQuery(query, fixture)` from `telar/contract` returns the violations of the query contract, empty when it holds. std runs it on `cases`, `caseStory` and `judgmentAccuracy`. Run it in your installation's tests against each query you declare. `select` runs one statement on a trail you build, so the suite needs no runtime of its own. Back it with `node:sqlite`, which refuses a named parameter the SQL does not name.
 
 ```ts
+import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { checkQuery } from "telar/contract";
+import type { Query, QueryArg } from "telar/spec";
+declare const factsOf: Query<{ readonly n: number }, { readonly kind: QueryArg<string> }>;
 
 const db = new DatabaseSync(":memory:"); // create facts and insert the rows the query reads
-expect(checkQuery(factsOf, {
+assert.deepEqual(checkQuery(factsOf, {
   select: (sql, params) => db.prepare(sql).all(params),
   args: { kind: "case-opened" },
   rows: [{ n: 1 }],
   invalidArgs: [{ args: { kind: "" }, path: ["kind"] }],
-})).toEqual([]);
+}), []);
 ```
 
 | Rule | Holds when |
@@ -150,3 +158,113 @@ GROUP BY c.id
 | `INVALID_QUERY_ARGS` | Wrong number of arguments, or an argument its schema refuses. `fix` gives the query's call shape |
 | `INVALID_QUERY` | The SQL's `:<name>` parameters differ from the declared arguments |
 | `QUERY_FAILED` | SQL error, write attempt, replay error, or row decode error |
+
+## API entries
+
+### `QueryError`
+```ts
+import { QueryError } from "telar/spec"; QueryError satisfies new (code: string, message: string) => Error & { readonly name: string; readonly code: string };
+```
+Typed refusal (`name: "QueryError"`) thrown by [`defineQuery`](#definequery) (`INVALID_QUERY`) or [`decodeQueryRows`](#decodequeryrows) (`ROW_DECODE_ERROR`). See [Query](../learn/05-versions-and-queries.md#query).
+
+### `bindQuery`
+```ts
+import { bindQuery, type Query, type QueryArgInput, type QueryArgs, type QueryBinding } from "telar/spec"; bindQuery satisfies <A extends QueryArgs>(query: Query<unknown, A>, input: QueryArgInput<A>) => QueryBinding;
+```
+Validates string caller arguments against `query.args` schemas synchronously and returns `{ ok: true, sql, params }` or `{ ok: false, issues }`. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `decodeQueryRows`
+```ts
+import { decodeQueryRows, type Query } from "telar/spec"; decodeQueryRows satisfies <Row>(query: Query<Row>, rows: unknown) => readonly Row[];
+```
+Decodes a raw SQLite row array through `query.row` synchronously, throwing [`QueryError`](#queryerror) (`ROW_DECODE_ERROR`) on invalid or async rows. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `defineQuery`
+```ts
+import { defineQuery, type NoQueryArgs, type Query, type QueryArgs, type QueryRowSchema } from "telar/spec"; defineQuery satisfies { <Row>(query: { readonly name: string; readonly sql: string; readonly row: QueryRowSchema<Row> }): Query<Row, NoQueryArgs>; <Row, A extends QueryArgs>(query: { readonly name: string; readonly sql: string; readonly row: QueryRowSchema<Row>; readonly args: A }): Query<Row, A> };
+```
+Declares a frozen read-only [`Query`](#query) over the trail; throws [`QueryError`](#queryerror) (`INVALID_QUERY`) on an invalid name, invalid argument name, or empty SQL. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `NoQueryArgs`
+```ts
+import type { NoQueryArgs } from "telar/spec"; export const asNoArgs = (a: NoQueryArgs): Readonly<Record<string, never>> => a;
+```
+Empty argument map type for a [`Query`](#query) that takes no positional CLI arguments. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `Query`
+```ts
+import type { Query, QueryArgs, QueryRowSchema } from "telar/spec"; export const asQuery = <Row, A extends QueryArgs>(q: Query<Row, A>): { readonly name: string; readonly args: A; readonly sql: string; readonly row: QueryRowSchema<Row> } => q;
+```
+Declared query shape holding `name`, `args`, read-only `SELECT` `sql`, and `row` validator. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `QueryArg`
+```ts
+import type { QueryArg, QueryParam, StandardSchema } from "telar/spec"; export const asQueryArg = <Out extends QueryParam>(a: QueryArg<Out>): { readonly schema: StandardSchema<Out>; readonly description?: string } => a;
+```
+Single query argument declaration pairing a synchronous `StandardSchema` (decoding string input to [`QueryParam`](#queryparam)) with an optional usage `description`. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `QueryArgInput`
+```ts
+import type { QueryArgInput, QueryArgs } from "telar/spec"; export const asArgInput = <A extends QueryArgs>(a: QueryArgInput<A>): { readonly [K in keyof A]: string } => a;
+```
+String-valued input map passed to [`bindQuery`](#bindquery) or `powers.read.query`, keyed by the query's declared arguments. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `QueryArgs`
+```ts
+import type { QueryArg, QueryArgs } from "telar/spec"; export const asQueryArgs = (a: QueryArgs): Readonly<Record<string, QueryArg>> => a;
+```
+Readonly map of argument names to [`QueryArg`](#queryarg) declarations. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `QueryBinding`
+```ts
+import type { QueryBinding, QueryParam, QueryRowIssue } from "telar/spec"; export const asBinding = (b: QueryBinding): { readonly ok: true; readonly sql: string; readonly params: Readonly<Record<string, QueryParam>> } | { readonly ok: false; readonly issues: readonly QueryRowIssue[] } => b;
+```
+Discriminated result returned by [`bindQuery`](#bindquery) carrying either bound `sql` and `params` or validation `issues`. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `QueryParam`
+```ts
+import type { QueryParam } from "telar/spec"; export const asParam = (p: QueryParam): string | number | null => p;
+```
+SQLite-bindable parameter scalar (`string | number | null`, finite numbers only) produced by decoding a [`QueryArg`](#queryarg). See [Query](../learn/05-versions-and-queries.md#query).
+
+### `QueryRowIssue`
+```ts
+import type { QueryRowIssue, QueryRowIssuePath } from "telar/spec"; export const asRowIssue = (i: QueryRowIssue): { readonly message: string; readonly path?: QueryRowIssuePath | undefined } => i;
+```
+Single argument or row decoding failure entry with `message` and optional [`QueryRowIssuePath`](#queryrowissuepath). See [Query](../learn/05-versions-and-queries.md#query).
+
+### `QueryRowIssuePath`
+```ts
+import type { QueryRowIssuePath } from "telar/spec"; export const asIssuePath = (p: QueryRowIssuePath): readonly (PropertyKey | { readonly key: PropertyKey })[] => p;
+```
+Standard Schema v1 issue path array attached to a [`QueryRowIssue`](#queryrowissue). See [Query](../learn/05-versions-and-queries.md#query).
+
+### `QueryRowResult`
+```ts
+import type { QueryRowIssue, QueryRowResult } from "telar/spec"; export const asRowResult = <Row>(r: QueryRowResult<Row>): { readonly value: Row; readonly issues?: undefined } | { readonly issues: readonly QueryRowIssue[] } => r;
+```
+Validation result returned by [`QueryRowSchema`](#queryrowschema)'s `validate` function. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `QueryRowSchema`
+```ts
+import type { QueryRowResult, QueryRowSchema } from "telar/spec"; export const asRowSchema = <Row>(s: QueryRowSchema<Row>): { readonly "~standard": { readonly version: 1; readonly vendor: string; readonly validate: (value: unknown) => QueryRowResult<Row> | PromiseLike<QueryRowResult<Row>> } } => s;
+```
+Standard Schema v1 validator interface used to decode each SQLite row returned by a [`Query`](#query). See [Query](../learn/05-versions-and-queries.md#query).
+
+### `CaseStoryRow`
+```ts
+import { CaseStoryRow } from "telar/std"; import type { QueryRowSchema } from "telar/spec"; CaseStoryRow satisfies QueryRowSchema<CaseStoryRow>;
+```
+Standard Schema validator and row interface (`seq`, `id`, `when`, `kind`, `who`, `what`, `why`) for [`caseStory`](#casestory). See [Query](../learn/05-versions-and-queries.md#query) and [Trail](../learn/01-why-telar.md#trail).
+
+### `CasesRow`
+```ts
+import { CasesRow } from "telar/std"; import type { QueryRowSchema } from "telar/spec"; CasesRow satisfies QueryRowSchema<CasesRow>;
+```
+Standard Schema validator and row interface (`case`, `protocol`, `state`, `phase`, `parent`, `enteredAt`, `timeInStateMs`, `waitingOn`) for [`cases`](#cases). See [Query](../learn/05-versions-and-queries.md#query) and [Case](../learn/01-why-telar.md#case).
+
+### `caseStory`
+```ts
+import { caseStory, type CaseStoryRow } from "telar/std"; import type { Query, QueryArg } from "telar/spec"; caseStory satisfies Query<CaseStoryRow, { readonly case: QueryArg<string> }>;
+```
+Standard `case-story` query listing one case's facts in append order as who, what, and why; requires a valid `c-<6+ digits>` `case` argument. See [Query](../learn/05-versions-and-queries.md#query) and [Trail](../learn/01-why-telar.md#trail).

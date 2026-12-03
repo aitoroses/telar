@@ -1,10 +1,11 @@
 # Git workspaces
 
-`gitWorkspace` from `telar/std` gives each seat its own Git worktree of one or more repos. telar's engine and CLI know no Git: an installation calls this helper from its own pieces, usually a runner, inside directories the host granted. It is written on `powers.process` like any installation code ([packages/telar/src/std/git-workspace.ts](../../packages/telar/src/std/git-workspace.ts)). A workspace belongs to a seat and its installation, not to telar ([ADR 0051](../adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md) §7–8).
+[`gitWorkspace`](#gitworkspace) from `telar/std` gives each [seat](../learn/03-roles-seats-and-views.md#seat) its own [Git workspace](../learn/06-std-patterns.md#git-workspace) worktree of one or more repos inside [granted roots](../learn/05-versions-and-queries.md#granted-root) over `powers.process` ([packages/telar/src/std/git-workspace.ts](../../packages/telar/src/std/git-workspace.ts), [ADR 0051](../adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md) §7–8). For a walkthrough, see [Give a seat a Git workspace](../guides/give-a-seat-a-git-workspace.md).
 
 ## Shape
 
 ```ts
+import type { WorldPowers } from "telar/spec";
 interface GitRepo { readonly id: string; readonly url: string; readonly base: string }
 interface GitWorkspaceRoots { readonly repos: string; readonly workspaces: string }   // absolute, inside granted roots
 interface PreparedWorkspace {
@@ -12,7 +13,7 @@ interface PreparedWorkspace {
   readonly repos: readonly { readonly id: string; readonly dir: string; readonly branch: string }[];
 }
 
-function gitWorkspace(powers: WorldPowers, roots: GitWorkspaceRoots): {
+declare function gitWorkspace(powers: WorldPowers, roots: GitWorkspaceRoots): {
   prepare(input: { seat: string; branch: string; repos: readonly GitRepo[] }): PreparedWorkspace;
   remove(input: { seat: string; repos: readonly string[] }): void;
 };
@@ -29,7 +30,7 @@ The caller names the seat, the branch and each repo. `base` is the remote branch
 
 The bare repo is made with `git init --bare` and `remote.origin.fetch = +refs/heads/*:refs/remotes/origin/*`, not `git clone --bare`, because `clone --bare` copies every remote branch into `refs/heads/*`, where those copies go stale and collide with the seats' branches. It is never a mirror. Every `git` call runs with `cwd` set to a path under `roots`, never `git -C`, so the host's working-directory containment holds for all of them.
 
-## `prepare`
+## prepare
 
 For each repo, in order, and safe to call again after any crash:
 
@@ -45,7 +46,7 @@ The lock is the ref `refs/telar-workspace/lock` in the bare repo. It points at a
 - A lock older than 10 minutes (`GIT_WORKSPACE_LOCK_STALE_MS`) is taken as left by a crash, and is broken. A fetch that runs longer than that can lose its lock to another seat; git's own per-ref locks keep the repo consistent.
 - An agent's own `git fetch` inside its worktree takes no lock. git's per-ref locks cover it too.
 
-## `remove`
+## remove
 
 Removes the seat's worktree of each repo with `git worktree remove --force`. The branch stays, so committed work is never lost. Uncommitted work is lost: a workspace holds temporary work, and what must last goes to a commit, a PR or a URL. A repo or worktree that does not exist is skipped. The empty `<workspaces>/<seat>/` directory stays, and `prepare` reuses it.
 
@@ -63,3 +64,59 @@ Each is a `GitWorkspaceError` with that `code`.
 ## Grant
 
 `GIT_WORKSPACE_GRANT` lists one `{ executable: "git", argsPrefix: [<subcommand>] }` per subcommand the helper runs: `init`, `config`, `fetch`, `hash-object`, `update-ref`, `cat-file`, `worktree`, `rev-parse` and `check-ref-format`. Spread it into `roster.grants[<namespace>].process` for the namespace of the piece that calls the helper.
+
+## API entries
+
+### `GIT_WORKSPACE_GRANT`
+```ts
+import { GIT_WORKSPACE_GRANT } from "telar/std"; import type { ProcessGrantDecl } from "telar/spec"; GIT_WORKSPACE_GRANT satisfies readonly ProcessGrantDecl[];
+```
+Process grant entries for the `git` subcommands and `rmdir` called by [`gitWorkspace`](#gitworkspace); spread into `roster.grants[<namespace>].process`. See [Git workspace](../learn/06-std-patterns.md#git-workspace) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
+
+### `GIT_WORKSPACE_LOCK_REF`
+```ts
+import { GIT_WORKSPACE_LOCK_REF } from "telar/std"; GIT_WORKSPACE_LOCK_REF satisfies "refs/telar-workspace/lock";
+```
+Bare-repository ref name (`"refs/telar-workspace/lock"`) used for atomic per-repo fetch locking. See [Git workspace](../learn/06-std-patterns.md#git-workspace).
+
+### `GIT_WORKSPACE_LOCK_STALE_MS`
+```ts
+import { GIT_WORKSPACE_LOCK_STALE_MS } from "telar/std"; GIT_WORKSPACE_LOCK_STALE_MS satisfies number;
+```
+Staleness threshold (`600000`, 10 minutes) after which a held fetch lock is broken as orphaned. See [Git workspace](../learn/06-std-patterns.md#git-workspace).
+
+### `GitWorkspaceError`
+```ts
+import { GitWorkspaceError, type GitWorkspaceErrorCode } from "telar/std"; GitWorkspaceError satisfies new (code: GitWorkspaceErrorCode, message: string) => Error & { readonly name: string; readonly code: GitWorkspaceErrorCode };
+```
+Typed refusal (`name: "GitWorkspaceError"`) thrown by [`gitWorkspace`](#gitworkspace) with a [`GitWorkspaceErrorCode`](#gitworkspaceerrorcode) and detail message. See [Git workspace](../learn/06-std-patterns.md#git-workspace).
+
+### `gitWorkspace`
+```ts
+import { gitWorkspace, type GitWorkspace, type GitWorkspaceRoots } from "telar/std"; import type { WorldPowers } from "telar/spec"; gitWorkspace satisfies (powers: WorldPowers, roots: GitWorkspaceRoots) => GitWorkspace;
+```
+Creates a workspace helper (`prepare`, `remove`) backed by `powers.process` inside `roots`; throws [`GitWorkspaceError`](#gitworkspaceerror) on invalid segments/refs, `WORKSPACE_BUSY`, or failed `git` calls. See [Git workspace](../learn/06-std-patterns.md#git-workspace) and [Granted root](../learn/05-versions-and-queries.md#granted-root).
+
+### `GitRepo`
+```ts
+import type { GitRepo } from "telar/std"; export const asGitRepo = (r: GitRepo): { readonly id: string; readonly url: string; readonly base: string } => r;
+```
+Repository specification passed to `prepare` (`id` bare-repo segment, `origin` `url`, and `base` remote branch). See [Git workspace](../learn/06-std-patterns.md#git-workspace).
+
+### `GitWorkspaceErrorCode`
+```ts
+import type { GitWorkspaceErrorCode } from "telar/std"; export const asErrCode = (c: GitWorkspaceErrorCode): "INVALID_SEGMENT" | "INVALID_REF" | "WORKSPACE_BUSY" | "GIT_COMMAND_FAILED" => c;
+```
+Union of refusal codes carried by [`GitWorkspaceError`](#gitworkspaceerror). See [Git workspace](../learn/06-std-patterns.md#git-workspace).
+
+### `GitWorkspaceRoots`
+```ts
+import type { GitWorkspaceRoots } from "telar/std"; export const asRoots = (r: GitWorkspaceRoots): { readonly repos: string; readonly workspaces: string } => r;
+```
+Absolute `repos` and `workspaces` root directories inside `powers.roots` passed to [`gitWorkspace`](#gitworkspace). See [Granted root](../learn/05-versions-and-queries.md#granted-root) and [Git workspace](../learn/06-std-patterns.md#git-workspace).
+
+### `PreparedWorkspace`
+```ts
+import type { PreparedWorkspace } from "telar/std"; export const asPrepared = (w: PreparedWorkspace): { readonly dir: string; readonly repos: readonly { readonly id: string; readonly dir: string; readonly branch: string }[] } => w;
+```
+Return shape of `prepare`, giving the seat directory (`<workspaces>/<seat>`) and each prepared repo's `id`, `dir`, and `branch`. See [Git workspace](../learn/06-std-patterns.md#git-workspace).

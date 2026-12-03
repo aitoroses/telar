@@ -1,10 +1,11 @@
 # Seat runners
 
-A seat runner executes a seat's turns in the outside world. `telar` fixes the runner shape, owns the waking policy (`decide_pass`, prompts, `TELAR_SEAT`), and calls only `wake`, `poll`, and `end` on whichever runner a role selects ([ADR 0046](../adr/0046-seat-runners-are-world.md)).
+A [runner](../learn/04-world-and-powers.md#runner) executes a [seat](../learn/03-roles-seats-and-views.md#seat)'s turns in the [world](../learn/04-world-and-powers.md#world). `telar` fixes the runner shape, owns the waking policy (`decide_pass`, prompts, `TELAR_SEAT`), and calls only `wake`, `poll`, and `end` on whichever runner a role selects ([ADR 0046](../adr/0046-seat-runners-are-world.md)). For a walkthrough, see [Write a runner](../guides/write-a-runner.md).
 
 ## Shape
 
 ```ts
+import type { RunnerHolder, SeatKey, StandardSchema, WorkEvidence, WorldPowers } from "telar/spec";
 type RunnerId = `${string}/runner/${string}/${number}`;
 interface Runner<Id extends RunnerId, Options> {
   readonly id: Id;
@@ -52,12 +53,15 @@ Only `telar host` calls these, once per pass, for each active seat:
 A runner reads what it needs through `powers.read`, limited to the view of the seat it acts for ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md)). On `wake`, `poll` and `end`, the host sets that view from the trail as it stands before the call. A case out of view reads the same as a case that does not exist.
 
 ```ts
-powers.read.case(id): ShowCase | undefined;
-powers.read.lineage(id): readonly ShowCase[];            // the case, then its parent, up to the first case out of view
-powers.read.seats({ role?, eligibleFor? }): readonly ShowSeat[];   // active seats eligible for a visible case, with `holder`
-powers.read.query(query, args): readonly Row[];          // a declared query's rows on the seat's view, decoded by its `row`
-powers.read.rules(): unknown;                            // the adopted live rules object from the trail (not filtered by view)
-powers.read.instanceCase(instance, caseId): InstanceCaseStatus; // read-only metadata { exists, phase?, state?, waitingOn? } from a granted sibling instance
+import type { InstanceCaseStatus, Query, QueryArgInput, QueryArgs, ReadSeatsFilter, ShowCase, ShowSeat } from "telar/spec";
+interface PowersRead {
+  case(id: string): ShowCase | undefined;
+  lineage(id: string): readonly ShowCase[];
+  seats(filter?: ReadSeatsFilter): readonly ShowSeat[];
+  query<Row, A extends QueryArgs>(query: Query<Row, A>, args: QueryArgInput<A>): readonly Row[];
+  rules(): unknown;
+  instanceCase(instance: string, caseId: string): InstanceCaseStatus;
+}
 ```
 
 - **Declare and grant:** add `capabilities: ["read"]` on `defineInstallation` and set `roster.grants[<namespace>].read: true` for local trail reads, or `roster.grants[<namespace>].instances` (`"*"` or canonical installation identifiers matching `^[a-z][a-z0-9-]*$`) for `read.instanceCase`. Without them, a call fails with `GRANT_REFUSED`.
@@ -109,3 +113,227 @@ Declare `runners: [...]` (any mix of `telar/std` runners such as `claudeCodeRunn
 - `grant`: an ungranted `powers.process` call fails with `GRANT_REFUSED`.
 
 Run `checkRunner` directly against `claudeCodeRunner` and against any installation runner built with `defineRunner`.
+
+## API entries
+
+### `RunnerError`
+```ts
+import { RunnerError } from "telar/spec"; RunnerError satisfies new (code: string, message: string) => Error & { readonly name: string; readonly code: string };
+```
+Typed refusal (`name: "RunnerError"`) thrown by a runner or [`defineRunner`](#definerunner) with `code` (such as `INVALID_RUNNER`, `INVALID_SEATING`, or `RUNNER_ERROR`) and `message`. See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `defineRunner`
+```ts
+import { defineRunner, type DefineRunnerInput, type Runner, type RunnerId } from "telar/spec"; defineRunner satisfies <const Id extends RunnerId, Options>(input: DefineRunnerInput<Id, Options>) => Runner<Id, Options>;
+```
+Declares a frozen [`Runner`](#runner) validating `options` synchronously and dispatching `wake`, `poll`, and `end`; throws [`RunnerError`](#runnererror) (`INVALID_RUNNER`) on a bad id or schema. See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `isValidRunnerId`
+```ts
+import { isValidRunnerId } from "telar/spec"; isValidRunnerId satisfies (id: string) => boolean;
+```
+Returns `true` when `id` matches `<namespace>/runner/<name>/<v>` (lowercase alphanumeric/hyphens, dotted namespace, positive integer version). See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `validateRunnerOptions`
+```ts
+import { validateRunnerOptions, type DefineRunnerInput, type RunnerId, type RunnerOptionValidation } from "telar/spec"; validateRunnerOptions satisfies <Options>(runner: Pick<DefineRunnerInput<RunnerId, Options>, "id" | "options">, raw: unknown) => RunnerOptionValidation<Options>;
+```
+Runs `runner.options` synchronously against `raw` (defaulting `undefined` to `{}`), throwing [`RunnerError`](#runnererror) (`INVALID_RUNNER`) if the schema returns a Promise. See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `validateStandard`
+```ts
+import { validateStandard, type StandardSchema, type StandardValidation } from "telar/spec"; validateStandard satisfies <Output>(schema: StandardSchema<Output>, raw: unknown) => StandardValidation<Output>;
+```
+Validates `raw` against a `StandardSchema` v1 validator, returning `{ ok: true, value }`, `{ ok: false, issues }`, or `{ ok: "async" }`. See [Schema](../learn/02-protocols-and-needs.md#schema).
+
+### `mergeSeating`
+```ts
+import { mergeSeating, type AnyRunner, type Seating } from "telar/spec"; mergeSeating satisfies <const Runners extends readonly AnyRunner[] = readonly []>(defaults: Seating<Runners> | undefined, team: Seating<Runners> | undefined) => Seating<Runners> | undefined;
+```
+Merges installation default [`Seating`](#seating) under team overrides, combining top-level and per-role `options` objects shallowly. See [Seat](../learn/03-roles-seats-and-views.md#seat) and [Runner](../learn/04-world-and-powers.md#runner).
+
+### `InstalledRunnerChoice`
+```ts
+import type { AnyRunner, InstalledRunnerChoice } from "telar/spec"; export type AsInstalledChoice<R extends readonly AnyRunner[]> = InstalledRunnerChoice<R>;
+```
+Discriminated union of `{ runner, options? }` pairs constrained to the installation's declared runners. See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `RoleSeating`
+```ts
+import type { AnyRunner, RoleSeating, RoleSeatingBase, RunnerChoice } from "telar/spec"; export const asRoleSeating = <R extends readonly AnyRunner[]>(s: RoleSeating<R>): RoleSeatingBase & RunnerChoice<R> => s;
+```
+Per-role seating entry combining `manual?` with a [`RunnerChoice`](#runnerchoice); omitted fields inherit from top-level [`Seating`](#seating). See [Seat](../learn/03-roles-seats-and-views.md#seat).
+
+### `RoleSeatingBase`
+```ts
+import type { RoleSeatingBase } from "telar/spec"; export const asRoleSeatingBase = (b: RoleSeatingBase): { readonly manual?: boolean | undefined } => b;
+```
+Base interface for [`RoleSeating`](#roleseating) declaring optional `manual?: boolean` to opt a role out of automatic runner waking. See [Seat](../learn/03-roles-seats-and-views.md#seat).
+
+### `RunnerChoice`
+```ts
+import type { AnyRunner, InstalledRunnerChoice, RunnerChoice, RunnerOptionsOf } from "telar/spec"; export const asRunnerChoice = <R extends readonly AnyRunner[]>(c: RunnerChoice<R>): InstalledRunnerChoice<R> | { readonly runner?: undefined; readonly options?: RunnerOptionsOf<R[number]> | undefined } => c;
+```
+Either a specific [`InstalledRunnerChoice`](#installedrunnerchoice) or an inherited runner with optional options overrides. See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `RunnerOptions`
+```ts
+import type { RunnerOptions } from "telar/spec"; export const asRunnerOpts = (o: RunnerOptions): Readonly<Record<string, unknown>> => o;
+```
+Untyped readonly record shape representing generic runner option objects. See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `SeatKey`
+```ts
+import type { SeatKey } from "telar/spec"; export const asSeatKey = (k: SeatKey): { readonly kind: "case"; readonly case_id: string } | { readonly kind: "all" } | { readonly kind: "field"; readonly field: string; readonly value: string } | { readonly kind: "ancestor"; readonly protocol: string; readonly case_id: string } => k;
+```
+Discriminated union of a seat's binding key (`case`, `all`, `field`, or `ancestor`) as recorded in `seat-bound.binding`. See [Seat](../learn/03-roles-seats-and-views.md#seat).
+
+### `SeatRunner`
+```ts
+import type { AnyRunner, RunnerIdOf, SeatRunner } from "telar/spec"; export const asSeatRunner = <R extends readonly AnyRunner[]>(id: SeatRunner<R>): RunnerIdOf<R[number]> => id;
+```
+Union of literal [`RunnerId`](#runnerid) values extracted from a tuple of declared runners. See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `Seating`
+```ts
+import type { AnyRunner, RoleSeating, RunnerChoice, Seating } from "telar/spec"; export const asSeating = <R extends readonly AnyRunner[]>(s: Seating<R>): RunnerChoice<R> & { readonly roles?: Readonly<Record<string, RoleSeating<R>>> | undefined } => s;
+```
+Top-level team seating configuration pairing default runner/options with per-role [`RoleSeating`](#roleseating) overrides. See [Seat](../learn/03-roles-seats-and-views.md#seat) and [Runner](../learn/04-world-and-powers.md#runner).
+
+### `AnyRunner`
+```ts
+import type { AnyRunner, RunnerId, RunnerOptionValidation, RunnerPoint, StandardSchema, WorldPowers } from "telar/spec"; export const asAnyRunner = (r: AnyRunner): { readonly id: RunnerId; readonly options: StandardSchema; readonly admitOptions: (raw: unknown) => RunnerOptionValidation<unknown>; readonly dispatch: (point: RunnerPoint, args: unknown, powers: WorldPowers) => unknown } => r;
+```
+Type-erased runner contract interface accepted by `defineInstallation({ runners })`. See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `DefineRunnerInput`
+```ts
+import type { DefineRunnerInput, RunnerEndInput, RunnerId, RunnerPollInput, RunnerReport, RunnerWakeInput, StandardSchema, WorldPowers } from "telar/spec"; export const asDefRunner = <Id extends RunnerId, O>(i: DefineRunnerInput<Id, O>): { readonly id: Id; readonly options: StandardSchema<O>; readonly wake: (input: RunnerWakeInput<O>, powers: WorldPowers) => RunnerReport; readonly poll: (input: RunnerPollInput<O>, powers: WorldPowers) => RunnerReport; readonly end: (input: RunnerEndInput<O>, powers: WorldPowers) => void } => i;
+```
+Declaration input passed to [`defineRunner`](#definerunner) supplying `id`, `options`, `wake`, `poll`, and idempotent `end`. See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `Runner`
+```ts
+import type { AnyRunner, Runner, RunnerEndInput, RunnerId, RunnerPollInput, RunnerReport, RunnerWakeInput, StandardSchema, WorldPowers } from "telar/spec"; export const asRunner = <Id extends RunnerId, O>(r: Runner<Id, O>): AnyRunner & { readonly id: Id; readonly options: StandardSchema<O>; readonly wake: (input: RunnerWakeInput<O>, powers: WorldPowers) => RunnerReport; readonly poll: (input: RunnerPollInput<O>, powers: WorldPowers) => RunnerReport; readonly end: (input: RunnerEndInput<O>, powers: WorldPowers) => void } => r;
+```
+Typed runner object returned by [`defineRunner`](#definerunner), preserving `id` and `options` types alongside [`AnyRunner`](#anyrunner). See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `RunnerEndInput`
+```ts
+import type { RunnerEndInput, RunnerSeatRef } from "telar/spec"; export const asEndIn = <O>(i: RunnerEndInput<O>): { readonly seat: RunnerSeatRef; readonly ref: string; readonly options: O } => i;
+```
+Input passed to `Runner.end` (`seat`, `ref`, `options`); `end` has at-least-once delivery and must be idempotent on `ref`. See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `RunnerId`
+```ts
+import type { RunnerId } from "telar/spec"; export const asRunnerId = (id: RunnerId): `${string}/runner/${string}/${number}` => id;
+```
+Template literal string type `<namespace>/runner/<name>/<v>` identifying a declared runner. See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `RunnerIdOf`
+```ts
+import type { RunnerIdOf } from "telar/spec"; export type AsRunnerIdOf<R> = RunnerIdOf<R>;
+```
+Extracts the literal [`RunnerId`](#runnerid) string type from a [`Runner`](#runner) type. See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `RunnerHolder`
+```ts
+import type { RunnerHolder } from "telar/spec"; export const asHolder = (h: RunnerHolder): { readonly runner?: string | undefined; readonly model?: string | undefined; readonly effort?: string | undefined; readonly account?: string | undefined; readonly runtime?: string | undefined; readonly thread?: string | undefined; readonly ref?: never; readonly [key: string]: string | undefined } => h;
+```
+Open metadata record merged onto a seat's `seat-bound.holder` (`runner`, `model`, `effort`, `account`, `runtime`, `thread`; `ref` is reserved). See [Seat](../learn/03-roles-seats-and-views.md#seat) and [Runner](../learn/04-world-and-powers.md#runner).
+
+### `RunnerIdentity`
+```ts
+import type { RunnerIdentity } from "telar/spec"; export const asIdentity = (i: RunnerIdentity): { readonly env: string; readonly value: string } => i;
+```
+Environment variable `{ env, value }` pair recorded on `seat-bound` so CLI verbs inside the runner's thread resolve their seat without `TELAR_SEAT`. See [Seat](../learn/03-roles-seats-and-views.md#seat).
+
+### `RunnerOptionIssue`
+```ts
+import type { RunnerOptionIssue } from "telar/spec"; export const asOptIssue = (i: RunnerOptionIssue): { readonly path: readonly string[]; readonly message: string } => i;
+```
+Single schema validation issue with normalized string `path` segments and `message`. See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `RunnerOptionValidation`
+```ts
+import type { RunnerOptionIssue, RunnerOptionValidation } from "telar/spec"; export const asOptVal = <O>(v: RunnerOptionValidation<O>): { readonly ok: true; readonly value: O } | { readonly ok: false; readonly issues: readonly RunnerOptionIssue[] } => v;
+```
+Synchronous validation result returned by [`validateRunnerOptions`](#validaterunneroptions), `admitOptions`, and `admitParams`. See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `RunnerOptionsOf`
+```ts
+import type { RunnerOptionsOf } from "telar/spec"; export type AsRunnerOptsOf<R> = RunnerOptionsOf<R>;
+```
+Extracts the decoded options type from a [`Runner`](#runner)'s `options` `StandardSchema`. See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `RunnerPoint`
+```ts
+import type { RunnerPoint } from "telar/spec"; export const asPoint = (p: RunnerPoint): "runner:wake" | "runner:poll" | "runner:end" => p;
+```
+Union of plugin dispatch fill points (`"runner:wake"`, `"runner:poll"`, `"runner:end"`) handled by [`AnyRunner`](#anyrunner). See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `RunnerPollInput`
+```ts
+import type { RunnerPollInput } from "telar/spec"; export const asPollIn = <O>(i: RunnerPollInput<O>): { readonly ref: string; readonly options: O } => i;
+```
+Input passed to `Runner.poll` carrying the active session `ref` and decoded `options`. See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `RunnerReport`
+```ts
+import type { RunnerHolder, RunnerIdentity, RunnerReport, RunnerState, RunnerWork } from "telar/spec"; export const asReport = (r: RunnerReport): { readonly ref: string; readonly state: RunnerState; readonly holder?: RunnerHolder; readonly identity?: RunnerIdentity; readonly work?: readonly RunnerWork[] } => r;
+```
+Status returned by `wake` and `poll` with `ref`, [`RunnerState`](#runnerstate), optional [`RunnerHolder`](#runnerholder), [`RunnerIdentity`](#runneridentity), and completed [`RunnerWork`](#runnerwork) items. See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `RunnerSeatRef`
+```ts
+import type { RunnerSeatRef, SeatKey } from "telar/spec"; export const asSeatRef = (s: RunnerSeatRef): { readonly installation: string; readonly seat: string; readonly role: string; readonly binding: SeatKey } => s;
+```
+Seat descriptor (`installation`, `seat`, `role`, [`SeatKey`](#seatkey) `binding`) passed to `wake` and `end`. See [Seat](../learn/03-roles-seats-and-views.md#seat).
+
+### `RunnerState`
+```ts
+import type { RunnerState } from "telar/spec"; export const asState = (s: RunnerState): "working" | "idle" | "ended" => s;
+```
+Lifecycle state (`"working" | "idle" | "ended"`) reported in [`RunnerReport`](#runnerreport). See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `RunnerWakeInput`
+```ts
+import type { RunnerSeatRef, RunnerWakeInput } from "telar/spec"; export const asWakeIn = <O>(i: RunnerWakeInput<O>): { readonly seat: RunnerSeatRef; readonly prompt: string; readonly ref?: string; readonly options: O } => i;
+```
+Input passed to `Runner.wake` carrying `seat`, `prompt`, optional existing `ref` (for resume), and decoded `options`. See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `RunnerWork`
+```ts
+import type { RunnerWork, WorkEvidence } from "telar/spec"; export const asWork = (w: RunnerWork): { readonly id: string; readonly startedAt: string; readonly endedAt: string; readonly evidence?: WorkEvidence | undefined } => w;
+```
+Completed turn item (`id`, ISO-UTC `startedAt`/`endedAt`, optional `WorkEvidence`) recorded once per unique `id` as a `work-recorded` fact. See [Runner](../learn/04-world-and-powers.md#runner) and [Trail](../learn/01-why-telar.md#trail).
+
+### `StandardValidation`
+```ts
+import type { RunnerOptionIssue, StandardValidation } from "telar/spec"; export const asStdVal = <O>(v: StandardValidation<O>): { readonly ok: true; readonly value: O } | { readonly ok: false; readonly issues: readonly RunnerOptionIssue[] } | { readonly ok: "async" } => v;
+```
+Tri-state return type of [`validateStandard`](#validatestandard) distinguishing synchronous success, issues, and unsupported async schemas. See [Schema](../learn/02-protocols-and-needs.md#schema).
+
+### `CLAUDE_CODE_RUNNER_ID`
+```ts
+import { CLAUDE_CODE_RUNNER_ID } from "telar/std"; CLAUDE_CODE_RUNNER_ID satisfies "telar.std/runner/claude-code/1";
+```
+Constant runner identifier `"telar.std/runner/claude-code/1"` for [`claudeCodeRunner`](#claudecoderunner). See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `claudeCodeRunner`
+```ts
+import { claudeCodeRunner, type CLAUDE_CODE_RUNNER_ID, type ClaudeCodeRunnerOptions } from "telar/std"; import type { Runner } from "telar/spec"; claudeCodeRunner satisfies Runner<typeof CLAUDE_CODE_RUNNER_ID, ClaudeCodeRunnerOptions>;
+```
+Standard synchronous Claude Code runner running `claude -p <prompt> --output-format json` under `powers.process` with `TELAR_SEAT`. See [Runner](../learn/04-world-and-powers.md#runner) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
+
+### `ClaudeCodeRunnerId`
+```ts
+import type { ClaudeCodeRunnerId } from "telar/std"; export const asCcId = (id: ClaudeCodeRunnerId): "telar.std/runner/claude-code/1" => id;
+```
+Literal string type `"telar.std/runner/claude-code/1"` (`typeof CLAUDE_CODE_RUNNER_ID`). See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `ClaudeCodeRunnerOptions`
+```ts
+import type { ClaudeCodeRunnerOptions } from "telar/std"; export const asCcOpts = (o: ClaudeCodeRunnerOptions): { readonly model?: string | undefined; readonly effort?: string | undefined } => o;
+```
+Options interface (`model?`, `effort?`, non-empty strings) accepted by [`claudeCodeRunner`](#claudecoderunner). See [Runner](../learn/04-world-and-powers.md#runner).

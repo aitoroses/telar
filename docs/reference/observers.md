@@ -1,13 +1,13 @@
 # Observers
 
-An observed check in `telar.spec/1` may declare how `telar host` (and `world.network` or `world.process` in scenarios) reads the world for it. See [ADR 0045](../adr/0045-an-observed-check-names-a-std-observer-and-the-host-reads-the-world-under-grants.md) and [telar.trail/1](../design/telar.trail.v1.schema.json).
+An observed [check](../learn/02-protocols-and-needs.md#check) in `telar.spec/1` may declare an [observer](../learn/04-world-and-powers.md#observer) describing how `telar host` (and `world.network` or `world.process` in scenarios) reads the [world](../learn/04-world-and-powers.md#world) for it ([ADR 0045](../adr/0045-an-observed-check-names-a-std-observer-and-the-host-reads-the-world-under-grants.md), [telar.trail/1](../design/telar.trail.v1.schema.json)). For a walkthrough, see [Write an observer](../guides/write-an-observer.md).
 
 ## Contract
 
 On a check declaration (`telar.spec/1`), `observe` is optional and mutually exclusive with `evaluator`:
 
 ```ts
-observe?: { observer: string; params: Data } // params may hold { "$check": "<arg>" }
+interface CheckObserve { observe?: { observer: string; params: Record<string, unknown> } } // params may hold { "$check": "<arg>" }
 interface Observed { ok: boolean | null; evidence?: Evidence } // null means "not yet"
 interface Evidence { refs?: Ref[]; status?: number; durationMs?: number; readings?: Readings }
 interface Ref { kind: string; id?: string; url?: string }
@@ -27,6 +27,7 @@ type Readings = Record<string, number>
 An installation fills the observer seam with `defineObserver` from `telar/spec` and lists it in `defineInstallation({ observers })`:
 
 ```ts
+import { defineObserver, type StandardSchema } from "telar/spec"; declare const flagParams: StandardSchema<{ readonly executable: string }>;
 const flag = defineObserver({
   id: "acme/observe/flag/1",                    // <namespace>/observe/<name>/<v>
   params: flagParams,                           // Standard Schema, after $check resolution
@@ -43,6 +44,7 @@ const flag = defineObserver({
 - A scenario runs the installation's observers when its world has `network` stubs or `process`, a list of process stubs (an empty list counts). After each step, every awaited check is observed as the host does. `powers.process` answers from the first stub matching `executable` (and `args` and `stdin` when the stub gives them), with `startedAt` and `endedAt` fixed at `1970-01-01T00:00:00Z`, as network stubs are. The grant rule is the host's own, shared code: the grantee is the namespace of the observer called, and an ungranted call is `GRANT_REFUSED`. An unmatched call is `PROCESS_UNSTUBBED`, and a `cwd` outside the roots is `CWD_OUTSIDE_ROOTS` ([Seat runners](runners.md#powers)), with the fixed scenario roots. A failure names the world key of the stubs that refused (`world.process.<check>` or `world.network.<check>`), or `world.<check>` when the observer failed by itself. Without either, checks wait for `world-event` steps.
 
 ```ts
+import { scenario } from "telar/scenario"; import type { TelarSpecV1 } from "telar/spec"; declare const id: string, title: string, spec: TelarSpecV1;
 scenario({ id, title, spec, world: { process: [
   { executable: "health", stdout: '{"ok":true}' },   // commandObserver, granted under telar.std
   { executable: "flags", stdout: "on" },              // acme/observe/flag/1, granted under acme
@@ -54,6 +56,7 @@ scenario({ id, title, spec, world: { process: [
 `checkObserver(observer, fixture)` from `telar/contract` returns the rules an observer breaks, or `[]`:
 
 ```ts
+import { checkObserver } from "telar/contract"; import type { AnyObserver, WorldPowers } from "telar/spec"; declare const flag: AnyObserver, world: (s: string) => WorldPowers;
 checkObserver(flag, {
   params: { executable: "flags" },
   invalidParams: [{ params: { executable: "" }, path: ["executable"] }],
@@ -77,7 +80,7 @@ All five standard observers (`commandObserver`, `httpStatusObserver`, `githubChe
 
 ## Standard observers
 
-### `telar.std/observe/github-checks/1`
+### telar.std/observe/github-checks/1
 
 Exported as `githubChecksObserver` from `telar/std` ([packages/telar/src/std/observe-github-checks.ts](../../packages/telar/src/std/observe-github-checks.ts)). An installation lists it in `defineInstallation({ observers: [githubChecksObserver], capabilities: ["network"] })`. Reads GitHub check runs (`/repos/{owner}/{name}/commits/{head}/check-runs`) and commit statuses (`/repos/{owner}/{name}/commits/{head}/status`) for a commit SHA.
 
@@ -97,7 +100,7 @@ Exported as `githubChecksObserver` from `telar/std` ([packages/telar/src/std/obs
   - `refs`: `{ kind: "check-run", id, url? }` for each matched run (using the run's numeric/string `id` or check name, and `html_url` / `details_url` / `target_url`).
   - `durationMs`: span in milliseconds from the earliest `started_at` to the latest `completed_at` across matched runs (omitted when timestamps are absent).
 
-### `telar.std/observe/github-pull/1`
+### telar.std/observe/github-pull/1
 
 Exported as `githubPullObserver` from `telar/std` ([packages/telar/src/std/observe-github-pull.ts](../../packages/telar/src/std/observe-github-pull.ts)). An installation lists it in `defineInstallation({ observers: [githubPullObserver], capabilities: ["network"] })`. Reads pull requests associated with a commit SHA (`/repos/{owner}/{name}/commits/{head}/pulls`) to observe whether a pull request with that head merged.
 
@@ -116,7 +119,7 @@ Exported as `githubPullObserver` from `telar/std` ([packages/telar/src/std/obser
   - When `ok: true`: `at` is `merged_at` formatted as canonical UTC (`YYYY-MM-DDTHH:MM:SS.sssZ`), and `refs` holds `{ kind: "pull-request", id: String(number), url: html_url }` and `{ kind: "commit", id: merge_commit_sha }`.
   - When `ok: false`: `refs` holds `{ kind: "pull-request", id: String(number), url: html_url }` for each closed unmerged pull request.
 
-### `telar.std/observe/http-status/1`
+### telar.std/observe/http-status/1
 
 Exported as `httpStatusObserver` from `telar/std` ([packages/telar/src/std/observe-http-status.ts](../../packages/telar/src/std/observe-http-status.ts)). An installation lists it in `defineInstallation({ observers: [httpStatusObserver], capabilities: ["network"] })`. Performs an HTTP GET against a configured endpoint and optionally verifies a JSON body field against `head`.
 
@@ -133,7 +136,7 @@ Exported as `httpStatusObserver` from `telar/std` ([packages/telar/src/std/obser
   - `refs`: `[{ kind: "http", url }]` for the checked URL.
   - `status`: observed HTTP status code (`100..=599`).
 
-### `telar.std/observe/command/1`
+### telar.std/observe/command/1
 
 Written in TypeScript on `defineObserver`, as `commandObserver` in `telar/std` ([packages/telar/src/std/observe-command.ts](../../packages/telar/src/std/observe-command.ts)). An installation lists it: `defineInstallation({ observers: [commandObserver] })`. It runs one granted executable with `{ "check": "<id>", "args": { ... }, "roots": { ... } }` on stdin (`roots` carries `powers.roots`, mapping `config` and each root granted to `telar.std` to its absolute path), and parses `{ "ok": true | false | null, "evidence"?: ... }` from stdout.
 
@@ -191,3 +194,191 @@ Exported as `instanceCaseObserver` (`INSTANCE_CASE_OBSERVER_ID`) from `telar/std
 | `status` | integer (`100..=599`) | Observed HTTP status code. |
 | `durationMs` | integer (`>= 0`) | Observed duration in milliseconds (for example CI wall-clock duration). |
 | `readings` | `Record<string, number>` | Named exact JSON numbers for measures. Unknown values are absent, never `0`. Shared trail reading keys: `tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, `durationMs`, plus installation-defined measure names. |
+
+## API entries
+
+### `ObserverError`
+```ts
+import { ObserverError } from "telar/spec"; ObserverError satisfies new (code: string, message: string) => Error & { readonly name: string; readonly code: string };
+```
+Typed refusal (`name: "ObserverError"`) thrown by an observer or [`defineObserver`](#defineobserver) with `code` and `message`. See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `defineObserver`
+```ts
+import { defineObserver, type DefineObserverInput, type Observer, type ObserverId } from "telar/spec"; defineObserver satisfies <const Id extends ObserverId, Params>(input: DefineObserverInput<Id, Params>) => Observer<Id, Params>;
+```
+Declares a frozen [`Observer`](#observer) validating `params` synchronously; throws [`ObserverError`](#observererror) (`INVALID_OBSERVER`, `INVALID_INPUT`, or `INVALID_OBSERVER_PARAMS`). See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `isValidObserverId`
+```ts
+import { isValidObserverId } from "telar/spec"; isValidObserverId satisfies (id: string) => boolean;
+```
+Returns `true` when `id` matches `<namespace>/observe/<name>/<v>` (lowercase alphanumeric/hyphens, dotted namespace, positive integer version). See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `evidenceProblems`
+```ts
+import { evidenceProblems } from "telar/spec"; evidenceProblems satisfies (raw: unknown) => string[];
+```
+Validates a raw [`Evidence`](#evidence) payload (keys, canonical UTC `at`, `refs`, HTTP `status`, `durationMs`, finite `readings`) and returns problem descriptions (`[]` when valid). See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `workEvidenceProblems`
+```ts
+import { workEvidenceProblems } from "telar/spec"; workEvidenceProblems satisfies (raw: unknown) => string[];
+```
+Validates a raw [`WorkEvidence`](#workevidence) payload, additionally refusing `at` and `durationMs` because work records carry `startedAt`/`endedAt`. See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `AnyObserver`
+```ts
+import type { AnyObserver, Observed, ObserverId, RunnerOptionValidation, WorldPowers } from "telar/spec"; export const asAnyObserver = (o: AnyObserver): { readonly id: ObserverId; readonly admitParams: (raw: unknown) => RunnerOptionValidation<unknown>; readonly dispatch: (args: unknown, powers: WorldPowers) => Observed } => o;
+```
+Type-erased observer contract interface accepted by `defineInstallation({ observers })` and `checkObserver`. See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `DefineObserverInput`
+```ts
+import type { DefineObserverInput, Observed, ObserveInput, ObserverId, StandardSchema, WorldPowers } from "telar/spec"; export const asObsInput = <Id extends ObserverId, Params>(i: DefineObserverInput<Id, Params>): { readonly id: Id; readonly params: StandardSchema<Params>; readonly observe: (input: ObserveInput<Params>, powers: WorldPowers) => Observed } => i;
+```
+Declaration input passed to [`defineObserver`](#defineobserver), pairing `id`, `params` schema, and `observe`. See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `ObserveInput`
+```ts
+import type { ObserveInput } from "telar/spec"; export const asObserveIn = <Params>(i: ObserveInput<Params>): { readonly check: string; readonly args: Readonly<Record<string, unknown>>; readonly params: Params } => i;
+```
+Argument object passed to `Observer.observe` with the check id, resolved check `args`, and decoded `params`. See [Observer](../learn/04-world-and-powers.md#observer) and [Check](../learn/02-protocols-and-needs.md#check).
+
+### `Observed`
+```ts
+import type { Evidence, Observed } from "telar/spec"; export const asObserved = (o: Observed): { readonly ok: boolean | null; readonly evidence?: Evidence } => o;
+```
+Observation verdict returned by an observer: `ok: true | false` with optional [`Evidence`](#evidence), or `ok: null` for "not yet". See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `Observer`
+```ts
+import type { AnyObserver, DefineObserverInput, Observer, ObserverId, StandardSchema } from "telar/spec"; export const asObserver = <Id extends ObserverId, Params>(o: Observer<Id, Params>): AnyObserver & { readonly id: Id; readonly params: StandardSchema<Params>; readonly observe: DefineObserverInput<Id, Params>["observe"] } => o;
+```
+Typed observer object returned by [`defineObserver`](#defineobserver), preserving `id`, `params`, and `observe` alongside [`AnyObserver`](#anyobserver). See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `ObserverId`
+```ts
+import type { ObserverId } from "telar/spec"; export const asObserverId = (id: ObserverId): `${string}/observe/${string}/${number}` => id;
+```
+Template literal string type `<namespace>/observe/<name>/<v>` identifying a declared observer. See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `Evidence`
+```ts
+import type { Evidence, EvidenceRef, Readings } from "telar/spec"; export const asEvidence = (e: Evidence): { readonly at?: string | undefined; readonly refs?: readonly EvidenceRef[] | undefined; readonly status?: number | undefined; readonly durationMs?: number | undefined; readonly readings?: Readings | undefined } => e;
+```
+Structured observation evidence recorded on `check-observed` (`at`, `refs`, `status`, `durationMs`, `readings`). See [Observer](../learn/04-world-and-powers.md#observer) and [Trail](../learn/01-why-telar.md#trail).
+
+### `EvidenceRef`
+```ts
+import type { EvidenceRef } from "telar/spec"; export const asEvidenceRef = (r: EvidenceRef): { readonly kind: string; readonly id?: string | undefined; readonly url?: string | undefined } => r;
+```
+External reference backing an observation (`kind`, optional `id` and `url`, such as a check run or pull request). See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `Readings`
+```ts
+import type { Readings } from "telar/spec"; export const asReadings = (r: Readings): { readonly "tokens.input"?: number | undefined; readonly "tokens.output"?: number | undefined; readonly "tokens.cacheRead"?: number | undefined; readonly "tokens.cacheWrite"?: number | undefined; readonly usd?: number | undefined; readonly [key: string]: number | undefined } => r;
+```
+Open map of finite numeric measure readings (`tokens.*`, `usd`, and custom installation measures). See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `WorkEvidence`
+```ts
+import type { Evidence, WorkEvidence } from "telar/spec"; export const asWorkEvidence = (w: WorkEvidence): Omit<Evidence, "at" | "durationMs"> => w;
+```
+Subset of [`Evidence`](#evidence) attached to runner work records, omitting `at` and `durationMs`. See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `COMMAND_OBSERVER_ID`
+```ts
+import { COMMAND_OBSERVER_ID } from "telar/std"; COMMAND_OBSERVER_ID satisfies "telar.std/observe/command/1";
+```
+Constant observer identifier `"telar.std/observe/command/1"` for [`commandObserver`](#commandobserver). See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `commandObserver`
+```ts
+import { commandObserver, type COMMAND_OBSERVER_ID, type CommandParams } from "telar/std"; import type { Observer } from "telar/spec"; commandObserver satisfies Observer<typeof COMMAND_OBSERVER_ID, CommandParams>;
+```
+Standard command observer running a granted executable with `{ check, args, roots }` on stdin and parsing `{ ok, evidence? }` from stdout. See [Observer](../learn/04-world-and-powers.md#observer) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
+
+### `CommandEntry`
+```ts
+import type { CommandEntry } from "telar/std"; export const asCmdEntry = (e: CommandEntry): { readonly executable: string; readonly args?: readonly string[]; readonly cwd?: string } => e;
+```
+Direct command specification (`executable`, optional `args` and `cwd`) for [`commandObserver`](#commandobserver). See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `CommandParams`
+```ts
+import type { CommandEntry, CommandParams } from "telar/std"; export const asCmdParams = (p: CommandParams): CommandEntry | { readonly byRepo: Readonly<Record<string, CommandEntry>>; readonly repo?: string; readonly cwd?: string } | { readonly byProject: Readonly<Record<string, CommandEntry>>; readonly project?: string; readonly cwd?: string } => p;
+```
+Direct [`CommandEntry`](#commandentry) or `byRepo`/`byProject` lookup table accepted by [`commandObserver`](#commandobserver). See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `GITHUB_CHECKS_OBSERVER_ID`
+```ts
+import { GITHUB_CHECKS_OBSERVER_ID } from "telar/std"; GITHUB_CHECKS_OBSERVER_ID satisfies "telar.std/observe/github-checks/1";
+```
+Constant observer identifier `"telar.std/observe/github-checks/1"` for [`githubChecksObserver`](#githubchecksobserver). See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `githubChecksObserver`
+```ts
+import { githubChecksObserver, type GITHUB_CHECKS_OBSERVER_ID, type GithubChecksParams } from "telar/std"; import type { Observer } from "telar/spec"; githubChecksObserver satisfies Observer<typeof GITHUB_CHECKS_OBSERVER_ID, GithubChecksParams>;
+```
+Standard observer reading GitHub commit check-runs and statuses under `powers.network` against `required`, `requiredPrefixes`, or `allReported`. See [Observer](../learn/04-world-and-powers.md#observer) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
+
+### `GithubChecksEntry`
+```ts
+import type { GithubChecksEntry } from "telar/std"; export const asChecksEntry = (e: GithubChecksEntry): { readonly owner: string; readonly name: string; readonly head?: string; readonly apiScheme?: "http" | "https"; readonly apiAuthority?: string; readonly required?: readonly string[]; readonly requiredPrefixes?: readonly string[]; readonly allReported?: boolean; readonly minChecks?: number; readonly exclude?: readonly string[]; readonly after?: string } => e;
+```
+Direct repository configuration for [`githubChecksObserver`](#githubchecksobserver), requiring at least one of `required`, `requiredPrefixes`, or `allReported: true`. See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `GithubChecksParams`
+```ts
+import type { GithubChecksEntry, GithubChecksParams } from "telar/std"; export const asChecksParams = (p: GithubChecksParams): GithubChecksEntry | { readonly byRepo: Readonly<Record<string, GithubChecksEntry>>; readonly repo?: string; readonly head?: string; readonly after?: string; readonly apiScheme?: "http" | "https"; readonly apiAuthority?: string } => p;
+```
+Direct [`GithubChecksEntry`](#githubchecksentry) or `byRepo` lookup table accepted by [`githubChecksObserver`](#githubchecksobserver). See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `GITHUB_PULL_OBSERVER_ID`
+```ts
+import { GITHUB_PULL_OBSERVER_ID } from "telar/std"; GITHUB_PULL_OBSERVER_ID satisfies "telar.std/observe/github-pull/1";
+```
+Constant observer identifier `"telar.std/observe/github-pull/1"` for [`githubPullObserver`](#githubpullobserver). See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `githubPullObserver`
+```ts
+import { githubPullObserver, type GITHUB_PULL_OBSERVER_ID, type GithubPullParams } from "telar/std"; import type { Observer } from "telar/spec"; githubPullObserver satisfies Observer<typeof GITHUB_PULL_OBSERVER_ID, GithubPullParams>;
+```
+Standard observer checking GitHub pull requests for a commit SHA (`ok: true` when merged, `ok: false` when closed unmerged, `ok: null` while open or absent). See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `GithubPullEntry`
+```ts
+import type { GithubPullEntry } from "telar/std"; export const asPullEntry = (e: GithubPullEntry): { readonly owner: string; readonly name: string; readonly head?: string; readonly apiScheme?: "http" | "https"; readonly apiAuthority?: string } => e;
+```
+Direct repository configuration (`owner`, `name`, optional `head`, `apiScheme`, `apiAuthority`) for [`githubPullObserver`](#githubpullobserver). See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `GithubPullParams`
+```ts
+import type { GithubPullEntry, GithubPullParams } from "telar/std"; export const asPullParams = (p: GithubPullParams): GithubPullEntry | { readonly byRepo: Readonly<Record<string, GithubPullEntry>>; readonly repo?: string; readonly head?: string; readonly apiScheme?: "http" | "https"; readonly apiAuthority?: string } => p;
+```
+Direct [`GithubPullEntry`](#githubpullentry) or `byRepo` lookup table accepted by [`githubPullObserver`](#githubpullobserver). See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `HTTP_STATUS_OBSERVER_ID`
+```ts
+import { HTTP_STATUS_OBSERVER_ID } from "telar/std"; HTTP_STATUS_OBSERVER_ID satisfies "telar.std/observe/http-status/1";
+```
+Constant observer identifier `"telar.std/observe/http-status/1"` for [`httpStatusObserver`](#httpstatusobserver). See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `httpStatusObserver`
+```ts
+import { httpStatusObserver, type HTTP_STATUS_OBSERVER_ID, type HttpStatusParams } from "telar/std"; import type { Observer } from "telar/spec"; httpStatusObserver satisfies Observer<typeof HTTP_STATUS_OBSERVER_ID, HttpStatusParams>;
+```
+Standard observer performing an HTTP GET under `powers.network`, checking `expectStatus` and optionally matching a JSON `versionField` against `head`. See [Observer](../learn/04-world-and-powers.md#observer) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
+
+### `HttpStatusEntry`
+```ts
+import type { HttpStatusEntry } from "telar/std"; export const asHttpEntry = (e: HttpStatusEntry): { readonly url: string; readonly expectStatus: number; readonly versionField?: string; readonly head?: string; readonly secretRef?: string } => e;
+```
+Direct endpoint specification (`url`, `expectStatus`, optional `versionField`, `head`, `secretRef`) for [`httpStatusObserver`](#httpstatusobserver). See [Observer](../learn/04-world-and-powers.md#observer).
+
+### `HttpStatusParams`
+```ts
+import type { HttpStatusEntry, HttpStatusParams } from "telar/std"; export const asHttpParams = (p: HttpStatusParams): HttpStatusEntry | { readonly byProject: Readonly<Record<string, HttpStatusEntry>>; readonly project?: string; readonly head?: string; readonly secretRef?: string } | { readonly byRepo: Readonly<Record<string, HttpStatusEntry>>; readonly repo?: string; readonly head?: string; readonly secretRef?: string } => p;
+```
+Direct [`HttpStatusEntry`](#httpstatusentry) or `byProject`/`byRepo` lookup table accepted by [`httpStatusObserver`](#httpstatusobserver). See [Observer](../learn/04-world-and-powers.md#observer).

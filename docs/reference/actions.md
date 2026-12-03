@@ -1,12 +1,13 @@
 # Actions
 
-An action is a declared world effect that a protocol step calls after its needs hold ([ADR 0007](../adr/0007-the-core-fixes-each-interfaces-shape-and-the-installation-fills-it.md), [ADR 0013](../adr/0013-plugins-get-the-four-powers-only-through-grants.md)). The core defines the action declaration shape and records every request and outcome on the trail. `telar host` runs each requested action in the installation's QuickJS through the `action:run` fill point.
+An [action](../learn/02-protocols-and-needs.md#action) is a declared world effect that a [step](../learn/01-why-telar.md#step) calls after its [needs](../learn/02-protocols-and-needs.md#need) hold ([ADR 0007](../adr/0007-the-core-fixes-each-interfaces-shape-and-the-installation-fills-it.md), [ADR 0013](../adr/0013-plugins-get-the-four-powers-only-through-grants.md)). The core defines the action declaration shape and records every request and outcome on the [trail](../learn/01-why-telar.md#trail); `telar host` runs each requested action under [powers and grants](../learn/04-world-and-powers.md#powers-and-grants) through `action:run`. For a walkthrough, see [Write an action](../guides/write-an-action.md).
 
 ## Declare an action
 
 Declare an action with `defineAction` from `telar/spec`. The piece is both the handle a step calls and the implementation the host runs, so a declared action always has something that runs it. List it in `defineInstallation({ actions })`:
 
 ```ts
+import { ActionError, contract, defineAction, defineInstallation, t, type Installation } from "telar/spec";
 const deploy = defineAction({
   id: "acme/action/deploy/1",
   input: contract("deploy-in", { service: t.string({ nonEmpty: true }) }),
@@ -18,7 +19,8 @@ const deploy = defineAction({
   },
 });
 
-export const acme = defineInstallation({ name: "acme", actions: [deploy], capabilities: ["process"], spec: … });
+declare const spec: () => Installation;
+export const acme = defineInstallation({ name: "acme", actions: [deploy], capabilities: ["process"], spec });
 ```
 
 `telar` compiles each action into an `actionDecl` object inside `telar.spec/1`. `run` stays in the installation.
@@ -69,7 +71,7 @@ A `powers.network` request's optional `bearerSecret` uses `"env:NAME"`, resolved
 
 `gitFetch` and `gitGrepCount` run `git` in `repoDir`, which the checkout contains, so their `process` grant pins the subcommand, not the directory: `{ executable: "git", argsPrefix: ["fetch"] }` or `["grep"]`, no longer `["-C", <dir>]`.
 
-### `telar.std/action/process/1`
+### telar.std/action/process/1
 
 `stdActions.process`, run in the installation. Runs an OS command under a `process` grant.
 
@@ -81,7 +83,7 @@ A `powers.network` request's optional `bearerSecret` uses `"env:NAME"`, resolved
 
 Returns `{ exitCode: number, stdout: string, stderr: string }`.
 
-### `telar.std/action/git-fetch/1`
+### telar.std/action/git-fetch/1
 
 `stdActions.gitFetch`, run in the installation. Runs `git fetch -q <remote> <rev>` in `repoDir` under a `process` grant for `git`. It refuses a `remote` or `rev` that is empty, starts with `-` or `+`, or holds a space or control character, with `INVALID_INPUT`.
 
@@ -93,7 +95,7 @@ Returns `{ exitCode: number, stdout: string, stderr: string }`.
 
 Returns `{ fetched: string, stdout: string }`.
 
-### `telar.std/action/git-grep-count/1`
+### telar.std/action/git-grep-count/1
 
 `stdActions.gitGrepCount`, run in the installation. Runs `git grep -c -F -- <pattern> [paths...]` in `repoDir` under a `process` grant for `git`. No match returns `[]`.
 
@@ -227,13 +229,15 @@ telar init ./installation.ts
 INITIALIZED telar.config.ts
 ```
 
-```ts
+```sh
+cat <<'EOF' > telar.config.ts
 import { demo as installation } from "./installation.ts";
 
 export default {
   ...installation.config({ name: "action-demo" }),
   initialCases: [{ kind: "open", protocol: "task", data: { message: "ping" } }],
 };
+EOF
 ```
 
 Check the configuration and run one host pass:
@@ -265,3 +269,59 @@ sqlite3 -readonly -list "$HOME/.local/share/telar/action-demo/trail.sqlite" \
 3|f-000003|action-requested|{"action":"telar.std/action/process/1","args":{"args":["hello"],"executable":"echo"},"case_id":"c-000001","step":"run"}
 5|f-000005|action-completed|{"action":"telar.std/action/process/1","case_id":"c-000001","ok":true,"output":{"exitCode":0,"stderr":"","stdout":"hello\n"},"request":"f-000003"}
 ```
+
+## API entries
+
+### `ActionError`
+```ts
+import { ActionError } from "telar/spec"; ActionError satisfies new (code: string, detail: string) => Error & { readonly name: string; readonly code: string };
+```
+Typed refusal (`name: "ActionError"`) thrown by an action's `run` handler or [`defineAction`](#defineaction) with an `UPPER_SNAKE` `code` and message. See [Action](../learn/02-protocols-and-needs.md#action).
+
+### `defineAction`
+```ts
+import { defineAction, type ActionId, type AnyAuthClass, type AnyAction, type AnyContract, type FieldHandlesOf, type FieldSchemaMap, type Guide, type Infer, type RunnableAction, type StructContract, type WorldPowers } from "telar/spec"; defineAction satisfies <const Id extends ActionId, InName extends string, F extends FieldSchemaMap, Out extends AnyContract>(def: { readonly id: Id; readonly input: StructContract<InName, F>; readonly output: Out; readonly class?: AnyAuthClass; readonly revert?: AnyAction; readonly release?: AnyAction; readonly reversible?: boolean; readonly guide?: Guide | ((input: FieldHandlesOf<F>) => Guide); readonly run: (input: Infer<StructContract<InName, F>>, powers: WorldPowers) => Infer<Out> }) => RunnableAction<Id, StructContract<InName, F>, Out>;
+```
+Declares a frozen callable [`RunnableAction`](#runnableaction) with `input`/`output` contracts, optional `class`/`revert`/`release`/`reversible`/`guide`, and `run`; throws [`ActionError`](#actionerror) (`INVALID_ACTION`) on a bad id. See [Action](../learn/02-protocols-and-needs.md#action).
+
+### `isValidActionId`
+```ts
+import { isValidActionId } from "telar/spec"; isValidActionId satisfies (id: string) => boolean;
+```
+Returns `true` when `id` matches `<namespace>/action/<name>/<version>` (lowercase alphanumeric/hyphens, dotted namespace segments, positive integer version). See [Action](../learn/02-protocols-and-needs.md#action).
+
+### `Action`
+```ts
+import type { Action, AnyAction, AnyAuthClass, AnyContract, AnyStructContract, ArgsForContract, CallActionEffectNode, Infer, WorldPowers } from "telar/spec"; export const asAction = <Id extends string, In extends AnyStructContract, Out extends AnyContract>(a: Action<Id, In, Out>): { readonly kind: "action"; readonly id: Id; readonly input: In; readonly output: Out; readonly class?: AnyAuthClass; readonly revert?: AnyAction; readonly release?: AnyAction; readonly reversible?: boolean; readonly guide?: string; run?(input: Infer<In>, powers: WorldPowers): Infer<Out>; (args: ArgsForContract<In>): CallActionEffectNode } => a;
+```
+Callable action handle type carrying metadata, optional `revert`/`release` hooks, optional `run`, and call signature producing a [`CallActionEffectNode`](#callactioneffectnode). See [Action](../learn/02-protocols-and-needs.md#action), [Revert](../learn/04-world-and-powers.md#revert), and [Release](../learn/04-world-and-powers.md#release).
+
+### `ActionId`
+```ts
+import type { ActionId } from "telar/spec"; export const asActionId = (id: ActionId): `${string}/action/${string}/${number}` => id;
+```
+Template literal string type `<namespace>/action/<name>/<version>` identifying a declared action. See [Action](../learn/02-protocols-and-needs.md#action).
+
+### `AnyAction`
+```ts
+import type { Action, AnyAction } from "telar/spec"; export const asAnyAction = (a: AnyAction): Action => a;
+```
+Type-erased alias for `Action` used in heterogeneous action lists and `revert`/`release` references. See [Action](../learn/02-protocols-and-needs.md#action).
+
+### `CallActionEffectNode`
+```ts
+import type { AnyAction, CallActionEffectNode } from "telar/spec"; export const asCallNode = (n: CallActionEffectNode): { readonly kind: "call-action-effect"; readonly action: AnyAction; readonly args: Readonly<Record<string, unknown>> } => n;
+```
+AST effect node returned when calling an [`Action`](#action) handle inside a step's `then` array. See [Effect](../learn/02-protocols-and-needs.md#effect) and [Action](../learn/02-protocols-and-needs.md#action).
+
+### `RunnableAction`
+```ts
+import type { Action, AnyContract, AnyStructContract, Infer, RunnableAction, WorldPowers } from "telar/spec"; export const asRunnable = <Id extends string, In extends AnyStructContract, Out extends AnyContract>(a: RunnableAction<Id, In, Out>): Action<Id, In, Out> & { run(input: Infer<In>, powers: WorldPowers): Infer<Out> } => a;
+```
+Narrowed [`Action`](#action) with a required `run` implementation, returned by [`defineAction`](#defineaction) and accepted by `defineInstallation({ actions })` and `checkAction`. See [Action](../learn/02-protocols-and-needs.md#action).
+
+### `stdActions`
+```ts
+import { stdActions, type StdActions } from "telar/std"; stdActions satisfies StdActions;
+```
+Frozen bundle of standard actions (`process`, `gitFetch`, `gitGrepCount`) in `telar/std`, each listed in `defineInstallation({ actions })` when called by a step. See [Action](../learn/02-protocols-and-needs.md#action) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
