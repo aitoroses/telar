@@ -8,7 +8,7 @@ TypeScript authoring types exported by `telar/spec` for [installations](../learn
 
 ```ts
 import type { AdmissionProblem } from "telar/spec";
-export const check = (v: AdmissionProblem): { readonly path: string; readonly message: string; readonly fix: string } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AdmissionProblem, { readonly path: string; readonly message: string; readonly fix: string }> = true;
 ```
 
 Configuration validation problem returned by `admit` in [`defineInstallation`](spec-core.md#defineinstallation), carrying `path`, `message`, and `fix`. See [Installation](../learn/01-why-telar.md#installation).
@@ -17,7 +17,7 @@ Configuration validation problem returned by `admit` in [`defineInstallation`](s
 
 ```ts
 import type { ConfiguredInstallation, InstallationConfigBase, TelarSpecV1 } from "telar/spec";
-export const check = (v: ConfiguredInstallation<InstallationConfigBase>): InstallationConfigBase & { readonly spec: TelarSpecV1 } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ConfiguredInstallation<InstallationConfigBase>, InstallationConfigBase & { readonly spec: TelarSpecV1 }> = true;
 ```
 
 Result of calling `DefinedInstallation.config(settings)` from [`defineInstallation`](spec-core.md#defineinstallation): the normalized `OutputConfig` intersected with the compiled `spec: TelarSpecV1`. See [Installation](../learn/01-why-telar.md#installation).
@@ -26,7 +26,7 @@ Result of calling `DefinedInstallation.config(settings)` from [`defineInstallati
 
 ```ts
 import type { DeclareFrame } from "telar/spec";
-export const check = <N extends string>(v: DeclareFrame<N>): { readonly type: "declare"; readonly v: 1; readonly name: N; readonly capabilities: readonly string[]; readonly opens: readonly string[]; readonly fills: readonly string[]; readonly wraps: readonly string[] } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<DeclareFrame<"acme">, { readonly type: "declare"; readonly v: 1; readonly name: "acme"; readonly capabilities: readonly string[]; readonly opens: readonly string[]; readonly fills: readonly string[]; readonly wraps: readonly string[] }> = true;
 ```
 
 Frozen plugin declaration frame exposed as `DefinedInstallation.declare` by [`defineInstallation`](spec-core.md#defineinstallation), advertising `name`, `capabilities`, `opens`, `fills`, and `wraps`. See [Installation](../learn/01-why-telar.md#installation).
@@ -34,8 +34,8 @@ Frozen plugin declaration frame exposed as `DefinedInstallation.declare` by [`de
 ### `DefineInstallationInput`
 
 ```ts
-import type { DefineInstallationInput, InstallationConfigBase } from "telar/spec";
-export const check = (v: DefineInstallationInput<"acme", InstallationConfigBase>): Pick<DefineInstallationInput<"acme", InstallationConfigBase>, "name" | "spec" | "config" | "pack" | "test" | "admit" | "fills" | "queries" | "runners" | "sources" | "evaluators" | "observers" | "actions" | "seating" | "capabilities" | "opens" | "wraps"> => v;
+import type { AdmissionProblem, AnyEvaluator, AnyObserver, DefineInstallationInput, Installation, InstallationConfigBase, InstallationTest, Query, RunnableAction, Seating, TelarSpecV1 } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<DefineInstallationInput<"acme", InstallationConfigBase>, { readonly name: "acme"; readonly config?: (settings: InstallationConfigBase) => InstallationConfigBase; readonly spec: (config: InstallationConfigBase) => Installation | TelarSpecV1; readonly pack?: (config: InstallationConfigBase, spec: TelarSpecV1) => readonly unknown[]; readonly test?: (config: InstallationConfigBase, spec: TelarSpecV1) => Iterable<InstallationTest>; readonly admit?: (config: InstallationConfigBase) => readonly AdmissionProblem[]; readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>; readonly queries?: readonly Query[]; readonly runners?: readonly []; readonly sources?: readonly []; readonly evaluators?: readonly AnyEvaluator[]; readonly observers?: readonly AnyObserver[]; readonly actions?: readonly RunnableAction[]; readonly seating?: Seating<readonly []>; readonly capabilities?: readonly string[]; readonly opens?: readonly string[]; readonly wraps?: readonly string[] }> = true;
 ```
 
 Input object accepted by [`defineInstallation`](spec-core.md#defineinstallation), binding `name` and `spec` with optional `config`, `pack`, `test`, `admit`, `fills`, `queries`, `runners`, `sources`, `evaluators`, `observers`, `actions`, `seating`, `capabilities`, `opens`, and `wraps`. See [Installation](../learn/01-why-telar.md#installation).
@@ -44,7 +44,7 @@ Input object accepted by [`defineInstallation`](spec-core.md#defineinstallation)
 
 ```ts
 import type { AnyRunner, AnySource, ConfiguredInstallation, DeclareFrame, DefinedInstallation, InstallationCallReply, InstallationConfigBase } from "telar/spec";
-export const check = (v: DefinedInstallation<"acme", InstallationConfigBase>): { readonly name: "acme"; readonly runners: readonly AnyRunner[]; readonly sources: readonly AnySource[]; readonly declare: DeclareFrame<"acme">; readonly config: (s: InstallationConfigBase) => ConfiguredInstallation<InstallationConfigBase>; readonly call: (frame: unknown) => InstallationCallReply } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<DefinedInstallation<"acme", InstallationConfigBase<readonly AnyRunner[], readonly AnySource[]>, InstallationConfigBase<readonly AnyRunner[], readonly AnySource[]>, readonly AnyRunner[], readonly AnySource[]>, { readonly name: "acme"; readonly runners: readonly AnyRunner[]; readonly sources: readonly AnySource[]; readonly declare: DeclareFrame<"acme">; readonly config: (settings: InstallationConfigBase<readonly AnyRunner[], readonly AnySource[]>) => ConfiguredInstallation<InstallationConfigBase<readonly AnyRunner[], readonly AnySource[]>, readonly AnyRunner[], readonly AnySource[]>; readonly call: (frame: unknown) => InstallationCallReply }> = true;
 ```
 
 Frozen installation object returned by [`defineInstallation`](spec-core.md#defineinstallation), exposing `name`, `runners`, `sources`, `declare`, `config(settings)`, and `call(frame)`. See [Installation](../learn/01-why-telar.md#installation).
@@ -53,7 +53,7 @@ Frozen installation object returned by [`defineInstallation`](spec-core.md#defin
 
 ```ts
 import type { InstallationCallReply } from "telar/spec";
-export const check = (v: InstallationCallReply): { readonly type: "answer"; readonly id: string; readonly value: unknown } | { readonly type: "error"; readonly id: string; readonly code: string; readonly message: string } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<InstallationCallReply, { readonly type: "answer"; readonly id: string; readonly value: unknown } | { readonly type: "error"; readonly id: string; readonly code: string; readonly message: string }> = true;
 ```
 
 Tagged reply returned by `DefinedInstallation.call(frame)` from [`defineInstallation`](spec-core.md#defineinstallation): either `{ type: "answer", id, value }` or `{ type: "error", id, code, message }`. See [Installation](../learn/01-why-telar.md#installation).
@@ -62,7 +62,7 @@ Tagged reply returned by `DefinedInstallation.call(frame)` from [`defineInstalla
 
 ```ts
 import type { AnyRunner, AnySource, InstallationConfigBase, Seating, SourcesConfig } from "telar/spec";
-export const check = (v: InstallationConfigBase<readonly AnyRunner[], readonly AnySource[]>): { readonly name: string; readonly seating?: Seating<readonly AnyRunner[]>; readonly sources?: SourcesConfig<readonly AnySource[]> } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<InstallationConfigBase<readonly AnyRunner[], readonly AnySource[]>, { readonly name: string; readonly seating?: Seating<readonly AnyRunner[]> | undefined; readonly sources?: SourcesConfig<readonly AnySource[]> | undefined }> = true;
 ```
 
 Base shape for installation configuration settings accepted by [`defineInstallation`](spec-core.md#defineinstallation), carrying required `name` plus optional `seating` and `sources`. See [Instance](../learn/05-versions-and-queries.md#instance).
@@ -72,7 +72,7 @@ Base shape for installation configuration settings accepted by [`defineInstallat
 ```ts
 import type { TelarScenarioV1 } from "telar/scenario";
 import type { InstallationTest, TrailProof } from "telar/spec";
-export const check = (v: InstallationTest): { readonly scenario: TelarScenarioV1; readonly proofs?: readonly TrailProof[]; readonly failsWith?: undefined } | { readonly scenario: TelarScenarioV1; readonly failsWith: string; readonly proofs?: undefined } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<InstallationTest, { readonly scenario: TelarScenarioV1; readonly proofs?: readonly TrailProof[]; readonly failsWith?: undefined } | { readonly scenario: TelarScenarioV1; readonly failsWith: string; readonly proofs?: undefined }> = true;
 ```
 
 One test entry yielded by `test` in [`defineInstallation`](spec-core.md#defineinstallation): either a passing `scenario` with optional [`TrailProof`](#trailproof) checks, or a mutant `scenario` with `failsWith` (and no `proofs`). See [Scenario](../learn/05-versions-and-queries.md#scenario).
@@ -81,7 +81,7 @@ One test entry yielded by `test` in [`defineInstallation`](spec-core.md#definein
 
 ```ts
 import type { AnyRunner, DefinedInstallation, InstallationConfigBase, Seating, SeatingFor } from "telar/spec";
-export const check = (v: SeatingFor<DefinedInstallation<"a", InstallationConfigBase, InstallationConfigBase, readonly AnyRunner[]>>): Seating<readonly AnyRunner[]> => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<SeatingFor<DefinedInstallation<"a", InstallationConfigBase<readonly AnyRunner[]>, InstallationConfigBase<readonly AnyRunner[]>, readonly AnyRunner[]>>, Seating<readonly AnyRunner[]>> = true;
 ```
 
 Utility type extracting the typed `Seating<Runners>` configuration shape from a [`DefinedInstallation`](#definedinstallation) or any object carrying `runners`. See [Runner](../learn/04-world-and-powers.md#runner).
@@ -90,7 +90,7 @@ Utility type extracting the typed `Seating<Runners>` configuration shape from a 
 
 ```ts
 import type { AnySource, DefinedInstallation, InstallationConfigBase, SourcesConfig, SourcesFor } from "telar/spec";
-export const check = (v: SourcesFor<DefinedInstallation<"a", InstallationConfigBase, InstallationConfigBase, readonly [], readonly AnySource[]>>): SourcesConfig<readonly AnySource[]> => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<SourcesFor<DefinedInstallation<"a", InstallationConfigBase<readonly [], readonly AnySource[]>, InstallationConfigBase<readonly [], readonly AnySource[]>, readonly [], readonly AnySource[]>>, SourcesConfig<readonly AnySource[]>> = true;
 ```
 
 Utility type extracting the typed `SourcesConfig<Sources>` configuration shape from a [`DefinedInstallation`](#definedinstallation) or any object carrying `sources`. See [Source](../learn/04-world-and-powers.md#source).
@@ -99,7 +99,7 @@ Utility type extracting the typed `SourcesConfig<Sources>` configuration shape f
 
 ```ts
 import type { Query, QueryArgInput, QueryArgs, TrailProof } from "telar/spec";
-export const check = <Row, A extends QueryArgs>(v: TrailProof<Row, A>): { readonly query: Query<Row, A>; readonly args?: QueryArgInput<A>; readonly rows: readonly Row[] } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<TrailProof<number, QueryArgs>, { readonly query: Query<number, QueryArgs>; readonly args?: QueryArgInput<QueryArgs>; readonly rows: readonly number[] }> = true;
 ```
 
 Query assertion attached to a passing [`InstallationTest`](#installationtest) in [`defineInstallation`](spec-core.md#defineinstallation), naming a declared `query`, optional `args`, and expected decoded `rows`. See [Query](../learn/05-versions-and-queries.md#query) and [Scenario](../learn/05-versions-and-queries.md#scenario).
@@ -107,8 +107,8 @@ Query assertion attached to a passing [`InstallationTest`](#installationtest) in
 ### `Installation`
 
 ```ts
-import type { AnyAction, AnyAuthClass, AnyCheck, AnyMessageKind, AnyProtocol, AnyRole, Installation, RosterInput } from "telar/spec";
-export const check = (v: Installation): { readonly kind: "installation"; readonly name: string; readonly roles: readonly AnyRole[]; readonly classes: readonly AnyAuthClass[]; readonly root: AnyProtocol; readonly protocols: readonly AnyProtocol[]; readonly checks: readonly AnyCheck[]; readonly actions: readonly AnyAction[]; readonly messages: readonly AnyMessageKind[]; readonly roster: RosterInput } => v;
+import type { AnyAction, AnyAuthClass, AnyCheck, AnyMessageKind, AnyProtocol, AnyRole, HooksDecl, Installation, JsonObject, RosterInput } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<Installation, { readonly kind: "installation"; readonly name: string; readonly profile?: "m1"; readonly roles: readonly AnyRole[]; readonly classes: readonly AnyAuthClass[]; readonly root: AnyProtocol; readonly protocols: readonly AnyProtocol[]; readonly checks: readonly AnyCheck[]; readonly actions: readonly AnyAction[]; readonly messages: readonly AnyMessageKind[]; readonly roster: RosterInput; readonly hooks?: HooksDecl; readonly rules?: JsonObject }> = true;
 ```
 
 Frozen uncompiled AST returned by [`installation`](spec-core.md#installation) and lowered to `TelarSpecV1` by [`compile`](spec-core.md#compile). See [Installation](../learn/01-why-telar.md#installation).
@@ -116,8 +116,8 @@ Frozen uncompiled AST returned by [`installation`](spec-core.md#installation) an
 ### `InstallationInput`
 
 ```ts
-import type { AnyProtocol, AnyRole, InstallationInput } from "telar/spec";
-export const check = (v: InstallationInput<AnyRole, AnyProtocol>): Pick<InstallationInput, "name" | "profile" | "roles" | "classes" | "root" | "protocols" | "checks" | "actions" | "messages" | "roster" | "hooks" | "rules"> => v;
+import type { AnyAction, AnyAuthClass, AnyCheck, AnyMessageKind, AnyProtocol, AnyRole, HooksDecl, InstallationInput, JsonObject, RosterInput } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<InstallationInput<AnyRole, AnyProtocol>, { readonly name: string; readonly profile?: "m1" | undefined; readonly roles: readonly AnyRole[]; readonly classes: readonly AnyAuthClass[]; readonly root: AnyProtocol; readonly protocols: readonly AnyProtocol[]; readonly checks?: readonly AnyCheck[] | undefined; readonly actions?: readonly AnyAction[] | undefined; readonly messages?: readonly AnyMessageKind[] | undefined; readonly roster: RosterInput; readonly hooks?: HooksDecl | undefined; readonly rules?: JsonObject | undefined }> = true;
 ```
 
 Input object accepted by [`installation`](spec-core.md#installation), tying declared `roles` and `protocols` into the type-checked [`RosterInput`](#rosterinput) bindings. See [Installation](../learn/01-why-telar.md#installation).
@@ -126,7 +126,7 @@ Input object accepted by [`installation`](spec-core.md#installation), tying decl
 
 ```ts
 import type { GranteeGrantsDecl, RoleBindingDecl, RosterInput, SeatBindingDecl } from "telar/spec";
-export const check = (v: RosterInput<"lead", "repo", "work">): { readonly seating: Readonly<Record<string, SeatBindingDecl>>; readonly bindings?: { readonly lead?: RoleBindingDecl<"repo", "work"> }; readonly caps: Readonly<Record<string, number>>; readonly spendCapUsd?: number; readonly grants?: Readonly<Record<string, GranteeGrantsDecl>> } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RosterInput<"lead", "repo", "work">, { readonly seating: Readonly<Record<string, SeatBindingDecl>>; readonly bindings?: { readonly lead?: RoleBindingDecl<"repo", "work"> } | undefined; readonly caps: Readonly<Record<string, number>>; readonly spendCapUsd?: number | undefined; readonly grants?: Readonly<Record<string, GranteeGrantsDecl>> | undefined }> = true;
 ```
 
 Roster section inside [`InstallationInput`](#installationinput) and [`Installation`](#installation), specifying `seating`, optional per-role `bindings`, concurrency `caps`, optional `spendCapUsd`, and `grants`. See [Seat](../learn/03-roles-seats-and-views.md#seat) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
@@ -137,7 +137,7 @@ Roster section inside [`InstallationInput`](#installationinput) and [`Installati
 
 ```ts
 import type { FieldRef, Guide } from "telar/spec";
-export const check = (v: Guide): { readonly kind: "guide"; readonly text: readonly string[]; readonly holes: readonly FieldRef[]; readonly template: string } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<Guide, { readonly kind: "guide"; readonly text: readonly string[]; readonly holes: readonly FieldRef[]; readonly template: string }> = true;
 ```
 
 Frozen template object returned by [`guide`](spec-core.md#guide), holding literal `text` segments, interpolated [`FieldRef`](#fieldref) `holes`, and the lowered `{{field}}` `template` string. See [Message](../learn/03-roles-seats-and-views.md#message).
@@ -146,7 +146,7 @@ Frozen template object returned by [`guide`](spec-core.md#guide), holding litera
 
 ```ts
 import type { AckDef, AnyContract, MissActionDef, NonEmpty } from "telar/spec";
-export const check = (v: AckDef): { readonly kind: "none" } | { readonly kind: "read"; readonly within: number; readonly onMiss: NonEmpty<MissActionDef> } | { readonly kind: "answer"; readonly shape: "ack" | AnyContract; readonly within: number; readonly onMiss: NonEmpty<MissActionDef> } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AckDef, { readonly kind: "none" } | { readonly kind: "read"; readonly within: number; readonly onMiss: NonEmpty<MissActionDef> } | { readonly kind: "answer"; readonly shape: "ack" | AnyContract; readonly within: number; readonly onMiss: NonEmpty<MissActionDef> }> = true;
 ```
 
 Acknowledgment policy AST produced by [`ack`](spec-core.md#ack) (`ack.none()`, `ack.read(...)`, `ack.answer(...)`) and attached to a [`MessageKind`](#messagekind) or [`ProtocolAckOverride`](#protocolackoverride). See [Acknowledgment](../learn/03-roles-seats-and-views.md#acknowledgment).
@@ -155,7 +155,7 @@ Acknowledgment policy AST produced by [`ack`](spec-core.md#ack) (`ack.none()`, `
 
 ```ts
 import type { AnyAuthClass, AuthClass } from "telar/spec";
-export const check = (v: AuthClass<"ops">): AnyAuthClass => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AnyAuthClass, AuthClass> = true;
 ```
 
 Erased alias for [`AuthClass`](#authclass) with an arbitrary class name, used in heterogeneous class arrays and [`authorize`](spec-core.md#authorize) inputs. See [Class](../learn/02-protocols-and-needs.md#class).
@@ -164,7 +164,7 @@ Erased alias for [`AuthClass`](#authclass) with an arbitrary class name, used in
 
 ```ts
 import type { AnyCheck, Check } from "telar/spec";
-export const check = (v: Check): AnyCheck => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AnyCheck, Check> = true;
 ```
 
 Erased alias for [`Check`](#check) with arbitrary id and input contract, used in installation `checks` lists and class `requires` arrays. See [Check](../learn/02-protocols-and-needs.md#check).
@@ -173,7 +173,7 @@ Erased alias for [`Check`](#check) with arbitrary id and input contract, used in
 
 ```ts
 import type { AnyMessageKind, MessageKind } from "telar/spec";
-export const check = (v: MessageKind): AnyMessageKind => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AnyMessageKind, MessageKind> = true;
 ```
 
 Erased alias for [`MessageKind`](#messagekind) with arbitrary name and payload contract, used in installation `messages`, [`received`](spec-core.md#received), and [`ProtocolAckOverride`](#protocolackoverride). See [Message](../learn/03-roles-seats-and-views.md#message).
@@ -182,7 +182,7 @@ Erased alias for [`MessageKind`](#messagekind) with arbitrary name and payload c
 
 ```ts
 import type { AnyNamedBound, NamedBound } from "telar/spec";
-export const check = (v: NamedBound<"reopen">): AnyNamedBound => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AnyNamedBound, NamedBound> = true;
 ```
 
 Erased alias for [`NamedBound`](#namedbound) with an arbitrary bound name, accepted as part of [`StepBoundInput`](#stepboundinput). See [Bound](../learn/02-protocols-and-needs.md#bound).
@@ -191,7 +191,7 @@ Erased alias for [`NamedBound`](#namedbound) with an arbitrary bound name, accep
 
 ```ts
 import type { AnyRole, Role } from "telar/spec";
-export const check = (v: Role): AnyRole => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AnyRole, Role> = true;
 ```
 
 Erased alias for [`Role`](#role) with arbitrary name and label map, used wherever a builder accepts any declared role. See [Role](../learn/02-protocols-and-needs.md#role).
@@ -200,7 +200,7 @@ Erased alias for [`Role`](#role) with arbitrary name and label map, used whereve
 
 ```ts
 import type { ArgsForContract, ArgInput, OptionalType, StructContract, TypeDef } from "telar/spec";
-export const check = (v: ArgsForContract<StructContract<"c", { a: TypeDef<string>; b: OptionalType<TypeDef<number>> }>>): { readonly a: ArgInput<string>; readonly b?: ArgInput<number> } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: Eq<Flat<ArgsForContract<StructContract<"c", { a: TypeDef<string>; b: OptionalType<TypeDef<number>> }>>>, { readonly a: ArgInput<string>; readonly b?: ArgInput<number> }> = true;
 ```
 
 Mapped type turning a [`StructContract`](#structcontract) into the step argument object expected when calling a [`Check`](#check), action, or [`emit`](spec-core.md#emit), preserving required versus optional keys. See [Contract](../learn/02-protocols-and-needs.md#contract).
@@ -209,7 +209,7 @@ Mapped type turning a [`StructContract`](#structcontract) into the step argument
 
 ```ts
 import type { AnyCheck, AnyRole, AuthClass, DelegationInput, NonEmpty } from "telar/spec";
-export const check = <N extends string>(v: AuthClass<N>): { readonly kind: "class"; readonly name: N; readonly authorized: NonEmpty<AnyRole>; readonly delegatedWhenAway?: readonly DelegationInput[]; readonly requires: readonly AnyCheck[]; readonly admitsImpossible: boolean; readonly guide?: string } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AuthClass<"ops">, { readonly kind: "class"; readonly name: "ops"; readonly authorized: NonEmpty<AnyRole>; readonly delegatedWhenAway?: readonly DelegationInput[]; readonly requires: readonly AnyCheck[]; readonly admitsImpossible: boolean; readonly guide?: string }> = true;
 ```
 
 Frozen authorization class AST returned by [`defineClass`](spec-core.md#defineclass), naming `authorized` roles, optional `delegatedWhenAway` delegations, required `requires` checks, `admitsImpossible`, and optional `guide`. See [Class](../learn/02-protocols-and-needs.md#class) and [Authorization](../learn/02-protocols-and-needs.md#authorization).
@@ -218,7 +218,7 @@ Frozen authorization class AST returned by [`defineClass`](spec-core.md#definecl
 
 ```ts
 import type { BoundByFieldInput, FieldRef } from "telar/spec";
-export const check = (v: BoundByFieldInput): { readonly field: string | FieldRef; readonly values: Readonly<Record<string, number>> } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<BoundByFieldInput, { readonly field: string | FieldRef; readonly values: Readonly<Record<string, number>> }> = true;
 ```
 
 Per-field bound override inside [`BoundSpecInput`](#boundspecinput) for [`bound`](spec-core.md#bound), mapping values of case `field` to positive integer limits. See [Bound](../learn/02-protocols-and-needs.md#bound).
@@ -227,7 +227,7 @@ Per-field bound override inside [`BoundSpecInput`](#boundspecinput) for [`bound`
 
 ```ts
 import type { AnyRole, BoundByFieldInput, BoundSpecInput, Guide } from "telar/spec";
-export const check = (v: BoundSpecInput): { readonly max: number; readonly byField?: BoundByFieldInput; readonly onLimit: AnyRole; readonly guide?: Guide } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<BoundSpecInput, { readonly max: number; readonly byField?: BoundByFieldInput | undefined; readonly onLimit: AnyRole; readonly guide?: Guide | undefined }> = true;
 ```
 
 Definition object passed to [`bound`](spec-core.md#bound), setting the default positive `max` count, optional [`BoundByFieldInput`](#boundbyfieldinput) `byField` map, `onLimit` role, and optional [`Guide`](#guide). See [Bound](../learn/02-protocols-and-needs.md#bound).
@@ -235,8 +235,8 @@ Definition object passed to [`bound`](spec-core.md#bound), setting the default p
 ### `Check`
 
 ```ts
-import type { AnyStructContract, ArgsForContract, Check, CheckNeedNode, CheckObserveDecl } from "telar/spec";
-export const check = <Id extends string, In extends AnyStructContract>(v: Check<Id, In>): { readonly kind: "check"; readonly id: Id; readonly input: In; readonly evaluator?: string; readonly observe?: CheckObserveDecl; readonly guide?: string; (args: ArgsForContract<In>): CheckNeedNode } => v;
+import type { ArgsForContract, Check, CheckNeedNode, CheckObserveDecl, FieldHandlesOf, Guide, StructContract, TypeDef } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type In = StructContract<"c", { readonly a: TypeDef<string> }>; export const check: Eq<Check<"chk", In>, { readonly kind: "check"; readonly id: "chk"; readonly input: In; readonly evaluator?: string; readonly observe?: CheckObserveDecl; readonly guide?: string; (args: ArgsForContract<In>, opts?: { readonly guide?: Guide | ((input: FieldHandlesOf<{ readonly a: TypeDef<string> }>) => Guide) | undefined }): CheckNeedNode }> = true;
 ```
 
 Frozen callable check handle returned by [`check`](spec-core.md#check); invoking it with typed [`ArgsForContract`](#argsforcontract) arguments produces a [`CheckNeedNode`](#checkneednode). See [Check](../learn/02-protocols-and-needs.md#check).
@@ -245,7 +245,7 @@ Frozen callable check handle returned by [`check`](spec-core.md#check); invoking
 
 ```ts
 import type { AnyCheck, CheckNeedNode } from "telar/spec";
-export const check = (v: CheckNeedNode): { readonly kind: "check-need"; readonly check: AnyCheck; readonly args: Readonly<Record<string, unknown>>; readonly expect?: boolean; readonly guide?: string } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<CheckNeedNode, { readonly kind: "check-need"; readonly check: AnyCheck; readonly args: Readonly<Record<string, unknown>>; readonly expect?: boolean; readonly guide?: string }> = true;
 ```
 
 Check-need AST returned by calling a [`Check`](#check) handle or negated with [`checkFailed`](spec-core.md#checkfailed) (`expect: false`). See [Check](../learn/02-protocols-and-needs.md#check).
@@ -254,7 +254,7 @@ Check-need AST returned by calling a [`Check`](#check) handle or negated with [`
 
 ```ts
 import type { AnyRole, DelegationInput } from "telar/spec";
-export const check = (v: DelegationInput): { readonly role: AnyRole; readonly for: AnyRole } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<DelegationInput, { readonly role: AnyRole; readonly for: AnyRole }> = true;
 ```
 
 Away-delegation entry inside [`defineClass`](spec-core.md#defineclass) (`delegatedWhenAway`), allowing `role` to act on behalf of `for` when `for` is away. See [Class](../learn/02-protocols-and-needs.md#class) and [Authorization](../learn/02-protocols-and-needs.md#authorization).
@@ -263,7 +263,7 @@ Away-delegation entry inside [`defineClass`](spec-core.md#defineclass) (`delegat
 
 ```ts
 import type { BoundSpecInput, InlineBound } from "telar/spec";
-export const check = (v: InlineBound): { readonly kind: "inline-bound"; readonly spec: BoundSpecInput } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<InlineBound, { readonly kind: "inline-bound"; readonly spec: BoundSpecInput }> = true;
 ```
 
 Single-step bound AST returned by `bound(def)` in [`bound`](spec-core.md#bound) and passed to [`step`](spec-core.md#step) via [`StepBoundInput`](#stepboundinput). See [Bound](../learn/02-protocols-and-needs.md#bound).
@@ -272,7 +272,7 @@ Single-step bound AST returned by `bound(def)` in [`bound`](spec-core.md#bound) 
 
 ```ts
 import type { MessageArgRef, MessageFieldName } from "telar/spec";
-export const check = (v: MessageArgRef): { readonly kind: "message-arg"; readonly field: MessageFieldName } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<MessageArgRef, { readonly kind: "message-arg"; readonly field: MessageFieldName }> = true;
 ```
 
 Reference to a field of a missed message (`"id" | "kind" | "toRole" | "case"`), exposed as `msg.id`, `msg.kind`, `msg.toRole`, and `msg.case` on [`msg`](spec-core.md#msg). See [Acknowledgment](../learn/03-roles-seats-and-views.md#acknowledgment).
@@ -280,8 +280,8 @@ Reference to a field of a missed message (`"id" | "kind" | "toRole" | "case"`), 
 ### `MessageKind`
 
 ```ts
-import type { AckDef, AnyStructContract, Guide, MessageKind } from "telar/spec";
-export const check = <N extends string, P extends AnyStructContract>(v: MessageKind<N, P>): { readonly kind: "message-kind"; readonly name: N; readonly payload: P; readonly template: Guide; readonly ack: AckDef } => v;
+import type { AckDef, Guide, MessageKind, StructContract, TypeDef } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type P = StructContract<"p", { readonly a: TypeDef<string> }>; export const check: Eq<MessageKind<"ping", P>, { readonly kind: "message-kind"; readonly name: "ping"; readonly payload: P; readonly template: Guide; readonly ack: AckDef }> = true;
 ```
 
 Frozen message declaration AST returned by [`message`](spec-core.md#message), binding `name`, struct `payload` contract, [`Guide`](#guide) `template`, and [`AckDef`](#ackdef) policy. See [Message](../learn/03-roles-seats-and-views.md#message).
@@ -290,7 +290,7 @@ Frozen message declaration AST returned by [`message`](spec-core.md#message), bi
 
 ```ts
 import type { AnyRole, MissActionDef, MissArgInput, ProtocolTarget } from "telar/spec";
-export const check = (v: MissActionDef): { readonly kind: "redeliver" } | { readonly kind: "open-on-miss"; readonly protocol: ProtocolTarget; readonly forRole: AnyRole; readonly data: Readonly<Record<string, MissArgInput>> } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<MissActionDef, { readonly kind: "redeliver" } | { readonly kind: "open-on-miss"; readonly protocol: ProtocolTarget; readonly forRole: AnyRole; readonly data: Readonly<Record<string, MissArgInput>> }> = true;
 ```
 
 Action run when an acknowledgment deadline is missed, constructed by [`redeliver`](spec-core.md#redeliver) or [`openOnMiss`](spec-core.md#openonmiss) for [`ack`](spec-core.md#ack) `onMiss` lists. See [Acknowledgment](../learn/03-roles-seats-and-views.md#acknowledgment).
@@ -299,7 +299,7 @@ Action run when an acknowledgment deadline is missed, constructed by [`redeliver
 
 ```ts
 import type { JsonValue, LiteralRef, MessageArgRef, MissArgInput } from "telar/spec";
-export const check = (v: MissArgInput): MessageArgRef | LiteralRef | JsonValue => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<MissArgInput, MessageArgRef | LiteralRef | JsonValue> = true;
 ```
 
 Allowed value in the `data` map of [`openOnMiss`](spec-core.md#openonmiss): a [`MessageArgRef`](#messageargref) from [`msg`](spec-core.md#msg), a [`LiteralRef`](#literalref), or a plain JSON value. See [Acknowledgment](../learn/03-roles-seats-and-views.md#acknowledgment).
@@ -308,7 +308,7 @@ Allowed value in the `data` map of [`openOnMiss`](spec-core.md#openonmiss): a [`
 
 ```ts
 import type { BoundSpecInput, NamedBound } from "telar/spec";
-export const check = <N extends string>(v: NamedBound<N>): { readonly kind: "named-bound"; readonly name: N; readonly spec: BoundSpecInput } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<NamedBound<"reopen">, { readonly kind: "named-bound"; readonly name: "reopen"; readonly spec: BoundSpecInput }> = true;
 ```
 
 Shared bound AST returned by `bound(name, def)` in [`bound`](spec-core.md#bound) so multiple steps in one protocol share one counter. See [Bound](../learn/02-protocols-and-needs.md#bound).
@@ -316,8 +316,8 @@ Shared bound AST returned by `bound(name, def)` in [`bound`](spec-core.md#bound)
 ### `ProtocolTarget`
 
 ```ts
-import type { AnyProtocol, AnyProtocolRef, ProtocolTarget } from "telar/spec";
-export const check = (a: AnyProtocol, b: AnyProtocolRef): readonly [ProtocolTarget, ProtocolTarget] => [a, b];
+import type { ProtocolTarget } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ProtocolTarget, { readonly kind: "protocol" | "protocol-ref"; readonly name: string }> = true;
 ```
 
 Minimal target shape (`{ kind: "protocol" | "protocol-ref", name }`) satisfied by both [`Protocol`](#protocol) and [`ProtocolRef`](#protocolref) in [`openChild`](spec-core.md#openchild), [`childrenEnded`](spec-core.md#childrenended), and [`openOnMiss`](spec-core.md#openonmiss). See [Protocol](../learn/01-why-telar.md#protocol).
@@ -325,8 +325,8 @@ Minimal target shape (`{ kind: "protocol" | "protocol-ref", name }`) satisfied b
 ### `Role`
 
 ```ts
-import type { BriefPiece, Role, SeatLabelsDef, ViewKind } from "telar/spec";
-export const check = <N extends string, L extends SeatLabelsDef>(v: Role<N, L>): { readonly kind: "role"; readonly name: N; readonly view: ViewKind; readonly includePredecessor?: boolean; readonly seatLabels?: L; readonly guide?: string; readonly brief?: readonly BriefPiece[] } => v;
+import type { BriefPiece, NonEmpty, Role, ViewKind } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type L = { readonly tier: NonEmpty<"a"> }; export const check: Eq<Role<"lead", L>, { readonly kind: "role"; readonly name: "lead"; readonly view: ViewKind; readonly includePredecessor?: boolean; readonly seatLabels?: L; readonly guide?: string; readonly brief?: readonly BriefPiece[] }> = true;
 ```
 
 Frozen role AST returned by [`role`](spec-core.md#role), carrying `name`, default `view`, optional `includePredecessor`, `seatLabels`, `guide`, and default `brief` pieces. See [Role](../learn/02-protocols-and-needs.md#role) and [View](../learn/03-roles-seats-and-views.md#view).
@@ -335,7 +335,7 @@ Frozen role AST returned by [`role`](spec-core.md#role), carrying `name`, defaul
 
 ```ts
 import type { AnyRole, BriefPiece, RoleBriefOverride } from "telar/spec";
-export const check = (v: RoleBriefOverride): { readonly kind: "role-brief"; readonly role: AnyRole; readonly pieces: readonly BriefPiece[] } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RoleBriefOverride, { readonly kind: "role-brief"; readonly role: AnyRole; readonly pieces: readonly BriefPiece[] }> = true;
 ```
 
 Per-protocol brief override AST returned by [`roleBrief`](spec-core.md#rolebrief) for `protocol(..., { roleBriefs })`. See [Role](../learn/02-protocols-and-needs.md#role) and [View](../learn/03-roles-seats-and-views.md#view).
@@ -344,7 +344,7 @@ Per-protocol brief override AST returned by [`roleBrief`](spec-core.md#rolebrief
 
 ```ts
 import type { AnyRole, RoleViewOverride, ViewKind } from "telar/spec";
-export const check = (v: RoleViewOverride): { readonly kind: "role-view"; readonly role: AnyRole; readonly view: ViewKind; readonly includePredecessor?: boolean } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RoleViewOverride, { readonly kind: "role-view"; readonly role: AnyRole; readonly view: ViewKind; readonly includePredecessor?: boolean }> = true;
 ```
 
 Per-protocol view override AST returned by [`roleView`](spec-core.md#roleview) for `protocol(..., { roleViews })`. See [View](../learn/03-roles-seats-and-views.md#view).
@@ -353,7 +353,7 @@ Per-protocol view override AST returned by [`roleView`](spec-core.md#roleview) f
 
 ```ts
 import type { NonEmpty, SeatLabelsDef } from "telar/spec";
-export const check = (v: SeatLabelsDef): Readonly<Record<string, NonEmpty<string>>> => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<SeatLabelsDef, Readonly<Record<string, NonEmpty<string>>>> = true;
 ```
 
 Map from label key to non-empty allowed label values passed as `seatLabels` to [`role`](spec-core.md#role) and constrained by [`SeatLabelReq`](#seatlabelreq). See [Seat](../learn/03-roles-seats-and-views.md#seat).
@@ -362,7 +362,7 @@ Map from label key to non-empty allowed label values passed as `seatLabels` to [
 
 ```ts
 import type { AnyNamedBound, InlineBound, StepBoundInput } from "telar/spec";
-export const check = (v: StepBoundInput): InlineBound | AnyNamedBound => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<StepBoundInput, InlineBound | AnyNamedBound> = true;
 ```
 
 Union of [`InlineBound`](#inlinebound) and [`AnyNamedBound`](#anynamedbound) accepted by the `bound` option of [`step`](spec-core.md#step). See [Bound](../learn/02-protocols-and-needs.md#bound).
@@ -373,7 +373,7 @@ Union of [`InlineBound`](#inlinebound) and [`AnyNamedBound`](#anynamedbound) acc
 
 ```ts
 import type { AnswerNeedOpts, Guide, NonEmpty, SeatLabelReq } from "telar/spec";
-export const check = (v: AnswerNeedOpts<"Go" | "Stop", { readonly kind: readonly ["human"] }>): { readonly variants?: NonEmpty<"Go" | "Stop">; readonly seatLabel?: SeatLabelReq<{ readonly kind: readonly ["human"] }>; readonly guide?: Guide } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AnswerNeedOpts<"Go" | "Stop", { readonly kind: readonly ["human"] }>, { readonly variants?: NonEmpty<"Go" | "Stop"> | undefined; readonly seatLabel?: SeatLabelReq<{ readonly kind: readonly ["human"] }> | undefined; readonly guide?: Guide | undefined }> = true;
 ```
 
 Options object accepted as the third argument to [`answer`](spec-core.md#answer), allowing variant filtering, [`SeatLabelReq`](#seatlabelreq) label constraints, and an optional [`Guide`](#guide). See [Answer](../learn/02-protocols-and-needs.md#answer).
@@ -382,7 +382,7 @@ Options object accepted as the third argument to [`answer`](spec-core.md#answer)
 
 ```ts
 import type { AnyProtocol, Protocol } from "telar/spec";
-export const check = (v: Protocol): AnyProtocol => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AnyProtocol, Protocol> = true;
 ```
 
 Erased alias for [`Protocol`](#protocol) with arbitrary name, state set, and data shape, used in [`InstallationInput`](#installationinput) and [`Installation`](#installation). See [Protocol](../learn/01-why-telar.md#protocol).
@@ -391,7 +391,7 @@ Erased alias for [`Protocol`](#protocol) with arbitrary name, state set, and dat
 
 ```ts
 import type { AnyProtocolRef, ProtocolRef } from "telar/spec";
-export const check = (v: ProtocolRef): AnyProtocolRef => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AnyProtocolRef, ProtocolRef> = true;
 ```
 
 Erased alias for [`ProtocolRef`](#protocolref) with arbitrary name and state sets. See [Protocol](../learn/01-why-telar.md#protocol).
@@ -400,7 +400,7 @@ Erased alias for [`ProtocolRef`](#protocolref) with arbitrary name and state set
 
 ```ts
 import type { AnyStep, Step } from "telar/spec";
-export const check = (v: Step): AnyStep => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AnyStep, Step> = true;
 ```
 
 Erased alias for [`Step`](#step) with arbitrary name and endpoint states, stored in [`Protocol`](#protocol)`.steps`. See [Step](../learn/01-why-telar.md#step).
@@ -409,7 +409,7 @@ Erased alias for [`Step`](#step) with arbitrary name and endpoint states, stored
 
 ```ts
 import type { ChildFilterInput, FieldRef } from "telar/spec";
-export const check = (v: ChildFilterInput): { readonly childField: string | FieldRef; readonly parentField: string | FieldRef } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ChildFilterInput, { readonly childField: string | FieldRef; readonly parentField: string | FieldRef }> = true;
 ```
 
 Equality filter (`where`) for [`childrenEnded`](spec-core.md#childrenended), [`childrenIn`](spec-core.md#childrenin), and [`childrenEndedIn`](spec-core.md#childrenendedin), matching `childField` on each child case to `parentField` on the parent case. See [Need](../learn/02-protocols-and-needs.md#need).
@@ -417,8 +417,8 @@ Equality filter (`where`) for [`childrenEnded`](spec-core.md#childrenended), [`c
 ### `Effect`
 
 ```ts
-import type { Effect } from "telar/spec";
-export const check = (v: Effect): "call-action-effect" | "record-data-effect" | "open-child-effect" | "emit-message-effect" => v.kind;
+import type { AnyMessageKind, AnyRole, CallActionEffectNode, Effect, ProtocolTarget, RecordMode } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<Effect, CallActionEffectNode | { readonly kind: "record-data-effect"; readonly mode: RecordMode; readonly targetField: string; readonly source: unknown } | { readonly kind: "open-child-effect"; readonly protocol: ProtocolTarget; readonly forRole: AnyRole; readonly seatScopeFrom?: string; readonly data: Readonly<Record<string, unknown>> } | { readonly kind: "emit-message-effect"; readonly message: AnyMessageKind; readonly toRole: AnyRole; readonly payload?: Readonly<Record<string, unknown>> }> = true;
 ```
 
 Discriminated union of step effects (`"call-action-effect" | "record-data-effect" | "open-child-effect" | "emit-message-effect"`) produced by actions, [`set`](spec-core.md#set), [`append`](spec-core.md#append), [`openChild`](spec-core.md#openchild), and [`emit`](spec-core.md#emit). See [Effect](../learn/02-protocols-and-needs.md#effect).
@@ -427,7 +427,7 @@ Discriminated union of step effects (`"call-action-effect" | "record-data-effect
 
 ```ts
 import type { FieldHandlesOfProtocolData, FieldRef, TypeDef } from "telar/spec";
-export const check = (v: FieldHandlesOfProtocolData<{ readonly title: TypeDef<string> }>): { readonly title: FieldRef<"title", string> } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<FieldHandlesOfProtocolData<{ readonly title: TypeDef<string> }>, { readonly title: FieldRef<"title", string> }> = true;
 ```
 
 Conditional type resolving typed [`FieldRef`](#fieldref) handles passed to the `guide` callback of [`protocol`](spec-core.md#protocol) from a [`FieldTable`](#fieldtable), [`StructContract`](#structcontract), or [`FieldSchemaMap`](#fieldschemamap). See [Protocol](../learn/01-why-telar.md#protocol).
@@ -435,8 +435,8 @@ Conditional type resolving typed [`FieldRef`](#fieldref) handles passed to the `
 ### `Need`
 
 ```ts
-import type { Need } from "telar/spec";
-export const check = (v: Need): "check-need" | "answer-need" | "auth-need" | "auth-from-field-need" | "children-need" | "message-need" | "bound-reached-need" | "cases-ended-need" | "any-need" => v.kind;
+import type { AnyAuthClass, AnyContract, AnyMessageKind, AnyRole, CheckNeedNode, ChildFilterInput, Need, NonEmpty, ProtocolTarget } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<Need, CheckNeedNode | { readonly kind: "answer-need"; readonly roles: NonEmpty<AnyRole>; readonly shape: AnyContract; readonly variants?: NonEmpty<string>; readonly seatLabel?: { readonly key: string; readonly values: NonEmpty<string> }; readonly guide?: string } | { readonly kind: "auth-need"; readonly cls: AnyAuthClass; readonly guide?: string } | { readonly kind: "auth-from-field-need"; readonly field: string; readonly allowed: NonEmpty<AnyAuthClass>; readonly guide?: string } | { readonly kind: "children-need"; readonly protocol?: ProtocolTarget; readonly condition: "ended" | "state" | "ended-in"; readonly state?: string; readonly where?: ChildFilterInput; readonly allowEmpty: boolean; readonly guide?: string } | { readonly kind: "message-need"; readonly message: AnyMessageKind; readonly from: NonEmpty<AnyRole>; readonly guide?: string } | { readonly kind: "bound-reached-need"; readonly step: string; readonly guide?: string } | { readonly kind: "cases-ended-need"; readonly field: string; readonly guide?: string } | { readonly kind: "any-need"; readonly of: readonly [Need, Need, ...Need[]]; readonly guide?: string }> = true;
 ```
 
 Discriminated union of all step-need ASTs (`"check-need"`, `"answer-need"`, `"auth-need"`, `"auth-from-field-need"`, `"children-need"`, `"message-need"`, `"bound-reached-need"`, `"cases-ended-need"`, `"any-need"`), constructed by the need helpers in [Spec core](spec-core.md#protocols-steps-needs-and-effects). See [Need](../learn/02-protocols-and-needs.md#need).
@@ -444,8 +444,8 @@ Discriminated union of all step-need ASTs (`"check-need"`, `"answer-need"`, `"au
 ### `Protocol`
 
 ```ts
-import type { AnyStep, BriefPiece, NonEmpty, Protocol, ProtocolAckOverride, ProtocolDataInput, ProtocolTarget, RoleBriefOverride, RoleViewOverride } from "telar/spec";
-export const check = <N extends string, S extends string, F extends string, D extends ProtocolDataInput>(v: Protocol<N, S, F, D>): { readonly kind: "protocol"; readonly name: N; readonly states: readonly [S, S, ...S[]]; readonly start: S; readonly final: NonEmpty<F>; readonly data: D; readonly roleViews: readonly RoleViewOverride[]; readonly brief?: readonly BriefPiece[]; readonly roleBriefs: readonly RoleBriefOverride[]; readonly children: readonly ProtocolTarget[]; readonly acks: readonly ProtocolAckOverride[]; readonly steps: NonEmpty<AnyStep> } => v;
+import type { AnyStep, BriefPiece, NonEmpty, Protocol, ProtocolAckOverride, ProtocolTarget, RoleBriefOverride, RoleViewOverride, TypeDef } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type D = { readonly title: TypeDef<string> }; export const check: Eq<Protocol<"work", "open" | "done", "done", D>, { readonly kind: "protocol"; readonly name: "work"; readonly states: readonly ["open" | "done", "open" | "done", ...("open" | "done")[]]; readonly start: "open" | "done"; readonly final: NonEmpty<"done">; readonly standing?: readonly ("open" | "done")[]; readonly data: D; readonly dataName?: string; readonly openDataName?: string; readonly predecessor?: { readonly field: string; readonly protocol?: ProtocolTarget }; readonly roleViews: readonly RoleViewOverride[]; readonly brief?: readonly BriefPiece[]; readonly roleBriefs: readonly RoleBriefOverride[]; readonly guide?: string; readonly children: readonly ProtocolTarget[]; readonly acks: readonly ProtocolAckOverride[]; readonly steps: NonEmpty<AnyStep> }> = true;
 ```
 
 Frozen protocol AST returned by [`protocol`](spec-core.md#protocol), recording states, start/final/standing sets, case `data`, predecessor linkage, view/brief/ack overrides, child targets, and `steps`. See [Protocol](../learn/01-why-telar.md#protocol).
@@ -454,7 +454,7 @@ Frozen protocol AST returned by [`protocol`](spec-core.md#protocol), recording s
 
 ```ts
 import type { AckDef, AnyMessageKind, ProtocolAckOverride } from "telar/spec";
-export const check = (v: ProtocolAckOverride): { readonly message: AnyMessageKind; readonly ack: AckDef } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ProtocolAckOverride, { readonly message: AnyMessageKind; readonly ack: AckDef }> = true;
 ```
 
 Per-protocol override of a [`MessageKind`](#messagekind)'s [`AckDef`](#ackdef) policy, passed in the `acks` array of [`protocol`](spec-core.md#protocol). See [Acknowledgment](../learn/03-roles-seats-and-views.md#acknowledgment).
@@ -463,7 +463,7 @@ Per-protocol override of a [`MessageKind`](#messagekind)'s [`AckDef`](#ackdef) p
 
 ```ts
 import type { AnyContract, FieldSchemaMap, FieldTable, ProtocolDataInput } from "telar/spec";
-export const check = (v: ProtocolDataInput): FieldTable | AnyContract | FieldSchemaMap => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ProtocolDataInput, FieldTable | AnyContract | FieldSchemaMap> = true;
 ```
 
 Accepted shapes for the `data` property of [`protocol`](spec-core.md#protocol): a [`FieldTable`](#fieldtable) from [`fields`](spec-schema.md#fields), a named [`Contract`](#contract), or an inline [`FieldSchemaMap`](#fieldschemamap). See [Protocol](../learn/01-why-telar.md#protocol) and [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -472,7 +472,7 @@ Accepted shapes for the `data` property of [`protocol`](spec-core.md#protocol): 
 
 ```ts
 import type { ProtocolRef } from "telar/spec";
-export const check = <N extends string, S extends string, F extends S>(v: ProtocolRef<N, S, F>): { readonly kind: "protocol-ref"; readonly name: N; readonly states?: readonly S[]; readonly final?: readonly F[]; readonly standing?: readonly S[] } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ProtocolRef<"work", "open" | "done", "done">, { readonly kind: "protocol-ref"; readonly name: "work"; readonly states?: readonly ("open" | "done")[]; readonly final?: readonly "done"[]; readonly standing?: readonly ("open" | "done")[] }> = true;
 ```
 
 Frozen forward reference AST returned by [`protocolRef`](spec-core.md#protocolref), carrying `name` and optional `states`, `final`, and `standing` sets for mutually recursive protocols. See [Protocol](../learn/01-why-telar.md#protocol).
@@ -481,7 +481,7 @@ Frozen forward reference AST returned by [`protocolRef`](spec-core.md#protocolre
 
 ```ts
 import type { NonEmpty, SeatLabelReq } from "telar/spec";
-export const check = (v: SeatLabelReq<{ readonly tier: readonly ["a", "b"] }>): { readonly key: "tier"; readonly values: NonEmpty<"a" | "b"> } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<SeatLabelReq<{ readonly tier: readonly ["a", "b"] }>, { readonly key: "tier"; readonly values: NonEmpty<"a" | "b"> }> = true;
 ```
 
 Type-checked `{ key, values }` label requirement derived from a role's [`SeatLabelsDef`](#seatlabelsdef), used inside [`AnswerNeedOpts`](#answerneedopts) for [`answer`](spec-core.md#answer). See [Seat](../learn/03-roles-seats-and-views.md#seat).
@@ -490,7 +490,7 @@ Type-checked `{ key, values }` label requirement derived from a role's [`SeatLab
 
 ```ts
 import type { Effect, Need, Step, StepBoundInput } from "telar/spec";
-export const check = <N extends string, From extends string, To extends string>(v: Step<N, From, To>): { readonly kind: "step"; readonly name: N; readonly from: From; readonly to: To; readonly needs: readonly Need[]; readonly then: readonly Effect[]; readonly bound?: StepBoundInput; readonly optional?: true; readonly guide?: string } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<Step<"go", "open", "done">, { readonly kind: "step"; readonly name: "go"; readonly from: "open"; readonly to: "done"; readonly needs: readonly Need[]; readonly then: readonly Effect[]; readonly bound?: StepBoundInput; readonly optional?: true; readonly guide?: string }> = true;
 ```
 
 Frozen transition AST returned by [`step`](spec-core.md#step), connecting `from` to `to` with `needs`, `then` effects, optional [`StepBoundInput`](#stepboundinput), `optional: true`, and `guide`. See [Step](../learn/01-why-telar.md#step).
@@ -501,7 +501,7 @@ Frozen transition AST returned by [`step`](spec-core.md#step), connecting `from`
 
 ```ts
 import type { AnnotationsInput, Audience, Guide, JsonValue } from "telar/spec";
-export const check = (v: AnnotationsInput): { readonly description?: string; readonly examples?: readonly JsonValue[]; readonly audience?: Audience; readonly guide?: Guide } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AnnotationsInput, { readonly description?: string | undefined; readonly examples?: readonly JsonValue[] | undefined; readonly audience?: Audience | undefined; readonly guide?: Guide | undefined }> = true;
 ```
 
 Shared metadata options accepted by every [`t`](spec-schema.md#t) schema builder except `t.optional`: optional `description`, `examples`, `audience`, and [`Guide`](#guide). See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -509,8 +509,8 @@ Shared metadata options accepted by every [`t`](spec-schema.md#t) schema builder
 ### `AnyContract`
 
 ```ts
-import type { AnyContract, AnyTypeDef } from "telar/spec";
-export const check = (v: AnyContract): { readonly kind: "contract"; readonly name: string; readonly schema: AnyTypeDef } => v;
+import type { AnyContract, AnyTypeDef, Contract } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AnyContract, Contract<string, AnyTypeDef, unknown, unknown>> = true;
 ```
 
 Erased contract AST satisfied by any [`Contract`](#contract) or [`StructContract`](#structcontract), used where a builder accepts any named contract. See [Contract](../learn/02-protocols-and-needs.md#contract).
@@ -519,7 +519,7 @@ Erased contract AST satisfied by any [`Contract`](#contract) or [`StructContract
 
 ```ts
 import type { AnyFieldSchemaEntry, AnyTypeDef, OptionalType } from "telar/spec";
-export const check = (v: AnyFieldSchemaEntry): AnyTypeDef | OptionalType => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AnyFieldSchemaEntry, AnyTypeDef | OptionalType> = true;
 ```
 
 One field value inside a [`FieldSchemaMap`](#fieldschemamap): either a required [`AnyTypeDef`](#anytypedef) or an [`OptionalType`](#optionaltype) from `t.optional(...)`. See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -528,7 +528,7 @@ One field value inside a [`FieldSchemaMap`](#fieldschemamap): either a required 
 
 ```ts
 import type { AnyStructContract, StructContract } from "telar/spec";
-export const check = (v: StructContract): AnyStructContract => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AnyStructContract, StructContract> = true;
 ```
 
 Erased alias for [`StructContract`](#structcontract), required where a contract must be a struct (such as check inputs, action inputs, and message payloads). See [Contract](../learn/02-protocols-and-needs.md#contract).
@@ -536,8 +536,8 @@ Erased alias for [`StructContract`](#structcontract), required where a contract 
 ### `AnyStructType`
 
 ```ts
-import type { AnyStructType, FieldSchemaMap } from "telar/spec";
-export const check = (v: AnyStructType): { readonly kind: "type"; readonly shapeKind: "struct"; readonly fields: FieldSchemaMap } => v;
+import type { AnyStructType, FieldSchemaMap, TypeDef } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: Eq<Flat<AnyStructType>, Flat<TypeDef & { readonly shapeKind: "struct"; readonly fields: FieldSchemaMap }>> = true;
 ```
 
 Erased struct schema AST satisfied by any [`StructType`](#structtype) returned by `t.struct(...)` on [`t`](spec-schema.md#t). See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -545,8 +545,8 @@ Erased struct schema AST satisfied by any [`StructType`](#structtype) returned b
 ### `AnyTaggedStruct`
 
 ```ts
-import type { AnyTaggedStruct, FieldSchemaMap } from "telar/spec";
-export const check = (v: AnyTaggedStruct): { readonly kind: "type"; readonly shapeKind: "tagged"; readonly tagKey: string; readonly tagValue: string; readonly fields: FieldSchemaMap } => v;
+import type { AnyTaggedStruct, FieldSchemaMap, TypeDef } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: Eq<Flat<AnyTaggedStruct>, Flat<TypeDef & { readonly shapeKind: "tagged"; readonly tagKey: string; readonly tagValue: string; readonly fields: FieldSchemaMap }>> = true;
 ```
 
 Erased tagged-struct schema AST satisfied by any [`TaggedStructType`](#taggedstructtype) returned by `t.tagged(...)` on [`t`](spec-schema.md#t). See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -555,7 +555,7 @@ Erased tagged-struct schema AST satisfied by any [`TaggedStructType`](#taggedstr
 
 ```ts
 import type { AnyContract, AnyTypeDef, TypeDef } from "telar/spec";
-export const check = (a: TypeDef, b: AnyContract): readonly [AnyTypeDef, AnyTypeDef] => [a, b];
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AnyTypeDef, TypeDef | AnyContract> = true;
 ```
 
 Erased schema AST accepted anywhere a type definition is required (either a [`TypeDef`](#typedef) from [`t`](spec-schema.md#t) or an [`AnyContract`](#anycontract) from [`contract`](spec-schema.md#contract)). See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -563,8 +563,8 @@ Erased schema AST accepted anywhere a type definition is required (either a [`Ty
 ### `AnyUnionType`
 
 ```ts
-import type { AnyStructType, AnyUnionType } from "telar/spec";
-export const check = (v: AnyUnionType): { readonly kind: "type"; readonly shapeKind: "union"; readonly tagKey: string; readonly variants: Readonly<Record<string, AnyStructType>> } => v;
+import type { AnyStructType, AnyUnionType, Infer, VariantsOf } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: [Eq<keyof AnyUnionType & string, "kind" | "node" | "shapeKind" | "tagKey" | "variants">, Eq<Pick<AnyUnionType, "kind" | "shapeKind" | "tagKey" | "variants">, { readonly kind: "type"; readonly shapeKind: "union"; readonly tagKey: string; readonly variants: Readonly<Record<string, AnyStructType>> }>, Eq<Infer<AnyUnionType>, unknown>, Eq<VariantsOf<AnyUnionType>, string>] = [true, true, true, true];
 ```
 
 Erased union schema AST satisfied by [`UnionType`](#uniontype) and [`FlattenedUnionType`](#flatteneduniontype) from `t.union(...)` and `t.unionOf(...)` on [`t`](spec-schema.md#t). See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -573,7 +573,7 @@ Erased union schema AST satisfied by [`UnionType`](#uniontype) and [`FlattenedUn
 
 ```ts
 import type { AnnotationsInput, ArrayOpts } from "telar/spec";
-export const check = (v: ArrayOpts<true>): AnnotationsInput & { readonly nonEmpty?: true } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: Eq<Flat<ArrayOpts<true>>, Flat<AnnotationsInput & { readonly nonEmpty?: true | undefined }>> = true;
 ```
 
 Options accepted by `t.array(item, opts?)` on [`t`](spec-schema.md#t), extending [`AnnotationsInput`](#annotationsinput) with optional `nonEmpty`. See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -582,7 +582,7 @@ Options accepted by `t.array(item, opts?)` on [`t`](spec-schema.md#t), extending
 
 ```ts
 import type { AnnotationsInput, BooleanOpts } from "telar/spec";
-export const check = (v: BooleanOpts<"Flag">): AnnotationsInput & { readonly brand?: "Flag" } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: Eq<Flat<BooleanOpts<"Flag">>, Flat<AnnotationsInput & { readonly brand?: "Flag" | undefined }>> = true;
 ```
 
 Options accepted by `t.boolean(opts?)` on [`t`](spec-schema.md#t), extending [`AnnotationsInput`](#annotationsinput) with an optional nominal `brand`. See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -591,7 +591,7 @@ Options accepted by `t.boolean(opts?)` on [`t`](spec-schema.md#t), extending [`A
 
 ```ts
 import type { Brand } from "telar/spec";
-export const check = (v: Brand<string, "Sha">): string => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: [Eq<Brand<string, "Sha"> extends string ? true : false, true>, Eq<string extends Brand<string, "Sha"> ? true : false, false>, Eq<Brand<string, "Sha"> extends Brand<string, "Other"> ? true : false, false>] = [true, true, true];
 ```
 
 Nominal branding helper intersecting primitive `T` with a unique symbol tag for brand name `B`, returned inside `TypeDef` by branded [`t`](spec-schema.md#t) builders. See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -600,7 +600,7 @@ Nominal branding helper intersecting primitive `T` with a unique symbol tag for 
 
 ```ts
 import type { Brand, CaseRef } from "telar/spec";
-export const check = (v: CaseRef): Brand<string, "CaseRef"> => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<CaseRef, Brand<string, "CaseRef">> = true;
 ```
 
 Branded string type (`Brand<string, "CaseRef">`) carried by the [`caseRef`](spec-schema.md#caseref) schema for references to another case id. See [Ref](../learn/02-protocols-and-needs.md#ref).
@@ -608,8 +608,8 @@ Branded string type (`Brand<string, "CaseRef">`) carried by the [`caseRef`](spec
 ### `Contract`
 
 ```ts
-import type { AnyTypeDef, Contract } from "telar/spec";
-export const check = <N extends string, S extends AnyTypeDef>(v: Contract<N, S>): { readonly kind: "contract"; readonly name: N; readonly schema: S } => v;
+import type { Contract, Infer, TypeDef, VariantsOf } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type C = Contract<"c", TypeDef<string>, string, "A">; export const check: [Eq<keyof C & string, "kind" | "name" | "schema">, Eq<Pick<C, "kind" | "name" | "schema">, { readonly kind: "contract"; readonly name: "c"; readonly schema: TypeDef<string> }>, Eq<Infer<C>, string>, Eq<VariantsOf<C>, "A">] = [true, true, true, true];
 ```
 
 Frozen named contract AST returned by `contract(name, schema)` in [`contract`](spec-schema.md#contract), preserving `name`, `schema`, inferred value type `T`, and union variant names `V`. See [Contract](../learn/02-protocols-and-needs.md#contract).
@@ -618,7 +618,7 @@ Frozen named contract AST returned by `contract(name, schema)` in [`contract`](s
 
 ```ts
 import type { FieldHandlesOf, FieldRef, OptionalType, TypeDef } from "telar/spec";
-export const check = (v: FieldHandlesOf<{ a: TypeDef<string>; b: OptionalType<TypeDef<number>> }>): { readonly a: FieldRef<"a", string>; readonly b: FieldRef<"b", number | undefined> } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<FieldHandlesOf<{ a: TypeDef<string>; b: OptionalType<TypeDef<number>> }>, { readonly a: FieldRef<"a", string>; readonly b: FieldRef<"b", number | undefined> }> = true;
 ```
 
 Mapped type producing typed [`FieldRef`](#fieldref) handles for every key of a [`FieldSchemaMap`](#fieldschemamap), exposed on [`StructContract`](#structcontract)`.fields` and struct `guide` callbacks. See [Contract](../learn/02-protocols-and-needs.md#contract).
@@ -627,7 +627,7 @@ Mapped type producing typed [`FieldRef`](#fieldref) handles for every key of a [
 
 ```ts
 import type { AnyFieldSchemaEntry, FieldSchemaMap } from "telar/spec";
-export const check = (v: FieldSchemaMap): Readonly<Record<string, AnyFieldSchemaEntry>> => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<FieldSchemaMap, Readonly<Record<string, AnyFieldSchemaEntry>>> = true;
 ```
 
 Readonly record mapping field names to [`AnyFieldSchemaEntry`](#anyfieldschemaentry) schemas, accepted by `t.struct`, `t.tagged`, `t.union`, and [`contract`](spec-schema.md#contract). See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -635,8 +635,8 @@ Readonly record mapping field names to [`AnyFieldSchemaEntry`](#anyfieldschemaen
 ### `FlattenedUnionType`
 
 ```ts
-import type { AnyStructType, FlattenedUnionType, TypeDef } from "telar/spec";
-export const check = (v: FlattenedUnionType<"A" | "B", { readonly _tag: "A" } | { readonly _tag: "B" }>): TypeDef<{ readonly _tag: "A" } | { readonly _tag: "B" }> & { readonly shapeKind: "union"; readonly tagKey: string; readonly variants: Readonly<Record<string, AnyStructType>> } => v;
+import type { AnyStructType, FlattenedUnionType, Infer, VariantsOf } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type U = FlattenedUnionType<"A" | "B", { readonly _tag: "A" } | { readonly _tag: "B" }>; export const check: [Eq<keyof U & string, "kind" | "node" | "shapeKind" | "tagKey" | "variants">, Eq<Pick<U, "kind" | "shapeKind" | "tagKey" | "variants">, { readonly kind: "type"; readonly shapeKind: "union"; readonly tagKey: string; readonly variants: Readonly<Record<string, AnyStructType>> }>, Eq<Infer<U>, { readonly _tag: "A" } | { readonly _tag: "B" }>, Eq<VariantsOf<U>, "A" | "B">] = [true, true, true, true];
 ```
 
 Union schema AST returned by `t.unionOf(members, opts?)` on [`t`](spec-schema.md#t), flattening member variants into one discriminated union while tracking variant tags `Variants` and inferred union `Value`. See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -645,7 +645,7 @@ Union schema AST returned by `t.unionOf(members, opts?)` on [`t`](spec-schema.md
 
 ```ts
 import type { Infer, OptionalType, TypeDef } from "telar/spec";
-export const check = (a: Infer<TypeDef<number>>, b: Infer<OptionalType<TypeDef<string>>>): readonly [number, string | undefined] => [a, b];
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<[Infer<TypeDef<number>>, Infer<OptionalType<TypeDef<string>>>], [number, string | undefined]> = true;
 ```
 
 Type-level extractor returning the TypeScript value type of a [`TypeDef`](#typedef), [`Contract`](#contract), or [`OptionalType`](#optionaltype) (including `undefined` for optional schemas). See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -654,7 +654,7 @@ Type-level extractor returning the TypeScript value type of a [`TypeDef`](#typed
 
 ```ts
 import type { InferStruct, OptionalType, TypeDef } from "telar/spec";
-export const check = (v: InferStruct<{ id: TypeDef<string>; note: OptionalType<TypeDef<string>> }>): { readonly id: string; readonly note?: string } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: Eq<Flat<InferStruct<{ id: TypeDef<string>; note: OptionalType<TypeDef<string>> }>>, { readonly id: string; readonly note?: string }> = true;
 ```
 
 Type-level extractor mapping a [`FieldSchemaMap`](#fieldschemamap) to its readonly object type with required and optional properties separated. See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -663,7 +663,7 @@ Type-level extractor mapping a [`FieldSchemaMap`](#fieldschemamap) to its readon
 
 ```ts
 import type { AnnotationsInput, NumberOpts } from "telar/spec";
-export const check = (v: NumberOpts<"Count">): AnnotationsInput & { readonly brand?: "Count"; readonly integer?: boolean; readonly min?: number; readonly max?: number; readonly exclusiveMin?: number; readonly exclusiveMax?: number } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: Eq<Flat<NumberOpts<"Count">>, Flat<AnnotationsInput & { readonly brand?: "Count" | undefined; readonly integer?: boolean | undefined; readonly min?: number | undefined; readonly max?: number | undefined; readonly exclusiveMin?: number | undefined; readonly exclusiveMax?: number | undefined }>> = true;
 ```
 
 Options accepted by `t.number(opts?)` (and without `integer` by `t.int(opts?)`) on [`t`](spec-schema.md#t). See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -671,8 +671,8 @@ Options accepted by `t.number(opts?)` (and without `integer` by `t.int(opts?)`) 
 ### `OptionalType`
 
 ```ts
-import type { AnyTypeDef, OptionalType } from "telar/spec";
-export const check = <S extends AnyTypeDef>(v: OptionalType<S>): { readonly kind: "optional"; readonly inner: S } => v;
+import type { OptionalType, TypeDef } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<OptionalType<TypeDef<string>>, { readonly kind: "optional"; readonly inner: TypeDef<string> }> = true;
 ```
 
 Frozen wrapper AST returned by `t.optional(schema)` on [`t`](spec-schema.md#t) marking a struct or protocol field optional. See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -681,7 +681,7 @@ Frozen wrapper AST returned by `t.optional(schema)` on [`t`](spec-schema.md#t) m
 
 ```ts
 import type { AnnotationsInput, StringOpts } from "telar/spec";
-export const check = (v: StringOpts<"Id">): AnnotationsInput & { readonly brand?: "Id"; readonly nonEmpty?: boolean; readonly maxLength?: number; readonly validator?: string } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: Eq<Flat<StringOpts<"Id">>, Flat<AnnotationsInput & { readonly brand?: "Id" | undefined; readonly nonEmpty?: boolean | undefined; readonly maxLength?: number | undefined; readonly validator?: string | undefined }>> = true;
 ```
 
 Options accepted by `t.string(opts?)` on [`t`](spec-schema.md#t), extending [`AnnotationsInput`](#annotationsinput) with `brand`, `nonEmpty`, `maxLength`, and `validator`. See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -689,8 +689,8 @@ Options accepted by `t.string(opts?)` on [`t`](spec-schema.md#t), extending [`An
 ### `StructContract`
 
 ```ts
-import type { Contract, FieldHandlesOf, FieldSchemaMap, InferStruct, StructContract, StructType } from "telar/spec";
-export const check = <N extends string, F extends FieldSchemaMap>(v: StructContract<N, F>): Contract<N, StructType<F>, InferStruct<F>> & { readonly fields: FieldHandlesOf<F>; field<K extends keyof F & string>(name: K): FieldHandlesOf<F>[K] } => v;
+import type { Contract, FieldHandlesOf, InferStruct, StructContract, StructType, TypeDef } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; type F = { readonly a: TypeDef<string> }; export const check: Eq<Flat<StructContract<"c", F>>, Flat<Contract<"c", StructType<F>, InferStruct<F>> & { readonly fields: FieldHandlesOf<F>; field<K extends keyof F & string>(name: K): FieldHandlesOf<F>[K] }>> = true;
 ```
 
 Frozen struct contract AST returned by `contract(name, fields, opts?)` in [`contract`](spec-schema.md#contract), adding `.fields` ([`FieldHandlesOf`](#fieldhandlesof)) and `.field(key)` to [`Contract`](#contract). See [Contract](../learn/02-protocols-and-needs.md#contract).
@@ -699,7 +699,7 @@ Frozen struct contract AST returned by `contract(name, fields, opts?)` in [`cont
 
 ```ts
 import type { FieldHandlesOf, Guide, StructGuideOpts, StructOpts, TypeDef } from "telar/spec";
-export const check = (v: StructGuideOpts<{ a: TypeDef<string> }>): Omit<StructOpts, "guide"> & { readonly guide?: Guide | ((fields: FieldHandlesOf<{ a: TypeDef<string> }>) => Guide) } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: Eq<Flat<StructGuideOpts<{ a: TypeDef<string> }>>, Flat<Omit<StructOpts, "guide"> & { readonly guide?: Guide | ((fields: FieldHandlesOf<{ a: TypeDef<string> }>) => Guide) | undefined }>> = true;
 ```
 
 Options accepted by `t.struct(fields, opts?)` on [`t`](spec-schema.md#t) and `contract(name, fields, opts?)` in [`contract`](spec-schema.md#contract), allowing `guide` as a [`Guide`](#guide) or a callback over [`FieldHandlesOf`](#fieldhandlesof). See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -708,7 +708,7 @@ Options accepted by `t.struct(fields, opts?)` on [`t`](spec-schema.md#t) and `co
 
 ```ts
 import type { AnnotationsInput, StructOpts } from "telar/spec";
-export const check = (v: StructOpts): AnnotationsInput & { readonly validator?: string } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: Eq<Flat<StructOpts>, Flat<AnnotationsInput & { readonly validator?: string | undefined }>> = true;
 ```
 
 Base options for struct schemas extending [`AnnotationsInput`](#annotationsinput) with an optional `validator` id (`<namespace>/<name>/<version>`). See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -716,8 +716,8 @@ Base options for struct schemas extending [`AnnotationsInput`](#annotationsinput
 ### `StructType`
 
 ```ts
-import type { FieldSchemaMap, InferStruct, StructType, TypeDef } from "telar/spec";
-export const check = <F extends FieldSchemaMap>(v: StructType<F>): TypeDef<InferStruct<F>> & { readonly shapeKind: "struct"; readonly fields: F } => v;
+import type { InferStruct, StructType, TypeDef } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; type F = { readonly a: TypeDef<string> }; export const check: Eq<Flat<StructType<F>>, Flat<TypeDef<InferStruct<F>> & { readonly shapeKind: "struct"; readonly fields: F }>> = true;
 ```
 
 Frozen struct schema AST returned by `t.struct(fields, opts?)` on [`t`](spec-schema.md#t), carrying `fields` and inferring [`InferStruct`](#inferstruct)`<F>`. See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -726,7 +726,7 @@ Frozen struct schema AST returned by `t.struct(fields, opts?)` on [`t`](spec-sch
 
 ```ts
 import type { FieldHandlesOf, Guide, TaggedGuideOpts, TaggedOpts, TypeDef } from "telar/spec";
-export const check = (v: TaggedGuideOpts<{ a: TypeDef<string> }, "kind">): Omit<TaggedOpts, "guide" | "tag"> & { readonly tag?: "kind"; readonly guide?: Guide | ((fields: FieldHandlesOf<{ a: TypeDef<string> }>) => Guide) } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: Eq<Flat<TaggedGuideOpts<{ a: TypeDef<string> }, "kind">>, Flat<Omit<TaggedOpts, "guide" | "tag"> & { readonly tag?: "kind" | undefined; readonly guide?: Guide | ((fields: FieldHandlesOf<{ a: TypeDef<string> }>) => Guide) | undefined }>> = true;
 ```
 
 Options accepted by `t.tagged(tagValue, fields, opts?)` on [`t`](spec-schema.md#t), specifying optional discriminant key `tag` (default `"_tag"`) and `guide` value or callback. See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -735,7 +735,7 @@ Options accepted by `t.tagged(tagValue, fields, opts?)` on [`t`](spec-schema.md#
 
 ```ts
 import type { StructOpts, TaggedOpts } from "telar/spec";
-export const check = (v: TaggedOpts): StructOpts & { readonly tag?: string } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: Eq<Flat<TaggedOpts>, Flat<StructOpts & { readonly tag?: string | undefined }>> = true;
 ```
 
 Base options for tagged struct schemas extending [`StructOpts`](#structopts) with optional discriminant key `tag`. See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -743,8 +743,8 @@ Base options for tagged struct schemas extending [`StructOpts`](#structopts) wit
 ### `TaggedStructType`
 
 ```ts
-import type { FieldSchemaMap, InferStruct, TaggedStructType, TypeDef } from "telar/spec";
-export const check = <Tag extends string, F extends FieldSchemaMap>(v: TaggedStructType<Tag, F, "_tag">): TypeDef<InferStruct<F> & { readonly _tag: Tag }> & { readonly shapeKind: "tagged"; readonly tagKey: "_tag"; readonly tagValue: Tag; readonly fields: F } => v;
+import type { InferStruct, TaggedStructType, TypeDef } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; type F = { readonly a: TypeDef<string> }; export const check: Eq<Flat<TaggedStructType<"Ok", F, "_tag">>, Flat<TypeDef<InferStruct<F> & { readonly _tag: "Ok" }> & { readonly shapeKind: "tagged"; readonly tagKey: "_tag"; readonly tagValue: "Ok"; readonly fields: F }>> = true;
 ```
 
 Frozen tagged-struct schema AST returned by `t.tagged(tagValue, fields, opts?)` on [`t`](spec-schema.md#t), injecting literal `[tagKey]: tagValue` into the inferred struct type. See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -753,7 +753,7 @@ Frozen tagged-struct schema AST returned by `t.tagged(tagValue, fields, opts?)` 
 
 ```ts
 import type { Infer, TypeDef } from "telar/spec";
-export const check = (v: TypeDef<string>, x: Infer<TypeDef<string>>): readonly [{ readonly kind: "type" }, string] => [v, x];
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: [Eq<keyof TypeDef<string> & string, "kind" | "node">, Eq<TypeDef<string>["kind"], "type">, Eq<Infer<TypeDef<string>>, string>] = [true, true, true];
 ```
 
 Frozen schema AST returned by [`t`](spec-schema.md#t) builders, carrying a phantom TypeScript value type `T` extracted by [`Infer`](#infer). See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -762,7 +762,7 @@ Frozen schema AST returned by [`t`](spec-schema.md#t) builders, carrying a phant
 
 ```ts
 import type { AnyTaggedStruct, AnyUnionType, Contract, UnionMemberInput } from "telar/spec";
-export const check = (v: UnionMemberInput): AnyTaggedStruct | AnyUnionType | Contract<string, AnyTaggedStruct, unknown, unknown> | Contract<string, AnyUnionType, unknown, unknown> => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<UnionMemberInput, AnyTaggedStruct | AnyUnionType | Contract<string, AnyTaggedStruct, unknown, unknown> | Contract<string, AnyUnionType, unknown, unknown>> = true;
 ```
 
 Member schema accepted in the non-empty tuple passed to `t.unionOf(members, opts?)` on [`t`](spec-schema.md#t): a tagged struct, a union, or a contract wrapping either. See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -771,7 +771,7 @@ Member schema accepted in the non-empty tuple passed to `t.unionOf(members, opts
 
 ```ts
 import type { AnnotationsInput, UnionOpts } from "telar/spec";
-export const check = (v: UnionOpts): AnnotationsInput & { readonly tag?: string } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: Eq<Flat<UnionOpts>, Flat<AnnotationsInput & { readonly tag?: string | undefined }>> = true;
 ```
 
 Options accepted by `t.union` and `t.unionOf` on [`t`](spec-schema.md#t), extending [`AnnotationsInput`](#annotationsinput) with optional discriminant key `tag` (default `"_tag"`). See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -779,8 +779,8 @@ Options accepted by `t.union` and `t.unionOf` on [`t`](spec-schema.md#t), extend
 ### `UnionType`
 
 ```ts
-import type { AnyStructType, TypeDef, UnionType } from "telar/spec";
-export const check = (v: UnionType<{ ok: { v: TypeDef<string> } }, "_tag">): TypeDef<{ readonly _tag: "ok"; readonly v: string }> & { readonly shapeKind: "union"; readonly tagKey: "_tag"; readonly variants: Readonly<Record<string, AnyStructType>> } => v;
+import type { AnyStructType, Infer, TypeDef, UnionType, VariantsOf } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; type U = UnionType<{ ok: { v: TypeDef<string> } }, "_tag">; export const check: [Eq<keyof U & string, "kind" | "node" | "shapeKind" | "tagKey" | "variants">, Eq<Pick<U, "kind" | "shapeKind" | "tagKey" | "variants">, { readonly kind: "type"; readonly shapeKind: "union"; readonly tagKey: "_tag"; readonly variants: Readonly<Record<string, AnyStructType>> }>, Eq<Flat<Infer<U>>, { readonly _tag: "ok"; readonly v: string }>, Eq<VariantsOf<U>, "ok">] = [true, true, true, true];
 ```
 
 Frozen discriminated-union schema AST returned by `t.union(variants, opts?)` on [`t`](spec-schema.md#t), preserving variant names for [`VariantsOf`](#variantsof). See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -809,7 +809,7 @@ Type-level extractor returning the union of variant tag names carried by a `t.un
 
 ```ts
 import type { AnswerRef } from "telar/spec";
-export const check = (v: AnswerRef<string>): { readonly kind: "answer-ref"; readonly name: string } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: [Eq<keyof AnswerRef & string, "kind" | "name">, Eq<Pick<AnswerRef<string>, "kind" | "name">, { readonly kind: "answer-ref"; readonly name: string }>, Eq<AnswerRef<string> extends AnswerRef<number> ? true : false, false>] = [true, true, true];
 ```
 
 Frozen authoring reference `{ kind: "answer-ref", name }` for field `name` of the step's paying answer; see [`fromAnswer`](spec-schema.md#fromanswer) for the constructor and compiled wire mapping. See [Effect](../learn/02-protocols-and-needs.md#effect).
@@ -818,7 +818,7 @@ Frozen authoring reference `{ kind: "answer-ref", name }` for field `name` of th
 
 ```ts
 import type { AnswerRef, AnyArgRef, CauseRef, FieldRef, LiteralRef, SeatRef } from "telar/spec";
-export const check = (v: AnyArgRef): FieldRef | AnswerRef | SeatRef | CauseRef | LiteralRef => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AnyArgRef, FieldRef | AnswerRef | SeatRef | CauseRef | LiteralRef> = true;
 ```
 
 Union of all five authoring value-ref ASTs ([`FieldRef`](#fieldref), [`AnswerRef`](#answerref), [`SeatRef`](#seatref), [`CauseRef`](#causeref), [`LiteralRef`](#literalref)) lowered into compiled wire `ArgValue` expressions by [`compile`](spec-core.md#compile). See [Effect](../learn/02-protocols-and-needs.md#effect).
@@ -827,7 +827,7 @@ Union of all five authoring value-ref ASTs ([`FieldRef`](#fieldref), [`AnswerRef
 
 ```ts
 import type { AnswerRef, ArgInput, CauseRef, FieldRef, LiteralRef, SeatRef } from "telar/spec";
-export const check = (a: FieldRef<string, string | undefined>, b: AnswerRef, c: SeatRef, d: CauseRef, e: LiteralRef<number>): readonly ArgInput<string>[] => [a, b, c, d, e, "ok"];
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ArgInput<string>, FieldRef<string, string> | FieldRef<string, string | undefined> | AnswerRef<string> | AnswerRef | SeatRef | CauseRef | LiteralRef | string> = true;
 ```
 
 Value accepted for one check, action, message, or effect argument of type `T`. TypeScript constrains only [`FieldRef`](#fieldref) (`FieldRef<string, T>` or `FieldRef<string, T | undefined>`) and the direct JSON branch (`NonNullable<T>` only when `NonNullable<T> extends JsonValue`, rejecting a direct `null` even for `ArgInput<string | null>`). Bare [`AnswerRef`](#answerref), [`SeatRef`](#seatref), [`CauseRef`](#causeref), and [`LiteralRef`](#literalref) are unconstrained by `T` at compile time (for example `literal(42)` or `literal(null)` is accepted as `ArgInput<string>`), regardless of what the resolved argument must satisfy at runtime. See [Effect](../learn/02-protocols-and-needs.md#effect).
@@ -836,7 +836,7 @@ Value accepted for one check, action, message, or effect argument of type `T`. T
 
 ```ts
 import type { ArgInput, ArgMapInput } from "telar/spec";
-export const check = (v: ArgMapInput<{ readonly repo: string; readonly count: number }>): { readonly repo: ArgInput<string>; readonly count: ArgInput<number> } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ArgMapInput<{ readonly repo: string; readonly count: number }>, { readonly repo: ArgInput<string>; readonly count: ArgInput<number> }> = true;
 ```
 
 Mapped type wrapping every property of a record type `T` in [`ArgInput`](#arginput) for structured step arguments. See [Effect](../learn/02-protocols-and-needs.md#effect).
@@ -845,7 +845,7 @@ Mapped type wrapping every property of a record type `T` in [`ArgInput`](#arginp
 
 ```ts
 import type { CauseRef } from "telar/spec";
-export const check = (v: CauseRef): { readonly kind: "cause-ref"; readonly part: "fact" } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<CauseRef, { readonly kind: "cause-ref"; readonly part: "fact" }> = true;
 ```
 
 Frozen authoring reference `{ kind: "cause-ref", part: "fact" }` for the causing trail fact id; see [`cause`](spec-schema.md#cause) for the `cause.fact` handle and compiled wire mapping. See [Trail](../learn/01-why-telar.md#trail).
@@ -854,7 +854,7 @@ Frozen authoring reference `{ kind: "cause-ref", part: "fact" }` for the causing
 
 ```ts
 import type { EngineByFieldOpts, FieldRef, JsonValue } from "telar/spec";
-export const check = (v: EngineByFieldOpts): { readonly field: string | FieldRef; readonly values: Readonly<Record<string, JsonValue>>; readonly default: JsonValue } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<EngineByFieldOpts, { readonly field: string | FieldRef; readonly values: Readonly<Record<string, JsonValue>>; readonly default: JsonValue }> = true;
 ```
 
 Options accepted by `engine.byField(schema, opts)` on [`engine`](spec-schema.md#engine), mapping another open-data `field`'s string values to initial JSON values with a fallback `default`. See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -863,7 +863,7 @@ Options accepted by `engine.byField(schema, opts)` on [`engine`](spec-schema.md#
 
 ```ts
 import type { EngineDigestOpts } from "telar/spec";
-export const check = (v: EngineDigestOpts): { readonly allowFromParentEffect?: boolean } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<EngineDigestOpts, { readonly allowFromParentEffect?: boolean | undefined }> = true;
 ```
 
 Options accepted by `engine.digestOf(schema, sourceField, opts?)` on [`engine`](spec-schema.md#engine), toggling `allowFromParentEffect` (default `false`). See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -871,8 +871,8 @@ Options accepted by `engine.digestOf(schema, sourceField, opts?)` on [`engine`](
 ### `EngineFieldDef`
 
 ```ts
-import type { AnyFieldSchemaEntry, EngineFieldDef, EngineManagedFieldPolicy } from "telar/spec";
-export const check = <S extends AnyFieldSchemaEntry>(v: EngineFieldDef<S>): { readonly kind: "engine-field"; readonly schema: S; readonly policy?: EngineManagedFieldPolicy } => v;
+import type { EngineFieldDef, EngineManagedFieldPolicy, TypeDef } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<EngineFieldDef<TypeDef<string>>, { readonly kind: "engine-field"; readonly schema: TypeDef<string>; readonly policy?: EngineManagedFieldPolicy }> = true;
 ```
 
 Frozen engine-managed case-field wrapper returned by [`engine`](spec-schema.md#engine) (and `engine.byField`, `engine.fromPredecessor`, `engine.digestOf`) for use inside [`fields`](spec-schema.md#fields). See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -881,7 +881,7 @@ Frozen engine-managed case-field wrapper returned by [`engine`](spec-schema.md#e
 
 ```ts
 import type { EngineFieldOpts, JsonValue } from "telar/spec";
-export const check = (v: EngineFieldOpts): { readonly default?: JsonValue; readonly allowFromParentEffect?: boolean } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<EngineFieldOpts, { readonly default?: JsonValue | undefined; readonly allowFromParentEffect?: boolean | undefined }> = true;
 ```
 
 Options accepted by `engine(schema, opts?)` on [`engine`](spec-schema.md#engine), attaching an engine-managed field policy with optional `default` and `allowFromParentEffect`. See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -889,8 +889,8 @@ Options accepted by `engine(schema, opts?)` on [`engine`](spec-schema.md#engine)
 ### `FieldRef`
 
 ```ts
-import type { FieldRef } from "telar/spec";
-export const check = <N extends string>(v: FieldRef<N, string>): { readonly kind: "field"; readonly name: N } => v;
+import type { FieldRef, Infer } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: [Eq<keyof FieldRef<"x", string> & string, "kind" | "name">, Eq<Pick<FieldRef<"x", string>, "kind" | "name">, { readonly kind: "field"; readonly name: "x" }>, Eq<Infer<FieldRef<"x", string>>, string>] = [true, true, true];
 ```
 
 Frozen authoring reference `{ kind: "field", name }` created by [`field`](spec-schema.md#field), [`fields`](spec-schema.md#fields), or [`contract`](spec-schema.md#contract) for case or contract field `name`; see [`field`](spec-schema.md#field) for the compiled wire mapping. See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -899,7 +899,7 @@ Frozen authoring reference `{ kind: "field", name }` created by [`field`](spec-s
 
 ```ts
 import type { EngineFieldDef, FieldRef, FieldTable, TypeDef } from "telar/spec";
-export const check = (v: FieldTable<{ title: TypeDef<string>; round: EngineFieldDef<TypeDef<number>> }>): { readonly title: FieldRef<"title", string>; readonly round: FieldRef<"round", number> } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type FT = FieldTable<{ title: TypeDef<string>; round: EngineFieldDef<TypeDef<number>> }>; export const check: [Eq<keyof FT & string, "title" | "round">, Eq<Pick<FT, "title" | "round">, { readonly title: FieldRef<"title", string>; readonly round: FieldRef<"round", number> }>] = [true, true];
 ```
 
 Frozen table of typed [`FieldRef`](#fieldref) handles returned by [`fields`](spec-schema.md#fields) for a protocol's case data, preserving inferred types across required, optional, and [`EngineFieldDef`](#enginefielddef) entries. See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -907,8 +907,8 @@ Frozen table of typed [`FieldRef`](#fieldref) handles returned by [`fields`](spe
 ### `LiteralRef`
 
 ```ts
-import type { JsonValue, LiteralRef } from "telar/spec";
-export const check = <T extends JsonValue>(v: LiteralRef<T>): { readonly kind: "literal-ref"; readonly value: T } => v;
+import type { LiteralRef } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<LiteralRef<"ok">, { readonly kind: "literal-ref"; readonly value: "ok" }> = true;
 ```
 
 Frozen authoring wrapper `{ kind: "literal-ref", value }` for an explicit JSON literal (including `null` or objects carrying a ref-like `kind`); see [`literal`](spec-schema.md#literal) for the constructor and compiled wire mapping. See [Effect](../learn/02-protocols-and-needs.md#effect).
@@ -917,7 +917,7 @@ Frozen authoring wrapper `{ kind: "literal-ref", value }` for an explicit JSON l
 
 ```ts
 import type { AnyFieldSchemaEntry, EngineFieldDef, ProtocolFieldEntry } from "telar/spec";
-export const check = (v: ProtocolFieldEntry): AnyFieldSchemaEntry | EngineFieldDef => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ProtocolFieldEntry, AnyFieldSchemaEntry | EngineFieldDef> = true;
 ```
 
 One entry in a [`ProtocolFieldMap`](#protocolfieldmap) passed to [`fields`](spec-schema.md#fields): either an [`AnyFieldSchemaEntry`](#anyfieldschemaentry) or an [`EngineFieldDef`](#enginefielddef). See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -926,7 +926,7 @@ One entry in a [`ProtocolFieldMap`](#protocolfieldmap) passed to [`fields`](spec
 
 ```ts
 import type { ProtocolFieldEntry, ProtocolFieldMap } from "telar/spec";
-export const check = (v: ProtocolFieldMap): Readonly<Record<string, ProtocolFieldEntry>> => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ProtocolFieldMap, Readonly<Record<string, ProtocolFieldEntry>>> = true;
 ```
 
 Readonly record mapping case field names to [`ProtocolFieldEntry`](#protocolfieldentry) definitions, passed to [`fields`](spec-schema.md#fields). See [Schema](../learn/02-protocols-and-needs.md#schema).
@@ -935,7 +935,7 @@ Readonly record mapping case field names to [`ProtocolFieldEntry`](#protocolfiel
 
 ```ts
 import type { ArgInput, RecordInput } from "telar/spec";
-export const check = (a: ArgInput<{ readonly a: string }>, b: { readonly a: ArgInput<string> }): readonly RecordInput<{ readonly a: string }>[] => [a, b];
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RecordInput<{ readonly a: string }>, ArgInput<{ readonly a: string }> | { readonly a: ArgInput<string> }> = true;
 ```
 
 Value accepted by [`set`](spec-core.md#set) and [`append`](spec-core.md#append): either an [`ArgInput`](#arginput)`<T>` or, for struct targets, a field-wise object of [`ArgInput`](#arginput) entries. See [Effect](../learn/02-protocols-and-needs.md#effect).
@@ -944,7 +944,7 @@ Value accepted by [`set`](spec-core.md#set) and [`append`](spec-core.md#append):
 
 ```ts
 import type { SeatRef } from "telar/spec";
-export const check = (v: SeatRef): { readonly kind: "seat-ref"; readonly part: "id" | "role" } => v;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<SeatRef, { readonly kind: "seat-ref"; readonly part: "id" | "role" }> = true;
 ```
 
 Frozen authoring reference `{ kind: "seat-ref", part: "id" | "role" }` for the acting seat's id or role; see [`seat`](spec-schema.md#seat) for the `seat.id` / `seat.role` handles and compiled wire mapping. See [Seat](../learn/03-roles-seats-and-views.md#seat).

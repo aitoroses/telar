@@ -70,54 +70,54 @@ Validators (`telar.std/prose/1`, `telar.std/brief/1`, `telar.std/brief/2`, `tela
 
 ### `EvaluatorError`
 ```ts
-import { EvaluatorError } from "telar/spec"; EvaluatorError satisfies new (code: string, message: string) => Error & { readonly name: string; readonly code: string };
+import { EvaluatorError } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: [Eq<ConstructorParameters<typeof EvaluatorError>, [code: string, message: string]>, Eq<Flat<EvaluatorError>, Flat<Omit<Error, "name"> & { readonly name: string; readonly code: string }>>] = [true, true];
 ```
 Typed refusal (`name: "EvaluatorError"`) thrown by an evaluator or [`defineEvaluator`](#defineevaluator) with `code` (such as `INVALID_EVALUATOR` or `INVALID_EVALUATION`) and `message`. See [Evaluator](../learn/04-world-and-powers.md#evaluator).
 
 ### `defineEvaluator`
 ```ts
-import { defineEvaluator, type Evaluation, type Evaluator, type EvaluatorArgs, type EvaluatorId } from "telar/spec"; defineEvaluator satisfies <const Id extends EvaluatorId>(input: { readonly id: Id; readonly evaluate: (args: EvaluatorArgs) => Evaluation }) => Evaluator<Id>;
+import { defineEvaluator, type Evaluation, type Evaluator, type EvaluatorArgs, type EvaluatorId } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof defineEvaluator, <const Id extends EvaluatorId>(input: { readonly id: Id; readonly evaluate: (args: EvaluatorArgs) => Evaluation }) => Evaluator<Id>> = true;
 ```
 Declares a frozen pure [`Evaluator`](#evaluator) from `id` (`<installation>/evaluator/<name>/<v>`) and `evaluate`; throws [`EvaluatorError`](#evaluatorerror) (`INVALID_EVALUATOR`) on a bad id. See [Evaluator](../learn/04-world-and-powers.md#evaluator).
 
 ### `isValidEvaluatorId`
 ```ts
-import { isValidEvaluatorId } from "telar/spec"; isValidEvaluatorId satisfies (id: string) => boolean;
+import { isValidEvaluatorId } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof isValidEvaluatorId, (id: string) => boolean> = true;
 ```
 Returns `true` when `id` matches `<installation>/evaluator/<name>/<v>` (lowercase alphanumeric/hyphens and positive integer version). See [Evaluator](../learn/04-world-and-powers.md#evaluator).
 
 ### `AnyEvaluator`
 ```ts
-import type { AnyEvaluator, Evaluator } from "telar/spec"; export const asAnyEvaluator = (e: AnyEvaluator): Evaluator => e;
+import type { AnyEvaluator, Evaluator } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AnyEvaluator, Evaluator> = true;
 ```
 Type-erased alias for [`Evaluator`](#evaluator) accepted by `defineInstallation({ evaluators })` and `checkEvaluator`. See [Evaluator](../learn/04-world-and-powers.md#evaluator).
 
 ### `Evaluation`
 ```ts
-import type { Evaluation } from "telar/spec"; export const asEvaluation = (e: Evaluation): { readonly holds: boolean; readonly evidence?: string } => e;
+import type { Evaluation } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<Evaluation, { readonly holds: boolean; readonly evidence?: string }> = true;
 ```
 Result returned by an evaluator (`holds: boolean` and optional non-empty `evidence` string). See [Evaluator](../learn/04-world-and-powers.md#evaluator) and [Check](../learn/02-protocols-and-needs.md#check).
 
 ### `Evaluator`
 ```ts
-import type { Evaluation, Evaluator, EvaluatorArgs, EvaluatorId } from "telar/spec"; export const asEvaluator = <Id extends EvaluatorId>(e: Evaluator<Id>): { readonly id: Id; readonly evaluate: (args: EvaluatorArgs) => Evaluation } => e;
+import type { Evaluation, Evaluator, EvaluatorArgs } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<Evaluator<"acme/evaluator/e/1">, { readonly id: "acme/evaluator/e/1"; readonly evaluate: (args: EvaluatorArgs) => Evaluation }> = true;
 ```
 Declared installation evaluator interface pairing a typed [`EvaluatorId`](#evaluatorid) with a pure `evaluate(args)` function. See [Evaluator](../learn/04-world-and-powers.md#evaluator).
 
 ### `EvaluatorArgs`
 ```ts
-import type { EvaluatorArgs } from "telar/spec"; export const asEvaluatorArgs = (a: EvaluatorArgs): Readonly<Record<string, unknown>> => a;
+import type { EvaluatorArgs } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<EvaluatorArgs, Readonly<Record<string, unknown>>> = true;
 ```
 Readonly argument map passed to an evaluator's `evaluate` function after the engine resolves a check's input fields. See [Check](../learn/02-protocols-and-needs.md#check) and [Evaluator](../learn/04-world-and-powers.md#evaluator).
 
 ### `EvaluatorId`
 ```ts
-import type { EvaluatorId } from "telar/spec"; export const asEvaluatorId = (id: EvaluatorId): `${string}/evaluator/${string}/${number}` => id;
+import type { EvaluatorId } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<EvaluatorId, `${string}/evaluator/${string}/${number}`> = true;
 ```
 Template literal string type `<installation>/evaluator/<name>/<v>` identifying an installation evaluator. See [Evaluator](../learn/04-world-and-powers.md#evaluator).
 
 ### `StdEvaluatorId`
 ```ts
-import type { StdEvaluatorId } from "telar/spec"; export const asStdEvaluatorId = (id: StdEvaluatorId): `telar.std/${string}/${number}` => id;
+import type { StdEvaluatorId } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<StdEvaluatorId, `telar.std/${string}/${number}`> = true;
 ```
 Template literal string type `telar.std/<name>/<v>` identifying a built-in Rust evaluator (`telar.std/ladder/1`, `telar.std/compare/1`). See [Evaluator](../learn/04-world-and-powers.md#evaluator).

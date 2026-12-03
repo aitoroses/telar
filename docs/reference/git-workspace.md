@@ -69,54 +69,54 @@ See [`GIT_WORKSPACE_GRANT`](#gitworkspacegrant) for the process grants required 
 
 ### `GIT_WORKSPACE_GRANT`
 ```ts
-import { GIT_WORKSPACE_GRANT } from "telar/std"; import type { ProcessGrantDecl } from "telar/spec"; GIT_WORKSPACE_GRANT satisfies readonly ProcessGrantDecl[];
+import { GIT_WORKSPACE_GRANT } from "telar/std"; import type { ProcessGrantDecl } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof GIT_WORKSPACE_GRANT, readonly ProcessGrantDecl[]> = true;
 ```
 Process grant entries required by [`gitWorkspace`](#gitworkspace): one `{ executable: "git", argsPrefix: [<subcommand>] }` for each `git` subcommand (`init`, `config`, `fetch`, `hash-object`, `update-ref`, `cat-file`, `worktree`, `rev-parse`, and `check-ref-format`) plus `{ executable: "rmdir", argsPrefix: [] }` for empty seat directory cleanup in `remove`. Spread it into `roster.grants[<namespace>].process` for the namespace of the piece that calls the helper. See [Git workspace](../learn/06-std-patterns.md#git-workspace) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
 
 ### `GIT_WORKSPACE_LOCK_REF`
 ```ts
-import { GIT_WORKSPACE_LOCK_REF } from "telar/std"; GIT_WORKSPACE_LOCK_REF satisfies "refs/telar-workspace/lock";
+import { GIT_WORKSPACE_LOCK_REF } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof GIT_WORKSPACE_LOCK_REF, "refs/telar-workspace/lock"> = true;
 ```
 Bare-repository ref name (`"refs/telar-workspace/lock"`) used for atomic per-repo fetch locking. See [Git workspace](../learn/06-std-patterns.md#git-workspace).
 
 ### `GIT_WORKSPACE_LOCK_STALE_MS`
 ```ts
-import { GIT_WORKSPACE_LOCK_STALE_MS } from "telar/std"; GIT_WORKSPACE_LOCK_STALE_MS satisfies number;
+import { GIT_WORKSPACE_LOCK_STALE_MS } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof GIT_WORKSPACE_LOCK_STALE_MS, number> = true;
 ```
 Staleness threshold (`600000`, 10 minutes) after which a held fetch lock is broken as orphaned. See [Git workspace](../learn/06-std-patterns.md#git-workspace).
 
 ### `GitWorkspaceError`
 ```ts
-import { GitWorkspaceError, type GitWorkspaceErrorCode } from "telar/std"; GitWorkspaceError satisfies new (code: GitWorkspaceErrorCode, message: string) => Error & { readonly name: string; readonly code: GitWorkspaceErrorCode };
+import { GitWorkspaceError, type GitWorkspaceErrorCode } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: [Eq<ConstructorParameters<typeof GitWorkspaceError>, [code: GitWorkspaceErrorCode, message: string]>, Eq<Flat<GitWorkspaceError>, Flat<Omit<Error, "name"> & { readonly name: string; readonly code: GitWorkspaceErrorCode }>>] = [true, true];
 ```
 Typed refusal (`name: "GitWorkspaceError"`) thrown by [`gitWorkspace`](#gitworkspace) with a [`GitWorkspaceErrorCode`](#gitworkspaceerrorcode) and detail message. See [Git workspace](../learn/06-std-patterns.md#git-workspace).
 
 ### `gitWorkspace`
 ```ts
-import { gitWorkspace, type GitWorkspace, type GitWorkspaceRoots } from "telar/std"; import type { WorldPowers } from "telar/spec"; gitWorkspace satisfies (powers: WorldPowers, roots: GitWorkspaceRoots) => GitWorkspace;
+import { gitWorkspace, type GitWorkspace, type GitWorkspaceRoots } from "telar/std"; import type { WorldPowers } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof gitWorkspace, (powers: WorldPowers, roots: GitWorkspaceRoots) => GitWorkspace> = true;
 ```
 Creates a workspace helper (`prepare`, `remove`) backed by `powers.process` inside `roots`; throws [`GitWorkspaceError`](#gitworkspaceerror) on invalid segments/refs, `WORKSPACE_BUSY`, or failed `git` calls. See [Git workspace](../learn/06-std-patterns.md#git-workspace) and [Granted root](../learn/05-versions-and-queries.md#granted-root).
 
 ### `GitRepo`
 ```ts
-import type { GitRepo } from "telar/std"; export const asGitRepo = (r: GitRepo): { readonly id: string; readonly url: string; readonly base: string } => r;
+import type { GitRepo } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<GitRepo, { readonly id: string; readonly url: string; readonly base: string }> = true;
 ```
 Repository specification passed to `prepare` (`id` bare-repo segment, `origin` `url`, and `base` remote branch). See [Git workspace](../learn/06-std-patterns.md#git-workspace).
 
 ### `GitWorkspaceErrorCode`
 ```ts
-import type { GitWorkspaceErrorCode } from "telar/std"; export const asErrCode = (c: GitWorkspaceErrorCode): "INVALID_SEGMENT" | "INVALID_REF" | "WORKSPACE_BUSY" | "GIT_COMMAND_FAILED" => c;
+import type { GitWorkspaceErrorCode } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<GitWorkspaceErrorCode, "INVALID_SEGMENT" | "INVALID_REF" | "WORKSPACE_BUSY" | "GIT_COMMAND_FAILED"> = true;
 ```
 Union of refusal codes carried by [`GitWorkspaceError`](#gitworkspaceerror). See [Git workspace](../learn/06-std-patterns.md#git-workspace).
 
 ### `GitWorkspaceRoots`
 ```ts
-import type { GitWorkspaceRoots } from "telar/std"; export const asRoots = (r: GitWorkspaceRoots): { readonly repos: string; readonly workspaces: string } => r;
+import type { GitWorkspaceRoots } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<GitWorkspaceRoots, { readonly repos: string; readonly workspaces: string }> = true;
 ```
 Absolute `repos` and `workspaces` root directories inside `powers.roots` passed to [`gitWorkspace`](#gitworkspace). See [Granted root](../learn/05-versions-and-queries.md#granted-root) and [Git workspace](../learn/06-std-patterns.md#git-workspace).
 
 ### `PreparedWorkspace`
 ```ts
-import type { PreparedWorkspace } from "telar/std"; export const asPrepared = (w: PreparedWorkspace): { readonly dir: string; readonly repos: readonly { readonly id: string; readonly dir: string; readonly branch: string }[] } => w;
+import type { PreparedWorkspace } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<PreparedWorkspace, { readonly dir: string; readonly repos: readonly { readonly id: string; readonly dir: string; readonly branch: string }[] }> = true;
 ```
 Return shape of `prepare`, giving the seat directory (`<workspaces>/<seat>`) and each prepared repo's `id`, `dir`, and `branch`. See [Git workspace](../learn/06-std-patterns.md#git-workspace).

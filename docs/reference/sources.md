@@ -131,138 +131,138 @@ QuickJS in `telar` has no `Date` and no `Intl`; use [`parseIsoUtc`](spec-core.md
 
 ### `SourceError`
 ```ts
-import { SourceError } from "telar/spec"; SourceError satisfies new (code: string, message: string) => Error & { readonly name: string; readonly code: string };
+import { SourceError } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: [Eq<ConstructorParameters<typeof SourceError>, [code: string, message: string]>, Eq<Flat<SourceError>, Flat<Omit<Error, "name"> & { readonly name: string; readonly code: string }>>] = [true, true];
 ```
 Typed refusal (`name: "SourceError"`) thrown by a source or [`defineSource`](#definesource) with `code` (such as `INVALID_SOURCE` or `INVALID_INPUT`) and `message`. See [Source](../learn/04-world-and-powers.md#source).
 
 ### `defineSource`
 ```ts
-import { defineSource, type DefineSourceInput, type Source, type SourceEventFields, type SourceId } from "telar/spec"; defineSource satisfies <const Id extends SourceId, Options, const Fields extends SourceEventFields>(input: DefineSourceInput<Id, Options, Fields>) => Source<Id, Options, Fields>;
+import { defineSource, type DefineSourceInput, type Source, type SourceEventFields, type SourceId } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof defineSource, <const Id extends SourceId, Options, const Fields extends SourceEventFields>(input: DefineSourceInput<Id, Options, Fields>) => Source<Id, Options, Fields>> = true;
 ```
 Declares a frozen [`Source`](#source) validating `options`, event fields, and ISO-UTC timestamps synchronously; throws [`SourceError`](#sourceerror) (`INVALID_SOURCE`) on a bad id or async schema. See [Source](../learn/04-world-and-powers.md#source).
 
 ### `isValidSourceId`
 ```ts
-import { isValidSourceId } from "telar/spec"; isValidSourceId satisfies (id: string) => boolean;
+import { isValidSourceId } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof isValidSourceId, (id: string) => boolean> = true;
 ```
 Returns `true` when `id` matches `<namespace>/source/<name>/<v>` (lowercase alphanumeric/hyphens, dotted namespace, positive integer version). See [Source](../learn/04-world-and-powers.md#source).
 
 ### `AnySource`
 ```ts
-import type { AnySource, RunnerOptionValidation, SourceId, SourcePollReply, WorldPowers } from "telar/spec"; export const asAnySource = (s: AnySource): { readonly id: SourceId; readonly eventFields: readonly string[]; readonly admitOptions: (raw: unknown) => RunnerOptionValidation<unknown>; readonly dispatch: (args: unknown, powers: WorldPowers) => SourcePollReply } => s;
+import type { AnySource, RunnerOptionValidation, SourceId, SourcePollReply, WorldPowers } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AnySource, { readonly id: SourceId; readonly eventFields: readonly string[]; readonly admitOptions: (raw: unknown) => RunnerOptionValidation<unknown>; readonly dispatch: (args: unknown, powers: WorldPowers) => SourcePollReply }> = true;
 ```
 Type-erased source contract interface accepted by `defineInstallation({ sources })` and `checkSource`. See [Source](../learn/04-world-and-powers.md#source).
 
 ### `DefineSourceInput`
 ```ts
-import type { DefineSourceInput, SourceEvent, SourceEventData, SourceEventFields, SourceId, SourcePollInput, StandardSchema, WorldPowers } from "telar/spec"; export const asSourceInput = <Id extends SourceId, Options, Fields extends SourceEventFields>(i: DefineSourceInput<Id, Options, Fields>): { readonly id: Id; readonly options: StandardSchema<Options>; readonly event: Fields; readonly poll: (input: SourcePollInput<Options>, powers: WorldPowers) => readonly SourceEvent<SourceEventData<Fields>>[] } => i;
+import type { DefineSourceInput, SourceEvent, SourceEventData, SourcePollInput, StandardSchema, WorldPowers } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type F = { readonly title: StandardSchema<string> }; export const check: Eq<DefineSourceInput<"a/source/s/1", { readonly n: number }, F>, { readonly id: "a/source/s/1"; readonly options: StandardSchema<{ readonly n: number }>; readonly event: F; readonly poll: (input: SourcePollInput<{ readonly n: number }>, powers: WorldPowers) => readonly SourceEvent<SourceEventData<F>>[] }> = true;
 ```
 Declaration input passed to [`defineSource`](#definesource), pairing `id`, `options` schema, `event` field schemas, and `poll`. See [Source](../learn/04-world-and-powers.md#source).
 
 ### `Source`
 ```ts
-import type { AnySource, DefineSourceInput, Source, SourceEventFields, SourceId, StandardSchema } from "telar/spec"; export const asSource = <Id extends SourceId, Options, Fields extends SourceEventFields>(s: Source<Id, Options, Fields>): AnySource & { readonly id: Id; readonly options: StandardSchema<Options>; readonly event: Fields; readonly poll: DefineSourceInput<Id, Options, Fields>["poll"] } => s;
+import type { AnySource, DefineSourceInput, Source, StandardSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; type F = { readonly title: StandardSchema<string> }; export const check: Eq<Flat<Source<"a/source/s/1", { readonly n: number }, F>>, Flat<Omit<AnySource, "id"> & { readonly id: "a/source/s/1"; readonly options: StandardSchema<{ readonly n: number }>; readonly event: F; readonly poll: DefineSourceInput<"a/source/s/1", { readonly n: number }, F>["poll"] }>> = true;
 ```
 Typed source object returned by [`defineSource`](#definesource), preserving `id`, `options`, `event`, and `poll` types alongside [`AnySource`](#anysource) dispatch helpers. See [Source](../learn/04-world-and-powers.md#source).
 
 ### `SourceEvent`
 ```ts
-import type { SourceEvent } from "telar/spec"; export const asEvent = <Data>(e: SourceEvent<Data>): { readonly key: string; readonly at: string; readonly data: Data } => e;
+import type { SourceEvent } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<SourceEvent<{ readonly title: string }>, { readonly key: string; readonly at: string; readonly data: { readonly title: string } }> = true;
 ```
 Single event returned by `poll`, holding its unique deduplication `key`, ISO-UTC instant `at` (`<= now`), and typed `data`. See [Source](../learn/04-world-and-powers.md#source) and [Case](../learn/01-why-telar.md#case).
 
 ### `SourceEventData`
 ```ts
-import type { SourceEventData, SourceEventFields, StandardSchema } from "telar/spec"; export const asEventData = <F extends SourceEventFields>(d: SourceEventData<F>): { readonly [K in keyof F]: F[K] extends StandardSchema<infer O> ? O : never } => d;
+import type { SourceEventData, StandardSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<SourceEventData<{ readonly title: StandardSchema<string> }>, { readonly title: string }> = true;
 ```
 Mapped output type inferring each field's decoded TypeScript type from a [`SourceEventFields`](#sourceeventfields) map. See [Source](../learn/04-world-and-powers.md#source).
 
 ### `SourceEventFields`
 ```ts
-import type { SourceEventFields, StandardSchema } from "telar/spec"; export const asEventFields = (f: SourceEventFields): Readonly<Record<string, StandardSchema>> => f;
+import type { SourceEventFields, StandardSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<SourceEventFields, Readonly<Record<string, StandardSchema>>> = true;
 ```
 Map of event field names to their `StandardSchema` v1 validators merged into opened case data. See [Source](../learn/04-world-and-powers.md#source) and [Schema](../learn/02-protocols-and-needs.md#schema).
 
 ### `SourceChoice`
 ```ts
-import type { AnySource, SourceChoice } from "telar/spec"; export type AsChoice<S extends readonly AnySource[]> = SourceChoice<S>;
+import type { Source, SourceChoice, StandardSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<SourceChoice<readonly [Source<"a/source/s/1", { readonly n: number }, { readonly title: StandardSchema<string> }>]>, { readonly source: "a/source/s/1"; readonly options?: { readonly n: number } | undefined; readonly opens: { readonly protocol: string; readonly data?: (Readonly<Record<string, unknown>> & { readonly title?: never }) | undefined } }> = true;
 ```
 Discriminated union over an installation's declared sources for one `sources.<instance>` entry in `telar.config.ts`, forbidding `opens.data` keys owned by event fields. See [Source](../learn/04-world-and-powers.md#source).
 
 ### `SourceEventIssue`
 ```ts
-import type { SourceEventIssue } from "telar/spec"; export const asEventIssue = (i: SourceEventIssue): { readonly key: string; readonly message: string } => i;
+import type { SourceEventIssue } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<SourceEventIssue, { readonly key: string; readonly message: string }> = true;
 ```
 Validation error entry inside [`SourcePollReply`](#sourcepollreply) identifying an invalid polled event by `key` and `message`. See [Source](../learn/04-world-and-powers.md#source).
 
 ### `SourceFieldsOf`
 ```ts
-import type { SourceFieldsOf } from "telar/spec"; export type AsFieldsOf<S> = SourceFieldsOf<S>;
+import type { Source, SourceFieldsOf, StandardSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<SourceFieldsOf<Source<"a/source/s/1", { readonly n: number }, { readonly title: StandardSchema<string> }>>, "title"> = true;
 ```
 Extracts the string union of declared event field keys from a [`Source`](#source) type. See [Source](../learn/04-world-and-powers.md#source).
 
 ### `SourceIdOf`
 ```ts
-import type { SourceIdOf } from "telar/spec"; export type AsIdOf<S> = SourceIdOf<S>;
+import type { Source, SourceIdOf, StandardSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<SourceIdOf<Source<"a/source/s/1", { readonly n: number }, { readonly title: StandardSchema<string> }>>, "a/source/s/1"> = true;
 ```
 Extracts the literal [`SourceId`](#sourceid) string type from a [`Source`](#source) type. See [Source](../learn/04-world-and-powers.md#source).
 
 ### `SourceOptionsOf`
 ```ts
-import type { SourceOptionsOf } from "telar/spec"; export type AsOptsOf<S> = SourceOptionsOf<S>;
+import type { Source, SourceOptionsOf, StandardSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<SourceOptionsOf<Source<"a/source/s/1", { readonly n: number }, { readonly title: StandardSchema<string> }>>, { readonly n: number }> = true;
 ```
 Extracts the decoded options type from a [`Source`](#source)'s `options` `StandardSchema`. See [Source](../learn/04-world-and-powers.md#source).
 
 ### `SourcesConfig`
 ```ts
-import type { AnySource, SourceChoice, SourcesConfig } from "telar/spec"; export const asSourcesCfg = <S extends readonly AnySource[]>(c: SourcesConfig<S>): Readonly<Record<string, SourceChoice<S>>> => c;
+import type { Source, SourceChoice, SourcesConfig, StandardSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type S = readonly [Source<"a/source/s/1", { readonly n: number }, { readonly title: StandardSchema<string> }>]; export const check: Eq<SourcesConfig<S>, Readonly<Record<string, SourceChoice<S>>>> = true;
 ```
 Readonly map of named source instances to [`SourceChoice`](#sourcechoice) entries in team configuration. See [Source](../learn/04-world-and-powers.md#source) and [Instance](../learn/05-versions-and-queries.md#instance).
 
 ### `SourceId`
 ```ts
-import type { SourceId } from "telar/spec"; export const asSourceId = (id: SourceId): `${string}/source/${string}/${number}` => id;
+import type { SourceId } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<SourceId, `${string}/source/${string}/${number}`> = true;
 ```
 Template literal string type `<namespace>/source/<name>/<v>` identifying a declared source. See [Source](../learn/04-world-and-powers.md#source).
 
 ### `SourceLast`
 ```ts
-import type { SourceLast } from "telar/spec"; export const asLast = (l: SourceLast): { readonly key: string; readonly at: string } => l;
+import type { SourceLast } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<SourceLast, { readonly key: string; readonly at: string }> = true;
 ```
 Cursor pointing to the newest event (`key` and canonical ISO-UTC `at`) already opened on the trail for a source instance. See [Source](../learn/04-world-and-powers.md#source) and [Trail](../learn/01-why-telar.md#trail).
 
 ### `SourcePollInput`
 ```ts
-import type { SourceLast, SourcePollInput } from "telar/spec"; export const asPollInput = <O>(i: SourcePollInput<O>): { readonly now: string; readonly last?: SourceLast; readonly options: O } => i;
+import type { SourceLast, SourcePollInput } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<SourcePollInput<{ readonly n: number }>, { readonly now: string; readonly last?: SourceLast; readonly options: { readonly n: number } }> = true;
 ```
 Argument object passed to `Source.poll` with the pass clock `now`, optional [`SourceLast`](#sourcelast) cursor, and decoded `options`. See [Source](../learn/04-world-and-powers.md#source).
 
 ### `SourcePollReply`
 ```ts
-import type { SourceEvent, SourceEventIssue, SourcePollReply } from "telar/spec"; export const asPollReply = (r: SourcePollReply): { readonly events: readonly SourceEvent<Readonly<Record<string, unknown>>>[]; readonly invalid: readonly SourceEventIssue[] } => r;
+import type { SourceEvent, SourceEventIssue, SourcePollReply } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<SourcePollReply, { readonly events: readonly SourceEvent<Readonly<Record<string, unknown>>>[]; readonly invalid: readonly SourceEventIssue[] }> = true;
 ```
 Validated output of `AnySource.dispatch`, separating canonical valid `events` from rejected `invalid` event issues. See [Source](../learn/04-world-and-powers.md#source).
 
 ### `SCHEDULE_SOURCE_ID`
 ```ts
-import { SCHEDULE_SOURCE_ID } from "telar/std"; SCHEDULE_SOURCE_ID satisfies "telar.std/source/schedule/1";
+import { SCHEDULE_SOURCE_ID } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof SCHEDULE_SOURCE_ID, "telar.std/source/schedule/1"> = true;
 ```
 Constant source identifier `"telar.std/source/schedule/1"` for [`schedule`](#schedule). See [Source](../learn/04-world-and-powers.md#source).
 
 ### `schedule`
 ```ts
-import { schedule, type SCHEDULE_SOURCE_ID, type ScheduleOptions } from "telar/std"; import type { Source, StandardSchema } from "telar/spec"; schedule satisfies Source<typeof SCHEDULE_SOURCE_ID, ScheduleOptions, { readonly slot: StandardSchema<string> }>;
+import { schedule, type SCHEDULE_SOURCE_ID, type ScheduleOptions } from "telar/std"; import type { Source, StandardSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof schedule, Source<typeof SCHEDULE_SOURCE_ID, ScheduleOptions, { readonly slot: StandardSchema<string> }>> = true;
 ```
 Standard polling-cadence and IANA calendar-ritual source emitting `{ slot }` events; collapses missed slots to the latest one. See [Source](../learn/04-world-and-powers.md#source).
 
 ### `ScheduleDay`
 ```ts
-import type { ScheduleDay } from "telar/std"; export const asDay = (d: ScheduleDay): "sun" | "mon" | "tue" | "wed" | "thu" | "fri" | "sat" => d;
+import type { ScheduleDay } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ScheduleDay, "sun" | "mon" | "tue" | "wed" | "thu" | "fri" | "sat"> = true;
 ```
 Three-letter lowercase weekday union accepted in [`ScheduleOptions`](#scheduleoptions)'s `on` array. See [Source](../learn/04-world-and-powers.md#source).
 
 ### `ScheduleOptions`
 ```ts
-import type { ScheduleDay, ScheduleOptions } from "telar/std"; export const asScheduleOpts = (o: ScheduleOptions): { readonly every: string } | { readonly at: string; readonly tz: string; readonly on?: readonly ScheduleDay[] } => o;
+import type { ScheduleDay, ScheduleOptions } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ScheduleOptions, { readonly every: string } | { readonly at: string; readonly tz: string; readonly on?: readonly ScheduleDay[] }> = true;
 ```
 Options union for [`schedule`](#schedule): either `{ every: "<n>m" | "<n>h" }` or `{ at: "HH:MM", tz, on? }`. See [Source](../learn/04-world-and-powers.md#source).
