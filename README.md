@@ -204,7 +204,7 @@ Every verb runs from any directory. It finds its instance from `-i`/`--instance`
 
 - [docs/README.md](docs/README.md) is the documentation index (Quick starts, Learn, Guides, and Reference).
 - [GLOSSARY.md](GLOSSARY.md) defines core concepts and vocabulary.
-- [docs/what-you-can-build.md](docs/what-you-can-build.md) explains patterns built on the three needs.
+- [docs/learn/06-std-patterns.md](docs/learn/06-std-patterns.md) explains standard patterns built on the three needs.
 - [docs/reference/lock.md](docs/reference/lock.md) describes `telar.lock/1`, what it pins, and which verb writes it.
 - [docs/reference/host.md](docs/reference/host.md) describes `telar host` live reload, auto-adoption, liveness reporting, and running the host under launchd, systemd, or cron.
 - [docs/reference/runners.md](docs/reference/runners.md) describes the runner shape, `telar.std/runner/claude-code/1`, typing chain, and refusals.

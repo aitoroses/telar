@@ -1,0 +1,136 @@
+# 05. Versions and queries
+
+Running an [installation](01-why-telar.md#installation) over weeks creates four operational problems: separating durable state from personal configuration, changing rules while [cases](01-why-telar.md#case) are still open, reading metrics from the [trail](01-why-telar.md#trail) without mutating it, and testing protocol behavior before deployment.
+
+## Instance
+
+An **instance** is one [installation](01-why-telar.md#installation) running on one machine under the name its configuration gives ([ADR 0051](../adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)).
+
+Each instance owns four XDG folders separated by durability: `config` (registration pointing to the configuration directory), `share` (durable `trail.sqlite` and `artifacts/`), `state` (regenerable locks, logs, runner state, and installation-owned directories), and `cache` (downloaded installation bundles). Deleting `state` while no host runs loses no fact.
+
+## Home Repo
+
+A **Home Repo** is a person's own repository of context ([ADR 0042](../adr/0042-a-team-writes-telar-config-ts-and-telar-locks-and-homes-the-installation.md), [ADR 0051](../adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)).
+
+It holds `telar.config.ts` and `telar.lock` ([The lock](../reference/lock.md)) beside the person's instructions, docs, and skills. `telar` reads the Home Repo and never writes its instructions. A CLI verb finds its [instance](#instance) from `-i`/`--instance`, `TELAR_SEAT`, a [runner](04-world-and-powers.md#runner)'s declared identity, `telar.config.ts` walking up from the working directory, or `telar use`.
+
+## Granted root
+
+A **granted root** is a folder under an [instance](#instance)'s `state/<name>/roots/` directory that `telar` grants to the [installation](01-why-telar.md#installation) and its [runners](04-world-and-powers.md#runner) ([ADR 0051](../adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)).
+
+The `process` and `files` [powers](04-world-and-powers.md#powers-and-grants) may work inside granted roots listed under `roster.grants[<namespace>].roots`, and the host passes each granted root's absolute path in `powers.roots`. What an installation stores there, such as worktrees or scratch files, belongs to the installation rather than to `telar`.
+
+## Version
+
+A **version** is one state of an [installation](01-why-telar.md#installation)'s spec, named by the SHA-256 content hash of its canonical JSON, split into two parts ([ADR 0008](../adr/0008-a-version-is-a-content-hash-and-open-cases-end-on-theirs.md), [ADR 0009](../adr/0009-a-version-has-a-cases-part-and-a-roster-part.md)):
+
+- **Cases part** ([protocols](01-why-telar.md#protocol), [classes](02-protocols-and-needs.md#class), [schemas](02-protocols-and-needs.md#schema), [effects](02-protocols-and-needs.md#effect)): every fact on the [trail](01-why-telar.md#trail) carries its cases hash, and an open [case](01-why-telar.md#case) finishes on the version it started on unless migrated.
+- **Roster part** (seating, caps, and [grants](04-world-and-powers.md#powers-and-grants)): applies to every open case at once so revoking a grant or changing a seat reaches active work immediately.
+
+An installation's optional live `rules` sit outside both hashes, stored once in the trail's rules-artifact table ([Trail](../reference/trail.md#storage-and-tables)) and tracked by `rules-adopted` facts so every case sees the current rules immediately.
+
+<details>
+<summary>Aside: open-case version pinning and live reload</summary>
+
+Before each pass, `telar host` checks whether `telar.config.ts` or `telar.lock` changed on disk ([Running the host](../reference/host.md#live-reload-and-auto-adoption)). When compatible with every open case, it adopts the new `(cases, roster, rules)` tuple automatically. Existing open cases stay pinned to their starting cases version until they close, while new cases start on the newly adopted version. Incompatible changes (such as altering a [send hook](03-roles-seats-and-views.md#send-hook) or displacing an active seat with no cleanup route) refuse with `ADOPTION_REFUSED` and leave the trail unchanged.
+
+</details>
+
+## Migration
+
+A **migration** moves open [cases](01-why-telar.md#case) from the previous [version](#version) to the next, mapping each old state to a new state and each case's data to its new [schema](02-protocols-and-needs.md#schema) ([ADR 0008](../adr/0008-a-version-is-a-content-hash-and-open-cases-end-on-theirs.md)).
+
+A migration must be total or it is refused, and it is removed once no open case remains on the previous version.
+
+## Adoption
+
+**Adoption** makes a [version](#version) govern new [cases](01-why-telar.md#case) by recording `spec-adopted` on the [trail](01-why-telar.md#trail) ([ADR 0008](../adr/0008-a-version-is-a-content-hash-and-open-cases-end-on-theirs.md)).
+
+`telar host` auto-adopts compatible configuration changes from the [Home Repo](#home-repo), and `telar check` previews compatibility beforehand. Reverting an adoption sends new cases back to the previous version. Cases already open on the newer version finish on it so no backward migration is needed.
+
+## Query
+
+A **query** reads an [instance](#instance)'s [trail](01-why-telar.md#trail) ([Trail](../reference/trail.md)) through a single read-only SQL `SELECT` statement with a synchronous Standard Schema v1 row decoder ([ADR 0038](../adr/0038-telar-runs-the-queries-an-installation-declares.md)).
+
+Declare a query with [`defineQuery`](../reference/queries.md) and list it in the installation. Queries can read [`facts`](../reference/trail.md#facts) and spec-artifact tables ([Trail](../reference/trail.md#storage-and-tables)) alongside the computed [read-model tables](../reference/queries.md#the-read-model) (cases, debts, and clock). When run under a [seat](03-roles-seats-and-views.md#seat), a query sees only the cases permitted by that seat's [view](03-roles-seats-and-views.md#view) ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md)).
+
+```ts
+import { defineQuery, type QueryRowSchema, type StandardSchema } from "telar/spec";
+
+const nonEmpty: StandardSchema<string> = {
+  "~standard": {
+    version: 1,
+    vendor: "acme",
+    validate: (raw) =>
+      typeof raw === "string" && raw.length > 0
+        ? { value: raw }
+        : { issues: [{ message: "must be non-empty" }] },
+  },
+};
+
+const countRow: QueryRowSchema<{ readonly total: number }> = {
+  "~standard": {
+    version: 1,
+    vendor: "acme",
+    validate: (raw) => {
+      const total: unknown =
+        typeof raw === "object" && raw !== null ? Reflect.get(raw, "total") : undefined;
+      return typeof total === "number"
+        ? { value: { total } }
+        : { issues: [{ path: ["total"], message: "expected a number" }] };
+    },
+  },
+};
+
+export const factsByKind = defineQuery({
+  name: "facts-by-kind",
+  args: { kind: { schema: nonEmpty, description: "fact kind such as case-opened" } },
+  sql: "SELECT COUNT(*) AS total FROM facts WHERE kind = :kind",
+  row: countRow,
+});
+```
+
+## Scenario
+
+A **scenario** is an executable test authored in TypeScript with `telar/scenario` and compiled to `telar.scenario/1` data ([ADR 0016](../adr/0016-scenarios-are-written-in-code-and-run-as-data.md)).
+
+A scenario pairs a compiled spec with a declarative fake [world](04-world-and-powers.md#world). It drives core inputs (opening cases, binding seats, submitting answers, injecting world events, advancing the clock, and cancelling cases), asserts exact states, phases, [debts](03-roles-seats-and-views.md#debt), and trail facts, and replays the resulting [trail](01-why-telar.md#trail) automatically at the end.
+
+```ts
+import { scenario } from "telar/scenario";
+import { compile, installation, protocol, role, step, type TelarSpecV1 } from "telar/spec";
+
+const lead = role("lead", { view: "all" });
+const task = protocol("task", {
+  data: {},
+  states: ["open", "done"],
+  start: "open",
+  final: ["done"],
+  steps: [step("finish", { from: "open", to: "done" })],
+});
+
+const spec: TelarSpecV1 = compile(
+  installation({
+    name: "demo",
+    roles: [lead],
+    classes: [],
+    root: task,
+    protocols: [task],
+    roster: { seating: {}, caps: {}, grants: {} },
+  }),
+);
+
+export const taskCloses = scenario({
+  id: "demo/task-closes",
+  title: "opening a task closes it immediately",
+  stories: ["story-1"],
+  spec,
+  world: { clockStart: "2026-01-01T00:00:00Z" },
+})
+  .open("$t", { protocol: task, data: {} }, { expect: { states: { $t: "done" }, phases: { $t: "closed" } } })
+  .build();
+```
+
+## What this unlocks
+
+You now hold the full engine, world, and operations model. Next, [06. Standard patterns](06-std-patterns.md) shows the reusable `telar/std` building blocks built on top of `telar/spec`.

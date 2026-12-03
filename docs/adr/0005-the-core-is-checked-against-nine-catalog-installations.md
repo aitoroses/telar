@@ -20,4 +20,4 @@ On 2026-11-27 the User (Aitor) chose nine installations the core must be able to
 
 Each is written as an executable spec, the minimum that proves its difference, with a fiche on top (roles, work, world, trail, human interface, measures), run by `just check`. One the core cannot express yet stays, with its gaps as tests that fail until the core gains the power. When the catalog closed (telar-proto#19), installation 04 ran whole and the others named 11 gaps as expected failures, the core's first work list. The catalog directory is `catalog/`, not `cases/`, because case is a core word.
 
-The possible uses are also documented for adopters (decision 33): [What you can build with telar](../what-you-can-build.md).
+The possible uses are also documented for adopters (decision 33): [Standard patterns](../learn/06-std-patterns.md).

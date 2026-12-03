@@ -15,6 +15,9 @@ Read in order. Each page introduces concepts using only concepts from earlier pa
 - [01. Why telar](learn/01-why-telar.md) — installations, trails, cases, protocols, and steps.
 - [02. Protocols and needs](learn/02-protocols-and-needs.md) — schemas, contracts, roles, classes, needs, effects, actions, bounds, and refs.
 - [03. Roles, seats, and views](learn/03-roles-seats-and-views.md) — seats, debts, views, messages, acknowledgments, and send hooks.
+- [04. World and powers](learn/04-world-and-powers.md) — world, powers and grants, observers, evaluators, sources, runners, revert, and release.
+- [05. Versions and queries](learn/05-versions-and-queries.md) — instances, Home Repos, granted roots, versions, migrations, adoption, queries, and scenarios.
+- [06. Standard patterns](learn/06-std-patterns.md) — verdicts, readings, judgments, briefs, plans, and Git workspaces.
 
 ## Guides
 
