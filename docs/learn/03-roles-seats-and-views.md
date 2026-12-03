@@ -70,10 +70,10 @@ A **message** is a fact of the [trail](01-why-telar.md#trail) addressed to a [ro
 An **acknowledgment** is a receipt obligation declared on a [message](#message) with `ack`:
 
 - `ack.none()`: no receipt is owed.
-- `ack.read({ within, onMiss })`: the target [seat](#seat) must mark the message read before the deadline.
-- `ack.answer({ shape, within, onMiss })`: opens a message [debt](#debt) payable by the target role before the deadline. The receipt outlives the case if the case closes first ([ADR 0031](../adr/0031-an-ack-is-a-debt-on-a-message-and-a-miss-is-judged-on-the-clock.md)).
+- `ack.read({ within, onMiss })`: the target [seat](#seat) must mark the message read at or before the deadline.
+- `ack.answer({ shape, within, onMiss })`: opens a message [debt](#debt) payable by the target role at or before the deadline. The receipt outlives the case if the case closes first ([ADR 0031](../adr/0031-an-ack-is-a-debt-on-a-message-and-a-miss-is-judged-on-the-clock.md)).
 
-Deadlines are judged on the batch clock. Each miss records `ack-missed` and runs its `onMiss` actions in order, such as `redeliver()` or `openOnMiss`.
+Deadlines are judged on the batch clock, and a receipt arriving at or before the deadline meets the obligation. A miss triggers only strictly after the deadline (`deadline < at`), recording `ack-missed` and running the single `onMiss` action for that missed attempt (such as `redeliver()` or `openOnMiss`), advancing through `onMiss` one action per miss.
 
 ## Send hook
 
@@ -132,4 +132,4 @@ export function checkSend(rawArgs: unknown): SendVerdict {
 
 ## What this unlocks
 
-You now hold the core model of cases, protocols, needs, seats, views, and messages. Put it into practice with [Work as a seat](../quickstart/work-as-a-seat.md) or inspect how the runtime drives installations in [Running the host](../reference/host.md).
+You now hold the core model of cases, protocols, needs, seats, views, and messages. Next, [04. World and powers](04-world-and-powers.md) explains how an installation reads and changes the outside world under grants.
