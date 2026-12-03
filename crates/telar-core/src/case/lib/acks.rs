@@ -1,6 +1,8 @@
 use super::answer::{AdmittedAnswer, check_answer};
 use super::delivery::{AckStatus, RecordedMessage, checked_hook_verdict, queue_message_deliveries};
-use super::effects::{PendingEffect, admit_child_open_data};
+use super::effects::{
+    ChildOpenPolicy, ChildOpenTarget, EffectProblem, PendingEffect, resolve_child_open,
+};
 use super::engine_errors::EngineError;
 use super::engine_ops::check_receipt_case_and_seat;
 use super::engine_stager::{StagedBatch, Stager};
@@ -118,7 +120,7 @@ fn miss_open_effect(
     table: &CaseTable,
     (case_id, msg, attempt): (&CaseId, &RecordedMessage, Attempt),
     action: &MissAction,
-    (spec, validators): (&CasesSpec, &ValidatorRegistry),
+    (spec, validators, policy): (&CasesSpec, &ValidatorRegistry, ChildOpenPolicy<'_>),
 ) -> Result<Option<PendingEffect>, ReplayError> {
     let MissAction::Open {
         protocol,
@@ -128,33 +130,42 @@ fn miss_open_effect(
     else {
         return Ok(None);
     };
-    let target = proto_for(spec, protocol)?;
+    let _ = proto_for(spec, protocol)?;
     let data = resolve_miss_open_data(msg, case_id, data_map);
     let parent = nearest_open(table, case_id);
+    let target = ChildOpenTarget {
+        parent_proto: None,
+        protocol,
+        for_role,
+        scope_field: None,
+    };
     let (case_id, message) = (case_id.clone(), msg.fact_id.clone());
-    Ok(Some(
-        match admit_child_open_data(target, data, &table.cases, (spec, validators)) {
-            Ok(admitted) => PendingEffect::OpenForMiss {
+    match resolve_child_open(&target, data, &table.cases, (spec, validators), policy) {
+        Ok((spec_version, data, _)) => Ok(Some(PendingEffect::OpenForMiss {
+            spec_version,
+            case_id,
+            message,
+            attempt,
+            parent,
+            protocol: protocol.clone(),
+            for_role: for_role.clone(),
+            data,
+        })),
+        Err(EffectProblem::ChildOpen(problem)) => {
+            let (code, problem) = problem.refusal();
+            Ok(Some(PendingEffect::MissOpenRefused {
                 case_id,
                 message,
                 attempt,
-                parent,
-                protocol: protocol.clone(),
-                for_role: for_role.clone(),
-                data: admitted.into_inner(),
-            },
-            Err(problem) => {
-                let (code, problem) = problem.refusal();
-                PendingEffect::MissOpenRefused {
-                    case_id,
-                    message,
-                    attempt,
-                    code: NonEmptyString::fallback_non_empty(code, "OPEN_REFUSED"),
-                    problems: vec![NonEmptyString::fallback_non_empty(&problem, code)],
-                }
-            }
-        },
-    ))
+                code: NonEmptyString::fallback_non_empty(code, "OPEN_REFUSED"),
+                problems: vec![NonEmptyString::fallback_non_empty(&problem, code)],
+            }))
+        }
+        Err(EffectProblem::Unjustified(reason)) => Err(ReplayError::UnjustifiedAckFact {
+            kind: String::from("ack-missed"),
+            reason,
+        }),
+    }
 }
 
 fn nearest_open(table: &CaseTable, from: &CaseId) -> CaseId {
@@ -177,7 +188,7 @@ struct MissPlan {
 fn plan_miss(
     table: &CaseTable,
     artifacts: &Artifacts,
-    seams: (&CasesSpec, &ValidatorRegistry),
+    seams: (&CasesSpec, &ValidatorRegistry, ChildOpenPolicy<'_>),
     at: TimestampMs,
     fact: &Fact,
 ) -> Result<MissPlan, ReplayError> {
@@ -214,7 +225,7 @@ fn plan_miss(
 pub(super) fn apply_ack_missed(
     table: &mut CaseTable,
     artifacts: &Artifacts,
-    seams: (&CasesSpec, &ValidatorRegistry),
+    seams: (&CasesSpec, &ValidatorRegistry, ChildOpenPolicy<'_>),
     at: TimestampMs,
     fact: &Fact,
 ) -> Result<(), ReplayError> {
@@ -427,6 +438,7 @@ pub(super) fn stage_message_ack(
 
 pub(super) fn verify_miss_open(
     table: &mut CaseTable,
+    spec: &CasesSpec,
     proto: &ProtocolSpec,
     fact: &Fact,
 ) -> Result<(), ReplayError> {
@@ -446,6 +458,7 @@ pub(super) fn verify_miss_open(
     };
     let refuse = || unjustified(fact, "does not match the pending miss open");
     let Some(PendingEffect::OpenForMiss {
+        spec_version: owed_spec,
         message: owed_message,
         attempt: owed_attempt,
         parent: owed_parent,
@@ -457,8 +470,13 @@ pub(super) fn verify_miss_open(
     else {
         return Err(refuse());
     };
-    let same = (&owed_message, owed_attempt, &owed_protocol, &owed_data)
-        == (message, *attempt, protocol, data);
+    let same = (
+        &owed_spec,
+        &owed_message,
+        owed_attempt,
+        &owed_protocol,
+        &owed_data,
+    ) == (spec.cases_hash(), message, *attempt, protocol, data);
     let shape = parent.as_ref().is_none_or(|p| *p == owed_parent)
         && scope.is_none()
         && *tracks_delivery

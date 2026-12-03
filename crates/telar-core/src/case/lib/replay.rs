@@ -163,7 +163,12 @@ pub(super) fn apply_replay_batches(
             .last()
             .map(|entry| entry.spec_version().clone())
             .or(legacy_active);
-        let version = batch_version(reducer.artifacts(), batch)?;
+        let version = batch_version(
+            reducer.artifacts(),
+            reducer.table(),
+            (reducer.adopted_spec(), validators),
+            batch,
+        )?;
         let restaged = restage_batch(
             (reducer, counters, version),
             batch,
@@ -181,7 +186,7 @@ pub(super) fn apply_replay_batches(
         let mut memo = recorded_answers(batch)?;
         let mut answers = BatchEvaluator::new(&mut plugins, &mut memo);
         for entry in batch {
-            reducer.apply_entry(entry, validators, &mut answers)?;
+            reducer.apply_entry(entry, validators, &mut answers, version)?;
         }
         if let Some(last) = batch.last() {
             reducer.verify_batch_complete(last.batch_id(), (validators, &mut answers))?;
