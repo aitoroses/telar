@@ -18,8 +18,11 @@ Read the granted `repos` and `workspaces` paths from `powers.roots` ([Powers](..
 // fold-start
 import { defineRunner, RunnerError, type StandardSchema, type WorldPowers } from "telar/spec";
 import { gitWorkspace, type GitWorkspaceRoots } from "telar/std";
-const emptyOptions: StandardSchema<Record<string, never>> = {
-  "~standard": { version: 1, vendor: "acme", validate: (raw) => (raw === undefined || (typeof raw === "object" && raw !== null && !Array.isArray(raw) && Object.keys(raw).length === 0) ? { value: {} } : { issues: [{ message: "takes no options" }] }) },
+const codeOptions: StandardSchema<{ readonly repoUrl: string }> = {
+  "~standard": { version: 1, vendor: "acme", validate: (raw) => {
+    const repoUrl: unknown = typeof raw === "object" && raw !== null ? Reflect.get(raw, "repoUrl") : undefined;
+    return typeof repoUrl === "string" && repoUrl.length > 0 ? { value: { repoUrl } } : { issues: [{ path: ["repoUrl"], message: "repoUrl required" }] };
+  } },
 };
 // fold-end
 function rootsFrom(powers: WorldPowers): GitWorkspaceRoots {
@@ -28,10 +31,10 @@ function rootsFrom(powers: WorldPowers): GitWorkspaceRoots {
   return { repos, workspaces };
 }
 export const codeRunner = defineRunner({
-  id: "acme/runner/code/1", options: emptyOptions,
-  wake({ seat, prompt, ref }, powers) {
+  id: "acme/runner/code/1", options: codeOptions,
+  wake({ seat, prompt, ref, options }, powers) {
     const workspace = gitWorkspace(powers, rootsFrom(powers)).prepare({
-      seat: seat.seat, branch: `acme/${seat.seat}`, repos: [{ id: "app", url: "https://github.com/acme/app.git", base: "main" }],
+      seat: seat.seat, branch: `acme/${seat.seat}`, repos: [{ id: "app", url: options.repoUrl, base: "main" }],
     });
     const repo = workspace.repos[0];
     if (repo === undefined) throw new RunnerError("WORKSPACE_EMPTY", "missing prepared repo");
@@ -59,11 +62,12 @@ Declare `capabilities: ["process"]`, spread [`GIT_WORKSPACE_GRANT`](../reference
 
 ```ts
 // fold-start
-import { defineClass, defineInstallation, installation, protocol, role, step, type AnyRunner } from "telar/spec";
+import { answer, contract, defineClass, defineInstallation, installation, protocol, role, step, t, type AnyRunner } from "telar/spec";
 import { GIT_WORKSPACE_GRANT } from "telar/std";
 const builder = role("builder", { view: "all" });
 const ops = defineClass("ops", { authorized: [builder] });
-const task = protocol("task", { data: {}, states: ["open", "done"], start: "open", final: ["done"], steps: [step("close", { from: "open", to: "done" })] });
+const done = contract("done", { note: t.string({ nonEmpty: true }) });
+const task = protocol("task", { data: {}, states: ["open", "done"], start: "open", final: ["done"], steps: [step("close", { from: "open", to: "done", needs: [answer(builder, done)] })] });
 // fold-end
 export const wireAcme = (runner: AnyRunner) => defineInstallation({
   name: "acme", capabilities: ["process"], runners: [runner],
@@ -86,13 +90,17 @@ Save `installation.ts` with `codeRunner`, `GIT_WORKSPACE_GRANT`, the granted roo
 
 ```ts
 // fold-start
-import { defineClass, defineInstallation, defineRunner, installation, protocol, role, RunnerError, step, type StandardSchema, type WorldPowers } from "telar/spec";
+import { answer, contract, defineClass, defineInstallation, defineRunner, installation, protocol, role, RunnerError, step, t, type StandardSchema, type WorldPowers } from "telar/spec";
 import { GIT_WORKSPACE_GRANT, gitWorkspace, type GitWorkspaceRoots } from "telar/std";
 const builder = role("builder", { view: "all" });
 const ops = defineClass("ops", { authorized: [builder] });
-const task = protocol("task", { data: {}, states: ["open", "done"], start: "open", final: ["done"], steps: [step("close", { from: "open", to: "done" })] });
-const emptyOptions: StandardSchema<Record<string, never>> = {
-  "~standard": { version: 1, vendor: "acme", validate: (raw) => (raw === undefined || (typeof raw === "object" && raw !== null && !Array.isArray(raw) && Object.keys(raw).length === 0) ? { value: {} } : { issues: [{ message: "takes no options" }] }) },
+const done = contract("done", { note: t.string({ nonEmpty: true }) });
+const task = protocol("task", { data: {}, states: ["open", "done"], start: "open", final: ["done"], steps: [step("close", { from: "open", to: "done", needs: [answer(builder, done)] })] });
+const codeOptions: StandardSchema<{ readonly repoUrl: string }> = {
+  "~standard": { version: 1, vendor: "acme", validate: (raw) => {
+    const repoUrl: unknown = typeof raw === "object" && raw !== null ? Reflect.get(raw, "repoUrl") : undefined;
+    return typeof repoUrl === "string" && repoUrl.length > 0 ? { value: { repoUrl } } : { issues: [{ path: ["repoUrl"], message: "repoUrl required" }] };
+  } },
 };
 const rootsFrom = (powers: WorldPowers): GitWorkspaceRoots => {
   const [repos, workspaces] = [powers.roots["repos"], powers.roots["workspaces"]];
@@ -101,10 +109,10 @@ const rootsFrom = (powers: WorldPowers): GitWorkspaceRoots => {
 };
 // fold-end
 export const codeRunner = defineRunner({
-  id: "acme/runner/code/1", options: emptyOptions,
-  wake({ seat, prompt, ref }, powers) {
+  id: "acme/runner/code/1", options: codeOptions,
+  wake({ seat, prompt, ref, options }, powers) {
     const workspace = gitWorkspace(powers, rootsFrom(powers)).prepare({
-      seat: seat.seat, branch: `acme/${seat.seat}`, repos: [{ id: "app", url: "https://github.com/acme/app.git", base: "main" }],
+      seat: seat.seat, branch: `acme/${seat.seat}`, repos: [{ id: "app", url: options.repoUrl, base: "main" }],
     });
     const repo = workspace.repos[0];
     if (repo === undefined) throw new RunnerError("WORKSPACE_EMPTY", "missing prepared repo");
@@ -136,14 +144,31 @@ export const acme = defineInstallation({
 export const { declare, call } = acme;
 ```
 
-Initialize `telar.config.ts`, check it with [`telar check`](../reference/cli.md#telar-check), and run one pass with [`telar host`](../reference/cli.md#telar-host):
+Create a local `origin` repo and `bin/agent` stub, configure `telar.config.ts` with an initial `task`, validate with [`telar check`](../reference/cli.md#telar-check), wake the seat with [`telar host`](../reference/cli.md#telar-host), and verify both the active seat with [`telar status`](../reference/cli.md#telar-status) and the checked-out worktree branch (`acme/s-000001`):
 
 ```sh
+git init -q -b main origin
+git -C origin -c user.name=demo -c user.email=demo@example.test commit -q --allow-empty -m init
+mkdir -p bin
+cat <<'EOF' > bin/agent
+#!/bin/sh
+case "$1" in
+  spawn) printf '{"id":"thread-1"}\n' ;;
+  tell) printf '{"id":"%s"}\n' "$2" ;;
+  poll) printf '{"state":"idle"}\n' ;;
+esac
+EOF
+chmod +x bin/agent
 telar init ./installation.ts
-cat <<'EOF' > telar.config.ts
+cat <<EOF > telar.config.ts
 import { "acme" as installation } from "./installation.ts";
-export default installation.config({ name: "acme", seating: { runner: "acme/runner/code/1" } });
+export default {
+  ...installation.config({ name: "acme", seating: { runner: "acme/runner/code/1", options: { repoUrl: "$PWD/origin" } } }),
+  initialCases: [{ kind: "open", protocol: "task", data: {} }],
+};
 EOF
 telar check
-telar host --once
+PATH="$PWD/bin:$PATH" telar host --once
+telar status --all --json
+git -C "${XDG_STATE_HOME:-$HOME/.local/state}/telar/acme/roots/workspaces/s-000001/app" branch --show-current
 ```

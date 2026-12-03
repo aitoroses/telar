@@ -159,16 +159,20 @@ export const demo = defineInstallation({
 export const { declare, call } = demo;
 ```
 
-Initialize `telar.config.ts`, run [`telar test`](../reference/cli.md#telar-test), query a live trail created by [`telar host`](../reference/cli.md#telar-host) with [`telar query`](../reference/cli.md#telar-query), and run `query.test.ts`. See [Refusal codes](../reference/queries.md#refusal-codes) for query refusal codes.
+Initialize `telar.config.ts`, keep manual seating for `reviewer` with one initial `request`, run [`telar test`](../reference/cli.md#telar-test), open and close the live case with [`telar host`](../reference/cli.md#telar-host) and [`telar answer`](../reference/cli.md#telar-answer), query the trail with [`telar query`](../reference/cli.md#telar-query), and run `query.test.ts`. See [Refusal codes](../reference/queries.md#refusal-codes) for query refusal codes.
 
 ```sh
 telar init ./installation.ts
 cat <<'EOF' > telar.config.ts
 import { "demo" as installation } from "./installation.ts";
-export default installation.config({ name: "demo" });
+export default {
+  ...installation.config({ name: "demo", seating: { roles: { reviewer: { manual: true } } } }),
+  initialCases: [{ kind: "open", protocol: "request", data: { title: "Ship v1" } }],
+};
 EOF
 telar test
 telar host --once
+printf '{"approved":true,"note":"Ready"}' | telar answer c-000001 - --seat s-000001
 telar query closed-by-protocol
 telar query closed-of request
 node --input-type=module -e 'import { closedOf } from "./installation.ts"; import { proveClosedOf } from "./query.test.ts"; proveClosedOf(closedOf);'

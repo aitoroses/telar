@@ -15,11 +15,12 @@ List [`claudeCodeRunner`](../reference/runners.md#standard-runner-telarstdrunner
 
 ```ts
 // fold-start
-import { defineClass, defineInstallation, installation, protocol, role, step } from "telar/spec";
+import { answer, contract, defineClass, defineInstallation, installation, protocol, role, step, t } from "telar/spec";
 import { claudeCodeRunner } from "telar/std";
 const lead = role("lead", { view: "all" });
 const ops = defineClass("ops", { authorized: [lead] });
-const task = protocol("task", { data: {}, states: ["open", "done"], start: "open", final: ["done"], steps: [step("close", { from: "open", to: "done" })] });
+const done = contract("done", { note: t.string({ nonEmpty: true }) });
+const task = protocol("task", { data: {}, states: ["open", "done"], start: "open", final: ["done"], steps: [step("close", { from: "open", to: "done", needs: [answer(lead, done)] })] });
 // fold-end
 export const acme = defineInstallation({
   name: "acme", capabilities: ["process"], runners: [claudeCodeRunner],
@@ -124,11 +125,12 @@ Save `installation.ts` with `runners`, `capabilities: ["process"]`, a process gr
 
 ```ts
 // fold-start
-import { defineClass, defineInstallation, defineRunner, installation, protocol, role, RunnerError, step, type RunnerState, type RunnerWork, type StandardSchema } from "telar/spec";
+import { answer, contract, defineClass, defineInstallation, defineRunner, installation, protocol, role, RunnerError, step, t, type RunnerState, type RunnerWork, type StandardSchema } from "telar/spec";
 import { claudeCodeRunner } from "telar/std";
 const lead = role("lead", { view: "all" });
 const ops = defineClass("ops", { authorized: [lead] });
-const task = protocol("task", { data: {}, states: ["open", "done"], start: "open", final: ["done"], steps: [step("close", { from: "open", to: "done" })] });
+const done = contract("done", { note: t.string({ nonEmpty: true }) });
+const task = protocol("task", { data: {}, states: ["open", "done"], start: "open", final: ["done"], steps: [step("close", { from: "open", to: "done", needs: [answer(lead, done)] })] });
 const fakeOptions: StandardSchema<{ readonly model?: string }> = {
   "~standard": { version: 1, vendor: "acme", validate: (raw) => {
     if (raw === undefined) return { value: {} };
@@ -177,15 +179,29 @@ export const acme = defineInstallation({
 export const { declare, call } = acme;
 ```
 
-Put an executable `fake-agent` on `PATH` (printing `{"id":"thread-1"}` on `spawn`, `{"state":"idle","work":[...]}` on `poll`, and exiting `0` on `tell` and `end`), check the configuration with [`telar check`](../reference/cli.md#telar-check), run one pass with [`telar host`](../reference/cli.md#telar-host), and run `runner.test.ts`. See [Refusals](../reference/runners.md#refusals) for admission and grant refusal codes.
+Create an executable `bin/fake-agent` stub, configure `telar.config.ts` with an initial `task`, validate with [`telar check`](../reference/cli.md#telar-check), wake the seat with [`telar host`](../reference/cli.md#telar-host), inspect the active seat and recorded `holder` with [`telar status`](../reference/cli.md#telar-status), and run `runner.test.ts`. See [Refusals](../reference/runners.md#refusals) for admission and grant refusal codes.
 
 ```sh
+mkdir -p bin
+cat <<'EOF' > bin/fake-agent
+#!/bin/sh
+case "$1" in
+  spawn) printf '{"id":"thread-1"}\n' ;;
+  tell) printf '{"id":"%s"}\n' "$2" ;;
+  poll) printf '{"state":"idle","work":[{"id":"turn-1","startedAt":"2026-01-01T00:00:00Z","endedAt":"2026-01-01T00:00:01Z"}]}\n' ;;
+esac
+EOF
+chmod +x bin/fake-agent
 telar init ./installation.ts
 cat <<'EOF' > telar.config.ts
 import { "acme" as installation } from "./installation.ts";
-export default installation.config({ name: "acme", seating: { runner: "acme/runner/fake/1", options: { model: "sonnet" } } });
+export default {
+  ...installation.config({ name: "acme", seating: { runner: "acme/runner/fake/1", options: { model: "sonnet" } } }),
+  initialCases: [{ kind: "open", protocol: "task", data: {} }],
+};
 EOF
 telar check
 PATH="$PWD/bin:$PATH" telar host --once
+telar status --all --json
 node --input-type=module -e 'import { fakeRunner } from "./installation.ts"; import { proveFakeRunner } from "./runner.test.ts"; proveFakeRunner(fakeRunner);'
 ```
