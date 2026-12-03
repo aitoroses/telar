@@ -72,10 +72,18 @@ impl WorldReducer {
         self.adoption.as_ref()
     }
 
-    pub(super) fn adopted_spec(&self) -> Option<&CasesSpec> {
-        self.adoption
-            .as_ref()
-            .and_then(|adopted| self.artifacts.get(&adopted.cases))
+    pub(super) fn snapshot_batch_state(
+        &self,
+    ) -> (CaseTable, BTreeMap<StepIndex, ExtensionObservation>) {
+        (self.table.clone(), self.extension_observations.clone())
+    }
+
+    pub(super) fn restore_batch_state(
+        &mut self,
+        (table, extension_observations): (CaseTable, BTreeMap<StepIndex, ExtensionObservation>),
+    ) {
+        self.table = table;
+        self.extension_observations = extension_observations;
     }
 
     pub(super) fn record_adoption(&mut self, version: adoption::AdoptedVersion) {

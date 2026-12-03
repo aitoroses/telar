@@ -446,7 +446,7 @@ fn resolve_scope_field(
 
 pub(super) type ResolvedChildOpen = (CasesHash, DataMap, Option<NonEmptyString>);
 
-pub(super) fn try_adopt_child_open(
+fn try_adopt_child_open(
     target: &ChildOpenTarget<'_>,
     raw_data: &DataMap,
     cases: &BTreeMap<CaseId, CaseRecord>,

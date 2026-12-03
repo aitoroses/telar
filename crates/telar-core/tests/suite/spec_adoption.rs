@@ -1479,7 +1479,7 @@ mod tests {
     }
 
     #[test]
-    fn forged_v1_on_compatible_child_in_adopted_batch_fails_with_mixed_open_markers() {
+    fn forged_v1_on_compatible_child_in_adopted_batch_fails_replay() {
         let v1 = dual_child_spec(DualMode::V1Both);
         let v2 = dual_child_spec(DualMode::V2BothCompat);
         let (v1_hash, v2_hash) = (
@@ -1508,7 +1508,7 @@ mod tests {
 
         let err = replay_from_store(&forged_store, &ValidatorRegistry::new()).unwrap_err();
         assert!(
-            matches!(err, ReplayError::MixedOpenMarkers { .. }),
+            matches!(err, ReplayError::UnjustifiedChildOpen { ref case_id, .. } if case_id == second_child.as_str()),
             "{err:?}"
         );
         assert_eq!(
@@ -1519,6 +1519,458 @@ mod tests {
                 .unwrap()
                 .spec_version(),
             &v2_hash
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum DefaultFieldMode {
+        V1Allowed,
+        V2Forbidden,
+        V2Required,
+    }
+
+    fn managed_default_protocols(mode: DefaultFieldMode, include_compat: Option<&str>) -> Value {
+        let (managed, task_map, finish_name) = match mode {
+            DefaultFieldMode::V1Allowed => (
+                json!({"tier": {"default": "standard", "allowFromParentEffect": true}}),
+                json!({"title": {"$literal": "t1"}}),
+                "finish-v1",
+            ),
+            DefaultFieldMode::V2Forbidden => (
+                json!({"tier": {"default": "standard", "allowFromParentEffect": false}}),
+                json!({"title": {"$literal": "t1"}}),
+                "finish-v2",
+            ),
+            DefaultFieldMode::V2Required => (
+                json!({}),
+                json!({"title": {"$literal": "t1"}, "tier": {"$literal": "gold"}}),
+                "finish-v2",
+            ),
+        };
+        let mut then = Vec::new();
+        let mut children = Vec::new();
+        if let Some(compat) = include_compat {
+            children.push(compat);
+            then.push(json!({"kind": "open-child", "protocol": compat, "forRole": "worker", "dataMap": {"title": {"$literal": "c1"}}}));
+        }
+        children.push("task");
+        then.push(json!({"kind": "open-child", "protocol": "task", "forRole": "worker", "dataMap": task_map}));
+        let mut protocols = json!({
+            "board": {
+                "states": ["open", "waiting", "done"], "start": "open", "final": ["done"], "data": "empty", "children": children,
+                "steps": [
+                    {"name": "spawn", "from": "open", "to": "waiting", "needs": [{"kind": "answer", "roles": ["lead"], "shape": "ans"}], "then": then},
+                    {"name": "close", "from": "waiting", "to": "done", "needs": [{"kind": "children", "condition": "ended", "allowEmpty": false}], "then": []}
+                ]
+            },
+            "task": {
+                "states": ["open", "done"], "start": "open", "final": ["done"], "data": "task-data",
+                "engineManagedFields": managed, "children": [],
+                "steps": [{"name": finish_name, "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["worker"], "shape": "ans"}], "then": []}]
+            }
+        });
+        if let Some(compat) = include_compat {
+            protocols[compat] = json!({
+                "states": ["open", "done"], "start": "open", "final": ["done"], "data": "compat-data", "children": [],
+                "steps": [{"name": finish_name, "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["worker"], "shape": "ans"}], "then": []}]
+            });
+        }
+        protocols
+    }
+
+    fn managed_default_spec(
+        mode: DefaultFieldMode,
+        include_compat: Option<&str>,
+    ) -> InstallationSpec {
+        let raw = json!({
+            "format": "telar.spec/1", "name": "managed-default-adopt-test",
+            "schemas": {
+                "str": {"kind": "string", "nonEmpty": true}, "empty": {"kind": "struct", "fields": {}},
+                "compat-data": {"kind": "struct", "fields": {"title": {"schema": {"kind": "ref", "schema": "str"}}}},
+                "task-data": {"kind": "struct", "fields": {"title": {"schema": {"kind": "ref", "schema": "str"}}, "tier": {"schema": {"kind": "ref", "schema": "str"}}}},
+                "ans": {"kind": "struct", "fields": {}}
+            },
+            "classes": {}, "roles": {"lead": {"view": "all"}, "worker": {"view": "all"}},
+            "checks": {}, "actions": {}, "messages": {}, "root": "board",
+            "protocols": managed_default_protocols(mode, include_compat),
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}, "worker": {"by": "all"}}, "caps": {}, "grants": {}}
+        });
+        StoredInstallationSpec::from_exact(parse_exact_json(&raw.to_string()).unwrap())
+            .admit()
+            .unwrap()
+    }
+
+    fn rewrite_open_spec_version(
+        store: &MemoryTrailStore,
+        case_id: &CaseId,
+        version: &CasesHash,
+    ) -> MemoryTrailStore {
+        let mut entries = store.entries().to_vec();
+        let entry = entries
+            .iter_mut()
+            .find(|e| e.kind == "case-opened" && e.case_id.as_deref() == Some(case_id.as_str()))
+            .unwrap();
+        entry.spec_version = version.as_str().to_owned();
+        MemoryTrailStore::from_parts(store.read_spec_artifacts().unwrap(), entries)
+    }
+
+    #[test]
+    fn materialized_v1_default_replays_legacy_child_when_v2_forbids_parent_input() {
+        let v1 = managed_default_spec(DefaultFieldMode::V1Allowed, None);
+        let v2 = managed_default_spec(DefaultFieldMode::V2Forbidden, None);
+        let (old_hash, next_hash) = (
+            v1.cases().cases_hash().clone(),
+            v2.cases().cases_hash().clone(),
+        );
+        let (mut eng, lead, _worker, parent) = seed_parent_v1(v1);
+        eng.adopt_spec(v2, None).unwrap();
+        let spawned = answer_empty(&mut eng, &parent, &lead);
+        let (child, child_ver) = one_opened_child(&spawned);
+        assert_eq!(child_ver, next_hash);
+        replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+
+        let legacy_store = rewrite_open_spec_version(eng.store(), &child, &old_hash);
+        let replayed = replay_from_store(&legacy_store, &ValidatorRegistry::new()).unwrap();
+        assert_eq!(
+            replayed.cases().get(&child).unwrap().spec_version(),
+            &old_hash
+        );
+    }
+
+    #[test]
+    fn materialized_v1_default_falls_back_in_mixed_batch_when_v2_drops_default() {
+        let v1 = managed_default_spec(DefaultFieldMode::V1Allowed, Some("compat"));
+        let v2 = managed_default_spec(DefaultFieldMode::V2Required, Some("compat"));
+        let (base_hash, adopted_hash) = (
+            v1.cases().cases_hash().clone(),
+            v2.cases().cases_hash().clone(),
+        );
+        let (mut eng, lead, worker, parent) = seed_parent_v1(v1);
+        eng.adopt_spec(v2, None).unwrap();
+        let spawned = answer_empty(&mut eng, &parent, &lead);
+        let ((c_compat, v_compat), (c_task, v_task)) = two_opened_children(&spawned);
+        assert_eq!(v_compat, adopted_hash);
+        assert_eq!(v_task, base_hash);
+        answer_empty(&mut eng, &c_compat, &worker);
+        answer_empty(&mut eng, &c_task, &worker);
+        let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(
+            replayed.cases().get(&c_compat).unwrap().spec_version(),
+            &adopted_hash
+        );
+        assert_eq!(
+            replayed.cases().get(&c_task).unwrap().spec_version(),
+            &base_hash
+        );
+        assert_eq!(
+            replayed.cases().get(&parent).unwrap().phase(),
+            CasePhase::Closed
+        );
+    }
+
+    fn predecessor_chain_protocols(second_step: &str) -> Value {
+        json!({
+            "board": {
+                "states": ["open", "first-running", "second-running", "done"], "start": "open", "final": ["done"],
+                "data": "board-data", "children": ["first", "second"],
+                "steps": [
+                    {"name": "start-first", "from": "open", "to": "first-running",
+                     "needs": [{"kind": "answer", "roles": ["lead"], "shape": "ans"}],
+                     "then": [{"kind": "open-child", "protocol": "first", "forRole": "worker", "dataMap": {"seed": {"$literal": "s1"}}}]},
+                    {"name": "start-second", "from": "first-running", "to": "second-running",
+                     "needs": [{"kind": "children", "protocol": "first", "condition": "ended", "allowEmpty": false}],
+                     "then": [{"kind": "open-child", "protocol": "second", "forRole": "worker", "dataMap": {"pred": {"$field": "pred_id"}}}]},
+                    {"name": "close", "from": "second-running", "to": "done",
+                     "needs": [{"kind": "children", "protocol": "second", "condition": "ended", "allowEmpty": false}], "then": []}
+                ]
+            },
+            "first": {
+                "states": ["open", "done"], "start": "open", "final": ["done"], "data": "first-data", "children": [],
+                "steps": [{"name": "finish-first", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["worker"], "shape": "ans"}], "then": []}]
+            },
+            "second": {
+                "states": ["open", "done"], "start": "open", "final": ["done"], "data": "second-data", "children": [],
+                "predecessorField": "pred", "predecessorProtocol": "first",
+                "engineManagedFields": {"copied": {"fromPredecessor": "seed", "allowFromParentEffect": false}},
+                "steps": [{"name": second_step, "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["worker"], "shape": "ans"}], "then": []}]
+            }
+        })
+    }
+
+    fn predecessor_chain_spec(second_step: &str) -> InstallationSpec {
+        let raw = json!({
+            "format": "telar.spec/1", "name": "same-batch-predecessor-test",
+            "schemas": {
+                "str": {"kind": "string", "nonEmpty": true},
+                "board-data": {"kind": "struct", "fields": {"pred_id": {"schema": {"kind": "ref", "schema": "str"}}}},
+                "first-data": {"kind": "struct", "fields": {"seed": {"schema": {"kind": "ref", "schema": "str"}}}},
+                "second-data": {"kind": "struct", "fields": {
+                    "pred": {"schema": {"kind": "ref", "schema": "str"}},
+                    "copied": {"schema": {"kind": "ref", "schema": "str"}}
+                }},
+                "ans": {"kind": "struct", "fields": {}}
+            },
+            "classes": {}, "roles": {"lead": {"view": "all"}, "worker": {"view": "all"}},
+            "checks": {}, "actions": {}, "messages": {}, "root": "board",
+            "protocols": predecessor_chain_protocols(second_step),
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}, "worker": {"by": "all"}}, "caps": {}, "grants": {}}
+        });
+        StoredInstallationSpec::from_exact(parse_exact_json(&raw.to_string()).unwrap())
+            .admit()
+            .unwrap()
+    }
+
+    #[test]
+    fn same_batch_closed_predecessor_replays_both_adopted_and_legacy_child_opens() {
+        let v1 = predecessor_chain_spec("finish-v1");
+        let v2 = predecessor_chain_spec("finish-v2");
+        let (v1_hash, v2_hash) = (
+            v1.cases().cases_hash().clone(),
+            v2.cases().cases_hash().clone(),
+        );
+        let mut eng = new_engine(v1, MemoryTrailStore::new());
+        let lead = eng
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+        let worker = eng
+            .bind_seat(RoleName::new("worker").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+        let board = eng
+            .open_case(
+                &ProtocolName::new("board").unwrap(),
+                json_obj(&json!({"pred_id": "c-000002"})),
+            )
+            .unwrap()
+            .case_id;
+        let first_batch = answer_empty(&mut eng, &board, &lead);
+        let (first, _) = one_opened_child(&first_batch);
+        assert_eq!(first.as_str(), "c-000002");
+
+        eng.adopt_spec(v2, None).unwrap();
+        let chain_batch = answer_empty(&mut eng, &first, &worker);
+        let (second, second_ver) = one_opened_child(&chain_batch);
+        assert_eq!(second_ver, v2_hash);
+        assert_eq!(
+            eng.snapshot(&second)
+                .unwrap()
+                .data()
+                .get("copied")
+                .and_then(|v| v.as_str()),
+            Some("s1")
+        );
+        replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+
+        let legacy_store = rewrite_open_spec_version(eng.store(), &second, &v1_hash);
+        let replayed = replay_from_store(&legacy_store, &ValidatorRegistry::new()).unwrap();
+        assert_eq!(
+            replayed.cases().get(&second).unwrap().spec_version(),
+            &v1_hash
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum ScopeMode {
+        V1WithScopeBDefault,
+        V2OptionalScopeBNoDefault,
+    }
+
+    fn sibling_scope_protocols(mode: ScopeMode) -> Value {
+        let (managed, second_scope, second_map, finish_name) = match mode {
+            ScopeMode::V1WithScopeBDefault => (
+                json!({"scope_b": {"default": "beta", "allowFromParentEffect": true}}),
+                "scope_b",
+                json!({"scope_a": {"$literal": "alpha"}, "scope_b": {"$literal": "beta"}}),
+                "finish-v1",
+            ),
+            ScopeMode::V2OptionalScopeBNoDefault => (
+                json!({"scope_b": {"default": "beta", "allowFromParentEffect": false}}),
+                "scope_a",
+                json!({"scope_a": {"$literal": "alpha"}}),
+                "finish-v2",
+            ),
+        };
+        json!({
+            "board": {
+                "states": ["open", "waiting", "done"], "start": "open", "final": ["done"], "data": "empty", "children": ["task"],
+                "steps": [
+                    {"name": "spawn-two", "from": "open", "to": "waiting", "needs": [{"kind": "answer", "roles": ["lead"], "shape": "ans"}],
+                     "then": [
+                         {"kind": "open-child", "protocol": "task", "forRole": "worker", "seatScopeFromField": "scope_a", "dataMap": {"scope_a": {"$literal": "alpha"}}},
+                         {"kind": "open-child", "protocol": "task", "forRole": "worker", "seatScopeFromField": second_scope, "dataMap": second_map}
+                     ]},
+                    {"name": "close", "from": "waiting", "to": "done", "needs": [{"kind": "children", "condition": "ended", "allowEmpty": false}], "then": []}
+                ]
+            },
+            "task": {
+                "states": ["open", "done"], "start": "open", "final": ["done"], "data": "task-data",
+                "engineManagedFields": managed, "children": [],
+                "steps": [{"name": finish_name, "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["worker"], "shape": "ans"}], "then": []}]
+            }
+        })
+    }
+
+    fn sibling_scope_spec(mode: ScopeMode) -> InstallationSpec {
+        let task_data = json!({"kind": "struct", "fields": {
+            "scope_a": {"schema": {"kind": "ref", "schema": "str"}},
+            "scope_b": {"schema": {"kind": "ref", "schema": "str"}}
+        }});
+        let raw = json!({
+            "format": "telar.spec/1", "name": "sibling-scope-test",
+            "schemas": {
+                "str": {"kind": "string", "nonEmpty": true}, "empty": {"kind": "struct", "fields": {}},
+                "task-data": task_data, "ans": {"kind": "struct", "fields": {}}
+            },
+            "classes": {}, "roles": {"lead": {"view": "all"}, "worker": {"view": "all"}},
+            "checks": {}, "actions": {}, "messages": {}, "root": "board",
+            "protocols": sibling_scope_protocols(mode),
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}, "worker": {"by": "all"}}, "caps": {}, "grants": {}}
+        });
+        StoredInstallationSpec::from_exact(parse_exact_json(&raw.to_string()).unwrap())
+            .admit()
+            .unwrap()
+    }
+
+    #[test]
+    fn repeated_sibling_effect_signatures_with_distinct_scope_fields_replay_cleanly() {
+        let v1 = sibling_scope_spec(ScopeMode::V1WithScopeBDefault);
+        let v2 = sibling_scope_spec(ScopeMode::V2OptionalScopeBNoDefault);
+        let (v1_hash, v2_hash) = (
+            v1.cases().cases_hash().clone(),
+            v2.cases().cases_hash().clone(),
+        );
+        let (mut eng, lead, worker, parent) = seed_parent_v1(v1);
+        eng.adopt_spec(v2, None).unwrap();
+
+        let spawned = answer_empty(&mut eng, &parent, &lead);
+        let ((c1, v_c1), (c2, v_c2)) = two_opened_children(&spawned);
+        assert_eq!(v_c1, v2_hash);
+        assert_eq!(v_c2, v1_hash);
+        assert_eq!(eng.snapshot(&c1).unwrap().scope(), Some("alpha"));
+        assert_eq!(eng.snapshot(&c2).unwrap().scope(), Some("beta"));
+
+        answer_empty(&mut eng, &c1, &worker);
+        answer_empty(&mut eng, &c2, &worker);
+        let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(replayed.cases().get(&c1).unwrap().spec_version(), &v2_hash);
+        assert_eq!(replayed.cases().get(&c2).unwrap().spec_version(), &v1_hash);
+        assert_eq!(
+            replayed.cases().get(&parent).unwrap().phase(),
+            CasePhase::Closed
+        );
+    }
+
+    fn ack_miss_ended_in_protocols(esc_final: &str, with_sub: Option<&str>) -> Value {
+        let esc_need = json!({"kind": "children", "protocol": "escalate", "condition": "ended-in", "state": esc_final, "allowEmpty": false});
+        let mut protocols = json!({
+            "escalate": {
+                "states": ["open", esc_final], "start": "open", "final": [esc_final], "data": "esc-data", "children": [],
+                "steps": [{"name": "resolve", "from": "open", "to": esc_final, "needs": [{"kind": "answer", "roles": ["lead"], "shape": "ans"}], "then": []}]
+            }
+        });
+        if let Some(sub_name) = with_sub {
+            protocols["board"] = json!({
+                "states": ["open", "waiting", "done"], "start": "open", "final": ["done"], "data": "empty", "children": [sub_name, "escalate"],
+                "steps": [
+                    {"name": "spawn-sub", "from": "open", "to": "waiting", "needs": [{"kind": "answer", "roles": ["lead"], "shape": "ans"}],
+                     "then": [{"kind": "open-child", "protocol": sub_name, "forRole": "worker", "dataMap": {}}]},
+                    {"name": "close", "from": "waiting", "to": "done", "needs": [esc_need], "then": []}
+                ]
+            });
+            protocols[sub_name] = json!({
+                "states": ["open", "done"], "start": "open", "final": ["done"], "data": "empty", "children": [],
+                "steps": [{"name": "end-sub", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["worker"], "shape": "ans"}], "then": []}]
+            });
+        } else {
+            protocols["board"] = json!({
+                "states": ["open", "done"], "start": "open", "final": ["done"], "data": "empty", "children": ["escalate"],
+                "steps": [{"name": "close", "from": "open", "to": "done", "needs": [esc_need], "then": []}]
+            });
+        }
+        protocols
+    }
+
+    fn ack_miss_ended_in_spec(esc_final: &str, with_sub: Option<&str>) -> InstallationSpec {
+        let on_miss = json!([{"kind": "open", "protocol": "escalate", "forRole": "lead", "dataMap": {"msg": {"$message": "id"}}}]);
+        let raw = json!({
+            "format": "telar.spec/1", "name": "ack-miss-parent-needs-test",
+            "schemas": {
+                "str": {"kind": "string", "nonEmpty": true}, "empty": {"kind": "struct", "fields": {}},
+                "msg": {"kind": "struct", "fields": {"text": {"schema": {"kind": "ref", "schema": "str"}}}},
+                "esc-data": {"kind": "struct", "fields": {"msg": {"schema": {"kind": "ref", "schema": "str"}}}},
+                "ans": {"kind": "struct", "fields": {}}
+            },
+            "classes": {}, "roles": {"lead": {"view": "all"}, "worker": {"view": "all"}},
+            "checks": {}, "actions": {},
+            "messages": {"alert": {"payload": "msg", "template": "{{text}}", "ack": {"kind": "read", "within": 10, "onMiss": on_miss}}},
+            "root": "board", "protocols": ack_miss_ended_in_protocols(esc_final, with_sub),
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}, "worker": {"by": "all"}}, "caps": {}, "grants": {}}
+        });
+        StoredInstallationSpec::from_exact(parse_exact_json(&raw.to_string()).unwrap())
+            .admit()
+            .unwrap()
+    }
+
+    #[test]
+    fn ack_missed_on_open_v1_owner_falls_back_when_v2_breaks_children_need() {
+        let v1 = ack_miss_ended_in_spec("resolved", None);
+        let v2 = ack_miss_ended_in_spec("closed-v2", None);
+        let v1_hash = v1.cases().cases_hash().clone();
+
+        let (mut eng, lead, worker, board) = seed_parent_v1(v1);
+        eng.adopt_spec(v2, None).unwrap();
+        send_text(&mut eng, (&board, &worker), "alert", "overdue");
+
+        eng.clock_mut().advance_ms(20).unwrap();
+        let ticked = eng.advance_clock().unwrap();
+        let (esc_id, esc_ver) = one_opened_child(&ticked);
+        assert_eq!(esc_ver, v1_hash);
+        assert_eq!(eng.snapshot(&esc_id).unwrap().parent(), Some(&board));
+
+        answer_empty(&mut eng, &esc_id, &lead);
+        assert_eq!(eng.snapshot(&board).unwrap().phase(), CasePhase::Closed);
+        let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(
+            replayed.cases().get(&esc_id).unwrap().spec_version(),
+            &v1_hash
+        );
+        assert_eq!(
+            replayed.cases().get(&board).unwrap().phase(),
+            CasePhase::Closed
+        );
+    }
+
+    #[test]
+    fn ack_missed_on_closed_child_checks_nearest_open_ancestor_children_need() {
+        let v1 = ack_miss_ended_in_spec("resolved", Some("sub"));
+        let v2 = ack_miss_ended_in_spec("closed-v2", Some("sub"));
+        let v1_hash = v1.cases().cases_hash().clone();
+
+        let (mut eng, lead, worker, root) = seed_parent_v1(v1);
+        let sub_batch = answer_empty(&mut eng, &root, &lead);
+        let (sub_id, _) = one_opened_child(&sub_batch);
+        send_text(&mut eng, (&sub_id, &worker), "alert", "overdue-from-sub");
+        answer_empty(&mut eng, &sub_id, &worker);
+        assert_eq!(eng.snapshot(&sub_id).unwrap().phase(), CasePhase::Closed);
+
+        eng.adopt_spec(v2, None).unwrap();
+        eng.clock_mut().advance_ms(20).unwrap();
+        let ticked = eng.advance_clock().unwrap();
+        let (esc_id, esc_ver) = one_opened_child(&ticked);
+        assert_eq!(esc_ver, v1_hash);
+        assert_eq!(eng.snapshot(&esc_id).unwrap().parent(), Some(&root));
+
+        answer_empty(&mut eng, &esc_id, &lead);
+        assert_eq!(eng.snapshot(&root).unwrap().phase(), CasePhase::Closed);
+        let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(
+            replayed.cases().get(&esc_id).unwrap().spec_version(),
+            &v1_hash
+        );
+        assert_eq!(
+            replayed.cases().get(&root).unwrap().phase(),
+            CasePhase::Closed
         );
     }
 }

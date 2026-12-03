@@ -117,7 +117,7 @@ fn resolve_miss_open_data(
 }
 
 fn miss_open_effect(
-    table: &CaseTable,
+    (table, artifacts): (&CaseTable, &Artifacts),
     (case_id, msg, attempt): (&CaseId, &RecordedMessage, Attempt),
     action: &MissAction,
     (spec, validators, policy): (&CasesSpec, &ValidatorRegistry, ChildOpenPolicy<'_>),
@@ -133,8 +133,13 @@ fn miss_open_effect(
     let _ = proto_for(spec, protocol)?;
     let data = resolve_miss_open_data(msg, case_id, data_map);
     let parent = nearest_open(table, case_id);
+    let parent_proto = table.cases.get(&parent).and_then(|rec| {
+        artifacts
+            .get(rec.snapshot.spec_version())
+            .and_then(|parent_spec| parent_spec.protocols().get(rec.snapshot.protocol()))
+    });
     let target = ChildOpenTarget {
-        parent_proto: None,
+        parent_proto,
         protocol,
         for_role,
         scope_field: None,
@@ -211,7 +216,9 @@ fn plan_miss(
     let next = (attempt.next().filter(|_| justified))
         .ok_or_else(|| refuse("the miss is not due or already ran"))?;
     let open = match due {
-        Some(action) => miss_open_effect(table, (case_id, msg, *attempt), action, seams)?,
+        Some(action) => {
+            miss_open_effect((table, artifacts), (case_id, msg, *attempt), action, seams)?
+        }
         None => None,
     };
     let last = ack.and_then(deadline_policy);

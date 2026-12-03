@@ -1,9 +1,5 @@
-use super::effects::{ChildOpenTarget, try_adopt_child_open};
-use super::{BoundRule, CaseTable, DeliveryRule, ReplayError, TrackedRule};
-use crate::protocol::{
-    CaseId, CasesHash, CasesSpec, DataMap, EffectSpec, NonEmptyString, ProtocolName, ProtocolSpec,
-    RoleName, StepName, ValidatorRegistry,
-};
+use super::{BoundRule, DeliveryRule, ReplayError, TrackedRule};
+use crate::protocol::{CaseId, CasesHash, CasesSpec, ProtocolName, ProtocolSpec, RoleName};
 use crate::trail::{Entry, Fact, OpenOrigin};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -176,154 +172,11 @@ pub(super) fn recorded_open(fact: &Fact) -> Option<RecordedOpen<'_>> {
     })
 }
 
-type OpenedInBatch = BTreeMap<CaseId, (CasesHash, ProtocolName)>;
-
-fn lookup_parent<'a>(
-    table: &'a CaseTable,
-    batch_opened: &'a OpenedInBatch,
-    parent_case_id: &CaseId,
-) -> Option<(&'a CasesHash, &'a ProtocolName)> {
-    table
-        .cases
-        .get(parent_case_id)
-        .map(|rec| (rec.snapshot.spec_version(), rec.snapshot.protocol()))
-        .or_else(|| batch_opened.get(parent_case_id).map(|(v, p)| (v, p)))
-}
-
-fn child_scope_field<'a>(
-    parent_proto: &'a ProtocolSpec,
-    parent_step: &StepName,
-    protocol: &ProtocolName,
-    for_role: Option<&RoleName>,
-    scope: Option<&NonEmptyString>,
-) -> Option<&'a str> {
-    let step = parent_proto.step_by_name(parent_step)?;
-    step.then.iter().find_map(|eff| match eff {
-        EffectSpec::OpenChild {
-            protocol: p,
-            for_role: r,
-            seat_scope_from_field,
-            ..
-        } if p == protocol
-            && Some(r) == for_role
-            && seat_scope_from_field.is_some() == scope.is_some() =>
-        {
-            seat_scope_from_field.as_deref()
-        }
-        EffectSpec::OpenChild { .. }
-        | EffectSpec::RecordData { .. }
-        | EffectSpec::EmitMessage { .. }
-        | EffectSpec::CallAction { .. } => None,
-    })
-}
-
-fn strip_engine_only_fields(proto: &ProtocolSpec, data: &DataMap) -> DataMap {
-    let mut raw = data.clone();
-    for (field, policy) in &proto.engine_managed_fields {
-        if !policy.allow_from_parent_effect {
-            raw.remove(field);
-        }
-    }
-    raw
-}
-
-type ChildParentContext<'a> = (&'a CasesHash, Option<&'a ProtocolSpec>, Option<&'a str>);
-
-fn child_parent_context<'a>(
-    artifacts: &'a BTreeMap<CasesHash, CasesSpec>,
-    table: &'a CaseTable,
-    batch_opened: &'a OpenedInBatch,
-    fact: &Fact,
-) -> Option<ChildParentContext<'a>> {
-    let Fact::CaseOpened {
-        protocol,
-        for_role,
-        scope,
-        origin,
-        ..
-    } = fact
-    else {
-        return None;
-    };
-    match origin {
-        OpenOrigin::ChildEffect {
-            parent_case_id,
-            parent_step,
-        } => {
-            let (pver, pproto_name) = lookup_parent(table, batch_opened, parent_case_id)?;
-            let pproto = artifacts.get(pver)?.protocols().get(pproto_name)?;
-            let sf = child_scope_field(
-                pproto,
-                parent_step,
-                protocol,
-                for_role.as_ref(),
-                scope.as_ref(),
-            );
-            Some((pver, Some(pproto), sf))
-        }
-        OpenOrigin::AckMissed { message, .. } => {
-            let pver = table
-                .cases
-                .values()
-                .find(|rec| rec.messages.iter().any(|m| &m.fact_id == message))
-                .map(|rec| rec.snapshot.spec_version())?;
-            Some((pver, None, None))
-        }
-        OpenOrigin::External | OpenOrigin::Source(_) => None,
-    }
-}
-
-type BatchContext<'a> = (
-    &'a BTreeMap<CasesHash, CasesSpec>,
-    &'a CaseTable,
-    &'a OpenedInBatch,
-);
-
-fn child_version_signal(
-    (artifacts, table, batch_opened): BatchContext<'_>,
-    (adopted, validators): (Option<&CasesSpec>, &ValidatorRegistry),
-    entry: &Entry,
-    child_proto: &ProtocolSpec,
-) -> Option<bool> {
-    let adopted = adopted?;
-    let (parent_ver, parent_proto, scope_field) =
-        child_parent_context(artifacts, table, batch_opened, entry.fact())?;
-    if parent_ver == adopted.cases_hash() {
-        return None;
-    }
-    if entry.spec_version() == adopted.cases_hash() {
-        return Some(true);
-    }
-    if entry.spec_version() != parent_ver {
-        return None;
-    }
-    let Fact::CaseOpened {
-        protocol,
-        for_role: Some(for_role),
-        data,
-        ..
-    } = entry.fact()
-    else {
-        return None;
-    };
-    let raw_data = strip_engine_only_fields(child_proto, data);
-    let target = ChildOpenTarget {
-        parent_proto,
-        protocol,
-        for_role,
-        scope_field,
-    };
-    try_adopt_child_open(&target, &raw_data, &table.cases, (adopted, validators)).map(|_| false)
-}
-
 pub(super) fn batch_version(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
-    table: &CaseTable,
-    (adopted, validators): (Option<&CasesSpec>, &ValidatorRegistry),
     batch: &[Entry],
 ) -> Result<RuleVersion, ReplayError> {
     let mut common: Option<BTreeSet<RuleVersion>> = None;
-    let mut batch_opened = OpenedInBatch::new();
     for entry in batch {
         let Some(open) = recorded_open(entry.fact()) else {
             continue;
@@ -333,19 +186,7 @@ pub(super) fn batch_version(
             continue;
         };
         RuleVersion::read(&open, proto)?;
-        let mut wrote = RuleVersion::writers(&open, proto);
-        if let Some(uses_adopted) = child_version_signal(
-            (artifacts, table, &batch_opened),
-            (adopted, validators),
-            entry,
-            proto,
-        ) {
-            wrote.retain(|v| v.adopts_child_version() == uses_adopted);
-        }
-        batch_opened.insert(
-            open.case_id.clone(),
-            (entry.spec_version().clone(), open.protocol.clone()),
-        );
+        let wrote = RuleVersion::writers(&open, proto);
         common = Some(match common {
             Some(seen) => &seen & &wrote,
             None => wrote,

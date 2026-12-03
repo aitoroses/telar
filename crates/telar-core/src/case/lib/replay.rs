@@ -5,13 +5,14 @@ use super::engine::NextCounters;
 use super::queries::{OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view};
 use super::read::{ReadScope, ReadSnapshot};
 use super::restage::restage_batch;
-use super::rule_version::batch_version;
+use super::rule_version::{RuleVersion, batch_version};
 use super::table_apply::join_display;
 use super::{AwaitedCheck, CaseSnapshot, PendingAction, ReplayError, Seams, WorldReducer};
 use crate::protocol::{CaseId, CasesHash, CasesSpec, RoleName, ValidatorRegistry};
 use crate::seat::{Principal, SeatId, SeatRecord, SeatView};
 use crate::trail::{
-    BatchId, Entry, ExtensionObservation, Seq, StepIndex, StoredEntry, TrailError, TrailStore,
+    BatchId, Entry, ExtensionObservation, Fact, OpenOrigin, Seq, StepIndex, StoredEntry,
+    TrailError, TrailStore,
 };
 use crate::world::{CheckEvaluator, NoEvaluators};
 use std::collections::{BTreeMap, BTreeSet};
@@ -163,36 +164,102 @@ pub(super) fn apply_replay_batches(
             .last()
             .map(|entry| entry.spec_version().clone())
             .or(legacy_active);
-        let version = batch_version(
-            reducer.artifacts(),
-            reducer.table(),
-            (reducer.adopted_spec(), validators),
-            batch,
-        )?;
-        let restaged = restage_batch(
-            (reducer, counters, version),
-            batch,
-            (validators, evaluators),
-        )?;
-        for entry in batch {
-            counters.observe(entry);
-        }
-        if let Some(table) = restaged {
-            reducer.replace_table(table);
-            reducer.apply_input_observations(batch)?;
-            continue;
-        }
-        let mut plugins = RecordedPlugins(evaluators);
-        let mut memo = recorded_answers(batch)?;
-        let mut answers = BatchEvaluator::new(&mut plugins, &mut memo);
-        for entry in batch {
-            reducer.apply_entry(entry, validators, &mut answers, version)?;
-        }
-        if let Some(last) = batch.last() {
-            reducer.verify_batch_complete(last.batch_id(), (validators, &mut answers))?;
+        let version = batch_version(reducer.artifacts(), batch)?;
+        if can_fallback_to_miss_child(reducer, version, batch) {
+            replay_batch_with_fallback(reducer, counters, batch, (validators, evaluators))?;
+        } else {
+            apply_batch_with_version(reducer, counters, batch, (validators, evaluators), version)?;
         }
     }
     Ok(())
+}
+
+fn replay_batch_with_fallback(
+    reducer: &mut WorldReducer,
+    counters: &mut NextCounters,
+    batch: &[Entry],
+    (validators, evaluators): (&ValidatorRegistry, &mut dyn CheckEvaluator),
+) -> Result<(), ReplayError> {
+    let saved_state = reducer.snapshot_batch_state();
+    let saved_counters = *counters;
+    let Err(err) = apply_batch_with_version(
+        reducer,
+        counters,
+        batch,
+        (validators, evaluators),
+        RuleVersion::AdoptedChild,
+    ) else {
+        return Ok(());
+    };
+    reducer.restore_batch_state(saved_state);
+    *counters = saved_counters;
+    if apply_batch_with_version(
+        reducer,
+        counters,
+        batch,
+        (validators, evaluators),
+        RuleVersion::MissChild,
+    )
+    .is_err()
+    {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn apply_batch_with_version(
+    reducer: &mut WorldReducer,
+    counters: &mut NextCounters,
+    batch: &[Entry],
+    (validators, evaluators): (&ValidatorRegistry, &mut dyn CheckEvaluator),
+    version: RuleVersion,
+) -> Result<(), ReplayError> {
+    let restaged = restage_batch(
+        (reducer, counters, version),
+        batch,
+        (validators, evaluators),
+    )?;
+    for entry in batch {
+        counters.observe(entry);
+    }
+    if let Some(table) = restaged {
+        reducer.replace_table(table);
+        reducer.apply_input_observations(batch)?;
+        return Ok(());
+    }
+    let mut plugins = RecordedPlugins(evaluators);
+    let mut memo = recorded_answers(batch)?;
+    let mut answers = BatchEvaluator::new(&mut plugins, &mut memo);
+    for entry in batch {
+        reducer.apply_entry(entry, validators, &mut answers, version)?;
+    }
+    if let Some(last) = batch.last() {
+        reducer.verify_batch_complete(last.batch_id(), (validators, &mut answers))?;
+    }
+    Ok(())
+}
+
+fn can_fallback_to_miss_child(
+    reducer: &WorldReducer,
+    version: RuleVersion,
+    batch: &[Entry],
+) -> bool {
+    if version != RuleVersion::AdoptedChild {
+        return false;
+    }
+    let Some(adopted) = reducer.adopted() else {
+        return false;
+    };
+    batch.iter().any(|entry| {
+        entry.spec_version() != &adopted.cases
+            && matches!(
+                entry.fact(),
+                Fact::CaseOpened {
+                    origin: OpenOrigin::ChildEffect { .. } | OpenOrigin::AckMissed { .. },
+                    ..
+                } | Fact::AckMissOpenRefused { .. }
+            )
+    })
 }
 
 fn verify_batch_timestamp(batch: &[Entry]) -> Result<(), ReplayError> {
