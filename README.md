@@ -214,11 +214,11 @@ Every verb runs from any directory. It finds its instance from `-i`/`--instance`
 - [docs/reference/evaluators.md](docs/reference/evaluators.md) describes installation evaluators, the evaluator contract, and why std evaluators and validators are core vocabulary.
 - [docs/guides/write-an-evaluator.md](docs/guides/write-an-evaluator.md) walks through writing, proving and wiring an installation evaluator.
 - [docs/reference/queries.md](docs/reference/queries.md) describes declared queries and the std queries an installation can list.
-- [docs/how-to/declare-a-query.md](docs/how-to/declare-a-query.md) walks through declaring and testing a query on a scenario trail.
+- [docs/guides/declare-a-query.md](docs/guides/declare-a-query.md) walks through declaring and testing a query on a scenario trail.
 - [docs/reference/trail.md](docs/reference/trail.md) describes `telar.trail/1` tables and fact kinds.
-- [docs/how-to/write-a-runner.md](docs/how-to/write-a-runner.md) walks through writing and testing an installation runner against a fake binary.
+- [docs/guides/write-a-runner.md](docs/guides/write-a-runner.md) walks through writing and testing an installation runner against a fake binary.
 - [docs/reference/git-workspace.md](docs/reference/git-workspace.md) describes `gitWorkspace`: a bare repo per id, a worktree per seat, the fetch lock, and its grant.
-- [docs/how-to/give-a-seat-a-git-workspace.md](docs/how-to/give-a-seat-a-git-workspace.md) walks through preparing a seat's worktree in a runner and removing it.
+- [docs/guides/give-a-seat-a-git-workspace.md](docs/guides/give-a-seat-a-git-workspace.md) walks through preparing a seat's worktree in a runner and removing it.
 - [docs/structure.md](docs/structure.md) explains structural rules A1 to A7.
 - [docs/adr/](docs/adr/) holds architecture decision records.
 - [packages/telar/README.md](packages/telar/README.md) documents the `telar/spec`, `telar/std`, and `telar/scenario` authoring API.

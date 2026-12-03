@@ -27,9 +27,9 @@ Step-by-step guides for extending an installation.
 - [Write an evaluator](guides/write-an-evaluator.md)
 - [Write an observer](guides/write-an-observer.md)
 - [Write a source](guides/write-a-source.md)
-- [Write a seat runner](how-to/write-a-runner.md)
-- [Declare and test a query](how-to/declare-a-query.md)
-- [Give a seat a Git workspace](how-to/give-a-seat-a-git-workspace.md)
+- [Write a seat runner](guides/write-a-runner.md)
+- [Declare and test a query](guides/declare-a-query.md)
+- [Give a seat a Git workspace](guides/give-a-seat-a-git-workspace.md)
 
 ## Reference
 

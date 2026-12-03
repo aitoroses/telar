@@ -1,4 +1,7 @@
 {
+  "docs/how-to/declare-a-query.md": "docs/guides/declare-a-query.md",
+  "docs/how-to/give-a-seat-a-git-workspace.md": "docs/guides/give-a-seat-a-git-workspace.md",
+  "docs/how-to/write-a-runner.md": "docs/guides/write-a-runner.md",
   "docs/how-to/write-a-source.md": "docs/guides/write-a-source.md",
   "docs/how-to/write-an-action.md": "docs/guides/write-an-action.md",
   "docs/how-to/write-an-evaluator.md": "docs/guides/write-an-evaluator.md",

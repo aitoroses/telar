@@ -1,6 +1,6 @@
 # Write an action
 
-Write an idempotent [action](../learn/02-protocols-and-needs.md#action) that creates a git tag, prove it with [`checkAction`](../reference/actions.md#declare-an-action), and wire it into an [installation](../learn/01-why-telar.md#installation) with process grants.
+Write an idempotent [action](../learn/02-protocols-and-needs.md#action) that creates a git tag, prove it with [`checkAction`](../reference/contract.md#checkaction), and wire it into an [installation](../learn/01-why-telar.md#installation) with process grants.
 
 ## What it assumes
 
@@ -10,7 +10,7 @@ Write an idempotent [action](../learn/02-protocols-and-needs.md#action) that cre
 
 ## 1. Declare the action
 
-Declare the [action](../learn/02-protocols-and-needs.md#action) with [`defineAction`](../reference/actions.md#declare-an-action), input and output [contracts](../learn/02-protocols-and-needs.md#contract), and [`ActionError`](../reference/actions.md#error-codes) refusals. Check whether the tag already points at the intended commit so a host retry gives the same outcome ([Declare an action](../reference/actions.md#declare-an-action)).
+Declare the [action](../learn/02-protocols-and-needs.md#action) with [`defineAction`](../reference/actions.md#declare-an-action), input and output [contracts](../learn/02-protocols-and-needs.md#contract), and [`ActionError`](../reference/actions.md#error-codes) refusals. Require `commit` to be a full 40-character lowercase hex SHA so retries never re-resolve a moving ref such as `HEAD` into `TAG_CONFLICT`, and check whether the tag already points at that commit ([Declare an action](../reference/actions.md#declare-an-action)).
 
 ```ts
 import { ActionError, contract, defineAction, t } from "telar/spec";
@@ -20,14 +20,14 @@ export const tag = defineAction({
   input: contract("tag-in", { repoDir: t.string({ nonEmpty: true }), name: t.string({ nonEmpty: true }), commit: t.string({ nonEmpty: true }) }),
   output: contract("tagged", { name: t.string() }),
   run: ({ repoDir, name, commit }, powers) => {
-    if (name.startsWith("-") || commit.startsWith("-")) throw new ActionError("INVALID_INPUT", "flag-like argument");
+    if (name.startsWith("-")) throw new ActionError("INVALID_INPUT", "flag-like tag name");
+    if (!/^[0-9a-f]{40}$/.test(commit)) throw new ActionError("INVALID_INPUT", "commit must be a 40-character lowercase hex SHA");
     const want = powers.process({ executable: "git", args: ["rev-parse", "--verify", `${commit}^{commit}`], cwd: repoDir });
     if (want.exitCode !== 0) throw new ActionError("GIT_COMMAND_FAILED", want.stderr.trim());
-    const sha = want.stdout.trim();
     const existing = powers.process({ executable: "git", args: ["rev-parse", "--verify", `refs/tags/${name}^{commit}`], cwd: repoDir });
-    if (existing.exitCode === 0 && existing.stdout.trim() === sha) return { name };
+    if (existing.exitCode === 0 && existing.stdout.trim() === commit) return { name };
     if (existing.exitCode === 0) throw new ActionError("TAG_CONFLICT", `tag ${name} points to ${existing.stdout.trim()}`);
-    const out = powers.process({ executable: "git", args: ["tag", name, sha], cwd: repoDir });
+    const out = powers.process({ executable: "git", args: ["tag", name, commit], cwd: repoDir });
     if (out.exitCode !== 0) throw new ActionError("GIT_COMMAND_FAILED", out.stderr.trim());
     return { name };
   },
@@ -36,26 +36,33 @@ export const tag = defineAction({
 
 ## 2. Prove it with the action contract
 
-Save a Node test module (`action.test.ts`), separate from the QuickJS installation module, and run [`checkAction`](../reference/actions.md#declare-an-action) with a stateful fake so its repeat call exercises retrying after the tag exists ([Actions](../reference/actions.md#declare-an-action)).
+Save a Node test module (`action.test.ts`), separate from the QuickJS installation module, and run [`checkAction`](../reference/contract.md#checkaction) with a stateful fake that advances `HEAD` after creating the tag so the repeat call proves a retry succeeds after `HEAD` moves and symbolic refs like `HEAD` fail with `INVALID_INPUT` ([Actions](../reference/actions.md#declare-an-action)).
 
 ```ts
 // fold-start
 import assert from "node:assert/strict";
 import { checkAction } from "telar/contract";
 import { fakeFiles, fakeRead, type RunnableAction, type WorldPowers } from "telar/spec";
+const shaA = "a".repeat(40);
+const shaB = "b".repeat(40);
+const missing = "0".repeat(40);
 const out = (exitCode: number, stdout = "", stderr = "") => ({ exitCode, stdout, stderr, startedAt: "2026-01-01T00:00:00Z", endedAt: "2026-01-01T00:00:01Z" });
 const git = (initial: readonly (readonly [string, string])[] = []): WorldPowers => {
   const tags = new Map(initial);
+  const commits = new Set([shaA, shaB]);
+  let head = shaA;
   return {
     roots: {}, files: fakeFiles(), read: fakeRead(), network: () => { throw new Error("unused"); },
     process: ({ args = [] }) => {
       const [cmd, a1 = "", a2 = ""] = args;
       if (cmd === "rev-parse") {
         if (a2.startsWith("refs/tags/")) { const hit = tags.get(a2.slice(10, -9)); return hit === undefined ? out(128, "", "fatal: missing") : out(0, `${hit}\n`); }
-        return a2.startsWith("bad") ? out(128, "", "fatal: unknown") : out(0, `${a2.slice(0, -9)}\n`);
+        const target = a2 === "HEAD^{commit}" ? head : a2.slice(0, -9);
+        return commits.has(target) ? out(0, `${target}\n`) : out(128, "", "fatal: unknown");
       }
       if (tags.has(a1)) return out(128, "", "fatal: tag exists");
       tags.set(a1, a2);
+      head = shaB;
       return out(0);
     },
   };
@@ -63,10 +70,11 @@ const git = (initial: readonly (readonly [string, string])[] = []): WorldPowers 
 // fold-end
 export function proveTag(action: RunnableAction): void {
   assert.deepEqual(checkAction(action, { cases: [
-    { input: { repoDir: "repo", name: "v1", commit: "aaa" }, powers: git() },
-    { input: { repoDir: "repo", name: "v1", commit: "bbb" }, powers: git([["v1", "aaa"]]), code: "TAG_CONFLICT" },
-    { input: { repoDir: "repo", name: "v1", commit: "bad" }, powers: git(), code: "GIT_COMMAND_FAILED" },
-    { input: { repoDir: "repo", name: "--force", commit: "aaa" }, powers: git(), code: "INVALID_INPUT" },
+    { input: { repoDir: "repo", name: "v1", commit: shaA }, powers: git() },
+    { input: { repoDir: "repo", name: "v1", commit: shaB }, powers: git([["v1", shaA]]), code: "TAG_CONFLICT" },
+    { input: { repoDir: "repo", name: "v1", commit: missing }, powers: git(), code: "GIT_COMMAND_FAILED" },
+    { input: { repoDir: "repo", name: "v1", commit: "HEAD" }, powers: git(), code: "INVALID_INPUT" },
+    { input: { repoDir: "repo", name: "--force", commit: shaA }, powers: git(), code: "INVALID_INPUT" },
   ] }), []);
 }
 ```
@@ -112,14 +120,14 @@ export const tag = defineAction({
   input: contract("tag-in", { repoDir: t.string({ nonEmpty: true }), name: t.string({ nonEmpty: true }), commit: t.string({ nonEmpty: true }) }),
   output: contract("tagged", { name: t.string() }),
   run: ({ repoDir, name, commit }, powers) => {
-    if (name.startsWith("-") || commit.startsWith("-")) throw new ActionError("INVALID_INPUT", "flag-like argument");
+    if (name.startsWith("-")) throw new ActionError("INVALID_INPUT", "flag-like tag name");
+    if (!/^[0-9a-f]{40}$/.test(commit)) throw new ActionError("INVALID_INPUT", "commit must be a 40-character lowercase hex SHA");
     const want = powers.process({ executable: "git", args: ["rev-parse", "--verify", `${commit}^{commit}`], cwd: repoDir });
     if (want.exitCode !== 0) throw new ActionError("GIT_COMMAND_FAILED", want.stderr.trim());
-    const sha = want.stdout.trim();
     const existing = powers.process({ executable: "git", args: ["rev-parse", "--verify", `refs/tags/${name}^{commit}`], cwd: repoDir });
-    if (existing.exitCode === 0 && existing.stdout.trim() === sha) return { name };
+    if (existing.exitCode === 0 && existing.stdout.trim() === commit) return { name };
     if (existing.exitCode === 0) throw new ActionError("TAG_CONFLICT", `tag ${name} points to ${existing.stdout.trim()}`);
-    const out = powers.process({ executable: "git", args: ["tag", name, sha], cwd: repoDir });
+    const out = powers.process({ executable: "git", args: ["tag", name, commit], cwd: repoDir });
     if (out.exitCode !== 0) throw new ActionError("GIT_COMMAND_FAILED", out.stderr.trim());
     return { name };
   },
