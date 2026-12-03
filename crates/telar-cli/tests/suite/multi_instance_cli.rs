@@ -446,6 +446,23 @@ export default installation.config({{
             fleet.telar_seat(&op_seat).args(ok).assert().success();
         }
         assert_all_view_foreign_verbs_refused(&fleet, &op_seat);
+        let lead_only = seat_id_for_role(&hub_status, "lead");
+        assert_eq!(
+            refusal_code(
+                fleet
+                    .telar_seat(&op_seat)
+                    .args(["show", "--seat", &lead_seat])
+            ),
+            "SEAT_VIEW_REFUSED"
+        );
+        assert_eq!(
+            refusal_code(
+                fleet
+                    .telar_seat(&op_seat)
+                    .args(["show", "--seat", &lead_only])
+            ),
+            "SEAT_VIEW_REFUSED"
+        );
         assert_cross_instance_refused(&fleet, &lead_seat);
         assert_cross_instance_refused(&fleet, &rev_seat);
         assert_cross_instance_refused(&fleet, "hub/s-999999");
@@ -610,13 +627,14 @@ export default installation.config({{
     #[cfg(unix)]
     struct ModeGuard {
         path: PathBuf,
+        restore: u32,
     }
 
     #[cfg(unix)]
     impl ModeGuard {
-        fn lock_down(path: PathBuf) -> Self {
+        fn lock_down(path: PathBuf, restore: u32) -> Self {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
-            Self { path }
+            Self { path, restore }
         }
     }
 
@@ -625,7 +643,7 @@ export default installation.config({{
         fn drop(&mut self) {
             drop(fs::set_permissions(
                 &self.path,
-                fs::Permissions::from_mode(0o755),
+                fs::Permissions::from_mode(self.restore),
             ));
         }
     }
@@ -637,22 +655,41 @@ export default installation.config({{
         fleet.add_manual("alpha", QuerySet::StandardOnly);
         fleet.run_ok(&["host", "--all", "--once"]);
 
-        let state_guard = ModeGuard::lock_down(fleet.state_dir("alpha"));
-        let st_state = status_entry(&fleet.status_all(), "alpha");
-        assert_eq!(st_state["hostStatus"], "error", "{st_state}");
-        assert_eq!(st_state["lastError"]["code"], "STATE_ERROR", "{st_state}");
+        let stale = json!({"at": 1, "code": "STALE_ERR", "message": "old failure"});
+        let last_err_path = fleet.state_dir("alpha").join("last-error.json");
+        fs::write(&last_err_path, format!("{stale}\n")).unwrap();
+        let lock_guard = ModeGuard::lock_down(fleet.state_dir("alpha").join("host.lock"), 0o644);
+        let st_lock = status_entry(&fleet.status_all(), "alpha");
+        assert_eq!(st_lock["hostStatus"], "error", "{st_lock}");
+        assert_eq!(st_lock["lastError"]["code"], "STATE_ERROR", "{st_lock}");
+        drop(lock_guard);
+        fs::remove_file(&last_err_path).unwrap();
+
+        let state_guard = ModeGuard::lock_down(fleet.state_dir("alpha"), 0o755);
+        assert_eq!(
+            status_entry(&fleet.status_all(), "alpha")["lastError"]["code"],
+            "STATE_ERROR"
+        );
         drop(state_guard);
 
         let share_dir = fleet.xdg_data.join("telar/alpha");
-        let share_guard = ModeGuard::lock_down(share_dir);
-        let st_trail = status_entry(&fleet.status_all(), "alpha");
-        assert_eq!(st_trail["hostStatus"], "error", "{st_trail}");
-        assert_eq!(st_trail["lastError"]["code"], "TRAIL_ERROR", "{st_trail}");
+        let share_guard = ModeGuard::lock_down(share_dir.clone(), 0o755);
+        assert_eq!(
+            status_entry(&fleet.status_all(), "alpha")["lastError"]["code"],
+            "TRAIL_ERROR"
+        );
         let qr = fleet.run_json(&["query", "--all", "cases"]);
-        assert_eq!(qr["skipped"][0]["instance"], "alpha");
         assert_eq!(qr["skipped"][0]["reason"], "TRAIL_ERROR", "{qr}");
         drop(share_guard);
 
+        fleet.run_ok(&["pause", "alpha"]);
+        let paused_guard = ModeGuard::lock_down(share_dir, 0o755);
+        let st_paused = status_entry(&fleet.status_all(), "alpha");
+        assert_eq!(st_paused["hostStatus"], "error", "{st_paused}");
+        assert_eq!(st_paused["lastError"]["code"], "TRAIL_ERROR", "{st_paused}");
+        drop(paused_guard);
+
+        fleet.run_ok(&["resume", "alpha"]);
         assert_eq!(
             status_entry(&fleet.status_all(), "alpha")["hostStatus"],
             "stopped"

@@ -206,19 +206,23 @@ impl InstallationHome {
             .ok_or_else(|| String::from("non-UTF-8 trail path"))
     }
 
-    pub(super) fn ensure_created(&self, config_checkout: &Path) -> Result<(), String> {
-        let config_files = files_for_dir(&self.config_dir)?;
+    pub(super) fn ensure_data_and_state_dirs(&self) -> Result<(), String> {
         let share_files = files_for_dir(&self.share_dir)?;
         let state_files = files_for_dir(&self.state_dir)?;
-        config_files
-            .ensure_root()
-            .map_err(|e| format!("HOME_ERROR: {e}"))?;
         share_files
             .ensure_root()
             .map_err(|e| format!("HOME_ERROR: {e}"))?;
         state_files
             .ensure_root()
+            .map_err(|e| format!("HOME_ERROR: {e}"))
+    }
+
+    pub(super) fn ensure_created(&self, config_checkout: &Path) -> Result<(), String> {
+        let config_files = files_for_dir(&self.config_dir)?;
+        config_files
+            .ensure_root()
             .map_err(|e| format!("HOME_ERROR: {e}"))?;
+        self.ensure_data_and_state_dirs()?;
         let _meta_lock = lock_host_meta(&config_files)?;
         let existing = self.read_host_meta().ok().flatten();
         if existing
@@ -246,12 +250,6 @@ impl InstallationHome {
             .read_to_string(HOST_META)
             .map_err(|e| format!("HOME_ERROR: {e}"))?;
         parse_host_meta(&raw).map(Some)
-    }
-
-    pub(super) fn is_paused(&self) -> Result<bool, String> {
-        Ok(self
-            .read_host_meta()?
-            .is_some_and(|meta| meta.paused == PauseState::Paused))
     }
 
     pub(super) fn read_config_dir(&self) -> Result<Option<PathBuf>, String> {

@@ -45,8 +45,9 @@ pub(super) fn resolve_seat_context(
     };
     if let Some(address) = &env_seat {
         let target = context.instance().map_err(|r| render_refusal(&r))?;
-        if target != address.installation {
-            return Err(foreign_seat_verb_refusal(address, &target));
+        let target_seat = context.seat().map(|s| s.seat.as_str());
+        if target != address.installation || target_seat != Some(address.seat.as_str()) {
+            return Err(conflicting_seat_refusal(address, &target, target_seat));
         }
     }
     Ok(context)
@@ -60,6 +61,25 @@ fn foreign_seat_verb_refusal(address: &SeatAddress, target: &str) -> String {
             address.installation, address.seat
         ),
         "Unset TELAR_SEAT to act as a manual seat on another instance.",
+    ))
+}
+
+fn conflicting_seat_refusal(
+    address: &SeatAddress,
+    target_instance: &str,
+    target_seat: Option<&str>,
+) -> String {
+    let target = target_seat.map_or_else(
+        || target_instance.to_owned(),
+        |seat| format!("{target_instance}/{seat}"),
+    );
+    render_refusal(&cli_refusal(
+        "SEAT_VIEW_REFUSED",
+        format!(
+            "seat {}/{} cannot act as seat {target}",
+            address.installation, address.seat
+        ),
+        "Unset TELAR_SEAT to select a different seat with --seat.",
     ))
 }
 

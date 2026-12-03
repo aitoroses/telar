@@ -97,7 +97,7 @@ fn inspect_instance(reg: &RegisteredInstance) -> InstanceStatus {
             None
         }
     };
-    let mut last_error = match reg.home.read_last_error() {
+    let persisted_error = match reg.home.read_last_error() {
         Ok(err) => err,
         Err(msg) => {
             probe_err.get_or_insert_with(|| probe_error("STATE_ERROR", msg));
@@ -105,9 +105,10 @@ fn inspect_instance(reg: &RegisteredInstance) -> InstanceStatus {
         }
     };
     let trail = inspect_trail(&reg.home);
-    if last_error.is_none() {
-        last_error = probe_err.clone().or(trail.error);
+    if let Some(err) = trail.error {
+        probe_err.get_or_insert(err);
     }
+    let last_error = probe_err.clone().or(persisted_error);
     let host_status =
         classify_host_status(reg.paused, lock, probe_err.as_ref(), last_error.as_ref());
     InstanceStatus {
@@ -133,10 +134,12 @@ fn probe_error(code: &str, message: String) -> HostLastError {
 fn classify_host_status(
     paused: PauseState,
     lock: LockState,
-    probe_error: Option<&HostLastError>,
+    live_probe_error: Option<&HostLastError>,
     last_error: Option<&HostLastError>,
 ) -> &'static str {
-    if paused == PauseState::Paused && probe_error.is_none() {
+    if live_probe_error.is_some() {
+        "error"
+    } else if paused == PauseState::Paused {
         "paused"
     } else if last_error.is_some() {
         "error"

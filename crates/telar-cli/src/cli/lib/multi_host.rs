@@ -136,11 +136,20 @@ impl Supervisor {
         if now < inst.next_due_ms {
             return;
         }
-        match inst.home.is_paused() {
-            Ok(true) => {
+        match inst.home.read_host_meta() {
+            Ok(None) => {
                 self.instances.remove(name);
             }
-            Ok(false) => tick_instance(inst, clock),
+            Ok(Some(meta)) if meta.paused == PauseState::Paused => {
+                self.instances.remove(name);
+            }
+            Ok(Some(meta)) => {
+                if inst.config_dir != meta.config_dir {
+                    inst.config_dir = meta.config_dir;
+                    inst.loaded = None;
+                }
+                tick_instance(inst, clock);
+            }
             Err(error) => {
                 let home = inst.home.clone();
                 self.instances.remove(name);
@@ -266,7 +275,7 @@ fn run_instance_pass(inst: &mut SupervisedInstance, log: &mut impl Write) -> Res
                 "Run telar check in the configuration directory to re-register it.",
             )));
         }
-        inst.home.ensure_created(&loaded.config.checkout_dir)?;
+        inst.home.ensure_data_and_state_dirs()?;
         inst.loaded = Some(loaded);
     }
     let Some(loaded) = inst.loaded.as_ref() else {
@@ -331,12 +340,12 @@ mod tests {
     use super::Supervisor;
     use crate::cli::lib::home::{CliEnv, InstallationHome, PauseState, TerminalMode};
     use crate::cli::lib::host::mint_clock_power;
+    use std::fs;
+    use std::path::Path;
     use telar_scratch::scratch;
 
-    #[test]
-    fn tick_named_skips_and_drops_instance_paused_before_its_pass() {
-        let root = scratch("multi-host-midtick-pause").unwrap();
-        let env = CliEnv {
+    fn test_env(root: &Path) -> CliEnv {
+        CliEnv {
             xdg_config_home: Some(root.join("config").to_str().unwrap().to_owned()),
             xdg_data_home: Some(root.join("data").to_str().unwrap().to_owned()),
             xdg_state_home: Some(root.join("state").to_str().unwrap().to_owned()),
@@ -345,7 +354,13 @@ mod tests {
             cwd: None,
             explicit_instance: None,
             terminal: TerminalMode::Pipe,
-        };
+        }
+    }
+
+    #[test]
+    fn tick_named_skips_and_drops_instance_paused_before_its_pass() {
+        let root = scratch("multi-host-midtick-pause").unwrap();
+        let env = test_env(&root);
         let home = InstallationHome::resolve("alpha", &env).unwrap();
         home.ensure_created(&root.join("missing-checkout")).unwrap();
         let clock = mint_clock_power().unwrap();
@@ -358,5 +373,24 @@ mod tests {
         assert!(!sup.instances.contains_key("alpha"));
         assert!(!home.state_dir.join("host.lock").exists());
         assert!(home.read_last_error().unwrap().is_none());
+    }
+
+    #[test]
+    fn tick_named_drops_removed_registration_without_recreating_host_json() {
+        let root = scratch("multi-host-removed-reg").unwrap();
+        let env = test_env(&root);
+        let home = InstallationHome::resolve("alpha", &env).unwrap();
+        home.ensure_created(&root.join("missing-checkout")).unwrap();
+        let clock = mint_clock_power().unwrap();
+        let mut sup = Supervisor::new();
+        sup.sync_registered(&env, &clock).unwrap();
+        assert!(sup.instances.contains_key("alpha"));
+
+        let meta_path = home.config_dir.join("host.json");
+        fs::remove_file(&meta_path).unwrap();
+        sup.tick_named("alpha", &clock);
+        assert!(!sup.instances.contains_key("alpha"));
+        assert!(!meta_path.exists());
+        assert!(!home.state_dir.join("host.lock").exists());
     }
 }
