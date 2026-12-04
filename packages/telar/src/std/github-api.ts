@@ -177,6 +177,7 @@ export function resolveGithubCommitTarget<Entry extends GithubRepoEntry>(
 
 export interface PullSummary {
   readonly number?: string;
+  readonly headSha: string;
   readonly url?: string;
   readonly state?: string;
   readonly mergedAt?: string;
@@ -198,6 +199,7 @@ export function matchingPulls(rawList: readonly unknown[], head: string): PullSu
     const mergedAt = nonEmpty(item["merged_at"]);
     const mergeCommitSha = nonEmpty(item["merge_commit_sha"]);
     out.push({
+      headSha: sha,
       ...(number !== undefined ? { number } : {}),
       ...(url !== undefined ? { url } : {}),
       ...(state !== undefined ? { state } : {}),

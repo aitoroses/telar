@@ -1587,6 +1587,7 @@ describe("std HTTP observers (github-checks and http-status)", () => {
           body: {
             number: 42,
             state: "open",
+            head: { sha: "abc1234deadbeef" },
             mergeable: false,
             mergeable_state: "dirty",
             html_url: "https://github.com/acme/api/pull/42",
@@ -1616,6 +1617,7 @@ describe("std HTTP observers (github-checks and http-status)", () => {
                 body: {
                   number: 42,
                   state: "open",
+                  head: { sha: "abc1234deadbeef" },
                   mergeable: false,
                   mergeable_state: "dirty",
                   html_url: "https://github.com/acme/api/pull/42",
@@ -1644,7 +1646,12 @@ describe("std HTTP observers (github-checks and http-status)", () => {
         {
           path: "/repos/acme/api/pulls/42",
           status: 200,
-          body: { number: 42, state: "open", mergeable_state: "dirty" },
+          body: {
+            number: 42,
+            state: "open",
+            head: { sha: "ABC1234DEADBEEF" },
+            mergeable_state: "dirty",
+          },
         },
       ]),
     );
@@ -1655,11 +1662,37 @@ describe("std HTTP observers (github-checks and http-status)", () => {
       },
     });
 
-    // Pending / unknown / clean / closed detail states stay pending ({ ok: null })
+    // Pending / unknown / clean / closed / stale-head detail states stay pending ({ ok: null })
     for (const detailBody of [
-      { number: 42, state: "open", mergeable: null, mergeable_state: "unknown" },
-      { number: 42, state: "open", mergeable: true, mergeable_state: "clean" },
-      { number: 42, state: "closed", mergeable: false, mergeable_state: "dirty" },
+      {
+        number: 42,
+        state: "open",
+        head: { sha: "abc1234deadbeef" },
+        mergeable: null,
+        mergeable_state: "unknown",
+      },
+      {
+        number: 42,
+        state: "open",
+        head: { sha: "abc1234deadbeef" },
+        mergeable: true,
+        mergeable_state: "clean",
+      },
+      {
+        number: 42,
+        state: "closed",
+        head: { sha: "abc1234deadbeef" },
+        mergeable: false,
+        mergeable_state: "dirty",
+      },
+      {
+        number: 42,
+        state: "open",
+        head: { sha: "abc1234cafebabe" },
+        mergeable: false,
+        mergeable_state: "dirty",
+      },
+      { number: 42, state: "open", mergeable: false, mergeable_state: "dirty" },
     ]) {
       const observed = githubChecksObserver.dispatch(
         {
@@ -1675,6 +1708,119 @@ describe("std HTTP observers (github-checks and http-status)", () => {
       );
       expect(observed).toEqual({ ok: null });
     }
+
+    // Full SHA: a PR that advanced to a newer head between /pulls and detail is skipped instead of failing the old commit
+    const fullHead = "0123456789abcdef0123456789abcdef01234567";
+    const newerHead = "fedcba9876543210fedcba9876543210fedcba98";
+    const fullHeadEmptyChecks: readonly Stub[] = [
+      {
+        path: `/repos/acme/api/commits/${fullHead}/check-runs`,
+        status: 200,
+        body: { check_runs: [] },
+      },
+      {
+        path: `/repos/acme/api/commits/${fullHead}/status`,
+        status: 200,
+        body: { statuses: [] },
+      },
+    ];
+    expect(
+      githubChecksObserver.dispatch(
+        {
+          check: "ci.green",
+          args: { head: fullHead },
+          params: { owner: "acme", name: "api", required: ["build"], failOnMergeConflict: true },
+        },
+        netWorld([
+          ...fullHeadEmptyChecks,
+          {
+            path: `/repos/acme/api/commits/${fullHead}/pulls`,
+            status: 200,
+            body: [
+              {
+                number: 50,
+                state: "open",
+                head: { sha: fullHead },
+                html_url: "https://github.com/acme/api/pull/50",
+              },
+            ],
+          },
+          {
+            path: "/repos/acme/api/pulls/50",
+            status: 200,
+            body: {
+              number: 50,
+              state: "open",
+              head: { sha: newerHead },
+              mergeable: false,
+              mergeable_state: "dirty",
+              html_url: "https://github.com/acme/api/pull/50",
+            },
+          },
+        ]),
+      ),
+    ).toEqual({ ok: null });
+
+    // Skips an advanced PR and continues inspecting remaining matching open PRs
+    expect(
+      githubChecksObserver.dispatch(
+        {
+          check: "ci.green",
+          args: { head: fullHead },
+          params: { owner: "acme", name: "api", required: ["build"], failOnMergeConflict: true },
+        },
+        netWorld([
+          ...fullHeadEmptyChecks,
+          {
+            path: `/repos/acme/api/commits/${fullHead}/pulls`,
+            status: 200,
+            body: [
+              {
+                number: 50,
+                state: "open",
+                head: { sha: fullHead },
+                html_url: "https://github.com/acme/api/pull/50",
+              },
+              {
+                number: 51,
+                state: "open",
+                head: { sha: fullHead },
+                html_url: "https://github.com/acme/api/pull/51",
+              },
+            ],
+          },
+          {
+            path: "/repos/acme/api/pulls/50",
+            status: 200,
+            body: {
+              number: 50,
+              state: "open",
+              head: { sha: newerHead },
+              mergeable: false,
+              mergeable_state: "dirty",
+              html_url: "https://github.com/acme/api/pull/50",
+            },
+          },
+          {
+            path: "/repos/acme/api/pulls/51",
+            status: 200,
+            body: {
+              number: 51,
+              state: "open",
+              head: { sha: fullHead },
+              mergeable: false,
+              mergeable_state: "dirty",
+              html_url: "https://github.com/acme/api/pull/51",
+            },
+          },
+        ]),
+      ),
+    ).toEqual({
+      ok: false,
+      evidence: {
+        refs: [{ kind: "pull-request", id: "51", url: "https://github.com/acme/api/pull/51" }],
+      },
+    });
 
     // 422 on /commits/{head}/pulls returns pending ({ ok: null }); 500 throws GITHUB_API_ERROR
     expect(

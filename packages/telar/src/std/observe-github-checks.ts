@@ -621,6 +621,9 @@ function detectMergeConflict(
   );
   for (const pr of openPulls) {
     const detail = getGithubJsonObject(powers, `${repoBase}/pulls/${pr.number}`);
+    const detailHead = detail["head"];
+    const detailSha = isRec(detailHead) ? nonEmpty(detailHead["sha"]) : undefined;
+    if (detailSha === undefined || detailSha.toLowerCase() !== pr.headSha.toLowerCase()) continue;
     if (
       detail["state"] === "open" &&
       (detail["mergeable"] === false || detail["mergeable_state"] === "dirty")
