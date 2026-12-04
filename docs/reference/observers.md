@@ -85,19 +85,19 @@ All five standard observers (`commandObserver`, `httpStatusObserver`, `githubChe
 Exported as `githubChecksObserver` from `telar/std` ([packages/telar/src/std/observe-github-checks.ts](../../packages/telar/src/std/observe-github-checks.ts)). An installation lists it in `defineInstallation({ observers: [githubChecksObserver], capabilities: ["network"] })`. Reads GitHub check runs (`/repos/{owner}/{name}/commits/{head}/check-runs`) and commit statuses (`/repos/{owner}/{name}/commits/{head}/status`) for a commit SHA.
 
 - **Params:**
-  - Direct: `{ owner, name, required?, requiredPrefixes?, allReported?, minChecks?, exclude?, after?, head?, apiScheme?, apiAuthority? }`
-  - Table lookup: `{ repo: { "$check": "repo" }, head: { "$check": "head" }, after?, byRepo: { "<repo>": { owner, name, required?, requiredPrefixes?, allReported?, minChecks?, exclude?, after?, apiScheme?, apiAuthority? } } }`
-  - Selectors: each entry must specify at least one of non-empty `required` (exact check names), non-empty `requiredPrefixes` (every prefix must match at least one non-excluded check), or `allReported: true` (every non-excluded reported check and commit status). `minChecks` (positive safe integer `>= 1`, default `1`) is valid only when `allReported: true`. `exclude` lists exact names ignored by `allReported` and `requiredPrefixes`. `after` is an optional ISO-8601 timestamp with explicit timezone (`Z` or `±HH:MM`) downgrading stale failures at or before that time to pending.
-  - Defaults: `apiScheme = "https"`, `apiAuthority = "api.github.com"`, `minChecks = 1` (when `allReported: true`).
+  - Direct: `{ owner, name, required?, requiredPrefixes?, allReported?, minChecks?, exclude?, after?, failOnMergeConflict?, head?, apiScheme?, apiAuthority? }`
+  - Table lookup: `{ repo: { "$check": "repo" }, head: { "$check": "head" }, after?, failOnMergeConflict?, byRepo: { "<repo>": { owner, name, required?, requiredPrefixes?, allReported?, minChecks?, exclude?, after?, failOnMergeConflict?, apiScheme?, apiAuthority? } } }`
+  - Selectors: each entry must specify at least one of non-empty `required` (exact check names), non-empty `requiredPrefixes` (every prefix must match at least one non-excluded check), or `allReported: true` (every non-excluded reported check and commit status). `minChecks` (positive safe integer `>= 1`, default `1`) is valid only when `allReported: true`. `exclude` lists exact names ignored by `allReported` and `requiredPrefixes`. `after` is an optional ISO-8601 timestamp with explicit timezone (`Z` or `±HH:MM`) downgrading stale failures at or before that time to pending. `failOnMergeConflict` is an optional boolean (per-entry overrides top-level `byRepo`) that, when `true` and checks are still pending (`ok: null`), inspects matching open pull requests via `/commits/{head}/pulls` and `/pulls/{number}` and returns `ok: false` on `mergeable: false` or `mergeable_state: "dirty"` (treating `mergeable: null`, `mergeable_state: "unknown"`, `mergeable: true`, and HTTP `422` on `/commits/{head}/pulls` as pending `ok: null`, with zero extra requests when `false`/omitted or when checks already returned `true`/`false`).
+  - Defaults: `apiScheme = "https"`, `apiAuthority = "api.github.com"`, `minChecks = 1` (when `allReported: true`), `failOnMergeConflict = false`.
 - **Grants:** `capabilities: ["network"]` and `network` GET to `{apiScheme}://{apiAuthority}/repos/...` on `roster.grants["telar.std"]`.
 - **Credentials:** Resolved in Rust for `https://api.github.com` only (`GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth token --hostname github.com`, otherwise anonymous). No `secretRef` or `secrets` grant entry is needed; a 401 or 404 with no credential refuses with `GITHUB_AUTH_MISSING`.
 - **Result:**
-  - `ok: false` when any matched check failed (fails immediately even while another prefix is missing or `minChecks` is not yet met).
+  - `ok: false` when any matched check failed (fails immediately even while another prefix is missing or `minChecks` is not yet met), or when checks are pending, `failOnMergeConflict: true`, and a matching open pull request reports `mergeable: false` or `mergeable_state: "dirty"`.
   - `ok: true` when every selector requirement is met (`allReported` meets `minChecks`, every prefix in `requiredPrefixes` matches at least one non-excluded check, every name in `required` is present) and every matched check succeeded (`success`, `neutral`, or `skipped`).
   - `ok: null` otherwise (pending, not yet reported, or below `minChecks`).
   - Both `/check-runs` and `/status` are paginated with bounded pages (`per_page=100`, up to 10 pages); non-array payloads, contradictory empty pages, or pagination beyond 10 pages refuse with `GITHUB_API_ERROR`.
 - **Evidence (when `ok` is boolean):**
-  - `refs`: `{ kind: "check-run", id, url? }` for each matched run (using the run's numeric/string `id` or check name, and `html_url` / `details_url` / `target_url`).
+  - `refs`: `{ kind: "check-run", id, url? }` for each matched run (using the run's numeric/string `id` or check name, and `html_url` / `details_url` / `target_url`), or `[{ kind: "pull-request", id, url? }]` when failing on a merge conflict.
   - `durationMs`: span in milliseconds from the earliest `started_at` to the latest `completed_at` across matched runs (omitted when timestamps are absent).
 
 ### telar.std/observe/github-pull/1
@@ -325,13 +325,13 @@ Standard observer reading GitHub commit check-runs and statuses under `powers.ne
 
 ### `GithubChecksEntry`
 ```ts
-import type { GithubChecksEntry } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: Eq<Flat<GithubChecksEntry>, { readonly owner: string; readonly name: string; readonly head?: string; readonly apiScheme?: "http" | "https"; readonly apiAuthority?: string; readonly required?: readonly string[]; readonly requiredPrefixes?: readonly string[]; readonly allReported?: boolean; readonly minChecks?: number; readonly exclude?: readonly string[]; readonly after?: string }> = true;
+import type { GithubChecksEntry } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: Eq<Flat<GithubChecksEntry>, { readonly owner: string; readonly name: string; readonly head?: string; readonly apiScheme?: "http" | "https"; readonly apiAuthority?: string; readonly required?: readonly string[]; readonly requiredPrefixes?: readonly string[]; readonly allReported?: boolean; readonly minChecks?: number; readonly exclude?: readonly string[]; readonly after?: string; readonly failOnMergeConflict?: boolean }> = true;
 ```
 Direct repository configuration for [`githubChecksObserver`](#githubchecksobserver), requiring at least one of `required`, `requiredPrefixes`, or `allReported: true`. See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `GithubChecksParams`
 ```ts
-import type { GithubChecksEntry, GithubChecksParams } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<GithubChecksParams, GithubChecksEntry | { readonly byRepo: Readonly<Record<string, GithubChecksEntry>>; readonly repo?: string; readonly head?: string; readonly after?: string; readonly apiScheme?: "http" | "https"; readonly apiAuthority?: string }> = true;
+import type { GithubChecksEntry, GithubChecksParams } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<GithubChecksParams, GithubChecksEntry | { readonly byRepo: Readonly<Record<string, GithubChecksEntry>>; readonly repo?: string; readonly head?: string; readonly after?: string; readonly failOnMergeConflict?: boolean; readonly apiScheme?: "http" | "https"; readonly apiAuthority?: string }> = true;
 ```
 Direct [`GithubChecksEntry`](#githubchecksentry) or `byRepo` lookup table accepted by [`githubChecksObserver`](#githubchecksobserver). See [Observer](../learn/04-world-and-powers.md#observer).
 

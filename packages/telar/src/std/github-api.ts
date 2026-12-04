@@ -150,7 +150,12 @@ function selectGithubRepoEntry<Entry extends GithubRepoEntry>(
 export function resolveGithubCommitTarget<Entry extends GithubRepoEntry>(
   p: GithubRepoParams<Entry>,
   args: Readonly<Record<string, unknown>>,
-): { readonly entry: Entry; readonly head: string; readonly base: string } {
+): {
+  readonly entry: Entry;
+  readonly head: string;
+  readonly repoBase: string;
+  readonly base: string;
+} {
   const entry = selectGithubRepoEntry(p, args);
   const head = nonEmpty(entry.head) ?? nonEmpty(p.head) ?? nonEmpty(args["head"]);
   if (head === undefined || !HEX_SHA_RE.test(head)) {
@@ -161,11 +166,46 @@ export function resolveGithubCommitTarget<Entry extends GithubRepoEntry>(
   }
   const scheme = entry.apiScheme ?? p.apiScheme ?? "https";
   const authority = nonEmpty(entry.apiAuthority) ?? nonEmpty(p.apiAuthority) ?? "api.github.com";
+  const repoBase = `${scheme}://${authority}/repos/${entry.owner}/${entry.name}`;
   return {
     entry,
     head,
-    base: `${scheme}://${authority}/repos/${entry.owner}/${entry.name}/commits/${head}`,
+    repoBase,
+    base: `${repoBase}/commits/${head}`,
   };
+}
+
+export interface PullSummary {
+  readonly number?: string;
+  readonly url?: string;
+  readonly state?: string;
+  readonly mergedAt?: string;
+  readonly mergeCommitSha?: string;
+}
+
+export function matchingPulls(rawList: readonly unknown[], head: string): PullSummary[] {
+  const want = head.toLowerCase();
+  const out: PullSummary[] = [];
+  for (const item of rawList) {
+    if (!isRec(item)) continue;
+    const prHead = item["head"];
+    if (!isRec(prHead)) continue;
+    const sha = nonEmpty(prHead["sha"]);
+    if (sha === undefined || !sha.toLowerCase().startsWith(want)) continue;
+    const number = jsonId(item["number"]);
+    const url = nonEmpty(item["html_url"]);
+    const state = nonEmpty(item["state"]);
+    const mergedAt = nonEmpty(item["merged_at"]);
+    const mergeCommitSha = nonEmpty(item["merge_commit_sha"]);
+    out.push({
+      ...(number !== undefined ? { number } : {}),
+      ...(url !== undefined ? { url } : {}),
+      ...(state !== undefined ? { state } : {}),
+      ...(mergedAt !== undefined ? { mergedAt } : {}),
+      ...(mergeCommitSha !== undefined ? { mergeCommitSha } : {}),
+    });
+  }
+  return out;
 }
 
 export function getGithubJson(

@@ -10,15 +10,18 @@ import {
 import type { WorldPowers } from "../powers.js";
 import type { StandardSchema } from "../standard-schema.js";
 import {
+  getGithubJsonArray,
   getGithubJsonObject,
   isRec,
   jsonId,
+  matchingPulls,
   nonEmpty,
   parseGithubRepoEntry,
   parseGithubRepoParams,
   resolveGithubCommitTarget,
   type GithubRepoEntry,
   type Parsed,
+  type PullSummary,
 } from "./github-api.js";
 
 /** One GitHub repo check-runs configuration. */
@@ -29,6 +32,7 @@ export interface GithubChecksEntry extends GithubRepoEntry {
   readonly minChecks?: number;
   readonly exclude?: readonly string[];
   readonly after?: string;
+  readonly failOnMergeConflict?: boolean;
 }
 
 /** Direct GitHub repo config or a table keyed by the check's `repo`. */
@@ -39,6 +43,7 @@ export type GithubChecksParams =
       readonly repo?: string;
       readonly head?: string;
       readonly after?: string;
+      readonly failOnMergeConflict?: boolean;
       readonly apiScheme?: "http" | "https";
       readonly apiAuthority?: string;
     };
@@ -134,6 +139,25 @@ function parseStringList(
   return { value: list };
 }
 
+function parseFailOnMergeConflict(
+  raw: Readonly<Record<string, unknown>>,
+  path: readonly string[],
+): Parsed<{ readonly failOnMergeConflict?: boolean }> {
+  const value = raw["failOnMergeConflict"];
+  if (value === undefined) return { value: {} };
+  if (typeof value !== "boolean") {
+    return {
+      issues: [
+        {
+          path: [...path, "failOnMergeConflict"],
+          message: "failOnMergeConflict must be a boolean",
+        },
+      ],
+    };
+  }
+  return { value: { failOnMergeConflict: value } };
+}
+
 function parseEntry(raw: unknown, path: readonly string[]): Parsed<GithubChecksEntry> {
   if (!isRec(raw))
     return { issues: [{ path, message: "a github-checks entry must be an object" }] };
@@ -188,6 +212,8 @@ function parseEntry(raw: unknown, path: readonly string[]): Parsed<GithubChecksE
   }
   const after = parseAfter(raw, path);
   if ("issues" in after) return after;
+  const failOnMergeConflict = parseFailOnMergeConflict(raw, path);
+  if ("issues" in failOnMergeConflict) return failOnMergeConflict;
   return {
     value: {
       ...base.value,
@@ -197,6 +223,7 @@ function parseEntry(raw: unknown, path: readonly string[]): Parsed<GithubChecksE
       ...(minChecks !== undefined ? { minChecks } : {}),
       ...(exclude.value !== undefined ? { exclude: exclude.value } : {}),
       ...after.value,
+      ...failOnMergeConflict.value,
     },
   };
 }
@@ -211,7 +238,9 @@ const params: StandardSchema<GithubChecksParams> = {
       if (!isRec(raw) || !("byRepo" in parsed.value)) return parsed;
       const after = parseAfter(raw, []);
       if ("issues" in after) return after;
-      return { value: { ...parsed.value, ...after.value } };
+      const failOnMergeConflict = parseFailOnMergeConflict(raw, []);
+      if ("issues" in failOnMergeConflict) return failOnMergeConflict;
+      return { value: { ...parsed.value, ...after.value, ...failOnMergeConflict.value } };
     },
   },
 };
@@ -570,6 +599,50 @@ function evaluateChecks(
   return evidence === undefined ? { ok: true } : { ok: true, evidence };
 }
 
+function detectMergeConflict(
+  powers: WorldPowers,
+  base: string,
+  repoBase: string,
+  head: string,
+): Observed {
+  let unknownCommit = false;
+  let rawPulls: readonly unknown[];
+  try {
+    rawPulls = getGithubJsonArray(powers, `${base}/pulls`, (status) => {
+      if (status === 422) unknownCommit = true;
+    });
+  } catch (err) {
+    if (unknownCommit) return { ok: null };
+    throw err;
+  }
+  const openPulls = matchingPulls(rawPulls, head).filter(
+    (pr): pr is PullSummary & { readonly number: string } =>
+      pr.state === "open" && pr.number !== undefined && /^\d+$/.test(pr.number),
+  );
+  for (const pr of openPulls) {
+    const detail = getGithubJsonObject(powers, `${repoBase}/pulls/${pr.number}`);
+    if (
+      detail["state"] === "open" &&
+      (detail["mergeable"] === false || detail["mergeable_state"] === "dirty")
+    ) {
+      const url = nonEmpty(detail["html_url"]) ?? pr.url;
+      return {
+        ok: false,
+        evidence: {
+          refs: [
+            {
+              kind: "pull-request",
+              id: pr.number,
+              ...(url !== undefined ? { url } : {}),
+            },
+          ],
+        },
+      };
+    }
+  }
+  return { ok: null };
+}
+
 /**
  * std's github-checks observer, written on the public SDK over `powers.network`.
  * Reads GitHub check-runs and commit statuses for a commit SHA and evaluates `required`,
@@ -580,12 +653,16 @@ export const githubChecksObserver: Observer<typeof GITHUB_CHECKS_OBSERVER_ID, Gi
     id: GITHUB_CHECKS_OBSERVER_ID,
     params,
     observe: ({ args, params: p }, powers): Observed => {
-      const { entry, base } = resolveGithubCommitTarget(p, args);
+      const { entry, head, repoBase, base } = resolveGithubCommitTarget(p, args);
       const afterMs = resolveAfterMs(entry, p, args);
       const states = new Map<string, CheckState>();
       const runs: RunDetail[] = [];
       collectCheckRuns(fetchAllCheckRuns(powers, base), states, runs, afterMs);
       collectStatuses(fetchAllStatuses(powers, base), states, runs, afterMs);
-      return evaluateChecks(entry, states, runs);
+      const verdict = evaluateChecks(entry, states, runs);
+      const failOnConflict =
+        entry.failOnMergeConflict ?? ("byRepo" in p ? p.failOnMergeConflict : undefined) ?? false;
+      if (verdict.ok !== null || !failOnConflict) return verdict;
+      return detectMergeConflict(powers, base, repoBase, head);
     },
   });

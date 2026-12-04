@@ -10,15 +10,14 @@ import {
 import type { StandardSchema } from "../standard-schema.js";
 import {
   getGithubJsonArray,
-  isRec,
-  jsonId,
-  nonEmpty,
+  matchingPulls,
   parseGithubRepoEntry,
   parseGithubRepoParams,
   resolveGithubCommitTarget,
   type GithubRepoEntry,
   type GithubRepoParams,
   type Parsed,
+  type PullSummary,
 } from "./github-api.js";
 
 /** One GitHub repo pull-request configuration. */
@@ -28,14 +27,6 @@ export type GithubPullEntry = GithubRepoEntry;
 export type GithubPullParams = GithubRepoParams<GithubPullEntry>;
 
 export const GITHUB_PULL_OBSERVER_ID = "telar.std/observe/github-pull/1";
-
-interface PullSummary {
-  readonly number?: string;
-  readonly url?: string;
-  readonly state?: string;
-  readonly mergedAt?: string;
-  readonly mergeCommitSha?: string;
-}
 
 function parseEntry(raw: unknown, path: readonly string[]): Parsed<GithubPullEntry> {
   return parseGithubRepoEntry(raw, path, "github-pull");
@@ -48,31 +39,6 @@ const params: StandardSchema<GithubPullParams> = {
     validate: (raw) => parseGithubRepoParams(raw, "github-pull", parseEntry),
   },
 };
-
-function matchingPulls(rawList: readonly unknown[], head: string): PullSummary[] {
-  const want = head.toLowerCase();
-  const out: PullSummary[] = [];
-  for (const item of rawList) {
-    if (!isRec(item)) continue;
-    const prHead = item["head"];
-    if (!isRec(prHead)) continue;
-    const sha = nonEmpty(prHead["sha"]);
-    if (sha === undefined || !sha.toLowerCase().startsWith(want)) continue;
-    const number = jsonId(item["number"]);
-    const url = nonEmpty(item["html_url"]);
-    const state = nonEmpty(item["state"]);
-    const mergedAt = nonEmpty(item["merged_at"]);
-    const mergeCommitSha = nonEmpty(item["merge_commit_sha"]);
-    out.push({
-      ...(number !== undefined ? { number } : {}),
-      ...(url !== undefined ? { url } : {}),
-      ...(state !== undefined ? { state } : {}),
-      ...(mergedAt !== undefined ? { mergedAt } : {}),
-      ...(mergeCommitSha !== undefined ? { mergeCommitSha } : {}),
-    });
-  }
-  return out;
-}
 
 function pullRef(pr: PullSummary): EvidenceRef | undefined {
   if (pr.number === undefined && pr.url === undefined) return undefined;
