@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.0](https://github.com/aitoroses/telar/compare/v0.14.0...v0.15.0) (2026-12-04)
+
+
+### Features
+
+* **std:** add opt-in failOnMergeConflict to github-checks observer ([#378](https://github.com/aitoroses/telar/issues/378)) ([f1f24ab](https://github.com/aitoroses/telar/commit/f1f24ab95d313bdc57fc33e0dbd8ac5a81c75add))
+
 ## [0.14.0](https://github.com/aitoroses/telar/compare/v0.13.0...v0.14.0) (2026-12-03)
 
 
