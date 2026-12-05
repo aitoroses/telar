@@ -41,6 +41,7 @@ A User decision that lives anywhere else is written into an ADR before work reli
 | ADR status and successor links | `just hygiene`: `scripts/adr-status.awk docs/adr/*.md` | [ADR 0039](docs/adr/0039-decisions-live-in-adrs-and-work-lives-in-issues.md) |
 | CI workflow shape: `push` only on main, main runs keyed by commit, `timeout-minutes` on every job (at most 10 in the workflow that runs on every PR), per-job mise tools, a docs-only skip in every job of that workflow that builds Rust | `just hygiene`: `scripts/ci-lint.sh` | [ADR 0052](docs/adr/0052-ci-workflows-hold-a-fast-shape.md) |
 | Every change deletes what it replaces in the same PR; a second way to do one thing is a defect, also in tooling: a new check is a step inside an existing just recipe, never a new recipe | `just hygiene`: `scripts/just-recipes.sh` (`scripts/just-recipes.txt`); review for code deletions | [ADR 0040](docs/adr/0040-a-change-deletes-what-it-replaces-and-a-second-way-is-a-defect.md) |
+| A Rust test fails at 30 s, half its 60 s limit; `just formal`'s deep runs keep SLOW at 60 s with no termination | `just test`: `.config/nextest.toml` (`slow-timeout`, `[profile.formal]`) | [ADR 0052](docs/adr/0052-ci-workflows-hold-a-fast-shape.md) |
 
 ## Speed
 
@@ -48,6 +49,7 @@ A User decision that lives anywhere else is written into an ADR before work reli
 - If a recipe warns that it is slow, follow its diagnosis before anything else.
 - One integration-test binary per crate.
 - Tests do not sleep, use the network or share state.
+- A Rust test fails at 30 s, half its 60 s limit (`.config/nextest.toml`); shorten the test, never raise the limit.
 - Never raise a time limit (a test's slow-timeout or testTimeout, a job's timeout-minutes) without a reason in the PR.
 
 Keep changes within the requested scope. Do not add attribution or co-author lines to commits
