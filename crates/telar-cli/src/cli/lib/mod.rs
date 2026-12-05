@@ -30,6 +30,7 @@ mod read_model;
 mod refusal;
 mod release;
 mod replay;
+mod retire;
 mod runner_impl;
 mod sdk;
 mod seam_ids;
@@ -57,6 +58,7 @@ use self::multi_host::cmd_host_all;
 use self::query::{QueryArgs, QueryScope, cmd_query, cmd_query_all, parse_query_args};
 use self::refusal::{cli_refusal, render_refusal};
 use self::replay::cmd_replay;
+use self::retire::cmd_retire;
 use self::show::{ShowArgs, Verb, cmd_show, parse_show_args};
 use self::suite::cmd_test;
 use self::table::OutputFormat;
@@ -93,6 +95,7 @@ const HELP: &str = "usage: telar <verb>  (global: -i, --instance <instance>)
   context                    print the instance and seat this directory resolves to, and by which rule
   pause [instance]           mark an instance paused so host --all skips it
   resume [instance]          clear paused on an instance so host --all runs it
+  retire <instance>          end every seat, unregister the instance and keep its trail
   update                     pin the installation imports again in telar.lock and refresh their types
   check [--all] [--json]     check telar.config.ts, or check all non-paused registered instances
   host [--all] [--once]      run one installation, or supervise all non-paused registered instances
@@ -114,6 +117,7 @@ enum Command {
     Use(String),
     Pause(Option<String>),
     Resume(Option<String>),
+    Retire(String),
     Build(BuildArgs),
     Context,
     Replay,
@@ -191,6 +195,7 @@ fn dispatch<O: Write, E: Write>(
         Command::Use(instance) => print_line(use_instance(&instance, cli_env), streams),
         Command::Pause(target) => print_line(pause_instance(target.as_deref(), cli_env), streams),
         Command::Resume(target) => print_line(resume_instance(target.as_deref(), cli_env), streams),
+        Command::Retire(instance) => cmd_retire(&instance, cli_env, streams),
         Command::Context => print_line(describe(cli_env), streams),
         Command::Answer(answer_cmd) => cmd_answer(&answer_cmd, cli_env, streams),
         Command::Show(show_args) => cmd_show(&show_args, cli_env, streams),
@@ -339,6 +344,7 @@ fn validate_instance_flag_target(command: &Command) -> Result<(), String> {
         | Command::Version
         | Command::Init(_)
         | Command::Use(_)
+        | Command::Retire(_)
         | Command::Build(_) => Err(String::from(
             "-i/--instance is not supported with this verb",
         )),
@@ -432,6 +438,10 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         (Some("init"), _) => Err(String::from("usage: telar init <installation>")),
         (Some("use" | "context"), _) => parse_context_args(args),
         (Some(verb @ ("pause" | "resume")), _) => parse_pause_args(verb, rest),
+        (Some("retire"), Some(instance)) if args.len() == 2 && !instance.starts_with('-') => {
+            Ok(Command::Retire(instance.to_owned()))
+        }
+        (Some("retire"), _) => Err(String::from("usage: telar retire <instance>")),
         (Some("build"), _) => parse_build_args(rest).map(Command::Build),
         (Some("check"), _) => parse_check_args(rest),
         (Some(verb @ ("update" | "test" | "replay")), None) => Ok(bare_verb(verb)),

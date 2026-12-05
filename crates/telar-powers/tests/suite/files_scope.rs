@@ -98,6 +98,104 @@ mod tests {
     }
 
     #[test]
+    fn rename_dir_moves_inside_root_and_refuses_escapes_symlinks_and_existing_targets() {
+        let dir = scratch("files-rename-dir").unwrap();
+        let outside = scratch("files-rename-dir-outside").unwrap();
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::write(dir.join("a/host.json"), "{}").unwrap();
+        fs::create_dir_all(dir.join("taken")).unwrap();
+        fs::write(dir.join("file.txt"), "x").unwrap();
+        symlink(&outside, dir.join("dirlink")).unwrap();
+
+        let power = files_power_for(&dir);
+        power.rename_dir("a", "_archive/a-1").unwrap();
+        assert!(!dir.join("a").exists());
+        assert_eq!(
+            fs::read_to_string(dir.join("_archive/a-1/host.json")).unwrap(),
+            "{}"
+        );
+        assert!(matches!(
+            power.rename_dir("a", "_archive/a-2").unwrap_err(),
+            FilesError::NotFound { .. }
+        ));
+        let taken = power.rename_dir("_archive/a-1", "taken").unwrap_err();
+        assert!(matches!(&taken, FilesError::Io { message } if message.contains("already exists")));
+        assert!(dir.join("_archive/a-1/host.json").exists());
+        for (from, to) in [("_archive/a-1", "../moved"), ("../x", "y")] {
+            assert!(matches!(
+                power.rename_dir(from, to).unwrap_err(),
+                FilesError::PathEscape { .. }
+            ));
+        }
+        for (from, to) in [("dirlink", "moved"), ("_archive/a-1", "dirlink/moved")] {
+            assert!(matches!(
+                power.rename_dir(from, to).unwrap_err(),
+                FilesError::SymlinkRejected { .. }
+            ));
+        }
+        assert!(matches!(
+            power.rename_dir("file.txt", "moved").unwrap_err(),
+            FilesError::Io { .. }
+        ));
+        assert!(dir.join("_archive/a-1/host.json").exists());
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn path_identities_hold_every_directory_the_walk_passes_through() {
+        let dir = scratch("files-identities").unwrap();
+        let outside = scratch("files-identities-outside").unwrap();
+        fs::create_dir_all(dir.join("home/inner")).unwrap();
+        fs::create_dir_all(outside.join("elsewhere")).unwrap();
+        fs::create_dir_all(outside.join("sibling")).unwrap();
+        symlink(dir.join("home/inner"), outside.join("into-home")).unwrap();
+        symlink(outside.join("into-home"), outside.join("chain")).unwrap();
+        let home = files_power_for(&dir).entry_identity("home").unwrap();
+        let through = |path: &Path, rel: &str| {
+            files_power_for(path)
+                .path_identities(rel)
+                .unwrap()
+                .contains(&home)
+        };
+        assert!(through(&dir, "home/inner"));
+        assert!(through(&dir.join("home"), ""));
+        assert!(through(&dir, "home/inner/missing/tail"));
+        assert!(through(&outside.join("into-home/deeper"), ""));
+        assert!(through(&outside.join("chain/deeper"), ""));
+        assert!(through(&dir.join("home/../outside-of-home"), ""));
+        assert!(!through(&outside.join("elsewhere"), ""));
+        assert!(!through(&outside.join("elsewhere/../sibling"), ""));
+        assert!(!through(&dir, "missing/home"));
+    }
+
+    #[test]
+    fn entry_identity_refuses_a_symlink_a_file_and_a_missing_entry() {
+        let dir = scratch("files-entry-identity").unwrap();
+        let outside = scratch("files-entry-identity-outside").unwrap();
+        fs::write(dir.join("file.txt"), "x").unwrap();
+        symlink(&outside, dir.join("link")).unwrap();
+        let power = files_power_for(&dir);
+        assert!(matches!(
+            power.entry_identity("link").unwrap_err(),
+            FilesError::SymlinkRejected { .. }
+        ));
+        assert!(matches!(
+            power.entry_identity("file.txt").unwrap_err(),
+            FilesError::Io { .. }
+        ));
+        assert!(matches!(
+            power.entry_identity("missing").unwrap_err(),
+            FilesError::NotFound { .. }
+        ));
+        assert!(matches!(
+            files_power_for(&dir.join("absent-root"))
+                .entry_identity("a")
+                .unwrap_err(),
+            FilesError::NotFound { .. }
+        ));
+    }
+
+    #[test]
     fn symlinked_root_leaf_and_subroot_ancestors_are_rejected_on_read_write_and_remove() {
         let dir = scratch("files-sym-root").unwrap();
         let outside = scratch("files-sym-root-out").unwrap();

@@ -11,7 +11,7 @@ use telar_core::protocol::{
 };
 use telar_core::world::{GrantIssuer, PowerKind, TimestampMs};
 use telar_powers::clock::ClockPower;
-use telar_powers::files::{FilesPower, HeldLock};
+use telar_powers::files::{FileIdentity, FilesError, FilesPower, HeldLock};
 use telar_std::host::{NudgePhase, SeatAddress, TELAR_SEAT_ENV, ToldRecord};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +90,8 @@ const LAST_PASS: &str = "last-pass.json";
 const LAST_ERROR: &str = "last-error.json";
 const HOST_LOG: &str = "host.log";
 const SEAT_RUNNERS: &str = "seat-runners.json";
+const ARCHIVE_DIR: &str = "_archive";
+const ARCHIVE_SLOTS: u32 = 1_000;
 
 pub(super) fn seat_key_error_key(role: &str, case_id: &str) -> String {
     format!("{role}|{case_id}")
@@ -157,6 +159,12 @@ pub(super) fn read_env(key: &str) -> Option<String> {
 }
 
 pub(super) const TRAIL_FILE: &str = "trail.sqlite";
+
+pub(super) enum ConfigHome {
+    Absent,
+    Real(FileIdentity),
+    Symlink,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct InstallationHome {
@@ -320,6 +328,89 @@ impl InstallationHome {
             }
         }
         Ok(entries)
+    }
+
+    fn config_root_files(&self) -> Result<(PathBuf, FilesPower), String> {
+        let root = self
+            .config_dir
+            .parent()
+            .ok_or_else(|| String::from("HOME_ERROR: missing config root"))?;
+        Ok((root.to_path_buf(), files_for_dir(root)?))
+    }
+
+    pub(super) fn archive(&self, date: &str) -> Result<PathBuf, String> {
+        let (root, files) = self.config_root_files()?;
+        let home_err = |e: FilesError| format!("HOME_ERROR: {e}");
+        for n in 1..=ARCHIVE_SLOTS {
+            let name = if n == 1 {
+                format!("{}-{date}", self.name)
+            } else {
+                format!("{}-{date}-{n}", self.name)
+            };
+            let rel = format!("{ARCHIVE_DIR}/{name}");
+            if files.probe_exists(&rel).map_err(home_err)? {
+                continue;
+            }
+            files.rename_dir(&self.name, &rel).map_err(home_err)?;
+            return Ok(root.join(ARCHIVE_DIR).join(name));
+        }
+        Err(format!(
+            "HOME_ERROR: {ARCHIVE_DIR} already holds {ARCHIVE_SLOTS} archives of {} for {date}",
+            self.name
+        ))
+    }
+
+    pub(super) fn config_home(&self) -> Result<ConfigHome, String> {
+        let (_, files) = self.config_root_files()?;
+        match files.entry_identity(&self.name) {
+            Ok(identity) => Ok(ConfigHome::Real(identity)),
+            Err(FilesError::NotFound { .. }) => Ok(ConfigHome::Absent),
+            Err(FilesError::SymlinkRejected { .. }) => Ok(ConfigHome::Symlink),
+            Err(e) => Err(format!("HOME_ERROR: {e}")),
+        }
+    }
+
+    pub(super) fn kept_under(
+        &self,
+        config_home: &ConfigHome,
+        checkout: &Path,
+    ) -> Result<Option<PathBuf>, String> {
+        let ConfigHome::Real(archived) = config_home else {
+            return Err(format!(
+                "HOME_ERROR: config home {} is not a directory",
+                self.config_dir.display()
+            ));
+        };
+        let home_err = |e: FilesError| format!("HOME_ERROR: {e}");
+        let share = files_for_dir(&self.share_dir)?;
+        let kept = [
+            (
+                self.share_dir.clone(),
+                share.path_identities("").map_err(home_err)?,
+            ),
+            (self.state_dir.clone(), path_identities(&self.state_dir)?),
+            (
+                self.trail_path(),
+                share.path_identities(TRAIL_FILE).map_err(home_err)?,
+            ),
+            (checkout.to_path_buf(), path_identities(checkout)?),
+        ];
+        Ok(kept
+            .into_iter()
+            .find(|(_, identities)| identities.contains(archived))
+            .map(|(path, _)| path))
+    }
+
+    pub(super) fn is_archived(&self) -> Result<bool, String> {
+        let (_, files) = self.config_root_files()?;
+        let dirs = files
+            .list_subdirs(ARCHIVE_DIR)
+            .map_err(|e| format!("HOME_ERROR: {e}"))?;
+        let prefix = format!("{}-", self.name);
+        Ok(dirs
+            .iter()
+            .filter_map(|dir| dir.strip_prefix(prefix.as_str()))
+            .any(is_archive_suffix))
     }
 
     fn write_host_meta(
@@ -589,6 +680,16 @@ impl InstallationHome {
     }
 }
 
+fn is_archive_suffix(suffix: &str) -> bool {
+    let mut parts = suffix.split('-');
+    let digits = |part: Option<&str>, len: usize| {
+        part.is_some_and(|p| p.len() == len && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let date = digits(parts.next(), 4) && digits(parts.next(), 2) && digits(parts.next(), 2);
+    let slot = parts.next().is_none_or(|p| p.parse::<u32>().is_ok());
+    date && slot && parts.next().is_none()
+}
+
 fn parse_seat_runners(raw: &str) -> Result<BTreeMap<String, SeatRunnerRoute>, String> {
     let parsed =
         parse_exact_json(raw).map_err(|e| format!("HOME_ERROR: invalid {SEAT_RUNNERS}: {e}"))?;
@@ -696,6 +797,12 @@ fn parse_host_meta(raw: &str) -> Result<HostMeta, String> {
         config_dir: PathBuf::from(dir),
         paused,
     })
+}
+
+fn path_identities(dir: &Path) -> Result<BTreeSet<FileIdentity>, String> {
+    files_for_dir(dir)?
+        .path_identities("")
+        .map_err(|e| format!("HOME_ERROR: {e}"))
 }
 
 pub(super) fn files_for_dir(dir: &Path) -> Result<FilesPower, String> {

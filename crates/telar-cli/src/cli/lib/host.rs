@@ -139,7 +139,7 @@ pub(super) fn cmd_host<O: Write, E: Write>(
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
     if cli_env.explicit_instance.is_some()
-        && let Err(refusal) = refuse_seat_host(cli_env)
+        && let Err(refusal) = refuse_seat_host(cli_env, "host")
     {
         return fail_err(streams.err, &render_refusal(&refusal));
     }
@@ -373,7 +373,7 @@ fn close_displaced_seats(
     Ok(attempted)
 }
 
-fn hold_host_lock(home: &InstallationHome) -> Result<HeldLock, Refusal> {
+pub(super) fn hold_host_lock(home: &InstallationHome) -> Result<HeldLock, Refusal> {
     let state = home
         .state_files()
         .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check the XDG state directory."))?;

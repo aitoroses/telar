@@ -391,6 +391,7 @@ mod tests {
                 "context",
                 "pause",
                 "resume",
+                "retire",
                 "update",
                 "check",
                 "host",

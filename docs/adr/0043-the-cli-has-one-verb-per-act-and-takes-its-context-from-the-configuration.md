@@ -14,6 +14,7 @@ The context comes from `telar.config.ts` in the working directory, the installat
 | Team, CI | `telar check` | Locks the imports, checks the types, runs the installation's admission and telar's admission of the generated spec, runs the installation's pack against this configuration on a fake world, and replays |
 | Operator | `telar check` | Verifies `telar.lock`, types, spec admission, scenarios, and open-case compatibility against an existing trail (printing any version delta) (amended 2026-12-01, D2; replaces `telar adopt`) |
 | Operator | `telar host [--once]` | Runs the installation, and creates its home on the first run |
+| Operator | `telar retire <instance>` | Ends every seat through the runner's `end`, unregisters the instance into `_archive` and keeps its trail (amended 2026-12-05, [ADR 0055](0055-telar-retire-ends-an-installation-and-keeps-its-trail.md)) |
 | Seat | `telar show` | The seat's debts, cases and messages (`telar.show/1`). With no `TELAR_SEAT`, it shows the host view |
 | Operator | `telar show <query>` | Runs a query the installation declares ([ADR 0038](0038-telar-runs-the-queries-an-installation-declares.md)) read-only on the home's trail and prints its decoded rows. Refused under `TELAR_SEAT`, because a query reads every case |
 | Seat | `telar read <message>` | Prints the message and records the read |
@@ -31,3 +32,5 @@ A terminal gets a rendered view, and a pipe gets JSON. A refusal is `{"code","me
 ## Amended
 
 [ADR 0051](0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md) amends the verbs: `telar show` is always the seat view and `telar status` is the host view, and both read the trail directly. `telar use` and `telar context` set and print the active instance, `telar update` rewrites the lock, `telar query <name> [args]` replaces `telar show <query>`, and `telar build` writes the bundle. The context comes from `TELAR_SEAT`, the runner's identity, `telar.config.ts` walking up, or `telar use`, and a person without a seat may pass `--seat`.
+
+[ADR 0055](0055-telar-retire-ends-an-installation-and-keeps-its-trail.md) adds `telar retire <instance>`, the inverse of registering an instance on a machine.

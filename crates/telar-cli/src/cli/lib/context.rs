@@ -246,18 +246,28 @@ pub(super) fn authorize_cross_instance(cli_env: &CliEnv) -> Result<(), Refusal> 
     Ok(())
 }
 
-pub(super) fn refuse_seat_host(cli_env: &CliEnv) -> Result<(), Refusal> {
+pub(super) fn refuse_seat_host(cli_env: &CliEnv, verb: &str) -> Result<(), Refusal> {
     if let Some(address) = seat_address(cli_env)? {
         return Err(cli_refusal(
             "SEAT_VIEW_REFUSED",
             format!(
-                "seat {}/{} cannot supervise installations",
+                "seat {}/{} cannot run telar {verb}, which acts on whole installations",
                 address.installation, address.seat
             ),
-            "Run telar host without TELAR_SEAT.",
+            format!("Run telar {verb} without TELAR_SEAT."),
         ));
     }
     Ok(())
+}
+
+pub(super) fn forget_active(instance: &str, cli_env: &CliEnv) -> Result<(), Refusal> {
+    if read_active(cli_env).ok().flatten().as_deref() != Some(instance) {
+        return Ok(());
+    }
+    config_root_files(cli_env)?
+        .remove_file(CONTEXT_FILE)
+        .map(drop)
+        .map_err(|e| context_error(&e.to_string()))
 }
 
 fn require_all_view_seat(address: &SeatAddress, cli_env: &CliEnv) -> Result<(), Refusal> {
