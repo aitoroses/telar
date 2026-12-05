@@ -66,10 +66,19 @@ fn seeded(spec: &Value, steps: &[Value]) -> (LoadedScenario, SeedTrail) {
 }
 
 fn run(spec: &Value, steps: &[Value], depth: usize, reopen: Reopen) -> ExploreReport {
+    capped(spec, steps, (depth, 1_000), reopen)
+}
+
+fn capped(
+    spec: &Value,
+    steps: &[Value],
+    (depth, max_states): (usize, usize),
+    reopen: Reopen,
+) -> ExploreReport {
     let (loaded, seed) = seeded(spec, steps);
     let options = ExploreOptions {
         depth,
-        max_states: 1_000,
+        max_states,
         validators: ValidatorRegistry::new,
         evaluators: EvaluatorRegistry::new,
         plugins: None,
@@ -127,14 +136,18 @@ fn p3_compares_each_batch_so_a_later_seat_cannot_hide_a_divergence() {
     };
     let code = (&found["property"], &found["code"]);
     assert_eq!(code, (&json!("P3"), &json!("REPLAY_MISMATCH")), "{found:#}");
-    let answered = json!("answer");
     let kinds: Vec<&Value> = found["path"]
         .as_array()
         .unwrap()
         .iter()
         .map(|s| &s["input"]["kind"])
         .collect();
-    assert_eq!(kinds, [&json!("bind-seat"), &answered], "{found:#}");
+    let from = (&found["root"], kinds.as_slice());
+    assert_eq!(
+        from,
+        (&json!("b-000002"), [&json!("answer")].as_slice()),
+        "{found:#}"
+    );
 }
 
 #[test]
@@ -553,8 +566,7 @@ fn a_stranding_reachable_only_between_seed_batches_is_found_from_that_batch() {
     assert_eq!(found["path"], clock, "{report:#}");
 }
 
-#[test]
-fn an_answer_that_rewrites_the_next_seed_batch_is_the_same_world() {
+fn three_batches() -> (Value, [Value; 3]) {
     let roles = json!({"lead": {"view": "all"}});
     let steps = json!([{"name": "finish", "from": "open", "to": "done",
         "needs": [answer("lead", "pick", Some("A"))], "then": []}]);
@@ -564,8 +576,35 @@ fn an_answer_that_rewrites_the_next_seed_batch_is_the_same_world() {
         open("j1"),
         say("$j1", "$l", &json!({"_tag": "A"})),
     ];
+    (spec, seed)
+}
+
+#[test]
+fn an_answer_that_rewrites_the_next_seed_batch_is_the_same_world() {
+    let (spec, seed) = three_batches();
     let report = run(&spec, &seed, 1, Seams::open).to_json();
     let counts = (&report["roots"], &report["worlds"], &report["edges"]);
     assert_eq!(counts, (&json!(3), &json!(3), &json!(1)), "{report:#}");
     assert_eq!(report["deepest"], 0, "{report:#}");
+}
+
+#[test]
+fn a_replay_mismatch_on_an_edge_into_a_visited_world_is_still_reported() {
+    let (spec, seed) = three_batches();
+    let report = run(&spec, &seed, 1, forgets_answers).to_json();
+    let counts = (&report["worlds"], &report["edges"]);
+    assert_eq!(counts, (&json!(3), &json!(1)), "{report:#}");
+    let [found] = report["violations"].as_array().unwrap().as_slice() else {
+        panic!("one replay violation expected: {report:#}");
+    };
+    let code = (&found["property"], &found["code"]);
+    assert_eq!(code, (&json!("P3"), &json!("REPLAY_MISMATCH")), "{found:#}");
+}
+
+#[test]
+fn roots_counts_only_the_batches_opened_before_the_budget_is_hit() {
+    let (spec, seed) = three_batches();
+    let report = capped(&spec, &seed, (0, 1), Seams::open).to_json();
+    let counts = (&report["roots"], &report["worlds"], &report["budgetHit"]);
+    assert_eq!(counts, (&json!(1), &json!(1), &json!(true)), "{report:#}");
 }

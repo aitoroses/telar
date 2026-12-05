@@ -109,6 +109,14 @@ impl ExploreReport {
 
     pub(super) fn world(&mut self, found: Vec<Found>, gaps: BTreeSet<Gap>) {
         self.worlds = self.worlds.saturating_add(1);
+        self.found(found);
+        for gap in gaps {
+            let count = self.gaps.entry(gap).or_default();
+            *count = count.saturating_add(1);
+        }
+    }
+
+    pub(super) fn found(&mut self, found: Vec<Found>) {
         let mut counted = BTreeSet::new();
         for Found(violation, case, path) in found {
             let seen = self.violations.entry(violation.clone());
@@ -121,10 +129,6 @@ impl ExploreReport {
             if counted.insert(violation) {
                 seen.worlds = seen.worlds.saturating_add(1);
             }
-        }
-        for gap in gaps {
-            let count = self.gaps.entry(gap).or_default();
-            *count = count.saturating_add(1);
         }
     }
 

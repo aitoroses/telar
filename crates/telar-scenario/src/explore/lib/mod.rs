@@ -95,13 +95,12 @@ fn search(
         visited: BTreeSet::new(),
         depth: options.depth,
     };
-    let roots = roots(seed)?;
-    search.report.roots = roots.len();
-    for root in roots {
+    for root in roots(seed)? {
         if search.report.worlds >= options.max_states {
             search.report.budget_hit = true;
             break;
         }
+        search.report.roots = search.report.roots.saturating_add(1);
         search.start(root);
     }
     search.run(options.max_states);
@@ -259,6 +258,7 @@ impl Search {
         let now = live.clock_mut().now_utc_ms();
         let trail = live.store().clone();
         if !self.visited.insert(world_key(&trail, now)) {
+            self.report.found(world.found);
             return;
         }
         let replayed = world.replayed.take().unwrap_or(live);
