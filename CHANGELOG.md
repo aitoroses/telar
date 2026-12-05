@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.17.0](https://github.com/aitoroses/telar/compare/v0.16.0...v0.17.0) (2026-12-05)
+
+
+### Features
+
+* **cli:** add telar send &lt;case&gt; &lt;file&gt; to reach a role on a case ([#390](https://github.com/aitoroses/telar/issues/390)) ([318e63a](https://github.com/aitoroses/telar/commit/318e63a0791d5583b038a82c06b99cd9f57f9c2f))
+* **cli:** telar upgrade &lt;version&gt;; the host re-executes its replaced binary ([#391](https://github.com/aitoroses/telar/issues/391)) ([b5c1d37](https://github.com/aitoroses/telar/commit/b5c1d375add41214c26c0f47641ddfaf8b132d13))
+
+
+### Bug Fixes
+
+* **explore:** fork only a MemoryTrailStore engine and drop the unreleased --jobs flag ([#393](https://github.com/aitoroses/telar/issues/393)) ([ecde611](https://github.com/aitoroses/telar/commit/ecde61142e7102de4dc3f1e9f345f10784d10dca))
+
+
+### Performance Improvements
+
+* **explore:** telar explore 74x faster at depth 1 and 88x at depth 2 on the guild pack, same reports ([#389](https://github.com/aitoroses/telar/issues/389)) ([0e7fd79](https://github.com/aitoroses/telar/commit/0e7fd797b2db6768f31e7ab7f0b6ee6c8142faa2))
+
 ## [0.16.0](https://github.com/aitoroses/telar/compare/v0.15.0...v0.16.0) (2026-12-05)
 
 
