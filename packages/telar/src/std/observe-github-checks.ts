@@ -326,7 +326,9 @@ function resolveAt(
   p: GithubChecksParams,
   args: Readonly<Record<string, unknown>>,
 ): GithubChecksAt {
-  const raw: unknown = entry.at ?? ("byRepo" in p ? p.at : undefined) ?? args["at"] ?? "head";
+  const configured = entry.at ?? ("byRepo" in p ? p.at : undefined);
+  const raw: unknown = configured !== undefined ? configured : args["at"];
+  if (raw === undefined) return "head";
   if (!isAt(raw)) {
     throw new ObserverError(
       "INVALID_OBSERVER_PARAMS",
@@ -704,9 +706,25 @@ function compareMergedPulls(a: MergedPull, b: MergedPull): number {
   return compareOptionalUnsignedInt(parseNumericId(a.number), parseNumericId(b.number));
 }
 
+function fetchAllAssociatedPulls(powers: WorldPowers, base: string): readonly unknown[] {
+  const all: unknown[] = [];
+  for (let page = 1; page <= MAX_GITHUB_PAGES; page++) {
+    const list = getGithubJsonArray(
+      powers,
+      `${base}/pulls?per_page=${String(GITHUB_PAGE_SIZE)}&page=${String(page)}`,
+    );
+    for (const item of list) all.push(item);
+    if (list.length < GITHUB_PAGE_SIZE) return all;
+  }
+  throw new ObserverError(
+    "GITHUB_API_ERROR",
+    `GitHub pulls pagination exceeded ${String(MAX_GITHUB_PAGES)} pages (${String(all.length)} pull requests fetched)`,
+  );
+}
+
 function latestMergedPull(powers: WorldPowers, base: string, head: string): MergedPull | undefined {
   let best: MergedPull | undefined;
-  for (const pr of matchingPulls(getGithubJsonArray(powers, `${base}/pulls`), head)) {
+  for (const pr of matchingPulls(fetchAllAssociatedPulls(powers, base), head)) {
     const sha = pr.mergeCommitSha;
     if (pr.mergedAt === undefined || sha === undefined || !FULL_SHA_RE.test(sha)) continue;
     const mergedAtMs = parseIsoMs(pr.mergedAt);

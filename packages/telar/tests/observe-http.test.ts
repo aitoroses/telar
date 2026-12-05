@@ -257,6 +257,8 @@ const pullsStub = (list: readonly Record<string, unknown>[]): Stub => ({
   status: 200,
   body: list,
 });
+const associatedPullsPath = (page: number) =>
+  `/repos/acme/api/commits/abc1234/pulls?per_page=100&page=${String(page)}`;
 const mergedPull = (number: number, sha: string, mergedAt: string) => ({
   number,
   state: "closed",
@@ -2024,6 +2026,57 @@ describe("std HTTP observers (github-checks and http-status)", () => {
     expectObserverErrorCode(
       () => run(direct, headGreen, { head: "abc1234", at: "main" }),
       "INVALID_OBSERVER_PARAMS",
+    );
+    const nullSeen: WorldNetworkRequest[] = [];
+    expectObserverErrorCode(
+      () =>
+        githubChecksObserver.dispatch(
+          { check: "ci.green", args: { head: "abc1234", at: null }, params: direct },
+          netWorld(headGreen, nullSeen),
+        ),
+      "INVALID_OBSERVER_PARAMS",
+    );
+    expect(nullSeen).toEqual([]);
+  });
+
+  it("scans every page of associated pull requests before choosing a merge commit", () => {
+    const red = "d1dfb07" + "0".repeat(33);
+    const openPulls = Array.from({ length: 100 }, (_, i) => ({
+      number: i + 1,
+      state: "open",
+      head: { sha: "abc1234deadbeef" },
+    }));
+    const params = { owner: "acme", name: "api", required: ["build"], at: "merge-commit" } as const;
+    const dispatch = (stubs: readonly Stub[]) =>
+      githubChecksObserver.dispatch(
+        { check: "ci.green", args: { head: "abc1234" }, params },
+        netWorld([
+          ...checkStubsAt("abc1234", "success"),
+          ...checkStubsAt(red, "failure"),
+          ...stubs,
+        ]),
+      );
+
+    expect(
+      dispatch([
+        { path: associatedPullsPath(1), status: 200, body: openPulls },
+        {
+          path: associatedPullsPath(2),
+          status: 200,
+          body: [mergedPull(168, red, "2026-12-01T10:00:00Z")],
+        },
+      ]).ok,
+    ).toBe(false);
+    expectObserverErrorCode(
+      () =>
+        dispatch(
+          Array.from({ length: 10 }, (_, i) => ({
+            path: associatedPullsPath(i + 1),
+            status: 200,
+            body: openPulls,
+          })),
+        ),
+      "GITHUB_API_ERROR",
     );
   });
 });
