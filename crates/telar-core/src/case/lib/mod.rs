@@ -283,8 +283,6 @@ pub enum ReplayError {
     MissingRulesArtifact { rules_hash: String },
     #[error("invalid or non-monotonic trail sequence")]
     InvalidSequence,
-    #[error("fork store does not hold the parent trail through seq {cursor}")]
-    ForkPrefixMismatch { cursor: u64 },
     #[error("batch {batch_id} split across non-contiguous trail entries")]
     SplitBatch { batch_id: String },
     #[error("batch {batch_id} ended with unclosed final case {case_id}")]

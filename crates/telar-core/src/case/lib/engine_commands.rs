@@ -51,20 +51,20 @@ pub(super) fn sync_from_store<S: TrailStore, C: Clock>(
     Ok(at)
 }
 
-pub(super) fn fork_suffix<S: TrailStore>(
-    parent: &S,
-    store: &S,
-    cursor: u64,
-) -> Result<Vec<StoredEntry>, EngineError> {
-    let within = |e: &&StoredEntry| e.seq.is_some_and(|seq| seq <= cursor);
-    let mut prefix = store.read_all()?;
-    let split = prefix.iter().take_while(within).count();
-    let suffix = prefix.split_off(split);
-    let parent = parent.read_all()?;
-    if !parent.iter().take_while(within).eq(prefix.iter()) {
-        return Err(ReplayError::ForkPrefixMismatch { cursor }.into());
+pub(super) fn fold_onto_store<S: TrailStore, C: Clock>(
+    engine: &mut Engine<S, C>,
+    suffix: Vec<StoredEntry>,
+    known_specs: &[CasesSpec],
+) -> Result<(), EngineError> {
+    let synced = fold_stored(engine, suffix, known_specs)?;
+    for batch in synced.entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
+        let seqs = engine.store.append_batch(batch)?;
+        if !seqs.into_iter().map(Some).eq(batch.iter().map(Entry::seq)) {
+            return Err(ReplayError::InvalidSequence.into());
+        }
     }
-    Ok(suffix)
+    apply_synced_state(engine, synced);
+    Ok(())
 }
 
 pub(super) fn fold_stored<S: TrailStore, C: Clock>(

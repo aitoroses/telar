@@ -367,10 +367,10 @@ mod tests {
 
     fn fork_onto(
         base: &Engine<MemoryTrailStore, ManualClock>,
-        store: MemoryTrailStore,
+        suffix: Vec<StoredEntry>,
     ) -> Result<Engine<MemoryTrailStore, ManualClock>, EngineError> {
-        base.fork_with_store(
-            (store, &[]),
+        base.fork(
+            (suffix, &[]),
             ManualClock::new(TimestampMs::new(300)),
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), |_| Ok(None)),
@@ -379,11 +379,18 @@ mod tests {
 
     fn fork_memory(
         base: &Engine<MemoryTrailStore, ManualClock>,
-        store: MemoryTrailStore,
+        suffix: Vec<StoredEntry>,
     ) -> Engine<MemoryTrailStore, ManualClock> {
-        fork_onto(base, store)
+        fork_onto(base, suffix)
             .unwrap()
             .with_role_bindings(live_bindings())
+    }
+
+    fn suffix_after(
+        base: &Engine<MemoryTrailStore, ManualClock>,
+        longer: &MemoryTrailStore,
+    ) -> Vec<StoredEntry> {
+        longer.entries()[base.store().entries().len()..].to_vec()
     }
 
     #[test]
@@ -391,14 +398,15 @@ mod tests {
         let v1 = versioned_spec(2, "finish");
         let (shared, case_id, _, worker) = seed_store(&v1);
         let base = open_memory(shared.snapshot(), 300);
-        let mut twin = fork_memory(&base, base.store().clone());
+        let mut twin = fork_memory(&base, Vec::new());
         let mut reopened = open_memory(shared.snapshot(), 300);
         assert_same_engine_state(&twin, &reopened);
         commit_same_next_inputs(&mut twin, &mut reopened, &case_id, &worker);
 
         let mut writer = open_memory(shared.snapshot(), 300);
         drop(submit_choice(&mut writer, &case_id, &worker, "Retry"));
-        let mut forked = fork_memory(&base, writer.store().clone());
+        let mut forked = fork_memory(&base, suffix_after(&base, writer.store()));
+        assert_eq!(forked.store().entries(), writer.store().entries());
         assert_eq!(forked.sync_from_store(&[], |_| Ok(None)).unwrap(), None);
         let mut opened = open_memory(writer.store().clone(), 300);
         assert_same_engine_state(&forked, &opened);
@@ -406,24 +414,34 @@ mod tests {
     }
 
     #[test]
-    fn a_fork_refuses_a_store_that_does_not_hold_the_parent_trail() {
+    fn a_fork_keeps_the_parent_artifacts_so_its_own_trail_reopens() {
+        let v1 = versioned_spec(2, "finish");
+        let (shared, case_id, _, worker) = seed_store(&v1);
+        let base = open_memory(shared.snapshot(), 300);
+        let mut writer = open_memory(shared.snapshot(), 300);
+        drop(submit_choice(&mut writer, &case_id, &worker, "Retry"));
+        for suffix in [Vec::new(), suffix_after(&base, writer.store())] {
+            let mut forked = fork_memory(&base, suffix);
+            let artifacts = forked.store().read_spec_artifacts().unwrap();
+            assert_eq!(artifacts, base.store().read_spec_artifacts().unwrap());
+            let mut twin = open_memory(forked.store().clone(), 300);
+            commit_same_next_inputs(&mut forked, &mut twin, &case_id, &worker);
+            let reopened = open_memory(forked.store().clone(), 300);
+            assert_same_engine_state(&forked, &reopened);
+        }
+    }
+
+    #[test]
+    fn a_fork_refuses_a_suffix_that_does_not_extend_the_parent_trail() {
         let v1 = versioned_spec(2, "finish");
         let (shared, _, _, _) = seed_store(&v1);
         let base = open_memory(shared.snapshot(), 300);
-        let mismatch = |store| {
-            let err = fork_onto(&base, store).err().unwrap();
-            assert!(
-                matches!(
-                    err,
-                    EngineError::Replay(ReplayError::ForkPrefixMismatch { .. })
-                ),
-                "{err}"
-            );
-        };
-        mismatch(MemoryTrailStore::new());
-        let mut entries = base.store().read_all().unwrap();
-        entries.first_mut().unwrap().at_ms += 1;
-        let artifacts = base.store().read_spec_artifacts().unwrap();
-        mismatch(MemoryTrailStore::from_parts(artifacts, entries));
+        let err = fork_onto(&base, base.store().read_all().unwrap())
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, EngineError::Replay(ReplayError::InvalidSequence)),
+            "{err}"
+        );
     }
 }
