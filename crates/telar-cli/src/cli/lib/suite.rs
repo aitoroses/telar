@@ -66,10 +66,10 @@ pub(super) struct LoadedTests {
 type Selected = Result<Vec<Value>, String>;
 
 #[derive(Default)]
-struct TestReport {
-    out: Vec<u8>,
-    err: Vec<u8>,
-    code: u8,
+pub(super) struct TestReport {
+    pub(super) out: Vec<u8>,
+    pub(super) err: Vec<u8>,
+    pub(super) code: u8,
     label: String,
     selected: Vec<Selected>,
 }
@@ -85,7 +85,8 @@ pub(super) fn cmd_test<O: Write, E: Write>(
             return Ok(ExitCode::from(1));
         }
     };
-    let reports = run_all(&loaded.tests, &loaded.plugins);
+    let run = |index, test: &InstallationTest| run_test(index, test, &loaded.plugins);
+    let reports = run_in_order(&loaded.tests, default_jobs(), run);
     let mut code = 0;
     let mut proofs = 0usize;
     for (report, test) in reports.iter().zip(&loaded.tests) {
@@ -223,16 +224,33 @@ fn test_refusal(message: String) -> Refusal {
     )
 }
 
-fn run_all(tests: &[InstallationTest], plugins: &ScenarioPlugins) -> Vec<TestReport> {
-    let workers = thread::available_parallelism()
-        .map_or(1, NonZero::get)
-        .clamp(1, tests.len().max(1));
+pub(super) fn default_jobs() -> usize {
+    thread::available_parallelism().map_or(1, NonZero::get)
+}
+
+pub(super) fn run_in_order(
+    tests: &[InstallationTest],
+    jobs: usize,
+    run: impl Fn(usize, &InstallationTest) -> TestReport + Sync,
+) -> Vec<TestReport> {
+    let workers = jobs.clamp(1, tests.len().max(1));
     let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(test) = tests.get(index) else {
+                return done;
+            };
+            done.push((index, run(index, test)));
+        }
+    };
     let mut reports: Vec<Option<TestReport>> = tests.iter().map(|_| None).collect();
     let done: Vec<(usize, TestReport)> = thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| scope.spawn(|| work(&next, tests, plugins)))
-            .collect();
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(scope.spawn(work));
+        }
         handles
             .into_iter()
             .flat_map(|handle| handle.join().unwrap_or_default())
@@ -254,21 +272,6 @@ fn run_all(tests: &[InstallationTest], plugins: &ScenarioPlugins) -> Vec<TestRep
             })
         })
         .collect()
-}
-
-fn work(
-    next: &AtomicUsize,
-    tests: &[InstallationTest],
-    plugins: &ScenarioPlugins,
-) -> Vec<(usize, TestReport)> {
-    let mut done = Vec::new();
-    loop {
-        let index = next.fetch_add(1, Ordering::Relaxed);
-        let Some(test) = tests.get(index) else {
-            return done;
-        };
-        done.push((index, run_test(index, test, plugins)));
-    }
 }
 
 fn run_test(index: usize, test: &InstallationTest, plugins: &ScenarioPlugins) -> TestReport {

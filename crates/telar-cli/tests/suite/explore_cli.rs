@@ -200,6 +200,9 @@ export function call(frame) {{
         explore_args(&dir, &["--depth", "x"])
             .code(2)
             .stderr(contains("--depth takes a whole number"));
+        explore_args(&dir, &["--depth", "1", "--jobs", "0"])
+            .code(2)
+            .stderr(contains("--jobs takes at least 1"));
         let unreadable = json!({"format": "telar.scenario/1", "id": "explore/unreadable"});
         let dir = installed("explore-unreadable", &fixture::installation(&[unreadable]));
         explore_args(&dir, &["--depth", "1"])
