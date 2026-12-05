@@ -85,6 +85,7 @@ fn search(
         validators: options.validators,
         evaluators: options.evaluators,
         host: Rc::new(RefCell::new(PluginHost::new(options.plugins))),
+        known: vec![scenario.spec.cases().clone()],
     };
     let mut search = Search {
         seams,

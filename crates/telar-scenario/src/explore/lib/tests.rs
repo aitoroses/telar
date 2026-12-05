@@ -449,6 +449,7 @@ fn assert_listed_iff_moves(spec: &Value, steps: &[Value], kinds: &[&str]) {
         validators: ValidatorRegistry::new,
         evaluators: EvaluatorRegistry::new,
         host: Rc::new(RefCell::new(PluginHost::new(None))),
+        known: vec![loaded.spec.cases().clone()],
     };
     let bank = Bank::from_entries(loaded.spec.cases(), &seed.entries);
     let mut frontier = vec![seed.trail.clone()];

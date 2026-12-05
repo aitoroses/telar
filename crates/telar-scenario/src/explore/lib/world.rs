@@ -8,7 +8,7 @@ use telar_core::case::{
     AnswerNeed, CasePhase, CaseSnapshot, DebtSubject, Engine, EngineError, OpenDebt, ReceiptKind,
 };
 use telar_core::protocol::{
-    CaseId, DataMap, NamespacedName, ProtocolName, RoleName, StateName, ValidatorRegistry,
+    CaseId, CasesSpec, DataMap, NamespacedName, ProtocolName, RoleName, StateName, ValidatorRegistry,
 };
 use telar_core::seat::{SeatId, SeatKey, SeatLabels};
 use telar_core::trail::{FactId, MemoryTrailStore};
@@ -66,6 +66,7 @@ pub(super) struct Seams {
     pub validators: fn() -> ValidatorRegistry,
     pub evaluators: fn() -> EvaluatorRegistry,
     pub host: Rc<RefCell<PluginHost>>,
+    pub known: Vec<CasesSpec>,
 }
 
 impl Seams {
@@ -83,10 +84,11 @@ impl Seams {
             Ok(Some(gate))
         };
         let evaluators = RunEvaluators::new((self.evaluators)(), Rc::clone(&self.host));
-        Engine::open_existing(
+        Engine::open_existing_with_specs(
             trail.clone(),
             ManualClock::new(now),
             (self.validators)(),
+            &self.known,
             (Box::new(evaluators), gate),
         )
     }
