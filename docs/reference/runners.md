@@ -19,11 +19,13 @@ interface RunnerReport {
   readonly holder?: RunnerHolder;
   readonly identity?: { readonly env: string; readonly value: string };
   readonly work?: readonly { id: string; startedAt: string; endedAt: string; evidence?: WorkEvidence }[];
+  readonly answers?: readonly { case: string; payload: Readonly<Record<string, unknown>> }[];
 }
 ```
 
 - **`identity`**: how a command in the runner's thread finds its seat without `TELAR_SEAT` ([ADR 0051](../adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md) §6). `env` is an environment variable name that the thread's commands can read, and `value` is its value for this seat, for example `{ env: "BB_THREAD_ID", value: <thread id> }`. The host records it on the seat's `seat-bound` fact. A report without `identity` keeps the last one. When `TELAR_SEAT` is unset, `telar show`, `read` and `answer` act as the one active seat whose declared variable matches their environment. If several match, they refuse with `AMBIGUOUS_SEAT`. `TELAR_SEAT` still wins.
 - **`holder` / `evidence`**: well-known holder keys (`runner`, `model`, `effort`, `account`, `runtime`, `thread`) and reading keys (`tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`). `WorkEvidence` is `Omit<Evidence, "at" | "durationMs">` because `startedAt` and `endedAt` carry the work's times; `at`, `durationMs`, and `readings.durationMs` are refused. Unknown values are absent, never `0`. `work.id` is unique per `ref`. The host merges each report's `holder` into the seat's holder on the trail, with the report's `ref` under the reserved key `ref` ([Trail](trail.md#seat-labels-and-holder)). A runner may not report `holder.ref`. Each `work` entry not yet on the trail becomes one `work-recorded` fact ([Trail](trail.md#work-and-its-cost)).
+- **`answers`**: answers the seat's session gave, relayed so the session does not run `telar answer` itself ([ADR 0056](../adr/0056-a-runner-relays-its-seats-answers-through-the-answer-path.md)). `case` takes what `telar answer` takes: a case id, or an `f-` message id for an ack. `payload` is the answer object. In report order, the host admits each one as the reporting seat exactly as `telar answer` does: debt, send hook, shape. It then submits it, before it records `holder` and `work`. A refused answer does not stop the others (see [Refusals](#refusals)). When the host ends a seat, it ignores `answers` in its last poll, because an ending seat owes nothing. Report each answer once: a repeat is refused with `DEBT_NOT_OPEN`.
 
 ## Powers
 
@@ -99,6 +101,8 @@ Declare `runners: [...]` (any mix of `telar/std` runners such as `claudeCodeRunn
 | `UNKNOWN_RUNNER` | `seating.runner` / `seating.roles.<role>.runner` is unknown, or any role that owes debts in the spec is not `manual: true` and has no effective runner (naming each uncovered `seating.roles.<role>.runner` path, sorted) | Tells you to seat it with a runner or set `manual: true`, lists declared runner ids, and shows `runners: [claudeCodeRunner]` from `telar/std` with the `process` grant |
 | `INVALID_SEATING` | An option fails the runner's schema or seating shape is invalid | Names the failing option path (e.g. `seating.roles.reviewer.options.model`) |
 | `RUNNER_NOT_FOUND` | The runner executable is missing from `PATH` | Install the executable on `PATH` or pick another runner |
+| `INVALID_RUNNER_OUTPUT` (the seat's `tried again on the next pass` line) | A report's `answers[].payload` is not a JSON object, an `answers[].case` is empty, or `holder` carries `ref` or `relayRefused`. Nothing in the report is admitted | Report a JSON object payload and a non-empty `case`, and leave the reserved holder keys to the host |
+| A relayed answer's own code, such as `DEBT_NOT_OPEN`, `SEND_DENIED` or `INVALID_ANSWER_SHAPE` | `telar answer` would refuse that answer. The host writes `seat <seat> relayed answer on <target> refused: <CODE>: <message>` to stderr, admits the rest, and sets the seat's `holder.relayRefused` to the space-joined `<target>:<CODE>` of the report's refusals. A report with answers and no refusal removes the key, and a report without answers leaves it | Fix the answer as for `telar answer` ([skill](../../skills/telar/SKILL.md#refusals)) and report it again |
 | `GRANT_REFUSED` | Binary not granted in `roster.grants[<runner-namespace>].process` or `"process"` not declared, or `read` used without `roster.grants[<runner-namespace>].read` | Add the binary to `roster.grants[<grantee>].process` and declare `"process"`, or set `.read` to true and declare `"read"` |
 
 ## Contract suite (`telar/contract`)
@@ -218,6 +222,12 @@ import type { AnyRunner, Runner, RunnerEndInput, RunnerPollInput, RunnerReport, 
 ```
 Typed runner object returned by [`defineRunner`](#definerunner), preserving `id` and `options` types alongside [`AnyRunner`](#anyrunner). See [Runner](../learn/04-world-and-powers.md#runner).
 
+### `RunnerAnswer`
+```ts
+import type { RunnerAnswer } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RunnerAnswer, { readonly case: string; readonly payload: Readonly<Record<string, unknown>> }> = true;
+```
+One answer in a report's `answers`: the `telar answer` target (`case`) and the answer object (`payload`). The host admits it as the seat, exactly as `telar answer`. See [`answers`](#shape) and [Runner](../learn/04-world-and-powers.md#runner).
+
 ### `RunnerEndInput`
 ```ts
 import type { RunnerEndInput, RunnerSeatRef } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RunnerEndInput<{ readonly m: string }>, { readonly seat: RunnerSeatRef; readonly ref: string; readonly options: { readonly m: string } }> = true;
@@ -238,9 +248,9 @@ Extracts the literal [`RunnerId`](#runnerid) string type from a [`Runner`](#runn
 
 ### `RunnerHolder`
 ```ts
-import type { RunnerHolder } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RunnerHolder, { readonly runner?: string | undefined; readonly model?: string | undefined; readonly effort?: string | undefined; readonly account?: string | undefined; readonly runtime?: string | undefined; readonly thread?: string | undefined; readonly ref?: never; readonly [key: string]: string | undefined }> = true;
+import type { RunnerHolder } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RunnerHolder, { readonly runner?: string | undefined; readonly model?: string | undefined; readonly effort?: string | undefined; readonly account?: string | undefined; readonly runtime?: string | undefined; readonly thread?: string | undefined; readonly ref?: never; readonly relayRefused?: never; readonly [key: string]: string | undefined }> = true;
 ```
-Open metadata record merged onto a seat's `seat-bound.holder` (`runner`, `model`, `effort`, `account`, `runtime`, `thread`; `ref` is reserved). See [Seat](../learn/03-roles-seats-and-views.md#seat) and [Runner](../learn/04-world-and-powers.md#runner).
+Open metadata record merged onto a seat's `seat-bound.holder` (`runner`, `model`, `effort`, `account`, `runtime`, `thread`; `ref` and `relayRefused` are reserved). See [Seat](../learn/03-roles-seats-and-views.md#seat) and [Runner](../learn/04-world-and-powers.md#runner).
 
 ### `RunnerIdentity`
 ```ts
@@ -280,9 +290,9 @@ Input passed to `Runner.poll` carrying the active session `ref` and decoded `opt
 
 ### `RunnerReport`
 ```ts
-import type { RunnerHolder, RunnerIdentity, RunnerReport, RunnerState, RunnerWork } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RunnerReport, { readonly ref: string; readonly state: RunnerState; readonly holder?: RunnerHolder; readonly identity?: RunnerIdentity; readonly work?: readonly RunnerWork[] }> = true;
+import type { RunnerAnswer, RunnerHolder, RunnerIdentity, RunnerReport, RunnerState, RunnerWork } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RunnerReport, { readonly ref: string; readonly state: RunnerState; readonly holder?: RunnerHolder; readonly identity?: RunnerIdentity; readonly work?: readonly RunnerWork[]; readonly answers?: readonly RunnerAnswer[] }> = true;
 ```
-Status returned by `wake` and `poll` with `ref`, [`RunnerState`](#runnerstate), optional [`RunnerHolder`](#runnerholder), [`RunnerIdentity`](#runneridentity), and completed [`RunnerWork`](#runnerwork) items. See [Runner](../learn/04-world-and-powers.md#runner).
+Status returned by `wake` and `poll` with `ref`, [`RunnerState`](#runnerstate), optional [`RunnerHolder`](#runnerholder), [`RunnerIdentity`](#runneridentity), completed [`RunnerWork`](#runnerwork) items, and relayed [`RunnerAnswer`](#runneranswer)s. See [Runner](../learn/04-world-and-powers.md#runner).
 
 ### `RunnerSeatRef`
 ```ts

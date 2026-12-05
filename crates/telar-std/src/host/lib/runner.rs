@@ -1,8 +1,9 @@
 use super::HostStdError;
+use super::answer::{SeatAnswerError, admit_as_seat};
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::BTreeMap;
 use telar_core::case::{Engine, EngineError};
-use telar_core::protocol::{NonEmptyString, parse_exact_json};
+use telar_core::protocol::{DataMap, NonEmptyString, parse_exact_json};
 use telar_core::seat::{SeatId, SeatIdentity, SeatKey};
 use telar_core::trail::{Entry, TrailStore, Work, WorkEvidence};
 use telar_core::world::Clock;
@@ -75,6 +76,33 @@ struct WireReport {
     identity: Option<WireIdentity>,
     #[serde(default)]
     work: Vec<WireWork>,
+    #[serde(default)]
+    answers: Vec<WireAnswer>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireAnswer {
+    case: String,
+    payload: serde_json::Value,
+}
+
+impl WireAnswer {
+    fn into_answer(self) -> Result<RelayedAnswer, String> {
+        if self.case.is_empty() {
+            return Err(String::from("answers[].case must be a non-empty string"));
+        }
+        let rendered = self.payload.to_string();
+        let payload = parse_exact_json(&rendered)
+            .ok()
+            .and_then(|exact| exact.as_object().cloned())
+            .ok_or_else(|| format!("answers[].payload for {} must be a JSON object", self.case))?;
+        Ok(RelayedAnswer {
+            target: self.case,
+            payload,
+            rendered,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -129,6 +157,27 @@ pub struct RunnerReport {
     pub holder: BTreeMap<String, String>,
     pub identity: Option<SeatIdentity>,
     pub work: Vec<Work>,
+    pub answers: Vec<RelayedAnswer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayedAnswer {
+    pub target: String,
+    pub payload: DataMap,
+    pub rendered: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayRefusal {
+    pub target: String,
+    pub code: &'static str,
+    pub message: String,
+}
+
+#[derive(Debug, Default)]
+pub struct RecordedReport {
+    pub entries: Vec<Entry>,
+    pub refused: Vec<RelayRefusal>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -168,6 +217,7 @@ impl SeatRunnerState {
 }
 
 const RUNNER_REF_KEY: &str = "ref";
+const RELAY_REFUSED_KEY: &str = "relayRefused";
 
 #[must_use]
 pub fn recorded_ref<S: TrailStore, C: Clock>(
@@ -204,18 +254,66 @@ pub fn record_report<S: TrailStore, C: Clock>(
     engine: &mut Engine<S, C>,
     seat_id: &SeatId,
     report: &RunnerReport,
-) -> Result<Vec<Entry>, EngineError> {
-    let mut entries = hold_reported(engine, seat_id, report)?;
-    for work in &report.work {
-        entries.extend(engine.record_work(seat_id, work.clone())?);
+) -> Result<RecordedReport, EngineError> {
+    let mut recorded = RecordedReport::default();
+    for answer in &report.answers {
+        match relay_answer(engine, seat_id, answer) {
+            Ok(entries) => recorded.entries.extend(entries),
+            Err(err) => {
+                if let SeatAnswerError::Engine(engine_err) = &err
+                    && let EngineError::BoundReached { entries, .. } = engine_err.as_ref()
+                {
+                    recorded.entries.extend(entries.iter().cloned());
+                }
+                recorded.refused.push(RelayRefusal {
+                    target: answer.target.clone(),
+                    code: err.code(),
+                    message: err.message(),
+                });
+            }
+        }
     }
-    Ok(entries)
+    let refused = (!report.answers.is_empty()).then(|| {
+        recorded
+            .refused
+            .iter()
+            .map(|r| format!("{}:{}", r.target, r.code))
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
+    recorded
+        .entries
+        .extend(hold_reported(engine, seat_id, report, refused.as_deref())?);
+    for work in &report.work {
+        recorded
+            .entries
+            .extend(engine.record_work(seat_id, work.clone())?);
+    }
+    Ok(recorded)
+}
+
+fn relay_answer<S: TrailStore, C: Clock>(
+    engine: &mut Engine<S, C>,
+    seat_id: &SeatId,
+    answer: &RelayedAnswer,
+) -> Result<Vec<Entry>, SeatAnswerError> {
+    let (_, admitted) = admit_as_seat(
+        engine,
+        seat_id,
+        &answer.target,
+        answer.rendered.clone(),
+        &answer.payload,
+    )?;
+    engine
+        .submit_answer(seat_id, admitted)
+        .map_err(SeatAnswerError::admission)
 }
 
 fn hold_reported<S: TrailStore, C: Clock>(
     engine: &mut Engine<S, C>,
     seat_id: &SeatId,
     report: &RunnerReport,
+    relay_refused: Option<&str>,
 ) -> Result<Vec<Entry>, EngineError> {
     let seat = engine.seats().get(seat_id);
     let mut holder = seat.map_or_default(|seat| seat.holder().clone());
@@ -233,6 +331,12 @@ fn hold_reported<S: TrailStore, C: Clock>(
             holder.insert(k, v);
         }
     }
+    if let (Some(refused), Ok(key)) = (relay_refused, NonEmptyString::new(RELAY_REFUSED_KEY)) {
+        match NonEmptyString::new(refused) {
+            Ok(value) => holder.insert(key, value),
+            Err(_) => holder.remove(&key),
+        };
+    }
     engine.hold_seat(seat_id, holder, identity)
 }
 
@@ -249,6 +353,17 @@ pub fn parse_runner_report(json: &str) -> Result<RunnerReport, HostStdError> {
             "report.holder.{RUNNER_REF_KEY} is reserved: telar records report.ref there"
         )));
     }
+    if wire.holder.contains_key(RELAY_REFUSED_KEY) {
+        return Err(invalid(format!(
+            "report.holder.{RELAY_REFUSED_KEY} is reserved: telar records refused report.answers there"
+        )));
+    }
+    let answers = wire
+        .answers
+        .into_iter()
+        .map(WireAnswer::into_answer)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(invalid)?;
     let work = wire
         .work
         .into_iter()
@@ -271,6 +386,7 @@ pub fn parse_runner_report(json: &str) -> Result<RunnerReport, HostStdError> {
         holder: wire.holder,
         identity,
         work,
+        answers,
     })
 }
 
@@ -326,6 +442,7 @@ mod tests {
             holder: BTreeMap::from([(String::from("runner"), String::from("fake"))]),
             identity: None,
             work: Vec::new(),
+            answers: Vec::new(),
         });
         assert_eq!(state.completed_turns, 0);
         let text = |v: &str| NonEmptyString::new(v).unwrap();
@@ -341,6 +458,7 @@ mod tests {
             holder: BTreeMap::new(),
             identity: None,
             work: vec![w.clone()],
+            answers: Vec::new(),
         }));
         assert!(!state.apply_poll(&RunnerReport {
             runner_ref: String::from("thread-1"),
@@ -348,6 +466,7 @@ mod tests {
             holder: BTreeMap::new(),
             identity: None,
             work: vec![w],
+            answers: Vec::new(),
         }));
         assert_eq!(state.completed_turns, 1);
         let stored = serde_json::to_string(&state).unwrap();
