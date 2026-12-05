@@ -62,6 +62,7 @@ impl Found {
 struct Seen {
     cases: BTreeSet<CaseId>,
     worlds: usize,
+    keys: BTreeSet<String>,
     path: Path,
 }
 
@@ -107,26 +108,28 @@ impl ExploreReport {
         *count = count.saturating_add(1);
     }
 
-    pub(super) fn world(&mut self, found: Vec<Found>, gaps: BTreeSet<Gap>) {
+    pub(super) fn world(&mut self, key: Option<&str>, found: Vec<Found>, gaps: BTreeSet<Gap>) {
         self.worlds = self.worlds.saturating_add(1);
-        self.found(found);
+        self.found(key, found);
         for gap in gaps {
             let count = self.gaps.entry(gap).or_default();
             *count = count.saturating_add(1);
         }
     }
 
-    pub(super) fn found(&mut self, found: Vec<Found>) {
+    pub(super) fn found(&mut self, key: Option<&str>, found: Vec<Found>) {
         let mut counted = BTreeSet::new();
         for Found(violation, case, path) in found {
-            let seen = self.violations.entry(violation.clone());
+            let fresh = counted.insert(violation.clone());
+            let seen = self.violations.entry(violation);
             let seen = seen.or_insert_with(|| Seen {
                 cases: BTreeSet::new(),
                 worlds: 0,
+                keys: BTreeSet::new(),
                 path,
             });
             seen.cases.extend(case);
-            if counted.insert(violation) {
+            if fresh && key.is_none_or(|key| seen.keys.insert(key.to_owned())) {
                 seen.worlds = seen.worlds.saturating_add(1);
             }
         }

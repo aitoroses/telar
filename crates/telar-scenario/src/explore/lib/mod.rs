@@ -183,7 +183,7 @@ impl Search {
             Ok(live) => self.settle(live, world),
             Err(err) => {
                 world.replay(ReplayCode::Refused, err.to_string());
-                self.report.world(world.found, BTreeSet::new());
+                self.report.world(None, world.found, BTreeSet::new());
             }
         }
     }
@@ -219,7 +219,7 @@ impl Search {
             }
             Err(err) => {
                 world.replay(ReplayCode::Refused, err.to_string());
-                self.report.world(world.found, BTreeSet::new());
+                self.report.world(None, world.found, BTreeSet::new());
             }
         }
     }
@@ -257,8 +257,9 @@ impl Search {
         }
         let now = live.clock_mut().now_utc_ms();
         let trail = live.store().clone();
-        if !self.visited.insert(world_key(&trail, now)) {
-            self.report.found(world.found);
+        let key = world_key(&trail, now);
+        if !self.visited.insert(key.clone()) {
+            self.report.found(Some(&key), world.found);
             return;
         }
         let replayed = world.replayed.take().unwrap_or(live);
@@ -268,7 +269,7 @@ impl Search {
             world.found.push(found);
         }
         let (actions, gaps) = actions(&replayed, &self.bank, now);
-        self.report.world(world.found, gaps);
+        self.report.world(Some(&key), world.found, gaps);
         if world.depth < self.depth {
             self.frontier.push_back(Node {
                 trail,

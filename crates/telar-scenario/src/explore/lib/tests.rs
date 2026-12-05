@@ -91,10 +91,26 @@ fn forgets_answers(
     trail: &MemoryTrailStore,
     now: TimestampMs,
 ) -> Result<Eng, EngineError> {
+    forgets_last(seams, (trail, now), |seated| !seated)
+}
+
+fn forgets_seats(
+    seams: &Seams,
+    trail: &MemoryTrailStore,
+    now: TimestampMs,
+) -> Result<Eng, EngineError> {
+    forgets_last(seams, (trail, now), |seated| seated)
+}
+
+fn forgets_last(
+    seams: &Seams,
+    (trail, now): (&MemoryTrailStore, TimestampMs),
+    forget: fn(bool) -> bool,
+) -> Result<Eng, EngineError> {
     let mut entries = trail.read_all()?;
     let last = entries.last().unwrap().batch_id.clone();
-    let batch = entries.iter().filter(|e| e.batch_id == last);
-    if !batch.clone().any(|e| e.kind == "seat-bound") {
+    let mut batch = entries.iter().filter(|e| e.batch_id == last);
+    if forget(batch.any(|e| e.kind == "seat-bound")) {
         entries.retain(|e| e.batch_id != last);
     }
     let artifacts = trail.read_spec_artifacts()?;
@@ -599,6 +615,22 @@ fn a_replay_mismatch_on_an_edge_into_a_visited_world_is_still_reported() {
     };
     let code = (&found["property"], &found["code"]);
     assert_eq!(code, (&json!("P3"), &json!("REPLAY_MISMATCH")), "{found:#}");
+}
+
+#[test]
+fn a_replay_mismatch_reached_again_counts_its_world_once() {
+    let one = json!({"_tag": "A"});
+    let seed = [bind("lead", "l"), open("j1"), say("$j1", "$l", &one)];
+    let report = run(&splits(), &seed, 1, forgets_seats).to_json();
+    let counts = (&report["roots"], &report["worlds"], &report["edges"]);
+    assert_eq!(counts, (&json!(3), &json!(3), &json!(1)), "{report:#}");
+    let violations = report["violations"].as_array().unwrap().iter();
+    let counted: Vec<_> = violations.map(|v| (&v["code"], &v["worlds"])).collect();
+    let expected = [
+        (&json!("STRANDED"), &json!(1)),
+        (&json!("REPLAY_MISMATCH"), &json!(1)),
+    ];
+    assert_eq!(counted, expected, "{report:#}");
 }
 
 #[test]
