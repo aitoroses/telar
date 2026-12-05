@@ -36,6 +36,7 @@ mod sdk;
 mod seam_ids;
 mod seat_identity;
 mod secrets;
+mod send;
 mod show;
 mod sources;
 mod status_all;
@@ -59,6 +60,7 @@ use self::query::{QueryArgs, QueryScope, cmd_query, cmd_query_all, parse_query_a
 use self::refusal::{cli_refusal, render_refusal};
 use self::replay::cmd_replay;
 use self::retire::cmd_retire;
+use self::send::{SendArgs, cmd_send, parse_send_args};
 use self::show::{ShowArgs, Verb, cmd_show, parse_show_args};
 use self::suite::cmd_test;
 use self::table::OutputFormat;
@@ -104,6 +106,7 @@ const HELP: &str = "usage: telar <verb>  (global: -i, --instance <instance>)
   show                       the seat's debts, cases and messages
   read <message>             print a message and record the read
   answer <case> [file]       print the draft, or check and submit the file (--dry-run only checks)
+  send <case> <file>         send the file's message to a role on a case ([--as <role>] [--dry-run])
   build <mod> <types>        pack and verify the installation into <name>.telar.json ([--out <dir>])
   test                       run the installation's scenarios
   replay                     replay the installation's trail
@@ -122,6 +125,7 @@ enum Command {
     Context,
     Replay,
     Answer(SeatAnswerArgs),
+    Send(SendArgs),
     Show(ShowArgs),
     CheckAll(OutputFormat),
     QueryAll(QueryArgs),
@@ -198,6 +202,7 @@ fn dispatch<O: Write, E: Write>(
         Command::Retire(instance) => cmd_retire(&instance, cli_env, streams),
         Command::Context => print_line(describe(cli_env), streams),
         Command::Answer(answer_cmd) => cmd_answer(&answer_cmd, cli_env, streams),
+        Command::Send(send_args) => cmd_send(&send_args, cli_env, streams),
         Command::Show(show_args) => cmd_show(&show_args, cli_env, streams),
         Command::CheckAll(format) => cmd_check_all(format, cli_env, streams),
         Command::QueryAll(query_args) => cmd_query_all(&query_args, cli_env, streams),
@@ -353,6 +358,7 @@ fn validate_instance_flag_target(command: &Command) -> Result<(), String> {
         | Command::Context
         | Command::Replay
         | Command::Answer(_)
+        | Command::Send(_)
         | Command::Show(ShowArgs::Show { .. } | ShowArgs::Read { .. } | ShowArgs::Status)
         | Command::InConfig(_) => Ok(()),
     }
@@ -450,6 +456,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             parse_explore_args(rest).map(|explore| Command::InConfig(ConfigVerb::Explore(explore)))
         }
         (Some("answer"), _) => parse_answer_args(rest).map(Command::Answer),
+        (Some("send"), _) => parse_send_args(rest).map(Command::Send),
         (Some("query"), _) => parse_query_command(rest),
         (Some("show"), _) => parse_show_args(rest, Verb::Show).map(Command::Show),
         (Some("status"), _) => parse_show_args(rest, Verb::Status).map(Command::Show),

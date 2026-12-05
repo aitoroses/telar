@@ -7,10 +7,11 @@ mod tests {
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/show");
     const SKILL: &str = include_str!("../../../../skills/telar/SKILL.md");
-    const SOURCES: [&str; 3] = [
+    const SOURCES: [&str; 4] = [
         include_str!("../../src/cli/lib/draft.rs"),
         include_str!("../../src/cli/lib/show.rs"),
         include_str!("../../src/cli/lib/replay.rs"),
+        include_str!("../../src/cli/lib/send.rs"),
     ];
     const READING_1: &str = "c-000002";
     const READER_1: &str = "s-000002";

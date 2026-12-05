@@ -547,19 +547,22 @@ fn print_seat_draft(
     Ok(text)
 }
 
-fn read_answer_payload(path: &str) -> Result<(String, DataMap), String> {
-    let text = if path == "-" {
+pub(super) fn read_input_text(path: &str) -> Result<String, String> {
+    if path == "-" {
         let mut buf = String::new();
         io::stdin()
             .read_to_string(&mut buf)
             .map_err(|e| format!("READ_ERROR: {e}"))?;
-        buf
-    } else {
-        let (files, rel) = grant_for_path(path)?;
-        files
-            .read_to_string(&rel)
-            .map_err(|e| format!("READ_ERROR: {e}"))?
-    };
+        return Ok(buf);
+    }
+    let (files, rel) = grant_for_path(path)?;
+    files
+        .read_to_string(&rel)
+        .map_err(|e| format!("READ_ERROR: {e}"))
+}
+
+fn read_answer_payload(path: &str) -> Result<(String, DataMap), String> {
+    let text = read_input_text(path)?;
     let exact = parse_exact_json(&text).map_err(|e| format!("INVALID_DRAFT: {e}"))?;
     let payload = match exact.get("answer").and_then(ExactJson::as_object) {
         Some(obj) => obj.clone(),

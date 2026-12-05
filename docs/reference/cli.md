@@ -118,7 +118,7 @@ Runs a declared read-only SQL query `<name>` with positional `<arg>` values agai
 
 ## Seat acts
 
-`telar show`, `telar read`, and `telar answer` accept `--seat <seat>` (resolved against the CLI instance context) or `--seat <instance>/<seat>` (naming both directly), refusing malformed values with `INVALID_SEAT`. `--seat` does not override `TELAR_SEAT`: when `TELAR_SEAT` is set, passing a `--seat` that resolves to a different seat or instance, or passing a foreign `-i`/`--instance`, is refused with `SEAT_VIEW_REFUSED`; unset `TELAR_SEAT` before selecting another seat with `--seat`. When `--seat` is omitted, the verb resolves from `TELAR_SEAT`, then a single active seat whose runner declared a matching `identity` environment variable, then a single matching active manual seat (refusing with `NO_SEAT` or `AMBIGUOUS_SEAT` otherwise).
+`telar show`, `telar read`, `telar answer`, and `telar send` accept `--seat <seat>` (resolved against the CLI instance context) or `--seat <instance>/<seat>` (naming both directly), refusing malformed values with `INVALID_SEAT`. `--seat` does not override `TELAR_SEAT`: when `TELAR_SEAT` is set, passing a `--seat` that resolves to a different seat or instance, or passing a foreign `-i`/`--instance`, is refused with `SEAT_VIEW_REFUSED`; unset `TELAR_SEAT` before selecting another seat with `--seat`. When `--seat` is omitted, the verb resolves from `TELAR_SEAT`, then a single active seat whose runner declared a matching `identity` environment variable, then a single matching active manual seat (refusing with `NO_SEAT` or `AMBIGUOUS_SEAT` otherwise), except `telar send`, which takes `--as <role>` in place of the manual-seat lookup.
 
 ### `telar show`
 
@@ -149,6 +149,28 @@ Targets a case id (`c-...`) for a state debt or a message fact id (`f-...`) for 
 - With `[file]` and no `--dry-run`: checks and commits the answer, printing `ANSWER_RECORDED <case> <seat> (<n> entries)`.
 
 Refuses with `DEBT_NOT_OPEN`, `INVALID_DRAFT`, `INVALID_CASE`, `INVALID_MESSAGE`, `SEND_DENIED`, `PLUGIN_REQUIRED`, `BOUND_REACHED` (records `bound-limit-reached` on first live submission), `WRONG_ROLE`, `WRONG_SEAT_LABEL`, `SEAT_NOT_ELIGIBLE`, `SEAT_CLOSED`, `CASE_NOT_OPEN`, `UNSATISFIED_NEED`, `OPEN_CHILDREN_REMAIN`, `UNAUTHORIZED_CLASS`, `READ_ERROR`, or `TRAIL_ERROR`. See [Answer](../learn/02-protocols-and-needs.md#answer), [Debt](../learn/03-roles-seats-and-views.md#debt), and [Send hook](../learn/03-roles-seats-and-views.md#send-hook).
+
+### `telar send`
+
+```sh
+telar send <case> <file> [--dry-run] [--seat <seat>] [--as <role>]
+```
+
+Sends a message to a role on case `<case>`. `<file>` (or `-` for stdin) is `{"to": <role>, "kind": <message kind>, "payload": {...}}` and nothing else. The engine checks the role, the kind and the payload against the spec, the [send hook](../learn/03-roles-seats-and-views.md#send-hook) gates each delivery, and the message reaches every seat that holds the role on the case, now or when a seat binds, through every rotation of the seat's runner thread.
+
+The sender is the seat that resolves from `TELAR_SEAT`, a runner's identity, or `--seat`, and the case must admit it. With no seat, `--as <role>` sends as a role that `seating` marks `manual: true`, reusing that role's active seat for the case or binding one as the host does.
+
+- Without `--dry-run`: records the message and prints `SENT <message> to <role> on <case>`, then `DELIVERED <seat>` for each seat that received it and `WITHHELD <seat>` for each seat the send hook declined, or `PENDING` when no seat holds the role yet.
+- With `--dry-run`: runs the same checks, binding and send hook, prints the same lines with `DRY_RUN` in place of `SENT`, and writes nothing.
+
+```sh
+echo '{"to":"writer","kind":"brief","payload":{"text":"hello"}}' > brief.json
+telar send c-000001 brief.json --as chief
+# SENT f-000005 to writer on c-000001
+# DELIVERED s-000001
+```
+
+Refuses with `SENDER_REQUIRED` (no seat and no `--as`), `NOT_A_MANUAL_ROLE` (`--as` names a role a runner seats), `SENDER_CONFLICT` (`--as` beside a seat), `INVALID_DRAFT`, `INVALID_CASE`, `UNKNOWN_ROLE`, `INVALID_MESSAGE`, `UNKNOWN_CASE`, `CASE_NOT_OPEN`, `SEAT_NOT_ELIGIBLE`, `SEAT_CLOSED`, `PLUGIN_REQUIRED`, `NO_CONFIG`, `NO_SEAT`, `UNKNOWN_SEAT`, `INVALID_SEAT`, `SEAT_VIEW_REFUSED`, `READ_ERROR`, or `TRAIL_ERROR`. A refusal writes nothing. See [Message](../learn/03-roles-seats-and-views.md#message) and [Seat](../learn/03-roles-seats-and-views.md#seat).
 
 ## Authoring and verification
 

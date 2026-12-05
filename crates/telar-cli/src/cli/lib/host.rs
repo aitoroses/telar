@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::Path;
 use std::rc::Rc;
-use telar_core::case::{AwaitedCheck, CheckOutcome, Engine, OpenDebt, Refusal};
+use telar_core::case::{AwaitedCheck, CheckOutcome, Engine, EngineError, OpenDebt, Refusal};
 use telar_core::protocol::{
     InstallationSpec, LabelKey, LabelValue, RoleName, data_map_to_value, sha256_bytes_hex,
 };
@@ -528,22 +528,26 @@ fn bind_unseated_debts(
         drop(writeln!(err, "{}: {} ({})", rec.code, rec.message, rec.fix));
     }
     home.write_errors(SEAT_KEY_ERRORS, &errors)?;
-    for (role, binding, labels) in to_bind {
-        let manual = is_manual_role(config, role.as_str());
-        let bound = opened
-            .engine
-            .bind_seat_with_labels(role, binding, labels)
-            .map_err(|e| engine_err(&e))?;
-        if manual {
-            drop(
-                opened
-                    .engine
-                    .hold_seat(&bound.seat_id, manual_holder(), None)
-                    .map_err(|e| engine_err(&e))?,
-            );
-        }
+    for request in to_bind {
+        drop(
+            bind_configured_seat(&mut opened.engine, config, request)
+                .map_err(|e| engine_err(&e))?,
+        );
     }
     Ok(())
+}
+
+pub(super) fn bind_configured_seat(
+    engine: &mut TrailEngine,
+    config: &HostConfig,
+    (role, binding, labels): (RoleName, SeatKey, SeatLabels),
+) -> Result<SeatId, EngineError> {
+    let manual = is_manual_role(config, role.as_str());
+    let bound = engine.bind_seat_with_labels(role, binding, labels)?;
+    if manual {
+        drop(engine.hold_seat(&bound.seat_id, manual_holder(), None)?);
+    }
+    Ok(bound.seat_id)
 }
 
 fn resolve_seat_keys(engine: &TrailEngine) -> (SeatRequests, BTreeMap<String, ErrorRecord>) {
