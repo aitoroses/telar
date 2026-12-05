@@ -73,6 +73,10 @@ impl FilesPower {
         &self.root
     }
 
+    pub fn canonical_root(&self) -> Result<PathBuf, FilesError> {
+        Ok(canonical_root_if_present(&self.root)?.unwrap_or_else(|| self.root.clone()))
+    }
+
     pub fn read_to_string(&self, relative_path: &str) -> Result<String, FilesError> {
         let canonical_target = self.resolve_readable_file(relative_path)?;
         fs::read_to_string(&canonical_target).map_err(|err| FilesError::Io {

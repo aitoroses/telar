@@ -3,6 +3,7 @@ mod tests {
     use crate::host_runners::tests::{TWO_CASES, World, init, write_agent};
     use serde_json::{Value, json};
     use std::fs;
+    use std::os::unix::fs::symlink;
     use std::path::PathBuf;
 
     fn hosted(tag: &str) -> World {
@@ -132,6 +133,28 @@ mod tests {
         );
         assert!(host_json(&w).is_none());
         assert_eq!(archived(&w).len(), 1);
+    }
+
+    #[test]
+    fn retire_refuses_a_config_home_that_holds_the_trail_and_changes_nothing() {
+        let w = World::new("retire-overlap");
+        symlink(&w.xdg[0], &w.xdg[1]).unwrap();
+        write_agent(&w);
+        init(&w, TWO_CASES, " as never");
+        fs::write(&w.mode, "working").unwrap();
+        w.host_once();
+        let (code, out, err) = retire(&w, "acme");
+        assert_eq!((code, out.as_str()), (1, ""), "{err}");
+        assert!(
+            err.contains("RETIRE_HOME_OVERLAP") && err.contains("cfg/telar/acme"),
+            "{err}"
+        );
+        assert_eq!(host_json(&w).unwrap().get("paused"), None);
+        assert!(archived(&w).is_empty() && ends(&w).is_empty());
+        assert_eq!(listed(&w), json!(["acme"]));
+        let replay = w.telar().args(["-i", "acme", "replay"]).output().unwrap();
+        let replay = String::from_utf8_lossy(&replay.stdout).into_owned();
+        assert!(replay.starts_with("REPLAY_OK acme"), "{replay}");
     }
 
     #[test]

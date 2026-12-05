@@ -48,6 +48,12 @@ fn retire<O: Write, E: Write>(
         }
         return Err(render_refusal(&unknown_instance(instance)));
     };
+    if let Some(kept) = home
+        .archive_overlap(&meta.config_dir)
+        .map_err(home_refusal)?
+    {
+        return Err(render_refusal(&home_overlap(&home, &kept)));
+    }
     let _held = hold_host_lock(&home).map_err(|r| render_refusal(&r))?;
     home.set_paused(PauseState::Paused).map_err(home_refusal)?;
     say(streams.out, &format!("PAUSED {instance}"))?;
@@ -144,6 +150,21 @@ fn seats_open(instance: &str, open: &[SeatId]) -> Refusal {
             seats.join(", ")
         ),
         format!("Fix the runner end shown above and run telar retire {instance} again."),
+    )
+}
+
+fn home_overlap(home: &InstallationHome, kept: &Path) -> Refusal {
+    let instance = &home.name;
+    cli_refusal(
+        "RETIRE_HOME_OVERLAP",
+        format!(
+            "the config home {} of {instance} holds {}, which retire keeps, so {instance} stays registered",
+            home.config_dir.display(),
+            kept.display()
+        ),
+        format!(
+            "Keep XDG_CONFIG_HOME apart from XDG_DATA_HOME, XDG_STATE_HOME and the config checkout, then run telar retire {instance} again."
+        ),
     )
 }
 

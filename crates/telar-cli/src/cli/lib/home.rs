@@ -354,6 +354,22 @@ impl InstallationHome {
         ))
     }
 
+    pub(super) fn archive_overlap(&self, checkout: &Path) -> Result<Option<PathBuf>, String> {
+        let canonical = |dir: &Path| {
+            files_for_dir(dir)?
+                .canonical_root()
+                .map_err(|e| format!("HOME_ERROR: {e}"))
+        };
+        let archived = canonical(&self.config_dir)?;
+        for kept in [&self.share_dir, &self.state_dir, checkout] {
+            let kept = canonical(kept)?;
+            if kept.starts_with(&archived) {
+                return Ok(Some(kept));
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) fn is_archived(&self) -> Result<bool, String> {
         let (_, files) = self.config_root_files()?;
         let dirs = files
