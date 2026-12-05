@@ -326,16 +326,14 @@ function resolveAt(
   p: GithubChecksParams,
   args: Readonly<Record<string, unknown>>,
 ): GithubChecksAt {
-  const configured = entry.at ?? ("byRepo" in p ? p.at : undefined);
-  const raw: unknown = configured !== undefined ? configured : args["at"];
-  if (raw === undefined) return "head";
-  if (!isAt(raw)) {
+  const raw: unknown = args["at"];
+  if (raw !== undefined && !isAt(raw)) {
     throw new ObserverError(
       "INVALID_OBSERVER_PARAMS",
       `invalid "at" ${JSON.stringify(raw)}; expected "head" or "merge-commit"`,
     );
   }
-  return raw;
+  return entry.at ?? ("byRepo" in p ? p.at : undefined) ?? raw ?? "head";
 }
 
 const GITHUB_PAGE_SIZE = 100;
