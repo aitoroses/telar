@@ -23,12 +23,14 @@ mod tests {
 
     struct Fake<'a> {
         reports: &'a str,
+        version_exit: u8,
         check_exit: u8,
         replay_exit: u8,
     }
 
     const GOOD: Fake<'static> = Fake {
         reports: NEXT,
+        version_exit: 0,
         check_exit: 0,
         replay_exit: 0,
     };
@@ -104,8 +106,8 @@ mod tests {
             let stage = self.root.join("stage");
             fs::create_dir_all(&stage).unwrap();
             let script = format!(
-                "#!/bin/sh\ncase \"$1\" in\n--version) echo \"telar {}\" ;;\ncheck) echo '{{\"instances\":[{{\"instance\":\"fixture\",\"ok\":false}}]}}'; exit {} ;;\n-i) echo \"replay of $2 broke\" >&2; exit {} ;;\nesac\n",
-                fake.reports, fake.check_exit, fake.replay_exit
+                "#!/bin/sh\ncase \"$1\" in\n--version) echo \"telar {}\"; exit {} ;;\ncheck) echo '{{\"instances\":[{{\"instance\":\"fixture\",\"ok\":false}}]}}'; exit {} ;;\n-i) echo \"replay of $2 broke\" >&2; exit {} ;;\nhost) printf '{{\"lastPassAt\":99999999999999,\"version\":\"{NEXT}\"}}' >\"$XDG_STATE_HOME/telar/fixture/last-pass.json\" ;;\nesac\n",
+                fake.reports, fake.version_exit, fake.check_exit, fake.replay_exit
             );
             write_executable(&stage.join("telar"), &script);
             let asset = format!("telar-{}.tar.gz", target());
@@ -224,6 +226,18 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_refuses_a_binary_whose_version_probe_fails() {
+        let home = Home::new("upgrade-probe-exit");
+        let fake = Fake {
+            version_exit: 23,
+            ..GOOD
+        };
+        home.seed_release(&fake, None);
+        let err = refuses_and_keeps_bin(&home, "UPGRADE_VERSION_MISMATCH");
+        assert!(err["message"].as_str().unwrap().contains("exited 23"));
+    }
+
+    #[test]
     fn upgrade_stops_when_the_new_binary_fails_check_all() {
         let home = Home::new("upgrade-check");
         home.add_instance();
@@ -249,6 +263,44 @@ mod tests {
         let err = refuses_and_keeps_bin(&home, "UPGRADE_REPLAY_FAILED");
         let message = err["message"].as_str().unwrap();
         assert!(message.contains("replay of fixture broke"), "{message}");
+    }
+
+    #[test]
+    fn upgrade_stops_when_the_new_binary_fails_to_replay_a_paused_instance() {
+        let home = Home::new("upgrade-replay-paused");
+        home.add_instance();
+        home.host_once();
+        let paused = home.telar(&["pause", "fixture"]);
+        assert!(paused.status.success(), "{paused:?}");
+        let fake = Fake {
+            replay_exit: 1,
+            ..GOOD
+        };
+        home.seed_release(&fake, None);
+        let err = refuses_and_keeps_bin(&home, "UPGRADE_REPLAY_FAILED");
+        let message = err["message"].as_str().unwrap();
+        assert!(message.contains("replay of fixture broke"), "{message}");
+    }
+
+    #[test]
+    fn upgrade_confirms_the_pass_of_a_host_that_was_running_at_the_swap() {
+        let home = Home::new("upgrade-host-pass");
+        home.add_instance();
+        let _host = home.spawn(&home.team, &["host"]);
+        let last_pass = home.root.join("s/telar/fixture/last-pass.json");
+        wait_until(Duration::from_secs(20), "a host pass", || {
+            last_pass.exists()
+        })
+        .unwrap();
+        home.seed_release(&GOOD, None);
+        let out = home.telar(&["upgrade", NEXT]);
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        let current = env!("CARGO_PKG_VERSION");
+        assert!(
+            text.ends_with(&format!("UPGRADED {current} -> {NEXT}\n")),
+            "{text}"
+        );
     }
 
     #[test]

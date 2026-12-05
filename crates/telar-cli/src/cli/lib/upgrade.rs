@@ -2,7 +2,7 @@ use super::Streams;
 use super::context::refuse_seat_host;
 use super::exe_watch::split_file;
 use super::home::{
-    CliEnv, InstallationHome, PauseState, RegisteredEntry, TRAIL_FILE, files_for_dir,
+    CliEnv, InstallationHome, LastPassRecord, RegisteredEntry, TRAIL_FILE, files_for_dir,
 };
 use super::host::mint_clock_power;
 use super::host_runner::granted_process;
@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use telar_core::case::Refusal;
 use telar_core::protocol::sha256_bytes_hex;
 use telar_core::world::Clock;
+use telar_powers::clock::ClockPower;
 use telar_powers::files::{FilesError, FilesPower};
 use telar_powers::process::{CommandOutput, CommandRequest, ExitCode};
 
@@ -30,7 +31,17 @@ type CachedAsset = (Vec<u8>, PathBuf);
 
 enum Installed {
     Already,
-    Swapped { version: String, bin: PathBuf },
+    Swapped {
+        version: String,
+        bin: PathBuf,
+        watch: HostWatch,
+    },
+}
+
+struct HostWatch {
+    clock: ClockPower,
+    swapped_at: i64,
+    hosts: Vec<InstallationHome>,
 }
 
 pub(super) fn cmd_upgrade<O: Write, E: Write>(
@@ -38,12 +49,16 @@ pub(super) fn cmd_upgrade<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let (version, bin) = match install(raw, cli_env) {
+    let (version, bin, watch) = match install(raw, cli_env) {
         Ok(Installed::Already) => {
             writeln!(streams.out, "telar {CURRENT} is already installed")?;
             return Ok(ExitCode::SUCCESS);
         }
-        Ok(Installed::Swapped { version, bin }) => (version, bin),
+        Ok(Installed::Swapped {
+            version,
+            bin,
+            watch,
+        }) => (version, bin, watch),
         Err(refusal) => return refused(streams.err, &refusal),
     };
     writeln!(
@@ -51,7 +66,7 @@ pub(super) fn cmd_upgrade<O: Write, E: Write>(
         "INSTALLED telar {version} at {}",
         bin.display()
     )?;
-    match wait_for_host_pass(&version, cli_env) {
+    match wait_for_host_pass(&version, &watch) {
         Ok(true) => writeln!(streams.out, "UPGRADED {CURRENT} -> {version}")?,
         Ok(false) => writeln!(
             streams.out,
@@ -76,18 +91,24 @@ fn install(raw: &str, cli_env: &CliEnv) -> Result<Installed, Refusal> {
     let new_bin = fetch_release(&version, release_target()?)?;
     let probe = run(&new_bin, &[String::from("--version")])
         .map_err(|msg| refusal("UPGRADE_VERSION_MISMATCH", msg))?;
-    if probe.stdout().trim() != format!("telar {version}") {
+    if probe.exit_code() != 0 || probe.stdout().trim() != format!("telar {version}") {
         return Err(refusal(
             "UPGRADE_VERSION_MISMATCH",
             format!(
-                "the v{version} release binary reports {:?}",
+                "the v{version} release binary's --version exited {} and printed {:?}",
+                probe.exit_code(),
                 probe.stdout().trim()
             ),
         ));
     }
     check_instances(&new_bin, &version, cli_env)?;
+    let watch = watch_hosts(cli_env)?;
     let bin = swap(&new_bin)?;
-    Ok(Installed::Swapped { version, bin })
+    Ok(Installed::Swapped {
+        version,
+        bin,
+        watch,
+    })
 }
 
 fn parse_version(raw: &str) -> Result<String, Refusal> {
@@ -195,9 +216,6 @@ fn check_instances(new_bin: &str, version: &str, cli_env: &CliEnv) -> Result<(),
         let RegisteredEntry::Valid(reg) = entry else {
             continue;
         };
-        if reg.paused == PauseState::Paused {
-            continue;
-        }
         let has_trail = reg
             .home
             .share_files()
@@ -243,41 +261,64 @@ fn swap(new_bin: &str) -> Result<PathBuf, Refusal> {
     Ok(bin)
 }
 
-fn wait_for_host_pass(version: &str, cli_env: &CliEnv) -> Result<bool, Refusal> {
-    let fail = |msg: String| refusal("UPGRADE_NO_HOST_PASS", msg);
-    let hosts: Vec<InstallationHome> = InstallationHome::list_registered(cli_env)
+fn watch_hosts(cli_env: &CliEnv) -> Result<HostWatch, Refusal> {
+    let fail = |msg: String| refusal("UPGRADE_SWAP", msg);
+    let hosts = InstallationHome::list_registered(cli_env)
         .map_err(fail)?
         .into_iter()
         .filter_map(|entry| match entry {
-            RegisteredEntry::Valid(reg) if reg.paused == PauseState::Active => Some(reg.home),
-            RegisteredEntry::Valid(_) | RegisteredEntry::Invalid { .. } => None,
+            RegisteredEntry::Valid(reg) => Some(reg.home),
+            RegisteredEntry::Invalid { .. } => None,
         })
         .filter(|home| home.is_host_running().unwrap_or(false))
         .collect();
-    if hosts.is_empty() {
+    let clock = mint_clock_power().map_err(fail)?;
+    let swapped_at = clock.now_utc_ms().as_i64();
+    Ok(HostWatch {
+        clock,
+        swapped_at,
+        hosts,
+    })
+}
+
+fn wait_for_host_pass(version: &str, watch: &HostWatch) -> Result<bool, Refusal> {
+    if watch.hosts.is_empty() {
         return Ok(false);
     }
-    let clock = mint_clock_power().map_err(fail)?;
-    let deadline = clock
-        .now_utc_ms()
-        .as_i64()
-        .saturating_add(HOST_PASS_WAIT_MS);
-    while clock.now_utc_ms().as_i64() < deadline {
-        let passed = hosts.iter().all(|home| {
-            home.read_last_pass()
-                .ok()
-                .flatten()
-                .and_then(|record| record.version)
-                .is_some_and(|v| v == version)
-        });
-        if passed {
+    let deadline = watch.swapped_at.saturating_add(HOST_PASS_WAIT_MS);
+    let waiting = || -> Vec<&str> {
+        watch
+            .hosts
+            .iter()
+            .filter(|home| {
+                !passed_after(
+                    home.read_last_pass().ok().flatten(),
+                    version,
+                    watch.swapped_at,
+                )
+            })
+            .map(|home| home.name.as_str())
+            .collect()
+    };
+    while watch.clock.now_utc_ms().as_i64() < deadline {
+        if waiting().is_empty() {
             return Ok(true);
         }
-        clock.wait_interval(HOST_PASS_POLL);
+        watch.clock.wait_interval(HOST_PASS_POLL);
     }
-    Err(fail(format!(
-        "installed, but no host pass by {version}; is the host running?"
-    )))
+    Err(refusal(
+        "UPGRADE_NO_HOST_PASS",
+        format!(
+            "installed, but no host pass by {version} since the swap for {}; is the host running?",
+            waiting().join(", ")
+        ),
+    ))
+}
+
+fn passed_after(record: Option<LastPassRecord>, version: &str, swapped_at: i64) -> bool {
+    record.is_some_and(|record| {
+        record.last_pass_at > swapped_at && record.version.as_deref() == Some(version)
+    })
 }
 
 fn run(executable: &str, args: &[String]) -> Result<CommandOutput, String> {
@@ -300,8 +341,11 @@ fn path_str(path: PathBuf) -> Result<String, Refusal> {
 
 fn refusal(code: &'static str, message: String) -> Refusal {
     let fix = match code {
-        "UPGRADE_CHECK_FAILED" | "UPGRADE_REPLAY_FAILED" => {
+        "UPGRADE_CHECK_FAILED" => {
             "Fix the named instance, or pause it with telar pause <instance>, then run telar upgrade again. Nothing was installed."
+        }
+        "UPGRADE_REPLAY_FAILED" => {
+            "Fix the named instance's trail, or retire it with telar retire <instance>, then run telar upgrade again. Nothing was installed."
         }
         "UPGRADE_NO_HOST_PASS" => {
             "Start the host (telar host --all) or check its log; the new binary is installed."
@@ -309,4 +353,27 @@ fn refusal(code: &'static str, message: String) -> Refusal {
         _ => "Nothing was installed. Fix the cause and run telar upgrade again.",
     };
     cli_refusal(code, message, fix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LastPassRecord, passed_after};
+
+    fn record(last_pass_at: i64, version: Option<&str>) -> LastPassRecord {
+        LastPassRecord {
+            last_pass_at,
+            version: version.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn only_a_pass_by_the_target_version_after_the_swap_confirms() {
+        let confirms = |at, version| passed_after(Some(record(at, version)), "9.9.9", 100);
+        assert!(confirms(101, Some("9.9.9")));
+        assert!(!confirms(1, Some("9.9.9")));
+        assert!(!confirms(100, Some("9.9.9")));
+        assert!(!confirms(101, Some("9.9.8")));
+        assert!(!confirms(101, None));
+        assert!(!passed_after(None, "9.9.9", 100));
+    }
 }
