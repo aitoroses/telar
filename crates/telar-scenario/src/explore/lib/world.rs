@@ -107,18 +107,7 @@ impl Seams {
     }
 
     pub(super) fn fork(&self, base: &Eng, now: TimestampMs) -> Result<Eng, EngineError> {
-        self.fork_onto(base, base.store(), now)
-    }
-
-    fn fork_onto(
-        &self,
-        base: &Eng,
-        trail: &MemoryTrailStore,
-        now: TimestampMs,
-    ) -> Result<Eng, EngineError> {
-        let seams = (self.evaluators(), self.gate());
-        let clock = ManualClock::new(now);
-        base.fork_with_store(trail.clone(), clock, (self.validators)(), seams)
+        self.refold(base, base.store(), now)
     }
 
     pub(super) fn refold(
@@ -127,9 +116,10 @@ impl Seams {
         trail: &MemoryTrailStore,
         now: TimestampMs,
     ) -> Result<Eng, EngineError> {
-        let mut eng = self.fork_onto(base, trail, now)?;
-        eng.sync_from_store(&self.known, self.gate())?;
-        Ok(eng)
+        let seams = (self.evaluators(), self.gate());
+        let clock = ManualClock::new(now);
+        let validators = (self.validators)();
+        base.fork_with_store((trail.clone(), &self.known), clock, validators, seams)
     }
 }
 

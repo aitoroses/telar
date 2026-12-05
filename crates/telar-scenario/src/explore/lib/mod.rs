@@ -63,6 +63,7 @@ struct Search {
     seams: Seams,
     refold: Refold,
     last_root: Option<Eng>,
+    root_chain: (String, usize),
     bank: Bank,
     report: ExploreReport,
     frontier: VecDeque<Node>,
@@ -94,6 +95,7 @@ fn search(
         seams,
         refold,
         last_root: None,
+        root_chain: (String::new(), 0),
         bank: Bank::from_entries(scenario.spec.cases(), &seed.entries),
         report: ExploreReport::new(&scenario.id, options),
         frontier: VecDeque::new(),
@@ -187,6 +189,10 @@ impl World {
 
 impl Search {
     fn start(&mut self, root: Root) {
+        let entries = root.trail.entries();
+        let (chain, seen) = &self.root_chain;
+        let key = chain_key(chain, entries.get(*seen..).unwrap_or_default());
+        self.root_chain = (key.clone(), entries.len());
         let world = World::new(root.batch, Vec::new(), 0);
         let chained = self.last_root.take().map(|prev| {
             let refolded = self.seams.refold(&prev, &root.trail, root.now);
@@ -195,7 +201,6 @@ impl Search {
         let base = chained.unwrap_or_else(|| self.seams.open(&root.trail, root.now));
         match base.and_then(|base| Ok((self.seams.fork(&base, root.now)?, base))) {
             Ok((live, base)) => {
-                let key = chain_key("", base.store().entries());
                 self.settle(live, world, (&base, &key));
                 self.last_root = Some(base);
             }

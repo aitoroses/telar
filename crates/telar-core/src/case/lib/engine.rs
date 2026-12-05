@@ -188,7 +188,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     pub fn fork_with_store(
         &self,
-        store: S,
+        (store, known_specs): (S, &[CasesSpec]),
         clock: C,
         validators: ValidatorRegistry,
         (evaluators, send_gate): (
@@ -196,15 +196,15 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             impl FnOnce(Option<&NamespacedName>) -> Result<Option<Box<dyn SendGate>>, GateError>,
         ),
     ) -> Result<Self, EngineError> {
-        let gate = send_gate(self.cases.hooks().send.as_ref()).map_err(EngineError::Gate)?;
-        Ok(Self {
+        let suffix = engine_commands::fork_suffix(&self.store, &store, self.last_seq)?;
+        let mut engine = Self {
             cases: self.cases.clone(),
             bindings: BTreeMap::new(),
             store,
             clock,
             validators,
             evaluators: RefCell::new(evaluators),
-            send_gate: pair_send_gate(&self.cases, gate)?,
+            send_gate: None,
             reducer: self.reducer.clone(),
             next_case: self.next_case,
             next_seat: self.next_seat,
@@ -214,7 +214,14 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             last_seq: self.last_seq,
             seen_batches: self.seen_batches.clone(),
             rehearsing: false,
-        })
+        };
+        if !suffix.is_empty() {
+            let synced = engine_commands::fold_stored(&engine, suffix, known_specs)?;
+            engine_commands::apply_synced_state(&mut engine, synced);
+        }
+        let gate = send_gate(engine.cases.hooks().send.as_ref()).map_err(EngineError::Gate)?;
+        engine.send_gate = pair_send_gate(&engine.cases, gate)?;
+        Ok(engine)
     }
 
     pub fn sync_from_store(

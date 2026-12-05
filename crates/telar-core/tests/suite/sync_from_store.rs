@@ -5,7 +5,7 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use std::rc::Rc;
-    use telar_core::case::{DebtSubject, Engine};
+    use telar_core::case::{DebtSubject, Engine, EngineError, ReplayError};
     use telar_core::protocol::RulesSpec;
     use telar_core::protocol::{
         CaseId, CasesHash, DataMap, InstallationSpec, ProtocolName, RoleBinding, RoleName,
@@ -365,22 +365,29 @@ mod tests {
         commit_same_next_inputs(&mut eng_a, &mut eng_b, &case_id, &worker);
     }
 
-    fn fork_memory(
+    fn fork_onto(
         base: &Engine<MemoryTrailStore, ManualClock>,
         store: MemoryTrailStore,
-    ) -> Engine<MemoryTrailStore, ManualClock> {
+    ) -> Result<Engine<MemoryTrailStore, ManualClock>, EngineError> {
         base.fork_with_store(
-            store,
+            (store, &[]),
             ManualClock::new(TimestampMs::new(300)),
             ValidatorRegistry::new(),
             (Box::new(NoEvaluators), |_| Ok(None)),
         )
-        .unwrap()
-        .with_role_bindings(live_bindings())
+    }
+
+    fn fork_memory(
+        base: &Engine<MemoryTrailStore, ManualClock>,
+        store: MemoryTrailStore,
+    ) -> Engine<MemoryTrailStore, ManualClock> {
+        fork_onto(base, store)
+            .unwrap()
+            .with_role_bindings(live_bindings())
     }
 
     #[test]
-    fn a_fork_equals_a_fresh_open_of_its_trail_and_of_a_longer_trail_once_synced() {
+    fn a_fork_equals_a_fresh_open_of_its_trail_and_of_a_longer_trail() {
         let v1 = versioned_spec(2, "finish");
         let (shared, case_id, _, worker) = seed_store(&v1);
         let base = open_memory(shared.snapshot(), 300);
@@ -392,9 +399,31 @@ mod tests {
         let mut writer = open_memory(shared.snapshot(), 300);
         drop(submit_choice(&mut writer, &case_id, &worker, "Retry"));
         let mut forked = fork_memory(&base, writer.store().clone());
-        assert!(forked.sync_from_store(&[], |_| Ok(None)).unwrap().is_some());
+        assert_eq!(forked.sync_from_store(&[], |_| Ok(None)).unwrap(), None);
         let mut opened = open_memory(writer.store().clone(), 300);
         assert_same_engine_state(&forked, &opened);
         commit_same_next_inputs(&mut forked, &mut opened, &case_id, &worker);
+    }
+
+    #[test]
+    fn a_fork_refuses_a_store_that_does_not_hold_the_parent_trail() {
+        let v1 = versioned_spec(2, "finish");
+        let (shared, _, _, _) = seed_store(&v1);
+        let base = open_memory(shared.snapshot(), 300);
+        let mismatch = |store| {
+            let err = fork_onto(&base, store).err().unwrap();
+            assert!(
+                matches!(
+                    err,
+                    EngineError::Replay(ReplayError::ForkPrefixMismatch { .. })
+                ),
+                "{err}"
+            );
+        };
+        mismatch(MemoryTrailStore::new());
+        let mut entries = base.store().read_all().unwrap();
+        entries.first_mut().unwrap().at_ms += 1;
+        let artifacts = base.store().read_spec_artifacts().unwrap();
+        mismatch(MemoryTrailStore::from_parts(artifacts, entries));
     }
 }
