@@ -4,7 +4,7 @@ mod tests {
     use serde_json::{Value, json};
     use std::fs;
     use std::os::unix::fs::symlink;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn hosted(tag: &str) -> World {
         let w = World::new(tag);
@@ -222,6 +222,52 @@ mod tests {
         host_from(&w);
         assert!(external.join("telar/acme/trail.sqlite").is_file());
         refused_and_untouched(&w);
+    }
+
+    fn nested_relative_links(base: &Path, depth: usize) -> (PathBuf, PathBuf) {
+        let (mut lexical, mut real) = (base.to_path_buf(), base.to_path_buf());
+        for level in 1..=depth {
+            let target = format!("b{level}");
+            fs::create_dir_all(real.join(&target)).unwrap();
+            symlink(&target, real.join(format!("a{level}"))).unwrap();
+            lexical.push(format!("a{level}"));
+            real.push(target);
+        }
+        (lexical, real)
+    }
+
+    fn state_home_through_nested_links(w: &mut World, tag: &str, target: &Path) {
+        let base = w.dir.parent().unwrap().join(tag);
+        let (lexical, real) = nested_relative_links(&base, 6);
+        symlink(target, real.join("state")).unwrap();
+        w.xdg[2] = lexical.join("state");
+    }
+
+    #[test]
+    fn retire_refuses_a_state_home_reached_into_the_config_home_through_nested_relative_links() {
+        let mut w = World::new("retire-nested-overlap");
+        let inside = config_root(&w).join("acme/state");
+        fs::create_dir_all(&inside).unwrap();
+        state_home_through_nested_links(&mut w, "links", &inside);
+        host_from(&w);
+        assert!(inside.join("telar/acme").is_dir());
+        refused_and_untouched(&w);
+    }
+
+    #[test]
+    fn retire_completes_with_a_state_home_reached_elsewhere_through_nested_relative_links() {
+        let mut w = World::new("retire-nested-apart");
+        let outside = w.dir.parent().unwrap().join("state-real");
+        fs::create_dir_all(&outside).unwrap();
+        state_home_through_nested_links(&mut w, "links", &outside);
+        host_from(&w);
+        let (code, out, err) = retire(&w, "acme");
+        assert_eq!(code, 0, "{out}{err}");
+        assert!(out.contains("\nRETIRED acme "), "{out}");
+        assert!(host_json(&w).is_none());
+        assert_eq!(archived(&w).len(), 1);
+        assert!(outside.join("telar/acme").is_dir());
+        assert!(w.xdg[1].join("telar/acme/trail.sqlite").exists());
     }
 
     #[test]

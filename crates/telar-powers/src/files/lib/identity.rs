@@ -2,10 +2,11 @@ use super::{
     FilesError, canonical_root_if_present, parse_relative_path, walk_existing_without_symlinks,
 };
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs::{self, Metadata};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, absolute};
 
 const SYMLINK_HOPS: usize = 40;
 
@@ -53,49 +54,70 @@ pub(super) fn path_identities(
     } else {
         root.join(parse_relative_path(relative)?)
     };
+    let path = absolute(&path).map_err(|err| io_err(&err))?;
     let mut walk = Walk {
         ids: BTreeSet::new(),
         hops: 0,
+        dir: PathBuf::new(),
+        pending: Vec::new(),
     };
-    walk.path(&path)?;
+    walk.queue(&path);
+    walk.resolve()?;
     Ok(walk.ids)
+}
+
+enum Step {
+    Root,
+    Up,
+    Name(OsString),
 }
 
 struct Walk {
     ids: BTreeSet<FileIdentity>,
     hops: usize,
+    dir: PathBuf,
+    pending: Vec<Step>,
 }
 
 impl Walk {
-    fn path(&mut self, path: &Path) -> Result<(), FilesError> {
-        let mut prefix = PathBuf::new();
-        for part in path.components() {
-            prefix.push(part);
-            if !self.prefix(&prefix)? {
+    fn queue(&mut self, path: &Path) {
+        let steps = path.components().rev().filter_map(|part| match part {
+            Component::Prefix(_) | Component::RootDir => Some(Step::Root),
+            Component::CurDir => None,
+            Component::ParentDir => Some(Step::Up),
+            Component::Normal(name) => Some(Step::Name(name.to_owned())),
+        });
+        self.pending.extend(steps);
+    }
+
+    fn resolve(&mut self) -> Result<(), FilesError> {
+        while let Some(step) = self.pending.pop() {
+            let entered = match step {
+                Step::Root => self.enter(PathBuf::from("/"))?,
+                Step::Up => {
+                    self.dir.pop();
+                    true
+                }
+                Step::Name(name) => self.enter(self.dir.join(name))?,
+            };
+            if !entered {
                 break;
             }
         }
         Ok(())
     }
 
-    fn prefix(&mut self, prefix: &Path) -> Result<bool, FilesError> {
-        let Some(entry) = present(fs::symlink_metadata(prefix))? else {
+    fn enter(&mut self, next: PathBuf) -> Result<bool, FilesError> {
+        let Some(meta) = present(fs::symlink_metadata(&next))? else {
             return Ok(false);
         };
-        if entry.file_type().is_symlink() {
-            self.follow(prefix)?;
+        if meta.file_type().is_symlink() {
+            self.follow(&next)?;
+            return Ok(true);
         }
-        let Some(meta) = present(fs::metadata(prefix))? else {
-            return Ok(false);
-        };
         self.ids.insert(FileIdentity::of(&meta));
-        let canonical = fs::canonicalize(prefix).map_err(|err| io_err(&err))?;
-        for ancestor in canonical.ancestors() {
-            if let Some(meta) = present(fs::metadata(ancestor))? {
-                self.ids.insert(FileIdentity::of(&meta));
-            }
-        }
-        Ok(true)
+        self.dir = next;
+        Ok(meta.is_dir() || self.pending.is_empty())
     }
 
     fn follow(&mut self, link: &Path) -> Result<(), FilesError> {
@@ -106,10 +128,8 @@ impl Walk {
             });
         }
         let target = fs::read_link(link).map_err(|err| io_err(&err))?;
-        let resolved = link
-            .parent()
-            .map_or_else(|| target.clone(), |parent| parent.join(&target));
-        self.path(&resolved)
+        self.queue(&target);
+        Ok(())
     }
 }
 
