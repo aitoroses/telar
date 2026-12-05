@@ -20,4 +20,4 @@ A seat pays a debt only with `telar answer`, so a session that knows its answer 
 
 - A runner can pay its seat's debts without `telar answer`, under the same send hook and shape rules.
 - `relayRefused` on the seat's holder shows the last relay's refusals in `telar show` and on `seat-bound`.
-- A runner that reports the same answer on every poll sees `DEBT_NOT_OPEN` after the first one lands. Report each answer once.
+- Relay is at most once, with `telar answer`'s semantics. The host has no answer id, so a repeated answer is admitted against whatever compatible debt is open, such as the case's next step of the same shape, and is refused with `DEBT_NOT_OPEN` only when none is. A runner reports each answer once and never resends it after the poll that returned it.

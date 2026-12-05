@@ -155,7 +155,7 @@ pub(super) fn run_seat_nudge_pass(
             home,
             trail: &mut *trail,
             registry: &registry,
-            seat,
+            seat: seat.clone(),
             runner_id,
             options: &config.seating.effective_options(&seat.role),
             refused: Vec::new(),
@@ -521,7 +521,7 @@ struct SeatPassCtx<'a> {
     home: &'a InstallationHome,
     trail: &'a mut OpenedTrail,
     registry: &'a RunnerRegistry<'a>,
-    seat: &'a ActiveSeatInfo,
+    seat: ActiveSeatInfo,
     runner_id: &'a str,
     options: &'a BTreeMap<String, ExactJson>,
     refused: Vec<RelayRefusal>,
@@ -536,41 +536,61 @@ fn seat_context(ctx: &SeatPassCtx<'_>) -> SeatRef {
     }
 }
 
+fn refresh_seat_work(ctx: &mut SeatPassCtx<'_>) -> Result<(), String> {
+    let seat_id = SeatId::new(ctx.seat.id.as_str()).map_err(|e| format!("HOST_ERROR: {e}"))?;
+    let debts = ctx.trail.engine.seat_debts(&seat_id);
+    let messages = ctx.trail.engine.seat_messages(&seat_id);
+    (ctx.seat.work, ctx.seat.debt_lines, ctx.seat.unread_lines) =
+        build_seat_work(seat_id.as_str(), &debts, &messages);
+    Ok(())
+}
+
+fn end_polled_seat(
+    ctx: &mut SeatPassCtx<'_>,
+    ref_id: &str,
+    state: &mut SeatRunnerState,
+) -> Result<(), SeatPassError> {
+    let req = EndRequest {
+        seat: seat_context(ctx),
+        runner_ref: ref_id,
+        options: ctx.options,
+    };
+    ctx.registry
+        .end(&ctx.trail.engine, ctx.runner_id, &req)
+        .map_err(SeatPassError::Runner)?;
+    hold_ref_on_trail(ctx, None)?;
+    ctx.home.remove_seat_runner(&ctx.seat.id)?;
+    state.mark_ended();
+    Ok(write_seat_state(ctx.home, &ctx.seat.id, state)?)
+}
+
 fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
-    let (config, home, seat) = (ctx.config, ctx.home, ctx.seat);
-    let mut state = read_seat_state(home, &seat.id)?;
+    let (config, home) = (ctx.config, ctx.home);
+    let mut state = read_seat_state(home, &ctx.seat.id)?;
     let Some(ref_id) = seat_ref(ctx, &mut state)? else {
         return wake_initial_seat(ctx, &mut state);
     };
-    let (runner_id, options) = (ctx.runner_id, ctx.options);
     let polled = ctx
         .registry
         .poll(
             &ctx.trail.engine,
-            &seat.id,
-            runner_id,
+            &ctx.seat.id,
+            ctx.runner_id,
             &PollRequest {
                 runner_ref: &ref_id,
-                options,
+                options: ctx.options,
             },
         )
         .map_err(SeatPassError::Runner)?;
     record_on_trail(ctx, &polled)?;
-    if state.apply_poll(&polled) {
-        let req = EndRequest {
-            seat: seat_context(ctx),
-            runner_ref: &ref_id,
-            options,
-        };
-        ctx.registry
-            .end(&ctx.trail.engine, runner_id, &req)
-            .map_err(SeatPassError::Runner)?;
-        hold_ref_on_trail(ctx, None)?;
-        home.remove_seat_runner(&seat.id)?;
-        state.mark_ended();
-        return Ok(write_seat_state(home, &seat.id, &state)?);
+    if !polled.answers.is_empty() {
+        refresh_seat_work(ctx)?;
     }
-    write_seat_state(home, &seat.id, &state)?;
+    if state.apply_poll(&polled) {
+        return end_polled_seat(ctx, &ref_id, &mut state);
+    }
+    write_seat_state(home, &ctx.seat.id, &state)?;
+    let seat = &ctx.seat;
     let snapshot = ThreadSnapshot {
         id: ref_id.clone(),
         title: format!("telar {} {} · {}", config.name, seat.id, seat.role),
@@ -605,7 +625,7 @@ fn apply_pass_outcome(
             digest,
             mut record,
         } => {
-            let prompt = build_followup_prompt(ctx.config, ctx.seat, kind, &digest)?;
+            let prompt = build_followup_prompt(ctx.config, &ctx.seat, kind, &digest)?;
             let req = WakeRequest {
                 seat: seat_context(ctx),
                 prompt,
@@ -645,7 +665,7 @@ fn wake_initial_seat(
     {
         return Ok(());
     }
-    let prompt = build_initial_prompt(ctx.config, ctx.seat, &digest)?;
+    let prompt = build_initial_prompt(ctx.config, &ctx.seat, &digest)?;
     let turn_before = state.completed_turns;
     let req = WakeRequest {
         seat: seat_context(ctx),

@@ -39,8 +39,12 @@ mod tests {
     }
 
     fn world() -> (Engine<MemoryTrailStore, ManualClock>, SeatId) {
+        world_of(SPEC)
+    }
+
+    fn world_of(spec: &str) -> (Engine<MemoryTrailStore, ManualClock>, SeatId) {
         let mut eng = Engine::new(
-            InstallationSpec::from_json(SPEC).unwrap(),
+            InstallationSpec::from_json(spec).unwrap(),
             MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
@@ -113,5 +117,27 @@ mod tests {
                 .to_string();
             assert!(err.contains(want), "{raw}: {err}");
         }
+    }
+
+    #[test]
+    fn a_repeated_relay_pays_the_next_open_debt_of_the_same_shape() {
+        let two_steps = SPEC
+            .replace(r#"["open","done"]"#, r#"["open","mid","done"]"#)
+            .replace(
+                r#"{"name":"finish","from":"open","to":"done""#,
+                r#"{"name":"start","from":"open","to":"mid","needs":[{"kind":"answer","roles":["worker"],"shape":"note"}],"then":[]},{"name":"finish","from":"mid","to":"done""#,
+            );
+        let (mut eng, seat) = world_of(&two_steps);
+        let raw = json!({"ref": "t-1", "state": "working",
+            "answers": [{"case": "c-000001", "payload": {"text": "done"}}]});
+        let report = parse_runner_report(&raw.to_string()).unwrap();
+        let relay = |eng: &mut Engine<MemoryTrailStore, ManualClock>| {
+            record_report(eng, &seat, &report).unwrap().refused.len()
+        };
+        assert_eq!((relay(&mut eng), open_debts(&eng, &seat)), (0, 1));
+        assert_eq!((relay(&mut eng), open_debts(&eng, &seat)), (0, 0));
+        let third = record_report(&mut eng, &seat, &report).unwrap();
+        let codes: Vec<_> = third.refused.iter().map(|r| r.code).collect();
+        assert_eq!(codes, ["DEBT_NOT_OPEN"]);
     }
 }
