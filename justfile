@@ -42,7 +42,7 @@ formal:
     set -euo pipefail
     meta="$(mktemp -d)"
     trap 'rm -rf "$meta"' EXIT
-    scripts/explore-lock.sh cargo nextest run --locked --cargo-profile release -p telar-core --run-ignored all --test formal
+    scripts/explore-lock.sh cargo nextest run --locked --profile formal --cargo-profile release -p telar-core --run-ignored all --test formal
     pnpm dlx tla-ts -cleanup -noGenerateSpecTE -metadir "$meta/pass" -config formal/host-nudge/HostNudge.cfg formal/host-nudge/HostNudge.tla
     pnpm dlx tla-ts -cleanup -noGenerateSpecTE -metadir "$meta/two-mover" -config formal/host-nudge/HostNudgeTwoMover.cfg formal/host-nudge/HostNudge.tla
     check_violation() {
