@@ -142,4 +142,19 @@ mod tests {
         let refused = seed_trail(&loaded, RunOptions::in_memory(ValidatorRegistry::new()));
         assert!(refused.is_err());
     }
+
+    #[test]
+    fn a_seed_trail_carries_the_rules_artifacts_so_it_replays() {
+        let mut scen = inlined_gated_scenario();
+        let rules = json!({"conventions": {"tone": "plain"}, "users": ["ana"]});
+        scen["spec"]["rules"] = rules.clone();
+        let loaded = load_scenario_from_str(&scen.to_string(), None, "").unwrap();
+        let seed = seed_trail(&loaded, RunOptions::in_memory(ValidatorRegistry::new())).unwrap();
+        let artifacts = seed.trail.read_rules_artifacts().unwrap();
+        assert_eq!(artifacts.len(), 1);
+        let stored: Value = serde_json::from_str(&artifacts[0].canonical_json).unwrap();
+        assert_eq!(stored, rules);
+        let replayed = replay_from_store(&seed.trail, &ValidatorRegistry::new()).unwrap();
+        assert_eq!(replayed.entries(), seed.entries.as_slice());
+    }
 }

@@ -480,3 +480,20 @@ fn every_move_the_queries_list_is_accepted_and_every_other_is_refused() {
     ];
     assert_listed_iff_moves(&locked_message(), &seed, &["tick", "finish"]);
 }
+
+#[test]
+fn a_spec_with_rules_seeds_a_trail_that_explore_reopens_and_walks() {
+    let mut spec = splits();
+    spec["rules"] = json!({"conventions": {"tone": "plain"}, "users": ["ana"]});
+    let one = json!({"_tag": "A"});
+    let steps = [
+        bind("lead", "l"),
+        open("j1"),
+        say("$j1", "$l", &one),
+        open("j2"),
+    ];
+    let report = run(&spec, &steps, 1, Seams::open);
+    assert!(report.worlds > 1, "{:#}", report.to_json());
+    let report = report.to_json();
+    assert_eq!(report["violations"], json!([]), "{report:#}");
+}
