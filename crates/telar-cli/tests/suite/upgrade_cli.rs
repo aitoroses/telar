@@ -283,6 +283,19 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_stops_when_it_cannot_tell_whether_a_host_is_running() {
+        let home = Home::new("upgrade-lock-probe");
+        home.add_instance();
+        home.host_once();
+        let lock = home.root.join("s/telar/fixture/host.lock");
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o000)).unwrap();
+        home.seed_release(&GOOD, None);
+        let err = refuses_and_keeps_bin(&home, "UPGRADE_SWAP");
+        let message = err["message"].as_str().unwrap();
+        assert!(message.contains("host of fixture"), "{message}");
+    }
+
+    #[test]
     fn upgrade_confirms_the_pass_of_a_host_that_was_running_at_the_swap() {
         let home = Home::new("upgrade-host-pass");
         home.add_instance();

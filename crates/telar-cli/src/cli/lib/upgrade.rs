@@ -102,8 +102,8 @@ fn install(raw: &str, cli_env: &CliEnv) -> Result<Installed, Refusal> {
         ));
     }
     check_instances(&new_bin, &version, cli_env)?;
-    let watch = watch_hosts(cli_env)?;
-    let bin = swap(&new_bin)?;
+    let hosts = running_hosts(cli_env)?;
+    let (bin, watch) = swap_and_watch(hosts, || swap(&new_bin))?;
     Ok(Installed::Swapped {
         version,
         bin,
@@ -261,24 +261,41 @@ fn swap(new_bin: &str) -> Result<PathBuf, Refusal> {
     Ok(bin)
 }
 
-fn watch_hosts(cli_env: &CliEnv) -> Result<HostWatch, Refusal> {
+fn running_hosts(cli_env: &CliEnv) -> Result<Vec<InstallationHome>, Refusal> {
     let fail = |msg: String| refusal("UPGRADE_SWAP", msg);
-    let hosts = InstallationHome::list_registered(cli_env)
-        .map_err(fail)?
-        .into_iter()
-        .filter_map(|entry| match entry {
-            RegisteredEntry::Valid(reg) => Some(reg.home),
-            RegisteredEntry::Invalid { .. } => None,
-        })
-        .filter(|home| home.is_host_running().unwrap_or(false))
-        .collect();
-    let clock = mint_clock_power().map_err(fail)?;
+    let mut hosts = Vec::new();
+    for entry in InstallationHome::list_registered(cli_env).map_err(fail)? {
+        let RegisteredEntry::Valid(reg) = entry else {
+            continue;
+        };
+        let running = reg.home.is_host_running().map_err(|msg| {
+            fail(format!(
+                "cannot tell whether the host of {} is running: {msg}",
+                reg.home.name
+            ))
+        })?;
+        if running {
+            hosts.push(reg.home);
+        }
+    }
+    Ok(hosts)
+}
+
+fn swap_and_watch(
+    hosts: Vec<InstallationHome>,
+    swap: impl FnOnce() -> Result<PathBuf, Refusal>,
+) -> Result<(PathBuf, HostWatch), Refusal> {
+    let clock = mint_clock_power().map_err(|msg| refusal("UPGRADE_SWAP", msg))?;
+    let bin = swap()?;
     let swapped_at = clock.now_utc_ms().as_i64();
-    Ok(HostWatch {
-        clock,
-        swapped_at,
-        hosts,
-    })
+    Ok((
+        bin,
+        HostWatch {
+            clock,
+            swapped_at,
+            hosts,
+        },
+    ))
 }
 
 fn wait_for_host_pass(version: &str, watch: &HostWatch) -> Result<bool, Refusal> {
@@ -357,7 +374,9 @@ fn refusal(code: &'static str, message: String) -> Refusal {
 
 #[cfg(test)]
 mod tests {
-    use super::{LastPassRecord, passed_after};
+    use super::{LastPassRecord, mint_clock_power, passed_after, swap_and_watch};
+    use std::path::PathBuf;
+    use telar_core::world::Clock;
 
     fn record(last_pass_at: i64, version: Option<&str>) -> LastPassRecord {
         LastPassRecord {
@@ -375,5 +394,24 @@ mod tests {
         assert!(!confirms(101, Some("9.9.8")));
         assert!(!confirms(101, None));
         assert!(!passed_after(None, "9.9.9", 100));
+    }
+
+    #[test]
+    fn a_target_pass_written_before_the_rename_returns_does_not_confirm() {
+        let clock = mint_clock_power().unwrap();
+        let now = || clock.now_utc_ms().as_i64();
+        let mut pass_at = 0;
+        let (_, watch) = swap_and_watch(Vec::new(), || {
+            let staged = now();
+            while now() <= staged {}
+            pass_at = now();
+            Ok(PathBuf::from("bin"))
+        })
+        .unwrap();
+        assert!(!passed_after(
+            Some(record(pass_at, Some("9.9.9"))),
+            "9.9.9",
+            watch.swapped_at
+        ));
     }
 }

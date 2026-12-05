@@ -25,7 +25,7 @@ Before each pass, `telar host` checks whether `telar.config.ts` or `telar.lock` 
 
 ## Upgrading telar
 
-[`telar upgrade <version>`](cli.md#telar-upgrade) is the one install path for a telar release ([ADR 0058](../adr/0058-telar-send-and-telar-upgrade-amend-the-verb-set.md)). It checks and replays every instance with the new binary before it renames that binary over the installed one. At the top of each loop, `telar host` and `telar host --all` compare their executable's file identity (device and inode) with the one they started with. When it changed, the host executes the same path with the same arguments, under any supervisor, and the new image takes `host.lock` again. A failed exec is written to stderr and the old image keeps running. `telar upgrade` then waits, for each host that held `host.lock` at the swap, for a pass after the swap whose `last-pass.json` names the new version.
+[`telar upgrade <version>`](cli.md#telar-upgrade) is the one install path for a telar release ([ADR 0058](../adr/0058-telar-send-and-telar-upgrade-amend-the-verb-set.md)). It checks and replays every instance with the new binary before it renames that binary over the installed one. At the top of each loop, `telar host` and `telar host --all` compare their executable's file identity (device and inode) with the one they started with. When it changed, the host executes the same path with the same arguments, under any supervisor, and the new image takes `host.lock` again. A failed exec is written to stderr and the old image keeps running. `telar upgrade` then waits, for each host that held `host.lock` at the swap, for a pass after the rename whose `last-pass.json` names the new version.
 
 ## Liveness in telar status
 
