@@ -28,17 +28,33 @@ pub(super) enum Violation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Found(Violation, Option<CaseId>, Vec<Value>);
+pub(super) struct Found(Violation, Option<CaseId>, Path);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Path {
+    root: String,
+    steps: Vec<Value>,
+}
+
+impl Path {
+    fn new(root: &str, steps: &[Value]) -> Self {
+        Self {
+            root: root.to_owned(),
+            steps: steps.to_vec(),
+        }
+    }
+}
 
 impl Found {
-    pub(super) fn stranded(case: &CaseSnapshot, path: &[Value]) -> Self {
+    pub(super) fn stranded(case: &CaseSnapshot, root: &str, path: &[Value]) -> Self {
         let (protocol, state) = (case.protocol().clone(), case.state().clone());
         let stranded = Violation::Stranded { protocol, state };
-        Self(stranded, Some(case.id().clone()), path.to_vec())
+        Self(stranded, Some(case.id().clone()), Path::new(root, path))
     }
 
-    pub(super) fn replay(code: ReplayCode, detail: String, path: &[Value]) -> Self {
-        Self(Violation::Replay { code, detail }, None, path.to_vec())
+    pub(super) fn replay(code: ReplayCode, detail: String, root: &str, path: &[Value]) -> Self {
+        let replay = Violation::Replay { code, detail };
+        Self(replay, None, Path::new(root, path))
     }
 }
 
@@ -46,7 +62,7 @@ impl Found {
 struct Seen {
     cases: BTreeSet<CaseId>,
     worlds: usize,
-    path: Vec<Value>,
+    path: Path,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +70,7 @@ pub struct ExploreReport {
     scenario: String,
     depth: usize,
     max_states: usize,
+    pub(super) roots: usize,
     pub(super) worlds: usize,
     pub(super) edges: usize,
     pub(super) deepest: usize,
@@ -69,6 +86,7 @@ impl ExploreReport {
             scenario: scenario.to_owned(),
             depth: options.depth,
             max_states: options.max_states,
+            roots: 0,
             worlds: 0,
             edges: 0,
             deepest: 0,
@@ -128,7 +146,8 @@ impl ExploreReport {
             if let Some(fields) = out.as_object_mut() {
                 fields.insert(String::from("cases"), json!(cases));
                 fields.insert(String::from("worlds"), Value::from(seen.worlds));
-                fields.insert(String::from("path"), Value::from(seen.path.clone()));
+                fields.insert(String::from("root"), Value::from(seen.path.root.clone()));
+                fields.insert(String::from("path"), Value::from(seen.path.steps.clone()));
             }
             out
         });
@@ -142,6 +161,7 @@ impl ExploreReport {
             "scenario": self.scenario,
             "depth": self.depth,
             "maxStates": self.max_states,
+            "roots": self.roots,
             "worlds": self.worlds,
             "edges": self.edges,
             "deepest": self.deepest,

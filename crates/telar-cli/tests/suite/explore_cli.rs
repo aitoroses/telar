@@ -103,8 +103,8 @@ export function call(frame) {{
         assert_eq!(report["format"], "telar.explore.v1");
         assert_eq!(report["violations"], Value::Array(Vec::new()));
         assert_eq!(
-            (&report["worlds"], &report["edges"]),
-            (&Value::from(2), &Value::from(1))
+            (&report["roots"], &report["worlds"], &report["edges"]),
+            (&Value::from(4), &Value::from(5), &Value::from(2))
         );
     }
 
@@ -121,13 +121,10 @@ export function call(frame) {{
             (&stranded["protocol"], &stranded["state"]),
             (&Value::from("job"), &Value::from("waiting-parts"))
         );
-        let [answer] = inputs(stranded)[..] else {
-            panic!("the seed is live; one answer strands it: {stranded:#}");
-        };
-        assert_eq!(
-            (&answer["kind"], &answer["payload"]["_tag"]),
-            (&Value::from("answer"), &Value::from("None"))
-        );
+        let seeded = (&stranded["root"], &stranded["path"]);
+        assert_eq!(seeded, (&json!("b-000007"), &json!([])), "{report:#}");
+        let cases = json!(["c-000001", "c-000003", "c-000004"]);
+        assert_eq!(stranded["cases"], cases, "{report:#}");
     }
 
     #[test]
@@ -167,7 +164,7 @@ export function call(frame) {{
         assert_eq!(code, 0, "{report:#}");
         assert_eq!(
             (&report["worlds"], &report["deepest"]),
-            (&Value::from(2), &Value::from(1))
+            (&Value::from(8), &Value::from(1))
         );
         let ungated = installed(
             "explore-withheld-ungated",
@@ -222,7 +219,7 @@ export function call(frame) {{
         let (code, report) = explore_to("labelled-steps", "1", &[]);
         assert_eq!(code, 0, "{report:#}");
         let counts = (&report["worlds"], &report["edges"]);
-        assert_eq!(counts, (&json!(2), &json!(1)), "{report:#}");
+        assert_eq!(counts, (&json!(6), &json!(2)), "{report:#}");
     }
 
     #[test]
@@ -231,22 +228,16 @@ export function call(frame) {{
         assert_eq!(code, 1, "{report:#}");
         let stranded = only(&report);
         assert_eq!(stranded["state"], "waiting-parts", "{report:#}");
-        let [seat, answer] = inputs(stranded)[..] else {
-            panic!("a strong lead is seated, then splits into no parts: {stranded:#}");
-        };
-        assert_eq!(
-            (&seat["kind"], &seat["labels"]),
-            (&json!("bind-seat"), &json!({"rung": "strong"}))
-        );
-        assert_eq!(answer["payload"], json!({"_tag": "None"}));
+        let cases = json!(["c-000001", "c-000003", "c-000004"]);
+        assert_eq!(stranded["cases"], cases, "{report:#}");
     }
 
     #[test]
     fn every_active_seat_answers_and_every_delivered_seat_reads() {
         let (code, report) = explore_to("two-leads", "1", &[]);
-        assert_eq!((code, &report["edges"]), (0, &json!(2)), "{report:#}");
+        assert_eq!((code, &report["edges"]), (0, &json!(4)), "{report:#}");
         let (code, report) = explore_to("two-readers", "1", &[]);
-        assert_eq!((code, &report["edges"]), (0, &json!(3)), "{report:#}");
+        assert_eq!((code, &report["edges"]), (0, &json!(4)), "{report:#}");
     }
 
     #[test]
@@ -257,7 +248,9 @@ export function call(frame) {{
         let gaps = report["gaps"].as_array().unwrap();
         let shapes: Vec<(&Value, &Value)> =
             gaps.iter().map(|g| (&g["shape"], &g["state"])).collect();
-        assert_eq!(shapes, [(&json!("empty"), &json!("done"))], "{report:#}");
+        let done = json!("done");
+        let (ack, empty) = ((&json!("ack"), &done), (&json!("empty"), &done));
+        assert_eq!(shapes, [ack, ack, empty], "{report:#}");
     }
 
     #[test]
@@ -273,10 +266,10 @@ export function call(frame) {{
 
     #[test]
     fn one_world_that_strands_two_jobs_counts_once_and_names_both() {
-        let (code, report) = explore_to("two-stranded", "2", &["--max-states", "1"]);
+        let (code, report) = explore_to("two-stranded", "0", &[]);
         assert_eq!(code, 1, "{report:#}");
         let stranded = only(&report);
-        assert_eq!(stranded["worlds"], 1, "{report:#}");
+        assert_eq!(stranded["worlds"], 3, "{report:#}");
         assert_eq!(
             stranded["cases"],
             json!(["c-000001", "c-000002"]),
