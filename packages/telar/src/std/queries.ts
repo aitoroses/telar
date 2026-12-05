@@ -439,7 +439,8 @@ WITH RECURSIVE lineage(case_id) AS (
 ),
 turns AS (
   SELECT w.id AS turn, json_extract(w.payload, '$.seat_id') AS seat,
-    COALESCE(json_extract(w.payload, '$.evidence.readings.usd'), 0) AS usd,
+    COALESCE(json_extract(w.payload, '$.evidence.readings.usd'),
+      json_extract(w.payload, '$.readings.usd'), 0) AS usd,
     ${UNIX_MS("started_at")} AS from_ms,
     ${UNIX_MS("ended_at")} + 60000 AS to_ms
   FROM facts w WHERE w.kind = 'work-recorded'

@@ -158,6 +158,15 @@ const turn = (seat: string, from: number, to: number, usd?: number): Fact => ({
   },
 });
 
+const legacyTurn = (seat: string, from: number, to: number, usd: number): Fact => ({
+  kind: "work-recorded",
+  case: null,
+  at: to * 1000,
+  source: "runner",
+  method: "work",
+  payload: { seat_id: seat, started_at: iso(from), ended_at: iso(to), readings: { usd } },
+});
+
 const answer = (seat: string, id: string, at: number): Fact => ({
   kind: "answer-recorded",
   case: id,
@@ -195,6 +204,8 @@ const spendFacts: readonly Fact[] = [
   answer(BUILDER, "c-000011", 571),
   turn(REVIEWER, 600, 610, 2),
   answer(REVIEWER, "c-000011", 700),
+  legacyTurn(REVIEWER, 900, 910, 0.25),
+  answer(REVIEWER, "c-000012", 905),
   turn(IDLE, 800, 810, 32),
 ];
 
@@ -285,6 +296,7 @@ describe("std queries", () => {
     const rows = [
       spend("case", "lead", LEAD, 2, 1.5),
       spend("descendants", "builder", BUILDER, 2, 12),
+      spend("descendants", "reviewer", REVIEWER, 1, 0.25),
       spend("unattributed", "builder", BUILDER, 1, 16),
       spend("unattributed", "lead", LEAD, 1, 0),
       spend("unattributed", "reviewer", REVIEWER, 1, 2),
@@ -318,6 +330,6 @@ describe("std queries", () => {
     );
     expect(never).toEqual([{ usd: 32 }]);
     const total = [...unattributed.values()].reduce((sum, usd) => sum + usd, attributed);
-    expect(total + 32).toBe(64);
+    expect(total + 32).toBe(64.25);
   });
 });
