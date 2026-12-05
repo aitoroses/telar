@@ -38,6 +38,7 @@ describe("check observe declarations", () => {
         params: {
           repo: { $check: "repo" },
           head: { $check: "head" },
+          at: "merge-commit",
           failOnMergeConflict: true,
           byRepo: { api: { owner: "acme", name: "api", required: ["build"] } },
         },
@@ -80,6 +81,7 @@ describe("check observe declarations", () => {
       params: {
         repo: { $check: "repo" },
         head: { $check: "head" },
+        at: "merge-commit",
         failOnMergeConflict: true,
         byRepo: { api: { owner: "acme", name: "api", required: ["build"] } },
       },

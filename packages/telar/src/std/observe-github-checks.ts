@@ -24,6 +24,9 @@ import {
   type PullSummary,
 } from "./github-api.js";
 
+/** Which commit github-checks reads: the head itself, or the merge commit of a merged PR with that head. */
+export type GithubChecksAt = "head" | "merge-commit";
+
 /** One GitHub repo check-runs configuration. */
 export interface GithubChecksEntry extends GithubRepoEntry {
   readonly required?: readonly string[];
@@ -32,6 +35,7 @@ export interface GithubChecksEntry extends GithubRepoEntry {
   readonly minChecks?: number;
   readonly exclude?: readonly string[];
   readonly after?: string;
+  readonly at?: GithubChecksAt;
   readonly failOnMergeConflict?: boolean;
 }
 
@@ -43,6 +47,7 @@ export type GithubChecksParams =
       readonly repo?: string;
       readonly head?: string;
       readonly after?: string;
+      readonly at?: GithubChecksAt;
       readonly failOnMergeConflict?: boolean;
       readonly apiScheme?: "http" | "https";
       readonly apiAuthority?: string;
@@ -158,6 +163,22 @@ function parseFailOnMergeConflict(
   return { value: { failOnMergeConflict: value } };
 }
 
+const AT_MESSAGE = 'at must be "head" or "merge-commit"';
+
+function isAt(value: unknown): value is GithubChecksAt {
+  return value === "head" || value === "merge-commit";
+}
+
+function parseAt(
+  raw: Readonly<Record<string, unknown>>,
+  path: readonly string[],
+): Parsed<{ readonly at?: GithubChecksAt }> {
+  const value = raw["at"];
+  if (value === undefined) return { value: {} };
+  if (!isAt(value)) return { issues: [{ path: [...path, "at"], message: AT_MESSAGE }] };
+  return { value: { at: value } };
+}
+
 function parseEntry(raw: unknown, path: readonly string[]): Parsed<GithubChecksEntry> {
   if (!isRec(raw))
     return { issues: [{ path, message: "a github-checks entry must be an object" }] };
@@ -214,6 +235,8 @@ function parseEntry(raw: unknown, path: readonly string[]): Parsed<GithubChecksE
   if ("issues" in after) return after;
   const failOnMergeConflict = parseFailOnMergeConflict(raw, path);
   if ("issues" in failOnMergeConflict) return failOnMergeConflict;
+  const at = parseAt(raw, path);
+  if ("issues" in at) return at;
   return {
     value: {
       ...base.value,
@@ -223,6 +246,7 @@ function parseEntry(raw: unknown, path: readonly string[]): Parsed<GithubChecksE
       ...(minChecks !== undefined ? { minChecks } : {}),
       ...(exclude.value !== undefined ? { exclude: exclude.value } : {}),
       ...after.value,
+      ...at.value,
       ...failOnMergeConflict.value,
     },
   };
@@ -240,7 +264,11 @@ const params: StandardSchema<GithubChecksParams> = {
       if ("issues" in after) return after;
       const failOnMergeConflict = parseFailOnMergeConflict(raw, []);
       if ("issues" in failOnMergeConflict) return failOnMergeConflict;
-      return { value: { ...parsed.value, ...after.value, ...failOnMergeConflict.value } };
+      const at = parseAt(raw, []);
+      if ("issues" in at) return at;
+      return {
+        value: { ...parsed.value, ...after.value, ...at.value, ...failOnMergeConflict.value },
+      };
     },
   },
 };
@@ -291,6 +319,21 @@ function resolveAfterMs(
     );
   }
   return parsed;
+}
+
+function resolveAt(
+  entry: GithubChecksEntry,
+  p: GithubChecksParams,
+  args: Readonly<Record<string, unknown>>,
+): GithubChecksAt {
+  const raw: unknown = entry.at ?? ("byRepo" in p ? p.at : undefined) ?? args["at"] ?? "head";
+  if (!isAt(raw)) {
+    throw new ObserverError(
+      "INVALID_OBSERVER_PARAMS",
+      `invalid "at" ${JSON.stringify(raw)}; expected "head" or "merge-commit"`,
+    );
+  }
+  return raw;
 }
 
 const GITHUB_PAGE_SIZE = 100;
@@ -646,9 +689,87 @@ function detectMergeConflict(
   return { ok: null };
 }
 
+interface MergedPull {
+  readonly mergeCommitSha: string;
+  readonly mergedAtMs?: number;
+  readonly number?: string;
+  readonly url?: string;
+}
+
+const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
+
+function compareMergedPulls(a: MergedPull, b: MergedPull): number {
+  const byMergedAt = compareOptionalNumber(a.mergedAtMs, b.mergedAtMs);
+  if (byMergedAt !== 0) return byMergedAt;
+  return compareOptionalUnsignedInt(parseNumericId(a.number), parseNumericId(b.number));
+}
+
+function latestMergedPull(powers: WorldPowers, base: string, head: string): MergedPull | undefined {
+  let best: MergedPull | undefined;
+  for (const pr of matchingPulls(getGithubJsonArray(powers, `${base}/pulls`), head)) {
+    const sha = pr.mergeCommitSha;
+    if (pr.mergedAt === undefined || sha === undefined || !FULL_SHA_RE.test(sha)) continue;
+    const mergedAtMs = parseIsoMs(pr.mergedAt);
+    const next: MergedPull = {
+      mergeCommitSha: sha,
+      ...(mergedAtMs !== undefined ? { mergedAtMs } : {}),
+      ...(pr.number !== undefined ? { number: pr.number } : {}),
+      ...(pr.url !== undefined ? { url: pr.url } : {}),
+    };
+    if (best === undefined || compareMergedPulls(next, best) > 0) best = next;
+  }
+  return best;
+}
+
+function observeChecksAt(
+  powers: WorldPowers,
+  entry: GithubChecksEntry,
+  checksBase: string,
+  afterMs: number | undefined,
+): Observed {
+  const states = new Map<string, CheckState>();
+  const runs: RunDetail[] = [];
+  collectCheckRuns(fetchAllCheckRuns(powers, checksBase), states, runs, afterMs);
+  collectStatuses(fetchAllStatuses(powers, checksBase), states, runs, afterMs);
+  return evaluateChecks(entry, states, runs);
+}
+
+function observeMergeCommit(
+  powers: WorldPowers,
+  entry: GithubChecksEntry,
+  target: { readonly base: string; readonly repoBase: string; readonly head: string },
+  afterMs: number | undefined,
+): Observed {
+  const pr = latestMergedPull(powers, target.base, target.head);
+  if (pr === undefined) return { ok: null };
+  const verdict = observeChecksAt(
+    powers,
+    entry,
+    `${target.repoBase}/commits/${pr.mergeCommitSha}`,
+    afterMs,
+  );
+  if (verdict.ok === null) return verdict;
+  const prRefs: EvidenceRef[] =
+    pr.number === undefined
+      ? []
+      : [{ kind: "pull-request", id: pr.number, ...(pr.url !== undefined ? { url: pr.url } : {}) }];
+  return {
+    ok: verdict.ok,
+    evidence: {
+      ...verdict.evidence,
+      refs: [
+        { kind: "commit", id: pr.mergeCommitSha },
+        ...prRefs,
+        ...(verdict.evidence?.refs ?? []),
+      ],
+    },
+  };
+}
+
 /**
  * std's github-checks observer, written on the public SDK over `powers.network`.
- * Reads GitHub check-runs and commit statuses for a commit SHA and evaluates `required`,
+ * Reads GitHub check-runs and commit statuses for a commit SHA, or with `at: "merge-commit"` for
+ * the merge commit of the latest merged PR with that head, and evaluates `required`,
  * `requiredPrefixes`, and `allReported`.
  */
 export const githubChecksObserver: Observer<typeof GITHUB_CHECKS_OBSERVER_ID, GithubChecksParams> =
@@ -658,11 +779,10 @@ export const githubChecksObserver: Observer<typeof GITHUB_CHECKS_OBSERVER_ID, Gi
     observe: ({ args, params: p }, powers): Observed => {
       const { entry, head, repoBase, base } = resolveGithubCommitTarget(p, args);
       const afterMs = resolveAfterMs(entry, p, args);
-      const states = new Map<string, CheckState>();
-      const runs: RunDetail[] = [];
-      collectCheckRuns(fetchAllCheckRuns(powers, base), states, runs, afterMs);
-      collectStatuses(fetchAllStatuses(powers, base), states, runs, afterMs);
-      const verdict = evaluateChecks(entry, states, runs);
+      if (resolveAt(entry, p, args) === "merge-commit") {
+        return observeMergeCommit(powers, entry, { base, repoBase, head }, afterMs);
+      }
+      const verdict = observeChecksAt(powers, entry, base, afterMs);
       const failOnConflict =
         entry.failOnMergeConflict ?? ("byRepo" in p ? p.failOnMergeConflict : undefined) ?? false;
       if (verdict.ok !== null || !failOnConflict) return verdict;
