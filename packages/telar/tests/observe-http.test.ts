@@ -2037,21 +2037,23 @@ describe("std HTTP observers (github-checks and http-status)", () => {
       "INVALID_OBSERVER_PARAMS",
     );
     expect(nullSeen).toEqual([]);
-    for (const at of [null, "wrong"]) {
-      const seen: WorldNetworkRequest[] = [];
-      expectObserverErrorCode(
-        () =>
-          githubChecksObserver.dispatch(
-            {
-              check: "ci.green",
-              args: { head: "abc1234", at },
-              params: { ...direct, at: "merge-commit" },
-            },
-            netWorld(mergedRed, seen),
-          ),
-        "INVALID_OBSERVER_PARAMS",
-      );
-      expect(seen).toEqual([]);
+    for (const configured of ["head", "merge-commit"] as const) {
+      for (const at of [null, "wrong"]) {
+        const seen: WorldNetworkRequest[] = [];
+        expectObserverErrorCode(
+          () =>
+            githubChecksObserver.dispatch(
+              {
+                check: "ci.green",
+                args: { head: "abc1234", at },
+                params: { ...direct, at: configured },
+              },
+              netWorld(mergedRed, seen),
+            ),
+          "INVALID_OBSERVER_PARAMS",
+        );
+        expect(seen).toEqual([]);
+      }
     }
   });
 
