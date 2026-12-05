@@ -29,6 +29,14 @@ export interface CaseStoryRow {
   readonly why: string;
 }
 
+export interface CaseSpendRow {
+  readonly share: "case" | "descendants" | "unattributed";
+  readonly role: string;
+  readonly seat: string;
+  readonly turns: number;
+  readonly usd: number;
+}
+
 type Rec = Readonly<Record<string, unknown>>;
 
 const isRec = (value: unknown): value is Rec =>
@@ -60,6 +68,25 @@ function int(row: Rec, key: string, min: number | undefined, issues: QueryRowIss
   const bound = min === undefined ? "" : ` >= ${String(min)}`;
   issues.push({ message: `expected an integer${bound}`, path: [key] });
   return 0;
+}
+
+function usd(row: Rec, issues: QueryRowIssue[]): number {
+  const value = row["usd"];
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
+  issues.push({ message: "expected a finite number >= 0", path: ["usd"] });
+  return 0;
+}
+
+function share(row: Rec, issues: QueryRowIssue[]): CaseSpendRow["share"] {
+  switch (row["share"]) {
+    case "case":
+    case "descendants":
+    case "unattributed":
+      return row["share"];
+    default:
+      issues.push({ message: "expected case, descendants or unattributed", path: ["share"] });
+      return "case";
+  }
 }
 
 function phase(row: Rec, issues: QueryRowIssue[]): CasePhase {
@@ -389,4 +416,75 @@ export const caseStory: Query<CaseStoryRow, { readonly case: QueryArg<string> }>
   args: { case: { schema: caseId, description: "a case id, such as c-000001" } },
   sql: CASE_STORY_SQL,
   row: CaseStoryRow,
+});
+
+/** Decodes one row of `case-spend`. */
+export const CaseSpendRow: QueryRowSchema<CaseSpendRow> = schema((row, issues) => ({
+  share: share(row, issues),
+  role: nonEmpty(row, "role", issues),
+  seat: nonEmpty(row, "seat", issues),
+  turns: int(row, "turns", 1, issues),
+  usd: usd(row, issues),
+}));
+
+const UNIX_MS = (at: string) =>
+  `CAST(ROUND((julianday(json_extract(w.payload, '$.${at}')) - 2440587.5) * 86400000) AS INTEGER)`;
+
+const CASE_SPEND_SQL = `
+WITH RECURSIVE lineage(case_id) AS (
+  SELECT :case
+  UNION
+  SELECT o.case_id FROM facts o JOIN lineage l ON json_extract(o.payload, '$.parent') = l.case_id
+  WHERE o.kind = 'case-opened'
+),
+turns AS (
+  SELECT w.id AS turn, json_extract(w.payload, '$.seat_id') AS seat,
+    COALESCE(json_extract(w.payload, '$.evidence.readings.usd'),
+      json_extract(w.payload, '$.readings.usd'), 0) AS usd,
+    ${UNIX_MS("started_at")} AS from_ms,
+    ${UNIX_MS("ended_at")} + 60000 AS to_ms
+  FROM facts w WHERE w.kind = 'work-recorded'
+),
+answered AS (
+  SELECT DISTINCT t.turn, a.case_id FROM turns t JOIN facts a
+    ON a.kind = 'answer-recorded' AND json_extract(a.payload, '$.seat_id') = t.seat
+   AND a.at_ms BETWEEN t.from_ms AND t.to_ms
+),
+split AS (
+  SELECT a.turn, a.case_id, t.seat, 1.0 * t.usd / COUNT(*) OVER (PARTITION BY a.turn) AS usd
+  FROM answered a JOIN turns t ON t.turn = a.turn
+),
+seats AS (
+  SELECT DISTINCT json_extract(a.payload, '$.seat_id') AS seat
+  FROM facts a JOIN lineage l ON l.case_id = a.case_id WHERE a.kind = 'answer-recorded'
+),
+spent AS (
+  SELECT CASE WHEN s.case_id = :case THEN 'case' ELSE 'descendants' END AS share,
+    s.seat, s.turn, s.usd
+  FROM split s JOIN lineage l ON l.case_id = s.case_id
+  UNION ALL
+  SELECT 'unattributed', t.seat, t.turn, t.usd FROM turns t JOIN seats z ON z.seat = t.seat
+  WHERE NOT EXISTS (SELECT 1 FROM answered a WHERE a.turn = t.turn)
+)
+SELECT p.share,
+  (SELECT json_extract(b.payload, '$.role') FROM facts b
+   WHERE b.kind = 'seat-bound' AND json_extract(b.payload, '$.seat_id') = p.seat
+   ORDER BY b.seq LIMIT 1) AS role,
+  p.seat, COUNT(DISTINCT p.turn) AS turns, SUM(p.usd) AS usd
+FROM spent p
+GROUP BY p.share, p.seat
+ORDER BY CASE p.share WHEN 'case' THEN 0 WHEN 'descendants' THEN 1 ELSE 2 END, role, p.seat
+`;
+
+/**
+ * Spend on one case and its descendants by share, role and seat, from `work-recorded` turns.
+ * A turn counts for the cases its seat answered between its start and 60 s after its end,
+ * split evenly across them. Every seat that answered in the lineage, at any time, has its turns
+ * that answered nothing reported as `unattributed`.
+ */
+export const caseSpend: Query<CaseSpendRow, { readonly case: QueryArg<string> }> = defineQuery({
+  name: "case-spend",
+  args: { case: { schema: caseId, description: "a case id, such as c-000001" } },
+  sql: CASE_SPEND_SQL,
+  row: CaseSpendRow,
 });
