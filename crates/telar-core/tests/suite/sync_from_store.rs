@@ -364,4 +364,37 @@ mod tests {
         assert_same_engine_state(&eng_a, &eng_b);
         commit_same_next_inputs(&mut eng_a, &mut eng_b, &case_id, &worker);
     }
+
+    fn fork_memory(
+        base: &Engine<MemoryTrailStore, ManualClock>,
+        store: MemoryTrailStore,
+    ) -> Engine<MemoryTrailStore, ManualClock> {
+        base.fork_with_store(
+            store,
+            ManualClock::new(TimestampMs::new(300)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), |_| Ok(None)),
+        )
+        .unwrap()
+        .with_role_bindings(live_bindings())
+    }
+
+    #[test]
+    fn a_fork_equals_a_fresh_open_of_its_trail_and_of_a_longer_trail_once_synced() {
+        let v1 = versioned_spec(2, "finish");
+        let (shared, case_id, _, worker) = seed_store(&v1);
+        let base = open_memory(shared.snapshot(), 300);
+        let mut twin = fork_memory(&base, base.store().clone());
+        let mut reopened = open_memory(shared.snapshot(), 300);
+        assert_same_engine_state(&twin, &reopened);
+        commit_same_next_inputs(&mut twin, &mut reopened, &case_id, &worker);
+
+        let mut writer = open_memory(shared.snapshot(), 300);
+        drop(submit_choice(&mut writer, &case_id, &worker, "Retry"));
+        let mut forked = fork_memory(&base, writer.store().clone());
+        assert!(forked.sync_from_store(&[], |_| Ok(None)).unwrap().is_some());
+        let mut opened = open_memory(writer.store().clone(), 300);
+        assert_same_engine_state(&forked, &opened);
+        commit_same_next_inputs(&mut forked, &mut opened, &case_id, &worker);
+    }
 }

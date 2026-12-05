@@ -8,11 +8,14 @@ use telar_core::case::{
     AnswerNeed, CasePhase, CaseSnapshot, DebtSubject, Engine, EngineError, OpenDebt, ReceiptKind,
 };
 use telar_core::protocol::{
-    CaseId, CasesSpec, DataMap, NamespacedName, ProtocolName, RoleName, StateName, ValidatorRegistry,
+    CaseId, CasesSpec, DataMap, NamespacedName, ProtocolName, RoleName, StateName,
+    ValidatorRegistry,
 };
 use telar_core::seat::{SeatId, SeatKey, SeatLabels};
 use telar_core::trail::{FactId, MemoryTrailStore};
-use telar_core::world::{EvaluatorRegistry, GateError, ManualClock, SendGate, TimestampMs};
+use telar_core::world::{
+    CheckEvaluator, EvaluatorRegistry, GateError, ManualClock, SendGate, TimestampMs,
+};
 
 type GateResult = Result<Option<Box<dyn SendGate>>, GateError>;
 
@@ -70,27 +73,62 @@ pub(super) struct Seams {
 }
 
 impl Seams {
-    pub(super) fn open(
-        &self,
-        trail: &MemoryTrailStore,
-        now: TimestampMs,
-    ) -> Result<Eng, EngineError> {
+    fn gate(&self) -> impl FnOnce(Option<&NamespacedName>) -> GateResult {
         let host = Rc::clone(&self.host);
-        let gate = move |hook: Option<&NamespacedName>| -> GateResult {
+        move |hook: Option<&NamespacedName>| -> GateResult {
             let Some(hook) = hook else {
                 return Ok(None);
             };
             let gate: Box<dyn SendGate> = Box::new(StdioSendGate::from_host(hook.clone(), host)?);
             Ok(Some(gate))
-        };
-        let evaluators = RunEvaluators::new((self.evaluators)(), Rc::clone(&self.host));
+        }
+    }
+
+    fn evaluators(&self) -> Box<dyn CheckEvaluator> {
+        Box::new(RunEvaluators::new(
+            (self.evaluators)(),
+            Rc::clone(&self.host),
+        ))
+    }
+
+    pub(super) fn open(
+        &self,
+        trail: &MemoryTrailStore,
+        now: TimestampMs,
+    ) -> Result<Eng, EngineError> {
         Engine::open_existing_with_specs(
             trail.clone(),
             ManualClock::new(now),
             (self.validators)(),
             &self.known,
-            (Box::new(evaluators), gate),
+            (self.evaluators(), self.gate()),
         )
+    }
+
+    pub(super) fn fork(&self, base: &Eng, now: TimestampMs) -> Result<Eng, EngineError> {
+        self.fork_onto(base, base.store(), now)
+    }
+
+    fn fork_onto(
+        &self,
+        base: &Eng,
+        trail: &MemoryTrailStore,
+        now: TimestampMs,
+    ) -> Result<Eng, EngineError> {
+        let seams = (self.evaluators(), self.gate());
+        let clock = ManualClock::new(now);
+        base.fork_with_store(trail.clone(), clock, (self.validators)(), seams)
+    }
+
+    pub(super) fn refold(
+        &self,
+        base: &Eng,
+        trail: &MemoryTrailStore,
+        now: TimestampMs,
+    ) -> Result<Eng, EngineError> {
+        let mut eng = self.fork_onto(base, trail, now)?;
+        eng.sync_from_store(&self.known, self.gate())?;
+        Ok(eng)
     }
 }
 
