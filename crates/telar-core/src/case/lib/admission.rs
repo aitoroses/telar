@@ -155,7 +155,7 @@ fn admit_answer(
     }
     let (proto, step) = variant_step(spec, rec, seat.role(), variant)?;
     check_seat_label(&step, seat.record())?;
-    match bound_outcome(rec, &proto, &step) {
+    match bound_outcome(rec, proto, &step) {
         BoundOutcome::Free => {}
         BoundOutcome::FirstHit { .. } => return Ok(Admission::BoundLimit(step.name)),
         BoundOutcome::Spent { limit } => return Err(bound_reached(&step, limit, Vec::new())),
@@ -178,7 +178,7 @@ fn admit_answer(
     let needs = (&evidence, proof.as_ref());
     verify_answer_step_needs(
         table,
-        (&proto, &step),
+        (proto, &step),
         case_id,
         needs,
         Some(ComputedOverlay::Possible(&computed)),

@@ -17,6 +17,7 @@ use core::fmt;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpecProblemKind {
@@ -293,8 +294,21 @@ pub struct HooksDecl {
     pub send: Option<NamespacedName>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct CasesSpec {
+    body: Arc<CasesSpecBody>,
+}
+
+impl PartialEq for CasesSpec {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.body, &other.body) || self.body == other.body
+    }
+}
+
+impl Eq for CasesSpec {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CasesSpecBody {
     name: String,
     schemas: BTreeMap<SchemaName, TypeSchema>,
     classes: BTreeMap<ClassName, ClassDecl>,
@@ -335,7 +349,7 @@ impl CasesSpec {
         for proto in parts.protocols.values_mut() {
             proto.deciding_states = deciding_states(proto, &parts.checks);
         }
-        Self {
+        let body = CasesSpecBody {
             name: parts.name,
             schemas: parts.schemas,
             classes: parts.classes,
@@ -351,27 +365,30 @@ impl CasesSpec {
             hooks: parts.hooks,
             canonical_cases_json: parts.canonical_cases_json,
             cases_hash: parts.cases_hash,
+        };
+        Self {
+            body: Arc::new(body),
         }
     }
 
-    pub(super) const fn classes_mut(&mut self) -> &mut BTreeMap<ClassName, ClassDecl> {
-        &mut self.classes
+    pub(super) fn classes_mut(&mut self) -> &mut BTreeMap<ClassName, ClassDecl> {
+        &mut Arc::make_mut(&mut self.body).classes
     }
 
-    pub(super) const fn role_guides_mut(&mut self) -> &mut BTreeMap<RoleName, GuideTemplate> {
-        &mut self.role_guides
+    pub(super) fn role_guides_mut(&mut self) -> &mut BTreeMap<RoleName, GuideTemplate> {
+        &mut Arc::make_mut(&mut self.body).role_guides
     }
 
-    pub(super) const fn checks_mut(&mut self) -> &mut BTreeMap<CheckId, CheckDecl> {
-        &mut self.checks
+    pub(super) fn checks_mut(&mut self) -> &mut BTreeMap<CheckId, CheckDecl> {
+        &mut Arc::make_mut(&mut self.body).checks
     }
 
-    pub(super) const fn actions_mut(&mut self) -> &mut BTreeMap<ActionId, ActionDecl> {
-        &mut self.actions
+    pub(super) fn actions_mut(&mut self) -> &mut BTreeMap<ActionId, ActionDecl> {
+        &mut Arc::make_mut(&mut self.body).actions
     }
 
-    pub(super) const fn protocols_mut(&mut self) -> &mut BTreeMap<ProtocolName, ProtocolSpec> {
-        &mut self.protocols
+    pub(super) fn protocols_mut(&mut self) -> &mut BTreeMap<ProtocolName, ProtocolSpec> {
+        &mut Arc::make_mut(&mut self.body).protocols
     }
 
     pub(super) fn set_parsed_templates(
@@ -379,7 +396,7 @@ impl CasesSpec {
         templates: BTreeMap<MessageKindName, ParsedTemplate>,
     ) {
         for (mid, parsed) in templates {
-            if let Some(msg) = self.messages.get_mut(&mid) {
+            if let Some(msg) = Arc::make_mut(&mut self.body).messages.get_mut(&mid) {
                 msg.parsed_template = parsed;
             }
         }
@@ -390,7 +407,7 @@ impl CasesSpec {
         admitted: BTreeMap<ProtocolName, ProtocolAdmission>,
     ) {
         for (pname, (shapes, linked)) in admitted {
-            if let Some(proto) = self.protocols.get_mut(&pname) {
+            if let Some(proto) = Arc::make_mut(&mut self.body).protocols.get_mut(&pname) {
                 proto.role_answer_shapes = shapes;
                 proto.linked_bounds = linked;
             }
@@ -404,10 +421,11 @@ impl CasesSpec {
     #[must_use]
     pub fn effective_ack(&self, protocol: &ProtocolName, kind: &MessageKindName) -> &AckDecl {
         static NO_ACK: AckDecl = AckDecl::None;
-        self.protocols
+        self.body
+            .protocols
             .get(protocol)
             .and_then(|p| p.acks.get(kind))
-            .or_else(|| self.messages.get(kind).map(|m| &m.ack))
+            .or_else(|| self.body.messages.get(kind).map(|m| &m.ack))
             .unwrap_or(&NO_ACK)
     }
 
@@ -417,31 +435,32 @@ impl CasesSpec {
         protocol: &ProtocolName,
         role: &RoleName,
     ) -> Option<ViewPolicy> {
-        self.protocols
+        self.body
+            .protocols
             .get(protocol)
             .and_then(|p| p.role_views.get(role))
-            .or_else(|| self.roles.get(role))
+            .or_else(|| self.body.roles.get(role))
             .copied()
     }
 
     #[must_use]
     pub fn name(&self) -> &str {
-        &self.name
+        &self.body.name
     }
 
     #[must_use]
-    pub const fn schemas(&self) -> &BTreeMap<SchemaName, TypeSchema> {
-        &self.schemas
+    pub fn schemas(&self) -> &BTreeMap<SchemaName, TypeSchema> {
+        &self.body.schemas
     }
 
     #[must_use]
-    pub const fn classes(&self) -> &BTreeMap<ClassName, ClassDecl> {
-        &self.classes
+    pub fn classes(&self) -> &BTreeMap<ClassName, ClassDecl> {
+        &self.body.classes
     }
 
     #[must_use]
-    pub const fn roles(&self) -> &BTreeMap<RoleName, ViewPolicy> {
-        &self.roles
+    pub fn roles(&self) -> &BTreeMap<RoleName, ViewPolicy> {
+        &self.body.roles
     }
 
     #[must_use]
@@ -450,66 +469,66 @@ impl CasesSpec {
         protocol: Option<&ProtocolName>,
         role: &RoleName,
     ) -> &[BriefPiece] {
-        let proto = protocol.and_then(|p| self.protocols.get(p));
+        let proto = protocol.and_then(|p| self.body.protocols.get(p));
         proto
             .and_then(|p| p.role_briefs.get(role).or(p.brief.as_ref()))
-            .or_else(|| self.role_briefs.get(role))
+            .or_else(|| self.body.role_briefs.get(role))
             .map_or(&BriefPiece::DEFAULT, Vec::as_slice)
     }
 
     #[must_use]
-    pub const fn role_guides(&self) -> &BTreeMap<RoleName, GuideTemplate> {
-        &self.role_guides
+    pub fn role_guides(&self) -> &BTreeMap<RoleName, GuideTemplate> {
+        &self.body.role_guides
     }
 
     #[must_use]
-    pub const fn role_briefs(&self) -> &BTreeMap<RoleName, Vec<BriefPiece>> {
-        &self.role_briefs
+    pub fn role_briefs(&self) -> &BTreeMap<RoleName, Vec<BriefPiece>> {
+        &self.body.role_briefs
     }
 
     #[must_use]
-    pub const fn role_seat_labels(&self) -> &BTreeMap<RoleName, RoleSeatLabels> {
-        &self.role_seat_labels
+    pub fn role_seat_labels(&self) -> &BTreeMap<RoleName, RoleSeatLabels> {
+        &self.body.role_seat_labels
     }
 
     #[must_use]
-    pub const fn checks(&self) -> &BTreeMap<CheckId, CheckDecl> {
-        &self.checks
+    pub fn checks(&self) -> &BTreeMap<CheckId, CheckDecl> {
+        &self.body.checks
     }
 
     #[must_use]
-    pub const fn actions(&self) -> &BTreeMap<ActionId, ActionDecl> {
-        &self.actions
+    pub fn actions(&self) -> &BTreeMap<ActionId, ActionDecl> {
+        &self.body.actions
     }
 
     #[must_use]
-    pub const fn messages(&self) -> &BTreeMap<MessageKindName, MessageDecl> {
-        &self.messages
+    pub fn messages(&self) -> &BTreeMap<MessageKindName, MessageDecl> {
+        &self.body.messages
     }
 
     #[must_use]
-    pub const fn root(&self) -> &ProtocolName {
-        &self.root
+    pub fn root(&self) -> &ProtocolName {
+        &self.body.root
     }
 
     #[must_use]
-    pub const fn protocols(&self) -> &BTreeMap<ProtocolName, ProtocolSpec> {
-        &self.protocols
+    pub fn protocols(&self) -> &BTreeMap<ProtocolName, ProtocolSpec> {
+        &self.body.protocols
     }
 
     #[must_use]
-    pub const fn hooks(&self) -> &HooksDecl {
-        &self.hooks
+    pub fn hooks(&self) -> &HooksDecl {
+        &self.body.hooks
     }
 
     #[must_use]
     pub fn canonical_cases_json(&self) -> &str {
-        &self.canonical_cases_json
+        &self.body.canonical_cases_json
     }
 
     #[must_use]
-    pub const fn cases_hash(&self) -> &CasesHash {
-        &self.cases_hash
+    pub fn cases_hash(&self) -> &CasesHash {
+        &self.body.cases_hash
     }
 }
 

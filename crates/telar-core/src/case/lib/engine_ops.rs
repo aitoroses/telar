@@ -264,14 +264,14 @@ pub(super) fn run_submit_answer<S: TrailStore, C: Clock>(
     let answer = (admitted.role(), admitted.payload());
     let (proto, step) = admitted_step(&spec, rec, answer)?;
     check_seat_label_with_guide(&step, eligible.record(), rec)?;
-    commit_checked_answer(engine, &spec, seat_id, (&proto, &step), admitted)
+    commit_checked_answer(engine, &spec, seat_id, (proto, &step), admitted)
 }
 
-pub(super) fn admitted_step(
-    spec: &CasesSpec,
+pub(super) fn admitted_step<'a>(
+    spec: &'a CasesSpec,
     rec: &CaseRecord,
     (role, payload): (&RoleName, &DataMap),
-) -> Result<(ProtocolSpec, StepSpec), EngineError> {
+) -> Result<(&'a ProtocolSpec, StepSpec), EngineError> {
     let key = (rec.snapshot.state().clone(), role.clone());
     let shape = (spec.protocols().get(rec.snapshot.protocol()))
         .and_then(|proto| proto.role_answer_shapes.get(&key));
@@ -280,12 +280,12 @@ pub(super) fn admitted_step(
     variant_step(spec, rec, role, variant)
 }
 
-pub(super) fn variant_step(
-    spec: &CasesSpec,
+pub(super) fn variant_step<'a>(
+    spec: &'a CasesSpec,
     rec: &CaseRecord,
     role: &RoleName,
     variant: Option<&str>,
-) -> Result<(ProtocolSpec, StepSpec), EngineError> {
+) -> Result<(&'a ProtocolSpec, StepSpec), EngineError> {
     let proto = lookup_proto(spec, rec.snapshot.protocol())?;
     let key = (rec.snapshot.state().clone(), role.clone());
     let Some(shape_info) = proto.role_answer_shapes.get(&key) else {
@@ -294,14 +294,16 @@ pub(super) fn variant_step(
             guide: None,
         });
     };
-    let step = resolve_step_for_variant(&proto, shape_info, variant)?;
+    let step = resolve_step_for_variant(proto, shape_info, variant)?;
     Ok((proto, step))
 }
 
-fn lookup_proto(spec: &CasesSpec, name: &ProtocolName) -> Result<ProtocolSpec, EngineError> {
+fn lookup_proto<'a>(
+    spec: &'a CasesSpec,
+    name: &ProtocolName,
+) -> Result<&'a ProtocolSpec, EngineError> {
     spec.protocols()
         .get(name)
-        .cloned()
         .ok_or_else(|| EngineError::UnknownProtocol {
             protocol: name.as_str().to_owned(),
         })

@@ -19,9 +19,16 @@ use crate::seat::{
 };
 use crate::trail::{
     BatchId, Entry, Evidence, ExtensionObservation, Fact, OpenOrigin, Provenance, Seq, SourceEvent,
-    StoreError, TrailStore, Work, WorkEvidence,
+    StoreError, StoredEntry, TrailStore, Work, WorkEvidence,
 };
 use crate::world::{Clock, GateError, SendGate, SendInput, SendSubject, SendVerdict, TimestampMs};
+
+pub(super) struct Synced {
+    reducer: WorldReducer,
+    cases: CasesSpec,
+    counters: NextCounters,
+    entries: Vec<Entry>,
+}
 
 pub(super) fn sync_from_store<S: TrailStore, C: Clock>(
     engine: &mut Engine<S, C>,
@@ -34,13 +41,44 @@ pub(super) fn sync_from_store<S: TrailStore, C: Clock>(
     if stored.is_empty() {
         return Ok(None);
     }
+    let synced = fold_stored(engine, stored, known_specs)?;
+    if synced.cases.hooks().send != engine.cases.hooks().send {
+        let gate = send_gate(synced.cases.hooks().send.as_ref()).map_err(EngineError::Gate)?;
+        engine.send_gate = pair_send_gate(&synced.cases, gate)?;
+    }
+    let at = synced.entries.last().map(Entry::at);
+    apply_synced_state(engine, synced);
+    Ok(at)
+}
+
+pub(super) fn fold_onto_store<S: TrailStore, C: Clock>(
+    engine: &mut Engine<S, C>,
+    suffix: Vec<StoredEntry>,
+    known_specs: &[CasesSpec],
+) -> Result<(), EngineError> {
+    let synced = fold_stored(engine, suffix, known_specs)?;
+    for batch in synced.entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
+        let seqs = engine.store.append_batch(batch)?;
+        if !seqs.into_iter().map(Some).eq(batch.iter().map(Entry::seq)) {
+            return Err(ReplayError::InvalidSequence.into());
+        }
+    }
+    apply_synced_state(engine, synced);
+    Ok(())
+}
+
+pub(super) fn fold_stored<S: TrailStore, C: Clock>(
+    engine: &Engine<S, C>,
+    stored: Vec<StoredEntry>,
+    known_specs: &[CasesSpec],
+) -> Result<Synced, EngineError> {
     let entries = check_and_verify_batches_since(
         stored,
         (engine.last_seq > 0).then_some(engine.last_seq),
         &engine.seen_batches,
     )?;
-    let mut next_reducer = engine.reducer.clone();
-    load_replay_artifacts_with(&engine.store, &mut next_reducer, known_specs)?;
+    let mut reducer = engine.reducer.clone();
+    load_replay_artifacts_with(&engine.store, &mut reducer, known_specs)?;
     let mut counters = NextCounters {
         case: engine.next_case,
         seat: engine.next_seat,
@@ -49,28 +87,31 @@ pub(super) fn sync_from_store<S: TrailStore, C: Clock>(
         hook_step: engine.next_hook_step,
     };
     apply_replay_batches(
-        &mut next_reducer,
+        &mut reducer,
         &mut counters,
         &entries,
         (&engine.validators, &mut **engine.evaluators.borrow_mut()),
         Some(engine.cases.cases_hash().clone()),
     )?;
-    let next_cases = active_cases_spec(&next_reducer, &entries)?;
-    if next_cases.hooks().send != engine.cases.hooks().send {
-        let gate = send_gate(next_cases.hooks().send.as_ref()).map_err(EngineError::Gate)?;
-        engine.send_gate = pair_send_gate(&next_cases, gate)?;
-    }
-    apply_synced_state(engine, next_reducer, next_cases, &counters, &entries);
-    Ok(entries.last().map(Entry::at))
+    let cases = active_cases_spec(&reducer, &entries)?;
+    Ok(Synced {
+        reducer,
+        cases,
+        counters,
+        entries,
+    })
 }
 
-fn apply_synced_state<S: TrailStore, C: Clock>(
+pub(super) fn apply_synced_state<S: TrailStore, C: Clock>(
     engine: &mut Engine<S, C>,
-    reducer: WorldReducer,
-    cases: CasesSpec,
-    counters: &NextCounters,
-    entries: &[Entry],
+    synced: Synced,
 ) {
+    let Synced {
+        reducer,
+        cases,
+        counters,
+        entries,
+    } = synced;
     engine.reducer = reducer;
     engine.cases = cases;
     engine.next_case = counters.case;
@@ -78,7 +119,7 @@ fn apply_synced_state<S: TrailStore, C: Clock>(
     engine.next_batch = counters.batch;
     engine.next_fact = counters.fact;
     engine.next_hook_step = counters.hook_step;
-    for entry in entries {
+    for entry in &entries {
         engine.seen_batches.insert(entry.batch_id().clone());
     }
     if let Some(last) = entries.last().and_then(Entry::seq) {

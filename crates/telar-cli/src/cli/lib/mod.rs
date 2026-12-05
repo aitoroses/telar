@@ -110,7 +110,7 @@ const HELP: &str = "usage: telar <verb>  (global: -i, --instance <instance>)
   build <mod> <types>        pack and verify the installation into <name>.telar.json ([--out <dir>])
   test                       run the installation's scenarios
   replay                     replay the installation's trail
-  explore --depth <n>        explore every world the installation's scenarios reach ([--max-states <m>])
+  explore --depth <n>        explore every world the installation's scenarios reach ([--max-states <m>] [--jobs <n>])
   --version                  print the version";
 
 enum Command {

@@ -8,15 +8,19 @@ use telar_core::case::{
     AnswerNeed, CasePhase, CaseSnapshot, DebtSubject, Engine, EngineError, OpenDebt, ReceiptKind,
 };
 use telar_core::protocol::{
-    CaseId, DataMap, NamespacedName, ProtocolName, RoleName, StateName, ValidatorRegistry,
+    CaseId, CasesSpec, DataMap, NamespacedName, ProtocolName, RoleName, StateName,
+    ValidatorRegistry,
 };
 use telar_core::seat::{SeatId, SeatKey, SeatLabels};
 use telar_core::trail::{FactId, MemoryTrailStore};
-use telar_core::world::{EvaluatorRegistry, GateError, ManualClock, SendGate, TimestampMs};
+use telar_core::world::{
+    CheckEvaluator, EvaluatorRegistry, GateError, ManualClock, SendGate, TimestampMs,
+};
 
 type GateResult = Result<Option<Box<dyn SendGate>>, GateError>;
 
 pub(super) type Eng = Engine<MemoryTrailStore, ManualClock>;
+pub(super) type Shown = [(SeatId, OpenDebt)];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Action {
@@ -66,29 +70,58 @@ pub(super) struct Seams {
     pub validators: fn() -> ValidatorRegistry,
     pub evaluators: fn() -> EvaluatorRegistry,
     pub host: Rc<RefCell<PluginHost>>,
+    pub known: Vec<CasesSpec>,
 }
 
 impl Seams {
-    pub(super) fn open(
-        &self,
-        trail: &MemoryTrailStore,
-        now: TimestampMs,
-    ) -> Result<Eng, EngineError> {
+    fn gate(&self) -> impl FnOnce(Option<&NamespacedName>) -> GateResult {
         let host = Rc::clone(&self.host);
-        let gate = move |hook: Option<&NamespacedName>| -> GateResult {
+        move |hook: Option<&NamespacedName>| -> GateResult {
             let Some(hook) = hook else {
                 return Ok(None);
             };
             let gate: Box<dyn SendGate> = Box::new(StdioSendGate::from_host(hook.clone(), host)?);
             Ok(Some(gate))
-        };
-        let evaluators = RunEvaluators::new((self.evaluators)(), Rc::clone(&self.host));
-        Engine::open_existing(
+        }
+    }
+
+    fn evaluators(&self) -> Box<dyn CheckEvaluator> {
+        Box::new(RunEvaluators::new(
+            (self.evaluators)(),
+            Rc::clone(&self.host),
+        ))
+    }
+
+    pub(super) fn open(
+        &self,
+        trail: &MemoryTrailStore,
+        now: TimestampMs,
+    ) -> Result<Eng, EngineError> {
+        Engine::open_existing_with_specs(
             trail.clone(),
             ManualClock::new(now),
             (self.validators)(),
-            (Box::new(evaluators), gate),
+            &self.known,
+            (self.evaluators(), self.gate()),
         )
+    }
+
+    pub(super) fn fork(&self, base: &Eng, now: TimestampMs) -> Result<Eng, EngineError> {
+        self.refold(base, base.store(), now)
+    }
+
+    pub(super) fn refold(
+        &self,
+        base: &Eng,
+        trail: &MemoryTrailStore,
+        now: TimestampMs,
+    ) -> Result<Eng, EngineError> {
+        let seams = (self.evaluators(), self.gate());
+        let clock = ManualClock::new(now);
+        let validators = (self.validators)();
+        let known = base.store().entries().len();
+        let suffix = trail.entries().get(known..).unwrap_or_default().to_vec();
+        base.fork((suffix, &self.known), clock, validators, seams)
     }
 }
 
@@ -126,7 +159,7 @@ pub(super) const fn is_open(snapshot: &CaseSnapshot) -> bool {
     )
 }
 
-fn shown_debts(eng: &Eng) -> Vec<(SeatId, OpenDebt)> {
+pub(super) fn shown_debts(eng: &Eng) -> Vec<(SeatId, OpenDebt)> {
     let active = eng
         .seats()
         .iter()
@@ -135,8 +168,12 @@ fn shown_debts(eng: &Eng) -> Vec<(SeatId, OpenDebt)> {
     debts.collect()
 }
 
-pub(super) fn actions(eng: &Eng, bank: &Bank, now: TimestampMs) -> (Vec<Action>, BTreeSet<Gap>) {
-    let (mut out, gaps) = answers(eng, bank);
+pub(super) fn actions(
+    (eng, shown): (&Eng, &Shown),
+    bank: &Bank,
+    now: TimestampMs,
+) -> (Vec<Action>, BTreeSet<Gap>) {
+    let (mut out, gaps) = answers((eng, shown), bank);
     if let Some(due) = eng.next_deadline() {
         let to = due.checked_add_ms(1).map_or(due, |next| next.max(now));
         out.push(Action::Clock { to });
@@ -154,9 +191,9 @@ pub(super) fn actions(eng: &Eng, bank: &Bank, now: TimestampMs) -> (Vec<Action>,
     (out, gaps)
 }
 
-fn answers(eng: &Eng, bank: &Bank) -> (Vec<Action>, BTreeSet<Gap>) {
+fn answers((eng, shown): (&Eng, &Shown), bank: &Bank) -> (Vec<Action>, BTreeSet<Gap>) {
     let (mut out, mut gaps) = (Vec::new(), BTreeSet::new());
-    for (seat, debt) in shown_debts(eng) {
+    for (seat, debt) in shown {
         let Some(snapshot) = eng.snapshot(debt.case_id()) else {
             continue;
         };
@@ -164,9 +201,9 @@ fn answers(eng: &Eng, bank: &Bank) -> (Vec<Action>, BTreeSet<Gap>) {
             DebtSubject::State => None,
             DebtSubject::Message(id) => Some(id.clone()),
         };
-        for (variant, payloads) in bank.variants(eng.cases_spec(), snapshot, &debt) {
+        for (variant, payloads) in bank.variants(eng.cases_spec(), snapshot, debt) {
             if payloads.is_empty() {
-                gaps.insert(Gap::new(snapshot, &debt, variant));
+                gaps.insert(Gap::new(snapshot, debt, variant));
             }
             out.extend(payloads.into_iter().map(|payload| Action::Answer {
                 case: debt.case_id().clone(),
@@ -221,13 +258,10 @@ pub(super) fn seatings(eng: &Eng) -> Vec<Action> {
     out
 }
 
-pub(super) fn stranded(eng: &Eng) -> Vec<CaseSnapshot> {
+pub(super) fn stranded((eng, shown): (&Eng, &Shown)) -> Vec<CaseSnapshot> {
     let snapshots = eng.snapshots();
     let receipts = eng.open_receipts();
-    let paid: BTreeSet<CaseId> = shown_debts(eng)
-        .into_iter()
-        .map(|(_, d)| d.case_id().clone())
-        .collect();
+    let paid: BTreeSet<&CaseId> = shown.iter().map(|(_, d)| d.case_id()).collect();
     let open = snapshots.values().filter(|s| is_open(s));
     let stuck = |s: &&CaseSnapshot| {
         let id = s.id();

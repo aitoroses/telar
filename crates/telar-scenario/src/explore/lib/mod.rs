@@ -6,7 +6,7 @@ mod world;
 use self::bank::Bank;
 use self::check::replay_diff;
 use self::report::{Found, ReplayCode};
-use self::world::{Action, Eng, Seams, actions, apply, seatings, stranded};
+use self::world::{Action, Eng, Seams, actions, apply, seatings, shown_debts, stranded};
 use crate::loader::LoadedScenario;
 use crate::plugin::{PluginHost, PluginSet};
 use crate::runner::SeedTrail;
@@ -14,7 +14,6 @@ use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
-use std::iter;
 use std::rc::Rc;
 use telar_core::case::EngineError;
 use telar_core::protocol::{ValidatorRegistry, sha256_hex};
@@ -33,7 +32,9 @@ pub struct ExploreOptions<'a> {
 }
 
 struct Node {
-    trail: MemoryTrailStore,
+    eng: Eng,
+    refused: bool,
+    key: String,
     now: TimestampMs,
     root: String,
     path: Vec<Value>,
@@ -47,7 +48,7 @@ struct Root {
     batch: String,
 }
 
-type Reopen = fn(&Seams, &MemoryTrailStore, TimestampMs) -> Result<Eng, EngineError>;
+type Refold = fn(&Seams, &Eng, &MemoryTrailStore, TimestampMs) -> Result<Eng, EngineError>;
 
 struct World {
     root: String,
@@ -55,11 +56,14 @@ struct World {
     depth: usize,
     found: Vec<Found>,
     replayed: Option<Eng>,
+    refused: bool,
 }
 
 struct Search {
     seams: Seams,
-    reopen: Reopen,
+    refold: Refold,
+    last_root: Option<Eng>,
+    root_chain: (String, usize),
     bank: Bank,
     report: ExploreReport,
     frontier: VecDeque<Node>,
@@ -72,23 +76,26 @@ pub fn explore(
     seed: &SeedTrail,
     options: &ExploreOptions<'_>,
 ) -> Result<ExploreReport, String> {
-    search(scenario, seed, options, Seams::open)
+    search(scenario, seed, options, Seams::refold)
 }
 
 fn search(
     scenario: &LoadedScenario,
     seed: &SeedTrail,
     options: &ExploreOptions<'_>,
-    reopen: Reopen,
+    refold: Refold,
 ) -> Result<ExploreReport, String> {
     let seams = Seams {
         validators: options.validators,
         evaluators: options.evaluators,
         host: Rc::new(RefCell::new(PluginHost::new(options.plugins))),
+        known: vec![scenario.spec.cases().clone()],
     };
     let mut search = Search {
         seams,
-        reopen,
+        refold,
+        last_root: None,
+        root_chain: (String::new(), 0),
         bank: Bank::from_entries(scenario.spec.cases(), &seed.entries),
         report: ExploreReport::new(&scenario.id, options),
         frontier: VecDeque::new(),
@@ -134,7 +141,7 @@ fn roots(seed: &SeedTrail) -> Result<Vec<Root>, String> {
     Ok(roots)
 }
 
-fn world_key(trail: &MemoryTrailStore, now: TimestampMs) -> String {
+fn chain_key(key: &str, entries: &[StoredEntry]) -> String {
     let field = |value: Option<&str>| value.map_or_else(|| String::from("-"), |v| format!("+{v}"));
     let entry = |e: &StoredEntry| {
         let seq = e.seq.map(|seq| seq.to_string());
@@ -154,9 +161,12 @@ fn world_key(trail: &MemoryTrailStore, now: TimestampMs) -> String {
         ]
         .join("\0")
     };
-    let entries = trail.entries().iter().map(entry);
-    let world = iter::once(now.as_i64().to_string()).chain(entries);
-    sha256_hex(&world.collect::<Vec<_>>().join("\0"))
+    let fold = |key: String, e: &StoredEntry| sha256_hex(&format!("{key}\0{}", entry(e)));
+    entries.iter().fold(key.to_owned(), fold)
+}
+
+fn world_key(chain: &str, now: TimestampMs) -> String {
+    sha256_hex(&format!("{chain}\0{}", now.as_i64()))
 }
 
 impl World {
@@ -172,20 +182,35 @@ impl World {
             depth,
             found: Vec::new(),
             replayed: None,
+            refused: false,
         }
     }
 }
 
 impl Search {
     fn start(&mut self, root: Root) {
-        let mut world = World::new(root.batch, Vec::new(), 0);
-        match self.seams.open(&root.trail, root.now) {
-            Ok(live) => self.settle(live, world),
-            Err(err) => {
-                world.replay(ReplayCode::Refused, err.to_string());
-                self.report.world(None, world.found, BTreeSet::new());
+        let entries = root.trail.entries();
+        let (chain, seen) = &self.root_chain;
+        let key = chain_key(chain, entries.get(*seen..).unwrap_or_default());
+        self.root_chain = (key.clone(), entries.len());
+        let world = World::new(root.batch, Vec::new(), 0);
+        let chained = self.last_root.take().map(|prev| {
+            let refolded = self.seams.refold(&prev, &root.trail, root.now);
+            refolded.or_else(|_| self.seams.open(&root.trail, root.now))
+        });
+        let base = chained.unwrap_or_else(|| self.seams.open(&root.trail, root.now));
+        match base.and_then(|base| Ok((self.seams.fork(&base, root.now)?, base))) {
+            Ok((live, base)) => {
+                self.settle(live, world, (&base, &key));
+                self.last_root = Some(base);
             }
+            Err(err) => self.refuse(world, &err),
         }
+    }
+
+    fn refuse(&mut self, mut world: World, err: &EngineError) {
+        world.replay(ReplayCode::Refused, err.to_string());
+        self.report.world(None, world.found, BTreeSet::new());
     }
 
     fn run(&mut self, max_states: usize) {
@@ -211,20 +236,25 @@ impl Search {
         self.report.edges = self.report.edges.saturating_add(1);
         let depth = node.depth.saturating_add(1);
         let mut world = World::new(node.root.clone(), node.path.clone(), depth);
-        match self.seams.open(&node.trail, node.now) {
+        let reopened = node
+            .refused
+            .then(|| self.seams.open(node.eng.store(), node.now));
+        let reopened = match reopened.transpose() {
+            Ok(reopened) => reopened,
+            Err(err) => return self.refuse(world, &err),
+        };
+        let base = reopened.as_ref().unwrap_or(&node.eng);
+        match self.seams.fork(base, node.now) {
             Ok(mut live) => {
-                if self.commit(&mut live, action, &mut world) {
-                    self.settle(live, world);
+                if self.commit(&mut live, action, &mut world, base) {
+                    self.settle(live, world, (base, &node.key));
                 }
             }
-            Err(err) => {
-                world.replay(ReplayCode::Refused, err.to_string());
-                self.report.world(None, world.found, BTreeSet::new());
-            }
+            Err(err) => self.refuse(world, &err),
         }
     }
 
-    fn commit(&mut self, live: &mut Eng, action: &Action, world: &mut World) -> bool {
+    fn commit(&mut self, live: &mut Eng, action: &Action, world: &mut World, base: &Eng) -> bool {
         let now = live.clock_mut().now_utc_ms();
         match apply(live, action) {
             Ok(()) => {}
@@ -236,43 +266,51 @@ impl Search {
         }
         world.path.push(report::step(action, now));
         let now = live.clock_mut().now_utc_ms();
-        match (self.reopen)(&self.seams, live.store(), now) {
+        let base = world.replayed.as_ref().unwrap_or(base);
+        match (self.refold)(&self.seams, base, live.store(), now) {
             Ok(replayed) => {
                 if let Some(detail) = replay_diff(live, &replayed) {
                     world.replay(ReplayCode::Mismatch, detail);
                 }
                 world.replayed = Some(replayed);
+                world.refused = false;
             }
             Err(err) => {
                 world.replay(ReplayCode::Refused, err.to_string());
                 world.replayed = None;
+                world.refused = true;
             }
         }
         true
     }
 
-    fn settle(&mut self, mut live: Eng, mut world: World) {
+    fn settle(&mut self, mut live: Eng, mut world: World, (base, key): (&Eng, &str)) {
         for seat in seatings(&live) {
-            self.commit(&mut live, &seat, &mut world);
+            self.commit(&mut live, &seat, &mut world, base);
         }
         let now = live.clock_mut().now_utc_ms();
-        let trail = live.store().clone();
-        let key = world_key(&trail, now);
+        let known = base.store().entries().len();
+        let fresh = live.store().entries().get(known..).unwrap_or_default();
+        let chain = chain_key(key, fresh);
+        let key = world_key(&chain, now);
         if !self.visited.insert(key.clone()) {
             self.report.found(Some(&key), world.found);
             return;
         }
         let replayed = world.replayed.take().unwrap_or(live);
         self.report.deepest = self.report.deepest.max(world.depth);
-        for case in stranded(&replayed) {
+        let shown = shown_debts(&replayed);
+        for case in stranded((&replayed, &shown)) {
             let found = Found::stranded(&case, &world.root, &world.path);
             world.found.push(found);
         }
-        let (actions, gaps) = actions(&replayed, &self.bank, now);
+        let (actions, gaps) = actions((&replayed, &shown), &self.bank, now);
         self.report.world(Some(&key), world.found, gaps);
         if world.depth < self.depth {
             self.frontier.push_back(Node {
-                trail,
+                eng: replayed,
+                refused: world.refused,
+                key: chain,
                 now,
                 root: world.root,
                 path: world.path,

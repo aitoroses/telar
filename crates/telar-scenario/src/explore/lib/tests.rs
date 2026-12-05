@@ -1,6 +1,7 @@
 use super::bank::Bank;
-use super::world::{Action, Eng, Seams, actions, apply, is_open, seatings};
-use super::{ExploreOptions, ExploreReport, Reopen, search};
+use super::check::replay_diff;
+use super::world::{Action, Eng, Seams, actions, apply, is_open, seatings, shown_debts};
+use super::{ExploreOptions, ExploreReport, Refold, chain_key, roots, search};
 use crate::loader::{LoadedScenario, load_scenario_from_str};
 use crate::plugin::PluginHost;
 use crate::runner::{RunOptions, SeedTrail, seed_trail};
@@ -13,8 +14,8 @@ use telar_core::protocol::{
     CaseId, DataMap, ExactJson, MessageKindName, RoleName, ValidatorRegistry, validate_data_map,
 };
 use telar_core::seat::SeatId;
-use telar_core::trail::{Fact, MemoryTrailStore, TrailStore};
-use telar_core::world::{EvaluatorRegistry, TimestampMs};
+use telar_core::trail::{Fact, MemoryTrailStore, StoredEntry, TrailStore};
+use telar_core::world::{Clock, EvaluatorRegistry, TimestampMs};
 
 fn spec(roles: &Value, messages: &Value, protocols: &Value) -> Value {
     let variant = json!({"kind": "struct", "fields": {}});
@@ -65,15 +66,15 @@ fn seeded(spec: &Value, steps: &[Value]) -> (LoadedScenario, SeedTrail) {
     (loaded, seed)
 }
 
-fn run(spec: &Value, steps: &[Value], depth: usize, reopen: Reopen) -> ExploreReport {
-    capped(spec, steps, (depth, 1_000), reopen)
+fn run(spec: &Value, steps: &[Value], depth: usize, refold: Refold) -> ExploreReport {
+    capped(spec, steps, (depth, 1_000), refold)
 }
 
 fn capped(
     spec: &Value,
     steps: &[Value],
     (depth, max_states): (usize, usize),
-    reopen: Reopen,
+    refold: Refold,
 ) -> ExploreReport {
     let (loaded, seed) = seeded(spec, steps);
     let options = ExploreOptions {
@@ -83,28 +84,30 @@ fn capped(
         evaluators: EvaluatorRegistry::new,
         plugins: None,
     };
-    search(&loaded, &seed, &options, reopen).unwrap()
+    search(&loaded, &seed, &options, refold).unwrap()
 }
 
 fn forgets_answers(
     seams: &Seams,
+    base: &Eng,
     trail: &MemoryTrailStore,
     now: TimestampMs,
 ) -> Result<Eng, EngineError> {
-    forgets_last(seams, (trail, now), |seated| !seated)
+    forgets_last(seams, (base, trail, now), |seated| !seated)
 }
 
 fn forgets_seats(
     seams: &Seams,
+    base: &Eng,
     trail: &MemoryTrailStore,
     now: TimestampMs,
 ) -> Result<Eng, EngineError> {
-    forgets_last(seams, (trail, now), |seated| seated)
+    forgets_last(seams, (base, trail, now), |seated| seated)
 }
 
 fn forgets_last(
     seams: &Seams,
-    (trail, now): (&MemoryTrailStore, TimestampMs),
+    (base, trail, now): (&Eng, &MemoryTrailStore, TimestampMs),
     forget: fn(bool) -> bool,
 ) -> Result<Eng, EngineError> {
     let mut entries = trail.read_all()?;
@@ -114,7 +117,8 @@ fn forgets_last(
         entries.retain(|e| e.batch_id != last);
     }
     let artifacts = trail.read_spec_artifacts()?;
-    seams.open(&MemoryTrailStore::from_parts(artifacts, entries), now)
+    let trail = MemoryTrailStore::from_parts(artifacts, entries);
+    seams.refold(base, &trail, now)
 }
 
 fn splits() -> Value {
@@ -142,7 +146,7 @@ fn p3_compares_each_batch_so_a_later_seat_cannot_hide_a_divergence() {
         say("$j1", "$l", &one),
         open("j2"),
     ];
-    let report = run(&splits(), &steps, 1, Seams::open).to_json();
+    let report = run(&splits(), &steps, 1, Seams::refold).to_json();
     assert_eq!(report["violations"], json!([]), "{report:#}");
     let report = run(&splits(), &steps, 1, forgets_answers);
     assert!(report.has_violations());
@@ -166,6 +170,68 @@ fn p3_compares_each_batch_so_a_later_seat_cannot_hide_a_divergence() {
     );
 }
 
+fn next_entries(seams: &Seams, (eng, now): (&Eng, TimestampMs), bank: &Bank) -> Vec<StoredEntry> {
+    let known = eng.store().entries().len();
+    let (listed, _) = actions((eng, &shown_debts(eng)), bank, now);
+    let moves = listed.into_iter().chain(seatings(eng));
+    let probes = moves.map(|action| {
+        let mut probe = seams.fork(eng, now).unwrap();
+        drop(apply(&mut probe, &action));
+        probe.store().entries()[known..].to_vec()
+    });
+    probes.flatten().collect()
+}
+
+#[test]
+fn a_world_refolded_from_its_parent_equals_the_world_opened_from_its_trail() {
+    let steps = [
+        bind("lead", "l"),
+        open("j1"),
+        say("$j1", "$l", &json!({"_tag": "A"})),
+        open("j2"),
+    ];
+    let (loaded, seed) = seeded(&splits(), &steps);
+    let seams = Seams {
+        validators: ValidatorRegistry::new,
+        evaluators: EvaluatorRegistry::new,
+        host: Rc::new(RefCell::new(PluginHost::new(None))),
+        known: vec![loaded.spec.cases().clone()],
+    };
+    let bank = Bank::from_entries(loaded.spec.cases(), &seed.entries);
+    let roots = roots(&seed).unwrap().into_iter();
+    let mut frontier: Vec<_> = roots
+        .map(|root| (seams.open(&root.trail, root.now).unwrap(), root.now, 0))
+        .collect();
+    let mut checked = 0;
+    while let Some((parent, now, depth)) = frontier.pop() {
+        let (listed, _) = actions((&parent, &shown_debts(&parent)), &bank, now);
+        for action in listed.into_iter().chain(seatings(&parent)) {
+            let mut live = seams.fork(&parent, now).unwrap();
+            if !moved(&apply(&mut live, &action)) {
+                continue;
+            }
+            let now = live.clock_mut().now_utc_ms();
+            let refolded = seams.refold(&parent, live.store(), now).unwrap();
+            let opened = seams.open(live.store(), now).unwrap();
+            assert_eq!(replay_diff(&opened, &refolded), None, "{action:?}");
+            let (before, after) = (parent.store().entries(), live.store().entries());
+            let chained = chain_key(&chain_key("", before), &after[before.len()..]);
+            assert_eq!(chained, chain_key("", after), "{action:?}");
+            let next = next_entries(&seams, (&refolded, now), &bank);
+            assert_eq!(
+                next,
+                next_entries(&seams, (&opened, now), &bank),
+                "{action:?}"
+            );
+            checked += 1;
+            if depth < 3 {
+                frontier.push((refolded, now, depth + 1));
+            }
+        }
+    }
+    assert!(checked >= 10, "only {checked} worlds were checked");
+}
+
 #[test]
 fn a1_answers_from_every_seat_and_counts_each_unbanked_variant_as_a_gap() {
     let roles = json!({"lead": {"view": "all"}});
@@ -178,7 +244,7 @@ fn a1_answers_from_every_seat_and_counts_each_unbanked_variant_as_a_gap() {
         &[say("$j1", "$l1", &json!({"_tag": "A"})), open("j2")],
     ]
     .concat();
-    let report = run(&spec, &seed, 1, Seams::open).to_json();
+    let report = run(&spec, &seed, 1, Seams::refold).to_json();
     let counts = (&report["worlds"], &report["edges"]);
     assert_eq!(counts, (&json!(8), &json!(4)), "{report:#}");
     let gap = json!({"protocol": "job", "state": "open", "role": "lead", "shape": "pick",
@@ -202,7 +268,7 @@ fn a3_and_a4_advance_past_the_deadline_and_read_from_every_delivered_seat() {
         open("j1"),
     ];
     let seed = [&seed[..], &[say("$j1", "$l", &json!({}))]].concat();
-    let report = run(&spec, &seed, 1, Seams::open).to_json();
+    let report = run(&spec, &seed, 1, Seams::refold).to_json();
     let counts = (&report["worlds"], &report["edges"]);
     assert_eq!(counts, (&json!(8), &json!(4)), "{report:#}");
 }
@@ -231,7 +297,7 @@ fn a5_seats_the_label_of_the_step_that_can_pay_each_uncovered_variant() {
         open("j1"),
     ];
     let seed = [&seed[..], &[strong, close, open("j2")]].concat();
-    let report = run(&spec, &seed, 1, Seams::open).to_json();
+    let report = run(&spec, &seed, 1, Seams::refold).to_json();
     let counts = (&report["worlds"], &report["edges"]);
     assert_eq!(counts, (&json!(7), &json!(2)), "{report:#}");
     assert_eq!(report["exemptions"], json!({}), "{report:#}");
@@ -254,7 +320,7 @@ fn a_payment_is_banked_at_the_state_its_step_reaches() {
         say("$j1", "$l", &b),
     ];
     let seed = [&seed[..], &[open("j2"), say("$j2", "$l", &a)]].concat();
-    let report = run(&spec, &seed, 1, Seams::open).to_json();
+    let report = run(&spec, &seed, 1, Seams::refold).to_json();
     assert_eq!(report["gaps"], json!([]), "{report:#}");
     let counts = (&report["worlds"], &report["edges"]);
     assert_eq!(counts, (&json!(7), &json!(4)), "{report:#}");
@@ -403,7 +469,7 @@ fn check_sends(seams: &Seams, (trail, now): (&MemoryTrailStore, TimestampMs), ki
 
 fn check_seatings(seams: &Seams, (trail, now): (&MemoryTrailStore, TimestampMs), bank: &Bank) {
     let eng = seams.open(trail, now).unwrap();
-    let (listed, _) = actions(&eng, bank, now);
+    let (listed, _) = actions((&eng, &shown_debts(&eng)), bank, now);
     for action in listed.iter().filter(|a| matches!(a, Action::Answer { .. })) {
         let res = apply(&mut seams.open(trail, now).unwrap(), action);
         assert!(
@@ -449,6 +515,7 @@ fn assert_listed_iff_moves(spec: &Value, steps: &[Value], kinds: &[&str]) {
         validators: ValidatorRegistry::new,
         evaluators: EvaluatorRegistry::new,
         host: Rc::new(RefCell::new(PluginHost::new(None))),
+        known: vec![loaded.spec.cases().clone()],
     };
     let bank = Bank::from_entries(loaded.spec.cases(), &seed.entries);
     let mut frontier = vec![seed.trail.clone()];
@@ -521,7 +588,7 @@ fn a_spec_with_rules_seeds_a_trail_that_explore_reopens_and_walks() {
         say("$j1", "$l", &one),
         open("j2"),
     ];
-    let report = run(&spec, &steps, 1, Seams::open);
+    let report = run(&spec, &steps, 1, Seams::refold);
     assert!(report.worlds > 1, "{:#}", report.to_json());
     let report = report.to_json();
     assert_eq!(report["violations"], json!([]), "{report:#}");
@@ -567,7 +634,7 @@ fn a_stranding_reachable_only_between_seed_batches_is_found_from_that_batch() {
         .iter()
         .find(|e| e.kind == "message-recorded")
         .unwrap();
-    let report = run(&missed_brief(), &steps, 1, Seams::open).to_json();
+    let report = run(&missed_brief(), &steps, 1, Seams::refold).to_json();
     let [found] = report["violations"].as_array().unwrap().as_slice() else {
         panic!("one stranding expected: {report:#}");
     };
@@ -598,7 +665,7 @@ fn three_batches() -> (Value, [Value; 3]) {
 #[test]
 fn an_answer_that_rewrites_the_next_seed_batch_is_the_same_world() {
     let (spec, seed) = three_batches();
-    let report = run(&spec, &seed, 1, Seams::open).to_json();
+    let report = run(&spec, &seed, 1, Seams::refold).to_json();
     let counts = (&report["roots"], &report["worlds"], &report["edges"]);
     assert_eq!(counts, (&json!(3), &json!(3), &json!(1)), "{report:#}");
     assert_eq!(report["deepest"], 0, "{report:#}");
@@ -636,7 +703,7 @@ fn a_replay_mismatch_reached_again_counts_its_world_once() {
 #[test]
 fn roots_counts_only_the_batches_opened_before_the_budget_is_hit() {
     let (spec, seed) = three_batches();
-    let report = capped(&spec, &seed, (0, 1), Seams::open).to_json();
+    let report = capped(&spec, &seed, (0, 1), Seams::refold).to_json();
     let counts = (&report["roots"], &report["worlds"], &report["budgetHit"]);
     assert_eq!(counts, (&json!(1), &json!(1), &json!(true)), "{report:#}");
 }

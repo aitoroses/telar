@@ -5,7 +5,7 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use std::rc::Rc;
-    use telar_core::case::{DebtSubject, Engine};
+    use telar_core::case::{DebtSubject, Engine, EngineError, ReplayError};
     use telar_core::protocol::RulesSpec;
     use telar_core::protocol::{
         CaseId, CasesHash, DataMap, InstallationSpec, ProtocolName, RoleBinding, RoleName,
@@ -363,5 +363,85 @@ mod tests {
         assert_eq!(eng_a.sync_from_store(&[], |_| Ok(None)).unwrap(), None);
         assert_same_engine_state(&eng_a, &eng_b);
         commit_same_next_inputs(&mut eng_a, &mut eng_b, &case_id, &worker);
+    }
+
+    fn fork_onto(
+        base: &Engine<MemoryTrailStore, ManualClock>,
+        suffix: Vec<StoredEntry>,
+    ) -> Result<Engine<MemoryTrailStore, ManualClock>, EngineError> {
+        base.fork(
+            (suffix, &[]),
+            ManualClock::new(TimestampMs::new(300)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), |_| Ok(None)),
+        )
+    }
+
+    fn fork_memory(
+        base: &Engine<MemoryTrailStore, ManualClock>,
+        suffix: Vec<StoredEntry>,
+    ) -> Engine<MemoryTrailStore, ManualClock> {
+        fork_onto(base, suffix)
+            .unwrap()
+            .with_role_bindings(live_bindings())
+    }
+
+    fn suffix_after(
+        base: &Engine<MemoryTrailStore, ManualClock>,
+        longer: &MemoryTrailStore,
+    ) -> Vec<StoredEntry> {
+        longer.entries()[base.store().entries().len()..].to_vec()
+    }
+
+    #[test]
+    fn a_fork_equals_a_fresh_open_of_its_trail_and_of_a_longer_trail() {
+        let v1 = versioned_spec(2, "finish");
+        let (shared, case_id, _, worker) = seed_store(&v1);
+        let base = open_memory(shared.snapshot(), 300);
+        let mut twin = fork_memory(&base, Vec::new());
+        let mut reopened = open_memory(shared.snapshot(), 300);
+        assert_same_engine_state(&twin, &reopened);
+        commit_same_next_inputs(&mut twin, &mut reopened, &case_id, &worker);
+
+        let mut writer = open_memory(shared.snapshot(), 300);
+        drop(submit_choice(&mut writer, &case_id, &worker, "Retry"));
+        let mut forked = fork_memory(&base, suffix_after(&base, writer.store()));
+        assert_eq!(forked.store().entries(), writer.store().entries());
+        assert_eq!(forked.sync_from_store(&[], |_| Ok(None)).unwrap(), None);
+        let mut opened = open_memory(writer.store().clone(), 300);
+        assert_same_engine_state(&forked, &opened);
+        commit_same_next_inputs(&mut forked, &mut opened, &case_id, &worker);
+    }
+
+    #[test]
+    fn a_fork_keeps_the_parent_artifacts_so_its_own_trail_reopens() {
+        let v1 = versioned_spec(2, "finish");
+        let (shared, case_id, _, worker) = seed_store(&v1);
+        let base = open_memory(shared.snapshot(), 300);
+        let mut writer = open_memory(shared.snapshot(), 300);
+        drop(submit_choice(&mut writer, &case_id, &worker, "Retry"));
+        for suffix in [Vec::new(), suffix_after(&base, writer.store())] {
+            let mut forked = fork_memory(&base, suffix);
+            let artifacts = forked.store().read_spec_artifacts().unwrap();
+            assert_eq!(artifacts, base.store().read_spec_artifacts().unwrap());
+            let mut twin = open_memory(forked.store().clone(), 300);
+            commit_same_next_inputs(&mut forked, &mut twin, &case_id, &worker);
+            let reopened = open_memory(forked.store().clone(), 300);
+            assert_same_engine_state(&forked, &reopened);
+        }
+    }
+
+    #[test]
+    fn a_fork_refuses_a_suffix_that_does_not_extend_the_parent_trail() {
+        let v1 = versioned_spec(2, "finish");
+        let (shared, _, _, _) = seed_store(&v1);
+        let base = open_memory(shared.snapshot(), 300);
+        let err = fork_onto(&base, base.store().read_all().unwrap())
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, EngineError::Replay(ReplayError::InvalidSequence)),
+            "{err}"
+        );
     }
 }

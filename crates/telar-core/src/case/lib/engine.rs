@@ -33,7 +33,7 @@ use crate::seat::{
 };
 use crate::trail::{
     BatchId, Entry, Evidence, ExtensionObservation, ExtensionPoint, Fact, OpenOrigin, Seq,
-    SourceEvent, StepIndex, TrailStore, Work,
+    SourceEvent, StepIndex, StoredEntry, TrailStore, Work,
 };
 use crate::world::{
     CheckEvaluator, Clock, GateError, SendGate, SendInput, SendVerdict, TimestampMs,
@@ -184,6 +184,45 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             seen_batches,
             rehearsing: false,
         })
+    }
+
+    pub fn fork(
+        &self,
+        (suffix, known_specs): (Vec<StoredEntry>, &[CasesSpec]),
+        clock: C,
+        validators: ValidatorRegistry,
+        (evaluators, send_gate): (
+            Box<dyn CheckEvaluator>,
+            impl FnOnce(Option<&NamespacedName>) -> Result<Option<Box<dyn SendGate>>, GateError>,
+        ),
+    ) -> Result<Self, EngineError>
+    where
+        S: Clone,
+    {
+        let mut engine = Self {
+            cases: self.cases.clone(),
+            bindings: BTreeMap::new(),
+            store: self.store.clone(),
+            clock,
+            validators,
+            evaluators: RefCell::new(evaluators),
+            send_gate: None,
+            reducer: self.reducer.clone(),
+            next_case: self.next_case,
+            next_seat: self.next_seat,
+            next_batch: self.next_batch,
+            next_fact: self.next_fact,
+            next_hook_step: self.next_hook_step,
+            last_seq: self.last_seq,
+            seen_batches: self.seen_batches.clone(),
+            rehearsing: false,
+        };
+        if !suffix.is_empty() {
+            engine_commands::fold_onto_store(&mut engine, suffix, known_specs)?;
+        }
+        let gate = send_gate(engine.cases.hooks().send.as_ref()).map_err(EngineError::Gate)?;
+        engine.send_gate = pair_send_gate(&engine.cases, gate)?;
+        Ok(engine)
     }
 
     pub fn sync_from_store(
