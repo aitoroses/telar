@@ -5,5 +5,9 @@ slow-timeout = { period = "15s", terminate-after = 2 }
 filter = "test(replay_grows_linearly_with_cases)"
 threads-required = "num-test-threads"
 
+[[profile.default.overrides]]
+filter = "test(powers_cannot_be_constructed_without_a_grant)"
+threads-required = "num-test-threads"
+
 [profile.formal]
 slow-timeout = { period = "60s" }
