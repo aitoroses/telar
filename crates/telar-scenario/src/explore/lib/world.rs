@@ -20,6 +20,7 @@ use telar_core::world::{
 type GateResult = Result<Option<Box<dyn SendGate>>, GateError>;
 
 pub(super) type Eng = Engine<MemoryTrailStore, ManualClock>;
+pub(super) type Shown = [(SeatId, OpenDebt)];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Action {
@@ -166,7 +167,7 @@ pub(super) const fn is_open(snapshot: &CaseSnapshot) -> bool {
     )
 }
 
-fn shown_debts(eng: &Eng) -> Vec<(SeatId, OpenDebt)> {
+pub(super) fn shown_debts(eng: &Eng) -> Vec<(SeatId, OpenDebt)> {
     let active = eng
         .seats()
         .iter()
@@ -175,8 +176,12 @@ fn shown_debts(eng: &Eng) -> Vec<(SeatId, OpenDebt)> {
     debts.collect()
 }
 
-pub(super) fn actions(eng: &Eng, bank: &Bank, now: TimestampMs) -> (Vec<Action>, BTreeSet<Gap>) {
-    let (mut out, gaps) = answers(eng, bank);
+pub(super) fn actions(
+    (eng, shown): (&Eng, &Shown),
+    bank: &Bank,
+    now: TimestampMs,
+) -> (Vec<Action>, BTreeSet<Gap>) {
+    let (mut out, gaps) = answers((eng, shown), bank);
     if let Some(due) = eng.next_deadline() {
         let to = due.checked_add_ms(1).map_or(due, |next| next.max(now));
         out.push(Action::Clock { to });
@@ -194,9 +199,9 @@ pub(super) fn actions(eng: &Eng, bank: &Bank, now: TimestampMs) -> (Vec<Action>,
     (out, gaps)
 }
 
-fn answers(eng: &Eng, bank: &Bank) -> (Vec<Action>, BTreeSet<Gap>) {
+fn answers((eng, shown): (&Eng, &Shown), bank: &Bank) -> (Vec<Action>, BTreeSet<Gap>) {
     let (mut out, mut gaps) = (Vec::new(), BTreeSet::new());
-    for (seat, debt) in shown_debts(eng) {
+    for (seat, debt) in shown {
         let Some(snapshot) = eng.snapshot(debt.case_id()) else {
             continue;
         };
@@ -204,9 +209,9 @@ fn answers(eng: &Eng, bank: &Bank) -> (Vec<Action>, BTreeSet<Gap>) {
             DebtSubject::State => None,
             DebtSubject::Message(id) => Some(id.clone()),
         };
-        for (variant, payloads) in bank.variants(eng.cases_spec(), snapshot, &debt) {
+        for (variant, payloads) in bank.variants(eng.cases_spec(), snapshot, debt) {
             if payloads.is_empty() {
-                gaps.insert(Gap::new(snapshot, &debt, variant));
+                gaps.insert(Gap::new(snapshot, debt, variant));
             }
             out.extend(payloads.into_iter().map(|payload| Action::Answer {
                 case: debt.case_id().clone(),
@@ -261,13 +266,10 @@ pub(super) fn seatings(eng: &Eng) -> Vec<Action> {
     out
 }
 
-pub(super) fn stranded(eng: &Eng) -> Vec<CaseSnapshot> {
+pub(super) fn stranded((eng, shown): (&Eng, &Shown)) -> Vec<CaseSnapshot> {
     let snapshots = eng.snapshots();
     let receipts = eng.open_receipts();
-    let paid: BTreeSet<CaseId> = shown_debts(eng)
-        .into_iter()
-        .map(|(_, d)| d.case_id().clone())
-        .collect();
+    let paid: BTreeSet<&CaseId> = shown.iter().map(|(_, d)| d.case_id()).collect();
     let open = snapshots.values().filter(|s| is_open(s));
     let stuck = |s: &&CaseSnapshot| {
         let id = s.id();

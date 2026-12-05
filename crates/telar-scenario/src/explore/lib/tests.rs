@@ -1,6 +1,6 @@
 use super::bank::Bank;
 use super::check::replay_diff;
-use super::world::{Action, Eng, Seams, actions, apply, is_open, seatings};
+use super::world::{Action, Eng, Seams, actions, apply, is_open, seatings, shown_debts};
 use super::{ExploreOptions, ExploreReport, Refold, chain_key, roots, search};
 use crate::loader::{LoadedScenario, load_scenario_from_str};
 use crate::plugin::PluginHost;
@@ -172,7 +172,7 @@ fn p3_compares_each_batch_so_a_later_seat_cannot_hide_a_divergence() {
 
 fn next_entries(seams: &Seams, (eng, now): (&Eng, TimestampMs), bank: &Bank) -> Vec<StoredEntry> {
     let known = eng.store().entries().len();
-    let (listed, _) = actions(eng, bank, now);
+    let (listed, _) = actions((eng, &shown_debts(eng)), bank, now);
     let moves = listed.into_iter().chain(seatings(eng));
     let probes = moves.map(|action| {
         let mut probe = seams.fork(eng, now).unwrap();
@@ -204,7 +204,7 @@ fn a_world_refolded_from_its_parent_equals_the_world_opened_from_its_trail() {
         .collect();
     let mut checked = 0;
     while let Some((parent, now, depth)) = frontier.pop() {
-        let (listed, _) = actions(&parent, &bank, now);
+        let (listed, _) = actions((&parent, &shown_debts(&parent)), &bank, now);
         for action in listed.into_iter().chain(seatings(&parent)) {
             let mut live = seams.fork(&parent, now).unwrap();
             if !moved(&apply(&mut live, &action)) {
@@ -469,7 +469,7 @@ fn check_sends(seams: &Seams, (trail, now): (&MemoryTrailStore, TimestampMs), ki
 
 fn check_seatings(seams: &Seams, (trail, now): (&MemoryTrailStore, TimestampMs), bank: &Bank) {
     let eng = seams.open(trail, now).unwrap();
-    let (listed, _) = actions(&eng, bank, now);
+    let (listed, _) = actions((&eng, &shown_debts(&eng)), bank, now);
     for action in listed.iter().filter(|a| matches!(a, Action::Answer { .. })) {
         let res = apply(&mut seams.open(trail, now).unwrap(), action);
         assert!(

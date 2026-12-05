@@ -6,7 +6,7 @@ mod world;
 use self::bank::Bank;
 use self::check::replay_diff;
 use self::report::{Found, ReplayCode};
-use self::world::{Action, Eng, Seams, actions, apply, seatings, stranded};
+use self::world::{Action, Eng, Seams, actions, apply, seatings, shown_debts, stranded};
 use crate::loader::LoadedScenario;
 use crate::plugin::{PluginHost, PluginSet};
 use crate::runner::SeedTrail;
@@ -294,11 +294,12 @@ impl Search {
         }
         let replayed = world.replayed.take().unwrap_or(live);
         self.report.deepest = self.report.deepest.max(world.depth);
-        for case in stranded(&replayed) {
+        let shown = shown_debts(&replayed);
+        for case in stranded((&replayed, &shown)) {
             let found = Found::stranded(&case, &world.root, &world.path);
             world.found.push(found);
         }
-        let (actions, gaps) = actions(&replayed, &self.bank, now);
+        let (actions, gaps) = actions((&replayed, &shown), &self.bank, now);
         self.report.world(Some(&key), world.found, gaps);
         if world.depth < self.depth {
             self.frontier.push_back(Node {
