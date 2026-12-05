@@ -20,7 +20,7 @@ use telar_core::protocol::{
 use telar_core::seat::{LEGACY_SCOPE_FIELD, SeatId, SeatKey, SeatPhase, SeatView};
 use telar_core::trail::{Entry, Fact, TrailStore};
 use telar_core::world::ManualClock;
-use telar_std::host::record_report;
+use telar_std::host::{RunnerReport, record_report};
 use telar_store::sqlite::SqliteTrailStore;
 
 type LiveEngine = Engine<SqliteTrailStore, ManualClock>;
@@ -55,10 +55,7 @@ pub(super) fn run_t5a_input(
             ))
         }
         ScenarioInput::RunnerReport { seat_alias, report } => {
-            Some(resolve_seat_alias(seat_alias, aliases).map_or_else(
-                || StepResult::custom_err("UNKNOWN_SEAT", format!("unbound seat {seat_alias}")),
-                |sid| StepResult::from_res(record_report(engine, &sid, report)),
-            ))
+            Some(run_runner_report(engine, seat_alias, report, aliases))
         }
         ScenarioInput::RoleAvailability {
             role,
@@ -136,6 +133,22 @@ fn run_open_t5a(
         }
         Err(err) => StepResult::err(&err),
     }
+}
+
+fn run_runner_report(
+    engine: &mut LiveEngine,
+    seat_alias: &str,
+    report: &RunnerReport,
+    aliases: &Aliases,
+) -> StepResult {
+    resolve_seat_alias(seat_alias, aliases).map_or_else(
+        || StepResult::custom_err("UNKNOWN_SEAT", format!("unbound seat {seat_alias}")),
+        |sid| {
+            StepResult::from_res(
+                record_report(engine, &sid, report).map(|recorded| recorded.entries),
+            )
+        },
+    )
 }
 
 fn run_bind_seat(

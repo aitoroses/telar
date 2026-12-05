@@ -183,7 +183,7 @@ mod tests {
                 "if grep -qx \"$1:$2\" \"$FAIL\" 2>/dev/null; then exit 1; fi\ncase \"$1\" in\n",
                 "  wake-new) cat >/dev/null; printf 'WAKE_NEW seat=%s env=%s binding=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" \"$3\" >> \"$LOG\"; printf '{{\"ref\":\"thread-%s\",\"state\":\"working\"}}\\n' \"${{2#s-00000}}\" ;;\n",
                 "  wake-resume) cat >/dev/null; printf 'WAKE_RESUME ref=%s env=%s binding=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" \"$3\" >> \"$LOG\"; printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\n",
-                "  poll) m=\"$(cat \"$MODE\")\"; printf 'POLL ref=%s mode=%s\\n' \"$2\" \"$m\" >> \"$LOG\"\n",
+                "  poll) if [ -f \"$MODE.$2\" ]; then cat \"$MODE.$2\"; exit 0; fi; m=\"$(cat \"$MODE\")\"; printf 'POLL ref=%s mode=%s\\n' \"$2\" \"$m\" >> \"$LOG\"\n",
                 "    case \"$m\" in\n",
                 "      working) printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\n",
                 "      acct-*) printf '{{\"ref\":\"%s\",\"state\":\"working\",\"holder\":{{\"account\":\"%s\",\"runtime\":\"fake-rt\"}}}}\\n' \"$2\" \"$m\" ;;\n",
@@ -277,6 +277,57 @@ mod tests {
         fs::write(&w.mode, mode).unwrap();
         w.host_once();
         w
+    }
+
+    fn relay_on_thread_1(w: &World, state: &str, answers: &Value) -> String {
+        let report = json!({"ref": "thread-1", "state": state, "answers": answers});
+        fs::write(w.mode.with_extension("txt.thread-1"), report.to_string()).unwrap();
+        w.host_once_stderr()
+    }
+
+    #[test]
+    fn one_report_relays_a_valid_and_a_refused_answer_in_either_order() {
+        let valid = json!({"case": "c-000001", "payload": {}});
+        let foreign = json!({"case": "c-000002", "payload": {}});
+        for (tag, answers) in [
+            ("host-relay-refused-first", json!([foreign, valid])),
+            ("host-relay-valid-first", json!([valid, foreign])),
+        ] {
+            let w = identity_world(tag, 2, "working");
+            let stderr = relay_on_thread_1(&w, "working", &answers);
+            assert!(
+                stderr
+                    .contains("seat s-000001 relayed answer on c-000002 refused: DEBT_NOT_OPEN: "),
+                "{tag}: {stderr}"
+            );
+            let answered: Vec<_> = w
+                .payloads("answer-recorded")
+                .iter()
+                .map(|p| (p["case_id"].clone(), p["seat_id"].clone()))
+                .collect();
+            assert_eq!(answered, [(json!("c-000001"), json!("s-000001"))], "{tag}");
+            let holder = w
+                .payloads("seat-bound")
+                .into_iter()
+                .rfind(|p| p["seat_id"] == json!("s-000001"))
+                .map_or(Value::Null, |p| p["holder"].clone());
+            assert_eq!(
+                holder["relayRefused"],
+                json!("c-000002:DEBT_NOT_OPEN"),
+                "{tag}"
+            );
+            let out = w.telar().arg("replay").assert().code(0);
+            let text = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+            assert!(text.starts_with("REPLAY_OK acme"), "{tag}: {text}");
+        }
+    }
+
+    #[test]
+    fn an_idle_poll_that_pays_the_final_debt_does_not_wake_the_runner() {
+        let w = identity_world("host-relay-idle-final", 1, "working");
+        relay_on_thread_1(&w, "idle", &json!([{"case": "c-000001", "payload": {}}]));
+        assert_eq!(w.payloads("answer-recorded").len(), 1);
+        assert!(!w.log_text().contains("WAKE_RESUME"), "{}", w.log_text());
     }
 
     #[test]

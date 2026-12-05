@@ -22,6 +22,7 @@ export interface RunnerHolder {
   readonly runtime?: string | undefined;
   readonly thread?: string | undefined;
   readonly ref?: never;
+  readonly relayRefused?: never;
   readonly [key: string]: string | undefined;
 }
 
@@ -40,12 +41,21 @@ export interface RunnerIdentity {
   readonly value: string;
 }
 
+/** An answer the seat's session gave, which the host admits exactly as `telar answer` (ADR 0056). */
+export interface RunnerAnswer {
+  /** The case id or `f-` message id, as `telar answer` takes it. */
+  readonly case: string;
+  /** The answer object, as `telar answer` reads it from its file. */
+  readonly payload: Readonly<Record<string, unknown>>;
+}
+
 export interface RunnerReport {
   readonly ref: string;
   readonly state: RunnerState;
   readonly holder?: RunnerHolder;
   readonly identity?: RunnerIdentity;
   readonly work?: readonly RunnerWork[];
+  readonly answers?: readonly RunnerAnswer[];
 }
 
 export interface RunnerWakeInput<Options = Readonly<Record<string, unknown>>> {

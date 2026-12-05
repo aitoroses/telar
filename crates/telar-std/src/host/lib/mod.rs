@@ -1,3 +1,4 @@
+mod answer;
 mod granted;
 mod nudge;
 mod process;
@@ -5,6 +6,7 @@ mod runner;
 mod seat;
 mod source;
 
+pub use self::answer::{SeatAnswerError, admit_as_seat, gate_draft, resolve_seat_answer_target};
 pub use self::granted::{Granted, GrantedBridge, NamedBridge, PieceId, exchange_granted};
 pub use self::nudge::{
     NudgePhase, PassOutcome, SeatWork, TellKind, ThreadSnapshot, ThreadStatus, ToldRecord,
@@ -15,8 +17,8 @@ pub use self::process::{
     ProcessFailure, ProcessRequest, ProcessRun, WorldProcess, WorldRoots, grant_refused,
 };
 pub use self::runner::{
-    RunnerReport, RunnerState, SeatRef, SeatRunnerState, format_utc_iso, hold_ref,
-    parse_runner_report, record_report, recorded_ref,
+    RecordedReport, RelayRefusal, RelayedAnswer, RunnerReport, RunnerState, SeatRef,
+    SeatRunnerState, format_utc_iso, hold_ref, parse_runner_report, record_report, recorded_ref,
 };
 pub use self::seat::{SeatAddress, SeatCli, TELAR_SEAT_ENV, nudge_prompt, start_prompt};
 pub use self::source::{SourceInstance, SourcePoll, SourceProblem, parse_sources, poll_source};
