@@ -278,11 +278,14 @@ pub fn seed_trail(
     let artifacts = store
         .read_spec_artifacts()
         .map_err(|err| failed(err.to_string()))?;
+    let rules = store
+        .read_rules_artifacts()
+        .map_err(|err| failed(err.to_string()))?;
     let stored = store.read_all().map_err(|err| failed(err.to_string()))?;
     let checked = stored.iter().cloned().map(StoredEntry::check);
     let entries = checked.collect::<Result<_, _>>();
     Ok(SeedTrail {
-        trail: MemoryTrailStore::from_parts(artifacts, stored),
+        trail: MemoryTrailStore::from_parts(artifacts, stored).with_rules_artifacts(rules),
         entries: entries.map_err(|err| failed(err.to_string()))?,
         now: live.engine.clock_mut().now_utc_ms(),
     })
