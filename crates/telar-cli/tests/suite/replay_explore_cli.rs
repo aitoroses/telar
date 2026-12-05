@@ -139,27 +139,6 @@ mod tests {
     }
 
     #[test]
-    fn explore_prints_reports_in_test_order_at_any_number_of_jobs() {
-        let team = Team::new("explore-jobs", &["zero-part-split", "clean", "blind-child"]);
-        let run = |jobs: &str| {
-            let args = ["explore", "--depth", "4", "--jobs", jobs];
-            team.telar(&team.config).args(args).output().unwrap()
-        };
-        let (one, three) = (run("1"), run("3"));
-        assert_eq!(one.status.code(), Some(1), "{one:?}");
-        assert_eq!(three.status.code(), Some(1), "{three:?}");
-        assert_eq!(one.stdout, three.stdout);
-        let reports = reports(&three.stdout);
-        let ids: Vec<&Value> = reports.iter().map(|r| &r["scenario"]).collect();
-        let order = [
-            "explore/zero-part-split",
-            "explore/clean",
-            "explore/blind-child",
-        ];
-        assert_eq!(ids, order, "{reports:?}");
-    }
-
-    #[test]
     fn explore_exits_one_when_a_scenario_strands_a_case() {
         let team = Team::new("explore-stranded", &["zero-part-split"]);
         let output = team

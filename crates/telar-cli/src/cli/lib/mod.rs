@@ -113,7 +113,7 @@ const HELP: &str = "usage: telar <verb>  (global: -i, --instance <instance>)
   build <mod> <types>        pack and verify the installation into <name>.telar.json ([--out <dir>])
   test                       run the installation's scenarios
   replay                     replay the installation's trail
-  explore --depth <n>        explore every world the installation's scenarios reach ([--max-states <m>] [--jobs <n>])
+  explore --depth <n>        explore every world the installation's scenarios reach ([--max-states <m>])
   upgrade <version>          install a telar release after checking and replaying every instance with it
   --version                  print the version";
 

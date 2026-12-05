@@ -19,16 +19,15 @@ fn count(raw: &str, flag: &str) -> Result<usize, String> {
         .map_err(|err| format!("{flag} takes a whole number, not {raw:?}: {err}"))
 }
 
-const USAGE: &str = "usage: telar explore --depth <n> [--max-states <m>] [--jobs <n>]";
+const USAGE: &str = "usage: telar explore --depth <n> [--max-states <m>]";
 
 pub(super) struct ExploreArgs {
     depth: usize,
     max_states: usize,
-    jobs: usize,
 }
 
 pub(super) fn parse_explore_args(rest: &[String]) -> Result<ExploreArgs, String> {
-    let (mut depth, mut max_states, mut jobs) = (None, DEFAULT_MAX_STATES, default_jobs());
+    let (mut depth, mut max_states) = (None, DEFAULT_MAX_STATES);
     let mut iter = rest.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -36,19 +35,11 @@ pub(super) fn parse_explore_args(rest: &[String]) -> Result<ExploreArgs, String>
             "--max-states" => {
                 max_states = count(req_flag_val(&mut iter, "--max-states")?, "--max-states")?;
             }
-            "--jobs" => jobs = count(req_flag_val(&mut iter, "--jobs")?, "--jobs")?,
             _ => return Err(String::from(USAGE)),
         }
     }
-    if jobs == 0 {
-        return Err(String::from("--jobs takes at least 1"));
-    }
     let depth = depth.ok_or_else(|| String::from(USAGE))?;
-    Ok(ExploreArgs {
-        depth,
-        max_states,
-        jobs,
-    })
+    Ok(ExploreArgs { depth, max_states })
 }
 
 pub(super) fn cmd_explore<O: Write, E: Write>(
@@ -65,7 +56,7 @@ pub(super) fn cmd_explore<O: Write, E: Write>(
     };
     let run = |index, test: &InstallationTest| explore_test(index, test, bounds, &loaded.plugins);
     let mut code = 0u8;
-    for report in run_in_order(&loaded.tests, bounds.jobs, run) {
+    for report in run_in_order(&loaded.tests, default_jobs(), run) {
         streams.out.write_all(&report.out)?;
         streams.err.write_all(&report.err)?;
         code = code.max(report.code);

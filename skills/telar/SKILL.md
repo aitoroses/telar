@@ -47,7 +47,7 @@ Run these with no `TELAR_SEAT` (or from an active `view: "all"` seat for cross-i
 
    It prints `REPLAY_OK <installation> (<trail>): <n> cases, <n> entries`, or a refusal. `telar replay` also works under `TELAR_SEAT`.
 
-`telar explore --depth <n> [--max-states <m>] [--jobs <n>]` explores every world the installation's scenarios reach and prints one `telar.explore.v1` report per scenario, one per line. It exits 1 on a violation and 2 on bad usage or a scenario that does not pass.
+`telar explore --depth <n> [--max-states <m>]` explores every world the installation's scenarios reach and prints one `telar.explore.v1` report per scenario, one per line. It exits 1 on a violation and 2 on bad usage or a scenario that does not pass.
 
 ## Seat verbs
 

@@ -1,0 +1,5 @@
+error[E0599]: no method named `fork` found for reference `&Engine<S, C>` in the current scope
+  --> tests/surface/fork_needs_memory_store.rs:10:12
+   |
+10 |     engine.fork(
+   |            ^^^^ method not found in `&Engine<S, C>`

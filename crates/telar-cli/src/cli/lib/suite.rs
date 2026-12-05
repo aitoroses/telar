@@ -414,3 +414,59 @@ fn same_value(left: &Value, right: &Value) -> bool {
         _ => left == right,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{InstallationTest, TestReport, run_in_order};
+    use serde_json::json;
+    use std::sync::{Condvar, Mutex};
+
+    fn synthetic(count: usize) -> Vec<InstallationTest> {
+        (0..count)
+            .map(|index| InstallationTest {
+                scenario: json!(index),
+                proofs: Vec::new(),
+                fails_with: None,
+            })
+            .collect()
+    }
+
+    fn outputs(tests: &[InstallationTest], jobs: usize) -> Vec<String> {
+        let lowest_done = (Mutex::new(tests.len()), Condvar::new());
+        let run = |index: usize, test: &InstallationTest| {
+            let (lock, turn) = &lowest_done;
+            let mut lowest = lock.lock().unwrap();
+            while jobs >= tests.len() && *lowest != index.saturating_add(1) {
+                lowest = turn.wait(lowest).unwrap();
+            }
+            *lowest = (*lowest).min(index);
+            drop(lowest);
+            turn.notify_all();
+            TestReport {
+                out: format!("test {index} ran {}\n", test.scenario).into_bytes(),
+                code: u8::try_from(index % 2).unwrap(),
+                ..TestReport::default()
+            }
+        };
+        run_in_order(tests, jobs, run)
+            .into_iter()
+            .map(|report| {
+                format!(
+                    "{} code {}",
+                    String::from_utf8(report.out).unwrap(),
+                    report.code
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reports_come_back_in_test_order_when_tests_finish_in_reverse() {
+        let tests = synthetic(16);
+        let expected: Vec<String> = (0..16)
+            .map(|index| format!("test {index} ran {index}\n code {}", index % 2))
+            .collect();
+        assert_eq!(outputs(&tests, 1), expected);
+        assert_eq!(outputs(&tests, 100), expected);
+    }
+}
