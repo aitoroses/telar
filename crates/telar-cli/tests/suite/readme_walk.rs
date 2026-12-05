@@ -400,6 +400,7 @@ mod tests {
                 "show",
                 "read",
                 "answer",
+                "send",
                 "build",
                 "test",
                 "replay",

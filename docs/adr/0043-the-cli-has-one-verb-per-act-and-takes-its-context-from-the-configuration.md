@@ -19,6 +19,7 @@ The context comes from `telar.config.ts` in the working directory, the installat
 | Operator | `telar show <query>` | Runs a query the installation declares ([ADR 0038](0038-telar-runs-the-queries-an-installation-declares.md)) read-only on the home's trail and prints its decoded rows. Refused under `TELAR_SEAT`, because a query reads every case |
 | Seat | `telar read <message>` | Prints the message and records the read |
 | Seat | `telar answer <case> [file]` | With no file, prints the draft. With a file, checks and submits. `--dry-run` only checks |
+| Seat | `telar send <case> <file>` | Sends the file's message to a role on the case. With no seat, `--as <role>` names a manual role. `--dry-run` writes nothing (amended 2026-12-05, [ADR 0058](0058-telar-send-and-telar-upgrade-amend-the-verb-set.md)) |
 | Author | `telar build <module.mjs> <types.d.mts> [--out <dir>]` | Packs and verifies the installation into `<name>.telar.json` (`telar.bundle/1`, [docs/design/telar.bundle.v1.schema.json](../design/telar.bundle.v1.schema.json)). It embeds no bundler: the npm package `telar` makes the module |
 | Author, debug | `telar test`, `telar replay`, `telar explore` | Scenarios, replay and exploration |
 
@@ -34,3 +35,5 @@ A terminal gets a rendered view, and a pipe gets JSON. A refusal is `{"code","me
 [ADR 0051](0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md) amends the verbs: `telar show` is always the seat view and `telar status` is the host view, and both read the trail directly. `telar use` and `telar context` set and print the active instance, `telar update` rewrites the lock, `telar query <name> [args]` replaces `telar show <query>`, and `telar build` writes the bundle. The context comes from `TELAR_SEAT`, the runner's identity, `telar.config.ts` walking up, or `telar use`, and a person without a seat may pass `--seat`.
 
 [ADR 0055](0055-telar-retire-ends-an-installation-and-keeps-its-trail.md) adds `telar retire <instance>`, the inverse of registering an instance on a machine.
+
+[ADR 0058](0058-telar-send-and-telar-upgrade-amend-the-verb-set.md) adds `telar send <case> <file>`, a Seat verb that sends a message to a role on a case, and its manual-role sender (`--as`).

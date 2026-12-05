@@ -14,7 +14,7 @@ pub(crate) mod tests {
     pub(crate) struct World {
         _root: Scratch,
         pub(crate) dir: PathBuf,
-        bin: PathBuf,
+        pub(crate) bin: PathBuf,
         pub(crate) xdg: [PathBuf; 3],
         log: PathBuf,
         pub(crate) mode: PathBuf,

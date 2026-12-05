@@ -89,6 +89,8 @@ The host gives your seat `TELAR_SEAT`. Every verb below reads it. If `TELAR_SEAT
    telar answer "$CASE" answer.json
    ```
 
+To tell a role on a case something, write `{"to": <role>, "kind": <message kind>, "payload": {...}}` to a file and run `telar send <case> <file>`. It reaches whichever seat holds that role, through every rotation of its thread, so never reach a seat by its thread id. It prints `SENT <message> to <role> on <case>`, then `DELIVERED <seat>` per seat, or `PENDING` until a seat binds. With no seat, add `--as <role>` with a role that seating marks `manual: true`. `--dry-run` writes nothing.
+
 ## Plugins
 
 The installation that `telar.config.ts` imports is the only plugin. A seat verb loads it from the configuration directory the host recorded in the home. When the spec declares a send hook, `answer` runs it on the draft and on the submitted file. A `WARNING: plugin shutdown failed` line on stderr does not change the verb's result.
@@ -105,6 +107,8 @@ A refusal exits 1 and prints `<CODE>: <detail>` on stderr. Field problems are th
 | `INVALID_DRAFT` | The answer file is not a JSON object or a `telar.draft/1` document. | Print the draft again and edit only `answer`. |
 | `INVALID_SEAT`, `INVALID_CASE`, `INVALID_MESSAGE` | An id is malformed. | Copy the id from `show`. |
 | `UNKNOWN_SEAT` | No seat has that id, or its installation has no trail on this machine. | Use the `TELAR_SEAT` the host gave you. |
+| `SENDER_REQUIRED`, `NOT_A_MANUAL_ROLE`, `SENDER_CONFLICT` | `send` has no sender, `--as` names a role a runner seats, or `--as` sits beside a seat. | With no seat, pass `--as` with a manual role the fix names. Under a seat, drop `--as`. |
+| `UNKNOWN_ROLE` | `send` names a role the spec does not declare. | Use a role from the spec. |
 | `UNKNOWN_MESSAGE` | The message was never sent to your seat. | Read only messages your view lists. |
 | `MESSAGE_NOT_DELIVERED` | The message was withheld from your seat. | Nothing to read. Wait for a redelivery. |
 | `WRONG_ROLE`, `WRONG_SEAT_LABEL`, `SEAT_NOT_ELIGIBLE`, `SEAT_CLOSED` | This seat cannot answer here. | Stop and tell the host. |
