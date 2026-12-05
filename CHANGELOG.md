@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.16.0](https://github.com/aitoroses/telar/compare/v0.15.0...v0.16.0) (2026-12-05)
+
+
+### Features
+
+* **cli:** add telar retire &lt;instance&gt; ([#385](https://github.com/aitoroses/telar/issues/385)) ([9e1ef0b](https://github.com/aitoroses/telar/commit/9e1ef0b29c56759dadfdb92c2d209b3ae94842cb))
+* **explore:** start from every batch of the seed and count each world once ([#387](https://github.com/aitoroses/telar/issues/387)) ([463f971](https://github.com/aitoroses/telar/commit/463f971176b5e8af3eaffbc93a09d3d1ecfa9907))
+* **std:** a runner relays its seat's answers through the answer path ([#388](https://github.com/aitoroses/telar/issues/388)) ([31359e2](https://github.com/aitoroses/telar/commit/31359e2697605d2468e1697111bd302aa30771ec))
+* **std:** add case-spend query for spend per case, role and seat ([#384](https://github.com/aitoroses/telar/issues/384)) ([0f9d50d](https://github.com/aitoroses/telar/commit/0f9d50d026690eaf7fef074ca47fd6ff11462949))
+* **std:** read github-checks at a merged PR's merge commit with at: "merge-commit" ([#382](https://github.com/aitoroses/telar/issues/382)) ([ac178a5](https://github.com/aitoroses/telar/commit/ac178a5ec71a875622f7fc26fec192caf8d8c4c3))
+
+
+### Bug Fixes
+
+* **scenario:** explore seed carries the rules artifacts ([#381](https://github.com/aitoroses/telar/issues/381)) ([c804ee1](https://github.com/aitoroses/telar/commit/c804ee1be91d8168a7bc7e54d60714807e0d8249))
+
 ## [0.15.0](https://github.com/aitoroses/telar/compare/v0.14.0...v0.15.0) (2026-12-04)
 
 
