@@ -22,6 +22,7 @@ mod query_cli;
 mod read_power;
 mod readme_walk;
 mod replay_explore_cli;
+mod retire_cli;
 mod scenario_network;
 mod scenario_observers;
 mod scenario_sources;

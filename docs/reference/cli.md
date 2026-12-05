@@ -8,7 +8,7 @@ Pass instance targeting before the verb.
 
 | Flag | Placement | Behavior |
 | --- | --- | --- |
-| `-i <instance>`, `--instance <instance>`, `--instance=<instance>` | Before the verb | Targets a registered instance from any directory without changing `context.json`. Refused with `--all`, with a positional instance on `pause`/`resume`, and with `init`, `use`, `build`, `--version`, or `--help`. |
+| `-i <instance>`, `--instance <instance>`, `--instance=<instance>` | Before the verb | Targets a registered instance from any directory without changing `context.json`. Refused with `--all`, with a positional instance on `pause`/`resume`, and with `init`, `use`, `retire`, `build`, `--version`, or `--help`. |
 | `--version` | Alone | Prints `telar <version>` and exits `0`. |
 | `-h`, `--help`, `help` | Alone | Prints the verb summary and exits `0`. |
 
@@ -65,6 +65,16 @@ telar resume [instance]
 ```
 
 Resumes `[instance]` (or the resolved instance) for multi-instance supervision and prints `RESUMED <instance>`. Cannot combine `[instance]` with `-i`/`--instance`. Refuses with `UNKNOWN_INSTANCE`, `NO_INSTANCE`, `SEAT_VIEW_REFUSED`, or `HOME_ERROR`. See [Multi-instance supervision, pause and resume](host.md#multi-instance-supervision-pause-and-resume) for the `host.json` pause contract, [Installation](../learn/01-why-telar.md#installation), and [View](../learn/03-roles-seats-and-views.md#view).
+
+### `telar retire`
+
+```sh
+telar retire <instance>
+```
+
+Ends `<instance>` on this machine and keeps its trail ([ADR 0055](../adr/0055-telar-retire-ends-an-installation-and-keeps-its-trail.md)). It holds `host.lock` for the whole run, pauses the instance and prints `PAUSED <instance>`. It then ends every active seat the way `telar host` ends an ended seat: the runner's `end`, then the cleared runner ref, then `seat-closed` on the trail. A manual seat is only closed. It prints `CLOSED <seat>` for each seat it closes. Last, it moves `<config root>/<instance>` to `<config root>/_archive/<instance>-<YYYY-MM-DD>` (with `-2`, `-3` and so on when taken), removes `context.json` if it names the instance, and prints `RETIRED <instance> <archive path>`.
+
+The trail, the state directory and the configuration checkout stay. `telar -i <instance> replay` still reads the trail, and `telar check` or `telar host` in the checkout registers the instance again. A run after success prints `RETIRED <instance> (already)` and exits `0`. The instance is always the argument, and `-i`/`--instance` is refused. Refuses with `RETIRE_SEATS_OPEN` when a runner's `end` fails, leaving the instance paused and registered so that a second run resumes, and with `SEAT_VIEW_REFUSED`, `UNKNOWN_INSTANCE`, `HOST_RUNNING`, or `HOME_ERROR`. See [Multi-instance supervision, pause and resume](host.md#multi-instance-supervision-pause-and-resume), [Seat](../learn/03-roles-seats-and-views.md#seat), and [Trail](../learn/01-why-telar.md#trail).
 
 ### `telar update`
 

@@ -176,7 +176,7 @@ pub(super) fn cmd_host_all<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    if let Err(refusal) = refuse_seat_host(cli_env) {
+    if let Err(refusal) = refuse_seat_host(cli_env, "host") {
         return fail_err(streams.err, &render_refusal(&refusal));
     }
     let clock = match mint_clock_power() {

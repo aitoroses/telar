@@ -1,5 +1,9 @@
 #[cfg(test)]
-mod tests {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "unreachable_pub refuses a bare pub in a helper module of the test binary"
+)]
+pub(crate) mod tests {
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
@@ -7,19 +11,19 @@ mod tests {
     use std::path::{Path, PathBuf};
     use telar_scratch::{Scratch, scratch};
 
-    struct World {
+    pub(crate) struct World {
         _root: Scratch,
-        dir: PathBuf,
+        pub(crate) dir: PathBuf,
         bin: PathBuf,
-        xdg: [PathBuf; 3],
+        pub(crate) xdg: [PathBuf; 3],
         log: PathBuf,
-        mode: PathBuf,
-        fail: PathBuf,
+        pub(crate) mode: PathBuf,
+        pub(crate) fail: PathBuf,
         events: PathBuf,
     }
 
     impl World {
-        fn new(tag: &str) -> Self {
+        pub(crate) fn new(tag: &str) -> Self {
             let root = scratch(tag).unwrap();
             let (dir, bin) = (root.join("team"), root.join("bin"));
             fs::create_dir_all(&dir).unwrap();
@@ -40,7 +44,7 @@ mod tests {
             }
         }
 
-        fn telar(&self) -> Command {
+        pub(crate) fn telar(&self) -> Command {
             let mut c = assert_cmd::cargo::cargo_bin_cmd!("telar");
             c.current_dir(&self.dir)
                 .env_clear()
@@ -51,11 +55,11 @@ mod tests {
             c
         }
 
-        fn log_text(&self) -> String {
+        pub(crate) fn log_text(&self) -> String {
             fs::read_to_string(&self.log).unwrap_or_default()
         }
 
-        fn host_once(&self) {
+        pub(crate) fn host_once(&self) {
             self.telar().args(["host", "--once"]).assert().code(0);
         }
 
@@ -163,7 +167,7 @@ mod tests {
         "  }) });\nexport const { declare, call } = acme;\n",
     );
 
-    fn init(world: &World, body: &str, cast: &str) {
+    pub(crate) fn init(world: &World, body: &str, cast: &str) {
         fs::write(world.dir.join("installation.ts"), INST).unwrap();
         world
             .telar()
@@ -176,7 +180,7 @@ mod tests {
         fs::write(world.dir.join("telar.config.ts"), cfg).unwrap();
     }
 
-    fn write_agent(w: &World) {
+    pub(crate) fn write_agent(w: &World) {
         let agent = format!(
             concat!(
                 "#!/bin/sh\nset -eu\nLOG='{}'\nMODE='{}'\nFAIL='{}'\nEVENTS='{}'\n",
@@ -338,7 +342,7 @@ mod tests {
         );
     }
 
-    const TWO_CASES: &str = r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"A"}},{kind:"open",protocol:"work",data:{title:"B"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#;
+    pub(crate) const TWO_CASES: &str = r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"A"}},{kind:"open",protocol:"work",data:{title:"B"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#;
 
     #[test]
     fn one_seats_failed_wake_does_not_stop_the_pass_and_is_retried() {

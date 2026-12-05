@@ -11,7 +11,7 @@ use telar_core::protocol::{
 };
 use telar_core::world::{GrantIssuer, PowerKind, TimestampMs};
 use telar_powers::clock::ClockPower;
-use telar_powers::files::{FilesPower, HeldLock};
+use telar_powers::files::{FilesError, FilesPower, HeldLock};
 use telar_std::host::{NudgePhase, SeatAddress, TELAR_SEAT_ENV, ToldRecord};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +90,8 @@ const LAST_PASS: &str = "last-pass.json";
 const LAST_ERROR: &str = "last-error.json";
 const HOST_LOG: &str = "host.log";
 const SEAT_RUNNERS: &str = "seat-runners.json";
+const ARCHIVE_DIR: &str = "_archive";
+const ARCHIVE_SLOTS: u32 = 1_000;
 
 pub(super) fn seat_key_error_key(role: &str, case_id: &str) -> String {
     format!("{role}|{case_id}")
@@ -320,6 +322,48 @@ impl InstallationHome {
             }
         }
         Ok(entries)
+    }
+
+    fn config_root_files(&self) -> Result<(PathBuf, FilesPower), String> {
+        let root = self
+            .config_dir
+            .parent()
+            .ok_or_else(|| String::from("HOME_ERROR: missing config root"))?;
+        Ok((root.to_path_buf(), files_for_dir(root)?))
+    }
+
+    pub(super) fn archive(&self, date: &str) -> Result<PathBuf, String> {
+        let (root, files) = self.config_root_files()?;
+        let home_err = |e: FilesError| format!("HOME_ERROR: {e}");
+        for n in 1..=ARCHIVE_SLOTS {
+            let name = if n == 1 {
+                format!("{}-{date}", self.name)
+            } else {
+                format!("{}-{date}-{n}", self.name)
+            };
+            let rel = format!("{ARCHIVE_DIR}/{name}");
+            if files.probe_exists(&rel).map_err(home_err)? {
+                continue;
+            }
+            files.rename_dir(&self.name, &rel).map_err(home_err)?;
+            return Ok(root.join(ARCHIVE_DIR).join(name));
+        }
+        Err(format!(
+            "HOME_ERROR: {ARCHIVE_DIR} already holds {ARCHIVE_SLOTS} archives of {} for {date}",
+            self.name
+        ))
+    }
+
+    pub(super) fn is_archived(&self) -> Result<bool, String> {
+        let (_, files) = self.config_root_files()?;
+        let dirs = files
+            .list_subdirs(ARCHIVE_DIR)
+            .map_err(|e| format!("HOME_ERROR: {e}"))?;
+        let prefix = format!("{}-", self.name);
+        Ok(dirs
+            .iter()
+            .filter_map(|dir| dir.strip_prefix(prefix.as_str()))
+            .any(is_archive_suffix))
     }
 
     fn write_host_meta(
@@ -587,6 +631,16 @@ impl InstallationHome {
             .replace_string(SEAT_RUNNERS, &text)
             .map_err(|e| format!("HOME_ERROR: {e}"))
     }
+}
+
+fn is_archive_suffix(suffix: &str) -> bool {
+    let mut parts = suffix.split('-');
+    let digits = |part: Option<&str>, len: usize| {
+        part.is_some_and(|p| p.len() == len && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let date = digits(parts.next(), 4) && digits(parts.next(), 2) && digits(parts.next(), 2);
+    let slot = parts.next().is_none_or(|p| p.parse::<u32>().is_ok());
+    date && slot && parts.next().is_none()
 }
 
 fn parse_seat_runners(raw: &str) -> Result<BTreeMap<String, SeatRunnerRoute>, String> {

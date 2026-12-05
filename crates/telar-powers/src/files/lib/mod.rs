@@ -367,6 +367,40 @@ impl FilesPower {
         }
     }
 
+    pub fn rename_dir(&self, from: &str, to: &str) -> Result<(), FilesError> {
+        let io = |err: io::Error| FilesError::Io {
+            message: err.to_string(),
+        };
+        let (from_rel, to_rel) = (parse_relative_path(from)?, parse_relative_path(to)?);
+        reject_if_symlink(&self.root)?;
+        let canonical_root = canonical_root_dir(&self.root)?;
+        let source = walk_existing_without_symlinks(&canonical_root, &from_rel)?;
+        match fs::symlink_metadata(&source) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(FilesError::Io {
+                    message: format!("not a directory under granted root: {from}"),
+                });
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Err(FilesError::NotFound {
+                    path: from.to_owned(),
+                });
+            }
+            Err(err) => return Err(io(err)),
+        }
+        let target = prepare_sqlite_target(&canonical_root, &to_rel, to)?;
+        match fs::symlink_metadata(&target) {
+            Ok(_) => Err(FilesError::Io {
+                message: format!("target already exists under granted root: {to}"),
+            }),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                fs::rename(&source, &target).map_err(io)
+            }
+            Err(err) => Err(io(err)),
+        }
+    }
+
     pub fn write_new_string(&self, relative_path: &str, content: &str) -> Result<bool, FilesError> {
         self.publish_string(relative_path, content, PublishMode::Create)
     }
