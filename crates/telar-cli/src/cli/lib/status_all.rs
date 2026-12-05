@@ -1,6 +1,7 @@
 use super::context::authorize_cross_instance;
 use super::home::{
-    CliEnv, HostLastError, InstallationHome, PauseState, RegisteredEntry, RegisteredInstance,
+    CliEnv, HostLastError, InstallationHome, LastPassRecord, PauseState, RegisteredEntry,
+    RegisteredInstance,
 };
 use super::host::mint_clock_power;
 use super::query::open_readonly_store;
@@ -12,13 +13,13 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use telar_core::case::{OpenDebt, Refusal, ReplayedWorld, replay_from_store_with};
 use telar_core::seat::SeatHolder;
-use telar_core::world::{Clock, TimestampMs};
+use telar_core::world::Clock;
 
 struct InstanceStatus {
     instance: String,
     config_dir: Option<PathBuf>,
     host_status: &'static str,
-    last_pass_at: Option<i64>,
+    last_pass: Option<LastPassRecord>,
     last_error: Option<HostLastError>,
     waiting_debts: usize,
     actionable_debts: usize,
@@ -63,16 +64,12 @@ fn inspect_entry(entry: &RegisteredEntry) -> InstanceStatus {
 }
 
 fn inspect_invalid(home: &InstallationHome, error: &str) -> InstanceStatus {
-    let last_pass_at = home
-        .read_last_pass()
-        .ok()
-        .flatten()
-        .map(TimestampMs::as_i64);
+    let last_pass = home.read_last_pass().ok().flatten();
     InstanceStatus {
         instance: home.name.clone(),
         config_dir: None,
         host_status: "error",
-        last_pass_at,
+        last_pass,
         last_error: Some(HostLastError {
             at: 0,
             code: String::from("INVALID_REGISTRATION"),
@@ -96,8 +93,8 @@ fn inspect_instance(reg: &RegisteredInstance) -> InstanceStatus {
             LockState::Free
         }
     };
-    let last_pass_at = match reg.home.read_last_pass() {
-        Ok(at) => at.map(TimestampMs::as_i64),
+    let last_pass = match reg.home.read_last_pass() {
+        Ok(record) => record,
         Err(msg) => {
             probe_err.get_or_insert_with(|| probe_error("STATE_ERROR", msg));
             None
@@ -121,7 +118,7 @@ fn inspect_instance(reg: &RegisteredInstance) -> InstanceStatus {
         instance: reg.home.name.clone(),
         config_dir: Some(reg.config_dir.clone()),
         host_status,
-        last_pass_at,
+        last_pass,
         last_error,
         waiting_debts: trail.waiting_debts,
         actionable_debts: trail.actionable_debts,
@@ -262,7 +259,15 @@ fn instance_status_json(item: &InstanceStatus) -> Value {
     map.insert(String::from("instance"), json!(item.instance));
     map.insert(String::from("configDir"), json!(item.config_dir));
     map.insert(String::from("hostStatus"), json!(item.host_status));
-    map.insert(String::from("lastPassAt"), json!(item.last_pass_at));
+    let last_pass = item.last_pass.as_ref();
+    map.insert(
+        String::from("lastPassAt"),
+        json!(last_pass.map(|record| record.last_pass_at)),
+    );
+    map.insert(
+        String::from("lastPassVersion"),
+        json!(last_pass.and_then(|record| record.version.as_deref())),
+    );
     if let Some(err) = &item.last_error {
         map.insert(String::from("lastError"), json!(err));
     }
@@ -284,7 +289,15 @@ fn render_status_all_table(items: &[InstanceStatus], now_ms: i64) -> String {
     if items.is_empty() {
         return String::from("No registered instances.");
     }
-    let headers = ["INSTANCE", "HOST", "LAST PASS", "WAITING", "SEATS", "ERROR"];
+    let headers = [
+        "INSTANCE",
+        "HOST",
+        "LAST PASS",
+        "VERSION",
+        "WAITING",
+        "SEATS",
+        "ERROR",
+    ];
     let rows: Vec<Vec<String>> = items
         .iter()
         .map(|item| status_table_row(item, now_ms))
@@ -293,9 +306,15 @@ fn render_status_all_table(items: &[InstanceStatus], now_ms: i64) -> String {
 }
 
 fn status_table_row(item: &InstanceStatus, now_ms: i64) -> Vec<String> {
-    let last_pass = item
-        .last_pass_at
-        .map_or_else(|| String::from("-"), |at| format_age(now_ms, at));
+    let last_pass = item.last_pass.as_ref().map_or_else(
+        || String::from("-"),
+        |record| format_age(now_ms, record.last_pass_at),
+    );
+    let version = item
+        .last_pass
+        .as_ref()
+        .and_then(|record| record.version.clone())
+        .unwrap_or_else(|| String::from("-"));
     let seats = if item.stuck_seats.is_empty() {
         item.seats.len().to_string()
     } else {
@@ -309,6 +328,7 @@ fn status_table_row(item: &InstanceStatus, now_ms: i64) -> Vec<String> {
         item.instance.clone(),
         item.host_status.to_owned(),
         last_pass,
+        version,
         item.actionable_debts.to_string(),
         seats,
         error,
@@ -319,7 +339,7 @@ fn status_table_row(item: &InstanceStatus, now_ms: i64) -> Vec<String> {
 mod tests {
     use super::cmd_status_all;
     use crate::cli::lib::home::{
-        CliEnv, HostLastError, InstallationHome, PauseState, TerminalMode,
+        CliEnv, HostLastError, InstallationHome, LastPassRecord, PauseState, TerminalMode,
     };
     use crate::cli::lib::table::OutputFormat;
     use serde_json::Value;
@@ -337,6 +357,7 @@ mod tests {
             cwd: None,
             explicit_instance: None,
             terminal: TerminalMode::Tty,
+            argv: Vec::new(),
         };
         let alpha = InstallationHome::resolve("alpha", &env).unwrap();
         alpha.ensure_created(&root.join("team-alpha")).unwrap();
@@ -385,7 +406,7 @@ mod tests {
             instance: String::from("calm"),
             config_dir: None,
             host_status: "running",
-            last_pass_at: None,
+            last_pass: None,
             last_error: None,
             waiting_debts: 3,
             actionable_debts: 0,
@@ -397,7 +418,10 @@ mod tests {
             instance: String::from("busy"),
             config_dir: None,
             host_status: "running",
-            last_pass_at: None,
+            last_pass: Some(LastPassRecord {
+                last_pass_at: 0,
+                version: Some(String::from("0.17.0")),
+            }),
             last_error: None,
             waiting_debts: 4,
             actionable_debts: 1,
@@ -409,11 +433,11 @@ mod tests {
         let lines: Vec<&str> = table.lines().collect();
         assert_eq!(lines.len(), 3, "{table}");
         assert!(
-            lines[1].starts_with("calm") && lines[1].contains("running  -          0"),
+            lines[1].starts_with("calm") && lines[1].contains("running  -          -        0"),
             "{table}"
         );
         assert!(
-            lines[2].starts_with("busy") && lines[2].contains("running  -          1"),
+            lines[2].starts_with("busy") && lines[2].contains("0.17.0   1"),
             "{table}"
         );
     }

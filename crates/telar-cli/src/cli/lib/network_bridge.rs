@@ -197,12 +197,13 @@ impl GrantedJsNetworkBridge {
             | NetworkError::ResponseTooLarge { .. } => net_err(&err.to_string()),
         })?;
         check_github_auth_status(auth.github_auth, resp.status())?;
+        let body = resp.body().map_err(|err| net_err(&err.to_string()))?;
         let resp_headers = collapse_headers(resp.headers());
         Ok(json!({
             "ok": true,
             "status": resp.status(),
             "headers": resp_headers,
-            "body": resp.body(),
+            "body": body,
             "startedAt": format_utc_iso(started),
             "endedAt": format_utc_iso(ended),
         })

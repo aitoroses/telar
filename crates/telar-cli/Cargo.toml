@@ -2,6 +2,7 @@
 name = "telar-cli"
 version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Single telar binary for checking, running, and replaying telar.scenario/1 files."
 edition.workspace = true
 rust-version.workspace = true

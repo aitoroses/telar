@@ -60,7 +60,7 @@ mod tests {
         assert_eq!(resp.status(), 200);
         assert!(resp.is_success());
         assert_eq!(resp.header("content-type"), Some("application/json"));
-        assert_eq!(resp.body(), r#"{"ok":true}"#);
+        assert_eq!(resp.body().unwrap(), r#"{"ok":true}"#);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 

@@ -405,6 +405,7 @@ mod tests {
                 "test",
                 "replay",
                 "explore",
+                "upgrade",
                 "--version"
             ]
         );

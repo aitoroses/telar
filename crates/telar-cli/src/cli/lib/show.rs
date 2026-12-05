@@ -720,7 +720,7 @@ fn host_view_with_home(
         "format": "telar.show/1",
         "view": "host",
         "hostRunning": host_running,
-        "lastPassAt": last_pass_at.map(TimestampMs::as_i64),
+        "lastPassAt": last_pass_at.map(|record| record.last_pass_at),
         "awaitedChecks": checks,
         "seats": seated(engine),
         "unseatedDebts": unseated,

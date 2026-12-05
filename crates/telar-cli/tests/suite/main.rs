@@ -39,3 +39,4 @@ mod t9a_draft_cli;
 mod telar_skill;
 mod test_cli;
 mod trail_schema;
+mod upgrade_cli;

@@ -3,7 +3,6 @@ use core::str;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 
-const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 type HeaderList = Vec<(String, String)>;
 type ParsedHead = (u16, HeaderList);
 
@@ -31,7 +30,7 @@ pub(super) fn send_http(req: &HttpRequest) -> Result<HttpResponse, NetworkError>
         .map_err(|err| NetworkError::Io {
             message: err.to_string(),
         })?;
-    let raw = read_bounded(&mut stream, MAX_RESPONSE_BYTES)?;
+    let raw = read_bounded(&mut stream, req.max_body_bytes())?;
     parse_http_response(&raw)
 }
 
@@ -182,18 +181,15 @@ fn parse_status_and_headers(head: &str) -> Result<ParsedHead, NetworkError> {
     Ok((status, headers))
 }
 
-fn decode_body(headers: &[(String, String)], body_bytes: &[u8]) -> Result<String, NetworkError> {
+fn decode_body(headers: &[(String, String)], body_bytes: &[u8]) -> Result<Vec<u8>, NetworkError> {
     let is_chunked = headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
     });
-    let bytes = if is_chunked {
-        decode_chunked(body_bytes)?
+    if is_chunked {
+        decode_chunked(body_bytes)
     } else {
-        body_bytes.to_vec()
-    };
-    String::from_utf8(bytes).map_err(|_utf8| NetworkError::InvalidResponse {
-        message: String::from("non-UTF-8 HTTP response body"),
-    })
+        Ok(body_bytes.to_vec())
+    }
 }
 
 fn parse_chunk_size(rest: &[u8]) -> Result<(usize, usize), NetworkError> {

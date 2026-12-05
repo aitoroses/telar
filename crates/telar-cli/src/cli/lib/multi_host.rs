@@ -1,6 +1,7 @@
 use super::Streams;
 use super::context::refuse_seat_host;
 use super::draft::fail_err;
+use super::exe_watch::ExeWatch;
 use super::home::{
     CliEnv, HostLastError, InstallationHome, PauseState, RegisteredEntry, RegisteredInstance,
     try_lock_host_with_retry,
@@ -189,13 +190,19 @@ pub(super) fn cmd_host_all<O: Write, E: Write>(
             Ok(()) => Ok(ExitCode::SUCCESS),
             Err(msg) => fail_err(streams.err, &msg),
         },
-        HostMode::Loop => loop {
-            if let Err(msg) = supervisor.tick(cli_env, &clock) {
-                writeln!(streams.err, "{msg}")?;
+        HostMode::Loop => {
+            let mut watch = ExeWatch::start(&cli_env.argv);
+            loop {
+                if let Some(watch) = watch.as_mut() {
+                    watch.reexec_if_replaced(streams.err)?;
+                }
+                if let Err(msg) = supervisor.tick(cli_env, &clock) {
+                    writeln!(streams.err, "{msg}")?;
+                }
+                let wait_ms = supervisor.next_wait_ms(clock.now_utc_ms().as_i64());
+                clock.wait_interval(Duration::from_millis(wait_ms));
             }
-            let wait_ms = supervisor.next_wait_ms(clock.now_utc_ms().as_i64());
-            clock.wait_interval(Duration::from_millis(wait_ms));
-        },
+        }
     }
 }
 
@@ -354,6 +361,7 @@ mod tests {
             cwd: None,
             explicit_instance: None,
             terminal: TerminalMode::Pipe,
+            argv: Vec::new(),
         }
     }
 

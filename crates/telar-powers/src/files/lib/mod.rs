@@ -3,8 +3,9 @@ use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, Error as RusqliteError, OpenFlags, Row, ToSql, TransactionBehavior};
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, ErrorKind, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,6 +17,7 @@ mod identity;
 pub use self::identity::FileIdentity;
 
 const SQLITE_SIDECARS: &[&str] = &["-wal", "-shm", "-journal"];
+const EXECUTABLE_MODE: u32 = 0o755;
 const WRITE_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -43,6 +45,7 @@ pub struct FilesPower {
 #[derive(Clone, Copy)]
 enum PublishMode {
     Replace,
+    ReplaceExecutable,
     Create,
 }
 
@@ -79,6 +82,14 @@ impl FilesPower {
 
     pub fn entry_identity(&self, name: &str) -> Result<FileIdentity, FilesError> {
         identity::entry_identity(&self.root, name)
+    }
+
+    pub fn file_identity(&self, relative: &str) -> Result<FileIdentity, FilesError> {
+        identity::file_identity(&self.root, relative)
+    }
+
+    pub fn real_path(&self, relative: &str) -> Result<PathBuf, FilesError> {
+        identity::real_path(&self.root, relative)
     }
 
     pub fn path_identities(&self, relative: &str) -> Result<BTreeSet<FileIdentity>, FilesError> {
@@ -200,8 +211,17 @@ impl FilesPower {
     }
 
     pub fn replace_string(&self, relative_path: &str, content: &str) -> Result<(), FilesError> {
-        self.publish_string(relative_path, content, PublishMode::Replace)
-            .map(|_| ())
+        self.publish(relative_path, content.as_bytes(), PublishMode::Replace)
+            .map(drop)
+    }
+
+    pub fn replace_executable(
+        &self,
+        relative_path: &str,
+        content: &[u8],
+    ) -> Result<(), FilesError> {
+        self.publish(relative_path, content, PublishMode::ReplaceExecutable)
+            .map(drop)
     }
 
     pub fn ensure_root(&self) -> Result<(), FilesError> {
@@ -414,13 +434,17 @@ impl FilesPower {
     }
 
     pub fn write_new_string(&self, relative_path: &str, content: &str) -> Result<bool, FilesError> {
-        self.publish_string(relative_path, content, PublishMode::Create)
+        self.publish(relative_path, content.as_bytes(), PublishMode::Create)
     }
 
-    fn publish_string(
+    pub fn write_new_bytes(&self, relative_path: &str, content: &[u8]) -> Result<bool, FilesError> {
+        self.publish(relative_path, content, PublishMode::Create)
+    }
+
+    fn publish(
         &self,
         relative_path: &str,
-        content: &str,
+        content: &[u8],
         mode: PublishMode,
     ) -> Result<bool, FilesError> {
         let io_error = |err: io::Error| FilesError::Io {
@@ -434,17 +458,27 @@ impl FilesPower {
             path: relative_path.to_owned(),
         })?;
         let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(io_error)?;
-        temporary.write_all(content.as_bytes()).map_err(io_error)?;
-        if matches!(mode, PublishMode::Replace) {
-            temporary
-                .persist(target)
-                .map_err(|err| io_error(err.error))?;
-            return Ok(true);
-        }
-        match temporary.persist_noclobber(target) {
-            Ok(_) => Ok(true),
-            Err(err) if err.error.kind() == ErrorKind::AlreadyExists => Ok(false),
-            Err(err) => Err(io_error(err.error)),
+        temporary.write_all(content).map_err(io_error)?;
+        match mode {
+            PublishMode::Create => match temporary.persist_noclobber(target) {
+                Ok(_) => Ok(true),
+                Err(err) if err.error.kind() == ErrorKind::AlreadyExists => Ok(false),
+                Err(err) => Err(io_error(err.error)),
+            },
+            PublishMode::ReplaceExecutable => {
+                fs::set_permissions(temporary.path(), Permissions::from_mode(EXECUTABLE_MODE))
+                    .map_err(io_error)?;
+                temporary
+                    .persist(target)
+                    .map_err(|err| io_error(err.error))?;
+                Ok(true)
+            }
+            PublishMode::Replace => {
+                temporary
+                    .persist(target)
+                    .map_err(|err| io_error(err.error))?;
+                Ok(true)
+            }
         }
     }
 

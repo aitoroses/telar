@@ -15,6 +15,7 @@ The context comes from `telar.config.ts` in the working directory, the installat
 | Operator | `telar check` | Verifies `telar.lock`, types, spec admission, scenarios, and open-case compatibility against an existing trail (printing any version delta) (amended 2026-12-01, D2; replaces `telar adopt`) |
 | Operator | `telar host [--once]` | Runs the installation, and creates its home on the first run |
 | Operator | `telar retire <instance>` | Ends every seat through the runner's `end`, unregisters the instance into `_archive` and keeps its trail (amended 2026-12-05, [ADR 0055](0055-telar-retire-ends-an-installation-and-keeps-its-trail.md)) |
+| Operator | `telar upgrade <version>` | Installs a telar release after checking and replaying every instance with it; a running host re-executes the new binary (amended 2026-12-05, [ADR 0058](0058-telar-send-and-telar-upgrade-amend-the-verb-set.md)) |
 | Seat | `telar show` | The seat's debts, cases and messages (`telar.show/1`). With no `TELAR_SEAT`, it shows the host view |
 | Operator | `telar show <query>` | Runs a query the installation declares ([ADR 0038](0038-telar-runs-the-queries-an-installation-declares.md)) read-only on the home's trail and prints its decoded rows. Refused under `TELAR_SEAT`, because a query reads every case |
 | Seat | `telar read <message>` | Prints the message and records the read |
@@ -36,4 +37,4 @@ A terminal gets a rendered view, and a pipe gets JSON. A refusal is `{"code","me
 
 [ADR 0055](0055-telar-retire-ends-an-installation-and-keeps-its-trail.md) adds `telar retire <instance>`, the inverse of registering an instance on a machine.
 
-[ADR 0058](0058-telar-send-and-telar-upgrade-amend-the-verb-set.md) adds `telar send <case> <file>`, a Seat verb that sends a message to a role on a case, and its manual-role sender (`--as`).
+[ADR 0058](0058-telar-send-and-telar-upgrade-amend-the-verb-set.md) adds `telar send <case> <file>`, a Seat verb that sends a message to a role on a case, and its manual-role sender (`--as`). It also adds `telar upgrade <version>`, the one install path for a telar release.

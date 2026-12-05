@@ -10,6 +10,7 @@ mod config_update;
 mod configuration;
 mod context;
 mod draft;
+mod exe_watch;
 mod explore;
 mod files_bridge;
 mod home;
@@ -43,6 +44,7 @@ mod status_all;
 mod suite;
 mod table;
 mod typescript;
+mod upgrade;
 
 use self::build::{BuildArgs, cmd_build, parse_build_args};
 use self::config_check::{cmd_check_all, cmd_check_config};
@@ -64,6 +66,7 @@ use self::send::{SendArgs, cmd_send, parse_send_args};
 use self::show::{ShowArgs, Verb, cmd_show, parse_show_args};
 use self::suite::cmd_test;
 use self::table::OutputFormat;
+use self::upgrade::cmd_upgrade;
 use core::slice;
 use std::env;
 use std::io::{self, Write};
@@ -111,6 +114,7 @@ const HELP: &str = "usage: telar <verb>  (global: -i, --instance <instance>)
   test                       run the installation's scenarios
   replay                     replay the installation's trail
   explore --depth <n>        explore every world the installation's scenarios reach ([--max-states <m>] [--jobs <n>])
+  upgrade <version>          install a telar release after checking and replaying every instance with it
   --version                  print the version";
 
 enum Command {
@@ -121,6 +125,7 @@ enum Command {
     Pause(Option<String>),
     Resume(Option<String>),
     Retire(String),
+    Upgrade(String),
     Build(BuildArgs),
     Context,
     Replay,
@@ -154,6 +159,7 @@ pub(super) struct Streams<'a, O: Write, E: Write> {
 
 pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::Result<ExitCode> {
     let mut cli_env = CliEnv::from_process();
+    cli_env.argv = args.to_vec();
     let mut streams = Streams { out, err };
     match parse_invocation(args) {
         Ok(parsed) => {
@@ -200,6 +206,7 @@ fn dispatch<O: Write, E: Write>(
         Command::Pause(target) => print_line(pause_instance(target.as_deref(), cli_env), streams),
         Command::Resume(target) => print_line(resume_instance(target.as_deref(), cli_env), streams),
         Command::Retire(instance) => cmd_retire(&instance, cli_env, streams),
+        Command::Upgrade(version) => cmd_upgrade(&version, cli_env, streams),
         Command::Context => print_line(describe(cli_env), streams),
         Command::Answer(answer_cmd) => cmd_answer(&answer_cmd, cli_env, streams),
         Command::Send(send_args) => cmd_send(&send_args, cli_env, streams),
@@ -350,6 +357,7 @@ fn validate_instance_flag_target(command: &Command) -> Result<(), String> {
         | Command::Init(_)
         | Command::Use(_)
         | Command::Retire(_)
+        | Command::Upgrade(_)
         | Command::Build(_) => Err(String::from(
             "-i/--instance is not supported with this verb",
         )),
@@ -448,6 +456,10 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             Ok(Command::Retire(instance.to_owned()))
         }
         (Some("retire"), _) => Err(String::from("usage: telar retire <instance>")),
+        (Some("upgrade"), Some(version)) if args.len() == 2 && !version.starts_with('-') => {
+            Ok(Command::Upgrade(version.to_owned()))
+        }
+        (Some("upgrade"), _) => Err(String::from("usage: telar upgrade <version>")),
         (Some("build"), _) => parse_build_args(rest).map(Command::Build),
         (Some("check"), _) => parse_check_args(rest),
         (Some(verb @ ("update" | "test" | "replay")), None) => Ok(bare_verb(verb)),

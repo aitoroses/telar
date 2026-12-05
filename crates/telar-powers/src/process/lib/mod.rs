@@ -5,6 +5,7 @@ pub use self::run::{CommandOutput, CommandRequest};
 use core::fmt;
 use core::time::Duration;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::unix::process::CommandExt;
 pub use std::process::ExitCode;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -167,6 +168,26 @@ impl ProcessPower {
             });
         }
         spawn_verified(executable, args)
+    }
+
+    #[must_use]
+    pub fn exec(&self, executable: &str, args: &[String]) -> ProcessError {
+        if !self
+            .allowed_execs
+            .iter()
+            .any(|cmd| cmd.matches(executable, args))
+        {
+            return ProcessError::CommandNotGranted {
+                executable: executable.to_owned(),
+                args: args.to_vec(),
+            };
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "ProcessPower is the sole A3 process execution boundary"
+        )]
+        let err = Command::new(executable).args(args).exec();
+        spawn_error(executable, &err)
     }
 
     pub fn run_command(&self, req: &CommandRequest) -> Result<CommandOutput, ProcessError> {
