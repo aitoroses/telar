@@ -11,7 +11,7 @@ use telar_core::protocol::{
 };
 use telar_core::world::{GrantIssuer, PowerKind, TimestampMs};
 use telar_powers::clock::ClockPower;
-use telar_powers::files::{FilesError, FilesPower, HeldLock};
+use telar_powers::files::{FileIdentity, FilesError, FilesPower, HeldLock};
 use telar_std::host::{NudgePhase, SeatAddress, TELAR_SEAT_ENV, ToldRecord};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +159,12 @@ pub(super) fn read_env(key: &str) -> Option<String> {
 }
 
 pub(super) const TRAIL_FILE: &str = "trail.sqlite";
+
+pub(super) enum ConfigHome {
+    Absent,
+    Real(FileIdentity),
+    Symlink,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct InstallationHome {
@@ -354,20 +360,45 @@ impl InstallationHome {
         ))
     }
 
-    pub(super) fn archive_overlap(&self, checkout: &Path) -> Result<Option<PathBuf>, String> {
-        let lookup = |dir: &Path| {
-            files_for_dir(dir)?
-                .root_lookup()
-                .map_err(|e| format!("HOME_ERROR: {e}"))
-        };
-        let archived = lookup(&self.config_dir)?.resolved;
-        for kept in [&self.share_dir, &self.state_dir, checkout] {
-            let entries = lookup(kept)?.entries;
-            if entries.iter().any(|entry| entry.starts_with(&archived)) {
-                return Ok(Some(kept.to_path_buf()));
-            }
+    pub(super) fn config_home(&self) -> Result<ConfigHome, String> {
+        let (_, files) = self.config_root_files()?;
+        match files.entry_identity(&self.name) {
+            Ok(identity) => Ok(ConfigHome::Real(identity)),
+            Err(FilesError::NotFound { .. }) => Ok(ConfigHome::Absent),
+            Err(FilesError::SymlinkRejected { .. }) => Ok(ConfigHome::Symlink),
+            Err(e) => Err(format!("HOME_ERROR: {e}")),
         }
-        Ok(None)
+    }
+
+    pub(super) fn kept_under(
+        &self,
+        config_home: &ConfigHome,
+        checkout: &Path,
+    ) -> Result<Option<PathBuf>, String> {
+        let ConfigHome::Real(archived) = config_home else {
+            return Err(format!(
+                "HOME_ERROR: config home {} is not a directory",
+                self.config_dir.display()
+            ));
+        };
+        let home_err = |e: FilesError| format!("HOME_ERROR: {e}");
+        let share = files_for_dir(&self.share_dir)?;
+        let kept = [
+            (
+                self.share_dir.clone(),
+                share.path_identities("").map_err(home_err)?,
+            ),
+            (self.state_dir.clone(), path_identities(&self.state_dir)?),
+            (
+                self.trail_path(),
+                share.path_identities(TRAIL_FILE).map_err(home_err)?,
+            ),
+            (checkout.to_path_buf(), path_identities(checkout)?),
+        ];
+        Ok(kept
+            .into_iter()
+            .find(|(_, identities)| identities.contains(archived))
+            .map(|(path, _)| path))
     }
 
     pub(super) fn is_archived(&self) -> Result<bool, String> {
@@ -766,6 +797,12 @@ fn parse_host_meta(raw: &str) -> Result<HostMeta, String> {
         config_dir: PathBuf::from(dir),
         paused,
     })
+}
+
+fn path_identities(dir: &Path) -> Result<BTreeSet<FileIdentity>, String> {
+    files_for_dir(dir)?
+        .path_identities("")
+        .map_err(|e| format!("HOME_ERROR: {e}"))
 }
 
 pub(super) fn files_for_dir(dir: &Path) -> Result<FilesPower, String> {

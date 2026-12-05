@@ -135,26 +135,77 @@ mod tests {
         assert_eq!(archived(&w).len(), 1);
     }
 
-    #[test]
-    fn retire_refuses_a_config_home_that_holds_the_trail_and_changes_nothing() {
-        let w = World::new("retire-overlap");
-        symlink(&w.xdg[0], &w.xdg[1]).unwrap();
-        write_agent(&w);
-        init(&w, TWO_CASES, " as never");
+    fn host_from(w: &World) {
+        write_agent(w);
+        init(w, TWO_CASES, " as never");
         fs::write(&w.mode, "working").unwrap();
         w.host_once();
-        let (code, out, err) = retire(&w, "acme");
+    }
+
+    fn refused_and_untouched(w: &World) {
+        let trail = w.xdg[1].join("telar/acme/trail.sqlite");
+        let before = fs::read(&trail).unwrap();
+        let (code, out, err) = retire(w, "acme");
         assert_eq!((code, out.as_str()), (1, ""), "{err}");
-        assert!(
-            err.contains("RETIRE_HOME_OVERLAP") && err.contains("cfg/telar/acme"),
-            "{err}"
-        );
-        assert_eq!(host_json(&w).unwrap().get("paused"), None);
-        assert!(archived(&w).is_empty() && ends(&w).is_empty());
-        assert_eq!(listed(&w), json!(["acme"]));
+        assert!(err.contains("RETIRE_HOME_OVERLAP"), "{err}");
+        assert_eq!(host_json(w).unwrap().get("paused"), None);
+        assert!(archived(w).is_empty() && ends(w).is_empty());
+        assert_eq!(fs::read(&trail).unwrap(), before);
+        assert_eq!(listed(w), json!(["acme"]));
         let replay = w.telar().args(["-i", "acme", "replay"]).output().unwrap();
         let replay = String::from_utf8_lossy(&replay.stdout).into_owned();
         assert!(replay.starts_with("REPLAY_OK acme"), "{replay}");
+    }
+
+    #[test]
+    fn retire_refuses_a_data_home_shared_with_the_config_home() {
+        let mut w = World::new("retire-shared");
+        w.xdg[1] = w.xdg[0].clone();
+        host_from(&w);
+        refused_and_untouched(&w);
+    }
+
+    #[test]
+    fn retire_refuses_a_state_home_that_links_into_the_config_home() {
+        let w = World::new("retire-statelink");
+        let inside = config_root(&w).join("acme/state");
+        fs::create_dir_all(&inside).unwrap();
+        symlink(&inside, &w.xdg[2]).unwrap();
+        host_from(&w);
+        refused_and_untouched(&w);
+    }
+
+    #[test]
+    fn retire_refuses_a_checkout_reached_through_a_link_into_the_config_home() {
+        let w = World::new("retire-checkout");
+        host_from(&w);
+        let inside = config_root(&w).join("acme/checkout");
+        fs::rename(&w.dir, &inside).unwrap();
+        symlink(&inside, &w.dir).unwrap();
+        refused_and_untouched(&w);
+        assert!(inside.join("telar.config.ts").is_file());
+    }
+
+    #[test]
+    fn retire_refuses_a_data_home_spelled_through_the_config_home_with_dot_dot() {
+        let mut w = World::new("retire-dotdot");
+        fs::create_dir_all(config_root(&w).join("acme")).unwrap();
+        w.xdg[1] = config_root(&w).join("acme/../../../data");
+        host_from(&w);
+        refused_and_untouched(&w);
+    }
+
+    #[test]
+    fn retire_refuses_a_case_variant_spelling_of_the_config_home() {
+        let mut w = World::new("retire-casevariant");
+        fs::create_dir_all(&w.xdg[0]).unwrap();
+        let variant = w.xdg[0].with_file_name("CFG");
+        if !variant.exists() {
+            return;
+        }
+        w.xdg[1] = variant;
+        host_from(&w);
+        refused_and_untouched(&w);
     }
 
     #[test]
@@ -168,19 +219,31 @@ mod tests {
         fs::create_dir_all(&external).unwrap();
         symlink(&external, &link).unwrap();
         symlink(&link, &w.xdg[1]).unwrap();
-        write_agent(&w);
-        init(&w, TWO_CASES, " as never");
-        fs::write(&w.mode, "working").unwrap();
-        w.host_once();
+        host_from(&w);
         assert!(external.join("telar/acme/trail.sqlite").is_file());
+        refused_and_untouched(&w);
+    }
+
+    #[test]
+    fn retire_refuses_a_config_home_that_is_a_symlink() {
+        let w = World::new("retire-cfglink");
+        host_from(&w);
+        let (home, real) = (config_root(&w).join("acme"), w.xdg[0].join("real-acme"));
+        fs::rename(&home, &real).unwrap();
+        symlink(&real, &home).unwrap();
         let (code, out, err) = retire(&w, "acme");
         assert_eq!((code, out.as_str()), (1, ""), "{err}");
-        assert!(err.contains("RETIRE_HOME_OVERLAP"), "{err}");
-        assert_eq!(host_json(&w).unwrap().get("paused"), None);
+        assert!(
+            err.contains("RETIRE_HOME_OVERLAP") && err.contains("is reached through a symlink"),
+            "{err}"
+        );
+        assert!(
+            fs::symlink_metadata(&home)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert!(archived(&w).is_empty() && ends(&w).is_empty());
-        let replay = w.telar().args(["-i", "acme", "replay"]).output().unwrap();
-        let replay = String::from_utf8_lossy(&replay.stdout).into_owned();
-        assert!(replay.starts_with("REPLAY_OK acme"), "{replay}");
     }
 
     #[test]

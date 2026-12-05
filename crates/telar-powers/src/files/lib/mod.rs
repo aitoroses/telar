@@ -11,9 +11,9 @@ use std::time::Duration;
 use telar_core::world::{Grant, GrantError, PowerKind};
 use thiserror::Error;
 
-mod lookup;
+mod identity;
 
-pub use self::lookup::RootLookup;
+pub use self::identity::FileIdentity;
 
 const SQLITE_SIDECARS: &[&str] = &["-wal", "-shm", "-journal"];
 const WRITE_WAIT: Duration = Duration::from_secs(30);
@@ -77,8 +77,12 @@ impl FilesPower {
         &self.root
     }
 
-    pub fn root_lookup(&self) -> Result<RootLookup, FilesError> {
-        lookup::root_lookup(&self.root)
+    pub fn entry_identity(&self, name: &str) -> Result<FileIdentity, FilesError> {
+        identity::entry_identity(&self.root, name)
+    }
+
+    pub fn path_identities(&self, relative: &str) -> Result<BTreeSet<FileIdentity>, FilesError> {
+        identity::path_identities(&self.root, relative)
     }
 
     pub fn read_to_string(&self, relative_path: &str) -> Result<String, FilesError> {

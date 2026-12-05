@@ -1,3 +1,3 @@
 mod lib;
 
-pub use self::lib::{FilesError, FilesPower, GrantedSqlite, GrantedTx, HeldLock, RootLookup};
+pub use self::lib::{FileIdentity, FilesError, FilesPower, GrantedSqlite, GrantedTx, HeldLock};

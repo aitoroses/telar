@@ -2,7 +2,7 @@ use super::Streams;
 use super::config::HostConfig;
 use super::context::{forget_active, refuse_seat_host};
 use super::draft::{OpenedTrail, TrailMode, close_plugins, fail_err, open_trail_with};
-use super::home::{CliEnv, InstallationHome, PauseState};
+use super::home::{CliEnv, ConfigHome, InstallationHome, PauseState};
 use super::host::{hold_host_lock, load_host_state, mint_clock_power};
 use super::host_runner::{RoutePolicy, end_and_settle_seats};
 use super::refusal::{cli_refusal, render_refusal};
@@ -42,6 +42,10 @@ fn retire<O: Write, E: Write>(
 ) -> Result<(), String> {
     refuse_seat_host(cli_env, "retire").map_err(|r| render_refusal(&r))?;
     let home = InstallationHome::resolve(instance, cli_env).map_err(home_refusal)?;
+    let config_home = home.config_home().map_err(home_refusal)?;
+    if matches!(config_home, ConfigHome::Symlink) {
+        return Err(render_refusal(&home_overlap(&home, None)));
+    }
     let Some(meta) = home.read_host_meta().map_err(home_refusal)? else {
         if home.is_archived().map_err(home_refusal)? {
             return say(streams.out, &format!("RETIRED {instance} (already)"));
@@ -49,10 +53,10 @@ fn retire<O: Write, E: Write>(
         return Err(render_refusal(&unknown_instance(instance)));
     };
     if let Some(kept) = home
-        .archive_overlap(&meta.config_dir)
+        .kept_under(&config_home, &meta.config_dir)
         .map_err(home_refusal)?
     {
-        return Err(render_refusal(&home_overlap(&home, &kept)));
+        return Err(render_refusal(&home_overlap(&home, Some(&kept))));
     }
     let _held = hold_host_lock(&home).map_err(|r| render_refusal(&r))?;
     home.set_paused(PauseState::Paused).map_err(home_refusal)?;
@@ -153,17 +157,18 @@ fn seats_open(instance: &str, open: &[SeatId]) -> Refusal {
     )
 }
 
-fn home_overlap(home: &InstallationHome, kept: &Path) -> Refusal {
+fn home_overlap(home: &InstallationHome, kept: Option<&Path>) -> Refusal {
     let instance = &home.name;
+    let config = home.config_dir.display();
+    let problem = kept.map_or_else(
+        || String::from("is reached through a symlink"),
+        |kept| format!("holds {}, which retire keeps", kept.display()),
+    );
     cli_refusal(
         "RETIRE_HOME_OVERLAP",
+        format!("the config home {config} of {instance} {problem}, so {instance} stays registered"),
         format!(
-            "the config home {} of {instance} holds {}, which retire keeps, so {instance} stays registered",
-            home.config_dir.display(),
-            kept.display()
-        ),
-        format!(
-            "Keep XDG_CONFIG_HOME apart from XDG_DATA_HOME, XDG_STATE_HOME and the config checkout, then run telar retire {instance} again."
+            "Keep XDG_CONFIG_HOME apart from XDG_DATA_HOME, XDG_STATE_HOME and the config checkout, make {config} a real directory, then run telar retire {instance} again."
         ),
     )
 }
