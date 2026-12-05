@@ -234,6 +234,40 @@ function expectObserverErrorCode(fn: () => unknown, code: string): void {
   expect(caught.code).toBe(code);
 }
 
+const checkStubsAt = (sha: string, conclusion: string): readonly Stub[] => [
+  {
+    path: `/repos/acme/api/commits/${sha}/check-runs`,
+    status: 200,
+    body: {
+      check_runs: [
+        {
+          id: sha === "abc1234" ? 1 : 2,
+          name: "build",
+          status: "completed",
+          conclusion,
+          html_url: `https://github.com/acme/api/runs/${sha}`,
+        },
+      ],
+    },
+  },
+  { path: `/repos/acme/api/commits/${sha}/status`, status: 200, body: { statuses: [] } },
+];
+const pullsStub = (list: readonly Record<string, unknown>[]): Stub => ({
+  path: "/repos/acme/api/commits/abc1234/pulls",
+  status: 200,
+  body: list,
+});
+const associatedPullsPath = (page: number) =>
+  `/repos/acme/api/commits/abc1234/pulls?per_page=100&page=${String(page)}`;
+const mergedPull = (number: number, sha: string, mergedAt: string) => ({
+  number,
+  state: "closed",
+  head: { sha: "abc1234deadbeef" },
+  html_url: `https://github.com/acme/api/pull/${String(number)}`,
+  merged_at: mergedAt,
+  merge_commit_sha: sha,
+});
+
 const fixtures = loadFixtures();
 
 describe("std HTTP observers (github-checks and http-status)", () => {
@@ -1853,6 +1887,212 @@ describe("std HTTP observers (github-checks and http-status)", () => {
             ...emptyCheckStubs,
             { path: "/repos/acme/api/commits/abc1234/pulls", status: 500, body: "server error" },
           ]),
+        ),
+      "GITHUB_API_ERROR",
+    );
+  });
+
+  it("reads checks at the latest merged PR's merge commit only when at is merge-commit", () => {
+    const red = "d1dfb07" + "0".repeat(33);
+    const green = "dc9410c" + "1".repeat(33);
+    const run = (
+      params: GithubChecksParams,
+      stubs: readonly Stub[],
+      args: Readonly<Record<string, unknown>> = { head: "abc1234" },
+    ) => {
+      const seen: WorldNetworkRequest[] = [];
+      const observed = githubChecksObserver.dispatch(
+        { check: "ci.green", args, params },
+        netWorld(stubs, seen),
+      );
+      return { observed, paths: seen.map((r) => new URL(r.url).pathname) };
+    };
+    const direct = { owner: "acme", name: "api", required: ["build"] } as const;
+    const headGreen = checkStubsAt("abc1234", "success");
+
+    const omitted = run(direct, headGreen);
+    const explicitHead = run({ ...direct, at: "head" }, headGreen);
+    expect(omitted.observed.ok).toBe(true);
+    expect(explicitHead).toEqual(omitted);
+    expect(omitted.paths.some((path) => path.endsWith("/pulls"))).toBe(false);
+
+    const unmerged = run({ ...direct, at: "merge-commit" }, [
+      ...headGreen,
+      pullsStub([{ number: 7, state: "open", head: { sha: "abc1234deadbeef" } }]),
+    ]);
+    expect(unmerged.observed).toEqual({ ok: null });
+    expect(unmerged.paths).toEqual(["/repos/acme/api/commits/abc1234/pulls"]);
+
+    const redMain = run({ ...direct, at: "merge-commit" }, [
+      ...headGreen,
+      ...checkStubsAt(red, "failure"),
+      pullsStub([mergedPull(68, red, "2026-12-01T10:00:00Z")]),
+    ]);
+    expect(redMain.observed).toEqual({
+      ok: false,
+      evidence: {
+        refs: [
+          { kind: "commit", id: red },
+          { kind: "pull-request", id: "68", url: "https://github.com/acme/api/pull/68" },
+          { kind: "check-run", id: "2", url: `https://github.com/acme/api/runs/${red}` },
+        ],
+      },
+    });
+    expect(redMain.paths).toEqual([
+      "/repos/acme/api/commits/abc1234/pulls",
+      `/repos/acme/api/commits/${red}/check-runs`,
+      `/repos/acme/api/commits/${red}/status`,
+    ]);
+
+    const chosenMergeCommit = (list: readonly Record<string, unknown>[]) =>
+      run({ ...direct, at: "merge-commit" }, [
+        ...checkStubsAt("abc1234", "failure"),
+        ...checkStubsAt(red, "failure"),
+        ...checkStubsAt(green, "success"),
+        pullsStub(list),
+      ]).observed.evidence?.refs?.[0];
+    const greenCommit = { kind: "commit", id: green };
+    expect(
+      chosenMergeCommit([
+        mergedPull(68, red, "2026-12-01T10:00:00Z"),
+        mergedPull(69, green, "2026-12-02T10:00:00Z"),
+        mergedPull(70, "d1dfb07", "2026-12-03T10:00:00Z"),
+        { number: 71, state: "closed", head: { sha: "abc1234deadbeef" }, merge_commit_sha: red },
+      ]),
+    ).toEqual(greenCommit);
+    expect(
+      chosenMergeCommit([
+        mergedPull(69, green, "2026-12-02T10:00:00Z"),
+        mergedPull(68, red, "2026-12-01T10:00:00Z"),
+      ]),
+    ).toEqual(greenCommit);
+    for (const list of [
+      [mergedPull(9, red, "2026-12-02T10:00:00Z"), mergedPull(10, green, "2026-12-02T10:00:00Z")],
+      [mergedPull(10, green, "2026-12-02T10:00:00Z"), mergedPull(9, red, "2026-12-02T10:00:00Z")],
+    ]) {
+      expect(chosenMergeCommit(list)).toEqual(greenCommit);
+    }
+
+    const mergedRed = [
+      ...headGreen,
+      ...checkStubsAt(red, "failure"),
+      pullsStub([mergedPull(68, red, "2026-12-01T10:00:00Z")]),
+    ];
+    const entry = { owner: "acme", name: "api", required: ["build"] } as const;
+    for (const [params, args] of [
+      [{ repo: "api", at: "merge-commit", byRepo: { api: entry } }, { head: "abc1234" }],
+      [
+        { repo: "api", at: "head", byRepo: { api: { ...entry, at: "merge-commit" } } },
+        { head: "abc1234" },
+      ],
+      [
+        { repo: "api", byRepo: { api: entry } },
+        { head: "abc1234", at: "merge-commit" },
+      ],
+      [entry, { head: "abc1234", at: "merge-commit" }],
+    ] satisfies readonly (readonly [GithubChecksParams, Readonly<Record<string, unknown>>])[]) {
+      expect(run(params, mergedRed, args).observed.ok).toBe(false);
+    }
+    expect(
+      run({ repo: "api", at: "merge-commit", byRepo: { api: { ...entry, at: "head" } } }, mergedRed)
+        .observed.ok,
+    ).toBe(true);
+
+    const conflicting = run({ ...direct, at: "merge-commit", failOnMergeConflict: true }, [
+      ...checkStubsAt("abc1234", "action_required"),
+      pullsStub([{ number: 42, state: "open", head: { sha: "abc1234deadbeef" } }]),
+      {
+        path: "/repos/acme/api/pulls/42",
+        status: 200,
+        body: { state: "open", head: { sha: "abc1234deadbeef" }, mergeable: false },
+      },
+    ]);
+    expect(conflicting).toEqual({
+      observed: { ok: null },
+      paths: ["/repos/acme/api/commits/abc1234/pulls"],
+    });
+
+    expect(
+      checkObserver(githubChecksObserver, {
+        params: { ...direct, head: "abc1234", at: "merge-commit" },
+        invalidParams: [
+          { params: { ...direct, at: "merge" }, path: ["at"] },
+          { params: { byRepo: { api: { ...direct, at: true } } }, path: ["byRepo", "api", "at"] },
+          { params: { byRepo: { api: direct }, at: "HEAD" }, path: ["at"] },
+        ],
+        cases: [{ check: "ci.green", args: {}, powers: netWorld(mergedRed), ok: false }],
+      }),
+    ).toEqual([]);
+    expectObserverErrorCode(
+      () => run(direct, headGreen, { head: "abc1234", at: "main" }),
+      "INVALID_OBSERVER_PARAMS",
+    );
+    const nullSeen: WorldNetworkRequest[] = [];
+    expectObserverErrorCode(
+      () =>
+        githubChecksObserver.dispatch(
+          { check: "ci.green", args: { head: "abc1234", at: null }, params: direct },
+          netWorld(headGreen, nullSeen),
+        ),
+      "INVALID_OBSERVER_PARAMS",
+    );
+    expect(nullSeen).toEqual([]);
+    for (const configured of ["head", "merge-commit"] as const) {
+      for (const at of [null, "wrong"]) {
+        const seen: WorldNetworkRequest[] = [];
+        expectObserverErrorCode(
+          () =>
+            githubChecksObserver.dispatch(
+              {
+                check: "ci.green",
+                args: { head: "abc1234", at },
+                params: { ...direct, at: configured },
+              },
+              netWorld(mergedRed, seen),
+            ),
+          "INVALID_OBSERVER_PARAMS",
+        );
+        expect(seen).toEqual([]);
+      }
+    }
+  });
+
+  it("scans every page of associated pull requests before choosing a merge commit", () => {
+    const red = "d1dfb07" + "0".repeat(33);
+    const openPulls = Array.from({ length: 100 }, (_, i) => ({
+      number: i + 1,
+      state: "open",
+      head: { sha: "abc1234deadbeef" },
+    }));
+    const params = { owner: "acme", name: "api", required: ["build"], at: "merge-commit" } as const;
+    const dispatch = (stubs: readonly Stub[]) =>
+      githubChecksObserver.dispatch(
+        { check: "ci.green", args: { head: "abc1234" }, params },
+        netWorld([
+          ...checkStubsAt("abc1234", "success"),
+          ...checkStubsAt(red, "failure"),
+          ...stubs,
+        ]),
+      );
+
+    expect(
+      dispatch([
+        { path: associatedPullsPath(1), status: 200, body: openPulls },
+        {
+          path: associatedPullsPath(2),
+          status: 200,
+          body: [mergedPull(168, red, "2026-12-01T10:00:00Z")],
+        },
+      ]).ok,
+    ).toBe(false);
+    expectObserverErrorCode(
+      () =>
+        dispatch(
+          Array.from({ length: 10 }, (_, i) => ({
+            path: associatedPullsPath(i + 1),
+            status: 200,
+            body: openPulls,
+          })),
         ),
       "GITHUB_API_ERROR",
     );
