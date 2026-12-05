@@ -335,7 +335,7 @@ fn stage_recorded_answer(
         answer,
         authorization: recorded.authorization.cloned(),
     };
-    let case = (recorded.case_id, &proto, &step);
+    let case = (recorded.case_id, proto, &step);
     stage_answer_step(writer, staged, case, facts)
 }
 

@@ -15,4 +15,4 @@ index 3d6cccc..7b2736f 100644
      let needs = (&evidence, proof.as_ref());
      verify_answer_step_needs(
          table,
-         (&proto, &step),
+         (proto, &step),
