@@ -42,6 +42,9 @@ A User decision that lives anywhere else is written into an ADR before work reli
 | CI workflow shape: `push` only on main, main runs keyed by commit, `timeout-minutes` on every job (at most 10 in the workflow that runs on every PR), per-job mise tools, a docs-only skip in every job of that workflow that builds Rust | `just hygiene`: `scripts/ci-lint.sh` | [ADR 0052](docs/adr/0052-ci-workflows-hold-a-fast-shape.md) |
 | Every change deletes what it replaces in the same PR; a second way to do one thing is a defect, also in tooling: a new check is a step inside an existing just recipe, never a new recipe | `just hygiene`: `scripts/just-recipes.sh` (`scripts/just-recipes.txt`); review for code deletions | [ADR 0040](docs/adr/0040-a-change-deletes-what-it-replaces-and-a-second-way-is-a-defect.md) |
 | A Rust test fails at 30 s, half its 60 s limit; `just formal`'s deep runs keep SLOW at 60 s with no termination | `just test`: `.config/nextest.toml` (`slow-timeout`, `[profile.formal]`) | [ADR 0052](docs/adr/0052-ci-workflows-hold-a-fast-shape.md) |
+| Reach a seat by role: `telar send <case>` as your seat or manual role, never a stored thread id or a provider call | The verb (T1); `telar status` shows `holder.thread` for diagnosis only | [ADR 0058](docs/adr/0058-telar-send-and-telar-upgrade-amend-the-verb-set.md) |
+| One install path: `telar upgrade <version>`, which verifies, checks and replays before the swap; the host re-executes on its own | The verb and the host (T2) | [ADR 0058](docs/adr/0058-telar-send-and-telar-upgrade-amend-the-verb-set.md) |
+| A claim carries its evidence: the command and what it showed | Judgment: the reviewer | none (existing practice) |
 
 ## Speed
 

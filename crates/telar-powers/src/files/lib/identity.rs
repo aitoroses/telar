@@ -45,6 +45,28 @@ pub(super) fn entry_identity(root: &Path, name: &str) -> Result<FileIdentity, Fi
     }
 }
 
+pub(super) fn file_identity(root: &Path, relative: &str) -> Result<FileIdentity, FilesError> {
+    let path = root.join(parse_relative_path(relative)?);
+    fs::metadata(&path)
+        .map(|meta| FileIdentity::of(&meta))
+        .map_err(|err| missing_or_io(&err, relative))
+}
+
+pub(super) fn real_path(root: &Path, relative: &str) -> Result<PathBuf, FilesError> {
+    let path = root.join(parse_relative_path(relative)?);
+    fs::canonicalize(&path).map_err(|err| missing_or_io(&err, relative))
+}
+
+fn missing_or_io(err: &io::Error, relative: &str) -> FilesError {
+    if err.kind() == ErrorKind::NotFound {
+        FilesError::NotFound {
+            path: relative.to_owned(),
+        }
+    } else {
+        io_err(err)
+    }
+}
+
 pub(super) fn path_identities(
     root: &Path,
     relative: &str,

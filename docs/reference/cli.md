@@ -8,7 +8,7 @@ Pass instance targeting before the verb.
 
 | Flag | Placement | Behavior |
 | --- | --- | --- |
-| `-i <instance>`, `--instance <instance>`, `--instance=<instance>` | Before the verb | Targets a registered instance from any directory without changing `context.json`. Refused with `--all`, with a positional instance on `pause`/`resume`, and with `init`, `use`, `retire`, `build`, `--version`, or `--help`. |
+| `-i <instance>`, `--instance <instance>`, `--instance=<instance>` | Before the verb | Targets a registered instance from any directory without changing `context.json`. Refused with `--all`, with a positional instance on `pause`/`resume`, and with `init`, `use`, `retire`, `upgrade`, `build`, `--version`, or `--help`. |
 | `--version` | Alone | Prints `telar <version>` and exits `0`. |
 | `-h`, `--help`, `help` | Alone | Prints the verb summary and exits `0`. |
 
@@ -22,7 +22,7 @@ Every context-aware verb resolves its instance by the first match of: `-i`/`--in
 | `XDG_CONFIG_HOME` | `$HOME/.config` | Stores `telar/context.json` and per-instance `telar/<instance>/host.json`. |
 | `XDG_DATA_HOME` | `$HOME/.local/share` | Stores each instance's `telar/<instance>/trail.sqlite` ([Trail](trail.md)). |
 | `XDG_STATE_HOME` | `$HOME/.local/state` | Stores `telar/<instance>/host.lock`, `host.log`, `last-pass.json`, `last-error.json`, `check-errors.json`, `seat-key-errors.json`, `seat-runners.json`, and granted roots. |
-| `XDG_CACHE_HOME` | `$HOME/.cache` | Caches downloaded `github:<owner>/<repo>@<tag>` release assets under `telar/releases/`. |
+| `XDG_CACHE_HOME` | `$HOME/.cache` | Caches downloaded `github:<owner>/<repo>@<tag>` release assets under `telar/releases/`, and telar's own release assets under `telar/releases/telar/v<version>/`. |
 
 ## Instance setup and supervision
 
@@ -75,6 +75,14 @@ telar retire <instance>
 Ends `<instance>` on this machine and keeps its trail ([ADR 0055](../adr/0055-telar-retire-ends-an-installation-and-keeps-its-trail.md)). It holds `host.lock` for the whole run, pauses the instance and prints `PAUSED <instance>`. It then ends every active seat the way `telar host` ends an ended seat: the runner's `end`, then the cleared runner ref, then `seat-closed` on the trail. A manual seat is only closed. It prints `CLOSED <seat>` for each seat it closes. Last, it moves `<config root>/<instance>` to `<config root>/_archive/<instance>-<YYYY-MM-DD>` (with `-2`, `-3` and so on when taken), removes `context.json` if it names the instance, and prints `RETIRED <instance> <archive path>`.
 
 The trail, the state directory and the configuration checkout stay. `telar -i <instance> replay` still reads the trail, and `telar check` or `telar host` in the checkout registers the instance again. A run after success prints `RETIRED <instance> (already)` and exits `0`. The instance is always the argument, and `-i`/`--instance` is refused. Refuses with `RETIRE_SEATS_OPEN` when a runner's `end` fails, leaving the instance paused and registered so that a second run resumes, with `RETIRE_HOME_OVERLAP`, before it pauses anything, when the instance's config home is a symlink or lies on the way to its share directory, trail, state directory or config checkout, by any spelling (a symlink, `..` or a case variant), because it compares filesystem identity and not paths, and with `SEAT_VIEW_REFUSED`, `UNKNOWN_INSTANCE`, `HOST_RUNNING`, or `HOME_ERROR`. See [Multi-instance supervision, pause and resume](host.md#multi-instance-supervision-pause-and-resume), [Seat](../learn/03-roles-seats-and-views.md#seat), and [Trail](../learn/01-why-telar.md#trail).
+
+### `telar upgrade`
+
+```sh
+telar upgrade <version>
+```
+
+Installs telar release `<version>` (`x.y.z` or `vx.y.z`) over the running binary ([ADR 0058](../adr/0058-telar-send-and-telar-upgrade-amend-the-verb-set.md)). When `<version>` is the running version it prints `telar <version> is already installed`, exits `0` and writes nothing. Otherwise it downloads `telar-<target>.tar.gz` and its `.sha256` from the release into `XDG_CACHE_HOME`, checks the sha256, unpacks the binary and requires its `--version` to print `telar <version>`. With the new binary it runs `check --all`, then `-i <instance> replay` for every unpaused registered instance that has a trail. Then it writes the new binary beside the real path of the running one, renames it over that path, and prints `INSTALLED telar <version> at <path>`. Last, it waits up to 2 minutes for every running host to record a pass by `<version>` ([Upgrading telar](host.md#upgrading-telar)) and prints `UPGRADED <old> -> <version>`, with `; no host is running` when none is. Every refusal before the swap leaves the installed binary byte-identical. `-i`/`--instance` is refused. Refuses with `UPGRADE_INVALID_VERSION`, `UPGRADE_UNSUPPORTED_TARGET`, `UPGRADE_DOWNLOAD`, `UPGRADE_CHECKSUM`, `UPGRADE_UNPACK`, `UPGRADE_VERSION_MISMATCH`, `UPGRADE_CHECK_FAILED` or `UPGRADE_REPLAY_FAILED` (naming the instance), `UPGRADE_SWAP`, `UPGRADE_NO_HOST_PASS` (the binary is installed), or `SEAT_VIEW_REFUSED`. See [Installation](../learn/01-why-telar.md#installation) and [Trail](../learn/01-why-telar.md#trail).
 
 ### `telar update`
 

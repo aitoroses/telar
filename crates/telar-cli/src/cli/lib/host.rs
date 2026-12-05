@@ -6,6 +6,7 @@ use super::draft::{
     MaybeSendGate, OpenedTrail, TrailMode, build_send_gate, close_plugins, engine_err, fail_err,
     live_clock, lock_for_write, open_trail_with, send_gate_for_spec,
 };
+use super::exe_watch::ExeWatch;
 use super::home::{
     CHECK_ERRORS, CliEnv, ErrorRecord, HOST_LOCK, InstallationHome, SEAT_KEY_ERRORS,
     check_error_key, files_for_dir, seat_key_error_key, try_lock_host_with_retry,
@@ -163,7 +164,7 @@ pub(super) fn cmd_host<O: Write, E: Write>(
     }
     match mode {
         HostMode::Once => run_once(&loaded.config, &loaded.plugins, &home, streams),
-        HostMode::Loop => run_loop(dir, loaded, &home, streams),
+        HostMode::Loop => run_loop(dir, loaded, (&home, cli_env), streams),
     }
 }
 
@@ -210,7 +211,7 @@ pub(super) fn reload_if_changed(
 fn run_loop<O: Write, E: Write>(
     dir: &Path,
     mut loaded: LoadedHost,
-    home: &InstallationHome,
+    (home, cli_env): (&InstallationHome, &CliEnv),
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
     let clock = match mint_clock_power() {
@@ -218,7 +219,11 @@ fn run_loop<O: Write, E: Write>(
         Err(msg) => return fail_err(streams.err, &msg),
     };
     let mut reports = SourceReports::default();
+    let mut watch = ExeWatch::start(&cli_env.argv);
     loop {
+        if let Some(watch) = watch.as_mut() {
+            watch.reexec_if_replaced(streams.err)?;
+        }
         if let Err(msg) = reload_if_changed(dir, home, &mut loaded) {
             return fail_err(streams.err, &msg);
         }

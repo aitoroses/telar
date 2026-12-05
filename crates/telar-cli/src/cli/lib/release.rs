@@ -9,6 +9,8 @@ use telar_powers::network::{HttpRequest, HttpResponse, NetworkPower};
 
 const MODULE: &str = "installation.mjs";
 const TYPES: &str = "installation.d.mts";
+const TEXT_BODY_BYTES: usize = 4 * 1024 * 1024;
+const TEXT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CachePolicy {
@@ -106,9 +108,18 @@ impl<'a> GitHubRelease<'a> {
 }
 
 fn download_https_text(url: &str) -> Result<String, String> {
+    String::from_utf8(download_https(url, TEXT_BODY_BYTES, TEXT_TIMEOUT)?)
+        .map_err(|_utf8| String::from("non-UTF-8 response body"))
+}
+
+pub(super) fn download_https(
+    url: &str,
+    max_body_bytes: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
     let mut current = url.to_owned();
     for _ in 0..5 {
-        let resp = fetch_https_once(&current)?;
+        let resp = fetch_https_once(&current, max_body_bytes, timeout)?;
         if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) {
             let Some(loc) = resp.header("location") else {
                 return Err(format!("HTTP {} without Location header", resp.status()));
@@ -119,12 +130,16 @@ fn download_https_text(url: &str) -> Result<String, String> {
         if !resp.is_success() {
             return Err(format!("HTTP status {}", resp.status()));
         }
-        return Ok(resp.body().to_owned());
+        return Ok(resp.body_bytes().to_vec());
     }
     Err(String::from("too many redirects"))
 }
 
-fn fetch_https_once(url: &str) -> Result<HttpResponse, String> {
+fn fetch_https_once(
+    url: &str,
+    max_body_bytes: usize,
+    timeout: Duration,
+) -> Result<HttpResponse, String> {
     let (authority, path) = parse_https_url(url)?;
     let prefix = path.split_once('?').map_or(path, |(p, _)| p).to_owned();
     let origin = AllowedOrigin::new(
@@ -142,7 +157,8 @@ fn fetch_https_once(url: &str) -> Result<HttpResponse, String> {
         .map_err(|err| err.to_string())?;
     let network = NetworkPower::from_grant(grant).map_err(|err| err.to_string())?;
     let req = HttpRequest::new(NetworkScheme::Https, authority, HttpMethod::Get, path)
-        .with_timeout(Duration::from_secs(30));
+        .with_timeout(timeout)
+        .with_max_body_bytes(max_body_bytes);
     network.request(&req).map_err(|err| err.to_string())
 }
 

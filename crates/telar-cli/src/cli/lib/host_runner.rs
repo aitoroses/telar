@@ -50,21 +50,25 @@ pub(super) struct EndRequest<'a> {
     pub options: &'a BTreeMap<String, ExactJson>,
 }
 
+pub(super) fn granted_process(executable: &str, args: &[String]) -> Result<ProcessPower, String> {
+    let allowed = AllowedCommand::new(executable, args.to_vec())
+        .map_err(|e| format!("invalid command {executable:?}: {e}"))?;
+    let kind = PowerKind::Process {
+        allowed_execs: vec![allowed],
+    };
+    let grant = GrantIssuer::new(vec![kind.clone()])
+        .issue(kind)
+        .map_err(|e| e.to_string())?;
+    ProcessPower::from_grant(grant).map_err(|e| e.to_string())
+}
+
 fn run_granted_command(
     executable: &str,
     args: &[String],
     cwd: &Path,
     stdin: &str,
 ) -> Result<CommandOutput, String> {
-    let allowed = AllowedCommand::new(executable, args.to_vec())
-        .map_err(|e| format!("CHECK_ERROR: invalid command {executable:?}: {e}"))?;
-    let kind = PowerKind::Process {
-        allowed_execs: vec![allowed],
-    };
-    let grant = GrantIssuer::new(vec![kind.clone()])
-        .issue(kind)
-        .map_err(|e| format!("CHECK_ERROR: {e}"))?;
-    let power = ProcessPower::from_grant(grant).map_err(|e| format!("CHECK_ERROR: {e}"))?;
+    let power = granted_process(executable, args).map_err(|e| format!("CHECK_ERROR: {e}"))?;
     let req = CommandRequest::new(executable, args.to_vec())
         .with_cwd(cwd.to_path_buf())
         .with_stdin(stdin);

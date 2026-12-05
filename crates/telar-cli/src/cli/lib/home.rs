@@ -66,10 +66,12 @@ pub(super) enum RegisteredEntry {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct LastPassRecord {
-    last_pass_at: i64,
+pub(super) struct LastPassRecord {
+    pub last_pass_at: i64,
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +115,7 @@ pub(super) struct CliEnv {
     pub cwd: Option<PathBuf>,
     pub explicit_instance: Option<String>,
     pub terminal: TerminalMode,
+    pub argv: Vec<String>,
 }
 
 impl CliEnv {
@@ -130,6 +133,7 @@ impl CliEnv {
             } else {
                 TerminalMode::Pipe
             },
+            argv: Vec::new(),
         }
     }
 
@@ -541,7 +545,7 @@ impl InstallationHome {
             .map_err(|e| format!("STATE_ERROR: {e}"))
     }
 
-    pub(super) fn read_last_pass(&self) -> Result<Option<TimestampMs>, String> {
+    pub(super) fn read_last_pass(&self) -> Result<Option<LastPassRecord>, String> {
         let state = self.state_files()?;
         if !state
             .probe_exists(LAST_PASS)
@@ -552,15 +556,16 @@ impl InstallationHome {
         let raw = state
             .read_to_string(LAST_PASS)
             .map_err(|e| format!("STATE_ERROR: {e}"))?;
-        let rec: LastPassRecord = serde_json::from_str(&raw)
-            .map_err(|e| format!("STATE_ERROR: invalid {LAST_PASS}: {e}"))?;
-        Ok(Some(TimestampMs::new(rec.last_pass_at)))
+        serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|e| format!("STATE_ERROR: invalid {LAST_PASS}: {e}"))
     }
 
     pub(super) fn write_last_pass(&self, at: TimestampMs) -> Result<(), String> {
         let state = self.state_files()?;
         let rec = LastPassRecord {
             last_pass_at: at.as_i64(),
+            version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         };
         let text = format!(
             "{}\n",
@@ -849,11 +854,12 @@ fn resolve_xdg(
 
 #[cfg(test)]
 mod tests {
-    use super::{CliEnv, InstallationHome, PauseState, RegisteredEntry, TerminalMode};
+    use super::{CliEnv, InstallationHome, LAST_PASS, PauseState, RegisteredEntry, TerminalMode};
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use std::path::Path;
+    use telar_core::world::TimestampMs;
     use telar_scratch::scratch;
 
     fn test_env(root: &Path) -> CliEnv {
@@ -866,6 +872,7 @@ mod tests {
             cwd: None,
             explicit_instance: None,
             terminal: TerminalMode::Pipe,
+            argv: Vec::new(),
         }
     }
 
@@ -904,6 +911,22 @@ mod tests {
             &found[2],
             RegisteredEntry::Invalid { home, .. } if home.name == "corrupt"
         ));
+    }
+
+    #[test]
+    fn last_pass_carries_the_host_version_and_old_records_still_parse() {
+        let root = scratch("home-last-pass").unwrap();
+        let home = InstallationHome::resolve("alpha", &test_env(&root)).unwrap();
+        home.ensure_created(&root.join("checkout")).unwrap();
+        home.write_last_pass(TimestampMs::new(7)).unwrap();
+        let record = home.read_last_pass().unwrap().unwrap();
+        assert_eq!(record.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        home.state_files()
+            .unwrap()
+            .replace_string(LAST_PASS, "{\"lastPassAt\": 1}\n")
+            .unwrap();
+        let old = home.read_last_pass().unwrap().unwrap();
+        assert_eq!((old.last_pass_at, old.version), (1, None));
     }
 
     #[test]

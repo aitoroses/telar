@@ -1,12 +1,13 @@
 mod http;
 
+use core::str;
 use core::time::Duration;
 use telar_core::world::{AllowedOrigin, Grant, GrantError, HttpMethod, NetworkScheme, PowerKind};
 use thiserror::Error;
 use ureq::http::Response as UreqResponse;
 
 pub const DEFAULT_NETWORK_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_HTTPS_BODY_BYTES: u64 = 4 * 1024 * 1024;
+const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum NetworkError {
@@ -38,6 +39,7 @@ pub struct HttpRequest {
     headers: Vec<(String, String)>,
     body: Option<String>,
     timeout: Duration,
+    max_body_bytes: usize,
 }
 
 impl HttpRequest {
@@ -56,6 +58,7 @@ impl HttpRequest {
             headers: Vec::new(),
             body: None,
             timeout: DEFAULT_NETWORK_TIMEOUT,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
         }
     }
 
@@ -81,6 +84,17 @@ impl HttpRequest {
     pub const fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    #[must_use]
+    pub const fn with_max_body_bytes(mut self, limit: usize) -> Self {
+        self.max_body_bytes = limit;
+        self
+    }
+
+    #[must_use]
+    pub const fn max_body_bytes(&self) -> usize {
+        self.max_body_bytes
     }
 
     #[must_use]
@@ -123,11 +137,11 @@ impl HttpRequest {
 pub struct HttpResponse {
     status: u16,
     headers: Vec<(String, String)>,
-    body: String,
+    body: Vec<u8>,
 }
 
 impl HttpResponse {
-    pub(super) const fn new(status: u16, headers: Vec<(String, String)>, body: String) -> Self {
+    pub(super) const fn new(status: u16, headers: Vec<(String, String)>, body: Vec<u8>) -> Self {
         Self {
             status,
             headers,
@@ -153,8 +167,14 @@ impl HttpResponse {
             .map(|(_, v)| v.as_str())
     }
 
+    pub fn body(&self) -> Result<&str, NetworkError> {
+        str::from_utf8(&self.body).map_err(|_utf8| NetworkError::InvalidResponse {
+            message: String::from("non-UTF-8 HTTP response body"),
+        })
+    }
+
     #[must_use]
-    pub fn body(&self) -> &str {
+    pub fn body_bytes(&self) -> &[u8] {
         &self.body
     }
 
@@ -246,8 +266,8 @@ fn send_https(req: &HttpRequest) -> Result<HttpResponse, NetworkError> {
     let body = response
         .body_mut()
         .with_config()
-        .limit(MAX_HTTPS_BODY_BYTES)
-        .read_to_string()
+        .limit(u64::try_from(req.max_body_bytes).unwrap_or(u64::MAX))
+        .read_to_vec()
         .map_err(|err| NetworkError::Io {
             message: err.to_string(),
         })?;
