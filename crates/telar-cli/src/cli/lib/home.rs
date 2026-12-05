@@ -355,16 +355,16 @@ impl InstallationHome {
     }
 
     pub(super) fn archive_overlap(&self, checkout: &Path) -> Result<Option<PathBuf>, String> {
-        let canonical = |dir: &Path| {
+        let lookup = |dir: &Path| {
             files_for_dir(dir)?
-                .canonical_root()
+                .root_lookup()
                 .map_err(|e| format!("HOME_ERROR: {e}"))
         };
-        let archived = canonical(&self.config_dir)?;
+        let archived = lookup(&self.config_dir)?.resolved;
         for kept in [&self.share_dir, &self.state_dir, checkout] {
-            let kept = canonical(kept)?;
-            if kept.starts_with(&archived) {
-                return Ok(Some(kept));
+            let entries = lookup(kept)?.entries;
+            if entries.iter().any(|entry| entry.starts_with(&archived)) {
+                return Ok(Some(kept.to_path_buf()));
             }
         }
         Ok(None)

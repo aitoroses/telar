@@ -11,6 +11,10 @@ use std::time::Duration;
 use telar_core::world::{Grant, GrantError, PowerKind};
 use thiserror::Error;
 
+mod lookup;
+
+pub use self::lookup::RootLookup;
+
 const SQLITE_SIDECARS: &[&str] = &["-wal", "-shm", "-journal"];
 const WRITE_WAIT: Duration = Duration::from_secs(30);
 
@@ -73,8 +77,8 @@ impl FilesPower {
         &self.root
     }
 
-    pub fn canonical_root(&self) -> Result<PathBuf, FilesError> {
-        Ok(canonical_root_if_present(&self.root)?.unwrap_or_else(|| self.root.clone()))
+    pub fn root_lookup(&self) -> Result<RootLookup, FilesError> {
+        lookup::root_lookup(&self.root)
     }
 
     pub fn read_to_string(&self, relative_path: &str) -> Result<String, FilesError> {

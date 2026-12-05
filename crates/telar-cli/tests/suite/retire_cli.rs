@@ -158,6 +158,32 @@ mod tests {
     }
 
     #[test]
+    fn retire_refuses_a_config_home_on_the_trail_lookup_path_and_changes_nothing() {
+        let w = World::new("retire-alias");
+        let (link, external) = (
+            config_root(&w).join("acme/data"),
+            w.dir.parent().unwrap().join("external"),
+        );
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        fs::create_dir_all(&external).unwrap();
+        symlink(&external, &link).unwrap();
+        symlink(&link, &w.xdg[1]).unwrap();
+        write_agent(&w);
+        init(&w, TWO_CASES, " as never");
+        fs::write(&w.mode, "working").unwrap();
+        w.host_once();
+        assert!(external.join("telar/acme/trail.sqlite").is_file());
+        let (code, out, err) = retire(&w, "acme");
+        assert_eq!((code, out.as_str()), (1, ""), "{err}");
+        assert!(err.contains("RETIRE_HOME_OVERLAP"), "{err}");
+        assert_eq!(host_json(&w).unwrap().get("paused"), None);
+        assert!(archived(&w).is_empty() && ends(&w).is_empty());
+        let replay = w.telar().args(["-i", "acme", "replay"]).output().unwrap();
+        let replay = String::from_utf8_lossy(&replay.stdout).into_owned();
+        assert!(replay.starts_with("REPLAY_OK acme"), "{replay}");
+    }
+
+    #[test]
     fn retire_refuses_a_seat_an_unknown_instance_and_a_running_host_and_changes_nothing() {
         let w = hosted("retire-refusals");
         let seat = w
