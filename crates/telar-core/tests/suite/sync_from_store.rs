@@ -432,6 +432,19 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_on_a_fork_never_appends_to_its_parent() {
+        let v1 = versioned_spec(2, "finish");
+        let (shared, case_id, _, worker) = seed_store(&v1);
+        let base = open_memory(shared.snapshot(), 300);
+        let before = base.store().entries().to_vec();
+        let mut forked = fork_memory(&base, Vec::new());
+        drop(submit_choice(&mut forked, &case_id, &worker, "Retry"));
+        assert!(forked.store().entries().len() > before.len());
+        assert_eq!(base.store().entries(), before.as_slice());
+        assert_same_engine_state(&base, &open_memory(shared.snapshot(), 300));
+    }
+
+    #[test]
     fn a_fork_refuses_a_suffix_that_does_not_extend_the_parent_trail() {
         let v1 = versioned_spec(2, "finish");
         let (shared, _, _, _) = seed_store(&v1);
