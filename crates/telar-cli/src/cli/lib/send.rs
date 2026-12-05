@@ -17,7 +17,7 @@ use telar_core::protocol::{
     CaseId, DataMap, ExactJson, MessageKindName, RoleName, parse_exact_json,
 };
 use telar_core::seat::{SeatId, SeatLabels};
-use telar_core::trail::{Entry, Fact};
+use telar_core::trail::{Entry, Fact, FactId};
 use telar_powers::process::ExitCode;
 use telar_scenario::plugin::PluginHost;
 
@@ -255,17 +255,31 @@ fn report(
         .map(Entry::id)
         .ok_or_else(|| String::from("TRAIL_ERROR: the send recorded no message"))?;
     let mut lines = vec![format!("{word} {message} to {to} on {case_id}")];
-    lines.extend(entries.iter().filter_map(|entry| {
-        if let Fact::MessageDelivered(delivery) = entry.fact()
-            && delivery.message() == message
-        {
-            Some(format!("DELIVERED {}", delivery.seat_id()))
-        } else {
-            None
-        }
-    }));
+    lines.extend(
+        entries
+            .iter()
+            .filter_map(|entry| seat_line(entry.fact(), message)),
+    );
     if lines.len() == 1 {
         lines.push(String::from("PENDING"));
     }
     Ok(lines.join("\n"))
+}
+
+fn seat_line(fact: &Fact, message: &FactId) -> Option<String> {
+    if let Fact::MessageDelivered(delivery) = fact
+        && delivery.message() == message
+    {
+        return Some(format!("DELIVERED {}", delivery.seat_id()));
+    }
+    if let Fact::MessageWithheld {
+        message: withheld,
+        seat_id,
+        ..
+    } = fact
+        && withheld == message
+    {
+        return Some(format!("WITHHELD {seat_id}"));
+    }
+    None
 }

@@ -77,13 +77,46 @@ esac
         w.mode.parent().unwrap().to_path_buf()
     }
 
+    fn gated() -> String {
+        INSTALLATION
+            .replace("  root: \"work\",", "  hooks: { send: \"acme.send\" },\n  root: \"work\",")
+            .replace(
+                "runners: [fake],",
+                "runners: [fake], fills: { \"hook:acme.send\": (a) => (a.rendered === \"blocked\" || a.seat.labels.rung === \"strong\" ? { allow: false, reason: \"declined\" } : { allow: true }) },",
+            )
+    }
+
+    fn two_rungs(text: &str) -> String {
+        let rung = |name: &str, variant: &str| {
+            format!(
+                r#"{{ name: "{name}", from: "open", to: "review", needs: [{{ kind: "answer", roles: ["writer"], shape: "pick", variants: ["{variant}"], seatLabel: {{ key: "rung", values: ["{name}"] }} }}], then: [] }},"#
+            )
+        };
+        text.replace(
+            r#"writer: { view: "all" }"#,
+            r#"writer: { view: "all", seatLabels: { rung: ["cheap", "strong"] } }"#,
+        )
+        .replace(
+            "    empty: {",
+            "    pick: { kind: \"union\", tag: \"_tag\", variants: { Cheap: { kind: \"struct\", fields: {} }, Strong: { kind: \"struct\", fields: {} } } },\n    empty: {",
+        )
+        .replace(
+            r#"{ name: "draft", from: "open", to: "review", needs: [{ kind: "answer", roles: ["writer"], shape: "empty" }], then: [] },"#,
+            &(rung("cheap", "Cheap") + &rung("strong", "Strong")),
+        )
+    }
+
     fn hosted(tag: &str) -> World {
+        hosted_with(tag, INSTALLATION)
+    }
+
+    fn hosted_with(tag: &str, installation: &str) -> World {
         let w = World::new(tag);
         let agent = w.bin.join("fake-agent");
         let body = AGENT.replace("$ROOT", &root(&w).display().to_string());
         fs::write(&agent, body).unwrap();
         fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(w.dir.join("installation.js"), INSTALLATION).unwrap();
+        fs::write(w.dir.join("installation.js"), installation).unwrap();
         w.telar()
             .args(["init", "./installation.js"])
             .assert()
@@ -132,10 +165,24 @@ export default installation.config({ name: "acme", initialCases: [{ kind: "open"
         out.stdout.split(' ').nth(1).unwrap().to_owned()
     }
 
-    fn unread(w: &World, seat: &str) -> Vec<(String, String)> {
+    fn shown(w: &World, seat: &str) -> Value {
         let out = run(w, Some(seat), &["show"]);
-        let shown: Value = serde_json::from_str(&out.stdout).unwrap();
+        serde_json::from_str(&out.stdout).unwrap()
+    }
+
+    fn delivery(w: &World, seat: &str, id: &str) -> Value {
+        let shown = shown(w, seat);
         shown["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["message"] == id)
+            .unwrap()["delivery"]
+            .clone()
+    }
+
+    fn unread(w: &World, seat: &str) -> Vec<(String, String)> {
+        shown(w, seat)["messages"]
             .as_array()
             .unwrap()
             .iter()
@@ -334,6 +381,45 @@ export default installation.config({ name: "acme", initialCases: [{ kind: "open"
         }
         assert!(trail(&w) == before);
         assert_eq!(seat_roles(&w), ["writer"]);
+        assert_replays(&w);
+    }
+
+    #[test]
+    fn a_seat_the_send_hook_declines_is_reported_withheld() {
+        let w = hosted_with("send-withheld", &gated());
+        fs::write(
+            w.dir.join("b.json"),
+            r#"{"to":"writer","kind":"brief","payload":{"text":"blocked"}}"#,
+        )
+        .unwrap();
+        let out = send(&w, &["b.json", "--as", "chief"]);
+        let id = sent_id(&out);
+        assert_eq!(
+            out.stdout,
+            format!("SENT {id} to writer on c-000001\nWITHHELD s-000001\n")
+        );
+        assert_eq!(delivery(&w, "s-000001", &id), "withheld");
+        assert_replays(&w);
+    }
+
+    #[test]
+    fn a_send_reports_each_seat_it_delivered_to_or_withheld_from() {
+        let w = hosted_with("send-delivered-withheld", &two_rungs(&gated()));
+        let out = send(&w, &["w.json", "--as", "chief"]);
+        let id = sent_id(&out);
+        let mut expected = vec![format!("SENT {id} to writer on c-000001")];
+        for seat in ["s-000001", "s-000002"] {
+            let (word, state) = match shown(&w, seat)["seat"]["labels"]["rung"].as_str() {
+                Some("strong") => ("WITHHELD", "withheld"),
+                rung => {
+                    assert_eq!(rung, Some("cheap"));
+                    ("DELIVERED", "delivered")
+                }
+            };
+            expected.push(format!("{word} {seat}"));
+            assert_eq!(delivery(&w, seat, &id), state);
+        }
+        assert_eq!(out.stdout, expected.join("\n") + "\n");
         assert_replays(&w);
     }
 }

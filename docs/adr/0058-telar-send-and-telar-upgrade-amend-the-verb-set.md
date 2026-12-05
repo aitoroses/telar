@@ -18,7 +18,7 @@ The engine records a direct message to a role on a case and delivers it to every
 2. **The engine decides.** The verb calls `Engine::send_message` and nothing else writes the message. The engine checks the role, the kind and the payload, the send hook gates each delivery, and a role with no seat yet gets the message when a seat binds.
 3. **The sender** is the seat that resolves as ADR 0051 §3 says: `TELAR_SEAT`, then the identity a runner declared, then `--seat`. The case must admit that seat. A seat sends as itself, so `--as` beside a seat is refused with `SENDER_CONFLICT`.
 4. **With no seat, `--as <role>` names a manual role.** The role must be `manual: true` in the configuration's seating, or the verb refuses with `NOT_A_MANUAL_ROLE`. With no seat and no `--as`, it refuses with `SENDER_REQUIRED`. Both fixes name the manual roles. A role that a runner seats is never sent as from outside. The verb reuses the role's active seat for that case's binding, or binds one with the host's own function (`bind_configured_seat`), which the host's pass also calls.
-5. **Output.** `SENT <message> to <role> on <case>`, then `DELIVERED <seat>` for each seat that received it, or `PENDING` when none holds the role yet.
+5. **Output.** `SENT <message> to <role> on <case>`, then `DELIVERED <seat>` for each seat that received it and `WITHHELD <seat>` for each seat the send hook declined, or `PENDING` when none holds the role yet.
 6. **`--dry-run`** runs the same checks, binding and send hook, prints `DRY_RUN` in place of `SENT`, and writes nothing to the trail.
 
 ## Consequences

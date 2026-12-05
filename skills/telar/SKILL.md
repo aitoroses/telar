@@ -89,7 +89,7 @@ The host gives your seat `TELAR_SEAT`. Every verb below reads it. If `TELAR_SEAT
    telar answer "$CASE" answer.json
    ```
 
-To tell a role on a case something, write `{"to": <role>, "kind": <message kind>, "payload": {...}}` to a file and run `telar send <case> <file>`. It reaches whichever seat holds that role, through every rotation of its thread, so never reach a seat by its thread id. It prints `SENT <message> to <role> on <case>`, then `DELIVERED <seat>` per seat, or `PENDING` until a seat binds. With no seat, add `--as <role>` with a role that seating marks `manual: true`. `--dry-run` writes nothing.
+To tell a role on a case something, write `{"to": <role>, "kind": <message kind>, "payload": {...}}` to a file and run `telar send <case> <file>`. It reaches whichever seat holds that role, through every rotation of its thread, so never reach a seat by its thread id. It prints `SENT <message> to <role> on <case>`, then `DELIVERED <seat>` or `WITHHELD <seat>` (the send hook declined it) per seat, or `PENDING` until a seat binds. With no seat, add `--as <role>` with a role that seating marks `manual: true`. `--dry-run` writes nothing.
 
 ## Plugins
 

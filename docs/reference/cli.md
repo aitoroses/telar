@@ -160,7 +160,7 @@ Sends a message to a role on case `<case>`. `<file>` (or `-` for stdin) is `{"to
 
 The sender is the seat that resolves from `TELAR_SEAT`, a runner's identity, or `--seat`, and the case must admit it. With no seat, `--as <role>` sends as a role that `seating` marks `manual: true`, reusing that role's active seat for the case or binding one as the host does.
 
-- Without `--dry-run`: records the message and prints `SENT <message> to <role> on <case>`, then `DELIVERED <seat>` for each seat that received it, or `PENDING` when no seat holds the role yet.
+- Without `--dry-run`: records the message and prints `SENT <message> to <role> on <case>`, then `DELIVERED <seat>` for each seat that received it and `WITHHELD <seat>` for each seat the send hook declined, or `PENDING` when no seat holds the role yet.
 - With `--dry-run`: runs the same checks, binding and send hook, prints the same lines with `DRY_RUN` in place of `SENT`, and writes nothing.
 
 ```sh
