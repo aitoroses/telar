@@ -454,7 +454,8 @@ split AS (
   FROM answered a JOIN turns t ON t.turn = a.turn
 ),
 seats AS (
-  SELECT DISTINCT s.seat FROM split s JOIN lineage l ON l.case_id = s.case_id
+  SELECT DISTINCT json_extract(a.payload, '$.seat_id') AS seat
+  FROM facts a JOIN lineage l ON l.case_id = a.case_id WHERE a.kind = 'answer-recorded'
 ),
 spent AS (
   SELECT CASE WHEN s.case_id = :case THEN 'case' ELSE 'descendants' END AS share,
@@ -477,7 +478,8 @@ ORDER BY CASE p.share WHEN 'case' THEN 0 WHEN 'descendants' THEN 1 ELSE 2 END, r
 /**
  * Spend on one case and its descendants by share, role and seat, from `work-recorded` turns.
  * A turn counts for the cases its seat answered between its start and 60 s after its end,
- * split evenly across them. Each such seat's turns that answered nothing are `unattributed`.
+ * split evenly across them. Every seat that answered in the lineage, at any time, has its turns
+ * that answered nothing reported as `unattributed`.
  */
 export const caseSpend: Query<CaseSpendRow, { readonly case: QueryArg<string> }> = defineQuery({
   name: "case-spend",

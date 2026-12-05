@@ -169,6 +169,8 @@ const answer = (seat: string, id: string, at: number): Fact => ({
 
 const LEAD = "s-000001";
 const BUILDER = "s-000002";
+const REVIEWER = "s-000003";
+const IDLE = "s-000004";
 
 const spendFacts: readonly Fact[] = [
   opened("c-000010", null),
@@ -177,6 +179,8 @@ const spendFacts: readonly Fact[] = [
   opened("c-000020", null),
   bound(LEAD, "lead"),
   bound(BUILDER, "builder"),
+  bound(REVIEWER, "reviewer"),
+  bound(IDLE, "lead"),
   turn(LEAD, 0, 10, 1),
   answer(LEAD, "c-000010", 5),
   turn(LEAD, 100, 110, 1),
@@ -189,6 +193,9 @@ const spendFacts: readonly Fact[] = [
   answer(BUILDER, "c-000011", 469),
   turn(BUILDER, 500, 510, 16),
   answer(BUILDER, "c-000011", 571),
+  turn(REVIEWER, 600, 610, 2),
+  answer(REVIEWER, "c-000011", 700),
+  turn(IDLE, 800, 810, 32),
 ];
 
 const spend = (share: string, role: string, seat: string, turns: number, usd: number) => ({
@@ -280,6 +287,7 @@ describe("std queries", () => {
       spend("descendants", "builder", BUILDER, 2, 12),
       spend("unattributed", "builder", BUILDER, 1, 16),
       spend("unattributed", "lead", LEAD, 1, 0),
+      spend("unattributed", "reviewer", REVIEWER, 1, 2),
     ];
     const fixture = {
       select: trail(spendFacts),
@@ -290,7 +298,7 @@ describe("std queries", () => {
     expect(checkQuery(caseSpend, fixture)).toEqual([]);
   });
 
-  it("case-spend conserves the trail's spend across every case plus each seat's unattributed", () => {
+  it("case-spend conserves the trail's spend with each answering seat's unattributed and the never-answering seats", () => {
     const select = trail(spendFacts);
     const ids = ["c-000010", "c-000011", "c-000012", "c-000020"];
     const all = ids.flatMap((id) =>
@@ -302,7 +310,14 @@ describe("std queries", () => {
     const attributed = all
       .filter((row) => row.share === "case")
       .reduce((sum, row) => sum + row.usd, 0);
+    const never = select(
+      `SELECT SUM(json_extract(w.payload, '$.evidence.readings.usd')) AS usd FROM facts w
+       WHERE w.kind = 'work-recorded' AND NOT EXISTS (SELECT 1 FROM facts a
+         WHERE a.kind = 'answer-recorded' AND json_extract(a.payload, '$.seat_id') = json_extract(w.payload, '$.seat_id'))`,
+      {},
+    );
+    expect(never).toEqual([{ usd: 32 }]);
     const total = [...unattributed.values()].reduce((sum, usd) => sum + usd, attributed);
-    expect(total).toBe(30);
+    expect(total + 32).toBe(64);
   });
 });
