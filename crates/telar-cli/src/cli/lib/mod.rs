@@ -1,7 +1,12 @@
 mod actions;
 mod build;
 mod config;
+mod config_check;
 mod config_imports;
+mod config_init;
+mod config_modules;
+mod config_types;
+mod config_update;
 mod configuration;
 mod context;
 mod draft;
@@ -38,7 +43,9 @@ mod table;
 mod typescript;
 
 use self::build::{BuildArgs, cmd_build, parse_build_args};
-use self::configuration::{cmd_check_all, cmd_check_config, cmd_init, cmd_update};
+use self::config_check::{cmd_check_all, cmd_check_config};
+use self::config_init::cmd_init;
+use self::config_update::cmd_update;
 use self::context::{
     Context, describe, pause_instance, resume_instance, seat_address, use_instance,
 };

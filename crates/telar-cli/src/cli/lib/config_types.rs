@@ -1,0 +1,128 @@
+use super::config_modules::CollectedModule;
+use super::release::{CachePolicy, GitHubRelease, telar_cache};
+use super::sdk::{PathMapping, TYPES_DIR, add_sdk_types, materialize_sdk_types};
+use super::typescript::{TS_CONFIG, TSRS_VERSION, check_types};
+use super::{grant_for_path, normalize_lexical};
+use core::str;
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+use std::path::Path;
+use telar_core::protocol::sha256_hex;
+use telar_powers::files::{FilesError, FilesPower};
+
+pub(super) fn write_editor_types<'a>(
+    files: &FilesPower,
+    sources: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<PathMapping>, String> {
+    let mut path_mappings = materialize_sdk_types(files)?;
+    for source in sources {
+        let Some(release) = GitHubRelease::parse(source)? else {
+            continue;
+        };
+        let (types, _) = release.declarations()?;
+        let target = format!("{TYPES_DIR}/{}.d.mts", sha256_hex(source));
+        files
+            .write_string(&target, &types)
+            .map_err(|err| err.to_string())?;
+        path_mappings.push(PathMapping {
+            specifier: source.to_owned(),
+            target: format!("./{target}"),
+        });
+    }
+    Ok(path_mappings)
+}
+
+pub(super) fn check_config_types(
+    dir: &Path,
+    text: &str,
+    collected: &BTreeMap<String, CollectedModule>,
+    cache_policy: CachePolicy,
+) -> Result<(), String> {
+    let mut files = vec![(String::from("/team/telar.config.ts"), text.to_owned())];
+    let mut path_mappings = Vec::new();
+    add_sdk_types(&mut files, &mut path_mappings);
+    for (source, module) in collected {
+        if let Some(release) = GitHubRelease::parse(source)? {
+            let (types, _) = release.declarations_with(cache_policy)?;
+            let decl_path = format!("/team/.telar-types/{}.d.mts", sha256_hex(source));
+            files.push((decl_path.clone(), types));
+            path_mappings.push(PathMapping {
+                specifier: source.clone(),
+                target: decl_path,
+            });
+        } else {
+            add_local_types(dir, &mut files, source, &module.text)?;
+        }
+    }
+    let ts_config = add_types_paths(&path_mappings)?;
+    let passed = telar_cache(&["types-passed", &types_key(&files, &ts_config)]).ok();
+    if let Some((cache, marker)) = &passed
+        && cache.probe_exists(marker).unwrap_or(false)
+    {
+        return Ok(());
+    }
+    check_types(files, ts_config)?;
+    if cache_policy == CachePolicy::ReadWrite
+        && let Some((cache, marker)) = &passed
+    {
+        drop(
+            cache
+                .ensure_root()
+                .and_then(|()| cache.write_new_string(marker, "")),
+        );
+    }
+    Ok(())
+}
+
+fn types_key(files: &[(String, String)], ts_config: &str) -> String {
+    let mut inputs = format!("{}\0{TSRS_VERSION}", env!("CARGO_PKG_VERSION"));
+    for (path, text) in files {
+        inputs.extend(["\0", path, "\0", text]);
+    }
+    inputs.extend(["\0", ts_config]);
+    sha256_hex(&inputs)
+}
+
+fn virtual_path(path: &str) -> String {
+    normalize_lexical(&Path::new("/team").join(path))
+        .display()
+        .to_string()
+}
+
+pub(super) fn add_types_paths(mappings: &[PathMapping]) -> Result<String, String> {
+    let mut options: Value = serde_json::from_str(TS_CONFIG).map_err(|err| err.to_string())?;
+    let compiler = options
+        .get_mut("compilerOptions")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| String::from("missing compiler options"))?;
+    let mut paths = Map::new();
+    for mapping in mappings {
+        paths.insert(mapping.specifier.clone(), json!([mapping.target]));
+    }
+    compiler.insert(String::from("paths"), Value::Object(paths));
+    serde_json::to_string_pretty(&options).map_err(|err| err.to_string())
+}
+
+fn add_local_types(
+    dir: &Path,
+    files: &mut Vec<(String, String)>,
+    source: &str,
+    module_text: &str,
+) -> Result<(), String> {
+    files.push((virtual_path(source), module_text.to_owned()));
+    if let Some((stem, extension @ ("mjs" | "js"))) = source.rsplit_once('.') {
+        let extension = if extension == "mjs" { "d.mts" } else { "d.ts" };
+        let declarations = format!("{stem}.{extension}");
+        let absolute = dir.join(&declarations);
+        let (power, relative) =
+            grant_for_path(absolute.to_str().ok_or("non-UTF-8 declarations path")?)?;
+        match power.read_to_string(&relative) {
+            Ok(text) => {
+                files.push((virtual_path(&declarations), text));
+            }
+            Err(FilesError::NotFound { .. }) => {}
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,376 @@
+use super::configuration::{
+    ConfigFailure, ScenarioPlugins, admitted_config_with, check_refusal, installation_call, refused,
+};
+use super::context::authorize_cross_instance;
+use super::draft::{OpenedTrail, TrailMode, close_plugins, open_trail_with};
+use super::home::{CliEnv, InstallationHome, PauseState, RegisteredEntry, register_home};
+use super::host_runner::check_displaced_cleanup_routes;
+use super::installation::require_current_lock;
+use super::js_transport::JsTransport;
+use super::refusal::{cli_refusal, render_refusal};
+use super::release::CachePolicy;
+use super::runner_impl::verify_runner_route_on_transport;
+use super::table::{OutputFormat, render_table, truncate_cell, wants_json};
+use super::{Streams, default_evaluators, default_validators, outcome_lines};
+use core::str;
+use serde_json::{Map, Value, json};
+use std::cell::RefCell;
+use std::io::{self, Write};
+use std::path::Path;
+use std::rc::Rc;
+use telar_core::case::{AdoptionPlan, Refusal};
+use telar_core::protocol::{InstallationSpec, Namespace};
+use telar_js::VerifiedModule;
+use telar_powers::process::{CallDeadline, ExitCode};
+use telar_scenario::loader::load_scenario_from_str;
+use telar_scenario::plugin::{PluginHost, PluginSet};
+use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
+
+struct CheckedInstallation {
+    pub name: Namespace,
+    pub spec: InstallationSpec,
+    pub scenario_count: usize,
+    pub delta_lines: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+struct CheckOptions<'a> {
+    cache: CachePolicy,
+    expected_name: Option<&'a str>,
+    registered_home: Option<&'a InstallationHome>,
+}
+
+pub(super) fn cmd_check_config(
+    dir: &Path,
+    cli_env: &CliEnv,
+    streams: &mut Streams<'_, impl Write, impl Write>,
+) -> io::Result<ExitCode> {
+    let cache = if cli_env.telar_seat.is_some() {
+        CachePolicy::ReadOnly
+    } else {
+        CachePolicy::ReadWrite
+    };
+    let expected_name = cli_env.explicit_instance.as_deref();
+    let registered_home =
+        expected_name.and_then(|name| InstallationHome::resolve(name, cli_env).ok());
+    let options = CheckOptions {
+        cache,
+        expected_name,
+        registered_home: registered_home.as_ref(),
+    };
+    match check_config(dir, cli_env, options, streams.err) {
+        Ok(checked) => {
+            if cli_env.telar_seat.is_none()
+                && let Err(error) = register_home(checked.name.as_str(), dir, cli_env)
+            {
+                return refused(streams.err, &check_refusal(ConfigFailure::Failed(error)));
+            }
+            for line in checked.delta_lines {
+                writeln!(streams.out, "{line}")?;
+            }
+            writeln!(
+                streams.out,
+                "CHECKED {} ({} scenarios, replay ok, cases {})",
+                checked.name,
+                checked.scenario_count,
+                checked.spec.version().cases_hash()
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(failure) => refused(streams.err, &check_refusal(failure)),
+    }
+}
+
+enum InstanceCheckOutcome {
+    Ok,
+    Paused,
+    Error(String),
+}
+
+struct InstanceCheck {
+    instance: String,
+    outcome: InstanceCheckOutcome,
+}
+
+pub(super) fn cmd_check_all<O: Write, E: Write>(
+    format: OutputFormat,
+    cli_env: &CliEnv,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    if let Err(refusal) = authorize_cross_instance(cli_env) {
+        return refused(streams.err, &refusal);
+    }
+    let entries = match InstallationHome::list_registered(cli_env) {
+        Ok(entries) => entries,
+        Err(msg) => {
+            return refused(
+                streams.err,
+                &cli_refusal("HOME_ERROR", msg, "Check HOME and the XDG directories."),
+            );
+        }
+    };
+    let items: Vec<InstanceCheck> = entries
+        .iter()
+        .map(|entry| check_registered_entry(entry, cli_env))
+        .collect();
+    let any_failed = items
+        .iter()
+        .any(|item| matches!(item.outcome, InstanceCheckOutcome::Error(_)));
+    let rendered = if wants_json(format, cli_env.terminal) {
+        let rows: Vec<Value> = items.iter().map(instance_check_json).collect();
+        json!({ "instances": rows }).to_string()
+    } else {
+        render_check_all_table(&items)
+    };
+    writeln!(streams.out, "{rendered}")?;
+    Ok(if any_failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn check_registered_entry(entry: &RegisteredEntry, cli_env: &CliEnv) -> InstanceCheck {
+    match entry {
+        RegisteredEntry::Invalid { home, error } => InstanceCheck {
+            instance: home.name.clone(),
+            outcome: InstanceCheckOutcome::Error(format!("INVALID_REGISTRATION: {error}")),
+        },
+        RegisteredEntry::Valid(reg) if reg.paused == PauseState::Paused => InstanceCheck {
+            instance: reg.home.name.clone(),
+            outcome: InstanceCheckOutcome::Paused,
+        },
+        RegisteredEntry::Valid(reg) => {
+            let mut scratch_err = Vec::new();
+            let options = CheckOptions {
+                cache: CachePolicy::ReadOnly,
+                expected_name: Some(&reg.home.name),
+                registered_home: Some(&reg.home),
+            };
+            let outcome = match check_config(&reg.config_dir, cli_env, options, &mut scratch_err) {
+                Ok(_) => InstanceCheckOutcome::Ok,
+                Err(failure) => {
+                    let refusal = check_refusal(failure);
+                    InstanceCheckOutcome::Error(format!(
+                        "{}: {}",
+                        refusal.code(),
+                        refusal.message()
+                    ))
+                }
+            };
+            InstanceCheck {
+                instance: reg.home.name.clone(),
+                outcome,
+            }
+        }
+    }
+}
+
+fn instance_check_json(item: &InstanceCheck) -> Value {
+    let mut map = Map::new();
+    map.insert(String::from("instance"), json!(item.instance));
+    match &item.outcome {
+        InstanceCheckOutcome::Ok => {
+            map.insert(String::from("ok"), json!(true));
+        }
+        InstanceCheckOutcome::Paused => {
+            map.insert(String::from("ok"), json!(true));
+            map.insert(String::from("paused"), json!(true));
+        }
+        InstanceCheckOutcome::Error(error) => {
+            map.insert(String::from("ok"), json!(false));
+            map.insert(String::from("error"), json!(error));
+        }
+    }
+    Value::Object(map)
+}
+
+fn render_check_all_table(items: &[InstanceCheck]) -> String {
+    if items.is_empty() {
+        return String::from("No registered instances.");
+    }
+    let headers = ["INSTANCE", "STATUS", "ERROR"];
+    let rows: Vec<Vec<String>> = items
+        .iter()
+        .map(|item| {
+            let (status, error) = match &item.outcome {
+                InstanceCheckOutcome::Ok => ("ok", String::from("-")),
+                InstanceCheckOutcome::Paused => ("paused", String::from("-")),
+                InstanceCheckOutcome::Error(e) => ("error", truncate_cell(e, 60)),
+            };
+            vec![item.instance.clone(), status.to_owned(), error]
+        })
+        .collect();
+    render_table(&headers, &rows)
+}
+
+fn check_config(
+    dir: &Path,
+    cli_env: &CliEnv,
+    options: CheckOptions<'_>,
+    err: &mut impl Write,
+) -> Result<CheckedInstallation, ConfigFailure> {
+    let mut admitted = admitted_config_with(dir, options.cache)?;
+    if let Some(expected) = options.expected_name
+        && admitted.name.as_str() != expected
+    {
+        return Err(ConfigFailure::Refused(cli_refusal(
+            "CONFIG_NAME_CHANGED",
+            format!(
+                "host.json names {expected} but telar.config.ts names {}",
+                admitted.name
+            ),
+            "Run telar check in the configuration directory to re-register it.",
+        )));
+    }
+    require_current_lock(dir, &admitted.lock).map_err(ConfigFailure::Refused)?;
+    let pack = installation_call(&mut admitted.transport, "install:pack", &admitted.config)?;
+    let plugins = ScenarioPlugins::from_transport(
+        &admitted.source,
+        admitted.module.clone(),
+        admitted.transport,
+    )?;
+    let scenario_count = run_pack(&admitted.raw_spec, &admitted.config, pack, &plugins)?;
+    let delta_lines = check_trail_compatibility(
+        (&admitted.name, &admitted.spec, &admitted.module),
+        &plugins.default,
+        options.registered_home,
+        cli_env,
+        err,
+    )?;
+    Ok(CheckedInstallation {
+        name: admitted.name,
+        spec: admitted.spec,
+        scenario_count,
+        delta_lines,
+    })
+}
+
+fn check_trail_compatibility(
+    (name, spec, module): (&Namespace, &InstallationSpec, &VerifiedModule),
+    plugin_set: &PluginSet,
+    registered_home: Option<&InstallationHome>,
+    cli_env: &CliEnv,
+    err: &mut impl Write,
+) -> Result<Vec<String>, ConfigFailure> {
+    let home = match registered_home {
+        Some(home) => home.clone(),
+        None => match InstallationHome::resolve(name.as_str(), cli_env) {
+            Ok(home) => home,
+            Err(_) => return Ok(Vec::new()),
+        },
+    };
+    match home.probe_trail() {
+        Ok(false) => return Ok(Vec::new()),
+        Ok(true) => {}
+        Err(msg) => return Err(ConfigFailure::Failed(msg)),
+    }
+    let trail = home.trail_path_str()?;
+    let plugins = Rc::new(RefCell::new(PluginHost::new(Some(plugin_set))));
+    let opened = open_trail_with(&trail, TrailMode::ReadOnly, plugins, Some(spec))
+        .map_err(trail_open_failure)?;
+    let plan = opened.engine.plan_adoption(spec);
+    let preflight = if plan.as_ref().is_ok_and(AdoptionPlan::has_changes) {
+        verify_displaced_for_check(module, &home, &opened)
+    } else {
+        Ok(None)
+    };
+    drop(close_plugins(&opened.plugins, err));
+    let plan = plan.map_err(|e| ConfigFailure::Refused(e.to_refusal()))?;
+    if let Some(refusal) = preflight? {
+        return Err(ConfigFailure::Refused(refusal));
+    }
+    Ok(format_adoption_delta(&plan))
+}
+
+fn verify_displaced_for_check(
+    module: &VerifiedModule,
+    home: &InstallationHome,
+    opened: &OpenedTrail,
+) -> Result<Option<Refusal>, String> {
+    let mut transport: Option<JsTransport> = None;
+    check_displaced_cleanup_routes(home, opened, |path, route| {
+        if transport.is_none() {
+            transport = Some(
+                JsTransport::open(module, CallDeadline::default_call())
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        let Some(active) = transport.as_mut() else {
+            return Err(String::from("RUNNER_ERROR: failed to initialize JS runner"));
+        };
+        verify_runner_route_on_transport(active, path, &route.runner, &route.options)
+            .map_err(|r| render_refusal(&r))
+    })
+}
+
+fn trail_open_failure(msg: String) -> ConfigFailure {
+    if let Some(detail) = msg.strip_prefix("PLUGIN_REQUIRED: ") {
+        return ConfigFailure::Refused(cli_refusal(
+            "PLUGIN_REQUIRED",
+            detail,
+            "Keep open cases' send hook plugin filled, or wait for open cases on the older version to close.",
+        ));
+    }
+    ConfigFailure::Failed(msg)
+}
+
+fn format_adoption_delta(plan: &AdoptionPlan) -> Vec<String> {
+    let mut lines = Vec::new();
+    if plan.previous != plan.next {
+        lines.push(format!("cases {} -> {}", plan.previous, plan.next));
+    }
+    match &plan.previous_roster {
+        Some(prev) if prev != &plan.roster => {
+            lines.push(format!("roster {prev} -> {}", plan.roster));
+        }
+        None => lines.push(format!("roster new {}", plan.roster)),
+        Some(_) => {}
+    }
+    if plan.previous_rules != plan.rules {
+        lines.push(format!("rules {} -> {}", plan.previous_rules, plan.rules));
+    }
+    let open_total: usize = plan.open_by_version.values().sum();
+    if !lines.is_empty() && open_total > 0 {
+        lines.push(format!("open cases: {open_total}"));
+    }
+    lines
+}
+
+fn run_pack(
+    spec: &Value,
+    config: &Value,
+    pack: Value,
+    plugins: &ScenarioPlugins,
+) -> Result<usize, String> {
+    let Value::Array(scenarios) = pack else {
+        return Err(String::from("install:pack: expected an array of scenarios"));
+    };
+    let count = scenarios.len();
+    for scenario in scenarios {
+        let Value::Object(mut scenario) = scenario else {
+            return Err(String::from("install:pack: expected a scenario object"));
+        };
+        scenario.insert(String::from("spec"), spec.clone());
+        scenario.insert(String::from("config"), config.clone());
+        let loaded = load_scenario_from_str(&Value::Object(scenario).to_string(), None, "")
+            .map_err(|issues| {
+                issues
+                    .into_iter()
+                    .map(|issue| issue.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })?;
+        let scoped = plugins.for_scenario(&loaded);
+        let active = scoped.as_ref().unwrap_or(&plugins.default);
+        let options = RunOptions::in_memory(default_validators())
+            .with_evaluators(default_evaluators())
+            .with_plugins(Some(active));
+        let outcome = run_loaded_scenario(&loaded, options);
+        if !matches!(outcome, ScenarioOutcome::Passed { .. }) {
+            let (label, lines) = outcome_lines(&outcome);
+            return Err(format!("{label} {}: {}", loaded.id, lines.join("; ")));
+        }
+    }
+    Ok(count)
+}
