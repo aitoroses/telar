@@ -66,10 +66,19 @@ fn seeded(spec: &Value, steps: &[Value]) -> (LoadedScenario, SeedTrail) {
 }
 
 fn run(spec: &Value, steps: &[Value], depth: usize, reopen: Reopen) -> ExploreReport {
+    capped(spec, steps, (depth, 1_000), reopen)
+}
+
+fn capped(
+    spec: &Value,
+    steps: &[Value],
+    (depth, max_states): (usize, usize),
+    reopen: Reopen,
+) -> ExploreReport {
     let (loaded, seed) = seeded(spec, steps);
     let options = ExploreOptions {
         depth,
-        max_states: 1_000,
+        max_states,
         validators: ValidatorRegistry::new,
         evaluators: EvaluatorRegistry::new,
         plugins: None,
@@ -82,10 +91,26 @@ fn forgets_answers(
     trail: &MemoryTrailStore,
     now: TimestampMs,
 ) -> Result<Eng, EngineError> {
+    forgets_last(seams, (trail, now), |seated| !seated)
+}
+
+fn forgets_seats(
+    seams: &Seams,
+    trail: &MemoryTrailStore,
+    now: TimestampMs,
+) -> Result<Eng, EngineError> {
+    forgets_last(seams, (trail, now), |seated| seated)
+}
+
+fn forgets_last(
+    seams: &Seams,
+    (trail, now): (&MemoryTrailStore, TimestampMs),
+    forget: fn(bool) -> bool,
+) -> Result<Eng, EngineError> {
     let mut entries = trail.read_all()?;
     let last = entries.last().unwrap().batch_id.clone();
-    let batch = entries.iter().filter(|e| e.batch_id == last);
-    if !batch.clone().any(|e| e.kind == "seat-bound") {
+    let mut batch = entries.iter().filter(|e| e.batch_id == last);
+    if forget(batch.any(|e| e.kind == "seat-bound")) {
         entries.retain(|e| e.batch_id != last);
     }
     let artifacts = trail.read_spec_artifacts()?;
@@ -127,14 +152,18 @@ fn p3_compares_each_batch_so_a_later_seat_cannot_hide_a_divergence() {
     };
     let code = (&found["property"], &found["code"]);
     assert_eq!(code, (&json!("P3"), &json!("REPLAY_MISMATCH")), "{found:#}");
-    let answered = json!("answer");
     let kinds: Vec<&Value> = found["path"]
         .as_array()
         .unwrap()
         .iter()
         .map(|s| &s["input"]["kind"])
         .collect();
-    assert_eq!(kinds, [&json!("bind-seat"), &answered], "{found:#}");
+    let from = (&found["root"], kinds.as_slice());
+    assert_eq!(
+        from,
+        (&json!("b-000002"), [&json!("answer")].as_slice()),
+        "{found:#}"
+    );
 }
 
 #[test]
@@ -151,9 +180,9 @@ fn a1_answers_from_every_seat_and_counts_each_unbanked_variant_as_a_gap() {
     .concat();
     let report = run(&spec, &seed, 1, Seams::open).to_json();
     let counts = (&report["worlds"], &report["edges"]);
-    assert_eq!(counts, (&json!(3), &json!(2)), "{report:#}");
+    assert_eq!(counts, (&json!(8), &json!(4)), "{report:#}");
     let gap = json!({"protocol": "job", "state": "open", "role": "lead", "shape": "pick",
-        "variant": "B", "count": 1});
+        "variant": "B", "count": 2});
     assert_eq!(report["gaps"], json!([gap]), "{report:#}");
 }
 
@@ -175,7 +204,7 @@ fn a3_and_a4_advance_past_the_deadline_and_read_from_every_delivered_seat() {
     let seed = [&seed[..], &[say("$j1", "$l", &json!({}))]].concat();
     let report = run(&spec, &seed, 1, Seams::open).to_json();
     let counts = (&report["worlds"], &report["edges"]);
-    assert_eq!(counts, (&json!(4), &json!(3)), "{report:#}");
+    assert_eq!(counts, (&json!(8), &json!(4)), "{report:#}");
 }
 
 #[test]
@@ -204,7 +233,7 @@ fn a5_seats_the_label_of_the_step_that_can_pay_each_uncovered_variant() {
     let seed = [&seed[..], &[strong, close, open("j2")]].concat();
     let report = run(&spec, &seed, 1, Seams::open).to_json();
     let counts = (&report["worlds"], &report["edges"]);
-    assert_eq!(counts, (&json!(2), &json!(1)), "{report:#}");
+    assert_eq!(counts, (&json!(7), &json!(2)), "{report:#}");
     assert_eq!(report["exemptions"], json!({}), "{report:#}");
 }
 
@@ -228,7 +257,7 @@ fn a_payment_is_banked_at_the_state_its_step_reaches() {
     let report = run(&spec, &seed, 1, Seams::open).to_json();
     assert_eq!(report["gaps"], json!([]), "{report:#}");
     let counts = (&report["worlds"], &report["edges"]);
-    assert_eq!(counts, (&json!(2), &json!(1)), "{report:#}");
+    assert_eq!(counts, (&json!(7), &json!(4)), "{report:#}");
 }
 
 fn pay(tag: Option<&str>) -> DataMap {
@@ -496,4 +525,118 @@ fn a_spec_with_rules_seeds_a_trail_that_explore_reopens_and_walks() {
     assert!(report.worlds > 1, "{:#}", report.to_json());
     let report = report.to_json();
     assert_eq!(report["violations"], json!([]), "{report:#}");
+}
+
+fn missed_brief() -> Value {
+    let roles = json!({"lead": {"view": "all"}, "reader": {"view": "all"}});
+    let orphan = json!({"kind": "open", "protocol": "orphan", "forRole": "lead", "dataMap": {}});
+    let ack = json!({"kind": "read", "within": 1000, "onMiss": [orphan]});
+    let messages = json!({"brief": {"payload": "empty", "template": "x", "ack": ack}});
+    let emit = json!({"kind": "emit-message", "messageKind": "brief", "toRole": "reader", "payloadMap": {}});
+    let parent = json!({"states": ["open", "sent", "done"], "start": "open", "final": ["done"],
+        "data": "empty", "children": [], "steps": [
+        {"name": "send", "from": "open", "to": "sent", "needs": [answer("lead", "pick", Some("A"))], "then": [emit]},
+        {"name": "finish", "from": "sent", "to": "done", "needs": [answer("lead", "pick", Some("B"))], "then": []}]});
+    let ended =
+        json!({"kind": "children", "protocol": "part", "condition": "ended", "allowEmpty": false});
+    let orphan = json!({"states": ["open", "done"], "start": "open", "final": ["done"],
+        "data": "empty", "openData": "empty", "children": ["part"], "steps": [
+        {"name": "merge", "from": "open", "to": "done", "needs": [ended], "then": []}]});
+    let part = job(&json!([{"name": "finish", "from": "open", "to": "done",
+        "needs": [answer("lead", "empty", None)], "then": []}]));
+    let protocols = json!({"job": parent, "orphan": orphan, "part": part});
+    spec(&roles, &messages, &protocols)
+}
+
+#[test]
+fn a_stranding_reachable_only_between_seed_batches_is_found_from_that_batch() {
+    let mut sent = say("$j1", "$l", &json!({"_tag": "A"}));
+    sent["bind"] = json!({"m1": {"kind": "message", "messageKind": "brief"}});
+    let read = json!({"input": {"kind": "read", "seat": "$r", "message": "$m1"}});
+    let steps = [
+        bind("lead", "l"),
+        bind("reader", "r"),
+        open("j1"),
+        sent,
+        read,
+        say("$j1", "$l", &json!({"_tag": "B"})),
+    ];
+    let (_, seed) = seeded(&missed_brief(), &steps);
+    let stored = seed.trail.read_all().unwrap();
+    let emitted = stored
+        .iter()
+        .find(|e| e.kind == "message-recorded")
+        .unwrap();
+    let report = run(&missed_brief(), &steps, 1, Seams::open).to_json();
+    let [found] = report["violations"].as_array().unwrap().as_slice() else {
+        panic!("one stranding expected: {report:#}");
+    };
+    let at = (&found["code"], &found["protocol"], &found["root"]);
+    let root = json!(emitted.batch_id);
+    assert_eq!(
+        at,
+        (&json!("STRANDED"), &json!("orphan"), &root),
+        "{report:#}"
+    );
+    let clock = json!([{"input": {"kind": "clock", "advanceMs": 1001}}]);
+    assert_eq!(found["path"], clock, "{report:#}");
+}
+
+fn three_batches() -> (Value, [Value; 3]) {
+    let roles = json!({"lead": {"view": "all"}});
+    let steps = json!([{"name": "finish", "from": "open", "to": "done",
+        "needs": [answer("lead", "pick", Some("A"))], "then": []}]);
+    let spec = spec(&roles, &json!({}), &json!({"job": job(&steps)}));
+    let seed = [
+        bind("lead", "l"),
+        open("j1"),
+        say("$j1", "$l", &json!({"_tag": "A"})),
+    ];
+    (spec, seed)
+}
+
+#[test]
+fn an_answer_that_rewrites_the_next_seed_batch_is_the_same_world() {
+    let (spec, seed) = three_batches();
+    let report = run(&spec, &seed, 1, Seams::open).to_json();
+    let counts = (&report["roots"], &report["worlds"], &report["edges"]);
+    assert_eq!(counts, (&json!(3), &json!(3), &json!(1)), "{report:#}");
+    assert_eq!(report["deepest"], 0, "{report:#}");
+}
+
+#[test]
+fn a_replay_mismatch_on_an_edge_into_a_visited_world_is_still_reported() {
+    let (spec, seed) = three_batches();
+    let report = run(&spec, &seed, 1, forgets_answers).to_json();
+    let counts = (&report["worlds"], &report["edges"]);
+    assert_eq!(counts, (&json!(3), &json!(1)), "{report:#}");
+    let [found] = report["violations"].as_array().unwrap().as_slice() else {
+        panic!("one replay violation expected: {report:#}");
+    };
+    let code = (&found["property"], &found["code"]);
+    assert_eq!(code, (&json!("P3"), &json!("REPLAY_MISMATCH")), "{found:#}");
+}
+
+#[test]
+fn a_replay_mismatch_reached_again_counts_its_world_once() {
+    let one = json!({"_tag": "A"});
+    let seed = [bind("lead", "l"), open("j1"), say("$j1", "$l", &one)];
+    let report = run(&splits(), &seed, 1, forgets_seats).to_json();
+    let counts = (&report["roots"], &report["worlds"], &report["edges"]);
+    assert_eq!(counts, (&json!(3), &json!(3), &json!(1)), "{report:#}");
+    let violations = report["violations"].as_array().unwrap().iter();
+    let counted: Vec<_> = violations.map(|v| (&v["code"], &v["worlds"])).collect();
+    let expected = [
+        (&json!("STRANDED"), &json!(1)),
+        (&json!("REPLAY_MISMATCH"), &json!(1)),
+    ];
+    assert_eq!(counted, expected, "{report:#}");
+}
+
+#[test]
+fn roots_counts_only_the_batches_opened_before_the_budget_is_hit() {
+    let (spec, seed) = three_batches();
+    let report = capped(&spec, &seed, (0, 1), Seams::open).to_json();
+    let counts = (&report["roots"], &report["worlds"], &report["budgetHit"]);
+    assert_eq!(counts, (&json!(1), &json!(1), &json!(true)), "{report:#}");
 }

@@ -2,6 +2,8 @@
 
 ## Status
 
+Amended.
+
 Accepted. Remaining implementation is tracked in [telar#132](https://github.com/aitoroses/telar/issues/132).
 
 ## Context
@@ -25,3 +27,7 @@ Four of guild T8's six defects were liveness (B1, B2, N2, L1), found by hand in 
 - The search is bounded and starts only from worlds the scenarios reach. A branch that needs specific data stays unexplored unless the scenarios hold a payload for it. Payloads are banked by protocol, state, role, shape and variant, an ack's shape coming from its message kind. The report lists each debt variant without one as a gap, with the number of worlds that show it, and counts each refused answer under `exemptions` by code until PR 1b classifies them. Each violation counts the worlds that show it once and names every case it strands.
 - Seating stands in for "the installation seats someone", so any declared role with a payable debt is seated. A case that only another role can answer is therefore not stranded. P1 finds only cases that no role could move. Guild T9 P1's shape (a `missed-ack` case for `lead` that only `chief-of-staff` answers) is not reported, and the `missed-ack-for-lead` fixture shows that.
 - `crates/telar-core/tests/explore.rs` stays the engine's own oracle-based check.
+
+## Amended
+
+[ADR 0054](0054-explore-starts-from-every-batch-of-the-seed.md) starts explore from every committed batch of the seed, not only from the world the scenario reaches, and counts each distinct world once.
