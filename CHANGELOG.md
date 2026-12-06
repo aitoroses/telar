@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.21.0](https://github.com/aitoroses/telar/compare/v0.20.1...v0.21.0) (2026-12-06)
+
+
+### Features
+
+* **core:** a child case's step can need one of its parent's fields ([#405](https://github.com/aitoroses/telar/issues/405)) ([5373758](https://github.com/aitoroses/telar/commit/5373758bb86b4985a7c679baba1ece04338ce082))
+
+
+### Bug Fixes
+
+* **host:** a thread lost under an active seat is not ended, so its workspace survives ([#413](https://github.com/aitoroses/telar/issues/413)) ([2a0f39b](https://github.com/aitoroses/telar/commit/2a0f39b2a8af8a165faa3ca15dab818a83ff98ae))
+
 ## [0.20.1](https://github.com/aitoroses/telar/compare/v0.20.0...v0.20.1) (2026-12-06)
 
 
