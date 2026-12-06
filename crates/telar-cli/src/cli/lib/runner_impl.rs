@@ -8,12 +8,14 @@ use super::network_bridge::GrantedJsNetworkBridge;
 use super::read_bridge::{GrantedReadBridge, View};
 use super::read_model::Viewed;
 use super::refusal::{cli_refusal, render_refusal};
+use core::iter::once;
+use core::mem::take;
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use telar_core::case::{Engine, Refusal};
 use telar_core::protocol::{
     AckDecl, CasesSpec, EffectSpec, ExactJson, InstallationSpec, ProtocolName, StepBound, StepSpec,
@@ -25,11 +27,11 @@ use telar_core::world::{Clock, GrantIssuer, PowerKind};
 use telar_js::{JsFilesBridge, JsNetworkBridge, JsReadBridge};
 use telar_powers::clock::ClockPower;
 use telar_powers::process::{CallDeadline, CommandRequest, ProcessError, ProcessPower};
-use telar_scenario::plugin::{DeclaredPlugin, PluginTransport, StdioFrame};
+use telar_scenario::plugin::{DeclaredPlugin, PluginError, PluginTransport, StdioFrame};
 use telar_std::host::{
     ARTIFACTS_ROOT, GRANTED_ROOTS_DIR, GrantedProcess, GrantedRequest, NamedBridge,
-    ProcessExecutor, ProcessFailure, ProcessRun, RunnerReport, WorldProcess, WorldRoots,
-    exchange_granted, format_utc_iso, grant_refused, parse_runner_report,
+    ProcessExecutor, ProcessFailure, ProcessRequest, ProcessRun, RunnerReport, WorldProcess,
+    WorldRoots, exchange_granted, format_utc_iso, grant_refused, parse_runner_report,
 };
 
 pub(super) struct RunnerRegistry<'a> {
@@ -417,7 +419,67 @@ fn admit_js_options(
     ))
 }
 
-struct HostProcess;
+const RAN_ARG_CHARS: usize = 40;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChildRun {
+    command: String,
+    started_ms: i64,
+    ended_ms: i64,
+}
+
+#[derive(Debug, Default)]
+struct HostProcess {
+    ran: Mutex<Vec<ChildRun>>,
+}
+
+impl HostProcess {
+    fn record(&self, request: &ProcessRequest, started_ms: i64, ended_ms: i64) {
+        let command = once(request.executable.clone())
+            .chain(
+                request
+                    .args
+                    .iter()
+                    .take(2)
+                    .map(|arg| arg.chars().take(RAN_ARG_CHARS).collect()),
+            )
+            .collect::<Vec<String>>()
+            .join(" ");
+        if let Ok(mut ran) = self.ran.lock() {
+            ran.push(ChildRun {
+                command,
+                started_ms,
+                ended_ms,
+            });
+        }
+    }
+
+    fn take_runs(&self) -> Vec<ChildRun> {
+        self.ran
+            .lock()
+            .map_or_else(|_| Vec::new(), |mut ran| take(&mut *ran))
+    }
+}
+
+fn ran_summary(runs: &[ChildRun], deadline_ms: i64) -> String {
+    if runs.is_empty() {
+        return String::from("ran: nothing");
+    }
+    let parts: Vec<String> = runs
+        .iter()
+        .map(|run| {
+            let ms = run.ended_ms.saturating_sub(run.started_ms).max(0);
+            let (secs, tenths) = (ms.div_euclid(1_000), ms.rem_euclid(1_000).div_euclid(100));
+            let late = if run.ended_ms > deadline_ms {
+                " (running at deadline)"
+            } else {
+                ""
+            };
+            format!("{} {secs}.{tenths}s{late}", run.command)
+        })
+        .collect();
+    format!("ran: {}", parts.join(", "))
+}
 
 impl ProcessExecutor for HostProcess {
     fn execute(&self, call: GrantedRequest) -> Result<ProcessRun, ProcessFailure> {
@@ -442,6 +504,7 @@ impl ProcessExecutor for HostProcess {
         else {
             return Err(ProcessFailure::Failed(String::from("failed to read clock")));
         };
+        self.record(&request, started, ended);
         match result {
             Ok(o) => Ok(ProcessRun {
                 exit_code: o.exit_code(),
@@ -531,7 +594,7 @@ impl InstallationWorld {
         let bridge = Arc::new(GrantedProcess::new(
             roster.clone(),
             roots.clone(),
-            HostProcess,
+            HostProcess::default(),
         ));
         let files_bridge = Arc::new(GrantedJsFilesBridge::new(roster.clone(), roots));
         let network_bridge = Arc::new(GrantedJsNetworkBridge::new(config));
@@ -625,6 +688,9 @@ impl InstallationWorld {
         if let Some(reader) = &self.reader {
             bridges.push(("read", reader.as_ref()));
         }
+        let deadline = CallDeadline::default_call();
+        let deadline_ms = deadline_utc_ms(deadline);
+        drop(self.bridge.executor().take_runs());
         let transport = &mut self.transport;
         let granted = exchange_granted(&bridges, point, args, |args| {
             let frame = StdioFrame::Call {
@@ -633,7 +699,7 @@ impl InstallationWorld {
                 args: Some(args),
                 wrap: None,
             };
-            transport.exchange(&frame, CallDeadline::default_call())
+            transport.exchange(&frame, deadline)
         });
         if let Some(reader) = &self.reader {
             reader.clear_call();
@@ -641,7 +707,7 @@ impl InstallationWorld {
         let reply = granted
             .reply
             .as_ref()
-            .map_err(|e| format!("{code}: {point}: {e}"))?;
+            .map_err(|e| self.call_error(code, point, e, deadline_ms))?;
         match reply {
             StdioFrame::Answer { id: rid, value } if *rid == id => Ok(value.clone()),
             StdioFrame::Error {
@@ -657,6 +723,27 @@ impl InstallationWorld {
             | StdioFrame::Declare { .. } => Err(format!("{code}: {point}: unexpected reply frame")),
         }
     }
+
+    fn call_error(
+        &self,
+        code: &str,
+        point: &str,
+        err: &PluginError,
+        deadline_ms: Option<i64>,
+    ) -> String {
+        let runs = self.bridge.executor().take_runs();
+        let base = format!("{code}: {point}: {err}");
+        if let (PluginError::Process(ProcessError::TimedOut { .. }), Some(at)) = (err, deadline_ms)
+        {
+            return format!("{base}; {}", ran_summary(&runs, at));
+        }
+        base
+    }
+}
+
+fn deadline_utc_ms(deadline: CallDeadline) -> Option<i64> {
+    let timeout = i64::try_from(deadline.timeout_ms()).ok()?;
+    now_utc_ms().ok().map(|now| now.saturating_add(timeout))
 }
 
 fn parse_report(val: &Value) -> Result<RunnerReport, String> {
@@ -745,4 +832,76 @@ fn not_found(executable: &str) -> Refusal {
             "Install {executable} on PATH or configure a different seating.runner (or manual: true on each role)."
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ChildRun, HostProcess, ran_summary};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
+    use telar_std::host::{GrantedRequest, ProcessExecutor, ProcessRequest};
+
+    fn run(command: &str, started_ms: i64, ended_ms: i64) -> ChildRun {
+        ChildRun {
+            command: command.to_owned(),
+            started_ms,
+            ended_ms,
+        }
+    }
+
+    fn granted(executable: &str, args: Vec<String>) -> GrantedRequest {
+        let kind = PowerKind::Process {
+            allowed_execs: vec![AllowedCommand::new(executable, args.clone()).unwrap()],
+        };
+        GrantedRequest {
+            grantee: String::from("test"),
+            grant: GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap(),
+            cwd: PathBuf::from("/"),
+            request: ProcessRequest {
+                executable: executable.to_owned(),
+                args,
+                stdin: None,
+                env: BTreeMap::new(),
+                cwd: None,
+            },
+        }
+    }
+
+    #[test]
+    fn ran_summary_names_each_child_and_the_one_running_at_the_deadline() {
+        let runs = [
+            run("bb thread show", 0, 300),
+            run("bb thread turns", 300, 10_050),
+        ];
+        assert_eq!(
+            ran_summary(&runs, 10_000),
+            "ran: bb thread show 0.3s, bb thread turns 9.7s (running at deadline)"
+        );
+        assert_eq!(ran_summary(&[], 10_000), "ran: nothing");
+    }
+
+    #[test]
+    fn host_process_records_one_run_per_child_ok_or_failed() {
+        let host = HostProcess::default();
+        let long = "x".repeat(50);
+        let ok = host.execute(granted(
+            "true",
+            vec![String::from("a"), long, String::from("dropped")],
+        ));
+        assert!(ok.is_ok());
+        let missing = host.execute(granted("telar-no-such-child", Vec::new()));
+        assert!(missing.is_err());
+        let runs = host.take_runs();
+        let commands: Vec<&str> = runs.iter().map(|r| r.command.as_str()).collect();
+        assert_eq!(
+            commands,
+            [
+                format!("true a {}", "x".repeat(40)).as_str(),
+                "telar-no-such-child"
+            ]
+        );
+        assert!(runs.iter().all(|r| r.ended_ms >= r.started_ms));
+        assert_eq!(host.take_runs(), Vec::<ChildRun>::new());
+    }
 }
