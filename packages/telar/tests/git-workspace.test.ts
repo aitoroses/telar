@@ -282,8 +282,8 @@ describe("gitWorkspace", () => {
       expect(codeOf(prepare("a", "..", url, "a", "main"))).toBe("INVALID_SEGMENT");
       expect(codeOf(prepare("-a", "app", url, "a", "main"))).toBe("INVALID_SEGMENT");
       expect(codeOf(() => ws.remove({ seat: "a", repos: ["../x"] }))).toBe("INVALID_SEGMENT");
-      expect(codeOf(prepare("a", ".adding-app", url, "a", "main"))).toBe("INVALID_SEGMENT");
-      expect(codeOf(prepare("a", "app.orphan-20261206T101500Z", url, "a", "main"))).toBe(
+      expect(codeOf(prepare("a", "+adding-app", url, "a", "main"))).toBe("INVALID_SEGMENT");
+      expect(codeOf(prepare("a", "app+orphan-20261206T101500Z", url, "a", "main"))).toBe(
         "INVALID_SEGMENT",
       );
       expect(b.calls).toHaveLength(0);
@@ -299,14 +299,14 @@ describe("gitWorkspace", () => {
     });
   });
 
-  it("clears what a killed add left at .adding-<id> and only ever adds there", () => {
+  it("clears what a killed add left at +adding-<id> and only ever adds there", () => {
     withScratchDir("git-ws-", (dir) => {
       const b = box(dir);
       const ws = gitWorkspace(b.powers, b.roots);
       const repos = [{ id: "app", url: b.origin("app"), base: "main" }];
       ws.prepare({ seat: "warm", branch: "warm", repos });
       const bare = join(b.roots.repos, "app.git");
-      const staging = join(b.roots.workspaces, "a", ".adding-app");
+      const staging = join(b.roots.workspaces, "a", "+adding-app");
       const final = join(b.roots.workspaces, "a", "app");
       sh(
         bare,
@@ -342,8 +342,8 @@ describe("gitWorkspace", () => {
       mkdirSync(join(seatDir, "app"), { recursive: true });
       writeFileSync(join(seatDir, "app", "keep.txt"), "orphan\n");
       const out = ws.prepare({ seat: "a", branch: "a", repos });
-      const aside = readdirSync(seatDir).filter((n) => n.startsWith("app.orphan-"));
-      expect(aside).toEqual([expect.stringMatching(/^app\.orphan-\d{8}T\d{6}Z$/)]);
+      const aside = readdirSync(seatDir).filter((n) => n.startsWith("app+orphan-"));
+      expect(aside).toEqual([expect.stringMatching(/^app\+orphan-\d{8}T\d{6}Z$/)]);
       expect(readFileSync(join(seatDir, only(aside), "keep.txt"), "utf8")).toBe("orphan\n");
       expect(sh(join(seatDir, "app"), "branch", "--show-current")).toBe("a");
       expect(out.notes).toEqual([
@@ -370,11 +370,68 @@ describe("gitWorkspace", () => {
       mkdirSync(final);
       writeFileSync(join(final, "second.txt"), "2\n");
       const out = ws.prepare({ seat: "a", branch: "a", repos });
-      const first = join(seatDir, "app.orphan-20261206T101500Z");
+      const first = join(seatDir, "app+orphan-20261206T101500Z");
       const second = `${first}-1`;
       expect(readdirSync(first)).toEqual(["first.txt"]);
       expect(readFileSync(join(second, "second.txt"), "utf8")).toBe("2\n");
       expect(out.notes).toEqual([`moved ${final} aside to ${second}; it was not a worktree`]);
+    });
+  });
+
+  it("leaves a prepared repo whose id differs from app's staging name only in case", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const b = box(dir);
+      const ws = gitWorkspace(b.powers, b.roots);
+      const url = b.origin("app");
+      const other = only(
+        ws.prepare({ seat: "a", branch: "a", repos: [{ id: ".ADDING-app", url, base: "main" }] })
+          .repos,
+      );
+      writeFileSync(join(other.dir, "wip.txt"), "wip\n");
+      const out = ws.prepare({ seat: "a", branch: "b", repos: [{ id: "app", url, base: "main" }] });
+      expect(readFileSync(join(other.dir, "wip.txt"), "utf8")).toBe("wip\n");
+      expect(sh(other.dir, "branch", "--show-current")).toBe("a");
+      expect(out.notes).toEqual([]);
+    });
+  });
+
+  it("touches no directory whose name is a valid repo id, in any spelling of the staging or orphan names", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const b = box(dir);
+      const powers: WorldPowers = {
+        ...b.powers,
+        process: (req) => ({ ...b.powers.process(req), startedAt: "2026-12-06T10:15:00.000Z" }),
+      };
+      const ws = gitWorkspace(powers, b.roots);
+      const seatDir = join(b.roots.workspaces, "a");
+      const spellings = [
+        ".adding-app",
+        ".ADDING-app",
+        ".Adding-App",
+        "app.orphan-20261206T101500Z",
+        "app.ORPHAN-20261206T101500Z",
+        "app.orphan-20261206T101500Z-1",
+        ".adding-app.orphan-20261206T101500Z",
+        "adding-app",
+        "app-orphan-20261206T101500Z",
+        "app_orphan-20261206T101500Z",
+      ];
+      spellings.forEach((name, i) => {
+        mkdirSync(join(seatDir, name), { recursive: true });
+        writeFileSync(join(seatDir, name, `f${String(i)}.txt`), name);
+      });
+      mkdirSync(join(seatDir, "app"));
+      const out = ws.prepare({
+        seat: "a",
+        branch: "a",
+        repos: [{ id: "app", url: b.origin("app"), base: "main" }],
+      });
+      spellings.forEach((name, i) => {
+        expect(readFileSync(join(seatDir, name, `f${String(i)}.txt`), "utf8")).toBe(name);
+      });
+      expect(out.notes).toEqual([
+        `moved ${join(seatDir, "app")} aside to ${join(seatDir, "app+orphan-20261206T101500Z")}; it was not a worktree`,
+      ]);
     });
   });
 

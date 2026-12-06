@@ -91,17 +91,6 @@ function segment(what: string, value: string): Segment {
   return value;
 }
 
-function repoId(value: string): Segment {
-  const id = segment("repo id", value);
-  if (id.startsWith(".adding-") || id.includes(".orphan-")) {
-    throw new GitWorkspaceError(
-      "INVALID_SEGMENT",
-      `repo id ${JSON.stringify(value)} must not start with ".adding-" or contain ".orphan-": prepare keeps those names for its staging and moved-aside directories`,
-    );
-  }
-  return id;
-}
-
 function noOption(what: string, value: string): string {
   if (value.length === 0 || value.startsWith("-")) {
     throw new GitWorkspaceError(
@@ -258,8 +247,8 @@ export function gitWorkspace(powers: WorldPowers, roots: GitWorkspaceRoots): Git
   const moveAside = (path: string, notes: string[]) => {
     if (!exists(path)) return;
     const stamp = lastAt.replace(/\.\d+/, "").replace(/[-:]/g, "");
-    let aside = `${path}.orphan-${stamp}`;
-    for (let n = 1; exists(aside); n += 1) aside = `${path}.orphan-${stamp}-${String(n)}`;
+    let aside = `${path}+orphan-${stamp}`;
+    for (let n = 1; exists(aside); n += 1) aside = `${path}+orphan-${stamp}-${String(n)}`;
     const out = powers.process({
       executable: "mv",
       args: ["--", path, aside],
@@ -291,8 +280,8 @@ export function gitWorkspace(powers: WorldPowers, roots: GitWorkspaceRoots): Git
     const final = entryAt(listed, seat, id);
     if (final !== undefined) return keepFinal(final, branch);
     const path = worktreeDir(seat, id);
-    const staging = `${roots.workspaces}/${seat}/.adding-${id}`;
-    const leftover = entryAt(listed, seat, `.adding-${id}`);
+    const staging = `${roots.workspaces}/${seat}/+adding-${id}`;
+    const leftover = entryAt(listed, seat, `+adding-${id}`);
     if (leftover !== undefined) {
       run(dir, "worktree", ["unlock", "--", leftover.path]);
       git(dir, "worktree", ["remove", "--force", "--force", "--", leftover.path]);
@@ -318,7 +307,7 @@ export function gitWorkspace(powers: WorldPowers, roots: GitWorkspaceRoots): Git
     prepare({ seat, branch, repos }) {
       const s = segment("seat", seat);
       const parsed = repos.map((r) => ({
-        id: repoId(r.id),
+        id: segment("repo id", r.id),
         url: noOption("url", r.url),
         base: noOption("base", r.base),
       }));
