@@ -118,16 +118,12 @@ fn attachment_parent<'a>(
     table: &CaseTable,
     artifacts: &'a Artifacts,
     parent: &CaseId,
-) -> (Option<&'a CasesSpec>, Option<&'a ProtocolSpec>) {
-    table
-        .cases
-        .get(parent)
-        .and_then(|rec| {
-            let parent_spec = artifacts.get(rec.snapshot.spec_version())?;
-            let proto = parent_spec.protocols().get(rec.snapshot.protocol())?;
-            Some((parent_spec, proto))
-        })
-        .unzip()
+) -> Option<(&'a CasesSpec, &'a ProtocolSpec)> {
+    table.cases.get(parent).and_then(|rec| {
+        let parent_spec = artifacts.get(rec.snapshot.spec_version())?;
+        let proto = parent_spec.protocols().get(rec.snapshot.protocol())?;
+        Some((parent_spec, proto))
+    })
 }
 
 fn miss_open_effect(
@@ -147,9 +143,10 @@ fn miss_open_effect(
     let _ = proto_for(spec, protocol)?;
     let data = resolve_miss_open_data(msg, case_id, data_map);
     let parent = nearest_open(table, case_id);
-    let (attach_spec, parent_proto) = attachment_parent(table, artifacts, &parent);
+    let attachment = attachment_parent(table, artifacts, &parent);
+    let attach_spec = attachment.map(|(attach_spec, _)| attach_spec);
     let target = ChildOpenTarget {
-        parent_proto,
+        parent: attachment,
         protocol,
         for_role,
         scope_field: None,

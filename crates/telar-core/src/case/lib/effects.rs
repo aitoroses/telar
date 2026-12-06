@@ -356,7 +356,7 @@ pub(super) struct ChildOpenPolicy<'a> {
 }
 
 pub(super) struct ChildOpenTarget<'a> {
-    pub parent_proto: Option<&'a ProtocolSpec>,
+    pub parent: Option<(&'a CasesSpec, &'a ProtocolSpec)>,
     pub protocol: &'a ProtocolName,
     pub for_role: &'a RoleName,
     pub scope_field: Option<&'a str>,
@@ -430,6 +430,39 @@ fn parent_children_needs_compatible(
         })
 }
 
+fn parent_has_needed_fields(
+    needs: &[NeedSpec],
+    (parent_spec, parent_proto): (&CasesSpec, &ProtocolSpec),
+) -> bool {
+    needs.iter().all(|need| match need {
+        NeedSpec::Any { of } => parent_has_needed_fields(of, (parent_spec, parent_proto)),
+        NeedSpec::Parent(p) => struct_has_field(
+            parent_spec,
+            &parent_proto.data_schema,
+            p.parent_field().as_str(),
+        ),
+        NeedSpec::Children { .. }
+        | NeedSpec::Check { .. }
+        | NeedSpec::Answer { .. }
+        | NeedSpec::Authorization(_)
+        | NeedSpec::Message { .. }
+        | NeedSpec::BoundReached { .. }
+        | NeedSpec::CasesEnded { .. } => true,
+    })
+}
+
+fn child_fits_parent(
+    target: &ChildOpenTarget<'_>,
+    child_proto: &ProtocolSpec,
+    adopted: &CasesSpec,
+) -> bool {
+    target.parent.is_none_or(|(parent_spec, parent_proto)| {
+        parent_children_needs_compatible(parent_proto, target.protocol, child_proto, adopted)
+            && (child_proto.steps.iter())
+                .all(|step| parent_has_needed_fields(&step.needs, (parent_spec, parent_proto)))
+    })
+}
+
 fn resolve_scope_field(
     admitted: &DataMap,
     scope_field: Option<&str>,
@@ -457,9 +490,7 @@ fn try_adopt_child_open(
     if !adopted.roles().contains_key(target.for_role) {
         return None;
     }
-    if target.parent_proto.is_some_and(|pp| {
-        !parent_children_needs_compatible(pp, target.protocol, child_proto, adopted)
-    }) {
+    if !child_fits_parent(target, child_proto, adopted) {
         return None;
     }
     let admitted =
@@ -680,7 +711,7 @@ fn build_open_child(
 ) -> Result<PendingEffect, EffectProblem> {
     let raw_data = eval_arg_map(data_map, case_data, answer)?;
     let target = ChildOpenTarget {
-        parent_proto: Some(parent_proto),
+        parent: Some((spec, parent_proto)),
         protocol,
         for_role,
         scope_field,

@@ -161,6 +161,7 @@ mod tests {
         assert_eq!(w.eng.awaited_cases(&child), BTreeSet::from([work.clone()]));
         w.answer(&work, "Set", "none");
         assert!(w.eng.awaited_cases(&child).is_empty());
+        w.replays();
     }
 
     fn refused(spec: &Value, path: &str, names: &str) {

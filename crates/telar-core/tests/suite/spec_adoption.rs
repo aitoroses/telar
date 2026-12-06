@@ -2139,4 +2139,115 @@ mod tests {
         let reopened = reopen_engine(legacy_store);
         assert_eq!(reopened.snapshot(&esc_id).unwrap().spec_version(), &v2_hash);
     }
+
+    fn flag_field() -> Value {
+        json!({"flag": {"schema": {"kind": "ref", "schema": "str"}, "optional": true}})
+    }
+
+    fn parent_flag_spec(board_fields: &Value, task_needs: &Value) -> InstallationSpec {
+        let raw = json!({
+            "format": "telar.spec/1",
+            "name": "parent-flag-adoption",
+            "schemas": {
+                "str": {"kind": "string", "nonEmpty": true},
+                "board-data": {"kind": "struct", "fields": board_fields},
+                "task-data": {"kind": "struct", "fields": {"title": {"schema": {"kind": "ref", "schema": "str"}}}},
+                "parent-choice": {"kind": "union", "tag": "_tag", "variants": {"Spawn": {"kind": "struct", "fields": {}}}},
+                "child-choice": {"kind": "union", "tag": "_tag", "variants": {"Finish": {"kind": "struct", "fields": {}}}}
+            },
+            "classes": {},
+            "roles": {"lead": {"view": "all"}, "worker": {"view": "all"}},
+            "checks": {}, "actions": {}, "messages": {},
+            "root": "board",
+            "protocols": {
+                "board": {"states": ["open", "waiting", "done"], "start": "open", "final": ["done"],
+                    "data": "board-data", "children": ["task"], "steps": [
+                    {"name": "spawn", "from": "open", "to": "waiting",
+                     "needs": [{"kind": "answer", "roles": ["lead"], "shape": "parent-choice", "variants": ["Spawn"]}],
+                     "then": [{"kind": "open-child", "protocol": "task", "forRole": "worker",
+                               "dataMap": {"title": {"$literal": "t1"}}}]},
+                    {"name": "close", "from": "waiting", "to": "done",
+                     "needs": [{"kind": "children", "condition": "ended", "allowEmpty": false}], "then": []}]},
+                "task": {"states": ["open", "done"], "start": "open", "final": ["done"],
+                    "data": "task-data", "children": [], "steps": [
+                    {"name": "finish", "from": "open", "to": "done", "needs": task_needs, "then": []}]}
+            },
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}, "worker": {"by": "all"}}, "caps": {}, "grants": {}}
+        });
+        StoredInstallationSpec::from_exact(parse_exact_json(&raw.to_string()).unwrap())
+            .admit()
+            .unwrap()
+    }
+
+    fn finish_answer() -> Value {
+        json!({"kind": "answer", "roles": ["worker"], "shape": "child-choice", "variants": ["Finish"]})
+    }
+
+    fn flag_is_title() -> Value {
+        json!({"kind": "parent", "parentField": "flag", "op": "eq", "childField": "title"})
+    }
+
+    fn assert_replay_equals_live(eng: &Engine<MemoryTrailStore, ManualClock>) {
+        let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(replayed.cases(), &eng.snapshots());
+    }
+
+    fn spawn_on_v2_without_parent_field_opens_child_on_v1(v2_task_needs: &Value) {
+        let v1 = parent_flag_spec(&json!({}), &json!([finish_answer()]));
+        let v2 = parent_flag_spec(&flag_field(), v2_task_needs);
+        let v1_hash = v1.cases().cases_hash().clone();
+
+        let (mut eng, lead, worker, parent) = seed_parent_v1(v1);
+        eng.adopt_spec(v2, None).unwrap();
+
+        let spawned = answer_entries(&mut eng, &parent, &lead, "Spawn");
+        let (child, child_ver) = one_opened_child(&spawned);
+        assert_eq!(child_ver, v1_hash);
+
+        answer_entries(&mut eng, &child, &worker, "Finish");
+        assert_eq!(eng.snapshot(&child).unwrap().phase(), CasePhase::Closed);
+        assert_eq!(eng.snapshot(&parent).unwrap().phase(), CasePhase::Closed);
+        assert_replay_equals_live(&eng);
+    }
+
+    #[test]
+    fn parent_need_on_new_field_falls_back_to_pinned_child() {
+        spawn_on_v2_without_parent_field_opens_child_on_v1(&json!([flag_is_title()]));
+    }
+
+    #[test]
+    fn parent_need_inside_any_on_new_field_falls_back_to_pinned_child() {
+        let any = json!({"kind": "any", "of": [flag_is_title(), finish_answer()]});
+        spawn_on_v2_without_parent_field_opens_child_on_v1(&json!([any]));
+    }
+
+    #[test]
+    fn parent_need_on_a_field_the_pinned_parent_has_adopts_v2_and_replays() {
+        let v1 = parent_flag_spec(&flag_field(), &json!([finish_answer()]));
+        let v2 = parent_flag_spec(&flag_field(), &json!([flag_is_title()]));
+        let (v1_hash, v2_hash) = (
+            v1.cases().cases_hash().clone(),
+            v2.cases().cases_hash().clone(),
+        );
+
+        let mut eng = new_engine(v1, MemoryTrailStore::new());
+        let lead = eng
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+        let board = ProtocolName::new("board").unwrap();
+        let parent = eng
+            .open_case(&board, json_obj(&json!({"flag": "t1"})))
+            .unwrap()
+            .case_id;
+        eng.adopt_spec(v2, None).unwrap();
+
+        let spawned = answer_entries(&mut eng, &parent, &lead, "Spawn");
+        let (child, child_ver) = one_opened_child(&spawned);
+        assert_eq!(child_ver, v2_hash);
+        assert_eq!(eng.snapshot(&parent).unwrap().spec_version(), &v1_hash);
+        assert_eq!(eng.snapshot(&child).unwrap().phase(), CasePhase::Closed);
+        assert_eq!(eng.snapshot(&parent).unwrap().phase(), CasePhase::Closed);
+        assert_replay_equals_live(&eng);
+    }
 }
