@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.23.0](https://github.com/aitoroses/telar/compare/v0.22.0...v0.23.0) (2026-12-06)
+
+
+### Features
+
+* **core:** an optional step is never listed, never waits and never wakes its seat ([#420](https://github.com/aitoroses/telar/issues/420)) ([81327e3](https://github.com/aitoroses/telar/commit/81327e3d6d1c851224ee935144a2cdc8103158ba))
+
+
+### Bug Fixes
+
+* **std:** a seat's worktree is only ever a complete worktree ([#418](https://github.com/aitoroses/telar/issues/418)) ([c978788](https://github.com/aitoroses/telar/commit/c9787889c64f34e3c0456856974d460012dd6beb))
+
 ## [0.22.0](https://github.com/aitoroses/telar/compare/v0.21.0...v0.22.0) (2026-12-06)
 
 
