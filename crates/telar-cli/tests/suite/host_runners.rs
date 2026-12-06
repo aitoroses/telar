@@ -286,6 +286,15 @@ pub(crate) mod tests {
         assert_eq!(record["phase"], json!("stuck"));
 
         report(json!({"ref": "thread-1", "state": "ended"})).unwrap();
+        let told_dir = told.parent().unwrap();
+        fs::set_permissions(told_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let failed = w.telar().args(["host", "--once"]).assert().failure();
+        fs::set_permissions(told_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let failed = String::from_utf8_lossy(&failed.get_output().stderr).into_owned();
+        assert!(failed.contains("STATE_ERROR"), "{failed}");
+        assert!(told.exists());
+        assert_eq!(w.trail_ref(), json!("thread-1"));
+
         let stderr = w.host_once_stderr();
         assert!(
             stderr.contains("seat s-000001: its thread ended under it; waking a new one"),

@@ -574,9 +574,9 @@ fn end_polled_seat(
     ctx.registry
         .end(&ctx.trail.engine, ctx.runner_id, &req)
         .map_err(SeatPassError::Runner)?;
+    ctx.home.remove_told(&ctx.seat.id)?;
     hold_ref_on_trail(ctx, None)?;
     ctx.home.remove_seat_runner(&ctx.seat.id)?;
-    ctx.home.remove_told(&ctx.seat.id)?;
     state.mark_ended();
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
     ctx.ended_under = true;
