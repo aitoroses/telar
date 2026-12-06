@@ -616,6 +616,10 @@ function detectMergeConflict(
     const detailHead = detail["head"];
     const detailSha = isRec(detailHead) ? nonEmpty(detailHead["sha"]) : undefined;
     if (detailSha === undefined || detailSha.toLowerCase() !== pr.headSha.toLowerCase()) continue;
+    const detailBase = detail["base"];
+    if (entry.base !== undefined && (!isRec(detailBase) || detailBase["ref"] !== entry.base)) {
+      continue;
+    }
     if (
       detail["state"] === "open" &&
       (detail["mergeable"] === false || detail["mergeable_state"] === "dirty")

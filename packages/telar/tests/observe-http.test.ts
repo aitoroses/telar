@@ -2150,6 +2150,30 @@ describe("std HTTP observers (github-checks and http-status)", () => {
         refs: [{ kind: "pull-request", id: "42", url: "https://github.com/acme/api/pull/42" }],
       },
     });
+
+    const conflictOnDetailBase = (ref: string) => [
+      ...conflictElsewhere.slice(0, 2),
+      pullsStub([
+        {
+          number: 42,
+          state: "open",
+          head: { sha: "abc1234deadbeef" },
+          base: { ref: "main" },
+          html_url: "https://github.com/acme/api/pull/42",
+        },
+      ]),
+      {
+        path: "/repos/acme/api/pulls/42",
+        status: 200,
+        body: { state: "open", head: { sha: "abc1234deadbeef" }, base: { ref }, mergeable: false },
+      },
+    ];
+    expect(run({ ...atHead, base: "main" }, conflictOnDetailBase("release/1")).observed).toEqual({
+      ok: null,
+    });
+    expect(run({ ...atHead, base: "main" }, conflictOnDetailBase("main")).observed).toEqual(
+      run(atHead, conflictElsewhere).observed,
+    );
   });
 
   it("scans every page of associated pull requests before choosing a merge commit", () => {
