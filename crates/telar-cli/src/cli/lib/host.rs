@@ -154,8 +154,15 @@ pub(super) fn cmd_host<O: Write, E: Write>(
         Ok(h) => h,
         Err(msg) => return fail_err(streams.err, &msg),
     };
-    if let Err(msg) = home.ensure_created(&loaded.config.checkout_dir) {
-        return fail_err(streams.err, &msg);
+    let checkout = &loaded.config.checkout_dir;
+    let registration = match home.ensure_created(checkout) {
+        Ok(registration) => registration,
+        Err(msg) => return fail_err(streams.err, &msg),
+    };
+    match registration.notice(&home.name, checkout) {
+        Ok(Some(line)) => writeln!(streams.err, "{line}")?,
+        Ok(None) => {}
+        Err(refusal) => return fail_err(streams.err, &render_refusal(&refusal)),
     }
     let _held = match hold_host_lock(&home) {
         Ok(held) => held,

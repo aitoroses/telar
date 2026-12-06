@@ -32,6 +32,28 @@ Every other verb refuses with `NO_INSTANCE` and writes nothing. The refusal name
 
 With no instance registered, nothing falls back: every context-aware verb, `status`, `query <name>` and `check` included, refuses with `NO_INSTANCE` and the fix `Start one with telar init <installation>.`
 
+## Registration
+
+`telar init`, `telar check` (without `TELAR_SEAT`) and `telar host` register the instance in `$XDG_CONFIG_HOME/telar/<instance>/host.json`, with `configDir` set to the checkout ([ADR 0059](../adr/0059-a-registration-starts-paused-and-only-resume-lets-the-host-run-it.md)):
+
+1. A new registration starts paused, and the verb prints one line on stderr:
+
+   ```text
+   REGISTERED alpha paused: run telar resume alpha to let telar host --all run it
+   ```
+
+2. [`telar resume <instance>`](#telar-resume) is the one way to let [`telar host --all`](host.md#multi-instance-supervision-pause-and-resume) run it. A scratch `telar init` or `telar check` never makes a running `telar host --all` run that installation.
+3. An active registration is never repointed. When `configDir` names another directory and the instance is not paused, the verb refuses with `INSTANCE_ELSEWHERE` and leaves `host.json` unchanged. A symlink or another spelling of the same directory is the same checkout.
+4. A paused registration moves to the new checkout and stays paused, and the verb prints the `REGISTERED` line.
+
+Single-instance `telar host` runs its own checkout whether or not the registration is paused. To move a running instance to another checkout:
+
+```sh
+telar pause alpha
+cd ../alpha-new && telar check
+telar resume alpha
+```
+
 ## Environment variables
 
 | Variable | Default | Purpose |
@@ -50,7 +72,7 @@ With no instance registered, nothing falls back: every context-aware verb, `stat
 telar init <installation>
 ```
 
-Creates `telar.config.ts`, `telar.lock` ([The lock](lock.md)), `tsconfig.json`, and editor types under `.telar/types/` for `<installation>` (a local file path or `github:<owner>/<repo>@<tag>`), registers the instance in `host.json`, and prints `INITIALIZED telar.config.ts`. Does not accept `-i`/`--instance`. Refuses with `INIT_FAILED` (including when `telar.config.ts` already exists), `INSTALLATION_EXPORT_MISSING`, `INVALID_INSTALLATION`, or `INSTALLATION_RELEASE`. See [Installation](../learn/01-why-telar.md#installation).
+Creates `telar.config.ts`, `telar.lock` ([The lock](lock.md)), `tsconfig.json`, and editor types under `.telar/types/` for `<installation>` (a local file path or `github:<owner>/<repo>@<tag>`), registers the instance, paused ([Registration](#registration)), and prints `INITIALIZED telar.config.ts`. Does not accept `-i`/`--instance`. Refuses with `INIT_FAILED` (including when `telar.config.ts` already exists), `INSTANCE_ELSEWHERE`, `INSTALLATION_EXPORT_MISSING`, `INVALID_INSTALLATION`, or `INSTALLATION_RELEASE`. See [Installation](../learn/01-why-telar.md#installation).
 
 ### `telar use`
 
@@ -82,7 +104,7 @@ Pauses `[instance]` (or the resolved instance) from multi-instance supervision a
 telar resume [instance]
 ```
 
-Resumes `[instance]` (or the resolved instance) for multi-instance supervision and prints `RESUMED <instance>`. Cannot combine `[instance]` with `-i`/`--instance`. Refuses with `UNKNOWN_INSTANCE`, `NO_INSTANCE`, `SEAT_VIEW_REFUSED`, or `HOME_ERROR`. See [Multi-instance supervision, pause and resume](host.md#multi-instance-supervision-pause-and-resume) for the `host.json` pause contract, [Installation](../learn/01-why-telar.md#installation), and [View](../learn/03-roles-seats-and-views.md#view).
+Resumes `[instance]` (or the resolved instance) for multi-instance supervision and prints `RESUMED <instance>`. It is the one way to let `telar host --all` run a new registration ([Registration](#registration)). Cannot combine `[instance]` with `-i`/`--instance`. Refuses with `UNKNOWN_INSTANCE`, `NO_INSTANCE`, `SEAT_VIEW_REFUSED`, or `HOME_ERROR`. See [Multi-instance supervision, pause and resume](host.md#multi-instance-supervision-pause-and-resume) for the `host.json` pause contract, [Installation](../learn/01-why-telar.md#installation), and [View](../learn/03-roles-seats-and-views.md#view).
 
 ### `telar retire`
 
@@ -92,7 +114,7 @@ telar retire <instance>
 
 Ends `<instance>` on this machine and keeps its trail ([ADR 0055](../adr/0055-telar-retire-ends-an-installation-and-keeps-its-trail.md)). It holds `host.lock` for the whole run, pauses the instance and prints `PAUSED <instance>`. It then ends every active seat the way `telar host` ends an ended seat: the runner's `end`, then the cleared runner ref, then `seat-closed` on the trail. A manual seat is only closed. It prints `CLOSED <seat>` for each seat it closes. Last, it moves `<config root>/<instance>` to `<config root>/_archive/<instance>-<YYYY-MM-DD>` (with `-2`, `-3` and so on when taken), removes `context.json` if it names the instance, and prints `RETIRED <instance> <archive path>`.
 
-The trail, the state directory and the configuration checkout stay. `telar -i <instance> replay` still reads the trail, and `telar check` or `telar host` in the checkout registers the instance again. A run after success prints `RETIRED <instance> (already)` and exits `0`. The instance is always the argument, and `-i`/`--instance` is refused. Refuses with `RETIRE_SEATS_OPEN` when a runner's `end` fails, leaving the instance paused and registered so that a second run resumes, with `RETIRE_HOME_OVERLAP`, before it pauses anything, when the instance's config home is a symlink or lies on the way to its share directory, trail, state directory or config checkout, by any spelling (a symlink, `..` or a case variant), because it compares filesystem identity and not paths, and with `SEAT_VIEW_REFUSED`, `UNKNOWN_INSTANCE`, `HOST_RUNNING`, or `HOME_ERROR`. See [Multi-instance supervision, pause and resume](host.md#multi-instance-supervision-pause-and-resume), [Seat](../learn/03-roles-seats-and-views.md#seat), and [Trail](../learn/01-why-telar.md#trail).
+The trail, the state directory and the configuration checkout stay. `telar -i <instance> replay` still reads the trail, and `telar check` or `telar host` in the checkout registers the instance again, paused ([Registration](#registration)). A run after success prints `RETIRED <instance> (already)` and exits `0`. The instance is always the argument, and `-i`/`--instance` is refused. Refuses with `RETIRE_SEATS_OPEN` when a runner's `end` fails, leaving the instance paused and registered so that a second run resumes, with `RETIRE_HOME_OVERLAP`, before it pauses anything, when the instance's config home is a symlink or lies on the way to its share directory, trail, state directory or config checkout, by any spelling (a symlink, `..` or a case variant), because it compares filesystem identity and not paths, and with `SEAT_VIEW_REFUSED`, `UNKNOWN_INSTANCE`, `HOST_RUNNING`, or `HOME_ERROR`. See [Multi-instance supervision, pause and resume](host.md#multi-instance-supervision-pause-and-resume), [Seat](../learn/03-roles-seats-and-views.md#seat), and [Trail](../learn/01-why-telar.md#trail).
 
 ### `telar upgrade`
 
@@ -116,7 +138,7 @@ Re-hashes every installation module imported by `telar.config.ts`, prints each s
 telar check [--all] [--json]
 ```
 
-Type-checks `telar.config.ts`, verifies [`telar.lock`](lock.md), admits the installation spec and world seams (seating, sources, observers, actions), runs `pack` scenarios, checks trail adoption readiness ([Live reload and auto-adoption](host.md#live-reload-and-auto-adoption)), registers `host.json` (when run without `TELAR_SEAT`), and prints `CHECKED <name> (<n> scenarios, replay ok, cases <hash>)`. With `--all`, checks every non-paused registered instance read-only in one shot (never writing `host.json`, type-check cache markers, or downloading uncached GitHub release assets into `XDG_CACHE_HOME`), skips paused instances cleanly, verifies each checkout still declares its registered name (`CONFIG_NAME_CHANGED`), surfaces trail probe errors (`TRAIL_ERROR`), isolates per-instance errors (missing `configDir`, bad config, check failures, invalid registration), prints an aligned table on a TTY or `{"instances":[{"instance":...,"ok":...,"paused"?:true,"error"?:...}]}` when piped or given `--json`, and exits `1` if any non-paused instance fails. Cross-instance `TELAR_SEAT` checks (`-i <other> check` and `check --all`) use the same read-only cache policy. Combining `-i`/`--instance` with `--all` is refused. Refuses with `LOCK_STALE`, `ADOPTION_REFUSED`, `PLUGIN_REQUIRED`, `CONFIG_NAME_CHANGED`, `CHECK_FAILED`, `INVALID_CONFIG`, `NO_INSTANCE`, `NO_CONFIG`, `HOME_ERROR`, or `SEAT_VIEW_REFUSED`. See [Installation](../learn/01-why-telar.md#installation) and [Trail](../learn/01-why-telar.md#trail).
+Type-checks `telar.config.ts`, verifies [`telar.lock`](lock.md), admits the installation spec and world seams (seating, sources, observers, actions), runs `pack` scenarios, checks trail adoption readiness ([Live reload and auto-adoption](host.md#live-reload-and-auto-adoption)), registers the instance (when run without `TELAR_SEAT`, see [Registration](#registration)), and prints `CHECKED <name> (<n> scenarios, replay ok, cases <hash>)`. With `--all`, checks every non-paused registered instance read-only in one shot (never writing `host.json`, type-check cache markers, or downloading uncached GitHub release assets into `XDG_CACHE_HOME`), skips paused instances cleanly, verifies each checkout still declares its registered name (`CONFIG_NAME_CHANGED`), surfaces trail probe errors (`TRAIL_ERROR`), isolates per-instance errors (missing `configDir`, bad config, check failures, invalid registration), prints an aligned table on a TTY or `{"instances":[{"instance":...,"ok":...,"paused"?:true,"error"?:...}]}` when piped or given `--json`, and exits `1` if any non-paused instance fails. Cross-instance `TELAR_SEAT` checks (`-i <other> check` and `check --all`) use the same read-only cache policy. Combining `-i`/`--instance` with `--all` is refused. Refuses with `LOCK_STALE`, `ADOPTION_REFUSED`, `PLUGIN_REQUIRED`, `CONFIG_NAME_CHANGED`, `INSTANCE_ELSEWHERE`, `CHECK_FAILED`, `INVALID_CONFIG`, `NO_INSTANCE`, `NO_CONFIG`, `HOME_ERROR`, or `SEAT_VIEW_REFUSED`. See [Installation](../learn/01-why-telar.md#installation) and [Trail](../learn/01-why-telar.md#trail).
 
 ### `telar host`
 
@@ -124,7 +146,7 @@ Type-checks `telar.config.ts`, verifies [`telar.lock`](lock.md), admits the inst
 telar host [--all] [--once]
 ```
 
-Runs one installation continuously or one pass with `--once`; pass `--all` to supervise every non-paused registered installation (or `--all --once` for one pass across unlocked instances). Locking, multi-instance supervision, and live reload live in [Running the host](host.md). Combining `-i`/`--instance` with `--all` is refused. Under `TELAR_SEAT`, both `telar host --all` (with or without `--once`) and `-i`/`--instance <instance> host` are refused with `SEAT_VIEW_REFUSED`, while plain single-instance `telar host` (including `--once`) without `-i`/`--instance` does not apply that refusal and instead resolves the `TELAR_SEAT` instance's config directory; unset `TELAR_SEAT` before running a host. Refuses with `HOST_RUNNING`, `ADOPTION_REFUSED`, `LOCK_STALE`, `SEAT_VIEW_REFUSED`, `NO_INSTANCE`, or `NO_CONFIG`. See [Running the host](host.md), [Installation](../learn/01-why-telar.md#installation), and [Trail](../learn/01-why-telar.md#trail).
+Runs one installation continuously or one pass with `--once`, after it registers the instance ([Registration](#registration)); pass `--all` to supervise every non-paused registered installation (or `--all --once` for one pass across unlocked instances). Locking, multi-instance supervision, and live reload live in [Running the host](host.md). Combining `-i`/`--instance` with `--all` is refused. Under `TELAR_SEAT`, both `telar host --all` (with or without `--once`) and `-i`/`--instance <instance> host` are refused with `SEAT_VIEW_REFUSED`, while plain single-instance `telar host` (including `--once`) without `-i`/`--instance` does not apply that refusal and instead resolves the `TELAR_SEAT` instance's config directory; unset `TELAR_SEAT` before running a host. Refuses with `HOST_RUNNING`, `INSTANCE_ELSEWHERE`, `ADOPTION_REFUSED`, `LOCK_STALE`, `SEAT_VIEW_REFUSED`, `NO_INSTANCE`, or `NO_CONFIG`. See [Running the host](host.md), [Installation](../learn/01-why-telar.md#installation), and [Trail](../learn/01-why-telar.md#trail).
 
 ### `telar status`
 

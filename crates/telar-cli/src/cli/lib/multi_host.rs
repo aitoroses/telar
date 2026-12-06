@@ -371,6 +371,7 @@ mod tests {
         let env = test_env(&root);
         let home = InstallationHome::resolve("alpha", &env).unwrap();
         home.ensure_created(&root.join("missing-checkout")).unwrap();
+        home.set_paused(PauseState::Active).unwrap();
         let clock = mint_clock_power().unwrap();
         let mut sup = Supervisor::new();
         sup.sync_registered(&env, &clock).unwrap();
@@ -389,6 +390,7 @@ mod tests {
         let env = test_env(&root);
         let home = InstallationHome::resolve("alpha", &env).unwrap();
         home.ensure_created(&root.join("missing-checkout")).unwrap();
+        home.set_paused(PauseState::Active).unwrap();
         let clock = mint_clock_power().unwrap();
         let mut sup = Supervisor::new();
         sup.sync_registered(&env, &clock).unwrap();

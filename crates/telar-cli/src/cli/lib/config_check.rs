@@ -61,10 +61,15 @@ pub(super) fn cmd_check_config(
     };
     match check_config(dir, cli_env, options, streams.err) {
         Ok(checked) => {
-            if cli_env.telar_seat.is_none()
-                && let Err(error) = register_home(checked.name.as_str(), dir, cli_env)
-            {
-                return refused(streams.err, &check_refusal(ConfigFailure::Failed(error)));
+            if cli_env.telar_seat.is_none() {
+                let notice = register_home(checked.name.as_str(), dir, cli_env)
+                    .map_err(|error| check_refusal(ConfigFailure::Failed(error)))
+                    .and_then(|registration| registration.notice(checked.name.as_str(), dir));
+                match notice {
+                    Ok(Some(line)) => writeln!(streams.err, "{line}")?,
+                    Ok(None) => {}
+                    Err(refusal) => return refused(streams.err, &refusal),
+                }
             }
             for line in checked.delta_lines {
                 writeln!(streams.out, "{line}")?;

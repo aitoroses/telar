@@ -94,6 +94,7 @@ mod tests {
                 fs::write(dir.join("telar.config.ts"), body).unwrap();
                 self.telar(&dir).arg("check").assert().success();
             }
+            self.run_ok(&["resume", name]);
             dir
         }
 
@@ -323,6 +324,86 @@ export default installation.config({{
                 "seat {seat} must be refused on {args:?}"
             );
         }
+    }
+
+    fn stderr_of(cmd: &mut Command) -> String {
+        let out = cmd.assert().success().get_output().stderr.clone();
+        String::from_utf8(out).unwrap()
+    }
+
+    fn copy_checkout(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                fs::copy(&path, to.join(path.file_name().unwrap())).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_scratch_init_and_check_is_not_run_by_host_all_until_resumed() {
+        let fleet = Fleet::new("mi-scratch-paused");
+        fleet.add_runner("alpha", QuerySet::StandardOnly);
+        let dir = fleet.root.join("scratch-checkout");
+        fs::create_dir_all(&dir).unwrap();
+        let module = multi_role_module("scratch", QuerySet::StandardOnly);
+        fs::write(dir.join("installation.ts"), module).unwrap();
+        let init = stderr_of(fleet.telar(&dir).args(["init", "./installation.ts"]));
+        assert_eq!(
+            init,
+            "REGISTERED scratch paused: run telar resume scratch to let telar host --all run it\n"
+        );
+        fs::write(dir.join("telar.config.ts"), runner_config("scratch")).unwrap();
+        fleet.telar(&dir).arg("check").assert().success();
+        assert_eq!(fleet.host_json("scratch")["paused"], json!(true));
+
+        fleet.run_ok(&["host", "--all", "--once"]);
+        let st = fleet.status_all();
+        assert_eq!(
+            status_entry(&st, "alpha")["seats"][0]["holder"]["thread"],
+            "thread-alpha"
+        );
+        assert_eq!(status_entry(&st, "scratch")["hostStatus"], "paused");
+        assert!(!fleet.trail_path("scratch").exists());
+
+        assert_eq!(fleet.run_ok(&["resume", "scratch"]), "RESUMED scratch\n");
+        fleet.run_ok(&["host", "--all", "--once"]);
+        assert_eq!(
+            status_entry(&fleet.status_all(), "scratch")["seats"][0]["holder"]["thread"],
+            "thread-scratch"
+        );
+    }
+
+    #[test]
+    fn check_elsewhere_refuses_to_move_a_running_instance_and_moves_a_paused_one() {
+        let fleet = Fleet::new("mi-elsewhere");
+        let first = fleet
+            .add_runner("alpha", QuerySet::StandardOnly)
+            .canonicalize()
+            .unwrap();
+        let second = fleet.root.join("second-alpha");
+        copy_checkout(&first, &second);
+        let second = second.canonicalize().unwrap();
+
+        assert_eq!(
+            refusal_code(fleet.telar(&second).arg("check")),
+            "INSTANCE_ELSEWHERE"
+        );
+        assert_eq!(fleet.host_json("alpha")["configDir"], json!(first));
+        assert_eq!(
+            refusal_code(fleet.telar(&second).args(["host", "--once"])),
+            "INSTANCE_ELSEWHERE"
+        );
+        assert_eq!(fleet.host_json("alpha")["configDir"], json!(first));
+        assert!(!fleet.trail_path("alpha").exists());
+
+        fleet.run_ok(&["pause", "alpha"]);
+        let moved = stderr_of(fleet.telar(&second).arg("check"));
+        assert!(moved.starts_with("REGISTERED alpha paused"), "{moved}");
+        let meta = fleet.host_json("alpha");
+        assert_eq!(meta["configDir"], json!(second));
+        assert_eq!(meta["paused"], json!(true));
     }
 
     #[test]

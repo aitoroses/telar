@@ -361,6 +361,7 @@ mod tests {
         };
         let alpha = InstallationHome::resolve("alpha", &env).unwrap();
         alpha.ensure_created(&root.join("team-alpha")).unwrap();
+        alpha.set_paused(PauseState::Active).unwrap();
         let beta = InstallationHome::resolve("beta", &env).unwrap();
         beta.ensure_created(&root.join("team-beta")).unwrap();
         beta.set_paused(PauseState::Paused).unwrap();

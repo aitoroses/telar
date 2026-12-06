@@ -76,6 +76,11 @@ mod tests {
                 .output()
                 .unwrap();
             assert!(init.status.success(), "{init:?}");
+            let resume = self
+                .command(&self.team, &["resume", "fixture"])
+                .output()
+                .unwrap();
+            assert!(resume.status.success(), "{resume:?}");
             let config = self.team.join("telar.config.ts");
             let text = fs::read_to_string(&config).unwrap().replace(
                 "  name: \"fixture\",\n",

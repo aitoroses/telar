@@ -182,13 +182,13 @@ Every verb runs from any directory. It finds its instance from `-i`/`--instance`
 
 | Who | Command | Purpose |
 |---|---|---|
-| Team | `telar init <installation>` | Writes starting `telar.config.ts`, `telar.lock` and `tsconfig.json` |
+| Team | `telar init <installation>` | Writes starting `telar.config.ts`, `telar.lock` and `tsconfig.json`, and registers the instance, paused ([Registration](docs/reference/cli.md#registration)) |
 | Anyone | `telar use <instance>` | Makes an instance the active one, for commands run outside its configuration directory |
 | Anyone | `telar context` | Prints the instance and seat a command resolves to here, and by which rule |
 | Operator | `telar pause [instance]` | Marks an instance paused in `host.json` so `telar host --all` skips it |
-| Operator | `telar resume [instance]` | Clears paused in `host.json` so `telar host --all` resumes it |
+| Operator | `telar resume [instance]` | Clears paused in `host.json`. It is the one way to let `telar host --all` run a newly registered instance |
 | Team | `telar update` | Pins the installation imports again in `telar.lock` and refreshes their editor types |
-| Team, CI | `telar check` | Verifies the lock, checks types, admits the spec, runs scenarios, replays, and checks open-case compatibility against an existing trail. It never writes the lock |
+| Team, CI | `telar check` | Verifies the lock, checks types, admits the spec, runs scenarios, replays, and checks open-case compatibility against an existing trail. It registers the instance, paused when new, and never writes the lock |
 | Author, CI | `telar build <module.mjs> <types.d.mts> [--out <dir>]` | Packs the installation's module and types into `<name>.telar.json` (`telar.bundle/1`, canonical JSON). It checks that the module loads and exports the installation under its declared name, that both import only `telar/spec`, `telar/std` and `telar/scenario`, and that the types type-check. `telar-module` from the npm package `@aitoroses/telar`, installed as `telar` with `pnpm add -D telar@npm:@aitoroses/telar@<version>`, makes the module |
 | Author, CI | `telar test` | Runs every scenario the installation's `test` returns, concurrently, and checks each trail proof's SQL rows against the trail. A test with `failsWith` must fail, and its failure must contain that text: it prints `HELD`, and it fails the run if it passes or fails another way |
 | Author, debug | `telar explore --depth <n>` | Explores every world the installation's scenarios reach and prints one `telar.explore.v1` report per scenario |

@@ -32,13 +32,21 @@ pub(super) fn cmd_init(
 ) -> io::Result<ExitCode> {
     match init(source, cwd) {
         Ok(namespace) => {
-            if let Err(error) = register_home(namespace.as_str(), cwd, cli_env) {
-                return refuse(
-                    streams.err,
-                    "INIT_FAILED",
-                    &error,
-                    "Check HOME and the XDG directories.",
-                );
+            let registration = match register_home(namespace.as_str(), cwd, cli_env) {
+                Ok(registration) => registration,
+                Err(error) => {
+                    return refuse(
+                        streams.err,
+                        "INIT_FAILED",
+                        &error,
+                        "Check HOME and the XDG directories.",
+                    );
+                }
+            };
+            match registration.notice(namespace.as_str(), cwd) {
+                Ok(Some(line)) => writeln!(streams.err, "{line}")?,
+                Ok(None) => {}
+                Err(refusal) => return refused(streams.err, &refusal),
             }
             writeln!(streams.out, "INITIALIZED {CONFIG}")?;
             Ok(ExitCode::SUCCESS)
