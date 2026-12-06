@@ -476,6 +476,14 @@ impl InstallationHome {
             .map_err(|e| format!("STATE_ERROR: {e}"))
     }
 
+    pub(super) fn remove_told(&self, seat: &str) -> Result<(), String> {
+        let state = self.state_files()?;
+        let _ = state
+            .remove_file(&format!("told/{seat}.json"))
+            .map_err(|e| format!("STATE_ERROR: {e}"))?;
+        Ok(())
+    }
+
     pub(super) fn read_stuck_seats(
         &self,
         active: &BTreeSet<String>,

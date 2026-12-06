@@ -165,9 +165,18 @@ pub(super) fn run_seat_nudge_pass(
             runner_id,
             options: &config.seating.effective_options(&seat.role),
             refused: Vec::new(),
+            ended_under: false,
         };
         let passed = pass_seat(&mut ctx);
         report_relay_refusals(err, &seat.id, &ctx.refused)?;
+        if ctx.ended_under {
+            writeln!(
+                err,
+                "seat {}: its thread ended under it; waking a new one",
+                seat.id
+            )
+            .map_err(|e| e.to_string())?;
+        }
         match passed {
             Ok(()) => {}
             Err(SeatPassError::Runner(e)) => report_seat_failure(err, &seat.id, &e)?,
@@ -531,6 +540,7 @@ struct SeatPassCtx<'a> {
     runner_id: &'a str,
     options: &'a BTreeMap<String, ExactJson>,
     refused: Vec<RelayRefusal>,
+    ended_under: bool,
 }
 
 fn seat_context(ctx: &SeatPassCtx<'_>) -> SeatRef {
@@ -564,10 +574,13 @@ fn end_polled_seat(
     ctx.registry
         .end(&ctx.trail.engine, ctx.runner_id, &req)
         .map_err(SeatPassError::Runner)?;
+    ctx.home.remove_told(&ctx.seat.id)?;
     hold_ref_on_trail(ctx, None)?;
     ctx.home.remove_seat_runner(&ctx.seat.id)?;
     state.mark_ended();
-    Ok(write_seat_state(ctx.home, &ctx.seat.id, state)?)
+    write_seat_state(ctx.home, &ctx.seat.id, state)?;
+    ctx.ended_under = true;
+    Ok(())
 }
 
 fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
