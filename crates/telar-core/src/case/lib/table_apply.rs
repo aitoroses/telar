@@ -15,8 +15,8 @@ use super::{
 };
 use crate::protocol::{
     ArgValue, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, EvaluatorId, FactId,
-    NeedSpec, ProtocolName, ProtocolSpec, StateName, StepSpec, ValidatorRegistry, cmp_data_map,
-    validate_data_map,
+    NeedSpec, ObserverId, ProtocolName, ProtocolSpec, StateName, StepSpec, ValidatorRegistry,
+    cmp_data_map, validate_data_map,
 };
 use crate::trail::{
     BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation, ExtensionPoint, Fact,
@@ -165,9 +165,7 @@ impl WorldReducer {
         let mut out = Vec::new();
         for rec in self.table.cases.values() {
             let checks = self.awaited_by(rec, (validators, &mut *evaluators));
-            let fresh = checks
-                .into_iter()
-                .filter(|c| seen.insert((c.check.clone(), ExactCheckArgs(c.args.clone()))));
+            let fresh = checks.into_iter().filter(|c| seen.insert(awaited_key(c)));
             out.extend(fresh);
         }
         out
@@ -832,6 +830,23 @@ fn collect_awaited_in_needs(
     }
 }
 
+type AwaitedKey = (
+    CheckId,
+    ExactCheckArgs,
+    Option<(ObserverId, ExactCheckArgs)>,
+);
+
+fn awaited_key(item: &AwaitedCheck) -> AwaitedKey {
+    let observe = item
+        .observe()
+        .map(|o| (o.observer.clone(), ExactCheckArgs(o.params.clone())));
+    (
+        item.check.clone(),
+        ExactCheckArgs(item.args.clone()),
+        observe,
+    )
+}
+
 type CheckNeedRef<'a> = (&'a CheckId, &'a BTreeMap<String, ArgValue>, bool);
 
 fn push_awaited_check(
@@ -840,13 +855,13 @@ fn push_awaited_check(
     (check, args, expect): CheckNeedRef<'_>,
     (seen, out): AwaitedAcc<'_>,
 ) {
-    let observed = spec
+    let Some(decl) = spec
         .checks()
         .get(check)
-        .is_some_and(|decl| decl.kind == CheckKind::Observed);
-    if !observed {
+        .filter(|decl| decl.kind == CheckKind::Observed)
+    else {
         return;
-    }
+    };
     let Some(resolved) = resolve_args(args, &rec.snapshot.data) else {
         return;
     };
@@ -858,7 +873,11 @@ fn push_awaited_check(
         obs.is_none()
     };
     if awaited && seen.insert(key) {
-        out.push(AwaitedCheck::new(check.clone(), resolved));
+        out.push(AwaitedCheck::new(
+            check.clone(),
+            resolved,
+            decl.observe.clone(),
+        ));
     }
 }
 

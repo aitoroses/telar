@@ -33,7 +33,8 @@ mod tests {
                 .replace("__GRANTEE__", grantee)
                 .replace("__OBSERVER__", observer)
                 .replace("__FLAGS__", &flags);
-            fs::write(dir.join("installation.ts"), inst).unwrap();
+            fs::write(dir.join("installation.ts"), &inst).unwrap();
+            fs::write(dir.join("spec-a.ts"), inst).unwrap();
             let world = Self {
                 _root: root,
                 dir,
@@ -69,6 +70,24 @@ mod tests {
             serde_json::from_slice(&out.get_output().stdout).unwrap()
         }
 
+        fn flags(&self, answer: &str) {
+            fs::write(
+                self.dir.join("flags.sh"),
+                format!("#!/bin/sh\necho {answer}\n"),
+            )
+            .unwrap();
+        }
+
+        fn install(&self, edits: &[(&str, &str)]) {
+            let mut inst = fs::read_to_string(self.dir.join("spec-a.ts")).unwrap();
+            for (from, to) in edits {
+                assert!(inst.contains(from), "{from}");
+                inst = inst.replace(from, to);
+            }
+            fs::write(self.dir.join("installation.ts"), inst).unwrap();
+            self.telar().arg("update").assert().code(0);
+        }
+
         fn refusal(&self) -> Value {
             let out = self.telar().arg("check").assert().code(1);
             serde_json::from_slice(&out.get_output().stderr).unwrap()
@@ -81,6 +100,7 @@ mod tests {
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const empty = contract(\"empty\", {});\n",
         "const repoIn = contract(\"repo-in\", { repo: t.string({ nonEmpty: true }) });\n",
+        "const repoAt = contract(\"repo-at\", { repo: t.string({ nonEmpty: true }), at: t.string({ nonEmpty: true }) });\n",
         "const params: StandardSchema<{ readonly executable: string }> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => {\n",
         "  const executable = typeof raw === \"object\" && raw !== null ? Reflect.get(raw, \"executable\") : undefined;\n",
         "  return typeof executable === \"string\" && executable.length > 0 ? { value: { executable } } : { issues: [{ path: [\"executable\"], message: \"executable must be a non-empty string\" }] };\n",
@@ -180,6 +200,120 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("unrelated boom"),
+            "{view}"
+        );
+    }
+
+    const NEEDS_AT: [(&str, &str); 3] = [
+        ("input: repoIn", "input: repoAt"),
+        (
+            "params: { executable:",
+            "params: { at: { $check: \"at\" }, executable:",
+        ),
+        (
+            "healthy({ repo: data.repo })",
+            "healthy({ repo: data.repo, at: data.repo })",
+        ),
+    ];
+
+    const REQUIRES_AT: (&str, &str) = (
+        "return typeof executable === \"string\"",
+        "return typeof raw === \"object\" && raw !== null && typeof Reflect.get(raw, \"at\") === \"string\" && typeof executable === \"string\"",
+    );
+
+    fn open_case_under_spec_a(tag: &str) -> World {
+        let w = World::new(tag, "acme", FLAG, PARAMS);
+        w.flags("off");
+        let view = w.host_once();
+        assert_eq!(view["awaitedChecks"][0]["check"], "health.ok", "{view}");
+        w
+    }
+
+    #[test]
+    fn an_open_case_is_observed_with_the_declaration_of_its_pinned_spec() {
+        let w = open_case_under_spec_a("js-observer-pinned");
+        w.install(&NEEDS_AT);
+        w.flags("on");
+        let view = w.host_once();
+        assert_eq!(view["awaitedChecks"], serde_json::json!([]), "{view}");
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn check_and_host_refuse_an_observer_that_breaks_an_open_case() {
+        let w = open_case_under_spec_a("js-observer-breaks-open-case");
+        let mut breaking = NEEDS_AT.to_vec();
+        breaking.push(REQUIRES_AT);
+        w.install(&breaking);
+        let refused = w.refusal();
+        assert_eq!(refused["code"], "OBSERVER_BREAKS_OPEN_CASE", "{refused}");
+        let message = refused["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("case c-000001 check health.ok under spec "),
+            "{message}"
+        );
+        assert!(message.contains("executable must be"), "{message}");
+        assert!(
+            refused["fix"]
+                .as_str()
+                .unwrap()
+                .contains("until case c-000001 ends"),
+            "{refused}"
+        );
+        let host = w.telar().args(["host", "--once"]).assert().code(1);
+        let stderr = String::from_utf8_lossy(&host.get_output().stderr).into_owned();
+        assert!(stderr.contains("OBSERVER_BREAKS_OPEN_CASE"), "{stderr}");
+
+        w.install(&[]);
+        w.flags("on");
+        w.host_once();
+        fs::write(w.dir.join("empty.json"), "{}").unwrap();
+        w.telar()
+            .args(["answer", "c-000001", "empty.json"])
+            .assert()
+            .code(0);
+        w.host_once();
+        w.install(&breaking);
+        w.telar().arg("check").assert().code(0);
+    }
+
+    const REFUSES_AT_API: (&str, &str) = (
+        "return typeof executable === \"string\"",
+        "return typeof raw === \"object\" && raw !== null && Reflect.get(raw, \"at\") !== \"api\" && typeof executable === \"string\"",
+    );
+
+    #[test]
+    fn an_observer_only_break_is_refused_by_check_and_recorded_by_the_host() {
+        let w = World::new("js-observer-schema-only", "acme", FLAG, PARAMS);
+        fs::write(
+            w.dir.join("telar.config.ts"),
+            CONFIG.replace(
+                "data: { repo: \"api\" } }",
+                "data: { repo: \"api\" } }, { kind: \"open\", protocol: \"work\", data: { repo: \"web\" } }",
+            ),
+        )
+        .unwrap();
+        w.install(&NEEDS_AT);
+        w.flags("off");
+        assert_eq!(w.host_once()["awaitedChecks"].as_array().unwrap().len(), 2);
+        let mut breaking = NEEDS_AT.to_vec();
+        breaking.push(REFUSES_AT_API);
+        w.install(&breaking);
+        let refused = w.refusal();
+        assert_eq!(refused["code"], "OBSERVER_BREAKS_OPEN_CASE", "{refused}");
+        let message = refused["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("case c-000001 check health.ok under spec "),
+            "{message}"
+        );
+
+        w.flags("on");
+        let view = w.host_once();
+        let awaited = view["awaitedChecks"].as_array().unwrap();
+        assert_eq!(awaited.len(), 1, "{view}");
+        assert_eq!(awaited[0]["args"]["at"], "api", "{view}");
+        assert_eq!(
+            awaited[0]["error"]["code"], "INVALID_OBSERVER_PARAMS",
             "{view}"
         );
     }

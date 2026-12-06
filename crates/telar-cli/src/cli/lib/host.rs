@@ -16,8 +16,10 @@ use super::host_runner::{
     ActiveSeatInfo, RoutePolicy, build_seat_work, end_and_settle_seats, observe_check_command,
     run_seat_nudge_pass, verify_displaced_cleanup_routes,
 };
-use super::installation::{CONFIG, LOCK, read_module_in, verify_locked_imports};
-use super::observers::observe_in_installation;
+use super::installation::{
+    CONFIG, LOCK, read_module_in, verified_installation_in, verify_locked_imports,
+};
+use super::observers::{observe_in_installation, verify_open_case_observers};
 use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::InstallationWorld;
 use super::seat_identity::{is_manual_holder, manual_holder};
@@ -313,6 +315,7 @@ fn auto_adopt_spec(
         return Ok(());
     }
     verify_displaced_cleanup_routes(config, home, opened)?;
+    verify_open_cases_for_adoption(opened, config)?;
     let gate = build_adopt_gate(opened, spec)?;
     drop(
         opened
@@ -323,6 +326,16 @@ fn auto_adopt_spec(
     opened.commit()?;
     opened.begin_write()?;
     opened.sync_from_store(slice::from_ref(spec.cases()))
+}
+
+fn verify_open_cases_for_adoption(opened: &OpenedTrail, config: &HostConfig) -> Result<(), String> {
+    let Some((_source, module)) =
+        verified_installation_in(&config.checkout_dir).map_err(|r| render_refusal(&r))?
+    else {
+        return Ok(());
+    };
+    verify_open_case_observers(&module, opened)?
+        .map_or(Ok(()), |refusal| Err(render_refusal(&refusal)))
 }
 
 pub(super) fn execute_pass(
@@ -440,7 +453,7 @@ fn observe_awaited_checks(
         world: None,
     };
     for item in awaited {
-        match observers.observe(opened, &item) {
+        match observers.observe(&item) {
             Ok(answer) => write_observed(opened, &item, &answer)?,
             Err(rec) => {
                 drop(writeln!(err, "{}: {} ({})", rec.code, rec.message, rec.fix));
@@ -482,24 +495,14 @@ struct CheckObservers<'a> {
 }
 
 impl CheckObservers<'_> {
-    fn observe(
-        &mut self,
-        opened: &OpenedTrail,
-        item: &AwaitedCheck,
-    ) -> Result<ObserverAnswer, ErrorRecord> {
-        let obs = opened
-            .engine
-            .cases_spec()
-            .checks()
-            .get(item.check())
-            .and_then(|decl| decl.observe.clone());
-        if let Some(observe) = obs {
+    fn observe(&mut self, item: &AwaitedCheck) -> Result<ObserverAnswer, ErrorRecord> {
+        if let Some(observe) = item.observe() {
             let (config, home) = (self.config, self.home);
             let world = self
                 .world
                 .get_or_insert_with(|| InstallationWorld::open(config, home));
             let world = world.as_mut().map_err(|e| e.as_str());
-            return observe_in_installation(world, &observe, item.check().as_str(), item.args());
+            return observe_in_installation(world, observe, item.check().as_str(), item.args());
         }
         let Some(cmd) = self.config.check_command.as_deref() else {
             return Ok(ObserverAnswer::pending());
