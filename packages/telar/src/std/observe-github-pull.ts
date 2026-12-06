@@ -9,12 +9,12 @@ import {
 } from "../observer.js";
 import type { StandardSchema } from "../standard-schema.js";
 import {
-  getGithubJsonArray,
-  latestMerged,
+  fetchCommitPulls,
   matchingPulls,
   parseGithubRepoEntry,
   parseGithubRepoParams,
   resolveGithubCommitTarget,
+  selectMergedPull,
   type GithubRepoEntry,
   type GithubRepoParams,
   type Parsed,
@@ -89,7 +89,7 @@ export const githubPullObserver: Observer<typeof GITHUB_PULL_OBSERVER_ID, Github
     params,
     observe: ({ args, params: p }, powers): Observed => {
       const { entry, head, commitUrl } = resolveGithubCommitTarget(p, args);
-      const list = getGithubJsonArray(powers, `${commitUrl}/pulls`, (status) => {
+      const list = fetchCommitPulls(powers, commitUrl, (status) => {
         if (status === 422) {
           throw new ObserverError(
             "GITHUB_UNKNOWN_COMMIT",
@@ -98,10 +98,7 @@ export const githubPullObserver: Observer<typeof GITHUB_PULL_OBSERVER_ID, Github
         }
       });
       const pulls = matchingPulls(list, head, entry.base);
-      const merged =
-        entry.base === undefined
-          ? pulls.find((pr) => pr.mergedAt !== undefined)
-          : latestMerged(pulls);
+      const merged = selectMergedPull(pulls);
       if (merged !== undefined) {
         const evidence = mergedEvidence(merged);
         return evidence === undefined ? { ok: true } : { ok: true, evidence };
