@@ -12,6 +12,7 @@ import {
   type WorldPowers,
 } from "../src/spec.js";
 import { githubChecksObserver, httpStatusObserver, type GithubChecksParams } from "../src/std.js";
+import { mainMerge, releaseMerge, releasePull, twoPulls } from "./github-two-pulls.js";
 
 interface Stub {
   readonly path: string;
@@ -2055,6 +2056,100 @@ describe("std HTTP observers (github-checks and http-status)", () => {
         expect(seen).toEqual([]);
       }
     }
+  });
+
+  it("with base, reads checks at the merge commit of the pull merged into that branch", () => {
+    const run = (params: GithubChecksParams, stubs: readonly Stub[]) => {
+      const seen: WorldNetworkRequest[] = [];
+      const observed = githubChecksObserver.dispatch(
+        { check: "ci.green", args: { repo: "api", head: "abc1234" }, params },
+        netWorld(stubs, seen),
+      );
+      return { observed, paths: seen.map((r) => new URL(r.url).pathname) };
+    };
+    const entry = { owner: "acme", name: "api", required: ["build"], at: "merge-commit" } as const;
+    const twoMerges = [
+      ...checkStubsAt(releaseMerge, "success"),
+      ...checkStubsAt(mainMerge, "failure"),
+      pullsStub(twoPulls),
+    ];
+    const mainRed = {
+      observed: {
+        ok: false,
+        evidence: {
+          refs: [
+            { kind: "commit", id: mainMerge },
+            { kind: "pull-request", id: "11", url: "https://github.com/acme/api/pull/11" },
+            { kind: "check-run", id: "2", url: `https://github.com/acme/api/runs/${mainMerge}` },
+          ],
+        },
+      },
+      paths: [
+        "/repos/acme/api/commits/abc1234/pulls",
+        `/repos/acme/api/commits/${mainMerge}/check-runs`,
+        `/repos/acme/api/commits/${mainMerge}/status`,
+      ],
+    };
+
+    expect(run({ ...entry, base: "main" }, twoMerges)).toEqual(mainRed);
+    const unfiltered = run(entry, twoMerges);
+    expect(unfiltered.observed.ok).toBe(true);
+    expect(unfiltered.observed.evidence?.refs?.[0]).toEqual({ kind: "commit", id: releaseMerge });
+    expect(
+      run({ ...entry, base: "main" }, [
+        ...checkStubsAt(releaseMerge, "success"),
+        pullsStub([releasePull]),
+      ]),
+    ).toEqual({ observed: { ok: null }, paths: ["/repos/acme/api/commits/abc1234/pulls"] });
+    expect(
+      run(
+        {
+          byRepo: {
+            api: { ...entry, base: "main" },
+            web: { ...entry, name: "web", base: "release/1" },
+          },
+        },
+        twoMerges,
+      ),
+    ).toEqual(mainRed);
+    expect(
+      checkObserver(githubChecksObserver, {
+        params: { ...entry, head: "abc1234", base: "main" },
+        invalidParams: [
+          { params: { ...entry, base: "" }, path: ["base"] },
+          { params: { ...entry, base: 1 }, path: ["base"] },
+          { params: { byRepo: { api: { ...entry, base: "" } } }, path: ["byRepo", "api", "base"] },
+        ],
+        cases: [{ check: "ci.green", args: {}, powers: netWorld(twoMerges), ok: false }],
+      }),
+    ).toEqual([]);
+
+    const conflictElsewhere = [
+      { path: "/repos/acme/api/commits/abc1234/check-runs", status: 200, body: { check_runs: [] } },
+      { path: "/repos/acme/api/commits/abc1234/status", status: 200, body: { statuses: [] } },
+      pullsStub([
+        {
+          number: 42,
+          state: "open",
+          head: { sha: "abc1234deadbeef" },
+          base: { ref: "release/1" },
+          html_url: "https://github.com/acme/api/pull/42",
+        },
+      ]),
+      {
+        path: "/repos/acme/api/pulls/42",
+        status: 200,
+        body: { state: "open", head: { sha: "abc1234deadbeef" }, mergeable: false },
+      },
+    ];
+    const atHead = { ...entry, at: "head", failOnMergeConflict: true } as const;
+    expect(run({ ...atHead, base: "main" }, conflictElsewhere).observed).toEqual({ ok: null });
+    expect(run(atHead, conflictElsewhere).observed).toEqual({
+      ok: false,
+      evidence: {
+        refs: [{ kind: "pull-request", id: "42", url: "https://github.com/acme/api/pull/42" }],
+      },
+    });
   });
 
   it("scans every page of associated pull requests before choosing a merge commit", () => {

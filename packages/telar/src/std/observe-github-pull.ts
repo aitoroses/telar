@@ -10,6 +10,7 @@ import {
 import type { StandardSchema } from "../standard-schema.js";
 import {
   getGithubJsonArray,
+  latestMerged,
   matchingPulls,
   parseGithubRepoEntry,
   parseGithubRepoParams,
@@ -79,15 +80,16 @@ function closedEvidence(pulls: readonly PullSummary[]): Evidence | undefined {
 
 /**
  * std's github-pull observer, written on the public SDK over `powers.network`.
- * Reads pull requests for a commit SHA and observes whether a PR with that head merged.
+ * Reads pull requests for a commit SHA and observes whether a PR with that head merged, into
+ * `base` when the entry names one.
  */
 export const githubPullObserver: Observer<typeof GITHUB_PULL_OBSERVER_ID, GithubPullParams> =
   defineObserver({
     id: GITHUB_PULL_OBSERVER_ID,
     params,
     observe: ({ args, params: p }, powers): Observed => {
-      const { entry, head, base } = resolveGithubCommitTarget(p, args);
-      const list = getGithubJsonArray(powers, `${base}/pulls`, (status) => {
+      const { entry, head, commitUrl } = resolveGithubCommitTarget(p, args);
+      const list = getGithubJsonArray(powers, `${commitUrl}/pulls`, (status) => {
         if (status === 422) {
           throw new ObserverError(
             "GITHUB_UNKNOWN_COMMIT",
@@ -95,8 +97,8 @@ export const githubPullObserver: Observer<typeof GITHUB_PULL_OBSERVER_ID, Github
           );
         }
       });
-      const pulls = matchingPulls(list, head);
-      const merged = pulls.find((pr) => pr.mergedAt !== undefined);
+      const pulls = matchingPulls(list, head, entry.base);
+      const merged = latestMerged(pulls);
       if (merged !== undefined) {
         const evidence = mergedEvidence(merged);
         return evidence === undefined ? { ok: true } : { ok: true, evidence };

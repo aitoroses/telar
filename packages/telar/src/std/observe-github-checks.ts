@@ -1,4 +1,3 @@
-import { parseIsoUtc } from "../iso.js";
 import {
   ObserverError,
   defineObserver,
@@ -10,13 +9,18 @@ import {
 import type { WorldPowers } from "../powers.js";
 import type { StandardSchema } from "../standard-schema.js";
 import {
+  compareOptionalNumber,
+  compareOptionalUnsignedInt,
   getGithubJsonArray,
   getGithubJsonObject,
   isRec,
   jsonId,
+  latestMerged,
   matchingPulls,
   nonEmpty,
   parseGithubRepoEntry,
+  parseIsoMs,
+  parseNumericId,
   parseGithubRepoParams,
   resolveGithubCommitTarget,
   type GithubRepoEntry,
@@ -64,32 +68,6 @@ interface RunDetail {
   readonly startedAtMs?: number;
   readonly completedAtMs?: number;
   readonly updatedAtMs?: number;
-}
-
-const ISO_TS_RE =
-  /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/;
-
-function parseIsoMs(value: unknown): number | undefined {
-  if (typeof value !== "string") return undefined;
-  const direct = parseIsoUtc(value);
-  if (direct !== undefined) return direct;
-  const m = ISO_TS_RE.exec(value);
-  if (m === null) return undefined;
-  const base = m[1];
-  const frac = m[2];
-  const tz = m[3];
-  if (base === undefined || tz === undefined) return undefined;
-  const normalized =
-    frac === undefined ? `${base}Z` : `${base}.${frac.slice(0, 3).padEnd(3, "0")}Z`;
-  const utcBaseMs = parseIsoUtc(normalized);
-  if (utcBaseMs === undefined) return undefined;
-  if (tz === "Z") return utcBaseMs;
-  const sign = m[4];
-  const offH = Number(m[5]);
-  const offM = Number(m[6]);
-  if (offH > 23 || offM > 59) return undefined;
-  const offsetMs = (offH * 60 + offM) * 60_000;
-  return sign === "+" ? utcBaseMs - offsetMs : utcBaseMs + offsetMs;
 }
 
 function parseAfter(
@@ -182,8 +160,8 @@ function parseAt(
 function parseEntry(raw: unknown, path: readonly string[]): Parsed<GithubChecksEntry> {
   if (!isRec(raw))
     return { issues: [{ path, message: "a github-checks entry must be an object" }] };
-  const base = parseGithubRepoEntry(raw, path, "github-checks");
-  if ("issues" in base) return base;
+  const repo = parseGithubRepoEntry(raw, path, "github-checks");
+  if ("issues" in repo) return repo;
   const required = parseStringList(raw, "required", path, true);
   if ("issues" in required) return required;
   const requiredPrefixes = parseStringList(raw, "requiredPrefixes", path, true);
@@ -239,7 +217,7 @@ function parseEntry(raw: unknown, path: readonly string[]): Parsed<GithubChecksE
   if ("issues" in at) return at;
   return {
     value: {
-      ...base.value,
+      ...repo.value,
       ...(required.value !== undefined ? { required: required.value } : {}),
       ...(requiredPrefixes.value !== undefined ? { requiredPrefixes: requiredPrefixes.value } : {}),
       ...(allReported !== undefined ? { allReported } : {}),
@@ -346,35 +324,6 @@ interface CheckRunCandidate {
   readonly index: number;
 }
 
-function parseNumericId(value: unknown): string | undefined {
-  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
-    return String(value);
-  }
-  if (typeof value === "string" && /^\d+$/.test(value)) {
-    return value.replace(/^0+(?=\d)/, "");
-  }
-  return undefined;
-}
-
-function compareUnsignedIntStrings(a: string, b: string): number {
-  if (a.length !== b.length) return a.length - b.length;
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function compareOptionalNumber(a: number | undefined, b: number | undefined): number {
-  if (a === b) return 0;
-  if (a === undefined) return -1;
-  if (b === undefined) return 1;
-  return a < b ? -1 : 1;
-}
-
-function compareOptionalUnsignedInt(a: string | undefined, b: string | undefined): number {
-  if (a === b) return 0;
-  if (a === undefined) return -1;
-  if (b === undefined) return 1;
-  return compareUnsignedIntStrings(a, b);
-}
-
 function compareCandidates(a: CheckRunCandidate, b: CheckRunCandidate, allHaveId: boolean): number {
   if (allHaveId) {
     const byId = compareOptionalUnsignedInt(a.numericId, b.numericId);
@@ -406,7 +355,7 @@ function selectLatestCandidate(
 
 function fetchAllPagedItems(
   powers: WorldPowers,
-  base: string,
+  commitUrl: string,
   endpoint: "check-runs" | "status",
   listKey: "check_runs" | "statuses",
   itemLabel: string,
@@ -416,7 +365,7 @@ function fetchAllPagedItems(
   for (let page = 1; page <= MAX_GITHUB_PAGES; page++) {
     const doc = getGithubJsonObject(
       powers,
-      `${base}/${endpoint}?per_page=${String(GITHUB_PAGE_SIZE)}&page=${String(page)}`,
+      `${commitUrl}/${endpoint}?per_page=${String(GITHUB_PAGE_SIZE)}&page=${String(page)}`,
     );
     const list: unknown = doc[listKey];
     if (!Array.isArray(list)) {
@@ -453,12 +402,12 @@ function fetchAllPagedItems(
   );
 }
 
-function fetchAllCheckRuns(powers: WorldPowers, base: string): readonly unknown[] {
-  return fetchAllPagedItems(powers, base, "check-runs", "check_runs", "runs");
+function fetchAllCheckRuns(powers: WorldPowers, commitUrl: string): readonly unknown[] {
+  return fetchAllPagedItems(powers, commitUrl, "check-runs", "check_runs", "runs");
 }
 
-function fetchAllStatuses(powers: WorldPowers, base: string): readonly unknown[] {
-  return fetchAllPagedItems(powers, base, "status", "statuses", "statuses");
+function fetchAllStatuses(powers: WorldPowers, commitUrl: string): readonly unknown[] {
+  return fetchAllPagedItems(powers, commitUrl, "status", "statuses", "statuses");
 }
 
 function collectCheckRuns(
@@ -644,21 +593,21 @@ function evaluateChecks(
 
 function detectMergeConflict(
   powers: WorldPowers,
-  base: string,
-  repoBase: string,
-  head: string,
+  entry: GithubChecksEntry,
+  target: CommitTarget,
 ): Observed {
+  const { commitUrl, repoBase, head } = target;
   let unknownCommit = false;
   let rawPulls: readonly unknown[];
   try {
-    rawPulls = getGithubJsonArray(powers, `${base}/pulls`, (status) => {
+    rawPulls = getGithubJsonArray(powers, `${commitUrl}/pulls`, (status) => {
       if (status === 422) unknownCommit = true;
     });
   } catch (err) {
     if (unknownCommit) return { ok: null };
     throw err;
   }
-  const openPulls = matchingPulls(rawPulls, head).filter(
+  const openPulls = matchingPulls(rawPulls, head, entry.base).filter(
     (pr): pr is PullSummary & { readonly number: string } =>
       pr.state === "open" && pr.number !== undefined && /^\d+$/.test(pr.number),
   );
@@ -689,27 +638,20 @@ function detectMergeConflict(
   return { ok: null };
 }
 
-interface MergedPull {
-  readonly mergeCommitSha: string;
-  readonly mergedAtMs?: number;
-  readonly number?: string;
-  readonly url?: string;
+interface CommitTarget {
+  readonly commitUrl: string;
+  readonly repoBase: string;
+  readonly head: string;
 }
 
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
 
-function compareMergedPulls(a: MergedPull, b: MergedPull): number {
-  const byMergedAt = compareOptionalNumber(a.mergedAtMs, b.mergedAtMs);
-  if (byMergedAt !== 0) return byMergedAt;
-  return compareOptionalUnsignedInt(parseNumericId(a.number), parseNumericId(b.number));
-}
-
-function fetchAllAssociatedPulls(powers: WorldPowers, base: string): readonly unknown[] {
+function fetchAllAssociatedPulls(powers: WorldPowers, commitUrl: string): readonly unknown[] {
   const all: unknown[] = [];
   for (let page = 1; page <= MAX_GITHUB_PAGES; page++) {
     const list = getGithubJsonArray(
       powers,
-      `${base}/pulls?per_page=${String(GITHUB_PAGE_SIZE)}&page=${String(page)}`,
+      `${commitUrl}/pulls?per_page=${String(GITHUB_PAGE_SIZE)}&page=${String(page)}`,
     );
     for (const item of list) all.push(item);
     if (list.length < GITHUB_PAGE_SIZE) return all;
@@ -720,21 +662,20 @@ function fetchAllAssociatedPulls(powers: WorldPowers, base: string): readonly un
   );
 }
 
-function latestMergedPull(powers: WorldPowers, base: string, head: string): MergedPull | undefined {
-  let best: MergedPull | undefined;
-  for (const pr of matchingPulls(fetchAllAssociatedPulls(powers, base), head)) {
-    const sha = pr.mergeCommitSha;
-    if (pr.mergedAt === undefined || sha === undefined || !FULL_SHA_RE.test(sha)) continue;
-    const mergedAtMs = parseIsoMs(pr.mergedAt);
-    const next: MergedPull = {
-      mergeCommitSha: sha,
-      ...(mergedAtMs !== undefined ? { mergedAtMs } : {}),
-      ...(pr.number !== undefined ? { number: pr.number } : {}),
-      ...(pr.url !== undefined ? { url: pr.url } : {}),
-    };
-    if (best === undefined || compareMergedPulls(next, best) > 0) best = next;
-  }
-  return best;
+function latestMergedPull(
+  powers: WorldPowers,
+  entry: GithubChecksEntry,
+  target: CommitTarget,
+): (PullSummary & { readonly mergeCommitSha: string }) | undefined {
+  const merged = matchingPulls(
+    fetchAllAssociatedPulls(powers, target.commitUrl),
+    target.head,
+    entry.base,
+  ).filter(
+    (pr): pr is PullSummary & { readonly mergeCommitSha: string } =>
+      pr.mergeCommitSha !== undefined && FULL_SHA_RE.test(pr.mergeCommitSha),
+  );
+  return latestMerged(merged);
 }
 
 function observeChecksAt(
@@ -753,10 +694,10 @@ function observeChecksAt(
 function observeMergeCommit(
   powers: WorldPowers,
   entry: GithubChecksEntry,
-  target: { readonly base: string; readonly repoBase: string; readonly head: string },
+  target: CommitTarget,
   afterMs: number | undefined,
 ): Observed {
-  const pr = latestMergedPull(powers, target.base, target.head);
+  const pr = latestMergedPull(powers, entry, target);
   if (pr === undefined) return { ok: null };
   const verdict = observeChecksAt(
     powers,
@@ -785,23 +726,24 @@ function observeMergeCommit(
 /**
  * std's github-checks observer, written on the public SDK over `powers.network`.
  * Reads GitHub check-runs and commit statuses for a commit SHA, or with `at: "merge-commit"` for
- * the merge commit of the latest merged PR with that head, and evaluates `required`,
- * `requiredPrefixes`, and `allReported`.
+ * the merge commit of the latest merged PR with that head (into `base` when the entry names one),
+ * and evaluates `required`, `requiredPrefixes`, and `allReported`.
  */
 export const githubChecksObserver: Observer<typeof GITHUB_CHECKS_OBSERVER_ID, GithubChecksParams> =
   defineObserver({
     id: GITHUB_CHECKS_OBSERVER_ID,
     params,
     observe: ({ args, params: p }, powers): Observed => {
-      const { entry, head, repoBase, base } = resolveGithubCommitTarget(p, args);
+      const { entry, head, repoBase, commitUrl } = resolveGithubCommitTarget(p, args);
+      const target = { commitUrl, repoBase, head };
       const afterMs = resolveAfterMs(entry, p, args);
       if (resolveAt(entry, p, args) === "merge-commit") {
-        return observeMergeCommit(powers, entry, { base, repoBase, head }, afterMs);
+        return observeMergeCommit(powers, entry, target, afterMs);
       }
-      const verdict = observeChecksAt(powers, entry, base, afterMs);
+      const verdict = observeChecksAt(powers, entry, commitUrl, afterMs);
       const failOnConflict =
         entry.failOnMergeConflict ?? ("byRepo" in p ? p.failOnMergeConflict : undefined) ?? false;
       if (verdict.ok !== null || !failOnConflict) return verdict;
-      return detectMergeConflict(powers, base, repoBase, head);
+      return detectMergeConflict(powers, entry, target);
     },
   });
