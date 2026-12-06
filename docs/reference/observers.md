@@ -110,12 +110,12 @@ Exported as `githubPullObserver` from `telar/std` ([packages/telar/src/std/obser
   - Direct: `{ owner, name, head?, base?, apiScheme?, apiAuthority? }`
   - Table lookup: `{ repo: { "$check": "repo" }, head: { "$check": "head" }, byRepo: { "<repo>": { owner, name, base?, apiScheme?, apiAuthority? } } }`
   - `base` is an optional non-empty branch name set per entry only. Any other value is refused at its `path` on admission.
-  - Merged pull rule, shared with [`github-checks/1`](#telarstdobservegithub-checks1) at `at: "merge-commit"`: the observer reads every page of `/commits/{head}/pulls` (`per_page=100`, up to 10 pages; more than 10 full pages refuses with `GITHUB_API_ERROR`) and keeps pull requests whose `head.sha` matches `head` (and whose `base.ref` equals `base` when set). Among those with `merged_at`, it prefers the ones with a 40-hex `merge_commit_sha` when any exist, then picks the latest `merged_at`, then the larger pull request number. That pull request supplies the evidence.
+  - Merged pull rule, shared with [`github-checks/1`](#telarstdobservegithub-checks1) at `at: "merge-commit"`: the observer reads every page of `/commits/{head}/pulls` (`per_page=100`, up to 10 pages; a full tenth page refuses with `GITHUB_API_ERROR`) and keeps pull requests whose `head.sha` matches `head` (and whose `base.ref` equals `base` when set). Among those with `merged_at`, it prefers the ones with a 40-hex `merge_commit_sha` when any exist, then picks the latest `merged_at`, then the larger pull request number. That pull request supplies the evidence.
   - Defaults: `apiScheme = "https"`, `apiAuthority = "api.github.com"`.
 - **Grants:** `capabilities: ["network"]` and `network` GET to `{apiScheme}://{apiAuthority}/repos/...` on `roster.grants["telar.std"]`.
 - **Credentials:** Resolved in Rust for `https://api.github.com` only, through the same `GITHUB_PIECES` rule as `github-checks/1` (`GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth token --hostname github.com`, otherwise anonymous). No `secretRef` or `secrets` grant entry is needed; a 401 or 404 with no credential refuses with `GITHUB_AUTH_MISSING`.
 - **Result:**
-  - `ok: true` when any pull request with `head.sha == head` has `merged_at` set. With several merged pull requests on one head, the latest merged one wins.
+  - `ok: true` when any pull request with `head.sha == head` has `merged_at` set. With several merged pull requests on one head, the [merged pull rule](#telarstdobservegithub-pull1) above picks one.
   - `ok: null` when an open pull request matches `head` and none merged, or when GitHub returns an empty list (`[]`) or no pull request with that head.
   - `ok: false` when every pull request matching `head` is closed without a merge.
   - HTTP `422` refuses with `GITHUB_UNKNOWN_COMMIT`.
