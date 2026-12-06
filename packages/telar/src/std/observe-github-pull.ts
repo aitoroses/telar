@@ -98,7 +98,10 @@ export const githubPullObserver: Observer<typeof GITHUB_PULL_OBSERVER_ID, Github
         }
       });
       const pulls = matchingPulls(list, head, entry.base);
-      const merged = latestMerged(pulls);
+      const merged =
+        entry.base === undefined
+          ? pulls.find((pr) => pr.mergedAt !== undefined)
+          : latestMerged(pulls);
       if (merged !== undefined) {
         const evidence = mergedEvidence(merged);
         return evidence === undefined ? { ok: true } : { ok: true, evidence };

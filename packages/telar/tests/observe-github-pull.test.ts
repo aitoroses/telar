@@ -502,6 +502,7 @@ describe("githubPullObserver (telar.std/observe/github-pull/1)", () => {
         ],
       },
     });
+    expect(observeTwoPulls(direct, twoPulls.toReversed())).toEqual(mainEvidence);
     expect(observeTwoPulls({ ...direct, base: "main" }, [releasePull])).toEqual({ ok: null });
     expect(
       observeTwoPulls(
