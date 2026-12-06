@@ -43,7 +43,7 @@ With no instance registered, nothing falls back: every context-aware verb, `stat
    ```
 
 2. [`telar resume <instance>`](#telar-resume) is the one way to let [`telar host --all`](host.md#multi-instance-supervision-pause-and-resume) run it. A scratch `telar init` or `telar check` never makes a running `telar host --all` run that installation.
-3. An active registration is never repointed. When `configDir` names another directory and the instance is not paused, the verb refuses with `INSTANCE_ELSEWHERE` and leaves `host.json` unchanged. A symlink or another spelling of the same directory is the same checkout.
+3. An active registration is never repointed. When `configDir` names another directory and the instance is not paused, the verb refuses with `INSTANCE_ELSEWHERE` and leaves `host.json` unchanged. A symlink or another spelling of the same directory is the same checkout, and for the same checkout the verb writes nothing to `host.json`.
 4. A paused registration moves to the new checkout and stays paused, and the verb prints the `REGISTERED` line.
 
 Single-instance `telar host` runs its own checkout whether or not the registration is paused. To move a running instance to another checkout:

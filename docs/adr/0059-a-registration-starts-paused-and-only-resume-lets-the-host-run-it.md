@@ -19,7 +19,7 @@ A worse case was silent. When the name was already registered, the write repoint
    ```
 
 2. **`telar resume <instance>` is the one way to let `telar host --all` run a registration.** No other verb clears `paused`.
-3. **An active registration is never repointed.** When the instance is registered, not paused, and `configDir` names another directory, `telar init`, `telar check` and `telar host` refuse with `INSTANCE_ELSEWHERE` and leave `host.json` unchanged. Two paths are the same directory when they have the same filesystem identity (device, inode). A symlink or another spelling of the same directory is not another directory.
+3. **An active registration is never repointed.** When the instance is registered, not paused, and `configDir` names another directory, `telar init`, `telar check` and `telar host` refuse with `INSTANCE_ELSEWHERE` and leave `host.json` unchanged. Two paths are the same directory when they have the same filesystem identity (device, inode). A symlink or another spelling of the same directory is not another directory, and for the same directory the verbs write nothing to `host.json`, in any pause state.
 4. **A paused registration moves and stays paused.** When the instance is paused, the same verbs point `configDir` at the new checkout, keep `"paused": true`, and print the `REGISTERED` line.
 
 Single-instance `telar host` runs its own checkout whether or not the registration is paused. Existing registrations keep their state. No migration runs.

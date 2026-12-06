@@ -358,21 +358,42 @@ export default installation.config({{
         fleet.telar(&dir).arg("check").assert().success();
         assert_eq!(fleet.host_json("scratch")["paused"], json!(true));
 
+        let fresh = fleet.root.join("fresh-checkout");
+        fs::create_dir_all(&fresh).unwrap();
+        let module = multi_role_module("fresh", QuerySet::StandardOnly);
+        fs::write(fresh.join("installation.ts"), module).unwrap();
+        fs::write(fresh.join("telar.config.ts"), runner_config("fresh")).unwrap();
+        fleet.telar(&fresh).arg("update").assert().success();
+        assert!(!fleet.xdg_config.join("telar/fresh/host.json").exists());
+        let check = stderr_of(fleet.telar(&fresh).arg("check"));
+        assert_eq!(
+            check,
+            "REGISTERED fresh paused: run telar resume fresh to let telar host --all run it\n"
+        );
+        assert_eq!(fleet.host_json("fresh")["paused"], json!(true));
+
         fleet.run_ok(&["host", "--all", "--once"]);
         let st = fleet.status_all();
         assert_eq!(
             status_entry(&st, "alpha")["seats"][0]["holder"]["thread"],
             "thread-alpha"
         );
-        assert_eq!(status_entry(&st, "scratch")["hostStatus"], "paused");
-        assert!(!fleet.trail_path("scratch").exists());
+        for name in ["scratch", "fresh"] {
+            assert_eq!(status_entry(&st, name)["hostStatus"], "paused");
+            assert!(!fleet.trail_path(name).exists());
+        }
 
-        assert_eq!(fleet.run_ok(&["resume", "scratch"]), "RESUMED scratch\n");
+        for name in ["scratch", "fresh"] {
+            assert_eq!(fleet.run_ok(&["resume", name]), format!("RESUMED {name}\n"));
+        }
         fleet.run_ok(&["host", "--all", "--once"]);
-        assert_eq!(
-            status_entry(&fleet.status_all(), "scratch")["seats"][0]["holder"]["thread"],
-            "thread-scratch"
-        );
+        let st = fleet.status_all();
+        for name in ["scratch", "fresh"] {
+            assert_eq!(
+                status_entry(&st, name)["seats"][0]["holder"]["thread"],
+                format!("thread-{name}")
+            );
+        }
     }
 
     #[test]

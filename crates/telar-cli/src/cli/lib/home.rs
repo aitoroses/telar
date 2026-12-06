@@ -295,21 +295,23 @@ impl InstallationHome {
             .map_err(|e| format!("HOME_ERROR: {e}"))?;
         self.ensure_data_and_state_dirs()?;
         let _meta_lock = lock_host_meta(&config_files)?;
-        let (paused, registration) = match self.read_host_meta().ok().flatten() {
-            Some(meta) if meta.config_dir == config_checkout => return Ok(Registration::Kept),
-            Some(meta) if same_dir(&meta.config_dir, config_checkout) => {
-                (meta.paused, Registration::Kept)
+        match self.read_host_meta().ok().flatten() {
+            Some(meta)
+                if meta.config_dir == config_checkout
+                    || same_dir(&meta.config_dir, config_checkout) =>
+            {
+                return Ok(Registration::Kept);
             }
             Some(meta) if meta.paused == PauseState::Active => {
                 return Ok(Registration::Elsewhere(meta.config_dir));
             }
-            Some(_) | None => (PauseState::Paused, Registration::Written),
-        };
+            Some(_) | None => {}
+        }
         let checkout = config_checkout
             .to_str()
             .ok_or_else(|| String::from("non-UTF-8 config checkout path"))?;
-        self.write_host_meta(&config_files, checkout, paused)?;
-        Ok(registration)
+        self.write_host_meta(&config_files, checkout, PauseState::Paused)?;
+        Ok(Registration::Written)
     }
 
     pub(super) fn read_host_meta(&self) -> Result<Option<HostMeta>, String> {
@@ -1007,12 +1009,16 @@ mod tests {
         symlink(&checkout, &respelled).unwrap();
         assert_eq!(home.ensure_created(&respelled).unwrap(), Registration::Kept);
         assert_eq!(
-            home.read_host_meta().unwrap().unwrap().paused,
-            PauseState::Active
+            fs::read_to_string(home.config_dir.join("host.json")).unwrap(),
+            raw_active
         );
         assert_eq!(
             home.ensure_created(&elsewhere).unwrap(),
-            Registration::Elsewhere(respelled)
+            Registration::Elsewhere(checkout)
+        );
+        assert_eq!(
+            fs::read_to_string(home.config_dir.join("host.json")).unwrap(),
+            raw_active
         );
 
         home.set_paused(PauseState::Paused).unwrap();
