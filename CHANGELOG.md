@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.22.0](https://github.com/aitoroses/telar/compare/v0.21.0...v0.22.0) (2026-12-06)
+
+
+### Features
+
+* **cli:** a new registration starts paused and only telar resume lets host --all run it ([#415](https://github.com/aitoroses/telar/issues/415)) ([63f164c](https://github.com/aitoroses/telar/commit/63f164cc4386138dc4ded84207aeb8552de8a911))
+* **host:** a timed-out runner call names its children, and host.log lines carry UTC time ([#417](https://github.com/aitoroses/telar/issues/417)) ([5bd8129](https://github.com/aitoroses/telar/commit/5bd81292c89338012cee0cb3143702bfb5fa75de))
+
 ## [0.21.0](https://github.com/aitoroses/telar/compare/v0.20.1...v0.21.0) (2026-12-06)
 
 
