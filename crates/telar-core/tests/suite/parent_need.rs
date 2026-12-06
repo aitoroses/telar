@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+    use std::collections::BTreeSet;
     use telar_core::case::{DebtSubject::State, Engine, replay_from_store};
     use telar_core::protocol::{
         CaseId, DataMap, InstallationSpec, ProtocolName, RoleName, SpecProblem, SpecProblemKind,
@@ -148,7 +149,7 @@ mod tests {
         let work = w.open("work", "none");
         w.answer(&work, "Set", "other");
         assert_eq!(w.state(&root), "Open asked");
-        assert!(!w.eng.awaits_open_parent(&root));
+        assert!(w.eng.awaited_cases(&root).is_empty());
         w.replays();
     }
 
@@ -157,9 +158,9 @@ mod tests {
         let mut w = World::new();
         let work = w.open("work", "none");
         let child = opened_consult(&w.answer(&work, "Ask", "q1"));
-        assert!(w.eng.awaits_open_parent(&child));
+        assert_eq!(w.eng.awaited_cases(&child), BTreeSet::from([work.clone()]));
         w.answer(&work, "Set", "none");
-        assert!(!w.eng.awaits_open_parent(&child));
+        assert!(w.eng.awaited_cases(&child).is_empty());
     }
 
     fn refused(spec: &Value, path: &str, names: &str) {
