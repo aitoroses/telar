@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.18.0](https://github.com/aitoroses/telar/compare/v0.17.0...v0.18.0) (2026-12-06)
+
+
+### Features
+
+* **cli:** with no instance chosen, resolve the only registered one and run status, query and check as --all ([#394](https://github.com/aitoroses/telar/issues/394)) ([8d732e2](https://github.com/aitoroses/telar/commit/8d732e2b633cb1526397d15fc356db1c7f614a4d))
+
 ## [0.17.0](https://github.com/aitoroses/telar/compare/v0.16.0...v0.17.0) (2026-12-05)
 
 
