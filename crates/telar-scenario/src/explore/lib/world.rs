@@ -2,7 +2,7 @@ use super::bank::Bank;
 use crate::plugin::{PluginHost, StdioSendGate};
 use crate::runner::RunEvaluators;
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use telar_core::case::{
     AnswerNeed, CasePhase, CaseSnapshot, DebtSubject, Engine, EngineError, OpenDebt, OpenReceipt,
@@ -259,6 +259,8 @@ pub(super) fn seatings(eng: &Eng) -> Vec<Action> {
     out
 }
 
+type Awaiting<'a> = BTreeMap<&'a CaseId, BTreeSet<CaseId>>;
+
 pub(super) fn stranded((eng, shown): (&Eng, &Shown)) -> Vec<CaseSnapshot> {
     let snapshots = eng.snapshots();
     let receipts = eng.open_receipts();
@@ -274,7 +276,12 @@ pub(super) fn stranded((eng, shown): (&Eng, &Shown)) -> Vec<CaseSnapshot> {
     let alone =
         |id: &&CaseId| !eng.message_moves(id).is_empty() || !eng.case_awaited_checks(id).is_empty();
     let mut live: BTreeSet<&CaseId> = held.chain(ids().filter(alone)).collect();
-    let awaiting: BTreeSet<&CaseId> = ids().filter(|id| eng.awaits_open_parent(id)).collect();
+    let awaiting: Awaiting<'_> = open
+        .iter()
+        .map(|s| (s, eng.awaited_cases(s.id())))
+        .filter(|(s, cases)| s.parent().is_some_and(|p| cases.contains(p)))
+        .map(|(s, cases)| (s.id(), cases))
+        .collect();
     while let Some(case) = open
         .iter()
         .find(|s| !live.contains(s.id()) && lent_a_move(s, &open, (&awaiting, &live)))
@@ -290,12 +297,14 @@ pub(super) fn stranded((eng, shown): (&Eng, &Shown)) -> Vec<CaseSnapshot> {
 fn lent_a_move(
     case: &CaseSnapshot,
     open: &[&CaseSnapshot],
-    (awaiting, live): (&BTreeSet<&CaseId>, &BTreeSet<&CaseId>),
+    (awaiting, live): (&Awaiting<'_>, &BTreeSet<&CaseId>),
 ) -> bool {
     let id = case.id();
-    let child = open
-        .iter()
-        .any(|c| c.parent() == Some(id) && (!awaiting.contains(c.id()) || live.contains(c.id())));
-    let parent = awaiting.contains(id) && case.parent().is_some_and(|p| live.contains(p));
-    child || parent
+    let child = open.iter().any(|c| {
+        c.parent() == Some(id) && (!awaiting.contains_key(c.id()) || live.contains(c.id()))
+    });
+    let awaited = awaiting
+        .get(id)
+        .is_some_and(|cases| cases.iter().any(|c| live.contains(c)));
+    child || awaited
 }

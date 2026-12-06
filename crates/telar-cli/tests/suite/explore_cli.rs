@@ -298,6 +298,13 @@ export function call(frame) {{
     }
 
     #[test]
+    fn a_child_a_live_case_can_release_is_not_stranded_while_it_also_awaits_its_parent() {
+        let (code, report) = explore_to("parent-gate", "2", &[]);
+        assert_eq!(code, 0, "{report:#}");
+        assert_eq!(report["violations"], json!([]), "{report:#}");
+    }
+
+    #[test]
     fn a_case_waiting_on_a_message_a_live_seat_can_send_is_not_stranded() {
         let (code, report) = explore_to("live-seat", "5", &[]);
         assert_eq!(code, 0, "{report:#}");

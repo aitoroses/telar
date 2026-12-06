@@ -1,0 +1,16 @@
+{
+  "format": "telar.scenario/1",
+  "id": "explore/parent-gate",
+  "title": "A consult ends when its parent's flag changes or when a separate gate case ends, and the gate is answered, which ends all three",
+  "spec": "parent-gate.spec.json",
+  "steps": [
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "as": "l"}},
+    {"input": {"kind": "open", "protocol": "gate", "data": {}, "as": "g"}},
+    {"input": {"kind": "open", "protocol": "work", "data": {"flag": "a"}, "as": "w"}},
+    {"input": {"kind": "answer", "case": "$w", "seat": "$l", "payload": {"flag": "a", "after": ["$g"]}}, "bind": {"c1": {"kind": "case", "protocol": "consult"}}},
+    {
+      "input": {"kind": "answer", "case": "$g", "seat": "$l", "payload": {}},
+      "expect": {"trail": {"contains": [{"kind": "case-closed", "case_id": "$g"}, {"kind": "case-closed", "case_id": "$c1"}, {"kind": "case-closed", "case_id": "$w"}]}}
+    }
+  ]
+}

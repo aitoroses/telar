@@ -344,18 +344,27 @@ pub(super) fn awaits_open_parent(table: &CaseTable, rec: &CaseRecord, need: &Par
 }
 
 pub(super) fn awaits_open_case(table: &CaseTable, rec: &CaseRecord, field: &FieldName) -> bool {
-    let Some(ExactJson::Array(refs)) = rec.snapshot.data.get(field.as_str()) else {
-        return false;
+    !cases_ended_met(table, rec, field) && open_listed(table, rec, field).next().is_some()
+}
+
+fn open_listed<'a>(
+    table: &'a CaseTable,
+    rec: &'a CaseRecord,
+    field: &FieldName,
+) -> impl Iterator<Item = &'a CaseId> {
+    let refs = match rec.snapshot.data.get(field.as_str()) {
+        Some(ExactJson::Array(refs)) => refs.as_slice(),
+        Some(_) | None => &[],
     };
-    !cases_ended_met(table, rec, field)
-        && refs.iter().any(|listed| {
-            referenced_case(table, listed).is_some_and(|case| {
-                matches!(
-                    case.snapshot.phase,
-                    CasePhase::Open | CasePhase::FinalPendingEffects
-                )
-            })
+    refs.iter()
+        .filter_map(|listed| referenced_case(table, listed))
+        .filter(|case| {
+            matches!(
+                case.snapshot.phase,
+                CasePhase::Open | CasePhase::FinalPendingEffects
+            )
         })
+        .map(|case| &case.snapshot.id)
 }
 
 pub(super) fn listed_cases(
@@ -443,28 +452,55 @@ pub(super) fn children_awaiting_parent(
     awaiting.map(|rec| rec.snapshot.id.clone()).collect()
 }
 
-pub(super) fn case_awaits_open_parent(
+pub(super) fn case_awaited_cases(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
     case_id: &CaseId,
-) -> bool {
-    (table.cases.get(case_id)).is_some_and(|rec| {
-        open_step_needs_any(artifacts, rec, |needs| needs_open_parent(table, rec, needs))
-    })
+) -> BTreeSet<CaseId> {
+    let mut out = BTreeSet::new();
+    if let Some(rec) = table.cases.get(case_id) {
+        for step in open_steps(artifacts, rec) {
+            awaited_by(table, rec, &step.needs, &mut out);
+        }
+    }
+    out
 }
 
-fn needs_open_parent(table: &CaseTable, rec: &CaseRecord, needs: &[NeedSpec]) -> bool {
-    needs.iter().any(|need| match need {
-        NeedSpec::Parent(need) => awaits_open_parent(table, rec, need),
-        NeedSpec::Any { of } => needs_open_parent(table, rec, of),
-        NeedSpec::Check { .. }
-        | NeedSpec::Answer { .. }
-        | NeedSpec::Authorization(_)
-        | NeedSpec::Children { .. }
-        | NeedSpec::Message { .. }
-        | NeedSpec::BoundReached { .. }
-        | NeedSpec::CasesEnded { .. } => false,
-    })
+fn awaited_by(table: &CaseTable, rec: &CaseRecord, needs: &[NeedSpec], out: &mut BTreeSet<CaseId>) {
+    for need in needs {
+        match need {
+            NeedSpec::Parent(need) => {
+                if awaits_open_parent(table, rec, need) {
+                    out.extend(rec.snapshot.parent.iter().cloned());
+                }
+            }
+            NeedSpec::CasesEnded { field } => {
+                if !cases_ended_met(table, rec, field) {
+                    out.extend(open_listed(table, rec, field).cloned());
+                }
+            }
+            NeedSpec::Any { of } => awaited_by(table, rec, of, out),
+            NeedSpec::Check { .. }
+            | NeedSpec::Answer { .. }
+            | NeedSpec::Authorization(_)
+            | NeedSpec::Children { .. }
+            | NeedSpec::Message { .. }
+            | NeedSpec::BoundReached { .. } => {}
+        }
+    }
+}
+
+fn open_steps<'a>(
+    artifacts: &'a BTreeMap<CasesHash, CasesSpec>,
+    rec: &'a CaseRecord,
+) -> impl Iterator<Item = &'a StepSpec> {
+    let proto = (rec.snapshot.phase == CasePhase::Open)
+        .then(|| artifacts.get(rec.snapshot.spec_version()))
+        .flatten()
+        .and_then(|spec| spec.protocols().get(rec.snapshot.protocol()));
+    (proto.into_iter())
+        .flat_map(|proto| proto.steps.iter())
+        .filter(|step| step.from == rec.snapshot.state)
 }
 
 fn open_step_needs_any(
@@ -472,15 +508,7 @@ fn open_step_needs_any(
     rec: &CaseRecord,
     pred: impl Fn(&[NeedSpec]) -> bool,
 ) -> bool {
-    rec.snapshot.phase == CasePhase::Open
-        && artifacts
-            .get(rec.snapshot.spec_version())
-            .and_then(|spec| spec.protocols().get(rec.snapshot.protocol()))
-            .is_some_and(|proto| {
-                (proto.steps.iter())
-                    .filter(|step| step.from == rec.snapshot.state)
-                    .any(|step| pred(&step.needs))
-            })
+    open_steps(artifacts, rec).any(|step| pred(&step.needs))
 }
 
 fn needs_parent(needs: &[NeedSpec]) -> bool {
