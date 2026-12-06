@@ -13,6 +13,7 @@ name = "telar"
 path = "src/main.rs"
 
 [dependencies]
+mimalloc.workspace = true
 oxc.workspace = true
 relative-path.workspace = true
 serde.workspace = true
