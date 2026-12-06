@@ -252,7 +252,7 @@ describe("checkRunner (telar/contract)", () => {
       binding: { kind: "all" } as const,
     };
     const woke = claudeCodeRunner.wake(
-      { seat, prompt: "go", options: { model: "sonnet" } },
+      { seat, prompt: "go", continuing: false, options: { model: "sonnet" } },
       claudePowers,
     );
     expect(woke.work?.[0]?.evidence).toEqual({

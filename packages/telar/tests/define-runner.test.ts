@@ -169,6 +169,7 @@ describe("defineRunner", () => {
           binding: { kind: "case", case_id: "c-000001" },
         },
         prompt: "go",
+        continuing: false,
         options: { model: "sonnet" },
       },
     });
@@ -191,6 +192,7 @@ describe("defineRunner", () => {
             runner: "acme/runner/fake/1",
             seat: { installation: "acme", seat: "s-000001", role: "worker", binding },
             prompt: "go",
+            continuing: false,
             options: {},
           },
         }),
@@ -205,10 +207,34 @@ describe("defineRunner", () => {
           runner: "acme/runner/fake/1",
           seat: { installation: "acme", seat: "s-000001", role: "worker" },
           prompt: "go",
+          continuing: false,
           options: {},
         },
       }),
     ).toMatchObject({ type: "error", id: "4c", code: "INVALID_INPUT" });
+    expect(
+      acme.call({
+        type: "call",
+        id: "4d",
+        point: "runner:wake",
+        args: {
+          runner: "acme/runner/fake/1",
+          seat: {
+            installation: "acme",
+            seat: "s-000001",
+            role: "worker",
+            binding: { kind: "all" },
+          },
+          prompt: "go",
+          options: {},
+        },
+      }),
+    ).toMatchObject({
+      type: "error",
+      id: "4d",
+      code: "INVALID_INPUT",
+      message: "runner:wake requires a boolean continuing",
+    });
     expect(
       acme.call({
         type: "call",
@@ -311,5 +337,62 @@ describe("defineRunner", () => {
       });
     };
     expect(typeof negativeCases).toBe("function");
+  });
+
+  it("passes runner:wake continuing through dispatch to the runner's wake", () => {
+    const seen: { readonly ref: string | undefined; readonly continuing: boolean }[] = [];
+    const fake = defineRunner({
+      id: "acme/runner/fake/1",
+      options: fakeOptsSchema,
+      wake({ ref, continuing }) {
+        seen.push({ ref, continuing });
+        return { ref: ref ?? "r-1", state: "idle" };
+      },
+      poll: ({ ref }) => ({ ref, state: "idle" }),
+      end: () => {},
+    });
+    const acme = defineInstallation({
+      name: "acme",
+      capabilities: ["process"],
+      runners: [fake],
+      spec: ({ name }) =>
+        installation({
+          name,
+          roles: [worker],
+          classes: [ops],
+          root: work,
+          protocols: [work],
+          roster: { seating: {}, caps: {}, grants: {} },
+        }),
+    });
+    const wake = (id: string, extra: Record<string, unknown>) =>
+      acme.call({
+        type: "call",
+        id,
+        point: "runner:wake",
+        args: {
+          runner: "acme/runner/fake/1",
+          seat: {
+            installation: "acme",
+            seat: "s-000001",
+            role: "worker",
+            binding: { kind: "all" },
+          },
+          prompt: "go",
+          options: {},
+          ...extra,
+        },
+      });
+
+    expect(wake("a", { ref: "r-9", continuing: true })).toMatchObject({
+      type: "answer",
+      id: "a",
+      value: { ref: "r-9" },
+    });
+    expect(wake("b", { ref: "r-9", continuing: false })).toMatchObject({ type: "answer", id: "b" });
+    expect(seen).toEqual([
+      { ref: "r-9", continuing: true },
+      { ref: "r-9", continuing: false },
+    ]);
   });
 });

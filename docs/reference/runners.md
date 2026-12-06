@@ -10,7 +10,7 @@ type RunnerId = `${string}/runner/${string}/${number}`;
 interface Runner<Id extends RunnerId, Options> {
   readonly id: Id;
   readonly options: StandardSchema<Options>;
-  wake(input: { seat: { installation: string; seat: string; role: string; binding: SeatKey }; prompt: string; ref?: string; options: Options }, powers: WorldPowers): RunnerReport;
+  wake(input: { seat: { installation: string; seat: string; role: string; binding: SeatKey }; prompt: string; ref?: string; continuing: boolean; options: Options }, powers: WorldPowers): RunnerReport;
   poll(input: { ref: string; options: Options }, powers: WorldPowers): RunnerReport;
   end(input: { seat: { installation: string; seat: string; role: string; binding: SeatKey }; ref: string; options: Options }, powers: WorldPowers): void;
 }
@@ -47,6 +47,8 @@ Only `telar host` calls these, once per pass, for each active seat:
 | Seat has new work, has a `ref`, and is not `working` | `wake` with `ref` | Tells the same thread or resumes the session |
 | Seat is `working` (or has an active `ref`) | `poll` | Reports `state` (`working` / `idle` / `ended`) and completed `work` |
 | Seat is closed (case ended) or `poll` returns `ended` | `end` | Archives or tears down the thread and whatever it set up for `seat`, and clears `ref` |
+
+Every `wake` carries `continuing`. On a `wake` with `ref`, the host sets it to `true` exactly when the seat's told record from before this pass exists and its phase is not `Clear` (`WokenOnce`, `Rewoken` or `Stuck`), whether or not the seat's turn has ended since that record. This covers a rewake after the seat ended its turn still owing, and also a new-work `wake` in the same turn after a `WokenOnce` record. It sets `false` when there is no told record or it is `Clear`, and always on a `wake` without `ref`. A runner uses `continuing: true` to keep the same thread rather than start a fresh one. The SDK refuses a `runner:wake` whose `continuing` is not a boolean with `INVALID_INPUT`.
 
 **One seat's failure stays with that seat.** When `wake`, `poll` or `end` throws (including `GRANT_REFUSED` and `RUNNER_NOT_FOUND`), the host writes `seat <id> (tried again on the next pass): <error>` to stderr and goes on with the other seats, and `telar host --once` still exits 0. Nothing is saved for the failed call, so the next pass makes it again: a failed `wake` wakes the seat again. A seat whose cases have all ended (or that a compatible binding change displaced) is settled per seat: `end` runs first, and only then are its `ref` cleared (`hold_ref(None)`) and the seat closed (`close_seat`) in one SQLite commit. Because `end` runs before that commit, `end` has **at-least-once** delivery: if the host dies or the SQLite commit fails in that window after `end` returns, the next pass invokes `end` again with the same `ref`. Every runner's `end` must therefore be idempotent on an already-ended `ref` (verified by `checkRunner` below). If `end` fails, the seat stays open with its `ref`, `end` runs again on the next pass, and for a non-displaced seat new work that reaches it meanwhile wakes it on the same `ref`. A runner that cannot work yet, such as one waiting for a lock, throws and is called again on the next pass.
 
@@ -308,9 +310,9 @@ Lifecycle state (`"working" | "idle" | "ended"`) reported in [`RunnerReport`](#r
 
 ### `RunnerWakeInput`
 ```ts
-import type { RunnerSeatRef, RunnerWakeInput } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RunnerWakeInput<{ readonly m: string }>, { readonly seat: RunnerSeatRef; readonly prompt: string; readonly ref?: string; readonly options: { readonly m: string } }> = true;
+import type { RunnerSeatRef, RunnerWakeInput } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RunnerWakeInput<{ readonly m: string }>, { readonly seat: RunnerSeatRef; readonly prompt: string; readonly ref?: string; readonly continuing: boolean; readonly options: { readonly m: string } }> = true;
 ```
-Input passed to `Runner.wake` carrying `seat`, `prompt`, optional existing `ref` (for resume), and decoded `options`. See [Runner](../learn/04-world-and-powers.md#runner).
+Input passed to `Runner.wake` carrying `seat`, `prompt`, optional existing `ref` (for resume), `continuing` (see [When the host calls `wake`, `poll`, and `end`](#when-the-host-calls-wake-poll-and-end)), and decoded `options`. See [Runner](../learn/04-world-and-powers.md#runner).
 
 ### `RunnerWork`
 ```ts

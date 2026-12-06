@@ -62,6 +62,8 @@ export interface RunnerWakeInput<Options = Readonly<Record<string, unknown>>> {
   readonly seat: RunnerSeatRef;
   readonly prompt: string;
   readonly ref?: string;
+  /** True when `ref` is given and the seat's told record from before this pass exists and is not Clear. Otherwise false. See docs/reference/runners.md. */
+  readonly continuing: boolean;
   readonly options: Options;
 }
 
@@ -297,12 +299,17 @@ export function defineRunner<const Id extends RunnerId, Options>(
       if (!isRec(args) || typeof args["prompt"] !== "string") {
         throw new RunnerError("INVALID_INPUT", "runner:wake requires a string prompt");
       }
+      const continuing = args["continuing"];
+      if (typeof continuing !== "boolean") {
+        throw new RunnerError("INVALID_INPUT", "runner:wake requires a boolean continuing");
+      }
       const ref = typeof args["ref"] === "string" ? args["ref"] : undefined;
       return input.wake(
         {
           seat: readSeatRef(args["seat"]),
           prompt: args["prompt"],
           ...(ref !== undefined ? { ref } : {}),
+          continuing,
           options: validated.value,
         },
         powers,

@@ -366,7 +366,10 @@ export function checkRunner<Options>(
   const seat = fixture.seat ?? DEFAULT_SEAT;
   const powers = fixture.powers ?? hostWorldPowers();
   const seen = new Set<string>();
-  const woke = runner.wake({ seat, prompt: "first", options: fixture.options }, powers);
+  const woke = runner.wake(
+    { seat, prompt: "first", continuing: false, options: fixture.options },
+    powers,
+  );
   checkRunnerReport("wake", woke, seen, out);
   if (typeof woke.ref === "string" && woke.ref) {
     const ref = woke.ref;
@@ -375,7 +378,10 @@ export function checkRunner<Options>(
     checkRunnerReport("poll", runner.poll({ ref, options: fixture.options }, powers), seen, out);
     if (seen.size !== (fixture.expectedWork ?? 1))
       add("work", `observed ${String(seen.size)} work ids`);
-    const resumed = runner.wake({ seat, prompt: "resume", ref, options: fixture.options }, powers);
+    const resumed = runner.wake(
+      { seat, prompt: "resume", ref, continuing: false, options: fixture.options },
+      powers,
+    );
     checkRunnerReport("resume", resumed, seen, out);
     if (resumed.ref !== ref) add("resume", `resume changed ref to ${resumed.ref}`);
     fixture.onPhase?.("ended");
@@ -392,7 +398,10 @@ export function checkRunner<Options>(
     }
   }
   try {
-    runner.wake({ seat, prompt: "ungranted", options: fixture.options }, UNGRANTED_POWERS);
+    runner.wake(
+      { seat, prompt: "ungranted", continuing: false, options: fixture.options },
+      UNGRANTED_POWERS,
+    );
     add("grant", "ungranted wake succeeded");
   } catch (err) {
     const code: unknown =
