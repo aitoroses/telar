@@ -1,4 +1,4 @@
-use super::computed::possible_computed;
+use super::computed::{possible_computed, std_computed_refusal};
 use super::engine_commit::{
     BoundOutcome, bound_outcome, bound_reached, direct_message_step, message_decl,
     step_authorization, unsatisfied_step, verify_answer_step_needs,
@@ -193,14 +193,16 @@ fn admit_answer(
 }
 
 fn refuse_ruled_out(
-    seams: Seams<'_>,
+    (validators, evaluators): Seams<'_>,
     spec: &CasesSpec,
     rec: &CaseRecord,
     step: &StepSpec,
 ) -> Result<(), EngineError> {
-    std_computed_unless_ruled_out(seams, spec, rec, step)
-        .map(drop)
-        .ok_or_else(|| unsatisfied_step(step))
+    if std_computed_unless_ruled_out((validators, &mut *evaluators), spec, rec, step).is_some() {
+        return Ok(());
+    }
+    let refusal = std_computed_refusal((validators, evaluators), spec, rec, step);
+    Err(refusal.unwrap_or_else(|| unsatisfied_step(step)))
 }
 
 fn debt_takes(spec: &CasesSpec, rec: &CaseRecord, debt: &OpenDebt, variant: Option<&str>) -> bool {

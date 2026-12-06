@@ -218,6 +218,28 @@ mod tests {
     }
 
     #[test]
+    fn a_ruled_out_step_with_invalid_check_args_is_refused_as_submission_refuses_it() {
+        let needs = [ANSWER, &cmp("cmp.gt"), &cmp("cmp.pos")];
+        let mut eng = engine(&[step("reply", "left", &needs)]);
+        let lead = RoleName::new("lead").unwrap();
+        let seat = eng.bind_seat(lead, SeatKey::All).unwrap().seat_id;
+        let case = eng.open_case(&proto(), data("-1")).unwrap().case_id;
+        let (debts, needs) = (eng.debts(&case), eng.payable_answer_needs(&case));
+        assert!(debts.is_empty(), "{debts:?}");
+        assert!(needs.is_empty(), "{needs:?}");
+        let candidate = Candidate::Answer { variant: None };
+        let listed = eng.admission((&case, &seat), &candidate).unwrap_err();
+        let reply = dm(&[("text", "\"ok\"")]);
+        let submitted = eng
+            .admit_answer(&case, &seat, State, &reply)
+            .and_then(|admitted| eng.submit_answer(&seat, admitted))
+            .unwrap_err();
+        let [listed, submitted] = [listed, submitted].map(|e| format!("{} {e}", e.code()));
+        assert_eq!(listed, submitted);
+        assert!(listed.starts_with("INVALID_CHECK_ARGS"), "{listed}");
+    }
+
+    #[test]
     fn an_answer_step_with_one_std_branch_still_open_stays_listed() {
         let below = r#"{"kind":"check","check":"cmp.gt","args":{"left":{"$field":"limit"},"right":{"$field":"score"}}}"#;
         let either = format!(r#"{{"kind":"any","of":[{},{below}]}}"#, cmp("cmp.gt"));

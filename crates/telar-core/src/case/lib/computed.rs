@@ -295,6 +295,22 @@ pub(super) fn eval_std_computed(
     holds
 }
 
+pub(super) fn std_computed_refusal(
+    (validators, evaluators): Seams<'_>,
+    spec: &CasesSpec,
+    rec: &CaseRecord,
+    step: &StepSpec,
+) -> Option<EngineError> {
+    let mut plugins = RecordedPlugins(evaluators);
+    let mut sel = Selector {
+        validators,
+        evaluators: &mut plugins,
+    };
+    let resolved = resolve_computed(spec, rec, step);
+    let evaluated = evaluate_resolved(spec, rec.snapshot.id(), resolved, &mut sel);
+    evaluated.err().map(EngineError::from)
+}
+
 pub(super) fn evaluate_step_computed(
     (spec, table): (&CasesSpec, &CaseTable),
     case_id: &CaseId,
