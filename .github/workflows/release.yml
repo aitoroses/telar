@@ -88,13 +88,23 @@ jobs:
           fi
           ref="release-cut/$commit"
           if gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$ref" >/dev/null 2>&1; then
-            echo "release: the cut of $commit was already dispatched on $ref" >>"$GITHUB_STEP_SUMMARY"
+            active="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release.yml --branch "$ref" --json status --jq '[.[] | select(.status != "completed")] | length')"
+            if [ "$active" != 0 ]; then
+              echo "release: the cut of $commit is already running on $ref" >>"$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          else
+            gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/release-cut/" --jq '.[].ref' | while read -r old; do
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/$old"
+            done
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$ref" -f sha="$commit" >/dev/null
+          fi
+          parent="$(gh api "repos/$GITHUB_REPOSITORY/commits/$commit" --jq '.parents[0].sha')"
+          ci="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$parent" --event push --json conclusion --jq '.[0].conclusion // empty')"
+          if [ "$ci" != success ]; then
+            echo "release: ci.yml has not passed on $parent, the first parent of $commit; the push run for $parent dispatches the cut once it does" >>"$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/release-cut/" --jq '.[].ref' | while read -r old; do
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/$old"
-          done
-          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$ref" -f sha="$commit" >/dev/null
           gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$ref"
           echo "release: dispatched the cut of $commit on $ref" >>"$GITHUB_STEP_SUMMARY"
       - id: head
@@ -192,7 +202,11 @@ jobs:
           cp LICENSE-MIT LICENSE-APACHE packages/telar/
           version="$(jq -r .version packages/telar/package.json)"
           pnpm --dir packages/telar pack --out "$PWD/sdk/telar-sdk-$version.tgz"
-          npm publish --dry-run --access public "./sdk/telar-sdk-$version.tgz"
+          if [ "$(npm view "@aitoroses/telar@$version" version 2>/dev/null)" = "$version" ]; then
+            echo "sdk: @aitoroses/telar@$version is already on npm; the publish dry run is skipped" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            npm publish --dry-run --access public "./sdk/telar-sdk-$version.tgz"
+          fi
           (cd sdk && shasum -a 256 "telar-sdk-$version.tgz" > "telar-sdk-$version.tgz.sha256")
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
