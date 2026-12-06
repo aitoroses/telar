@@ -265,11 +265,7 @@ export default installation.config({ name: "acme", initialCases: [{ kind: "open"
         let (w, id) = sent_and_told("send-rotation");
         fs::write(&w.mode, "ended").unwrap();
         w.host_once();
-        assert!(
-            w.log_text().contains("END ref=thread-1 seat=s-000001"),
-            "{}",
-            w.log_text()
-        );
+        assert!(!w.log_text().contains("END "), "{}", w.log_text());
         fs::write(&w.mode, "idle").unwrap();
         let mark = w.log_text().lines().count();
         w.host_once();

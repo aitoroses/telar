@@ -252,6 +252,27 @@ fn live_seat_ref(
     )
 }
 
+type EndingRef = (String, RefCleanup);
+
+fn ending_ref(
+    home: &InstallationHome,
+    trail: &OpenedTrail,
+    sid: &SeatId,
+) -> Result<Option<EndingRef>, String> {
+    if let Some(found) = live_seat_ref(home, trail, sid)? {
+        return Ok(Some((found, RefCleanup::Clear)));
+    }
+    Ok(read_seat_state(home, sid.as_str())?
+        .lost_ref
+        .map(|lost| (lost, RefCleanup::Lost)))
+}
+
+fn forget_lost_ref(home: &InstallationHome, seat: &str) -> Result<(), String> {
+    let mut state = read_seat_state(home, seat)?;
+    state.lost_ref = None;
+    write_seat_state(home, seat, &state)
+}
+
 struct CleanupCtx<'a> {
     config: &'a HostConfig,
     home: &'a InstallationHome,
@@ -262,6 +283,7 @@ struct CleanupCtx<'a> {
 enum RefCleanup {
     Keep,
     Clear,
+    Lost,
 }
 
 #[derive(Clone, Copy)]
@@ -322,7 +344,7 @@ where
         let Some(record) = trail.engine.seats().get(sid) else {
             continue;
         };
-        let Some(ref_id) = live_seat_ref(home, trail, sid)? else {
+        let Some((ref_id, _)) = ending_ref(home, trail, sid)? else {
             continue;
         };
         let Some(route) = home.read_seat_runner(sid.as_str())? else {
@@ -416,7 +438,7 @@ fn end_live_seat(
     (trail, err): (&mut OpenedTrail, &mut impl Write),
     (sid, role, binding): (&SeatId, String, SeatKey),
     (ref_id, policy): (&str, RoutePolicy),
-) -> Result<Option<RefCleanup>, String> {
+) -> Result<bool, String> {
     let route = resolve_cleanup_route(ctx, (sid, &role, ref_id), policy)?;
     let poll_req = PollRequest {
         runner_ref: ref_id,
@@ -441,7 +463,7 @@ fn end_live_seat(
     };
     if let Err(e) = ctx.registry.end(&trail.engine, &route.runner, &req) {
         report_seat_failure(err, sid.as_str(), &e)?;
-        return Ok(None);
+        return Ok(false);
     }
     if pre
         .as_ref()
@@ -452,7 +474,7 @@ fn end_live_seat(
     {
         record_cleanup_report(ctx, trail, sid, &post)?;
     }
-    Ok(Some(RefCleanup::Clear))
+    Ok(true)
 }
 
 fn end_and_settle_one_seat<F>(
@@ -472,13 +494,11 @@ where
     }
     let role = record.role().as_str().to_owned();
     let binding = record.binding().clone();
-    let runner_ref = live_seat_ref(ctx.home, trail, sid)?;
-    let cleanup = if let Some(ref_id) = runner_ref.as_deref() {
-        let Some(c) = end_live_seat(ctx, (trail, err), (sid, role, binding), (ref_id, policy))?
-        else {
+    let cleanup = if let Some((ref_id, cleanup)) = ending_ref(ctx.home, trail, sid)? {
+        if !end_live_seat(ctx, (trail, err), (sid, role, binding), (&ref_id, policy))? {
             return Ok(());
-        };
-        c
+        }
+        cleanup
     } else {
         RefCleanup::Keep
     };
@@ -499,6 +519,9 @@ where
     let still = still_closable(&trail.engine);
     settle_ended_seat(trail, sid, cleanup, &still)?;
     trail.commit()?;
+    if matches!(cleanup, RefCleanup::Lost) {
+        forget_lost_ref(ctx.home, sid.as_str())?;
+    }
     ctx.home.remove_seat_runner(sid.as_str())
 }
 
@@ -566,19 +589,10 @@ fn end_polled_seat(
     ref_id: &str,
     state: &mut SeatRunnerState,
 ) -> Result<(), SeatPassError> {
-    let req = EndRequest {
-        seat: seat_context(ctx),
-        runner_ref: ref_id,
-        options: ctx.options,
-    };
-    ctx.registry
-        .end(&ctx.trail.engine, ctx.runner_id, &req)
-        .map_err(SeatPassError::Runner)?;
     ctx.home.remove_told(&ctx.seat.id)?;
-    hold_ref_on_trail(ctx, None)?;
-    ctx.home.remove_seat_runner(&ctx.seat.id)?;
-    state.mark_ended();
+    state.mark_lost(ref_id);
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
+    hold_ref_on_trail(ctx, None)?;
     ctx.ended_under = true;
     Ok(())
 }
