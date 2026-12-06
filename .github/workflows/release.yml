@@ -7,6 +7,8 @@ on:
     paths:
       - .github/workflows/release.yml
       - release-please-config.json
+  schedule:
+    - cron: "*/10 * * * *"
   workflow_dispatch:
     inputs:
       tag:
@@ -17,12 +19,12 @@ on:
 permissions: {}
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}
   cancel-in-progress: false
 
 jobs:
   release-please:
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.tag)
+    if: github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.tag)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -36,6 +38,14 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       SHA: ${{ github.sha }}
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/release-cut.sh
+          sparse-checkout-cone-mode: false
+      - name: Reconcile a pending release
+        if: github.event_name == 'schedule'
+        run: scripts/release-cut.sh
       - id: gate
         name: Wait for ci.yml on this commit and check it is still main's head
         if: github.event_name == 'push'
@@ -90,27 +100,7 @@ jobs:
             gh pr merge "$number" --repo "$GITHUB_REPOSITORY" --merge --match-head-commit "$head"
             commit="$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json mergeCommit --jq .mergeCommit.oid)"
           fi
-          ref="release-cut/$commit"
-          if gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$ref" >/dev/null 2>&1; then
-            active="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release.yml --branch "$ref" --json status --jq '[.[] | select(.status != "completed")] | length')"
-            if [ "$active" != 0 ]; then
-              echo "release: the cut of $commit is already running on $ref" >>"$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-          else
-            gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/release-cut/" --jq '.[].ref' | while read -r old; do
-              gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/$old"
-            done
-            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$ref" -f sha="$commit" >/dev/null
-          fi
-          parent="$(gh api "repos/$GITHUB_REPOSITORY/commits/$commit" --jq '.parents[0].sha')"
-          ci="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$parent" --event push --json conclusion --jq '.[0].conclusion // empty')"
-          if [ "$ci" != success ]; then
-            echo "release: ci.yml has not passed on $parent, the first parent of $commit; the push run for $parent dispatches the cut once it does" >>"$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$ref"
-          echo "release: dispatched the cut of $commit on $ref" >>"$GITHUB_STEP_SUMMARY"
+          scripts/release-cut.sh "$commit"
       - id: head
         name: Check this commit is the merge commit of the pending release PR, on main, with ci.yml green on its first parent
         if: github.event_name == 'workflow_dispatch'
@@ -135,7 +125,7 @@ jobs:
 
   build:
     needs: release-please
-    if: ${{ !cancelled() && !inputs.tag && (github.event_name != 'push' || needs.release-please.outputs.release_created == 'true') }}
+    if: ${{ !cancelled() && !inputs.tag && github.event_name != 'schedule' && (github.event_name != 'push' || needs.release-please.outputs.release_created == 'true') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
@@ -186,7 +176,7 @@ jobs:
 
   sdk:
     needs: release-please
-    if: ${{ !cancelled() && !inputs.tag && (github.event_name != 'push' || needs.release-please.outputs.release_created == 'true') }}
+    if: ${{ !cancelled() && !inputs.tag && github.event_name != 'schedule' && (github.event_name != 'push' || needs.release-please.outputs.release_created == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
