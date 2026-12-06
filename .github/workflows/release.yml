@@ -30,8 +30,8 @@ jobs:
       contents: write
       pull-requests: write
     outputs:
-      release_created: ${{ steps.cut.outputs.release_created || steps.release.outputs.release_created }}
-      tag_name: ${{ steps.cut.outputs.tag_name || steps.release.outputs.tag_name }}
+      release_created: ${{ steps.cut.outputs.release_created }}
+      tag_name: ${{ steps.cut.outputs.tag_name }}
     env:
       GH_TOKEN: ${{ github.token }}
       SHA: ${{ github.sha }}
@@ -58,37 +58,65 @@ jobs:
           else
             go=true
           fi
+          pending="$(gh pr list --repo "$GITHUB_REPOSITORY" --state merged --base main --label 'autorelease: pending' --json mergeCommit --jq '.[0].mergeCommit.oid // empty')"
           echo "go=$go" >>"$GITHUB_OUTPUT"
+          echo "pending=$pending" >>"$GITHUB_OUTPUT"
       - id: release
-        if: steps.gate.outputs.go == 'true'
-        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
-      - name: Merge the release PR and release its merge commit
-        if: steps.release.outputs.pr && steps.release.outputs.release_created != 'true'
-        env:
-          PR: ${{ steps.release.outputs.pr }}
-        run: |
-          if [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$SHA" ]; then
-            echo "release: main moved past $SHA; the run for the newer head releases" >>"$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          gh pr merge "$(jq -r .number <<<"$PR")" --repo "$GITHUB_REPOSITORY" --merge
-          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref main
-          echo "release: merged release PR $(jq -r .number <<<"$PR"); the dispatched run on main cuts it" >>"$GITHUB_STEP_SUMMARY"
-      - id: head
-        name: Check this commit is main's head and ci.yml passed on its first parent
-        if: github.event_name == 'workflow_dispatch'
-        run: |
-          parent="$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA" --jq '.parents[0].sha')"
-          ci="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$parent" --event push --json conclusion --jq '.[0].conclusion // empty')"
-          main=false
-          if [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$SHA" ] && [ "$ci" = success ]; then
-            main=true
-          fi
-          echo "main=$main" >>"$GITHUB_OUTPUT"
-      - id: cut
-        if: steps.head.outputs.main == 'true'
+        if: steps.gate.outputs.go == 'true' && !steps.gate.outputs.pending
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
+          skip-github-release: true
+      - name: Merge the release PR and dispatch the cut on its merge commit
+        if: steps.gate.outputs.go == 'true' || steps.gate.outputs.pending
+        env:
+          PENDING: ${{ steps.gate.outputs.pending }}
+        run: |
+          commit="$PENDING"
+          if [ -z "$commit" ]; then
+            pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main --label 'autorelease: pending' --json number,headRefOid --jq '.[0] // empty')"
+            if [ -z "$pr" ]; then
+              echo "release: no release PR is open; nothing to release" >>"$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            if [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$SHA" ]; then
+              echo "release: main moved past $SHA; the run for the newer head releases" >>"$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            number="$(jq -r .number <<<"$pr")"
+            gh pr merge "$number" --repo "$GITHUB_REPOSITORY" --merge --match-head-commit "$(jq -r .headRefOid <<<"$pr")"
+            commit="$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json mergeCommit --jq .mergeCommit.oid)"
+          fi
+          ref="release-cut/$commit"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$ref" >/dev/null 2>&1; then
+            echo "release: the cut of $commit was already dispatched on $ref" >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/release-cut/" --jq '.[].ref' | while read -r old; do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/$old"
+          done
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$ref" -f sha="$commit" >/dev/null
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$ref"
+          echo "release: dispatched the cut of $commit on $ref" >>"$GITHUB_STEP_SUMMARY"
+      - id: head
+        name: Check this commit is the merge commit of the pending release PR, on main, with ci.yml green on its first parent
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          pending="$(gh pr list --repo "$GITHUB_REPOSITORY" --state merged --base main --label 'autorelease: pending' --json mergeCommit --jq '.[].mergeCommit.oid')"
+          on_main="$(gh api "repos/$GITHUB_REPOSITORY/compare/$SHA...main" --jq .status)"
+          parent="$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA" --jq '.parents[0].sha')"
+          ci="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$parent" --event push --json conclusion --jq '.[0].conclusion // empty')"
+          cut=false
+          if grep -qxF "$SHA" <<<"$pending" && { [ "$on_main" = identical ] || [ "$on_main" = ahead ]; } && [ "$ci" = success ]; then
+            cut=true
+          else
+            echo "release: $SHA is not a pending release merge on main with green ci.yml on its parent; nothing is cut" >>"$GITHUB_STEP_SUMMARY"
+          fi
+          echo "cut=$cut" >>"$GITHUB_OUTPUT"
+      - id: cut
+        if: steps.head.outputs.cut == 'true'
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          target-branch: main
           skip-github-pull-request: true
 
   build:
