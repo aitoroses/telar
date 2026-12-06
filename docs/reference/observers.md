@@ -114,7 +114,7 @@ Exported as `githubPullObserver` from `telar/std` ([packages/telar/src/std/obser
 - **Grants:** `capabilities: ["network"]` and `network` GET to `{apiScheme}://{apiAuthority}/repos/...` on `roster.grants["telar.std"]`.
 - **Credentials:** Resolved in Rust for `https://api.github.com` only, through the same `GITHUB_PIECES` rule as `github-checks/1` (`GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth token --hostname github.com`, otherwise anonymous). No `secretRef` or `secrets` grant entry is needed; a 401 or 404 with no credential refuses with `GITHUB_AUTH_MISSING`.
 - **Result:**
-  - `ok: true` when any pull request with `head.sha == head` has `merged_at` set. With several pull requests on one head, a merged one wins, and among merged ones the latest `merged_at`, then the larger pull request number, supplies the evidence (the same choice as `github-checks/1`).
+  - `ok: true` when any pull request with `head.sha == head` has `merged_at` set. With several pull requests on one head, a merged one wins.
   - `ok: null` when an open pull request matches `head` and none merged, or when GitHub returns an empty list (`[]`) or no pull request with that head.
   - `ok: false` when every pull request matching `head` is closed without a merge.
   - HTTP `422` refuses with `GITHUB_UNKNOWN_COMMIT`.
