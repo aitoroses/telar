@@ -104,12 +104,7 @@ impl Supervisor {
             message: error.to_owned(),
         };
         drop(home.write_last_error(&record));
-        drop(home.append_host_log(&format!(
-            "{} {}: {}\n",
-            format_utc_iso(now),
-            record.code,
-            record.message
-        )));
+        append_stamped(home, clock, &record);
         self.reported_invalid
             .insert(home.name.clone(), error.to_owned());
     }
@@ -339,6 +334,13 @@ fn run_instance_pass(inst: &mut SupervisedInstance, log: &mut impl Write) -> Res
     Ok(loaded.config.poll_interval_ms)
 }
 
+fn append_stamped(home: &InstallationHome, clock: &ClockPower, record: &HostLastError) {
+    let mut log = StampedLines::new(clock);
+    if writeln!(log, "{}: {}", record.code, record.message).is_ok() {
+        drop(home.append_host_log(&String::from_utf8_lossy(&log.buf)));
+    }
+}
+
 fn record_fault(inst: &mut SupervisedInstance, clock: &ClockPower, msg: &str) {
     let now = clock.now_utc_ms().as_i64();
     inst.consecutive_errors = inst.consecutive_errors.saturating_add(1);
@@ -349,12 +351,7 @@ fn record_fault(inst: &mut SupervisedInstance, clock: &ClockPower, msg: &str) {
         message,
     };
     drop(inst.home.write_last_error(&record));
-    drop(inst.home.append_host_log(&format!(
-        "{} {}: {}\n",
-        format_utc_iso(now),
-        record.code,
-        record.message
-    )));
+    append_stamped(&inst.home, clock, &record);
     let shift = inst.consecutive_errors.saturating_sub(1).min(4);
     let base = inst
         .last_poll_ms
