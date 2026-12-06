@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.20.0](https://github.com/aitoroses/telar/compare/v0.19.0...v0.20.0) (2026-12-06)
+
+
+### Features
+
+* **host:** runner:wake carries continuing from the seat's told record ([#403](https://github.com/aitoroses/telar/issues/403)) ([8eae1e7](https://github.com/aitoroses/telar/commit/8eae1e7a1c657d73f77d21dc106b84dda9a0b3c0))
+
+
+### Bug Fixes
+
+* **std:** github-pull and github-checks page and select the merged pull the same way ([#401](https://github.com/aitoroses/telar/issues/401)) ([ed81b79](https://github.com/aitoroses/telar/commit/ed81b79c86ef5db297f46bf1aad5459c6688ccfb))
+
+
+### Performance Improvements
+
+* **cli:** use mimalloc as the global allocator ([#400](https://github.com/aitoroses/telar/issues/400)) ([2aa10a1](https://github.com/aitoroses/telar/commit/2aa10a154d7eb110334a2c02ec447102acd6c726))
+
 ## [0.19.0](https://github.com/aitoroses/telar/compare/v0.18.0...v0.19.0) (2026-12-06)
 
 
