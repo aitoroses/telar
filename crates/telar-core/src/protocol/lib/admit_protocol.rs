@@ -5,7 +5,7 @@ use super::ids::{CheckId, MessageKindName, ProtocolName, RoleName, StateName, St
 use super::spec::{CasesSpec, SpecProblem, SpecProblemKind};
 use super::spec_protocol::{
     AuthorizationTarget, BoundKey, ChildFilter, ChildrenCondition, EffectSpec, NeedSpec,
-    ProtocolAdmission, ProtocolSpec, StepSpec,
+    ParentNeed, ProtocolAdmission, ProtocolSpec, StepSpec,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -47,7 +47,7 @@ pub(super) fn verify_protocol(
             problems,
         );
     }
-    let shapes = verify_protocol_steps(proto, &ppath, cases, problems);
+    let shapes = verify_protocol_steps((pname, proto), &ppath, cases, problems);
     verify_protocol_graph(proto, &ppath, problems);
     shapes
 }
@@ -125,13 +125,14 @@ fn verify_predecessor_protocol(
 }
 
 struct NeedAcc<'a> {
+    protocol: &'a ProtocolName,
     bounded: &'a BTreeSet<&'a StepName>,
     shapes: &'a mut RoleAccMap,
     linked: &'a mut BTreeSet<BoundKey>,
 }
 
 fn verify_protocol_steps(
-    proto: &ProtocolSpec,
+    (pname, proto): (&ProtocolName, &ProtocolSpec),
     ppath: &str,
     cases: &CasesSpec,
     problems: &mut Vec<SpecProblem>,
@@ -154,6 +155,7 @@ fn verify_protocol_steps(
         let mut v = Verifier::new(cases, problems);
         v.verify_step_bound(&ctx, step.bound.as_ref(), &spath);
         let mut acc = NeedAcc {
+            protocol: pname,
             bounded: &bounded,
             shapes: &mut shapes,
             linked: &mut linked,
@@ -259,16 +261,49 @@ fn verify_need(
             from_roles,
         } => verify_message_need(message_kind, from_roles, path, v.cases, v.problems),
         NeedSpec::BoundReached { step } if !acc.bounded.contains(step) => {
-            v.unknown(
-                &format!("{path}.step"),
-                format!("bound-reached step {step} has no bound"),
-            );
+            let message = format!("bound-reached step {step} has no bound");
+            v.unknown(&format!("{path}.step"), message);
         }
         NeedSpec::BoundReached { step } => {
             acc.linked
                 .extend(ctx.proto.step_by_name(step).and_then(StepSpec::bound_key));
         }
         NeedSpec::CasesEnded { field } => v.verify_cases_ended(ctx, field, path),
+        NeedSpec::Parent(need) => verify_parent_need(v, (ctx, acc.protocol), need, path),
+    }
+}
+
+fn verify_parent_need(
+    v: &mut Verifier<'_, '_>,
+    (ctx, pname): (&StepCtx<'_>, &ProtocolName),
+    need: &ParentNeed,
+    np: &str,
+) {
+    let cf = need.child_field().as_str();
+    if ctx.data.is_some_and(|df| !df.contains_key(cf)) {
+        v.unknown(
+            &format!("{np}.childField"),
+            format!("unknown child field {cf:?}"),
+        );
+    }
+    let cases = v.cases;
+    let parents: Vec<_> = (cases.protocols().iter())
+        .filter(|(_, p)| p.children.contains(pname))
+        .collect();
+    if parents.is_empty() {
+        v.unknown(
+            np,
+            format!("parent need requires a protocol that opens {pname} as a child"),
+        );
+    }
+    let pf = need.parent_field().as_str();
+    for (parent, pp) in parents {
+        if v.struct_fields(&pp.data_schema)
+            .is_some_and(|fields| !fields.contains_key(pf))
+        {
+            let path = format!("{np}.parentField");
+            v.unknown(&path, format!("unknown parent field {pf:?} on {parent}"));
+        }
     }
 }
 

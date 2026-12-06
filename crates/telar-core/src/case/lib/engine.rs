@@ -12,6 +12,7 @@ use super::engine_errors::{
 use super::engine_ops::{run_admit_answer, run_submit_answer};
 use super::engine_stager::{HookGate, StagedBatch, Stager, StagerEval, pair_send_gate};
 use super::inbox::{SeatMessage, compute_seat_cases, compute_seat_messages};
+use super::needs::case_awaited_cases;
 use super::queries::{
     AnswerNeed, DebtSubject, MessageMove, OpenDebt, OpenReceipt, compute_answer_needs,
     compute_case_debts, compute_message_moves, compute_open_receipts, compute_seat_debts,
@@ -333,6 +334,11 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             case_id,
             (&self.validators, &mut **evals),
         )
+    }
+
+    #[must_use]
+    pub fn awaited_cases(&self, case_id: &CaseId) -> BTreeSet<CaseId> {
+        case_awaited_cases(self.reducer.artifacts(), self.reducer.table(), case_id)
     }
 
     #[must_use]

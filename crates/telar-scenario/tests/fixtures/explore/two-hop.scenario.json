@@ -1,0 +1,17 @@
+{
+  "format": "telar.scenario/1",
+  "id": "explore/two-hop",
+  "title": "A consult ends when its parent's flag changes or when a relay ends, the relay waits for a gate case to end, and the gate is answered, which ends all four",
+  "spec": "cases-gate.spec.json",
+  "steps": [
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "as": "l"}},
+    {"input": {"kind": "open", "protocol": "gate", "data": {}, "as": "g"}},
+    {"input": {"kind": "open", "protocol": "relay", "data": {"after": ["$g"]}, "as": "r"}},
+    {"input": {"kind": "open", "protocol": "work", "data": {"flag": "a"}, "as": "w"}},
+    {"input": {"kind": "answer", "case": "$w", "seat": "$l", "payload": {"flag": "a", "after": ["$r"]}}, "bind": {"c1": {"kind": "case", "protocol": "consult"}}},
+    {
+      "input": {"kind": "answer", "case": "$g", "seat": "$l", "payload": {}},
+      "expect": {"trail": {"contains": [{"kind": "case-closed", "case_id": "$g"}, {"kind": "case-closed", "case_id": "$r"}, {"kind": "case-closed", "case_id": "$c1"}, {"kind": "case-closed", "case_id": "$w"}]}}
+    }
+  ]
+}

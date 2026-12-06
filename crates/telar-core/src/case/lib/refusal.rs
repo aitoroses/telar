@@ -224,6 +224,7 @@ fn find_auth_need_guide(
             | NeedSpec::Answer { .. }
             | NeedSpec::Children { .. }
             | NeedSpec::CasesEnded { .. }
+            | NeedSpec::Parent(_)
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => {}
         }
@@ -300,6 +301,7 @@ pub(super) fn render_need_guide(
         NeedSpec::Answer { .. }
         | NeedSpec::Children { .. }
         | NeedSpec::CasesEnded { .. }
+        | NeedSpec::Parent(_)
         | NeedSpec::Message { .. }
         | NeedSpec::BoundReached { .. } => step.need_guide(path).map(|g| g.render_lenient(data)),
     }

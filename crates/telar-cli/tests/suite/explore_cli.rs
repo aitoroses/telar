@@ -278,6 +278,47 @@ export function call(frame) {{
     }
 
     #[test]
+    fn a_parent_and_child_that_wait_only_on_each_other_are_stranded() {
+        let (code, report) = explore_to("parent-cycle", "2", &[]);
+        assert_eq!(code, 1, "{report:#}");
+        let found: Vec<Value> = report["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| json!([v["code"], v["protocol"], v["cases"], v["path"]]))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                json!(["STRANDED", "consult", ["c-000002"], []]),
+                json!(["STRANDED", "work", ["c-000001"], []])
+            ],
+            "{report:#}"
+        );
+    }
+
+    #[test]
+    fn a_child_a_live_case_can_release_is_not_stranded_while_it_also_awaits_its_parent() {
+        let (code, report) = explore_to("parent-gate", "2", &[]);
+        assert_eq!(code, 0, "{report:#}");
+        assert_eq!(report["violations"], json!([]), "{report:#}");
+    }
+
+    #[test]
+    fn a_case_waiting_on_a_payable_gate_is_not_stranded() {
+        let (code, report) = explore_to("direct-gate", "2", &[]);
+        assert_eq!(code, 0, "{report:#}");
+        assert_eq!(report["violations"], json!([]), "{report:#}");
+    }
+
+    #[test]
+    fn a_child_released_through_a_relay_on_a_live_gate_is_not_stranded() {
+        let (code, report) = explore_to("two-hop", "2", &[]);
+        assert_eq!(code, 0, "{report:#}");
+        assert_eq!(report["violations"], json!([]), "{report:#}");
+    }
+
+    #[test]
     fn a_case_waiting_on_a_message_a_live_seat_can_send_is_not_stranded() {
         let (code, report) = explore_to("live-seat", "5", &[]);
         assert_eq!(code, 0, "{report:#}");

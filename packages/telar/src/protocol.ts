@@ -84,6 +84,13 @@ export type Need =
   | { readonly kind: "bound-reached-need"; readonly step: string; readonly guide?: string }
   | { readonly kind: "cases-ended-need"; readonly field: string; readonly guide?: string }
   | {
+      readonly kind: "parent-need";
+      readonly parentField: string;
+      readonly op: "eq" | "ne";
+      readonly childField: string;
+      readonly guide?: string;
+    }
+  | {
       readonly kind: "any-need";
       readonly of: readonly [Need, Need, ...Need[]];
       readonly guide?: string;
@@ -383,6 +390,24 @@ export function casesEnded(opts: {
   return Object.freeze({
     kind: "cases-ended-need",
     field: opts.field.name,
+    ...(opts.guide !== undefined ? { guide: opts.guide.template } : {}),
+  });
+}
+
+const fieldRefName = (field: string | FieldRef): string =>
+  typeof field === "string" ? field : field.name;
+
+export function parentField(opts: {
+  readonly parentField: string | FieldRef;
+  readonly op: "eq" | "ne";
+  readonly childField: string | FieldRef;
+  readonly guide?: Guide | undefined;
+}): Need {
+  return Object.freeze({
+    kind: "parent-need",
+    parentField: fieldRefName(opts.parentField),
+    op: opts.op,
+    childField: fieldRefName(opts.childField),
     ...(opts.guide !== undefined ? { guide: opts.guide.template } : {}),
   });
 }

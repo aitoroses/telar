@@ -214,6 +214,7 @@ export {
   childrenIn,
   emit,
   openChild,
+  parentField,
   protocol,
   protocolRef,
   received,

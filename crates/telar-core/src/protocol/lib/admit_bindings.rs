@@ -113,6 +113,7 @@ fn need_names(need: &NeedSpec, role: &RoleName, authorizing: &BTreeSet<&ClassNam
         NeedSpec::Check { .. }
         | NeedSpec::Children { .. }
         | NeedSpec::CasesEnded { .. }
+        | NeedSpec::Parent(_)
         | NeedSpec::BoundReached { .. } => false,
     }
 }

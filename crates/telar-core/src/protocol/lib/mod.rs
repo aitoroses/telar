@@ -62,7 +62,7 @@ pub use self::spec_protocol::{
     AckDecl, AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, BoundByField, BoundKey,
     BoundLimit, BoundSpec, BriefPiece, ChildFilter, ChildrenCondition, DurationMs, EffectSpec,
     EngineManagedFieldPolicy, FinalStateName, ManagedFieldSource, MessageDecl, MessageField,
-    MissAction, MissArg, MissPolicy, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode,
-    RoleAnswerShapeMap, StepBound, StepSpec, ViewKind, ViewPolicy,
+    MissAction, MissArg, MissPolicy, NeedSpec, ParentNeed, ParentOp, ProtocolSpec,
+    RecordDataSource, RecordMode, RoleAnswerShapeMap, StepBound, StepSpec, ViewKind, ViewPolicy,
 };
 pub use self::template::{GuideTemplate, ParsedTemplate, render_guide_str};

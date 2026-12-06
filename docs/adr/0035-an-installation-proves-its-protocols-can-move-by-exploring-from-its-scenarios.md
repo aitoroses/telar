@@ -31,3 +31,5 @@ Four of guild T8's six defects were liveness (B1, B2, N2, L1), found by hand in 
 ## Amended
 
 [ADR 0054](0054-explore-starts-from-every-batch-of-the-seed.md) starts explore from every committed batch of the seed, not only from the world the scenario reaches, and counts each distinct world once.
+
+On 2026-12-06 the User (Aitor) ordered explore's liveness to follow every awaited-case edge (telar outcome c-000343). P1 counts an open child or an awaited case as a way to move only when that case can itself move. Liveness is one fixpoint over every awaited-case edge, the parent need ([ADR 0027](0027-a-case-closes-only-when-its-children-have-ended.md#amended)) and `cases-ended` alike: a case whose current-state steps await open cases is live once any case it awaits is live, and a parent is live through an open child that awaits no case or is live. Cases that wait only on each other are stranded.
