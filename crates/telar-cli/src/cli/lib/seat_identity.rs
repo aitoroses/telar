@@ -178,7 +178,7 @@ pub(super) fn resolve_manual_seat_for_answer(
             .into_iter()
             .filter(|(sid, _)| {
                 engine
-                    .seat_debts(sid)
+                    .seat_answerable(sid)
                     .iter()
                     .any(|d| d.subject() == &subject)
             })
@@ -189,7 +189,7 @@ pub(super) fn resolve_manual_seat_for_answer(
             .into_iter()
             .filter(|(sid, _)| {
                 engine
-                    .seat_debts(sid)
+                    .seat_answerable(sid)
                     .iter()
                     .any(|d| d.case_id() == &case_id && d.subject() == &DebtSubject::State)
             })

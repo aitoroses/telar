@@ -14,7 +14,7 @@ use super::engine_stager::{HookGate, StagedBatch, Stager, StagerEval, pair_send_
 use super::inbox::{SeatMessage, compute_seat_cases, compute_seat_messages};
 use super::needs::case_awaited_cases;
 use super::queries::{
-    AnswerNeed, DebtSubject, MessageMove, OpenDebt, OpenReceipt, compute_answer_needs,
+    AnswerNeed, DebtSubject, Listing, MessageMove, OpenDebt, OpenReceipt, compute_answer_needs,
     compute_case_debts, compute_message_moves, compute_open_receipts, compute_seat_debts,
     compute_table_seat_view,
 };
@@ -309,18 +309,27 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         compute_case_debts(
             self.reducer.artifacts(),
             self.reducer.table(),
-            (case_id, None),
+            (case_id, None, Listing::Owed),
             (&self.validators, &mut **evals),
         )
     }
 
     #[must_use]
     pub fn seat_debts(&self, seat_id: &SeatId) -> Vec<OpenDebt> {
+        self.listed_seat_debts(seat_id, Listing::Owed)
+    }
+
+    #[must_use]
+    pub fn seat_answerable(&self, seat_id: &SeatId) -> Vec<OpenDebt> {
+        self.listed_seat_debts(seat_id, Listing::Answerable)
+    }
+
+    fn listed_seat_debts(&self, seat_id: &SeatId, listing: Listing) -> Vec<OpenDebt> {
         let mut evals = self.evaluators.borrow_mut();
         compute_seat_debts(
             self.reducer.artifacts(),
             self.reducer.table(),
-            seat_id,
+            (seat_id, listing),
             (&self.validators, &mut **evals),
         )
     }

@@ -492,4 +492,58 @@ mod tests {
         let blocked = eng.open_case(&parent, mk_data("wait")).unwrap().case_id;
         assert!(!state_debt(&eng.debts(&blocked), &blocked, "lead").is_waiting());
     }
+
+    #[test]
+    fn an_optional_step_is_answerable_but_never_owed() {
+        let empty = json!({"kind": "struct", "fields": {}});
+        let raw = json!({
+            "format": "telar.spec/1", "name": "optional-debts",
+            "schemas": {"empty": empty, "ans": {"kind": "union", "tag": "_tag", "variants": {"Build": empty, "Stop": empty}}},
+            "classes": {}, "roles": {"lead": {"view": "all"}}, "checks": {}, "actions": {}, "messages": {},
+            "root": "work",
+            "protocols": {"work": {
+                "states": ["open", "built", "stopped"], "start": "open", "final": ["built", "stopped"],
+                "data": "empty", "children": [],
+                "steps": [
+                    {"name": "build", "from": "open", "to": "built", "needs": [answer(&["lead"], "ans", &["Build"])], "then": []},
+                    {"name": "stop", "from": "open", "to": "stopped", "needs": [answer(&["lead"], "ans", &["Stop"])], "then": [], "optional": true}
+                ]
+            }},
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": {}}
+        });
+        let eval: Box<dyn CheckEvaluator> = Box::new(NoEvaluators);
+        let mut eng = Engine::new(
+            InstallationSpec::from_json(&raw.to_string()).unwrap(),
+            MemoryTrailStore::default(),
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+            (eval, None),
+        )
+        .unwrap();
+        let lead = seat(&mut eng, "lead");
+        let case = eng
+            .open_case(&ProtocolName::new("work").unwrap(), DataMap::new())
+            .unwrap()
+            .case_id;
+        let variants = |d: &OpenDebt| {
+            (
+                d.variants().unwrap().to_vec(),
+                d.is_optional(),
+                d.is_waiting(),
+            )
+        };
+        let owed: Vec<_> = eng.seat_debts(&lead).iter().map(variants).collect();
+        assert_eq!(owed, [(vec![String::from("Build")], false, true)]);
+        let answerable: Vec<_> = eng.seat_answerable(&lead).iter().map(variants).collect();
+        assert_eq!(
+            answerable,
+            [
+                (vec![String::from("Build")], false, true),
+                (vec![String::from("Stop")], true, false)
+            ]
+        );
+        replays(&eng, &[&lead]);
+        pay(&mut eng, &case, &lead, "Stop");
+        assert_eq!(eng.snapshot(&case).unwrap().state().as_str(), "stopped");
+    }
 }

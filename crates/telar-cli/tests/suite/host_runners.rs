@@ -137,6 +137,7 @@ pub(crate) mod tests {
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const empty = contract(\"empty\", {});\n",
         "const work = protocol(\"work\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(w, empty)] })] });\n",
+        "const gate = protocol(\"gate\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"mid\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"start\", { from: \"open\", to: \"mid\", needs: [answer(w, empty)] }), step(\"stop\", { from: \"mid\", to: \"done\", needs: [answer(w, empty)], optional: true })] });\n",
         "interface Opts { readonly model?: string; readonly bin?: string; }\n",
         "const schema: StandardSchema<Opts> = { \"~standard\": { version: 1, vendor: \"acme\", validate(raw) {\n",
         "  if (raw === undefined) return { value: {} };\n",
@@ -162,7 +163,7 @@ pub(crate) mod tests {
         "  poll: (_input, p) => JSON.parse(p.process({ executable: \"fake-agent\", args: [\"events\", \"-\"] }).stdout) });\n",
         "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [fake, claudeCodeRunner], sources: [more], queries: [cases, caseStory, seatDims],\n",
         "  spec: ({ name, grants, bindings }: { readonly name: string; readonly grants?: Record<string, unknown>; readonly bindings?: Record<string, unknown> }) => installation({\n",
-        "    name, roles: [w], classes: [ops], root: work, protocols: [work],\n",
+        "    name, roles: [w], classes: [ops], root: work, protocols: [work, gate],\n",
         "    roster: { seating: {}, caps: {}, grants: (grants ?? { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }] }, \"telar.std\": { process: [{ executable: \"claude\", argsPrefix: [] }] } }) as never, ...(bindings ? { bindings: bindings as never } : {}) },\n",
         "  }) });\nexport const { declare, call } = acme;\n",
     );
@@ -448,6 +449,32 @@ pub(crate) mod tests {
         relay_on_thread_1(&w, "idle", &json!([{"case": "c-000001", "payload": {}}]));
         assert_eq!(w.payloads("answer-recorded").len(), 1);
         assert!(!w.log_text().contains("WAKE_RESUME"), "{}", w.log_text());
+    }
+
+    #[test]
+    fn a_seat_whose_only_step_is_optional_is_not_woken_and_can_still_answer_it() {
+        let w = World::new("host-optional-step");
+        write_agent(&w);
+        init(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"gate",data:{title:"Opt"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{binding:"case"}}}"#,
+            " as never",
+        );
+        w.telar().arg("check").assert().code(0);
+        w.host_once();
+        w.finish("s-000001", "c-000001");
+        let idle = json!({"ref": "thread-1", "state": "idle"});
+        fs::write(w.mode.with_extension("txt.thread-1"), idle.to_string()).unwrap();
+        w.host_once();
+        w.host_once();
+        let wakes = w
+            .log_text()
+            .lines()
+            .filter(|l| l.starts_with("WAKE_"))
+            .count();
+        assert_eq!(wakes, 1, "{}", w.log_text());
+        w.finish("s-000001", "c-000001");
+        assert_eq!(w.payloads("answer-recorded").len(), 2);
     }
 
     #[test]

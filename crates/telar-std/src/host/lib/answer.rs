@@ -83,7 +83,7 @@ fn find_open_debt<S: TrailStore, C: Clock>(
     variant: Option<&str>,
 ) -> Result<OpenDebt, SeatAnswerError> {
     let matching: Vec<OpenDebt> = engine
-        .seat_debts(seat_id)
+        .seat_answerable(seat_id)
         .into_iter()
         .filter(|d| d.case_id() == case_id && subject.is_none_or(|s| d.subject() == s))
         .collect();
@@ -109,7 +109,7 @@ pub fn resolve_seat_answer_target<S: TrailStore, C: Clock>(
             FactId::new(raw_target).map_err(|e| refused("INVALID_MESSAGE", e.to_string()))?;
         let subject = DebtSubject::Message(msg_id.clone());
         let debt = engine
-            .seat_debts(seat_id)
+            .seat_answerable(seat_id)
             .into_iter()
             .find(|d| d.subject() == &subject)
             .ok_or_else(|| {

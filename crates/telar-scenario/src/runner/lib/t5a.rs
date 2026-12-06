@@ -585,7 +585,7 @@ fn next_scripted_reply(
         let flags = consumed
             .entry(role.clone())
             .or_insert_with(|| vec![false; replies.len()]);
-        for debt in engine.seat_debts(&seat_id) {
+        for debt in engine.seat_answerable(&seat_id) {
             let Some(pos) = find_matching_reply(replies, flags, &debt, aliases) else {
                 continue;
             };

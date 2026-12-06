@@ -242,7 +242,7 @@ export const ethics = defineInstallation({
               states: { $reading: "unfit", $lesson: "rejected" },
               phases: { $lesson: "closed" },
               data: { $reading: { notes: "Too long." } },
-              seatDebts: { $editor: [{ case: "$course", shape: "end-course" }] },
+              seatDebts: { $editor: [] },
             },
           },
         )

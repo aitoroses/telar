@@ -168,7 +168,7 @@ export const desk = defineInstallation({
           {
             bind: { $m1: bindMessage(say, { case: "$t", index: 0 }) },
             expect: {
-              debts: { $t: { topic: { message: "$m1", shape: reply }, user: { shape: closing } } },
+              debts: { $t: { topic: { message: "$m1", shape: reply } } },
               trail: {
                 contains: [{ kind: "message-delivered", message: "$m1", seat_id: "$host" }],
               },
@@ -197,7 +197,6 @@ export const desk = defineInstallation({
                     { message: "$m1", shape: reply },
                     { message: "$m2", shape: reply },
                   ],
-                  user: { shape: closing },
                 },
               },
             },
@@ -208,7 +207,7 @@ export const desk = defineInstallation({
           {
             expect: {
               states: { $t: "open" },
-              debts: { $t: { topic: { message: "$m2", shape: reply }, user: { shape: closing } } },
+              debts: { $t: { topic: { message: "$m2", shape: reply } } },
               views: { $user: { visibleCases: ["$t"] } },
               trail: {
                 contains: [
@@ -228,7 +227,7 @@ export const desk = defineInstallation({
           { case: "$t", seat: "$host", message: "$m2", payload: { text: "Moved to Tuesday." } },
           {
             expect: {
-              debts: { $t: { user: { shape: closing } } },
+              debts: { $t: {} },
               seatDebts: { $host: [] },
               trail: {
                 scope: "all",
@@ -250,7 +249,7 @@ export const desk = defineInstallation({
           { advanceMs: 25 * HOUR_MS },
           {
             expect: {
-              debts: { $t: { topic: { message: "$m1", shape: reply }, user: { shape: closing } } },
+              debts: { $t: { topic: { message: "$m1", shape: reply } } },
               trail: {
                 sequence: [
                   { kind: "clock-advanced" },

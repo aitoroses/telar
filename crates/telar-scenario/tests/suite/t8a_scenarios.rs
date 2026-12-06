@@ -73,4 +73,14 @@ mod tests {
             ScenarioOutcome::Passed { steps_run: 6 }
         );
     }
+
+    #[test]
+    fn an_optional_step_is_never_listed_and_its_answer_still_moves_the_case() {
+        let raw = include_str!("../fixtures/optional-step-debts.scenario.json");
+        let loaded = load_scenario_from_str(raw, None, "").unwrap();
+        assert_eq!(
+            run_loaded_scenario(&loaded, RunOptions::in_memory(ValidatorRegistry::new())),
+            ScenarioOutcome::Passed { steps_run: 4 }
+        );
+    }
 }
