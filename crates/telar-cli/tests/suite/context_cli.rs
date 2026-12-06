@@ -68,20 +68,6 @@ mod tests {
     }
 
     #[test]
-    fn with_no_rule_a_verb_is_refused_with_the_order() {
-        let home = Home::fixture("context-none");
-        let dir = elsewhere(&home);
-        assert_eq!(
-            refusal_code(in_dir(&home, &dir).arg("context")),
-            "NO_INSTANCE"
-        );
-        assert_eq!(
-            refusal_code(in_dir(&home, &dir).arg("check")),
-            "NO_INSTANCE"
-        );
-    }
-
-    #[test]
     fn the_active_instance_resolves_from_any_directory() {
         let home = Home::checkable("context-active");
         let dir = elsewhere(&home);

@@ -43,6 +43,8 @@ In this order (N1 drops the workspace-path rule, because runner identity already
 3. `telar.config.ts`, found by walking up from the working directory;
 4. the active instance, set by `telar use`.
 
+Amended 2026-12-06: instance resolution gains a fifth step, the only registered instance, and a read-only `--all` fallback for `status`, `query` and `check`. The rule, including when the fallback applies, has its one home in [Instance resolution](../reference/cli.md#instance-resolution).
+
 ### 4. The verbs
 
 | Who | Verbs |

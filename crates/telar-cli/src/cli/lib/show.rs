@@ -40,7 +40,7 @@ pub(super) enum ShowArgs {
         message: FactId,
         seat: Option<String>,
     },
-    Status,
+    Status(OutputFormat),
     StatusAll(OutputFormat),
 }
 
@@ -73,7 +73,7 @@ fn parse_status_args(rest: &[String]) -> Result<ShowArgs, String> {
     if all {
         Ok(ShowArgs::StatusAll(format))
     } else {
-        Ok(ShowArgs::Status)
+        Ok(ShowArgs::Status(format))
     }
 }
 
@@ -113,7 +113,7 @@ pub(super) fn cmd_show<O: Write, E: Write>(
         ShowArgs::StatusAll(format) => {
             cmd_status_all(*format, cli_env).map_err(|refusal| render_refusal(&refusal))
         }
-        ShowArgs::Status => Context::resolve(cli_env)
+        ShowArgs::Status(_) => Context::resolve(cli_env)
             .map_err(|refusal| render_refusal(&refusal))
             .and_then(|context| match context.seat() {
                 None => host_status(&context, cli_env, streams.err),
@@ -164,7 +164,7 @@ fn seat_command(
     let home = context.home(cli_env).map_err(|r| render_refusal(&r))?;
     let mode = match args {
         ShowArgs::Read { .. } => TrailMode::ReadWrite,
-        ShowArgs::Show { .. } | ShowArgs::Status | ShowArgs::StatusAll(_) => TrailMode::ReadOnly,
+        ShowArgs::Show { .. } | ShowArgs::Status(_) | ShowArgs::StatusAll(_) => TrailMode::ReadOnly,
     };
     let mut opened = match context.seat() {
         Some(address) => open_seat_trail(&home, &address.seat, mode)?,
@@ -175,13 +175,13 @@ fn seat_command(
         (None, ShowArgs::Read { message, .. }) => {
             resolve_manual_seat_for_read(&opened.engine, &home.name, message)
         }
-        (None, ShowArgs::Show { .. } | ShowArgs::Status | ShowArgs::StatusAll(_)) => {
+        (None, ShowArgs::Show { .. } | ShowArgs::Status(_) | ShowArgs::StatusAll(_)) => {
             resolve_manual_seat_for_show(&opened.engine, &home.name)
         }
     };
     let res = seat_id.and_then(|sid| match args {
         ShowArgs::Read { message, .. } => record_read(&mut opened, &sid, message),
-        ShowArgs::Show { .. } | ShowArgs::Status | ShowArgs::StatusAll(_) => {
+        ShowArgs::Show { .. } | ShowArgs::Status(_) | ShowArgs::StatusAll(_) => {
             seat_view(&opened.engine, &sid).map(|v| v.to_string())
         }
     });

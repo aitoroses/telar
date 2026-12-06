@@ -51,7 +51,8 @@ use self::config_check::{cmd_check_all, cmd_check_config};
 use self::config_init::cmd_init;
 use self::config_update::cmd_update;
 use self::context::{
-    Context, describe, pause_instance, resume_instance, seat_address, use_instance,
+    Context, describe, pause_instance, resume_instance, seat_address, unresolved_names,
+    use_instance,
 };
 use self::draft::{SeatAnswerArgs, cmd_answer, parse_answer_args};
 use self::explore::{ExploreArgs, cmd_explore, parse_explore_args};
@@ -94,6 +95,7 @@ pub(super) fn default_evaluators() -> EvaluatorRegistry {
 }
 
 const HELP: &str = "usage: telar <verb>  (global: -i, --instance <instance>)
+instance resolution: docs/reference/cli.md#instance-resolution
 
   init <installation>        write telar.config.ts, telar.lock and tsconfig.json
   use <instance>             make an instance the active one
@@ -185,6 +187,7 @@ fn dispatch<O: Write, E: Write>(
     if let Err(refusal) = authorize_seat_command(&command, cli_env) {
         return print_line(Err(refusal), streams);
     }
+    let command = fall_back_to_all(command, cli_env, streams.err)?;
     match command {
         Command::Help => {
             writeln!(streams.out, "{HELP}")?;
@@ -219,6 +222,38 @@ fn dispatch<O: Write, E: Write>(
     }
 }
 
+fn fall_back_to_all<E: Write>(
+    command: Command,
+    cli_env: &CliEnv,
+    err: &mut E,
+) -> io::Result<Command> {
+    let has_all = matches!(
+        command,
+        Command::Show(ShowArgs::Status(_))
+            | Command::InConfig(ConfigVerb::Query(_) | ConfigVerb::Check)
+    );
+    if !has_all || cli_env.explicit_instance.is_some() {
+        return Ok(command);
+    }
+    let Some(names) = unresolved_names(cli_env) else {
+        return Ok(command);
+    };
+    writeln!(
+        err,
+        "no instance chosen; showing all {} ({}). Pick one with telar use <instance>.",
+        names.len(),
+        names.join(", ")
+    )?;
+    if let Command::Show(ShowArgs::Status(format)) = command {
+        return Ok(Command::Show(ShowArgs::StatusAll(format)));
+    }
+    if let Command::InConfig(ConfigVerb::Query(args)) = command {
+        let scope = QueryScope::All;
+        return Ok(Command::QueryAll(QueryArgs { scope, ..args }));
+    }
+    Ok(Command::CheckAll(OutputFormat::Auto))
+}
+
 fn authorize_seat_command(command: &Command, cli_env: &CliEnv) -> Result<(), Refusal> {
     let Some(address) = seat_address(cli_env)? else {
         return Ok(());
@@ -235,7 +270,7 @@ fn authorize_seat_command(command: &Command, cli_env: &CliEnv) -> Result<(), Ref
         command,
         Command::Help
             | Command::Version
-            | Command::Show(ShowArgs::Status)
+            | Command::Show(ShowArgs::Status(_))
             | Command::InConfig(ConfigVerb::Query(_) | ConfigVerb::Check)
             | Command::Pause(_)
             | Command::Resume(_)
@@ -367,7 +402,7 @@ fn validate_instance_flag_target(command: &Command) -> Result<(), String> {
         | Command::Replay
         | Command::Answer(_)
         | Command::Send(_)
-        | Command::Show(ShowArgs::Show { .. } | ShowArgs::Read { .. } | ShowArgs::Status)
+        | Command::Show(ShowArgs::Show { .. } | ShowArgs::Read { .. } | ShowArgs::Status(_))
         | Command::InConfig(_) => Ok(()),
     }
 }
