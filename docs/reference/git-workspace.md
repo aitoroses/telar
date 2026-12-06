@@ -32,7 +32,7 @@ The caller names the seat, the branch and each repo. `base` is the remote branch
 | `<workspaces>/<seat>/<id>.orphan-<UTC>` | a directory that sat at `<id>` with no worktree entry, moved aside with its files intact. `prepare` never deletes it |
 | `<workspaces>/<seat>/.adding-<id>.orphan-<UTC>` | a directory left at `.adding-<id>` with no worktree entry, moved aside the same way |
 
-`<UTC>` is the time of the move, such as `20261206T101500Z`.
+`<UTC>` is the time of the move, such as `20261206T101500Z`. When that name is taken, `prepare` appends `-1`, `-2` and so on until the name is free, so it never moves one directory into another. `prepare` refuses a repo `id` that starts with `.adding-` or contains `.orphan-`, so these names never meet a repo's worktree.
 
 The bare repo is made with `git init --bare` and `remote.origin.fetch = +refs/heads/*:refs/remotes/origin/*`, not `git clone --bare`, because `clone --bare` copies every remote branch into `refs/heads/*`, where those copies go stale and collide with the seats' branches. It is never a mirror. Every `git` call runs with `cwd` set to a path under `roots`, never `git -C`, so the host's working-directory containment holds for all of them.
 
@@ -42,7 +42,7 @@ For each repo, in order, and safe to call again after any crash:
 
 1. Creates or reuses `<id>.git`, and sets its `origin` URL.
 2. Fetches `origin` with `--prune`, under the repo's lock.
-3. Keeps the seat's worktree at `<id>` if git lists one there, so uncommitted work survives a second call. If that worktree is locked, for example `initializing` by an add that was killed, it unlocks it and keeps it. If it is on another branch or a detached HEAD, it refuses with `GIT_COMMAND_FAILED` naming both and leaves it in place.
+3. Keeps the seat's worktree at `<id>` if git lists one there, so uncommitted work survives a second call. If that worktree is locked, for example `initializing` by an add that was killed, it unlocks it and keeps it. If its directory is gone, git forgets it after the unlock and `prepare` goes on to step 4. If it is on another branch or a detached HEAD, it refuses with `GIT_COMMAND_FAILED` naming both and leaves it in place.
 4. Otherwise it clears `.adding-<id>`: it unlocks and removes a worktree git lists there, and moves a directory still there aside with `mv` to `.adding-<id>.orphan-<UTC>`.
 5. Moves a directory at `<id>` that git does not list aside with `mv` to `<id>.orphan-<UTC>`.
 6. Adds the worktree at `.adding-<id>`, attaching `branch` if it exists or creating it from `origin/<base>`, then moves it to `<id>` with `git worktree move`.
@@ -65,7 +65,7 @@ Removes the seat's worktree of each repo with `git worktree remove --force`, the
 
 | Code | When |
 |---|---|
-| `INVALID_SEGMENT` | `seat` or a repo `id` is not `[A-Za-z0-9._-]+`, starts with `-`, or is `.` or `..`. Checked before any `git` call |
+| `INVALID_SEGMENT` | `seat` or a repo `id` is not `[A-Za-z0-9._-]+`, starts with `-`, or is `.` or `..`; or, in `prepare`, a repo `id` starts with `.adding-` or contains `.orphan-`. Checked before any `git` call |
 | `INVALID_REF` | `url`, `branch` or `base` is empty or starts with `-`, checked before any `git` call; or `branch` or `base` fails `git check-ref-format --branch` |
 | `WORKSPACE_BUSY` | the repo's lock is held by a fetch younger than 10 minutes |
 | `GIT_COMMAND_FAILED` | a `git` call failed; the message holds its exit code and stderr |
@@ -82,7 +82,7 @@ See [`GIT_WORKSPACE_GRANT`](#git_workspace_grant) for the process grants require
 ```ts
 import { GIT_WORKSPACE_GRANT } from "telar/std"; import type { ProcessGrantDecl } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof GIT_WORKSPACE_GRANT, readonly ProcessGrantDecl[]> = true;
 ```
-Process grant entries required by [`gitWorkspace`](#gitworkspace): one `{ executable: "git", argsPrefix: [<subcommand>] }` for each `git` subcommand (`init`, `config`, `fetch`, `hash-object`, `update-ref`, `cat-file`, `worktree`, `rev-parse`, and `check-ref-format`) plus `{ executable: "rmdir", argsPrefix: [] }` for empty seat directory cleanup in `remove` and `{ executable: "mv", argsPrefix: ["--"] }` for moving a leftover directory aside in `prepare`. Spread it into `roster.grants[<namespace>].process` for the namespace of the piece that calls the helper. See [Git workspace](../learn/06-std-patterns.md#git-workspace) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
+Process grant entries required by [`gitWorkspace`](#gitworkspace): one `{ executable: "git", argsPrefix: [<subcommand>] }` for each `git` subcommand (`init`, `config`, `fetch`, `hash-object`, `update-ref`, `cat-file`, `worktree`, `rev-parse`, and `check-ref-format`) plus `{ executable: "rmdir", argsPrefix: [] }` for empty seat directory cleanup in `remove` and `{ executable: "test", argsPrefix: ["-e"] }` and `{ executable: "mv", argsPrefix: ["--"] }` for moving a leftover directory aside to a free name in `prepare`. Spread it into `roster.grants[<namespace>].process` for the namespace of the piece that calls the helper. See [Git workspace](../learn/06-std-patterns.md#git-workspace) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
 
 ### `GIT_WORKSPACE_LOCK_REF`
 ```ts

@@ -5,6 +5,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -281,6 +282,10 @@ describe("gitWorkspace", () => {
       expect(codeOf(prepare("a", "..", url, "a", "main"))).toBe("INVALID_SEGMENT");
       expect(codeOf(prepare("-a", "app", url, "a", "main"))).toBe("INVALID_SEGMENT");
       expect(codeOf(() => ws.remove({ seat: "a", repos: ["../x"] }))).toBe("INVALID_SEGMENT");
+      expect(codeOf(prepare("a", ".adding-app", url, "a", "main"))).toBe("INVALID_SEGMENT");
+      expect(codeOf(prepare("a", "app.orphan-20261206T101500Z", url, "a", "main"))).toBe(
+        "INVALID_SEGMENT",
+      );
       expect(b.calls).toHaveLength(0);
       expect(codeOf(prepare("a", "app", "--upload-pack=touch /tmp/x", "a", "main"))).toBe(
         "INVALID_REF",
@@ -344,6 +349,48 @@ describe("gitWorkspace", () => {
       expect(out.notes).toEqual([
         `moved ${join(seatDir, "app")} aside to ${join(seatDir, only(aside))}; it was not a worktree`,
       ]);
+    });
+  });
+
+  it("moves a second orphan to a fresh name when the first one's name is taken", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const b = box(dir);
+      const powers: WorldPowers = {
+        ...b.powers,
+        process: (req) => ({ ...b.powers.process(req), startedAt: "2026-12-06T10:15:00.000Z" }),
+      };
+      const ws = gitWorkspace(powers, b.roots);
+      const repos = [{ id: "app", url: b.origin("app"), base: "main" }];
+      const seatDir = join(b.roots.workspaces, "a");
+      const final = join(seatDir, "app");
+      mkdirSync(final, { recursive: true });
+      writeFileSync(join(final, "first.txt"), "1\n");
+      ws.prepare({ seat: "a", branch: "a", repos });
+      ws.remove({ seat: "a", repos: ["app"] });
+      mkdirSync(final);
+      writeFileSync(join(final, "second.txt"), "2\n");
+      const out = ws.prepare({ seat: "a", branch: "a", repos });
+      const first = join(seatDir, "app.orphan-20261206T101500Z");
+      const second = `${first}-1`;
+      expect(readdirSync(first)).toEqual(["first.txt"]);
+      expect(readFileSync(join(second, "second.txt"), "utf8")).toBe("2\n");
+      expect(out.notes).toEqual([`moved ${final} aside to ${second}; it was not a worktree`]);
+    });
+  });
+
+  it("unlocks a locked final entry whose directory is gone and prepares it in the same call", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const b = box(dir);
+      const ws = gitWorkspace(b.powers, b.roots);
+      const repos = [{ id: "app", url: b.origin("app"), base: "main" }];
+      const wt = only(ws.prepare({ seat: "a", branch: "a", repos }).repos);
+      const bare = join(b.roots.repos, "app.git");
+      sh(bare, "worktree", "lock", "--reason", "initializing", wt.dir);
+      rmSync(wt.dir, { recursive: true });
+      const out = ws.prepare({ seat: "a", branch: "a", repos });
+      expect(sh(wt.dir, "branch", "--show-current")).toBe("a");
+      expect(entry(bare, wt.dir)).not.toContain("locked");
+      expect(out.notes).toEqual([`unlocked ${wt.dir}; it was left locked by an earlier add`]);
     });
   });
 
