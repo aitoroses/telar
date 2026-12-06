@@ -24,3 +24,7 @@ Both repos have no secrets. A merge made with `GITHUB_TOKEN` starts no new workf
 - The `sdk` job skips its `npm publish --dry-run` when npm already holds the version, as it does on every pull request after a release, and says so in the step summary.
 - The release commit is not run through `ci.yml`. It differs from its green parent only in versions, the changelog and `Cargo.lock` versions, and the build job's `cargo build --locked` and `--version` check gate it.
 - guild follows telar releases on its own schedule ([guild ADR 0092](https://github.com/aitoroses/telar-guild/blob/main/docs/adr/0092-guild-opens-a-pin-bump-pr-for-each-telar-release.md)).
+
+## Amended
+
+[ADR 0061](0061-a-scheduled-tick-reconciles-a-pending-release.md) amends §4. A schedule run every 10 minutes also dispatches the cut of a pending release once `ci.yml` passed on its first parent, in its own concurrency group, so a pending release no longer waits for the next push run. A run now deletes only the `release-cut/` refs of earlier release merges, so an overlapping run never deletes the ref another run dispatches on.
