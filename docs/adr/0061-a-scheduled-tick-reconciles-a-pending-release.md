@@ -28,3 +28,7 @@ Accepted. 2026-12-06, outcome c-000441 (design f-015682, accepted by the lead in
 - No release waits for a push run to survive main's concurrency group, and no release needs a hand dispatch.
 - The schedule runs on `ubuntu-latest` with `GITHUB_TOKEN` alone: no paid or larger runner and no secret.
 - A tick costs one short job every 10 minutes, and that job exits after a few API calls when nothing is pending.
+
+## Amended
+
+[ADR 0062](0062-a-scheduled-tick-opens-the-next-release-pr.md) amends §1. When no merged release is pending, a tick also runs release-please in PR mode, so a commit that lands while a release is pending gets its release PR without another push. A tick still merges nothing and cuts nothing.
