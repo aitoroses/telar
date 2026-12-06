@@ -5,10 +5,10 @@ diff --git a/crates/telar-core/src/case/lib/admission.rs b/crates/telar-core/src
 index 3d6cccc..6427d27 100644
 --- a/crates/telar-core/src/case/lib/admission.rs
 +++ b/crates/telar-core/src/case/lib/admission.rs
-@@ -140,7 +140,15 @@ fn admit_answer(
-         BoundOutcome::FirstHit { .. } => return Ok(Admission::BoundLimit(step.name)),
+@@ -166,7 +166,15 @@ fn admit_answer(
          BoundOutcome::Spent { limit } => return Err(bound_reached(&step, limit, Vec::new())),
      }
+     refuse_ruled_out(spec, rec, &step, seams)?;
 -    let target = step.authorization();
 +    let target = step.authorization().or_else(|| {
 +        step.needs.iter().find_map(|n| match n {

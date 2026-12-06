@@ -312,20 +312,20 @@ fn compute_state_debts(
         if viewer.is_some_and(|seat| seat.role() != debt.role()) {
             continue;
         }
-        let admits = |variant: Option<&str>| {
+        let mut admits = |variant: Option<&str>| {
             let candidate = Candidate::Answer {
                 variant: variant.map(str::to_owned),
             };
-            let seated = |seat: EligibleSeat<'_>| {
-                admit_seated(spec, table, (&rec.snapshot.id, seat.id()), &candidate)
-            };
-            let unseated = || {
+            let seams: Seams<'_> = (validators, &mut *evaluators);
+            let admitted = if let Some(seat) = viewer {
+                let ids = (&rec.snapshot.id, seat.id());
+                admit_seated(spec, table, ids, &candidate, seams)
+            } else {
                 let labels = role_labels(spec, rec, (debt.role(), variant));
-                admit_unseated((spec, table), rec, (debt.role(), labels), &candidate)
+                let role = (debt.role(), labels);
+                admit_unseated((spec, table), rec, role, &candidate, seams)
             };
-            viewer
-                .map_or_else(unseated, seated)
-                .is_ok_and(|a| a.moves())
+            admitted.is_ok_and(|a| a.moves())
         };
         let kept: Vec<Option<&str>> = candidates(debt.variants.as_deref())
             .into_iter()
@@ -550,6 +550,7 @@ pub(super) fn compute_answer_needs(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
     case_id: &CaseId,
+    (validators, evaluators): Seams<'_>,
 ) -> Vec<AnswerNeed> {
     let Some(rec) = table.cases.get(case_id) else {
         return Vec::new();
@@ -566,7 +567,8 @@ pub(super) fn compute_answer_needs(
                 variant: variant.map(str::to_owned),
             };
             let seat = (role, labels.clone());
-            let admitted = admit_unseated((spec, table), rec, seat, &candidate);
+            let seams: Seams<'_> = (validators, &mut *evaluators);
+            let admitted = admit_unseated((spec, table), rec, seat, &candidate, seams);
             if admitted.is_ok_and(|a| a.moves()) {
                 add_need(&mut out, (role, labels), variant);
             }
@@ -596,6 +598,7 @@ pub(super) fn compute_message_moves(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
     case_id: &CaseId,
+    (validators, evaluators): Seams<'_>,
 ) -> Vec<MessageMove> {
     let Some(rec) = table.cases.get(case_id) else {
         return Vec::new();
@@ -611,7 +614,8 @@ pub(super) fn compute_message_moves(
     for seat_id in table.seats.keys() {
         for kind in &kinds {
             let candidate = Candidate::Message { kind: kind.clone() };
-            let admitted = admit_seated(spec, table, (case_id, seat_id), &candidate);
+            let seams: Seams<'_> = (validators, &mut *evaluators);
+            let admitted = admit_seated(spec, table, (case_id, seat_id), &candidate, seams);
             if admitted.is_ok_and(|a| a.moves()) {
                 out.push(MessageMove {
                     seat_id: seat_id.clone(),
