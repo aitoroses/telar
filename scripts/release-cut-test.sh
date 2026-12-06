@@ -43,7 +43,12 @@ case "$1 $2" in
     echo 1 >"$state/active.${ref//\//_}"
     ;;
   "api -X")
+    hook delete
     ref="${4#*/git/}"
+    if ! grep -qxF "$ref" "$state/refs"; then
+      echo "Reference does not exist" >&2
+      exit 1
+    fi
     echo "delete $ref" >>"$state/calls"
     grep -vxF "$ref" "$state/refs" >"$state/refs.next" || true
     mv "$state/refs.next" "$state/refs"
@@ -53,6 +58,7 @@ case "$1 $2" in
       api\ */git/ref/heads/*) grep -qxF "refs/heads/${2#*/git/ref/heads/}" "$state/refs" ;;
       api\ */git/matching-refs/heads/release-cut/)
         hook matching
+        if [ -e "$state/fail.matching" ]; then exit 1; fi
         grep '^refs/heads/release-cut/' "$state/refs" || true
         ;;
       api\ */git/refs)
@@ -100,7 +106,7 @@ fresh() {
 tick() {
   : >"$state/calls"
   : >"$work/summary"
-  "$repo/scripts/release-cut.sh"
+  "$repo/scripts/release-cut.sh" || fail "the run stopped with exit $? before it finished, after: $(calls)"
 }
 calls() { cat "$state/calls"; }
 dispatches() { grep -c '^workflow run' "$state/calls" || true; }
@@ -152,4 +158,18 @@ for at in create matching; do
   has_ref "$next" || fail "G ($at): the stale tick deleted release-cut/$next, the newer pending release"
 done
 
-echo "release cut: a tick dispatches a pending release once its parent's ci.yml is green, never on a pending or red parent, a running cut or a cut release, and never deletes the cut ref of an overlapping or newer release"
+fresh
+echo success >"$state/ci.$parent"
+echo "gh api -X DELETE repos/$GITHUB_REPOSITORY/git/refs/heads/release-cut/$old" >"$state/before.delete"
+tick
+[ "$(calls)" = "create refs/heads/release-cut/$merge $merge"$'\n'"delete refs/heads/release-cut/$old"$'\n'"workflow run release.yml --ref release-cut/$merge" ] ||
+  fail "H: another run deleted release-cut/$old first, want the tick to go on and dispatch once, got: $(calls)"
+
+fresh
+echo success >"$state/ci.$parent"
+touch "$state/fail.matching"
+tick
+[ "$(calls | grep '^workflow run')" = "workflow run release.yml --ref release-cut/$merge" ] ||
+  fail "I: listing the cut refs failed, want the tick to go on and dispatch once, got: $(calls)"
+
+echo "release cut: a tick dispatches a pending release once its parent's ci.yml is green, never on a pending or red parent, a running cut or a cut release, never deletes the cut ref of an overlapping or newer release, and a failed cleanup never blocks the dispatch"

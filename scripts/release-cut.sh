@@ -17,13 +17,16 @@ ref="release-cut/$commit"
 if ! gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$ref" -f sha="$commit" >/dev/null 2>&1; then
   gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$ref" >/dev/null
 fi
-gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/release-cut/" --jq '.[].ref' | while read -r old; do
+cuts="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/release-cut/" --jq '.[].ref')" ||
+  echo "release: the release-cut refs could not be listed; a later run deletes the older ones" >>"$GITHUB_STEP_SUMMARY"
+while read -r old; do
   sha="${old#refs/heads/release-cut/}"
-  if [ "$sha" != "$commit" ] &&
+  if [ -n "$old" ] && [ "$sha" != "$commit" ] &&
     [ "$(gh api "repos/$GITHUB_REPOSITORY/compare/$sha...$commit" --jq .status 2>/dev/null || true)" = ahead ]; then
-    gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/$old"
+    gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/$old" >/dev/null 2>&1 ||
+      echo "release: $old was not deleted; it is already gone or a later run deletes it" >>"$GITHUB_STEP_SUMMARY"
   fi
-done
+done <<<"$cuts"
 active="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release.yml --branch "$ref" --json status --jq '[.[] | select(.status != "completed")] | length')"
 if [ "$active" != 0 ]; then
   echo "release: the cut of $commit is already running on $ref" >>"$GITHUB_STEP_SUMMARY"
