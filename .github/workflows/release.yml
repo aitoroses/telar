@@ -73,7 +73,8 @@ jobs:
         name: Find a merged release PR not yet cut
         if: github.event_name == 'push' || github.event_name == 'schedule'
         run: |
-          echo "commit=$(gh pr list --repo "$GITHUB_REPOSITORY" --state merged --base main --label 'autorelease: pending' --json mergeCommit --jq '.[0].mergeCommit.oid // empty')" >>"$GITHUB_OUTPUT"
+          commit="$(gh pr list --repo "$GITHUB_REPOSITORY" --state merged --base main --label 'autorelease: pending' --json mergeCommit --jq '.[0].mergeCommit.oid // empty')"
+          echo "commit=$commit" >>"$GITHUB_OUTPUT"
       - id: release
         if: ${{ !steps.pending.outputs.commit && (steps.gate.outputs.go == 'true' || github.event_name == 'schedule') }}
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
