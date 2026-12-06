@@ -62,7 +62,7 @@ export interface RunnerWakeInput<Options = Readonly<Record<string, unknown>>> {
   readonly seat: RunnerSeatRef;
   readonly prompt: string;
   readonly ref?: string;
-  /** True when the seat ended its last turn still owing (its told record is not Clear). False otherwise, and always false when no `ref` is given. */
+  /** True when `ref` is given and the seat's told record from before this pass exists and is not Clear. Otherwise false. See docs/reference/runners.md. */
   readonly continuing: boolean;
   readonly options: Options;
 }
