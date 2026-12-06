@@ -563,17 +563,8 @@ fn refresh_seat_work(ctx: &mut SeatPassCtx<'_>) -> Result<(), String> {
 
 fn end_polled_seat(
     ctx: &mut SeatPassCtx<'_>,
-    ref_id: &str,
     state: &mut SeatRunnerState,
 ) -> Result<(), SeatPassError> {
-    let req = EndRequest {
-        seat: seat_context(ctx),
-        runner_ref: ref_id,
-        options: ctx.options,
-    };
-    ctx.registry
-        .end(&ctx.trail.engine, ctx.runner_id, &req)
-        .map_err(SeatPassError::Runner)?;
     ctx.home.remove_told(&ctx.seat.id)?;
     hold_ref_on_trail(ctx, None)?;
     ctx.home.remove_seat_runner(&ctx.seat.id)?;
@@ -606,7 +597,7 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
         refresh_seat_work(ctx)?;
     }
     if state.apply_poll(&polled) {
-        return end_polled_seat(ctx, &ref_id, &mut state);
+        return end_polled_seat(ctx, &mut state);
     }
     write_seat_state(home, &ctx.seat.id, &state)?;
     let seat = &ctx.seat;

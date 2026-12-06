@@ -185,7 +185,7 @@ pub(crate) mod tests {
             concat!(
                 "#!/bin/sh\nset -eu\nLOG='{}'\nMODE='{}'\nFAIL='{}'\nEVENTS='{}'\n",
                 "if grep -qx \"$1:$2\" \"$FAIL\" 2>/dev/null; then exit 1; fi\ncase \"$1\" in\n",
-                "  wake-new) cat >/dev/null; printf 'WAKE_NEW seat=%s env=%s binding=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" \"$3\" >> \"$LOG\"; printf '{{\"ref\":\"thread-%s\",\"state\":\"working\"}}\\n' \"${{2#s-00000}}\" ;;\n",
+                "  wake-new) cat >/dev/null; mkdir -p \"$LOG.ws/$2\"; printf 'WAKE_NEW seat=%s env=%s binding=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" \"$3\" >> \"$LOG\"; printf '{{\"ref\":\"thread-%s\",\"state\":\"working\"}}\\n' \"${{2#s-00000}}\" ;;\n",
                 "  wake-resume) cat >/dev/null; printf 'WAKE_RESUME ref=%s env=%s binding=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" \"$3\" >> \"$LOG\"; printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\n",
                 "  poll) if [ -f \"$MODE.$2\" ]; then cat \"$MODE.$2\"; exit 0; fi; m=\"$(cat \"$MODE\")\"; printf 'POLL ref=%s mode=%s\\n' \"$2\" \"$m\" >> \"$LOG\"\n",
                 "    case \"$m\" in\n",
@@ -197,7 +197,7 @@ pub(crate) mod tests {
                 "      ident-shared) printf '{{\"ref\":\"%s\",\"state\":\"working\",\"identity\":{{\"env\":\"FAKE_THREAD\",\"value\":\"thread-1\"}}}}\\n' \"$2\" ;;\n",
                 "      steal) printf '{{\"ref\":\"%s\",\"state\":\"working\",\"holder\":{{\"ref\":\"other\"}}}}\\n' \"$2\" ;;\n",
                 "    esac ;;\n",
-                "  end) printf 'END ref=%s seat=%s\\n' \"$2\" \"$3\" >> \"$LOG\" ;;\n",
+                "  end) printf 'END ref=%s seat=%s\\n' \"$2\" \"$3\" >> \"$LOG\"; rm -rf \"$LOG.ws/$3\" ;;\n",
                 "  events) if [ -f \"$EVENTS\" ]; then cat \"$EVENTS\"; else printf '[]\\n'; fi ;;\nesac\n"
             ),
             w.log.display(),
@@ -209,7 +209,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn async_js_runner_wakes_polls_work_once_resumes_and_ends_on_ended() {
+    fn async_js_runner_wakes_polls_work_once_resumes_and_drops_the_ref_on_ended() {
         let w = World::new("host-async-js-runner");
         write_agent(&w);
         init(
@@ -256,7 +256,7 @@ pub(crate) mod tests {
 
         fs::write(&w.mode, "ended").unwrap();
         w.host_once();
-        assert!(w.log_text().contains("END ref=thread-1 seat=s-000001"));
+        assert!(!w.log_text().contains("END "));
         let s4 = w.seat_state("s-000001");
         assert_eq!(
             (&w.trail_ref(), &s4["lastState"]),
@@ -275,6 +275,8 @@ pub(crate) mod tests {
         );
         w.telar().arg("check").assert().code(0);
         w.host_once();
+        let workspace = PathBuf::from(format!("{}.ws/s-000001", w.log.display()));
+        assert!(workspace.is_dir());
         fs::write(&w.mode, "work").unwrap();
         w.host_once();
         let report = |r: Value| fs::write(w.mode.with_extension("txt.thread-1"), r.to_string());
@@ -300,7 +302,8 @@ pub(crate) mod tests {
             stderr.contains("seat s-000001: its thread ended under it; waking a new one"),
             "{stderr}"
         );
-        assert!(w.log_text().contains("END ref=thread-1 seat=s-000001"));
+        assert!(!w.log_text().contains("END "), "{}", w.log_text());
+        assert!(workspace.is_dir());
         assert!(!told.exists());
         assert_eq!(w.trail_ref(), Value::Null);
 
@@ -311,6 +314,7 @@ pub(crate) mod tests {
             .filter(|l| l.starts_with("WAKE_NEW seat=s-000001"))
             .count();
         assert_eq!(wakes, 2, "{}", w.log_text());
+        assert!(workspace.is_dir());
         assert_eq!(w.trail_ref(), json!("thread-1"));
         assert!(told.exists());
     }
