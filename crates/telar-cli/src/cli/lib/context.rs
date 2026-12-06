@@ -1,5 +1,5 @@
 use super::config::config_instance_name;
-use super::home::{CliEnv, InstallationHome, PauseState, files_for_dir};
+use super::home::{CliEnv, InstallationHome, PauseState, RegisteredEntry, files_for_dir};
 use super::installation::CONFIG;
 use super::query::open_readonly_store;
 use super::refusal::cli_refusal;
@@ -16,13 +16,13 @@ use telar_store::sqlite::SqliteTrailStore;
 
 const CONTEXT_FILE: &str = "context.json";
 const CONTEXT_FORMAT: &str = "telar.context/1";
-const ORDER_FIX: &str = "Set TELAR_SEAT=<instance>/<seat>, pass -i <instance>, run telar under the directory of a telar.config.ts, or choose an instance with telar use <instance>.";
 
 pub(super) enum Context {
     Explicit(String),
     Seat(SeatAddress),
     Config(PathBuf),
     Active(String),
+    Only(String),
 }
 
 impl Context {
@@ -38,13 +38,14 @@ impl Context {
         if let Some(dir) = cli_env.cwd.as_deref().and_then(find_config) {
             return Ok(Self::Config(dir));
         }
-        read_active(cli_env)?.map(Self::Active).ok_or_else(|| {
-            cli_refusal(
-                "NO_INSTANCE",
-                "no instance resolves from this directory",
-                ORDER_FIX,
-            )
-        })
+        if let Some(instance) = read_active(cli_env)? {
+            return Ok(Self::Active(instance));
+        }
+        let entries = InstallationHome::list_registered(cli_env).map_err(home_error)?;
+        match entries.as_slice() {
+            [RegisteredEntry::Valid(only)] => Ok(Self::Only(only.home.name.clone())),
+            _ => Err(no_instance(&registered_names(&entries))),
+        }
     }
 
     pub(super) const fn rule(&self) -> &'static str {
@@ -53,19 +54,22 @@ impl Context {
             Self::Seat(_) => "TELAR_SEAT",
             Self::Config(_) => "config",
             Self::Active(_) => "active",
+            Self::Only(_) => "only",
         }
     }
 
     pub(super) const fn seat(&self) -> Option<&SeatAddress> {
         match self {
             Self::Seat(address) => Some(address),
-            Self::Explicit(_) | Self::Config(_) | Self::Active(_) => None,
+            Self::Explicit(_) | Self::Config(_) | Self::Active(_) | Self::Only(_) => None,
         }
     }
 
     pub(super) fn instance(&self) -> Result<String, Refusal> {
         match self {
-            Self::Explicit(instance) | Self::Active(instance) => Ok(instance.clone()),
+            Self::Explicit(instance) | Self::Active(instance) | Self::Only(instance) => {
+                Ok(instance.clone())
+            }
             Self::Seat(address) => Ok(address.installation.clone()),
             Self::Config(dir) => config_instance_name(dir).map_err(|msg| {
                 cli_refusal(
@@ -88,7 +92,7 @@ impl Context {
                 Some(dir) => same_instance(&address.installation, dir).map(Some),
                 None => self.home(cli_env)?.read_config_dir().map_err(home_error),
             },
-            Self::Explicit(_) | Self::Active(_) => {
+            Self::Explicit(_) | Self::Active(_) | Self::Only(_) => {
                 self.home(cli_env)?.read_config_dir().map_err(home_error)
             }
         }
@@ -105,6 +109,46 @@ impl Context {
                 "Run telar where its telar.config.ts is, or run telar host there once.",
             )
         })
+    }
+}
+
+fn registered_names(entries: &[RegisteredEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .map(|entry| match entry {
+            RegisteredEntry::Valid(registered) => registered.home.name.clone(),
+            RegisteredEntry::Invalid { home, .. } => home.name.clone(),
+        })
+        .collect()
+}
+
+fn no_instance(names: &[String]) -> Refusal {
+    if names.is_empty() {
+        return cli_refusal(
+            "NO_INSTANCE",
+            "no instance resolves from this directory; none registered",
+            "Start one with telar init <installation>.",
+        );
+    }
+    cli_refusal(
+        "NO_INSTANCE",
+        format!(
+            "no instance resolves from this directory; registered: {}",
+            names.join(", ")
+        ),
+        "Pick one with telar use <instance>, or pass -i <instance>.",
+    )
+}
+
+pub(super) fn unresolved_names(cli_env: &CliEnv) -> Option<Vec<String>> {
+    match Context::resolve(cli_env) {
+        Err(refusal) if refusal.code() == "NO_INSTANCE" => {
+            InstallationHome::list_registered(cli_env)
+                .ok()
+                .map(|entries| registered_names(&entries))
+                .filter(|names| !names.is_empty())
+        }
+        Ok(_) | Err(_) => None,
     }
 }
 

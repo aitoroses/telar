@@ -43,6 +43,8 @@ In this order (N1 drops the workspace-path rule, because runner identity already
 3. `telar.config.ts`, found by walking up from the working directory;
 4. the active instance, set by `telar use`.
 
+Amended 2026-12-06: a fifth step resolves the only registered instance, and when nothing resolves `status`, `query` and `check` run as `--all`. The rule's one home is [Instance resolution](../reference/cli.md#instance-resolution).
+
 ### 4. The verbs
 
 | Who | Verbs |

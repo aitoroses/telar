@@ -12,9 +12,25 @@ Pass instance targeting before the verb.
 | `--version` | Alone | Prints `telar <version>` and exits `0`. |
 | `-h`, `--help`, `help` | Alone | Prints the verb summary and exits `0`. |
 
-## Environment variables
+## Instance resolution
 
-Every context-aware verb resolves its instance by the first match of: `-i`/`--instance`, `TELAR_SEAT`, the nearest ancestor `telar.config.ts`, or the active instance written by `telar use`.
+Every context-aware verb resolves its instance by the first match of:
+
+1. `-i`/`--instance`;
+2. `TELAR_SEAT`;
+3. the nearest ancestor `telar.config.ts`;
+4. the active instance written by `telar use`;
+5. the only registered instance, when exactly one instance is registered and its `host.json` is valid.
+
+When nothing resolves, `status`, `query <name>` and `check` run as their `--all` form. Stdout and the exit code are those of `--all`, and stderr gets one line:
+
+```text
+no instance chosen; showing all 2 (home, telar). Pick one with telar use <instance>.
+```
+
+Every other verb refuses with `NO_INSTANCE` and writes nothing. The refusal names the registered instances and the fix `Pick one with telar use <instance>, or pass -i <instance>.`, or, with none registered, `Start one with telar init <installation>.`
+
+## Environment variables
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -48,7 +64,7 @@ Writes `<instance>` to `$XDG_CONFIG_HOME/telar/context.json` (`telar.context/1`)
 telar context
 ```
 
-Prints one JSON object naming the resolved `instance`, optional `seat`, resolution `rule` (`explicit`, `TELAR_SEAT`, `config`, or `active`), optional `configDir`, and `trail` path. Refuses with `NO_INSTANCE`, `INVALID_SEAT`, `INVALID_CONFIG`, `INVALID_CONTEXT`, `CONFIG_MISMATCH`, `SEAT_VIEW_REFUSED`, or `HOME_ERROR`. See [Trail](../learn/01-why-telar.md#trail) and [Seat](../learn/03-roles-seats-and-views.md#seat).
+Prints one JSON object naming the resolved `instance`, optional `seat`, resolution `rule` (`explicit`, `TELAR_SEAT`, `config`, `active`, or `only`; see [Instance resolution](#instance-resolution)), optional `configDir`, and `trail` path. Refuses with `NO_INSTANCE`, `INVALID_SEAT`, `INVALID_CONFIG`, `INVALID_CONTEXT`, `CONFIG_MISMATCH`, `SEAT_VIEW_REFUSED`, or `HOME_ERROR`. See [Trail](../learn/01-why-telar.md#trail) and [Seat](../learn/03-roles-seats-and-views.md#seat).
 
 ### `telar pause`
 
