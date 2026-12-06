@@ -1,6 +1,6 @@
 {
   "name": "@aitoroses/telar",
-  "version": "0.20.1",
+  "version": "0.21.0",
   "description": "Typed authoring libraries compiling to telar.spec/1 and telar.scenario/1",
   "license": "MIT OR Apache-2.0",
   "repository": {
