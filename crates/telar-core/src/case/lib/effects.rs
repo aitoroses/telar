@@ -413,7 +413,8 @@ fn needs_compatible_with_child(
         | NeedSpec::Authorization(_)
         | NeedSpec::Message { .. }
         | NeedSpec::BoundReached { .. }
-        | NeedSpec::CasesEnded { .. } => true,
+        | NeedSpec::CasesEnded { .. }
+        | NeedSpec::Parent(_) => true,
     })
 }
 

@@ -336,10 +336,11 @@ export const check: Eq<
   | { readonly kind: "message"; readonly messageKind: string; readonly fromRoles: NonEmpty<string>; readonly guide?: string }
   | { readonly kind: "bound-reached"; readonly step: string; readonly guide?: string }
   | { readonly kind: "cases-ended"; readonly field: string; readonly guide?: string }
+  | { readonly kind: "parent"; readonly parentField: string; readonly op: "eq" | "ne"; readonly childField: string; readonly guide?: string }
 > = true;
 ```
 
-Discriminated union of all compiled step-need wire forms (`"check"`, `"any"`, `"answer"`, `"authorization"`, `"children"`, `"message"`, `"bound-reached"`, `"cases-ended"`), lowered from the need constructors in [Spec core](spec-core.md#protocols-steps-needs-and-effects). See [Need](../learn/02-protocols-and-needs.md#need).
+Discriminated union of all compiled step-need wire forms (`"check"`, `"any"`, `"answer"`, `"authorization"`, `"children"`, `"message"`, `"bound-reached"`, `"cases-ended"`, `"parent"`), lowered from the need constructors in [Spec core](spec-core.md#protocols-steps-needs-and-effects). See [Need](../learn/02-protocols-and-needs.md#need).
 
 ### `EffectDecl`
 

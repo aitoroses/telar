@@ -21,6 +21,7 @@ import {
   guide,
   installation,
   message,
+  parentField,
   protocol,
   protocolRef,
   role,
@@ -481,5 +482,59 @@ describe("tsrs compile-time type safety", () => {
       { kind: "cases-ended", field: "required", guide: "Wait for {{title}}" },
     ]);
     expect(compiled.schemas).toBeDefined();
+  });
+
+  it("lowers parentField to a parent need naming both fields and the op", () => {
+    const work = fields({ ask: nonEmpty });
+    const consultData = fields({ ask: nonEmpty });
+    const consult = protocol("consult", {
+      states: ["asked", "withdrawn"],
+      start: "asked",
+      final: ["withdrawn"],
+      data: consultData,
+      steps: [
+        step("withdrawn-by-asker", {
+          from: "asked",
+          to: "withdrawn",
+          needs: [
+            parentField({
+              parentField: work.ask,
+              op: "ne",
+              childField: consultData.ask,
+              guide: guide`The asker withdrew ${consultData.ask}`,
+            }),
+          ],
+        }),
+      ],
+    });
+    const p = protocol("work", {
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      data: work,
+      children: [consult],
+      steps: [
+        step("finish", { from: "open", to: "done", needs: [answer(user, contract("done", {}))] }),
+      ],
+    });
+    const compiled = compile(
+      installation({
+        name: "parent-field",
+        roles: [user],
+        classes: [cls],
+        root: p,
+        protocols: [p, consult],
+        roster: { seating: {}, caps: {}, grants: {} },
+      }),
+    );
+    expect(compiled.protocols["consult"]?.steps[0]?.needs).toEqual([
+      {
+        kind: "parent",
+        parentField: "ask",
+        op: "ne",
+        childField: "ask",
+        guide: "The asker withdrew {{ask}}",
+      },
+    ]);
   });
 });

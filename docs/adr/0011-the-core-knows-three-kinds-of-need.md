@@ -5,7 +5,8 @@
 Accepted.
 
 Code does not hold this yet: [telar#134](https://github.com/aitoroses/telar/issues/134).
-`NeedSpec` still accepts four additional kinds.
+`NeedSpec` still accepts five additional kinds.
+The fifth, the parent need ([ADR 0027](0027-a-case-closes-only-when-its-children-have-ended.md#amended)), was added on 2026-12-06, and telar#134 must cover it too.
 
 2026-11-27 · [telar-proto#29](https://github.com/aitoroses/telar-proto/issues/29), decisions 23 and 29.
 

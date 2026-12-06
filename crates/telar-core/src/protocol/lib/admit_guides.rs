@@ -192,6 +192,7 @@ fn need_fields(
         | NeedSpec::Authorization(_)
         | NeedSpec::Children { .. }
         | NeedSpec::CasesEnded { .. }
+        | NeedSpec::Parent(_)
         | NeedSpec::BoundReached { .. } => {}
     }
     fields

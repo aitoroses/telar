@@ -309,6 +309,60 @@ pub enum NeedSpec {
     CasesEnded {
         field: FieldName,
     },
+    Parent(ParentNeed),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParentNeed {
+    parent_field: FieldName,
+    op: ParentOp,
+    child_field: FieldName,
+}
+
+impl ParentNeed {
+    pub(super) const fn new_admitted(
+        parent_field: FieldName,
+        op: ParentOp,
+        child_field: FieldName,
+    ) -> Self {
+        Self {
+            parent_field,
+            op,
+            child_field,
+        }
+    }
+
+    #[must_use]
+    pub const fn parent_field(&self) -> &FieldName {
+        &self.parent_field
+    }
+
+    #[must_use]
+    pub const fn op(&self) -> ParentOp {
+        self.op
+    }
+
+    #[must_use]
+    pub const fn child_field(&self) -> &FieldName {
+        &self.child_field
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ParentOp {
+    Eq,
+    Ne,
+}
+
+impl ParentOp {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Eq => "eq",
+            Self::Ne => "ne",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -435,6 +489,7 @@ impl StepSpec {
             | NeedSpec::Answer { .. }
             | NeedSpec::Children { .. }
             | NeedSpec::CasesEnded { .. }
+            | NeedSpec::Parent(_)
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => None,
         })
@@ -471,6 +526,7 @@ fn collect_message_needs<'a>(needs: &'a [NeedSpec], out: &mut Vec<MessageNeedRef
             | NeedSpec::Authorization(_)
             | NeedSpec::Children { .. }
             | NeedSpec::CasesEnded { .. }
+            | NeedSpec::Parent(_)
             | NeedSpec::Answer { .. }
             | NeedSpec::BoundReached { .. } => {}
         }
@@ -491,6 +547,7 @@ fn collect_answer_needs<'a>(needs: &'a [NeedSpec], out: &mut Vec<AnswerNeedRef<'
             | NeedSpec::Authorization(_)
             | NeedSpec::Children { .. }
             | NeedSpec::CasesEnded { .. }
+            | NeedSpec::Parent(_)
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => {}
         }

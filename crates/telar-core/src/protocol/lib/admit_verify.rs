@@ -215,6 +215,7 @@ fn need_answer_info(need: &NeedSpec) -> NeedAnswerInfo<'_> {
         | NeedSpec::Authorization(_)
         | NeedSpec::Children { .. }
         | NeedSpec::CasesEnded { .. }
+        | NeedSpec::Parent(_)
         | NeedSpec::Message { .. }
         | NeedSpec::BoundReached { .. } => NeedAnswerInfo {
             constraint: RoleConstraint::Unrestricted,
@@ -237,6 +238,7 @@ fn collect_auth_targets<'a>(
             | NeedSpec::Answer { .. }
             | NeedSpec::Children { .. }
             | NeedSpec::CasesEnded { .. }
+            | NeedSpec::Parent(_)
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => {}
         }
@@ -274,6 +276,7 @@ fn collect_bound_reached<'a>(
             | NeedSpec::Authorization(_)
             | NeedSpec::Children { .. }
             | NeedSpec::CasesEnded { .. }
+            | NeedSpec::Parent(_)
             | NeedSpec::Message { .. } => {}
         }
     }

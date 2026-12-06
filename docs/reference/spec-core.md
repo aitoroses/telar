@@ -375,6 +375,16 @@ childrenIn satisfies <S extends string>(
 
 Returns a frozen structural `Need` (`condition: "state"`) that holds when all matching child [cases](../learn/01-why-telar.md#case) of `target` are currently in `state` (final or non-final). Invalid protocol or state names fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Need](../learn/02-protocols-and-needs.md#need) and [Case](../learn/01-why-telar.md#case).
 
+### `parentField`
+
+```ts
+import { parentField, type FieldRef, type Guide, type Need } from "telar/spec";
+
+parentField satisfies (opts: { readonly parentField: string | FieldRef; readonly op: "eq" | "ne"; readonly childField: string | FieldRef; readonly guide?: Guide }) => Need;
+```
+
+Returns a frozen `Need` (`kind: "parent-need"`) that lets a child [case](../learn/01-why-telar.md#case)'s [step](../learn/01-why-telar.md#step) read one field of its parent. It holds when the case has a parent and the parent's `opts.parentField` equals (`"eq"`) or differs from (`"ne"`) the case's own `opts.childField`. It never holds on a root case or while either field is absent. A batch that records data on the parent also re-evaluates the open children that wait on it, so a step needing only `parentField` is taken in the same batch as the parent's change. A debt whose step needs it is shown only while it holds. The need only reads: no case writes another. [`compile`](#compile) lowers it to the `"parent"` wire need; admission refuses a `childField` outside the child's data, a protocol no protocol opens as a child, and a `parentField` outside a parent's data. See [Need](../learn/02-protocols-and-needs.md#need) and [`childrenEnded`](#childrenended) for the other direction.
+
 ### `received`
 
 ```ts

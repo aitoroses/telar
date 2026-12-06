@@ -774,6 +774,18 @@
             "field": { "type": "string", "minLength": 1 },
             "guide": { "$ref": "#/$defs/guideText" }
           }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "parentField", "op", "childField"],
+          "properties": {
+            "kind": { "const": "parent" },
+            "parentField": { "type": "string", "minLength": 1 },
+            "op": { "enum": ["eq", "ne"] },
+            "childField": { "type": "string", "minLength": 1 },
+            "guide": { "$ref": "#/$defs/guideText" }
+          }
         }
       ]
     },

@@ -1963,6 +1963,7 @@ mod tests {
             NeedSpec::Any { of } => step_waits_on_child(of, open_children),
             NeedSpec::Check { .. }
             | NeedSpec::CasesEnded { .. }
+            | NeedSpec::Parent(_)
             | NeedSpec::Answer { .. }
             | NeedSpec::Authorization(_)
             | NeedSpec::Message { .. }
@@ -1978,6 +1979,10 @@ mod tests {
                     case.is_some_and(|c| !ended(c.phase()))
                 };
                 listed_in(snap, field.as_str()).iter().any(open)
+            }
+            NeedSpec::Parent(_) => {
+                let parent = snap.parent().and_then(|id| all.get(id));
+                parent.is_some_and(|c| !ended(c.phase()))
             }
             NeedSpec::Any { of } => step_waits_on_cases(of, snap, all),
             NeedSpec::Check { .. }

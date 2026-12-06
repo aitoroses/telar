@@ -893,6 +893,14 @@ function lowerNeed(
       return { kind: "bound-reached", step: checkId(need.step, `${path}.step`), ...guideProp() };
     case "cases-ended-need":
       return { kind: "cases-ended", field: need.field, ...guideProp() };
+    case "parent-need":
+      return {
+        kind: "parent",
+        parentField: need.parentField,
+        op: need.op,
+        childField: need.childField,
+        ...guideProp(),
+      };
     default:
       return exhaustive(need);
   }
