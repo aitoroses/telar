@@ -7,7 +7,8 @@ import {
   type WorldNetworkRequest,
   type WorldPowers,
 } from "../src/spec.js";
-import { GITHUB_PULL_OBSERVER_ID, githubPullObserver } from "../src/std.js";
+import { GITHUB_PULL_OBSERVER_ID, githubPullObserver, type GithubPullParams } from "../src/std.js";
+import { mainMerge, releaseMerge, releasePull, twoPullHead, twoPulls } from "./github-two-pulls.js";
 
 interface Stub {
   readonly path: string;
@@ -38,6 +39,12 @@ function netWorld(stubs: readonly Stub[], seen: WorldNetworkRequest[] = []): Wor
     },
   };
 }
+
+const observeTwoPulls = (params: GithubPullParams, list: readonly unknown[]) =>
+  githubPullObserver.dispatch(
+    { check: "github.merged", args: { repo: "api", head: twoPullHead }, params },
+    netWorld([{ path: `/repos/acme/api/commits/${twoPullHead}/pulls`, status: 200, body: list }]),
+  );
 
 describe("githubPullObserver (telar.std/observe/github-pull/1)", () => {
   it("passes checkObserver across merged, squash-merged, open, empty, closed-unmerged, and multi-PR cases", () => {
@@ -466,5 +473,62 @@ describe("githubPullObserver (telar.std/observe/github-pull/1)", () => {
         ],
       },
     });
+  });
+
+  it("with base, considers only pulls merged into that branch when one head merged twice", () => {
+    const direct = { owner: "acme", name: "api" } as const;
+    const mainEvidence = {
+      ok: true,
+      evidence: {
+        at: "2026-12-01T10:00:00.000Z",
+        refs: [
+          { kind: "pull-request", id: "11", url: "https://github.com/acme/api/pull/11" },
+          { kind: "commit", id: mainMerge },
+        ],
+      },
+    };
+
+    expect(observeTwoPulls({ ...direct, base: "main" }, twoPulls)).toEqual(mainEvidence);
+    expect(observeTwoPulls({ ...direct, base: "main" }, twoPulls.toReversed())).toEqual(
+      mainEvidence,
+    );
+    expect(observeTwoPulls(direct, twoPulls)).toEqual({
+      ok: true,
+      evidence: {
+        at: "2026-12-02T10:00:00.000Z",
+        refs: [
+          { kind: "pull-request", id: "10", url: "https://github.com/acme/api/pull/10" },
+          { kind: "commit", id: releaseMerge },
+        ],
+      },
+    });
+    expect(observeTwoPulls(direct, twoPulls.toReversed())).toEqual(mainEvidence);
+    expect(observeTwoPulls({ ...direct, base: "main" }, [releasePull])).toEqual({ ok: null });
+    expect(
+      observeTwoPulls(
+        {
+          byRepo: {
+            api: { ...direct, base: "main" },
+            web: { owner: "acme", name: "web", base: "release/1" },
+          },
+        },
+        twoPulls,
+      ),
+    ).toEqual(mainEvidence);
+    expect(
+      observeTwoPulls({ byRepo: { api: direct, web: { ...direct, base: "main" } } }, twoPulls),
+    ).toEqual(observeTwoPulls(direct, twoPulls));
+
+    expect(
+      checkObserver(githubPullObserver, {
+        params: { ...direct, base: "main" },
+        invalidParams: [
+          { params: { ...direct, base: "" }, path: ["base"] },
+          { params: { ...direct, base: 1 }, path: ["base"] },
+          { params: { byRepo: { api: { ...direct, base: "" } } }, path: ["byRepo", "api", "base"] },
+        ],
+        cases: [],
+      }),
+    ).toEqual([]);
   });
 });

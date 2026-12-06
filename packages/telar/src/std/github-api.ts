@@ -1,3 +1,4 @@
+import { parseIsoUtc } from "../iso.js";
 import { ObserverError } from "../observer.js";
 import type { WorldPowers } from "../powers.js";
 import type { StandardSchemaIssue } from "../standard-schema.js";
@@ -9,6 +10,7 @@ export interface GithubRepoEntry {
   readonly owner: string;
   readonly name: string;
   readonly head?: string;
+  readonly base?: string;
   readonly apiScheme?: "http" | "https";
   readonly apiAuthority?: string;
 }
@@ -49,6 +51,18 @@ function optStr(
     : { issues: [{ path: [...path, key], message: `${key} must be a string` }] };
 }
 
+function optBranch(
+  raw: Readonly<Record<string, unknown>>,
+  path: readonly string[],
+): Parsed<{ readonly base?: string }> {
+  const value = raw["base"];
+  if (value === undefined) return { value: {} };
+  if (typeof value === "string" && value.length > 0) return { value: { base: value } };
+  return {
+    issues: [{ path: [...path, "base"], message: "base must be a non-empty branch name" }],
+  };
+}
+
 function optScheme(
   raw: Readonly<Record<string, unknown>>,
   path: readonly string[],
@@ -75,9 +89,11 @@ export function parseGithubRepoEntry(
     return { issues: [{ path: [...path, "name"], message: "name must be a non-empty slug" }] };
   }
   const head = optStr(raw, "head", path);
+  const branch = optBranch(raw, path);
   const scheme = optScheme(raw, path);
   const authority = optStr(raw, "apiAuthority", path);
   if ("issues" in head) return head;
+  if ("issues" in branch) return branch;
   if ("issues" in scheme) return scheme;
   if ("issues" in authority) return authority;
   return {
@@ -85,6 +101,7 @@ export function parseGithubRepoEntry(
       owner,
       name,
       ...head.value,
+      ...branch.value,
       ...scheme.value,
       ...authority.value,
     },
@@ -154,7 +171,7 @@ export function resolveGithubCommitTarget<Entry extends GithubRepoEntry>(
   readonly entry: Entry;
   readonly head: string;
   readonly repoBase: string;
-  readonly base: string;
+  readonly commitUrl: string;
 } {
   const entry = selectGithubRepoEntry(p, args);
   const head = nonEmpty(entry.head) ?? nonEmpty(p.head) ?? nonEmpty(args["head"]);
@@ -171,7 +188,7 @@ export function resolveGithubCommitTarget<Entry extends GithubRepoEntry>(
     entry,
     head,
     repoBase,
-    base: `${repoBase}/commits/${head}`,
+    commitUrl: `${repoBase}/commits/${head}`,
   };
 }
 
@@ -182,9 +199,14 @@ export interface PullSummary {
   readonly state?: string;
   readonly mergedAt?: string;
   readonly mergeCommitSha?: string;
+  readonly baseRef?: string;
 }
 
-export function matchingPulls(rawList: readonly unknown[], head: string): PullSummary[] {
+export function matchingPulls(
+  rawList: readonly unknown[],
+  head: string,
+  base?: string,
+): PullSummary[] {
   const want = head.toLowerCase();
   const out: PullSummary[] = [];
   for (const item of rawList) {
@@ -193,6 +215,9 @@ export function matchingPulls(rawList: readonly unknown[], head: string): PullSu
     if (!isRec(prHead)) continue;
     const sha = nonEmpty(prHead["sha"]);
     if (sha === undefined || !sha.toLowerCase().startsWith(want)) continue;
+    const prBase = item["base"];
+    const baseRef = isRec(prBase) ? nonEmpty(prBase["ref"]) : undefined;
+    if (base !== undefined && baseRef !== base) continue;
     const number = jsonId(item["number"]);
     const url = nonEmpty(item["html_url"]);
     const state = nonEmpty(item["state"]);
@@ -205,9 +230,81 @@ export function matchingPulls(rawList: readonly unknown[], head: string): PullSu
       ...(state !== undefined ? { state } : {}),
       ...(mergedAt !== undefined ? { mergedAt } : {}),
       ...(mergeCommitSha !== undefined ? { mergeCommitSha } : {}),
+      ...(baseRef !== undefined ? { baseRef } : {}),
     });
   }
   return out;
+}
+
+const ISO_TS_RE =
+  /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+export function parseIsoMs(value: unknown): number | undefined {
+  if (typeof value !== "string") return undefined;
+  const direct = parseIsoUtc(value);
+  if (direct !== undefined) return direct;
+  const m = ISO_TS_RE.exec(value);
+  if (m === null) return undefined;
+  const stamp = m[1];
+  const frac = m[2];
+  const tz = m[3];
+  if (stamp === undefined || tz === undefined) return undefined;
+  const normalized =
+    frac === undefined ? `${stamp}Z` : `${stamp}.${frac.slice(0, 3).padEnd(3, "0")}Z`;
+  const utcBaseMs = parseIsoUtc(normalized);
+  if (utcBaseMs === undefined) return undefined;
+  if (tz === "Z") return utcBaseMs;
+  const sign = m[4];
+  const offH = Number(m[5]);
+  const offM = Number(m[6]);
+  if (offH > 23 || offM > 59) return undefined;
+  const offsetMs = (offH * 60 + offM) * 60_000;
+  return sign === "+" ? utcBaseMs - offsetMs : utcBaseMs + offsetMs;
+}
+
+export function parseNumericId(value: unknown): string | undefined {
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
+    return String(value);
+  }
+  if (typeof value === "string" && /^\d+$/.test(value)) {
+    return value.replace(/^0+(?=\d)/, "");
+  }
+  return undefined;
+}
+
+function compareUnsignedIntStrings(a: string, b: string): number {
+  if (a.length !== b.length) return a.length - b.length;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+export function compareOptionalNumber(a: number | undefined, b: number | undefined): number {
+  if (a === b) return 0;
+  if (a === undefined) return -1;
+  if (b === undefined) return 1;
+  return a < b ? -1 : 1;
+}
+
+export function compareOptionalUnsignedInt(a: string | undefined, b: string | undefined): number {
+  if (a === b) return 0;
+  if (a === undefined) return -1;
+  if (b === undefined) return 1;
+  return compareUnsignedIntStrings(a, b);
+}
+
+function compareMergedPulls(a: PullSummary, b: PullSummary): number {
+  const byMergedAt = compareOptionalNumber(parseIsoMs(a.mergedAt), parseIsoMs(b.mergedAt));
+  if (byMergedAt !== 0) return byMergedAt;
+  return compareOptionalUnsignedInt(parseNumericId(a.number), parseNumericId(b.number));
+}
+
+/** The merged pull GitHub merged last: latest `merged_at`, then the larger pull number. */
+export function latestMerged<Pull extends PullSummary>(pulls: readonly Pull[]): Pull | undefined {
+  let best: Pull | undefined;
+  for (const pr of pulls) {
+    if (pr.mergedAt === undefined) continue;
+    if (best === undefined || compareMergedPulls(pr, best) > 0) best = pr;
+  }
+  return best;
 }
 
 export function getGithubJson(
