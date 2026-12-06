@@ -68,7 +68,7 @@ Amended 2026-12-06: instance resolution gains a fifth step, the only registered 
 - `telar init` and `telar update` download it, write `telar.lock` and unpack its `types` into `.telar/` for the editor.
 - `telar check` verifies the types, `telarVersion` and the lock. It never rewrites the lock.
 - telar builds the bundle, in two steps (the architect, 2026-11-30; W48 settled; the types per P1, the architect, User-accepted, 2026-11-30). The npm package `telar`, which installation authors already use, ships `telar-module`, the step that makes `module.mjs`: rolldown, in Node, with the telar SDK external. The author supplies `types.d.mts`, because a generic `.d.ts` bundler inlines the types of the libraries an installation uses (guild's Effect Schemas) into declarations that do not type-check. `telar build` then packs and verifies both into the bundle: the module declares the bundle's name and imports only the telar SDK, and the types import only the SDK and type-check against it. The binary embeds no bundler, so an end user needs no Node. Types rendered from the configuration schema (P2), and a bundler in the binary, may come later behind the same format.
-- telar and its installations are public, released with release-please and GitHub artifact attestations. Cutting a release is the User's call (W39).
+- telar and its installations are public, released with release-please and GitHub artifact attestations. A green merge to telar's main releases telar ([ADR 0060](0060-a-green-merge-to-main-releases-telar.md), amending W39).
 
 ### 6. A runner declares its identity
 

@@ -10,7 +10,7 @@ Install `telar` (macOS arm64, Linux x86_64 or arm64). The script downloads the r
 curl -fsSL https://github.com/aitoroses/telar/releases/latest/download/install.sh | sh
 ```
 
-Every release asset has a build attestation: `gh attestation verify <file> --repo aitoroses/telar`.
+Every release asset has a build attestation: `gh attestation verify <file> --repo aitoroses/telar`. A merge to `main` whose CI passes releases telar on its own ([ADR 0060](docs/adr/0060-a-green-merge-to-main-releases-telar.md)), so a fix is installable minutes after it merges.
 
 Then start in an empty directory with `telar` on your `PATH`.
 

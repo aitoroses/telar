@@ -22,18 +22,74 @@ concurrency:
 
 jobs:
   release-please:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.tag)
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     permissions:
+      actions: write
       contents: write
       pull-requests: write
     outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
+      release_created: ${{ steps.cut.outputs.release_created || steps.release.outputs.release_created }}
+      tag_name: ${{ steps.cut.outputs.tag_name || steps.release.outputs.tag_name }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHA: ${{ github.sha }}
     steps:
+      - id: gate
+        name: Wait for ci.yml on this commit and check it is still main's head
+        if: github.event_name == 'push'
+        run: |
+          run=""
+          for _ in $(seq 30); do
+            run="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$SHA" --event push --json databaseId --jq '.[0].databaseId // empty')"
+            [ -n "$run" ] && break
+            sleep 10
+          done
+          if [ -z "$run" ]; then
+            echo "::error::no ci.yml push run for $SHA"
+            exit 1
+          fi
+          go=false
+          if ! gh run watch "$run" --repo "$GITHUB_REPOSITORY" --exit-status --interval 20 >/dev/null; then
+            echo "release: ci.yml run $run failed on $SHA; nothing is released" >>"$GITHUB_STEP_SUMMARY"
+          elif [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$SHA" ]; then
+            echo "release: $SHA is no longer main's head; the run for the newer head releases" >>"$GITHUB_STEP_SUMMARY"
+          else
+            go=true
+          fi
+          echo "go=$go" >>"$GITHUB_OUTPUT"
       - id: release
+        if: steps.gate.outputs.go == 'true'
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+      - name: Merge the release PR and release its merge commit
+        if: steps.release.outputs.pr && steps.release.outputs.release_created != 'true'
+        env:
+          PR: ${{ steps.release.outputs.pr }}
+        run: |
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$SHA" ]; then
+            echo "release: main moved past $SHA; the run for the newer head releases" >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh pr merge "$(jq -r .number <<<"$PR")" --repo "$GITHUB_REPOSITORY" --merge
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref main
+          echo "release: merged release PR $(jq -r .number <<<"$PR"); the dispatched run on main cuts it" >>"$GITHUB_STEP_SUMMARY"
+      - id: head
+        name: Check this commit is main's head and ci.yml passed on its first parent
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          parent="$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA" --jq '.parents[0].sha')"
+          ci="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$parent" --event push --json conclusion --jq '.[0].conclusion // empty')"
+          main=false
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$SHA" ] && [ "$ci" = success ]; then
+            main=true
+          fi
+          echo "main=$main" >>"$GITHUB_OUTPUT"
+      - id: cut
+        if: steps.head.outputs.main == 'true'
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          skip-github-pull-request: true
 
   build:
     needs: release-please
