@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.20.1](https://github.com/aitoroses/telar/compare/v0.20.0...v0.20.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* **core:** a step whose std computed need the case data rules out is not listed ([#406](https://github.com/aitoroses/telar/issues/406)) ([def2319](https://github.com/aitoroses/telar/commit/def2319e4db18ed19f5f0565267d05760723389c))
+* **host:** a thread that ends under an active seat is woken again, not stranded ([#408](https://github.com/aitoroses/telar/issues/408)) ([8fec73b](https://github.com/aitoroses/telar/commit/8fec73beca9e6595cf9eb337096511ae5449ac8f))
+* **host:** observe a case under the spec it is pinned to ([#410](https://github.com/aitoroses/telar/issues/410)) ([650f0fb](https://github.com/aitoroses/telar/commit/650f0fbba5687f93cd3abd2c0d59cc74bb2284d3))
+
 ## [0.20.0](https://github.com/aitoroses/telar/compare/v0.19.0...v0.20.0) (2026-12-06)
 
 
