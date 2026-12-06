@@ -278,6 +278,26 @@ export function call(frame) {{
     }
 
     #[test]
+    fn a_parent_and_child_that_wait_only_on_each_other_are_stranded() {
+        let (code, report) = explore_to("parent-cycle", "2", &[]);
+        assert_eq!(code, 1, "{report:#}");
+        let found: Vec<Value> = report["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| json!([v["code"], v["protocol"], v["cases"], v["path"]]))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                json!(["STRANDED", "consult", ["c-000002"], []]),
+                json!(["STRANDED", "work", ["c-000001"], []])
+            ],
+            "{report:#}"
+        );
+    }
+
+    #[test]
     fn a_case_waiting_on_a_message_a_live_seat_can_send_is_not_stranded() {
         let (code, report) = explore_to("live-seat", "5", &[]);
         assert_eq!(code, 0, "{report:#}");

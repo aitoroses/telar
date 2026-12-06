@@ -1,0 +1,38 @@
+{
+  "format": "telar.spec/1",
+  "name": "parent-cycle",
+  "schemas": {
+    "str": {"kind": "string", "nonEmpty": true},
+    "flag-data": {"kind": "struct", "fields": {"flag": {"schema": {"kind": "ref", "schema": "str"}}}}
+  },
+  "classes": {"ops": {"authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false}},
+  "roles": {"lead": {"view": "all"}},
+  "checks": {},
+  "actions": {},
+  "messages": {},
+  "root": "work",
+  "protocols": {
+    "work": {
+      "states": ["open", "waiting", "done"],
+      "start": "open",
+      "final": ["done"],
+      "data": "flag-data",
+      "children": ["consult"],
+      "steps": [
+        {"name": "ask", "from": "open", "to": "waiting", "needs": [{"kind": "answer", "roles": ["lead"], "shape": "flag-data"}], "then": [{"kind": "open-child", "protocol": "consult", "forRole": "lead", "dataMap": {"flag": {"$answer": "flag"}}}]},
+        {"name": "finish", "from": "waiting", "to": "done", "needs": [{"kind": "children", "protocol": "consult", "condition": "ended", "allowEmpty": false}], "then": []}
+      ]
+    },
+    "consult": {
+      "states": ["asked", "withdrawn"],
+      "start": "asked",
+      "final": ["withdrawn"],
+      "data": "flag-data",
+      "children": [],
+      "steps": [
+        {"name": "withdrawn-by-asker", "from": "asked", "to": "withdrawn", "needs": [{"kind": "parent", "parentField": "flag", "op": "ne", "childField": "flag"}], "then": []}
+      ]
+    }
+  },
+  "roster": {"bindings": {"lead": {"by": "all"}}, "seating": {}, "caps": {}, "grants": {}}
+}

@@ -5,7 +5,8 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use telar_core::case::{
-    AnswerNeed, CasePhase, CaseSnapshot, DebtSubject, Engine, EngineError, OpenDebt, ReceiptKind,
+    AnswerNeed, CasePhase, CaseSnapshot, DebtSubject, Engine, EngineError, OpenDebt, OpenReceipt,
+    ReceiptKind,
 };
 use telar_core::protocol::{
     CaseId, CasesSpec, DataMap, NamespacedName, ProtocolName, RoleName, StateName,
@@ -261,20 +262,40 @@ pub(super) fn seatings(eng: &Eng) -> Vec<Action> {
 pub(super) fn stranded((eng, shown): (&Eng, &Shown)) -> Vec<CaseSnapshot> {
     let snapshots = eng.snapshots();
     let receipts = eng.open_receipts();
-    let paid: BTreeSet<&CaseId> = shown.iter().map(|(_, d)| d.case_id()).collect();
-    let open = snapshots.values().filter(|s| is_open(s));
-    let stuck = |s: &&CaseSnapshot| {
-        let id = s.id();
-        let child = snapshots
-            .values()
-            .any(|c| c.parent() == Some(id) && is_open(c));
-        let receipt = receipts.iter().filter(|r| r.case_id() == id).any(|r| {
-            r.deadline_at().is_some()
-                || (r.kind() == ReceiptKind::Read && !r.delivered_seats().is_empty())
-        });
-        let sends = !eng.message_moves(id).is_empty();
-        let awaits = !eng.case_awaited_checks(id).is_empty() || eng.awaits_open_parent(id);
-        !(paid.contains(id) || child || receipt || sends || awaits)
-    };
-    open.filter(stuck).cloned().collect()
+    let open: Vec<&CaseSnapshot> = snapshots.values().filter(|s| is_open(s)).collect();
+    let ids = || open.iter().map(|s| s.id());
+    let held = receipts.iter().filter(|r| {
+        r.deadline_at().is_some()
+            || (r.kind() == ReceiptKind::Read && !r.delivered_seats().is_empty())
+    });
+    let held = held
+        .map(OpenReceipt::case_id)
+        .chain(shown.iter().map(|(_, d)| d.case_id()));
+    let alone =
+        |id: &&CaseId| !eng.message_moves(id).is_empty() || !eng.case_awaited_checks(id).is_empty();
+    let mut live: BTreeSet<&CaseId> = held.chain(ids().filter(alone)).collect();
+    let awaiting: BTreeSet<&CaseId> = ids().filter(|id| eng.awaits_open_parent(id)).collect();
+    while let Some(case) = open
+        .iter()
+        .find(|s| !live.contains(s.id()) && lent_a_move(s, &open, (&awaiting, &live)))
+    {
+        live.insert(case.id());
+    }
+    open.into_iter()
+        .filter(|s| !live.contains(s.id()))
+        .cloned()
+        .collect()
+}
+
+fn lent_a_move(
+    case: &CaseSnapshot,
+    open: &[&CaseSnapshot],
+    (awaiting, live): (&BTreeSet<&CaseId>, &BTreeSet<&CaseId>),
+) -> bool {
+    let id = case.id();
+    let child = open
+        .iter()
+        .any(|c| c.parent() == Some(id) && (!awaiting.contains(c.id()) || live.contains(c.id())));
+    let parent = awaiting.contains(id) && case.parent().is_some_and(|p| live.contains(p));
+    child || parent
 }
