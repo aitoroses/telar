@@ -320,9 +320,8 @@ pub(crate) mod tests {
         assert!(told.exists());
     }
 
-    #[test]
-    fn a_seat_whose_case_closes_after_its_thread_was_lost_is_ended_once() {
-        let w = World::new("host-lost-then-closed");
+    fn lost_then_closed(tag: &str) -> (World, PathBuf) {
+        let w = World::new(tag);
         write_agent(&w);
         init(
             &w,
@@ -337,20 +336,48 @@ pub(crate) mod tests {
         assert!(!w.log_text().contains("END "), "{}", w.log_text());
         assert!(workspace.is_dir());
         assert_eq!(w.trail_ref(), Value::Null);
-
         w.finish("s-000001", "c-000001");
-        let ends = || {
-            w.log_text()
-                .lines()
-                .filter(|l| *l == "END ref=thread-1 seat=s-000001")
-                .count()
-        };
+        (w, workspace)
+    }
+
+    fn lost_ends(w: &World) -> usize {
+        w.log_text()
+            .lines()
+            .filter(|l| *l == "END ref=thread-1 seat=s-000001")
+            .count()
+    }
+
+    #[test]
+    fn a_seat_whose_case_closes_after_its_thread_was_lost_is_ended_once() {
+        let (w, workspace) = lost_then_closed("host-lost-then-closed");
         w.host_once();
-        assert_eq!(ends(), 1, "{}", w.log_text());
+        assert_eq!(lost_ends(&w), 1, "{}", w.log_text());
         assert!(!workspace.exists());
         w.host_once();
-        assert_eq!(ends(), 1, "{}", w.log_text());
+        assert_eq!(lost_ends(&w), 1, "{}", w.log_text());
         assert_eq!(w.seat_state("s-000001").get("lostRef"), None);
+    }
+
+    #[test]
+    fn a_lost_ref_survives_an_interrupted_settlement_commit_and_is_ended_again() {
+        let (w, _workspace) = lost_then_closed("host-lost-commit-fails");
+        let db = rusqlite::Connection::open(w.xdg[1].join("telar/acme/trail.sqlite")).unwrap();
+        db.execute_batch("CREATE TRIGGER block_settle BEFORE INSERT ON facts BEGIN SELECT RAISE(ABORT, 'blocked'); END;")
+            .unwrap();
+        w.telar().args(["host", "--once"]).assert().failure();
+        assert_eq!(lost_ends(&w), 1, "{}", w.log_text());
+        assert_eq!(w.seat_state("s-000001")["lostRef"], json!("thread-1"));
+
+        db.execute_batch("DROP TRIGGER block_settle;").unwrap();
+        w.host_once();
+        assert_eq!(lost_ends(&w), 2, "{}", w.log_text());
+        assert!(
+            w.payloads("seat-closed")
+                .iter()
+                .any(|p| p["seat_id"] == json!("s-000001"))
+        );
+        assert_eq!(w.seat_state("s-000001").get("lostRef"), None);
+        w.telar().arg("replay").assert().code(0);
     }
 
     fn identity_world(tag: &str, cases: usize, mode: &str) -> World {

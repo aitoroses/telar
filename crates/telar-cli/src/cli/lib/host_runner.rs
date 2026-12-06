@@ -264,7 +264,7 @@ fn ending_ref(
     }
     Ok(read_seat_state(home, sid.as_str())?
         .lost_ref
-        .map(|lost| (lost, RefCleanup::Keep)))
+        .map(|lost| (lost, RefCleanup::Lost)))
 }
 
 fn forget_lost_ref(home: &InstallationHome, seat: &str) -> Result<(), String> {
@@ -283,6 +283,7 @@ struct CleanupCtx<'a> {
 enum RefCleanup {
     Keep,
     Clear,
+    Lost,
 }
 
 #[derive(Clone, Copy)]
@@ -497,9 +498,6 @@ where
         if !end_live_seat(ctx, (trail, err), (sid, role, binding), (&ref_id, policy))? {
             return Ok(());
         }
-        if matches!(cleanup, RefCleanup::Keep) {
-            forget_lost_ref(ctx.home, sid.as_str())?;
-        }
         cleanup
     } else {
         RefCleanup::Keep
@@ -521,6 +519,9 @@ where
     let still = still_closable(&trail.engine);
     settle_ended_seat(trail, sid, cleanup, &still)?;
     trail.commit()?;
+    if matches!(cleanup, RefCleanup::Lost) {
+        forget_lost_ref(ctx.home, sid.as_str())?;
+    }
     ctx.home.remove_seat_runner(sid.as_str())
 }
 
