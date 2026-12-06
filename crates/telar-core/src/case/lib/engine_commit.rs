@@ -165,10 +165,14 @@ pub(super) fn verify_answer_step_needs(
             guide: None,
         });
     }
-    Err(EngineError::UnsatisfiedNeed {
+    Err(unsatisfied_step(step))
+}
+
+pub(super) fn unsatisfied_step(step: &StepSpec) -> EngineError {
+    EngineError::UnsatisfiedNeed {
         reason: format!("step {} needs are not satisfied", step.name),
         guide: None,
-    })
+    }
 }
 
 fn ended_children_blocking(table: &CaseTable, rec: &CaseRecord, step: &StepSpec) -> bool {

@@ -218,6 +218,18 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_step_with_one_std_branch_still_open_stays_listed() {
+        let below = r#"{"kind":"check","check":"cmp.gt","args":{"left":{"$field":"limit"},"right":{"$field":"score"}}}"#;
+        let either = format!(r#"{{"kind":"any","of":[{},{below}]}}"#, cmp("cmp.gt"));
+        let mut eng = engine(&[step("reply", "left", &[ANSWER, &either])]);
+        let lead = RoleName::new("lead").unwrap();
+        eng.bind_seat(lead, SeatKey::All).unwrap();
+        let case = eng.open_case(&proto(), data("1")).unwrap().case_id;
+        assert_eq!(eng.debts(&case).len(), 1);
+        assert_eq!(eng.payable_answer_needs(&case).len(), 1);
+    }
+
+    #[test]
     fn an_answer_step_gated_by_a_plugin_check_stays_listed() {
         let mut eng = engine(&[step("reply", "left", &[ANSWER, &cmp("guild.gt")])]);
         let lead = RoleName::new("lead").unwrap();

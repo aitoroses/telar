@@ -1,7 +1,7 @@
-use super::computed::{eval_std_computed, possible_computed};
+use super::computed::possible_computed;
 use super::engine_commit::{
     BoundOutcome, bound_outcome, bound_reached, direct_message_step, message_decl,
-    step_authorization, verify_answer_step_needs,
+    step_authorization, unsatisfied_step, verify_answer_step_needs,
 };
 use super::engine_errors::EngineError;
 use super::engine_ops::{
@@ -9,7 +9,7 @@ use super::engine_ops::{
 };
 use super::needs::ComputedOverlay;
 use super::queries::OpenDebt;
-use super::table_apply::need_ruled_out;
+use super::table_apply::std_computed_unless_ruled_out;
 use super::{AnswerEvidence, CasePhase, CaseRecord, CaseTable, Seams};
 use crate::protocol::{
     CaseId, CasesSpec, DataMap, ExactJson, MessageKindName, RoleName, SeatLabel, StepName, StepSpec,
@@ -165,7 +165,6 @@ fn admit_answer(
         BoundOutcome::FirstHit { .. } => return Ok(Admission::BoundLimit(step.name)),
         BoundOutcome::Spent { limit } => return Err(bound_reached(&step, limit, Vec::new())),
     }
-    refuse_ruled_out(spec, rec, &step, seams)?;
     let target = step.authorization();
     let proof = target.map(|t| step_authorization((spec, table), (rec, seat), t));
     let proof = proof.transpose()?;
@@ -189,27 +188,19 @@ fn admit_answer(
         needs,
         Some(ComputedOverlay::Possible(&computed)),
     )?;
+    refuse_ruled_out(seams, spec, rec, &step)?;
     Ok(Admission::Step(step.name))
 }
 
 fn refuse_ruled_out(
+    seams: Seams<'_>,
     spec: &CasesSpec,
     rec: &CaseRecord,
     step: &StepSpec,
-    seams: Seams<'_>,
 ) -> Result<(), EngineError> {
-    let holds = eval_std_computed(seams, spec, rec, &step.needs);
-    if step
-        .needs
-        .iter()
-        .any(|n| need_ruled_out(spec, rec, &holds, n))
-    {
-        return Err(EngineError::UnsatisfiedNeed {
-            reason: format!("step {} needs a check the case data rules out", step.name),
-            guide: None,
-        });
-    }
-    Ok(())
+    std_computed_unless_ruled_out(seams, spec, rec, step)
+        .map(drop)
+        .ok_or_else(|| unsatisfied_step(step))
 }
 
 fn debt_takes(spec: &CasesSpec, rec: &CaseRecord, debt: &OpenDebt, variant: Option<&str>) -> bool {

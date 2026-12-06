@@ -2,6 +2,7 @@
 mod tests {
     use serde_json::{Value, json};
     use telar_core::protocol::ValidatorRegistry;
+    use telar_core::world::EvaluatorRegistry;
     use telar_scenario::loader::load_scenario_from_str;
     use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
 
@@ -58,5 +59,18 @@ mod tests {
                 "{outcome:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_step_the_case_data_rules_out_is_listed_in_the_batch_that_changes_the_data() {
+        let raw = include_str!("../fixtures/ruled-out-std-need.scenario.json");
+        let loaded = load_scenario_from_str(raw, None, "").unwrap();
+        let mut evaluators = EvaluatorRegistry::new();
+        telar_std::register_evaluators(&mut evaluators);
+        let options = RunOptions::in_memory(ValidatorRegistry::new()).with_evaluators(evaluators);
+        assert_eq!(
+            run_loaded_scenario(&loaded, options),
+            ScenarioOutcome::Passed { steps_run: 6 }
+        );
     }
 }

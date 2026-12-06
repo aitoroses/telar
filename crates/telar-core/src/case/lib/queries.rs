@@ -2,12 +2,13 @@ use super::acks::ack_deadline;
 use super::admission::{
     Candidate, admit_seated, admit_unseated, message_kinds, role_labels, step_seat_label,
 };
-use super::computed::eval_std_computed;
 use super::delivery::{AckStatus, RecordedMessage};
 use super::engine_ops::answer_debts;
 use super::needs::{awaits_open_case, bound_reached_met, cases_ended_met, children_need_met};
 use super::steps::step_bound_blocked;
-use super::table_apply::{any_need_already_met, awaited_checks_for_record, need_ruled_out};
+use super::table_apply::{
+    any_need_already_met, awaited_checks_for_record, std_computed_unless_ruled_out,
+};
 use super::{CasePhase, CaseRecord, CaseTable, ComputedHolds, Seams};
 use crate::protocol::{
     AckDecl, BoundLimit, CaseId, CasesHash, CasesSpec, ExactJson, FactId, MessageKindName,
@@ -427,15 +428,10 @@ fn child_can_move(
         .iter()
         .filter(|s| s.from == rec.snapshot.state && !step_bound_blocked(rec, s))
         .any(|step| {
-            let computed =
-                eval_std_computed((validators, &mut *evaluators), spec, rec, &step.needs);
-            if step
-                .needs
-                .iter()
-                .any(|n| need_ruled_out(spec, rec, &computed, n))
-            {
+            let seams: Seams<'_> = (validators, &mut *evaluators);
+            let Some(computed) = std_computed_unless_ruled_out(seams, spec, rec, step) else {
                 return false;
-            }
+            };
             proto.is_final(&step.to)
                 || needs_open_child(
                     (proto, &step.from),
@@ -458,15 +454,10 @@ fn cases_can_move(
         .iter()
         .filter(|s| s.from == rec.snapshot.state && !step_bound_blocked(rec, s))
         .any(|step| {
-            let computed =
-                eval_std_computed((validators, &mut *evaluators), spec, rec, &step.needs);
-            if step
-                .needs
-                .iter()
-                .any(|n| need_ruled_out(spec, rec, &computed, n))
-            {
+            let seams: Seams<'_> = (validators, &mut *evaluators);
+            let Some(computed) = std_computed_unless_ruled_out(seams, spec, rec, step) else {
                 return false;
-            }
+            };
             needs_open_case((proto, &step.from), table, (rec, &computed), &step.needs)
         })
 }
