@@ -22,13 +22,15 @@ Every context-aware verb resolves its instance by the first match of:
 4. the active instance written by `telar use`;
 5. the only registered instance, when exactly one instance is registered and its `host.json` is valid.
 
-When nothing resolves, `status`, `query <name>` and `check` run as their `--all` form. Stdout and the exit code are those of `--all`, and stderr gets one line:
+When nothing resolves and at least one instance is registered, `status`, `query <name>` and `check` run as their `--all` form. Stdout and the exit code are those of `--all`, and stderr gets one line:
 
 ```text
 no instance chosen; showing all 2 (home, telar). Pick one with telar use <instance>.
 ```
 
-Every other verb refuses with `NO_INSTANCE` and writes nothing. The refusal names the registered instances and the fix `Pick one with telar use <instance>, or pass -i <instance>.`, or, with none registered, `Start one with telar init <installation>.`
+Every other verb refuses with `NO_INSTANCE` and writes nothing. The refusal names the registered instances and the fix `Pick one with telar use <instance>, or pass -i <instance>.`
+
+With no instance registered, nothing falls back: every context-aware verb, `status`, `query <name>` and `check` included, refuses with `NO_INSTANCE` and the fix `Start one with telar init <installation>.`
 
 ## Environment variables
 
