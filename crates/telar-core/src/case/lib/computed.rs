@@ -207,6 +207,7 @@ fn collect_computed<'a>(needs: &'a [NeedSpec], out: &mut Vec<RawComputed<'a>>) {
             | NeedSpec::Authorization(_)
             | NeedSpec::Children { .. }
             | NeedSpec::CasesEnded { .. }
+            | NeedSpec::Parent(_)
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => {}
         }

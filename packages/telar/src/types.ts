@@ -225,7 +225,14 @@ export type NeedDecl =
       readonly guide?: string;
     }
   | { readonly kind: "bound-reached"; readonly step: string; readonly guide?: string }
-  | { readonly kind: "cases-ended"; readonly field: string; readonly guide?: string };
+  | { readonly kind: "cases-ended"; readonly field: string; readonly guide?: string }
+  | {
+      readonly kind: "parent";
+      readonly parentField: string;
+      readonly op: "eq" | "ne";
+      readonly childField: string;
+      readonly guide?: string;
+    };
 
 export type EffectDecl =
   | {

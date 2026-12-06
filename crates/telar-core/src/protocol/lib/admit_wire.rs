@@ -15,8 +15,8 @@ use super::spec_protocol::{
     AckDecl, ArgValue, AuthorizationTarget, BoundByField, BoundLimit, BoundSpec, BriefPiece,
     ChildFilter, ChildrenCondition, DurationMs, EffectSpec, EngineManagedFieldPolicy,
     FinalStateName, ManagedFieldSource, MessageDecl, MessageField, MissAction, MissArg, MissPolicy,
-    NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, StepBound, StepSpec, ViewKind,
-    ViewPolicy,
+    NeedSpec, ParentNeed, ParentOp, ProtocolSpec, RecordDataSource, RecordMode, StepBound,
+    StepSpec, ViewKind, ViewPolicy,
 };
 use super::template::{GuideTemplate, ParsedTemplate};
 use serde::Deserialize;
@@ -223,6 +223,12 @@ struct RawChildFilter {
     parent_field: FieldName,
 }
 
+impl RawParentNeed {
+    fn admit(self) -> ParentNeed {
+        ParentNeed::new_admitted(self.parent_field, self.op, self.child_field)
+    }
+}
+
 const fn default_true() -> bool {
     true
 }
@@ -291,6 +297,17 @@ enum RawNeed {
         #[serde(rename = "guide")]
         _guide: Option<String>,
     },
+    Parent(RawParentNeed),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawParentNeed {
+    parent_field: FieldName,
+    op: ParentOp,
+    child_field: FieldName,
+    #[serde(rename = "guide")]
+    _guide: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1009,6 +1026,7 @@ fn convert_need(
         }),
         RawNeed::BoundReached { step, .. } => Ok(NeedSpec::BoundReached { step }),
         RawNeed::CasesEnded { field, .. } => Ok(NeedSpec::CasesEnded { field }),
+        RawNeed::Parent(raw) => Ok(NeedSpec::Parent(raw.admit())),
     }
 }
 

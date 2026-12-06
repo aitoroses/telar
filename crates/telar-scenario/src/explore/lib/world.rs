@@ -273,7 +273,7 @@ pub(super) fn stranded((eng, shown): (&Eng, &Shown)) -> Vec<CaseSnapshot> {
                 || (r.kind() == ReceiptKind::Read && !r.delivered_seats().is_empty())
         });
         let sends = !eng.message_moves(id).is_empty();
-        let awaits = !eng.case_awaited_checks(id).is_empty();
+        let awaits = !eng.case_awaited_checks(id).is_empty() || eng.awaits_open_parent(id);
         !(paid.contains(id) || child || receipt || sends || awaits)
     };
     open.filter(stuck).cloned().collect()

@@ -5,7 +5,10 @@ use super::admission::{
 use super::computed::eval_std_computed;
 use super::delivery::{AckStatus, RecordedMessage};
 use super::engine_ops::answer_debts;
-use super::needs::{awaits_open_case, bound_reached_met, cases_ended_met, children_need_met};
+use super::needs::{
+    awaits_open_case, awaits_open_parent, bound_reached_met, cases_ended_met, children_need_met,
+    parent_need_met,
+};
 use super::steps::step_bound_blocked;
 use super::table_apply::{any_need_already_met, awaited_checks_for_record, need_ruled_out};
 use super::{CasePhase, CaseRecord, CaseTable, ComputedHolds, Seams};
@@ -479,6 +482,7 @@ fn needs_open_case(
 ) -> bool {
     needs.iter().any(|need| match need {
         NeedSpec::CasesEnded { field } => awaits_open_case(table, rec, field),
+        NeedSpec::Parent(need) => awaits_open_parent(table, rec, need),
         NeedSpec::Any { of } => {
             !any_need_already_met(ctx, need, table, rec, computed)
                 && needs_open_case(ctx, table, (rec, computed), of)
@@ -525,6 +529,7 @@ fn needs_open_child(
         | NeedSpec::Authorization(_)
         | NeedSpec::Message { .. }
         | NeedSpec::CasesEnded { .. }
+        | NeedSpec::Parent(_)
         | NeedSpec::BoundReached { .. } => false,
     })
 }
@@ -681,6 +686,7 @@ fn need_reachable_for_debt(
         ),
         NeedSpec::BoundReached { step } => bound_reached_met(proto, rec, step),
         NeedSpec::CasesEnded { field } => cases_ended_met(table, rec, field),
+        NeedSpec::Parent(need) => parent_need_met(table, rec, need),
         NeedSpec::Any { of } => of
             .iter()
             .any(|sub| need_reachable_for_debt(proto, sub, table, rec)),

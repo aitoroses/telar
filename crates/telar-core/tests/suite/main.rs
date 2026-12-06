@@ -11,6 +11,7 @@ mod jcs_vectors;
 mod json_schema;
 mod memory_trail;
 mod open_rule_versions;
+mod parent_need;
 mod r1_payable_debts;
 mod r1_payable_parity;
 mod r2_unpayable_authorization;
