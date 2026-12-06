@@ -67,7 +67,33 @@ mod tests {
         format!(r#"{{"name":"{name}","from":"waiting","to":"{to}","needs":[{needs}],"then":[]}}"#)
     }
 
+    #[derive(Debug)]
+    struct FailingPlugin;
+
+    impl CheckEvaluator for FailingPlugin {
+        fn evaluate(
+            &mut self,
+            id: &EvaluatorId,
+            args: &DataMap,
+        ) -> Result<Evaluation, EvaluatorError> {
+            match id {
+                EvaluatorId::Plugin(_) => Err(EvaluatorError {
+                    evaluator: id.clone(),
+                    reason: "plugin down".to_owned(),
+                }),
+                EvaluatorId::Std(_) => GreaterThan.evaluate(id, args),
+            }
+        }
+    }
+
     fn engine(steps: &[String]) -> Engine<MemoryTrailStore, ManualClock> {
+        engine_with(steps, Box::new(GreaterThan))
+    }
+
+    fn engine_with(
+        steps: &[String],
+        evaluator: Box<dyn CheckEvaluator>,
+    ) -> Engine<MemoryTrailStore, ManualClock> {
         let json = SPEC.replace("STEPS", &steps.join(","));
         let spec: InstallationSpec = StoredInstallationSpec::from_json_str(&json)
             .unwrap()
@@ -79,7 +105,7 @@ mod tests {
             MemoryTrailStore::default(),
             clock,
             ValidatorRegistry::new(),
-            (Box::new(GreaterThan), None),
+            (evaluator, None),
         )
         .unwrap()
     }
@@ -237,6 +263,29 @@ mod tests {
         let [listed, submitted] = [listed, submitted].map(|e| format!("{} {e}", e.code()));
         assert_eq!(listed, submitted);
         assert!(listed.starts_with("INVALID_CHECK_ARGS"), "{listed}");
+    }
+
+    #[test]
+    fn a_ruled_out_step_with_a_failing_plugin_check_is_refused_by_both_paths() {
+        let needs = [ANSWER, &cmp("cmp.gt"), &cmp("guild.gt"), &cmp("cmp.pos")];
+        let mut eng = engine_with(&[step("reply", "left", &needs)], Box::new(FailingPlugin));
+        let lead = RoleName::new("lead").unwrap();
+        let seat = eng.bind_seat(lead, SeatKey::All).unwrap().seat_id;
+        let case = eng.open_case(&proto(), data("-1")).unwrap().case_id;
+        let before = eng.store().read_all().unwrap().len();
+        let (debts, needs) = (eng.debts(&case), eng.payable_answer_needs(&case));
+        assert!(debts.is_empty(), "{debts:?}");
+        assert!(needs.is_empty(), "{needs:?}");
+        let candidate = Candidate::Answer { variant: None };
+        let listed = eng.admission((&case, &seat), &candidate).unwrap_err();
+        let reply = dm(&[("text", "\"ok\"")]);
+        let submitted = eng
+            .admit_answer(&case, &seat, State, &reply)
+            .and_then(|admitted| eng.submit_answer(&seat, admitted))
+            .unwrap_err();
+        assert_eq!(listed.code(), "INVALID_CHECK_ARGS");
+        assert_eq!(submitted.code(), "EVALUATOR_FAILED");
+        assert_eq!(eng.store().read_all().unwrap().len(), before);
     }
 
     #[test]
