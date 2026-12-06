@@ -1,5 +1,12 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { fakeFiles, fakeRead, type WorldPowers, type WorldProcessRequest } from "../src/spec.js";
@@ -107,6 +114,12 @@ const allowed = (c: WorldProcessRequest): boolean =>
 
 function head(dir: string, ref = "HEAD"): string {
   return sh(dir, "rev-parse", ref);
+}
+
+function entry(bare: string, path: string): string | undefined {
+  return sh(bare, "worktree", "list", "--porcelain")
+    .split("\n\n")
+    .find((block) => block.startsWith(`worktree ${path}\n`));
 }
 
 function plantLock(repoGitDir: string, seat: string, at: string): void {
@@ -281,17 +294,111 @@ describe("gitWorkspace", () => {
     });
   });
 
+  it("clears what a killed add left at .adding-<id> and only ever adds there", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const b = box(dir);
+      const ws = gitWorkspace(b.powers, b.roots);
+      const repos = [{ id: "app", url: b.origin("app"), base: "main" }];
+      ws.prepare({ seat: "warm", branch: "warm", repos });
+      const bare = join(b.roots.repos, "app.git");
+      const staging = join(b.roots.workspaces, "a", ".adding-app");
+      const final = join(b.roots.workspaces, "a", "app");
+      sh(
+        bare,
+        "worktree",
+        "add",
+        "--lock",
+        "--reason",
+        "initializing",
+        "-b",
+        "a",
+        "--",
+        staging,
+        "origin/main",
+      );
+      b.calls.length = 0;
+      const out = ws.prepare({ seat: "a", branch: "a", repos });
+      expect(entry(bare, final)).toContain("branch refs/heads/a");
+      expect(entry(bare, final)).not.toContain("locked");
+      expect(entry(bare, staging)).toBeUndefined();
+      expect(existsSync(staging)).toBe(false);
+      expect(out.notes).toEqual([]);
+      const adds = b.calls.filter((c) => c.args?.[0] === "worktree" && c.args[1] === "add");
+      expect(adds.map((c) => c.args?.includes(staging))).toEqual([true]);
+    });
+  });
+
+  it("moves a directory with no worktree entry at the final path aside, with its files intact", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const b = box(dir);
+      const ws = gitWorkspace(b.powers, b.roots);
+      const repos = [{ id: "app", url: b.origin("app"), base: "main" }];
+      const seatDir = join(b.roots.workspaces, "a");
+      mkdirSync(join(seatDir, "app"), { recursive: true });
+      writeFileSync(join(seatDir, "app", "keep.txt"), "orphan\n");
+      const out = ws.prepare({ seat: "a", branch: "a", repos });
+      const aside = readdirSync(seatDir).filter((n) => n.startsWith("app.orphan-"));
+      expect(aside).toEqual([expect.stringMatching(/^app\.orphan-\d{8}T\d{6}Z$/)]);
+      expect(readFileSync(join(seatDir, only(aside), "keep.txt"), "utf8")).toBe("orphan\n");
+      expect(sh(join(seatDir, "app"), "branch", "--show-current")).toBe("a");
+      expect(out.notes).toEqual([
+        `moved ${join(seatDir, "app")} aside to ${join(seatDir, only(aside))}; it was not a worktree`,
+      ]);
+    });
+  });
+
+  it("unlocks a locked final worktree and keeps its untracked files", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const b = box(dir);
+      const ws = gitWorkspace(b.powers, b.roots);
+      const repos = [{ id: "app", url: b.origin("app"), base: "main" }];
+      const wt = only(ws.prepare({ seat: "a", branch: "a", repos }).repos);
+      writeFileSync(join(wt.dir, "wip.txt"), "wip\n");
+      const bare = join(b.roots.repos, "app.git");
+      sh(bare, "worktree", "lock", "--reason", "initializing", wt.dir);
+      const out = ws.prepare({ seat: "a", branch: "a", repos });
+      expect(entry(bare, wt.dir)).not.toContain("locked");
+      expect(readFileSync(join(wt.dir, "wip.txt"), "utf8")).toBe("wip\n");
+      expect(out.notes).toEqual([`unlocked ${wt.dir}; it was left locked by an earlier add`]);
+    });
+  });
+
+  it("refuses a final worktree on another branch, naming both, and leaves it in place", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const b = box(dir);
+      const ws = gitWorkspace(b.powers, b.roots);
+      const repos = [{ id: "app", url: b.origin("app"), base: "main" }];
+      ws.prepare({ seat: "a", branch: "other", repos });
+      const final = join(b.roots.workspaces, "a", "app");
+      let message = "";
+      expect(
+        codeOf(() => {
+          try {
+            ws.prepare({ seat: "a", branch: "mine", repos });
+          } catch (err) {
+            message = err instanceof Error ? err.message : "";
+            throw err;
+          }
+        }),
+      ).toBe("GIT_COMMAND_FAILED");
+      expect(message).toBe(`${final} is a worktree on other, not mine`);
+      expect(entry(join(b.roots.repos, "app.git"), final)).toContain("branch refs/heads/other");
+    });
+  });
+
   it("makes only the calls GIT_WORKSPACE_GRANT allows", () => {
     withScratchDir("git-ws-", (dir) => {
       const b = box(dir);
       const ws = gitWorkspace(b.powers, b.roots);
       const repos = [{ id: "app", url: b.origin("app"), base: "main" }];
+      mkdirSync(join(b.roots.workspaces, "a", "app"), { recursive: true });
       ws.prepare({ seat: "a", branch: "a", repos });
       plantLock(join(b.roots.repos, "app.git"), "crashed", "2000-01-01T00:00:00.000Z");
       ws.prepare({ seat: "a", branch: "a", repos });
       ws.remove({ seat: "a", repos: ["app"] });
       expect(b.calls.length).toBeGreaterThan(0);
       expect(b.calls.some((c) => c.executable === "rmdir")).toBe(true);
+      expect(b.calls.some((c) => c.executable === "mv")).toBe(true);
       expect(b.calls.filter((c) => !allowed(c))).toEqual([]);
     });
   });

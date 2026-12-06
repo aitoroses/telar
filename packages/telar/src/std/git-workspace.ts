@@ -34,6 +34,8 @@ export interface GitWorkspaceRoots {
 export interface PreparedWorkspace {
   readonly dir: string;
   readonly repos: readonly { readonly id: string; readonly dir: string; readonly branch: string }[];
+  /** One sentence per repair prepare made (an unlock or a move aside), in order; `[]` on a clean pass. */
+  readonly notes: readonly string[];
 }
 
 export interface GitWorkspace {
@@ -58,13 +60,14 @@ const SUBCOMMANDS = [
 ] as const;
 type Subcommand = (typeof SUBCOMMANDS)[number];
 
-/** The process grants `gitWorkspace` needs: each `git` subcommand plus `rmdir` for empty seat dirs. */
+/** The process grants `gitWorkspace` needs: each `git` subcommand, `rmdir` for empty seat dirs, and `mv --` to move a leftover directory aside. */
 export const GIT_WORKSPACE_GRANT: readonly ProcessGrantDecl[] = [
   ...SUBCOMMANDS.map((sub) => ({
     executable: "git",
     argsPrefix: [sub],
   })),
   { executable: "rmdir", argsPrefix: [] },
+  { executable: "mv", argsPrefix: ["--"] },
 ];
 
 export const GIT_WORKSPACE_LOCK_REF = "refs/telar-workspace/lock";
@@ -123,6 +126,7 @@ function isStale(lock: Lock | undefined, now: string): boolean {
 interface WorktreeEntry {
   readonly path: string;
   readonly branch: string | undefined;
+  readonly locked: boolean;
 }
 
 function parseWorktrees(porcelain: string): readonly WorktreeEntry[] {
@@ -132,9 +136,13 @@ function parseWorktrees(porcelain: string): readonly WorktreeEntry[] {
     .flatMap((lines) => {
       const path = lines.find((l) => l.startsWith("worktree "))?.slice("worktree ".length);
       const branch = lines.find((l) => l.startsWith("branch "))?.slice("branch ".length);
-      return path === undefined ? [] : [{ path, branch }];
+      const locked = lines.some((l) => l === "locked" || l.startsWith("locked "));
+      return path === undefined ? [] : [{ path, branch, locked }];
     });
 }
+
+const entryAt = (listed: readonly WorktreeEntry[], seat: string, name: string) =>
+  listed.find((w) => w.path.endsWith(`/${seat}/${name}`));
 
 /** Gives each seat its own worktree of one or more repos, under `roots`, through `powers.process` and `git` only. */
 export function gitWorkspace(powers: WorldPowers, roots: GitWorkspaceRoots): GitWorkspace {
@@ -217,28 +225,64 @@ export function gitWorkspace(powers: WorldPowers, roots: GitWorkspaceRoots): Git
     }
   };
 
-  const worktreeOf = (id: Segment, seat: Segment, branch?: Branch): WorktreeEntry | undefined => {
-    const suffix = `/${seat}/${id}`;
-    return parseWorktrees(git(repoDir(id), "worktree", ["list", "--porcelain"])).find(
-      (w) =>
-        w.path.endsWith(suffix) && (branch === undefined || w.branch === `refs/heads/${branch}`),
+  const worktrees = (id: Segment) =>
+    parseWorktrees(git(repoDir(id), "worktree", ["list", "--porcelain"]));
+
+  const moveAside = (path: string, notes: string[]) => {
+    const aside = `${path}.orphan-${lastAt.replace(/\.\d+/, "").replace(/[-:]/g, "")}`;
+    const out = powers.process({
+      executable: "mv",
+      args: ["--", path, aside],
+      cwd: roots.workspaces,
+    });
+    lastAt = out.startedAt;
+    if (out.exitCode === 0) notes.push(`moved ${path} aside to ${aside}; it was not a worktree`);
+  };
+
+  const keepFinal = (id: Segment, final: WorktreeEntry, branch: Branch, notes: string[]) => {
+    if (final.locked) {
+      git(repoDir(id), "worktree", ["unlock", "--", final.path]);
+      notes.push(`unlocked ${final.path}; it was left locked by an earlier add`);
+    }
+    if (final.branch === `refs/heads/${branch}`) return;
+    const on = final.branch?.replace(/^refs\/heads\//, "") ?? "a detached HEAD";
+    throw new GitWorkspaceError(
+      "GIT_COMMAND_FAILED",
+      `${final.path} is a worktree on ${on}, not ${branch}`,
     );
   };
 
-  const ensureWorktree = (id: Segment, seat: Segment, branch: Branch, base: Branch) => {
+  const ensureWorktree = (
+    id: Segment,
+    seat: Segment,
+    branch: Branch,
+    base: Branch,
+    notes: string[],
+  ) => {
     const dir = repoDir(id);
     git(dir, "worktree", ["prune"]);
-    if (worktreeOf(id, seat, branch) !== undefined) return;
+    const listed = worktrees(id);
+    const final = entryAt(listed, seat, id);
+    if (final !== undefined) return keepFinal(id, final, branch, notes);
     const path = worktreeDir(seat, id);
+    const staging = `${roots.workspaces}/${seat}/.adding-${id}`;
+    const leftover = entryAt(listed, seat, `.adding-${id}`);
+    if (leftover !== undefined) {
+      run(dir, "worktree", ["unlock", "--", leftover.path]);
+      git(dir, "worktree", ["remove", "--force", "--force", "--", leftover.path]);
+    }
+    moveAside(staging, notes);
+    moveAside(path, notes);
     const exists =
       run(dir, "rev-parse", ["--verify", "--quiet", `refs/heads/${branch}`]).exitCode === 0;
     git(
       dir,
       "worktree",
       exists
-        ? ["add", "--quiet", "--", path, branch]
-        : ["add", "--quiet", "-b", branch, "--", path, `origin/${base}`],
+        ? ["add", "--quiet", "--", staging, branch]
+        : ["add", "--quiet", "-b", branch, "--", staging, `origin/${base}`],
     );
+    git(dir, "worktree", ["move", "--", staging, path]);
   };
 
   const isRepo = (id: Segment) =>
@@ -254,20 +298,21 @@ export function gitWorkspace(powers: WorldPowers, roots: GitWorkspaceRoots): Git
       }));
       const b = branchName("branch", branch);
       const checked = parsed.map((r) => ({ ...r, base: branchName("base", r.base) }));
+      const notes: string[] = [];
       const prepared = checked.map((r) => {
         ensureRepo(r.id, r.url);
         fetch(r.id, s);
-        ensureWorktree(r.id, s, b, r.base);
+        ensureWorktree(r.id, s, b, r.base, notes);
         return { id: r.id, dir: worktreeDir(s, r.id), branch: b };
       });
-      return { dir: `${roots.workspaces}/${s}`, repos: prepared };
+      return { dir: `${roots.workspaces}/${s}`, repos: prepared, notes };
     },
     remove({ seat, repos }) {
       const s = segment("seat", seat);
       for (const id of repos.map((r) => segment("repo id", r))) {
         if (!isRepo(id)) continue;
         git(repoDir(id), "worktree", ["prune"]);
-        const entry = worktreeOf(id, s);
+        const entry = entryAt(worktrees(id), s, id);
         if (entry !== undefined)
           git(repoDir(id), "worktree", ["remove", "--force", "--", entry.path]);
       }
