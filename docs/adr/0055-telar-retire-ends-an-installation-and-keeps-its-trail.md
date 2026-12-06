@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. 2026-12-05, production-ready design F6, outcome 5. Amends the verb table of [ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md). Keeps [ADR 0051](0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md) §2: the trail is what must survive.
+Amended. Accepted 2026-12-05, production-ready design F6, outcome 5. Amends the verb table of [ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md). Keeps [ADR 0051](0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md) §2: the trail is what must survive.
 
 ## Context
 
@@ -22,3 +22,7 @@ An instance is registered on a machine by `host.json` in `<config root>/<instanc
 
 - There is no un-retire verb. `telar check` or `telar host` in the checkout registers the instance again.
 - A runner has no separate "installation ended" hook. Each seat's `end` is the cleanup.
+
+## Amended
+
+[ADR 0059](0059-a-registration-starts-paused-and-only-resume-lets-the-host-run-it.md): `telar check` or `telar host` in the checkout registers a retired instance again, paused, and `telar resume <instance>` lets `telar host --all` run it.

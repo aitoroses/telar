@@ -10,9 +10,15 @@ mod tests {
         let w = World::new(tag);
         write_agent(&w);
         init(&w, TWO_CASES, " as never");
+        resume(&w);
         fs::write(&w.mode, "working").unwrap();
         w.host_once();
         w
+    }
+
+    fn resume(w: &World) {
+        let out = w.telar().args(["resume", "acme"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
     }
 
     fn retire(w: &World, instance: &str) -> (i32, String, String) {
@@ -138,6 +144,7 @@ mod tests {
     fn host_from(w: &World) {
         write_agent(w);
         init(w, TWO_CASES, " as never");
+        resume(w);
         fs::write(&w.mode, "working").unwrap();
         w.host_once();
     }

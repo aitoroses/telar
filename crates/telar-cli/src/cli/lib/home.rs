@@ -1,3 +1,4 @@
+use super::refusal::cli_refusal;
 use core::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -5,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
+use telar_core::case::Refusal;
 use telar_core::protocol::{
     DataMap, ExactJson, canonicalize_json, data_map_to_value, is_valid_instance_name,
     parse_exact_json,
@@ -48,6 +50,35 @@ pub(super) struct HostMeta {
     pub name: Option<String>,
     pub config_dir: PathBuf,
     pub paused: PauseState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Registration {
+    Kept,
+    Written,
+    Elsewhere(PathBuf),
+}
+
+impl Registration {
+    pub(super) fn notice(self, name: &str, checkout: &Path) -> Result<Option<String>, Refusal> {
+        match self {
+            Self::Kept => Ok(None),
+            Self::Written => Ok(Some(format!(
+                "REGISTERED {name} paused: run telar resume {name} to let telar host --all run it"
+            ))),
+            Self::Elsewhere(running) => Err(cli_refusal(
+                "INSTANCE_ELSEWHERE",
+                format!(
+                    "instance {name} is registered and not paused at {}, not at {}",
+                    running.display(),
+                    checkout.display()
+                ),
+                format!(
+                    "Run telar pause {name}, then telar check here to move it to this checkout, or give this installation another name."
+                ),
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -257,25 +288,30 @@ impl InstallationHome {
             .map_err(|e| format!("HOME_ERROR: {e}"))
     }
 
-    pub(super) fn ensure_created(&self, config_checkout: &Path) -> Result<(), String> {
+    pub(super) fn ensure_created(&self, config_checkout: &Path) -> Result<Registration, String> {
         let config_files = files_for_dir(&self.config_dir)?;
         config_files
             .ensure_root()
             .map_err(|e| format!("HOME_ERROR: {e}"))?;
         self.ensure_data_and_state_dirs()?;
         let _meta_lock = lock_host_meta(&config_files)?;
-        let existing = self.read_host_meta().ok().flatten();
-        if existing
-            .as_ref()
-            .is_some_and(|meta| meta.config_dir == config_checkout)
-        {
-            return Ok(());
+        match self.read_host_meta().ok().flatten() {
+            Some(meta)
+                if meta.config_dir == config_checkout
+                    || same_dir(&meta.config_dir, config_checkout) =>
+            {
+                return Ok(Registration::Kept);
+            }
+            Some(meta) if meta.paused == PauseState::Active => {
+                return Ok(Registration::Elsewhere(meta.config_dir));
+            }
+            Some(_) | None => {}
         }
-        let paused = existing.map_or(PauseState::Active, |meta| meta.paused);
         let checkout = config_checkout
             .to_str()
             .ok_or_else(|| String::from("non-UTF-8 config checkout path"))?;
-        self.write_host_meta(&config_files, checkout, paused)
+        self.write_host_meta(&config_files, checkout, PauseState::Paused)?;
+        Ok(Registration::Written)
     }
 
     pub(super) fn read_host_meta(&self) -> Result<Option<HostMeta>, String> {
@@ -772,9 +808,9 @@ pub(super) fn register_home(
     name: &str,
     config_checkout: &Path,
     cli_env: &CliEnv,
-) -> Result<(), String> {
+) -> Result<Registration, String> {
     let Ok(home) = InstallationHome::resolve(name, cli_env) else {
-        return Ok(());
+        return Ok(Registration::Kept);
     };
     home.ensure_created(config_checkout)
 }
@@ -810,6 +846,15 @@ fn parse_host_meta(raw: &str) -> Result<HostMeta, String> {
         config_dir: PathBuf::from(dir),
         paused,
     })
+}
+
+fn same_dir(left: &Path, right: &Path) -> bool {
+    dir_identity(left).is_some_and(|id| dir_identity(right) == Some(id))
+}
+
+fn dir_identity(dir: &Path) -> Option<FileIdentity> {
+    let name = dir.file_name()?.to_str()?;
+    files_for_dir(dir.parent()?).ok()?.file_identity(name).ok()
 }
 
 fn path_identities(dir: &Path) -> Result<BTreeSet<FileIdentity>, String> {
@@ -862,7 +907,10 @@ fn resolve_xdg(
 
 #[cfg(test)]
 mod tests {
-    use super::{CliEnv, InstallationHome, LAST_PASS, PauseState, RegisteredEntry, TerminalMode};
+    use super::{
+        CliEnv, InstallationHome, LAST_PASS, PauseState, RegisteredEntry, Registration,
+        TerminalMode,
+    };
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
@@ -894,7 +942,7 @@ mod tests {
         let alpha = InstallationHome::resolve("alpha", &env).unwrap();
         beta.ensure_created(&beta_dir).unwrap();
         alpha.ensure_created(&alpha_dir).unwrap();
-        beta.set_paused(PauseState::Paused).unwrap();
+        alpha.set_paused(PauseState::Active).unwrap();
 
         let cfg_root = env.telar_config_root().unwrap();
         fs::create_dir_all(cfg_root.join("_archive")).unwrap();
@@ -938,27 +986,48 @@ mod tests {
     }
 
     #[test]
-    fn ensure_created_preserves_paused_and_set_paused_preserves_config_dir() {
+    fn ensure_created_registers_paused_keeps_an_active_entry_and_moves_a_paused_one() {
         let root = scratch("home-pause-preserve").unwrap();
         let env = test_env(&root);
         let checkout = root.join("checkout");
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(&checkout).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
         let home = InstallationHome::resolve("alpha", &env).unwrap();
-        home.ensure_created(&checkout).unwrap();
-        let raw_active = fs::read_to_string(home.config_dir.join("host.json")).unwrap();
-        assert!(!raw_active.contains("\"paused\""), "{raw_active}");
-
-        home.set_paused(PauseState::Paused).unwrap();
+        assert_eq!(
+            home.ensure_created(&checkout).unwrap(),
+            Registration::Written
+        );
         let raw_paused = fs::read_to_string(home.config_dir.join("host.json")).unwrap();
         assert!(raw_paused.contains("\"paused\": true"), "{raw_paused}");
 
-        home.ensure_created(&checkout).unwrap();
-        let meta = home.read_host_meta().unwrap().unwrap();
-        assert_eq!(meta.config_dir, checkout);
-        assert_eq!(meta.paused, PauseState::Paused);
-
         home.set_paused(PauseState::Active).unwrap();
-        let raw_resumed = fs::read_to_string(home.config_dir.join("host.json")).unwrap();
-        assert!(!raw_resumed.contains("\"paused\""), "{raw_resumed}");
-        assert_eq!(home.read_config_dir().unwrap(), Some(checkout));
+        let raw_active = fs::read_to_string(home.config_dir.join("host.json")).unwrap();
+        assert!(!raw_active.contains("\"paused\""), "{raw_active}");
+        assert_eq!(home.ensure_created(&checkout).unwrap(), Registration::Kept);
+        let respelled = root.join("link");
+        symlink(&checkout, &respelled).unwrap();
+        assert_eq!(home.ensure_created(&respelled).unwrap(), Registration::Kept);
+        assert_eq!(
+            fs::read_to_string(home.config_dir.join("host.json")).unwrap(),
+            raw_active
+        );
+        assert_eq!(
+            home.ensure_created(&elsewhere).unwrap(),
+            Registration::Elsewhere(checkout)
+        );
+        assert_eq!(
+            fs::read_to_string(home.config_dir.join("host.json")).unwrap(),
+            raw_active
+        );
+
+        home.set_paused(PauseState::Paused).unwrap();
+        assert_eq!(
+            home.ensure_created(&elsewhere).unwrap(),
+            Registration::Written
+        );
+        let meta = home.read_host_meta().unwrap().unwrap();
+        assert_eq!(meta.config_dir, elsewhere);
+        assert_eq!(meta.paused, PauseState::Paused);
     }
 }

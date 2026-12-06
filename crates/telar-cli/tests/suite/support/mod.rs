@@ -34,7 +34,7 @@ impl Home {
         };
         let host_dir = home.root.join("xdg-config/telar").join(name);
         fs::create_dir_all(&host_dir).unwrap();
-        let host = json!({"format": "telar.home/1", "name": name, "configDir": home.config});
+        let host = json!({"format": "telar.home/1", "name": name, "configDir": home.config.canonicalize().unwrap()});
         fs::write(host_dir.join("host.json"), format!("{host}\n")).unwrap();
         home
     }
