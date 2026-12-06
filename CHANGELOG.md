@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.0](https://github.com/aitoroses/telar/compare/v0.18.0...v0.19.0) (2026-12-06)
+
+
+### Features
+
+* **std:** filter github-pull and github-checks merged pulls by base branch ([#397](https://github.com/aitoroses/telar/issues/397)) ([86a2107](https://github.com/aitoroses/telar/commit/86a21070f081f5d7cc83be3c4be9018e0d67dbab))
+
 ## [0.18.0](https://github.com/aitoroses/telar/compare/v0.17.0...v0.18.0) (2026-12-06)
 
 
