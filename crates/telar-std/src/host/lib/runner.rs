@@ -189,6 +189,8 @@ pub struct SeatRunnerState {
     pub last_state: RunnerState,
     #[serde(default, rename = "runnerRef", skip_serializing)]
     pub legacy_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_ref: Option<String>,
 }
 
 impl SeatRunnerState {
@@ -197,6 +199,7 @@ impl SeatRunnerState {
             self.completed_turns = self.completed_turns.saturating_add(1);
         }
         self.last_state = report.state;
+        self.lost_ref = None;
     }
 
     pub fn apply_poll(&mut self, report: &RunnerReport) -> bool {
@@ -211,8 +214,9 @@ impl SeatRunnerState {
         false
     }
 
-    pub const fn mark_ended(&mut self) {
+    pub fn mark_lost(&mut self, runner_ref: &str) {
         self.last_state = RunnerState::Ended;
+        self.lost_ref = Some(runner_ref.to_owned());
     }
 }
 

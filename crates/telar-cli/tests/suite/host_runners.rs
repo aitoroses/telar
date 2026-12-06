@@ -315,8 +315,42 @@ pub(crate) mod tests {
             .count();
         assert_eq!(wakes, 2, "{}", w.log_text());
         assert!(workspace.is_dir());
+        assert_eq!(w.seat_state("s-000001").get("lostRef"), None);
         assert_eq!(w.trail_ref(), json!("thread-1"));
         assert!(told.exists());
+    }
+
+    #[test]
+    fn a_seat_whose_case_closes_after_its_thread_was_lost_is_ended_once() {
+        let w = World::new("host-lost-then-closed");
+        write_agent(&w);
+        init(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Lost"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
+            " as never",
+        );
+        w.telar().arg("check").assert().code(0);
+        w.host_once();
+        let workspace = PathBuf::from(format!("{}.ws/s-000001", w.log.display()));
+        fs::write(&w.mode, "ended").unwrap();
+        w.host_once();
+        assert!(!w.log_text().contains("END "), "{}", w.log_text());
+        assert!(workspace.is_dir());
+        assert_eq!(w.trail_ref(), Value::Null);
+
+        w.finish("s-000001", "c-000001");
+        let ends = || {
+            w.log_text()
+                .lines()
+                .filter(|l| *l == "END ref=thread-1 seat=s-000001")
+                .count()
+        };
+        w.host_once();
+        assert_eq!(ends(), 1, "{}", w.log_text());
+        assert!(!workspace.exists());
+        w.host_once();
+        assert_eq!(ends(), 1, "{}", w.log_text());
+        assert_eq!(w.seat_state("s-000001").get("lostRef"), None);
     }
 
     fn identity_world(tag: &str, cases: usize, mode: &str) -> World {
