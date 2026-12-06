@@ -362,7 +362,9 @@ describe("githubPullObserver (telar.std/observe/github-pull/1)", () => {
     );
     expect(okAns.ok).toBe(true);
     expect(seen[0]?.bearerSecret).toBeUndefined();
-    expect(seen[0]?.url).toBe("https://api.github.com/repos/acme/api/commits/deadbeef/pulls");
+    expect(seen[0]?.url).toBe(
+      "https://api.github.com/repos/acme/api/commits/deadbeef/pulls?per_page=100&page=1",
+    );
 
     let unknownErr: unknown;
     try {
@@ -502,7 +504,9 @@ describe("githubPullObserver (telar.std/observe/github-pull/1)", () => {
         ],
       },
     });
-    expect(observeTwoPulls(direct, twoPulls.toReversed())).toEqual(mainEvidence);
+    expect(observeTwoPulls(direct, twoPulls.toReversed())).toEqual(
+      observeTwoPulls(direct, twoPulls),
+    );
     expect(observeTwoPulls({ ...direct, base: "main" }, [releasePull])).toEqual({ ok: null });
     expect(
       observeTwoPulls(

@@ -307,6 +307,50 @@ export function latestMerged<Pull extends PullSummary>(pulls: readonly Pull[]): 
   return best;
 }
 
+const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
+
+/** Whether `sha` is a full 40-hex commit id. */
+export function isFullSha(sha: string | undefined): sha is string {
+  return sha !== undefined && FULL_SHA_RE.test(sha);
+}
+
+/**
+ * The merged pull both GitHub observers report for a head: among merged pulls, those with a
+ * 40-hex `merge_commit_sha` when any exist, then the latest `merged_at` and the larger number.
+ */
+export function selectMergedPull<Pull extends PullSummary>(
+  pulls: readonly Pull[],
+): Pull | undefined {
+  const merged = pulls.filter((pr) => pr.mergedAt !== undefined);
+  const withCommit = merged.filter((pr) => isFullSha(pr.mergeCommitSha));
+  return latestMerged(withCommit.length > 0 ? withCommit : merged);
+}
+
+export const GITHUB_PAGE_SIZE = 100;
+export const MAX_GITHUB_PAGES = 10;
+
+/** Every pull GitHub associates with a commit, read 100 per page up to 10 pages. */
+export function fetchCommitPulls(
+  powers: WorldPowers,
+  commitUrl: string,
+  onErrorStatus?: (status: number, body: string) => void,
+): readonly unknown[] {
+  const all: unknown[] = [];
+  for (let page = 1; page <= MAX_GITHUB_PAGES; page++) {
+    const list = getGithubJsonArray(
+      powers,
+      `${commitUrl}/pulls?per_page=${String(GITHUB_PAGE_SIZE)}&page=${String(page)}`,
+      onErrorStatus,
+    );
+    for (const item of list) all.push(item);
+    if (list.length < GITHUB_PAGE_SIZE) return all;
+  }
+  throw new ObserverError(
+    "GITHUB_API_ERROR",
+    `GitHub pulls pagination exceeded ${String(MAX_GITHUB_PAGES)} pages (${String(all.length)} pull requests fetched)`,
+  );
+}
+
 export function getGithubJson(
   powers: WorldPowers,
   url: string,

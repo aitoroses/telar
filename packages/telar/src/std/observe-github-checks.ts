@@ -11,11 +11,12 @@ import type { StandardSchema } from "../standard-schema.js";
 import {
   compareOptionalNumber,
   compareOptionalUnsignedInt,
+  fetchCommitPulls,
   getGithubJsonArray,
   getGithubJsonObject,
+  isFullSha,
   isRec,
   jsonId,
-  latestMerged,
   matchingPulls,
   nonEmpty,
   parseGithubRepoEntry,
@@ -23,6 +24,9 @@ import {
   parseNumericId,
   parseGithubRepoParams,
   resolveGithubCommitTarget,
+  selectMergedPull,
+  GITHUB_PAGE_SIZE,
+  MAX_GITHUB_PAGES,
   type GithubRepoEntry,
   type Parsed,
   type PullSummary,
@@ -313,9 +317,6 @@ function resolveAt(
   }
   return entry.at ?? ("byRepo" in p ? p.at : undefined) ?? raw ?? "head";
 }
-
-const GITHUB_PAGE_SIZE = 100;
-const MAX_GITHUB_PAGES = 10;
 
 interface CheckRunCandidate {
   readonly state: CheckState;
@@ -648,40 +649,6 @@ interface CommitTarget {
   readonly head: string;
 }
 
-const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
-
-function fetchAllAssociatedPulls(powers: WorldPowers, commitUrl: string): readonly unknown[] {
-  const all: unknown[] = [];
-  for (let page = 1; page <= MAX_GITHUB_PAGES; page++) {
-    const list = getGithubJsonArray(
-      powers,
-      `${commitUrl}/pulls?per_page=${String(GITHUB_PAGE_SIZE)}&page=${String(page)}`,
-    );
-    for (const item of list) all.push(item);
-    if (list.length < GITHUB_PAGE_SIZE) return all;
-  }
-  throw new ObserverError(
-    "GITHUB_API_ERROR",
-    `GitHub pulls pagination exceeded ${String(MAX_GITHUB_PAGES)} pages (${String(all.length)} pull requests fetched)`,
-  );
-}
-
-function latestMergedPull(
-  powers: WorldPowers,
-  entry: GithubChecksEntry,
-  target: CommitTarget,
-): (PullSummary & { readonly mergeCommitSha: string }) | undefined {
-  const merged = matchingPulls(
-    fetchAllAssociatedPulls(powers, target.commitUrl),
-    target.head,
-    entry.base,
-  ).filter(
-    (pr): pr is PullSummary & { readonly mergeCommitSha: string } =>
-      pr.mergeCommitSha !== undefined && FULL_SHA_RE.test(pr.mergeCommitSha),
-  );
-  return latestMerged(merged);
-}
-
 function observeChecksAt(
   powers: WorldPowers,
   entry: GithubChecksEntry,
@@ -701,12 +668,15 @@ function observeMergeCommit(
   target: CommitTarget,
   afterMs: number | undefined,
 ): Observed {
-  const pr = latestMergedPull(powers, entry, target);
-  if (pr === undefined) return { ok: null };
+  const pr = selectMergedPull(
+    matchingPulls(fetchCommitPulls(powers, target.commitUrl), target.head, entry.base),
+  );
+  const mergeCommitSha = pr?.mergeCommitSha;
+  if (pr === undefined || !isFullSha(mergeCommitSha)) return { ok: null };
   const verdict = observeChecksAt(
     powers,
     entry,
-    `${target.repoBase}/commits/${pr.mergeCommitSha}`,
+    `${target.repoBase}/commits/${mergeCommitSha}`,
     afterMs,
   );
   if (verdict.ok === null) return verdict;
@@ -718,11 +688,7 @@ function observeMergeCommit(
     ok: verdict.ok,
     evidence: {
       ...verdict.evidence,
-      refs: [
-        { kind: "commit", id: pr.mergeCommitSha },
-        ...prRefs,
-        ...(verdict.evidence?.refs ?? []),
-      ],
+      refs: [{ kind: "commit", id: mergeCommitSha }, ...prRefs, ...(verdict.evidence?.refs ?? [])],
     },
   };
 }
