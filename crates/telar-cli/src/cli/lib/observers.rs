@@ -1,3 +1,4 @@
+use super::draft::OpenedTrail;
 use super::home::ErrorRecord;
 use super::js_transport::JsTransport;
 use super::refusal::cli_refusal;
@@ -5,10 +6,12 @@ use super::runner_impl::InstallationWorld;
 use super::sources::{admit_issue, ask};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use telar_core::case::Refusal;
+use telar_core::case::{AwaitedCheck, CasePhase, Refusal};
 use telar_core::protocol::{
     CheckObserveDecl, DataMap, ExactJson, InstallationSpec, data_map_to_value,
 };
+use telar_js::VerifiedModule;
+use telar_powers::process::CallDeadline;
 use telar_std::observe::{ObserverAnswer, observe_request, parse_observer_answer};
 
 pub(super) fn validate_observers_with_installation(
@@ -46,7 +49,8 @@ pub(super) fn validate_observers_with_installation(
             ));
         }
         if !observe.params.values().any(names_check_arg) {
-            admit_params(transport, observe, &path)?;
+            let params = data_map_to_value(&observe.params);
+            admit_params(transport, observe.observer.as_str(), &params, &path)?;
         }
     }
     Ok(())
@@ -79,18 +83,91 @@ fn names_check_arg(value: &ExactJson) -> bool {
 
 fn admit_params(
     transport: &mut JsTransport,
-    observe: &CheckObserveDecl,
+    observer: &str,
+    params: &Value,
     path: &str,
 ) -> Result<(), Refusal> {
-    let args = json!({
-        "observer": observe.observer.as_str(),
-        "params": data_map_to_value(&observe.params),
-    });
+    let args = json!({ "observer": observer, "params": params });
     let fix = format!("Fix {path}.params in the installation spec.");
     let refuse = |message: String| cli_refusal("INVALID_OBSERVER_PARAMS", message, fix.clone());
     let value = ask(transport, "install:observer-admit", args)
         .map_err(|m| refuse(format!("{path}.params: {m}")))?;
     admit_issue(&value, "params").map_or(Ok(()), |issue| Err(refuse(format!("{path}.{issue}"))))
+}
+
+pub(super) fn verify_open_case_observers(
+    module: &VerifiedModule,
+    opened: &OpenedTrail,
+) -> Result<Option<Refusal>, String> {
+    let mut guard = OpenCaseGuard { module, open: None };
+    let open_cases = opened
+        .engine
+        .snapshots()
+        .into_values()
+        .filter(|case| case.phase() == CasePhase::Open);
+    for case in open_cases {
+        for item in opened.engine.case_awaited_checks(case.id()) {
+            let Some(observe) = item.observe() else {
+                continue;
+            };
+            if let Err(reason) = guard.admit(observe, &item)? {
+                let id = case.id().as_str();
+                return Ok(Some(cli_refusal(
+                    "OBSERVER_BREAKS_OPEN_CASE",
+                    format!(
+                        "case {id} check {} under spec {}: {reason}",
+                        item.check().as_str(),
+                        case.spec_version().as_str()
+                    ),
+                    format!(
+                        "Keep the observer accepting these params until case {id} ends, or end the case, then retry."
+                    ),
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
+type ObserverRunner = (JsTransport, BTreeSet<String>);
+
+struct OpenCaseGuard<'a> {
+    module: &'a VerifiedModule,
+    open: Option<ObserverRunner>,
+}
+
+impl OpenCaseGuard<'_> {
+    fn admit(
+        &mut self,
+        observe: &CheckObserveDecl,
+        item: &AwaitedCheck,
+    ) -> Result<Result<(), String>, String> {
+        if self.open.is_none() {
+            let mut transport = JsTransport::open(self.module, CallDeadline::default_call())
+                .map_err(|e| e.to_string())?;
+            match declared_observers(&mut transport) {
+                Ok(declared) => self.open = Some((transport, declared)),
+                Err(refusal) => return Ok(Err(refusal.message().to_owned())),
+            }
+        }
+        let Some((transport, declared)) = self.open.as_mut() else {
+            return Err(String::from("RUNNER_ERROR: failed to initialize JS runner"));
+        };
+        let check = item.check().as_str();
+        if !declared.contains(observe.observer.as_str()) {
+            return Ok(Err(format!("no observer {}", observe.observer.as_str())));
+        }
+        let request = match observe_request(observe, check, item.args()) {
+            Ok(request) => request,
+            Err(e) => return Ok(Err(format!("{}: {e}", e.code()))),
+        };
+        let params = request.get("params").unwrap_or(&Value::Null);
+        let path = format!("checks.{check}.observe");
+        Ok(
+            admit_params(transport, observe.observer.as_str(), params, &path)
+                .map_err(|r| r.message().to_owned()),
+        )
+    }
 }
 
 pub(super) fn observe_in_installation(

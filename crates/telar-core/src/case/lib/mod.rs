@@ -52,9 +52,9 @@ use self::delivery::{PendingDelivery, RecordedMessage};
 use self::effects::PendingEffect;
 use self::rule_version::OpenRules;
 use crate::protocol::{
-    ActionId, BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, ClassName, DataMap,
-    ExactJson, FactId, JsonInteger, MessageKindName, NonEmptyString, ProtocolName, RoleName,
-    StateName, StepName, ValidatorRegistry, cmp_data_map,
+    ActionId, BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckObserveDecl,
+    ClassName, DataMap, ExactJson, FactId, JsonInteger, MessageKindName, NonEmptyString,
+    ProtocolName, RoleName, StateName, StepName, ValidatorRegistry, cmp_data_map,
 };
 use crate::seat::{SeatId, SeatLabels, SeatRecord, SeatingCase};
 use crate::trail::{
@@ -246,12 +246,17 @@ impl PendingAction {
 pub struct AwaitedCheck {
     check: CheckId,
     args: DataMap,
+    observe: Option<CheckObserveDecl>,
 }
 
 impl AwaitedCheck {
     #[must_use]
-    pub const fn new(check: CheckId, args: DataMap) -> Self {
-        Self { check, args }
+    pub const fn new(check: CheckId, args: DataMap, observe: Option<CheckObserveDecl>) -> Self {
+        Self {
+            check,
+            args,
+            observe,
+        }
     }
 
     #[must_use]
@@ -262,6 +267,11 @@ impl AwaitedCheck {
     #[must_use]
     pub const fn args(&self) -> &DataMap {
         &self.args
+    }
+
+    #[must_use]
+    pub const fn observe(&self) -> Option<&CheckObserveDecl> {
+        self.observe.as_ref()
     }
 }
 

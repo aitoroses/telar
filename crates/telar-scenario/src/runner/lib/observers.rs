@@ -38,12 +38,7 @@ fn observe_one(
     plugins: &Rc<RefCell<PluginHost>>,
     observed_failed: &mut ObservedFailed,
 ) -> Result<Vec<Entry>, ScenarioFailure> {
-    let obs = engine
-        .cases_spec()
-        .checks()
-        .get(item.check())
-        .and_then(|decl| decl.observe.clone());
-    let Some(observe) = obs else {
+    let Some(observe) = item.observe() else {
         return Ok(Vec::new());
     };
     let key = (item.check().clone(), canonical_args_key(item.args()));
@@ -51,7 +46,7 @@ fn observe_one(
         return Ok(Vec::new());
     }
     let path = format!("world.{}", item.check());
-    let request = observe_request(&observe, item.check().as_str(), item.args())
+    let request = observe_request(observe, item.check().as_str(), item.args())
         .map_err(|err| ScenarioFailure::new(idx, &path, format!("{}: {err}", err.code())))?;
     let reply = plugins
         .borrow_mut()

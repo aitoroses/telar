@@ -7,6 +7,7 @@ use super::home::{CliEnv, InstallationHome, PauseState, RegisteredEntry, registe
 use super::host_runner::check_displaced_cleanup_routes;
 use super::installation::require_current_lock;
 use super::js_transport::JsTransport;
+use super::observers::verify_open_case_observers;
 use super::refusal::{cli_refusal, render_refusal};
 use super::release::CachePolicy;
 use super::runner_impl::verify_runner_route_on_transport;
@@ -275,9 +276,10 @@ fn check_trail_compatibility(
     } else {
         Ok(None)
     };
+    let observers = verify_open_case_observers(module, &opened);
     drop(close_plugins(&opened.plugins, err));
     let plan = plan.map_err(|e| ConfigFailure::Refused(e.to_refusal()))?;
-    if let Some(refusal) = preflight? {
+    if let Some(refusal) = preflight?.or(observers?) {
         return Err(ConfigFailure::Refused(refusal));
     }
     Ok(format_adoption_delta(&plan))

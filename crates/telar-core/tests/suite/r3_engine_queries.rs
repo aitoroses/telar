@@ -89,7 +89,11 @@ mod tests {
     }
 
     fn awaited(version: &str) -> AwaitedCheck {
-        AwaitedCheck::new(CheckId::new("ci.green").unwrap(), data("version", version))
+        AwaitedCheck::new(
+            CheckId::new("ci.green").unwrap(),
+            data("version", version),
+            None,
+        )
     }
 
     fn same_on_replay(eng: &Eng, gate: Gate) {
