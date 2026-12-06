@@ -326,12 +326,24 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     #[must_use]
     pub fn payable_answer_needs(&self, case_id: &CaseId) -> Vec<AnswerNeed> {
-        compute_answer_needs(self.reducer.artifacts(), self.reducer.table(), case_id)
+        let mut evals = self.evaluators.borrow_mut();
+        compute_answer_needs(
+            self.reducer.artifacts(),
+            self.reducer.table(),
+            case_id,
+            (&self.validators, &mut **evals),
+        )
     }
 
     #[must_use]
     pub fn message_moves(&self, case_id: &CaseId) -> Vec<MessageMove> {
-        compute_message_moves(self.reducer.artifacts(), self.reducer.table(), case_id)
+        let mut evals = self.evaluators.borrow_mut();
+        compute_message_moves(
+            self.reducer.artifacts(),
+            self.reducer.table(),
+            case_id,
+            (&self.validators, &mut **evals),
+        )
     }
 
     pub fn admission(
@@ -340,7 +352,14 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         candidate: &Candidate,
     ) -> Result<Admission, EngineError> {
         let spec = self.spec_for_case(case_id).unwrap_or(&self.cases);
-        admit_seated(spec, self.reducer.table(), (case_id, seat_id), candidate)
+        let mut evals = self.evaluators.borrow_mut();
+        admit_seated(
+            spec,
+            self.reducer.table(),
+            (case_id, seat_id),
+            candidate,
+            (&self.validators, &mut **evals),
+        )
     }
 
     #[must_use]

@@ -1,7 +1,7 @@
-use super::computed::possible_computed;
+use super::computed::{possible_computed, std_computed_refusal};
 use super::engine_commit::{
     BoundOutcome, bound_outcome, bound_reached, direct_message_step, message_decl,
-    step_authorization, verify_answer_step_needs,
+    step_authorization, unsatisfied_step, verify_answer_step_needs,
 };
 use super::engine_errors::EngineError;
 use super::engine_ops::{
@@ -9,7 +9,8 @@ use super::engine_ops::{
 };
 use super::needs::ComputedOverlay;
 use super::queries::OpenDebt;
-use super::{AnswerEvidence, CasePhase, CaseRecord, CaseTable};
+use super::table_apply::std_computed_unless_ruled_out;
+use super::{AnswerEvidence, CasePhase, CaseRecord, CaseTable, Seams};
 use crate::protocol::{
     CaseId, CasesSpec, DataMap, ExactJson, MessageKindName, RoleName, SeatLabel, StepName, StepSpec,
 };
@@ -43,9 +44,10 @@ pub(super) fn admit_seated(
     table: &CaseTable,
     (case_id, seat_id): (&CaseId, &SeatId),
     candidate: &Candidate,
+    seams: Seams<'_>,
 ) -> Result<Admission, EngineError> {
     let seat = check_case_and_seat(table, case_id, seat_id)?;
-    admit_candidate((spec, table), seat, candidate)
+    admit_candidate((spec, table), seat, candidate, seams)
 }
 
 pub(super) fn admit_unseated(
@@ -53,6 +55,7 @@ pub(super) fn admit_unseated(
     rec: &CaseRecord,
     (role, labels): (&RoleName, SeatLabels),
     candidate: &Candidate,
+    seams: Seams<'_>,
 ) -> Result<Admission, EngineError> {
     let case_id = rec.snapshot.id();
     if rec.snapshot.phase() != CasePhase::Open {
@@ -75,7 +78,7 @@ pub(super) fn admit_unseated(
         seat_id: record.id().as_str().to_owned(),
         case_id: case_id.as_str().to_owned(),
     })?;
-    admit_candidate((spec, table), (rec, seat), candidate)
+    admit_candidate((spec, table), (rec, seat), candidate, seams)
 }
 
 pub(super) fn step_seat_label(
@@ -123,9 +126,10 @@ fn admit_candidate(
     world: (&CasesSpec, &CaseTable),
     seat: (&CaseRecord, EligibleSeat<'_>),
     candidate: &Candidate,
+    seams: Seams<'_>,
 ) -> Result<Admission, EngineError> {
     match candidate {
-        Candidate::Answer { variant } => admit_answer(world, seat, variant.as_deref()),
+        Candidate::Answer { variant } => admit_answer(world, seat, variant.as_deref(), seams),
         Candidate::Message { kind } => admit_message(world, seat, kind),
     }
 }
@@ -134,6 +138,7 @@ fn admit_answer(
     (spec, table): (&CasesSpec, &CaseTable),
     (rec, seat): (&CaseRecord, EligibleSeat<'_>),
     variant: Option<&str>,
+    seams: Seams<'_>,
 ) -> Result<Admission, EngineError> {
     let case_id = rec.snapshot.id();
     let debts = answer_debts(spec, rec, case_id);
@@ -183,7 +188,21 @@ fn admit_answer(
         needs,
         Some(ComputedOverlay::Possible(&computed)),
     )?;
+    refuse_ruled_out(seams, spec, rec, &step)?;
     Ok(Admission::Step(step.name))
+}
+
+fn refuse_ruled_out(
+    (validators, evaluators): Seams<'_>,
+    spec: &CasesSpec,
+    rec: &CaseRecord,
+    step: &StepSpec,
+) -> Result<(), EngineError> {
+    if std_computed_unless_ruled_out((validators, &mut *evaluators), spec, rec, step).is_some() {
+        return Ok(());
+    }
+    let refusal = std_computed_refusal((validators, evaluators), spec, rec, step);
+    Err(refusal.unwrap_or_else(|| unsatisfied_step(step)))
 }
 
 fn debt_takes(spec: &CasesSpec, rec: &CaseRecord, debt: &OpenDebt, variant: Option<&str>) -> bool {

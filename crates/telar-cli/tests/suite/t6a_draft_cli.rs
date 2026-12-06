@@ -480,7 +480,14 @@ export function call(frame) {
             write_answer(&out, json!({ "text": "ready" }));
             out
         };
-        let (over, under) = (draft("c-000001"), draft("c-000002"));
+        let over = draft("c-000001");
+        let under = home.root.join("c-000002.draft.json");
+        let refused = draft_as(&home, "c-000002", LEAD, &under);
+        assert!(
+            stderr(&refused).starts_with("DEBT_NOT_OPEN"),
+            "{}",
+            stderr(&refused)
+        );
         let check = |case: &str, file: &Path| {
             home.seat(LEAD)
                 .args(["answer", case])
@@ -496,7 +503,7 @@ export function call(frame) {
             .args(["init", "./installation.mjs"])
             .assert()
             .success();
-        assert!(stderr(&check("c-000002", &under)).contains("UNSATISFIED_NEED"));
+        assert!(stderr(&check("c-000002", &over)).starts_with("DEBT_NOT_OPEN"));
         assert!(check("c-000001", &over).status.success());
         let answered = home
             .seat(LEAD)

@@ -2,12 +2,13 @@ use super::acks::ack_deadline;
 use super::admission::{
     Candidate, admit_seated, admit_unseated, message_kinds, role_labels, step_seat_label,
 };
-use super::computed::eval_std_computed;
 use super::delivery::{AckStatus, RecordedMessage};
 use super::engine_ops::answer_debts;
 use super::needs::{awaits_open_case, bound_reached_met, cases_ended_met, children_need_met};
 use super::steps::step_bound_blocked;
-use super::table_apply::{any_need_already_met, awaited_checks_for_record, need_ruled_out};
+use super::table_apply::{
+    any_need_already_met, awaited_checks_for_record, std_computed_unless_ruled_out,
+};
 use super::{CasePhase, CaseRecord, CaseTable, ComputedHolds, Seams};
 use crate::protocol::{
     AckDecl, BoundLimit, CaseId, CasesHash, CasesSpec, ExactJson, FactId, MessageKindName,
@@ -312,20 +313,20 @@ fn compute_state_debts(
         if viewer.is_some_and(|seat| seat.role() != debt.role()) {
             continue;
         }
-        let admits = |variant: Option<&str>| {
+        let mut admits = |variant: Option<&str>| {
             let candidate = Candidate::Answer {
                 variant: variant.map(str::to_owned),
             };
-            let seated = |seat: EligibleSeat<'_>| {
-                admit_seated(spec, table, (&rec.snapshot.id, seat.id()), &candidate)
-            };
-            let unseated = || {
+            let seams: Seams<'_> = (validators, &mut *evaluators);
+            let admitted = if let Some(seat) = viewer {
+                let ids = (&rec.snapshot.id, seat.id());
+                admit_seated(spec, table, ids, &candidate, seams)
+            } else {
                 let labels = role_labels(spec, rec, (debt.role(), variant));
-                admit_unseated((spec, table), rec, (debt.role(), labels), &candidate)
+                let role = (debt.role(), labels);
+                admit_unseated((spec, table), rec, role, &candidate, seams)
             };
-            viewer
-                .map_or_else(unseated, seated)
-                .is_ok_and(|a| a.moves())
+            admitted.is_ok_and(|a| a.moves())
         };
         let kept: Vec<Option<&str>> = candidates(debt.variants.as_deref())
             .into_iter()
@@ -427,15 +428,10 @@ fn child_can_move(
         .iter()
         .filter(|s| s.from == rec.snapshot.state && !step_bound_blocked(rec, s))
         .any(|step| {
-            let computed =
-                eval_std_computed((validators, &mut *evaluators), spec, rec, &step.needs);
-            if step
-                .needs
-                .iter()
-                .any(|n| need_ruled_out(spec, rec, &computed, n))
-            {
+            let seams: Seams<'_> = (validators, &mut *evaluators);
+            let Some(computed) = std_computed_unless_ruled_out(seams, spec, rec, step) else {
                 return false;
-            }
+            };
             proto.is_final(&step.to)
                 || needs_open_child(
                     (proto, &step.from),
@@ -458,15 +454,10 @@ fn cases_can_move(
         .iter()
         .filter(|s| s.from == rec.snapshot.state && !step_bound_blocked(rec, s))
         .any(|step| {
-            let computed =
-                eval_std_computed((validators, &mut *evaluators), spec, rec, &step.needs);
-            if step
-                .needs
-                .iter()
-                .any(|n| need_ruled_out(spec, rec, &computed, n))
-            {
+            let seams: Seams<'_> = (validators, &mut *evaluators);
+            let Some(computed) = std_computed_unless_ruled_out(seams, spec, rec, step) else {
                 return false;
-            }
+            };
             needs_open_case((proto, &step.from), table, (rec, &computed), &step.needs)
         })
 }
@@ -550,6 +541,7 @@ pub(super) fn compute_answer_needs(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
     case_id: &CaseId,
+    (validators, evaluators): Seams<'_>,
 ) -> Vec<AnswerNeed> {
     let Some(rec) = table.cases.get(case_id) else {
         return Vec::new();
@@ -566,7 +558,8 @@ pub(super) fn compute_answer_needs(
                 variant: variant.map(str::to_owned),
             };
             let seat = (role, labels.clone());
-            let admitted = admit_unseated((spec, table), rec, seat, &candidate);
+            let seams: Seams<'_> = (validators, &mut *evaluators);
+            let admitted = admit_unseated((spec, table), rec, seat, &candidate, seams);
             if admitted.is_ok_and(|a| a.moves()) {
                 add_need(&mut out, (role, labels), variant);
             }
@@ -596,6 +589,7 @@ pub(super) fn compute_message_moves(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
     case_id: &CaseId,
+    (validators, evaluators): Seams<'_>,
 ) -> Vec<MessageMove> {
     let Some(rec) = table.cases.get(case_id) else {
         return Vec::new();
@@ -611,7 +605,8 @@ pub(super) fn compute_message_moves(
     for seat_id in table.seats.keys() {
         for kind in &kinds {
             let candidate = Candidate::Message { kind: kind.clone() };
-            let admitted = admit_seated(spec, table, (case_id, seat_id), &candidate);
+            let seams: Seams<'_> = (validators, &mut *evaluators);
+            let admitted = admit_seated(spec, table, (case_id, seat_id), &candidate, seams);
             if admitted.is_ok_and(|a| a.moves()) {
                 out.push(MessageMove {
                     seat_id: seat_id.clone(),

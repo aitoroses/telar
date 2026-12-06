@@ -1698,6 +1698,99 @@ export default {{
         assert_eq!(lead_view["cases"][0]["state"], json!("closed"));
     }
 
+    fn write_ruled_out_setup(world: &FakeWorld, runner_bin: &Path) {
+        write_locked_installation(world, &with_fake_runner_fills(TWO_MOVER_CLOSING_INSTALL_JS));
+        let bin = runner_bin.to_str().unwrap();
+        let cfg = format!(
+            r#"import {{ closingSpec }} from "./installation.js";
+
+const num = {{ schema: {{ kind: "number" }} }};
+const empty = {{ kind: "struct", fields: {{}} }};
+const above = {{ kind: "check", check: "score.above", args: {{ left: {{ $field: "score" }}, right: {{ $field: "limit" }}, op: {{ $literal: "gt" }} }} }};
+
+const spec = {{
+  ...closingSpec,
+  name: "ruled-out",
+  schemas: {{
+    data: {{ kind: "struct", fields: {{ score: num, limit: num }} }},
+    cmp: {{ kind: "struct", fields: {{ left: num, right: num, op: {{ schema: {{ kind: "enum", values: ["gt"] }} }} }} }},
+    ans: {{ kind: "union", tag: "_tag", variants: {{ Go: empty, Raise: empty }} }},
+  }},
+  classes: {{}},
+  roles: {{ lead: {{ view: "all" }}, setter: {{ view: "all" }} }},
+  checks: {{ "score.above": {{ input: "cmp", evaluator: "telar.std/compare/1" }} }},
+  actions: {{}},
+  messages: {{}},
+  root: "gate",
+  protocols: {{
+    gate: {{
+      states: ["waiting", "done"],
+      start: "waiting",
+      final: ["done"],
+      data: "data",
+      children: [],
+      steps: [
+        {{ name: "go", from: "waiting", to: "done", needs: [{{ kind: "answer", roles: ["lead"], shape: "ans", variants: ["Go"] }}, above], then: [] }},
+        {{ name: "raise", from: "waiting", to: "waiting", bound: {{ max: 2, onLimit: "setter" }}, needs: [{{ kind: "answer", roles: ["setter"], shape: "ans", variants: ["Raise"] }}], then: [{{ kind: "record-data", mode: "set", targetField: "score", value: {{ $literal: 5 }} }}] }},
+      ],
+    }},
+  }},
+  roster: {{ seating: {{}}, caps: {{}}, grants: {{ closewait: {{ process: [{{ executable: {bin:?}, argsPrefix: [] }}] }} }} }},
+}};
+
+export default {{
+  name: "closewait",
+  spec,
+  initialCases: [{{ kind: "open", protocol: "gate", data: {{ score: 1, limit: 3 }} }}],
+  seating: {{ runner: "closewait/runner/fake/1", options: {{ bin: {bin:?} }} }},
+}};
+"#
+        );
+        fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
+    }
+
+    #[test]
+    fn host_wakes_a_seat_only_once_the_case_data_stops_ruling_its_step_out() {
+        let world = FakeWorld::new("host-ruled-out-std-need");
+        let runner_bin = write_fake_runner(&world);
+        write_ruled_out_setup(&world, &runner_bin);
+
+        let v1 = world.host_once();
+        assert!(
+            world
+                .read_log()
+                .contains("telar closewait s-000001 · setter")
+        );
+        assert_eq!(v1["unseatedDebts"], json!([]));
+        apply_inputs(
+            &world.xdg_data.join("telar/closewait/trail.sqlite"),
+            &bind_case("lead", &json!("c-000001")),
+        );
+        let threads = json!([
+            {"id": "thread-1", "title": "telar closewait s-000001 · setter", "status": "idle", "completedTurns": 0},
+            {"id": "thread-2", "title": "telar closewait s-000002 · lead", "status": "idle", "completedTurns": 0},
+        ]);
+        fs::write(&world.state_file, format!("{threads}\n")).unwrap();
+        let lead_tells = || {
+            let tells = tell_lines(&world).into_iter();
+            tells.filter(|t| t.contains("thread=thread-2")).count()
+        };
+
+        world.host_once();
+        assert_eq!(lead_tells(), 0, "{}", world.read_log());
+
+        let raise = r#"{"_tag":"Raise"}"#;
+        answer_seat(
+            &world,
+            "closewait/s-000001",
+            "c-000001",
+            "raise.json",
+            raise,
+        );
+        world.host_once();
+        assert_eq!(lead_tells(), 1, "{}", world.read_log());
+    }
+
     fn write_missing_runner_config(world: &FakeWorld, seating_body: &str, grants: &str) {
         if !world.config_dir.join("installation.js").exists() {
             write_std_claude_install(world, "acme");

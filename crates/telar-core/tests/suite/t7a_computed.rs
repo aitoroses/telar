@@ -3,8 +3,9 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
     use telar_core::case::{
-        AwaitedCheck, BriefCondition, CheckOutcome, DebtSubject::State, Engine, EngineError,
-        ReplayError, ReplayedWorld, replay_from_store_with, replay_view_from_store_with,
+        AwaitedCheck, BriefCondition, Candidate, CheckOutcome, DebtSubject::State, Engine,
+        EngineError, ReplayError, ReplayedWorld, replay_from_store_with,
+        replay_view_from_store_with,
     };
     use telar_core::protocol::{
         CheckId, DataMap, EvaluatorId, ExactJson, InstallationSpec, ProtocolName, RoleName,
@@ -197,15 +198,67 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), "UNSATISFIED_NEED");
         assert_eq!(eng.store().read_all().unwrap().len(), before);
-        assert_eq!(eng.debts(&refused).len(), 1);
+        let (debts, needs) = (eng.debts(&refused), eng.payable_answer_needs(&refused));
+        assert!(debts.is_empty(), "{debts:?}");
+        assert!(eng.seat_debts(&seat).is_empty(), "seat debts listed");
+        assert!(needs.is_empty(), "{needs:?}");
+        let candidate = Candidate::Answer { variant: None };
+        let admission = eng.admission((&refused, &seat), &candidate).unwrap_err();
+        assert_eq!(admission.code(), "UNSATISFIED_NEED");
 
         let accepted = eng.open_case(&proto(), data("5")).unwrap().case_id;
+        assert_eq!(eng.debts(&accepted).len(), 1);
+        assert_eq!(eng.payable_answer_needs(&accepted).len(), 1);
         eng.admit_answer(&accepted, &seat, State, &reply())
             .and_then(|admitted| eng.submit_answer(&seat, admitted))
             .unwrap();
         assert_eq!(eng.snapshot(&accepted).unwrap().state().as_str(), "left");
         assert_eq!(computed(&eng), 1);
         assert_eq!(replay(&eng).cases(), &eng.snapshots());
+    }
+
+    #[test]
+    fn a_ruled_out_step_with_invalid_check_args_is_refused_as_submission_refuses_it() {
+        let needs = [ANSWER, &cmp("cmp.gt"), &cmp("cmp.pos")];
+        let mut eng = engine(&[step("reply", "left", &needs)]);
+        let lead = RoleName::new("lead").unwrap();
+        let seat = eng.bind_seat(lead, SeatKey::All).unwrap().seat_id;
+        let case = eng.open_case(&proto(), data("-1")).unwrap().case_id;
+        let (debts, needs) = (eng.debts(&case), eng.payable_answer_needs(&case));
+        assert!(debts.is_empty(), "{debts:?}");
+        assert!(needs.is_empty(), "{needs:?}");
+        let candidate = Candidate::Answer { variant: None };
+        let listed = eng.admission((&case, &seat), &candidate).unwrap_err();
+        let reply = dm(&[("text", "\"ok\"")]);
+        let submitted = eng
+            .admit_answer(&case, &seat, State, &reply)
+            .and_then(|admitted| eng.submit_answer(&seat, admitted))
+            .unwrap_err();
+        let [listed, submitted] = [listed, submitted].map(|e| format!("{} {e}", e.code()));
+        assert_eq!(listed, submitted);
+        assert!(listed.starts_with("INVALID_CHECK_ARGS"), "{listed}");
+    }
+
+    #[test]
+    fn an_answer_step_with_one_std_branch_still_open_stays_listed() {
+        let below = r#"{"kind":"check","check":"cmp.gt","args":{"left":{"$field":"limit"},"right":{"$field":"score"}}}"#;
+        let either = format!(r#"{{"kind":"any","of":[{},{below}]}}"#, cmp("cmp.gt"));
+        let mut eng = engine(&[step("reply", "left", &[ANSWER, &either])]);
+        let lead = RoleName::new("lead").unwrap();
+        eng.bind_seat(lead, SeatKey::All).unwrap();
+        let case = eng.open_case(&proto(), data("1")).unwrap().case_id;
+        assert_eq!(eng.debts(&case).len(), 1);
+        assert_eq!(eng.payable_answer_needs(&case).len(), 1);
+    }
+
+    #[test]
+    fn an_answer_step_gated_by_a_plugin_check_stays_listed() {
+        let mut eng = engine(&[step("reply", "left", &[ANSWER, &cmp("guild.gt")])]);
+        let lead = RoleName::new("lead").unwrap();
+        eng.bind_seat(lead, SeatKey::All).unwrap();
+        let case = eng.open_case(&proto(), data("1")).unwrap().case_id;
+        assert_eq!(eng.debts(&case).len(), 1);
+        assert_eq!(eng.payable_answer_needs(&case).len(), 1);
     }
 
     #[test]

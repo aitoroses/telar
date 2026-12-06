@@ -6,15 +6,18 @@ mod tests {
 
     use serde_json::json;
     use telar_core::case::{
-        CheckOutcome, DebtSubject::State, Engine, EngineError, RoleAvailability, replay_from_store,
+        Candidate, CheckOutcome, DebtSubject::State, Engine, EngineError, RoleAvailability,
+        replay_from_store, replay_from_store_with,
     };
     use telar_core::protocol::{
-        CaseId, CheckId, DataMap, ExactJson, InstallationSpec, ProtocolName, RoleName,
-        ValidatorRegistry,
+        CaseId, CheckId, DataMap, EvaluatorId, ExactJson, InstallationSpec, ProtocolName, RoleName,
+        ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::{SeatId, SeatKey};
-    use telar_core::trail::Fact;
-    use telar_core::world::{CheckEvaluator, ManualClock, NoEvaluators};
+    use telar_core::trail::{Fact, TrailStore};
+    use telar_core::world::{
+        CheckEvaluator, Evaluation, EvaluatorError, ManualClock, NoEvaluators,
+    };
 
     type Eng = Engine<MemoryTrailStore, ManualClock>;
 
@@ -211,5 +214,115 @@ mod tests {
             matches!(e.fact(), Fact::AuthorizationRecorded { on_behalf_of: Some(r), .. } if r.as_str() == "user")
         });
         assert!(on_behalf, "{paid:?}");
+    }
+
+    #[derive(Debug)]
+    struct Above;
+
+    impl CheckEvaluator for Above {
+        fn evaluate(
+            &mut self,
+            _: &EvaluatorId,
+            args: &DataMap,
+        ) -> Result<Evaluation, EvaluatorError> {
+            let num = |k: &str| args.get(k).map(ExactJson::to_json_string);
+            let num = |k: &str| num(k).and_then(|v| v.parse::<f64>().ok());
+            Ok(if num("score") > num("limit") {
+                Evaluation::pass(None)
+            } else {
+                Evaluation::fail(None)
+            })
+        }
+    }
+
+    fn gated_spec() -> InstallationSpec {
+        let num = json!({"schema": {"kind": "number"}});
+        let empty = json!({"kind": "struct", "fields": {}});
+        let above = json!({"kind": "check", "check": "std.above", "args": {"score": {"$field": "score"}, "limit": {"$field": "limit"}}});
+        let auth = json!({"kind": "authorization", "class": "ops"});
+        let raise = json!({"kind": "record-data", "mode": "set", "targetField": "score", "value": {"$literal": 5}});
+        let raw = json!({
+            "format": "telar.spec/1", "name": "r1-ruled-out",
+            "schemas": {
+                "data": {"kind": "struct", "fields": {"score": num, "limit": num}},
+                "ans": {"kind": "union", "tag": "_tag", "variants": {"Go": empty, "Raise": empty}}},
+            "classes": {"ops": {"authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false}},
+            "roles": {"lead": {"view": "all"}, "other": {"view": "all"}, "setter": {"view": "all"}},
+            "checks": {"std.above": {"input": "data", "evaluator": "telar.std/compare/1"}},
+            "actions": {}, "messages": {}, "root": "gate",
+            "protocols": {"gate": {
+                "states": ["waiting", "done"], "start": "waiting", "final": ["done"], "data": "data", "children": [],
+                "steps": [
+                    {"name": "go", "from": "waiting", "to": "done", "needs": [answer(&["lead", "other"], "Go"), auth, above], "then": []},
+                    {"name": "raise", "from": "waiting", "to": "waiting", "bound": {"max": 1, "onLimit": "setter"}, "needs": [answer(&["setter"], "Raise")], "then": [raise]}]}},
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}, "other": {"by": "all"}, "setter": {"by": "all"}}, "caps": {}, "grants": {}}
+        });
+        InstallationSpec::from_json(&raw.to_string()).unwrap()
+    }
+
+    fn go_refusals(eng: &mut Eng, case: &CaseId, seat: &SeatId) -> [String; 2] {
+        let candidate = Candidate::Answer {
+            variant: Some("Go".to_owned()),
+        };
+        let listed = eng.admission((case, seat), &candidate).unwrap_err();
+        let go = text(&[("_tag", "Go")]);
+        let admitted = eng.admit_answer(case, seat, State, &go);
+        let submitted = admitted
+            .and_then(|a| eng.submit_answer(seat, a))
+            .unwrap_err();
+        [listed, submitted].map(|e| format!("{} {e}", e.code()))
+    }
+
+    #[test]
+    fn a_step_the_case_data_rules_out_is_listed_in_the_batch_that_changes_the_data() {
+        let hooks: (Box<dyn CheckEvaluator>, _) = (Box::new(Above), None);
+        let clock = ManualClock::new(TimestampMs::new(100));
+        let store = MemoryTrailStore::default();
+        let mut eng =
+            Engine::new(gated_spec(), store, clock, ValidatorRegistry::new(), hooks).unwrap();
+        let num = |v: &str| parse_exact_json(v).unwrap();
+        let data = [("score", num("1")), ("limit", num("3"))].map(|(k, v)| (k.to_owned(), v));
+        let gate = ProtocolName::new("gate").unwrap();
+        let case = eng
+            .open_case(&gate, data.into_iter().collect())
+            .unwrap()
+            .case_id;
+        let mut seat = |role: &str| {
+            let role = RoleName::new(role).unwrap();
+            eng.bind_seat(role, SeatKey::All).unwrap().seat_id
+        };
+        let (lead, other, setter) = (seat("lead"), seat("other"), seat("setter"));
+        let roles = |eng: &Eng| -> Vec<String> {
+            let needs = eng.payable_answer_needs(&case).into_iter();
+            needs.map(|n| n.role().as_str().to_owned()).collect()
+        };
+        assert_eq!(eng.seat_debts(&lead), []);
+        assert_eq!(roles(&eng), ["setter"]);
+        let before = eng.store().read_all().unwrap().len();
+        let [listed, submitted] = go_refusals(&mut eng, &case, &lead);
+        assert_eq!(listed, submitted);
+        assert!(
+            listed.ends_with("step go needs are not satisfied"),
+            "{listed}"
+        );
+        let [listed, submitted] = go_refusals(&mut eng, &case, &other);
+        assert_eq!(listed, submitted);
+        assert!(listed.starts_with("UNAUTHORIZED_CLASS"), "{listed}");
+        assert_eq!(eng.store().read_all().unwrap().len(), before);
+
+        let raise = text(&[("_tag", "Raise")]);
+        let admitted = eng.admit_answer(&case, &setter, State, &raise).unwrap();
+        eng.submit_answer(&setter, admitted).unwrap();
+        let owed = eng.seat_debts(&lead);
+        assert_eq!(owed.len(), 1, "{owed:?}");
+        assert!(
+            owed.iter()
+                .all(|d| d.variants() == Some(&["Go".to_owned()][..]))
+        );
+        assert_eq!(roles(&eng), ["lead", "setter"]);
+        let replayed = replay_from_store_with(eng.store(), eng.validators(), &mut Above).unwrap();
+        for seat in [&lead, &other, &setter] {
+            assert_eq!(replayed.seat_debts(seat), eng.seat_debts(seat));
+        }
     }
 }

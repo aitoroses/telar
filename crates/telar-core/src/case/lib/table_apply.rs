@@ -15,7 +15,7 @@ use super::{
 };
 use crate::protocol::{
     ArgValue, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, EvaluatorId, FactId,
-    NeedSpec, ProtocolName, ProtocolSpec, StateName, ValidatorRegistry, cmp_data_map,
+    NeedSpec, ProtocolName, ProtocolSpec, StateName, StepSpec, ValidatorRegistry, cmp_data_map,
     validate_data_map,
 };
 use crate::trail::{
@@ -733,6 +733,20 @@ pub(super) fn need_ruled_out(
     }
 }
 
+pub(super) fn std_computed_unless_ruled_out(
+    seams: Seams<'_>,
+    spec: &CasesSpec,
+    rec: &CaseRecord,
+    step: &StepSpec,
+) -> Option<ComputedHolds> {
+    let computed = eval_std_computed(seams, spec, rec, &step.needs);
+    let ruled_out = step
+        .needs
+        .iter()
+        .any(|n| need_ruled_out(spec, rec, &computed, n));
+    (!ruled_out).then_some(computed)
+}
+
 pub(super) fn any_need_already_met(
     ctx: (&ProtocolSpec, &StateName),
     need: &NeedSpec,
@@ -774,14 +788,10 @@ pub(super) fn awaited_checks_for_record(
         .iter()
         .filter(|s| s.from == rec.snapshot.state && !step_bound_blocked(rec, s))
     {
-        let computed = eval_std_computed((validators, &mut *evaluators), spec, rec, &step.needs);
-        if step
-            .needs
-            .iter()
-            .any(|n| need_ruled_out(spec, rec, &computed, n))
-        {
+        let seams: Seams<'_> = (validators, &mut *evaluators);
+        let Some(computed) = std_computed_unless_ruled_out(seams, spec, rec, step) else {
             continue;
-        }
+        };
         collect_awaited_in_needs(
             (spec, proto, &step.from),
             (table, rec, &computed),
