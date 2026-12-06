@@ -68,18 +68,22 @@ jobs:
           else
             go=true
           fi
-          pending="$(gh pr list --repo "$GITHUB_REPOSITORY" --state merged --base main --label 'autorelease: pending' --json mergeCommit --jq '.[0].mergeCommit.oid // empty')"
           echo "go=$go" >>"$GITHUB_OUTPUT"
-          echo "pending=$pending" >>"$GITHUB_OUTPUT"
+      - id: pending
+        name: Find a merged release PR not yet cut
+        if: github.event_name == 'push' || github.event_name == 'schedule'
+        run: |
+          commit="$(gh pr list --repo "$GITHUB_REPOSITORY" --state merged --base main --label 'autorelease: pending' --json mergeCommit --jq '.[0].mergeCommit.oid // empty')"
+          echo "commit=$commit" >>"$GITHUB_OUTPUT"
       - id: release
-        if: steps.gate.outputs.go == 'true' && !steps.gate.outputs.pending
+        if: ${{ !steps.pending.outputs.commit && (steps.gate.outputs.go == 'true' || github.event_name == 'schedule') }}
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
           skip-github-release: true
       - name: Merge the release PR and dispatch the cut on its merge commit
-        if: steps.gate.outputs.go == 'true' || steps.gate.outputs.pending
+        if: github.event_name == 'push' && (steps.gate.outputs.go == 'true' || steps.pending.outputs.commit)
         env:
-          PENDING: ${{ steps.gate.outputs.pending }}
+          PENDING: ${{ steps.pending.outputs.commit }}
           PR: ${{ steps.release.outputs.pr }}
         run: |
           commit="$PENDING"
