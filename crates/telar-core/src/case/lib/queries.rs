@@ -112,6 +112,20 @@ impl OpenDebt {
     pub const fn is_optional(&self) -> bool {
         matches!(self.listing, Listing::Answerable)
     }
+
+    #[must_use]
+    pub fn merged_with(mut self, other: &Self) -> Self {
+        self.variants = match (self.variants, other.variants()) {
+            (Some(mut mine), Some(theirs)) => {
+                mine.extend(theirs.iter().cloned());
+                mine.sort();
+                mine.dedup();
+                Some(mine)
+            }
+            _ => None,
+        };
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

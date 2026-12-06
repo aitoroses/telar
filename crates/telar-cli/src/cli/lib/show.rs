@@ -545,10 +545,10 @@ fn uncovered(debt: &OpenDebt, seated: &[OpenDebt]) -> Option<Value> {
 pub(super) fn uncovered_debts(engine: &TrailEngine) -> Vec<OpenDebt> {
     let seated: Vec<OpenDebt> = active_seats(engine)
         .filter(|sid| engine.seat_matches_binding(sid))
-        .flat_map(|sid| engine.seat_debts(sid))
+        .flat_map(|sid| engine.seat_answerable(sid))
         .collect();
     let cases = engine.snapshots().into_keys();
-    let debts = cases.flat_map(|cid| engine.debts(&cid));
+    let debts = cases.flat_map(|cid| engine.answerable(&cid));
     debts
         .filter(|debt| uncovered(debt, &seated).is_some())
         .collect()

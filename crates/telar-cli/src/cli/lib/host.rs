@@ -570,7 +570,7 @@ fn resolve_seat_keys(engine: &TrailEngine) -> (SeatRequests, BTreeMap<String, Er
     let mut to_bind = SeatRequests::new();
     let mut errors = BTreeMap::new();
     for debt in uncovered_debts(engine) {
-        if !debt.is_waiting() {
+        if !debt.is_waiting() && !debt.is_optional() {
             continue;
         }
         let binding = match engine.seat_key_for(debt.role(), debt.case_id()) {

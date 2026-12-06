@@ -258,7 +258,7 @@ step satisfies <const Name extends string, const From extends string, const To e
 ) => Step<Name, From, To>;
 ```
 
-Declares a frozen `Step<Name, From, To>` inside a [protocol](../learn/01-why-telar.md#protocol) moving from `from` to `to` when all `needs` hold, running `then` [effects](../learn/02-protocols-and-needs.md#effect), with optional [`bound`](#bound), `optional: true`, and `guide`. An `optional: true` step is never listed as a debt, never counts as waiting and never makes the host wake its seat. The seat may still answer it with `telar answer <case>` whenever its needs hold. Unknown states or duplicate step names fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Step](../learn/01-why-telar.md#step) and [Need](../learn/02-protocols-and-needs.md#need).
+Declares a frozen `Step<Name, From, To>` inside a [protocol](../learn/01-why-telar.md#protocol) moving from `from` to `to` when all `needs` hold, running `then` [effects](../learn/02-protocols-and-needs.md#effect), with optional [`bound`](#bound), `optional: true`, and `guide`. An `optional: true` step is never listed as a debt, never counts as waiting and never makes the host wake its seat. The host still seats its role, and the seat may answer it with `telar answer <case>` whenever its needs hold. That command's draft offers the optional variants beside the required ones. Unknown states or duplicate step names fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Step](../learn/01-why-telar.md#step) and [Need](../learn/02-protocols-and-needs.md#need).
 
 ### `withGuide`
 

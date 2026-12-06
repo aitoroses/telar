@@ -80,17 +80,12 @@ fn find_open_debt<S: TrailStore, C: Clock>(
     engine: &Engine<S, C>,
     (case_id, seat_id): (&CaseId, &SeatId),
     subject: Option<&DebtSubject>,
-    variant: Option<&str>,
 ) -> Result<OpenDebt, SeatAnswerError> {
-    let matching: Vec<OpenDebt> = engine
+    engine
         .seat_answerable(seat_id)
         .into_iter()
         .filter(|d| d.case_id() == case_id && subject.is_none_or(|s| d.subject() == s))
-        .collect();
-    let covers = |d: &OpenDebt, v: &str| d.variants().is_none_or(|vs| vs.iter().any(|x| x == v));
-    let by_variant = variant.and_then(|v| matching.iter().find(|d| covers(d, v)).cloned());
-    by_variant
-        .or_else(|| matching.into_iter().next())
+        .reduce(|merged, d| merged.merged_with(&d))
         .ok_or_else(|| {
             refused(
                 "DEBT_NOT_OPEN",
@@ -121,7 +116,7 @@ pub fn resolve_seat_answer_target<S: TrailStore, C: Clock>(
         return Ok((debt.case_id().clone(), debt));
     }
     let case_id = CaseId::new(raw_target).map_err(|e| refused("INVALID_CASE", e.to_string()))?;
-    let debt = find_open_debt(engine, (&case_id, seat_id), Some(&DebtSubject::State), None)?;
+    let debt = find_open_debt(engine, (&case_id, seat_id), Some(&DebtSubject::State))?;
     Ok((case_id, debt))
 }
 

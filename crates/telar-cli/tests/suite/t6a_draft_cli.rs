@@ -701,4 +701,34 @@ export function call(frame) {
         assert_eq!(show_case_state(&home), "done");
         replay(&home);
     }
+
+    #[test]
+    fn show_lists_only_the_required_variant_and_the_draft_offers_the_optional_one_too() {
+        let mut scenario: Value = serde_json::from_str(include_str!(
+            "../../../telar-scenario/tests/fixtures/optional-step-debts.scenario.json"
+        ))
+        .unwrap();
+        scenario["steps"].as_array_mut().unwrap().truncate(2);
+        let home = Home::new("t6a-optional-draft", "t6a");
+        home.place_value(&scenario, &[]);
+        let shown = home.seat(LEAD).arg("show").output().unwrap();
+        let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
+        let listed: Vec<&Value> = shown["debts"].as_array().unwrap().iter().collect();
+        assert_eq!(
+            listed.iter().map(|d| &d["variants"]).collect::<Vec<_>>(),
+            [&json!(["Build"])],
+            "{shown}"
+        );
+        let draft = home.seat(LEAD).args(["answer", CASE]).output().unwrap();
+        assert!(draft.status.success(), "{draft:?}");
+        let draft: Value = serde_json::from_slice(&draft.stdout).unwrap();
+        assert_eq!(
+            (
+                &draft["debt"]["variants"],
+                &draft["instructions"]["variants"]
+            ),
+            (&json!(["Build", "Stop"]), &json!(["Build", "Stop"])),
+            "{draft}"
+        );
+    }
 }

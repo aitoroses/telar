@@ -138,6 +138,7 @@ pub(crate) mod tests {
         "const empty = contract(\"empty\", {});\n",
         "const work = protocol(\"work\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(w, empty)] })] });\n",
         "const gate = protocol(\"gate\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"mid\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"start\", { from: \"open\", to: \"mid\", needs: [answer(w, empty)] }), step(\"stop\", { from: \"mid\", to: \"done\", needs: [answer(w, empty)], optional: true })] });\n",
+        "const idle = protocol(\"idle\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"stop\", { from: \"open\", to: \"done\", needs: [answer(w, empty)], optional: true })] });\n",
         "interface Opts { readonly model?: string; readonly bin?: string; }\n",
         "const schema: StandardSchema<Opts> = { \"~standard\": { version: 1, vendor: \"acme\", validate(raw) {\n",
         "  if (raw === undefined) return { value: {} };\n",
@@ -163,7 +164,7 @@ pub(crate) mod tests {
         "  poll: (_input, p) => JSON.parse(p.process({ executable: \"fake-agent\", args: [\"events\", \"-\"] }).stdout) });\n",
         "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [fake, claudeCodeRunner], sources: [more], queries: [cases, caseStory, seatDims],\n",
         "  spec: ({ name, grants, bindings }: { readonly name: string; readonly grants?: Record<string, unknown>; readonly bindings?: Record<string, unknown> }) => installation({\n",
-        "    name, roles: [w], classes: [ops], root: work, protocols: [work, gate],\n",
+        "    name, roles: [w], classes: [ops], root: work, protocols: [work, gate, idle],\n",
         "    roster: { seating: {}, caps: {}, grants: (grants ?? { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }] }, \"telar.std\": { process: [{ executable: \"claude\", argsPrefix: [] }] } }) as never, ...(bindings ? { bindings: bindings as never } : {}) },\n",
         "  }) });\nexport const { declare, call } = acme;\n",
     );
@@ -475,6 +476,42 @@ pub(crate) mod tests {
         assert_eq!(wakes, 1, "{}", w.log_text());
         w.finish("s-000001", "c-000001");
         assert_eq!(w.payloads("answer-recorded").len(), 2);
+    }
+
+    #[test]
+    fn a_fresh_host_seats_an_optional_only_role_without_waking_it_and_the_seat_pays_it() {
+        for (tag, worker) in [
+            ("host-optional-seat-runner", r#"binding:"case""#),
+            ("host-optional-seat-manual", "manual:true"),
+        ] {
+            let w = World::new(tag);
+            write_agent(&w);
+            init(
+                &w,
+                &format!(
+                    r#"name:"acme",initialCases:[{{kind:"open",protocol:"idle",data:{{title:"Opt"}}}}],seating:{{runner:"acme/runner/fake/1",roles:{{worker:{{{worker}}}}}}}"#
+                ),
+                " as never",
+            );
+            w.telar().arg("check").assert().code(0);
+            w.host_once();
+            let bound = w.payloads("seat-bound");
+            let one_seat =
+                !bound.is_empty() && bound.iter().all(|p| p["seat_id"] == json!("s-000001"));
+            assert!(one_seat, "{tag}: {bound:?}");
+            assert!(!w.log_text().contains("WAKE_"), "{tag}: {}", w.log_text());
+            let seat = || {
+                let mut c = w.telar();
+                c.env("TELAR_SEAT", "acme/s-000001");
+                c
+            };
+            let shown = seat().arg("show").output().unwrap();
+            let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
+            assert_eq!(shown["debts"], json!([]), "{tag}: {shown}");
+            seat().args(["answer", "c-000001"]).assert().code(0);
+            w.finish("s-000001", "c-000001");
+            assert_eq!(w.payloads("answer-recorded").len(), 1, "{tag}");
+        }
     }
 
     #[test]
