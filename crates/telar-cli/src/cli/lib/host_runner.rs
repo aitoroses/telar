@@ -17,8 +17,9 @@ use telar_core::world::{AllowedCommand, GrantIssuer, ManualClock, PowerKind};
 use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
 use telar_std::host::{
     NudgePhase, PassOutcome, RelayRefusal, RunnerReport, RunnerState, SeatAddress, SeatCli,
-    SeatRef, SeatRunnerState, SeatWork, TellKind, ThreadSnapshot, ThreadStatus, decide_pass,
-    hold_ref, initial_told_record, nudge_prompt, record_report, recorded_ref, start_prompt,
+    SeatRef, SeatRunnerState, SeatWork, TellKind, ThreadSnapshot, ThreadStatus, ToldRecord,
+    decide_pass, hold_ref, initial_told_record, nudge_prompt, record_report, recorded_ref,
+    start_prompt,
 };
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -36,6 +37,7 @@ pub(super) struct WakeRequest<'a> {
     pub seat: SeatRef,
     pub prompt: String,
     pub runner_ref: Option<&'a str>,
+    pub continuing: bool,
     pub options: &'a BTreeMap<String, ExactJson>,
 }
 
@@ -608,17 +610,18 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
         ),
     };
     let prev = home.read_told(&seat.id)?;
-    let outcome = decide_pass(prev.as_ref(), &seat.work, &snapshot)
-        .map_err(|e| format!("HOST_ERROR: {e}"))?;
-    apply_pass_outcome(ctx, &ref_id, &mut state, outcome)
+    apply_pass_outcome(ctx, &ref_id, &mut state, prev.as_ref(), &snapshot)
 }
 
 fn apply_pass_outcome(
     ctx: &mut SeatPassCtx<'_>,
     ref_id: &str,
     state: &mut SeatRunnerState,
-    outcome: PassOutcome,
+    prev: Option<&ToldRecord>,
+    snapshot: &ThreadSnapshot,
 ) -> Result<(), SeatPassError> {
+    let outcome =
+        decide_pass(prev, &ctx.seat.work, snapshot).map_err(|e| format!("HOST_ERROR: {e}"))?;
     match outcome {
         PassOutcome::SkipBusy | PassOutcome::NoOp => Ok(()),
         PassOutcome::RecordOnly { record } | PassOutcome::MarkStuck { record } => {
@@ -634,6 +637,7 @@ fn apply_pass_outcome(
                 seat: seat_context(ctx),
                 prompt,
                 runner_ref: Some(ref_id),
+                continuing: prev.is_some_and(|p| p.phase != NudgePhase::Clear),
                 options: ctx.options,
             };
             let report = ctx
@@ -675,6 +679,7 @@ fn wake_initial_seat(
         seat: seat_context(ctx),
         prompt,
         runner_ref: None,
+        continuing: false,
         options: ctx.options,
     };
     let report = ctx

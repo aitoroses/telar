@@ -169,6 +169,7 @@ describe("defineRunner", () => {
           binding: { kind: "case", case_id: "c-000001" },
         },
         prompt: "go",
+        continuing: false,
         options: { model: "sonnet" },
       },
     });
@@ -191,6 +192,7 @@ describe("defineRunner", () => {
             runner: "acme/runner/fake/1",
             seat: { installation: "acme", seat: "s-000001", role: "worker", binding },
             prompt: "go",
+            continuing: false,
             options: {},
           },
         }),
@@ -205,10 +207,34 @@ describe("defineRunner", () => {
           runner: "acme/runner/fake/1",
           seat: { installation: "acme", seat: "s-000001", role: "worker" },
           prompt: "go",
+          continuing: false,
           options: {},
         },
       }),
     ).toMatchObject({ type: "error", id: "4c", code: "INVALID_INPUT" });
+    expect(
+      acme.call({
+        type: "call",
+        id: "4d",
+        point: "runner:wake",
+        args: {
+          runner: "acme/runner/fake/1",
+          seat: {
+            installation: "acme",
+            seat: "s-000001",
+            role: "worker",
+            binding: { kind: "all" },
+          },
+          prompt: "go",
+          options: {},
+        },
+      }),
+    ).toMatchObject({
+      type: "error",
+      id: "4d",
+      code: "INVALID_INPUT",
+      message: "runner:wake requires a boolean continuing",
+    });
     expect(
       acme.call({
         type: "call",

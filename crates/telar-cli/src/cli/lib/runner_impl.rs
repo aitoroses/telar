@@ -591,6 +591,7 @@ impl InstallationWorld {
             (String::from("runner"), json!(id)),
             (String::from("seat"), json!(req.seat)),
             (String::from("prompt"), json!(req.prompt)),
+            (String::from("continuing"), json!(req.continuing)),
             (String::from("options"), data_map_to_value(req.options)),
         ]);
         if let Some(r) = req.runner_ref {

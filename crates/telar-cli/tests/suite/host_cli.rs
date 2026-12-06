@@ -182,7 +182,7 @@ export const workSpec = {
     const FAKE_RUNNER_HELPER: &str = r#"
 function handleFakeRunner(req) {
   if (!req.point.startsWith("runner:")) return null;
-  const { options = {}, seat, prompt, ref } = req.args || {};
+  const { options = {}, seat, prompt, ref, continuing } = req.args || {};
   const bin = options.bin;
   const run = (args, stdin, env) => {
     const res = JSON.parse(globalThis.__telar_process(JSON.stringify({ executable: bin, args, stdin, env })));
@@ -191,7 +191,7 @@ function handleFakeRunner(req) {
     return { stdout: res.stdout };
   };
   if (req.point === "runner:wake") {
-    const env = { TELAR_SEAT: `${seat.installation}/${seat.seat}` };
+    const env = { TELAR_SEAT: `${seat.installation}/${seat.seat}`, CONTINUING: `${typeof continuing}:${continuing}` };
     if (ref) {
       const r = run(["tell", ref], prompt, env);
       return r.err || { type: "answer", id: req.id, value: { ref, state: "idle" } };
@@ -281,13 +281,13 @@ function handleFakeRunner(req) {
                 "    ;;\n",
                 "  spawn)\n",
                 "    title=\"$2\"; prompt=\"$(cat)\"\n",
-                "    printf 'SPAWN seat=%s title=%s prompt=%s\\n' \"${{TELAR_SEAT:-}}\" \"$title\" \"$(printf '%s' \"$prompt\" | tr '\\n' '|')\" >> \"$LOG\"\n",
+                "    printf 'SPAWN seat=%s continuing=%s title=%s prompt=%s\\n' \"${{TELAR_SEAT:-}}\" \"${{CONTINUING:-}}\" \"$title\" \"$(printf '%s' \"$prompt\" | tr '\\n' '|')\" >> \"$LOG\"\n",
                 "    printf '[{{\"id\":\"thread-1\",\"title\":\"%s\",\"status\":\"idle\",\"completedTurns\":0}}]\\n' \"$title\" > \"$STATE\"\n",
                 "    printf 'thread-1\\n'\n",
                 "    ;;\n",
                 "  tell)\n",
                 "    tid=\"$2\"; body=\"$(cat)\"\n",
-                "    printf 'TELL thread=%s seat=%s body=%s\\n' \"$tid\" \"${{TELAR_SEAT:-}}\" \"$(printf '%s' \"$body\" | tr '\\n' '|')\" >> \"$LOG\"\n",
+                "    printf 'TELL thread=%s seat=%s continuing=%s body=%s\\n' \"$tid\" \"${{TELAR_SEAT:-}}\" \"${{CONTINUING:-}}\" \"$(printf '%s' \"$body\" | tr '\\n' '|')\" >> \"$LOG\"\n",
                 "    ;;\n",
                 "  archive)\n",
                 "    printf 'ARCHIVE thread=%s\\n' \"$2\" >> \"$LOG\"\n",
@@ -387,6 +387,11 @@ export default {{
         let tells = tell_lines(world);
         assert_eq!(tells.len(), 1);
         assert!(tells[0].contains("your turn ended with this still owed"));
+        assert!(
+            tells[0].contains(" continuing=boolean:true "),
+            "{}",
+            tells[0]
+        );
         assert!(tells[0].contains("TELAR_SEAT=acme/s-000001 "));
         assert!(tells[0].contains(" show`"));
         assert!(tells[0].contains(" read <message>`"));
@@ -428,6 +433,11 @@ export default {{
         let tells = tell_lines(world);
         assert_eq!(tells.len(), 2);
         assert!(tells[1].contains("you have work."));
+        assert!(
+            tells[1].contains(" continuing=boolean:false "),
+            "{}",
+            tells[1]
+        );
 
         world
             .seat_cmd("acme/s-000001", seat_cwd)
@@ -484,6 +494,11 @@ export default {{
                 .exists()
         );
         assert_spawn_prompt_once(&world.read_log());
+        assert!(
+            world
+                .read_log()
+                .contains("SPAWN seat=acme/s-000001 continuing=boolean:false ")
+        );
 
         let seat_cwd = world.root.join("unrelated-repo");
         fs::create_dir_all(&seat_cwd).unwrap();
