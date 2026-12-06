@@ -21,6 +21,7 @@ use telar_core::world::Clock;
 use telar_powers::clock::ClockPower;
 use telar_powers::files::HeldLock;
 use telar_powers::process::ExitCode;
+use telar_std::host::format_utc_iso;
 
 const DISCOVERY_POLL_MS: i64 = 1_000;
 const DISCOVERY_POLL_MS_U64: u64 = 1_000;
@@ -103,7 +104,7 @@ impl Supervisor {
             message: error.to_owned(),
         };
         drop(home.write_last_error(&record));
-        drop(home.append_host_log(&format!("[{now}] {}: {}\n", record.code, record.message)));
+        append_stamped(home, clock, &record);
         self.reported_invalid
             .insert(home.name.clone(), error.to_owned());
     }
@@ -210,10 +211,10 @@ fn tick_instance(inst: &mut SupervisedInstance, clock: &ClockPower) {
     if !acquire_lock(inst, clock) {
         return;
     }
-    let mut log_buf = Vec::new();
-    let result = run_instance_pass(inst, &mut log_buf);
-    if !log_buf.is_empty() {
-        let text = String::from_utf8_lossy(&log_buf);
+    let mut log = StampedLines::new(clock);
+    let result = run_instance_pass(inst, &mut log);
+    if !log.buf.is_empty() {
+        let text = String::from_utf8_lossy(&log.buf);
         drop(inst.home.append_host_log(&text));
     }
     match result {
@@ -230,6 +231,41 @@ fn tick_instance(inst: &mut SupervisedInstance, clock: &ClockPower) {
             inst.loaded = None;
             record_fault(inst, clock, &msg);
         }
+    }
+}
+
+struct StampedLines<'c> {
+    buf: Vec<u8>,
+    clock: &'c ClockPower,
+    at_line_start: bool,
+}
+
+impl<'c> StampedLines<'c> {
+    const fn new(clock: &'c ClockPower) -> Self {
+        Self {
+            buf: Vec::new(),
+            clock,
+            at_line_start: true,
+        }
+    }
+}
+
+impl Write for StampedLines<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        for line in buf.split_inclusive(|b| *b == b'\n') {
+            if self.at_line_start {
+                let stamp = format_utc_iso(self.clock.now_utc_ms().as_i64());
+                self.buf.extend_from_slice(stamp.as_bytes());
+                self.buf.push(b' ');
+            }
+            self.buf.extend_from_slice(line);
+            self.at_line_start = line.ends_with(b"\n");
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -298,6 +334,13 @@ fn run_instance_pass(inst: &mut SupervisedInstance, log: &mut impl Write) -> Res
     Ok(loaded.config.poll_interval_ms)
 }
 
+fn append_stamped(home: &InstallationHome, clock: &ClockPower, record: &HostLastError) {
+    let mut log = StampedLines::new(clock);
+    if writeln!(log, "{}: {}", record.code, record.message).is_ok() {
+        drop(home.append_host_log(&String::from_utf8_lossy(&log.buf)));
+    }
+}
+
 fn record_fault(inst: &mut SupervisedInstance, clock: &ClockPower, msg: &str) {
     let now = clock.now_utc_ms().as_i64();
     inst.consecutive_errors = inst.consecutive_errors.saturating_add(1);
@@ -308,10 +351,7 @@ fn record_fault(inst: &mut SupervisedInstance, clock: &ClockPower, msg: &str) {
         message,
     };
     drop(inst.home.write_last_error(&record));
-    drop(
-        inst.home
-            .append_host_log(&format!("[{now}] {}: {}\n", record.code, record.message)),
-    );
+    append_stamped(&inst.home, clock, &record);
     let shift = inst.consecutive_errors.saturating_sub(1).min(4);
     let base = inst
         .last_poll_ms
@@ -344,12 +384,38 @@ fn parse_error_parts(raw: &str) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
-    use super::Supervisor;
+    use super::{StampedLines, Supervisor};
     use crate::cli::lib::home::{CliEnv, InstallationHome, PauseState, TerminalMode};
     use crate::cli::lib::host::mint_clock_power;
     use std::fs;
+    use std::io::Write;
     use std::path::Path;
     use telar_scratch::scratch;
+
+    fn utc_stamped(line: &str) -> bool {
+        let shape = "0000-00-00T00:00:00.000Z ";
+        line.len() > shape.len()
+            && line
+                .chars()
+                .zip(shape.chars())
+                .all(|(c, s)| if s == '0' { c.is_ascii_digit() } else { c == s })
+    }
+
+    #[test]
+    fn stamped_lines_stamps_each_line_as_it_starts() {
+        let clock = mint_clock_power().unwrap();
+        let mut log = StampedLines::new(&clock);
+        write!(log, "first\nsecond ha").unwrap();
+        writeln!(log, "lf").unwrap();
+        let text = String::from_utf8(log.buf).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines.iter().all(|l| utc_stamped(l)), "{text}");
+        assert!(
+            lines[0].ends_with("Z first") && lines[1].ends_with("Z second half"),
+            "{text}"
+        );
+    }
 
     fn test_env(root: &Path) -> CliEnv {
         CliEnv {

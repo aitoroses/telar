@@ -86,6 +86,11 @@ impl<E: ProcessExecutor> GrantedProcess<E> {
     }
 
     #[must_use]
+    pub const fn executor(&self) -> &E {
+        &self.executor
+    }
+
+    #[must_use]
     pub fn granted_roots(&self, grantee: &str) -> BTreeMap<String, PathBuf> {
         let mut roots = BTreeMap::from([
             (String::from("config"), self.roots.config.clone()),

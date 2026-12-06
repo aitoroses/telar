@@ -621,6 +621,15 @@ export default installation.config({{
         );
     }
 
+    fn utc_stamped(line: &str) -> bool {
+        let shape = "0000-00-00T00:00:00.000Z ";
+        line.len() > shape.len()
+            && line
+                .chars()
+                .zip(shape.chars())
+                .all(|(c, s)| if s == '0' { c.is_ascii_digit() } else { c == s })
+    }
+
     #[test]
     fn host_all_once_handles_pause_lock_cooperation_and_fault_isolation() {
         let fleet = Fleet::new("mi-host-all-once");
@@ -629,6 +638,12 @@ export default installation.config({{
         }
         let broken_dir = fleet.add_manual("broken", QuerySet::StandardOnly);
         let good_cfg = fs::read_to_string(broken_dir.join("telar.config.ts")).unwrap();
+        let multiline_dir = fleet.add_manual("multiline", QuerySet::StandardOnly);
+        fs::write(
+            multiline_dir.join("telar.config.ts"),
+            "throw new Error(\"first line\\nsecond line\");\n",
+        )
+        .unwrap();
 
         fleet.run_ok(&["pause", "beta"]);
         let gamma_lock = hold_lock(&fleet.state_dir("gamma").join("host.lock"));
@@ -645,7 +660,17 @@ export default installation.config({{
                 && !fleet.state_dir("gamma").join("last-error.json").exists()
         );
         assert!(fleet.state_dir("broken").join("last-error.json").is_file());
-        assert!(fleet.state_dir("broken").join("host.log").is_file());
+        let host_log = fs::read_to_string(fleet.state_dir("broken").join("host.log")).unwrap();
+        assert!(
+            !host_log.is_empty() && host_log.lines().all(utc_stamped),
+            "{host_log}"
+        );
+        let multiline_log =
+            fs::read_to_string(fleet.state_dir("multiline").join("host.log")).unwrap();
+        assert!(
+            multiline_log.contains("second line") && multiline_log.lines().all(utc_stamped),
+            "{multiline_log}"
+        );
 
         let st = fleet.status_all();
         assert_eq!(status_entry(&st, "alpha")["hostStatus"], "stopped");
