@@ -277,6 +277,47 @@ mod tests {
         w.telar().arg("check").assert().code(0);
     }
 
+    const REFUSES_AT_API: (&str, &str) = (
+        "return typeof executable === \"string\"",
+        "return typeof raw === \"object\" && raw !== null && Reflect.get(raw, \"at\") !== \"api\" && typeof executable === \"string\"",
+    );
+
+    #[test]
+    fn an_observer_only_break_is_refused_by_check_and_recorded_by_the_host() {
+        let w = World::new("js-observer-schema-only", "acme", FLAG, PARAMS);
+        fs::write(
+            w.dir.join("telar.config.ts"),
+            CONFIG.replace(
+                "data: { repo: \"api\" } }",
+                "data: { repo: \"api\" } }, { kind: \"open\", protocol: \"work\", data: { repo: \"web\" } }",
+            ),
+        )
+        .unwrap();
+        w.install(&NEEDS_AT);
+        w.flags("off");
+        assert_eq!(w.host_once()["awaitedChecks"].as_array().unwrap().len(), 2);
+        let mut breaking = NEEDS_AT.to_vec();
+        breaking.push(REFUSES_AT_API);
+        w.install(&breaking);
+        let refused = w.refusal();
+        assert_eq!(refused["code"], "OBSERVER_BREAKS_OPEN_CASE", "{refused}");
+        let message = refused["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("case c-000001 check health.ok under spec "),
+            "{message}"
+        );
+
+        w.flags("on");
+        let view = w.host_once();
+        let awaited = view["awaitedChecks"].as_array().unwrap();
+        assert_eq!(awaited.len(), 1, "{view}");
+        assert_eq!(awaited[0]["args"]["at"], "api", "{view}");
+        assert_eq!(
+            awaited[0]["error"]["code"], "INVALID_OBSERVER_PARAMS",
+            "{view}"
+        );
+    }
+
     #[test]
     fn check_refuses_an_undeclared_observer_and_bad_params() {
         let unknown = World::new(
