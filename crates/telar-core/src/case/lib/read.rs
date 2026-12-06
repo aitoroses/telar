@@ -1,5 +1,5 @@
 use super::needs::listed_cases;
-use super::queries::{compute_case_debts, compute_table_seat_view};
+use super::queries::{Listing, compute_case_debts, compute_table_seat_view};
 use super::{CasePhase, CaseRecord, CaseSnapshot, CaseTable, OpenDebt, Seams};
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, DataMap, ProtocolName, RoleName, StateName, ViewKind, ViewPolicy,
@@ -140,7 +140,7 @@ impl<'a> ReadScope<'a> {
             let found = compute_case_debts(
                 artifacts,
                 self.table,
-                (id, None),
+                (id, None, Listing::Owed),
                 (validators, &mut *evaluators),
             );
             if !found.is_empty() {

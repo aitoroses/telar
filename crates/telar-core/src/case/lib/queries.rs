@@ -3,7 +3,7 @@ use super::admission::{
     Candidate, admit_seated, admit_unseated, message_kinds, role_labels, step_seat_label,
 };
 use super::delivery::{AckStatus, RecordedMessage};
-use super::engine_ops::answer_debts;
+use super::engine_ops::{answer_debts, variant_step};
 use super::needs::{
     awaits_open_case, awaits_open_parent, bound_reached_met, cases_ended_met, children_need_met,
     parent_need_met,
@@ -53,6 +53,13 @@ pub struct OpenDebt {
     pub(in crate::case) subject: DebtSubject,
     pub(in crate::case) waiting: bool,
     pub(in crate::case) cadence: DebtCadence,
+    pub(in crate::case) listing: Listing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::case) enum Listing {
+    Owed,
+    Answerable,
 }
 
 impl OpenDebt {
@@ -99,6 +106,25 @@ impl OpenDebt {
     #[must_use]
     pub const fn is_standing(&self) -> bool {
         matches!(self.cadence, DebtCadence::Standing)
+    }
+
+    #[must_use]
+    pub const fn is_optional(&self) -> bool {
+        matches!(self.listing, Listing::Answerable)
+    }
+
+    #[must_use]
+    pub fn merged_with(mut self, other: &Self) -> Self {
+        self.variants = match (self.variants, other.variants()) {
+            (Some(mut mine), Some(theirs)) => {
+                mine.extend(theirs.iter().cloned());
+                mine.sort();
+                mine.dedup();
+                Some(mine)
+            }
+            _ => None,
+        };
+        self
     }
 }
 
@@ -243,13 +269,14 @@ fn open_receipt(
 pub(super) fn compute_case_debts(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
-    (case_id, viewer): (&CaseId, Option<EligibleSeat<'_>>),
+    (case_id, viewer, listing): (&CaseId, Option<EligibleSeat<'_>>, Listing),
     seams: Seams<'_>,
 ) -> Vec<OpenDebt> {
     let Some(rec) = table.cases.get(case_id) else {
         return Vec::new();
     };
     let mut debts = compute_state_debts(artifacts, table, rec, viewer, seams);
+    debts.retain(|d| listing == Listing::Answerable || d.listing == Listing::Owed);
     debts.extend(compute_ack_debts(
         artifacts,
         rec,
@@ -280,6 +307,7 @@ pub(super) fn ack_debt<'a>(
             subject: DebtSubject::Message(msg.fact_id.clone()),
             waiting: true,
             cadence: DebtCadence::Blocking,
+            listing: Listing::Owed,
         };
         (spec, debt)
     })
@@ -335,13 +363,31 @@ fn compute_state_debts(
             .into_iter()
             .filter(|v| admits(*v))
             .collect();
-        if kept.is_empty() {
-            continue;
+        let (optional, required): (Vec<_>, Vec<_>) =
+            (kept.into_iter()).partition(|v| step_is_optional(spec, rec, &debt, *v));
+        if !required.is_empty() {
+            let seams: Seams<'_> = (validators, &mut *evaluators);
+            debt.waiting = case_waits_on(spec, table, rec, &debt.role, seams);
+            push_grouped_debts(&mut out, spec, rec, &debt, &required);
         }
-        debt.waiting = case_waits_on(spec, table, rec, &debt.role, (validators, &mut *evaluators));
-        push_grouped_debts(&mut out, spec, rec, &debt, &kept);
+        let optional_debt = OpenDebt {
+            listing: Listing::Answerable,
+            waiting: false,
+            ..debt.clone()
+        };
+        push_grouped_debts(&mut out, spec, rec, &optional_debt, &optional);
     }
     out
+}
+
+fn step_is_optional(
+    spec: &CasesSpec,
+    rec: &CaseRecord,
+    debt: &OpenDebt,
+    variant: Option<&str>,
+) -> bool {
+    !debt.shape().is_bound_resolution()
+        && variant_step(spec, rec, debt.role(), variant).is_ok_and(|(_, step)| step.optional)
 }
 
 type LabelGroup = (Option<SeatLabel>, Vec<String>);
@@ -695,7 +741,7 @@ fn need_reachable_for_debt(
 pub(super) fn compute_seat_debts(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
-    seat_id: &SeatId,
+    (seat_id, listing): (&SeatId, Listing),
     (validators, evaluators): Seams<'_>,
 ) -> Vec<OpenDebt> {
     let Some(active) = table.seats.get(seat_id).and_then(SeatRecord::as_active) else {
@@ -709,7 +755,7 @@ pub(super) fn compute_seat_debts(
         for debt in compute_case_debts(
             artifacts,
             table,
-            (case_id, Some(seat)),
+            (case_id, Some(seat), listing),
             (validators, &mut *evaluators),
         ) {
             if &debt.role == active.role() {

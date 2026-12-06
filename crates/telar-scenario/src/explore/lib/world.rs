@@ -165,7 +165,8 @@ pub(super) fn shown_debts(eng: &Eng) -> Vec<(SeatId, OpenDebt)> {
         .seats()
         .iter()
         .filter(|(_, rec)| rec.as_active().is_some());
-    let debts = active.flat_map(|(s, _)| eng.seat_debts(s).into_iter().map(|d| (s.clone(), d)));
+    let debts =
+        active.flat_map(|(s, _)| eng.seat_answerable(s).into_iter().map(|d| (s.clone(), d)));
     debts.collect()
 }
 

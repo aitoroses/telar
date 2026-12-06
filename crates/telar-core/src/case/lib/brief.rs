@@ -3,7 +3,7 @@ use super::computed::eval_std_computed;
 use super::inbox::{SeatDelivery, SeatMessage, compute_seat_messages};
 use super::needs::{NeedInputs, UsedNeeds, eval_need};
 use super::queries::{
-    DebtReason, DebtSubject, OpenDebt, compute_seat_debts, compute_table_seat_view,
+    DebtReason, DebtSubject, Listing, OpenDebt, compute_seat_debts, compute_table_seat_view,
 };
 use super::refusal::{
     bound_guide, contract_guide_for_debt, render_need_guide, role_guide, step_guide,
@@ -149,7 +149,8 @@ pub(super) fn compute_seat_brief(
 ) -> Option<SeatBrief> {
     let seat = table.seats.get(seat_id)?;
     let view = compute_table_seat_view(artifacts, table, seat_id)?;
-    let debts = compute_seat_debts(artifacts, table, seat_id, (validators, &mut *evaluators));
+    let owed = (seat_id, Listing::Owed);
+    let debts = compute_seat_debts(artifacts, table, owed, (validators, &mut *evaluators));
     let focus = focus_cases(seat, &debts, &view, table);
     let primary = primary_spec(artifacts, table, seat, &debts, &focus);
     let pieces = primary.map_or_else(
