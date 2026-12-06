@@ -1,0 +1,63 @@
+{
+  "format": "telar.spec/1",
+  "name": "cases-gate",
+  "schemas": {
+    "str": {"kind": "string", "nonEmpty": true},
+    "case-ref": {"kind": "string", "nonEmpty": true, "brand": "CaseRef"},
+    "refs": {"kind": "array", "item": {"kind": "ref", "schema": "case-ref"}},
+    "empty": {"kind": "struct", "fields": {}},
+    "flag-data": {"kind": "struct", "fields": {"flag": {"schema": {"kind": "ref", "schema": "str"}}}},
+    "consult-data": {"kind": "struct", "fields": {"flag": {"schema": {"kind": "ref", "schema": "str"}}, "after": {"schema": {"kind": "ref", "schema": "refs"}}}},
+    "relay-data": {"kind": "struct", "fields": {"after": {"schema": {"kind": "ref", "schema": "refs"}}}}
+  },
+  "classes": {"ops": {"authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false}},
+  "roles": {"lead": {"view": "all"}},
+  "checks": {},
+  "actions": {},
+  "messages": {},
+  "root": "work",
+  "protocols": {
+    "work": {
+      "states": ["open", "waiting", "done"],
+      "start": "open",
+      "final": ["done"],
+      "data": "flag-data",
+      "children": ["consult"],
+      "steps": [
+        {"name": "ask", "from": "open", "to": "waiting", "needs": [{"kind": "answer", "roles": ["lead"], "shape": "consult-data"}], "then": [{"kind": "open-child", "protocol": "consult", "forRole": "lead", "dataMap": {"flag": {"$answer": "flag"}, "after": {"$answer": "after"}}}]},
+        {"name": "finish", "from": "waiting", "to": "done", "needs": [{"kind": "children", "protocol": "consult", "condition": "ended", "allowEmpty": false}], "then": []}
+      ]
+    },
+    "consult": {
+      "states": ["asked", "withdrawn"],
+      "start": "asked",
+      "final": ["withdrawn"],
+      "data": "consult-data",
+      "children": [],
+      "steps": [
+        {"name": "withdrawn", "from": "asked", "to": "withdrawn", "needs": [{"kind": "any", "of": [{"kind": "parent", "parentField": "flag", "op": "ne", "childField": "flag"}, {"kind": "cases-ended", "field": "after"}]}], "then": []}
+      ]
+    },
+    "gate": {
+      "states": ["open", "done"],
+      "start": "open",
+      "final": ["done"],
+      "data": "empty",
+      "children": [],
+      "steps": [
+        {"name": "finish", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["lead"], "shape": "empty"}], "then": []}
+      ]
+    },
+    "relay": {
+      "states": ["open", "done"],
+      "start": "open",
+      "final": ["done"],
+      "data": "relay-data",
+      "children": [],
+      "steps": [
+        {"name": "release", "from": "open", "to": "done", "needs": [{"kind": "cases-ended", "field": "after"}], "then": []}
+      ]
+    }
+  },
+  "roster": {"bindings": {"lead": {"by": "all"}}, "seating": {}, "caps": {}, "grants": {}}
+}

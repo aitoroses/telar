@@ -305,6 +305,20 @@ export function call(frame) {{
     }
 
     #[test]
+    fn a_case_waiting_on_a_payable_gate_is_not_stranded() {
+        let (code, report) = explore_to("direct-gate", "2", &[]);
+        assert_eq!(code, 0, "{report:#}");
+        assert_eq!(report["violations"], json!([]), "{report:#}");
+    }
+
+    #[test]
+    fn a_child_released_through_a_relay_on_a_live_gate_is_not_stranded() {
+        let (code, report) = explore_to("two-hop", "2", &[]);
+        assert_eq!(code, 0, "{report:#}");
+        assert_eq!(report["violations"], json!([]), "{report:#}");
+    }
+
+    #[test]
     fn a_case_waiting_on_a_message_a_live_seat_can_send_is_not_stranded() {
         let (code, report) = explore_to("live-seat", "5", &[]);
         assert_eq!(code, 0, "{report:#}");

@@ -1,0 +1,15 @@
+{
+  "format": "telar.scenario/1",
+  "id": "explore/direct-gate",
+  "title": "A relay waits for a gate case to end, and the gate is answered, which ends both",
+  "spec": "cases-gate.spec.json",
+  "steps": [
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "as": "l"}},
+    {"input": {"kind": "open", "protocol": "gate", "data": {}, "as": "g"}},
+    {"input": {"kind": "open", "protocol": "relay", "data": {"after": ["$g"]}, "as": "r"}},
+    {
+      "input": {"kind": "answer", "case": "$g", "seat": "$l", "payload": {}},
+      "expect": {"trail": {"contains": [{"kind": "case-closed", "case_id": "$g"}, {"kind": "case-closed", "case_id": "$r"}]}}
+    }
+  ]
+}

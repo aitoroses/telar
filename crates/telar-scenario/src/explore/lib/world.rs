@@ -279,7 +279,7 @@ pub(super) fn stranded((eng, shown): (&Eng, &Shown)) -> Vec<CaseSnapshot> {
     let awaiting: Awaiting<'_> = open
         .iter()
         .map(|s| (s, eng.awaited_cases(s.id())))
-        .filter(|(s, cases)| s.parent().is_some_and(|p| cases.contains(p)))
+        .filter(|(_, cases)| !cases.is_empty())
         .map(|(s, cases)| (s.id(), cases))
         .collect();
     while let Some(case) = open
