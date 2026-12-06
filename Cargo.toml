@@ -24,6 +24,7 @@ predicates = { version = "3.1.4", default-features = false }
 ra-ap-rustc_lexer = "0.185.0"
 relative-path = "2.0.4"
 jiff = { version = "1.0.3", default-features = false, features = ["std", "tzdb-bundle-always"] }
+mimalloc = { version = "0.1.52", default-features = false }
 rquickjs = { version = "0.15.0", features = ["loader", "parallel"] }
 rusqlite = { version = "0.43.0", features = ["bundled", "hooks"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -77,6 +78,7 @@ dev = ["serde_json", "telar-scratch", "telar-std"]
 
 [workspace.metadata.dependencies.telar-cli]
 normal = [
+  "mimalloc",
   "oxc",
   "relative-path",
   "serde",
