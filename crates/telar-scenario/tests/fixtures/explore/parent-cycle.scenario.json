@@ -1,0 +1,11 @@
+{
+  "format": "telar.scenario/1",
+  "id": "explore/parent-cycle",
+  "title": "A parent waits for its consult to end and the consult waits for the parent's flag to change, which no step does",
+  "spec": "parent-cycle.spec.json",
+  "steps": [
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "as": "l"}},
+    {"input": {"kind": "open", "protocol": "work", "data": {"flag": "a"}, "as": "w"}},
+    {"input": {"kind": "answer", "case": "$w", "seat": "$l", "payload": {"flag": "a"}}, "bind": {"c1": {"kind": "case", "protocol": "consult"}}}
+  ]
+}
