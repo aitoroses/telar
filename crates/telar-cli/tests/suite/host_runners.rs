@@ -264,6 +264,48 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn a_thread_that_ends_under_a_stuck_seat_is_woken_again_in_a_fresh_thread() {
+        let w = World::new("host-ended-under-stuck");
+        write_agent(&w);
+        init(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Again"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
+            " as never",
+        );
+        w.telar().arg("check").assert().code(0);
+        w.host_once();
+        fs::write(&w.mode, "work").unwrap();
+        w.host_once();
+        let report = |r: Value| fs::write(w.mode.with_extension("txt.thread-1"), r.to_string());
+        let turn = json!({"id": "w-2", "startedAt": "2026-11-30T10:01:00.000Z", "endedAt": "2026-11-30T10:01:05.000Z"});
+        report(json!({"ref": "thread-1", "state": "idle", "work": [turn]})).unwrap();
+        w.host_once();
+        let told = w.xdg[2].join("telar/acme/told/s-000001.json");
+        let record: Value = serde_json::from_str(&fs::read_to_string(&told).unwrap()).unwrap();
+        assert_eq!(record["phase"], json!("stuck"));
+
+        report(json!({"ref": "thread-1", "state": "ended"})).unwrap();
+        let stderr = w.host_once_stderr();
+        assert!(
+            stderr.contains("seat s-000001: its thread ended under it; waking a new one"),
+            "{stderr}"
+        );
+        assert!(w.log_text().contains("END ref=thread-1 seat=s-000001"));
+        assert!(!told.exists());
+        assert_eq!(w.trail_ref(), Value::Null);
+
+        w.host_once();
+        let wakes = w
+            .log_text()
+            .lines()
+            .filter(|l| l.starts_with("WAKE_NEW seat=s-000001"))
+            .count();
+        assert_eq!(wakes, 2, "{}", w.log_text());
+        assert_eq!(w.trail_ref(), json!("thread-1"));
+        assert!(told.exists());
+    }
+
     fn identity_world(tag: &str, cases: usize, mode: &str) -> World {
         let w = World::new(tag);
         write_agent(&w);
