@@ -35,6 +35,7 @@ test *args:
     scripts/explore-lock-test.sh
     scripts/test-plan-test.sh
     scripts/release-cut-test.sh
+    scripts/ci-lint-test.sh
     scripts/test.sh {{args}}
 
 # Deep explore uses TELAR_EXPLORE_WORKERS and one of the TELAR_EXPLORE_SLOTS locks.

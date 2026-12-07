@@ -20,3 +20,7 @@ release-please refuses to open a release PR while a merged release PR is still l
 - No release PR waits for a push to main. The PR a tick opens still merges on the next push to main whose `ci.yml` passed.
 - There is at most one release PR: release-please always uses its one branch, `release-please--branches--main--components--telar`. When a tick and a push run race to create it, one create call fails with 422 and the next run updates the same PR.
 - The tick still runs on `ubuntu-latest` with `GITHUB_TOKEN` alone, and its job still exits after a few API calls when release-please has nothing to change.
+
+## Amended
+
+[ADR 0063](0063-release-pr-mode-runs-on-one-serialized-path.md) amends §3. A tick runs the push run's procedure in the same concurrency group, and merges the open release PR when `ci.yml` passed on main's head and that commit is still main's head.
