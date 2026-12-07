@@ -58,6 +58,7 @@ release_group='release-${{ github.ref }}'
 release_pr_steps=()
 release_callers=()
 pr_openers=()
+merge_step_if="github.event_name == 'push' || github.event_name == 'schedule'"
 release_pr_if="\${{ !steps.pending.outputs.commit && (steps.gate.outputs.go == 'true' || github.event_name == 'schedule') }}"
 
 group_of() {
@@ -119,8 +120,8 @@ check_shared_release() {
 check_workflow_prs() {
   local ci="$dir/ci.yml" shared_file="$dir/release-pr.yml"
   if [ -e "$shared_file" ] && ! yq -o=json -I=0 '.' "$shared_file" |
-    jq -e '[.jobs[].steps[]? | (.run // "") | select(test("gh pr merge") and test("auto/") and test("--event workflow_dispatch") and test("gh workflow run ci\\.yml --repo \"\\$GITHUB_REPOSITORY\" --ref main"))] | length > 0' >/dev/null; then
-    fail "${shared_file#"$repo_root"/}" "keep the step that merges auto/ PRs on a green workflow_dispatch ci.yml run of their head and then dispatches ci.yml on main; workflow-opened PRs have no other merge path"
+    jq -e --arg cond "$merge_step_if" '[.jobs[] | select(has("if") | not) | .steps[]? | select(.name == "Merge green workflow-opened PRs" and .if == $cond) | (.run // "") | select(test("gh pr merge") and test("auto/") and test("--event workflow_dispatch") and test("gh workflow run ci\\.yml --repo \"\\$GITHUB_REPOSITORY\" --ref main"))] | length == 1' >/dev/null; then
+    fail "${shared_file#"$repo_root"/}" "keep one step 'Merge green workflow-opened PRs', in a job with no if, with its if exactly $merge_step_if, that merges auto/ PRs on a green workflow_dispatch ci.yml run of their head and then dispatches ci.yml on main; workflow-opened PRs have no other merge path"
   fi
   if [ "${#pr_openers[@]}" -gt 0 ] && [ "${#release_callers[@]}" -eq 0 ]; then
     fail "${pr_openers[*]}" "opens a PR, but no workflow calls $shared, which merges it; call it from release.yml"
