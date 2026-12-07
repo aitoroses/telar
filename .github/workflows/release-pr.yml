@@ -98,7 +98,9 @@ jobs:
             old="$(gh api "repos/$GITHUB_REPOSITORY/contents/.release-please-manifest.json?ref=main" -H 'Accept: application/vnd.github.raw+json' | jq -r '."."')"
             new="$(gh api "repos/$GITHUB_REPOSITORY/contents/.release-please-manifest.json?ref=$head" -H 'Accept: application/vnd.github.raw+json' | jq -r '."."')"
             mark() {
-              if [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$head/status" --jq '.statuses[] | select(.context == "release/major-needs-user") | .state + " " + .description')" != "$1 $2" ]; then
+              if ! now="$(gh api "repos/$GITHUB_REPOSITORY/commits/$head/status" --jq '.statuses[] | select(.context == "release/major-needs-user") | .state + " " + .description')"; then
+                echo "release: the release/major-needs-user status on $head could not be read; this run posts none" >>"$GITHUB_STEP_SUMMARY"
+              elif [ "$now" != "$1 $2" ]; then
                 gh api "repos/$GITHUB_REPOSITORY/statuses/$head" -f state="$1" -f context=release/major-needs-user -f description="$2" >/dev/null
               fi
             }

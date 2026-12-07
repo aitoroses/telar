@@ -87,7 +87,10 @@ case "$1 $2" in
         if [ "$head" -gt "$base" ]; then echo ahead; elif [ "$head" -lt "$base" ]; then echo behind; else echo identical; fi
         ;;
       api\ */contents/.release-please-manifest.json\?ref=*) cat "$state/manifest.${2##*ref=}" ;;
-      api\ */commits/*/status) jq -r "$(flag --jq)" "$state/combined" ;;
+      api\ */commits/*/status)
+        if [ -e "$state/fail.status" ]; then echo "gh: HTTP 503" >&2; exit 1; fi
+        jq -r "$(flag --jq)" "$state/combined"
+        ;;
       api\ */statuses/*)
         echo "status ${2##*/} $(flag -f | tr '\n' ' ')" >>"$state/calls"
         jq --arg s "$(flag -f | sed -n 's/^state=//p')" --arg c "$(flag -f | sed -n 's/^context=//p')" --arg d "$(flag -f | sed -n 's/^description=//p')" \
@@ -233,10 +236,15 @@ for bump in 1.2.0:2.0.0 0.25.0:1.0.0; do
   merge_again
   [ -z "$(calls)" ] || fail "L ($bump): the next tick on the unchanged held head, want no new status and no merge, got: $(calls)"
   [ "$(cat "$work/summary")" = "release: #7 $held" ] || fail "L ($bump): summary: $(cat "$work/summary")"
+  touch "$state/fail.status"
+  merge_again
+  [ -z "$(calls)" ] || fail "M ($bump): the status read failed on the next tick, want no new status and no merge, got: $(calls)"
+  [ "$(cat "$work/summary")" = "release: the release/major-needs-user status on $pr_head could not be read; this run posts none"$'\n'"release: #7 $held" ] ||
+    fail "M ($bump): summary: $(cat "$work/summary")"
 done
 release_pr 1.2.0 1.3.0
 [ "$(calls)" = "status $pr_head state=success context=release/major-needs-user description=v1.2.0 -> v1.3.0 keeps the major "$'\n'"merge 7 $pr_head" ] ||
   fail "K: a minor release PR, want a passing release/major-needs-user status, then a merge at its head, got: $(calls)"
 [ "$(cat "$work/output")" = "commit=$pr_merge" ] || fail "K: a merged minor release PR, want commit=$pr_merge, got: $(cat "$work/output")"
 
-echo "release cut: a tick dispatches a pending release once its parent's ci.yml is green, never on a pending or red parent, a running cut or a cut release, never deletes the cut ref of an overlapping or newer release, and a failed cleanup never blocks the dispatch; a release PR that changes the major is held with one failing release/major-needs-user status however many ticks see it, and a minor one merges"
+echo "release cut: a tick dispatches a pending release once its parent's ci.yml is green, never on a pending or red parent, a running cut or a cut release, never deletes the cut ref of an overlapping or newer release, and a failed cleanup never blocks the dispatch; a release PR that changes the major is held with one failing release/major-needs-user status however many ticks see it, none on a tick whose status read fails, and a minor one merges"
