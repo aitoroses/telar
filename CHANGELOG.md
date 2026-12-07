@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.1](https://github.com/aitoroses/telar/compare/v1.0.0...v1.0.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **release:** one reusable release workflow merges release PRs and workflow-opened PRs with GITHUB_TOKEN ([#430](https://github.com/aitoroses/telar/issues/430)) ([cb1a851](https://github.com/aitoroses/telar/commit/cb1a851fe4070d309246477f2e8ad5b6746cbba7))
+
 ## [1.0.0](https://github.com/aitoroses/telar/compare/v0.23.3...v1.0.0) (2026-12-07)
 
 
