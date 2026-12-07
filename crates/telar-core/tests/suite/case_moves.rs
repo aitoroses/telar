@@ -5,11 +5,11 @@ mod tests {
     use std::collections::BTreeMap;
     use telar_core::case::{
         CasePhase, DebtSubject, Engine, MoveProblem, OpenCaseRequest, ReplayError,
-        replay_from_store,
+        SendMessageRequest, replay_from_store,
     };
     use telar_core::protocol::{
-        CaseId, DataMap, InstallationSpec, ProtocolName, RoleName, StateName,
-        StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
+        CaseId, CheckId, DataMap, InstallationSpec, MessageKindName, ProtocolName, RoleName,
+        StateName, StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::{MemoryTrailStore, StoredEntry, StoredProvenance, TrailStore};
@@ -67,7 +67,16 @@ mod tests {
     }
 
     fn spec(data_fields: &Value, work: &Value, task: &Value) -> InstallationSpec {
-        let raw = json!({
+        spec_with(data_fields, work, task, |_| ())
+    }
+
+    fn spec_with(
+        data_fields: &Value,
+        work: &Value,
+        task: &Value,
+        tweak: impl FnOnce(&mut Value),
+    ) -> InstallationSpec {
+        let mut raw = json!({
             "format": "telar.spec/1",
             "name": "case-moves-test",
             "schemas": {
@@ -87,6 +96,7 @@ mod tests {
             "protocols": {"work": work, "task": task},
             "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}, "worker": {"by": "all"}}, "caps": {}, "grants": {}}
         });
+        tweak(&mut raw);
         let exact = parse_exact_json(&raw.to_string()).unwrap();
         StoredInstallationSpec::from_exact(exact).admit().unwrap()
     }
@@ -317,5 +327,91 @@ mod tests {
         assert_eq!(eng.snapshot(&case).unwrap().phase(), CasePhase::Closed);
         let world = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
         assert_eq!(world.cases(), &eng.snapshots());
+    }
+
+    #[test]
+    fn a_case_whose_state_is_final_in_the_adopted_protocol_stays_pinned() {
+        let (eng, _worker, case) = seeded();
+        let work = json!({
+            "states": ["begin", "open", "done"], "start": "begin", "final": ["open", "done"],
+            "data": "data", "children": ["task"],
+            "steps": [answer_step("go", "begin", "open", "Retry"), answer_step("finish", "begin", "done", "Done")]
+        });
+        let next = spec(&json!({}), &work, &task_protocol(&["open", "done"]));
+        assert_eq!(
+            pinned_problem(&eng, &next, &case),
+            MoveProblem::StateFinal {
+                state: StateName::new("open").unwrap()
+            }
+        );
+    }
+
+    #[test]
+    fn a_check_whose_field_argument_is_unset_keeps_the_case_pinned() {
+        let owner =
+            json!({"owner": {"schema": {"kind": "string", "nonEmpty": true}, "optional": true}});
+        let mut work = base_work();
+        work["steps"][1]["needs"].as_array_mut().unwrap().push(
+            json!({"kind": "check", "check": "owned", "args": {"owner": {"$field": "owner"}}}),
+        );
+        let next = spec_with(&owner, &work, &task_protocol(&["open", "done"]), |raw| {
+            raw["schemas"]["own"] = json!({"kind": "struct", "fields": {"owner": {"schema": {"kind": "string", "nonEmpty": true}}}});
+            raw["checks"] = json!({"owned": {"input": "own"}});
+        });
+        let (eng, _worker, case) = seeded();
+        assert_eq!(
+            pinned_problem(&eng, &next, &case),
+            MoveProblem::CheckArgs {
+                check: CheckId::new("owned").unwrap()
+            }
+        );
+    }
+
+    fn with_note_ack(ack: Value) -> impl FnOnce(&mut Value) {
+        move |raw| {
+            raw["schemas"]["msg"] = json!({"kind": "struct", "fields": {"text": {"schema": {"kind": "string", "nonEmpty": true}}}});
+            raw["messages"] =
+                json!({"note": {"payload": "msg", "template": "{{text}}", "ack": ack}});
+        }
+    }
+
+    #[test]
+    fn a_case_whose_open_receipt_changes_its_acknowledgement_stays_pinned() {
+        let read = json!({"kind": "read", "within": 10, "onMiss": [{"kind": "redeliver"}]});
+        let tasks = task_protocol(&["open", "done"]);
+        let first = spec_with(&json!({}), &base_work(), &tasks, with_note_ack(read));
+        let mut eng = Engine::new(
+            first,
+            MemoryTrailStore::new(),
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
+        )
+        .unwrap();
+        eng.bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
+            .unwrap();
+        let worker = eng
+            .bind_seat(RoleName::new("worker").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+        let work = ProtocolName::new("work").unwrap();
+        let case = eng.open_case(&work, BTreeMap::new()).unwrap().case_id;
+        eng.send_message(SendMessageRequest {
+            case_id: case.clone(),
+            seat_id: worker,
+            to_role: RoleName::new("lead").unwrap(),
+            message_kind: MessageKindName::new("note").unwrap(),
+            payload: json_obj(&json!({"text": "read me"})),
+        })
+        .unwrap();
+        assert_eq!(eng.open_receipts().len(), 1);
+        let none = json!({"kind": "none"});
+        let next = spec_with(&json!({}), &base_work(), &tasks, with_note_ack(none));
+        assert_eq!(
+            pinned_problem(&eng, &next, &case),
+            MoveProblem::ReceiptChanged {
+                kind: MessageKindName::new("note").unwrap()
+            }
+        );
     }
 }

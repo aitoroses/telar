@@ -8,7 +8,7 @@ use super::home::{CliEnv, InstallationHome, PauseState, RegisteredEntry, registe
 use super::host_runner::check_displaced_cleanup_routes;
 use super::installation::require_current_lock;
 use super::js_transport::JsTransport;
-use super::observers::verify_open_case_observers;
+use super::observers::{moved_check_refusals, verify_open_case_observers};
 use super::refusal::{cli_refusal, render_refusal};
 use super::release::CachePolicy;
 use super::runner_impl::verify_runner_route_on_transport;
@@ -292,12 +292,18 @@ fn check_trail_compatibility(
     };
     let observers = verify_open_case_observers(module, &opened);
     let stuck = stuck_cases(&opened.engine, &home.read_unobservable(err));
-    let moves = move_lines(&opened.engine, spec.cases());
+    let plan_moves = opened.engine.plan_moves(spec.cases());
+    let refused = moved_check_refusals(module, &opened, (&plan_moves.moves, spec.cases()));
     drop(close_plugins(&opened.plugins, err));
     let plan = plan.map_err(|e| ConfigFailure::Refused(e.to_refusal()))?;
     if let Some(refusal) = preflight?.or(observers?) {
         return Err(ConfigFailure::Refused(refusal));
     }
+    let moves = move_lines(
+        &opened.engine,
+        (plan_moves.moves, plan_moves.pinned),
+        (spec.cases(), &refused?),
+    );
     let stuck_lines = (stuck.into_iter())
         .filter(|s| !s.waits.is_empty())
         .map(|s| format!("STUCK {} {}", s.case, s.waits.join("; ")))

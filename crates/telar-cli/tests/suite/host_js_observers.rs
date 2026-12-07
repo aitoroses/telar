@@ -326,7 +326,10 @@ mod tests {
         w.install(&refusing);
         let check = w.telar().arg("check").assert().code(0);
         let check = String::from_utf8_lossy(&check.get_output().stdout).into_owned();
-        assert!(check.contains("MOVE c-000001 "), "{check}");
+        let line = check.lines().find(|l| l.starts_with("PINNED c-000001 "));
+        let line = line.unwrap_or_default();
+        assert!(line.contains("observer refuses check health.ok"), "{check}");
+        assert!(!check.contains("MOVE c-000001 "), "{check}");
         let view = w.host_once();
         let awaited = &view["awaitedChecks"][0];
         assert_eq!(

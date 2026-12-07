@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::case::{AwaitedCheck, CasePhase, Refusal};
 use telar_core::protocol::{
-    CaseId, CheckObserveDecl, DataMap, ExactJson, InstallationSpec, data_map_to_value,
+    CaseId, CasesSpec, CheckObserveDecl, DataMap, ExactJson, InstallationSpec, data_map_to_value,
 };
 use telar_js::VerifiedModule;
 use telar_powers::process::CallDeadline;
@@ -132,12 +132,12 @@ pub(super) fn verify_open_case_observers(
 pub(super) fn moved_check_refusals(
     module: &VerifiedModule,
     opened: &OpenedTrail,
-    cases: &[CaseId],
+    (cases, next): (&[CaseId], &CasesSpec),
 ) -> Result<BTreeMap<CaseId, String>, String> {
     let mut guard = OpenCaseGuard { module, open: None };
     let mut refused = BTreeMap::new();
     for case in cases {
-        for item in opened.engine.moved_awaited_checks(case) {
+        for item in opened.engine.moved_awaited_checks(case, next) {
             let Some(observe) = item.observe() else {
                 continue;
             };

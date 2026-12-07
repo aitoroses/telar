@@ -152,18 +152,20 @@ A `case-moved` fact moves one open case from the spec version it ran (`from`) to
 | No pending bound, action or effect | `the case has a pending bound, action or effect` |
 | Its protocol exists in the adopted spec | `protocol <p> is gone from the adopted spec` |
 | Its current state exists in the adopted protocol | `state <s> is gone from the adopted protocol` |
+| Its current state is not final in the adopted protocol | `state <s> is final in the adopted protocol` |
 | Its data validates against the adopted schema | `data invalid under the adopted schema: <problems>` |
 | Every protocol a children need of its outgoing steps names exists | `a need names protocol <p>, gone from the adopted spec` |
 | Every open message's kind exists | `open message kind <k> is gone from the adopted spec` |
+| Every open or withheld receipt keeps its acknowledgement | `the acknowledgement of open message kind <k> changes in the adopted spec` |
 | Its `for_role` exists | `role <r> is gone from the adopted spec` |
 | It still fits its open parent | `the adopted protocol does not fit parent <c>` |
 | Each open child still fits it | `open child <c> does not fit the adopted protocol` |
 | Every answer at its state resolves to an adopted step | `an answer of role <r> resolves to no adopted step` |
-| Every check its outgoing steps need is declared and its arguments validate | `check <c> args do not resolve under the adopted spec` |
+| Every check its outgoing steps need is declared, every field argument is set, and the arguments validate | `check <c> args do not resolve under the adopted spec` |
 
 Replay re-checks each condition and refuses a `case-moved` whose `from` is not the case's version or whose `to` is not the adopted version. A move keeps the case's bound counts, locked and reached bounds and rule version, recomputes its bound limits from the adopted protocol, and clears its recorded check observations.
 
-Before it moves a case, the host asks the installation's observers to admit the checks the moved case would await. A refusal keeps the case on its version, and the host records the reason in the home state file `case-pins.json`. Replay does not repeat that gate. A pinned case is retried on every pass. [`telar check`](cli.md#telar-check) previews the moves, and [`telar status`](cli.md#telar-status) lists the pinned cases.
+Before it moves a case, the host asks the installation's observers to admit the checks the moved case would await. A refusal keeps the case on its version, and the host records the reason in the home state file `case-pins.json`. Replay does not repeat that gate. A pinned case is retried on every pass. [`telar check`](cli.md#telar-check) previews the moves with the same observer gate, and [`telar status`](cli.md#telar-status) lists the pinned cases.
 
 ## Versioning
 

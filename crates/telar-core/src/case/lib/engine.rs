@@ -461,17 +461,17 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     #[must_use]
-    pub fn moved_awaited_checks(&self, case_id: &CaseId) -> Vec<AwaitedCheck> {
+    pub fn moved_awaited_checks(&self, case_id: &CaseId, next: &CasesSpec) -> Vec<AwaitedCheck> {
         let world = (self.reducer.artifacts(), self.reducer.table());
-        let Ok(moved) = moves::move_case(world, case_id, (&self.cases, &self.validators)) else {
+        let Ok(moved) = moves::move_case(world, case_id, (next, &self.validators)) else {
             return Vec::new();
         };
-        let Some(proto) = self.cases.protocols().get(moved.snapshot.protocol()) else {
+        let Some(proto) = next.protocols().get(moved.snapshot.protocol()) else {
             return Vec::new();
         };
         let mut evals = self.evaluators.borrow_mut();
         awaited_checks_for_record(
-            (&self.cases, proto),
+            (next, proto),
             self.reducer.table(),
             &moved,
             (&self.validators, &mut **evals),

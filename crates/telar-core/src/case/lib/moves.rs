@@ -5,8 +5,8 @@ use super::engine_stager::{StagedBatch, Stager};
 use super::table_apply::{join_display, resolve_args, validate_check_observation};
 use super::{CasePhase, CaseRecord, CaseTable, ReplayError};
 use crate::protocol::{
-    CaseId, CasesHash, CasesSpec, CheckId, MessageKindName, NeedSpec, ProtocolName, ProtocolSpec,
-    RoleName, StateName, ValidatorRegistry, validate_data_map,
+    ArgValue, CaseId, CasesHash, CasesSpec, CheckId, MessageKindName, NeedSpec, ProtocolName,
+    ProtocolSpec, RoleName, StateName, ValidatorRegistry, validate_data_map,
 };
 use crate::trail::Fact;
 use core::fmt;
@@ -20,9 +20,11 @@ pub enum MoveProblem {
     InFlight,
     ProtocolGone { protocol: ProtocolName },
     StateGone { state: StateName },
+    StateFinal { state: StateName },
     DataInvalid { problems: String },
     NeedProtocolGone { protocol: ProtocolName },
     MessageGone { kind: MessageKindName },
+    ReceiptChanged { kind: MessageKindName },
     RoleGone { role: RoleName },
     ParentMismatch { parent: CaseId },
     ChildMismatch { child: CaseId },
@@ -40,6 +42,15 @@ impl fmt::Display for MoveProblem {
             }
             Self::StateGone { state } => {
                 write!(f, "state {state} is gone from the adopted protocol")
+            }
+            Self::StateFinal { state } => {
+                write!(f, "state {state} is final in the adopted protocol")
+            }
+            Self::ReceiptChanged { kind } => {
+                write!(
+                    f,
+                    "the acknowledgement of open message kind {kind} changes in the adopted spec"
+                )
             }
             Self::DataInvalid { problems } => {
                 write!(f, "data invalid under the adopted schema: {problems}")
@@ -132,6 +143,11 @@ pub(super) fn move_problem(
             state: snap.state.clone(),
         });
     }
+    if proto.is_final(&snap.state) {
+        return Some(MoveProblem::StateFinal {
+            state: snap.state.clone(),
+        });
+    }
     let errs = validate_data_map(&proto.data_schema, &snap.data, next.schemas(), validators);
     if !errs.is_empty() {
         return Some(MoveProblem::DataInvalid {
@@ -139,6 +155,7 @@ pub(super) fn move_problem(
         });
     }
     names_problem(rec, (next, proto))
+        .or_else(|| receipt_problem(world, rec, next))
         .or_else(|| lineage_problem(world, rec, (next, proto)))
         .or_else(|| answer_problem(rec, (next, proto)))
         .or_else(|| check_problem(rec, (next, proto), validators))
@@ -205,6 +222,25 @@ fn names_problem(
         .map(|role| MoveProblem::RoleGone { role: role.clone() })
 }
 
+fn receipt_problem(
+    (artifacts, _): MoveWorld<'_>,
+    rec: &CaseRecord,
+    next: &CasesSpec,
+) -> Option<MoveProblem> {
+    let current = artifacts.get(&rec.snapshot.spec_version)?;
+    let protocol = &rec.snapshot.protocol;
+    rec.messages
+        .iter()
+        .filter(|m| matches!(m.ack_status, AckStatus::Open | AckStatus::Withheld))
+        .find(|m| {
+            current.effective_ack(protocol, &m.message_kind)
+                != next.effective_ack(protocol, &m.message_kind)
+        })
+        .map(|m| MoveProblem::ReceiptChanged {
+            kind: m.message_kind.clone(),
+        })
+}
+
 fn lineage_problem(
     (artifacts, table): MoveWorld<'_>,
     rec: &CaseRecord,
@@ -269,11 +305,19 @@ fn check_problem(
             let NeedSpec::Check { check, args, .. } = need else {
                 return None;
             };
+            let data = &rec.snapshot.data;
             let known = next.checks().contains_key(check);
-            let valid = resolve_args(args, &rec.snapshot.data).is_none_or(|resolved| {
+            let present = args.values().all(|arg| match arg {
+                ArgValue::Field(field) => data.contains_key(field),
+                ArgValue::Literal(_)
+                | ArgValue::Answer(_)
+                | ArgValue::Seat(_)
+                | ArgValue::Cause(_) => true,
+            });
+            let valid = resolve_args(args, data).is_none_or(|resolved| {
                 validate_check_observation(next, check, &resolved, validators).is_ok()
             });
-            (!(known && valid)).then(|| MoveProblem::CheckArgs {
+            (!(known && present && valid)).then(|| MoveProblem::CheckArgs {
                 check: check.clone(),
             })
         })

@@ -281,15 +281,46 @@ pub(super) fn checked_hook_verdict(
 type DeliveryParts<'a> = (&'a CaseId, &'a FactId, &'a SeatId, Attempt, SendVerdict);
 
 fn extract_delivery_parts(fact: &Fact) -> Option<DeliveryParts<'_>> {
-    if let Fact::MessageDelivered(d) = fact {
-        return Some((
+    match fact {
+        Fact::MessageDelivered(d) => Some((
             d.case_id(),
             d.message(),
             d.seat_id(),
             d.attempt(),
             SendVerdict::Allow,
-        ));
+        )),
+        Fact::MessageWithheld { .. } => withheld_parts(fact),
+        Fact::CaseOpened { .. }
+        | Fact::CaseMoved { .. }
+        | Fact::ClockAdvanced { .. }
+        | Fact::MessageRead { .. }
+        | Fact::MessageAcked { .. }
+        | Fact::AckMissed { .. }
+        | Fact::AckMissOpenRefused { .. }
+        | Fact::SeatBound { .. }
+        | Fact::SeatClosed { .. }
+        | Fact::RoleAvailabilityChanged { .. }
+        | Fact::AnswerRecorded { .. }
+        | Fact::AuthorizationRecorded { .. }
+        | Fact::MessageRecorded { .. }
+        | Fact::CaseDataRecorded { .. }
+        | Fact::BoundLimitReached { .. }
+        | Fact::BoundResolved { .. }
+        | Fact::CheckObserved { .. }
+        | Fact::StepTaken { .. }
+        | Fact::CaseClosed { .. }
+        | Fact::CaseCancelled { .. }
+        | Fact::ChildEnded { .. }
+        | Fact::ExtensionObserved(_)
+        | Fact::SpecAdopted { .. }
+        | Fact::RulesAdopted { .. }
+        | Fact::ActionRequested { .. }
+        | Fact::ActionCompleted { .. }
+        | Fact::WorkRecorded { .. } => None,
     }
+}
+
+fn withheld_parts(fact: &Fact) -> Option<DeliveryParts<'_>> {
     let Fact::MessageWithheld {
         case_id,
         message,
