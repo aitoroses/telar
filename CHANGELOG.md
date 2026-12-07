@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.0.0](https://github.com/aitoroses/telar/compare/v0.23.3...v1.0.0) (2026-12-07)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cli:** telar status prints text unless --json is given. A script that parses its output must pass --json.
+
+### Features
+
+* **cli:** telar status prints a text view by default ([#431](https://github.com/aitoroses/telar/issues/431)) ([75729d7](https://github.com/aitoroses/telar/commit/75729d797d1f4fe73395bfdfe2bfb416d6e7dff1))
+
 ## [0.23.3](https://github.com/aitoroses/telar/compare/v0.23.2...v0.23.3) (2026-12-07)
 
 
