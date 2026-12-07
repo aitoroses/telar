@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.23.1](https://github.com/aitoroses/telar/compare/v0.23.0...v0.23.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **core:** a child whose parent waits on it is not moved by the parent ([#423](https://github.com/aitoroses/telar/issues/423)) ([73efd0d](https://github.com/aitoroses/telar/commit/73efd0db34931d69ad8f7d2e520e31589962f52d))
+
 ## [0.23.0](https://github.com/aitoroses/telar/compare/v0.22.0...v0.23.0) (2026-12-06)
 
 
