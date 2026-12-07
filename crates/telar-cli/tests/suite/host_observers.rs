@@ -609,6 +609,11 @@ mod tests {
         h.telar().args(["host", "--once"]).assert().code(0);
 
         write_pull_inst(&h, &none, &[&pending, &none]);
+        let inst = h.config_dir.join("installation.ts");
+        let only_two = fs::read_to_string(&inst)
+            .unwrap()
+            .replace("n: t.string({ nonEmpty: true })", "n: t.enum([\"2\"])");
+        fs::write(&inst, only_two).unwrap();
         h.telar().arg("update").assert().success();
         write_pull_config(&h, &json!([case("1"), case("2")]));
         h.telar().args(["host", "--once"]).assert().code(0);

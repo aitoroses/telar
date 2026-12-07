@@ -5,6 +5,7 @@ use super::effects::{OpenDataProblem, admit_external_open_data};
 use super::engine::{Engine, NextCounters};
 use super::engine_errors::{BoundSeat, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability};
 use super::engine_stager::{HookGate, WorldCheck, check_recipients, opened_fact, pair_send_gate};
+use super::moves::stage_move;
 use super::replay::{
     apply_replay_batches, check_and_verify_batches_since, load_replay_artifacts_with,
 };
@@ -167,6 +168,26 @@ pub(super) fn adopt_spec<S: TrailStore, C: Clock>(
         engine.send_gate = updated_gate;
     }
     Ok(entries)
+}
+
+pub(super) fn move_cases<S: TrailStore, C: Clock>(
+    engine: &mut Engine<S, C>,
+    cases: &[CaseId],
+) -> Result<Vec<Entry>, EngineError> {
+    let Some(first) = cases.first() else {
+        return Ok(Vec::new());
+    };
+    if engine.reducer.adopted().map(|adopted| &adopted.cases) != Some(engine.cases.cases_hash()) {
+        return Err(EngineError::CaseMoveRefused {
+            case_id: first.as_str().to_owned(),
+            reason: String::from("the trail has adopted no version to move to"),
+        });
+    }
+    let mut staged = engine.begin_batch()?;
+    for case_id in cases {
+        stage_move(&mut engine.stager(), &mut staged, case_id)?;
+    }
+    engine.commit_batch(staged)
 }
 
 pub(super) fn append_adoption<S: TrailStore, C: Clock>(

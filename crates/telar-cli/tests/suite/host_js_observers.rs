@@ -319,6 +319,31 @@ mod tests {
     }
 
     #[test]
+    fn an_observer_that_refuses_the_moved_check_keeps_the_case_pinned_with_its_reason() {
+        let w = open_case_under_spec_a("js-observer-move-refused");
+        let mut refusing = NEEDS_AT.to_vec();
+        refusing.push(REFUSES_AT_API);
+        w.install(&refusing);
+        let check = w.telar().arg("check").assert().code(0);
+        let check = String::from_utf8_lossy(&check.get_output().stdout).into_owned();
+        assert!(check.contains("MOVE c-000001 "), "{check}");
+        let view = w.host_once();
+        let awaited = &view["awaitedChecks"][0];
+        assert_eq!(
+            awaited["args"],
+            serde_json::json!({"repo": "api"}),
+            "{view}"
+        );
+        let status = w.telar().arg("status").assert().code(0);
+        let status = String::from_utf8_lossy(&status.get_output().stdout).into_owned();
+        let row = status.lines().skip_while(|l| *l != "pinned cases").nth(1);
+        let row = row.unwrap_or_default();
+        assert!(row.contains("c-000001"), "{status}");
+        assert!(row.contains("observer refuses check health.ok"), "{status}");
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
     fn check_refuses_an_undeclared_observer_and_bad_params() {
         let unknown = World::new(
             "js-observer-unknown",

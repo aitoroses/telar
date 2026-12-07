@@ -32,6 +32,8 @@ pub(super) struct Unobservable {
 
 pub(super) type UnobservableMap = BTreeMap<String, Unobservable>;
 
+pub(super) type CasePins = BTreeMap<String, String>;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct HostLastError {
@@ -124,6 +126,7 @@ pub(super) const HOST_LOCK: &str = "host.lock";
 pub(super) const CHECK_ERRORS: &str = "check-errors.json";
 pub(super) const CHECK_UNOBSERVABLE: &str = "check-unobservable.json";
 pub(super) const SEAT_KEY_ERRORS: &str = "seat-key-errors.json";
+pub(super) const CASE_PINS: &str = "case-pins.json";
 const HOST_META: &str = "host.json";
 const HOST_META_LOCK: &str = "host.json.lock";
 const HOST_META_LOCK_RETRIES: u32 = 200;
@@ -606,6 +609,16 @@ impl InstallationHome {
             drop(writeln!(
                 err,
                 "NOTE: {CHECK_UNOBSERVABLE} is unreadable and read as empty ({e})"
+            ));
+            BTreeMap::new()
+        })
+    }
+
+    pub(super) fn read_case_pins(&self, err: &mut impl Write) -> CasePins {
+        self.read_state_map(CASE_PINS).unwrap_or_else(|e| {
+            drop(writeln!(
+                err,
+                "NOTE: {CASE_PINS} is unreadable and read as empty ({e})"
             ));
             BTreeMap::new()
         })

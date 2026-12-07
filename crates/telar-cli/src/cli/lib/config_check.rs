@@ -1,3 +1,4 @@
+use super::case_moves::move_lines;
 use super::configuration::{
     ConfigFailure, ScenarioPlugins, admitted_config_with, check_refusal, installation_call, refused,
 };
@@ -291,6 +292,7 @@ fn check_trail_compatibility(
     };
     let observers = verify_open_case_observers(module, &opened);
     let stuck = stuck_cases(&opened.engine, &home.read_unobservable(err));
+    let moves = move_lines(&opened.engine, spec.cases());
     drop(close_plugins(&opened.plugins, err));
     let plan = plan.map_err(|e| ConfigFailure::Refused(e.to_refusal()))?;
     if let Some(refusal) = preflight?.or(observers?) {
@@ -299,6 +301,7 @@ fn check_trail_compatibility(
     let stuck_lines = (stuck.into_iter())
         .filter(|s| !s.waits.is_empty())
         .map(|s| format!("STUCK {} {}", s.case, s.waits.join("; ")))
+        .chain(moves)
         .collect();
     Ok((format_adoption_delta(&plan), stuck_lines))
 }

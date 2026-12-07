@@ -1,4 +1,5 @@
 mod blind_seats;
+mod case_moves;
 mod cases_ended;
 mod check_expect;
 mod compile_fail;

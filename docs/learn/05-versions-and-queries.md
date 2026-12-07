@@ -24,7 +24,7 @@ The `process` and `files` [powers](04-world-and-powers.md#powers-and-grants) may
 
 A **version** is one state of an [installation](01-why-telar.md#installation)'s spec, named by the SHA-256 content hash of its canonical JSON, split into two parts ([ADR 0008](../adr/0008-a-version-is-a-content-hash-and-open-cases-end-on-theirs.md), [ADR 0009](../adr/0009-a-version-has-a-cases-part-and-a-roster-part.md)):
 
-- **Cases part** ([protocols](01-why-telar.md#protocol), [classes](02-protocols-and-needs.md#class), [schemas](02-protocols-and-needs.md#schema), [effects](02-protocols-and-needs.md#effect)): every fact on the [trail](01-why-telar.md#trail) carries its cases hash, and an open [case](01-why-telar.md#case) stays pinned to the cases version it started on until it closes.
+- **Cases part** ([protocols](01-why-telar.md#protocol), [classes](02-protocols-and-needs.md#class), [schemas](02-protocols-and-needs.md#schema), [effects](02-protocols-and-needs.md#effect)): every fact on the [trail](01-why-telar.md#trail) carries its cases hash. An open [case](01-why-telar.md#case) runs the cases version it started on until it can move to the adopted version: [`telar host`](../reference/cli.md#telar-host) moves it, with one `case-moved` fact, as soon as the move is total, and leaves it pinned with the reason otherwise ([Case moves](../reference/trail.md#case-moves)).
 - **Roster part** (seating, caps, and [grants](04-world-and-powers.md#powers-and-grants)): applies to every open case at once so revoking a grant or changing a seat reaches active work immediately.
 
 An installation's optional live `rules` sit outside both hashes so every case sees the current rules immediately; see [Trail](../reference/trail.md#storage-and-tables) for how rules are persisted.
@@ -39,7 +39,7 @@ A migration must be total or it is refused, and it is removed once no open case 
 
 **Adoption** makes a [version](#version) govern new [cases](01-why-telar.md#case) by recording `spec-adopted` on the [trail](01-why-telar.md#trail) ([ADR 0008](../adr/0008-a-version-is-a-content-hash-and-open-cases-end-on-theirs.md)).
 
-Reverting an adoption sends new cases back to the previous version without needing a backward [migration](#migration), because open cases follow [version](#version) pinning. For automatic adoption on file changes and compatibility checks with [`telar host`](../reference/cli.md#telar-host) and [`telar check`](../reference/cli.md#telar-check), see [Live reload and auto-adoption](../reference/host.md#live-reload-and-auto-adoption).
+Reverting an adoption sends new cases back to the previous version without needing a backward [migration](#migration), because a case moves forward only, to the adopted [version](#version). For automatic adoption on file changes and compatibility checks with [`telar host`](../reference/cli.md#telar-host) and [`telar check`](../reference/cli.md#telar-check), see [Live reload and auto-adoption](../reference/host.md#live-reload-and-auto-adoption).
 
 ## Query
 

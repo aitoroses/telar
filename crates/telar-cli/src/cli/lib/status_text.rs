@@ -1,5 +1,8 @@
+use super::case_moves::pinned_rows;
 use super::draft::{TrailMode, close_plugins, open_trail_from};
-use super::home::{InstallationHome, RegisteredEntry, RegisteredInstance, UnobservableMap};
+use super::home::{
+    CasePins, InstallationHome, RegisteredEntry, RegisteredInstance, UnobservableMap,
+};
 use super::host::mint_clock_power;
 use super::installation::locked_hashes;
 use super::plugins::InstallationSource;
@@ -37,6 +40,7 @@ pub(super) struct InstanceText {
 struct Body {
     stuck: Vec<Row>,
     stuck_cases: Vec<Row>,
+    pinned: Vec<Row>,
     waiting: Vec<Row>,
     standing: usize,
     working: Vec<Row>,
@@ -101,14 +105,15 @@ fn read_body(reg: &RegisteredInstance, now_ms: i64, err: &mut impl Write) -> Res
         InstallationSource::None,
     )?;
     let unobservable = reg.home.read_unobservable(err);
-    let body = body(&opened.engine, (&reg.home, &unobservable), now_ms);
+    let pins = reg.home.read_case_pins(err);
+    let body = body(&opened.engine, (&reg.home, &unobservable, &pins), now_ms);
     close_plugins(&opened.plugins, err).map_err(|e| e.to_string())?;
     body
 }
 
 fn body(
     engine: &TrailEngine,
-    (home, unobservable): (&InstallationHome, &UnobservableMap),
+    (home, unobservable, pins): (&InstallationHome, &UnobservableMap, &CasePins),
     now_ms: i64,
 ) -> Result<Body, String> {
     let cases = Cases {
@@ -143,9 +148,22 @@ fn body(
             [vec![id], cases.where_now(&stuck.case), vec![why]].concat()
         })
         .collect();
+    let pinned = (pinned_rows(engine, pins).into_iter())
+        .map(|row| {
+            let short = row.version.as_str().chars().take(12).collect();
+            let place = cases.where_now(&row.case).into_iter().take(2);
+            [
+                vec![row.case.as_str().to_owned()],
+                place.collect(),
+                vec![short, row.why],
+            ]
+            .concat()
+        })
+        .collect();
     Ok(Body {
         stuck,
         stuck_cases,
+        pinned,
         ..owed(engine, &cases)
     })
 }
@@ -274,6 +292,9 @@ fn render_block(item: &InstanceText) -> String {
     if !body.stuck_cases.is_empty() {
         section(&mut lines, "stuck cases", &body.stuck_cases);
     }
+    if !body.pinned.is_empty() {
+        section(&mut lines, "pinned cases", &body.pinned);
+    }
     section(&mut lines, "waiting on you", &body.waiting);
     if body.standing > 0 {
         lines.push(format!("  + {} standing", body.standing));
@@ -359,6 +380,7 @@ mod tests {
         let opened_at = entered_at(opened.engine.store()).unwrap()["c-000002"];
         let now_ms = opened_at.checked_add(after_ms).unwrap();
         let none = super::UnobservableMap::new();
+        let no_pins = super::CasePins::new();
         let item = InstanceText {
             instance: String::from("acme"),
             host: HostState {
@@ -370,7 +392,7 @@ mod tests {
                 last_error: None,
             },
             imports: vec![String::from("acme/team-kit@v0.24.0")],
-            body: Some(body(&opened.engine, (&home, &none), now_ms).unwrap()),
+            body: Some(body(&opened.engine, (&home, &none, &no_pins), now_ms).unwrap()),
         };
         render_status_text(&[item])
     }

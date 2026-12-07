@@ -5,6 +5,7 @@ use super::computed::{
 };
 use super::delivery::{apply_delivery_fact, apply_hook_observed};
 use super::effects::ChildOpenPolicy;
+use super::moves::apply_case_moved;
 use super::needs::{NeedInputs, UsedNeeds, cases_awaiting, children_awaiting_parent, eval_need};
 use super::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
 use super::rule_version::RuleVersion;
@@ -349,12 +350,12 @@ fn touched_cases(table: &CaseTable, fact: &Fact) -> Vec<CaseId> {
             .into_iter()
             .flatten()
             .collect(),
-        Fact::StepTaken { case_id, .. } | Fact::CaseDataRecorded { case_id, .. } => {
-            [Some(case_id.clone()), parent_of(case_id)]
-                .into_iter()
-                .flatten()
-                .collect()
-        }
+        Fact::StepTaken { case_id, .. }
+        | Fact::CaseDataRecorded { case_id, .. }
+        | Fact::CaseMoved { case_id, .. } => [Some(case_id.clone()), parent_of(case_id)]
+            .into_iter()
+            .flatten()
+            .collect(),
         Fact::ChildEnded { parent_case_id, .. } => vec![parent_case_id.clone()],
         Fact::CheckObserved { case_id, .. }
         | Fact::AnswerRecorded { case_id, .. }
@@ -399,6 +400,9 @@ fn apply_fact_to_table(
 ) -> Result<(), ReplayError> {
     match fact {
         Fact::SpecAdopted { .. } => Ok(()),
+        Fact::CaseMoved { .. } => {
+            apply_case_moved((artifacts, table), (spec, policy.adopted), fact, seams.0)
+        }
         Fact::RulesAdopted { .. } => Err(ReplayError::InvalidAdoption {
             reason: String::from("rules-adopted shares its batch with other facts"),
         }),

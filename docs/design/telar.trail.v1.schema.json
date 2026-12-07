@@ -39,7 +39,7 @@
         "id": {"$ref": "#/$defs/fact_id"},
         "at_ms": {"type": "integer", "description": "Engine clock time, Unix milliseconds."},
         "kind": {"enum": [
-          "spec-adopted", "rules-adopted", "case-opened", "seat-bound", "seat-closed", "role-availability-changed",
+          "spec-adopted", "rules-adopted", "case-moved", "case-opened", "seat-bound", "seat-closed", "role-availability-changed",
           "answer-recorded", "authorization-recorded", "message-recorded", "message-delivered",
           "message-withheld", "case-data-recorded", "bound-limit-reached", "bound-resolved",
           "check-observed", "step-taken", "case-closed", "case-cancelled", "child-ended",
@@ -56,6 +56,7 @@
       "oneOf": [
         {"properties": {"kind": {"const": "spec-adopted"}, "case_id": {"type": "null"}, "payload": {"$ref": "#/$defs/spec-adopted"}}},
         {"properties": {"kind": {"const": "rules-adopted"}, "case_id": {"type": "null"}, "payload": {"$ref": "#/$defs/rules-adopted"}}},
+        {"properties": {"kind": {"const": "case-moved"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/case-moved"}}},
         {"properties": {"kind": {"const": "case-opened"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/case-opened"}}},
         {"properties": {"kind": {"const": "seat-bound"}, "payload": {"$ref": "#/$defs/seat-bound"}}},
         {"properties": {"kind": {"const": "seat-closed"}, "case_id": {"type": "null"}, "payload": {"$ref": "#/$defs/seat-closed"}}},
@@ -114,6 +115,16 @@
       "description": "The live rules change to the rules_artifacts row with this hash.",
       "properties": {
         "rules": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "case-moved": {
+      "type": "object", "additionalProperties": false,
+      "required": ["case_id", "from", "to"],
+      "description": "An open case moves from the spec version it ran to the adopted version (ADR 0008). The fact's spec_version is `to`.",
+      "properties": {
+        "case_id": {"$ref": "#/$defs/case_id"},
+        "from": {"$ref": "#/$defs/sha256"},
+        "to": {"$ref": "#/$defs/sha256"}
       }
     },
     "case-opened": {

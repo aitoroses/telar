@@ -1,5 +1,6 @@
 mod actions;
 mod build;
+mod case_moves;
 mod config;
 mod config_check;
 mod config_imports;

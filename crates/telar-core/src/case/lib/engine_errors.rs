@@ -50,6 +50,8 @@ pub struct SendMessageRequest {
 pub enum EngineError {
     #[error("spec adoption refused: {reason}")]
     AdoptionRefused { reason: String },
+    #[error("case move refused for {case_id}: {reason}")]
+    CaseMoveRefused { case_id: String, reason: String },
     #[error("trail store error: {0}")]
     Store(#[from] StoreError),
     #[error("replay error: {0}")]
@@ -205,6 +207,7 @@ impl EngineError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::AdoptionRefused { .. } => "ADOPTION_REFUSED",
+            Self::CaseMoveRefused { .. } => "CASE_MOVE_REFUSED",
             Self::Store(_) => "STORE_ERROR",
             Self::Replay(_) => "REPLAY_ERROR",
             Self::UnknownProtocol { .. } => "UNKNOWN_PROTOCOL",
@@ -259,6 +262,7 @@ impl EngineError {
             | Self::OpenChildrenRemain { guide, .. }
             | Self::UnsatisfiedNeed { guide, .. } => guide.as_deref(),
             Self::AdoptionRefused { .. }
+            | Self::CaseMoveRefused { .. }
             | Self::Store(_)
             | Self::Replay(_)
             | Self::UnknownProtocol { .. }

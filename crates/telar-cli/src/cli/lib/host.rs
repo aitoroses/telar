@@ -1,4 +1,5 @@
 use super::actions::execute_pending_actions;
+use super::case_moves::move_pinned_cases;
 use super::config::{HostConfig, SeatingMode, parse_host_config_from_value};
 use super::configuration::admit_config_for_host;
 use super::context::refuse_seat_host;
@@ -367,6 +368,7 @@ fn execute_opened_pass(
     (reports, err): (&mut SourceReports, &mut impl Write),
 ) -> Result<(), String> {
     auto_adopt_spec(opened, config, home)?;
+    move_pinned_cases(opened, config, home)?;
     let attempted_displaced = close_displaced_seats(opened, config, home, &mut *err)?;
     let seats = prepare_pass_state(opened, config, home, (reports, &mut *err))?;
     run_seat_nudge_pass(config, home, (opened, &mut *err), &seats)?;

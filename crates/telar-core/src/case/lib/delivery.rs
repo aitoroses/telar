@@ -281,56 +281,34 @@ pub(super) fn checked_hook_verdict(
 type DeliveryParts<'a> = (&'a CaseId, &'a FactId, &'a SeatId, Attempt, SendVerdict);
 
 fn extract_delivery_parts(fact: &Fact) -> Option<DeliveryParts<'_>> {
-    match fact {
-        Fact::MessageDelivered(d) => Some((
+    if let Fact::MessageDelivered(d) = fact {
+        return Some((
             d.case_id(),
             d.message(),
             d.seat_id(),
             d.attempt(),
             SendVerdict::Allow,
-        )),
-        Fact::MessageWithheld {
-            case_id,
-            message,
-            seat_id,
-            attempt,
-            reason,
-        } => Some((
-            case_id,
-            message,
-            seat_id,
-            *attempt,
-            SendVerdict::Deny {
-                reason: reason.clone(),
-            },
-        )),
-        Fact::CaseOpened { .. }
-        | Fact::ClockAdvanced { .. }
-        | Fact::MessageRead { .. }
-        | Fact::MessageAcked { .. }
-        | Fact::AckMissed { .. }
-        | Fact::AckMissOpenRefused { .. }
-        | Fact::SeatBound { .. }
-        | Fact::SeatClosed { .. }
-        | Fact::RoleAvailabilityChanged { .. }
-        | Fact::AnswerRecorded { .. }
-        | Fact::AuthorizationRecorded { .. }
-        | Fact::MessageRecorded { .. }
-        | Fact::CaseDataRecorded { .. }
-        | Fact::BoundLimitReached { .. }
-        | Fact::BoundResolved { .. }
-        | Fact::CheckObserved { .. }
-        | Fact::StepTaken { .. }
-        | Fact::CaseClosed { .. }
-        | Fact::CaseCancelled { .. }
-        | Fact::ChildEnded { .. }
-        | Fact::ExtensionObserved(_)
-        | Fact::SpecAdopted { .. }
-        | Fact::RulesAdopted { .. }
-        | Fact::ActionRequested { .. }
-        | Fact::ActionCompleted { .. }
-        | Fact::WorkRecorded { .. } => None,
+        ));
     }
+    let Fact::MessageWithheld {
+        case_id,
+        message,
+        seat_id,
+        attempt,
+        reason,
+    } = fact
+    else {
+        return None;
+    };
+    Some((
+        case_id,
+        message,
+        seat_id,
+        *attempt,
+        SendVerdict::Deny {
+            reason: reason.clone(),
+        },
+    ))
 }
 
 pub(super) fn apply_delivery_fact(
