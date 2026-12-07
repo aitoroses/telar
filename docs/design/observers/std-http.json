@@ -72,6 +72,48 @@
     ]
   },
   {
+    "observer": "telar.std/observe/github-checks/1",
+    "params": {
+      "repo": { "$check": "repo" },
+      "head": { "$check": "head" },
+      "startupRetries": 1,
+      "byRepo": { "api": { "owner": "acme", "name": "api", "required": ["build"] } }
+    },
+    "cases": [
+      {
+        "check": "ci.green",
+        "args": { "repo": "api", "head": "c7da5640c7da5640c7da5640c7da5640c7da5640" },
+        "network": [
+          { "path": "/repos/acme/api/commits/c7da5640c7da5640c7da5640c7da5640c7da5640/check-runs", "status": 200, "body": { "check_runs": [] } },
+          { "path": "/repos/acme/api/commits/c7da5640c7da5640c7da5640c7da5640c7da5640/status", "status": 200, "body": { "statuses": [] } },
+          { "path": "/repos/acme/api/actions/runs", "status": 200, "body": { "total_count": 1, "workflow_runs": [
+            { "id": 501, "name": "ci", "path": ".github/workflows/ci.yml", "event": "pull_request", "workflow_id": 7, "head_sha": "c7da5640c7da5640c7da5640c7da5640c7da5640", "run_attempt": 1, "status": "completed", "conclusion": "startup_failure", "html_url": "https://github.com/acme/api/actions/runs/501" }
+          ] } }
+        ],
+        "ok": null
+      },
+      {
+        "check": "ci.green",
+        "args": { "repo": "api", "head": "c7da5640c7da5640c7da5640c7da5640c7da5640" },
+        "network": [
+          { "path": "/repos/acme/api/commits/c7da5640c7da5640c7da5640c7da5640c7da5640/check-runs", "status": 200, "body": { "check_runs": [] } },
+          { "path": "/repos/acme/api/commits/c7da5640c7da5640c7da5640c7da5640c7da5640/status", "status": 200, "body": { "statuses": [] } },
+          { "path": "/repos/acme/api/actions/runs", "status": 200, "body": { "total_count": 2, "workflow_runs": [
+            { "id": 501, "name": "ci", "path": ".github/workflows/ci.yml", "event": "pull_request", "workflow_id": 7, "head_sha": "c7da5640c7da5640c7da5640c7da5640c7da5640", "run_attempt": 1, "status": "completed", "conclusion": "startup_failure", "html_url": "https://github.com/acme/api/actions/runs/501" },
+            { "id": 502, "name": "ci", "path": ".github/workflows/ci.yml", "event": "pull_request", "workflow_id": 7, "head_sha": "c7da5640c7da5640c7da5640c7da5640c7da5640", "run_attempt": 1, "status": "completed", "conclusion": "startup_failure", "html_url": "https://github.com/acme/api/actions/runs/502" }
+          ] } }
+        ],
+        "ok": false,
+        "evidence": {
+          "refs": [
+            { "kind": "workflow-run", "id": "501", "url": "https://github.com/acme/api/actions/runs/501" },
+            { "kind": "workflow-run", "id": "502", "url": "https://github.com/acme/api/actions/runs/502" }
+          ]
+        }
+      }
+    ]
+  },
+  {
     "observer": "telar.std/observe/http-status/1",
     "params": {
       "project": { "$check": "project" },

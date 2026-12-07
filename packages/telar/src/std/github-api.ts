@@ -351,6 +351,59 @@ export function fetchCommitPulls(
   );
 }
 
+/** One GitHub list endpoint: its name in errors, the key of its list, and the URL of a page. */
+export interface GithubListPages {
+  readonly endpoint: string;
+  readonly listKey: string;
+  readonly itemLabel: string;
+  readonly pageUrl: (query: string) => string;
+}
+
+/** Every item of a GitHub list endpoint, read 100 per page up to 10 pages, held to `total_count`. */
+export function fetchAllPages(powers: WorldPowers, list: GithubListPages): readonly unknown[] {
+  const { endpoint, listKey, itemLabel } = list;
+  const all: unknown[] = [];
+  let expectedTotal: number | undefined;
+  for (let page = 1; page <= MAX_GITHUB_PAGES; page++) {
+    const doc = getGithubJsonObject(
+      powers,
+      list.pageUrl(`per_page=${String(GITHUB_PAGE_SIZE)}&page=${String(page)}`),
+    );
+    const items: unknown = doc[listKey];
+    if (!Array.isArray(items)) {
+      throw new ObserverError(
+        "GITHUB_API_ERROR",
+        `GitHub ${endpoint} page ${String(page)} returned non-array "${listKey}"`,
+      );
+    }
+    const pageTotal =
+      typeof doc["total_count"] === "number" && Number.isFinite(doc["total_count"])
+        ? doc["total_count"]
+        : undefined;
+    if (pageTotal !== undefined) expectedTotal = pageTotal;
+    const totalCount = pageTotal ?? expectedTotal;
+    if (items.length === 0) {
+      if (totalCount !== undefined && all.length < totalCount) {
+        throw new ObserverError(
+          "GITHUB_API_ERROR",
+          `GitHub ${endpoint} page ${String(page)} returned empty "${listKey}" with ${String(all.length)}/${String(totalCount)} ${itemLabel} fetched`,
+        );
+      }
+      return all;
+    }
+    for (const item of items as readonly unknown[]) all.push(item);
+    if (totalCount !== undefined) {
+      if (all.length >= totalCount) return all;
+    } else if (items.length < GITHUB_PAGE_SIZE) {
+      return all;
+    }
+  }
+  throw new ObserverError(
+    "GITHUB_API_ERROR",
+    `GitHub ${endpoint} pagination exceeded ${String(MAX_GITHUB_PAGES)} pages (${String(all.length)} ${itemLabel} fetched)`,
+  );
+}
+
 export function getGithubJson(
   powers: WorldPowers,
   url: string,

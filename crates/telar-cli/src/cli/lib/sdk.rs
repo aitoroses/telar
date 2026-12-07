@@ -151,6 +151,14 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../packages/telar/src/std/github-api.ts"),
     ),
     (
+        "std/github-restart-runs.ts",
+        include_str!("../../../../../packages/telar/src/std/github-restart-runs.ts"),
+    ),
+    (
+        "std/github-runs.ts",
+        include_str!("../../../../../packages/telar/src/std/github-runs.ts"),
+    ),
+    (
         "std/iso-utc.ts",
         include_str!("../../../../../packages/telar/src/std/iso-utc.ts"),
     ),
@@ -169,6 +177,10 @@ const SDK_FILES: &[(&str, &str)] = &[
     (
         "std/observe-github-pull.ts",
         include_str!("../../../../../packages/telar/src/std/observe-github-pull.ts"),
+    ),
+    (
+        "std/observe-github-unstarted.ts",
+        include_str!("../../../../../packages/telar/src/std/observe-github-unstarted.ts"),
     ),
     (
         "std/observe-http-status.ts",

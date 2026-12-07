@@ -107,6 +107,32 @@ Returns `{ fetched: string, stdout: string }`.
 
 Returns an array of `{ file: string, count: number }`.
 
+### telar.std/action/github-restart-runs/1
+
+`githubRestartRuns(params?)` from `telar/std` makes this action, run in the installation; list what it returns in `defineInstallation({ actions })`. It restarts exactly the workflows [`github-unstarted/1`](observers.md#telarstdobservegithub-unstarted1) owes a restart at `head`: by the [startup failure read](observers.md#startup-failures), their latest run never started, at most `startupRetries` times, and not at or before `after`. A workflow past its budget is never restarted, since `github-checks/1` already answers `ok: false` for it. Give the action the same `exclude` and `startupRetries` as the step's checks, and the same `after`.
+
+For each owed workflow it sends `POST /repos/{repo}/actions/runs/{id}/rerun`. When GitHub refuses that rerun with `403` or `422` and the run's event is `pull_request` or `pull_request_target`, it closes and reopens the pull request the run names in its `pull_requests` (`PATCH /repos/{repo}/pulls/{number}` to `closed`, then `open`), once per pull request. It first reads `/pulls/{number}` and needs it open with its head at the commit. When the run names no pull request (as for a pull request from a fork), several, or one that is closed or has moved on, it refuses with `PULL_REQUEST_UNRESOLVED` and touches no pull request. It sends every rerun first and resolves the pull request of every refused one before it closes any, so one unresolved fallback leaves every pull request as it was.
+
+Once a run is rerun, its latest attempt has started, so a second call returns `restarted: []` and writes nothing. A reopen has a gap: the old run stays the latest until GitHub lists the run the reopen starts, and a call in that gap reopens the pull request again. Bound the step that calls the action, so a repeat reaches someone instead of looping.
+
+| Param | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `apiScheme` | `"http"` or `"https"` | `"https"` | GitHub API scheme |
+| `apiAuthority` | string | `"api.github.com"` | GitHub API host and port |
+| `exclude` | string[] | `[]` | Workflow names or paths never restarted, as in `github-checks/1`'s `exclude` |
+| `startupRetries` | non-negative integer | `1` | Restarts per workflow at a commit, as in `github-checks/1`'s `startupRetries` |
+
+| Argument | Type | Required | Default | Notes |
+| --- | --- | --- | --- | --- |
+| `repo` | string | Yes | none | `owner/name`; anything else refuses with `INVALID_INPUT` |
+| `head` | string | Yes | none | Hex commit sha; a short sha restarts nothing |
+| `at` | `"head"` or `"merge-commit"` | No | `"head"` | With `"merge-commit"`, restarts the runs at the merge commit of the merged pull request with that head, and nothing before it merges |
+| `after` | string | No | none | ISO-8601 timestamp; a run last updated at or before it is stale and not restarted. An invalid one refuses with `INVALID_INPUT` |
+
+Returns `{ restarted: { runId: string, how: "rerun" \| "reopen", pull?: string }[] }`. Invalid params throw `INVALID_ACTION` when `githubRestartRuns` is called. A GitHub error status other than a refused `pull_request` rerun records `GITHUB_API_ERROR`.
+
+It needs `network` grants on `roster.grants["telar.std"]` for `GET` and for `POST` and `PATCH` under `/repos/{owner}/{name}/`. On `https://api.github.com` the host sends the same token as `github-checks/1` (`GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth token`), which needs the `actions: write` and `pull_requests: write` permissions.
+
 ## Error codes
 
 When an action fails or is refused, `telar host` records `action-completed` with `ok: false`, a `code`, and `{ message }` in `output`. The code an installation action throws with `ActionError` is recorded as it is.
@@ -125,6 +151,8 @@ When an action fails or is refused, `telar host` records `action-completed` with
 | `SECRET_ERROR` | Environment variable named by `env:NAME` contains invalid control characters |
 | `NETWORK_ERROR` | HTTP transport failed |
 | `GIT_COMMAND_FAILED` | `git` exited non-zero or returned unexpected output |
+| `GITHUB_API_ERROR` | GitHub answered a request of `github-restart-runs/1` with an error status |
+| `PULL_REQUEST_UNRESOLVED` | GitHub refused a `pull_request` rerun and the run names no single open pull request at the commit to reopen |
 
 ## Example
 
@@ -325,3 +353,33 @@ Narrowed [`Action`](#action) with a required `run` implementation, returned by [
 import { stdActions, type StdActions } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof stdActions, StdActions> = true;
 ```
 Frozen `telar/std` bundle exposing the standard actions specified in [std actions](#std-actions). See [Action](../learn/02-protocols-and-needs.md#action) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
+
+### `githubRestartRuns`
+```ts
+import { githubRestartRuns, type GithubRestartRunsAction, type GithubRestartRunsParams } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof githubRestartRuns, (params?: GithubRestartRunsParams) => GithubRestartRunsAction> = true;
+```
+Makes the [`github-restart-runs/1`](#telarstdactiongithub-restart-runs1) action for one GitHub API location. See [Action](../learn/02-protocols-and-needs.md#action).
+
+### `GITHUB_RESTART_RUNS_ACTION_ID`
+```ts
+import { GITHUB_RESTART_RUNS_ACTION_ID } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof GITHUB_RESTART_RUNS_ACTION_ID, "telar.std/action/github-restart-runs/1"> = true;
+```
+Constant action identifier `"telar.std/action/github-restart-runs/1"` for [`githubRestartRuns`](#githubrestartruns). See [Action](../learn/02-protocols-and-needs.md#action).
+
+### `GithubRestartRunsAction`
+```ts
+import type { GITHUB_RESTART_RUNS_ACTION_ID, GithubRestartRunsAction, RestartedRun } from "telar/std"; import type { Infer, RunnableAction } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const id: Eq<GithubRestartRunsAction["id"], typeof GITHUB_RESTART_RUNS_ACTION_ID> = true; export const input: Eq<Flat<Infer<GithubRestartRunsAction["input"]>>, { readonly repo: string; readonly head: string; readonly at?: "head" | "merge-commit"; readonly after?: string }> = true; export const output: Eq<Infer<GithubRestartRunsAction["output"]>["restarted"], readonly RestartedRun[]> = true; export const runnable: GithubRestartRunsAction extends RunnableAction ? true : never = true;
+```
+The [`RunnableAction`](#runnableaction) [`githubRestartRuns`](#githubrestartruns) returns: input `{ repo, head, at?, after? }`, output `{ restarted }`. See [Action](../learn/02-protocols-and-needs.md#action).
+
+### `GithubRestartRunsParams`
+```ts
+import type { GithubRestartRunsParams } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<GithubRestartRunsParams, { readonly apiScheme?: "http" | "https"; readonly apiAuthority?: string; readonly exclude?: readonly string[]; readonly startupRetries?: number }> = true;
+```
+Params of [`githubRestartRuns`](#githubrestartruns): where the GitHub API is, which workflows are never restarted, and the retry budget per workflow. See [Action](../learn/02-protocols-and-needs.md#action).
+
+### `RestartedRun`
+```ts
+import type { RestartedRun } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RestartedRun, { readonly runId: string; readonly how: "rerun" | "reopen"; readonly pull?: string }> = true;
+```
+One workflow [`githubRestartRuns`](#githubrestartruns) restarted: its run rerun, or its pull request `pull` closed and reopened. See [Action](../learn/02-protocols-and-needs.md#action).

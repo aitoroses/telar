@@ -83,6 +83,17 @@ export {
   type GithubChecksParams,
 } from "./std/observe-github-checks.js";
 export {
+  GITHUB_UNSTARTED_OBSERVER_ID,
+  githubUnstartedObserver,
+} from "./std/observe-github-unstarted.js";
+export {
+  GITHUB_RESTART_RUNS_ACTION_ID,
+  githubRestartRuns,
+  type GithubRestartRunsAction,
+  type GithubRestartRunsParams,
+  type RestartedRun,
+} from "./std/github-restart-runs.js";
+export {
   GITHUB_PULL_OBSERVER_ID,
   githubPullObserver,
   type GithubPullEntry,
