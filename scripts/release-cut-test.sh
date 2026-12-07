@@ -33,7 +33,7 @@ case "$1 $2" in
   "run list")
     case "$(flag --workflow)" in
       release.yml) branch="$(flag --branch)"; read_or "$state/active.${branch//\//_}" 0 ;;
-      ci.yml) read_or "$state/ci.$(flag --commit)" "" ;;
+      ci.yml) [ "$(flag --branch)" = main ] && [ -z "$(flag --event)" ] || exit 2; read_or "$state/ci.$(flag --commit)" "" ;;
       *) exit 2 ;;
     esac
     ;;
@@ -86,6 +86,12 @@ esac
 GH
 } >"$work/bin/gh"
 chmod +x "$work/bin/gh"
+cut="$work/release-cut.sh"
+{
+  printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail' 'COMMIT="${1:-}"'
+  yq -r '.jobs.release.steps[] | select(.id == "dispatch") | .run' "$repo/.github/workflows/release-pr.yml"
+} >"$cut"
+chmod +x "$cut"
 export PATH="$work/bin:$PATH" FAKE_GH_STATE="$state" GITHUB_REPOSITORY=aitoroses/telar GITHUB_STEP_SUMMARY="$work/summary"
 
 fail() { echo "release-cut test failed: $1" >&2; exit 1; }
@@ -106,7 +112,7 @@ fresh() {
 tick() {
   : >"$state/calls"
   : >"$work/summary"
-  "$repo/scripts/release-cut.sh" || fail "the run stopped with exit $? before it finished, after: $(calls)"
+  "$cut" || fail "the run stopped with exit $? before it finished, after: $(calls)"
 }
 calls() { cat "$state/calls"; }
 dispatches() { grep -c '^workflow run' "$state/calls" || true; }
@@ -140,7 +146,7 @@ tick
 for at in create matching; do
   fresh
   echo success >"$state/ci.$parent"
-  echo "\"$repo/scripts/release-cut.sh\" $merge" >"$state/before.$at"
+  echo "\"$cut\" $merge" >"$state/before.$at"
   tick
   [ "$(calls | grep '^workflow run')" = "workflow run release.yml --ref release-cut/$merge" ] ||
     fail "F ($at): a push run overlapping the tick, want one dispatch on release-cut/$merge, got: $(calls)"
@@ -151,7 +157,7 @@ for at in create matching; do
   fresh
   echo success >"$state/ci.$parent"
   echo success >"$state/ci.$next_parent"
-  printf 'echo %s >"%s/pending"\n"%s/scripts/release-cut.sh" %s\n' "$next" "$state" "$repo" "$next" >"$state/before.$at"
+  printf 'echo %s >"%s/pending"\n"%s" %s\n' "$next" "$state" "$cut" "$next" >"$state/before.$at"
   tick
   [ "$(calls | grep '^workflow run')" = "workflow run release.yml --ref release-cut/$next" ] ||
     fail "G ($at): a stale tick for $merge while $next is pending, want one dispatch on release-cut/$next, got: $(calls)"
