@@ -4,8 +4,8 @@ use super::draft::{
     open_trail_from,
 };
 use super::home::{
-    CHECK_ERRORS, CliEnv, ErrorRecord, InstallationHome, SEAT_KEY_ERRORS, check_error_key,
-    seat_key_error_key,
+    CHECK_ERRORS, CliEnv, ErrorRecord, InstallationHome, PauseState, RegisteredInstance,
+    SEAT_KEY_ERRORS, check_error_key, seat_key_error_key,
 };
 use super::plugins::InstallationSource;
 use super::refusal::{cli_refusal, render_refusal};
@@ -13,6 +13,7 @@ use super::seat_identity::{
     resolve_manual_seat_for_read, resolve_manual_seat_for_show, resolve_seat_context,
 };
 use super::status_all::cmd_status_all;
+use super::status_text::render_instance;
 use super::table::OutputFormat;
 use super::{Streams, req_flag_val};
 use serde_json::{Map, Value, json};
@@ -110,13 +111,12 @@ pub(super) fn cmd_show<O: Write, E: Write>(
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
     let res = match args {
-        ShowArgs::StatusAll(format) => {
-            cmd_status_all(*format, cli_env).map_err(|refusal| render_refusal(&refusal))
-        }
-        ShowArgs::Status(_) => Context::resolve(cli_env)
+        ShowArgs::StatusAll(format) => cmd_status_all(*format, cli_env, streams.err)
+            .map_err(|refusal| render_refusal(&refusal)),
+        ShowArgs::Status(format) => Context::resolve(cli_env)
             .map_err(|refusal| render_refusal(&refusal))
             .and_then(|context| match context.seat() {
-                None => host_status(&context, cli_env, streams.err),
+                None => host_status(&context, *format, cli_env, streams.err),
                 Some(_) => Err(render_refusal(&cli_refusal(
                     "STATUS_NEEDS_HOST",
                     "the host view shows every case, and a seat sees only its own view",
@@ -139,12 +139,24 @@ pub(super) fn cmd_show<O: Write, E: Write>(
 
 fn host_status(
     context: &Context,
+    format: OutputFormat,
     cli_env: &CliEnv,
     err: &mut impl Write,
 ) -> Result<String, String> {
     let rendered = |refusal: Refusal| render_refusal(&refusal);
     let home = context.home(cli_env).map_err(rendered)?;
     let dir = context.require_config_dir(cli_env).map_err(rendered)?;
+    if format == OutputFormat::Auto {
+        let paused = home
+            .read_host_meta()?
+            .map_or(PauseState::Active, |m| m.paused);
+        let reg = RegisteredInstance {
+            home,
+            config_dir: dir,
+            paused,
+        };
+        return Ok(render_instance(&reg, err));
+    }
     let opened = open_trail_from(
         &home.trail_path_str()?,
         TrailMode::ReadOnly,
@@ -554,12 +566,23 @@ pub(super) fn uncovered_debts(engine: &TrailEngine) -> Vec<OpenDebt> {
         .collect()
 }
 
-fn unseated_debts(engine: &TrailEngine, errors: &BTreeMap<String, ErrorRecord>) -> Vec<Value> {
-    let seated: Vec<OpenDebt> = active_seats(engine)
+fn seated_debts(engine: &TrailEngine) -> Vec<OpenDebt> {
+    active_seats(engine)
         .flat_map(|sid| engine.seat_debts(sid))
-        .collect();
+        .collect()
+}
+
+pub(super) fn unseated(engine: &TrailEngine) -> Vec<OpenDebt> {
+    let seated = seated_debts(engine);
     let cases = engine.snapshots().into_keys();
     let debts = cases.flat_map(|cid| engine.debts(&cid));
+    debts
+        .filter(|debt| uncovered(debt, &seated).is_some())
+        .collect()
+}
+
+fn unseated_debts(engine: &TrailEngine, errors: &BTreeMap<String, ErrorRecord>) -> Vec<Value> {
+    let seated = seated_debts(engine);
     let with_error = |debt: &OpenDebt, mut value: Value| {
         let key = seat_key_error_key(debt.role().as_str(), debt.case_id().as_str());
         if let Some(err) = errors.get(&key)
@@ -569,8 +592,9 @@ fn unseated_debts(engine: &TrailEngine, errors: &BTreeMap<String, ErrorRecord>) 
         }
         value
     };
-    debts
-        .filter_map(|debt| uncovered(&debt, &seated).map(|v| with_error(&debt, v)))
+    unseated(engine)
+        .iter()
+        .filter_map(|debt| uncovered(debt, &seated).map(|v| with_error(debt, v)))
         .collect()
 }
 

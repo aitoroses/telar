@@ -418,4 +418,19 @@ export default installation.config({ name: "acme", initialCases: [{ kind: "open"
         assert_eq!(out.stdout, expected.join("\n") + "\n");
         assert_replays(&w);
     }
+
+    #[test]
+    fn text_status_shows_a_send_hooked_installations_work_without_loading_it() {
+        let w = hosted_with("send-status-text", &gated());
+        let module = w.dir.join("installation.js");
+        fs::rename(&module, root(&w).join("installation.js.away")).unwrap();
+        for args in [&["-i", "acme", "status"][..], &["status", "--all"][..]] {
+            let out = w.telar().current_dir(root(&w)).args(args).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(out.status.success(), "{args:?}: {text}");
+            assert!(!text.contains("\nerror "), "{args:?}: {text}");
+            let row = "\nworking now\n  writer  s-000001  c-000001  work  open  ";
+            assert!(text.contains(row), "{args:?}: {text}");
+        }
+    }
 }

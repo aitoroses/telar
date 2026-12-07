@@ -147,7 +147,7 @@ mod tests {
             .stdout("");
         let out = h
             .telar()
-            .arg("status")
+            .args(["status", "--json"])
             .assert()
             .code(0)
             .get_output()
@@ -199,7 +199,7 @@ mod tests {
             "unexpected stderr: {stderr}"
         );
         assert_eq!(output.stdout, b"");
-        let status = h.telar().arg("status").assert().code(0);
+        let status = h.telar().args(["status", "--json"]).assert().code(0);
         let view = parse_show(&status.get_output().stdout);
         let awaited = view["awaitedChecks"].as_array().unwrap();
         assert_eq!(
@@ -213,7 +213,7 @@ mod tests {
 
         let show_out = h
             .telar()
-            .arg("status")
+            .args(["status", "--json"])
             .assert()
             .code(0)
             .get_output()
@@ -381,7 +381,7 @@ mod tests {
             .clone();
         let status_out = h
             .telar()
-            .arg("status")
+            .args(["status", "--json"])
             .assert()
             .code(0)
             .get_output()
@@ -438,7 +438,14 @@ mod tests {
             assert!(!req.contains(sentinel));
         }
         assert_trail_free_of(&h, "obs-gh", sentinel);
-        let view = parse_show(&h.telar().arg("status").assert().code(0).get_output().stdout);
+        let view = parse_show(
+            &h.telar()
+                .args(["status", "--json"])
+                .assert()
+                .code(0)
+                .get_output()
+                .stdout,
+        );
         assert_eq!(view["awaitedChecks"], json!([]));
     }
 }

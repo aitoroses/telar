@@ -446,7 +446,7 @@ export function call(frame) {{
         let env = AdoptEnv::new("manual-e2e-upgrade");
         setup_manual_v1_home(&env);
 
-        let status = json_stdout(&env, &["status"]);
+        let status = json_stdout(&env, &["status", "--json"]);
         assert_eq!(
             status["seats"],
             json!([{"seat": "s-000001", "role": "user"}])
@@ -495,7 +495,7 @@ export function call(frame) {{
     fn verify_live_reload(env: &AdoptEnv, base: &Value) {
         let mut child = env.spawn_host_loop();
         let ready = wait_until(Duration::from_secs(5), "host loop running", || {
-            let out = env.telar().arg("status").output().unwrap();
+            let out = env.telar().args(["status", "--json"]).output().unwrap();
             out.status.success()
                 && serde_json::from_slice::<Value>(&out.stdout)
                     .is_ok_and(|v| v["hostRunning"] == json!(true))
@@ -615,7 +615,7 @@ export function call(frame) {{
 
         let mut child = env.spawn_host_loop();
         let ready = wait_until(Duration::from_secs(5), "host loop running", || {
-            let out = env.telar().arg("status").output().unwrap();
+            let out = env.telar().args(["status", "--json"]).output().unwrap();
             out.status.success()
                 && serde_json::from_slice::<Value>(&out.stdout)
                     .is_ok_and(|v| v["hostRunning"] == json!(true))

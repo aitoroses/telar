@@ -39,13 +39,13 @@ Before each pass, `telar host` checks whether `telar.config.ts` or `telar.lock` 
 
 ## Liveness in telar status
 
-At the end of each pass, `telar host` records the UTC millisecond timestamp and its own version in `$XDG_STATE_HOME/telar/<name>/last-pass.json` and clears `last-error.json`. [`telar status`](cli.md#telar-status) reads the [trail](../learn/01-why-telar.md#trail) read-only and reports:
+At the end of each pass, `telar host` records the UTC millisecond timestamp and its own version in `$XDG_STATE_HOME/telar/<name>/last-pass.json` and clears `last-error.json`. [`telar status --json`](cli.md#telar-status) reads the [trail](../learn/01-why-telar.md#trail) read-only and reports:
 
 - `hostRunning`: `true` while `host.lock` is held, `false` otherwise.
 - `lastPassAt`: UTC ms timestamp of the last completed pass, or `null` if none is recorded.
 - `hint`: present when `hostRunning` is `false` and work is waiting.
 
-`telar status --all` inspects every registered instance read-only (never creating locks or trails), rendering an aligned table on a TTY or `{ "instances": [...] }` JSON when piped or given `--json`. Each entry includes `instance`, `configDir`, `hostStatus` (`running`, `paused`, `stopped`, or `error`), `lastPassAt`, `lastPassVersion` (the `VERSION` column; `null` for a record written before telar recorded it), optional `lastError`, `actionableDebts` (waiting non-standing [debts](../learn/03-roles-seats-and-views.md#debt)), `standingDebts` (waiting standing debts), `waitingDebts` (total waiting debts), `stuckSeats`, and active `seats` with their `holder`. The TTY `WAITING` column renders `actionableDebts` so idle standing debts do not inflate the count. Genuine `NotFound` on `host.lock` reports `stopped`, while real I/O or permission errors on `host.lock`, `last-pass.json`, `last-error.json`, `host.json`, or `trail.sqlite` surface as `hostStatus: "error"` with `lastError`.
+`telar status --all` inspects every registered instance read-only (never creating locks or trails). Without `--json` it prints the text view described in [`telar status`](cli.md#telar-status). With `--json` it prints `{ "instances": [...] }`. Each entry includes `instance`, `configDir`, `hostStatus` (`running`, `paused`, `stopped`, or `error`), `lastPassAt`, `lastPassVersion` (`null` for a record written before telar recorded it), optional `lastError`, `actionableDebts` (waiting non-standing [debts](../learn/03-roles-seats-and-views.md#debt)), `standingDebts` (waiting standing debts), `waitingDebts` (total waiting debts), `stuckSeats`, and active `seats` with their `holder`. Genuine `NotFound` on `host.lock` reports `stopped`, while real I/O or permission errors on `host.lock`, `last-pass.json`, `last-error.json`, `host.json`, or `trail.sqlite` surface as `hostStatus: "error"` with `lastError`.
 
 ## Running outside a terminal
 

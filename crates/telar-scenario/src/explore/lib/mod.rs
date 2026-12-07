@@ -6,6 +6,7 @@ mod world;
 use self::bank::Bank;
 use self::check::replay_diff;
 use self::report::{Found, ReplayCode};
+pub use self::world::stranded_cases;
 use self::world::{Action, Eng, Seams, actions, apply, seatings, shown_debts, stranded};
 use crate::loader::LoadedScenario;
 use crate::plugin::{PluginHost, PluginSet};

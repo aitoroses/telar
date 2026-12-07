@@ -37,7 +37,7 @@ export function admitWithTelar(spec: unknown): { readonly showJson: string } {
     };
     execFileSync(bin, ["init", "./installation.mjs"], { cwd: dir, env, stdio: "pipe" });
     execFileSync(bin, ["host", "--once"], { cwd: dir, env, stdio: "pipe" });
-    const showJson = execFileSync(bin, ["status"], {
+    const showJson = execFileSync(bin, ["status", "--json"], {
       cwd: dir,
       env,
       encoding: "utf8",

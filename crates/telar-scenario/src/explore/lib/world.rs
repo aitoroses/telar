@@ -13,9 +13,9 @@ use telar_core::protocol::{
     ValidatorRegistry,
 };
 use telar_core::seat::{SeatId, SeatKey, SeatLabels};
-use telar_core::trail::{FactId, MemoryTrailStore};
+use telar_core::trail::{FactId, MemoryTrailStore, TrailStore};
 use telar_core::world::{
-    CheckEvaluator, EvaluatorRegistry, GateError, ManualClock, SendGate, TimestampMs,
+    CheckEvaluator, Clock, EvaluatorRegistry, GateError, ManualClock, SendGate, TimestampMs,
 };
 
 type GateResult = Result<Option<Box<dyn SendGate>>, GateError>;
@@ -160,7 +160,7 @@ pub(super) const fn is_open(snapshot: &CaseSnapshot) -> bool {
     )
 }
 
-pub(super) fn shown_debts(eng: &Eng) -> Vec<(SeatId, OpenDebt)> {
+pub(super) fn shown_debts<S: TrailStore, C: Clock>(eng: &Engine<S, C>) -> Vec<(SeatId, OpenDebt)> {
     let active = eng
         .seats()
         .iter()
@@ -262,7 +262,13 @@ pub(super) fn seatings(eng: &Eng) -> Vec<Action> {
 
 type Awaiting<'a> = BTreeMap<&'a CaseId, BTreeSet<CaseId>>;
 
-pub(super) fn stranded((eng, shown): (&Eng, &Shown)) -> Vec<CaseSnapshot> {
+pub fn stranded_cases<S: TrailStore, C: Clock>(engine: &Engine<S, C>) -> Vec<CaseSnapshot> {
+    stranded((engine, &shown_debts(engine)))
+}
+
+pub(super) fn stranded<S: TrailStore, C: Clock>(
+    (eng, shown): (&Engine<S, C>, &Shown),
+) -> Vec<CaseSnapshot> {
     let snapshots = eng.snapshots();
     let receipts = eng.open_receipts();
     let open: Vec<&CaseSnapshot> = snapshots.values().filter(|s| is_open(s)).collect();

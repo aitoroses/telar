@@ -4,11 +4,9 @@ mod tests {
     use serde_json::Value;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use telar_core::protocol::{parse_exact_json, validate_json_schema};
     use telar_scratch::{Scratch, scratch};
 
     const README: &str = include_str!("../../../../README.md");
-    const SHOW_SCHEMA: &str = include_str!("../../../../docs/design/telar.show.v1.schema.json");
     const FILE_MARKER_PREFIX: &str = "<!-- telar-walk:file ";
     const RUN_MARKER: &str = "<!-- telar-walk:run -->";
     const LEGACY_TOKENS: [&str; 10] = [
@@ -163,14 +161,11 @@ mod tests {
         Ok(WalkOutput { env, runs })
     }
 
-    fn assert_host_view(raw: &str) {
-        let schema = parse_exact_json(SHOW_SCHEMA).unwrap();
-        let exact = parse_exact_json(raw).unwrap();
-        let errors = validate_json_schema(&schema, &[], &exact);
-        assert!(errors.is_empty(), "{raw} breaks telar.show/1: {errors:?}");
-        let parsed: Value = serde_json::from_str(raw).unwrap();
-        assert_eq!(parsed["view"], "host");
-        assert_eq!(parsed["format"], "telar.show/1");
+    fn assert_host_text(raw: &str, name: &str) {
+        let first = raw.lines().next().unwrap_or_default();
+        let header = format!("{name}  host paused  telar {}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(first, header, "{raw}");
+        assert!(raw.contains("\nwaiting on you\n"), "{raw}");
     }
 
     fn assert_relative_sdk_paths(work_dir: &Path, home_dir: &Path) {
@@ -212,7 +207,7 @@ mod tests {
                 .contains("CHECKED my-team (1 scenarios, replay ok, cases ")
         );
         assert_eq!(output.runs[2].1, "");
-        assert_host_view(&output.runs[3].1);
+        assert_host_text(&output.runs[3].1, "my-team");
         assert_relative_sdk_paths(&output.env.work_dir, &output.env.home_dir);
         assert!(
             output
@@ -252,7 +247,7 @@ mod tests {
                 .contains("CHECKED acme-desk (1 scenarios, replay ok, cases ")
         );
         assert_eq!(output.runs[2].1, "");
-        assert_host_view(&output.runs[3].1);
+        assert_host_text(&output.runs[3].1, "acme-desk");
         assert!(
             output
                 .env

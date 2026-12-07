@@ -3,7 +3,9 @@ mod tests {
     use crate::support::Home;
     use assert_cmd::Command;
     use serde_json::Value;
+    use std::collections::BTreeMap;
     use std::fs::{self, OpenOptions};
+    use std::path::{Path, PathBuf};
 
     fn refusal_code(cmd: &mut Command) -> String {
         let output = cmd.assert().failure().get_output().clone();
@@ -30,19 +32,101 @@ mod tests {
             .assert()
             .success()
             .stdout("");
-        let out = home
-            .telar()
-            .arg("status")
-            .assert()
-            .success()
-            .get_output()
-            .clone();
-        let view: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(view["view"], "host");
+        let out = home.telar().arg("status").assert().success();
+        let text = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+        let first = text.lines().next().unwrap();
+        assert!(first.contains("  host stopped  telar "), "{text}");
+        assert!(text.contains("\nwaiting on you\n") && text.contains("\nworking now\n"));
+        assert_eq!(status_json(&home)["view"], "host");
         assert_eq!(
             refusal_code(home.seat("s-000001").arg("status")),
             "STATUS_NEEDS_HOST"
         );
+    }
+
+    const HOST_KEYS: [&str; 12] = [
+        "awaitedChecks",
+        "endedSeats",
+        "format",
+        "hostRunning",
+        "lastPassAt",
+        "nextDeadline",
+        "openReceipts",
+        "seats",
+        "stuckSeats",
+        "unreadSeats",
+        "unseatedDebts",
+        "view",
+    ];
+
+    const INSTANCE_KEYS: [&str; 10] = [
+        "actionableDebts",
+        "configDir",
+        "hostStatus",
+        "instance",
+        "lastPassAt",
+        "lastPassVersion",
+        "seats",
+        "standingDebts",
+        "stuckSeats",
+        "waitingDebts",
+    ];
+
+    #[test]
+    fn status_json_and_status_all_json_keep_their_keys() {
+        let home = Home::checkable("status-json-keys");
+        home.telar().args(["host", "--once"]).assert().success();
+        assert_eq!(keys(&status_json(&home)), HOST_KEYS);
+        let out = home.telar().args(["status", "--all", "--json"]).assert();
+        let all: Value = serde_json::from_slice(&out.success().get_output().stdout).unwrap();
+        assert_eq!(keys(&all["instances"][0]), INSTANCE_KEYS);
+    }
+
+    fn collect_files(dir: &Path, found: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.to_string_lossy().into_owned();
+            if path.is_dir() {
+                collect_files(&path, found);
+            } else if !name.ends_with("-wal") && !name.ends_with("-shm") {
+                found.insert(path.clone(), fs::read(&path).unwrap());
+            }
+        }
+    }
+
+    fn files_under(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut found = BTreeMap::new();
+        collect_files(root, &mut found);
+        found
+    }
+
+    #[test]
+    fn text_status_loads_no_installation_and_writes_no_file() {
+        let home = Home::checkable("status-no-load");
+        home.telar().args(["host", "--once"]).assert().success();
+        let module = home.config.join("installation.mjs");
+        fs::rename(&module, home.root.join("installation.mjs.away")).unwrap();
+        let lock_path = home.config.join("telar.lock");
+        let mut lock: Value =
+            serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+        let cold =
+            serde_json::json!({"source": "github:acme/kit@v1.0.0", "sha256": "0".repeat(64)});
+        lock["imports"].as_array_mut().unwrap().push(cold);
+        fs::write(&lock_path, lock.to_string()).unwrap();
+        let cache = home.root.join("xdg-cache");
+        let before = files_under(&home.root);
+        for args in [&["-i", "fixture", "status"][..], &["status", "--all"][..]] {
+            let mut cmd = home.telar();
+            cmd.current_dir(&home.root);
+            let out = cmd.env("XDG_CACHE_HOME", &cache).args(args).assert();
+            let text = String::from_utf8(out.success().get_output().stdout.clone()).unwrap();
+            assert!(text.starts_with("fixture  host "), "{args:?}: {text}");
+            assert!(!text.contains("\nerror "), "{args:?}: {text}");
+            assert!(text.contains("\nwaiting on you\n"), "{args:?}: {text}");
+            assert!(text.contains("acme/kit@v1.0.0"), "{args:?}: {text}");
+        }
+        assert!(!cache.exists());
+        assert_eq!(files_under(&home.root), before);
     }
 
     #[test]
@@ -72,10 +156,19 @@ mod tests {
         assert!(fs::metadata(home.state_dir().join("host.lock")).is_ok());
     }
 
+    fn keys(value: &Value) -> Vec<&str> {
+        value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect()
+    }
+
     fn status_json(home: &Home) -> Value {
         let out = home
             .telar()
-            .arg("status")
+            .args(["status", "--json"])
             .assert()
             .success()
             .get_output()

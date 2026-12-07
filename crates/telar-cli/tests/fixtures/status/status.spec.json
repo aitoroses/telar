@@ -1,0 +1,62 @@
+{
+  "format": "telar.spec/1",
+  "name": "status-text",
+  "schemas": {
+    "empty": {"kind": "struct", "fields": {}},
+    "split-ans": {"kind": "union", "tag": "_tag", "variants": {"None": {"kind": "struct", "fields": {}}, "One": {"kind": "struct", "fields": {}}}}
+  },
+  "classes": {"ops": {"authorizedRoles": ["owner", "worker"], "requires": [], "admitsImpossible": false}},
+  "roles": {"owner": {"view": "all"}, "worker": {"view": "all"}},
+  "checks": {},
+  "actions": {},
+  "messages": {},
+  "root": "desk",
+  "protocols": {
+    "desk": {
+      "states": ["idle", "done"],
+      "start": "idle",
+      "final": ["done"],
+      "standing": ["idle"],
+      "data": "empty",
+      "children": [],
+      "steps": [{"name": "close", "from": "idle", "to": "done", "needs": [{"kind": "answer", "roles": ["owner"], "shape": "empty"}], "then": []}]
+    },
+    "decide": {
+      "states": ["open", "done"],
+      "start": "open",
+      "final": ["done"],
+      "data": "empty",
+      "children": [],
+      "steps": [{"name": "decide", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["owner"], "shape": "empty"}], "then": []}]
+    },
+    "task": {
+      "states": ["open", "done"],
+      "start": "open",
+      "final": ["done"],
+      "data": "empty",
+      "children": [],
+      "steps": [{"name": "finish", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["worker"], "shape": "empty"}], "then": []}]
+    },
+    "job": {
+      "states": ["split", "waiting-parts", "done"],
+      "start": "split",
+      "final": ["done"],
+      "data": "empty",
+      "children": ["part"],
+      "steps": [
+        {"name": "split-none", "from": "split", "to": "waiting-parts", "needs": [{"kind": "answer", "roles": ["worker"], "shape": "split-ans", "variants": ["None"]}], "then": []},
+        {"name": "split-one", "from": "split", "to": "waiting-parts", "needs": [{"kind": "answer", "roles": ["worker"], "shape": "split-ans", "variants": ["One"]}], "then": [{"kind": "open-child", "protocol": "part", "forRole": "worker", "dataMap": {}}]},
+        {"name": "merge", "from": "waiting-parts", "to": "done", "needs": [{"kind": "children", "protocol": "part", "condition": "ended", "allowEmpty": false}], "then": []}
+      ]
+    },
+    "part": {
+      "states": ["open", "done"],
+      "start": "open",
+      "final": ["done"],
+      "data": "empty",
+      "children": [],
+      "steps": [{"name": "finish", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["worker"], "shape": "empty"}], "then": []}]
+    }
+  },
+  "roster": {"bindings": {"owner": {"by": "all"}, "worker": {"by": "all"}}, "seating": {}, "caps": {}, "grants": {}}
+}

@@ -64,9 +64,16 @@ telar host --once
 telar status
 ```
 
-```json
-{"awaitedChecks":[],"endedSeats":[],"format":"telar.show/1","hint":"No telar host is running. Start it with `telar host`, or run it under launchd, systemd, or cron (see docs/reference/host.md).","hostRunning":false,"lastPassAt":1700000000000,"nextDeadline":null,"openReceipts":[],"seats":[{"role":"chief-of-staff","seat":"s-000001"},{"role":"user","seat":"s-000002"}],"stuckSeats":[],"unreadSeats":[],"unseatedDebts":[],"view":"host"}
+```text
+my-team  host paused  telar 0.23.3
+imports  aitoroses/telar-guild@v0.15.0
+waiting on you
+  + 1 standing
+working now
+  nothing
 ```
+
+The host is `paused` because [`telar check`](../reference/cli.md#telar-check) registers a new instance paused. [`telar resume my-team`](../reference/cli.md#telar-resume) lets [`telar host --all`](../reference/cli.md#telar-host) run it. Pass `--json` for the `telar.show/1` host view that scripts parse ([`telar status`](../reference/cli.md#telar-status)).
 
 Run [`telar host`](../reference/cli.md#telar-host) without `--once` to keep a continuous loop running, or supervise it with `launchd`, `systemd`, or `cron` ([Running outside a terminal](../reference/host.md#running-outside-a-terminal)).
 

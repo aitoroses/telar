@@ -184,7 +184,7 @@ export const acme = defineInstallation({
 export const { declare, call } = acme;
 ```
 
-Create an executable `bin/fake-agent` stub, configure `telar.config.ts` with an initial `task`, validate with [`telar check`](../reference/cli.md#telar-check), wake the seat with [`telar host`](../reference/cli.md#telar-host), inspect the active seat and recorded `holder` with [`telar status`](../reference/cli.md#telar-status), and run `runner.test.ts`. See [Refusals](../reference/runners.md#refusals) for admission and grant refusal codes.
+Create an executable `bin/fake-agent` stub, configure `telar.config.ts` with an initial `task`, validate with [`telar check`](../reference/cli.md#telar-check), wake the seat with [`telar host`](../reference/cli.md#telar-host), inspect the active seat and recorded `holder` with [`telar status --all --json`](../reference/cli.md#telar-status), and run `runner.test.ts`. See [Refusals](../reference/runners.md#refusals) for admission and grant refusal codes.
 
 ```sh
 mkdir -p bin
