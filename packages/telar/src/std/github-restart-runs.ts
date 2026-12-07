@@ -145,24 +145,32 @@ function reopenPull(powers: WorldPowers, repoBase: string, pull: string): void {
   }
 }
 
-function restartGroup(
-  powers: WorldPowers,
-  repoBase: string,
-  sha: string,
-  group: UnstartedGroup,
-  reopened: Set<string>,
-): RestartedRun {
+function rerun(powers: WorldPowers, repoBase: string, group: UnstartedGroup): boolean {
   const resp = send(powers, "POST", `${repoBase}/actions/runs/${group.runId}/rerun`);
-  if (ok(resp)) return { runId: group.runId, how: "rerun" };
+  if (ok(resp)) return true;
   if (!REFUSED_RERUN.has(resp.status) || !group.event.startsWith("pull_request")) {
     throw apiError(`rerunning workflow run ${group.runId}`, resp);
   }
-  const pull = pullToReopen(powers, repoBase, sha, group);
-  if (!reopened.has(pull)) {
-    reopenPull(powers, repoBase, pull);
-    reopened.add(pull);
-  }
-  return { runId: group.runId, how: "reopen", pull };
+  return false;
+}
+
+function restartGroups(
+  powers: WorldPowers,
+  repoBase: string,
+  sha: string,
+  groups: readonly UnstartedGroup[],
+): readonly RestartedRun[] {
+  const refused = groups.filter((group) => !rerun(powers, repoBase, group));
+  const pulls = new Map(
+    refused.map((group) => [group.runId, pullToReopen(powers, repoBase, sha, group)]),
+  );
+  for (const pull of new Set(pulls.values())) reopenPull(powers, repoBase, pull);
+  return groups.map((group): RestartedRun => {
+    const pull = pulls.get(group.runId);
+    return pull === undefined
+      ? { runId: group.runId, how: "rerun" }
+      : { runId: group.runId, how: "reopen", pull };
+  });
 }
 
 interface RestartTarget {
@@ -196,14 +204,12 @@ function restartUnstarted(
           ?.mergeCommitSha
       : target.head;
   if (sha === undefined) return [];
-  const reopened = new Set<string>();
   const retries = p.startupRetries ?? 1;
-  return readUnstartedGroups(powers, repoBase, sha, {
+  const owed = readUnstartedGroups(powers, repoBase, sha, {
     exclude: p.exclude,
     afterMs: afterMsOf(target.after),
-  })
-    .filter((group) => withinRetries(group, retries))
-    .map((group) => restartGroup(powers, repoBase, sha, group, reopened));
+  }).filter((group) => withinRetries(group, retries));
+  return restartGroups(powers, repoBase, sha, owed);
 }
 
 /**

@@ -417,6 +417,27 @@ describe("github-restart-runs", () => {
     }
   });
 
+  it("resolves every refused rerun's pull request before closing any", () => {
+    const seen: WorldNetworkRequest[] = [];
+    expect(() =>
+      restart(
+        [
+          runsAt(HEAD, [
+            run({ id: 501, pulls: [122] }),
+            run({ id: 601, workflow: 8, name: "deploy" }),
+          ]),
+          { method: "POST", path: `${API}/actions/runs/501/rerun`, status: 403, body: {} },
+          { method: "POST", path: `${API}/actions/runs/601/rerun`, status: 403, body: {} },
+          openPull(122),
+          { method: "PATCH", path: `${API}/pulls/122`, status: 200, body: {} },
+        ],
+        seen,
+      ),
+    ).toThrow(expect.objectContaining({ code: "PULL_REQUEST_UNRESOLVED" }));
+    expect(seen.filter((r) => r.method === "POST").length).toBe(2);
+    expect(seen.some((r) => r.method === "PATCH")).toBe(false);
+  });
+
   it("restarts only the workflows within their retry budget, as github-unstarted owes them", () => {
     const seen: WorldNetworkRequest[] = [];
     const runs = [
