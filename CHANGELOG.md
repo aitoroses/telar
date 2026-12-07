@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.23.2](https://github.com/aitoroses/telar/compare/v0.23.1...v0.23.2) (2026-12-07)
+
+
+### Bug Fixes
+
+* **release:** one serialized release-PR path for push and tick ([#426](https://github.com/aitoroses/telar/issues/426)) ([a61fa88](https://github.com/aitoroses/telar/commit/a61fa8865ef580356cb6ab1a90698734c0da8da6))
+
 ## [0.23.1](https://github.com/aitoroses/telar/compare/v0.23.0...v0.23.1) (2026-12-07)
 
 
