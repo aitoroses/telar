@@ -25,3 +25,5 @@ On 2026-12-07 the User ran `telar status` through a pipe and got about 20 KB of 
 ## Amended
 
 [ADR 0065](0065-a-check-with-nothing-to-observe-leaves-its-case-stuck.md) renames the deadlocked cases section to stuck cases, gives each case its reason, and lets `stranded_cases` take the checks an observer answered unobservable as no way to move (§2 and §4).
+
+2026-12-07, [ADR 0066](0066-each-noun-has-a-list-a-describe-and-a-story-rendered-from-one-versioned-document.md): `telar status --json` prints `telar.status/2` instead of the `telar.show/1` host view, and the text view is rendered from that document. §1's text-by-default and §3–§5 stand.

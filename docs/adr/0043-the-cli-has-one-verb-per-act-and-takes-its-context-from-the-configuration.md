@@ -24,7 +24,7 @@ The context comes from `telar.config.ts` in the working directory, the installat
 | Author | `telar build <module.mjs> <types.d.mts> [--out <dir>]` | Packs and verifies the installation into `<name>.telar.json` (`telar.bundle/1`, [docs/design/telar.bundle.v1.schema.json](../design/telar.bundle.v1.schema.json)). It embeds no bundler: the npm package `telar` makes the module |
 | Author, debug | `telar test`, `telar replay`, `telar explore` | Scenarios, replay and exploration |
 
-A terminal gets a rendered view, and a pipe gets JSON. A refusal is `{"code","message","fix"}`. The skill's table of codes is generated from the code list.
+A terminal gets a rendered view, and a pipe gets JSON (replaced 2026-12-07, [ADR 0066](0066-each-noun-has-a-list-a-describe-and-a-story-rendered-from-one-versioned-document.md)). A refusal is `{"code","message","fix"}`. The skill's table of codes is generated from the code list.
 
 ## Consequences
 
@@ -42,3 +42,5 @@ A terminal gets a rendered view, and a pipe gets JSON. A refusal is `{"code","me
 [ADR 0059](0059-a-registration-starts-paused-and-only-resume-lets-the-host-run-it.md) makes `telar resume <instance>` the one way to let `telar host --all` run a new registration, and has `telar init`, `telar check` and `telar host` refuse to repoint an active one (`INSTANCE_ELSEWHERE`).
 
 [ADR 0064](0064-telar-status-prints-text-by-default.md) changes the output rule for `telar status`: it prints a text view on a terminal and on a pipe, and JSON only with `--json`.
+
+2026-12-07, [ADR 0066](0066-each-noun-has-a-list-a-describe-and-a-story-rendered-from-one-versioned-document.md): context resolution stays as decided here. The rule "a terminal gets a rendered view, and a pipe gets JSON" is replaced: text is the default everywhere and `--json` picks the document. The verbs gain `telar cases` and `telar case`, `telar show` prints `telar.show/2`, and a refusal goes to stdout in the command's format with exit codes 0, 1 and 2.

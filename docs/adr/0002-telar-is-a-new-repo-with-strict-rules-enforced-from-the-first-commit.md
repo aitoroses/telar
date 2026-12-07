@@ -21,3 +21,7 @@ The workspace starts as skeletons only: four engine crates (core, powers, js, st
 When it was set up, a planted function that read the file system inside `telar-core` was caught by A1 and A2.
 
 [docs/structure.md](../structure.md) states each rule's pressure, question and ideal.
+
+## Amended
+
+2026-12-07, [ADR 0066](0066-each-noun-has-a-list-a-describe-and-a-story-rendered-from-one-versioned-document.md): A4 gains telar-core ← telar-view ← telar-cli, and telar-view has no powers. The allow-lists gain clap, clap_complete (pinned with `=`), anstream, anstyle, terminal_size and supports-hyperlinks in telar-cli, notify in telar-powers only, and jiff in telar-view.
