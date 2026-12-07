@@ -149,13 +149,76 @@ check_guild() {
   finish "guild ok: release.yml calls telar's reusable release workflow at the pinned tag's commit; no own release-please; telar's lint base=$base mutant=$mutant"
 }
 
+shared_name() {
+  local f
+  while IFS= read -r f; do
+    if reusable "$f" && [ "$(release_please_steps "$f")" -gt 0 ]; then
+      basename "$f"
+      return 0
+    fi
+  done < <(workflows "$root/.github/workflows")
+  echo "none"
+}
+
+lint_named() {
+  local dir="$1" shared="$2" out status=0
+  out="$("$root/scripts/ci-lint.sh" "$dir" 2>&1)" || status=$?
+  if [ "$shared" != none ] && [[ "$out" == *"$shared"* ]]; then
+    echo "$status yes"
+  else
+    echo "$status no"
+  fi
+}
+
+check_named_mutant() {
+  local work shared base mutant named
+  work="$(mktemp -d)"
+  shared="$(shared_name)"
+  cp -R "$root/.github/workflows" "$work/workflows"
+  base="$(lint_exit "$work/workflows")"
+  cp "$proof/mutants/$1.yml" "$work/workflows/proof-$1.yml"
+  read -r mutant named < <(lint_named "$work/workflows" "$shared")
+  rm -rf "$work"
+  echo "base=$base mutant=$mutant names-shared=$named"
+}
+
+check_guild_old_release() {
+  local work dir shared base mutant named
+  work="$(mktemp -d)"
+  shared="$(shared_name)"
+  git clone -q --depth 1 --branch "${GUILD_REF:-main}" https://github.com/aitoroses/telar-guild "$work/guild"
+  dir="$work/guild/.github/workflows"
+  base="$(lint_exit "$dir")"
+  cp "$proof/mutants/guild-old-release.yml" "$dir/release.yml"
+  read -r mutant named < <(lint_named "$dir" "$shared")
+  rm -rf "$work"
+  echo "base=$base mutant=$mutant names-shared=$named"
+}
+
+rule_row() {
+  grep -E '^\|' "$1" | grep -F 'GITHUB_TOKEN' | grep -F 'workflow_dispatch' | grep -iF 'shared release workflow' | grep -F 'ci-lint' | grep -cF 'User 2026-12-07' || true
+}
+
+check_agents() {
+  local work telar guild
+  work="$(mktemp -d)"
+  git clone -q --depth 1 --branch "${GUILD_REF:-main}" https://github.com/aitoroses/telar-guild "$work/guild"
+  telar="$(rule_row "$root/AGENTS.md")"
+  guild="$(rule_row "$work/guild/AGENTS.md")"
+  rm -rf "$work"
+  echo "telar AGENTS.md rows=$telar guild AGENTS.md rows=$guild"
+}
+
 case "${1:-}" in
   shape) check_shape ;;
   merges) check_merges ;;
   no-ci | no-merge | second-release) check_mutant "$1" ;;
+  app-token | app-secret) check_named_mutant "$1" ;;
+  guild-old-release) check_guild_old_release ;;
+  agents) check_agents ;;
   guild) check_guild ;;
   *)
-    echo "usage: check.sh shape|merges|no-ci|no-merge|second-release|guild" >&2
+    echo "usage: check.sh shape|merges|no-ci|no-merge|second-release|app-token|app-secret|guild|guild-old-release|agents" >&2
     exit 2
     ;;
 esac

@@ -1,0 +1,23 @@
+name: proof-app-token
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  token:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Mint a GitHub App token
+        id: app
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1.12.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ vars.RELEASE_APP_KEY }}
+      - run: gh release list
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
