@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.5.0](https://github.com/aitoroses/telar/compare/v1.4.0...v1.5.0) (2026-12-07)
+
+
+### Features
+
+* **core:** work evidence can say its readings cover one turn (readingsScope) ([#446](https://github.com/aitoroses/telar/issues/446)) ([d4724a4](https://github.com/aitoroses/telar/commit/d4724a49db716da58cf8f6c74f9d1b0a673a913a))
+
 ## [1.4.0](https://github.com/aitoroses/telar/compare/v1.3.0...v1.4.0) (2026-12-07)
 
 
