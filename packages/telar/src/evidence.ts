@@ -20,7 +20,9 @@ export interface Evidence {
   readonly durationMs?: number | undefined;
   readonly readings?: Readings | undefined;
 }
-export type WorkEvidence = Omit<Evidence, "at" | "durationMs">;
+export type WorkEvidence = Omit<Evidence, "at" | "durationMs"> & {
+  readonly readingsScope?: "turn" | undefined;
+};
 
 const EV_KEYS: ReadonlySet<string> = new Set(["at", "refs", "status", "durationMs", "readings"]);
 const REF_KEYS: ReadonlySet<string> = new Set(["kind", "id", "url"]);
@@ -54,7 +56,15 @@ export function workEvidenceProblems(raw: unknown): string[] {
       out.push(
         `work evidence must not carry ${f} (work time is startedAt/endedAt; the host measures actions)`,
       );
-  return out.concat(evidenceProblems(raw));
+  const { readingsScope, ...rest } = raw;
+  if (readingsScope !== undefined) {
+    if (readingsScope !== "turn")
+      out.push(`readingsScope ${JSON.stringify(readingsScope)} must be "turn"`);
+    const readings = rest["readings"];
+    if (!isRec(readings) || Object.keys(readings).length === 0)
+      out.push("readingsScope needs readings");
+  }
+  return out.concat(evidenceProblems(rest));
 }
 
 function checkAt(at: unknown, out: string[]): void {

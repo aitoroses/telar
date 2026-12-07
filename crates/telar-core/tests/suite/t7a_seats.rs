@@ -11,7 +11,9 @@ mod tests {
     };
     use telar_core::seat::{SeatHolder, SeatId, SeatIdentity, SeatKey, SeatLabels};
     use telar_core::trail::MemoryTrailStore;
-    use telar_core::trail::{CanonicalUtc, Fact, StoredEntry, TrailStore, Work, WorkEvidence};
+    use telar_core::trail::{
+        CanonicalUtc, Fact, ReadingsScope, StoredEntry, TrailStore, Work, WorkEvidence,
+    };
     use telar_core::world::TimestampMs;
     use telar_core::world::{ManualClock, NoEvaluators};
 
@@ -560,6 +562,77 @@ mod tests {
                     .contains("work time is startedAt/endedAt; the host measures actions")
             );
         }
+    }
+
+    #[test]
+    fn readings_scope_turn_is_recorded_and_kept_on_replay() {
+        let mut eng = engine();
+        let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
+        let mut turn = work("w-turn");
+        if let Some(ev) = turn.evidence.as_mut() {
+            ev.readings_scope = Some(ReadingsScope::Work);
+        }
+        eng.record_work(&cheap, turn).unwrap();
+        let stored = eng.store().read_all().unwrap();
+        let payload = stored.iter().find(|e| e.kind == "work-recorded").unwrap();
+        let want = parse_exact_json(r#"{"readings":{"usd":0.25},"readingsScope":"turn"}"#);
+        assert_eq!(payload.payload.get("evidence"), Some(&want.unwrap()));
+        let replayed = replay_from_store(eng.store(), eng.validators()).unwrap();
+        let scopes: Vec<_> = replayed
+            .entries()
+            .iter()
+            .filter_map(|e| {
+                let Fact::WorkRecorded { work, .. } = e.fact() else {
+                    return None;
+                };
+                work.evidence.as_ref()?.readings_scope
+            })
+            .collect();
+        assert_eq!(scopes, vec![ReadingsScope::Work]);
+    }
+
+    #[test]
+    fn readings_scope_is_refused_off_turn_without_readings_and_off_work() {
+        let mut eng = engine();
+        let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
+        eng.record_work(&cheap, work("w-plain")).unwrap();
+        for (raw, want) in [
+            (
+                r#"{"readings":{"usd":1},"readingsScope":"session"}"#,
+                "must be \"turn\"",
+            ),
+            (
+                r#"{"refs":[{"kind":"url"}],"readingsScope":"turn"}"#,
+                "needs readings",
+            ),
+            (
+                r#"{"readings":{"durationMs":1},"readingsScope":"turn"}"#,
+                "cannot cover readings.durationMs",
+            ),
+        ] {
+            let ev = parse_exact_json(raw).unwrap();
+            let wire = WorkEvidence::from_wire_json(&ev, "work-recorded").unwrap_err();
+            assert!(wire.to_string().contains(want), "{wire}");
+            let bad = forged(&eng, |e| {
+                let _ = (e.kind == "work-recorded").then(|| set_value(e, "evidence", ev.clone()));
+            });
+            assert!(replay_err(&bad).contains(want));
+        }
+        let before = eng.store().read_all().unwrap();
+        let mut empty = work("w-empty");
+        empty.evidence = Some(WorkEvidence {
+            status: Some(200),
+            readings_scope: Some(ReadingsScope::Work),
+            ..WorkEvidence::default()
+        });
+        let refused = eng.record_work(&cheap, empty).unwrap_err();
+        assert_eq!(refused.code(), "INVALID_EVIDENCE");
+        assert_eq!(eng.store().read_all().unwrap(), before);
+        let observed = patch_fixture(
+            "check-observed",
+            r#"{"readings":{"usd":1},"readingsScope":"turn"}"#,
+        );
+        assert!(replay_err(&observed).contains("readingsScope"));
     }
 
     #[test]

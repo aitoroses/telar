@@ -283,6 +283,19 @@ describe("checkRunner (telar/contract)", () => {
     expect([badAt.id, badDur.id]).toEqual(["w", "w"]);
   });
 
+  it("accepts readingsScope turn on work evidence only, and only beside readings", () => {
+    const turn = { readings: { usd: 1 }, readingsScope: "turn" };
+    expect(workEvidenceProblems(turn)).toEqual([]);
+    expect(workEvidenceProblems({ ...turn, readingsScope: "session" })[0]).toContain('"turn"');
+    expect(workEvidenceProblems({ readingsScope: "turn" })).toEqual([
+      "readingsScope needs readings",
+    ]);
+    expect(workEvidenceProblems({ readings: {}, readingsScope: "turn" })).toEqual([
+      "readingsScope needs readings",
+    ]);
+    expect(evidenceProblems(turn)).toEqual(['unknown evidence key "readingsScope"']);
+  });
+
   it("matches the Rust claude-code runner argv and TELAR_SEAT parity baseline through host", () => {
     withScratchDir("telar-claude-parity-", (root) => {
       const bin = telarBinary();

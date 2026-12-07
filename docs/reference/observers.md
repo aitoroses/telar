@@ -303,9 +303,9 @@ Open map of finite numeric measure readings (`tokens.*`, `usd`, and custom insta
 
 ### `WorkEvidence`
 ```ts
-import type { Evidence, WorkEvidence } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<WorkEvidence, Omit<Evidence, "at" | "durationMs">> = true;
+import type { Evidence, WorkEvidence } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<WorkEvidence, Omit<Evidence, "at" | "durationMs"> & { readonly readingsScope?: "turn" | undefined }> = true;
 ```
-Subset of [`Evidence`](#evidence) attached to runner work records, omitting `at` and `durationMs`. See [Runner](../learn/04-world-and-powers.md#runner).
+Subset of [`Evidence`](#evidence) attached to runner work records, omitting `at` and `durationMs`, with an optional [`readingsScope: "turn"`](trail.md#world-evidence-and-readings). See [Runner](../learn/04-world-and-powers.md#runner).
 
 ### `COMMAND_OBSERVER_ID`
 ```ts

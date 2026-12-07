@@ -15,7 +15,7 @@ pub use self::entry::{
     BatchId, Entry, Provenance, Seq, SpecArtifact, StoreError, StoredEntry, StoredProvenance,
     StoredSpecArtifact, TrailError, TrailStore,
 };
-pub use self::evidence::{CanonicalUtc, Evidence, EvidenceRef, WorkEvidence};
+pub use self::evidence::{CanonicalUtc, Evidence, EvidenceRef, ReadingsScope, WorkEvidence};
 pub use self::extension::{
     ExtensionObservation, ExtensionOutcome, ExtensionOutput, ExtensionPoint, InputDigest, StepIndex,
 };

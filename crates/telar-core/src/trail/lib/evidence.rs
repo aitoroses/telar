@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 const KIND: &str = "check-observed";
 const CANONICAL_AT_FMT: &str = "YYYY-MM-DDTHH:MM:SS.sssZ";
 const DURATION_MS_KEY: &str = "durationMs";
+const READINGS_SCOPE_KEY: &str = "readingsScope";
 const TIME_FIX: &str = "work time is startedAt/endedAt; the host measures actions";
 const DUR_READING_FIX: &str = "use evidence.durationMs (observers)";
 
@@ -175,11 +176,33 @@ impl Evidence {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadingsScope {
+    Work,
+}
+
+impl ReadingsScope {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Work => "turn",
+        }
+    }
+
+    pub(super) fn parse(raw: &ExactJson, kind: &str) -> Result<Self, TrailError> {
+        if raw.as_str() == Some("turn") {
+            return Ok(Self::Work);
+        }
+        Err(malformed(kind, "evidence.readingsScope must be \"turn\""))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorkEvidence {
     pub refs: Vec<EvidenceRef>,
     pub status: Option<u16>,
     pub readings: Readings,
+    pub readings_scope: Option<ReadingsScope>,
 }
 
 impl WorkEvidence {
@@ -199,25 +222,47 @@ impl WorkEvidence {
     }
 
     #[must_use]
+    pub fn problem(&self) -> Option<&'static str> {
+        if self.has_duration_ms_reading() {
+            return Some(
+                "evidence.readings must not carry durationMs; use evidence.durationMs (observers)",
+            );
+        }
+        self.scope_problem()
+    }
+
+    fn scope_problem(&self) -> Option<&'static str> {
+        self.readings_scope?;
+        if self.readings.is_empty() {
+            return Some("evidence.readingsScope needs readings");
+        }
+        if self.has_duration_ms_reading() {
+            return Some("evidence.readingsScope cannot cover readings.durationMs");
+        }
+        None
+    }
+
+    #[must_use]
     pub fn to_exact_json(&self) -> ExactJson {
-        Evidence {
+        let mut json = Evidence {
             at: None,
             refs: self.refs.clone(),
             status: self.status,
             duration_ms: None,
             readings: self.readings.clone(),
         }
-        .to_exact_json()
+        .to_exact_json();
+        if let (ExactJson::Object(map), Some(scope)) = (&mut json, self.readings_scope) {
+            map.insert(
+                String::from(READINGS_SCOPE_KEY),
+                ExactJson::String(scope.as_str().to_owned()),
+            );
+        }
+        json
     }
 
     pub fn from_wire_json(raw: &ExactJson, kind: &str) -> Result<Self, TrailError> {
-        let ev = Evidence::from_exact_json_in(raw, kind)?;
-        if ev.at.is_some() || ev.duration_ms.is_some() {
-            return Err(malformed(
-                kind,
-                format!("evidence must not carry at or durationMs ({TIME_FIX})"),
-            ));
-        }
+        let ev = split_readings_scope(raw, kind)?;
         if ev.has_duration_ms_reading() {
             return Err(malformed(
                 kind,
@@ -226,28 +271,43 @@ impl WorkEvidence {
                 ),
             ));
         }
-        Ok(Self {
-            refs: ev.refs,
-            status: ev.status,
-            readings: ev.readings,
-        })
+        Ok(ev)
     }
 
     pub(super) fn from_replay_json(raw: &ExactJson, kind: &str) -> Result<Self, TrailError> {
-        let mut ev = Evidence::from_exact_json_in(raw, kind)?;
-        if ev.at.is_some() || ev.duration_ms.is_some() {
-            return Err(malformed(
-                kind,
-                format!("evidence must not carry at or durationMs ({TIME_FIX})"),
-            ));
-        }
+        let mut ev = split_readings_scope(raw, kind)?;
         drop_legacy_duration_ms(&mut ev.readings);
-        Ok(Self {
-            refs: ev.refs,
-            status: ev.status,
-            readings: ev.readings,
-        })
+        Ok(ev)
     }
+}
+
+fn split_readings_scope(raw: &ExactJson, kind: &str) -> Result<WorkEvidence, TrailError> {
+    let mut rest = raw.clone();
+    let scope_raw = if let ExactJson::Object(map) = &mut rest {
+        map.remove(READINGS_SCOPE_KEY)
+    } else {
+        None
+    };
+    let readings_scope = scope_raw
+        .map(|v| ReadingsScope::parse(&v, kind))
+        .transpose()?;
+    let ev = Evidence::from_exact_json_in(&rest, kind)?;
+    if ev.at.is_some() || ev.duration_ms.is_some() {
+        return Err(malformed(
+            kind,
+            format!("evidence must not carry at or durationMs ({TIME_FIX})"),
+        ));
+    }
+    let work = WorkEvidence {
+        refs: ev.refs,
+        status: ev.status,
+        readings: ev.readings,
+        readings_scope,
+    };
+    if let Some(problem) = work.scope_problem() {
+        return Err(malformed(kind, problem));
+    }
+    Ok(work)
 }
 
 pub(super) fn drop_legacy_duration_ms(readings: &mut Readings) {
