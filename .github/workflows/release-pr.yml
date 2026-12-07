@@ -20,6 +20,7 @@ jobs:
       actions: write
       contents: write
       pull-requests: write
+      statuses: write
     outputs:
       release_created: ${{ steps.cut.outputs.release_created }}
       tag_name: ${{ steps.cut.outputs.tag_name }}
@@ -94,6 +95,22 @@ jobs:
               exit 0
             fi
             head="$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json headRefOid --jq .headRefOid)"
+            old="$(gh api "repos/$GITHUB_REPOSITORY/contents/.release-please-manifest.json?ref=main" -H 'Accept: application/vnd.github.raw+json' | jq -r '."."')"
+            new="$(gh api "repos/$GITHUB_REPOSITORY/contents/.release-please-manifest.json?ref=$head" -H 'Accept: application/vnd.github.raw+json' | jq -r '."."')"
+            mark() {
+              if ! now="$(gh api "repos/$GITHUB_REPOSITORY/commits/$head/status" --jq '.statuses[] | select(.context == "release/major-needs-user") | .state + " " + .description')"; then
+                echo "release: the release/major-needs-user status on $head could not be read; this run posts none" >>"$GITHUB_STEP_SUMMARY"
+              elif [ "$now" != "$1 $2" ]; then
+                gh api "repos/$GITHUB_REPOSITORY/statuses/$head" -f state="$1" -f context=release/major-needs-user -f description="$2" >/dev/null
+              fi
+            }
+            if [ "${old%%.*}" != "${new%%.*}" ]; then
+              line="v$old -> v$new changes the major; it waits for the User's approval, then a person merges this PR"
+              mark failure "$line"
+              echo "release: #$number $line" >>"$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            mark success "v$old -> v$new keeps the major"
             gh pr merge "$number" --repo "$GITHUB_REPOSITORY" --merge --match-head-commit "$head"
             commit="$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json mergeCommit --jq .mergeCommit.oid)"
           fi
