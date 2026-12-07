@@ -29,6 +29,7 @@ mod seat_messages;
 mod source_open;
 mod spec_adoption;
 mod spec_vectors;
+mod spent_loops;
 mod sync_from_store;
 mod t5a_admission;
 mod t5a_engine;

@@ -593,6 +593,29 @@ fn candidates(listed: Option<&[String]>) -> Vec<Option<&str>> {
     )
 }
 
+pub(super) fn compute_spent_steps(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    debt: &OpenDebt,
+) -> Option<Vec<StepName>> {
+    if matches!(debt.subject, DebtSubject::Message(_)) || debt.shape.is_bound_resolution() {
+        return None;
+    }
+    let rec = table.cases.get(&debt.case_id)?;
+    let spec = artifacts.get(&rec.snapshot.spec_version)?;
+    let mut steps = Vec::new();
+    for variant in candidates(debt.variants()) {
+        let (_, step) = variant_step(spec, rec, debt.role(), variant).ok()?;
+        if !rec.spent_loops.contains(&step.name) {
+            return None;
+        }
+        if !steps.contains(&step.name) {
+            steps.push(step.name);
+        }
+    }
+    Some(steps)
+}
+
 pub(super) fn compute_answer_needs(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,

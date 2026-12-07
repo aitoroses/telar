@@ -17,7 +17,7 @@ use super::{
     PendingBound, ReplayError, StepMove,
 };
 use crate::protocol::{
-    BoundKey, BoundLimit, CaseId, CasesSpec, DataMap, ExactJson, FactId, JsonInteger,
+    BoundKey, BoundLimit, CaseId, CasesSpec, DataMap, EffectSpec, ExactJson, FactId, JsonInteger,
     NonEmptyString, ProtocolSpec, RecordMode, RoleName, StepSpec, ValidatorRegistry,
     validate_data_map,
 };
@@ -477,10 +477,7 @@ pub(super) fn apply_step_taken_t5a(
     let Some(rec) = table.cases.get_mut(case_id) else {
         return Ok(());
     };
-    if let Some(key) = step_spec.bound_key() {
-        let c = rec.bound_counts.entry(key).or_insert(0);
-        *c = c.saturating_add(1);
-    }
+    count_step(rec, step_spec, mv);
     rec.snapshot.state = mv.to.clone();
     rec.snapshot.visit = next_visit(rec.snapshot.visit())?;
     rec.observations.clear();
@@ -489,6 +486,19 @@ pub(super) fn apply_step_taken_t5a(
     }
     table.pending_effects.extend(effects);
     Ok(())
+}
+
+fn count_step(rec: &mut CaseRecord, step: &StepSpec, mv: &StepMove<'_>) {
+    if let Some(key) = step.bound_key() {
+        let c = rec.bound_counts.entry(key).or_insert(0);
+        *c = c.saturating_add(1);
+    }
+    let opens_only = (step.then.iter()).all(|e| matches!(e, EffectSpec::OpenChild { .. }));
+    if mv.from == mv.to && opens_only {
+        rec.spent_loops.insert(step.name.clone());
+    } else {
+        rec.spent_loops.clear();
+    }
 }
 
 fn verify_step_decision(

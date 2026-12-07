@@ -696,14 +696,18 @@ pub(super) fn stuck_cases(engine: &TrailEngine, unobservable: &UnobservableMap) 
     let why = |c: &AwaitedCheck| unobservable.get(&awaited_check_key(c));
     let stuck = stranded_cases(engine, |c| why(c).is_some()).into_iter();
     stuck
-        .map(|case| {
+        .map(|(case, spent)| {
             let checks = engine.case_awaited_checks(case.id());
-            let waits = (checks.iter())
+            let mut waits: Vec<String> = (checks.iter())
                 .filter_map(|c| {
                     let (check, args) = (c.check().as_str(), data_map_to_value(c.args()));
                     why(c).map(|u| format!("waits on {check} {args}: {}", u.why))
                 })
                 .collect();
+            let state = case.state();
+            waits.extend(spent.iter().map(|(step, role)| {
+                format!("step {step} by {role} already ran from {state} and left the case there")
+            }));
             StuckCase {
                 case: case.id().clone(),
                 waits,

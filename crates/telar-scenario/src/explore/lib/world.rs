@@ -9,7 +9,7 @@ use telar_core::case::{
     OpenReceipt, ReceiptKind,
 };
 use telar_core::protocol::{
-    CaseId, CasesSpec, DataMap, NamespacedName, ProtocolName, RoleName, StateName,
+    CaseId, CasesSpec, DataMap, NamespacedName, ProtocolName, RoleName, StateName, StepName,
     ValidatorRegistry,
 };
 use telar_core::seat::{SeatId, SeatKey, SeatLabels};
@@ -262,11 +262,30 @@ pub(super) fn seatings(eng: &Eng) -> Vec<Action> {
 
 type Awaiting<'a> = BTreeMap<&'a CaseId, BTreeSet<CaseId>>;
 
+pub type SpentSteps = BTreeSet<(StepName, RoleName)>;
+
 pub fn stranded_cases<S: TrailStore, C: Clock>(
     engine: &Engine<S, C>,
     unobservable: impl Fn(&AwaitedCheck) -> bool,
-) -> Vec<CaseSnapshot> {
-    stranded((engine, &shown_debts(engine)), unobservable)
+) -> Vec<(CaseSnapshot, SpentSteps)> {
+    let mut shown = Vec::new();
+    let mut spent: BTreeMap<CaseId, SpentSteps> = BTreeMap::new();
+    for (seat, debt) in shown_debts(engine) {
+        let Some(steps) = engine.debt_spent_steps(&debt) else {
+            shown.push((seat, debt));
+            continue;
+        };
+        let role = debt.role();
+        let by_case = spent.entry(debt.case_id().clone()).or_default();
+        by_case.extend(steps.into_iter().map(|step| (step, role.clone())));
+    }
+    let stuck = stranded((engine, &shown), unobservable).into_iter();
+    stuck
+        .map(|case| {
+            let steps = spent.remove(case.id()).unwrap_or_default();
+            (case, steps)
+        })
+        .collect()
 }
 
 pub(super) fn stranded<S: TrailStore, C: Clock>(
