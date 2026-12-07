@@ -205,6 +205,10 @@ export const {{ declare, call }} = demo;
     }
 
     fn seed(proof: &Proof, v1: &Value, data: &Value) -> (CaseId, String) {
+        seed_raw(proof, v1, &data.to_string())
+    }
+
+    fn seed_raw(proof: &Proof, v1: &Value, data: &str) -> (CaseId, String) {
         let spec = admit(v1);
         let hash = spec.cases().cases_hash().to_string();
         let mut eng = Engine::new(
@@ -219,7 +223,7 @@ export const {{ declare, call }} = demo;
             eng.bind_seat(RoleName::new(role).unwrap(), SeatKey::All)
                 .unwrap();
         }
-        let exact = parse_exact_json(&data.to_string()).unwrap();
+        let exact = parse_exact_json(data).unwrap();
         let map: BTreeMap<_, _> = exact.as_object().unwrap().clone();
         let case = eng
             .open_case(&ProtocolName::new("work").unwrap(), map)
@@ -396,6 +400,42 @@ export const {{ declare, call }} = demo;
             proof.data_of(&c1),
             json!({"title": "a", "owner": "unassigned"})
         );
+    }
+
+    fn score_fields(owner: bool) -> Value {
+        let mut fields = json!({"title": title(), "score": {"schema": {"kind": "number"}}});
+        if owner {
+            fields["owner"] = title();
+        }
+        fields
+    }
+
+    #[test]
+    fn a_number_the_upcaster_passes_through_in_another_spelling_does_not_block_the_move() {
+        let proof = Proof::new("upcast-spelling");
+        let v1 = spec_with(&score_fields(false), None);
+        let (c1, v1_hash) = seed_raw(&proof, &v1, r#"{"title":"a","score":1e0}"#);
+        proof.install(
+            &spec_with(&score_fields(true), Some(UPCASTER)),
+            Some(ADD_OWNER),
+        );
+        proof.host();
+        assert_ne!(proof.version_of(&c1), v1_hash);
+        let expected = json!({"title": "a", "score": 1.0, "owner": "unassigned"});
+        assert_eq!(proof.data_of(&c1), expected);
+        assert_eq!(proof.moved().len(), 1);
+        proof.replay_ok();
+    }
+
+    #[test]
+    fn an_upcast_that_changes_a_numeric_field_by_value_is_refused() {
+        let proof = Proof::new("upcast-score-changed");
+        let v1 = spec_with(&score_fields(false), None);
+        let (c1, v1_hash) = seed_raw(&proof, &v1, r#"{"title":"a","score":1e0}"#);
+        let body = "return { data: { ...data, score: 2, owner: \"unassigned\" } };";
+        proof.install(&spec_with(&score_fields(true), Some(UPCASTER)), Some(body));
+        proof.host();
+        assert_pinned(&proof, &c1, &v1_hash);
     }
 
     fn adopt_scenario(id: &str, v2: &Value, expect: &Value) -> Value {
