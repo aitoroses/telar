@@ -1,10 +1,11 @@
 import { defineObserver, type Observed, type Observer } from "../observer.js";
 import type { WorldPowers } from "../powers.js";
 import { resolveGithubCommitTarget } from "./github-api.js";
-import { readUnstartedGroups, type UnstartedGroup } from "./github-runs.js";
+import { readUnstartedGroups, withinRetries, type UnstartedGroup } from "./github-runs.js";
 import {
   githubChecksParams,
   mergedPullAt,
+  resolveAfterMs,
   resolveAt,
   resolveStartupRetries,
   type GithubChecksParams,
@@ -29,9 +30,10 @@ function readOwedRestarts(
       : head;
   if (sha === undefined) return [];
   const retries = resolveStartupRetries(entry, p);
-  return readUnstartedGroups(powers, repoBase, sha, entry.exclude).filter(
-    (group) => group.count <= retries,
-  );
+  return readUnstartedGroups(powers, repoBase, sha, {
+    exclude: entry.exclude,
+    afterMs: resolveAfterMs(entry, p, args),
+  }).filter((group) => withinRetries(group, retries));
 }
 
 /**

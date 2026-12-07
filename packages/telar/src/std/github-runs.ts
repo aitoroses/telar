@@ -8,15 +8,31 @@ import {
   isRec,
   jsonId,
   nonEmpty,
+  parseIsoMs,
   parseNumericId,
 } from "./github-api.js";
 
-/** The latest run of one workflow and event at a head that never started, and how often that happened. */
+/**
+ * The latest run of one workflow and event at a head that never started, how often that happened,
+ * and the pull requests GitHub associates with that run.
+ */
 export interface UnstartedGroup {
   readonly runId: string;
   readonly event: string;
   readonly count: number;
   readonly refs: readonly EvidenceRef[];
+  readonly pulls: readonly string[];
+}
+
+/** Which runs the read keeps: `exclude` names or paths are dropped, and with `afterMs` a run that ended at or before it is stale. */
+export interface RunsFilter {
+  readonly exclude?: readonly string[] | undefined;
+  readonly afterMs?: number | undefined;
+}
+
+/** A restart is owed for a group while its startup failures are within `startupRetries`; past it, CI failed. */
+export function withinRetries(group: UnstartedGroup, startupRetries: number): boolean {
+  return group.count <= startupRetries;
 }
 
 interface WorkflowRun {
@@ -24,22 +40,40 @@ interface WorkflowRun {
   readonly event: string;
   readonly attempt: number;
   readonly unstarted: boolean;
+  readonly pulls: readonly string[];
   readonly url?: string;
 }
 
-function isUnstarted(item: Readonly<Record<string, unknown>>): boolean {
+function isUnstarted(
+  item: Readonly<Record<string, unknown>>,
+  afterMs: number | undefined,
+): boolean {
   const conclusion = item["conclusion"];
-  return (
+  const unstarted =
     conclusion === "startup_failure" ||
     conclusion === "action_required" ||
-    item["status"] === "action_required"
-  );
+    item["status"] === "action_required";
+  if (!unstarted || afterMs === undefined) return unstarted;
+  const at = parseIsoMs(item["updated_at"]) ?? parseIsoMs(item["run_started_at"]);
+  return at === undefined || at > afterMs;
+}
+
+function pullNumbers(item: Readonly<Record<string, unknown>>): readonly string[] {
+  const raw = item["pull_requests"];
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const pr of raw as readonly unknown[]) {
+    const number = isRec(pr) ? jsonId(pr["number"]) : undefined;
+    if (number !== undefined && /^\d+$/.test(number) && !out.includes(number)) out.push(number);
+  }
+  return out;
 }
 
 function parseRun(
   item: unknown,
   sha: string,
   exclude: ReadonlySet<string>,
+  afterMs: number | undefined,
 ): { readonly key: string; readonly run: WorkflowRun } | undefined {
   if (!isRec(item)) return undefined;
   const headSha = nonEmpty(item["head_sha"]);
@@ -64,7 +98,8 @@ function parseRun(
       id,
       event,
       attempt,
-      unstarted: isUnstarted(item),
+      unstarted: isUnstarted(item, afterMs),
+      pulls: pullNumbers(item),
       ...(url !== undefined ? { url } : {}),
     },
   };
@@ -78,6 +113,7 @@ function earlierUnstartedAttempts(
   powers: WorldPowers,
   repoBase: string,
   run: WorkflowRun,
+  afterMs: number | undefined,
 ): readonly EvidenceRef[] {
   const refs: EvidenceRef[] = [];
   for (let attempt = 1; attempt < run.attempt; attempt++) {
@@ -85,7 +121,7 @@ function earlierUnstartedAttempts(
       powers,
       `${repoBase}/actions/runs/${run.id}/attempts/${String(attempt)}`,
     );
-    if (!isUnstarted(doc)) continue;
+    if (!isUnstarted(doc, afterMs)) continue;
     const suffix = `/attempts/${String(attempt)}`;
     refs.push({
       kind: "workflow-run",
@@ -100,16 +136,23 @@ function unstartedGroup(
   powers: WorldPowers,
   repoBase: string,
   runs: readonly WorkflowRun[],
+  afterMs: number | undefined,
 ): UnstartedGroup | undefined {
   const ordered = runs.toSorted((a, b) => compareOptionalUnsignedInt(a.id, b.id));
   const latest = ordered[ordered.length - 1];
   if (latest === undefined || !latest.unstarted) return undefined;
   const refs: EvidenceRef[] = [];
   for (const run of ordered) {
-    refs.push(...earlierUnstartedAttempts(powers, repoBase, run));
+    refs.push(...earlierUnstartedAttempts(powers, repoBase, run, afterMs));
     if (run.unstarted) refs.push(runRef(run));
   }
-  return { runId: latest.id, event: latest.event, count: refs.length, refs };
+  return {
+    runId: latest.id,
+    event: latest.event,
+    count: refs.length,
+    refs,
+    pulls: latest.pulls,
+  };
 }
 
 /**
@@ -121,7 +164,7 @@ export function readUnstartedGroups(
   powers: WorldPowers,
   repoBase: string,
   sha: string,
-  exclude: readonly string[] = [],
+  filter: RunsFilter = {},
 ): readonly UnstartedGroup[] {
   if (!isFullSha(sha)) return [];
   const items = fetchAllPages(powers, {
@@ -130,10 +173,10 @@ export function readUnstartedGroups(
     itemLabel: "workflow runs",
     pageUrl: (query) => `${repoBase}/actions/runs?head_sha=${sha}&${query}`,
   });
-  const skip = new Set(exclude);
+  const skip = new Set(filter.exclude ?? []);
   const groups = new Map<string, WorkflowRun[]>();
   for (const item of items) {
-    const parsed = parseRun(item, sha, skip);
+    const parsed = parseRun(item, sha, skip, filter.afterMs);
     if (parsed === undefined) continue;
     const group = groups.get(parsed.key);
     if (group === undefined) groups.set(parsed.key, [parsed.run]);
@@ -141,7 +184,7 @@ export function readUnstartedGroups(
   }
   const out: UnstartedGroup[] = [];
   for (const runs of groups.values()) {
-    const group = unstartedGroup(powers, repoBase, runs);
+    const group = unstartedGroup(powers, repoBase, runs, filter.afterMs);
     if (group !== undefined) out.push(group);
   }
   return out;

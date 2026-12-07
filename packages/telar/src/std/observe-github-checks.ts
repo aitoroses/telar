@@ -30,7 +30,7 @@ import {
   type Parsed,
   type PullSummary,
 } from "./github-api.js";
-import { readUnstartedGroups } from "./github-runs.js";
+import { readUnstartedGroups, withinRetries } from "./github-runs.js";
 
 /** Which commit github-checks reads: the head itself, or the merge commit of a merged PR with that head. */
 export type GithubChecksAt = "head" | "merge-commit";
@@ -315,7 +315,7 @@ function applyAfterFloor(
   return state;
 }
 
-function resolveAfterMs(
+export function resolveAfterMs(
   entry: GithubChecksEntry,
   p: GithubChecksParams,
   args: Readonly<Record<string, unknown>>,
@@ -663,9 +663,10 @@ function observeChecksAt(powers: WorldPowers, read: ChecksRead, sha: string): Ob
   collectStatuses(fetchAllStatuses(powers, checksBase), states, runs, read.afterMs);
   const verdict = evaluateChecks(read.entry, states, runs);
   if (verdict.ok !== null) return verdict;
-  const spent = readUnstartedGroups(powers, read.repoBase, sha, read.entry.exclude).filter(
-    (group) => group.count > read.startupRetries,
-  );
+  const spent = readUnstartedGroups(powers, read.repoBase, sha, {
+    exclude: read.entry.exclude,
+    afterMs: read.afterMs,
+  }).filter((group) => !withinRetries(group, read.startupRetries));
   if (spent.length === 0) return verdict;
   return { ok: false, evidence: { refs: spent.flatMap((group) => group.refs) } };
 }

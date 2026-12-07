@@ -109,21 +109,27 @@ Returns an array of `{ file: string, count: number }`.
 
 ### telar.std/action/github-restart-runs/1
 
-`githubRestartRuns(params?)` from `telar/std` makes this action, run in the installation; list what it returns in `defineInstallation({ actions })`. It restarts the workflows whose latest run at `head` never started, as the [startup failure read](observers.md#startup-failures) of `github-checks/1` finds them. For each one it sends `POST /repos/{repo}/actions/runs/{id}/rerun`. When GitHub refuses that rerun with `403` or `422` and the run's event is `pull_request` or `pull_request_target`, it closes and reopens the open pull request with that head (`PATCH /repos/{repo}/pulls/{number}` to `closed`, then `open`), once per head. Gate the step that calls it on [`github-unstarted/1`](observers.md#telarstdobservegithub-unstarted1), which owes a restart only within `startupRetries`. Once a run restarts, its latest attempt has started, so a second call returns `restarted: []` and writes nothing.
+`githubRestartRuns(params?)` from `telar/std` makes this action, run in the installation; list what it returns in `defineInstallation({ actions })`. It restarts exactly the workflows [`github-unstarted/1`](observers.md#telarstdobservegithub-unstarted1) owes a restart at `head`: by the [startup failure read](observers.md#startup-failures), their latest run never started, at most `startupRetries` times, and not at or before `after`. A workflow past its budget is never restarted, since `github-checks/1` already answers `ok: false` for it. Give the action the same `exclude` and `startupRetries` as the step's checks, and the same `after`.
+
+For each owed workflow it sends `POST /repos/{repo}/actions/runs/{id}/rerun`. When GitHub refuses that rerun with `403` or `422` and the run's event is `pull_request` or `pull_request_target`, it closes and reopens the pull request the run names in its `pull_requests` (`PATCH /repos/{repo}/pulls/{number}` to `closed`, then `open`), once per pull request. It first reads `/pulls/{number}` and needs it open with its head at the commit. When the run names no pull request (as for a pull request from a fork), several, or one that is closed or has moved on, it refuses with `PULL_REQUEST_UNRESOLVED` and touches no pull request.
+
+Once a run is rerun, its latest attempt has started, so a second call returns `restarted: []` and writes nothing. A reopen has a gap: the old run stays the latest until GitHub lists the run the reopen starts, and a call in that gap reopens the pull request again. Bound the step that calls the action, so a repeat reaches someone instead of looping.
 
 | Param | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `apiScheme` | `"http"` or `"https"` | `"https"` | GitHub API scheme |
 | `apiAuthority` | string | `"api.github.com"` | GitHub API host and port |
 | `exclude` | string[] | `[]` | Workflow names or paths never restarted, as in `github-checks/1`'s `exclude` |
+| `startupRetries` | non-negative integer | `1` | Restarts per workflow at a commit, as in `github-checks/1`'s `startupRetries` |
 
 | Argument | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
 | `repo` | string | Yes | none | `owner/name`; anything else refuses with `INVALID_INPUT` |
 | `head` | string | Yes | none | Hex commit sha; a short sha restarts nothing |
 | `at` | `"head"` or `"merge-commit"` | No | `"head"` | With `"merge-commit"`, restarts the runs at the merge commit of the merged pull request with that head, and nothing before it merges |
+| `after` | string | No | none | ISO-8601 timestamp; a run last updated at or before it is stale and not restarted. An invalid one refuses with `INVALID_INPUT` |
 
-Returns `{ restarted: { runId: string, how: "rerun" \| "reopen", pull?: string }[] }`. Invalid params throw `INVALID_ACTION` when `githubRestartRuns` is called. Any other GitHub error status, or a refused rerun with no open pull request to reopen, records `GITHUB_API_ERROR`.
+Returns `{ restarted: { runId: string, how: "rerun" \| "reopen", pull?: string }[] }`. Invalid params throw `INVALID_ACTION` when `githubRestartRuns` is called. A GitHub error status other than a refused `pull_request` rerun records `GITHUB_API_ERROR`.
 
 It needs `network` grants on `roster.grants["telar.std"]` for `GET` and for `POST` and `PATCH` under `/repos/{owner}/{name}/`. On `https://api.github.com` the host sends the same token as `github-checks/1` (`GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth token`), which needs the `actions: write` and `pull_requests: write` permissions.
 
@@ -146,6 +152,7 @@ When an action fails or is refused, `telar host` records `action-completed` with
 | `NETWORK_ERROR` | HTTP transport failed |
 | `GIT_COMMAND_FAILED` | `git` exited non-zero or returned unexpected output |
 | `GITHUB_API_ERROR` | GitHub answered a request of `github-restart-runs/1` with an error status |
+| `PULL_REQUEST_UNRESOLVED` | GitHub refused a `pull_request` rerun and the run names no single open pull request at the commit to reopen |
 
 ## Example
 
@@ -361,15 +368,15 @@ Constant action identifier `"telar.std/action/github-restart-runs/1"` for [`gith
 
 ### `GithubRestartRunsAction`
 ```ts
-import type { GITHUB_RESTART_RUNS_ACTION_ID, GithubRestartRunsAction, RestartedRun } from "telar/std"; import type { Infer, RunnableAction } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const id: Eq<GithubRestartRunsAction["id"], typeof GITHUB_RESTART_RUNS_ACTION_ID> = true; export const input: Eq<Flat<Infer<GithubRestartRunsAction["input"]>>, { readonly repo: string; readonly head: string; readonly at?: "head" | "merge-commit" }> = true; export const output: Eq<Infer<GithubRestartRunsAction["output"]>["restarted"], readonly RestartedRun[]> = true; export const runnable: GithubRestartRunsAction extends RunnableAction ? true : never = true;
+import type { GITHUB_RESTART_RUNS_ACTION_ID, GithubRestartRunsAction, RestartedRun } from "telar/std"; import type { Infer, RunnableAction } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const id: Eq<GithubRestartRunsAction["id"], typeof GITHUB_RESTART_RUNS_ACTION_ID> = true; export const input: Eq<Flat<Infer<GithubRestartRunsAction["input"]>>, { readonly repo: string; readonly head: string; readonly at?: "head" | "merge-commit"; readonly after?: string }> = true; export const output: Eq<Infer<GithubRestartRunsAction["output"]>["restarted"], readonly RestartedRun[]> = true; export const runnable: GithubRestartRunsAction extends RunnableAction ? true : never = true;
 ```
-The [`RunnableAction`](#runnableaction) [`githubRestartRuns`](#githubrestartruns) returns: input `{ repo, head, at? }`, output `{ restarted }`. See [Action](../learn/02-protocols-and-needs.md#action).
+The [`RunnableAction`](#runnableaction) [`githubRestartRuns`](#githubrestartruns) returns: input `{ repo, head, at?, after? }`, output `{ restarted }`. See [Action](../learn/02-protocols-and-needs.md#action).
 
 ### `GithubRestartRunsParams`
 ```ts
-import type { GithubRestartRunsParams } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<GithubRestartRunsParams, { readonly apiScheme?: "http" | "https"; readonly apiAuthority?: string; readonly exclude?: readonly string[] }> = true;
+import type { GithubRestartRunsParams } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<GithubRestartRunsParams, { readonly apiScheme?: "http" | "https"; readonly apiAuthority?: string; readonly exclude?: readonly string[]; readonly startupRetries?: number }> = true;
 ```
-Params of [`githubRestartRuns`](#githubrestartruns): where the GitHub API is, and which workflows are never restarted. See [Action](../learn/02-protocols-and-needs.md#action).
+Params of [`githubRestartRuns`](#githubrestartruns): where the GitHub API is, which workflows are never restarted, and the retry budget per workflow. See [Action](../learn/02-protocols-and-needs.md#action).
 
 ### `RestartedRun`
 ```ts

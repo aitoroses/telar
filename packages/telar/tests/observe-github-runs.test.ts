@@ -64,6 +64,8 @@ interface RunInput {
   readonly event?: string;
   readonly name?: string;
   readonly sha?: string;
+  readonly updatedAt?: string;
+  readonly pulls?: readonly number[];
 }
 
 function run(r: RunInput): Record<string, unknown> {
@@ -78,6 +80,8 @@ function run(r: RunInput): Record<string, unknown> {
     status: r.status ?? "completed",
     conclusion: r.conclusion === undefined ? "startup_failure" : r.conclusion,
     html_url: `https://github.com/acme/api/actions/runs/${String(r.id)}`,
+    updated_at: r.updatedAt ?? "2026-12-07T19:05:00Z",
+    pull_requests: (r.pulls ?? []).map((number) => ({ number, head: { sha: r.sha ?? HEAD } })),
   };
 }
 
@@ -140,6 +144,21 @@ describe("github-checks startupRetries", () => {
       ok: false,
       evidence: { refs: [ref("501"), ref("502")] },
     });
+  });
+
+  it("keeps a startup failure at or before after pending, as a stale failed check is", () => {
+    const stale = [run({ id: 501, updatedAt: "2026-12-07T19:00:01Z" })];
+    const after = { ...base, after: "2026-12-07T19:01:00Z" };
+    expect(checks(after, [...checksAt(HEAD), runsAt(HEAD, stale)])).toEqual({ ok: null });
+    const fresh = [run({ id: 501, updatedAt: "2026-12-07T19:01:01Z" })];
+    expect(checks(after, [...checksAt(HEAD), runsAt(HEAD, fresh)])).toEqual({
+      ok: false,
+      evidence: { refs: [ref("501")] },
+    });
+    const both = [run({ id: 501, updatedAt: "2026-12-07T19:00:01Z" }), run({ id: 502 })];
+    expect(
+      checks({ ...after, startupRetries: 1 }, [...checksAt(HEAD), runsAt(HEAD, both)]),
+    ).toEqual({ ok: null });
   });
 
   it("counts the earlier unstarted attempts of a rerun run", () => {
@@ -285,7 +304,18 @@ describe("github-unstarted", () => {
     expect(unstarted(base, [runsAt(HEAD, [run({ id: 501 })])])).toEqual({ ok: null });
     const queued = [run({ id: 501 }), run({ id: 502, conclusion: null, status: "queued" })];
     expect(unstarted(p, [runsAt(HEAD, queued)])).toEqual({ ok: null });
+    const stale = [run({ id: 501, updatedAt: "2026-12-07T19:00:01Z" })];
+    expect(unstarted({ ...p, after: "2026-12-07T19:01:00Z" }, [runsAt(HEAD, stale)])).toEqual({
+      ok: null,
+    });
   });
+});
+
+const pullAt = (number: number) => ({ number, state: "open", head: { sha: HEAD } });
+const openPull = (number: number): Stub => ({
+  path: `${API}/pulls/${String(number)}`,
+  status: 200,
+  body: pullAt(number),
 });
 
 describe("github-restart-runs", () => {
@@ -314,14 +344,13 @@ describe("github-restart-runs", () => {
     const seen: WorldNetworkRequest[] = [];
     const out = restart(
       [
-        runsAt(HEAD, [run({ id: 501 }), run({ id: 601, workflow: 8, name: "deploy" })]),
+        runsAt(HEAD, [
+          run({ id: 501, pulls: [122] }),
+          run({ id: 601, workflow: 8, name: "deploy", pulls: [122] }),
+        ]),
         { method: "POST", path: `${API}/actions/runs/501/rerun`, status: 403, body: {} },
         { method: "POST", path: `${API}/actions/runs/601/rerun`, status: 422, body: {} },
-        {
-          path: `${API}/commits/${HEAD}/pulls`,
-          status: 200,
-          body: [{ number: 122, state: "open", head: { sha: HEAD } }],
-        },
+        openPull(122),
         { method: "PATCH", path: `${API}/pulls/122`, status: 200, body: {} },
       ],
       seen,
@@ -336,6 +365,92 @@ describe("github-restart-runs", () => {
       '{"state":"closed"}',
       '{"state":"open"}',
     ]);
+  });
+
+  it("reopens the pull request the refused run names, not another open one on the head", () => {
+    const seen: WorldNetworkRequest[] = [];
+    const out = restart(
+      [
+        runsAt(HEAD, [run({ id: 501, pulls: [122] })]),
+        { method: "POST", path: `${API}/actions/runs/501/rerun`, status: 403, body: {} },
+        { path: `${API}/commits/${HEAD}/pulls`, status: 200, body: [pullAt(123), pullAt(122)] },
+        openPull(123),
+        openPull(122),
+        { method: "PATCH", path: `${API}/pulls/122`, status: 200, body: {} },
+        { method: "PATCH", path: `${API}/pulls/123`, status: 200, body: {} },
+      ],
+      seen,
+    );
+    expect(out).toEqual({ restarted: [{ runId: "501", how: "reopen", pull: "122" }] });
+    expect(seen.filter((r) => r.method === "PATCH").map((r) => new URL(r.url).pathname)).toEqual([
+      `${API}/pulls/122`,
+      `${API}/pulls/122`,
+    ]);
+  });
+
+  it("refuses and touches no pull request when the refused run names none, several, or a closed one", () => {
+    const closed = {
+      path: `${API}/pulls/122`,
+      status: 200,
+      body: { ...pullAt(122), state: "closed" },
+    };
+    for (const [pulls, stubs] of [
+      [[], []],
+      [
+        [122, 123],
+        [openPull(122), openPull(123)],
+      ],
+      [[122], [closed]],
+    ] as const) {
+      const seen: WorldNetworkRequest[] = [];
+      expect(() =>
+        restart(
+          [
+            runsAt(HEAD, [run({ id: 501, pulls })]),
+            { method: "POST", path: `${API}/actions/runs/501/rerun`, status: 403, body: {} },
+            ...stubs,
+          ],
+          seen,
+        ),
+      ).toThrow(expect.objectContaining({ code: "PULL_REQUEST_UNRESOLVED" }));
+      expect(seen.some((r) => r.method === "PATCH")).toBe(false);
+    }
+  });
+
+  it("restarts only the workflows within their retry budget, as github-unstarted owes them", () => {
+    const seen: WorldNetworkRequest[] = [];
+    const runs = [
+      run({ id: 501, event: "push" }),
+      run({ id: 502, event: "push" }),
+      run({ id: 601, workflow: 8, name: "deploy", event: "push" }),
+    ];
+    const out = restart(
+      [
+        runsAt(HEAD, runs),
+        { method: "POST", path: `${API}/actions/runs/502/rerun`, status: 201, body: {} },
+        { method: "POST", path: `${API}/actions/runs/601/rerun`, status: 201, body: {} },
+      ],
+      seen,
+    );
+    expect(out).toEqual({ restarted: [{ runId: "601", how: "rerun" }] });
+    expect(unstarted({ ...base, startupRetries: 1 }, [runsAt(HEAD, runs)])).toEqual({
+      ok: true,
+      evidence: { refs: [ref("601")] },
+    });
+    expect(seen.filter((r) => r.method === "POST").length).toBe(1);
+  });
+
+  it("restarts nothing for a startup failure at or before after", () => {
+    const stale = [run({ id: 501, event: "push", updatedAt: "2026-12-07T19:00:01Z" })];
+    expect(
+      action.run(
+        { repo: "acme/api", head: HEAD, after: "2026-12-07T19:01:00Z" },
+        world([runsAt(HEAD, stale)]),
+      ),
+    ).toEqual({ restarted: [] });
+    expect(() =>
+      action.run({ repo: "acme/api", head: HEAD, after: "yesterday" }, world([])),
+    ).toThrow(ActionError);
   });
 
   it("restarts nothing once the latest runs started, so a second call is harmless", () => {
@@ -389,6 +504,7 @@ describe("github-restart-runs", () => {
   it("refuses invalid params when it is made and a repo that is not owner/name", () => {
     expect(() => githubRestartRuns({ exclude: [""] })).toThrow(ActionError);
     expect(() => githubRestartRuns({ apiAuthority: "" })).toThrow(ActionError);
+    expect(() => githubRestartRuns({ startupRetries: -1 })).toThrow(ActionError);
     expect(() => action.run({ repo: "api", head: HEAD }, world([]))).toThrow(
       'repo must be "owner/name"',
     );
