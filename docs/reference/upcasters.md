@@ -1,6 +1,6 @@
 # Upcasters
 
-An upcaster rewrites an open case's data so that the case can [move](trail.md#case-moves) to the adopted spec version when its data fails the adopted schema, for example because the adopted schema adds a required field. A protocol names it, and the host, `telar check` and the scenario `adopt` step call it before the move ([ADR 0008](../adr/0008-a-version-is-a-content-hash-and-open-cases-end-on-theirs.md)). The move records what it returned, and replay never runs it. The rules a move with an upcast holds are in [Upcasts](trail.md#upcasts).
+An upcaster rewrites an open case's data so that the case can [move](trail.md#case-moves) to the adopted spec version when its data fails the adopted schema, for example because the adopted schema adds a required field. A protocol names it, and the host, `telar check` and the scenario `adopt` step call it before the move ([ADR 0008](../adr/0008-a-version-is-a-content-hash-and-open-cases-end-on-theirs.md)). Replay never runs it. What the move records, and the rules a move with an upcast holds, are in [Upcasts](trail.md#upcasts).
 
 ## Declare an upcaster
 

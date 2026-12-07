@@ -468,6 +468,14 @@ pub(super) fn apply_case_moved(
         upcast: upcast.clone(),
     };
     let moved = move_case((artifacts, table), &mv, (spec, validators)).map_err(invalid)?;
+    if upcast
+        .as_ref()
+        .is_some_and(|up| up.data != moved.snapshot.data)
+    {
+        return Err(invalid(String::from(
+            "the recorded upcast data is not the data the move applies",
+        )));
+    }
     table.cases.insert(case_id.clone(), moved);
     Ok(())
 }

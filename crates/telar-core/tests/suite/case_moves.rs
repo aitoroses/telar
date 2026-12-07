@@ -548,8 +548,7 @@ mod tests {
         parse_exact_json(raw).unwrap().as_object().unwrap().clone()
     }
 
-    #[test]
-    fn an_upcast_that_respells_an_accepted_number_moves_and_keeps_its_stored_spelling() {
+    fn adopted_scored_case() -> (Eng, CaseId) {
         let number = json!({"schema": {"kind": "number"}});
         let v1 = spec(
             &json!({"title": string_field(), "score": number}),
@@ -570,22 +569,30 @@ mod tests {
             .unwrap()
             .case_id;
         eng.adopt_spec(v2, None).unwrap();
-        let moved_to = |data: &str| {
-            [CaseMove {
-                case: scored.clone(),
-                upcast: Some(CaseUpcast {
-                    upcaster: UpcasterId::new(UPCASTER).unwrap(),
-                    data: exact(data),
-                }),
-            }]
-        };
-        let reason = refused_reason(
-            &mut eng,
-            &moved_to(r#"{"title":"a","score":2,"owner":"x"}"#),
-        );
+        (eng, scored)
+    }
+
+    fn exact_upcast(case: &CaseId, data: &str) -> [CaseMove; 1] {
+        [CaseMove {
+            case: case.clone(),
+            upcast: Some(CaseUpcast {
+                upcaster: UpcasterId::new(UPCASTER).unwrap(),
+                data: exact(data),
+            }),
+        }]
+    }
+
+    #[test]
+    fn an_upcast_that_respells_an_accepted_number_moves_and_keeps_its_stored_spelling() {
+        let (mut eng, scored) = adopted_scored_case();
+        let changed = exact_upcast(&scored, r#"{"title":"a","score":2,"owner":"x"}"#);
+        let reason = refused_reason(&mut eng, &changed);
         assert!(reason.contains("changes field score"), "{reason}");
-        eng.move_cases(&moved_to(r#"{"title":"a","score":1,"owner":"x"}"#))
-            .unwrap();
+        eng.move_cases(&exact_upcast(
+            &scored,
+            r#"{"title":"a","score":1,"owner":"x"}"#,
+        ))
+        .unwrap();
         let score = eng.snapshot(&scored).unwrap().data()["score"].to_json_string();
         assert_eq!(score, "1e0");
         let fact = eng.store().entries().last().unwrap().payload.clone();
@@ -593,5 +600,19 @@ mod tests {
         assert!(recorded.contains(r#""score":1e0"#), "{recorded}");
         let world = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
         assert_eq!(world.cases(), &eng.snapshots());
+    }
+
+    #[test]
+    fn replay_refuses_recorded_upcast_data_whose_stored_form_the_move_does_not_apply() {
+        let (eng, scored) = adopted_scored_case();
+        let respelled = json!({"title": "a", "score": 1, "owner": "x"});
+        let upcast = json!({"upcaster": UPCASTER, "data": respelled});
+        let forged = forge_move(&eng, &scored, Some(upcast));
+        let err = replay_from_store(&forged, &ValidatorRegistry::new()).unwrap_err();
+        assert!(
+            matches!(&err, ReplayError::InvalidCaseMove { reason, .. }
+                if reason.contains("not the data the move applies")),
+            "{err:?}"
+        );
     }
 }
