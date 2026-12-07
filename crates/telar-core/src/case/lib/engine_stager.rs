@@ -452,6 +452,9 @@ impl<'a> Stager<'a> {
     }
 
     fn entry_spec_version(&self, staged: &StagedBatch, fact: &Fact) -> CasesHash {
+        if let Fact::CaseMoved { to, .. } = fact {
+            return to.clone();
+        }
         if let Fact::CaseOpened { origin, .. } = fact {
             return self.open_spec_version(staged, origin);
         }

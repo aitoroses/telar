@@ -10,6 +10,7 @@ use super::engine_ops::{admitted_step, parse_bound_resolution, stage_bound_answe
 use super::engine_stager::{
     HookGate, StagedBatch, Stager, StagerEval, WorldCheck, check_recipients, opened_fact,
 };
+use super::moves::stage_move;
 use super::rule_version::RuleVersion;
 use super::{CaseTable, ReplayError, WorldReducer};
 use crate::protocol::{
@@ -68,6 +69,7 @@ enum Input<'a> {
     Message(&'a Fact),
     Answer(RecordedAnswer<'a>),
     Cancel(&'a CaseId, &'a NonEmptyString),
+    Moves(Vec<&'a CaseId>),
 }
 
 struct RecordedAnswer<'a> {
@@ -171,6 +173,16 @@ fn recorded_cancel(rest: &[Entry]) -> Option<Input<'_>> {
         .map(|(case_id, reason)| Input::Cancel(case_id, reason))
 }
 
+fn recorded_moves(rest: &[Entry]) -> Input<'_> {
+    let moved = rest.iter().map_while(|e| {
+        let Fact::CaseMoved { case_id, .. } = e.fact() else {
+            return None;
+        };
+        Some(case_id)
+    });
+    Input::Moves(moved.collect())
+}
+
 fn world_check(fact: &Fact) -> Option<WorldCheck<'_>> {
     let Fact::CheckObserved {
         check,
@@ -230,6 +242,8 @@ fn recover_input(batch: &[Entry], at: usize) -> Result<Input<'_>, ReplayError> {
         Some(Input::Message(fact))
     } else if matches!(fact, Fact::CaseCancelled { .. }) {
         recorded_cancel(rest)
+    } else if matches!(fact, Fact::CaseMoved { .. }) {
+        Some(recorded_moves(rest))
     } else if is_computed(fact) || matches!(fact, Fact::AnswerRecorded { .. }) {
         recorded_answer(rest).map(Input::Answer)
     } else if let Some(observed) = world_check(fact) {
@@ -362,6 +376,9 @@ fn stage_input(
         Input::Message(fact) => stage_direct_message(writer, staged, fact.clone()),
         Input::Answer(recorded) => stage_recorded_answer(writer, staged, &recorded),
         Input::Cancel(root, reason) => writer.stage_cascading_cancel(staged, root, reason),
+        Input::Moves(cases) => {
+            (cases.into_iter()).try_for_each(|case_id| stage_move(writer, staged, case_id))
+        }
     }
 }
 

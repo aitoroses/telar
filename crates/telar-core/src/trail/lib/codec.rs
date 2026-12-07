@@ -671,6 +671,12 @@ fn write_t5a_end(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
         map.insert("roster".to_owned(), s(roster.as_str()));
         return;
     }
+    if let Fact::CaseMoved { case_id, from, to } = fact {
+        map.insert("case_id".to_owned(), s(case_id.as_str()));
+        map.insert("from".to_owned(), s(from.as_str()));
+        map.insert("to".to_owned(), s(to.as_str()));
+        return;
+    }
     write_delivery_fields(fact, map);
 }
 
@@ -697,6 +703,7 @@ fn write_delivery_fields(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
         }
         Fact::SpecAdopted { .. }
         | Fact::RulesAdopted { .. }
+        | Fact::CaseMoved { .. }
         | Fact::CaseOpened { .. }
         | Fact::ClockAdvanced { .. }
         | Fact::MessageRead { .. }

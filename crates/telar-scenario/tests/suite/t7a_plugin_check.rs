@@ -218,9 +218,10 @@ mod tests {
     fn a_case_pinned_to_a_retired_evaluator_id_resolves_through_its_seam_id_after_adopt() {
         let dir = scratch("t7a-plugin-pinned").unwrap();
         let (canary, files) = (dir.join("launches.log"), files_power(&dir));
-        let current: Value = serde_json::from_str(SPEC).unwrap();
+        let mut current: Value = serde_json::from_str(SPEC).unwrap();
         let mut retired = current.clone();
         retired["checks"]["guild.majority"]["evaluator"] = json!("guild.majority");
+        current["schemas"]["chk"]["fields"]["owner"] = json!({"schema": {"kind": "string"}});
         let steps = json!([
             { "input": { "kind": "open", "protocol": "p", "data": { "tag": "ok" }, "as": "held" } },
             { "input": { "kind": "bind-seat", "binding": "all", "role": "lead", "as": "s" } },

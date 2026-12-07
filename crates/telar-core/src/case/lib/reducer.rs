@@ -364,6 +364,7 @@ pub(super) fn apply_t5a_fact(
         | Fact::AckMissed { .. }
         | Fact::AckMissOpenRefused { .. }
         | Fact::SpecAdopted { .. }
+        | Fact::CaseMoved { .. }
         | Fact::RulesAdopted { .. } => Ok(()),
     }
 }

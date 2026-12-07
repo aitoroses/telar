@@ -79,6 +79,11 @@ pub(super) fn error_fix(err: &EngineError) -> String {
             "keep open cases' send hook and role bindings compatible, or wait for open cases on the older version to close",
         );
     }
+    if let EngineError::CaseMoveRefused { .. } = err {
+        return String::from(
+            "move only cases that telar check lists as MOVE; a pinned case moves once its reason is gone",
+        );
+    }
     if let EngineError::InvalidEvidence { .. } = err {
         return String::from(
             "use evidence.durationMs (observers); work time is startedAt/endedAt; the host measures actions",
@@ -142,6 +147,7 @@ const fn static_error_fix(err: &EngineError) -> &'static str {
         | EngineError::AmbiguousStep { .. }
         | EngineError::NoDecision { .. }
         | EngineError::AdoptionRefused { .. }
+        | EngineError::CaseMoveRefused { .. }
         | EngineError::InvalidAnswerShape { .. }
         | EngineError::WrongSeatLabel { .. }
         | EngineError::UnauthorizedClass { .. }

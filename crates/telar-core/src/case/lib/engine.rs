@@ -12,6 +12,7 @@ use super::engine_errors::{
 use super::engine_ops::{run_admit_answer, run_submit_answer};
 use super::engine_stager::{HookGate, StagedBatch, Stager, StagerEval, pair_send_gate};
 use super::inbox::{SeatMessage, compute_seat_cases, compute_seat_messages};
+use super::moves::{self, MovePlan};
 use super::needs::case_awaited_cases;
 use super::queries::{
     AnswerNeed, DebtSubject, Listing, MessageMove, OpenDebt, OpenReceipt, compute_answer_needs,
@@ -20,6 +21,7 @@ use super::queries::{
 };
 use super::replay::{ReplayedWorld, replay_entries_with, replay_from_store_with};
 use super::rule_version::RuleVersion;
+use super::table_apply::awaited_checks_for_record;
 use super::{
     ActionOutcome, AwaitedCheck, CaseSnapshot, CheckOutcome, PendingAction, ReadScope,
     ReadSnapshot, ReplayError, WorldReducer,
@@ -450,6 +452,34 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         let mut evals = self.evaluators.borrow_mut();
         self.reducer
             .case_awaited_checks(case_id, (&self.validators, &mut **evals))
+    }
+
+    #[must_use]
+    pub fn plan_moves(&self, next: &CasesSpec) -> MovePlan {
+        let world = (self.reducer.artifacts(), self.reducer.table());
+        moves::plan_moves(world, next, &self.validators)
+    }
+
+    #[must_use]
+    pub fn moved_awaited_checks(&self, case_id: &CaseId, next: &CasesSpec) -> Vec<AwaitedCheck> {
+        let world = (self.reducer.artifacts(), self.reducer.table());
+        let Ok(moved) = moves::move_case(world, case_id, (next, &self.validators)) else {
+            return Vec::new();
+        };
+        let Some(proto) = next.protocols().get(moved.snapshot.protocol()) else {
+            return Vec::new();
+        };
+        let mut evals = self.evaluators.borrow_mut();
+        awaited_checks_for_record(
+            (next, proto),
+            self.reducer.table(),
+            &moved,
+            (&self.validators, &mut **evals),
+        )
+    }
+
+    pub fn move_cases(&mut self, cases: &[CaseId]) -> Result<Vec<Entry>, EngineError> {
+        engine_commands::move_cases(self, cases)
     }
 
     #[must_use]

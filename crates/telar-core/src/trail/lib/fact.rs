@@ -252,6 +252,11 @@ pub enum Fact {
     RulesAdopted {
         rules: RulesHash,
     },
+    CaseMoved {
+        case_id: CaseId,
+        from: CasesHash,
+        to: CasesHash,
+    },
     CaseOpened {
         case_id: CaseId,
         protocol: ProtocolName,
@@ -430,6 +435,7 @@ macro_rules! fact_kinds {
 fact_kinds! {
     SpecAdopted => "spec-adopted",
     RulesAdopted => "rules-adopted",
+    CaseMoved => "case-moved",
     CaseOpened => "case-opened",
     SeatBound => "seat-bound",
     SeatClosed => "seat-closed",
@@ -463,6 +469,7 @@ impl Fact {
     pub const fn case_id(&self) -> Option<&CaseId> {
         match self {
             Self::CaseOpened { case_id, .. }
+            | Self::CaseMoved { case_id, .. }
             | Self::AnswerRecorded { case_id, .. }
             | Self::AuthorizationRecorded { case_id, .. }
             | Self::MessageRecorded { case_id, .. }
@@ -543,6 +550,7 @@ impl Fact {
                 write_rules_adopted(rules, map);
             }
             Self::SpecAdopted { .. }
+            | Self::CaseMoved { .. }
             | Self::SeatBound { .. }
             | Self::SeatClosed { .. }
             | Self::RoleAvailabilityChanged { .. }

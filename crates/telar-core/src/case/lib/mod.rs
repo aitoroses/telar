@@ -14,6 +14,7 @@ mod engine_errors;
 mod engine_ops;
 mod engine_stager;
 mod inbox;
+mod moves;
 mod needs;
 mod queries;
 mod read;
@@ -39,6 +40,7 @@ pub use self::engine_errors::{
     BoundSeat, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability, SendMessageRequest,
 };
 pub use self::inbox::{SeatDelivery, SeatMessage};
+pub use self::moves::{MovePlan, MoveProblem, PinnedCase};
 pub use self::queries::{
     AnswerNeed, DebtReason, DebtSubject, MessageMove, OpenDebt, OpenReceipt, ReceiptKind,
 };
@@ -279,6 +281,8 @@ impl AwaitedCheck {
 pub enum ReplayError {
     #[error("invalid spec adoption: {reason}")]
     InvalidAdoption { reason: String },
+    #[error("invalid case move of {case_id}: {reason}")]
+    InvalidCaseMove { case_id: String, reason: String },
     #[error("trail store error: {0}")]
     Store(#[from] StoreError),
     #[error("invalid trail entry: {0}")]

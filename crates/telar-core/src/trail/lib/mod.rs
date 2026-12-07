@@ -104,6 +104,7 @@ fn parse_fact(kind: &str, payload: &ExactJson) -> Result<Fact, TrailError> {
     match kind {
         "spec-adopted" => parse_adoption(obj),
         "rules-adopted" => parse_rules_adopted(obj),
+        "case-moved" => parse_case_moved(obj),
         "case-opened" => parse_case_opened(obj),
         "check-observed" => parse_check_observed(obj),
         "step-taken" => parse_step_taken(obj),
@@ -137,6 +138,20 @@ fn parse_adoption(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailError>
             .map_err(|err| malformed(KIND, err.to_string()))?,
         roster: RosterHash::new(req_str(obj, "roster", KIND)?)
             .map_err(|err| malformed(KIND, err.to_string()))?,
+    })
+}
+
+fn parse_case_moved(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailError> {
+    const KIND: &str = "case-moved";
+    check_allowed_fields(obj, &["case_id", "from", "to"], KIND)?;
+    let hash = |key| {
+        CasesHash::new(req_str(obj, key, KIND)?).map_err(|err| malformed(KIND, err.to_string()))
+    };
+    Ok(Fact::CaseMoved {
+        case_id: CaseId::new(req_str(obj, "case_id", KIND)?)
+            .map_err(|err| malformed(KIND, err.to_string()))?,
+        from: hash("from")?,
+        to: hash("to")?,
     })
 }
 

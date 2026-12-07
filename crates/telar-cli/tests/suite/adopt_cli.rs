@@ -200,9 +200,9 @@ export function call(frame) {{
         (worker, c1)
     }
 
-    fn assert_version_isolation_and_replay(
+    fn assert_moved_and_replay(
         env: &AdoptEnv,
-        (v1, v2): (&InstallationSpec, &InstallationSpec),
+        v2: &InstallationSpec,
         (c1, worker): (&CaseId, &SeatId),
     ) {
         let mut reopened = Engine::open_existing(
@@ -217,32 +217,28 @@ export function call(frame) {{
             .open_case(&ProtocolName::new("work").unwrap(), BTreeMap::new())
             .unwrap()
             .case_id;
-        assert_eq!(
-            reopened.snapshot(c1).unwrap().spec_version(),
-            v1.cases().cases_hash()
-        );
-        assert_eq!(
-            reopened.snapshot(&c2).unwrap().spec_version(),
-            v2.cases().cases_hash()
-        );
+        for case in [c1, &c2] {
+            assert_eq!(
+                reopened.snapshot(case).unwrap().spec_version(),
+                v2.cases().cases_hash()
+            );
+        }
         let retry = parse_exact_json(r#"{"_tag":"Retry"}"#)
             .unwrap()
             .as_object()
             .unwrap()
             .clone();
-        let adm1 = reopened
-            .admit_answer(c1, worker, DebtSubject::State, &retry)
-            .unwrap();
-        reopened.submit_answer(worker, adm1).unwrap();
-        let adm2 = reopened
-            .admit_answer(c1, worker, DebtSubject::State, &retry)
-            .unwrap();
-        assert!(reopened.submit_answer(worker, adm2).is_err());
-        for _ in 0..2 {
-            let adm = reopened
-                .admit_answer(&c2, worker, DebtSubject::State, &retry)
+        for case in [c1, &c2] {
+            for _ in 0..2 {
+                let adm = reopened
+                    .admit_answer(case, worker, DebtSubject::State, &retry)
+                    .unwrap();
+                reopened.submit_answer(worker, adm).unwrap();
+            }
+            let over = reopened
+                .admit_answer(case, worker, DebtSubject::State, &retry)
                 .unwrap();
-            reopened.submit_answer(worker, adm).unwrap();
+            assert!(reopened.submit_answer(worker, over).is_err());
         }
         drop(reopened);
         env.telar()
@@ -291,7 +287,7 @@ export function call(frame) {{
     }
 
     #[test]
-    fn host_auto_adopts_upgraded_spec_pins_open_cases_and_replays() {
+    fn host_auto_adopts_upgraded_spec_moves_open_cases_and_replays() {
         let env = AdoptEnv::new("adopt-cli");
         let v1_val = spec_json(1, "finish-v1");
         let v2_val = spec_json(2, "finish-v2");
@@ -308,17 +304,59 @@ export function call(frame) {{
         env.telar().arg("update").assert().success();
         let check = env.telar().arg("check").assert().success();
         let check_out = String::from_utf8(check.get_output().stdout.clone()).unwrap();
+        let (from, to) = (v1.cases().cases_hash(), v2.cases().cases_hash());
         assert!(
-            check_out.contains(&format!(
-                "cases {} -> {}",
-                v1.cases().cases_hash(),
-                v2.cases().cases_hash()
-            )),
+            check_out.contains(&format!("cases {from} -> {to}")),
+            "{check_out}"
+        );
+        assert!(
+            check_out.contains(&format!("MOVE {c1} {from} -> {to}")),
             "{check_out}"
         );
 
         env.telar().args(["host", "--once"]).assert().success();
-        assert_version_isolation_and_replay(&env, (&v1, &v2), (&c1, &worker));
+        assert_moved_and_replay(&env, &v2, (&c1, &worker));
+    }
+
+    #[test]
+    fn a_case_whose_data_fails_the_adopted_schema_stays_pinned_and_is_listed() {
+        let env = AdoptEnv::new("adopt-cli-pinned");
+        let v1 = admit(&spec_json(1, "finish-v1"));
+        let (_worker, c1) = seed_v1_trail(&env.trail, v1.clone());
+        let mut v2_val = spec_json(2, "finish-v2");
+        v2_val["schemas"]["empty"]["fields"] =
+            json!({"owner": {"schema": {"kind": "string", "nonEmpty": true}}});
+        fs::write(
+            env.team.join("installation.mjs"),
+            installation_module(&v2_val),
+        )
+        .unwrap();
+        fs::write(env.team.join("telar.config.ts"), CONFIG).unwrap();
+        env.telar().arg("update").assert().success();
+        let check = env.telar().arg("check").assert().success();
+        let check_out = String::from_utf8(check.get_output().stdout.clone()).unwrap();
+        let pinned = format!("PINNED {c1} data invalid under the adopted schema: owner");
+        assert!(check_out.contains(&pinned), "{check_out}");
+        env.telar().args(["host", "--once"]).assert().success();
+        let status = env.telar().arg("status").assert().success();
+        let status = String::from_utf8(status.get_output().stdout.clone()).unwrap();
+        let row = status.lines().skip_while(|l| *l != "pinned cases").nth(1);
+        let row = row.unwrap_or_default();
+        assert!(
+            row.contains(c1.as_str()) && row.contains("owner"),
+            "{status}"
+        );
+        let reopened = Engine::open_existing(
+            open_store(&env.trail),
+            ManualClock::new(TimestampMs::new(20)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), |_| Ok(None)),
+        )
+        .unwrap();
+        let version = reopened.snapshot(&c1).unwrap().spec_version();
+        assert_eq!(version, v1.cases().cases_hash());
+        drop(reopened);
+        env.telar().arg("replay").assert().success();
     }
 
     #[test]
@@ -543,7 +581,7 @@ export function call(frame) {{
         let c1 = CaseId::new("c-000001").unwrap();
         assert_eq!(
             reopened.snapshot(&c1).unwrap().spec_version().as_str(),
-            v1_hash
+            v2_hash
         );
         drop(reopened);
 

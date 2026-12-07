@@ -56,6 +56,7 @@ Each row in `facts` uses one of the `Fact::KINDS` values below.
 | --- | --- | --- |
 | `spec-adopted` | `NULL` | `previous`, `roster` |
 | `rules-adopted` | `NULL` | `rules` (a `rules_artifacts.rules_hash`) |
+| `case-moved` | moved case | `case_id`, `from` (the version the case ran), `to` (the adopted version, also the fact's `spec_version`). See [Case moves](#case-moves) |
 | `case-opened` | opened case | `case_id`, `protocol`, `origin` (`external`, `source`, `child-effect`, or `ack-missed`; a `source` origin's `(instance, key)` appears at most once on a trail), `data`. Optional: `parent`, `for_role`, `scope`, `links_bounds`, `tracks_delivery`, `send_origin`, `blind_case_bound` |
 | `seat-bound` | bound case for `case` binding, else `NULL` | `seat_id`, `role`, `binding`: the seat's key, the value its role's binding resolved to: `{kind: "case", case_id}`, `{kind: "all"}`, `{kind: "field", field, value}` or `{kind: "ancestor", protocol, case_id}`. A trail written before W68 may hold `{kind: "scope", scope}`, read as `{kind: "field", field: "scope", value: scope}`. Optional: `labels`, `holder`, `identity` |
 | `seat-closed` | `NULL` | `seat_id` |
@@ -140,6 +141,31 @@ A scenario plays a fake runner with the `runner-report` input, `{ "kind": "runne
 | `readings` | `Record<string, number>` | Named exact JSON numbers; unknown values are absent, never `0` |
 
 The shared readings vocabulary across world evidence uses `tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, and installation-defined measure names. `durationMs` is not a reading key: duration lives in `evidence.durationMs` (observers and actions) or `started_at`/`ended_at` (work). Legacy trails with top-level `work-recorded.readings` or `readings.durationMs` replay cleanly (`readings.durationMs` maps to `evidence.durationMs` on `check-observed` and is dropped on `work-recorded`).
+
+## Case moves
+
+A `case-moved` fact moves one open case from the spec version it ran (`from`) to the adopted version (`to`) ([ADR 0008](../adr/0008-a-version-is-a-content-hash-and-open-cases-end-on-theirs.md)). `telar host` writes the moves on every pass after adoption, all in one batch, and takes in the same batch any automatic step a move enables. A move is written only when it is total:
+
+| Condition | Reason shown when it fails |
+| --- | --- |
+| The case is open | `the case is not open` |
+| No pending bound, action or effect | `the case has a pending bound, action or effect` |
+| Its protocol exists in the adopted spec | `protocol <p> is gone from the adopted spec` |
+| Its current state exists in the adopted protocol | `state <s> is gone from the adopted protocol` |
+| Its current state is not final in the adopted protocol | `state <s> is final in the adopted protocol` |
+| Its data validates against the adopted schema | `data invalid under the adopted schema: <problems>` |
+| Every protocol a children need of its outgoing steps names exists | `a need names protocol <p>, gone from the adopted spec` |
+| Every open message's kind exists | `open message kind <k> is gone from the adopted spec` |
+| Every open or withheld receipt keeps its acknowledgement | `the acknowledgement of open message kind <k> changes in the adopted spec` |
+| Its `for_role` exists | `role <r> is gone from the adopted spec` |
+| It still fits its open parent | `the adopted protocol does not fit parent <c>` |
+| Each open child still fits it | `open child <c> does not fit the adopted protocol` |
+| Every answer at its state resolves to an adopted step | `an answer of role <r> resolves to no adopted step` |
+| Every check its outgoing steps need is declared, its arguments resolve from the case data alone (no unset `$field`, no `$answer`), and they validate | `check <c> args do not resolve under the adopted spec` |
+
+Replay re-checks each condition and refuses a `case-moved` whose `from` is not the case's version or whose `to` is not the adopted version. A move keeps the case's bound counts, locked and reached bounds and rule version, recomputes its bound limits from the adopted protocol, and clears its recorded check observations.
+
+Before it moves a case, the host asks the installation's observers to admit the checks the moved case would await. A refusal keeps the case on its version, and the host records the reason in the home state file `case-pins.json`. Replay does not repeat that gate. A pinned case is retried on every pass. [`telar check`](cli.md#telar-check) previews the moves with the same observer gate, and [`telar status`](cli.md#telar-status) lists the pinned cases.
 
 ## Versioning
 

@@ -289,22 +289,9 @@ fn extract_delivery_parts(fact: &Fact) -> Option<DeliveryParts<'_>> {
             d.attempt(),
             SendVerdict::Allow,
         )),
-        Fact::MessageWithheld {
-            case_id,
-            message,
-            seat_id,
-            attempt,
-            reason,
-        } => Some((
-            case_id,
-            message,
-            seat_id,
-            *attempt,
-            SendVerdict::Deny {
-                reason: reason.clone(),
-            },
-        )),
+        Fact::MessageWithheld { .. } => withheld_parts(fact),
         Fact::CaseOpened { .. }
+        | Fact::CaseMoved { .. }
         | Fact::ClockAdvanced { .. }
         | Fact::MessageRead { .. }
         | Fact::MessageAcked { .. }
@@ -331,6 +318,28 @@ fn extract_delivery_parts(fact: &Fact) -> Option<DeliveryParts<'_>> {
         | Fact::ActionCompleted { .. }
         | Fact::WorkRecorded { .. } => None,
     }
+}
+
+fn withheld_parts(fact: &Fact) -> Option<DeliveryParts<'_>> {
+    let Fact::MessageWithheld {
+        case_id,
+        message,
+        seat_id,
+        attempt,
+        reason,
+    } = fact
+    else {
+        return None;
+    };
+    Some((
+        case_id,
+        message,
+        seat_id,
+        *attempt,
+        SendVerdict::Deny {
+            reason: reason.clone(),
+        },
+    ))
 }
 
 pub(super) fn apply_delivery_fact(

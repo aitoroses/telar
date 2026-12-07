@@ -724,10 +724,16 @@ fn run_adopt_input(ctx: &mut StepCtx<'_>, spec: &InstallationSpec) -> StepResult
             Err(err) => return StepResult::custom_err("PLUGIN_REQUIRED", err.to_string()),
         }
     }
-    match ctx.engine.adopt_spec(spec.clone(), gate) {
-        Ok(entries) => StepResult::ok(entries),
-        Err(err) => StepResult::err(&err),
+    let mut entries = match ctx.engine.adopt_spec(spec.clone(), gate) {
+        Ok(entries) => entries,
+        Err(err) => return StepResult::err(&err),
+    };
+    let plan = ctx.engine.plan_moves(ctx.engine.cases_spec());
+    match ctx.engine.move_cases(&plan.moves) {
+        Ok(moved) => entries.extend(moved),
+        Err(err) => return StepResult::err(&err),
     }
+    StepResult::ok(entries)
 }
 
 fn run_source_poll(ctx: &mut StepCtx<'_>, instance: &SourceInstance) -> StepResult {

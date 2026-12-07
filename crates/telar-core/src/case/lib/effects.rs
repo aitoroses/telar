@@ -451,13 +451,14 @@ fn parent_has_needed_fields(
     })
 }
 
-fn child_fits_parent(
-    target: &ChildOpenTarget<'_>,
+pub(super) fn child_fits_parent(
+    parent: Option<(&CasesSpec, &ProtocolSpec)>,
+    child_protocol: &ProtocolName,
     child_proto: &ProtocolSpec,
     adopted: &CasesSpec,
 ) -> bool {
-    target.parent.is_none_or(|(parent_spec, parent_proto)| {
-        parent_children_needs_compatible(parent_proto, target.protocol, child_proto, adopted)
+    parent.is_none_or(|(parent_spec, parent_proto)| {
+        parent_children_needs_compatible(parent_proto, child_protocol, child_proto, adopted)
             && (child_proto.steps.iter())
                 .all(|step| parent_has_needed_fields(&step.needs, (parent_spec, parent_proto)))
     })
@@ -490,7 +491,7 @@ fn try_adopt_child_open(
     if !adopted.roles().contains_key(target.for_role) {
         return None;
     }
-    if !child_fits_parent(target, child_proto, adopted) {
+    if !child_fits_parent(target.parent, target.protocol, child_proto, adopted) {
         return None;
     }
     let admitted =
