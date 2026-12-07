@@ -99,6 +99,11 @@
       "minLength": 1,
       "pattern": "^[a-z][a-z0-9-]*/evaluator/[a-z][a-z0-9-]*/[1-9][0-9]*$"
     },
+    "upcasterId": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z][a-z0-9-]*/upcaster/[a-z][a-z0-9-]*/[1-9][0-9]*$"
+    },
     "actionId": {
       "type": "string",
       "minLength": 1,
@@ -1007,6 +1012,10 @@
         "predecessorProtocol": {
           "$ref": "#/$defs/identifier",
           "description": "Optional declared protocol name required for the predecessor case named by predecessorField."
+        },
+        "upcaster": {
+          "$ref": "#/$defs/upcasterId",
+          "description": "Optional installation upcaster (namespace/upcaster/name/version) that rewrites an open case's data when the case moves to this version and its data fails this protocol's data schema."
         },
         "roleViews": {
           "type": "object",

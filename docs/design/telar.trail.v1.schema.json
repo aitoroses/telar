@@ -124,7 +124,16 @@
       "properties": {
         "case_id": {"$ref": "#/$defs/case_id"},
         "from": {"$ref": "#/$defs/sha256"},
-        "to": {"$ref": "#/$defs/sha256"}
+        "to": {"$ref": "#/$defs/sha256"},
+        "upcast": {
+          "type": "object", "additionalProperties": false,
+          "required": ["upcaster", "data"],
+          "description": "Present when the adopted protocol's upcaster rewrote the case's data for the move. Replay applies `data` and never runs the upcaster.",
+          "properties": {
+            "upcaster": {"type": "string", "pattern": "^[a-z][a-z0-9-]*/upcaster/[a-z][a-z0-9-]*/[1-9][0-9]*$"},
+            "data": {"$ref": "#/$defs/data"}
+          }
+        }
       }
     },
     "case-opened": {

@@ -329,6 +329,7 @@ export interface ProtocolDecl {
   readonly children: readonly string[];
   readonly bounds?: Rec<BoundDecl>;
   readonly acks?: Rec<SpecAckDecl>;
+  readonly upcaster?: string;
   readonly steps: NonEmpty<StepDecl>;
 }
 

@@ -1,4 +1,5 @@
 import { isValidEvaluatorId } from "./evaluator.js";
+import { isValidUpcasterId } from "./upcaster.js";
 import type {
   AckDef,
   AnyAction,
@@ -1224,8 +1225,18 @@ function lowerProtocol(ctx: CompileCtx, p: AnyProtocol): ProtocolDecl {
     children: childNames,
     ...(Object.keys(bounds).length > 0 ? { bounds } : {}),
     ...(Object.keys(acks).length > 0 ? { acks } : {}),
+    ...(p.upcaster !== undefined
+      ? { upcaster: checkUpcasterId(p.upcaster, `${ppath}.upcaster`) }
+      : {}),
     steps: [firstStep, ...restSteps],
   };
+}
+
+function checkUpcasterId(id: string, path: string): string {
+  if (!isValidUpcasterId(id)) {
+    fail(path, `upcaster id ${JSON.stringify(id)} must be <installation>/upcaster/<name>/<v>`);
+  }
+  return id;
 }
 
 function lowerProcessGrant(g: ProcessGrantDecl, path: string): ProcessGrantDecl {

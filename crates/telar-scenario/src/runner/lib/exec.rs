@@ -1,5 +1,6 @@
 use super::actions::{ActionCalls, drain_world_actions};
 use super::evaluators::RunEvaluators;
+use super::moves::prepare_moves;
 use super::observers::{ObservedFailed, drain_world_observers};
 use super::preflight::{UnsupportedFeature, admit_check_literals, preflight};
 use super::t5a::{
@@ -728,8 +729,8 @@ fn run_adopt_input(ctx: &mut StepCtx<'_>, spec: &InstallationSpec) -> StepResult
         Ok(entries) => entries,
         Err(err) => return StepResult::err(&err),
     };
-    let plan = ctx.engine.plan_moves(ctx.engine.cases_spec());
-    match ctx.engine.move_cases(&plan.moves) {
+    let prepared = prepare_moves(ctx.engine, ctx.plugins, ctx.engine.cases_spec());
+    match ctx.engine.move_cases(&prepared.moves) {
         Ok(moved) => entries.extend(moved),
         Err(err) => return StepResult::err(&err),
     }

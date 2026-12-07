@@ -40,7 +40,7 @@ pub use self::engine_errors::{
     BoundSeat, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability, SendMessageRequest,
 };
 pub use self::inbox::{SeatDelivery, SeatMessage};
-pub use self::moves::{MovePlan, MoveProblem, PinnedCase};
+pub use self::moves::{CaseMove, MovePlan, MoveProblem, PinnedCase, UpcastProblem};
 pub use self::queries::{
     AnswerNeed, DebtReason, DebtSubject, MessageMove, OpenDebt, OpenReceipt, ReceiptKind,
 };

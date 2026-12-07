@@ -167,6 +167,17 @@ Replay re-checks each condition and refuses a `case-moved` whose `from` is not t
 
 Before it moves a case, the host asks the installation's observers to admit the checks the moved case would await. A refusal keeps the case on its version, and the host records the reason in the home state file `case-pins.json`. Replay does not repeat that gate. A pinned case is retried on every pass. [`telar check`](cli.md#telar-check) previews the moves with the same observer gate, and [`telar status`](cli.md#telar-status) lists the pinned cases.
 
+### Upcasts
+
+A case whose data fails the adopted schema, for example because the adopted schema adds a required field, moves only when its adopted protocol names an [upcaster](upcasters.md). Without one it stays pinned with `data invalid under the adopted schema`. A case whose data already validates moves without calling it.
+
+The upcaster returns the case's new data, and the move then holds two rules:
+
+1. The upcast may change only the top-level fields that fail the adopted schema under the old data. Fields are compared by JSON value, so `1e0` and `1` are equal, and a field equal in value keeps its stored form. A change to any other field keeps the case pinned with `upcaster <id> changes field <f>, which the adopted schema accepts`.
+2. Every condition in the table above runs on the upcast data. Data that still fails keeps the case pinned.
+
+A failing upcaster keeps the case pinned with `upcaster <id> failed: <message>`, and the host records that reason in `case-pins.json`. A move with an upcast records it on the fact as `upcast: { upcaster, data }`, where `data` is the data the case holds after the move. Replay applies the recorded data, re-checks both rules and every condition, and never runs the upcaster.
+
 ## Versioning
 
 Adding a fact kind or an optional payload field keeps `telar.trail/1`. Removing or renaming a table, column, fact kind, or payload field requires `telar.trail/2`.

@@ -11,7 +11,7 @@ use super::observers::validate_observers_with_installation;
 use super::refusal::{cli_refusal, render_refusal};
 use super::release::CachePolicy;
 use super::runner_impl::validate_seating_with_installation;
-use super::seam_ids::{admit_installation_actions, admit_seam_ids};
+use super::seam_ids::{admit_installation_actions, admit_installation_upcasters, admit_seam_ids};
 use super::sources::validate_sources_with_installation;
 use core::str;
 use serde::Deserialize;
@@ -130,6 +130,7 @@ fn admit_world(
     validate_seating_with_installation(transport, config, spec)?;
     validate_sources_with_installation(transport, config, spec)?;
     validate_observers_with_installation(transport, spec)?;
+    admit_installation_upcasters(transport, spec)?;
     admit_installation_actions(transport, spec)
 }
 

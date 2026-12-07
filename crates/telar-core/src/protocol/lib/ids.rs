@@ -379,11 +379,38 @@ pub(super) fn is_evaluator_id(value: &str) -> bool {
 }
 
 fn evaluator_namespace(value: &str) -> Option<&str> {
+    plugin_fn_namespace(value, "evaluator")
+}
+
+#[must_use]
+pub(super) fn is_upcaster_id(value: &str) -> bool {
+    plugin_fn_namespace(value, "upcaster").is_some()
+}
+
+fn plugin_fn_namespace<'a>(value: &'a str, kind: &str) -> Option<&'a str> {
     let parts: Vec<&str> = value.split('/').collect();
-    let [namespace, "evaluator", name, version] = parts.as_slice() else {
+    let [namespace, segment, name, version] = parts.as_slice() else {
         return None;
     };
-    (is_identifier(namespace) && is_versioned_name(namespace, name, version)).then_some(namespace)
+    (*segment == kind && is_identifier(namespace) && is_versioned_name(namespace, name, version))
+        .then_some(namespace)
+}
+
+branded_id!(
+    UpcasterId,
+    is_upcaster_id,
+    "must match ^<namespace>/upcaster/<name>/<version>$"
+);
+
+impl UpcasterId {
+    #[must_use]
+    pub fn namespace(&self) -> Namespace {
+        Namespace(
+            plugin_fn_namespace(&self.0, "upcaster")
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

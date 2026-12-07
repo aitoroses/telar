@@ -671,13 +671,33 @@ fn write_t5a_end(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
         map.insert("roster".to_owned(), s(roster.as_str()));
         return;
     }
-    if let Fact::CaseMoved { case_id, from, to } = fact {
-        map.insert("case_id".to_owned(), s(case_id.as_str()));
-        map.insert("from".to_owned(), s(from.as_str()));
-        map.insert("to".to_owned(), s(to.as_str()));
+    if let Fact::CaseMoved { .. } = fact {
+        write_case_moved(fact, map);
         return;
     }
     write_delivery_fields(fact, map);
+}
+
+fn write_case_moved(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
+    let Fact::CaseMoved {
+        case_id,
+        from,
+        to,
+        upcast,
+    } = fact
+    else {
+        return;
+    };
+    map.insert("case_id".to_owned(), s(case_id.as_str()));
+    map.insert("from".to_owned(), s(from.as_str()));
+    map.insert("to".to_owned(), s(to.as_str()));
+    if let Some(up) = upcast {
+        let fields = [
+            ("upcaster".to_owned(), s(up.upcaster.as_str())),
+            ("data".to_owned(), ExactJson::Object(up.data.clone())),
+        ];
+        map.insert("upcast".to_owned(), ExactJson::Object(fields.into()));
+    }
 }
 
 fn write_delivery_fields(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {

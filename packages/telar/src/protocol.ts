@@ -29,6 +29,7 @@ import type {
   VariantsOf,
 } from "./schema.js";
 import type { BriefPiece, NonEmpty, Rec, RecordMode } from "./types.js";
+import type { UpcasterId } from "./upcaster.js";
 import { readFieldTableMeta, type FieldRef, type FieldTable, type RecordInput } from "./values.js";
 
 type LabelsOfRole<R> = R extends Role<string, infer L> ? L : never;
@@ -226,6 +227,7 @@ export interface Protocol<
   readonly guide?: string;
   readonly children: readonly ProtocolTarget[];
   readonly acks: readonly ProtocolAckOverride[];
+  readonly upcaster?: UpcasterId;
   readonly steps: NonEmpty<AnyStep>;
 }
 
@@ -599,6 +601,7 @@ export function protocol<
     readonly guide?: Guide | ((data: FieldHandlesOfProtocolData<D>) => Guide) | undefined;
     readonly children?: readonly ProtocolTarget[] | undefined;
     readonly acks?: readonly ProtocolAckOverride[] | undefined;
+    readonly upcaster?: UpcasterId | undefined;
     readonly steps: NonEmpty<Step<string, NoInfer<S>, NoInfer<S>>>;
   },
 ): Protocol<Name, S, F, D> {
@@ -636,6 +639,7 @@ export function protocol<
     ...(resolvedGuide !== undefined ? { guide: resolvedGuide } : {}),
     children: Object.freeze([...(def.children ?? [])]),
     acks: Object.freeze([...(def.acks ?? [])]),
+    ...(def.upcaster !== undefined ? { upcaster: def.upcaster } : {}),
     steps: freezeNonEmpty<AnyStep>(def.steps),
   });
 }

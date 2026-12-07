@@ -5,12 +5,14 @@ use super::engine_stager::{StagedBatch, Stager};
 use super::table_apply::{join_display, resolve_args, validate_check_observation};
 use super::{CasePhase, CaseRecord, CaseTable, ReplayError};
 use crate::protocol::{
-    CaseId, CasesHash, CasesSpec, CheckId, MessageKindName, NeedSpec, ProtocolName, ProtocolSpec,
-    RoleName, StateName, ValidatorRegistry, validate_data_map,
+    CaseId, CasesHash, CasesSpec, CheckId, DataMap, MessageKindName, NeedSpec, ProtocolName,
+    ProtocolSpec, RoleName, StateName, UpcasterId, ValidatorRegistry, cmp_exact_json,
+    validate_data_map,
 };
-use crate::trail::Fact;
+use crate::trail::{CaseUpcast, Fact};
+use core::cmp::Ordering;
 use core::fmt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MOVE_METHOD: &str = "move";
 
@@ -30,6 +32,43 @@ pub enum MoveProblem {
     ChildMismatch { child: CaseId },
     DebtUnresolved { role: RoleName },
     CheckArgs { check: CheckId },
+    Upcast(UpcastProblem),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpcastProblem {
+    Undeclared { upcaster: UpcasterId },
+    Touched { upcaster: UpcasterId, field: String },
+}
+
+impl fmt::Display for UpcastProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Undeclared { upcaster } => {
+                write!(
+                    f,
+                    "the adopted protocol does not declare upcaster {upcaster}"
+                )
+            }
+            Self::Touched { upcaster, field } => write!(
+                f,
+                "upcaster {upcaster} changes field {field}, which the adopted schema accepts"
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaseMove {
+    pub case: CaseId,
+    pub upcast: Option<CaseUpcast>,
+}
+
+impl CaseMove {
+    #[must_use]
+    pub const fn plain(case: CaseId) -> Self {
+        Self { case, upcast: None }
+    }
 }
 
 impl fmt::Display for MoveProblem {
@@ -80,6 +119,7 @@ impl fmt::Display for MoveProblem {
                     "check {check} args do not resolve under the adopted spec"
                 )
             }
+            Self::Upcast(problem) => problem.fmt(f),
         }
     }
 }
@@ -324,21 +364,75 @@ pub(super) fn apply_move(rec: &mut CaseRecord, (next, proto): (&CasesSpec, &Prot
     rec.spent_loops.clear();
 }
 
+fn failing_fields(proto: &ProtocolSpec, data: &DataMap, adopted: Adopted<'_>) -> BTreeSet<String> {
+    let (next, validators) = adopted;
+    let errs = validate_data_map(&proto.data_schema, data, next.schemas(), validators);
+    (errs.into_iter())
+        .filter_map(|err| {
+            let first = err.path.split('/').next()?;
+            Some(first.replace("~1", "/").replace("~0", "~"))
+        })
+        .collect()
+}
+
+type Adopted<'a> = (&'a CasesSpec, &'a ValidatorRegistry);
+
+fn upcast_record(
+    rec: &CaseRecord,
+    upcast: Option<&CaseUpcast>,
+    adopted: Adopted<'_>,
+) -> Result<CaseRecord, MoveProblem> {
+    let mut out = rec.clone();
+    let Some(up) = upcast else {
+        return Ok(out);
+    };
+    let protocol = &rec.snapshot.protocol;
+    let proto = (adopted.0.protocols().get(protocol)).ok_or_else(|| MoveProblem::ProtocolGone {
+        protocol: protocol.clone(),
+    })?;
+    if proto.upcaster.as_ref() != Some(&up.upcaster) {
+        return Err(MoveProblem::Upcast(UpcastProblem::Undeclared {
+            upcaster: up.upcaster.clone(),
+        }));
+    }
+    let old = &rec.snapshot.data;
+    let failing = failing_fields(proto, old, adopted);
+    let same = |key: &String| match (old.get(key), up.data.get(key)) {
+        (Some(was), Some(now)) => cmp_exact_json(was, now) == Ordering::Equal,
+        (was, now) => was.is_none() && now.is_none(),
+    };
+    let touched =
+        (old.keys().chain(up.data.keys())).find(|key| !same(key) && !failing.contains(*key));
+    if let Some(field) = touched {
+        return Err(MoveProblem::Upcast(UpcastProblem::Touched {
+            upcaster: up.upcaster.clone(),
+            field: field.clone(),
+        }));
+    }
+    out.snapshot.data = (up.data.iter())
+        .map(|(key, now)| {
+            let kept = old.get(key).filter(|_| same(key)).unwrap_or(now);
+            (key.clone(), kept.clone())
+        })
+        .collect();
+    Ok(out)
+}
+
 pub(super) fn move_case(
     world: MoveWorld<'_>,
-    case_id: &CaseId,
-    (next, validators): (&CasesSpec, &ValidatorRegistry),
+    mv: &CaseMove,
+    adopted @ (next, _): Adopted<'_>,
 ) -> Result<CaseRecord, String> {
-    let rec = (world.1.cases.get(case_id)).ok_or_else(|| String::from("the case is unknown"))?;
+    let rec = (world.1.cases.get(&mv.case)).ok_or_else(|| String::from("the case is unknown"))?;
     if rec.snapshot.spec_version == *next.cases_hash() {
         return Err(String::from("the case already runs the adopted version"));
     }
-    if let Some(problem) = move_problem(world, rec, (next, validators)) {
+    let mut moved = upcast_record(rec, mv.upcast.as_ref(), adopted).map_err(|p| p.to_string())?;
+    if let Some(problem) = move_problem(world, &moved, adopted) {
         return Err(problem.to_string());
     }
     let proto = (next.protocols().get(&rec.snapshot.protocol))
         .ok_or_else(|| String::from("the protocol is gone"))?;
-    let mut moved = rec.clone();
     apply_move(&mut moved, (next, proto));
     Ok(moved)
 }
@@ -349,7 +443,13 @@ pub(super) fn apply_case_moved(
     fact: &Fact,
     validators: &ValidatorRegistry,
 ) -> Result<(), ReplayError> {
-    let Fact::CaseMoved { case_id, from, to } = fact else {
+    let Fact::CaseMoved {
+        case_id,
+        from,
+        to,
+        upcast,
+    } = fact
+    else {
         return Ok(());
     };
     let invalid = |reason: String| ReplayError::InvalidCaseMove {
@@ -363,7 +463,19 @@ pub(super) fn apply_case_moved(
     if spec.cases_hash() != to || adopted.map(CasesSpec::cases_hash) != Some(to) {
         return Err(invalid(format!("{to} is not the adopted version")));
     }
-    let moved = move_case((artifacts, table), case_id, (spec, validators)).map_err(invalid)?;
+    let mv = CaseMove {
+        case: case_id.clone(),
+        upcast: upcast.clone(),
+    };
+    let moved = move_case((artifacts, table), &mv, (spec, validators)).map_err(invalid)?;
+    if upcast
+        .as_ref()
+        .is_some_and(|up| up.data != moved.snapshot.data)
+    {
+        return Err(invalid(String::from(
+            "the recorded upcast data is not the data the move applies",
+        )));
+    }
     table.cases.insert(case_id.clone(), moved);
     Ok(())
 }
@@ -371,20 +483,24 @@ pub(super) fn apply_case_moved(
 pub(super) fn stage_move(
     writer: &mut Stager<'_>,
     staged: &mut StagedBatch,
-    case_id: &CaseId,
+    mv: &CaseMove,
 ) -> Result<(), EngineError> {
     let refused = |reason| EngineError::CaseMoveRefused {
-        case_id: case_id.as_str().to_owned(),
+        case_id: mv.case.as_str().to_owned(),
         reason,
     };
     let world = (writer.artifacts, &staged.table);
-    let moved = move_case(world, case_id, (writer.cases, writer.validators)).map_err(refused)?;
-    let from = (staged.table.cases.get(case_id))
+    let moved = move_case(world, mv, (writer.cases, writer.validators)).map_err(refused)?;
+    let from = (staged.table.cases.get(&mv.case))
         .map(|rec| rec.snapshot.spec_version.clone())
         .ok_or_else(|| refused(String::from("the case is unknown")))?;
     let fact = Fact::CaseMoved {
-        case_id: case_id.clone(),
+        case_id: mv.case.clone(),
         from,
+        upcast: (mv.upcast.as_ref()).map(|up| CaseUpcast {
+            upcaster: up.upcaster.clone(),
+            data: moved.snapshot.data.clone(),
+        }),
         to: moved.snapshot.spec_version,
     };
     writer.stage(staged, MOVE_METHOD, fact)

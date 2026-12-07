@@ -10,7 +10,7 @@ mod tests {
     use std::time::Duration;
     use telar_core::case::{DebtSubject, Engine};
     use telar_core::protocol::{
-        CaseId, InstallationSpec, ProtocolName, RoleName, StoredInstallationSpec,
+        CaseId, ExactJson, InstallationSpec, ProtocolName, RoleName, StoredInstallationSpec,
         ValidatorRegistry, parse_exact_json, sha256_bytes_hex,
     };
     use telar_core::seat::{SeatId, SeatKey};
@@ -78,6 +78,10 @@ mod tests {
     }
 
     fn installation_module(spec: &Value) -> String {
+        installation_module_with(spec, "[]", "")
+    }
+
+    fn installation_module_with(spec: &Value, fills: &str, calls: &str) -> String {
         format!(
             r#"export const declare = {{
   type: "declare",
@@ -85,7 +89,7 @@ mod tests {
   name: "adopt-cli-demo",
   capabilities: [],
   opens: [],
-  fills: [],
+  fills: {fills},
   wraps: [],
 }};
 export const demo = {{ config: (c) => c }};
@@ -94,6 +98,7 @@ export function call(frame) {{
   if (frame.point === "install:admit") return {{ type: "answer", id: frame.id, value: [] }};
   if (frame.point === "install:spec") return {{ type: "answer", id: frame.id, value: {spec} }};
   if (frame.point === "install:pack") return {{ type: "answer", id: frame.id, value: [] }};
+  {calls}
   return {{ type: "error", id: frame.id, code: "UNKNOWN", message: frame.point }};
 }}
 "#
@@ -177,6 +182,14 @@ export function call(frame) {{
     }
 
     fn seed_v1_trail(trail: &Path, v1: InstallationSpec) -> (SeatId, CaseId) {
+        seed_v1_trail_with(trail, v1, BTreeMap::new())
+    }
+
+    fn seed_v1_trail_with(
+        trail: &Path,
+        v1: InstallationSpec,
+        data: BTreeMap<String, ExactJson>,
+    ) -> (SeatId, CaseId) {
         let mut eng = Engine::new(
             v1,
             open_store(trail),
@@ -194,7 +207,7 @@ export function call(frame) {{
             .unwrap()
             .seat_id;
         let c1 = eng
-            .open_case(&ProtocolName::new("work").unwrap(), BTreeMap::new())
+            .open_case(&ProtocolName::new("work").unwrap(), data)
             .unwrap()
             .case_id;
         (worker, c1)
@@ -357,6 +370,118 @@ export function call(frame) {{
         assert_eq!(version, v1.cases().cases_hash());
         drop(reopened);
         env.telar().arg("replay").assert().success();
+    }
+
+    const UPCASTER: &str = "adopt-cli-demo/upcaster/work/1";
+
+    fn owner_spec_with_upcaster() -> Value {
+        let mut v2 = spec_json(2, "finish-v2");
+        v2["schemas"]["empty"]["fields"] =
+            json!({"owner": {"schema": {"kind": "string", "nonEmpty": true}}});
+        v2["protocols"]["work"]["upcaster"] = json!(UPCASTER);
+        v2
+    }
+
+    #[test]
+    fn a_case_whose_data_fails_the_adopted_schema_moves_with_the_declared_upcaster() {
+        let env = AdoptEnv::new("adopt-cli-upcast");
+        let v1 = admit(&spec_json(1, "finish-v1"));
+        let (_worker, c1) = seed_v1_trail(&env.trail, v1.clone());
+        let v2_val = owner_spec_with_upcaster();
+        let fills = format!("[\"upcaster:{UPCASTER}\"]");
+        let calls = format!(
+            "if (frame.point === \"upcaster:{UPCASTER}\") {{ const a = frame.args; return {{ type: \"answer\", id: frame.id, value: {{ data: {{ ...a.data, owner: [a.case, a.protocol, a.state, a.facts[0].kind].join(\":\") }} }} }}; }}"
+        );
+        let module = installation_module_with(&v2_val, &fills, &calls);
+        fs::write(env.team.join("installation.mjs"), module).unwrap();
+        fs::write(env.team.join("telar.config.ts"), CONFIG).unwrap();
+        env.telar().arg("update").assert().success();
+        let check = env.telar().arg("check").assert().success();
+        let check_out = String::from_utf8(check.get_output().stdout.clone()).unwrap();
+        let (from, to) = (
+            v1.cases().cases_hash(),
+            admit(&v2_val).cases().cases_hash().clone(),
+        );
+        let line = format!("MOVE {c1} {from} -> {to} upcast {UPCASTER}");
+        assert!(check_out.contains(&line), "{check_out}");
+        env.telar().args(["host", "--once"]).assert().success();
+        let reopened = Engine::open_existing(
+            open_store(&env.trail),
+            ManualClock::new(TimestampMs::new(20)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), |_| Ok(None)),
+        )
+        .unwrap();
+        let snap = reopened.snapshot(&c1).unwrap();
+        assert_eq!(snap.spec_version(), &to);
+        let owner = snap.data()["owner"].to_value();
+        assert_eq!(owner, json!(format!("{c1}:work:open:case-opened")));
+        drop(reopened);
+        env.telar().arg("replay").assert().success();
+    }
+
+    fn upcast_scored_case(tag: &str, score: &str) -> (AdoptEnv, CaseId, String) {
+        let env = AdoptEnv::new(tag);
+        let mut v1_val = spec_json(1, "finish-v1");
+        let number = json!({"schema": {"kind": "number"}});
+        v1_val["schemas"]["empty"]["fields"] = json!({"score": number});
+        let old = parse_exact_json(r#"{"score":1e0}"#).unwrap();
+        let data = old.as_object().unwrap().clone();
+        let (_worker, c1) = seed_v1_trail_with(&env.trail, admit(&v1_val), data);
+        let mut v2_val = owner_spec_with_upcaster();
+        v2_val["schemas"]["empty"]["fields"]["score"] = number;
+        let fills = format!("[\"upcaster:{UPCASTER}\"]");
+        let calls = format!(
+            "if (frame.point === \"upcaster:{UPCASTER}\") return {{ type: \"answer\", id: frame.id, value: {{ data: {{ ...frame.args.data, score: {score}, owner: \"x\" }} }} }};"
+        );
+        let module = installation_module_with(&v2_val, &fills, &calls);
+        fs::write(env.team.join("installation.mjs"), module).unwrap();
+        fs::write(env.team.join("telar.config.ts"), CONFIG).unwrap();
+        env.telar().arg("update").assert().success();
+        let check = env.telar().arg("check").assert().success();
+        let out = String::from_utf8(check.get_output().stdout.clone()).unwrap();
+        (env, c1, out)
+    }
+
+    #[test]
+    fn an_upcast_that_passes_a_number_through_moves_and_keeps_its_stored_spelling() {
+        let (env, c1, check_out) =
+            upcast_scored_case("adopt-cli-upcast-1e0", "frame.args.data.score");
+        assert!(check_out.contains(&format!("MOVE {c1}")), "{check_out}");
+        env.telar().args(["host", "--once"]).assert().success();
+        let reopened = Engine::open_existing(
+            open_store(&env.trail),
+            ManualClock::new(TimestampMs::new(20)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), |_| Ok(None)),
+        )
+        .unwrap();
+        let data = reopened.snapshot(&c1).unwrap().data();
+        assert_eq!(data["score"].to_json_string(), "1e0");
+        assert_eq!(data["owner"].to_json_string(), "\"x\"");
+        drop(reopened);
+        env.telar().arg("replay").assert().success();
+    }
+
+    #[test]
+    fn an_upcast_that_changes_an_accepted_number_stays_pinned() {
+        let (_env, c1, check_out) = upcast_scored_case("adopt-cli-upcast-score", "2");
+        let pinned = format!("PINNED {c1} upcaster {UPCASTER} changes field score");
+        assert!(check_out.contains(&pinned), "{check_out}");
+    }
+
+    #[test]
+    fn check_refuses_a_protocol_whose_upcaster_the_installation_does_not_declare() {
+        let env = AdoptEnv::new("adopt-cli-upcaster-unknown");
+        let module = installation_module(&owner_spec_with_upcaster());
+        fs::write(env.team.join("installation.mjs"), module).unwrap();
+        fs::write(env.team.join("telar.config.ts"), CONFIG).unwrap();
+        env.telar().arg("update").assert().success();
+        env.telar()
+            .arg("check")
+            .assert()
+            .failure()
+            .stderr(contains("UNKNOWN_UPCASTER"));
     }
 
     #[test]

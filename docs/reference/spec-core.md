@@ -22,7 +22,7 @@ defineInstallation satisfies {
 };
 ```
 
-Wraps an [installation](../learn/01-why-telar.md#installation)'s `name`, `spec`, optional `config` normalizer, `pack`, `test`, `admit`, `fills`, `queries`, `runners`, `sources`, `evaluators`, `observers`, `actions`, `seating`, `capabilities`, `opens`, and `wraps` into the frozen `DefinedInstallation` (`name`, `runners`, `sources`, `declare`, `config(settings)`, `call(frame)`) loaded from `telar.config.ts`. Throws `QueryError`, `RunnerError`, `SourceError`, `EvaluatorError`, `ObserverError`, or `ActionError` on duplicate or wrongly namespaced declarations; `call(frame)` converts typed plugin errors into `{ type: "error", id, code, message }`. See [Installation](../learn/01-why-telar.md#installation).
+Wraps an [installation](../learn/01-why-telar.md#installation)'s `name`, `spec`, optional `config` normalizer, `pack`, `test`, `admit`, `fills`, `queries`, `runners`, `sources`, `evaluators`, [`upcasters`](upcasters.md), `observers`, `actions`, `seating`, `capabilities`, `opens`, and `wraps` into the frozen `DefinedInstallation` (`name`, `runners`, `sources`, `declare`, `config(settings)`, `call(frame)`) loaded from `telar.config.ts`. Throws `QueryError`, `RunnerError`, `SourceError`, `EvaluatorError`, `UpcasterError`, `ObserverError`, or `ActionError` on duplicate or wrongly namespaced declarations; `call(frame)` converts typed plugin errors into `{ type: "error", id, code, message }`. See [Installation](../learn/01-why-telar.md#installation).
 
 ### `PluginCallError`
 
@@ -215,7 +215,7 @@ Frozen namespace of `MessageArgRef` handles (`msg.id`, `msg.kind`, `msg.toRole`,
 import {
   protocol, type BriefPiece, type FieldHandlesOfProtocolData, type FieldRef, type Guide,
   type NonEmpty, type Protocol, type ProtocolAckOverride, type ProtocolDataInput,
-  type ProtocolTarget, type RoleBriefOverride, type RoleViewOverride, type Step,
+  type ProtocolTarget, type RoleBriefOverride, type RoleViewOverride, type Step, type UpcasterId,
 } from "telar/spec";
 
 protocol satisfies <const Name extends string, const S extends string, const F extends NoInfer<S>, D extends ProtocolDataInput = ProtocolDataInput>(
@@ -227,12 +227,13 @@ protocol satisfies <const Name extends string, const S extends string, const F e
     readonly roleViews?: readonly RoleViewOverride[]; readonly brief?: readonly BriefPiece[]; readonly roleBriefs?: readonly RoleBriefOverride[];
     readonly guide?: Guide | ((data: FieldHandlesOfProtocolData<D>) => Guide);
     readonly children?: readonly ProtocolTarget[]; readonly acks?: readonly ProtocolAckOverride[];
+    readonly upcaster?: UpcasterId;
     readonly steps: NonEmpty<Step<string, NoInfer<S>, NoInfer<S>>>;
   },
 ) => Protocol<Name, S, F, D>;
 ```
 
-Declares a frozen `Protocol<Name, S, F, D>` with at least two `states`, `start`, non-empty `final`, optional `standing`, `data` ([`fields`](spec-schema.md#fields), a [contract](../learn/02-protocols-and-needs.md#contract), or a plain field map), optional `dataName`, `openDataName`, `predecessor`, `roleViews`, `brief`, `roleBriefs`, `guide`, `children`, `acks`, and non-empty `steps`. Duplicate states/steps, states outside `states`, standing states also marked final, or invalid references fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Protocol](../learn/01-why-telar.md#protocol).
+Declares a frozen `Protocol<Name, S, F, D>` with at least two `states`, `start`, non-empty `final`, optional `standing`, `data` ([`fields`](spec-schema.md#fields), a [contract](../learn/02-protocols-and-needs.md#contract), or a plain field map), optional `dataName`, `openDataName`, `predecessor`, `roleViews`, `brief`, `roleBriefs`, `guide`, `children`, `acks`, an [`upcaster`](upcasters.md) id, and non-empty `steps`. Duplicate states/steps, states outside `states`, standing states also marked final, or invalid references fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Protocol](../learn/01-why-telar.md#protocol).
 
 ### `protocolRef`
 
