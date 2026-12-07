@@ -3,6 +3,7 @@ use super::admission::{
     Candidate, admit_seated, admit_unseated, message_kinds, role_labels, step_seat_label,
 };
 use super::delivery::{AckStatus, RecordedMessage};
+use super::engine_commit::{BoundOutcome, bound_outcome};
 use super::engine_ops::{answer_debts, variant_step};
 use super::needs::{
     awaits_open_case, awaits_open_parent, bound_reached_met, cases_ended_met, children_need_met,
@@ -605,8 +606,12 @@ pub(super) fn compute_spent_steps(
     let spec = artifacts.get(&rec.snapshot.spec_version)?;
     let mut steps = Vec::new();
     for variant in candidates(debt.variants()) {
-        let (_, step) = variant_step(spec, rec, debt.role(), variant).ok()?;
-        if !rec.spent_loops.contains(&step.name) {
+        let (proto, step) = variant_step(spec, rec, debt.role(), variant).ok()?;
+        let first_hit = matches!(
+            bound_outcome(rec, proto, &step),
+            BoundOutcome::FirstHit { .. }
+        );
+        if first_hit || !rec.spent_loops.contains(&step.name) {
             return None;
         }
         if !steps.contains(&step.name) {

@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use telar_core::case::{DebtSubject, Engine, OpenDebt};
+    use telar_core::case::{DebtSubject, Engine, EngineError, OpenDebt};
     use telar_core::protocol::{
         CaseId, DataMap, ExactJson, InstallationSpec, ProtocolName, RoleName, StepName,
         ValidatorRegistry,
@@ -20,11 +20,18 @@ mod tests {
         json!({"name": name, "from": from, "to": to, "needs": [need], "then": then, "bound": {"max": 5, "onLimit": "boss"}})
     }
 
-    fn spec() -> InstallationSpec {
+    fn spec(escalate_max: u64) -> InstallationSpec {
         let empty = json!({"kind": "struct", "fields": {}});
         let variants = json!({"Escalate": empty, "Note": empty, "Park": empty, "Resume": empty, "Close": empty});
         let open_child =
             json!([{"kind": "open-child", "protocol": "esc", "forRole": "worker", "dataMap": {}}]);
+        let mut escalate = step(
+            "escalate",
+            ("open", "open"),
+            &answer("worker", "Escalate"),
+            &open_child,
+        );
+        escalate["bound"]["max"] = json!(escalate_max);
         let record = json!([{"kind": "record-data", "mode": "set", "targetField": "note", "value": {"$literal": "n"}}]);
         let raw = json!({
             "format": "telar.spec/1", "name": "spent-loops",
@@ -40,7 +47,7 @@ mod tests {
                     "states": ["open", "held", "done"], "start": "open", "final": ["done"],
                     "data": "lane-data", "children": ["esc"],
                     "steps": [
-                        step("escalate", ("open", "open"), &answer("worker", "Escalate"), &open_child),
+                        escalate,
                         step("note", ("open", "open"), &answer("boss", "Note"), &record),
                         step("park", ("open", "held"), &answer("boss", "Park"), &json!([])),
                         step("resume", ("held", "open"), &answer("boss", "Resume"), &json!([])),
@@ -58,9 +65,9 @@ mod tests {
         InstallationSpec::from_json(&raw.to_string()).unwrap()
     }
 
-    fn engine() -> Eng {
+    fn engine(escalate_max: u64) -> Eng {
         Engine::new(
-            spec(),
+            spec(escalate_max),
             MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
@@ -110,7 +117,7 @@ mod tests {
 
     #[test]
     fn a_self_loop_that_only_opens_a_child_is_spent_until_any_other_step() {
-        let mut eng = engine();
+        let mut eng = engine(5);
         let worker = seat(&mut eng, "worker");
         let boss = seat(&mut eng, "boss");
         let lane = eng
@@ -136,5 +143,35 @@ mod tests {
         pay(&mut eng, &lane, &boss, "Park");
         pay(&mut eng, &lane, &boss, "Resume");
         assert_spent(&eng, &lane, None);
+    }
+
+    #[test]
+    fn a_self_loop_whose_next_run_first_hits_its_bound_is_not_spent() {
+        let mut eng = engine(1);
+        let worker = seat(&mut eng, "worker");
+        let lane = eng
+            .open_case(&ProtocolName::new("lane").unwrap(), DataMap::new())
+            .unwrap()
+            .case_id;
+        pay(&mut eng, &lane, &worker, "Escalate");
+        let child = (eng.snapshots().keys())
+            .find(|id| *id != &lane)
+            .cloned()
+            .unwrap();
+        pay(&mut eng, &child, &worker, "Close");
+        assert_spent(&eng, &lane, None);
+
+        let payload: DataMap =
+            [("_tag".to_owned(), ExactJson::String("Escalate".to_owned()))].into();
+        let admitted = eng
+            .admit_answer(&lane, &worker, DebtSubject::State, &payload)
+            .unwrap();
+        let refused = eng.submit_answer(&worker, admitted).unwrap_err();
+        assert!(
+            matches!(&refused, EngineError::BoundReached { entries, .. } if !entries.is_empty()),
+            "{refused:?}"
+        );
+        let owes_hold = |d: &OpenDebt| d.variants().is_some_and(|v| v.iter().any(|x| x == "Hold"));
+        assert!(eng.debts(&lane).iter().any(owes_hold));
     }
 }

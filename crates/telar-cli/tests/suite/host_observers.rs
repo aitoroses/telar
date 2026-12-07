@@ -681,13 +681,6 @@ mod tests {
             cmd.env("TELAR_SEAT", "obs-pull/s-000001");
             cmd
         };
-        let dbg = seat().args(["show"]).output().unwrap();
-        let st = h.telar().args(["status", "--json"]).output().unwrap();
-        fs::write(
-            "/tmp/spent-dbg.txt",
-            [dbg.stdout, dbg.stderr, st.stdout].concat(),
-        )
-        .unwrap();
         let draft = seat().args(["answer", case]).assert().success();
         let mut doc: Value = serde_json::from_slice(&draft.get_output().stdout).unwrap();
         doc["answer"] = json!({ "kind": kind });
