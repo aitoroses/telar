@@ -31,6 +31,7 @@ mod seam_ids;
 mod seating_cli;
 mod send_cli;
 mod show_cli;
+mod startup_failure_proof;
 mod status_cli;
 mod support;
 mod t5a_exact_int;
