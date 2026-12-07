@@ -6,7 +6,7 @@ use super::delivery::{AckStatus, RecordedMessage};
 use super::engine_ops::{answer_debts, variant_step};
 use super::needs::{
     awaits_open_case, awaits_open_parent, bound_reached_met, cases_ended_met, children_need_met,
-    parent_need_met,
+    parent_awaits_child, parent_need_met,
 };
 use super::steps::step_bound_blocked;
 use super::table_apply::{
@@ -367,7 +367,7 @@ fn compute_state_debts(
             (kept.into_iter()).partition(|v| step_is_optional(spec, rec, &debt, *v));
         if !required.is_empty() {
             let seams: Seams<'_> = (validators, &mut *evaluators);
-            debt.waiting = case_waits_on(spec, table, rec, &debt.role, seams);
+            debt.waiting = case_waits_on(spec, (artifacts, table), rec, &debt.role, seams);
             push_grouped_debts(&mut out, spec, rec, &debt, &required);
         }
         let optional_debt = OpenDebt {
@@ -391,6 +391,8 @@ fn step_is_optional(
 }
 
 type LabelGroup = (Option<SeatLabel>, Vec<String>);
+
+type Tables<'a> = (&'a BTreeMap<CasesHash, CasesSpec>, &'a CaseTable);
 
 fn push_grouped_debts(
     out: &mut Vec<OpenDebt>,
@@ -423,7 +425,7 @@ fn push_grouped_debts(
 
 fn case_waits_on(
     spec: &CasesSpec,
-    table: &CaseTable,
+    tables: Tables<'_>,
     rec: &CaseRecord,
     role: &RoleName,
     (validators, evaluators): Seams<'_>,
@@ -437,9 +439,10 @@ fn case_waits_on(
     let Some(proto) = spec.protocols().get(&rec.snapshot.protocol) else {
         return false;
     };
+    let (_, table) = tables;
     !check_can_move((spec, proto), table, rec, (validators, &mut *evaluators))
         && !child_can_move((spec, proto), table, rec, (validators, &mut *evaluators))
-        && !cases_can_move((spec, proto), table, rec, (validators, &mut *evaluators))
+        && !cases_can_move((spec, proto), tables, rec, (validators, &mut *evaluators))
         && !clock_can_move(spec, rec, role)
 }
 
@@ -494,7 +497,7 @@ fn child_can_move(
 
 fn cases_can_move(
     (spec, proto): (&CasesSpec, &ProtocolSpec),
-    table: &CaseTable,
+    tables: Tables<'_>,
     rec: &CaseRecord,
     (validators, evaluators): Seams<'_>,
 ) -> bool {
@@ -507,22 +510,24 @@ fn cases_can_move(
             let Some(computed) = std_computed_unless_ruled_out(seams, spec, rec, step) else {
                 return false;
             };
-            needs_open_case((proto, &step.from), table, (rec, &computed), &step.needs)
+            needs_open_case((proto, &step.from), tables, (rec, &computed), &step.needs)
         })
 }
 
 fn needs_open_case(
     ctx: (&ProtocolSpec, &StateName),
-    table: &CaseTable,
+    (artifacts, table): Tables<'_>,
     (rec, computed): (&CaseRecord, &ComputedHolds),
     needs: &[NeedSpec],
 ) -> bool {
     needs.iter().any(|need| match need {
         NeedSpec::CasesEnded { field } => awaits_open_case(table, rec, field),
-        NeedSpec::Parent(need) => awaits_open_parent(table, rec, need),
+        NeedSpec::Parent(need) => {
+            awaits_open_parent(table, rec, need) && !parent_awaits_child(artifacts, table, rec)
+        }
         NeedSpec::Any { of } => {
             !any_need_already_met(ctx, need, table, rec, computed)
-                && needs_open_case(ctx, table, (rec, computed), of)
+                && needs_open_case(ctx, (artifacts, table), (rec, computed), of)
         }
         NeedSpec::Check { .. }
         | NeedSpec::Answer { .. }

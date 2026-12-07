@@ -343,6 +343,54 @@ pub(super) fn awaits_open_parent(table: &CaseTable, rec: &CaseRecord, need: &Par
         && !parent_need_met(table, rec, need)
 }
 
+pub(super) fn parent_awaits_child(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    child: &CaseRecord,
+) -> bool {
+    let parent = (child.snapshot.parent.as_ref()).and_then(|pid| table.cases.get(pid));
+    parent.is_some_and(|parent| {
+        open_steps(artifacts, parent)
+            .filter(|step| !step_bound_blocked(parent, step))
+            .any(|step| children_need_names_child(table, (parent, child), &step.needs))
+    })
+}
+
+fn children_need_names_child(
+    table: &CaseTable,
+    (parent, child): (&CaseRecord, &CaseRecord),
+    needs: &[NeedSpec],
+) -> bool {
+    needs.iter().any(|need| match need {
+        NeedSpec::Children {
+            protocol,
+            condition,
+            filter,
+            allow_empty,
+        } => {
+            protocol
+                .as_ref()
+                .is_none_or(|p| &child.snapshot.protocol == p)
+                && filter
+                    .as_ref()
+                    .is_none_or(|f| child_matches_filter(parent, child, f))
+                && !children_need_met(
+                    table,
+                    parent,
+                    (protocol.as_ref(), condition, filter.as_ref(), *allow_empty),
+                )
+        }
+        NeedSpec::Any { of } => children_need_names_child(table, (parent, child), of),
+        NeedSpec::Check { .. }
+        | NeedSpec::Answer { .. }
+        | NeedSpec::Authorization(_)
+        | NeedSpec::Message { .. }
+        | NeedSpec::BoundReached { .. }
+        | NeedSpec::CasesEnded { .. }
+        | NeedSpec::Parent(_) => false,
+    })
+}
+
 pub(super) fn awaits_open_case(table: &CaseTable, rec: &CaseRecord, field: &FieldName) -> bool {
     !cases_ended_met(table, rec, field) && open_listed(table, rec, field).next().is_some()
 }

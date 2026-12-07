@@ -2,7 +2,7 @@
 mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
-    use telar_core::case::{DebtSubject::State, Engine, replay_from_store};
+    use telar_core::case::{DebtSubject::State, Engine, OpenDebt, replay_from_store};
     use telar_core::protocol::{
         CaseId, DataMap, InstallationSpec, ProtocolName, RoleName, SpecProblem, SpecProblemKind,
         StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
@@ -28,24 +28,29 @@ mod tests {
                 "work-data": {"kind": "struct", "fields": {"ask": str_ref}},
                 "consult-data": {"kind": "struct", "fields": {"ask": str_ref}},
                 "work-ans": {"kind": "union", "tag": "_tag", "variants": {"Ask": ask, "Set": ask,
-                    "Done": {"kind": "struct", "fields": {}}}}
+                    "Consult": ask, "Reply": ask, "Done": {"kind": "struct", "fields": {}}}}
             },
             "classes": {"ops": {"authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false}},
             "roles": {"lead": {"view": "all"}},
             "checks": {}, "actions": {}, "messages": {},
             "root": "work",
             "protocols": {
-                "work": {"states": ["open", "done"], "start": "open", "final": ["done"],
+                "work": {"states": ["open", "consulting", "done"], "start": "open", "final": ["done"],
                     "data": "work-data", "children": children, "steps": [
                     {"name": "ask", "from": "open", "to": "open", "bound": bound,
                         "needs": [lead("Ask")], "then": [record, open]},
                     {"name": "set", "from": "open", "to": "open", "bound": bound,
                         "needs": [lead("Set")], "then": [record]},
-                    {"name": "done", "from": "open", "to": "done", "needs": [lead("Done")], "then": []}]},
-                "consult": {"states": ["asked", "withdrawn"], "start": "asked", "final": ["withdrawn"],
-                    "data": "consult-data", "children": [], "steps": [
+                    {"name": "done", "from": "open", "to": "done", "needs": [lead("Done")], "then": []},
+                    {"name": "consult", "from": "open", "to": "consulting", "bound": bound,
+                        "needs": [lead("Consult")], "then": []},
+                    {"name": "resume", "from": "consulting", "to": "open", "needs": [{"kind": "children",
+                        "protocol": "consult", "condition": "ended", "allowEmpty": false}], "then": []}]},
+                "consult": {"states": ["asked", "withdrawn", "replied"], "start": "asked",
+                    "final": ["withdrawn", "replied"], "data": "consult-data", "children": [], "steps": [
                     {"name": "withdrawn-by-asker", "from": "asked", "to": "withdrawn",
-                        "needs": [need], "then": []}]}
+                        "needs": [need], "then": []},
+                    {"name": "reply", "from": "asked", "to": "replied", "needs": [lead("Reply")], "then": []}]}
             },
             "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": {}}
         })
@@ -108,6 +113,21 @@ mod tests {
         fn replays(&self) {
             let world = replay_from_store(self.eng.store(), self.eng.validators()).unwrap();
             assert_eq!(world.cases(), &self.eng.snapshots());
+            for case in self.eng.snapshots().keys() {
+                assert_eq!(world.debts(case), self.eng.debts(case).as_slice());
+            }
+            assert_eq!(
+                world.seat_debts(&self.lead),
+                self.eng.seat_debts(&self.lead)
+            );
+        }
+
+        fn lead_waits(&self, case: &CaseId) -> bool {
+            let debts = self.eng.seat_debts(&self.lead);
+            let mine = debts.iter().filter(|d: &&OpenDebt| d.case_id() == case);
+            let state: Vec<&OpenDebt> = mine.filter(|d| *d.subject() == State).collect();
+            assert_eq!(state.len(), 1, "{state:?}");
+            state.iter().all(|d| d.is_waiting())
         }
     }
 
@@ -139,6 +159,29 @@ mod tests {
         assert_eq!(w.state(&child), "Open asked");
         assert!(closes(&w.answer(&work, "Set", "none"), &child));
         assert_eq!(w.state(&child), "Closed withdrawn");
+        w.replays();
+    }
+
+    #[test]
+    fn a_child_whose_parent_waits_on_it_is_not_moved_by_the_parent() {
+        let mut w = World::new();
+        let work = w.open("work", "none");
+        let child = opened_consult(&w.answer(&work, "Ask", "q1"));
+        w.answer(&work, "Consult", "q1");
+        assert_eq!(w.state(&work), "Open consulting");
+        assert!(w.lead_waits(&child));
+        assert!(w.eng.debts(&work).iter().all(|d| !d.is_waiting()));
+        assert_eq!(w.eng.awaited_cases(&child), BTreeSet::from([work.clone()]));
+        w.replays();
+    }
+
+    #[test]
+    fn a_child_whose_parent_can_still_change_the_field_does_not_wait() {
+        let mut w = World::new();
+        let work = w.open("work", "none");
+        let child = opened_consult(&w.answer(&work, "Ask", "q1"));
+        assert_eq!(w.state(&work), "Open open");
+        assert!(!w.lead_waits(&child));
         w.replays();
     }
 
