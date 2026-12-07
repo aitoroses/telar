@@ -40,7 +40,7 @@ check_jobs() {
     elif every_pull_request "$file" && [ "$timeout" -gt 10 ]; then
       fail "$name" "job $job: runs on every pull request, so set timeout-minutes to at most 10 (now: $timeout)"
     fi
-  done < <(yq -r '.jobs | to_entries[] | [.key, (.value["timeout-minutes"] // "none")] | @tsv' "$file")
+  done < <(yq -r '.jobs | to_entries[] | select(.value | has("uses") | not) | [.key, (.value["timeout-minutes"] // "none")] | @tsv' "$file")
   while IFS=$'\t' read -r job; do
     fail "$name" "job $job: give jdx/mise-action install_args with only the tools its recipe uses"
   done < <(yq -r '.jobs | to_entries[] | select([.value.steps[]? | select((.uses // "") | test("^jdx/mise-action@")) | select((.with.install_args // "") == "")] | length > 0) | .key' "$file")
@@ -53,16 +53,29 @@ check_docs_skip() {
   done < <(yq -r '.jobs | to_entries[] | select([.value.steps[]? | select(((.uses // "") | test("^dtolnay/rust-toolchain@")) or ((.run // "") | test("\\b(cargo|rustup)\\b")))] | length > 0) | select(([.value.steps[]? | select(.id == "affected")] | length == 0) or ([.value.steps[]? | select(.name == "docs only")] | length == 0)) | .key' "$file")
 }
 
+shared="the shared release workflow aitoroses/telar/.github/workflows/release-pr.yml (./.github/workflows/release-pr.yml in telar)"
+release_group='release-${{ github.ref }}'
 release_pr_steps=()
 release_pr_if="\${{ !steps.pending.outputs.commit && (steps.gate.outputs.go == 'true' || github.event_name == 'schedule') }}"
 
+group_of() {
+  yq -r '.concurrency | (select(tag == "!!map") | .group // ""), (select(tag == "!!str"))' "$1"
+}
+
+check_release_group() {
+  local file="$1" name="$2" group
+  group="$(group_of "$file")"
+  if [ "$group" != "$release_group" ]; then
+    fail "$name" "release-please opens release PRs, so serialize every run on main that can open or merge one: concurrency.group: release-\${{ github.ref }} exactly (now: $group)"
+  fi
+}
+
 check_release_step() {
-  local file="$1" name="$2" cond keys group key
+  local file="$1" name="$2" cond keys key
   while IFS=$'\t' read -r cond keys; do
     release_pr_steps+=("$name")
-    group="$(yq -r '.concurrency | (select(tag == "!!map") | .group // ""), (select(tag == "!!str"))' "$file")"
-    if [ "$group" != 'release-${{ github.ref }}' ]; then
-      fail "$name" "release-please opens release PRs, so serialize every run on main that can open or merge one: concurrency.group: release-\${{ github.ref }} exactly (now: $group)"
+    if [ "$(yq '.on | (tag == "!!map" and has("workflow_call"))' "$file")" != true ]; then
+      check_release_group "$file" "$name"
     fi
     if [ "$cond" != "$release_pr_if" ]; then
       fail "$name" "release-please must not open a release PR while a merged one is untagged: its if is exactly $release_pr_if (now: $cond)"
@@ -73,6 +86,28 @@ check_release_step() {
       fi
     done
   done < <(yq -o=json -I=0 '[.jobs[].steps[]?]' "$file" | jq -r '.[] | select((.uses // "") | startswith("googleapis/release-please-action@")) | select((.with // {})["skip-github-pull-request"] | tostring != "true") | [(.if // ""), ((.with // {}) | keys | join(","))] | @tsv')
+}
+
+check_shared_release() {
+  local file="$1" name="$2" json found
+  json="$(yq -o=json -I=0 '.' "$file")"
+  if [ "${name##*/}" != release-pr.yml ] &&
+    jq -e '[.jobs[].steps[]? | select((.uses // "") | startswith("googleapis/release-please-action@"))] | length > 0' <<<"$json" >/dev/null; then
+    fail "$name" "runs release-please itself; releases go through $shared, called from release.yml"
+  fi
+  if jq -e '[.jobs[] | select((.uses // "") | test("(^|/)\\.github/workflows/release-pr\\.yml(@|$)"))] | length > 0' <<<"$json" >/dev/null; then
+    check_release_group "$file" "$name"
+  fi
+  if jq -e '[.jobs[].steps[]? | select((.uses // "") | test("create-github-app-token"))] | length > 0' <<<"$json" >/dev/null; then
+    fail "$name" "uses a GitHub App token; workflows use only GITHUB_TOKEN, as $shared does"
+  fi
+  found="$(grep -oE 'secrets(\.[A-Za-z_][A-Za-z0-9_-]*|\[)' "$file" | grep -vx 'secrets\.GITHUB_TOKEN' | sort -u | paste -sd, - || true)"
+  if [ -n "$found" ] || jq -e '[.jobs[] | select(has("secrets"))] | length > 0' <<<"$json" >/dev/null; then
+    fail "$name" "reads a secret other than GITHUB_TOKEN (${found:-secrets:}); workflows use only GITHUB_TOKEN, as $shared does"
+  fi
+  while IFS= read -r found; do
+    fail "$name" "step '$found' opens a PR, so push it to a branch under auto/ and dispatch gh workflow run ci.yml on it; $shared merges it on that green run"
+  done < <(jq -r '.jobs[].steps[]? | select((.run // "") | test("gh pr create")) | select(((.run | test("auto/")) and (.run | test("gh workflow run ci\\.yml"))) | not) | .name // .id // "unnamed"' <<<"$json")
 }
 
 check_release_config() {
@@ -91,6 +126,7 @@ for file in "$dir"/*.yml "$dir"/*.yaml; do
   check_triggers "$file" "$name"
   check_jobs "$file" "$name"
   check_release_step "$file" "$name"
+  check_shared_release "$file" "$name"
   if every_pull_request "$file"; then
     check_docs_skip "$file" "$name"
   fi

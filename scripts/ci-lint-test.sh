@@ -7,9 +7,10 @@ trap 'rm -rf "$work"' EXIT
 failed=0
 
 fixture() {
+  local file="${1%%:*}" edit="${1#*:}"
   rm -rf "$work/workflows"
   cp -R "$repo/.github/workflows" "$work/workflows"
-  [ -z "$1" ] || yq -i "$1" "$work/workflows/release.yml"
+  [ -z "$1" ] || yq -i "$edit" "$work/workflows/$file"
 }
 
 expect() {
@@ -27,16 +28,26 @@ expect() {
 
 group="concurrency.group: release-\${{ github.ref }} exactly"
 guard="its if is exactly"
-release='(.jobs["release-please"].steps[] | select(.id == "release")).if'
+shared="the shared release workflow aitoroses/telar/.github/workflows/release-pr.yml"
+release='(.jobs.release.steps[] | select(.id == "release")).if'
+step='.jobs.release.steps += [{"name": "mutant", "uses": "%s", "with": {"skip-github-pull-request": true}}]'
+pr_step='.jobs.release.steps += [{"name": "open a PR", "run": "%s"}]'
 
 expect pass "the workflows as they are" ""
-expect fail "a group keyed by event" ".concurrency.group = \"release-\${{ github.event_name == 'schedule' && 'schedule' || github.ref }}\"" "$group"
-expect fail "a group keyed by run" ".concurrency.group = \"release-\${{ github.run_id }}\"" "$group"
-expect fail "a pending check a tick bypasses" "$release = \"\${{ !steps.pending.outputs.commit || github.event_name == 'schedule' }}\"" "$guard"
-expect fail "no pending check" "$release = \"\${{ steps.gate.outputs.go == 'true' || github.event_name == 'schedule' }}\"" "$guard"
-expect fail "a pending check only inside a string" "$release = \"\${{ github.event_name != 'x && !steps.pending.outputs.commit && y' }}\"" "$guard"
+expect fail "a group keyed by event" "release.yml:.concurrency.group = \"release-\${{ github.event_name == 'schedule' && 'schedule' || github.ref }}\"" "$group"
+expect fail "a group keyed by run" "release.yml:.concurrency.group = \"release-\${{ github.run_id }}\"" "$group"
+expect fail "a pending check a tick bypasses" "release-pr.yml:$release = \"\${{ !steps.pending.outputs.commit || github.event_name == 'schedule' }}\"" "$guard"
+expect fail "no pending check" "release-pr.yml:$release = \"\${{ steps.gate.outputs.go == 'true' || github.event_name == 'schedule' }}\"" "$guard"
+expect fail "a pending check only inside a string" "release-pr.yml:$release = \"\${{ github.event_name != 'x && !steps.pending.outputs.commit && y' }}\"" "$guard"
+expect fail "a caller with no release group" "release.yml:del(.concurrency)" "$group"
+expect fail "release-please outside the shared workflow" "release.yml:$(printf "$step" googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 | sed 's/jobs.release/jobs.build/g')" "$shared"
+expect fail "a GitHub App token" "release-pr.yml:$(printf "$step" actions/create-github-app-token@v2)" "$shared"
+expect fail "a secret other than GITHUB_TOKEN" "release-pr.yml:.jobs.release.env.TOKEN = \"\${{ secrets.RELEASE_APP_PRIVATE_KEY }}\"" "$shared"
+expect fail "a PR with no ci.yml dispatch" "release-pr.yml:$(printf "$pr_step" 'gh pr create --head auto/x')" "$shared"
+expect fail "a PR on a branch nothing merges" "release-pr.yml:$(printf "$pr_step" 'gh pr create --head x; gh workflow run ci.yml --ref x')" "$shared"
+expect pass "a PR under auto/ with its ci.yml dispatch" "release-pr.yml:$(printf "$pr_step" 'gh pr create --head auto/x; gh workflow run ci.yml --ref auto/x')"
 
 if [ "$failed" -ne 0 ]; then
   exit 1
 fi
-echo "ci-lint-test: the release lint passes main's workflows and refuses 5 release-race mutants"
+echo "ci-lint-test: the release lint passes main's workflows and a workflow PR under auto/ with its CI, and refuses 5 release-race mutants, a caller outside the release group, release-please outside release-pr.yml, an App token, another secret and a workflow PR with no CI or no merge"

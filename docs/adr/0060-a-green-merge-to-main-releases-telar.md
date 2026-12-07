@@ -28,3 +28,5 @@ Both repos have no secrets. A merge made with `GITHUB_TOKEN` starts no new workf
 ## Amended
 
 [ADR 0061](0061-a-scheduled-tick-reconciles-a-pending-release.md) amends §4. A schedule run every 10 minutes also dispatches the cut of a pending release once `ci.yml` passed on its first parent, in its own concurrency group, so a pending release no longer waits for the next push run. A run now deletes only the `release-cut/` refs of earlier release merges, so an overlapping run never deletes the ref another run dispatches on.
+
+[ADR 0064](0064-one-reusable-release-workflow-merges-release-and-workflow-prs-with-github-token.md) amends §1 and §3. The release job lives in the reusable `release-pr.yml`, which `release.yml` calls. "`ci.yml` passed" now means a `ci.yml` run on main for that commit concluded `success`, started by a push or by `workflow_dispatch`.

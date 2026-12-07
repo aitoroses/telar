@@ -31,3 +31,7 @@ The branch was not the fault. Every release PR from #395 to #424 used `release-p
 - A tick that finds main's head green merges the open release PR without waiting for another push.
 - A manual `workflow_dispatch` from main, such as an npm re-publish by tag, shares the group, so a queued tick can replace it while another run holds the group. Run it again when that happens.
 - telar#425 is closed and its `autorelease: pending` label removed. Its branch stays, because release-please reuses it.
+
+## Amended
+
+[ADR 0064](0064-one-reusable-release-workflow-merges-release-and-workflow-prs-with-github-token.md) amends §5. The PR-mode step lives in the reusable `release-pr.yml`, which has no concurrency group of its own. The lint checks its `if` and inputs there and checks the group on every workflow that calls it. The lint also refuses release-please outside `release-pr.yml`, any credential but `GITHUB_TOKEN`, and a workflow-opened PR with no branch under `auto/` or no `ci.yml` dispatch.
