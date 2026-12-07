@@ -1,5 +1,5 @@
 use super::draft::{TrailMode, close_plugins, open_trail_from};
-use super::home::{InstallationHome, RegisteredEntry, RegisteredInstance};
+use super::home::{InstallationHome, RegisteredEntry, RegisteredInstance, UnobservableMap};
 use super::host::mint_clock_power;
 use super::installation::locked_hashes;
 use super::plugins::InstallationSource;
@@ -100,12 +100,17 @@ fn read_body(reg: &RegisteredInstance, now_ms: i64, err: &mut impl Write) -> Res
         TrailMode::Inspect,
         InstallationSource::None,
     )?;
-    let body = body(&opened.engine, &reg.home, now_ms);
+    let unobservable = reg.home.read_unobservable(err);
+    let body = body(&opened.engine, (&reg.home, &unobservable), now_ms);
     close_plugins(&opened.plugins, err).map_err(|e| e.to_string())?;
     body
 }
 
-fn body(engine: &TrailEngine, home: &InstallationHome, now_ms: i64) -> Result<Body, String> {
+fn body(
+    engine: &TrailEngine,
+    (home, unobservable): (&InstallationHome, &UnobservableMap),
+    now_ms: i64,
+) -> Result<Body, String> {
     let cases = Cases {
         snapshots: engine.snapshots(),
         entered: entered_at(engine.store())?,
@@ -126,7 +131,7 @@ fn body(engine: &TrailEngine, home: &InstallationHome, now_ms: i64) -> Result<Bo
             vec![rec.seat, role, rec.thread]
         })
         .collect();
-    let stuck_cases = stuck_cases(engine, Some(home))?
+    let stuck_cases = stuck_cases(engine, unobservable)
         .into_iter()
         .map(|stuck| {
             let why = if stuck.waits.is_empty() {
@@ -353,6 +358,7 @@ mod tests {
         let opened = open_trail_from(path, TrailMode::Inspect, InstallationSource::None).unwrap();
         let opened_at = entered_at(opened.engine.store()).unwrap()["c-000002"];
         let now_ms = opened_at.checked_add(after_ms).unwrap();
+        let none = super::UnobservableMap::new();
         let item = InstanceText {
             instance: String::from("acme"),
             host: HostState {
@@ -364,7 +370,7 @@ mod tests {
                 last_error: None,
             },
             imports: vec![String::from("acme/team-kit@v0.24.0")],
-            body: Some(body(&opened.engine, &home, now_ms).unwrap()),
+            body: Some(body(&opened.engine, (&home, &none), now_ms).unwrap()),
         };
         render_status_text(&[item])
     }

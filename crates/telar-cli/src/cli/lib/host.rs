@@ -9,7 +9,7 @@ use super::draft::{
 use super::exe_watch::ExeWatch;
 use super::home::{
     CHECK_ERRORS, CHECK_UNOBSERVABLE, CliEnv, ErrorRecord, HOST_LOCK, InstallationHome,
-    SEAT_KEY_ERRORS, Unobservable, check_error_key, files_for_dir, seat_key_error_key,
+    SEAT_KEY_ERRORS, Unobservable, awaited_check_key, files_for_dir, seat_key_error_key,
     try_lock_host_with_retry,
 };
 use super::host_openings::open_initial_cases;
@@ -452,8 +452,7 @@ fn observe_awaited_checks(
 ) -> Result<(), String> {
     let awaited = opened.engine.awaited_checks();
     let now = opened.engine.clock_mut().now_utc_ms().as_i64();
-    let previous: BTreeMap<String, Unobservable> =
-        home.read_state_map(CHECK_UNOBSERVABLE).unwrap_or_default();
+    let previous = home.read_unobservable(err);
     let (mut errors, mut unobservable) = (BTreeMap::new(), BTreeMap::new());
     let mut observers = CheckObservers {
         config,
@@ -461,7 +460,7 @@ fn observe_awaited_checks(
         world: None,
     };
     for item in awaited {
-        let key = check_error_key(item.check().as_str(), item.args());
+        let key = awaited_check_key(&item);
         match observers.observe(&item) {
             Ok(answer) => {
                 if let Some(why) = answer.unobservable.clone() {

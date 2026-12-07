@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use telar_core::case::Refusal;
+use telar_core::case::{AwaitedCheck, Refusal};
 use telar_core::protocol::{
     DataMap, ExactJson, canonicalize_json, data_map_to_value, is_valid_instance_name,
     parse_exact_json,
@@ -29,6 +29,8 @@ pub(super) struct Unobservable {
     pub why: String,
     pub since: i64,
 }
+
+pub(super) type UnobservableMap = BTreeMap<String, Unobservable>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -138,10 +140,16 @@ pub(super) fn seat_key_error_key(role: &str, case_id: &str) -> String {
     format!("{role}|{case_id}")
 }
 
-pub(super) fn check_error_key(check: &str, args: &DataMap) -> String {
-    let val = data_map_to_value(args);
-    let canon = canonicalize_json(&val).unwrap_or_else(|_| val.to_string());
-    format!("{check}|{canon}")
+pub(super) fn awaited_check_key(item: &AwaitedCheck) -> String {
+    let canon = |map: &DataMap| {
+        let val = data_map_to_value(map);
+        canonicalize_json(&val).unwrap_or_else(|_| val.to_string())
+    };
+    let key = format!("{}|{}", item.check(), canon(item.args()));
+    match item.observe() {
+        Some(o) => format!("{key}|{}|{}", o.observer, canon(&o.params)),
+        None => key,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -589,8 +597,18 @@ impl InstallationHome {
             serde_json::to_string_pretty(map).map_err(|e| e.to_string())?
         );
         state
-            .write_string(file, &text)
+            .replace_string(file, &text)
             .map_err(|e| format!("STATE_ERROR: {e}"))
+    }
+
+    pub(super) fn read_unobservable(&self, err: &mut impl Write) -> UnobservableMap {
+        self.read_state_map(CHECK_UNOBSERVABLE).unwrap_or_else(|e| {
+            drop(writeln!(
+                err,
+                "NOTE: {CHECK_UNOBSERVABLE} is unreadable and read as empty ({e})"
+            ));
+            BTreeMap::new()
+        })
     }
 
     pub(super) fn is_host_running(&self) -> Result<bool, String> {

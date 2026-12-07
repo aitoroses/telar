@@ -4,8 +4,8 @@ use super::draft::{
     open_trail_from,
 };
 use super::home::{
-    CHECK_ERRORS, CHECK_UNOBSERVABLE, CliEnv, ErrorRecord, InstallationHome, PauseState,
-    RegisteredInstance, SEAT_KEY_ERRORS, Unobservable, check_error_key, seat_key_error_key,
+    CHECK_ERRORS, CliEnv, ErrorRecord, InstallationHome, PauseState, RegisteredInstance,
+    SEAT_KEY_ERRORS, UnobservableMap, awaited_check_key, seat_key_error_key,
 };
 use super::plugins::InstallationSource;
 use super::refusal::{cli_refusal, render_refusal};
@@ -164,7 +164,9 @@ fn host_status(
         TrailMode::ReadOnly,
         InstallationSource::Dir(&dir),
     )?;
-    let view = host_view_with_home(&opened.engine, Some(&home)).map(|v| v.to_string());
+    let unobservable = home.read_unobservable(err);
+    let view =
+        host_view_with_home(&opened.engine, (Some(&home), &unobservable)).map(|v| v.to_string());
     close_plugins(&opened.plugins, err).map_err(|e| e.to_string())?;
     view
 }
@@ -659,15 +661,14 @@ fn ended_seats(engine: &TrailEngine) -> Vec<Value> {
 
 fn awaited_checks_view(
     engine: &TrailEngine,
-    home: Option<&InstallationHome>,
+    (home, unobservable): (Option<&InstallationHome>, &UnobservableMap),
 ) -> Result<Vec<Value>, String> {
     let check_errors: BTreeMap<String, ErrorRecord> = home_map(home, CHECK_ERRORS)?;
-    let unobservable: BTreeMap<String, Unobservable> = home_map(home, CHECK_UNOBSERVABLE)?;
     Ok(engine
         .awaited_checks()
         .iter()
         .map(|c| {
-            let key = check_error_key(c.check().as_str(), c.args());
+            let key = awaited_check_key(c);
             let mut item =
                 json!({"check": c.check().as_str(), "args": data_map_to_value(c.args())});
             if let Some(obj) = item.as_object_mut() {
@@ -691,14 +692,10 @@ pub(super) struct StuckCase {
     pub waits: Vec<String>,
 }
 
-pub(super) fn stuck_cases(
-    engine: &TrailEngine,
-    home: Option<&InstallationHome>,
-) -> Result<Vec<StuckCase>, String> {
-    let unobservable: BTreeMap<String, Unobservable> = home_map(home, CHECK_UNOBSERVABLE)?;
-    let why = |c: &AwaitedCheck| unobservable.get(&check_error_key(c.check().as_str(), c.args()));
+pub(super) fn stuck_cases(engine: &TrailEngine, unobservable: &UnobservableMap) -> Vec<StuckCase> {
+    let why = |c: &AwaitedCheck| unobservable.get(&awaited_check_key(c));
     let stuck = stranded_cases(engine, |c| why(c).is_some()).into_iter();
-    Ok(stuck
+    stuck
         .map(|case| {
             let checks = engine.case_awaited_checks(case.id());
             let waits = (checks.iter())
@@ -712,7 +709,7 @@ pub(super) fn stuck_cases(
                 waits,
             }
         })
-        .collect())
+        .collect()
 }
 
 const STOPPED_HOST_HINT: &str = "No telar host is running. Start it with `telar host`, or run it under launchd, systemd, or cron (see docs/reference/host.md).";
@@ -763,7 +760,7 @@ fn has_waiting_work(engine: &TrailEngine, queues: &[&[Value]]) -> bool {
 
 fn host_view_with_home(
     engine: &TrailEngine,
-    home: Option<&InstallationHome>,
+    (home, unobservable): (Option<&InstallationHome>, &UnobservableMap),
 ) -> Result<Value, String> {
     let host_running = match home {
         Some(h) => h.is_host_running()?,
@@ -773,7 +770,7 @@ fn host_view_with_home(
         Some(h) => h.read_last_pass()?,
         None => None,
     };
-    let checks = awaited_checks_view(engine, home)?;
+    let checks = awaited_checks_view(engine, (home, unobservable))?;
     let unseated = unseated_debts(engine, &home_map(home, SEAT_KEY_ERRORS)?);
     let unread = unread_seats(engine);
     let ended = ended_seats(engine);

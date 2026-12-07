@@ -290,13 +290,13 @@ fn check_trail_compatibility(
         Ok(None)
     };
     let observers = verify_open_case_observers(module, &opened);
-    let stuck = stuck_cases(&opened.engine, Some(&home));
+    let stuck = stuck_cases(&opened.engine, &home.read_unobservable(err));
     drop(close_plugins(&opened.plugins, err));
     let plan = plan.map_err(|e| ConfigFailure::Refused(e.to_refusal()))?;
     if let Some(refusal) = preflight?.or(observers?) {
         return Err(ConfigFailure::Refused(refusal));
     }
-    let stuck_lines = (stuck.map_err(ConfigFailure::Failed)?.into_iter())
+    let stuck_lines = (stuck.into_iter())
         .filter(|s| !s.waits.is_empty())
         .map(|s| format!("STUCK {} {}", s.case, s.waits.join("; ")))
         .collect();

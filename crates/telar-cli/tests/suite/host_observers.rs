@@ -460,12 +460,12 @@ mod tests {
         "  return out === \"merged\" ? { ok: true } : out === \"none\" ? { ok: null, unobservable: \"no pull request has head\" } : { ok: null };\n",
         "} });\n",
         "const merged = check(\"github.merged\", { input: pr, observe: { observer: \"acme/observe/pull/1\", params: { executable: \"__PULLS__\" } } });\n",
-        "const data = fields({ repo: t.string({ nonEmpty: true }) });\n",
+        "const data = fields({ repo: t.string({ nonEmpty: true }), n: t.string({ nonEmpty: true }) });\n",
         "const work = protocol(\"work\", { data, states: [\"open\", \"done\"], start: \"open\", final: [\"done\"],\n",
         "  steps: [step(\"merged\", { from: \"open\", to: \"done\", needs: [merged({ repo: data.repo })] })] });\n",
         "export const acme = defineInstallation({ name: \"acme\", observers: [pull], capabilities: [\"process\"],\n",
         "  spec: ({ name }: { readonly name: string }) => installation({ name, roles: [w], classes: [ops], root: work, protocols: [work],\n",
-        "    roster: { seating: {}, caps: {}, grants: { acme: { process: [{ executable: \"__PULLS__\", args: [] }] } } } }) });\n",
+        "    roster: { seating: {}, caps: {}, grants: { acme: { process: __GRANTS__ } } } }) });\n",
         "export const { declare, call } = acme;\n",
     );
 
@@ -498,27 +498,42 @@ mod tests {
         fs::write(h.config_dir.join(format!("mode-{repo}")), m).unwrap();
     }
 
+    fn write_pull_inst(h: &HostHarness, decl: &Path, granted: &[&Path]) {
+        let grants: Vec<Value> = (granted.iter())
+            .map(|p| json!({ "executable": p.display().to_string(), "args": [] }))
+            .collect();
+        let inst = PULL_INST
+            .replace("__PULLS__", &decl.display().to_string())
+            .replace("__GRANTS__", &Value::from(grants).to_string());
+        fs::write(h.config_dir.join("installation.ts"), inst).unwrap();
+    }
+
+    fn write_pull_config(h: &HostHarness, cases: &Value) {
+        let config_ts = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"obs-pull\", seating: {{ roles: {{ worker: {{ manual: true }} }} }}, initialCases: {cases} }} as never);\n"
+        );
+        fs::write(h.config_dir.join("telar.config.ts"), config_ts).unwrap();
+        h.telar().arg("check").assert().code(0);
+    }
+
     fn setup_pull_observer(h: &HostHarness) {
         let pulls = h.config_dir.join("pulls.sh");
         let dir = h.config_dir.display().to_string();
         write_exec(&pulls, &format!("#!/bin/sh\ncat \"{dir}/mode-$(cat)\"\n"));
         pull_mode(h, "api", "none");
         pull_mode(h, "web", "open");
-        let inst = PULL_INST.replace("__PULLS__", &pulls.display().to_string());
-        fs::write(h.config_dir.join("installation.ts"), inst).unwrap();
+        write_pull_inst(h, &pulls, &[&pulls]);
         h.telar()
             .args(["init", "./installation.ts"])
             .assert()
             .code(0);
-        let cases = json!([
-            { "kind": "open", "protocol": "work", "data": { "repo": "api" } },
-            { "kind": "open", "protocol": "work", "data": { "repo": "web" } },
-        ]);
-        let config_ts = format!(
-            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"obs-pull\", seating: {{ roles: {{ worker: {{ manual: true }} }} }}, initialCases: {cases} }} as never);\n"
+        write_pull_config(
+            h,
+            &json!([
+                { "kind": "open", "protocol": "work", "data": { "repo": "api", "n": "1" } },
+                { "kind": "open", "protocol": "work", "data": { "repo": "web", "n": "2" } },
+            ]),
         );
-        fs::write(h.config_dir.join("telar.config.ts"), config_ts).unwrap();
-        h.telar().arg("check").assert().code(0);
     }
 
     fn assert_status_text_names_the_stuck_case(h: &HostHarness) {
@@ -575,5 +590,64 @@ mod tests {
         h.telar().args(["host", "--once"]).assert().code(0);
         assert_eq!(unobservable(&h)[0], (json!("api"), Value::Null));
         assert_eq!(stuck_lines(&h), Vec::<String>::new());
+    }
+
+    #[test]
+    fn unobservable_is_reported_only_for_the_observer_declaration_that_answered_it() {
+        let h = HostHarness::new("host-obs-two-decls");
+        let pending = h.config_dir.join("pending.sh");
+        let none = h.config_dir.join("none.sh");
+        write_exec(&pending, "#!/bin/sh\ncat >/dev/null\necho open\n");
+        write_exec(&none, "#!/bin/sh\ncat >/dev/null\necho none\n");
+        let case = |n: &str| json!({ "kind": "open", "protocol": "work", "data": { "repo": "api", "n": n } });
+        write_pull_inst(&h, &pending, &[&pending]);
+        h.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        write_pull_config(&h, &json!([case("1")]));
+        h.telar().args(["host", "--once"]).assert().code(0);
+
+        write_pull_inst(&h, &none, &[&pending, &none]);
+        h.telar().arg("update").assert().success();
+        write_pull_config(&h, &json!([case("1"), case("2")]));
+        h.telar().args(["host", "--once"]).assert().code(0);
+
+        let seen: Vec<Value> = unobservable(&h).into_iter().map(|(_, u)| u).collect();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen.iter().filter(|u| u.is_null()).count(), 1, "{seen:?}");
+        assert_eq!(
+            stuck_lines(&h),
+            [r#"STUCK c-000002 waits on github.merged {"repo":"api"}: no pull request has head"#]
+        );
+    }
+
+    #[test]
+    fn an_unreadable_unobservable_report_leaves_status_and_check_working() {
+        let h = HostHarness::new("host-obs-torn-report");
+        setup_pull_observer(&h);
+        h.telar().args(["host", "--once"]).assert().code(0);
+        let report = h.xdg_state.join("telar/obs-pull/check-unobservable.json");
+        fs::write(&report, "{").unwrap();
+
+        let out = h.telar().args(["status", "--json"]).assert().code(0);
+        let view = parse_show(&out.get_output().stdout);
+        assert!(
+            view["awaitedChecks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c.get("unobservable").is_none())
+        );
+        let note = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+        assert!(
+            note.contains("check-unobservable.json is unreadable"),
+            "{note}"
+        );
+        assert_eq!(stuck_lines(&h), Vec::<String>::new());
+        h.telar().arg("status").assert().code(0);
+
+        h.telar().args(["host", "--once"]).assert().code(0);
+        assert_eq!(stuck_lines(&h).len(), 1);
     }
 }
