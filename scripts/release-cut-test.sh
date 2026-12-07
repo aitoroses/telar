@@ -87,7 +87,13 @@ case "$1 $2" in
         if [ "$head" -gt "$base" ]; then echo ahead; elif [ "$head" -lt "$base" ]; then echo behind; else echo identical; fi
         ;;
       api\ */contents/.release-please-manifest.json\?ref=*) cat "$state/manifest.${2##*ref=}" ;;
-      api\ */statuses/*) echo "status ${2##*/} $(flag -f | tr '\n' ' ')" >>"$state/calls" ;;
+      api\ */commits/*/status) jq -r "$(flag --jq)" "$state/combined" ;;
+      api\ */statuses/*)
+        echo "status ${2##*/} $(flag -f | tr '\n' ' ')" >>"$state/calls"
+        jq --arg s "$(flag -f | sed -n 's/^state=//p')" --arg c "$(flag -f | sed -n 's/^context=//p')" --arg d "$(flag -f | sed -n 's/^description=//p')" \
+          '.statuses = [(.statuses[] | select(.context != $c)), {context: $c, state: $s, description: $d}]' "$state/combined" >"$state/combined.next"
+        mv "$state/combined.next" "$state/combined"
+        ;;
       api\ */commits/main) cat "$state/main" ;;
       api\ */commits/*) cat "$state/parent.${2##*/}" ;;
       *) echo "fake gh: unexpected call: $*" >&2; exit 2 ;;
@@ -200,15 +206,19 @@ pr_merge=6666666666666666666666666666666666666666
 release_pr() {
   rm -rf "$state"
   mkdir "$state"
-  : >"$state/calls"
-  : >"$work/summary"
-  : >"$work/output"
   echo "$SHA" >"$state/main"
   echo "$pr_head" >"$state/head"
   echo "$pr_merge" >"$state/merged"
   printf '{".":"%s"}\n' "$1" >"$state/manifest.main"
   printf '{".":"%s"}\n' "$2" >"$state/manifest.$pr_head"
-  PENDING="" PR='{"number":7}' GITHUB_OUTPUT="$work/output" "$merge" || fail "release PR $1 -> $2: the merge step stopped with exit $?, after: $(calls)"
+  echo '{"statuses":[{"context":"ci","state":"success","description":"ci"}]}' >"$state/combined"
+  merge_again
+}
+merge_again() {
+  : >"$state/calls"
+  : >"$work/summary"
+  : >"$work/output"
+  PENDING="" PR='{"number":7}' GITHUB_OUTPUT="$work/output" "$merge" || fail "the merge step stopped with exit $?, after: $(calls)"
 }
 export SHA="$parent"
 for bump in 1.2.0:2.0.0 0.25.0:1.0.0; do
@@ -220,10 +230,13 @@ for bump in 1.2.0:2.0.0 0.25.0:1.0.0; do
   [ -z "$(cat "$work/output")" ] ||
     fail "J ($bump): a held release PR, want no commit to cut, got: $(cat "$work/output")"
   [ "$(cat "$work/summary")" = "release: #7 $held" ] || fail "J ($bump): summary: $(cat "$work/summary")"
+  merge_again
+  [ -z "$(calls)" ] || fail "L ($bump): the next tick on the unchanged held head, want no new status and no merge, got: $(calls)"
+  [ "$(cat "$work/summary")" = "release: #7 $held" ] || fail "L ($bump): summary: $(cat "$work/summary")"
 done
 release_pr 1.2.0 1.3.0
 [ "$(calls)" = "status $pr_head state=success context=release/major-needs-user description=v1.2.0 -> v1.3.0 keeps the major "$'\n'"merge 7 $pr_head" ] ||
   fail "K: a minor release PR, want a passing release/major-needs-user status, then a merge at its head, got: $(calls)"
 [ "$(cat "$work/output")" = "commit=$pr_merge" ] || fail "K: a merged minor release PR, want commit=$pr_merge, got: $(cat "$work/output")"
 
-echo "release cut: a tick dispatches a pending release once its parent's ci.yml is green, never on a pending or red parent, a running cut or a cut release, never deletes the cut ref of an overlapping or newer release, and a failed cleanup never blocks the dispatch; a release PR that changes the major is held with a failing release/major-needs-user status, and a minor one merges"
+echo "release cut: a tick dispatches a pending release once its parent's ci.yml is green, never on a pending or red parent, a running cut or a cut release, never deletes the cut ref of an overlapping or newer release, and a failed cleanup never blocks the dispatch; a release PR that changes the major is held with one failing release/major-needs-user status however many ticks see it, and a minor one merges"

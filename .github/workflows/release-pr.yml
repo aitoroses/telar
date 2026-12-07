@@ -97,13 +97,18 @@ jobs:
             head="$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json headRefOid --jq .headRefOid)"
             old="$(gh api "repos/$GITHUB_REPOSITORY/contents/.release-please-manifest.json?ref=main" -H 'Accept: application/vnd.github.raw+json' | jq -r '."."')"
             new="$(gh api "repos/$GITHUB_REPOSITORY/contents/.release-please-manifest.json?ref=$head" -H 'Accept: application/vnd.github.raw+json' | jq -r '."."')"
+            mark() {
+              if [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$head/status" --jq '.statuses[] | select(.context == "release/major-needs-user") | .state + " " + .description')" != "$1 $2" ]; then
+                gh api "repos/$GITHUB_REPOSITORY/statuses/$head" -f state="$1" -f context=release/major-needs-user -f description="$2" >/dev/null
+              fi
+            }
             if [ "${old%%.*}" != "${new%%.*}" ]; then
               line="v$old -> v$new changes the major; it waits for the User's approval, then a person merges this PR"
-              gh api "repos/$GITHUB_REPOSITORY/statuses/$head" -f state=failure -f context=release/major-needs-user -f description="$line" >/dev/null
+              mark failure "$line"
               echo "release: #$number $line" >>"$GITHUB_STEP_SUMMARY"
               exit 0
             fi
-            gh api "repos/$GITHUB_REPOSITORY/statuses/$head" -f state=success -f context=release/major-needs-user -f description="v$old -> v$new keeps the major" >/dev/null
+            mark success "v$old -> v$new keeps the major"
             gh pr merge "$number" --repo "$GITHUB_REPOSITORY" --merge --match-head-commit "$head"
             commit="$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json mergeCommit --jq .mergeCommit.oid)"
           fi
