@@ -56,6 +56,8 @@ check_docs_skip() {
 shared="the shared release workflow aitoroses/telar/.github/workflows/release-pr.yml (./.github/workflows/release-pr.yml in telar)"
 release_group='release-${{ github.ref }}'
 release_pr_steps=()
+release_callers=()
+pr_openers=()
 release_pr_if="\${{ !steps.pending.outputs.commit && (steps.gate.outputs.go == 'true' || github.event_name == 'schedule') }}"
 
 group_of() {
@@ -96,7 +98,11 @@ check_shared_release() {
     fail "$name" "runs release-please itself; releases go through $shared, called from release.yml"
   fi
   if jq -e '[.jobs[] | select((.uses // "") | test("(^|/)\\.github/workflows/release-pr\\.yml(@|$)"))] | length > 0' <<<"$json" >/dev/null; then
+    release_callers+=("$name")
     check_release_group "$file" "$name"
+  fi
+  if jq -e '[.jobs[].steps[]? | select((.run // "") | test("gh pr create"))] | length > 0' <<<"$json" >/dev/null; then
+    pr_openers+=("$name")
   fi
   if jq -e '[.jobs[].steps[]? | select((.uses // "") | test("create-github-app-token"))] | length > 0' <<<"$json" >/dev/null; then
     fail "$name" "uses a GitHub App token; workflows use only GITHUB_TOKEN, as $shared does"
@@ -108,6 +114,22 @@ check_shared_release() {
   while IFS= read -r found; do
     fail "$name" "step '$found' opens a PR, so push it to a branch under auto/ and dispatch gh workflow run ci.yml on it; $shared merges it on that green run"
   done < <(jq -r '.jobs[].steps[]? | select((.run // "") | test("gh pr create")) | select(((.run | test("auto/")) and (.run | test("gh workflow run ci\\.yml"))) | not) | .name // .id // "unnamed"' <<<"$json")
+}
+
+check_workflow_prs() {
+  local ci="$dir/ci.yml" shared_file="$dir/release-pr.yml"
+  if [ -e "$shared_file" ] && ! yq -o=json -I=0 '.' "$shared_file" |
+    jq -e '[.jobs[].steps[]? | (.run // "") | select(test("gh pr merge") and test("auto/") and test("--event workflow_dispatch") and test("gh workflow run ci\\.yml --repo \"\\$GITHUB_REPOSITORY\" --ref main"))] | length > 0' >/dev/null; then
+    fail "${shared_file#"$repo_root"/}" "keep the step that merges auto/ PRs on a green workflow_dispatch ci.yml run of their head and then dispatches ci.yml on main; workflow-opened PRs have no other merge path"
+  fi
+  if [ "${#pr_openers[@]}" -gt 0 ] && [ "${#release_callers[@]}" -eq 0 ]; then
+    fail "${pr_openers[*]}" "opens a PR, but no workflow calls $shared, which merges it; call it from release.yml"
+  fi
+  if [ "${#pr_openers[@]}" -gt 0 ] || [ "${#release_callers[@]}" -gt 0 ]; then
+    if [ ! -e "$ci" ] || [ "$(yq '.on | (tag == "!!map" and has("workflow_dispatch")) or (tag == "!!seq" and any_c(. == "workflow_dispatch")) or (tag == "!!str" and . == "workflow_dispatch")' "$ci")" != true ]; then
+      fail "${ci#"$repo_root"/}" "add on.workflow_dispatch: workflow-opened PRs and main after their merge get CI only by gh workflow run ci.yml, which $shared and the PR opener run"
+    fi
+  fi
 }
 
 check_release_config() {
@@ -131,6 +153,7 @@ for file in "$dir"/*.yml "$dir"/*.yaml; do
     check_docs_skip "$file" "$name"
   fi
 done
+check_workflow_prs
 check_release_config
 
 if [ "$failed" -ne 0 ]; then

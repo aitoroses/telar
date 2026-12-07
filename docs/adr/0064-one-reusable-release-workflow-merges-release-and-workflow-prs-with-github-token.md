@@ -21,6 +21,8 @@ The User decided on 2026-12-07: no GitHub App and no personal token. `GITHUB_TOK
    - a caller of `release-pr.yml` whose concurrency group is not exactly `release-${{ github.ref }}`. A reusable workflow's PR-mode step is checked for its `if` and inputs, and its callers for the group, which replaces ADR 0063 §5's group check on the step's own file;
    - a step that uses `create-github-app-token`, any `secrets.*` reference other than `secrets.GITHUB_TOKEN`, and a job with `secrets:`. npm publishes through OIDC (`id-token: write`) and needs no secret;
    - a run script with `gh pr create` that does not name a branch under `auto/` and run `gh workflow run ci.yml`.
+   - a workflow that opens a PR when no workflow calls `release-pr.yml`, and a local `release-pr.yml` without the step that merges `auto/` PRs and dispatches `ci.yml` on main;
+   - a `ci.yml` without `workflow_dispatch` in a repo that calls `release-pr.yml` or opens a PR. telar's `ci.yml` gains that trigger, and a dispatched run checks everything, as a push does.
 
    A job that calls a reusable workflow cannot set `timeout-minutes`, so the timeout rule skips it. `scripts/ci-lint-test.sh` runs the lint on mutants of each rule, and each must fail.
 
