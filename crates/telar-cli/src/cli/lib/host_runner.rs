@@ -830,12 +830,14 @@ pub(super) fn build_seat_work(
 ) -> BuiltSeatWork {
     let mut debt_items = Vec::new();
     let mut debt_lines = Vec::new();
-    let mut all_standing = true;
+    let mut standing_debts = Vec::new();
     for debt in debts {
         if !debt.is_waiting() {
             continue;
         }
-        all_standing &= debt.is_standing();
+        if debt.is_standing() {
+            standing_debts.push(debt_exact_json(debt));
+        }
         debt_items.push(debt_exact_json(debt));
         debt_lines.push(describe_debt(debt));
     }
@@ -852,13 +854,16 @@ pub(super) fn build_seat_work(
             ));
         }
     }
-    let standing_only = !debt_items.is_empty() && unread_items.is_empty() && all_standing;
+    let standing_only = !debt_items.is_empty()
+        && unread_items.is_empty()
+        && standing_debts.len() == debt_items.len();
     (
         SeatWork {
             seat: seat.to_owned(),
             debts: debt_items,
             unread: unread_items,
             standing_only,
+            standing_debts,
         },
         debt_lines,
         unread_lines,

@@ -2098,6 +2098,8 @@ export default {{
                 "const spec = {{\n",
                 "  ...workSpec,\n",
                 "  protocols: {{ work: {{ states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], standing: [\"open\"], data: \"open\", children: [],\n",
+                "    steps: [{{ name: \"finish\", from: \"open\", to: \"done\", needs: [{{ kind: \"answer\", roles: [\"worker\"], shape: \"empty\" }}], then: [] }}] }},\n",
+                "    task: {{ states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], data: \"open\", children: [],\n",
                 "    steps: [{{ name: \"finish\", from: \"open\", to: \"done\", needs: [{{ kind: \"answer\", roles: [\"worker\"], shape: \"empty\" }}], then: [] }}] }} }},\n",
                 "  roster: {{ seating: {{}}, bindings: {{ worker: {{ by: \"all\" }} }}, caps: {{}},\n",
                 "    grants: {{ acme: {{ process: [{{ executable: {bin:?}, argsPrefix: [] }}] }} }} }},\n",
@@ -2155,5 +2157,41 @@ export default {{
         set_fake_thread(&world, "idle", 2);
         assert_eq!(world.host_once()["stuckSeats"], json!([]));
         assert_eq!(tell_lines(&world).len(), 1);
+    }
+
+    #[test]
+    fn paying_a_real_debt_beside_told_standing_debts_starts_no_turn() {
+        let world = FakeWorld::new("host-standing-real-debt-paid");
+        write_installation_module(&world);
+        let runner_bin = write_fake_runner(&world);
+        let standing = r#"{ kind: "open", protocol: "work", data: { title: "Area" } }"#;
+        let real = r#"{ kind: "open", protocol: "task", data: { title: "Task" } }"#;
+
+        write_standing_all_config(
+            &world,
+            &runner_bin,
+            &format!("{standing}, {standing}, {real}"),
+        );
+        assert_eq!(world.host_once()["stuckSeats"], json!([]));
+        let log = world.read_log();
+        let spawn = log
+            .lines()
+            .find(|l| l.starts_with("SPAWN "))
+            .unwrap_or_else(|| panic!("missing SPAWN in {log}"));
+        assert!(spawn.contains("you have work."), "{spawn}");
+
+        answer_empty(&world, "acme/s-000001", "c-000003");
+        set_fake_thread(&world, "idle", 1);
+        assert_eq!(world.host_once()["stuckSeats"], json!([]));
+        assert_eq!(tell_lines(&world), Vec::<String>::new());
+        let told: Value = serde_json::from_str(
+            &fs::read_to_string(world.xdg_state.join("telar/acme/told/s-000001.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            told["standingDigests"].as_array().map(Vec::len),
+            Some(2),
+            "{told}"
+        );
     }
 }
