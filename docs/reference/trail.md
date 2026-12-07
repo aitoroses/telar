@@ -139,6 +139,7 @@ A scenario plays a fake runner with the `runner-report` input, `{ "kind": "runne
 | `status` | integer (`100..=599`) | Observed HTTP status code |
 | `durationMs` | integer (`>= 0`) | Duration in milliseconds (observers and host-measured actions only) |
 | `readings` | `Record<string, number>` | Named exact JSON numbers; unknown values are absent, never `0` |
+| `readingsScope` | `"turn"` | Work only, and only beside `readings`: the readings cover only this work item. Work without it may carry a runner's cumulative totals. Observer and action evidence refuse it |
 
 The shared readings vocabulary across world evidence uses `tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`, and installation-defined measure names. `durationMs` is not a reading key: duration lives in `evidence.durationMs` (observers and actions) or `started_at`/`ended_at` (work). Legacy trails with top-level `work-recorded.readings` or `readings.durationMs` replay cleanly (`readings.durationMs` maps to `evidence.durationMs` on `check-observed` and is dropped on `work-recorded`).
 
