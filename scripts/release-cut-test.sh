@@ -30,6 +30,14 @@ hook() {
 position() { grep -nxF "$1" "$state/order" | cut -d: -f1; }
 case "$1 $2" in
   "pr list") read_or "$state/pending" "" ;;
+  "pr view")
+    case "$(flag --json)" in
+      headRefOid) cat "$state/head" ;;
+      mergeCommit) cat "$state/merged" ;;
+      *) exit 2 ;;
+    esac
+    ;;
+  "pr merge") echo "merge $3 $(flag --match-head-commit)" >>"$state/calls" ;;
   "run list")
     case "$(flag --workflow)" in
       release.yml) branch="$(flag --branch)"; read_or "$state/active.${branch//\//_}" 0 ;;
@@ -78,6 +86,9 @@ case "$1 $2" in
         if [ -z "$base" ] || [ -z "$head" ]; then exit 1; fi
         if [ "$head" -gt "$base" ]; then echo ahead; elif [ "$head" -lt "$base" ]; then echo behind; else echo identical; fi
         ;;
+      api\ */contents/.release-please-manifest.json\?ref=*) cat "$state/manifest.${2##*ref=}" ;;
+      api\ */statuses/*) echo "status ${2##*/} $(flag -f | tr '\n' ' ')" >>"$state/calls" ;;
+      api\ */commits/main) cat "$state/main" ;;
       api\ */commits/*) cat "$state/parent.${2##*/}" ;;
       *) echo "fake gh: unexpected call: $*" >&2; exit 2 ;;
     esac
@@ -178,4 +189,41 @@ tick
 [ "$(calls | grep '^workflow run')" = "workflow run release.yml --ref release-cut/$merge" ] ||
   fail "I: listing the cut refs failed, want the tick to go on and dispatch once, got: $(calls)"
 
-echo "release cut: a tick dispatches a pending release once its parent's ci.yml is green, never on a pending or red parent, a running cut or a cut release, never deletes the cut ref of an overlapping or newer release, and a failed cleanup never blocks the dispatch"
+merge="$work/release-merge.sh"
+{
+  printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail'
+  yq -r '.jobs.release.steps[] | select(.id == "merge") | .run' "$repo/.github/workflows/release-pr.yml"
+} >"$merge"
+chmod +x "$merge"
+pr_head=5555555555555555555555555555555555555555
+pr_merge=6666666666666666666666666666666666666666
+release_pr() {
+  rm -rf "$state"
+  mkdir "$state"
+  : >"$state/calls"
+  : >"$work/summary"
+  : >"$work/output"
+  echo "$SHA" >"$state/main"
+  echo "$pr_head" >"$state/head"
+  echo "$pr_merge" >"$state/merged"
+  printf '{".":"%s"}\n' "$1" >"$state/manifest.main"
+  printf '{".":"%s"}\n' "$2" >"$state/manifest.$pr_head"
+  PENDING="" PR='{"number":7}' GITHUB_OUTPUT="$work/output" "$merge" || fail "release PR $1 -> $2: the merge step stopped with exit $?, after: $(calls)"
+}
+export SHA="$parent"
+for bump in 1.2.0:2.0.0 0.25.0:1.0.0; do
+  old_version="${bump%:*}" new_version="${bump#*:}"
+  release_pr "$old_version" "$new_version"
+  held="v$old_version -> v$new_version changes the major; it waits for the User's approval, then a person merges this PR"
+  [ "$(calls)" = "status $pr_head state=failure context=release/major-needs-user description=$held " ] ||
+    fail "J ($bump): a release PR that changes the major, want only a failing release/major-needs-user status naming the User's approval, got: $(calls)"
+  [ -z "$(cat "$work/output")" ] ||
+    fail "J ($bump): a held release PR, want no commit to cut, got: $(cat "$work/output")"
+  [ "$(cat "$work/summary")" = "release: #7 $held" ] || fail "J ($bump): summary: $(cat "$work/summary")"
+done
+release_pr 1.2.0 1.3.0
+[ "$(calls)" = "status $pr_head state=success context=release/major-needs-user description=v1.2.0 -> v1.3.0 keeps the major "$'\n'"merge 7 $pr_head" ] ||
+  fail "K: a minor release PR, want a passing release/major-needs-user status, then a merge at its head, got: $(calls)"
+[ "$(cat "$work/output")" = "commit=$pr_merge" ] || fail "K: a merged minor release PR, want commit=$pr_merge, got: $(cat "$work/output")"
+
+echo "release cut: a tick dispatches a pending release once its parent's ci.yml is green, never on a pending or red parent, a running cut or a cut release, never deletes the cut ref of an overlapping or newer release, and a failed cleanup never blocks the dispatch; a release PR that changes the major is held with a failing release/major-needs-user status, and a minor one merges"

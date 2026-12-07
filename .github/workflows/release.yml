@@ -30,6 +30,7 @@ jobs:
       actions: write
       contents: write
       pull-requests: write
+      statuses: write
     uses: ./.github/workflows/release-pr.yml # zizmor: ignore[self-repository] c-000497 proof matches the ./ form
 
   build:

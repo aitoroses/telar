@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. 2026-12-07, outcome c-000497 (design f-018552, accepted by the lead with binding additions in f-018572, on the User's decision f-018443). Amends [ADR 0060](0060-a-green-merge-to-main-releases-telar.md) §1 and §3, [ADR 0061](0061-a-scheduled-tick-reconciles-a-pending-release.md) §2 and [ADR 0063](0063-release-pr-mode-runs-on-one-serialized-path.md) §5.
+Accepted. 2026-12-07, outcome c-000497 (design f-018552, accepted by the lead with binding additions in f-018572, on the User's decision f-018443). Amends [ADR 0060](0060-a-green-merge-to-main-releases-telar.md) §1 and §3, [ADR 0061](0061-a-scheduled-tick-reconciles-a-pending-release.md) §2 and [ADR 0063](0063-release-pr-mode-runs-on-one-serialized-path.md) §5. Amended 2026-12-07 for §6, the major hold (outcome c-000532, design f-019322, after [telar#432](https://github.com/aitoroses/telar/pull/432) merged release 1.0.0 with no human step).
 
 ## Context
 
@@ -23,11 +23,14 @@ The User decided on 2026-12-07: no GitHub App and no personal token. `GITHUB_TOK
    - a run script with `gh pr create` that does not name a branch under `auto/` and run `gh workflow run ci.yml`.
    - a workflow that opens a PR when no workflow calls `release-pr.yml`, and a local `release-pr.yml` without exactly one step `Merge green workflow-opened PRs` that merges `auto/` PRs and dispatches `ci.yml` on main. That step's `if` must be exactly `github.event_name == 'push' || github.event_name == 'schedule'` and its job has no `if`, so a guard that disables it, such as `${{ false }}`, fails the lint, as ADR 0063 §5 pins the PR-mode condition;
    - a `ci.yml` without `workflow_dispatch` in a repo that calls `release-pr.yml` or opens a PR. telar's `ci.yml` gains that trigger, and a dispatched run checks everything, as a push does.
+   - a local `release-pr.yml` whose step `merge` does not read `.release-please-manifest.json` at `main` and at the PR head and post the status `release/major-needs-user` before `gh pr merge` (§6), and a telar `release-please-config.json` without `"bump-minor-pre-major": true`.
 
    A job that calls a reusable workflow cannot set `timeout-minutes`, so the timeout rule skips it. `scripts/ci-lint-test.sh` runs the lint on mutants of each rule, and each must fail.
+6. **A major version is the User's call.** The User's standing approval covers releases that keep the major. Both repos' `release-please-config.json` set `"bump-minor-pre-major": true`, so a breaking commit on 0.x proposes a minor. Before `gh pr merge`, the step `merge` reads the manifest version `.` at `main` and at the release PR's head. When their majors differ, including 0 to 1, it does not merge. It posts the commit status `release/major-needs-user` with state `failure` on the head, with the description `v<old> -> v<new> changes the major; it waits for the User's approval, then a person merges this PR`, writes the same line to the step summary and ends the step with success, so the tick stays green. The PR stays open and release-please keeps updating it. When the majors are equal, the step posts the same context with state `success` and merges as before. A person's merge after the User approves is cut by the pending and dispatch steps as any merged release PR is. The release job and its caller in `release.yml` gain `statuses: write`. `scripts/release-cut-test.sh` extracts the step `merge` with `yq` and runs it against the fake `gh` on 1.2.0 to 2.0.0, 0.25.0 to 1.0.0 (both held) and 1.2.0 to 1.3.0 (merged). guild sets the config key now. guild's own `release.yml` never merges a release PR, and it takes the hold when it calls this workflow.
 
 ## Consequences
 
 - A pin PR and a release PR in either repo reach a tag with no human step: the pin PR merges on its green dispatched run, the release PR on main's green head, and the cut runs on the release merge commit.
 - guild's release follows telar's: a change to the release job is a telar release, and guild takes it with the pin.
 - A PR a person opens keeps its normal `pull_request` CI and is never merged by the workflow.
+- A release PR that changes the major waits, open and with a failing check, until a person merges it.
