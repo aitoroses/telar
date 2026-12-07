@@ -12,6 +12,7 @@ import {
   compareOptionalNumber,
   compareOptionalUnsignedInt,
   fetchCommitPulls,
+  fetchAllPages,
   getGithubJsonArray,
   getGithubJsonObject,
   isFullSha,
@@ -25,12 +26,11 @@ import {
   parseGithubRepoParams,
   resolveGithubCommitTarget,
   selectMergedPull,
-  GITHUB_PAGE_SIZE,
-  MAX_GITHUB_PAGES,
   type GithubRepoEntry,
   type Parsed,
   type PullSummary,
 } from "./github-api.js";
+import { readUnstartedGroups } from "./github-runs.js";
 
 /** Which commit github-checks reads: the head itself, or the merge commit of a merged PR with that head. */
 export type GithubChecksAt = "head" | "merge-commit";
@@ -45,6 +45,7 @@ export interface GithubChecksEntry extends GithubRepoEntry {
   readonly after?: string;
   readonly at?: GithubChecksAt;
   readonly failOnMergeConflict?: boolean;
+  readonly startupRetries?: number;
 }
 
 /** Direct GitHub repo config or a table keyed by the check's `repo`. */
@@ -57,6 +58,7 @@ export type GithubChecksParams =
       readonly after?: string;
       readonly at?: GithubChecksAt;
       readonly failOnMergeConflict?: boolean;
+      readonly startupRetries?: number;
       readonly apiScheme?: "http" | "https";
       readonly apiAuthority?: string;
     };
@@ -145,6 +147,25 @@ function parseFailOnMergeConflict(
   return { value: { failOnMergeConflict: value } };
 }
 
+function parseStartupRetries(
+  raw: Readonly<Record<string, unknown>>,
+  path: readonly string[],
+): Parsed<{ readonly startupRetries?: number }> {
+  const value = raw["startupRetries"];
+  if (value === undefined) return { value: {} };
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    return {
+      issues: [
+        {
+          path: [...path, "startupRetries"],
+          message: "startupRetries must be a non-negative safe integer",
+        },
+      ],
+    };
+  }
+  return { value: { startupRetries: value } };
+}
+
 const AT_MESSAGE = 'at must be "head" or "merge-commit"';
 
 function isAt(value: unknown): value is GithubChecksAt {
@@ -219,6 +240,8 @@ function parseEntry(raw: unknown, path: readonly string[]): Parsed<GithubChecksE
   if ("issues" in failOnMergeConflict) return failOnMergeConflict;
   const at = parseAt(raw, path);
   if ("issues" in at) return at;
+  const startupRetries = parseStartupRetries(raw, path);
+  if ("issues" in startupRetries) return startupRetries;
   return {
     value: {
       ...repo.value,
@@ -230,11 +253,13 @@ function parseEntry(raw: unknown, path: readonly string[]): Parsed<GithubChecksE
       ...after.value,
       ...at.value,
       ...failOnMergeConflict.value,
+      ...startupRetries.value,
     },
   };
 }
 
-const params: StandardSchema<GithubChecksParams> = {
+/** The params of github-checks, which github-unstarted and github-restart-runs share. */
+export const githubChecksParams: StandardSchema<GithubChecksParams> = {
   "~standard": {
     version: 1,
     vendor: "telar.std",
@@ -248,8 +273,16 @@ const params: StandardSchema<GithubChecksParams> = {
       if ("issues" in failOnMergeConflict) return failOnMergeConflict;
       const at = parseAt(raw, []);
       if ("issues" in at) return at;
+      const startupRetries = parseStartupRetries(raw, []);
+      if ("issues" in startupRetries) return startupRetries;
       return {
-        value: { ...parsed.value, ...after.value, ...at.value, ...failOnMergeConflict.value },
+        value: {
+          ...parsed.value,
+          ...after.value,
+          ...at.value,
+          ...failOnMergeConflict.value,
+          ...startupRetries.value,
+        },
       };
     },
   },
@@ -303,7 +336,7 @@ function resolveAfterMs(
   return parsed;
 }
 
-function resolveAt(
+export function resolveAt(
   entry: GithubChecksEntry,
   p: GithubChecksParams,
   args: Readonly<Record<string, unknown>>,
@@ -316,6 +349,11 @@ function resolveAt(
     );
   }
   return entry.at ?? ("byRepo" in p ? p.at : undefined) ?? raw ?? "head";
+}
+
+/** How many startup failures of one workflow at a head are restarted before CI counts as failed. */
+export function resolveStartupRetries(entry: GithubChecksEntry, p: GithubChecksParams): number {
+  return entry.startupRetries ?? ("byRepo" in p ? p.startupRetries : undefined) ?? 0;
 }
 
 interface CheckRunCandidate {
@@ -354,61 +392,22 @@ function selectLatestCandidate(
   return best;
 }
 
-function fetchAllPagedItems(
-  powers: WorldPowers,
-  commitUrl: string,
-  endpoint: "check-runs" | "status",
-  listKey: "check_runs" | "statuses",
-  itemLabel: string,
-): readonly unknown[] {
-  const all: unknown[] = [];
-  let expectedTotal: number | undefined;
-  for (let page = 1; page <= MAX_GITHUB_PAGES; page++) {
-    const doc = getGithubJsonObject(
-      powers,
-      `${commitUrl}/${endpoint}?per_page=${String(GITHUB_PAGE_SIZE)}&page=${String(page)}`,
-    );
-    const list: unknown = doc[listKey];
-    if (!Array.isArray(list)) {
-      throw new ObserverError(
-        "GITHUB_API_ERROR",
-        `GitHub ${endpoint} page ${String(page)} returned non-array "${listKey}"`,
-      );
-    }
-    const pageTotal =
-      typeof doc["total_count"] === "number" && Number.isFinite(doc["total_count"])
-        ? doc["total_count"]
-        : undefined;
-    if (pageTotal !== undefined) expectedTotal = pageTotal;
-    const totalCount = pageTotal ?? expectedTotal;
-    if (list.length === 0) {
-      if (totalCount !== undefined && all.length < totalCount) {
-        throw new ObserverError(
-          "GITHUB_API_ERROR",
-          `GitHub ${endpoint} page ${String(page)} returned empty "${listKey}" with ${String(all.length)}/${String(totalCount)} ${itemLabel} fetched`,
-        );
-      }
-      return all;
-    }
-    for (const item of list as readonly unknown[]) all.push(item);
-    if (totalCount !== undefined) {
-      if (all.length >= totalCount) return all;
-    } else if (list.length < GITHUB_PAGE_SIZE) {
-      return all;
-    }
-  }
-  throw new ObserverError(
-    "GITHUB_API_ERROR",
-    `GitHub ${endpoint} pagination exceeded ${String(MAX_GITHUB_PAGES)} pages (${String(all.length)} ${itemLabel} fetched)`,
-  );
-}
-
 function fetchAllCheckRuns(powers: WorldPowers, commitUrl: string): readonly unknown[] {
-  return fetchAllPagedItems(powers, commitUrl, "check-runs", "check_runs", "runs");
+  return fetchAllPages(powers, {
+    endpoint: "check-runs",
+    listKey: "check_runs",
+    itemLabel: "runs",
+    pageUrl: (query) => `${commitUrl}/check-runs?${query}`,
+  });
 }
 
 function fetchAllStatuses(powers: WorldPowers, commitUrl: string): readonly unknown[] {
-  return fetchAllPagedItems(powers, commitUrl, "status", "statuses", "statuses");
+  return fetchAllPages(powers, {
+    endpoint: "status",
+    listKey: "statuses",
+    itemLabel: "statuses",
+    pageUrl: (query) => `${commitUrl}/status?${query}`,
+  });
 }
 
 function collectCheckRuns(
@@ -649,36 +648,46 @@ interface CommitTarget {
   readonly head: string;
 }
 
-function observeChecksAt(
-  powers: WorldPowers,
-  entry: GithubChecksEntry,
-  checksBase: string,
-  afterMs: number | undefined,
-): Observed {
-  const states = new Map<string, CheckState>();
-  const runs: RunDetail[] = [];
-  collectCheckRuns(fetchAllCheckRuns(powers, checksBase), states, runs, afterMs);
-  collectStatuses(fetchAllStatuses(powers, checksBase), states, runs, afterMs);
-  return evaluateChecks(entry, states, runs);
+interface ChecksRead {
+  readonly entry: GithubChecksEntry;
+  readonly repoBase: string;
+  readonly afterMs: number | undefined;
+  readonly startupRetries: number;
 }
 
-function observeMergeCommit(
+function observeChecksAt(powers: WorldPowers, read: ChecksRead, sha: string): Observed {
+  const checksBase = `${read.repoBase}/commits/${sha}`;
+  const states = new Map<string, CheckState>();
+  const runs: RunDetail[] = [];
+  collectCheckRuns(fetchAllCheckRuns(powers, checksBase), states, runs, read.afterMs);
+  collectStatuses(fetchAllStatuses(powers, checksBase), states, runs, read.afterMs);
+  const verdict = evaluateChecks(read.entry, states, runs);
+  if (verdict.ok !== null) return verdict;
+  const spent = readUnstartedGroups(powers, read.repoBase, sha, read.entry.exclude).filter(
+    (group) => group.count > read.startupRetries,
+  );
+  if (spent.length === 0) return verdict;
+  return { ok: false, evidence: { refs: spent.flatMap((group) => group.refs) } };
+}
+
+/** The merged pull with this head (into `base` when given) whose merge commit is a full sha. */
+export function mergedPullAt(
   powers: WorldPowers,
-  entry: GithubChecksEntry,
-  target: CommitTarget,
-  afterMs: number | undefined,
-): Observed {
-  const pr = selectMergedPull(
-    matchingPulls(fetchCommitPulls(powers, target.commitUrl), target.head, entry.base),
-  );
+  commitUrl: string,
+  head: string,
+  base: string | undefined,
+): (PullSummary & { readonly mergeCommitSha: string }) | undefined {
+  const pr = selectMergedPull(matchingPulls(fetchCommitPulls(powers, commitUrl), head, base));
   const mergeCommitSha = pr?.mergeCommitSha;
-  if (pr === undefined || !isFullSha(mergeCommitSha)) return { ok: null };
-  const verdict = observeChecksAt(
-    powers,
-    entry,
-    `${target.repoBase}/commits/${mergeCommitSha}`,
-    afterMs,
-  );
+  if (pr === undefined || !isFullSha(mergeCommitSha)) return undefined;
+  return { ...pr, mergeCommitSha };
+}
+
+function observeMergeCommit(powers: WorldPowers, read: ChecksRead, target: CommitTarget): Observed {
+  const pr = mergedPullAt(powers, target.commitUrl, target.head, read.entry.base);
+  if (pr === undefined) return { ok: null };
+  const { mergeCommitSha } = pr;
+  const verdict = observeChecksAt(powers, read, mergeCommitSha);
   if (verdict.ok === null) return verdict;
   const prRefs: EvidenceRef[] =
     pr.number === undefined
@@ -697,20 +706,27 @@ function observeMergeCommit(
  * std's github-checks observer, written on the public SDK over `powers.network`.
  * Reads GitHub check-runs and commit statuses for a commit SHA, or with `at: "merge-commit"` for
  * the merge commit of the latest merged PR with that head (into `base` when the entry names one),
- * and evaluates `required`, `requiredPrefixes`, and `allReported`.
+ * and evaluates `required`, `requiredPrefixes`, and `allReported`. A pending verdict also reads the
+ * workflow runs at that commit: a workflow whose runs never started more than `startupRetries`
+ * times (default 0) is failed CI, with every such run as a `workflow-run` ref.
  */
 export const githubChecksObserver: Observer<typeof GITHUB_CHECKS_OBSERVER_ID, GithubChecksParams> =
   defineObserver({
     id: GITHUB_CHECKS_OBSERVER_ID,
-    params,
+    params: githubChecksParams,
     observe: ({ args, params: p }, powers): Observed => {
       const { entry, head, repoBase, commitUrl } = resolveGithubCommitTarget(p, args);
       const target = { commitUrl, repoBase, head };
-      const afterMs = resolveAfterMs(entry, p, args);
+      const read: ChecksRead = {
+        entry,
+        repoBase,
+        afterMs: resolveAfterMs(entry, p, args),
+        startupRetries: resolveStartupRetries(entry, p),
+      };
       if (resolveAt(entry, p, args) === "merge-commit") {
-        return observeMergeCommit(powers, entry, target, afterMs);
+        return observeMergeCommit(powers, read, target);
       }
-      const verdict = observeChecksAt(powers, entry, commitUrl, afterMs);
+      const verdict = observeChecksAt(powers, read, head);
       const failOnConflict =
         entry.failOnMergeConflict ?? ("byRepo" in p ? p.failOnMergeConflict : undefined) ?? false;
       if (verdict.ok !== null || !failOnConflict) return verdict;

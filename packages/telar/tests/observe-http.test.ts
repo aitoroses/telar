@@ -277,7 +277,7 @@ describe("std HTTP observers (github-checks and http-status)", () => {
       [githubChecksObserver.id, githubChecksObserver],
       [httpStatusObserver.id, httpStatusObserver],
     ]);
-    expect(fixtures.length).toBe(2);
+    expect(fixtures.length).toBe(3);
     for (const suite of fixtures) {
       const obs = byId.get(suite.observer);
       if (obs === undefined) expect.unreachable(`unknown fixture observer ${suite.observer}`);
@@ -1757,6 +1757,11 @@ describe("std HTTP observers (github-checks and http-status)", () => {
         path: `/repos/acme/api/commits/${fullHead}/status`,
         status: 200,
         body: { statuses: [] },
+      },
+      {
+        path: "/repos/acme/api/actions/runs",
+        status: 200,
+        body: { total_count: 0, workflow_runs: [] },
       },
     ];
     expect(

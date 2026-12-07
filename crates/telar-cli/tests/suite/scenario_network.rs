@@ -135,6 +135,94 @@ export const demo = defineInstallation({
 export const { declare, call } = demo;
 "#;
 
+    const STARTUP_RETRY: &str = r#"
+import { defineInstallation } from "telar/spec";
+import { githubChecksObserver, githubRestartRuns, githubUnstartedObserver } from "telar/std";
+
+const HEAD = "c7da5640c7da5640c7da5640c7da5640c7da5640";
+const params = {
+  repo: { $check: "repo" }, head: { $check: "head" }, startupRetries: 1,
+  byRepo: { api: { owner: "acme", name: "api", required: ["build"] } },
+};
+const restart = githubRestartRuns();
+const str = { schema: { kind: "string", nonEmpty: true } };
+const args = { repo: { $field: "repo" }, head: { $field: "head" } };
+const spec = {
+  format: "telar.spec/1", name: "startup-retry",
+  schemas: {
+    change: { kind: "struct", fields: { repo: str, head: str } },
+    restart: { kind: "struct", fields: { repo: str, head: str } },
+    restarted: { kind: "struct", fields: { restarted: { schema: { kind: "array", item: { kind: "struct", fields: {
+      runId: str, how: str, pull: { schema: { kind: "string" }, optional: true },
+    } } } } } },
+  },
+  classes: { ops: { authorizedRoles: ["lead"], requires: [], admitsImpossible: false } },
+  roles: { lead: { view: "all" } },
+  checks: {
+    "ci.green": { input: "change", observe: { observer: "telar.std/observe/github-checks/1", params } },
+    "ci.unstarted": { input: "change", observe: { observer: "telar.std/observe/github-unstarted/1", params } },
+  },
+  actions: { [restart.id]: { input: "restart", output: "restarted" } },
+  messages: {}, root: "ship",
+  protocols: { ship: {
+    states: ["merging", "restarting", "ci-failed", "done"], start: "merging", final: ["done", "ci-failed"], data: "change", children: [],
+    steps: [
+      { name: "ci-green", from: "merging", to: "done", then: [], needs: [{ kind: "check", check: "ci.green", args }] },
+      { name: "ci-failed", from: "merging", to: "ci-failed", then: [], needs: [{ kind: "check", check: "ci.green", args, expect: false }] },
+      { name: "restart", from: "merging", to: "restarting", needs: [{ kind: "check", check: "ci.unstarted", args }],
+        then: [{ kind: "call-action", action: restart.id, args: { repo: { $literal: "acme/api" }, head: { $field: "head" } } }] },
+      { name: "restarted", from: "restarting", to: "done", then: [], needs: [{ kind: "answer", roles: ["lead"], shape: "restarted" }] },
+    ],
+  } },
+  roster: { seating: {}, caps: {}, bindings: { lead: { by: "all" } }, grants: {
+    "telar.std": { network: [{ scheme: "https", authority: "api.github.com", methods: ["GET"], pathPrefixes: ["/repos/"] }] },
+  } },
+};
+
+const run = (id: number) => ({
+  id, name: "ci", path: ".github/workflows/ci.yml", event: "pull_request", workflow_id: 7, head_sha: HEAD,
+  run_attempt: 1, status: "completed", conclusion: "startup_failure", html_url: `https://github.com/acme/api/actions/runs/${id}`,
+});
+const net = (runs: unknown[]) => [
+  { method: "GET", path: `/repos/acme/api/commits/${HEAD}/check-runs`, status: 200, body: { check_runs: [] } },
+  { method: "GET", path: `/repos/acme/api/commits/${HEAD}/status`, status: 200, body: { statuses: [] } },
+  { method: "GET", path: "/repos/acme/api/actions/runs", status: 200, body: { total_count: runs.length, workflow_runs: runs } },
+];
+const openCase = { kind: "open", protocol: "ship", data: { repo: "api", head: HEAD }, as: "c" };
+const actions = { [restart.id]: { returns: { restarted: [{ runId: "501", how: "reopen", pull: "122" }] } } };
+const scen = (id: string, network: unknown[], steps: unknown[]) => ({ format: "telar.scenario/1", id, title: id, spec, world: { network, actions }, steps });
+const ref = (id: number) => ({ kind: "workflow-run", id: String(id), url: `https://github.com/acme/api/actions/runs/${id}` });
+
+const firstFailure = scen("network/github-startup-retry", net([run(501)]), [
+  { input: openCase, expect: { states: { $c: "restarting" }, trail: { scope: "step",
+    contains: [
+      { kind: "check-observed", check: "ci.unstarted", ok: true, evidence: { refs: [ref(501)] } },
+      { kind: "action-requested" },
+    ],
+    absent: [{ kind: "check-observed", check: "ci.green" }],
+  } } },
+]);
+const secondFailure = scen("network/github-startup-retry-spent", net([run(501), run(502)]), [
+  { input: openCase, expect: { states: { $c: "ci-failed" }, trail: { scope: "step",
+    contains: [{ kind: "check-observed", check: "ci.green", ok: false, evidence: { refs: [ref(501), ref(502)] } }],
+    absent: [{ kind: "action-requested" }],
+  } } },
+]);
+
+export const demo = defineInstallation({
+  name: "demo",
+  capabilities: ["network"],
+  observers: [githubChecksObserver, githubUnstartedObserver],
+  actions: [restart],
+  admit: () => [],
+  spec: () => spec as never,
+  pack: () => [firstFailure] as never,
+  test: () => [{ scenario: firstFailure }, { scenario: secondFailure }] as never,
+});
+
+export const { declare, call } = demo;
+"#;
+
     fn telar(dir: &Path) -> Command {
         let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
         cmd.current_dir(dir)
@@ -235,5 +323,23 @@ export const { declare, call } = demo;
             .assert()
             .code(1)
             .stderr(contains("GRANT_REFUSED"));
+    }
+
+    #[test]
+    fn a_declared_restart_is_requested_once_and_the_next_startup_failure_fails_ci() {
+        let dir = scratch("scenario-startup-retry").unwrap();
+        fs::write(dir.join("installation.ts"), STARTUP_RETRY).unwrap();
+        telar(&dir)
+            .args(["init", "./installation.ts"])
+            .assert()
+            .success();
+        telar(&dir)
+            .arg("test")
+            .assert()
+            .success()
+            .stdout(contains("PASSED test 0 (network/github-startup-retry,"))
+            .stdout(contains(
+                "PASSED test 1 (network/github-startup-retry-spent,",
+            ));
     }
 }
