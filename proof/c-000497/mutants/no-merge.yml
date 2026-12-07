@@ -1,0 +1,24 @@
+name: proof-no-merge
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  open:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Open a PR with CI but on a branch nothing merges
+        run: |
+          branch="proof/no-merge"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$branch"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --title "proof: no merge" --body "proof"
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
