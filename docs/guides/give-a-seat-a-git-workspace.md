@@ -148,7 +148,7 @@ export const acme = defineInstallation({
 export const { declare, call } = acme;
 ```
 
-Create a local `origin` repo and `bin/agent` stub, configure `telar.config.ts` with an initial `task`, validate with [`telar check`](../reference/cli.md#telar-check), wake the seat with [`telar host`](../reference/cli.md#telar-host), and verify both the active seat with [`telar status`](../reference/cli.md#telar-status) and the checked-out worktree branch (`acme/s-000001`):
+Create a local `origin` repo and `bin/agent` stub, configure `telar.config.ts` with an initial `task`, validate with [`telar check`](../reference/cli.md#telar-check), wake the seat with [`telar host`](../reference/cli.md#telar-host), and verify both the active seat with [`telar status --all --json`](../reference/cli.md#telar-status) and the checked-out worktree branch (`acme/s-000001`):
 
 ```sh
 git init -q -b main origin

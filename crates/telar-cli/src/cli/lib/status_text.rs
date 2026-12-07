@@ -99,7 +99,7 @@ fn read_body(reg: &RegisteredInstance, now_ms: i64, err: &mut impl Write) -> Res
     let opened = open_trail_from(
         &reg.home.trail_path_str()?,
         TrailMode::ReadOnly,
-        InstallationSource::Dir(&reg.config_dir),
+        InstallationSource::None,
     )?;
     let body = body(&opened.engine, &reg.home, now_ms);
     close_plugins(&opened.plugins, err).map_err(|e| e.to_string())?;

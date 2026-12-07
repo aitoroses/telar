@@ -180,7 +180,7 @@ Each block has these lines, in this order:
 - `waiting on you`: case, role, shape, state and time in state of each waiting [debt](../learn/03-roles-seats-and-views.md#debt) that is not standing and that a seat held by the `manual` runner owes. Those seats' standing debts appear only as `+ N standing`. `nothing` when there are neither.
 - `working now`: role, seat, case, protocol, state and time in state for each seat and case where any other seat owes a waiting debt that is not standing, then each such debt no seat owes, with `-` as the seat. `nothing` when there are none.
 
-The text view shows no seat holder field other than a stuck seat's thread. Awaited checks, open receipts and unread messages are only in `--json`. Refuses with `STATUS_NEEDS_HOST` (single-instance under `TELAR_SEAT`), `SEAT_VIEW_REFUSED`, `NO_TRAIL`, `NO_INSTANCE`, `NO_CONFIG`, or `HOME_ERROR`. See [Debt](../learn/03-roles-seats-and-views.md#debt), [Seat](../learn/03-roles-seats-and-views.md#seat), and [View](../learn/03-roles-seats-and-views.md#view).
+The text view shows no seat holder field other than a stuck seat's thread. Awaited checks, open receipts and unread messages are only in `--json`. The text view reads only the trail, `telar.lock` and the home: it loads no installation module, so it never fetches an import or writes the release cache, and an instance with no trail yet shows empty sections. Refuses with `STATUS_NEEDS_HOST` (single-instance under `TELAR_SEAT`), `SEAT_VIEW_REFUSED`, `NO_TRAIL` (only with `--json`), `NO_INSTANCE`, `NO_CONFIG`, or `HOME_ERROR`. See [Debt](../learn/03-roles-seats-and-views.md#debt), [Seat](../learn/03-roles-seats-and-views.md#seat), and [View](../learn/03-roles-seats-and-views.md#view).
 
 ### `telar query`
 

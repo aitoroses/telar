@@ -583,8 +583,6 @@ pub(super) fn unseated(engine: &TrailEngine) -> Vec<OpenDebt> {
 
 fn unseated_debts(engine: &TrailEngine, errors: &BTreeMap<String, ErrorRecord>) -> Vec<Value> {
     let seated = seated_debts(engine);
-    let cases = engine.snapshots().into_keys();
-    let debts = cases.flat_map(|cid| engine.debts(&cid));
     let with_error = |debt: &OpenDebt, mut value: Value| {
         let key = seat_key_error_key(debt.role().as_str(), debt.case_id().as_str());
         if let Some(err) = errors.get(&key)
@@ -594,8 +592,9 @@ fn unseated_debts(engine: &TrailEngine, errors: &BTreeMap<String, ErrorRecord>) 
         }
         value
     };
-    debts
-        .filter_map(|debt| uncovered(&debt, &seated).map(|v| with_error(&debt, v)))
+    unseated(engine)
+        .iter()
+        .filter_map(|debt| uncovered(debt, &seated).map(|v| with_error(debt, v)))
         .collect()
 }
 
