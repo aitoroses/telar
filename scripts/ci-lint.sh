@@ -54,16 +54,26 @@ check_docs_skip() {
 }
 
 release_pr_steps=()
+pending_guarded() {
+  local top="${1//[[:space:]]/}"
+  top="${top#\$\{\{}"
+  top="${top%\}\}}"
+  while [[ "$top" =~ \([^()]*\) ]]; do
+    top="${top//"${BASH_REMATCH[0]}"/_}"
+  done
+  [[ "$top" != *'||'* && "&&$top&&" == *'&&!steps.pending.outputs.commit&&'* ]]
+}
+
 check_release_step() {
   local file="$1" name="$2" cond keys group key
   while IFS=$'\t' read -r cond keys; do
     release_pr_steps+=("$name")
     group="$(yq -r '.concurrency | (select(tag == "!!map") | .group // ""), (select(tag == "!!str"))' "$file")"
-    if [ -z "$group" ] || [[ "$group" == *github.event_name* ]]; then
-      fail "$name" "release-please opens release PRs, so serialize every run that can open or merge one: concurrency.group: release-\${{ github.ref }}, never keyed by github.event_name"
+    if [ "$group" != 'release-${{ github.ref }}' ]; then
+      fail "$name" "release-please opens release PRs, so serialize every run on main that can open or merge one: concurrency.group: release-\${{ github.ref }} exactly (now: $group)"
     fi
-    if [[ "$cond" != *'!steps.pending.outputs.commit'* ]]; then
-      fail "$name" "release-please must not open a release PR while a merged one is untagged: add !steps.pending.outputs.commit to its if"
+    if ! pending_guarded "$cond"; then
+      fail "$name" "release-please must not open a release PR while a merged one is untagged: make !steps.pending.outputs.commit a top-level && term of its if, with no top-level || (now: $cond)"
     fi
     for key in target-branch config-file manifest-file release-as; do
       if grep -qxF "$key" <<<"${keys//,/$'\n'}"; then
