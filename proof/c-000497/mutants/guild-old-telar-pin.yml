@@ -1,0 +1,78 @@
+name: telar-pin
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Verify the latest telar release and print the new pin without opening a PR
+        required: false
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: telar-pin
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+      attestations: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DRY_RUN: ${{ inputs.dry_run || false }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: latest
+        name: Skip a telar release that already has a pin-bump PR
+        run: |
+          tag="$(gh release view --repo aitoroses/telar --json tagName --jq .tagName)"
+          prs="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "telar-pin/$tag" --state all --json number --jq length)"
+          echo "tag=$tag" >>"$GITHUB_OUTPUT"
+          echo "open=$([ "$prs" = 0 ] && echo false || echo true)" >>"$GITHUB_OUTPUT"
+      - if: steps.latest.outputs.open == 'false'
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          install_args: node pnpm gh
+      - if: steps.latest.outputs.open == 'false' && env.DRY_RUN == 'true'
+        run: bash scripts/bump-telar-pin.sh --dry-run
+      - if: steps.latest.outputs.open == 'false' && env.DRY_RUN != 'true'
+        name: Open a pin-bump PR and run its CI
+        env:
+          TAG: ${{ steps.latest.outputs.tag }}
+        run: |
+          pnpm install --frozen-lockfile
+          bash scripts/bump-telar-pin.sh
+          if [ "$(jq -r .tag telar-pin.json)" != "$TAG" ] || git diff --quiet; then
+            echo "telar-pin: nothing to pin for $TAG" >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          branch="telar-pin/$TAG"
+          parent="$(gh api "repos/aitoroses/telar/commits/$TAG" --jq '.parents[0].sha')"
+          merged="$(gh api "repos/aitoroses/telar/commits/$parent" --jq .commit.committer.date)"
+          minutes=$(( ($(date -u +%s) - $(date -u -d "$merged" +%s)) / 60 ))
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -qam "fix(deps): pin telar ${TAG#v}"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$branch"
+          url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
+            --title "fix(deps): pin telar ${TAG#v}" \
+            --body "Pins [telar $TAG](https://github.com/aitoroses/telar/releases/tag/$TAG) after each asset's sha256 and build attestation verified at the tag commit. merge-to-PR: $minutes min (from the telar merge $parent). A person or a guild outcome merges this PR once its CI is green.")"
+          gh pr list --repo "$GITHUB_REPOSITORY" --state open --json number,headRefName \
+            --jq ".[] | select(.headRefName | startswith(\"telar-pin/\")) | select(.headRefName != \"$branch\") | .number" |
+            while read -r old; do
+              gh pr close "$old" --repo "$GITHUB_REPOSITORY" --delete-branch --comment "Superseded by $url"
+            done
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
+          echo "telar-pin: $url, merge-to-PR $minutes min" >>"$GITHUB_STEP_SUMMARY"

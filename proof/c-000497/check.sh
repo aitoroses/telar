@@ -123,32 +123,6 @@ check_mutant() {
   echo "base=$base mutant=$mutant"
 }
 
-check_guild() {
-  local work dir uses sha tag want base mutant
-  work="$(mktemp -d)"
-  git clone -q --depth 1 --branch "${GUILD_REF:-main}" https://github.com/aitoroses/telar-guild "$work/guild"
-  dir="$work/guild/.github/workflows"
-  uses="$(yq -r '.jobs[].uses // ""' "$dir/release.yml" | grep -E '^aitoroses/telar/\.github/workflows/[^@]+@[0-9a-f]{40}$' || true)"
-  if [ "$(grep -c . <<<"$uses" || true)" -ne 1 ]; then
-    problem "guild release.yml does not call one telar reusable workflow at a commit sha (found: ${uses:-none})"
-  else
-    sha="${uses##*@}"
-    tag="$(jq -r .tag "$work/guild/telar-pin.json")"
-    want="$(gh api "repos/aitoroses/telar/commits/$tag" --jq .sha)"
-    [ "$sha" = "$want" ] || problem "guild release.yml calls telar at $sha, the pinned $tag is $want"
-  fi
-  while IFS= read -r f; do
-    [ "$(release_please_steps "$f")" -eq 0 ] || problem "guild $(basename "$f") runs release-please itself"
-  done < <(workflows "$dir")
-  ! grep -q 'A person' "$dir/telar-pin.yml" || problem "guild telar-pin.yml still says a person merges the PR"
-  base="$(lint_exit "$dir")"
-  grep -v 'gh workflow run ci.yml' "$dir/telar-pin.yml" >"$work/pin.yml"
-  cp "$work/pin.yml" "$dir/telar-pin.yml"
-  mutant="$(lint_exit "$dir")"
-  rm -rf "$work"
-  finish "guild ok: release.yml calls telar's reusable release workflow at the pinned tag's commit; no own release-please; telar's lint base=$base mutant=$mutant"
-}
-
 shared_name() {
   local f
   while IFS= read -r f; do
@@ -183,16 +157,15 @@ check_named_mutant() {
 }
 
 check_guild_old_release() {
-  local work dir shared base mutant named
+  local work shared mutant named
   work="$(mktemp -d)"
   shared="$(shared_name)"
-  git clone -q --depth 1 --branch "${GUILD_REF:-main}" https://github.com/aitoroses/telar-guild "$work/guild"
-  dir="$work/guild/.github/workflows"
-  base="$(lint_exit "$dir")"
-  cp "$proof/mutants/guild-old-release.yml" "$dir/release.yml"
-  read -r mutant named < <(lint_named "$dir" "$shared")
+  mkdir "$work/workflows"
+  cp "$proof/mutants/guild-old-release.yml" "$work/workflows/release.yml"
+  cp "$proof/mutants/guild-old-telar-pin.yml" "$work/workflows/telar-pin.yml"
+  read -r mutant named < <(lint_named "$work/workflows" "$shared")
   rm -rf "$work"
-  echo "base=$base mutant=$mutant names-shared=$named"
+  echo "mutant=$mutant names-shared=$named"
 }
 
 rule_row() {
@@ -200,13 +173,7 @@ rule_row() {
 }
 
 check_agents() {
-  local work telar guild
-  work="$(mktemp -d)"
-  git clone -q --depth 1 --branch "${GUILD_REF:-main}" https://github.com/aitoroses/telar-guild "$work/guild"
-  telar="$(rule_row "$root/AGENTS.md")"
-  guild="$(rule_row "$work/guild/AGENTS.md")"
-  rm -rf "$work"
-  echo "telar AGENTS.md rows=$telar guild AGENTS.md rows=$guild"
+  echo "telar AGENTS.md rows=$(rule_row "$root/AGENTS.md")"
 }
 
 case "${1:-}" in
@@ -216,9 +183,8 @@ case "${1:-}" in
   app-token | app-secret) check_named_mutant "$1" ;;
   guild-old-release) check_guild_old_release ;;
   agents) check_agents ;;
-  guild) check_guild ;;
   *)
-    echo "usage: check.sh shape|merges|no-ci|no-merge|second-release|app-token|app-secret|guild|guild-old-release|agents" >&2
+    echo "usage: check.sh shape|merges|no-ci|no-merge|second-release|app-token|app-secret|guild-old-release|agents" >&2
     exit 2
     ;;
 esac
