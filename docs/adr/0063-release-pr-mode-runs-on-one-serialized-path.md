@@ -19,11 +19,11 @@ The branch was not the fault. Every release PR from #395 to #424 used `release-p
 5. **`just hygiene` holds the shape.** `scripts/ci-lint.sh` allows the one shape that closes the race, not only a fix of today's spelling. It refuses:
    - more than one `googleapis/release-please-action` step without `skip-github-pull-request: true` across all workflows;
    - a workflow with that step whose concurrency group is not exactly `release-${{ github.ref }}`, so a group keyed by event or by run fails;
-   - that step's `if` unless `!steps.pending.outputs.commit` is a top-level `&&` term and the `if` has no top-level `||`, so a tick cannot bypass the pending check;
+   - that step's `if` unless it is exactly `${{ !steps.pending.outputs.commit && (steps.gate.outputs.go == 'true' || github.event_name == 'schedule') }}`, so a tick cannot bypass the pending check. The lint compares the whole string and parses nothing, so changing the condition needs a matching change to the lint, which review sees;
    - that step setting `target-branch`, `config-file`, `manifest-file` or `release-as`;
    - a `release-please-config.json` without exactly one package `.` named `telar`, or with `component`, `release-as`, `separate-pull-requests` or `group-pull-request-title-pattern` at the top level or in the package.
 
-   `scripts/ci-lint-test.sh`, a step of `just test`, runs the lint on main's workflows and on mutants: a group keyed by event, a group keyed by run, a pending check behind `|| github.event_name == 'schedule'`, and no pending check. Each mutant must fail.
+   `scripts/ci-lint-test.sh`, a step of `just test`, runs the lint on main's workflows and on mutants: a group keyed by event, a group keyed by run, a pending check behind `|| github.event_name == 'schedule'`, no pending check, and the pending check's text only inside a string literal. Each mutant must fail.
 
 ## Consequences
 

@@ -54,15 +54,7 @@ check_docs_skip() {
 }
 
 release_pr_steps=()
-pending_guarded() {
-  local top="${1//[[:space:]]/}"
-  top="${top#\$\{\{}"
-  top="${top%\}\}}"
-  while [[ "$top" =~ \([^()]*\) ]]; do
-    top="${top//"${BASH_REMATCH[0]}"/_}"
-  done
-  [[ "$top" != *'||'* && "&&$top&&" == *'&&!steps.pending.outputs.commit&&'* ]]
-}
+release_pr_if="\${{ !steps.pending.outputs.commit && (steps.gate.outputs.go == 'true' || github.event_name == 'schedule') }}"
 
 check_release_step() {
   local file="$1" name="$2" cond keys group key
@@ -72,8 +64,8 @@ check_release_step() {
     if [ "$group" != 'release-${{ github.ref }}' ]; then
       fail "$name" "release-please opens release PRs, so serialize every run on main that can open or merge one: concurrency.group: release-\${{ github.ref }} exactly (now: $group)"
     fi
-    if ! pending_guarded "$cond"; then
-      fail "$name" "release-please must not open a release PR while a merged one is untagged: make !steps.pending.outputs.commit a top-level && term of its if, with no top-level || (now: $cond)"
+    if [ "$cond" != "$release_pr_if" ]; then
+      fail "$name" "release-please must not open a release PR while a merged one is untagged: its if is exactly $release_pr_if (now: $cond)"
     fi
     for key in target-branch config-file manifest-file release-as; do
       if grep -qxF "$key" <<<"${keys//,/$'\n'}"; then

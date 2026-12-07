@@ -26,7 +26,7 @@ expect() {
 }
 
 group="concurrency.group: release-\${{ github.ref }} exactly"
-guard="make !steps.pending.outputs.commit a top-level && term"
+guard="its if is exactly"
 release='(.jobs["release-please"].steps[] | select(.id == "release")).if'
 
 expect pass "the workflows as they are" ""
@@ -34,8 +34,9 @@ expect fail "a group keyed by event" ".concurrency.group = \"release-\${{ github
 expect fail "a group keyed by run" ".concurrency.group = \"release-\${{ github.run_id }}\"" "$group"
 expect fail "a pending check a tick bypasses" "$release = \"\${{ !steps.pending.outputs.commit || github.event_name == 'schedule' }}\"" "$guard"
 expect fail "no pending check" "$release = \"\${{ steps.gate.outputs.go == 'true' || github.event_name == 'schedule' }}\"" "$guard"
+expect fail "a pending check only inside a string" "$release = \"\${{ github.event_name != 'x && !steps.pending.outputs.commit && y' }}\"" "$guard"
 
 if [ "$failed" -ne 0 ]; then
   exit 1
 fi
-echo "ci-lint-test: the release lint passes main's workflows and refuses 4 release-race mutants"
+echo "ci-lint-test: the release lint passes main's workflows and refuses 5 release-race mutants"
