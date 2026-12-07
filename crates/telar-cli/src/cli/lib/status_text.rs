@@ -5,7 +5,7 @@ use super::installation::locked_hashes;
 use super::plugins::InstallationSource;
 use super::read_model::{Now, select_with_read_model};
 use super::seat_identity::is_manual_holder;
-use super::show::unseated;
+use super::show::{stuck_cases, unseated};
 use super::status_all::{HostState, host_state, invalid_state, probe_error};
 use super::table::{aligned_rows, format_age};
 use serde_json::{Map, Value};
@@ -15,7 +15,6 @@ use telar_core::case::{CaseSnapshot, Engine, OpenDebt};
 use telar_core::protocol::CaseId;
 use telar_core::seat::Principal;
 use telar_core::world::{Clock, ManualClock};
-use telar_scenario::explore::stranded_cases;
 use telar_store::sqlite::{SelectError, SqliteTrailStore};
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
@@ -37,7 +36,7 @@ pub(super) struct InstanceText {
 #[derive(Default)]
 struct Body {
     stuck: Vec<Row>,
-    deadlocked: Vec<Row>,
+    stuck_cases: Vec<Row>,
     waiting: Vec<Row>,
     standing: usize,
     working: Vec<Row>,
@@ -127,19 +126,21 @@ fn body(engine: &TrailEngine, home: &InstallationHome, now_ms: i64) -> Result<Bo
             vec![rec.seat, role, rec.thread]
         })
         .collect();
-    let deadlocked = stranded_cases(engine)
-        .iter()
-        .map(|case| {
-            [
-                vec![case.id().as_str().to_owned()],
-                cases.where_now(case.id()),
-            ]
-            .concat()
+    let stuck_cases = stuck_cases(engine, Some(home))?
+        .into_iter()
+        .map(|stuck| {
+            let why = if stuck.waits.is_empty() {
+                String::from("deadlock")
+            } else {
+                stuck.waits.join("; ")
+            };
+            let id = stuck.case.as_str().to_owned();
+            [vec![id], cases.where_now(&stuck.case), vec![why]].concat()
         })
         .collect();
     Ok(Body {
         stuck,
-        deadlocked,
+        stuck_cases,
         ..owed(engine, &cases)
     })
 }
@@ -265,8 +266,8 @@ fn render_block(item: &InstanceText) -> String {
     if !body.stuck.is_empty() {
         section(&mut lines, "stuck seats", &body.stuck);
     }
-    if !body.deadlocked.is_empty() {
-        section(&mut lines, "deadlocked cases", &body.deadlocked);
+    if !body.stuck_cases.is_empty() {
+        section(&mut lines, "stuck cases", &body.stuck_cases);
     }
     section(&mut lines, "waiting on you", &body.waiting);
     if body.standing > 0 {
@@ -369,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn text_view_puts_stuck_and_deadlocked_first_and_counts_standing_debts_apart() {
+    fn text_view_puts_stuck_seats_and_cases_first_and_counts_standing_debts_apart() {
         let cli = env!("CARGO_PKG_VERSION");
         assert_eq!(
             rendered(180_000),
@@ -378,8 +379,8 @@ mod tests {
 imports  acme/team-kit@v0.24.0
 stuck seats
   s-000002  worker  t-1
-deadlocked cases
-  c-000004  job  waiting-parts  3m ago
+stuck cases
+  c-000004  job  waiting-parts  3m ago  deadlock
 waiting on you
   c-000002  owner  empty  open  3m ago
   + 1 standing

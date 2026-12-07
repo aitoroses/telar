@@ -6,10 +6,14 @@ import type { StandardSchema } from "./standard-schema.js";
 export type { Evidence, EvidenceRef };
 export type ObserverId = `${string}/observe/${string}/${number}`;
 
-/** What the world says about a check: `ok: null` means "not yet" and writes nothing. */
+/**
+ * What the world says about a check: `ok: null` means "not yet" and writes nothing.
+ * `unobservable`, only beside `ok: null`, says why the check has nothing to observe.
+ */
 export interface Observed {
   readonly ok: boolean | null;
   readonly evidence?: Evidence;
+  readonly unobservable?: string;
 }
 
 export interface ObserveInput<Params> {

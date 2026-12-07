@@ -1,5 +1,6 @@
 use super::refusal::cli_refusal;
 use core::time::Duration;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,6 +22,12 @@ pub(super) struct ErrorRecord {
     pub code: String,
     pub message: String,
     pub fix: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Unobservable {
+    pub why: String,
+    pub since: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +120,7 @@ pub(super) struct SeatRunnerRoute {
 
 pub(super) const HOST_LOCK: &str = "host.lock";
 pub(super) const CHECK_ERRORS: &str = "check-errors.json";
+pub(super) const CHECK_UNOBSERVABLE: &str = "check-unobservable.json";
 pub(super) const SEAT_KEY_ERRORS: &str = "seat-key-errors.json";
 const HOST_META: &str = "host.json";
 const HOST_META_LOCK: &str = "host.json.lock";
@@ -556,7 +564,10 @@ impl InstallationHome {
         Ok(stuck)
     }
 
-    pub(super) fn read_errors(&self, file: &str) -> Result<BTreeMap<String, ErrorRecord>, String> {
+    pub(super) fn read_state_map<T: DeserializeOwned>(
+        &self,
+        file: &str,
+    ) -> Result<BTreeMap<String, T>, String> {
         let state = self.state_files()?;
         if !state.exists(file).unwrap_or(false) {
             return Ok(BTreeMap::new());
@@ -567,15 +578,15 @@ impl InstallationHome {
         serde_json::from_str(&raw).map_err(|e| format!("STATE_ERROR: invalid {file}: {e}"))
     }
 
-    pub(super) fn write_errors(
+    pub(super) fn write_state_map<T: Serialize>(
         &self,
         file: &str,
-        errors: &BTreeMap<String, ErrorRecord>,
+        map: &BTreeMap<String, T>,
     ) -> Result<(), String> {
         let state = self.state_files()?;
         let text = format!(
             "{}\n",
-            serde_json::to_string_pretty(errors).map_err(|e| e.to_string())?
+            serde_json::to_string_pretty(map).map_err(|e| e.to_string())?
         );
         state
             .write_string(file, &text)

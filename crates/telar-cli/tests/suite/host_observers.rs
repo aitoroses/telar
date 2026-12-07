@@ -448,4 +448,132 @@ mod tests {
         );
         assert_eq!(view["awaitedChecks"], json!([]));
     }
+
+    const PULL_INST: &str = concat!(
+        "import { check, contract, defineClass, defineInstallation, defineObserver, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "const w = role(\"worker\", { view: \"all\" });\n",
+        "const ops = defineClass(\"ops\", { authorized: [w] });\n",
+        "const pr = contract(\"pr\", { repo: t.string({ nonEmpty: true }) });\n",
+        "const params: StandardSchema<{ readonly executable: string }> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => ({ value: { executable: String(Reflect.get(Object(raw), \"executable\")) } }) } };\n",
+        "const pull = defineObserver({ id: \"acme/observe/pull/1\", params, observe: ({ args, params }, powers) => {\n",
+        "  const out = powers.process({ executable: params.executable, args: [], stdin: String(args[\"repo\"]) }).stdout.trim();\n",
+        "  return out === \"merged\" ? { ok: true } : out === \"none\" ? { ok: null, unobservable: \"no pull request has head\" } : { ok: null };\n",
+        "} });\n",
+        "const merged = check(\"github.merged\", { input: pr, observe: { observer: \"acme/observe/pull/1\", params: { executable: \"__PULLS__\" } } });\n",
+        "const data = fields({ repo: t.string({ nonEmpty: true }) });\n",
+        "const work = protocol(\"work\", { data, states: [\"open\", \"done\"], start: \"open\", final: [\"done\"],\n",
+        "  steps: [step(\"merged\", { from: \"open\", to: \"done\", needs: [merged({ repo: data.repo })] })] });\n",
+        "export const acme = defineInstallation({ name: \"acme\", observers: [pull], capabilities: [\"process\"],\n",
+        "  spec: ({ name }: { readonly name: string }) => installation({ name, roles: [w], classes: [ops], root: work, protocols: [work],\n",
+        "    roster: { seating: {}, caps: {}, grants: { acme: { process: [{ executable: \"__PULLS__\", args: [] }] } } } }) });\n",
+        "export const { declare, call } = acme;\n",
+    );
+
+    fn stuck_lines(h: &HostHarness) -> Vec<String> {
+        let out = h
+            .telar()
+            .arg("check")
+            .assert()
+            .code(0)
+            .get_output()
+            .stdout
+            .clone();
+        let out = String::from_utf8(out).unwrap();
+        out.lines()
+            .filter(|l| l.starts_with("STUCK "))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn unobservable(h: &HostHarness) -> Vec<(Value, Value)> {
+        let out = h.telar().args(["status", "--json"]).assert().code(0);
+        let view = parse_show(&out.get_output().stdout);
+        let checks = view["awaitedChecks"].as_array().unwrap().iter();
+        checks
+            .map(|c| (c["args"]["repo"].clone(), c["unobservable"].clone()))
+            .collect()
+    }
+
+    fn pull_mode(h: &HostHarness, repo: &str, m: &str) {
+        fs::write(h.config_dir.join(format!("mode-{repo}")), m).unwrap();
+    }
+
+    fn setup_pull_observer(h: &HostHarness) {
+        let pulls = h.config_dir.join("pulls.sh");
+        let dir = h.config_dir.display().to_string();
+        write_exec(&pulls, &format!("#!/bin/sh\ncat \"{dir}/mode-$(cat)\"\n"));
+        pull_mode(h, "api", "none");
+        pull_mode(h, "web", "open");
+        let inst = PULL_INST.replace("__PULLS__", &pulls.display().to_string());
+        fs::write(h.config_dir.join("installation.ts"), inst).unwrap();
+        h.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let cases = json!([
+            { "kind": "open", "protocol": "work", "data": { "repo": "api" } },
+            { "kind": "open", "protocol": "work", "data": { "repo": "web" } },
+        ]);
+        let config_ts = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"obs-pull\", seating: {{ roles: {{ worker: {{ manual: true }} }} }}, initialCases: {cases} }} as never);\n"
+        );
+        fs::write(h.config_dir.join("telar.config.ts"), config_ts).unwrap();
+        h.telar().arg("check").assert().code(0);
+    }
+
+    fn assert_status_text_names_the_stuck_case(h: &HostHarness) {
+        let text = h
+            .telar()
+            .arg("status")
+            .assert()
+            .code(0)
+            .get_output()
+            .stdout
+            .clone();
+        let text = String::from_utf8(text).unwrap();
+        let stuck = text
+            .lines()
+            .skip_while(|l| *l != "stuck cases")
+            .nth(1)
+            .unwrap_or_default();
+        assert!(stuck.contains("c-000001"), "{text}");
+        assert!(
+            stuck.ends_with(r#"waits on github.merged {"repo":"api"}: no pull request has head"#),
+            "{text}"
+        );
+        assert!(!text.contains("c-000002"), "{text}");
+    }
+
+    #[test]
+    fn a_check_with_nothing_to_observe_leaves_its_case_stuck_and_a_pending_one_does_not() {
+        let h = HostHarness::new("host-obs-unobservable");
+        setup_pull_observer(&h);
+        h.telar().args(["host", "--once"]).assert().code(0);
+
+        let seen = unobservable(&h);
+        let since = seen[0].1["since"].clone();
+        assert_eq!(seen[0].0, json!("api"), "{seen:?}");
+        assert_eq!(
+            seen[0].1["why"],
+            json!("no pull request has head"),
+            "{seen:?}"
+        );
+        assert_eq!(seen[1], (json!("web"), Value::Null), "{seen:?}");
+        assert_eq!(
+            stuck_lines(&h),
+            [r#"STUCK c-000001 waits on github.merged {"repo":"api"}: no pull request has head"#]
+        );
+
+        assert_status_text_names_the_stuck_case(&h);
+
+        h.telar().args(["host", "--once"]).assert().code(0);
+        assert_eq!(unobservable(&h)[0].1["since"], since);
+        h.telar().arg("replay").assert().code(0);
+        assert_trail_free_of(&h, "obs-pull", "no pull request has head");
+
+        pull_mode(&h, "api", "open");
+        h.telar().args(["host", "--once"]).assert().code(0);
+        assert_eq!(unobservable(&h)[0], (json!("api"), Value::Null));
+        assert_eq!(stuck_lines(&h), Vec::<String>::new());
+    }
 }

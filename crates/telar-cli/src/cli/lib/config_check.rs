@@ -11,6 +11,7 @@ use super::observers::verify_open_case_observers;
 use super::refusal::{cli_refusal, render_refusal};
 use super::release::CachePolicy;
 use super::runner_impl::verify_runner_route_on_transport;
+use super::show::stuck_cases;
 use super::table::{OutputFormat, render_table, truncate_cell, wants_json};
 use super::{Streams, default_evaluators, default_validators, outcome_lines};
 use core::str;
@@ -32,7 +33,10 @@ struct CheckedInstallation {
     pub spec: InstallationSpec,
     pub scenario_count: usize,
     pub delta_lines: Vec<String>,
+    pub stuck_lines: Vec<String>,
 }
+
+type DeltaAndStuckLines = (Vec<String>, Vec<String>);
 
 #[derive(Clone, Copy)]
 struct CheckOptions<'a> {
@@ -81,6 +85,9 @@ pub(super) fn cmd_check_config(
                 checked.scenario_count,
                 checked.spec.version().cases_hash()
             )?;
+            for line in checked.stuck_lines {
+                writeln!(streams.out, "{line}")?;
+            }
             Ok(ExitCode::SUCCESS)
         }
         Err(failure) => refused(streams.err, &check_refusal(failure)),
@@ -237,7 +244,7 @@ fn check_config(
         admitted.transport,
     )?;
     let scenario_count = run_pack(&admitted.raw_spec, &admitted.config, pack, &plugins)?;
-    let delta_lines = check_trail_compatibility(
+    let (delta_lines, stuck_lines) = check_trail_compatibility(
         (&admitted.name, &admitted.spec, &admitted.module),
         &plugins.default,
         options.registered_home,
@@ -249,6 +256,7 @@ fn check_config(
         spec: admitted.spec,
         scenario_count,
         delta_lines,
+        stuck_lines,
     })
 }
 
@@ -258,16 +266,16 @@ fn check_trail_compatibility(
     registered_home: Option<&InstallationHome>,
     cli_env: &CliEnv,
     err: &mut impl Write,
-) -> Result<Vec<String>, ConfigFailure> {
+) -> Result<DeltaAndStuckLines, ConfigFailure> {
     let home = match registered_home {
         Some(home) => home.clone(),
         None => match InstallationHome::resolve(name.as_str(), cli_env) {
             Ok(home) => home,
-            Err(_) => return Ok(Vec::new()),
+            Err(_) => return Ok((Vec::new(), Vec::new())),
         },
     };
     match home.probe_trail() {
-        Ok(false) => return Ok(Vec::new()),
+        Ok(false) => return Ok((Vec::new(), Vec::new())),
         Ok(true) => {}
         Err(msg) => return Err(ConfigFailure::Failed(msg)),
     }
@@ -282,12 +290,17 @@ fn check_trail_compatibility(
         Ok(None)
     };
     let observers = verify_open_case_observers(module, &opened);
+    let stuck = stuck_cases(&opened.engine, Some(&home));
     drop(close_plugins(&opened.plugins, err));
     let plan = plan.map_err(|e| ConfigFailure::Refused(e.to_refusal()))?;
     if let Some(refusal) = preflight?.or(observers?) {
         return Err(ConfigFailure::Refused(refusal));
     }
-    Ok(format_adoption_delta(&plan))
+    let stuck_lines = (stuck.map_err(ConfigFailure::Failed)?.into_iter())
+        .filter(|s| !s.waits.is_empty())
+        .map(|s| format!("STUCK {} {}", s.case, s.waits.join("; ")))
+        .collect();
+    Ok((format_adoption_delta(&plan), stuck_lines))
 }
 
 fn verify_displaced_for_check(

@@ -61,7 +61,7 @@ telar resume alpha
 | `TELAR_SEAT` | Unset (host view) | Acts as `<instance>/<seat>`. Limits cross-instance `status`, `check`, `query`, `pause`, and `resume` to active seats with `view: "all"` ([Multi-instance supervision, pause and resume](host.md#multi-instance-supervision-pause-and-resume)). |
 | `XDG_CONFIG_HOME` | `$HOME/.config` | Stores `telar/context.json` and per-instance `telar/<instance>/host.json`. |
 | `XDG_DATA_HOME` | `$HOME/.local/share` | Stores each instance's `telar/<instance>/trail.sqlite` ([Trail](trail.md)). |
-| `XDG_STATE_HOME` | `$HOME/.local/state` | Stores `telar/<instance>/host.lock`, `host.log`, `last-pass.json`, `last-error.json`, `check-errors.json`, `seat-key-errors.json`, `seat-runners.json`, and granted roots. |
+| `XDG_STATE_HOME` | `$HOME/.local/state` | Stores `telar/<instance>/host.lock`, `host.log`, `last-pass.json`, `last-error.json`, `check-errors.json`, `check-unobservable.json`, `seat-key-errors.json`, `seat-runners.json`, and granted roots. |
 | `XDG_CACHE_HOME` | `$HOME/.cache` | Caches downloaded `github:<owner>/<repo>@<tag>` release assets under `telar/releases/`, and telar's own release assets under `telar/releases/telar/v<version>/`. |
 
 ## Instance setup and supervision
@@ -138,7 +138,7 @@ Re-hashes every installation module imported by `telar.config.ts`, prints each s
 telar check [--all] [--json]
 ```
 
-Type-checks `telar.config.ts`, verifies [`telar.lock`](lock.md), admits the installation spec and world seams (seating, sources, observers, actions), runs `pack` scenarios, checks trail adoption readiness ([Live reload and auto-adoption](host.md#live-reload-and-auto-adoption)), registers the instance (when run without `TELAR_SEAT`, see [Registration](#registration)), and prints `CHECKED <name> (<n> scenarios, replay ok, cases <hash>)`. With `--all`, checks every non-paused registered instance read-only in one shot (never writing `host.json`, type-check cache markers, or downloading uncached GitHub release assets into `XDG_CACHE_HOME`), skips paused instances cleanly, verifies each checkout still declares its registered name (`CONFIG_NAME_CHANGED`), surfaces trail probe errors (`TRAIL_ERROR`), isolates per-instance errors (missing `configDir`, bad config, check failures, invalid registration), prints an aligned table on a TTY or `{"instances":[{"instance":...,"ok":...,"paused"?:true,"error"?:...}]}` when piped or given `--json`, and exits `1` if any non-paused instance fails. Cross-instance `TELAR_SEAT` checks (`-i <other> check` and `check --all`) use the same read-only cache policy. Combining `-i`/`--instance` with `--all` is refused. Refuses with `LOCK_STALE`, `ADOPTION_REFUSED`, `PLUGIN_REQUIRED`, `CONFIG_NAME_CHANGED`, `INSTANCE_ELSEWHERE`, `CHECK_FAILED`, `INVALID_CONFIG`, `NO_INSTANCE`, `NO_CONFIG`, `HOME_ERROR`, or `SEAT_VIEW_REFUSED`. See [Installation](../learn/01-why-telar.md#installation) and [Trail](../learn/01-why-telar.md#trail).
+Type-checks `telar.config.ts`, verifies [`telar.lock`](lock.md), admits the installation spec and world seams (seating, sources, observers, actions), runs `pack` scenarios, checks trail adoption readiness ([Live reload and auto-adoption](host.md#live-reload-and-auto-adoption)), registers the instance (when run without `TELAR_SEAT`, see [Registration](#registration)), and prints `CHECKED <name> (<n> scenarios, replay ok, cases <hash>)`. When the trail has a case whose only ways to move are checks its observer answered [unobservable](observers.md#contract), it then prints one `STUCK <case> waits on <check> <args>: <why>` line per such case; the exit code stays `0`. With `--all`, checks every non-paused registered instance read-only in one shot (never writing `host.json`, type-check cache markers, or downloading uncached GitHub release assets into `XDG_CACHE_HOME`), skips paused instances cleanly, verifies each checkout still declares its registered name (`CONFIG_NAME_CHANGED`), surfaces trail probe errors (`TRAIL_ERROR`), isolates per-instance errors (missing `configDir`, bad config, check failures, invalid registration), prints an aligned table on a TTY or `{"instances":[{"instance":...,"ok":...,"paused"?:true,"error"?:...}]}` when piped or given `--json`, and exits `1` if any non-paused instance fails. Cross-instance `TELAR_SEAT` checks (`-i <other> check` and `check --all`) use the same read-only cache policy. Combining `-i`/`--instance` with `--all` is refused. Refuses with `LOCK_STALE`, `ADOPTION_REFUSED`, `PLUGIN_REQUIRED`, `CONFIG_NAME_CHANGED`, `INSTANCE_ELSEWHERE`, `CHECK_FAILED`, `INVALID_CONFIG`, `NO_INSTANCE`, `NO_CONFIG`, `HOME_ERROR`, or `SEAT_VIEW_REFUSED`. See [Installation](../learn/01-why-telar.md#installation) and [Trail](../learn/01-why-telar.md#trail).
 
 ### `telar host`
 
@@ -161,8 +161,9 @@ acme  host stopped  telar 0.23.3
 imports  ./installation.ts, acme/team-kit@v0.24.0
 stuck seats
   s-000002  worker  thread-w1
-deadlocked cases
-  c-000004  stall  waiting  4m ago
+stuck cases
+  c-000004  stall  waiting  4m ago  deadlock
+  c-000005  ship  merge-requested  4m ago  waits on github.merged {"head":"d4606e8e","repo":"api"}: no pull request has head d4606e8e in acme/api
 waiting on you
   c-000002  owner  done  open  4m ago
   + 1 standing
@@ -176,7 +177,7 @@ Each block has these lines, in this order:
 - `imports`: each import pinned in `telar.lock`, with `github:` dropped, or `-` when there is none.
 - `error`: the last host error, only when there is one. An instance whose trail cannot be read shows only its header and this line.
 - `stuck seats`, only when there are any: seat, role and runner thread of each seat the host marked stuck.
-- `deadlocked cases`, only when there are any: case, protocol, state and time in state of each open case nothing can move, by the same rule as [`telar explore`](#telar-explore)'s stranded case.
+- `stuck cases`, only when there are any: case, protocol, state, time in state and why of each open case nothing can move, by the same rule as [`telar explore`](#telar-explore)'s stranded case, except that a check its observer answered [unobservable](observers.md#contract) is not a way to move. The why is `waits on <check> <args>: <why>` for each such check, or `deadlock` when the case waits on none.
 - `waiting on you`: case, role, shape, state and time in state of each waiting [debt](../learn/03-roles-seats-and-views.md#debt) that is not standing and that a seat held by the `manual` runner owes. Those seats' standing debts appear only as `+ N standing`. `nothing` when there are neither.
 - `working now`: role, seat, case, protocol, state and time in state for each seat and case where any other seat owes a waiting debt that is not standing, then each such debt no seat owes, with `-` as the seat. `nothing` when there are none.
 

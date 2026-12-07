@@ -4,8 +4,8 @@ use super::draft::{
     open_trail_from,
 };
 use super::home::{
-    CHECK_ERRORS, CliEnv, ErrorRecord, InstallationHome, PauseState, RegisteredInstance,
-    SEAT_KEY_ERRORS, check_error_key, seat_key_error_key,
+    CHECK_ERRORS, CHECK_UNOBSERVABLE, CliEnv, ErrorRecord, InstallationHome, PauseState,
+    RegisteredInstance, SEAT_KEY_ERRORS, Unobservable, check_error_key, seat_key_error_key,
 };
 use super::plugins::InstallationSource;
 use super::refusal::{cli_refusal, render_refusal};
@@ -16,19 +16,21 @@ use super::status_all::cmd_status_all;
 use super::status_text::render_instance;
 use super::table::OutputFormat;
 use super::{Streams, req_flag_val};
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use telar_core::case::{
-    BriefCaseGuide, BriefCaseSummary, BriefCondition, BriefDebt, BriefFileRef, BriefGuideSet,
-    BriefParentOrder, BriefStep, BriefYou, CaseDoc, CasePhase, CaseSnapshot, DebtReason,
-    DebtSubject, Engine, OpenDebt, ReadScope, ReceiptKind, Refusal, SeatBrief, SeatDelivery,
-    SeatDoc, SeatMessage,
+    AwaitedCheck, BriefCaseGuide, BriefCaseSummary, BriefCondition, BriefDebt, BriefFileRef,
+    BriefGuideSet, BriefParentOrder, BriefStep, BriefYou, CaseDoc, CasePhase, CaseSnapshot,
+    DebtReason, DebtSubject, Engine, OpenDebt, ReadScope, ReceiptKind, Refusal, SeatBrief,
+    SeatDelivery, SeatDoc, SeatMessage,
 };
 use telar_core::protocol::{BriefPiece, CaseId, FactId, LabelValue, data_map_to_value};
 use telar_core::seat::{Principal, SeatId, SeatKey, SeatPhase};
 use telar_core::world::{ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
+use telar_scenario::explore::stranded_cases;
 use telar_store::sqlite::SqliteTrailStore;
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
@@ -602,11 +604,11 @@ fn error_value(err: &ErrorRecord) -> Value {
     json!({"code": err.code, "message": err.message, "fix": err.fix})
 }
 
-fn home_errors(
+fn home_map<T: DeserializeOwned>(
     home: Option<&InstallationHome>,
     file: &str,
-) -> Result<BTreeMap<String, ErrorRecord>, String> {
-    home.map_or_else(|| Ok(BTreeMap::new()), |h| h.read_errors(file))
+) -> Result<BTreeMap<String, T>, String> {
+    home.map_or_else(|| Ok(BTreeMap::new()), |h| h.read_state_map(file))
 }
 
 fn seated(engine: &TrailEngine) -> Vec<Value> {
@@ -659,7 +661,8 @@ fn awaited_checks_view(
     engine: &TrailEngine,
     home: Option<&InstallationHome>,
 ) -> Result<Vec<Value>, String> {
-    let check_errors = home_errors(home, CHECK_ERRORS)?;
+    let check_errors: BTreeMap<String, ErrorRecord> = home_map(home, CHECK_ERRORS)?;
+    let unobservable: BTreeMap<String, Unobservable> = home_map(home, CHECK_UNOBSERVABLE)?;
     Ok(engine
         .awaited_checks()
         .iter()
@@ -667,12 +670,47 @@ fn awaited_checks_view(
             let key = check_error_key(c.check().as_str(), c.args());
             let mut item =
                 json!({"check": c.check().as_str(), "args": data_map_to_value(c.args())});
-            if let Some(err) = check_errors.get(&key)
-                && let Some(obj) = item.as_object_mut()
-            {
-                obj.insert(String::from("error"), error_value(err));
+            if let Some(obj) = item.as_object_mut() {
+                if let Some(err) = check_errors.get(&key) {
+                    obj.insert(String::from("error"), error_value(err));
+                }
+                if let Some(u) = unobservable.get(&key) {
+                    obj.insert(
+                        String::from("unobservable"),
+                        json!({"why": u.why, "since": u.since}),
+                    );
+                }
             }
             item
+        })
+        .collect())
+}
+
+pub(super) struct StuckCase {
+    pub case: CaseId,
+    pub waits: Vec<String>,
+}
+
+pub(super) fn stuck_cases(
+    engine: &TrailEngine,
+    home: Option<&InstallationHome>,
+) -> Result<Vec<StuckCase>, String> {
+    let unobservable: BTreeMap<String, Unobservable> = home_map(home, CHECK_UNOBSERVABLE)?;
+    let why = |c: &AwaitedCheck| unobservable.get(&check_error_key(c.check().as_str(), c.args()));
+    let stuck = stranded_cases(engine, |c| why(c).is_some()).into_iter();
+    Ok(stuck
+        .map(|case| {
+            let checks = engine.case_awaited_checks(case.id());
+            let waits = (checks.iter())
+                .filter_map(|c| {
+                    let (check, args) = (c.check().as_str(), data_map_to_value(c.args()));
+                    why(c).map(|u| format!("waits on {check} {args}: {}", u.why))
+                })
+                .collect();
+            StuckCase {
+                case: case.id().clone(),
+                waits,
+            }
         })
         .collect())
 }
@@ -736,7 +774,7 @@ fn host_view_with_home(
         None => None,
     };
     let checks = awaited_checks_view(engine, home)?;
-    let unseated = unseated_debts(engine, &home_errors(home, SEAT_KEY_ERRORS)?);
+    let unseated = unseated_debts(engine, &home_map(home, SEAT_KEY_ERRORS)?);
     let unread = unread_seats(engine);
     let ended = ended_seats(engine);
     let waiting = has_waiting_work(engine, &[&checks, &unseated, &unread, &ended]);

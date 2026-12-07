@@ -98,6 +98,12 @@ export const githubPullObserver: Observer<typeof GITHUB_PULL_OBSERVER_ID, Github
         }
       });
       const pulls = matchingPulls(list, head, entry.base);
+      if (pulls.length === 0) {
+        return {
+          ok: null,
+          unobservable: `no pull request has head ${head} in ${entry.owner}/${entry.name}${entry.base === undefined ? "" : ` into ${entry.base}`}`,
+        };
+      }
       const merged = selectMergedPull(pulls);
       if (merged !== undefined) {
         const evidence = mergedEvidence(merged);

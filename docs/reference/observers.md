@@ -8,7 +8,7 @@ On a check declaration (`telar.spec/1`), `observe` is optional and mutually excl
 
 ```ts
 interface CheckObserve { observe?: { observer: string; params: Record<string, unknown> } } // params may hold { "$check": "<arg>" }
-interface Observed { ok: boolean | null; evidence?: Evidence } // null means "not yet"
+interface Observed { ok: boolean | null; evidence?: Evidence; unobservable?: string } // null means "not yet"
 interface Evidence { refs?: Ref[]; status?: number; durationMs?: number; readings?: Readings }
 interface Ref { kind: string; id?: string; url?: string }
 type Readings = Record<string, number>
@@ -18,6 +18,7 @@ type Readings = Record<string, number>
 - `observe.observer` names a std observer or one the installation declares with `defineObserver`. `telar check` refuses any other id with `UNKNOWN_OBSERVER`.
 - An observer's powers are granted under its id's namespace: `telar.std/...` observers under `roster.grants["telar.std"]`, `acme/observe/<name>/<v>` under `roster.grants.acme`. The host sets the grantee from the observer it calls.
 - When an observer answers `ok: null`, no `check-observed` fact is written and the check stays awaited.
+- When an observer answers `ok: null` with `unobservable: "<why>"`, the check has nothing to observe yet (for `github.merged`, no pull request has the head). The host writes nothing to the trail and keeps `{ why, since }` in `check-unobservable.json` for as long as each pass answers it unobservable. `telar status --json` shows it as `unobservable` on the check in `awaitedChecks`, and a case whose only ways to move are unobservable checks is reported stuck: `telar check` prints `STUCK <case> waits on <check> <args>: <why>` after `CHECKED` ([`telar check`](cli.md#telar-check)). `unobservable` is refused with `INVALID_OBSERVER_RESPONSE` beside `ok: true | false` or `evidence`, or when it is not a non-empty string.
 - When an observer answers `ok: true | false`, `telar` writes `check-observed` with optional `evidence` (omitted when empty).
 - A scenario can also stand in for any observer: a `world-event` check step may carry `evidence` in the same `Evidence` shape, and `telar test` writes it on the `check-observed` fact. The step takes `hint` or `evidence`, not both.
 - Observer failures are isolated per awaited check: the pass continues for other checks, and the failed check carries `{ code, message, fix }` in `awaitedChecks` of `telar.show/1`.
@@ -117,7 +118,8 @@ Exported as `githubPullObserver` from `telar/std` ([packages/telar/src/std/obser
 - **Credentials:** Resolved in Rust for `https://api.github.com` only, through the same `GITHUB_PIECES` rule as `github-checks/1` (`GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth token --hostname github.com`, otherwise anonymous). No `secretRef` or `secrets` grant entry is needed; a 401 or 404 with no credential refuses with `GITHUB_AUTH_MISSING`.
 - **Result:**
   - `ok: true` when any pull request with `head.sha == head` has `merged_at` set. With several merged pull requests on one head, the [merged pull rule](#telarstdobservegithub-pull1) above picks one.
-  - `ok: null` when an open pull request matches `head` and none merged, or when GitHub returns an empty list (`[]`) or no pull request with that head.
+  - `ok: null` when an open pull request matches `head` and none merged.
+  - `ok: null` with `unobservable: "no pull request has head <head> in <owner>/<name>"` (ending ` into <base>` when the entry names `base`) when GitHub returns an empty list (`[]`) or no pull request with that head.
   - `ok: false` when every pull request matching `head` is closed without a merge.
   - HTTP `422` refuses with `GITHUB_UNKNOWN_COMMIT`.
 - **Evidence (when `ok` is boolean):**
@@ -253,9 +255,9 @@ Argument object passed to `Observer.observe` with the check id, resolved check `
 
 ### `Observed`
 ```ts
-import type { Evidence, Observed } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<Observed, { readonly ok: boolean | null; readonly evidence?: Evidence }> = true;
+import type { Evidence, Observed } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<Observed, { readonly ok: boolean | null; readonly evidence?: Evidence; readonly unobservable?: string }> = true;
 ```
-Observation verdict returned by an observer: `ok: true | false` with optional [`Evidence`](#evidence), or `ok: null` for "not yet". See [Observer](../learn/04-world-and-powers.md#observer).
+Observation verdict returned by an observer: `ok: true | false` with optional [`Evidence`](#evidence), or `ok: null` for "not yet", with optional `unobservable` saying why the check has nothing to observe ([Contract](#contract)). See [Observer](../learn/04-world-and-powers.md#observer).
 
 ### `Observer`
 ```ts
