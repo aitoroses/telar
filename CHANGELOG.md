@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.1](https://github.com/aitoroses/telar/compare/v1.1.0...v1.1.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **core,cli:** a step that already ran from this state and only opens a child is no way forward ([#438](https://github.com/aitoroses/telar/issues/438)) ([7b14377](https://github.com/aitoroses/telar/commit/7b143771f048f181cd1af47f36a2e17d572909b0))
+
 ## [1.1.0](https://github.com/aitoroses/telar/compare/v1.0.2...v1.1.0) (2026-12-07)
 
 
