@@ -32,3 +32,5 @@ Accepted. 2026-12-06, outcome c-000441 (design f-015682, accepted by the lead in
 ## Amended
 
 [ADR 0062](0062-a-scheduled-tick-opens-the-next-release-pr.md) amends §1. When no merged release is pending, a tick also runs release-please in PR mode, so a commit that lands while a release is pending gets its release PR without another push. A tick still merges nothing and cuts nothing.
+
+[ADR 0063](0063-release-pr-mode-runs-on-one-serialized-path.md) amends §4. A tick now shares main's concurrency group `release-${{ github.ref }}` and runs the push run's procedure, so release-please never runs in PR mode between a release merge and its tag.

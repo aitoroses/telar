@@ -53,15 +53,47 @@ check_docs_skip() {
   done < <(yq -r '.jobs | to_entries[] | select([.value.steps[]? | select(((.uses // "") | test("^dtolnay/rust-toolchain@")) or ((.run // "") | test("\\b(cargo|rustup)\\b")))] | length > 0) | select(([.value.steps[]? | select(.id == "affected")] | length == 0) or ([.value.steps[]? | select(.name == "docs only")] | length == 0)) | .key' "$file")
 }
 
+release_pr_steps=()
+check_release_step() {
+  local file="$1" name="$2" cond keys group key
+  while IFS=$'\t' read -r cond keys; do
+    release_pr_steps+=("$name")
+    group="$(yq -r '.concurrency | (select(tag == "!!map") | .group // ""), (select(tag == "!!str"))' "$file")"
+    if [ -z "$group" ] || [[ "$group" == *github.event_name* ]]; then
+      fail "$name" "release-please opens release PRs, so serialize every run that can open or merge one: concurrency.group: release-\${{ github.ref }}, never keyed by github.event_name"
+    fi
+    if [[ "$cond" != *'!steps.pending.outputs.commit'* ]]; then
+      fail "$name" "release-please must not open a release PR while a merged one is untagged: add !steps.pending.outputs.commit to its if"
+    fi
+    for key in target-branch config-file manifest-file release-as; do
+      if grep -qxF "$key" <<<"${keys//,/$'\n'}"; then
+        fail "$name" "drop $key from the release-please step that opens release PRs, so it uses the one canonical branch and the manifest's version"
+      fi
+    done
+  done < <(yq -o=json -I=0 '[.jobs[].steps[]?]' "$file" | jq -r '.[] | select((.uses // "") | startswith("googleapis/release-please-action@")) | select((.with // {})["skip-github-pull-request"] | tostring != "true") | [(.if // ""), ((.with // {}) | keys | join(","))] | @tsv')
+}
+
+check_release_config() {
+  local config="$repo_root/release-please-config.json"
+  if [ "${#release_pr_steps[@]}" -gt 1 ]; then
+    fail "${release_pr_steps[*]}" "release-please opens release PRs in ${#release_pr_steps[@]} steps; keep one and give the others skip-github-pull-request: true"
+  fi
+  if ! jq -e '(.packages | keys) == ["."] and .packages["."]["package-name"] == "telar" and ([., .packages["."]] | all(has("component") or has("release-as") or has("separate-pull-requests") or has("group-pull-request-title-pattern") | not))' "$config" >/dev/null; then
+    fail "release-please-config.json" "keep one package \".\" named telar with no component, release-as, separate-pull-requests or group-pull-request-title-pattern, so release PRs use one branch and never force a version"
+  fi
+}
+
 for file in "$dir"/*.yml "$dir"/*.yaml; do
   [ -e "$file" ] || continue
   name="${file#"$repo_root"/}"
   check_triggers "$file" "$name"
   check_jobs "$file" "$name"
+  check_release_step "$file" "$name"
   if every_pull_request "$file"; then
     check_docs_skip "$file" "$name"
   fi
 done
+check_release_config
 
 if [ "$failed" -ne 0 ]; then
   exit 1
