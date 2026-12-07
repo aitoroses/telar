@@ -288,23 +288,26 @@ pub(super) fn children_need_met(
             continue;
         }
         matched = matched.saturating_add(1);
-        let ok = match condition {
-            ChildrenCondition::Ended => matches!(
-                child.snapshot.phase,
-                CasePhase::Closed | CasePhase::Cancelled
-            ),
-            ChildrenCondition::State(st) => {
-                child.snapshot.phase == CasePhase::Open && &child.snapshot.state == st
-            }
-            ChildrenCondition::EndedIn(fs) => {
-                child.snapshot.phase == CasePhase::Closed && &child.snapshot.state == fs.as_state()
-            }
-        };
-        if !ok {
+        if !child_meets(child, condition) {
             return false;
         }
     }
     matched > 0 || allow_empty
+}
+
+fn child_meets(child: &CaseRecord, condition: &ChildrenCondition) -> bool {
+    match condition {
+        ChildrenCondition::Ended => matches!(
+            child.snapshot.phase,
+            CasePhase::Closed | CasePhase::Cancelled
+        ),
+        ChildrenCondition::State(st) => {
+            child.snapshot.phase == CasePhase::Open && &child.snapshot.state == st
+        }
+        ChildrenCondition::EndedIn(fs) => {
+            child.snapshot.phase == CasePhase::Closed && &child.snapshot.state == fs.as_state()
+        }
+    }
 }
 
 pub(super) fn cases_ended_met(table: &CaseTable, rec: &CaseRecord, field: &FieldName) -> bool {
@@ -341,6 +344,49 @@ pub(super) fn awaits_open_parent(table: &CaseTable, rec: &CaseRecord, need: &Par
     let parent = (rec.snapshot.parent.as_ref()).and_then(|pid| table.cases.get(pid));
     parent.is_some_and(|p| p.snapshot.phase == CasePhase::Open)
         && !parent_need_met(table, rec, need)
+}
+
+pub(super) fn parent_awaits_child(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    child: &CaseRecord,
+) -> bool {
+    let parent = (child.snapshot.parent.as_ref()).and_then(|pid| table.cases.get(pid));
+    parent.is_some_and(|parent| {
+        open_steps(artifacts, parent)
+            .filter(|step| !step_bound_blocked(parent, step))
+            .any(|step| child_blocks_children_need((parent, child), &step.needs))
+    })
+}
+
+fn child_blocks_children_need(
+    (parent, child): (&CaseRecord, &CaseRecord),
+    needs: &[NeedSpec],
+) -> bool {
+    needs.iter().any(|need| match need {
+        NeedSpec::Children {
+            protocol,
+            condition,
+            filter,
+            ..
+        } => {
+            protocol
+                .as_ref()
+                .is_none_or(|p| &child.snapshot.protocol == p)
+                && filter
+                    .as_ref()
+                    .is_none_or(|f| child_matches_filter(parent, child, f))
+                && !child_meets(child, condition)
+        }
+        NeedSpec::Any { of } => child_blocks_children_need((parent, child), of),
+        NeedSpec::Check { .. }
+        | NeedSpec::Answer { .. }
+        | NeedSpec::Authorization(_)
+        | NeedSpec::Message { .. }
+        | NeedSpec::BoundReached { .. }
+        | NeedSpec::CasesEnded { .. }
+        | NeedSpec::Parent(_) => false,
+    })
 }
 
 pub(super) fn awaits_open_case(table: &CaseTable, rec: &CaseRecord, field: &FieldName) -> bool {
