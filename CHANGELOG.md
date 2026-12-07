@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.2](https://github.com/aitoroses/telar/compare/v1.0.1...v1.0.2) (2026-12-07)
+
+
+### Bug Fixes
+
+* **release:** hold a release PR that changes the major for the User ([#434](https://github.com/aitoroses/telar/issues/434)) ([3d1c219](https://github.com/aitoroses/telar/commit/3d1c219ad219b0ac8075de702889438047f06cb9))
+
 ## [1.0.1](https://github.com/aitoroses/telar/compare/v1.0.0...v1.0.1) (2026-12-07)
 
 
