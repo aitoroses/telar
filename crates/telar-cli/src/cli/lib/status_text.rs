@@ -98,7 +98,7 @@ fn read_body(reg: &RegisteredInstance, now_ms: i64, err: &mut impl Write) -> Res
     }
     let opened = open_trail_from(
         &reg.home.trail_path_str()?,
-        TrailMode::ReadOnly,
+        TrailMode::Inspect,
         InstallationSource::None,
     )?;
     let body = body(&opened.engine, &reg.home, now_ms);
@@ -349,7 +349,7 @@ mod tests {
             .unwrap();
         }
         let path = trail.to_str().unwrap();
-        let opened = open_trail_from(path, TrailMode::ReadOnly, InstallationSource::None).unwrap();
+        let opened = open_trail_from(path, TrailMode::Inspect, InstallationSource::None).unwrap();
         let opened_at = entered_at(opened.engine.store()).unwrap()["c-000002"];
         let now_ms = opened_at.checked_add(after_ms).unwrap();
         let item = InstanceText {

@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::io::{self, Read, Write};
 use std::rc::Rc;
 use telar_core::case::{
-    AdmittedAnswer, DebtSubject, Engine, EngineError, OpenDebt, answer_instructions,
+    AdmittedAnswer, DebtSubject, Engine, EngineError, OpenDebt, ReadScope, answer_instructions,
 };
 use telar_core::protocol::{
     CaseId, CasesSpec, DataMap, ExactJson, FieldProblems, InstallationSpec, Instructions,
@@ -18,7 +18,8 @@ use telar_core::protocol::{
 use telar_core::seat::SeatId;
 use telar_core::trail::TrailStore;
 use telar_core::world::{
-    Clock, GateError, GrantIssuer, ManualClock, PowerKind, SendGate, TimestampMs,
+    Clock, GateError, GrantIssuer, ManualClock, PowerKind, SendGate, SendInput, SendVerdict,
+    TimestampMs,
 };
 use telar_powers::clock::ClockPower;
 use telar_powers::files::GrantedSqlite;
@@ -32,6 +33,32 @@ use telar_store::sqlite::SqliteTrailStore;
 pub(super) enum TrailMode {
     ReadOnly,
     ReadWrite,
+    Inspect,
+}
+
+struct InspectGate;
+
+impl SendGate for InspectGate {
+    fn decide(
+        &mut self,
+        _input: &SendInput,
+        _read: &ReadScope<'_>,
+    ) -> Result<SendVerdict, GateError> {
+        Err(GateError::Failed {
+            message: String::from("an inspected trail sends nothing"),
+        })
+    }
+}
+
+fn mode_send_gate(
+    mode: TrailMode,
+    hook: Option<&NamespacedName>,
+    plugins: &Rc<RefCell<PluginHost>>,
+) -> Result<MaybeSendGate, GateError> {
+    match mode {
+        TrailMode::Inspect => Ok(hook.map(|_| -> Box<dyn SendGate> { Box::new(InspectGate) })),
+        TrailMode::ReadOnly | TrailMode::ReadWrite => build_send_gate(hook, plugins),
+    }
 }
 
 pub(super) struct OpenedTrail {
@@ -174,7 +201,7 @@ pub(super) fn open_trail_with(
 ) -> Result<OpenedTrail, String> {
     let (files, rel) = grant_for_path(trail_path)?;
     let db = match mode {
-        TrailMode::ReadOnly => files.open_existing_sqlite(&rel),
+        TrailMode::ReadOnly | TrailMode::Inspect => files.open_existing_sqlite(&rel),
         TrailMode::ReadWrite => files.open_existing_sqlite_rw(&rel),
     }
     .map_err(|err| format!("TRAIL_ERROR: {err}"))?;
@@ -204,7 +231,7 @@ pub(super) fn open_trail_with(
         default_validators(),
         fallback,
         (Box::new(evaluators), |hook: Option<&NamespacedName>| {
-            build_send_gate(hook, &plugins)
+            mode_send_gate(mode, hook, &plugins)
         }),
     )
     .map_err(|err| open_engine_err(&err))?
