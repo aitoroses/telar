@@ -16,7 +16,7 @@ use super::needs::case_awaited_cases;
 use super::queries::{
     AnswerNeed, DebtSubject, Listing, MessageMove, OpenDebt, OpenReceipt, compute_answer_needs,
     compute_case_debts, compute_message_moves, compute_open_receipts, compute_seat_debts,
-    compute_table_seat_view,
+    compute_spent_steps, compute_table_seat_view,
 };
 use super::replay::{ReplayedWorld, replay_entries_with, replay_from_store_with};
 use super::rule_version::RuleVersion;
@@ -26,7 +26,7 @@ use super::{
 };
 use crate::protocol::{
     CaseId, CasesSpec, CheckId, DataMap, FactId, InstallationSpec, NamespacedName, NonEmptyString,
-    ProtocolName, RoleBinding, RoleName, RulesSpec, SchemaName, ValidatorRegistry,
+    ProtocolName, RoleBinding, RoleName, RulesSpec, SchemaName, StepName, ValidatorRegistry,
 };
 use crate::seat::{
     Principal, SeatHolder, SeatId, SeatIdentity, SeatKey, SeatLabels, SeatPhase, SeatRecord,
@@ -368,6 +368,11 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             case_id,
             (&self.validators, &mut **evals),
         )
+    }
+
+    #[must_use]
+    pub fn debt_spent_steps(&self, debt: &OpenDebt) -> Option<Vec<StepName>> {
+        compute_spent_steps(self.reducer.artifacts(), self.reducer.table(), debt)
     }
 
     pub fn admission(

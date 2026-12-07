@@ -3,6 +3,7 @@ use super::admission::{
     Candidate, admit_seated, admit_unseated, message_kinds, role_labels, step_seat_label,
 };
 use super::delivery::{AckStatus, RecordedMessage};
+use super::engine_commit::{BoundOutcome, bound_outcome};
 use super::engine_ops::{answer_debts, variant_step};
 use super::needs::{
     awaits_open_case, awaits_open_parent, bound_reached_met, cases_ended_met, children_need_met,
@@ -591,6 +592,33 @@ fn candidates(listed: Option<&[String]>) -> Vec<Option<&str>> {
         || vec![None],
         |vs| vs.iter().map(|v| Some(v.as_str())).collect(),
     )
+}
+
+pub(super) fn compute_spent_steps(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    debt: &OpenDebt,
+) -> Option<Vec<StepName>> {
+    if matches!(debt.subject, DebtSubject::Message(_)) || debt.shape.is_bound_resolution() {
+        return None;
+    }
+    let rec = table.cases.get(&debt.case_id)?;
+    let spec = artifacts.get(&rec.snapshot.spec_version)?;
+    let mut steps = Vec::new();
+    for variant in candidates(debt.variants()) {
+        let (proto, step) = variant_step(spec, rec, debt.role(), variant).ok()?;
+        let first_hit = matches!(
+            bound_outcome(rec, proto, &step),
+            BoundOutcome::FirstHit { .. }
+        );
+        if first_hit || !rec.spent_loops.contains(&step.name) {
+            return None;
+        }
+        if !steps.contains(&step.name) {
+            steps.push(step.name);
+        }
+    }
+    Some(steps)
 }
 
 pub(super) fn compute_answer_needs(

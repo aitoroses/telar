@@ -650,4 +650,93 @@ mod tests {
         h.telar().args(["host", "--once"]).assert().code(0);
         assert_eq!(stuck_lines(&h).len(), 1);
     }
+
+    const SPENT_INST: &str = concat!(
+        "import { answer, bound, check, contract, defineClass, defineInstallation, defineObserver, fields, installation, openChild, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "const w = role(\"worker\", { view: \"all\" });\n",
+        "const ops = defineClass(\"ops\", { authorized: [w] });\n",
+        "const pr = contract(\"pr\", { repo: t.string({ nonEmpty: true }) });\n",
+        "const act = contract(\"act\", t.union({ Escalate: {}, Close: {} }, { tag: \"kind\" }));\n",
+        "const params: StandardSchema<{ readonly executable: string }> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => ({ value: { executable: String(Reflect.get(Object(raw), \"executable\")) } }) } };\n",
+        "const pull = defineObserver({ id: \"acme/observe/pull/1\", params, observe: ({ args, params }, powers) => {\n",
+        "  const out = powers.process({ executable: params.executable, args: [], stdin: String(args[\"repo\"]) }).stdout.trim();\n",
+        "  return out === \"none\" ? { ok: null, unobservable: \"no pull request has head\" } : { ok: null };\n",
+        "} });\n",
+        "const merged = check(\"github.merged\", { input: pr, observe: { observer: \"acme/observe/pull/1\", params: { executable: \"__PULLS__\" } } });\n",
+        "const esc = protocol(\"esc\", { data: fields({}), states: [\"open\", \"closed\"], start: \"open\", final: [\"closed\"],\n",
+        "  steps: [step(\"close\", { from: \"open\", to: \"closed\", needs: [answer(w, act, [\"Close\"])] })] });\n",
+        "const data = fields({ repo: t.string({ nonEmpty: true }), n: t.string({ nonEmpty: true }) });\n",
+        "const work = protocol(\"work\", { data, states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [\n",
+        "  step(\"merged\", { from: \"open\", to: \"done\", needs: [merged({ repo: data.repo })] }),\n",
+        "  step(\"escalate\", { from: \"open\", to: \"open\", needs: [answer(w, act, [\"Escalate\"])], then: [openChild(esc, { for: w, data: {} })], bound: bound({ max: 3, onLimit: w }) })] });\n",
+        "export const acme = defineInstallation({ name: \"acme\", observers: [pull], capabilities: [\"process\"],\n",
+        "  spec: ({ name }: { readonly name: string }) => installation({ name, roles: [w], classes: [ops], root: work, protocols: [work, esc],\n",
+        "    roster: { seating: {}, bindings: { worker: { by: \"all\" } }, caps: {}, grants: { acme: { process: [{ executable: \"__PULLS__\", args: [] }] } } } }) });\n",
+        "export const { declare, call } = acme;\n",
+    );
+
+    fn pay(h: &HostHarness, case: &str, kind: &str) {
+        let seat = || {
+            let mut cmd = h.telar();
+            cmd.env("TELAR_SEAT", "obs-pull/s-000001");
+            cmd
+        };
+        let draft = seat().args(["answer", case]).assert().success();
+        let mut doc: Value = serde_json::from_slice(&draft.get_output().stdout).unwrap();
+        doc["answer"] = json!({ "kind": kind });
+        let path = h.config_dir.join(format!("answer-{case}.json"));
+        fs::write(&path, doc.to_string()).unwrap();
+        seat().args(["answer", case]).arg(&path).assert().success();
+    }
+
+    #[test]
+    fn a_case_left_only_with_a_spent_escalation_and_an_unobservable_check_is_stuck() {
+        let h = HostHarness::new("host-obs-spent");
+        let pulls = h.config_dir.join("pulls.sh");
+        let dir = h.config_dir.display().to_string();
+        write_exec(&pulls, &format!("#!/bin/sh\ncat \"{dir}/mode-$(cat)\"\n"));
+        pull_mode(&h, "api", "none");
+        pull_mode(&h, "web", "open");
+        let inst = SPENT_INST.replace("__PULLS__", &pulls.display().to_string());
+        fs::write(h.config_dir.join("installation.ts"), inst).unwrap();
+        h.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let case = |repo: &str, n: &str| json!({ "kind": "open", "protocol": "work", "data": { "repo": repo, "n": n } });
+        let seat = json!({ "kind": "open", "protocol": "esc", "data": {} });
+        let cases = json!([case("api", "1"), case("api", "2"), case("web", "3"), seat]);
+        write_pull_config(&h, &cases);
+        h.telar().args(["host", "--once"]).assert().code(0);
+
+        pay(&h, "c-000001", "Escalate");
+        pay(&h, "c-000003", "Escalate");
+        assert_eq!(stuck_lines(&h), Vec::<String>::new());
+        pay(&h, "c-000005", "Close");
+        pay(&h, "c-000006", "Close");
+        h.telar().args(["host", "--once"]).assert().code(0);
+
+        assert_eq!(
+            stuck_lines(&h),
+            [
+                r#"STUCK c-000001 waits on github.merged {"repo":"api"}: no pull request has head; step escalate by worker already ran from open and left the case there"#
+            ]
+        );
+        let text = h.telar().arg("status").assert().code(0);
+        let text = String::from_utf8(text.get_output().stdout.clone()).unwrap();
+        let stuck: Vec<&str> = text
+            .lines()
+            .skip_while(|l| *l != "stuck cases")
+            .skip(1)
+            .take_while(|l| l.starts_with("  "))
+            .collect();
+        assert_eq!(stuck.len(), 1, "{text}");
+        assert!(stuck[0].contains("c-000001"), "{text}");
+        assert!(
+            stuck[0]
+                .ends_with("step escalate by worker already ran from open and left the case there"),
+            "{text}"
+        );
+        h.telar().arg("replay").assert().code(0);
+    }
 }
