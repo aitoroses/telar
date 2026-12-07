@@ -443,7 +443,7 @@
     "workEvidence": {
       "type": "object", "additionalProperties": false,
       "properties": { "refs": {"$ref": "#/$defs/evidenceRefs"}, "status": {"type": "integer", "minimum": 100, "maximum": 599}, "readings": {"$ref": "#/$defs/evidenceReadings"}, "readingsScope": {"const": "turn"} },
-      "if": {"required": ["readingsScope"]}, "then": {"required": ["readings"], "properties": {"readings": {"minProperties": 1}}}
+      "if": {"required": ["readingsScope"]}, "then": {"required": ["readings"], "properties": {"readings": {"minProperties": 1, "not": {"required": ["durationMs"]}}}}
     },
     "action-completed": {
       "type": "object", "additionalProperties": false,
