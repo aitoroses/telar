@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.0](https://github.com/aitoroses/telar/compare/v1.3.0...v1.4.0) (2026-12-07)
+
+
+### Features
+
+* **std:** a CI run that ends in startup_failure counts as a failed check after its declared restarts ([#444](https://github.com/aitoroses/telar/issues/444)) ([ee6a3d7](https://github.com/aitoroses/telar/commit/ee6a3d78d706d717a57f8381617200e105463de6))
+
 ## [1.3.0](https://github.com/aitoroses/telar/compare/v1.2.0...v1.3.0) (2026-12-07)
 
 
