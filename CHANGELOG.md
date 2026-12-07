@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.0](https://github.com/aitoroses/telar/compare/v1.0.2...v1.1.0) (2026-12-07)
+
+
+### Features
+
+* **host,std:** an observer can report a check as unobservable, and a case left only with such checks is reported stuck ([#435](https://github.com/aitoroses/telar/issues/435)) ([1e8c95d](https://github.com/aitoroses/telar/commit/1e8c95d42ce4681e36b985416ac32ca632188cf5))
+
 ## [1.0.2](https://github.com/aitoroses/telar/compare/v1.0.1...v1.0.2) (2026-12-07)
 
 
