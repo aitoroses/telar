@@ -8,8 +8,9 @@ use super::draft::{
 };
 use super::exe_watch::ExeWatch;
 use super::home::{
-    CHECK_ERRORS, CliEnv, ErrorRecord, HOST_LOCK, InstallationHome, SEAT_KEY_ERRORS,
-    check_error_key, files_for_dir, seat_key_error_key, try_lock_host_with_retry,
+    CHECK_ERRORS, CHECK_UNOBSERVABLE, CliEnv, ErrorRecord, HOST_LOCK, InstallationHome,
+    SEAT_KEY_ERRORS, Unobservable, awaited_check_key, files_for_dir, seat_key_error_key,
+    try_lock_host_with_retry,
 };
 use super::host_openings::open_initial_cases;
 use super::host_runner::{
@@ -450,25 +451,32 @@ fn observe_awaited_checks(
     err: &mut impl Write,
 ) -> Result<(), String> {
     let awaited = opened.engine.awaited_checks();
-    let mut errors = BTreeMap::new();
-    if awaited.is_empty() {
-        return home.write_errors(CHECK_ERRORS, &errors);
-    }
+    let now = opened.engine.clock_mut().now_utc_ms().as_i64();
+    let previous = home.read_unobservable(err);
+    let (mut errors, mut unobservable) = (BTreeMap::new(), BTreeMap::new());
     let mut observers = CheckObservers {
         config,
         home,
         world: None,
     };
     for item in awaited {
+        let key = awaited_check_key(&item);
         match observers.observe(&item) {
-            Ok(answer) => write_observed(opened, &item, &answer)?,
+            Ok(answer) => {
+                if let Some(why) = answer.unobservable.clone() {
+                    let since = previous.get(&key).map_or(now, |p| p.since);
+                    unobservable.insert(key, Unobservable { why, since });
+                }
+                write_observed(opened, &item, &answer)?;
+            }
             Err(rec) => {
                 drop(writeln!(err, "{}: {} ({})", rec.code, rec.message, rec.fix));
-                errors.insert(check_error_key(item.check().as_str(), item.args()), rec);
+                errors.insert(key, rec);
             }
         }
     }
-    home.write_errors(CHECK_ERRORS, &errors)
+    home.write_state_map(CHECK_UNOBSERVABLE, &unobservable)?;
+    home.write_state_map(CHECK_ERRORS, &errors)
 }
 
 fn write_observed(
@@ -526,7 +534,10 @@ impl CheckObservers<'_> {
             message: msg,
             fix: String::from("Fix the configured checks.command observer and retry."),
         })?;
-        Ok(ObserverAnswer { ok, evidence: None })
+        Ok(ObserverAnswer {
+            ok,
+            ..ObserverAnswer::pending()
+        })
     }
 }
 
@@ -542,7 +553,7 @@ fn bind_unseated_debts(
     for rec in errors.values() {
         drop(writeln!(err, "{}: {} ({})", rec.code, rec.message, rec.fix));
     }
-    home.write_errors(SEAT_KEY_ERRORS, &errors)?;
+    home.write_state_map(SEAT_KEY_ERRORS, &errors)?;
     for request in to_bind {
         drop(
             bind_configured_seat(&mut opened.engine, config, request)

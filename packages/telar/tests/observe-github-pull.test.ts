@@ -303,6 +303,21 @@ describe("githubPullObserver (telar.std/observe/github-pull/1)", () => {
       },
     });
 
+    const observeHead = (head: string, powers: WorldPowers) =>
+      githubPullObserver.observe(
+        { check: "github.merged", args: { repo: "api", head }, params: base },
+        powers,
+      );
+    expect(observeHead("222bbbb", openPowers)).toEqual({ ok: null });
+    expect(observeHead("333cccc", emptyPowers)).toEqual({
+      ok: null,
+      unobservable: "no pull request has head 333cccc in acme/api",
+    });
+    expect(observeHead("777aaaa", otherHeadPowers)).toEqual({
+      ok: null,
+      unobservable: "no pull request has head 777aaaa in acme/api",
+    });
+
     expect(
       githubPullObserver.observe(
         { check: "github.merged", args: { repo: "api", head: "444dddd" }, params: base },
@@ -507,7 +522,10 @@ describe("githubPullObserver (telar.std/observe/github-pull/1)", () => {
     expect(observeTwoPulls(direct, twoPulls.toReversed())).toEqual(
       observeTwoPulls(direct, twoPulls),
     );
-    expect(observeTwoPulls({ ...direct, base: "main" }, [releasePull])).toEqual({ ok: null });
+    expect(observeTwoPulls({ ...direct, base: "main" }, [releasePull])).toEqual({
+      ok: null,
+      unobservable: "no pull request has head abc1234 in acme/api into main",
+    });
     expect(
       observeTwoPulls(
         {

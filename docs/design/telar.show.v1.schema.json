@@ -296,7 +296,16 @@
       "properties": {
         "check": {"$ref": "#/$defs/id"},
         "args": {"type": "object"},
-        "error": {"$ref": "#/$defs/hostError"}
+        "error": {"$ref": "#/$defs/hostError"},
+        "unobservable": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["why", "since"],
+          "properties": {
+            "why": {"type": "string", "minLength": 1},
+            "since": {"type": "integer"}
+          }
+        }
       }
     },
     "unreadSeat": {

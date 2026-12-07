@@ -10,6 +10,7 @@ use thiserror::Error;
 pub struct ObserverAnswer {
     pub ok: Option<bool>,
     pub evidence: Option<Evidence>,
+    pub unobservable: Option<String>,
 }
 
 impl ObserverAnswer {
@@ -18,6 +19,7 @@ impl ObserverAnswer {
         Self {
             ok: None,
             evidence: None,
+            unobservable: None,
         }
     }
 }
@@ -29,16 +31,28 @@ pub fn parse_observer_answer(reply: &Value) -> Result<ObserverAnswer, String> {
         .map(Evidence::from_observer_wire_json)
         .transpose()
         .map_err(|e| e.to_string())?;
-    match (exact.get("ok"), evidence) {
-        (Some(ExactJson::Bool(ok)), evidence) => Ok(ObserverAnswer {
+    let unobservable = match exact.get("unobservable") {
+        None => None,
+        Some(ExactJson::String(why)) if !why.trim().is_empty() => Some(why.clone()),
+        Some(_) => return Err(String::from("unobservable must be a non-empty string")),
+    };
+    match (exact.get("ok"), evidence, unobservable) {
+        (Some(ExactJson::Bool(ok)), evidence, None) => Ok(ObserverAnswer {
             ok: Some(*ok),
             evidence: evidence.and_then(Evidence::into_non_empty),
+            unobservable: None,
         }),
-        (Some(ExactJson::Null), None) => Ok(ObserverAnswer::pending()),
-        (Some(ExactJson::Null), Some(_)) => Err(String::from(
+        (Some(ExactJson::Bool(_)), _, Some(_)) => Err(String::from(
+            "unobservable goes only with a pending answer (ok: null)",
+        )),
+        (Some(ExactJson::Null), None, unobservable) => Ok(ObserverAnswer {
+            unobservable,
+            ..ObserverAnswer::pending()
+        }),
+        (Some(ExactJson::Null), Some(_), _) => Err(String::from(
             "a pending answer (ok: null) carries no evidence",
         )),
-        (Some(_) | None, _) => Err(String::from("ok must be true, false or null")),
+        (Some(_) | None, _, _) => Err(String::from("ok must be true, false or null")),
     }
 }
 
@@ -161,5 +175,30 @@ mod tests {
                 .unwrap_err()
                 .contains("use evidence.durationMs (observers)")
         );
+    }
+
+    #[test]
+    fn parse_observer_answer_admits_unobservable_only_beside_ok_null() {
+        let why = "no pull request has head d4606e8e in acme/api";
+        let answer = parse_observer_answer(&json!({"ok": null, "unobservable": why})).unwrap();
+        assert_eq!(
+            (answer.ok, answer.unobservable.as_deref()),
+            (None, Some(why))
+        );
+        assert_eq!(
+            parse_observer_answer(&json!({"ok": null}))
+                .unwrap()
+                .unobservable,
+            None
+        );
+        for bad in [
+            json!({"ok": true, "unobservable": why}),
+            json!({"ok": false, "unobservable": why}),
+            json!({"ok": null, "unobservable": ""}),
+            json!({"ok": null, "unobservable": 7}),
+            json!({"ok": null, "unobservable": why, "evidence": {"refs": [{"kind": "pr", "id": "7"}]}}),
+        ] {
+            assert!(parse_observer_answer(&bad).is_err(), "{bad}");
+        }
     }
 }

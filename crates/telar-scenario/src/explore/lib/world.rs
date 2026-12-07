@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use telar_core::case::{
-    AnswerNeed, CasePhase, CaseSnapshot, DebtSubject, Engine, EngineError, OpenDebt, OpenReceipt,
-    ReceiptKind,
+    AnswerNeed, AwaitedCheck, CasePhase, CaseSnapshot, DebtSubject, Engine, EngineError, OpenDebt,
+    OpenReceipt, ReceiptKind,
 };
 use telar_core::protocol::{
     CaseId, CasesSpec, DataMap, NamespacedName, ProtocolName, RoleName, StateName,
@@ -262,12 +262,16 @@ pub(super) fn seatings(eng: &Eng) -> Vec<Action> {
 
 type Awaiting<'a> = BTreeMap<&'a CaseId, BTreeSet<CaseId>>;
 
-pub fn stranded_cases<S: TrailStore, C: Clock>(engine: &Engine<S, C>) -> Vec<CaseSnapshot> {
-    stranded((engine, &shown_debts(engine)))
+pub fn stranded_cases<S: TrailStore, C: Clock>(
+    engine: &Engine<S, C>,
+    unobservable: impl Fn(&AwaitedCheck) -> bool,
+) -> Vec<CaseSnapshot> {
+    stranded((engine, &shown_debts(engine)), unobservable)
 }
 
 pub(super) fn stranded<S: TrailStore, C: Clock>(
     (eng, shown): (&Engine<S, C>, &Shown),
+    unobservable: impl Fn(&AwaitedCheck) -> bool,
 ) -> Vec<CaseSnapshot> {
     let snapshots = eng.snapshots();
     let receipts = eng.open_receipts();
@@ -280,8 +284,10 @@ pub(super) fn stranded<S: TrailStore, C: Clock>(
     let held = held
         .map(OpenReceipt::case_id)
         .chain(shown.iter().map(|(_, d)| d.case_id()));
-    let alone =
-        |id: &&CaseId| !eng.message_moves(id).is_empty() || !eng.case_awaited_checks(id).is_empty();
+    let alone = |id: &&CaseId| {
+        !eng.message_moves(id).is_empty()
+            || eng.case_awaited_checks(id).iter().any(|c| !unobservable(c))
+    };
     let mut live: BTreeSet<&CaseId> = held.chain(ids().filter(alone)).collect();
     let awaiting: Awaiting<'_> = open
         .iter()

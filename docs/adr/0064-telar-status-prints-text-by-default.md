@@ -21,3 +21,7 @@ On 2026-12-07 the User ran `telar status` through a pipe and got about 20 KB of 
 - A consumer that parses `telar status` output passes `--json`. telar's own tests and packages do so in the same change. guild switches `verify-guide.sh` and `tests/host.test.ts` before it pins the release that carries this change.
 - The `VERSION` and `WAITING` columns of the `--all` table are gone. `lastPassVersion` stays in `--all --json`, and the text header shows the same version.
 - A seat holder's thread is shown in the text view only for a stuck seat. `telar status --all --json` keeps every active seat's `holder` for diagnosis.
+
+## Amended
+
+[ADR 0065](0065-a-check-with-nothing-to-observe-leaves-its-case-stuck.md) renames the deadlocked cases section to stuck cases, gives each case its reason, and lets `stranded_cases` take the checks an observer answered unobservable as no way to move (§2 and §4).
