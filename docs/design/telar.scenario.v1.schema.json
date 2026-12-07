@@ -781,7 +781,8 @@
     },
     "workEvidence": {
       "type": "object", "additionalProperties": false,
-      "properties": { "refs": { "$ref": "#/$defs/evidenceRefs" }, "status": { "type": "integer", "minimum": 100, "maximum": 599 }, "readings": { "type": "object", "additionalProperties": { "type": "number" } }, "readingsScope": { "const": "turn" } }
+      "properties": { "refs": { "$ref": "#/$defs/evidenceRefs" }, "status": { "type": "integer", "minimum": 100, "maximum": 599 }, "readings": { "type": "object", "additionalProperties": { "type": "number" } }, "readingsScope": { "const": "turn" } },
+      "if": { "required": ["readingsScope"] }, "then": { "required": ["readings"], "properties": { "readings": { "minProperties": 1 } } }
     }
   }
 }

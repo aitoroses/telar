@@ -565,7 +565,7 @@ mod tests {
     }
 
     #[test]
-    fn readings_scope_turn_is_recorded_and_kept_on_replay_and_refused_elsewhere() {
+    fn readings_scope_turn_is_recorded_and_kept_on_replay() {
         let mut eng = engine();
         let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
         let mut turn = work("w-turn");
@@ -589,6 +589,13 @@ mod tests {
             })
             .collect();
         assert_eq!(scopes, vec![ReadingsScope::Work]);
+    }
+
+    #[test]
+    fn readings_scope_is_refused_off_turn_without_readings_and_off_work() {
+        let mut eng = engine();
+        let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
+        eng.record_work(&cheap, work("w-plain")).unwrap();
         for (raw, want) in [
             (
                 r#"{"readings":{"usd":1},"readingsScope":"session"}"#,
@@ -597,6 +604,10 @@ mod tests {
             (
                 r#"{"refs":[{"kind":"url"}],"readingsScope":"turn"}"#,
                 "needs readings",
+            ),
+            (
+                r#"{"readings":{"durationMs":1},"readingsScope":"turn"}"#,
+                "cannot cover readings.durationMs",
             ),
         ] {
             let ev = parse_exact_json(raw).unwrap();
@@ -607,6 +618,16 @@ mod tests {
             });
             assert!(replay_err(&bad).contains(want));
         }
+        let before = eng.store().read_all().unwrap();
+        let mut empty = work("w-empty");
+        empty.evidence = Some(WorkEvidence {
+            status: Some(200),
+            readings_scope: Some(ReadingsScope::Work),
+            ..WorkEvidence::default()
+        });
+        let refused = eng.record_work(&cheap, empty).unwrap_err();
+        assert_eq!(refused.code(), "INVALID_EVIDENCE");
+        assert_eq!(eng.store().read_all().unwrap(), before);
         let observed = patch_fixture(
             "check-observed",
             r#"{"readings":{"usd":1},"readingsScope":"turn"}"#,

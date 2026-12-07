@@ -189,7 +189,7 @@ impl ReadingsScope {
         }
     }
 
-    pub fn parse(raw: &ExactJson, kind: &str) -> Result<Self, TrailError> {
+    pub(super) fn parse(raw: &ExactJson, kind: &str) -> Result<Self, TrailError> {
         if raw.as_str() == Some("turn") {
             return Ok(Self::Work);
         }
@@ -219,6 +219,27 @@ impl WorkEvidence {
     #[must_use]
     pub fn has_duration_ms_reading(&self) -> bool {
         self.readings.keys().any(|k| k.as_str() == DURATION_MS_KEY)
+    }
+
+    #[must_use]
+    pub fn problem(&self) -> Option<&'static str> {
+        if self.has_duration_ms_reading() {
+            return Some(
+                "evidence.readings must not carry durationMs; use evidence.durationMs (observers)",
+            );
+        }
+        self.scope_problem()
+    }
+
+    fn scope_problem(&self) -> Option<&'static str> {
+        self.readings_scope?;
+        if self.readings.is_empty() {
+            return Some("evidence.readingsScope needs readings");
+        }
+        if self.has_duration_ms_reading() {
+            return Some("evidence.readingsScope cannot cover readings.durationMs");
+        }
+        None
     }
 
     #[must_use]
@@ -277,15 +298,16 @@ fn split_readings_scope(raw: &ExactJson, kind: &str) -> Result<WorkEvidence, Tra
             format!("evidence must not carry at or durationMs ({TIME_FIX})"),
         ));
     }
-    if readings_scope.is_some() && ev.readings.is_empty() {
-        return Err(malformed(kind, "evidence.readingsScope needs readings"));
-    }
-    Ok(WorkEvidence {
+    let work = WorkEvidence {
         refs: ev.refs,
         status: ev.status,
         readings: ev.readings,
         readings_scope,
-    })
+    };
+    if let Some(problem) = work.scope_problem() {
+        return Err(malformed(kind, problem));
+    }
+    Ok(work)
 }
 
 pub(super) fn drop_legacy_duration_ms(readings: &mut Readings) {

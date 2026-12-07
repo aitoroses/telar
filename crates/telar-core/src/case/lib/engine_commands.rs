@@ -568,15 +568,9 @@ pub(super) fn record_work<S: TrailStore, C: Clock>(
         Some(seat) if seat.has_work(&work.id) => return Ok(Vec::new()),
         Some(_) => {}
     }
-    if work
-        .evidence
-        .as_ref()
-        .is_some_and(WorkEvidence::has_duration_ms_reading)
-    {
+    if let Some(problem) = work.evidence.as_ref().and_then(WorkEvidence::problem) {
         return Err(EngineError::InvalidEvidence {
-            message: String::from(
-                "evidence.readings must not carry durationMs; use evidence.durationMs (observers)",
-            ),
+            message: String::from(problem),
         });
     }
     let fact = Fact::WorkRecorded {
