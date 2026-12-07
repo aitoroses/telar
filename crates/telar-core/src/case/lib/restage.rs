@@ -10,7 +10,7 @@ use super::engine_ops::{admitted_step, parse_bound_resolution, stage_bound_answe
 use super::engine_stager::{
     HookGate, StagedBatch, Stager, StagerEval, WorldCheck, check_recipients, opened_fact,
 };
-use super::moves::stage_move;
+use super::moves::{CaseMove, stage_move};
 use super::rule_version::RuleVersion;
 use super::{CaseTable, ReplayError, WorldReducer};
 use crate::protocol::{
@@ -69,7 +69,7 @@ enum Input<'a> {
     Message(&'a Fact),
     Answer(RecordedAnswer<'a>),
     Cancel(&'a CaseId, &'a NonEmptyString),
-    Moves(Vec<&'a CaseId>),
+    Moves(Vec<CaseMove>),
 }
 
 struct RecordedAnswer<'a> {
@@ -175,10 +175,16 @@ fn recorded_cancel(rest: &[Entry]) -> Option<Input<'_>> {
 
 fn recorded_moves(rest: &[Entry]) -> Input<'_> {
     let moved = rest.iter().map_while(|e| {
-        let Fact::CaseMoved { case_id, .. } = e.fact() else {
+        let Fact::CaseMoved {
+            case_id, upcast, ..
+        } = e.fact()
+        else {
             return None;
         };
-        Some(case_id)
+        Some(CaseMove {
+            case: case_id.clone(),
+            upcast: upcast.clone(),
+        })
     });
     Input::Moves(moved.collect())
 }
@@ -376,9 +382,7 @@ fn stage_input(
         Input::Message(fact) => stage_direct_message(writer, staged, fact.clone()),
         Input::Answer(recorded) => stage_recorded_answer(writer, staged, &recorded),
         Input::Cancel(root, reason) => writer.stage_cascading_cancel(staged, root, reason),
-        Input::Moves(cases) => {
-            (cases.into_iter()).try_for_each(|case_id| stage_move(writer, staged, case_id))
-        }
+        Input::Moves(cases) => (cases.iter()).try_for_each(|mv| stage_move(writer, staged, mv)),
     }
 }
 

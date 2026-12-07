@@ -6,7 +6,7 @@ use super::runner_impl::InstallationWorld;
 use super::sources::{admit_issue, ask};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use telar_core::case::{AwaitedCheck, CasePhase, Refusal};
+use telar_core::case::{AwaitedCheck, CaseMove, CasePhase, Refusal};
 use telar_core::protocol::{
     CaseId, CasesSpec, CheckObserveDecl, DataMap, ExactJson, InstallationSpec, data_map_to_value,
 };
@@ -132,12 +132,13 @@ pub(super) fn verify_open_case_observers(
 pub(super) fn moved_check_refusals(
     module: &VerifiedModule,
     opened: &OpenedTrail,
-    (cases, next): (&[CaseId], &CasesSpec),
+    (cases, next): (&[CaseMove], &CasesSpec),
 ) -> Result<BTreeMap<CaseId, String>, String> {
     let mut guard = OpenCaseGuard { module, open: None };
     let mut refused = BTreeMap::new();
-    for case in cases {
-        for item in opened.engine.moved_awaited_checks(case, next) {
+    for mv in cases {
+        let case = &mv.case;
+        for item in opened.engine.moved_awaited_checks(mv, next) {
             let Some(observe) = item.observe() else {
                 continue;
             };

@@ -33,7 +33,7 @@ An installation's optional live `rules` sit outside both hashes so every case se
 
 A **migration** moves open [cases](01-why-telar.md#case) from the previous [version](#version) to the next, mapping each old state to a new state and each case's data to its new [schema](02-protocols-and-needs.md#schema) ([ADR 0008](../adr/0008-a-version-is-a-content-hash-and-open-cases-end-on-theirs.md)).
 
-A migration must be total or it is refused, and it is removed once no open case remains on the previous version.
+A migration must be total or it is refused, and it is removed once no open case remains on the previous version. The data half exists today: a protocol names an [upcaster](../reference/upcasters.md) that rewrites a case's data when the adopted schema rejects it, and the move records the result ([Upcasts](../reference/trail.md#upcasts)). State renames do not exist yet.
 
 ## Adoption
 

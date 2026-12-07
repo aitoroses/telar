@@ -12,7 +12,7 @@ use super::engine_errors::{
 use super::engine_ops::{run_admit_answer, run_submit_answer};
 use super::engine_stager::{HookGate, StagedBatch, Stager, StagerEval, pair_send_gate};
 use super::inbox::{SeatMessage, compute_seat_cases, compute_seat_messages};
-use super::moves::{self, MovePlan};
+use super::moves::{self, CaseMove, MovePlan};
 use super::needs::case_awaited_cases;
 use super::queries::{
     AnswerNeed, DebtSubject, Listing, MessageMove, OpenDebt, OpenReceipt, compute_answer_needs,
@@ -461,9 +461,9 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     #[must_use]
-    pub fn moved_awaited_checks(&self, case_id: &CaseId, next: &CasesSpec) -> Vec<AwaitedCheck> {
+    pub fn moved_awaited_checks(&self, mv: &CaseMove, next: &CasesSpec) -> Vec<AwaitedCheck> {
         let world = (self.reducer.artifacts(), self.reducer.table());
-        let Ok(moved) = moves::move_case(world, case_id, (next, &self.validators)) else {
+        let Ok(moved) = moves::move_case(world, mv, (next, &self.validators)) else {
             return Vec::new();
         };
         let Some(proto) = next.protocols().get(moved.snapshot.protocol()) else {
@@ -478,7 +478,12 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         )
     }
 
-    pub fn move_cases(&mut self, cases: &[CaseId]) -> Result<Vec<Entry>, EngineError> {
+    pub fn check_move(&self, mv: &CaseMove, next: &CasesSpec) -> Result<(), String> {
+        let world = (self.reducer.artifacts(), self.reducer.table());
+        moves::move_case(world, mv, (next, &self.validators)).map(drop)
+    }
+
+    pub fn move_cases(&mut self, cases: &[CaseMove]) -> Result<Vec<Entry>, EngineError> {
         engine_commands::move_cases(self, cases)
     }
 

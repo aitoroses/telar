@@ -152,6 +152,15 @@ fn preflight_spec(
         }
     }
     for (pname, proto) in cases.protocols() {
+        if let Some(upcaster) = &proto.upcaster
+            && !plugin_namespaces.contains(&upcaster.namespace())
+        {
+            out.push(UnsupportedFeature::new(
+                format!("spec.protocols.{pname}.upcaster"),
+                "protocol.upcaster",
+                format!("protocol {pname}: upcaster {upcaster} is not registered"),
+            ));
+        }
         preflight_protocol(pname, proto, cases.checks(), out);
     }
 }

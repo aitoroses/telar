@@ -51,6 +51,7 @@ Contracts and CLI surfaces for operating and extending telar.
 - [Trail](reference/trail.md)
 - [Actions](reference/actions.md)
 - [Evaluators](reference/evaluators.md)
+- [Upcasters](reference/upcasters.md)
 - [Observers](reference/observers.md)
 - [Sources](reference/sources.md)
 - [Seat runners](reference/runners.md)

@@ -9,7 +9,9 @@ use rusqlite::types::{Type, Value as SqlValue, ValueRef};
 use rusqlite::{Error as RusqliteError, Row, ToSql, params};
 use serde_json::{Map, Number, Value};
 use std::collections::BTreeSet;
-use telar_core::protocol::{CasesHash, JsonInteger, RulesSpec, parse_exact_json, sha256_hex};
+use telar_core::protocol::{
+    CaseId, CasesHash, JsonInteger, RulesSpec, parse_exact_json, sha256_hex,
+};
 use telar_core::trail::{
     Entry, Seq, StoreError, StoredEntry, StoredProvenance, StoredRulesArtifact, StoredSpecArtifact,
     TrailStore,
@@ -118,6 +120,7 @@ END;
 ";
 
 const SELECT_ALL_SQL: &str = "SELECT seq, batch_id, id, at_ms, spec_version, case_id, source, ref, method, kind, payload FROM facts ORDER BY seq ASC";
+const SELECT_CASE_SQL: &str = "SELECT seq, batch_id, id, at_ms, spec_version, case_id, source, ref, method, kind, payload FROM facts WHERE case_id = ?1 ORDER BY seq ASC";
 const SELECT_SINCE_SQL: &str = "SELECT seq, batch_id, id, at_ms, spec_version, case_id, source, ref, method, kind, payload FROM facts WHERE seq > ?1 ORDER BY seq ASC";
 const INSERT_FACT_SQL: &str = "INSERT INTO facts (batch_id, id, at_ms, spec_version, case_id, source, ref, method, kind, payload) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
 
@@ -130,6 +133,14 @@ impl SqliteTrailStore {
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let db = GrantedSqlite::open_in_memory().map_err(|err| map_files_err(&err))?;
         Self::open_granted(db)
+    }
+
+    pub fn read_case(&self, case: &CaseId) -> Result<Vec<StoredEntry>, StoreError> {
+        let raw_rows = self
+            .db
+            .query_rows(SELECT_CASE_SQL, &[&case.as_str()], map_raw_entry_row)
+            .map_err(|err| map_files_err(&err))?;
+        decode_raw_rows(raw_rows)
     }
 
     pub fn view(&self, filter: &ViewFilter<'_>) -> Result<Self, StoreError> {

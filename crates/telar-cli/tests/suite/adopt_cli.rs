@@ -78,6 +78,10 @@ mod tests {
     }
 
     fn installation_module(spec: &Value) -> String {
+        installation_module_with(spec, "[]", "")
+    }
+
+    fn installation_module_with(spec: &Value, fills: &str, calls: &str) -> String {
         format!(
             r#"export const declare = {{
   type: "declare",
@@ -85,7 +89,7 @@ mod tests {
   name: "adopt-cli-demo",
   capabilities: [],
   opens: [],
-  fills: [],
+  fills: {fills},
   wraps: [],
 }};
 export const demo = {{ config: (c) => c }};
@@ -94,6 +98,7 @@ export function call(frame) {{
   if (frame.point === "install:admit") return {{ type: "answer", id: frame.id, value: [] }};
   if (frame.point === "install:spec") return {{ type: "answer", id: frame.id, value: {spec} }};
   if (frame.point === "install:pack") return {{ type: "answer", id: frame.id, value: [] }};
+  {calls}
   return {{ type: "error", id: frame.id, code: "UNKNOWN", message: frame.point }};
 }}
 "#
@@ -357,6 +362,68 @@ export function call(frame) {{
         assert_eq!(version, v1.cases().cases_hash());
         drop(reopened);
         env.telar().arg("replay").assert().success();
+    }
+
+    const UPCASTER: &str = "adopt-cli-demo/upcaster/work/1";
+
+    fn owner_spec_with_upcaster() -> Value {
+        let mut v2 = spec_json(2, "finish-v2");
+        v2["schemas"]["empty"]["fields"] =
+            json!({"owner": {"schema": {"kind": "string", "nonEmpty": true}}});
+        v2["protocols"]["work"]["upcaster"] = json!(UPCASTER);
+        v2
+    }
+
+    #[test]
+    fn a_case_whose_data_fails_the_adopted_schema_moves_with_the_declared_upcaster() {
+        let env = AdoptEnv::new("adopt-cli-upcast");
+        let v1 = admit(&spec_json(1, "finish-v1"));
+        let (_worker, c1) = seed_v1_trail(&env.trail, v1.clone());
+        let v2_val = owner_spec_with_upcaster();
+        let fills = format!("[\"upcaster:{UPCASTER}\"]");
+        let calls = format!(
+            "if (frame.point === \"upcaster:{UPCASTER}\") {{ const a = frame.args; return {{ type: \"answer\", id: frame.id, value: {{ data: {{ ...a.data, owner: [a.case, a.protocol, a.state, a.facts[0].kind].join(\":\") }} }} }}; }}"
+        );
+        let module = installation_module_with(&v2_val, &fills, &calls);
+        fs::write(env.team.join("installation.mjs"), module).unwrap();
+        fs::write(env.team.join("telar.config.ts"), CONFIG).unwrap();
+        env.telar().arg("update").assert().success();
+        let check = env.telar().arg("check").assert().success();
+        let check_out = String::from_utf8(check.get_output().stdout.clone()).unwrap();
+        let (from, to) = (
+            v1.cases().cases_hash(),
+            admit(&v2_val).cases().cases_hash().clone(),
+        );
+        let line = format!("MOVE {c1} {from} -> {to} upcast {UPCASTER}");
+        assert!(check_out.contains(&line), "{check_out}");
+        env.telar().args(["host", "--once"]).assert().success();
+        let reopened = Engine::open_existing(
+            open_store(&env.trail),
+            ManualClock::new(TimestampMs::new(20)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), |_| Ok(None)),
+        )
+        .unwrap();
+        let snap = reopened.snapshot(&c1).unwrap();
+        assert_eq!(snap.spec_version(), &to);
+        let owner = snap.data()["owner"].to_value();
+        assert_eq!(owner, json!(format!("{c1}:work:open:case-opened")));
+        drop(reopened);
+        env.telar().arg("replay").assert().success();
+    }
+
+    #[test]
+    fn check_refuses_a_protocol_whose_upcaster_the_installation_does_not_declare() {
+        let env = AdoptEnv::new("adopt-cli-upcaster-unknown");
+        let module = installation_module(&owner_spec_with_upcaster());
+        fs::write(env.team.join("installation.mjs"), module).unwrap();
+        fs::write(env.team.join("telar.config.ts"), CONFIG).unwrap();
+        env.telar().arg("update").assert().success();
+        env.telar()
+            .arg("check")
+            .assert()
+            .failure()
+            .stderr(contains("UNKNOWN_UPCASTER"));
     }
 
     #[test]

@@ -8,6 +8,7 @@ use telar_core::case::Refusal;
 use telar_core::protocol::{
     ActionId, CheckKind, EvaluatorId, InstallationSpec, PluginEvaluatorId, is_action_id,
 };
+use telar_scenario::plugin::StdioFrame;
 use telar_std::action::renamed_action;
 
 pub(super) fn admit_seam_ids(spec: &InstallationSpec) -> Result<(), Refusal> {
@@ -82,6 +83,32 @@ pub(super) fn admit_installation_actions(
             "Declare it with defineAction and list it in defineInstallation({{ actions }}); a std action such as stdActions.gitFetch is listed the same way. Actions that run now: [{}].",
             known.join(", ")
         ),
+    ))
+}
+
+pub(super) fn admit_installation_upcasters(
+    transport: &JsTransport,
+    spec: &InstallationSpec,
+) -> Result<(), Refusal> {
+    let StdioFrame::Declare { fills, .. } = transport.declaration() else {
+        return Ok(());
+    };
+    let named = (spec.cases().protocols().iter())
+        .filter_map(|(name, proto)| Some((name, proto.upcaster.as_ref()?)));
+    let Some((protocol, missing)) = named
+        .into_iter()
+        .find(|(_, id)| !fills.contains(&format!("upcaster:{id}")))
+    else {
+        return Ok(());
+    };
+    Err(cli_refusal(
+        "UNKNOWN_UPCASTER",
+        format!(
+            "spec.protocols[{:?}].upcaster: nothing runs the upcaster {:?}",
+            protocol.as_str(),
+            missing.as_str()
+        ),
+        "Declare it with defineUpcaster and list it in defineInstallation({ upcasters }).",
     ))
 }
 

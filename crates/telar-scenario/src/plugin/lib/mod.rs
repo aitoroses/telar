@@ -16,7 +16,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::Arc;
-use telar_core::protocol::{Namespace, NamespacedName, NonEmptyString, PluginEvaluatorId};
+use telar_core::protocol::{
+    DataMap, Namespace, NamespacedName, NonEmptyString, PluginEvaluatorId, UpcasterId,
+    parse_exact_json,
+};
 use telar_core::trail::{ExtensionObservation, ExtensionPoint, InputDigest, StepIndex};
 use telar_core::world::AllowedCommand;
 use telar_powers::process::{CallDeadline, DEFAULT_CALL_TIMEOUT, ProcessError, ProcessPower};
@@ -131,6 +134,7 @@ impl RunnerOp {
 enum Fill {
     Point(ExtensionPoint),
     Evaluator(PluginEvaluatorId),
+    Upcaster(UpcasterId),
     Runner(RunnerOp),
     WorldPoint(String),
 }
@@ -146,6 +150,13 @@ impl Fill {
         if let Some(retired) = raw.strip_prefix("check:") {
             return Err(PluginError::BadDeclare {
                 message: retired_check_fill(retired),
+            });
+        }
+        if let Some(rest) = raw.strip_prefix("upcaster:") {
+            return (UpcasterId::new(rest).map(Self::Upcaster)).map_err(|err| {
+                PluginError::BadDeclare {
+                    message: err.to_string(),
+                }
             });
         }
         raw.strip_prefix("evaluator:").map_or_else(
@@ -171,7 +182,7 @@ impl Fill {
     fn parse_in(raw: &str, namespace: &Namespace) -> Result<Self, PluginError> {
         let fill = Self::parse(raw)?;
         if let Some(ns) = fill.namespace()
-            && ns != namespace
+            && ns != *namespace
         {
             return Err(PluginError::BadDeclare {
                 message: format!("fill {raw} outside granted namespace {namespace}"),
@@ -180,10 +191,11 @@ impl Fill {
         Ok(fill)
     }
 
-    const fn namespace(&self) -> Option<&Namespace> {
+    fn namespace(&self) -> Option<Namespace> {
         match self {
-            Self::Point(point) => Some(point.namespace()),
-            Self::Evaluator(id) => Some(id.namespace()),
+            Self::Point(point) => Some(point.namespace().clone()),
+            Self::Evaluator(id) => Some(id.namespace().clone()),
+            Self::Upcaster(id) => Some(id.namespace()),
             Self::Runner(_) | Self::WorldPoint(_) => None,
         }
     }
@@ -202,6 +214,7 @@ fn retired_check_fill(name: &str) -> String {
 struct CollectedFills {
     fills: BTreeSet<ExtensionPoint>,
     evaluator_fills: BTreeSet<PluginEvaluatorId>,
+    upcaster_fills: BTreeSet<UpcasterId>,
     runner_fills: BTreeSet<RunnerOp>,
     world_fills: BTreeSet<String>,
 }
@@ -212,6 +225,7 @@ fn collect_fills(
 ) -> Result<CollectedFills, PluginError> {
     let mut parsed_fills = BTreeSet::new();
     let mut evaluator_fills = BTreeSet::new();
+    let mut upcaster_fills = BTreeSet::new();
     let mut runner_fills = BTreeSet::new();
     let mut world_fills = BTreeSet::new();
     for raw_point in fills {
@@ -221,6 +235,9 @@ fn collect_fills(
             }
             Fill::Evaluator(id) => {
                 evaluator_fills.insert(id);
+            }
+            Fill::Upcaster(id) => {
+                upcaster_fills.insert(id);
             }
             Fill::Runner(op) => {
                 runner_fills.insert(op);
@@ -233,6 +250,7 @@ fn collect_fills(
     Ok(CollectedFills {
         fills: parsed_fills,
         evaluator_fills,
+        upcaster_fills,
         runner_fills,
         world_fills,
     })
@@ -244,6 +262,7 @@ pub struct DeclaredPlugin {
     name: String,
     fills: BTreeSet<ExtensionPoint>,
     evaluator_fills: BTreeSet<PluginEvaluatorId>,
+    upcaster_fills: BTreeSet<UpcasterId>,
     runner_fills: BTreeSet<RunnerOp>,
     world_fills: BTreeSet<String>,
 }
@@ -257,7 +276,7 @@ impl DeclaredPlugin {
         };
         for raw_point in fills {
             if let Some(ns) = Fill::parse(raw_point)?.namespace() {
-                return Ok(ns.clone());
+                return Ok(ns);
             }
         }
         Namespace::new(name.clone()).map_err(|err| PluginError::BadDeclare {
@@ -305,6 +324,7 @@ impl DeclaredPlugin {
         let CollectedFills {
             fills,
             evaluator_fills,
+            upcaster_fills,
             runner_fills,
             world_fills,
         } = collect_fills(&fills, expected_namespace)?;
@@ -313,6 +333,7 @@ impl DeclaredPlugin {
             name,
             fills,
             evaluator_fills,
+            upcaster_fills,
             runner_fills,
             world_fills,
         })
@@ -336,6 +357,11 @@ impl DeclaredPlugin {
     #[must_use]
     pub const fn evaluator_fills(&self) -> &BTreeSet<PluginEvaluatorId> {
         &self.evaluator_fills
+    }
+
+    #[must_use]
+    pub const fn upcaster_fills(&self) -> &BTreeSet<UpcasterId> {
+        &self.upcaster_fills
     }
 
     #[must_use]
@@ -581,17 +607,34 @@ impl PluginHost {
         args: &Value,
     ) -> Result<CheckAnswer, PluginError> {
         let name = &pinned.current();
-        let ns = name.namespace().clone();
-        self.ensure_started(&ns)?;
+        let point = format!("evaluator:{name}");
+        let filled = |declared: &DeclaredPlugin| declared.evaluator_fills().contains(name);
+        let (id, reply) = self.call_fill(name.namespace(), (point, filled), args)?;
+        decode_check_reply(&id, reply)
+    }
+
+    pub fn upcast(&mut self, upcaster: &UpcasterId, input: &Value) -> Result<DataMap, PluginError> {
+        let point = format!("upcaster:{upcaster}");
+        let filled = |declared: &DeclaredPlugin| declared.upcaster_fills().contains(upcaster);
+        let (id, reply) = self.call_fill(&upcaster.namespace(), (point, filled), input)?;
+        decode_upcast_reply(&id, reply)
+    }
+
+    fn call_fill(
+        &mut self,
+        ns: &Namespace,
+        (point, filled): (String, impl Fn(&DeclaredPlugin) -> bool),
+        args: &Value,
+    ) -> Result<(String, StdioFrame), PluginError> {
+        self.ensure_started(ns)?;
         let call_timeout = self.call_timeout;
         let plugin = self
             .live
-            .get_mut(&ns)
+            .get_mut(ns)
             .ok_or_else(|| PluginError::NotConfigured {
                 namespace: ns.as_str().to_owned(),
             })?;
-        let point = format!("evaluator:{name}");
-        if !plugin.declared.evaluator_fills().contains(name) {
+        if !filled(&plugin.declared) {
             return Err(PluginError::UnregisteredPoint {
                 point,
                 plugin: plugin.declared.name().to_owned(),
@@ -607,7 +650,7 @@ impl PluginHost {
         };
         let deadline = CallDeadline::start(call_timeout);
         let reply = plugin.transport.exchange(&call, deadline)?;
-        decode_check_reply(&id, reply)
+        Ok((id, reply))
     }
 
     pub fn declared(&mut self, ns: &Namespace) -> Result<&DeclaredPlugin, PluginError> {
@@ -784,7 +827,32 @@ pub struct CheckAnswer {
     pub evidence: Option<NonEmptyString>,
 }
 
+fn decode_upcast_reply(call_id: &str, frame: StdioFrame) -> Result<DataMap, PluginError> {
+    let value = answer_value(call_id, frame)?;
+    let data = (value.as_object())
+        .filter(|obj| obj.len() == 1)
+        .and_then(|obj| obj.get("data"))
+        .filter(|data| data.is_object())
+        .ok_or_else(|| PluginError::InvalidAnswer {
+            message: String::from("an upcaster answers { data: object }"),
+        })?;
+    let exact = parse_exact_json(&data.to_string()).map_err(|err| PluginError::InvalidAnswer {
+        message: err.to_string(),
+    })?;
+    exact
+        .as_object()
+        .cloned()
+        .ok_or_else(|| PluginError::InvalidAnswer {
+            message: String::from("an upcaster answers { data: object }"),
+        })
+}
+
 fn decode_check_reply(call_id: &str, frame: StdioFrame) -> Result<CheckAnswer, PluginError> {
+    let value = answer_value(call_id, frame)?;
+    decode_check_answer(&value).map_err(|message| PluginError::InvalidAnswer { message })
+}
+
+fn answer_value(call_id: &str, frame: StdioFrame) -> Result<Value, PluginError> {
     let invalid = |message: &str| PluginError::InvalidAnswer {
         message: message.to_owned(),
     };
@@ -809,7 +877,7 @@ fn decode_check_reply(call_id: &str, frame: StdioFrame) -> Result<CheckAnswer, P
             actual: id,
         });
     }
-    decode_check_answer(&value).map_err(|msg| invalid(&msg))
+    Ok(value)
 }
 
 const _: fn() = || {

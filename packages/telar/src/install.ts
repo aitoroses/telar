@@ -6,6 +6,13 @@ import {
   type Evaluation,
 } from "./evaluator.js";
 import {
+  UpcasterError,
+  decodeUpcast,
+  decodeUpcastInput,
+  type AnyUpcaster,
+  type Upcast,
+} from "./upcaster.js";
+import {
   QueryError,
   bindQuery,
   decodeQueryRows,
@@ -113,6 +120,7 @@ export interface DefineInstallationInput<
   readonly runners?: Runners;
   readonly sources?: Sources;
   readonly evaluators?: readonly AnyEvaluator[];
+  readonly upcasters?: readonly AnyUpcaster[];
   readonly observers?: readonly AnyObserver[];
   readonly actions?: readonly RunnableAction[];
   readonly seating?: Seating<Runners>;
@@ -212,6 +220,7 @@ interface RuntimeInstallInput {
   readonly runners?: readonly AnyRunner[];
   readonly sources?: readonly AnySource[];
   readonly evaluators?: readonly AnyEvaluator[];
+  readonly upcasters?: readonly AnyUpcaster[];
   readonly observers?: readonly AnyObserver[];
   readonly actions?: readonly RunnableAction[];
   readonly seating?: Seating<readonly AnyRunner[]>;
@@ -396,6 +405,41 @@ function evaluatorTable(
   return table;
 }
 
+const UPCASTER_POINT = "upcaster:";
+
+function upcasterTable(
+  installationName: string,
+  upcasters: readonly AnyUpcaster[],
+): ReadonlyMap<string, AnyUpcaster> {
+  const table = new Map<string, AnyUpcaster>();
+  for (const upcaster of upcasters) {
+    if (!upcaster.id.startsWith(`${installationName}/upcaster/`)) {
+      throw new UpcasterError(
+        "INVALID_UPCASTER",
+        `upcaster id ${JSON.stringify(upcaster.id)} must belong to installation ${JSON.stringify(installationName)}`,
+      );
+    }
+    if (table.has(upcaster.id)) {
+      throw new UpcasterError("INVALID_UPCASTER", `upcaster ${upcaster.id} is declared twice`);
+    }
+    table.set(upcaster.id, upcaster);
+  }
+  return table;
+}
+
+function callUpcaster(
+  upcasters: ReadonlyMap<string, AnyUpcaster>,
+  point: string,
+  args: unknown,
+): Upcast {
+  const id = point.slice(UPCASTER_POINT.length);
+  const upcaster = upcasters.get(id);
+  if (upcaster === undefined) {
+    throw new UpcasterError("UNKNOWN_UPCASTER", `no declared upcaster named ${JSON.stringify(id)}`);
+  }
+  return decodeUpcast(id, upcaster.upcast(decodeUpcastInput(id, args)));
+}
+
 function callEvaluator(
   evaluators: ReadonlyMap<string, AnyEvaluator>,
   point: string,
@@ -527,6 +571,7 @@ export function defineInstallation(
   const sourceList = Object.freeze([...(input.sources ?? [])]);
   const sources = sourceTable(sourceList);
   const evaluators = evaluatorTable(input.name, input.evaluators ?? [], fills);
+  const upcasters = upcasterTable(input.name, input.upcasters ?? []);
   const observers = observerTable(input.observers ?? []);
   const actions = actionTable(input.name, input.actions ?? []);
   const fillKeys = [
@@ -534,6 +579,7 @@ export function defineInstallation(
     ...(runners.size > 0 ? RUNNER_FILL_POINTS : []),
     ...(sources.size > 0 ? ["source:poll"] : []),
     ...[...evaluators.keys()].map((id) => `${EVALUATOR_POINT}${id}`),
+    ...[...upcasters.keys()].map((id) => `${UPCASTER_POINT}${id}`),
     ...(observers.size > 0 ? ["observer:observe"] : []),
     ...(actions.size > 0 ? ["action:run"] : []),
   ];
@@ -707,6 +753,9 @@ export function defineInstallation(
       if (point.startsWith(EVALUATOR_POINT)) {
         return { type: "answer", id, value: callEvaluator(evaluators, point, args) };
       }
+      if (point.startsWith(UPCASTER_POINT)) {
+        return { type: "answer", id, value: callUpcaster(upcasters, point, args) };
+      }
       const handler = fills[point];
       if (handler !== undefined) {
         return { type: "answer", id, value: handler(args) };
@@ -717,6 +766,7 @@ export function defineInstallation(
         err instanceof PluginCallError ||
         err instanceof ActionError ||
         err instanceof EvaluatorError ||
+        err instanceof UpcasterError ||
         err instanceof QueryError ||
         err instanceof RunnerError ||
         err instanceof SourceError ||

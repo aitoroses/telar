@@ -1,18 +1,19 @@
 #[cfg(test)]
 mod tests {
-    use core::slice;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use telar_core::case::{
-        CasePhase, DebtSubject, Engine, MoveProblem, OpenCaseRequest, ReplayError,
+        CaseMove, CasePhase, DebtSubject, Engine, MoveProblem, OpenCaseRequest, ReplayError,
         SendMessageRequest, replay_from_store,
     };
     use telar_core::protocol::{
         CaseId, CheckId, DataMap, InstallationSpec, MessageKindName, ProtocolName, RoleName,
-        StateName, StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
+        StateName, StoredInstallationSpec, UpcasterId, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::{SeatId, SeatKey};
-    use telar_core::trail::{MemoryTrailStore, StoredEntry, StoredProvenance, TrailStore};
+    use telar_core::trail::{
+        CaseUpcast, MemoryTrailStore, StoredEntry, StoredProvenance, TrailStore,
+    };
     use telar_core::world::{ManualClock, NoEvaluators, TimestampMs};
 
     type Eng = Engine<MemoryTrailStore, ManualClock>;
@@ -114,8 +115,12 @@ mod tests {
     }
 
     fn seeded() -> (Eng, SeatId, CaseId) {
+        seeded_with(v1(), &json!({}))
+    }
+
+    fn seeded_with(first: InstallationSpec, data: &Value) -> (Eng, SeatId, CaseId) {
         let mut eng = Engine::new(
-            v1(),
+            first,
             MemoryTrailStore::new(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
@@ -129,7 +134,7 @@ mod tests {
             .unwrap()
             .seat_id;
         let work = ProtocolName::new("work").unwrap();
-        let case = eng.open_case(&work, BTreeMap::new()).unwrap().case_id;
+        let case = eng.open_case(&work, json_obj(data)).unwrap().case_id;
         (eng, worker, case)
     }
 
@@ -173,7 +178,8 @@ mod tests {
         let plan = eng.plan_moves(eng.cases_spec());
         assert_eq!(plan.moves, vec![case.clone()]);
         assert_eq!(plan.pinned, Vec::new());
-        let moved = eng.move_cases(&plan.moves).unwrap();
+        let to_move: Vec<CaseMove> = plan.moves.into_iter().map(CaseMove::plain).collect();
+        let moved = eng.move_cases(&to_move).unwrap();
         assert_eq!(moved.len(), 1);
         assert_eq!(kinds(&eng, "case-moved"), 1);
         assert_eq!(eng.snapshot(&case).unwrap().spec_version(), &to);
@@ -206,7 +212,7 @@ mod tests {
         );
         assert!(problem.to_string().contains("owner"), "{problem}");
         let before = eng.store().entries().len();
-        let err = eng.move_cases(slice(&case)).unwrap_err();
+        let err = eng.move_cases(&plain(&case)).unwrap_err();
         assert_eq!(err.code(), "CASE_MOVE_REFUSED");
         assert_eq!(eng.store().entries().len(), before);
         assert_ne!(
@@ -215,8 +221,8 @@ mod tests {
         );
     }
 
-    fn slice(case: &CaseId) -> &[CaseId] {
-        slice::from_ref(case)
+    fn plain(case: &CaseId) -> [CaseMove; 1] {
+        [CaseMove::plain(case.clone())]
     }
 
     #[test]
@@ -267,48 +273,6 @@ mod tests {
     }
 
     #[test]
-    fn replay_refuses_a_forged_move_of_a_case_whose_data_fails_the_adopted_schema() {
-        let (mut eng, _worker, case) = seeded();
-        let owner = json!({"owner": {"schema": {"kind": "string", "nonEmpty": true}}});
-        let next = spec(&owner, &base_work(), &task_protocol(&["open", "done"]));
-        let (from, to) = (
-            eng.snapshot(&case).unwrap().spec_version().clone(),
-            next.cases().cases_hash().clone(),
-        );
-        eng.adopt_spec(next, None).unwrap();
-        let mut entries = eng.store().entries().to_vec();
-        let last = entries.last().unwrap();
-        let (seq, at) = (last.seq.unwrap() + 1, last.at_ms);
-        entries.push(StoredEntry {
-            seq: Some(seq),
-            batch_id: String::from("b-000099"),
-            id: String::from("f-000099"),
-            at_ms: at,
-            spec_version: to.as_str().to_owned(),
-            case_id: Some(case.as_str().to_owned()),
-            provenance: StoredProvenance {
-                source: String::from("engine"),
-                r#ref: None,
-                method: String::from("move"),
-            },
-            kind: String::from("case-moved"),
-            payload: parse_exact_json(
-                &json!({"case_id": case.as_str(), "from": from.as_str(), "to": to.as_str()})
-                    .to_string(),
-            )
-            .unwrap(),
-        });
-        let forged =
-            MemoryTrailStore::from_parts(eng.store().read_spec_artifacts().unwrap(), entries);
-        let err = replay_from_store(&forged, &ValidatorRegistry::new()).unwrap_err();
-        assert!(
-            matches!(&err, ReplayError::InvalidCaseMove { case_id, reason }
-                if case_id == case.as_str() && reason.contains("owner")),
-            "{err:?}"
-        );
-    }
-
-    #[test]
     fn a_move_that_enables_an_automatic_step_takes_it_in_the_same_batch() {
         let (mut eng, _worker, case) = seeded();
         let mut work = base_work();
@@ -321,7 +285,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let moved = eng.move_cases(slice(&case)).unwrap();
+        let moved = eng.move_cases(&plain(&case)).unwrap();
         let kinds: Vec<&str> = moved.iter().map(|e| e.fact().kind_str()).collect();
         assert_eq!(kinds, ["case-moved", "step-taken", "case-closed"]);
         assert_eq!(eng.snapshot(&case).unwrap().phase(), CasePhase::Closed);
@@ -433,6 +397,150 @@ mod tests {
             MoveProblem::CheckArgs {
                 check: CheckId::new("owned").unwrap()
             }
+        );
+    }
+    const UPCASTER: &str = "case-moves-test/upcaster/work/1";
+
+    fn string_field() -> Value {
+        json!({"schema": {"kind": "string", "nonEmpty": true}})
+    }
+
+    fn titled() -> InstallationSpec {
+        let title = json!({"title": string_field()});
+        spec(&title, &base_work(), &task_protocol(&["open", "done"]))
+    }
+
+    fn owned_with_upcaster(upcaster: Option<&str>) -> InstallationSpec {
+        let fields = json!({"title": string_field(), "owner": string_field()});
+        let mut work = base_work();
+        if let Some(id) = upcaster {
+            work["upcaster"] = json!(id);
+        }
+        spec(&fields, &work, &task_protocol(&["open", "done"]))
+    }
+
+    fn upcast(case: &CaseId, data: &Value) -> [CaseMove; 1] {
+        [CaseMove {
+            case: case.clone(),
+            upcast: Some(CaseUpcast {
+                upcaster: UpcasterId::new(UPCASTER).unwrap(),
+                data: json_obj(data),
+            }),
+        }]
+    }
+
+    fn adopted_owner_case() -> (Eng, CaseId) {
+        let (mut eng, _worker, case) = seeded_with(titled(), &json!({"title": "a"}));
+        eng.adopt_spec(owned_with_upcaster(Some(UPCASTER)), None)
+            .unwrap();
+        (eng, case)
+    }
+
+    fn refused_reason(eng: &mut Eng, moves: &[CaseMove]) -> String {
+        let before = eng.store().entries().len();
+        let err = eng.move_cases(moves).unwrap_err();
+        assert_eq!(err.code(), "CASE_MOVE_REFUSED");
+        assert_eq!(eng.store().entries().len(), before);
+        err.to_string()
+    }
+
+    #[test]
+    fn an_upcast_move_lands_the_upcast_data_records_it_and_replays() {
+        let (mut eng, case) = adopted_owner_case();
+        let data = json!({"title": "a", "owner": "unassigned"});
+        let moved = eng.move_cases(&upcast(&case, &data)).unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(eng.snapshot(&case).unwrap().data(), &json_obj(&data));
+        let fact = eng.store().entries().last().unwrap().payload.clone();
+        let recorded = &fact.as_object().unwrap()["upcast"];
+        assert_eq!(
+            recorded.to_value(),
+            json!({"upcaster": UPCASTER, "data": data})
+        );
+        let world = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(world.cases(), &eng.snapshots());
+    }
+
+    #[test]
+    fn an_upcast_that_leaves_the_data_invalid_is_refused() {
+        let (mut eng, case) = adopted_owner_case();
+        let reason = refused_reason(&mut eng, &upcast(&case, &json!({"title": "a"})));
+        assert!(reason.contains("owner"), "{reason}");
+    }
+
+    #[test]
+    fn an_upcast_that_changes_a_field_the_adopted_schema_accepts_is_refused() {
+        let (mut eng, case) = adopted_owner_case();
+        let data = json!({"title": "changed", "owner": "unassigned"});
+        let reason = refused_reason(&mut eng, &upcast(&case, &data));
+        assert!(reason.contains("changes field title"), "{reason}");
+    }
+
+    #[test]
+    fn an_upcast_the_adopted_protocol_does_not_declare_is_refused() {
+        let (mut eng, _worker, case) = seeded_with(titled(), &json!({"title": "a"}));
+        eng.adopt_spec(owned_with_upcaster(None), None).unwrap();
+        let data = json!({"title": "a", "owner": "unassigned"});
+        let reason = refused_reason(&mut eng, &upcast(&case, &data));
+        assert!(reason.contains("does not declare upcaster"), "{reason}");
+    }
+
+    fn forge_move(eng: &Eng, case: &CaseId, upcast: Option<Value>) -> MemoryTrailStore {
+        let mut entries = eng.store().entries().to_vec();
+        let last = entries.last().unwrap();
+        let (seq, at) = (last.seq.unwrap().checked_add(1).unwrap(), last.at_ms);
+        let to = eng.cases_spec().cases_hash().as_str().to_owned();
+        let from = eng
+            .snapshot(case)
+            .unwrap()
+            .spec_version()
+            .as_str()
+            .to_owned();
+        let mut payload = json!({"case_id": case.as_str(), "from": from, "to": to});
+        if let Some(up) = upcast {
+            payload["upcast"] = up;
+        }
+        entries.push(StoredEntry {
+            seq: Some(seq),
+            batch_id: String::from("b-000099"),
+            id: String::from("f-000099"),
+            at_ms: at,
+            spec_version: to,
+            case_id: Some(case.as_str().to_owned()),
+            provenance: StoredProvenance {
+                source: String::from("engine"),
+                r#ref: None,
+                method: String::from("move"),
+            },
+            kind: String::from("case-moved"),
+            payload: parse_exact_json(&payload.to_string()).unwrap(),
+        });
+        MemoryTrailStore::from_parts(eng.store().read_spec_artifacts().unwrap(), entries)
+    }
+
+    #[test]
+    fn replay_refuses_a_recorded_upcast_that_touches_an_accepted_field_or_stays_invalid() {
+        let (eng, case) = adopted_owner_case();
+        for data in [
+            json!({"title": "changed", "owner": "x"}),
+            json!({"title": "a"}),
+        ] {
+            let forged = forge_move(
+                &eng,
+                &case,
+                Some(json!({"upcaster": UPCASTER, "data": data})),
+            );
+            let err = replay_from_store(&forged, &ValidatorRegistry::new()).unwrap_err();
+            assert!(
+                matches!(&err, ReplayError::InvalidCaseMove { case_id, .. } if case_id == case.as_str()),
+                "{err:?}"
+            );
+        }
+        let plain = forge_move(&eng, &case, None);
+        let err = replay_from_store(&plain, &ValidatorRegistry::new()).unwrap_err();
+        assert!(
+            matches!(&err, ReplayError::InvalidCaseMove { reason, .. } if reason.contains("owner")),
+            "{err:?}"
         );
     }
 }

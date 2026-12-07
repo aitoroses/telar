@@ -11,11 +11,18 @@ use crate::protocol::{
     AckDecl, ActionId, Attempt, BoundKey, BoundLimit, CaseId, CasesHash, CheckId, ClassName,
     DataMap, ExactJson, FactId, JsonInteger, JsonNumber, MessageKindName, NonEmptyString,
     ProtocolName, RecordMode, RoleName, RosterHash, RulesHash, SchemaName, StateName, StepName,
+    UpcasterId,
 };
 use crate::seat::{SeatHolder, SeatId, SeatIdentity, SeatKey, SeatLabels};
 use crate::world::SendVerdict;
 use serde_json::Value;
 use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaseUpcast {
+    pub upcaster: UpcasterId,
+    pub data: DataMap,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageDelivery {
@@ -256,6 +263,7 @@ pub enum Fact {
         case_id: CaseId,
         from: CasesHash,
         to: CasesHash,
+        upcast: Option<CaseUpcast>,
     },
     CaseOpened {
         case_id: CaseId,

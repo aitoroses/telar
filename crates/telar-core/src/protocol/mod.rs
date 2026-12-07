@@ -18,7 +18,7 @@ pub use self::lib::{
     RosterHash, RosterSpec, SchemaName, SeatBinding, SeatField, SeatLabel, Sha256Hex, SpecHash,
     SpecProblem, SpecProblemKind, SpecVersion, StateName, StepBound, StepName, StepSpec,
     StoredInstallationSpec, StrictJsonError, TypeAnnotations, TypeSchema, TypeSchemaKind,
-    ValidatorId, ValidatorRegistry, ValueError, ValueValidator, ViewKind, ViewPolicy,
+    UpcasterId, ValidatorId, ValidatorRegistry, ValueError, ValueValidator, ViewKind, ViewPolicy,
     build_instructions, builtin_ack_schema, canonicalize_json, check_value_problems, cmp_data_map,
     cmp_exact_json, data_map_to_value, is_action_id, is_identifier, is_valid_instance_grant,
     is_valid_instance_name, parse_env_secret_ref, parse_exact_json, parse_strict_json,

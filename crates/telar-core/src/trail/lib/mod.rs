@@ -20,8 +20,8 @@ pub use self::extension::{
     ExtensionObservation, ExtensionOutcome, ExtensionOutput, ExtensionPoint, InputDigest, StepIndex,
 };
 pub use self::fact::{
-    AnswerShape, BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, MessageDelivery,
-    MessageOrigin, OpenOrigin, SourceEvent,
+    AnswerShape, BoundResolution, BoundResolutionKind, CaseUpcast, ChildEndOutcome, Fact,
+    MessageDelivery, MessageOrigin, OpenOrigin, SourceEvent,
 };
 pub use self::memory::MemoryTrailStore;
 pub use self::method::CheckMethod;
@@ -39,7 +39,7 @@ use self::rules::parse_rules_adopted;
 use self::work::parse_work_recorded;
 use crate::protocol::{
     CaseId, CasesHash, CheckId, ClassName, DataMap, ExactJson, JsonInteger, NonEmptyString,
-    ProtocolName, RoleName, RosterHash, StateName, StepName,
+    ProtocolName, RoleName, RosterHash, StateName, StepName, UpcasterId,
 };
 use crate::seat::SeatId;
 use std::collections::BTreeMap;
@@ -143,7 +143,7 @@ fn parse_adoption(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailError>
 
 fn parse_case_moved(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailError> {
     const KIND: &str = "case-moved";
-    check_allowed_fields(obj, &["case_id", "from", "to"], KIND)?;
+    check_allowed_fields(obj, &["case_id", "from", "to", "upcast"], KIND)?;
     let hash = |key| {
         CasesHash::new(req_str(obj, key, KIND)?).map_err(|err| malformed(KIND, err.to_string()))
     };
@@ -152,6 +152,18 @@ fn parse_case_moved(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailErro
             .map_err(|err| malformed(KIND, err.to_string()))?,
         from: hash("from")?,
         to: hash("to")?,
+        upcast: obj.get("upcast").map(parse_case_upcast).transpose()?,
+    })
+}
+
+fn parse_case_upcast(raw: &ExactJson) -> Result<CaseUpcast, TrailError> {
+    const KIND: &str = "case-moved";
+    let obj = (raw.as_object()).ok_or_else(|| malformed(KIND, "upcast must be an object"))?;
+    check_allowed_fields(obj, &["upcaster", "data"], KIND)?;
+    Ok(CaseUpcast {
+        upcaster: UpcasterId::new(req_str(obj, "upcaster", KIND)?)
+            .map_err(|err| malformed(KIND, err.to_string()))?,
+        data: req_data_map(obj, "data", KIND)?,
     })
 }
 

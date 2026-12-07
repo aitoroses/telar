@@ -139,6 +139,18 @@ export {
   type StdEvaluatorId,
 } from "./evaluator.js";
 export {
+  UpcasterError,
+  defineUpcaster,
+  isValidUpcasterId,
+  type AnyUpcaster,
+  type Upcast,
+  type UpcastData,
+  type UpcastFact,
+  type UpcastInput,
+  type Upcaster,
+  type UpcasterId,
+} from "./upcaster.js";
+export {
   QueryError,
   bindQuery,
   decodeQueryRows,

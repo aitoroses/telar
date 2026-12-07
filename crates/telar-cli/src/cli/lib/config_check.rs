@@ -27,6 +27,7 @@ use telar_js::VerifiedModule;
 use telar_powers::process::{CallDeadline, ExitCode};
 use telar_scenario::loader::load_scenario_from_str;
 use telar_scenario::plugin::{PluginHost, PluginSet};
+use telar_scenario::runner::prepare_moves;
 use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
 
 struct CheckedInstallation {
@@ -292,18 +293,14 @@ fn check_trail_compatibility(
     };
     let observers = verify_open_case_observers(module, &opened);
     let stuck = stuck_cases(&opened.engine, &home.read_unobservable(err));
-    let plan_moves = opened.engine.plan_moves(spec.cases());
-    let refused = moved_check_refusals(module, &opened, (&plan_moves.moves, spec.cases()));
+    let prepared = prepare_moves(&opened.engine, &opened.plugins, spec.cases());
+    let refused = moved_check_refusals(module, &opened, (&prepared.moves, spec.cases()));
     drop(close_plugins(&opened.plugins, err));
     let plan = plan.map_err(|e| ConfigFailure::Refused(e.to_refusal()))?;
     if let Some(refusal) = preflight?.or(observers?) {
         return Err(ConfigFailure::Refused(refusal));
     }
-    let moves = move_lines(
-        &opened.engine,
-        (plan_moves.moves, plan_moves.pinned),
-        (spec.cases(), &refused?),
-    );
+    let moves = move_lines(&opened.engine, prepared, (spec.cases(), &refused?));
     let stuck_lines = (stuck.into_iter())
         .filter(|s| !s.waits.is_empty())
         .map(|s| format!("STUCK {} {}", s.case, s.waits.join("; ")))

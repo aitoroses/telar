@@ -1,7 +1,7 @@
 use super::computed::{CauseField, SeatField, SeatLabel};
 use super::ids::{
     ActionId, Attempt, BoundName, CheckId, ClassName, FieldName, MessageKindName, ProtocolName,
-    RoleName, SchemaName, StateName, StepName,
+    RoleName, SchemaName, StateName, StepName, UpcasterId,
 };
 use super::jcs::{ExactJson, JsonInteger};
 use super::problems::NonEmptyVec;
@@ -677,6 +677,7 @@ pub struct ProtocolSpec {
     pub deciding_states: BTreeSet<StateName>,
     pub linked_bounds: BTreeSet<BoundKey>,
     pub acks: BTreeMap<MessageKindName, AckDecl>,
+    pub upcaster: Option<UpcasterId>,
 }
 
 impl ProtocolSpec {
