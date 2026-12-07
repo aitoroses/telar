@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/aitoroses/telar/compare/v1.1.1...v1.2.0) (2026-12-07)
+
+
+### Features
+
+* **core,cli:** an open case moves to the adopted spec version when the move is total ([#440](https://github.com/aitoroses/telar/issues/440)) ([9069569](https://github.com/aitoroses/telar/commit/906956901b3ef789a9cbf6512e6ffdf32b064e21))
+
 ## [1.1.1](https://github.com/aitoroses/telar/compare/v1.1.0...v1.1.1) (2026-12-07)
 
 
