@@ -543,4 +543,55 @@ mod tests {
             "{err:?}"
         );
     }
+
+    fn exact(raw: &str) -> DataMap {
+        parse_exact_json(raw).unwrap().as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn an_upcast_that_respells_an_accepted_number_moves_and_keeps_its_stored_spelling() {
+        let number = json!({"schema": {"kind": "number"}});
+        let v1 = spec(
+            &json!({"title": string_field(), "score": number}),
+            &base_work(),
+            &task_protocol(&["open", "done"]),
+        );
+        let mut v2_work = base_work();
+        v2_work["upcaster"] = json!(UPCASTER);
+        let v2 = spec(
+            &json!({"title": string_field(), "score": number, "owner": string_field()}),
+            &v2_work,
+            &task_protocol(&["open", "done"]),
+        );
+        let (mut eng, _worker, _plain) = seeded_with(v1, &json!({"title": "a", "score": 3}));
+        let work = ProtocolName::new("work").unwrap();
+        let scored = eng
+            .open_case(&work, exact(r#"{"title":"a","score":1e0}"#))
+            .unwrap()
+            .case_id;
+        eng.adopt_spec(v2, None).unwrap();
+        let moved_to = |data: &str| {
+            [CaseMove {
+                case: scored.clone(),
+                upcast: Some(CaseUpcast {
+                    upcaster: UpcasterId::new(UPCASTER).unwrap(),
+                    data: exact(data),
+                }),
+            }]
+        };
+        let reason = refused_reason(
+            &mut eng,
+            &moved_to(r#"{"title":"a","score":2,"owner":"x"}"#),
+        );
+        assert!(reason.contains("changes field score"), "{reason}");
+        eng.move_cases(&moved_to(r#"{"title":"a","score":1,"owner":"x"}"#))
+            .unwrap();
+        let score = eng.snapshot(&scored).unwrap().data()["score"].to_json_string();
+        assert_eq!(score, "1e0");
+        let fact = eng.store().entries().last().unwrap().payload.clone();
+        let recorded = fact.as_object().unwrap()["upcast"].to_json_string();
+        assert!(recorded.contains(r#""score":1e0"#), "{recorded}");
+        let world = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(world.cases(), &eng.snapshots());
+    }
 }

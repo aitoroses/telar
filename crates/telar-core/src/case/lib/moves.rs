@@ -6,9 +6,11 @@ use super::table_apply::{join_display, resolve_args, validate_check_observation}
 use super::{CasePhase, CaseRecord, CaseTable, ReplayError};
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, CheckId, DataMap, MessageKindName, NeedSpec, ProtocolName,
-    ProtocolSpec, RoleName, StateName, UpcasterId, ValidatorRegistry, validate_data_map,
+    ProtocolSpec, RoleName, StateName, UpcasterId, ValidatorRegistry, cmp_exact_json,
+    validate_data_map,
 };
 use crate::trail::{CaseUpcast, Fact};
+use core::cmp::Ordering;
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -395,15 +397,24 @@ fn upcast_record(
     }
     let old = &rec.snapshot.data;
     let failing = failing_fields(proto, old, adopted);
-    let touched = (old.keys().chain(up.data.keys()))
-        .find(|key| old.get(*key) != up.data.get(*key) && !failing.contains(*key));
+    let same = |key: &String| match (old.get(key), up.data.get(key)) {
+        (Some(was), Some(now)) => cmp_exact_json(was, now) == Ordering::Equal,
+        (was, now) => was.is_none() && now.is_none(),
+    };
+    let touched =
+        (old.keys().chain(up.data.keys())).find(|key| !same(key) && !failing.contains(*key));
     if let Some(field) = touched {
         return Err(MoveProblem::Upcast(UpcastProblem::Touched {
             upcaster: up.upcaster.clone(),
             field: field.clone(),
         }));
     }
-    out.snapshot.data = up.data.clone();
+    out.snapshot.data = (up.data.iter())
+        .map(|(key, now)| {
+            let kept = old.get(key).filter(|_| same(key)).unwrap_or(now);
+            (key.clone(), kept.clone())
+        })
+        .collect();
     Ok(out)
 }
 
@@ -478,8 +489,11 @@ pub(super) fn stage_move(
     let fact = Fact::CaseMoved {
         case_id: mv.case.clone(),
         from,
+        upcast: (mv.upcast.as_ref()).map(|up| CaseUpcast {
+            upcaster: up.upcaster.clone(),
+            data: moved.snapshot.data.clone(),
+        }),
         to: moved.snapshot.spec_version,
-        upcast: mv.upcast.clone(),
     };
     writer.stage(staged, MOVE_METHOD, fact)
 }

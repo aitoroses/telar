@@ -10,7 +10,7 @@ mod tests {
     use std::time::Duration;
     use telar_core::case::{DebtSubject, Engine};
     use telar_core::protocol::{
-        CaseId, InstallationSpec, ProtocolName, RoleName, StoredInstallationSpec,
+        CaseId, ExactJson, InstallationSpec, ProtocolName, RoleName, StoredInstallationSpec,
         ValidatorRegistry, parse_exact_json, sha256_bytes_hex,
     };
     use telar_core::seat::{SeatId, SeatKey};
@@ -182,6 +182,14 @@ export function call(frame) {{
     }
 
     fn seed_v1_trail(trail: &Path, v1: InstallationSpec) -> (SeatId, CaseId) {
+        seed_v1_trail_with(trail, v1, BTreeMap::new())
+    }
+
+    fn seed_v1_trail_with(
+        trail: &Path,
+        v1: InstallationSpec,
+        data: BTreeMap<String, ExactJson>,
+    ) -> (SeatId, CaseId) {
         let mut eng = Engine::new(
             v1,
             open_store(trail),
@@ -199,7 +207,7 @@ export function call(frame) {{
             .unwrap()
             .seat_id;
         let c1 = eng
-            .open_case(&ProtocolName::new("work").unwrap(), BTreeMap::new())
+            .open_case(&ProtocolName::new("work").unwrap(), data)
             .unwrap()
             .case_id;
         (worker, c1)
@@ -410,6 +418,56 @@ export function call(frame) {{
         assert_eq!(owner, json!(format!("{c1}:work:open:case-opened")));
         drop(reopened);
         env.telar().arg("replay").assert().success();
+    }
+
+    fn upcast_scored_case(tag: &str, score: &str) -> (AdoptEnv, CaseId, String) {
+        let env = AdoptEnv::new(tag);
+        let mut v1_val = spec_json(1, "finish-v1");
+        let number = json!({"schema": {"kind": "number"}});
+        v1_val["schemas"]["empty"]["fields"] = json!({"score": number});
+        let old = parse_exact_json(r#"{"score":1e0}"#).unwrap();
+        let data = old.as_object().unwrap().clone();
+        let (_worker, c1) = seed_v1_trail_with(&env.trail, admit(&v1_val), data);
+        let mut v2_val = owner_spec_with_upcaster();
+        v2_val["schemas"]["empty"]["fields"]["score"] = number;
+        let fills = format!("[\"upcaster:{UPCASTER}\"]");
+        let calls = format!(
+            "if (frame.point === \"upcaster:{UPCASTER}\") return {{ type: \"answer\", id: frame.id, value: {{ data: {{ ...frame.args.data, score: {score}, owner: \"x\" }} }} }};"
+        );
+        let module = installation_module_with(&v2_val, &fills, &calls);
+        fs::write(env.team.join("installation.mjs"), module).unwrap();
+        fs::write(env.team.join("telar.config.ts"), CONFIG).unwrap();
+        env.telar().arg("update").assert().success();
+        let check = env.telar().arg("check").assert().success();
+        let out = String::from_utf8(check.get_output().stdout.clone()).unwrap();
+        (env, c1, out)
+    }
+
+    #[test]
+    fn an_upcast_that_passes_a_number_through_moves_and_keeps_its_stored_spelling() {
+        let (env, c1, check_out) =
+            upcast_scored_case("adopt-cli-upcast-1e0", "frame.args.data.score");
+        assert!(check_out.contains(&format!("MOVE {c1}")), "{check_out}");
+        env.telar().args(["host", "--once"]).assert().success();
+        let reopened = Engine::open_existing(
+            open_store(&env.trail),
+            ManualClock::new(TimestampMs::new(20)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), |_| Ok(None)),
+        )
+        .unwrap();
+        let data = reopened.snapshot(&c1).unwrap().data();
+        assert_eq!(data["score"].to_json_string(), "1e0");
+        assert_eq!(data["owner"].to_json_string(), "\"x\"");
+        drop(reopened);
+        env.telar().arg("replay").assert().success();
+    }
+
+    #[test]
+    fn an_upcast_that_changes_an_accepted_number_stays_pinned() {
+        let (_env, c1, check_out) = upcast_scored_case("adopt-cli-upcast-score", "2");
+        let pinned = format!("PINNED {c1} upcaster {UPCASTER} changes field score");
+        assert!(check_out.contains(&pinned), "{check_out}");
     }
 
     #[test]
