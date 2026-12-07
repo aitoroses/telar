@@ -160,8 +160,13 @@ Read the host view, read-only on the trail:
 telar status
 ```
 
-```json
-{"awaitedChecks":[],"endedSeats":[],"format":"telar.show/1","hostRunning":false,"lastPassAt":1700000000000,"nextDeadline":null,"openReceipts":[],"seats":[],"stuckSeats":[],"unreadSeats":[],"unseatedDebts":[],"view":"host"}
+```text
+my-team  host paused  telar 0.23.3
+imports  ./installation.ts
+waiting on you
+  nothing
+working now
+  nothing
 ```
 
 Set `TELAR_SEAT=<name>/<seat>` to view a seat's debts, cases and messages with `telar show`, read messages with `telar read <message>`, and submit answers with `telar answer <case> [file]`.
@@ -194,7 +199,7 @@ Every verb runs from any directory. It finds its instance from `-i`/`--instance`
 | Author, debug | `telar explore --depth <n>` | Explores every world the installation's scenarios reach and prints one `telar.explore.v1` report per scenario |
 | Operator | `telar host [--all] [--once]` | Creates the installation home, reloads config changes, auto-adopts compatible `(cases, roster, rules)` versions, and runs one host loop or supervises all non-paused registered instances under `host.lock` |
 | Operator, seat | `telar replay` | Replays the installation's trail from its home |
-| Operator | `telar status [--all]` | Shows the host view, liveness (`hostRunning`, `lastPassAt`), and a stopped-host hint when work is waiting, or all registered instances with `--all`, read-only on the trail |
+| Operator | `telar status [--all]` | Shows, read-only on the trail, the host state and version, the imports, stuck seats and deadlocked cases, what waits on you and what is working now, for one instance or all registered instances with `--all`. Scripts read [its JSON form](docs/reference/cli.md#telar-status) |
 | Operator | `telar query [--all] <name> [args]` | Runs a query the installation lists (std ships `cases` and `case-story <id>`) read-only on the trail, as the seat's view under `TELAR_SEAT`, or across all registered instances with `--all` |
 | Seat | `telar show` | Shows the seat's debts, cases and messages |
 | Seat | `telar read <message>` | Prints a message and records the read |

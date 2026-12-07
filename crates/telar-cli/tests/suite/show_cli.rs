@@ -44,10 +44,10 @@ mod tests {
 
     fn show(home: &Home, seat: Option<&str>) -> Value {
         let (mut cmd, verb) = seat.map_or_else(
-            || (home.telar(), "status"),
-            |seat| (home.seat(seat), "show"),
+            || (home.telar(), &["status", "--json"][..]),
+            |seat| (home.seat(seat), &["show"][..]),
         );
-        let out = cmd.arg(verb).assert().code(0).get_output().stdout.clone();
+        let out = cmd.args(verb).assert().code(0).get_output().stdout.clone();
         let text = String::from_utf8(out).unwrap();
         let schema = parse_exact_json(SCHEMA).unwrap();
         let errors = validate_json_schema(&schema, &[], &parse_exact_json(&text).unwrap());

@@ -123,7 +123,7 @@ mod tests {
         }
 
         fn status_all(&self) -> Value {
-            self.run_json(&["status", "--all"])
+            self.run_json(&["status", "--all", "--json"])
         }
     }
 
@@ -479,7 +479,10 @@ export default installation.config({{
         fleet.run_ok(&["-i", "beta", "check"]);
         fleet.run_ok(&["-i", "beta", "update"]);
         fleet.run_ok(&["--instance", "beta", "host", "--once"]);
-        assert_eq!(fleet.run_json(&["-i", "beta", "status"])["view"], "host");
+        assert_eq!(
+            fleet.run_json(&["-i", "beta", "status", "--json"])["view"],
+            "host"
+        );
         let qr = fleet.run_json(&["--instance=beta", "query", "cases"]);
         assert_eq!(qr["rows"].as_array().unwrap().len(), 1);
         fleet.run_ok(&["-i", "beta", "replay"]);
@@ -523,6 +526,8 @@ export default installation.config({{
         }
     }
 
+    const STATUS_ALL_JSON: [&str; 3] = ["status", "--all", "--json"];
+
     #[test]
     fn cross_instance_seat_guard_allows_all_view_and_refuses_blind_and_lineage() {
         let fleet = Fleet::new("mi-seat-guard");
@@ -530,12 +535,12 @@ export default installation.config({{
         fleet.add_runner("spoke", QuerySet::StandardOnly);
         fleet.run_ok(&["host", "--all", "--once"]);
 
-        let hub_status = fleet.run_json(&["-i", "hub", "status"]);
+        let hub_status = fleet.run_json(&["-i", "hub", "status", "--json"]);
         let op_seat = format!("hub/{}", seat_id_for_role(&hub_status, "operator"));
         let lead_seat = format!("hub/{}", seat_id_for_role(&hub_status, "lead"));
         let rev_seat = format!("hub/{}", seat_id_for_role(&hub_status, "reviewer"));
 
-        let all_st = json_stdout(fleet.telar_seat(&op_seat).args(["status", "--all"]));
+        let all_st = json_stdout(fleet.telar_seat(&op_seat).args(STATUS_ALL_JSON));
         assert_eq!(
             status_entry(&all_st, "spoke")["seats"][0]["holder"]["thread"],
             "thread-spoke"
@@ -1083,7 +1088,7 @@ export default installation.config({
     fn instance_case_observer_enforces_grant_and_tracks_missing_open_fail_and_closed() {
         let (fleet, hub_dir) = setup_observer_fleet("mi-instance-case-observer");
         fleet.run_ok(&["-i", "hub", "host", "--once"]);
-        let denied = fleet.run_json(&["-i", "hub", "status"]);
+        let denied = fleet.run_json(&["-i", "hub", "status", "--json"]);
         assert_eq!(denied["awaitedChecks"][0]["error"]["code"], "GRANT_REFUSED");
 
         fs::write(
@@ -1094,14 +1099,14 @@ export default installation.config({
         fleet.telar(&hub_dir).arg("update").assert().success();
         fleet.telar(&hub_dir).arg("check").assert().success();
         fleet.run_ok(&["-i", "hub", "host", "--once"]);
-        let pending = fleet.run_json(&["-i", "hub", "status"]);
+        let pending = fleet.run_json(&["-i", "hub", "status", "--json"]);
         assert_eq!(pending["awaitedChecks"].as_array().unwrap().len(), 3);
         assert!(pending["awaitedChecks"][0].get("error").is_none());
 
         answer_spoke(&fleet, "c-000001", "Escalate");
         answer_spoke(&fleet, "c-000002", "Finish");
         fleet.run_ok(&["-i", "hub", "host", "--once"]);
-        let after = fleet.run_json(&["-i", "hub", "status"]);
+        let after = fleet.run_json(&["-i", "hub", "status", "--json"]);
         assert_eq!(after["awaitedChecks"].as_array().unwrap().len(), 1);
         assert_eq!(after["awaitedChecks"][0]["args"]["case"], "c-000099");
 
@@ -1166,7 +1171,7 @@ export default installation.config({
         fleet.add_manual("spoke", QuerySet::StandardOnly);
         fleet.run_ok(&["host", "--all", "--once"]);
         fleet.add_manual("fresh", QuerySet::StandardOnly);
-        let hub_status = fleet.run_json(&["-i", "hub", "status"]);
+        let hub_status = fleet.run_json(&["-i", "hub", "status", "--json"]);
         let op_seat = format!("hub/{}", seat_id_for_role(&hub_status, "operator"));
         let cold_cache = fleet.root.join("cold-xdg-cache");
         assert!(!cold_cache.exists());
@@ -1261,7 +1266,7 @@ export default installation.config({
 
         fs::write(&spoke_host, "{not-valid-json").unwrap();
         fleet.run_ok(&["-i", "hub", "host", "--once"]);
-        let bad_json = fleet.run_json(&["-i", "hub", "status"]);
+        let bad_json = fleet.run_json(&["-i", "hub", "status", "--json"]);
         assert_eq!(
             bad_json["awaitedChecks"][0]["error"]["code"], "INVALID_REGISTRATION",
             "{bad_json}"
@@ -1270,7 +1275,7 @@ export default installation.config({
         let mismatched = original_host.replace(r#""name": "spoke""#, r#""name": "other""#);
         fs::write(&spoke_host, mismatched).unwrap();
         fleet.run_ok(&["-i", "hub", "host", "--once"]);
-        let bad_name = fleet.run_json(&["-i", "hub", "status"]);
+        let bad_name = fleet.run_json(&["-i", "hub", "status", "--json"]);
         assert_eq!(
             bad_name["awaitedChecks"][0]["error"]["code"], "INVALID_REGISTRATION",
             "{bad_name}"
@@ -1283,7 +1288,7 @@ export default installation.config({
             let guard = ModeGuard::lock_down(spoke_share, 0o755);
             fleet.run_ok(&["-i", "hub", "host", "--once"]);
             drop(guard);
-            let bad_trail = fleet.run_json(&["-i", "hub", "status"]);
+            let bad_trail = fleet.run_json(&["-i", "hub", "status", "--json"]);
             assert_eq!(
                 bad_trail["awaitedChecks"][0]["error"]["code"], "TRAIL_ERROR",
                 "{bad_trail}"

@@ -30,19 +30,54 @@ mod tests {
             .assert()
             .success()
             .stdout("");
-        let out = home
-            .telar()
-            .arg("status")
-            .assert()
-            .success()
-            .get_output()
-            .clone();
-        let view: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(view["view"], "host");
+        let out = home.telar().arg("status").assert().success();
+        let text = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+        let first = text.lines().next().unwrap();
+        assert!(first.contains("  host stopped  telar "), "{text}");
+        assert!(text.contains("\nwaiting on you\n") && text.contains("\nworking now\n"));
+        assert_eq!(status_json(&home)["view"], "host");
         assert_eq!(
             refusal_code(home.seat("s-000001").arg("status")),
             "STATUS_NEEDS_HOST"
         );
+    }
+
+    const HOST_KEYS: [&str; 12] = [
+        "awaitedChecks",
+        "endedSeats",
+        "format",
+        "hostRunning",
+        "lastPassAt",
+        "nextDeadline",
+        "openReceipts",
+        "seats",
+        "stuckSeats",
+        "unreadSeats",
+        "unseatedDebts",
+        "view",
+    ];
+
+    const INSTANCE_KEYS: [&str; 10] = [
+        "actionableDebts",
+        "configDir",
+        "hostStatus",
+        "instance",
+        "lastPassAt",
+        "lastPassVersion",
+        "seats",
+        "standingDebts",
+        "stuckSeats",
+        "waitingDebts",
+    ];
+
+    #[test]
+    fn status_json_and_status_all_json_keep_their_keys() {
+        let home = Home::checkable("status-json-keys");
+        home.telar().args(["host", "--once"]).assert().success();
+        assert_eq!(keys(&status_json(&home)), HOST_KEYS);
+        let out = home.telar().args(["status", "--all", "--json"]).assert();
+        let all: Value = serde_json::from_slice(&out.success().get_output().stdout).unwrap();
+        assert_eq!(keys(&all["instances"][0]), INSTANCE_KEYS);
     }
 
     #[test]
@@ -72,10 +107,19 @@ mod tests {
         assert!(fs::metadata(home.state_dir().join("host.lock")).is_ok());
     }
 
+    fn keys(value: &Value) -> Vec<&str> {
+        value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect()
+    }
+
     fn status_json(home: &Home) -> Value {
         let out = home
             .telar()
-            .arg("status")
+            .args(["status", "--json"])
             .assert()
             .success()
             .get_output()

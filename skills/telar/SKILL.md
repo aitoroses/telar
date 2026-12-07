@@ -1,6 +1,6 @@
 ---
 name: telar
-description: Drive a live telar installation with the telar CLI. `telar show` prints a seat's debts, cases and messages, `telar status` prints the host's awaited checks and unseated debts, `telar read` marks a message read, `telar answer` prints a debt's draft, checks it and pays it, and `telar replay` checks the trail. Use when you hold a `TELAR_SEAT` and must find and pay your debts, when you run the host of an installation, or when you inspect its trail.
+description: Drive a live telar installation with the telar CLI. `telar show` prints a seat's debts, cases and messages, `telar status` prints what waits on you and what is stuck, deadlocked or working, `telar status --json` prints the host's awaited checks and unseated debts, `telar read` marks a message read, `telar answer` prints a debt's draft, checks it and pays it, and `telar replay` checks the trail. Use when you hold a `TELAR_SEAT` and must find and pay your debts, when you run the host of an installation, or when you inspect its trail.
 ---
 
 # Drive a live telar trail
@@ -24,10 +24,10 @@ Run these with no `TELAR_SEAT` (or from an active `view: "all"` seat for cross-i
 
 `telar host [--all] [--once]` runs one installation, or with `--all` supervises every non-paused registered installation in one loop (see [docs/reference/host.md](https://github.com/aitoroses/telar/blob/main/docs/reference/host.md)). `telar init`, `telar check` and `telar host` register an installation paused, and `telar resume [instance]` is the one way to let `telar host --all` run it. An active registration is never repointed at another checkout (`INSTANCE_ELSEWHERE`); see [Registration](https://github.com/aitoroses/telar/blob/main/docs/reference/cli.md#registration). `telar pause [instance]` and `telar resume [instance]` toggle paused state in `host.json`. `telar check [--all] [--json]` validates one installation's `telar.config.ts` and lock, or with `--all` checks every non-paused registered instance in one shot. `--once` runs one pass and prints nothing. Each instance holds its own `host.lock`, so a second single-instance host is refused with `HOST_RUNNING`.
 
-1. Show the host view, a `telar.show/1` JSON document ([schema](https://github.com/aitoroses/telar/blob/main/docs/design/telar.show.v1.schema.json)). Pass `--all` for all registered instances (TTY table or piped/`--json` `{ "instances": [...] }` including each active seat's `holder`), or `telar query --all <name> [args]` to run a declared query across all registered instances.
+1. Show the host view. `telar status` prints text for a person: the host state and telar version, the imports, stuck seats and deadlocked cases first, then what waits on you and what is working now ([format](https://github.com/aitoroses/telar/blob/main/docs/reference/cli.md#telar-status)). Pass `--all` for every registered instance. Read it as an agent with `--json`: a `telar.show/1` JSON document ([schema](https://github.com/aitoroses/telar/blob/main/docs/design/telar.show.v1.schema.json)), or with `--all --json` `{ "instances": [...] }` including each active seat's `holder`. Run `telar query --all <name> [args]` to run a declared query across all registered instances.
 
    ```sh
-   telar status
+   telar status --json
    ```
 
    - `hostRunning` and `lastPassAt`: whether `host.lock` is held and the UTC ms timestamp of the last finished pass (`null` before any pass).

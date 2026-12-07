@@ -588,7 +588,10 @@ export const call = multi.call;
         let log = fs::read_to_string(team.log()).unwrap();
         assert!(!log.contains("s-000001"), "manual seat touched: {log}");
         assert!(log.contains("END s-000002 worker ref-s-000002"), "{log}");
-        assert_eq!(json_out(&team, &["status"])["seats"], serde_json::json!([]));
+        assert_eq!(
+            json_out(&team, &["status", "--json"])["seats"],
+            serde_json::json!([])
+        );
     }
 
     #[test]
@@ -621,7 +624,7 @@ export const call = multi.call;
             .assert()
             .code(0);
 
-        let status = json_out(&team, &["status"]);
+        let status = json_out(&team, &["status", "--json"]);
         let msg_id = status["unreadSeats"][0]["messages"][0]["message"]
             .as_str()
             .unwrap()

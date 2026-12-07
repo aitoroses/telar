@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. 2026-12-05, the lane-mistakes design (telar outcomes T1 and T2). Amends the verb table of [ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md) and resolves the sender as [ADR 0051](0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md) §3 resolves a seat. §1 is built by T1 and §2 by T2.
+Amended. Accepted 2026-12-05, the lane-mistakes design (telar outcomes T1 and T2). Amends the verb table of [ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md) and resolves the sender as [ADR 0051](0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md) §3 resolves a seat. §1 is built by T1 and §2 by T2.
 
 ## Context
 
@@ -42,3 +42,7 @@ Every telar release is installed by hand, and the host keeps running the old bin
 - No role or script needs a stored thread id to reach a seat. `telar status` keeps showing the holder's thread for diagnosis.
 - `telar-core` does not change. The verb names engine code that had no verb.
 - One install path remains: `telar upgrade <version>`. The release that first carries it is installed by hand.
+
+## Amended
+
+[ADR 0064](0064-telar-status-prints-text-by-default.md) replaces the `VERSION` column of §7 with the text view's header, which shows the last pass's version; `lastPassVersion` stays in `telar status --all --json`. The holder's thread for diagnosis is in `telar status --all --json`, and the text view shows it only for a stuck seat.

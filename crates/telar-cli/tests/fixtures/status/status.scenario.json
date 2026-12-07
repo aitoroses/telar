@@ -1,0 +1,17 @@
+{
+  "format": "telar.scenario/1",
+  "id": "status/text",
+  "title": "A manual owner owes one real and one standing debt, a runner-held worker owes one real debt, and a job split into no parts is stranded",
+  "spec": "./status.spec.json",
+  "steps": [
+    {"input": {"kind": "open", "protocol": "desk", "data": {}, "as": "desk"}},
+    {"input": {"kind": "open", "protocol": "decide", "data": {}, "as": "decide"}},
+    {"input": {"kind": "open", "protocol": "task", "data": {}, "as": "task"}},
+    {"input": {"kind": "open", "protocol": "job", "data": {}, "as": "job"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "owner", "as": "o"}},
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "worker", "as": "w"}},
+    {"input": {"kind": "answer", "case": "$job", "seat": "$w", "payload": {"_tag": "None"}}},
+    {"input": {"kind": "runner-report", "seat": "$o", "report": {"ref": "m-1", "state": "idle", "holder": {"runner": "manual"}}}},
+    {"input": {"kind": "runner-report", "seat": "$w", "report": {"ref": "t-1", "state": "working", "holder": {"runner": "fake", "thread": "t-1"}}}}
+  ]
+}

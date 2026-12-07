@@ -154,7 +154,33 @@ Runs one installation continuously or one pass with `--once`, after it registers
 telar status [--all] [--json]
 ```
 
-Reads the trail read-only and prints the host view (`telar.show/1` JSON with `seats`, `awaitedChecks`, `unseatedDebts`, `unreadSeats`, `openReceipts`, `nextDeadline`, `endedSeats`, `stuckSeats`, and liveness fields). With `--all`, inspects every registered instance read-only; pass `--json` to force JSON output. See [Liveness in telar status](host.md#liveness-in-telar-status) for the liveness fields, TTY/JSON selection, and `--all` payload shape. Refuses with `STATUS_NEEDS_HOST` (single-instance under `TELAR_SEAT`), `SEAT_VIEW_REFUSED`, `NO_TRAIL`, `NO_INSTANCE`, `NO_CONFIG`, or `HOME_ERROR`. See [Debt](../learn/03-roles-seats-and-views.md#debt), [Seat](../learn/03-roles-seats-and-views.md#seat), and [View](../learn/03-roles-seats-and-views.md#view).
+Reads the trail read-only and prints a text view a person can read, on a terminal and on a pipe. With `--all`, it inspects every registered instance read-only and prints one block per instance, separated by a blank line. Pass `--json` for the documents scripts parse: the `telar.show/1` host view (`seats`, `awaitedChecks`, `unseatedDebts`, `unreadSeats`, `openReceipts`, `nextDeadline`, `endedSeats`, `stuckSeats`, and liveness fields), or with `--all` the `{ "instances": [...] }` document. See [Liveness in telar status](host.md#liveness-in-telar-status) for the liveness fields and the `--all --json` payload ([ADR 0064](../adr/0064-telar-status-prints-text-by-default.md)).
+
+```text
+acme  host stopped  telar 0.23.3
+imports  ./installation.ts, acme/team-kit@v0.24.0
+stuck seats
+  s-000002  worker  thread-w1
+deadlocked cases
+  c-000004  stall  waiting  4m ago
+waiting on you
+  c-000002  owner  done  open  4m ago
+  + 1 standing
+working now
+  worker  s-000002  c-000003  task  open  4m ago
+```
+
+Each block has these lines, in this order:
+
+- The header: the instance, its host state (`running`, `paused`, `stopped` or `error`), the telar version of its last pass (`-` before any pass), and `(cli <version>)` when this binary's version differs.
+- `imports`: each import pinned in `telar.lock`, with `github:` dropped, or `-` when there is none.
+- `error`: the last host error, only when there is one. An instance whose trail cannot be read shows only its header and this line.
+- `stuck seats`, only when there are any: seat, role and runner thread of each seat the host marked stuck.
+- `deadlocked cases`, only when there are any: case, protocol, state and time in state of each open case nothing can move, by the same rule as [`telar explore`](#telar-explore)'s stranded case.
+- `waiting on you`: case, role, shape, state and time in state of each waiting [debt](../learn/03-roles-seats-and-views.md#debt) that is not standing and that a seat held by the `manual` runner owes. Those seats' standing debts appear only as `+ N standing`. `nothing` when there are neither.
+- `working now`: role, seat, case, protocol, state and time in state for each seat and case where any other seat owes a waiting debt that is not standing, then each such debt no seat owes, with `-` as the seat. `nothing` when there are none.
+
+The text view shows no seat holder field other than a stuck seat's thread. Awaited checks, open receipts and unread messages are only in `--json`. Refuses with `STATUS_NEEDS_HOST` (single-instance under `TELAR_SEAT`), `SEAT_VIEW_REFUSED`, `NO_TRAIL`, `NO_INSTANCE`, `NO_CONFIG`, or `HOME_ERROR`. See [Debt](../learn/03-roles-seats-and-views.md#debt), [Seat](../learn/03-roles-seats-and-views.md#seat), and [View](../learn/03-roles-seats-and-views.md#view).
 
 ### `telar query`
 

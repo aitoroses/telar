@@ -542,7 +542,7 @@ pub(crate) mod tests {
         let status = w
             .telar()
             .env("FAKE_THREAD", "thread-1")
-            .arg("status")
+            .args(["status", "--json"])
             .assert()
             .code(0);
         let host: Value = serde_json::from_slice(&status.get_output().stdout).unwrap();
@@ -1333,9 +1333,8 @@ pub(crate) mod tests {
             w.log_text()
         );
 
-        let status: Value =
-            serde_json::from_slice(&w.telar().arg("status").assert().code(0).get_output().stdout)
-                .unwrap();
+        let out = w.telar().args(["status", "--json"]).assert().code(0);
+        let status: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
         assert_eq!(status["awaitedChecks"], json!([]), "{status}");
 
         let show: Value = serde_json::from_slice(

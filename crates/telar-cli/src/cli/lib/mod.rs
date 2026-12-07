@@ -41,6 +41,7 @@ mod send;
 mod show;
 mod sources;
 mod status_all;
+mod status_text;
 mod suite;
 mod table;
 mod typescript;

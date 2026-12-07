@@ -12,20 +12,33 @@ pub(super) const fn wants_json(format: OutputFormat, terminal: TerminalMode) -> 
 }
 
 pub(super) fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
-    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
-    for row in rows {
-        for (idx, cell) in row.iter().enumerate() {
-            if let Some(width) = widths.get_mut(idx) {
-                *width = (*width).max(cell.chars().count());
-            }
-        }
-    }
+    let widths = column_widths(headers.iter().map(|h| h.chars().count()).collect(), rows);
     let mut lines = Vec::with_capacity(rows.len().saturating_add(1));
     lines.push(format_row(headers.iter().copied(), &widths));
     for row in rows {
         lines.push(format_row(row.iter().map(String::as_str), &widths));
     }
     lines.join("\n")
+}
+
+pub(super) fn aligned_rows(rows: &[Vec<String>]) -> Vec<String> {
+    let widths = column_widths(Vec::new(), rows);
+    rows.iter()
+        .map(|row| format_row(row.iter().map(String::as_str), &widths))
+        .collect()
+}
+
+fn column_widths(mut widths: Vec<usize>, rows: &[Vec<String>]) -> Vec<usize> {
+    for row in rows {
+        for (idx, cell) in row.iter().enumerate() {
+            let count = cell.chars().count();
+            match widths.get_mut(idx) {
+                Some(width) => *width = (*width).max(count),
+                None => widths.push(count),
+            }
+        }
+    }
+    widths
 }
 
 fn format_row<'a>(cells: impl Iterator<Item = &'a str>, widths: &[usize]) -> String {

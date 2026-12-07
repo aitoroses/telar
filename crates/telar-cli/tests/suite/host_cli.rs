@@ -64,7 +64,7 @@ mod tests {
                 .stdout("");
             let out = self
                 .telar()
-                .arg("status")
+                .args(["status", "--json"])
                 .assert()
                 .code(0)
                 .get_output()
@@ -76,7 +76,7 @@ mod tests {
         fn host_show(&self) -> Value {
             let out = self
                 .telar()
-                .arg("status")
+                .args(["status", "--json"])
                 .assert()
                 .code(0)
                 .get_output()
@@ -608,7 +608,7 @@ export default {
             let out = world
                 .telar()
                 .env("PATH", &path_env)
-                .arg("status")
+                .args(["status", "--json"])
                 .assert()
                 .code(0)
                 .get_output()
@@ -1100,7 +1100,7 @@ export default {{
             cmd.assert().code(0).get_output().stdout.clone()
         };
         assert_eq!(with_home(&["host", "--once"]), b"");
-        let view = parse_and_validate_show(&with_home(&["status"]));
+        let view = parse_and_validate_show(&with_home(&["status", "--json"]));
         assert_eq!(view["unseatedDebts"], json!([]));
 
         let kickoff = world.read_log();

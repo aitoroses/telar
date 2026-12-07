@@ -40,3 +40,5 @@ A terminal gets a rendered view, and a pipe gets JSON. A refusal is `{"code","me
 [ADR 0058](0058-telar-send-and-telar-upgrade-amend-the-verb-set.md) adds `telar send <case> <file>`, a Seat verb that sends a message to a role on a case, and its manual-role sender (`--as`). It also adds `telar upgrade <version>`, the one install path for a telar release.
 
 [ADR 0059](0059-a-registration-starts-paused-and-only-resume-lets-the-host-run-it.md) makes `telar resume <instance>` the one way to let `telar host --all` run a new registration, and has `telar init`, `telar check` and `telar host` refuse to repoint an active one (`INSTANCE_ELSEWHERE`).
+
+[ADR 0064](0064-telar-status-prints-text-by-default.md) changes the output rule for `telar status`: it prints a text view on a terminal and on a pipe, and JSON only with `--json`.
