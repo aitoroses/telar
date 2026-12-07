@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.0](https://github.com/aitoroses/telar/compare/v1.2.0...v1.3.0) (2026-12-07)
+
+
+### Features
+
+* **core,cli,sdk:** an open case whose data fails the adopted schema moves with a declared upcast ([#442](https://github.com/aitoroses/telar/issues/442)) ([803e9bc](https://github.com/aitoroses/telar/commit/803e9bcfed10bb680ee47d4598bc4e5de5ba00b1))
+
 ## [1.2.0](https://github.com/aitoroses/telar/compare/v1.1.1...v1.2.0) (2026-12-07)
 
 
