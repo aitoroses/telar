@@ -45,12 +45,16 @@ mod tests {
                     {"name": "consult", "from": "open", "to": "consulting", "bound": bound,
                         "needs": [lead("Consult")], "then": []},
                     {"name": "resume", "from": "consulting", "to": "open", "needs": [{"kind": "children",
-                        "protocol": "consult", "condition": "ended", "allowEmpty": false}], "then": []}]},
-                "consult": {"states": ["asked", "withdrawn", "replied"], "start": "asked",
+                        "protocol": "consult", "condition": "state", "state": "ready", "allowEmpty": false}],
+                        "then": []}]},
+                "consult": {"states": ["asked", "ready", "withdrawn", "replied"], "start": "asked",
                     "final": ["withdrawn", "replied"], "data": "consult-data", "children": [], "steps": [
                     {"name": "withdrawn-by-asker", "from": "asked", "to": "withdrawn",
                         "needs": [need], "then": []},
-                    {"name": "reply", "from": "asked", "to": "replied", "needs": [lead("Reply")], "then": []}]}
+                    {"name": "reply", "from": "asked", "to": "ready", "needs": [lead("Reply")], "then": []},
+                    {"name": "withdrawn-when-ready", "from": "ready", "to": "withdrawn",
+                        "needs": [need], "then": []},
+                    {"name": "finish", "from": "ready", "to": "replied", "needs": [lead("Set")], "then": []}]}
             },
             "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": {}}
         })
@@ -172,6 +176,21 @@ mod tests {
         assert!(w.lead_waits(&child));
         assert!(w.eng.debts(&work).iter().all(|d| !d.is_waiting()));
         assert_eq!(w.eng.awaited_cases(&child), BTreeSet::from([work.clone()]));
+        w.replays();
+    }
+
+    #[test]
+    fn only_the_child_that_holds_the_parent_back_waits() {
+        let mut w = World::new();
+        let work = w.open("work", "none");
+        let ready = opened_consult(&w.answer(&work, "Ask", "q1"));
+        w.answer(&ready, "Reply", "q1");
+        let asked = opened_consult(&w.answer(&work, "Ask", "q1"));
+        w.answer(&work, "Consult", "q1");
+        assert_eq!(w.state(&ready), "Open ready");
+        assert_eq!(w.state(&asked), "Open asked");
+        assert!(!w.lead_waits(&ready));
+        assert!(w.lead_waits(&asked));
         w.replays();
     }
 

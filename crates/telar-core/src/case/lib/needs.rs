@@ -288,23 +288,26 @@ pub(super) fn children_need_met(
             continue;
         }
         matched = matched.saturating_add(1);
-        let ok = match condition {
-            ChildrenCondition::Ended => matches!(
-                child.snapshot.phase,
-                CasePhase::Closed | CasePhase::Cancelled
-            ),
-            ChildrenCondition::State(st) => {
-                child.snapshot.phase == CasePhase::Open && &child.snapshot.state == st
-            }
-            ChildrenCondition::EndedIn(fs) => {
-                child.snapshot.phase == CasePhase::Closed && &child.snapshot.state == fs.as_state()
-            }
-        };
-        if !ok {
+        if !child_meets(child, condition) {
             return false;
         }
     }
     matched > 0 || allow_empty
+}
+
+fn child_meets(child: &CaseRecord, condition: &ChildrenCondition) -> bool {
+    match condition {
+        ChildrenCondition::Ended => matches!(
+            child.snapshot.phase,
+            CasePhase::Closed | CasePhase::Cancelled
+        ),
+        ChildrenCondition::State(st) => {
+            child.snapshot.phase == CasePhase::Open && &child.snapshot.state == st
+        }
+        ChildrenCondition::EndedIn(fs) => {
+            child.snapshot.phase == CasePhase::Closed && &child.snapshot.state == fs.as_state()
+        }
+    }
 }
 
 pub(super) fn cases_ended_met(table: &CaseTable, rec: &CaseRecord, field: &FieldName) -> bool {
@@ -352,12 +355,11 @@ pub(super) fn parent_awaits_child(
     parent.is_some_and(|parent| {
         open_steps(artifacts, parent)
             .filter(|step| !step_bound_blocked(parent, step))
-            .any(|step| children_need_names_child(table, (parent, child), &step.needs))
+            .any(|step| child_blocks_children_need((parent, child), &step.needs))
     })
 }
 
-fn children_need_names_child(
-    table: &CaseTable,
+fn child_blocks_children_need(
     (parent, child): (&CaseRecord, &CaseRecord),
     needs: &[NeedSpec],
 ) -> bool {
@@ -366,7 +368,7 @@ fn children_need_names_child(
             protocol,
             condition,
             filter,
-            allow_empty,
+            ..
         } => {
             protocol
                 .as_ref()
@@ -374,13 +376,9 @@ fn children_need_names_child(
                 && filter
                     .as_ref()
                     .is_none_or(|f| child_matches_filter(parent, child, f))
-                && !children_need_met(
-                    table,
-                    parent,
-                    (protocol.as_ref(), condition, filter.as_ref(), *allow_empty),
-                )
+                && !child_meets(child, condition)
         }
-        NeedSpec::Any { of } => children_need_names_child(table, (parent, child), of),
+        NeedSpec::Any { of } => child_blocks_children_need((parent, child), of),
         NeedSpec::Check { .. }
         | NeedSpec::Answer { .. }
         | NeedSpec::Authorization(_)
