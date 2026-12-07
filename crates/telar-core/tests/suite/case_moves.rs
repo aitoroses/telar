@@ -414,4 +414,25 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn a_check_only_exit_whose_argument_comes_from_an_answer_keeps_the_case_pinned() {
+        let owner =
+            json!({"owner": {"schema": {"kind": "string", "nonEmpty": true}, "optional": true}});
+        let mut work = base_work();
+        work["steps"][1]["needs"] = json!([
+            {"kind": "check", "check": "owned", "args": {"owner": {"$answer": "owner"}}}
+        ]);
+        let next = spec_with(&owner, &work, &task_protocol(&["open", "done"]), |raw| {
+            raw["schemas"]["own"] = json!({"kind": "struct", "fields": {"owner": {"schema": {"kind": "string", "nonEmpty": true}}}});
+            raw["checks"] = json!({"owned": {"input": "own"}});
+        });
+        let (eng, _worker, case) = seeded();
+        assert_eq!(
+            pinned_problem(&eng, &next, &case),
+            MoveProblem::CheckArgs {
+                check: CheckId::new("owned").unwrap()
+            }
+        );
+    }
 }

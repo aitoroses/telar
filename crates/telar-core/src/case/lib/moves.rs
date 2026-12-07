@@ -5,8 +5,8 @@ use super::engine_stager::{StagedBatch, Stager};
 use super::table_apply::{join_display, resolve_args, validate_check_observation};
 use super::{CasePhase, CaseRecord, CaseTable, ReplayError};
 use crate::protocol::{
-    ArgValue, CaseId, CasesHash, CasesSpec, CheckId, MessageKindName, NeedSpec, ProtocolName,
-    ProtocolSpec, RoleName, StateName, ValidatorRegistry, validate_data_map,
+    CaseId, CasesHash, CasesSpec, CheckId, MessageKindName, NeedSpec, ProtocolName, ProtocolSpec,
+    RoleName, StateName, ValidatorRegistry, validate_data_map,
 };
 use crate::trail::Fact;
 use core::fmt;
@@ -307,17 +307,10 @@ fn check_problem(
             };
             let data = &rec.snapshot.data;
             let known = next.checks().contains_key(check);
-            let present = args.values().all(|arg| match arg {
-                ArgValue::Field(field) => data.contains_key(field),
-                ArgValue::Literal(_)
-                | ArgValue::Answer(_)
-                | ArgValue::Seat(_)
-                | ArgValue::Cause(_) => true,
-            });
-            let valid = resolve_args(args, data).is_none_or(|resolved| {
+            let valid = resolve_args(args, data).is_some_and(|resolved| {
                 validate_check_observation(next, check, &resolved, validators).is_ok()
             });
-            (!(known && present && valid)).then(|| MoveProblem::CheckArgs {
+            (!(known && valid)).then(|| MoveProblem::CheckArgs {
                 check: check.clone(),
             })
         })

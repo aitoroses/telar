@@ -161,7 +161,7 @@ A `case-moved` fact moves one open case from the spec version it ran (`from`) to
 | It still fits its open parent | `the adopted protocol does not fit parent <c>` |
 | Each open child still fits it | `open child <c> does not fit the adopted protocol` |
 | Every answer at its state resolves to an adopted step | `an answer of role <r> resolves to no adopted step` |
-| Every check its outgoing steps need is declared, every field argument is set, and the arguments validate | `check <c> args do not resolve under the adopted spec` |
+| Every check its outgoing steps need is declared, its arguments resolve from the case data alone (no unset `$field`, no `$answer`), and they validate | `check <c> args do not resolve under the adopted spec` |
 
 Replay re-checks each condition and refuses a `case-moved` whose `from` is not the case's version or whose `to` is not the adopted version. A move keeps the case's bound counts, locked and reached bounds and rule version, recomputes its bound limits from the adopted protocol, and clears its recorded check observations.
 
