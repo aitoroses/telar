@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.1.0](https://github.com/aitoroses/telar/compare/v3.0.0...v3.1.0) (2026-12-08)
+
+
+### Features
+
+* **core,spec:** add cancel-children step effect for final transitions ([#458](https://github.com/aitoroses/telar/issues/458)) ([5b3a2bf](https://github.com/aitoroses/telar/commit/5b3a2bf12415ecf66e17d958c0fbee009684f7c6))
+
 ## [3.0.0](https://github.com/aitoroses/telar/compare/v2.0.0...v3.0.0) (2026-12-08)
 
 
