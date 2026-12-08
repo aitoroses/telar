@@ -8,7 +8,7 @@ mod tests {
     use std::iter::successors;
     use std::num::NonZeroUsize;
     use std::rc::Rc;
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock, PoisonError};
     use std::{env, panic, thread};
     use telar_core::case::ReadScope;
     use telar_core::case::{
@@ -2591,21 +2591,40 @@ mod tests {
         part.iter().flat_map(|p| expand(p, seen)).collect()
     }
 
-    fn explore_workers() -> usize {
+    static EXPLORE_LOCK: Mutex<()> = Mutex::new(());
+
+    const WORKER_ENV_KEYS: [&str; 5] = [
+        "TELAR_WORKERS",
+        "TELAR_EXPLORE_WORKERS",
+        "CARGO_BUILD_JOBS",
+        "NEXTEST_TEST_THREADS",
+        "RUST_TEST_THREADS",
+    ];
+
+    fn resolve_explore_workers(
+        lookup: impl Fn(&str) -> Option<String>,
+        parallelism: usize,
+    ) -> usize {
         const DEFAULT_MAX_WORKERS: usize = 4;
+        for key in WORKER_ENV_KEYS {
+            if let Some(raw) = lookup(key)
+                && let Ok(parsed) = raw.parse::<usize>()
+                && parsed > 0
+            {
+                return parsed;
+            }
+        }
+        parallelism.clamp(1, DEFAULT_MAX_WORKERS)
+    }
+
+    fn explore_workers() -> usize {
         #[expect(
             clippy::disallowed_methods,
-            reason = "explore reads its worker cap from TELAR_EXPLORE_WORKERS"
+            reason = "explore reads its worker budget from the environment"
         )]
-        if let Ok(raw) = env::var("TELAR_EXPLORE_WORKERS")
-            && let Ok(parsed) = raw.parse::<usize>()
-            && parsed > 0
-        {
-            return parsed;
-        }
-        thread::available_parallelism()
-            .map_or(1, NonZeroUsize::get)
-            .min(DEFAULT_MAX_WORKERS)
+        let lookup = |key: &str| env::var(key).ok();
+        let parallelism = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        resolve_explore_workers(lookup, parallelism)
     }
 
     fn expand_level(frontier: &[Vec<Op>], seen: &HashSet<u64>) -> Vec<Found> {
@@ -2638,6 +2657,7 @@ mod tests {
     }
 
     fn explore(profile: Profile, depth: usize) -> Search {
+        let _guard = EXPLORE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let root = start(profile);
         let start = vec![Op::Start(profile)];
         check_replay(&root, &start);
@@ -2719,5 +2739,60 @@ mod tests {
     #[ignore = "deep run in release: just formal"]
     fn every_deeper_blind_sequence_keeps_the_engine_promises() {
         assert_reached(&explore(Profile::Blind, DEEP), BLIND_REACHED);
+    }
+
+    fn pick_workers(env: &[(&str, &str)], cores: usize) -> usize {
+        resolve_explore_workers(
+            |key| {
+                env.iter()
+                    .find_map(|(k, v)| (*k == key).then(|| (*v).to_owned()))
+            },
+            cores,
+        )
+    }
+
+    #[test]
+    fn explore_worker_budget_honours_precedence_and_ignores_non_positive_values() {
+        assert_eq!(pick_workers(&[], 18), 4);
+        assert_eq!(pick_workers(&[], 2), 2);
+        assert_eq!(pick_workers(&[], 0), 1);
+        assert_eq!(
+            pick_workers(
+                &[("TELAR_WORKERS", "2"), ("TELAR_EXPLORE_WORKERS", "6")],
+                18
+            ),
+            2
+        );
+        assert_eq!(
+            pick_workers(
+                &[("TELAR_EXPLORE_WORKERS", "6"), ("CARGO_BUILD_JOBS", "3")],
+                18
+            ),
+            6
+        );
+        assert_eq!(
+            pick_workers(
+                &[("CARGO_BUILD_JOBS", "3"), ("NEXTEST_TEST_THREADS", "5")],
+                18
+            ),
+            3
+        );
+        assert_eq!(
+            pick_workers(
+                &[
+                    ("NEXTEST_TEST_THREADS", "num-cpus"),
+                    ("RUST_TEST_THREADS", "3")
+                ],
+                18
+            ),
+            3
+        );
+        assert_eq!(
+            pick_workers(
+                &[("TELAR_WORKERS", "0"), ("NEXTEST_TEST_THREADS", "num-cpus")],
+                18
+            ),
+            4
+        );
     }
 }

@@ -224,8 +224,23 @@ fn test_refusal(message: String) -> Refusal {
     )
 }
 
+const WORKER_ENV_KEYS: [&str; 2] = ["TELAR_WORKERS", "TELAR_EXPLORE_WORKERS"];
+
+fn resolve_jobs(lookup: impl Fn(&str) -> Option<String>, parallelism: usize) -> usize {
+    for key in WORKER_ENV_KEYS {
+        if let Some(raw) = lookup(key)
+            && let Ok(parsed) = raw.parse::<usize>()
+            && parsed > 0
+        {
+            return parsed;
+        }
+    }
+    parallelism.max(1)
+}
+
 pub(super) fn default_jobs() -> usize {
-    thread::available_parallelism().map_or(1, NonZero::get)
+    let parallelism = thread::available_parallelism().map_or(1, NonZero::get);
+    resolve_jobs(super::home::read_env, parallelism)
 }
 
 pub(super) fn run_in_order(
@@ -418,7 +433,7 @@ fn same_value(left: &Value, right: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{InstallationTest, TestReport, run_in_order};
+    use super::{InstallationTest, TestReport, resolve_jobs, run_in_order};
     use serde_json::json;
     use std::sync::{Condvar, Mutex};
 
@@ -469,5 +484,43 @@ mod tests {
             .collect();
         assert_eq!(outputs(&tests, 1), expected);
         assert_eq!(outputs(&tests, 100), expected);
+    }
+
+    #[test]
+    fn default_jobs_honours_worker_budget_env_and_falls_back_to_parallelism() {
+        let pick = |pairs: &[(&str, &str)], cores: usize| {
+            resolve_jobs(
+                |key| {
+                    pairs
+                        .iter()
+                        .find_map(|(k, v)| (*k == key).then(|| (*v).to_owned()))
+                },
+                cores,
+            )
+        };
+        assert_eq!(pick(&[], 18), 18);
+        assert_eq!(pick(&[], 0), 1);
+        assert_eq!(
+            pick(
+                &[("TELAR_WORKERS", "2"), ("TELAR_EXPLORE_WORKERS", "6")],
+                18
+            ),
+            2
+        );
+        assert_eq!(pick(&[("TELAR_EXPLORE_WORKERS", "5")], 18), 5);
+        assert_eq!(
+            pick(
+                &[("TELAR_WORKERS", "0"), ("TELAR_EXPLORE_WORKERS", "3")],
+                18
+            ),
+            3
+        );
+        assert_eq!(
+            pick(
+                &[("TELAR_WORKERS", "abc"), ("TELAR_EXPLORE_WORKERS", "0")],
+                18
+            ),
+            18
+        );
     }
 }

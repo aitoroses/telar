@@ -9,5 +9,13 @@ threads-required = "num-test-threads"
 filter = "test(powers_cannot_be_constructed_without_a_grant)"
 threads-required = "num-test-threads"
 
+[[profile.default.overrides]]
+filter = "package(telar-core) & binary(formal) & test(/^explore::/)"
+threads-required = "num-test-threads"
+
 [profile.formal]
 slow-timeout = { period = "60s" }
+
+[[profile.formal.overrides]]
+filter = "package(telar-core) & binary(formal) & test(/^explore::/)"
+threads-required = "num-test-threads"

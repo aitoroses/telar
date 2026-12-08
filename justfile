@@ -11,9 +11,9 @@ fmt-check:
 lint:
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo clippy --workspace --all-targets --locked -- -D warnings
-    cargo check -p telar-core --all-targets --locked
-    cargo run --quiet --locked -p telar-source-check -- .
+    scripts/worker-budget.sh cargo clippy --workspace --all-targets --locked -- -D warnings
+    scripts/worker-budget.sh cargo check -p telar-core --all-targets --locked
+    scripts/worker-budget.sh cargo run --quiet --locked -p telar-source-check -- .
     ast-grep test --skip-snapshot-tests
     base=""
     if git rev-parse --verify --quiet "${TELAR_MAIN:-origin/main}" >/dev/null 2>&1; then
@@ -25,31 +25,32 @@ lint:
         scripts/rules.sh check
     fi
     pnpm --dir packages/telar typecheck
-    pnpm --dir packages/telar lint
+    scripts/worker-budget.sh sh -c 'pnpm --dir packages/telar lint --threads="$TELAR_EXPLORE_WORKERS"'
 
-# Explore uses TELAR_EXPLORE_WORKERS (default min(4, cores)) and one of TELAR_EXPLORE_SLOTS (default 2) locks ${TMPDIR:-/tmp}/telar-explore.lock.N.
+# Heavy recipes honour the worker budget via scripts/worker-budget.sh (TELAR_WORKERS / TELAR_EXPLORE_WORKERS, default min(4, max(1, cores / TELAR_EXPLORE_SLOTS)) locally or detected cores when CI=true) and one of TELAR_EXPLORE_SLOTS (default 2) locks ${TMPDIR:-/tmp}/telar-explore.lock.N.
 # Runs the crates changed against origin/main and their dependents; a change outside crates/ runs everything, and so does --all.
 test *args:
     #!/usr/bin/env bash
     set -euo pipefail
+    scripts/worker-budget-test.sh
     scripts/explore-lock-test.sh
     scripts/test-plan-test.sh
     scripts/release-cut-test.sh
     scripts/ci-lint-test.sh
-    scripts/test.sh {{args}}
+    scripts/worker-budget.sh scripts/test.sh {{args}}
 
-# Deep explore uses TELAR_EXPLORE_WORKERS and one of the TELAR_EXPLORE_SLOTS locks.
+# Deep explore honours scripts/worker-budget.sh and holds one of the TELAR_EXPLORE_SLOTS locks.
 formal:
     #!/usr/bin/env bash
     set -euo pipefail
     meta="$(mktemp -d)"
     trap 'rm -rf "$meta"' EXIT
-    scripts/explore-lock.sh cargo nextest run --locked --profile formal --cargo-profile release -p telar-core --run-ignored all --test formal
-    pnpm dlx tla-ts -cleanup -noGenerateSpecTE -metadir "$meta/pass" -config formal/host-nudge/HostNudge.cfg formal/host-nudge/HostNudge.tla
-    pnpm dlx tla-ts -cleanup -noGenerateSpecTE -metadir "$meta/two-mover" -config formal/host-nudge/HostNudgeTwoMover.cfg formal/host-nudge/HostNudge.tla
+    scripts/worker-budget.sh scripts/explore-lock.sh cargo nextest run --locked --profile formal --cargo-profile release -p telar-core --run-ignored all --test formal
+    pnpm dlx tla-ts -workers 1 -cleanup -noGenerateSpecTE -metadir "$meta/pass" -config formal/host-nudge/HostNudge.cfg formal/host-nudge/HostNudge.tla
+    pnpm dlx tla-ts -workers 1 -cleanup -noGenerateSpecTE -metadir "$meta/two-mover" -config formal/host-nudge/HostNudgeTwoMover.cfg formal/host-nudge/HostNudge.tla
     check_violation() {
         cfg="$1" expect="$2"
-        out="$(pnpm dlx tla-ts -cleanup -noGenerateSpecTE -metadir "$meta/$(basename "$cfg" .cfg)" -config "$cfg" formal/host-nudge/HostNudge.tla 2>&1)" && status=0 || status=$?
+        out="$(pnpm dlx tla-ts -workers 1 -cleanup -noGenerateSpecTE -metadir "$meta/$(basename "$cfg" .cfg)" -config "$cfg" formal/host-nudge/HostNudge.tla 2>&1)" && status=0 || status=$?
         [ "$status" -ne 0 ] && grep -qF -- "$expect" <<<"$out" || { echo "missed $(basename "$cfg"): wanted \"$expect\" (exit $status)"; echo "$out"; exit 1; }
         echo "caught $(basename "$cfg" .cfg): $expect"
     }
@@ -60,9 +61,9 @@ formal:
     check_violation formal/host-nudge/HostNudgeWithNonWaiting.cfg "Error: Invariant NoWakeWithoutWork is violated."
     check_violation formal/host-nudge/HostNudgeSkipTwoMover.cfg "Error: Invariant ActedWithinOnePass is violated."
 
-# Mutant runs use TELAR_EXPLORE_WORKERS and hold ${TMPDIR:-/tmp}/telar-explore.lock.
+# Mutant runs honour scripts/worker-budget.sh, serialize cargo test threads, and hold one of the TELAR_EXPLORE_SLOTS locks.
 formal-mutants *patches:
-    scripts/explore-lock.sh scripts/formal-mutants.sh {{patches}}
+    scripts/worker-budget.sh scripts/explore-lock.sh scripts/formal-mutants.sh {{patches}}
 
 watch:
     bacon test

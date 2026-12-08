@@ -83,11 +83,11 @@ lock=()
 if [ -z "$packages" ] || [[ " $packages " == *" telar-core "* ]]; then
   lock=(scripts/explore-lock.sh)
 fi
-${lock[@]+"${lock[@]}"} cargo nextest run --workspace --locked ${filter[@]+"${filter[@]}"}
-cargo test --doc --workspace --locked
+scripts/worker-budget.sh ${lock[@]+"${lock[@]}"} cargo nextest run --workspace --locked ${filter[@]+"${filter[@]}"}
+scripts/worker-budget.sh cargo test --doc --workspace --locked
 
 if [ -z "$packages" ] || [[ " $packages " == *" telar-cli "* ]]; then
-  pnpm --dir packages/telar test
+  scripts/worker-budget.sh pnpm --dir packages/telar test
   TELAR="$(jq -r .target_directory <<<"$metadata")/debug/telar"
   export TELAR
   examples/score/check.sh
