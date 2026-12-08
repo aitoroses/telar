@@ -370,7 +370,8 @@ fn check_holder(holder: &BTreeMap<String, String>) -> Result<(), String> {
     }
     match holder.get(ROTATIONS_KEY) {
         Some(value) if parse_rotations(value).is_none() => Err(format!(
-            "report.holder.{ROTATIONS_KEY} must be a decimal count without leading zeros, got {value:?}"
+            "report.holder.{ROTATIONS_KEY} must be a decimal count without leading zeros from 0 to {}, got {value:?}",
+            u64::MAX
         )),
         _ => Ok(()),
     }
@@ -530,7 +531,9 @@ mod tests {
         for bad in ["", "03", "-1", "+3", "3.0", "x", "18446744073709551616"] {
             let err = parse_runner_report(&make(bad)).unwrap_err().to_string();
             assert!(
-                err.contains("report.holder.rotations must be a decimal count"),
+                err.contains(
+                    "report.holder.rotations must be a decimal count without leading zeros from 0 to 18446744073709551615"
+                ),
                 "{bad}: {err}"
             );
         }
