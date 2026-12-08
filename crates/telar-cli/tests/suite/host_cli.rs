@@ -2403,8 +2403,8 @@ export default {{
     }
 
     #[test]
-    fn deterministic_followup_wake_failure_marks_seat_stuck_after_transient_recovery() {
-        let world = FakeWorld::new("host-followup-wake-fail-stuck");
+    fn retried_rewake_commits_rewoken_so_next_unchanged_turn_marks_stuck_without_second_rewake() {
+        let world = FakeWorld::new("host-retried-rewake-no-second-rewake");
         let spawn_fail = world.root.join("spawn-fail");
         let tell_fail = world.root.join("tell-fail");
         let runner_bin = write_failing_runner(&world, &spawn_fail, &tell_fail);
@@ -2414,24 +2414,46 @@ export default {{
         assert_eq!(run_host_once_stderr(&world), "");
         set_fake_thread(&world, "idle", 1);
         fs::write(&tell_fail, "temporary lock busy").unwrap();
-        for _ in 1..=2 {
-            assert!(run_host_once_stderr(&world).contains("temporary lock busy"));
-        }
-        assert_eq!(world.host_show()["stuckSeats"], json!([]));
+        assert!(run_host_once_stderr(&world).contains("temporary lock busy"));
 
         fs::remove_file(&tell_fail).unwrap();
         assert_eq!(run_host_once_stderr(&world), "");
         assert_eq!(world.host_show()["stuckSeats"], json!([]));
+        assert_eq!(tell_lines(&world).len(), 2);
 
         set_fake_thread(&world, "idle", 2);
+        assert_eq!(run_host_once_stderr(&world), "");
+        assert_eq!(tell_lines(&world).len(), 2);
+        let stuck = world.host_show()["stuckSeats"].clone();
+        assert_eq!(stuck.as_array().unwrap().len(), 1);
+        assert_eq!(stuck[0]["seat"], json!("s-000001"));
+        assert_eq!(stuck[0]["thread"], json!("thread-1"));
+        assert!(stuck[0].get("error").is_none(), "{stuck}");
+    }
+
+    #[test]
+    fn busy_pass_breaks_followup_wake_failure_streak_and_empty_work_clears_stuck_while_busy() {
+        let world = FakeWorld::new("host-followup-busy-streak-and-clear");
+        let spawn_fail = world.root.join("spawn-fail");
+        let tell_fail = world.root.join("tell-fail");
+        let runner_bin = write_failing_runner(&world, &spawn_fail, &tell_fail);
+        let check_bin = write_fake_checker(&world);
+        write_runner_config(&world, &runner_bin, &check_bin);
+
+        assert_eq!(run_host_once_stderr(&world), "");
+        set_fake_thread(&world, "idle", 1);
         fs::write(&tell_fail, "permanent tell failure").unwrap();
+        assert!(run_host_once_stderr(&world).contains("permanent tell failure"));
+
+        set_fake_thread(&world, "active", 1);
+        assert_eq!(run_host_once_stderr(&world), "");
+
+        set_fake_thread(&world, "idle", 1);
         let stuck =
             assert_three_failures_mark_stuck(&world, "permanent tell failure", &json!("thread-1"));
         assert_status_all_matches_stuck(&world, &stuck);
-        for _ in 4..=5 {
-            assert_eq!(run_host_once_stderr(&world), "");
-        }
-        assert_eq!(tell_lines(&world).len(), 6);
+        assert_eq!(run_host_once_stderr(&world), "");
+        assert_eq!(tell_lines(&world).len(), 4);
         let text = status_text(&world);
         assert!(
             text.contains("\nstuck seats\n  s-000001  worker  thread-1  "),
@@ -2439,5 +2461,11 @@ export default {{
         );
         assert!(text.contains("permanent tell failure"), "{text}");
         assert!(text.contains("\nworking now\n  nothing"), "{text}");
+
+        answer_empty(&world, "acme/s-000001", "c-000001");
+        set_fake_thread(&world, "active", 1);
+        assert_eq!(run_host_once_stderr(&world), "");
+        assert_eq!(world.host_show()["stuckSeats"], json!([]));
+        assert_eq!(tell_lines(&world).len(), 4);
     }
 }

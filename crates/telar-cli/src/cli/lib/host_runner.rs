@@ -18,8 +18,8 @@ use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
 use telar_std::host::{
     NudgePhase, PassOutcome, RelayRefusal, RunnerReport, RunnerState, SeatAddress, SeatCli,
     SeatRef, SeatRunnerState, SeatWork, TellKind, ThreadSnapshot, ThreadStatus, ToldRecord,
-    decide_pass, hold_ref, initial_told_record, nudge_prompt, record_report, record_wake_failure,
-    recorded_ref, start_prompt,
+    clear_wake_failure_streak, decide_pass, hold_ref, initial_told_record, nudge_prompt,
+    record_report, record_wake_failure, recorded_ref, start_prompt,
 };
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -616,18 +616,27 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
     let Some(ref_id) = seat_ref(ctx, &mut state)? else {
         return wake_initial_seat(ctx, &mut state);
     };
-    let polled = ctx
-        .registry
-        .poll(
-            &ctx.trail.engine,
-            &ctx.seat.id,
-            ctx.runner_id,
-            &PollRequest {
-                runner_ref: &ref_id,
-                options: ctx.options,
-            },
-        )
-        .map_err(SeatPassError::Runner)?;
+    let polled = match ctx.registry.poll(
+        &ctx.trail.engine,
+        &ctx.seat.id,
+        ctx.runner_id,
+        &PollRequest {
+            runner_ref: &ref_id,
+            options: ctx.options,
+        },
+    ) {
+        Ok(polled) => polled,
+        Err(e) => {
+            if let Some(cleared) = home
+                .read_told(&ctx.seat.id)?
+                .as_ref()
+                .and_then(clear_wake_failure_streak)
+            {
+                home.write_told(&cleared)?;
+            }
+            return Err(SeatPassError::Runner(e));
+        }
+    };
     record_on_trail(ctx, &polled)?;
     if !polled.answers.is_empty() {
         refresh_seat_work(ctx)?;
@@ -656,11 +665,12 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
 fn handle_wake_failure(
     ctx: &SeatPassCtx<'_>,
     prev: Option<&ToldRecord>,
-    thread: String,
-    told_turn: String,
+    (thread, told_turn): (String, String),
+    kind: TellKind,
     error: String,
 ) -> SeatPassError {
-    let record = match record_wake_failure(prev, &ctx.seat.work, thread, told_turn, &error) {
+    let record = match record_wake_failure(prev, &ctx.seat.work, (thread, told_turn), kind, &error)
+    {
         Ok(record) => record,
         Err(e) => return SeatPassError::Host(format!("HOST_ERROR: {e}")),
     };
@@ -712,8 +722,8 @@ fn apply_pass_outcome(
                     handle_wake_failure(
                         ctx,
                         prev,
-                        ref_id.to_owned(),
-                        snapshot.turn_marker.clone(),
+                        (ref_id.to_owned(), snapshot.turn_marker.clone()),
+                        kind,
                         err,
                     )
                 })?;
@@ -771,6 +781,7 @@ fn wake_initial_seat(
     {
         return Ok(());
     }
+    let kind = initial_tell_kind(&ctx.seat.work);
     let prompt = build_initial_prompt(ctx.config, &ctx.seat, &digest)?;
     let turn_before = state.completed_turns;
     let req = WakeRequest {
@@ -788,12 +799,20 @@ fn wake_initial_seat(
             handle_wake_failure(
                 ctx,
                 prev.as_ref(),
-                String::new(),
-                format!("turn:{turn_before}"),
+                (String::new(), format!("turn:{turn_before}")),
+                kind,
                 err,
             )
         })?;
     record_initial_wake(ctx, state, &report, digest, turn_before)
+}
+
+const fn initial_tell_kind(work: &SeatWork) -> TellKind {
+    if work.standing_only && work.unread.is_empty() {
+        TellKind::Standby
+    } else {
+        TellKind::Work
+    }
 }
 
 fn build_initial_prompt(

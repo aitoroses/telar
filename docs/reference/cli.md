@@ -198,7 +198,7 @@ waiting on you
   c-000002  owner  done  open  4m ago
   + 1 standing
 working now
-  worker  s-000002  c-000003  task  open  4m ago
+  worker  s-000003  c-000003  task  open  4m ago
 rotated seats
   worker  s-000002  3 rotations
 ```

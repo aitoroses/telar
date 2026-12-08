@@ -401,6 +401,7 @@ mod tests {
             standing_digests: Vec::new(),
             error: None,
             consecutive_wake_failures: 0,
+            retry_kind: None,
         })
         .unwrap();
         if let Some(rec) = worker_told {
@@ -440,6 +441,7 @@ mod tests {
             standing_digests: Vec::new(),
             error: error.map(str::to_owned),
             consecutive_wake_failures: u32::from(error.is_some()),
+            retry_kind: None,
         }
     }
 
