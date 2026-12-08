@@ -1,5 +1,5 @@
 [files]
-extend-exclude = ["crates/telar-cli/tests/fixtures/score-module.mjs"]
+extend-exclude = ["CHANGELOG.md", "crates/telar-cli/tests/fixtures/score-module.mjs"]
 
 [default]
 extend-ignore-re = ["3-check-the-querys-contract-in-a-unit-test"]
