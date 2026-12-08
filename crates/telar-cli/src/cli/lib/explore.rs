@@ -33,9 +33,7 @@ pub(super) fn cmd_explore<O: Write, E: Write>(
 ) -> io::Result<ExitCode> {
     let loaded = match load_tests(dir) {
         Ok(loaded) => loaded,
-        Err(refusal) => {
-            return streams.refused(&refusal).map(|_refused| ExitCode::from(2));
-        }
+        Err(refusal) => return streams.refused(&refusal),
     };
     let run = |index, test: &InstallationTest| explore_test(index, test, bounds, &loaded.plugins);
     let mut code = 0u8;
