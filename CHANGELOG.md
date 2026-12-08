@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.2.0](https://github.com/aitoroses/telar/compare/v3.1.0...v3.2.0) (2026-12-08)
+
+
+### Features
+
+* **host:** mark seats stuck after consecutive identical wake failures ([#463](https://github.com/aitoroses/telar/issues/463)) ([cfd84da](https://github.com/aitoroses/telar/commit/cfd84da699c36f8d049cc5f1484bef1f16c053e8))
+
 ## [3.1.0](https://github.com/aitoroses/telar/compare/v3.0.0...v3.1.0) (2026-12-08)
 
 
