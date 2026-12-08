@@ -37,6 +37,15 @@ Before each pass, `telar host` checks whether `telar.config.ts` or `telar.lock` 
 
 [`telar upgrade <version>`](cli.md#telar-upgrade) is the one install path for a telar release ([ADR 0058](../adr/0058-telar-send-and-telar-upgrade-amend-the-verb-set.md)). It checks and replays every instance with the new binary before it renames that binary over the installed one. At the top of each loop, `telar host` and `telar host --all` compare their executable's file identity (device and inode) with the one they started with. When it changed, the host executes the same path with the same arguments, under any supervisor, and the new image takes `host.lock` again. A failed exec is written to stderr and the old image keeps running. `telar upgrade` then waits, for each host that held `host.lock` at the swap, for a pass after the rename whose `last-pass.json` names the new version.
 
+## Stuck seats
+
+The host marks an active [seat](../learn/03-roles-seats-and-views.md#seat) stuck in `$XDG_STATE_HOME/telar/<name>/told/<seat>.json` and stops waking it for the same work digest in two cases:
+
+- **Turn stalled:** its turn ended with identical work still owed after its single re-wake.
+- **Repeated wake failure:** `runner.wake` failed with the same error on 3 consecutive passes for the same work digest (initial or follow-up wake). Passes 1 and 2 log `seat <id> (tried again on the next pass): <error>`; pass 3 logs `seat <id> marked stuck after 3 identical wake failures: <error>` and records the error on the seat's told record. Subsequent passes do not wake the seat or log again while its work digest is unchanged.
+
+A successful retry, a different error message, a new work digest, or clearing the seat's work resets the failure counter and clears the stuck state. [`telar status`](cli.md#telar-status) lists each stuck seat under `stuck seats` (showing `-` when initial wake failed before any runner thread existed, followed by the wake error when present) and excludes stuck seats from `working now`. In JSON (`telar status --json` and `telar status --all --json`), each `stuckSeats` entry carries `seat`, nullable `thread`, `digest`, and optional `error`.
+
 ## Liveness in telar status
 
 At the end of each pass, `telar host` records the UTC millisecond timestamp and its own version in `$XDG_STATE_HOME/telar/<name>/last-pass.json` and clears `last-error.json`. [`telar status --json`](cli.md#telar-status) reads the [trail](../learn/01-why-telar.md#trail) read-only and reports:

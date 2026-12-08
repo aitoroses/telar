@@ -6,6 +6,7 @@ use super::home::{
 };
 use super::query::open_readonly_store;
 use super::refusal::cli_refusal;
+use super::show::stuck_seat_json;
 use super::status_text::render_registered;
 use super::{default_evaluators, default_validators};
 use serde_json::{Map, Value, json};
@@ -208,13 +209,7 @@ fn inspect_trail(home: &InstallationHome) -> TrailSummary {
     let waiting_debts = actionable_debts.saturating_add(standing_debts);
     let (active_ids, seats) = collect_active_seats(&world);
     let (stuck_seats, stuck_err) = match home.read_stuck_seats(&active_ids) {
-        Ok(records) => (
-            records
-                .into_iter()
-                .map(|rec| json!({"seat": rec.seat, "thread": rec.thread, "digest": rec.digest}))
-                .collect(),
-            None,
-        ),
+        Ok(records) => (records.iter().map(stuck_seat_json).collect(), None),
         Err(msg) => (Vec::new(), Some(probe_error("STATE_ERROR", msg))),
     };
     TrailSummary {

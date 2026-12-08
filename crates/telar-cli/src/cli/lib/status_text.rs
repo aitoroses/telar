@@ -18,7 +18,7 @@ use telar_core::case::{CaseSnapshot, Engine, OpenDebt};
 use telar_core::protocol::CaseId;
 use telar_core::seat::Principal;
 use telar_core::world::{Clock, ManualClock};
-use telar_std::host::holder_rotations;
+use telar_std::host::{ToldRecord, holder_rotations};
 use telar_store::sqlite::{SelectError, SqliteTrailStore};
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
@@ -130,14 +130,9 @@ fn body(
         .map(|(id, rec)| (id.as_str().to_owned(), rec.role().as_str().to_owned()))
         .collect();
     let ids: BTreeSet<String> = active.keys().cloned().collect();
-    let stuck = home
-        .read_stuck_seats(&ids)?
-        .into_iter()
-        .map(|rec| {
-            let role = active.get(&rec.seat).cloned().unwrap_or_default();
-            vec![rec.seat, role, rec.thread]
-        })
-        .collect();
+    let stuck_records = home.read_stuck_seats(&ids)?;
+    let stuck_ids: BTreeSet<String> = stuck_records.iter().map(|rec| rec.seat.clone()).collect();
+    let stuck = stuck_seat_rows(stuck_records, &active);
     let stuck_cases = stuck_cases(engine, unobservable)
         .into_iter()
         .map(|stuck| {
@@ -166,8 +161,23 @@ fn body(
         stuck,
         stuck_cases,
         pinned,
-        ..owed(engine, &cases)
+        ..owed(engine, &cases, &stuck_ids)
     })
+}
+
+fn stuck_seat_rows(records: Vec<ToldRecord>, active: &BTreeMap<String, String>) -> Vec<Row> {
+    records
+        .into_iter()
+        .map(|rec| {
+            let role = active.get(&rec.seat).cloned().unwrap_or_default();
+            let thread = if rec.thread.is_empty() {
+                String::from("-")
+            } else {
+                rec.thread
+            };
+            vec![rec.seat, role, thread, rec.error.unwrap_or_default()]
+        })
+        .collect()
 }
 
 fn rotated(engine: &TrailEngine) -> Vec<Row> {
@@ -204,7 +214,7 @@ fn entered_at(store: &SqliteTrailStore) -> Result<BTreeMap<String, i64>, String>
         .collect())
 }
 
-fn owed(engine: &TrailEngine, cases: &Cases) -> Body {
+fn owed(engine: &TrailEngine, cases: &Cases, stuck_ids: &BTreeSet<String>) -> Body {
     let mut body = Body {
         rotated: rotated(engine),
         ..Body::default()
@@ -216,16 +226,17 @@ fn owed(engine: &TrailEngine, cases: &Cases) -> Body {
         .filter(|(_, r)| r.as_active().is_some());
     for (seat, rec) in active {
         let manual = is_manual_holder(rec.holder());
+        let stuck = stuck_ids.contains(seat.as_str());
         for debt in engine.seat_debts(seat).iter().filter(|d| d.is_waiting()) {
             match (manual, debt.is_standing()) {
                 (true, true) => {
                     standing.insert(debt_key(debt));
                 }
                 (true, false) => push_new(&mut body.waiting, cases.waiting_row(debt)),
-                (false, false) => {
+                (false, false) if !stuck => {
                     push_new(&mut body.working, cases.working_row(debt, seat.as_str()));
                 }
-                (false, true) => {}
+                (false, false | true) => {}
             }
         }
     }
@@ -367,7 +378,7 @@ mod tests {
         "/tests/fixtures/status/status.scenario.json"
     );
 
-    fn rendered(after_ms: i64) -> String {
+    fn rendered_with(after_ms: i64, worker_told: Option<ToldRecord>) -> String {
         let root = scratch("status-text").unwrap();
         let trail = root.join("trail.sqlite");
         write_trail(Path::new(SCENARIO), &trail, &[]).unwrap();
@@ -379,21 +390,22 @@ mod tests {
         };
         let home = InstallationHome::resolve("acme", &env).unwrap();
         home.ensure_created(&root.join("team")).unwrap();
-        for (seat, phase) in [
-            ("s-000001", NudgePhase::Clear),
-            ("s-000002", NudgePhase::Stuck),
-        ] {
-            home.write_told(&ToldRecord {
-                seat: seat.to_owned(),
-                thread: String::from("t-1"),
-                digest: String::from("d"),
-                told_turn: String::from("1"),
-                phase,
-                debt_digests: Vec::new(),
-                standing_only: false,
-                standing_digests: Vec::new(),
-            })
-            .unwrap();
+        home.write_told(&ToldRecord {
+            seat: String::from("s-000001"),
+            thread: String::from("t-1"),
+            digest: String::from("d"),
+            told_turn: String::from("1"),
+            phase: NudgePhase::Clear,
+            debt_digests: Vec::new(),
+            standing_only: false,
+            standing_digests: Vec::new(),
+            error: None,
+            consecutive_wake_failures: 0,
+            retry_kind: None,
+        })
+        .unwrap();
+        if let Some(rec) = worker_told {
+            home.write_told(&rec).unwrap();
         }
         let path = trail.to_str().unwrap();
         let opened = open_trail_from(path, TrailMode::Inspect, InstallationSource::None).unwrap();
@@ -417,11 +429,28 @@ mod tests {
         render_status_text(&[item])
     }
 
+    fn worker_record(thread: &str, phase: NudgePhase, error: Option<&str>) -> ToldRecord {
+        ToldRecord {
+            seat: String::from("s-000002"),
+            thread: thread.to_owned(),
+            digest: String::from("d"),
+            told_turn: String::from("1"),
+            phase,
+            debt_digests: Vec::new(),
+            standing_only: false,
+            standing_digests: Vec::new(),
+            error: error.map(str::to_owned),
+            consecutive_wake_failures: u32::from(error.is_some()),
+            retry_kind: None,
+        }
+    }
+
     #[test]
-    fn text_view_puts_stuck_seats_and_cases_first_and_counts_standing_debts_apart() {
+    fn text_view_puts_stuck_seats_and_cases_first_and_excludes_stuck_from_working() {
         let cli = env!("CARGO_PKG_VERSION");
+        let stuck = rendered_with(180_000, Some(worker_record("t-1", NudgePhase::Stuck, None)));
         assert_eq!(
-            rendered(180_000),
+            stuck,
             format!(
                 "acme  host running  telar {cli}
 imports  acme/team-kit@v0.24.0
@@ -433,8 +462,30 @@ waiting on you
   c-000002  owner  empty  open  3m ago
   + 1 standing
 working now
-  worker  s-000002  c-000003  task  open  3m ago"
+  nothing"
             )
         );
+
+        let working = rendered_with(180_000, None);
+        assert!(
+            working.contains("\nworking now\n  worker  s-000002  c-000003  task  open  3m ago")
+        );
+    }
+
+    #[test]
+    fn stuck_seat_with_wake_error_and_empty_thread_renders_dash_and_error() {
+        let out = rendered_with(
+            180_000,
+            Some(worker_record(
+                "",
+                NudgePhase::Stuck,
+                Some("RUNNER_ERROR: auth expired"),
+            )),
+        );
+        assert!(
+            out.contains("\nstuck seats\n  s-000002  worker  -  RUNNER_ERROR: auth expired\n"),
+            "{out}"
+        );
+        assert!(out.contains("\nworking now\n  nothing"), "{out}");
     }
 }

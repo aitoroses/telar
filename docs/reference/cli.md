@@ -198,7 +198,7 @@ waiting on you
   c-000002  owner  done  open  4m ago
   + 1 standing
 working now
-  worker  s-000002  c-000003  task  open  4m ago
+  worker  s-000003  c-000003  task  open  4m ago
 rotated seats
   worker  s-000002  3 rotations
 ```
@@ -208,11 +208,11 @@ Each block has these lines, in this order:
 - The header: the instance, its host state (`running`, `paused`, `stopped` or `error`), the telar version of its last pass (`-` before any pass), and `(cli <version>)` when this binary's version differs.
 - `imports`: each import pinned in `telar.lock`, with `github:` dropped, or `-` when there is none.
 - `error`: the last host error, only when there is one. An instance whose trail cannot be read shows only its header and this line.
-- `stuck seats`, only when there are any: seat, role and runner thread of each seat the host marked stuck.
+- `stuck seats`, only when there are any: seat, role, runner thread (`-` when initial wake failed before a thread existed), and wake error when stuck on repeated wake failures ([Stuck seats](host.md#stuck-seats)).
 - `stuck cases`, only when there are any: case, protocol, state, time in state and why of each open case nothing can move, by the same rule as [`telar explore`](#telar-explore)'s stranded case, except that a check its observer answered [unobservable](observers.md#contract) is not a way to move, and neither is a debt whose every variant takes a step that goes from the case's state back to it, opens only children, and already ran since the case last took another step, unless taking it again would reach its bound for the first time. The why is `waits on <check> <args>: <why>` for each such check, then `step <step> by <role> already ran from <state> and left the case there` for each such step, joined by `; `, or `deadlock` when there are none.
 - `pinned cases`, only when there are any: case, protocol, state, the first 12 characters of its spec version and why of each open case on an older version than the adopted one ([Case moves](trail.md#case-moves)). The why is the condition the move fails, the observer refusal the host recorded in `case-pins.json`, or `not moved yet` when the next host pass will move it.
 - `waiting on you`: case, role, shape, state and time in state of each waiting [debt](../learn/03-roles-seats-and-views.md#debt) that is not standing and that a seat held by the `manual` runner owes. Those seats' standing debts appear only as `+ N standing`. `nothing` when there are neither.
-- `working now`: role, seat, case, protocol, state and time in state for each seat and case where any other seat owes a waiting debt that is not standing, then each such debt no seat owes, with `-` as the seat. `nothing` when there are none.
+- `working now`: role, seat, case, protocol, state and time in state for each non-stuck seat and case where any other seat owes a waiting debt that is not standing, then each such debt no seat owes, with `-` as the seat. `nothing` when there are none.
 - `rotated seats`, only when there are any: role, seat and count of each active seat whose runner recorded `holder.rotations` ([Seat runners](runners.md#shape)), `0` included. `--json` shows the same count as a number in that seat's `seats` entry, `rotations`, and leaves the key out when the runner recorded none.
 
 The text view shows no seat holder field other than a stuck seat's thread and `rotations`. Awaited checks, open receipts and unread messages are only in `--json`. The text view reads only the trail, `telar.lock` and the home: it loads no installation module, so it never fetches an import or writes the release cache, and an instance with no trail yet shows empty sections. Refuses with `STATUS_NEEDS_HOST` (single-instance under `TELAR_SEAT`), `SEAT_VIEW_REFUSED`, `NO_TRAIL` (only with `--json`), `NO_INSTANCE`, `NO_CONFIG`, or `HOME_ERROR`. See [Debt](../learn/03-roles-seats-and-views.md#debt), [Seat](../learn/03-roles-seats-and-views.md#seat), and [View](../learn/03-roles-seats-and-views.md#view).

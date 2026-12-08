@@ -2265,4 +2265,207 @@ export default {{
             "{told}"
         );
     }
+
+    fn run_host_once_stderr(world: &FakeWorld) -> String {
+        let out = world
+            .telar()
+            .args(["host", "--once"])
+            .assert()
+            .code(0)
+            .stdout("")
+            .get_output()
+            .stderr
+            .clone();
+        String::from_utf8(out).unwrap()
+    }
+
+    fn write_failing_runner(world: &FakeWorld, spawn_fail: &Path, tell_fail: &Path) -> PathBuf {
+        let bin = world.root.join("failing-runner");
+        let script = format!(
+            concat!(
+                "#!/bin/sh\n",
+                "set -eu\n",
+                "STATE='{}'\n",
+                "LOG='{}'\n",
+                "SPAWN_FAIL='{}'\n",
+                "TELL_FAIL='{}'\n",
+                "sub=\"$1\"\n",
+                "case \"$sub\" in\n",
+                "  list)\n",
+                "    if [ -f \"$STATE\" ]; then cat \"$STATE\"; else printf '[]\\n'; fi\n",
+                "    ;;\n",
+                "  spawn)\n",
+                "    title=\"$2\"; cat >/dev/null\n",
+                "    printf 'SPAWN seat=%s\\n' \"${{TELAR_SEAT:-}}\" >> \"$LOG\"\n",
+                "    if [ -f \"$SPAWN_FAIL\" ]; then cat \"$SPAWN_FAIL\" >&2; exit 1; fi\n",
+                "    printf '[{{\"id\":\"thread-1\",\"title\":\"%s\",\"status\":\"idle\",\"completedTurns\":0}}]\\n' \"$title\" > \"$STATE\"\n",
+                "    printf 'thread-1\\n'\n",
+                "    ;;\n",
+                "  tell)\n",
+                "    tid=\"$2\"; cat >/dev/null\n",
+                "    printf 'TELL thread=%s seat=%s\\n' \"$tid\" \"${{TELAR_SEAT:-}}\" >> \"$LOG\"\n",
+                "    if [ -f \"$TELL_FAIL\" ]; then cat \"$TELL_FAIL\" >&2; exit 1; fi\n",
+                "    ;;\n",
+                "  archive)\n",
+                "    printf 'ARCHIVE thread=%s\\n' \"$2\" >> \"$LOG\"\n",
+                "    ;;\n",
+                "esac\n"
+            ),
+            world.state_file.display(),
+            world.log_file.display(),
+            spawn_fail.display(),
+            tell_fail.display()
+        );
+        write_executable(&bin, &script);
+        bin
+    }
+
+    fn assert_status_all_matches_stuck(world: &FakeWorld, expected: &Value) {
+        let out = world
+            .telar()
+            .args(["status", "--all", "--json"])
+            .assert()
+            .code(0)
+            .get_output()
+            .stdout
+            .clone();
+        let all: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(&all["instances"][0]["stuckSeats"], expected);
+    }
+
+    fn assert_three_failures_mark_stuck(
+        world: &FakeWorld,
+        expected_error: &str,
+        expected_thread: &Value,
+    ) -> Value {
+        for pass in 1..=2 {
+            let stderr = run_host_once_stderr(world);
+            assert!(
+                stderr.contains("seat s-000001 (tried again on the next pass):"),
+                "pass {pass}: {stderr}"
+            );
+            assert!(stderr.contains(expected_error), "pass {pass}: {stderr}");
+        }
+        assert_eq!(world.host_show()["stuckSeats"], json!([]));
+        let stderr3 = run_host_once_stderr(world);
+        assert!(
+            stderr3.contains("seat s-000001 marked stuck after 3 identical wake failures:"),
+            "{stderr3}"
+        );
+        assert!(stderr3.contains(expected_error), "{stderr3}");
+        let stuck = world.host_show()["stuckSeats"].clone();
+        assert_eq!(stuck.as_array().unwrap().len(), 1);
+        assert_eq!(stuck[0]["seat"], json!("s-000001"));
+        assert_eq!(&stuck[0]["thread"], expected_thread);
+        assert!(stuck[0]["error"].as_str().unwrap().contains(expected_error));
+        stuck
+    }
+
+    #[test]
+    fn deterministic_initial_wake_failure_marks_seat_stuck_and_clears_when_work_clears() {
+        let world = FakeWorld::new("host-initial-wake-fail-stuck");
+        let spawn_fail = world.root.join("spawn-fail");
+        let tell_fail = world.root.join("tell-fail");
+        fs::write(&spawn_fail, "auth token expired").unwrap();
+        let runner_bin = write_failing_runner(&world, &spawn_fail, &tell_fail);
+        let check_bin = write_fake_checker(&world);
+        write_runner_config(&world, &runner_bin, &check_bin);
+
+        let stuck = assert_three_failures_mark_stuck(&world, "auth token expired", &Value::Null);
+        assert_status_all_matches_stuck(&world, &stuck);
+        for pass in 4..=6 {
+            assert_eq!(
+                run_host_once_stderr(&world),
+                "",
+                "pass {pass} must be silent"
+            );
+        }
+        assert_eq!(world.host_show()["stuckSeats"], stuck);
+        let spawns = world
+            .read_log()
+            .lines()
+            .filter(|l| l.starts_with("SPAWN "))
+            .count();
+        assert_eq!(spawns, 3);
+
+        let text = status_text(&world);
+        assert!(
+            text.contains("\nstuck seats\n  s-000001  worker  -  "),
+            "{text}"
+        );
+        assert!(text.contains("auth token expired"), "{text}");
+        assert!(text.contains("\nworking now\n  nothing"), "{text}");
+
+        answer_empty(&world, "acme/s-000001", "c-000001");
+        assert_eq!(run_host_once_stderr(&world), "");
+        assert_eq!(world.host_show()["stuckSeats"], json!([]));
+        assert!(!status_text(&world).contains("\nstuck seats\n"));
+    }
+
+    #[test]
+    fn retried_rewake_commits_rewoken_so_next_unchanged_turn_marks_stuck_without_second_rewake() {
+        let world = FakeWorld::new("host-retried-rewake-no-second-rewake");
+        let spawn_fail = world.root.join("spawn-fail");
+        let tell_fail = world.root.join("tell-fail");
+        let runner_bin = write_failing_runner(&world, &spawn_fail, &tell_fail);
+        let check_bin = write_fake_checker(&world);
+        write_runner_config(&world, &runner_bin, &check_bin);
+
+        assert_eq!(run_host_once_stderr(&world), "");
+        set_fake_thread(&world, "idle", 1);
+        fs::write(&tell_fail, "temporary lock busy").unwrap();
+        assert!(run_host_once_stderr(&world).contains("temporary lock busy"));
+
+        fs::remove_file(&tell_fail).unwrap();
+        assert_eq!(run_host_once_stderr(&world), "");
+        assert_eq!(world.host_show()["stuckSeats"], json!([]));
+        assert_eq!(tell_lines(&world).len(), 2);
+
+        set_fake_thread(&world, "idle", 2);
+        assert_eq!(run_host_once_stderr(&world), "");
+        assert_eq!(tell_lines(&world).len(), 2);
+        let stuck = world.host_show()["stuckSeats"].clone();
+        assert_eq!(stuck.as_array().unwrap().len(), 1);
+        assert_eq!(stuck[0]["seat"], json!("s-000001"));
+        assert_eq!(stuck[0]["thread"], json!("thread-1"));
+        assert!(stuck[0].get("error").is_none(), "{stuck}");
+    }
+
+    #[test]
+    fn busy_pass_breaks_followup_wake_failure_streak_and_empty_work_clears_stuck_while_busy() {
+        let world = FakeWorld::new("host-followup-busy-streak-and-clear");
+        let spawn_fail = world.root.join("spawn-fail");
+        let tell_fail = world.root.join("tell-fail");
+        let runner_bin = write_failing_runner(&world, &spawn_fail, &tell_fail);
+        let check_bin = write_fake_checker(&world);
+        write_runner_config(&world, &runner_bin, &check_bin);
+
+        assert_eq!(run_host_once_stderr(&world), "");
+        set_fake_thread(&world, "idle", 1);
+        fs::write(&tell_fail, "permanent tell failure").unwrap();
+        assert!(run_host_once_stderr(&world).contains("permanent tell failure"));
+
+        set_fake_thread(&world, "active", 1);
+        assert_eq!(run_host_once_stderr(&world), "");
+
+        set_fake_thread(&world, "idle", 1);
+        let stuck =
+            assert_three_failures_mark_stuck(&world, "permanent tell failure", &json!("thread-1"));
+        assert_status_all_matches_stuck(&world, &stuck);
+        assert_eq!(run_host_once_stderr(&world), "");
+        assert_eq!(tell_lines(&world).len(), 4);
+        let text = status_text(&world);
+        assert!(
+            text.contains("\nstuck seats\n  s-000001  worker  thread-1  "),
+            "{text}"
+        );
+        assert!(text.contains("permanent tell failure"), "{text}");
+        assert!(text.contains("\nworking now\n  nothing"), "{text}");
+
+        answer_empty(&world, "acme/s-000001", "c-000001");
+        set_fake_thread(&world, "active", 1);
+        assert_eq!(run_host_once_stderr(&world), "");
+        assert_eq!(world.host_show()["stuckSeats"], json!([]));
+        assert_eq!(tell_lines(&world).len(), 4);
+    }
 }

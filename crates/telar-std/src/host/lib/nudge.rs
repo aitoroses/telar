@@ -82,12 +82,23 @@ pub fn short_digest(digest: &str) -> &str {
     digest.get(..12).unwrap_or(digest)
 }
 
+pub const WAKE_FAILURE_LIMIT: u32 = 3;
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes a reference"
+)]
+const fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NudgePhase {
     Clear,
     WokenOnce,
     Rewoken,
+    WakeFailed,
     Stuck,
 }
 
@@ -105,9 +116,16 @@ pub struct ToldRecord {
     pub standing_only: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub standing_digests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub consecutive_wake_failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_kind: Option<TellKind>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum TellKind {
     Work,
     Standby,
@@ -146,6 +164,55 @@ pub fn initial_told_record(
         debt_digests: work.debt_digests()?,
         standing_only: work.standing_only,
         standing_digests: work.standing_digests()?,
+        error: None,
+        consecutive_wake_failures: 0,
+        retry_kind: None,
+    })
+}
+
+pub fn record_wake_failure(
+    prev: Option<&ToldRecord>,
+    work: &SeatWork,
+    (thread, told_turn): (String, String),
+    kind: TellKind,
+    error: &str,
+) -> Result<ToldRecord, HostStdError> {
+    let digest = work.digest()?;
+    let same = prev.is_some_and(|p| p.digest == digest && p.error.as_deref() == Some(error));
+    let count = if same {
+        prev.map_or(0, |p| p.consecutive_wake_failures)
+            .saturating_add(1)
+    } else {
+        1
+    };
+    let (phase, retry_kind) = if count >= WAKE_FAILURE_LIMIT {
+        (NudgePhase::Stuck, None)
+    } else {
+        (NudgePhase::WakeFailed, Some(kind))
+    };
+    Ok(ToldRecord {
+        seat: work.seat.clone(),
+        thread,
+        digest,
+        told_turn,
+        phase,
+        debt_digests: work.debt_digests()?,
+        standing_only: work.standing_only,
+        standing_digests: work.standing_digests()?,
+        error: Some(error.to_owned()),
+        consecutive_wake_failures: count,
+        retry_kind,
+    })
+}
+
+#[must_use]
+pub fn clear_wake_failure_streak(prev: &ToldRecord) -> Option<ToldRecord> {
+    (prev.phase == NudgePhase::WakeFailed
+        && (prev.consecutive_wake_failures > 0 || prev.error.is_some()))
+    .then(|| ToldRecord {
+        error: None,
+        consecutive_wake_failures: 0,
+        ..prev.clone()
     })
 }
 
@@ -155,7 +222,7 @@ pub fn decide_pass(
     thread: &ThreadSnapshot,
 ) -> Result<PassOutcome, HostStdError> {
     if thread.status == ThreadStatus::Busy {
-        return Ok(PassOutcome::SkipBusy);
+        return decide_busy(prev, work, thread);
     }
     let digest = work.digest()?;
     if !work.has_work() {
@@ -208,6 +275,55 @@ fn is_known_standing_shrink(prior: &ToldRecord, work: &SeatWork, current_debts: 
         })
 }
 
+fn decide_busy(
+    prev: Option<&ToldRecord>,
+    work: &SeatWork,
+    thread: &ThreadSnapshot,
+) -> Result<PassOutcome, HostStdError> {
+    if !work.has_work() {
+        if prev.is_some_and(|p| p.phase != NudgePhase::Clear) {
+            let record = make_record(
+                work,
+                thread,
+                work.digest()?,
+                NudgePhase::Clear,
+                DebtDigests::default(),
+            );
+            return Ok(PassOutcome::RecordOnly { record });
+        }
+        return Ok(PassOutcome::SkipBusy);
+    }
+    if let Some(record) = prev.and_then(clear_wake_failure_streak) {
+        return Ok(PassOutcome::RecordOnly { record });
+    }
+    Ok(PassOutcome::SkipBusy)
+}
+
+fn retry_wake_failed(
+    prior: &ToldRecord,
+    work: &SeatWork,
+    thread: &ThreadSnapshot,
+    digest: String,
+    digests: DebtDigests,
+) -> PassOutcome {
+    let default_kind = if work.standing_only && work.unread.is_empty() {
+        TellKind::Standby
+    } else {
+        TellKind::Work
+    };
+    let kind = prior.retry_kind.unwrap_or(default_kind);
+    let phase = match kind {
+        TellKind::Rewake => NudgePhase::Rewoken,
+        TellKind::Work | TellKind::Standby => NudgePhase::WokenOnce,
+    };
+    let record = make_record(work, thread, digest.clone(), phase, digests);
+    PassOutcome::Tell {
+        kind,
+        digest,
+        record,
+    }
+}
+
 fn decide_same_digest(
     prior: &ToldRecord,
     work: &SeatWork,
@@ -217,6 +333,9 @@ fn decide_same_digest(
 ) -> PassOutcome {
     if prior.phase == NudgePhase::Stuck {
         return PassOutcome::NoOp;
+    }
+    if prior.phase == NudgePhase::WakeFailed {
+        return retry_wake_failed(prior, work, thread, digest, digests);
     }
     if prior.phase == NudgePhase::Clear {
         let record = make_record(work, thread, digest.clone(), NudgePhase::WokenOnce, digests);
@@ -246,7 +365,7 @@ fn decide_same_digest(
             let record = make_record(work, thread, digest, NudgePhase::Stuck, digests);
             PassOutcome::MarkStuck { record }
         }
-        NudgePhase::Clear | NudgePhase::Stuck => PassOutcome::NoOp,
+        NudgePhase::Clear | NudgePhase::WakeFailed | NudgePhase::Stuck => PassOutcome::NoOp,
     }
 }
 
@@ -266,6 +385,9 @@ fn make_record(
         debt_digests: digests.all,
         standing_only: work.standing_only,
         standing_digests: digests.standing,
+        error: None,
+        consecutive_wake_failures: 0,
+        retry_kind: None,
     }
 }
 
@@ -818,5 +940,190 @@ mod tests {
             decide_pass(Some(&upgraded), &one, &idle("2")).unwrap(),
             PassOutcome::RecordOnly { .. }
         ));
+    }
+
+    #[test]
+    fn three_identical_wake_failures_mark_seat_stuck_and_stop_nudging() {
+        let work = work_with_debt("go");
+        let loc = || (String::from("thread-1"), String::from("0"));
+        let f1 = record_wake_failure(None, &work, loc(), TellKind::Work, "boom").unwrap();
+        assert_eq!(f1.phase, NudgePhase::WakeFailed);
+        assert_eq!(f1.consecutive_wake_failures, 1);
+        assert_eq!(f1.error.as_deref(), Some("boom"));
+        assert_eq!(f1.retry_kind, Some(TellKind::Work));
+
+        let f2 = record_wake_failure(Some(&f1), &work, loc(), TellKind::Work, "boom").unwrap();
+        assert_eq!(f2.phase, NudgePhase::WakeFailed);
+        assert_eq!(f2.consecutive_wake_failures, 2);
+
+        let f3 = record_wake_failure(Some(&f2), &work, loc(), TellKind::Work, "boom").unwrap();
+        assert_eq!(f3.phase, NudgePhase::Stuck);
+        assert_eq!(f3.consecutive_wake_failures, WAKE_FAILURE_LIMIT);
+        assert_eq!(f3.error.as_deref(), Some("boom"));
+        assert_eq!(f3.retry_kind, None);
+        assert_eq!(
+            decide_pass(Some(&f3), &work, &idle("0")).unwrap(),
+            PassOutcome::NoOp
+        );
+    }
+
+    #[test]
+    fn wake_failure_error_change_resets_counter() {
+        let work = work_with_debt("go");
+        let loc = || (String::new(), String::from("turn:0"));
+        let f1 = record_wake_failure(None, &work, loc(), TellKind::Work, "err-a").unwrap();
+        let f2 = record_wake_failure(Some(&f1), &work, loc(), TellKind::Work, "err-a").unwrap();
+        assert_eq!(f2.consecutive_wake_failures, 2);
+
+        let reset = record_wake_failure(Some(&f2), &work, loc(), TellKind::Work, "err-b").unwrap();
+        assert_eq!(reset.phase, NudgePhase::WakeFailed);
+        assert_eq!(reset.consecutive_wake_failures, 1);
+        assert_eq!(reset.error.as_deref(), Some("err-b"));
+    }
+
+    #[test]
+    fn wake_failed_retries_preserving_kind_and_phase_for_work_standby_and_rewake() {
+        let work = work_with_debt("go");
+        let loc = |t: &str| (String::from("thread-1"), t.to_owned());
+        let failed = record_wake_failure(None, &work, loc("0"), TellKind::Work, "tmp").unwrap();
+        let PassOutcome::Tell {
+            kind: TellKind::Work,
+            record,
+            ..
+        } = decide_pass(Some(&failed), &work, &idle("0")).unwrap()
+        else {
+            panic!("expected Work retry Tell");
+        };
+        assert_eq!(
+            (
+                record.phase,
+                record.error.as_deref(),
+                record.consecutive_wake_failures,
+                record.retry_kind,
+            ),
+            (NudgePhase::WokenOnce, None, 0, None)
+        );
+
+        let rewake_failed =
+            record_wake_failure(Some(&record), &work, loc("1"), TellKind::Rewake, "tmp").unwrap();
+        let PassOutcome::Tell {
+            kind: TellKind::Rewake,
+            record: rewoken,
+            ..
+        } = decide_pass(Some(&rewake_failed), &work, &idle("1")).unwrap()
+        else {
+            panic!("expected Rewake retry Tell");
+        };
+        assert_eq!(
+            (rewoken.phase, rewoken.retry_kind),
+            (NudgePhase::Rewoken, None)
+        );
+        assert!(matches!(
+            decide_pass(Some(&rewoken), &work, &idle("2")).unwrap(),
+            PassOutcome::MarkStuck { .. }
+        ));
+
+        let standing = standing_work("open");
+        let standing_failed =
+            record_wake_failure(None, &standing, loc("0"), TellKind::Standby, "tmp").unwrap();
+        assert!(matches!(
+            decide_pass(Some(&standing_failed), &standing, &idle("0")).unwrap(),
+            PassOutcome::Tell {
+                kind: TellKind::Standby,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn busy_pass_breaks_failure_streak_and_preserves_retry_kind() {
+        let work = work_with_debt("go");
+        let loc = || (String::from("thread-1"), String::from("1"));
+        let f1 = record_wake_failure(None, &work, loc(), TellKind::Rewake, "err").unwrap();
+        let PassOutcome::RecordOnly { record: after_busy } =
+            decide_pass(Some(&f1), &work, &busy("1")).unwrap()
+        else {
+            panic!("expected RecordOnly resetting streak on busy pass");
+        };
+        assert_eq!(after_busy.phase, NudgePhase::WakeFailed);
+        assert_eq!(after_busy.consecutive_wake_failures, 0);
+        assert_eq!(after_busy.error, None);
+        assert_eq!(after_busy.retry_kind, Some(TellKind::Rewake));
+        assert_eq!(
+            decide_pass(Some(&after_busy), &work, &busy("1")).unwrap(),
+            PassOutcome::SkipBusy
+        );
+
+        let f2 =
+            record_wake_failure(Some(&after_busy), &work, loc(), TellKind::Rewake, "err").unwrap();
+        let f3 = record_wake_failure(Some(&f2), &work, loc(), TellKind::Rewake, "err").unwrap();
+        assert_eq!(f2.consecutive_wake_failures, 1);
+        assert_eq!(f3.consecutive_wake_failures, 2);
+        assert_eq!(f3.phase, NudgePhase::WakeFailed);
+        let stuck = record_wake_failure(Some(&f3), &work, loc(), TellKind::Rewake, "err").unwrap();
+        assert_eq!(stuck.phase, NudgePhase::Stuck);
+    }
+
+    #[test]
+    fn empty_work_clears_stuck_record_even_while_busy() {
+        let work = work_with_debt("go");
+        let loc = || (String::from("thread-1"), String::from("1"));
+        let f1 = record_wake_failure(None, &work, loc(), TellKind::Work, "err").unwrap();
+        let f2 = record_wake_failure(Some(&f1), &work, loc(), TellKind::Work, "err").unwrap();
+        let stuck = record_wake_failure(Some(&f2), &work, loc(), TellKind::Work, "err").unwrap();
+        assert_eq!(stuck.phase, NudgePhase::Stuck);
+        assert_eq!(
+            decide_pass(Some(&stuck), &work, &busy("1")).unwrap(),
+            PassOutcome::SkipBusy
+        );
+
+        let PassOutcome::RecordOnly { record: cleared } =
+            decide_pass(Some(&stuck), &empty_work(), &busy("1")).unwrap()
+        else {
+            panic!("expected RecordOnly clearing stuck when work clears while busy");
+        };
+        assert_eq!(cleared.phase, NudgePhase::Clear);
+        assert_eq!(cleared.error, None);
+        assert_eq!(cleared.consecutive_wake_failures, 0);
+        assert_eq!(cleared.retry_kind, None);
+        assert_eq!(
+            decide_pass(Some(&cleared), &empty_work(), &busy("1")).unwrap(),
+            PassOutcome::SkipBusy
+        );
+    }
+
+    #[test]
+    fn wake_failure_stuck_clears_on_digest_change_and_empty_work_and_legacy_json_loads() {
+        let work = work_with_debt("go");
+        let loc = || (String::from("thread-1"), String::from("0"));
+        let f1 = record_wake_failure(None, &work, loc(), TellKind::Work, "e").unwrap();
+        let f2 = record_wake_failure(Some(&f1), &work, loc(), TellKind::Work, "e").unwrap();
+        let stuck = record_wake_failure(Some(&f2), &work, loc(), TellKind::Work, "e").unwrap();
+        assert_eq!(stuck.phase, NudgePhase::Stuck);
+
+        let PassOutcome::Tell {
+            kind: TellKind::Work,
+            record: changed,
+            ..
+        } = decide_pass(Some(&stuck), &work_with_debt("other"), &idle("0")).unwrap()
+        else {
+            panic!("expected Tell on new digest");
+        };
+        assert_eq!(changed.phase, NudgePhase::WokenOnce);
+        assert_eq!(changed.error, None);
+        assert_eq!(changed.consecutive_wake_failures, 0);
+
+        let PassOutcome::RecordOnly { record: cleared } =
+            decide_pass(Some(&stuck), &empty_work(), &idle("0")).unwrap()
+        else {
+            panic!("expected RecordOnly Clear on empty work");
+        };
+        assert_eq!(cleared.phase, NudgePhase::Clear);
+        assert_eq!(cleared.error, None);
+        assert_eq!(cleared.consecutive_wake_failures, 0);
+        let serialized = serde_json::to_string(&cleared).unwrap();
+        assert!(!serialized.contains("error"));
+        assert!(!serialized.contains("consecutiveWakeFailures"));
+        assert!(!serialized.contains("retryKind"));
     }
 }
