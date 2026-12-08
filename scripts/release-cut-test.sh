@@ -497,7 +497,7 @@ for bad in "$pr_merge" "$next"; do
 done
 
 rm -f "$state/fail.manifest.$pr_merge" "$state/fail.manifest.$next"
-for payload in '{}' '{"." : "not-a-version"}' '{"." : "3.1.0junk"}' '{"." : "999999999999999999999999.0.0"}'; do
+for payload in '{}' '{"." : "not-a-version"}' '{"." : "3.1.0junk"}' '{"." : "999999999999999999999999.0.0"}' '{"." : "03.1.0"}'; do
   printf '%s\n' "$payload" >"$state/raw_manifest.$pr_merge"
   echo 0 >"$state/active.release-cut_$pr_merge"
   : >"$state/calls"
@@ -522,5 +522,17 @@ SHA="$parent" PENDING="" PR='{"number":7}' MAJOR_COMPAT=false MAJOR_COMPAT_SHA="
 [ -z "$(calls)" ] || fail "AG (merge): failed manifest lookup under bash -e must refuse merge, got: $(calls)"
 [ "$(cat "$work/summary")" = "release: #7 could not read manifest versions for $parent -> $pr_head; refusing to merge" ] ||
   fail "AG (merge): merge summary: $(cat "$work/summary")"
+
+rm -f "$state/fail.manifest.$pr_head"
+printf '%s\n' '{"." : "03.1.0"}' >"$state/raw_manifest.$pr_head"
+: >"$state/calls"
+: >"$work/summary"
+: >"$work/output"
+SHA="$parent" PENDING="" PR='{"number":7}' MAJOR_COMPAT=false MAJOR_COMPAT_SHA="" GITHUB_OUTPUT="$work/output" "$merge" ||
+  fail "AH (merge 03.1.0): merge step stopped with exit $?"
+[ -z "$(calls)" ] || fail "AH (merge 03.1.0): leading-zero manifest version must refuse merge, got: $(calls)"
+[ "$(cat "$work/summary")" = "release: #7 could not read manifest versions for $parent -> $pr_head; refusing to merge" ] ||
+  fail "AH (merge 03.1.0): merge summary: $(cat "$work/summary")"
+rm -f "$state/raw_manifest.$pr_head"
 
 echo "release cut: a tick dispatches a pending release once its parent's ci.yml is green, never on a pending or red parent, a running cut or a cut release, never deletes the cut ref of an overlapping or newer release, and a failed cleanup never blocks the dispatch; minor cuts dispatch and cut with no assessment, major cuts wait in both dispatch and head unless MAJOR_COMPAT=true pins the exact cut commit (even when main advances after the merge-step read), failed or invalid manifest lookups refuse merge, dispatch, and cut under bash -e without pipefail, merge-time holds remain as an early signal, jobs.release still runs on check-guild failure mapping missing evidence to false, and any merge skips when main moved past the verified commit; a release or workflow PR whose newest ci.yml run never started, whatever its conclusion, gets one rerun, or one ci.yml dispatch when GitHub refuses it or the run waits for approval (action_required), and stays red after that, and a retry that fails keeps the other PRs' retries and the merge of green workflow PRs and fails the step after them"
