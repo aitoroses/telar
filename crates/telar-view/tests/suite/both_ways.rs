@@ -5,6 +5,7 @@ mod tests {
     use std::path::Path;
     use telar_core::case::{ReplayedWorld, replay_from_store};
     use telar_core::protocol::{CaseId, ValidatorRegistry, parse_exact_json};
+    use telar_core::seat::SeatId;
     use telar_core::trail::{Entry, Fact, StoredEntry, StoredProvenance};
     use telar_core::world::{GrantIssuer, PowerKind, TimestampMs};
     use telar_powers::files::FilesPower;
@@ -405,28 +406,28 @@ mod tests {
     #[test]
     fn shared_turns_show_in_text_and_respect_invisible_answers() {
         let (world, now) = world("base");
-        let vis = BTreeSet::from([CaseId::new("c-000002").unwrap()]);
-        let mut inp =
-            case_inputs_scoped(&world, &CaseId::new("c-000002").unwrap(), Some(&vis), now).unwrap();
+        let cid = CaseId::new("c-000002").unwrap();
+        let vis = BTreeSet::from([cid.clone()]);
+        let mut inp = case_inputs_scoped(&world, &cid, Some((&vis, None)), now).unwrap();
         assert_eq!(inp.trail.len(), world.entries().len());
         let at_ms = 1_767_225_610_000_i64;
-        inp.trail
-            .push(answer_entry(910, "c-000002", "s-000001", at_ms));
-        inp.trail
-            .push(answer_entry(911, "c-000003", "s-000001", at_ms));
-        inp.trail.push(work_entry(
-            912,
-            "s-000001",
-            "2026-01-01T00:00:00Z",
-            "2026-01-01T00:01:00Z",
-            &json!({ "readingsScope": "turn", "readings": { "usd": 4.5 } }),
-        ));
-        let shared_only = case(&inp);
-        assert!(!shared_only.cost.known && shared_only.cost.shared_turns == 1);
-        let shared_text = render::plain(&lines(&shared_only, now));
+        inp.trail.extend([
+            answer_entry(910, "c-000002", "s-000001", at_ms),
+            answer_entry(911, "c-000003", "s-000001", at_ms),
+            work_entry(
+                912,
+                "s-000001",
+                "2026-01-01T00:00:00Z",
+                "2026-01-01T00:01:00Z",
+                &json!({ "readingsScope": "turn", "readings": { "usd": 4.5 } }),
+            ),
+        ]);
+        let shared = case(&inp);
+        assert!(!shared.cost.known && shared.cost.shared_turns == 1);
+        let shared_text = render::plain(&lines(&shared, now));
         assert!(shared_text.contains("1 turns shared with other cases, not split"));
         assert!(!shared_text.contains("c-000003"));
-        both_ways(&shared_only, &lines(&shared_only, now), now).unwrap();
+        both_ways(&shared, &lines(&shared, now), now).unwrap();
 
         inp.trail.push(work_entry(
             913,
@@ -486,5 +487,109 @@ mod tests {
             fields_text.contains("fields") && !fields_text.contains("plan.0.title"),
             "{fields_text}"
         );
+    }
+
+    fn parent_entry(seq: u64, batch: &str, kind: &str, payload: &Value) -> Entry {
+        let offset = i64::try_from(seq).unwrap().saturating_mul(1000);
+        StoredEntry {
+            seq: Some(seq),
+            batch_id: batch.to_owned(),
+            id: format!("f-{seq:06}"),
+            at_ms: 1_767_225_700_000_i64.saturating_add(offset),
+            spec_version: "a".repeat(64),
+            case_id: Some(String::from("c-000001")),
+            provenance: StoredProvenance {
+                source: String::from("engine"),
+                r#ref: None,
+                method: String::from("step"),
+            },
+            kind: kind.to_owned(),
+            payload: parse_exact_json(&payload.to_string()).unwrap(),
+        }
+        .check()
+        .unwrap()
+    }
+
+    fn blind_parent_events() -> Vec<Entry> {
+        vec![
+            parent_entry(
+                920,
+                "b-000920",
+                "child-ended",
+                &json!({ "parent_case_id": "c-000001", "child_case_id": "c-000003", "protocol": "reading", "outcome": "closed" }),
+            ),
+            parent_entry(
+                921,
+                "b-000921",
+                "child-ended",
+                &json!({ "parent_case_id": "c-000001", "child_case_id": "c-000002", "protocol": "reading", "outcome": "closed" }),
+            ),
+            parent_entry(
+                922,
+                "b-000922",
+                "message-recorded",
+                &json!({ "case_id": "c-000001", "origin": { "kind": "direct-seat", "from_seat": "s-000001" }, "from_role": "lead", "to_role": "lead", "message_kind": "secret-ping", "payload": {}, "rendered": "secret" }),
+            ),
+            parent_entry(
+                923,
+                "b-000922",
+                "message-delivered",
+                &json!({ "case_id": "c-000001", "message": "f-000922", "seat_id": "s-000001", "attempt": 1 }),
+            ),
+            parent_entry(
+                924,
+                "b-000924",
+                "message-recorded",
+                &json!({ "case_id": "c-000001", "origin": { "kind": "direct-seat", "from_seat": "s-000001" }, "from_role": "lead", "to_role": "reader", "message_kind": "own-ping", "payload": {}, "rendered": "own" }),
+            ),
+            parent_entry(
+                925,
+                "b-000924",
+                "message-delivered",
+                &json!({ "case_id": "c-000001", "message": "f-000924", "seat_id": "s-000002", "attempt": 1 }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn blind_seat_story_hides_out_of_view_child_ended_and_other_seats_messages() {
+        let (world, now) = world("base");
+        let vis = BTreeSet::from([
+            CaseId::new("c-000001").unwrap(),
+            CaseId::new("c-000002").unwrap(),
+        ]);
+        let viewer = SeatId::new("s-000002").unwrap();
+        let mut seat_inp = case_inputs_scoped(
+            &world,
+            &CaseId::new("c-000001").unwrap(),
+            Some((&vis, Some(&viewer))),
+            now,
+        )
+        .unwrap();
+        let mut host_inp = inputs(&world, "c-000001", now);
+        let extra = blind_parent_events();
+        seat_inp.trail.extend(extra.clone());
+        host_inp.trail.extend(extra);
+
+        for mode in [StoryMode::Folded, StoryMode::All] {
+            let seat_doc = story(&seat_inp, mode);
+            let seat_json = serde_json::to_string(&seat_doc).unwrap();
+            assert!(
+                !seat_json.contains("c-000003") && !seat_json.contains("b-000920"),
+                "{seat_json}"
+            );
+            assert!(!seat_json.contains("b-000922"), "{seat_json}");
+            assert!(
+                seat_json.contains("c-000002") && seat_json.contains("b-000924"),
+                "{seat_json}"
+            );
+
+            let host_doc = story(&host_inp, mode);
+            let host_json = serde_json::to_string(&host_doc).unwrap();
+            assert!(
+                host_json.contains("c-000003") && host_json.contains("b-000922"),
+                "{host_json}"
+            );
+        }
     }
 }

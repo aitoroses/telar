@@ -7,7 +7,7 @@ use jiff::Timestamp;
 use serde_json::Number;
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::case::{CaseSnapshot, NextStep, OpenDebt, ReplayedWorld};
-use telar_core::protocol::{CaseId, CasesHash, ExactJson};
+use telar_core::protocol::{CaseId, CasesHash, ExactJson, FactId};
 use telar_core::seat::{SeatId, SeatKey, SeatRecord};
 use telar_core::trail::{
     BatchId, CheckMethod, Entry, Fact, OpenOrigin, ReadingsScope, WorkEvidence,
@@ -19,6 +19,7 @@ const QUOTE_MAX_CHARS: usize = 80;
 
 pub type Owed = (OpenDebt, Option<SeatId>);
 pub type ChildCase = (CaseSnapshot, Option<String>);
+pub type ViewScope<'a> = (&'a BTreeSet<CaseId>, Option<&'a SeatId>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataMode {
@@ -41,6 +42,8 @@ pub struct CaseInputs {
     pub entries: Vec<Entry>,
     pub trail: Vec<Entry>,
     pub seats: BTreeMap<SeatId, SeatRecord>,
+    pub visible_cases: Option<BTreeSet<CaseId>>,
+    pub viewer_seat: Option<SeatId>,
     pub now: TimestampMs,
 }
 
@@ -60,9 +63,10 @@ pub fn case_inputs(world: &ReplayedWorld, id: &CaseId, now: TimestampMs) -> Opti
 pub fn case_inputs_scoped(
     world: &ReplayedWorld,
     id: &CaseId,
-    visible: Option<&BTreeSet<CaseId>>,
+    scope: Option<ViewScope<'_>>,
     now: TimestampMs,
 ) -> Option<CaseInputs> {
+    let visible = scope.map(|(v, _)| v);
     if visible.is_some_and(|set| !set.contains(id)) {
         return None;
     }
@@ -95,6 +99,8 @@ pub fn case_inputs_scoped(
         entries,
         trail,
         seats: world.seats().clone(),
+        visible_cases: visible.cloned(),
+        viewer_seat: scope.and_then(|(_, s)| s.cloned()),
         now,
     })
 }
@@ -293,10 +299,14 @@ fn finish_cost(turns: usize, unknown_turns: usize, shared_turns: usize, usd_sum:
 #[must_use]
 pub fn story(inputs: &CaseInputs, mode: StoryMode) -> StoryDoc {
     let id = inputs.case.id();
+    let msgs = viewer_messages(&inputs.trail, inputs.viewer_seat.as_ref());
     let case_entries: Vec<&Entry> = inputs
         .trail
         .iter()
-        .filter(|entry| entry_belongs_to_case(entry, id, &inputs.seats))
+        .filter(|entry| {
+            entry_belongs_to_case(entry, id, &inputs.seats)
+                && entry_visible_to_viewer(entry, inputs, &msgs)
+        })
         .collect();
     if mode == StoryMode::All {
         let events = case_entries
@@ -317,6 +327,96 @@ pub fn story(inputs: &CaseInputs, mode: StoryMode) -> StoryDoc {
         };
     }
     fold_story(id, &case_entries)
+}
+
+fn viewer_messages<'a>(trail: &'a [Entry], viewer: Option<&SeatId>) -> BTreeSet<&'a FactId> {
+    let Some(seat) = viewer else {
+        return BTreeSet::new();
+    };
+    trail
+        .iter()
+        .filter_map(|entry| match entry.fact() {
+            Fact::MessageDelivered(d) if d.seat_id() == seat => Some(d.message()),
+            Fact::MessageWithheld {
+                message, seat_id, ..
+            } if seat_id == seat => Some(message),
+            Fact::SpecAdopted { .. }
+            | Fact::RulesAdopted { .. }
+            | Fact::CaseMoved { .. }
+            | Fact::CaseOpened { .. }
+            | Fact::SeatBound { .. }
+            | Fact::SeatClosed { .. }
+            | Fact::RoleAvailabilityChanged { .. }
+            | Fact::AnswerRecorded { .. }
+            | Fact::AuthorizationRecorded { .. }
+            | Fact::MessageRecorded { .. }
+            | Fact::MessageDelivered(_)
+            | Fact::MessageWithheld { .. }
+            | Fact::CaseDataRecorded { .. }
+            | Fact::BoundLimitReached { .. }
+            | Fact::BoundResolved { .. }
+            | Fact::CheckObserved { .. }
+            | Fact::StepTaken { .. }
+            | Fact::CaseClosed { .. }
+            | Fact::CaseCancelled { .. }
+            | Fact::ChildEnded { .. }
+            | Fact::ExtensionObserved(_)
+            | Fact::ClockAdvanced { .. }
+            | Fact::MessageRead { .. }
+            | Fact::MessageAcked { .. }
+            | Fact::AckMissed { .. }
+            | Fact::AckMissOpenRefused { .. }
+            | Fact::ActionRequested { .. }
+            | Fact::ActionCompleted { .. }
+            | Fact::WorkRecorded { .. } => None,
+        })
+        .collect()
+}
+
+fn entry_visible_to_viewer(
+    entry: &Entry,
+    inputs: &CaseInputs,
+    viewer_msgs: &BTreeSet<&FactId>,
+) -> bool {
+    match entry.fact() {
+        Fact::ChildEnded { child_case_id, .. } => inputs
+            .visible_cases
+            .as_ref()
+            .is_none_or(|vis| vis.contains(child_case_id)),
+        Fact::MessageDelivered(d) => inputs.viewer_seat.as_ref().is_none_or(|s| d.seat_id() == s),
+        Fact::MessageWithheld { seat_id, .. }
+        | Fact::MessageRead { seat_id, .. }
+        | Fact::MessageAcked { seat_id, .. } => {
+            inputs.viewer_seat.as_ref().is_none_or(|s| seat_id == s)
+        }
+        Fact::MessageRecorded { .. } => {
+            inputs.viewer_seat.is_none() || viewer_msgs.contains(entry.id())
+        }
+        Fact::AckMissed { message, .. } | Fact::AckMissOpenRefused { message, .. } => {
+            inputs.viewer_seat.is_none() || viewer_msgs.contains(message)
+        }
+        Fact::SpecAdopted { .. }
+        | Fact::RulesAdopted { .. }
+        | Fact::CaseMoved { .. }
+        | Fact::CaseOpened { .. }
+        | Fact::SeatBound { .. }
+        | Fact::SeatClosed { .. }
+        | Fact::RoleAvailabilityChanged { .. }
+        | Fact::AnswerRecorded { .. }
+        | Fact::AuthorizationRecorded { .. }
+        | Fact::CaseDataRecorded { .. }
+        | Fact::BoundLimitReached { .. }
+        | Fact::BoundResolved { .. }
+        | Fact::CheckObserved { .. }
+        | Fact::StepTaken { .. }
+        | Fact::CaseClosed { .. }
+        | Fact::CaseCancelled { .. }
+        | Fact::ExtensionObserved(_)
+        | Fact::ClockAdvanced { .. }
+        | Fact::ActionRequested { .. }
+        | Fact::ActionCompleted { .. }
+        | Fact::WorkRecorded { .. } => true,
+    }
 }
 
 fn entry_belongs_to_case(entry: &Entry, id: &CaseId, seats: &BTreeMap<SeatId, SeatRecord>) -> bool {

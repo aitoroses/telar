@@ -59,6 +59,7 @@ struct Loaded {
     instance: String,
     world: ReplayedWorld,
     visible: Option<BTreeSet<CaseId>>,
+    viewer_seat: Option<SeatId>,
 }
 
 type Qualified<'a> = (&'a str, Vec<String>);
@@ -152,7 +153,7 @@ fn load_context(context: &Context, cli_env: &CliEnv) -> Result<Loaded, Refusal> 
             &store,
             &default_validators(),
             &mut default_evaluators(),
-            &Principal::Seat(seat),
+            &Principal::Seat(seat.clone()),
         )
         .map_err(replay_err)?;
         let visible = snap.scope().visible().clone();
@@ -160,6 +161,7 @@ fn load_context(context: &Context, cli_env: &CliEnv) -> Result<Loaded, Refusal> 
             instance,
             world,
             visible: Some(visible),
+            viewer_seat: Some(seat),
         });
     }
     let world = replay_from_store_with(&store, &default_validators(), &mut default_evaluators())
@@ -168,6 +170,7 @@ fn load_context(context: &Context, cli_env: &CliEnv) -> Result<Loaded, Refusal> 
         instance,
         world,
         visible: None,
+        viewer_seat: None,
     })
 }
 
@@ -192,6 +195,7 @@ fn load_all(cli_env: &CliEnv) -> Result<Vec<Loaded>, Refusal> {
                 instance: reg.home.name,
                 world,
                 visible: None,
+                viewer_seat: None,
             })
         })
         .collect())
@@ -229,7 +233,13 @@ fn pick(
         [] => Err(not_found(query, loaded, scope)),
         [(idx, snap, _)] => loaded
             .get(*idx)
-            .and_then(|item| case_inputs_scoped(&item.world, snap.id(), item.visible.as_ref(), now))
+            .and_then(|item| {
+                let scope = item
+                    .visible
+                    .as_ref()
+                    .map(|v| (v, item.viewer_seat.as_ref()));
+                case_inputs_scoped(&item.world, snap.id(), scope, now)
+            })
             .map(|inputs| (inputs, now))
             .ok_or_else(|| not_found(query, loaded, scope)),
         many => Err(ambiguous(query, loaded, many, scope)),
