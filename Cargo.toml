@@ -42,6 +42,7 @@ telar-scenario = { path = "crates/telar-scenario" }
 telar-scratch = { path = "crates/telar-scratch" }
 telar-std = { path = "crates/telar-std" }
 telar-store = { path = "crates/telar-store" }
+telar-view = { path = "crates/telar-view" }
 tempfile = "3.27.0"
 terminal_size = "0.4.3"
 thiserror = "2.0.21"
@@ -81,6 +82,10 @@ dev = ["rusqlite", "serde_json", "telar-scratch"]
 normal = ["serde_json", "telar-core", "telar-powers", "telar-std", "telar-store"]
 dev = ["serde_json", "telar-scratch", "telar-std"]
 
+[workspace.metadata.dependencies.telar-view]
+normal = ["jiff", "serde", "serde_json", "telar-core"]
+dev = ["serde_json", "telar-powers", "telar-scenario", "telar-scratch", "telar-store"]
+
 [workspace.metadata.dependencies.telar-cli]
 normal = [
   "anstream",
@@ -98,6 +103,7 @@ normal = [
   "telar-scenario",
   "telar-std",
   "telar-store",
+  "telar-view",
   "terminal_size",
   "tsrs_compiler",
   "tsrs_core",

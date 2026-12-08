@@ -168,7 +168,7 @@ libc = "0.2"
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
         check(Path::new(root))
             .code(0)
-            .stdout(contains("crates: 9 dependency breaks: 0"));
+            .stdout(contains("crates: 10 dependency breaks: 0"));
     }
 
     #[test]

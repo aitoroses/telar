@@ -14,9 +14,9 @@ expect() {
 
 expect "crates/telar-cli/src/main.rs" "affected telar-cli"
 expect "crates/telar-source-check/src/main.rs" "affected telar-source-check"
-expect "crates/telar-store/src/lib.rs" "affected telar-cli telar-scenario telar-store"
-expect "crates/telar-core/src/lib.rs" "affected telar-cli telar-core telar-js telar-powers telar-scenario telar-std telar-store"
-expect "crates/telar-scratch/src/lib.rs" "affected telar-cli telar-js telar-powers telar-scenario telar-scratch telar-source-check telar-std telar-store"
+expect "crates/telar-store/src/lib.rs" "affected telar-cli telar-scenario telar-store telar-view"
+expect "crates/telar-core/src/lib.rs" "affected telar-cli telar-core telar-js telar-powers telar-scenario telar-std telar-store telar-view"
+expect "crates/telar-scratch/src/lib.rs" "affected telar-cli telar-js telar-powers telar-scenario telar-scratch telar-source-check telar-std telar-store telar-view"
 expect "packages/telar/src/index.ts" "all"
 expect "README.md" "all"
 expect "Cargo.lock" "all"
