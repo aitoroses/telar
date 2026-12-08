@@ -11,7 +11,7 @@ use super::configuration::{
     configured_plugins_with_transport,
 };
 use super::draft::{OpenedTrail, TrailMode, close_plugins, open_trail_with};
-use super::home::{CliEnv, InstallationHome, RegisteredEntry, files_for_dir, same_dir};
+use super::home::{CliEnv, InstallationHome, PauseState, RegisteredEntry, files_for_dir, same_dir};
 use super::installation::{CONFIG, LOCK, locked_hashes};
 use super::refusal::cli_refusal;
 use super::release::CachePolicy;
@@ -75,12 +75,10 @@ fn update(
     let text = read_config(&files)?;
     let collected = collect_modules(dir, &text)?;
     let candidate = build_lock_and_hashes(dir, &collected)?;
-    let home = resolve_update_home(dir, (&text, &collected), cli_env)?;
-    check_checkout_owner(dir, home.as_ref())?;
-    let has_trail = match &home {
-        Some(home) => home.probe_trail()?,
-        None => false,
-    };
+    let declared = declared_config_name(&text, &collected);
+    let home = resolve_update_home(dir, declared.as_deref(), cli_env)?;
+    check_declared_name(home.as_ref(), declared.as_deref())?;
+    let has_trail = probe_and_check_owner(dir, home.as_ref())?;
     let ctx = UpdateContext {
         dir,
         files: &files,
@@ -135,9 +133,47 @@ fn build_lock_and_hashes(
     Ok(LockCandidate { lock, hashes })
 }
 
+fn declared_config_name(
+    text: &str,
+    collected: &BTreeMap<String, CollectedModule>,
+) -> Option<String> {
+    evaluate_for_check(text, collected)
+        .ok()
+        .and_then(|ev| config_name(&ev.config).ok())
+        .map(|name| name.as_str().to_owned())
+}
+
+fn registered_home_for_dir(
+    dir: &Path,
+    declared: Option<&str>,
+    cli_env: &CliEnv,
+) -> Result<Option<InstallationHome>, ConfigFailure> {
+    let Ok(registered) = InstallationHome::list_registered(cli_env) else {
+        return Ok(None);
+    };
+    let matches: Vec<_> = registered
+        .into_iter()
+        .filter_map(|entry| match entry {
+            RegisteredEntry::Valid(reg) if same_dir(&reg.config_dir, dir) => Some(reg),
+            RegisteredEntry::Valid(_) | RegisteredEntry::Invalid { .. } => None,
+        })
+        .collect();
+    if let Some(name) = declared
+        && let Some(exact) = matches.iter().find(|reg| reg.home.name == name)
+    {
+        return Ok(Some(exact.home.clone()));
+    }
+    for reg in matches {
+        if reg.paused == PauseState::Active || reg.home.probe_trail()? {
+            return Ok(Some(reg.home));
+        }
+    }
+    Ok(None)
+}
+
 fn resolve_update_home(
     dir: &Path,
-    (text, collected): (&str, &BTreeMap<String, CollectedModule>),
+    declared: Option<&str>,
     cli_env: &CliEnv,
 ) -> Result<Option<InstallationHome>, ConfigFailure> {
     if let Some(name) = cli_env.explicit_instance.as_deref() {
@@ -145,41 +181,59 @@ fn resolve_update_home(
             .map(Some)
             .map_err(ConfigFailure::Failed);
     }
-    if let Some(name) = evaluate_for_check(text, collected)
-        .ok()
-        .and_then(|ev| config_name(&ev.config).ok())
-    {
-        return Ok(InstallationHome::resolve(name.as_str(), cli_env).ok());
+    if let Some(home) = registered_home_for_dir(dir, declared, cli_env)? {
+        return Ok(Some(home));
     }
-    let registered = InstallationHome::list_registered(cli_env).unwrap_or_default();
-    Ok(registered.into_iter().find_map(|entry| match entry {
-        RegisteredEntry::Valid(reg) if same_dir(&reg.config_dir, dir) => Some(reg.home),
-        RegisteredEntry::Valid(_) | RegisteredEntry::Invalid { .. } => None,
-    }))
+    Ok(declared.and_then(|name| InstallationHome::resolve(name, cli_env).ok()))
 }
 
-fn check_checkout_owner(dir: &Path, home: Option<&InstallationHome>) -> Result<(), ConfigFailure> {
+fn check_declared_name(
+    home: Option<&InstallationHome>,
+    declared: Option<&str>,
+) -> Result<(), ConfigFailure> {
+    if let (Some(home), Some(name)) = (home, declared)
+        && name != home.name
+    {
+        return Err(config_name_changed_refusal(&home.name, name));
+    }
+    Ok(())
+}
+
+fn config_name_changed_refusal(expected: &str, actual: &str) -> ConfigFailure {
+    ConfigFailure::Refused(cli_refusal(
+        "CONFIG_NAME_CHANGED",
+        format!("host.json names {expected} but telar.config.ts names {actual}"),
+        "Run telar check in the configuration directory to re-register it.",
+    ))
+}
+
+fn probe_and_check_owner(
+    dir: &Path,
+    home: Option<&InstallationHome>,
+) -> Result<bool, ConfigFailure> {
     let Some(home) = home else {
-        return Ok(());
+        return Ok(false);
     };
-    if let Some(reg) = home.read_config_dir()?
-        && !same_dir(&reg, dir)
+    let has_trail = home.probe_trail()?;
+    if let Some(meta) = home.read_host_meta()?
+        && !same_dir(&meta.config_dir, dir)
+        && (has_trail || meta.paused == PauseState::Active)
     {
         return Err(ConfigFailure::Refused(cli_refusal(
             "INSTANCE_ELSEWHERE",
             format!(
                 "instance {} is registered at {}, not at {}",
                 home.name,
-                reg.display(),
+                meta.config_dir.display(),
                 dir.display()
             ),
             format!(
                 "Run telar update in {}, or give this installation another name.",
-                reg.display()
+                meta.config_dir.display()
             ),
         )));
     }
-    Ok(())
+    Ok(has_trail)
 }
 
 fn write_lock_and_types(ctx: &UpdateContext<'_>, lock: &str) -> Result<(), ConfigFailure> {
@@ -200,14 +254,10 @@ fn update_with_trail(
 ) -> Result<UpdateOutput, ConfigFailure> {
     let admitted = admitted_config_with(ctx.dir, CachePolicy::ReadWrite)?;
     if admitted.name.as_str() != home.name {
-        return Err(ConfigFailure::Refused(cli_refusal(
-            "CONFIG_NAME_CHANGED",
-            format!(
-                "host.json names {} but telar.config.ts names {}",
-                home.name, admitted.name
-            ),
-            "Run telar check in the configuration directory to re-register it.",
-        )));
+        return Err(config_name_changed_refusal(
+            &home.name,
+            admitted.name.as_str(),
+        ));
     }
     let plugins = configured_plugins_with_transport(
         &admitted.source,
@@ -240,8 +290,8 @@ fn apply_update_on_trail(
     lock: &str,
 ) -> Result<AdoptAndMove, ConfigFailure> {
     let preflight = check_adopt_preflight(opened, target)?;
-    write_lock_and_types(ctx, lock)?;
     let applied = adopt_and_move_in_tx(opened, target, preflight)?;
+    write_lock_and_types(ctx, lock)?;
     if applied.changed {
         opened.commit()?;
     }

@@ -1065,4 +1065,89 @@ export function call(frame) {{
         assert!(!check_out.contains("MOVE "), "{check_out}");
         env.telar().arg("replay").assert().success();
     }
+
+    #[test]
+    fn update_foreign_checkout_allows_paused_pre_trail_and_refuses_active_or_trailed() {
+        let env = AdoptEnv::new("adopt-cli-foreign-modes");
+        let v1_val = spec_json(1, "finish-v1");
+        let v2_val = spec_json(2, "finish-v2");
+        install(&env, &v1_val);
+        let foreign = env.team.parent().unwrap().join("foreign-pre-trail");
+        fs::create_dir_all(&foreign).unwrap();
+        fs::write(foreign.join("telar.config.ts"), CONFIG).unwrap();
+        fs::write(
+            foreign.join("installation.mjs"),
+            installation_module(&v2_val),
+        )
+        .unwrap();
+        let lock_v1 = fs::read_to_string(env.team.join("telar.lock")).unwrap();
+        fs::write(foreign.join("telar.lock"), &lock_v1).unwrap();
+
+        env.telar()
+            .current_dir(&foreign)
+            .arg("update")
+            .assert()
+            .success()
+            .stdout(contains("UPDATED telar.lock"));
+        assert!(!env.trail.exists());
+        assert_ne!(
+            fs::read_to_string(foreign.join("telar.lock")).unwrap(),
+            lock_v1
+        );
+
+        env.telar()
+            .args(["resume", "adopt-cli-demo"])
+            .assert()
+            .success();
+        let lock_before = fs::read_to_string(foreign.join("telar.lock")).unwrap();
+        fs::write(
+            foreign.join("installation.mjs"),
+            installation_module(&v1_val),
+        )
+        .unwrap();
+        let active_err = env
+            .telar()
+            .current_dir(&foreign)
+            .arg("update")
+            .assert()
+            .failure();
+        assert_eq!(
+            parse_refusal(&active_err.get_output().stdout)["code"],
+            json!("INSTANCE_ELSEWHERE")
+        );
+        assert_eq!(
+            fs::read_to_string(foreign.join("telar.lock")).unwrap(),
+            lock_before
+        );
+    }
+
+    #[test]
+    fn plain_update_on_renamed_registered_checkout_refuses_leaving_lock_and_trail_unchanged() {
+        let env = AdoptEnv::new("adopt-cli-renamed-update");
+        let v1_val = spec_json(1, "finish-v1");
+        let v1_cfg = "import { demo } from \"./installation.mjs\";\nexport default demo.config({ name: \"adopt-cli-demo\", initialCases: [{ kind: \"open\", protocol: \"work\", data: {} }], seating: { roles: { lead: { manual: true }, worker: { manual: true } } } });\n";
+        install_with_config(&env, &v1_val, v1_cfg);
+        env.telar().args(["host", "--once"]).assert().success();
+        let lock_before = fs::read_to_string(env.team.join("telar.lock")).unwrap();
+        let trail_before = fs::read(&env.trail).unwrap();
+
+        let mut renamed_spec = spec_json(2, "finish-v2");
+        renamed_spec["name"] = json!("renamed-demo");
+        let renamed_mod =
+            installation_module(&renamed_spec).replace("\"adopt-cli-demo\"", "\"renamed-demo\"");
+        let renamed_cfg = v1_cfg.replace("\"adopt-cli-demo\"", "\"renamed-demo\"");
+        fs::write(env.team.join("installation.mjs"), renamed_mod).unwrap();
+        fs::write(env.team.join("telar.config.ts"), renamed_cfg).unwrap();
+
+        let err = env.telar().arg("update").assert().failure();
+        assert_eq!(
+            parse_refusal(&err.get_output().stdout)["code"],
+            json!("CONFIG_NAME_CHANGED")
+        );
+        assert_eq!(
+            fs::read_to_string(env.team.join("telar.lock")).unwrap(),
+            lock_before
+        );
+        assert_eq!(fs::read(&env.trail).unwrap(), trail_before);
+    }
 }
