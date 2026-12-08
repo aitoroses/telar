@@ -1,0 +1,9 @@
+{
+  "format": "telar.scenario/1",
+  "id": "proof/cancel-children-live",
+  "title": "A planned outcome with a consult and an escalation below it opens and waits",
+  "spec": "cancel-children-live.spec.json",
+  "steps": [
+    {"input": {"kind": "open", "protocol": "outcome", "data": {"project": "p"}, "as": "o"}, "expect": {"states": {"$o": "new"}}}
+  ]
+}

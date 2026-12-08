@@ -1,0 +1,223 @@
+{
+  "format": "telar.scenario/1",
+  "id": "proof/cancel-children-subtree",
+  "title": "Withdrawing an outcome ends its whole open child subtree, leaves no child debt and closes the outcome in one step",
+  "spec": "cancel-children.spec.json",
+  "steps": [
+    {
+      "input": {
+        "kind": "open",
+        "protocol": "outcome",
+        "data": {
+          "project": "p"
+        },
+        "as": "o"
+      }
+    },
+    {
+      "input": {
+        "kind": "bind-seat",
+        "binding": "all",
+        "role": "chief",
+        "as": "ch"
+      }
+    },
+    {
+      "input": {
+        "kind": "bind-seat",
+        "binding": "all",
+        "role": "owner",
+        "as": "ow"
+      }
+    },
+    {
+      "note": "an open consult with an open escalation below it (a grandchild)",
+      "input": {
+        "kind": "open",
+        "protocol": "consult",
+        "parent": "$o",
+        "forRole": "owner",
+        "data": {},
+        "as": "c1"
+      }
+    },
+    {
+      "input": {
+        "kind": "open",
+        "protocol": "escalation",
+        "parent": "$c1",
+        "forRole": "owner",
+        "data": {},
+        "as": "e1"
+      }
+    },
+    {
+      "note": "a second consult and a direct escalation",
+      "input": {
+        "kind": "open",
+        "protocol": "consult",
+        "parent": "$o",
+        "forRole": "owner",
+        "data": {},
+        "as": "c2"
+      }
+    },
+    {
+      "input": {
+        "kind": "open",
+        "protocol": "escalation",
+        "parent": "$o",
+        "forRole": "owner",
+        "data": {},
+        "as": "e2"
+      }
+    },
+    {
+      "note": "a consult that already ended before the withdrawal",
+      "input": {
+        "kind": "open",
+        "protocol": "consult",
+        "parent": "$o",
+        "forRole": "owner",
+        "data": {},
+        "as": "c3"
+      }
+    },
+    {
+      "input": {
+        "kind": "answer",
+        "case": "$c3",
+        "seat": "$ow",
+        "payload": {}
+      },
+      "expect": {
+        "phases": {
+          "$c3": "closed",
+          "$c1": "open",
+          "$e1": "open",
+          "$c2": "open",
+          "$e2": "open",
+          "$o": "open"
+        }
+      }
+    },
+    {
+      "note": "a final step without cancel-children still refuses open children",
+      "input": {
+        "kind": "answer",
+        "case": "$o",
+        "seat": "$ow",
+        "payload": {}
+      },
+      "expect": {
+        "result": {
+          "ok": false,
+          "code": "OPEN_CHILDREN_REMAIN"
+        },
+        "phases": {
+          "$o": "open",
+          "$c1": "open",
+          "$e1": "open",
+          "$c2": "open",
+          "$e2": "open"
+        },
+        "trail": {
+          "absent": [
+            {
+              "kind": "case-closed"
+            },
+            {
+              "kind": "case-cancelled"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "note": "the withdrawing step is payable while children are open: the chief's debt on the outcome is not waiting-suppressed and the open children's debts stay payable before it",
+      "input": {
+        "kind": "answer",
+        "case": "$o",
+        "seat": "$ch",
+        "payload": {
+          "reason": "no longer wanted"
+        }
+      },
+      "expect": {
+        "result": {
+          "ok": true
+        },
+        "states": {
+          "$o": "withdrawn"
+        },
+        "phases": {
+          "$o": "closed",
+          "$c1": "cancelled",
+          "$e1": "cancelled",
+          "$c2": "cancelled",
+          "$e2": "cancelled",
+          "$c3": "closed"
+        },
+        "debts": {
+          "$o": {},
+          "$c1": {},
+          "$e1": {},
+          "$c2": {},
+          "$e2": {},
+          "$c3": {}
+        },
+        "seatDebts": {
+          "$ow": [],
+          "$ch": []
+        },
+        "trail": {
+          "scope": "step",
+          "sequence": [
+            {
+              "kind": "case-cancelled",
+              "case_id": "$e1",
+              "reason": "no longer wanted"
+            },
+            {
+              "kind": "case-cancelled",
+              "case_id": "$c1",
+              "reason": "no longer wanted"
+            },
+            {
+              "kind": "case-closed",
+              "case_id": "$o"
+            }
+          ],
+          "counts": [
+            {
+              "match": {
+                "kind": "case-cancelled"
+              },
+              "equals": 4
+            },
+            {
+              "match": {
+                "kind": "case-closed"
+              },
+              "equals": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "note": "a cancelled descendant takes no further answer",
+      "input": {
+        "kind": "answer",
+        "case": "$e1",
+        "seat": "$ow",
+        "payload": {}
+      },
+      "expect": {
+        "result": {
+          "ok": false
+        }
+      }
+    }
+  ]
+}

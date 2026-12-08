@@ -1,0 +1,188 @@
+{
+  "format": "telar.spec/1",
+  "name": "cancel-proof",
+  "schemas": {
+    "str": {
+      "kind": "string",
+      "nonEmpty": true
+    },
+    "d": {
+      "kind": "struct",
+      "fields": {
+        "project": {
+          "schema": {
+            "kind": "ref",
+            "schema": "str"
+          }
+        }
+      }
+    },
+    "e": {
+      "kind": "struct",
+      "fields": {}
+    },
+    "why": {
+      "kind": "struct",
+      "fields": {
+        "reason": {
+          "schema": {
+            "kind": "ref",
+            "schema": "str"
+          }
+        }
+      }
+    }
+  },
+  "classes": {
+    "ops": {
+      "authorizedRoles": [
+        "chief"
+      ],
+      "requires": [],
+      "admitsImpossible": false
+    }
+  },
+  "roles": {
+    "chief": {
+      "view": "all"
+    },
+    "owner": {
+      "view": "all"
+    }
+  },
+  "checks": {},
+  "actions": {},
+  "messages": {},
+  "root": "outcome",
+  "protocols": {
+    "outcome": {
+      "states": [
+        "proving",
+        "withdrawn",
+        "done"
+      ],
+      "start": "proving",
+      "final": [
+        "withdrawn",
+        "done"
+      ],
+      "data": "d",
+      "children": [
+        "consult",
+        "escalation"
+      ],
+      "steps": [
+        {
+          "name": "withdraw",
+          "from": "proving",
+          "to": "withdrawn",
+          "needs": [
+            {
+              "kind": "answer",
+              "roles": [
+                "chief"
+              ],
+              "shape": "why"
+            }
+          ],
+          "then": [
+            {
+              "kind": "cancel-children",
+              "reason": {
+                "$answer": "reason"
+              }
+            }
+          ]
+        },
+        {
+          "name": "finish",
+          "from": "proving",
+          "to": "done",
+          "needs": [
+            {
+              "kind": "answer",
+              "roles": [
+                "owner"
+              ],
+              "shape": "e"
+            }
+          ],
+          "then": []
+        }
+      ]
+    },
+    "consult": {
+      "states": [
+        "asked",
+        "answered"
+      ],
+      "start": "asked",
+      "final": [
+        "answered"
+      ],
+      "data": "e",
+      "children": [
+        "escalation"
+      ],
+      "steps": [
+        {
+          "name": "answer",
+          "from": "asked",
+          "to": "answered",
+          "needs": [
+            {
+              "kind": "answer",
+              "roles": [
+                "owner"
+              ],
+              "shape": "e"
+            }
+          ],
+          "then": []
+        }
+      ]
+    },
+    "escalation": {
+      "states": [
+        "talking",
+        "resolved"
+      ],
+      "start": "talking",
+      "final": [
+        "resolved"
+      ],
+      "data": "e",
+      "children": [],
+      "steps": [
+        {
+          "name": "resolve",
+          "from": "talking",
+          "to": "resolved",
+          "needs": [
+            {
+              "kind": "answer",
+              "roles": [
+                "owner"
+              ],
+              "shape": "e"
+            }
+          ],
+          "then": []
+        }
+      ]
+    }
+  },
+  "roster": {
+    "bindings": {
+      "chief": {
+        "by": "all"
+      },
+      "owner": {
+        "by": "all"
+      }
+    },
+    "seating": {},
+    "caps": {},
+    "grants": {}
+  }
+}

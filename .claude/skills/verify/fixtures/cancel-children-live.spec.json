@@ -1,0 +1,216 @@
+{
+  "format": "telar.spec/1",
+  "name": "cancel-live",
+  "schemas": {
+    "str": {
+      "kind": "string",
+      "nonEmpty": true
+    },
+    "d": {
+      "kind": "struct",
+      "fields": {
+        "project": {
+          "schema": {
+            "kind": "ref",
+            "schema": "str"
+          }
+        }
+      }
+    },
+    "e": {
+      "kind": "struct",
+      "fields": {}
+    },
+    "why": {
+      "kind": "struct",
+      "fields": {
+        "reason": {
+          "schema": {
+            "kind": "ref",
+            "schema": "str"
+          }
+        }
+      }
+    }
+  },
+  "classes": {
+    "ops": {
+      "authorizedRoles": [
+        "chief"
+      ],
+      "requires": [],
+      "admitsImpossible": false
+    }
+  },
+  "roles": {
+    "chief": {
+      "view": "all"
+    },
+    "owner": {
+      "view": "all"
+    }
+  },
+  "checks": {},
+  "actions": {},
+  "messages": {},
+  "root": "outcome",
+  "protocols": {
+    "outcome": {
+      "states": [
+        "new",
+        "proving",
+        "withdrawn"
+      ],
+      "start": "new",
+      "final": [
+        "withdrawn"
+      ],
+      "data": "d",
+      "children": [
+        "consult"
+      ],
+      "steps": [
+        {
+          "name": "plan",
+          "from": "new",
+          "to": "proving",
+          "needs": [
+            {
+              "kind": "answer",
+              "roles": [
+                "chief"
+              ],
+              "shape": "e"
+            }
+          ],
+          "then": [
+            {
+              "kind": "open-child",
+              "protocol": "consult",
+              "forRole": "owner",
+              "dataMap": {}
+            }
+          ]
+        },
+        {
+          "name": "withdraw",
+          "from": "proving",
+          "to": "withdrawn",
+          "needs": [
+            {
+              "kind": "answer",
+              "roles": [
+                "chief"
+              ],
+              "shape": "why"
+            }
+          ],
+          "then": [
+            {
+              "kind": "cancel-children",
+              "reason": {
+                "$answer": "reason"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "consult": {
+      "states": [
+        "intake",
+        "asked",
+        "answered"
+      ],
+      "start": "intake",
+      "final": [
+        "answered"
+      ],
+      "data": "e",
+      "children": [
+        "escalation"
+      ],
+      "steps": [
+        {
+          "name": "escalate",
+          "from": "intake",
+          "to": "asked",
+          "needs": [
+            {
+              "kind": "answer",
+              "roles": [
+                "owner"
+              ],
+              "shape": "e"
+            }
+          ],
+          "then": [
+            {
+              "kind": "open-child",
+              "protocol": "escalation",
+              "forRole": "owner",
+              "dataMap": {}
+            }
+          ]
+        },
+        {
+          "name": "answer",
+          "from": "asked",
+          "to": "answered",
+          "needs": [
+            {
+              "kind": "answer",
+              "roles": [
+                "owner"
+              ],
+              "shape": "e"
+            }
+          ],
+          "then": []
+        }
+      ]
+    },
+    "escalation": {
+      "states": [
+        "talking",
+        "resolved"
+      ],
+      "start": "talking",
+      "final": [
+        "resolved"
+      ],
+      "data": "e",
+      "children": [],
+      "steps": [
+        {
+          "name": "resolve",
+          "from": "talking",
+          "to": "resolved",
+          "needs": [
+            {
+              "kind": "answer",
+              "roles": [
+                "owner"
+              ],
+              "shape": "e"
+            }
+          ],
+          "then": []
+        }
+      ]
+    }
+  },
+  "roster": {
+    "bindings": {
+      "chief": {
+        "by": "all"
+      },
+      "owner": {
+        "by": "all"
+      }
+    },
+    "seating": {},
+    "caps": {},
+    "grants": {}
+  }
+}
