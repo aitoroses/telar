@@ -858,6 +858,15 @@
               "additionalProperties": { "$ref": "#/$defs/argValue" }
             }
           }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "reason"],
+          "properties": {
+            "kind": { "const": "cancel-children" },
+            "reason": { "$ref": "#/$defs/argValue" }
+          }
         }
       ]
     },

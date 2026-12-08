@@ -401,6 +401,9 @@ pub enum EffectSpec {
         action: ActionId,
         args: BTreeMap<String, ArgValue>,
     },
+    CancelChildren {
+        reason: ArgValue,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -507,6 +510,13 @@ impl StepSpec {
         let mut out = Vec::new();
         collect_message_needs(&self.needs, &mut out);
         out
+    }
+
+    #[must_use]
+    pub fn cancels_children(&self) -> bool {
+        self.then
+            .iter()
+            .any(|e| matches!(e, EffectSpec::CancelChildren { .. }))
     }
 }
 

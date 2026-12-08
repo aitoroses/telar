@@ -625,7 +625,7 @@ pub(super) fn closes_over_open_children(
     table: &CaseTable,
     rec: &CaseRecord,
 ) -> bool {
-    proto.is_final(&step.to) && has_open_children(table, rec)
+    proto.is_final(&step.to) && !step.cancels_children() && has_open_children(table, rec)
 }
 
 pub(super) fn step_needs_hold(

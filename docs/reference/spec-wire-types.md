@@ -355,10 +355,11 @@ export const check: Eq<
   | { readonly kind: "open-child"; readonly protocol: string; readonly forRole: string; readonly seatScopeFromField?: string; readonly dataMap: Readonly<Record<string, ArgValue>> }
   | { readonly kind: "emit-message"; readonly messageKind: string; readonly toRole: string; readonly payloadMap?: Readonly<Record<string, ArgValue>> }
   | { readonly kind: "call-action"; readonly action: string; readonly args: Readonly<Record<string, ArgValue>> }
+  | { readonly kind: "cancel-children"; readonly reason: ArgValue }
 > = true;
 ```
 
-Discriminated union of compiled step-effect wire forms (`"record-data"`, `"open-child"`, `"emit-message"`, `"call-action"`), lowered from [`set`](spec-core.md#set), [`append`](spec-core.md#append), [`openChild`](spec-core.md#openchild), [`emit`](spec-core.md#emit), and action calls. See [Effect](../learn/02-protocols-and-needs.md#effect).
+Discriminated union of compiled step-effect wire forms (`"record-data"`, `"open-child"`, `"emit-message"`, `"call-action"`, `"cancel-children"`), lowered from [`set`](spec-core.md#set), [`append`](spec-core.md#append), [`openChild`](spec-core.md#openchild), [`emit`](spec-core.md#emit), action calls, and [`cancelChildren`](spec-core.md#cancelchildren). See [Effect](../learn/02-protocols-and-needs.md#effect).
 
 ### `BoundByFieldDecl`
 

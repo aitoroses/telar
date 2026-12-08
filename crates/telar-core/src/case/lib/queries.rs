@@ -485,7 +485,7 @@ fn child_can_move(
             let Some(computed) = std_computed_unless_ruled_out(seams, spec, rec, step) else {
                 return false;
             };
-            proto.is_final(&step.to)
+            (proto.is_final(&step.to) && !step.cancels_children())
                 || needs_open_child(
                     (proto, &step.from),
                     table,

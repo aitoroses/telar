@@ -436,6 +436,16 @@ openChild satisfies (target: ProtocolTarget, opts: { readonly for: AnyRole; read
 
 Returns a frozen step [effect](../learn/02-protocols-and-needs.md#effect) (`kind: "open-child-effect"`) opening a child [case](../learn/01-why-telar.md#case) of `target` for `opts.for` with `opts.data` and optional `seatScopeFrom` field; [`compile`](#compile) also adds `target` to the parent protocol's `children`. Unknown roles or invalid protocol names fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Effect](../learn/02-protocols-and-needs.md#effect) and [Case](../learn/01-why-telar.md#case).
 
+### `cancelChildren`
+
+```ts
+import { cancelChildren, type ArgInput, type Effect } from "telar/spec";
+
+cancelChildren satisfies (opts: { readonly reason: ArgInput<string> }) => Effect;
+```
+
+Returns a frozen step [effect](../learn/02-protocols-and-needs.md#effect) (`kind: "cancel-children-effect"`) lowered by [`compile`](#compile) to `{ kind: "cancel-children", reason }` that cancels every open descendant [case](../learn/01-why-telar.md#case) deepest-first with the resolved `reason` and records each `child-ended` before `case-closed`, all in one atomic batch. Spec admission restricts `cancel-children` to steps entering a final state, at most once per step, never paired with [`openChild`](#openchild), and requires `reason` to statically resolve to a non-empty string (a non-empty string literal, a required non-empty string or enum case/answer field, or [`seat`](spec-schema.md#seat)/[`cause`](spec-schema.md#cause)). A final step with `cancelChildren` is payable while children are open and does not cause open children to suppress `waiting` on sibling debts in the same state; final steps without it still refuse open children. Non-JSON literal reasons throw `TypeError` in [`compile`](#compile). See [Effect](../learn/02-protocols-and-needs.md#effect) and [Case](../learn/01-why-telar.md#case).
+
 ## Send hooks, powers, read, and ISO UTC
 
 ### `decodeSendHookArgs`

@@ -4,10 +4,12 @@ use super::ids::{
     ClassName, FieldName, MessageKindName, ProtocolName, RoleName, SchemaName, StateName, StepName,
 };
 use super::jcs::ExactJson;
-use super::schema::{FieldSchema, TypeSchema, TypeSchemaKind, ValidatorRegistry, validate_value};
+use super::schema::{
+    FieldSchema, LiteralValue, TypeSchema, TypeSchemaKind, ValidatorRegistry, validate_value,
+};
 use super::spec::{CasesSpec, SpecProblem, SpecProblemKind};
 use super::spec_protocol::{
-    AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, EngineManagedFieldPolicy,
+    AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, EffectSpec, EngineManagedFieldPolicy,
     ManagedFieldSource, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap,
     StepBound, StepSpec,
 };
@@ -39,8 +41,7 @@ pub(super) struct StepCtx<'a> {
     pub(super) data: Option<&'a FieldMap>,
     pinned: &'a PinnedClassMap<'a>,
     answer: Option<AnsRef<'a>>,
-    step_name: &'a StepName,
-    step_from: &'a StateName,
+    step: &'a StepSpec,
 }
 
 impl<'a> StepCtx<'a> {
@@ -65,8 +66,7 @@ impl<'a> StepCtx<'a> {
             data: d,
             pinned: pin,
             answer,
-            step_name: &s.name,
-            step_from: &s.from,
+            step: s,
         }
     }
 }
@@ -434,7 +434,7 @@ impl<'a, 'b> Verifier<'a, 'b> {
         check_schema_exists(self.cases, shape, &format!("{np}.shape"), self.problems);
         self.verify_variants(shape, vars, np);
         for role in roles {
-            let key = (ctx.step_from.clone(), role.clone());
+            let key = (ctx.step.from.clone(), role.clone());
             let acc = sh.entry(key.clone()).or_insert_with(|| RoleShapeAcc {
                 shape: shape.clone(),
                 variant_steps: BTreeMap::new(),
@@ -442,7 +442,7 @@ impl<'a, 'b> Verifier<'a, 'b> {
             });
             let label = format!("({}, {})", key.0, key.1);
             if &acc.shape == shape {
-                self.record_role_vars(acc, (&label, ctx.step_name), vars, np);
+                self.record_role_vars(acc, (&label, &ctx.step.name), vars, np);
             } else {
                 self.ambig(&format!("{np}.shape"), format!("ambiguous shape {label}"));
             }
@@ -632,6 +632,147 @@ impl<'a, 'b> Verifier<'a, 'b> {
             if !map.contains_key(sf) {
                 self.viol(&sp, format!("{sf:?} must be in dataMap"));
             }
+        }
+    }
+    pub(super) fn verify_cancel_children(
+        &mut self,
+        ctx: &StepCtx<'_>,
+        index: usize,
+        reason: &ArgValue,
+        p: &str,
+    ) {
+        if !ctx.proto.is_final(&ctx.step.to) {
+            self.viol(
+                p,
+                format!(
+                    "cancel-children requires a final target state, not {}",
+                    ctx.step.to
+                ),
+            );
+        }
+        let dup = (ctx.step.then.iter().take(index))
+            .any(|e| matches!(e, EffectSpec::CancelChildren { .. }));
+        if dup {
+            self.viol(p, "duplicate cancel-children effect on step");
+        }
+        if (ctx.step.then.iter()).any(|e| matches!(e, EffectSpec::OpenChild { .. })) {
+            self.viol(p, "cancel-children cannot be combined with open-child");
+        }
+        let rpath = format!("{p}.reason");
+        self.verify_arg(ctx, reason, &rpath);
+        self.verify_non_empty_string_arg(ctx, reason, &rpath);
+    }
+    fn verify_non_empty_string_arg(&mut self, ctx: &StepCtx<'_>, arg: &ArgValue, p: &str) {
+        match arg {
+            ArgValue::Literal(ExactJson::String(s)) if !s.is_empty() => {}
+            ArgValue::Literal(_) => {
+                self.viol(p, "cancel-children reason must be a non-empty string");
+            }
+            ArgValue::Field(f) => {
+                if let Some(fs) = ctx.data.and_then(|df| df.get(f))
+                    && !self.is_required_non_empty_string(fs)
+                {
+                    self.viol(
+                        p,
+                        format!(
+                            "cancel-children reason field {f:?} must be a required non-empty string"
+                        ),
+                    );
+                }
+            }
+            ArgValue::Answer(f) => self.verify_non_empty_ans_field(ctx, f, p),
+            ArgValue::Seat(_) | ArgValue::Cause(_) => {}
+        }
+    }
+    fn verify_non_empty_ans_field(&mut self, ctx: &StepCtx<'_>, field: &str, p: &str) {
+        let Some((shape, vars)) = ctx.answer else {
+            return;
+        };
+        let Some(res) = self.resolve_name(shape) else {
+            return;
+        };
+        match &res.kind {
+            TypeSchemaKind::Struct { fields, .. } => {
+                if let Some(fs) = fields.get(field)
+                    && !self.is_required_non_empty_string(fs)
+                {
+                    self.viol(
+                        p,
+                        format!("cancel-children reason answer field {field:?} must be a required non-empty string"),
+                    );
+                }
+            }
+            TypeSchemaKind::Union { variants, .. } => {
+                self.verify_non_empty_union_field(variants, vars, field, p);
+            }
+            TypeSchemaKind::String { .. }
+            | TypeSchemaKind::Number { .. }
+            | TypeSchemaKind::Boolean { .. }
+            | TypeSchemaKind::Literal(_)
+            | TypeSchemaKind::Enum { .. }
+            | TypeSchemaKind::Array { .. }
+            | TypeSchemaKind::Ref(_) => {
+                self.viol(
+                    p,
+                    format!(
+                        "cancel-children reason answer shape {shape} must be a struct or union"
+                    ),
+                );
+            }
+        }
+    }
+    fn verify_non_empty_union_field(
+        &mut self,
+        variants: &'a BTreeMap<String, TypeSchema>,
+        selected: Option<&[String]>,
+        field: &str,
+        p: &str,
+    ) {
+        let sel: Vec<&str> = selected.map_or_else(
+            || variants.keys().map(String::as_str).collect(),
+            |l| l.iter().map(String::as_str).collect(),
+        );
+        for v in sel {
+            let Some(resolved) = variants.get(v).and_then(|s| self.resolve(s)) else {
+                continue;
+            };
+            let TypeSchemaKind::Struct { fields, .. } = &resolved.kind else {
+                self.viol(
+                    p,
+                    format!("cancel-children reason answer variant {v} must be a struct"),
+                );
+                continue;
+            };
+            if let Some(fs) = fields.get(field)
+                && !self.is_required_non_empty_string(fs)
+            {
+                self.viol(
+                    p,
+                    format!("cancel-children reason answer field {field:?} on variant {v} must be a required non-empty string"),
+                );
+            }
+        }
+    }
+    fn is_required_non_empty_string(&self, fs: &'a FieldSchema) -> bool {
+        if fs.optional {
+            return false;
+        }
+        match self.resolve(&fs.schema).map(|s| &s.kind) {
+            Some(TypeSchemaKind::String { non_empty, .. }) => *non_empty,
+            Some(TypeSchemaKind::Enum { values }) => {
+                !values.is_empty() && values.iter().all(|v| !v.is_empty())
+            }
+            Some(TypeSchemaKind::Literal(LiteralValue::String(s))) => !s.is_empty(),
+            Some(
+                TypeSchemaKind::Literal(LiteralValue::Number(_) | LiteralValue::Bool(_))
+                | TypeSchemaKind::Number { .. }
+                | TypeSchemaKind::Boolean { .. }
+                | TypeSchemaKind::Array { .. }
+                | TypeSchemaKind::Struct { .. }
+                | TypeSchemaKind::Union { .. }
+                | TypeSchemaKind::Ref(_),
+            )
+            | None => false,
         }
     }
     pub(super) fn verify_args(&mut self, ctx: &StepCtx<'_>, map: &ArgMap, base: &str) {

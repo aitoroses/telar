@@ -64,7 +64,7 @@ An **authorization** requires a [class](#class) before a [step](01-why-telar.md#
 
 ## Effect
 
-An **effect** is what a [step](01-why-telar.md#step) makes happen once its [needs](#need) hold. Steps record values into [case](01-why-telar.md#case) fields with [`set`](../reference/spec-core.md#set) (or [`append`](../reference/spec-core.md#append)) and trigger declared side effects listed in `then`.
+An **effect** is what a [step](01-why-telar.md#step) makes happen once its [needs](#need) hold. Steps record values into [case](01-why-telar.md#case) fields with [`set`](../reference/spec-core.md#set) (or [`append`](../reference/spec-core.md#append)), open or end child subtrees with [`openChild`](../reference/spec-core.md#openchild) and [`cancelChildren`](../reference/spec-core.md#cancelchildren), and trigger declared side effects listed in `then`.
 
 ## Action
 

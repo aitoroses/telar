@@ -18,7 +18,7 @@ use super::{
 };
 use crate::protocol::{
     BoundKey, BoundLimit, CaseId, CasesSpec, DataMap, EffectSpec, ExactJson, FactId, JsonInteger,
-    NonEmptyString, ProtocolSpec, RecordMode, RoleName, StepSpec, ValidatorRegistry,
+    NonEmptyString, ProtocolName, ProtocolSpec, RecordMode, RoleName, StepSpec, ValidatorRegistry,
     validate_data_map,
 };
 use crate::trail::{
@@ -398,6 +398,41 @@ fn queue_abort_tree(table: &mut CaseTable, root: &CaseId, note: &NonEmptyString)
     }
 }
 
+fn consume_pending_cancel_child_ended(
+    table: &mut CaseTable,
+    (parent_id, parent_phase): (&CaseId, CasePhase),
+    (child_id, protocol, outcome): (&CaseId, &ProtocolName, ChildEndOutcome),
+) -> Result<(), ReplayError> {
+    if table.pending_effects.is_empty() {
+        return Ok(());
+    }
+    let Some(PendingEffect::CancelChildEnded {
+        parent_case_id,
+        child_case_id,
+        protocol: expected_proto,
+        ..
+    }) = table.pending_effects.front()
+    else {
+        return Err(ReplayError::InvalidChildEnded {
+            case_id: parent_id.as_str().to_owned(),
+            reason: String::from("child-ended does not match pending effect"),
+        });
+    };
+    if parent_case_id != parent_id
+        || child_case_id != child_id
+        || expected_proto != protocol
+        || outcome != ChildEndOutcome::Cancelled
+        || matches!(parent_phase, CasePhase::Closed | CasePhase::Cancelled)
+    {
+        return Err(ReplayError::InvalidChildEnded {
+            case_id: parent_id.as_str().to_owned(),
+            reason: String::from("child-ended disagrees with pending cancel-children effect"),
+        });
+    }
+    table.pending_effects.pop_front();
+    Ok(())
+}
+
 pub(super) fn apply_child_ended(
     table: &mut CaseTable,
     spec: &CasesSpec,
@@ -412,7 +447,14 @@ pub(super) fn apply_child_ended(
     else {
         return Ok(());
     };
-    let _ = require_pinned_case(table, parent_id, spec.cases_hash())?;
+    let parent_phase = require_pinned_case(table, parent_id, spec.cases_hash())?
+        .snapshot
+        .phase;
+    consume_pending_cancel_child_ended(
+        table,
+        (parent_id, parent_phase),
+        (child_id, protocol, *outcome),
+    )?;
     let Some(child) = table.cases.get(child_id) else {
         return Err(ReplayError::InvalidChildEnded {
             case_id: parent_id.as_str().to_owned(),

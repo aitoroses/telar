@@ -187,7 +187,9 @@ impl<'a> Stager<'a> {
                 PendingEffect::RecordData { .. }
                 | PendingEffect::EmitMessage { .. }
                 | PendingEffect::MissOpenRefused { .. }
-                | PendingEffect::CallAction { .. } => staged
+                | PendingEffect::CallAction { .. }
+                | PendingEffect::CancelChild { .. }
+                | PendingEffect::CancelChildEnded { .. } => staged
                     .table
                     .cases
                     .get(effect.owner_case_id())
@@ -641,6 +643,31 @@ fn pending_effect_to_fact(
         PendingEffect::EmitMessage { .. } | PendingEffect::CallAction { .. } => {
             message_or_action_effect_to_fact(effect, staged, cases)
         }
+        PendingEffect::CancelChild {
+            child_case_id,
+            reason,
+            ..
+        } => (
+            "effect:cancel-children",
+            Fact::CaseCancelled {
+                case_id: child_case_id,
+                reason,
+            },
+        ),
+        PendingEffect::CancelChildEnded {
+            parent_case_id,
+            child_case_id,
+            protocol,
+            ..
+        } => (
+            "child-ended",
+            Fact::ChildEnded {
+                parent_case_id,
+                child_case_id,
+                protocol,
+                outcome: ChildEndOutcome::Cancelled,
+            },
+        ),
     }
 }
 

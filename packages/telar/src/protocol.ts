@@ -30,7 +30,13 @@ import type {
 } from "./schema.js";
 import type { BriefPiece, NonEmpty, Rec, RecordMode } from "./types.js";
 import type { UpcasterId } from "./upcaster.js";
-import { readFieldTableMeta, type FieldRef, type FieldTable, type RecordInput } from "./values.js";
+import {
+  readFieldTableMeta,
+  type ArgInput,
+  type FieldRef,
+  type FieldTable,
+  type RecordInput,
+} from "./values.js";
 
 type LabelsOfRole<R> = R extends Role<string, infer L> ? L : never;
 
@@ -117,6 +123,10 @@ export type Effect =
       readonly message: AnyMessageKind;
       readonly toRole: AnyRole;
       readonly payload?: Rec<unknown>;
+    }
+  | {
+      readonly kind: "cancel-children-effect";
+      readonly reason: ArgInput<string>;
     };
 
 export interface Step<
@@ -500,6 +510,13 @@ export function emit<P extends AnyStructContract>(
     message: msgKind,
     toRole: opts.to,
     ...(opts.payload !== undefined ? { payload: opts.payload } : {}),
+  });
+}
+
+export function cancelChildren(opts: { readonly reason: ArgInput<string> }): Effect {
+  return Object.freeze({
+    kind: "cancel-children-effect",
+    reason: opts.reason,
   });
 }
 

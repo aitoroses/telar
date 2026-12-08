@@ -334,6 +334,17 @@ pub(in crate::case) enum PendingEffect {
         action: ActionId,
         args: DataMap,
     },
+    CancelChild {
+        owner_case_id: CaseId,
+        child_case_id: CaseId,
+        reason: NonEmptyString,
+    },
+    CancelChildEnded {
+        owner_case_id: CaseId,
+        parent_case_id: CaseId,
+        child_case_id: CaseId,
+        protocol: ProtocolName,
+    },
 }
 
 impl PendingEffect {
@@ -345,6 +356,8 @@ impl PendingEffect {
             | Self::MissOpenRefused { case_id, .. }
             | Self::CallAction { case_id, .. } => case_id,
             Self::OpenChild { parent_case_id, .. } => parent_case_id,
+            Self::CancelChild { owner_case_id, .. }
+            | Self::CancelChildEnded { owner_case_id, .. } => owner_case_id,
         }
     }
 }
@@ -580,26 +593,33 @@ pub(super) fn recompute_step_effects(
     seams: (&CasesSpec, &ValidatorRegistry),
     policy: ChildOpenPolicy<'_>,
 ) -> Result<Vec<PendingEffect>, EffectProblem> {
-    step.then
-        .iter()
-        .map(|effect| recompute_one_effect(step, ctx, effect, cases, (seams.0, seams.1, policy)))
-        .collect()
+    let mut out = Vec::new();
+    for effect in &step.then {
+        recompute_one_effect(
+            (step, effect),
+            ctx,
+            cases,
+            (seams.0, seams.1, policy),
+            &mut out,
+        )?;
+    }
+    Ok(out)
 }
 
 fn recompute_one_effect(
-    step: &StepSpec,
+    (step, effect): (&StepSpec, &EffectSpec),
     ctx: &EffectContext<'_>,
-    effect: &EffectSpec,
     cases: &BTreeMap<CaseId, CaseRecord>,
     (spec, validators, policy): (&CasesSpec, &ValidatorRegistry, ChildOpenPolicy<'_>),
-) -> Result<PendingEffect, EffectProblem> {
+    out: &mut Vec<PendingEffect>,
+) -> Result<(), EffectProblem> {
     let ans = ctx.batch_answer;
     match effect {
         EffectSpec::RecordData {
             mode,
             target_field,
             source,
-        } => Ok(PendingEffect::RecordData {
+        } => out.push(PendingEffect::RecordData {
             case_id: ctx.case_id.clone(),
             field: target_field.clone(),
             mode: *mode,
@@ -610,7 +630,7 @@ fn recompute_one_effect(
             for_role,
             seat_scope_from_field,
             data_map,
-        } => build_open_child(
+        } => out.push(build_open_child(
             (ctx.case_id, ctx.proto, &step.name),
             (
                 protocol,
@@ -621,26 +641,79 @@ fn recompute_one_effect(
             (ctx.case_data, ans),
             cases,
             (spec, validators, policy),
-        ),
+        )?),
         EffectSpec::EmitMessage {
             message_kind,
             to_role,
             payload_map,
-        } => Ok(build_emit_message(
+        } => out.push(build_emit_message(
             step,
             ctx,
             (message_kind, to_role, payload_map),
             spec,
             validators,
         )?),
-        EffectSpec::CallAction { action, args } => Ok(build_call_action(
+        EffectSpec::CallAction { action, args } => out.push(build_call_action(
             step,
             ctx,
             (action, args),
             spec,
             validators,
         )?),
+        EffectSpec::CancelChildren { reason } => append_cancel_children(ctx, reason, cases, out)?,
     }
+    Ok(())
+}
+
+fn append_cancel_children(
+    ctx: &EffectContext<'_>,
+    reason_arg: &ArgValue,
+    cases: &BTreeMap<CaseId, CaseRecord>,
+    out: &mut Vec<PendingEffect>,
+) -> Result<(), EffectProblem> {
+    let val = eval_arg(reason_arg, ctx.case_data, ctx.batch_answer)?;
+    let raw = val
+        .as_str()
+        .ok_or_else(|| String::from("cancel-children reason must be a string"))?;
+    let reason = NonEmptyString::new(raw).map_err(|e| EffectProblem::Unjustified(e.to_string()))?;
+    for child_case_id in collect_cancel_descendants(cases, ctx.case_id) {
+        out.push(PendingEffect::CancelChild {
+            owner_case_id: ctx.case_id.clone(),
+            child_case_id,
+            reason: reason.clone(),
+        });
+    }
+    Ok(())
+}
+
+fn collect_cancel_descendants(cases: &BTreeMap<CaseId, CaseRecord>, root: &CaseId) -> Vec<CaseId> {
+    let mut out = Vec::new();
+    if let Some(rec) = cases.get(root) {
+        for child_id in &rec.children {
+            collect_cancel_descendants_rec(cases, child_id, &mut out);
+        }
+    }
+    out
+}
+
+fn collect_cancel_descendants_rec(
+    cases: &BTreeMap<CaseId, CaseRecord>,
+    case_id: &CaseId,
+    out: &mut Vec<CaseId>,
+) {
+    let Some(rec) = cases.get(case_id) else {
+        return;
+    };
+    if !matches!(
+        rec.snapshot.phase(),
+        CasePhase::Open | CasePhase::FinalPendingEffects
+    ) {
+        return;
+    }
+    for child_id in &rec.children {
+        collect_cancel_descendants_rec(cases, child_id, out);
+    }
+    out.push(case_id.clone());
 }
 
 fn eval_arg(
