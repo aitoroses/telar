@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::parse_refusal;
     use assert_cmd::Command;
     use rusqlite::Connection;
     use serde_json::Value;
@@ -90,7 +91,7 @@ mod tests {
 
         fn refusal(&self) -> Value {
             let out = self.telar().arg("check").assert().code(1);
-            serde_json::from_slice(&out.get_output().stderr).unwrap()
+            parse_refusal(&out.get_output().stdout)
         }
     }
 
@@ -261,8 +262,8 @@ mod tests {
             "{refused}"
         );
         let host = w.telar().args(["host", "--once"]).assert().code(1);
-        let stderr = String::from_utf8_lossy(&host.get_output().stderr).into_owned();
-        assert!(stderr.contains("OBSERVER_BREAKS_OPEN_CASE"), "{stderr}");
+        let stdout = String::from_utf8_lossy(&host.get_output().stdout).into_owned();
+        assert!(stdout.contains("OBSERVER_BREAKS_OPEN_CASE"), "{stdout}");
 
         w.install(&[]);
         w.flags("on");

@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::parse_refusal;
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
@@ -190,7 +191,7 @@ mod tests {
             &[],
         );
         let out = world.telar().arg("check").assert().code(1);
-        let refusal: Value = serde_json::from_slice(&out.get_output().stderr).unwrap();
+        let refusal = parse_refusal(&out.get_output().stdout);
         assert_eq!(refusal["code"], json!("UNKNOWN_ACTION"), "{refusal}");
         assert!(
             refusal["message"]

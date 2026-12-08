@@ -65,6 +65,10 @@ mod tests {
         String::from_utf8_lossy(&out.stderr).into_owned()
     }
 
+    fn stdout(out: &Output) -> String {
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
     #[test]
     fn a_seat_owing_only_an_ack_debt_drafts_checks_and_answers_it() {
         let close = json!({ "kind": "answer", "case": "$c", "seat": "$w", "payload": {} });
@@ -97,7 +101,7 @@ mod tests {
         let replayed = home.seat(LEAD).arg("replay").output().unwrap();
         assert!(replayed.status.success(), "{}", stderr(&replayed));
         let again = answer(&home, &message, &path, &["--dry-run"]);
-        assert!(stderr(&again).contains("DEBT_NOT_OPEN"));
+        assert!(stdout(&again).contains("DEBT_NOT_OPEN"));
     }
 
     #[test]
@@ -124,9 +128,9 @@ mod tests {
 
         assert_eq!(read_draft_shape(&home), "done-ans");
         let unknown = draft(&home, "f-999999", &path);
-        assert!(stderr(&unknown).contains("DEBT_NOT_OPEN"));
+        assert!(stdout(&unknown).contains("DEBT_NOT_OPEN"));
         let malformed = draft(&home, "f- ", &path);
-        assert!(stderr(&malformed).contains("INVALID_MESSAGE"));
+        assert!(stdout(&malformed).contains("INVALID_MESSAGE"));
     }
 
     fn read_draft_shape(home: &Home) -> String {

@@ -140,3 +140,24 @@ export function call(frame) {{
 "#
     )
 }
+
+pub(super) fn parse_refusal(stdout: &[u8]) -> Value {
+    let text = String::from_utf8_lossy(stdout);
+    let body = text
+        .strip_prefix("error: ")
+        .unwrap_or_else(|| panic!("not a refusal: {text}"))
+        .trim_end_matches('\n');
+    let (body, guide) = body
+        .split_once("\n  guide: ")
+        .map_or((body, None), |(head, guide)| (head, Some(guide)));
+    let (head, fix) = body.split_once("\n  try: ").unwrap_or((body, ""));
+    let (message, code) = head
+        .rsplit_once(" (")
+        .and_then(|(message, code)| Some((message, code.strip_suffix(')')?)))
+        .unwrap_or_else(|| panic!("refusal without a code: {text}"));
+    let mut shown = json!({ "code": code, "message": message, "fix": fix });
+    if let Some(guide) = guide {
+        shown["guide"] = json!(guide);
+    }
+    shown
+}

@@ -6,7 +6,7 @@ use super::home::{
 };
 use super::host::mint_clock_power;
 use super::host_runner::granted_process;
-use super::refusal::{cli_refusal, render_refusal};
+use super::refusal::cli_refusal;
 use super::release::{download_https, telar_cache};
 use core::time::Duration;
 use std::env;
@@ -59,7 +59,7 @@ pub(super) fn cmd_upgrade<O: Write, E: Write>(
             bin,
             watch,
         }) => (version, bin, watch),
-        Err(refusal) => return refused(streams.err, &refusal),
+        Err(refusal) => return streams.refused(&refusal),
     };
     writeln!(
         streams.out,
@@ -72,14 +72,9 @@ pub(super) fn cmd_upgrade<O: Write, E: Write>(
             streams.out,
             "UPGRADED {CURRENT} -> {version}; no host is running"
         )?,
-        Err(refusal) => return refused(streams.err, &refusal),
+        Err(refusal) => return streams.refused(&refusal),
     }
     Ok(ExitCode::SUCCESS)
-}
-
-fn refused(err: &mut impl Write, refusal: &Refusal) -> io::Result<ExitCode> {
-    writeln!(err, "{}", render_refusal(refusal))?;
-    Ok(ExitCode::from(1))
 }
 
 fn install(raw: &str, cli_env: &CliEnv) -> Result<Installed, Refusal> {

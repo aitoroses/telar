@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use crate::support::Home;
+    use crate::support::parse_refusal;
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
@@ -13,7 +14,7 @@ mod tests {
 
     fn refusal_code(cmd: &mut Command) -> String {
         let output = cmd.assert().failure().get_output().clone();
-        let refusal: Value = serde_json::from_slice(&output.stderr).unwrap();
+        let refusal = parse_refusal(&output.stdout);
         refusal["code"].as_str().unwrap().to_owned()
     }
 
@@ -58,7 +59,7 @@ mod tests {
         let mut cmd = home.telar();
         cmd.env("TELAR_SEAT", "other/s-000001").arg("check");
         let output = cmd.assert().failure().get_output().clone();
-        let refusal: Value = serde_json::from_slice(&output.stderr).unwrap();
+        let refusal = parse_refusal(&output.stdout);
         assert_eq!(refusal["code"], json!("CONFIG_MISMATCH"));
         let message = refusal["message"].as_str().unwrap();
         assert!(

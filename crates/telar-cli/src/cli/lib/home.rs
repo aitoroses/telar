@@ -1,4 +1,5 @@
 use super::refusal::cli_refusal;
+use anstream::ColorChoice;
 use core::time::Duration;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -50,10 +51,41 @@ pub(super) enum PauseState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum TerminalMode {
+pub(super) struct Terminal {
+    pub tty: bool,
+    pub width: Option<u16>,
+    pub color: ColorChoice,
+    pub links: Links,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Links {
     #[default]
-    Pipe,
-    Tty,
+    Plain,
+    Osc8,
+}
+
+impl Terminal {
+    fn from_process() -> Self {
+        let tty = io::stdout().is_terminal();
+        let color_off = read_env("NO_COLOR").is_some()
+            || read_env("CLICOLOR").is_some_and(|value| value == "0");
+        let osc8 = match read_env("TELAR_HYPERLINKS").as_deref() {
+            Some("0") => false,
+            Some("1") => true,
+            Some(_) | None => supports_hyperlinks::on(supports_hyperlinks::Stream::Stdout),
+        };
+        Self {
+            tty,
+            width: terminal_size::terminal_size().map(|(width, _)| width.0),
+            color: if tty && !color_off {
+                ColorChoice::Always
+            } else {
+                ColorChoice::Never
+            },
+            links: if osc8 { Links::Osc8 } else { Links::Plain },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,7 +196,7 @@ pub(super) struct CliEnv {
     pub telar_seat: Option<String>,
     pub cwd: Option<PathBuf>,
     pub explicit_instance: Option<String>,
-    pub terminal: TerminalMode,
+    pub terminal: Terminal,
     pub argv: Vec<String>,
 }
 
@@ -178,11 +210,7 @@ impl CliEnv {
             telar_seat: read_env(TELAR_SEAT_ENV),
             cwd: env::current_dir().ok(),
             explicit_instance: None,
-            terminal: if io::stdout().is_terminal() {
-                TerminalMode::Tty
-            } else {
-                TerminalMode::Pipe
-            },
+            terminal: Terminal::from_process(),
             argv: Vec::new(),
         }
     }
@@ -950,8 +978,7 @@ fn resolve_xdg(
 #[cfg(test)]
 mod tests {
     use super::{
-        CliEnv, InstallationHome, LAST_PASS, PauseState, RegisteredEntry, Registration,
-        TerminalMode,
+        CliEnv, InstallationHome, LAST_PASS, PauseState, RegisteredEntry, Registration, Terminal,
     };
     use std::fs;
     #[cfg(unix)]
@@ -969,7 +996,7 @@ mod tests {
             telar_seat: None,
             cwd: None,
             explicit_instance: None,
-            terminal: TerminalMode::Pipe,
+            terminal: Terminal::default(),
             argv: Vec::new(),
         }
     }

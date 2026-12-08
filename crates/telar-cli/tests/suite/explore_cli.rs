@@ -199,7 +199,7 @@ export function call(frame) {{
         let dir = installed("explore-usage", &fixture::installation(&[inline("clean")]));
         explore_args(&dir, &["--depth", "x"])
             .code(2)
-            .stderr(contains("--depth takes a whole number"));
+            .stdout(contains("invalid value 'x' for '--depth <N>'"));
         let unreadable = json!({"format": "telar.scenario/1", "id": "explore/unreadable"});
         let dir = installed("explore-unreadable", &fixture::installation(&[unreadable]));
         explore_args(&dir, &["--depth", "1"])

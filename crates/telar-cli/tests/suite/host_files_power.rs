@@ -235,7 +235,7 @@ export const {{ declare, call }} = acme;
             .arg("check")
             .assert()
             .failure();
-        let stderr = String::from_utf8_lossy(&out.get_output().stderr);
-        assert!(stderr.contains("must name a subdirectory"), "{stderr}");
+        let stdout = String::from_utf8_lossy(&out.get_output().stdout);
+        assert!(stdout.contains("must name a subdirectory"), "{stdout}");
     }
 }

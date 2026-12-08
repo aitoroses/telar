@@ -1,4 +1,5 @@
 use super::Streams;
+use super::args::Format;
 use super::configuration::installation_call_with;
 use super::context::{Context, authorize_cross_instance};
 use super::home::{
@@ -9,7 +10,7 @@ use super::js_transport::JsTransport;
 use super::read_model::{Now, select_with_read_model};
 use super::refusal::{cli_refusal, render_refusal};
 use super::release::CachePolicy;
-use super::table::{OutputFormat, render_query_all_table, wants_json};
+use super::table::render_query_all_table;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
@@ -21,45 +22,30 @@ use telar_powers::process::{CallDeadline, ExitCode};
 use telar_store::sqlite::{SelectError, SqliteTrailStore};
 
 const FIX: &str = "Run telar query <name> [<arg>...] with a query the installation declares.";
-const QUERY_USAGE: &str = "usage: telar query [--all] [--json] <name> [<arg>...]";
 
 pub(super) type QueryFailure = (&'static str, String);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum QueryScope {
-    Single,
-    All,
-}
-
+#[derive(clap::Args)]
 pub(super) struct QueryArgs {
-    pub scope: QueryScope,
-    pub format: OutputFormat,
-    pub name: String,
-    pub args: Vec<String>,
+    #[arg(
+        long,
+        help = "Print JSON (with --all; one instance always prints JSON)"
+    )]
+    json: bool,
+    #[arg(help = "The query's name")]
+    name: String,
+    #[arg(help = "The query's arguments")]
+    args: Vec<String>,
 }
 
-pub(super) fn parse_query_args(rest: &[String]) -> Result<QueryArgs, String> {
-    let (mut scope, mut format) = (QueryScope::Single, OutputFormat::Auto);
-    let mut name: Option<String> = None;
-    let mut query_args = Vec::new();
-    for arg in rest {
-        match arg.as_str() {
-            "--all" if name.is_none() && scope == QueryScope::Single => scope = QueryScope::All,
-            "--json" if format == OutputFormat::Auto => format = OutputFormat::Json,
-            other if other.starts_with('-') => return Err(String::from(QUERY_USAGE)),
-            other if name.is_none() => name = Some(other.to_owned()),
-            other => query_args.push(other.to_owned()),
+impl QueryArgs {
+    pub(super) const fn format(&self) -> Format {
+        if self.json {
+            Format::Json
+        } else {
+            Format::Text
         }
     }
-    let Some(name) = name else {
-        return Err(String::from(QUERY_USAGE));
-    };
-    Ok(QueryArgs {
-        scope,
-        format,
-        name,
-        args: query_args,
-    })
 }
 
 #[derive(Deserialize)]
@@ -91,10 +77,7 @@ pub(super) fn cmd_query<O: Write, E: Write>(
             )?;
             Ok(ExitCode::SUCCESS)
         }
-        Err(refusal) => {
-            writeln!(streams.err, "{}", render_refusal(&refusal))?;
-            Ok(ExitCode::from(1))
-        }
+        Err(refusal) => streams.refused(&refusal),
     }
 }
 
@@ -108,10 +91,7 @@ pub(super) fn cmd_query_all<O: Write, E: Write>(
             writeln!(streams.out, "{rendered}")?;
             Ok(ExitCode::SUCCESS)
         }
-        Err(refusal) => {
-            writeln!(streams.err, "{}", render_refusal(&refusal))?;
-            Ok(ExitCode::from(1))
-        }
+        Err(refusal) => streams.refused(&refusal),
     }
 }
 
@@ -135,7 +115,7 @@ fn run_query_all(query: &QueryArgs, cli_env: &CliEnv) -> Result<String, Refusal>
             }
         }
     }
-    if wants_json(query.format, cli_env.terminal) {
+    if query.format() == Format::Json {
         Ok(json!({ "query": query.name, "rows": rows, "skipped": skipped }).to_string())
     } else {
         Ok(render_query_all_table(&query.name, &rows, &skipped))

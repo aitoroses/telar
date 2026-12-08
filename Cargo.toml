@@ -17,7 +17,10 @@ debug = "line-tables-only"
 opt-level = 1
 
 [workspace.dependencies]
+anstream = "1.0.1"
+anstyle = "1.0.15"
 assert_cmd = "2.2.2"
+clap = { version = "4.6", default-features = false, features = ["color", "derive", "error-context", "help", "std", "suggestions", "usage"] }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 oxc = { version = "0.159.0", default-features = false, features = ["codegen", "semantic", "transformer"] }
 predicates = { version = "3.1.4", default-features = false }
@@ -31,6 +34,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 serde_json_canonicalizer = "0.4.1"
 sha2 = "0.10.9"
+supports-hyperlinks = "3.1.0"
 telar-core = { path = "crates/telar-core" }
 telar-js = { path = "crates/telar-js" }
 telar-powers = { path = "crates/telar-powers" }
@@ -39,6 +43,7 @@ telar-scratch = { path = "crates/telar-scratch" }
 telar-std = { path = "crates/telar-std" }
 telar-store = { path = "crates/telar-store" }
 tempfile = "3.27.0"
+terminal_size = "0.4.3"
 thiserror = "2.0.21"
 trybuild = "1.0"
 tsrs_compiler = "=7.1.0-beta.tsrs6"
@@ -78,17 +83,22 @@ dev = ["serde_json", "telar-scratch", "telar-std"]
 
 [workspace.metadata.dependencies.telar-cli]
 normal = [
+  "anstream",
+  "anstyle",
+  "clap",
   "mimalloc",
   "oxc",
   "relative-path",
   "serde",
   "serde_json",
+  "supports-hyperlinks",
   "telar-core",
   "telar-js",
   "telar-powers",
   "telar-scenario",
   "telar-std",
   "telar-store",
+  "terminal_size",
   "tsrs_compiler",
   "tsrs_core",
   "tsrs_vfs",

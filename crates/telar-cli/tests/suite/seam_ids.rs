@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::parse_refusal;
     use assert_cmd::Command;
     use std::fs;
     use telar_scratch::{Scratch, scratch};
@@ -85,7 +86,7 @@ export const call = acme.call;
 
         fn check_refusal(&self) -> serde_json::Value {
             let out = self.telar().arg("check").assert().code(1);
-            serde_json::from_slice(&out.get_output().stderr).unwrap_or(serde_json::Value::Null)
+            parse_refusal(&out.get_output().stdout)
         }
     }
 

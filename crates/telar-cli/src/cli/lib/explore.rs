@@ -1,9 +1,6 @@
 use super::configuration::ScenarioPlugins;
-use super::refusal::render_refusal;
 use super::suite::{InstallationTest, TestReport, default_jobs, load_tests, run_in_order};
-use super::{
-    Streams, default_evaluators, default_validators, outcome_lines, req_flag_val, write_issues,
-};
+use super::{Streams, default_evaluators, default_validators, outcome_lines, write_issues};
 use serde_json::Value;
 use std::io::{self, Write};
 use std::path::Path;
@@ -12,34 +9,21 @@ use telar_scenario::explore::{ExploreOptions, explore};
 use telar_scenario::loader::load_scenario_from_str;
 use telar_scenario::runner::{RunOptions, seed_trail};
 
-const DEFAULT_MAX_STATES: usize = 10_000;
-
-fn count(raw: &str, flag: &str) -> Result<usize, String> {
-    raw.parse()
-        .map_err(|err| format!("{flag} takes a whole number, not {raw:?}: {err}"))
-}
-
-const USAGE: &str = "usage: telar explore --depth <n> [--max-states <m>]";
-
+#[derive(clap::Args)]
 pub(super) struct ExploreArgs {
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Steps to explore from each scenario's start"
+    )]
     depth: usize,
+    #[arg(
+        long,
+        value_name = "M",
+        default_value_t = 10_000,
+        help = "Worlds to visit before stopping"
+    )]
     max_states: usize,
-}
-
-pub(super) fn parse_explore_args(rest: &[String]) -> Result<ExploreArgs, String> {
-    let (mut depth, mut max_states) = (None, DEFAULT_MAX_STATES);
-    let mut iter = rest.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--depth" => depth = Some(count(req_flag_val(&mut iter, "--depth")?, "--depth")?),
-            "--max-states" => {
-                max_states = count(req_flag_val(&mut iter, "--max-states")?, "--max-states")?;
-            }
-            _ => return Err(String::from(USAGE)),
-        }
-    }
-    let depth = depth.ok_or_else(|| String::from(USAGE))?;
-    Ok(ExploreArgs { depth, max_states })
 }
 
 pub(super) fn cmd_explore<O: Write, E: Write>(
@@ -49,10 +33,7 @@ pub(super) fn cmd_explore<O: Write, E: Write>(
 ) -> io::Result<ExitCode> {
     let loaded = match load_tests(dir) {
         Ok(loaded) => loaded,
-        Err(refusal) => {
-            writeln!(streams.err, "{}", render_refusal(&refusal))?;
-            return Ok(ExitCode::from(2));
-        }
+        Err(refusal) => return streams.refused(&refusal),
     };
     let run = |index, test: &InstallationTest| explore_test(index, test, bounds, &loaded.plugins);
     let mut code = 0u8;

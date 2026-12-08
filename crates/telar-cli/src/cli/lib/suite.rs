@@ -1,10 +1,11 @@
+use super::args::Format;
 use super::configuration::{
     ScenarioPlugins, admit_configuration, config_name, installation_call_with,
 };
 use super::installation::{evaluate_locked_config_in, verified_installation_in};
 use super::js_transport::JsTransport;
 use super::read_model::{Now, select_with_read_model};
-use super::refusal::{cli_refusal, render_refusal};
+use super::refusal::cli_refusal;
 use super::{Streams, default_evaluators, default_validators, report_outcome, write_issues};
 use core::num::NonZero;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -81,8 +82,7 @@ pub(super) fn cmd_test<O: Write, E: Write>(
     let mut loaded = match load_tests(dir) {
         Ok(loaded) => loaded,
         Err(refusal) => {
-            writeln!(streams.err, "{}", render_refusal(&refusal))?;
-            return Ok(ExitCode::from(1));
+            return streams.refused(&refusal);
         }
     };
     let run = |index, test: &InstallationTest| run_test(index, test, &loaded.plugins);
@@ -335,6 +335,7 @@ fn play_test(
     let mut streams = Streams {
         out: &mut report.out,
         err: &mut report.err,
+        format: Format::Text,
     };
     let loaded = match load_scenario_from_str(&test.scenario.to_string(), None, "") {
         Ok(loaded) => loaded,

@@ -1,15 +1,4 @@
-use super::home::TerminalMode;
 use serde_json::Value;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum OutputFormat {
-    Auto,
-    Json,
-}
-
-pub(super) const fn wants_json(format: OutputFormat, terminal: TerminalMode) -> bool {
-    matches!(format, OutputFormat::Json) || matches!(terminal, TerminalMode::Pipe)
-}
 
 pub(super) fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
     let widths = column_widths(headers.iter().map(|h| h.chars().count()).collect(), rows);
@@ -164,17 +153,8 @@ fn format_skipped(skipped: &[Value]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{OutputFormat, format_age, render_query_all_table, render_table, wants_json};
-    use crate::cli::lib::home::TerminalMode;
+    use super::{format_age, render_query_all_table, render_table};
     use serde_json::json;
-
-    #[test]
-    fn wants_json_honors_tty_pipe_and_explicit_flag() {
-        assert!(!wants_json(OutputFormat::Auto, TerminalMode::Tty));
-        assert!(wants_json(OutputFormat::Json, TerminalMode::Tty));
-        assert!(wants_json(OutputFormat::Auto, TerminalMode::Pipe));
-        assert!(wants_json(OutputFormat::Json, TerminalMode::Pipe));
-    }
 
     #[test]
     fn render_table_aligns_columns_and_query_all_formats_rows_and_skipped() {

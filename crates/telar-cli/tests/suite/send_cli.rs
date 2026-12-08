@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use crate::host_runners::tests::World;
+    use crate::support::parse_refusal;
     use serde_json::Value;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -325,13 +326,16 @@ export default installation.config({ name: "acme", initialCases: [{ kind: "open"
         ] {
             let out = send(&w, args);
             assert_eq!(
-                (out.code, out.stderr.split(':').next()),
-                (1, Some(code)),
+                (
+                    out.code,
+                    parse_refusal(out.stdout.as_bytes())["code"].clone()
+                ),
+                (1, Value::from(code)),
                 "{}",
-                out.stderr
+                out.stdout
             );
             assert!(
-                out.stderr.contains("The manual roles are: chief."),
+                out.stdout.contains("The manual roles are: chief."),
                 "{}",
                 out.stderr
             );
@@ -369,10 +373,13 @@ export default installation.config({ name: "acme", initialCases: [{ kind: "open"
             fs::write(w.dir.join("bad.json"), text).unwrap();
             let out = send(&w, &["bad.json", "--as", "chief"]);
             assert_eq!(
-                (out.code, out.stderr.split(':').next()),
-                (1, Some(code)),
+                (
+                    out.code,
+                    parse_refusal(out.stdout.as_bytes())["code"].clone()
+                ),
+                (1, Value::from(code)),
                 "{text}: {}",
-                out.stderr
+                out.stdout
             );
         }
         assert!(trail(&w) == before);

@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::parse_refusal;
     use serde_json::Value;
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -171,7 +172,7 @@ mod tests {
 
     fn refusal(out: &Output) -> Value {
         assert_eq!(out.status.code(), Some(1), "{out:?}");
-        serde_json::from_slice(&out.stderr).unwrap()
+        parse_refusal(&out.stdout)
     }
 
     fn refuses_and_keeps_bin(home: &Home, code: &str) -> Value {

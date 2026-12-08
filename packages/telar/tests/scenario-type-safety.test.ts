@@ -403,12 +403,9 @@ describe("telar/scenario type safety and runtime validation", () => {
         encoding: "utf8",
       });
       expect(checkRes.status).toBe(1);
-      const refusal: unknown = JSON.parse(checkRes.stderr.trim());
-      expect(refusal).toMatchObject({
-        code: "CHECK_FAILED",
-      });
-      expect(checkRes.stderr).toContain("steps[0].input.at: invalid UTC ISO-8601 timestamp");
-      expect(checkRes.stderr).not.toContain("ScenarioCompileError");
+      expect(checkRes.stdout).toMatch(/^error: [^]*\(CHECK_FAILED\)\n/);
+      expect(checkRes.stdout).toContain("steps[0].input.at: invalid UTC ISO-8601 timestamp");
+      expect(checkRes.stdout).not.toContain("ScenarioCompileError");
     });
   });
 });

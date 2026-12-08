@@ -1,7 +1,7 @@
 use super::Streams;
 use super::config_modules::{collect_modules, lock_for, pinned_imports};
 use super::config_types::write_editor_types;
-use super::configuration::{ConfigFailure, check_refusal, refused};
+use super::configuration::{ConfigFailure, check_refusal};
 use super::home::files_for_dir;
 use super::installation::{CONFIG, LOCK, locked_hashes};
 use super::refusal::cli_refusal;
@@ -24,7 +24,7 @@ pub(super) fn cmd_update(
             writeln!(streams.out, "UPDATED {LOCK}")?;
             Ok(ExitCode::SUCCESS)
         }
-        Err(failure) => refused(streams.err, &check_refusal(failure)),
+        Err(failure) => streams.refused(&check_refusal(failure)),
     }
 }
 

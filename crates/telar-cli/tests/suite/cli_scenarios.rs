@@ -98,9 +98,9 @@ mod tests {
         telar_cmd()
             .args(["--version", "extra"])
             .assert()
-            .code(1)
-            .stdout("")
-            .stderr(contains("usage:"));
+            .code(2)
+            .stderr("")
+            .stdout(contains("Usage:"));
     }
 
     #[test]
@@ -203,18 +203,14 @@ mod tests {
         )
         .unwrap();
         drop(conn);
-        replay(&home)
-            .code(1)
-            .stderr(contains(r#""code":"REPLAY_FAILED""#));
+        replay(&home).code(1).stdout(contains("(REPLAY_FAILED)"));
     }
 
     #[test]
     fn f2_replay_rejects_missing_unrelated_and_flag_without_creating_files() {
         let home = Home::fixture("cli-f2");
         let missing = home.trail();
-        replay(&home)
-            .code(1)
-            .stderr(contains(r#""code":"NO_TRAIL""#));
+        replay(&home).code(1).stdout(contains("(NO_TRAIL)"));
         assert!(!missing.exists());
 
         fs::create_dir_all(missing.parent().unwrap()).unwrap();
@@ -222,15 +218,13 @@ mod tests {
         conn.execute_batch("CREATE TABLE notes (body TEXT);")
             .unwrap();
         drop(conn);
-        replay(&home)
-            .code(1)
-            .stderr(contains(r#""code":"REPLAY_FAILED""#));
+        replay(&home).code(1).stdout(contains("(REPLAY_FAILED)"));
 
         home.telar()
             .args(["replay", "--help"])
             .assert()
-            .code(1)
-            .stderr(contains("usage: telar replay"));
+            .code(0)
+            .stdout(contains("Usage: telar replay"));
         assert!(!home.config.join("--help").exists());
     }
 
@@ -244,9 +238,7 @@ mod tests {
         )
         .unwrap();
         drop(conn);
-        replay(&home)
-            .code(1)
-            .stderr(contains(r#""code":"REPLAY_FAILED""#));
+        replay(&home).code(1).stdout(contains("(REPLAY_FAILED)"));
 
         let f4_trail = home.place(Path::new(GATED_SCENARIO), &[]);
         let conn = Connection::open(&f4_trail).unwrap();
@@ -259,8 +251,8 @@ mod tests {
         drop(conn);
         replay(&home)
             .code(1)
-            .stderr(contains(r#""code":"REPLAY_FAILED""#))
-            .stderr(contains("duplicate object key"));
+            .stdout(contains("(REPLAY_FAILED)"))
+            .stdout(contains("duplicate object key"));
     }
 
     #[test]
@@ -381,9 +373,7 @@ mod tests {
         let corrupt = home.trail();
         fs::create_dir_all(corrupt.parent().unwrap()).unwrap();
         fs::write(&corrupt, b"not a valid sqlite database").unwrap();
-        replay(&home)
-            .code(1)
-            .stderr(contains(r#""code":"REPLAY_FAILED""#));
+        replay(&home).code(1).stdout(contains("(REPLAY_FAILED)"));
     }
 
     #[test]

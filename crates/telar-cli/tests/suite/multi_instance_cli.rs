@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::parse_refusal;
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -138,13 +139,10 @@ mod tests {
 
     fn refusal_code(cmd: &mut Command) -> String {
         let out = cmd.assert().failure().get_output().clone();
-        let val: Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|e| {
-            panic!(
-                "stderr not JSON: {e}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            )
-        });
-        val["code"].as_str().unwrap().to_owned()
+        parse_refusal(&out.stdout)["code"]
+            .as_str()
+            .unwrap()
+            .to_owned()
     }
 
     fn json_stdout(cmd: &mut Command) -> Value {
@@ -528,6 +526,10 @@ export default installation.config({{
 
     const STATUS_ALL_JSON: [&str; 3] = ["status", "--all", "--json"];
 
+    const QUERY_ALL_JSON: [&str; 4] = ["query", "--all", "--json", "cases"];
+
+    const CHECK_ALL_JSON: [&str; 3] = ["check", "--all", "--json"];
+
     #[test]
     fn cross_instance_seat_guard_allows_all_view_and_refuses_blind_and_lineage() {
         let fleet = Fleet::new("mi-seat-guard");
@@ -545,9 +547,9 @@ export default installation.config({{
             status_entry(&all_st, "spoke")["seats"][0]["holder"]["thread"],
             "thread-spoke"
         );
-        let all_q = json_stdout(fleet.telar_seat(&op_seat).args(["query", "--all", "cases"]));
+        let all_q = json_stdout(fleet.telar_seat(&op_seat).args(QUERY_ALL_JSON));
         assert_eq!(all_q["rows"].as_array().unwrap().len(), 2);
-        let all_chk = json_stdout(fleet.telar_seat(&op_seat).args(["check", "--all"]));
+        let all_chk = json_stdout(fleet.telar_seat(&op_seat).args(CHECK_ALL_JSON));
         assert_eq!(all_chk["instances"].as_array().unwrap().len(), 2);
         for ok in [
             &["-i", "spoke", "status"][..],
@@ -614,7 +616,7 @@ export default installation.config({{
             json!([{"instance": "gamma", "reason": "NO_TRAIL"}])
         );
 
-        let q_custom = fleet.run_json(&["query", "--all", "custom-q"]);
+        let q_custom = fleet.run_json(&["query", "--all", "--json", "custom-q"]);
         assert_eq!(q_custom["rows"].as_array().unwrap().len(), 1);
         assert_eq!(q_custom["rows"][0]["instance"], "alpha");
         assert_eq!(
@@ -753,7 +755,7 @@ export default installation.config({{
         assert_eq!(corrupt_st["hostStatus"], "error");
         assert_eq!(corrupt_st["lastError"]["code"], "INVALID_REGISTRATION");
 
-        let qr = fleet.run_json(&["query", "--all", "cases"]);
+        let qr = fleet.run_json(&["query", "--all", "--json", "cases"]);
         assert_eq!(qr["rows"].as_array().unwrap().len(), 1);
         assert_eq!(qr["rows"][0]["instance"], "alpha");
         let skipped = qr["skipped"].as_array().unwrap();
@@ -816,7 +818,7 @@ export default installation.config({{
             status_entry(&fleet.status_all(), "alpha")["lastError"]["code"],
             "TRAIL_ERROR"
         );
-        let qr = fleet.run_json(&["query", "--all", "cases"]);
+        let qr = fleet.run_json(&["query", "--all", "--json", "cases"]);
         assert_eq!(qr["skipped"][0]["reason"], "TRAIL_ERROR", "{qr}");
         drop(share_guard);
 

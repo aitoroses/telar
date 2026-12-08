@@ -1,6 +1,5 @@
 use super::Streams;
 use super::context::refuse_seat_host;
-use super::draft::fail_err;
 use super::exe_watch::ExeWatch;
 use super::home::{
     CliEnv, HostLastError, InstallationHome, PauseState, RegisteredEntry, RegisteredInstance,
@@ -179,17 +178,17 @@ pub(super) fn cmd_host_all<O: Write, E: Write>(
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
     if let Err(refusal) = refuse_seat_host(cli_env, "host") {
-        return fail_err(streams.err, &render_refusal(&refusal));
+        return streams.refused(&refusal);
     }
     let clock = match mint_clock_power() {
         Ok(clock) => clock,
-        Err(msg) => return fail_err(streams.err, &msg),
+        Err(msg) => return streams.failed(&msg),
     };
     let mut supervisor = Supervisor::new();
     match mode {
         HostMode::Once => match supervisor.tick(cli_env, &clock) {
             Ok(()) => Ok(ExitCode::SUCCESS),
-            Err(msg) => fail_err(streams.err, &msg),
+            Err(msg) => streams.failed(&msg),
         },
         HostMode::Loop => {
             let mut watch = ExeWatch::start(&cli_env.argv);
@@ -385,7 +384,7 @@ fn parse_error_parts(raw: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::{StampedLines, Supervisor};
-    use crate::cli::lib::home::{CliEnv, InstallationHome, PauseState, TerminalMode};
+    use crate::cli::lib::home::{CliEnv, InstallationHome, PauseState, Terminal};
     use crate::cli::lib::host::mint_clock_power;
     use std::fs;
     use std::io::Write;
@@ -426,7 +425,7 @@ mod tests {
             telar_seat: None,
             cwd: None,
             explicit_instance: None,
-            terminal: TerminalMode::Pipe,
+            terminal: Terminal::default(),
             argv: Vec::new(),
         }
     }

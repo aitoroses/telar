@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use crate::support::Home;
+    use crate::support::parse_refusal;
     use assert_cmd::Command;
     use predicates::str::contains;
     use serde_json::{Value, json};
@@ -58,7 +59,7 @@ mod tests {
 
     fn refusal(run: &Run) -> Value {
         assert_eq!(run.code, Some(1), "{}", run.stderr);
-        serde_json::from_str(&run.stderr).unwrap()
+        parse_refusal(&run.stdout)
     }
 
     fn snapshot(dir: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {

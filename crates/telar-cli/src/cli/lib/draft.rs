@@ -2,7 +2,7 @@ use super::home::{CliEnv, InstallationHome};
 use super::plugins::{InstallationSource, load_plugins_from};
 use super::refusal::{cli_refusal, render_refusal};
 use super::seat_identity::{resolve_manual_seat_for_answer, resolve_seat_context};
-use super::{Streams, default_evaluators, default_validators, grant_for_path, req_flag_val};
+use super::{Streams, default_evaluators, default_validators, grant_for_path};
 use core::slice;
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
@@ -352,38 +352,6 @@ pub(super) struct SeatAnswerArgs {
     pub mode: SeatAnswerMode,
 }
 
-pub(super) fn parse_answer_args(rest: &[String]) -> Result<SeatAnswerArgs, String> {
-    const USAGE: &str = "usage: telar answer <case-or-message> [file] [--dry-run] [--seat <seat>]";
-    let (mut target, mut payload_file, mut seat, mut dry_run) = (None, None, None, false);
-    let mut iter = rest.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--dry-run" => dry_run = true,
-            "--seat" => seat = Some(req_flag_val(&mut iter, "--seat")?.to_owned()),
-            other if other != "-" && other.starts_with('-') => {
-                return Err(format!("unknown flag {other}"));
-            }
-            other if target.is_none() => target = Some(other.to_owned()),
-            other if payload_file.is_none() => payload_file = Some(other.to_owned()),
-            _ => return Err(USAGE.to_owned()),
-        }
-    }
-    let Some(target) = target else {
-        return Err(USAGE.to_owned());
-    };
-    let mode = match (&payload_file, dry_run) {
-        (None, _) => SeatAnswerMode::PrintDraft,
-        (Some(_), true) => SeatAnswerMode::DryRun,
-        (Some(_), false) => SeatAnswerMode::Submit,
-    };
-    Ok(SeatAnswerArgs {
-        target,
-        payload_file,
-        seat,
-        mode,
-    })
-}
-
 pub(super) fn cmd_answer<O: Write, E: Write>(
     args: &SeatAnswerArgs,
     cli_env: &CliEnv,
@@ -391,11 +359,11 @@ pub(super) fn cmd_answer<O: Write, E: Write>(
 ) -> io::Result<ExitCode> {
     let context = match resolve_seat_context(args.seat.as_deref(), cli_env) {
         Ok(ctx) => ctx,
-        Err(msg) => return fail_err(streams.err, &msg),
+        Err(msg) => return streams.failed(&msg),
     };
     let home = match context.home(cli_env).map_err(|r| render_refusal(&r)) {
         Ok(home) => home,
-        Err(msg) => return fail_err(streams.err, &msg),
+        Err(msg) => return streams.failed(&msg),
     };
     let mode = match args.mode {
         SeatAnswerMode::Submit => TrailMode::ReadWrite,
@@ -407,7 +375,7 @@ pub(super) fn cmd_answer<O: Write, E: Write>(
     );
     let mut opened = match opened {
         Ok(o) => o,
-        Err(msg) => return fail_err(streams.err, &msg),
+        Err(msg) => return streams.failed(&msg),
     };
     let seat_id = match context.seat() {
         Some(addr) => SeatId::new(&addr.seat).map_err(|e| format!("INVALID_SEAT: {e}")),
@@ -436,7 +404,7 @@ fn finish_seat_answer<O: Write, E: Write>(
             Ok(AnswerOutcome::Recorded(_) | AnswerOutcome::Refused { commit: true, .. })
         );
     if should_commit && let Err(msg) = opened.commit() {
-        return fail_err(streams.err, &msg);
+        return streams.failed(&msg);
     }
     match result {
         Ok(AnswerOutcome::Recorded(out)) => {
@@ -451,9 +419,7 @@ fn finish_seat_answer<O: Write, E: Write>(
             )?;
             Ok(ExitCode::from(1))
         }
-        Ok(AnswerOutcome::Refused { message, .. }) | Err(message) => {
-            fail_err(streams.err, &message)
-        }
+        Ok(AnswerOutcome::Refused { message, .. }) | Err(message) => streams.failed(&message),
     }
 }
 
@@ -599,9 +565,4 @@ fn read_answer_payload(path: &str) -> Result<(String, DataMap), String> {
             .ok_or_else(|| String::from("INVALID_DRAFT: expected a JSON object"))?,
     };
     Ok((text, payload))
-}
-
-pub(super) fn fail_err(err: &mut impl Write, msg: &str) -> io::Result<ExitCode> {
-    writeln!(err, "{msg}")?;
-    Ok(ExitCode::from(1))
 }

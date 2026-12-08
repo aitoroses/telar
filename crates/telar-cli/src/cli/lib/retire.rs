@@ -1,7 +1,7 @@
 use super::Streams;
 use super::config::HostConfig;
 use super::context::{forget_active, refuse_seat_host};
-use super::draft::{OpenedTrail, TrailMode, close_plugins, fail_err, open_trail_with};
+use super::draft::{OpenedTrail, TrailMode, close_plugins, open_trail_with};
 use super::home::{CliEnv, ConfigHome, InstallationHome, PauseState};
 use super::host::{hold_host_lock, load_host_state, mint_clock_power};
 use super::host_runner::{RoutePolicy, end_and_settle_seats};
@@ -31,7 +31,7 @@ pub(super) fn cmd_retire<O: Write, E: Write>(
 ) -> io::Result<ExitCode> {
     match retire(instance, cli_env, streams) {
         Ok(()) => Ok(ExitCode::SUCCESS),
-        Err(msg) => fail_err(streams.err, &msg),
+        Err(msg) => streams.failed(&msg),
     }
 }
 

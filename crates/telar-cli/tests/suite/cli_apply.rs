@@ -208,8 +208,8 @@ mod tests {
         let landed = outs.iter().filter(|o| o.status.success()).count();
         assert_eq!(landed, 1);
         let refused = outs.iter().find(|o| !o.status.success()).unwrap();
-        let stderr = String::from_utf8_lossy(&refused.stderr);
-        assert!(stderr.starts_with("DEBT_NOT_OPEN"), "{stderr}");
+        let stdout = String::from_utf8_lossy(&refused.stdout);
+        assert!(stdout.contains("(DEBT_NOT_OPEN)"), "{stdout}");
         replay_ok(&home);
     }
 

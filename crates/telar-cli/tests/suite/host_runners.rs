@@ -4,6 +4,7 @@
     reason = "unreachable_pub refuses a bare pub in a helper module of the test binary"
 )]
 pub(crate) mod tests {
+    use crate::support::parse_refusal;
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
@@ -294,7 +295,7 @@ pub(crate) mod tests {
         fs::set_permissions(told_dir, fs::Permissions::from_mode(0o555)).unwrap();
         let failed = w.telar().args(["host", "--once"]).assert().failure();
         fs::set_permissions(told_dir, fs::Permissions::from_mode(0o755)).unwrap();
-        let failed = String::from_utf8_lossy(&failed.get_output().stderr).into_owned();
+        let failed = String::from_utf8_lossy(&failed.get_output().stdout).into_owned();
         assert!(failed.contains("STATE_ERROR"), "{failed}");
         assert!(told.exists());
         assert_eq!(w.trail_ref(), json!("thread-1"));
@@ -536,7 +537,7 @@ pub(crate) mod tests {
         );
         for env in [Some(("FAKE_THREAD", "thread-2")), None] {
             let out = show(env).code(1);
-            let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+            let err = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
             assert!(err.contains("NO_SEAT"), "{env:?}: {err}");
         }
         let status = w
@@ -554,7 +555,7 @@ pub(crate) mod tests {
             .arg("show")
             .assert()
             .code(1);
-        assert!(String::from_utf8_lossy(&wins.get_output().stderr).contains("UNKNOWN_SEAT"));
+        assert!(String::from_utf8_lossy(&wins.get_output().stdout).contains("UNKNOWN_SEAT"));
     }
 
     #[test]
@@ -566,7 +567,7 @@ pub(crate) mod tests {
             .args(["answer", "c-000001"])
             .assert()
             .code(1);
-        let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+        let err = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
         assert!(
             err.contains("AMBIGUOUS_SEAT") && err.contains("s-000001, s-000002"),
             "{err}"
@@ -840,8 +841,7 @@ pub(crate) mod tests {
                 "import {{ acme as installation }} from \"./installation.ts\";\nexport default installation.config({{ name: \"acme\", seating: {seating} }}{cast});\n"
             );
             fs::write(w.dir.join("telar.config.ts"), cfg).unwrap();
-            serde_json::from_slice(&w.telar().arg("check").assert().code(1).get_output().stderr)
-                .unwrap()
+            parse_refusal(&w.telar().arg("check").assert().code(1).get_output().stdout)
         };
 
         let unk = check_err(
@@ -1138,8 +1138,8 @@ pub(crate) mod tests {
         );
         w.telar().arg("update").assert().code(0);
         let out = w.telar().args(["host", "--once"]).assert().code(1);
-        let stderr = String::from_utf8_lossy(&out.get_output().stderr);
-        assert!(stderr.contains("ADOPTION_REFUSED"), "{stderr}");
+        let stdout = String::from_utf8_lossy(&out.get_output().stdout);
+        assert!(stdout.contains("ADOPTION_REFUSED"), "{stdout}");
         assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
         assert_eq!(w.payloads("seat-closed"), Vec::<Value>::new());
         assert_eq!(w.payloads("spec-adopted").len(), adopted_before);
@@ -1171,11 +1171,11 @@ pub(crate) mod tests {
             r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}}],bindings:{worker:{by:"field",field:"title"}},seating:{runner:"acme/runner/alt/1",options:{bin:"agent-two",model:"sonnet"},roles:{worker:{manual:false}}}"#,
         );
         let checked = w.telar().arg("check").assert().code(1);
-        let check_err = String::from_utf8_lossy(&checked.get_output().stderr);
+        let check_err = String::from_utf8_lossy(&checked.get_output().stdout);
         assert!(check_err.contains("ADOPTION_REFUSED"), "{check_err}");
 
         let hosted = w.telar().args(["host", "--once"]).assert().code(1);
-        let host_err = String::from_utf8_lossy(&hosted.get_output().stderr);
+        let host_err = String::from_utf8_lossy(&hosted.get_output().stdout);
         assert!(host_err.contains("ADOPTION_REFUSED"), "{host_err}");
 
         assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
@@ -1260,8 +1260,8 @@ pub(crate) mod tests {
             r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}},{kind:"open",protocol:"work",data:{title:""}}],bindings:{worker:{by:"field",field:"title"}},seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
         );
         let failed = w.telar().args(["host", "--once"]).assert().code(1);
-        let stderr = String::from_utf8_lossy(&failed.get_output().stderr);
-        assert!(stderr.contains("INITIAL_CASE_REFUSED"), "{stderr}");
+        let stdout = String::from_utf8_lossy(&failed.get_output().stdout);
+        assert!(stdout.contains("INITIAL_CASE_REFUSED"), "{stdout}");
         assert_eq!(w.seat_trail_ref("s-000001"), Value::Null);
         assert!(
             w.payloads("seat-closed")

@@ -1,4 +1,5 @@
 mod actions;
+mod args;
 mod build;
 mod case_moves;
 mod config;
@@ -48,7 +49,8 @@ mod table;
 mod typescript;
 mod upgrade;
 
-use self::build::{BuildArgs, cmd_build, parse_build_args};
+use self::args::{Cli, Format, Verb};
+use self::build::{BuildArgs, cmd_build};
 use self::config_check::{cmd_check_all, cmd_check_config};
 use self::config_init::cmd_init;
 use self::config_update::cmd_update;
@@ -56,21 +58,24 @@ use self::context::{
     Context, describe, pause_instance, resume_instance, seat_address, unresolved_names,
     use_instance,
 };
-use self::draft::{SeatAnswerArgs, cmd_answer, parse_answer_args};
-use self::explore::{ExploreArgs, cmd_explore, parse_explore_args};
-use self::home::CliEnv;
-use self::host::{HostMode, HostScope, cmd_host, parse_host_args};
+use self::draft::{SeatAnswerArgs, cmd_answer};
+use self::explore::{ExploreArgs, cmd_explore};
+use self::home::{CliEnv, Terminal};
+use self::host::{HostMode, cmd_host};
 use self::multi_host::cmd_host_all;
-use self::query::{QueryArgs, QueryScope, cmd_query, cmd_query_all, parse_query_args};
-use self::refusal::{cli_refusal, render_refusal};
+use self::query::{QueryArgs, cmd_query, cmd_query_all};
+use self::refusal::{cli_refusal, write_failure, write_refusal};
 use self::replay::cmd_replay;
 use self::retire::cmd_retire;
-use self::send::{SendArgs, cmd_send, parse_send_args};
-use self::show::{ShowArgs, Verb, cmd_show, parse_show_args};
+use self::send::{SendArgs, cmd_send};
+use self::show::{ShowArgs, cmd_show};
 use self::suite::cmd_test;
-use self::table::OutputFormat;
 use self::upgrade::cmd_upgrade;
-use core::slice;
+use anstream::AutoStream;
+use clap::builder::StyledStr;
+use clap::error::{Error as ClapError, ErrorKind};
+use clap::{CommandFactory, Parser};
+use core::iter;
 use std::env;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -96,34 +101,8 @@ pub(super) fn default_evaluators() -> EvaluatorRegistry {
     registry
 }
 
-const HELP: &str = "usage: telar <verb>  (global: -i, --instance <instance>)
-instance resolution: docs/reference/cli.md#instance-resolution
-
-  init <installation>        write telar.config.ts, telar.lock and tsconfig.json
-  use <instance>             make an instance the active one
-  context                    print the instance and seat this directory resolves to, and by which rule
-  pause [instance]           mark an instance paused so host --all skips it
-  resume [instance]          clear paused on an instance so host --all runs it
-  retire <instance>          end every seat, unregister the instance and keep its trail
-  update                     pin the installation imports again in telar.lock and refresh their types
-  check [--all] [--json]     check telar.config.ts, or check all non-paused registered instances
-  host [--all] [--once]      run one installation, or supervise all non-paused registered instances
-  status [--all] [--json]    the host view: awaited checks, seats and unseated debts
-  query [--all] <name> [args] run a query the installation declares (std ships cases, case-story <id>)
-  show                       the seat's debts, cases and messages
-  read <message>             print a message and record the read
-  answer <case> [file]       print the draft, or check and submit the file (--dry-run only checks)
-  send <case> <file>         send the file's message to a role on a case ([--as <role>] [--dry-run])
-  build <mod> <types>        pack and verify the installation into <name>.telar.json ([--out <dir>])
-  test                       run the installation's scenarios
-  replay                     replay the installation's trail
-  explore --depth <n>        explore every world the installation's scenarios reach ([--max-states <m>])
-  upgrade <version>          install a telar release after checking and replaying every instance with it
-  --version                  print the version";
-
 enum Command {
     Help,
-    Version,
     Init(String),
     Use(String),
     Pause(Option<String>),
@@ -136,7 +115,7 @@ enum Command {
     Answer(SeatAnswerArgs),
     Send(SendArgs),
     Show(ShowArgs),
-    CheckAll(OutputFormat),
+    CheckAll { format: Format },
     QueryAll(QueryArgs),
     HostAll(HostMode),
     InConfig(ConfigVerb),
@@ -151,33 +130,134 @@ enum ConfigVerb {
     Host(HostMode),
 }
 
-struct ParsedInvocation {
-    instance: Option<String>,
-    command: Command,
-}
-
 pub(super) struct Streams<'a, O: Write, E: Write> {
     pub(super) out: &'a mut O,
     pub(super) err: &'a mut E,
+    format: Format,
+}
+
+impl<O: Write, E: Write> Streams<'_, O, E> {
+    pub(super) fn refused(&mut self, refusal: &Refusal) -> io::Result<ExitCode> {
+        write_refusal(self.out, refusal, self.format)
+    }
+
+    pub(super) fn failed(&mut self, failure: &str) -> io::Result<ExitCode> {
+        write_failure(self.out, failure, self.format)
+    }
 }
 
 pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::Result<ExitCode> {
     let mut cli_env = CliEnv::from_process();
     cli_env.argv = args.to_vec();
-    let mut streams = Streams { out, err };
-    match parse_invocation(args) {
-        Ok(parsed) => {
-            cli_env.explicit_instance = parsed.instance;
-            dispatch(parsed.command, &cli_env, &mut streams)
+    let words = iter::once("telar").chain(args.iter().map(String::as_str));
+    let parsed = match Cli::try_parse_from(words) {
+        Ok(parsed) => parsed,
+        Err(error) => return print_usage(&error, cli_env.terminal, out),
+    };
+    if parsed.version {
+        if parsed.verb.is_some() {
+            let message = "--version takes no verb";
+            let error = Cli::command().error(ErrorKind::ArgumentConflict, message);
+            return print_usage(&error, cli_env.terminal, out);
         }
-        Err(msg) => {
-            writeln!(streams.err, "error: {msg}")?;
-            let explore = strip_global_instance(args)
-                .ok()
-                .and_then(|(_, rest)| rest.first())
-                .is_some_and(|verb| verb == "explore");
-            Ok(ExitCode::from(if explore { 2 } else { 1 }))
-        }
+        writeln!(out, "telar {}", env!("CARGO_PKG_VERSION"))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    cli_env.terminal.color = parsed.color.applied_to(cli_env.terminal.color);
+    let command = into_command(parsed.verb);
+    if parsed.instance.is_some()
+        && let Err(message) = validate_instance_flag_target(&command)
+    {
+        let error = Cli::command().error(ErrorKind::ArgumentConflict, message);
+        return print_usage(&error, cli_env.terminal, out);
+    }
+    cli_env.explicit_instance = parsed.instance;
+    let format = format_of(&command);
+    let mut streams = Streams { out, err, format };
+    dispatch(command, &cli_env, &mut streams)
+}
+
+fn print_usage(
+    error: &ClapError,
+    terminal: Terminal,
+    out: &mut impl Write,
+) -> io::Result<ExitCode> {
+    print_styled(&error.render(), terminal, out)?;
+    Ok(ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2)))
+}
+
+fn print_styled(styled: &StyledStr, terminal: Terminal, out: &mut impl Write) -> io::Result<()> {
+    let mut stream = AutoStream::new(Vec::new(), terminal.color);
+    write!(stream, "{}", styled.ansi())?;
+    out.write_all(&stream.into_inner())
+}
+
+const fn format_of(command: &Command) -> Format {
+    match command {
+        Command::CheckAll { format }
+        | Command::Show(ShowArgs::Status { format } | ShowArgs::StatusAll { format }) => *format,
+        Command::QueryAll(args) | Command::InConfig(ConfigVerb::Query(args)) => args.format(),
+        Command::Help
+        | Command::Init(_)
+        | Command::Use(_)
+        | Command::Pause(_)
+        | Command::Resume(_)
+        | Command::Retire(_)
+        | Command::Upgrade(_)
+        | Command::Build(_)
+        | Command::Context
+        | Command::Replay
+        | Command::Answer(_)
+        | Command::Send(_)
+        | Command::Show(ShowArgs::Show { .. } | ShowArgs::Read { .. })
+        | Command::HostAll(_)
+        | Command::InConfig(
+            ConfigVerb::Update
+            | ConfigVerb::Check
+            | ConfigVerb::Test
+            | ConfigVerb::Explore(_)
+            | ConfigVerb::Host(_),
+        ) => Format::Text,
+    }
+}
+
+fn into_command(verb: Option<Verb>) -> Command {
+    let Some(verb) = verb else {
+        return Command::Help;
+    };
+    let format = |json| if json { Format::Json } else { Format::Text };
+    let host_mode = |once| if once { HostMode::Once } else { HostMode::Loop };
+    match verb {
+        Verb::Init { installation } => Command::Init(installation),
+        Verb::Use { name } => Command::Use(name),
+        Verb::Context => Command::Context,
+        Verb::Pause { name } => Command::Pause(name),
+        Verb::Resume { name } => Command::Resume(name),
+        Verb::Retire { name } => Command::Retire(name),
+        Verb::Update => Command::InConfig(ConfigVerb::Update),
+        Verb::Check { all: true, json } => Command::CheckAll {
+            format: format(json),
+        },
+        Verb::Check { all: false, .. } => Command::InConfig(ConfigVerb::Check),
+        Verb::Host { all: true, once } => Command::HostAll(host_mode(once)),
+        Verb::Host { all: false, once } => Command::InConfig(ConfigVerb::Host(host_mode(once))),
+        Verb::Status { all: true, json } => Command::Show(ShowArgs::StatusAll {
+            format: format(json),
+        }),
+        Verb::Status { all: false, json } => Command::Show(ShowArgs::Status {
+            format: format(json),
+        }),
+        Verb::Query { all: true, query } => Command::QueryAll(query),
+        Verb::Query { all: false, query } => Command::InConfig(ConfigVerb::Query(query)),
+        Verb::Show { seat } => Command::Show(ShowArgs::Show { seat }),
+        Verb::Read { message, seat } => Command::Show(ShowArgs::Read { message, seat }),
+        Verb::Answer(args) => Command::Answer(args.into_seat()),
+        Verb::Send(args) => Command::Send(args),
+        Verb::Build(args) => Command::Build(args),
+        Verb::Test => Command::InConfig(ConfigVerb::Test),
+        Verb::Replay => Command::Replay,
+        Verb::Explore(args) => Command::InConfig(ConfigVerb::Explore(args)),
+        Verb::Upgrade { version } => Command::Upgrade(version),
     }
 }
 
@@ -187,22 +267,25 @@ fn dispatch<O: Write, E: Write>(
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
     if let Err(refusal) = authorize_seat_command(&command, cli_env) {
-        return print_line(Err(refusal), streams);
+        return streams.refused(&refusal);
     }
     let command = fall_back_to_all(command, cli_env, streams.err)?;
     match command {
         Command::Help => {
-            writeln!(streams.out, "{HELP}")?;
-            Ok(ExitCode::SUCCESS)
-        }
-        Command::Version => {
-            writeln!(streams.out, "telar {}", env!("CARGO_PKG_VERSION"))?;
+            print_styled(
+                &Cli::command().render_long_help(),
+                cli_env.terminal,
+                streams.out,
+            )?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Init(source) => {
             let Some(cwd) = cli_env.cwd.as_deref() else {
-                writeln!(streams.err, "error: cannot read the working directory")?;
-                return Ok(ExitCode::from(1));
+                return streams.refused(&cli_refusal(
+                    "INIT_FAILED",
+                    "cannot read the working directory",
+                    "Run telar init from a directory that exists.",
+                ));
             };
             cmd_init(&source, cwd, cli_env, streams)
         }
@@ -216,14 +299,13 @@ fn dispatch<O: Write, E: Write>(
         Command::Answer(answer_cmd) => cmd_answer(&answer_cmd, cli_env, streams),
         Command::Send(send_args) => cmd_send(&send_args, cli_env, streams),
         Command::Show(show_args) => cmd_show(&show_args, cli_env, streams),
-        Command::CheckAll(format) => cmd_check_all(format, cli_env, streams),
+        Command::CheckAll { format } => cmd_check_all(format, cli_env, streams),
         Command::QueryAll(query_args) => cmd_query_all(&query_args, cli_env, streams),
         Command::HostAll(mode) => cmd_host_all(mode, cli_env, streams),
         Command::Replay => cmd_replay(cli_env, streams),
         Command::InConfig(verb) => in_config_dir(verb, cli_env, streams),
     }
 }
-
 fn fall_back_to_all<E: Write>(
     command: Command,
     cli_env: &CliEnv,
@@ -231,7 +313,7 @@ fn fall_back_to_all<E: Write>(
 ) -> io::Result<Command> {
     let has_all = matches!(
         command,
-        Command::Show(ShowArgs::Status(_))
+        Command::Show(ShowArgs::Status { .. })
             | Command::InConfig(ConfigVerb::Query(_) | ConfigVerb::Check)
     );
     if !has_all || cli_env.explicit_instance.is_some() {
@@ -246,14 +328,15 @@ fn fall_back_to_all<E: Write>(
         names.len(),
         names.join(", ")
     )?;
-    if let Command::Show(ShowArgs::Status(format)) = command {
-        return Ok(Command::Show(ShowArgs::StatusAll(format)));
+    if let Command::Show(ShowArgs::Status { format }) = command {
+        return Ok(Command::Show(ShowArgs::StatusAll { format }));
     }
     if let Command::InConfig(ConfigVerb::Query(args)) = command {
-        let scope = QueryScope::All;
-        return Ok(Command::QueryAll(QueryArgs { scope, ..args }));
+        return Ok(Command::QueryAll(args));
     }
-    Ok(Command::CheckAll(OutputFormat::Auto))
+    Ok(Command::CheckAll {
+        format: Format::Text,
+    })
 }
 
 fn authorize_seat_command(command: &Command, cli_env: &CliEnv) -> Result<(), Refusal> {
@@ -271,8 +354,7 @@ fn authorize_seat_command(command: &Command, cli_env: &CliEnv) -> Result<(), Ref
     let allowed = matches!(
         command,
         Command::Help
-            | Command::Version
-            | Command::Show(ShowArgs::Status(_))
+            | Command::Show(ShowArgs::Status { .. })
             | Command::InConfig(ConfigVerb::Query(_) | ConfigVerb::Check)
             | Command::Pause(_)
             | Command::Resume(_)
@@ -309,7 +391,7 @@ fn in_config_dir<O: Write, E: Write>(
     });
     let (context, dir) = match resolved {
         Ok(resolved) => resolved,
-        Err(refusal) => return print_line(Err(refusal), streams),
+        Err(refusal) => return streams.refused(&refusal),
     };
     match verb {
         ConfigVerb::Update => cmd_update(&dir, streams),
@@ -330,67 +412,20 @@ fn print_line<O: Write, E: Write>(
             writeln!(streams.out, "{line}")?;
             Ok(ExitCode::SUCCESS)
         }
-        Err(refusal) => {
-            writeln!(streams.err, "{}", render_refusal(&refusal))?;
-            Ok(ExitCode::from(1))
-        }
+        Err(refusal) => streams.refused(&refusal),
     }
-}
-
-fn parse_invocation(args: &[String]) -> Result<ParsedInvocation, String> {
-    let (instance, rest) = strip_global_instance(args)?;
-    let command = parse_args(rest)?;
-    if instance.is_some() {
-        validate_instance_flag_target(&command)?;
-    }
-    Ok(ParsedInvocation { instance, command })
-}
-
-type StrippedInstance<'a> = (Option<String>, &'a [String]);
-
-fn strip_global_instance(args: &[String]) -> Result<StrippedInstance<'_>, String> {
-    let Some(first) = args.first().map(String::as_str) else {
-        return Ok((None, args));
-    };
-    let (instance, rest) = match first {
-        "-i" | "--instance" => {
-            let Some(val) = args.get(1) else {
-                return Err(format!("{first} requires an instance name"));
-            };
-            if val.is_empty() || val.starts_with('-') {
-                return Err(format!("{first} requires an instance name"));
-            }
-            (Some(val.clone()), args.get(2..).unwrap_or_default())
-        }
-        other if other.starts_with("--instance=") => {
-            let val = other.trim_start_matches("--instance=");
-            if val.is_empty() {
-                return Err(String::from("--instance requires an instance name"));
-            }
-            (Some(val.to_owned()), args.get(1..).unwrap_or_default())
-        }
-        _ => return Ok((None, args)),
-    };
-    if rest
-        .first()
-        .is_some_and(|arg| arg == "-i" || arg == "--instance" || arg.starts_with("--instance="))
-    {
-        return Err(String::from("duplicate -i/--instance flag"));
-    }
-    Ok((instance, rest))
 }
 
 fn validate_instance_flag_target(command: &Command) -> Result<(), String> {
     match command {
-        Command::Show(ShowArgs::StatusAll(_))
-        | Command::CheckAll(_)
+        Command::Show(ShowArgs::StatusAll { .. })
+        | Command::CheckAll { .. }
         | Command::QueryAll(_)
         | Command::HostAll(_) => Err(String::from("-i/--instance cannot be combined with --all")),
         Command::Pause(Some(_)) | Command::Resume(Some(_)) => Err(String::from(
             "pass either -i <instance> or an instance argument, not both",
         )),
         Command::Help
-        | Command::Version
         | Command::Init(_)
         | Command::Use(_)
         | Command::Retire(_)
@@ -404,124 +439,9 @@ fn validate_instance_flag_target(command: &Command) -> Result<(), String> {
         | Command::Replay
         | Command::Answer(_)
         | Command::Send(_)
-        | Command::Show(ShowArgs::Show { .. } | ShowArgs::Read { .. } | ShowArgs::Status(_))
+        | Command::Show(ShowArgs::Show { .. } | ShowArgs::Read { .. } | ShowArgs::Status { .. })
         | Command::InConfig(_) => Ok(()),
     }
-}
-
-fn parse_context_args(args: &[String]) -> Result<Command, String> {
-    match args {
-        [verb, instance] if verb == "use" => Ok(Command::Use(instance.clone())),
-        [verb] if verb == "context" => Ok(Command::Context),
-        [verb, ..] if verb == "context" => Err(String::from("usage: telar context")),
-        _ => Err(String::from("usage: telar use <instance>")),
-    }
-}
-
-fn parse_pause_args(verb: &str, rest: &[String]) -> Result<Command, String> {
-    let target = match rest {
-        [] => None,
-        [instance] if !instance.starts_with('-') => Some(instance.clone()),
-        _ => return Err(format!("usage: telar {verb} [instance]")),
-    };
-    Ok(if verb == "pause" {
-        Command::Pause(target)
-    } else {
-        Command::Resume(target)
-    })
-}
-
-fn bare_verb(verb: &str) -> Command {
-    match verb {
-        "update" => Command::InConfig(ConfigVerb::Update),
-        "test" => Command::InConfig(ConfigVerb::Test),
-        _ => Command::Replay,
-    }
-}
-
-fn parse_check_args(rest: &[String]) -> Result<Command, String> {
-    const USAGE: &str = "usage: telar check [--all] [--json]";
-    let (mut all, mut format) = (false, OutputFormat::Auto);
-    for arg in rest {
-        match arg.as_str() {
-            "--all" if !all => all = true,
-            "--json" if format == OutputFormat::Auto => format = OutputFormat::Json,
-            _ => return Err(USAGE.to_owned()),
-        }
-    }
-    if all {
-        Ok(Command::CheckAll(format))
-    } else if format == OutputFormat::Json {
-        Err(USAGE.to_owned())
-    } else {
-        Ok(Command::InConfig(ConfigVerb::Check))
-    }
-}
-
-fn parse_query_command(rest: &[String]) -> Result<Command, String> {
-    let parsed = parse_query_args(rest)?;
-    match parsed.scope {
-        QueryScope::All => Ok(Command::QueryAll(parsed)),
-        QueryScope::Single => Ok(Command::InConfig(ConfigVerb::Query(parsed))),
-    }
-}
-
-fn parse_host_command(rest: &[String]) -> Result<Command, String> {
-    let parsed = parse_host_args(rest)?;
-    match parsed.scope {
-        HostScope::All => Ok(Command::HostAll(parsed.mode)),
-        HostScope::Single => Ok(Command::InConfig(ConfigVerb::Host(parsed.mode))),
-    }
-}
-
-fn parse_args(args: &[String]) -> Result<Command, String> {
-    let first = args.first().map(String::as_str);
-    let second = args.get(1).map(String::as_str);
-    let rest = args.get(1..).unwrap_or_default();
-    if args.len() == 1 && first == Some("--version") {
-        return Ok(Command::Version);
-    }
-    if args.len() == 1 && matches!(first, Some("--help" | "-h" | "help")) {
-        return Ok(Command::Help);
-    }
-    match (first, second) {
-        (Some("init"), Some(source)) if args.len() == 2 => Ok(Command::Init(source.to_owned())),
-        (Some("init"), _) => Err(String::from("usage: telar init <installation>")),
-        (Some("use" | "context"), _) => parse_context_args(args),
-        (Some(verb @ ("pause" | "resume")), _) => parse_pause_args(verb, rest),
-        (Some("retire"), Some(instance)) if args.len() == 2 && !instance.starts_with('-') => {
-            Ok(Command::Retire(instance.to_owned()))
-        }
-        (Some("retire"), _) => Err(String::from("usage: telar retire <instance>")),
-        (Some("upgrade"), Some(version)) if args.len() == 2 && !version.starts_with('-') => {
-            Ok(Command::Upgrade(version.to_owned()))
-        }
-        (Some("upgrade"), _) => Err(String::from("usage: telar upgrade <version>")),
-        (Some("build"), _) => parse_build_args(rest).map(Command::Build),
-        (Some("check"), _) => parse_check_args(rest),
-        (Some(verb @ ("update" | "test" | "replay")), None) => Ok(bare_verb(verb)),
-        (Some(verb @ ("update" | "test" | "replay")), _) => Err(format!("usage: telar {verb}")),
-        (Some("explore"), _) => {
-            parse_explore_args(rest).map(|explore| Command::InConfig(ConfigVerb::Explore(explore)))
-        }
-        (Some("answer"), _) => parse_answer_args(rest).map(Command::Answer),
-        (Some("send"), _) => parse_send_args(rest).map(Command::Send),
-        (Some("query"), _) => parse_query_command(rest),
-        (Some("show"), _) => parse_show_args(rest, Verb::Show).map(Command::Show),
-        (Some("status"), _) => parse_show_args(rest, Verb::Status).map(Command::Show),
-        (Some("read"), _) => parse_show_args(rest, Verb::Read).map(Command::Show),
-        (Some("host"), _) => parse_host_command(rest),
-        _ => Err(String::from(HELP)),
-    }
-}
-
-pub(super) fn req_flag_val<'a>(
-    iter: &mut slice::Iter<'a, String>,
-    flag: &str,
-) -> Result<&'a str, String> {
-    iter.next()
-        .map(String::as_str)
-        .ok_or_else(|| format!("{flag} requires a value"))
 }
 
 pub(super) fn report_outcome<O: Write, E: Write>(

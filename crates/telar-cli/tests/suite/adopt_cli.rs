@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::parse_refusal;
     use assert_cmd::Command;
     use predicates::str::contains;
     use serde_json::{Value, json};
@@ -481,7 +482,7 @@ export function call(frame) {{
             .arg("check")
             .assert()
             .failure()
-            .stderr(contains("UNKNOWN_UPCASTER"));
+            .stdout(contains("UNKNOWN_UPCASTER"));
     }
 
     #[test]
@@ -508,7 +509,7 @@ export function call(frame) {{
 
         for args in [vec!["check"], vec!["host", "--once"]] {
             let out = env.telar().args(&args).assert().failure();
-            let refusal: Value = serde_json::from_slice(&out.get_output().stderr).unwrap();
+            let refusal = parse_refusal(&out.get_output().stdout);
             assert_eq!(refusal["code"], "ACTION_ID_RENAMED", "{args:?}: {refusal}");
             assert!(
                 refusal["fix"]
@@ -823,7 +824,7 @@ export function call(frame) {{
 
         for args in [vec!["check"], vec!["host", "--once"]] {
             let err = env.telar().args(&args).assert().failure();
-            let body: Value = serde_json::from_slice(&err.get_output().stderr).unwrap();
+            let body = parse_refusal(&err.get_output().stdout);
             assert_eq!(body["code"], json!("ADOPTION_REFUSED"), "{args:?}: {body}");
             assert!(
                 !body["fix"].as_str().unwrap_or_default().is_empty(),

@@ -34,8 +34,8 @@ mod tests {
         let (assert, path) = replay(trail);
         assert
             .code(1)
-            .stderr(contains(r#""code":"REPLAY_FAILED""#))
-            .stderr(contains(format!("{path}: ")));
+            .stdout(contains("(REPLAY_FAILED)"))
+            .stdout(contains(format!("{path}: ")));
     }
 
     fn invalid(path: &str, field: &str) {

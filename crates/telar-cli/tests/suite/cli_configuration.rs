@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::parse_refusal;
     use assert_cmd::Command;
     use predicates::prelude::PredicateBooleanExt;
     use predicates::str::contains;
@@ -217,7 +218,7 @@ export default cfg;
             .arg("check")
             .assert()
             .failure()
-            .stderr(contains("Type 'number' is not assignable to type 'string'"));
+            .stdout(contains("Type 'number' is not assignable to type 'string'"));
         assert_eq!(fs::read_to_string(dir.join("telar.lock")).unwrap(), lock);
     }
 
@@ -237,7 +238,7 @@ export default cfg;
             .arg("check")
             .assert()
             .failure()
-            .stderr(contains("LOCK_STALE").and(contains("run telar update")));
+            .stdout(contains("LOCK_STALE").and(contains("run telar update")));
         assert_eq!(fs::read_to_string(dir.join("telar.lock")).unwrap(), lock);
 
         telar(&dir)
@@ -317,7 +318,7 @@ export default cfg;
             .arg("check")
             .assert()
             .failure()
-            .stderr(contains("CONFIG_TYPES"));
+            .stdout(contains("CONFIG_TYPES"));
         assert_eq!(fs::read_to_string(dir.join("telar.lock")).unwrap(), lock);
     }
 
@@ -355,10 +356,10 @@ export default cfg;
         let host = run(&["host", "--once"]);
         assert_eq!(check.status.code(), Some(1));
         assert_eq!(host.status.code(), Some(1));
-        assert_eq!(host.stdout, b"");
-        let refusal = String::from_utf8(host.stderr).unwrap();
+        assert_eq!(host.stderr, b"");
+        let refusal = String::from_utf8(host.stdout).unwrap();
         assert!(refusal.contains("TS2353"), "{refusal}");
-        assert_eq!(refusal, String::from_utf8(check.stderr).unwrap());
+        assert_eq!(refusal, String::from_utf8(check.stdout).unwrap());
     }
 
     #[test]
@@ -403,8 +404,8 @@ export default cfg;
         fs::create_dir_all(&cache).unwrap();
         let module = EMBED_INSTALL_TS.replace(r#"name: "demo""#, r#"name: "acme-desk""#);
         fs::write(dir.join("installation.ts"), module).unwrap();
-        let assert_refusal = |stderr: &[u8]| {
-            let refusal: Value = serde_json::from_slice(stderr).unwrap();
+        let assert_refusal = |stdout: &[u8]| {
+            let refusal = parse_refusal(stdout);
             assert_eq!(refusal["code"], "INSTALLATION_EXPORT_MISSING");
             assert_eq!(
                 refusal["message"],
@@ -422,7 +423,7 @@ export default cfg;
             .args(["init", "./installation.ts"])
             .assert()
             .failure();
-        assert_refusal(&init.get_output().stderr);
+        assert_refusal(&init.get_output().stdout);
         assert!(!dir.join("telar.config.ts").exists());
 
         fs::write(
@@ -433,6 +434,6 @@ export default cfg;
         let mut check_cmd = telar(&dir);
         check_cmd.env("XDG_CACHE_HOME", &cache);
         let check = check_cmd.arg("check").assert().failure();
-        assert_refusal(&check.get_output().stderr);
+        assert_refusal(&check.get_output().stdout);
     }
 }
