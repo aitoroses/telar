@@ -360,6 +360,13 @@ pub(super) fn apply_move(rec: &mut CaseRecord, (next, proto): (&CasesSpec, &Prot
     rec.snapshot.spec_version = next.cases_hash().clone();
     rec.effective_bounds = resolve_effective_bounds(proto, &rec.snapshot.data);
     rec.rules.bound_rule = rec.rules.version.bound_rule(proto);
+    rec.reached_bounds.retain(|key| {
+        rec.locked_bounds.contains(key)
+            || rec
+                .effective_bounds
+                .get(key)
+                .is_some_and(|lim| rec.bound_counts.get(key).copied().unwrap_or(0) >= lim.get())
+    });
     rec.observations.clear();
     rec.spent_loops.clear();
 }

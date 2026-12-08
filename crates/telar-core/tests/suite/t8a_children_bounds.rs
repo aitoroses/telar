@@ -184,18 +184,30 @@ mod tests {
                     .is_some_and(|vs| vs.iter().any(|v| v == "LoopEscalation"))
             })
         };
+        let esc = [("_tag", json!("LoopEscalation")), ("note", json!("early"))];
         assert!(!has_esc(&eng));
-        for h in ["h1", "h2"] {
-            reopen(&mut eng, &cid, &lead, h).unwrap();
-            assert!(!has_esc(&eng));
-        }
-        let early = ans(
-            &mut eng,
-            &cid,
-            &lead,
-            &[("_tag", json!("LoopEscalation")), ("note", json!("early"))],
+        assert!(matches!(
+            ans(&mut eng, &cid, &lead, &esc),
+            Err(EngineError::UnsatisfiedNeed { .. })
+        ));
+        reopen(&mut eng, &cid, &lead, "h1").unwrap();
+        assert!(!has_esc(&eng));
+        assert!(matches!(
+            ans(&mut eng, &cid, &lead, &esc),
+            Err(EngineError::UnsatisfiedNeed { .. })
+        ));
+        reopen(&mut eng, &cid, &lead, "h2").unwrap();
+        assert!(has_esc(&eng));
+        ans(&mut eng, &cid, &lead, &esc).unwrap();
+        assert_eq!(
+            eng.snapshot(&cid).unwrap().state(),
+            &StateName::new("escalated").unwrap()
         );
-        assert!(matches!(early, Err(EngineError::UnsatisfiedNeed { .. })));
+        let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(
+            replayed.cases()[&cid].state(),
+            &StateName::new("escalated").unwrap()
+        );
     }
 
     #[test]

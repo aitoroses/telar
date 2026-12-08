@@ -74,7 +74,7 @@ An **action** is an [effect](#effect) that changes something outside `telar`, de
 
 A **bound** is the most times a [step](01-why-telar.md#step) may move a [case](01-why-telar.md#case). Declare a bound with [`bound`](../reference/spec-core.md#bound), either inline on one step or named and shared across steps, with `max` and an `onLimit` [role](#role).
 
-Every cycle in a [protocol](01-why-telar.md#protocol) must pass a bound so every case can end. Past the limit, `telar` records `bound-limit-reached` on first hit and hands control to `onLimit` ([ADR 0041](../adr/0041-a-reached-bound-records-a-fact-on-first-hit-and-opens-its-linked-step.md)).
+Every cycle in a [protocol](01-why-telar.md#protocol) must pass a bound so every case can end. Once a step's count reaches or exceeds its effective limit (or the bound is locked), any [`boundReached`](../reference/spec-core.md#boundreached) need targeting that step holds immediately, including across spec-version moves, so its remedy step can be answered directly without a failing live attempt first ([ADR 0067](../adr/0067-bound-reached-agrees-with-the-bound-check.md)). Attempting the exhausted step live still records `bound-limit-reached` on first hit and hands control to `onLimit` (`Hold`/`Abort` when no linked remedy opens) ([ADR 0041](../adr/0041-a-reached-bound-records-a-fact-on-first-hit-and-opens-its-linked-step.md)).
 
 ```ts
 import {

@@ -3,7 +3,7 @@ use super::reducer::has_open_children;
 use super::steps::step_bound_blocked;
 use super::table_apply::resolve_args;
 use super::{
-    AnswerEvidence, BatchAuthorization, BatchMessage, BoundRule, CasePhase, CaseRecord, CaseTable,
+    AnswerEvidence, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseTable,
     ComputedHolds, ExactCheckArgs, ReplayError,
 };
 use crate::protocol::{
@@ -246,19 +246,10 @@ fn eval_auth_need(
     Ok(true)
 }
 
-pub(super) fn bound_reached_met(proto: &ProtocolSpec, rec: &CaseRecord, step: &StepName) -> bool {
+fn bound_reached_met(proto: &ProtocolSpec, rec: &CaseRecord, step: &StepName) -> bool {
     proto
         .step_by_name(step)
-        .and_then(StepSpec::bound_key)
-        .is_some_and(|k| {
-            if rec.rules.bound_rule == BoundRule::Linked {
-                return rec.reached_bounds.contains(&k);
-            }
-            let c = rec.bound_counts.get(&k).copied().unwrap_or(0);
-            rec.effective_bounds
-                .get(&k)
-                .is_some_and(|lim| c >= lim.get())
-        })
+        .is_some_and(|step_spec| step_bound_blocked(rec, step_spec))
 }
 
 pub(super) type ChildrenQuery<'a> = (

@@ -3,8 +3,8 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use telar_core::case::{
-        CaseMove, CasePhase, DebtSubject, Engine, MoveProblem, OpenCaseRequest, ReplayError,
-        SendMessageRequest, replay_from_store,
+        CaseMove, CasePhase, DebtSubject, Engine, EngineError, MoveProblem, NeedStatus,
+        OpenCaseRequest, ReplayError, SendMessageRequest, replay_from_store,
     };
     use telar_core::protocol::{
         CaseId, CheckId, DataMap, InstallationSpec, MessageKindName, ProtocolName, RoleName,
@@ -614,5 +614,179 @@ mod tests {
                 if reason.contains("not the data the move applies")),
             "{err:?}"
         );
+    }
+
+    fn linked_bound_spec(max: u32, extra_field: Option<&str>) -> InstallationSpec {
+        let fields = extra_field.map_or_else(
+            || json!({}),
+            |name| json!({name: {"schema": {"kind": "string", "nonEmpty": true}, "optional": true}}),
+        );
+        let work = json!({
+            "states": ["open", "escalated", "done"], "start": "open", "final": ["escalated", "done"],
+            "data": "data", "children": [],
+            "steps": [
+                {
+                    "name": "reopen", "from": "open", "to": "open",
+                    "bound": {"max": max, "onLimit": "lead"},
+                    "needs": [{"kind": "answer", "roles": ["lead"], "shape": "choice", "variants": ["Reopen"]}],
+                    "then": []
+                },
+                {
+                    "name": "loop-escalation", "from": "open", "to": "escalated",
+                    "needs": [
+                        {"kind": "bound-reached", "step": "reopen"},
+                        {"kind": "answer", "roles": ["lead"], "shape": "choice", "variants": ["LoopEscalation"]}
+                    ],
+                    "then": []
+                },
+                {
+                    "name": "finish", "from": "open", "to": "done",
+                    "needs": [{"kind": "answer", "roles": ["lead"], "shape": "choice", "variants": ["Done"]}],
+                    "then": []
+                }
+            ]
+        });
+        spec_with(&fields, &work, &task_protocol(&["open", "done"]), |raw| {
+            raw["schemas"]["choice"]["variants"] = json!({
+                "Reopen": {"kind": "struct", "fields": {}},
+                "LoopEscalation": {"kind": "struct", "fields": {}},
+                "Done": {"kind": "struct", "fields": {}}
+            });
+        })
+    }
+
+    fn seed_lead_case(first: InstallationSpec) -> (Eng, SeatId, CaseId) {
+        let mut eng = Engine::new(
+            first,
+            MemoryTrailStore::new(),
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
+        )
+        .unwrap();
+        let lead = eng
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+        let case = eng
+            .open_case(&ProtocolName::new("work").unwrap(), DataMap::new())
+            .unwrap()
+            .case_id;
+        (eng, lead, case)
+    }
+
+    fn try_answer(
+        eng: &mut Eng,
+        (case, seat): (&CaseId, &SeatId),
+        tag: &str,
+    ) -> Result<Vec<String>, EngineError> {
+        let payload = json_obj(&json!({"_tag": tag}));
+        let admitted = eng.admit_answer(case, seat, DebtSubject::State, &payload)?;
+        let entries = eng.submit_answer(seat, admitted)?;
+        Ok(entries
+            .iter()
+            .map(|e| e.fact().kind_str().to_owned())
+            .collect())
+    }
+
+    fn adopt_and_move(eng: &mut Eng, next: InstallationSpec, case: &CaseId) {
+        eng.adopt_spec(next, None).unwrap();
+        eng.move_cases(&[CaseMove::plain(case.clone())]).unwrap();
+    }
+
+    fn bound_need_status(eng: &Eng, case: &CaseId) -> NeedStatus {
+        eng.next_steps(case)
+            .into_iter()
+            .find(|s| s.step.as_str() == "loop-escalation")
+            .unwrap()
+            .needs
+            .into_iter()
+            .find(|n| n.kind == "bound-reached")
+            .unwrap()
+            .status
+    }
+
+    #[test]
+    fn a_linked_bound_reached_across_a_spec_move_opens_its_remedy_directly() {
+        let (mut eng, lead, case) = seed_lead_case(linked_bound_spec(2, None));
+        try_answer(&mut eng, (&case, &lead), "Reopen").unwrap();
+        adopt_and_move(&mut eng, linked_bound_spec(2, Some("note")), &case);
+        try_answer(&mut eng, (&case, &lead), "Reopen").unwrap();
+        let reopen_step = eng
+            .next_steps(&case)
+            .into_iter()
+            .find(|s| s.step.as_str() == "reopen")
+            .unwrap();
+        assert!(reopen_step.blocked_by_bound);
+        assert_eq!(bound_need_status(&eng, &case), NeedStatus::Met);
+        let rehearse = eng
+            .admit_answer(
+                &case,
+                &lead,
+                DebtSubject::State,
+                &json_obj(&json!({"_tag": "Reopen"})),
+            )
+            .and_then(|admitted| eng.rehearse_answer(&lead, admitted));
+        assert!(matches!(rehearse, Err(EngineError::BoundReached { .. })));
+        try_answer(&mut eng, (&case, &lead), "LoopEscalation").unwrap();
+        assert_eq!(
+            eng.snapshot(&case).unwrap().state(),
+            &StateName::new("escalated").unwrap()
+        );
+        let world = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(world.cases(), &eng.snapshots());
+    }
+
+    #[test]
+    fn a_spec_move_lowering_max_below_count_opens_remedy_and_commits_bound_limit() {
+        let (mut eng, lead, direct) = seed_lead_case(linked_bound_spec(3, None));
+        let hit = eng
+            .open_case(&ProtocolName::new("work").unwrap(), DataMap::new())
+            .unwrap()
+            .case_id;
+        for cid in [&direct, &hit] {
+            try_answer(&mut eng, (cid, &lead), "Reopen").unwrap();
+            try_answer(&mut eng, (cid, &lead), "Reopen").unwrap();
+        }
+        eng.adopt_spec(linked_bound_spec(1, Some("note")), None)
+            .unwrap();
+        eng.move_cases(&[
+            CaseMove::plain(direct.clone()),
+            CaseMove::plain(hit.clone()),
+        ])
+        .unwrap();
+        assert_eq!(bound_need_status(&eng, &direct), NeedStatus::Met);
+        try_answer(&mut eng, (&direct, &lead), "LoopEscalation").unwrap();
+        let err = try_answer(&mut eng, (&hit, &lead), "Reopen").unwrap_err();
+        assert!(matches!(err, EngineError::BoundReached { ref entries, .. } if entries.len() == 1));
+        assert_eq!(kinds(&eng, "bound-limit-reached"), 1);
+        try_answer(&mut eng, (&hit, &lead), "LoopEscalation").unwrap();
+        let world = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(world.cases(), &eng.snapshots());
+    }
+
+    #[test]
+    fn a_spec_move_raising_max_above_count_clears_stale_reached_bound() {
+        let (mut eng, lead, case) = seed_lead_case(linked_bound_spec(1, None));
+        try_answer(&mut eng, (&case, &lead), "Reopen").unwrap();
+        let first_hit = try_answer(&mut eng, (&case, &lead), "Reopen").unwrap_err();
+        assert!(
+            matches!(first_hit, EngineError::BoundReached { ref entries, .. } if entries.len() == 1)
+        );
+        adopt_and_move(&mut eng, linked_bound_spec(2, Some("note")), &case);
+        assert_eq!(bound_need_status(&eng, &case), NeedStatus::Pending);
+        assert!(matches!(
+            try_answer(&mut eng, (&case, &lead), "LoopEscalation"),
+            Err(EngineError::UnsatisfiedNeed { .. })
+        ));
+        try_answer(&mut eng, (&case, &lead), "Reopen").unwrap();
+        assert_eq!(bound_need_status(&eng, &case), NeedStatus::Met);
+        let second_hit = try_answer(&mut eng, (&case, &lead), "Reopen").unwrap_err();
+        assert!(
+            matches!(second_hit, EngineError::BoundReached { ref entries, .. } if entries.len() == 1)
+        );
+        assert_eq!(kinds(&eng, "bound-limit-reached"), 2);
+        let world = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(world.cases(), &eng.snapshots());
     }
 }

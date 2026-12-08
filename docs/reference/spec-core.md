@@ -316,7 +316,7 @@ import { boundReached, type Guide, type Need } from "telar/spec";
 boundReached satisfies (stepName: string, opts?: { readonly guide?: Guide }) => Need;
 ```
 
-Returns a frozen `Need` (`kind: "bound-reached-need"`) that holds once the named [step](../learn/01-why-telar.md#step)'s [bound](../learn/02-protocols-and-needs.md#bound) has recorded `bound-limit-reached`, opening an escalation or fallback step. Invalid step names fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Bound](../learn/02-protocols-and-needs.md#bound).
+Returns a frozen `Need` (`kind: "bound-reached-need"`) that holds whenever the named [step](../learn/01-why-telar.md#step)'s [bound](../learn/02-protocols-and-needs.md#bound) is blocked (its count has reached or exceeded its effective limit, or it is locked), opening an escalation or fallback step immediately without requiring a failing live attempt first, including across spec-version moves. Invalid step names fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Bound](../learn/02-protocols-and-needs.md#bound).
 
 ### `casesEnded`
 

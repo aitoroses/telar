@@ -112,7 +112,7 @@ A refusal exits 1 and prints `error: <message> (<CODE>)` on stdout, then `  try:
 | `UNKNOWN_MESSAGE` | The message was never sent to your seat. | Read only messages your view lists. |
 | `MESSAGE_NOT_DELIVERED` | The message was withheld from your seat. | Nothing to read. Wait for a redelivery. |
 | `WRONG_ROLE`, `WRONG_SEAT_LABEL`, `SEAT_NOT_ELIGIBLE`, `SEAT_CLOSED` | This seat cannot answer here. | Stop and tell the host. |
-| `BOUND_REACHED` | The step's bound is at its limit. On `answer`, the first refusal records `bound-limit-reached` on the trail (`--dry-run` writes nothing). | If `--dry-run` returned it, submit the draft to record the limit. Then show again: `show` drops the exhausted step and lists the step the bound opens (or `Hold`/`Abort` for the `onLimit` role). |
+| `BOUND_REACHED` | The step's bound is at its limit. Any step gated by `boundReached` on that step is already open once the limit is reached; on `answer`, the first live refusal of the bounded step records `bound-limit-reached` on the trail (`--dry-run` writes nothing). | Pay the bound-reached remedy step shown by `telar show` directly if one is listed; otherwise (for an unlinked bound or when no linked remedy opens) submit the bounded step live to record `bound-limit-reached`, then show again for `Hold`/`Abort`. |
 | `CASE_NOT_OPEN`, `UNSATISFIED_NEED`, `OPEN_CHILDREN_REMAIN`, `UNAUTHORIZED_CLASS` | The step cannot be taken now. | Show again. The debt is no longer listed. |
 | `NO_TRAIL` | The installation has no trail on this machine yet. | Run `telar host` first. |
 | `NO_SEAT` | `show` or `read` ran with no seat. | Set the `TELAR_SEAT` the host gave you. For the host view, run `telar status`. |
