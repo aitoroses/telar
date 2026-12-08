@@ -96,8 +96,12 @@ impl Default for StuckBackoff {
 impl StuckBackoff {
     #[must_use]
     pub fn new(schedule_ms: Vec<i64>) -> Option<Self> {
-        (!schedule_ms.is_empty() && schedule_ms.iter().all(|&ms| ms > 0))
-            .then_some(Self(schedule_ms))
+        (!schedule_ms.is_empty()
+            && schedule_ms.iter().all(|&ms| ms > 0)
+            && schedule_ms
+                .windows(2)
+                .all(|w| matches!(w, [a, b] if a <= b)))
+        .then_some(Self(schedule_ms))
     }
 
     #[must_use]
@@ -225,26 +229,23 @@ pub fn decide_initial_wake(
     if !work.has_work() {
         return Ok(prev.map_or(InitialWakeOutcome::NoOp, |_| InitialWakeOutcome::Clear));
     }
-    let digest = work.digest()?;
-    let default_kind = default_tell_kind(work);
-    let Some(prior) = prev.filter(|p| p.phase == NudgePhase::Stuck && p.digest == digest) else {
-        return Ok(InitialWakeOutcome::Wake {
-            kind: default_kind,
+    let (digest, kind) = (work.digest()?, default_tell_kind(work));
+    let Some(p) = prev.filter(|p| p.phase == NudgePhase::Stuck && p.digest == digest) else {
+        return Ok(InitialWakeOutcome::Wake { kind, digest });
+    };
+    match p.next_wake_at_ms {
+        None => Ok(InitialWakeOutcome::RecordOnly {
+            record: ToldRecord {
+                next_wake_at_ms: Some(now_ms.saturating_add(backoff.delay_ms(p.stuck_rewakes))),
+                ..p.clone()
+            },
+        }),
+        Some(due) if now_ms < due => Ok(InitialWakeOutcome::NoOp),
+        Some(_) => Ok(InitialWakeOutcome::Wake {
+            kind: p.retry_kind.unwrap_or(kind),
             digest,
-        });
-    };
-    let Some(due) = prior.next_wake_at_ms else {
-        let mut record = prior.clone();
-        record.next_wake_at_ms = Some(now_ms.saturating_add(backoff.delay_ms(prior.stuck_rewakes)));
-        return Ok(InitialWakeOutcome::RecordOnly { record });
-    };
-    if now_ms < due {
-        return Ok(InitialWakeOutcome::NoOp);
+        }),
     }
-    Ok(InitialWakeOutcome::Wake {
-        kind: prior.retry_kind.unwrap_or(default_kind),
-        digest,
-    })
 }
 
 pub fn record_wake_failure(
@@ -255,7 +256,7 @@ pub fn record_wake_failure(
     (now_ms, backoff): (i64, &StuckBackoff),
 ) -> Result<ToldRecord, HostStdError> {
     let digest = work.digest()?;
-    let base = ToldRecord {
+    let mut rec = ToldRecord {
         seat: work.seat.clone(),
         thread,
         digest: digest.clone(),
@@ -268,39 +269,31 @@ pub fn record_wake_failure(
     };
     if let Some(p) = prev.filter(|p| p.phase == NudgePhase::Stuck && p.digest == digest) {
         let next = p.stuck_rewakes.saturating_add(1);
-        let (count, retry_kind) = match kind {
-            TellKind::StuckRewake => (0, None),
-            TellKind::Work | TellKind::Standby | TellKind::Rewake => {
-                (p.consecutive_wake_failures.saturating_add(1), Some(kind))
-            }
-        };
-        return Ok(ToldRecord {
-            phase: NudgePhase::Stuck,
-            consecutive_wake_failures: count,
-            retry_kind,
-            stuck_rewakes: next,
-            next_wake_at_ms: Some(now_ms.saturating_add(backoff.delay_ms(next))),
-            notified: p.notified,
-            notify_failures: p.notify_failures,
-            ..base
-        });
+        rec.phase = NudgePhase::Stuck;
+        rec.stuck_rewakes = next;
+        rec.next_wake_at_ms = Some(now_ms.saturating_add(backoff.delay_ms(next)));
+        rec.notified = p.notified;
+        rec.notify_failures = p.notify_failures;
+        if kind != TellKind::StuckRewake {
+            rec.consecutive_wake_failures = p.consecutive_wake_failures.saturating_add(1);
+            rec.retry_kind = Some(kind);
+        }
+        return Ok(rec);
     }
     let count = prev
         .filter(|p| p.digest == digest && p.error.as_deref() == Some(error))
         .map_or(0, |p| p.consecutive_wake_failures)
         .saturating_add(1);
     let stuck = count >= WAKE_FAILURE_LIMIT;
-    Ok(ToldRecord {
-        phase: if stuck {
-            NudgePhase::Stuck
-        } else {
-            NudgePhase::WakeFailed
-        },
-        consecutive_wake_failures: count,
-        retry_kind: Some(kind),
-        next_wake_at_ms: stuck.then(|| now_ms.saturating_add(backoff.delay_ms(0))),
-        ..base
-    })
+    rec.phase = if stuck {
+        NudgePhase::Stuck
+    } else {
+        NudgePhase::WakeFailed
+    };
+    rec.consecutive_wake_failures = count;
+    rec.retry_kind = Some(kind);
+    rec.next_wake_at_ms = stuck.then(|| now_ms.saturating_add(backoff.delay_ms(0)));
+    Ok(rec)
 }
 
 #[must_use]
@@ -407,6 +400,20 @@ fn decide_busy(
         }
         return Ok(PassOutcome::SkipBusy);
     }
+    if let Some(prior) = prev.filter(|p| p.phase == NudgePhase::Stuck) {
+        let digest = work.digest()?;
+        if prior.digest != digest {
+            return Ok(PassOutcome::RecordOnly {
+                record: make_record(
+                    work,
+                    thread,
+                    digest,
+                    NudgePhase::Clear,
+                    DebtDigests::default(),
+                ),
+            });
+        }
+    }
     if let Some(record) = prev.and_then(clear_wake_failure_streak) {
         return Ok(PassOutcome::RecordOnly { record });
     }
@@ -444,16 +451,12 @@ fn decide_stuck(
         return PassOutcome::NoOp;
     }
     if prior.stuck_in_flight || prior.next_wake_at_ms.is_none() {
-        let next_due = now_ms.saturating_add(backoff.delay_ms(prior.stuck_rewakes));
-        return PassOutcome::RecordOnly {
-            record: ToldRecord {
-                thread: thread.id.clone(),
-                told_turn: thread.turn_marker.clone(),
-                stuck_in_flight: false,
-                next_wake_at_ms: Some(next_due),
-                ..prior.clone()
-            },
-        };
+        let mut record = prior.clone();
+        record.thread.clone_from(&thread.id);
+        record.told_turn.clone_from(&thread.turn_marker);
+        record.stuck_in_flight = false;
+        record.next_wake_at_ms = Some(now_ms.saturating_add(backoff.delay_ms(prior.stuck_rewakes)));
+        return PassOutcome::RecordOnly { record };
     }
     if prior.next_wake_at_ms.is_some_and(|due| now_ms < due) {
         return PassOutcome::NoOp;
@@ -463,15 +466,14 @@ fn decide_stuck(
     {
         return retry_wake_failed(prior, work, thread, digest, digests);
     }
+    let mut record = make_record(work, thread, digest.clone(), NudgePhase::Stuck, digests);
+    record.stuck_rewakes = prior.stuck_rewakes.saturating_add(1);
+    record.stuck_in_flight = true;
+    record.notified = prior.notified;
+    record.notify_failures = prior.notify_failures;
     PassOutcome::Tell {
         kind: TellKind::StuckRewake,
-        record: ToldRecord {
-            stuck_rewakes: prior.stuck_rewakes.saturating_add(1),
-            stuck_in_flight: true,
-            notified: prior.notified,
-            notify_failures: prior.notify_failures,
-            ..make_record(work, thread, digest.clone(), NudgePhase::Stuck, digests)
-        },
+        record,
         digest,
     }
 }
@@ -538,6 +540,9 @@ fn make_record(
         debt_digests: digests.all,
         standing_only: work.standing_only,
         standing_digests: digests.standing,
+        error: None,
+        consecutive_wake_failures: 0,
+        retry_kind: None,
         ..ToldRecord::default()
     }
 }

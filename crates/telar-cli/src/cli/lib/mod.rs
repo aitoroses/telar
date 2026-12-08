@@ -19,6 +19,8 @@ mod files_bridge;
 mod home;
 mod home_view;
 mod host;
+#[cfg(test)]
+mod host_clock_test;
 mod host_openings;
 mod host_runner;
 mod host_stuck;

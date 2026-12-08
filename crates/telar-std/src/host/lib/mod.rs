@@ -8,10 +8,11 @@ mod source;
 
 pub use self::answer::{SeatAnswerError, admit_as_seat, gate_draft, resolve_seat_answer_target};
 pub use self::granted::{Granted, GrantedBridge, NamedBridge, PieceId, exchange_granted};
+pub use self::nudge::{InitialWakeOutcome, StuckBackoff, decide_initial_wake};
 pub use self::nudge::{
-    InitialWakeOutcome, NudgePhase, PassOutcome, SeatWork, StuckBackoff, TellKind, ThreadSnapshot,
-    ThreadStatus, ToldRecord, WAKE_FAILURE_LIMIT, clear_wake_failure_streak, decide_initial_wake,
-    decide_pass, initial_told_record, record_wake_failure, short_digest,
+    NudgePhase, PassOutcome, SeatWork, TellKind, ThreadSnapshot, ThreadStatus, ToldRecord,
+    WAKE_FAILURE_LIMIT, clear_wake_failure_streak, decide_pass, initial_told_record,
+    record_wake_failure, short_digest,
 };
 pub use self::process::{
     ARTIFACTS_ROOT, GRANTED_ROOTS_DIR, GrantedProcess, GrantedRequest, ProcessExecutor,
@@ -22,10 +23,8 @@ pub use self::runner::{
     SeatRunnerState, format_utc_iso, hold_ref, holder_rotations, parse_runner_report,
     record_report, recorded_ref,
 };
-pub use self::seat::{
-    SeatAddress, SeatCli, StuckSeatNotice, TELAR_SEAT_ENV, nudge_prompt, start_prompt,
-    stuck_notice_prompt,
-};
+pub use self::seat::{SeatAddress, SeatCli, TELAR_SEAT_ENV, nudge_prompt, start_prompt};
+pub use self::seat::{StuckSeatNotice, stuck_notice_prompt};
 pub use self::source::{SourceInstance, SourcePoll, SourceProblem, parse_sources, poll_source};
 
 use thiserror::Error;

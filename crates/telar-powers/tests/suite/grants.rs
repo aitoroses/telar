@@ -58,6 +58,21 @@ mod tests {
         assert_wrong_powers(files, network, clock, process);
     }
 
+    #[test]
+    fn clock_power_elapsed_and_monotonic_ms_are_non_decreasing() {
+        let grant = GrantIssuer::new(vec![PowerKind::Clock])
+            .issue(PowerKind::Clock)
+            .unwrap();
+        let clock = ClockPower::from_grant(grant).unwrap();
+        let e1 = clock.elapsed_ms();
+        let m1 = clock.monotonic_ms();
+        let e2 = clock.elapsed_ms();
+        let m2 = clock.monotonic_ms();
+        assert!(e1 >= 0);
+        assert!(e2 >= e1);
+        assert!(m2 >= m1);
+    }
+
     fn assert_wrong_powers(files: Grant, network: Grant, clock: Grant, process: Grant) {
         let files_kind = files.kind().clone();
         let process_kind = process.kind().clone();

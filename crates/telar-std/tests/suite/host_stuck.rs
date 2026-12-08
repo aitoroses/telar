@@ -240,12 +240,73 @@ mod tests {
     }
 
     #[test]
-    fn initial_wake_backoff_schedules_legacy_and_retries_when_due() {
-        let work = work_with_debt("go");
-        let backoff = StuckBackoff::new(vec![1_000, 2_000]).unwrap();
+    fn busy_changed_digest_clears_stuck_on_next_pass() {
+        let work_a = work_with_debt("a");
+        let work_b = work_with_debt("b");
+        let PassOutcome::Tell { record: first, .. } = pass_at(None, &work_a, &idle("0"), 1_000)
+        else {
+            panic!("expected wake");
+        };
+        let PassOutcome::Tell { record: second, .. } =
+            pass_at(Some(&first), &work_a, &idle("1"), 2_000)
+        else {
+            panic!("expected rewake");
+        };
+        let PassOutcome::MarkStuck { record: mut stuck } =
+            pass_at(Some(&second), &work_a, &idle("2"), 3_000)
+        else {
+            panic!("expected stuck");
+        };
+        stuck.notified = true;
+        stuck.stuck_rewakes = 1;
+        stuck.notify_failures = 2;
+
+        let PassOutcome::RecordOnly { record: cleared } =
+            pass_at(Some(&stuck), &work_b, &busy("2"), 4_000)
+        else {
+            panic!("expected busy pass with changed digest to clear Stuck");
+        };
+        assert_eq!(cleared.phase, NudgePhase::Clear);
+        assert_eq!(cleared.next_wake_at_ms, None);
+        assert_eq!(cleared.stuck_rewakes, 0);
+        assert!(!cleared.stuck_in_flight);
+        assert!(!cleared.notified);
+        assert_eq!(cleared.notify_failures, 0);
+        assert_eq!(cleared.error, None);
+
+        assert_eq!(
+            pass_at(Some(&cleared), &work_b, &busy("2"), 5_000),
+            PassOutcome::SkipBusy
+        );
+
+        let PassOutcome::Tell {
+            kind: TellKind::Work,
+            record: woken,
+            ..
+        } = pass_at(Some(&cleared), &work_b, &idle("3"), 6_000)
+        else {
+            panic!("expected TellKind::Work once busy seat finishes with new work");
+        };
+        assert_eq!(woken.phase, NudgePhase::WokenOnce);
+        assert_eq!(woken.digest, work_b.digest().unwrap());
+    }
+
+    #[test]
+    fn stuck_backoff_rejects_empty_non_positive_and_descending_schedules() {
         assert!(StuckBackoff::new(vec![]).is_none());
         assert!(StuckBackoff::new(vec![0]).is_none());
         assert!(StuckBackoff::new(vec![-5]).is_none());
+        assert!(StuckBackoff::new(vec![600_000, 1_000]).is_none());
+        assert!(StuckBackoff::new(vec![100, 200, 150]).is_none());
+        assert!(StuckBackoff::new(vec![600_000]).is_some());
+        assert!(StuckBackoff::new(vec![600_000, 600_000]).is_some());
+        assert!(StuckBackoff::new(vec![600_000, 1_200_000, 2_400_000]).is_some());
+    }
+
+    #[test]
+    fn initial_wake_backoff_schedules_legacy_and_retries_when_due() {
+        let work = work_with_debt("go");
+        let backoff = StuckBackoff::new(vec![1_000, 2_000]).unwrap();
 
         let loc = || (String::new(), String::from("turn:0"));
         let f1 =

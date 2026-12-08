@@ -299,49 +299,46 @@ export default acme.config({{
             r#"seating: { stuck: { notifyRole: "supervisor", backoffMs: [600000, 1200000, 2400000] } },"#,
         );
         h.telar().arg("check").assert().code(0);
+        h.write_config(
+            r#"{ kind: "open", protocol: "work", data: { title: "T" } }"#,
+            r#"seating: { stuck: { notifyRole: "supervisor", backoffMs: [600000, 600000] } },"#,
+        );
+        h.telar().arg("check").assert().code(0);
 
-        assert_check_refused(
-            &h,
-            "seating: { stuck: { bogus: 1 } },",
-            "INVALID_SEATING",
-            "unknown key",
-        );
-        assert_check_refused(
-            &h,
-            "seating: { stuck: { backoffMs: [] } },",
-            "INVALID_SEATING",
-            "must not be empty",
-        );
-        assert_check_refused(
-            &h,
-            "seating: { stuck: { backoffMs: [100, 0] } },",
-            "INVALID_SEATING",
-            "positive integer",
-        );
-        assert_check_refused(
-            &h,
-            r#"seating: { stuck: { notifyRole: "ghost" } },"#,
-            "INVALID_SEATING",
-            "unknown role",
-        );
-        assert_check_refused(
-            &h,
-            r#"seating: { roles: { supervisor: { manual: true } }, stuck: { notifyRole: "supervisor" } },"#,
-            "INVALID_SEATING",
-            "is manual",
-        );
-        assert_check_refused(
-            &h,
-            r#"seating: { stuck: { notifyRole: "worker" } },"#,
-            "INVALID_SEATING",
-            "expected by all",
-        );
-        assert_check_refused(
-            &h,
-            r#"seating: { roles: { supervisor: { options: { bad: 1 } } }, stuck: { notifyRole: "supervisor" } },"#,
-            "INVALID_SEATING",
-            "unknown option",
-        );
+        let bad_cases = [
+            ("seating: { stuck: { bogus: 1 } },", "unknown key"),
+            (
+                "seating: { stuck: { backoffMs: [] } },",
+                "must not be empty",
+            ),
+            (
+                "seating: { stuck: { backoffMs: [100, 0] } },",
+                "positive integer",
+            ),
+            (
+                "seating: { stuck: { backoffMs: [600000, 1000] } },",
+                "non-decreasing",
+            ),
+            (
+                r#"seating: { stuck: { notifyRole: "ghost" } },"#,
+                "unknown role",
+            ),
+            (
+                r#"seating: { roles: { supervisor: { manual: true } }, stuck: { notifyRole: "supervisor" } },"#,
+                "is manual",
+            ),
+            (
+                r#"seating: { stuck: { notifyRole: "worker" } },"#,
+                "expected by all",
+            ),
+            (
+                r#"seating: { roles: { supervisor: { options: { bad: 1 } } }, stuck: { notifyRole: "supervisor" } },"#,
+                "unknown option",
+            ),
+        ];
+        for (seating, want) in bad_cases {
+            assert_check_refused(&h, seating, "INVALID_SEATING", want);
+        }
     }
 
     fn set_poll_state(h: &Harness, thread_ref: &str, state: &str) {

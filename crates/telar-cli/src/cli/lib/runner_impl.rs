@@ -261,46 +261,43 @@ fn check_stuck_seating(
         return Ok(());
     };
     let path = "seating.stuck.notifyRole";
-    let role_name = RoleName::new(role_str)
+    let bad = |msg: String, hint: &str| invalid_seating(format!("{path}: {msg}"), hint);
+    let r = role_str;
+    let role_name = RoleName::new(r)
         .ok()
-        .filter(|r| spec.cases().roles().contains_key(r))
+        .filter(|name| spec.cases().roles().contains_key(name))
         .ok_or_else(|| {
-            invalid_seating(
-                format!("{path}: unknown role {role_str:?}"),
+            bad(
+                format!("unknown role {r:?}"),
                 "Set seating.stuck.notifyRole to a declared role bound by all.",
             )
         })?;
-    let role_cfg = seating.roles.get(role_str);
+    let role_cfg = seating.roles.get(r);
     if role_cfg.is_some_and(|rc| rc.mode == SeatingMode::Manual) {
-        return Err(invalid_seating(
-            format!("{path}: role {role_str:?} is manual and cannot be woken by the host"),
+        return Err(bad(
+            format!("role {r:?} is manual and cannot be woken by the host"),
             "Seat the notifyRole with a runner instead of manual: true.",
         ));
     }
     let binding = spec.roster().bindings.get(&role_name);
     if binding != Some(&RoleBinding::All) {
         let actual = binding.map_or_else(|| String::from("case"), ToString::to_string);
-        return Err(invalid_seating(
-            format!("{path}: role {role_str:?} is bound by {actual}, expected by all"),
+        return Err(bad(
+            format!("role {r:?} is bound by {actual}, expected by all"),
             "Set roster.bindings.<role> to { by: \"all\" } or pick a role bound by all.",
         ));
     }
     let runner = seating
-        .effective_runner(role_str)
+        .effective_runner(r)
         .ok_or_else(|| missing_runner_refusal(path, &declared.ids))?;
     check_runner_id(path, runner, declared)?;
     let prefix = if role_cfg.is_some_and(|rc| !rc.options.is_empty()) {
-        format!("seating.roles.{role_str}.options")
+        format!("seating.roles.{r}.options")
     } else {
         String::from("seating.options")
     };
-    check_options_for(
-        transport,
-        runner,
-        &prefix,
-        &seating.effective_options(role_str),
-        declared,
-    )
+    let opts = seating.effective_options(r);
+    check_options_for(transport, runner, &prefix, &opts, declared)
 }
 
 fn inspect_runners(transport: &mut JsTransport) -> Result<DeclaredRunners, Refusal> {

@@ -161,37 +161,36 @@ fn parse_stuck_seating(raw: Option<&ExactJson>) -> Result<StuckSeatingConfig, St
             ".{key}: unknown key; allowed: notifyRole, backoffMs"
         )));
     }
-    let notify_role = obj
-        .get("notifyRole")
-        .filter(|v| !matches!(v, ExactJson::Null))
-        .map(|v| {
+    let field = |k| obj.get(k).filter(|v| !matches!(v, ExactJson::Null));
+    let notify_role = match field("notifyRole") {
+        None => None,
+        Some(v) => Some(
             v.as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
-                .ok_or_else(|| bad(".notifyRole must be a non-empty string"))
-        })
-        .transpose()?;
-    let backoff = match obj
-        .get("backoffMs")
-        .filter(|v| !matches!(v, ExactJson::Null))
-    {
+                .ok_or_else(|| bad(".notifyRole must be a non-empty string"))?,
+        ),
+    };
+    let backoff = match field("backoffMs") {
         None => StuckBackoff::default(),
         Some(v) => {
             let items = v
                 .as_array()
                 .ok_or_else(|| bad(".backoffMs must be a non-empty array of positive integers"))?;
-            let values = items
-                .iter()
-                .enumerate()
-                .map(|(i, item)| {
-                    item.as_number()
-                        .and_then(|_| item.to_json_string().parse::<i64>().ok())
-                        .filter(|&n| n > 0)
-                        .ok_or_else(|| bad(&format!(".backoffMs[{i}] must be a positive integer")))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            StuckBackoff::new(values).ok_or_else(|| bad(".backoffMs must not be empty"))?
+            let mut values = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                let n = item
+                    .as_number()
+                    .and_then(|_| item.to_json_string().parse::<i64>().ok())
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| bad(&format!(".backoffMs[{i}] must be a positive integer")))?;
+                values.push(n);
+            }
+            if values.is_empty() {
+                return Err(bad(".backoffMs must not be empty"));
+            }
+            StuckBackoff::new(values).ok_or_else(|| bad(".backoffMs must be non-decreasing"))?
         }
     };
     Ok(StuckSeatingConfig {

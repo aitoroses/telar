@@ -396,6 +396,12 @@ mod tests {
             digest: String::from("d"),
             told_turn: String::from("1"),
             phase: NudgePhase::Clear,
+            debt_digests: Vec::new(),
+            standing_only: false,
+            standing_digests: Vec::new(),
+            error: None,
+            consecutive_wake_failures: 0,
+            retry_kind: None,
             ..ToldRecord::default()
         })
         .unwrap();
@@ -431,8 +437,12 @@ mod tests {
             digest: String::from("d"),
             told_turn: String::from("1"),
             phase,
+            debt_digests: Vec::new(),
+            standing_only: false,
+            standing_digests: Vec::new(),
             error: error.map(str::to_owned),
             consecutive_wake_failures: u32::from(error.is_some()),
+            retry_kind: None,
             ..ToldRecord::default()
         }
     }

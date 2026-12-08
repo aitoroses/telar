@@ -211,7 +211,7 @@ fn tick_instance(inst: &mut SupervisedInstance, clock: &ClockPower) {
         return;
     }
     let mut log = StampedLines::new(clock);
-    let result = run_instance_pass(inst, &mut log);
+    let result = run_instance_pass(inst, clock, &mut log);
     if !log.buf.is_empty() {
         let text = String::from_utf8_lossy(&log.buf);
         drop(inst.home.append_host_log(&text));
@@ -302,7 +302,11 @@ fn acquire_lock(inst: &mut SupervisedInstance, clock: &ClockPower) -> bool {
     }
 }
 
-fn run_instance_pass(inst: &mut SupervisedInstance, log: &mut impl Write) -> Result<u64, String> {
+fn run_instance_pass(
+    inst: &mut SupervisedInstance,
+    clock: &ClockPower,
+    log: &mut impl Write,
+) -> Result<u64, String> {
     if let Some(loaded) = inst.loaded.as_mut() {
         reload_if_changed(&inst.config_dir, &inst.home, loaded)?;
     } else {
@@ -324,7 +328,7 @@ fn run_instance_pass(inst: &mut SupervisedInstance, log: &mut impl Write) -> Res
         return Err(String::from("HOST_ERROR: host state failed to load"));
     };
     ensure_trail_initialized(&loaded.config, &loaded.plugins, &inst.home)?;
-    execute_pass(loaded, &inst.home, (&mut inst.reports, log))?;
+    execute_pass(loaded, &inst.home, clock, (&mut inst.reports, log))?;
     Ok(loaded.config.poll_interval_ms)
 }
 

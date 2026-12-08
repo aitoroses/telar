@@ -162,12 +162,8 @@ fn truncate_last_reply(raw: &str) -> Option<String> {
     if s.chars().count() <= LAST_REPLY_MAX_CHARS {
         return Some(s.to_owned());
     }
-    let mut out: String = s
-        .chars()
-        .take(LAST_REPLY_MAX_CHARS.saturating_sub(1))
-        .collect();
-    out.push('…');
-    Some(out)
+    let out: String = s.chars().take(LAST_REPLY_MAX_CHARS - 1).collect();
+    Some(format!("{out}…"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

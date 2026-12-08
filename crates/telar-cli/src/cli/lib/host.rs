@@ -152,12 +152,30 @@ pub(super) fn cmd_host<O: Write, E: Write>(
     }
 }
 
+pub(super) trait PassClock: Clock {
+    fn backoff_now_ms(&self) -> i64;
+}
+
+impl PassClock for ClockPower {
+    fn backoff_now_ms(&self) -> i64 {
+        self.monotonic_ms()
+    }
+}
+
 fn run_once<O: Write, E: Write>(
     loaded: &LoadedHost,
     home: &InstallationHome,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    match execute_pass(loaded, home, (&mut SourceReports::default(), streams.err)) {
+    let result = mint_clock_power().and_then(|clock| {
+        execute_pass(
+            loaded,
+            home,
+            &clock,
+            (&mut SourceReports::default(), streams.err),
+        )
+    });
+    match result {
         Ok(()) => Ok(ExitCode::SUCCESS),
         Err(msg) => streams.failed(&msg),
     }
@@ -205,7 +223,7 @@ fn run_loop<O: Write, E: Write>(
         if let Err(msg) = reload_if_changed(dir, home, &mut loaded) {
             return streams.failed(&msg);
         }
-        if let Err(msg) = execute_pass(&loaded, home, (&mut reports, streams.err)) {
+        if let Err(msg) = execute_pass(&loaded, home, &clock, (&mut reports, streams.err)) {
             return streams.failed(&msg);
         }
         clock.wait_interval(Duration::from_millis(loaded.config.poll_interval_ms));
@@ -259,6 +277,7 @@ pub(super) fn ensure_trail_initialized(
 pub(super) fn execute_pass(
     loaded: &LoadedHost,
     home: &InstallationHome,
+    clock: &impl PassClock,
     (reports, err): (&mut SourceReports, &mut impl Write),
 ) -> Result<(), String> {
     let trail = home.trail_path_str()?;
@@ -269,10 +288,14 @@ pub(super) fn execute_pass(
         plugins,
         Some(&loaded.config.spec),
     )?;
+    let utc = clock.now_utc_ms();
+    if utc > opened.engine.clock().now_utc_ms() {
+        opened.engine.clock_mut().set(utc);
+    }
     let outcome = if read_config_fingerprint(&loaded.config.checkout_dir, &loaded.watched_locals)
         == loaded.fingerprint
     {
-        execute_opened_pass(&mut opened, loaded, home, (reports, &mut *err))
+        execute_opened_pass(&mut opened, (loaded, home, clock), (reports, &mut *err))
     } else {
         Ok(())
     };
@@ -282,18 +305,17 @@ pub(super) fn execute_pass(
 
 fn execute_opened_pass(
     opened: &mut OpenedTrail,
-    loaded: &LoadedHost,
-    home: &InstallationHome,
+    (loaded, home, clock): (&LoadedHost, &InstallationHome, &impl PassClock),
     (reports, err): (&mut SourceReports, &mut impl Write),
 ) -> Result<(), String> {
     let config = &loaded.config;
     adopt_and_move_for_host(opened, (&config.spec, &loaded.module, home))?;
     let attempted_displaced = close_displaced_seats(opened, config, home, &mut *err)?;
     let seats = prepare_pass_state(opened, config, home, (reports, &mut *err))?;
-    let now_ms = opened.engine.clock().now_utc_ms().as_i64();
+    let now_ms = clock.backoff_now_ms();
     run_seat_nudge_pass(config, home, (opened, &mut *err), &seats, now_ms)?;
     close_ended_seats(opened, config, home, &mut *err, &attempted_displaced)?;
-    home.write_last_pass(mint_clock_power()?.now_utc_ms())?;
+    home.write_last_pass(clock.now_utc_ms())?;
     home.clear_last_error()
 }
 
@@ -621,7 +643,7 @@ fn close_ended_seats(
 
 #[cfg(test)]
 mod tests {
-    use super::{ensure_trail_initialized, execute_pass, load_host_state};
+    use super::{ensure_trail_initialized, execute_pass, load_host_state, mint_clock_power};
     use crate::cli::lib::Streams;
     use crate::cli::lib::args::Format;
     use crate::cli::lib::config_update::cmd_update;
@@ -695,8 +717,9 @@ mod tests {
         home.ensure_created(&team).unwrap();
         let stale = load_host_state(&team).unwrap();
         ensure_trail_initialized(&stale.config, &stale.plugins, &home).unwrap();
+        let clock = mint_clock_power().unwrap();
         let mut reports = SourceReports::default();
-        execute_pass(&stale, &home, (&mut reports, &mut err)).unwrap();
+        execute_pass(&stale, &home, &clock, (&mut reports, &mut err)).unwrap();
 
         fs::write(team.join("installation.mjs"), race_module("finish-v2")).unwrap();
         let mut streams = Streams {
@@ -711,7 +734,7 @@ mod tests {
         let v2 = load_host_state(&team).unwrap();
         let v2_hash = v2.config.spec.cases().cases_hash().clone();
 
-        execute_pass(&stale, &home, (&mut reports, &mut err)).unwrap();
+        execute_pass(&stale, &home, &clock, (&mut reports, &mut err)).unwrap();
         let opened = open_home_trail(&home, TrailMode::ReadOnly).unwrap();
         assert_eq!(opened.engine.cases_spec().cases_hash(), &v2_hash);
         let c1 = CaseId::new("c-000001").unwrap();

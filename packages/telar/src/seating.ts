@@ -37,6 +37,7 @@ export type RoleSeating<Runners extends readonly AnyRunner[] = readonly []> = Ro
 /** Stuck-seat backoff and supervisor-notification settings under `Seating.stuck`. */
 export interface StuckSeating {
   readonly notifyRole?: string | undefined;
+  /** Non-empty, non-decreasing positive millisecond delays (capped at the last entry). */
   readonly backoffMs?: readonly number[] | undefined;
 }
 

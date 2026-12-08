@@ -94,14 +94,11 @@ pub struct StuckSeatNotice {
 }
 
 fn format_backoff_ms(ms: i64) -> String {
-    if ms <= 0 {
-        String::from("0ms")
-    } else if ms.rem_euclid(60_000) == 0 {
-        format!("{}m", ms.div_euclid(60_000))
-    } else if ms.rem_euclid(1_000) == 0 {
-        format!("{}s", ms.div_euclid(1_000))
-    } else {
-        format!("{ms}ms")
+    match ms {
+        m if m <= 0 => String::from("0ms"),
+        m if m.rem_euclid(60_000) == 0 => format!("{}m", m.div_euclid(60_000)),
+        m if m.rem_euclid(1_000) == 0 => format!("{}s", m.div_euclid(1_000)),
+        m => format!("{m}ms"),
     }
 }
 
@@ -139,16 +136,12 @@ pub fn stuck_notice_prompt(cli: SeatCli<'_>, notices: &[StuckSeatNotice]) -> Str
         "telar stuck-seat notice: the following seat(s) are stuck and will be re-woken with backoff:",
     )];
     for n in notices {
-        let thread = n.thread.as_deref().filter(|t| !t.is_empty()).unwrap_or("-");
-        lines.push(format!(
-            "- seat {} (role {}, thread {thread})",
-            n.seat, n.role
+        let tid = n.thread.as_deref().filter(|t| !t.is_empty()).unwrap_or("-");
+        lines.push(format!("- seat {} (role {}, thread {tid})", n.seat, n.role));
+        lines.push(n.error.as_deref().map_or_else(
+            || String::from("  reason: turn ended with unchanged work after re-wake"),
+            |err| format!("  reason: wake failed ({err})"),
         ));
-        let reason = n.error.as_deref().map_or_else(
-            || String::from("turn ended with unchanged work after re-wake"),
-            |err| format!("wake failed ({err})"),
-        );
-        lines.push(format!("  reason: {reason}"));
         if let Some(ms) = n.next_backoff_ms {
             lines.push(format!("  next re-wake: in {}", format_backoff_ms(ms)));
         }

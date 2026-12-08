@@ -16,12 +16,12 @@ use telar_core::protocol::{ExactJson, parse_exact_json};
 use telar_core::seat::{SeatId, SeatKey, SeatRecord};
 use telar_core::world::{AllowedCommand, GrantIssuer, ManualClock, PowerKind};
 use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
+use telar_std::host::{InitialWakeOutcome, decide_initial_wake};
 use telar_std::host::{
-    InitialWakeOutcome, NudgePhase, PassOutcome, RelayRefusal, RunnerReport, RunnerState,
-    SeatAddress, SeatCli, SeatRef, SeatRunnerState, SeatWork, TellKind, ThreadSnapshot,
-    ThreadStatus, ToldRecord, clear_wake_failure_streak, decide_initial_wake, decide_pass,
-    hold_ref, initial_told_record, nudge_prompt, record_report, record_wake_failure, recorded_ref,
-    start_prompt,
+    NudgePhase, PassOutcome, RelayRefusal, RunnerReport, RunnerState, SeatAddress, SeatCli,
+    SeatRef, SeatRunnerState, SeatWork, TellKind, ThreadSnapshot, ThreadStatus, ToldRecord,
+    clear_wake_failure_streak, decide_pass, hold_ref, initial_told_record, nudge_prompt,
+    record_report, record_wake_failure, recorded_ref, start_prompt,
 };
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -670,12 +670,13 @@ fn handle_wake_failure(
     kind: TellKind,
     error: String,
 ) -> SeatPassError {
+    let backoff = &ctx.config.seating.stuck.backoff;
     let record = match record_wake_failure(
         prev,
         &ctx.seat.work,
         (thread, told_turn),
         (kind, &error),
-        (ctx.now_ms, &ctx.config.seating.stuck.backoff),
+        (ctx.now_ms, backoff),
     ) {
         Ok(record) => record,
         Err(e) => return SeatPassError::Host(format!("HOST_ERROR: {e}")),
@@ -702,14 +703,9 @@ fn apply_pass_outcome(
     prev: Option<&ToldRecord>,
     snapshot: &ThreadSnapshot,
 ) -> Result<(), SeatPassError> {
-    let outcome = decide_pass(
-        prev,
-        &ctx.seat.work,
-        snapshot,
-        ctx.now_ms,
-        &ctx.config.seating.stuck.backoff,
-    )
-    .map_err(|e| format!("HOST_ERROR: {e}"))?;
+    let backoff = &ctx.config.seating.stuck.backoff;
+    let outcome = decide_pass(prev, &ctx.seat.work, snapshot, ctx.now_ms, backoff)
+        .map_err(|e| format!("HOST_ERROR: {e}"))?;
     match outcome {
         PassOutcome::SkipBusy | PassOutcome::NoOp => Ok(()),
         PassOutcome::RecordOnly { record } | PassOutcome::MarkStuck { record } => {
@@ -778,13 +774,9 @@ fn wake_initial_seat(
     state: &mut SeatRunnerState,
 ) -> Result<(), SeatPassError> {
     let prev = ctx.home.read_told(&ctx.seat.id)?;
-    let decision = decide_initial_wake(
-        prev.as_ref(),
-        &ctx.seat.work,
-        ctx.now_ms,
-        &ctx.config.seating.stuck.backoff,
-    )
-    .map_err(|e| format!("HOST_ERROR: {e}"))?;
+    let backoff = &ctx.config.seating.stuck.backoff;
+    let decision = decide_initial_wake(prev.as_ref(), &ctx.seat.work, ctx.now_ms, backoff)
+        .map_err(|e| format!("HOST_ERROR: {e}"))?;
     let (kind, digest) = match decision {
         InitialWakeOutcome::Clear => return Ok(ctx.home.remove_told(&ctx.seat.id)?),
         InitialWakeOutcome::NoOp => return Ok(()),
