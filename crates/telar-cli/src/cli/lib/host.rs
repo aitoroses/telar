@@ -4,8 +4,8 @@ use super::config::{HostConfig, SeatingMode, parse_host_config_from_value};
 use super::configuration::admit_config_for_host;
 use super::context::refuse_seat_host;
 use super::draft::{
-    MaybeSendGate, OpenedTrail, TrailMode, build_send_gate, close_plugins, engine_err, fail_err,
-    live_clock, lock_for_write, open_trail_with, send_gate_for_spec,
+    MaybeSendGate, OpenedTrail, TrailMode, build_send_gate, close_plugins, engine_err, live_clock,
+    lock_for_write, open_trail_with, send_gate_for_spec,
 };
 use super::exe_watch::ExeWatch;
 use super::home::{
@@ -57,20 +57,6 @@ pub(super) enum HostMode {
     Loop,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum HostScope {
-    Single,
-    All,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct HostArgs {
-    pub mode: HostMode,
-    pub scope: HostScope,
-}
-
-const HOST_USAGE: &str = "usage: telar host [--all] [--once]";
-
 type ConfigFingerprint = BTreeMap<String, Option<String>>;
 
 pub(super) struct LoadedHost {
@@ -78,18 +64,6 @@ pub(super) struct LoadedHost {
     pub plugins: PluginSet,
     pub watched_locals: Vec<String>,
     pub fingerprint: ConfigFingerprint,
-}
-
-pub(super) fn parse_host_args(rest: &[String]) -> Result<HostArgs, String> {
-    let (mut mode, mut scope) = (HostMode::Loop, HostScope::Single);
-    for arg in rest {
-        match arg.as_str() {
-            "--once" if mode == HostMode::Loop => mode = HostMode::Once,
-            "--all" if scope == HostScope::Single => scope = HostScope::All,
-            other => return Err(format!("unknown argument {other}; {HOST_USAGE}")),
-        }
-    }
-    Ok(HostArgs { mode, scope })
 }
 
 fn read_config_fingerprint(dir: &Path, watched_locals: &[String]) -> ConfigFingerprint {
@@ -146,32 +120,32 @@ pub(super) fn cmd_host<O: Write, E: Write>(
     if cli_env.explicit_instance.is_some()
         && let Err(refusal) = refuse_seat_host(cli_env, "host")
     {
-        return fail_err(streams.err, &render_refusal(&refusal));
+        return streams.refused(&refusal);
     }
     let loaded = match load_host_state(dir) {
         Ok(loaded) => loaded,
-        Err(msg) => return fail_err(streams.err, &msg),
+        Err(msg) => return streams.failed(&msg),
     };
     let home = match InstallationHome::resolve(&loaded.config.name, cli_env) {
         Ok(h) => h,
-        Err(msg) => return fail_err(streams.err, &msg),
+        Err(msg) => return streams.failed(&msg),
     };
     let checkout = &loaded.config.checkout_dir;
     let registration = match home.ensure_created(checkout) {
         Ok(registration) => registration,
-        Err(msg) => return fail_err(streams.err, &msg),
+        Err(msg) => return streams.failed(&msg),
     };
     match registration.notice(&home.name, checkout) {
         Ok(Some(line)) => writeln!(streams.err, "{line}")?,
         Ok(None) => {}
-        Err(refusal) => return fail_err(streams.err, &render_refusal(&refusal)),
+        Err(refusal) => return streams.refused(&refusal),
     }
     let _held = match hold_host_lock(&home) {
         Ok(held) => held,
-        Err(refusal) => return fail_err(streams.err, &render_refusal(&refusal)),
+        Err(refusal) => return streams.refused(&refusal),
     };
     if let Err(msg) = ensure_trail_initialized(&loaded.config, &loaded.plugins, &home) {
-        return fail_err(streams.err, &msg);
+        return streams.failed(&msg);
     }
     match mode {
         HostMode::Once => run_once(&loaded.config, &loaded.plugins, &home, streams),
@@ -192,7 +166,7 @@ fn run_once<O: Write, E: Write>(
         (&mut SourceReports::default(), streams.err),
     ) {
         Ok(()) => Ok(ExitCode::SUCCESS),
-        Err(msg) => fail_err(streams.err, &msg),
+        Err(msg) => streams.failed(&msg),
     }
 }
 
@@ -227,7 +201,7 @@ fn run_loop<O: Write, E: Write>(
 ) -> io::Result<ExitCode> {
     let clock = match mint_clock_power() {
         Ok(c) => c,
-        Err(msg) => return fail_err(streams.err, &msg),
+        Err(msg) => return streams.failed(&msg),
     };
     let mut reports = SourceReports::default();
     let mut watch = ExeWatch::start(&cli_env.argv);
@@ -236,7 +210,7 @@ fn run_loop<O: Write, E: Write>(
             watch.reexec_if_replaced(streams.err)?;
         }
         if let Err(msg) = reload_if_changed(dir, home, &mut loaded) {
-            return fail_err(streams.err, &msg);
+            return streams.failed(&msg);
         }
         if let Err(msg) = execute_pass(
             &loaded.config,
@@ -244,7 +218,7 @@ fn run_loop<O: Write, E: Write>(
             home,
             (&mut reports, streams.err),
         ) {
-            return fail_err(streams.err, &msg);
+            return streams.failed(&msg);
         }
         clock.wait_interval(Duration::from_millis(loaded.config.poll_interval_ms));
     }

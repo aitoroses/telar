@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::parse_refusal;
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
@@ -63,14 +64,13 @@ mod tests {
 
         fn show_args(&self, args: &[&str]) -> (i32, Value) {
             let out = self.telar().arg("query").args(args).output().unwrap();
-            let stream = if out.status.success() {
-                &out.stdout
+            let text = String::from_utf8_lossy(&out.stdout);
+            let parsed = if out.status.success() {
+                serde_json::from_str(text.trim())
+                    .unwrap_or_else(|err| panic!("show {args:?}: {err}: {text}"))
             } else {
-                &out.stderr
+                parse_refusal(&out.stdout)
             };
-            let text = String::from_utf8_lossy(stream);
-            let parsed = serde_json::from_str(text.trim())
-                .unwrap_or_else(|err| panic!("show {args:?}: {err}: {text}"));
             (out.status.code().unwrap(), parsed)
         }
 
@@ -261,11 +261,11 @@ export const call = acme.call;
         assert!(err.contains("proof facts-of: rows differ"), "{err}");
 
         let unbound = Team::proving(r#"[{ query: factsOf, args: { kind: "" }, rows: [] }]"#);
-        let (code, _, err) = telar_test(&unbound);
+        let (code, out, _) = telar_test(&unbound);
         assert_eq!(code, 1);
         assert!(
-            err.contains("INVALID_QUERY_ARGS") && err.contains("kind: expected a fact kind"),
-            "{err}"
+            out.contains("INVALID_QUERY_ARGS") && out.contains("kind: expected a fact kind"),
+            "{out}"
         );
 
         let read_model = Team::proving("[{ query: model, rows: [{ cases: 7, lag: 0 }] }]");
@@ -273,11 +273,11 @@ export const call = acme.call;
         assert_eq!(code, 0, "{out}{err}");
 
         let not_listed = Team::proving("[{ query: undeclared, rows: [{ n: 1 }] }]");
-        let (code, _, err) = telar_test(&not_listed);
+        let (code, out, _) = telar_test(&not_listed);
         assert_eq!(code, 1);
         assert!(
-            err.contains("proof query undeclared is not declared"),
-            "{err}"
+            out.contains("proof query undeclared is not declared"),
+            "{out}"
         );
     }
 
@@ -521,7 +521,7 @@ const queries = [
             .args(["query", "model-count"])
             .assert()
             .code(1);
-        let refusal: Value = serde_json::from_slice(&unknown.get_output().stderr).unwrap();
+        let refusal = parse_refusal(&unknown.get_output().stdout);
         assert!(
             refusal["message"]
                 .as_str()

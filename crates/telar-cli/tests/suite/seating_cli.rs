@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::parse_refusal;
     use assert_cmd::Command;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -188,8 +189,7 @@ export default installation.config({{
     fn check_refuses_an_unknown_runner_before_host_runs() {
         let team = Team::new(r#"roles: { worker: { runner: "codex" } }"#);
         let out = team.telar().arg("check").assert().code(1);
-        let refusal: serde_json::Value =
-            serde_json::from_slice(&out.get_output().stderr).unwrap_or(serde_json::Value::Null);
+        let refusal = parse_refusal(&out.get_output().stdout);
         assert_eq!(refusal["code"], "UNKNOWN_RUNNER", "{refusal}");
         let message = refusal["message"].as_str().unwrap_or_default();
         assert!(
@@ -312,8 +312,7 @@ export const call = guild.call;
     fn check_refuses_legacy_bb_runner_with_fix_pointing_to_guild_runner() {
         let team = Team::new_with(GUILD_LIKE_INSTALLATION, "guild", r#"runner: "bb""#);
         let out = team.telar().arg("check").assert().code(1);
-        let refusal: serde_json::Value =
-            serde_json::from_slice(&out.get_output().stderr).unwrap_or(serde_json::Value::Null);
+        let refusal = parse_refusal(&out.get_output().stdout);
         assert_eq!(refusal["code"], "UNKNOWN_RUNNER", "{refusal}");
         let message = refusal["message"].as_str().unwrap_or_default();
         assert!(message.starts_with("seating.runner"), "{message}");
@@ -329,8 +328,7 @@ export const call = guild.call;
     fn check_refuses_an_unseated_owing_role_with_path_code_and_fix() {
         let team = Team::new_with(NO_DEFAULT_SEATING_INSTALLATION, "plain", "");
         let out = team.telar().arg("check").assert().code(1);
-        let refusal: serde_json::Value =
-            serde_json::from_slice(&out.get_output().stderr).unwrap_or(serde_json::Value::Null);
+        let refusal = parse_refusal(&out.get_output().stdout);
         assert_eq!(refusal["code"], "UNKNOWN_RUNNER", "{refusal}");
         assert_eq!(
             refusal["message"],
@@ -398,8 +396,7 @@ export const call = guild.call;
         )
         .unwrap();
         let out = team.telar().arg("check").assert().code(1);
-        let refusal: serde_json::Value =
-            serde_json::from_slice(&out.get_output().stderr).unwrap_or(serde_json::Value::Null);
+        let refusal = parse_refusal(&out.get_output().stdout);
         assert_eq!(refusal["code"], "UNKNOWN_RUNNER", "{refusal}");
         assert_eq!(
             refusal["message"],
@@ -546,7 +543,7 @@ export const call = multi.call;
 
     fn json_err(team: &Team, args: &[&str]) -> serde_json::Value {
         let out = team.telar().args(args).assert().code(1);
-        serde_json::from_slice(&out.get_output().stderr).unwrap()
+        parse_refusal(&out.get_output().stdout)
     }
 
     #[test]

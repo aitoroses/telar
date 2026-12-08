@@ -1,14 +1,14 @@
+use super::Streams;
 use super::config::{HostConfig, SeatingMode};
 use super::context::Context;
 use super::draft::{
-    OpenedTrail, TrailMode, close_plugins, engine_err, fail_err, open_seat_trail, open_trail_with,
+    OpenedTrail, TrailMode, close_plugins, engine_err, open_seat_trail, open_trail_with,
     read_input_text,
 };
 use super::home::CliEnv;
 use super::host::{bind_configured_seat, is_manual_role, load_host_state};
 use super::refusal::{cli_refusal, render_refusal};
 use super::seat_identity::resolve_seat_context;
-use super::{Streams, req_flag_val};
 use std::cell::RefCell;
 use std::io::{self, Write};
 use std::rc::Rc;
@@ -21,37 +21,22 @@ use telar_core::trail::{Entry, Fact, FactId};
 use telar_powers::process::ExitCode;
 use telar_scenario::plugin::PluginHost;
 
+#[derive(clap::Args)]
 pub(super) struct SendArgs {
+    #[arg(help = "The case the message is about")]
     case: String,
+    #[arg(help = "JSON file holding { to, kind, payload }, or - for stdin")]
     file: String,
+    #[arg(
+        long,
+        value_name = "SEAT",
+        help = "Send as this seat when TELAR_SEAT is not set"
+    )]
     seat: Option<String>,
+    #[arg(long = "as", value_name = "ROLE", help = "Send as this manual role")]
     sender: Option<String>,
+    #[arg(long, help = "Check the message without sending it")]
     dry_run: bool,
-}
-
-pub(super) fn parse_send_args(rest: &[String]) -> Result<SendArgs, String> {
-    const USAGE: &str = "usage: telar send <case> <file> [--dry-run] [--seat <seat>] [--as <role>]";
-    let (mut positional, mut seat, mut sender, mut dry_run) = (Vec::new(), None, None, false);
-    let mut iter = rest.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--dry-run" => dry_run = true,
-            "--seat" => seat = Some(req_flag_val(&mut iter, "--seat")?.to_owned()),
-            "--as" => sender = Some(req_flag_val(&mut iter, "--as")?.to_owned()),
-            other if other != "-" && other.starts_with('-') => {
-                return Err(format!("unknown flag {other}"));
-            }
-            other => positional.push(other.to_owned()),
-        }
-    }
-    let [case, file] = <[String; 2]>::try_from(positional).map_err(|_args| USAGE.to_owned())?;
-    Ok(SendArgs {
-        case,
-        file,
-        seat,
-        sender,
-        dry_run,
-    })
 }
 
 struct Letter {
@@ -76,7 +61,7 @@ pub(super) fn cmd_send<O: Write, E: Write>(
     });
     let (mut opened, sender, letter) = match opened {
         Ok(opened) => opened,
-        Err(msg) => return fail_err(streams.err, &msg),
+        Err(msg) => return streams.failed(&msg),
     };
     let result = send_letter(args, &mut opened, sender, letter);
     close_plugins(&opened.plugins, streams.err)?;
@@ -91,7 +76,7 @@ pub(super) fn cmd_send<O: Write, E: Write>(
             writeln!(streams.out, "{lines}")?;
             Ok(ExitCode::SUCCESS)
         }
-        Err(msg) => fail_err(streams.err, &msg),
+        Err(msg) => streams.failed(&msg),
     }
 }
 

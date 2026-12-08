@@ -36,8 +36,8 @@ function baseFixture(root: string, extra: Readonly<Record<string, string>> = {})
     "packages/telar/tsconfig.build.json": FIXTURE_TSCONFIG,
     "packages/telar/src/spec.ts":
       "export interface Role { readonly name: string; }\nexport function role(name: string): Role { return { name }; }\n",
-    "crates/telar-cli/src/cli/lib/mod.rs":
-      'const HELP: &str = "usage: telar <verb>\n\n  init <installation>  init\n  --version            ver";\n',
+    "crates/telar-cli/src/cli/lib/args.rs":
+      'pub(super) enum Verb {\n    #[command(about = "init")]\n    Init {\n        installation: String,\n    },\n}\n',
     "README.md": "See [docs](docs/README.md#overview) and [web](https://example.com).\n",
     "packages/telar/README.md": "See [spec](../../docs/reference/spec.md#role).\n",
     "docs/README.md": "# Overview\n\nStart in [learn](learn/concepts.md#roles).\n",

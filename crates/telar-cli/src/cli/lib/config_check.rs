@@ -1,6 +1,7 @@
+use super::args::Format;
 use super::case_moves::move_lines;
 use super::configuration::{
-    ConfigFailure, ScenarioPlugins, admitted_config_with, check_refusal, installation_call, refused,
+    ConfigFailure, ScenarioPlugins, admitted_config_with, check_refusal, installation_call,
 };
 use super::context::authorize_cross_instance;
 use super::draft::{OpenedTrail, TrailMode, close_plugins, open_trail_with};
@@ -13,7 +14,7 @@ use super::refusal::{cli_refusal, render_refusal};
 use super::release::CachePolicy;
 use super::runner_impl::verify_runner_route_on_transport;
 use super::show::stuck_cases;
-use super::table::{OutputFormat, render_table, truncate_cell, wants_json};
+use super::table::{render_table, truncate_cell};
 use super::{Streams, default_evaluators, default_validators, outcome_lines};
 use core::str;
 use serde_json::{Map, Value, json};
@@ -74,7 +75,7 @@ pub(super) fn cmd_check_config(
                 match notice {
                     Ok(Some(line)) => writeln!(streams.err, "{line}")?,
                     Ok(None) => {}
-                    Err(refusal) => return refused(streams.err, &refusal),
+                    Err(refusal) => return streams.refused(&refusal),
                 }
             }
             for line in checked.delta_lines {
@@ -92,7 +93,7 @@ pub(super) fn cmd_check_config(
             }
             Ok(ExitCode::SUCCESS)
         }
-        Err(failure) => refused(streams.err, &check_refusal(failure)),
+        Err(failure) => streams.refused(&check_refusal(failure)),
     }
 }
 
@@ -108,20 +109,21 @@ struct InstanceCheck {
 }
 
 pub(super) fn cmd_check_all<O: Write, E: Write>(
-    format: OutputFormat,
+    format: Format,
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
     if let Err(refusal) = authorize_cross_instance(cli_env) {
-        return refused(streams.err, &refusal);
+        return streams.refused(&refusal);
     }
     let entries = match InstallationHome::list_registered(cli_env) {
         Ok(entries) => entries,
         Err(msg) => {
-            return refused(
-                streams.err,
-                &cli_refusal("HOME_ERROR", msg, "Check HOME and the XDG directories."),
-            );
+            return streams.refused(&cli_refusal(
+                "HOME_ERROR",
+                msg,
+                "Check HOME and the XDG directories.",
+            ));
         }
     };
     let items: Vec<InstanceCheck> = entries
@@ -131,7 +133,7 @@ pub(super) fn cmd_check_all<O: Write, E: Write>(
     let any_failed = items
         .iter()
         .any(|item| matches!(item.outcome, InstanceCheckOutcome::Error(_)));
-    let rendered = if wants_json(format, cli_env.terminal) {
+    let rendered = if format == Format::Json {
         let rows: Vec<Value> = items.iter().map(instance_check_json).collect();
         json!({ "instances": rows }).to_string()
     } else {

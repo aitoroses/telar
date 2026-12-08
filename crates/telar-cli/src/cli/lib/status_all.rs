@@ -1,3 +1,4 @@
+use super::args::Format;
 use super::context::authorize_cross_instance;
 use super::home::{
     CliEnv, HostLastError, InstallationHome, LastPassRecord, PauseState, RegisteredEntry,
@@ -6,7 +7,6 @@ use super::home::{
 use super::query::open_readonly_store;
 use super::refusal::cli_refusal;
 use super::status_text::render_registered;
-use super::table::OutputFormat;
 use super::{default_evaluators, default_validators};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
@@ -44,14 +44,14 @@ pub(super) struct HostState {
 }
 
 pub(super) fn cmd_status_all(
-    format: OutputFormat,
+    format: Format,
     cli_env: &CliEnv,
     err: &mut impl Write,
 ) -> Result<String, Refusal> {
     authorize_cross_instance(cli_env)?;
     let entries = InstallationHome::list_registered(cli_env)
         .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check HOME and the XDG directories."))?;
-    if format == OutputFormat::Auto {
+    if format == Format::Text {
         return Ok(render_registered(&entries, err));
     }
     let rows: Vec<Value> = entries
@@ -313,10 +313,8 @@ fn instance_status_json(item: &InstanceStatus) -> Value {
 #[cfg(test)]
 mod tests {
     use super::cmd_status_all;
-    use crate::cli::lib::home::{
-        CliEnv, HostLastError, InstallationHome, PauseState, TerminalMode,
-    };
-    use crate::cli::lib::table::OutputFormat;
+    use crate::cli::lib::args::Format;
+    use crate::cli::lib::home::{CliEnv, HostLastError, InstallationHome, PauseState, Terminal};
     use serde_json::Value;
     use telar_scratch::scratch;
 
@@ -331,7 +329,7 @@ mod tests {
             telar_seat: None,
             cwd: None,
             explicit_instance: None,
-            terminal: TerminalMode::Tty,
+            terminal: Terminal::default(),
             argv: Vec::new(),
         };
         let alpha = InstallationHome::resolve("alpha", &env).unwrap();
@@ -348,7 +346,7 @@ mod tests {
             })
             .unwrap();
 
-        let text = cmd_status_all(OutputFormat::Auto, &env, &mut Vec::new()).unwrap();
+        let text = cmd_status_all(Format::Text, &env, &mut Vec::new()).unwrap();
         let cli = env!("CARGO_PKG_VERSION");
         assert_eq!(
             text,
@@ -357,7 +355,7 @@ mod tests {
             )
         );
 
-        let raw_json = cmd_status_all(OutputFormat::Json, &env, &mut Vec::new()).unwrap();
+        let raw_json = cmd_status_all(Format::Json, &env, &mut Vec::new()).unwrap();
         let parsed: Value = serde_json::from_str(&raw_json).unwrap();
         assert_eq!(parsed["instances"][0]["hostStatus"], "error");
         assert_eq!(parsed["instances"][0]["actionableDebts"], 0);

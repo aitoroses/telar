@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::parse_refusal;
     use crate::support::{Home, send_hook_installation};
     use assert_cmd::assert::Assert;
     use predicates::str::contains;
@@ -130,7 +131,7 @@ mod tests {
         assert_eq!(before["openReceipts"].as_array().unwrap().len(), 2);
         read(&home, READER_1, BRIEF_2)
             .code(1)
-            .stderr(contains("UNKNOWN_MESSAGE"));
+            .stdout(contains("UNKNOWN_MESSAGE"));
         assert_eq!(show(&home, None)["unreadSeats"], before["unreadSeats"]);
         read(&home, READER_1, BRIEF_1)
             .code(0)
@@ -157,16 +158,16 @@ mod tests {
         let show = ["show", "--trail", "t.sqlite"];
         let read = ["read", "--trail", "t.sqlite", "--seat", READER_1];
         for (args, usage) in [
-            (&show[..], "usage: telar show"),
-            (&["show", "--json"][..], "usage: telar show"),
-            (&read[..], "usage: telar read"),
-            (&["read"][..], "usage: telar read"),
+            (&show[..], "Usage: telar show"),
+            (&["show", "--json"][..], "Usage: telar show"),
+            (&read[..], "Usage: telar read"),
+            (&["read"][..], "Usage: telar read"),
         ] {
             home.telar()
                 .args(args)
                 .assert()
-                .code(1)
-                .stderr(contains(usage));
+                .code(2)
+                .stdout(contains(usage));
         }
     }
 
@@ -278,7 +279,7 @@ mod tests {
         );
         read(&home, READER_1, "f-000005")
             .code(1)
-            .stderr(contains("SEAT_CLOSED"));
+            .stdout(contains("SEAT_CLOSED"));
     }
 
     fn waiting_spec_json() -> Value {
@@ -456,10 +457,7 @@ mod tests {
         assert_eq!(bad_json["guide"], json!("v1-finish-contract"));
 
         let err_out = check_draft_with(&home, &draft, json!({"_tag": "Finish", "note": "ready"}));
-        let err_text = String::from_utf8(err_out.stderr).unwrap();
-        let mut lines = err_text.lines();
-        assert!(lines.next().unwrap().starts_with("UNSATISFIED_NEED"));
-        let refusal: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        let refusal = parse_refusal(&err_out.stdout);
         assert_eq!(refusal["code"], json!("UNSATISFIED_NEED"));
         assert_eq!(refusal["guide"], json!("v1-check on main"));
     }

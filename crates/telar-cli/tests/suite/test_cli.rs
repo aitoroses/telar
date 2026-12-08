@@ -187,12 +187,12 @@ const tests = [{ scenario: cost, proofs: [{ query: "usd-per-outcome", sql: usd, 
             .arg("test")
             .assert()
             .code(1)
-            .stderr(contains("NO_TESTS"));
+            .stdout(contains("NO_TESTS"));
         telar(&dir)
             .args(["test", "--trail"])
             .assert()
-            .code(1)
-            .stderr(contains("usage: telar test"));
+            .code(2)
+            .stdout(contains("Usage: telar test"));
     }
 
     fn with_tests(name: &str, tests: &str) -> Scratch {
@@ -375,8 +375,8 @@ __CALL_EXPORT__
             .arg("test")
             .assert()
             .code(1)
-            .stderr(contains("TEST_FAILED"))
-            .stderr(contains("out of memory"));
+            .stdout(contains("TEST_FAILED"))
+            .stdout(contains("out of memory"));
 
         let streamed =
             stream_installation(STREAM_ITEM_BYTES, STREAM_PACK_COUNT, TestDelivery::Stream);
@@ -403,7 +403,7 @@ __CALL_EXPORT__
             .arg("test")
             .assert()
             .code(1)
-            .stderr(contains("NO_TESTS"));
+            .stdout(contains("NO_TESTS"));
     }
 
     #[test]
@@ -436,7 +436,7 @@ __CALL_EXPORT__
                 .arg("test")
                 .assert()
                 .code(1)
-                .stderr(contains("TEST_FAILED"));
+                .stdout(contains("TEST_FAILED"));
         }
     }
 }

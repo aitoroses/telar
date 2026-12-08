@@ -1,0 +1,281 @@
+use super::build::BuildArgs;
+use super::draft::{SeatAnswerArgs, SeatAnswerMode};
+use super::explore::ExploreArgs;
+use super::query::QueryArgs;
+use super::send::SendArgs;
+use anstream::ColorChoice;
+use anstyle::{AnsiColor, Style};
+use clap::builder::{NonEmptyStringValueParser, Styles};
+use clap::{Parser, Subcommand, ValueEnum};
+use telar_core::protocol::FactId;
+
+const STYLES: Styles = Styles::styled()
+    .header(Style::new().bold())
+    .usage(Style::new().bold())
+    .literal(AnsiColor::Cyan.on_default())
+    .placeholder(AnsiColor::Green.on_default())
+    .error(AnsiColor::Red.on_default().bold())
+    .valid(AnsiColor::Green.on_default())
+    .invalid(AnsiColor::Yellow.on_default());
+
+#[derive(Parser)]
+#[command(
+    name = "telar",
+    disable_version_flag = true,
+    styles = STYLES,
+    about = "telar runs an installation: its host, its seats and its trail.",
+    after_help = "Instance resolution: docs/reference/cli.md#instance-resolution\n\nExamples:\n  telar status\n  telar show\n  telar status --help"
+)]
+pub(super) struct Cli {
+    #[arg(
+        short = 'i',
+        long,
+        global = true,
+        value_name = "INSTANCE",
+        value_parser = NonEmptyStringValueParser::new(),
+        help = "Run the verb on this instance"
+    )]
+    pub(super) instance: Option<String>,
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        value_name = "WHEN",
+        default_value_t = ColorWhen::Auto,
+        help = "Color output"
+    )]
+    pub(super) color: ColorWhen,
+    #[arg(
+        short = 'V',
+        long,
+        short_alias = 'v',
+        exclusive = true,
+        help = "Print the version"
+    )]
+    pub(super) version: bool,
+    #[command(subcommand)]
+    pub(super) verb: Option<Verb>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(super) enum ColorWhen {
+    Auto,
+    Always,
+    Never,
+}
+
+impl ColorWhen {
+    pub(super) const fn applied_to(self, terminal: ColorChoice) -> ColorChoice {
+        match self {
+            Self::Auto => terminal,
+            Self::Always => ColorChoice::Always,
+            Self::Never => ColorChoice::Never,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Format {
+    Text,
+    Json,
+}
+
+#[derive(Subcommand)]
+pub(super) enum Verb {
+    #[command(
+        about = "Write telar.config.ts, telar.lock and tsconfig.json",
+        after_help = "Examples:\n  telar init @aitoroses/telar-guild\n  telar init ../my-installation"
+    )]
+    Init {
+        #[arg(help = "The installation: a package name or a local path")]
+        installation: String,
+    },
+    #[command(
+        about = "Make an instance the active one",
+        after_help = "Examples:\n  telar use guild\n  telar use telar"
+    )]
+    Use {
+        #[arg(value_name = "INSTANCE", help = "The instance to make active")]
+        name: String,
+    },
+    #[command(
+        about = "Print the instance and seat this directory resolves to, and by which rule",
+        after_help = "Examples:\n  telar context\n  telar context -i guild"
+    )]
+    Context,
+    #[command(
+        about = "Mark an instance paused so host --all skips it",
+        after_help = "Examples:\n  telar pause\n  telar pause guild"
+    )]
+    Pause {
+        #[arg(
+            value_name = "INSTANCE",
+            help = "The instance to pause; the resolved one when left out"
+        )]
+        name: Option<String>,
+    },
+    #[command(
+        about = "Clear paused on an instance so host --all runs it",
+        after_help = "Examples:\n  telar resume\n  telar resume guild"
+    )]
+    Resume {
+        #[arg(
+            value_name = "INSTANCE",
+            help = "The instance to resume; the resolved one when left out"
+        )]
+        name: Option<String>,
+    },
+    #[command(
+        about = "End every seat, unregister the instance and keep its trail",
+        after_help = "Examples:\n  telar retire guild\n  telar retire old-team"
+    )]
+    Retire {
+        #[arg(value_name = "INSTANCE", help = "The instance to retire")]
+        name: String,
+    },
+    #[command(
+        about = "Pin the installation imports again in telar.lock and refresh their types",
+        after_help = "Examples:\n  telar update\n  telar update -i guild"
+    )]
+    Update,
+    #[command(
+        about = "Check telar.config.ts, or check all non-paused registered instances",
+        after_help = "Examples:\n  telar check\n  telar check --all\n  telar check --all --json"
+    )]
+    Check {
+        #[arg(long, help = "Check every non-paused registered instance")]
+        all: bool,
+        #[arg(long, requires = "all", help = "Print JSON (with --all)")]
+        json: bool,
+    },
+    #[command(
+        about = "Run one installation, or supervise all non-paused registered instances",
+        after_help = "Examples:\n  telar host\n  telar host --once\n  telar host --all"
+    )]
+    Host {
+        #[arg(long, help = "Supervise every non-paused registered instance")]
+        all: bool,
+        #[arg(long, help = "Run one pass and exit")]
+        once: bool,
+    },
+    #[command(
+        about = "The host view: awaited checks, seats and unseated debts",
+        after_help = "Examples:\n  telar status\n  telar status --all\n  telar status --json"
+    )]
+    Status {
+        #[arg(long, help = "Show every registered instance")]
+        all: bool,
+        #[arg(long, help = "Print JSON")]
+        json: bool,
+    },
+    #[command(
+        about = "Run a query the installation declares (std ships cases, case-story <id>)",
+        after_help = "Examples:\n  telar query cases\n  telar query case-story c-000001\n  telar query --all --json cases"
+    )]
+    Query {
+        #[arg(long, help = "Run the query on every registered instance")]
+        all: bool,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+    #[command(
+        about = "The seat's debts, cases and messages",
+        after_help = "Examples:\n  telar show\n  telar show --seat s-000001"
+    )]
+    Show {
+        #[arg(
+            long,
+            value_name = "SEAT",
+            help = "Show this seat when TELAR_SEAT is not set"
+        )]
+        seat: Option<String>,
+    },
+    #[command(
+        about = "Print a message and record the read",
+        after_help = "Examples:\n  telar read f-000123\n  telar read f-000123 --seat s-000001"
+    )]
+    Read {
+        #[arg(value_parser = parse_message, help = "The message's fact id")]
+        message: FactId,
+        #[arg(
+            long,
+            value_name = "SEAT",
+            help = "Read as this seat when TELAR_SEAT is not set"
+        )]
+        seat: Option<String>,
+    },
+    #[command(
+        about = "Print the draft, or check and submit the file",
+        after_help = "Examples:\n  telar answer c-000001\n  telar answer c-000001 answer.json --dry-run\n  telar answer c-000001 answer.json"
+    )]
+    Answer(AnswerArgs),
+    #[command(
+        about = "Send the file's message to a role on a case",
+        after_help = "Examples:\n  telar send c-000001 message.json\n  telar send c-000001 message.json --as user --dry-run"
+    )]
+    Send(SendArgs),
+    #[command(
+        about = "Pack and verify the installation into <name>.telar.json",
+        after_help = "Examples:\n  telar build dist/index.mjs dist/index.d.mts\n  telar build dist/index.mjs dist/index.d.mts --out release"
+    )]
+    Build(BuildArgs),
+    #[command(
+        about = "Run the installation's scenarios",
+        after_help = "Examples:\n  telar test\n  telar test -i guild"
+    )]
+    Test,
+    #[command(
+        about = "Replay the installation's trail",
+        after_help = "Examples:\n  telar replay\n  telar replay -i guild"
+    )]
+    Replay,
+    #[command(
+        about = "Explore every world the installation's scenarios reach",
+        after_help = "Examples:\n  telar explore --depth 4\n  telar explore --depth 6 --max-states 50000"
+    )]
+    Explore(ExploreArgs),
+    #[command(
+        about = "Install a telar release after checking and replaying every instance with it",
+        after_help = "Examples:\n  telar upgrade 1.5.0\n  telar upgrade 1.6.0"
+    )]
+    Upgrade {
+        #[arg(help = "The release version")]
+        version: String,
+    },
+}
+
+#[derive(clap::Args)]
+pub(super) struct AnswerArgs {
+    #[arg(value_name = "CASE-OR-MESSAGE", help = "The case or message to answer")]
+    target: String,
+    #[arg(help = "JSON file holding the answer, or - for stdin; without it, print the draft")]
+    file: Option<String>,
+    #[arg(long, help = "Check the answer without submitting it")]
+    dry_run: bool,
+    #[arg(
+        long,
+        value_name = "SEAT",
+        help = "Answer as this seat when TELAR_SEAT is not set"
+    )]
+    seat: Option<String>,
+}
+
+impl AnswerArgs {
+    pub(super) fn into_seat(self) -> SeatAnswerArgs {
+        let mode = match (&self.file, self.dry_run) {
+            (None, _) => SeatAnswerMode::PrintDraft,
+            (Some(_), true) => SeatAnswerMode::DryRun,
+            (Some(_), false) => SeatAnswerMode::Submit,
+        };
+        SeatAnswerArgs {
+            target: self.target,
+            payload_file: self.file,
+            seat: self.seat,
+            mode,
+        }
+    }
+}
+
+fn parse_message(raw: &str) -> Result<FactId, String> {
+    FactId::new(raw).map_err(|err| format!("INVALID_MESSAGE: {err}"))
+}

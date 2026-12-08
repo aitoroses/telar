@@ -2,9 +2,7 @@ use super::Streams;
 use super::config::parse_seating;
 use super::config_modules::{collect_modules, evaluate_for_check};
 use super::config_types::{add_types_paths, write_editor_types};
-use super::configuration::{
-    ConfigFailure, admit_spec, installation_call, refuse, refused, require_named_export,
-};
+use super::configuration::{ConfigFailure, admit_spec, installation_call, require_named_export};
 use super::home::{CliEnv, files_for_dir, register_home};
 use super::installation::{
     CONFIG, LOCK, candidate_lock, plugin_factory, prepare_module, read_module_in, verify_source,
@@ -35,29 +33,27 @@ pub(super) fn cmd_init(
             let registration = match register_home(namespace.as_str(), cwd, cli_env) {
                 Ok(registration) => registration,
                 Err(error) => {
-                    return refuse(
-                        streams.err,
+                    return streams.refused(&cli_refusal(
                         "INIT_FAILED",
-                        &error,
+                        error,
                         "Check HOME and the XDG directories.",
-                    );
+                    ));
                 }
             };
             match registration.notice(namespace.as_str(), cwd) {
                 Ok(Some(line)) => writeln!(streams.err, "{line}")?,
                 Ok(None) => {}
-                Err(refusal) => return refused(streams.err, &refusal),
+                Err(refusal) => return streams.refused(&refusal),
             }
             writeln!(streams.out, "INITIALIZED {CONFIG}")?;
             Ok(ExitCode::SUCCESS)
         }
-        Err(ConfigFailure::Refused(refusal)) => refused(streams.err, &refusal),
-        Err(ConfigFailure::Failed(error)) => refuse(
-            streams.err,
+        Err(ConfigFailure::Refused(refusal)) => streams.refused(&refusal),
+        Err(ConfigFailure::Failed(error)) => streams.refused(&cli_refusal(
             "INIT_FAILED",
-            &error,
+            error,
             "Check the installation path and working directory.",
-        ),
+        )),
     }
 }
 

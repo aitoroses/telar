@@ -110,12 +110,12 @@ mod tests {
             .arg("replay")
             .assert()
             .code(1)
-            .stderr(contains(r#""code":"NO_TRAIL""#));
+            .stdout(contains("(NO_TRAIL)"));
         team.telar(&team.config)
             .args(["replay", "trail.sqlite"])
             .assert()
-            .code(1)
-            .stderr(contains("usage: telar replay"));
+            .code(2)
+            .stdout(contains("Usage: telar replay"));
     }
 
     #[test]
@@ -165,7 +165,7 @@ mod tests {
                 .args(args)
                 .assert()
                 .code(2)
-                .stderr(contains("usage: telar explore --depth <n>"));
+                .stdout(contains("Usage: telar explore"));
         }
     }
 }

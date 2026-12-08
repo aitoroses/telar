@@ -141,6 +141,10 @@ mod tests {
         String::from_utf8_lossy(&out.stderr).into_owned()
     }
 
+    fn stdout(out: &Output) -> String {
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
     #[test]
     fn draft_check_answer_round_trip_on_scenario_trail() {
         let mut scenario = scenario_json("");
@@ -186,7 +190,7 @@ mod tests {
 
         let closed = dry_run(&home, &draft_path);
         assert!(!closed.status.success());
-        assert!(stderr(&closed).contains("DEBT_NOT_OPEN"));
+        assert!(stdout(&closed).contains("DEBT_NOT_OPEN"));
     }
 
     const BLIND_SPEC: &str = r#"{"format":"telar.spec/1","name":"blind-draft","schemas":{"str":{"kind":"string","nonEmpty":true},"ans":{"kind":"struct","fields":{"text":{"schema":{"kind":"ref","schema":"str"}}}},"d":{"kind":"struct","fields":{}}},"classes":{"ops":{"authorizedRoles":["architect"],"requires":[],"admitsImpossible":false}},"roles":{"architect":{"view":"all"},"verifier":{"view":"blind"}},"checks":{},"actions":{},"messages":{},"root":"outcome","protocols":{"outcome":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":["reading"],"steps":[{"name":"end","from":"open","to":"done","needs":[{"kind":"answer","roles":["architect"],"shape":"ans"}],"then":[]}]},"reading":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"roleViews":{"architect":{"view":"blind"}},"steps":[{"name":"judge","from":"open","to":"done","needs":[{"kind":"answer","roles":["architect","verifier"],"shape":"ans"}],"then":[]}]}},"roster":{"seating":{},"bindings":{"architect":{"by":"all"},"verifier":{"by":"ancestor","protocol":"outcome"}},"caps":{},"grants":{}}}"#;
@@ -214,8 +218,8 @@ mod tests {
             let out = home.root.join(format!("{seat}.draft.json"));
             let refused = draft_as(&home, "c-000002", seat, &out);
             assert!(!refused.status.success());
-            assert!(stderr(&refused).contains("DEBT_NOT_OPEN"));
-            assert_eq!(String::from_utf8_lossy(&refused.stdout), "");
+            assert!(stdout(&refused).contains("DEBT_NOT_OPEN"));
+            assert_eq!(String::from_utf8_lossy(&refused.stderr), "");
             assert!(!out.exists());
         }
         assert_eq!(fact_count(&trail), facts);
@@ -254,13 +258,13 @@ mod tests {
 
         let no_plug = run_draft(&unplugged, &draft_path);
         assert!(!no_plug.status.success());
-        assert!(stderr(&no_plug).contains("PLUGIN_REQUIRED"));
+        assert!(stdout(&no_plug).contains("PLUGIN_REQUIRED"));
         assert!(!draft_path.exists());
 
         let missing = unplugged.root.join("does-not-exist.draft.json");
         let check_no_plug = dry_run(&unplugged, &missing);
         assert!(!check_no_plug.status.success());
-        assert!(stderr(&check_no_plug).contains("PLUGIN_REQUIRED"));
+        assert!(stdout(&check_no_plug).contains("PLUGIN_REQUIRED"));
 
         let denying = seed(
             "t6a-cli-hook-deny",
@@ -270,9 +274,9 @@ mod tests {
         let draft_path = denying.root.join("blocked.draft.json");
         let denied = run_draft(&denying, &draft_path);
         assert!(!denied.status.success());
-        let stderr = stderr(&denied);
-        assert!(stderr.contains("SEND_DENIED") && stderr.contains("policy blocks draft"));
-        assert_eq!(String::from_utf8_lossy(&denied.stdout), "");
+        let stdout = stdout(&denied);
+        assert!(stdout.contains("SEND_DENIED") && stdout.contains("policy blocks draft"));
+        assert_eq!(String::from_utf8_lossy(&denied.stderr), "");
         assert!(!draft_path.exists());
     }
 
@@ -329,7 +333,7 @@ mod tests {
             Some(&unfilled),
         );
         let out = dry_run(&home, &home.root.join("does-not-exist.json"));
-        let stderr = stderr(&out);
+        let stderr = stdout(&out);
         assert!(!out.status.success());
         assert!(
             stderr.contains("PLUGIN_REQUIRED") && !stderr.contains("READ_ERROR"),
@@ -371,9 +375,12 @@ mod tests {
             json!({ "_tag": "Defer", "reason": "Need a follow-up" }),
         );
         let out = dry_run(&home, &draft_path);
-        assert!(stderr(&out).contains("SEND_DENIED: no defer"), "{out:?}");
+        assert!(
+            stdout(&out).contains("error: no defer (SEND_DENIED)"),
+            "{out:?}"
+        );
         let submitted = answer_file(&home, &draft_path, &[]);
-        assert!(stderr(&submitted).contains("SEND_DENIED: no defer"));
+        assert!(stdout(&submitted).contains("error: no defer (SEND_DENIED)"));
         write_answer(
             &draft_path,
             json!({ "_tag": "Merge", "head": "main", "summary": "Ready to merge." }),
@@ -448,10 +455,10 @@ mod tests {
         );
         let check = dry_run(&home, &draft_path);
         let answer = answer_file(&home, &draft_path, &[]);
-        let first_line = |o: &Output| stderr(o).lines().next().map(str::to_owned);
+        let first_line = |o: &Output| stdout(o).lines().next().map(str::to_owned);
         assert_eq!(check.status.code(), Some(1));
         assert_eq!(answer.status.code(), Some(1));
-        assert!(first_line(&check).unwrap().starts_with("UNSATISFIED_NEED"));
+        assert!(first_line(&check).unwrap().ends_with("(UNSATISFIED_NEED)"));
         assert_eq!(first_line(&check), first_line(&answer));
     }
 
@@ -484,7 +491,7 @@ export function call(frame) {
         let under = home.root.join("c-000002.draft.json");
         let refused = draft_as(&home, "c-000002", LEAD, &under);
         assert!(
-            stderr(&refused).starts_with("DEBT_NOT_OPEN"),
+            stdout(&refused).contains("(DEBT_NOT_OPEN)"),
             "{}",
             stderr(&refused)
         );
@@ -496,14 +503,14 @@ export function call(frame) {
                 .output()
                 .unwrap()
         };
-        assert!(stderr(&check("c-000001", &over)).contains("EVALUATOR_FAILED"));
+        assert!(stdout(&check("c-000001", &over)).contains("EVALUATOR_FAILED"));
 
         fs::write(home.config.join("installation.mjs"), MAJORITY_INSTALLATION).unwrap();
         home.telar()
             .args(["init", "./installation.mjs"])
             .assert()
             .success();
-        assert!(stderr(&check("c-000002", &over)).starts_with("DEBT_NOT_OPEN"));
+        assert!(stdout(&check("c-000002", &over)).contains("(DEBT_NOT_OPEN)"));
         assert!(check("c-000001", &over).status.success());
         let answered = home
             .seat(LEAD)
@@ -594,7 +601,7 @@ export function call(frame) {
 
         let dry = dry_run(&home, &reopen_path);
         assert_eq!(dry.status.code(), Some(1));
-        assert!(stderr(&dry).contains("BOUND_REACHED"), "{}", stderr(&dry));
+        assert!(stdout(&dry).contains("BOUND_REACHED"), "{}", stdout(&dry));
         assert_eq!(fact_count(&trail), facts_after_first);
         assert_eq!(bound_fact_count(&trail), 0);
         assert!(!show_variants(&home).contains(&String::from("LoopEscalation")));
@@ -602,7 +609,7 @@ export function call(frame) {
         let second = answer_file(&home, &reopen_path, &[]);
         assert_eq!(second.status.code(), Some(1));
         assert!(
-            stderr(&second).contains("BOUND_REACHED"),
+            stdout(&second).contains("BOUND_REACHED"),
             "{}",
             stderr(&second)
         );

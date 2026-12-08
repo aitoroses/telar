@@ -57,19 +57,21 @@ $S trail "$RUN" fixture
 
 The output contract a drive asserts on:
 
+A refusal is `error: <message> (<CODE>)` on stdout, then `  try: <fix>` when it has one; with `--json` it is `{"error":{code,message,fix}}`.
+
 | Command | Success (stdout, exit 0) | Failure |
 |---|---|---|
 | `--version` | `telar <version>` | none |
-| `test` | `PASSED test <i> (<id>, <n> steps, replay ok)` per scenario, `PROVED test <i> (<id>): <proof>`, then `TESTED <name> (<n> scenarios, <p> trail proofs)` | `FAILED test <i>`, `INVALID test <i>` or `REPLAY_MISMATCH` on stderr, exit 1. `UNSUPPORTED test <i>`, exit 2. A JSON refusal, exit 1 |
-| `host --once` | the host view, one `telar.show/1` document | a JSON refusal on stderr, exit 1 |
-| `show` | the seat view under `TELAR_SEAT`, else the host view | `<CODE>: <detail>` on stderr, exit 1 |
-| `read <message>` | `READ_RECORDED <case> <seat> <message> (<n> entries)` | `<CODE>: <detail>`, exit 1 |
-| `answer <case\|message>` | the `telar.draft/1` draft | `<CODE>: <detail>` (`SEND_DENIED`, `DEBT_NOT_OPEN`), exit 1 |
-| `answer <target> <file> --dry-run` | `{"ok":true,"fields":[]}` | field problems JSON on stdout, or `<CODE>: <detail>` on stderr, exit 1 |
+| `test` | `PASSED test <i> (<id>, <n> steps, replay ok)` per scenario, `PROVED test <i> (<id>): <proof>`, then `TESTED <name> (<n> scenarios, <p> trail proofs)` | `FAILED test <i>`, `INVALID test <i>` or `REPLAY_MISMATCH` on stderr, exit 1. `UNSUPPORTED test <i>`, exit 2. A refusal, exit 1 |
+| `host --once` | the host view, one `telar.show/1` document | a refusal, exit 1 |
+| `show` | the seat view under `TELAR_SEAT`, else the host view | a refusal, exit 1 |
+| `read <message>` | `READ_RECORDED <case> <seat> <message> (<n> entries)` | a refusal, exit 1 |
+| `answer <case\|message>` | the `telar.draft/1` draft | a refusal (`SEND_DENIED`, `DEBT_NOT_OPEN`), exit 1 |
+| `answer <target> <file> --dry-run` | `{"ok":true,"fields":[]}` | field problems JSON on stdout, or a refusal, exit 1 |
 | `answer <target> <file>` | `ANSWER_RECORDED <case> <seat> (<n> entries)` | as `--dry-run` |
-| `replay` | `REPLAY_OK <installation> (<trail>): <c> cases, <e> entries` | `{"code":"NO_TRAIL"\|"REPLAY_FAILED",...}` on stderr, exit 1 |
+| `replay` | `REPLAY_OK <installation> (<trail>): <c> cases, <e> entries` | a `NO_TRAIL` or `REPLAY_FAILED` refusal, exit 1 |
 | `explore --depth <n>` | one `telar.explore.v1` report per scenario per line, `"violations": []` | the same reports with violations, exit 1. Bad usage or a seed that does not pass, exit 2 |
-| bad arguments | none | `error: <message>` or `error: usage: ...`, exit 1 (explore: 2) |
+| bad arguments | none | `error: <message>` and the verb's `Usage:` line on stdout, exit 2 |
 
 ## Evidence
 

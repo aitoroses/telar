@@ -4,13 +4,33 @@ The `telar` binary drives every [installation](../learn/01-why-telar.md#installa
 
 ## Global flags
 
-Pass instance targeting before the verb.
-
 | Flag | Placement | Behavior |
 | --- | --- | --- |
-| `-i <instance>`, `--instance <instance>`, `--instance=<instance>` | Before the verb | Targets a registered instance from any directory without changing `context.json`. Refused with `--all`, with a positional instance on `pause`/`resume`, and with `init`, `use`, `retire`, `upgrade`, `build`, `--version`, or `--help`. |
-| `--version` | Alone | Prints `telar <version>` and exits `0`. |
-| `-h`, `--help`, `help` | Alone | Prints the verb summary and exits `0`. |
+| `-i <instance>`, `--instance <instance>`, `--instance=<instance>` | Before or after the verb | Targets a registered instance from any directory without changing `context.json`. Refused with `--all`, with a positional instance on `pause`/`resume`, with no verb, and with `init`, `use`, `retire`, `upgrade` or `build`. |
+| `--color <auto\|always\|never>` | Before or after the verb | Sets color for a verb's output. Help and usage errors are colored only on a terminal, and never when `NO_COLOR` is set or `CLICOLOR=0`. |
+| `-V`, `-v`, `--version` | Alone | Prints `telar <version>` and exits `0`. |
+| `-h`, `--help`, `help [<verb>]` | Anywhere | Prints usage, flags with their defaults and examples, for telar or for one verb, and exits `0`. |
+
+Bare `telar` prints the help and exits `0`.
+
+## Output, refusals and exit codes
+
+Every verb prints text on a terminal and on a pipe alike. `--json` selects JSON on the verbs that have it: `status`, `check --all` and `query`. A single-instance `query` and `show` print JSON without it.
+
+A refusal goes to stdout in the verb's format. Text is the message and its code, then the fix when it has one:
+
+```text
+error: instance nosuch has no configuration directory on this machine (NO_CONFIG)
+  try: Run telar where its telar.config.ts is, or run telar host there once.
+```
+
+A refusal that names a step guide adds a `  guide: <guide>` line. With `--json` the refusal is `{"error":{"code":...,"message":...,"fix":...}}`, with `guide` when present. Stderr carries only diagnostics, such as the `no instance chosen` line below.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Success, including a no-op and an empty result. |
+| `1` | A refusal. The code in the output says which. |
+| `2` | Usage: an unknown verb (with a suggestion, such as `telar stauts` suggesting `status`), an unknown flag (with the verb's usage), or a missing argument. `explore` also exits `2` on a scenario that fails to seed. |
 
 ## Instance resolution
 
@@ -138,7 +158,7 @@ Re-hashes every installation module imported by `telar.config.ts`, prints each s
 telar check [--all] [--json]
 ```
 
-Type-checks `telar.config.ts`, verifies [`telar.lock`](lock.md), admits the installation spec and world seams (seating, sources, observers, actions), runs `pack` scenarios, checks trail adoption readiness ([Live reload and auto-adoption](host.md#live-reload-and-auto-adoption)), registers the instance (when run without `TELAR_SEAT`, see [Registration](#registration)), and prints `CHECKED <name> (<n> scenarios, replay ok, cases <hash>)`. It then prints one `STUCK <case> <why>` line for each case `telar status` lists under [stuck cases](#telar-status) whose why is not `deadlock`: the why names each check its observer answered [unobservable](observers.md#contract) and each spent step, joined by `; `. Then it previews [case moves](trail.md#case-moves) against the checked spec: one `MOVE <case> <from> -> <to>` line for each open case the next host pass would move, ending in ` upcast <id>` when the move runs the protocol's [upcaster](trail.md#upcasts), and one `PINNED <case> <why>` line for each one that would stay on its version, including a case whose moved checks the installation's observers refuse. The exit code stays `0`. With `--all`, checks every non-paused registered instance read-only in one shot (never writing `host.json`, type-check cache markers, or downloading uncached GitHub release assets into `XDG_CACHE_HOME`), skips paused instances cleanly, verifies each checkout still declares its registered name (`CONFIG_NAME_CHANGED`), surfaces trail probe errors (`TRAIL_ERROR`), isolates per-instance errors (missing `configDir`, bad config, check failures, invalid registration), prints an aligned table on a TTY or `{"instances":[{"instance":...,"ok":...,"paused"?:true,"error"?:...}]}` when piped or given `--json`, and exits `1` if any non-paused instance fails. Cross-instance `TELAR_SEAT` checks (`-i <other> check` and `check --all`) use the same read-only cache policy. Combining `-i`/`--instance` with `--all` is refused. Refuses with `LOCK_STALE`, `ADOPTION_REFUSED`, `PLUGIN_REQUIRED`, `CONFIG_NAME_CHANGED`, `INSTANCE_ELSEWHERE`, `CHECK_FAILED`, `INVALID_CONFIG`, `NO_INSTANCE`, `NO_CONFIG`, `HOME_ERROR`, or `SEAT_VIEW_REFUSED`. See [Installation](../learn/01-why-telar.md#installation) and [Trail](../learn/01-why-telar.md#trail).
+Type-checks `telar.config.ts`, verifies [`telar.lock`](lock.md), admits the installation spec and world seams (seating, sources, observers, actions), runs `pack` scenarios, checks trail adoption readiness ([Live reload and auto-adoption](host.md#live-reload-and-auto-adoption)), registers the instance (when run without `TELAR_SEAT`, see [Registration](#registration)), and prints `CHECKED <name> (<n> scenarios, replay ok, cases <hash>)`. It then prints one `STUCK <case> <why>` line for each case `telar status` lists under [stuck cases](#telar-status) whose why is not `deadlock`: the why names each check its observer answered [unobservable](observers.md#contract) and each spent step, joined by `; `. Then it previews [case moves](trail.md#case-moves) against the checked spec: one `MOVE <case> <from> -> <to>` line for each open case the next host pass would move, ending in ` upcast <id>` when the move runs the protocol's [upcaster](trail.md#upcasts), and one `PINNED <case> <why>` line for each one that would stay on its version, including a case whose moved checks the installation's observers refuse. The exit code stays `0`. With `--all`, checks every non-paused registered instance read-only in one shot (never writing `host.json`, type-check cache markers, or downloading uncached GitHub release assets into `XDG_CACHE_HOME`), skips paused instances cleanly, verifies each checkout still declares its registered name (`CONFIG_NAME_CHANGED`), surfaces trail probe errors (`TRAIL_ERROR`), isolates per-instance errors (missing `configDir`, bad config, check failures, invalid registration), prints an aligned table, or with `--json` `{"instances":[{"instance":...,"ok":...,"paused"?:true,"error"?:...}]}`, and exits `1` if any non-paused instance fails. Cross-instance `TELAR_SEAT` checks (`-i <other> check` and `check --all`) use the same read-only cache policy. Combining `-i`/`--instance` with `--all` is refused. Refuses with `LOCK_STALE`, `ADOPTION_REFUSED`, `PLUGIN_REQUIRED`, `CONFIG_NAME_CHANGED`, `INSTANCE_ELSEWHERE`, `CHECK_FAILED`, `INVALID_CONFIG`, `NO_INSTANCE`, `NO_CONFIG`, `HOME_ERROR`, or `SEAT_VIEW_REFUSED`. See [Installation](../learn/01-why-telar.md#installation) and [Trail](../learn/01-why-telar.md#trail).
 
 ### `telar host`
 

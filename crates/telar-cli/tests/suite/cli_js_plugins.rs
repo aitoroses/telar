@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::parse_refusal;
     use assert_cmd::Command;
     use predicates::str::contains;
     use serde_json::{Value, json};
@@ -60,7 +61,7 @@ export function call(frame) {
             cmd
         };
         let missing = run().assert().failure();
-        let error: Value = serde_json::from_slice(&missing.get_output().stderr).unwrap();
+        let error = parse_refusal(&missing.get_output().stdout);
         assert_eq!(error["code"], "LOCK_MISSING");
         assert_eq!(error["fix"], "run telar update");
         assert!(!dir.join("telar.lock").exists());
@@ -87,7 +88,7 @@ export function call(frame) {
         run().assert().success().stdout(contains("PASSED"));
         fs::write(dir.join("installation.mjs"), "throw new Error('changed');").unwrap();
         let mismatch = run().assert().failure();
-        let error: Value = serde_json::from_slice(&mismatch.get_output().stderr).unwrap();
+        let error = parse_refusal(&mismatch.get_output().stdout);
         assert_eq!(error["code"], "INSTALLATION_HASH_MISMATCH");
         assert_eq!(
             error["fix"],
@@ -100,7 +101,7 @@ export function call(frame) {
             CONFIG.replace("installation.mjs", "another.mjs"),
         )
         .unwrap();
-        run().assert().failure().stderr(contains("INVALID_LOCK"));
+        run().assert().failure().stdout(contains("INVALID_LOCK"));
         assert_eq!(fs::read_to_string(&lock).unwrap(), locked);
     }
 }

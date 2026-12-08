@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::parse_refusal;
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
@@ -644,7 +645,7 @@ export default {
     fn host_refuses_legacy_context_flags() {
         let world = FakeWorld::new("host-flags");
         for flag in ["--trail", "--spec", "--installation", "--plugin"] {
-            world.telar().args(["host", flag, "value"]).assert().code(1);
+            world.telar().args(["host", flag, "value"]).assert().code(2);
         }
     }
 
@@ -801,7 +802,7 @@ export default {{
                 .seat_cmd("ack-app/s-000001", &world.root)
                 .args(&bad)
                 .assert()
-                .code(1);
+                .code(2);
         }
 
         let before = seat_json(&world, &["show"]);
@@ -951,7 +952,7 @@ export default {{
             .assert()
             .code(1)
             .get_output()
-            .stderr
+            .stdout
             .clone();
         assert!(String::from_utf8(err).unwrap().contains("PLUGIN_REQUIRED"));
         assert!(!missing.xdg_data.join("telar/gated/trail.sqlite").exists());
@@ -1031,9 +1032,9 @@ export default {{
             .assert()
             .code(1)
             .get_output()
-            .stderr
+            .stdout
             .clone();
-        let refusal: Value = serde_json::from_slice(&out).unwrap();
+        let refusal = parse_refusal(&out);
         assert_eq!(refusal["code"], json!("UNKNOWN_SEAT"), "{refusal}");
         assert!(refusal["fix"].as_str().unwrap().contains("TELAR_SEAT"));
         refusal
@@ -1472,7 +1473,7 @@ export default {{
         write_manual_config(&world, bind);
 
         let out = world.telar().args(["host", "--once"]).assert().failure();
-        let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+        let stderr = String::from_utf8(out.get_output().stdout.clone()).unwrap();
         assert!(stderr.contains("initialCases[0]"), "{stderr}");
         assert!(
             stderr.contains("an initial case opens a root case"),

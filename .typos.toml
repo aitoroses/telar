@@ -3,3 +3,6 @@ extend-exclude = ["crates/telar-cli/tests/fixtures/score-module.mjs"]
 
 [default]
 extend-ignore-re = ["3-check-the-querys-contract-in-a-unit-test"]
+
+[default.extend-words]
+stauts = "stauts"

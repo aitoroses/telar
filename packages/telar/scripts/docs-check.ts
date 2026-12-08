@@ -566,17 +566,19 @@ function checkCoverage(
       add("packages/telar/package.json", 1, err instanceof Error ? err.message : String(err));
     }
   }
-  const modPath = join(root, "crates", "telar-cli", "src", "cli", "lib", "mod.rs");
-  if (fs.existsSync(modPath)) {
-    const help = /const\s+HELP:\s*&str\s*=\s*"([\s\S]*?)";/.exec(
-      fs.readFileSync(modPath, "utf8"),
-    )?.[1];
-    if (help === undefined)
-      add("crates/telar-cli/src/cli/lib/mod.rs", 1, "missing `const HELP: &str`");
+  const argsPath = join(root, "crates", "telar-cli", "src", "cli", "lib", "args.rs");
+  if (fs.existsSync(argsPath)) {
+    const verbs = /enum\s+Verb\s*\{([\s\S]*?)\n\}/.exec(fs.readFileSync(argsPath, "utf8"))?.[1];
+    if (verbs === undefined) add("crates/telar-cli/src/cli/lib/args.rs", 1, "missing `enum Verb`");
     else
-      for (const line of help.split("\n")) {
-        const verb = /^  ([a-z][a-z0-9-]*)\b/.exec(line)?.[1];
-        if (verb !== undefined) expected.add(`telar ${verb}`);
+      for (const line of verbs.split("\n")) {
+        const variant = /^ {4}([A-Z][A-Za-z0-9]*)\b/.exec(line)?.[1];
+        if (variant === undefined) continue;
+        const verb = variant.replace(
+          /[A-Z]/g,
+          (c, i: number) => `${i > 0 ? "-" : ""}${c.toLowerCase()}`,
+        );
+        expected.add(`telar ${verb}`);
       }
   }
   const documented = new Set(refs.map((e) => e.name));

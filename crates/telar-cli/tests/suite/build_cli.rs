@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::parse_refusal;
     use assert_cmd::Command;
     use serde_json::Value;
     use std::fs;
@@ -49,11 +50,11 @@ mod tests {
             ),
         ] {
             let dir = scratch("build-sdk").unwrap();
-            let (code, _, stderr) = build(&dir, &module, TYPES);
-            assert_eq!(code, Some(1), "{detail}: {stderr}");
-            let refusal: Value = serde_json::from_str(stderr.trim()).unwrap();
-            assert_eq!(refusal["code"], "BUILD_SDK", "{stderr}");
-            assert!(stderr.contains(detail), "{stderr}");
+            let (code, out, _) = build(&dir, &module, TYPES);
+            assert_eq!(code, Some(1), "{detail}: {out}");
+            let refusal = parse_refusal(out.as_bytes());
+            assert_eq!(refusal["code"], "BUILD_SDK", "{out}");
+            assert!(out.contains(detail), "{out}");
             assert_eq!(
                 refusal["fix"],
                 format!(
@@ -101,7 +102,7 @@ mod tests {
                 stamped(&format!("import \"effect\";\n{BODY}")),
                 TYPES.to_owned(),
                 "BUILD_IMPORT",
-                "\\\"effect\\\"",
+                "\"effect\"",
             ),
             (
                 stamped(BODY),
@@ -130,11 +131,11 @@ mod tests {
         ];
         for (module, types, code, detail) in cases {
             let dir = scratch("build-refused").unwrap();
-            let (status, _, stderr) = build(&dir, &module, &types);
-            assert_eq!(status, Some(1), "{code}: {stderr}");
-            let refusal: Value = serde_json::from_str(stderr.trim()).unwrap();
-            assert_eq!(refusal["code"], code, "{stderr}");
-            assert!(stderr.contains(detail), "{code}: {stderr}");
+            let (status, out, _) = build(&dir, &module, &types);
+            assert_eq!(status, Some(1), "{code}: {out}");
+            let refusal = parse_refusal(out.as_bytes());
+            assert_eq!(refusal["code"], code, "{out}");
+            assert!(out.contains(detail), "{code}: {out}");
             assert!(refusal["fix"].as_str().is_some_and(|fix| !fix.is_empty()));
             assert!(!dir.join("dist").exists(), "{code} wrote a bundle");
         }

@@ -324,8 +324,8 @@ mod tests {
                 .env("PATH", &env.bin_dir)
                 .output()
                 .map_err(|err| err.to_string())?;
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if stderr.contains("usage: telar <verb>") {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if stdout.contains("unrecognized subcommand") {
                 return Err(format!("binary rejected README verb `telar {verb}`"));
             }
         }
@@ -359,9 +359,9 @@ mod tests {
                 .args(args)
                 .output()
                 .unwrap();
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
-            assert!(stderr.contains("usage: telar"), "{args:?}: {stderr}");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {stdout}");
+            assert!(stdout.contains("Usage: telar"), "{args:?}: {stdout}");
         }
     }
 
@@ -375,33 +375,18 @@ mod tests {
         let help = String::from_utf8(out.stdout).unwrap();
         let verbs: Vec<&str> = help
             .lines()
-            .filter_map(|line| line.strip_prefix("  "))
+            .skip_while(|line| *line != "Commands:")
+            .skip(1)
+            .take_while(|line| !line.is_empty())
             .filter_map(|line| line.split_whitespace().next())
+            .filter(|verb| *verb != "help")
             .collect();
         assert_eq!(
             verbs,
             vec![
-                "init",
-                "use",
-                "context",
-                "pause",
-                "resume",
-                "retire",
-                "update",
-                "check",
-                "host",
-                "status",
-                "query",
-                "show",
-                "read",
-                "answer",
-                "send",
-                "build",
-                "test",
-                "replay",
-                "explore",
-                "upgrade",
-                "--version"
+                "init", "use", "context", "pause", "resume", "retire", "update", "check", "host",
+                "status", "query", "show", "read", "answer", "send", "build", "test", "replay",
+                "explore", "upgrade"
             ]
         );
     }

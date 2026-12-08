@@ -1,10 +1,10 @@
 use super::config_imports::parse_imports;
 use super::configuration::{ConfigFailure, require_named_export};
 use super::installation::{plugin_factory, verify_source};
-use super::refusal::{cli_refusal, render_refusal};
+use super::refusal::cli_refusal;
 use super::sdk::{add_sdk_types, is_sdk_specifier};
 use super::typescript::{TS_CONFIG, check_types};
-use super::{Streams, grant_for_path, req_flag_val};
+use super::{Streams, grant_for_path};
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
 use std::path::Path;
@@ -13,36 +13,26 @@ use telar_core::protocol::{Namespace, canonicalize_json, parse_exact_json, valid
 use telar_powers::process::ExitCode;
 
 const SCHEMA: &str = include_str!("../../../../../docs/design/telar.bundle.v1.schema.json");
-const USAGE: &str = "usage: telar build <module.mjs> <types.d.mts> [--out <dir>]";
 const SDK: &str = "telar/spec, telar/std and telar/scenario";
 const SDK_PACKAGE: &str = "@aitoroses/telar";
 const SDK_STAMP: &str = "// telar-sdk ";
 
+#[derive(clap::Args)]
 pub(super) struct BuildArgs {
+    #[arg(value_name = "MODULE.MJS", help = "The installation module")]
     module: String,
+    #[arg(
+        value_name = "TYPES.D.MTS",
+        help = "The installation's type declarations"
+    )]
     types: String,
+    #[arg(
+        long,
+        value_name = "DIR",
+        default_value = ".",
+        help = "Directory to write <name>.telar.json in"
+    )]
     out: String,
-}
-
-pub(super) fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
-    let mut paths = Vec::new();
-    let mut out = None;
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if arg == "--out" && out.is_none() {
-            out = Some(req_flag_val(&mut iter, "--out")?.to_owned());
-        } else if arg.starts_with('-') {
-            return Err(String::from(USAGE));
-        } else {
-            paths.push(arg.clone());
-        }
-    }
-    let [module, types] = <[String; 2]>::try_from(paths).map_err(|_paths| String::from(USAGE))?;
-    Ok(BuildArgs {
-        module,
-        types,
-        out: out.unwrap_or_else(|| String::from(".")),
-    })
 }
 
 pub(super) fn cmd_build(
@@ -54,10 +44,7 @@ pub(super) fn cmd_build(
             writeln!(streams.out, "BUILT {path}")?;
             Ok(ExitCode::SUCCESS)
         }
-        Err(refusal) => {
-            writeln!(streams.err, "{}", render_refusal(&refusal))?;
-            Ok(ExitCode::from(1))
-        }
+        Err(refusal) => streams.refused(&refusal),
     }
 }
 

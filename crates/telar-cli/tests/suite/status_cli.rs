@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use crate::support::Home;
+    use crate::support::parse_refusal;
     use assert_cmd::Command;
     use serde_json::Value;
     use std::collections::BTreeMap;
@@ -9,7 +10,7 @@ mod tests {
 
     fn refusal_code(cmd: &mut Command) -> String {
         let output = cmd.assert().failure().get_output().clone();
-        let refusal: Value = serde_json::from_slice(&output.stderr).unwrap();
+        let refusal = parse_refusal(&output.stdout);
         refusal["code"].as_str().unwrap().to_owned()
     }
 
@@ -132,9 +133,9 @@ mod tests {
     #[test]
     fn show_no_longer_runs_a_query() {
         let home = Home::checkable("status-show-query");
-        let out = home.telar().args(["show", "cases"]).assert().failure();
-        let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
-        assert!(stderr.contains("usage: telar show"), "{stderr}");
+        let out = home.telar().args(["show", "cases"]).assert().code(2);
+        let stdout = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+        assert!(stdout.contains("Usage: telar show"), "{stdout}");
     }
 
     #[test]

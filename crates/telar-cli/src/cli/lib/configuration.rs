@@ -8,7 +8,7 @@ use super::home::files_for_dir;
 use super::installation::{CONFIG, LoadedImport, plugin_factory, plugin_factory_with_transport};
 use super::js_transport::{JsFactory, JsTransport, WorldStubs, installation_capabilities};
 use super::observers::validate_observers_with_installation;
-use super::refusal::{cli_refusal, render_refusal};
+use super::refusal::cli_refusal;
 use super::release::CachePolicy;
 use super::runner_impl::validate_seating_with_installation;
 use super::seam_ids::{admit_installation_actions, admit_installation_upcasters, admit_seam_ids};
@@ -17,7 +17,6 @@ use core::str;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
 use telar_core::case::Refusal;
@@ -25,7 +24,7 @@ use telar_core::protocol::{
     InstallationSpec, Namespace, StoredInstallationSpec, parse_exact_json, sha256_bytes_hex,
 };
 use telar_js::VerifiedModule;
-use telar_powers::process::{CallDeadline, ExitCode};
+use telar_powers::process::CallDeadline;
 use telar_scenario::loader::LoadedScenario;
 use telar_scenario::plugin::{DeclaredPlugin, PluginSet, PluginTransport, StdioFrame};
 
@@ -73,20 +72,6 @@ pub(super) fn admit_config_for_host(dir: &Path) -> Result<HostAdmitted, Refusal>
         local_imports: admitted.local_imports,
         config_hash: admitted.config_hash,
     })
-}
-
-pub(super) fn refuse(
-    err: &mut impl Write,
-    code: &'static str,
-    message: &str,
-    fix: &'static str,
-) -> io::Result<ExitCode> {
-    refused(err, &cli_refusal(code, message, fix))
-}
-
-pub(super) fn refused(err: &mut impl Write, refusal: &Refusal) -> io::Result<ExitCode> {
-    writeln!(err, "{}", render_refusal(refusal))?;
-    Ok(ExitCode::from(1))
 }
 
 pub(super) fn require_named_export(

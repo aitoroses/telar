@@ -1,5 +1,6 @@
 mod adopt_cli;
 mod build_cli;
+mod clap_edge_proof;
 mod cli_apply;
 mod cli_configuration;
 mod cli_js_plugins;

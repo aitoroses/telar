@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::parse_refusal;
     use assert_cmd::Command;
     use serde_json::Value;
     use std::fs;
@@ -58,7 +59,7 @@ mod tests {
 
         fn refusal(&self) -> Value {
             let out = self.telar().arg("check").assert().code(1);
-            serde_json::from_slice(&out.get_output().stderr).unwrap()
+            parse_refusal(&out.get_output().stdout)
         }
     }
 

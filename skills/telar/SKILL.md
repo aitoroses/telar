@@ -97,7 +97,7 @@ The installation that `telar.config.ts` imports is the only plugin. A seat verb 
 
 ## Refusals
 
-A refusal exits 1 and prints `<CODE>: <detail>` on stderr. Field problems are the exception: `answer` prints `{"ok":false,"fields":[...]}` on stdout, each with `path`, `code`, `message` and `fix`. Fix each field and check again.
+A refusal exits 1 and prints `error: <message> (<CODE>)` on stdout, then `  try: <fix>` when it has a fix ([format](https://github.com/aitoroses/telar/blob/main/docs/reference/cli.md#output-refusals-and-exit-codes)). Field problems are the exception: `answer` prints `{"ok":false,"fields":[...]}` on stdout, each with `path`, `code`, `message` and `fix`. Fix each field and check again.
 
 | Code | Meaning | Do |
 |---|---|---|

@@ -1,6 +1,6 @@
 use super::context::Context;
 use super::home::{CliEnv, TRAIL_FILE};
-use super::refusal::{cli_refusal, render_refusal};
+use super::refusal::cli_refusal;
 use super::{Streams, default_evaluators, default_validators};
 use std::io::{self, Write};
 use telar_core::case::{Refusal, replay_from_store_with};
@@ -19,10 +19,7 @@ pub(super) fn cmd_replay<O: Write, E: Write>(
             writeln!(streams.out, "{line}")?;
             Ok(ExitCode::SUCCESS)
         }
-        Err(refusal) => {
-            writeln!(streams.err, "{}", render_refusal(&refusal))?;
-            Ok(ExitCode::from(1))
-        }
+        Err(refusal) => streams.refused(&refusal),
     }
 }
 

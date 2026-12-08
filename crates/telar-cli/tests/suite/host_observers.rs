@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::parse_refusal;
     use assert_cmd::Command;
     use rusqlite::Connection;
     use serde_json::{Value, json};
@@ -346,12 +347,9 @@ mod tests {
             .assert()
             .code(1)
             .get_output()
-            .stderr
+            .stdout
             .clone();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&err).unwrap()["code"],
-            "UNKNOWN_OBSERVER"
-        );
+        assert_eq!(parse_refusal(&err)["code"], "UNKNOWN_OBSERVER");
         let imp = "import { httpStatusObserver } from \"telar/std\";\n";
         fs::write(
             h.config_dir.join("installation.ts"),

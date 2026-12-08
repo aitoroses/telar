@@ -322,7 +322,7 @@ export const { declare, call } = demo;
             .arg("check")
             .assert()
             .code(1)
-            .stderr(contains("GRANT_REFUSED"));
+            .stdout(contains("GRANT_REFUSED"));
     }
 
     #[test]

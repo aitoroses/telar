@@ -60,7 +60,11 @@ mod tests {
     }
 
     fn listed(w: &World) -> Value {
-        let out = w.telar().args(["check", "--all"]).output().unwrap();
+        let out = w
+            .telar()
+            .args(["check", "--all", "--json"])
+            .output()
+            .unwrap();
         let report: Value = serde_json::from_slice(&out.stdout).unwrap();
         report["instances"]
             .as_array()
@@ -121,11 +125,14 @@ mod tests {
         fs::write(&w.fail, "end:thread-1\n").unwrap();
         let (code, out, err) = retire(&w, "acme");
         assert_eq!(code, 1, "{out}{err}");
-        assert_eq!(out, "PAUSED acme\nCLOSED s-000002\n");
+        assert!(
+            out.starts_with("PAUSED acme\nCLOSED s-000002\nerror: "),
+            "{out}"
+        );
         assert!(err.contains("seat s-000001"), "{err}");
         assert!(
-            err.contains("RETIRE_SEATS_OPEN") && err.contains("seats s-000001 of acme"),
-            "{err}"
+            out.contains("RETIRE_SEATS_OPEN") && out.contains("seats s-000001 of acme"),
+            "{out}"
         );
         assert_eq!(host_json(&w).unwrap()["paused"], json!(true));
         assert_eq!(archived(&w), Vec::<String>::new());
@@ -153,8 +160,8 @@ mod tests {
         let trail = w.xdg[1].join("telar/acme/trail.sqlite");
         let before = fs::read(&trail).unwrap();
         let (code, out, err) = retire(w, "acme");
-        assert_eq!((code, out.as_str()), (1, ""), "{err}");
-        assert!(err.contains("RETIRE_HOME_OVERLAP"), "{err}");
+        assert_eq!((code, err.as_str()), (1, ""), "{out}");
+        assert!(out.contains("RETIRE_HOME_OVERLAP"), "{out}");
         assert_eq!(host_json(w).unwrap().get("paused"), None);
         assert!(archived(w).is_empty() && ends(w).is_empty());
         assert_eq!(fs::read(&trail).unwrap(), before);
@@ -285,10 +292,10 @@ mod tests {
         fs::rename(&home, &real).unwrap();
         symlink(&real, &home).unwrap();
         let (code, out, err) = retire(&w, "acme");
-        assert_eq!((code, out.as_str()), (1, ""), "{err}");
+        assert_eq!((code, err.as_str()), (1, ""), "{out}");
         assert!(
-            err.contains("RETIRE_HOME_OVERLAP") && err.contains("is reached through a symlink"),
-            "{err}"
+            out.contains("RETIRE_HOME_OVERLAP") && out.contains("is reached through a symlink"),
+            "{out}"
         );
         assert!(
             fs::symlink_metadata(&home)
@@ -309,11 +316,11 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(seat.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&seat.stderr).contains("SEAT_VIEW_REFUSED"));
+        assert!(String::from_utf8_lossy(&seat.stdout).contains("SEAT_VIEW_REFUSED"));
 
-        let (code, _, err) = retire(&w, "nobody");
+        let (code, out, _) = retire(&w, "nobody");
         assert_eq!(code, 1);
-        assert!(err.contains("UNKNOWN_INSTANCE"), "{err}");
+        assert!(out.contains("UNKNOWN_INSTANCE"), "{out}");
 
         let lock = fs::OpenOptions::new()
             .create(true)
@@ -322,9 +329,9 @@ mod tests {
             .open(w.xdg[2].join("telar/acme/host.lock"))
             .unwrap();
         lock.lock().unwrap();
-        let (code, _, err) = retire(&w, "acme");
+        let (code, out, _) = retire(&w, "acme");
         assert_eq!(code, 1);
-        assert!(err.contains("HOST_RUNNING"), "{err}");
+        assert!(out.contains("HOST_RUNNING"), "{out}");
         drop(lock);
 
         assert_eq!(host_json(&w).unwrap().get("paused"), None);
