@@ -103,6 +103,12 @@ case "$1 $2" in
         ;;
       api\ */commits/main) cat "$state/main" ;;
       api\ */commits/*) cat "$state/parent.${2##*/}" ;;
+      api\ */contents/.release-please-manifest.json\?ref=*)
+        ref="${2##*?ref=}"
+        version="$(cat "$state/manifest.$ref")"
+        printf '{"." : "%s"}\n' "$version" | base64 | tr -d '\n'
+        printf '\n'
+        ;;
       *) echo "fake gh: unexpected call: $*" >&2; exit 2 ;;
     esac
     ;;
@@ -216,26 +222,42 @@ release_pr() {
   echo "$1" >"$state/main"
   echo "$pr_head" >"$state/head"
   echo "$pr_merge" >"$state/merged"
+  echo "$2" >"$state/manifest.$SHA"
+  echo "$3" >"$state/manifest.$pr_head"
   : >"$state/calls"
   : >"$work/summary"
   : >"$work/output"
-  PENDING="" PR='{"number":7}' GITHUB_OUTPUT="$work/output" "$merge" || fail "the merge step stopped with exit $?, after: $(calls)"
+  PENDING="" PR='{"number":7}' MAJOR_COMPAT="$4" GITHUB_OUTPUT="$work/output" "$merge" || fail "the merge step stopped with exit $?, after: $(calls)"
 }
 export SHA="$parent"
-release_pr "$SHA"
+release_pr "$SHA" 3.0.0 3.1.0 false
 [ "$(calls)" = "merge 7 $pr_head" ] ||
-  fail "J: an open release PR on unchanged main, want only a merge at its exact head, got: $(calls)"
+  fail "J: a minor release PR with MAJOR_COMPAT=false, want a merge at its exact head, got: $(calls)"
 [ "$(cat "$work/output")" = "commit=$pr_merge" ] ||
-  fail "J: a merged release PR, want commit=$pr_merge, got: $(cat "$work/output")"
+  fail "J: a merged minor release PR, want commit=$pr_merge, got: $(cat "$work/output")"
 [ -z "$(cat "$work/summary")" ] ||
-  fail "J: a merged release PR, want no summary, got: $(cat "$work/summary")"
-release_pr "$next"
+  fail "J: a merged minor release PR, want no summary, got: $(cat "$work/summary")"
+release_pr "$next" 3.0.0 3.1.0 true
 [ -z "$(calls)" ] ||
   fail "K: main moved past $SHA, want no merge, got: $(calls)"
 [ -z "$(cat "$work/output")" ] ||
   fail "K: main moved past $SHA, want no commit to cut, got: $(cat "$work/output")"
 [ "$(cat "$work/summary")" = "release: main moved past $SHA; the run for the newer head releases" ] ||
   fail "K: summary: $(cat "$work/summary")"
+release_pr "$SHA" 3.0.0 4.0.0 false
+[ -z "$(calls)" ] ||
+  fail "L: a major release PR with MAJOR_COMPAT=false, want no merge, got: $(calls)"
+[ -z "$(cat "$work/output")" ] ||
+  fail "L: a held major release PR, want no commit to cut, got: $(cat "$work/output")"
+[ "$(cat "$work/summary")" = "release: #7 bumps major 3.0.0 -> 4.0.0 and waits for downstream installation compatibility check on $pr_head" ] ||
+  fail "L: summary: $(cat "$work/summary")"
+release_pr "$SHA" 3.0.0 4.0.0 true
+[ "$(calls)" = "merge 7 $pr_head" ] ||
+  fail "M: a major release PR with MAJOR_COMPAT=true, want a merge at its exact head, got: $(calls)"
+[ "$(cat "$work/output")" = "commit=$pr_merge" ] ||
+  fail "M: a merged major release PR, want commit=$pr_merge, got: $(cat "$work/output")"
+[ -z "$(cat "$work/summary")" ] ||
+  fail "M: a merged major release PR, want no summary, got: $(cat "$work/summary")"
 
 rerun="$work/release-rerun.sh"
 {
@@ -333,4 +355,4 @@ order="$(yq -r '.jobs.release.steps[] | .id // .name' "$repo/.github/workflows/r
 [ "$order" = "Merge green workflow-opened PRs,rerun," ] ||
   fail "AB: a failed retry must not skip the merge of green workflow PRs, want step rerun after Merge green workflow-opened PRs, got: $order"
 
-echo "release cut: a tick dispatches a pending release once its parent's ci.yml is green, never on a pending or red parent, a running cut or a cut release, never deletes the cut ref of an overlapping or newer release, and a failed cleanup never blocks the dispatch; any open release PR merges directly at its exact head on unchanged main with no major hold or status calls, and skips when main moved past the verified commit; a release or workflow PR whose newest ci.yml run never started, whatever its conclusion, gets one rerun, or one ci.yml dispatch when GitHub refuses it or the run waits for approval (action_required), and stays red after that, and a retry that fails keeps the other PRs' retries and the merge of green workflow PRs and fails the step after them"
+echo "release cut: a tick dispatches a pending release once its parent's ci.yml is green, never on a pending or red parent, a running cut or a cut release, never deletes the cut ref of an overlapping or newer release, and a failed cleanup never blocks the dispatch; a minor release PR merges directly at its exact head even when MAJOR_COMPAT=false, a major release PR waits when MAJOR_COMPAT=false and merges when MAJOR_COMPAT=true, and any merge skips when main moved past the verified commit; a release or workflow PR whose newest ci.yml run never started, whatever its conclusion, gets one rerun, or one ci.yml dispatch when GitHub refuses it or the run waits for approval (action_required), and stays red after that, and a retry that fails keeps the other PRs' retries and the merge of green workflow PRs and fails the step after them"

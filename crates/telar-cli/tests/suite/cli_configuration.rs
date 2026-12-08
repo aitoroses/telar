@@ -436,4 +436,56 @@ export default cfg;
         let check = check_cmd.arg("check").assert().failure();
         assert_refusal(&check.get_output().stdout);
     }
+
+    #[test]
+    fn check_installation_compat_script_passes_valid_and_catches_removed_export() {
+        let dir = scratch("compat-script").unwrap();
+        let ok_file = dir.join("ok/installation.ts");
+        let bad_file = dir.join("bad/installation.ts");
+        let poison = dir.join("poison");
+        fs::create_dir_all(ok_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(bad_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(&poison).unwrap();
+        fs::write(&ok_file, EMBED_INSTALL_TS).unwrap();
+        let bad_source = EMBED_INSTALL_TS
+            .replace(
+                "withRungLabels } from \"telar/std\"",
+                "withRungLabels, removedExport } from \"telar/std\"",
+            )
+            .replace(
+                "const reviewerBase",
+                "const gone = removedExport;\nconst reviewerBase",
+            );
+        fs::write(&bad_file, bad_source).unwrap();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/check-installation-compat.sh");
+        let telar_bin = env!("CARGO_BIN_EXE_telar");
+
+        Command::new(&script)
+            .args([telar_bin, ok_file.to_str().unwrap()])
+            .env("HOME", &poison)
+            .env("XDG_CONFIG_HOME", poison.join("c"))
+            .env("XDG_STATE_HOME", poison.join("s"))
+            .env("XDG_DATA_HOME", poison.join("d"))
+            .env("XDG_CACHE_HOME", poison.join("k"))
+            .env("TELAR_SEAT", "telar/none")
+            .env("TELAR_INSTANCE", "none")
+            .assert()
+            .success()
+            .stdout(contains("CHECKED demo (1 scenarios, replay ok"));
+        assert_eq!(fs::read_dir(&poison).unwrap().count(), 0);
+
+        let bad_out = Command::new(&script)
+            .args([telar_bin, bad_file.to_str().unwrap()])
+            .assert()
+            .failure()
+            .get_output()
+            .clone();
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&bad_out.stdout),
+            String::from_utf8_lossy(&bad_out.stderr)
+        );
+        assert!(combined.contains("removedExport"), "{combined}");
+    }
 }
