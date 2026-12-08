@@ -1,0 +1,380 @@
+{
+  "format": "telar.scenario/1",
+  "id": "proof/c-000771/limit-lowered-direct",
+  "title": "A spec move that lowers the limit below the count lets the remedy step be answered without a failing attempt",
+  "spec": {
+    "format": "telar.spec/1",
+    "name": "proof-bound",
+    "schemas": {
+      "str": {
+        "kind": "string",
+        "nonEmpty": true
+      },
+      "data": {
+        "kind": "struct",
+        "fields": {
+          "head": {
+            "schema": {
+              "kind": "ref",
+              "schema": "str"
+            }
+          }
+        }
+      },
+      "ans": {
+        "kind": "union",
+        "tag": "_tag",
+        "variants": {
+          "Reopen": {
+            "kind": "struct",
+            "fields": {
+              "head": {
+                "schema": {
+                  "kind": "ref",
+                  "schema": "str"
+                }
+              }
+            }
+          },
+          "LoopEscalation": {
+            "kind": "struct",
+            "fields": {
+              "note": {
+                "schema": {
+                  "kind": "ref",
+                  "schema": "str"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "classes": {
+      "ops": {
+        "authorizedRoles": [
+          "lead"
+        ],
+        "requires": [],
+        "admitsImpossible": false
+      }
+    },
+    "roles": {
+      "lead": {
+        "view": "all"
+      }
+    },
+    "checks": {},
+    "actions": {},
+    "messages": {},
+    "root": "outcome",
+    "protocols": {
+      "outcome": {
+        "states": [
+          "working",
+          "escalated"
+        ],
+        "start": "working",
+        "final": [
+          "escalated"
+        ],
+        "data": "data",
+        "children": [],
+        "steps": [
+          {
+            "name": "reopen",
+            "from": "working",
+            "to": "working",
+            "bound": {
+              "max": 3,
+              "onLimit": "lead"
+            },
+            "needs": [
+              {
+                "kind": "answer",
+                "roles": [
+                  "lead"
+                ],
+                "shape": "ans",
+                "variants": [
+                  "Reopen"
+                ]
+              }
+            ],
+            "then": [
+              {
+                "kind": "record-data",
+                "mode": "set",
+                "targetField": "head",
+                "fromAnswerField": "head"
+              }
+            ]
+          },
+          {
+            "name": "loop-escalation",
+            "from": "working",
+            "to": "escalated",
+            "needs": [
+              {
+                "kind": "bound-reached",
+                "step": "reopen"
+              },
+              {
+                "kind": "answer",
+                "roles": [
+                  "lead"
+                ],
+                "shape": "ans",
+                "variants": [
+                  "LoopEscalation"
+                ]
+              }
+            ],
+            "then": []
+          }
+        ]
+      }
+    },
+    "roster": {
+      "bindings": {
+        "lead": {
+          "by": "all"
+        }
+      },
+      "seating": {},
+      "caps": {},
+      "grants": {}
+    }
+  },
+  "world": {},
+  "steps": [
+    {
+      "input": {
+        "kind": "open",
+        "protocol": "outcome",
+        "data": {
+          "head": "a"
+        },
+        "as": "p"
+      }
+    },
+    {
+      "input": {
+        "kind": "bind-seat",
+        "binding": "all",
+        "role": "lead",
+        "as": "lead"
+      }
+    },
+    {
+      "input": {
+        "kind": "answer",
+        "case": "$p",
+        "seat": "$lead",
+        "payload": {
+          "_tag": "Reopen",
+          "head": "a"
+        }
+      },
+      "expect": {
+        "result": {
+          "ok": true
+        }
+      }
+    },
+    {
+      "input": {
+        "kind": "answer",
+        "case": "$p",
+        "seat": "$lead",
+        "payload": {
+          "_tag": "Reopen",
+          "head": "a"
+        }
+      },
+      "expect": {
+        "result": {
+          "ok": true
+        }
+      }
+    },
+    {
+      "input": {
+        "kind": "adopt",
+        "spec": {
+          "format": "telar.spec/1",
+          "name": "proof-bound-next",
+          "schemas": {
+            "str": {
+              "kind": "string",
+              "nonEmpty": true
+            },
+            "data": {
+              "kind": "struct",
+              "fields": {
+                "head": {
+                  "schema": {
+                    "kind": "ref",
+                    "schema": "str"
+                  }
+                }
+              }
+            },
+            "ans": {
+              "kind": "union",
+              "tag": "_tag",
+              "variants": {
+                "Reopen": {
+                  "kind": "struct",
+                  "fields": {
+                    "head": {
+                      "schema": {
+                        "kind": "ref",
+                        "schema": "str"
+                      }
+                    }
+                  }
+                },
+                "LoopEscalation": {
+                  "kind": "struct",
+                  "fields": {
+                    "note": {
+                      "schema": {
+                        "kind": "ref",
+                        "schema": "str"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "classes": {
+            "ops": {
+              "authorizedRoles": [
+                "lead"
+              ],
+              "requires": [],
+              "admitsImpossible": false
+            }
+          },
+          "roles": {
+            "lead": {
+              "view": "all"
+            }
+          },
+          "checks": {},
+          "actions": {},
+          "messages": {},
+          "root": "outcome",
+          "protocols": {
+            "outcome": {
+              "states": [
+                "working",
+                "escalated"
+              ],
+              "start": "working",
+              "final": [
+                "escalated"
+              ],
+              "data": "data",
+              "children": [],
+              "steps": [
+                {
+                  "name": "reopen",
+                  "from": "working",
+                  "to": "working",
+                  "bound": {
+                    "max": 1,
+                    "onLimit": "lead"
+                  },
+                  "needs": [
+                    {
+                      "kind": "answer",
+                      "roles": [
+                        "lead"
+                      ],
+                      "shape": "ans",
+                      "variants": [
+                        "Reopen"
+                      ]
+                    }
+                  ],
+                  "then": [
+                    {
+                      "kind": "record-data",
+                      "mode": "set",
+                      "targetField": "head",
+                      "fromAnswerField": "head"
+                    }
+                  ]
+                },
+                {
+                  "name": "loop-escalation",
+                  "from": "working",
+                  "to": "escalated",
+                  "needs": [
+                    {
+                      "kind": "bound-reached",
+                      "step": "reopen"
+                    },
+                    {
+                      "kind": "answer",
+                      "roles": [
+                        "lead"
+                      ],
+                      "shape": "ans",
+                      "variants": [
+                        "LoopEscalation"
+                      ]
+                    }
+                  ],
+                  "then": []
+                }
+              ]
+            }
+          },
+          "roster": {
+            "bindings": {
+              "lead": {
+                "by": "all"
+              }
+            },
+            "seating": {},
+            "caps": {},
+            "grants": {}
+          }
+        }
+      },
+      "expect": {
+        "trail": {
+          "scope": "step",
+          "contains": [
+            {
+              "kind": "spec-adopted"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "input": {
+        "kind": "answer",
+        "case": "$p",
+        "seat": "$lead",
+        "payload": {
+          "_tag": "LoopEscalation",
+          "note": "limit"
+        }
+      },
+      "expect": {
+        "result": {
+          "ok": true
+        },
+        "states": {
+          "$p": "escalated"
+        }
+      }
+    }
+  ]
+}
