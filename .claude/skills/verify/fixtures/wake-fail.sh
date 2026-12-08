@@ -19,7 +19,8 @@ echo "error lines on passes 4-6: $(cat "$RUN"/pass[4-6].stderr | grep -c 'socket
 view sj | jq -r '"stuckSeats: \(.stuckSeats | length), seat: \(.stuckSeats[0].seat), thread: \(.stuckSeats[0].thread), error names the failure: \((.stuckSeats[0].error // "") | contains("socket gone"))"'
 $S in "$RUN" h st status | sed -n '/^stuck seats/,/^$/p' | grep -c 'socket gone' | sed 's/^/text rows under stuck seats with the error: /'
 $S in "$RUN" h st2 status | sed -n '/^working now/,/^$/p' | grep -c 's-000001' | sed 's/^/text rows under working now for the seat: /'
+before="$(view sj1 | jq -r '.stuckSeats | length')"
 echo '{"head":"abc"}' >"$SC/h/good.json"
 VERIFY_SEAT=fixture/s-000001 $S in "$RUN" h ans answer c-000001 good.json | grep -o 'ANSWER_RECORDED c-000001 s-000001'
 for i in 7 8; do quiet in "$RUN" h "pass$i" host --once; done
-view sj2 | jq -r '"stuckSeats after the work cleared: \(.stuckSeats | length)"'
+view sj2 | jq -r --arg before "$before" '"stuckSeats before: \($before), after the work cleared: \(.stuckSeats | length)"'
