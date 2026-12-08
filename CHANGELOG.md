@@ -1,5 +1,25 @@
 # Changelog
 
+## [2.0.0](https://github.com/aitoroses/telar/compare/v1.5.0...v2.0.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cli:** refusals move from stderr to stdout, usage errors exit 2, and check --all / query --all print text on a pipe unless --json is given.
+
+### Features
+
+* **cli:** clap edge with per-verb help, refusals on stdout and exit codes 0/1/2 ([#449](https://github.com/aitoroses/telar/issues/449)) ([28baa09](https://github.com/aitoroses/telar/commit/28baa0916de51691fabaaebf85675523d4b66c9c))
+* **cli:** telar-view, telar.case/1, telar case &lt;id&gt; and the home view ([#451](https://github.com/aitoroses/telar/issues/451)) ([1b935c5](https://github.com/aitoroses/telar/commit/1b935c57389eff2cb8f7dee0d961663f95fd53b7))
+* **runner:** wake input carries the seat's open debts, and telar status shows thread rotations ([#452](https://github.com/aitoroses/telar/issues/452)) ([d850b1b](https://github.com/aitoroses/telar/commit/d850b1bf4a8c2c7d8de7a1300a815dad21dc9c86))
+
+
+### Bug Fixes
+
+* **hygiene:** exclude the generated CHANGELOG.md from typos ([#455](https://github.com/aitoroses/telar/issues/455)) ([946a027](https://github.com/aitoroses/telar/commit/946a02749b190ac26cd00bcedc1ed308a42d86c2))
+* **release:** rerun a release or pin PR's CI once after a zero-job failure ([#453](https://github.com/aitoroses/telar/issues/453)) ([269ba86](https://github.com/aitoroses/telar/commit/269ba860899cb72325c9d9376635b9389be6dbcc))
+* **release:** retry a release or pin PR's CI once when its newest run never started, dispatching on action_required ([#454](https://github.com/aitoroses/telar/issues/454)) ([e10481f](https://github.com/aitoroses/telar/commit/e10481f33435aa517865acf7575fb25bddb22d77))
+
 ## [1.5.0](https://github.com/aitoroses/telar/compare/v1.4.0...v1.5.0) (2026-12-07)
 
 
