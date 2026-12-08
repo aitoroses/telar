@@ -731,6 +731,52 @@ mod tests {
     }
 
     #[test]
+    fn v3_3_0_trail_with_any_bound_reached_or_answer_replays_open_and_accepts_escalation() {
+        let store = fixture_store(include_str!(
+            "../fixtures/v3_3_0-any-bound-or-answer-trail.json"
+        ));
+        let replayed = replay_from_store(&store, &ValidatorRegistry::new()).unwrap();
+        let cid = CaseId::new("c-000001").unwrap();
+        assert_eq!(replayed.cases()[&cid].phase(), CasePhase::Open);
+        assert_eq!(
+            replayed.cases()[&cid].state(),
+            &StateName::new("working").unwrap()
+        );
+
+        let mut spec = parse_strict_json(SPEC).unwrap();
+        spec["protocols"]["outcome"]["steps"][2]["needs"] = json!([{
+            "kind": "any",
+            "of": [
+                { "kind": "bound-reached", "step": "reopen" },
+                { "kind": "answer", "roles": ["lead"], "shape": "parent-ans", "variants": ["LoopEscalation"] }
+            ]
+        }]);
+        let (mut eng, lead) = engine_for(&spec.to_string());
+        let live_cid = open_outcome(&mut eng, "h0");
+        reopen(&mut eng, &live_cid, &lead, "h1").unwrap();
+        reopen(&mut eng, &live_cid, &lead, "h2").unwrap();
+        assert_eq!(eng.snapshot(&live_cid).unwrap().phase(), CasePhase::Open);
+        replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+
+        ans(
+            &mut eng,
+            &live_cid,
+            &lead,
+            &[
+                ("_tag", json!("LoopEscalation")),
+                ("note", json!("answer-any")),
+            ],
+        )
+        .unwrap();
+        assert_eq!(eng.snapshot(&live_cid).unwrap().phase(), CasePhase::Closed);
+        assert_eq!(
+            eng.snapshot(&live_cid).unwrap().state(),
+            &StateName::new("escalated").unwrap()
+        );
+        replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+    }
+
+    #[test]
     fn pre_t6a_message_trail_replays_as_it_did() {
         let store = fixture_store(include_str!(
             "../fixtures/t6a-pre-delivery-message-trail.json"

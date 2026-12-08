@@ -1,7 +1,7 @@
 use super::answer::answer_instructions;
 use super::computed::eval_std_computed;
 use super::inbox::{SeatDelivery, SeatMessage, compute_seat_messages};
-use super::needs::{NeedInputs, UsedNeeds, eval_need};
+use super::needs::{BoundEval, NeedInputs, UsedNeeds, eval_need};
 use super::queries::{
     DebtReason, DebtSubject, Listing, OpenDebt, compute_seat_debts, compute_table_seat_view,
 };
@@ -432,6 +432,7 @@ fn brief_condition(
             let mut used = UsedNeeds::default();
             let inputs = NeedInputs {
                 computed: Some(computed),
+                bound_eval: BoundEval::Answer,
                 ..NeedInputs::default()
             };
             eval_need(

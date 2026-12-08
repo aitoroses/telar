@@ -3,7 +3,7 @@ use super::reducer::has_open_children;
 use super::steps::step_bound_blocked;
 use super::table_apply::resolve_args;
 use super::{
-    AnswerEvidence, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseTable,
+    AnswerEvidence, BatchAuthorization, BatchMessage, BoundRule, CasePhase, CaseRecord, CaseTable,
     ComputedHolds, ExactCheckArgs, ReplayError,
 };
 use crate::protocol::{
@@ -31,6 +31,13 @@ pub(super) enum ComputedOverlay<'a> {
 #[derive(Default, Clone, Copy)]
 pub(super) struct UsedNeeds(pub u8);
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum BoundEval {
+    #[default]
+    Automatic,
+    Answer,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct NeedInputs<'a> {
     pub answer: Option<&'a AnswerEvidence>,
@@ -38,6 +45,7 @@ pub(super) struct NeedInputs<'a> {
     pub message: Option<&'a BatchMessage>,
     pub computed: Option<&'a ComputedHolds>,
     pub possible_computed: Option<&'a PossibleComputed>,
+    pub bound_eval: BoundEval,
 }
 
 impl<'a> NeedInputs<'a> {
@@ -48,6 +56,10 @@ impl<'a> NeedInputs<'a> {
             None => {}
         }
         self
+    }
+
+    pub(super) const fn allows_bound_blocked(self) -> bool {
+        self.answer.is_some() || matches!(self.bound_eval, BoundEval::Answer)
     }
 }
 
@@ -129,7 +141,7 @@ pub(super) fn eval_need(
             (message_kind, from_roles),
             used,
         )),
-        NeedSpec::BoundReached { step } => Ok(bound_reached_met(proto, rec, step)),
+        NeedSpec::BoundReached { step } => Ok(bound_reached_met(proto, rec, step, inputs)),
         NeedSpec::CasesEnded { field } => Ok(cases_ended_met(table, rec, field)),
         NeedSpec::Parent(need) => Ok(parent_need_met(table, rec, need)),
     }
@@ -169,17 +181,42 @@ fn eval_any_need(
     ctx: (&ProtocolSpec, &StateName),
     of: &[NeedSpec],
     table: &CaseTable,
-    target: (&CaseId, NeedInputs<'_>),
+    target @ (_, inputs): (&CaseId, NeedInputs<'_>),
     used: &mut UsedNeeds,
 ) -> Result<bool, ReplayError> {
+    let mut fallback: Option<UsedNeeds> = None;
     for b in of {
+        if fallback.is_some() && !has_answer_need(b) {
+            continue;
+        }
         let mut branch = *used;
         if eval_need(ctx, b, table, target, &mut branch)? {
-            *used = branch;
-            return Ok(true);
+            if inputs.answer.is_none() || branch.0 & USED_ANS != 0 {
+                *used = branch;
+                return Ok(true);
+            }
+            fallback.get_or_insert(branch);
         }
     }
+    if let Some(first) = fallback {
+        *used = first;
+        return Ok(true);
+    }
     Ok(false)
+}
+
+fn has_answer_need(need: &NeedSpec) -> bool {
+    match need {
+        NeedSpec::Answer { .. } => true,
+        NeedSpec::Any { of } => of.iter().any(has_answer_need),
+        NeedSpec::Check { .. }
+        | NeedSpec::Authorization(_)
+        | NeedSpec::Children { .. }
+        | NeedSpec::Message { .. }
+        | NeedSpec::BoundReached { .. }
+        | NeedSpec::CasesEnded { .. }
+        | NeedSpec::Parent(_) => false,
+    }
 }
 
 type AnswerExpect<'a> = (
@@ -257,10 +294,29 @@ pub(super) fn bound_reached_marked(
         .is_some_and(|k| rec.reached_bounds.contains(&k))
 }
 
-pub(super) fn bound_reached_met(proto: &ProtocolSpec, rec: &CaseRecord, step: &StepName) -> bool {
+pub(super) fn bound_reached_met(
+    proto: &ProtocolSpec,
+    rec: &CaseRecord,
+    step: &StepName,
+    inputs: NeedInputs<'_>,
+) -> bool {
+    if inputs.allows_bound_blocked() {
+        return proto
+            .step_by_name(step)
+            .is_some_and(|s| bound_reached_marked(proto, rec, step) || step_bound_blocked(rec, s));
+    }
+    if rec.rules.bound_rule == BoundRule::Linked {
+        return bound_reached_marked(proto, rec, step);
+    }
     proto
         .step_by_name(step)
-        .is_some_and(|s| bound_reached_marked(proto, rec, step) || step_bound_blocked(rec, s))
+        .and_then(StepSpec::bound_key)
+        .is_some_and(|k| {
+            let c = rec.bound_counts.get(&k).copied().unwrap_or(0);
+            rec.effective_bounds
+                .get(&k)
+                .is_some_and(|lim| c >= lim.get())
+        })
 }
 
 pub(super) type ChildrenQuery<'a> = (
