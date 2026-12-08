@@ -21,6 +21,8 @@ export interface RunnerHolder {
   readonly account?: string | undefined;
   readonly runtime?: string | undefined;
   readonly thread?: string | undefined;
+  /** Thread rotations the runner made for this seat, as a decimal string such as `"3"`; `telar status` shows it. */
+  readonly rotations?: string | undefined;
   readonly ref?: never;
   readonly relayRefused?: never;
   readonly [key: string]: string | undefined;
@@ -58,9 +60,19 @@ export interface RunnerReport {
   readonly answers?: readonly RunnerAnswer[];
 }
 
+/** One debt the seat owes at this pass; `message` is set when the debt answers a message. */
+export interface RunnerDebt {
+  readonly case: string;
+  readonly role: string;
+  readonly shape: string;
+  readonly message?: string;
+}
+
 export interface RunnerWakeInput<Options = Readonly<Record<string, unknown>>> {
   readonly seat: RunnerSeatRef;
   readonly prompt: string;
+  /** The seat's waiting debts at this pass, the same set the prompt names; `[]` when none. */
+  readonly debts: readonly RunnerDebt[];
   readonly ref?: string;
   /** True when `ref` is given and the seat's told record from before this pass exists and is not Clear. Otherwise false. See docs/reference/runners.md. */
   readonly continuing: boolean;
@@ -209,6 +221,32 @@ function readSeatKey(raw: unknown): SeatKey {
   throw new RunnerError("INVALID_INPUT", `unknown seat.binding kind ${JSON.stringify(kind)}`);
 }
 
+function readDebt(raw: unknown): RunnerDebt {
+  if (
+    !isRec(raw) ||
+    typeof raw["case"] !== "string" ||
+    typeof raw["role"] !== "string" ||
+    typeof raw["shape"] !== "string" ||
+    (raw["message"] !== undefined && typeof raw["message"] !== "string")
+  ) {
+    throw new RunnerError("INVALID_INPUT", "runner:wake requires a debts array");
+  }
+  const message = raw["message"];
+  return {
+    case: raw["case"],
+    role: raw["role"],
+    shape: raw["shape"],
+    ...(message !== undefined ? { message } : {}),
+  };
+}
+
+function readDebts(raw: unknown): readonly RunnerDebt[] {
+  if (!Array.isArray(raw)) {
+    throw new RunnerError("INVALID_INPUT", "runner:wake requires a debts array");
+  }
+  return raw.map(readDebt);
+}
+
 function readSeatRef(raw: unknown): RunnerSeatRef {
   if (
     !isRec(raw) ||
@@ -308,6 +346,7 @@ export function defineRunner<const Id extends RunnerId, Options>(
         {
           seat: readSeatRef(args["seat"]),
           prompt: args["prompt"],
+          debts: readDebts(args["debts"]),
           ...(ref !== undefined ? { ref } : {}),
           continuing,
           options: validated.value,

@@ -192,7 +192,7 @@ function handleFakeRunner(req) {
     return { stdout: res.stdout };
   };
   if (req.point === "runner:wake") {
-    const env = { TELAR_SEAT: `${seat.installation}/${seat.seat}`, CONTINUING: `${typeof continuing}:${continuing}` };
+    const env = { TELAR_SEAT: `${seat.installation}/${seat.seat}`, CONTINUING: `${typeof continuing}:${continuing}`, DEBTS: JSON.stringify(req.args.debts) };
     if (ref) {
       const r = run(["tell", ref], prompt, env);
       return r.err || { type: "answer", id: req.id, value: { ref, state: "idle" } };
@@ -219,7 +219,8 @@ function handleFakeRunner(req) {
     const work = row.completedTurns > 0
       ? [{ id: `completedTurns:${row.completedTurns}`, startedAt: "2026-01-01T00:00:00.000Z", endedAt: "2026-01-01T00:00:01.000Z" }]
       : [];
-    return { type: "answer", id: req.id, value: { ref: row.id, state: row.status === "idle" ? "idle" : "working", work } };
+    const holder = typeof row.rotations === "string" ? { holder: { rotations: row.rotations } } : {};
+    return { type: "answer", id: req.id, value: { ref: row.id, state: row.status === "idle" ? "idle" : "working", work, ...holder } };
   }
   if (req.point === "runner:end") {
     const ended = run(["archive", ref]);
@@ -282,13 +283,13 @@ function handleFakeRunner(req) {
                 "    ;;\n",
                 "  spawn)\n",
                 "    title=\"$2\"; prompt=\"$(cat)\"\n",
-                "    printf 'SPAWN seat=%s continuing=%s title=%s prompt=%s\\n' \"${{TELAR_SEAT:-}}\" \"${{CONTINUING:-}}\" \"$title\" \"$(printf '%s' \"$prompt\" | tr '\\n' '|')\" >> \"$LOG\"\n",
+                "    printf 'SPAWN seat=%s continuing=%s debts=%s title=%s prompt=%s\\n' \"${{TELAR_SEAT:-}}\" \"${{CONTINUING:-}}\" \"${{DEBTS:-}}\" \"$title\" \"$(printf '%s' \"$prompt\" | tr '\\n' '|')\" >> \"$LOG\"\n",
                 "    printf '[{{\"id\":\"thread-1\",\"title\":\"%s\",\"status\":\"idle\",\"completedTurns\":0}}]\\n' \"$title\" > \"$STATE\"\n",
                 "    printf 'thread-1\\n'\n",
                 "    ;;\n",
                 "  tell)\n",
                 "    tid=\"$2\"; body=\"$(cat)\"\n",
-                "    printf 'TELL thread=%s seat=%s continuing=%s body=%s\\n' \"$tid\" \"${{TELAR_SEAT:-}}\" \"${{CONTINUING:-}}\" \"$(printf '%s' \"$body\" | tr '\\n' '|')\" >> \"$LOG\"\n",
+                "    printf 'TELL thread=%s seat=%s continuing=%s debts=%s body=%s\\n' \"$tid\" \"${{TELAR_SEAT:-}}\" \"${{CONTINUING:-}}\" \"${{DEBTS:-}}\" \"$(printf '%s' \"$body\" | tr '\\n' '|')\" >> \"$LOG\"\n",
                 "    ;;\n",
                 "  archive)\n",
                 "    printf 'ARCHIVE thread=%s\\n' \"$2\" >> \"$LOG\"\n",
@@ -363,6 +364,28 @@ export default {{
         fs::write(&world.state_file, format!("{json}\n")).unwrap();
     }
 
+    fn assert_wake_debts_match_prompt(line: &str, want: &Value) {
+        let raw = line
+            .split(" debts=")
+            .nth(1)
+            .and_then(|rest| rest.split(" title=").next())
+            .and_then(|rest| rest.split(" body=").next())
+            .unwrap_or_else(|| panic!("no debts in: {line}"));
+        let debts: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(&debts, want, "{line}");
+        let named = line.matches(" owes `").count();
+        assert_eq!(debts.as_array().unwrap().len(), named, "{line}");
+        for debt in debts.as_array().unwrap() {
+            let owed = format!(
+                "- {} owes `{}` on case {}",
+                debt["role"].as_str().unwrap(),
+                debt["shape"].as_str().unwrap(),
+                debt["case"].as_str().unwrap()
+            );
+            assert!(line.contains(&owed), "{owed} not in: {line}");
+        }
+    }
+
     fn tell_lines(world: &FakeWorld) -> Vec<String> {
         world
             .read_log()
@@ -387,6 +410,7 @@ export default {{
         drop(world.host_once());
         let tells = tell_lines(world);
         assert_eq!(tells.len(), 1);
+        assert_wake_debts_match_prompt(&tells[0], &worker_debt());
         assert!(tells[0].contains("your turn ended with this still owed"));
         assert!(
             tells[0].contains(" continuing=boolean:true "),
@@ -475,6 +499,49 @@ export default {{
         );
     }
 
+    fn worker_debt() -> Value {
+        json!([{"case": "c-000001", "role": "worker", "shape": "empty"}])
+    }
+
+    fn status_text(world: &FakeWorld) -> String {
+        let out = world.telar().arg("status").assert().code(0);
+        String::from_utf8(out.get_output().stdout.clone()).unwrap()
+    }
+
+    #[test]
+    fn status_shows_a_seat_rotations_in_text_and_json_only_when_its_runner_records_them() {
+        let world = FakeWorld::new("host-runner-rotations");
+        let runner_bin = write_fake_runner(&world);
+        let check_bin = write_fake_checker(&world);
+        write_runner_config(&world, &runner_bin, &check_bin);
+
+        let unrecorded = world.host_once();
+        assert_eq!(
+            unrecorded["seats"],
+            json!([{"seat": "s-000001", "role": "worker"}])
+        );
+        assert!(!status_text(&world).contains("rotated seats"));
+
+        let rows = json!([{
+            "id": "thread-1",
+            "title": "telar acme s-000001 · worker",
+            "status": "active",
+            "completedTurns": 0,
+            "rotations": "3",
+        }]);
+        fs::write(&world.state_file, format!("{rows}\n")).unwrap();
+        let recorded = world.host_once();
+        assert_eq!(
+            recorded["seats"],
+            json!([{"seat": "s-000001", "role": "worker", "rotations": 3}])
+        );
+        let text = status_text(&world);
+        assert!(
+            text.ends_with("rotated seats\n  worker  s-000001  3 rotations\n"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn outside_host_once_proves_h1_h2_h3_and_replays_incident_4_on_runner_world() {
         let world = FakeWorld::new("host-runner-outside");
@@ -495,6 +562,9 @@ export default {{
                 .exists()
         );
         assert_spawn_prompt_once(&world.read_log());
+        let log = world.read_log();
+        let spawn = log.lines().find(|l| l.starts_with("SPAWN ")).unwrap();
+        assert_wake_debts_match_prompt(spawn, &worker_debt());
         assert!(
             world
                 .read_log()
