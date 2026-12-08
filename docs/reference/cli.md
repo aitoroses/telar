@@ -11,11 +11,18 @@ The `telar` binary drives every [installation](../learn/01-why-telar.md#installa
 | `-V`, `-v`, `--version` | Alone | Prints `telar <version>` and exits `0`. |
 | `-h`, `--help`, `help [<verb>]` | Anywhere | Prints usage, flags with their defaults and examples, for telar or for one verb, and exits `0`. |
 
-Bare `telar` prints the help and exits `0`.
+Bare `telar` prints the home view and exits `0`: the path of the running binary, one sentence on what telar is, one line per instance, and three commands to run next. The instance line is the resolved instance ([Instance resolution](#instance-resolution)), or every registered instance when none resolves. It counts the open cases and the unseated debts the way [`telar status`](#telar-status) does, and says when the host last passed. `telar --help` prints the help.
+
+```text
+bin: /usr/local/bin/telar
+telar runs an installation: its host, its seats and its trail.
+acme: 3 open cases, 1 unseated debts, host last pass 2m ago
+next: telar status · telar case <id> · telar --help
+```
 
 ## Output, refusals and exit codes
 
-Every verb prints text on a terminal and on a pipe alike. `--json` selects JSON on the verbs that have it: `status`, `check --all` and `query`. A single-instance `query` and `show` print JSON without it.
+Every verb prints text on a terminal and on a pipe alike. `--json` selects JSON on the verbs that have it: `status`, `case`, `check --all` and `query`. A single-instance `query` and `show` print JSON without it.
 
 A refusal goes to stdout in the verb's format. Text is the message and its code, then the fix when it has one:
 
@@ -205,6 +212,50 @@ Each block has these lines, in this order:
 - `working now`: role, seat, case, protocol, state and time in state for each seat and case where any other seat owes a waiting debt that is not standing, then each such debt no seat owes, with `-` as the seat. `nothing` when there are none.
 
 The text view shows no seat holder field other than a stuck seat's thread. Awaited checks, open receipts and unread messages are only in `--json`. The text view reads only the trail, `telar.lock` and the home: it loads no installation module, so it never fetches an import or writes the release cache, and an instance with no trail yet shows empty sections. Refuses with `STATUS_NEEDS_HOST` (single-instance under `TELAR_SEAT`), `SEAT_VIEW_REFUSED`, `NO_TRAIL` (only with `--json`), `NO_INSTANCE`, `NO_CONFIG`, or `HOME_ERROR`. See [Debt](../learn/03-roles-seats-and-views.md#debt), [Seat](../learn/03-roles-seats-and-views.md#seat), and [View](../learn/03-roles-seats-and-views.md#view).
+
+### `telar case`
+
+```sh
+telar case <id> [--json]
+```
+
+Replays the trail read-only and prints one case: what it is, where it stands, what it waits on, the links its checks recorded, the time it spent in each state, the steps it took more than once, its children, its spec version and its data fields.
+
+```text
+c-000001 outcome checked since 4m ago · opened 9m ago
+outcome
+waiting on   owner unseated owes verdict since 4m ago
+time         open 5m checked 4m+
+children     c-000002 reading asked reader
+             c-000003 reading asked reader
+spec         28e0228aa82c
+fields       head
+```
+
+- The first line: case, protocol, state, when the case entered it, when it opened, and its parent when it has one.
+- The title: `<protocol> of <parent>`, or `<protocol>` for a root case.
+- `waiting on`: each waiting [debt](../learn/03-roles-seats-and-views.md#debt) with its role, the seat that owes it (`unseated` when none does) and its shape, or `nobody owes a debt`. A case that waits on a check owes no debt.
+- `links`, only when there are any: the `evidence.refs` of each check's latest `check-observed` fact, as check, kind, id and URL.
+- `time`: each state the case entered, in order, with how long it stayed. `+` marks the current state.
+- `repeated`, only when there are any: each step taken more than once, with its count.
+- `children`: case, protocol, state and the role of the first waiting debt of each child, or `none`.
+- `spec`: the case's spec version, and each move to another version with when it happened ([Case moves](trail.md#case-moves)).
+- `fields`: the case's data keys, or `none`.
+
+Hashes and commit ids show their first 12 characters. Times show how long ago they were. `--json` prints the `telar.case/1` document, where every value the text shows is whole: times are ISO-8601 UTC, durations are `durationMs`, and `titleSource` is `fallback`.
+
+```json
+{"format":"telar.case/1","case":"c-000002","protocol":"reading","state":"asked","stateSince":"2026-01-01T00:00:00Z","openedAt":"2026-01-01T00:00:00Z","parent":"c-000001","title":"reading of c-000001","titleSource":"fallback","waitingOn":[{"role":"reader","seat":"s-000002","shape":"verdict","since":"2026-01-01T00:00:00Z"}],"links":[],"time":[{"state":"open","from":"2026-01-01T00:00:00Z","durationMs":0,"current":false},{"state":"asked","from":"2026-01-01T00:00:00Z","durationMs":240000,"current":true}],"repeated":[],"children":[],"spec":{"version":"28e0228aa82c0cca030de89a9faf81039be5bcbb723f7c26bcc613baacc07cc9","moves":[]},"fields":[]}
+```
+
+An unknown id refuses with `NOT_FOUND`, and the fix names the nearest case id on the trail:
+
+```text
+error: no case c-00002 on this trail (case ids look like c-000001) (NOT_FOUND)
+  try: telar case c-000002
+```
+
+Refuses with `CASE_NEEDS_HOST` under `TELAR_SEAT`, `NO_TRAIL`, `TRAIL_ERROR`, `REPLAY_ERROR`, `NO_INSTANCE`, or `NO_CONFIG`.
 
 ### `telar query`
 

@@ -2,6 +2,7 @@ mod actions;
 mod args;
 mod build;
 mod case_moves;
+mod case_view;
 mod config;
 mod config_check;
 mod config_imports;
@@ -16,6 +17,7 @@ mod exe_watch;
 mod explore;
 mod files_bridge;
 mod home;
+mod home_view;
 mod host;
 mod host_openings;
 mod host_runner;
@@ -51,6 +53,7 @@ mod upgrade;
 
 use self::args::{Cli, Format, Verb};
 use self::build::{BuildArgs, cmd_build};
+use self::case_view::cmd_case;
 use self::config_check::{cmd_check_all, cmd_check_config};
 use self::config_init::cmd_init;
 use self::config_update::cmd_update;
@@ -61,6 +64,7 @@ use self::context::{
 use self::draft::{SeatAnswerArgs, cmd_answer};
 use self::explore::{ExploreArgs, cmd_explore};
 use self::home::{CliEnv, Terminal};
+use self::home_view::cmd_home;
 use self::host::{HostMode, cmd_host};
 use self::multi_host::cmd_host_all;
 use self::query::{QueryArgs, cmd_query, cmd_query_all};
@@ -102,7 +106,8 @@ pub(super) fn default_evaluators() -> EvaluatorRegistry {
 }
 
 enum Command {
-    Help,
+    Home,
+    Case { id: String, format: Format },
     Init(String),
     Use(String),
     Pause(Option<String>),
@@ -195,9 +200,10 @@ fn print_styled(styled: &StyledStr, terminal: Terminal, out: &mut impl Write) ->
 const fn format_of(command: &Command) -> Format {
     match command {
         Command::CheckAll { format }
+        | Command::Case { format, .. }
         | Command::Show(ShowArgs::Status { format } | ShowArgs::StatusAll { format }) => *format,
         Command::QueryAll(args) | Command::InConfig(ConfigVerb::Query(args)) => args.format(),
-        Command::Help
+        Command::Home
         | Command::Init(_)
         | Command::Use(_)
         | Command::Pause(_)
@@ -223,7 +229,7 @@ const fn format_of(command: &Command) -> Format {
 
 fn into_command(verb: Option<Verb>) -> Command {
     let Some(verb) = verb else {
-        return Command::Help;
+        return Command::Home;
     };
     let format = |json| if json { Format::Json } else { Format::Text };
     let host_mode = |once| if once { HostMode::Once } else { HostMode::Loop };
@@ -249,6 +255,10 @@ fn into_command(verb: Option<Verb>) -> Command {
         }),
         Verb::Query { all: true, query } => Command::QueryAll(query),
         Verb::Query { all: false, query } => Command::InConfig(ConfigVerb::Query(query)),
+        Verb::Case { id, json } => Command::Case {
+            id,
+            format: format(json),
+        },
         Verb::Show { seat } => Command::Show(ShowArgs::Show { seat }),
         Verb::Read { message, seat } => Command::Show(ShowArgs::Read { message, seat }),
         Verb::Answer(args) => Command::Answer(args.into_seat()),
@@ -271,14 +281,8 @@ fn dispatch<O: Write, E: Write>(
     }
     let command = fall_back_to_all(command, cli_env, streams.err)?;
     match command {
-        Command::Help => {
-            print_styled(
-                &Cli::command().render_long_help(),
-                cli_env.terminal,
-                streams.out,
-            )?;
-            Ok(ExitCode::SUCCESS)
-        }
+        Command::Home => cmd_home(cli_env, streams.out, streams.err),
+        Command::Case { id, format } => cmd_case(&id, format, cli_env, streams),
         Command::Init(source) => {
             let Some(cwd) = cli_env.cwd.as_deref() else {
                 return streams.refused(&cli_refusal(
@@ -353,7 +357,7 @@ fn authorize_seat_command(command: &Command, cli_env: &CliEnv) -> Result<(), Ref
     };
     let allowed = matches!(
         command,
-        Command::Help
+        Command::Home
             | Command::Show(ShowArgs::Status { .. })
             | Command::InConfig(ConfigVerb::Query(_) | ConfigVerb::Check)
             | Command::Pause(_)
@@ -425,7 +429,7 @@ fn validate_instance_flag_target(command: &Command) -> Result<(), String> {
         Command::Pause(Some(_)) | Command::Resume(Some(_)) => Err(String::from(
             "pass either -i <instance> or an instance argument, not both",
         )),
-        Command::Help
+        Command::Home
         | Command::Init(_)
         | Command::Use(_)
         | Command::Retire(_)
@@ -437,6 +441,7 @@ fn validate_instance_flag_target(command: &Command) -> Result<(), String> {
         | Command::Resume(None)
         | Command::Context
         | Command::Replay
+        | Command::Case { .. }
         | Command::Answer(_)
         | Command::Send(_)
         | Command::Show(ShowArgs::Show { .. } | ShowArgs::Read { .. } | ShowArgs::Status { .. })

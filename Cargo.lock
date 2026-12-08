@@ -1852,6 +1852,7 @@ dependencies = [
  "telar-scratch",
  "telar-std",
  "telar-store",
+ "telar-view",
  "terminal_size",
  "tsrs_compiler",
  "tsrs_core",
@@ -1944,6 +1945,20 @@ dependencies = [
  "telar-core",
  "telar-powers",
  "telar-scratch",
+]
+
+[[package]]
+name = "telar-view"
+version = "1.5.0"
+dependencies = [
+ "jiff",
+ "serde",
+ "serde_json",
+ "telar-core",
+ "telar-powers",
+ "telar-scenario",
+ "telar-scratch",
+ "telar-store",
 ]
 
 [[package]]

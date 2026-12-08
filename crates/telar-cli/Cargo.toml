@@ -28,6 +28,7 @@ telar-powers.workspace = true
 telar-scenario.workspace = true
 telar-std.workspace = true
 telar-store.workspace = true
+telar-view.workspace = true
 terminal_size.workspace = true
 tsrs_compiler.workspace = true
 tsrs_core.workspace = true

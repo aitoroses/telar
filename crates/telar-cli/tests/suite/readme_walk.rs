@@ -385,8 +385,8 @@ mod tests {
             verbs,
             vec![
                 "init", "use", "context", "pause", "resume", "retire", "update", "check", "host",
-                "status", "query", "show", "read", "answer", "send", "build", "test", "replay",
-                "explore", "upgrade"
+                "status", "query", "case", "show", "read", "answer", "send", "build", "test",
+                "replay", "explore", "upgrade"
             ]
         );
     }

@@ -179,6 +179,16 @@ pub(super) enum Verb {
         query: QueryArgs,
     },
     #[command(
+        about = "Show one case: title, state, what it waits on, links, time, children and spec",
+        after_help = "Examples:\n  telar case c-000001\n  telar case c-000001 --json\n  telar case c-000001 -i guild"
+    )]
+    Case {
+        #[arg(value_name = "ID", help = "The case id, such as c-000001")]
+        id: String,
+        #[arg(long, help = "Print the telar.case/1 document")]
+        json: bool,
+    },
+    #[command(
         about = "The seat's debts, cases and messages",
         after_help = "Examples:\n  telar show\n  telar show --seat s-000001"
     )]
