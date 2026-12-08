@@ -147,9 +147,9 @@
       }
     },
     "fields": {
-      "description": "The case's data keys, in data order.",
+      "description": "The case's data keys, in data order. A key may be empty, as the engine allows.",
       "type": "array",
-      "items": { "$ref": "#/$defs/nonEmptyString" }
+      "items": { "type": "string" }
     }
   },
   "$defs": {
