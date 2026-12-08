@@ -37,7 +37,10 @@ case "$1 $2" in
       *) exit 2 ;;
     esac
     ;;
-  "pr merge") echo "merge $3 $(flag --match-head-commit)" >>"$state/calls" ;;
+  "pr merge")
+    hook merge
+    echo "merge $3 $(flag --match-head-commit)" >>"$state/calls"
+    ;;
   "run list")
     case "$(flag --workflow)" in
       release.yml) branch="$(flag --branch)"; read_or "$state/active.${branch//\//_}" 0 ;;
@@ -96,8 +99,11 @@ case "$1 $2" in
         ;;
       api\ */compare/*)
         range="${2##*/}"
-        base="$(position "${range%...*}")"
-        head="$(position "${range#*...}")"
+        base_ref="${range%...*}"
+        head_ref="${range#*...}"
+        if [ "$head_ref" = main ] && [ -e "$state/main" ]; then head_ref="$(cat "$state/main")"; fi
+        base="$(position "$base_ref")"
+        head="$(position "$head_ref")"
         if [ -z "$base" ] || [ -z "$head" ]; then exit 1; fi
         if [ "$head" -gt "$base" ]; then echo ahead; elif [ "$head" -lt "$base" ]; then echo behind; else echo identical; fi
         ;;
@@ -137,6 +143,10 @@ fresh() {
   echo "$merge" >"$state/pending"
   echo "$parent" >"$state/parent.$merge"
   echo "$next_parent" >"$state/parent.$next"
+  echo 3.0.0 >"$state/manifest.$parent"
+  echo 3.1.0 >"$state/manifest.$merge"
+  echo 3.0.0 >"$state/manifest.$next_parent"
+  echo 3.1.0 >"$state/manifest.$next"
   echo "refs/heads/release-cut/$old" >"$state/refs"
 }
 tick() {
@@ -391,4 +401,74 @@ rel_sha="$(yq -r '.jobs.release.with.major_compat_sha' "$repo/.github/workflows/
 [[ "$rel_compat" == *"needs.check-guild.result == 'success'"* && "$rel_sha" == *"needs.check-guild.result == 'success'"* && "$rel_sha" == *"needs.check-guild.outputs.sha"* ]] ||
   fail "AC: failed check-guild must map to major_compat=false and empty major_compat_sha, got: $rel_compat / $rel_sha"
 
-echo "release cut: a tick dispatches a pending release once its parent's ci.yml is green, never on a pending or red parent, a running cut or a cut release, never deletes the cut ref of an overlapping or newer release, and a failed cleanup never blocks the dispatch; a minor release PR merges directly even when check-guild failed (MAJOR_COMPAT=false), a major release PR waits on MAJOR_COMPAT=false or a stale/missing assessed commit or mismatched PR parent and merges only when MAJOR_COMPAT=true pins main and the PR parent (or caller omits with:), jobs.release still runs on check-guild failure mapping missing evidence to false, and any merge skips when main moved past the verified commit; a release or workflow PR whose newest ci.yml run never started, whatever its conclusion, gets one rerun, or one ci.yml dispatch when GitHub refuses it or the run waits for approval (action_required), and stays red after that, and a retry that fails keeps the other PRs' retries and the merge of green workflow PRs and fails the step after them"
+head_step="$work/release-head.sh"
+{
+  printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail'
+  yq -r '.jobs.release.steps[] | select(.id == "head") | .run' "$repo/.github/workflows/release-pr.yml"
+} >"$head_step"
+chmod +x "$head_step"
+
+rm -rf "$state"
+mkdir "$state"
+printf '%s\n' "$old" "$parent" "$next" "$pr_merge" >"$state/order"
+echo "$parent" >"$state/main"
+echo "$pr_head" >"$state/head"
+echo "$pr_merge" >"$state/merged"
+echo 3.0.0 >"$state/manifest.$parent"
+echo 4.0.0 >"$state/manifest.$pr_head"
+echo 3.0.0 >"$state/manifest.$next"
+echo 4.0.0 >"$state/manifest.$pr_merge"
+echo "$parent" >"$state/parent.$pr_head"
+echo "$next" >"$state/parent.$pr_merge"
+echo success >"$state/ci.$next"
+echo "$pr_merge" >"$state/pending"
+echo "refs/heads/release-cut/$old" >"$state/refs"
+printf 'echo %s >"%s/main"\n' "$next" "$state" >"$state/before.merge"
+: >"$state/calls"
+: >"$work/summary"
+: >"$work/output"
+SHA="$parent" PENDING="" PR='{"number":7}' MAJOR_COMPAT=true MAJOR_COMPAT_SHA="$parent" GITHUB_OUTPUT="$work/output" "$merge" ||
+  fail "AD: merge step stopped with exit $?"
+[ "$(calls)" = "merge 7 $pr_head" ] || fail "AD: expected merge after race, got: $(calls)"
+[ "$(cat "$work/output")" = "commit=$pr_merge" ] || fail "AD: expected commit=$pr_merge, got: $(cat "$work/output")"
+[ "$(cat "$state/main")" = "$next" ] || fail "AD: expected main to advance during merge"
+: >"$state/calls"
+: >"$work/summary"
+MAJOR_COMPAT=true MAJOR_COMPAT_SHA="$parent" "$cut" "$pr_merge" || fail "AD: dispatch step stopped with exit $?"
+[ "$(dispatches)" = 0 ] || fail "AD: main advanced before merge so assessed commit $parent != cut commit $pr_merge; want no dispatch, got: $(calls)"
+[ "$(cat "$work/summary")" = "release: major 4.0.0 at $pr_merge waits for a guild compatibility check on that commit" ] ||
+  fail "AD: dispatch summary: $(cat "$work/summary")"
+: >"$work/summary"
+: >"$work/output"
+echo "$pr_merge" >"$state/main"
+SHA="$pr_merge" MAJOR_COMPAT=true MAJOR_COMPAT_SHA="$parent" GITHUB_OUTPUT="$work/output" "$head_step" ||
+  fail "AD: head step stopped with exit $?"
+[ "$(cat "$work/output")" = "cut=false" ] || fail "AD: stale assessed commit in head step, want cut=false, got: $(cat "$work/output")"
+[ "$(cat "$work/summary")" = "release: major 4.0.0 at $pr_merge waits for a guild compatibility check on that commit" ] ||
+  fail "AD: head summary: $(cat "$work/summary")"
+
+: >"$state/calls"
+: >"$work/summary"
+MAJOR_COMPAT=true MAJOR_COMPAT_SHA="$pr_merge" "$cut" "$pr_merge" || fail "AE: dispatch step stopped with exit $?"
+[ "$(calls | grep '^workflow run')" = "workflow run release.yml --ref release-cut/$pr_merge" ] ||
+  fail "AE: assessed commit equals cut commit $pr_merge, want dispatch, got: $(calls)"
+: >"$work/summary"
+: >"$work/output"
+SHA="$pr_merge" MAJOR_COMPAT=true MAJOR_COMPAT_SHA="$pr_merge" GITHUB_OUTPUT="$work/output" "$head_step" ||
+  fail "AE: head step stopped with exit $?"
+[ "$(cat "$work/output")" = "cut=true" ] || fail "AE: assessed commit equals cut commit in head step, want cut=true, got: $(cat "$work/output")"
+
+echo 3.1.0 >"$state/manifest.$pr_merge"
+echo 0 >"$state/active.release-cut_$pr_merge"
+: >"$state/calls"
+: >"$work/summary"
+MAJOR_COMPAT="" MAJOR_COMPAT_SHA="" "$cut" "$pr_merge" || fail "AF: minor dispatch stopped with exit $?"
+[ "$(calls | grep '^workflow run')" = "workflow run release.yml --ref release-cut/$pr_merge" ] ||
+  fail "AF: minor cut with no assessment, want dispatch, got: $(calls)"
+: >"$work/summary"
+: >"$work/output"
+SHA="$pr_merge" MAJOR_COMPAT="" MAJOR_COMPAT_SHA="" GITHUB_OUTPUT="$work/output" "$head_step" ||
+  fail "AF: minor head step stopped with exit $?"
+[ "$(cat "$work/output")" = "cut=true" ] || fail "AF: minor head step with no assessment, want cut=true, got: $(cat "$work/output")"
+
+echo "release cut: a tick dispatches a pending release once its parent's ci.yml is green, never on a pending or red parent, a running cut or a cut release, never deletes the cut ref of an overlapping or newer release, and a failed cleanup never blocks the dispatch; minor cuts dispatch and cut with no assessment, major cuts wait in both dispatch and head unless MAJOR_COMPAT=true pins the exact cut commit (even when main advances after the merge-step read), merge-time holds remain as an early signal, jobs.release still runs on check-guild failure mapping missing evidence to false, and any merge skips when main moved past the verified commit; a release or workflow PR whose newest ci.yml run never started, whatever its conclusion, gets one rerun, or one ci.yml dispatch when GitHub refuses it or the run waits for approval (action_required), and stays red after that, and a retry that fails keeps the other PRs' retries and the merge of green workflow PRs and fails the step after them"

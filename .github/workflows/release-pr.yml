@@ -133,6 +133,8 @@ jobs:
         if: steps.merge.outputs.commit
         env:
           COMMIT: ${{ steps.merge.outputs.commit }}
+          MAJOR_COMPAT: ${{ inputs.major_compat }}
+          MAJOR_COMPAT_SHA: ${{ inputs.major_compat_sha }}
         run: |
           pending() {
             gh pr list --repo "$GITHUB_REPOSITORY" --state merged --base main --label 'autorelease: pending' --json mergeCommit --jq '.[].mergeCommit.oid'
@@ -174,6 +176,14 @@ jobs:
           if ! grep -qxF "$commit" <<<"$(pending)"; then
             echo "release: $commit is no longer the merge of a pending release PR; nothing is dispatched" >>"$GITHUB_STEP_SUMMARY"
             exit 0
+          fi
+          if [ "${MAJOR_COMPAT_SHA:-}" != unchecked ]; then
+            cur="$(gh api "repos/$GITHUB_REPOSITORY/contents/.release-please-manifest.json?ref=$parent" --jq .content | base64 -d | jq -r '."."')"
+            next="$(gh api "repos/$GITHUB_REPOSITORY/contents/.release-please-manifest.json?ref=$commit" --jq .content | base64 -d | jq -r '."."')"
+            if [ "${next%%.*}" -gt "${cur%%.*}" ] && { [ "${MAJOR_COMPAT:-}" != true ] || [ "${MAJOR_COMPAT_SHA:-}" != "$commit" ]; }; then
+              echo "release: major $next at $commit waits for a guild compatibility check on that commit" >>"$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
           fi
           gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$ref"
           echo "release: dispatched the cut of $commit on $ref" >>"$GITHUB_STEP_SUMMARY"
@@ -234,6 +244,9 @@ jobs:
       - id: head
         name: Check this commit is the merge commit of the pending release PR, on main, with ci.yml green on its first parent
         if: github.event_name == 'workflow_dispatch'
+        env:
+          MAJOR_COMPAT: ${{ inputs.major_compat }}
+          MAJOR_COMPAT_SHA: ${{ inputs.major_compat_sha }}
         run: |
           pending="$(gh pr list --repo "$GITHUB_REPOSITORY" --state merged --base main --label 'autorelease: pending' --json mergeCommit --jq '.[].mergeCommit.oid')"
           on_main="$(gh api "repos/$GITHUB_REPOSITORY/compare/$SHA...main" --jq .status)"
@@ -241,6 +254,15 @@ jobs:
           ci="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$parent" --branch main --json conclusion --jq '.[0].conclusion // empty')"
           cut=false
           if grep -qxF "$SHA" <<<"$pending" && { [ "$on_main" = identical ] || [ "$on_main" = ahead ]; } && [ "$ci" = success ]; then
+            if [ "${MAJOR_COMPAT_SHA:-}" != unchecked ]; then
+              cur="$(gh api "repos/$GITHUB_REPOSITORY/contents/.release-please-manifest.json?ref=$parent" --jq .content | base64 -d | jq -r '."."')"
+              next="$(gh api "repos/$GITHUB_REPOSITORY/contents/.release-please-manifest.json?ref=$SHA" --jq .content | base64 -d | jq -r '."."')"
+              if [ "${next%%.*}" -gt "${cur%%.*}" ] && { [ "${MAJOR_COMPAT:-}" != true ] || [ "${MAJOR_COMPAT_SHA:-}" != "$SHA" ]; }; then
+                echo "release: major $next at $SHA waits for a guild compatibility check on that commit" >>"$GITHUB_STEP_SUMMARY"
+                echo "cut=false" >>"$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
             cut=true
           else
             echo "release: $SHA is not a pending release merge on main with green ci.yml on its parent; nothing is cut" >>"$GITHUB_STEP_SUMMARY"
