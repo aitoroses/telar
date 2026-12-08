@@ -452,6 +452,30 @@ mod tests {
             .unwrap()
     }
 
+    fn find_child_ended(entries: &[StoredEntry], target_child: &CaseId) -> usize {
+        entries
+            .iter()
+            .position(|e| {
+                matches!(
+                    e.clone().check().unwrap().fact(),
+                    Fact::ChildEnded { child_case_id, .. } if child_case_id == target_child
+                )
+            })
+            .unwrap()
+    }
+
+    fn find_closed(entries: &[StoredEntry], target: &CaseId) -> usize {
+        entries
+            .iter()
+            .position(|e| {
+                matches!(
+                    e.clone().check().unwrap().fact(),
+                    Fact::CaseClosed { case_id, .. } if case_id == target
+                )
+            })
+            .unwrap()
+    }
+
     #[test]
     fn replay_rejects_missing_reordered_or_altered_cancel_children_forgeries() {
         let then = json!([{"kind": "cancel-children", "reason": {"$literal": "expected"}}]);
@@ -489,6 +513,36 @@ mod tests {
         assert!(
             matches!(err_order, ReplayError::InvalidCancel { .. }),
             "{err_order:?}"
+        );
+    }
+
+    #[test]
+    fn replay_rejects_child_ended_moved_after_parent_close_or_cancel() {
+        let then = json!([{"kind": "cancel-children", "reason": {"$literal": "expected"}}]);
+        let mut w = World::new(&withdraw_with("withdrawn", &then, StepKind::Required));
+        let root = w.open_outcome("root");
+        let consult = opened_id(&w.answer(&root, &data(&[("_tag", json!("Consult"))])));
+        let esc = opened_id(&w.answer(&consult, &data(&[("_tag", json!("Escalate"))])));
+        w.answer(&root, &withdraw_payload("r"));
+        let err_after_close = replay_forged(&w, |entries| {
+            let p_end = find_child_ended(entries, &consult);
+            let ended = entries.remove(p_end);
+            let p_close = find_closed(entries, &root);
+            entries.insert(p_close.saturating_add(1), ended);
+        });
+        assert!(
+            matches!(err_after_close, ReplayError::InvalidClose { .. }),
+            "{err_after_close:?}"
+        );
+        let err_after_cancel = replay_forged(&w, |entries| {
+            let p_end = find_child_ended(entries, &esc);
+            let ended = entries.remove(p_end);
+            let p_con = find_cancel(entries, &consult);
+            entries.insert(p_con.saturating_add(1), ended);
+        });
+        assert!(
+            matches!(err_after_cancel, ReplayError::InvalidCancel { .. }),
+            "{err_after_cancel:?}"
         );
     }
 }

@@ -339,6 +339,12 @@ pub(in crate::case) enum PendingEffect {
         child_case_id: CaseId,
         reason: NonEmptyString,
     },
+    CancelChildEnded {
+        owner_case_id: CaseId,
+        parent_case_id: CaseId,
+        child_case_id: CaseId,
+        protocol: ProtocolName,
+    },
 }
 
 impl PendingEffect {
@@ -350,7 +356,8 @@ impl PendingEffect {
             | Self::MissOpenRefused { case_id, .. }
             | Self::CallAction { case_id, .. } => case_id,
             Self::OpenChild { parent_case_id, .. } => parent_case_id,
-            Self::CancelChild { owner_case_id, .. } => owner_case_id,
+            Self::CancelChild { owner_case_id, .. }
+            | Self::CancelChildEnded { owner_case_id, .. } => owner_case_id,
         }
     }
 }

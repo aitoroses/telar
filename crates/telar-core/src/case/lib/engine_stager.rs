@@ -179,74 +179,25 @@ impl<'a> Stager<'a> {
         staged: &mut StagedBatch,
     ) -> Result<(), EngineError> {
         while let Some(effect) = staged.table.pending_effects.front().cloned() {
-            self.stage_pending_effect(staged, effect)?;
-        }
-        Ok(())
-    }
-
-    fn stage_pending_effect(
-        &mut self,
-        staged: &mut StagedBatch,
-        effect: PendingEffect,
-    ) -> Result<(), EngineError> {
-        if let PendingEffect::CancelChild {
-            child_case_id,
-            reason,
-            ..
-        } = effect
-        {
-            return self.stage_cancel_child(staged, child_case_id, reason);
-        }
-        let effect_cases = match &effect {
-            PendingEffect::OpenChild { spec_version, .. }
-            | PendingEffect::OpenForMiss { spec_version, .. } => {
-                self.artifacts.get(spec_version).unwrap_or(self.cases)
-            }
-            PendingEffect::RecordData { .. }
-            | PendingEffect::EmitMessage { .. }
-            | PendingEffect::MissOpenRefused { .. }
-            | PendingEffect::CallAction { .. }
-            | PendingEffect::CancelChild { .. } => staged
-                .table
-                .cases
-                .get(effect.owner_case_id())
-                .and_then(|rec| self.artifacts.get(rec.snapshot.spec_version()))
-                .unwrap_or(self.cases),
-        };
-        let (method, fact) = pending_effect_to_fact(effect, staged, effect_cases);
-        self.stage(staged, method, fact)
-    }
-
-    fn stage_cancel_child(
-        &mut self,
-        staged: &mut StagedBatch,
-        child_case_id: CaseId,
-        reason: NonEmptyString,
-    ) -> Result<(), EngineError> {
-        let meta = staged
-            .table
-            .cases
-            .get(&child_case_id)
-            .map(|r| (r.snapshot.parent().cloned(), r.snapshot.protocol().clone()));
-        self.stage(
-            staged,
-            "effect:cancel-children",
-            Fact::CaseCancelled {
-                case_id: child_case_id.clone(),
-                reason,
-            },
-        )?;
-        if let Some((Some(pid), protocol)) = meta {
-            self.stage(
-                staged,
-                "child-ended",
-                Fact::ChildEnded {
-                    parent_case_id: pid,
-                    child_case_id,
-                    protocol,
-                    outcome: ChildEndOutcome::Cancelled,
-                },
-            )?;
+            let effect_cases = match &effect {
+                PendingEffect::OpenChild { spec_version, .. }
+                | PendingEffect::OpenForMiss { spec_version, .. } => {
+                    self.artifacts.get(spec_version).unwrap_or(self.cases)
+                }
+                PendingEffect::RecordData { .. }
+                | PendingEffect::EmitMessage { .. }
+                | PendingEffect::MissOpenRefused { .. }
+                | PendingEffect::CallAction { .. }
+                | PendingEffect::CancelChild { .. }
+                | PendingEffect::CancelChildEnded { .. } => staged
+                    .table
+                    .cases
+                    .get(effect.owner_case_id())
+                    .and_then(|rec| self.artifacts.get(rec.snapshot.spec_version()))
+                    .unwrap_or(self.cases),
+            };
+            let (method, fact) = pending_effect_to_fact(effect, staged, effect_cases);
+            self.stage(staged, method, fact)?;
         }
         Ok(())
     }
@@ -701,6 +652,20 @@ fn pending_effect_to_fact(
             Fact::CaseCancelled {
                 case_id: child_case_id,
                 reason,
+            },
+        ),
+        PendingEffect::CancelChildEnded {
+            parent_case_id,
+            child_case_id,
+            protocol,
+            ..
+        } => (
+            "child-ended",
+            Fact::ChildEnded {
+                parent_case_id,
+                child_case_id,
+                protocol,
+                outcome: ChildEndOutcome::Cancelled,
             },
         ),
     }

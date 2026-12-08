@@ -541,12 +541,7 @@ fn apply_check_observed(
     Ok(())
 }
 
-fn apply_case_closed(
-    table: &mut CaseTable,
-    spec: &CasesSpec,
-    case_id: &CaseId,
-    state: &StateName,
-) -> Result<(), ReplayError> {
+fn ensure_close_pending_clear(table: &CaseTable, case_id: &CaseId) -> Result<(), ReplayError> {
     if table
         .pending_effects
         .iter()
@@ -557,6 +552,26 @@ fn apply_case_closed(
             reason: String::from("pending step effects remain"),
         });
     }
+    if table
+        .pending_child_ended
+        .values()
+        .any(|(pid, _, _)| pid == case_id)
+    {
+        return Err(ReplayError::InvalidClose {
+            case_id: case_id.as_str().to_owned(),
+            reason: String::from("pending child-ended notifications remain"),
+        });
+    }
+    Ok(())
+}
+
+fn apply_case_closed(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    case_id: &CaseId,
+    state: &StateName,
+) -> Result<(), ReplayError> {
+    ensure_close_pending_clear(table, case_id)?;
     let has_open = table
         .cases
         .get(case_id)
@@ -601,26 +616,51 @@ fn consume_pending_cancel(
     table: &mut CaseTable,
     case_id: &CaseId,
     reason: &str,
-) -> Result<(), ReplayError> {
+) -> Result<Option<CaseId>, ReplayError> {
     if table.pending_effects.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    let matched = matches!(
-        table.pending_effects.front(),
-        Some(PendingEffect::CancelChild {
-            child_case_id,
-            reason: expected,
-            ..
-        }) if child_case_id == case_id && expected.as_str() == reason
-    );
-    if !matched {
+    let Some(PendingEffect::CancelChild {
+        owner_case_id,
+        child_case_id,
+        reason: expected,
+    }) = table.pending_effects.front()
+    else {
+        return Err(ReplayError::InvalidCancel {
+            case_id: case_id.as_str().to_owned(),
+            reason: String::from("case-cancelled does not match pending effect"),
+        });
+    };
+    if child_case_id != case_id || expected.as_str() != reason {
         return Err(ReplayError::InvalidCancel {
             case_id: case_id.as_str().to_owned(),
             reason: String::from("case-cancelled does not match pending effect"),
         });
     }
+    let owner = owner_case_id.clone();
     table.pending_effects.pop_front();
-    Ok(())
+    Ok(Some(owner))
+}
+
+fn queue_cancelled_child_ended(
+    table: &mut CaseTable,
+    (case_id, pid, proto): (&CaseId, CaseId, ProtocolName),
+    cancel_owner: Option<CaseId>,
+) {
+    table.pending_child_ended.insert(
+        case_id.clone(),
+        (pid.clone(), proto.clone(), ChildEndOutcome::Cancelled),
+    );
+    if let Some(owner_case_id) = cancel_owner {
+        table
+            .pending_effects
+            .push_front(PendingEffect::CancelChildEnded {
+                owner_case_id,
+                parent_case_id: pid,
+                child_case_id: case_id.clone(),
+                protocol: proto,
+            });
+    }
 }
 
 fn apply_case_cancelled(
@@ -633,7 +673,7 @@ fn apply_case_cancelled(
         case_id: case_id.as_str().to_owned(),
         reason: msg,
     };
-    consume_pending_cancel(table, case_id, reason)?;
+    let cancel_owner = consume_pending_cancel(table, case_id, reason)?;
     let has_open = table
         .cases
         .get(case_id)
@@ -668,9 +708,7 @@ fn apply_case_cancelled(
     record.pending_bound = None;
     if let Some(pid) = record.snapshot.parent.clone() {
         let proto = record.snapshot.protocol.clone();
-        table
-            .pending_child_ended
-            .insert(case_id.clone(), (pid, proto, ChildEndOutcome::Cancelled));
+        queue_cancelled_child_ended(table, (case_id, pid, proto), cancel_owner);
     }
     Ok(())
 }
