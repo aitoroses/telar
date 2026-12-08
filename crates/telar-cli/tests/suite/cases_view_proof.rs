@@ -3,7 +3,7 @@ mod tests {
     use crate::support::Home;
     use serde_json::{Value, json};
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/show");
 
@@ -55,9 +55,50 @@ mod tests {
         let fields = run(&home, &["cases", "--fields", "case,title", "--json"]);
         assert_eq!(fields.code, Some(0), "{}", fields.stderr);
         let fdoc: Value = serde_json::from_str(&fields.stdout).unwrap();
+        assert!(fdoc.get("format").is_none(), "{}", fields.stdout);
+        assert_eq!(fdoc["fields"], json!(["case", "title"]));
         let row = fdoc["rows"][0].as_object().unwrap();
         assert_eq!(row.len(), 2);
         assert!(row.contains_key("case") && row.contains_key("title"));
+    }
+
+    #[test]
+    fn cases_fields_validate_before_filtering_empty_results() {
+        let home = base("cases-cli-empty-fields");
+        let empty_field = run(
+            &home,
+            &["cases", "--since", "2999-01-01", "--fields", "case,head"],
+        );
+        assert_eq!(empty_field.code, Some(0), "{}", empty_field.stdout);
+        assert!(empty_field.stdout.contains("No matching cases."));
+        let empty_json = run(
+            &home,
+            &[
+                "cases",
+                "--since",
+                "2999-01-01",
+                "--fields",
+                "case,head",
+                "--json",
+            ],
+        );
+        assert_eq!(empty_json.code, Some(0), "{}", empty_json.stdout);
+        assert_eq!(
+            serde_json::from_str::<Value>(&empty_json.stdout).unwrap(),
+            json!({ "fields": ["case", "head"], "rows": [] })
+        );
+        let bad_empty = run(
+            &home,
+            &[
+                "cases",
+                "--since",
+                "2999-01-01",
+                "--fields",
+                "case,nonesuch",
+            ],
+        );
+        assert_eq!(bad_empty.code, Some(1), "{}", bad_empty.stdout);
+        assert!(bad_empty.stdout.contains("UNKNOWN_FIELD"));
     }
 
     #[test]
@@ -123,11 +164,23 @@ mod tests {
                 .unwrap()
                 .contains("NOT_FOUND")
         );
+
+        let hidden_seat = home
+            .seat("s-000002")
+            .args(["cases", "--waiting-on", "s-000003"])
+            .output()
+            .unwrap();
+        assert_eq!(hidden_seat.status.code(), Some(1));
+        let hs_out = String::from_utf8(hidden_seat.stdout).unwrap();
+        assert!(hs_out.contains("UNKNOWN_WAITING_ON"), "{hs_out}");
+        assert!(
+            !hs_out.contains("try: telar cases --waiting-on s-000003"),
+            "{hs_out}"
+        );
     }
 
-    #[test]
-    fn cases_multi_instance_fallback_qualifies_ids() {
-        let home = base("cases-cli-multi");
+    fn two_instances(tag: &str) -> (Home, PathBuf) {
+        let home = base(tag);
         let beta_cfg = home.root.join("beta");
         fs::create_dir_all(&beta_cfg).unwrap();
         let beta_host = home.root.join("xdg-config/telar/beta");
@@ -141,9 +194,14 @@ mod tests {
         let beta_trail = home.root.join("xdg-data/telar/beta/trail.sqlite");
         fs::create_dir_all(beta_trail.parent().unwrap()).unwrap();
         fs::copy(home.trail(), &beta_trail).unwrap();
-
         let outside = home.root.join("outside");
         fs::create_dir_all(&outside).unwrap();
+        (home, outside)
+    }
+
+    #[test]
+    fn cases_multi_instance_fallback_qualifies_ids() {
+        let (home, outside) = two_instances("cases-cli-multi");
         let multi = home
             .telar()
             .current_dir(&outside)
@@ -158,5 +216,54 @@ mod tests {
             "{stdout}"
         );
         assert!(stderr.contains("no instance chosen"), "{stderr}");
+
+        let amb = home
+            .telar()
+            .current_dir(&outside)
+            .args(["cases", "--under", "c-000001"])
+            .output()
+            .unwrap();
+        assert_eq!(amb.status.code(), Some(1));
+        let amb_out = String::from_utf8(amb.stdout).unwrap();
+        assert!(
+            amb_out.contains("AMBIGUOUS_CASE")
+                && amb_out.contains("beta/c-000001")
+                && amb_out.contains("fixture/c-000001"),
+            "{amb_out}"
+        );
+    }
+
+    #[test]
+    fn cases_single_instance_escape_keeps_instance_flag() {
+        let (home, outside) = two_instances("cases-cli-escape");
+        let scoped = home
+            .telar()
+            .current_dir(&outside)
+            .args([
+                "-i", "fixture", "cases", "--all", "--flat", "--limit", "1", "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(scoped.status.success());
+        let sdoc: Value = serde_json::from_slice(&scoped.stdout).unwrap();
+        let cmd = sdoc["overflow"]["command"].as_str().unwrap();
+        assert!(cmd.contains("-i fixture"), "{cmd}");
+        let args: Vec<&str> = cmd
+            .strip_prefix("telar ")
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        let replay = home
+            .telar()
+            .current_dir(&outside)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(replay.status.success());
+        let replay_out = String::from_utf8(replay.stdout).unwrap();
+        assert!(
+            replay_out.contains("c-000001") && !replay_out.contains("beta/"),
+            "{replay_out}"
+        );
     }
 }

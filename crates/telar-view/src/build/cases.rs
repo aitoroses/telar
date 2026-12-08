@@ -1,5 +1,8 @@
-use super::lib::{cost, fallback_title, iso, waiting_debts};
-use crate::doc::{CasesDoc, CasesRow, CasesScope, FoldedChildren, OverflowMarker, SkippedInstance};
+use super::lib::{cost_map, empty_cost, fallback_title, iso, waiting_debts};
+use crate::doc::{
+    CasesDoc, CasesRow, CasesScope, CostDoc, FoldedChildren, InstanceCount, OverflowMarker,
+    SkippedInstance,
+};
 use crate::layout::Toggle;
 use crate::render::suggest;
 use core::cmp::Reverse;
@@ -7,7 +10,7 @@ use jiff::Timestamp;
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::case::{CasePhase, CaseSnapshot, ReplayedWorld};
 use telar_core::protocol::CaseId;
-use telar_core::seat::SeatId;
+use telar_core::seat::{SeatId, SeatKey};
 use telar_core::trail::{Entry, Fact};
 use telar_core::world::TimestampMs;
 
@@ -62,6 +65,7 @@ pub struct InstanceVocab {
     pub protocols: BTreeSet<String>,
     pub states: BTreeSet<String>,
     pub roles: BTreeSet<String>,
+    pub fields: BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -91,20 +95,21 @@ pub struct CasesError {
 
 type Timing = (TimestampMs, TimestampMs, Option<TimestampMs>, TimestampMs);
 type RowSlot = (usize, CaseId, usize);
-type FoldGroup<'a> = (&'a str, Vec<&'a CaseId>);
 type KidsMap = BTreeMap<CaseId, Vec<CaseId>>;
 type InstCtx<'a> = (usize, &'a InstanceCases<'a>, &'a BTreeMap<CaseId, Timing>);
+type UnderTarget = (usize, CaseId);
+type Validated = (InstanceVocab, Option<UnderTarget>);
+type FoldGroup<'a> = (&'a str, Vec<&'a CaseId>);
 
 struct QueryCtx<'a> {
     filter: &'a CasesFilter,
-    under: Option<CaseId>,
+    under: Option<UnderTarget>,
     words: Vec<String>,
-    now: TimestampMs,
     scope: CasesScope,
 }
 
 pub fn cases(inputs: &CasesInputs<'_>, filter: &CasesFilter) -> Result<CasesDoc, CasesError> {
-    let under = validate_filters(inputs, filter)?;
+    let (vocab, under) = validate_filters(inputs, filter)?;
     let words = filter
         .match_words
         .iter()
@@ -115,37 +120,26 @@ pub fn cases(inputs: &CasesInputs<'_>, filter: &CasesFilter) -> Result<CasesDoc,
         filter,
         under,
         words,
-        now: inputs.now,
         scope: inputs.scope,
     };
     let (mut slots, mut folded, mut all_timings) = (Vec::new(), Vec::new(), Vec::new());
     for (idx, inst) in inputs.instances.iter().enumerate() {
-        let timings = case_timings(inst.world.entries(), q.now);
+        let timings = case_timings(inst.world.entries(), inputs.now);
         build_instance((idx, inst), &timings, &q, &mut slots, &mut folded);
         all_timings.push(timings);
     }
     let total = slots.len();
-    let overflow = apply_limit(inputs, &mut slots, &mut folded, filter);
-    let rows: Vec<CasesRow> = slots
-        .iter()
-        .filter_map(|(idx, id, depth)| {
-            let inst = inputs.instances.get(*idx)?;
-            let snap = inst.world.cases().get(id)?;
-            Some(make_row(
-                inst,
-                snap,
-                all_timings.get(*idx)?.get(id),
-                (inputs.now, *depth),
-            ))
-        })
-        .collect();
     let instance = (!inputs.scope.is_multi())
         .then(|| inputs.instances.first().map(|i| i.instance.clone()))
         .flatten();
+    let overflow = apply_limit(inputs, &mut slots, &mut folded, filter, instance.as_deref());
+    let rows = build_rows(inputs, &slots, &all_timings);
+    let instances = instance_counts(inputs.scope, &rows);
     Ok(CasesDoc {
         format: CasesDoc::FORMAT,
         instance,
         multi_instance: inputs.scope,
+        instances,
         total,
         shown: rows.len(),
         flat: filter.layout == ListLayout::Flat,
@@ -153,7 +147,62 @@ pub fn cases(inputs: &CasesInputs<'_>, filter: &CasesFilter) -> Result<CasesDoc,
         folded,
         overflow,
         skipped: inputs.skipped.clone(),
+        known_fields: vocab.fields,
     })
+}
+
+fn build_rows(
+    inputs: &CasesInputs<'_>,
+    slots: &[RowSlot],
+    timings: &[BTreeMap<CaseId, Timing>],
+) -> Vec<CasesRow> {
+    let mut costs: BTreeMap<usize, BTreeMap<CaseId, CostDoc>> = BTreeMap::new();
+    for &(idx, _, _) in slots {
+        costs.entry(idx).or_insert_with(|| {
+            inputs
+                .instances
+                .get(idx)
+                .map_or_default(|i| cost_map(i.world.entries(), i.world.seats()))
+        });
+    }
+    slots
+        .iter()
+        .filter_map(|(idx, id, depth)| {
+            let inst = inputs.instances.get(*idx)?;
+            let snap = inst.world.cases().get(id)?;
+            let c = costs
+                .get(idx)
+                .and_then(|m| m.get(id))
+                .cloned()
+                .unwrap_or_else(empty_cost);
+            Some(make_row(
+                inst,
+                snap,
+                timings.get(*idx)?.get(id),
+                (inputs.now, *depth),
+                c,
+            ))
+        })
+        .collect()
+}
+
+fn instance_counts(scope: CasesScope, rows: &[CasesRow]) -> Vec<InstanceCount> {
+    if !scope.is_multi() {
+        return Vec::new();
+    }
+    let mut out: Vec<InstanceCount> = Vec::new();
+    for row in rows {
+        match out.last_mut() {
+            Some(last) if last.instance == row.instance => {
+                last.count = last.count.saturating_add(1);
+            }
+            Some(_) | None => out.push(InstanceCount {
+                instance: row.instance.clone(),
+                count: 1,
+            }),
+        }
+    }
+    out
 }
 
 fn apply_limit(
@@ -161,6 +210,7 @@ fn apply_limit(
     slots: &mut Vec<RowSlot>,
     folded: &mut Vec<FoldedChildren>,
     filter: &CasesFilter,
+    single_inst: Option<&str>,
 ) -> Option<OverflowMarker> {
     let total = slots.len();
     if filter.limit == 0 || total <= filter.limit {
@@ -182,14 +232,14 @@ fn apply_limit(
     Some(OverflowMarker {
         hidden,
         summary: format!("{hidden} more"),
-        command: overflow_cmd(filter),
+        command: overflow_cmd(filter, single_inst),
     })
 }
 
 fn validate_filters(
     inputs: &CasesInputs<'_>,
     filter: &CasesFilter,
-) -> Result<Option<CaseId>, CasesError> {
+) -> Result<Validated, CasesError> {
     let (vocab, seats) = collect_vocab(inputs);
     if let Some(p) = filter.protocol.as_deref()
         && !vocab.protocols.contains(p)
@@ -216,11 +266,12 @@ fn validate_filters(
     if let Some(w) = filter.waiting_on.as_deref() {
         validate_waiting_on(inputs, w, &vocab.roles, &seats)?;
     }
-    filter
+    let under = filter
         .under
         .as_deref()
-        .map(|raw| validate_under(inputs, raw))
-        .transpose()
+        .map(|r| validate_under(inputs, r))
+        .transpose()?;
+    Ok((vocab, under))
 }
 
 fn validate_waiting_on(
@@ -254,20 +305,42 @@ fn validate_waiting_on(
     ))
 }
 
-fn validate_under(inputs: &CasesInputs<'_>, raw: &str) -> Result<CaseId, CasesError> {
-    if let Ok(id) = CaseId::new(raw)
-        && inputs
+fn validate_under(inputs: &CasesInputs<'_>, raw: &str) -> Result<UnderTarget, CasesError> {
+    let vis = |i: &InstanceCases<'_>, id: &CaseId| i.visible.is_none_or(|v| v.contains(id));
+    if let Ok(id) = CaseId::new(raw) {
+        let hits: Vec<usize> = inputs
             .instances
             .iter()
-            .any(|i| i.world.cases().contains_key(&id) && i.visible.is_none_or(|v| v.contains(&id)))
-    {
-        return Ok(id);
+            .enumerate()
+            .filter(|(_, i)| i.world.cases().contains_key(&id) && vis(i, &id))
+            .map(|(idx, _)| idx)
+            .collect();
+        if let [idx] = hits.as_slice() {
+            return Ok((*idx, id));
+        }
+        if hits.len() > 1 {
+            let cands: Vec<String> = hits
+                .iter()
+                .filter_map(|&idx| {
+                    inputs
+                        .instances
+                        .get(idx)
+                        .map(|i| format!("{}/{}", i.instance, id.as_str()))
+                })
+                .collect();
+            let first = cands.first().cloned().unwrap_or_default();
+            return Err(CasesError {
+                code: "AMBIGUOUS_CASE",
+                message: format!("multiple instances have case {raw}: {}", cands.join(", ")),
+                fix: format!("telar cases --under {first}"),
+            });
+        }
     }
     let ids = inputs.instances.iter().flat_map(|i| {
         i.world
             .cases()
             .keys()
-            .filter(|id| i.visible.is_none_or(|v| v.contains(*id)))
+            .filter(|id| vis(i, id))
             .map(CaseId::as_str)
     });
     let fix = suggest(raw, ids).map_or_else(
@@ -305,6 +378,7 @@ fn collect_vocab(inputs: &CasesInputs<'_>) -> (InstanceVocab, BTreeSet<String>) 
         v.protocols.extend(inst.vocab.protocols.iter().cloned());
         v.states.extend(inst.vocab.states.iter().cloned());
         v.roles.extend(inst.vocab.roles.iter().cloned());
+        v.fields.extend(inst.vocab.fields.iter().cloned());
         v.roles.extend(
             inst.world
                 .role_availability()
@@ -312,6 +386,11 @@ fn collect_vocab(inputs: &CasesInputs<'_>) -> (InstanceVocab, BTreeSet<String>) 
                 .map(|r| r.as_str().to_owned()),
         );
         for (sid, rec) in inst.world.seats() {
+            if let (Some(vis), SeatKey::Case { case_id }) = (inst.visible, rec.binding())
+                && !vis.contains(case_id)
+            {
+                continue;
+            }
             seats.insert(sid.as_str().to_owned());
             v.roles.insert(rec.role().as_str().to_owned());
         }
@@ -321,6 +400,7 @@ fn collect_vocab(inputs: &CasesInputs<'_>) -> (InstanceVocab, BTreeSet<String>) 
             }
             v.protocols.insert(snap.protocol().as_str().to_owned());
             v.states.insert(snap.state().as_str().to_owned());
+            v.fields.extend(snap.data().keys().cloned());
             v.roles.extend(
                 inst.world
                     .debts(snap.id())
@@ -339,10 +419,11 @@ fn build_instance(
     slots: &mut Vec<RowSlot>,
     folded: &mut Vec<FoldedChildren>,
 ) {
-    let subtree = q
-        .under
-        .as_ref()
-        .map(|r| subtree_ids(inst.world, inst.visible, r));
+    let subtree = match q.under.as_ref() {
+        Some((ti, _)) if *ti != inst_idx => return,
+        Some((_, root)) => Some(subtree_ids(inst.world, inst.visible, root)),
+        None => None,
+    };
     let matched: BTreeSet<CaseId> = inst
         .world
         .cases()
@@ -394,8 +475,8 @@ fn emit_node(
             by_proto.entry(s.protocol().as_str()).or_default().push(kid);
         }
     }
-    let can_fold = q.under.as_ref() != Some(id);
-    let (mut expanded, mut groups): (Vec<&CaseId>, Vec<FoldGroup<'_>>) = (Vec::new(), Vec::new());
+    let can_fold = !matches!(q.under.as_ref(), Some((ti, r)) if *ti == inst_idx && r == id);
+    let (mut expanded, mut groups) = (Vec::new(), Vec::new());
     for (proto, group) in by_proto {
         if can_fold && group.iter().all(|k| all_ended(inst.world, children, k)) {
             groups.push((proto, group));
@@ -421,9 +502,17 @@ fn push_folded(
     scope: CasesScope,
     id: &CaseId,
     groups: &[FoldGroup<'_>],
-    out: &mut Vec<FoldedChildren>,
+    folded: &mut Vec<FoldedChildren>,
 ) {
     let parent = qualify(&inst.instance, id.as_str(), scope);
+    let cmd = if scope.is_multi() {
+        format!("telar cases --under {parent} --all")
+    } else {
+        format!(
+            "telar cases -i {} --under {parent} --all",
+            shell_q(&inst.instance)
+        )
+    };
     for (proto, group) in groups {
         let mut states = BTreeMap::new();
         for kid in group {
@@ -434,12 +523,12 @@ fn push_folded(
                 *n = n.saturating_add(1);
             }
         }
-        out.push(FoldedChildren {
+        folded.push(FoldedChildren {
             parent: parent.clone(),
             protocol: (*proto).to_owned(),
             count: group.len(),
             states,
-            command: format!("telar cases --under {parent} --all"),
+            command: cmd.clone(),
         });
     }
 }
@@ -579,6 +668,7 @@ fn make_row(
     snap: &CaseSnapshot,
     timing: Option<&Timing>,
     (now, depth): (TimestampMs, usize),
+    cost: CostDoc,
 ) -> CasesRow {
     let (opened, state_since) = (timing.map_or(now, |t| t.0), timing.map_or(now, |t| t.1));
     let age_ms = if is_open(snap.phase()) {
@@ -603,7 +693,7 @@ fn make_row(
         age_ms,
         waiting_on: waiting_on.into_iter().collect(),
         title: fallback_title(snap),
-        cost: cost(snap.id(), inst.world.entries(), inst.world.seats()),
+        cost,
         data: snap
             .data()
             .iter()
@@ -620,22 +710,26 @@ fn qualify(instance: &str, case: &str, scope: CasesScope) -> String {
     }
 }
 
-fn overflow_cmd(filter: &CasesFilter) -> String {
+fn shell_q(raw: &str) -> String {
+    if raw.chars().any(char::is_whitespace) {
+        format!("'{}'", raw.replace('\'', "'\\''"))
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn overflow_cmd(filter: &CasesFilter, single_inst: Option<&str>) -> String {
     let mut parts = vec![String::from("telar cases")];
+    if let Some(inst) = single_inst {
+        parts.push(format!("-i {}", shell_q(inst)));
+    }
     match filter.phase {
         PhaseFilter::Closed => parts.push(String::from("--closed")),
         PhaseFilter::All => parts.push(String::from("--all")),
         PhaseFilter::Open => {}
     }
-    let q = |raw: &str| {
-        if raw.chars().any(char::is_whitespace) {
-            format!("'{}'", raw.replace('\'', "'\\''"))
-        } else {
-            raw.to_owned()
-        }
-    };
     if let Some((_, raw)) = &filter.since {
-        parts.push(format!("--since {}", q(raw)));
+        parts.push(format!("--since {}", shell_q(raw)));
     }
     for (flag, val) in [
         ("--protocol", &filter.protocol),
@@ -644,7 +738,7 @@ fn overflow_cmd(filter: &CasesFilter) -> String {
         ("--under", &filter.under),
     ] {
         if let Some(v) = val {
-            parts.push(format!("{flag} {}", q(v)));
+            parts.push(format!("{flag} {}", shell_q(v)));
         }
     }
     if filter.stuck == Toggle::On {
@@ -654,7 +748,7 @@ fn overflow_cmd(filter: &CasesFilter) -> String {
         parts.push(String::from("--flat"));
     }
     for m in &filter.match_words {
-        parts.push(format!("--match {}", q(m)));
+        parts.push(format!("--match {}", shell_q(m)));
     }
     parts.push(String::from("--limit 0"));
     parts.join(" ")

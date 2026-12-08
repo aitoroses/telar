@@ -183,18 +183,14 @@ pub(super) enum Verb {
         after_help = "Examples:\n  telar cases\n  telar cases --closed --since 1d\n  telar cases --waiting-on me --fields case,state,title"
     )]
     Cases {
-        #[arg(
-            long,
-            conflicts_with = "all",
-            help = "Show only closed or cancelled cases"
-        )]
+        #[arg(long, conflicts_with = "all", help = "Only closed or cancelled cases")]
         closed: bool,
         #[arg(long, help = "Show open and closed cases")]
         all: bool,
         #[arg(
             long,
             value_name = "DURATION|DATE",
-            help = "Activity since duration (1h, 7d) or ISO date"
+            help = "Since duration or ISO date"
         )]
         since: Option<String>,
         #[arg(long, value_name = "PROTOCOL", help = "Filter by protocol")]
@@ -219,22 +215,18 @@ pub(super) enum Verb {
             long,
             default_value_t = 50,
             value_name = "N",
-            help = "Maximum rows (0 for unlimited)"
+            help = "Max rows (0 unlimited)"
         )]
         limit: usize,
         #[arg(long, help = "Flat list without tree indentation or folding")]
         flat: bool,
-        #[arg(
-            long = "match",
-            value_name = "WORDS",
-            help = "Match titles (case-insensitive, all words)"
-        )]
+        #[arg(long = "match", value_name = "WORDS", help = "Match title words")]
         match_words: Vec<String>,
         #[arg(
             long,
             value_delimiter = ',',
             value_name = "FIELDS",
-            help = "Select fields for text and JSON"
+            help = "Select fields"
         )]
         fields: Vec<String>,
         #[arg(long, help = "Do not drop columns or cut titles at terminal width")]

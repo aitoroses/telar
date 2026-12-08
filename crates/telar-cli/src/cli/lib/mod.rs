@@ -94,8 +94,7 @@ use telar_scenario::loader::ValidationIssue;
 use telar_scenario::runner::ScenarioOutcome;
 use telar_std::host::SeatAddress;
 use telar_std::{register_evaluators, register_validators};
-use telar_view::build::{CasesFilter, ListLayout, PhaseFilter, StoryMode};
-use telar_view::layout::Toggle;
+use telar_view::build::StoryMode;
 
 pub(super) fn default_validators() -> ValidatorRegistry {
     let mut registry = ValidatorRegistry::new();
@@ -261,8 +260,8 @@ fn into_command(verb: Option<Verb>) -> Command {
         }),
         Verb::Query { all: true, query } => Command::QueryAll(query),
         Verb::Query { all: false, query } => Command::InConfig(ConfigVerb::Query(query)),
-        Verb::Cases { .. } => into_cases_command(verb),
-        Verb::Case { .. } => into_case_command(verb),
+        Verb::Cases { .. } => cases_view::from_verb(verb).map_or(Command::Home, Command::Cases),
+        Verb::Case { .. } => case_cmd(verb),
         Verb::Show { seat } => Command::Show(ShowArgs::Show { seat }),
         Verb::Read { message, seat } => Command::Show(ShowArgs::Read { message, seat }),
         Verb::Answer(args) => Command::Answer(args.into_seat()),
@@ -275,7 +274,7 @@ fn into_command(verb: Option<Verb>) -> Command {
     }
 }
 
-fn into_case_command(verb: Verb) -> Command {
+fn case_cmd(verb: Verb) -> Command {
     let Verb::Case {
         query,
         story,
@@ -288,74 +287,9 @@ fn into_case_command(verb: Verb) -> Command {
     else {
         return Command::Home;
     };
-    Command::Case(case_cmd(
-        (query, fields),
-        (story, all, data),
-        (no_pager, json),
-    ))
-}
-
-fn into_cases_command(verb: Verb) -> Command {
-    let Verb::Cases {
-        closed,
-        all,
-        since,
-        protocol,
-        state,
-        waiting_on,
-        under,
-        stuck,
-        limit,
-        flat,
-        match_words,
-        fields,
-        wide,
-        json,
-    } = verb
-    else {
-        return Command::Home;
-    };
-    let toggle = |b| if b { Toggle::On } else { Toggle::Off };
-    let phase = if closed {
-        PhaseFilter::Closed
-    } else if all {
-        PhaseFilter::All
-    } else {
-        PhaseFilter::Open
-    };
-    let layout = if flat {
-        ListLayout::Flat
-    } else {
-        ListLayout::Tree
-    };
-    Command::Cases(CasesCmd {
-        filter: CasesFilter {
-            phase,
-            since: None,
-            protocol,
-            state,
-            waiting_on,
-            under,
-            stuck: toggle(stuck),
-            limit,
-            layout,
-            match_words,
-        },
-        since_raw: since,
-        fields,
-        wide: toggle(wide),
-        format: if json { Format::Json } else { Format::Text },
-    })
-}
-
-fn case_cmd(
-    (query, fields): (Vec<String>, Vec<String>),
-    mode_flags: (bool, bool, bool),
-    (no_pager, json): (bool, bool),
-) -> CaseCmd {
-    CaseCmd {
+    Command::Case(CaseCmd {
         query,
-        mode: match mode_flags {
+        mode: match (story, all, data) {
             (true, true, _) => CaseMode::Story(StoryMode::All),
             (true, false, _) => CaseMode::Story(StoryMode::Folded),
             (false, _, true) => CaseMode::Data,
@@ -368,7 +302,7 @@ fn case_cmd(
             PagerMode::Auto
         },
         format: if json { Format::Json } else { Format::Text },
-    }
+    })
 }
 
 fn apply_case_qualifier(mut command: Command, cli_env: &CliEnv) -> (Command, CliEnv) {

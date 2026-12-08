@@ -1,5 +1,5 @@
 use super::lib::{FieldError, Line, Span, Style, shown, suggest};
-use crate::doc::{CasesDoc, CasesRow, CasesScope, FoldedChildren};
+use crate::doc::{CasesDoc, CasesRow, CasesScope};
 use crate::layout::{Layout, Toggle};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -73,12 +73,15 @@ struct RenderCtx<'a> {
 
 pub fn cases_json_fields(doc: &CasesDoc, fields: &[String]) -> Result<String, FieldError> {
     let cols = resolve_cols(doc, fields)?;
-    let mut val = serde_json::to_value(doc).unwrap_or(Value::Null);
-    if let Some(obj) = val.as_object_mut() {
-        let rows = doc.rows.iter().map(|r| pick_row_json(r, &cols)).collect();
-        obj.insert(String::from("rows"), Value::Array(rows));
-    }
-    Ok(val.to_string())
+    let rows = doc.rows.iter().map(|r| pick_row_json(r, &cols)).collect();
+    let fnames = cols
+        .iter()
+        .map(|c| Value::String(c.json_key().to_owned()))
+        .collect();
+    let mut out = Map::new();
+    out.insert(String::from("fields"), Value::Array(fnames));
+    out.insert(String::from("rows"), Value::Array(rows));
+    Ok(Value::Object(out).to_string())
 }
 
 fn pick_row_json(row: &CasesRow, cols: &[Col]) -> Value {
@@ -131,10 +134,15 @@ pub fn cases(
             val_span(&ctx.val, "/overflow/summary", Style::Dim, ctx.now),
         ];
         let cmd = val_span(&ctx.val, "/overflow/command", Style::Dim, ctx.now);
-        push_split_command(left, cmd, ctx.max_w, &mut ctx.lines);
+        push_split_command(&mut ctx, left, cmd);
     }
     if !doc.skipped.is_empty() {
-        let line = skipped_line(doc, &ctx.val, ctx.now);
+        let mut line = skipped_line(doc, &ctx.val, ctx.now);
+        if let Some(w) = ctx.max_w
+            && truncate_spans(&mut line, w)
+        {
+            ctx.title_cut = true;
+        }
         ctx.lines.push(line);
     }
     if let Some(w) = ctx.max_w
@@ -155,9 +163,14 @@ fn resolve_cols(doc: &CasesDoc, fields: &[String]) -> Result<Vec<Col>, FieldErro
         ]);
     }
     let data_keys: BTreeSet<&str> = doc
-        .rows
+        .known_fields
         .iter()
-        .flat_map(|r| r.data.keys().map(String::as_str))
+        .map(String::as_str)
+        .chain(
+            doc.rows
+                .iter()
+                .flat_map(|r| r.data.keys().map(String::as_str)),
+        )
         .collect();
     fields.iter().map(|f| parse_col(f, &data_keys)).collect()
 }
@@ -199,20 +212,23 @@ fn render_multi(ctx: &mut RenderCtx<'_>, cols: &[Col]) {
         if g_idx > 0 {
             ctx.lines.push(Vec::new());
         }
-        if let Some(&first) = indices.first() {
-            ctx.lines.push(vec![
-                val_span(
-                    &ctx.val,
-                    &format!("/rows/{first}/instance"),
-                    Style::Label,
-                    ctx.now,
-                ),
-                Span::gap(1),
-                Span::label("("),
-                dim_span(&indices.len().to_string()),
-                Span::label(")"),
-            ]);
-        }
+        ctx.lines.push(vec![
+            val_span(
+                &ctx.val,
+                &format!("/instances/{g_idx}/instance"),
+                Style::Label,
+                ctx.now,
+            ),
+            Span::gap(1),
+            Span::label("("),
+            val_span(
+                &ctx.val,
+                &format!("/instances/{g_idx}/count"),
+                Style::Dim,
+                ctx.now,
+            ),
+            Span::label(")"),
+        ]);
         render_section(ctx, &indices, cols.to_vec());
     }
 }
@@ -355,7 +371,7 @@ fn drop_column(cols: &mut Vec<Col>, name: &str) -> bool {
 }
 
 fn truncate_spans(spans: &mut [Span], room: usize) -> bool {
-    if spans_width(spans) <= room {
+    if spans_bytes(spans) <= room && spans_width(spans) <= room {
         return false;
     }
     let (mut left, mut cut) = (room.saturating_sub(3).max(1), false);
@@ -396,7 +412,15 @@ fn cell_spans(ctx: &RenderCtx<'_>, i: usize, col: &Col, pref: &[Span]) -> Line {
             at("ageMs", Style::Dim),
         ],
         Col::State { with_age: false } => vec![at("state", Style::State)],
-        Col::WaitingOn => waiting_spans(&ctx.val, i, row.waiting_on.len(), ctx.now),
+        Col::WaitingOn if row.waiting_on.is_empty() => vec![Span::label("-")],
+        Col::WaitingOn => (0..row.waiting_on.len())
+            .flat_map(|j| {
+                (j > 0)
+                    .then(|| Span::label(","))
+                    .into_iter()
+                    .chain([at(&format!("waitingOn/{j}"), Style::Plain)])
+            })
+            .collect(),
         Col::Cost => row.cost.usd.as_ref().map_or_else(
             || vec![Span::label("unknown")],
             |_| vec![at("cost/usd", Style::Plain)],
@@ -406,36 +430,12 @@ fn cell_spans(ctx: &RenderCtx<'_>, i: usize, col: &Col, pref: &[Span]) -> Line {
             .as_ref()
             .map_or_else(|| vec![Span::label("-")], |_| vec![at("parent", Style::Id)]),
         Col::Simple(k, _, st) => vec![at(k, *st)],
-        Col::Data(k) => {
-            if row.data.contains_key(k) {
-                vec![at(
-                    &format!("data/{}", k.replace('~', "~0").replace('/', "~1")),
-                    Style::Plain,
-                )]
-            } else {
-                vec![Span::label("-")]
-            }
-        }
-    }
-}
-
-fn waiting_spans(val: &Value, i: usize, count: usize, now: TimestampMs) -> Line {
-    if count == 0 {
-        return vec![Span::label("-")];
-    }
-    let mut out = Vec::new();
-    for j in 0..count {
-        if j > 0 {
-            out.push(Span::label(","));
-        }
-        out.push(val_span(
-            val,
-            &format!("/rows/{i}/waitingOn/{j}"),
+        Col::Data(k) if row.data.contains_key(k) => vec![at(
+            &format!("data/{}", k.replace('~', "~0").replace('/', "~1")),
             Style::Plain,
-            now,
-        ));
+        )],
+        Col::Data(_) => vec![Span::label("-")],
     }
-    out
 }
 
 fn tree_prefix(doc: &CasesDoc, indices: &[usize], pos: usize, depth: usize, more: Toggle) -> Line {
@@ -525,69 +525,48 @@ fn push_folded_line(ctx: &mut RenderCtx<'_>, f_idx: usize, mut left: Line) {
     let Some(fold) = ctx.doc.folded.get(f_idx) else {
         return;
     };
+    let at = |f: &str, st: Style| val_span(&ctx.val, &format!("/folded/{f_idx}/{f}"), st, ctx.now);
     left.extend([
-        val_span(
-            &ctx.val,
-            &format!("/folded/{f_idx}/count"),
-            Style::Dim,
-            ctx.now,
-        ),
+        at("count", Style::Dim),
         Span::gap(1),
-        val_span(
-            &ctx.val,
-            &format!("/folded/{f_idx}/protocol"),
-            Style::Plain,
-            ctx.now,
-        ),
+        at("protocol", Style::Plain),
         Span::gap(1),
         Span::label("closed"),
     ]);
-    push_folded_states(fold, &ctx.val, f_idx, ctx.now, &mut left);
-    let cmd = val_span(
-        &ctx.val,
-        &format!("/folded/{f_idx}/command"),
-        Style::Dim,
-        ctx.now,
-    );
-    push_split_command(left, cmd, ctx.max_w, &mut ctx.lines);
-}
-
-fn push_folded_states(
-    fold: &FoldedChildren,
-    val: &Value,
-    f_idx: usize,
-    now: TimestampMs,
-    out: &mut Line,
-) {
-    if fold.states.is_empty() {
-        return;
-    }
-    out.extend([Span::gap(1), Span::label("(")]);
-    for (idx, state) in fold.states.keys().enumerate() {
-        if idx > 0 {
-            out.extend([Span::label(","), Span::gap(1)]);
+    if !fold.states.is_empty() {
+        left.extend([Span::gap(1), Span::label("(")]);
+        for (idx, state) in fold.states.keys().enumerate() {
+            if idx > 0 {
+                left.extend([Span::label(","), Span::gap(1)]);
+            }
+            let esc = state.replace('~', "~0").replace('/', "~1");
+            left.push(at(&format!("states/{esc}"), Style::Dim));
         }
-        let esc = state.replace('~', "~0").replace('/', "~1");
-        out.push(val_span(
-            val,
-            &format!("/folded/{f_idx}/states/{esc}"),
-            Style::Dim,
-            now,
-        ));
+        left.push(Span::label(")"));
     }
-    out.push(Span::label(")"));
+    let cmd = at("command", Style::Dim);
+    push_split_command(ctx, left, cmd);
 }
 
-fn push_split_command(mut left: Line, cmd: Span, max_w: Option<usize>, lines: &mut Vec<Line>) {
-    let needed = spans_width(&left)
+fn push_split_command(ctx: &mut RenderCtx<'_>, mut left: Line, cmd: Span) {
+    let needed = spans_bytes(&left)
         .saturating_add(2)
-        .saturating_add(cmd.text.chars().count());
-    if max_w.is_some_and(|w| needed > w) {
-        lines.push(left);
-        lines.push(vec![Span::gap(2), cmd]);
+        .saturating_add(cmd.text.len());
+    if let Some(w) = ctx.max_w
+        && needed > w
+    {
+        if truncate_spans(&mut left, w) {
+            ctx.title_cut = true;
+        }
+        let mut cmd_line = vec![Span::gap(2), cmd];
+        if truncate_spans(&mut cmd_line, w) {
+            ctx.title_cut = true;
+        }
+        ctx.lines.push(left);
+        ctx.lines.push(cmd_line);
     } else {
         left.extend([Span::gap(2), cmd]);
-        lines.push(left);
+        ctx.lines.push(left);
     }
 }
 
@@ -612,7 +591,12 @@ fn push_hidden_footer(ctx: &mut RenderCtx<'_>, w: usize) {
     let mut left = vec![
         Span::label("hidden at"),
         Span::gap(1),
-        dim_span(&w.to_string()),
+        Span {
+            text: w.to_string(),
+            style: Style::Dim,
+            link: None,
+            source: None,
+        },
         Span::gap(1),
         Span::label("columns:"),
         Span::gap(1),
@@ -629,12 +613,7 @@ fn push_hidden_footer(ctx: &mut RenderCtx<'_>, w: usize) {
         }
         left.push(Span::label("titles cut"));
     }
-    push_split_command(
-        left,
-        Span::label("telar cases --wide"),
-        Some(w),
-        &mut ctx.lines,
-    );
+    push_split_command(ctx, left, Span::label("telar cases --wide"));
 }
 
 fn format_span_row(cells: &[Line], widths: &[usize]) -> Line {
@@ -681,6 +660,10 @@ fn spans_width(spans: &[Span]) -> usize {
     spans.iter().map(|s| s.text.chars().count()).sum()
 }
 
+fn spans_bytes(spans: &[Span]) -> usize {
+    spans.iter().map(|s| s.text.len()).sum()
+}
+
 fn val_span(val: &Value, ptr: &str, style: Style, now: TimestampMs) -> Span {
     let found = val.pointer(ptr).unwrap_or(&Value::Null);
     Span {
@@ -688,14 +671,5 @@ fn val_span(val: &Value, ptr: &str, style: Style, now: TimestampMs) -> Span {
         style,
         link: None,
         source: Some(ptr.to_owned()),
-    }
-}
-
-fn dim_span(text: &str) -> Span {
-    Span {
-        text: text.to_owned(),
-        style: Style::Dim,
-        link: None,
-        source: None,
     }
 }

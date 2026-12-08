@@ -154,7 +154,9 @@ pub fn case_with_data(inputs: &CaseInputs, mode: DataMode) -> CaseDoc {
         title_source: "fallback",
         waiting_on: waiting(inputs, &state_since),
         next_steps: next_steps(&inputs.next_steps),
-        cost: cost(snap.id(), &inputs.trail, &inputs.seats),
+        cost: cost_map(&inputs.trail, &inputs.seats)
+            .remove(snap.id())
+            .unwrap_or_else(empty_cost),
         links: links(&inputs.entries),
         repeated: repeated(&inputs.entries),
         children: children(inputs),
@@ -188,80 +190,94 @@ fn next_steps(steps: &[NextStep]) -> Vec<NextStepDoc> {
         .collect()
 }
 
-enum TurnOwner {
-    Owned,
-    Shared,
-    Other,
-}
+type CostAcc = (usize, usize, usize, f64);
+type AnswerIndex<'a> = BTreeMap<&'a SeatId, Vec<(i64, &'a CaseId)>>;
 
-fn turn_owner(
-    id: &CaseId,
+pub(super) fn cost_map(
     trail: &[Entry],
     seats: &BTreeMap<SeatId, SeatRecord>,
-    seat_id: &SeatId,
-    window: (&str, &str),
-) -> TurnOwner {
-    if let Some(SeatKey::Case { case_id }) = seats.get(seat_id).map(SeatRecord::binding) {
-        return if case_id == id {
-            TurnOwner::Owned
-        } else {
-            TurnOwner::Other
-        };
+) -> BTreeMap<CaseId, CostDoc> {
+    let mut answers: AnswerIndex<'_> = BTreeMap::new();
+    for entry in trail {
+        if let Fact::AnswerRecorded {
+            case_id, seat_id, ..
+        } = entry.fact()
+        {
+            answers
+                .entry(seat_id)
+                .or_default()
+                .push((entry.at().as_i64(), case_id));
+        }
     }
-    let cases = answered_cases(trail, seat_id, window.0, window.1);
-    if !cases.contains(id) {
-        TurnOwner::Other
-    } else if cases.len() == 1 {
-        TurnOwner::Owned
-    } else {
-        TurnOwner::Shared
+    for list in answers.values_mut() {
+        list.sort_unstable_by_key(|(at, _)| *at);
     }
-}
-
-pub(super) fn cost(id: &CaseId, trail: &[Entry], seats: &BTreeMap<SeatId, SeatRecord>) -> CostDoc {
-    let (mut turns, mut unknown_turns, mut shared_turns, mut usd_sum) =
-        (0_usize, 0_usize, 0_usize, 0.0_f64);
+    let mut acc: BTreeMap<CaseId, CostAcc> = BTreeMap::new();
     for entry in trail {
         let Fact::WorkRecorded { seat_id, work } = entry.fact() else {
             continue;
         };
-        let window = (work.started_at.as_str(), work.ended_at.as_str());
-        match turn_owner(id, trail, seats, seat_id, window) {
-            TurnOwner::Other => {}
-            TurnOwner::Shared => shared_turns = shared_turns.saturating_add(1),
-            TurnOwner::Owned => {
-                turns = turns.saturating_add(1);
-                match work_turn_usd(work.evidence.as_ref()) {
-                    Some(v) => usd_sum += v,
-                    None => unknown_turns = unknown_turns.saturating_add(1),
-                }
+        let usd = work_turn_usd(work.evidence.as_ref());
+        if let Some(SeatKey::Case { case_id }) = seats.get(seat_id).map(SeatRecord::binding) {
+            record_owned(acc.entry(case_id.clone()).or_default(), usd);
+            continue;
+        }
+        let cases = window_cases(
+            &answers,
+            seat_id,
+            work.started_at.as_str(),
+            work.ended_at.as_str(),
+        );
+        if cases.len() == 1
+            && let Some(&cid) = cases.first()
+        {
+            record_owned(acc.entry(cid.clone()).or_default(), usd);
+        } else if cases.len() > 1 {
+            for cid in cases {
+                let slot = acc.entry(cid.clone()).or_default();
+                slot.2 = slot.2.saturating_add(1);
             }
         }
     }
-    finish_cost(turns, unknown_turns, shared_turns, usd_sum)
+    acc.into_iter()
+        .map(|(id, (t, u, s, usd))| (id, finish_cost(t, u, s, usd)))
+        .collect()
 }
 
-fn answered_cases(trail: &[Entry], seat: &SeatId, start: &str, end: &str) -> BTreeSet<CaseId> {
+fn window_cases<'a>(
+    answers: &AnswerIndex<'a>,
+    seat: &SeatId,
+    start: &str,
+    end: &str,
+) -> BTreeSet<&'a CaseId> {
     let (Ok(s), Ok(e)) = (start.parse::<Timestamp>(), end.parse::<Timestamp>()) else {
+        return BTreeSet::new();
+    };
+    let Some(list) = answers.get(seat) else {
         return BTreeSet::new();
     };
     let (lo, hi) = (
         s.as_millisecond(),
         e.as_millisecond().saturating_add(ANSWER_WINDOW_MS),
     );
-    trail
-        .iter()
-        .filter_map(|entry| {
-            let Fact::AnswerRecorded {
-                case_id, seat_id, ..
-            } = entry.fact()
-            else {
-                return None;
-            };
-            let at = entry.at().as_i64();
-            (seat_id == seat && at >= lo && at <= hi).then(|| case_id.clone())
-        })
+    let idx = list.partition_point(|(at, _)| *at < lo);
+    list.iter()
+        .skip(idx)
+        .take_while(|(at, _)| *at <= hi)
+        .map(|(_, cid)| *cid)
         .collect()
+}
+
+fn record_owned(slot: &mut CostAcc, usd: Option<f64>) {
+    slot.0 = slot.0.saturating_add(1);
+    match usd {
+        Some(v) => slot.3 += v,
+        None => slot.1 = slot.1.saturating_add(1),
+    }
+}
+
+pub(super) fn empty_cost() -> CostDoc {
+    finish_cost(0, 0, 0, 0.0)
 }
 
 fn work_turn_usd(evidence: Option<&WorkEvidence>) -> Option<f64> {

@@ -1,5 +1,5 @@
 use super::Streams;
-use super::args::Format;
+use super::args::{Format, Verb};
 use super::case_view::{Loaded, emit, layout, load_all_with_skipped, load_context, now};
 use super::context::{Context, unresolved_names};
 use super::draft::{TrailMode, close_plugins, open_trail_from};
@@ -13,7 +13,9 @@ use telar_core::case::Refusal;
 use telar_core::protocol::CaseId;
 use telar_core::world::TimestampMs;
 use telar_powers::process::ExitCode;
-use telar_view::build::{CasesFilter, CasesInputs, InstanceCases, cases, parse_since};
+use telar_view::build::{
+    CasesFilter, CasesInputs, InstanceCases, ListLayout, PhaseFilter, cases, parse_since,
+};
 use telar_view::doc::{CasesDoc, CasesScope, SkippedInstance};
 use telar_view::layout::Toggle;
 use telar_view::render::{self, FieldError};
@@ -24,6 +26,57 @@ pub(super) struct CasesCmd {
     pub(super) fields: Vec<String>,
     pub(super) wide: Toggle,
     pub(super) format: Format,
+}
+
+pub(super) fn from_verb(verb: Verb) -> Option<CasesCmd> {
+    let Verb::Cases {
+        closed,
+        all,
+        since,
+        protocol,
+        state,
+        waiting_on,
+        under,
+        stuck,
+        limit,
+        flat,
+        match_words,
+        fields,
+        wide,
+        json,
+    } = verb
+    else {
+        return None;
+    };
+    let toggle = |b| if b { Toggle::On } else { Toggle::Off };
+    let phase = match (closed, all) {
+        (true, _) => PhaseFilter::Closed,
+        (false, true) => PhaseFilter::All,
+        (false, false) => PhaseFilter::Open,
+    };
+    let layout = if flat {
+        ListLayout::Flat
+    } else {
+        ListLayout::Tree
+    };
+    Some(CasesCmd {
+        filter: CasesFilter {
+            phase,
+            since: None,
+            protocol,
+            state,
+            waiting_on,
+            under,
+            stuck: toggle(stuck),
+            limit,
+            layout,
+            match_words,
+        },
+        since_raw: since,
+        fields,
+        wide: toggle(wide),
+        format: if json { Format::Json } else { Format::Text },
+    })
 }
 
 pub(super) fn cmd_cases<O: Write, E: Write>(

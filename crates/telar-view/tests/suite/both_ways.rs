@@ -743,12 +743,49 @@ mod tests {
 
         let json_out = render::cases_json_fields(&doc, &fields).unwrap();
         let parsed: Value = serde_json::from_str(&json_out).unwrap();
+        let top_keys: BTreeSet<&str> = parsed
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(top_keys, BTreeSet::from(["fields", "rows"]), "{json_out}");
+        assert_eq!(parsed["fields"], json!(["case", "title"]));
         let row_obj = parsed["rows"][0].as_object().unwrap();
         assert_eq!(row_obj.len(), 2);
         assert!(row_obj.contains_key("case") && row_obj.contains_key("title"));
 
         let err = render::cases(&doc, &[String::from("titlex")], Toggle::Off, &lay).unwrap_err();
         assert_eq!(err.suggestion.as_deref(), Some("title"));
+
+        let empty = cases_doc_for(
+            &w,
+            now,
+            &CasesFilter {
+                since: Some((
+                    TimestampMs::new(now.as_i64().saturating_add(86_400_000)),
+                    String::from("2999-01-01"),
+                )),
+                ..CasesFilter::default()
+            },
+        );
+        assert_eq!(empty.rows.len(), 0);
+        assert!(
+            empty.known_fields.contains("head"),
+            "{:?}",
+            empty.known_fields
+        );
+        let empty_fields = vec![String::from("case"), String::from("head")];
+        let empty_text =
+            render::plain(&render::cases(&empty, &empty_fields, Toggle::Off, &lay).unwrap());
+        assert_eq!(empty_text.trim(), "No matching cases.");
+        let empty_json: Value =
+            serde_json::from_str(&render::cases_json_fields(&empty, &empty_fields).unwrap())
+                .unwrap();
+        assert_eq!(
+            empty_json,
+            json!({ "fields": ["case", "head"], "rows": [] })
+        );
     }
 
     #[test]
@@ -878,5 +915,94 @@ mod tests {
             &["/rows/*/state", "/rows/*/ageMs", "/rows/*/waitingOn/*"],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn cases_doc_multi_instance_holds_both_ways_and_refuses_ambiguous_under() {
+        let (w, now) = world("base");
+        let inputs = CasesInputs {
+            instances: vec![
+                InstanceCases {
+                    instance: String::from("alpha"),
+                    world: &w,
+                    visible: None,
+                    viewer_seat: None,
+                    stuck: None,
+                    vocab: InstanceVocab::default(),
+                },
+                InstanceCases {
+                    instance: String::from("beta"),
+                    world: &w,
+                    visible: None,
+                    viewer_seat: None,
+                    stuck: None,
+                    vocab: InstanceVocab::default(),
+                },
+            ],
+            scope: CasesScope::Multi,
+            skipped: Vec::new(),
+            now,
+        };
+        let doc = cases(&inputs, &CasesFilter::default()).unwrap();
+        assert_eq!(doc.instances.len(), 2);
+        let lay = Layout {
+            width: None,
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let rendered = render::cases(&doc, &[], Toggle::Off, &lay).unwrap();
+        both_ways_cases(&doc, &rendered, now, None, &[]).unwrap();
+
+        let err = cases(
+            &inputs,
+            &CasesFilter {
+                under: Some(String::from("c-000001")),
+                ..CasesFilter::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "AMBIGUOUS_CASE");
+        assert!(err.message.contains("alpha/c-000001") && err.message.contains("beta/c-000001"));
+        assert_eq!(err.fix, "telar cases --under alpha/c-000001");
+    }
+
+    #[test]
+    fn cases_doc_narrow_80_columns_truncates_long_overflow_command() {
+        let (w, now) = world("base");
+        let mut doc = cases_doc_for(
+            &w,
+            now,
+            &CasesFilter {
+                phase: PhaseFilter::All,
+                layout: ListLayout::Flat,
+                limit: 1,
+                ..CasesFilter::default()
+            },
+        );
+        let long_cmd = format!(
+            "telar cases -i acme --protocol {} --limit 0",
+            "reconciliation-ledger-".repeat(6)
+        );
+        doc.overflow.as_mut().unwrap().command = long_cmd.clone();
+        let lay = Layout {
+            width: Some(80),
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let rendered = render::cases(&doc, &[], Toggle::Off, &lay).unwrap();
+        let text = render::plain(&rendered);
+        assert!(text.contains("hidden at 80 columns:"), "{text}");
+        for line in text.lines() {
+            assert!(
+                line.len() <= 80,
+                "overflow line exceeds 80 bytes ({}): {line}",
+                line.len()
+            );
+        }
+        let pipe = Layout { width: None, ..lay };
+        let pipe_text = render::plain(&render::cases(&doc, &[], Toggle::Off, &pipe).unwrap());
+        assert!(pipe_text.contains(&long_cmd), "{pipe_text}");
     }
 }

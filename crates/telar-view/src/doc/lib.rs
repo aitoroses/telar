@@ -1,6 +1,6 @@
 use serde::Serialize;
 use serde_json::{Number, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -213,6 +213,7 @@ pub struct CasesDoc {
     pub format: &'static str,
     pub instance: Option<String>,
     pub multi_instance: CasesScope,
+    pub instances: Vec<InstanceCount>,
     pub total: usize,
     pub shown: usize,
     pub flat: bool,
@@ -220,6 +221,8 @@ pub struct CasesDoc {
     pub folded: Vec<FoldedChildren>,
     pub overflow: Option<OverflowMarker>,
     pub skipped: Vec<SkippedInstance>,
+    #[serde(skip)]
+    pub known_fields: BTreeSet<String>,
 }
 
 impl CasesDoc {
@@ -280,6 +283,12 @@ impl CasesDoc {
         "Skipped:",
         "unknown",
     ];
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InstanceCount {
+    pub instance: String,
+    pub count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

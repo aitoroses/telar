@@ -229,16 +229,16 @@ Replays the trail read-only and lists [cases](../learn/01-why-telar.md#case) as 
 - `--all`: list open and closed cases, open first then newest.
 - `--since <dur|date>`: keep cases whose latest lifecycle event (`case-opened`, `step-taken`, `case-closed`, `case-cancelled`) is at or after a duration (`1h`, `7d`, `2w`) or ISO-8601 date/timestamp (`2026-01-01`).
 - `--protocol <p>`, `--state <s>`, `--waiting-on <role|seat|me>`: filter by protocol, current state, or waiting role, seat id, or `me` (requires `TELAR_SEAT`). Unknown names refuse on stdout at exit `1` with a suggestion.
-- `--under <case>`: restrict to the subtree rooted at `<id>` or `<instance>/<id>` (disagreeing with `-i` refuses with exit `2`). Direct children of the `--under` root are not folded.
+- `--under <case>`: restrict to the subtree rooted at `<id>` or `<instance>/<id>` (disagreeing with `-i` refuses with exit `2`; an unqualified `<id>` matching multiple instances refuses with `AMBIGUOUS_CASE`). Direct children of the `--under` root are not folded.
 - `--stuck`: keep only open cases that are stranded or waiting on an unobservable check.
 - `--match <words>`: match titles case-insensitively (all words must appear); searches open and closed cases unless `--closed` is set.
 - `--flat`: flat list without tree prefixes or closed-child folding.
-- `--limit <n>`: cap shown rows (default `50`, `0` for unlimited) and print a counted overflow marker with the command that shows all.
-- `--fields <a,b>`: choose row or case-data columns for both text and JSON (`instance`, `case`, `protocol`, `state`, `phase`, `parent`, `depth`, `openedAt`, `stateSince`, `age`/`ageMs`, `waitingOn`, `title`, `cost`, or any data field key).
-- `--wide`: disable terminal-width column drops (`COST`, `PROTOCOL`, `AGE`) and title ellipsis truncation (pipes never drop columns or truncate).
-- `--json`: print `telar.cases/1` JSON (cost follows the same per-turn `readingsScope` rule as [`telar case`](#telar-case)).
+- `--limit <n>`: cap shown rows (default `50`, `0` for unlimited) and print a counted overflow marker with the runnable command that shows all (keeping `-i <instance>` in single-instance mode).
+- `--fields <a,b>`: choose row or case-data columns for both text and JSON (`instance`, `case`, `protocol`, `state`, `phase`, `parent`, `depth`, `openedAt`, `stateSince`, `age`/`ageMs`, `waitingOn`, `title`, `cost`, or any declared/visible case data field key, validated before filtering).
+- `--wide`: disable terminal-width column drops (`COST`, `PROTOCOL`, `AGE`) and ellipsis truncation of titles and long escape commands (pipes never drop columns or truncate).
+- `--json`: print the full `telar.cases/1` JSON document (cost follows the same per-turn `readingsScope` rule as [`telar case`](#telar-case)). With `--fields <a,b>`, prints a projected `{"fields":[...],"rows":[...]}` object without `format` (see `$defs/projection` in the [schema](../design/telar.cases.v1.schema.json)).
 
-In tree mode, direct sibling groups of one protocol whose matched subtrees are all ended fold into one counted line with a runnable `telar cases --under <parent> --all` escape command. Empty results exit `0` with `No matching cases.` and no table header. Refuses with `UNKNOWN_PROTOCOL`, `UNKNOWN_STATE`, `UNKNOWN_WAITING_ON`, `UNKNOWN_FIELD`, `INVALID_SINCE`, `NOT_FOUND`, `NO_SEAT`, `NO_TRAIL`, `REPLAY_ERROR`, `NO_INSTANCE`, `NO_CONFIG`, `INVALID_SEAT`, or `SEAT_VIEW_REFUSED`.
+In tree mode, direct sibling groups of one protocol whose matched subtrees are all ended fold into one counted line with a runnable `telar cases [-i <instance>] --under <parent> --all` escape command. Empty results exit `0` with `No matching cases.` and no table header. Refuses with `UNKNOWN_PROTOCOL`, `UNKNOWN_STATE`, `UNKNOWN_WAITING_ON`, `UNKNOWN_FIELD`, `INVALID_SINCE`, `NOT_FOUND`, `AMBIGUOUS_CASE`, `NO_SEAT`, `NO_TRAIL`, `REPLAY_ERROR`, `NO_INSTANCE`, `NO_CONFIG`, `INVALID_SEAT`, or `SEAT_VIEW_REFUSED`.
 
 ### `telar case`
 

@@ -155,3 +155,32 @@ fn format_skipped(skipped: &[Value]) -> Option<String> {
         .collect();
     Some(format!("Skipped: {}", parts.join(", ")))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{format_age, render_query_all_table, render_table};
+    use serde_json::json;
+
+    #[test]
+    fn render_table_aligns_columns_and_query_all_formats_rows_and_skipped() {
+        let table = render_table(
+            &["INSTANCE", "HOST"],
+            &[
+                vec![String::from("alpha"), String::from("running")],
+                vec![String::from("b"), String::from("paused")],
+            ],
+        );
+        assert_eq!(table, "INSTANCE  HOST\nalpha     running\nb         paused");
+        assert_eq!(format_age(10_000, 5_000), "5s ago");
+        assert_eq!(format_age(200_000, 20_000), "3m ago");
+
+        let rendered = render_query_all_table(
+            "cases",
+            &[json!({"instance": "alpha", "case": "c-000001", "state": "open"})],
+            &[json!({"instance": "beta", "reason": "NO_TRAIL"})],
+        );
+        assert!(rendered.contains("INSTANCE  CASE      STATE"), "{rendered}");
+        assert!(rendered.contains("alpha     c-000001  open"), "{rendered}");
+        assert!(rendered.contains("Skipped: beta (NO_TRAIL)"), "{rendered}");
+    }
+}

@@ -9,6 +9,7 @@
     "format",
     "instance",
     "multiInstance",
+    "instances",
     "total",
     "shown",
     "flat",
@@ -24,6 +25,19 @@
       "oneOf": [{ "$ref": "#/$defs/nonEmptyString" }, { "type": "null" }]
     },
     "multiInstance": { "type": "boolean" },
+    "instances": {
+      "description": "Per-instance row counts shown in multi-instance mode; empty when multiInstance is false.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["instance", "count"],
+        "properties": {
+          "instance": { "$ref": "#/$defs/nonEmptyString" },
+          "count": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
     "total": { "type": "integer", "minimum": 0 },
     "shown": { "type": "integer", "minimum": 0 },
     "flat": { "type": "boolean" },
@@ -132,6 +146,22 @@
     }
   },
   "$defs": {
+    "projection": {
+      "description": "Projected JSON shape emitted by telar cases --json --fields <a,b>. Omits format so consumers distinguish projections from full telar.cases/1 documents.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fields", "rows"],
+      "properties": {
+        "fields": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/nonEmptyString" }
+        },
+        "rows": {
+          "type": "array",
+          "items": { "type": "object" }
+        }
+      }
+    },
     "nonEmptyString": { "type": "string", "minLength": 1 },
     "utc": {
       "description": "ISO-8601 UTC, such as 2026-01-01T00:00:00Z.",

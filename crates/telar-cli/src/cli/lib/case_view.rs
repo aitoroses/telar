@@ -15,7 +15,7 @@ use telar_core::case::{
     CasePhase, CaseSnapshot, Refusal, ReplayError, ReplayedWorld, replay_from_store_with,
     replay_view_from_store_with,
 };
-use telar_core::protocol::{CaseId, CasesSpec, is_valid_instance_name};
+use telar_core::protocol::{CaseId, CasesSpec, TypeSchema, TypeSchemaKind, is_valid_instance_name};
 use telar_core::seat::{Principal, SeatId};
 use telar_core::trail::{Fact, TrailStore};
 use telar_core::world::{AllowedCommand, Clock, GrantIssuer, PowerKind, TimestampMs};
@@ -191,19 +191,28 @@ fn read_vocab(store: &SqliteTrailStore) -> InstanceVocab {
         return vocab;
     };
     for raw in artifacts {
-        if let Ok(art) = raw.check()
-            && let Ok(spec) = CasesSpec::from_canonical_json(art.canonical_json())
-        {
-            for (name, proto) in spec.protocols() {
-                vocab.protocols.insert(name.as_str().to_owned());
-                vocab
-                    .states
-                    .extend(proto.states.iter().map(|s| s.as_str().to_owned()));
-            }
+        let Ok(art) = raw.check() else {
+            continue;
+        };
+        let Ok(spec) = CasesSpec::from_canonical_json(art.canonical_json()) else {
+            continue;
+        };
+        for (name, proto) in spec.protocols() {
+            vocab.protocols.insert(name.as_str().to_owned());
             vocab
-                .roles
-                .extend(spec.roles().keys().map(|r| r.as_str().to_owned()));
+                .states
+                .extend(proto.states.iter().map(|s| s.as_str().to_owned()));
+            if let Some(TypeSchema {
+                kind: TypeSchemaKind::Struct { fields, .. },
+                ..
+            }) = spec.schemas().get(&proto.data_schema)
+            {
+                vocab.fields.extend(fields.keys().cloned());
+            }
         }
+        vocab
+            .roles
+            .extend(spec.roles().keys().map(|r| r.as_str().to_owned()));
     }
     vocab
 }
@@ -219,49 +228,48 @@ pub(super) fn load_all_with_skipped(cli_env: &CliEnv) -> Result<AllLoaded, Refus
         .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check HOME and the XDG directories."))?;
     let (mut loaded, mut skipped) = (Vec::new(), Vec::new());
     for entry in entries {
-        match entry {
-            RegisteredEntry::Invalid { home, error } => skipped.push(SkippedInstance {
-                instance: home.name,
-                reason: error,
-            }),
-            RegisteredEntry::Valid(reg) => load_one_registered(reg.home, &mut loaded, &mut skipped),
-        }
+        let home = match entry {
+            RegisteredEntry::Invalid { home, error } => {
+                skipped.push(SkippedInstance {
+                    instance: home.name,
+                    reason: error,
+                });
+                continue;
+            }
+            RegisteredEntry::Valid(reg) => reg.home,
+        };
+        let instance = home.name.clone();
+        let reason = match home.probe_trail() {
+            Ok(true) => match open_readonly_store(&home) {
+                Ok(store) => {
+                    let vocab = read_vocab(&store);
+                    match replay_from_store_with(
+                        &store,
+                        &default_validators(),
+                        &mut default_evaluators(),
+                    ) {
+                        Ok(world) => {
+                            loaded.push(Loaded {
+                                instance,
+                                home,
+                                world,
+                                visible: None,
+                                viewer_seat: None,
+                                vocab,
+                            });
+                            continue;
+                        }
+                        Err(_) => String::from("REPLAY_ERROR"),
+                    }
+                }
+                Err(_) => String::from("TRAIL_ERROR"),
+            },
+            Ok(false) => String::from("NO_TRAIL"),
+            Err(r) => r,
+        };
+        skipped.push(SkippedInstance { instance, reason });
     }
     Ok((loaded, skipped))
-}
-
-fn load_one_registered(
-    home: InstallationHome,
-    loaded: &mut Vec<Loaded>,
-    skipped: &mut Vec<SkippedInstance>,
-) {
-    let instance = home.name.clone();
-    let skip = |skipped: &mut Vec<SkippedInstance>, reason: String| {
-        skipped.push(SkippedInstance {
-            instance: instance.clone(),
-            reason,
-        });
-    };
-    match home.probe_trail() {
-        Ok(true) => {}
-        Ok(false) => return skip(skipped, String::from("NO_TRAIL")),
-        Err(reason) => return skip(skipped, reason),
-    }
-    let Ok(store) = open_readonly_store(&home) else {
-        return skip(skipped, String::from("TRAIL_ERROR"));
-    };
-    let vocab = read_vocab(&store);
-    match replay_from_store_with(&store, &default_validators(), &mut default_evaluators()) {
-        Ok(world) => loaded.push(Loaded {
-            instance,
-            home,
-            world,
-            visible: None,
-            viewer_seat: None,
-            vocab,
-        }),
-        Err(_) => skip(skipped, String::from("REPLAY_ERROR")),
-    }
 }
 
 fn pick(
