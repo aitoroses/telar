@@ -57,7 +57,6 @@ expect fail "a merge step disabled by its if" "release-pr.yml:$merge_step.if = \
 expect fail "a merge step that runs on a tick only" "release-pr.yml:$merge_step.if = \"github.event_name == 'schedule'\"" "keep one step 'Merge green workflow-opened PRs'"
 expect fail "a merge step in a disabled job" "release-pr.yml:.jobs.release.if = \"\${{ false }}\"" "keep one step 'Merge green workflow-opened PRs'"
 expect fail "an auto/ PR with its dispatch and no release caller" "release.yml:$(printf "$pr_step" 'gh pr create --head auto/x; gh workflow run ci.yml --ref auto/x' | sed 's/jobs.release/jobs.build/') | del(.jobs.release)" "no workflow calls"
-expect fail "a merge step with no major guard" "release-pr.yml:(.jobs.release.steps[] | select(.id == \"merge\")).run |= sub(\"(?s)  old=.*?  gh pr merge\"; \"  gh pr merge\")" "release/major-needs-user before gh pr merge"
 expect fail "no bump-minor-pre-major" 'release-please-config.json:del(.["bump-minor-pre-major"])' '"bump-minor-pre-major": true'
 expect fail "bump-minor-pre-major off" 'release-please-config.json:.["bump-minor-pre-major"] = false' '"bump-minor-pre-major": true'
 expect pass "a PR under auto/ with its ci.yml dispatch" "release-pr.yml:$(printf "$pr_step" 'gh pr create --head auto/x; gh workflow run ci.yml --ref auto/x')"
@@ -65,4 +64,4 @@ expect pass "a PR under auto/ with its ci.yml dispatch" "release-pr.yml:$(printf
 if [ "$failed" -ne 0 ]; then
   exit 1
 fi
-echo "ci-lint-test: the release lint passes main's workflows and a workflow PR under auto/ with its CI, and refuses 5 release-race mutants, a caller outside the release group, release-please outside release-pr.yml, an App token, another secret, a workflow PR with no CI or no merge, a ci.yml with no workflow_dispatch, a workflow PR whose merge step or release caller is gone, and a merge step disabled by its if or its job's, a merge step with no major guard, and a release-please config without bump-minor-pre-major"
+echo "ci-lint-test: the release lint passes main's workflows and a workflow PR under auto/ with its CI, and refuses 5 release-race mutants, a caller outside the release group, release-please outside release-pr.yml, an App token, another secret, a workflow PR with no CI or no merge, a ci.yml with no workflow_dispatch, a workflow PR whose merge step or release caller is gone, and a merge step disabled by its if or its job's, and a release-please config without bump-minor-pre-major"

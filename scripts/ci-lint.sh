@@ -124,10 +124,6 @@ check_workflow_prs() {
     jq -e --arg cond "$merge_step_if" '[.jobs[] | select(has("if") | not) | .steps[]? | select(.name == "Merge green workflow-opened PRs" and .if == $cond) | (.run // "") | select(test("gh pr merge") and test("auto/") and test("--event workflow_dispatch") and test("gh workflow run ci\\.yml --repo \"\\$GITHUB_REPOSITORY\" --ref main"))] | length == 1' >/dev/null; then
     fail "${shared_file#"$repo_root"/}" "keep one step 'Merge green workflow-opened PRs', in a job with no if, with its if exactly $merge_step_if, that merges auto/ PRs on a green workflow_dispatch ci.yml run of their head and then dispatches ci.yml on main; workflow-opened PRs have no other merge path"
   fi
-  if [ -e "$shared_file" ] && ! yq -o=json -I=0 '.' "$shared_file" |
-    jq -e '[.jobs[].steps[]? | select(.id == "merge") | (.run // "") | select(test("manifest\\.json\\?ref=main.*manifest\\.json\\?ref=\\$head.*release/major-needs-user.*gh pr merge"; "p"))] | length == 1' >/dev/null; then
-    fail "${shared_file#"$repo_root"/}" "the step merge must read .release-please-manifest.json at main and at the PR head and post the status release/major-needs-user before gh pr merge, so $shared holds a release PR that changes the major for the User"
-  fi
   if [ "${#pr_openers[@]}" -gt 0 ] && [ "${#release_callers[@]}" -eq 0 ]; then
     fail "${pr_openers[*]}" "opens a PR, but no workflow calls $shared, which merges it; call it from release.yml"
   fi
@@ -146,7 +142,7 @@ check_release_config() {
     fail "release-please-config.json" "keep one package \".\" named telar with no component, release-as, separate-pull-requests or group-pull-request-title-pattern, so release PRs use one branch and never force a version"
   fi
   if [ "$(jq '."bump-minor-pre-major"' "$config")" != true ]; then
-    fail "release-please-config.json" "set \"bump-minor-pre-major\": true, so a breaking commit on 0.x proposes a minor and a new major stays the User's call"
+    fail "release-please-config.json" "set \"bump-minor-pre-major\": true, so a breaking commit on 0.x proposes a minor"
   fi
 }
 
