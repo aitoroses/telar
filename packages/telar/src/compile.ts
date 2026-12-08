@@ -956,6 +956,11 @@ function lowerEffect(ctx: CompileCtx, eff: Effect, path: string): EffectDecl {
           : {}),
       };
     }
+    case "cancel-children-effect":
+      return {
+        kind: "cancel-children",
+        reason: liftArg(eff.reason, `${path}.reason`),
+      };
     default:
       return exhaustive(eff);
   }

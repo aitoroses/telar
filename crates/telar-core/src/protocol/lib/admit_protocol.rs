@@ -170,7 +170,7 @@ fn verify_protocol_steps(
             );
         }
         for (ei, eff) in step.then.iter().enumerate() {
-            verify_effect(&mut v, &ctx, eff, &format!("{spath}.then[{ei}]"));
+            verify_effect(&mut v, &ctx, ei, eff, &format!("{spath}.then[{ei}]"));
         }
     }
     (
@@ -523,7 +523,13 @@ fn check_children_protocol_ref(
     }
 }
 
-fn verify_effect(v: &mut Verifier<'_, '_>, ctx: &StepCtx<'_>, eff: &EffectSpec, p: &str) {
+fn verify_effect(
+    v: &mut Verifier<'_, '_>,
+    ctx: &StepCtx<'_>,
+    index: usize,
+    eff: &EffectSpec,
+    p: &str,
+) {
     match eff {
         EffectSpec::RecordData {
             mode,
@@ -557,6 +563,9 @@ fn verify_effect(v: &mut Verifier<'_, '_>, ctx: &StepCtx<'_>, eff: &EffectSpec, 
                 v.unknown(&format!("{p}.action"), format!("unknown action {action}"));
             }
             v.verify_args(ctx, args, &format!("{p}.args"));
+        }
+        EffectSpec::CancelChildren { reason } => {
+            v.verify_cancel_children(ctx, index, reason, p);
         }
     }
 }

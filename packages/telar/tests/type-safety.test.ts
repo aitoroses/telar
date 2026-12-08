@@ -6,6 +6,7 @@ import {
   append,
   authorize,
   bound,
+  cancelChildren,
   caseRef,
   casesEnded,
   check,
@@ -535,6 +536,46 @@ describe("tsrs compile-time type safety", () => {
         childField: "ask",
         guide: "The asker withdrew {{ask}}",
       },
+    ]);
+  });
+
+  it("lowers cancelChildren to a cancel-children effect with lifted reason", () => {
+    const work = fields({ title: nonEmpty });
+    const withdrawShape = contract("withdraw-shape", { reason: nonEmpty });
+    const p = protocol("work", {
+      states: ["open", "withdrawn", "abandoned"],
+      start: "open",
+      final: ["withdrawn", "abandoned"],
+      data: work,
+      steps: [
+        step("withdraw", {
+          from: "open",
+          to: "withdrawn",
+          needs: [answer(user, withdrawShape)],
+          then: [cancelChildren({ reason: fromAnswer("reason") })],
+        }),
+        step("abandon", {
+          from: "open",
+          to: "abandoned",
+          then: [cancelChildren({ reason: "parent-abandoned" })],
+        }),
+      ],
+    });
+    const compiled = compile(
+      installation({
+        name: "cancel-children-test",
+        roles: [user],
+        classes: [cls],
+        root: p,
+        protocols: [p],
+        roster: { seating: {}, caps: {}, grants: {} },
+      }),
+    );
+    expect(compiled.protocols["work"]?.steps[0]?.then).toEqual([
+      { kind: "cancel-children", reason: { $answer: "reason" } },
+    ]);
+    expect(compiled.protocols["work"]?.steps[1]?.then).toEqual([
+      { kind: "cancel-children", reason: { $literal: "parent-abandoned" } },
     ]);
   });
 });

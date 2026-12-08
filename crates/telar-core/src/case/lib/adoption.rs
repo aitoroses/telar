@@ -187,7 +187,8 @@ fn opened_from_protocol(
             EffectSpec::OpenChild { protocol, .. } => Some(protocol.clone()),
             EffectSpec::RecordData { .. }
             | EffectSpec::EmitMessage { .. }
-            | EffectSpec::CallAction { .. } => None,
+            | EffectSpec::CallAction { .. }
+            | EffectSpec::CancelChildren { .. } => None,
         })
     });
     let ack_opens = cases.messages().keys().flat_map(|kind| {

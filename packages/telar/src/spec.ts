@@ -220,6 +220,7 @@ export {
   append,
   authorize,
   boundReached,
+  cancelChildren,
   casesEnded,
   checkFailed,
   childrenEnded,

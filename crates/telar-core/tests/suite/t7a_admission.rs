@@ -124,7 +124,8 @@ mod tests {
                 EffectSpec::RecordData { .. }
                 | EffectSpec::OpenChild { .. }
                 | EffectSpec::EmitMessage { .. }
-                | EffectSpec::CallAction { .. } => None,
+                | EffectSpec::CallAction { .. }
+                | EffectSpec::CancelChildren { .. } => None,
             })
             .collect();
         let expected = [

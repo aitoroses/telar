@@ -417,11 +417,11 @@ Equality filter (`where`) for [`childrenEnded`](spec-core.md#childrenended), [`c
 ### `Effect`
 
 ```ts
-import type { AnyMessageKind, AnyRole, CallActionEffectNode, Effect, ProtocolTarget, RecordMode } from "telar/spec";
-type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<Effect, CallActionEffectNode | { readonly kind: "record-data-effect"; readonly mode: RecordMode; readonly targetField: string; readonly source: unknown } | { readonly kind: "open-child-effect"; readonly protocol: ProtocolTarget; readonly forRole: AnyRole; readonly seatScopeFrom?: string; readonly data: Readonly<Record<string, unknown>> } | { readonly kind: "emit-message-effect"; readonly message: AnyMessageKind; readonly toRole: AnyRole; readonly payload?: Readonly<Record<string, unknown>> }> = true;
+import type { AnyMessageKind, AnyRole, ArgInput, CallActionEffectNode, Effect, ProtocolTarget, RecordMode } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<Effect, CallActionEffectNode | { readonly kind: "record-data-effect"; readonly mode: RecordMode; readonly targetField: string; readonly source: unknown } | { readonly kind: "open-child-effect"; readonly protocol: ProtocolTarget; readonly forRole: AnyRole; readonly seatScopeFrom?: string; readonly data: Readonly<Record<string, unknown>> } | { readonly kind: "emit-message-effect"; readonly message: AnyMessageKind; readonly toRole: AnyRole; readonly payload?: Readonly<Record<string, unknown>> } | { readonly kind: "cancel-children-effect"; readonly reason: ArgInput<string> }> = true;
 ```
 
-Discriminated union of step effects (`"call-action-effect" | "record-data-effect" | "open-child-effect" | "emit-message-effect"`) produced by actions, [`set`](spec-core.md#set), [`append`](spec-core.md#append), [`openChild`](spec-core.md#openchild), and [`emit`](spec-core.md#emit). See [Effect](../learn/02-protocols-and-needs.md#effect).
+Discriminated union of step effects (`"call-action-effect" | "record-data-effect" | "open-child-effect" | "emit-message-effect" | "cancel-children-effect"`) produced by actions, [`set`](spec-core.md#set), [`append`](spec-core.md#append), [`openChild`](spec-core.md#openchild), [`emit`](spec-core.md#emit), and [`cancelChildren`](spec-core.md#cancelchildren). See [Effect](../learn/02-protocols-and-needs.md#effect).
 
 ### `FieldHandlesOfProtocolData`
 

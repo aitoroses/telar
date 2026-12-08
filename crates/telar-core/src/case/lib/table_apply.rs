@@ -4,7 +4,7 @@ use super::computed::{
     CaseEvaluator, CaseSeams, Selector, eval_std_computed, select_step, verify_check_method,
 };
 use super::delivery::{apply_delivery_fact, apply_hook_observed};
-use super::effects::ChildOpenPolicy;
+use super::effects::{ChildOpenPolicy, PendingEffect};
 use super::moves::apply_case_moved;
 use super::needs::{NeedInputs, UsedNeeds, cases_awaiting, children_awaiting_parent, eval_need};
 use super::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
@@ -597,6 +597,32 @@ fn apply_case_closed(
     Ok(())
 }
 
+fn consume_pending_cancel(
+    table: &mut CaseTable,
+    case_id: &CaseId,
+    reason: &str,
+) -> Result<(), ReplayError> {
+    if table.pending_effects.is_empty() {
+        return Ok(());
+    }
+    let matched = matches!(
+        table.pending_effects.front(),
+        Some(PendingEffect::CancelChild {
+            child_case_id,
+            reason: expected,
+            ..
+        }) if child_case_id == case_id && expected.as_str() == reason
+    );
+    if !matched {
+        return Err(ReplayError::InvalidCancel {
+            case_id: case_id.as_str().to_owned(),
+            reason: String::from("case-cancelled does not match pending effect"),
+        });
+    }
+    table.pending_effects.pop_front();
+    Ok(())
+}
+
 fn apply_case_cancelled(
     table: &mut CaseTable,
     spec: &CasesSpec,
@@ -607,6 +633,7 @@ fn apply_case_cancelled(
         case_id: case_id.as_str().to_owned(),
         reason: msg,
     };
+    consume_pending_cancel(table, case_id, reason)?;
     let has_open = table
         .cases
         .get(case_id)

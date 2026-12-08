@@ -85,6 +85,7 @@ mod tests {
         "case released after a cancel",
         "case held by an unknown case",
         "case held by a listed case still open",
+        "step cancelled open children",
     ];
     const START: i64 = 100;
     const WITHIN: i64 = 10;
@@ -198,6 +199,7 @@ mod tests {
     const BLIND_OPS: [Op; 3] = [Op::Send, Op::Rules(Who::Cos), Op::Rules(Who::Lead)];
     const CASES_ANSWERS: &[(Who, Payload)] = &[
         (Who::Cos, &[("_tag", "Order"), ("project", "alpha")]),
+        (Who::Owner, &[("_tag", "Withdraw")]),
         (Who::Lead, &[("_tag", "Follow"), ("ref", "c-000002")]),
         (Who::Lead, &[("_tag", "Follow"), ("ref", "c-000003")]),
         (Who::Lead, &[("_tag", "Follow"), ("ref", "c-000099")]),
@@ -352,6 +354,15 @@ mod tests {
         spec["schemas"]["out-data"]["fields"]["after"] = json!({"schema": refs, "optional": true});
         spec["schemas"]["out-ans"]["variants"]["Follow"] = json!({"kind": "struct",
             "fields": {"ref": {"schema": {"kind": "string", "nonEmpty": true}}}});
+        spec["schemas"]["talk-ans"]["variants"]["Withdraw"] =
+            json!({"kind": "struct", "fields": {}});
+        let withdraw = json!({"name": "withdraw", "from": "talking", "to": "closed",
+            "needs": [{"kind": "answer", "roles": ["owner"], "shape": "talk-ans", "variants": ["Withdraw"]}],
+            "then": [{"kind": "cancel-children", "reason": {"$literal": "withdrawn"}}]});
+        spec["protocols"]["conv"]["steps"]
+            .as_array_mut()
+            .unwrap()
+            .push(withdraw);
         let outcome = &mut spec["protocols"]["outcome"];
         outcome["engineManagedFields"]["after"] = json!({"allowFromParentEffect": false});
         outcome["states"] = json!(["ordered", "released", "closed"]);
@@ -2032,7 +2043,8 @@ mod tests {
                         .iter()
                         .filter(|s| &s.from == snap.state())
                         .any(|s| {
-                            proto.is_final(&s.to) || step_waits_on_child(&s.needs, &open_children)
+                            (proto.is_final(&s.to) && !s.cancels_children())
+                                || step_waits_on_child(&s.needs, &open_children)
                         })
                 })
     }
@@ -2369,23 +2381,32 @@ mod tests {
         .collect()
     }
 
+    fn step_cancelled_child(all: &WorldCases, cases: &[CaseSnapshot]) -> bool {
+        cases.iter().any(|c| {
+            c.phase() == CasePhase::Cancelled
+                && c.cancel_reason() == Some("withdrawn")
+                && c.parent()
+                    .and_then(|p| all.get(p))
+                    .is_some_and(|p| p.phase() == CasePhase::Closed)
+        })
+    }
+
     fn follow_labels(eng: &Eng, cases: &[CaseSnapshot]) -> Vec<&'static str> {
         let all = eng.snapshots();
         let outcomes = || cases.iter().filter(|c| c.protocol().as_str() == "outcome");
         let phase_of = |id: &Option<CaseId>| {
             id.as_ref()
-                .and_then(|id| all.get(id))
+                .and_then(|i| all.get(i))
                 .map(CaseSnapshot::phase)
         };
         let moved = |c: &&CaseSnapshot| matches!(c.state().as_str(), "released" | "closed");
         let listed = |c: &CaseSnapshot| listed_in(c, "after");
+        let live =
+            |c: &CaseSnapshot| c.phase() == CasePhase::Open && c.state().as_str() == "ordered";
         let waits = outcomes().any(|c| {
-            let live = c.phase() == CasePhase::Open && c.state().as_str() == "ordered";
-            live && cases_block_waiting(eng, &all, c)
-                && eng
-                    .debts(c.id())
-                    .iter()
-                    .any(|d| *d.subject() == State && !d.is_waiting())
+            live(c)
+                && cases_block_waiting(eng, &all, c)
+                && (eng.debts(c.id()).iter()).any(|d| *d.subject() == State && !d.is_waiting())
         });
         let cancelled = |c: &&CaseSnapshot| {
             listed(c)
@@ -2393,10 +2414,7 @@ mod tests {
                 .any(|i| phase_of(i) == Some(CasePhase::Cancelled))
         };
         let held = |pred: fn(Option<CasePhase>) -> bool| {
-            outcomes().any(|c| {
-                let live = c.phase() == CasePhase::Open && c.state().as_str() == "ordered";
-                live && listed(c).iter().any(|i| pred(phase_of(i)))
-            })
+            outcomes().any(|c| live(c) && listed(c).iter().any(|i| pred(phase_of(i))))
         };
         [
             (waits, "case waits on an open case"),
@@ -2412,6 +2430,10 @@ mod tests {
             (
                 held(|p| p.is_some_and(|p| !ended(p))),
                 "case held by a listed case still open",
+            ),
+            (
+                step_cancelled_child(&all, cases),
+                "step cancelled open children",
             ),
         ]
         .into_iter()

@@ -266,7 +266,8 @@ export type EffectDecl =
       readonly toRole: string;
       readonly payloadMap?: Rec<ArgValue>;
     }
-  | { readonly kind: "call-action"; readonly action: string; readonly args: Rec<ArgValue> };
+  | { readonly kind: "call-action"; readonly action: string; readonly args: Rec<ArgValue> }
+  | { readonly kind: "cancel-children"; readonly reason: ArgValue };
 
 export interface BoundByFieldDecl {
   readonly field: string;

@@ -346,6 +346,10 @@ enum RawEffect {
         #[serde(rename = "args")]
         _args: IgnoredAny,
     },
+    CancelChildren {
+        #[serde(rename = "reason")]
+        _reason: IgnoredAny,
+    },
 }
 
 #[derive(Deserialize)]
@@ -1157,6 +1161,15 @@ fn convert_effect(
             action,
             args: parse_arg_map(exact_eff, "args", epath)?,
         }),
+        RawEffect::CancelChildren { .. } => {
+            let rpath = format!("{epath}.reason");
+            let raw_reason = exact_eff
+                .and_then(|e| e.get("reason"))
+                .ok_or_else(|| wire_err(&rpath, "missing reason"))?;
+            Ok(EffectSpec::CancelChildren {
+                reason: parse_arg_value(raw_reason, &rpath)?,
+            })
+        }
     }
 }
 
