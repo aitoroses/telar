@@ -81,6 +81,30 @@ pub fn start_prompt(cli: SeatCli<'_>) -> String {
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StuckSeatNotice {
+    pub seat: String,
+    pub role: String,
+    pub thread: Option<String>,
+    pub error: Option<String>,
+    pub debt_lines: Vec<String>,
+    pub unread_lines: Vec<String>,
+    pub last_reply: Option<String>,
+    pub next_backoff_ms: Option<i64>,
+}
+
+fn format_backoff_ms(ms: i64) -> String {
+    if ms <= 0 {
+        String::from("0ms")
+    } else if ms.rem_euclid(60_000) == 0 {
+        format!("{}m", ms.div_euclid(60_000))
+    } else if ms.rem_euclid(1_000) == 0 {
+        format!("{}s", ms.div_euclid(1_000))
+    } else {
+        format!("{ms}ms")
+    }
+}
+
 #[must_use]
 pub fn nudge_prompt(
     cli: SeatCli<'_>,
@@ -98,10 +122,46 @@ pub fn nudge_prompt(
         TellKind::Rewake => {
             format!("telar {tag}: your turn ended with this still owed.")
         }
+        TellKind::StuckRewake => {
+            format!("telar {tag}: you are marked stuck and this is still owed.")
+        }
     };
     let mut lines = vec![head];
     lines.extend(debt_lines.iter().cloned());
     lines.extend(unread_lines.iter().cloned());
+    lines.push(command_sentence(cli));
+    lines.join("\n")
+}
+
+#[must_use]
+pub fn stuck_notice_prompt(cli: SeatCli<'_>, notices: &[StuckSeatNotice]) -> String {
+    let mut lines = vec![String::from(
+        "telar stuck-seat notice: the following seat(s) are stuck and will be re-woken with backoff:",
+    )];
+    for n in notices {
+        let thread = n.thread.as_deref().filter(|t| !t.is_empty()).unwrap_or("-");
+        lines.push(format!(
+            "- seat {} (role {}, thread {thread})",
+            n.seat, n.role
+        ));
+        let reason = n.error.as_deref().map_or_else(
+            || String::from("turn ended with unchanged work after re-wake"),
+            |err| format!("wake failed ({err})"),
+        );
+        lines.push(format!("  reason: {reason}"));
+        if let Some(ms) = n.next_backoff_ms {
+            lines.push(format!("  next re-wake: in {}", format_backoff_ms(ms)));
+        }
+        lines.extend(
+            n.debt_lines
+                .iter()
+                .chain(&n.unread_lines)
+                .map(|l| format!("  {l}")),
+        );
+        if let Some(reply) = n.last_reply.as_deref().filter(|r| !r.is_empty()) {
+            lines.push(format!("  last reply: {reply}"));
+        }
+    }
     lines.push(command_sentence(cli));
     lines.join("\n")
 }

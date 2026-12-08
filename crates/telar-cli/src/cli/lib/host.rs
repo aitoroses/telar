@@ -290,7 +290,8 @@ fn execute_opened_pass(
     adopt_and_move_for_host(opened, (&config.spec, &loaded.module, home))?;
     let attempted_displaced = close_displaced_seats(opened, config, home, &mut *err)?;
     let seats = prepare_pass_state(opened, config, home, (reports, &mut *err))?;
-    run_seat_nudge_pass(config, home, (opened, &mut *err), &seats)?;
+    let now_ms = opened.engine.clock().now_utc_ms().as_i64();
+    run_seat_nudge_pass(config, home, (opened, &mut *err), &seats, now_ms)?;
     close_ended_seats(opened, config, home, &mut *err, &attempted_displaced)?;
     home.write_last_pass(mint_clock_power()?.now_utc_ms())?;
     home.clear_last_error()

@@ -21,6 +21,7 @@ mod home_view;
 mod host;
 mod host_openings;
 mod host_runner;
+mod host_stuck;
 mod installation;
 mod js_transport;
 mod lock_schema;

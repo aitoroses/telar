@@ -58,6 +58,7 @@ export interface RunnerReport {
   readonly identity?: RunnerIdentity;
   readonly work?: readonly RunnerWork[];
   readonly answers?: readonly RunnerAnswer[];
+  readonly lastReply?: string;
 }
 
 /** One debt the seat owes at this pass; `message` is set when the debt answers a message. */

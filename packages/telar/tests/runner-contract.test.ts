@@ -222,7 +222,7 @@ describe("checkRunner (telar/contract)", () => {
         return {
           exitCode: 0,
           stdout:
-            '{"session_id":"sess-42","uuid":"w-1","model":"sonnet","total_cost_usd":0.12,"duration_ms":1500,"usage":{"input_tokens":50,"output_tokens":20}}',
+            '{"session_id":"sess-42","uuid":"w-1","model":"sonnet","result":"Done checking.","total_cost_usd":0.12,"duration_ms":1500,"usage":{"input_tokens":50,"output_tokens":20}}',
           stderr: "",
           startedAt: "2026-11-30T10:00:00Z",
           endedAt: "2026-11-30T10:00:02Z",
@@ -258,6 +258,7 @@ describe("checkRunner (telar/contract)", () => {
     expect(woke.work?.[0]?.evidence).toEqual({
       readings: { usd: 0.12, "tokens.input": 50, "tokens.output": 20 },
     });
+    expect(woke.lastReply).toBe("Done checking.");
   });
 
   it("enforces canonical ISO-UTC at, WorkEvidence type, and no readings.durationMs", () => {

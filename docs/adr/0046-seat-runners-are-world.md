@@ -64,4 +64,5 @@ Every seam where `telar` meets the world follows one pattern:
 
 ## Amended
 
-[ADR 0051](0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md) adds `identity: { env, value }` to the runner's report, so a command inside a runner's thread finds its seat.
+- [ADR 0051](0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md) adds `identity: { env, value }` to the runner's report, so a command inside a runner's thread finds its seat.
+- [ADR 0067](0067-stuck-seats-re-wake-with-backoff-and-notify-a-configured-role.md) adds optional `lastReply?: string` to `RunnerReport` (kept in local host seat state, never on the trail) and `seating.stuck` for capped backoff re-wakes and supervisor notification.

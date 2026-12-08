@@ -34,9 +34,16 @@ export interface RoleSeatingBase {
 export type RoleSeating<Runners extends readonly AnyRunner[] = readonly []> = RoleSeatingBase &
   RunnerChoice<Runners>;
 
+/** Stuck-seat backoff and supervisor-notification settings under `Seating.stuck`. */
+export interface StuckSeating {
+  readonly notifyRole?: string | undefined;
+  readonly backoffMs?: readonly number[] | undefined;
+}
+
 /** Which runner and typed options `telar host` uses for each role. */
 export type Seating<Runners extends readonly AnyRunner[] = readonly []> = RunnerChoice<Runners> & {
   readonly roles?: Readonly<Record<string, RoleSeating<Runners>>> | undefined;
+  readonly stuck?: StuckSeating | undefined;
 };
 
 interface RuntimeSeating {
@@ -50,6 +57,7 @@ interface RuntimeSeating {
         >
       >
     | undefined;
+  readonly stuck?: StuckSeating | undefined;
 }
 
 function mergeOptions(defaults: unknown, team: unknown): unknown {
@@ -92,5 +100,15 @@ export function mergeSeating(
     roles[role] = { ...roles[role], ...entry, ...(options !== undefined ? { options } : {}) };
   }
   const options = mergeOptions(defaults.options, team.options);
-  return { ...defaults, ...team, ...(options !== undefined ? { options } : {}), roles };
+  const stuck =
+    defaults.stuck !== undefined && team.stuck !== undefined
+      ? { ...defaults.stuck, ...team.stuck }
+      : (team.stuck ?? defaults.stuck);
+  return {
+    ...defaults,
+    ...team,
+    ...(options !== undefined ? { options } : {}),
+    roles,
+    ...(stuck !== undefined ? { stuck } : {}),
+  };
 }

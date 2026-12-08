@@ -243,7 +243,14 @@ const DEFAULT_SEAT: RunnerSeatRef = {
   binding: { kind: "case", case_id: "c-000001" },
 };
 const RUNNER_STATES: ReadonlySet<string> = new Set(["working", "idle", "ended"]);
-const REPORT_KEYS: ReadonlySet<string> = new Set(["ref", "state", "holder", "identity", "work"]);
+const REPORT_KEYS: ReadonlySet<string> = new Set([
+  "ref",
+  "state",
+  "holder",
+  "identity",
+  "work",
+  "lastReply",
+]);
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const WORK_KEYS: ReadonlySet<string> = new Set(["id", "startedAt", "endedAt", "evidence"]);
 const refuseRead = (): never => {
@@ -346,6 +353,8 @@ function checkRunnerReport(
   if (r.work !== undefined && !Array.isArray(r.work))
     out.push({ rule: "work", message: `${rule} work must be an array` });
   else for (const item of r.work ?? []) checkWorkItem(item, seen, out);
+  if (r.lastReply !== undefined && typeof r.lastReply !== "string")
+    out.push({ rule: "lastReply", message: `${rule} lastReply must be a string` });
 }
 
 /** Runner contract (interfaces.md §4.1): wake/ref, resume, poll work once by id, ended -> end (twice, idempotent), GRANT_REFUSED. */

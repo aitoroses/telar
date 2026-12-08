@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use telar_core::protocol::{ExactJson, InstallationSpec, parse_exact_json};
 use telar_scenario::loader::{LiveInput, ScenarioInput};
-use telar_std::host::{SourceInstance, parse_sources};
+use telar_std::host::{SourceInstance, StuckBackoff, parse_sources};
 
 const DEFAULT_POLL_MS: u64 = 5_000;
 
@@ -24,10 +24,17 @@ pub(super) struct RoleSeatingConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct StuckSeatingConfig {
+    pub notify_role: Option<String>,
+    pub backoff: StuckBackoff,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct SeatingConfig {
     pub runner: Option<String>,
     pub options: BTreeMap<String, ExactJson>,
     pub roles: BTreeMap<String, RoleSeatingConfig>,
+    pub stuck: StuckSeatingConfig,
 }
 
 impl SeatingConfig {
@@ -139,7 +146,58 @@ pub(super) fn parse_seating(raw: Option<&ExactJson>) -> Result<SeatingConfig, St
                 .insert(role.clone(), parse_role_seating(role, entry)?);
         }
     }
+    cfg.stuck = parse_stuck_seating(val.get("stuck"))?;
     Ok(cfg)
+}
+
+fn parse_stuck_seating(raw: Option<&ExactJson>) -> Result<StuckSeatingConfig, String> {
+    let Some(val) = raw.filter(|v| !matches!(v, ExactJson::Null)) else {
+        return Ok(StuckSeatingConfig::default());
+    };
+    let bad = |msg: &str| format!("INVALID_CONFIG: seating.stuck{msg}");
+    let obj = val.as_object().ok_or_else(|| bad(" must be an object"))?;
+    if let Some(key) = obj.keys().find(|k| *k != "notifyRole" && *k != "backoffMs") {
+        return Err(bad(&format!(
+            ".{key}: unknown key; allowed: notifyRole, backoffMs"
+        )));
+    }
+    let notify_role = obj
+        .get("notifyRole")
+        .filter(|v| !matches!(v, ExactJson::Null))
+        .map(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| bad(".notifyRole must be a non-empty string"))
+        })
+        .transpose()?;
+    let backoff = match obj
+        .get("backoffMs")
+        .filter(|v| !matches!(v, ExactJson::Null))
+    {
+        None => StuckBackoff::default(),
+        Some(v) => {
+            let items = v
+                .as_array()
+                .ok_or_else(|| bad(".backoffMs must be a non-empty array of positive integers"))?;
+            let values = items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    item.as_number()
+                        .and_then(|_| item.to_json_string().parse::<i64>().ok())
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| bad(&format!(".backoffMs[{i}] must be a positive integer")))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            StuckBackoff::new(values).ok_or_else(|| bad(".backoffMs must not be empty"))?
+        }
+    };
+    Ok(StuckSeatingConfig {
+        notify_role,
+        backoff,
+    })
 }
 
 fn parse_role_seating(role: &str, val: &ExactJson) -> Result<RoleSeatingConfig, String> {

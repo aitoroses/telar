@@ -32,6 +32,7 @@ export {
   type SeatKey,
   type SeatRunner,
   type Seating,
+  type StuckSeating,
 } from "./seating.js";
 export {
   RunnerError,

@@ -298,6 +298,7 @@ describe("defineRunner", () => {
               options: { effort: "low" },
             },
           },
+          stuck: { notifyRole: "supervisor", backoffMs: [600_000, 1_200_000] },
         },
         {
           runner: "acme/runner/fake/1",
@@ -305,6 +306,7 @@ describe("defineRunner", () => {
           roles: {
             worker: { runner: "telar.std/runner/claude-code/1", options: { model: "haiku" } },
           },
+          stuck: { backoffMs: [10_000, 20_000, 40_000] },
         },
       ),
     ).toEqual({
@@ -317,6 +319,7 @@ describe("defineRunner", () => {
           options: { effort: "low", model: "haiku" },
         },
       },
+      stuck: { notifyRole: "supervisor", backoffMs: [10_000, 20_000, 40_000] },
     });
 
     const negativeCases = (): void => {

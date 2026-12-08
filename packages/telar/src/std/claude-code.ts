@@ -104,6 +104,8 @@ export const claudeCodeRunner: Runner<typeof CLAUDE_CODE_RUNNER_ID, ClaudeCodeRu
       const id = optStr(parsed, "uuid") ?? `${runnerRef}:${out.startedAt}`;
       const readings = extractReadings(parsed);
       const evidence = Object.keys(readings).length > 0 ? { readings } : undefined;
+      const rawResult = optStr(parsed, "result")?.trim();
+      const lastReply = rawResult !== undefined && rawResult.length > 0 ? rawResult : undefined;
       return {
         ref: runnerRef,
         state: "idle",
@@ -116,6 +118,7 @@ export const claudeCodeRunner: Runner<typeof CLAUDE_CODE_RUNNER_ID, ClaudeCodeRu
             ...(evidence !== undefined ? { evidence } : {}),
           },
         ],
+        ...(lastReply !== undefined ? { lastReply } : {}),
       };
     },
     poll: ({ ref }) => ({ ref, state: "idle" }),

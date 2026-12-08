@@ -19,6 +19,7 @@ mod host_network_power;
 mod host_observers;
 mod host_runners;
 mod host_sources;
+mod host_stuck;
 mod multi_instance_cli;
 mod no_instance_cli;
 mod query_cli;

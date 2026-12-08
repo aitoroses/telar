@@ -15,15 +15,20 @@ On each idle pass for a seat thread:
 5. If the seat has work, the digest matches the previous digest, and the turn started by the last wake has not ended, do not tell again.
 6. If the seat has work, the digest matches the previous digest, and the turn started by the last wake has ended:
    - at `attempts = 1`: send one re-wake ("your turn ended with this still owed", `attempts = 2`, recording the new turn marker).
-   - at `attempts = 2`: mark the seat `reported` (stuck in the host view for `telar host` #126 to report) with no further tells.
+   - at `attempts = 2`: mark the seat `reported` (stuck) and arm a backoff timer (`backoffDue = FALSE`, `stuckInFlight = FALSE`).
+7. While `reported` with the same digest:
+   - while `~stuckInFlight` and `~backoffDue`, do not tell; once `BackoffFires` sets `backoffDue = TRUE`, send a stuck re-wake (`stuckInFlight = TRUE`, `backoffDue = FALSE`, recording the new turn marker).
+   - while `stuckInFlight` and the turn has not ended, do not tell again (`NoRepeat`).
+   - when the stuck re-wake turn ends with the same digest, clear `stuckInFlight` and re-arm the next backoff interval.
+   - if work clears or the digest changes on any pass, exit `reported` immediately and reset `stuckInFlight` and `backoffDue`.
 
 ## Properties (P1)
 
 | Property | Formula | Meaning |
 |---|---|---|
-| Liveness | `Liveness`, `ActedWithinOnePass` | `(thread = "idle" /\ HasWork) ~> (thread = "busy" \/ ~HasWork \/ reported)`, and every idle pass with work leaves the seat woken or `reported`. |
-| No repeat | `NoRepeat`, `NoWakeWithoutWork`, `NoStuckWithoutWork` | No second wake for the same `(waiting debts, unread)` work while the turn the last wake started has not ended, even when visible case states or non-waiting debts change; never wakes or marks stuck without waiting debts or unread messages. |
-| Bounded re-wake and stuck | `StuckBounded`, `NeverReported` (violated) | Unchanged work gets at most one re-wake after a turn ends unchanged, then reaches `reported` with zero further tells. |
+| Liveness | `Liveness`, `ActedWithinOnePass`, `StuckEventuallyRewakes` | `(thread = "idle" /\ HasWork) ~> (thread = "busy" \/ ~HasWork \/ reported)`, every idle pass with work leaves the seat woken or `reported`, and every stuck seat with work eventually wakes again (or clears / leaves `reported`) once backoff fires. |
+| No repeat | `NoRepeat`, `NoWakeWithoutWork`, `NoStuckWithoutWork` | No second wake for the same `(waiting debts, unread)` work while the turn the last wake started has not ended (including during an in-flight stuck re-wake), even when visible case states or non-waiting debts change; never wakes or marks stuck without waiting debts or unread messages. |
+| Backoff-gated stuck re-wake | `StuckBackoffGated`, `StuckBounded`, `NeverReported` (violated) | Unchanged work gets at most one immediate re-wake before reaching `reported`, and once `reported` is never re-woken for the same work before `BackoffFires` or while `stuckInFlight`. |
 | Recurrence | `RecurrenceWakes` | A `(debts, unread)` state that recurs identical after an idle pass observed any different state (including no work) wakes the seat again. |
 
 ## Checked designs

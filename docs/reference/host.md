@@ -39,12 +39,20 @@ Before each pass, `telar host` checks whether `telar.config.ts`, `telar.lock`, o
 
 ## Stuck seats
 
-The host marks an active [seat](../learn/03-roles-seats-and-views.md#seat) stuck in `$XDG_STATE_HOME/telar/<name>/told/<seat>.json` and stops waking it for the same work digest in two cases:
+The host marks an active [seat](../learn/03-roles-seats-and-views.md#seat) stuck in `$XDG_STATE_HOME/telar/<name>/told/<seat>.json` in two cases ([ADR 0067](../adr/0067-stuck-seats-re-wake-with-backoff-and-notify-a-configured-role.md)):
 
 - **Turn stalled:** its turn ended with identical work still owed after its single re-wake.
-- **Repeated wake failure:** `runner.wake` failed with the same error on 3 consecutive passes for the same work digest (initial or follow-up wake). Passes 1 and 2 log `seat <id> (tried again on the next pass): <error>`; pass 3 logs `seat <id> marked stuck after 3 identical wake failures: <error>` and records the error on the seat's told record. Subsequent passes do not wake the seat or log again while its work digest is unchanged.
+- **Repeated wake failure:** `runner.wake` failed with the same error on 3 consecutive passes for the same work digest (initial or follow-up wake). Passes 1 and 2 log `seat <id> (tried again on the next pass): <error>`; pass 3 logs `seat <id> marked stuck after 3 identical wake failures: <error>` and records the error on the seat's told record.
 
-A successful retry, a different error message, a new work digest, or clearing the seat's work resets the failure counter and clears the stuck state. [`telar status`](cli.md#telar-status) lists each stuck seat under `stuck seats` (showing `-` when initial wake failed before any runner thread existed, followed by the wake error when present) and excludes stuck seats from `working now`. In JSON (`telar status --json` and `telar status --all --json`), each `stuckSeats` entry carries `seat`, nullable `thread`, `digest`, and optional `error`.
+Stuck is not terminal. Entering `Stuck` arms a monotonic re-wake schedule controlled by [`seating.stuck.backoffMs`](runners.md#stuckseating) (default `[600_000, 1_200_000, 2_400_000]` ms: 10, 20, 40 minutes, capped at the final interval):
+
+- While the seat is busy, while a stuck re-wake turn is still in flight, or before the monotonic deadline arrives, the host does not wake it.
+- Once idle, not in flight, and at or past its deadline, a turn-stalled seat gets a stuck re-wake (`continuing: true`), stays `Stuck`, and arms the next interval after that turn finishes unchanged; a wake-failure stuck seat retries its original wake kind and exits `Stuck` on success (or stays `Stuck` and arms the next interval on failure).
+- A new work digest or clearing the seat's work exits `Stuck` immediately on the next pass, resetting its backoff counter, error, and notification flag. Legacy `told/<seat>.json` files already in `Stuck` from earlier releases schedule their first backoff re-wake and supervisor notice on the first idle pass after upgrade.
+
+When [`seating.stuck.notifyRole`](runners.md#stuckseating) is configured (a declared, non-manual [role](../learn/02-protocols-and-needs.md#role) bound `by: "all"` with a valid runner, validated by [`telar check`](cli.md#telar-check)), the host collects active stuck seats not yet notified for their current digest after each pass's per-seat loop (excluding `notifyRole` itself and seats whose work cleared before delivery), skips while `notifyRole` is busy, lazily binds `(notifyRole, all)` if unseated, and sends one batched wake (`continuing: true` when a ref exists) with each stuck seat's id, role, thread, reason or error, waiting debts, unread messages, cached [`lastReply`](runners.md#shape), and next backoff interval. Each stuck episode notifies `notifyRole` at most once per stuck work digest, and repeated notification wake failures stop retrying after 3 attempts.
+
+[`telar status`](cli.md#telar-status) lists each stuck seat under `stuck seats` (showing `-` when initial wake failed before any runner thread existed, followed by the wake error when present) and excludes stuck seats from `working now`. In JSON (`telar status --json` and `telar status --all --json`), each `stuckSeats` entry carries `seat`, nullable `thread`, `digest`, and optional `error`.
 
 ## Liveness in telar status
 

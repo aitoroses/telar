@@ -20,12 +20,14 @@ interface RunnerReport {
   readonly identity?: { readonly env: string; readonly value: string };
   readonly work?: readonly { id: string; startedAt: string; endedAt: string; evidence?: WorkEvidence }[];
   readonly answers?: readonly { case: string; payload: Readonly<Record<string, unknown>> }[];
+  readonly lastReply?: string;
 }
 ```
 
 - **`identity`**: how a command in the runner's thread finds its seat without `TELAR_SEAT` ([ADR 0051](../adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md) §6). `env` is an environment variable name that the thread's commands can read, and `value` is its value for this seat, for example `{ env: "BB_THREAD_ID", value: <thread id> }`. The host records it on the seat's `seat-bound` fact. A report without `identity` keeps the last one. When `TELAR_SEAT` is unset, `telar show`, `read` and `answer` act as the one active seat whose declared variable matches their environment. If several match, they refuse with `AMBIGUOUS_SEAT`. `TELAR_SEAT` still wins.
 - **`holder` / `evidence`**: well-known holder keys (`runner`, `model`, `effort`, `account`, `runtime`, `thread`, `rotations`) and reading keys (`tokens.input`, `tokens.output`, `tokens.cacheRead`, `tokens.cacheWrite`, `usd`). `evidence` is a [`WorkEvidence`](observers.md#workevidence): `startedAt` and `endedAt` carry the work's times, so `at`, `durationMs`, and `readings.durationMs` are refused. Unknown values are absent, never `0`. `work.id` is unique per `ref`. The host merges each report's `holder` into the seat's holder on the trail, with the report's `ref` under the reserved key `ref` ([Trail](trail.md#seat-labels-and-holder)). A runner may not report `holder.ref`. `rotations` counts the thread rotations the runner made for the seat, as a decimal string without leading zeros, from `"0"` to the u64 maximum `"18446744073709551615"`, such as `"3"`. [`telar status`](cli.md#telar-status) shows it, and a report with any other value is refused with `INVALID_RUNNER_OUTPUT`. telar shows only what the runner records and counts nothing itself. Each `work` entry not yet on the trail becomes one `work-recorded` fact ([Trail](trail.md#work-and-its-cost)).
 - **`answers`**: answers the seat's session gave, relayed so the session does not run `telar answer` itself ([ADR 0056](../adr/0056-a-runner-relays-its-seats-answers-through-the-answer-path.md)). `case` takes what `telar answer` takes: a case id, or an `f-` message id for an ack. `payload` is the answer object. In report order, the host admits each one as the reporting seat exactly as `telar answer` does: debt, send hook, shape. It then submits it, before it records `holder` and `work`. A refused answer does not stop the others (see [Refusals](#refusals)). When the host ends a seat, it ignores `answers` in its last poll, because an ending seat owes nothing. Relay is at most once, with `telar answer`'s semantics: a repeated answer is admitted against whatever compatible debt is open, such as the case's next step of the same shape, and is refused with `DEBT_NOT_OPEN` only when none is. Report each answer once, and never resend it after the poll that returned it.
+- **`lastReply`**: optional latest assistant reply text from the runner's session ([ADR 0067](../adr/0067-stuck-seats-re-wake-with-backoff-and-notify-a-configured-role.md)). Empty or whitespace-only values are ignored. The host caches a 2,000-character-capped copy in local seat state (`$XDG_STATE_HOME/telar/<name>/seats/<seat>.json`), preserves the previous copy when later polls omit `lastReply`, clears it if the thread ends under the seat, and includes it in stuck-seat notices to [`seating.stuck.notifyRole`](#stuckseating). It is never written to `trail.sqlite` ([ADR 0046](../adr/0046-seat-runners-are-world.md) §5).
 
 ## Powers
 
@@ -85,7 +87,7 @@ interface PowersRead {
 
 Exported as [`claudeCodeRunner`](#claudecoderunner) from `telar/std` (`packages/telar/src/std/claude-code.ts`), written on `defineRunner` and `powers.process` like any installation runner. There is no implicit default runner: an installation opts into it by listing `runners: [claudeCodeRunner]` and `capabilities: ["process"]` on `defineInstallation`.
 
-Synchronous: `wake` runs `claude -p <prompt> --output-format json` (adding `--resume <ref>`, `--model`, and `--effort` when set, with `TELAR_SEAT=<installation>/<seat>`) and returns `state: "idle"` with parsed session id, holder, work (`startedAt` and `endedAt` from `WorldProcessResult`), and cost/token readings. `poll` returns `"idle"`; `end` is a no-op.
+Synchronous: `wake` runs `claude -p <prompt> --output-format json` (adding `--resume <ref>`, `--model`, and `--effort` when set, with `TELAR_SEAT=<installation>/<seat>`) and returns `state: "idle"` with parsed session id, holder, work (`startedAt` and `endedAt` from `WorldProcessResult`), cost/token readings, and `lastReply` from `result` when non-empty. `poll` returns `"idle"`; `end` is a no-op.
 
 - **Options:** `{ model?: string; effort?: string }` (non-empty strings; unknown keys refused).
 - **Grant:** `roster.grants["telar.std"].process` must allow `{ executable: "claude", argsPrefix: [] }`.
@@ -160,9 +162,9 @@ Validates `raw` against a `StandardSchema` v1 validator, returning `{ ok: true, 
 
 ### `mergeSeating`
 ```ts
-import { mergeSeating, type AnyRunner, type RoleSeatingBase, type Seating } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type RuntimeSeating = { readonly runner?: string | undefined; readonly options?: unknown; readonly roles?: Readonly<Record<string, RoleSeatingBase & { readonly runner?: string | undefined; readonly options?: unknown }>> | undefined }; export const check: Eq<typeof mergeSeating, { <const Runners extends readonly AnyRunner[] = readonly []>(defaults: Seating<Runners> | undefined, team: Seating<Runners> | undefined): Seating<Runners> | undefined; (defaults: RuntimeSeating | undefined, team: RuntimeSeating | undefined): RuntimeSeating | undefined }> = true;
+import { mergeSeating, type AnyRunner, type RoleSeatingBase, type Seating, type StuckSeating } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type RuntimeSeating = { readonly runner?: string | undefined; readonly options?: unknown; readonly roles?: Readonly<Record<string, RoleSeatingBase & { readonly runner?: string | undefined; readonly options?: unknown }>> | undefined; readonly stuck?: StuckSeating | undefined }; export const check: Eq<typeof mergeSeating, { <const Runners extends readonly AnyRunner[] = readonly []>(defaults: Seating<Runners> | undefined, team: Seating<Runners> | undefined): Seating<Runners> | undefined; (defaults: RuntimeSeating | undefined, team: RuntimeSeating | undefined): RuntimeSeating | undefined }> = true;
 ```
-Merges installation default [`Seating`](#seating) under team overrides, combining top-level and per-role `options` objects shallowly. See [Seat](../learn/03-roles-seats-and-views.md#seat) and [Runner](../learn/04-world-and-powers.md#runner).
+Merges installation default [`Seating`](#seating) under team overrides, combining top-level, per-role `options`, and [`stuck`](#stuckseating) objects shallowly. See [Seat](../learn/03-roles-seats-and-views.md#seat) and [Runner](../learn/04-world-and-powers.md#runner).
 
 ### `InstalledRunnerChoice`
 ```ts
@@ -208,9 +210,15 @@ Union of literal [`RunnerId`](#runnerid) values extracted from a tuple of declar
 
 ### `Seating`
 ```ts
-import type { RoleSeating, Runner, RunnerChoice, Seating } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type R = readonly [Runner<"a/runner/r/1", { readonly m: string }>]; export const check: Eq<Seating<R>, RunnerChoice<R> & { readonly roles?: Readonly<Record<string, RoleSeating<R>>> | undefined }> = true;
+import type { RoleSeating, Runner, RunnerChoice, Seating, StuckSeating } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type R = readonly [Runner<"a/runner/r/1", { readonly m: string }>]; export const check: Eq<Seating<R>, RunnerChoice<R> & { readonly roles?: Readonly<Record<string, RoleSeating<R>>> | undefined; readonly stuck?: StuckSeating | undefined }> = true;
 ```
-Top-level team seating configuration pairing default runner/options with per-role [`RoleSeating`](#roleseating) overrides. See [Seat](../learn/03-roles-seats-and-views.md#seat) and [Runner](../learn/04-world-and-powers.md#runner).
+Top-level team seating configuration pairing default runner/options with per-role [`RoleSeating`](#roleseating) overrides and optional [`StuckSeating`](#stuckseating) policy. See [Seat](../learn/03-roles-seats-and-views.md#seat) and [Runner](../learn/04-world-and-powers.md#runner).
+
+### `StuckSeating`
+```ts
+import type { StuckSeating } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<StuckSeating, { readonly notifyRole?: string | undefined; readonly backoffMs?: readonly number[] | undefined }> = true;
+```
+Stuck-seat policy under [`Seating`](#seating)`.stuck`: optional `notifyRole` (a declared non-manual role bound `by: "all"` that receives batched stuck-seat notices) and optional `backoffMs` (positive millisecond intervals for capped stuck re-wakes, defaulting to 10, 20, 40 minutes). See [Stuck seats](host.md#stuck-seats) and [Seat](../learn/03-roles-seats-and-views.md#seat).
 
 ### `AnyRunner`
 ```ts
@@ -304,9 +312,9 @@ Input passed to `Runner.poll` carrying the active session `ref` and decoded `opt
 
 ### `RunnerReport`
 ```ts
-import type { RunnerAnswer, RunnerHolder, RunnerIdentity, RunnerReport, RunnerState, RunnerWork } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RunnerReport, { readonly ref: string; readonly state: RunnerState; readonly holder?: RunnerHolder; readonly identity?: RunnerIdentity; readonly work?: readonly RunnerWork[]; readonly answers?: readonly RunnerAnswer[] }> = true;
+import type { RunnerAnswer, RunnerHolder, RunnerIdentity, RunnerReport, RunnerState, RunnerWork } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RunnerReport, { readonly ref: string; readonly state: RunnerState; readonly holder?: RunnerHolder; readonly identity?: RunnerIdentity; readonly work?: readonly RunnerWork[]; readonly answers?: readonly RunnerAnswer[]; readonly lastReply?: string }> = true;
 ```
-Status returned by `wake` and `poll` with `ref`, [`RunnerState`](#runnerstate), optional [`RunnerHolder`](#runnerholder), [`RunnerIdentity`](#runneridentity), completed [`RunnerWork`](#runnerwork) items, and relayed [`RunnerAnswer`](#runneranswer)s. See [Runner](../learn/04-world-and-powers.md#runner).
+Status returned by `wake` and `poll` with `ref`, [`RunnerState`](#runnerstate), optional [`RunnerHolder`](#runnerholder), [`RunnerIdentity`](#runneridentity), completed [`RunnerWork`](#runnerwork) items, relayed [`RunnerAnswer`](#runneranswer)s, and optional ephemeral `lastReply`. See [Runner](../learn/04-world-and-powers.md#runner).
 
 ### `RunnerSeatRef`
 ```ts

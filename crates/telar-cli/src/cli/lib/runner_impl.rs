@@ -18,8 +18,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use telar_core::case::{Engine, Refusal};
 use telar_core::protocol::{
-    AckDecl, CasesSpec, EffectSpec, ExactJson, InstallationSpec, ProtocolName, StepBound, StepSpec,
-    data_map_to_value, parse_exact_json,
+    AckDecl, CasesSpec, EffectSpec, ExactJson, InstallationSpec, ProtocolName, RoleBinding,
+    RoleName, StepBound, StepSpec, data_map_to_value, parse_exact_json,
 };
 use telar_core::seat::{Principal, SeatId};
 use telar_core::trail::TrailStore;
@@ -247,7 +247,60 @@ pub(super) fn validate_seating_with_installation(
     } else if !seating.options.is_empty() {
         return Err(missing_runner_refusal("seating.runner", &declared.ids));
     }
-    check_role_seating(transport, &seating, spec, &declared)
+    check_role_seating(transport, &seating, spec, &declared)?;
+    check_stuck_seating(transport, &seating, spec, &declared)
+}
+
+fn check_stuck_seating(
+    transport: &mut JsTransport,
+    seating: &SeatingConfig,
+    spec: &InstallationSpec,
+    declared: &DeclaredRunners,
+) -> Result<(), Refusal> {
+    let Some(role_str) = seating.stuck.notify_role.as_deref() else {
+        return Ok(());
+    };
+    let path = "seating.stuck.notifyRole";
+    let role_name = RoleName::new(role_str)
+        .ok()
+        .filter(|r| spec.cases().roles().contains_key(r))
+        .ok_or_else(|| {
+            invalid_seating(
+                format!("{path}: unknown role {role_str:?}"),
+                "Set seating.stuck.notifyRole to a declared role bound by all.",
+            )
+        })?;
+    let role_cfg = seating.roles.get(role_str);
+    if role_cfg.is_some_and(|rc| rc.mode == SeatingMode::Manual) {
+        return Err(invalid_seating(
+            format!("{path}: role {role_str:?} is manual and cannot be woken by the host"),
+            "Seat the notifyRole with a runner instead of manual: true.",
+        ));
+    }
+    let binding = spec.roster().bindings.get(&role_name);
+    if binding != Some(&RoleBinding::All) {
+        let actual = binding.map_or_else(|| String::from("case"), ToString::to_string);
+        return Err(invalid_seating(
+            format!("{path}: role {role_str:?} is bound by {actual}, expected by all"),
+            "Set roster.bindings.<role> to { by: \"all\" } or pick a role bound by all.",
+        ));
+    }
+    let runner = seating
+        .effective_runner(role_str)
+        .ok_or_else(|| missing_runner_refusal(path, &declared.ids))?;
+    check_runner_id(path, runner, declared)?;
+    let prefix = if role_cfg.is_some_and(|rc| !rc.options.is_empty()) {
+        format!("seating.roles.{role_str}.options")
+    } else {
+        String::from("seating.options")
+    };
+    check_options_for(
+        transport,
+        runner,
+        &prefix,
+        &seating.effective_options(role_str),
+        declared,
+    )
 }
 
 fn inspect_runners(transport: &mut JsTransport) -> Result<DeclaredRunners, Refusal> {

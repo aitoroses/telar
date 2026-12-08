@@ -334,7 +334,7 @@
       }
     },
     "stuckSeat": {
-      "description": "An active seat the host stopped nudging: either its turn ended with identical work still owed after its single re-wake, or its wake failed with the same error on 3 consecutive passes. thread is null when initial wake failed before a runner thread existed, and error holds the wake failure when stuck due to wake failures.",
+      "description": "An active seat marked stuck and re-woken on capped backoff: either its turn ended with identical work still owed after its single re-wake, or its wake failed with the same error on 3 consecutive passes. thread is null when initial wake failed before a runner thread existed, and error holds the wake failure when stuck due to wake failures.",
       "type": "object",
       "additionalProperties": false,
       "required": ["seat", "thread", "digest"],

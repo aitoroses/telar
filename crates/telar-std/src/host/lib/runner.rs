@@ -78,6 +78,8 @@ struct WireReport {
     work: Vec<WireWork>,
     #[serde(default)]
     answers: Vec<WireAnswer>,
+    #[serde(default)]
+    last_reply: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -150,6 +152,24 @@ impl WireWork {
     }
 }
 
+const LAST_REPLY_MAX_CHARS: usize = 2_000;
+
+fn truncate_last_reply(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.chars().count() <= LAST_REPLY_MAX_CHARS {
+        return Some(s.to_owned());
+    }
+    let mut out: String = s
+        .chars()
+        .take(LAST_REPLY_MAX_CHARS.saturating_sub(1))
+        .collect();
+    out.push('…');
+    Some(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunnerReport {
     pub runner_ref: String,
@@ -158,6 +178,7 @@ pub struct RunnerReport {
     pub identity: Option<SeatIdentity>,
     pub work: Vec<Work>,
     pub answers: Vec<RelayedAnswer>,
+    pub last_reply: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,12 +212,17 @@ pub struct SeatRunnerState {
     pub legacy_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lost_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reply: Option<String>,
 }
 
 impl SeatRunnerState {
     pub fn apply_wake(&mut self, report: &RunnerReport) {
         if report.state == RunnerState::Idle && !report.work.is_empty() {
             self.completed_turns = self.completed_turns.saturating_add(1);
+        }
+        if let Some(reply) = report.last_reply.as_deref().and_then(truncate_last_reply) {
+            self.last_reply = Some(reply);
         }
         self.last_state = report.state;
         self.lost_ref = None;
@@ -206,6 +232,9 @@ impl SeatRunnerState {
         if report.state == RunnerState::Ended {
             self.last_state = RunnerState::Ended;
             return true;
+        }
+        if let Some(reply) = report.last_reply.as_deref().and_then(truncate_last_reply) {
+            self.last_reply = Some(reply);
         }
         if self.last_state == RunnerState::Working && report.state == RunnerState::Idle {
             self.completed_turns = self.completed_turns.saturating_add(1);
@@ -217,6 +246,7 @@ impl SeatRunnerState {
     pub fn mark_lost(&mut self, runner_ref: &str) {
         self.last_state = RunnerState::Ended;
         self.lost_ref = Some(runner_ref.to_owned());
+        self.last_reply = None;
     }
 }
 
@@ -408,6 +438,7 @@ pub fn parse_runner_report(json: &str) -> Result<RunnerReport, HostStdError> {
             })
         })
         .transpose()?;
+    let last_reply = wire.last_reply.as_deref().and_then(truncate_last_reply);
     Ok(RunnerReport {
         runner_ref: wire.runner_ref,
         state: wire.state,
@@ -415,6 +446,7 @@ pub fn parse_runner_report(json: &str) -> Result<RunnerReport, HostStdError> {
         identity,
         work,
         answers,
+        last_reply,
     })
 }
 
@@ -471,6 +503,7 @@ mod tests {
             identity: None,
             work: Vec::new(),
             answers: Vec::new(),
+            last_reply: None,
         });
         assert_eq!(state.completed_turns, 0);
         let text = |v: &str| NonEmptyString::new(v).unwrap();
@@ -487,6 +520,7 @@ mod tests {
             identity: None,
             work: vec![w.clone()],
             answers: Vec::new(),
+            last_reply: None,
         }));
         assert!(!state.apply_poll(&RunnerReport {
             runner_ref: String::from("thread-1"),
@@ -495,6 +529,7 @@ mod tests {
             identity: None,
             work: vec![w],
             answers: Vec::new(),
+            last_reply: None,
         }));
         assert_eq!(state.completed_turns, 1);
         let stored = serde_json::to_string(&state).unwrap();
