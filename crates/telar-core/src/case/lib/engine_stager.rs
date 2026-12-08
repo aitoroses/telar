@@ -5,6 +5,7 @@ use super::computed::{
 use super::delivery::build_message_send_input;
 use super::effects::{ChildOpenPolicy, PendingEffect};
 use super::engine_errors::EngineError;
+use super::needs::BoundReachMode;
 use super::reducer::has_open_children;
 use super::rule_version::{Marker, RuleVersion};
 use super::table_apply::{
@@ -508,6 +509,7 @@ impl<'a> Stager<'a> {
         let policy = ChildOpenPolicy {
             adopted: Some(self.cases),
             rule_version: staged.rule_version,
+            bound_reach: BoundReachMode::Current,
         };
         self.with_recorded(&mut staged.memo, |seams| {
             apply_entry_to_table(artifacts, &mut staged.table, &entry, seams, policy)

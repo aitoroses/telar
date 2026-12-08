@@ -11,7 +11,7 @@ use crate::protocol::{
 };
 use crate::trail::{CaseUpcast, Fact};
 use core::cmp::Ordering;
-use core::fmt;
+use core::{fmt, mem};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MOVE_METHOD: &str = "move";
@@ -360,13 +360,20 @@ pub(super) fn apply_move(rec: &mut CaseRecord, (next, proto): (&CasesSpec, &Prot
     rec.snapshot.spec_version = next.cases_hash().clone();
     rec.effective_bounds = resolve_effective_bounds(proto, &rec.snapshot.data);
     rec.rules.bound_rule = rec.rules.version.bound_rule(proto);
-    rec.reached_bounds.retain(|key| {
-        rec.locked_bounds.contains(key)
+    let mut kept = BTreeSet::new();
+    for key in mem::take(&mut rec.reached_bounds) {
+        let still_reached = rec.locked_bounds.contains(&key)
             || rec
                 .effective_bounds
-                .get(key)
-                .is_some_and(|lim| rec.bound_counts.get(key).copied().unwrap_or(0) >= lim.get())
-    });
+                .get(&key)
+                .is_some_and(|lim| rec.bound_counts.get(&key).copied().unwrap_or(0) >= lim.get());
+        if still_reached {
+            kept.insert(key);
+        } else {
+            rec.legacy_reached_bounds.insert(key);
+        }
+    }
+    rec.reached_bounds = kept;
     rec.observations.clear();
     rec.spent_loops.clear();
 }

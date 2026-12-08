@@ -31,6 +31,13 @@ pub(super) enum ComputedOverlay<'a> {
 #[derive(Default, Clone, Copy)]
 pub(super) struct UsedNeeds(pub u8);
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum BoundReachMode {
+    #[default]
+    Current,
+    Replay,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct NeedInputs<'a> {
     pub answer: Option<&'a AnswerEvidence>,
@@ -38,6 +45,7 @@ pub(super) struct NeedInputs<'a> {
     pub message: Option<&'a BatchMessage>,
     pub computed: Option<&'a ComputedHolds>,
     pub possible_computed: Option<&'a PossibleComputed>,
+    pub bound_reach: BoundReachMode,
 }
 
 impl<'a> NeedInputs<'a> {
@@ -129,7 +137,9 @@ pub(super) fn eval_need(
             (message_kind, from_roles),
             used,
         )),
-        NeedSpec::BoundReached { step } => Ok(bound_reached_met(proto, rec, step)),
+        NeedSpec::BoundReached { step } => {
+            Ok(bound_reached_met(proto, rec, step, inputs.bound_reach))
+        }
         NeedSpec::CasesEnded { field } => Ok(cases_ended_met(table, rec, field)),
         NeedSpec::Parent(need) => Ok(parent_need_met(table, rec, need)),
     }
@@ -246,10 +256,19 @@ fn eval_auth_need(
     Ok(true)
 }
 
-fn bound_reached_met(proto: &ProtocolSpec, rec: &CaseRecord, step: &StepName) -> bool {
-    proto
-        .step_by_name(step)
-        .is_some_and(|step_spec| step_bound_blocked(rec, step_spec))
+fn bound_reached_met(
+    proto: &ProtocolSpec,
+    rec: &CaseRecord,
+    step: &StepName,
+    mode: BoundReachMode,
+) -> bool {
+    proto.step_by_name(step).is_some_and(|step_spec| {
+        step_bound_blocked(rec, step_spec)
+            || (mode == BoundReachMode::Replay
+                && step_spec
+                    .bound_key()
+                    .is_some_and(|key| rec.legacy_reached_bounds.contains(&key)))
+    })
 }
 
 pub(super) type ChildrenQuery<'a> = (

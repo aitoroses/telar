@@ -4,8 +4,8 @@ use super::effects::{
     ChildOpenPolicy, EffectContext, EffectProblem, PendingEffect, recompute_step_effects,
 };
 use super::needs::{
-    NeedInputs, USED_ANS, USED_AUTH, USED_MSG, UsedNeeds, closes_over_open_children,
-    eval_step_needs,
+    BoundReachMode, NeedInputs, USED_ANS, USED_AUTH, USED_MSG, UsedNeeds,
+    closes_over_open_children, eval_step_needs,
 };
 use super::queries::bound_opens_owner_step;
 use super::reducer::map_open_data_problem;
@@ -495,7 +495,7 @@ pub(super) fn apply_step_taken_t5a(
     let used = verify_step_decision(
         table,
         (spec, proto, step_spec),
-        case_id,
+        (case_id, policy.bound_reach),
         &recorded,
         &mut sel,
     )?;
@@ -546,7 +546,7 @@ fn count_step(rec: &mut CaseRecord, step: &StepSpec, mv: &StepMove<'_>) {
 fn verify_step_decision(
     table: &CaseTable,
     (spec, proto, step): (&CasesSpec, &ProtocolSpec, &StepSpec),
-    case_id: &CaseId,
+    (case_id, bound_reach): (&CaseId, BoundReachMode),
     recorded: &[Fact],
     sel: &mut Selector<'_>,
 ) -> Result<UsedNeeds, ReplayError> {
@@ -563,6 +563,7 @@ fn verify_step_decision(
         auth: table.batch_authorizations.get(case_id),
         message: table.batch_messages.get(case_id),
         computed: Some(&evaluated.holds),
+        bound_reach,
         ..NeedInputs::default()
     };
     let Some(used) = eval_step_needs(proto, step, table, case_id, inputs)? else {

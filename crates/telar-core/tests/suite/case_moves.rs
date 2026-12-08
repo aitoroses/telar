@@ -789,4 +789,82 @@ mod tests {
         let world = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
         assert_eq!(world.cases(), &eng.snapshots());
     }
+
+    fn append_legacy_escalation(eng: &Eng, case: &CaseId, seat: &SeatId) -> MemoryTrailStore {
+        let mut entries = eng.store().read_all().unwrap();
+        let last = entries.last().unwrap();
+        let next_seq = last.seq.unwrap().saturating_add(1);
+        let at_ms = last.at_ms;
+        let spec_version = eng.cases_spec().cases_hash().as_str().to_owned();
+        let visit = eng.snapshot(case).unwrap().visit();
+        let batch_id = String::from("b-000099");
+        let cid = case.as_str();
+        let facts = [
+            (
+                "answer",
+                "answer-recorded",
+                json!({"case_id": cid, "seat_id": seat.as_str(), "role": "lead", "shape": "choice", "payload": {"_tag": "LoopEscalation"}}),
+            ),
+            (
+                "step",
+                "step-taken",
+                json!({"case_id": cid, "step": "loop-escalation", "from": "open", "to": "escalated", "visit": visit}),
+            ),
+            (
+                "close",
+                "case-closed",
+                json!({"case_id": cid, "state": "escalated"}),
+            ),
+        ];
+        for (offset, (method, kind, payload)) in facts.into_iter().enumerate() {
+            let seq = next_seq.saturating_add(u64::try_from(offset).unwrap());
+            entries.push(StoredEntry {
+                seq: Some(seq),
+                batch_id: batch_id.clone(),
+                id: format!("f-{seq:06}"),
+                at_ms,
+                spec_version: spec_version.clone(),
+                case_id: Some(cid.to_owned()),
+                provenance: StoredProvenance {
+                    source: String::from("engine"),
+                    r#ref: None,
+                    method: method.to_owned(),
+                },
+                kind: kind.to_owned(),
+                payload: parse_exact_json(&payload.to_string()).unwrap(),
+            });
+        }
+        MemoryTrailStore::from_parts(eng.store().read_spec_artifacts().unwrap(), entries)
+    }
+
+    #[test]
+    fn a_legacy_trail_escalating_after_a_bound_increase_still_replays_while_live_refuses() {
+        let (mut eng, lead, case) = seed_lead_case(linked_bound_spec(1, None));
+        try_answer(&mut eng, (&case, &lead), "Reopen").unwrap();
+        let hit = try_answer(&mut eng, (&case, &lead), "Reopen").unwrap_err();
+        assert!(matches!(hit, EngineError::BoundReached { ref entries, .. } if entries.len() == 1));
+        adopt_and_move(&mut eng, linked_bound_spec(3, Some("note")), &case);
+        assert_eq!(bound_need_status(&eng, &case), NeedStatus::Pending);
+        assert!(matches!(
+            try_answer(&mut eng, (&case, &lead), "LoopEscalation"),
+            Err(EngineError::UnsatisfiedNeed { .. })
+        ));
+        let legacy = append_legacy_escalation(&eng, &case, &lead);
+        let world = replay_from_store(&legacy, &ValidatorRegistry::new()).unwrap();
+        assert_eq!(world.cases()[&case].phase(), CasePhase::Closed);
+        assert_eq!(
+            world.cases()[&case].state(),
+            &StateName::new("escalated").unwrap()
+        );
+
+        let (mut unreached, lead2, case2) = seed_lead_case(linked_bound_spec(2, None));
+        try_answer(&mut unreached, (&case2, &lead2), "Reopen").unwrap();
+        adopt_and_move(&mut unreached, linked_bound_spec(3, Some("note")), &case2);
+        let forged = append_legacy_escalation(&unreached, &case2, &lead2);
+        let err = replay_from_store(&forged, &ValidatorRegistry::new()).unwrap_err();
+        assert!(
+            matches!(err, ReplayError::UnjustifiedTransition { ref step, .. } if step == "loop-escalation"),
+            "{err:?}"
+        );
+    }
 }

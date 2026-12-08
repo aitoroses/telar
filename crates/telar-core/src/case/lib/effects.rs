@@ -1,4 +1,5 @@
 use super::digest::fill_digests;
+use super::needs::BoundReachMode;
 use super::rule_version::RuleVersion;
 use super::table_apply::join_display;
 use super::{BatchAnswer, BatchMessage, CasePhase, CaseRecord, CaseTable};
@@ -366,6 +367,7 @@ impl PendingEffect {
 pub(super) struct ChildOpenPolicy<'a> {
     pub adopted: Option<&'a CasesSpec>,
     pub rule_version: RuleVersion,
+    pub bound_reach: BoundReachMode,
 }
 
 pub(super) struct ChildOpenTarget<'a> {

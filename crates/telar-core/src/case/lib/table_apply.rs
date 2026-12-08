@@ -6,7 +6,9 @@ use super::computed::{
 use super::delivery::{apply_delivery_fact, apply_hook_observed};
 use super::effects::{ChildOpenPolicy, PendingEffect};
 use super::moves::apply_case_moved;
-use super::needs::{NeedInputs, UsedNeeds, cases_awaiting, children_awaiting_parent, eval_need};
+use super::needs::{
+    BoundReachMode, NeedInputs, UsedNeeds, cases_awaiting, children_awaiting_parent, eval_need,
+};
 use super::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
 use super::rule_version::RuleVersion;
 use super::steps::{apply_step_taken_t5a, step_bound_blocked};
@@ -142,6 +144,7 @@ impl WorldReducer {
                     .as_ref()
                     .and_then(|adopted| self.artifacts.get(&adopted.cases)),
                 rule_version,
+                bound_reach: BoundReachMode::Replay,
             },
         )
     }
