@@ -13,6 +13,7 @@ import {
   step,
   t,
   answer,
+  type RunnerDebt,
   type StandardSchema,
 } from "../src/spec.js";
 import { CLAUDE_CODE_RUNNER_ID, claudeCodeRunner } from "../src/std.js";
@@ -169,6 +170,7 @@ describe("defineRunner", () => {
           binding: { kind: "case", case_id: "c-000001" },
         },
         prompt: "go",
+        debts: [],
         continuing: false,
         options: { model: "sonnet" },
       },
@@ -192,6 +194,7 @@ describe("defineRunner", () => {
             runner: "acme/runner/fake/1",
             seat: { installation: "acme", seat: "s-000001", role: "worker", binding },
             prompt: "go",
+            debts: [],
             continuing: false,
             options: {},
           },
@@ -207,6 +210,7 @@ describe("defineRunner", () => {
           runner: "acme/runner/fake/1",
           seat: { installation: "acme", seat: "s-000001", role: "worker" },
           prompt: "go",
+          debts: [],
           continuing: false,
           options: {},
         },
@@ -226,6 +230,7 @@ describe("defineRunner", () => {
             binding: { kind: "all" },
           },
           prompt: "go",
+          debts: [],
           options: {},
         },
       }),
@@ -379,6 +384,7 @@ describe("defineRunner", () => {
             binding: { kind: "all" },
           },
           prompt: "go",
+          debts: [],
           options: {},
           ...extra,
         },
@@ -394,5 +400,71 @@ describe("defineRunner", () => {
       { ref: "r-9", continuing: true },
       { ref: "r-9", continuing: false },
     ]);
+  });
+
+  it("passes runner:wake debts through dispatch and refuses a missing or malformed debts array", () => {
+    const seen: (readonly RunnerDebt[])[] = [];
+    const fake = defineRunner({
+      id: "acme/runner/fake/1",
+      options: fakeOptsSchema,
+      wake({ debts }) {
+        seen.push(debts);
+        return { ref: "r-1", state: "idle" };
+      },
+      poll: ({ ref }) => ({ ref, state: "idle" }),
+      end: () => {},
+    });
+    const acme = defineInstallation({
+      name: "acme",
+      capabilities: ["process"],
+      runners: [fake],
+      spec: ({ name }) =>
+        installation({
+          name,
+          roles: [worker],
+          classes: [ops],
+          root: work,
+          protocols: [work],
+          roster: { seating: {}, caps: {}, grants: {} },
+        }),
+    });
+    const wake = (id: string, debts: unknown) =>
+      acme.call({
+        type: "call",
+        id,
+        point: "runner:wake",
+        args: {
+          runner: "acme/runner/fake/1",
+          seat: {
+            installation: "acme",
+            seat: "s-000001",
+            role: "worker",
+            binding: { kind: "all" },
+          },
+          prompt: "go",
+          continuing: false,
+          options: {},
+          ...(debts === undefined ? {} : { debts }),
+        },
+      });
+    const debts = [
+      { case: "c-000001", role: "worker", shape: "done" },
+      { case: "c-000002", role: "worker", shape: "ack", message: "f-000007" },
+    ];
+    expect(wake("a", debts)).toMatchObject({ type: "answer", id: "a" });
+    expect(wake("b", [])).toMatchObject({ type: "answer", id: "b" });
+    expect(seen).toEqual([debts, []]);
+    for (const bad of [
+      undefined,
+      {},
+      [{ case: "c-000001", role: "worker" }],
+      [{ ...debts[0], message: 7 }],
+    ]) {
+      expect(wake("c", bad)).toMatchObject({
+        type: "error",
+        code: "INVALID_INPUT",
+        message: "runner:wake requires a debts array",
+      });
+    }
   });
 });

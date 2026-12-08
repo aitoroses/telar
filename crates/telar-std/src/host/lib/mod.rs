@@ -18,7 +18,8 @@ pub use self::process::{
 };
 pub use self::runner::{
     RecordedReport, RelayRefusal, RelayedAnswer, RunnerReport, RunnerState, SeatRef,
-    SeatRunnerState, format_utc_iso, hold_ref, parse_runner_report, record_report, recorded_ref,
+    SeatRunnerState, format_utc_iso, hold_ref, holder_rotations, parse_runner_report,
+    record_report, recorded_ref,
 };
 pub use self::seat::{SeatAddress, SeatCli, TELAR_SEAT_ENV, nudge_prompt, start_prompt};
 pub use self::source::{SourceInstance, SourcePoll, SourceProblem, parse_sources, poll_source};

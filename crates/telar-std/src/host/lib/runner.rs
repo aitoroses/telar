@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use std::collections::BTreeMap;
 use telar_core::case::{Engine, EngineError};
 use telar_core::protocol::{DataMap, NonEmptyString, parse_exact_json};
-use telar_core::seat::{SeatId, SeatIdentity, SeatKey};
+use telar_core::seat::{SeatHolder, SeatId, SeatIdentity, SeatKey};
 use telar_core::trail::{Entry, TrailStore, Work, WorkEvidence};
 use telar_core::world::Clock;
 
@@ -222,6 +222,19 @@ impl SeatRunnerState {
 
 const RUNNER_REF_KEY: &str = "ref";
 const RELAY_REFUSED_KEY: &str = "relayRefused";
+const ROTATIONS_KEY: &str = "rotations";
+
+fn parse_rotations(value: &str) -> Option<u64> {
+    value.parse::<u64>().ok().filter(|n| n.to_string() == value)
+}
+
+#[must_use]
+pub fn holder_rotations(holder: &SeatHolder) -> Option<u64> {
+    let key = NonEmptyString::new(ROTATIONS_KEY).ok()?;
+    holder
+        .get(&key)
+        .and_then(|value| parse_rotations(value.as_str()))
+}
 
 #[must_use]
 pub fn recorded_ref<S: TrailStore, C: Clock>(
@@ -344,6 +357,26 @@ fn hold_reported<S: TrailStore, C: Clock>(
     engine.hold_seat(seat_id, holder, identity)
 }
 
+fn check_holder(holder: &BTreeMap<String, String>) -> Result<(), String> {
+    if holder.contains_key(RUNNER_REF_KEY) {
+        return Err(format!(
+            "report.holder.{RUNNER_REF_KEY} is reserved: telar records report.ref there"
+        ));
+    }
+    if holder.contains_key(RELAY_REFUSED_KEY) {
+        return Err(format!(
+            "report.holder.{RELAY_REFUSED_KEY} is reserved: telar records refused report.answers there"
+        ));
+    }
+    match holder.get(ROTATIONS_KEY) {
+        Some(value) if parse_rotations(value).is_none() => Err(format!(
+            "report.holder.{ROTATIONS_KEY} must be a decimal count without leading zeros from 0 to {}, got {value:?}",
+            u64::MAX
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub fn parse_runner_report(json: &str) -> Result<RunnerReport, HostStdError> {
     let invalid = |message: String| HostStdError::InvalidRunnerOutput { message };
     let wire: WireReport = serde_json::from_str(json).map_err(|err| invalid(err.to_string()))?;
@@ -352,16 +385,7 @@ pub fn parse_runner_report(json: &str) -> Result<RunnerReport, HostStdError> {
             "report.ref must be a non-empty string",
         )));
     }
-    if wire.holder.contains_key(RUNNER_REF_KEY) {
-        return Err(invalid(format!(
-            "report.holder.{RUNNER_REF_KEY} is reserved: telar records report.ref there"
-        )));
-    }
-    if wire.holder.contains_key(RELAY_REFUSED_KEY) {
-        return Err(invalid(format!(
-            "report.holder.{RELAY_REFUSED_KEY} is reserved: telar records refused report.answers there"
-        )));
-    }
+    check_holder(&wire.holder).map_err(invalid)?;
     let answers = wire
         .answers
         .into_iter()
@@ -495,6 +519,24 @@ mod tests {
             "2026-01-01T00:00:00.250Z"
         );
         assert_eq!(format_utc_iso(0), "1970-01-01T00:00:00.000Z");
+    }
+
+    #[test]
+    fn parse_runner_report_takes_only_a_canonical_decimal_rotations_count() {
+        let make =
+            |n: &str| format!(r#"{{"ref":"t-1","state":"idle","holder":{{"rotations":"{n}"}}}}"#);
+        for good in ["0", "3", "18446744073709551615"] {
+            assert!(parse_runner_report(&make(good)).is_ok(), "{good}");
+        }
+        for bad in ["", "03", "-1", "+3", "3.0", "x", "18446744073709551616"] {
+            let err = parse_runner_report(&make(bad)).unwrap_err().to_string();
+            assert!(
+                err.contains(
+                    "report.holder.rotations must be a decimal count without leading zeros from 0 to 18446744073709551615"
+                ),
+                "{bad}: {err}"
+            );
+        }
     }
 
     #[test]

@@ -278,7 +278,7 @@
         "brief": {"$ref": "#/$defs/brief"}
       }
     },
-    "activeSeat": {"type": "object", "additionalProperties": false, "required": ["seat", "role"], "properties": {"seat": {"$ref": "#/$defs/id"}, "role": {"$ref": "#/$defs/id"}}},
+    "activeSeat": {"type": "object", "additionalProperties": false, "required": ["seat", "role"], "properties": {"seat": {"$ref": "#/$defs/id"}, "role": {"$ref": "#/$defs/id"}, "rotations": {"type": "integer", "minimum": 0, "description": "Thread rotations the seat's runner recorded under holder.rotations; absent when it recorded none"}}},
     "hostError": {
       "type": "object",
       "additionalProperties": false,

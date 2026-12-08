@@ -42,6 +42,7 @@ export {
   type DefineRunnerInput,
   type Runner,
   type RunnerAnswer,
+  type RunnerDebt,
   type RunnerEndInput,
   type RunnerId,
   type RunnerIdOf,

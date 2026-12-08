@@ -367,7 +367,7 @@ export function checkRunner<Options>(
   const powers = fixture.powers ?? hostWorldPowers();
   const seen = new Set<string>();
   const woke = runner.wake(
-    { seat, prompt: "first", continuing: false, options: fixture.options },
+    { seat, prompt: "first", debts: [], continuing: false, options: fixture.options },
     powers,
   );
   checkRunnerReport("wake", woke, seen, out);
@@ -379,7 +379,7 @@ export function checkRunner<Options>(
     if (seen.size !== (fixture.expectedWork ?? 1))
       add("work", `observed ${String(seen.size)} work ids`);
     const resumed = runner.wake(
-      { seat, prompt: "resume", ref, continuing: false, options: fixture.options },
+      { seat, prompt: "resume", debts: [], ref, continuing: false, options: fixture.options },
       powers,
     );
     checkRunnerReport("resume", resumed, seen, out);
@@ -399,7 +399,7 @@ export function checkRunner<Options>(
   }
   try {
     runner.wake(
-      { seat, prompt: "ungranted", continuing: false, options: fixture.options },
+      { seat, prompt: "ungranted", debts: [], continuing: false, options: fixture.options },
       UNGRANTED_POWERS,
     );
     add("grant", "ungranted wake succeeded");

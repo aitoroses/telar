@@ -31,11 +31,13 @@ pub(super) struct ActiveSeatInfo {
     pub work: SeatWork,
     pub debt_lines: Vec<String>,
     pub unread_lines: Vec<String>,
+    pub wake_debts: Vec<ExactJson>,
 }
 
 pub(super) struct WakeRequest<'a> {
     pub seat: SeatRef,
     pub prompt: String,
+    pub debts: &'a [ExactJson],
     pub runner_ref: Option<&'a str>,
     pub continuing: bool,
     pub options: &'a BTreeMap<String, ExactJson>,
@@ -579,8 +581,12 @@ fn refresh_seat_work(ctx: &mut SeatPassCtx<'_>) -> Result<(), String> {
     let seat_id = SeatId::new(ctx.seat.id.as_str()).map_err(|e| format!("HOST_ERROR: {e}"))?;
     let debts = ctx.trail.engine.seat_debts(&seat_id);
     let messages = ctx.trail.engine.seat_messages(&seat_id);
-    (ctx.seat.work, ctx.seat.debt_lines, ctx.seat.unread_lines) =
-        build_seat_work(seat_id.as_str(), &debts, &messages);
+    (
+        ctx.seat.work,
+        ctx.seat.debt_lines,
+        ctx.seat.unread_lines,
+        ctx.seat.wake_debts,
+    ) = build_seat_work(seat_id.as_str(), &debts, &messages);
     Ok(())
 }
 
@@ -663,6 +669,7 @@ fn apply_pass_outcome(
             let req = WakeRequest {
                 seat: seat_context(ctx),
                 prompt,
+                debts: &ctx.seat.wake_debts,
                 runner_ref: Some(ref_id),
                 continuing: prev.is_some_and(|p| p.phase != NudgePhase::Clear),
                 options: ctx.options,
@@ -705,6 +712,7 @@ fn wake_initial_seat(
     let req = WakeRequest {
         seat: seat_context(ctx),
         prompt,
+        debts: &ctx.seat.wake_debts,
         runner_ref: None,
         continuing: false,
         options: ctx.options,
@@ -821,7 +829,7 @@ fn write_seat_state(
         .map_err(|e| format!("STATE_ERROR: {e}"))
 }
 
-pub(super) type BuiltSeatWork = (SeatWork, Vec<String>, Vec<String>);
+pub(super) type BuiltSeatWork = (SeatWork, Vec<String>, Vec<String>, Vec<ExactJson>);
 
 pub(super) fn build_seat_work(
     seat: &str,
@@ -831,6 +839,7 @@ pub(super) fn build_seat_work(
     let mut debt_items = Vec::new();
     let mut debt_lines = Vec::new();
     let mut standing_debts = Vec::new();
+    let mut wake_debts = Vec::new();
     for debt in debts {
         if !debt.is_waiting() {
             continue;
@@ -840,6 +849,7 @@ pub(super) fn build_seat_work(
         }
         debt_items.push(debt_exact_json(debt));
         debt_lines.push(describe_debt(debt));
+        wake_debts.push(wake_debt_json(debt));
     }
     let mut unread_items = Vec::new();
     let mut unread_lines = Vec::new();
@@ -867,7 +877,21 @@ pub(super) fn build_seat_work(
         },
         debt_lines,
         unread_lines,
+        wake_debts,
     )
+}
+
+fn wake_debt_json(debt: &OpenDebt) -> ExactJson {
+    let text = |value: &str| ExactJson::String(value.to_owned());
+    let mut map = BTreeMap::from([
+        (String::from("case"), text(debt.case_id().as_str())),
+        (String::from("role"), text(debt.role().as_str())),
+        (String::from("shape"), text(debt.shape().as_str())),
+    ]);
+    if let DebtSubject::Message(id) = debt.subject() {
+        map.insert(String::from("message"), text(id.as_str()));
+    }
+    ExactJson::Object(map)
 }
 
 fn debt_exact_json(debt: &OpenDebt) -> ExactJson {

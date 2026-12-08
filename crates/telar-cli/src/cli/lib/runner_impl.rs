@@ -654,6 +654,10 @@ impl InstallationWorld {
             (String::from("runner"), json!(id)),
             (String::from("seat"), json!(req.seat)),
             (String::from("prompt"), json!(req.prompt)),
+            (
+                String::from("debts"),
+                Value::Array(req.debts.iter().map(ExactJson::to_value).collect()),
+            ),
             (String::from("continuing"), json!(req.continuing)),
             (String::from("options"), data_map_to_value(req.options)),
         ]);

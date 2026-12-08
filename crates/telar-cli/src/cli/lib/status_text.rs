@@ -18,6 +18,7 @@ use telar_core::case::{CaseSnapshot, Engine, OpenDebt};
 use telar_core::protocol::CaseId;
 use telar_core::seat::Principal;
 use telar_core::world::{Clock, ManualClock};
+use telar_std::host::holder_rotations;
 use telar_store::sqlite::{SelectError, SqliteTrailStore};
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
@@ -44,6 +45,7 @@ struct Body {
     waiting: Vec<Row>,
     standing: usize,
     working: Vec<Row>,
+    rotated: Vec<Row>,
 }
 
 struct Cases {
@@ -168,6 +170,18 @@ fn body(
     })
 }
 
+fn rotated(engine: &TrailEngine) -> Vec<Row> {
+    let seats = engine.seats().iter();
+    seats
+        .filter(|(_, rec)| rec.as_active().is_some())
+        .filter_map(|(id, rec)| {
+            let n = holder_rotations(rec.holder())?;
+            let role = rec.role().as_str().to_owned();
+            Some(vec![role, id.as_str().to_owned(), format!("{n} rotations")])
+        })
+        .collect()
+}
+
 fn entered_at(store: &SqliteTrailStore) -> Result<BTreeMap<String, i64>, String> {
     let rows = select_with_read_model(
         store,
@@ -191,7 +205,10 @@ fn entered_at(store: &SqliteTrailStore) -> Result<BTreeMap<String, i64>, String>
 }
 
 fn owed(engine: &TrailEngine, cases: &Cases) -> Body {
-    let mut body = Body::default();
+    let mut body = Body {
+        rotated: rotated(engine),
+        ..Body::default()
+    };
     let mut standing = BTreeSet::new();
     let active = engine
         .seats()
@@ -305,6 +322,9 @@ fn render_block(item: &InstanceText) -> String {
     section(&mut lines, "working now", &body.working);
     if body.working.is_empty() {
         lines.push(String::from("  nothing"));
+    }
+    if !body.rotated.is_empty() {
+        section(&mut lines, "rotated seats", &body.rotated);
     }
     lines.join("\n")
 }

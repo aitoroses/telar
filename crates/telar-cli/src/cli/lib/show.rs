@@ -31,6 +31,7 @@ use telar_core::seat::{Principal, SeatId, SeatKey, SeatPhase};
 use telar_core::world::{ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
 use telar_scenario::explore::stranded_cases;
+use telar_std::host::holder_rotations;
 use telar_store::sqlite::SqliteTrailStore;
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
@@ -563,7 +564,13 @@ fn seated(engine: &TrailEngine) -> Vec<Value> {
     let seats = engine.seats().iter();
     seats
         .filter(|(_, s)| s.as_active().is_some())
-        .map(|(id, s)| json!({"seat": id.as_str(), "role": s.role().as_str()}))
+        .map(|(id, s)| {
+            let mut seat = json!({"seat": id.as_str(), "role": s.role().as_str()});
+            if let (Some(n), Some(map)) = (holder_rotations(s.holder()), seat.as_object_mut()) {
+                map.insert(String::from("rotations"), json!(n));
+            }
+            seat
+        })
         .collect()
 }
 

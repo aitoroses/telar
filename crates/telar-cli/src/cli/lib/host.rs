@@ -634,7 +634,8 @@ fn collect_active_seat_info(engine: &TrailEngine, config: &HostConfig) -> Vec<Ac
         }
         let debts = engine.seat_debts(seat_id);
         let messages = engine.seat_messages(seat_id);
-        let (work, debt_lines, unread_lines) = build_seat_work(seat_id.as_str(), &debts, &messages);
+        let (work, debt_lines, unread_lines, wake_debts) =
+            build_seat_work(seat_id.as_str(), &debts, &messages);
         out.push(ActiveSeatInfo {
             id: seat_id.as_str().to_owned(),
             role: record.role().as_str().to_owned(),
@@ -642,6 +643,7 @@ fn collect_active_seat_info(engine: &TrailEngine, config: &HostConfig) -> Vec<Ac
             work,
             debt_lines,
             unread_lines,
+            wake_debts,
         });
     }
     out
