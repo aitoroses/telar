@@ -74,4 +74,41 @@ assert_exit2 "TELAR_EXPLORE_SLOTS=0" TELAR_EXPLORE_SLOTS=0 "$wrapper" true
 assert_exit2 "TELAR_EXPLORE_SLOTS=bad" TELAR_EXPLORE_SLOTS=bad "$wrapper" true
 assert_exit2 "CI=true still rejects bad TELAR_EXPLORE_SLOTS" CI=true TELAR_EXPLORE_SLOTS=0 "$wrapper" true
 
-echo "worker-budget: core/slot defaults, CI mode, precedence, overrides, and invalid-arg checks ok"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/bin"
+
+printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "$CARGO_BUILD_JOBS:$*" >>"$BUDGET_LOG/cargo"' >"$work/bin/cargo"
+printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "$*" >>"$BUDGET_LOG/ast-grep"' >"$work/bin/ast-grep"
+printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "{\"cycles\":[]}"' >"$work/bin/ast-bro"
+printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "$*" >>"$BUDGET_LOG/pnpm"' >"$work/bin/pnpm"
+chmod +x "$work/bin/cargo" "$work/bin/ast-grep" "$work/bin/ast-bro" "$work/bin/pnpm"
+
+check_lint_forwarding() {
+  local label="$1" expected="$2"
+  shift 2
+  local logdir="$work/log-$expected"
+  rm -rf "$logdir"
+  mkdir -p "$logdir"
+  "${clean_env[@]}" "$@" PATH="$work/bin:$PATH" BUDGET_LOG="$logdir" \
+    just --justfile "$repo/justfile" --working-directory "$repo" lint >/dev/null
+  grep -q "^${expected}:clippy " "$logdir/cargo" || fail "$label: cargo clippy did not receive CARGO_BUILD_JOBS=$expected"
+  grep -q "^${expected}:check " "$logdir/cargo" || fail "$label: cargo check did not receive CARGO_BUILD_JOBS=$expected"
+  grep -q "^${expected}:run " "$logdir/cargo" || fail "$label: telar-source-check did not receive CARGO_BUILD_JOBS=$expected"
+  grep -q "^--dir packages/telar lint --threads=${expected}$" "$logdir/pnpm" ||
+    fail "$label: pnpm lint did not receive --threads=$expected"
+  local scans
+  scans="$(grep '^scan ' "$logdir/ast-grep" || true)"
+  [ -n "$scans" ] || fail "$label: just lint ran no ast-grep scan"
+  while IFS= read -r line; do
+    case "$line" in
+      "scan --threads $expected "*) ;;
+      *) fail "$label: ast-grep scan missing --threads $expected: '$line'" ;;
+    esac
+  done <<<"$scans"
+}
+
+check_lint_forwarding "just lint forwards explicit TELAR_WORKERS" 1 TELAR_WORKERS=1
+check_lint_forwarding "just lint forwards local core/slot default" 2 TELAR_DETECTED_CORES=4
+
+echo "worker-budget: core/slot defaults, CI mode, precedence, overrides, lint forwarding, and invalid-arg checks ok"

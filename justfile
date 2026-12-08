@@ -20,9 +20,9 @@ lint:
         base="$(git merge-base HEAD "${TELAR_MAIN:-origin/main}")"
     fi
     if [ -n "$base" ]; then
-        scripts/rules.sh check "$base"
+        scripts/worker-budget.sh scripts/rules.sh check "$base"
     else
-        scripts/rules.sh check
+        scripts/worker-budget.sh scripts/rules.sh check
     fi
     pnpm --dir packages/telar typecheck
     scripts/worker-budget.sh sh -c 'pnpm --dir packages/telar lint --threads="$TELAR_EXPLORE_WORKERS"'

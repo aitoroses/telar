@@ -17,7 +17,7 @@ trap 'rm -rf "$work"' EXIT
 hits() {
   case $1 in
     cycles) { ast-bro cycles --json crates || [ $? -eq 3 ]; } | jq -r '.cycles[].members[] | "\(.)\t\(.): in an import cycle of its crate (structural, A4). Pressure: these files reach each other through their imports. Question: which type or module would let one of them stop knowing the others? Ideal: docs/structure.md#a4"' ;;
-    *) ast-grep scan --filter "^$1-" --json=stream | jq -r '"\(.ruleId) \(.file) \(.text | gsub("\n"; " "))\t\(.file):\(.range.start.line + 1): \(.message). \(.note | gsub("\n"; " "))"' ;;
+    *) scripts/worker-budget.sh sh -c 'exec ast-grep scan --threads "$TELAR_EXPLORE_WORKERS" --filter "$1" --json=stream' _ "^$1-" | jq -r '"\(.ruleId) \(.file) \(.text | gsub("\n"; " "))\t\(.file):\(.range.start.line + 1): \(.message). \(.note | gsub("\n"; " "))"' ;;
   esac
 }
 names() {
