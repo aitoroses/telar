@@ -119,10 +119,22 @@ check_shared_release() {
 }
 
 check_workflow_prs() {
-  local ci="$dir/ci.yml" shared_file="$dir/release-pr.yml"
+  local ci="$dir/ci.yml" shared_file="$dir/release-pr.yml" release_file="$dir/release.yml"
   if [ -e "$shared_file" ] && ! yq -o=json -I=0 '.' "$shared_file" |
     jq -e --arg cond "$merge_step_if" '[.jobs[] | select(has("if") | not) | .steps[]? | select(.name == "Merge green workflow-opened PRs" and .if == $cond) | (.run // "") | select(test("gh pr merge") and test("auto/") and test("--event workflow_dispatch") and test("gh workflow run ci\\.yml --repo \"\\$GITHUB_REPOSITORY\" --ref main"))] | length == 1' >/dev/null; then
     fail "${shared_file#"$repo_root"/}" "keep one step 'Merge green workflow-opened PRs', in a job with no if, with its if exactly $merge_step_if, that merges auto/ PRs on a green workflow_dispatch ci.yml run of their head and then dispatches ci.yml on main; workflow-opened PRs have no other merge path"
+  fi
+  if [ -e "$shared_file" ] && ! yq -o=json -I=0 '.' "$shared_file" |
+    jq -e '.on.workflow_call.inputs.major_compat.type == "boolean" and .on.workflow_call.inputs.major_compat.default == true and .on.workflow_call.inputs.major_compat_sha.type == "string" and ([.jobs[].steps[]? | select(.id == "merge") | select((.env.MAJOR_COMPAT // "") == "${{ inputs.major_compat }}" and (.env.MAJOR_COMPAT_SHA // "") == "${{ inputs.major_compat_sha }}") | (.run // "") | select(test("\\.release-please-manifest\\.json") and test("MAJOR_COMPAT") and test("MAJOR_COMPAT_SHA") and test("parents\\[0\\]\\.sha"))] | length == 1) and ([.jobs[].steps[]? | select(.id == "dispatch" or .id == "head") | select((.env.MAJOR_COMPAT // "") == "${{ inputs.major_compat }}" and (.env.MAJOR_COMPAT_SHA // "") == "${{ inputs.major_compat_sha }}") | (.run // "") | select(test("\\.release-please-manifest\\.json") and test("MAJOR_COMPAT") and test("MAJOR_COMPAT_SHA"))] | length == 2)' >/dev/null; then
+    fail "${shared_file#"$repo_root"/}" "guard major release PRs and cuts in steps.merge, steps.dispatch, and steps.head with workflow_call inputs major_compat (default true) and major_compat_sha, pinning MAJOR_COMPAT_SHA to the cut commit"
+  fi
+  if [ -e "$shared_file" ] && [ -e "$release_file" ] && yq -o=json -I=0 '.' "$release_file" |
+    jq -e '[.jobs[] | select((.uses // "") | test("(^|/)\\.github/workflows/release-pr\\.yml(@|$)")) | select(((.with // {}) | (has("major_compat") and has("major_compat_sha") and (.major_compat | tostring | test("needs\\.check-guild\\.result == '\''success'\''")) and (.major_compat_sha | tostring | test("needs\\.check-guild\\.outputs\\.sha")))) | not)] | length > 0' >/dev/null; then
+    fail "${release_file#"$repo_root"/}" "pass major_compat (requiring needs.check-guild.result == 'success') and major_compat_sha to $shared so major releases pin the assessed commit"
+  fi
+  if [ -e "$shared_file" ] && [ -e "$release_file" ] && yq -o=json -I=0 '.' "$release_file" |
+    jq -e '[.jobs[] | select((.uses // "") | test("(^|/)\\.github/workflows/release-pr\\.yml(@|$)")) | select(((.if // "") | (test("always\\(\\)") and test("needs\\.check-guild\\.result != '\''cancelled'\''") and (test("needs\\.check-guild\\.result == '\''success'\''") | not))) | not)] | length > 0' >/dev/null; then
+    fail "${release_file#"$repo_root"/}" "keep jobs.release running when check-guild fails (always() and needs.check-guild.result != 'cancelled') so a failed compat check never stalls minor/patch or auto/ merges"
   fi
   if [ "${#pr_openers[@]}" -gt 0 ] && [ "${#release_callers[@]}" -eq 0 ]; then
     fail "${pr_openers[*]}" "opens a PR, but no workflow calls $shared, which merges it; call it from release.yml"

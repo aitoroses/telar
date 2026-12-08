@@ -8,6 +8,7 @@ on:
       - .github/workflows/release.yml
       - .github/workflows/release-pr.yml
       - release-please-config.json
+      - scripts/check-installation-compat.sh
   schedule:
     - cron: "*/10 * * * *"
   workflow_dispatch:
@@ -24,13 +25,121 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  check-guild:
+    if: ${{ !inputs.tag }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      ok: ${{ steps.check.outputs.ok }}
+      sha: ${{ steps.check.outputs.sha }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: detect
+        name: Check whether a major release is pending
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=false
+          target="$(git rev-parse HEAD)"
+          if [ "$EVENT" = pull_request ]; then
+            run=true
+          elif [ "$EVENT" = workflow_dispatch ]; then
+            if [[ "$REF" == refs/heads/release-cut/* ]]; then
+              cur="$(git show HEAD^1:.release-please-manifest.json | jq -r '."."')"
+              next="$(jq -r '."."' .release-please-manifest.json)"
+              if [ "${next%%.*}" -gt "${cur%%.*}" ]; then
+                run=true
+              fi
+            else
+              run=true
+            fi
+          else
+            merged_commit="$(gh pr list --repo "$GITHUB_REPOSITORY" --state merged --base main --label 'autorelease: pending' --json mergeCommit --jq '.[0].mergeCommit.oid // empty')"
+            if [ -n "$merged_commit" ]; then
+              m_parent="$(gh api "repos/$GITHUB_REPOSITORY/commits/$merged_commit" --jq '.parents[0].sha')"
+              m_cur="$(gh api "repos/$GITHUB_REPOSITORY/contents/.release-please-manifest.json?ref=$m_parent" --jq .content | base64 -d | jq -r '."."')"
+              m_next="$(gh api "repos/$GITHUB_REPOSITORY/contents/.release-please-manifest.json?ref=$merged_commit" --jq .content | base64 -d | jq -r '."."')"
+              if [ "${m_next%%.*}" -gt "${m_cur%%.*}" ]; then
+                run=true
+                target="$merged_commit"
+              fi
+            fi
+            if [ "$run" != true ]; then
+              pr_head="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main --label 'autorelease: pending' --json headRefOid --jq '.[0].headRefOid // empty')"
+              if [ -n "$pr_head" ]; then
+                cur="$(jq -r '."."' .release-please-manifest.json)"
+                next="$(gh api "repos/$GITHUB_REPOSITORY/contents/.release-please-manifest.json?ref=$pr_head" --jq .content | base64 -d | jq -r '."."')"
+                if [ "${next%%.*}" -gt "${cur%%.*}" ]; then
+                  run=true
+                fi
+              fi
+            fi
+            if [ "$run" != true ]; then
+              tag="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
+              if [ -n "$tag" ] && git log "$tag..HEAD" --format=%B | grep -Eq '^[^[:space:]:]+(\([^)]*\))?!:|BREAKING[ -]CHANGE'; then
+                run=true
+              fi
+            fi
+          fi
+          echo "run=$run" >>"$GITHUB_OUTPUT"
+          echo "target=$target" >>"$GITHUB_OUTPUT"
+      - name: Check out assessed commit
+        if: steps.detect.outputs.run == 'true'
+        env:
+          TARGET: ${{ steps.detect.outputs.target }}
+        run: |
+          if ! git cat-file -e "$TARGET^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "$TARGET"
+          fi
+          git checkout --detach "$TARGET"
+      - if: steps.detect.outputs.run == 'true'
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.0"
+      - if: steps.detect.outputs.run == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: check-guild
+      - name: Build telar
+        if: steps.detect.outputs.run == 'true'
+        run: cargo build --locked -p telar-cli
+      - id: check
+        name: Check latest guild installation against built telar
+        if: steps.detect.outputs.run == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          checked_sha="$(git rev-parse HEAD)"
+          if scripts/check-installation-compat.sh ./target/debug/telar --github aitoroses/telar-guild; then
+            echo "ok=true" >>"$GITHUB_OUTPUT"
+            echo "sha=$checked_sha" >>"$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >>"$GITHUB_OUTPUT"
+            echo "sha=" >>"$GITHUB_OUTPUT"
+            echo "check-guild: latest aitoroses/telar-guild release failed compatibility check against built telar ($checked_sha)" >>"$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
   release:
-    if: github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.tag)
+    needs: check-guild
+    if: ${{ always() && !cancelled() && needs.check-guild.result != 'cancelled' && (github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.tag)) }}
     permissions:
       actions: write
       contents: write
       pull-requests: write
     uses: ./.github/workflows/release-pr.yml # zizmor: ignore[self-repository] c-000497 proof matches the ./ form
+    with:
+      major_compat: ${{ needs.check-guild.result == 'success' && needs.check-guild.outputs.ok == 'true' }}
+      major_compat_sha: ${{ needs.check-guild.result == 'success' && needs.check-guild.outputs.ok == 'true' && needs.check-guild.outputs.sha || '' }}
 
   build:
     needs: release

@@ -59,9 +59,18 @@ expect fail "a merge step in a disabled job" "release-pr.yml:.jobs.release.if = 
 expect fail "an auto/ PR with its dispatch and no release caller" "release.yml:$(printf "$pr_step" 'gh pr create --head auto/x; gh workflow run ci.yml --ref auto/x' | sed 's/jobs.release/jobs.build/') | del(.jobs.release)" "no workflow calls"
 expect fail "no bump-minor-pre-major" 'release-please-config.json:del(.["bump-minor-pre-major"])' '"bump-minor-pre-major": true'
 expect fail "bump-minor-pre-major off" 'release-please-config.json:.["bump-minor-pre-major"] = false' '"bump-minor-pre-major": true'
+expect fail "no major_compat input on release-pr.yml" 'release-pr.yml:del(.on.workflow_call.inputs.major_compat)' 'guard major release PRs and cuts'
+expect fail "no major_compat_sha input on release-pr.yml" 'release-pr.yml:del(.on.workflow_call.inputs.major_compat_sha)' 'guard major release PRs and cuts'
+expect fail "no MAJOR_COMPAT guard in steps.merge" 'release-pr.yml:(.jobs.release.steps[] | select(.id == "merge")).run = "gh pr merge"' 'guard major release PRs and cuts'
+expect fail "no MAJOR_COMPAT guard in steps.dispatch" 'release-pr.yml:(.jobs.release.steps[] | select(.id == "dispatch")).run = "gh workflow run release.yml"' 'guard major release PRs and cuts'
+expect fail "no MAJOR_COMPAT guard in steps.head" 'release-pr.yml:(.jobs.release.steps[] | select(.id == "head")).run = "echo cut=true"' 'guard major release PRs and cuts'
+expect fail "release.yml omits major_compat" 'release.yml:del(.jobs.release.with.major_compat)' 'pass major_compat'
+expect fail "release.yml omits major_compat_sha" 'release.yml:del(.jobs.release.with.major_compat_sha)' 'pass major_compat'
+expect fail "release.yml skips on check-guild failure" 'release.yml:.jobs.release.if = "${{ always() && !cancelled() && (needs.check-guild.result == '\''success'\'' || needs.check-guild.result == '\''skipped'\'') }}"' 'keep jobs.release running when check-guild fails'
+expect fail "release.yml omits result check in major_compat" 'release.yml:.jobs.release.with.major_compat = "${{ needs.check-guild.outputs.ok == '\''true'\'' }}"' 'pass major_compat'
 expect pass "a PR under auto/ with its ci.yml dispatch" "release-pr.yml:$(printf "$pr_step" 'gh pr create --head auto/x; gh workflow run ci.yml --ref auto/x')"
 
 if [ "$failed" -ne 0 ]; then
   exit 1
 fi
-echo "ci-lint-test: the release lint passes main's workflows and a workflow PR under auto/ with its CI, and refuses 5 release-race mutants, a caller outside the release group, release-please outside release-pr.yml, an App token, another secret, a workflow PR with no CI or no merge, a ci.yml with no workflow_dispatch, a workflow PR whose merge step or release caller is gone, and a merge step disabled by its if or its job's, and a release-please config without bump-minor-pre-major"
+echo "ci-lint-test: the release lint passes main's workflows and a workflow PR under auto/ with its CI, and refuses 5 release-race mutants, a caller outside the release group, release-please outside release-pr.yml, an App token, another secret, a workflow PR with no CI or no merge, a ci.yml with no workflow_dispatch, a workflow PR whose merge step or release caller is gone, a merge step disabled by its if or its job's, a release-please config without bump-minor-pre-major, and missing major_compat guards"
