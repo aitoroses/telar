@@ -1,5 +1,16 @@
 # Changelog
 
+## [3.0.0](https://github.com/aitoroses/telar/compare/v2.0.0...v3.0.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cli:** telar case --story, --data, cost, --fields, title match, qualified ids, seat view and pager ([#457](https://github.com/aitoroses/telar/issues/457))
+
+### Features
+
+* **cli:** telar case --story, --data, cost, --fields, title match, qualified ids, seat view and pager ([#457](https://github.com/aitoroses/telar/issues/457)) ([7fac657](https://github.com/aitoroses/telar/commit/7fac657b2f374647a71ce833cdea1c57b94f3b97))
+
 ## [2.0.0](https://github.com/aitoroses/telar/compare/v1.5.0...v2.0.0) (2026-12-08)
 
 
