@@ -186,7 +186,7 @@ jobs:
             gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref main
           fi
       - id: rerun
-        name: Rerun a release or workflow PR's CI once after a zero-job failure
+        name: Retry a release or workflow PR's CI once when its newest run never started
         if: github.event_name == 'push' || github.event_name == 'schedule'
         run: |
           prs="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main --json number,headRefName,headRefOid,author,labels \
@@ -194,13 +194,20 @@ jobs:
           failed=false
           while IFS=$'\t' read -r number branch head; do
             [ -n "$number" ] || continue
-            runs="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch "$branch" --commit "$head" --json databaseId,attempt,conclusion)"
-            id="$(jq -r '.[0] | select(.conclusion == "failure" or .conclusion == "startup_failure") | .databaseId' <<<"$runs")"
+            runs="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch "$branch" --commit "$head" --json databaseId,attempt,status,conclusion)"
+            id="$(jq -r '.[0] | select((.status == "completed" or .status == "action_required") and .conclusion != "success") | .databaseId' <<<"$runs")"
             if [ -z "$id" ] || [ "$(gh run view "$id" --repo "$GITHUB_REPOSITORY" --json jobs --jq '.jobs | length')" != 0 ]; then
               continue
             fi
             if [ "$(jq -c '[length, .[0].attempt]' <<<"$runs")" != "[1,1]" ]; then
               echo "release: #$number ci.yml on $head failed with zero jobs again; it stays red" >>"$GITHUB_STEP_SUMMARY"
+            elif [ "$(jq '.[0] | .status == "action_required" or .conclusion == "action_required"' <<<"$runs")" = true ]; then
+              if gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"; then
+                echo "release: #$number ci.yml run $id on $head needs approval and never started; dispatched ci.yml on $branch once" >>"$GITHUB_STEP_SUMMARY"
+              else
+                echo "release: #$number ci.yml run $id on $head needs approval and never started and the ci.yml dispatch on $branch failed; the next run tries again" >>"$GITHUB_STEP_SUMMARY"
+                failed=true
+              fi
             elif gh run rerun "$id" --repo "$GITHUB_REPOSITORY"; then
               echo "release: #$number ci.yml run $id on $head failed with zero jobs; rerun once" >>"$GITHUB_STEP_SUMMARY"
             elif gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"; then
