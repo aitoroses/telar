@@ -6,8 +6,8 @@ mod tests {
 
     use serde_json::{Value, json};
     use telar_core::case::{
-        CaseMove, CasePhase, DebtSubject::State, Engine, EngineError, ReplayError,
-        replay_from_store,
+        Admission, Candidate, CaseMove, CasePhase, DebtSubject::State, Engine, EngineError,
+        ReplayError, replay_from_store,
     };
     use telar_core::protocol::{
         CaseId, CasesSpec, DataMap, InstallationSpec, JsonInteger, ProtocolName, RoleName,
@@ -819,6 +819,136 @@ mod tests {
         )
         .unwrap();
         assert_eq!(eng.snapshot(&live_cid).unwrap().phase(), CasePhase::Closed);
+        replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+    }
+
+    fn seat_has_variant(eng: &Eng, lead: &SeatId, cid: &CaseId, variant: &str) -> bool {
+        eng.seat_debts(lead).iter().any(|d| {
+            d.case_id() == cid
+                && d.variants()
+                    .is_some_and(|vs| vs.iter().any(|v| v == variant))
+        })
+    }
+
+    fn spec_with_any_other_answer(ping_branch: &Value) -> InstallationSpec {
+        let mut spec = parse_strict_json(SPEC).unwrap();
+        spec["protocols"]["outcome"]["steps"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|s| s["name"] != "ping");
+        spec["protocols"]["outcome"]["steps"][2]["needs"] = json!([
+            {
+                "kind": "any",
+                "of": [
+                    { "kind": "bound-reached", "step": "reopen" },
+                    ping_branch
+                ]
+            },
+            { "kind": "answer", "roles": ["lead"], "shape": "parent-ans", "variants": ["LoopEscalation"] }
+        ]);
+        admit_val(&spec).unwrap()
+    }
+
+    fn assert_any_other_answer_offers_outer_remedy(ping_branch: &Value) {
+        let (mut eng, lead) = engine_from_spec(spec_with_any_other_answer(ping_branch));
+        let cid = open_outcome(&mut eng, "h0");
+        let esc = Candidate::Answer {
+            variant: Some(String::from("LoopEscalation")),
+        };
+        let ping = Candidate::Answer {
+            variant: Some(String::from("Ping")),
+        };
+        assert!(!has_variant(&eng, &cid, "LoopEscalation"));
+        assert!(!seat_has_variant(&eng, &lead, &cid, "LoopEscalation"));
+        assert!(matches!(
+            eng.admission((&cid, &lead), &esc),
+            Err(EngineError::UnsatisfiedNeed { .. })
+        ));
+
+        reopen(&mut eng, &cid, &lead, "h1").unwrap();
+        reopen(&mut eng, &cid, &lead, "h2").unwrap();
+
+        assert!(has_variant(&eng, &cid, "LoopEscalation"));
+        assert!(seat_has_variant(&eng, &lead, &cid, "LoopEscalation"));
+        assert!(!has_variant(&eng, &cid, "Ping"));
+        assert!(!seat_has_variant(&eng, &lead, &cid, "Ping"));
+        assert!(matches!(
+            eng.admission((&cid, &lead), &esc),
+            Ok(Admission::Step(name)) if name.as_str() == "loop-escalation"
+        ));
+        assert!(matches!(
+            eng.admission((&cid, &lead), &ping),
+            Err(EngineError::UnsatisfiedNeed { .. })
+        ));
+        assert!(matches!(
+            ans(&mut eng, &cid, &lead, &[("_tag", json!("Ping"))]),
+            Err(EngineError::UnsatisfiedNeed { .. })
+        ));
+
+        ans(
+            &mut eng,
+            &cid,
+            &lead,
+            &[("_tag", json!("LoopEscalation")), ("note", json!("ok"))],
+        )
+        .unwrap();
+        assert_eq!(eng.snapshot(&cid).unwrap().phase(), CasePhase::Closed);
+        let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(replayed.cases()[&cid].phase(), CasePhase::Closed);
+        assert_eq!(
+            replayed.cases()[&cid].state(),
+            &StateName::new("escalated").unwrap()
+        );
+    }
+
+    #[test]
+    fn any_with_other_answer_offers_and_accepts_outer_remedy_when_bound_blocked() {
+        let ping = json!({
+            "kind": "answer",
+            "roles": ["lead"],
+            "shape": "parent-ans",
+            "variants": ["Ping"]
+        });
+        assert_any_other_answer_offers_outer_remedy(&ping);
+        assert_any_other_answer_offers_outer_remedy(&json!({
+            "kind": "any",
+            "of": [
+                { "kind": "bound-reached", "step": "start-round" },
+                ping
+            ]
+        }));
+    }
+
+    #[test]
+    fn nested_any_with_matching_answer_consumes_answer_when_bound_blocked() {
+        let mut spec = parse_strict_json(SPEC).unwrap();
+        spec["protocols"]["outcome"]["steps"][2]["needs"] = json!([{
+            "kind": "any",
+            "of": [
+                { "kind": "bound-reached", "step": "reopen" },
+                {
+                    "kind": "any",
+                    "of": [
+                        { "kind": "bound-reached", "step": "start-round" },
+                        { "kind": "answer", "roles": ["lead"], "shape": "parent-ans", "variants": ["LoopEscalation"] }
+                    ]
+                }
+            ]
+        }]);
+        let (mut eng, lead) = engine_from_spec(admit_val(&spec).unwrap());
+        let cid = open_outcome(&mut eng, "h0");
+        reopen(&mut eng, &cid, &lead, "h1").unwrap();
+        reopen(&mut eng, &cid, &lead, "h2").unwrap();
+        assert_eq!(eng.snapshot(&cid).unwrap().phase(), CasePhase::Open);
+        assert!(seat_has_variant(&eng, &lead, &cid, "LoopEscalation"));
+        ans(
+            &mut eng,
+            &cid,
+            &lead,
+            &[("_tag", json!("LoopEscalation")), ("note", json!("nested"))],
+        )
+        .unwrap();
+        assert_eq!(eng.snapshot(&cid).unwrap().phase(), CasePhase::Closed);
         replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
     }
 

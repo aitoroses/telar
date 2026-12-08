@@ -106,7 +106,7 @@ pub(super) fn eval_need(
         } => Ok(eval_check_need(rec, inputs, (check, args, *expect))),
         NeedSpec::Any { of } => {
             let mut inner = inputs;
-            if of.iter().any(has_answer_need) {
+            if any_matches_answer((proto, step_from), of, inputs.answer) {
                 inner.bound_eval = BoundEval::Rule;
             }
             eval_any_need((proto, step_from), of, table, (case_id, inner), used)
@@ -194,10 +194,27 @@ fn eval_any_need(
     Ok(false)
 }
 
-fn has_answer_need(need: &NeedSpec) -> bool {
-    match need {
-        NeedSpec::Answer { .. } => true,
-        NeedSpec::Any { of } => of.iter().any(has_answer_need),
+fn any_matches_answer(
+    ctx: (&ProtocolSpec, &StateName),
+    of: &[NeedSpec],
+    answer: Option<&AnswerEvidence>,
+) -> bool {
+    of.iter().any(|need| match need {
+        NeedSpec::Answer {
+            roles,
+            shape,
+            variants,
+            seat_label,
+        } => {
+            let mut ignored = UsedNeeds::default();
+            eval_answer_need(
+                ctx,
+                answer,
+                (roles, shape, variants.as_deref(), seat_label.as_ref()),
+                &mut ignored,
+            )
+        }
+        NeedSpec::Any { of } => any_matches_answer(ctx, of, answer),
         NeedSpec::Check { .. }
         | NeedSpec::Authorization(_)
         | NeedSpec::Children { .. }
@@ -205,7 +222,7 @@ fn has_answer_need(need: &NeedSpec) -> bool {
         | NeedSpec::BoundReached { .. }
         | NeedSpec::CasesEnded { .. }
         | NeedSpec::Parent(_) => false,
-    }
+    })
 }
 
 type AnswerExpect<'a> = (
