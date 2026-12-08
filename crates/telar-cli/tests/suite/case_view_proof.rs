@@ -327,6 +327,9 @@ mod tests {
         let sdoc: Value = serde_json::from_str(&story.stdout).unwrap();
         assert_eq!(sdoc["format"], "telar.story/1");
         assert_eq!(sdoc["all"], false);
+
+        let both = telar(&home, &["case", "c-000002", "--story", "--data"]);
+        assert_eq!(both.code, Some(2), "{}", both.stdout);
     }
 
     #[test]
@@ -335,29 +338,66 @@ mod tests {
         let conflict = telar(&home, &["case", "-i", "fixture", "other/c-000001"]);
         assert_eq!(conflict.code, Some(2), "{}", conflict.stdout);
 
-        let run_seat = |id: &str| {
+        let run_seat = |seat: &str, args: &[&str]| {
             let out = home
                 .telar()
-                .env("TELAR_SEAT", "fixture/s-000002")
-                .args(["case", id])
+                .env("TELAR_SEAT", seat)
+                .args(args)
                 .output()
                 .unwrap();
-            (
-                out.status.code(),
-                String::from_utf8(out.stdout).unwrap().replace(id, "ID"),
-            )
+            (out.status.code(), String::from_utf8(out.stdout).unwrap())
         };
-        let (c3, s3) = run_seat("c-000003");
-        let (c7, s7) = run_seat("c-000777");
+        let (c3, s3) = run_seat("fixture/s-000002", &["case", "c-000003"]);
+        let (c7, s7) = run_seat("fixture/s-000002", &["case", "c-000777"]);
         assert_eq!(c3, Some(1));
         assert_eq!(c7, Some(1));
         assert_eq!(
-            s3, s7,
+            s3.replace("c-000003", "ID"),
+            s7.replace("c-000777", "ID"),
             "out-of-view case must read identically to absent case"
         );
         assert!(s3.contains("NOT_FOUND"), "{s3}");
-        let (c2, s2) = run_seat("c-000002");
+        let (c2, s2) = run_seat("fixture/s-000002", &["case", "c-000002"]);
         assert_eq!(c2, Some(0), "{s2}");
-        assert!(s2.starts_with("ID reading"), "{s2}");
+        assert!(s2.starts_with("c-000002 reading"), "{s2}");
+    }
+
+    #[test]
+    fn seat_qualified_ids_allow_own_instance_and_refuse_foreign_instances() {
+        let home = base("case-proof-seat-qual");
+        let run = |seat: &str, args: &[&str]| {
+            let out = home
+                .telar()
+                .env("TELAR_SEAT", seat)
+                .args(args)
+                .output()
+                .unwrap();
+            (out.status.code(), String::from_utf8(out.stdout).unwrap())
+        };
+        for own in [
+            &["case", "fixture/c-000002"][..],
+            &["-i", "fixture", "case", "c-000002"][..],
+        ] {
+            let (code, stdout) = run("fixture/s-000002", own);
+            assert_eq!(code, Some(0), "own instance {own:?}: {stdout}");
+            assert!(stdout.starts_with("c-000002 reading"), "{stdout}");
+        }
+        let (hidden_code, hidden_out) = run("fixture/s-000002", &["case", "fixture/c-000003"]);
+        assert_eq!(hidden_code, Some(1), "{hidden_out}");
+        assert!(hidden_out.contains("NOT_FOUND"), "{hidden_out}");
+
+        for seat in ["fixture/s-000002", "fixture/s-000001"] {
+            for foreign in [
+                &["case", "other/c-000001"][..],
+                &["-i", "other", "case", "c-000001"][..],
+            ] {
+                let (code, stdout) = run(seat, foreign);
+                assert_eq!(code, Some(1), "{seat} {foreign:?}: {stdout}");
+                assert!(
+                    stdout.contains("SEAT_VIEW_REFUSED"),
+                    "{seat} {foreign:?}: {stdout}"
+                );
+            }
+        }
     }
 }

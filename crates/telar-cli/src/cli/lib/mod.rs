@@ -304,11 +304,24 @@ fn case_cmd(
     }
 }
 
+fn apply_case_qualifier(mut command: Command, cli_env: &CliEnv) -> (Command, CliEnv) {
+    let mut env = cli_env.clone();
+    if let Command::Case(ref mut cmd) = command
+        && let Some((inst, rest)) = case_view::split_qualifier(&cmd.query)
+    {
+        env.explicit_instance = Some(inst.to_owned());
+        cmd.query = rest;
+    }
+    (command, env)
+}
+
 fn dispatch<O: Write, E: Write>(
     command: Command,
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
+    let (command, env) = apply_case_qualifier(command, cli_env);
+    let cli_env = &env;
     if let Err(refusal) = authorize_seat_command(&command, cli_env) {
         return streams.refused(&refusal);
     }

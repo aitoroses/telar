@@ -155,6 +155,9 @@ fn edit_distance(a: &str, b: &str) -> usize {
 
 #[must_use]
 pub fn shown(pointer: &str, value: &Value, now: TimestampMs) -> String {
+    if let Some(rest) = pointer.strip_prefix("/data/") {
+        return shown_data_leaf(rest, value);
+    }
     match value {
         Value::String(text) if pointer.starts_with("/events/") && pointer.ends_with("/at") => {
             clock_hm(text)
@@ -169,6 +172,20 @@ pub fn shown(pointer: &str, value: &Value, now: TimestampMs) -> String {
         Value::Null => String::from("-"),
         Value::Number(_) | Value::Bool(_) | Value::Array(_) | Value::Object(_) => value.to_string(),
     }
+}
+
+fn shown_data_leaf(rest: &str, value: &Value) -> String {
+    let path = rest
+        .split('/')
+        .map(|seg| seg.replace("~1", "/").replace("~0", "~"))
+        .collect::<Vec<_>>()
+        .join(".");
+    let rendered = match value {
+        Value::String(text) => text.clone(),
+        Value::Null => String::from("-"),
+        Value::Number(_) | Value::Bool(_) | Value::Array(_) | Value::Object(_) => value.to_string(),
+    };
+    format!("{path}: {rendered}")
 }
 
 fn clock_hm(text: &str) -> String {
@@ -504,23 +521,42 @@ fn cost(w: &mut Writer<'_>) {
 }
 
 fn data(w: &mut Writer<'_>) {
-    let Some(map) = w.doc.get("data").and_then(Value::as_object) else {
+    let Some(val) = w.doc.get("data").cloned() else {
+        return;
+    };
+    let Some(map) = val.as_object() else {
         return;
     };
     if map.is_empty() {
         w.row("data", vec![Span::label("none")]);
         return;
     }
-    for (index, key) in map.keys().enumerate() {
+    for (key, item) in map {
         let escaped = key.replace('~', "~0").replace('/', "~1");
-        let key_ptr = format!("/fields/{index}");
-        let val_ptr = format!("/data/{escaped}");
-        w.row(
-            "data",
-            vec![
-                w.value(&key_ptr, Style::Label),
-                w.value(&val_ptr, Style::Plain),
-            ],
-        );
+        render_data_leaf(w, &format!("/data/{escaped}"), item);
+    }
+}
+
+fn render_data_leaf(w: &mut Writer<'_>, ptr: &str, value: &Value) {
+    match value {
+        Value::Object(map) if !map.is_empty() => {
+            for (key, item) in map {
+                let escaped = key.replace('~', "~0").replace('/', "~1");
+                render_data_leaf(w, &format!("{ptr}/{escaped}"), item);
+            }
+        }
+        Value::Array(items) if !items.is_empty() => {
+            for (index, item) in items.iter().enumerate() {
+                render_data_leaf(w, &format!("{ptr}/{index}"), item);
+            }
+        }
+        Value::Null
+        | Value::Bool(_)
+        | Value::Number(_)
+        | Value::String(_)
+        | Value::Array(_)
+        | Value::Object(_) => {
+            w.row("data", vec![w.value(ptr, Style::Plain)]);
+        }
     }
 }

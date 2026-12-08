@@ -14,10 +14,11 @@ use super::engine_stager::{HookGate, StagedBatch, Stager, StagerEval, pair_send_
 use super::inbox::{SeatMessage, compute_seat_cases, compute_seat_messages};
 use super::moves::{self, CaseMove, MovePlan};
 use super::needs::case_awaited_cases;
+use super::next_steps::{NextStep, compute_next_steps};
 use super::queries::{
-    AnswerNeed, DebtSubject, Listing, MessageMove, NextStep, OpenDebt, OpenReceipt,
-    compute_answer_needs, compute_case_debts, compute_message_moves, compute_next_steps,
-    compute_open_receipts, compute_seat_debts, compute_spent_steps, compute_table_seat_view,
+    AnswerNeed, DebtSubject, Listing, MessageMove, OpenDebt, OpenReceipt, compute_answer_needs,
+    compute_case_debts, compute_message_moves, compute_open_receipts, compute_seat_debts,
+    compute_spent_steps, compute_table_seat_view,
 };
 use super::replay::{ReplayedWorld, replay_entries_with, replay_from_store_with};
 use super::rule_version::RuleVersion;
@@ -379,7 +380,13 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     #[must_use]
     pub fn next_steps(&self, case_id: &CaseId) -> Vec<NextStep> {
-        compute_next_steps(self.reducer.artifacts(), self.reducer.table(), case_id)
+        let mut evals = self.evaluators.borrow_mut();
+        compute_next_steps(
+            self.reducer.artifacts(),
+            self.reducer.table(),
+            case_id,
+            (&self.validators, &mut **evals),
+        )
     }
 
     pub fn admission(

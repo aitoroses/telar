@@ -86,12 +86,7 @@ pub fn case_inputs_scoped(
         .filter(|entry| entry.fact().case_id() == Some(id))
         .cloned()
         .collect();
-    let trail = (world.entries().iter())
-        .filter(|entry| {
-            visible.is_none_or(|set| entry.fact().case_id().is_none_or(|cid| set.contains(cid)))
-        })
-        .cloned()
-        .collect();
+    let trail = world.entries().to_vec();
     Some(CaseInputs {
         case,
         waiting,
@@ -270,27 +265,25 @@ fn work_turn_usd(evidence: Option<&WorkEvidence>) -> Option<f64> {
 }
 
 fn finish_cost(turns: usize, unknown_turns: usize, shared_turns: usize, usd_sum: f64) -> CostDoc {
-    if turns > 0 && unknown_turns == 0 {
-        return CostDoc {
-            known: true,
-            usd: Number::from_f64(usd_sum),
-            reason: None,
-            turns,
-            unknown_turns,
-            shared_turns,
-        };
+    let known = turns > 0 && unknown_turns == 0;
+    let usd = known.then(|| Number::from_f64(usd_sum)).flatten();
+    let mut parts = Vec::new();
+    if unknown_turns > 0 {
+        parts.push(format!("{unknown_turns} turns without per-turn readings"));
     }
-    let reason = if unknown_turns > 0 {
-        format!("{unknown_turns} turns without per-turn readings")
-    } else if shared_turns > 0 {
-        format!("{shared_turns} turns shared with other cases, not split")
-    } else {
-        String::from("no work recorded")
-    };
+    if shared_turns > 0 {
+        parts.push(format!(
+            "{shared_turns} turns shared with other cases, not split"
+        ));
+    }
+    if !known && parts.is_empty() {
+        parts.push(String::from("no work recorded"));
+    }
+    let reason = (!parts.is_empty()).then(|| parts.join("; "));
     CostDoc {
-        known: false,
-        usd: None,
-        reason: Some(reason),
+        known,
+        usd,
+        reason,
         turns,
         unknown_turns,
         shared_turns,

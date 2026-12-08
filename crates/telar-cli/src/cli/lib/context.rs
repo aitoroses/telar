@@ -28,9 +28,7 @@ pub(super) enum Context {
 impl Context {
     pub(super) fn resolve(cli_env: &CliEnv) -> Result<Self, Refusal> {
         if let Some(instance) = &cli_env.explicit_instance {
-            authorize_cross_instance(cli_env)?;
-            drop(InstallationHome::resolve(instance, cli_env).map_err(home_error)?);
-            return Ok(Self::Explicit(instance.clone()));
+            return resolve_explicit(instance, cli_env);
         }
         if let Some(address) = seat_address(cli_env)? {
             return Ok(Self::Seat(address));
@@ -110,6 +108,17 @@ impl Context {
             )
         })
     }
+}
+
+fn resolve_explicit(instance: &str, cli_env: &CliEnv) -> Result<Context, Refusal> {
+    if let Some(address) = seat_address(cli_env)? {
+        if address.installation == instance {
+            return Ok(Context::Seat(address));
+        }
+        require_all_view_seat(&address, cli_env)?;
+    }
+    drop(InstallationHome::resolve(instance, cli_env).map_err(home_error)?);
+    Ok(Context::Explicit(instance.to_owned()))
 }
 
 fn registered_names(entries: &[RegisteredEntry]) -> Vec<String> {

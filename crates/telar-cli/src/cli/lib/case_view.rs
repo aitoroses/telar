@@ -73,7 +73,7 @@ pub(super) fn qualifier_conflict(query: &[String], flag_instance: &str) -> Resul
     }
 }
 
-fn split_qualifier(query: &[String]) -> Option<Qualified<'_>> {
+pub(super) fn split_qualifier(query: &[String]) -> Option<Qualified<'_>> {
     let (inst, rest) = query.first()?.split_once('/')?;
     is_valid_instance_name(inst).then(|| {
         let head = (!rest.is_empty()).then(|| rest.to_owned());
@@ -91,19 +91,11 @@ pub(super) fn cmd_case<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let (query, env) = match split_qualifier(&cmd.query) {
-        Some((inst, rest)) => {
-            let mut next = cli_env.clone();
-            next.explicit_instance = Some(inst.to_owned());
-            (rest, next)
-        }
-        None => (cmd.query.clone(), cli_env.clone()),
-    };
-    let (inputs, now) = match resolve_case(&query, &env) {
+    let (inputs, now) = match resolve_case(&cmd.query, cli_env) {
         Ok(found) => found,
         Err(refusal) => return streams.refused(&refusal),
     };
-    emit_case(cmd, &inputs, now, &env.terminal, streams)
+    emit_case(cmd, &inputs, now, &cli_env.terminal, streams)
 }
 
 pub(super) fn now() -> TimestampMs {
@@ -146,7 +138,9 @@ fn load_context(context: &Context, cli_env: &CliEnv) -> Result<Loaded, Refusal> 
             "Run telar replay to see where the trail breaks.",
         )
     };
-    if let Some(addr) = seat_address(cli_env)? {
+    if let Some(addr) = seat_address(cli_env)?
+        && addr.installation == instance
+    {
         let seat = SeatId::new(&addr.seat).map_err(|e| {
             cli_refusal(
                 "INVALID_SEAT",
@@ -242,6 +236,12 @@ fn pick(
     }
 }
 
+fn is_case_id_query(token: &str) -> bool {
+    token
+        .strip_prefix("c-")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
 fn match_cases<'a>(loaded: &'a Loaded, query: &[String]) -> Vec<(&'a CaseSnapshot, i64)> {
     let vis = |id: &CaseId| loaded.visible.as_ref().is_none_or(|s| s.contains(id));
     let opened = |id: &CaseId| {
@@ -254,9 +254,11 @@ fn match_cases<'a>(loaded: &'a Loaded, query: &[String]) -> Vec<(&'a CaseSnapsho
     };
     if let [single] = query
         && let Ok(id) = CaseId::new(single)
-        && let Some(snap) = loaded.world.cases().get(&id).filter(|_| vis(&id))
     {
-        return vec![(snap, opened(&id))];
+        let exact = loaded.world.cases().get(&id).filter(|_| vis(&id));
+        if is_case_id_query(single) || exact.is_some() {
+            return exact.map(|snap| (snap, opened(&id))).into_iter().collect();
+        }
     }
     let words: Vec<String> = query
         .iter()
@@ -447,7 +449,7 @@ fn emit_lines(
         let mut buf = Vec::new();
         emit(lines, terminal, &mut buf)?;
         if let Ok(text) = String::from_utf8(buf)
-            && run_pager(terminal.pager.as_deref(), text).is_ok()
+            && run_pager(terminal.pager.as_deref(), text) == Ok(ExitCode::SUCCESS)
         {
             return Ok(ExitCode::SUCCESS);
         }
@@ -511,5 +513,64 @@ const fn ansi(style: Style) -> Ansi {
         Style::Id => AnsiColor::Cyan.on_default(),
         Style::State => AnsiColor::Green.on_default(),
         Style::Dim => Ansi::new().dimmed(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CaseCmd, CaseMode, PagerMode, emit_lines};
+    use crate::cli::lib::args::Format;
+    use crate::cli::lib::home::{Links, Terminal};
+    use anstream::ColorChoice;
+    use telar_powers::process::ExitCode;
+    use telar_view::build::StoryMode;
+    use telar_view::render::Span;
+
+    fn story_cmd() -> CaseCmd {
+        CaseCmd {
+            query: vec![String::from("c-000001")],
+            mode: CaseMode::Story(StoryMode::All),
+            fields: Vec::new(),
+            pager: PagerMode::Auto,
+            format: Format::Text,
+        }
+    }
+
+    fn tty_with(pager: &str) -> Terminal {
+        Terminal {
+            tty: true,
+            width: Some(80),
+            height: Some(1),
+            color: ColorChoice::Never,
+            links: Links::Plain,
+            pager: Some(pager.to_owned()),
+        }
+    }
+
+    fn span(text: &str) -> Span {
+        Span {
+            text: text.to_owned(),
+            style: super::Style::Plain,
+            source: None,
+            link: None,
+        }
+    }
+
+    #[test]
+    fn failed_pager_falls_back_to_unpaged_output() {
+        let lines = vec![vec![span("line-one")], vec![span("line-two")]];
+        let mut failed_out = Vec::new();
+        let code = emit_lines(&lines, &story_cmd(), &tty_with("false"), &mut failed_out).unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let text = String::from_utf8(failed_out).unwrap();
+        assert!(
+            text.contains("line-one") && text.contains("line-two"),
+            "{text}"
+        );
+
+        let mut ok_out = Vec::new();
+        let ok_code = emit_lines(&lines, &story_cmd(), &tty_with("true"), &mut ok_out).unwrap();
+        assert_eq!(ok_code, ExitCode::SUCCESS);
+        assert_eq!(ok_out, Vec::<u8>::new());
     }
 }

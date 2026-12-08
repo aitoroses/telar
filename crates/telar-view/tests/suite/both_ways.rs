@@ -11,7 +11,8 @@ mod tests {
     use telar_scenario::fixture::write_trail;
     use telar_store::sqlite::SqliteTrailStore;
     use telar_view::build::{
-        CaseInputs, DataMode, StoryMode, case, case_inputs, case_with_data, story,
+        CaseInputs, DataMode, StoryMode, case, case_inputs, case_inputs_scoped, case_with_data,
+        story,
     };
     use telar_view::doc::{CaseDoc, StoryDoc};
     use telar_view::layout::{Layout, Toggle};
@@ -65,7 +66,8 @@ mod tests {
             }
             Value::Object(map) => {
                 for (key, item) in map {
-                    leaves(item, &format!("{at}/{key}"), out);
+                    let escaped = key.replace('~', "~0").replace('/', "~1");
+                    leaves(item, &format!("{at}/{escaped}"), out);
                 }
             }
             Value::Null => {}
@@ -370,6 +372,119 @@ mod tests {
         assert!(
             text.contains("checked") && !text.contains("waiting on"),
             "{text}"
+        );
+    }
+
+    fn answer_entry(seq: u64, case_id: &str, seat: &str, at_ms: i64) -> Entry {
+        let payload = json!({
+            "case_id": case_id,
+            "seat_id": seat,
+            "role": "lead",
+            "shape": "decision",
+            "payload": { "ok": true },
+        });
+        StoredEntry {
+            seq: Some(seq),
+            batch_id: format!("b-{seq:06}"),
+            id: format!("f-{seq:06}"),
+            at_ms,
+            spec_version: "a".repeat(64),
+            case_id: Some(case_id.to_owned()),
+            provenance: StoredProvenance {
+                source: String::from("seat"),
+                r#ref: None,
+                method: String::from("answer"),
+            },
+            kind: String::from("answer-recorded"),
+            payload: parse_exact_json(&payload.to_string()).unwrap(),
+        }
+        .check()
+        .unwrap()
+    }
+
+    #[test]
+    fn shared_turns_show_in_text_and_respect_invisible_answers() {
+        let (world, now) = world("base");
+        let vis = BTreeSet::from([CaseId::new("c-000002").unwrap()]);
+        let mut inp =
+            case_inputs_scoped(&world, &CaseId::new("c-000002").unwrap(), Some(&vis), now).unwrap();
+        assert_eq!(inp.trail.len(), world.entries().len());
+        let at_ms = 1_767_225_610_000_i64;
+        inp.trail
+            .push(answer_entry(910, "c-000002", "s-000001", at_ms));
+        inp.trail
+            .push(answer_entry(911, "c-000003", "s-000001", at_ms));
+        inp.trail.push(work_entry(
+            912,
+            "s-000001",
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:01:00Z",
+            &json!({ "readingsScope": "turn", "readings": { "usd": 4.5 } }),
+        ));
+        let shared_only = case(&inp);
+        assert!(!shared_only.cost.known && shared_only.cost.shared_turns == 1);
+        let shared_text = render::plain(&lines(&shared_only, now));
+        assert!(shared_text.contains("1 turns shared with other cases, not split"));
+        assert!(!shared_text.contains("c-000003"));
+        both_ways(&shared_only, &lines(&shared_only, now), now).unwrap();
+
+        inp.trail.push(work_entry(
+            913,
+            "s-000002",
+            "2026-01-01T00:02:00Z",
+            "2026-01-01T00:03:00Z",
+            &json!({ "readingsScope": "turn", "readings": { "usd": 1.25 } }),
+        ));
+        let owned = case(&inp);
+        assert!(owned.cost.known && owned.cost.reason.is_some());
+        let owned_text = render::plain(&lines(&owned, now));
+        assert!(owned_text.contains("$1.25") && owned_text.contains("1 turns shared"));
+        both_ways(&owned, &lines(&owned, now), now).unwrap();
+
+        inp.trail.push(work_entry(
+            914,
+            "s-000002",
+            "2026-01-01T00:04:00Z",
+            "2026-01-01T00:05:00Z",
+            &json!({ "readings": { "usd": 9.0 } }),
+        ));
+        let mixed = case(&inp);
+        assert_eq!(
+            mixed.cost.reason.as_deref(),
+            Some("1 turns without per-turn readings; 1 turns shared with other cases, not split")
+        );
+        both_ways(&mixed, &lines(&mixed, now), now).unwrap();
+    }
+
+    #[test]
+    fn nested_data_satisfies_both_ways_and_does_not_leak_into_fields() {
+        let (world, now) = world("base");
+        let mut doc = case_with_data(&inputs(&world, "c-000001", now), DataMode::WithData);
+        doc.data = Some(
+            json!({
+                "title": "nested case",
+                "meta": { "owner": "lead", "depth": 2 },
+                "plan": [{ "title": "S2a", "estLines": 850 }],
+                "after": []
+            })
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        );
+        let rendered = lines(&doc, now);
+        both_ways(&doc, &rendered, now).unwrap();
+        let plain = render::plain(&rendered);
+        assert!(plain.contains("meta.owner: lead") && plain.contains("plan.0.title: S2a"));
+
+        let doc_val = serde_json::to_value(&doc).unwrap();
+        let only_fields =
+            render::filter_lines(&doc_val, rendered, &[String::from("fields")]).unwrap();
+        let fields_text = render::plain(&only_fields);
+        assert!(
+            fields_text.contains("fields") && !fields_text.contains("plan.0.title"),
+            "{fields_text}"
         );
     }
 }

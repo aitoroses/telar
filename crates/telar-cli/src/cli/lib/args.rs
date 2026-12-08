@@ -190,7 +190,11 @@ pub(super) enum Verb {
             help = "Case id (<id> or <instance>/<id>) or title words"
         )]
         query: Vec<String>,
-        #[arg(long, help = "Show every event of the case, folded per batch")]
+        #[arg(
+            long,
+            conflicts_with = "data",
+            help = "Show every event of the case, folded per batch"
+        )]
         story: bool,
         #[arg(
             long,

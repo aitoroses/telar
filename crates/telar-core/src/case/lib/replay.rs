@@ -2,9 +2,9 @@ use super::adoption;
 use super::brief::{SeatBrief, compute_seat_brief};
 use super::computed::{BatchEvaluator, RecordedPlugins, recorded_answers};
 use super::engine::NextCounters;
+use super::next_steps::{NextStep, compute_next_steps};
 use super::queries::{
-    Listing, NextStep, OpenDebt, compute_case_debts, compute_next_steps, compute_seat_debts,
-    compute_table_seat_view,
+    Listing, OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view,
 };
 use super::read::{ReadScope, ReadSnapshot};
 use super::restage::restage_batch;
@@ -307,7 +307,12 @@ fn build_replayed_world(
         );
         next_steps.insert(
             cid.clone(),
-            compute_next_steps(&reducer.artifacts, &reducer.table, cid),
+            compute_next_steps(
+                &reducer.artifacts,
+                &reducer.table,
+                cid,
+                (validators, &mut *evaluators),
+            ),
         );
     }
     let mut seat_debts = BTreeMap::new();
