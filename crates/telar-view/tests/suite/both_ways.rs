@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Number, Value, json};
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
     use telar_core::case::{ReplayedWorld, replay_from_store};
     use telar_core::protocol::{CaseId, ValidatorRegistry, parse_exact_json};
@@ -597,6 +597,71 @@ mod tests {
         }
     }
 
+    type PtrSpans<'a> = BTreeMap<&'a str, Vec<(&'a Span, bool)>>;
+
+    fn check_pointer_spans(
+        value: &Value,
+        lines: &[Line],
+        now: TimestampMs,
+        width: Option<u16>,
+    ) -> Result<(), String> {
+        let mut by_ptr: PtrSpans<'_> = BTreeMap::new();
+        for (line, (idx, span)) in lines
+            .iter()
+            .flat_map(|line| line.iter().enumerate().map(move |pair| (line, pair)))
+        {
+            if let Some(pointer) = span.source.as_deref() {
+                let spaced = line
+                    .get(idx.saturating_add(1))
+                    .is_some_and(|s| s.text == " ")
+                    && line
+                        .get(idx.saturating_add(2))
+                        .is_some_and(|s| s.text == "\\");
+                by_ptr.entry(pointer).or_default().push((span, spaced));
+            }
+        }
+        for (pointer, group) in &by_ptr {
+            let want = shown(pointer, value.pointer(pointer).unwrap_or(&Value::Null), now);
+            check_one_pointer(pointer, group, &want, width)?;
+        }
+        Ok(())
+    }
+
+    fn check_one_pointer(
+        pointer: &str,
+        group: &[(&Span, bool)],
+        want: &str,
+        width: Option<u16>,
+    ) -> Result<(), String> {
+        if group.len() == 1 {
+            let text = group[0].0.text.as_str();
+            let cut_ok = width.is_some()
+                && text
+                    .strip_suffix('…')
+                    .is_some_and(|p| want.starts_with(p) && p.len() < want.len());
+            if text != want && !cut_ok {
+                return Err(format!("(a) {pointer} shows {text:?}, want {want:?}"));
+            }
+            return Ok(());
+        }
+        if width.is_none() {
+            return Err(format!("(a) unexpected multi-span {pointer} without width"));
+        }
+        let mut joined = String::new();
+        for (i, (span, spaced)) in group.iter().enumerate() {
+            joined.push_str(&span.text);
+            if i.saturating_add(1) < group.len() && *spaced {
+                joined.push(' ');
+            }
+        }
+        if joined != want {
+            return Err(format!(
+                "(a) wrapped {pointer} shows {joined:?}, want {want:?}"
+            ));
+        }
+        Ok(())
+    }
+
     fn both_ways_cases(
         doc: &CasesDoc,
         lines: &[Line],
@@ -606,23 +671,7 @@ mod tests {
     ) -> Result<(), String> {
         let value = serde_json::to_value(doc).map_err(|e| e.to_string())?;
         let spans: Vec<&Span> = lines.iter().flatten().collect();
-        for span in &spans {
-            let Some(pointer) = &span.source else {
-                continue;
-            };
-            let want = shown(pointer, value.pointer(pointer).unwrap_or(&Value::Null), now);
-            let cut_ok = width.is_some()
-                && span
-                    .text
-                    .strip_suffix('…')
-                    .is_some_and(|prefix| want.starts_with(prefix) && prefix.len() < want.len());
-            if span.text != want && !cut_ok {
-                return Err(format!(
-                    "(a) {pointer} shows {:?}, want {want:?}",
-                    span.text
-                ));
-            }
-        }
+        check_pointer_spans(&value, lines, now, width)?;
         let mut all = Vec::new();
         leaves(&value, "", &mut all);
         for pointer in all {
@@ -968,7 +1017,7 @@ mod tests {
     }
 
     #[test]
-    fn cases_doc_narrow_80_columns_truncates_long_overflow_command() {
+    fn cases_doc_narrow_80_columns_wraps_long_overflow_command_runnably() {
         let (w, now) = world("base");
         let mut doc = cases_doc_for(
             &w,
@@ -980,29 +1029,41 @@ mod tests {
                 ..CasesFilter::default()
             },
         );
-        let long_cmd = format!(
-            "telar cases -i acme --protocol {} --limit 0",
-            "reconciliation-ledger-".repeat(6)
-        );
-        doc.overflow.as_mut().unwrap().command = long_cmd.clone();
         let lay = Layout {
             width: Some(80),
             color: Toggle::Off,
             links: Toggle::Off,
             now,
         };
-        let rendered = render::cases(&doc, &[], Toggle::Off, &lay).unwrap();
-        let text = render::plain(&rendered);
-        assert!(text.contains("hidden at 80 columns:"), "{text}");
-        for line in text.lines() {
+        let cmds = [
+            String::from(
+                "telar cases -i acme --all --protocol outcome --match outcome --match outcome --match outcome --limit 0",
+            ),
+            format!(
+                "telar cases -i acme --protocol {} --limit 0",
+                "reconciliation-ledger-".repeat(5)
+            ),
+        ];
+        for cmd in &cmds {
+            doc.overflow.as_mut().unwrap().command = cmd.clone();
+            let rendered = render::cases(&doc, &[], Toggle::Off, &lay).unwrap();
+            let text = render::plain(&rendered);
+            assert!(!text.contains("hidden at 80 columns:"), "{text}");
             assert!(
-                line.len() <= 80,
-                "overflow line exceeds 80 bytes ({}): {line}",
-                line.len()
+                text.contains("--limit 0") && text.contains("-i acme"),
+                "{text}"
             );
+            assert!(text.lines().all(|l| l.len() <= 80), "{text}");
+            assert!(
+                !text
+                    .lines()
+                    .any(|l| l.trim_start().starts_with("telar") && l.contains('…')),
+                "{text}"
+            );
+            both_ways_cases(&doc, &rendered, now, Some(80), &[]).unwrap();
         }
         let pipe = Layout { width: None, ..lay };
         let pipe_text = render::plain(&render::cases(&doc, &[], Toggle::Off, &pipe).unwrap());
-        assert!(pipe_text.contains(&long_cmd), "{pipe_text}");
+        assert!(pipe_text.contains(&cmds[1]), "{pipe_text}");
     }
 }

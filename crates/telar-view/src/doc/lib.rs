@@ -274,6 +274,7 @@ impl CasesDoc {
         ")",
         ",",
         ";",
+        "\\",
         "…",
         "hidden at",
         "columns:",

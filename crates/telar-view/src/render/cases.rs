@@ -1,6 +1,7 @@
 use super::lib::{FieldError, Line, Span, Style, shown, suggest};
 use crate::doc::{CasesDoc, CasesRow, CasesScope};
 use crate::layout::{Layout, Toggle};
+use core::mem;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::world::TimestampMs;
@@ -558,16 +559,153 @@ fn push_split_command(ctx: &mut RenderCtx<'_>, mut left: Line, cmd: Span) {
         if truncate_spans(&mut left, w) {
             ctx.title_cut = true;
         }
-        let mut cmd_line = vec![Span::gap(2), cmd];
-        if truncate_spans(&mut cmd_line, w) {
-            ctx.title_cut = true;
-        }
         ctx.lines.push(left);
-        ctx.lines.push(cmd_line);
+        ctx.lines.extend(wrap_command(&cmd, w));
     } else {
         left.extend([Span::gap(2), cmd]);
         ctx.lines.push(left);
     }
+}
+
+fn wrap_command(cmd: &Span, max_w: usize) -> Vec<Line> {
+    if cmd.text.len().saturating_add(2) <= max_w {
+        return vec![vec![Span::gap(2), cmd.clone()]];
+    }
+    let tokens = tokenize_shell(&cmd.text);
+    let total = tokens.len();
+    let (mut lines, mut cur, mut indent) = (Vec::new(), String::new(), 2_usize);
+    for (idx, tok) in tokens.into_iter().enumerate() {
+        let trail = if idx.saturating_add(1) < total { 2 } else { 0 };
+        if !cur.is_empty() {
+            let next_len = indent
+                .saturating_add(cur.len())
+                .saturating_add(1)
+                .saturating_add(tok.len())
+                .saturating_add(trail);
+            if next_len <= max_w {
+                cur.push(' ');
+                cur.push_str(&tok);
+                continue;
+            }
+            lines.push(cont_line(cmd, indent, mem::take(&mut cur), Toggle::On));
+            indent = 4;
+        }
+        if indent.saturating_add(tok.len()).saturating_add(trail) <= max_w {
+            cur = tok;
+        } else {
+            push_long_token(&mut lines, &mut cur, &mut indent, &tok, (cmd, max_w, trail));
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(plain_cmd_line(cmd, indent, cur));
+    }
+    lines
+}
+
+fn push_long_token(
+    lines: &mut Vec<Line>,
+    cur: &mut String,
+    indent: &mut usize,
+    tok: &str,
+    (cmd, max_w, trail): (&Span, usize, usize),
+) {
+    let quoted = if tok.starts_with('\'') && tok.ends_with('\'') {
+        Toggle::On
+    } else {
+        Toggle::Off
+    };
+    let raw = if quoted == Toggle::On {
+        tok.strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .unwrap_or(tok)
+            .replace("'\\''", "'")
+    } else {
+        tok.to_owned()
+    };
+    let mut rem: Vec<char> = raw.chars().collect();
+    while !rem.is_empty() {
+        let whole = fmt_piece(&rem, quoted);
+        if indent.saturating_add(whole.len()).saturating_add(trail) <= max_w {
+            *cur = whole;
+            return;
+        }
+        let room = max_w.saturating_sub(*indent).saturating_sub(1).max(1);
+        let take = fit_piece(&rem, room, quoted);
+        let head: Vec<char> = rem.drain(..take).collect();
+        let text = fmt_piece(&head, quoted);
+        if rem.is_empty() {
+            *cur = text;
+            return;
+        }
+        lines.push(cont_line(cmd, *indent, text, Toggle::Off));
+        *indent = 0;
+    }
+}
+
+fn fit_piece(chars: &[char], room: usize, quoted: Toggle) -> usize {
+    let is_q = quoted == Toggle::On;
+    let (mut count, mut used) = (0_usize, if is_q { 2_usize } else { 0_usize });
+    for &ch in chars {
+        let add = if is_q && ch == '\'' { 4 } else { ch.len_utf8() };
+        if count > 0 && used.saturating_add(add) > room {
+            break;
+        }
+        used = used.saturating_add(add);
+        count = count.saturating_add(1);
+    }
+    count.max(1)
+}
+
+fn fmt_piece(chars: &[char], quoted: Toggle) -> String {
+    let body: String = chars.iter().collect();
+    if quoted == Toggle::On {
+        format!("'{}'", body.replace('\'', "'\\''"))
+    } else {
+        body
+    }
+}
+
+fn cont_line(cmd: &Span, indent: usize, text: String, spaced: Toggle) -> Line {
+    let mut line = plain_cmd_line(cmd, indent, text);
+    if spaced == Toggle::On {
+        line.push(Span::gap(1));
+    }
+    line.push(Span::label("\\"));
+    line
+}
+
+fn plain_cmd_line(cmd: &Span, indent: usize, text: String) -> Line {
+    let mut line = Vec::new();
+    if indent > 0 {
+        line.push(Span::gap(indent));
+    }
+    line.push(Span {
+        text,
+        style: cmd.style,
+        link: None,
+        source: cmd.source.clone(),
+    });
+    line
+}
+
+fn tokenize_shell(text: &str) -> Vec<String> {
+    let (mut out, mut cur, mut quoted) = (Vec::new(), String::new(), false);
+    for ch in text.chars() {
+        if ch == '\'' {
+            quoted = !quoted;
+            cur.push(ch);
+        } else if ch == ' ' && !quoted {
+            if !cur.is_empty() {
+                out.push(mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 fn skipped_line(doc: &CasesDoc, val: &Value, now: TimestampMs) -> Line {

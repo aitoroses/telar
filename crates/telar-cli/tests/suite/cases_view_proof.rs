@@ -1,8 +1,10 @@
 #[cfg(test)]
 mod tests {
     use crate::support::Home;
+    use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
+    use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/show");
@@ -263,6 +265,112 @@ mod tests {
         let replay_out = String::from_utf8(replay.stdout).unwrap();
         assert!(
             replay_out.contains("c-000001") && !replay_out.contains("beta/"),
+            "{replay_out}"
+        );
+    }
+
+    const PTY_80_PY: &str = r#"
+import fcntl, os, pty, select, struct, subprocess, sys, termios
+m, s = pty.openpty()
+fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+p = subprocess.Popen(sys.argv[1:], stdin=s, stdout=s, stderr=s, close_fds=True)
+os.close(s)
+buf = bytearray()
+while True:
+    r, _, _ = select.select([m], [], [], 0.2)
+    if r:
+        try:
+            chunk = os.read(m, 4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        except OSError:
+            break
+    elif p.poll() is not None:
+        break
+os.close(m)
+sys.stdout.buffer.write(buf)
+sys.exit(p.wait())
+"#;
+
+    fn run_pty_80(home: &Home, cwd: &Path, args: &[&str]) -> String {
+        let mut cmd = Command::new("python3");
+        cmd.args(["-c", PTY_80_PY, env!("CARGO_BIN_EXE_telar")])
+            .args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("TERM", "xterm")
+            .env("XDG_CONFIG_HOME", home.root.join("xdg-config"))
+            .env("XDG_DATA_HOME", home.root.join("xdg-data"))
+            .env("XDG_STATE_HOME", home.root.join("xdg-state"));
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().replace('\r', "")
+    }
+
+    fn run_shell_escape(home: &Home, cwd: &Path, bin_dir: &Path, escape: &str) -> String {
+        let replay = Command::new("/bin/sh")
+            .args(["-c", escape])
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+            .env("XDG_CONFIG_HOME", home.root.join("xdg-config"))
+            .env("XDG_DATA_HOME", home.root.join("xdg-data"))
+            .env("XDG_STATE_HOME", home.root.join("xdg-state"))
+            .output()
+            .unwrap();
+        assert!(
+            replay.status.success(),
+            "escape failed:\n{escape}\n{replay:?}"
+        );
+        String::from_utf8(replay.stdout).unwrap()
+    }
+
+    #[test]
+    fn cases_80_column_overflow_escape_runs_and_lists_same_instance() {
+        let (home, outside) = two_instances("cases-cli-80col-escape");
+        let bin_dir = home.root.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        symlink(env!("CARGO_BIN_EXE_telar"), bin_dir.join("telar")).unwrap();
+        let args = [
+            "cases",
+            "-i",
+            "fixture",
+            "--limit",
+            "1",
+            "--all",
+            "--protocol",
+            "reading",
+            "--match",
+            "reading",
+            "--match",
+            "reading",
+            "--match",
+            "reading",
+            "--color",
+            "never",
+        ];
+        let text = run_pty_80(&home, &outside, &args);
+        assert!(text.lines().all(|l| l.len() <= 80), "{text}");
+        assert!(!text.contains("hidden at 80 columns:"), "{text}");
+        let escape = text
+            .lines()
+            .skip_while(|l| !l.starts_with('…'))
+            .skip(1)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            escape.contains("telar cases")
+                && escape.contains("-i fixture")
+                && escape.contains("--limit 0"),
+            "missing runnable escape in:\n{text}"
+        );
+        let replay_out = run_shell_escape(&home, &outside, &bin_dir, &escape);
+        assert!(
+            replay_out.contains("c-000002")
+                && replay_out.contains("c-000003")
+                && !replay_out.contains("beta/"),
             "{replay_out}"
         );
     }
