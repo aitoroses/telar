@@ -497,7 +497,7 @@ for bad in "$pr_merge" "$next"; do
 done
 
 rm -f "$state/fail.manifest.$pr_merge" "$state/fail.manifest.$next"
-for payload in '{}' '{"." : "not-a-version"}'; do
+for payload in '{}' '{"." : "not-a-version"}' '{"." : "3.1.0junk"}' '{"." : "999999999999999999999999.0.0"}'; do
   printf '%s\n' "$payload" >"$state/raw_manifest.$pr_merge"
   echo 0 >"$state/active.release-cut_$pr_merge"
   : >"$state/calls"
