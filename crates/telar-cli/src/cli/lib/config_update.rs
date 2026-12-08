@@ -151,24 +151,28 @@ fn registered_home_for_dir(
     let Ok(registered) = InstallationHome::list_registered(cli_env) else {
         return Ok(None);
     };
-    let matches: Vec<_> = registered
-        .into_iter()
-        .filter_map(|entry| match entry {
-            RegisteredEntry::Valid(reg) if same_dir(&reg.config_dir, dir) => Some(reg),
-            RegisteredEntry::Valid(_) | RegisteredEntry::Invalid { .. } => None,
-        })
-        .collect();
-    if let Some(name) = declared
-        && let Some(exact) = matches.iter().find(|reg| reg.home.name == name)
-    {
-        return Ok(Some(exact.home.clone()));
-    }
-    for reg in matches {
+    let mut live = Vec::new();
+    let mut stubs = Vec::new();
+    for entry in registered {
+        let RegisteredEntry::Valid(reg) = entry else {
+            continue;
+        };
+        if !same_dir(&reg.config_dir, dir) {
+            continue;
+        }
         if reg.paused == PauseState::Active || reg.home.probe_trail()? {
-            return Ok(Some(reg.home));
+            live.push(reg.home);
+        } else {
+            stubs.push(reg.home);
         }
     }
-    Ok(None)
+    let pool = if live.is_empty() { &stubs } else { &live };
+    if let Some(name) = declared
+        && let Some(exact) = pool.iter().find(|home| home.name == name)
+    {
+        return Ok(Some(exact.clone()));
+    }
+    Ok(pool.first().cloned())
 }
 
 fn resolve_update_home(

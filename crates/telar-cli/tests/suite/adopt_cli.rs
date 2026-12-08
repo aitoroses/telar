@@ -1149,5 +1149,63 @@ export function call(frame) {{
             lock_before
         );
         assert_eq!(fs::read(&env.trail).unwrap(), trail_before);
+
+        let stub_dir = env.xdg_config.join("telar/renamed-demo");
+        fs::create_dir_all(&stub_dir).unwrap();
+        let stub_meta = json!({
+            "format": "telar.home/1",
+            "name": "renamed-demo",
+            "configDir": env.team,
+            "paused": true
+        });
+        fs::write(stub_dir.join("host.json"), stub_meta.to_string()).unwrap();
+        let stub_err = env.telar().arg("update").assert().failure();
+        assert_eq!(
+            parse_refusal(&stub_err.get_output().stdout)["code"],
+            json!("CONFIG_NAME_CHANGED")
+        );
+        assert_eq!(
+            fs::read_to_string(env.team.join("telar.lock")).unwrap(),
+            lock_before
+        );
+        assert_eq!(fs::read(&env.trail).unwrap(), trail_before);
+    }
+
+    #[test]
+    fn plain_update_on_renamed_paused_pre_trail_checkout_refuses_without_lock_or_trail() {
+        let env = AdoptEnv::new("adopt-cli-renamed-pre-trail");
+        fs::write(
+            env.team.join("installation.mjs"),
+            installation_module(&spec_json(1, "finish-v1")),
+        )
+        .unwrap();
+        env.telar()
+            .args(["init", "./installation.mjs"])
+            .assert()
+            .success();
+        let lock_before = fs::read_to_string(env.team.join("telar.lock")).unwrap();
+        let mut renamed_spec = spec_json(2, "finish-v2");
+        renamed_spec["name"] = json!("renamed-demo");
+        let renamed_mod =
+            installation_module(&renamed_spec).replace("\"adopt-cli-demo\"", "\"renamed-demo\"");
+        let renamed_cfg = CONFIG.replace("\"adopt-cli-demo\"", "\"renamed-demo\"");
+        fs::write(env.team.join("installation.mjs"), renamed_mod).unwrap();
+        fs::write(env.team.join("telar.config.ts"), renamed_cfg).unwrap();
+
+        let err = env.telar().arg("update").assert().failure();
+        assert_eq!(
+            parse_refusal(&err.get_output().stdout)["code"],
+            json!("CONFIG_NAME_CHANGED")
+        );
+        assert_eq!(
+            fs::read_to_string(env.team.join("telar.lock")).unwrap(),
+            lock_before
+        );
+        assert!(!env.trail.exists());
+        assert!(
+            !env.xdg_data
+                .join("telar/renamed-demo/trail.sqlite")
+                .exists()
+        );
     }
 }

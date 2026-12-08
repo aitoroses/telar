@@ -327,7 +327,7 @@ mod tests {
     ) {
         assert!(!String::from_utf8_lossy(host_stderr).contains(sentinel));
         assert!(!String::from_utf8_lossy(status_out).contains(sentinel));
-        assert_trail_free_of(h, "obs-http", sentinel);
+        assert_trail_free_of(h, "acme", sentinel);
     }
 
     fn setup_http_obs(h: &HostHarness, authority: &str) {
@@ -340,7 +340,7 @@ mod tests {
             .args(["init", "./installation.ts"])
             .assert()
             .code(0);
-        write_ship_config(h, "obs-http");
+        write_ship_config(h, "acme");
         let err = h
             .telar()
             .arg("check")
