@@ -432,7 +432,7 @@ fn brief_condition(
             let mut used = UsedNeeds::default();
             let inputs = NeedInputs {
                 computed: Some(computed),
-                bound_eval: BoundEval::Answer,
+                bound_eval: BoundEval::OrBlocked,
                 ..NeedInputs::default()
             };
             eval_need(

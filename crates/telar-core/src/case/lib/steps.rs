@@ -4,7 +4,7 @@ use super::effects::{
     ChildOpenPolicy, EffectContext, EffectProblem, PendingEffect, recompute_step_effects,
 };
 use super::needs::{
-    NeedInputs, USED_ANS, USED_AUTH, USED_MSG, UsedNeeds, closes_over_open_children,
+    BoundEval, NeedInputs, USED_ANS, USED_AUTH, USED_MSG, UsedNeeds, closes_over_open_children,
     eval_step_needs,
 };
 use super::queries::bound_opens_owner_step;
@@ -558,11 +558,13 @@ fn verify_step_decision(
     let evaluated = evaluate_step_computed((spec, table), case_id, step, sel)
         .map_err(|e| undecided(e.to_string()))?
         .unwrap_or_default();
+    let answer = table.batch_answers.get(case_id).map(|b| &b.evidence);
     let inputs = NeedInputs {
-        answer: table.batch_answers.get(case_id).map(|b| &b.evidence),
+        answer,
         auth: table.batch_authorizations.get(case_id),
         message: table.batch_messages.get(case_id),
         computed: Some(&evaluated.holds),
+        bound_eval: answer.map_or(BoundEval::Rule, |_| BoundEval::OrBlocked),
         ..NeedInputs::default()
     };
     let Some(used) = eval_step_needs(proto, step, table, case_id, inputs)? else {

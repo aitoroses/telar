@@ -34,8 +34,8 @@ pub(super) struct UsedNeeds(pub u8);
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum BoundEval {
     #[default]
-    Automatic,
-    Answer,
+    Rule,
+    OrBlocked,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -56,10 +56,6 @@ impl<'a> NeedInputs<'a> {
             None => {}
         }
         self
-    }
-
-    pub(super) const fn allows_bound_blocked(self) -> bool {
-        self.answer.is_some() || matches!(self.bound_eval, BoundEval::Answer)
     }
 }
 
@@ -109,7 +105,11 @@ pub(super) fn eval_need(
             expect,
         } => Ok(eval_check_need(rec, inputs, (check, args, *expect))),
         NeedSpec::Any { of } => {
-            eval_any_need((proto, step_from), of, table, (case_id, inputs), used)
+            let mut inner = inputs;
+            if of.iter().any(has_answer_need) {
+                inner.bound_eval = BoundEval::Rule;
+            }
+            eval_any_need((proto, step_from), of, table, (case_id, inner), used)
         }
         NeedSpec::Answer {
             roles,
@@ -181,26 +181,15 @@ fn eval_any_need(
     ctx: (&ProtocolSpec, &StateName),
     of: &[NeedSpec],
     table: &CaseTable,
-    target @ (_, inputs): (&CaseId, NeedInputs<'_>),
+    target: (&CaseId, NeedInputs<'_>),
     used: &mut UsedNeeds,
 ) -> Result<bool, ReplayError> {
-    let mut fallback: Option<UsedNeeds> = None;
     for b in of {
-        if fallback.is_some() && !has_answer_need(b) {
-            continue;
-        }
         let mut branch = *used;
         if eval_need(ctx, b, table, target, &mut branch)? {
-            if inputs.answer.is_none() || branch.0 & USED_ANS != 0 {
-                *used = branch;
-                return Ok(true);
-            }
-            fallback.get_or_insert(branch);
+            *used = branch;
+            return Ok(true);
         }
-    }
-    if let Some(first) = fallback {
-        *used = first;
-        return Ok(true);
     }
     Ok(false)
 }
@@ -300,7 +289,7 @@ pub(super) fn bound_reached_met(
     step: &StepName,
     inputs: NeedInputs<'_>,
 ) -> bool {
-    if inputs.allows_bound_blocked() {
+    if matches!(inputs.bound_eval, BoundEval::OrBlocked) {
         return proto
             .step_by_name(step)
             .is_some_and(|s| bound_reached_marked(proto, rec, step) || step_bound_blocked(rec, s));

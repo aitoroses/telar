@@ -777,6 +777,52 @@ mod tests {
     }
 
     #[test]
+    fn v3_3_0_trail_with_any_auth_shortcircuit_replays_and_submits_cleanly() {
+        let store = fixture_store(include_str!(
+            "../fixtures/v3_3_0-any-auth-shortcircuit-trail.json"
+        ));
+        let replayed = replay_from_store(&store, &ValidatorRegistry::new()).unwrap();
+        let cid = CaseId::new("c-000001").unwrap();
+        assert_eq!(replayed.cases()[&cid].phase(), CasePhase::Closed);
+        assert_eq!(
+            replayed.cases()[&cid].state(),
+            &StateName::new("escalated").unwrap()
+        );
+
+        let mut spec = parse_strict_json(SPEC).unwrap();
+        spec["classes"]["other"] = spec["classes"]["ops"].clone();
+        spec["protocols"]["outcome"]["steps"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|s| s["name"] != "ping");
+        spec["protocols"]["outcome"]["steps"][2]["needs"] = json!([
+            {
+                "kind": "any",
+                "of": [
+                    { "kind": "children", "protocol": "reading", "condition": "ended-in", "state": "ready", "where": { "childField": "head", "parentField": "head" }, "allowEmpty": true },
+                    { "kind": "any", "of": [
+                        { "kind": "authorization", "class": "other" },
+                        { "kind": "answer", "roles": ["lead"], "shape": "parent-ans", "variants": ["Ping"] }
+                    ] }
+                ]
+            },
+            { "kind": "answer", "roles": ["lead"], "shape": "parent-ans", "variants": ["LoopEscalation"] },
+            { "kind": "authorization", "class": "ops" }
+        ]);
+        let (mut eng, lead) = engine_for(&spec.to_string());
+        let live_cid = open_outcome(&mut eng, "h0");
+        ans(
+            &mut eng,
+            &live_cid,
+            &lead,
+            &[("_tag", json!("LoopEscalation")), ("note", json!("ops-ok"))],
+        )
+        .unwrap();
+        assert_eq!(eng.snapshot(&live_cid).unwrap().phase(), CasePhase::Closed);
+        replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+    }
+
+    #[test]
     fn pre_t6a_message_trail_replays_as_it_did() {
         let store = fixture_store(include_str!(
             "../fixtures/t6a-pre-delivery-message-trail.json"

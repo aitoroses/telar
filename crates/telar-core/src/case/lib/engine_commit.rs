@@ -5,7 +5,8 @@ use super::engine_errors::EngineError;
 use super::engine_ops::{attach_case_guide, check_case_and_seat, pinned_spec};
 use super::engine_stager::{StagedBatch, Stager};
 use super::needs::{
-    ComputedOverlay, NeedInputs, children_need_met, closes_over_open_children, eval_step_needs,
+    BoundEval, ComputedOverlay, NeedInputs, children_need_met, closes_over_open_children,
+    eval_step_needs,
 };
 use super::reducer::has_open_children;
 use super::steps::select_message_step;
@@ -153,6 +154,7 @@ pub(super) fn verify_answer_step_needs(
     let inputs = NeedInputs {
         answer: Some(ans),
         auth: auth.as_ref(),
+        bound_eval: BoundEval::OrBlocked,
         ..NeedInputs::default()
     }
     .with_overlay(computed);
