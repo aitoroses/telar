@@ -1,0 +1,216 @@
+{
+  "format": "telar.scenario/1",
+  "id": "proof/c-000774/chain-moves-in-one-adopt",
+  "title": "Adopting a release moves a parent and its child, chained, in the same act",
+  "spec": "./chain1.spec.json",
+  "steps": [
+    {
+      "input": {
+        "kind": "open",
+        "protocol": "work",
+        "data": {},
+        "as": "p"
+      }
+    },
+    {
+      "input": {
+        "kind": "bind-seat",
+        "binding": "case",
+        "case": "$p",
+        "role": "lead",
+        "as": "lead"
+      }
+    },
+    {
+      "input": {
+        "kind": "answer",
+        "case": "$p",
+        "seat": "$lead",
+        "payload": {}
+      },
+      "expect": {
+        "result": {
+          "ok": true
+        },
+        "states": {
+          "$p": "waiting"
+        }
+      }
+    },
+    {
+      "input": {
+        "kind": "adopt",
+        "spec": {
+          "format": "telar.spec/1",
+          "name": "proof-chain",
+          "schemas": {
+            "pdata": {
+              "kind": "struct",
+              "fields": {
+                "flag": {
+                  "schema": {
+                    "kind": "string",
+                    "nonEmpty": true
+                  },
+                  "optional": true
+                }
+              }
+            },
+            "cdata": {
+              "kind": "struct",
+              "fields": {
+                "flag": {
+                  "schema": {
+                    "kind": "string",
+                    "nonEmpty": true
+                  },
+                  "optional": true
+                }
+              }
+            },
+            "go": {
+              "kind": "struct",
+              "fields": {}
+            }
+          },
+          "classes": {
+            "ops": {
+              "authorizedRoles": [
+                "lead"
+              ],
+              "requires": [],
+              "admitsImpossible": false
+            }
+          },
+          "roles": {
+            "lead": {
+              "view": "all"
+            }
+          },
+          "checks": {},
+          "actions": {},
+          "messages": {},
+          "root": "work",
+          "protocols": {
+            "work": {
+              "states": [
+                "open",
+                "waiting",
+                "done"
+              ],
+              "start": "open",
+              "final": [
+                "done"
+              ],
+              "data": "pdata",
+              "children": [
+                "sub"
+              ],
+              "steps": [
+                {
+                  "name": "ask",
+                  "from": "open",
+                  "to": "waiting",
+                  "needs": [
+                    {
+                      "kind": "answer",
+                      "roles": [
+                        "lead"
+                      ],
+                      "shape": "go"
+                    }
+                  ],
+                  "then": [
+                    {
+                      "kind": "open-child",
+                      "protocol": "sub",
+                      "forRole": "lead",
+                      "dataMap": {}
+                    }
+                  ]
+                },
+                {
+                  "name": "finish",
+                  "from": "waiting",
+                  "to": "done",
+                  "needs": [
+                    {
+                      "kind": "children",
+                      "protocol": "sub",
+                      "condition": "ended",
+                      "allowEmpty": false
+                    }
+                  ],
+                  "then": []
+                }
+              ]
+            },
+            "sub": {
+              "states": [
+                "asked",
+                "closed"
+              ],
+              "start": "asked",
+              "final": [
+                "closed"
+              ],
+              "data": "cdata",
+              "children": [],
+              "steps": [
+                {
+                  "name": "close",
+                  "from": "asked",
+                  "to": "closed",
+                  "needs": [
+                    {
+                      "kind": "answer",
+                      "roles": [
+                        "lead"
+                      ],
+                      "shape": "go"
+                    }
+                  ],
+                  "then": []
+                },
+                {
+                  "name": "auto",
+                  "from": "asked",
+                  "to": "closed",
+                  "needs": [
+                    {
+                      "kind": "parent",
+                      "parentField": "flag",
+                      "op": "eq",
+                      "childField": "flag"
+                    }
+                  ],
+                  "then": []
+                }
+              ]
+            }
+          },
+          "roster": {
+            "seating": {},
+            "caps": {},
+            "grants": {}
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "ok": true
+        },
+        "trail": {
+          "counts": [
+            {
+              "match": {
+                "kind": "case-moved"
+              },
+              "equals": 2
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

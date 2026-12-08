@@ -1,0 +1,24 @@
+{
+  "format": "telar.scenario/1",
+  "id": "proof/c-000774/up1",
+  "title": "up1",
+  "spec": "./up1.spec.json",
+  "steps": [
+    {
+      "input": {
+        "kind": "open",
+        "protocol": "work",
+        "data": {},
+        "as": "c"
+      },
+      "expect": {
+        "result": {
+          "ok": true
+        },
+        "states": {
+          "$c": "open"
+        }
+      }
+    }
+  ]
+}

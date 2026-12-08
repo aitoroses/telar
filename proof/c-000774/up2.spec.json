@@ -1,0 +1,76 @@
+{
+  "format": "telar.spec/1",
+  "name": "proof-upcast",
+  "schemas": {
+    "data": {
+      "kind": "struct",
+      "fields": {
+        "owner": {
+          "schema": {
+            "kind": "string",
+            "nonEmpty": true
+          }
+        }
+      }
+    },
+    "go": {
+      "kind": "struct",
+      "fields": {}
+    }
+  },
+  "classes": {
+    "ops": {
+      "authorizedRoles": [
+        "lead"
+      ],
+      "requires": [],
+      "admitsImpossible": false
+    }
+  },
+  "roles": {
+    "lead": {
+      "view": "all"
+    }
+  },
+  "checks": {},
+  "actions": {},
+  "messages": {},
+  "root": "work",
+  "protocols": {
+    "work": {
+      "states": [
+        "open",
+        "done"
+      ],
+      "start": "open",
+      "final": [
+        "done"
+      ],
+      "data": "data",
+      "children": [],
+      "steps": [
+        {
+          "name": "finish",
+          "from": "open",
+          "to": "done",
+          "needs": [
+            {
+              "kind": "answer",
+              "roles": [
+                "lead"
+              ],
+              "shape": "go"
+            }
+          ],
+          "then": []
+        }
+      ],
+      "upcaster": "up/upcaster/work/1"
+    }
+  },
+  "roster": {
+    "seating": {},
+    "caps": {},
+    "grants": {}
+  }
+}

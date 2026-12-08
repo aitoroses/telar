@@ -1,0 +1,24 @@
+{
+  "format": "telar.scenario/1",
+  "id": "proof/c-000774/chain2",
+  "title": "chain2",
+  "spec": "./chain2.spec.json",
+  "steps": [
+    {
+      "input": {
+        "kind": "open",
+        "protocol": "work",
+        "data": {},
+        "as": "c"
+      },
+      "expect": {
+        "result": {
+          "ok": true
+        },
+        "states": {
+          "$c": "open"
+        }
+      }
+    }
+  ]
+}
