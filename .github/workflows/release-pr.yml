@@ -185,6 +185,32 @@ jobs:
           if [ "$merged" = true ]; then
             gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref main
           fi
+      - id: rerun
+        name: Rerun a release or workflow PR's CI once after a zero-job failure
+        if: github.event_name == 'push' || github.event_name == 'schedule'
+        run: |
+          prs="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main --json number,headRefName,headRefOid,author,labels \
+            --jq '.[] | select(((.headRefName | startswith("auto/")) and .author.login == "app/github-actions") or any(.labels[]; .name == "autorelease: pending")) | [.number, .headRefName, .headRefOid] | @tsv')"
+          failed=false
+          while IFS=$'\t' read -r number branch head; do
+            [ -n "$number" ] || continue
+            runs="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch "$branch" --commit "$head" --json databaseId,attempt,conclusion)"
+            id="$(jq -r '.[0] | select(.conclusion == "failure" or .conclusion == "startup_failure") | .databaseId' <<<"$runs")"
+            if [ -z "$id" ] || [ "$(gh run view "$id" --repo "$GITHUB_REPOSITORY" --json jobs --jq '.jobs | length')" != 0 ]; then
+              continue
+            fi
+            if [ "$(jq -c '[length, .[0].attempt]' <<<"$runs")" != "[1,1]" ]; then
+              echo "release: #$number ci.yml on $head failed with zero jobs again; it stays red" >>"$GITHUB_STEP_SUMMARY"
+            elif gh run rerun "$id" --repo "$GITHUB_REPOSITORY"; then
+              echo "release: #$number ci.yml run $id on $head failed with zero jobs; rerun once" >>"$GITHUB_STEP_SUMMARY"
+            elif gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"; then
+              echo "release: #$number ci.yml run $id on $head failed with zero jobs and GitHub refused its rerun; dispatched ci.yml on $branch once" >>"$GITHUB_STEP_SUMMARY"
+            else
+              echo "release: #$number ci.yml run $id on $head failed with zero jobs and GitHub refused its rerun and the ci.yml dispatch on $branch; the next run tries again" >>"$GITHUB_STEP_SUMMARY"
+              failed=true
+            fi
+          done <<<"$prs"
+          [ "$failed" = false ]
       - id: head
         name: Check this commit is the merge commit of the pending release PR, on main, with ci.yml green on its first parent
         if: github.event_name == 'workflow_dispatch'
