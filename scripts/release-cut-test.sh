@@ -57,10 +57,11 @@ case "$1 $2" in
   "run view") jq -r "$(flag --jq)" "$state/run.$3" ;;
   "run rerun")
     echo "rerun $3" >>"$state/calls"
-    if [ -e "$state/fail.rerun" ]; then exit 1; fi
+    if [ -e "$state/fail.rerun.$3" ]; then exit 1; fi
     ;;
   "workflow run")
     ref="$(flag --ref)"
+    if [ -e "$state/fail.dispatch.${ref//\//_}" ]; then exit 1; fi
     echo "workflow run $3 --ref $ref" >>"$state/calls"
     echo 1 >"$state/active.${ref//\//_}"
     ;;
@@ -292,7 +293,7 @@ rerun_again
 [ "$(calls)" = "rerun 41" ] || fail "O: the release PR's only ci.yml run hit a startup failure, want one rerun, got: $(calls)"
 [ "$(cat "$work/summary")" = "$rerun_line" ] || fail "O: summary: $(cat "$work/summary")"
 zero_job "$release" 1 completed failure "" '[]'
-touch "$state/fail.rerun"
+touch "$state/fail.rerun.41"
 rerun_again
 [ "$(calls)" = "rerun 41"$'\n'"workflow run ci.yml --ref $release" ] ||
   fail "P: GitHub refused the rerun, want one ci.yml dispatch on $release, got: $(calls)"
@@ -315,5 +316,19 @@ rerun_again
 zero_job "$auto" 1 completed success "" '[]'
 rerun_again
 [ -z "$(calls)$(cat "$work/summary")" ] || fail "U: a green run, want no retry and no summary, got: $(calls) $(cat "$work/summary")"
+zero_job "$auto" 1 completed failure "" '[]'
+printf '%s\t%s\t%s\n' 10 auto/other "$pr_head" >>"$state/pending"
+echo '[{"databaseId":42,"attempt":1,"conclusion":"failure"}]' >"$state/runs.auto_other"
+echo '{"jobs":[]}' >"$state/run.42"
+touch "$state/fail.rerun.41" "$state/fail.dispatch.${auto//\//_}"
+: >"$state/calls"
+: >"$work/summary"
+if "$rerun"; then fail "V: the rerun and the dispatch of #9 both failed, want the step to fail after the loop, got exit 0"; fi
+[ "$(calls)" = "rerun 41"$'\n'"rerun 42" ] || fail "V: one PR's retry failed, want the next PR still rerun, got: $(calls)"
+[ "$(cat "$work/summary")" = "release: #9 ci.yml run 41 on $pr_head failed with zero jobs and GitHub refused its rerun and the ci.yml dispatch on $auto; the next run tries again"$'\n'"release: #10 ci.yml run 42 on $pr_head failed with zero jobs; rerun once" ] ||
+  fail "V: summary: $(cat "$work/summary")"
+order="$(yq -r '.jobs.release.steps[] | .id // .name' "$repo/.github/workflows/release-pr.yml" | grep -xE 'rerun|Merge green workflow-opened PRs' | tr '\n' ,)"
+[ "$order" = "Merge green workflow-opened PRs,rerun," ] ||
+  fail "W: a failed retry must not skip the merge of green workflow PRs, want step rerun after Merge green workflow-opened PRs, got: $order"
 
-echo "release cut: a tick dispatches a pending release once its parent's ci.yml is green, never on a pending or red parent, a running cut or a cut release, never deletes the cut ref of an overlapping or newer release, and a failed cleanup never blocks the dispatch; a release PR that changes the major is held with one failing release/major-needs-user status however many ticks see it, none on a tick whose status read fails, and a minor one merges; a release or workflow PR whose ci.yml failed with zero jobs gets one rerun, or one ci.yml dispatch when GitHub refuses it, and stays red after that"
+echo "release cut: a tick dispatches a pending release once its parent's ci.yml is green, never on a pending or red parent, a running cut or a cut release, never deletes the cut ref of an overlapping or newer release, and a failed cleanup never blocks the dispatch; a release PR that changes the major is held with one failing release/major-needs-user status however many ticks see it, none on a tick whose status read fails, and a minor one merges; a release or workflow PR whose ci.yml failed with zero jobs gets one rerun, or one ci.yml dispatch when GitHub refuses it, and stays red after that, and a retry that fails keeps the other PRs' retries and the merge of green workflow PRs and fails the step after them"
