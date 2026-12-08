@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.3.0](https://github.com/aitoroses/telar/compare/v3.2.0...v3.3.0) (2026-12-08)
+
+
+### Features
+
+* **cli,scenario:** adopt spec and move open cases atomically on update and host ([#465](https://github.com/aitoroses/telar/issues/465)) ([5aecf19](https://github.com/aitoroses/telar/commit/5aecf19be002d5901e90e37de9c56c1f8f25cc8c))
+
 ## [3.2.0](https://github.com/aitoroses/telar/compare/v3.1.0...v3.2.0) (2026-12-08)
 
 
