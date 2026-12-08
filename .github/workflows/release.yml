@@ -34,6 +34,7 @@ jobs:
       pull-requests: read
     outputs:
       ok: ${{ steps.check.outputs.ok }}
+      sha: ${{ steps.check.outputs.sha }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -83,24 +84,28 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          checked_sha="$(git rev-parse HEAD)"
           if scripts/check-installation-compat.sh ./target/debug/telar --github aitoroses/telar-guild; then
             echo "ok=true" >>"$GITHUB_OUTPUT"
+            echo "sha=$checked_sha" >>"$GITHUB_OUTPUT"
           else
             echo "ok=false" >>"$GITHUB_OUTPUT"
-            echo "check-guild: latest aitoroses/telar-guild release failed compatibility check against built telar" >>"$GITHUB_STEP_SUMMARY"
+            echo "sha=" >>"$GITHUB_OUTPUT"
+            echo "check-guild: latest aitoroses/telar-guild release failed compatibility check against built telar ($checked_sha)" >>"$GITHUB_STEP_SUMMARY"
             exit 1
           fi
 
   release:
     needs: check-guild
-    if: ${{ always() && !cancelled() && (needs.check-guild.result == 'success' || needs.check-guild.result == 'skipped') && (github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.tag)) }}
+    if: ${{ always() && !cancelled() && needs.check-guild.result != 'cancelled' && (github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.tag)) }}
     permissions:
       actions: write
       contents: write
       pull-requests: write
     uses: ./.github/workflows/release-pr.yml # zizmor: ignore[self-repository] c-000497 proof matches the ./ form
     with:
-      major_compat: ${{ needs.check-guild.outputs.ok == 'true' }}
+      major_compat: ${{ needs.check-guild.result == 'success' && needs.check-guild.outputs.ok == 'true' }}
+      major_compat_sha: ${{ needs.check-guild.result == 'success' && needs.check-guild.outputs.ok == 'true' && needs.check-guild.outputs.sha || '' }}
 
   build:
     needs: release

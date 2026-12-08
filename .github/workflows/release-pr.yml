@@ -8,6 +8,11 @@ on:
         required: false
         type: boolean
         default: true
+      major_compat_sha:
+        description: Commit SHA verified by downstream installation compatibility checks
+        required: false
+        type: string
+        default: unchecked
     outputs:
       release_created:
         description: true when this run cut a release
@@ -85,6 +90,7 @@ jobs:
           PENDING: ${{ steps.pending.outputs.commit }}
           PR: ${{ steps.release.outputs.pr }}
           MAJOR_COMPAT: ${{ inputs.major_compat }}
+          MAJOR_COMPAT_SHA: ${{ inputs.major_compat_sha }}
         run: |
           commit="$PENDING"
           if [ -z "$commit" ]; then
@@ -105,9 +111,18 @@ jobs:
             next="$(gh api "repos/$GITHUB_REPOSITORY/contents/.release-please-manifest.json?ref=$head" --jq .content | base64 -d | jq -r '."."')"
             cur_major="${cur%%.*}"
             next_major="${next%%.*}"
-            if [ "$next_major" -gt "$cur_major" ] && [ "${MAJOR_COMPAT:-}" != true ]; then
-              echo "release: #$number bumps major $cur -> $next and waits for downstream installation compatibility check on $head" >>"$GITHUB_STEP_SUMMARY"
-              exit 0
+            if [ "$next_major" -gt "$cur_major" ]; then
+              if [ "${MAJOR_COMPAT:-}" != true ]; then
+                echo "release: #$number bumps major $cur -> $next and waits for downstream installation compatibility check on $head" >>"$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              if [ "${MAJOR_COMPAT_SHA:-}" != unchecked ]; then
+                pr_base="$(gh api "repos/$GITHUB_REPOSITORY/commits/$head" --jq '.parents[0].sha')"
+                if [ -z "${MAJOR_COMPAT_SHA:-}" ] || [ "$MAJOR_COMPAT_SHA" != "$SHA" ] || [ "$pr_base" != "$MAJOR_COMPAT_SHA" ]; then
+                  echo "release: #$number bumps major $cur -> $next but compatibility check pinned ${MAJOR_COMPAT_SHA:-none} (need main $SHA and PR parent $pr_base); waits for re-check on $head" >>"$GITHUB_STEP_SUMMARY"
+                  exit 0
+                fi
+              fi
             fi
             gh pr merge "$number" --repo "$GITHUB_REPOSITORY" --merge --match-head-commit "$head"
             commit="$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json mergeCommit --jq .mergeCommit.oid)"

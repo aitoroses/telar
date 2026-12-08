@@ -224,40 +224,69 @@ release_pr() {
   echo "$pr_merge" >"$state/merged"
   echo "$2" >"$state/manifest.$SHA"
   echo "$3" >"$state/manifest.$pr_head"
+  echo "$6" >"$state/parent.$pr_head"
   : >"$state/calls"
   : >"$work/summary"
   : >"$work/output"
-  PENDING="" PR='{"number":7}' MAJOR_COMPAT="$4" GITHUB_OUTPUT="$work/output" "$merge" || fail "the merge step stopped with exit $?, after: $(calls)"
+  PENDING="" PR='{"number":7}' MAJOR_COMPAT="$4" MAJOR_COMPAT_SHA="$5" GITHUB_OUTPUT="$work/output" "$merge" || fail "the merge step stopped with exit $?, after: $(calls)"
 }
 export SHA="$parent"
-release_pr "$SHA" 3.0.0 3.1.0 false
+release_pr "$SHA" 3.0.0 3.1.0 false "" "$SHA"
 [ "$(calls)" = "merge 7 $pr_head" ] ||
-  fail "J: a minor release PR with MAJOR_COMPAT=false, want a merge at its exact head, got: $(calls)"
+  fail "J: a minor release PR when check-guild failed (MAJOR_COMPAT=false, empty SHA), want a merge at its exact head, got: $(calls)"
 [ "$(cat "$work/output")" = "commit=$pr_merge" ] ||
   fail "J: a merged minor release PR, want commit=$pr_merge, got: $(cat "$work/output")"
 [ -z "$(cat "$work/summary")" ] ||
   fail "J: a merged minor release PR, want no summary, got: $(cat "$work/summary")"
-release_pr "$next" 3.0.0 3.1.0 true
+release_pr "$next" 3.0.0 3.1.0 true "$SHA" "$SHA"
 [ -z "$(calls)" ] ||
   fail "K: main moved past $SHA, want no merge, got: $(calls)"
 [ -z "$(cat "$work/output")" ] ||
   fail "K: main moved past $SHA, want no commit to cut, got: $(cat "$work/output")"
 [ "$(cat "$work/summary")" = "release: main moved past $SHA; the run for the newer head releases" ] ||
   fail "K: summary: $(cat "$work/summary")"
-release_pr "$SHA" 3.0.0 4.0.0 false
+release_pr "$SHA" 3.0.0 4.0.0 false "" "$SHA"
 [ -z "$(calls)" ] ||
   fail "L: a major release PR with MAJOR_COMPAT=false, want no merge, got: $(calls)"
 [ -z "$(cat "$work/output")" ] ||
   fail "L: a held major release PR, want no commit to cut, got: $(cat "$work/output")"
 [ "$(cat "$work/summary")" = "release: #7 bumps major 3.0.0 -> 4.0.0 and waits for downstream installation compatibility check on $pr_head" ] ||
   fail "L: summary: $(cat "$work/summary")"
-release_pr "$SHA" 3.0.0 4.0.0 true
+release_pr "$SHA" 3.0.0 4.0.0 true "$SHA" "$SHA"
 [ "$(calls)" = "merge 7 $pr_head" ] ||
-  fail "M: a major release PR with MAJOR_COMPAT=true, want a merge at its exact head, got: $(calls)"
+  fail "M: a major release PR matching assessed commit $SHA, want a merge at its exact head, got: $(calls)"
 [ "$(cat "$work/output")" = "commit=$pr_merge" ] ||
   fail "M: a merged major release PR, want commit=$pr_merge, got: $(cat "$work/output")"
 [ -z "$(cat "$work/summary")" ] ||
   fail "M: a merged major release PR, want no summary, got: $(cat "$work/summary")"
+release_pr "$SHA" 3.0.0 4.0.0 true "$old" "$SHA"
+[ -z "$(calls)" ] ||
+  fail "M2: a major release PR with stale assessed commit $old != $SHA, want no merge, got: $(calls)"
+[ -z "$(cat "$work/output")" ] ||
+  fail "M2: a major release PR with stale assessed commit, want no commit to cut, got: $(cat "$work/output")"
+[ "$(cat "$work/summary")" = "release: #7 bumps major 3.0.0 -> 4.0.0 but compatibility check pinned $old (need main $SHA and PR parent $SHA); waits for re-check on $pr_head" ] ||
+  fail "M2: summary: $(cat "$work/summary")"
+release_pr "$SHA" 3.0.0 4.0.0 true "" "$SHA"
+[ -z "$(calls)" ] ||
+  fail "M3: a major release PR with missing assessed commit, want no merge, got: $(calls)"
+[ -z "$(cat "$work/output")" ] ||
+  fail "M3: a major release PR with missing assessed commit, want no commit to cut, got: $(cat "$work/output")"
+[ "$(cat "$work/summary")" = "release: #7 bumps major 3.0.0 -> 4.0.0 but compatibility check pinned none (need main $SHA and PR parent $SHA); waits for re-check on $pr_head" ] ||
+  fail "M3: summary: $(cat "$work/summary")"
+release_pr "$SHA" 3.0.0 4.0.0 true "$SHA" "$old"
+[ -z "$(calls)" ] ||
+  fail "M4: a major release PR whose parent $old != assessed commit $SHA, want no merge, got: $(calls)"
+[ -z "$(cat "$work/output")" ] ||
+  fail "M4: a major release PR whose parent differs from assessed commit, want no commit to cut, got: $(cat "$work/output")"
+[ "$(cat "$work/summary")" = "release: #7 bumps major 3.0.0 -> 4.0.0 but compatibility check pinned $SHA (need main $SHA and PR parent $old); waits for re-check on $pr_head" ] ||
+  fail "M4: summary: $(cat "$work/summary")"
+release_pr "$SHA" 3.0.0 4.0.0 true unchecked "$old"
+[ "$(calls)" = "merge 7 $pr_head" ] ||
+  fail "M5: caller omitting major_compat_sha (default unchecked), want a merge at its exact head, got: $(calls)"
+[ "$(cat "$work/output")" = "commit=$pr_merge" ] ||
+  fail "M5: unchecked caller major merge, want commit=$pr_merge, got: $(cat "$work/output")"
+[ -z "$(cat "$work/summary")" ] ||
+  fail "M5: unchecked caller major merge, want no summary, got: $(cat "$work/summary")"
 
 rerun="$work/release-rerun.sh"
 {
@@ -354,5 +383,12 @@ if "$rerun"; then fail "AA: the ci.yml dispatch for an action_required run faile
 order="$(yq -r '.jobs.release.steps[] | .id // .name' "$repo/.github/workflows/release-pr.yml" | grep -xE 'rerun|Merge green workflow-opened PRs' | tr '\n' ,)"
 [ "$order" = "Merge green workflow-opened PRs,rerun," ] ||
   fail "AB: a failed retry must not skip the merge of green workflow PRs, want step rerun after Merge green workflow-opened PRs, got: $order"
+rel_if="$(yq -r '.jobs.release.if' "$repo/.github/workflows/release.yml")"
+rel_compat="$(yq -r '.jobs.release.with.major_compat' "$repo/.github/workflows/release.yml")"
+rel_sha="$(yq -r '.jobs.release.with.major_compat_sha' "$repo/.github/workflows/release.yml")"
+[[ "$rel_if" == *"always()"* && "$rel_if" == *"needs.check-guild.result != 'cancelled'"* && "$rel_if" != *"needs.check-guild.result == 'success'"* ]] ||
+  fail "AC: jobs.release must keep running when check-guild fails, got if: $rel_if"
+[[ "$rel_compat" == *"needs.check-guild.result == 'success'"* && "$rel_sha" == *"needs.check-guild.result == 'success'"* && "$rel_sha" == *"needs.check-guild.outputs.sha"* ]] ||
+  fail "AC: failed check-guild must map to major_compat=false and empty major_compat_sha, got: $rel_compat / $rel_sha"
 
-echo "release cut: a tick dispatches a pending release once its parent's ci.yml is green, never on a pending or red parent, a running cut or a cut release, never deletes the cut ref of an overlapping or newer release, and a failed cleanup never blocks the dispatch; a minor release PR merges directly at its exact head even when MAJOR_COMPAT=false, a major release PR waits when MAJOR_COMPAT=false and merges when MAJOR_COMPAT=true, and any merge skips when main moved past the verified commit; a release or workflow PR whose newest ci.yml run never started, whatever its conclusion, gets one rerun, or one ci.yml dispatch when GitHub refuses it or the run waits for approval (action_required), and stays red after that, and a retry that fails keeps the other PRs' retries and the merge of green workflow PRs and fails the step after them"
+echo "release cut: a tick dispatches a pending release once its parent's ci.yml is green, never on a pending or red parent, a running cut or a cut release, never deletes the cut ref of an overlapping or newer release, and a failed cleanup never blocks the dispatch; a minor release PR merges directly even when check-guild failed (MAJOR_COMPAT=false), a major release PR waits on MAJOR_COMPAT=false or a stale/missing assessed commit or mismatched PR parent and merges only when MAJOR_COMPAT=true pins main and the PR parent (or caller omits with:), jobs.release still runs on check-guild failure mapping missing evidence to false, and any merge skips when main moved past the verified commit; a release or workflow PR whose newest ci.yml run never started, whatever its conclusion, gets one rerun, or one ci.yml dispatch when GitHub refuses it or the run waits for approval (action_required), and stays red after that, and a retry that fails keeps the other PRs' retries and the merge of green workflow PRs and fails the step after them"

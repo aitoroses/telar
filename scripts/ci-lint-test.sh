@@ -60,8 +60,12 @@ expect fail "an auto/ PR with its dispatch and no release caller" "release.yml:$
 expect fail "no bump-minor-pre-major" 'release-please-config.json:del(.["bump-minor-pre-major"])' '"bump-minor-pre-major": true'
 expect fail "bump-minor-pre-major off" 'release-please-config.json:.["bump-minor-pre-major"] = false' '"bump-minor-pre-major": true'
 expect fail "no major_compat input on release-pr.yml" 'release-pr.yml:del(.on.workflow_call.inputs.major_compat)' 'guard major release PRs in steps.merge'
+expect fail "no major_compat_sha input on release-pr.yml" 'release-pr.yml:del(.on.workflow_call.inputs.major_compat_sha)' 'guard major release PRs in steps.merge'
 expect fail "no MAJOR_COMPAT guard in steps.merge" 'release-pr.yml:(.jobs.release.steps[] | select(.id == "merge")).run = "gh pr merge"' 'guard major release PRs in steps.merge'
-expect fail "release.yml omits major_compat" 'release.yml:del(.jobs.release.with.major_compat)' 'pass major_compat to'
+expect fail "release.yml omits major_compat" 'release.yml:del(.jobs.release.with.major_compat)' 'pass major_compat'
+expect fail "release.yml omits major_compat_sha" 'release.yml:del(.jobs.release.with.major_compat_sha)' 'pass major_compat'
+expect fail "release.yml skips on check-guild failure" 'release.yml:.jobs.release.if = "${{ always() && !cancelled() && (needs.check-guild.result == '\''success'\'' || needs.check-guild.result == '\''skipped'\'') }}"' 'keep jobs.release running when check-guild fails'
+expect fail "release.yml omits result check in major_compat" 'release.yml:.jobs.release.with.major_compat = "${{ needs.check-guild.outputs.ok == '\''true'\'' }}"' 'pass major_compat'
 expect pass "a PR under auto/ with its ci.yml dispatch" "release-pr.yml:$(printf "$pr_step" 'gh pr create --head auto/x; gh workflow run ci.yml --ref auto/x')"
 
 if [ "$failed" -ne 0 ]; then
