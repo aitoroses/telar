@@ -169,14 +169,78 @@ pub(super) enum Verb {
         json: bool,
     },
     #[command(
-        about = "Run a query the installation declares (std ships cases)",
-        after_help = "Examples:\n  telar query cases\n  telar query --all --json cases"
+        about = "Run a query the installation declares",
+        after_help = "Examples:\n  telar query decisions\n  telar query --all --json decisions"
     )]
     Query {
         #[arg(long, help = "Run the query on every registered instance")]
         all: bool,
         #[command(flatten)]
         query: QueryArgs,
+    },
+    #[command(
+        about = "List cases as a tree or table, with filters, search and field selection",
+        after_help = "Examples:\n  telar cases\n  telar cases --closed --since 1d\n  telar cases --waiting-on me --fields case,state,title"
+    )]
+    Cases {
+        #[arg(
+            long,
+            conflicts_with = "all",
+            help = "Show only closed or cancelled cases"
+        )]
+        closed: bool,
+        #[arg(long, help = "Show open and closed cases")]
+        all: bool,
+        #[arg(
+            long,
+            value_name = "DURATION|DATE",
+            help = "Activity since duration (1h, 7d) or ISO date"
+        )]
+        since: Option<String>,
+        #[arg(long, value_name = "PROTOCOL", help = "Filter by protocol")]
+        protocol: Option<String>,
+        #[arg(long, value_name = "STATE", help = "Filter by state")]
+        state: Option<String>,
+        #[arg(
+            long,
+            value_name = "ROLE|SEAT|me",
+            help = "Filter by waiting role, seat or me"
+        )]
+        waiting_on: Option<String>,
+        #[arg(
+            long,
+            value_name = "CASE",
+            help = "Subtree under <id> or <instance>/<id>"
+        )]
+        under: Option<String>,
+        #[arg(long, help = "Show only stuck cases")]
+        stuck: bool,
+        #[arg(
+            long,
+            default_value_t = 50,
+            value_name = "N",
+            help = "Maximum rows (0 for unlimited)"
+        )]
+        limit: usize,
+        #[arg(long, help = "Flat list without tree indentation or folding")]
+        flat: bool,
+        #[arg(
+            long = "match",
+            value_name = "WORDS",
+            help = "Match titles (case-insensitive, all words)"
+        )]
+        match_words: Vec<String>,
+        #[arg(
+            long,
+            value_delimiter = ',',
+            value_name = "FIELDS",
+            help = "Select fields for text and JSON"
+        )]
+        fields: Vec<String>,
+        #[arg(long, help = "Do not drop columns or cut titles at terminal width")]
+        wide: bool,
+        #[arg(long, help = "Print JSON")]
+        json: bool,
     },
     #[command(
         about = "Show one case: title, state, what it waits on, next steps, cost, links, time, children and spec",

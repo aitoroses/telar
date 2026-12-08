@@ -134,18 +134,12 @@ mod tests {
                 .collect();
             rows.join("\n")
         }
-
-        fn show(&self, args: &[&str]) -> Value {
-            let out = self.telar().arg("query").args(args).assert().code(0);
-            serde_json::from_slice(&out.get_output().stdout).unwrap()
-        }
     }
 
     fn net_inst(caps: &str, grants: &str) -> String {
         format!(
             concat!(
                 "import {{ PowerError, answer, contract, defineClass, defineInstallation, defineRunner, defineSource, fields, installation, protocol, role, step, t, type StandardSchema }} from \"telar/spec\";\n",
-                "import {{ cases }} from \"telar/std\";\n",
                 "const w = role(\"worker\", {{ view: \"all\" }});\n",
                 "const ops = defineClass(\"ops\", {{ authorized: [w] }});\n",
                 "const work = protocol(\"work\", {{ data: fields({{ title: t.string({{ nonEmpty: true }}) }}), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", {{ from: \"open\", to: \"done\", needs: [answer(w, contract(\"empty\", {{}}))] }})] }});\n",
@@ -161,7 +155,7 @@ mod tests {
                 "  }}, poll: ({{ ref }}) => ({{ ref, state: \"idle\" }}), end: () => {{}} }});\n",
                 "const netSource = defineSource({{ id: \"acme/source/net/1\", options: anyS, event: {{ title: txt }},\n",
                 "  poll({{ options }}, p) {{ return (JSON.parse(p.network({{ url: String(options.url) }}).body) as {{ id: string; title: string }}[]).map((it) => ({{ key: it.id, at: \"2026-11-30T10:00:00Z\", data: {{ title: it.title }} }})); }} }});\n",
-                "export const acme = defineInstallation({{ name: \"acme\", capabilities: {caps}, queries: [cases], runners: [netRunner], sources: [netSource],\n",
+                "export const acme = defineInstallation({{ name: \"acme\", capabilities: {caps}, runners: [netRunner], sources: [netSource],\n",
                 "  spec: ({{ name }}: {{ readonly name: string }}) => installation({{ name, roles: [w], classes: [ops], root: work, protocols: [work], roster: {{ seating: {{}}, caps: {{}}, grants: {grants} as never }} }}) }});\n",
                 "export const {{ declare, call }} = acme;\n",
             ),
@@ -322,7 +316,13 @@ mod tests {
         w.telar().args(["host", "--once"]).assert().code(0);
         assert_eq!(srv.finish(), 1);
         w.telar().arg("replay").assert().code(0);
-        assert_eq!(w.show(&["cases"])["rows"][0]["protocol"], "work");
+        let out = w
+            .telar()
+            .args(["cases", "--all", "--flat", "--json"])
+            .assert()
+            .code(0);
+        let doc: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        assert_eq!(doc["rows"][0]["protocol"], "work");
         let out = w
             .telar()
             .args(["case", "c-000001", "--story", "--no-pager"])

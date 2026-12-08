@@ -105,7 +105,10 @@ pub fn case_inputs_scoped(
     })
 }
 
-fn waiting_debts<'a>(world: &'a ReplayedWorld, id: &CaseId) -> impl Iterator<Item = &'a OpenDebt> {
+pub(super) fn waiting_debts<'a>(
+    world: &'a ReplayedWorld,
+    id: &CaseId,
+) -> impl Iterator<Item = &'a OpenDebt> {
     world.debts(id).iter().filter(|debt| debt.is_waiting())
 }
 
@@ -215,7 +218,7 @@ fn turn_owner(
     }
 }
 
-fn cost(id: &CaseId, trail: &[Entry], seats: &BTreeMap<SeatId, SeatRecord>) -> CostDoc {
+pub(super) fn cost(id: &CaseId, trail: &[Entry], seats: &BTreeMap<SeatId, SeatRecord>) -> CostDoc {
     let (mut turns, mut unknown_turns, mut shared_turns, mut usd_sum) =
         (0_usize, 0_usize, 0_usize, 0.0_f64);
     for entry in trail {

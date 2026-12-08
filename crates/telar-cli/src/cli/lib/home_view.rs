@@ -12,7 +12,7 @@ use telar_powers::process::ExitCode;
 use telar_view::render::ago;
 
 const ABOUT: &str = "telar runs an installation: its host, its seats and its trail.";
-const NEXT: &str = "next: telar status · telar case <id> · telar --help";
+const NEXT: &str = "next: telar status · telar cases · telar --help";
 
 pub(super) fn cmd_home(
     cli_env: &CliEnv,

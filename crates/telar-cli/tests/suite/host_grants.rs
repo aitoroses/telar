@@ -68,7 +68,11 @@ mod tests {
         }
 
         fn cases(&self) -> Vec<Value> {
-            let out = self.telar().args(["query", "cases"]).assert().code(0);
+            let out = self
+                .telar()
+                .args(["cases", "--all", "--flat", "--json"])
+                .assert()
+                .code(0);
             let view: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
             view["rows"].as_array().cloned().unwrap_or_default()
         }
@@ -76,7 +80,6 @@ mod tests {
 
     const INST: &str = concat!(
         "import { answer, contract, defineClass, defineInstallation, defineSource, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
-        "import { cases } from \"telar/std\";\n",
         "const w = role(\"worker\", { view: \"all\" });\n",
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const empty = contract(\"empty\", {});\n",
@@ -102,7 +105,7 @@ mod tests {
         "    if (artifacts === undefined) { throw new Error(\"NO_ARTIFACTS_ROOT\"); }\n",
         "    return once(powers.process({ executable: \"/bin/pwd\", args: [], cwd: artifacts }).stdout.trim());\n",
         "  } });\n",
-        "export const acme = defineInstallation({ name: \"acme\", queries: [cases], sources: [ping, sneak, where, roots, art], capabilities: [\"process\"],\n",
+        "export const acme = defineInstallation({ name: \"acme\", sources: [ping, sneak, where, roots, art], capabilities: [\"process\"],\n",
         "  spec: ({ name }: { readonly name: string }) => installation({\n",
         "    name, roles: [w], classes: [ops], root: work, protocols: [work],\n",
         "    roster: { seating: {}, caps: {}, grants: __GRANTS__ },\n",

@@ -10,7 +10,6 @@ use super::read_model::{Now, select_with_read_model};
 use super::seat_identity::is_manual_holder;
 use super::show::{stuck_cases, unseated};
 use super::status_all::{HostState, host_state, invalid_state, probe_error};
-use super::table::{aligned_rows, format_age};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -20,6 +19,7 @@ use telar_core::seat::Principal;
 use telar_core::world::{Clock, ManualClock};
 use telar_std::host::{ToldRecord, holder_rotations};
 use telar_store::sqlite::{SelectError, SqliteTrailStore};
+use telar_view::render::{aligned_rows, format_age};
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
 type Row = Vec<String>;

@@ -12,12 +12,15 @@ mod tests {
     use telar_scenario::fixture::write_trail;
     use telar_store::sqlite::SqliteTrailStore;
     use telar_view::build::{
-        CaseInputs, DataMode, StoryMode, case, case_inputs, case_inputs_scoped, case_with_data,
+        CaseInputs, CasesFilter, CasesInputs, DataMode, InstanceCases, InstanceVocab, ListLayout,
+        PhaseFilter, StoryMode, case, case_inputs, case_inputs_scoped, case_with_data, cases,
         story,
     };
-    use telar_view::doc::{CaseDoc, StoryDoc};
+    use telar_view::doc::{CaseDoc, CasesDoc, CasesScope, StoryDoc};
     use telar_view::layout::{Layout, Toggle};
-    use telar_view::render::{self, Line, Span, shown};
+    use telar_view::render::{
+        self, Line, Span, aligned_rows, format_age, render_query_all_table, render_table, shown,
+    };
 
     const SHOW: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -26,6 +29,7 @@ mod tests {
     const OWN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
     const SCHEMA: &str = include_str!("../../../../docs/design/telar.case.v1.schema.json");
     const STORY_SCHEMA: &str = include_str!("../../../../docs/design/telar.story.v1.schema.json");
+    const CASES_SCHEMA: &str = include_str!("../../../../docs/design/telar.cases.v1.schema.json");
 
     fn world(name: &str) -> (ReplayedWorld, TimestampMs) {
         let dir = telar_scratch::scratch(name).unwrap();
@@ -591,5 +595,288 @@ mod tests {
                 "{host_json}"
             );
         }
+    }
+
+    fn both_ways_cases(
+        doc: &CasesDoc,
+        lines: &[Line],
+        now: TimestampMs,
+        width: Option<u16>,
+        extra_omitted: &[&str],
+    ) -> Result<(), String> {
+        let value = serde_json::to_value(doc).map_err(|e| e.to_string())?;
+        let spans: Vec<&Span> = lines.iter().flatten().collect();
+        for span in &spans {
+            let Some(pointer) = &span.source else {
+                continue;
+            };
+            let want = shown(pointer, value.pointer(pointer).unwrap_or(&Value::Null), now);
+            let cut_ok = width.is_some()
+                && span
+                    .text
+                    .strip_suffix('…')
+                    .is_some_and(|prefix| want.starts_with(prefix) && prefix.len() < want.len());
+            if span.text != want && !cut_ok {
+                return Err(format!(
+                    "(a) {pointer} shows {:?}, want {want:?}",
+                    span.text
+                ));
+            }
+        }
+        let mut all = Vec::new();
+        leaves(&value, "", &mut all);
+        for pointer in all {
+            let seen = spans
+                .iter()
+                .any(|span| span.source.as_deref() == Some(pointer.as_str()));
+            let is_data = pointer.starts_with("/rows/") && pointer.contains("/data/");
+            if !seen
+                && !is_data
+                && !json_only_in(&pointer, CasesDoc::JSON_ONLY)
+                && !json_only_in(&pointer, extra_omitted)
+            {
+                return Err(format!("(b) {pointer} is in JSON and not in text"));
+            }
+        }
+        for span in spans.iter().filter(|span| span.source.is_none()) {
+            let text = span.text.trim();
+            let width_ok = width.is_some_and(|w| text == w.to_string());
+            if !text.is_empty() && !CasesDoc::LABELS.contains(&text) && !width_ok {
+                return Err(format!("(c) label {text:?} is not in CasesDoc::LABELS"));
+            }
+        }
+        Ok(())
+    }
+
+    fn cases_doc_for(world: &ReplayedWorld, now: TimestampMs, filter: &CasesFilter) -> CasesDoc {
+        let inputs = CasesInputs {
+            instances: vec![InstanceCases {
+                instance: String::from("acme"),
+                world,
+                visible: None,
+                viewer_seat: None,
+                stuck: None,
+                vocab: InstanceVocab::default(),
+            }],
+            scope: CasesScope::Single,
+            skipped: Vec::new(),
+            now,
+        };
+        cases(&inputs, filter).unwrap()
+    }
+
+    #[test]
+    fn cases_doc_holds_both_ways_and_schema_keys_in_default_mode() {
+        let schema: Value = serde_json::from_str(CASES_SCHEMA).unwrap();
+        let required: BTreeSet<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k.as_str().unwrap())
+            .collect();
+        let row_req: BTreeSet<&str> = schema["properties"]["rows"]["items"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k.as_str().unwrap())
+            .collect();
+        for name in ["base", "checked", "loop"] {
+            let (w, now) = world(name);
+            let doc = cases_doc_for(&w, now, &CasesFilter::default());
+            let val = serde_json::to_value(&doc).unwrap();
+            let keys: BTreeSet<&str> = val
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(keys, required, "telar.cases/1 keys drift");
+            if let Some(first) = val["rows"].as_array().unwrap().first() {
+                let rkeys: BTreeSet<&str> = first
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(String::as_str)
+                    .collect();
+                assert_eq!(rkeys, row_req, "CasesRow keys drift");
+            }
+            let lay = Layout {
+                width: None,
+                color: Toggle::Off,
+                links: Toggle::Off,
+                now,
+            };
+            let rendered = render::cases(&doc, &[], Toggle::Off, &lay).unwrap();
+            both_ways_cases(&doc, &rendered, now, None, &[]).unwrap();
+            if name == "checked" {
+                let mut dropped = rendered;
+                dropped[1].retain(|s| s.source.as_deref() != Some("/rows/0/case"));
+                let err = both_ways_cases(&doc, &dropped, now, None, &[]).unwrap_err();
+                assert!(err.starts_with("(b) /rows/0/case"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn cases_doc_fields_mode_selects_columns_and_json_and_suggests_typos() {
+        let (w, now) = world("checked");
+        let doc = cases_doc_for(&w, now, &CasesFilter::default());
+        let fields = vec![String::from("case"), String::from("title")];
+        let lay = Layout {
+            width: None,
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let rendered = render::cases(&doc, &fields, Toggle::Off, &lay).unwrap();
+        both_ways_cases(
+            &doc,
+            &rendered,
+            now,
+            None,
+            &["/rows/*/state", "/rows/*/ageMs", "/rows/*/waitingOn/*"],
+        )
+        .unwrap();
+        let text = render::plain(&rendered);
+        assert!(text.lines().next().unwrap().contains("CASE"));
+        assert!(!text.lines().next().unwrap().contains("STATE"));
+
+        let json_out = render::cases_json_fields(&doc, &fields).unwrap();
+        let parsed: Value = serde_json::from_str(&json_out).unwrap();
+        let row_obj = parsed["rows"][0].as_object().unwrap();
+        assert_eq!(row_obj.len(), 2);
+        assert!(row_obj.contains_key("case") && row_obj.contains_key("title"));
+
+        let err = render::cases(&doc, &[String::from("titlex")], Toggle::Off, &lay).unwrap_err();
+        assert_eq!(err.suggestion.as_deref(), Some("title"));
+    }
+
+    #[test]
+    fn cases_doc_narrow_80_columns_fits_width_and_marks_hidden_columns() {
+        let (w, now) = world("base");
+        let mut doc = cases_doc_for(
+            &w,
+            now,
+            &CasesFilter {
+                phase: PhaseFilter::All,
+                layout: ListLayout::Flat,
+                ..CasesFilter::default()
+            },
+        );
+        doc.rows[0].title = "a".repeat(120);
+        let fields = vec![
+            String::from("case"),
+            String::from("protocol"),
+            String::from("state"),
+            String::from("age"),
+            String::from("cost"),
+            String::from("title"),
+        ];
+        let lay = Layout {
+            width: Some(80),
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let rendered = render::cases(&doc, &fields, Toggle::Off, &lay).unwrap();
+        let text = render::plain(&rendered);
+        assert!(text.contains("hidden at 80 columns:"), "{text}");
+        assert!(text.contains("COST"), "{text}");
+        assert!(text.contains("PROTOCOL"), "{text}");
+        assert!(text.contains("telar cases --wide"), "{text}");
+        for line in text.lines() {
+            assert!(
+                line.len() <= 80,
+                "line exceeds 80 bytes ({}): {line}",
+                line.len()
+            );
+        }
+        both_ways_cases(
+            &doc,
+            &rendered,
+            now,
+            Some(80),
+            &["/rows/*/waitingOn/*", "/rows/*/ageMs"],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn cases_doc_pipe_mode_has_no_width_cuts_and_table_helpers_work() {
+        let (w, now) = world("base");
+        let mut doc = cases_doc_for(&w, now, &CasesFilter::default());
+        let long = "x".repeat(120);
+        doc.rows[0].title = long.clone();
+        let lay = Layout {
+            width: None,
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let rendered = render::cases(&doc, &[], Toggle::Off, &lay).unwrap();
+        let text = render::plain(&rendered);
+        assert!(text.contains(&long), "{text}");
+        assert!(!text.contains("hidden at"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+        both_ways_cases(&doc, &rendered, now, None, &[]).unwrap();
+
+        let table = render_table(
+            &["INSTANCE", "HOST"],
+            &[
+                vec![String::from("alpha"), String::from("running")],
+                vec![String::from("b"), String::from("paused")],
+            ],
+        );
+        assert_eq!(table, "INSTANCE  HOST\nalpha     running\nb         paused");
+        assert_eq!(
+            aligned_rows(&[vec![String::from("a"), String::from("b")]]),
+            vec!["a  b"]
+        );
+        assert_eq!(format_age(10_000, 5_000), "5s ago");
+        assert_eq!(format_age(200_000, 20_000), "3m ago");
+        let q = render_query_all_table(
+            "demo",
+            &[json!({"instance": "alpha", "case": "c-000001"})],
+            &[json!({"instance": "beta", "reason": "NO_TRAIL"})],
+        );
+        assert!(q.contains("INSTANCE  CASE") && q.contains("Skipped: beta (NO_TRAIL)"));
+    }
+
+    #[test]
+    fn cases_doc_cost_matches_case_doc_d23_rules() {
+        let (w, now) = world("base");
+        let doc = cases_doc_for(
+            &w,
+            now,
+            &CasesFilter {
+                phase: PhaseFilter::All,
+                layout: ListLayout::Flat,
+                ..CasesFilter::default()
+            },
+        );
+        for row in &doc.rows {
+            let cdoc = case(&inputs(&w, &row.case, now));
+            assert_eq!(row.cost, cdoc.cost, "cost mismatch on {}", row.case);
+        }
+        let lay = Layout {
+            width: None,
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let fields = vec![
+            String::from("case"),
+            String::from("title"),
+            String::from("cost"),
+        ];
+        let rendered = render::cases(&doc, &fields, Toggle::Off, &lay).unwrap();
+        both_ways_cases(
+            &doc,
+            &rendered,
+            now,
+            None,
+            &["/rows/*/state", "/rows/*/ageMs", "/rows/*/waitingOn/*"],
+        )
+        .unwrap();
     }
 }

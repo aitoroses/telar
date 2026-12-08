@@ -3,6 +3,7 @@ mod args;
 mod build;
 mod case_moves;
 mod case_view;
+mod cases_view;
 mod config;
 mod config_check;
 mod config_imports;
@@ -47,13 +48,13 @@ mod sources;
 mod status_all;
 mod status_text;
 mod suite;
-mod table;
 mod typescript;
 mod upgrade;
 
 use self::args::{Cli, Format, Verb};
 use self::build::{BuildArgs, cmd_build};
 use self::case_view::{CaseCmd, CaseMode, PagerMode, cmd_case, qualifier_conflict};
+use self::cases_view::{CasesCmd, cmd_cases};
 use self::config_check::{cmd_check_all, cmd_check_config};
 use self::config_init::cmd_init;
 use self::config_update::cmd_update;
@@ -80,6 +81,7 @@ use clap::builder::StyledStr;
 use clap::error::{Error as ClapError, ErrorKind};
 use clap::{CommandFactory, Parser};
 use core::iter;
+use core::slice;
 use std::env;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -92,7 +94,8 @@ use telar_scenario::loader::ValidationIssue;
 use telar_scenario::runner::ScenarioOutcome;
 use telar_std::host::SeatAddress;
 use telar_std::{register_evaluators, register_validators};
-use telar_view::build::StoryMode;
+use telar_view::build::{CasesFilter, ListLayout, PhaseFilter, StoryMode};
+use telar_view::layout::Toggle;
 
 pub(super) fn default_validators() -> ValidatorRegistry {
     let mut registry = ValidatorRegistry::new();
@@ -109,6 +112,7 @@ pub(super) fn default_evaluators() -> EvaluatorRegistry {
 enum Command {
     Home,
     Case(CaseCmd),
+    Cases(CasesCmd),
     Init(String),
     Use(String),
     Pause(Option<String>),
@@ -203,6 +207,7 @@ const fn format_of(command: &Command) -> Format {
         Command::CheckAll { format }
         | Command::Show(ShowArgs::Status { format } | ShowArgs::StatusAll { format }) => *format,
         Command::Case(cmd) => cmd.format,
+        Command::Cases(cmd) => cmd.format,
         Command::QueryAll(args) | Command::InConfig(ConfigVerb::Query(args)) => args.format(),
         Command::Home
         | Command::Init(_)
@@ -256,19 +261,8 @@ fn into_command(verb: Option<Verb>) -> Command {
         }),
         Verb::Query { all: true, query } => Command::QueryAll(query),
         Verb::Query { all: false, query } => Command::InConfig(ConfigVerb::Query(query)),
-        Verb::Case {
-            query,
-            story,
-            all,
-            data,
-            fields,
-            no_pager,
-            json,
-        } => Command::Case(case_cmd(
-            (query, fields),
-            (story, all, data),
-            (no_pager, json),
-        )),
+        Verb::Cases { .. } => into_cases_command(verb),
+        Verb::Case { .. } => into_case_command(verb),
         Verb::Show { seat } => Command::Show(ShowArgs::Show { seat }),
         Verb::Read { message, seat } => Command::Show(ShowArgs::Read { message, seat }),
         Verb::Answer(args) => Command::Answer(args.into_seat()),
@@ -279,6 +273,79 @@ fn into_command(verb: Option<Verb>) -> Command {
         Verb::Explore(args) => Command::InConfig(ConfigVerb::Explore(args)),
         Verb::Upgrade { version } => Command::Upgrade(version),
     }
+}
+
+fn into_case_command(verb: Verb) -> Command {
+    let Verb::Case {
+        query,
+        story,
+        all,
+        data,
+        fields,
+        no_pager,
+        json,
+    } = verb
+    else {
+        return Command::Home;
+    };
+    Command::Case(case_cmd(
+        (query, fields),
+        (story, all, data),
+        (no_pager, json),
+    ))
+}
+
+fn into_cases_command(verb: Verb) -> Command {
+    let Verb::Cases {
+        closed,
+        all,
+        since,
+        protocol,
+        state,
+        waiting_on,
+        under,
+        stuck,
+        limit,
+        flat,
+        match_words,
+        fields,
+        wide,
+        json,
+    } = verb
+    else {
+        return Command::Home;
+    };
+    let toggle = |b| if b { Toggle::On } else { Toggle::Off };
+    let phase = if closed {
+        PhaseFilter::Closed
+    } else if all {
+        PhaseFilter::All
+    } else {
+        PhaseFilter::Open
+    };
+    let layout = if flat {
+        ListLayout::Flat
+    } else {
+        ListLayout::Tree
+    };
+    Command::Cases(CasesCmd {
+        filter: CasesFilter {
+            phase,
+            since: None,
+            protocol,
+            state,
+            waiting_on,
+            under,
+            stuck: toggle(stuck),
+            limit,
+            layout,
+            match_words,
+        },
+        since_raw: since,
+        fields,
+        wide: toggle(wide),
+        format: if json { Format::Json } else { Format::Text },
+    })
 }
 
 fn case_cmd(
@@ -311,6 +378,13 @@ fn apply_case_qualifier(mut command: Command, cli_env: &CliEnv) -> (Command, Cli
     {
         env.explicit_instance = Some(inst.to_owned());
         cmd.query = rest;
+    } else if let Command::Cases(ref mut cmd) = command
+        && let Some(raw) = cmd.filter.under.as_deref()
+        && let Some((inst, rest)) = case_view::split_qualifier(&[raw.to_owned()])
+        && let Some(case_id) = rest.into_iter().next()
+    {
+        env.explicit_instance = Some(inst.to_owned());
+        cmd.filter.under = Some(case_id);
     }
     (command, env)
 }
@@ -329,6 +403,7 @@ fn dispatch<O: Write, E: Write>(
     match command {
         Command::Home => cmd_home(cli_env, streams.out, streams.err),
         Command::Case(cmd) => cmd_case(&cmd, cli_env, streams),
+        Command::Cases(cmd) => cmd_cases(&cmd, cli_env, streams),
         Command::Init(source) => {
             let Some(cwd) = cli_env.cwd.as_deref() else {
                 return streams.refused(&cli_refusal(
@@ -484,6 +559,11 @@ fn validate_instance_flag_target(command: &Command, instance: &str) -> Result<()
             "-i/--instance is not supported with this verb",
         )),
         Command::Case(cmd) => qualifier_conflict(&cmd.query, instance),
+        Command::Cases(cmd) => cmd
+            .filter
+            .under
+            .as_ref()
+            .map_or(Ok(()), |u| qualifier_conflict(slice::from_ref(u), instance)),
         Command::Pause(None)
         | Command::Resume(None)
         | Command::Context

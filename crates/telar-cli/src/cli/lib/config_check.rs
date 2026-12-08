@@ -13,7 +13,6 @@ use super::observers::{moved_check_refusals, verify_open_case_observers};
 use super::refusal::cli_refusal;
 use super::release::CachePolicy;
 use super::show::stuck_cases;
-use super::table::{render_table, truncate_cell};
 use super::{Streams, default_evaluators, default_validators, outcome_lines};
 use core::str;
 use serde_json::{Map, Value, json};
@@ -29,6 +28,7 @@ use telar_scenario::loader::load_scenario_from_str;
 use telar_scenario::plugin::{PluginHost, PluginSet};
 use telar_scenario::runner::prepare_moves;
 use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
+use telar_view::render::{render_table, truncate_cell};
 
 struct CheckedInstallation {
     pub name: Namespace,

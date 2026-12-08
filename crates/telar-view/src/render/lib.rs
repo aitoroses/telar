@@ -37,7 +37,7 @@ pub struct Span {
 pub type Line = Vec<Span>;
 
 impl Span {
-    fn label(text: &str) -> Self {
+    pub(super) fn label(text: &str) -> Self {
         Self {
             text: text.to_owned(),
             style: Style::Label,
@@ -46,7 +46,7 @@ impl Span {
         }
     }
 
-    fn gap(width: usize) -> Self {
+    pub(super) fn gap(width: usize) -> Self {
         Self {
             text: " ".repeat(width.max(1)),
             style: Style::Plain,
@@ -129,6 +129,7 @@ pub fn suggest<'a>(needle: &str, candidates: impl IntoIterator<Item = &'a str>) 
 
 fn edit_distance(a: &str, b: &str) -> usize {
     let (ac, bc): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut prev2: Vec<usize> = vec![0; bc.len().saturating_add(1)];
     let mut prev: Vec<usize> = (0..=bc.len()).collect();
     let mut curr = vec![0; bc.len().saturating_add(1)];
     for (i, &ca) in ac.iter().enumerate() {
@@ -144,10 +145,24 @@ fn edit_distance(a: &str, b: &str) -> usize {
                 .saturating_add(1);
             let ins = curr.get(j).copied().unwrap_or(0).saturating_add(1);
             let sub = prev.get(j).copied().unwrap_or(0).saturating_add(cost);
+            let mut best = del.min(ins).min(sub);
+            if i > 0
+                && j > 0
+                && ac.get(i.saturating_sub(1)) == Some(&cb)
+                && bc.get(j.saturating_sub(1)) == Some(&ca)
+            {
+                let tr = prev2
+                    .get(j.saturating_sub(1))
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                best = best.min(tr);
+            }
             if let Some(slot) = curr.get_mut(j.saturating_add(1)) {
-                *slot = del.min(ins).min(sub);
+                *slot = best;
             }
         }
+        mem::swap(&mut prev2, &mut prev);
         mem::swap(&mut prev, &mut curr);
     }
     prev.last().copied().unwrap_or(0)
@@ -158,20 +173,29 @@ pub fn shown(pointer: &str, value: &Value, now: TimestampMs) -> String {
     if let Some(rest) = pointer.strip_prefix("/data/") {
         return shown_data_leaf(rest, value);
     }
+    if let Some(state) = folded_state_key(pointer) {
+        return format!("{value} {state}");
+    }
     match value {
         Value::String(text) if pointer.starts_with("/events/") && pointer.ends_with("/at") => {
             clock_hm(text)
         }
         Value::String(text) => shown_text(text, now),
-        Value::Number(_) if pointer.ends_with("/durationMs") => {
+        Value::Number(_) if pointer.ends_with("/durationMs") || pointer.ends_with("/ageMs") => {
             i64::deserialize(value).map_or_else(|_| value.to_string(), duration)
         }
-        Value::Number(num) if pointer == "/cost/usd" => num
+        Value::Number(num) if pointer.ends_with("/cost/usd") => num
             .as_f64()
             .map_or_else(|| value.to_string(), |v| format!("${v:.2}")),
         Value::Null => String::from("-"),
         Value::Number(_) | Value::Bool(_) | Value::Array(_) | Value::Object(_) => value.to_string(),
     }
+}
+
+fn folded_state_key(pointer: &str) -> Option<String> {
+    let rest = pointer.strip_prefix("/folded/")?;
+    let (_, after) = rest.split_once("/states/")?;
+    (!after.is_empty() && !after.contains('/')).then(|| after.replace("~1", "/").replace("~0", "~"))
 }
 
 fn shown_data_leaf(rest: &str, value: &Value) -> String {

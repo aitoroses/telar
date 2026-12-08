@@ -1,6 +1,7 @@
 use serde_json::Value;
 
-pub(super) fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
+#[must_use]
+pub fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
     let widths = column_widths(headers.iter().map(|h| h.chars().count()).collect(), rows);
     let mut lines = Vec::with_capacity(rows.len().saturating_add(1));
     lines.push(format_row(headers.iter().copied(), &widths));
@@ -10,7 +11,8 @@ pub(super) fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
     lines.join("\n")
 }
 
-pub(super) fn aligned_rows(rows: &[Vec<String>]) -> Vec<String> {
+#[must_use]
+pub fn aligned_rows(rows: &[Vec<String>]) -> Vec<String> {
     let widths = column_widths(Vec::new(), rows);
     rows.iter()
         .map(|row| format_row(row.iter().map(String::as_str), &widths))
@@ -46,7 +48,8 @@ fn format_row<'a>(cells: impl Iterator<Item = &'a str>, widths: &[usize]) -> Str
     line.trim_end().to_owned()
 }
 
-pub(super) fn format_age(now_ms: i64, then_ms: i64) -> String {
+#[must_use]
+pub fn format_age(now_ms: i64, then_ms: i64) -> String {
     let delta_ms = now_ms.saturating_sub(then_ms).max(0);
     let secs = delta_ms.checked_div(1_000).unwrap_or(0);
     if secs < 60 {
@@ -64,7 +67,8 @@ pub(super) fn format_age(now_ms: i64, then_ms: i64) -> String {
     format!("{days}d ago")
 }
 
-pub(super) fn truncate_cell(raw: &str, max_chars: usize) -> String {
+#[must_use]
+pub fn truncate_cell(raw: &str, max_chars: usize) -> String {
     let clean: String = raw
         .chars()
         .map(|c| {
@@ -84,7 +88,7 @@ pub(super) fn truncate_cell(raw: &str, max_chars: usize) -> String {
     format!("{prefix}...")
 }
 
-pub(super) fn format_json_cell(value: &Value) -> String {
+fn format_json_cell(value: &Value) -> String {
     match value {
         Value::Null => String::from("-"),
         Value::String(s) => truncate_cell(s, 60),
@@ -94,7 +98,8 @@ pub(super) fn format_json_cell(value: &Value) -> String {
     }
 }
 
-pub(super) fn render_query_all_table(name: &str, rows: &[Value], skipped: &[Value]) -> String {
+#[must_use]
+pub fn render_query_all_table(name: &str, rows: &[Value], skipped: &[Value]) -> String {
     let mut out = if rows.is_empty() {
         format!("No rows for query {name}.")
     } else {
@@ -149,33 +154,4 @@ fn format_skipped(skipped: &[Value]) -> Option<String> {
         })
         .collect();
     Some(format!("Skipped: {}", parts.join(", ")))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{format_age, render_query_all_table, render_table};
-    use serde_json::json;
-
-    #[test]
-    fn render_table_aligns_columns_and_query_all_formats_rows_and_skipped() {
-        let table = render_table(
-            &["INSTANCE", "HOST"],
-            &[
-                vec![String::from("alpha"), String::from("running")],
-                vec![String::from("b"), String::from("paused")],
-            ],
-        );
-        assert_eq!(table, "INSTANCE  HOST\nalpha     running\nb         paused");
-        assert_eq!(format_age(10_000, 5_000), "5s ago");
-        assert_eq!(format_age(200_000, 20_000), "3m ago");
-
-        let rendered = render_query_all_table(
-            "cases",
-            &[json!({"instance": "alpha", "case": "c-000001", "state": "open"})],
-            &[json!({"instance": "beta", "reason": "NO_TRAIL"})],
-        );
-        assert!(rendered.contains("INSTANCE  CASE      STATE"), "{rendered}");
-        assert!(rendered.contains("alpha     c-000001  open"), "{rendered}");
-        assert!(rendered.contains("Skipped: beta (NO_TRAIL)"), "{rendered}");
-    }
 }

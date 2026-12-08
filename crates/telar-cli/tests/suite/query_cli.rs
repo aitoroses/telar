@@ -175,7 +175,10 @@ export const call = acme.call;
         let unlisted = team.refused("cases");
         assert_eq!(unlisted["code"], "UNKNOWN_QUERY");
         assert!(
-            unlisted["fix"].as_str().unwrap().contains("telar/std"),
+            unlisted["fix"]
+                .as_str()
+                .unwrap()
+                .contains("defineInstallation({ queries })"),
             "{unlisted}"
         );
         let unknown = team.refused("no-such-query");
@@ -283,10 +286,6 @@ export const call = acme.call;
 
     const SHOW_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/show");
 
-    fn json_i64(val: &Value) -> i64 {
-        serde_json::from_value(val.clone()).unwrap_or_else(|e| panic!("expected i64: {val}: {e}"))
-    }
-
     const READ_MODEL_QUERIES: &str = r#"const any = { "~standard": { version: 1, vendor: "test", validate: (value) => ({ value }) } };
 const queries = [
   defineQuery({ name: "model-cases", sql: "SELECT id AS \"case\", protocol, state, phase, parent FROM cases ORDER BY id", row: any }),
@@ -305,7 +304,7 @@ const queries = [
         let spec = fs::read_to_string(Path::new(SHOW_FIXTURES).join("show.spec.json")).unwrap();
         fs::write(
             dir.join("installation.js"),
-            format!("import {{ defineInstallation, defineQuery }} from \"telar/spec\";\nimport {{ cases }} from \"telar/std\";\n{READ_MODEL_QUERIES}\nexport const acme = defineInstallation({{ name: \"acme\", spec: () => ({spec}), queries: [cases, ...queries] }});\nexport const declare = acme.declare;\nexport const call = acme.call;\n"),
+            format!("import {{ defineInstallation, defineQuery }} from \"telar/spec\";\n{READ_MODEL_QUERIES}\nexport const acme = defineInstallation({{ name: \"acme\", spec: () => ({spec}), queries }});\nexport const declare = acme.declare;\nexport const call = acme.call;\n"),
         )
         .unwrap();
         let team = Team {
@@ -317,7 +316,7 @@ const queries = [
             .args(["init", "./installation.js"])
             .assert()
             .code(0);
-        assert_eq!(team.show_args(&["cases"]).1["code"], "NO_TRAIL");
+        assert_eq!(team.show_args(&["model-cases"]).1["code"], "NO_TRAIL");
         fs::create_dir_all(team.trail().parent().unwrap()).unwrap();
         write_trail(
             &Path::new(SHOW_FIXTURES).join("base.scenario.json"),
@@ -335,55 +334,18 @@ const queries = [
         team
     }
 
-    type ExpectedCase<'a> = (&'a str, &'a str, &'a str, &'a str, Option<&'a str>);
-
-    fn assert_case_row(row: &Value, exp: ExpectedCase<'_>, waiting: &Value) {
-        assert_eq!(row["case"].as_str(), Some(exp.0));
-        assert_eq!(row["protocol"].as_str(), Some(exp.1));
-        assert_eq!(row["state"].as_str(), Some(exp.2));
-        assert_eq!(row["phase"].as_str(), Some(exp.3));
-        assert_eq!(row["parent"].as_str(), exp.4);
-        assert_eq!(&row["waitingOn"], waiting);
-        assert!(json_i64(&row["enteredAt"]) >= 0);
-        let dur = json_i64(&row["timeInStateMs"]);
-        assert!(if exp.3 == "open" { dur > 0 } else { dur == 0 }, "{row}");
-    }
-
-    #[test]
-    fn std_query_cases_lists_every_case_when_the_installation_lists_it() {
-        let team = seeded_std_team("telar-std-cases");
-        let before = bytes(&team.trail());
-        let (code, out) = team.show_args(&["cases"]);
-        assert_eq!((code, out["query"].as_str()), (0, Some("cases")));
-        let rows = out["rows"].as_array().unwrap();
-        assert_eq!(rows.len(), 3, "{out}");
-        assert_case_row(
-            &rows[0],
-            ("c-000001", "outcome", "open", "open", None),
-            &json!([]),
-        );
-        assert_case_row(
-            &rows[1],
-            ("c-000002", "reading", "done", "closed", Some("c-000001")),
-            &json!([]),
-        );
-        assert_case_row(
-            &rows[2],
-            ("c-000003", "reading", "asked", "open", Some("c-000001")),
-            &json!(["reader"]),
-        );
-        assert_eq!(
-            team.show_args(&["cases", "extra"]).1["code"],
-            "INVALID_QUERY_ARGS"
-        );
-        assert_eq!(bytes(&team.trail()), before);
-    }
-
     #[test]
     fn a_query_reads_the_engine_read_model_as_the_cases_debts_and_clock_tables() {
         let team = seeded_std_team("telar-read-model");
         let before = bytes(&team.trail());
-        let builtin = team.show_args(&["cases"]).1["rows"].clone();
+        let out = team
+            .telar()
+            .args(["cases", "--all", "--flat", "--json"])
+            .assert()
+            .code(0);
+        let doc: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        let mut builtin = doc["rows"].as_array().cloned().unwrap();
+        builtin.sort_by(|a, b| a["case"].as_str().cmp(&b["case"].as_str()));
         let pick = |row: &Value| {
             json!([
                 row["case"],
@@ -394,13 +356,11 @@ const queries = [
             ])
         };
         let model = team.show_args(&["model-cases"]).1["rows"].clone();
-        let builtin_cases: Vec<Value> = builtin.as_array().unwrap().iter().map(pick).collect();
+        let builtin_cases: Vec<Value> = builtin.iter().map(pick).collect();
         let model_cases: Vec<Value> = model.as_array().unwrap().iter().map(pick).collect();
         assert_eq!(model_cases, builtin_cases, "{model}");
 
         let waiting: Vec<Value> = builtin
-            .as_array()
-            .unwrap()
             .iter()
             .filter(|row| row["waitingOn"] != json!([]))
             .map(|row| json!({ "case": row["case"], "roles": row["waitingOn"].to_string() }))
@@ -489,7 +449,6 @@ const queries = [
             column(&reader(&["model-waiting"]), "case"),
             [json!("c-000003")]
         );
-        assert_eq!(column(&reader(&["cases"]), "case"), in_view);
         assert_eq!(column(&reader(&["fact-cases"]), "case"), in_view);
         assert_eq!(
             column(&reader(&["fact-seats"]), "seat"),
