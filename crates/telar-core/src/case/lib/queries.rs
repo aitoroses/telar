@@ -11,12 +11,12 @@ use super::needs::{
 };
 use super::steps::step_bound_blocked;
 use super::table_apply::{
-    any_need_already_met, awaited_checks_for_record, std_computed_unless_ruled_out,
+    any_need_already_met, awaited_checks_for_record, resolve_args, std_computed_unless_ruled_out,
 };
-use super::{CasePhase, CaseRecord, CaseTable, ComputedHolds, Seams};
+use super::{CasePhase, CaseRecord, CaseTable, ComputedHolds, ExactCheckArgs, Seams};
 use crate::protocol::{
-    AckDecl, BoundLimit, CaseId, CasesHash, CasesSpec, ExactJson, FactId, MessageKindName,
-    NeedSpec, ProtocolSpec, RoleName, SeatLabel, StateName, StepName, StepSpec,
+    AckDecl, ArgValue, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, ExactJson, FactId,
+    MessageKindName, NeedSpec, ProtocolSpec, RoleName, SeatLabel, StateName, StepName, StepSpec,
 };
 use crate::seat::{
     EligibleSeat, SeatId, SeatLabels, SeatRecord, SeatView, ViewCaseNode, compute_seat_view,
@@ -838,4 +838,227 @@ pub(super) fn compute_table_seat_view(
         );
     }
     Some(compute_seat_view(seat, &nodes))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NeedStatus {
+    Met,
+    Pending,
+    Failed,
+    Blocked,
+}
+
+impl NeedStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Met => "met",
+            Self::Pending => "pending",
+            Self::Failed => "failed",
+            Self::Blocked => "blocked",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NextNeed {
+    pub kind: &'static str,
+    pub detail: String,
+    pub status: NeedStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NextStep {
+    pub step: StepName,
+    pub to: StateName,
+    pub blocked_by_bound: bool,
+    pub needs: Vec<NextNeed>,
+}
+
+pub(super) fn compute_next_steps(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    case_id: &CaseId,
+) -> Vec<NextStep> {
+    let Some(rec) = table
+        .cases
+        .get(case_id)
+        .filter(|r| r.snapshot.phase == CasePhase::Open)
+    else {
+        return Vec::new();
+    };
+    let Some(proto) = artifacts
+        .get(&rec.snapshot.spec_version)
+        .and_then(|s| s.protocols().get(&rec.snapshot.protocol))
+    else {
+        return Vec::new();
+    };
+    proto
+        .steps
+        .iter()
+        .filter(|s| s.from == rec.snapshot.state)
+        .map(|step| NextStep {
+            step: step.name.clone(),
+            to: step.to.clone(),
+            blocked_by_bound: rec.pending_bound.is_some() || step_bound_blocked(rec, step),
+            needs: step
+                .needs
+                .iter()
+                .map(|n| next_need(proto, table, rec, n))
+                .collect(),
+        })
+        .collect()
+}
+
+fn next_need(
+    proto: &ProtocolSpec,
+    table: &CaseTable,
+    rec: &CaseRecord,
+    need: &NeedSpec,
+) -> NextNeed {
+    let mk = |kind, detail, status| NextNeed {
+        kind,
+        detail,
+        status,
+    };
+    match need {
+        NeedSpec::Check {
+            check,
+            args,
+            expect,
+        } => next_check_need(rec, (check, args, *expect)),
+        NeedSpec::Answer { roles, shape, .. } => {
+            let who: Vec<_> = roles.iter().map(RoleName::as_str).collect();
+            mk(
+                "answer",
+                format!("{} {}", who.join("/"), shape.as_str()),
+                NeedStatus::Pending,
+            )
+        }
+        NeedSpec::Authorization(t) => t.resolve_class(&rec.snapshot.data).map_or_else(
+            |_| {
+                mk(
+                    "authorization",
+                    String::from("unresolved"),
+                    NeedStatus::Blocked,
+                )
+            },
+            |c| mk("authorization", c.as_str().to_owned(), NeedStatus::Pending),
+        ),
+        NeedSpec::Message { message_kind, .. } => mk(
+            "message",
+            message_kind.as_str().to_owned(),
+            NeedStatus::Pending,
+        ),
+        NeedSpec::Any { of } => next_any_need(proto, table, rec, of),
+        NeedSpec::Children { .. }
+        | NeedSpec::BoundReached { .. }
+        | NeedSpec::CasesEnded { .. }
+        | NeedSpec::Parent(_) => next_state_need(proto, table, rec, need),
+    }
+}
+
+fn next_state_need(
+    proto: &ProtocolSpec,
+    table: &CaseTable,
+    rec: &CaseRecord,
+    need: &NeedSpec,
+) -> NextNeed {
+    let mk = |kind, detail, ok| NextNeed {
+        kind,
+        detail,
+        status: if ok {
+            NeedStatus::Met
+        } else {
+            NeedStatus::Pending
+        },
+    };
+    match need {
+        NeedSpec::Children {
+            protocol,
+            condition,
+            filter,
+            allow_empty,
+        } => mk(
+            "children",
+            protocol.as_ref().map_or("all", |p| p.as_str()).to_owned(),
+            children_need_met(
+                table,
+                rec,
+                (protocol.as_ref(), condition, filter.as_ref(), *allow_empty),
+            ),
+        ),
+        NeedSpec::BoundReached { step } => mk(
+            "bound-reached",
+            step.as_str().to_owned(),
+            bound_reached_met(proto, rec, step),
+        ),
+        NeedSpec::CasesEnded { field } => mk(
+            "cases-ended",
+            field.as_str().to_owned(),
+            cases_ended_met(table, rec, field),
+        ),
+        NeedSpec::Parent(p) => mk(
+            "parent",
+            format!(
+                "{} {} {}",
+                p.child_field(),
+                p.op().as_str(),
+                p.parent_field()
+            ),
+            parent_need_met(table, rec, p),
+        ),
+        NeedSpec::Check { .. }
+        | NeedSpec::Answer { .. }
+        | NeedSpec::Authorization(_)
+        | NeedSpec::Message { .. }
+        | NeedSpec::Any { .. } => mk("unknown", String::new(), false),
+    }
+}
+
+type NextCheckSpec<'a> = (&'a CheckId, &'a BTreeMap<String, ArgValue>, bool);
+
+fn next_check_need(rec: &CaseRecord, (check, args, expect): NextCheckSpec<'_>) -> NextNeed {
+    let status = resolve_args(args, &rec.snapshot.data).map_or(NeedStatus::Blocked, |r| match rec
+        .observations
+        .get(&(check.clone(), ExactCheckArgs(r)))
+    {
+        Some(obs) if *obs == expect => NeedStatus::Met,
+        Some(_) => NeedStatus::Failed,
+        None => NeedStatus::Pending,
+    });
+    let want = if expect { "ok" } else { "failed" };
+    NextNeed {
+        kind: "check",
+        detail: format!("{} {want}", check.as_str()),
+        status,
+    }
+}
+
+fn next_any_need(
+    proto: &ProtocolSpec,
+    table: &CaseTable,
+    rec: &CaseRecord,
+    of: &[NeedSpec],
+) -> NextNeed {
+    let subs: Vec<NextNeed> = of.iter().map(|n| next_need(proto, table, rec, n)).collect();
+    let status = if subs.iter().any(|n| n.status == NeedStatus::Met) {
+        NeedStatus::Met
+    } else if !subs.is_empty() && subs.iter().all(|n| n.status == NeedStatus::Failed) {
+        NeedStatus::Failed
+    } else if !subs.is_empty() && subs.iter().all(|n| n.status == NeedStatus::Blocked) {
+        NeedStatus::Blocked
+    } else {
+        NeedStatus::Pending
+    };
+    let detail = subs
+        .iter()
+        .map(|n| format!("{} {}", n.kind, n.detail))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    NextNeed {
+        kind: "any",
+        detail,
+        status,
+    }
 }

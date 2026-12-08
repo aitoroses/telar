@@ -86,6 +86,7 @@ telar resume alpha
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `TELAR_SEAT` | Unset (host view) | Acts as `<instance>/<seat>`. Limits cross-instance `status`, `check`, `query`, `pause`, and `resume` to active seats with `view: "all"` ([Multi-instance supervision, pause and resume](host.md#multi-instance-supervision-pause-and-resume)). |
+| `TELAR_PAGER`, `PAGER` | `less -FRX` | Pager command used by [`telar case`](#telar-case) `--story` and `--data` when stdout is a TTY taller than the screen height (`--no-pager` bypasses it). |
 | `XDG_CONFIG_HOME` | `$HOME/.config` | Stores `telar/context.json` and per-instance `telar/<instance>/host.json`. |
 | `XDG_DATA_HOME` | `$HOME/.local/share` | Stores each instance's `telar/<instance>/trail.sqlite` ([Trail](trail.md)). |
 | `XDG_STATE_HOME` | `$HOME/.local/state` | Stores `telar/<instance>/host.lock`, `host.log`, `last-pass.json`, `last-error.json`, `check-errors.json`, `check-unobservable.json`, `seat-key-errors.json`, `seat-runners.json`, and granted roots. |
@@ -219,15 +220,17 @@ The text view shows no seat holder field other than a stuck seat's thread and `r
 ### `telar case`
 
 ```sh
-telar case <id> [--json]
+telar case <query...> [--story [--all]] [--data] [--fields <a,b>] [--no-pager] [--json]
 ```
 
-Replays the trail read-only and prints one case: what it is, where it stands, what it waits on, the links its checks recorded, the time it spent in each state, the steps it took more than once, its children, its spec version and its data fields.
+Replays the trail read-only and prints one case: what it is, where it stands, what it waits on, its next steps and need statuses, its cost, the links its checks recorded, the time it spent in each state, the steps it took more than once, its children, its spec version and its data fields. `<query...>` accepts a case id (`c-000001`), a qualified id (`<instance>/c-000001`), or case-insensitive title words. When no instance resolves and `<query...>` is unqualified, telar searches every registered instance read-only without guessing; multiple matches refuse with `AMBIGUOUS_CASE` and exit `1`, and a qualifier that disagrees with `-i` refuses with exit `2`. Under `TELAR_SEAT`, telar replays through the seat's view ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md)) so cases outside the view read identically to absent cases.
 
 ```text
 c-000001 outcome checked since 4m ago · opened 9m ago
 outcome
 waiting on   owner unseated owes verdict since 4m ago
+next steps   finish → done needs answer owner verdict pending
+cost         unknown no work recorded
 time         open 5m checked 4m+
 children     c-000002 reading asked reader
              c-000003 reading asked reader
@@ -238,27 +241,33 @@ fields       head
 - The first line: case, protocol, state, when the case entered it, when it opened, and its parent when it has one.
 - The title: `<protocol> of <parent>`, or `<protocol>` for a root case.
 - `waiting on`: each waiting [debt](../learn/03-roles-seats-and-views.md#debt) with its role, the seat that owes it (`unseated` when none does) and its shape, or `nobody owes a debt`. A case that waits on a check owes no debt.
+- `next steps`: each step leaving the current state with its target state, bound-block status, and each need's kind, detail and status (`met`, `pending`, `failed`, or `blocked`), or `none` when closed.
+- `cost`: USD sum only when every attributed `work-recorded` turn carries `readingsScope: "turn"`; turns of a case-keyed seat always count for that case, shared seats' turns count only when answering this case alone, and multi-case turns are reported as shared and never split.
 - `links`, only when there are any: the `evidence.refs` of each check's latest `check-observed` fact, as check, kind, id and URL.
 - `time`: the state the case opened in, then each state a batch moved it to, in order, with how long it stayed. A state the case left within the same batch is not shown, and a step that keeps the case in its state adds no row. `+` marks the current state.
 - `repeated`, only when there are any: each step taken more than once, with its count, steps that keep the case in its state included.
 - `children`: case, protocol, state and the role of the first waiting debt of each child, or `none`.
 - `spec`: the case's spec version, and each move to another version with when it happened ([Case moves](trail.md#case-moves)).
 - `fields`: the case's data keys, or `none`.
+- `--data`: includes the full case data map (`data` in JSON and `data` rows in text).
+- `--story`: prints `telar.story/1` ([schema](../design/telar.story.v1.schema.json)), folded to one event per batch with `HH:MM` UTC clock time, passed computed guards in brackets, first decision quoted at 80 characters, and seat updates hidden behind a counted marker. `--story --all` prints every fact on the case.
+- `--fields <a,b>`: selects top-level fields in both text and JSON, refusing unknown fields with `UNKNOWN_FIELD` and a suggestion.
+- `--no-pager`: bypasses the TTY pager (`$TELAR_PAGER`, then `$PAGER`, then `less -FRX`), which otherwise runs only for `--story` and `--data` when stdout is a TTY taller than the screen height.
 
-Hashes and commit ids show their first 12 characters. Times show how long ago they were. `--json` prints the `telar.case/1` document ([schema](../design/telar.case.v1.schema.json)), where every value the text shows is whole: times are ISO-8601 UTC, durations are `durationMs`, and `titleSource` is `fallback`.
+Hashes and commit ids show their first 12 characters. Times show how long ago they were. `--json` prints the `telar.case/1` document ([schema](../design/telar.case.v1.schema.json)) or, with `--story`, `telar.story/1` ([schema](../design/telar.story.v1.schema.json)), where every value the text shows is whole: times are ISO-8601 UTC, durations are `durationMs`, and `titleSource` is `fallback`.
 
 ```json
-{"format":"telar.case/1","case":"c-000002","protocol":"reading","state":"asked","stateSince":"2026-01-01T00:00:00Z","openedAt":"2026-01-01T00:00:00Z","parent":"c-000001","title":"reading of c-000001","titleSource":"fallback","waitingOn":[{"role":"reader","seat":"s-000002","shape":"verdict","since":"2026-01-01T00:00:00Z"}],"links":[],"time":[{"state":"open","from":"2026-01-01T00:00:00Z","durationMs":0,"current":false},{"state":"asked","from":"2026-01-01T00:00:00Z","durationMs":240000,"current":true}],"repeated":[],"children":[],"spec":{"version":"28e0228aa82c0cca030de89a9faf81039be5bcbb723f7c26bcc613baacc07cc9","moves":[]},"fields":[]}
+{"format":"telar.case/1","case":"c-000002","protocol":"reading","state":"asked","stateSince":"2026-01-01T00:00:00Z","openedAt":"2026-01-01T00:00:00Z","parent":"c-000001","title":"reading of c-000001","titleSource":"fallback","waitingOn":[{"role":"reader","seat":"s-000002","shape":"verdict","since":"2026-01-01T00:00:00Z"}],"nextSteps":[{"step":"decide","to":"done","blockedByBound":false,"needs":[{"kind":"answer","detail":"reader verdict","status":"pending"}]}],"cost":{"known":false,"usd":null,"reason":"no work recorded","turns":0,"unknownTurns":0,"sharedTurns":0},"links":[],"time":[{"state":"open","from":"2026-01-01T00:00:00Z","durationMs":0,"current":false},{"state":"asked","from":"2026-01-01T00:00:00Z","durationMs":240000,"current":true}],"repeated":[],"children":[],"spec":{"version":"28e0228aa82c0cca030de89a9faf81039be5bcbb723f7c26bcc613baacc07cc9","moves":[]},"fields":[]}
 ```
 
 An unknown id refuses with `NOT_FOUND`. The fix names the nearest case id on the trail and the instance it read, or `telar status -i <instance>` when the trail has no case:
 
 ```text
-error: no case c-00002 on this trail (case ids look like c-000001) (NOT_FOUND)
+error: no case c-00002 on this trail (case ids have 6 digits) (NOT_FOUND)
   try: telar case c-000002 -i acme
 ```
 
-Refuses with `CASE_NEEDS_HOST` under `TELAR_SEAT`, `NO_TRAIL`, `TRAIL_ERROR`, `REPLAY_ERROR`, `NO_INSTANCE`, or `NO_CONFIG`.
+Refuses with `NOT_FOUND`, `AMBIGUOUS_CASE`, `UNKNOWN_FIELD`, `NO_TRAIL`, `TRAIL_ERROR`, `REPLAY_ERROR`, `NO_INSTANCE`, `NO_CONFIG`, `INVALID_SEAT`, or `SEAT_VIEW_REFUSED`.
 
 ### `telar query`
 

@@ -1,14 +1,21 @@
-use crate::doc::CaseDoc;
+use crate::doc::{CaseDoc, StoryDoc};
 use crate::layout::Layout;
+use core::mem;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use telar_core::world::TimestampMs;
 
 const LABEL_WIDTH: usize = 13;
 const HASH_LENS: [usize; 2] = [40, 64];
 const SHORT_HASH: usize = 12;
-const SUFFIXES: [&str; 2] = ["+", "×"];
+const SUFFIXES: [&str; 3] = ["+", "×", "]"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldError {
+    pub field: String,
+    pub suggestion: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Style {
@@ -53,16 +60,120 @@ pub fn json<T: Serialize>(doc: &T) -> serde_json::Result<String> {
     serde_json::to_string(doc)
 }
 
+pub fn json_fields<T: Serialize>(doc: &T, fields: &[String]) -> Result<String, FieldError> {
+    let value = serde_json::to_value(doc).unwrap_or(Value::Null);
+    let Some(obj) = value.as_object() else {
+        return Ok(value.to_string());
+    };
+    validate_fields(obj, fields)?;
+    let mut picked = Map::new();
+    for field in fields {
+        if let Some(v) = obj.get(field) {
+            picked.insert(field.clone(), v.clone());
+        }
+    }
+    Ok(Value::Object(picked).to_string())
+}
+
+pub fn filter_lines(
+    doc: &Value,
+    lines: Vec<Line>,
+    fields: &[String],
+) -> Result<Vec<Line>, FieldError> {
+    if let Some(obj) = doc.as_object() {
+        validate_fields(obj, fields)?;
+    }
+    let prefixes: Vec<String> = fields.iter().map(|f| format!("/{f}")).collect();
+    let keep = |line: &Line| line.iter().any(|span| span_matches(span, &prefixes));
+    Ok(lines.into_iter().filter(keep).collect())
+}
+
+fn span_matches(span: &Span, prefixes: &[String]) -> bool {
+    span.source.as_deref().is_some_and(|src| {
+        prefixes.iter().any(|p| {
+            src == p
+                || src
+                    .strip_prefix(p.as_str())
+                    .is_some_and(|r| r.starts_with('/'))
+        })
+    })
+}
+
+fn validate_fields(obj: &Map<String, Value>, fields: &[String]) -> Result<(), FieldError> {
+    for field in fields {
+        if !obj.contains_key(field) {
+            let suggestion = suggest(field, obj.keys().map(String::as_str));
+            return Err(FieldError {
+                field: field.clone(),
+                suggestion,
+            });
+        }
+    }
+    Ok(())
+}
+
+#[must_use]
+pub fn suggest<'a>(needle: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let low = needle.to_lowercase();
+    candidates
+        .into_iter()
+        .filter_map(|cand| {
+            let c_low = cand.to_lowercase();
+            let dist = edit_distance(&low, &c_low);
+            let close = dist <= 2 || c_low.starts_with(&low) || low.starts_with(&c_low);
+            close.then_some((dist, cand))
+        })
+        .min_by_key(|(dist, cand)| (*dist, *cand))
+        .map(|(_, cand)| cand.to_owned())
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let (ac, bc): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut prev: Vec<usize> = (0..=bc.len()).collect();
+    let mut curr = vec![0; bc.len().saturating_add(1)];
+    for (i, &ca) in ac.iter().enumerate() {
+        if let Some(slot) = curr.first_mut() {
+            *slot = i.saturating_add(1);
+        }
+        for (j, &cb) in bc.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            let del = prev
+                .get(j.saturating_add(1))
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let ins = curr.get(j).copied().unwrap_or(0).saturating_add(1);
+            let sub = prev.get(j).copied().unwrap_or(0).saturating_add(cost);
+            if let Some(slot) = curr.get_mut(j.saturating_add(1)) {
+                *slot = del.min(ins).min(sub);
+            }
+        }
+        mem::swap(&mut prev, &mut curr);
+    }
+    prev.last().copied().unwrap_or(0)
+}
+
 #[must_use]
 pub fn shown(pointer: &str, value: &Value, now: TimestampMs) -> String {
     match value {
+        Value::String(text) if pointer.starts_with("/events/") && pointer.ends_with("/at") => {
+            clock_hm(text)
+        }
         Value::String(text) => shown_text(text, now),
         Value::Number(_) if pointer.ends_with("/durationMs") => {
             i64::deserialize(value).map_or_else(|_| value.to_string(), duration)
         }
+        Value::Number(num) if pointer == "/cost/usd" => num
+            .as_f64()
+            .map_or_else(|| value.to_string(), |v| format!("${v:.2}")),
         Value::Null => String::from("-"),
         Value::Number(_) | Value::Bool(_) | Value::Array(_) | Value::Object(_) => value.to_string(),
     }
+}
+
+fn clock_hm(text: &str) -> String {
+    text.parse::<Timestamp>()
+        .map_or_else(|_| text.to_owned(), |t| t.strftime("%H:%M").to_string())
 }
 
 fn shown_text(text: &str, now: TimestampMs) -> String {
@@ -146,10 +257,15 @@ impl Writer<'_> {
 }
 
 fn spaced(spans: Line) -> impl Iterator<Item = Span> {
-    spans.into_iter().enumerate().flat_map(|(index, span)| {
-        let joined = index == 0 || SUFFIXES.contains(&span.text.as_str());
-        (!joined).then(|| Span::gap(1)).into_iter().chain([span])
-    })
+    let mut prev_open = false;
+    spans
+        .into_iter()
+        .enumerate()
+        .flat_map(move |(index, span)| {
+            let joined = index == 0 || prev_open || SUFFIXES.contains(&span.text.as_str());
+            prev_open = span.text == "[" || span.text == "(";
+            (!joined).then(|| Span::gap(1)).into_iter().chain([span])
+        })
 }
 
 pub fn case(doc: &CaseDoc, layout: &Layout) -> serde_json::Result<Vec<Line>> {
@@ -162,13 +278,57 @@ pub fn case(doc: &CaseDoc, layout: &Layout) -> serde_json::Result<Vec<Line>> {
     };
     head(&mut w);
     waiting(&mut w);
+    next_steps(&mut w);
+    cost(&mut w);
     links(&mut w);
     time(&mut w);
     repeated(&mut w);
     children(&mut w);
     spec(&mut w);
     fields(&mut w);
+    data(&mut w);
     Ok(w.lines)
+}
+
+pub fn story(doc: &StoryDoc, layout: &Layout) -> serde_json::Result<Vec<Line>> {
+    let value = serde_json::to_value(doc)?;
+    let w = Writer {
+        doc: &value,
+        now: layout.now,
+        label: String::new(),
+        lines: Vec::new(),
+    };
+    let mut lines = Vec::new();
+    for i in 0..w.items("/events") {
+        let mut spans = vec![
+            w.value(&format!("/events/{i}/at"), Style::Dim),
+            Span::gap(2),
+            w.value(&format!("/events/{i}/summary"), Style::Plain),
+        ];
+        for j in 0..w.items(&format!("/events/{i}/guards")) {
+            spans.extend([
+                Span::gap(1),
+                Span::label("["),
+                w.value(&format!("/events/{i}/guards/{j}"), Style::Dim),
+                Span::label("]"),
+            ]);
+        }
+        lines.push(spans);
+    }
+    if doc.hidden_seat_updates > 0 {
+        let suffix = if doc.hidden_seat_updates == 1 {
+            "seat update: --story --all)"
+        } else {
+            "seat updates: --story --all)"
+        };
+        let tail = vec![
+            Span::label("("),
+            w.value("/hiddenSeatUpdates", Style::Dim),
+            Span::label(suffix),
+        ];
+        lines.push(spaced(tail).collect());
+    }
+    Ok(lines)
 }
 
 fn head(w: &mut Writer<'_>) {
@@ -302,4 +462,65 @@ fn fields(w: &mut Writer<'_>) {
             .collect()
     };
     w.row("fields", spans);
+}
+
+fn next_steps(w: &mut Writer<'_>) {
+    let count = w.items("/nextSteps");
+    if count == 0 {
+        w.row("next steps", vec![Span::label("none")]);
+        return;
+    }
+    for i in 0..count {
+        let mut spans = vec![
+            w.value(&format!("/nextSteps/{i}/step"), Style::Plain),
+            Span::label("→"),
+            w.value(&format!("/nextSteps/{i}/to"), Style::State),
+        ];
+        if w.doc.pointer(&format!("/nextSteps/{i}/blockedByBound")) == Some(&Value::Bool(true)) {
+            spans.push(Span::label("blocked"));
+        }
+        for j in 0..w.items(&format!("/nextSteps/{i}/needs")) {
+            spans.extend([
+                Span::label("needs"),
+                w.value(&format!("/nextSteps/{i}/needs/{j}/kind"), Style::Dim),
+                w.value(&format!("/nextSteps/{i}/needs/{j}/detail"), Style::Plain),
+                w.value(&format!("/nextSteps/{i}/needs/{j}/status"), Style::Dim),
+            ]);
+        }
+        w.row("next steps", spans);
+    }
+}
+
+fn cost(w: &mut Writer<'_>) {
+    let mut spans = if w.doc.pointer("/cost/usd").is_some_and(|v| !v.is_null()) {
+        vec![w.value("/cost/usd", Style::Plain)]
+    } else {
+        vec![Span::label("unknown")]
+    };
+    if w.doc.pointer("/cost/reason").is_some_and(|v| !v.is_null()) {
+        spans.push(w.value("/cost/reason", Style::Dim));
+    }
+    w.row("cost", spans);
+}
+
+fn data(w: &mut Writer<'_>) {
+    let Some(map) = w.doc.get("data").and_then(Value::as_object) else {
+        return;
+    };
+    if map.is_empty() {
+        w.row("data", vec![Span::label("none")]);
+        return;
+    }
+    for (index, key) in map.keys().enumerate() {
+        let escaped = key.replace('~', "~0").replace('/', "~1");
+        let key_ptr = format!("/fields/{index}");
+        let val_ptr = format!("/data/{escaped}");
+        w.row(
+            "data",
+            vec![
+                w.value(&key_ptr, Style::Label),
+                w.value(&val_ptr, Style::Plain),
+            ],
+        );
+    }
 }

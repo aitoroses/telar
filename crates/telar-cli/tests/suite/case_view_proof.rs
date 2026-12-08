@@ -198,19 +198,25 @@ mod tests {
     }
 
     #[test]
-    fn text_has_no_later_slice_lines() {
+    fn text_includes_next_steps_and_cost_and_no_later_slice_lines() {
         let home = base("case-proof-scope");
         let text = telar(&home, &["case", "c-000001"]).stdout;
-        for label in ["next steps", "cost", "story", "decisions"] {
+        for label in ["next steps", "cost"] {
+            assert!(
+                text.lines().any(|line| line.starts_with(label)),
+                "missing `{label}` line:\n{text}"
+            );
+        }
+        for label in ["story", "decisions"] {
             assert!(
                 !text.lines().any(|line| line.starts_with(label)),
                 "`{label}` is a later slice:\n{text}"
             );
         }
         let doc = doc(&home, "c-000001");
-        for key in ["cost", "story", "nextSteps"] {
-            assert!(doc.get(key).is_none(), "{key} is a later slice: {doc}");
-        }
+        assert!(doc.get("nextSteps").is_some(), "{doc}");
+        assert!(doc.get("cost").is_some(), "{doc}");
+        assert!(doc.get("story").is_none(), "{doc}");
     }
 
     #[test]
@@ -273,5 +279,85 @@ mod tests {
         assert_eq!(help.code, Some(0));
         assert!(help.stdout.to_lowercase().contains("usage"));
         assert!(!help.stdout.starts_with("bin: "));
+    }
+
+    #[test]
+    fn title_match_fields_data_and_story_work_through_cli() {
+        let home = base("case-proof-s2a");
+        let unique = telar(&home, &["case", "outcome", "--json"]);
+        assert_eq!(unique.code, Some(0), "{}", unique.stdout);
+        let udoc: Value = serde_json::from_str(&unique.stdout).unwrap();
+        assert_eq!(udoc["case"], "c-000001");
+
+        let amb = telar(&home, &["case", "reading"]);
+        assert_eq!(amb.code, Some(1), "{}", amb.stdout);
+        assert!(amb.stdout.contains("AMBIGUOUS_CASE"), "{}", amb.stdout);
+        assert!(
+            amb.stdout.contains("c-000002") && amb.stdout.contains("c-000003"),
+            "{}",
+            amb.stdout
+        );
+
+        let data = telar(&home, &["case", "c-000001", "--data", "--json"]);
+        assert_eq!(data.code, Some(0), "{}", data.stdout);
+        let ddoc: Value = serde_json::from_str(&data.stdout).unwrap();
+        assert!(ddoc["data"].is_object(), "{ddoc}");
+
+        let fields = telar(
+            &home,
+            &["case", "c-000001", "--fields", "case,state", "--json"],
+        );
+        assert_eq!(fields.code, Some(0), "{}", fields.stdout);
+        let fdoc: Value = serde_json::from_str(&fields.stdout).unwrap();
+        assert_eq!(
+            fdoc,
+            serde_json::json!({"case": "c-000001", "state": "open"})
+        );
+
+        let bad_field = telar(&home, &["case", "c-000001", "--fields", "stat"]);
+        assert_eq!(bad_field.code, Some(1), "{}", bad_field.stdout);
+        assert!(
+            bad_field.stdout.contains("UNKNOWN_FIELD") && bad_field.stdout.contains("state"),
+            "{}",
+            bad_field.stdout
+        );
+
+        let story = telar(&home, &["case", "c-000002", "--story", "--json"]);
+        assert_eq!(story.code, Some(0), "{}", story.stdout);
+        let sdoc: Value = serde_json::from_str(&story.stdout).unwrap();
+        assert_eq!(sdoc["format"], "telar.story/1");
+        assert_eq!(sdoc["all"], false);
+    }
+
+    #[test]
+    fn qualifier_conflict_exits_2_and_blind_seat_hides_out_of_view_cases() {
+        let home = base("case-proof-seat-view");
+        let conflict = telar(&home, &["case", "-i", "fixture", "other/c-000001"]);
+        assert_eq!(conflict.code, Some(2), "{}", conflict.stdout);
+
+        let run_seat = |id: &str| {
+            let out = home
+                .telar()
+                .env("TELAR_SEAT", "fixture/s-000002")
+                .args(["case", id])
+                .output()
+                .unwrap();
+            (
+                out.status.code(),
+                String::from_utf8(out.stdout).unwrap().replace(id, "ID"),
+            )
+        };
+        let (c3, s3) = run_seat("c-000003");
+        let (c7, s7) = run_seat("c-000777");
+        assert_eq!(c3, Some(1));
+        assert_eq!(c7, Some(1));
+        assert_eq!(
+            s3, s7,
+            "out-of-view case must read identically to absent case"
+        );
+        assert!(s3.contains("NOT_FOUND"), "{s3}");
+        let (c2, s2) = run_seat("c-000002");
+        assert_eq!(c2, Some(0), "{s2}");
+        assert!(s2.starts_with("ID reading"), "{s2}");
     }
 }

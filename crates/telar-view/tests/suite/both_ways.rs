@@ -1,17 +1,19 @@
 #[cfg(test)]
 mod tests {
-    use serde_json::Value;
+    use serde_json::{Number, Value, json};
     use std::collections::BTreeSet;
     use std::path::Path;
     use telar_core::case::{ReplayedWorld, replay_from_store};
-    use telar_core::protocol::{CaseId, ValidatorRegistry};
-    use telar_core::trail::Fact;
+    use telar_core::protocol::{CaseId, ValidatorRegistry, parse_exact_json};
+    use telar_core::trail::{Entry, Fact, StoredEntry, StoredProvenance};
     use telar_core::world::{GrantIssuer, PowerKind, TimestampMs};
     use telar_powers::files::FilesPower;
     use telar_scenario::fixture::write_trail;
     use telar_store::sqlite::SqliteTrailStore;
-    use telar_view::build::{CaseInputs, case, case_inputs};
-    use telar_view::doc::CaseDoc;
+    use telar_view::build::{
+        CaseInputs, DataMode, StoryMode, case, case_inputs, case_with_data, story,
+    };
+    use telar_view::doc::{CaseDoc, StoryDoc};
     use telar_view::layout::{Layout, Toggle};
     use telar_view::render::{self, Line, Span, shown};
 
@@ -21,6 +23,7 @@ mod tests {
     );
     const OWN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
     const SCHEMA: &str = include_str!("../../../../docs/design/telar.case.v1.schema.json");
+    const STORY_SCHEMA: &str = include_str!("../../../../docs/design/telar.story.v1.schema.json");
 
     fn world(name: &str) -> (ReplayedWorld, TimestampMs) {
         let dir = telar_scratch::scratch(name).unwrap();
@@ -70,8 +73,8 @@ mod tests {
         }
     }
 
-    fn json_only(pointer: &str) -> bool {
-        CaseDoc::JSON_ONLY.iter().any(|pattern| {
+    fn json_only_in(pointer: &str, list: &[&str]) -> bool {
+        list.iter().any(|pattern| {
             let (a, b): (Vec<_>, Vec<_>) =
                 (pattern.split('/').collect(), pointer.split('/').collect());
             a.len() == b.len() && a.iter().zip(&b).all(|(p, s)| *p == "*" || p == s)
@@ -82,8 +85,16 @@ mod tests {
         let value = serde_json::to_value(doc).map_err(|e| e.to_string())?;
         let spans: Vec<&Span> = lines.iter().flatten().collect();
         sources_render_their_values(&value, &spans, now)?;
-        every_leaf_is_shown(&value, &spans)?;
-        labels_are_in_the_vocabulary(&spans)
+        every_leaf_is_shown(&value, &spans, CaseDoc::JSON_ONLY)?;
+        labels_are_in_the_vocabulary(&spans, CaseDoc::LABELS)
+    }
+
+    fn both_ways_story(doc: &StoryDoc, lines: &[Line], now: TimestampMs) -> Result<(), String> {
+        let value = serde_json::to_value(doc).map_err(|e| e.to_string())?;
+        let spans: Vec<&Span> = lines.iter().flatten().collect();
+        sources_render_their_values(&value, &spans, now)?;
+        every_leaf_is_shown(&value, &spans, StoryDoc::JSON_ONLY)?;
+        labels_are_in_the_vocabulary(&spans, StoryDoc::LABELS)
     }
 
     fn sources_render_their_values(
@@ -106,24 +117,28 @@ mod tests {
         Ok(())
     }
 
-    fn every_leaf_is_shown(value: &Value, spans: &[&Span]) -> Result<(), String> {
+    fn every_leaf_is_shown(
+        value: &Value,
+        spans: &[&Span],
+        allowed_only: &[&str],
+    ) -> Result<(), String> {
         let mut all = Vec::new();
         leaves(value, "", &mut all);
         for pointer in all {
             let seen = spans
                 .iter()
                 .any(|span| span.source.as_deref() == Some(pointer.as_str()));
-            if !seen && !json_only(&pointer) {
+            if !seen && !json_only_in(&pointer, allowed_only) {
                 return Err(format!("(b) {pointer} is in the JSON and not in the text"));
             }
         }
         Ok(())
     }
 
-    fn labels_are_in_the_vocabulary(spans: &[&Span]) -> Result<(), String> {
+    fn labels_are_in_the_vocabulary(spans: &[&Span], vocab: &[&str]) -> Result<(), String> {
         for span in spans.iter().filter(|span| span.source.is_none()) {
             let text = span.text.trim();
-            if !text.is_empty() && !CaseDoc::LABELS.contains(&text) {
+            if !text.is_empty() && !vocab.contains(&text) {
                 return Err(format!("(c) label {text:?} is not in the vocabulary"));
             }
         }
@@ -217,6 +232,144 @@ mod tests {
         assert!(
             err.contains("states shown for 1 state-changing batches"),
             "{err}"
+        );
+    }
+
+    fn check_story_both_ways(
+        inp: &CaseInputs,
+        lay: &Layout,
+        required: &BTreeSet<&str>,
+        now: TimestampMs,
+    ) {
+        for mode in [StoryMode::Folded, StoryMode::All] {
+            let sdoc = story(inp, mode);
+            let val = serde_json::to_value(&sdoc).unwrap();
+            let keys: BTreeSet<&str> = val
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(keys, *required, "telar.story/1 keys drift");
+            let slines = render::story(&sdoc, lay).unwrap();
+            both_ways_story(&sdoc, &slines, now).unwrap();
+        }
+    }
+
+    #[test]
+    fn story_doc_and_data_mode_hold_both_ways_and_schema_keys() {
+        let schema: Value = serde_json::from_str(STORY_SCHEMA).unwrap();
+        let required: BTreeSet<&str> = (schema["required"].as_array().unwrap().iter())
+            .map(|k| k.as_str().unwrap())
+            .collect();
+        for name in ["base", "checked", "loop"] {
+            let (world, now) = world(name);
+            let lay = Layout {
+                width: Some(80),
+                color: Toggle::Off,
+                links: Toggle::Off,
+                now,
+            };
+            for id in world.cases().keys() {
+                let inp = inputs(&world, id.as_str(), now);
+                let with_data = case_with_data(&inp, DataMode::WithData);
+                assert!(with_data.data.is_some());
+                both_ways(&with_data, &render::case(&with_data, &lay).unwrap(), now).unwrap();
+                check_story_both_ways(&inp, &lay, &required, now);
+            }
+        }
+    }
+
+    fn work_entry(seq: u64, seat: &str, start: &str, end: &str, evidence: &Value) -> Entry {
+        let payload = json!({
+            "seat_id": seat,
+            "work_id": format!("w-{seq}"),
+            "started_at": start,
+            "ended_at": end,
+            "evidence": evidence,
+        });
+        let offset = i64::try_from(seq).unwrap().saturating_mul(1000);
+        StoredEntry {
+            seq: Some(seq),
+            batch_id: format!("b-{seq:06}"),
+            id: format!("f-{seq:06}"),
+            at_ms: 1_700_000_000_000_i64.saturating_add(offset),
+            spec_version: "a".repeat(64),
+            case_id: None,
+            provenance: StoredProvenance {
+                source: String::from("runner"),
+                r#ref: None,
+                method: String::from("work"),
+            },
+            kind: String::from("work-recorded"),
+            payload: parse_exact_json(&payload.to_string()).unwrap(),
+        }
+        .check()
+        .unwrap()
+    }
+
+    #[test]
+    fn cost_enforces_d23_f5_and_f6_truth_rules() {
+        let (world, now) = world("base");
+        let mut inp = inputs(&world, "c-000002", now);
+        let case_seat = "s-000002";
+        inp.trail.push(work_entry(
+            900,
+            case_seat,
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:01:00Z",
+            &json!({ "readingsScope": "turn", "readings": { "usd": 1.25 } }),
+        ));
+        let doc = case(&inp);
+        assert!(doc.cost.known, "{:?}", doc.cost);
+        assert_eq!(doc.cost.turns, 1);
+        assert_eq!(doc.cost.usd.as_ref().and_then(Number::as_f64), Some(1.25));
+        both_ways(&doc, &lines(&doc, now), now).unwrap();
+
+        inp.trail.push(work_entry(
+            901,
+            case_seat,
+            "2026-01-01T00:02:00Z",
+            "2026-01-01T00:03:00Z",
+            &json!({ "readings": { "usd": 9.99 } }),
+        ));
+        let unknown = case(&inp);
+        assert!(!unknown.cost.known);
+        assert!(unknown.cost.usd.is_none());
+        assert_eq!(unknown.cost.unknown_turns, 1);
+        both_ways(&unknown, &lines(&unknown, now), now).unwrap();
+
+        let mut s_inp = inputs(&world, "c-000001", now);
+        s_inp.trail.push(work_entry(
+            902,
+            "s-000001",
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:01:00Z",
+            &json!({ "readingsScope": "turn", "readings": { "usd": 5.0 } }),
+        ));
+        let ignored = case(&s_inp);
+        assert_eq!(ignored.cost.turns, 0);
+        assert!(ignored.cost.usd.is_none());
+    }
+
+    #[test]
+    fn fields_selection_filters_json_and_text_and_suggests_typos() {
+        let (world, now) = world("checked");
+        let doc = case(&inputs(&world, "c-000001", now));
+        let picked =
+            render::json_fields(&doc, &[String::from("case"), String::from("state")]).unwrap();
+        let val: Value = serde_json::from_str(&picked).unwrap();
+        assert_eq!(val, json!({ "case": "c-000001", "state": "checked" }));
+        let err = render::json_fields(&doc, &[String::from("stat")]).unwrap_err();
+        assert_eq!(err.field, "stat");
+        assert_eq!(err.suggestion.as_deref(), Some("state"));
+        let raw_lines = lines(&doc, now);
+        let doc_val = serde_json::to_value(&doc).unwrap();
+        let filtered = render::filter_lines(&doc_val, raw_lines, &[String::from("state")]).unwrap();
+        let text = render::plain(&filtered);
+        assert!(
+            text.contains("checked") && !text.contains("waiting on"),
+            "{text}"
         );
     }
 }

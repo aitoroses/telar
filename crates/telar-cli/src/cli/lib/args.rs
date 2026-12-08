@@ -169,8 +169,8 @@ pub(super) enum Verb {
         json: bool,
     },
     #[command(
-        about = "Run a query the installation declares (std ships cases, case-story <id>)",
-        after_help = "Examples:\n  telar query cases\n  telar query case-story c-000001\n  telar query --all --json cases"
+        about = "Run a query the installation declares (std ships cases)",
+        after_help = "Examples:\n  telar query cases\n  telar query --all --json cases"
     )]
     Query {
         #[arg(long, help = "Run the query on every registered instance")]
@@ -179,13 +179,37 @@ pub(super) enum Verb {
         query: QueryArgs,
     },
     #[command(
-        about = "Show one case: title, state, what it waits on, links, time, children and spec",
-        after_help = "Examples:\n  telar case c-000001\n  telar case c-000001 --json\n  telar case c-000001 -i guild"
+        about = "Show one case: title, state, what it waits on, next steps, cost, links, time, children and spec",
+        after_help = "Examples:\n  telar case c-000001\n  telar case c-000001 --story\n  telar case c-000001 --data --json"
     )]
     Case {
-        #[arg(value_name = "ID", help = "The case id, such as c-000001")]
-        id: String,
-        #[arg(long, help = "Print the telar.case/1 document")]
+        #[arg(
+            required = true,
+            num_args = 1..,
+            value_name = "QUERY",
+            help = "Case id (<id> or <instance>/<id>) or title words"
+        )]
+        query: Vec<String>,
+        #[arg(long, help = "Show every event of the case, folded per batch")]
+        story: bool,
+        #[arg(
+            long,
+            requires = "story",
+            help = "Show every fact, including seat updates"
+        )]
+        all: bool,
+        #[arg(long, help = "Include every data field")]
+        data: bool,
+        #[arg(
+            long,
+            value_delimiter = ',',
+            value_name = "FIELDS",
+            help = "Select fields for text and JSON"
+        )]
+        fields: Vec<String>,
+        #[arg(long, help = "Do not run a pager")]
+        no_pager: bool,
+        #[arg(long, help = "Print JSON")]
         json: bool,
     },
     #[command(

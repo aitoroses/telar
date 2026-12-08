@@ -1,33 +1,79 @@
-use crate::doc::{CaseDoc, Child, Link, Repeat, SpecDoc, SpecMove, StateTime, Waiting};
+use crate::doc::{
+    CaseDoc, Child, CostDoc, Link, NextNeedDoc, NextStepDoc, Repeat, SpecDoc, SpecMove, StateTime,
+    StoryDoc, StoryEvent, Waiting,
+};
 use core::iter;
 use jiff::Timestamp;
-use std::collections::BTreeMap;
-use telar_core::case::{CaseSnapshot, OpenDebt, ReplayedWorld};
-use telar_core::protocol::CaseId;
-use telar_core::seat::SeatId;
-use telar_core::trail::{BatchId, Entry, Fact};
+use serde_json::Number;
+use std::collections::{BTreeMap, BTreeSet};
+use telar_core::case::{CaseSnapshot, NextStep, OpenDebt, ReplayedWorld};
+use telar_core::protocol::{CaseId, CasesHash, ExactJson};
+use telar_core::seat::{SeatId, SeatKey, SeatRecord};
+use telar_core::trail::{
+    BatchId, CheckMethod, Entry, Fact, OpenOrigin, ReadingsScope, WorkEvidence,
+};
 use telar_core::world::TimestampMs;
+
+const ANSWER_WINDOW_MS: i64 = 60_000;
+const QUOTE_MAX_CHARS: usize = 80;
 
 pub type Owed = (OpenDebt, Option<SeatId>);
 pub type ChildCase = (CaseSnapshot, Option<String>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataMode {
+    Summary,
+    WithData,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoryMode {
+    Folded,
+    All,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaseInputs {
     pub case: CaseSnapshot,
     pub waiting: Vec<Owed>,
+    pub next_steps: Vec<NextStep>,
     pub children: Vec<ChildCase>,
     pub entries: Vec<Entry>,
+    pub trail: Vec<Entry>,
+    pub seats: BTreeMap<SeatId, SeatRecord>,
     pub now: TimestampMs,
 }
 
 #[must_use]
+pub fn fallback_title(snap: &CaseSnapshot) -> String {
+    let protocol = snap.protocol().as_str();
+    snap.parent()
+        .map_or_else(|| protocol.to_owned(), |p| format!("{protocol} of {p}"))
+}
+
+#[must_use]
 pub fn case_inputs(world: &ReplayedWorld, id: &CaseId, now: TimestampMs) -> Option<CaseInputs> {
+    case_inputs_scoped(world, id, None, now)
+}
+
+#[must_use]
+pub fn case_inputs_scoped(
+    world: &ReplayedWorld,
+    id: &CaseId,
+    visible: Option<&BTreeSet<CaseId>>,
+    now: TimestampMs,
+) -> Option<CaseInputs> {
+    if visible.is_some_and(|set| !set.contains(id)) {
+        return None;
+    }
     let case = world.cases().get(id)?.clone();
     let waiting = waiting_debts(world, id)
         .map(|debt| (debt.clone(), seat_of(world, debt)))
         .collect();
     let children = (world.cases().values())
-        .filter(|child| child.parent() == Some(id))
+        .filter(|child| {
+            child.parent() == Some(id) && visible.is_none_or(|set| set.contains(child.id()))
+        })
         .map(|child| {
             let role = waiting_debts(world, child.id()).next();
             (
@@ -40,11 +86,20 @@ pub fn case_inputs(world: &ReplayedWorld, id: &CaseId, now: TimestampMs) -> Opti
         .filter(|entry| entry.fact().case_id() == Some(id))
         .cloned()
         .collect();
+    let trail = (world.entries().iter())
+        .filter(|entry| {
+            visible.is_none_or(|set| entry.fact().case_id().is_none_or(|cid| set.contains(cid)))
+        })
+        .cloned()
+        .collect();
     Some(CaseInputs {
         case,
         waiting,
+        next_steps: world.next_steps(id).to_vec(),
         children,
         entries,
+        trail,
+        seats: world.seats().clone(),
         now,
     })
 }
@@ -70,30 +125,399 @@ pub fn iso(at: TimestampMs) -> String {
 
 #[must_use]
 pub fn case(inputs: &CaseInputs) -> CaseDoc {
+    case_with_data(inputs, DataMode::Summary)
+}
+
+#[must_use]
+pub fn case_with_data(inputs: &CaseInputs, mode: DataMode) -> CaseDoc {
     let snap = &inputs.case;
     let time = time(inputs);
     let state_since = time.last().map_or_else(String::new, |row| row.from.clone());
     let protocol = snap.protocol().as_str().to_owned();
     let parent = snap.parent().map(|p| p.as_str().to_owned());
+    let data = (mode == DataMode::WithData).then(|| {
+        snap.data()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_value()))
+            .collect()
+    });
     CaseDoc {
         format: CaseDoc::FORMAT,
         case: snap.id().as_str().to_owned(),
         state: snap.state().as_str().to_owned(),
         opened_at: iso(opened_at(inputs)),
-        title: parent
-            .as_ref()
-            .map_or_else(|| protocol.clone(), |p| format!("{protocol} of {p}")),
+        title: fallback_title(snap),
         title_source: "fallback",
         waiting_on: waiting(inputs, &state_since),
+        next_steps: next_steps(&inputs.next_steps),
+        cost: cost(snap.id(), &inputs.trail, &inputs.seats),
         links: links(&inputs.entries),
         repeated: repeated(&inputs.entries),
         children: children(inputs),
         spec: spec(inputs),
         fields: snap.data().keys().cloned().collect(),
+        data,
         protocol,
         parent,
         state_since,
         time,
+    }
+}
+
+fn next_steps(steps: &[NextStep]) -> Vec<NextStepDoc> {
+    steps
+        .iter()
+        .map(|s| NextStepDoc {
+            step: s.step.as_str().to_owned(),
+            to: s.to.as_str().to_owned(),
+            blocked_by_bound: s.blocked_by_bound,
+            needs: s
+                .needs
+                .iter()
+                .map(|n| NextNeedDoc {
+                    kind: n.kind.to_owned(),
+                    detail: n.detail.clone(),
+                    status: n.status.as_str().to_owned(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+enum TurnOwner {
+    Owned,
+    Shared,
+    Other,
+}
+
+fn turn_owner(
+    id: &CaseId,
+    trail: &[Entry],
+    seats: &BTreeMap<SeatId, SeatRecord>,
+    seat_id: &SeatId,
+    window: (&str, &str),
+) -> TurnOwner {
+    if let Some(SeatKey::Case { case_id }) = seats.get(seat_id).map(SeatRecord::binding) {
+        return if case_id == id {
+            TurnOwner::Owned
+        } else {
+            TurnOwner::Other
+        };
+    }
+    let cases = answered_cases(trail, seat_id, window.0, window.1);
+    if !cases.contains(id) {
+        TurnOwner::Other
+    } else if cases.len() == 1 {
+        TurnOwner::Owned
+    } else {
+        TurnOwner::Shared
+    }
+}
+
+fn cost(id: &CaseId, trail: &[Entry], seats: &BTreeMap<SeatId, SeatRecord>) -> CostDoc {
+    let (mut turns, mut unknown_turns, mut shared_turns, mut usd_sum) =
+        (0_usize, 0_usize, 0_usize, 0.0_f64);
+    for entry in trail {
+        let Fact::WorkRecorded { seat_id, work } = entry.fact() else {
+            continue;
+        };
+        let window = (work.started_at.as_str(), work.ended_at.as_str());
+        match turn_owner(id, trail, seats, seat_id, window) {
+            TurnOwner::Other => {}
+            TurnOwner::Shared => shared_turns = shared_turns.saturating_add(1),
+            TurnOwner::Owned => {
+                turns = turns.saturating_add(1);
+                match work_turn_usd(work.evidence.as_ref()) {
+                    Some(v) => usd_sum += v,
+                    None => unknown_turns = unknown_turns.saturating_add(1),
+                }
+            }
+        }
+    }
+    finish_cost(turns, unknown_turns, shared_turns, usd_sum)
+}
+
+fn answered_cases(trail: &[Entry], seat: &SeatId, start: &str, end: &str) -> BTreeSet<CaseId> {
+    let (Ok(s), Ok(e)) = (start.parse::<Timestamp>(), end.parse::<Timestamp>()) else {
+        return BTreeSet::new();
+    };
+    let (lo, hi) = (
+        s.as_millisecond(),
+        e.as_millisecond().saturating_add(ANSWER_WINDOW_MS),
+    );
+    trail
+        .iter()
+        .filter_map(|entry| {
+            let Fact::AnswerRecorded {
+                case_id, seat_id, ..
+            } = entry.fact()
+            else {
+                return None;
+            };
+            let at = entry.at().as_i64();
+            (seat_id == seat && at >= lo && at <= hi).then(|| case_id.clone())
+        })
+        .collect()
+}
+
+fn work_turn_usd(evidence: Option<&WorkEvidence>) -> Option<f64> {
+    let ev = evidence?;
+    (ev.readings_scope == Some(ReadingsScope::Work)).then_some(())?;
+    ev.readings
+        .iter()
+        .find(|(k, _)| k.as_str() == "usd")
+        .map(|(_, num)| num.as_f64())
+}
+
+fn finish_cost(turns: usize, unknown_turns: usize, shared_turns: usize, usd_sum: f64) -> CostDoc {
+    if turns > 0 && unknown_turns == 0 {
+        return CostDoc {
+            known: true,
+            usd: Number::from_f64(usd_sum),
+            reason: None,
+            turns,
+            unknown_turns,
+            shared_turns,
+        };
+    }
+    let reason = if unknown_turns > 0 {
+        format!("{unknown_turns} turns without per-turn readings")
+    } else if shared_turns > 0 {
+        format!("{shared_turns} turns shared with other cases, not split")
+    } else {
+        String::from("no work recorded")
+    };
+    CostDoc {
+        known: false,
+        usd: None,
+        reason: Some(reason),
+        turns,
+        unknown_turns,
+        shared_turns,
+    }
+}
+
+#[must_use]
+pub fn story(inputs: &CaseInputs, mode: StoryMode) -> StoryDoc {
+    let id = inputs.case.id();
+    let case_entries: Vec<&Entry> = inputs
+        .trail
+        .iter()
+        .filter(|entry| entry_belongs_to_case(entry, id, &inputs.seats))
+        .collect();
+    if mode == StoryMode::All {
+        let events = case_entries
+            .into_iter()
+            .map(|e| StoryEvent {
+                batch: e.batch_id().as_str().to_owned(),
+                at: iso(e.at()),
+                summary: single_fact_summary(e.fact()),
+                guards: Vec::new(),
+            })
+            .collect();
+        return StoryDoc {
+            format: StoryDoc::FORMAT,
+            case: id.as_str().to_owned(),
+            all: true,
+            hidden_seat_updates: 0,
+            events,
+        };
+    }
+    fold_story(id, &case_entries)
+}
+
+fn entry_belongs_to_case(entry: &Entry, id: &CaseId, seats: &BTreeMap<SeatId, SeatRecord>) -> bool {
+    if entry.fact().case_id() == Some(id) {
+        return true;
+    }
+    matches!(
+        entry.fact(),
+        Fact::SeatClosed { seat_id }
+            if matches!(seats.get(seat_id).map(SeatRecord::binding), Some(SeatKey::Case { case_id }) if case_id == id)
+    )
+}
+
+fn fold_story(id: &CaseId, entries: &[&Entry]) -> StoryDoc {
+    let mut events = Vec::new();
+    let mut hidden_seat_updates = 0_usize;
+    for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
+        if batch
+            .iter()
+            .all(|e| matches!(e.fact(), Fact::SeatBound { .. } | Fact::SeatClosed { .. }))
+        {
+            hidden_seat_updates = hidden_seat_updates.saturating_add(batch.len());
+            continue;
+        }
+        if let Some(first) = batch.first() {
+            let (summary, guards) = summarize_batch(batch);
+            events.push(StoryEvent {
+                batch: first.batch_id().as_str().to_owned(),
+                at: iso(first.at()),
+                summary,
+                guards,
+            });
+        }
+    }
+    StoryDoc {
+        format: StoryDoc::FORMAT,
+        case: id.as_str().to_owned(),
+        all: false,
+        hidden_seat_updates,
+        events,
+    }
+}
+
+fn summarize_batch(batch: &[&Entry]) -> (String, Vec<String>) {
+    let (mut parts, mut steps, mut guards, mut ended, mut fields) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for entry in batch {
+        let fact = entry.fact();
+        if let Fact::CaseDataRecorded { field, .. } = fact {
+            fields.push(field.as_str());
+        } else if let Fact::ChildEnded {
+            child_case_id,
+            outcome,
+            ..
+        } = fact
+        {
+            ended.push(format!("{child_case_id} {}", outcome.as_str()));
+        } else if let Fact::StepTaken { to, .. } = fact {
+            steps.push(to.as_str());
+        } else if let Fact::CheckObserved {
+            check,
+            ok,
+            hint,
+            method: CheckMethod::Computed { .. },
+            ..
+        } = fact
+        {
+            if *ok {
+                guards.push(hint.clone().unwrap_or_else(|| format!("{check} ok")));
+            }
+        } else if matches!(fact, Fact::SeatBound { .. } | Fact::SeatClosed { .. })
+            || matches!(fact, Fact::CaseClosed { state, .. } if steps.last() == Some(&state.as_str()))
+        {
+        } else {
+            parts.push(single_fact_summary(fact));
+        }
+    }
+    if !ended.is_empty() {
+        parts.push(format!("children ended: {}", ended.join(", ")));
+    }
+    if parts.is_empty() && !fields.is_empty() {
+        parts.push(format!("updated {}", fields.join(", ")));
+    }
+    let mut line = parts.join(" · ");
+    for to in steps {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str("→ ");
+        line.push_str(to);
+    }
+    (line, guards)
+}
+
+fn single_fact_summary(fact: &Fact) -> String {
+    if let Some(s) = core_fact_summary(fact) {
+        return s;
+    }
+    if let Fact::CaseDataRecorded { field, .. } = fact {
+        return format!("set {field}");
+    }
+    if let Fact::ChildEnded {
+        child_case_id,
+        outcome,
+        ..
+    } = fact
+    {
+        return format!("child {child_case_id} {}", outcome.as_str());
+    }
+    if let Fact::SeatBound { seat_id, role, .. } = fact {
+        return format!("seat {seat_id} bound as {role}");
+    }
+    if let Fact::SeatClosed { seat_id } = fact {
+        return format!("seat {seat_id} closed");
+    }
+    if let Fact::CaseMoved { from, to, .. } = fact {
+        let short = |h: &CasesHash| h.as_str().chars().take(12).collect::<String>();
+        return format!("spec moved {} → {}", short(from), short(to));
+    }
+    if let Fact::CaseCancelled { reason, .. } = fact {
+        return format!("cancelled: {reason}");
+    }
+    fact.kind_str().to_owned()
+}
+
+fn core_fact_summary(fact: &Fact) -> Option<String> {
+    if let Fact::CaseOpened {
+        protocol,
+        parent,
+        origin,
+        ..
+    } = fact
+    {
+        let text = match origin {
+            OpenOrigin::ChildEffect {
+                parent_case_id,
+                parent_step,
+            } => {
+                format!("opened {protocol} by step {parent_step} on {parent_case_id}")
+            }
+            OpenOrigin::Source(ev) => {
+                format!("opened {protocol} by source {} key {}", ev.instance, ev.key)
+            }
+            OpenOrigin::External | OpenOrigin::AckMissed { .. } => parent.as_ref().map_or_else(
+                || format!("opened {protocol}"),
+                |p| format!("opened {protocol} under {p}"),
+            ),
+        };
+        return Some(text);
+    }
+    if let Fact::AnswerRecorded {
+        role,
+        seat_id,
+        shape,
+        payload,
+        ..
+    } = fact
+    {
+        let quote =
+            first_decision(payload).map_or_else(String::new, |q| format!(": \"{}\"", cut_80(q)));
+        return Some(format!(
+            "{role} {seat_id} answered {}{quote}",
+            shape.as_str()
+        ));
+    }
+    if let Fact::CheckObserved { check, ok, .. } = fact {
+        return Some(format!("{check} {}", if *ok { "ok" } else { "failed" }));
+    }
+    if let Fact::StepTaken { step, from, to, .. } = fact {
+        return Some(format!("step {step}: {from} → {to}"));
+    }
+    if let Fact::CaseClosed { state, .. } = fact {
+        return Some(format!("closed {state}"));
+    }
+    None
+}
+
+fn first_decision(payload: &BTreeMap<String, ExactJson>) -> Option<&str> {
+    let ExactJson::Array(items) = payload.get("decisions")? else {
+        return None;
+    };
+    let first = items.first()?;
+    first
+        .as_str()
+        .or_else(|| first.get("decision").and_then(ExactJson::as_str))
+}
+
+fn cut_80(text: &str) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(QUOTE_MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
     }
 }
 

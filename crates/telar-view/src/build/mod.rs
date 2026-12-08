@@ -1,3 +1,6 @@
 mod lib;
 
-pub use self::lib::{CaseInputs, ChildCase, Owed, case, case_inputs, iso};
+pub use self::lib::{
+    CaseInputs, ChildCase, DataMode, Owed, StoryMode, case, case_inputs, case_inputs_scoped,
+    case_with_data, fallback_title, iso, story,
+};

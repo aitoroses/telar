@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://telar.dev/schemas/telar.story.v1.schema.json",
+  "title": "telar.story/1",
+  "description": "One case's history, printed by telar case <id> --story --json. The text view is a pure render of this document.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "case", "all", "hiddenSeatUpdates", "events"],
+  "properties": {
+    "format": { "const": "telar.story/1" },
+    "case": { "$ref": "#/$defs/caseId" },
+    "all": { "type": "boolean" },
+    "hiddenSeatUpdates": { "type": "integer", "minimum": 0 },
+    "events": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["batch", "at", "summary"],
+        "properties": {
+          "batch": { "$ref": "#/$defs/nonEmptyString" },
+          "at": { "$ref": "#/$defs/utc" },
+          "summary": { "type": "string" },
+          "guards": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/nonEmptyString" }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "nonEmptyString": { "type": "string", "minLength": 1 },
+    "caseId": { "type": "string", "minLength": 1 },
+    "utc": {
+      "description": "ISO-8601 UTC, such as 2026-01-01T00:00:00Z.",
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    }
+  }
+}

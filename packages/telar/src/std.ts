@@ -112,14 +112,7 @@ export {
   type InstanceCaseParams,
 } from "./std/observe-instance-case.js";
 export { planProtocol } from "./std/plan.js";
-export {
-  CaseSpendRow,
-  CaseStoryRow,
-  CasesRow,
-  caseSpend,
-  caseStory,
-  cases,
-} from "./std/queries.js";
+export { CasesRow, cases } from "./std/queries.js";
 export { readingProtocol, verdictContract, type BlindReaderSpec } from "./std/reading.js";
 export {
   SCHEDULE_SOURCE_ID,

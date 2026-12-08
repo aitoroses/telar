@@ -1,102 +1,485 @@
 use super::Streams;
 use super::args::Format;
-use super::context::Context;
-use super::home::{CliEnv, Links, Terminal};
+use super::context::{Context, seat_address};
+use super::home::{CliEnv, InstallationHome, Links, RegisteredEntry, Terminal};
 use super::host::mint_clock_power;
 use super::query::open_readonly_store;
 use super::refusal::cli_refusal;
 use super::{default_evaluators, default_validators};
 use anstream::{AutoStream, ColorChoice};
 use anstyle::{AnsiColor, Style as Ansi};
+use serde::Serialize;
+use std::collections::BTreeSet;
 use std::io::{self, Write};
-use telar_core::case::{Refusal, ReplayedWorld, replay_from_store_with};
-use telar_core::protocol::CaseId;
-use telar_core::world::{Clock, TimestampMs};
-use telar_powers::process::ExitCode;
-use telar_view::build::{case, case_inputs};
+use telar_core::case::{
+    CasePhase, CaseSnapshot, Refusal, ReplayError, ReplayedWorld, replay_from_store_with,
+    replay_view_from_store_with,
+};
+use telar_core::protocol::{CaseId, is_valid_instance_name};
+use telar_core::seat::{Principal, SeatId};
+use telar_core::trail::Fact;
+use telar_core::world::{AllowedCommand, Clock, GrantIssuer, PowerKind, TimestampMs};
+use telar_powers::process::{CommandRequest, ExitCode, ProcessPower};
+use telar_view::build::{
+    CaseInputs, DataMode, StoryMode, case_inputs_scoped, case_with_data, fallback_title, story,
+};
 use telar_view::layout::{Layout, Toggle};
-use telar_view::render::{self, Line, Style};
+use telar_view::render::{self, FieldError, Line, Style};
+
+const MAX_CANDIDATES: usize = 10;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CaseMode {
+    Summary,
+    Data,
+    Story(StoryMode),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PagerMode {
+    Auto,
+    Never,
+}
+
+pub(super) struct CaseCmd {
+    pub(super) query: Vec<String>,
+    pub(super) mode: CaseMode,
+    pub(super) fields: Vec<String>,
+    pub(super) pager: PagerMode,
+    pub(super) format: Format,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeKind {
+    Single,
+    Multi,
+}
+
+struct Loaded {
+    instance: String,
+    world: ReplayedWorld,
+    visible: Option<BTreeSet<CaseId>>,
+}
+
+type Qualified<'a> = (&'a str, Vec<String>);
+type Hit<'a> = (usize, &'a CaseSnapshot, i64);
+
+pub(super) fn qualifier_conflict(query: &[String], flag_instance: &str) -> Result<(), String> {
+    match split_qualifier(query) {
+        Some((inst, _)) if inst != flag_instance => Err(format!(
+            "instance qualifier {inst:?} disagrees with -i {flag_instance:?}"
+        )),
+        Some(_) | None => Ok(()),
+    }
+}
+
+fn split_qualifier(query: &[String]) -> Option<Qualified<'_>> {
+    let (inst, rest) = query.first()?.split_once('/')?;
+    is_valid_instance_name(inst).then(|| {
+        let head = (!rest.is_empty()).then(|| rest.to_owned());
+        (
+            inst,
+            head.into_iter()
+                .chain(query.iter().skip(1).cloned())
+                .collect(),
+        )
+    })
+}
 
 pub(super) fn cmd_case<O: Write, E: Write>(
-    raw: &str,
-    format: Format,
+    cmd: &CaseCmd,
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let (world, instance) = match load(cli_env) {
-        Ok(loaded) => loaded,
+    let (query, env) = match split_qualifier(&cmd.query) {
+        Some((inst, rest)) => {
+            let mut next = cli_env.clone();
+            next.explicit_instance = Some(inst.to_owned());
+            (rest, next)
+        }
+        None => (cmd.query.clone(), cli_env.clone()),
+    };
+    let (inputs, now) = match resolve_case(&query, &env) {
+        Ok(found) => found,
         Err(refusal) => return streams.refused(&refusal),
     };
-    let now = now();
-    let inputs = CaseId::new(raw)
-        .ok()
-        .and_then(|id| case_inputs(&world, &id, now));
-    let Some(inputs) = inputs else {
-        return streams.refused(&not_found(raw, &world, &instance));
-    };
-    let doc = case(&inputs);
-    match format {
-        Format::Json => writeln!(
-            streams.out,
-            "{}",
-            render::json(&doc).map_err(io::Error::other)?
-        )?,
-        Format::Text => {
-            let lines =
-                render::case(&doc, &layout(cli_env.terminal, now)).map_err(io::Error::other)?;
-            emit(&lines, cli_env.terminal, streams.out)?;
-        }
-    }
-    Ok(ExitCode::SUCCESS)
+    emit_case(cmd, &inputs, now, &env.terminal, streams)
 }
 
 pub(super) fn now() -> TimestampMs {
     mint_clock_power().map_or(TimestampMs::new(0), |clock| clock.now_utc_ms())
 }
 
-fn load(cli_env: &CliEnv) -> Result<(ReplayedWorld, String), Refusal> {
-    let context = Context::resolve(cli_env)?;
-    if context.seat().is_some() {
-        return Err(cli_refusal(
-            "CASE_NEEDS_HOST",
-            "telar case shows a whole case, and a seat sees only its own view",
-            "Run telar show for this seat's view, or telar case without TELAR_SEAT.",
-        ));
+fn resolve_case(query: &[String], cli_env: &CliEnv) -> Result<(CaseInputs, TimestampMs), Refusal> {
+    let now = now();
+    match Context::resolve(cli_env) {
+        Ok(ctx) => pick(
+            &[load_context(&ctx, cli_env)?],
+            query,
+            now,
+            ScopeKind::Single,
+        ),
+        Err(r)
+            if r.code() == "NO_INSTANCE"
+                && cli_env.explicit_instance.is_none()
+                && cli_env.telar_seat.is_none() =>
+        {
+            let loaded = load_all(cli_env)?;
+            if loaded.is_empty() {
+                return Err(r);
+            }
+            pick(&loaded, query, now, ScopeKind::Multi)
+        }
+        Err(r) => Err(r),
     }
+}
+
+fn load_context(context: &Context, cli_env: &CliEnv) -> Result<Loaded, Refusal> {
+    let instance = context.instance()?;
     let store = open_readonly_store(&context.home(cli_env)?).map_err(|(code, message)| {
         cli_refusal(code, message, "Run telar host once to create the trail.")
     })?;
-    let world = replay_from_store_with(&store, &default_validators(), &mut default_evaluators())
-        .map_err(|err| {
+    let replay_err = |err: ReplayError| {
+        cli_refusal(
+            "REPLAY_ERROR",
+            err.to_string(),
+            "Run telar replay to see where the trail breaks.",
+        )
+    };
+    if let Some(addr) = seat_address(cli_env)? {
+        let seat = SeatId::new(&addr.seat).map_err(|e| {
             cli_refusal(
-                "REPLAY_ERROR",
-                err.to_string(),
-                "Run telar replay to see where the trail breaks.",
+                "INVALID_SEAT",
+                e.to_string(),
+                "Set TELAR_SEAT=<instance>/<seat>.",
             )
         })?;
-    Ok((world, context.instance()?))
+        let (world, snap) = replay_view_from_store_with(
+            &store,
+            &default_validators(),
+            &mut default_evaluators(),
+            &Principal::Seat(seat),
+        )
+        .map_err(replay_err)?;
+        let visible = snap.scope().visible().clone();
+        return Ok(Loaded {
+            instance,
+            world,
+            visible: Some(visible),
+        });
+    }
+    let world = replay_from_store_with(&store, &default_validators(), &mut default_evaluators())
+        .map_err(replay_err)?;
+    Ok(Loaded {
+        instance,
+        world,
+        visible: None,
+    })
 }
 
-fn not_found(raw: &str, world: &ReplayedWorld, instance: &str) -> Refusal {
-    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
-    let wanted = digits.parse::<u64>().ok();
-    let number = |id: &CaseId| id.as_str().trim_start_matches("c-").parse::<u64>().ok();
-    let nearest = (world.cases().keys()).min_by_key(|id| {
-        wanted
-            .zip(number(id))
-            .map_or(u64::MAX, |(a, b)| a.abs_diff(b))
+fn load_all(cli_env: &CliEnv) -> Result<Vec<Loaded>, Refusal> {
+    let entries = InstallationHome::list_registered(cli_env)
+        .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check HOME and the XDG directories."))?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| {
+            let RegisteredEntry::Valid(reg) = entry else {
+                return None;
+            };
+            let store = reg
+                .home
+                .probe_trail()
+                .ok()?
+                .then(|| open_readonly_store(&reg.home).ok())??;
+            let world =
+                replay_from_store_with(&store, &default_validators(), &mut default_evaluators())
+                    .ok()?;
+            Some(Loaded {
+                instance: reg.home.name,
+                world,
+                visible: None,
+            })
+        })
+        .collect())
+}
+
+fn pick(
+    loaded: &[Loaded],
+    query: &[String],
+    now: TimestampMs,
+    scope: ScopeKind,
+) -> Result<(CaseInputs, TimestampMs), Refusal> {
+    let mut hits: Vec<Hit<'_>> = loaded
+        .iter()
+        .enumerate()
+        .flat_map(|(i, item)| {
+            match_cases(item, query)
+                .into_iter()
+                .map(move |(s, at)| (i, s, at))
+        })
+        .collect();
+    hits.sort_by(|(ia, a, ta), (ib, b, tb)| {
+        let open = |s: &CaseSnapshot| s.phase() == CasePhase::Open;
+        open(b)
+            .cmp(&open(a))
+            .then_with(|| tb.cmp(ta))
+            .then_with(|| {
+                loaded
+                    .get(*ia)
+                    .map(|l| &l.instance)
+                    .cmp(&loaded.get(*ib).map(|l| &l.instance))
+            })
+            .then_with(|| b.id().cmp(a.id()))
     });
+    match hits.as_slice() {
+        [] => Err(not_found(query, loaded, scope)),
+        [(idx, snap, _)] => loaded
+            .get(*idx)
+            .and_then(|item| case_inputs_scoped(&item.world, snap.id(), item.visible.as_ref(), now))
+            .map(|inputs| (inputs, now))
+            .ok_or_else(|| not_found(query, loaded, scope)),
+        many => Err(ambiguous(query, loaded, many, scope)),
+    }
+}
+
+fn match_cases<'a>(loaded: &'a Loaded, query: &[String]) -> Vec<(&'a CaseSnapshot, i64)> {
+    let vis = |id: &CaseId| loaded.visible.as_ref().is_none_or(|s| s.contains(id));
+    let opened = |id: &CaseId| {
+        loaded
+            .world
+            .entries()
+            .iter()
+            .find(|e| matches!(e.fact(), Fact::CaseOpened { case_id, .. } if case_id == id))
+            .map_or(0, |e| e.at().as_i64())
+    };
+    if let [single] = query
+        && let Ok(id) = CaseId::new(single)
+        && let Some(snap) = loaded.world.cases().get(&id).filter(|_| vis(&id))
+    {
+        return vec![(snap, opened(&id))];
+    }
+    let words: Vec<String> = query
+        .iter()
+        .flat_map(|s| s.split_whitespace())
+        .map(str::to_lowercase)
+        .collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    loaded
+        .world
+        .cases()
+        .values()
+        .filter(|s| {
+            vis(s.id()) && {
+                let low = fallback_title(s).to_lowercase();
+                words.iter().all(|w| low.contains(w.as_str()))
+            }
+        })
+        .map(|s| (s, opened(s.id())))
+        .collect()
+}
+
+fn ambiguous(query: &[String], loaded: &[Loaded], hits: &[Hit<'_>], scope: ScopeKind) -> Refusal {
+    let label = |idx: usize, id: &CaseId| match (scope, loaded.get(idx)) {
+        (ScopeKind::Multi, Some(l)) => format!("{}/{}", l.instance, id.as_str()),
+        _ => id.as_str().to_owned(),
+    };
+    let rows: Vec<String> = hits
+        .iter()
+        .take(MAX_CANDIDATES)
+        .map(|(i, s, _)| {
+            format!(
+                "  {}  {}  {}",
+                label(*i, s.id()),
+                s.state(),
+                fallback_title(s)
+            )
+        })
+        .collect();
+    let first = hits
+        .first()
+        .map_or_else(String::new, |(i, s, _)| label(*i, s.id()));
     cli_refusal(
-        "NOT_FOUND",
-        format!("no case {raw} on this trail (case ids look like c-000001)"),
-        nearest.map_or_else(
-            || format!("telar status -i {instance}"),
-            |id| format!("telar case {} -i {instance}", id.as_str()),
+        "AMBIGUOUS_CASE",
+        format!(
+            "multiple cases match {:?}:\n{}",
+            query.join(" "),
+            rows.join("\n")
         ),
+        format!("telar case {first}"),
     )
 }
 
-fn layout(terminal: Terminal, now: TimestampMs) -> Layout {
+fn not_found(query: &[String], loaded: &[Loaded], scope: ScopeKind) -> Refusal {
+    let raw = query.join(" ");
+    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+    let wanted = (!digits.is_empty() && raw.starts_with("c-"))
+        .then(|| digits.parse::<u64>().ok())
+        .flatten();
+    let cases: Vec<(&str, &CaseSnapshot)> = loaded
+        .iter()
+        .flat_map(|l| {
+            l.world
+                .cases()
+                .values()
+                .filter(|s| l.visible.as_ref().is_none_or(|v| v.contains(s.id())))
+                .map(move |s| (l.instance.as_str(), s))
+        })
+        .collect();
+    let fmt_id = |inst: &str, id: &CaseId| match scope {
+        ScopeKind::Single => format!("telar case {} -i {inst}", id.as_str()),
+        ScopeKind::Multi => format!("telar case {inst}/{}", id.as_str()),
+    };
+    let fix = wanted
+        .and_then(|w| {
+            let num = |id: &CaseId| id.as_str().trim_start_matches("c-").parse::<u64>().ok();
+            cases
+                .iter()
+                .min_by_key(|(_, s)| num(s.id()).map_or(u64::MAX, |n| w.abs_diff(n)))
+        })
+        .map(|(inst, s)| fmt_id(inst, s.id()))
+        .or_else(|| {
+            let titles: Vec<_> = cases
+                .iter()
+                .map(|(i, s)| (fallback_title(s), *i, s.id()))
+                .collect();
+            let best = render::suggest(&raw, titles.iter().map(|(t, _, _)| t.as_str()))?;
+            titles
+                .iter()
+                .find(|(t, _, _)| t == &best)
+                .map(|(_, i, id)| fmt_id(i, id))
+        })
+        .unwrap_or_else(|| match loaded.first() {
+            Some(l) if scope == ScopeKind::Single => format!("telar status -i {}", l.instance),
+            _ => String::from("telar status"),
+        });
+    cli_refusal(
+        "NOT_FOUND",
+        format!("no case {raw} on this trail (case ids have 6 digits)"),
+        fix,
+    )
+}
+
+fn emit_case<O: Write, E: Write>(
+    cmd: &CaseCmd,
+    inputs: &CaseInputs,
+    now: TimestampMs,
+    terminal: &Terminal,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    let lay = layout(terminal, now);
+    let prep = match cmd.mode {
+        CaseMode::Story(mode) => {
+            let doc = story(inputs, mode);
+            prepare(&doc, &cmd.fields, cmd.format, || render::story(&doc, &lay))
+        }
+        CaseMode::Summary | CaseMode::Data => {
+            let dm = if cmd.mode == CaseMode::Data {
+                DataMode::WithData
+            } else {
+                DataMode::Summary
+            };
+            let doc = case_with_data(inputs, dm);
+            prepare(&doc, &cmd.fields, cmd.format, || render::case(&doc, &lay))
+        }
+    }
+    .map_err(io::Error::other)?;
+    match prep {
+        Err(err) => streams.refused(&field_refusal(cmd, &err)),
+        Ok(Prepared::Json(text)) => {
+            writeln!(streams.out, "{text}")?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Ok(Prepared::Text(lines)) => emit_lines(&lines, cmd, terminal, streams.out),
+    }
+}
+
+enum Prepared {
+    Json(String),
+    Text(Vec<Line>),
+}
+
+fn prepare<T: Serialize>(
+    doc: &T,
+    fields: &[String],
+    format: Format,
+    render_fn: impl FnOnce() -> serde_json::Result<Vec<Line>>,
+) -> serde_json::Result<Result<Prepared, FieldError>> {
+    if format == Format::Json {
+        return Ok(if fields.is_empty() {
+            Ok(Prepared::Json(render::json(doc)?))
+        } else {
+            render::json_fields(doc, fields).map(Prepared::Json)
+        });
+    }
+    let raw = render_fn()?;
+    if fields.is_empty() {
+        return Ok(Ok(Prepared::Text(raw)));
+    }
+    let value = serde_json::to_value(doc)?;
+    Ok(render::filter_lines(&value, raw, fields).map(Prepared::Text))
+}
+
+fn field_refusal(cmd: &CaseCmd, err: &FieldError) -> Refusal {
+    let fix = err.suggestion.as_ref().map_or_else(
+        || String::from("telar case --help"),
+        |s| format!("telar case {} --fields {s}", cmd.query.join(" ")),
+    );
+    cli_refusal(
+        "UNKNOWN_FIELD",
+        format!("unknown field {:?}", err.field),
+        fix,
+    )
+}
+
+fn emit_lines(
+    lines: &[Line],
+    cmd: &CaseCmd,
+    terminal: &Terminal,
+    out: &mut impl Write,
+) -> io::Result<ExitCode> {
+    let full = matches!(cmd.mode, CaseMode::Story(_) | CaseMode::Data);
+    let tall = terminal
+        .height
+        .is_some_and(|h| lines.len() > usize::from(h));
+    if full && terminal.tty && cmd.pager == PagerMode::Auto && tall {
+        let mut buf = Vec::new();
+        emit(lines, terminal, &mut buf)?;
+        if let Ok(text) = String::from_utf8(buf)
+            && run_pager(terminal.pager.as_deref(), text).is_ok()
+        {
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+    emit(lines, terminal, out)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_pager(configured: Option<&str>, text: String) -> Result<ExitCode, String> {
+    let parts: Vec<String> = configured
+        .into_iter()
+        .flat_map(str::split_whitespace)
+        .map(ToOwned::to_owned)
+        .collect();
+    let (exe, args) = match parts.split_first() {
+        Some((exe, rest)) => (exe.clone(), rest.to_vec()),
+        None => (String::from("less"), vec![String::from("-FRX")]),
+    };
+    let allowed = AllowedCommand::new(exe.clone(), args.clone()).map_err(|e| e.to_string())?;
+    let kind = PowerKind::Process {
+        allowed_execs: vec![allowed],
+    };
+    let grant = GrantIssuer::new(vec![kind.clone()])
+        .issue(kind)
+        .map_err(|e| e.to_string())?;
+    ProcessPower::from_grant(grant)
+        .map_err(|e| e.to_string())?
+        .pipe_to_inherited(&CommandRequest::new(exe, args).with_stdin(text))
+        .map_err(|e| e.to_string())
+}
+
+fn layout(terminal: &Terminal, now: TimestampMs) -> Layout {
     let on = |yes: bool| if yes { Toggle::On } else { Toggle::Off };
     Layout {
         width: terminal.width,
@@ -109,7 +492,7 @@ fn layout(terminal: Terminal, now: TimestampMs) -> Layout {
     }
 }
 
-fn emit(lines: &[Line], terminal: Terminal, out: &mut impl Write) -> io::Result<()> {
+fn emit(lines: &[Line], terminal: &Terminal, out: &mut impl Write) -> io::Result<()> {
     let mut stream = AutoStream::new(Vec::new(), terminal.color);
     for line in lines {
         for span in line {

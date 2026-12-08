@@ -53,7 +53,7 @@ mod upgrade;
 
 use self::args::{Cli, Format, Verb};
 use self::build::{BuildArgs, cmd_build};
-use self::case_view::cmd_case;
+use self::case_view::{CaseCmd, CaseMode, PagerMode, cmd_case, qualifier_conflict};
 use self::config_check::{cmd_check_all, cmd_check_config};
 use self::config_init::cmd_init;
 use self::config_update::cmd_update;
@@ -92,6 +92,7 @@ use telar_scenario::loader::ValidationIssue;
 use telar_scenario::runner::ScenarioOutcome;
 use telar_std::host::SeatAddress;
 use telar_std::{register_evaluators, register_validators};
+use telar_view::build::StoryMode;
 
 pub(super) fn default_validators() -> ValidatorRegistry {
     let mut registry = ValidatorRegistry::new();
@@ -107,7 +108,7 @@ pub(super) fn default_evaluators() -> EvaluatorRegistry {
 
 enum Command {
     Home,
-    Case { id: String, format: Format },
+    Case(CaseCmd),
     Init(String),
     Use(String),
     Pause(Option<String>),
@@ -157,24 +158,24 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
     let words = iter::once("telar").chain(args.iter().map(String::as_str));
     let parsed = match Cli::try_parse_from(words) {
         Ok(parsed) => parsed,
-        Err(error) => return print_usage(&error, cli_env.terminal, out),
+        Err(error) => return print_usage(&error, &cli_env.terminal, out),
     };
     if parsed.version {
         if parsed.verb.is_some() {
             let message = "--version takes no verb";
             let error = Cli::command().error(ErrorKind::ArgumentConflict, message);
-            return print_usage(&error, cli_env.terminal, out);
+            return print_usage(&error, &cli_env.terminal, out);
         }
         writeln!(out, "telar {}", env!("CARGO_PKG_VERSION"))?;
         return Ok(ExitCode::SUCCESS);
     }
     cli_env.terminal.color = parsed.color.applied_to(cli_env.terminal.color);
     let command = into_command(parsed.verb);
-    if parsed.instance.is_some()
-        && let Err(message) = validate_instance_flag_target(&command)
+    if let Some(instance) = parsed.instance.as_deref()
+        && let Err(message) = validate_instance_flag_target(&command, instance)
     {
         let error = Cli::command().error(ErrorKind::ArgumentConflict, message);
-        return print_usage(&error, cli_env.terminal, out);
+        return print_usage(&error, &cli_env.terminal, out);
     }
     cli_env.explicit_instance = parsed.instance;
     let format = format_of(&command);
@@ -184,14 +185,14 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
 
 fn print_usage(
     error: &ClapError,
-    terminal: Terminal,
+    terminal: &Terminal,
     out: &mut impl Write,
 ) -> io::Result<ExitCode> {
     print_styled(&error.render(), terminal, out)?;
     Ok(ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2)))
 }
 
-fn print_styled(styled: &StyledStr, terminal: Terminal, out: &mut impl Write) -> io::Result<()> {
+fn print_styled(styled: &StyledStr, terminal: &Terminal, out: &mut impl Write) -> io::Result<()> {
     let mut stream = AutoStream::new(Vec::new(), terminal.color);
     write!(stream, "{}", styled.ansi())?;
     out.write_all(&stream.into_inner())
@@ -200,8 +201,8 @@ fn print_styled(styled: &StyledStr, terminal: Terminal, out: &mut impl Write) ->
 const fn format_of(command: &Command) -> Format {
     match command {
         Command::CheckAll { format }
-        | Command::Case { format, .. }
         | Command::Show(ShowArgs::Status { format } | ShowArgs::StatusAll { format }) => *format,
+        Command::Case(cmd) => cmd.format,
         Command::QueryAll(args) | Command::InConfig(ConfigVerb::Query(args)) => args.format(),
         Command::Home
         | Command::Init(_)
@@ -255,10 +256,19 @@ fn into_command(verb: Option<Verb>) -> Command {
         }),
         Verb::Query { all: true, query } => Command::QueryAll(query),
         Verb::Query { all: false, query } => Command::InConfig(ConfigVerb::Query(query)),
-        Verb::Case { id, json } => Command::Case {
-            id,
-            format: format(json),
-        },
+        Verb::Case {
+            query,
+            story,
+            all,
+            data,
+            fields,
+            no_pager,
+            json,
+        } => Command::Case(case_cmd(
+            (query, fields),
+            (story, all, data),
+            (no_pager, json),
+        )),
         Verb::Show { seat } => Command::Show(ShowArgs::Show { seat }),
         Verb::Read { message, seat } => Command::Show(ShowArgs::Read { message, seat }),
         Verb::Answer(args) => Command::Answer(args.into_seat()),
@@ -268,6 +278,29 @@ fn into_command(verb: Option<Verb>) -> Command {
         Verb::Replay => Command::Replay,
         Verb::Explore(args) => Command::InConfig(ConfigVerb::Explore(args)),
         Verb::Upgrade { version } => Command::Upgrade(version),
+    }
+}
+
+fn case_cmd(
+    (query, fields): (Vec<String>, Vec<String>),
+    mode_flags: (bool, bool, bool),
+    (no_pager, json): (bool, bool),
+) -> CaseCmd {
+    CaseCmd {
+        query,
+        mode: match mode_flags {
+            (true, true, _) => CaseMode::Story(StoryMode::All),
+            (true, false, _) => CaseMode::Story(StoryMode::Folded),
+            (false, _, true) => CaseMode::Data,
+            (false, _, false) => CaseMode::Summary,
+        },
+        fields,
+        pager: if no_pager {
+            PagerMode::Never
+        } else {
+            PagerMode::Auto
+        },
+        format: if json { Format::Json } else { Format::Text },
     }
 }
 
@@ -282,7 +315,7 @@ fn dispatch<O: Write, E: Write>(
     let command = fall_back_to_all(command, cli_env, streams.err)?;
     match command {
         Command::Home => cmd_home(cli_env, streams.out, streams.err),
-        Command::Case { id, format } => cmd_case(&id, format, cli_env, streams),
+        Command::Case(cmd) => cmd_case(&cmd, cli_env, streams),
         Command::Init(source) => {
             let Some(cwd) = cli_env.cwd.as_deref() else {
                 return streams.refused(&cli_refusal(
@@ -420,7 +453,7 @@ fn print_line<O: Write, E: Write>(
     }
 }
 
-fn validate_instance_flag_target(command: &Command) -> Result<(), String> {
+fn validate_instance_flag_target(command: &Command, instance: &str) -> Result<(), String> {
     match command {
         Command::Show(ShowArgs::StatusAll { .. })
         | Command::CheckAll { .. }
@@ -437,11 +470,11 @@ fn validate_instance_flag_target(command: &Command) -> Result<(), String> {
         | Command::Build(_) => Err(String::from(
             "-i/--instance is not supported with this verb",
         )),
+        Command::Case(cmd) => qualifier_conflict(&cmd.query, instance),
         Command::Pause(None)
         | Command::Resume(None)
         | Command::Context
         | Command::Replay
-        | Command::Case { .. }
         | Command::Answer(_)
         | Command::Send(_)
         | Command::Show(ShowArgs::Show { .. } | ShowArgs::Read { .. } | ShowArgs::Status { .. })

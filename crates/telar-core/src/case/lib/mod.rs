@@ -42,7 +42,8 @@ pub use self::engine_errors::{
 pub use self::inbox::{SeatDelivery, SeatMessage};
 pub use self::moves::{CaseMove, MovePlan, MoveProblem, PinnedCase, UpcastProblem};
 pub use self::queries::{
-    AnswerNeed, DebtReason, DebtSubject, MessageMove, OpenDebt, OpenReceipt, ReceiptKind,
+    AnswerNeed, DebtReason, DebtSubject, MessageMove, NeedStatus, NextNeed, NextStep, OpenDebt,
+    OpenReceipt, ReceiptKind,
 };
 pub use self::read::{AwaitedCase, CaseDoc, ReadScope, ReadSnapshot, SeatDoc, SeatFilter};
 pub use self::refusal::Refusal;
