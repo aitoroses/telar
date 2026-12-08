@@ -53,6 +53,7 @@ pub(super) fn check_refusal(failure: ConfigFailure) -> Refusal {
 pub(super) struct HostAdmitted {
     pub config: Value,
     pub spec: InstallationSpec,
+    pub module: VerifiedModule,
     pub plugins: PluginSet,
     pub loaded_imports: Vec<LoadedImport>,
     pub local_imports: BTreeMap<String, String>,
@@ -61,12 +62,14 @@ pub(super) struct HostAdmitted {
 
 pub(super) fn admit_config_for_host(dir: &Path) -> Result<HostAdmitted, Refusal> {
     let admitted = admitted_config(dir).map_err(check_refusal)?;
+    let module = admitted.module.clone();
     let plugins =
         configured_plugins_with_transport(&admitted.source, admitted.module, admitted.transport)
             .map_err(|err| check_refusal(ConfigFailure::Failed(err)))?;
     Ok(HostAdmitted {
         config: admitted.config,
         spec: admitted.spec,
+        module,
         plugins,
         loaded_imports: admitted.loaded_imports,
         local_imports: admitted.local_imports,
@@ -307,7 +310,7 @@ fn plugin_set(namespace: Namespace, factory: Arc<JsFactory>) -> PluginSet {
     plugins
 }
 
-fn configured_plugins_with_transport(
+pub(super) fn configured_plugins_with_transport(
     source: &str,
     module: VerifiedModule,
     transport: JsTransport,

@@ -1,11 +1,11 @@
 use super::actions::execute_pending_actions;
-use super::case_moves::move_pinned_cases;
+use super::case_moves::adopt_and_move_for_host;
 use super::config::{HostConfig, SeatingMode, parse_host_config_from_value};
 use super::configuration::admit_config_for_host;
 use super::context::refuse_seat_host;
 use super::draft::{
-    MaybeSendGate, OpenedTrail, TrailMode, build_send_gate, close_plugins, engine_err, live_clock,
-    lock_for_write, open_trail_with, send_gate_for_spec,
+    OpenedTrail, TrailMode, close_plugins, engine_err, live_clock, lock_for_write, open_trail_with,
+    send_gate_for_spec,
 };
 use super::exe_watch::ExeWatch;
 use super::home::{
@@ -16,12 +16,10 @@ use super::home::{
 use super::host_openings::open_initial_cases;
 use super::host_runner::{
     ActiveSeatInfo, RoutePolicy, build_seat_work, end_and_settle_seats, observe_check_command,
-    run_seat_nudge_pass, verify_displaced_cleanup_routes,
+    run_seat_nudge_pass,
 };
-use super::installation::{
-    CONFIG, LOCK, read_module_in, verified_installation_in, verify_locked_imports,
-};
-use super::observers::{observe_in_installation, verify_open_case_observers};
+use super::installation::{CONFIG, LOCK, read_module_in, verify_locked_imports};
+use super::observers::observe_in_installation;
 use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::InstallationWorld;
 use super::seat_identity::{is_manual_holder, manual_holder};
@@ -36,11 +34,10 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::rc::Rc;
 use telar_core::case::{AwaitedCheck, CheckOutcome, Engine, EngineError, OpenDebt, Refusal};
-use telar_core::protocol::{
-    InstallationSpec, LabelKey, LabelValue, RoleName, data_map_to_value, sha256_bytes_hex,
-};
+use telar_core::protocol::{LabelKey, LabelValue, RoleName, data_map_to_value, sha256_bytes_hex};
 use telar_core::seat::{SeatId, SeatKey, SeatLabels};
 use telar_core::world::{Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
+use telar_js::VerifiedModule;
 use telar_powers::clock::ClockPower;
 use telar_powers::files::HeldLock;
 use telar_powers::process::ExitCode;
@@ -61,6 +58,7 @@ type ConfigFingerprint = BTreeMap<String, Option<String>>;
 
 pub(super) struct LoadedHost {
     pub config: HostConfig,
+    pub module: VerifiedModule,
     pub plugins: PluginSet,
     pub watched_locals: Vec<String>,
     pub fingerprint: ConfigFingerprint,
@@ -105,6 +103,7 @@ pub(super) fn load_host_state(dir: &Path) -> Result<LoadedHost, String> {
     let config = parse_host_config_from_value(&admitted.config, admitted.spec, dir.to_path_buf())?;
     Ok(LoadedHost {
         config,
+        module: admitted.module,
         plugins: admitted.plugins,
         watched_locals,
         fingerprint,
@@ -148,23 +147,17 @@ pub(super) fn cmd_host<O: Write, E: Write>(
         return streams.failed(&msg);
     }
     match mode {
-        HostMode::Once => run_once(&loaded.config, &loaded.plugins, &home, streams),
+        HostMode::Once => run_once(&loaded, &home, streams),
         HostMode::Loop => run_loop(dir, loaded, (&home, cli_env), streams),
     }
 }
 
 fn run_once<O: Write, E: Write>(
-    config: &HostConfig,
-    plugins: &PluginSet,
+    loaded: &LoadedHost,
     home: &InstallationHome,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    match execute_pass(
-        config,
-        plugins,
-        home,
-        (&mut SourceReports::default(), streams.err),
-    ) {
+    match execute_pass(loaded, home, (&mut SourceReports::default(), streams.err)) {
         Ok(()) => Ok(ExitCode::SUCCESS),
         Err(msg) => streams.failed(&msg),
     }
@@ -212,12 +205,7 @@ fn run_loop<O: Write, E: Write>(
         if let Err(msg) = reload_if_changed(dir, home, &mut loaded) {
             return streams.failed(&msg);
         }
-        if let Err(msg) = execute_pass(
-            &loaded.config,
-            &loaded.plugins,
-            home,
-            (&mut reports, streams.err),
-        ) {
+        if let Err(msg) = execute_pass(&loaded, home, (&mut reports, streams.err)) {
             return streams.failed(&msg);
         }
         clock.wait_interval(Duration::from_millis(loaded.config.poll_interval_ms));
@@ -268,81 +256,38 @@ pub(super) fn ensure_trail_initialized(
     commit
 }
 
-fn build_adopt_gate(
-    opened: &OpenedTrail,
-    spec: &InstallationSpec,
-) -> Result<MaybeSendGate, String> {
-    if spec.cases().hooks().send == opened.engine.cases_spec().hooks().send {
-        return Ok(None);
-    }
-    build_send_gate(spec.cases().hooks().send.as_ref(), &opened.plugins).map_err(|err| {
-        render_refusal(&cli_refusal(
-            "PLUGIN_REQUIRED",
-            err.to_string(),
-            "provide a locked installation plugin that fills hooks.send",
-        ))
-    })
-}
-
-fn auto_adopt_spec(
-    opened: &mut OpenedTrail,
-    config: &HostConfig,
-    home: &InstallationHome,
-) -> Result<(), String> {
-    let spec = &config.spec;
-    let plan = opened
-        .engine
-        .plan_adoption(spec)
-        .map_err(|err| render_refusal(&err.to_refusal()))?;
-    if !plan.has_changes() {
-        return Ok(());
-    }
-    verify_displaced_cleanup_routes(config, home, opened)?;
-    verify_open_cases_for_adoption(opened, config)?;
-    let gate = build_adopt_gate(opened, spec)?;
-    drop(
-        opened
-            .engine
-            .adopt_spec(spec.clone(), gate)
-            .map_err(|err| render_refusal(&err.to_refusal()))?,
-    );
-    opened.commit()?;
-    opened.begin_write()?;
-    opened.sync_from_store(slice::from_ref(spec.cases()))
-}
-
-fn verify_open_cases_for_adoption(opened: &OpenedTrail, config: &HostConfig) -> Result<(), String> {
-    let Some((_source, module)) =
-        verified_installation_in(&config.checkout_dir).map_err(|r| render_refusal(&r))?
-    else {
-        return Ok(());
-    };
-    verify_open_case_observers(&module, opened)?
-        .map_or(Ok(()), |refusal| Err(render_refusal(&refusal)))
-}
-
 pub(super) fn execute_pass(
-    config: &HostConfig,
-    plugin_set: &PluginSet,
+    loaded: &LoadedHost,
     home: &InstallationHome,
     (reports, err): (&mut SourceReports, &mut impl Write),
 ) -> Result<(), String> {
     let trail = home.trail_path_str()?;
-    let plugins = Rc::new(RefCell::new(PluginHost::new(Some(plugin_set))));
-    let mut opened = open_trail_with(&trail, TrailMode::ReadWrite, plugins, Some(&config.spec))?;
-    let outcome = execute_opened_pass(&mut opened, config, home, (reports, &mut *err));
+    let plugins = Rc::new(RefCell::new(PluginHost::new(Some(&loaded.plugins))));
+    let mut opened = open_trail_with(
+        &trail,
+        TrailMode::ReadWrite,
+        plugins,
+        Some(&loaded.config.spec),
+    )?;
+    let outcome = if read_config_fingerprint(&loaded.config.checkout_dir, &loaded.watched_locals)
+        == loaded.fingerprint
+    {
+        execute_opened_pass(&mut opened, loaded, home, (reports, &mut *err))
+    } else {
+        Ok(())
+    };
     drop(close_plugins(&opened.plugins, err));
     outcome
 }
 
 fn execute_opened_pass(
     opened: &mut OpenedTrail,
-    config: &HostConfig,
+    loaded: &LoadedHost,
     home: &InstallationHome,
     (reports, err): (&mut SourceReports, &mut impl Write),
 ) -> Result<(), String> {
-    auto_adopt_spec(opened, config, home)?;
-    move_pinned_cases(opened, config, home)?;
+    let config = &loaded.config;
+    adopt_and_move_for_host(opened, (&config.spec, &loaded.module, home))?;
     let attempted_displaced = close_displaced_seats(opened, config, home, &mut *err)?;
     let seats = prepare_pass_state(opened, config, home, (reports, &mut *err))?;
     run_seat_nudge_pass(config, home, (opened, &mut *err), &seats)?;
@@ -671,4 +616,107 @@ fn close_ended_seats(
         (&ended, RoutePolicy::AllowCurrentSeating),
         ended_seat_ids,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ensure_trail_initialized, execute_pass, load_host_state};
+    use crate::cli::lib::Streams;
+    use crate::cli::lib::args::Format;
+    use crate::cli::lib::config_update::cmd_update;
+    use crate::cli::lib::draft::{TrailMode, open_home_trail};
+    use crate::cli::lib::home::{CliEnv, InstallationHome, Terminal};
+    use crate::cli::lib::sources::SourceReports;
+    use serde_json::json;
+    use std::fs;
+    use std::path::Path;
+    use telar_core::protocol::CaseId;
+    use telar_powers::process::ExitCode;
+    use telar_scratch::scratch;
+
+    fn test_env(root: &Path) -> CliEnv {
+        CliEnv {
+            xdg_config_home: Some(root.join("config").to_str().unwrap().to_owned()),
+            xdg_data_home: Some(root.join("data").to_str().unwrap().to_owned()),
+            xdg_state_home: Some(root.join("state").to_str().unwrap().to_owned()),
+            home: None,
+            telar_seat: None,
+            cwd: None,
+            explicit_instance: None,
+            terminal: Terminal::default(),
+            argv: Vec::new(),
+        }
+    }
+
+    fn race_module(finish_step: &str) -> String {
+        let spec = json!({
+            "format": "telar.spec/1",
+            "name": "race-demo",
+            "schemas": {"empty": {"kind": "struct", "fields": {}}},
+            "classes": {"ops": {"authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false}},
+            "roles": {"lead": {"view": "all"}},
+            "checks": {}, "actions": {}, "messages": {}, "root": "work",
+            "protocols": {
+                "work": {
+                    "states": ["open", "done"], "start": "open", "final": ["done"],
+                    "data": "empty", "children": [],
+                    "steps": [{"name": finish_step, "from": "open", "to": "done",
+                        "needs": [{"kind": "answer", "roles": ["lead"], "shape": "empty"}], "then": []}]
+                }
+            },
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": {}}
+        });
+        format!(
+            "export const declare = {{ type: \"declare\", v: 1, name: \"race-demo\", capabilities: [], opens: [], fills: [], wraps: [] }};\nexport const demo = {{ config: (c) => c }};\nexport {{ demo as \"race-demo\" }};\nexport function call(frame) {{\n  if (frame.point === \"install:admit\" || frame.point === \"install:pack\") return {{ type: \"answer\", id: frame.id, value: [] }};\n  if (frame.point === \"install:spec\") return {{ type: \"answer\", id: frame.id, value: {spec} }};\n  return {{ type: \"error\", id: frame.id, code: \"UNKNOWN\", message: frame.point }};\n}}\n"
+        )
+    }
+
+    #[test]
+    fn stale_loaded_host_pass_does_not_revert_concurrent_update() {
+        let root = scratch("host-race-guard").unwrap();
+        let team = root.join("team");
+        fs::create_dir_all(&team).unwrap();
+        let cfg = "import { demo } from \"./installation.mjs\";\nexport default demo.config({ name: \"race-demo\", initialCases: [{ kind: \"open\", protocol: \"work\", data: {} }], seating: { roles: { lead: { manual: true } } } });\n";
+        fs::write(team.join("telar.config.ts"), cfg).unwrap();
+        fs::write(team.join("installation.mjs"), race_module("finish-v1")).unwrap();
+        let env = test_env(&root);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut streams = Streams {
+            out: &mut out,
+            err: &mut err,
+            format: Format::Text,
+        };
+        assert_eq!(
+            cmd_update(&team, &env, &mut streams).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let home = InstallationHome::resolve("race-demo", &env).unwrap();
+        home.ensure_created(&team).unwrap();
+        let stale = load_host_state(&team).unwrap();
+        ensure_trail_initialized(&stale.config, &stale.plugins, &home).unwrap();
+        let mut reports = SourceReports::default();
+        execute_pass(&stale, &home, (&mut reports, &mut err)).unwrap();
+
+        fs::write(team.join("installation.mjs"), race_module("finish-v2")).unwrap();
+        let mut streams = Streams {
+            out: &mut out,
+            err: &mut err,
+            format: Format::Text,
+        };
+        assert_eq!(
+            cmd_update(&team, &env, &mut streams).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let v2 = load_host_state(&team).unwrap();
+        let v2_hash = v2.config.spec.cases().cases_hash().clone();
+
+        execute_pass(&stale, &home, (&mut reports, &mut err)).unwrap();
+        let opened = open_home_trail(&home, TrailMode::ReadOnly).unwrap();
+        assert_eq!(opened.engine.cases_spec().cases_hash(), &v2_hash);
+        let c1 = CaseId::new("c-000001").unwrap();
+        assert_eq!(
+            opened.engine.snapshot(&c1).unwrap().spec_version(),
+            &v2_hash
+        );
+    }
 }

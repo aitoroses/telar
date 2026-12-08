@@ -3,6 +3,7 @@ mod tests {
     use crate::support::parse_refusal;
     use assert_cmd::Command;
     use predicates::str::contains;
+    use serde::Deserialize;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use std::fs;
@@ -144,6 +145,25 @@ export function call(frame) {{
                 .env("XDG_DATA_HOME", &self.xdg_data)
                 .env("XDG_STATE_HOME", &self.xdg_state);
             cmd
+        }
+
+        fn spawn_host_all_loop(&self) -> Child {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "spawns the compiled telar host --all loop binary in an integration test"
+            )]
+            StdCommand::new(env!("CARGO_BIN_EXE_telar"))
+                .args(["host", "--all"])
+                .current_dir(&self.team)
+                .env_clear()
+                .env("PATH", "")
+                .env("XDG_CONFIG_HOME", &self.xdg_config)
+                .env("XDG_DATA_HOME", &self.xdg_data)
+                .env("XDG_STATE_HOME", &self.xdg_state)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
         }
 
         fn spawn_host_loop(&self) -> Child {
@@ -315,20 +335,20 @@ export function call(frame) {{
         )
         .unwrap();
         fs::write(env.team.join("telar.config.ts"), CONFIG).unwrap();
-        env.telar().arg("update").assert().success();
-        let check = env.telar().arg("check").assert().success();
-        let check_out = String::from_utf8(check.get_output().stdout.clone()).unwrap();
+        let update = env.telar().arg("update").assert().success();
+        let update_out = String::from_utf8(update.get_output().stdout.clone()).unwrap();
         let (from, to) = (v1.cases().cases_hash(), v2.cases().cases_hash());
         assert!(
-            check_out.contains(&format!("cases {from} -> {to}")),
-            "{check_out}"
+            update_out.contains(&format!("cases {from} -> {to}")),
+            "{update_out}"
         );
         assert!(
-            check_out.contains(&format!("MOVE {c1} {from} -> {to}")),
-            "{check_out}"
+            update_out.contains(&format!("MOVE {c1} {from} -> {to}")),
+            "{update_out}"
         );
-
-        env.telar().args(["host", "--once"]).assert().success();
+        let check = env.telar().arg("check").assert().success();
+        let check_out = String::from_utf8(check.get_output().stdout.clone()).unwrap();
+        assert!(!check_out.contains("MOVE "), "{check_out}");
         assert_moved_and_replay(&env, &v2, (&c1, &worker));
     }
 
@@ -346,10 +366,12 @@ export function call(frame) {{
         )
         .unwrap();
         fs::write(env.team.join("telar.config.ts"), CONFIG).unwrap();
-        env.telar().arg("update").assert().success();
+        let update = env.telar().arg("update").assert().success();
+        let update_out = String::from_utf8(update.get_output().stdout.clone()).unwrap();
+        let pinned = format!("PINNED {c1} data invalid under the adopted schema: owner");
+        assert!(update_out.contains(&pinned), "{update_out}");
         let check = env.telar().arg("check").assert().success();
         let check_out = String::from_utf8(check.get_output().stdout.clone()).unwrap();
-        let pinned = format!("PINNED {c1} data invalid under the adopted schema: owner");
         assert!(check_out.contains(&pinned), "{check_out}");
         env.telar().args(["host", "--once"]).assert().success();
         let status = env.telar().arg("status").assert().success();
@@ -396,16 +418,17 @@ export function call(frame) {{
         let module = installation_module_with(&v2_val, &fills, &calls);
         fs::write(env.team.join("installation.mjs"), module).unwrap();
         fs::write(env.team.join("telar.config.ts"), CONFIG).unwrap();
-        env.telar().arg("update").assert().success();
-        let check = env.telar().arg("check").assert().success();
-        let check_out = String::from_utf8(check.get_output().stdout.clone()).unwrap();
+        let update = env.telar().arg("update").assert().success();
+        let update_out = String::from_utf8(update.get_output().stdout.clone()).unwrap();
         let (from, to) = (
             v1.cases().cases_hash(),
             admit(&v2_val).cases().cases_hash().clone(),
         );
         let line = format!("MOVE {c1} {from} -> {to} upcast {UPCASTER}");
-        assert!(check_out.contains(&line), "{check_out}");
-        env.telar().args(["host", "--once"]).assert().success();
+        assert!(update_out.contains(&line), "{update_out}");
+        let check = env.telar().arg("check").assert().success();
+        let check_out = String::from_utf8(check.get_output().stdout.clone()).unwrap();
+        assert!(!check_out.contains("MOVE "), "{check_out}");
         let reopened = Engine::open_existing(
             open_store(&env.trail),
             ManualClock::new(TimestampMs::new(20)),
@@ -421,7 +444,7 @@ export function call(frame) {{
         env.telar().arg("replay").assert().success();
     }
 
-    fn upcast_scored_case(tag: &str, score: &str) -> (AdoptEnv, CaseId, String) {
+    fn upcast_scored_case(tag: &str, score: &str) -> (AdoptEnv, CaseId, String, String) {
         let env = AdoptEnv::new(tag);
         let mut v1_val = spec_json(1, "finish-v1");
         let number = json!({"schema": {"kind": "number"}});
@@ -438,18 +461,19 @@ export function call(frame) {{
         let module = installation_module_with(&v2_val, &fills, &calls);
         fs::write(env.team.join("installation.mjs"), module).unwrap();
         fs::write(env.team.join("telar.config.ts"), CONFIG).unwrap();
-        env.telar().arg("update").assert().success();
+        let update = env.telar().arg("update").assert().success();
+        let update_out = String::from_utf8(update.get_output().stdout.clone()).unwrap();
         let check = env.telar().arg("check").assert().success();
-        let out = String::from_utf8(check.get_output().stdout.clone()).unwrap();
-        (env, c1, out)
+        let check_out = String::from_utf8(check.get_output().stdout.clone()).unwrap();
+        (env, c1, update_out, check_out)
     }
 
     #[test]
     fn an_upcast_that_passes_a_number_through_moves_and_keeps_its_stored_spelling() {
-        let (env, c1, check_out) =
+        let (env, c1, update_out, check_out) =
             upcast_scored_case("adopt-cli-upcast-1e0", "frame.args.data.score");
-        assert!(check_out.contains(&format!("MOVE {c1}")), "{check_out}");
-        env.telar().args(["host", "--once"]).assert().success();
+        assert!(update_out.contains(&format!("MOVE {c1}")), "{update_out}");
+        assert!(!check_out.contains("MOVE "), "{check_out}");
         let reopened = Engine::open_existing(
             open_store(&env.trail),
             ManualClock::new(TimestampMs::new(20)),
@@ -466,8 +490,9 @@ export function call(frame) {{
 
     #[test]
     fn an_upcast_that_changes_an_accepted_number_stays_pinned() {
-        let (_env, c1, check_out) = upcast_scored_case("adopt-cli-upcast-score", "2");
+        let (_env, c1, update_out, check_out) = upcast_scored_case("adopt-cli-upcast-score", "2");
         let pinned = format!("PINNED {c1} upcaster {UPCASTER} changes field score");
+        assert!(update_out.contains(&pinned), "{update_out}");
         assert!(check_out.contains(&pinned), "{check_out}");
     }
 
@@ -651,18 +676,38 @@ export function call(frame) {{
         assert_eq!(rules_adopted(&env.trail), vec![json!({"rules": hash})]);
     }
 
-    fn write_and_update(env: &AdoptEnv, spec: &Value) {
+    fn write_and_update(env: &AdoptEnv, spec: &Value) -> String {
         fs::write(env.team.join("installation.mjs"), installation_module(spec)).unwrap();
-        env.telar().arg("update").assert().success();
+        let out = env.telar().arg("update").assert().success();
+        String::from_utf8(out.get_output().stdout.clone()).unwrap()
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct HostLiveness {
+        host_running: bool,
+        last_pass_at: Option<i64>,
+    }
+
+    fn host_liveness(env: &AdoptEnv) -> Option<HostLiveness> {
+        let out = env.telar().args(["status", "--json"]).output().ok()?;
+        out.status
+            .success()
+            .then(|| serde_json::from_slice(&out.stdout).ok())
+            .flatten()
     }
 
     fn verify_live_reload(env: &AdoptEnv, base: &Value) {
-        let mut child = env.spawn_host_loop();
+        env.telar()
+            .args(["resume", "adopt-cli-demo"])
+            .assert()
+            .success();
+        let initial_pass = host_liveness(env).and_then(|s| s.last_pass_at).unwrap_or(0);
+        let mut child = env.spawn_host_all_loop();
         let ready = wait_until(Duration::from_secs(5), "host loop running", || {
-            let out = env.telar().args(["status", "--json"]).output().unwrap();
-            out.status.success()
-                && serde_json::from_slice::<Value>(&out.stdout)
-                    .is_ok_and(|v| v["hostRunning"] == json!(true))
+            host_liveness(env).is_some_and(|s| {
+                s.host_running && s.last_pass_at.is_some_and(|at| at > initial_pass)
+            })
         });
         if let Err(err) = ready {
             drop(child.kill());
@@ -672,15 +717,24 @@ export function call(frame) {{
         let mut v5_live = base.clone();
         v5_live["rules"] = json!({"conventions": {"tone": "live"}});
         let live_hash = admit(&v5_live).rules().hash().as_str().to_owned();
-        write_and_update(env, &v5_live);
-        let reloaded = wait_until(Duration::from_secs(5), "live reload rules adoption", || {
-            rules_adopted(&env.trail)
-                .last()
-                .is_some_and(|r| r["rules"] == json!(live_hash))
-        });
+        drop(write_and_update(env, &v5_live));
+        let pass_before = host_liveness(env).and_then(|s| s.last_pass_at).unwrap_or(0);
+        let settled = wait_until(
+            Duration::from_secs(5),
+            "host loop pass after update",
+            || {
+                host_liveness(env)
+                    .and_then(|s| s.last_pass_at)
+                    .is_some_and(|at| at > pass_before)
+            },
+        );
         drop(child.kill());
         drop(child.wait());
-        reloaded.unwrap();
+        settled.unwrap();
+        assert_eq!(
+            rules_adopted(&env.trail).last(),
+            Some(&json!({"rules": live_hash}))
+        );
     }
 
     fn verify_cases_and_roster_auto_adopt(env: &AdoptEnv, v1_val: &Value) -> Value {
@@ -688,14 +742,14 @@ export function call(frame) {{
         v2_val["rules"] = json!({"conventions": {"tone": "plain"}});
         let v1_hash = admit(v1_val).cases().cases_hash().as_str().to_owned();
         let v2_hash = admit(&v2_val).cases().cases_hash().as_str().to_owned();
-        write_and_update(env, &v2_val);
+        let update_stdout = write_and_update(env, &v2_val);
+        assert!(
+            update_stdout.contains(&format!("{v1_hash} -> {v2_hash}")),
+            "{update_stdout}"
+        );
         let check = env.telar().arg("check").assert().success();
         let check_stdout = String::from_utf8(check.get_output().stdout.clone()).unwrap();
-        assert!(
-            check_stdout.contains(&format!("{v1_hash} -> {v2_hash}")),
-            "{check_stdout}"
-        );
-        env.telar().args(["host", "--once"]).assert().success();
+        assert!(!check_stdout.contains("MOVE "), "{check_stdout}");
         let reopened = Engine::open_existing(
             open_store(&env.trail),
             ManualClock::new(TimestampMs::new(20)),
@@ -718,8 +772,7 @@ export function call(frame) {{
             .roster_hash()
             .as_str()
             .to_owned();
-        write_and_update(env, &v3_roster);
-        env.telar().args(["host", "--once"]).assert().success();
+        drop(write_and_update(env, &v3_roster));
         let last_spec = open_store(&env.trail)
             .read_all()
             .unwrap()
@@ -741,8 +794,7 @@ export function call(frame) {{
         let mut v4_rules = verify_cases_and_roster_auto_adopt(&env, &v1_val);
         v4_rules["rules"] = json!({"conventions": {"tone": "terse"}});
         let terse_hash = admit(&v4_rules).rules().hash().as_str().to_owned();
-        write_and_update(&env, &v4_rules);
-        env.telar().args(["host", "--once"]).assert().success();
+        drop(write_and_update(&env, &v4_rules));
         assert_eq!(
             rules_adopted(&env.trail).last().unwrap()["rules"],
             json!(terse_hash)
@@ -814,14 +866,28 @@ export function call(frame) {{
         install_with_config(&env, &v1_val, v1_cfg);
         env.telar().args(["host", "--once"]).assert().success();
         let before = open_store(&env.trail).read_all().unwrap();
+        let lock_before = fs::read_to_string(env.team.join("telar.lock")).unwrap();
+        let v1_mod = fs::read_to_string(env.team.join("installation.mjs")).unwrap();
 
         let mut v2_val = spec_json(1, "finish-v1");
         v2_val["hooks"] = json!({"send": "adopt-cli-demo.send"});
         let module = installation_module(&v2_val)
             .replace("fills: [],", "fills: [\"hook:adopt-cli-demo.send\"],");
-        fs::write(env.team.join("installation.mjs"), module).unwrap();
-        env.telar().arg("update").assert().success();
+        fs::write(env.team.join("installation.mjs"), &module).unwrap();
+        let upd_err = env.telar().arg("update").assert().failure();
+        let upd_body = parse_refusal(&upd_err.get_output().stdout);
+        assert_eq!(upd_body["code"], json!("ADOPTION_REFUSED"), "{upd_body}");
+        assert_eq!(
+            fs::read_to_string(env.team.join("telar.lock")).unwrap(),
+            lock_before
+        );
+        assert_eq!(open_store(&env.trail).read_all().unwrap(), before);
 
+        let patched_lock = lock_before.replace(
+            &sha256_bytes_hex(v1_mod.as_bytes()),
+            &sha256_bytes_hex(module.as_bytes()),
+        );
+        fs::write(env.team.join("telar.lock"), patched_lock).unwrap();
         for args in [vec!["check"], vec!["host", "--once"]] {
             let err = env.telar().args(&args).assert().failure();
             let body = parse_refusal(&err.get_output().stdout);
@@ -832,5 +898,314 @@ export function call(frame) {{
             );
             assert_eq!(open_store(&env.trail).read_all().unwrap(), before);
         }
+    }
+
+    fn escalate_v2_spec() -> Value {
+        let mut v2_val = spec_json(1, "finish-v1");
+        v2_val["schemas"]["choice"]["variants"]["Escalate"] =
+            json!({"kind": "struct", "fields": {}});
+        v2_val["protocols"]["work"]["steps"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "name": "escalate", "from": "open", "to": "done",
+                "needs": [{"kind": "answer", "roles": ["worker"], "shape": "choice", "variants": ["Escalate"]}],
+                "then": []
+            }));
+        v2_val
+    }
+
+    fn assert_foreign_update_refused(env: &AdoptEnv, cfg: &str, next: &Value) {
+        let foreign = env.team.parent().unwrap().join("foreign");
+        fs::create_dir_all(&foreign).unwrap();
+        fs::write(foreign.join("telar.config.ts"), cfg).unwrap();
+        let lock_before = fs::read_to_string(env.team.join("telar.lock")).unwrap();
+        fs::write(foreign.join("telar.lock"), &lock_before).unwrap();
+        fs::write(foreign.join("installation.mjs"), installation_module(next)).unwrap();
+        let trail_before = open_store(&env.trail).read_all().unwrap();
+        let err = env
+            .telar()
+            .current_dir(&foreign)
+            .arg("update")
+            .assert()
+            .failure();
+        assert_eq!(
+            parse_refusal(&err.get_output().stdout)["code"],
+            json!("INSTANCE_ELSEWHERE")
+        );
+        assert_eq!(
+            fs::read_to_string(foreign.join("telar.lock")).unwrap(),
+            lock_before
+        );
+        assert_eq!(open_store(&env.trail).read_all().unwrap(), trail_before);
+    }
+
+    #[test]
+    fn update_moves_open_case_exposing_new_step_and_refuses_foreign_checkout() {
+        let env = AdoptEnv::new("adopt-cli-update-new-step");
+        let v1_cfg = "import { demo } from \"./installation.mjs\";\nexport default demo.config({ name: \"adopt-cli-demo\", initialCases: [{ kind: \"open\", protocol: \"work\", data: {} }], seating: { roles: { lead: { manual: true }, worker: { manual: true } } } });\n";
+        install_with_config(&env, &spec_json(1, "finish-v1"), v1_cfg);
+        env.telar().args(["host", "--once"]).assert().success();
+        let v2_val = escalate_v2_spec();
+        assert_foreign_update_refused(&env, v1_cfg, &v2_val);
+
+        drop(write_and_update(&env, &v2_val));
+        let check = env.telar().arg("check").assert().success();
+        let check_out = String::from_utf8(check.get_output().stdout.clone()).unwrap();
+        assert!(!check_out.contains("MOVE "), "{check_out}");
+        let view = json_stdout(&env, &["case", "c-000001", "--json"]);
+        assert!(
+            view["nextSteps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["step"] == "escalate"),
+            "{view}"
+        );
+        fs::write(env.team.join("escalate.json"), r#"{"_tag":"Escalate"}"#).unwrap();
+        env.telar()
+            .args(["answer", "c-000001", "escalate.json"])
+            .assert()
+            .success()
+            .stdout(contains("ANSWER_RECORDED c-000001"));
+        env.telar().arg("replay").assert().success();
+    }
+
+    #[derive(Clone, Copy)]
+    enum ChainVersion {
+        V1,
+        V2,
+    }
+
+    fn chained_parent_child_spec(version: ChainVersion) -> Value {
+        let pdata = match version {
+            ChainVersion::V1 => json!({"kind": "struct", "fields": {}}),
+            ChainVersion::V2 => {
+                json!({"kind": "struct", "fields": {"flag": {"schema": {"kind": "string", "nonEmpty": true}, "optional": true}}})
+            }
+        };
+        let mut sub_steps = vec![json!({
+            "name": "close", "from": "asked", "to": "closed",
+            "needs": [{"kind": "answer", "roles": ["lead"], "shape": "empty"}], "then": []
+        })];
+        if matches!(version, ChainVersion::V2) {
+            sub_steps.push(json!({
+                "name": "auto", "from": "asked", "to": "closed",
+                "needs": [{"kind": "parent", "parentField": "flag", "op": "eq", "childField": "flag"}], "then": []
+            }));
+        }
+        json!({
+            "format": "telar.spec/1", "name": "adopt-cli-demo",
+            "schemas": {"empty": {"kind": "struct", "fields": {}}, "pdata": pdata,
+                "cdata": {"kind": "struct", "fields": {"flag": {"schema": {"kind": "string", "nonEmpty": true}, "optional": true}}}},
+            "classes": {"ops": {"authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false}},
+            "roles": {"lead": {"view": "all"}}, "checks": {}, "actions": {}, "messages": {}, "root": "work",
+            "protocols": {
+                "work": {
+                    "states": ["open", "waiting", "done"], "start": "open", "final": ["done"],
+                    "data": "pdata", "children": ["sub"],
+                    "steps": [
+                        {"name": "ask", "from": "open", "to": "waiting",
+                         "needs": [{"kind": "answer", "roles": ["lead"], "shape": "empty"}],
+                         "then": [{"kind": "open-child", "protocol": "sub", "forRole": "lead", "dataMap": {}}]},
+                        {"name": "finish", "from": "waiting", "to": "done",
+                         "needs": [{"kind": "children", "protocol": "sub", "condition": "ended", "allowEmpty": false}], "then": []}
+                    ]
+                },
+                "sub": {"states": ["asked", "closed"], "start": "asked", "final": ["closed"], "data": "cdata", "children": [], "steps": sub_steps}
+            },
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": {}}
+        })
+    }
+
+    #[test]
+    fn host_auto_adopts_and_moves_chained_parent_and_child_in_one_pass() {
+        let env = AdoptEnv::new("adopt-cli-chain-host");
+        let (v1, v2) = (
+            chained_parent_child_spec(ChainVersion::V1),
+            chained_parent_child_spec(ChainVersion::V2),
+        );
+        let module = format!(
+            "const v1 = {v1};\nconst v2 = {v2};\nexport const declare = {{ type: \"declare\", v: 1, name: \"adopt-cli-demo\", capabilities: [], opens: [], fills: [], wraps: [] }};\nexport const demo = {{ config: (c) => c }};\nexport {{ demo as \"adopt-cli-demo\" }};\nexport function call(frame) {{\n  if (frame.point === \"install:admit\" || frame.point === \"install:pack\") return {{ type: \"answer\", id: frame.id, value: [] }};\n  if (frame.point === \"install:spec\") return {{ type: \"answer\", id: frame.id, value: frame.args.config.v2 ? v2 : v1 }};\n  return {{ type: \"error\", id: frame.id, code: \"UNKNOWN\", message: frame.point }};\n}}\n"
+        );
+        let cfg = |flag: bool| {
+            format!(
+                "import {{ demo }} from \"./installation.mjs\";\nexport default demo.config({{ name: \"adopt-cli-demo\", v2: {flag}, initialCases: [{{ kind: \"open\", protocol: \"work\", data: {{}} }}], seating: {{ roles: {{ lead: {{ manual: true }} }} }} }});\n"
+            )
+        };
+        fs::write(env.team.join("installation.mjs"), module).unwrap();
+        fs::write(env.team.join("telar.config.ts"), cfg(false)).unwrap();
+        env.telar().arg("update").assert().success();
+        env.telar().args(["host", "--once"]).assert().success();
+        fs::write(env.team.join("go.json"), "{}").unwrap();
+        env.telar()
+            .args(["answer", "c-000001", "go.json"])
+            .assert()
+            .success();
+
+        fs::write(env.team.join("telar.config.ts"), cfg(true)).unwrap();
+        env.telar().args(["host", "--once"]).assert().success();
+        let moved: usize = open_store(&env.trail)
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "case-moved")
+            .count();
+        assert_eq!(moved, 2);
+        let check_out = String::from_utf8(
+            env.telar()
+                .arg("check")
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone(),
+        )
+        .unwrap();
+        assert!(!check_out.contains("MOVE "), "{check_out}");
+        env.telar().arg("replay").assert().success();
+    }
+
+    #[test]
+    fn update_foreign_checkout_allows_paused_pre_trail_and_refuses_active_or_trailed() {
+        let env = AdoptEnv::new("adopt-cli-foreign-modes");
+        let v1_val = spec_json(1, "finish-v1");
+        let v2_val = spec_json(2, "finish-v2");
+        install(&env, &v1_val);
+        let foreign = env.team.parent().unwrap().join("foreign-pre-trail");
+        fs::create_dir_all(&foreign).unwrap();
+        fs::write(foreign.join("telar.config.ts"), CONFIG).unwrap();
+        fs::write(
+            foreign.join("installation.mjs"),
+            installation_module(&v2_val),
+        )
+        .unwrap();
+        let lock_v1 = fs::read_to_string(env.team.join("telar.lock")).unwrap();
+        fs::write(foreign.join("telar.lock"), &lock_v1).unwrap();
+
+        env.telar()
+            .current_dir(&foreign)
+            .arg("update")
+            .assert()
+            .success()
+            .stdout(contains("UPDATED telar.lock"));
+        assert!(!env.trail.exists());
+        assert_ne!(
+            fs::read_to_string(foreign.join("telar.lock")).unwrap(),
+            lock_v1
+        );
+
+        env.telar()
+            .args(["resume", "adopt-cli-demo"])
+            .assert()
+            .success();
+        let lock_before = fs::read_to_string(foreign.join("telar.lock")).unwrap();
+        fs::write(
+            foreign.join("installation.mjs"),
+            installation_module(&v1_val),
+        )
+        .unwrap();
+        let active_err = env
+            .telar()
+            .current_dir(&foreign)
+            .arg("update")
+            .assert()
+            .failure();
+        assert_eq!(
+            parse_refusal(&active_err.get_output().stdout)["code"],
+            json!("INSTANCE_ELSEWHERE")
+        );
+        assert_eq!(
+            fs::read_to_string(foreign.join("telar.lock")).unwrap(),
+            lock_before
+        );
+    }
+
+    #[test]
+    fn plain_update_on_renamed_registered_checkout_refuses_leaving_lock_and_trail_unchanged() {
+        let env = AdoptEnv::new("adopt-cli-renamed-update");
+        let v1_val = spec_json(1, "finish-v1");
+        let v1_cfg = "import { demo } from \"./installation.mjs\";\nexport default demo.config({ name: \"adopt-cli-demo\", initialCases: [{ kind: \"open\", protocol: \"work\", data: {} }], seating: { roles: { lead: { manual: true }, worker: { manual: true } } } });\n";
+        install_with_config(&env, &v1_val, v1_cfg);
+        env.telar().args(["host", "--once"]).assert().success();
+        let lock_before = fs::read_to_string(env.team.join("telar.lock")).unwrap();
+        let trail_before = fs::read(&env.trail).unwrap();
+
+        let mut renamed_spec = spec_json(2, "finish-v2");
+        renamed_spec["name"] = json!("renamed-demo");
+        let renamed_mod =
+            installation_module(&renamed_spec).replace("\"adopt-cli-demo\"", "\"renamed-demo\"");
+        let renamed_cfg = v1_cfg.replace("\"adopt-cli-demo\"", "\"renamed-demo\"");
+        fs::write(env.team.join("installation.mjs"), renamed_mod).unwrap();
+        fs::write(env.team.join("telar.config.ts"), renamed_cfg).unwrap();
+
+        let err = env.telar().arg("update").assert().failure();
+        assert_eq!(
+            parse_refusal(&err.get_output().stdout)["code"],
+            json!("CONFIG_NAME_CHANGED")
+        );
+        assert_eq!(
+            fs::read_to_string(env.team.join("telar.lock")).unwrap(),
+            lock_before
+        );
+        assert_eq!(fs::read(&env.trail).unwrap(), trail_before);
+
+        let stub_dir = env.xdg_config.join("telar/renamed-demo");
+        fs::create_dir_all(&stub_dir).unwrap();
+        let stub_meta = json!({
+            "format": "telar.home/1",
+            "name": "renamed-demo",
+            "configDir": env.team,
+            "paused": true
+        });
+        fs::write(stub_dir.join("host.json"), stub_meta.to_string()).unwrap();
+        let stub_err = env.telar().arg("update").assert().failure();
+        assert_eq!(
+            parse_refusal(&stub_err.get_output().stdout)["code"],
+            json!("CONFIG_NAME_CHANGED")
+        );
+        assert_eq!(
+            fs::read_to_string(env.team.join("telar.lock")).unwrap(),
+            lock_before
+        );
+        assert_eq!(fs::read(&env.trail).unwrap(), trail_before);
+    }
+
+    #[test]
+    fn plain_update_on_renamed_paused_pre_trail_checkout_refuses_without_lock_or_trail() {
+        let env = AdoptEnv::new("adopt-cli-renamed-pre-trail");
+        fs::write(
+            env.team.join("installation.mjs"),
+            installation_module(&spec_json(1, "finish-v1")),
+        )
+        .unwrap();
+        env.telar()
+            .args(["init", "./installation.mjs"])
+            .assert()
+            .success();
+        let lock_before = fs::read_to_string(env.team.join("telar.lock")).unwrap();
+        let mut renamed_spec = spec_json(2, "finish-v2");
+        renamed_spec["name"] = json!("renamed-demo");
+        let renamed_mod =
+            installation_module(&renamed_spec).replace("\"adopt-cli-demo\"", "\"renamed-demo\"");
+        let renamed_cfg = CONFIG.replace("\"adopt-cli-demo\"", "\"renamed-demo\"");
+        fs::write(env.team.join("installation.mjs"), renamed_mod).unwrap();
+        fs::write(env.team.join("telar.config.ts"), renamed_cfg).unwrap();
+
+        let err = env.telar().arg("update").assert().failure();
+        assert_eq!(
+            parse_refusal(&err.get_output().stdout)["code"],
+            json!("CONFIG_NAME_CHANGED")
+        );
+        assert_eq!(
+            fs::read_to_string(env.team.join("telar.lock")).unwrap(),
+            lock_before
+        );
+        assert!(!env.trail.exists());
+        assert!(
+            !env.xdg_data
+                .join("telar/renamed-demo/trail.sqlite")
+                .exists()
+        );
     }
 }

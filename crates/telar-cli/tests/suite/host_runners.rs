@@ -10,6 +10,7 @@ pub(crate) mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use telar_core::protocol::sha256_bytes_hex;
     use telar_scratch::{Scratch, scratch};
 
     pub(crate) struct World {
@@ -1123,16 +1124,30 @@ pub(crate) mod tests {
         assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
         let adopted_before = w.payloads("spec-adopted").len();
 
-        fs::write(
-            w.dir.join("installation.ts"),
-            multi_runner_installation("[alt]"),
-        )
-        .unwrap();
+        let lock_before = fs::read_to_string(w.dir.join("telar.lock")).unwrap();
+        let alt_module = multi_runner_installation("[alt]");
+        fs::write(w.dir.join("installation.ts"), &alt_module).unwrap();
         write_config(
             &w,
             r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}}],bindings:{worker:{by:"field",field:"title"}},seating:{roles:{worker:{ manual: true }}}"#,
         );
-        w.telar().arg("update").assert().code(0);
+        let upd = w.telar().arg("update").assert().code(1);
+        let upd_stdout = String::from_utf8_lossy(&upd.get_output().stdout);
+        assert!(upd_stdout.contains("ADOPTION_REFUSED"), "{upd_stdout}");
+        assert_eq!(
+            fs::read_to_string(w.dir.join("telar.lock")).unwrap(),
+            lock_before
+        );
+        assert_eq!(w.payloads("spec-adopted").len(), adopted_before);
+
+        let mut lock_doc: Value = serde_json::from_str(&lock_before).unwrap();
+        let digest = sha256_bytes_hex(alt_module.as_bytes());
+        lock_doc["imports"][0]["sha256"] = json!(digest);
+        fs::write(
+            w.dir.join("telar.lock"),
+            format!("{}\n", serde_json::to_string_pretty(&lock_doc).unwrap()),
+        )
+        .unwrap();
         let out = w.telar().args(["host", "--once"]).assert().code(1);
         let stdout = String::from_utf8_lossy(&out.get_output().stdout);
         assert!(stdout.contains("ADOPTION_REFUSED"), "{stdout}");

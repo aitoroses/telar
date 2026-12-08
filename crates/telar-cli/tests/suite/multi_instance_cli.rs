@@ -1248,12 +1248,21 @@ export default installation.config({
         fleet.add_manual("beta", QuerySet::StandardOnly);
         fleet.run_ok(&["host", "--all", "--once"]);
 
+        let lock_before = fs::read_to_string(alpha_dir.join("telar.lock")).unwrap();
         let renamed_mod = multi_role_module("renamed", QuerySet::StandardOnly);
         fs::write(alpha_dir.join("installation.ts"), renamed_mod).unwrap();
         let renamed_cfg =
             manual_config("renamed", r#"{ kind: "open", protocol: "task", data: {} }"#);
         fs::write(alpha_dir.join("telar.config.ts"), renamed_cfg).unwrap();
-        fleet.telar(&alpha_dir).arg("update").assert().success();
+        let upd_err = fleet.telar(&alpha_dir).arg("update").assert().failure();
+        assert_eq!(
+            parse_refusal(&upd_err.get_output().stdout)["code"],
+            json!("CONFIG_NAME_CHANGED")
+        );
+        assert_eq!(
+            fs::read_to_string(alpha_dir.join("telar.lock")).unwrap(),
+            lock_before
+        );
 
         let check_err = |f: &Fleet| -> Value {
             let out = f
