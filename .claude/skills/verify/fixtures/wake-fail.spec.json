@@ -1,0 +1,104 @@
+{
+  "format": "telar.spec/1",
+  "name": "wake-fail",
+  "schemas": {
+    "d": {
+      "kind": "struct",
+      "fields": {
+        "project": {
+          "schema": {
+            "kind": "string",
+            "nonEmpty": true
+          }
+        }
+      }
+    },
+    "ans": {
+      "kind": "struct",
+      "fields": {
+        "head": {
+          "schema": {
+            "kind": "string",
+            "nonEmpty": true
+          }
+        }
+      }
+    }
+  },
+  "classes": {
+    "ops": {
+      "authorizedRoles": [
+        "lead"
+      ],
+      "requires": [],
+      "admitsImpossible": false
+    }
+  },
+  "roles": {
+    "lead": {
+      "view": "all"
+    }
+  },
+  "checks": {
+    "ci.green": {
+      "input": "d"
+    }
+  },
+  "actions": {},
+  "messages": {},
+  "root": "p",
+  "protocols": {
+    "p": {
+      "states": [
+        "open",
+        "built",
+        "done"
+      ],
+      "start": "open",
+      "final": [
+        "done"
+      ],
+      "data": "d",
+      "children": [],
+      "steps": [
+        {
+          "name": "build",
+          "from": "open",
+          "to": "built",
+          "needs": [
+            {
+              "kind": "answer",
+              "roles": [
+                "lead"
+              ],
+              "shape": "ans"
+            }
+          ],
+          "then": []
+        },
+        {
+          "name": "green",
+          "from": "built",
+          "to": "done",
+          "needs": [
+            {
+              "kind": "check",
+              "check": "ci.green",
+              "args": {
+                "project": {
+                  "$field": "project"
+                }
+              }
+            }
+          ],
+          "then": []
+        }
+      ]
+    }
+  },
+  "roster": {
+    "seating": {},
+    "caps": {},
+    "grants": {}
+  }
+}

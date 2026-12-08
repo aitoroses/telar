@@ -1,0 +1,26 @@
+{
+  "format": "telar.scenario/1",
+  "id": "proof/wake-fail",
+  "title": "A project case waits on the lead, whose runner wake always fails",
+  "spec": "wake-fail.spec.json",
+  "steps": [
+    {
+      "input": {
+        "kind": "open",
+        "protocol": "p",
+        "data": {
+          "project": "alpha"
+        },
+        "as": "c"
+      },
+      "expect": {
+        "result": {
+          "ok": true
+        },
+        "states": {
+          "$c": "open"
+        }
+      }
+    }
+  ]
+}
