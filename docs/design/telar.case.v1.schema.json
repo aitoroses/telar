@@ -1,0 +1,166 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://telar.dev/schemas/telar.case.v1.schema.json",
+  "title": "telar.case/1",
+  "description": "One case, printed by telar case <id> --json. The text view is a pure render of this document.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "case",
+    "protocol",
+    "state",
+    "stateSince",
+    "openedAt",
+    "parent",
+    "title",
+    "titleSource",
+    "waitingOn",
+    "links",
+    "time",
+    "repeated",
+    "children",
+    "spec",
+    "fields"
+  ],
+  "properties": {
+    "format": { "const": "telar.case/1" },
+    "case": { "$ref": "#/$defs/caseId" },
+    "protocol": { "$ref": "#/$defs/nonEmptyString" },
+    "state": { "$ref": "#/$defs/nonEmptyString" },
+    "stateSince": {
+      "description": "When the case entered its current state.",
+      "$ref": "#/$defs/utc"
+    },
+    "openedAt": { "$ref": "#/$defs/utc" },
+    "parent": {
+      "description": "The parent case, or null for a root case.",
+      "oneOf": [{ "$ref": "#/$defs/caseId" }, { "type": "null" }]
+    },
+    "title": {
+      "description": "With titleSource fallback: `<protocol> of <parent>`, or `<protocol>` for a root case.",
+      "$ref": "#/$defs/nonEmptyString"
+    },
+    "titleSource": { "enum": ["fallback"] },
+    "waitingOn": {
+      "description": "Each waiting debt on the case.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["role", "seat", "shape", "since"],
+        "properties": {
+          "role": { "$ref": "#/$defs/nonEmptyString" },
+          "seat": {
+            "description": "The active seat that owes the debt, or null when no seat does.",
+            "oneOf": [{ "$ref": "#/$defs/nonEmptyString" }, { "type": "null" }]
+          },
+          "shape": { "$ref": "#/$defs/nonEmptyString" },
+          "since": { "$ref": "#/$defs/utc" }
+        }
+      }
+    },
+    "links": {
+      "description": "The evidence.refs of each check's latest check-observed fact, ordered by check.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["check", "kind", "id", "url"],
+        "properties": {
+          "check": { "$ref": "#/$defs/nonEmptyString" },
+          "kind": { "$ref": "#/$defs/nonEmptyString" },
+          "id": { "oneOf": [{ "$ref": "#/$defs/nonEmptyString" }, { "type": "null" }] },
+          "url": { "oneOf": [{ "$ref": "#/$defs/nonEmptyString" }, { "type": "null" }] }
+        }
+      }
+    },
+    "time": {
+      "description": "The state the case opened in, then one row per batch that changed its state. The last row is current.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["state", "from", "durationMs", "current"],
+        "properties": {
+          "state": { "$ref": "#/$defs/nonEmptyString" },
+          "from": { "$ref": "#/$defs/utc" },
+          "durationMs": {
+            "description": "Until the next row, or until now for the current row.",
+            "type": "integer",
+            "minimum": 0
+          },
+          "current": { "type": "boolean" }
+        }
+      }
+    },
+    "repeated": {
+      "description": "Each step the case took more than once, same-state steps included.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["step", "count"],
+        "properties": {
+          "step": { "$ref": "#/$defs/nonEmptyString" },
+          "count": { "type": "integer", "minimum": 2 }
+        }
+      }
+    },
+    "children": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["case", "protocol", "state", "waiting"],
+        "properties": {
+          "case": { "$ref": "#/$defs/caseId" },
+          "protocol": { "$ref": "#/$defs/nonEmptyString" },
+          "state": { "$ref": "#/$defs/nonEmptyString" },
+          "waiting": {
+            "description": "The role of the child's first waiting debt, or null.",
+            "oneOf": [{ "$ref": "#/$defs/nonEmptyString" }, { "type": "null" }]
+          }
+        }
+      }
+    },
+    "spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "moves"],
+      "properties": {
+        "version": { "$ref": "#/$defs/hash" },
+        "moves": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["from", "to", "at"],
+            "properties": {
+              "from": { "$ref": "#/$defs/hash" },
+              "to": { "$ref": "#/$defs/hash" },
+              "at": { "$ref": "#/$defs/utc" }
+            }
+          }
+        }
+      }
+    },
+    "fields": {
+      "description": "The case's data keys, in data order.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/nonEmptyString" }
+    }
+  },
+  "$defs": {
+    "nonEmptyString": { "type": "string", "minLength": 1 },
+    "caseId": { "type": "string", "minLength": 1 },
+    "hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "utc": {
+      "description": "ISO-8601 UTC, such as 2026-01-01T00:00:00Z.",
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    }
+  }
+}

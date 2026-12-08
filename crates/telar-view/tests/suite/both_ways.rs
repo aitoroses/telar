@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use serde_json::Value;
+    use std::collections::BTreeSet;
     use std::path::Path;
     use telar_core::case::{ReplayedWorld, replay_from_store};
     use telar_core::protocol::{CaseId, ValidatorRegistry};
@@ -14,14 +15,17 @@ mod tests {
     use telar_view::layout::{Layout, Toggle};
     use telar_view::render::{self, Line, Span, shown};
 
-    const FIXTURES: &str = concat!(
+    const SHOW: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../telar-cli/tests/fixtures/show"
     );
+    const OWN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+    const SCHEMA: &str = include_str!("../../../../docs/design/telar.case.v1.schema.json");
 
     fn world(name: &str) -> (ReplayedWorld, TimestampMs) {
         let dir = telar_scratch::scratch(name).unwrap();
-        let scenario = format!("{FIXTURES}/{name}.scenario.json");
+        let dir_of = if name == "loop" { OWN } else { SHOW };
+        let scenario = format!("{dir_of}/{name}.scenario.json");
         write_trail(Path::new(&scenario), &dir.join("trail.sqlite"), &[]).unwrap();
         let kind = PowerKind::Files {
             root: dir.to_str().unwrap().to_owned(),
@@ -128,30 +132,46 @@ mod tests {
 
     fn truth(doc: &CaseDoc, world: &ReplayedWorld, id: &CaseId) -> Result<(), String> {
         let engine_state = world.cases()[id].state().as_str();
-        let steps = (world.entries().iter())
-            .filter(|e| matches!(e.fact(), Fact::StepTaken { case_id, .. } if case_id == id))
-            .count();
+        let batches: BTreeSet<_> = (world.entries().iter())
+            .filter(|e| {
+                matches!(e.fact(), Fact::StepTaken { case_id, from, to, .. } if case_id == id && from != to)
+            })
+            .map(|e| e.batch_id().clone())
+            .collect();
         let shown_state = doc.time.last().map(|row| row.state.as_str());
         if doc.state != engine_state || shown_state != Some(engine_state) {
             return Err(format!(
                 "state {shown_state:?} is not the engine's {engine_state}"
             ));
         }
-        if doc.time.len() != steps.saturating_add(1) {
+        if doc.time.len() != batches.len().saturating_add(1) {
             return Err(format!(
-                "{} states shown for {steps} steps on the trail",
-                doc.time.len()
+                "{} states shown for {} state-changing batches on the trail",
+                doc.time.len(),
+                batches.len()
             ));
         }
         Ok(())
     }
 
     #[test]
-    fn every_case_of_both_worlds_holds_both_ways_and_truth() {
-        for name in ["base", "checked"] {
+    fn every_case_of_every_world_holds_both_ways_truth_and_the_schema_keys() {
+        let schema: Value = serde_json::from_str(SCHEMA).unwrap();
+        let required: BTreeSet<&str> = (schema["required"].as_array().unwrap().iter())
+            .map(|key| key.as_str().unwrap())
+            .collect();
+        for name in ["base", "checked", "loop"] {
             let (world, now) = world(name);
             for id in world.cases().keys() {
                 let doc = case(&inputs(&world, id.as_str(), now));
+                let value = serde_json::to_value(&doc).unwrap();
+                let keys: BTreeSet<&str> = value
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(String::as_str)
+                    .collect();
+                assert_eq!(keys, required, "telar.case/1 keys drift from its schema");
                 both_ways(&doc, &lines(&doc, now), now).unwrap();
                 truth(&doc, &world, id).unwrap();
             }
@@ -195,7 +215,7 @@ mod tests {
         both_ways(&doc, &lines(&doc, now), now).unwrap();
         let err = truth(&doc, &world, &CaseId::new("c-000001").unwrap()).unwrap_err();
         assert!(
-            err.contains("states shown for 1 steps on the trail"),
+            err.contains("states shown for 1 state-changing batches"),
             "{err}"
         );
     }

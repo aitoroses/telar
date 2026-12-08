@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use telar_core::case::{CaseSnapshot, OpenDebt, ReplayedWorld};
 use telar_core::protocol::CaseId;
 use telar_core::seat::SeatId;
-use telar_core::trail::{Entry, Fact};
+use telar_core::trail::{BatchId, Entry, Fact};
 use telar_core::world::TimestampMs;
 
 pub type Owed = (OpenDebt, Option<SeatId>);
@@ -104,21 +104,11 @@ fn opened_at(inputs: &CaseInputs) -> TimestampMs {
 }
 
 fn time(inputs: &CaseInputs) -> Vec<StateTime> {
-    let steps: Vec<(String, String, TimestampMs)> = (inputs.entries.iter())
-        .filter_map(|entry| {
-            let Fact::StepTaken { from, to, .. } = entry.fact() else {
-                return None;
-            };
-            Some((from.as_str().to_owned(), to.as_str().to_owned(), entry.at()))
-        })
+    let (first, changes) = state_changes(&inputs.entries);
+    let first = first.unwrap_or_else(|| inputs.case.state().as_str().to_owned());
+    let entered: Vec<Entered> = iter::once((first, opened_at(inputs)))
+        .chain(changes)
         .collect();
-    let first = steps.first().map_or_else(
-        || inputs.case.state().as_str().to_owned(),
-        |(from, _, _)| from.clone(),
-    );
-    let entered =
-        iter::once((first, opened_at(inputs))).chain(steps.into_iter().map(|(_, to, at)| (to, at)));
-    let entered: Vec<(String, TimestampMs)> = entered.collect();
     let ends = (entered.iter().skip(1).map(|(_, at)| *at)).chain([inputs.now]);
     let last = entered.len().saturating_sub(1);
     (entered.iter().zip(ends).enumerate())
@@ -129,6 +119,30 @@ fn time(inputs: &CaseInputs) -> Vec<StateTime> {
             current: index == last,
         })
         .collect()
+}
+
+type Entered = (String, TimestampMs);
+
+fn state_changes(entries: &[Entry]) -> (Option<String>, Vec<Entered>) {
+    let mut first = None;
+    let mut rows: Vec<Entered> = Vec::new();
+    let mut batch: Option<&BatchId> = None;
+    for entry in entries {
+        let Fact::StepTaken { from, to, .. } = entry.fact() else {
+            continue;
+        };
+        if from == to {
+            continue;
+        }
+        first.get_or_insert_with(|| from.as_str().to_owned());
+        let row = (to.as_str().to_owned(), entry.at());
+        match rows.last_mut() {
+            Some(last) if batch == Some(entry.batch_id()) => *last = row,
+            Some(_) | None => rows.push(row),
+        }
+        batch = Some(entry.batch_id());
+    }
+    (first, rows)
 }
 
 fn waiting(inputs: &CaseInputs, since: &str) -> Vec<Waiting> {

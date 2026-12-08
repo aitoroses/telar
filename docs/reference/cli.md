@@ -236,23 +236,23 @@ fields       head
 - The title: `<protocol> of <parent>`, or `<protocol>` for a root case.
 - `waiting on`: each waiting [debt](../learn/03-roles-seats-and-views.md#debt) with its role, the seat that owes it (`unseated` when none does) and its shape, or `nobody owes a debt`. A case that waits on a check owes no debt.
 - `links`, only when there are any: the `evidence.refs` of each check's latest `check-observed` fact, as check, kind, id and URL.
-- `time`: each state the case entered, in order, with how long it stayed. `+` marks the current state.
-- `repeated`, only when there are any: each step taken more than once, with its count.
+- `time`: the state the case opened in, then each state a batch moved it to, in order, with how long it stayed. A state the case left within the same batch is not shown, and a step that keeps the case in its state adds no row. `+` marks the current state.
+- `repeated`, only when there are any: each step taken more than once, with its count, steps that keep the case in its state included.
 - `children`: case, protocol, state and the role of the first waiting debt of each child, or `none`.
 - `spec`: the case's spec version, and each move to another version with when it happened ([Case moves](trail.md#case-moves)).
 - `fields`: the case's data keys, or `none`.
 
-Hashes and commit ids show their first 12 characters. Times show how long ago they were. `--json` prints the `telar.case/1` document, where every value the text shows is whole: times are ISO-8601 UTC, durations are `durationMs`, and `titleSource` is `fallback`.
+Hashes and commit ids show their first 12 characters. Times show how long ago they were. `--json` prints the `telar.case/1` document ([schema](../design/telar.case.v1.schema.json)), where every value the text shows is whole: times are ISO-8601 UTC, durations are `durationMs`, and `titleSource` is `fallback`.
 
 ```json
 {"format":"telar.case/1","case":"c-000002","protocol":"reading","state":"asked","stateSince":"2026-01-01T00:00:00Z","openedAt":"2026-01-01T00:00:00Z","parent":"c-000001","title":"reading of c-000001","titleSource":"fallback","waitingOn":[{"role":"reader","seat":"s-000002","shape":"verdict","since":"2026-01-01T00:00:00Z"}],"links":[],"time":[{"state":"open","from":"2026-01-01T00:00:00Z","durationMs":0,"current":false},{"state":"asked","from":"2026-01-01T00:00:00Z","durationMs":240000,"current":true}],"repeated":[],"children":[],"spec":{"version":"28e0228aa82c0cca030de89a9faf81039be5bcbb723f7c26bcc613baacc07cc9","moves":[]},"fields":[]}
 ```
 
-An unknown id refuses with `NOT_FOUND`, and the fix names the nearest case id on the trail:
+An unknown id refuses with `NOT_FOUND`. The fix names the nearest case id on the trail and the instance it read, or `telar status -i <instance>` when the trail has no case:
 
 ```text
 error: no case c-00002 on this trail (case ids look like c-000001) (NOT_FOUND)
-  try: telar case c-000002
+  try: telar case c-000002 -i acme
 ```
 
 Refuses with `CASE_NEEDS_HOST` under `TELAR_SEAT`, `NO_TRAIL`, `TRAIL_ERROR`, `REPLAY_ERROR`, `NO_INSTANCE`, or `NO_CONFIG`.

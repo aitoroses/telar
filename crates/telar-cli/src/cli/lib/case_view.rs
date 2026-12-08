@@ -23,8 +23,8 @@ pub(super) fn cmd_case<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let world = match load(cli_env) {
-        Ok(world) => world,
+    let (world, instance) = match load(cli_env) {
+        Ok(loaded) => loaded,
         Err(refusal) => return streams.refused(&refusal),
     };
     let now = now();
@@ -32,7 +32,7 @@ pub(super) fn cmd_case<O: Write, E: Write>(
         .ok()
         .and_then(|id| case_inputs(&world, &id, now));
     let Some(inputs) = inputs else {
-        return streams.refused(&not_found(raw, &world));
+        return streams.refused(&not_found(raw, &world, &instance));
     };
     let doc = case(&inputs);
     match format {
@@ -54,7 +54,7 @@ pub(super) fn now() -> TimestampMs {
     mint_clock_power().map_or(TimestampMs::new(0), |clock| clock.now_utc_ms())
 }
 
-fn load(cli_env: &CliEnv) -> Result<ReplayedWorld, Refusal> {
+fn load(cli_env: &CliEnv) -> Result<(ReplayedWorld, String), Refusal> {
     let context = Context::resolve(cli_env)?;
     if context.seat().is_some() {
         return Err(cli_refusal(
@@ -66,18 +66,18 @@ fn load(cli_env: &CliEnv) -> Result<ReplayedWorld, Refusal> {
     let store = open_readonly_store(&context.home(cli_env)?).map_err(|(code, message)| {
         cli_refusal(code, message, "Run telar host once to create the trail.")
     })?;
-    replay_from_store_with(&store, &default_validators(), &mut default_evaluators()).map_err(
-        |err| {
+    let world = replay_from_store_with(&store, &default_validators(), &mut default_evaluators())
+        .map_err(|err| {
             cli_refusal(
                 "REPLAY_ERROR",
                 err.to_string(),
                 "Run telar replay to see where the trail breaks.",
             )
-        },
-    )
+        })?;
+    Ok((world, context.instance()?))
 }
 
-fn not_found(raw: &str, world: &ReplayedWorld) -> Refusal {
+fn not_found(raw: &str, world: &ReplayedWorld, instance: &str) -> Refusal {
     let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
     let wanted = digits.parse::<u64>().ok();
     let number = |id: &CaseId| id.as_str().trim_start_matches("c-").parse::<u64>().ok();
@@ -90,8 +90,8 @@ fn not_found(raw: &str, world: &ReplayedWorld) -> Refusal {
         "NOT_FOUND",
         format!("no case {raw} on this trail (case ids look like c-000001)"),
         nearest.map_or_else(
-            || String::from("telar status"),
-            |id| format!("telar case {}", id.as_str()),
+            || format!("telar status -i {instance}"),
+            |id| format!("telar case {} -i {instance}", id.as_str()),
         ),
     )
 }

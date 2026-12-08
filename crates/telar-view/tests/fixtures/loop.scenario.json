@@ -1,0 +1,40 @@
+{
+  "format": "telar.scenario/1",
+  "id": "view/loop",
+  "title": "A case takes a same-state step twice, then leaves its state",
+  "spec": {
+    "format": "telar.spec/1",
+    "name": "loop",
+    "schemas": {
+      "empty": {"kind": "struct", "fields": {}},
+      "ans": {"kind": "union", "tag": "_tag", "variants": {"Again": {"kind": "struct", "fields": {}}, "Finish": {"kind": "struct", "fields": {}}}}
+    },
+    "classes": {},
+    "roles": {"lead": {"view": "all"}},
+    "checks": {},
+    "actions": {},
+    "messages": {},
+    "root": "loop",
+    "protocols": {
+      "loop": {
+        "states": ["open", "done"],
+        "start": "open",
+        "final": ["done"],
+        "data": "empty",
+        "children": [],
+        "steps": [
+          {"name": "again", "from": "open", "to": "open", "bound": {"max": 3, "onLimit": "lead"}, "needs": [{"kind": "answer", "roles": ["lead"], "shape": "ans", "variants": ["Again"]}], "then": []},
+          {"name": "finish", "from": "open", "to": "done", "needs": [{"kind": "answer", "roles": ["lead"], "shape": "ans", "variants": ["Finish"]}], "then": []}
+        ]
+      }
+    },
+    "roster": {"bindings": {"lead": {"by": "all"}}, "seating": {}, "caps": {}, "grants": {}}
+  },
+  "steps": [
+    {"input": {"kind": "bind-seat", "binding": "all", "role": "lead", "as": "l"}},
+    {"input": {"kind": "open", "protocol": "loop", "data": {}, "as": "c"}},
+    {"input": {"kind": "answer", "case": "$c", "seat": "$l", "payload": {"_tag": "Again"}}, "expect": {"states": {"$c": "open"}}},
+    {"input": {"kind": "answer", "case": "$c", "seat": "$l", "payload": {"_tag": "Again"}}, "expect": {"states": {"$c": "open"}}},
+    {"input": {"kind": "answer", "case": "$c", "seat": "$l", "payload": {"_tag": "Finish"}}, "expect": {"states": {"$c": "done"}}}
+  ]
+}
