@@ -594,6 +594,8 @@ export function call(frame) {
         let reopen_path = home.root.join("reopen.json");
         fs::write(&reopen_path, json!({ "_tag": "Reopen" }).to_string()).unwrap();
 
+        assert!(!show_variants(&home).contains(&String::from("LoopEscalation")));
+
         let first = answer_file(&home, &reopen_path, &[]);
         assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
         assert!(String::from_utf8_lossy(&first.stdout).contains("ANSWER_RECORDED"));
@@ -604,7 +606,8 @@ export function call(frame) {
         assert!(stdout(&dry).contains("BOUND_REACHED"), "{}", stdout(&dry));
         assert_eq!(fact_count(&trail), facts_after_first);
         assert_eq!(bound_fact_count(&trail), 0);
-        assert!(!show_variants(&home).contains(&String::from("LoopEscalation")));
+        assert!(show_variants(&home).contains(&String::from("Reopen")));
+        assert!(show_variants(&home).contains(&String::from("LoopEscalation")));
 
         let second = answer_file(&home, &reopen_path, &[]);
         assert_eq!(second.status.code(), Some(1));
@@ -616,6 +619,7 @@ export function call(frame) {
         assert_eq!(fact_count(&trail), facts_after_first + 1);
         assert_eq!(bound_fact_count(&trail), 1);
 
+        assert!(!show_variants(&home).contains(&String::from("Reopen")));
         assert!(show_variants(&home).contains(&String::from("LoopEscalation")));
 
         let esc_path = home.root.join("escalate.json");

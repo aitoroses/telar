@@ -5,7 +5,10 @@ mod tests {
     use telar_core::world::TimestampMs;
 
     use serde_json::{Value, json};
-    use telar_core::case::{CasePhase, DebtSubject::State, Engine, EngineError, replay_from_store};
+    use telar_core::case::{
+        CaseMove, CasePhase, DebtSubject::State, Engine, EngineError, ReplayError,
+        replay_from_store,
+    };
     use telar_core::protocol::{
         CaseId, CasesSpec, DataMap, InstallationSpec, JsonInteger, ProtocolName, RoleName,
         SpecProblem, SpecProblemKind, StateName, StoredInstallationSpec, ValidatorRegistry,
@@ -34,9 +37,9 @@ mod tests {
         engine_for(SPEC)
     }
 
-    fn engine_for(spec: &str) -> (Eng, SeatId) {
+    fn engine_from_spec(spec: InstallationSpec) -> (Eng, SeatId) {
         let mut eng = Engine::new(
-            InstallationSpec::from_json(spec).unwrap(),
+            spec,
             MemoryTrailStore::default(),
             ManualClock::new(TimestampMs::new(100)),
             ValidatorRegistry::new(),
@@ -48,6 +51,10 @@ mod tests {
             .unwrap()
             .seat_id;
         (eng, lead)
+    }
+
+    fn engine_for(spec: &str) -> (Eng, SeatId) {
+        engine_from_spec(InstallationSpec::from_json(spec).unwrap())
     }
 
     fn open_outcome(eng: &mut Eng, head: &str) -> CaseId {
@@ -177,25 +184,32 @@ mod tests {
     fn bound_reached_step_absent_from_debt_until_limit() {
         let (mut eng, lead) = new_engine();
         let cid = open_outcome(&mut eng, "h0");
-        let has_esc = |e: &Eng| {
-            e.debts(&cid).iter().any(|d| {
-                d.variants()
-                    .as_ref()
-                    .is_some_and(|vs| vs.iter().any(|v| v == "LoopEscalation"))
-            })
-        };
-        assert!(!has_esc(&eng));
-        for h in ["h1", "h2"] {
-            reopen(&mut eng, &cid, &lead, h).unwrap();
-            assert!(!has_esc(&eng));
-        }
-        let early = ans(
-            &mut eng,
-            &cid,
-            &lead,
-            &[("_tag", json!("LoopEscalation")), ("note", json!("early"))],
+        let esc = |note: &str| [("_tag", json!("LoopEscalation")), ("note", json!(note))];
+        assert!(!has_variant(&eng, &cid, "LoopEscalation"));
+        assert!(matches!(
+            ans(&mut eng, &cid, &lead, &esc("early0")),
+            Err(EngineError::UnsatisfiedNeed { .. })
+        ));
+        reopen(&mut eng, &cid, &lead, "h1").unwrap();
+        assert!(!has_variant(&eng, &cid, "LoopEscalation"));
+        assert!(matches!(
+            ans(&mut eng, &cid, &lead, &esc("early1")),
+            Err(EngineError::UnsatisfiedNeed { .. })
+        ));
+        reopen(&mut eng, &cid, &lead, "h2").unwrap();
+        assert!(has_variant(&eng, &cid, "LoopEscalation"));
+        ans(&mut eng, &cid, &lead, &esc("at-limit")).unwrap();
+        assert_eq!(eng.snapshot(&cid).unwrap().phase(), CasePhase::Closed);
+        assert_eq!(
+            eng.snapshot(&cid).unwrap().state(),
+            &StateName::new("escalated").unwrap()
         );
-        assert!(matches!(early, Err(EngineError::UnsatisfiedNeed { .. })));
+        let hits = (eng.store().read_all().unwrap().iter())
+            .filter(|e| e.kind == "bound-limit-reached")
+            .count();
+        assert_eq!(hits, 0);
+        let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(replayed.cases()[&cid].phase(), CasePhase::Closed);
     }
 
     #[test]
@@ -416,6 +430,304 @@ mod tests {
             errs.iter()
                 .any(|e| e.path == "protocols.outcome.steps[2].needs[0]")
         );
+    }
+
+    fn has_variant(eng: &Eng, cid: &CaseId, variant: &str) -> bool {
+        eng.debts(cid).iter().any(|d| {
+            d.variants()
+                .is_some_and(|vs| vs.iter().any(|v| v == variant))
+        })
+    }
+
+    fn spec_with_reopen_max(max: u64, note_field: Option<&str>) -> InstallationSpec {
+        let mut val = parse_strict_json(SPEC).unwrap();
+        val["protocols"]["outcome"]["steps"][1]["bound"]["max"] = json!(max);
+        if let Some(name) = note_field {
+            val["schemas"]["parent-data"]["fields"][name] = json!({
+                "schema": { "kind": "ref", "schema": "str" },
+                "optional": true
+            });
+        }
+        admit_val(&val).unwrap()
+    }
+
+    fn adopt_and_move(eng: &mut Eng, cid: &CaseId, next: InstallationSpec) {
+        eng.adopt_spec(next, None).unwrap();
+        eng.move_cases(&[CaseMove::plain(cid.clone())]).unwrap();
+    }
+
+    fn two_bound_spec(reopen_max: u64, mode: &str) -> InstallationSpec {
+        let mut steps = vec![
+            json!({"name": "reopen", "from": "working", "to": "working", "bound": {"max": reopen_max, "onLimit": "lead"}, "needs": [{"kind": "answer", "roles": ["lead"], "shape": "ans", "variants": ["Reopen"]}], "then": []}),
+            json!({"name": "retry", "from": "working", "to": "working", "bound": {"max": 1, "onLimit": "lead"}, "needs": [{"kind": "answer", "roles": ["lead"], "shape": "ans", "variants": ["Retry"]}], "then": []}),
+        ];
+        match mode {
+            "and" => {
+                steps.push(json!({"name": "esc-reopen", "from": "working", "to": "escalated", "needs": [{"kind": "bound-reached", "step": "reopen"}, {"kind": "answer", "roles": ["lead"], "shape": "ans", "variants": ["EscReopen"]}], "then": []}));
+                steps.push(json!({"name": "both", "from": "working", "to": "escalated", "needs": [{"kind": "bound-reached", "step": "reopen"}, {"kind": "bound-reached", "step": "retry"}, {"kind": "answer", "roles": ["lead"], "shape": "ans", "variants": ["Both"]}], "then": []}));
+            }
+            "any" => {
+                steps.push(json!({"name": "esc-any", "from": "working", "to": "escalated", "needs": [{"kind": "any", "of": [{"kind": "bound-reached", "step": "reopen"}, {"kind": "bound-reached", "step": "retry"}]}, {"kind": "answer", "roles": ["lead"], "shape": "ans", "variants": ["EscAny"]}], "then": []}));
+            }
+            other => panic!("unexpected mode {other}"),
+        }
+        let unit = json!({"kind": "struct", "fields": {}});
+        let raw = json!({
+            "format": "telar.spec/1", "name": "t8a-two-bound",
+            "schemas": {
+                "empty": unit,
+                "ans": {"kind": "union", "tag": "_tag", "variants": {
+                    "Reopen": unit, "Retry": unit, "EscReopen": unit, "Both": unit, "EscAny": unit
+                }}
+            },
+            "classes": {"ops": {"authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false}},
+            "roles": {"lead": {"view": "all"}},
+            "checks": {}, "actions": {}, "messages": {}, "root": "outcome",
+            "protocols": {"outcome": {
+                "states": ["working", "escalated"], "start": "working", "final": ["escalated"],
+                "data": "empty", "children": [], "steps": steps
+            }},
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": {}}
+        });
+        admit_val(&raw).unwrap()
+    }
+
+    fn open_empty(spec: InstallationSpec) -> (Eng, SeatId, CaseId) {
+        let mut eng = Engine::new(
+            spec,
+            MemoryTrailStore::default(),
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
+        )
+        .unwrap();
+        let lead = eng
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+        let cid = eng
+            .open_case(&ProtocolName::new("outcome").unwrap(), data(&[]))
+            .unwrap()
+            .case_id;
+        (eng, lead, cid)
+    }
+
+    #[test]
+    fn direct_loop_escalation_across_spec_move_and_after_limit_lowered() {
+        let (mut eng, lead) = new_engine();
+        let moved_at_limit = open_outcome(&mut eng, "h0");
+        reopen(&mut eng, &moved_at_limit, &lead, "h1").unwrap();
+        reopen(&mut eng, &moved_at_limit, &lead, "h2").unwrap();
+        adopt_and_move(
+            &mut eng,
+            &moved_at_limit,
+            spec_with_reopen_max(2, Some("v2")),
+        );
+        assert!(has_variant(&eng, &moved_at_limit, "LoopEscalation"));
+        ans(
+            &mut eng,
+            &moved_at_limit,
+            &lead,
+            &[("_tag", json!("LoopEscalation")), ("note", json!("moved"))],
+        )
+        .unwrap();
+        assert_eq!(
+            eng.snapshot(&moved_at_limit).unwrap().phase(),
+            CasePhase::Closed
+        );
+        replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+
+        let (mut eng2, lead2) = engine_from_spec(spec_with_reopen_max(3, None));
+        let lowered = open_outcome(&mut eng2, "l0");
+        reopen(&mut eng2, &lowered, &lead2, "l1").unwrap();
+        reopen(&mut eng2, &lowered, &lead2, "l2").unwrap();
+        assert!(!has_variant(&eng2, &lowered, "LoopEscalation"));
+        adopt_and_move(
+            &mut eng2,
+            &lowered,
+            spec_with_reopen_max(1, Some("lowered")),
+        );
+        assert!(has_variant(&eng2, &lowered, "LoopEscalation"));
+        ans(
+            &mut eng2,
+            &lowered,
+            &lead2,
+            &[
+                ("_tag", json!("LoopEscalation")),
+                ("note", json!("lowered")),
+            ],
+        )
+        .unwrap();
+        assert_eq!(eng2.snapshot(&lowered).unwrap().phase(), CasePhase::Closed);
+        replay_from_store(eng2.store(), &ValidatorRegistry::new()).unwrap();
+    }
+
+    #[test]
+    fn live_bounded_step_hit_after_limit_lowered_records_fact_and_replays() {
+        let (mut eng, lead) = engine_from_spec(spec_with_reopen_max(3, None));
+        let cid = open_outcome(&mut eng, "h0");
+        reopen(&mut eng, &cid, &lead, "h1").unwrap();
+        reopen(&mut eng, &cid, &lead, "h2").unwrap();
+        adopt_and_move(&mut eng, &cid, spec_with_reopen_max(1, Some("lowered")));
+
+        let hit = reopen(&mut eng, &cid, &lead, "h3").unwrap_err();
+        assert!(
+            matches!(hit, EngineError::BoundReached { ref entries, limit, .. } if entries.len() == 1 && limit.get() == 1)
+        );
+        assert!(!has_variant(&eng, &cid, "Reopen"));
+        assert!(has_variant(&eng, &cid, "LoopEscalation"));
+        let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(replayed.debts(&cid), eng.debts(&cid).as_slice());
+
+        ans(
+            &mut eng,
+            &cid,
+            &lead,
+            &[
+                ("_tag", json!("LoopEscalation")),
+                ("note", json!("after-hit")),
+            ],
+        )
+        .unwrap();
+        let after = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(after.cases()[&cid].phase(), CasePhase::Closed);
+    }
+
+    #[test]
+    fn forged_bound_limit_reached_below_effective_limit_still_fails_replay() {
+        let (mut eng, lead) = engine_from_spec(spec_with_reopen_max(3, None));
+        let cid = open_outcome(&mut eng, "h0");
+        reopen(&mut eng, &cid, &lead, "h1").unwrap();
+        let entries = eng.store().read_all().unwrap();
+        let last = entries.last().unwrap().clone();
+        let mut forged = entries;
+        forged.push(StoredEntry {
+            seq: Some(last.seq.unwrap() + 1),
+            batch_id: String::from("b-forged"),
+            id: String::from("f-forged"),
+            at_ms: last.at_ms,
+            spec_version: last.spec_version,
+            case_id: Some(cid.as_str().to_owned()),
+            provenance: StoredProvenance {
+                source: String::from("engine"),
+                r#ref: None,
+                method: String::from("bound-limit"),
+            },
+            kind: String::from("bound-limit-reached"),
+            payload: parse_exact_json(
+                &json!({
+                    "case_id": cid.as_str(),
+                    "bound": { "kind": "inline", "step": "reopen" },
+                    "step": "reopen",
+                    "limit": 3,
+                    "owner_role": "lead"
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        });
+        let store =
+            MemoryTrailStore::from_parts(eng.store().read_spec_artifacts().unwrap(), forged);
+        let err = replay_from_store(&store, &ValidatorRegistry::new()).unwrap_err();
+        assert!(matches!(err, ReplayError::InvalidBound { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn unlinked_bound_keeps_hold_or_abort_guard_without_premature_debt() {
+        let (mut eng, lead) = new_engine();
+        let cid = open_outcome(&mut eng, "u0");
+        ans(&mut eng, &cid, &lead, &[("_tag", json!("Ping"))]).unwrap();
+        assert!(!eng.debts(&cid)[0].shape().is_bound_resolution());
+        assert!(has_variant(&eng, &cid, "Ping"));
+
+        let hit = ans(&mut eng, &cid, &lead, &[("_tag", json!("Ping"))]).unwrap_err();
+        assert!(matches!(hit, EngineError::BoundReached { ref entries, .. } if entries.len() == 1));
+        assert_eq!(eng.debts(&cid)[0].shape(), &AnswerShape::bound_resolution());
+
+        let hold = [("_tag", json!("Hold")), ("rationale", json!("unlinked"))];
+        ans(&mut eng, &cid, &lead, &hold).unwrap();
+        assert!(!has_variant(&eng, &cid, "Ping"));
+        let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(replayed.debts(&cid), eng.debts(&cid).as_slice());
+    }
+
+    #[test]
+    fn legacy_one_bound_hit_then_limit_raised_replays_as_on_3_3_0() {
+        let (mut eng, lead) = engine_from_spec(spec_with_reopen_max(1, None));
+        let cid = open_outcome(&mut eng, "h0");
+        reopen(&mut eng, &cid, &lead, "h1").unwrap();
+        let hit = reopen(&mut eng, &cid, &lead, "h2").unwrap_err();
+        assert!(matches!(hit, EngineError::BoundReached { ref entries, .. } if entries.len() == 1));
+        assert!(has_variant(&eng, &cid, "LoopEscalation"));
+
+        adopt_and_move(&mut eng, &cid, spec_with_reopen_max(3, Some("raised")));
+        assert!(has_variant(&eng, &cid, "LoopEscalation"));
+        assert!(has_variant(&eng, &cid, "Reopen"));
+        let mid = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(mid.debts(&cid), eng.debts(&cid).as_slice());
+
+        ans(
+            &mut eng,
+            &cid,
+            &lead,
+            &[("_tag", json!("LoopEscalation")), ("note", json!("kept"))],
+        )
+        .unwrap();
+        let end = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(end.cases()[&cid].phase(), CasePhase::Closed);
+    }
+
+    #[test]
+    fn legacy_two_bound_hit_limit_raised_retry_hit_both_replays_as_on_3_3_0() {
+        let (mut eng, lead, cid) = open_empty(two_bound_spec(1, "and"));
+        ans(&mut eng, &cid, &lead, &[("_tag", json!("Reopen"))]).unwrap();
+        let r_hit = ans(&mut eng, &cid, &lead, &[("_tag", json!("Reopen"))]).unwrap_err();
+        assert!(
+            matches!(r_hit, EngineError::BoundReached { ref entries, .. } if entries.len() == 1)
+        );
+
+        adopt_and_move(&mut eng, &cid, two_bound_spec(3, "and"));
+        ans(&mut eng, &cid, &lead, &[("_tag", json!("Retry"))]).unwrap();
+        let t_hit = ans(&mut eng, &cid, &lead, &[("_tag", json!("Retry"))]).unwrap_err();
+        assert!(
+            matches!(t_hit, EngineError::BoundReached { ref entries, .. } if entries.len() == 1)
+        );
+
+        let live_prefix = eng.debts(&cid);
+        assert_eq!(live_prefix.len(), 1);
+        assert!(!live_prefix[0].shape().is_bound_resolution());
+        assert!(has_variant(&eng, &cid, "Both"));
+        let replayed_prefix = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(replayed_prefix.debts(&cid), live_prefix.as_slice());
+
+        ans(&mut eng, &cid, &lead, &[("_tag", json!("Both"))]).unwrap();
+        let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(replayed.cases()[&cid].phase(), CasePhase::Closed);
+    }
+
+    #[test]
+    fn legacy_any_reopen_retry_remedy_trail_replays_hold_as_on_3_3_0() {
+        let (mut eng, lead, cid) = open_empty(two_bound_spec(1, "any"));
+        ans(&mut eng, &cid, &lead, &[("_tag", json!("Reopen"))]).unwrap();
+        let r_hit = ans(&mut eng, &cid, &lead, &[("_tag", json!("Reopen"))]).unwrap_err();
+        assert!(
+            matches!(r_hit, EngineError::BoundReached { ref entries, .. } if entries.len() == 1)
+        );
+        assert!(!eng.debts(&cid)[0].shape().is_bound_resolution());
+
+        adopt_and_move(&mut eng, &cid, two_bound_spec(3, "any"));
+        ans(&mut eng, &cid, &lead, &[("_tag", json!("Retry"))]).unwrap();
+        let t_hit = ans(&mut eng, &cid, &lead, &[("_tag", json!("Retry"))]).unwrap_err();
+        assert!(
+            matches!(t_hit, EngineError::BoundReached { ref entries, .. } if entries.len() == 1)
+        );
+
+        assert_eq!(eng.debts(&cid)[0].shape(), &AnswerShape::bound_resolution());
+        let hold = [("_tag", json!("Hold")), ("rationale", json!("any-remedy"))];
+        ans(&mut eng, &cid, &lead, &hold).unwrap();
+        let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(replayed.debts(&cid), eng.debts(&cid).as_slice());
+        assert_eq!(replayed.cases()[&cid].phase(), CasePhase::Open);
     }
 
     #[test]

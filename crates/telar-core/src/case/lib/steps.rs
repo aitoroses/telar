@@ -291,7 +291,7 @@ pub(super) fn apply_bound_limit(
         || step_spec.from != rec.snapshot.state
         || &resolved_key != bound
         || rec.effective_bounds.get(bound) != Some(limit)
-        || count != limit.get()
+        || count < limit.get()
         || &bspec.on_limit != owner_role
         || rec.locked_bounds.contains(bound)
         || rec.reached_bounds.contains(bound)
