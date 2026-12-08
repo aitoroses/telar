@@ -65,7 +65,7 @@ mod tests {
 
     const INST: &str = concat!(
         "import { answer, contract, defineClass, defineInstallation, defineSource, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
-        "import { caseStory, cases } from \"telar/std\";\n",
+        "import { cases } from \"telar/std\";\n",
         "const w = role(\"worker\", { view: \"all\" });\n",
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const empty = contract(\"empty\", {});\n",
@@ -77,7 +77,7 @@ mod tests {
         "} } };\n",
         "const always = defineSource({ id: \"acme/source/always/1\", options: opts, event: { title: text },\n",
         "  poll: ({ options }) => [{ key: \"first\", at: \"2026-01-01T00:00:00Z\", data: { title: options.title } }] });\n",
-        "export const acme = defineInstallation({ name: \"acme\", queries: [cases, caseStory], sources: [always],\n",
+        "export const acme = defineInstallation({ name: \"acme\", queries: [cases], sources: [always],\n",
         "  spec: ({ name }: { readonly name: string }) => installation({\n",
         "    name, roles: [w], classes: [ops], root: work, protocols: [work],\n",
         "    roster: { seating: {}, caps: {}, grants: {} },\n",
@@ -95,7 +95,12 @@ mod tests {
         let rows = w.show(&["cases"])["rows"].clone();
         assert_eq!(rows.as_array().map(Vec::len), Some(1));
         assert_eq!(rows[0]["protocol"], "work");
-        let story = w.show(&["case-story", "c-000001"]).to_string();
+        let out = w
+            .telar()
+            .args(["case", "c-000001", "--story", "--no-pager"])
+            .assert()
+            .code(0);
+        let story = String::from_utf8(out.get_output().stdout.clone()).unwrap();
         assert!(story.contains("source nightly key first"), "{story}");
     }
 
@@ -134,7 +139,7 @@ mod tests {
 
     const SCHEDULE_INST: &str = concat!(
         "import { answer, contract, defineClass, defineInstallation, defineSource, fields, installation, protocol, role, step, t } from \"telar/spec\";\n",
-        "import { caseStory, cases, schedule } from \"telar/std\";\n",
+        "import { cases, schedule } from \"telar/std\";\n",
         "const w = role(\"worker\", { view: \"all\" });\n",
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const empty = contract(\"empty\", {});\n",
@@ -145,7 +150,7 @@ mod tests {
         "    ...nows.flatMap((now) => schedule.poll({ now, options }, powers)),\n",
         "    ...schedule.poll({ now: \"2026-03-29T02:00:00.000Z\", options: { at: \"02:30\", tz: \"Europe/Madrid\" } }, powers),\n",
         "  ] });\n",
-        "export const acme = defineInstallation({ name: \"acme\", queries: [cases, caseStory], sources: [replay],\n",
+        "export const acme = defineInstallation({ name: \"acme\", queries: [cases], sources: [replay],\n",
         "  spec: ({ name }: { readonly name: string }) => installation({\n",
         "    name, roles: [w], classes: [ops], root: round, protocols: [round],\n",
         "    roster: { seating: {}, caps: {}, grants: {} },\n",
@@ -165,15 +170,21 @@ mod tests {
             .iter()
             .map(|row| {
                 let case = row["case"].as_str().unwrap();
-                w.show(&["case-story", case])["rows"][0]["why"].to_string()
+                let out = w
+                    .telar()
+                    .args(["case", case, "--story", "--json"])
+                    .assert()
+                    .code(0);
+                let doc: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+                doc["events"][0]["summary"].as_str().unwrap().to_owned()
             })
             .collect();
         assert_eq!(
             stories,
             [
-                "\"source round key 2026-03-23T08:00:00.000Z\"",
-                "\"source round key 2026-03-30T07:00:00.000Z\"",
-                "\"source round key 2026-03-29T01:30:00.000Z\"",
+                "opened round by source round key 2026-03-23T08:00:00.000Z",
+                "opened round by source round key 2026-03-30T07:00:00.000Z",
+                "opened round by source round key 2026-03-29T01:30:00.000Z",
             ]
         );
     }

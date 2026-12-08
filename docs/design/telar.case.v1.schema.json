@@ -16,6 +16,8 @@
     "title",
     "titleSource",
     "waitingOn",
+    "nextSteps",
+    "cost",
     "links",
     "time",
     "repeated",
@@ -58,6 +60,47 @@
           "shape": { "$ref": "#/$defs/nonEmptyString" },
           "since": { "$ref": "#/$defs/utc" }
         }
+      }
+    },
+    "nextSteps": {
+      "description": "Each step leaving the current state and the status of each need.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["step", "to", "blockedByBound", "needs"],
+        "properties": {
+          "step": { "$ref": "#/$defs/nonEmptyString" },
+          "to": { "$ref": "#/$defs/nonEmptyString" },
+          "blockedByBound": { "type": "boolean" },
+          "needs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "detail", "status"],
+              "properties": {
+                "kind": { "$ref": "#/$defs/nonEmptyString" },
+                "detail": { "type": "string" },
+                "status": { "enum": ["met", "pending", "failed", "blocked"] }
+              }
+            }
+          }
+        }
+      }
+    },
+    "cost": {
+      "description": "Case cost from work-recorded turns with per-turn readingsScope.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["known", "usd", "reason", "turns", "unknownTurns", "sharedTurns"],
+      "properties": {
+        "known": { "type": "boolean" },
+        "usd": { "oneOf": [{ "type": "number", "minimum": 0 }, { "type": "null" }] },
+        "reason": { "oneOf": [{ "$ref": "#/$defs/nonEmptyString" }, { "type": "null" }] },
+        "turns": { "type": "integer", "minimum": 0 },
+        "unknownTurns": { "type": "integer", "minimum": 0 },
+        "sharedTurns": { "type": "integer", "minimum": 0 }
       }
     },
     "links": {
@@ -150,6 +193,10 @@
       "description": "The case's data keys, in data order. A key may be empty, as the engine allows.",
       "type": "array",
       "items": { "type": "string" }
+    },
+    "data": {
+      "description": "Present only when --data is passed: the full case data map.",
+      "type": "object"
     }
   },
   "$defs": {

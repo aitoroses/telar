@@ -61,7 +61,7 @@ mod tests {
         fn show_story(&self, case: &str) -> String {
             let out = self
                 .telar()
-                .args(["query", "case-story", case])
+                .args(["case", case, "--story", "--no-pager"])
                 .assert()
                 .code(0);
             String::from_utf8(out.get_output().stdout.clone()).unwrap()
@@ -76,7 +76,7 @@ mod tests {
 
     const INST: &str = concat!(
         "import { answer, contract, defineClass, defineInstallation, defineSource, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
-        "import { caseStory, cases } from \"telar/std\";\n",
+        "import { cases } from \"telar/std\";\n",
         "const w = role(\"worker\", { view: \"all\" });\n",
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const empty = contract(\"empty\", {});\n",
@@ -102,7 +102,7 @@ mod tests {
         "    if (artifacts === undefined) { throw new Error(\"NO_ARTIFACTS_ROOT\"); }\n",
         "    return once(powers.process({ executable: \"/bin/pwd\", args: [], cwd: artifacts }).stdout.trim());\n",
         "  } });\n",
-        "export const acme = defineInstallation({ name: \"acme\", queries: [cases, caseStory], sources: [ping, sneak, where, roots, art], capabilities: [\"process\"],\n",
+        "export const acme = defineInstallation({ name: \"acme\", queries: [cases], sources: [ping, sneak, where, roots, art], capabilities: [\"process\"],\n",
         "  spec: ({ name }: { readonly name: string }) => installation({\n",
         "    name, roles: [w], classes: [ops], root: work, protocols: [work],\n",
         "    roster: { seating: {}, caps: {}, grants: __GRANTS__ },\n",

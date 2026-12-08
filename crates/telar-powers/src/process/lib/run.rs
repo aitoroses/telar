@@ -1,6 +1,6 @@
 use super::{
-    DEFAULT_CALL_TIMEOUT, ProcessError, WAIT_POLL_STEP, read_bounded_stderr, remaining_until,
-    spawn_error, timeout_ms,
+    DEFAULT_CALL_TIMEOUT, ExitCode, ProcessError, WAIT_POLL_STEP, read_bounded_stderr,
+    remaining_until, spawn_error, timeout_ms,
 };
 use core::time::Duration;
 use std::io::{Read, Write};
@@ -126,6 +126,41 @@ pub(super) fn run_verified(req: &CommandRequest) -> Result<CommandOutput, Proces
         exit_code,
         stdout: take_utf8(&stdout_buf),
         stderr: take_utf8(&stderr_buf),
+    })
+}
+
+pub(super) fn pipe_inherited_verified(req: &CommandRequest) -> Result<ExitCode, ProcessError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ProcessPower is the sole A3 process execution boundary"
+    )]
+    let mut cmd = Command::new(&req.executable);
+    cmd.args(&req.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    cmd.envs(req.env.iter().map(|(k, v)| (k, v)));
+    if let Some(cwd) = &req.cwd {
+        cmd.current_dir(cwd);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| spawn_error(&req.executable, &err))?;
+    if let (Some(input), Some(mut pipe)) = (req.stdin.as_deref(), child.stdin.take()) {
+        drop(pipe.write_all(input.as_bytes()));
+    }
+    let status = child.wait().map_err(|err| ProcessError::Io {
+        message: err.to_string(),
+        stderr: String::new(),
+    })?;
+    let code = status
+        .code()
+        .and_then(|c| u8::try_from(c).ok())
+        .unwrap_or(1);
+    Ok(if status.success() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(code)
     })
 }
 

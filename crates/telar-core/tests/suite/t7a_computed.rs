@@ -4,7 +4,7 @@ mod tests {
     use std::rc::Rc;
     use telar_core::case::{
         AwaitedCheck, BriefCondition, Candidate, CheckOutcome, DebtSubject::State, Engine,
-        EngineError, ReplayError, ReplayedWorld, replay_from_store_with,
+        EngineError, NeedStatus, ReplayError, ReplayedWorld, replay_from_store_with,
         replay_view_from_store_with,
     };
     use telar_core::protocol::{
@@ -734,6 +734,51 @@ mod tests {
         assert_eq!(eng.case_awaited_checks(&ci).len(), 1);
         assert_eq!(eng.case_awaited_checks(&ci)[0].check().as_str(), "obs.ci");
         assert!(!eng.debts(&ci)[0].is_waiting());
+    }
+
+    #[test]
+    fn next_steps_evaluates_std_computed_guards_and_keeps_observed_pending() {
+        let mut eng = Engine::new(
+            nested_and_ruled_out_spec(),
+            MemoryTrailStore::default(),
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+            (Box::new(CompareEq), None),
+        )
+        .unwrap();
+        let nested = ProtocolName::new("nested").unwrap();
+        let fast = eng
+            .open_case(&nested, dm(&[("mode", "\"fast\""), ("tag", "\"t\"")]))
+            .unwrap()
+            .case_id;
+        let branched = ProtocolName::new("branched").unwrap();
+        let manual = eng
+            .open_case(&branched, dm(&[("mode", "\"manual\""), ("tag", "\"t\"")]))
+            .unwrap()
+            .case_id;
+        let ci = eng
+            .open_case(&branched, dm(&[("mode", "\"ci\""), ("tag", "\"t\"")]))
+            .unwrap()
+            .case_id;
+        let world = eng.replay_store(eng.store()).unwrap();
+        for (live, rep) in [
+            (eng.next_steps(&fast), world.next_steps(&fast)),
+            (eng.next_steps(&manual), world.next_steps(&manual)),
+            (eng.next_steps(&ci), world.next_steps(&ci)),
+        ] {
+            assert_eq!(live.as_slice(), rep);
+        }
+        assert_eq!(eng.next_steps(&fast)[0].needs[1].status, NeedStatus::Met);
+        assert_eq!(eng.next_steps(&ci)[0].needs[0].status, NeedStatus::Met);
+        assert_eq!(eng.next_steps(&ci)[0].needs[1].status, NeedStatus::Pending);
+        assert_eq!(
+            eng.next_steps(&manual)[0].needs[0].status,
+            NeedStatus::Failed
+        );
+        assert_eq!(
+            eng.next_steps(&manual)[0].needs[1].status,
+            NeedStatus::Pending
+        );
     }
 
     #[test]

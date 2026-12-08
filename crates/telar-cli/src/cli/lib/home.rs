@@ -50,12 +50,14 @@ pub(super) enum PauseState {
     Paused,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct Terminal {
     pub tty: bool,
     pub width: Option<u16>,
+    pub height: Option<u16>,
     pub color: ColorChoice,
     pub links: Links,
+    pub pager: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -75,15 +77,18 @@ impl Terminal {
             Some("1") => true,
             Some(_) | None => supports_hyperlinks::on(supports_hyperlinks::Stream::Stdout),
         };
+        let size = terminal_size::terminal_size();
         Self {
             tty,
-            width: terminal_size::terminal_size().map(|(width, _)| width.0),
+            width: size.map(|(width, _)| width.0),
+            height: size.map(|(_, height)| height.0),
             color: if tty && !color_off {
                 ColorChoice::Always
             } else {
                 ColorChoice::Never
             },
             links: if osc8 { Links::Osc8 } else { Links::Plain },
+            pager: read_env("TELAR_PAGER").or_else(|| read_env("PAGER")),
         }
     }
 }

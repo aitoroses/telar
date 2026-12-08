@@ -305,7 +305,7 @@ const queries = [
         let spec = fs::read_to_string(Path::new(SHOW_FIXTURES).join("show.spec.json")).unwrap();
         fs::write(
             dir.join("installation.js"),
-            format!("import {{ defineInstallation, defineQuery }} from \"telar/spec\";\nimport {{ caseStory, cases }} from \"telar/std\";\n{READ_MODEL_QUERIES}\nexport const acme = defineInstallation({{ name: \"acme\", spec: () => ({spec}), queries: [cases, caseStory, ...queries] }});\nexport const declare = acme.declare;\nexport const call = acme.call;\n"),
+            format!("import {{ defineInstallation, defineQuery }} from \"telar/spec\";\nimport {{ cases }} from \"telar/std\";\n{READ_MODEL_QUERIES}\nexport const acme = defineInstallation({{ name: \"acme\", spec: () => ({spec}), queries: [cases, ...queries] }});\nexport const declare = acme.declare;\nexport const call = acme.call;\n"),
         )
         .unwrap();
         let team = Team {
@@ -318,10 +318,6 @@ const queries = [
             .assert()
             .code(0);
         assert_eq!(team.show_args(&["cases"]).1["code"], "NO_TRAIL");
-        assert_eq!(
-            team.show_args(&["case-story", "c-000001"]).1["code"],
-            "NO_TRAIL"
-        );
         fs::create_dir_all(team.trail().parent().unwrap()).unwrap();
         write_trail(
             &Path::new(SHOW_FIXTURES).join("base.scenario.json"),
@@ -376,6 +372,10 @@ const queries = [
             ("c-000003", "reading", "asked", "open", Some("c-000001")),
             &json!(["reader"]),
         );
+        assert_eq!(
+            team.show_args(&["cases", "extra"]).1["code"],
+            "INVALID_QUERY_ARGS"
+        );
         assert_eq!(bytes(&team.trail()), before);
     }
 
@@ -415,20 +415,6 @@ const queries = [
             json!([{ "ahead": 1 }])
         );
         assert_eq!(bytes(&team.trail()), before, "a query changed the trail");
-    }
-
-    fn assert_std_refusals(team: &Team) {
-        for (args, expected) in [
-            (&["case-story"][..], "INVALID_QUERY_ARGS"),
-            (
-                &["case-story", "c-000001", "extra"][..],
-                "INVALID_QUERY_ARGS",
-            ),
-            (&["cases", "extra"][..], "INVALID_QUERY_ARGS"),
-            (&["case-story", ""][..], "INVALID_QUERY_ARGS"),
-        ] {
-            assert_eq!(team.show_args(args).1["code"], expected, "{args:?}");
-        }
     }
 
     fn seat_rows(team: &Team, seat: &str, args: &[&str]) -> Value {
@@ -509,11 +495,6 @@ const queries = [
             column(&reader(&["fact-seats"]), "seat"),
             [json!("s-000001"), json!("s-000003")]
         );
-        assert_eq!(reader(&["case-story", "c-000002"]), json!([]));
-        assert_ne!(
-            column(&reader(&["case-story", "c-000003"]), "seq"),
-            Vec::<Value>::new()
-        );
         assert_query_cases_match_the_seat_view(&team);
         let unknown = team
             .telar()
@@ -534,45 +515,5 @@ const queries = [
             before,
             "a seat query changed the trail"
         );
-    }
-
-    #[test]
-    fn std_query_case_story_lists_facts_and_refuses_bad_calls() {
-        let team = seeded_std_team("telar-std-story");
-        let before = bytes(&team.trail());
-        let (code, out) = team.show_args(&["case-story", "c-000002"]);
-        assert_eq!((code, out["query"].as_str()), (0, Some("case-story")));
-        let events = out["rows"].as_array().unwrap();
-        assert!(events.len() >= 6, "{out}");
-        let mut prev_seq = 0_i64;
-        for ev in events {
-            let seq = json_i64(&ev["seq"]);
-            assert!(seq > prev_seq && ev["id"].as_str().unwrap().starts_with("f-"));
-            prev_seq = seq;
-            let _ = json_i64(&ev["when"]);
-            for key in ["kind", "who", "what", "why"] {
-                assert_ne!(ev[key].as_str().unwrap(), "", "{key} empty in {ev}");
-            }
-        }
-        assert!(events.iter().any(|e| e["kind"] == "case-opened"
-            && e["what"].as_str().unwrap().contains("under c-000001")));
-        assert!(
-            events
-                .iter()
-                .any(|e| e["kind"] == "answer-recorded" && e["who"] == "reader (s-000002)")
-        );
-        assert!(events.iter().any(|e| e["kind"] == "case-closed"));
-        let p_rows = team.show_args(&["case-story", "c-000001"]).1["rows"]
-            .as_array()
-            .unwrap()
-            .clone();
-        assert!(p_rows.iter().any(|e| e["kind"] == "child-ended"));
-        assert!(!p_rows.iter().any(|e| e["kind"] == "answer-recorded"));
-        assert_eq!(
-            team.show_args(&["case-story", "c-999999"]).1["rows"],
-            json!([])
-        );
-        assert_std_refusals(&team);
-        assert_eq!(bytes(&team.trail()), before);
     }
 }

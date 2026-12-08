@@ -2,6 +2,7 @@ use super::adoption;
 use super::brief::{SeatBrief, compute_seat_brief};
 use super::computed::{BatchEvaluator, RecordedPlugins, recorded_answers};
 use super::engine::NextCounters;
+use super::next_steps::{NextStep, compute_next_steps};
 use super::queries::{
     Listing, OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view,
 };
@@ -25,6 +26,7 @@ pub struct ReplayedWorld {
     seats: BTreeMap<SeatId, SeatRecord>,
     role_availability: BTreeMap<RoleName, bool>,
     debts: BTreeMap<CaseId, Vec<OpenDebt>>,
+    next_steps: BTreeMap<CaseId, Vec<NextStep>>,
     seat_debts: BTreeMap<SeatId, Vec<OpenDebt>>,
     seat_views: BTreeMap<SeatId, SeatView>,
     seat_briefs: BTreeMap<SeatId, SeatBrief>,
@@ -50,6 +52,10 @@ impl ReplayedWorld {
     #[must_use]
     pub fn debts(&self, case_id: &CaseId) -> &[OpenDebt] {
         self.debts.get(case_id).map_or(&[], Vec::as_slice)
+    }
+    #[must_use]
+    pub fn next_steps(&self, case_id: &CaseId) -> &[NextStep] {
+        self.next_steps.get(case_id).map_or(&[], Vec::as_slice)
     }
     #[must_use]
     pub fn seat_debts(&self, seat_id: &SeatId) -> &[OpenDebt] {
@@ -288,6 +294,7 @@ fn build_replayed_world(
     (validators, evaluators): Seams<'_>,
 ) -> ReplayedWorld {
     let mut debts = BTreeMap::new();
+    let mut next_steps = BTreeMap::new();
     for cid in reducer.table.cases.keys() {
         debts.insert(
             cid.clone(),
@@ -295,6 +302,15 @@ fn build_replayed_world(
                 &reducer.artifacts,
                 &reducer.table,
                 (cid, None, Listing::Owed),
+                (validators, &mut *evaluators),
+            ),
+        );
+        next_steps.insert(
+            cid.clone(),
+            compute_next_steps(
+                &reducer.artifacts,
+                &reducer.table,
+                cid,
                 (validators, &mut *evaluators),
             ),
         );
@@ -318,6 +334,7 @@ fn build_replayed_world(
         seats: reducer.table.seats.clone(),
         role_availability: reducer.table.role_availability.clone(),
         debts,
+        next_steps,
         seat_debts,
         seat_views,
         seat_briefs,

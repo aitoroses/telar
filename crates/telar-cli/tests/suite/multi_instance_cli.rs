@@ -584,6 +584,42 @@ export default installation.config({{
     }
 
     #[test]
+    fn explicit_own_instance_config_verb_succeeds_from_other_installation_dir() {
+        let fleet = Fleet::new("mi-own-explicit-cwd");
+        fleet.add_manual("hub", QuerySet::StandardOnly);
+        let spoke_dir = fleet.add_runner("spoke", QuerySet::StandardOnly);
+        fleet.run_ok(&["host", "--all", "--once"]);
+
+        let hub_status = fleet.run_json(&["-i", "hub", "status", "--json"]);
+        let op_seat = format!("hub/{}", seat_id_for_role(&hub_status, "operator"));
+        let rev_seat = format!("hub/{}", seat_id_for_role(&hub_status, "reviewer"));
+
+        for seat in [&op_seat, &rev_seat] {
+            fleet
+                .telar(&spoke_dir)
+                .env("TELAR_SEAT", seat)
+                .args(["-i", "hub", "check"])
+                .assert()
+                .success();
+            fleet
+                .telar(&spoke_dir)
+                .env("TELAR_SEAT", seat)
+                .args(["-i", "hub", "query", "cases"])
+                .assert()
+                .success();
+        }
+        assert_eq!(
+            refusal_code(
+                fleet
+                    .telar(&spoke_dir)
+                    .env("TELAR_SEAT", &rev_seat)
+                    .args(["-i", "hub", "status"])
+            ),
+            "STATUS_NEEDS_HOST"
+        );
+    }
+
+    #[test]
     fn status_all_is_read_only_and_query_all_reports_rows_and_skipped() {
         let fleet = Fleet::new("mi-status-query-all");
         fleet.add_runner("alpha", QuerySet::WithCustom);

@@ -18,7 +18,10 @@ const CONTEXT_FILE: &str = "context.json";
 const CONTEXT_FORMAT: &str = "telar.context/1";
 
 pub(super) enum Context {
-    Explicit(String),
+    Explicit {
+        instance: String,
+        seat: Option<SeatAddress>,
+    },
     Seat(SeatAddress),
     Config(PathBuf),
     Active(String),
@@ -28,9 +31,7 @@ pub(super) enum Context {
 impl Context {
     pub(super) fn resolve(cli_env: &CliEnv) -> Result<Self, Refusal> {
         if let Some(instance) = &cli_env.explicit_instance {
-            authorize_cross_instance(cli_env)?;
-            drop(InstallationHome::resolve(instance, cli_env).map_err(home_error)?);
-            return Ok(Self::Explicit(instance.clone()));
+            return resolve_explicit(instance, cli_env);
         }
         if let Some(address) = seat_address(cli_env)? {
             return Ok(Self::Seat(address));
@@ -50,7 +51,7 @@ impl Context {
 
     pub(super) const fn rule(&self) -> &'static str {
         match self {
-            Self::Explicit(_) => "explicit",
+            Self::Explicit { .. } => "explicit",
             Self::Seat(_) => "TELAR_SEAT",
             Self::Config(_) => "config",
             Self::Active(_) => "active",
@@ -60,14 +61,21 @@ impl Context {
 
     pub(super) const fn seat(&self) -> Option<&SeatAddress> {
         match self {
-            Self::Seat(address) => Some(address),
-            Self::Explicit(_) | Self::Config(_) | Self::Active(_) | Self::Only(_) => None,
+            Self::Seat(address)
+            | Self::Explicit {
+                seat: Some(address),
+                ..
+            } => Some(address),
+            Self::Explicit { seat: None, .. }
+            | Self::Config(_)
+            | Self::Active(_)
+            | Self::Only(_) => None,
         }
     }
 
     pub(super) fn instance(&self) -> Result<String, Refusal> {
         match self {
-            Self::Explicit(instance) | Self::Active(instance) | Self::Only(instance) => {
+            Self::Explicit { instance, .. } | Self::Active(instance) | Self::Only(instance) => {
                 Ok(instance.clone())
             }
             Self::Seat(address) => Ok(address.installation.clone()),
@@ -92,7 +100,7 @@ impl Context {
                 Some(dir) => same_instance(&address.installation, dir).map(Some),
                 None => self.home(cli_env)?.read_config_dir().map_err(home_error),
             },
-            Self::Explicit(_) | Self::Active(_) | Self::Only(_) => {
+            Self::Explicit { .. } | Self::Active(_) | Self::Only(_) => {
                 self.home(cli_env)?.read_config_dir().map_err(home_error)
             }
         }
@@ -110,6 +118,22 @@ impl Context {
             )
         })
     }
+}
+
+fn resolve_explicit(instance: &str, cli_env: &CliEnv) -> Result<Context, Refusal> {
+    let mut same_seat = None;
+    if let Some(address) = seat_address(cli_env)? {
+        if address.installation == instance {
+            same_seat = Some(address);
+        } else {
+            require_all_view_seat(&address, cli_env)?;
+        }
+    }
+    drop(InstallationHome::resolve(instance, cli_env).map_err(home_error)?);
+    Ok(Context::Explicit {
+        instance: instance.to_owned(),
+        seat: same_seat,
+    })
 }
 
 fn registered_names(entries: &[RegisteredEntry]) -> Vec<String> {

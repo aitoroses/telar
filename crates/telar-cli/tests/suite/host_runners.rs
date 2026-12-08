@@ -133,7 +133,7 @@ pub(crate) mod tests {
 
     const INST: &str = concat!(
         "import { answer, contract, defineClass, defineInstallation, defineQuery, defineRunner, defineSource, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
-        "import { caseStory, cases, claudeCodeRunner } from \"telar/std\";\n",
+        "import { cases, claudeCodeRunner } from \"telar/std\";\n",
         "const w = role(\"worker\", { view: \"all\" });\n",
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const empty = contract(\"empty\", {});\n",
@@ -163,7 +163,8 @@ pub(crate) mod tests {
         "const text: StandardSchema<string> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => typeof raw === \"string\" ? { value: raw } : { issues: [{ message: \"must be a string\" }] } } };\n",
         "const more = defineSource({ id: \"acme/source/more/1\", options: rows, event: { title: text },\n",
         "  poll: (_input, p) => JSON.parse(p.process({ executable: \"fake-agent\", args: [\"events\", \"-\"] }).stdout) });\n",
-        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [fake, claudeCodeRunner], sources: [more], queries: [cases, caseStory, seatDims],\n",
+        "const seatBounds = defineQuery({ name: \"seat-bounds\", row: rows, sql: \"SELECT json_extract(payload, '$.seat_id') AS seat, COALESCE(json_extract(payload, '$.holder'), '{}') AS holder FROM facts WHERE kind = 'seat-bound' AND case_id = 'c-000001' ORDER BY seq\" });\n",
+        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [fake, claudeCodeRunner], sources: [more], queries: [cases, seatDims, seatBounds],\n",
         "  spec: ({ name, grants, bindings }: { readonly name: string; readonly grants?: Record<string, unknown>; readonly bindings?: Record<string, unknown> }) => installation({\n",
         "    name, roles: [w], classes: [ops], root: work, protocols: [work, gate, idle],\n",
         "    roster: { seating: {}, caps: {}, grants: (grants ?? { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }] }, \"telar.std\": { process: [{ executable: \"claude\", argsPrefix: [] }] } }) as never, ...(bindings ? { bindings: bindings as never } : {}) },\n",
@@ -725,18 +726,13 @@ pub(crate) mod tests {
             serde_json::from_slice::<Value>(&out.get_output().stdout).unwrap()["rows"].clone()
         };
         let bound = || {
-            let out = w
-                .telar()
-                .args(["query", "case-story", "c-000001"])
-                .assert()
-                .code(0);
-            let story: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
-            story["rows"]
+            let out = w.telar().args(["query", "seat-bounds"]).assert().code(0);
+            let res: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+            res["rows"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .filter(|r| r["kind"] == "seat-bound")
-                .map(|r| r["what"].as_str().unwrap().to_owned())
+                .map(|r| serde_json::from_str::<Value>(r["holder"].as_str().unwrap()).unwrap())
                 .collect::<Vec<_>>()
         };
         w.host_once();
@@ -753,10 +749,10 @@ pub(crate) mod tests {
         assert_eq!(
             bound(),
             [
-                "bound seat s-000001 as worker (case c-000001)",
-                "seat s-000001 held by model=opus, ref=thread-1, runner=fake, thread=thread-1",
-                "seat s-000001 held by account=acct-a, model=opus, ref=thread-1, runner=fake, runtime=fake-rt, thread=thread-1",
-                "seat s-000001 held by account=acct-b, model=opus, ref=thread-1, runner=fake, runtime=fake-rt, thread=thread-1",
+                json!({}),
+                json!({"model": "opus", "ref": "thread-1", "runner": "fake", "thread": "thread-1"}),
+                json!({"account": "acct-a", "model": "opus", "ref": "thread-1", "runner": "fake", "runtime": "fake-rt", "thread": "thread-1"}),
+                json!({"account": "acct-b", "model": "opus", "ref": "thread-1", "runner": "fake", "runtime": "fake-rt", "thread": "thread-1"}),
             ]
         );
         w.telar().arg("replay").assert().code(0);

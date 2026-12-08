@@ -203,6 +203,20 @@ impl ProcessPower {
         }
         run::run_verified(req)
     }
+
+    pub fn pipe_to_inherited(&self, req: &CommandRequest) -> Result<ExitCode, ProcessError> {
+        if !self
+            .allowed_execs
+            .iter()
+            .any(|c| c.matches(req.executable(), req.args()))
+        {
+            return Err(ProcessError::CommandNotGranted {
+                executable: req.executable().to_owned(),
+                args: req.args().to_vec(),
+            });
+        }
+        run::pipe_inherited_verified(req)
+    }
 }
 
 type LineMessage = Result<Option<String>, String>;

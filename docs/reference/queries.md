@@ -9,19 +9,20 @@ telar query [--all] [--json] <name> [<arg>...]
 Every single-instance query prints `{"query":"<name>","rows":[...]}` on stdout (target another registered instance with `-i <instance>` before `query`). With `--all`, `telar query` runs `<name>` read-only across every registered instance, attaching `"instance": "<name>"` to each row and isolating per-instance skips or load faults (`NO_TRAIL`, `UNKNOWN_QUERY`, `INVALID_REGISTRATION`, `TRAIL_ERROR`, `CONFIG_NOT_FOUND`, `CONFIG_ERROR`, `QUERY_FAILED`) into `skipped` without aborting healthy instances; it prints an aligned table, or with `--json` `{"query":"<name>","rows":[...],"skipped":[...]}`. Without `TELAR_SEAT`, a query reads the whole trail as the host. With `TELAR_SEAT` set, a single-instance query reads only that seat's view ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md) D2, D4); see [Multi-instance supervision](host.md#multi-instance-supervision-pause-and-resume) for cross-instance `TELAR_SEAT` rules:
 
 - The SQL runs on an in-memory copy of the trail; the home trail is not attached. The copy holds every `spec_artifacts` row and the facts of the cases in the seat's view, except a `child-ended` fact whose child is out of view and the message facts of messages not delivered or withheld to this seat (the messages `telar show` gives it). It also holds the case-less `seat-bound` and `seat-closed` facts of the seat and of the seats eligible for a case in its view.
-- The read-model tables hold only the cases in the view, and `facts` only their facts, so the std `cases` and `case-story` queries do too. A case out of view reads the same as a case that does not exist.
+- The read-model tables hold only the cases in the view, and `facts` only their facts, so the std `cases` query does too. A case out of view reads the same as a case that does not exist.
 - The installation module is loaded from the configuration directory the home records, so a seat can run a query from its own directory.
 
 ## Std queries
 
-`telar/std` exports queries that an installation lists in `defineInstallation({ queries })`, like any query it declares. Telar runs only the queries an installation lists, and std queries get nothing a declared query does not. `telar/std` also exports their row schemas, `CasesRow`, `CaseStoryRow` and `CaseSpendRow`, as Standard Schema v1 validators.
+<a id="case-spend"></a><a id="case-story"></a><a id="casespend"></a><a id="casespendrow"></a><a id="casestory"></a><a id="casestoryrow"></a>
+`telar/std` exports queries that an installation lists in `defineInstallation({ queries })`, like any query it declares. Telar runs only the queries an installation lists, and std queries get nothing a declared query does not. `telar/std` also exports the `CasesRow` row schema as a Standard Schema v1 validator. For a case's history or cost, use [`telar case`](cli.md#telar-case) (`--story` and `cost`).
 
 ```ts
 import { defineInstallation, type Installation } from "telar/spec";
-import { caseSpend, caseStory, cases, judgmentAccuracy } from "telar/std";
+import { cases, judgmentAccuracy } from "telar/std";
 declare const spec: () => Installation;
 
-export const acme = defineInstallation({ name: "acme", queries: [cases, caseStory, caseSpend, judgmentAccuracy], spec });
+export const acme = defineInstallation({ name: "acme", queries: [cases, judgmentAccuracy], spec });
 ```
 
 ### `cases`
@@ -40,38 +41,6 @@ import { cases, type CasesRow } from "telar/std"; import type { Query } from "te
 | `enteredAt` | `integer` | Unix milliseconds when the case entered `state` |
 | `timeInStateMs` | `integer` | Milliseconds in `state` (until now if open, or until close/cancel if ended) |
 | `waitingOn` | `string[]` | Sorted distinct roles the case currently waits on |
-
-### case-story <case>
-
-`telar query case-story <case>` lists every fact recorded for one case (`facts.case_id = :case`) in append order, or an empty `rows` array when the case has no facts. It reads only `facts`, so it does not replay the trail. An argument that is not a case identifier (`c-` and at least six digits) is refused with `INVALID_QUERY_ARGS`.
-
-| Field | Type | Meaning |
-| --- | --- | --- |
-| `seq` | `integer` | Trail append sequence number |
-| `id` | `string` | Fact identifier (`f-000001`) |
-| `when` | `integer` | Fact timestamp in Unix milliseconds |
-| `kind` | `string` | Fact kind from [Trail](trail.md) |
-| `who` | `string` | Role and seat (when known) or provenance source |
-| `what` | `string` | Summary of what the fact recorded |
-| `why` | `string` | Trigger, step, origin, reason, or provenance method |
-
-### case-spend <case>
-
-`telar query case-spend <case>` gives the spend on one case and its descendants by share, role and seat. It reads only `work-recorded`, `answer-recorded`, `case-opened` and `seat-bound` facts, so it does not replay the trail. Descendants are the cases whose `case-opened` `parent` leads back to `<case>`. An argument that is not a case identifier is refused with `INVALID_QUERY_ARGS`.
-
-A turn is one `work-recorded` fact, and its USD is `evidence.readings.usd`, then the `readings.usd` of facts recorded before `evidence`, or 0 when both are absent. A turn counts for every case its own seat answered between its `started_at` and 60 seconds after its `ended_at`, split evenly across those cases, including cases outside the lineage. Every seat with an `answer-recorded` fact on a lineage case, at any time, gets an `unattributed` row for its turns that answered nothing in their window. Nothing else is guessed. A seat that never answered any case belongs to no case, so no `case-spend` reports it. So `case` rows summed over every case, plus one `unattributed` row per seat that answered, plus the `work-recorded` USD of seats with no `answer-recorded` fact, equal the trail's total `work-recorded` USD.
-
-Under `TELAR_SEAT` the query returns no rows, because `work-recorded` facts carry no case and a seat's view holds only its cases' facts ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md)). Run it as host.
-
-| Field | Type | Meaning |
-| --- | --- | --- |
-| `share` | `string` | `case` for answers on `<case>`, `descendants` for answers on its descendants, `unattributed` for the seat's turns that answered nothing |
-| `role` | `string` | The role the seat was first bound to |
-| `seat` | `string` | Seat identifier (`s-000001`) |
-| `turns` | `integer` | Distinct turns counted in the row, at least 1 |
-| `usd` | `number` | Sum of the row's USD, not rounded |
-
-Rows are ordered `case`, `descendants`, `unattributed`, then by role and seat.
 
 ### judgment-accuracy
 
@@ -113,7 +82,7 @@ In TypeScript, `bindQuery(query, { kind: "case-opened" })` decodes the arguments
 
 ## The contract
 
-`checkQuery(query, fixture)` from `telar/contract` returns the violations of the query contract, empty when it holds. std runs it on `cases`, `caseStory`, `caseSpend` and `judgmentAccuracy`. Run it in your installation's tests against each query you declare. `select` runs one statement on a trail you build, so the suite needs no runtime of its own. Back it with `node:sqlite`, which refuses a named parameter the SQL does not name.
+`checkQuery(query, fixture)` from `telar/contract` returns the violations of the query contract, empty when it holds. std runs it on `cases` and `judgmentAccuracy`. Run it in your installation's tests against each query you declare. `select` runs one statement on a trail you build, so the suite needs no runtime of its own. Back it with `node:sqlite`, which refuses a named parameter the SQL does not name.
 
 ```ts
 import assert from "node:assert/strict";
@@ -282,32 +251,8 @@ import type { QueryRowResult, QueryRowSchema } from "telar/spec"; type Eq<A, B> 
 ```
 Standard Schema v1 validator interface used to decode each SQLite row returned by a [`Query`](#query). See [Query](../learn/05-versions-and-queries.md#query).
 
-### `CaseSpendRow`
-```ts
-import { CaseSpendRow } from "telar/std"; import type { QueryRowSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: [Eq<typeof CaseSpendRow, QueryRowSchema<CaseSpendRow>>, Eq<CaseSpendRow, { readonly share: "case" | "descendants" | "unattributed"; readonly role: string; readonly seat: string; readonly turns: number; readonly usd: number }>] = [true, true];
-```
-Standard Schema validator and row interface (`share`, `role`, `seat`, `turns`, `usd`) for [`caseSpend`](#casespend). See [Query](../learn/05-versions-and-queries.md#query) and [Trail](../learn/01-why-telar.md#trail).
-
-### `CaseStoryRow`
-```ts
-import { CaseStoryRow } from "telar/std"; import type { QueryRowSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: [Eq<typeof CaseStoryRow, QueryRowSchema<CaseStoryRow>>, Eq<CaseStoryRow, { readonly seq: number; readonly id: string; readonly when: number; readonly kind: string; readonly who: string; readonly what: string; readonly why: string }>] = [true, true];
-```
-Standard Schema validator and row interface (`seq`, `id`, `when`, `kind`, `who`, `what`, `why`) for [`caseStory`](#casestory). See [Query](../learn/05-versions-and-queries.md#query) and [Trail](../learn/01-why-telar.md#trail).
-
 ### `CasesRow`
 ```ts
 import { CasesRow } from "telar/std"; import type { CasePhase } from "telar/scenario"; import type { QueryRowSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: [Eq<typeof CasesRow, QueryRowSchema<CasesRow>>, Eq<CasesRow, { readonly case: string; readonly protocol: string; readonly state: string; readonly phase: CasePhase; readonly parent: string | null; readonly enteredAt: number; readonly timeInStateMs: number; readonly waitingOn: readonly string[] }>] = [true, true];
 ```
 Standard Schema validator and row interface (`case`, `protocol`, `state`, `phase`, `parent`, `enteredAt`, `timeInStateMs`, `waitingOn`) for [`cases`](#cases). See [Query](../learn/05-versions-and-queries.md#query) and [Case](../learn/01-why-telar.md#case).
-
-### `caseSpend`
-```ts
-import { caseSpend, type CaseSpendRow } from "telar/std"; import type { Query, QueryArg } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof caseSpend, Query<CaseSpendRow, { readonly case: QueryArg<string> }>> = true;
-```
-Standard [`case-spend`](#case-spend) query giving the spend on one case and its descendants by share, role and seat; requires a valid `c-<6+ digits>` `case` argument. See [Query](../learn/05-versions-and-queries.md#query) and [Trail](../learn/01-why-telar.md#trail).
-
-### `caseStory`
-```ts
-import { caseStory, type CaseStoryRow } from "telar/std"; import type { Query, QueryArg } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof caseStory, Query<CaseStoryRow, { readonly case: QueryArg<string> }>> = true;
-```
-Standard `case-story` query listing one case's facts in append order as who, what, and why; requires a valid `c-<6+ digits>` `case` argument. See [Query](../learn/05-versions-and-queries.md#query) and [Trail](../learn/01-why-telar.md#trail).
