@@ -13,5 +13,6 @@ pub use self::lib::{
     recorded_ref, resolve_seat_answer_target, short_digest, start_prompt,
 };
 pub use self::lib::{
-    InitialWakeOutcome, StuckBackoff, StuckSeatNotice, decide_initial_wake, stuck_notice_prompt,
+    BackoffClock, InitialWakeOutcome, StuckBackoff, StuckSeatNotice, decide_initial_wake,
+    stuck_notice_prompt,
 };

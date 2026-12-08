@@ -130,7 +130,7 @@ impl Supervisor {
     }
 
     fn tick_named(&mut self, name: &str, clock: &ClockPower) {
-        let now = clock.now_utc_ms().as_i64();
+        let now = clock.elapsed_ms();
         let Some(inst) = self.instances.get_mut(name) else {
             return;
         };
@@ -199,7 +199,7 @@ pub(super) fn cmd_host_all<O: Write, E: Write>(
                 if let Err(msg) = supervisor.tick(cli_env, &clock) {
                     writeln!(streams.err, "{msg}")?;
                 }
-                let wait_ms = supervisor.next_wait_ms(clock.now_utc_ms().as_i64());
+                let wait_ms = supervisor.next_wait_ms(clock.elapsed_ms());
                 clock.wait_interval(Duration::from_millis(wait_ms));
             }
         }
@@ -221,10 +221,7 @@ fn tick_instance(inst: &mut SupervisedInstance, clock: &ClockPower) {
             inst.consecutive_errors = 0;
             inst.last_poll_ms = i64::try_from(poll_ms).unwrap_or(DEFAULT_BACKOFF_BASE_MS);
             drop(inst.home.clear_last_error());
-            inst.next_due_ms = clock
-                .now_utc_ms()
-                .as_i64()
-                .saturating_add(inst.last_poll_ms);
+            inst.next_due_ms = clock.elapsed_ms().saturating_add(inst.last_poll_ms);
         }
         Err(msg) => {
             inst.loaded = None;
@@ -289,10 +286,7 @@ fn acquire_lock(inst: &mut SupervisedInstance, clock: &ClockPower) -> bool {
             true
         }
         Ok(None) => {
-            inst.next_due_ms = clock
-                .now_utc_ms()
-                .as_i64()
-                .saturating_add(DISCOVERY_POLL_MS);
+            inst.next_due_ms = clock.elapsed_ms().saturating_add(DISCOVERY_POLL_MS);
             false
         }
         Err(msg) => {
@@ -356,7 +350,7 @@ fn record_fault(inst: &mut SupervisedInstance, clock: &ClockPower, msg: &str) {
         .clamp(MIN_WAIT_MS, DEFAULT_BACKOFF_BASE_MS);
     let factor = 1_i64.checked_shl(shift).unwrap_or(16);
     let backoff = base.saturating_mul(factor).min(MAX_BACKOFF_MS);
-    inst.next_due_ms = now.saturating_add(backoff);
+    inst.next_due_ms = clock.elapsed_ms().saturating_add(backoff);
 }
 
 fn parse_error_parts(raw: &str) -> (String, String) {

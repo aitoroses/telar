@@ -4,8 +4,8 @@ mod tests {
     use telar_core::protocol::{NonEmptyString, parse_exact_json};
     use telar_core::trail::Work;
     use telar_std::host::{
-        InitialWakeOutcome, NudgePhase, PassOutcome, RunnerReport, RunnerState, SeatAddress,
-        SeatCli, SeatRunnerState, SeatWork, StuckBackoff, StuckSeatNotice, TellKind,
+        BackoffClock, InitialWakeOutcome, NudgePhase, PassOutcome, RunnerReport, RunnerState,
+        SeatAddress, SeatCli, SeatRunnerState, SeatWork, StuckBackoff, StuckSeatNotice, TellKind,
         ThreadSnapshot, ThreadStatus, ToldRecord, decide_initial_wake, decide_pass, nudge_prompt,
         parse_runner_report, record_wake_failure, stuck_notice_prompt,
     };
@@ -46,13 +46,27 @@ mod tests {
         }
     }
 
+    fn clock_at(now_ms: i64) -> BackoffClock<'static> {
+        BackoffClock {
+            origin: "origin-1",
+            now_ms,
+        }
+    }
+
     fn pass_at(
         prev: Option<&ToldRecord>,
         work: &SeatWork,
         thread: &ThreadSnapshot,
         now_ms: i64,
     ) -> PassOutcome {
-        decide_pass(prev, work, thread, now_ms, &StuckBackoff::default()).unwrap()
+        decide_pass(
+            prev,
+            work,
+            thread,
+            clock_at(now_ms),
+            &StuckBackoff::default(),
+        )
+        .unwrap()
     }
 
     fn fail_at(
@@ -67,7 +81,7 @@ mod tests {
             work,
             loc,
             (kind, err),
-            (now_ms, &StuckBackoff::default()),
+            (clock_at(now_ms), &StuckBackoff::default()),
         )
         .unwrap()
     }
@@ -304,54 +318,95 @@ mod tests {
     }
 
     #[test]
+    fn cross_origin_stuck_record_rearms_instead_of_firing() {
+        let work = work_with_debt("go");
+        let backoff = StuckBackoff::default();
+        let PassOutcome::Tell { record: first, .. } = pass_at(None, &work, &idle("0"), 0) else {
+            panic!("expected wake");
+        };
+        let PassOutcome::Tell { record: second, .. } = pass_at(Some(&first), &work, &idle("1"), 10)
+        else {
+            panic!("expected rewake");
+        };
+        let PassOutcome::MarkStuck { record: stuck } =
+            pass_at(Some(&second), &work, &idle("2"), 20)
+        else {
+            panic!("expected stuck");
+        };
+        assert_eq!(stuck.wake_clock_origin.as_deref(), Some("origin-1"));
+        assert_eq!(stuck.next_wake_at_ms, Some(600_020));
+
+        let other_clock = BackoffClock {
+            origin: "origin-2",
+            now_ms: 9_999_999,
+        };
+        let PassOutcome::RecordOnly { record: rearmed } =
+            decide_pass(Some(&stuck), &work, &idle("2"), other_clock, &backoff).unwrap()
+        else {
+            panic!("expected RecordOnly re-arm on different clock origin");
+        };
+        assert_eq!(rearmed.wake_clock_origin.as_deref(), Some("origin-2"));
+        assert_eq!(rearmed.next_wake_at_ms, Some(9_999_999 + 600_000));
+        assert_eq!(rearmed.stuck_rewakes, 0);
+
+        let InitialWakeOutcome::RecordOnly {
+            record: initial_rearmed,
+        } = decide_initial_wake(Some(&stuck), &work, other_clock, &backoff).unwrap()
+        else {
+            panic!("expected initial RecordOnly re-arm on different clock origin");
+        };
+        assert_eq!(
+            initial_rearmed.wake_clock_origin.as_deref(),
+            Some("origin-2")
+        );
+        assert_eq!(initial_rearmed.next_wake_at_ms, Some(9_999_999 + 600_000));
+    }
+
+    #[test]
     fn initial_wake_backoff_schedules_legacy_and_retries_when_due() {
         let work = work_with_debt("go");
         let backoff = StuckBackoff::new(vec![1_000, 2_000]).unwrap();
-
-        let loc = || (String::new(), String::from("turn:0"));
-        let f1 =
-            record_wake_failure(None, &work, loc(), (TellKind::Work, "e"), (10, &backoff)).unwrap();
-        let f2 = record_wake_failure(
-            Some(&f1),
-            &work,
-            loc(),
-            (TellKind::Work, "e"),
-            (20, &backoff),
-        )
-        .unwrap();
-        let stuck = record_wake_failure(
-            Some(&f2),
-            &work,
-            loc(),
-            (TellKind::Work, "e"),
-            (30, &backoff),
-        )
-        .unwrap();
+        let fail = |prev: Option<&ToldRecord>, ms: i64| {
+            let loc = (String::new(), String::from("turn:0"));
+            record_wake_failure(
+                prev,
+                &work,
+                loc,
+                (TellKind::Work, "e"),
+                (clock_at(ms), &backoff),
+            )
+            .unwrap()
+        };
+        let f1 = fail(None, 10);
+        let f2 = fail(Some(&f1), 20);
+        let stuck = fail(Some(&f2), 30);
         assert_eq!(stuck.next_wake_at_ms, Some(1_030));
         assert_eq!(
-            decide_initial_wake(Some(&stuck), &work, 1_029, &backoff).unwrap(),
+            decide_initial_wake(Some(&stuck), &work, clock_at(1_029), &backoff).unwrap(),
             InitialWakeOutcome::NoOp
         );
         assert!(matches!(
-            decide_initial_wake(Some(&stuck), &work, 1_030, &backoff).unwrap(),
+            decide_initial_wake(Some(&stuck), &work, clock_at(1_030), &backoff).unwrap(),
             InitialWakeOutcome::Wake {
                 kind: TellKind::Work,
                 ..
             }
         ));
 
-        let legacy_initial = ToldRecord {
+        let legacy = ToldRecord {
             next_wake_at_ms: None,
+            wake_clock_origin: None,
             ..stuck
         };
         let InitialWakeOutcome::RecordOnly { record: scheduled } =
-            decide_initial_wake(Some(&legacy_initial), &work, 500, &backoff).unwrap()
+            decide_initial_wake(Some(&legacy), &work, clock_at(500), &backoff).unwrap()
         else {
             panic!("expected RecordOnly scheduling legacy initial stuck backoff");
         };
         assert_eq!(scheduled.next_wake_at_ms, Some(1_500));
+        assert_eq!(scheduled.wake_clock_origin.as_deref(), Some("origin-1"));
         assert_eq!(
-            decide_initial_wake(Some(&scheduled), &empty_work(), 500, &backoff).unwrap(),
+            decide_initial_wake(Some(&scheduled), &empty_work(), clock_at(500), &backoff).unwrap(),
             InitialWakeOutcome::Clear
         );
     }

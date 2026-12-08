@@ -16,7 +16,7 @@ use telar_core::protocol::{ExactJson, parse_exact_json};
 use telar_core::seat::{SeatId, SeatKey, SeatRecord};
 use telar_core::world::{AllowedCommand, GrantIssuer, ManualClock, PowerKind};
 use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
-use telar_std::host::{InitialWakeOutcome, decide_initial_wake};
+use telar_std::host::{BackoffClock, InitialWakeOutcome, decide_initial_wake};
 use telar_std::host::{
     NudgePhase, PassOutcome, RelayRefusal, RunnerReport, RunnerState, SeatAddress, SeatCli,
     SeatRef, SeatRunnerState, SeatWork, TellKind, ThreadSnapshot, ThreadStatus, ToldRecord,
@@ -153,7 +153,7 @@ pub(super) fn run_seat_nudge_pass(
     home: &InstallationHome,
     (trail, err): (&mut OpenedTrail, &mut impl Write),
     seats: &[ActiveSeatInfo],
-    now_ms: i64,
+    clock: BackoffClock<'_>,
 ) -> Result<(), String> {
     let registry = RunnerRegistry::new(config, home);
     for seat in seats {
@@ -170,7 +170,7 @@ pub(super) fn run_seat_nudge_pass(
             seat: seat.clone(),
             runner_id,
             options: &config.seating.effective_options(&seat.role),
-            now_ms,
+            clock,
             refused: Vec::new(),
             ended_under: false,
         };
@@ -196,7 +196,7 @@ pub(super) fn run_seat_nudge_pass(
             Err(SeatPassError::Host(e)) => return Err(e),
         }
     }
-    notify_stuck_seats(config, home, &registry, (trail, err), (seats, now_ms))
+    notify_stuck_seats(config, home, &registry, (trail, err), (seats, clock))
 }
 
 pub(super) fn record_seat_report(
@@ -571,7 +571,7 @@ struct SeatPassCtx<'a> {
     seat: ActiveSeatInfo,
     runner_id: &'a str,
     options: &'a BTreeMap<String, ExactJson>,
-    now_ms: i64,
+    clock: BackoffClock<'a>,
     refused: Vec<RelayRefusal>,
     ended_under: bool,
 }
@@ -670,23 +670,17 @@ fn handle_wake_failure(
     kind: TellKind,
     error: String,
 ) -> SeatPassError {
-    let backoff = &ctx.config.seating.stuck.backoff;
-    let record = match record_wake_failure(
-        prev,
-        &ctx.seat.work,
-        (thread, told_turn),
-        (kind, &error),
-        (ctx.now_ms, backoff),
-    ) {
+    let pair = (ctx.clock, &ctx.config.seating.stuck.backoff);
+    let loc = (thread, told_turn);
+    let record = match record_wake_failure(prev, &ctx.seat.work, loc, (kind, &error), pair) {
         Ok(record) => record,
         Err(e) => return SeatPassError::Host(format!("HOST_ERROR: {e}")),
     };
     if let Err(e) = ctx.home.write_told(&record) {
         return SeatPassError::Host(e);
     }
-    let already_stuck =
-        prev.is_some_and(|p| p.phase == NudgePhase::Stuck && p.digest == record.digest);
-    if record.phase == NudgePhase::Stuck && !already_stuck {
+    let was_stuck = prev.is_some_and(|p| p.phase == NudgePhase::Stuck && p.digest == record.digest);
+    if record.phase == NudgePhase::Stuck && !was_stuck {
         SeatPassError::StuckWake {
             error,
             attempts: record.consecutive_wake_failures,
@@ -704,7 +698,7 @@ fn apply_pass_outcome(
     snapshot: &ThreadSnapshot,
 ) -> Result<(), SeatPassError> {
     let backoff = &ctx.config.seating.stuck.backoff;
-    let outcome = decide_pass(prev, &ctx.seat.work, snapshot, ctx.now_ms, backoff)
+    let outcome = decide_pass(prev, &ctx.seat.work, snapshot, ctx.clock, backoff)
         .map_err(|e| format!("HOST_ERROR: {e}"))?;
     match outcome {
         PassOutcome::SkipBusy | PassOutcome::NoOp => Ok(()),
@@ -775,7 +769,7 @@ fn wake_initial_seat(
 ) -> Result<(), SeatPassError> {
     let prev = ctx.home.read_told(&ctx.seat.id)?;
     let backoff = &ctx.config.seating.stuck.backoff;
-    let decision = decide_initial_wake(prev.as_ref(), &ctx.seat.work, ctx.now_ms, backoff)
+    let decision = decide_initial_wake(prev.as_ref(), &ctx.seat.work, ctx.clock, backoff)
         .map_err(|e| format!("HOST_ERROR: {e}"))?;
     let (kind, digest) = match decision {
         InitialWakeOutcome::Clear => return Ok(ctx.home.remove_told(&ctx.seat.id)?),
@@ -870,12 +864,9 @@ fn legacy_seat_ref(home: &InstallationHome, seat: &str) -> Result<Option<String>
     Ok(read_seat_state(home, seat)?.legacy_ref)
 }
 
-pub(super) fn read_seat_state(
-    home: &InstallationHome,
-    seat: &str,
-) -> Result<SeatRunnerState, String> {
+pub(super) fn read_seat_state(home: &InstallationHome, s: &str) -> Result<SeatRunnerState, String> {
     let state = home.state_files()?;
-    let rel = format!("seats/{seat}.json");
+    let rel = format!("seats/{s}.json");
     if !state
         .exists(&rel)
         .map_err(|e| format!("STATE_ERROR: {e}"))?

@@ -59,18 +59,18 @@ mod tests {
     }
 
     #[test]
-    fn clock_power_elapsed_and_monotonic_ms_are_non_decreasing() {
+    fn clock_power_elapsed_is_non_decreasing_and_origins_are_distinct() {
         let grant = GrantIssuer::new(vec![PowerKind::Clock])
             .issue(PowerKind::Clock)
             .unwrap();
-        let clock = ClockPower::from_grant(grant).unwrap();
-        let e1 = clock.elapsed_ms();
-        let m1 = clock.monotonic_ms();
-        let e2 = clock.elapsed_ms();
-        let m2 = clock.monotonic_ms();
+        let clock_a = ClockPower::from_grant(grant.clone()).unwrap();
+        let clock_b = ClockPower::from_grant(grant).unwrap();
+        let e1 = clock_a.elapsed_ms();
+        let e2 = clock_a.elapsed_ms();
         assert!(e1 >= 0);
         assert!(e2 >= e1);
-        assert!(m2 >= m1);
+        assert_ne!(clock_a.origin_id(), "");
+        assert_ne!(clock_a.origin_id(), clock_b.origin_id());
     }
 
     fn assert_wrong_powers(files: Grant, network: Grant, clock: Grant, process: Grant) {

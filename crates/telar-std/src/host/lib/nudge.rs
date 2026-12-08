@@ -84,6 +84,12 @@ pub fn short_digest(digest: &str) -> &str {
 
 pub const WAKE_FAILURE_LIMIT: u32 = 3;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackoffClock<'a> {
+    pub origin: &'a str,
+    pub now_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StuckBackoff(Vec<i64>);
 
@@ -95,13 +101,11 @@ impl Default for StuckBackoff {
 
 impl StuckBackoff {
     #[must_use]
-    pub fn new(schedule_ms: Vec<i64>) -> Option<Self> {
-        (!schedule_ms.is_empty()
-            && schedule_ms.iter().all(|&ms| ms > 0)
-            && schedule_ms
-                .windows(2)
-                .all(|w| matches!(w, [a, b] if a <= b)))
-        .then_some(Self(schedule_ms))
+    pub fn new(s: Vec<i64>) -> Option<Self> {
+        let ok = !s.is_empty()
+            && s.iter().all(|&m| m > 0)
+            && s.windows(2).all(|w| matches!(w, [a, b] if a <= b));
+        ok.then_some(Self(s))
     }
 
     #[must_use]
@@ -159,6 +163,8 @@ pub struct ToldRecord {
     pub stuck_rewakes: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_wake_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_clock_origin: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stuck_in_flight: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -197,7 +203,7 @@ pub enum PassOutcome {
 pub enum InitialWakeOutcome {
     Clear,
     NoOp,
-    RecordOnly { record: ToldRecord },
+    RecordOnly { record: Box<ToldRecord> },
     Wake { kind: TellKind, digest: String },
 }
 
@@ -216,36 +222,51 @@ pub fn initial_told_record(
         debt_digests: work.debt_digests()?,
         standing_only: work.standing_only,
         standing_digests: work.standing_digests()?,
+        error: None,
+        consecutive_wake_failures: 0,
+        retry_kind: None,
         ..ToldRecord::default()
     })
+}
+
+fn arm_deadline(rec: &mut ToldRecord, clock: BackoffClock<'_>, delay_ms: i64) {
+    rec.wake_clock_origin = Some(clock.origin.to_owned());
+    rec.next_wake_at_ms = Some(clock.now_ms.saturating_add(delay_ms));
 }
 
 pub fn decide_initial_wake(
     prev: Option<&ToldRecord>,
     work: &SeatWork,
-    now_ms: i64,
+    clock: BackoffClock<'_>,
     backoff: &StuckBackoff,
 ) -> Result<InitialWakeOutcome, HostStdError> {
     if !work.has_work() {
         return Ok(prev.map_or(InitialWakeOutcome::NoOp, |_| InitialWakeOutcome::Clear));
     }
-    let (digest, kind) = (work.digest()?, default_tell_kind(work));
+    let digest = work.digest()?;
+    let kind = if work.standing_only && work.unread.is_empty() {
+        TellKind::Standby
+    } else {
+        TellKind::Work
+    };
     let Some(p) = prev.filter(|p| p.phase == NudgePhase::Stuck && p.digest == digest) else {
         return Ok(InitialWakeOutcome::Wake { kind, digest });
     };
-    match p.next_wake_at_ms {
-        None => Ok(InitialWakeOutcome::RecordOnly {
-            record: ToldRecord {
-                next_wake_at_ms: Some(now_ms.saturating_add(backoff.delay_ms(p.stuck_rewakes))),
-                ..p.clone()
-            },
-        }),
-        Some(due) if now_ms < due => Ok(InitialWakeOutcome::NoOp),
-        Some(_) => Ok(InitialWakeOutcome::Wake {
-            kind: p.retry_kind.unwrap_or(kind),
-            digest,
-        }),
+    let same = p.wake_clock_origin.as_deref() == Some(clock.origin);
+    let Some(due) = p.next_wake_at_ms.filter(|_| same) else {
+        let mut rec = p.clone();
+        arm_deadline(&mut rec, clock, backoff.delay_ms(p.stuck_rewakes));
+        return Ok(InitialWakeOutcome::RecordOnly {
+            record: Box::new(rec),
+        });
+    };
+    if clock.now_ms < due {
+        return Ok(InitialWakeOutcome::NoOp);
     }
+    Ok(InitialWakeOutcome::Wake {
+        kind: p.retry_kind.unwrap_or(kind),
+        digest,
+    })
 }
 
 pub fn record_wake_failure(
@@ -253,7 +274,7 @@ pub fn record_wake_failure(
     work: &SeatWork,
     (thread, told_turn): (String, String),
     (kind, error): (TellKind, &str),
-    (now_ms, backoff): (i64, &StuckBackoff),
+    (clock, backoff): (BackoffClock<'_>, &StuckBackoff),
 ) -> Result<ToldRecord, HostStdError> {
     let digest = work.digest()?;
     let mut rec = ToldRecord {
@@ -271,7 +292,7 @@ pub fn record_wake_failure(
         let next = p.stuck_rewakes.saturating_add(1);
         rec.phase = NudgePhase::Stuck;
         rec.stuck_rewakes = next;
-        rec.next_wake_at_ms = Some(now_ms.saturating_add(backoff.delay_ms(next)));
+        arm_deadline(&mut rec, clock, backoff.delay_ms(next));
         rec.notified = p.notified;
         rec.notify_failures = p.notify_failures;
         if kind != TellKind::StuckRewake {
@@ -284,15 +305,14 @@ pub fn record_wake_failure(
         .filter(|p| p.digest == digest && p.error.as_deref() == Some(error))
         .map_or(0, |p| p.consecutive_wake_failures)
         .saturating_add(1);
-    let stuck = count >= WAKE_FAILURE_LIMIT;
-    rec.phase = if stuck {
-        NudgePhase::Stuck
-    } else {
-        NudgePhase::WakeFailed
-    };
     rec.consecutive_wake_failures = count;
     rec.retry_kind = Some(kind);
-    rec.next_wake_at_ms = stuck.then(|| now_ms.saturating_add(backoff.delay_ms(0)));
+    if count >= WAKE_FAILURE_LIMIT {
+        rec.phase = NudgePhase::Stuck;
+        arm_deadline(&mut rec, clock, backoff.delay_ms(0));
+    } else {
+        rec.phase = NudgePhase::WakeFailed;
+    }
     Ok(rec)
 }
 
@@ -311,7 +331,7 @@ pub fn decide_pass(
     prev: Option<&ToldRecord>,
     work: &SeatWork,
     thread: &ThreadSnapshot,
-    now_ms: i64,
+    clock: BackoffClock<'_>,
     backoff: &StuckBackoff,
 ) -> Result<PassOutcome, HostStdError> {
     if thread.status == ThreadStatus::Busy {
@@ -341,7 +361,7 @@ pub fn decide_pass(
             work,
             thread,
             (digest, digests),
-            (now_ms, backoff),
+            (clock, backoff),
         ));
     }
     if prev.is_some_and(|prior| is_known_standing_shrink(prior, work, &digests.all)) {
@@ -360,14 +380,6 @@ pub fn decide_pass(
 struct DebtDigests {
     all: Vec<String>,
     standing: Vec<String>,
-}
-
-const fn default_tell_kind(work: &SeatWork) -> TellKind {
-    if work.standing_only && work.unread.is_empty() {
-        TellKind::Standby
-    } else {
-        TellKind::Work
-    }
 }
 
 fn is_known_standing_shrink(prior: &ToldRecord, work: &SeatWork, current_debts: &[String]) -> bool {
@@ -400,18 +412,17 @@ fn decide_busy(
         }
         return Ok(PassOutcome::SkipBusy);
     }
-    if let Some(prior) = prev.filter(|p| p.phase == NudgePhase::Stuck) {
+    if let Some(p) = prev.filter(|p| p.phase == NudgePhase::Stuck) {
         let digest = work.digest()?;
-        if prior.digest != digest {
-            return Ok(PassOutcome::RecordOnly {
-                record: make_record(
-                    work,
-                    thread,
-                    digest,
-                    NudgePhase::Clear,
-                    DebtDigests::default(),
-                ),
-            });
+        if p.digest != digest {
+            let record = make_record(
+                work,
+                thread,
+                digest,
+                NudgePhase::Clear,
+                DebtDigests::default(),
+            );
+            return Ok(PassOutcome::RecordOnly { record });
         }
     }
     if let Some(record) = prev.and_then(clear_wake_failure_streak) {
@@ -427,7 +438,12 @@ fn retry_wake_failed(
     digest: String,
     digests: DebtDigests,
 ) -> PassOutcome {
-    let kind = prior.retry_kind.unwrap_or_else(|| default_tell_kind(work));
+    let default_kind = if work.standing_only && work.unread.is_empty() {
+        TellKind::Standby
+    } else {
+        TellKind::Work
+    };
+    let kind = prior.retry_kind.unwrap_or(default_kind);
     let phase = match kind {
         TellKind::Rewake => NudgePhase::Rewoken,
         TellKind::Work | TellKind::Standby | TellKind::StuckRewake => NudgePhase::WokenOnce,
@@ -445,20 +461,21 @@ fn decide_stuck(
     work: &SeatWork,
     thread: &ThreadSnapshot,
     (digest, digests): (String, DebtDigests),
-    (now_ms, backoff): (i64, &StuckBackoff),
+    (clock, backoff): (BackoffClock<'_>, &StuckBackoff),
 ) -> PassOutcome {
     if prior.stuck_in_flight && thread.turn_marker == prior.told_turn {
         return PassOutcome::NoOp;
     }
-    if prior.stuck_in_flight || prior.next_wake_at_ms.is_none() {
+    let same = prior.wake_clock_origin.as_deref() == Some(clock.origin);
+    if prior.stuck_in_flight || prior.next_wake_at_ms.is_none() || !same {
         let mut record = prior.clone();
         record.thread.clone_from(&thread.id);
         record.told_turn.clone_from(&thread.turn_marker);
         record.stuck_in_flight = false;
-        record.next_wake_at_ms = Some(now_ms.saturating_add(backoff.delay_ms(prior.stuck_rewakes)));
+        arm_deadline(&mut record, clock, backoff.delay_ms(prior.stuck_rewakes));
         return PassOutcome::RecordOnly { record };
     }
-    if prior.next_wake_at_ms.is_some_and(|due| now_ms < due) {
+    if prior.next_wake_at_ms.is_some_and(|due| clock.now_ms < due) {
         return PassOutcome::NoOp;
     }
     if prior.retry_kind.is_some_and(|k| k != TellKind::StuckRewake)
@@ -483,10 +500,10 @@ fn decide_same_digest(
     work: &SeatWork,
     thread: &ThreadSnapshot,
     (digest, digests): (String, DebtDigests),
-    (now_ms, backoff): (i64, &StuckBackoff),
+    (clock, backoff): (BackoffClock<'_>, &StuckBackoff),
 ) -> PassOutcome {
     if prior.phase == NudgePhase::Stuck {
-        return decide_stuck(prior, work, thread, (digest, digests), (now_ms, backoff));
+        return decide_stuck(prior, work, thread, (digest, digests), (clock, backoff));
     }
     if prior.phase == NudgePhase::WakeFailed {
         return retry_wake_failed(prior, work, thread, digest, digests);
@@ -517,7 +534,7 @@ fn decide_same_digest(
         }
         NudgePhase::Rewoken => {
             let mut record = make_record(work, thread, digest, NudgePhase::Stuck, digests);
-            record.next_wake_at_ms = Some(now_ms.saturating_add(backoff.delay_ms(0)));
+            arm_deadline(&mut record, clock, backoff.delay_ms(0));
             PassOutcome::MarkStuck { record }
         }
         NudgePhase::Clear | NudgePhase::WakeFailed | NudgePhase::Stuck => PassOutcome::NoOp,
@@ -552,22 +569,24 @@ mod tests {
     use super::*;
     use telar_core::protocol::parse_exact_json;
 
-    fn decide_pass(
-        p: Option<&ToldRecord>,
-        w: &SeatWork,
-        t: &ThreadSnapshot,
-    ) -> Result<PassOutcome, HostStdError> {
-        super::decide_pass(p, w, t, 0, &StuckBackoff::default())
+    type R<T> = Result<T, HostStdError>;
+    const TC: BackoffClock<'static> = BackoffClock {
+        origin: "t",
+        now_ms: 0,
+    };
+
+    fn decide_pass(p: Option<&ToldRecord>, w: &SeatWork, t: &ThreadSnapshot) -> R<PassOutcome> {
+        super::decide_pass(p, w, t, TC, &StuckBackoff::default())
     }
 
     fn record_wake_failure(
-        p: Option<&ToldRecord>,
-        w: &SeatWork,
+        prev: Option<&ToldRecord>,
+        work: &SeatWork,
         loc: (String, String),
-        k: TellKind,
-        e: &str,
-    ) -> Result<ToldRecord, HostStdError> {
-        super::record_wake_failure(p, w, loc, (k, e), (0, &StuckBackoff::default()))
+        kind: TellKind,
+        err: &str,
+    ) -> R<ToldRecord> {
+        super::record_wake_failure(prev, work, loc, (kind, err), (TC, &StuckBackoff::default()))
     }
 
     fn idle(turn: &str) -> ThreadSnapshot {

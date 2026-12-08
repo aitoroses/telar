@@ -15,8 +15,9 @@ use telar_core::protocol::RoleName;
 use telar_core::seat::{SeatId, SeatKey, SeatLabels, SeatRecord};
 use telar_core::world::ManualClock;
 use telar_std::host::{
-    NudgePhase, RunnerState, SeatAddress, SeatCli, SeatRef, SeatRunnerState, StuckSeatNotice,
-    ToldRecord, WAKE_FAILURE_LIMIT, recorded_ref, start_prompt, stuck_notice_prompt,
+    BackoffClock, NudgePhase, RunnerState, SeatAddress, SeatCli, SeatRef, SeatRunnerState,
+    StuckSeatNotice, ToldRecord, WAKE_FAILURE_LIMIT, recorded_ref, start_prompt,
+    stuck_notice_prompt,
 };
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -36,26 +37,22 @@ pub(super) fn notify_stuck_seats(
     home: &InstallationHome,
     registry: &RunnerRegistry<'_>,
     (trail, err): (&mut OpenedTrail, &mut impl Write),
-    (seats, now_ms): (&[ActiveSeatInfo], i64),
+    (seats, clock): (&[ActiveSeatInfo], BackoffClock<'_>),
 ) -> Result<(), String> {
     let Some(role) = config.seating.stuck.notify_role.as_deref() else {
         return Ok(());
     };
-    let Some(runner_id) = config
-        .seating
-        .effective_runner(role)
-        .filter(|_| !is_manual_role(config, role))
-    else {
+    let Some(runner_id) = config.seating.effective_runner(role) else {
         return Ok(());
     };
     let (mut records, mut notices) = (Vec::new(), Vec::new());
     for seat in seats.iter().filter(|s| s.role != role) {
-        if let Some((rec, notice)) = pending_entry(config, home, trail, seat, now_ms)? {
+        if let Some((rec, notice)) = pending_entry(config, home, trail, seat, clock)? {
             records.push(rec);
             notices.push(notice);
         }
     }
-    if records.is_empty() {
+    if records.is_empty() || is_manual_role(config, role) {
         return Ok(());
     }
     let sup = resolve_or_bind(config, trail, role)?;
@@ -144,7 +141,7 @@ fn pending_entry(
     home: &InstallationHome,
     trail: &OpenedTrail,
     seat: &ActiveSeatInfo,
-    now_ms: i64,
+    clock: BackoffClock<'_>,
 ) -> Result<Option<PendingEntry>, String> {
     let Some(rec) = home.read_told(&seat.id)?.filter(|r| {
         r.phase == NudgePhase::Stuck && !r.notified && r.notify_failures < WAKE_FAILURE_LIMIT
@@ -158,18 +155,17 @@ fn pending_entry(
     else {
         return Ok(None);
     };
-    let (work, debt_lines, unread_lines, _) = build_seat_work(
-        &seat.id,
-        &trail.engine.seat_debts(&sid),
-        &trail.engine.seat_messages(&sid),
-    );
+    let eng = &trail.engine;
+    let (work, debt_lines, unread_lines, _) =
+        build_seat_work(&seat.id, &eng.seat_debts(&sid), &eng.seat_messages(&sid));
     if !work.has_work() || work.digest().map_err(|e| format!("HOST_ERROR: {e}"))? != rec.digest {
         return Ok(None);
     }
-    let next_backoff_ms = Some(rec.next_wake_at_ms.map_or_else(
+    let same = rec.wake_clock_origin.as_deref() == Some(clock.origin);
+    let delay = rec.next_wake_at_ms.filter(|_| same).map_or_else(
         || config.seating.stuck.backoff.delay_ms(rec.stuck_rewakes),
-        |due| due.saturating_sub(now_ms).max(0),
-    ));
+        |due| due.saturating_sub(clock.now_ms).max(0),
+    );
     let notice = StuckSeatNotice {
         seat: seat.id.clone(),
         role: seat.role.clone(),
@@ -178,7 +174,7 @@ fn pending_entry(
         debt_lines,
         unread_lines,
         last_reply: read_seat_state(home, &seat.id)?.last_reply,
-        next_backoff_ms,
+        next_backoff_ms: Some(delay),
     };
     Ok(Some((rec, notice)))
 }
@@ -204,14 +200,10 @@ fn resolve_or_bind(
     let role_name = RoleName::new(role).map_err(|e| format!("HOST_ERROR: {e}"))?;
     trail.begin_write()?;
     trail.sync_from_store(slice::from_ref(config.spec.cases()))?;
+    let key = (role_name, SeatKey::All, SeatLabels::new());
     let sid = match find(&trail.engine) {
         Some(existing) => existing,
-        None => bind_configured_seat(
-            &mut trail.engine,
-            config,
-            (role_name, SeatKey::All, SeatLabels::new()),
-        )
-        .map_err(|e| engine_err(&e))?,
+        None => bind_configured_seat(&mut trail.engine, config, key).map_err(|e| engine_err(&e))?,
     };
     trail.commit()?;
     Ok(sid)

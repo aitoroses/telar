@@ -257,12 +257,11 @@ fn check_stuck_seating(
     spec: &InstallationSpec,
     declared: &DeclaredRunners,
 ) -> Result<(), Refusal> {
-    let Some(role_str) = seating.stuck.notify_role.as_deref() else {
+    let Some(r) = seating.stuck.notify_role.as_deref() else {
         return Ok(());
     };
     let path = "seating.stuck.notifyRole";
-    let bad = |msg: String, hint: &str| invalid_seating(format!("{path}: {msg}"), hint);
-    let r = role_str;
+    let bad = |m: String, h: &str| invalid_seating(format!("{path}: {m}"), h);
     let role_name = RoleName::new(r)
         .ok()
         .filter(|name| spec.cases().roles().contains_key(name))

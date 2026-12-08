@@ -341,12 +341,6 @@ export default acme.config({{
         }
     }
 
-    fn set_poll_state(h: &Harness, thread_ref: &str, state: &str) {
-        let mut ctrl = h.read_ctrl();
-        ctrl["pollState"][thread_ref] = json!(state);
-        h.write_ctrl(&ctrl);
-    }
-
     fn assert_first_supervisor_notice(h: &Harness) {
         let ctrl = h.read_ctrl();
         let wakes = ctrl["wakes"].as_array().unwrap();
@@ -365,29 +359,22 @@ export default acme.config({{
         ));
     }
 
-    fn assert_rewake_and_clear(h: &Harness) {
-        set_poll_state(h, "thread-s-000001", "idle");
+    fn assert_cross_invocation_rearm_and_clear(h: &Harness, origin_3: &str) {
         h.host_once();
-        let ctrl = h.read_ctrl();
-        let wakes = ctrl["wakes"].as_array().unwrap();
-        assert_eq!(wakes.len(), 4);
-        assert_eq!(wakes[3]["seat"], "s-000001");
-        assert_eq!(wakes[3]["continuing"], true);
-        assert!(
-            wakes[3]["prompt"]
-                .as_str()
-                .unwrap()
-                .contains("marked stuck")
-        );
-        assert_eq!(h.read_told("s-000001")["stuckRewakes"], 1);
-        assert_eq!(h.read_told("s-000001")["stuckInFlight"], true);
+        let rearmed = h.read_told("s-000001");
+        let origin_4 = rearmed["wakeClockOrigin"].as_str().unwrap().to_owned();
+        assert_ne!(origin_4, origin_3);
+        assert!(rearmed["nextWakeAtMs"].is_number());
+        assert_eq!(h.read_ctrl()["wakes"].as_array().unwrap().len(), 3);
 
+        h.expire_backoff("s-000001");
         h.host_once();
-        let after_rewake = h.read_told("s-000001");
-        assert!(after_rewake.get("stuckInFlight").is_none());
-        assert!(after_rewake["nextWakeAtMs"].is_number());
-        assert_eq!(after_rewake["notified"], true);
-        assert_eq!(h.read_ctrl()["wakes"].as_array().unwrap().len(), 4);
+        let rearmed_after_edit = h.read_told("s-000001");
+        let origin_5 = rearmed_after_edit["wakeClockOrigin"].as_str().unwrap();
+        assert_ne!(origin_5, origin_4);
+        assert_eq!(rearmed_after_edit["phase"], "stuck");
+        assert!(rearmed_after_edit.get("stuckRewakes").is_none());
+        assert_eq!(h.read_ctrl()["wakes"].as_array().unwrap().len(), 3);
 
         h.answer_finish("s-000001", "c-000001");
         h.host_once();
@@ -395,6 +382,7 @@ export default acme.config({{
         assert_eq!(cleared["phase"], "clear");
         assert!(cleared.get("stuckRewakes").is_none());
         assert!(cleared.get("nextWakeAtMs").is_none());
+        assert!(cleared.get("wakeClockOrigin").is_none());
         assert!(cleared.get("notified").is_none());
     }
 
@@ -420,17 +408,11 @@ export default acme.config({{
         assert_eq!(told["phase"], "stuck");
         assert_eq!(told["notified"], true);
         assert!(told["nextWakeAtMs"].is_number());
+        let origin_3 = told["wakeClockOrigin"].as_str().unwrap().to_owned();
+        assert_ne!(origin_3, "");
         assert_first_supervisor_notice(&h);
 
-        h.host_once();
-        assert_eq!(h.read_ctrl()["wakes"].as_array().unwrap().len(), 3);
-
-        h.expire_backoff("s-000001");
-        set_poll_state(&h, "thread-s-000001", "working");
-        h.host_once();
-        assert_eq!(h.read_ctrl()["wakes"].as_array().unwrap().len(), 3);
-
-        assert_rewake_and_clear(&h);
+        assert_cross_invocation_rearm_and_clear(&h, &origin_3);
     }
 
     #[test]
@@ -516,6 +498,8 @@ export default acme.config({{
         let upgraded = h.read_told("s-000001");
         assert_eq!(upgraded["phase"], "stuck");
         assert!(upgraded["nextWakeAtMs"].is_number());
+        let first_origin = upgraded["wakeClockOrigin"].as_str().unwrap().to_owned();
+        assert_ne!(first_origin, "");
         assert_eq!(upgraded["notified"], true);
         let ctrl = h.read_ctrl();
         assert_eq!(
@@ -523,12 +507,14 @@ export default acme.config({{
             "supervisor"
         );
 
-        h.expire_backoff("s-000001");
         h.host_once();
-        let ctrl = h.read_ctrl();
-        let last = ctrl["wakes"].as_array().unwrap().last().unwrap();
-        assert_eq!(last["seat"], "s-000001");
-        assert!(last["prompt"].as_str().unwrap().contains("marked stuck"));
+        let rearmed = h.read_told("s-000001");
+        assert_ne!(rearmed["wakeClockOrigin"].as_str().unwrap(), first_origin);
+        assert_eq!(rearmed["notified"], true);
+        assert_eq!(
+            h.read_ctrl()["wakes"].as_array().unwrap().len(),
+            ctrl["wakes"].as_array().unwrap().len()
+        );
     }
 
     #[test]

@@ -8,7 +8,7 @@ mod source;
 
 pub use self::answer::{SeatAnswerError, admit_as_seat, gate_draft, resolve_seat_answer_target};
 pub use self::granted::{Granted, GrantedBridge, NamedBridge, PieceId, exchange_granted};
-pub use self::nudge::{InitialWakeOutcome, StuckBackoff, decide_initial_wake};
+pub use self::nudge::{BackoffClock, InitialWakeOutcome, StuckBackoff, decide_initial_wake};
 pub use self::nudge::{
     NudgePhase, PassOutcome, SeatWork, TellKind, ThreadSnapshot, ThreadStatus, ToldRecord,
     WAKE_FAILURE_LIMIT, clear_wake_failure_streak, decide_pass, initial_told_record,

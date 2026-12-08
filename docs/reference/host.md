@@ -44,9 +44,9 @@ The host marks an active [seat](../learn/03-roles-seats-and-views.md#seat) stuck
 - **Turn stalled:** its turn ended with identical work still owed after its single re-wake.
 - **Repeated wake failure:** `runner.wake` failed with the same error on 3 consecutive passes for the same work digest (initial or follow-up wake). Passes 1 and 2 log `seat <id> (tried again on the next pass): <error>`; pass 3 logs `seat <id> marked stuck after 3 identical wake failures: <error>` and records the error on the seat's told record.
 
-Stuck is not terminal. Entering `Stuck` arms a monotonic re-wake schedule controlled by [`seating.stuck.backoffMs`](runners.md#stuckseating) (a non-empty, non-decreasing list of positive millisecond intervals; default `[600_000, 1_200_000, 2_400_000]` ms: 10, 20, 40 minutes, capped at the final interval):
+Stuck is not terminal. Entering `Stuck` arms an elapsed-time re-wake schedule controlled by [`seating.stuck.backoffMs`](runners.md#stuckseating) (a non-empty, non-decreasing list of positive millisecond intervals; default `[600_000, 1_200_000, 2_400_000]` ms: 10, 20, 40 minutes, capped at the final interval):
 
-- While the seat is busy, while a stuck re-wake turn is still in flight, or before the monotonic deadline arrives, the host does not wake it.
+- While the seat is busy, while a stuck re-wake turn is still in flight, or before the elapsed-time deadline arrives on the same host clock origin, the host does not wake it. If a persisted `Stuck` deadline comes from a different host clock origin (a restart or separate `telar host --once` invocation), the host re-arms the interval from the new origin rather than treating wall-clock UTC drift as elapsed time.
 - Once idle, not in flight, and at or past its deadline, a turn-stalled seat gets a stuck re-wake (`continuing: true`), stays `Stuck`, and arms the next interval after that turn finishes unchanged; a wake-failure stuck seat retries its original wake kind and exits `Stuck` on success (or stays `Stuck` and arms the next interval on failure).
 - A new work digest or clearing the seat's work exits `Stuck` immediately on the next pass, resetting its backoff counter, error, and notification flag. Legacy `told/<seat>.json` files already in `Stuck` from earlier releases schedule their first backoff re-wake and supervisor notice on the first idle pass after upgrade.
 

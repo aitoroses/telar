@@ -162,31 +162,31 @@ fn parse_stuck_seating(raw: Option<&ExactJson>) -> Result<StuckSeatingConfig, St
         )));
     }
     let field = |k| obj.get(k).filter(|v| !matches!(v, ExactJson::Null));
-    let notify_role = match field("notifyRole") {
-        None => None,
-        Some(v) => Some(
+    let notify_role = field("notifyRole")
+        .map(|v| {
             v.as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
-                .ok_or_else(|| bad(".notifyRole must be a non-empty string"))?,
-        ),
-    };
+                .ok_or_else(|| bad(".notifyRole must be a non-empty string"))
+        })
+        .transpose()?;
     let backoff = match field("backoffMs") {
         None => StuckBackoff::default(),
         Some(v) => {
             let items = v
                 .as_array()
                 .ok_or_else(|| bad(".backoffMs must be a non-empty array of positive integers"))?;
-            let mut values = Vec::with_capacity(items.len());
-            for (i, item) in items.iter().enumerate() {
-                let n = item
-                    .as_number()
-                    .and_then(|_| item.to_json_string().parse::<i64>().ok())
-                    .filter(|&n| n > 0)
-                    .ok_or_else(|| bad(&format!(".backoffMs[{i}] must be a positive integer")))?;
-                values.push(n);
-            }
+            let values: Vec<i64> = items
+                .iter()
+                .enumerate()
+                .map(|(i, it)| {
+                    it.as_number()
+                        .and_then(|_| it.to_json_string().parse().ok())
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| bad(&format!(".backoffMs[{i}] must be a positive integer")))
+                })
+                .collect::<Result<_, _>>()?;
             if values.is_empty() {
                 return Err(bad(".backoffMs must not be empty"));
             }

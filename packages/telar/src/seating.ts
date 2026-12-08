@@ -102,7 +102,7 @@ export function mergeSeating(
   }
   const options = mergeOptions(defaults.options, team.options);
   const stuck =
-    defaults.stuck !== undefined && team.stuck !== undefined
+    defaults.stuck && team.stuck
       ? { ...defaults.stuck, ...team.stuck }
       : (team.stuck ?? defaults.stuck);
   return {

@@ -1,25 +1,32 @@
+use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use telar_core::world::{Clock, Grant, GrantError, PowerKind, TimestampMs};
+
+static NEXT_ORIGIN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClockPower {
     grant: Grant,
     origin: Instant,
-    origin_utc_ms: i64,
+    origin_id: String,
 }
 
 impl ClockPower {
     pub fn from_grant(grant: Grant) -> Result<Self, GrantError> {
         match grant.kind() {
             PowerKind::Clock => {
-                let mut clock = Self {
+                let seq = NEXT_ORIGIN_SEQ.fetch_add(1, Ordering::Relaxed);
+                let ns = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                let origin_id = format!("{}-{seq}-{ns}", process::id());
+                Ok(Self {
                     grant,
                     origin: Instant::now(),
-                    origin_utc_ms: 0,
-                };
-                clock.origin_utc_ms = clock.now_utc_ms().as_i64();
-                Ok(clock)
+                    origin_id,
+                })
             }
             PowerKind::Process { .. } | PowerKind::Files { .. } | PowerKind::Network { .. } => {
                 Err(GrantError::WrongPower {
@@ -36,13 +43,13 @@ impl ClockPower {
     }
 
     #[must_use]
-    pub fn elapsed_ms(&self) -> i64 {
-        i64::try_from(self.origin.elapsed().as_millis()).unwrap_or(i64::MAX)
+    pub fn origin_id(&self) -> &str {
+        &self.origin_id
     }
 
     #[must_use]
-    pub fn monotonic_ms(&self) -> i64 {
-        self.origin_utc_ms.saturating_add(self.elapsed_ms())
+    pub fn elapsed_ms(&self) -> i64 {
+        i64::try_from(self.origin.elapsed().as_millis()).unwrap_or(i64::MAX)
     }
 
     #[expect(

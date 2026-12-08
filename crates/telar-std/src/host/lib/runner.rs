@@ -156,14 +156,14 @@ const LAST_REPLY_MAX_CHARS: usize = 2_000;
 
 fn truncate_last_reply(raw: &str) -> Option<String> {
     let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-    if s.chars().count() <= LAST_REPLY_MAX_CHARS {
-        return Some(s.to_owned());
-    }
-    let out: String = s.chars().take(LAST_REPLY_MAX_CHARS - 1).collect();
-    Some(format!("{out}…"))
+    (!s.is_empty()).then(|| {
+        if s.chars().count() <= LAST_REPLY_MAX_CHARS {
+            s.to_owned()
+        } else {
+            let cut: String = s.chars().take(LAST_REPLY_MAX_CHARS - 1).collect();
+            format!("{cut}…")
+        }
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

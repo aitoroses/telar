@@ -14,7 +14,7 @@ At the same time, [ADR 0051](0051-telar-is-generic-the-boundary-with-installatio
 
 ### 1. Non-terminal stuck seats with capped backoff re-wakes
 
-- Entering `Stuck` (turn-stalled after re-wake or 3 consecutive identical wake failures) schedules a monotonic re-wake deadline using `seating.stuck.backoffMs` (default `[600_000, 1_200_000, 2_400_000]` ms: 10, 20, 40 minutes, capped at the final interval).
+- Entering `Stuck` (turn-stalled after re-wake or 3 consecutive identical wake failures) schedules an elapsed-time re-wake deadline (`nextWakeAtMs`) tagged with the host's clock origin (`wakeClockOrigin`) using `seating.stuck.backoffMs` (non-empty, non-decreasing positive millisecond intervals; default `[600_000, 1_200_000, 2_400_000]` ms: 10, 20, 40 minutes, capped at the final interval). If a persisted deadline comes from a different clock origin (a restart or separate `telar host --once` process), the host re-arms the interval from the new origin rather than comparing across origins or treating wall-clock UTC jumps as elapsed time.
 - A stuck seat is never woken while busy or while a previous stuck re-wake turn is still in flight. Once idle, not in flight, and at or past its deadline:
   - A turn-stalled stuck seat receives a `stuck-rewake` tell (`continuing: true`), stays `Stuck`, increments its re-wake count, and waits for the turn to complete before scheduling the next backoff interval.
   - A wake-failure stuck seat retries its original tell kind (`work`, `standby`, or `rewake`); a successful wake exits `Stuck` and clears its error, while a failed retry stays `Stuck` and schedules the next backoff interval.
@@ -31,7 +31,7 @@ At the same time, [ADR 0051](0051-telar-is-generic-the-boundary-with-installatio
 ### 3. Generic `seating.stuck` configuration and supervisor notification
 
 - `Seating` gains an optional `stuck?: StuckSeating` object (`{ notifyRole?: string; backoffMs?: readonly number[] }`), shallow-merged by `mergeSeating` so an installation can declare `notifyRole` once in `defineInstallation({ seating })` while teams override either field in `telar.config.ts`.
-- `telar check` refuses unknown keys in `seating.stuck`, empty or non-positive `backoffMs` entries, or a `notifyRole` that is unknown, marked `manual: true`, not bound `by: "all"`, missing an effective runner, or failing runner option validation.
+- `telar check` refuses unknown keys in `seating.stuck`, empty, non-positive, or descending `backoffMs` entries, or a `notifyRole` that is unknown, marked `manual: true`, not bound `by: "all"`, missing an effective runner, or failing runner option validation.
 - After per-seat passes complete, if `seating.stuck.notifyRole` is set, the host collects active stuck seats not yet notified for their current digest (excluding `notifyRole` itself and seats whose work cleared during the pass), skips while `notifyRole` is busy, lazily binds `(notifyRole, all)` if unseated, and sends one batched wake (`continuing: true` when a ref exists) naming each stuck seat, its role, thread, reason or error, waiting debts, unread messages, last reply, and next backoff interval.
 - Delivery is at most once per stuck work digest, and repeated notification wake failures are capped at the standard wake failure limit (3).
 

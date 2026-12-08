@@ -43,6 +43,7 @@ use telar_powers::files::HeldLock;
 use telar_powers::process::ExitCode;
 use telar_scenario::plugin::{PluginHost, PluginSet};
 use telar_scenario::runner::RunEvaluators;
+use telar_std::host::BackoffClock;
 use telar_std::observe::ObserverAnswer;
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -153,12 +154,15 @@ pub(super) fn cmd_host<O: Write, E: Write>(
 }
 
 pub(super) trait PassClock: Clock {
-    fn backoff_now_ms(&self) -> i64;
+    fn backoff_clock(&self) -> BackoffClock<'_>;
 }
 
 impl PassClock for ClockPower {
-    fn backoff_now_ms(&self) -> i64 {
-        self.monotonic_ms()
+    fn backoff_clock(&self) -> BackoffClock<'_> {
+        BackoffClock {
+            origin: self.origin_id(),
+            now_ms: self.elapsed_ms(),
+        }
     }
 }
 
@@ -167,15 +171,8 @@ fn run_once<O: Write, E: Write>(
     home: &InstallationHome,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let result = mint_clock_power().and_then(|clock| {
-        execute_pass(
-            loaded,
-            home,
-            &clock,
-            (&mut SourceReports::default(), streams.err),
-        )
-    });
-    match result {
+    let args = (&mut SourceReports::default(), &mut *streams.err);
+    match mint_clock_power().and_then(|c| execute_pass(loaded, home, &c, args)) {
         Ok(()) => Ok(ExitCode::SUCCESS),
         Err(msg) => streams.failed(&msg),
     }
@@ -288,10 +285,8 @@ pub(super) fn execute_pass(
         plugins,
         Some(&loaded.config.spec),
     )?;
-    let utc = clock.now_utc_ms();
-    if utc > opened.engine.clock().now_utc_ms() {
-        opened.engine.clock_mut().set(utc);
-    }
+    let cur = opened.engine.clock().now_utc_ms();
+    opened.engine.clock_mut().set(clock.now_utc_ms().max(cur));
     let outcome = if read_config_fingerprint(&loaded.config.checkout_dir, &loaded.watched_locals)
         == loaded.fingerprint
     {
@@ -312,8 +307,8 @@ fn execute_opened_pass(
     adopt_and_move_for_host(opened, (&config.spec, &loaded.module, home))?;
     let attempted_displaced = close_displaced_seats(opened, config, home, &mut *err)?;
     let seats = prepare_pass_state(opened, config, home, (reports, &mut *err))?;
-    let now_ms = clock.backoff_now_ms();
-    run_seat_nudge_pass(config, home, (opened, &mut *err), &seats, now_ms)?;
+    let bc = clock.backoff_clock();
+    run_seat_nudge_pass(config, home, (opened, &mut *err), &seats, bc)?;
     close_ended_seats(opened, config, home, &mut *err, &attempted_displaced)?;
     home.write_last_pass(clock.now_utc_ms())?;
     home.clear_last_error()

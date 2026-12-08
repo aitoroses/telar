@@ -12,7 +12,7 @@ mod tests {
     use telar_core::world::{Clock, TimestampMs};
     use telar_powers::process::ExitCode;
     use telar_scratch::scratch;
-    use telar_std::host::NudgePhase;
+    use telar_std::host::{BackoffClock, NudgePhase};
 
     const INSTALLATION_JS: &str = r#"import { defineInstallation, defineRunner } from "telar/spec";
 
@@ -106,8 +106,9 @@ export const call = demo.call;
 "#;
 
     struct FakePassClock {
+        origin: String,
         utc_ms: i64,
-        monotonic_ms: i64,
+        elapsed_ms: i64,
     }
 
     impl Clock for FakePassClock {
@@ -117,8 +118,11 @@ export const call = demo.call;
     }
 
     impl PassClock for FakePassClock {
-        fn backoff_now_ms(&self) -> i64 {
-            self.monotonic_ms
+        fn backoff_clock(&self) -> BackoffClock<'_> {
+            BackoffClock {
+                origin: &self.origin,
+                now_ms: self.elapsed_ms,
+            }
         }
     }
 
@@ -147,13 +151,11 @@ export const call = demo.call;
         serde_json::from_str::<WakeCount>(&raw).unwrap().count
     }
 
-    #[test]
-    fn stuck_backoff_ignores_wall_clock_jumps_and_fires_on_elapsed_time() {
-        let root = scratch("host-stuck-clock").unwrap();
+    fn setup_demo(root: &Path) -> (super::super::host::LoadedHost, InstallationHome) {
         let team = root.join("team");
         fs::create_dir_all(&team).unwrap();
         fs::write(team.join("installation.mjs"), INSTALLATION_JS).unwrap();
-        let env = test_env(&root);
+        let env = test_env(root);
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let mut streams = Streams {
             out: &mut out,
@@ -165,42 +167,68 @@ export const call = demo.call;
             ExitCode::SUCCESS
         );
         fs::write(
-        team.join("telar.config.ts"),
-        "import { demo } from \"./installation.mjs\";\nexport default demo.config({ name: \"clock-demo\", initialCases: [{ kind: \"open\", protocol: \"work\", data: { title: \"T\" } }] } as unknown as Parameters<typeof demo.config>[0]);\n",
-    )
-    .unwrap();
-
+            team.join("telar.config.ts"),
+            "import { demo } from \"./installation.mjs\";\nexport default demo.config({ name: \"clock-demo\", initialCases: [{ kind: \"open\", protocol: \"work\", data: { title: \"T\" } }] } as unknown as Parameters<typeof demo.config>[0]);\n",
+        )
+        .unwrap();
         let loaded = load_host_state(&team).unwrap();
         let home = InstallationHome::resolve("clock-demo", &env).unwrap();
         home.ensure_created(&team).unwrap();
         ensure_trail_initialized(&loaded.config, &loaded.plugins, &home).unwrap();
+        (loaded, home)
+    }
 
-        let mut reports = SourceReports::default();
-        let mut clock = FakePassClock {
+    #[test]
+    fn stuck_backoff_rearms_across_invocations_and_fires_only_on_elapsed_time() {
+        let root = scratch("host-stuck-clock").unwrap();
+        let (loaded, home) = setup_demo(&root);
+        let (mut reports, mut err) = (SourceReports::default(), Vec::new());
+
+        let proc1 = FakePassClock {
+            origin: String::from("proc-1"),
             utc_ms: 1_000_000,
-            monotonic_ms: 1_000_000,
+            elapsed_ms: 100,
         };
         for _ in 0..3 {
-            execute_pass(&loaded, &home, &clock, (&mut reports, &mut err)).unwrap();
+            execute_pass(&loaded, &home, &proc1, (&mut reports, &mut err)).unwrap();
         }
         let stuck = home.read_told("s-000001").unwrap().unwrap();
         assert_eq!(stuck.phase, NudgePhase::Stuck);
-        assert_eq!(stuck.next_wake_at_ms, Some(1_600_000));
+        assert_eq!(stuck.wake_clock_origin.as_deref(), Some("proc-1"));
+        assert_eq!(stuck.next_wake_at_ms, Some(600_100));
         assert_eq!(wake_count(&root), 2);
 
-        clock.utc_ms = 1_660_000;
-        execute_pass(&loaded, &home, &clock, (&mut reports, &mut err)).unwrap();
-        let after_forward_utc = home.read_told("s-000001").unwrap().unwrap();
-        assert_eq!(after_forward_utc.stuck_rewakes, 0);
-        assert!(!after_forward_utc.stuck_in_flight);
+        let mut proc2 = FakePassClock {
+            origin: String::from("proc-2"),
+            utc_ms: 4_600_000,
+            elapsed_ms: 500,
+        };
+        execute_pass(&loaded, &home, &proc2, (&mut reports, &mut err)).unwrap();
+        let rearmed = home.read_told("s-000001").unwrap().unwrap();
+        assert_eq!(rearmed.wake_clock_origin.as_deref(), Some("proc-2"));
+        assert_eq!(rearmed.next_wake_at_ms, Some(600_500));
+        assert_eq!(rearmed.stuck_rewakes, 0);
         assert_eq!(wake_count(&root), 2);
 
-        clock.utc_ms = 340_000;
-        clock.monotonic_ms = 1_600_000;
-        execute_pass(&loaded, &home, &clock, (&mut reports, &mut err)).unwrap();
+        proc2.utc_ms = 8_200_000;
+        proc2.elapsed_ms = 1_000;
+        execute_pass(&loaded, &home, &proc2, (&mut reports, &mut err)).unwrap();
+        assert_eq!(wake_count(&root), 2);
+
+        proc2.utc_ms = 100_000;
+        proc2.elapsed_ms = 600_500;
+        execute_pass(&loaded, &home, &proc2, (&mut reports, &mut err)).unwrap();
         let after_elapsed = home.read_told("s-000001").unwrap().unwrap();
         assert_eq!(after_elapsed.stuck_rewakes, 1);
         assert!(after_elapsed.stuck_in_flight);
+        assert_eq!(wake_count(&root), 3);
+
+        proc2.elapsed_ms = 601_000;
+        execute_pass(&loaded, &home, &proc2, (&mut reports, &mut err)).unwrap();
+        let next_armed = home.read_told("s-000001").unwrap().unwrap();
+        assert!(!next_armed.stuck_in_flight);
+        assert_eq!(next_armed.wake_clock_origin.as_deref(), Some("proc-2"));
+        assert_eq!(next_armed.next_wake_at_ms, Some(601_000 + 1_200_000));
         assert_eq!(wake_count(&root), 3);
     }
 }
