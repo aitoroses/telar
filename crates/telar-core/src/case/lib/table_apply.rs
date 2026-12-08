@@ -11,7 +11,7 @@ use super::needs::{
 };
 use super::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
 use super::rule_version::RuleVersion;
-use super::steps::{apply_step_taken_t5a, step_bound_blocked};
+use super::steps::{apply_bound_limit, apply_step_taken_t5a, step_bound_blocked};
 use super::{
     AwaitedCheck, CasePhase, CaseRecord, CaseSnapshot, CaseTable, CheckArgProblem, ComputedHolds,
     ExactCheckArgs, ReplayError, Seams, StepMove, WorldReducer,
@@ -404,7 +404,7 @@ fn apply_fact_to_table(
     match fact {
         Fact::SpecAdopted { .. } => Ok(()),
         Fact::CaseMoved { .. } => {
-            apply_case_moved((artifacts, table), (spec, policy.adopted), fact, seams.0)
+            apply_case_moved((artifacts, table), (spec, policy), fact, seams.0)
         }
         Fact::RulesAdopted { .. } => Err(ReplayError::InvalidAdoption {
             reason: String::from("rules-adopted shares its batch with other facts"),
@@ -434,6 +434,7 @@ fn apply_fact_to_table(
         Fact::ClockAdvanced { .. } | Fact::MessageRead { .. } | Fact::MessageAcked { .. } => {
             Err(unjustified_ack_fact(fact))
         }
+        Fact::BoundLimitReached { .. } => apply_bound_limit(table, spec, fact, policy.bound_reach),
         Fact::SeatBound { .. }
         | Fact::SeatClosed { .. }
         | Fact::RoleAvailabilityChanged { .. }
@@ -441,7 +442,6 @@ fn apply_fact_to_table(
         | Fact::AuthorizationRecorded { .. }
         | Fact::MessageRecorded { .. }
         | Fact::CaseDataRecorded { .. }
-        | Fact::BoundLimitReached { .. }
         | Fact::BoundResolved { .. }
         | Fact::ChildEnded { .. }
         | Fact::ActionRequested { .. }
@@ -709,6 +709,7 @@ fn apply_case_cancelled(
     record.snapshot.cancel_reason = Some(reason.to_owned());
     record.observations.clear();
     record.pending_bound = None;
+    record.legacy_linked_pending = None;
     if let Some(pid) = record.snapshot.parent.clone() {
         let proto = record.snapshot.protocol.clone();
         queue_cancelled_child_ended(table, (case_id, pid, proto), cancel_owner);

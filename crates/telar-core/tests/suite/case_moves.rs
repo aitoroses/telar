@@ -790,7 +790,12 @@ mod tests {
         assert_eq!(world.cases(), &eng.snapshots());
     }
 
-    fn append_legacy_escalation(eng: &Eng, case: &CaseId, seat: &SeatId) -> MemoryTrailStore {
+    fn append_legacy_step(
+        eng: &Eng,
+        case: &CaseId,
+        seat: &SeatId,
+        (tag, step): (&str, &str),
+    ) -> MemoryTrailStore {
         let mut entries = eng.store().read_all().unwrap();
         let last = entries.last().unwrap();
         let next_seq = last.seq.unwrap().saturating_add(1);
@@ -803,12 +808,12 @@ mod tests {
             (
                 "answer",
                 "answer-recorded",
-                json!({"case_id": cid, "seat_id": seat.as_str(), "role": "lead", "shape": "choice", "payload": {"_tag": "LoopEscalation"}}),
+                json!({"case_id": cid, "seat_id": seat.as_str(), "role": "lead", "shape": "choice", "payload": {"_tag": tag}}),
             ),
             (
                 "step",
                 "step-taken",
-                json!({"case_id": cid, "step": "loop-escalation", "from": "open", "to": "escalated", "visit": visit}),
+                json!({"case_id": cid, "step": step, "from": "open", "to": "escalated", "visit": visit}),
             ),
             (
                 "close",
@@ -849,7 +854,7 @@ mod tests {
             try_answer(&mut eng, (&case, &lead), "LoopEscalation"),
             Err(EngineError::UnsatisfiedNeed { .. })
         ));
-        let legacy = append_legacy_escalation(&eng, &case, &lead);
+        let legacy = append_legacy_step(&eng, &case, &lead, ("LoopEscalation", "loop-escalation"));
         let world = replay_from_store(&legacy, &ValidatorRegistry::new()).unwrap();
         assert_eq!(world.cases()[&case].phase(), CasePhase::Closed);
         assert_eq!(
@@ -860,10 +865,113 @@ mod tests {
         let (mut unreached, lead2, case2) = seed_lead_case(linked_bound_spec(2, None));
         try_answer(&mut unreached, (&case2, &lead2), "Reopen").unwrap();
         adopt_and_move(&mut unreached, linked_bound_spec(3, Some("note")), &case2);
-        let forged = append_legacy_escalation(&unreached, &case2, &lead2);
+        let forged = append_legacy_step(
+            &unreached,
+            &case2,
+            &lead2,
+            ("LoopEscalation", "loop-escalation"),
+        );
         let err = replay_from_store(&forged, &ValidatorRegistry::new()).unwrap_err();
         assert!(
             matches!(err, ReplayError::UnjustifiedTransition { ref step, .. } if step == "loop-escalation"),
+            "{err:?}"
+        );
+    }
+
+    fn two_bound_spec(reopen_max: u32, extra_field: Option<&str>) -> InstallationSpec {
+        let fields = extra_field.map_or_else(
+            || json!({}),
+            |name| json!({name: {"schema": {"kind": "string", "nonEmpty": true}, "optional": true}}),
+        );
+        let work = json!({
+            "states": ["open", "escalated", "done"], "start": "open", "final": ["escalated", "done"],
+            "data": "data", "children": [],
+            "steps": [
+                {
+                    "name": "reopen", "from": "open", "to": "open",
+                    "bound": {"max": reopen_max, "onLimit": "lead"},
+                    "needs": [{"kind": "answer", "roles": ["lead"], "shape": "choice", "variants": ["Reopen"]}],
+                    "then": []
+                },
+                {
+                    "name": "retry", "from": "open", "to": "open",
+                    "bound": {"max": 1, "onLimit": "lead"},
+                    "needs": [{"kind": "answer", "roles": ["lead"], "shape": "choice", "variants": ["Retry"]}],
+                    "then": []
+                },
+                {
+                    "name": "loop-escalation", "from": "open", "to": "escalated",
+                    "needs": [
+                        {"kind": "bound-reached", "step": "reopen"},
+                        {"kind": "answer", "roles": ["lead"], "shape": "choice", "variants": ["LoopEscalation"]}
+                    ],
+                    "then": []
+                },
+                {
+                    "name": "escalate-both", "from": "open", "to": "escalated",
+                    "needs": [
+                        {"kind": "bound-reached", "step": "reopen"},
+                        {"kind": "bound-reached", "step": "retry"},
+                        {"kind": "answer", "roles": ["lead"], "shape": "choice", "variants": ["Both"]}
+                    ],
+                    "then": []
+                }
+            ]
+        });
+        spec_with(&fields, &work, &task_protocol(&["open", "done"]), |raw| {
+            raw["schemas"]["choice"]["variants"] = json!({
+                "Reopen": {"kind": "struct", "fields": {}},
+                "Retry": {"kind": "struct", "fields": {}},
+                "LoopEscalation": {"kind": "struct", "fields": {}},
+                "Both": {"kind": "struct", "fields": {}},
+                "Done": {"kind": "struct", "fields": {}}
+            });
+        })
+    }
+
+    #[test]
+    fn a_legacy_two_bound_trail_replays_while_live_raises_and_resolves_pending_bound() {
+        let (mut eng, lead, case) = seed_lead_case(two_bound_spec(1, None));
+        try_answer(&mut eng, (&case, &lead), "Reopen").unwrap();
+        let hit1 = try_answer(&mut eng, (&case, &lead), "Reopen").unwrap_err();
+        assert!(
+            matches!(hit1, EngineError::BoundReached { ref entries, .. } if entries.len() == 1)
+        );
+        adopt_and_move(&mut eng, two_bound_spec(3, Some("note")), &case);
+        try_answer(&mut eng, (&case, &lead), "Retry").unwrap();
+        let hit2 = try_answer(&mut eng, (&case, &lead), "Retry").unwrap_err();
+        assert!(
+            matches!(hit2, EngineError::BoundReached { ref entries, .. } if entries.len() == 1)
+        );
+        assert!(eng.debts(&case)[0].shape().is_bound_resolution());
+        let at_hit = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(at_hit.debts(&case), eng.debts(&case).as_slice());
+
+        let legacy = append_legacy_step(&eng, &case, &lead, ("Both", "escalate-both"));
+        let replayed = replay_from_store(&legacy, &ValidatorRegistry::new()).unwrap();
+        assert_eq!(replayed.cases()[&case].phase(), CasePhase::Closed);
+        assert_eq!(
+            replayed.cases()[&case].state(),
+            &StateName::new("escalated").unwrap()
+        );
+
+        let hold = json_obj(&json!({"_tag": "Hold", "rationale": "keep working"}));
+        let admitted = eng
+            .admit_answer(&case, &lead, DebtSubject::State, &hold)
+            .unwrap();
+        eng.submit_answer(&lead, admitted).unwrap();
+        let after_hold = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(after_hold.debts(&case), eng.debts(&case).as_slice());
+
+        let (mut unreached, lead2, case2) = seed_lead_case(two_bound_spec(2, None));
+        try_answer(&mut unreached, (&case2, &lead2), "Reopen").unwrap();
+        adopt_and_move(&mut unreached, two_bound_spec(3, Some("note")), &case2);
+        try_answer(&mut unreached, (&case2, &lead2), "Retry").unwrap();
+        try_answer(&mut unreached, (&case2, &lead2), "Retry").unwrap_err();
+        let forged = append_legacy_step(&unreached, &case2, &lead2, ("Both", "escalate-both"));
+        let err = replay_from_store(&forged, &ValidatorRegistry::new()).unwrap_err();
+        assert!(
+            matches!(err, ReplayError::InvalidBound { ref reason, .. } if reason.contains("pending bound blocks step escalate-both")),
             "{err:?}"
         );
     }

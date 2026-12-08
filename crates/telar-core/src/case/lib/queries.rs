@@ -6,8 +6,8 @@ use super::delivery::{AckStatus, RecordedMessage};
 use super::engine_commit::{BoundOutcome, bound_outcome};
 use super::engine_ops::{answer_debts, variant_step};
 use super::needs::{
-    awaits_open_case, awaits_open_parent, cases_ended_met, children_need_met, parent_awaits_child,
-    parent_need_met,
+    BoundReachMode, awaits_open_case, awaits_open_parent, cases_ended_met, children_need_met,
+    parent_awaits_child, parent_need_met,
 };
 use super::steps::step_bound_blocked;
 use super::table_apply::{
@@ -15,8 +15,8 @@ use super::table_apply::{
 };
 use super::{CasePhase, CaseRecord, CaseTable, ComputedHolds, Seams};
 use crate::protocol::{
-    AckDecl, BoundLimit, CaseId, CasesHash, CasesSpec, ExactJson, FactId, MessageKindName,
-    NeedSpec, ProtocolSpec, RoleName, SeatLabel, StateName, StepName, StepSpec,
+    AckDecl, BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, ExactJson, FactId,
+    MessageKindName, NeedSpec, ProtocolSpec, RoleName, SeatLabel, StateName, StepName, StepSpec,
 };
 use crate::seat::{
     EligibleSeat, SeatId, SeatLabels, SeatRecord, SeatView, ViewCaseNode, compute_seat_view,
@@ -706,7 +706,7 @@ pub(super) fn bound_opens_owner_step(
     proto: &ProtocolSpec,
     table: &CaseTable,
     (before, after): (&CaseRecord, &CaseRecord),
-    owner: &RoleName,
+    (owner, mode): (&RoleName, BoundReachMode),
 ) -> bool {
     proto
         .steps
@@ -718,8 +718,8 @@ pub(super) fn bound_opens_owner_step(
                 .any(|(roles, _, _)| roles.contains(owner))
         })
         .any(|s| {
-            step_reachable_for_debt(proto, s, table, after)
-                && !step_reachable_for_debt(proto, s, table, before)
+            step_reachable_for_debt(proto, s, table, (after, mode))
+                && !step_reachable_for_debt(proto, s, table, (before, mode))
         })
 }
 
@@ -727,25 +727,30 @@ fn step_reachable_for_debt(
     proto: &ProtocolSpec,
     step: &StepSpec,
     table: &CaseTable,
-    rec: &CaseRecord,
+    (rec, mode): (&CaseRecord, BoundReachMode),
 ) -> bool {
-    !bound_spent(step, rec)
+    !bound_spent(step, rec, mode)
         && step
             .needs
             .iter()
-            .all(|n| need_reachable_for_debt(proto, n, table, rec))
+            .all(|n| need_reachable_for_debt(proto, n, table, (rec, mode)))
 }
 
-fn bound_spent(step: &StepSpec, rec: &CaseRecord) -> bool {
+fn key_reached(rec: &CaseRecord, key: &BoundKey, mode: BoundReachMode) -> bool {
+    rec.reached_bounds.contains(key)
+        || (mode == BoundReachMode::Replay && rec.legacy_reached_bounds.contains(key))
+}
+
+fn bound_spent(step: &StepSpec, rec: &CaseRecord, mode: BoundReachMode) -> bool {
     step.bound_key()
-        .is_some_and(|key| rec.locked_bounds.contains(&key) || rec.reached_bounds.contains(&key))
+        .is_some_and(|key| rec.locked_bounds.contains(&key) || key_reached(rec, &key, mode))
 }
 
 fn need_reachable_for_debt(
     proto: &ProtocolSpec,
     need: &NeedSpec,
     table: &CaseTable,
-    rec: &CaseRecord,
+    (rec, mode): (&CaseRecord, BoundReachMode),
 ) -> bool {
     match need {
         NeedSpec::Children {
@@ -761,12 +766,12 @@ fn need_reachable_for_debt(
         NeedSpec::BoundReached { step } => proto
             .step_by_name(step)
             .and_then(StepSpec::bound_key)
-            .is_some_and(|key| rec.reached_bounds.contains(&key)),
+            .is_some_and(|key| key_reached(rec, &key, mode)),
         NeedSpec::CasesEnded { field } => cases_ended_met(table, rec, field),
         NeedSpec::Parent(need) => parent_need_met(table, rec, need),
         NeedSpec::Any { of } => of
             .iter()
-            .any(|sub| need_reachable_for_debt(proto, sub, table, rec)),
+            .any(|sub| need_reachable_for_debt(proto, sub, table, (rec, mode))),
         NeedSpec::Check { .. }
         | NeedSpec::Answer { .. }
         | NeedSpec::Authorization(_)

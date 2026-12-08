@@ -18,8 +18,8 @@ use super::{
 };
 use crate::protocol::{
     BoundKey, BoundLimit, CaseId, CasesSpec, DataMap, EffectSpec, ExactJson, FactId, JsonInteger,
-    NonEmptyString, ProtocolName, ProtocolSpec, RecordMode, RoleName, StepSpec, ValidatorRegistry,
-    validate_data_map,
+    NonEmptyString, ProtocolName, ProtocolSpec, RecordMode, RoleName, StepName, StepSpec,
+    ValidatorRegistry, validate_data_map,
 };
 use crate::trail::{
     BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, MessageOrigin, OpenOrigin,
@@ -262,10 +262,20 @@ fn mutate_case_data(
     Ok(())
 }
 
+pub(super) fn resolve_legacy_pending_bound(rec: &mut CaseRecord) {
+    if let Some(key) = rec.legacy_linked_pending.take()
+        && rec.pending_bound.as_ref().is_some_and(|p| p.bound == key)
+    {
+        rec.pending_bound = None;
+        rec.reached_bounds.insert(key);
+    }
+}
+
 pub(super) fn apply_bound_limit(
     table: &mut CaseTable,
     spec: &CasesSpec,
     fact: &Fact,
+    bound_reach: BoundReachMode,
 ) -> Result<(), ReplayError> {
     let Fact::BoundLimitReached {
         case_id,
@@ -278,7 +288,49 @@ pub(super) fn apply_bound_limit(
         return Ok(());
     };
     let rec = require_pinned_case(table, case_id, spec.cases_hash())?;
+    if bound_reach == BoundReachMode::Replay {
+        resolve_legacy_pending_bound(rec);
+    }
     let proto = proto_for(spec, &rec.snapshot.protocol)?;
+    verify_bound_limit_state(proto, rec, (case_id, bound, step), (*limit, owner_role))?;
+    let before = rec.clone();
+    let linked = links_at_limit(
+        proto,
+        table,
+        &before,
+        (bound, owner_role),
+        BoundReachMode::Current,
+    );
+    let legacy_linked = bound_reach == BoundReachMode::Replay
+        && !linked
+        && links_at_limit(
+            proto,
+            table,
+            &before,
+            (bound, owner_role),
+            BoundReachMode::Replay,
+        );
+    let rec = require_pinned_case(table, case_id, spec.cases_hash())?;
+    if linked {
+        rec.reached_bounds.insert(bound.clone());
+    } else {
+        rec.pending_bound = Some(PendingBound {
+            bound: bound.clone(),
+            step: step.clone(),
+            limit: *limit,
+            owner_role: owner_role.clone(),
+        });
+        rec.legacy_linked_pending = legacy_linked.then(|| bound.clone());
+    }
+    Ok(())
+}
+
+fn verify_bound_limit_state(
+    proto: &ProtocolSpec,
+    rec: &CaseRecord,
+    (case_id, bound, step): (&CaseId, &BoundKey, &StepName),
+    (limit, owner_role): (BoundLimit, &RoleName),
+) -> Result<(), ReplayError> {
     let Some(step_spec) = proto.step_by_name(step) else {
         return Err(inv_bound(case_id, format!("step {step} is not bounded")));
     };
@@ -290,7 +342,7 @@ pub(super) fn apply_bound_limit(
         || rec.pending_bound.is_some()
         || step_spec.from != rec.snapshot.state
         || &resolved_key != bound
-        || rec.effective_bounds.get(bound) != Some(limit)
+        || rec.effective_bounds.get(bound) != Some(&limit)
         || count < limit.get()
         || &bspec.on_limit != owner_role
         || rec.locked_bounds.contains(bound)
@@ -301,19 +353,6 @@ pub(super) fn apply_bound_limit(
             "bound-limit-reached does not match case bound state",
         ));
     }
-    let before = rec.clone();
-    let linked = links_at_limit(proto, table, &before, (bound, owner_role));
-    let rec = require_pinned_case(table, case_id, spec.cases_hash())?;
-    if linked {
-        rec.reached_bounds.insert(bound.clone());
-    } else {
-        rec.pending_bound = Some(PendingBound {
-            bound: bound.clone(),
-            step: step.clone(),
-            limit: *limit,
-            owner_role: owner_role.clone(),
-        });
-    }
     Ok(())
 }
 
@@ -322,11 +361,12 @@ fn links_at_limit(
     table: &CaseTable,
     before: &CaseRecord,
     (bound, owner): (&BoundKey, &RoleName),
+    mode: BoundReachMode,
 ) -> bool {
     let mut after = before.clone();
     after.reached_bounds.insert(bound.clone());
     before.rules.bound_rule == BoundRule::Linked
-        && bound_opens_owner_step(proto, table, (before, &after), owner)
+        && bound_opens_owner_step(proto, table, (before, &after), (owner, mode))
 }
 
 pub(super) fn apply_bound_resolved(
@@ -376,6 +416,9 @@ pub(super) fn apply_bound_resolved(
         BoundResolutionKind::Abort => {
             queue_abort_tree(table, case_id, note);
         }
+    }
+    if let Some(rec) = table.cases.get_mut(case_id) {
+        rec.legacy_linked_pending = None;
     }
     Ok(())
 }
@@ -486,6 +529,11 @@ pub(super) fn apply_step_taken_t5a(
     mv: &StepMove<'_>,
     (validators, evaluators): CaseSeams<'_>,
 ) -> Result<(), ReplayError> {
+    if policy.bound_reach == BoundReachMode::Replay
+        && let Some(rec) = table.cases.get_mut(case_id)
+    {
+        resolve_legacy_pending_bound(rec);
+    }
     let (proto, step_spec) = verify_step_preconditions(table, spec, case_id, mv)?;
     let recorded = table.batch_checks.remove(case_id).unwrap_or_default();
     let mut sel = Selector {

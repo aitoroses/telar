@@ -1,7 +1,9 @@
 use super::delivery::AckStatus;
-use super::effects::{child_fits_parent, resolve_effective_bounds};
+use super::effects::{ChildOpenPolicy, child_fits_parent, resolve_effective_bounds};
 use super::engine_errors::EngineError;
 use super::engine_stager::{StagedBatch, Stager};
+use super::needs::BoundReachMode;
+use super::steps::resolve_legacy_pending_bound;
 use super::table_apply::{join_display, resolve_args, validate_check_observation};
 use super::{CasePhase, CaseRecord, CaseTable, ReplayError};
 use crate::protocol::{
@@ -453,7 +455,7 @@ pub(super) fn move_case(
 
 pub(super) fn apply_case_moved(
     (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &mut CaseTable),
-    (spec, adopted): (&CasesSpec, Option<&CasesSpec>),
+    (spec, policy): (&CasesSpec, ChildOpenPolicy<'_>),
     fact: &Fact,
     validators: &ValidatorRegistry,
 ) -> Result<(), ReplayError> {
@@ -470,11 +472,16 @@ pub(super) fn apply_case_moved(
         case_id: case_id.as_str().to_owned(),
         reason,
     };
+    if policy.bound_reach == BoundReachMode::Replay
+        && let Some(rec) = table.cases.get_mut(case_id)
+    {
+        resolve_legacy_pending_bound(rec);
+    }
     let current = table.cases.get(case_id).map(|r| &r.snapshot.spec_version);
     if current != Some(from) {
         return Err(invalid(format!("{from} is not the case's version")));
     }
-    if spec.cases_hash() != to || adopted.map(CasesSpec::cases_hash) != Some(to) {
+    if spec.cases_hash() != to || policy.adopted.map(CasesSpec::cases_hash) != Some(to) {
         return Err(invalid(format!("{to} is not the adopted version")));
     }
     let mv = CaseMove {
