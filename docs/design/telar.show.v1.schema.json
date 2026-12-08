@@ -334,18 +334,19 @@
       }
     },
     "stuckSeat": {
-      "description": "An active seat whose turn ended with identical work still owed after its single re-wake.",
+      "description": "An active seat the host stopped nudging: either its turn ended with identical work still owed after its single re-wake, or its wake failed with the same error on 3 consecutive passes. thread is null when initial wake failed before a runner thread existed, and error holds the wake failure when stuck due to wake failures.",
       "type": "object",
       "additionalProperties": false,
       "required": ["seat", "thread", "digest"],
       "properties": {
         "seat": {"$ref": "#/$defs/id"},
-        "thread": {"$ref": "#/$defs/id"},
-        "digest": {"$ref": "#/$defs/id"}
+        "thread": {"$ref": "#/$defs/optionalId"},
+        "digest": {"$ref": "#/$defs/id"},
+        "error": {"type": "string", "minLength": 1}
       }
     },
     "hostView": {
-      "description": "hostRunning is true when another telar host holds host.lock. lastPassAt is the UTC ms timestamp of the last finished host pass, or null when none is recorded. hint is present when hostRunning is false and work is waiting. seats are the active seats and their roles; a person reads one with TELAR_SEAT=<installation>/<seat> telar show. unseatedDebts are debts no active seat owes. unreadSeats are active seats with delivered messages they have not read. endedSeats are active case- or ancestor-bound seats whose anchor case and admitted cases have all closed or been cancelled (all- and field-bound seats are lasting and do not end on case closure). stuckSeats are active seats marked stuck after a re-wake ended with unchanged work.",
+      "description": "hostRunning is true when another telar host holds host.lock. lastPassAt is the UTC ms timestamp of the last finished host pass, or null when none is recorded. hint is present when hostRunning is false and work is waiting. seats are the active seats and their roles; a person reads one with TELAR_SEAT=<installation>/<seat> telar show. unseatedDebts are debts no active seat owes. unreadSeats are active seats with delivered messages they have not read. endedSeats are active case- or ancestor-bound seats whose anchor case and admitted cases have all closed or been cancelled (all- and field-bound seats are lasting and do not end on case closure). stuckSeats are active seats marked stuck after a re-wake ended with unchanged work or after consecutive identical wake failures.",
       "type": "object",
       "additionalProperties": false,
       "required": ["format", "view", "hostRunning", "lastPassAt", "seats", "awaitedChecks", "unseatedDebts", "unreadSeats", "openReceipts", "nextDeadline", "endedSeats", "stuckSeats"],

@@ -31,7 +31,7 @@ use telar_core::seat::{Principal, SeatId, SeatKey, SeatPhase};
 use telar_core::world::{ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
 use telar_scenario::explore::stranded_cases;
-use telar_std::host::holder_rotations;
+use telar_std::host::{ToldRecord, holder_rotations};
 use telar_store::sqlite::SqliteTrailStore;
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
@@ -691,6 +691,24 @@ fn open_receipts_view(engine: &TrailEngine) -> Vec<Value> {
         .collect()
 }
 
+pub(super) fn stuck_seat_json(rec: &ToldRecord) -> Value {
+    let thread = if rec.thread.is_empty() {
+        Value::Null
+    } else {
+        json!(rec.thread)
+    };
+    let mut map = Map::new();
+    map.insert(String::from("seat"), json!(rec.seat));
+    map.insert(String::from("thread"), thread);
+    map.insert(String::from("digest"), json!(rec.digest));
+    if let Some(error) = &rec.error
+        && !error.is_empty()
+    {
+        map.insert(String::from("error"), json!(error));
+    }
+    Value::Object(map)
+}
+
 fn stuck_seats_view(
     engine: &TrailEngine,
     home: Option<&InstallationHome>,
@@ -701,8 +719,8 @@ fn stuck_seats_view(
     match home {
         Some(h) => Ok(h
             .read_stuck_seats(&active)?
-            .into_iter()
-            .map(|r| json!({"seat": r.seat, "thread": r.thread, "digest": r.digest}))
+            .iter()
+            .map(stuck_seat_json)
             .collect()),
         None => Ok(Vec::new()),
     }

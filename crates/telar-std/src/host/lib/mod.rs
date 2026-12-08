@@ -10,7 +10,7 @@ pub use self::answer::{SeatAnswerError, admit_as_seat, gate_draft, resolve_seat_
 pub use self::granted::{Granted, GrantedBridge, NamedBridge, PieceId, exchange_granted};
 pub use self::nudge::{
     NudgePhase, PassOutcome, SeatWork, TellKind, ThreadSnapshot, ThreadStatus, ToldRecord,
-    decide_pass, initial_told_record, short_digest,
+    WAKE_FAILURE_LIMIT, decide_pass, initial_told_record, record_wake_failure, short_digest,
 };
 pub use self::process::{
     ARTIFACTS_ROOT, GRANTED_ROOTS_DIR, GrantedProcess, GrantedRequest, ProcessExecutor,
