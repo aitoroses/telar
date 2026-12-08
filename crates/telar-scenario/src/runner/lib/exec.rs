@@ -729,10 +729,16 @@ fn run_adopt_input(ctx: &mut StepCtx<'_>, spec: &InstallationSpec) -> StepResult
         Ok(entries) => entries,
         Err(err) => return StepResult::err(&err),
     };
-    let prepared = prepare_moves(ctx.engine, ctx.plugins, ctx.engine.cases_spec());
-    match ctx.engine.move_cases(&prepared.moves) {
-        Ok(moved) => entries.extend(moved),
-        Err(err) => return StepResult::err(&err),
+    loop {
+        let prepared = prepare_moves(ctx.engine, ctx.plugins, ctx.engine.cases_spec());
+        if prepared.moves.is_empty() {
+            break;
+        }
+        match ctx.engine.move_cases(&prepared.moves) {
+            Ok(moved) if moved.is_empty() => break,
+            Ok(moved) => entries.extend(moved),
+            Err(err) => return StepResult::err(&err),
+        }
     }
     StepResult::ok(entries)
 }

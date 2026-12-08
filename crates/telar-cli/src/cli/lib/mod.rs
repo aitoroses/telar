@@ -444,7 +444,7 @@ fn in_config_dir<O: Write, E: Write>(
         Err(refusal) => return streams.refused(&refusal),
     };
     match verb {
-        ConfigVerb::Update => cmd_update(&dir, streams),
+        ConfigVerb::Update => cmd_update(&dir, cli_env, streams),
         ConfigVerb::Check => cmd_check_config(&dir, cli_env, streams),
         ConfigVerb::Test => cmd_test(&dir, streams),
         ConfigVerb::Explore(explore_args) => cmd_explore(&dir, &explore_args, streams),

@@ -628,6 +628,9 @@ impl InstallationHome {
         map: &BTreeMap<String, T>,
     ) -> Result<(), String> {
         let state = self.state_files()?;
+        state
+            .ensure_root()
+            .map_err(|e| format!("STATE_ERROR: {e}"))?;
         let text = format!(
             "{}\n",
             serde_json::to_string_pretty(map).map_err(|e| e.to_string())?
@@ -923,7 +926,7 @@ fn parse_host_meta(raw: &str) -> Result<HostMeta, String> {
     })
 }
 
-fn same_dir(left: &Path, right: &Path) -> bool {
+pub(super) fn same_dir(left: &Path, right: &Path) -> bool {
     dir_identity(left).is_some_and(|id| dir_identity(right) == Some(id))
 }
 

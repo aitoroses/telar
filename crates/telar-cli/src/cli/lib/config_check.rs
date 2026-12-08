@@ -1,18 +1,17 @@
 use super::args::Format;
-use super::case_moves::move_lines;
+use super::case_moves::{
+    format_adoption_delta, move_lines, trail_open_failure, verify_displaced_with_module,
+};
 use super::configuration::{
     ConfigFailure, ScenarioPlugins, admitted_config_with, check_refusal, installation_call,
 };
 use super::context::authorize_cross_instance;
-use super::draft::{OpenedTrail, TrailMode, close_plugins, open_trail_with};
+use super::draft::{TrailMode, close_plugins, open_trail_with};
 use super::home::{CliEnv, InstallationHome, PauseState, RegisteredEntry, register_home};
-use super::host_runner::check_displaced_cleanup_routes;
 use super::installation::require_current_lock;
-use super::js_transport::JsTransport;
 use super::observers::{moved_check_refusals, verify_open_case_observers};
-use super::refusal::{cli_refusal, render_refusal};
+use super::refusal::cli_refusal;
 use super::release::CachePolicy;
-use super::runner_impl::verify_runner_route_on_transport;
 use super::show::stuck_cases;
 use super::table::{render_table, truncate_cell};
 use super::{Streams, default_evaluators, default_validators, outcome_lines};
@@ -22,10 +21,10 @@ use std::cell::RefCell;
 use std::io::{self, Write};
 use std::path::Path;
 use std::rc::Rc;
-use telar_core::case::{AdoptionPlan, Refusal};
+use telar_core::case::AdoptionPlan;
 use telar_core::protocol::{InstallationSpec, Namespace};
 use telar_js::VerifiedModule;
-use telar_powers::process::{CallDeadline, ExitCode};
+use telar_powers::process::ExitCode;
 use telar_scenario::loader::load_scenario_from_str;
 use telar_scenario::plugin::{PluginHost, PluginSet};
 use telar_scenario::runner::prepare_moves;
@@ -289,7 +288,7 @@ fn check_trail_compatibility(
         .map_err(trail_open_failure)?;
     let plan = opened.engine.plan_adoption(spec);
     let preflight = if plan.as_ref().is_ok_and(AdoptionPlan::has_changes) {
-        verify_displaced_for_check(module, &home, &opened)
+        verify_displaced_with_module(module, &home, &opened)
     } else {
         Ok(None)
     };
@@ -309,60 +308,6 @@ fn check_trail_compatibility(
         .chain(moves)
         .collect();
     Ok((format_adoption_delta(&plan), stuck_lines))
-}
-
-fn verify_displaced_for_check(
-    module: &VerifiedModule,
-    home: &InstallationHome,
-    opened: &OpenedTrail,
-) -> Result<Option<Refusal>, String> {
-    let mut transport: Option<JsTransport> = None;
-    check_displaced_cleanup_routes(home, opened, |path, route| {
-        if transport.is_none() {
-            transport = Some(
-                JsTransport::open(module, CallDeadline::default_call())
-                    .map_err(|e| e.to_string())?,
-            );
-        }
-        let Some(active) = transport.as_mut() else {
-            return Err(String::from("RUNNER_ERROR: failed to initialize JS runner"));
-        };
-        verify_runner_route_on_transport(active, path, &route.runner, &route.options)
-            .map_err(|r| render_refusal(&r))
-    })
-}
-
-fn trail_open_failure(msg: String) -> ConfigFailure {
-    if let Some(detail) = msg.strip_prefix("PLUGIN_REQUIRED: ") {
-        return ConfigFailure::Refused(cli_refusal(
-            "PLUGIN_REQUIRED",
-            detail,
-            "Keep open cases' send hook plugin filled, or wait for open cases on the older version to close.",
-        ));
-    }
-    ConfigFailure::Failed(msg)
-}
-
-fn format_adoption_delta(plan: &AdoptionPlan) -> Vec<String> {
-    let mut lines = Vec::new();
-    if plan.previous != plan.next {
-        lines.push(format!("cases {} -> {}", plan.previous, plan.next));
-    }
-    match &plan.previous_roster {
-        Some(prev) if prev != &plan.roster => {
-            lines.push(format!("roster {prev} -> {}", plan.roster));
-        }
-        None => lines.push(format!("roster new {}", plan.roster)),
-        Some(_) => {}
-    }
-    if plan.previous_rules != plan.rules {
-        lines.push(format!("rules {} -> {}", plan.previous_rules, plan.rules));
-    }
-    let open_total: usize = plan.open_by_version.values().sum();
-    if !lines.is_empty() && open_total > 0 {
-        lines.push(format!("open cases: {open_total}"));
-    }
-    lines
 }
 
 fn run_pack(

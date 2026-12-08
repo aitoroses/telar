@@ -7,6 +7,7 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+    use telar_core::protocol::sha256_bytes_hex;
     use telar_scratch::{Scratch, scratch};
 
     struct World {
@@ -79,14 +80,32 @@ mod tests {
             .unwrap();
         }
 
-        fn install(&self, edits: &[(&str, &str)]) {
+        fn write_installation(&self, edits: &[(&str, &str)]) -> String {
             let mut inst = fs::read_to_string(self.dir.join("spec-a.ts")).unwrap();
             for (from, to) in edits {
                 assert!(inst.contains(from), "{from}");
                 inst = inst.replace(from, to);
             }
-            fs::write(self.dir.join("installation.ts"), inst).unwrap();
+            fs::write(self.dir.join("installation.ts"), &inst).unwrap();
+            inst
+        }
+
+        fn install(&self, edits: &[(&str, &str)]) {
+            self.write_installation(edits);
             self.telar().arg("update").assert().code(0);
+        }
+
+        fn replace_lock_hash(&self, content: &str) {
+            let lock_path = self.dir.join("telar.lock");
+            let mut doc: Value =
+                serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+            let digest = sha256_bytes_hex(content.as_bytes());
+            doc["imports"][0]["sha256"] = serde_json::json!(digest);
+            fs::write(
+                &lock_path,
+                format!("{}\n", serde_json::to_string_pretty(&doc).unwrap()),
+            )
+            .unwrap();
         }
 
         fn refusal(&self) -> Value {
@@ -245,7 +264,20 @@ mod tests {
         let w = open_case_under_spec_a("js-observer-breaks-open-case");
         let mut breaking = NEEDS_AT.to_vec();
         breaking.push(REQUIRES_AT);
-        w.install(&breaking);
+        let lock_before = fs::read_to_string(w.dir.join("telar.lock")).unwrap();
+        let next_inst = w.write_installation(&breaking);
+        let update_out = w.telar().arg("update").assert().code(1);
+        let update_refused = parse_refusal(&update_out.get_output().stdout);
+        assert_eq!(
+            update_refused["code"], "OBSERVER_BREAKS_OPEN_CASE",
+            "{update_refused}"
+        );
+        assert_eq!(
+            fs::read_to_string(w.dir.join("telar.lock")).unwrap(),
+            lock_before
+        );
+
+        w.replace_lock_hash(&next_inst);
         let refused = w.refusal();
         assert_eq!(refused["code"], "OBSERVER_BREAKS_OPEN_CASE", "{refused}");
         let message = refused["message"].as_str().unwrap();

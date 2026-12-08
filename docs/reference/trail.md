@@ -145,7 +145,7 @@ The shared readings vocabulary across world evidence uses `tokens.input`, `token
 
 ## Case moves
 
-A `case-moved` fact moves one open case from the spec version it ran (`from`) to the adopted version (`to`) ([ADR 0008](../adr/0008-a-version-is-a-content-hash-and-open-cases-end-on-theirs.md)). `telar host` writes the moves on every pass after adoption, all in one batch, and takes in the same batch any automatic step a move enables. A move is written only when it is total:
+A `case-moved` fact moves one open case from the spec version it ran (`from`) to the adopted version (`to`) ([ADR 0008](../adr/0008-a-version-is-a-content-hash-and-open-cases-end-on-theirs.md)). Both [`telar update`](cli.md#telar-update) (when a trail exists) and [`telar host`](cli.md#telar-host) move every open case whose move is total to a fixed point (including chained parent and child moves) in the same trail transaction as adoption, and take in the same batch any automatic step a move enables. A move is written only when it is total:
 
 | Condition | Reason shown when it fails |
 | --- | --- |
@@ -166,7 +166,7 @@ A `case-moved` fact moves one open case from the spec version it ran (`from`) to
 
 Replay re-checks each condition and refuses a `case-moved` whose `from` is not the case's version or whose `to` is not the adopted version. A move keeps the case's bound counts, locked and reached bounds and rule version, recomputes its bound limits from the adopted protocol, and clears its recorded check observations.
 
-Before it moves a case, the host asks the installation's observers to admit the checks the moved case would await. A refusal keeps the case on its version, and the host records the reason in the home state file `case-pins.json`. Replay does not repeat that gate. A pinned case is retried on every pass. [`telar check`](cli.md#telar-check) previews the moves with the same observer gate, and [`telar status`](cli.md#telar-status) lists the pinned cases.
+Before moving a case, [`telar update`](cli.md#telar-update) and [`telar host`](cli.md#telar-host) ask the installation's observers to admit the checks the moved case would await. A refusal keeps the case on its version, and the reason is recorded in the home state file `case-pins.json`. Replay does not repeat that gate. `telar host` retries pinned cases on every pass. [`telar check`](cli.md#telar-check) previews pending moves with the same observer gate, and [`telar status`](cli.md#telar-status) lists the pinned cases.
 
 ### Upcasts
 

@@ -373,18 +373,6 @@ where
     Ok(None)
 }
 
-pub(super) fn verify_displaced_cleanup_routes(
-    config: &HostConfig,
-    home: &InstallationHome,
-    trail: &OpenedTrail,
-) -> Result<(), String> {
-    let registry = RunnerRegistry::new(config, home);
-    check_displaced_cleanup_routes(home, trail, |path, route| {
-        registry.verify_runner_route(path, &route.runner, &route.options)
-    })?
-    .map_or(Ok(()), |refusal| Err(render_refusal(&refusal)))
-}
-
 pub(super) fn end_and_settle_seats<F>(
     config: &HostConfig,
     home: &InstallationHome,
