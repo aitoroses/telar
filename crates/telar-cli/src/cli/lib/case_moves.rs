@@ -152,8 +152,12 @@ pub(super) fn adopt_and_move_in_tx(
         );
     }
     let outcome = move_open_cases_in_tx(opened, module, home)?;
+    let advanced = opened
+        .engine
+        .advance_slot_waiters()
+        .map_err(|err| render_refusal(&err.to_refusal()))?;
     Ok(AdoptAndMove {
-        changed: adopted || outcome.any_moved,
+        changed: adopted || outcome.any_moved || !advanced.is_empty(),
         delta_lines,
         move_lines: outcome.lines,
     })

@@ -70,6 +70,44 @@ fn verify_protocol_states(proto: &ProtocolSpec, ppath: &str, problems: &mut Vec<
         }
     }
     verify_standing_states(proto, ppath, problems);
+    verify_protocol_slots(proto, ppath, problems);
+}
+
+fn verify_protocol_slots(proto: &ProtocolSpec, ppath: &str, problems: &mut Vec<SpecProblem>) {
+    for (slot, states) in &proto.slots {
+        let spath = format!("{ppath}.slots.{slot}");
+        if states.is_empty() {
+            problems.push(SpecProblem::new(
+                &spath,
+                format!("slot {slot} must list at least one state"),
+                SpecProblemKind::SchemaViolation,
+            ));
+            continue;
+        }
+        let mut seen = BTreeSet::new();
+        for (i, st) in states.iter().enumerate() {
+            let path = format!("{spath}[{i}]");
+            if !proto.states.contains(st) {
+                problems.push(SpecProblem::new(
+                    &path,
+                    format!("unknown slot state {st}"),
+                    SpecProblemKind::UnknownReference,
+                ));
+            } else if !seen.insert(st) {
+                problems.push(SpecProblem::new(
+                    &path,
+                    format!("duplicate slot state {st}"),
+                    SpecProblemKind::SchemaViolation,
+                ));
+            } else if proto.is_final(st) {
+                problems.push(SpecProblem::new(
+                    &path,
+                    format!("slot state {st} cannot be final"),
+                    SpecProblemKind::SchemaViolation,
+                ));
+            }
+        }
+    }
 }
 
 fn verify_standing_states(proto: &ProtocolSpec, ppath: &str, problems: &mut Vec<SpecProblem>) {
@@ -348,16 +386,30 @@ fn verify_need(
             message_kind,
             from_roles,
         } => verify_message_need(message_kind, from_roles, path, v.cases, v.problems),
-        NeedSpec::BoundReached { step } if !acc.bounded.contains(step) => {
-            let message = format!("bound-reached step {step} has no bound");
-            v.unknown(&format!("{path}.step"), message);
-        }
-        NeedSpec::BoundReached { step } => {
-            acc.linked
-                .extend(ctx.proto.step_by_name(step).and_then(StepSpec::bound_key));
-        }
+        NeedSpec::BoundReached { step } => verify_bound_reached_need(v, ctx, step, path, acc),
         NeedSpec::CasesEnded { field } => v.verify_cases_ended(ctx, field, path),
         NeedSpec::Parent(need) => verify_parent_need(v, (ctx, acc.protocol), need, path),
+        NeedSpec::Slot { slot } => {
+            if !ctx.proto.slots.contains_key(slot) {
+                v.unknown(&format!("{path}.slot"), format!("unknown slot {slot}"));
+            }
+        }
+    }
+}
+
+fn verify_bound_reached_need(
+    v: &mut Verifier<'_, '_>,
+    ctx: &StepCtx<'_>,
+    step: &StepName,
+    path: &str,
+    acc: &mut NeedAcc<'_>,
+) {
+    if acc.bounded.contains(step) {
+        acc.linked
+            .extend(ctx.proto.step_by_name(step).and_then(StepSpec::bound_key));
+    } else {
+        let message = format!("bound-reached step {step} has no bound");
+        v.unknown(&format!("{path}.step"), message);
     }
 }
 

@@ -12,11 +12,19 @@ use super::queries::OpenDebt;
 use super::table_apply::std_computed_unless_ruled_out;
 use super::{AnswerEvidence, CasePhase, CaseRecord, CaseTable, Seams};
 use crate::protocol::{
-    CaseId, CasesSpec, DataMap, ExactJson, MessageKindName, RoleName, SeatLabel, StepName, StepSpec,
+    CaseId, CasesHash, CasesSpec, DataMap, ExactJson, MessageKindName, RoleName, SeatLabel,
+    StepName, StepSpec,
 };
 use crate::seat::{
     EligibleSeat, SeatId, SeatKey, SeatLabels, SeatRecord, ValidatedSeatKey, seat_eligible_for_case,
 };
+use std::collections::BTreeMap;
+
+type AdmitWorld<'a> = (
+    &'a BTreeMap<CasesHash, CasesSpec>,
+    &'a CasesSpec,
+    &'a CaseTable,
+);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Candidate {
@@ -40,18 +48,17 @@ impl Admission {
 }
 
 pub(super) fn admit_seated(
-    spec: &CasesSpec,
-    table: &CaseTable,
+    world @ (_, _, table): AdmitWorld<'_>,
     (case_id, seat_id): (&CaseId, &SeatId),
     candidate: &Candidate,
     seams: Seams<'_>,
 ) -> Result<Admission, EngineError> {
     let seat = check_case_and_seat(table, case_id, seat_id)?;
-    admit_candidate((spec, table), seat, candidate, seams)
+    admit_candidate(world, seat, candidate, seams)
 }
 
 pub(super) fn admit_unseated(
-    (spec, table): (&CasesSpec, &CaseTable),
+    (artifacts, spec, table): AdmitWorld<'_>,
     rec: &CaseRecord,
     (role, labels): (&RoleName, SeatLabels),
     candidate: &Candidate,
@@ -78,7 +85,7 @@ pub(super) fn admit_unseated(
         seat_id: record.id().as_str().to_owned(),
         case_id: case_id.as_str().to_owned(),
     })?;
-    admit_candidate((spec, table), (rec, seat), candidate, seams)
+    admit_candidate((artifacts, spec, table), (rec, seat), candidate, seams)
 }
 
 pub(super) fn step_seat_label(
@@ -123,7 +130,7 @@ pub(super) fn role_labels(
 }
 
 fn admit_candidate(
-    world: (&CasesSpec, &CaseTable),
+    world: AdmitWorld<'_>,
     seat: (&CaseRecord, EligibleSeat<'_>),
     candidate: &Candidate,
     seams: Seams<'_>,
@@ -135,7 +142,7 @@ fn admit_candidate(
 }
 
 fn admit_answer(
-    (spec, table): (&CasesSpec, &CaseTable),
+    (artifacts, spec, table): AdmitWorld<'_>,
     (rec, seat): (&CaseRecord, EligibleSeat<'_>),
     variant: Option<&str>,
     seams: Seams<'_>,
@@ -182,7 +189,7 @@ fn admit_answer(
     };
     let needs = (&evidence, proof.as_ref());
     verify_answer_step_needs(
-        table,
+        (artifacts, table),
         (proto, &step),
         case_id,
         needs,
@@ -222,7 +229,7 @@ fn variant_payload(tag: Option<&str>, variant: Option<&str>) -> DataMap {
 }
 
 fn admit_message(
-    (spec, table): (&CasesSpec, &CaseTable),
+    (artifacts, spec, table): AdmitWorld<'_>,
     (rec, seat): (&CaseRecord, EligibleSeat<'_>),
     kind: &MessageKindName,
 ) -> Result<Admission, EngineError> {
@@ -230,7 +237,8 @@ fn admit_message(
     let Some(proto) = spec.protocols().get(rec.snapshot.protocol()) else {
         return Ok(Admission::MessageOnly);
     };
-    let Some(step) = direct_message_step(table, proto, rec, (Some(seat.role()), kind)) else {
+    let Some(step) = direct_message_step((artifacts, table), proto, rec, (Some(seat.role()), kind))
+    else {
         return Ok(Admission::MessageOnly);
     };
     match bound_outcome(rec, proto, &step) {

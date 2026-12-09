@@ -11,8 +11,8 @@ use super::{TrailError, malformed};
 use crate::protocol::{
     AckDecl, ActionId, Attempt, BoundKey, BoundLimit, CaseId, CasesHash, CheckId, ClassName,
     DataMap, ExactJson, FactId, JsonInteger, JsonNumber, MessageKindName, NonEmptyString,
-    ProtocolName, RecordMode, RoleName, RosterHash, RulesHash, SchemaName, StateName, StepName,
-    UpcasterId,
+    ProtocolName, RecordMode, RoleName, RosterHash, RulesHash, SchemaName, SlotLimit, SlotName,
+    StateName, StepName, UpcasterId,
 };
 use crate::seat::{SeatHolder, SeatId, SeatIdentity, SeatKey, SeatLabels};
 use crate::world::SendVerdict;
@@ -256,6 +256,7 @@ pub enum Fact {
     SpecAdopted {
         previous: CasesHash,
         roster: RosterHash,
+        slots: BTreeMap<SlotName, SlotLimit>,
     },
     RulesAdopted {
         rules: RulesHash,

@@ -7,7 +7,7 @@ use super::engine_commit::{BoundOutcome, bound_outcome};
 use super::engine_ops::{answer_debts, variant_step};
 use super::needs::{
     awaits_open_case, awaits_open_parent, bound_reached_marked, cases_ended_met, children_need_met,
-    parent_awaits_child, parent_need_met,
+    parent_awaits_child, parent_need_met, slot_met,
 };
 use super::steps::step_bound_blocked;
 use super::table_apply::{
@@ -352,11 +352,11 @@ fn compute_state_debts(
             let seams: Seams<'_> = (validators, &mut *evaluators);
             let admitted = if let Some(seat) = viewer {
                 let ids = (&rec.snapshot.id, seat.id());
-                admit_seated(spec, table, ids, &candidate, seams)
+                admit_seated((artifacts, spec, table), ids, &candidate, seams)
             } else {
                 let labels = role_labels(spec, rec, (debt.role(), variant));
                 let role = (debt.role(), labels);
-                admit_unseated((spec, table), rec, role, &candidate, seams)
+                admit_unseated((artifacts, spec, table), rec, role, &candidate, seams)
             };
             admitted.is_ok_and(|a| a.moves())
         };
@@ -440,25 +440,31 @@ fn case_waits_on(
     let Some(proto) = spec.protocols().get(&rec.snapshot.protocol) else {
         return false;
     };
-    let (_, table) = tables;
-    !check_can_move((spec, proto), table, rec, (validators, &mut *evaluators))
-        && !child_can_move((spec, proto), table, rec, (validators, &mut *evaluators))
+    let (artifacts, table) = tables;
+    !check_can_move(
+        artifacts,
+        (spec, proto),
+        table,
+        rec,
+        (validators, &mut *evaluators),
+    ) && !child_can_move((spec, proto), tables, rec, (validators, &mut *evaluators))
         && !cases_can_move((spec, proto), tables, rec, (validators, &mut *evaluators))
         && !clock_can_move(spec, rec, role)
 }
 
 fn check_can_move(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
     (spec, proto): (&CasesSpec, &ProtocolSpec),
     table: &CaseTable,
     rec: &CaseRecord,
     seams: Seams<'_>,
 ) -> bool {
-    !awaited_checks_for_record((spec, proto), table, rec, seams).is_empty()
+    !awaited_checks_for_record(artifacts, (spec, proto), table, rec, seams).is_empty()
 }
 
 fn child_can_move(
     (spec, proto): (&CasesSpec, &ProtocolSpec),
-    table: &CaseTable,
+    tables @ (_, table): Tables<'_>,
     rec: &CaseRecord,
     (validators, evaluators): Seams<'_>,
 ) -> bool {
@@ -488,7 +494,7 @@ fn child_can_move(
             (proto.is_final(&step.to) && !step.cancels_children())
                 || needs_open_child(
                     (proto, &step.from),
-                    table,
+                    tables,
                     (rec, &computed),
                     &open_children,
                     &step.needs,
@@ -526,8 +532,9 @@ fn needs_open_case(
         NeedSpec::Parent(need) => {
             awaits_open_parent(table, rec, need) && !parent_awaits_child(artifacts, table, rec)
         }
+        NeedSpec::Slot { slot } => !slot_met(artifacts, table, rec, slot),
         NeedSpec::Any { of } => {
-            !any_need_already_met(ctx, need, table, rec, computed)
+            !any_need_already_met((artifacts, table), ctx, need, rec, computed)
                 && needs_open_case(ctx, (artifacts, table), (rec, computed), of)
         }
         NeedSpec::Check { .. }
@@ -541,7 +548,7 @@ fn needs_open_case(
 
 fn needs_open_child(
     ctx: (&ProtocolSpec, &StateName),
-    table: &CaseTable,
+    (artifacts, table): Tables<'_>,
     (rec, computed): (&CaseRecord, &ComputedHolds),
     open_children: &[&CaseRecord],
     needs: &[NeedSpec],
@@ -564,8 +571,8 @@ fn needs_open_child(
                 )
         }
         NeedSpec::Any { of } => {
-            !any_need_already_met(ctx, need, table, rec, computed)
-                && needs_open_child(ctx, table, (rec, computed), open_children, of)
+            !any_need_already_met((artifacts, table), ctx, need, rec, computed)
+                && needs_open_child(ctx, (artifacts, table), (rec, computed), open_children, of)
         }
         NeedSpec::Check { .. }
         | NeedSpec::Answer { .. }
@@ -573,6 +580,7 @@ fn needs_open_child(
         | NeedSpec::Message { .. }
         | NeedSpec::CasesEnded { .. }
         | NeedSpec::Parent(_)
+        | NeedSpec::Slot { .. }
         | NeedSpec::BoundReached { .. } => false,
     })
 }
@@ -643,7 +651,7 @@ pub(super) fn compute_answer_needs(
             };
             let seat = (role, labels.clone());
             let seams: Seams<'_> = (validators, &mut *evaluators);
-            let admitted = admit_unseated((spec, table), rec, seat, &candidate, seams);
+            let admitted = admit_unseated((artifacts, spec, table), rec, seat, &candidate, seams);
             if admitted.is_ok_and(|a| a.moves()) {
                 add_need(&mut out, (role, labels), variant);
             }
@@ -690,7 +698,12 @@ pub(super) fn compute_message_moves(
         for kind in &kinds {
             let candidate = Candidate::Message { kind: kind.clone() };
             let seams: Seams<'_> = (validators, &mut *evaluators);
-            let admitted = admit_seated(spec, table, (case_id, seat_id), &candidate, seams);
+            let admitted = admit_seated(
+                (artifacts, spec, table),
+                (case_id, seat_id),
+                &candidate,
+                seams,
+            );
             if admitted.is_ok_and(|a| a.moves()) {
                 out.push(MessageMove {
                     seat_id: seat_id.clone(),
@@ -703,6 +716,7 @@ pub(super) fn compute_message_moves(
 }
 
 pub(super) fn bound_opens_owner_step(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
     proto: &ProtocolSpec,
     table: &CaseTable,
     (before, after): (&CaseRecord, &CaseRecord),
@@ -718,12 +732,13 @@ pub(super) fn bound_opens_owner_step(
                 .any(|(roles, _, _)| roles.contains(owner))
         })
         .any(|s| {
-            step_reachable_for_debt(proto, s, table, after)
-                && !step_reachable_for_debt(proto, s, table, before)
+            step_reachable_for_debt(artifacts, proto, s, table, after)
+                && !step_reachable_for_debt(artifacts, proto, s, table, before)
         })
 }
 
 fn step_reachable_for_debt(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
     proto: &ProtocolSpec,
     step: &StepSpec,
     table: &CaseTable,
@@ -733,7 +748,7 @@ fn step_reachable_for_debt(
         && step
             .needs
             .iter()
-            .all(|n| need_reachable_for_debt(proto, n, table, rec))
+            .all(|n| need_reachable_for_debt(artifacts, proto, n, table, rec))
 }
 
 fn bound_spent(step: &StepSpec, rec: &CaseRecord) -> bool {
@@ -742,6 +757,7 @@ fn bound_spent(step: &StepSpec, rec: &CaseRecord) -> bool {
 }
 
 fn need_reachable_for_debt(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
     proto: &ProtocolSpec,
     need: &NeedSpec,
     table: &CaseTable,
@@ -761,9 +777,10 @@ fn need_reachable_for_debt(
         NeedSpec::BoundReached { step } => bound_reached_marked(proto, rec, step),
         NeedSpec::CasesEnded { field } => cases_ended_met(table, rec, field),
         NeedSpec::Parent(need) => parent_need_met(table, rec, need),
+        NeedSpec::Slot { slot } => slot_met(artifacts, table, rec, slot),
         NeedSpec::Any { of } => of
             .iter()
-            .any(|sub| need_reachable_for_debt(proto, sub, table, rec)),
+            .any(|sub| need_reachable_for_debt(artifacts, proto, sub, table, rec)),
         NeedSpec::Check { .. }
         | NeedSpec::Answer { .. }
         | NeedSpec::Authorization(_)

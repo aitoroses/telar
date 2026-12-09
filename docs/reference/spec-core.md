@@ -223,7 +223,8 @@ protocol satisfies <const Name extends string, const S extends string, const F e
   name: Name,
   def: {
     readonly states: readonly [S, S, ...S[]]; readonly start: NoInfer<S>; readonly final: NonEmpty<F>;
-    readonly standing?: readonly NoInfer<S>[]; readonly data: D; readonly dataName?: string; readonly openDataName?: string;
+    readonly standing?: readonly NoInfer<S>[]; readonly slots?: Readonly<Record<string, NonEmpty<NoInfer<S>>>>;
+    readonly data: D; readonly dataName?: string; readonly openDataName?: string;
     readonly predecessor?: { readonly field: FieldRef<string, string | undefined>; readonly protocol?: ProtocolTarget };
     readonly roleViews?: readonly RoleViewOverride[]; readonly brief?: readonly BriefPiece[]; readonly roleBriefs?: readonly RoleBriefOverride[];
     readonly guide?: Guide | ((data: FieldHandlesOfProtocolData<D>) => Guide);
@@ -240,7 +241,7 @@ protocol satisfies <const Name extends string, const S extends string, const F e
 ) => Protocol<Name, S, F, D>;
 ```
 
-Declares a frozen `Protocol<Name, S, F, D>` with at least two `states`, `start`, non-empty `final`, optional `standing`, `data` ([`fields`](spec-schema.md#fields), a [contract](../learn/02-protocols-and-needs.md#contract), or a plain field map), optional `dataName`, `openDataName`, `predecessor`, `roleViews`, `brief`, `roleBriefs`, `guide`, `children`, `acks`, an [`upcaster`](upcasters.md) id, an optional `withdraw` rule (`roles`, optional `states`, optional cleanup `then` effects, and optional `guide`), and non-empty `steps`. Duplicate states/steps, states outside `states`, standing states also marked final, or invalid references fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Protocol](../learn/01-why-telar.md#protocol).
+Declares a frozen `Protocol<Name, S, F, D>` with at least two `states`, `start`, non-empty `final`, optional `standing`, optional `slots` (mapping each named [slot](../learn/02-protocols-and-needs.md#slot) to the non-empty list of non-final states that occupy it), `data` ([`fields`](spec-schema.md#fields), a [contract](../learn/02-protocols-and-needs.md#contract), or a plain field map), optional `dataName`, `openDataName`, `predecessor`, `roleViews`, `brief`, `roleBriefs`, `guide`, `children`, `acks`, an [`upcaster`](upcasters.md) id, an optional `withdraw` rule (`roles`, optional `states`, optional cleanup `then` effects, and optional `guide`), and non-empty `steps`. Duplicate states/steps, states outside `states`, standing or slot states also marked final, or invalid references fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Protocol](../learn/01-why-telar.md#protocol).
 
 ### `protocolRef`
 
@@ -431,6 +432,16 @@ received satisfies (msgKind: AnyMessageKind, opts: { readonly from: AnyRole | No
 ```
 
 Returns a frozen `Need` (`kind: "message-need"`) that holds only when the triggering [message](../learn/03-roles-seats-and-views.md#message) in the current batch has kind `msgKind` and comes from a role in `opts.from`; it does not match historical messages recorded on the [case](../learn/01-why-telar.md#case) in earlier batches. Unknown roles or invalid messages fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Message](../learn/03-roles-seats-and-views.md#message) and [Need](../learn/02-protocols-and-needs.md#need).
+
+### `slot`
+
+```ts
+import { slot, type Guide, type Need } from "telar/spec";
+
+slot satisfies (name: string, opts?: { readonly guide?: Guide }) => Need;
+```
+
+Returns a frozen `Need` (`kind: "slot-need"`) gating a [step](../learn/01-why-telar.md#step) on named [slot](../learn/02-protocols-and-needs.md#slot) `name` declared in the protocol's `slots` map. It holds when no capacity limit is adopted for `name`, when the case already occupies `name`, or when occupancy is below the adopted limit and no higher-priority ready peer waits ahead of this case. Returning cases (those that occupied `name` before) take priority over new cases, with FIFO state-entry order within each tier. Unknown slot names fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Slot](../learn/02-protocols-and-needs.md#slot) and [Need](../learn/02-protocols-and-needs.md#need).
 
 ### `set`
 

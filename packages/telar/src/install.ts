@@ -47,6 +47,7 @@ export interface InstallationConfigBase<
   readonly name: string;
   readonly seating?: Seating<Runners> | undefined;
   readonly sources?: SourcesConfig<Sources> | undefined;
+  readonly slots?: Readonly<Record<string, number>> | undefined;
 }
 
 /** Runs a declared query on the scenario's trail, as `telar query` runs it, and expects its decoded rows. */
@@ -175,6 +176,7 @@ interface RuntimeConfigBase {
   readonly name: string;
   readonly seating?: Seating<readonly AnyRunner[]> | undefined;
   readonly sources?: SourcesConfig<readonly AnySource[]> | undefined;
+  readonly slots?: Readonly<Record<string, number>> | undefined;
 }
 
 function isConfigBase(value: unknown): value is RuntimeConfigBase {
@@ -616,10 +618,26 @@ export function defineInstallation(
     }
   };
 
+  const mergeConfigSlots = (compiled: TelarSpecV1, cfg: RuntimeConfigBase): TelarSpecV1 => {
+    if (cfg.slots === undefined) return compiled;
+    const merged: Record<string, number> = { ...compiled.roster.slots };
+    for (const [k, v] of Object.entries(cfg.slots)) {
+      if (v !== undefined) merged[k] = v;
+    }
+    if (Object.keys(merged).length === 0) return compiled;
+    return {
+      ...compiled,
+      roster: {
+        ...compiled.roster,
+        slots: merged,
+      },
+    };
+  };
+
   const resolveCompiledSpec = (cfg: RuntimeConfigBase): TelarSpecV1 => {
     const existing = existingCompiledSpec(cfg);
-    if (existing !== undefined) return existing;
-    return compileSpecValue(input.spec(cfg));
+    if (existing !== undefined) return mergeConfigSlots(existing, cfg);
+    return mergeConfigSlots(compileSpecValue(input.spec(cfg)), cfg);
   };
 
   const config = (

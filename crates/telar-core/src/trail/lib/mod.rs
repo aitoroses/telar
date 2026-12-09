@@ -42,7 +42,7 @@ use self::wait::parse_wait_fact;
 use self::work::parse_work_recorded;
 use crate::protocol::{
     CaseId, CasesHash, CheckId, ClassName, DataMap, ExactJson, JsonInteger, NonEmptyString,
-    ProtocolName, RoleName, RosterHash, StateName, StepName, UpcasterId,
+    ProtocolName, RoleName, RosterHash, SlotLimit, SlotName, StateName, StepName, UpcasterId,
 };
 use crate::seat::SeatId;
 use std::collections::BTreeMap;
@@ -124,7 +124,11 @@ fn parse_fact(kind: &str, payload: &ExactJson) -> Result<Fact, TrailError> {
 
 fn parse_adoption(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailError> {
     const KIND: &str = "spec-adopted";
-    check_allowed_fields(obj, &["previous", "roster", "class", "by_seat"], KIND)?;
+    check_allowed_fields(
+        obj,
+        &["previous", "roster", "slots", "class", "by_seat"],
+        KIND,
+    )?;
     if let Some(raw) = obj.get("class") {
         let class = raw
             .as_str()
@@ -137,12 +141,38 @@ fn parse_adoption(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailError>
             .ok_or_else(|| malformed(KIND, "by_seat must be a string"))?;
         SeatId::new(by_seat).map_err(|err| malformed(KIND, err.to_string()))?;
     }
+    let slots = parse_adoption_slots(obj.get("slots"))?;
     Ok(Fact::SpecAdopted {
         previous: CasesHash::new(req_str(obj, "previous", KIND)?)
             .map_err(|err| malformed(KIND, err.to_string()))?,
         roster: RosterHash::new(req_str(obj, "roster", KIND)?)
             .map_err(|err| malformed(KIND, err.to_string()))?,
+        slots,
     })
+}
+
+fn parse_adoption_slots(
+    raw: Option<&ExactJson>,
+) -> Result<BTreeMap<SlotName, SlotLimit>, TrailError> {
+    const KIND: &str = "spec-adopted";
+    let Some(val) = raw else {
+        return Ok(BTreeMap::new());
+    };
+    let map = val
+        .as_object()
+        .ok_or_else(|| malformed(KIND, "slots must be an object"))?;
+    let mut out = BTreeMap::new();
+    for (k, v) in map {
+        let slot = SlotName::new(k).map_err(|err| malformed(KIND, err.to_string()))?;
+        let limit = SlotLimit::from_exact(v).ok_or_else(|| {
+            malformed(
+                KIND,
+                format!("slot {slot} limit must be a positive safe integer"),
+            )
+        })?;
+        out.insert(slot, limit);
+    }
+    Ok(out)
 }
 
 fn parse_case_moved(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailError> {

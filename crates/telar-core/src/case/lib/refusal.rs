@@ -5,8 +5,8 @@ use super::queries::OpenDebt;
 use super::table_apply::resolve_args;
 use super::{CaseRecord, CaseTable};
 use crate::protocol::{
-    ArgValue, CasesSpec, ClassName, DataMap, ExactJson, NeedSpec, ProtocolSpec, RoleBinding,
-    RoleName, SchemaName, StepSpec, TypeSchema, TypeSchemaKind, render_guide_str,
+    ArgValue, CasesHash, CasesSpec, ClassName, DataMap, ExactJson, NeedSpec, ProtocolSpec,
+    RoleBinding, RoleName, SchemaName, StepSpec, TypeSchema, TypeSchemaKind, render_guide_str,
 };
 use std::collections::BTreeMap;
 
@@ -259,6 +259,7 @@ fn find_auth_need_guide(
             | NeedSpec::Children { .. }
             | NeedSpec::CasesEnded { .. }
             | NeedSpec::Parent(_)
+            | NeedSpec::Slot { .. }
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => {}
         }
@@ -336,6 +337,7 @@ pub(super) fn render_need_guide(
         | NeedSpec::Children { .. }
         | NeedSpec::CasesEnded { .. }
         | NeedSpec::Parent(_)
+        | NeedSpec::Slot { .. }
         | NeedSpec::Message { .. }
         | NeedSpec::BoundReached { .. } => step.need_guide(path).map(|g| g.render_lenient(data)),
     }
@@ -350,7 +352,7 @@ fn merged_check_data(args: &BTreeMap<String, ArgValue>, data: &DataMap) -> DataM
 }
 
 pub(super) fn unmet_need_guide(
-    spec: &CasesSpec,
+    (artifacts, spec): (&BTreeMap<CasesHash, CasesSpec>, &CasesSpec),
     (proto, step): (&ProtocolSpec, &StepSpec),
     table: &CaseTable,
     rec: &CaseRecord,
@@ -361,9 +363,9 @@ pub(super) fn unmet_need_guide(
     let mut used = UsedNeeds::default();
     for (idx, need) in step.needs.iter().enumerate() {
         let met = eval_need(
+            (artifacts, table),
             (proto, &step.from),
             need,
-            table,
             (case_id, inputs),
             &mut used,
         )
@@ -379,7 +381,7 @@ pub(super) fn unmet_need_guide(
 }
 
 pub(super) fn attach_step_guide(
-    spec: &CasesSpec,
+    (artifacts, spec): (&BTreeMap<CasesHash, CasesSpec>, &CasesSpec),
     (proto, step): (&ProtocolSpec, &StepSpec),
     (table, rec): (&CaseTable, &CaseRecord),
     inputs: NeedInputs<'_>,
@@ -418,7 +420,8 @@ pub(super) fn attach_step_guide(
     if let EngineError::UnsatisfiedNeed { reason, guide } = err {
         return EngineError::UnsatisfiedNeed {
             reason,
-            guide: guide.or_else(|| unmet_need_guide(spec, (proto, step), table, rec, inputs)),
+            guide: guide
+                .or_else(|| unmet_need_guide((artifacts, spec), (proto, step), table, rec, inputs)),
         };
     }
     err

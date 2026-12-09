@@ -107,6 +107,7 @@ export interface RosterInput<
   readonly caps: Rec<number>;
   readonly spendCapUsd?: number | undefined;
   readonly grants?: Rec<GranteeGrantsDecl> | undefined;
+  readonly slots?: Rec<number> | undefined;
 }
 
 export interface InstallationInput<
@@ -766,6 +767,7 @@ function lowerNeed(
   ctx: CompileCtx,
   need: Need,
   caseFields: ReadonlySet<string>,
+  slotNames: ReadonlySet<string>,
   path: string,
 ): NeedDecl {
   const guideProp = (extraFields?: ReadonlySet<string>): { readonly guide?: string } => {
@@ -793,10 +795,10 @@ function lowerNeed(
       return {
         kind: "any",
         of: [
-          lowerNeed(ctx, first, caseFields, `${path}.of[0]`),
-          lowerNeed(ctx, second, caseFields, `${path}.of[1]`),
+          lowerNeed(ctx, first, caseFields, slotNames, `${path}.of[0]`),
+          lowerNeed(ctx, second, caseFields, slotNames, `${path}.of[1]`),
           ...rest.map((item, idx) =>
-            lowerNeed(ctx, item, caseFields, `${path}.of[${String(idx + 2)}]`),
+            lowerNeed(ctx, item, caseFields, slotNames, `${path}.of[${String(idx + 2)}]`),
           ),
         ],
         ...guideProp(),
@@ -910,6 +912,17 @@ function lowerNeed(
         childField: need.childField,
         ...guideProp(),
       };
+    case "slot-need": {
+      checkId(need.slot, `${path}.slot`);
+      if (!slotNames.has(need.slot)) {
+        fail(`${path}.slot`, `unknown slot ${JSON.stringify(need.slot)}`);
+      }
+      return {
+        kind: "slot",
+        slot: need.slot,
+        ...guideProp(),
+      };
+    }
     default:
       return exhaustive(need);
   }
@@ -1107,6 +1120,31 @@ function lowerProtocol(ctx: CompileCtx, p: AnyProtocol): ProtocolDecl {
     standingSet.add(st);
     standing.push(st);
   }
+  const slots: Record<string, NonEmpty<string>> = {};
+  const slotNames = new Set<string>();
+  for (const [slotName, states] of Object.entries(p.slots ?? {})) {
+    const slotPath = `${ppath}.slots.${slotName}`;
+    checkId(slotName, slotPath);
+    if (states.length === 0) {
+      fail(slotPath, `slot ${JSON.stringify(slotName)} must list at least one state`);
+    }
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const [si, st] of states.entries()) {
+      const stPath = `${slotPath}[${String(si)}]`;
+      if (!stateSet.has(st)) fail(stPath, `unknown slot state ${JSON.stringify(st)}`);
+      if (seen.has(st)) fail(stPath, `duplicate slot state ${JSON.stringify(st)}`);
+      if (finalSet.has(st)) fail(stPath, `slot state ${JSON.stringify(st)} cannot be final`);
+      seen.add(st);
+      list.push(st);
+    }
+    const [firstSt, ...restSt] = list;
+    if (firstSt === undefined) {
+      fail(slotPath, `slot ${JSON.stringify(slotName)} must list at least one state`);
+    }
+    slots[slotName] = [firstSt, ...restSt];
+    slotNames.add(slotName);
+  }
 
   const data = lowerProtocolData(ctx, p);
   const caseFields = schemaFieldSet(ctx, data.dataName);
@@ -1170,7 +1208,7 @@ function lowerProtocol(ctx: CompileCtx, p: AnyProtocol): ProtocolDecl {
     if (!stateSet.has(s.to)) fail(`${spath}.to`, `unknown state ${JSON.stringify(s.to)}`);
 
     const needs = s.needs.map((n, ni) =>
-      lowerNeed(ctx, n, caseFields, `${spath}.needs[${String(ni)}]`),
+      lowerNeed(ctx, n, caseFields, slotNames, `${spath}.needs[${String(ni)}]`),
     );
     if (s.guide !== undefined) {
       validateTemplate(s.guide, caseFields, `${spath}.guide`);
@@ -1225,6 +1263,7 @@ function lowerProtocol(ctx: CompileCtx, p: AnyProtocol): ProtocolDecl {
     start: p.start,
     final: [...p.final],
     ...(standing.length > 0 ? { standing } : {}),
+    ...(Object.keys(slots).length > 0 ? { slots } : {}),
     data: data.dataName,
     ...(data.openDataName !== undefined ? { openData: data.openDataName } : {}),
     ...(data.engineManagedFields !== undefined
@@ -1551,7 +1590,7 @@ function lowerGranteeGrants(g: GranteeGrantsDecl, path: string): GranteeGrantsDe
   };
 }
 
-function lowerRoster(roster: RosterInput): RosterDecl {
+function lowerRoster(roster: RosterInput, declaredSlots: ReadonlySet<string>): RosterDecl {
   const seating: Record<string, SeatBindingDecl> = {};
   for (const [k, v] of Object.entries(roster.seating)) {
     checkId(k, `roster.seating.${k}`);
@@ -1585,12 +1624,23 @@ function lowerRoster(roster: RosterInput): RosterDecl {
       grants[k] = lowerGranteeGrants(v, `roster.grants.${k}`);
     }
   }
+  const slots: Record<string, number> = {};
+  if (roster.slots !== undefined) {
+    for (const [k, v] of Object.entries(roster.slots)) {
+      checkId(k, `roster.slots.${k}`);
+      if (!declaredSlots.has(k)) {
+        fail(`roster.slots.${k}`, `unknown slot ${JSON.stringify(k)}`);
+      }
+      slots[k] = checkPositiveInt(v, `roster.slots.${k}`);
+    }
+  }
   return {
     seating,
     ...(roster.bindings !== undefined ? { bindings } : {}),
     caps,
     ...(roster.spendCapUsd !== undefined ? { spendCapUsd: roster.spendCapUsd } : {}),
     grants,
+    ...(Object.keys(slots).length > 0 ? { slots } : {}),
   };
 }
 
@@ -1708,11 +1758,16 @@ export function compile(inst: Installation): TelarSpecV1 {
   for (const m of inst.messages) registerMessage(ctx, m, `messages.${m.name}`);
 
   const protocols: Record<string, ProtocolDecl> = {};
+  const declaredSlots = new Set<string>();
   for (const p of inst.protocols) {
-    protocols[p.name] = lowerProtocol(ctx, p);
+    const lowered = lowerProtocol(ctx, p);
+    protocols[p.name] = lowered;
+    for (const slotName of Object.keys(lowered.slots ?? {})) {
+      declaredSlots.add(slotName);
+    }
   }
 
-  const roster = lowerRoster(inst.roster);
+  const roster = lowerRoster(inst.roster, declaredSlots);
   let hooks: HooksDecl | undefined;
   if (inst.hooks?.send !== undefined) {
     hooks = { send: checkNsId(inst.hooks.send, "hooks.send") };

@@ -2,6 +2,7 @@ use super::answer::answer_instructions;
 use super::computed::eval_std_computed;
 use super::inbox::{SeatDelivery, SeatMessage, compute_seat_messages};
 use super::needs::{BoundEval, NeedInputs, UsedNeeds, eval_need};
+use super::next_steps::format_slot_detail;
 use super::queries::{
     DebtReason, DebtSubject, Listing, OpenDebt, compute_seat_debts, compute_table_seat_view,
 };
@@ -310,7 +311,7 @@ fn build_brief_debt(
         };
     let steps = if let (DebtSubject::State, None, Some(p)) = (debt.subject(), debt.reason(), proto)
     {
-        matching_steps_for_debt((spec, p), (table, rec, visible), debt, seams)
+        matching_steps_for_debt((artifacts, spec, p), (table, rec, visible), debt, seams)
     } else {
         Vec::new()
     };
@@ -331,8 +332,10 @@ fn build_brief_debt(
     })
 }
 
+type BriefSpecCtx<'a> = (Artifacts<'a>, &'a CasesSpec, &'a ProtocolSpec, &'a StepSpec);
+
 fn matching_steps_for_debt(
-    (spec, proto): (&CasesSpec, &ProtocolSpec),
+    (artifacts, spec, proto): (Artifacts<'_>, &CasesSpec, &ProtocolSpec),
     (table, rec, visible): (&CaseTable, &CaseRecord, &DataMap),
     debt: &OpenDebt,
     (validators, evaluators): Seams<'_>,
@@ -360,7 +363,7 @@ fn matching_steps_for_debt(
     for name in &names {
         if let Some(step) = proto.step_by_name(name) {
             out.push(build_brief_step(
-                (spec, proto, step),
+                (artifacts, spec, proto, step),
                 (table, rec, visible),
                 (validators, &mut *evaluators),
             ));
@@ -370,11 +373,11 @@ fn matching_steps_for_debt(
 }
 
 fn build_brief_step(
-    (spec, proto, step): (&CasesSpec, &ProtocolSpec, &StepSpec),
+    ctx @ (_, _, proto, step): BriefSpecCtx<'_>,
     (table, rec, visible): (&CaseTable, &CaseRecord, &DataMap),
     seams: Seams<'_>,
 ) -> BriefStep {
-    let conditions = step_conditions((spec, proto, step), (table, rec, visible), seams);
+    let conditions = step_conditions(ctx, (table, rec, visible), seams);
     BriefStep {
         name: step.name.clone(),
         to: step.to.clone(),
@@ -388,7 +391,7 @@ fn build_brief_step(
 }
 
 fn step_conditions(
-    (spec, proto, step): (&CasesSpec, &ProtocolSpec, &StepSpec),
+    ctx @ (_, spec, _, step): BriefSpecCtx<'_>,
     (table, rec, visible): (&CaseTable, &CaseRecord, &DataMap),
     seams: Seams<'_>,
 ) -> Vec<BriefCondition> {
@@ -406,7 +409,7 @@ fn step_conditions(
             continue;
         }
         out.push(brief_condition(
-            (spec, proto, step),
+            ctx,
             (table, rec, visible),
             (&[idx], need),
             &computed,
@@ -416,7 +419,7 @@ fn step_conditions(
 }
 
 fn brief_condition(
-    (spec, proto, step): (&CasesSpec, &ProtocolSpec, &StepSpec),
+    (artifacts, spec, proto, step): BriefSpecCtx<'_>,
     (table, rec, visible): (&CaseTable, &CaseRecord, &DataMap),
     (path, need): (&[usize], &NeedSpec),
     computed: &ComputedHolds,
@@ -427,6 +430,7 @@ fn brief_condition(
         | NeedSpec::Children { .. }
         | NeedSpec::CasesEnded { .. }
         | NeedSpec::Parent(_)
+        | NeedSpec::Slot { .. }
         | NeedSpec::BoundReached { .. }
         | NeedSpec::Any { .. } => {
             let mut used = UsedNeeds::default();
@@ -436,9 +440,9 @@ fn brief_condition(
                 ..NeedInputs::default()
             };
             eval_need(
+                (artifacts, table),
                 (proto, &step.from),
                 need,
-                table,
                 (rec.snapshot.id(), inputs),
                 &mut used,
             )
@@ -447,7 +451,7 @@ fn brief_condition(
     };
     BriefCondition {
         kind: need_kind_str(need),
-        detail: need_detail(need, visible),
+        detail: need_detail(artifacts, table, need, visible),
         met,
         guide: render_need_guide(spec, step, path, need, visible),
     }
@@ -461,13 +465,19 @@ const fn need_kind_str(need: &NeedSpec) -> &'static str {
         NeedSpec::Children { .. } => "children",
         NeedSpec::CasesEnded { .. } => "casesEnded",
         NeedSpec::Parent(_) => "parent",
+        NeedSpec::Slot { .. } => "slot",
         NeedSpec::Message { .. } => "message",
         NeedSpec::BoundReached { .. } => "boundReached",
         NeedSpec::Any { .. } => "any",
     }
 }
 
-fn need_detail(need: &NeedSpec, data: &DataMap) -> String {
+fn need_detail(
+    artifacts: Artifacts<'_>,
+    table: &CaseTable,
+    need: &NeedSpec,
+    data: &DataMap,
+) -> String {
     match need {
         NeedSpec::Check {
             check,
@@ -501,6 +511,7 @@ fn need_detail(need: &NeedSpec, data: &DataMap) -> String {
             p.op().as_str(),
             p.child_field()
         ),
+        NeedSpec::Slot { slot } => format_slot_detail(artifacts, table, slot),
         NeedSpec::BoundReached { step } => step.as_str().to_owned(),
         NeedSpec::Any { of } => format!("any of {} conditions", of.len()),
     }
@@ -551,7 +562,7 @@ fn build_case_guide(
             continue;
         }
         collect_step_guides(
-            (spec, proto, step),
+            (artifacts, spec, proto, step),
             (table, rec, visible),
             (&mut steps_out, &mut conds_out),
             (&mut classes_seen, &mut contracts_seen),
@@ -590,6 +601,7 @@ fn step_involves_role(step: &StepSpec, role: &RoleName) -> bool {
             | NeedSpec::Children { .. }
             | NeedSpec::CasesEnded { .. }
             | NeedSpec::Parent(_)
+            | NeedSpec::Slot { .. }
             | NeedSpec::BoundReached { .. }
             | NeedSpec::Any { .. } => false,
         }),
@@ -598,12 +610,13 @@ fn step_involves_role(step: &StepSpec, role: &RoleName) -> bool {
         | NeedSpec::Children { .. }
         | NeedSpec::CasesEnded { .. }
         | NeedSpec::Parent(_)
+        | NeedSpec::Slot { .. }
         | NeedSpec::BoundReached { .. } => false,
     })
 }
 
 fn collect_step_guides(
-    (spec, proto, step): (&CasesSpec, &ProtocolSpec, &StepSpec),
+    ctx @ (_, spec, _, step): BriefSpecCtx<'_>,
     (table, rec, visible): (&CaseTable, &CaseRecord, &DataMap),
     (steps_out, conds_out): GuideBuffers<'_>,
     (classes_seen, contracts_seen): GuideMaps<'_>,
@@ -615,7 +628,7 @@ fn collect_step_guides(
             guide,
         });
     }
-    for cond in step_conditions((spec, proto, step), (table, rec, visible), seams) {
+    for cond in step_conditions(ctx, (table, rec, visible), seams) {
         if let Some(guide) = cond.guide {
             conds_out.push(BriefConditionGuide {
                 step: step.name.clone(),

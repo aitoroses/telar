@@ -5,7 +5,7 @@ diff --git a/crates/telar-core/src/case/lib/admission.rs b/crates/telar-core/src
 index 3d6cccc..7b2736f 100644
 --- a/crates/telar-core/src/case/lib/admission.rs
 +++ b/crates/telar-core/src/case/lib/admission.rs
-@@ -175,7 +175,10 @@ fn admit_answer(
+@@ -187,7 +187,10 @@ fn admit_answer(
          shape: debt.shape().clone(),
          payload: variant_payload(tag, variant),
      };
@@ -14,5 +14,5 @@ index 3d6cccc..7b2736f 100644
 +    }
      let needs = (&evidence, proof.as_ref());
      verify_answer_step_needs(
-         table,
+         (artifacts, table),
          (proto, &step),

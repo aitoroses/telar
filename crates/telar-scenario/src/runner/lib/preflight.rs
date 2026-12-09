@@ -113,6 +113,7 @@ fn admit_need_literals(
             | NeedSpec::Children { .. }
             | NeedSpec::CasesEnded { .. }
             | NeedSpec::Parent(_)
+            | NeedSpec::Slot { .. }
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => {}
         }
@@ -175,6 +176,7 @@ fn has_message_need(needs: &[NeedSpec]) -> bool {
         | NeedSpec::Children { .. }
         | NeedSpec::CasesEnded { .. }
         | NeedSpec::Parent(_)
+        | NeedSpec::Slot { .. }
         | NeedSpec::BoundReached { .. } => false,
     })
 }
@@ -190,6 +192,7 @@ fn has_computed_check(needs: &[NeedSpec], checks: &BTreeMap<CheckId, CheckDecl>)
         | NeedSpec::Children { .. }
         | NeedSpec::CasesEnded { .. }
         | NeedSpec::Parent(_)
+        | NeedSpec::Slot { .. }
         | NeedSpec::Message { .. }
         | NeedSpec::BoundReached { .. } => false,
     })
@@ -232,6 +235,7 @@ fn preflight_needs(needs: &[NeedSpec], base: &str, out: &mut Vec<UnsupportedFeat
             | NeedSpec::Children { .. }
             | NeedSpec::CasesEnded { .. }
             | NeedSpec::Parent(_)
+            | NeedSpec::Slot { .. }
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => {}
         }

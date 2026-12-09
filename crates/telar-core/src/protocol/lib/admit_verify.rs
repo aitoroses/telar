@@ -216,6 +216,7 @@ fn need_answer_info(need: &NeedSpec) -> NeedAnswerInfo<'_> {
         | NeedSpec::Children { .. }
         | NeedSpec::CasesEnded { .. }
         | NeedSpec::Parent(_)
+        | NeedSpec::Slot { .. }
         | NeedSpec::Message { .. }
         | NeedSpec::BoundReached { .. } => NeedAnswerInfo {
             constraint: RoleConstraint::Unrestricted,
@@ -239,6 +240,7 @@ fn collect_auth_targets<'a>(
             | NeedSpec::Children { .. }
             | NeedSpec::CasesEnded { .. }
             | NeedSpec::Parent(_)
+            | NeedSpec::Slot { .. }
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => {}
         }
@@ -277,6 +279,7 @@ fn collect_bound_reached<'a>(
             | NeedSpec::Children { .. }
             | NeedSpec::CasesEnded { .. }
             | NeedSpec::Parent(_)
+            | NeedSpec::Slot { .. }
             | NeedSpec::Message { .. } => {}
         }
     }
@@ -497,6 +500,20 @@ fn compile_message_template(
 fn verify_roster(cases: &CasesSpec, roster: &RosterSpec, problems: &mut Vec<SpecProblem>) {
     for role in roster.seating.keys() {
         check_role_exists(cases, role, &format!("roster.seating.{role}"), problems);
+    }
+    let declared_slots: BTreeSet<_> = cases
+        .protocols()
+        .values()
+        .flat_map(|p| p.slots.keys())
+        .collect();
+    for slot in roster.slots.keys() {
+        if !declared_slots.contains(slot) {
+            problems.push(SpecProblem::new(
+                &format!("roster.slots.{slot}"),
+                format!("unknown slot {slot}"),
+                SpecProblemKind::UnknownReference,
+            ));
+        }
     }
     problems.extend(super::admit_bindings::verify_bindings(
         cases,

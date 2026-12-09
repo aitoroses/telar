@@ -17,15 +17,15 @@ use super::{
     PendingBound, ReplayError, StepMove,
 };
 use crate::protocol::{
-    BoundKey, BoundLimit, CaseId, CasesSpec, DataMap, EffectSpec, ExactJson, FactId, JsonInteger,
-    NonEmptyString, ProtocolName, ProtocolSpec, RecordMode, RoleName, StateName, StepSpec,
-    ValidatorRegistry, validate_data_map,
+    BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, DataMap, EffectSpec, ExactJson, FactId,
+    JsonInteger, NonEmptyString, ProtocolName, ProtocolSpec, RecordMode, RoleName, StateName,
+    StepSpec, ValidatorRegistry, validate_data_map,
 };
 use crate::trail::{
     BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, MessageOrigin, OpenOrigin,
     TrailError, WaitClearCause,
 };
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 fn inv_bound(cid: &CaseId, reason: impl Into<String>) -> ReplayError {
     ReplayError::InvalidBound {
@@ -281,6 +281,7 @@ fn bound_limit_matches(
 }
 
 pub(super) fn apply_bound_limit(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &mut CaseTable,
     spec: &CasesSpec,
     fact: &Fact,
@@ -315,7 +316,7 @@ pub(super) fn apply_bound_limit(
         ));
     }
     let before = rec.clone();
-    let linked = links_at_limit(proto, table, &before, (bound, owner_role));
+    let linked = links_at_limit(artifacts, proto, table, &before, (bound, owner_role));
     let rec = require_pinned_case(table, case_id, spec.cases_hash())?;
     if linked {
         rec.reached_bounds.insert(bound.clone());
@@ -336,6 +337,7 @@ pub(super) fn apply_bound_limit(
 }
 
 fn links_at_limit(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
     proto: &ProtocolSpec,
     table: &CaseTable,
     before: &CaseRecord,
@@ -344,7 +346,7 @@ fn links_at_limit(
     let mut after = before.clone();
     after.reached_bounds.insert(bound.clone());
     before.rules.bound_rule == BoundRule::Linked
-        && bound_opens_owner_step(proto, table, (before, &after), owner)
+        && bound_opens_owner_step(artifacts, proto, table, (before, &after), owner)
 }
 
 pub(super) fn apply_bound_resolved(
@@ -498,7 +500,7 @@ pub(super) fn apply_child_ended(
 }
 
 pub(super) fn apply_step_taken_t5a(
-    table: &mut CaseTable,
+    (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &mut CaseTable),
     (spec, policy): (&CasesSpec, ChildOpenPolicy<'_>),
     case_id: &CaseId,
     mv: &StepMove<'_>,
@@ -511,7 +513,7 @@ pub(super) fn apply_step_taken_t5a(
         evaluators,
     };
     let used = verify_step_decision(
-        table,
+        (artifacts, table),
         (spec, proto, step_spec),
         case_id,
         &recorded,
@@ -534,6 +536,20 @@ pub(super) fn apply_step_taken_t5a(
             EffectProblem::ChildOpen(err) => map_open_data_problem(case_id, err),
             EffectProblem::Unjustified(reason) => unj_eff(case_id, reason),
         })?;
+    record_state_entry(table, case_id, (proto, step_spec, mv))?;
+    table.pending_effects.extend(effects);
+    Ok(())
+}
+
+fn record_state_entry(
+    table: &mut CaseTable,
+    case_id: &CaseId,
+    (proto, step_spec, mv): (&ProtocolSpec, &StepSpec, &StepMove<'_>),
+) -> Result<(), ReplayError> {
+    let entered = (mv.from != mv.to).then(|| {
+        table.state_seq = table.state_seq.saturating_add(1);
+        table.state_seq
+    });
     let Some(rec) = table.cases.get_mut(case_id) else {
         return Ok(());
     };
@@ -541,6 +557,15 @@ pub(super) fn apply_step_taken_t5a(
     rec.snapshot.state = mv.to.clone();
     rec.snapshot.visit = next_visit(rec.snapshot.visit())?;
     rec.observations.clear();
+    if let Some(order) = entered {
+        rec.state_entered_order = order;
+        for (slot, states) in &proto.slots {
+            if !states.contains(mv.from) && states.contains(mv.to) {
+                let count = rec.slot_visits.entry(slot.clone()).or_insert(0);
+                *count = count.saturating_add(1);
+            }
+        }
+    }
     let had_wait = rec.active_wait.is_some();
     if proto.is_final(mv.to) {
         rec.snapshot.phase = CasePhase::FinalPendingEffects;
@@ -551,7 +576,6 @@ pub(super) fn apply_step_taken_t5a(
             .entry(case_id.clone())
             .or_insert(WaitClearCause::StepTaken);
     }
-    table.pending_effects.extend(effects);
     Ok(())
 }
 
@@ -569,7 +593,7 @@ fn count_step(rec: &mut CaseRecord, step: &StepSpec, mv: &StepMove<'_>) {
 }
 
 fn verify_step_decision(
-    table: &CaseTable,
+    (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
     (spec, proto, step): (&CasesSpec, &ProtocolSpec, &StepSpec),
     case_id: &CaseId,
     recorded: &[Fact],
@@ -592,7 +616,7 @@ fn verify_step_decision(
         bound_eval: answer.map_or(BoundEval::Rule, |_| BoundEval::OrBlocked),
         ..NeedInputs::default()
     };
-    let Some(used) = eval_step_needs(proto, step, table, case_id, inputs)? else {
+    let Some(used) = eval_step_needs((artifacts, table), (proto, step), case_id, inputs)? else {
         return Err(ReplayError::UnjustifiedTransition {
             case_id: case_id.as_str().to_owned(),
             step: step.name.as_str().to_owned(),
@@ -600,9 +624,9 @@ fn verify_step_decision(
     };
     let mut expected = evaluated.facts;
     if used.0 & USED_ANS == 0 && used.0 & USED_MSG != 0 {
-        verify_first_message_step(proto, step, table, case_id, inputs)?;
+        verify_first_message_step((artifacts, table), (proto, step), case_id, inputs)?;
     } else if used.0 & USED_ANS == 0 {
-        let decision = select_step(table, (spec, proto), case_id, sel)
+        let decision = select_step(artifacts, table, (spec, proto), case_id, sel)
             .map_err(|e| undecided(e.to_string()))?;
         if decision.step.map(|s| &s.name) != Some(&step.name) {
             let chosen = decision.step.map_or("no step", |s| s.name.as_str());
@@ -643,6 +667,7 @@ fn next_visit(current: u64) -> Result<JsonInteger, ReplayError> {
 }
 
 pub(super) fn select_message_step<'a>(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
     proto: &'a ProtocolSpec,
     rec: &CaseRecord,
@@ -653,7 +678,7 @@ pub(super) fn select_message_step<'a>(
         s.from == rec.snapshot.state && !closes_over_open_children(proto, s, table, rec)
     }) {
         if !matches!(
-            eval_step_needs(proto, step, table, &rec.snapshot.id, inputs),
+            eval_step_needs((artifacts, table), (proto, step), &rec.snapshot.id, inputs),
             Ok(Some(u)) if u.0 & USED_MSG != 0
         ) {
             continue;
@@ -670,9 +695,8 @@ pub(super) fn select_message_step<'a>(
 }
 
 fn verify_first_message_step(
-    proto: &ProtocolSpec,
-    step_spec: &StepSpec,
-    table: &CaseTable,
+    (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
+    (proto, step_spec): (&ProtocolSpec, &StepSpec),
     case_id: &CaseId,
     inputs: NeedInputs<'_>,
 ) -> Result<(), ReplayError> {
@@ -684,7 +708,9 @@ fn verify_first_message_step(
         message: inputs.message,
         ..NeedInputs::default()
     };
-    if select_message_step(table, proto, rec, mi).map(|s| &s.name) != Some(&step_spec.name) {
+    if select_message_step(artifacts, table, proto, rec, mi).map(|s| &s.name)
+        != Some(&step_spec.name)
+    {
         return Err(ReplayError::UnjustifiedTransition {
             case_id: case_id.as_str().to_owned(),
             step: step_spec.name.as_str().to_owned(),

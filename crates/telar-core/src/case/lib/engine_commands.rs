@@ -6,13 +6,15 @@ use super::engine::{Engine, NextCounters};
 use super::engine_errors::{BoundSeat, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability};
 use super::engine_stager::{HookGate, WorldCheck, check_recipients, opened_fact, pair_send_gate};
 use super::moves::{CaseMove, stage_move};
+use super::needs::open_slot_waiters;
 use super::replay::{
     apply_replay_batches, check_and_verify_batches_since, load_replay_artifacts_with,
 };
 use super::{ActionOutcome, CasePhase, CheckOutcome, ReadScope, ReplayError, WorldReducer};
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, CheckId, DataMap, FactId, InstallationSpec, NamespacedName,
-    NonEmptyString, ProtocolName, ProtocolSpec, RoleBinding, RoleName, SchemaName,
+    NonEmptyString, ProtocolName, ProtocolSpec, RoleBinding, RoleName, RosterHash, RulesSpec,
+    SchemaName, SlotLimit, SlotName,
 };
 use crate::seat::{
     Principal, SeatError, SeatHolder, SeatId, SeatIdentity, SeatKey, SeatLabels, SeatPhase,
@@ -23,6 +25,7 @@ use crate::trail::{
     StoreError, StoredEntry, TrailStore, Work, WorkEvidence,
 };
 use crate::world::{Clock, GateError, SendGate, SendInput, SendSubject, SendVerdict, TimestampMs};
+use std::collections::BTreeMap;
 
 pub(super) struct Synced {
     reducer: WorldReducer,
@@ -128,12 +131,55 @@ pub(super) fn apply_synced_state<S: TrailStore, C: Clock>(
     }
 }
 
+pub(super) type InitialAdoption = (RosterHash, BTreeMap<SlotName, SlotLimit>, RulesSpec);
+
+pub(super) fn adopt_initial<S: TrailStore, C: Clock>(
+    engine: &mut Engine<S, C>,
+    (roster_hash, slots, rules): InitialAdoption,
+    now: TimestampMs,
+) -> Result<(), EngineError> {
+    let has_slots = !slots.is_empty();
+    let has_rules = !rules.data().is_empty();
+    if !has_slots && !has_rules {
+        return Ok(());
+    }
+    let version = engine.cases.cases_hash().clone();
+    let mut facts = Vec::new();
+    if has_slots {
+        facts.push(Fact::SpecAdopted {
+            previous: version.clone(),
+            roster: roster_hash.clone(),
+            slots: slots.clone(),
+        });
+    }
+    if has_rules {
+        engine.store.put_rules_artifact(&rules, now)?;
+        facts.push(Fact::RulesAdopted {
+            rules: rules.hash().clone(),
+        });
+    }
+    append_adoption(engine, facts, &version, now)?;
+    if has_slots {
+        engine.reducer.record_adoption(AdoptedVersion {
+            cases: version,
+            roster: roster_hash,
+        });
+        engine.reducer.set_slot_limits(slots);
+    }
+    if has_rules {
+        engine.reducer.rules.adopt(rules);
+    }
+    Ok(())
+}
+
 pub(super) fn adopt_spec<S: TrailStore, C: Clock>(
     engine: &mut Engine<S, C>,
     spec: InstallationSpec,
     gate: Option<Box<dyn SendGate>>,
 ) -> Result<Vec<Entry>, EngineError> {
     let plan = engine.plan_adoption(&spec)?;
+    let version_changed =
+        plan.previous != plan.next || plan.previous_roster.as_ref() != Some(&plan.roster);
     let facts = adoption_facts(&plan);
     if facts.is_empty() {
         return Ok(Vec::new());
@@ -159,6 +205,9 @@ pub(super) fn adopt_spec<S: TrailStore, C: Clock>(
         cases: plan.next,
         roster: plan.roster,
     });
+    if version_changed {
+        engine.reducer.set_slot_limits(plan.slots);
+    }
     if plan.previous_rules != plan.rules {
         engine.reducer.rules.adopt(rules);
     }
@@ -168,6 +217,23 @@ pub(super) fn adopt_spec<S: TrailStore, C: Clock>(
         engine.send_gate = updated_gate;
     }
     Ok(entries)
+}
+
+pub(super) fn advance_slot_waiters<S: TrailStore, C: Clock>(
+    engine: &mut Engine<S, C>,
+) -> Result<Vec<Entry>, EngineError> {
+    let waiters = open_slot_waiters(engine.reducer.artifacts(), engine.reducer.table());
+    if waiters.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut staged = engine.begin_batch()?;
+    let before = staged.entries.len();
+    staged.table.batch_touched.extend(waiters);
+    engine.stager().stage_cascade_and_deliveries(&mut staged)?;
+    if staged.entries.len() == before {
+        return Ok(Vec::new());
+    }
+    engine.finalize_staged_batch(staged)
 }
 
 pub(super) fn move_cases<S: TrailStore, C: Clock>(
@@ -229,6 +295,7 @@ fn adoption_facts(plan: &AdoptionPlan) -> Vec<Fact> {
     let spec = version_changed.then(|| Fact::SpecAdopted {
         previous: plan.previous.clone(),
         roster: plan.roster.clone(),
+        slots: plan.slots.clone(),
     });
     let rules = (plan.previous_rules != plan.rules).then(|| Fact::RulesAdopted {
         rules: plan.rules.clone(),

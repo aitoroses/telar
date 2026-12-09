@@ -1,10 +1,11 @@
 use super::computed::eval_std_computed;
+use super::needs::slot_occupancy;
 use super::steps::step_bound_blocked;
 use super::table_apply::{any_need_already_met, need_ruled_out, resolve_args};
 use super::{CasePhase, CaseRecord, CaseTable, ComputedHolds, ExactCheckArgs, Seams};
 use crate::protocol::{
-    ArgValue, CaseId, CasesHash, CasesSpec, CheckId, NeedSpec, ProtocolSpec, RoleName, StateName,
-    StepName,
+    ArgValue, CaseId, CasesHash, CasesSpec, CheckId, NeedSpec, ProtocolSpec, RoleName, SlotName,
+    StateName, StepName,
 };
 use std::collections::BTreeMap;
 
@@ -44,6 +45,7 @@ pub struct NextStep {
 }
 
 struct StepCtx<'a> {
+    artifacts: &'a BTreeMap<CasesHash, CasesSpec>,
     spec: &'a CasesSpec,
     proto: &'a ProtocolSpec,
     from: &'a StateName,
@@ -79,6 +81,7 @@ pub(super) fn compute_next_steps(
             let computed =
                 eval_std_computed((validators, &mut *evaluators), spec, rec, &step.needs);
             let ctx = StepCtx {
+                artifacts,
                 spec,
                 proto,
                 from: &step.from,
@@ -135,15 +138,30 @@ fn next_need(ctx: &StepCtx<'_>, need: &NeedSpec) -> NextNeed {
         NeedSpec::Children { .. }
         | NeedSpec::BoundReached { .. }
         | NeedSpec::CasesEnded { .. }
-        | NeedSpec::Parent(_) => next_state_need(ctx, need),
+        | NeedSpec::Parent(_)
+        | NeedSpec::Slot { .. } => next_state_need(ctx, need),
     }
+}
+
+pub(super) fn format_slot_detail(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    slot: &SlotName,
+) -> String {
+    table.slot_limits.get(slot).map_or_else(
+        || format!("{slot} (unlimited)"),
+        |limit| {
+            let used = slot_occupancy(artifacts, table, slot);
+            format!("{slot} ({used}/{})", limit.get())
+        },
+    )
 }
 
 fn next_state_need(ctx: &StepCtx<'_>, need: &NeedSpec) -> NextNeed {
     let ok = any_need_already_met(
+        (ctx.artifacts, ctx.table),
         (ctx.proto, ctx.from),
         need,
-        ctx.table,
         ctx.rec,
         ctx.computed,
     );
@@ -168,6 +186,7 @@ fn next_state_need(ctx: &StepCtx<'_>, need: &NeedSpec) -> NextNeed {
                 p.parent_field()
             ),
         ),
+        NeedSpec::Slot { slot } => ("slot", format_slot_detail(ctx.artifacts, ctx.table, slot)),
         NeedSpec::Check { .. }
         | NeedSpec::Answer { .. }
         | NeedSpec::Authorization(_)
@@ -189,9 +208,9 @@ fn next_check_need(
     (check, args, expect): NextCheckSpec<'_>,
 ) -> NextNeed {
     let status = if any_need_already_met(
+        (ctx.artifacts, ctx.table),
         (ctx.proto, ctx.from),
         need,
-        ctx.table,
         ctx.rec,
         ctx.computed,
     ) {

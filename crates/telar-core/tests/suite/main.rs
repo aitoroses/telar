@@ -28,6 +28,7 @@ mod rules_adoption;
 mod runtime_schema;
 mod seat_keys;
 mod seat_messages;
+mod slots;
 mod source_open;
 mod spec_adoption;
 mod spec_vectors;

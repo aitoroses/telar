@@ -158,7 +158,8 @@ pub(super) fn admitted_config_with(
         .map_err(|err| format!("INSTALLATION_PLUGIN: {source}: {err}"))?;
     require_named_export(&source, text, declared.as_str())?;
     admit_configuration(&mut transport, &config)?;
-    let raw_spec = installation_call(&mut transport, "install:spec", &config)?;
+    let mut raw_spec = installation_call(&mut transport, "install:spec", &config)?;
+    merge_config_slots(&config, &mut raw_spec)?;
     let spec = admit_spec(&raw_spec)?;
     admit_world(&mut transport, &config, &spec).map_err(ConfigFailure::Refused)?;
     Ok(AdmittedConfig {
@@ -257,6 +258,39 @@ pub(super) fn admit_spec(spec: &Value) -> Result<InstallationSpec, String> {
                 .collect::<Vec<_>>()
                 .join("\n")
         })
+}
+
+fn merge_config_slots(config: &Value, raw_spec: &mut Value) -> Result<(), String> {
+    let Some(raw_slots) = config.get("slots") else {
+        return Ok(());
+    };
+    if raw_slots.is_null() {
+        return Ok(());
+    }
+    let slots = raw_slots
+        .as_object()
+        .ok_or_else(|| String::from("config.slots: slots must be an object"))?;
+    let filtered: serde_json::Map<String, Value> = slots
+        .iter()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if filtered.is_empty() {
+        return Ok(());
+    }
+    let Some(roster) = raw_spec.get_mut("roster").and_then(Value::as_object_mut) else {
+        return Ok(());
+    };
+    let target = roster
+        .entry(String::from("slots"))
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    let target_map = target
+        .as_object_mut()
+        .ok_or_else(|| String::from("roster.slots: slots must be an object"))?;
+    for (k, v) in filtered {
+        target_map.insert(k, v);
+    }
+    Ok(())
 }
 
 pub(super) struct ScenarioPlugins {

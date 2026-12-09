@@ -233,6 +233,7 @@ export {
   protocolRef,
   received,
   set,
+  slot,
   step,
   withGuide,
   type AnswerNeedOpts,

@@ -125,9 +125,15 @@ fn insert_open(
         )
         .collect();
     let id = snapshot.id.clone();
-    table
-        .cases
-        .insert(id, CaseRecord::new_open(snapshot, bounds, rules, lineage));
+    table.state_seq = table.state_seq.saturating_add(1);
+    let mut rec = CaseRecord::new_open(snapshot, bounds, rules, lineage);
+    rec.state_entered_order = table.state_seq;
+    for (slot, states) in &proto.slots {
+        if states.contains(&rec.snapshot.state) {
+            rec.slot_visits.insert(slot.clone(), 1);
+        }
+    }
+    table.cases.insert(id, rec);
 }
 
 fn open_rules(
@@ -317,6 +323,7 @@ pub(super) fn map_open_data_problem(case_id: &CaseId, err: OpenDataProblem) -> R
 }
 
 pub(super) fn apply_t5a_fact(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &mut CaseTable,
     (spec, at): (&CasesSpec, TimestampMs),
     (fact, fact_id): (&Fact, &FactId),
@@ -341,9 +348,9 @@ pub(super) fn apply_t5a_fact(
         }
         Fact::AuthorizationRecorded { .. } => apply_auth_recorded(table, spec, fact),
         Fact::MessageRecorded { .. } => {
-            apply_message_recorded(table, (spec, at), fact_id, fact, validators)
+            apply_message_recorded((artifacts, table), (spec, at), (fact_id, fact), validators)
         }
-        Fact::BoundLimitReached { .. } => apply_bound_limit(table, spec, fact),
+        Fact::BoundLimitReached { .. } => apply_bound_limit(artifacts, table, spec, fact),
         Fact::BoundResolved { .. } => apply_bound_resolved(table, spec, fact),
         Fact::ChildEnded { .. } => apply_child_ended(table, spec, fact),
         Fact::CaseDataRecorded { .. } => apply_data_recorded(table, spec, fact, validators),
@@ -595,10 +602,9 @@ fn apply_auth_recorded(
 }
 
 fn apply_message_recorded(
-    table: &mut CaseTable,
+    (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &mut CaseTable),
     (spec, at): (&CasesSpec, TimestampMs),
-    fact_id: &FactId,
-    fact: &Fact,
+    (fact_id, fact): (&FactId, &Fact),
     validators: &ValidatorRegistry,
 ) -> Result<(), ReplayError> {
     let Fact::MessageRecorded {
@@ -623,7 +629,7 @@ fn apply_message_recorded(
         MessageOrigin::DirectSeat { from_seat } => SendOrigin::Seat {
             seat: from_seat.clone(),
             role: verify_direct_message_recorded(
-                table,
+                (artifacts, table),
                 spec,
                 (case_id, from_seat, phase),
                 (from_role.as_ref(), to_role, message_kind, payload, rendered),
@@ -657,7 +663,7 @@ type DirectMsgFields<'a> = (
 );
 
 fn verify_direct_message_recorded(
-    table: &mut CaseTable,
+    (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &mut CaseTable),
     spec: &CasesSpec,
     (case_id, from_seat, phase): DirectMsgTarget<'_>,
     (from_role, to_role, message_kind, payload, rendered): DirectMsgFields<'_>,
@@ -684,12 +690,13 @@ fn verify_direct_message_recorded(
         from_role: from_role.cloned(),
         message_kind: message_kind.clone(),
     };
-    verify_message_not_bound_blocked(table, spec, case_id, &batch_msg)?;
+    verify_message_not_bound_blocked(artifacts, table, spec, case_id, &batch_msg)?;
     table.batch_messages.insert(case_id.clone(), batch_msg);
     Ok(role)
 }
 
 fn verify_message_not_bound_blocked(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
     spec: &CasesSpec,
     case_id: &CaseId,
@@ -706,7 +713,7 @@ fn verify_message_not_bound_blocked(
         message: Some(msg),
         ..NeedInputs::default()
     };
-    if let Some(step) = select_message_step(table, proto, rec, inputs)
+    if let Some(step) = select_message_step(artifacts, table, proto, rec, inputs)
         && step_bound_blocked(rec, step)
     {
         return Err(ReplayError::InvalidBound {

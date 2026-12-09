@@ -97,6 +97,7 @@ export type Need =
       readonly childField: string;
       readonly guide?: string;
     }
+  | { readonly kind: "slot-need"; readonly slot: string; readonly guide?: string }
   | {
       readonly kind: "any-need";
       readonly of: readonly [Need, Need, ...Need[]];
@@ -231,6 +232,7 @@ export interface Protocol<
   readonly start: S;
   readonly final: NonEmpty<F>;
   readonly standing?: readonly S[];
+  readonly slots?: Rec<NonEmpty<S>>;
   readonly data: D;
   readonly dataName?: string;
   readonly openDataName?: string;
@@ -455,6 +457,14 @@ export function boundReached(
   });
 }
 
+export function slot(name: string, opts?: { readonly guide?: Guide | undefined }): Need {
+  return Object.freeze({
+    kind: "slot-need",
+    slot: name,
+    ...(opts?.guide !== undefined ? { guide: opts.guide.template } : {}),
+  });
+}
+
 export function anyOf(first: Need, second: Need, ...rest: readonly Need[]): Need {
   const of: readonly [Need, Need, ...Need[]] = Object.freeze([first, second, ...rest]);
   return Object.freeze({ kind: "any-need", of });
@@ -611,6 +621,7 @@ export function protocol<
     readonly start: NoInfer<S>;
     readonly final: NonEmpty<F>;
     readonly standing?: readonly NoInfer<S>[] | undefined;
+    readonly slots?: Rec<NonEmpty<NoInfer<S>>> | undefined;
     readonly data: D;
     readonly dataName?: string | undefined;
     readonly openDataName?: string | undefined;
@@ -661,6 +672,17 @@ export function protocol<
           ...(withdrawGuide !== undefined ? { guide: withdrawGuide } : {}),
         })
       : undefined;
+  const resolvedSlots: Rec<NonEmpty<S>> | undefined =
+    def.slots !== undefined
+      ? Object.freeze(
+          Object.fromEntries(
+            Object.entries(def.slots).map(([slotName, slotStates]) => [
+              slotName,
+              freezeNonEmpty<S>(slotStates),
+            ]),
+          ),
+        )
+      : undefined;
   return Object.freeze({
     kind: "protocol",
     name,
@@ -668,6 +690,7 @@ export function protocol<
     start: def.start,
     final: freezeNonEmpty(def.final),
     ...(def.standing !== undefined ? { standing: Object.freeze([...def.standing]) } : {}),
+    ...(resolvedSlots !== undefined ? { slots: resolvedSlots } : {}),
     data: def.data,
     ...(def.dataName !== undefined ? { dataName: def.dataName } : {}),
     ...(def.openDataName !== undefined ? { openDataName: def.openDataName } : {}),

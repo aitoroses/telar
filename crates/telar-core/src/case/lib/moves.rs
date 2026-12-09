@@ -467,7 +467,7 @@ pub(super) fn apply_case_moved(
         case: case_id.clone(),
         upcast: upcast.clone(),
     };
-    let moved = move_case((artifacts, table), &mv, (spec, validators)).map_err(invalid)?;
+    let mut moved = move_case((artifacts, table), &mv, (spec, validators)).map_err(invalid)?;
     if upcast
         .as_ref()
         .is_some_and(|up| up.data != moved.snapshot.data)
@@ -476,6 +476,7 @@ pub(super) fn apply_case_moved(
             "the recorded upcast data is not the data the move applies",
         )));
     }
+    update_moved_slot_visits(artifacts, spec, from, &mut moved);
     let had_wait = moved.active_wait.is_some();
     table.cases.insert(case_id.clone(), moved);
     if had_wait {
@@ -485,6 +486,28 @@ pub(super) fn apply_case_moved(
             .or_insert(WaitClearCause::StepTaken);
     }
     Ok(())
+}
+
+fn update_moved_slot_visits(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    next: &CasesSpec,
+    from: &CasesHash,
+    moved: &mut CaseRecord,
+) {
+    let Some(new_proto) = next.protocols().get(&moved.snapshot.protocol) else {
+        return;
+    };
+    let old_proto = artifacts
+        .get(from)
+        .and_then(|s| s.protocols().get(&moved.snapshot.protocol));
+    let state = &moved.snapshot.state;
+    for (slot, states) in &new_proto.slots {
+        let was_in = old_proto.is_some_and(|p| p.slot_contains(slot, state));
+        if !was_in && states.contains(state) {
+            let count = moved.slot_visits.entry(slot.clone()).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+    }
 }
 
 pub(super) fn stage_move(

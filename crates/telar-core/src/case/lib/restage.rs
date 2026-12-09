@@ -11,6 +11,7 @@ use super::engine_stager::{
     HookGate, StagedBatch, Stager, StagerEval, WorldCheck, check_recipients, opened_fact,
 };
 use super::moves::{CaseMove, stage_move};
+use super::needs::open_slot_waiters;
 use super::rule_version::RuleVersion;
 use super::wait_withdraw::{stage_record_wait, stage_withdraw};
 use super::{CaseTable, ReplayError, WorldReducer};
@@ -23,6 +24,7 @@ use crate::trail::{
     Provenance, WaitClearCause, WaitTarget,
 };
 use crate::world::{CheckEvaluator, TimestampMs};
+use std::collections::BTreeMap;
 
 fn restage_error(
     staged: &StagedBatch,
@@ -79,6 +81,7 @@ enum Input<'a> {
         Option<&'a NonEmptyString>,
     ),
     Withdraw(&'a CaseId, &'a SeatId, &'a RoleName, &'a NonEmptyString),
+    SlotAdvance,
 }
 
 struct RecordedAnswer<'a> {
@@ -271,7 +274,29 @@ fn recorded_wait_or_withdraw(rest: &[Entry]) -> Option<Input<'_>> {
     None
 }
 
-fn recover_input(batch: &[Entry], at: usize) -> Result<Input<'_>, ReplayError> {
+fn is_slot_waiter_fact(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    fact: &Fact,
+) -> bool {
+    let (Fact::StepTaken { case_id, .. }
+    | Fact::CheckObserved {
+        case_id,
+        method: CheckMethod::Computed { .. },
+        ..
+    }) = fact
+    else {
+        return false;
+    };
+    open_slot_waiters(artifacts, table).contains(case_id)
+}
+
+fn recover_input<'a>(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    batch: &'a [Entry],
+    at: usize,
+) -> Result<Input<'a>, ReplayError> {
     if matches!(
         batch.first().map(Entry::fact),
         Some(Fact::ClockAdvanced { .. })
@@ -285,6 +310,19 @@ fn recover_input(batch: &[Entry], at: usize) -> Result<Input<'_>, ReplayError> {
             reason: String::from("a batch with misses ends with its host input"),
         });
     };
+    if let Some(ww) = recorded_wait_or_withdraw(rest) {
+        return Ok(ww);
+    }
+    recover_rest_input(artifacts, table, first, rest)
+        .ok_or_else(|| unjustified(first.fact(), "this is not a host input"))
+}
+
+fn recover_rest_input<'a>(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    first: &'a Entry,
+    rest: &'a [Entry],
+) -> Option<Input<'a>> {
     let fact = first.fact();
     let direct = matches!(
         fact,
@@ -293,10 +331,7 @@ fn recover_input(batch: &[Entry], at: usize) -> Result<Input<'_>, ReplayError> {
             ..
         }
     );
-    if let Some(ww) = recorded_wait_or_withdraw(rest) {
-        return Ok(ww);
-    }
-    let input = if matches!(fact, Fact::MessageRead { .. }) {
+    if matches!(fact, Fact::MessageRead { .. }) {
         Some(Input::Read(fact))
     } else if let Fact::MessageAcked {
         case_id,
@@ -314,13 +349,16 @@ fn recover_input(batch: &[Entry], at: usize) -> Result<Input<'_>, ReplayError> {
     } else if matches!(fact, Fact::CaseMoved { .. }) {
         Some(recorded_moves(rest))
     } else if is_computed(fact) || matches!(fact, Fact::AnswerRecorded { .. }) {
-        recorded_answer(rest).map(Input::Answer)
+        recorded_answer(rest)
+            .map(Input::Answer)
+            .or_else(|| is_slot_waiter_fact(artifacts, table, fact).then_some(Input::SlotAdvance))
+    } else if is_slot_waiter_fact(artifacts, table, fact) {
+        Some(Input::SlotAdvance)
     } else if let Some(observed) = world_check(fact) {
         Some(Input::World(observed))
     } else {
         single_fact_input_method(fact).map(|method| Input::Recorded(first, method))
-    };
-    input.ok_or_else(|| unjustified(fact, "this is not a host input"))
+    }
 }
 
 struct Before<'a> {
@@ -455,6 +493,13 @@ fn stage_input(
         Input::Withdraw(case_id, by_seat, by_role, reason) => {
             stage_withdraw(writer, staged, (case_id, by_seat, by_role), reason)
         }
+        Input::SlotAdvance => {
+            staged
+                .table
+                .batch_touched
+                .extend(open_slot_waiters(writer.artifacts, &staged.table));
+            Ok(())
+        }
     }
 }
 
@@ -481,7 +526,7 @@ fn restage(
         "ack-missed"
     };
     opened.map_err(|err| refused(err, kind, &staged.batch_id))?;
-    let input = recover_input(batch, staged.entries.len())?;
+    let input = recover_input(writer.artifacts, &staged.table, batch, staged.entries.len())?;
     let kind = (batch.get(staged.entries.len())).map_or(kind, |entry| entry.fact().kind_str());
     let done = stage_input(writer, staged, (input, before))
         .and_then(|()| writer.stage_cascade_and_deliveries(staged));

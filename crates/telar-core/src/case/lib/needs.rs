@@ -9,8 +9,8 @@ use super::{
 use crate::protocol::{
     AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, CaseId, CasesHash, CasesSpec, CheckId,
     ChildFilter, ChildrenCondition, ExactJson, FieldName, MessageKindName, NeedSpec, ParentNeed,
-    ParentOp, ProtocolName, ProtocolSpec, RoleName, SchemaName, SeatLabel, StateName, StepName,
-    StepSpec, cmp_exact_json,
+    ParentOp, ProtocolName, ProtocolSpec, RoleName, SchemaName, SeatLabel, SlotName, StateName,
+    StepName, StepSpec, cmp_exact_json,
 };
 use crate::trail::{Fact, WaitTarget};
 use core::cmp::Ordering;
@@ -66,19 +66,20 @@ fn unj_auth(cid: &CaseId, reason: impl Into<String>) -> ReplayError {
     }
 }
 
+pub(super) type NeedWorld<'a> = (&'a BTreeMap<CasesHash, CasesSpec>, &'a CaseTable);
+
 pub(super) fn eval_step_needs(
-    proto: &ProtocolSpec,
-    step: &StepSpec,
-    table: &CaseTable,
+    world: NeedWorld<'_>,
+    (proto, step): (&ProtocolSpec, &StepSpec),
     case_id: &CaseId,
     inputs: NeedInputs<'_>,
 ) -> Result<Option<UsedNeeds>, ReplayError> {
     let mut used = UsedNeeds::default();
     for need in &step.needs {
         if !eval_need(
+            world,
             (proto, &step.from),
             need,
-            table,
             (case_id, inputs),
             &mut used,
         )? {
@@ -89,10 +90,10 @@ pub(super) fn eval_step_needs(
 }
 
 pub(super) fn eval_need(
-    (proto, step_from): (&ProtocolSpec, &StateName),
+    world @ (artifacts, table): NeedWorld<'_>,
+    ctx @ (proto, _): (&ProtocolSpec, &StateName),
     need: &NeedSpec,
-    table: &CaseTable,
-    (case_id, inputs): (&CaseId, NeedInputs<'_>),
+    target @ (case_id, inputs): (&CaseId, NeedInputs<'_>),
     used: &mut UsedNeeds,
 ) -> Result<bool, ReplayError> {
     let Some(rec) = table.cases.get(case_id) else {
@@ -104,25 +105,19 @@ pub(super) fn eval_need(
             args,
             expect,
         } => Ok(eval_check_need(rec, inputs, (check, args, *expect))),
-        NeedSpec::Any { of } => {
-            let mut inner = inputs;
-            if any_matches_answer((proto, step_from), of, inputs.answer) {
-                inner.bound_eval = BoundEval::Rule;
-            }
-            eval_any_need((proto, step_from), of, table, (case_id, inner), used)
-        }
+        NeedSpec::Any { of } => eval_any_with_bound(world, ctx, of, target, used),
         NeedSpec::Answer {
             roles,
             shape,
             variants,
             seat_label,
         } => Ok(eval_answer_need(
-            (proto, step_from),
+            ctx,
             inputs.answer,
             (roles, shape, variants.as_deref(), seat_label.as_ref()),
             used,
         )),
-        NeedSpec::Authorization(target) => eval_auth_need(target, (case_id, inputs), rec, used),
+        NeedSpec::Authorization(target_auth) => eval_auth_need(target_auth, target, rec, used),
         NeedSpec::Children {
             protocol,
             condition,
@@ -144,6 +139,7 @@ pub(super) fn eval_need(
         NeedSpec::BoundReached { step } => Ok(bound_reached_met(proto, rec, step, inputs)),
         NeedSpec::CasesEnded { field } => Ok(cases_ended_met(table, rec, field)),
         NeedSpec::Parent(need) => Ok(parent_need_met(table, rec, need)),
+        NeedSpec::Slot { slot } => Ok(slot_met(artifacts, table, rec, slot)),
     }
 }
 
@@ -177,16 +173,29 @@ fn eval_message_need(
     ok
 }
 
-fn eval_any_need(
+fn eval_any_with_bound(
+    world: NeedWorld<'_>,
     ctx: (&ProtocolSpec, &StateName),
     of: &[NeedSpec],
-    table: &CaseTable,
+    (case_id, mut inner): (&CaseId, NeedInputs<'_>),
+    used: &mut UsedNeeds,
+) -> Result<bool, ReplayError> {
+    if any_matches_answer(ctx, of, inner.answer) {
+        inner.bound_eval = BoundEval::Rule;
+    }
+    eval_any_need(world, ctx, of, (case_id, inner), used)
+}
+
+fn eval_any_need(
+    world: NeedWorld<'_>,
+    ctx: (&ProtocolSpec, &StateName),
+    of: &[NeedSpec],
     target: (&CaseId, NeedInputs<'_>),
     used: &mut UsedNeeds,
 ) -> Result<bool, ReplayError> {
     for b in of {
         let mut branch = *used;
-        if eval_need(ctx, b, table, target, &mut branch)? {
+        if eval_need(world, ctx, b, target, &mut branch)? {
             *used = branch;
             return Ok(true);
         }
@@ -221,7 +230,8 @@ fn any_matches_answer(
         | NeedSpec::Message { .. }
         | NeedSpec::BoundReached { .. }
         | NeedSpec::CasesEnded { .. }
-        | NeedSpec::Parent(_) => false,
+        | NeedSpec::Parent(_)
+        | NeedSpec::Slot { .. } => false,
     })
 }
 
@@ -449,7 +459,8 @@ fn child_blocks_children_need(
         | NeedSpec::Message { .. }
         | NeedSpec::BoundReached { .. }
         | NeedSpec::CasesEnded { .. }
-        | NeedSpec::Parent(_) => false,
+        | NeedSpec::Parent(_)
+        | NeedSpec::Slot { .. } => false,
     })
 }
 
@@ -539,7 +550,8 @@ fn collect_ended_fields<'a>(needs: &'a [NeedSpec], out: &mut Vec<&'a FieldName>)
             | NeedSpec::Children { .. }
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. }
-            | NeedSpec::Parent(_) => {}
+            | NeedSpec::Parent(_)
+            | NeedSpec::Slot { .. } => {}
         }
     }
 }
@@ -585,7 +597,7 @@ pub(super) fn case_awaited_cases(
         return out;
     };
     for step in open_steps(artifacts, rec) {
-        awaited_by(table, rec, &step.needs, &mut out);
+        awaited_by(artifacts, table, rec, &step.needs, &mut out);
     }
     if rec.snapshot.phase == CasePhase::Open {
         awaited_by_active_wait(table, rec, &mut out);
@@ -613,7 +625,13 @@ fn awaited_by_active_wait(table: &CaseTable, rec: &CaseRecord, out: &mut BTreeSe
     }
 }
 
-fn awaited_by(table: &CaseTable, rec: &CaseRecord, needs: &[NeedSpec], out: &mut BTreeSet<CaseId>) {
+fn awaited_by(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    rec: &CaseRecord,
+    needs: &[NeedSpec],
+    out: &mut BTreeSet<CaseId>,
+) {
     for need in needs {
         match need {
             NeedSpec::Parent(need) => {
@@ -626,7 +644,8 @@ fn awaited_by(table: &CaseTable, rec: &CaseRecord, needs: &[NeedSpec], out: &mut
                     out.extend(open_listed(table, rec, field).cloned());
                 }
             }
-            NeedSpec::Any { of } => awaited_by(table, rec, of, out),
+            NeedSpec::Slot { slot } => slot_awaited_cases(artifacts, table, rec, slot, out),
+            NeedSpec::Any { of } => awaited_by(artifacts, table, rec, of, out),
             NeedSpec::Check { .. }
             | NeedSpec::Answer { .. }
             | NeedSpec::Authorization(_)
@@ -668,7 +687,8 @@ fn needs_parent(needs: &[NeedSpec]) -> bool {
         | NeedSpec::Children { .. }
         | NeedSpec::Message { .. }
         | NeedSpec::BoundReached { .. }
-        | NeedSpec::CasesEnded { .. } => false,
+        | NeedSpec::CasesEnded { .. }
+        | NeedSpec::Slot { .. } => false,
     })
 }
 
@@ -685,7 +705,8 @@ fn names_case(needs: &[NeedSpec], rec: &CaseRecord, ended: &CaseId) -> bool {
         | NeedSpec::Children { .. }
         | NeedSpec::Message { .. }
         | NeedSpec::BoundReached { .. }
-        | NeedSpec::Parent(_) => false,
+        | NeedSpec::Parent(_)
+        | NeedSpec::Slot { .. } => false,
     })
 }
 
@@ -730,6 +751,7 @@ pub(super) fn closes_over_open_children(
 }
 
 pub(super) fn step_needs_hold(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
     (proto, step): (&ProtocolSpec, &StepSpec),
     table: &CaseTable,
     case_id: &CaseId,
@@ -741,7 +763,225 @@ pub(super) fn step_needs_hold(
     }
     .with_overlay(computed);
     matches!(
-        eval_step_needs(proto, step, table, case_id, inputs),
+        eval_step_needs((artifacts, table), (proto, step), case_id, inputs),
         Ok(Some(_))
     )
+}
+
+pub(super) fn case_occupies_slot(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    rec: &CaseRecord,
+    slot: &SlotName,
+) -> bool {
+    matches!(
+        rec.snapshot.phase,
+        CasePhase::Open | CasePhase::FinalPendingEffects
+    ) && artifacts
+        .get(&rec.snapshot.spec_version)
+        .and_then(|spec| spec.protocols().get(&rec.snapshot.protocol))
+        .is_some_and(|proto| proto.slot_contains(slot, &rec.snapshot.state))
+}
+
+pub(super) fn slot_occupancy(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    slot: &SlotName,
+) -> u64 {
+    table
+        .cases
+        .values()
+        .filter(|rec| case_occupies_slot(artifacts, rec, slot))
+        .fold(0_u64, |acc, _| acc.saturating_add(1))
+}
+
+pub(super) fn slot_priority_key<'a>(
+    rec: &'a CaseRecord,
+    slot: &SlotName,
+) -> (bool, u64, &'a CaseId) {
+    let is_new = rec.slot_visits.get(slot).copied().unwrap_or(0) == 0;
+    (is_new, rec.state_entered_order, &rec.snapshot.id)
+}
+
+pub(super) fn case_slot_sort_key<'a>(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    rec: &'a CaseRecord,
+) -> (u8, bool, u64, &'a CaseId) {
+    let min_slot = open_steps(artifacts, rec)
+        .flat_map(StepSpec::slot_needs)
+        .map(|slot| slot_priority_key(rec, slot))
+        .min();
+    match min_slot {
+        Some((is_new, order, id)) => (0, is_new, order, id),
+        None => (1, false, 0, &rec.snapshot.id),
+    }
+}
+
+pub(super) fn slot_met(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    rec: &CaseRecord,
+    slot: &SlotName,
+) -> bool {
+    if case_occupies_slot(artifacts, rec, slot) {
+        return true;
+    }
+    let Some(limit) = table.slot_limits.get(slot) else {
+        return true;
+    };
+    let used = slot_occupancy(artifacts, table, slot);
+    if used >= limit.get() {
+        return false;
+    }
+    let my_key = slot_priority_key(rec, slot);
+    let peers = table
+        .cases
+        .values()
+        .filter(|peer| is_higher_priority_ready_peer(artifacts, table, (rec, peer), slot, my_key))
+        .fold(0_u64, |acc, _| acc.saturating_add(1));
+    used.saturating_add(peers) < limit.get()
+}
+
+fn is_higher_priority_ready_peer(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    (rec, peer): (&CaseRecord, &CaseRecord),
+    slot: &SlotName,
+    my_key: (bool, u64, &CaseId),
+) -> bool {
+    peer.snapshot.id != rec.snapshot.id
+        && peer.snapshot.phase == CasePhase::Open
+        && peer.active_wait.is_none()
+        && peer.pending_bound.is_none()
+        && !case_occupies_slot(artifacts, peer, slot)
+        && slot_priority_key(peer, slot) < my_key
+        && peer_ready_for_slot(artifacts, table, peer, slot)
+}
+
+fn peer_ready_for_slot(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    peer: &CaseRecord,
+    slot: &SlotName,
+) -> bool {
+    let Some(proto) = artifacts
+        .get(&peer.snapshot.spec_version)
+        .and_then(|spec| spec.protocols().get(&peer.snapshot.protocol))
+    else {
+        return false;
+    };
+    proto.steps.iter().any(|step| {
+        step.from == peer.snapshot.state
+            && !step.optional
+            && !step_bound_blocked(peer, step)
+            && !closes_over_open_children(proto, step, table, peer)
+            && step.slot_needs().contains(&slot)
+            && step
+                .needs
+                .iter()
+                .all(|need| peer_need_met((artifacts, table), (proto, peer), need, slot))
+    })
+}
+
+fn peer_need_met(
+    (artifacts, table): NeedWorld<'_>,
+    (proto, peer): (&ProtocolSpec, &CaseRecord),
+    need: &NeedSpec,
+    target_slot: &SlotName,
+) -> bool {
+    match need {
+        NeedSpec::Slot { slot } => {
+            slot == target_slot
+                || case_occupies_slot(artifacts, peer, slot)
+                || table
+                    .slot_limits
+                    .get(slot)
+                    .is_none_or(|lim| slot_occupancy(artifacts, table, slot) < lim.get())
+        }
+        NeedSpec::Check {
+            check,
+            args,
+            expect,
+        } => eval_check_need(peer, NeedInputs::default(), (check, args, *expect)),
+        NeedSpec::Answer { .. } => true,
+        NeedSpec::Authorization(target) => target.resolve_class(&peer.snapshot.data).is_ok(),
+        NeedSpec::Children {
+            protocol,
+            condition,
+            filter,
+            allow_empty,
+        } => children_need_met(
+            table,
+            peer,
+            (protocol.as_ref(), condition, filter.as_ref(), *allow_empty),
+        ),
+        NeedSpec::Message {
+            message_kind,
+            from_roles,
+        } => eval_message_need(
+            table.batch_messages.get(&peer.snapshot.id),
+            (message_kind, from_roles),
+            &mut UsedNeeds::default(),
+        ),
+        NeedSpec::BoundReached { step } => {
+            bound_reached_met(proto, peer, step, NeedInputs::default())
+        }
+        NeedSpec::CasesEnded { field } => cases_ended_met(table, peer, field),
+        NeedSpec::Parent(need) => parent_need_met(table, peer, need),
+        NeedSpec::Any { of } => of
+            .iter()
+            .any(|b| peer_need_met((artifacts, table), (proto, peer), b, target_slot)),
+    }
+}
+
+fn slot_awaited_cases(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    rec: &CaseRecord,
+    slot: &SlotName,
+    out: &mut BTreeSet<CaseId>,
+) {
+    if slot_met(artifacts, table, rec, slot) {
+        return;
+    }
+    let my_key = slot_priority_key(rec, slot);
+    for peer in table.cases.values() {
+        if case_occupies_slot(artifacts, peer, slot)
+            || is_higher_priority_ready_peer(artifacts, table, (rec, peer), slot, my_key)
+        {
+            out.insert(peer.snapshot.id.clone());
+        }
+    }
+}
+
+pub(super) fn cases_awaiting_slot(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    fact: &Fact,
+) -> Vec<CaseId> {
+    if !matches!(
+        fact,
+        Fact::StepTaken { .. }
+            | Fact::CaseClosed { .. }
+            | Fact::CaseCancelled { .. }
+            | Fact::CaseMoved { .. }
+            | Fact::CaseWaitRecorded { .. }
+    ) {
+        return Vec::new();
+    }
+    open_slot_waiters(artifacts, table)
+}
+
+pub(super) fn open_slot_waiters(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+) -> Vec<CaseId> {
+    table
+        .cases
+        .values()
+        .filter(|rec| {
+            rec.snapshot.phase == CasePhase::Open
+                && open_steps(artifacts, rec).any(|step| !step.slot_needs().is_empty())
+        })
+        .map(|rec| rec.snapshot.id.clone())
+        .collect()
 }

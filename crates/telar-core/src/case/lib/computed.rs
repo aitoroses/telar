@@ -3,7 +3,7 @@ use super::needs::{ComputedOverlay, PossibleComputed, step_blocked, step_needs_h
 use super::table_apply::{join_display, resolve_args};
 use super::{CasePhase, CaseRecord, CaseTable, ComputedHolds, ExactCheckArgs, ReplayError, Seams};
 use crate::protocol::{
-    ArgValue, CaseId, CasesSpec, CheckId, CheckKind, DataMap, EvaluatorId, NeedSpec,
+    ArgValue, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, EvaluatorId, NeedSpec,
     NonEmptyString, ProtocolSpec, SchemaName, StateName, StepName, StepSpec, ValidatorRegistry,
     validate_data_map,
 };
@@ -208,6 +208,7 @@ fn collect_computed<'a>(needs: &'a [NeedSpec], out: &mut Vec<RawComputed<'a>>) {
             | NeedSpec::Children { .. }
             | NeedSpec::CasesEnded { .. }
             | NeedSpec::Parent(_)
+            | NeedSpec::Slot { .. }
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => {}
         }
@@ -370,6 +371,7 @@ fn evaluate_resolved(
 }
 
 fn holding_steps<'a>(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
     (spec, proto): (&'a CasesSpec, &'a ProtocolSpec),
     (case_id, rec): (&CaseId, &CaseRecord),
@@ -378,7 +380,7 @@ fn holding_steps<'a>(
     let mut out = Vec::new();
     for step in proto.steps.iter().filter(|s| s.from == rec.snapshot.state) {
         let resolved = resolve_computed(spec, rec, step);
-        let holds = |overlay| step_needs_hold((proto, step), table, case_id, overlay);
+        let holds = |overlay| step_needs_hold(artifacts, (proto, step), table, case_id, overlay);
         let possible = possible_keys(&resolved);
         let preflight = (!possible.is_empty()).then_some(ComputedOverlay::Possible(&possible));
         if !holds(preflight) {
@@ -396,6 +398,7 @@ fn holding_steps<'a>(
 }
 
 pub(super) fn select_step<'a>(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
     (spec, proto): (&'a CasesSpec, &'a ProtocolSpec),
     case_id: &CaseId,
@@ -408,7 +411,7 @@ pub(super) fn select_step<'a>(
         return Ok(Decision::stay(Vec::new()));
     }
     let state = &rec.snapshot.state;
-    let holding = holding_steps(table, (spec, proto), (case_id, rec), sel)?;
+    let holding = holding_steps(artifacts, table, (spec, proto), (case_id, rec), sel)?;
     let ambiguous = |cs: &[Candidate<'_>]| SelectError::Ambiguous {
         case_id: case_id.clone(),
         steps: cs.iter().map(|c| c.step.name.clone()).collect(),

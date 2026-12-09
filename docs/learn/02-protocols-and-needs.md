@@ -161,6 +161,12 @@ A protocol can declare an optional **`withdraw`** rule on [`protocol`](../refere
 
 Running [`telar withdraw`](../reference/cli.md#telar-withdraw) records `case-withdrawn`, executes `withdraw.then`, cancels all open descendants in post-order, and cancels the case in one batch. Declared cleanup [actions](#action) stay pending for the host to execute after cancellation.
 
+## Slot
+
+A **slot** is a named concurrency limit declared on a [protocol](01-why-telar.md#protocol) via `slots` (mapping each slot name to the non-final states that occupy it) and guarded on transitions with [`slot`](../reference/spec-core.md#slot).
+
+Slot capacities live in the roster (`roster.slots` or `slots` in `telar.config.ts`) and are adopted onto the [trail](01-why-telar.md#trail) on `spec-adopted` so replay always checks each batch under the capacity in force then. An omitted slot capacity is unlimited. When capacity frees up, cases returning to a slot they occupied before are admitted ahead of new cases, and ties break in FIFO order of state entry.
+
 ## Ref
 
 A **ref** is a claim on the [trail](01-why-telar.md#trail) that something exists elsewhere, such as a URL, commit, pull request, [case](01-why-telar.md#case), fact, or path ([ADR 0051](../adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)).

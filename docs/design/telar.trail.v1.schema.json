@@ -110,7 +110,13 @@
       "required": ["previous", "roster"],
       "properties": {
         "previous": {"$ref": "#/$defs/sha256"},
-        "roster": {"$ref": "#/$defs/sha256"}
+        "roster": {"$ref": "#/$defs/sha256"},
+        "slots": {
+          "type": "object",
+          "description": "Effective per-slot capacities adopted with this spec. Omitted when empty (all slots unlimited).",
+          "propertyNames": {"$ref": "#/$defs/name"},
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
+        }
       }
     },
     "rules-adopted": {
