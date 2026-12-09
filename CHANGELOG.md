@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.1.0](https://github.com/aitoroses/telar/compare/v4.0.0...v4.1.0) (2026-12-09)
+
+
+### Features
+
+* **actions:** attach case read view to action:run in host, test, and explore ([#474](https://github.com/aitoroses/telar/issues/474)) ([71fe72d](https://github.com/aitoroses/telar/commit/71fe72de069f76b76c978ca53f31403de600403b))
+
 ## [4.0.0](https://github.com/aitoroses/telar/compare/v3.4.0...v4.0.0) (2026-12-09)
 
 
