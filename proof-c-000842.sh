@@ -26,6 +26,7 @@ printf '{"head":"x"}\n' > "$SCRATCH/h/ans.json"
 as s-000003
 $S in "$RUN" h a3 answer c-000003 ans.json >/dev/null
 echo "withdraw-wrong-state:"; t d1 withdraw c-000003
+echo "wait-by-other-seat:"; as s-000003; t w4 wait c-000002 --on c-000003 | grep -oE "[(][A-Z_]+[)] exit=[0-9]+"
 as s-000001
 $S in "$RUN" h a1 answer c-000001 ans.json >/dev/null
 touch "$SCRATCH/checks.green"
@@ -35,7 +36,6 @@ echo "wait-cleared-with-close:"
 sqlite3 "$TRAIL" "select group_concat(kind,',') from (select kind from facts where kind in ('case-wait-recorded','case-wait-cleared','case-closed') and case_id in ('c-000001','c-000002') order by kind)"
 as s-000002
 echo "wait-on-ended:"; t w3 wait c-000002 --on c-000001 | grep -oE 'exit=[0-9]+'
-echo "wait-by-other-seat:"; as s-000003; t w4 wait c-000002 --on c-000003 | grep -oE "[(][A-Z_]+[)] exit=[0-9]+"
 as s-000002
 echo "withdraw:"; t d2 withdraw c-000002 --reason "no longer needed"
 echo "withdraw-facts:"
