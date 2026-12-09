@@ -20,6 +20,8 @@ pub struct ProcessRequest {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub cwd: Option<String>,
+    #[serde(default, rename = "timeoutMs")]
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,8 +165,13 @@ impl<E: ProcessExecutor> GrantedBridge for GrantedProcess<E> {
 impl<E: ProcessExecutor> WorldProcess for GrantedProcess<E> {
     fn run_process(&self, request_json: &str) -> String {
         let request = match serde_json::from_str::<ProcessRequest>(request_json) {
-            Ok(r) if !r.executable.is_empty() => r,
-            Ok(_) => return process_error("process request requires executable"),
+            Ok(r) if r.executable.is_empty() => {
+                return process_error("process request requires executable");
+            }
+            Ok(r) if r.timeout_ms == Some(0) => {
+                return process_error("process request timeoutMs must be at least 1");
+            }
+            Ok(r) => r,
             Err(e) => return process_error(&format!("invalid process request: {e}")),
         };
         let call = match self.granted(request) {
@@ -259,4 +266,104 @@ fn lexical(mut out: PathBuf, path: &Path) -> Option<PathBuf> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        GrantedBridge, GrantedProcess, GrantedRequest, PieceId, ProcessExecutor, ProcessFailure,
+        ProcessRun, WorldProcess, WorldRoots,
+    };
+    use serde_json::{Value, json};
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use telar_core::protocol::{RosterSpec, StoredInstallationSpec};
+
+    #[derive(Default)]
+    struct RecordingExecutor {
+        seen_timeouts: Mutex<Vec<Option<u64>>>,
+    }
+
+    impl ProcessExecutor for RecordingExecutor {
+        fn execute(&self, call: GrantedRequest) -> Result<ProcessRun, ProcessFailure> {
+            if let Ok(mut seen) = self.seen_timeouts.lock() {
+                seen.push(call.request.timeout_ms);
+            }
+            Ok(ProcessRun {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                started_at: String::from("2026-12-09T00:00:00.000Z"),
+                ended_at: String::from("2026-12-09T00:00:00.000Z"),
+            })
+        }
+    }
+
+    fn test_roster() -> RosterSpec {
+        let raw = r#"{
+          "format":"telar.spec/1","name":"demo",
+          "schemas":{"empty":{"kind":"struct","fields":{}}},
+          "classes":{"ops":{"authorizedRoles":["w"],"requires":[],"admitsImpossible":false}},
+          "roles":{"w":{"view":"all"}},
+          "checks":{},"actions":{},"messages":{},"root":"p",
+          "protocols":{"p":{"states":["open","done"],"start":"open","final":["done"],"data":"empty","children":[],"steps":[{"name":"go","from":"open","to":"done","needs":[{"kind":"answer","roles":["w"],"shape":"empty"}],"then":[]}]}},
+          "roster":{"seating":{},"caps":{},"grants":{"acme":{"process":[{"executable":"echo","argsPrefix":[]}]}}}
+        }"#;
+        StoredInstallationSpec::from_json_str(raw)
+            .unwrap()
+            .admit()
+            .unwrap()
+            .roster()
+            .clone()
+    }
+
+    fn granted_process() -> GrantedProcess<RecordingExecutor> {
+        let roots = WorldRoots {
+            config: PathBuf::from("/"),
+            granted: PathBuf::from("/"),
+            artifacts: PathBuf::from("/"),
+        };
+        GrantedProcess::new(test_roster(), roots, RecordingExecutor::default())
+    }
+
+    #[test]
+    fn process_request_accepts_omitted_and_positive_timeout_ms_and_rejects_zero() {
+        let bridge = granted_process();
+        let zero_before_grant: Value = serde_json::from_str(
+            &bridge.run_process(r#"{"executable":"ungranted","timeoutMs":0}"#),
+        )
+        .unwrap();
+        assert_eq!(zero_before_grant["ok"], json!(false));
+        assert_eq!(zero_before_grant["code"], json!("RUNNER_ERROR"));
+        assert_eq!(
+            zero_before_grant["message"],
+            json!("process request timeoutMs must be at least 1")
+        );
+
+        bridge.call_as(Some(PieceId::parse("acme/runner/fake/1").unwrap()));
+        let omitted: Value =
+            serde_json::from_str(&bridge.run_process(r#"{"executable":"echo"}"#)).unwrap();
+        assert_eq!(omitted["ok"], json!(true));
+
+        let positive: Value =
+            serde_json::from_str(&bridge.run_process(r#"{"executable":"echo","timeoutMs":2000}"#))
+                .unwrap();
+        assert_eq!(positive["ok"], json!(true));
+
+        for bad in [
+            r#"{"executable":"echo","timeoutMs":0}"#,
+            r#"{"executable":"echo","timeoutMs":-1}"#,
+            r#"{"executable":"echo","timeoutMs":1.5}"#,
+            r#"{"executable":"echo","timeoutMs":"2000"}"#,
+        ] {
+            let reply: Value = serde_json::from_str(&bridge.run_process(bad)).unwrap();
+            assert_eq!(reply["ok"], json!(false), "{bad}: {reply}");
+            assert_eq!(reply["code"], json!("RUNNER_ERROR"), "{bad}: {reply}");
+        }
+
+        assert_eq!(
+            *bridge.executor().seen_timeouts.lock().unwrap(),
+            vec![None, Some(2000)]
+        );
+    }
 }

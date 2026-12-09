@@ -10,6 +10,7 @@ use super::read_model::Viewed;
 use super::refusal::{cli_refusal, render_refusal};
 use core::iter::once;
 use core::mem::take;
+use core::time::Duration;
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,7 +27,9 @@ use telar_core::trail::TrailStore;
 use telar_core::world::{Clock, GrantIssuer, PowerKind};
 use telar_js::{JsFilesBridge, JsNetworkBridge, JsReadBridge};
 use telar_powers::clock::ClockPower;
-use telar_powers::process::{CallDeadline, CommandRequest, ProcessError, ProcessPower};
+use telar_powers::process::{
+    CallDeadline, CommandRequest, DEFAULT_CALL_TIMEOUT, ProcessError, ProcessPower,
+};
 use telar_scenario::plugin::{DeclaredPlugin, PluginError, PluginTransport, StdioFrame};
 use telar_std::host::{
     ARTIFACTS_ROOT, GRANTED_ROOTS_DIR, GrantedProcess, GrantedRequest, NamedBridge,
@@ -492,6 +495,16 @@ fn ran_summary(runs: &[ChildRun], deadline_ms: i64) -> String {
     format!("ran: {}", parts.join(", "))
 }
 
+fn resolve_process_timeout(timeout_ms: Option<u64>) -> Result<Duration, ProcessFailure> {
+    match timeout_ms {
+        None => Ok(DEFAULT_CALL_TIMEOUT),
+        Some(0) => Err(ProcessFailure::Failed(String::from(
+            "process request timeoutMs must be at least 1",
+        ))),
+        Some(ms) => Ok(Duration::from_millis(ms).min(DEFAULT_CALL_TIMEOUT)),
+    }
+}
+
 impl ProcessExecutor for HostProcess {
     fn execute(&self, call: GrantedRequest) -> Result<ProcessRun, ProcessFailure> {
         let GrantedRequest {
@@ -500,13 +513,15 @@ impl ProcessExecutor for HostProcess {
             cwd,
             request,
         } = call;
+        let timeout = resolve_process_timeout(request.timeout_ms)?;
         let refused = || ProcessFailure::Refused(grant_refused(&grantee, &request.executable));
         let Ok(power) = ProcessPower::from_grant(grant) else {
             return Err(refused());
         };
         let mut cmd = CommandRequest::new(&request.executable, request.args.clone())
             .with_cwd(cwd)
-            .with_env(request.env.clone().into_iter().collect());
+            .with_env(request.env.clone().into_iter().collect())
+            .with_timeout(timeout);
         if let Some(stdin) = request.stdin.clone() {
             cmd = cmd.with_stdin(stdin);
         }
@@ -866,11 +881,13 @@ fn not_found(executable: &str) -> Refusal {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChildRun, HostProcess, ran_summary};
+    use super::{ChildRun, HostProcess, ran_summary, resolve_process_timeout};
+    use core::time::Duration;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
-    use telar_std::host::{GrantedRequest, ProcessExecutor, ProcessRequest};
+    use telar_powers::process::DEFAULT_CALL_TIMEOUT;
+    use telar_std::host::{GrantedRequest, ProcessExecutor, ProcessFailure, ProcessRequest};
 
     fn run(command: &str, started_ms: i64, ended_ms: i64) -> ChildRun {
         ChildRun {
@@ -894,6 +911,7 @@ mod tests {
                 stdin: None,
                 env: BTreeMap::new(),
                 cwd: None,
+                timeout_ms: None,
             },
         }
     }
@@ -932,6 +950,51 @@ mod tests {
             ]
         );
         assert!(runs.iter().all(|r| r.ended_ms >= r.started_ms));
+        assert_eq!(host.take_runs(), Vec::<ChildRun>::new());
+    }
+
+    #[test]
+    fn resolve_process_timeout_defaults_clamps_and_rejects_zero() {
+        assert_eq!(resolve_process_timeout(None), Ok(DEFAULT_CALL_TIMEOUT));
+        assert_eq!(
+            resolve_process_timeout(Some(0)),
+            Err(ProcessFailure::Failed(String::from(
+                "process request timeoutMs must be at least 1"
+            )))
+        );
+        assert_eq!(
+            resolve_process_timeout(Some(1)),
+            Ok(Duration::from_millis(1))
+        );
+        assert_eq!(
+            resolve_process_timeout(Some(2_000)),
+            Ok(Duration::from_millis(2_000))
+        );
+        assert_eq!(
+            resolve_process_timeout(Some(10_000)),
+            Ok(DEFAULT_CALL_TIMEOUT)
+        );
+        assert_eq!(
+            resolve_process_timeout(Some(60_000)),
+            Ok(DEFAULT_CALL_TIMEOUT)
+        );
+        assert_eq!(
+            resolve_process_timeout(Some(u64::MAX)),
+            Ok(DEFAULT_CALL_TIMEOUT)
+        );
+    }
+
+    #[test]
+    fn host_process_rejects_zero_timeout_without_spawning() {
+        let host = HostProcess::default();
+        let mut req = granted("true", Vec::new());
+        req.request.timeout_ms = Some(0);
+        assert_eq!(
+            host.execute(req),
+            Err(ProcessFailure::Failed(String::from(
+                "process request timeoutMs must be at least 1"
+            )))
+        );
         assert_eq!(host.take_runs(), Vec::<ChildRun>::new());
     }
 }
