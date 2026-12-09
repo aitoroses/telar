@@ -338,7 +338,195 @@ if [[ "$out" != *"scenario failure: unexpected output"* ]]; then
   fail "track-b failure: stderr must include track-b output, got: $out"
 fi
 
+vitest_fixture="$work/vitest-fixture"
+mkdir -p "$vitest_fixture/tests" "$vitest_fixture/installation"
+cat >"$vitest_fixture/package.json" <<'EOF'
+{
+  "name": "vitest-fixture-installation",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "vitest": "1.0.0"
+  }
+}
+EOF
+printf '%s\n' 'export default {};' >"$vitest_fixture/vitest.config.ts"
+printf '%s\n' 'export default {};' >"$vitest_fixture/installation/telar.config.ts"
+cat >"$vitest_fixture/tests/selected-compat.test.mjs" <<'EOF'
+import { execFileSync } from "node:child_process";
+
+const bin = process.env.TELAR_BIN;
+if (!bin) {
+  console.error("MISSING_BIN: TELAR_BIN not set");
+  process.exit(1);
+}
+const parsed = JSON.parse(execFileSync(bin, ["status", "--json"], { encoding: "utf8" }));
+if (typeof parsed.legacyField !== "string") {
+  console.error("BREAKING_JSON: missing legacyField in selected test");
+  process.exit(1);
+}
+EOF
+cat >"$vitest_fixture/tests/unselected-fail.test.mjs" <<'EOF'
+console.error("UNSELECTED_TEST_RAN");
+process.exit(1);
+EOF
+cat >"$vitest_fixture/tests/slow.test.mjs" <<'EOF'
+console.error("SLOW_VITEST_PARTIAL");
+setTimeout(() => {}, 30000);
+EOF
+
+fake_vitest_dir="$work/fake-vitest-bin"
+mkdir -p "$fake_vitest_dir"
+printf '%s\n' \
+  '#!/usr/bin/env bash' \
+  'set -euo pipefail' \
+  'if [ "${1:-}" = "exec" ] && [ "${2:-}" = "vitest" ] && [ "${3:-}" = "run" ]; then' \
+  '  shift 3' \
+  '  if [ "$#" -gt 0 ]; then' \
+  '    for p in "$@"; do' \
+  '      node "$p"' \
+  '    done' \
+  '    exit 0' \
+  '  fi' \
+  '  for p in tests/*.test.mjs; do' \
+  '    node "$p"' \
+  '  done' \
+  '  exit 0' \
+  'fi' \
+  'if [ "${1:-}" = "run" ] && [ "${2:-}" = "test:compat" ]; then' \
+  '  node tests/selected-compat.test.mjs' \
+  '  exit 0' \
+  'fi' \
+  "exec \"$real_pnpm\" \"\$@\"" >"$fake_vitest_dir/pnpm"
+chmod +x "$fake_vitest_dir/pnpm"
+
+out=""
+status=0
+out="$(
+  PATH="$fake_vitest_dir:$PATH" \
+  "$repo/scripts/check-installation-compat.sh" "$json_ok_bin" "$fixture" \
+    --repo-dir "$vitest_fixture" \
+    --test-path tests/selected-compat.test.mjs 2>&1
+)" || status=$?
+if [ "$status" -ne 0 ]; then
+  fail "test-path success: expected exit 0 skipping unselected failing test, got $status: $out"
+fi
+if [ -n "$out" ]; then
+  fail "test-path success: expected silent output, got: $out"
+fi
+
+out=""
+status=0
+out="$(
+  PATH="$fake_vitest_dir:$PATH" \
+  "$repo/scripts/check-installation-compat.sh" "$json_break_bin" "$fixture" \
+    --repo-dir "$vitest_fixture" \
+    --test-path tests/selected-compat.test.mjs 2>&1 >/dev/null
+)" || status=$?
+if [ "$status" -eq 0 ]; then
+  fail "test-path breaking JSON: expected non-zero exit, got 0"
+fi
+if [[ "$out" != *"BREAKING_JSON"* ]]; then
+  fail "test-path breaking JSON: stderr must include selected test failure, got: $out"
+fi
+if [[ "$out" != *"keep it deprecated until guild moves"* ]]; then
+  fail "test-path breaking JSON: stderr must include deprecation guidance, got: $out"
+fi
+
+cat >"$vitest_fixture/package.json" <<'EOF'
+{
+  "name": "vitest-fixture-installation",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:compat": "node tests/selected-compat.test.mjs"
+  },
+  "devDependencies": {
+    "vitest": "1.0.0"
+  }
+}
+EOF
+out=""
+status=0
+out="$(
+  PATH="$fake_vitest_dir:$PATH" \
+  "$repo/scripts/check-installation-compat.sh" "$json_ok_bin" "$fixture" \
+    --repo-dir "$vitest_fixture" 2>&1
+)" || status=$?
+if [ "$status" -ne 0 ]; then
+  fail "test:compat fallback: expected exit 0, got $status: $out"
+fi
+
+summary_file="$work/step-summary.md"
+: >"$summary_file"
+t0=$SECONDS
+out=""
+status=0
+out="$(
+  PATH="$fake_vitest_dir:$PATH" \
+  GITHUB_STEP_SUMMARY="$summary_file" \
+  "$repo/scripts/check-installation-compat.sh" "$json_ok_bin" "$fixture" \
+    --repo-dir "$vitest_fixture" \
+    --test-path tests/slow.test.mjs \
+    --step-timeout 1 2>&1 >/dev/null
+)" || status=$?
+elapsed=$((SECONDS - t0))
+if [ "$status" -eq 0 ]; then
+  fail "vitest timeout: expected non-zero exit, got 0"
+fi
+if [ "$elapsed" -gt 8 ]; then
+  fail "vitest timeout: expected timeout around 1s, took ${elapsed}s"
+fi
+if [[ "$out" != *'timed out after 1s during slow step "vitest"'* ]]; then
+  fail "vitest timeout: stderr must name slow step vitest, got: $out"
+fi
+if [[ "$out" != *"SLOW_VITEST_PARTIAL"* ]]; then
+  fail "vitest timeout: stderr must include partial log, got: $out"
+fi
+summary_text="$(cat "$summary_file")"
+if [[ "$summary_text" != *'timed out after 1s during slow step "vitest"'* ]]; then
+  fail "vitest timeout: GITHUB_STEP_SUMMARY must name slow step vitest, got: $summary_text"
+fi
+
+slow_scenarios_bin="$work/telar-slow-scenarios"
+printf '%s\n' \
+  '#!/usr/bin/env bash' \
+  'case "${1:-}" in' \
+  '  init|check) exit 0 ;;' \
+  '  status) echo '\''{"legacyField":"ok"}'\''; exit 0 ;;' \
+  '  test)' \
+  '    echo "SLOW_SCENARIO_PARTIAL" >&2' \
+  '    sleep 30' \
+  '    ;;' \
+  '  *) exit 1 ;;' \
+  'esac' >"$slow_scenarios_bin"
+chmod +x "$slow_scenarios_bin"
+
+t0=$SECONDS
+out=""
+status=0
+out="$(
+  PATH="$fake_vitest_dir:$PATH" \
+  "$repo/scripts/check-installation-compat.sh" "$slow_scenarios_bin" "$fixture" \
+    --repo-dir "$vitest_fixture" \
+    --test-path tests/selected-compat.test.mjs \
+    --step-timeout 1 2>&1 >/dev/null
+)" || status=$?
+elapsed=$((SECONDS - t0))
+if [ "$status" -eq 0 ]; then
+  fail "scenarios timeout: expected non-zero exit, got 0"
+fi
+if [ "$elapsed" -gt 8 ]; then
+  fail "scenarios timeout: expected timeout around 1s, took ${elapsed}s"
+fi
+if [[ "$out" != *'timed out after 1s during slow step "scenarios"'* ]]; then
+  fail "scenarios timeout: stderr must name slow step scenarios, got: $out"
+fi
+if [[ "$out" != *"SLOW_SCENARIO_PARTIAL"* ]]; then
+  fail "scenarios timeout: stderr must include partial log, got: $out"
+fi
+
 if [ "$failed" -ne 0 ]; then
   exit 1
 fi
-echo "check-installation-compat-test: init failure, check failure, silent success, and repo-dir breaking-JSON tests pass"
+echo "check-installation-compat-test: init failure, check failure, silent success, repo-dir breaking-JSON, --test-path subset, test:compat, and step-timeout tests pass"
