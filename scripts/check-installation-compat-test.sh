@@ -468,7 +468,7 @@ out="$(
   "$repo/scripts/check-installation-compat.sh" "$json_ok_bin" "$fixture" \
     --repo-dir "$vitest_fixture" \
     --test-path tests/slow.test.mjs \
-    --step-timeout 1 2>&1 >/dev/null
+    --timeout 1 2>&1 >/dev/null
 )" || status=$?
 elapsed=$((SECONDS - t0))
 if [ "$status" -eq 0 ]; then
@@ -510,7 +510,7 @@ out="$(
   "$repo/scripts/check-installation-compat.sh" "$slow_scenarios_bin" "$fixture" \
     --repo-dir "$vitest_fixture" \
     --test-path tests/selected-compat.test.mjs \
-    --step-timeout 1 2>&1 >/dev/null
+    --timeout 1 2>&1 >/dev/null
 )" || status=$?
 elapsed=$((SECONDS - t0))
 if [ "$status" -eq 0 ]; then
@@ -519,14 +519,154 @@ fi
 if [ "$elapsed" -gt 8 ]; then
   fail "scenarios timeout: expected timeout around 1s, took ${elapsed}s"
 fi
-if [[ "$out" != *'timed out after 1s during slow step "scenarios"'* ]]; then
+if [[ "$out" != *'during slow step "scenarios"'* ]]; then
   fail "scenarios timeout: stderr must name slow step scenarios, got: $out"
 fi
 if [[ "$out" != *"SLOW_SCENARIO_PARTIAL"* ]]; then
   fail "scenarios timeout: stderr must include partial log, got: $out"
 fi
 
+shared_deadline_bin="$work/telar-shared-deadline"
+printf '%s\n' \
+  '#!/usr/bin/env bash' \
+  'case "${1:-}" in' \
+  '  init) sleep 1; exit 0 ;;' \
+  '  check) exit 0 ;;' \
+  '  status) echo '\''{"legacyField":"ok"}'\''; exit 0 ;;' \
+  '  test) sleep 30 ;;' \
+  '  *) exit 1 ;;' \
+  'esac' >"$shared_deadline_bin"
+chmod +x "$shared_deadline_bin"
+
+shared_deadline=$(($(date +%s) + 3))
+t0=$SECONDS
+out=""
+status=0
+out="$(
+  PATH="$fake_vitest_dir:$PATH" \
+  "$repo/scripts/check-installation-compat.sh" "$shared_deadline_bin" "$fixture" \
+    --repo-dir "$vitest_fixture" \
+    --test-path tests/selected-compat.test.mjs \
+    --deadline "$shared_deadline" 2>&1 >/dev/null
+)" || status=$?
+elapsed=$((SECONDS - t0))
+if [ "$status" -eq 0 ]; then
+  fail "shared deadline: expected non-zero exit, got 0"
+fi
+if [ "$elapsed" -gt 10 ]; then
+  fail "shared deadline: expected timeout around 3s across serial phases, took ${elapsed}s"
+fi
+if [[ "$out" != *'during slow step "scenarios"'* ]]; then
+  fail "shared deadline: stderr must name active phase scenarios, got: $out"
+fi
+
+expired_marker="$work/expired-init-ran"
+expired_bin="$work/telar-expired"
+printf '%s\n' \
+  '#!/usr/bin/env bash' \
+  "touch \"$expired_marker\"" \
+  'exit 0' >"$expired_bin"
+chmod +x "$expired_bin"
+
+expired_deadline=$(($(date +%s) - 1))
+out=""
+status=0
+out="$(
+  "$repo/scripts/check-installation-compat.sh" "$expired_bin" "$fixture" \
+    --deadline "$expired_deadline" 2>&1 >/dev/null
+)" || status=$?
+if [ "$status" -eq 0 ]; then
+  fail "expired deadline: expected non-zero exit, got 0"
+fi
+if [ -f "$expired_marker" ]; then
+  fail "expired deadline: must not invoke init after deadline passed"
+fi
+if [[ "$out" != *'timed out after 0s during slow step "init"'* ]]; then
+  fail "expired deadline: stderr must name init at 0s, got: $out"
+fi
+
+build_step="$work/build-telar.sh"
+yq -r '.jobs["check-guild"].steps[] | select(.name == "Build telar") | .run' "$repo/.github/workflows/ci.yml" >"$build_step"
+if [ ! -s "$build_step" ]; then
+  fail "slow build: could not extract Build telar step from ci.yml"
+fi
+
+fake_build_dir="$work/fake-build-bin"
+mkdir -p "$fake_build_dir"
+cargo_ran_marker="$work/cargo-ran"
+printf '%s\n' \
+  '#!/usr/bin/env bash' \
+  "touch \"$cargo_ran_marker\"" \
+  'echo "SLOW_CARGO_BUILD" >&2' \
+  'sleep 30' >"$fake_build_dir/cargo"
+chmod +x "$fake_build_dir/cargo"
+
+if ! command -v timeout >/dev/null 2>&1 || ! timeout --kill-after=1s 1 true >/dev/null 2>&1; then
+  printf '%s\n' \
+    '#!/usr/bin/env bash' \
+    'set -euo pipefail' \
+    'while [[ "${1:-}" == --* ]]; do shift; done' \
+    'secs="${1%s}"; shift' \
+    'perl -e '\''setpgrp(0, 0); exec { $ARGV[0] } @ARGV or exit 127'\'' -- "$@" &' \
+    'cmd_pid=$!' \
+    'marker="$(mktemp)"' \
+    'rm -f "$marker"' \
+    '( sleep "$secs" & sp=$!; trap '\''kill "$sp" 2>/dev/null || true; exit 0'\'' TERM INT; wait "$sp" 2>/dev/null || exit 0; : >"$marker"; kill -TERM -"$cmd_pid" 2>/dev/null || kill -TERM "$cmd_pid" 2>/dev/null || true ) </dev/null >/dev/null 2>&1 &' \
+    'wd_pid=$!' \
+    'rc=0; wait "$cmd_pid" 2>/dev/null || rc=$?' \
+    'kill "$wd_pid" 2>/dev/null || true; wait "$wd_pid" 2>/dev/null || true' \
+    'if [ -f "$marker" ]; then rm -f "$marker"; exit 124; fi' \
+    'exit "$rc"' >"$fake_build_dir/timeout"
+  chmod +x "$fake_build_dir/timeout"
+fi
+
+build_summary="$work/build-summary.md"
+: >"$build_summary"
+build_deadline=$(($(date +%s) + 1))
+t0=$SECONDS
+out=""
+status=0
+out="$(
+  PATH="$fake_build_dir:$PATH" \
+  DEADLINE="$build_deadline" \
+  GITHUB_STEP_SUMMARY="$build_summary" \
+  bash -e "$build_step" 2>&1 >/dev/null
+)" || status=$?
+elapsed=$((SECONDS - t0))
+if [ "$status" -ne 1 ]; then
+  fail "slow build: expected exit 1, got $status: $out"
+fi
+if [ "$elapsed" -gt 8 ]; then
+  fail "slow build: expected timeout around 1s, took ${elapsed}s"
+fi
+if [[ "$out" != *'during slow step "build telar"'* ]]; then
+  fail "slow build: stderr must name slow step build telar, got: $out"
+fi
+if [[ "$(cat "$build_summary")" != *'during slow step "build telar"'* ]]; then
+  fail "slow build: GITHUB_STEP_SUMMARY must name slow step build telar, got: $(cat "$build_summary")"
+fi
+
+rm -f "$cargo_ran_marker"
+: >"$build_summary"
+out=""
+status=0
+out="$(
+  PATH="$fake_build_dir:$PATH" \
+  DEADLINE="$(($(date +%s) - 1))" \
+  GITHUB_STEP_SUMMARY="$build_summary" \
+  bash -e "$build_step" 2>&1 >/dev/null
+)" || status=$?
+if [ "$status" -ne 1 ]; then
+  fail "expired build deadline: expected exit 1, got $status: $out"
+fi
+if [ -f "$cargo_ran_marker" ]; then
+  fail "expired build deadline: must not invoke cargo when deadline already passed"
+fi
+if [[ "$out" != *'during slow step "build telar"'* ]]; then
+  fail "expired build deadline: stderr must name build telar, got: $out"
+fi
+
 if [ "$failed" -ne 0 ]; then
   exit 1
 fi
-echo "check-installation-compat-test: init failure, check failure, silent success, repo-dir breaking-JSON, --test-path subset, test:compat, and step-timeout tests pass"
+echo "check-installation-compat-test: init failure, check failure, silent success, repo-dir breaking-JSON, --test-path subset, test:compat, shared-deadline, and slow-build tests pass"

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: $0 <telar-bin> (--github <owner/repo> | <installation-source>) [--repo-dir <dir>] [--test-path <path>]... [--step-timeout <secs>]" >&2
+  echo "usage: $0 <telar-bin> (--github <owner/repo> | <installation-source>) [--repo-dir <dir>] [--test-path <path>]... [--timeout <secs> | --deadline <unix-epoch>]" >&2
   exit 2
 }
 
@@ -32,7 +32,8 @@ tag=""
 repo_dir=""
 source=""
 test_paths=()
-step_timeout=180
+timeout_secs=""
+deadline_epoch=""
 if [ "$1" = "--github" ]; then
   if [ "$#" -lt 2 ] || [ -z "$2" ]; then
     usage
@@ -63,11 +64,18 @@ while [ "$#" -gt 0 ]; do
       test_paths+=("$2")
       shift 2
       ;;
-    --step-timeout)
-      if [ "$#" -lt 2 ] || ! [[ "$2" =~ ^[1-9][0-9]*$ ]]; then
+    --timeout)
+      if [ "$#" -lt 2 ] || ! [[ "$2" =~ ^[1-9][0-9]*$ ]] || [ -n "$deadline_epoch" ]; then
         usage
       fi
-      step_timeout="$2"
+      timeout_secs="$2"
+      shift 2
+      ;;
+    --deadline)
+      if [ "$#" -lt 2 ] || ! [[ "$2" =~ ^[0-9]+$ ]] || [ -n "$timeout_secs" ]; then
+        usage
+      fi
+      deadline_epoch="$2"
       shift 2
       ;;
     *)
@@ -79,6 +87,13 @@ done
 if [ -n "$repo_dir" ] && [ ! -d "$repo_dir" ]; then
   echo "check-installation-compat: repo directory not found: $repo_dir" >&2
   exit 2
+fi
+
+if [ -z "$deadline_epoch" ]; then
+  if [ -z "$timeout_secs" ]; then
+    timeout_secs=480
+  fi
+  deadline_epoch=$(($(date +%s) + timeout_secs))
 fi
 
 work="$(mktemp -d)"
@@ -108,11 +123,18 @@ report_timeout() {
 }
 
 run_bounded() {
-  local step="$1" secs="$2" log="$3"
-  shift 3
-  local rc=0
+  local step="$1" log="$2"
+  shift 2
+  local now rem rc=0
+  now="$(date +%s)"
+  rem=$((deadline_epoch - now))
+  if [ "$rem" -le 0 ]; then
+    : >"$log"
+    report_timeout "$step" 0 "$log"
+    return 124
+  fi
   if [ "$has_gnu_timeout" = true ]; then
-    timeout --kill-after=5s "$secs" "$@" >"$log" 2>&1 || rc=$?
+    timeout --kill-after=5s "$rem" "$@" >"$log" 2>&1 || rc=$?
   else
     local marker="${log}.timeout"
     rm -f "$marker"
@@ -123,7 +145,7 @@ run_bounded() {
     fi
     local cmd_pid=$!
     (
-      sleep "$secs" &
+      sleep "$rem" &
       sleep_pid=$!
       trap 'kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT
       wait "$sleep_pid" 2>/dev/null || exit 0
@@ -143,7 +165,7 @@ run_bounded() {
     fi
   fi
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
-    report_timeout "$step" "$secs" "$log"
+    report_timeout "$step" "$rem" "$log"
     return 124
   fi
   return "$rc"
@@ -153,7 +175,7 @@ if [ -n "$repo" ]; then
   tag_log="$work/release-tag.log"
   tag_err="$work/release-tag.err"
   tag_status=0
-  run_bounded "release-tag" 60 "$tag_log" \
+  run_bounded "release-tag" "$tag_log" \
     bash -c 'gh release view --repo "$1" --json tagName --jq .tagName 2>"$2"' _ "$repo" "$tag_err" || tag_status=$?
   if [ "$tag_status" -eq 124 ]; then
     if [ -s "$tag_err" ]; then
@@ -216,9 +238,9 @@ scrub_github_env=(
 )
 
 run_telar_step() {
-  local step="$1" secs="$2" log="$3"
-  shift 3
-  run_bounded "$step" "$secs" "$log" \
+  local step="$1" log="$2"
+  shift 2
+  run_bounded "$step" "$log" \
     bash -c 'cd "$1" && shift && exec env "$@"' _ "$work/cfg" \
     -u TELAR_SEAT -u TELAR_INSTANCE \
     "${scrub_github_env[@]}" \
@@ -239,7 +261,7 @@ fail_compat() {
 
 init_log="$work/init.log"
 status=0
-run_telar_step "init" 60 "$init_log" init "$source" || status=$?
+run_telar_step "init" "$init_log" init "$source" || status=$?
 if [ "$status" -eq 124 ]; then
   exit 1
 elif [ "$status" -ne 0 ]; then
@@ -251,7 +273,7 @@ fi
 
 check_log="$work/check.log"
 status=0
-run_telar_step "check" 60 "$check_log" check || status=$?
+run_telar_step "check" "$check_log" check || status=$?
 if [ "$status" -eq 124 ]; then
   exit 1
 elif [ "$status" -ne 0 ]; then
@@ -271,7 +293,7 @@ if [ -n "$repo_dir" ]; then
 else
   tarball_log="$work/tarball.log"
   tarball_status=0
-  run_bounded "tarball" 60 "$tarball_log" \
+  run_bounded "tarball" "$tarball_log" \
     bash -c 'set -euo pipefail; gh api "repos/$1/tarball/$2" | tar -xz --strip-components=1 -C "$3"' _ "$repo" "$tag" "$work/repo" || tarball_status=$?
   if [ "$tarball_status" -eq 124 ]; then
     exit 1
@@ -289,7 +311,7 @@ fi
 if [ -f "$work/repo/package.json" ] && [ -f "$work/repo/pnpm-lock.yaml" ] && [ ! -d "$work/repo/node_modules" ]; then
   install_log="$work/install.log"
   install_status=0
-  run_bounded "pnpm install" 90 "$install_log" \
+  run_bounded "pnpm install" "$install_log" \
     bash -c 'cd "$1" && shift && exec env "$@"' _ "$work/repo" \
     "${scrub_github_env[@]}" pnpm install --frozen-lockfile || install_status=$?
   if [ "$install_status" -eq 124 ]; then
@@ -327,39 +349,46 @@ if [ "$has_vitest" = false ] && [ -f "$work/repo/package.json" ]; then
   fi
 fi
 
-track_a_pid=""
-track_b_pid=""
+track_a_ran=false
+track_b_ran=false
+track_a_status=0
+track_b_status=0
 track_a_log="$work/track-a.log"
 track_b_log="$work/track-b.log"
 
 if [ "${#test_paths[@]}" -gt 0 ]; then
-  run_bounded "vitest" "$step_timeout" "$track_a_log" \
+  track_a_ran=true
+  run_bounded "vitest" "$track_a_log" \
     bash -c 'cd "$1" && shift && exec env "$@"' _ "$work/repo" \
     -u CI -u TELAR_SEAT -u TELAR_INSTANCE "${scrub_github_env[@]}" TELAR_BIN="$bin" \
-    pnpm exec vitest run "${test_paths[@]}" &
-  track_a_pid=$!
+    pnpm exec vitest run "${test_paths[@]}" || track_a_status=$?
 elif [ "$has_test_compat" = true ]; then
-  run_bounded "test:compat" "$step_timeout" "$track_a_log" \
+  track_a_ran=true
+  run_bounded "test:compat" "$track_a_log" \
     bash -c 'cd "$1" && shift && exec env "$@"' _ "$work/repo" \
     -u CI -u TELAR_SEAT -u TELAR_INSTANCE "${scrub_github_env[@]}" TELAR_BIN="$bin" \
-    pnpm run test:compat &
-  track_a_pid=$!
+    pnpm run test:compat || track_a_status=$?
 elif [ "$has_vitest" = true ]; then
-  run_bounded "vitest" "$step_timeout" "$track_a_log" \
+  track_a_ran=true
+  run_bounded "vitest" "$track_a_log" \
     bash -c 'cd "$1" && shift && exec env "$@"' _ "$work/repo" \
     -u CI -u TELAR_SEAT -u TELAR_INSTANCE "${scrub_github_env[@]}" TELAR_BIN="$bin" \
-    pnpm exec vitest run &
-  track_a_pid=$!
+    pnpm exec vitest run || track_a_status=$?
 elif [ "$has_pkg_test" = true ]; then
-  run_bounded "test" "$step_timeout" "$track_a_log" \
+  track_a_ran=true
+  run_bounded "test" "$track_a_log" \
     bash -c 'cd "$1" && shift && exec env "$@"' _ "$work/repo" \
     -u CI -u TELAR_SEAT -u TELAR_INSTANCE "${scrub_github_env[@]}" TELAR_BIN="$bin" \
-    pnpm test &
-  track_a_pid=$!
+    pnpm test || track_a_status=$?
+fi
+
+if [ "$track_a_status" -eq 124 ]; then
+  exit 1
 fi
 
 if [ -f "$work/repo/installation/telar.config.ts" ] || [ -f "$work/repo/installation/installation.mjs" ]; then
-  run_bounded "scenarios" "$step_timeout" "$track_b_log" \
+  track_b_ran=true
+  run_bounded "scenarios" "$track_b_log" \
     bash -c 'cd "$1" && shift && exec env "$@"' _ "$work/repo/installation" \
     -u CI -u TELAR_SEAT -u TELAR_INSTANCE \
     "${scrub_github_env[@]}" \
@@ -369,42 +398,26 @@ if [ -f "$work/repo/installation/telar.config.ts" ] || [ -f "$work/repo/installa
     XDG_DATA_HOME="$work/xdg-data" \
     XDG_CACHE_HOME="$work/xdg-cache" \
     TELAR_BIN="$bin" \
-    "$bin" test &
-  track_b_pid=$!
+    "$bin" test || track_b_status=$?
 fi
 
-if [ -z "$track_a_pid" ] && [ -z "$track_b_pid" ]; then
+if [ "$track_a_ran" = false ] && [ "$track_b_ran" = false ]; then
   echo "check-installation-compat: $source_label has no runnable test suite" >&2
   exit 1
 fi
 
-track_a_status=0
-if [ -n "$track_a_pid" ]; then
-  wait "$track_a_pid" || track_a_status=$?
-fi
-track_b_status=0
-if [ -n "$track_b_pid" ]; then
-  wait "$track_b_pid" || track_b_status=$?
-fi
-
-timed_out=false
 test_status=0
-if [ "$track_a_status" -eq 124 ]; then
-  timed_out=true
-elif [ "$track_a_status" -ne 0 ]; then
+if [ "$track_a_status" -ne 0 ]; then
   cat "$track_a_log" >&2
   test_status="$track_a_status"
 fi
 if [ "$track_b_status" -eq 124 ]; then
-  timed_out=true
+  exit 1
 elif [ "$track_b_status" -ne 0 ]; then
   cat "$track_b_log" >&2
   if [ "$test_status" -eq 0 ]; then
     test_status="$track_b_status"
   fi
-fi
-if [ "$timed_out" = true ]; then
-  exit 1
 fi
 if [ "$test_status" -ne 0 ]; then
   fail_compat test "$test_status"

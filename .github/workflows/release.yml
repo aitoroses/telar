@@ -37,6 +37,8 @@ jobs:
       ok: ${{ steps.check.outputs.ok }}
       sha: ${{ steps.check.outputs.sha }}
     steps:
+      - id: deadline
+        run: echo "epoch=$(($(date +%s) + 480))" >>"$GITHUB_OUTPUT"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
@@ -122,14 +124,24 @@ jobs:
       - if: steps.detect.outputs.run == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: check-guild
+          key: check-guild-opt1
       - name: Build telar
         if: steps.detect.outputs.run == 'true'
+        env:
+          CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+          DEADLINE: ${{ steps.deadline.outputs.epoch }}
         run: |
+          rem=$((DEADLINE - $(date +%s)))
+          if [ "$rem" -le 0 ]; then
+            msg='check-guild: timed out after 0s during slow step "build telar"'
+            echo "$msg" >&2
+            echo "$msg" >>"$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
           status=0
-          timeout --kill-after=10s 240s cargo build --locked -p telar-cli || status=$?
+          timeout --kill-after=10s "${rem}s" cargo build --locked -p telar-cli || status=$?
           if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
-            msg='check-guild: timed out after 240s during slow step "build telar"'
+            msg="check-guild: timed out after ${rem}s during slow step \"build telar\""
             echo "$msg" >&2
             echo "$msg" >>"$GITHUB_STEP_SUMMARY"
             exit 1
@@ -141,10 +153,11 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
+          DEADLINE: ${{ steps.deadline.outputs.epoch }}
         run: |
           checked_sha="$(git rev-parse HEAD)"
           if scripts/check-installation-compat.sh ./target/debug/telar --github aitoroses/telar-guild \
-            --step-timeout 180 \
+            --deadline "$DEADLINE" \
             --test-path modules/scenarios/tests \
             --test-path tests/consult-owner-told-proof.test.ts \
             --test-path tests/trail-seats.test.ts; then
