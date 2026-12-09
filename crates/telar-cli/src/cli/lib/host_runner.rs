@@ -1,6 +1,6 @@
 use super::config::{HostConfig, SeatingMode};
 use super::draft::{OpenedTrail, engine_err};
-use super::home::{InstallationHome, SeatRunnerRoute};
+use super::home::{InstallationHome, LegacyStuckNotice, SeatRunnerRoute};
 use super::host::{bind_configured_seat, is_manual_role};
 use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::RunnerRegistry;
@@ -25,10 +25,10 @@ use telar_core::world::{AllowedCommand, GrantIssuer, ManualClock, PowerKind};
 use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
 use telar_std::host::{
     RelayRefusal, RunnerReport, RunnerState, SeatAddress, SeatCli, SeatRef, SeatRunnerState,
-    SeatWork, StuckNotice, StuckNoticeToken, StuckTarget, ThreadSnapshot, ThreadStatus, Turn,
-    TurnOutcome, TurnPhase, TurnRecord, WakeFailure, WakeKind, decide_turn, hold_ref,
-    initial_turn_record, initial_wake_kind, record_report, record_turn_wake_failure, recorded_ref,
-    resolve_stuck_role, start_prompt, stuck_notice_rendered, turn_prompt,
+    SeatWork, StuckNotice, StuckNoticeToken, StuckReason, StuckTarget, ThreadSnapshot,
+    ThreadStatus, Turn, TurnOutcome, TurnPhase, TurnRecord, WakeFailure, WakeKind, decide_turn,
+    hold_ref, initial_turn_record, initial_wake_kind, record_report, record_turn_wake_failure,
+    recorded_ref, resolve_stuck_role, start_prompt, stuck_notice_rendered, turn_prompt,
 };
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -180,9 +180,48 @@ fn report_seat_notes(err: &mut impl Write, notes: &[String]) -> Result<(), Strin
 }
 
 struct PendingStuckNotice {
+    episode: String,
+    seat: String,
     seat_role: String,
-    token: StuckNoticeToken,
+    cases: Vec<String>,
+    reason: StuckReason,
     last_reply: Option<String>,
+}
+
+impl PendingStuckNotice {
+    fn from_token(seat_role: String, token: &StuckNoticeToken, last_reply: Option<String>) -> Self {
+        Self {
+            episode: token.episode().to_owned(),
+            seat: token.seat().to_owned(),
+            seat_role,
+            cases: token.cases().to_vec(),
+            reason: token.reason().clone(),
+            last_reply,
+        }
+    }
+
+    fn from_legacy(legacy: LegacyStuckNotice) -> Self {
+        Self {
+            episode: legacy.episode,
+            seat: legacy.seat,
+            seat_role: legacy.role,
+            cases: legacy.cases,
+            reason: legacy.reason,
+            last_reply: legacy.last_reply,
+        }
+    }
+
+    fn to_notice(&self, target: StuckTarget) -> StuckNotice {
+        StuckNotice {
+            episode: self.episode.clone(),
+            seat: self.seat.clone(),
+            role: self.seat_role.clone(),
+            cases: self.cases.clone(),
+            reason: self.reason.clone(),
+            last_reply: self.last_reply.clone(),
+            target,
+        }
+    }
 }
 
 pub(super) fn run_seat_turn_pass(
@@ -235,8 +274,9 @@ pub(super) fn run_seat_turn_pass(
             }
         }
     }
+    let migrated = migrate_legacy_stuck_notices(config, home, (trail, err));
     let flushed = flush_pending_stuck_notices(config, home, (trail, err), &pending_notices);
-    pass_err.map_or(flushed, Err)
+    pass_err.map_or_else(|| migrated.and(flushed), Err)
 }
 
 fn record_on_trail(ctx: &mut SeatPassCtx<'_>, report: &RunnerReport) -> Result<(), String> {
@@ -682,24 +722,37 @@ fn sync_and_refresh_seat(ctx: &mut SeatPassCtx<'_>) -> Result<bool, String> {
     Ok(true)
 }
 
+fn reset_wake_failed_turn(home: &InstallationHome, seat: &str) -> Result<(), String> {
+    if home
+        .read_turn(seat)?
+        .is_some_and(|rec| rec.phase == TurnPhase::WakeFailed)
+    {
+        home.remove_turn(seat)?;
+    }
+    Ok(())
+}
+
 fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
     let (config, home) = (ctx.config, ctx.home);
     let mut state = read_seat_state(home, &ctx.seat.id)?;
     let Some(ref_id) = seat_ref(ctx, &mut state)? else {
         return wake_initial_seat(ctx, &mut state);
     };
-    let polled = ctx
-        .registry
-        .poll(
-            &ctx.trail.engine,
-            &ctx.seat.id,
-            ctx.runner_id,
-            &PollRequest {
-                runner_ref: &ref_id,
-                options: ctx.options,
-            },
-        )
-        .map_err(SeatPassError::Runner)?;
+    let polled = match ctx.registry.poll(
+        &ctx.trail.engine,
+        &ctx.seat.id,
+        ctx.runner_id,
+        &PollRequest {
+            runner_ref: &ref_id,
+            options: ctx.options,
+        },
+    ) {
+        Ok(polled) => polled,
+        Err(err) => {
+            reset_wake_failed_turn(home, &ctx.seat.id)?;
+            return Err(SeatPassError::Runner(err));
+        }
+    };
     record_on_trail(ctx, &polled)?;
     if state.apply_poll(&polled) {
         return end_polled_seat(ctx, &ref_id, &mut state);
@@ -743,11 +796,11 @@ fn handle_wake_failure(
         return Err(SeatPassError::Runner(error.to_owned()));
     }
     if let Some(token) = notice {
-        ctx.pending_notices.push(PendingStuckNotice {
-            seat_role: ctx.seat.role.clone(),
-            token,
+        ctx.pending_notices.push(PendingStuckNotice::from_token(
+            ctx.seat.role.clone(),
+            &token,
             last_reply,
-        });
+        ));
     }
     Err(SeatPassError::StuckWake)
 }
@@ -773,11 +826,11 @@ fn apply_pass_outcome(
         TurnOutcome::MarkStuck { record, notice } => {
             ctx.home.write_turn(&record)?;
             if let Some(token) = notice {
-                ctx.pending_notices.push(PendingStuckNotice {
-                    seat_role: ctx.seat.role.clone(),
-                    token,
-                    last_reply: state.last_reply.clone(),
-                });
+                ctx.pending_notices.push(PendingStuckNotice::from_token(
+                    ctx.seat.role.clone(),
+                    &token,
+                    state.last_reply.clone(),
+                ));
             }
             Ok(())
         }
@@ -801,6 +854,7 @@ fn execute_followup_wake(
     (kind, digest, mut record): (WakeKind, String, TurnRecord),
 ) -> Result<(), SeatPassError> {
     let Some(turn) = build_seat_turn(ctx, digest.clone())? else {
+        reset_wake_failed_turn(ctx.home, &ctx.seat.id)?;
         return Ok(());
     };
     let prompt = build_followup_prompt(ctx, kind, &digest)?;
@@ -893,6 +947,7 @@ fn wake_initial_seat(
         return Ok(());
     }
     let Some(turn) = build_seat_turn(ctx, digest.clone())? else {
+        reset_wake_failed_turn(ctx.home, &ctx.seat.id)?;
         return Ok(());
     };
     let prompt = build_initial_prompt(ctx, &digest)?;
@@ -1048,6 +1103,60 @@ fn find_escalation_case(
     None
 }
 
+fn has_unread_stuck_notice(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    seat: &str,
+    open_cases: &[CaseId],
+) -> bool {
+    let Ok(seat_id) = SeatId::new(seat) else {
+        return false;
+    };
+    engine.seat_messages(&seat_id).iter().any(|msg| {
+        msg.message_kind.as_str() == "stuck-notice"
+            && msg.is_unread()
+            && open_cases.contains(&msg.case_id)
+    })
+}
+
+fn migrate_legacy_stuck_notices(
+    config: &HostConfig,
+    home: &InstallationHome,
+    (trail, err): (&mut OpenedTrail, &mut impl Write),
+) -> Result<(), String> {
+    let legacy = home.read_legacy_stuck_notices()?;
+    if legacy.is_empty() {
+        return Ok(());
+    }
+    trail.sync_from_store(slice::from_ref(config.spec.cases()))?;
+    for (key, row) in legacy {
+        let still_stuck = SeatId::new(&row.seat).is_ok_and(|sid| {
+            trail
+                .engine
+                .seats()
+                .get(&sid)
+                .and_then(SeatRecord::as_active)
+                .is_some()
+        }) && home.read_turn(&row.seat)?.is_some_and(|rec| {
+            rec.phase == TurnPhase::Stuck
+                && rec.notified_episode.as_deref() == Some(row.episode.as_str())
+        });
+        if !still_stuck {
+            home.clear_stuck_notice(&key)?;
+            continue;
+        }
+        let pending = PendingStuckNotice::from_legacy(row);
+        if let Some(notice) = deliver_stuck_notice(config, home, (trail, err), &pending)? {
+            if key != notice.seat {
+                home.clear_stuck_notice(&key)?;
+            }
+            writeln!(err, "{}", format_stuck_notice_line(&notice)).map_err(|e| e.to_string())?;
+        } else {
+            home.clear_stuck_notice(&key)?;
+        }
+    }
+    Ok(())
+}
+
 fn flush_pending_stuck_notices(
     config: &HostConfig,
     home: &InstallationHome,
@@ -1066,48 +1175,77 @@ fn flush_pending_stuck_notices(
     Ok(())
 }
 
+fn try_deliver_notice_to_role(
+    (config, home): (&HostConfig, &InstallationHome),
+    (trail, err): (&mut OpenedTrail, &mut impl Write),
+    item: &PendingStuckNotice,
+    open_cases: &[CaseId],
+    role: String,
+) -> Result<Option<StuckNotice>, String> {
+    let Ok(role_name) = RoleName::new(&role) else {
+        return Ok(None);
+    };
+    let Some(case_id) = find_escalation_case(&trail.engine, &role_name, open_cases) else {
+        return Ok(None);
+    };
+    let notice = item.to_notice(StuckTarget::Role { role });
+    if deliver_notice_message(
+        (config, home),
+        (trail, err),
+        item,
+        (&case_id, &role_name),
+        &notice,
+    )? {
+        home.record_stuck_notice(&notice)?;
+        return Ok(Some(notice));
+    }
+    Ok(None)
+}
+
 fn deliver_stuck_notice(
     config: &HostConfig,
     home: &InstallationHome,
     (trail, err): (&mut OpenedTrail, &mut impl Write),
     item: &PendingStuckNotice,
 ) -> Result<Option<StuckNotice>, String> {
-    let open_cases = open_stuck_cases(&trail.engine, item.token.cases());
+    let open_cases = open_stuck_cases(&trail.engine, &item.cases);
     if open_cases.is_empty() {
         return Ok(None);
     }
-    let candidates = stuck_candidate_roles(config, &trail.engine, &item.seat_role);
-    for role in candidates {
-        let Ok(role_name) = RoleName::new(&role) else {
-            continue;
-        };
-        let Some(case_id) = find_escalation_case(&trail.engine, &role_name, &open_cases) else {
-            continue;
-        };
-        let notice = item.token.clone().into_notice(
-            item.seat_role.clone(),
-            item.last_reply.clone(),
-            StuckTarget::Role { role },
-        );
-        if deliver_notice_message(
-            (config, home),
-            (trail, err),
-            &item.token,
-            (&case_id, &role_name),
-            &notice,
-        )? {
-            home.record_stuck_notice(&notice)?;
+    for role in stuck_candidate_roles(config, &trail.engine, &item.seat_role) {
+        if let Some(notice) =
+            try_deliver_notice_to_role((config, home), (trail, err), item, &open_cases, role)?
+        {
             return Ok(Some(notice));
         }
     }
-    Ok(None)
+    if has_unread_stuck_notice(&trail.engine, &item.seat, &open_cases) {
+        return Ok(None);
+    }
+    let Some(notice) = try_deliver_notice_to_role(
+        (config, home),
+        (trail, err),
+        item,
+        &open_cases,
+        item.seat_role.clone(),
+    )?
+    else {
+        return Ok(None);
+    };
+    writeln!(
+        err,
+        "NOTE: no other eligible role for stuck seat {}; delivered stuck notice to its own role {}",
+        item.seat, item.seat_role
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(Some(notice))
 }
 
-fn stuck_notice_payload(token: &StuckNoticeToken, notice: &StuckNotice) -> DataMap {
+fn stuck_notice_payload(item: &PendingStuckNotice, notice: &StuckNotice) -> DataMap {
     let mut payload = DataMap::new();
     payload.insert(
         String::from("episode"),
-        ExactJson::String(token.episode().to_owned()),
+        ExactJson::String(item.episode.clone()),
     );
     payload.insert(String::from("seat"), ExactJson::String(notice.seat.clone()));
     payload.insert(String::from("role"), ExactJson::String(notice.role.clone()));
@@ -1218,7 +1356,7 @@ fn deliver_notice_in_tx(
 fn deliver_notice_message(
     (config, home): (&HostConfig, &InstallationHome),
     (trail, err): (&mut OpenedTrail, &mut impl Write),
-    token: &StuckNoticeToken,
+    item: &PendingStuckNotice,
     (case_id, to_role): (&CaseId, &RoleName),
     notice: &StuckNotice,
 ) -> Result<bool, String> {
@@ -1228,7 +1366,7 @@ fn deliver_notice_message(
         case_id: case_id.clone(),
         to_role: to_role.clone(),
         message_kind,
-        payload: stuck_notice_payload(token, notice),
+        payload: stuck_notice_payload(item, notice),
         rendered: stuck_notice_rendered(notice),
     };
     trail.begin_write()?;
@@ -1450,6 +1588,53 @@ fn write_seat_state(
         .map_err(|e| format!("STATE_ERROR: {e}"))
 }
 
+fn is_self_stuck_notice(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    msg: &SeatMessage,
+    seat: &str,
+) -> bool {
+    if msg.message_kind.as_str() != "stuck-notice" {
+        return false;
+    }
+    let Ok(entries) = engine.store().read_case(&msg.case_id) else {
+        return false;
+    };
+    entries.into_iter().any(|stored| {
+        stored.id.as_str() == msg.message.as_str()
+            && stored.check().is_ok_and(|entry| {
+                matches!(
+                    entry.fact(),
+                    Fact::MessageRecorded { payload, .. }
+                        if matches!(
+                            payload.get("seat"),
+                            Some(ExactJson::String(target_seat)) if target_seat == seat
+                        )
+                )
+            })
+    })
+}
+
+fn collect_unread_work(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    seat: &str,
+    messages: &[SeatMessage],
+    cases: &mut BTreeSet<CaseId>,
+) -> (Vec<ExactJson>, Vec<UnreadLine>) {
+    let mut unread_items = Vec::new();
+    let mut unread_lines = Vec::new();
+    for msg in messages {
+        if let SeatDelivery::Delivered { rendered, read } = &msg.delivery
+            && !read
+            && !is_self_stuck_notice(engine, msg, seat)
+        {
+            cases.insert(msg.case_id.clone());
+            unread_items.push(unread_exact_json(msg, rendered));
+            unread_lines.push(format_unread_line(msg, rendered));
+        }
+    }
+    (unread_items, unread_lines)
+}
+
 pub(super) fn build_seat_work(
     engine: &Engine<SqliteTrailStore, ManualClock>,
     seat: &str,
@@ -1474,17 +1659,7 @@ pub(super) fn build_seat_work(
         debt_lines.push(describe_debt(debt));
         wake_debts.push(wake_debt_json(debt));
     }
-    let mut unread_items = Vec::new();
-    let mut unread_lines = Vec::new();
-    for msg in messages {
-        if let SeatDelivery::Delivered { rendered, read } = &msg.delivery
-            && !read
-        {
-            cases.insert(msg.case_id.clone());
-            unread_items.push(unread_exact_json(msg, rendered));
-            unread_lines.push(format_unread_line(msg, rendered));
-        }
-    }
+    let (unread_items, unread_lines) = collect_unread_work(engine, seat, messages, &mut cases);
     let standing_only = !debt_items.is_empty()
         && unread_items.is_empty()
         && standing_debts.len() == debt_items.len();

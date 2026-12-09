@@ -549,7 +549,9 @@ fn decide_busy(
     work: &SeatWork,
     thread: &ThreadSnapshot,
 ) -> Result<TurnOutcome, HostStdError> {
-    if !work.has_work() && prev.is_some_and(|p| p.phase != TurnPhase::Clear) {
+    if (!work.has_work() && prev.is_some_and(|p| p.phase != TurnPhase::Clear))
+        || prev.is_some_and(|p| p.phase == TurnPhase::WakeFailed)
+    {
         let record = make_record(
             (work, Vec::new()),
             thread,

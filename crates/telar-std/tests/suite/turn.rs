@@ -339,6 +339,35 @@ mod tests {
     }
 
     #[test]
+    fn wake_failure_busy_pass_resets_consecutive_failure_streak() {
+        let work = work_with_debt("d1");
+        let cases = vec![String::from("c-000001")];
+        let first = fail_wake(None, &work, "timeout");
+        assert_eq!(first.record.phase, TurnPhase::WakeFailed);
+        assert!(first.notice.is_none());
+
+        let TurnOutcome::RecordOnly { record: reset } =
+            decide_turn(Some(&first.record), &work, cases.clone(), &busy("turn:0")).unwrap()
+        else {
+            panic!("expected RecordOnly Clear on busy pass after WakeFailed");
+        };
+        assert_eq!(reset.phase, TurnPhase::Clear);
+        assert!(reset.reason.is_none());
+        assert_eq!(
+            decide_turn(Some(&reset), &work, cases, &busy("turn:0")).unwrap(),
+            TurnOutcome::SkipBusy
+        );
+
+        let after_busy = fail_wake(Some(&reset), &work, "timeout");
+        assert_eq!(after_busy.record.phase, TurnPhase::WakeFailed);
+        assert!(after_busy.notice.is_none());
+
+        let stuck = fail_wake(Some(&after_busy.record), &work, "timeout");
+        assert_eq!(stuck.record.phase, TurnPhase::Stuck);
+        assert!(stuck.notice.is_some());
+    }
+
+    #[test]
     fn stuck_second_pass_same_episode_raises_no_second_notice() {
         let work = work_with_debt("d1");
         let cases = vec![String::from("c-000001")];

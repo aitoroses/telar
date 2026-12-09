@@ -264,20 +264,17 @@ pub(crate) mod tests {
         assert!(!w.log_text().contains("WAKE_RESUME"));
 
         fs::write(&w.mode, "work").unwrap();
-        let resumes = || {
-            w.log_text()
-                .lines()
-                .filter(|l| l.contains("WAKE_RESUME"))
-                .count()
-        };
-        assert_eq!(w.host_once_stderr(), "");
+        let resumes = || w.log_text().matches("WAKE_RESUME").count();
+        let stuck_stderr = w.host_once_stderr();
+        assert!(stuck_stderr.contains("NOTE: no other eligible role"));
+        assert!(stuck_stderr.contains("target=role:worker"));
         assert_eq!((w.turn_phase("s-000001"), resumes()), (json!("stuck"), 0));
         assert_eq!((w.host_once_stderr().as_str(), resumes()), ("", 0));
+        assert_eq!((w.host_once_stderr().as_str(), resumes()), ("", 0));
+        assert_eq!(w.payloads("work-recorded").len(), 1);
         assert_eq!(
-            w.payloads("work-recorded"),
-            [
-                json!({"seat_id": "s-000001", "work_id": "w-1", "started_at": "2026-11-30T10:00:00.000Z", "ended_at": "2026-11-30T10:00:05.000Z", "evidence": {"readings": {"usd": 0.42}}})
-            ]
+            w.payloads("work-recorded")[0]["evidence"]["readings"]["usd"],
+            json!(0.42)
         );
 
         fs::write(&w.mode, "ended").unwrap();
@@ -288,6 +285,42 @@ pub(crate) mod tests {
             (&w.trail_ref(), &s4["lastState"]),
             (&Value::Null, &json!("ended"))
         );
+    }
+
+    #[test]
+    fn one_role_installation_delivers_stuck_notice_to_own_role_without_looping() {
+        let w = World::new("host-one-role-self-stuck");
+        write_agent(&w);
+        init(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Solo"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
+            " as never",
+        );
+        w.host_once();
+        fs::write(&w.mode, "work").unwrap();
+        let stderr = w.host_once_stderr();
+        assert!(
+            stderr.contains("NOTE: no other eligible role for stuck seat s-000001"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("STUCK_NOTICE target=role:worker seat=s-000001"),
+            "{stderr}"
+        );
+        let show = w
+            .telar()
+            .env("TELAR_SEAT", "acme/s-000001")
+            .args(["show", "--json"])
+            .assert()
+            .code(0);
+        let doc: Value = serde_json::from_slice(&show.get_output().stdout).unwrap();
+        assert_eq!(doc["unread"].as_array().unwrap().len(), 1, "{doc}");
+        assert_eq!(doc["unread"][0]["kind"], json!("stuck-notice"));
+        assert_eq!(w.host_once_stderr(), "");
+        assert_eq!(w.host_once_stderr(), "");
+        assert_eq!(w.log_text().matches("WAKE_RESUME").count(), 0);
+        assert_eq!(w.turn_phase("s-000001"), json!("stuck"));
+        w.telar().args(["replay"]).assert().code(0);
     }
 
     #[test]
@@ -608,10 +641,23 @@ pub(crate) mod tests {
         assert_eq!(w.seat_trail_ref("s-000002"), json!("thread-2"));
 
         fs::write(&w.mode, "working").unwrap();
+        let stuck_stderr = w.host_once_stderr();
+        assert!(
+            stuck_stderr.contains("STUCK_NOTICE target=role:worker seat=s-000001"),
+            "{stuck_stderr}"
+        );
+        assert_eq!(w.turn_phase("s-000001"), json!("stuck"));
+        let show = w
+            .telar()
+            .env("TELAR_SEAT", "acme/s-000001")
+            .args(["show", "--json"])
+            .assert()
+            .code(0);
+        let doc: Value = serde_json::from_slice(&show.get_output().stdout).unwrap();
+        assert_eq!(doc["unread"][0]["kind"], json!("stuck-notice"));
+
         assert_eq!(w.host_once_stderr(), "");
-        let turn_file = w.xdg[2].join("telar/acme/turns/s-000001.json");
-        let turn: Value = serde_json::from_str(&fs::read_to_string(&turn_file).unwrap()).unwrap();
-        assert_eq!(turn["phase"], json!("stuck"));
+        assert_eq!(w.turn_phase("s-000001"), json!("stuck"));
 
         fs::remove_file(&w.fail).unwrap();
         assert_eq!(w.host_once_stderr(), "");

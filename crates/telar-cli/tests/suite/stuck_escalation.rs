@@ -1014,4 +1014,92 @@ mod tests {
         world.read_message("s-000002", &msg_id);
         world.telar().args(["replay"]).assert().code(0);
     }
+
+    fn seed_legacy_user_notice(world: &StuckWorld, seat: &str, episode: &str, extra_bad: &Value) {
+        let mut map = serde_json::Map::new();
+        map.insert(
+            seat.to_owned(),
+            json!({
+                "episode": episode,
+                "seat": seat,
+                "role": "worker",
+                "cases": ["c-000001"],
+                "reason": { "kind": "ended-idle-without-acting" },
+                "lastReply": "legacy local reply",
+                "target": { "kind": "user" }
+            }),
+        );
+        if let Some(obj) = extra_bad.as_object() {
+            for (k, v) in obj {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+        let path = world.xdg[2].join("telar/acme/stuck-notices.json");
+        fs::write(path, serde_json::to_string_pretty(&map).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn legacy_user_target_notice_migrates_on_host_pass_and_clears_without_error() {
+        let world = setup_world_cases(
+            "legacy-user-notice-migrate",
+            "",
+            r#"{ kind: "open", protocol: "work", data: { title: "Upgrade" } }"#,
+        );
+        assert_eq!(world.host_once_stderr(), "");
+        fs::write(&world.mode, "idle").unwrap();
+        assert!(world.host_once_stderr().contains("target=role:user"));
+        let episode = world.turn_state("s-000001")["notifiedEpisode"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        seed_legacy_user_notice(
+            &world,
+            "s-000001",
+            &episode,
+            &json!({ "s-000099": { "broken": true } }),
+        );
+
+        let migrated = world.host_once_stderr();
+        assert!(
+            migrated.contains("STUCK_NOTICE target=role:user"),
+            "{migrated}"
+        );
+        assert_eq!(
+            world.stuck_notices()["s-000001"]["target"],
+            json!({ "kind": "role", "role": "user" })
+        );
+        assert!(world.stuck_notices().get("s-000099").is_none());
+        assert_eq!(world.host_once_stderr(), "");
+        assert!(
+            world
+                .bare_show_text()
+                .contains("Last reply: legacy local reply")
+        );
+
+        seed_legacy_user_notice(&world, "s-000001", &episode, &json!({}));
+        world.answer_empty("s-000001", "c-000001");
+        assert_eq!(world.host_once_stderr(), "");
+        assert_eq!(world.stuck_notices(), json!({}));
+        world.telar().args(["replay"]).assert().code(0);
+    }
+
+    #[test]
+    fn legacy_user_target_notice_allows_retire_without_error() {
+        let world = setup_world_cases(
+            "legacy-user-notice-retire",
+            "",
+            r#"{ kind: "open", protocol: "work", data: { title: "Retire" } }"#,
+        );
+        assert_eq!(world.host_once_stderr(), "");
+        fs::write(&world.mode, "idle").unwrap();
+        assert!(world.host_once_stderr().contains("target=role:user"));
+        let episode = world.turn_state("s-000001")["notifiedEpisode"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        seed_legacy_user_notice(&world, "s-000001", &episode, &json!({}));
+
+        world.telar().args(["retire", "acme"]).assert().code(0);
+        assert_eq!(world.stuck_notices(), json!({}));
+    }
 }

@@ -2444,6 +2444,44 @@ export default {{
     }
 
     #[test]
+    fn busy_pass_between_identical_wake_failures_resets_consecutive_streak() {
+        let world = FakeWorld::new("host-busy-breaks-wake-fail-streak");
+        let spawn_fail = world.root.join("spawn-fail");
+        let tell_fail = world.root.join("tell-fail");
+        let runner_bin = write_failing_runner(&world, &spawn_fail, &tell_fail);
+        let check_bin = write_fake_checker(&world);
+        write_runner_config_with_user(&world, &runner_bin, &check_bin);
+
+        assert_eq!(run_host_once_stderr(&world), "");
+        answer_empty(&world, "acme/s-000001", "c-000001");
+        set_fake_thread(&world, "idle", 1);
+        assert_eq!(run_host_once_stderr(&world), "");
+
+        fs::write(&world.check_file, "world.reopen").unwrap();
+        fs::write(&tell_fail, "intermittent tell timeout").unwrap();
+        let f1 = run_host_once_stderr(&world);
+        assert!(f1.contains("intermittent tell timeout") && !f1.contains("STUCK_NOTICE"));
+        assert_eq!(world.host_show()["stuckSeats"], json!([]));
+
+        set_fake_thread(&world, "active", 1);
+        assert_eq!(run_host_once_stderr(&world), "");
+        let turn: Value = serde_json::from_str(
+            &fs::read_to_string(world.xdg_state.join("telar/acme/turns/s-000001.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(turn["phase"], json!("clear"));
+
+        set_fake_thread(&world, "idle", 1);
+        let f2 = run_host_once_stderr(&world);
+        assert!(f2.contains("intermittent tell timeout") && !f2.contains("STUCK_NOTICE"));
+        assert_eq!(world.host_show()["stuckSeats"], json!([]));
+
+        let f3 = run_host_once_stderr(&world);
+        assert!(f3.contains("STUCK_NOTICE target=role:user "), "{f3}");
+        assert_eq!(world.host_show()["stuckSeats"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
     fn deterministic_initial_wake_failure_marks_seat_stuck_and_clears_when_work_clears() {
         let world = FakeWorld::new("host-initial-wake-fail-stuck");
         let spawn_fail = world.root.join("spawn-fail");

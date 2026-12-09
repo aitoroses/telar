@@ -16,8 +16,54 @@ use telar_core::protocol::{
 use telar_core::world::{GrantIssuer, PowerKind, TimestampMs};
 use telar_powers::clock::ClockPower;
 use telar_powers::files::{FileIdentity, FilesError, FilesPower, HeldLock};
-use telar_std::host::{SeatAddress, StuckNotice, TELAR_SEAT_ENV, TurnPhase, TurnRecord};
+use telar_std::host::{
+    SeatAddress, StuckNotice, StuckReason, TELAR_SEAT_ENV, TurnPhase, TurnRecord,
+};
 use telar_store::sqlite::{StoredNoticeReply, StuckNoticeReplyStore};
+
+const STUCK_NOTICES: &str = "stuck-notices.json";
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct LegacyStuckNotice {
+    pub episode: String,
+    pub seat: String,
+    pub role: String,
+    pub cases: Vec<String>,
+    pub reason: StuckReason,
+    #[serde(default)]
+    pub last_reply: Option<String>,
+}
+
+pub(super) type LegacyNoticeRows = Vec<(String, LegacyStuckNotice)>;
+
+enum StoredNoticeRow {
+    Current,
+    Legacy(LegacyStuckNotice),
+}
+
+struct LoadedStuckNotices {
+    raw: BTreeMap<String, Value>,
+    legacy: LegacyNoticeRows,
+    dropped_invalid: bool,
+}
+
+fn parse_stuck_notice_row(val: &Value) -> Option<StoredNoticeRow> {
+    if serde_json::from_value::<StuckNotice>(val.clone()).is_ok() {
+        return Some(StoredNoticeRow::Current);
+    }
+    if val
+        .get("target")
+        .and_then(|t| t.get("kind"))
+        .and_then(Value::as_str)
+        == Some("user")
+    {
+        return serde_json::from_value::<LegacyStuckNotice>(val.clone())
+            .ok()
+            .map(StoredNoticeRow::Legacy);
+    }
+    None
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ErrorRecord {
@@ -574,16 +620,52 @@ impl InstallationHome {
         Ok(())
     }
 
+    fn load_stuck_notices(&self) -> Result<LoadedStuckNotices, String> {
+        let map: BTreeMap<String, Value> = self.read_state_map(STUCK_NOTICES)?;
+        let mut raw = BTreeMap::new();
+        let mut legacy = Vec::new();
+        let mut dropped_invalid = false;
+        for (key, val) in map {
+            match parse_stuck_notice_row(&val) {
+                Some(StoredNoticeRow::Current) => {
+                    raw.insert(key, val);
+                }
+                Some(StoredNoticeRow::Legacy(entry)) => {
+                    legacy.push((key.clone(), entry));
+                    raw.insert(key, val);
+                }
+                None => {
+                    dropped_invalid = true;
+                }
+            }
+        }
+        Ok(LoadedStuckNotices {
+            raw,
+            legacy,
+            dropped_invalid,
+        })
+    }
+
+    pub(super) fn read_legacy_stuck_notices(&self) -> Result<LegacyNoticeRows, String> {
+        let loaded = self.load_stuck_notices()?;
+        if loaded.dropped_invalid {
+            self.write_state_map(STUCK_NOTICES, &loaded.raw)?;
+        }
+        Ok(loaded.legacy)
+    }
+
     pub(super) fn record_stuck_notice(&self, notice: &StuckNotice) -> Result<(), String> {
-        let mut map: BTreeMap<String, StuckNotice> = self.read_state_map("stuck-notices.json")?;
-        map.insert(notice.seat.clone(), notice.clone());
-        self.write_state_map("stuck-notices.json", &map)
+        let mut loaded = self.load_stuck_notices()?;
+        let val = serde_json::to_value(notice).map_err(|e| e.to_string())?;
+        loaded.raw.insert(notice.seat.clone(), val);
+        self.write_state_map(STUCK_NOTICES, &loaded.raw)
     }
 
     pub(super) fn clear_stuck_notice(&self, seat: &str) -> Result<(), String> {
-        let mut map: BTreeMap<String, StuckNotice> = self.read_state_map("stuck-notices.json")?;
-        if map.remove(seat).is_some() {
-            self.write_state_map("stuck-notices.json", &map)?;
+        let mut loaded = self.load_stuck_notices()?;
+        let removed = loaded.raw.remove(seat).is_some();
+        if removed || loaded.dropped_invalid {
+            self.write_state_map(STUCK_NOTICES, &loaded.raw)?;
         }
         Ok(())
     }
