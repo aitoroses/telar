@@ -871,20 +871,20 @@ Frozen authoring reference `{ kind: "answer-ref", name }` for field `name` of th
 ### `AnyArgRef`
 
 ```ts
-import type { AnswerRef, AnyArgRef, CauseRef, FieldRef, LiteralRef, SeatRef } from "telar/spec";
-type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AnyArgRef, FieldRef | AnswerRef | SeatRef | CauseRef | LiteralRef> = true;
+import type { AnswerRef, AnyArgRef, CauseRef, CurrentCaseRef, FieldRef, LiteralRef, SeatRef } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AnyArgRef, FieldRef | AnswerRef | SeatRef | CauseRef | CurrentCaseRef | LiteralRef> = true;
 ```
 
-Union of all five authoring value-ref ASTs ([`FieldRef`](#fieldref), [`AnswerRef`](#answerref), [`SeatRef`](#seatref), [`CauseRef`](#causeref), [`LiteralRef`](#literalref)) lowered into compiled wire `ArgValue` expressions by [`compile`](spec-core.md#compile). See [Effect](../learn/02-protocols-and-needs.md#effect).
+Union of all six authoring value-ref ASTs ([`FieldRef`](#fieldref), [`AnswerRef`](#answerref), [`SeatRef`](#seatref), [`CauseRef`](#causeref), [`CurrentCaseRef`](#currentcaseref), [`LiteralRef`](#literalref)) lowered into compiled wire `ArgValue` expressions by [`compile`](spec-core.md#compile). See [Effect](../learn/02-protocols-and-needs.md#effect).
 
 ### `ArgInput`
 
 ```ts
-import type { AnswerRef, ArgInput, CauseRef, FieldRef, LiteralRef, SeatRef } from "telar/spec";
-type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ArgInput<string>, FieldRef<string, string> | FieldRef<string, string | undefined> | AnswerRef<string> | AnswerRef | SeatRef | CauseRef | LiteralRef | string> = true;
+import type { AnswerRef, ArgInput, CauseRef, CurrentCaseRef, FieldRef, LiteralRef, SeatRef } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ArgInput<string>, FieldRef<string, string> | FieldRef<string, string | undefined> | AnswerRef<string> | AnswerRef | SeatRef | CauseRef | CurrentCaseRef | LiteralRef | string> = true;
 ```
 
-Value accepted for one check, action, message, or effect argument of type `T`. TypeScript constrains only [`FieldRef`](#fieldref) (`FieldRef<string, T>` or `FieldRef<string, T | undefined>`) and the direct JSON branch (`NonNullable<T>` only when `NonNullable<T> extends JsonValue`, rejecting a direct `null` even for `ArgInput<string | null>`). Bare [`AnswerRef`](#answerref), [`SeatRef`](#seatref), [`CauseRef`](#causeref), and [`LiteralRef`](#literalref) are unconstrained by `T` at compile time (for example `literal(42)` or `literal(null)` is accepted as `ArgInput<string>`), regardless of what the resolved argument must satisfy at runtime. See [Effect](../learn/02-protocols-and-needs.md#effect).
+Value accepted for one check, action, message, or effect argument of type `T`. TypeScript constrains only [`FieldRef`](#fieldref) (`FieldRef<string, T>` or `FieldRef<string, T | undefined>`) and the direct JSON branch (`NonNullable<T>` only when `NonNullable<T> extends JsonValue`, rejecting a direct `null` even for `ArgInput<string | null>`). Bare [`AnswerRef`](#answerref), [`SeatRef`](#seatref), [`CauseRef`](#causeref), [`CurrentCaseRef`](#currentcaseref), and [`LiteralRef`](#literalref) are unconstrained by `T` at compile time (for example `literal(42)` or `literal(null)` is accepted as `ArgInput<string>`), regardless of what the resolved argument must satisfy at runtime. See [Effect](../learn/02-protocols-and-needs.md#effect).
 
 ### `ArgMapInput`
 
@@ -903,6 +903,15 @@ type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 
 ```
 
 Frozen authoring reference `{ kind: "cause-ref", part: "fact" }` for the causing trail fact id; see [`cause`](spec-schema.md#cause) for the `cause.fact` handle and compiled wire mapping. See [Trail](../learn/01-why-telar.md#trail).
+
+### `CurrentCaseRef`
+
+```ts
+import type { CurrentCaseRef } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: [Eq<keyof CurrentCaseRef & string, "kind" | "part">, Eq<Pick<CurrentCaseRef, "kind" | "part">, { readonly kind: "case-ref"; readonly part: "id" }>, Eq<{ readonly kind: "case-ref"; readonly part: "id" } extends CurrentCaseRef ? true : false, false>] = [true, true, true];
+```
+
+Opaque frozen authoring reference for the id of the running case, branded with a private symbol so unbranded `{ kind: "case-ref", part: "id" }` objects do not satisfy `CurrentCaseRef` and remain JSON literals; see [`currentCase`](spec-schema.md#currentcase) for the `currentCase.id` handle and compiled wire mapping. See [Case](../learn/01-why-telar.md#case).
 
 ### `EngineByFieldOpts`
 

@@ -151,6 +151,16 @@ cause satisfies { readonly fact: CauseRef };
 
 Frozen handle (`cause.fact` -> `{ $cause: "fact" }`) reading the id of the [trail](../learn/01-why-telar.md#trail) fact that triggered the current [step](../learn/01-why-telar.md#step). Throws no errors. See [Trail](../learn/01-why-telar.md#trail).
 
+### `currentCase`
+
+```ts
+import { currentCase, type CurrentCaseRef } from "telar/spec";
+
+currentCase satisfies { readonly id: CurrentCaseRef };
+```
+
+Frozen handle (`currentCase.id` -> `{ $case: "id" }`) reading the id of the [case](../learn/01-why-telar.md#case) the current [step](../learn/01-why-telar.md#step) runs on, usable on manual and automatic steps, [check](../learn/02-protocols-and-needs.md#check) arguments, and [effects](../learn/02-protocols-and-needs.md#effect) without a causal seat. Throws no errors. See [Case](../learn/01-why-telar.md#case).
+
 ### `literal`
 
 ```ts

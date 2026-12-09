@@ -421,7 +421,7 @@ fn check_failed(
     if need_ruled_out(ctx.spec, ctx.rec, ctx.computed, need) {
         return true;
     }
-    resolve_args(args, &ctx.rec.snapshot.data).is_some_and(|resolved| {
+    resolve_args(args, &ctx.rec.snapshot.id, &ctx.rec.snapshot.data).is_some_and(|resolved| {
         ctx.rec
             .observations
             .get(&(check.clone(), ExactCheckArgs(resolved)))

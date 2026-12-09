@@ -1,4 +1,6 @@
-use super::computed::{CauseField, CheckKind, EvaluatorId, RoleSeatLabels, SeatField, SeatLabel};
+use super::computed::{
+    CaseField, CauseField, CheckKind, EvaluatorId, RoleSeatLabels, SeatField, SeatLabel,
+};
 use super::grants::{RawGranteeGrants, convert_roster_grants};
 use super::ids::{
     ActionId, BoundName, CasesHash, CheckId, ClassName, FieldName, LabelKey, LabelValue,
@@ -1192,6 +1194,12 @@ fn parse_arg_value(exact: &ExactJson, path: &str) -> Result<ArgValue, SpecProble
         return match field.as_str() {
             Some("fact") => Ok(ArgValue::Cause(CauseField::Fact)),
             _ => Err(wire_err(path, "$cause must be \"fact\"")),
+        };
+    }
+    if let Some(field) = obj.get("$case") {
+        return match field.as_str() {
+            Some("id") => Ok(ArgValue::Case(CaseField::Id)),
+            _ => Err(wire_err(path, "$case must be \"id\"")),
         };
     }
     obj.get("$literal")

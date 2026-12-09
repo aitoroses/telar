@@ -21,9 +21,9 @@ use super::{
     ExactCheckArgs, ReplayError, Seams, StepMove, WorldReducer,
 };
 use crate::protocol::{
-    ArgValue, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, EvaluatorId, FactId,
-    NeedSpec, ObserverId, ProtocolName, ProtocolSpec, SlotLimit, SlotName, StateName, StepSpec,
-    ValidatorRegistry, cmp_data_map, validate_data_map,
+    ArgValue, CaseField, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, EvaluatorId,
+    ExactJson, FactId, NeedSpec, ObserverId, ProtocolName, ProtocolSpec, SlotLimit, SlotName,
+    StateName, StepSpec, ValidatorRegistry, cmp_data_map, validate_data_map,
 };
 use crate::trail::{
     BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation, ExtensionPoint, Fact,
@@ -875,12 +875,17 @@ pub(super) fn proto_for<'a>(
         })
 }
 
-pub(super) fn resolve_args(args: &BTreeMap<String, ArgValue>, data: &DataMap) -> Option<DataMap> {
+pub(super) fn resolve_args(
+    args: &BTreeMap<String, ArgValue>,
+    case_id: &CaseId,
+    data: &DataMap,
+) -> Option<DataMap> {
     args.iter()
         .map(|(k, v)| {
             let val = match v {
                 ArgValue::Field(f) => data.get(f)?.clone(),
                 ArgValue::Literal(v) => v.clone(),
+                ArgValue::Case(CaseField::Id) => ExactJson::String(case_id.as_str().to_owned()),
                 ArgValue::Answer(_) | ArgValue::Seat(_) | ArgValue::Cause(_) => return None,
             };
             Some((k.clone(), val))
@@ -905,10 +910,12 @@ pub(super) fn need_ruled_out(
                 .get(check)
                 .is_some_and(|decl| matches!(decl.kind, CheckKind::Computed(EvaluatorId::Std(_))));
             is_std
-                && resolve_args(args, &rec.snapshot.data).is_some_and(|resolved| {
-                    let key = (check.clone(), ExactCheckArgs(resolved));
-                    computed.get(&key) == Some(&!*expect)
-                })
+                && resolve_args(args, &rec.snapshot.id, &rec.snapshot.data).is_some_and(
+                    |resolved| {
+                        let key = (check.clone(), ExactCheckArgs(resolved));
+                        computed.get(&key) == Some(&!*expect)
+                    },
+                )
         }
         NeedSpec::Any { of } => {
             !of.is_empty() && of.iter().all(|b| need_ruled_out(spec, rec, computed, b))
@@ -1105,7 +1112,7 @@ fn push_awaited_check(
     else {
         return;
     };
-    let Some(resolved) = resolve_args(args, &rec.snapshot.data) else {
+    let Some(resolved) = resolve_args(args, &rec.snapshot.id, &rec.snapshot.data) else {
         return;
     };
     let key = (check.clone(), ExactCheckArgs(resolved.clone()));
@@ -1136,23 +1143,31 @@ fn resolved_step_checks(proto: &ProtocolSpec, record: &CaseRecord) -> Vec<Resolv
         .iter()
         .filter(|s| s.from == record.snapshot.state)
     {
-        collect_resolved_checks(&step.needs, &record.snapshot.data, &mut out);
+        collect_resolved_checks(
+            &step.needs,
+            (&record.snapshot.id, &record.snapshot.data),
+            &mut out,
+        );
     }
     out
 }
 
-fn collect_resolved_checks(needs: &[NeedSpec], data: &DataMap, out: &mut Vec<ResolvedCheck>) {
+fn collect_resolved_checks(
+    needs: &[NeedSpec],
+    (case_id, data): (&CaseId, &DataMap),
+    out: &mut Vec<ResolvedCheck>,
+) {
     for need in needs {
         match need {
             NeedSpec::Check { check, args, .. } => {
-                if let Some(args) = resolve_args(args, data) {
+                if let Some(args) = resolve_args(args, case_id, data) {
                     out.push(ResolvedCheck {
                         check: check.clone(),
                         args,
                     });
                 }
             }
-            NeedSpec::Any { of } => collect_resolved_checks(of, data, out),
+            NeedSpec::Any { of } => collect_resolved_checks(of, (case_id, data), out),
             NeedSpec::Answer { .. }
             | NeedSpec::Authorization(_)
             | NeedSpec::Children { .. }

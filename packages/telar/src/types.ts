@@ -183,6 +183,7 @@ export type ArgValue =
   | { readonly $answer: string }
   | { readonly $seat: "id" | "role" }
   | { readonly $cause: "fact" }
+  | { readonly $case: "id" }
   | { readonly $literal: JsonValue };
 
 export interface ChildFilterDecl {

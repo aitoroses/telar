@@ -221,6 +221,7 @@ mod tests {
             json!({"$seat": "id"}),
             json!({"$seat": "role"}),
             json!({"$cause": "fact"}),
+            json!({"$case": "id"}),
         ];
         for reason in reasons {
             let then = json!([{"kind": "cancel-children", "reason": reason}]);
@@ -272,6 +273,11 @@ mod tests {
             });
             assert_schema_refused(&step, "protocols.outcome.steps[5].then[0].reason");
         }
+        let auto_case_id = json!({
+            "name": "withdraw", "from": "open", "to": "withdrawn", "needs": [],
+            "then": [{"kind": "cancel-children", "reason": {"$case": "id"}}]
+        });
+        assert!(admit(&base_spec(&auto_case_id)).is_ok());
     }
 
     #[test]

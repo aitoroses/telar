@@ -663,6 +663,14 @@
         {
           "type": "object",
           "additionalProperties": false,
+          "required": ["$case"],
+          "properties": {
+            "$case": { "enum": ["id"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
           "required": ["$literal"],
           "properties": {
             "$literal": {}

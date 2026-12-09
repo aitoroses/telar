@@ -9,6 +9,7 @@ import type { ArgValue, EngineManagedFieldPolicy, JsonValue, Rec } from "./types
 
 declare const argRefBrand: unique symbol;
 declare const fieldTableBrand: unique symbol;
+const currentCaseRefBrand: unique symbol = Symbol("telar.currentCaseRef");
 
 export type FieldRef<Name extends string = string, T = unknown> = TypedFieldHandle<Name, T>;
 
@@ -28,12 +29,18 @@ export interface CauseRef {
   readonly part: "fact";
 }
 
+export interface CurrentCaseRef {
+  readonly [currentCaseRefBrand]: true;
+  readonly kind: "case-ref";
+  readonly part: "id";
+}
+
 export interface LiteralRef<T extends JsonValue = JsonValue> {
   readonly kind: "literal-ref";
   readonly value: T;
 }
 
-export type AnyArgRef = FieldRef | AnswerRef | SeatRef | CauseRef | LiteralRef;
+export type AnyArgRef = FieldRef | AnswerRef | SeatRef | CauseRef | CurrentCaseRef | LiteralRef;
 
 export type ArgInput<T = unknown> =
   | FieldRef<string, T>
@@ -42,6 +49,7 @@ export type ArgInput<T = unknown> =
   | AnswerRef
   | SeatRef
   | CauseRef
+  | CurrentCaseRef
   | LiteralRef
   | (NonNullable<T> extends JsonValue ? NonNullable<T> : never);
 
@@ -72,6 +80,14 @@ export const seat: { readonly id: SeatRef; readonly role: SeatRef } = Object.fre
 
 export const cause: { readonly fact: CauseRef } = Object.freeze({
   fact: Object.freeze({ kind: "cause-ref", part: "fact" }),
+});
+
+export const currentCase: { readonly id: CurrentCaseRef } = Object.freeze({
+  id: Object.freeze({
+    [currentCaseRefBrand]: true as const,
+    kind: "case-ref" as const,
+    part: "id" as const,
+  }),
 });
 
 export function literal<const T extends JsonValue>(value: T): LiteralRef<T> {
@@ -216,6 +232,9 @@ export function isArgRef(value: unknown): value is AnyArgRef {
     return false;
   }
   const kind: unknown = value.kind;
+  if (kind === "case-ref") {
+    return currentCaseRefBrand in value;
+  }
   return (
     kind === "field" ||
     kind === "answer-ref" ||
@@ -260,6 +279,8 @@ export function liftArg(value: unknown, at: string): ArgValue {
         return { $seat: value.part };
       case "cause-ref":
         return { $cause: value.part };
+      case "case-ref":
+        return { $case: value.part };
       case "literal-ref":
         return { $literal: assertJsonValue(value.value, at) };
     }

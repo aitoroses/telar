@@ -98,7 +98,8 @@ fn admit_need_literals(
                         ArgValue::Field(_)
                         | ArgValue::Answer(_)
                         | ArgValue::Seat(_)
-                        | ArgValue::Cause(_) => None,
+                        | ArgValue::Cause(_)
+                        | ArgValue::Case(_) => None,
                     })
                     .collect();
                 if let Err(message) = evaluators.admit_literals(evaluator, &literals) {

@@ -13,6 +13,7 @@ import {
   childrenEndedIn,
   compile,
   contract,
+  currentCase,
   defineAction,
   defineClass,
   emit,
@@ -22,6 +23,7 @@ import {
   guide,
   installation,
   message,
+  openChild,
   parentField,
   protocol,
   protocolRef,
@@ -31,6 +33,8 @@ import {
   step,
   t,
   withGuide,
+  type ArgInput,
+  type CurrentCaseRef,
   type Infer,
   type InstallationInput,
 } from "../src/spec.js";
@@ -114,6 +118,8 @@ const bindingInstallation = (roster: DeskRoster) =>
     protocols: [deskProto],
     roster,
   });
+const acceptCurrentCaseRef = (ref: CurrentCaseRef): CurrentCaseRef => ref;
+const acceptStringArg = (arg: ArgInput<string>): ArgInput<string> => arg;
 
 describe("tsrs compile-time type safety", () => {
   it("infers static types from contracts and rejects invalid authoring at compile time", () => {
@@ -576,6 +582,158 @@ describe("tsrs compile-time type safety", () => {
     ]);
     expect(compiled.protocols["work"]?.steps[1]?.then).toEqual([
       { kind: "cancel-children", reason: { $literal: "parent-abandoned" } },
+    ]);
+  });
+
+  it("lowers currentCase.id to {$case: 'id'} across effects and checks", () => {
+    const idArg = contract("id-arg", { id: nonEmpty });
+    const echo = defineAction({
+      id: "acme/action/echo/1",
+      input: idArg,
+      output: idArg,
+      run: ({ id }) => ({ id }),
+    });
+    const ready = check("world.ready", { input: idArg });
+    const ping = message("ping", {
+      payload: idArg,
+      template: (p) => guide`case=${p.id}`,
+      ack: ack.none(),
+    });
+    const kidData = fields({ parent: nonEmpty });
+    const kid = protocol("kid", {
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      data: kidData,
+      steps: [step("done", { from: "open", to: "done" })],
+    });
+    const workData = fields({
+      origin: t.optional(nonEmpty),
+      log: t.array(nonEmpty),
+      linked: t.optional(caseRef),
+    });
+    const work = protocol("work", {
+      states: ["open", "spawned", "done"],
+      start: "open",
+      final: ["done"],
+      data: workData,
+      children: [kid],
+      steps: [
+        step("spawn", {
+          from: "open",
+          to: "spawned",
+          then: [
+            openChild(kid, { for: user, data: { parent: currentCase.id } }),
+            set(workData.origin, currentCase.id),
+            append(workData.log, currentCase.id),
+            echo({ id: currentCase.id }),
+            emit(ping, { to: user, payload: { id: currentCase.id } }),
+          ],
+        }),
+        step("gate", {
+          from: "spawned",
+          to: "done",
+          needs: [ready({ id: currentCase.id })],
+          then: [cancelChildren({ reason: currentCase.id })],
+        }),
+      ],
+    });
+    const ref: CurrentCaseRef = currentCase.id;
+    expect(Object.isFrozen(currentCase)).toBe(true);
+    expect(Object.isFrozen(ref)).toBe(true);
+    expect({ kind: ref.kind, part: ref.part }).toEqual({ kind: "case-ref", part: "id" });
+
+    const compiled = compile(
+      installation({
+        name: "current-case-test",
+        roles: [user],
+        classes: [cls],
+        checks: [ready],
+        messages: [ping],
+        root: work,
+        protocols: [work, kid],
+        roster: { seating: {}, caps: {}, grants: {} },
+      }),
+    );
+    expect(compiled.protocols["work"]?.steps[0]?.then).toEqual([
+      {
+        kind: "open-child",
+        protocol: "kid",
+        forRole: "user",
+        dataMap: { parent: { $case: "id" } },
+      },
+      { kind: "record-data", mode: "set", targetField: "origin", value: { $case: "id" } },
+      { kind: "record-data", mode: "append", targetField: "log", value: { $case: "id" } },
+      { kind: "call-action", action: "acme/action/echo/1", args: { id: { $case: "id" } } },
+      {
+        kind: "emit-message",
+        messageKind: "ping",
+        toRole: "user",
+        payloadMap: { id: { $case: "id" } },
+      },
+    ]);
+    expect(compiled.protocols["work"]?.steps[1]?.needs).toEqual([
+      { kind: "check", check: "world.ready", args: { id: { $case: "id" } } },
+    ]);
+    expect(compiled.protocols["work"]?.steps[1]?.then).toEqual([
+      { kind: "cancel-children", reason: { $case: "id" } },
+    ]);
+  });
+
+  it("keeps plain JSON shaped like CurrentCaseRef as a $literal while lowering currentCase.id to $case", () => {
+    // @ts-expect-error unbranded lookalike must not satisfy CurrentCaseRef
+    acceptCurrentCaseRef({ kind: "case-ref", part: "id" });
+    // @ts-expect-error unbranded lookalike must not satisfy ArgInput<string>
+    acceptStringArg({ kind: "case-ref", part: "id" });
+
+    const structInput = contract("struct-check-in", {
+      payload: t.struct({ kind: nonEmpty, part: nonEmpty }),
+      caseId: nonEmpty,
+    });
+    const inspect = check("world.inspect", { input: structInput });
+    inspect({
+      payload: { kind: "case-ref", part: "id" },
+      // @ts-expect-error unbranded lookalike must not pass as a string check argument
+      caseId: { kind: "case-ref", part: "id" },
+    });
+    const p = protocol("work", {
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      data: fields({ title: nonEmpty }),
+      steps: [
+        step("finish", {
+          from: "open",
+          to: "done",
+          needs: [
+            inspect({
+              payload: { kind: "case-ref", part: "id" },
+              caseId: currentCase.id,
+            }),
+          ],
+        }),
+      ],
+    });
+    const compiled = compile(
+      installation({
+        name: "plain-json-case-ref",
+        roles: [user],
+        classes: [cls],
+        checks: [inspect],
+        root: p,
+        protocols: [p],
+        roster: { seating: {}, caps: {}, grants: {} },
+      }),
+    );
+    expect(compiled.protocols["work"]?.steps[0]?.needs).toEqual([
+      {
+        kind: "check",
+        check: "world.inspect",
+        args: {
+          payload: { $literal: { kind: "case-ref", part: "id" } },
+          caseId: { $case: "id" },
+        },
+      },
     ]);
   });
 });
