@@ -1,5 +1,17 @@
 # Changelog
 
+## [4.2.0](https://github.com/aitoroses/telar/compare/v4.1.0...v4.2.0) (2026-12-09)
+
+
+### Features
+
+* add engine-native wait-for with cycle rejection and protocol-level withdraw ([#473](https://github.com/aitoroses/telar/issues/473)) ([99c1813](https://github.com/aitoroses/telar/commit/99c1813f319d08f1267b108af7d446994e021874))
+
+
+### Bug Fixes
+
+* **release:** query REST pulls instead of Search-backed gh pr list ([#477](https://github.com/aitoroses/telar/issues/477)) ([434196d](https://github.com/aitoroses/telar/commit/434196d1ba5fb7508e8b2314793c4ce553a3c034))
+
 ## [4.1.0](https://github.com/aitoroses/telar/compare/v4.0.0...v4.1.0) (2026-12-09)
 
 
