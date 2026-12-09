@@ -334,7 +334,7 @@
       }
     },
     "stuckSeat": {
-      "description": "An active seat marked Stuck immediately under the single-wake Turn rule: either its woken turn returned idle with the same actionable work still open, or its wake returned an error. thread is null when initial wake failed before a runner thread existed, and error holds the wake failure when stuck on a wake error.",
+      "description": "An active seat marked Stuck under the Turn rule: either its woken turn returned idle with the same actionable work still open, or the same wake error repeated on consecutive passes. thread is null when initial wake failed before a runner thread existed, and error holds the wake failure when stuck on a wake error.",
       "type": "object",
       "additionalProperties": false,
       "required": ["seat", "thread", "digest"],

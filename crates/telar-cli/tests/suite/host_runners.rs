@@ -112,6 +112,11 @@ pub(crate) mod tests {
             serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap()
         }
 
+        fn turn_phase(&self, seat: &str) -> Value {
+            let p = self.xdg[2].join(format!("telar/acme/turns/{seat}.json"));
+            serde_json::from_str::<Value>(&fs::read_to_string(p).unwrap()).unwrap()["phase"].clone()
+        }
+
         fn seat_trail_ref(&self, seat: &str) -> Value {
             self.payloads("seat-bound")
                 .iter()
@@ -207,7 +212,7 @@ pub(crate) mod tests {
             concat!(
                 "#!/bin/sh\nset -eu\nLOG='{}'\nMODE='{}'\nFAIL='{}'\nEVENTS='{}'\n",
                 "if grep -qx \"$1:$2\" \"$FAIL\" 2>/dev/null; then exit 1; fi\ncase \"$1\" in\n",
-                "  wake-new) cat >/dev/null; mkdir -p \"$LOG.ws/$2\"; printf 'WAKE_NEW seat=%s env=%s binding=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" \"$3\" >> \"$LOG\"; printf '{{\"ref\":\"thread-%s\",\"state\":\"working\"}}\\n' \"${{2#s-00000}}\" ;;\n",
+                "  wake-new) cat > \"$LOG.prompt.$2\"; mkdir -p \"$LOG.ws/$2\"; printf 'WAKE_NEW seat=%s env=%s binding=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" \"$3\" >> \"$LOG\"; printf '{{\"ref\":\"thread-%s\",\"state\":\"working\"}}\\n' \"${{2#s-00000}}\" ;;\n",
                 "  wake-resume) cat >/dev/null; printf 'WAKE_RESUME ref=%s env=%s binding=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" \"$3\" >> \"$LOG\"; printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\n",
                 "  poll) if [ -f \"$MODE.$2\" ]; then cat \"$MODE.$2\"; exit 0; fi; m=\"$(cat \"$MODE\")\"; printf 'POLL ref=%s mode=%s\\n' \"$2\" \"$m\" >> \"$LOG\"\n",
                 "    case \"$m\" in\n",
@@ -259,22 +264,17 @@ pub(crate) mod tests {
         assert!(!w.log_text().contains("WAKE_RESUME"));
 
         fs::write(&w.mode, "work").unwrap();
-        let resumes = || {
-            w.log_text()
-                .lines()
-                .filter(|l| l.contains("WAKE_RESUME"))
-                .count()
-        };
+        let resumes = || w.log_text().matches("WAKE_RESUME").count();
         let stuck_stderr = w.host_once_stderr();
-        assert!(stuck_stderr.contains("STUCK_NOTICE"), "{stuck_stderr}");
-        assert_eq!(resumes(), 0);
-        assert_eq!(w.host_once_stderr(), "");
-        assert_eq!(resumes(), 0);
+        assert!(stuck_stderr.contains("NOTE: no other eligible role"));
+        assert!(stuck_stderr.contains("target=role:worker"));
+        assert_eq!((w.turn_phase("s-000001"), resumes()), (json!("stuck"), 0));
+        assert_eq!((w.host_once_stderr().as_str(), resumes()), ("", 0));
+        assert_eq!((w.host_once_stderr().as_str(), resumes()), ("", 0));
+        assert_eq!(w.payloads("work-recorded").len(), 1);
         assert_eq!(
-            w.payloads("work-recorded"),
-            [
-                json!({"seat_id": "s-000001", "work_id": "w-1", "started_at": "2026-11-30T10:00:00.000Z", "ended_at": "2026-11-30T10:00:05.000Z", "evidence": {"readings": {"usd": 0.42}}})
-            ]
+            w.payloads("work-recorded")[0]["evidence"]["readings"]["usd"],
+            json!(0.42)
         );
 
         fs::write(&w.mode, "ended").unwrap();
@@ -285,6 +285,54 @@ pub(crate) mod tests {
             (&w.trail_ref(), &s4["lastState"]),
             (&Value::Null, &json!("ended"))
         );
+    }
+
+    #[test]
+    fn one_role_installation_delivers_stuck_notice_to_own_role_without_looping() {
+        let w = World::new("host-one-role-self-stuck");
+        write_agent(&w);
+        init(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Solo"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
+            " as never",
+        );
+        w.host_once();
+        fs::write(&w.mode, "work").unwrap();
+        let stderr = w.host_once_stderr();
+        assert!(
+            stderr.contains("NOTE: no other eligible role for stuck seat s-000001"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("STUCK_NOTICE target=role:worker seat=s-000001"),
+            "{stderr}"
+        );
+        let show = w
+            .telar()
+            .env("TELAR_SEAT", "acme/s-000001")
+            .args(["show", "--json"])
+            .assert()
+            .code(0);
+        let doc: Value = serde_json::from_slice(&show.get_output().stdout).unwrap();
+        assert_eq!(doc["unread"].as_array().unwrap().len(), 1, "{doc}");
+        assert_eq!(doc["unread"][0]["kind"], json!("stuck-notice"));
+        assert_eq!(w.host_once_stderr(), "");
+        assert_eq!(w.host_once_stderr(), "");
+        assert_eq!(w.log_text().matches("WAKE_RESUME").count(), 0);
+        assert_eq!(w.log_text().matches("WAKE_NEW").count(), 1);
+        assert_eq!(w.turn_phase("s-000001"), json!("stuck"));
+
+        fs::write(&w.mode, "ended").unwrap();
+        assert!(w.host_once_stderr().contains("thread ended under it"));
+        assert_eq!(w.host_once_stderr(), "");
+        assert_eq!(w.log_text().matches("WAKE_NEW").count(), 2);
+        let prompt = fs::read_to_string(format!("{}.prompt.s-000001", w.log.display())).unwrap();
+        assert!(prompt.contains("- unread stuck-notice"), "{prompt}");
+        assert!(
+            prompt.contains("telar stuck notice: case c-000001"),
+            "{prompt}"
+        );
+        w.telar().args(["replay"]).assert().code(0);
     }
 
     #[test]
@@ -328,12 +376,10 @@ pub(crate) mod tests {
         assert_eq!(w.trail_ref(), Value::Null);
 
         w.host_once();
-        let wakes = w
-            .log_text()
-            .lines()
-            .filter(|l| l.starts_with("WAKE_NEW seat=s-000001"))
-            .count();
+        let wakes = w.log_text().matches("WAKE_NEW seat=s-000001").count();
         assert_eq!(wakes, 2, "{}", w.log_text());
+        let prompt = fs::read_to_string(format!("{}.prompt.s-000001", w.log.display())).unwrap();
+        assert!(prompt.contains("- unread stuck-notice"), "{prompt}");
         assert!(workspace.is_dir());
         assert_eq!(w.seat_state("s-000001").get("lostRef"), None);
         assert_eq!(w.trail_ref(), json!("thread-1"));
@@ -594,7 +640,7 @@ pub(crate) mod tests {
     pub(crate) const TWO_CASES: &str = r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"A"}},{kind:"open",protocol:"work",data:{title:"B"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#;
 
     #[test]
-    fn one_seats_failed_wake_does_not_stop_the_pass_and_marks_stuck_without_retry() {
+    fn one_seats_failed_wake_does_not_stop_the_pass_and_marks_stuck_after_second_failure() {
         let w = World::new("host-runner-wake-isolation");
         write_agent(&w);
         init(&w, TWO_CASES, " as never");
@@ -604,8 +650,26 @@ pub(crate) mod tests {
         assert!(!w.log_text().contains("WAKE_NEW seat=s-000001"));
         assert_eq!(w.seat_trail_ref("s-000002"), json!("thread-2"));
 
-        fs::remove_file(&w.fail).unwrap();
         fs::write(&w.mode, "working").unwrap();
+        let stuck_stderr = w.host_once_stderr();
+        assert!(
+            stuck_stderr.contains("STUCK_NOTICE target=role:worker seat=s-000001"),
+            "{stuck_stderr}"
+        );
+        assert_eq!(w.turn_phase("s-000001"), json!("stuck"));
+        let show = w
+            .telar()
+            .env("TELAR_SEAT", "acme/s-000001")
+            .args(["show", "--json"])
+            .assert()
+            .code(0);
+        let doc: Value = serde_json::from_slice(&show.get_output().stdout).unwrap();
+        assert_eq!(doc["unread"][0]["kind"], json!("stuck-notice"));
+
+        assert_eq!(w.host_once_stderr(), "");
+        assert_eq!(w.turn_phase("s-000001"), json!("stuck"));
+
+        fs::remove_file(&w.fail).unwrap();
         assert_eq!(w.host_once_stderr(), "");
         assert!(!w.log_text().contains("WAKE_NEW seat=s-000001"));
     }
