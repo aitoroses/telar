@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.1.0](https://github.com/aitoroses/telar/compare/v6.0.0...v6.1.0) (2026-12-09)
+
+
+### Features
+
+* allow openChild to attach under nearest open ancestor protocol ([#497](https://github.com/aitoroses/telar/issues/497)) ([042d84a](https://github.com/aitoroses/telar/commit/042d84a0412597f2d8cb8a2d7d3176a0a2e52b29))
+
 ## [6.0.0](https://github.com/aitoroses/telar/compare/v5.0.3...v6.0.0) (2026-12-09)
 
 
