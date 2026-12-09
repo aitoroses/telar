@@ -641,10 +641,10 @@ Compiled roster section of [`TelarSpecV1`](#telarspecv1)`.roster`, lowered from 
 ```ts
 import type { WorldProcessRequest } from "telar/spec";
 type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
-export const check: Eq<WorldProcessRequest, { readonly executable: string; readonly args?: readonly string[]; readonly stdin?: string; readonly env?: Readonly<Record<string, string>>; readonly cwd?: string }> = true;
+export const check: Eq<WorldProcessRequest, { readonly executable: string; readonly args?: readonly string[]; readonly stdin?: string; readonly env?: Readonly<Record<string, string>>; readonly cwd?: string; readonly timeoutMs?: number }> = true;
 ```
 
-Request passed to [`WorldPowers`](#worldpowers)`.process`, naming `executable` plus optional `args`, `stdin`, `env`, and `cwd`. See [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
+Request passed to [`WorldPowers`](#worldpowers)`.process`, naming `executable` plus optional `args`, `stdin`, `env`, `cwd`, and `timeoutMs` (positive finite integer milliseconds clamped to the 10 s call timeout; `0`, negative, non-integer, and non-finite values are rejected with `RUNNER_ERROR`). See [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
 
 ### `WorldProcessResult`
 

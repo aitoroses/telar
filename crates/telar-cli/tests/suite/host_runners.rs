@@ -10,6 +10,7 @@ pub(crate) mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
     use telar_core::protocol::sha256_bytes_hex;
     use telar_scratch::{Scratch, scratch};
 
@@ -1544,5 +1545,121 @@ pub(crate) mod tests {
         assert_eq!(w.seat_trail_ref("s-000001"), Value::Null);
         assert!(w.log_text().contains("END ref=thread-1 seat=s-000001"));
         w.telar().arg("replay").assert().code(0);
+    }
+
+    const TIMEOUT_INST: &str = concat!(
+        "import { answer, contract, defineClass, defineInstallation, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "const w = role(\"worker\", { view: \"all\" });\n",
+        "const ops = defineClass(\"ops\", { authorized: [w] });\n",
+        "const empty = contract(\"empty\", {});\n",
+        "const work = protocol(\"work\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(w, empty)] })] });\n",
+        "interface Opts { readonly timeoutMs?: number; readonly nonFinite?: boolean; readonly sleepSec?: string; }\n",
+        "const schema: StandardSchema<Opts> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => ({ value: (raw ?? {}) as Opts }) } };\n",
+        "const slow = defineRunner({ id: \"acme/runner/slow/1\", options: schema,\n",
+        "  wake({ options }, p) {\n",
+        "    const timeoutMs = options.nonFinite ? Number.POSITIVE_INFINITY : options.timeoutMs;\n",
+        "    const req = { executable: \"sleep-probe\", args: [options.sleepSec ?? \"10\"], ...(timeoutMs !== undefined ? { timeoutMs } : {}) };\n",
+        "    p.process(req);\n",
+        "    return { ref: \"thread-1\", state: \"working\" };\n  },\n",
+        "  poll({ ref }) { return { ref, state: \"working\" }; },\n",
+        "  end() {},\n});\n",
+        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [slow],\n",
+        "  spec: ({ name }: { readonly name: string }) => installation({\n",
+        "    name, roles: [w], classes: [ops], root: work, protocols: [work],\n",
+        "    roster: { seating: {}, caps: {}, grants: { acme: { process: [{ executable: \"sleep-probe\", argsPrefix: [] }] } } as never },\n",
+        "  }) });\nexport const { declare, call } = acme;\n",
+    );
+
+    fn init_timeout_world(tag: &str, options: &str) -> (World, PathBuf) {
+        let w = World::new(tag);
+        let spawned = w.dir.join("spawned.marker");
+        let probe = format!(
+            "#!/bin/sh\nset -eu\ntouch '{}'\nexec sleep \"$1\"\n",
+            spawned.display()
+        );
+        write_exec(&w.bin.join("sleep-probe"), &probe);
+        fs::write(w.dir.join("installation.ts"), TIMEOUT_INST).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let cfg = format!(
+            "import {{ acme as installation }} from \"./installation.ts\";\nexport default installation.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"work\", data: {{ title: \"Timeout\" }} }}], seating: {{ runner: \"acme/runner/slow/1\", options: {options}, roles: {{ worker: {{ manual: false }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), cfg).unwrap();
+        (w, spawned)
+    }
+
+    #[test]
+    fn runner_process_timeout_ms_bounds_child_and_rejects_zero() {
+        let (w_two, spawned_two) = init_timeout_world(
+            "host-runner-timeout-2000",
+            r#"{timeoutMs:2000,sleepSec:"10"}"#,
+        );
+        let start = Instant::now();
+        let failure = w_two.seat_failure("s-000001");
+        let elapsed = start.elapsed();
+        assert!(
+            spawned_two.exists(),
+            "expected child to spawn before timing out"
+        );
+        assert!(
+            failure.contains("process timed out after 2000ms"),
+            "unexpected failure: {failure}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(1_500) && elapsed < Duration::from_secs(8),
+            "expected ~2s timeout, elapsed={elapsed:?}"
+        );
+
+        let (w_zero, spawned_zero) =
+            init_timeout_world("host-runner-timeout-zero", r#"{timeoutMs:0,sleepSec:"10"}"#);
+        let start = Instant::now();
+        let failure = w_zero.seat_failure("s-000001");
+        let elapsed = start.elapsed();
+        assert!(
+            !spawned_zero.exists(),
+            "timeoutMs: 0 must be rejected before spawning"
+        );
+        assert!(
+            failure.contains("process request timeoutMs must be at least 1"),
+            "unexpected failure: {failure}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "timeoutMs: 0 should fail immediately, elapsed={elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn runner_process_timeout_ms_clamps_large_values_and_rejects_non_finite() {
+        let (w_large, spawned_large) = init_timeout_world(
+            "host-runner-timeout-1e20",
+            r#"{timeoutMs:1e20,sleepSec:"0"}"#,
+        );
+        let stderr = w_large.host_once_stderr();
+        assert!(
+            stderr.is_empty(),
+            "expected 1e20 to clamp and run: {stderr}"
+        );
+        assert!(
+            spawned_large.exists(),
+            "expected child to spawn under clamped 1e20 timeout"
+        );
+        assert_eq!(w_large.seat_trail_ref("s-000001"), json!("thread-1"));
+
+        let (w_inf, spawned_inf) = init_timeout_world(
+            "host-runner-timeout-inf",
+            r#"{nonFinite:true,sleepSec:"10"}"#,
+        );
+        let failure = w_inf.seat_failure("s-000001");
+        assert!(
+            !spawned_inf.exists(),
+            "non-finite timeoutMs must be rejected before spawning"
+        );
+        assert!(
+            failure.contains("invalid process request"),
+            "unexpected failure: {failure}"
+        );
     }
 }

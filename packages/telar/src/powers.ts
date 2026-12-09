@@ -16,6 +16,7 @@ export interface WorldProcessRequest {
   readonly stdin?: string;
   readonly env?: Readonly<Record<string, string>>;
   readonly cwd?: string;
+  readonly timeoutMs?: number;
 }
 
 export interface WorldProcessResult {
