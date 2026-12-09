@@ -99,13 +99,21 @@ mod tests {
         }
 
         fn expect_eof(&mut self) {
+            self.expect_eof_code(0);
+        }
+
+        fn expect_eof_code(&mut self, expected: i32) {
             let item = self
                 .lines
                 .recv_timeout(Duration::from_secs(10))
                 .expect("timed out waiting for watch EOF");
             assert_eq!(item, None, "expected EOF, got extra line: {item:?}");
             let status = self.child.wait().unwrap();
-            assert!(status.success(), "watch process failed: {status}");
+            assert_eq!(
+                status.code(),
+                Some(expected),
+                "unexpected watch exit: {status}"
+            );
             if let Some(handle) = self.reader.take() {
                 handle.join().unwrap();
             }
@@ -586,6 +594,92 @@ export function call(frame) {
         );
     }
 
+    fn non_string_title_spec() -> Value {
+        json!({
+            "format": "telar.spec/1",
+            "name": "typed-comp",
+            "schemas": {
+                "str": {"kind": "string", "nonEmpty": true},
+                "data": {
+                    "kind": "struct",
+                    "fields": {
+                        "tag": {"schema": {"kind": "ref", "schema": "str"}},
+                        "active": {"schema": {"kind": "boolean"}},
+                        "count": {"schema": {"kind": "number"}}
+                    }
+                },
+                "ans": {
+                    "kind": "struct",
+                    "fields": {
+                        "active": {"schema": {"kind": "boolean"}},
+                        "count": {"schema": {"kind": "number"}}
+                    }
+                }
+            },
+            "classes": {},
+            "roles": {"lead": {"view": "all"}},
+            "checks": {},
+            "actions": {},
+            "messages": {},
+            "root": "item",
+            "protocols": {
+                "item": {
+                    "states": ["open", "done"],
+                    "start": "open",
+                    "final": ["done"],
+                    "data": "data",
+                    "display": {"title": "{{tag}} active={{active}} count={{count}}"},
+                    "children": [],
+                    "steps": [{
+                        "name": "finish",
+                        "from": "open",
+                        "to": "done",
+                        "needs": [{"kind": "answer", "roles": ["lead"], "shape": "ans"}],
+                        "then": [
+                            {"kind": "record-data", "targetField": "active", "mode": "set", "fromAnswerField": "active"},
+                            {"kind": "record-data", "targetField": "count", "mode": "set", "fromAnswerField": "count"}
+                        ]
+                    }]
+                }
+            },
+            "roster": {"bindings": {"lead": {"by": "all"}}, "seating": {}, "caps": {}, "grants": {}}
+        })
+    }
+
+    #[test]
+    fn completion_title_matches_telar_case_for_boolean_and_numeric_fields() {
+        let home = Home::fixture("s5-comp-typed");
+        let spec = non_string_title_spec();
+        drop(home.apply(
+            Some(&spec),
+            &[
+                json!({"kind": "bind-seat", "binding": "all", "role": "lead"}),
+                json!({"kind": "open", "protocol": "item", "data": {"tag": "deploy", "active": false, "count": 1}}),
+                json!({"kind": "answer", "seat": "s-000001", "case": "c-000001", "payload": {"active": true, "count": 42}}),
+            ],
+        ));
+        let shown = home
+            .telar()
+            .args(["case", "c-000001", "--json"])
+            .output()
+            .unwrap();
+        assert!(shown.status.success(), "{shown:?}");
+        let doc: Value = serde_json::from_slice(&shown.stdout).unwrap();
+        let expected = "deploy active=true count=42";
+        assert_eq!(doc["title"], expected);
+        let cands = complete_cases_in(
+            &home.config,
+            &home.root.join("xdg-config"),
+            &home.root.join("xdg-data"),
+            &home.root.join("xdg-state"),
+            "c-000001",
+        );
+        assert_eq!(
+            cands.first(),
+            Some(&(String::from("c-000001"), Some(String::from(expected))))
+        );
+    }
+
     fn mark_read(home: &Home, seat: &str, msg_id: &str) {
         let out = home.seat(seat).args(["read", msg_id]).output().unwrap();
         assert!(out.status.success(), "{out:?}");
@@ -600,17 +694,53 @@ export function call(frame) {
         );
     }
 
+    fn end_status_watch(home: &Home, ts: i64) {
+        let host_json = home
+            .root
+            .join("xdg-config/telar")
+            .join(&home.name)
+            .join("host.json");
+        fs::write(&host_json, "{invalid").unwrap();
+        seed_last_pass(home, ts);
+    }
+
+    fn end_show_watch(home: &Home) {
+        let trail_dir = home.trail().parent().unwrap().to_path_buf();
+        for name in ["trail.sqlite", "trail.sqlite-wal", "trail.sqlite-shm"] {
+            let path = trail_dir.join(name);
+            if path.exists() {
+                fs::remove_file(&path).unwrap();
+            }
+        }
+    }
+
+    fn assert_watch_ends_with_error(pipe: &mut WatchPipe, code: Option<&str>, label: &str) {
+        let end = pipe.next_json();
+        if let Some(expected) = code {
+            assert_eq!(
+                end["error"]["code"], expected,
+                "trailing duplicate frame on {label}: {end}"
+            );
+        } else {
+            assert!(
+                end["error"]["code"].is_string(),
+                "trailing duplicate frame on {label}: {end}"
+            );
+        }
+        pipe.expect_eof_code(1);
+    }
+
     #[test]
     fn watch_streams_exactly_one_line_per_change_ignores_heartbeat_and_exits_on_close() {
         let home = base("s5-watch-ndjson");
         seed_last_pass(&home, 1_700_000_000_000);
         let mut case_w = WatchPipe::spawn(&home, None, &["case", "c-000002", "--watch", "--json"]);
-        let show_w = WatchPipe::spawn(
+        let mut show_w = WatchPipe::spawn(
             &home,
             Some("fixture/s-000002"),
             &["show", "--watch", "--json"],
         );
-        let status_w = WatchPipe::spawn(&home, None, &["status", "--watch", "--json"]);
+        let mut status_w = WatchPipe::spawn(&home, None, &["status", "--watch", "--json"]);
 
         let (case_0, show_0, status_0) =
             (case_w.next_json(), show_w.next_json(), status_w.next_json());
@@ -651,6 +781,12 @@ export function call(frame) {
             !status_2.contains("c-000003"),
             "change 1 emitted a duplicate frame before change 2: {status_2}"
         );
+
+        end_status_watch(&home, 1_700_000_010_000);
+        assert_watch_ends_with_error(&mut status_w, Some("HOME_ERROR"), "status watch");
+
+        end_show_watch(&home);
+        assert_watch_ends_with_error(&mut show_w, None, "show watch");
     }
 
     #[test]
@@ -664,7 +800,7 @@ export function call(frame) {
         );
         assert!(!state_dir.join("turns").exists());
 
-        let status_watch = WatchPipe::spawn(&home, None, &["status", "--watch", "--json"]);
+        let mut status_watch = WatchPipe::spawn(&home, None, &["status", "--watch", "--json"]);
         let status_0 = status_watch.next_json();
         assert_eq!(status_0["stuck"].as_array().map(Vec::len), Some(0));
 
@@ -694,6 +830,9 @@ export function call(frame) {
             stuck.iter().any(|row| row["case"] == "c-000002"),
             "state-only change in late-created turns/ was missed: {status_1}"
         );
+
+        end_status_watch(&home, 1_700_000_005_000);
+        assert_watch_ends_with_error(&mut status_watch, Some("HOME_ERROR"), "late-turns watch");
     }
 
     #[test]

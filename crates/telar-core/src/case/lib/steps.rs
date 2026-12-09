@@ -239,7 +239,7 @@ pub(super) fn apply_data_recorded(
     Ok(())
 }
 
-fn mutate_case_data(
+pub(super) fn mutate_case_data(
     case_id: &CaseId,
     data: &mut DataMap,
     field: &str,
