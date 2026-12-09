@@ -642,6 +642,13 @@ impl CaseRecord {
 
 pub(super) type PendingChildEnd = (CaseId, ProtocolName, ChildEndOutcome);
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum WaitClearMode {
+    #[default]
+    Current,
+    LegacyStepTaken,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct CaseTable {
     pub cases: BTreeMap<CaseId, CaseRecord>,
@@ -656,6 +663,9 @@ pub(super) struct CaseTable {
     pub pending_withdraws: BTreeMap<CaseId, NonEmptyString>,
     pub pending_wait_clears: BTreeMap<CaseId, WaitClearCause>,
     pub pending_wait_replace: BTreeMap<CaseId, SeatId>,
+    pub batch_moved_with_wait: BTreeSet<CaseId>,
+    pub batch_bound_with_wait: BTreeSet<CaseId>,
+    pub wait_clear_mode: WaitClearMode,
     pub pending_child_ended: BTreeMap<CaseId, PendingChildEnd>,
     pub pending_deliveries: VecDeque<PendingDelivery>,
     pub pending_hook_observation: Option<ExtensionObservation>,
@@ -720,6 +730,9 @@ impl CaseTable {
         self.pending_withdraws.clear();
         self.pending_wait_clears.clear();
         self.pending_wait_replace.clear();
+        self.batch_moved_with_wait.clear();
+        self.batch_bound_with_wait.clear();
+        self.wait_clear_mode = WaitClearMode::Current;
         self.pending_child_ended.clear();
         self.pending_deliveries.clear();
         self.pending_hook_observation = None;

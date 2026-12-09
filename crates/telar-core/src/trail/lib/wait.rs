@@ -17,6 +17,8 @@ pub enum WaitClearCause {
     Settled,
     Replaced,
     StepTaken,
+    SpecMoved,
+    BoundLimit,
 }
 
 impl WaitClearCause {
@@ -26,6 +28,8 @@ impl WaitClearCause {
             Self::Settled => "settled",
             Self::Replaced => "replaced",
             Self::StepTaken => "step-taken",
+            Self::SpecMoved => "spec-moved",
+            Self::BoundLimit => "bound-limit",
         }
     }
 
@@ -34,6 +38,8 @@ impl WaitClearCause {
             "settled" => Ok(Self::Settled),
             "replaced" => Ok(Self::Replaced),
             "step-taken" => Ok(Self::StepTaken),
+            "spec-moved" => Ok(Self::SpecMoved),
+            "bound-limit" => Ok(Self::BoundLimit),
             other => Err(malformed(
                 "case-wait-cleared",
                 format!("unknown cause {other:?}"),

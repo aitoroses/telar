@@ -14,7 +14,7 @@ use super::moves::{CaseMove, stage_move};
 use super::needs::{is_waiter_advance_fact, open_slot_waiters};
 use super::rule_version::RuleVersion;
 use super::wait_withdraw::{stage_record_wait, stage_withdraw};
-use super::{CaseTable, ReplayError, WorldReducer};
+use super::{CaseTable, ReplayError, WaitClearMode, WorldReducer};
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, DataMap, FactId, NonEmptyString, RoleName, ValidatorRegistry,
 };
@@ -533,8 +533,66 @@ fn recorded_gate(spec: &CasesSpec, batch: &[Entry]) -> Option<HookGate> {
     Some(HookGate { hook, gate })
 }
 
-pub(super) fn restage_batch(
+fn has_legacy_wait_clear_candidate(batch: &[Entry]) -> bool {
+    let has_step_taken_clear = batch.iter().any(|entry| {
+        matches!(
+            entry.fact(),
+            Fact::CaseWaitCleared {
+                cause: WaitClearCause::StepTaken,
+                ..
+            }
+        )
+    });
+    let has_move_or_bound = batch.iter().any(|entry| {
+        matches!(
+            entry.fact(),
+            Fact::CaseMoved { .. } | Fact::BoundLimitReached { .. }
+        )
+    });
+    has_step_taken_clear && has_move_or_bound
+}
+
+fn restage_once(
     (reducer, counters, version): (&WorldReducer, &NextCounters, RuleVersion),
+    (spec, batch): (&CasesSpec, &[Entry]),
+    (validators, plugins): (&ValidatorRegistry, &mut dyn CheckEvaluator),
+    wait_clear_mode: WaitClearMode,
+) -> Result<CaseTable, ReplayError> {
+    let Some(first) = batch.first() else {
+        return Ok(reducer.table().clone());
+    };
+    let (artifacts, table) = (reducer.artifacts(), reducer.table());
+    let mut gate = recorded_gate(spec, batch);
+    let mut staged_table = table.clone();
+    staged_table.wait_clear_mode = wait_clear_mode;
+    let mut staged = StagedBatch {
+        batch_id: BatchId::from_counter(counters.batch),
+        at: first.at(),
+        next_case: counters.case,
+        next_fact: counters.fact,
+        next_hook_step: counters.hook_step,
+        table: staged_table,
+        entries: Vec::new(),
+        memo: recorded_answers(batch)?,
+        rule_version: version,
+    };
+    let mut writer = Stager {
+        cases: spec,
+        artifacts,
+        validators,
+        evaluators: StagerEval::Recorded(plugins),
+        gate: gate.as_mut(),
+    };
+    let before = Before {
+        table,
+        next_seat: counters.seat,
+    };
+    restage(&mut writer, &mut staged, (batch, &before))?;
+    Ok(staged.table)
+}
+
+pub(super) fn restage_batch(
+    ctx @ (reducer, _, _): (&WorldReducer, &NextCounters, RuleVersion),
     batch: &[Entry],
     (validators, plugins): (&ValidatorRegistry, &mut dyn CheckEvaluator),
 ) -> Result<Option<CaseTable>, ReplayError> {
@@ -555,31 +613,27 @@ pub(super) fn restage_batch(
     let Some(spec) = artifacts.get(active_hash) else {
         return Ok(None);
     };
-    let mut gate = recorded_gate(spec, batch);
-    let mut staged = StagedBatch {
-        batch_id: BatchId::from_counter(counters.batch),
-        at: first.at(),
-        next_case: counters.case,
-        next_fact: counters.fact,
-        next_hook_step: counters.hook_step,
-        table: table.clone(),
-        entries: Vec::new(),
-        memo: recorded_answers(batch)?,
-        rule_version: version,
-    };
-    let mut writer = Stager {
-        cases: spec,
-        artifacts,
-        validators,
-        evaluators: StagerEval::Recorded(plugins),
-        gate: gate.as_mut(),
-    };
-    let before = Before {
-        table,
-        next_seat: counters.seat,
-    };
-    restage(&mut writer, &mut staged, (batch, &before))?;
-    Ok(Some(staged.table))
+    match restage_once(
+        ctx,
+        (spec, batch),
+        (validators, plugins),
+        WaitClearMode::Current,
+    ) {
+        Ok(next) => Ok(Some(next)),
+        Err(err @ ReplayError::RestageMismatch { .. })
+            if has_legacy_wait_clear_candidate(batch) =>
+        {
+            restage_once(
+                ctx,
+                (spec, batch),
+                (validators, plugins),
+                WaitClearMode::LegacyStepTaken,
+            )
+            .map(Some)
+            .map_err(|_fallback_err| err)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn refused(err: EngineError, kind: &str, batch_id: &BatchId) -> ReplayError {

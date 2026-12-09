@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. User, 2026-12-09 (ideal experience P1, case `c-000842`). Amends the verb table of [ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md) and reuses the sender resolution of [ADR 0058](0058-telar-send-and-telar-upgrade-amend-the-verb-set.md) and [ADR 0051](0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md) §3.
+Amended. User, 2026-12-09 (ideal experience P1, case `c-000842`). Amends the verb table of [ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md) and reuses the sender resolution of [ADR 0058](0058-telar-send-and-telar-upgrade-amend-the-verb-set.md) and [ADR 0051](0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md) §3.
 
 ## Context
 
@@ -19,7 +19,7 @@ Separately, cancelling an open case from a protocol required either host-level `
 1. **Sender resolution** matches `telar send` ([ADR 0058](0058-telar-send-and-telar-upgrade-amend-the-verb-set.md) §1): `TELAR_SEAT`, then the runner's declared identity, then `--seat`, or `--as <role>` for a manual role when no seat resolves.
 2. **Preconditions.** The case must be open and the seat must hold an open waiting state debt on it (or be replacing its own active wait). Targets must be non-empty and unique. Each `--on <case>` target must exist and be open. Each `--check <id>` target must name a declared observed check whose arguments match its input schema and has not already passed in this visit.
 3. **Cycle rejection.** The engine checks reachability across open wait targets, `casesEnded` needs, and `parent` needs before writing. Self-waits and any cycle are refused with `WAIT_CYCLE`.
-4. **Trail facts and auto-clear.** Recording a wait writes `case-wait-recorded` (preceded by `case-wait-cleared` with `cause: "replaced"` when replacing an active wait). While a wait is active, the case's state debts report `waiting: false`, `awaited_cases` includes its open case targets, and `awaited_checks` includes its unmet check targets. When all targets settle (`case-closed`, `case-cancelled`, or `check-observed` with `ok: true`), the engine automatically writes `case-wait-cleared` (`cause: "settled"`) in the same batch. Taking a step or moving the case clears an active wait with `cause: "step-taken"`.
+4. **Trail facts and auto-clear.** Recording a wait writes `case-wait-recorded` (preceded by `case-wait-cleared` with `cause: "replaced"` when replacing an active wait). While a wait is active, the case's state debts report `waiting: false`, `awaited_cases` includes its open case targets, and `awaited_checks` includes its unmet check targets. When all targets settle (`case-closed`, `case-cancelled`, or `check-observed` with `ok: true`), the engine automatically writes `case-wait-cleared` (`cause: "settled"`) in the same batch. Taking a step clears an active wait with `cause: "step-taken"`; spec moves and bound-limit hits follow [ADR 0069](0069-active-waits-survive-spec-moves-and-record-true-clear-causes.md).
 5. **`--dry-run`** runs the same checks and staging, prints `DRY_RUN <case>`, and writes nothing to the trail.
 
 ### 2. Protocol-level withdraw and `telar withdraw`
@@ -40,3 +40,7 @@ A protocol in `telar.spec/1` may declare an optional `withdraw` rule: `{ roles, 
 - `telar.spec/1` stays backwards compatible because `withdraw` is optional.
 - `telar.trail/1` gains three additive fact kinds (`case-wait-recorded`, `case-wait-cleared`, `case-withdrawn`).
 - `telar.scenario/1` gains `wait` and `withdraw` core inputs.
+
+## Amended
+
+[ADR 0069](0069-active-waits-survive-spec-moves-and-record-true-clear-causes.md) amends §1.4: a spec move (`case-moved`) keeps an active wait intact whenever all wait targets remain valid under the adopted spec, clears only waits whose check target is invalidated with `cause: "spec-moved"`, and clears waits on bound-limit hits with `cause: "bound-limit"`. Historical trails with legacy `cause: "step-taken"` clears inside `case-moved` or `bound-limit-reached` batches continue to replay unchanged.

@@ -515,12 +515,12 @@
       }
     },
     "case-wait-cleared": {
-      "description": "An open case's active wait cleared because its targets settled, a new wait replaced it, or the case took a step.",
+      "description": "An open case's active wait cleared because its targets settled, a new wait replaced it, the case took a step, hit a bound limit, or moved to a spec that invalidated a wait target.",
       "type": "object", "additionalProperties": false,
       "required": ["case_id", "cause"],
       "properties": {
         "case_id": {"$ref": "#/$defs/case_id"},
-        "cause": {"enum": ["settled", "replaced", "step-taken"]}
+        "cause": {"enum": ["settled", "replaced", "step-taken", "spec-moved", "bound-limit"]}
       }
     },
     "case-withdrawn": {
