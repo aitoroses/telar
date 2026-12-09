@@ -50,7 +50,13 @@ describe("hostWorldPowers().process", () => {
       startedAt: ok.startedAt,
       endedAt: ok.endedAt,
     });
-    expect(seen).toEqual([withTimeout]);
+    const withLargeTimeout: WorldProcessRequest = {
+      executable: "sleep",
+      args: ["1"],
+      timeoutMs: 1e20,
+    };
+    hostWorldPowers().process(withLargeTimeout);
+    expect(seen).toEqual([withTimeout, withLargeTimeout]);
 
     setBridge(() =>
       JSON.stringify({

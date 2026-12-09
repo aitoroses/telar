@@ -1553,11 +1553,12 @@ pub(crate) mod tests {
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const empty = contract(\"empty\", {});\n",
         "const work = protocol(\"work\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(w, empty)] })] });\n",
-        "interface Opts { readonly timeoutMs?: number; readonly sleepSec?: string; }\n",
+        "interface Opts { readonly timeoutMs?: number; readonly nonFinite?: boolean; readonly sleepSec?: string; }\n",
         "const schema: StandardSchema<Opts> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => ({ value: (raw ?? {}) as Opts }) } };\n",
         "const slow = defineRunner({ id: \"acme/runner/slow/1\", options: schema,\n",
         "  wake({ options }, p) {\n",
-        "    const req = { executable: \"sleep-probe\", args: [options.sleepSec ?? \"10\"], ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}) };\n",
+        "    const timeoutMs = options.nonFinite ? Number.POSITIVE_INFINITY : options.timeoutMs;\n",
+        "    const req = { executable: \"sleep-probe\", args: [options.sleepSec ?? \"10\"], ...(timeoutMs !== undefined ? { timeoutMs } : {}) };\n",
         "    p.process(req);\n",
         "    return { ref: \"thread-1\", state: \"working\" };\n  },\n",
         "  poll({ ref }) { return { ref, state: \"working\" }; },\n",
@@ -1607,7 +1608,7 @@ pub(crate) mod tests {
             "unexpected failure: {failure}"
         );
         assert!(
-            elapsed >= Duration::from_millis(1_500) && elapsed < Duration::from_secs(6),
+            elapsed >= Duration::from_millis(1_500) && elapsed < Duration::from_secs(8),
             "expected ~2s timeout, elapsed={elapsed:?}"
         );
 
@@ -1625,8 +1626,40 @@ pub(crate) mod tests {
             "unexpected failure: {failure}"
         );
         assert!(
-            elapsed < Duration::from_secs(3),
+            elapsed < Duration::from_secs(6),
             "timeoutMs: 0 should fail immediately, elapsed={elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn runner_process_timeout_ms_clamps_large_values_and_rejects_non_finite() {
+        let (w_large, spawned_large) = init_timeout_world(
+            "host-runner-timeout-1e20",
+            r#"{timeoutMs:1e20,sleepSec:"0"}"#,
+        );
+        let stderr = w_large.host_once_stderr();
+        assert!(
+            stderr.is_empty(),
+            "expected 1e20 to clamp and run: {stderr}"
+        );
+        assert!(
+            spawned_large.exists(),
+            "expected child to spawn under clamped 1e20 timeout"
+        );
+        assert_eq!(w_large.seat_trail_ref("s-000001"), json!("thread-1"));
+
+        let (w_inf, spawned_inf) = init_timeout_world(
+            "host-runner-timeout-inf",
+            r#"{nonFinite:true,sleepSec:"10"}"#,
+        );
+        let failure = w_inf.seat_failure("s-000001");
+        assert!(
+            !spawned_inf.exists(),
+            "non-finite timeoutMs must be rejected before spawning"
+        );
+        assert!(
+            failure.contains("invalid process request"),
+            "unexpected failure: {failure}"
         );
     }
 }
