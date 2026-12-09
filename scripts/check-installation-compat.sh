@@ -94,10 +94,25 @@ if [[ "$source" != github:* ]]; then
   source="./$src_base"
 fi
 
+scrub_github_env=(
+  -u GH_TOKEN
+  -u GITHUB_TOKEN
+  -u GH_ENTERPRISE_TOKEN
+  -u GITHUB_ENTERPRISE_TOKEN
+  -u ACTIONS_RUNTIME_TOKEN
+  -u ACTIONS_ID_TOKEN_REQUEST_TOKEN
+  GH_CONFIG_DIR="$work/xdg-config/gh"
+)
+
 run_telar() {
+  local extra_env=()
+  if [ "${1:-}" != "init" ] || [[ "${2:-}" != github:* ]]; then
+    extra_env=("${scrub_github_env[@]}")
+  fi
   (
     cd "$work/cfg"
     env -u TELAR_SEAT -u TELAR_INSTANCE \
+      ${extra_env[@]+"${extra_env[@]}"} \
       HOME="$work/home" \
       XDG_CONFIG_HOME="$work/xdg-config" \
       XDG_STATE_HOME="$work/xdg-state" \
@@ -141,14 +156,15 @@ else
     exit "$tarball_status"
   fi
 fi
+unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN ACTIONS_RUNTIME_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN
 if [ ! -e "$work/repo/.git" ]; then
-  env -u GIT_DIR -u GIT_WORK_TREE git -c init.defaultBranch=main init -q "$work/repo"
+  env -u GIT_DIR -u GIT_WORK_TREE "${scrub_github_env[@]}" git -c init.defaultBranch=main init -q "$work/repo"
 fi
 
 if [ -f "$work/repo/package.json" ] && [ -f "$work/repo/pnpm-lock.yaml" ] && [ ! -d "$work/repo/node_modules" ]; then
   install_log="$work/install.log"
   install_status=0
-  (cd "$work/repo" && pnpm install --frozen-lockfile) >"$install_log" 2>&1 || install_status=$?
+  (cd "$work/repo" && env "${scrub_github_env[@]}" pnpm install --frozen-lockfile) >"$install_log" 2>&1 || install_status=$?
   if [ "$install_status" -ne 0 ]; then
     cat "$install_log" >&2
     fail_compat test "$install_status"
@@ -183,13 +199,13 @@ track_b_log="$work/track-b.log"
 if [ "$has_vitest" = true ]; then
   (
     cd "$work/repo"
-    env -u CI -u TELAR_SEAT -u TELAR_INSTANCE TELAR_BIN="$bin" pnpm exec vitest run
+    env -u CI -u TELAR_SEAT -u TELAR_INSTANCE "${scrub_github_env[@]}" TELAR_BIN="$bin" pnpm exec vitest run
   ) >"$track_a_log" 2>&1 &
   track_a_pid=$!
 elif [ "$has_pkg_test" = true ]; then
   (
     cd "$work/repo"
-    env -u CI -u TELAR_SEAT -u TELAR_INSTANCE TELAR_BIN="$bin" pnpm test
+    env -u CI -u TELAR_SEAT -u TELAR_INSTANCE "${scrub_github_env[@]}" TELAR_BIN="$bin" pnpm test
   ) >"$track_a_log" 2>&1 &
   track_a_pid=$!
 fi
@@ -198,6 +214,7 @@ if [ -f "$work/repo/installation/telar.config.ts" ] || [ -f "$work/repo/installa
   (
     cd "$work/repo/installation"
     env -u CI -u TELAR_SEAT -u TELAR_INSTANCE \
+      "${scrub_github_env[@]}" \
       HOME="$work/home" \
       XDG_CONFIG_HOME="$work/xdg-config" \
       XDG_STATE_HOME="$work/xdg-state" \

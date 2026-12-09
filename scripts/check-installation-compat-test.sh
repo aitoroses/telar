@@ -95,6 +95,19 @@ if (process.env.TELAR_SEAT || process.env.TELAR_INSTANCE) {
   console.error("LEAKED_ENV: TELAR_SEAT or TELAR_INSTANCE stayed set");
   process.exit(1);
 }
+for (const key of [
+  "GH_TOKEN",
+  "GITHUB_TOKEN",
+  "GH_ENTERPRISE_TOKEN",
+  "GITHUB_ENTERPRISE_TOKEN",
+  "ACTIONS_RUNTIME_TOKEN",
+  "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+]) {
+  if (process.env[key]) {
+    console.error("LEAKED_TOKEN: " + key + " stayed set in track-a");
+    process.exit(1);
+  }
+}
 const bin = process.env.TELAR_BIN;
 if (!bin) {
   console.error("MISSING_BIN: TELAR_BIN not set");
@@ -116,16 +129,31 @@ printf '%s\n' 'generated.txt linguist-generated=true' >"$repo_fixture/.gitattrib
 printf '%s\n' 'export default {};' >"$repo_fixture/installation/telar.config.ts"
 
 track_b_marker="$work/track-b-ran"
+check_marker="$work/check-ran"
 json_ok_bin="$work/telar-json-ok"
 printf '%s\n' \
   '#!/usr/bin/env bash' \
+  'assert_no_tokens() {' \
+  '  for key in GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN ACTIONS_RUNTIME_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN; do' \
+  '    if [ -n "${!key:-}" ]; then' \
+  '      echo "$1 leaked $key" >&2' \
+  '      exit 1' \
+  '    fi' \
+  '  done' \
+  '}' \
   'case "${1:-}" in' \
-  '  init|check) exit 0 ;;' \
+  '  init) exit 0 ;;' \
+  '  check)' \
+  '    assert_no_tokens check' \
+  "    touch \"$check_marker\"" \
+  '    exit 0' \
+  '    ;;' \
   '  test)' \
   '    if [ -n "${CI:-}" ] || [ -n "${TELAR_SEAT:-}" ] || [ -n "${TELAR_INSTANCE:-}" ]; then' \
   '      echo "track-b leaked env" >&2' \
   '      exit 1' \
   '    fi' \
+  '    assert_no_tokens track-b' \
   "    touch \"$track_b_marker\"" \
   '    exit 0' \
   '    ;;' \
@@ -137,18 +165,58 @@ printf '%s\n' \
   'esac' >"$json_ok_bin"
 chmod +x "$json_ok_bin"
 
+real_pnpm="$(command -v pnpm)"
+install_marker="$work/install-ran"
+fake_pnpm_dir="$work/fake-bin"
+mkdir -p "$fake_pnpm_dir"
+printf '%s\n' \
+  '#!/usr/bin/env bash' \
+  'if [ "${1:-}" = "install" ]; then' \
+  '  for key in GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN ACTIONS_RUNTIME_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN; do' \
+  '    if [ -n "${!key:-}" ]; then' \
+  '      echo "pnpm install leaked $key" >&2' \
+  '      exit 1' \
+  '    fi' \
+  '  done' \
+  '  mkdir -p node_modules' \
+  "  touch \"$install_marker\"" \
+  '  exit 0' \
+  'fi' \
+  "exec \"$real_pnpm\" \"\$@\"" >"$fake_pnpm_dir/pnpm"
+chmod +x "$fake_pnpm_dir/pnpm"
+printf '%s\n' 'lockfileVersion: 9.0' >"$repo_fixture/pnpm-lock.yaml"
+
 out=""
 status=0
-out="$(CI=true TELAR_SEAT=telar/s-000001 TELAR_INSTANCE=telar "$repo/scripts/check-installation-compat.sh" "$json_ok_bin" "$fixture" --repo-dir "$repo_fixture" 2>&1)" || status=$?
+out="$(
+  PATH="$fake_pnpm_dir:$PATH" \
+  CI=true \
+  TELAR_SEAT=telar/s-000001 \
+  TELAR_INSTANCE=telar \
+  GH_TOKEN=dummy-gh-token \
+  GITHUB_TOKEN=dummy-github-token \
+  GH_ENTERPRISE_TOKEN=dummy-ghe-token \
+  GITHUB_ENTERPRISE_TOKEN=dummy-github-ghe-token \
+  ACTIONS_RUNTIME_TOKEN=dummy-runtime-token \
+  ACTIONS_ID_TOKEN_REQUEST_TOKEN=dummy-oidc-token \
+  "$repo/scripts/check-installation-compat.sh" "$json_ok_bin" "$fixture" --repo-dir "$repo_fixture" 2>&1
+)" || status=$?
 if [ "$status" -ne 0 ]; then
   fail "repo-dir success: expected exit 0, got $status: $out"
 fi
 if [ -n "$out" ]; then
   fail "repo-dir success: expected silent output, got: $out"
 fi
+if [ ! -f "$check_marker" ]; then
+  fail "repo-dir success: expected telar check to run"
+fi
+if [ ! -f "$install_marker" ]; then
+  fail "repo-dir success: expected pnpm install to run without GitHub tokens"
+fi
 if [ ! -f "$track_b_marker" ]; then
   fail "repo-dir success: expected installation telar test track to run"
 fi
+rm -f "$repo_fixture/pnpm-lock.yaml"
 
 json_break_bin="$work/telar-json-break"
 printf '%s\n' \
