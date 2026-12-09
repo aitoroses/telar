@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.2.0](https://github.com/aitoroses/telar/compare/v6.1.0...v6.2.0) (2026-12-09)
+
+
+### Features
+
+* add optional timeoutMs to world process requests ([#498](https://github.com/aitoroses/telar/issues/498)) ([8d6341a](https://github.com/aitoroses/telar/commit/8d6341a0dae83109a7d5896ae99f08d796969dae))
+
 ## [6.1.0](https://github.com/aitoroses/telar/compare/v6.0.0...v6.1.0) (2026-12-09)
 
 
