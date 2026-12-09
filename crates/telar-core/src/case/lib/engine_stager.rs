@@ -5,7 +5,7 @@ use super::computed::{
 use super::delivery::build_message_send_input;
 use super::effects::{ChildOpenPolicy, PendingEffect};
 use super::engine_errors::EngineError;
-use super::needs::case_slot_sort_key;
+use super::needs::{PeerEval, case_slot_sort_key};
 use super::reducer::has_open_children;
 use super::rule_version::{Marker, RuleVersion};
 use super::table_apply::{
@@ -373,6 +373,14 @@ impl<'a> Stager<'a> {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn peer_eval(&mut self) -> PeerEval<'_> {
+        match &mut self.evaluators {
+            StagerEval::Live(inner) | StagerEval::Recorded(inner) => {
+                PeerEval::Check(self.validators, &mut **inner)
+            }
+        }
     }
 
     pub(super) fn with_selector<R>(

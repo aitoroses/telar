@@ -4,8 +4,8 @@ use super::effects::{
     ChildOpenPolicy, EffectContext, EffectProblem, PendingEffect, recompute_step_effects,
 };
 use super::needs::{
-    BoundEval, NeedInputs, USED_ANS, USED_AUTH, USED_MSG, UsedNeeds, closes_over_open_children,
-    eval_step_needs,
+    BoundEval, NeedInputs, PeerEval, USED_ANS, USED_AUTH, USED_MSG, UsedNeeds,
+    closes_over_open_children, eval_step_needs,
 };
 use super::queries::bound_opens_owner_step;
 use super::reducer::map_open_data_problem;
@@ -608,15 +608,16 @@ fn verify_step_decision(
         .map_err(|e| undecided(e.to_string()))?
         .unwrap_or_default();
     let answer = table.batch_answers.get(case_id).map(|b| &b.evidence);
-    let inputs = NeedInputs {
-        answer,
-        auth: table.batch_authorizations.get(case_id),
-        message: table.batch_messages.get(case_id),
-        computed: Some(&evaluated.holds),
-        bound_eval: answer.map_or(BoundEval::Rule, |_| BoundEval::OrBlocked),
-        ..NeedInputs::default()
-    };
-    let Some(used) = eval_step_needs((artifacts, table), (proto, step), case_id, inputs)? else {
+    let inputs = batch_need_inputs(table, case_id, answer, &evaluated.holds);
+    let mut eval = PeerEval::Case(sel.validators, sel.evaluators);
+    let Some(used) = eval_step_needs(
+        (artifacts, table),
+        (proto, step),
+        case_id,
+        inputs,
+        &mut eval,
+    )?
+    else {
         return Err(ReplayError::UnjustifiedTransition {
             case_id: case_id.as_str().to_owned(),
             step: step.name.as_str().to_owned(),
@@ -624,7 +625,13 @@ fn verify_step_decision(
     };
     let mut expected = evaluated.facts;
     if used.0 & USED_ANS == 0 && used.0 & USED_MSG != 0 {
-        verify_first_message_step((artifacts, table), (proto, step), case_id, inputs)?;
+        verify_first_message_step(
+            (artifacts, table),
+            (proto, step),
+            case_id,
+            inputs,
+            &mut eval,
+        )?;
     } else if used.0 & USED_ANS == 0 {
         let decision = select_step(artifacts, table, (spec, proto), case_id, sel)
             .map_err(|e| undecided(e.to_string()))?;
@@ -638,6 +645,22 @@ fn verify_step_decision(
         return Err(undecided(String::from(UNDECIDED_CHECKS)));
     }
     Ok(used)
+}
+
+fn batch_need_inputs<'a>(
+    table: &'a CaseTable,
+    case_id: &CaseId,
+    answer: Option<&'a super::AnswerEvidence>,
+    holds: &'a super::ComputedHolds,
+) -> NeedInputs<'a> {
+    NeedInputs {
+        answer,
+        auth: table.batch_authorizations.get(case_id),
+        message: table.batch_messages.get(case_id),
+        computed: Some(holds),
+        bound_eval: answer.map_or(BoundEval::Rule, |_| BoundEval::OrBlocked),
+        ..NeedInputs::default()
+    }
 }
 
 fn consume_batch_inputs(
@@ -667,18 +690,18 @@ fn next_visit(current: u64) -> Result<JsonInteger, ReplayError> {
 }
 
 pub(super) fn select_message_step<'a>(
-    artifacts: &BTreeMap<CasesHash, CasesSpec>,
-    table: &CaseTable,
+    world @ (_, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
     proto: &'a ProtocolSpec,
     rec: &CaseRecord,
     inputs: NeedInputs<'_>,
+    eval: &mut PeerEval<'_>,
 ) -> Option<&'a StepSpec> {
     let mut locked_match = None;
     for step in proto.steps.iter().filter(|s| {
         s.from == rec.snapshot.state && !closes_over_open_children(proto, s, table, rec)
     }) {
         if !matches!(
-            eval_step_needs((artifacts, table), (proto, step), &rec.snapshot.id, inputs),
+            eval_step_needs(world, (proto, step), &rec.snapshot.id, inputs, eval),
             Ok(Some(u)) if u.0 & USED_MSG != 0
         ) {
             continue;
@@ -695,10 +718,11 @@ pub(super) fn select_message_step<'a>(
 }
 
 fn verify_first_message_step(
-    (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
+    world @ (_, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
     (proto, step_spec): (&ProtocolSpec, &StepSpec),
     case_id: &CaseId,
     inputs: NeedInputs<'_>,
+    eval: &mut PeerEval<'_>,
 ) -> Result<(), ReplayError> {
     let Some(rec) = table.cases.get(case_id) else {
         return Ok(());
@@ -708,9 +732,7 @@ fn verify_first_message_step(
         message: inputs.message,
         ..NeedInputs::default()
     };
-    if select_message_step(artifacts, table, proto, rec, mi).map(|s| &s.name)
-        != Some(&step_spec.name)
-    {
+    if select_message_step(world, proto, rec, mi, eval).map(|s| &s.name) != Some(&step_spec.name) {
         return Err(ReplayError::UnjustifiedTransition {
             case_id: case_id.as_str().to_owned(),
             step: step_spec.name.as_str().to_owned(),

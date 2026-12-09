@@ -6,8 +6,8 @@ use super::delivery::{AckStatus, RecordedMessage};
 use super::engine_commit::{BoundOutcome, bound_outcome};
 use super::engine_ops::{answer_debts, variant_step};
 use super::needs::{
-    awaits_open_case, awaits_open_parent, bound_reached_marked, cases_ended_met, children_need_met,
-    parent_awaits_child, parent_need_met, slot_met,
+    PeerEval, awaits_open_case, awaits_open_parent, bound_reached_marked, cases_ended_met,
+    children_need_met, parent_awaits_child, parent_need_met, slot_met,
 };
 use super::steps::step_bound_blocked;
 use super::table_apply::{
@@ -491,13 +491,14 @@ fn child_can_move(
             let Some(computed) = std_computed_unless_ruled_out(seams, spec, rec, step) else {
                 return false;
             };
+            let mut eval = PeerEval::Check(validators, &mut *evaluators);
             (proto.is_final(&step.to) && !step.cancels_children())
                 || needs_open_child(
                     (proto, &step.from),
                     tables,
                     (rec, &computed),
-                    &open_children,
-                    &step.needs,
+                    (&open_children, &step.needs),
+                    &mut eval,
                 )
         })
 }
@@ -517,7 +518,14 @@ fn cases_can_move(
             let Some(computed) = std_computed_unless_ruled_out(seams, spec, rec, step) else {
                 return false;
             };
-            needs_open_case((proto, &step.from), tables, (rec, &computed), &step.needs)
+            let mut eval = PeerEval::Check(validators, &mut *evaluators);
+            needs_open_case(
+                (proto, &step.from),
+                tables,
+                (rec, &computed),
+                &step.needs,
+                &mut eval,
+            )
         })
 }
 
@@ -526,63 +534,82 @@ fn needs_open_case(
     (artifacts, table): Tables<'_>,
     (rec, computed): (&CaseRecord, &ComputedHolds),
     needs: &[NeedSpec],
+    eval: &mut PeerEval<'_>,
 ) -> bool {
-    needs.iter().any(|need| match need {
-        NeedSpec::CasesEnded { field } => awaits_open_case(table, rec, field),
-        NeedSpec::Parent(need) => {
-            awaits_open_parent(table, rec, need) && !parent_awaits_child(artifacts, table, rec)
+    for need in needs {
+        let holds = match need {
+            NeedSpec::CasesEnded { field } => awaits_open_case(table, rec, field),
+            NeedSpec::Parent(need) => {
+                awaits_open_parent(table, rec, need) && !parent_awaits_child(artifacts, table, rec)
+            }
+            NeedSpec::Slot { slot } => !slot_met((artifacts, table), rec, slot, eval),
+            NeedSpec::Any { of } => {
+                !any_need_already_met((artifacts, table), ctx, need, (rec, computed), eval)
+                    && needs_open_case(ctx, (artifacts, table), (rec, computed), of, eval)
+            }
+            NeedSpec::Check { .. }
+            | NeedSpec::Answer { .. }
+            | NeedSpec::Authorization(_)
+            | NeedSpec::Children { .. }
+            | NeedSpec::Message { .. }
+            | NeedSpec::BoundReached { .. } => false,
+        };
+        if holds {
+            return true;
         }
-        NeedSpec::Slot { slot } => !slot_met(artifacts, table, rec, slot),
-        NeedSpec::Any { of } => {
-            !any_need_already_met((artifacts, table), ctx, need, rec, computed)
-                && needs_open_case(ctx, (artifacts, table), (rec, computed), of)
-        }
-        NeedSpec::Check { .. }
-        | NeedSpec::Answer { .. }
-        | NeedSpec::Authorization(_)
-        | NeedSpec::Children { .. }
-        | NeedSpec::Message { .. }
-        | NeedSpec::BoundReached { .. } => false,
-    })
+    }
+    false
 }
 
 fn needs_open_child(
     ctx: (&ProtocolSpec, &StateName),
     (artifacts, table): Tables<'_>,
     (rec, computed): (&CaseRecord, &ComputedHolds),
-    open_children: &[&CaseRecord],
-    needs: &[NeedSpec],
+    (open_children, needs): (&[&CaseRecord], &[NeedSpec]),
+    eval: &mut PeerEval<'_>,
 ) -> bool {
-    needs.iter().any(|need| match need {
-        NeedSpec::Children {
-            protocol,
-            condition,
-            filter,
-            allow_empty,
-        } => {
-            let matching = open_children
-                .iter()
-                .any(|c| protocol.as_ref().is_none_or(|p| &c.snapshot.protocol == p));
-            matching
-                && !children_need_met(
-                    table,
-                    rec,
-                    (protocol.as_ref(), condition, filter.as_ref(), *allow_empty),
-                )
+    for need in needs {
+        let holds = match need {
+            NeedSpec::Children {
+                protocol,
+                condition,
+                filter,
+                allow_empty,
+            } => {
+                let matching = open_children
+                    .iter()
+                    .any(|c| protocol.as_ref().is_none_or(|p| &c.snapshot.protocol == p));
+                matching
+                    && !children_need_met(
+                        table,
+                        rec,
+                        (protocol.as_ref(), condition, filter.as_ref(), *allow_empty),
+                    )
+            }
+            NeedSpec::Any { of } => {
+                !any_need_already_met((artifacts, table), ctx, need, (rec, computed), eval)
+                    && needs_open_child(
+                        ctx,
+                        (artifacts, table),
+                        (rec, computed),
+                        (open_children, of),
+                        eval,
+                    )
+            }
+            NeedSpec::Check { .. }
+            | NeedSpec::Answer { .. }
+            | NeedSpec::Authorization(_)
+            | NeedSpec::Message { .. }
+            | NeedSpec::CasesEnded { .. }
+            | NeedSpec::Parent(_)
+            | NeedSpec::Slot { .. }
+            | NeedSpec::BoundReached { .. } => false,
+        };
+        if holds {
+            return true;
         }
-        NeedSpec::Any { of } => {
-            !any_need_already_met((artifacts, table), ctx, need, rec, computed)
-                && needs_open_child(ctx, (artifacts, table), (rec, computed), open_children, of)
-        }
-        NeedSpec::Check { .. }
-        | NeedSpec::Answer { .. }
-        | NeedSpec::Authorization(_)
-        | NeedSpec::Message { .. }
-        | NeedSpec::CasesEnded { .. }
-        | NeedSpec::Parent(_)
-        | NeedSpec::Slot { .. }
-        | NeedSpec::BoundReached { .. } => false,
-    })
+    }
+    false
 }
 
 fn clock_can_move(spec: &CasesSpec, rec: &CaseRecord, role: &RoleName) -> bool {
@@ -777,7 +804,7 @@ fn need_reachable_for_debt(
         NeedSpec::BoundReached { step } => bound_reached_marked(proto, rec, step),
         NeedSpec::CasesEnded { field } => cases_ended_met(table, rec, field),
         NeedSpec::Parent(need) => parent_need_met(table, rec, need),
-        NeedSpec::Slot { slot } => slot_met(artifacts, table, rec, slot),
+        NeedSpec::Slot { slot } => slot_met((artifacts, table), rec, slot, &mut PeerEval::None),
         NeedSpec::Any { of } => of
             .iter()
             .any(|sub| need_reachable_for_debt(artifacts, proto, sub, table, rec)),

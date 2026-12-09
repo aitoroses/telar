@@ -8,7 +8,7 @@ use super::engine_commit::{
 };
 use super::engine_errors::EngineError;
 use super::engine_stager::{StagedBatch, Stager};
-use super::needs::{BoundEval, ComputedOverlay, NeedInputs};
+use super::needs::{BoundEval, ComputedOverlay, NeedInputs, PeerEval};
 use super::queries::{DebtCadence, DebtReason, DebtSubject, Listing, OpenDebt};
 use super::refusal::{answer_shape_guide, attach_step_guide, role_guide, seat_label_guide};
 use super::{
@@ -326,19 +326,20 @@ fn commit_checked_answer<S: TrailStore, C: Clock>(
     admitted: AdmittedAnswer,
 ) -> Result<Vec<Entry>, EngineError> {
     let (case_id, role, answer_shape, payload) = admitted.into_parts();
-    let wrap = |artifacts: &BTreeMap<CasesHash, CasesSpec>, table: &CaseTable, err| {
-        attach_case_guide(
-            (artifacts, spec),
-            (proto, step),
-            (table, &case_id),
-            NeedInputs::default(),
-            err,
-        )
+    let wrap = |engine: &Engine<S, C>, err| {
+        engine.with_peer_eval(|eval| {
+            attach_case_guide(
+                (engine.reducer().artifacts(), spec),
+                (proto, step),
+                (engine.reducer().table(), &case_id),
+                (NeedInputs::default(), eval),
+                err,
+            )
+        })
     };
-    check_step_bound(engine, &case_id, proto, step)
-        .map_err(|err| wrap(engine.reducer().artifacts(), engine.reducer().table(), err))?;
-    let auth_proof = check_step_auth(engine, spec, &case_id, seat_id, step)
-        .map_err(|err| wrap(engine.reducer().artifacts(), engine.reducer().table(), err))?;
+    check_step_bound(engine, &case_id, proto, step).map_err(|err| wrap(engine, err))?;
+    let auth_proof =
+        check_step_auth(engine, spec, &case_id, seat_id, step).map_err(|err| wrap(engine, err))?;
     let mut memo = Memo::new();
     let evaluated = engine.with_selector(&mut memo, |sel| {
         evaluate_step_computed((spec, engine.reducer().table()), &case_id, step, sel)
@@ -353,11 +354,14 @@ fn commit_checked_answer<S: TrailStore, C: Clock>(
         payload: payload.clone(),
     };
     let computed = evaluated.as_ref().map(|e| &e.holds);
-    verify_needs_with_guide(
-        (artifacts, spec, proto, step),
-        (table, &case_id),
-        (&evidence, auth_proof.as_ref(), computed),
-    )?;
+    engine.with_peer_eval(|eval| {
+        verify_needs_with_guide(
+            (artifacts, spec, proto, step),
+            (table, &case_id),
+            (&evidence, auth_proof.as_ref(), computed),
+            eval,
+        )
+    })?;
     commit_answer_step(
         engine,
         (&case_id, seat_id, &role),
@@ -378,13 +382,14 @@ fn verify_needs_with_guide(
     (artifacts, spec, proto, step): NeedGuideSpec<'_>,
     (table, case_id): (&CaseTable, &CaseId),
     (evidence, auth_proof, computed): AnswerCheckInputs<'_>,
+    eval: &mut PeerEval<'_>,
 ) -> Result<(), EngineError> {
     verify_answer_step_needs(
         (artifacts, table),
         (proto, step),
         case_id,
         (evidence, auth_proof),
-        computed.map(ComputedOverlay::Evaluated),
+        (computed.map(ComputedOverlay::Evaluated), eval),
     )
     .map_err(|err| {
         let auth = auth_proof.map(|p| BatchAuthorization {
@@ -404,7 +409,7 @@ fn verify_needs_with_guide(
             (artifacts, spec),
             (proto, step),
             (table, case_id),
-            inputs,
+            (inputs, eval),
             err,
         )
     })
@@ -414,7 +419,7 @@ pub(super) fn attach_case_guide(
     (artifacts, spec): (&BTreeMap<CasesHash, CasesSpec>, &CasesSpec),
     (proto, step): (&ProtocolSpec, &StepSpec),
     (table, case_id): (&CaseTable, &CaseId),
-    inputs: NeedInputs<'_>,
+    inputs: (NeedInputs<'_>, &mut PeerEval<'_>),
     err: EngineError,
 ) -> EngineError {
     let Some(rec) = table.cases.get(case_id) else {

@@ -11,7 +11,7 @@ use super::engine_stager::{
     HookGate, StagedBatch, Stager, StagerEval, WorldCheck, check_recipients, opened_fact,
 };
 use super::moves::{CaseMove, stage_move};
-use super::needs::open_slot_waiters;
+use super::needs::{is_waiter_advance_fact, open_slot_waiters};
 use super::rule_version::RuleVersion;
 use super::wait_withdraw::{stage_record_wait, stage_withdraw};
 use super::{CaseTable, ReplayError, WorldReducer};
@@ -279,16 +279,7 @@ fn is_slot_waiter_fact(
     table: &CaseTable,
     fact: &Fact,
 ) -> bool {
-    let (Fact::StepTaken { case_id, .. }
-    | Fact::CheckObserved {
-        case_id,
-        method: CheckMethod::Computed { .. },
-        ..
-    }) = fact
-    else {
-        return false;
-    };
-    open_slot_waiters(artifacts, table).contains(case_id)
+    is_waiter_advance_fact(fact, &open_slot_waiters(artifacts, table))
 }
 
 fn recover_input<'a>(

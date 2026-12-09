@@ -2,10 +2,9 @@ expect: shown debts are payable violated
 bug: the admission check builds a proof for an authorization inside any, although submission builds one only for a top-level authorization
 
 diff --git a/crates/telar-core/src/case/lib/admission.rs b/crates/telar-core/src/case/lib/admission.rs
-index 3d6cccc..6427d27 100644
 --- a/crates/telar-core/src/case/lib/admission.rs
 +++ b/crates/telar-core/src/case/lib/admission.rs
-@@ -140,7 +140,15 @@ fn admit_answer(
+@@ -159,7 +159,15 @@ fn admit_answer(
          BoundOutcome::FirstHit { .. } => return Ok(Admission::BoundLimit(step.name)),
          BoundOutcome::Spent { limit } => return Err(bound_reached(&step, limit, Vec::new())),
      }
@@ -19,6 +18,6 @@ index 3d6cccc..6427d27 100644
 +            _ => None,
 +        })
 +    });
-     let proof = target.map(|t| step_authorization((spec, table), (rec, seat), t));
-     let proof = proof.transpose()?;
-     let computed = possible_computed(spec, rec, &step);
+     let proof = target
+         .map(|t| step_authorization((spec, table), (rec, seat), t))
+         .transpose()?;

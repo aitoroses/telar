@@ -7,7 +7,7 @@ use super::engine_errors::EngineError;
 use super::engine_ops::{
     answer_debts, check_case_and_seat, check_seat_label, no_shape_problem, variant_step,
 };
-use super::needs::ComputedOverlay;
+use super::needs::{ComputedOverlay, PeerEval};
 use super::queries::OpenDebt;
 use super::table_apply::std_computed_unless_ruled_out;
 use super::{AnswerEvidence, CasePhase, CaseRecord, CaseTable, Seams};
@@ -137,7 +137,7 @@ fn admit_candidate(
 ) -> Result<Admission, EngineError> {
     match candidate {
         Candidate::Answer { variant } => admit_answer(world, seat, variant.as_deref(), seams),
-        Candidate::Message { kind } => admit_message(world, seat, kind),
+        Candidate::Message { kind } => admit_message(world, seat, kind, seams),
     }
 }
 
@@ -145,23 +145,10 @@ fn admit_answer(
     (artifacts, spec, table): AdmitWorld<'_>,
     (rec, seat): (&CaseRecord, EligibleSeat<'_>),
     variant: Option<&str>,
-    seams: Seams<'_>,
+    (validators, evaluators): Seams<'_>,
 ) -> Result<Admission, EngineError> {
     let case_id = rec.snapshot.id();
-    let debts = answer_debts(spec, rec, case_id);
-    let takes = |d: &&OpenDebt| debt_takes(spec, rec, d, variant);
-    let (own, others): (Vec<&OpenDebt>, Vec<&OpenDebt>) =
-        debts.iter().partition(|d| d.role() == seat.role());
-    let Some(debt) = own.into_iter().find(takes) else {
-        if others.iter().any(takes) {
-            let role = seat.role().as_str().to_owned();
-            return Err(EngineError::WrongRole { role, guide: None });
-        }
-        return Err(EngineError::InvalidAnswerShape {
-            problems: Box::new(no_shape_problem(rec.snapshot.state())),
-            guide: None,
-        });
-    };
+    let debt = select_role_debt(spec, rec, seat.role(), variant)?;
     if debt.shape().is_bound_resolution() {
         return Ok(Admission::BoundResolution);
     }
@@ -173,8 +160,9 @@ fn admit_answer(
         BoundOutcome::Spent { limit } => return Err(bound_reached(&step, limit, Vec::new())),
     }
     let target = step.authorization();
-    let proof = target.map(|t| step_authorization((spec, table), (rec, seat), t));
-    let proof = proof.transpose()?;
+    let proof = target
+        .map(|t| step_authorization((spec, table), (rec, seat), t))
+        .transpose()?;
     let computed = possible_computed(spec, rec, &step);
     let tag = (proto
         .role_answer_shapes
@@ -188,15 +176,41 @@ fn admit_answer(
         payload: variant_payload(tag, variant),
     };
     let needs = (&evidence, proof.as_ref());
+    let mut eval = PeerEval::Check(validators, &mut *evaluators);
     verify_answer_step_needs(
         (artifacts, table),
         (proto, &step),
         case_id,
         needs,
-        Some(ComputedOverlay::Possible(&computed)),
+        (Some(ComputedOverlay::Possible(&computed)), &mut eval),
     )?;
-    refuse_ruled_out(seams, spec, rec, &step)?;
+    refuse_ruled_out((validators, evaluators), spec, rec, &step)?;
     Ok(Admission::Step(step.name))
+}
+
+fn select_role_debt(
+    spec: &CasesSpec,
+    rec: &CaseRecord,
+    role: &RoleName,
+    variant: Option<&str>,
+) -> Result<OpenDebt, EngineError> {
+    let debts = answer_debts(spec, rec, rec.snapshot.id());
+    let takes = |d: &&OpenDebt| debt_takes(spec, rec, d, variant);
+    let (own, others): (Vec<&OpenDebt>, Vec<&OpenDebt>) =
+        debts.iter().partition(|d| d.role() == role);
+    if let Some(debt) = own.into_iter().find(takes) {
+        return Ok(debt.clone());
+    }
+    if others.iter().any(takes) {
+        return Err(EngineError::WrongRole {
+            role: role.as_str().to_owned(),
+            guide: None,
+        });
+    }
+    Err(EngineError::InvalidAnswerShape {
+        problems: Box::new(no_shape_problem(rec.snapshot.state())),
+        guide: None,
+    })
 }
 
 fn refuse_ruled_out(
@@ -232,13 +246,20 @@ fn admit_message(
     (artifacts, spec, table): AdmitWorld<'_>,
     (rec, seat): (&CaseRecord, EligibleSeat<'_>),
     kind: &MessageKindName,
+    (validators, evaluators): Seams<'_>,
 ) -> Result<Admission, EngineError> {
     message_decl(spec, kind)?;
     let Some(proto) = spec.protocols().get(rec.snapshot.protocol()) else {
         return Ok(Admission::MessageOnly);
     };
-    let Some(step) = direct_message_step((artifacts, table), proto, rec, (Some(seat.role()), kind))
-    else {
+    let mut eval = PeerEval::Check(validators, evaluators);
+    let Some(step) = direct_message_step(
+        (artifacts, table),
+        proto,
+        rec,
+        (Some(seat.role()), kind),
+        &mut eval,
+    ) else {
         return Ok(Admission::MessageOnly);
     };
     match bound_outcome(rec, proto, &step) {

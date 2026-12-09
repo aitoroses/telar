@@ -3,17 +3,21 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use telar_core::case::{
-        CheckOutcome, DebtSubject, Engine, EngineError, NeedStatus, ReplayError, replay_from_store,
+        CheckOutcome, DebtSubject, Engine, EngineError, NeedStatus, ReplayError,
+        SendMessageRequest, replay_from_store, replay_from_store_with,
     };
     use telar_core::protocol::{
-        CaseId, CheckId, DataMap, ExactJson, InstallationSpec, NonEmptyString, ProtocolName,
-        RoleName, SlotLimit, SlotName, StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
+        CaseId, CheckId, DataMap, EvaluatorId, ExactJson, InstallationSpec, MessageKindName,
+        NonEmptyString, ProtocolName, RoleName, SlotLimit, SlotName, StoredInstallationSpec,
+        ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::{
         Fact, MemoryTrailStore, StoredEntry, StoredProvenance, TrailStore, WaitTarget,
     };
-    use telar_core::world::{ManualClock, NoEvaluators, TimestampMs};
+    use telar_core::world::{
+        CheckEvaluator, Evaluation, EvaluatorError, ManualClock, NoEvaluators, TimestampMs,
+    };
 
     type Eng = Engine<MemoryTrailStore, ManualClock>;
 
@@ -439,5 +443,311 @@ mod tests {
         };
         let decoded = stored.check().unwrap();
         assert_eq!(decoded.fact(), &with_slots);
+    }
+
+    #[derive(Debug)]
+    struct StdScoreOk;
+
+    impl CheckEvaluator for StdScoreOk {
+        fn evaluate(
+            &mut self,
+            _: &EvaluatorId,
+            args: &DataMap,
+        ) -> Result<Evaluation, EvaluatorError> {
+            let score = args
+                .get("score")
+                .and_then(|v| v.to_json_string().parse::<i64>().ok())
+                .unwrap_or(0);
+            Ok(if score > 0 {
+                Evaluation::pass(None)
+            } else {
+                Evaluation::fail(None)
+            })
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum ComputedMode {
+        Seat,
+        Auto,
+    }
+
+    fn computed_slot_spec(build_limit: u64, mode: ComputedMode) -> Value {
+        let mut spec = auto_slot_spec(Some(build_limit));
+        spec["schemas"]["score-in"] =
+            json!({"kind": "struct", "fields": {"score": {"schema": {"kind": "number"}}}});
+        spec["schemas"]["work-data"] = json!({"kind": "struct", "fields": {
+            "title": {"schema": {"kind": "ref", "schema": "str"}},
+            "score": {"schema": {"kind": "number"}}
+        }});
+        spec["checks"]["score.ok"] =
+            json!({"input": "score-in", "evaluator": "telar.std/compare/1"});
+        let chk =
+            json!({"kind": "check", "check": "score.ok", "args": {"score": {"$field": "score"}}});
+        let slot = json!({"kind": "slot", "slot": "build"});
+        spec["protocols"]["work"]["steps"][0]["needs"] = match mode {
+            ComputedMode::Auto => json!([chk, slot]),
+            ComputedMode::Seat => json!([ans("worker", "Start"), chk, slot]),
+        };
+        spec
+    }
+
+    fn new_std_engine(spec: InstallationSpec) -> Eng {
+        Engine::new(
+            spec,
+            MemoryTrailStore::new(),
+            ManualClock::new(TimestampMs::new(1_000)),
+            ValidatorRegistry::new(),
+            (Box::new(StdScoreOk), None),
+        )
+        .unwrap()
+    }
+
+    fn open_scored(eng: &mut Eng, title: &str, score: i64) -> CaseId {
+        let proto = ProtocolName::new("work").unwrap();
+        eng.open_case(
+            &proto,
+            data(&[("title", json!(title)), ("score", json!(score))]),
+        )
+        .unwrap()
+        .case_id
+    }
+
+    fn assert_replays_std(eng: &Eng) {
+        let mut evals = StdScoreOk;
+        let replayed =
+            replay_from_store_with(eng.store(), &ValidatorRegistry::new(), &mut evals).unwrap();
+        assert_eq!(replayed.cases(), &eng.snapshots());
+    }
+
+    #[test]
+    fn returning_peer_with_holding_std_computed_check_keeps_priority() {
+        let mut eng = new_std_engine(admit(&computed_slot_spec(1, ComputedMode::Seat)));
+        let worker = bind_worker(&mut eng);
+        let c1 = open_scored(&mut eng, "returning", 10);
+        submit_tag(&mut eng, &c1, &worker, "Start");
+        submit_tag(&mut eng, &c1, &worker, "Rework");
+        submit_tag(&mut eng, &c1, &worker, "Requeue");
+        let c2 = open_scored(&mut eng, "new", 10);
+
+        assert_eq!(eng.debts(&c2).len(), 0);
+        assert!(eng.awaited_cases(&c2).contains(&c1));
+        let payload = data(&[("_tag", json!("Start"))]);
+        let admitted = eng
+            .admit_answer(&c2, &worker, DebtSubject::State, &payload)
+            .unwrap();
+        let err = eng.submit_answer(&worker, admitted).unwrap_err();
+        assert!(
+            matches!(err, EngineError::UnsatisfiedNeed { ref reason, .. } if reason.contains("build (0/1)")),
+            "{err:?}"
+        );
+
+        submit_tag(&mut eng, &c1, &worker, "Start");
+        assert_eq!(eng.snapshot(&c1).unwrap().state().as_str(), "building");
+        assert_replays_std(&eng);
+    }
+
+    #[test]
+    fn higher_priority_peer_with_failing_std_computed_check_does_not_block() {
+        let mut eng = new_std_engine(admit(&computed_slot_spec(1, ComputedMode::Seat)));
+        let worker = bind_worker(&mut eng);
+        let c1 = open_scored(&mut eng, "unready", 0);
+        let c2 = open_scored(&mut eng, "ready", 10);
+
+        assert!(!eng.awaited_cases(&c2).contains(&c1));
+        assert_eq!(eng.debts(&c2).len(), 1);
+        submit_tag(&mut eng, &c2, &worker, "Start");
+        assert_eq!(eng.snapshot(&c2).unwrap().state().as_str(), "building");
+        assert_eq!(eng.snapshot(&c1).unwrap().state().as_str(), "queued");
+        assert_replays_std(&eng);
+    }
+
+    #[test]
+    fn advance_slot_waiters_is_noop_when_waiter_computed_check_fails() {
+        let mut eng = new_std_engine(admit(&computed_slot_spec(1, ComputedMode::Auto)));
+        let c1 = open_scored(&mut eng, "unready", 0);
+        assert_eq!(eng.snapshot(&c1).unwrap().state().as_str(), "queued");
+        let before = eng.store().read_all().unwrap().len();
+        let advanced = eng.advance_slot_waiters().unwrap();
+        assert_eq!(advanced.len(), 0);
+        assert_eq!(eng.store().read_all().unwrap().len(), before);
+        assert_replays_std(&eng);
+    }
+
+    fn miss_slot_spec(build_limit: u64) -> Value {
+        let mut spec = auto_slot_spec(Some(build_limit));
+        spec["messages"]["ping"] = json!({
+            "payload": "empty",
+            "template": "ping",
+            "ack": {
+                "kind": "read",
+                "within": 100,
+                "onMiss": [{
+                    "kind": "open",
+                    "protocol": "miss",
+                    "forRole": "worker",
+                    "dataMap": {"title": {"$literal": "missed"}}
+                }]
+            }
+        });
+        spec["protocols"]["work"]["children"] = json!(["miss"]);
+        spec["protocols"]["miss"] = json!({
+            "states": ["open", "done"],
+            "start": "open",
+            "final": ["done"],
+            "data": "work-data",
+            "children": [],
+            "steps": [{"name": "auto-close", "from": "open", "to": "done", "needs": [], "then": []}]
+        });
+        spec
+    }
+
+    #[test]
+    fn advance_slot_waiters_with_expired_ack_miss_noops_without_step_and_replays_on_step() {
+        let mut eng = new_engine(admit(&miss_slot_spec(1)));
+        let worker = bind_worker(&mut eng);
+        let c1 = open_work(&mut eng, "a");
+        let c2 = open_work(&mut eng, "b");
+        assert_eq!(eng.snapshot(&c1).unwrap().state().as_str(), "building");
+        assert_eq!(eng.snapshot(&c2).unwrap().state().as_str(), "queued");
+
+        eng.send_message(SendMessageRequest {
+            case_id: c1,
+            seat_id: worker,
+            to_role: RoleName::new("worker").unwrap(),
+            message_kind: MessageKindName::new("ping").unwrap(),
+            payload: DataMap::new(),
+        })
+        .unwrap();
+        eng.clock_mut().set(TimestampMs::new(1_200));
+
+        let before = eng.store().read_all().unwrap().len();
+        let none = eng.advance_slot_waiters().unwrap();
+        assert_eq!(none.len(), 0);
+        assert_eq!(eng.store().read_all().unwrap().len(), before);
+
+        eng.adopt_spec(admit(&miss_slot_spec(2)), None).unwrap();
+        let advanced = eng.advance_slot_waiters().unwrap();
+        assert!(
+            advanced
+                .iter()
+                .any(|e| matches!(e.fact(), Fact::StepTaken { case_id, .. } if case_id == &c2))
+        );
+        assert_eq!(eng.snapshot(&c2).unwrap().state().as_str(), "building");
+        assert_replays(&eng);
+    }
+
+    fn wakeup_protocol(steps: &Value) -> Value {
+        json!({
+            "states": ["open", "working", "done"],
+            "start": "open",
+            "final": ["done"],
+            "slots": {"build": ["working"]},
+            "data": "work-data",
+            "children": [],
+            "steps": steps
+        })
+    }
+
+    fn peer_wakeup_spec() -> Value {
+        let ready =
+            json!({"kind": "check", "check": "ready", "args": {"title": {"$field": "title"}}});
+        let slot = json!({"kind": "slot", "slot": "build"});
+        let finish = json!({"name": "finish", "from": "working", "to": "done", "needs": [ans("worker", "Done")], "then": []});
+        let seat_steps = json!([
+            {"name": "start", "from": "open", "to": "working", "needs": [ans("worker", "Start"), ready, slot], "then": []},
+            {"name": "poke", "from": "open", "to": "open", "needs": [ans("worker", "Rework")], "bound": {"max": 1, "onLimit": "worker"}, "then": []},
+            finish
+        ]);
+        let auto_steps = json!([
+            {"name": "start", "from": "open", "to": "working", "needs": [ready, slot], "then": []},
+            finish
+        ]);
+        json!({
+            "format": "telar.spec/1",
+            "name": "slots-wakeup",
+            "schemas": schemas_json(),
+            "classes": {},
+            "roles": {"worker": {"view": "all"}},
+            "checks": {"ready": {"input": "ci-in"}},
+            "actions": {},
+            "messages": {},
+            "root": "seatp",
+            "protocols": {
+                "seatp": wakeup_protocol(&seat_steps),
+                "autop": wakeup_protocol(&auto_steps)
+            },
+            "roster": {
+                "seating": {},
+                "bindings": {"worker": {"by": "all"}},
+                "caps": {},
+                "grants": {},
+                "slots": {"build": 1}
+            }
+        })
+    }
+
+    #[test]
+    fn observed_check_flip_to_false_wakes_lower_priority_automatic_waiter() {
+        let mut eng = new_engine(admit(&peer_wakeup_spec()));
+        let seatp = ProtocolName::new("seatp").unwrap();
+        let autop = ProtocolName::new("autop").unwrap();
+        let ready = CheckId::new("ready").unwrap();
+        let a = eng
+            .open_case(&seatp, data(&[("title", json!("a"))]))
+            .unwrap()
+            .case_id;
+        let b = eng
+            .open_case(&autop, data(&[("title", json!("b"))]))
+            .unwrap()
+            .case_id;
+
+        let args_a = data(&[("title", json!("a"))]);
+        let args_b = data(&[("title", json!("b"))]);
+        eng.observe_check(&ready, &args_a, CheckOutcome::Passed, None)
+            .unwrap();
+        eng.observe_check(&ready, &args_b, CheckOutcome::Passed, None)
+            .unwrap();
+        assert_eq!(eng.snapshot(&a).unwrap().state().as_str(), "open");
+        assert_eq!(eng.snapshot(&b).unwrap().state().as_str(), "open");
+
+        eng.observe_check(&ready, &args_a, CheckOutcome::Failed, None)
+            .unwrap();
+        assert_eq!(eng.snapshot(&b).unwrap().state().as_str(), "working");
+        assert_replays(&eng);
+    }
+
+    #[test]
+    fn bound_limit_reached_on_higher_priority_peer_wakes_lower_priority_waiter() {
+        let mut eng = new_engine(admit(&peer_wakeup_spec()));
+        let worker = bind_worker(&mut eng);
+        let seatp = ProtocolName::new("seatp").unwrap();
+        let autop = ProtocolName::new("autop").unwrap();
+        let ready = CheckId::new("ready").unwrap();
+        let a = eng
+            .open_case(&seatp, data(&[("title", json!("a"))]))
+            .unwrap()
+            .case_id;
+        submit_tag(&mut eng, &a, &worker, "Rework");
+        let b = eng
+            .open_case(&autop, data(&[("title", json!("b"))]))
+            .unwrap()
+            .case_id;
+        let args_a = data(&[("title", json!("a"))]);
+        let args_b = data(&[("title", json!("b"))]);
+        eng.observe_check(&ready, &args_a, CheckOutcome::Passed, None)
+            .unwrap();
+        eng.observe_check(&ready, &args_b, CheckOutcome::Passed, None)
+            .unwrap();
+        assert_eq!(eng.snapshot(&b).unwrap().state().as_str(), "open");
+
+        let payload = data(&[("_tag", json!("Rework"))]);
+        let admitted = eng
+            .admit_answer(&a, &worker, DebtSubject::State, &payload)
+            .unwrap();
+        let err = eng.submit_answer(&worker, admitted).unwrap_err();
+        assert!(matches!(err, EngineError::BoundReached { .. }), "{err:?}");
+        assert_eq!(eng.snapshot(&b).unwrap().state().as_str(), "working");
+        assert_replays(&eng);
     }
 }

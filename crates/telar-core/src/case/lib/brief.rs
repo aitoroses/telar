@@ -1,7 +1,7 @@
 use super::answer::answer_instructions;
 use super::computed::eval_std_computed;
 use super::inbox::{SeatDelivery, SeatMessage, compute_seat_messages};
-use super::needs::{BoundEval, NeedInputs, UsedNeeds, eval_need};
+use super::needs::{BoundEval, NeedInputs, PeerEval, UsedNeeds, eval_need};
 use super::next_steps::format_slot_detail;
 use super::queries::{
     DebtReason, DebtSubject, Listing, OpenDebt, compute_seat_debts, compute_table_seat_view,
@@ -393,9 +393,10 @@ fn build_brief_step(
 fn step_conditions(
     ctx @ (_, spec, _, step): BriefSpecCtx<'_>,
     (table, rec, visible): (&CaseTable, &CaseRecord, &DataMap),
-    seams: Seams<'_>,
+    (validators, evaluators): Seams<'_>,
 ) -> Vec<BriefCondition> {
-    let computed = eval_std_computed(seams, spec, rec, &step.needs);
+    let computed = eval_std_computed((validators, &mut *evaluators), spec, rec, &step.needs);
+    let mut eval = PeerEval::Check(validators, evaluators);
     let mut out = Vec::new();
     for (idx, need) in step.needs.iter().enumerate() {
         if matches!(
@@ -412,7 +413,7 @@ fn step_conditions(
             ctx,
             (table, rec, visible),
             (&[idx], need),
-            &computed,
+            (&computed, &mut eval),
         ));
     }
     out
@@ -422,7 +423,7 @@ fn brief_condition(
     (artifacts, spec, proto, step): BriefSpecCtx<'_>,
     (table, rec, visible): (&CaseTable, &CaseRecord, &DataMap),
     (path, need): (&[usize], &NeedSpec),
-    computed: &ComputedHolds,
+    (computed, eval): (&ComputedHolds, &mut PeerEval<'_>),
 ) -> BriefCondition {
     let met = match need {
         NeedSpec::Answer { .. } | NeedSpec::Authorization(_) | NeedSpec::Message { .. } => true,
@@ -444,7 +445,7 @@ fn brief_condition(
                 (proto, &step.from),
                 need,
                 (rec.snapshot.id(), inputs),
-                &mut used,
+                (&mut used, eval),
             )
             .unwrap_or(false)
         }

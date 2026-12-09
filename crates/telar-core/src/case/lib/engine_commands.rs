@@ -6,7 +6,7 @@ use super::engine::{Engine, NextCounters};
 use super::engine_errors::{BoundSeat, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability};
 use super::engine_stager::{HookGate, WorldCheck, check_recipients, opened_fact, pair_send_gate};
 use super::moves::{CaseMove, stage_move};
-use super::needs::open_slot_waiters;
+use super::needs::{is_waiter_advance_fact, open_slot_waiters};
 use super::replay::{
     apply_replay_batches, check_and_verify_batches_since, load_replay_artifacts_with,
 };
@@ -222,15 +222,25 @@ pub(super) fn adopt_spec<S: TrailStore, C: Clock>(
 pub(super) fn advance_slot_waiters<S: TrailStore, C: Clock>(
     engine: &mut Engine<S, C>,
 ) -> Result<Vec<Entry>, EngineError> {
-    let waiters = open_slot_waiters(engine.reducer.artifacts(), engine.reducer.table());
-    if waiters.is_empty() {
+    if open_slot_waiters(engine.reducer.artifacts(), engine.reducer.table()).is_empty() {
         return Ok(Vec::new());
     }
     let mut staged = engine.begin_batch()?;
     let before = staged.entries.len();
-    staged.table.batch_touched.extend(waiters);
+    let waiters = open_slot_waiters(engine.reducer.artifacts(), &staged.table);
+    if waiters.is_empty() {
+        return Ok(Vec::new());
+    }
+    staged.table.batch_touched.extend(waiters.iter().cloned());
     engine.stager().stage_cascade_and_deliveries(&mut staged)?;
-    if staged.entries.len() == before {
+    let added = staged.entries.get(before..).unwrap_or_default();
+    let starts_with_waiter = added
+        .first()
+        .is_some_and(|e| is_waiter_advance_fact(e.fact(), &waiters));
+    let has_waiter_step = added
+        .iter()
+        .any(|e| matches!(e.fact(), Fact::StepTaken { case_id, .. } if waiters.contains(case_id)));
+    if !starts_with_waiter || !has_waiter_step {
         return Ok(Vec::new());
     }
     engine.finalize_staged_batch(staged)

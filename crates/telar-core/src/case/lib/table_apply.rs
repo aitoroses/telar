@@ -7,7 +7,8 @@ use super::delivery::{apply_delivery_fact, apply_hook_observed};
 use super::effects::{ChildOpenPolicy, PendingEffect};
 use super::moves::apply_case_moved;
 use super::needs::{
-    NeedInputs, UsedNeeds, cases_awaiting, cases_awaiting_slot, children_awaiting_parent, eval_need,
+    NeedInputs, PeerEval, UsedNeeds, cases_awaiting, cases_awaiting_slot, children_awaiting_parent,
+    eval_need,
 };
 use super::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
 use super::rule_version::RuleVersion;
@@ -938,8 +939,8 @@ pub(super) fn any_need_already_met(
     world: (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
     ctx: (&ProtocolSpec, &StateName),
     need: &NeedSpec,
-    rec: &CaseRecord,
-    computed: &ComputedHolds,
+    (rec, computed): (&CaseRecord, &ComputedHolds),
+    eval: &mut PeerEval<'_>,
 ) -> bool {
     let inputs = NeedInputs {
         computed: Some(computed),
@@ -947,7 +948,13 @@ pub(super) fn any_need_already_met(
     };
     let mut used = UsedNeeds::default();
     matches!(
-        eval_need(world, ctx, need, (rec.snapshot.id(), inputs), &mut used),
+        eval_need(
+            world,
+            ctx,
+            need,
+            (rec.snapshot.id(), inputs),
+            (&mut used, eval)
+        ),
         Ok(true)
     )
 }
@@ -985,11 +992,13 @@ pub(super) fn awaited_checks_for_record(
         let Some(computed) = std_computed_unless_ruled_out(seams, spec, rec, step) else {
             continue;
         };
+        let mut eval = PeerEval::Check(validators, &mut *evaluators);
         collect_awaited_in_needs(
             (artifacts, spec, proto, &step.from),
             (table, rec, &computed),
             &step.needs,
             (&mut seen, &mut out),
+            &mut eval,
         );
     }
     collect_awaited_wait_checks(spec, rec, (&mut seen, &mut out));
@@ -1027,6 +1036,7 @@ fn collect_awaited_in_needs(
     target @ (table, rec, computed): AwaitedTarget<'_>,
     needs: &[NeedSpec],
     (seen, out): AwaitedAcc<'_>,
+    eval: &mut PeerEval<'_>,
 ) {
     for need in needs {
         match need {
@@ -1042,10 +1052,10 @@ fn collect_awaited_in_needs(
                     (artifacts, table),
                     (proto, step_from),
                     need,
-                    rec,
-                    computed,
+                    (rec, computed),
+                    eval,
                 ) {
-                    collect_awaited_in_needs(ctx, target, of, (seen, out));
+                    collect_awaited_in_needs(ctx, target, of, (seen, out), eval);
                 }
             }
             NeedSpec::Answer { .. }

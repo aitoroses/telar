@@ -5,7 +5,7 @@ use super::engine_errors::EngineError;
 use super::engine_ops::{attach_case_guide, check_case_and_seat, pinned_spec};
 use super::engine_stager::{StagedBatch, Stager};
 use super::needs::{
-    BoundEval, ComputedOverlay, NeedInputs, children_need_met, closes_over_open_children,
+    BoundEval, ComputedOverlay, NeedInputs, PeerEval, children_need_met, closes_over_open_children,
     eval_step_needs, slot_met,
 };
 use super::next_steps::format_slot_detail;
@@ -132,11 +132,11 @@ pub(super) fn step_authorization(
 }
 
 pub(super) fn verify_answer_step_needs(
-    (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
+    world @ (_, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
     (proto, step): (&ProtocolSpec, &StepSpec),
     case_id: &CaseId,
     (ans, auth_proof): (&AnswerEvidence, Option<&AuthorizationProof>),
-    computed: Option<ComputedOverlay<'_>>,
+    (computed, eval): (Option<ComputedOverlay<'_>>, &mut PeerEval<'_>),
 ) -> Result<(), EngineError> {
     let Some(rec) = table.cases.get(case_id) else {
         return Ok(());
@@ -160,7 +160,7 @@ pub(super) fn verify_answer_step_needs(
         ..NeedInputs::default()
     }
     .with_overlay(computed);
-    if eval_step_needs((artifacts, table), (proto, step), case_id, inputs)?.is_some() {
+    if eval_step_needs(world, (proto, step), case_id, inputs, eval)?.is_some() {
         return Ok(());
     }
     if ended_children_blocking(table, rec, step) {
@@ -169,28 +169,29 @@ pub(super) fn verify_answer_step_needs(
             guide: None,
         });
     }
-    if let Some(err) = unmet_slot_error(artifacts, table, rec, step) {
+    if let Some(err) = unmet_slot_error(world, rec, step, eval) {
         return Err(err);
     }
     Err(unsatisfied_step(step))
 }
 
 fn unmet_slot_error(
-    artifacts: &BTreeMap<CasesHash, CasesSpec>,
-    table: &CaseTable,
+    world @ (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
     rec: &CaseRecord,
     step: &StepSpec,
+    eval: &mut PeerEval<'_>,
 ) -> Option<EngineError> {
-    step.slot_needs().into_iter().find_map(|slot| {
-        if slot_met(artifacts, table, rec, slot) {
-            return None;
+    for slot in step.slot_needs() {
+        if slot_met(world, rec, slot, eval) {
+            continue;
         }
         let detail = format_slot_detail(artifacts, table, slot);
-        Some(EngineError::UnsatisfiedNeed {
+        return Some(EngineError::UnsatisfiedNeed {
             reason: format!("slot {detail} is unavailable"),
             guide: None,
-        })
-    })
+        });
+    }
+    None
 }
 
 pub(super) fn unsatisfied_step(step: &StepSpec) -> EngineError {
@@ -295,22 +296,27 @@ pub(super) fn run_send_message<S: TrailStore, C: Clock>(
         validate_direct_message(&spec, engine.validators(), to_role, message_kind, &payload)?;
     let proto = spec.protocols().get(rec.snapshot.protocol()).cloned();
     let msg_step = proto.as_ref().and_then(|p| {
-        direct_message_step(
-            (engine.reducer().artifacts(), engine.reducer().table()),
-            p,
-            rec,
-            (Some(&from_role), message_kind),
-        )
+        engine.with_peer_eval(|eval| {
+            direct_message_step(
+                (engine.reducer().artifacts(), engine.reducer().table()),
+                p,
+                rec,
+                (Some(&from_role), message_kind),
+                eval,
+            )
+        })
     });
     if let (Some(p), Some(step)) = (proto.as_ref(), msg_step.as_ref()) {
         check_step_bound(engine, case_id, p, step).map_err(|err| {
-            attach_case_guide(
-                (engine.reducer().artifacts(), &spec),
-                (p, step),
-                (engine.reducer().table(), case_id),
-                NeedInputs::default(),
-                err,
-            )
+            engine.with_peer_eval(|eval| {
+                attach_case_guide(
+                    (engine.reducer().artifacts(), &spec),
+                    (p, step),
+                    (engine.reducer().table(), case_id),
+                    (NeedInputs::default(), eval),
+                    err,
+                )
+            })
         })?;
     }
     let mut staged = engine.begin_batch()?;
@@ -347,16 +353,18 @@ pub(super) fn stage_direct_message(
     };
     let case_id = case_id.clone();
     let step = staged.table.cases.get(&case_id).and_then(|rec| {
-        let spec = writer
-            .artifacts
+        let artifacts = writer.artifacts;
+        let spec = artifacts
             .get(rec.snapshot.spec_version())
             .unwrap_or(writer.cases);
         let proto = spec.protocols().get(rec.snapshot.protocol())?;
+        let mut eval = writer.peer_eval();
         let step = direct_message_step(
-            (writer.artifacts, &staged.table),
+            (artifacts, &staged.table),
             proto,
             rec,
             (from_role.as_ref(), message_kind),
+            &mut eval,
         )?;
         Some((proto, step))
     });
@@ -427,10 +435,11 @@ pub(super) fn message_decl<'a>(
 }
 
 pub(super) fn direct_message_step(
-    (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
+    world: (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
     proto: &ProtocolSpec,
     rec: &CaseRecord,
     (from_role, kind): (Option<&RoleName>, &MessageKindName),
+    eval: &mut PeerEval<'_>,
 ) -> Option<StepSpec> {
     if rec.pending_bound.is_some() {
         return None;
@@ -443,5 +452,5 @@ pub(super) fn direct_message_step(
         message: Some(&msg),
         ..NeedInputs::default()
     };
-    select_message_step(artifacts, table, proto, rec, inputs).cloned()
+    select_message_step(world, proto, rec, inputs, eval).cloned()
 }

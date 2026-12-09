@@ -5,7 +5,7 @@ use super::delivery::{
 use super::effects::{
     OpenDataProblem, admit_external_open_data, authorize_seat, resolve_effective_bounds,
 };
-use super::needs::NeedInputs;
+use super::needs::{NeedInputs, PeerEval};
 use super::rule_version::{OpenRules, RuleVersion, recorded_open};
 use super::steps::{
     apply_action_completed, apply_action_requested, apply_bound_limit, apply_bound_resolved,
@@ -713,7 +713,8 @@ fn verify_message_not_bound_blocked(
         message: Some(msg),
         ..NeedInputs::default()
     };
-    if let Some(step) = select_message_step(artifacts, table, proto, rec, inputs)
+    if let Some(step) =
+        select_message_step((artifacts, table), proto, rec, inputs, &mut PeerEval::None)
         && step_bound_blocked(rec, step)
     {
         return Err(ReplayError::InvalidBound {

@@ -1,6 +1,6 @@
 use super::answer::resolve_debt_schema;
 use super::engine_errors::EngineError;
-use super::needs::{NeedInputs, UsedNeeds, children_need_met, eval_need};
+use super::needs::{NeedInputs, PeerEval, UsedNeeds, children_need_met, eval_need};
 use super::queries::OpenDebt;
 use super::table_apply::resolve_args;
 use super::{CaseRecord, CaseTable};
@@ -356,7 +356,7 @@ pub(super) fn unmet_need_guide(
     (proto, step): (&ProtocolSpec, &StepSpec),
     table: &CaseTable,
     rec: &CaseRecord,
-    inputs: NeedInputs<'_>,
+    (inputs, eval): (NeedInputs<'_>, &mut PeerEval<'_>),
 ) -> Option<String> {
     let case_id = rec.snapshot.id();
     let data = rec.snapshot.data();
@@ -367,7 +367,7 @@ pub(super) fn unmet_need_guide(
             (proto, &step.from),
             need,
             (case_id, inputs),
-            &mut used,
+            (&mut used, eval),
         )
         .unwrap_or(false);
         if !met {
@@ -384,7 +384,7 @@ pub(super) fn attach_step_guide(
     (artifacts, spec): (&BTreeMap<CasesHash, CasesSpec>, &CasesSpec),
     (proto, step): (&ProtocolSpec, &StepSpec),
     (table, rec): (&CaseTable, &CaseRecord),
-    inputs: NeedInputs<'_>,
+    inputs: (NeedInputs<'_>, &mut PeerEval<'_>),
     err: EngineError,
 ) -> EngineError {
     let data = rec.snapshot.data();

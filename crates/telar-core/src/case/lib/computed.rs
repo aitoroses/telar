@@ -1,5 +1,5 @@
 use super::engine_errors::EngineError;
-use super::needs::{ComputedOverlay, PossibleComputed, step_blocked, step_needs_hold};
+use super::needs::{ComputedOverlay, PeerEval, PossibleComputed, step_blocked, step_needs_hold};
 use super::table_apply::{join_display, resolve_args};
 use super::{CasePhase, CaseRecord, CaseTable, ComputedHolds, ExactCheckArgs, ReplayError, Seams};
 use crate::protocol::{
@@ -380,14 +380,27 @@ fn holding_steps<'a>(
     let mut out = Vec::new();
     for step in proto.steps.iter().filter(|s| s.from == rec.snapshot.state) {
         let resolved = resolve_computed(spec, rec, step);
-        let holds = |overlay| step_needs_hold(artifacts, (proto, step), table, case_id, overlay);
         let possible = possible_keys(&resolved);
         let preflight = (!possible.is_empty()).then_some(ComputedOverlay::Possible(&possible));
-        if !holds(preflight) {
+        let mut eval = PeerEval::Case(sel.validators, sel.evaluators);
+        if !step_needs_hold(
+            (artifacts, table),
+            (proto, step),
+            case_id,
+            preflight,
+            &mut eval,
+        ) {
             continue;
         }
         let evaluated = evaluate_resolved(spec, case_id, resolved, sel)?;
-        if holds(Some(ComputedOverlay::Evaluated(&evaluated.holds))) {
+        let mut eval = PeerEval::Case(sel.validators, sel.evaluators);
+        if step_needs_hold(
+            (artifacts, table),
+            (proto, step),
+            case_id,
+            Some(ComputedOverlay::Evaluated(&evaluated.holds)),
+            &mut eval,
+        ) {
             out.push(Candidate {
                 step,
                 facts: evaluated.facts,

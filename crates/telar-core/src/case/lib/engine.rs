@@ -13,7 +13,7 @@ use super::engine_ops::{run_admit_answer, run_submit_answer};
 use super::engine_stager::{HookGate, StagedBatch, Stager, StagerEval, pair_send_gate};
 use super::inbox::{SeatMessage, compute_seat_cases, compute_seat_messages};
 use super::moves::{self, CaseMove, MovePlan};
-use super::needs::case_awaited_cases;
+use super::needs::{PeerEval, case_awaited_cases};
 use super::next_steps::{NextStep, compute_next_steps};
 use super::queries::{
     AnswerNeed, DebtSubject, Listing, MessageMove, OpenDebt, OpenReceipt, compute_answer_needs,
@@ -368,7 +368,19 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     #[must_use]
     pub fn awaited_cases(&self, case_id: &CaseId) -> BTreeSet<CaseId> {
-        case_awaited_cases(self.reducer.artifacts(), self.reducer.table(), case_id)
+        self.with_peer_eval(|eval| {
+            case_awaited_cases(
+                (self.reducer.artifacts(), self.reducer.table()),
+                case_id,
+                eval,
+            )
+        })
+    }
+
+    pub(super) fn with_peer_eval<R>(&self, f: impl FnOnce(&mut PeerEval<'_>) -> R) -> R {
+        let mut evals = self.evaluators.borrow_mut();
+        let mut eval = PeerEval::Check(&self.validators, &mut **evals);
+        f(&mut eval)
     }
 
     #[must_use]

@@ -2,24 +2,28 @@ expect: shown debts are payable violated
 bug: the admission check builds a proof for a role the case class does not authorize, so that role is shown the step
 
 diff --git a/crates/telar-core/src/case/lib/admission.rs b/crates/telar-core/src/case/lib/admission.rs
-index 3d6cccc..855ff57 100644
 --- a/crates/telar-core/src/case/lib/admission.rs
 +++ b/crates/telar-core/src/case/lib/admission.rs
-@@ -141,7 +141,16 @@ fn admit_answer(
+@@ -160,9 +160,19 @@ fn admit_answer(
          BoundOutcome::Spent { limit } => return Err(bound_reached(&step, limit, Vec::new())),
      }
      let target = step.authorization();
--    let proof = target.map(|t| step_authorization((spec, table), (rec, seat), t));
-+    let proof = target.map(|t| {
-+        let class = t.resolve_class(rec.snapshot.data());
-+        let proof = |class| super::effects::AuthorizationProof {
-+            class,
-+            by_seat: seat.id().clone(),
-+            by_role: seat.role().clone(),
-+            on_behalf_of: None,
-+        };
-+        step_authorization((spec, table), (rec, seat), t).or_else(|e| class.map(proof).map_err(|_| e))
-+    });
-     let proof = proof.transpose()?;
+-    let proof = target
+-        .map(|t| step_authorization((spec, table), (rec, seat), t))
+-        .transpose()?;
++    let proof = target
++        .map(|t| {
++            let class = t.resolve_class(rec.snapshot.data());
++            let proof = |class| super::effects::AuthorizationProof {
++                class,
++                by_seat: seat.id().clone(),
++                by_role: seat.role().clone(),
++                on_behalf_of: None,
++            };
++            step_authorization((spec, table), (rec, seat), t)
++                .or_else(|e| class.map(proof).map_err(|_| e))
++        })
++        .transpose()?;
      let computed = possible_computed(spec, rec, &step);
      let tag = (proto
+         .role_answer_shapes
