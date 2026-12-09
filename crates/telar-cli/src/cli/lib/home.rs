@@ -572,10 +572,6 @@ impl InstallationHome {
         Ok(())
     }
 
-    pub(super) fn read_stuck_notices(&self) -> Result<BTreeMap<String, StuckNotice>, String> {
-        self.read_state_map("stuck-notices.json")
-    }
-
     pub(super) fn record_stuck_notice(&self, notice: &StuckNotice) -> Result<(), String> {
         let mut map: BTreeMap<String, StuckNotice> = self.read_state_map("stuck-notices.json")?;
         map.insert(notice.seat.clone(), notice.clone());
@@ -586,6 +582,28 @@ impl InstallationHome {
         let mut map: BTreeMap<String, StuckNotice> = self.read_state_map("stuck-notices.json")?;
         if map.remove(seat).is_some() {
             self.write_state_map("stuck-notices.json", &map)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn read_stuck_notice_replies(&self) -> Result<BTreeMap<String, String>, String> {
+        self.read_state_map("stuck-notice-replies.json")
+    }
+
+    pub(super) fn record_stuck_notice_reply(
+        &self,
+        message_id: &str,
+        reply: &str,
+    ) -> Result<(), String> {
+        let mut map: BTreeMap<String, String> = self.read_state_map("stuck-notice-replies.json")?;
+        map.insert(message_id.to_owned(), reply.to_owned());
+        self.write_state_map("stuck-notice-replies.json", &map)
+    }
+
+    pub(super) fn remove_stuck_notice_reply(&self, message_id: &str) -> Result<(), String> {
+        let mut map: BTreeMap<String, String> = self.read_state_map("stuck-notice-replies.json")?;
+        if map.remove(message_id).is_some() {
+            self.write_state_map("stuck-notice-replies.json", &map)?;
         }
         Ok(())
     }

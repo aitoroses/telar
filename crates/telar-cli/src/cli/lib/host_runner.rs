@@ -16,7 +16,7 @@ use telar_core::case::{
     SeatDelivery, SeatMessage,
 };
 use telar_core::protocol::{
-    CaseId, DataMap, ExactJson, MessageKindName, RoleName, parse_exact_json,
+    CaseId, DataMap, ExactJson, FactId, MessageKindName, RoleName, parse_exact_json,
 };
 use telar_core::seat::{SeatId, SeatKey, SeatRecord};
 use telar_core::trail::Fact;
@@ -32,6 +32,13 @@ use telar_std::host::{
 use telar_store::sqlite::SqliteTrailStore;
 
 #[derive(Debug, Clone)]
+pub(super) struct UnreadLine {
+    pub message: FactId,
+    pub kind: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct ActiveSeatInfo {
     pub id: String,
     pub role: String,
@@ -39,7 +46,7 @@ pub(super) struct ActiveSeatInfo {
     pub work: SeatWork,
     pub cases: Vec<CaseId>,
     pub debt_lines: Vec<String>,
-    pub unread_lines: Vec<String>,
+    pub unread_lines: Vec<UnreadLine>,
     pub wake_debts: Vec<ExactJson>,
 }
 
@@ -47,7 +54,7 @@ pub(super) struct BuiltSeatWork {
     pub work: SeatWork,
     pub cases: Vec<CaseId>,
     pub debt_lines: Vec<String>,
-    pub unread_lines: Vec<String>,
+    pub unread_lines: Vec<UnreadLine>,
     pub wake_debts: Vec<ExactJson>,
 }
 
@@ -143,7 +150,7 @@ impl From<String> for SeatPassError {
 }
 
 fn report_seat_failure(err: &mut impl Write, seat: &str, e: &str) -> Result<(), String> {
-    writeln!(err, "seat {seat} (tried again on the next pass): {e}").map_err(|e| e.to_string())
+    writeln!(err, "seat {seat}: {e}").map_err(|e| e.to_string())
 }
 
 fn report_relay_refusals(
@@ -176,11 +183,13 @@ pub(super) fn run_seat_turn_pass(
 ) -> Result<(), String> {
     let registry = RunnerRegistry::new(config, home);
     let mut pending_notices = Vec::new();
+    let mut pass_err = None;
     for seat in seats {
         let Some(runner_id) = config.seating.effective_runner(&seat.role) else {
-            return Err(render_refusal(
+            pass_err = Some(render_refusal(
                 &registry.missing_runner(&format!("seating.roles.{}.runner", seat.role)),
             ));
+            break;
         };
         let mut ctx = SeatPassCtx {
             config,
@@ -208,10 +217,14 @@ pub(super) fn run_seat_turn_pass(
         match passed {
             Ok(()) => {}
             Err(SeatPassError::Runner(e)) => report_seat_failure(err, &seat.id, &e)?,
-            Err(SeatPassError::Host(e)) => return Err(e),
+            Err(SeatPassError::Host(e)) => {
+                pass_err = Some(e);
+                break;
+            }
         }
     }
-    flush_pending_stuck_notices(config, home, (trail, err), pending_notices)
+    let flushed = flush_pending_stuck_notices(config, home, (trail, err), pending_notices);
+    pass_err.map_or(flushed, Err)
 }
 
 fn record_on_trail(ctx: &mut SeatPassCtx<'_>, report: &RunnerReport) -> Result<(), String> {
@@ -967,9 +980,12 @@ fn deliver_stuck_notice(
                 item.last_reply.clone(),
                 StuckTarget::Role { role: role.clone() },
             );
-            if deliver_notice_message(config, trail, &item.token, (&case_id, &role), &role_notice)
-                .is_ok()
+            if let Ok(message_id) =
+                deliver_notice_message(config, trail, &item.token, (&case_id, &role), &role_notice)
             {
+                if let Some(reply) = role_notice.last_reply.as_deref() {
+                    home.record_stuck_notice_reply(message_id.as_str(), reply)?;
+                }
                 role_notice
             } else {
                 item.token
@@ -1016,7 +1032,7 @@ fn deliver_notice_message(
     token: &StuckNoticeToken,
     (case_id, role): (&CaseId, &str),
     notice: &StuckNotice,
-) -> Result<(), String> {
+) -> Result<FactId, String> {
     let to_role = RoleName::new(role).map_err(|e| format!("HOST_ERROR: {e}"))?;
     let message_kind =
         MessageKindName::new("stuck-notice").map_err(|e| format!("HOST_ERROR: {e}"))?;
@@ -1032,13 +1048,16 @@ fn deliver_notice_message(
     let res = trail.engine.record_notice(req);
     trail.commit()?;
     let entries = res.map_err(|e| engine_err(&e))?;
-    if entries
+    let delivered = entries
         .iter()
-        .any(|e| matches!(e.fact(), Fact::MessageDelivered(_)))
-    {
-        Ok(())
-    } else {
-        Err(String::from("no eligible seat received stuck notice"))
+        .any(|e| matches!(e.fact(), Fact::MessageDelivered(_)));
+    let recorded = entries
+        .iter()
+        .find(|e| matches!(e.fact(), Fact::MessageRecorded { .. }))
+        .map(|e| e.id().clone());
+    match (delivered, recorded) {
+        (true, Some(message_id)) => Ok(message_id),
+        _ => Err(String::from("no eligible seat received stuck notice")),
     }
 }
 
@@ -1068,37 +1087,21 @@ fn format_stuck_notice_line(notice: &StuckNotice) -> String {
 
 fn attach_local_stuck_replies(
     home: &InstallationHome,
-    role: &str,
-    unread_lines: &[String],
+    unread_lines: &[UnreadLine],
 ) -> Result<Vec<String>, String> {
-    if !unread_lines
-        .iter()
-        .any(|l| l.starts_with("- unread stuck-notice "))
-    {
-        return Ok(unread_lines.to_vec());
+    if !unread_lines.iter().any(|l| l.kind == "stuck-notice") {
+        return Ok(unread_lines.iter().map(|l| l.text.clone()).collect());
     }
-    let notices = home.read_stuck_notices()?;
+    let replies = home.read_stuck_notice_replies()?;
     let out = unread_lines
         .iter()
         .map(|line| {
-            let matched = line
-                .starts_with("- unread stuck-notice ")
-                .then(|| {
-                    notices.values().find_map(|notice| {
-                        let role_match = matches!(
-                            &notice.target,
-                            StuckTarget::Role { role: target } if target == role
-                        );
-                        let seat_marker = format!(" on {})", notice.seat);
-                        (role_match && line.contains(seat_marker.as_str()))
-                            .then_some(notice.last_reply.as_deref())
-                            .flatten()
-                    })
-                })
+            let reply = (line.kind == "stuck-notice")
+                .then(|| replies.get(line.message.as_str()))
                 .flatten();
-            matched.map_or_else(
-                || line.clone(),
-                |reply| format!("{line}\n  Last reply: {reply}"),
+            reply.map_or_else(
+                || line.text.clone(),
+                |reply| format!("{}\n  Last reply: {reply}", line.text),
             )
         })
         .collect();
@@ -1121,7 +1124,7 @@ fn build_initial_prompt(
         telar_bin: &telar_bin,
     };
     let kind = initial_wake_kind(&seat.work);
-    let unread = attach_local_stuck_replies(home, &seat.role, &seat.unread_lines)?;
+    let unread = attach_local_stuck_replies(home, &seat.unread_lines)?;
     Ok(format!(
         "{}\n\n{}",
         start_prompt(cli),
@@ -1145,7 +1148,7 @@ fn build_followup_prompt(
         addr: &addr,
         telar_bin: &telar_bin,
     };
-    let unread = attach_local_stuck_replies(home, &seat.role, &seat.unread_lines)?;
+    let unread = attach_local_stuck_replies(home, &seat.unread_lines)?;
     Ok(turn_prompt(cli, kind, digest, &seat.debt_lines, &unread))
 }
 
@@ -1324,8 +1327,8 @@ fn unread_exact_json(msg: &SeatMessage, rendered: &str) -> ExactJson {
     ExactJson::Object(map)
 }
 
-fn format_unread_line(msg: &SeatMessage, rendered: &str) -> String {
-    if msg.message_kind.as_str() == "stuck-notice" {
+fn format_unread_line(msg: &SeatMessage, rendered: &str) -> UnreadLine {
+    let text = if msg.message_kind.as_str() == "stuck-notice" {
         format!(
             "- unread {} {} on case {}: {}",
             msg.message_kind, msg.message, msg.case_id, rendered
@@ -1335,6 +1338,11 @@ fn format_unread_line(msg: &SeatMessage, rendered: &str) -> String {
             "- unread {} {} on case {}",
             msg.message_kind, msg.message, msg.case_id
         )
+    };
+    UnreadLine {
+        message: msg.message.clone(),
+        kind: msg.message_kind.as_str().to_owned(),
+        text,
     }
 }
 

@@ -143,7 +143,7 @@ fn seat_command(
         }
     };
     let res = seat_id.and_then(|sid| match args {
-        ShowArgs::Read { message, .. } => record_read(&mut opened, &sid, message),
+        ShowArgs::Read { message, .. } => record_read(&mut opened, &home, &sid, message),
         ShowArgs::Show { .. } | ShowArgs::Status { .. } | ShowArgs::StatusAll { .. } => {
             seat_view(&opened.engine, &sid).map(|v| v.to_string())
         }
@@ -152,8 +152,18 @@ fn seat_command(
     res
 }
 
+fn any_seat_unread(engine: &TrailEngine, message: &FactId) -> bool {
+    active_seats(engine).any(|sid| {
+        engine
+            .seat_messages(sid)
+            .iter()
+            .any(|msg| &msg.message == message && msg.is_unread())
+    })
+}
+
 fn record_read(
     opened: &mut OpenedTrail,
+    home: &InstallationHome,
     seat_id: &SeatId,
     message: &FactId,
 ) -> Result<String, String> {
@@ -164,6 +174,9 @@ fn record_read(
     let entries =
         (opened.engine.record_read(&case_id, seat_id, message)).map_err(|e| engine_err(&e))?;
     opened.commit()?;
+    if !any_seat_unread(&opened.engine, message) {
+        home.remove_stuck_notice_reply(message.as_str())?;
+    }
     Ok(format!(
         "READ_RECORDED {case_id} {seat_id} {message} ({} entries)",
         entries.len()

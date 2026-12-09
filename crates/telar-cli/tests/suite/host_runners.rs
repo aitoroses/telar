@@ -72,7 +72,7 @@ pub(crate) mod tests {
 
         fn seat_failure(&self, seat: &str) -> String {
             let stderr = self.host_once_stderr();
-            let prefix = format!("seat {seat} (tried again on the next pass): ");
+            let prefix = format!("seat {seat}: ");
             let stuck_seat = format!("seat={seat} ");
             stderr
                 .lines()

@@ -101,6 +101,29 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
         }
 
+        fn stuck_notice_replies(&self) -> Value {
+            let path = self.xdg[2].join("telar/acme/stuck-notice-replies.json");
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+        }
+
+        fn read_message(&self, seat: &str, msg_id: &str) {
+            self.telar()
+                .env("TELAR_SEAT", format!("acme/{seat}"))
+                .args(["read", msg_id])
+                .assert()
+                .code(0);
+        }
+
+        fn stuck_notice_ids(&self, seat: &str) -> Vec<String> {
+            self.seat_show_json(seat)["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["kind"] == json!("stuck-notice"))
+                .map(|m| m["message"].as_str().unwrap().to_owned())
+                .collect()
+        }
+
         fn trail_contains(&self, needle: &str) -> bool {
             let db =
                 rusqlite::Connection::open(self.xdg[1].join("telar/acme/trail.sqlite")).unwrap();
@@ -151,6 +174,16 @@ mod tests {
         "  final: [\"done\"],\n",
         "  steps: [step(\"notify\", { from: \"open\", to: \"done\", needs: [answer(c, empty)], then: [emit(ping, { to: w, payload: {} })] })],\n",
         "});\n",
+        "const twostep = protocol(\"twostep\", {\n",
+        "  data: fields({ title: t.string({ nonEmpty: true }) }),\n",
+        "  states: [\"one\", \"two\", \"done\"],\n",
+        "  start: \"one\",\n",
+        "  final: [\"done\"],\n",
+        "  steps: [\n",
+        "    step(\"first\", { from: \"one\", to: \"two\", needs: [answer(w, empty)] }),\n",
+        "    step(\"second\", { from: \"two\", to: \"done\", needs: [answer(w, empty)] }),\n",
+        "  ],\n",
+        "});\n",
         "const schema: StandardSchema<Record<string, never>> = { \"~standard\": { version: 1, vendor: \"acme\", validate: () => ({ value: {} }) } };\n",
         "const fake = defineRunner({\n",
         "  id: \"acme/runner/fake/1\",\n",
@@ -177,7 +210,7 @@ mod tests {
         "    roles: [w, c],\n",
         "    classes: [ops],\n",
         "    root: work,\n",
-        "    protocols: [work, desk, closemsg],\n",
+        "    protocols: [work, desk, closemsg, twostep],\n",
         "    checks: [gate],\n",
         "    messages: [ping],\n",
         "    roster: { seating: {}, caps: {}, bindings: { worker: { by: \"all\" }, chief: { by: \"all\" } }, grants: { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }] } } },\n",
@@ -502,5 +535,117 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    fn reply_following_notice<'a>(prompt: &'a str, msg_id: &str) -> Option<&'a str> {
+        let mut lines = prompt.lines();
+        let marker = format!("- unread stuck-notice {msg_id} ");
+        lines.find(|line| line.starts_with(&marker))?;
+        lines
+            .next()
+            .and_then(|line| line.strip_prefix("  Last reply: "))
+    }
+
+    #[test]
+    fn on_stuck_role_keeps_local_reply_when_stuck_seat_recovers_before_recipient_wakes() {
+        let world = setup_world(
+            "on-stuck-role-recover-before-wake",
+            r#"onStuckRole: "chief","#,
+        );
+        assert_eq!(world.host_once_stderr(), "");
+
+        fs::write(&world.mode, "idle").unwrap();
+        fs::write(&world.reply, "reply before recovery").unwrap();
+        let p2 = world.host_once_stderr();
+        assert!(p2.contains("STUCK_NOTICE target=role:chief"), "{p2}");
+        assert!(!world.log_text().contains("chief ==="));
+        assert!(!world.trail_contains("reply before recovery"));
+
+        let ids = world.stuck_notice_ids("s-000002");
+        assert_eq!(ids.len(), 1);
+        let msg_id = &ids[0];
+        assert_eq!(
+            world.stuck_notice_replies()[msg_id],
+            json!("reply before recovery")
+        );
+
+        world.answer_empty("s-000001", "c-000001");
+        assert_eq!(world.host_once_stderr(), "");
+        assert_eq!(world.stuck_notices(), json!({}));
+
+        let log = world.log_text();
+        assert!(log.contains("wake-new s-000002 chief"), "{log}");
+        assert_eq!(
+            reply_following_notice(&log, msg_id),
+            Some("reply before recovery"),
+            "{log}"
+        );
+        assert_eq!(
+            world.stuck_notice_replies()[msg_id],
+            json!("reply before recovery")
+        );
+
+        world.read_message("s-000002", msg_id);
+        assert_eq!(world.stuck_notice_replies(), json!({}));
+        assert!(!world.trail_contains("reply before recovery"));
+        world.telar().args(["replay"]).assert().code(0);
+    }
+
+    #[test]
+    fn on_stuck_role_attaches_each_episode_reply_to_its_own_unread_notice() {
+        let world = setup_world_cases(
+            "on-stuck-role-two-episodes",
+            r#"onStuckRole: "chief","#,
+            r#"{ kind: "open", protocol: "twostep", data: { title: "Two episodes" } }, { kind: "open", protocol: "desk", data: { title: "Chief desk" } }"#,
+        );
+        assert_eq!(world.host_once_stderr(), "");
+
+        fs::write(&world.mode, "idle").unwrap();
+        fs::write(&world.reply, "episode one reply").unwrap();
+        assert!(
+            world
+                .host_once_stderr()
+                .contains("STUCK_NOTICE target=role:chief")
+        );
+        let msg1 = world.stuck_notice_ids("s-000002").pop().unwrap();
+
+        world.answer_empty("s-000001", "c-000001");
+        assert_eq!(world.host_once_stderr(), "");
+
+        fs::write(&world.reply, "episode two reply").unwrap();
+        assert!(
+            world
+                .host_once_stderr()
+                .contains("STUCK_NOTICE target=role:chief")
+        );
+        let ids = world.stuck_notice_ids("s-000002");
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        let msg2 = ids.iter().find(|id| *id != &msg1).unwrap().clone();
+
+        assert_eq!(world.host_once_stderr(), "");
+        let log = world.log_text();
+        let second_wake = log
+            .split("=== wake-resume thread-2 chief ===")
+            .nth(1)
+            .unwrap();
+        assert_eq!(
+            reply_following_notice(second_wake, &msg1),
+            Some("episode one reply")
+        );
+        assert_eq!(
+            reply_following_notice(second_wake, &msg2),
+            Some("episode two reply")
+        );
+        assert!(!world.trail_contains("episode one reply"));
+        assert!(!world.trail_contains("episode two reply"));
+
+        world.read_message("s-000002", &msg1);
+        assert_eq!(
+            world.stuck_notice_replies(),
+            json!({ &msg2: "episode two reply" })
+        );
+        world.read_message("s-000002", &msg2);
+        assert_eq!(world.stuck_notice_replies(), json!({}));
+        world.telar().args(["replay"]).assert().code(0);
     }
 }
