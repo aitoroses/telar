@@ -9,6 +9,7 @@ import type { ArgValue, EngineManagedFieldPolicy, JsonValue, Rec } from "./types
 
 declare const argRefBrand: unique symbol;
 declare const fieldTableBrand: unique symbol;
+const currentCaseRefBrand = Symbol("telar.currentCaseRef");
 
 export type FieldRef<Name extends string = string, T = unknown> = TypedFieldHandle<Name, T>;
 
@@ -81,7 +82,11 @@ export const cause: { readonly fact: CauseRef } = Object.freeze({
 });
 
 export const currentCase: { readonly id: CurrentCaseRef } = Object.freeze({
-  id: Object.freeze({ kind: "case-ref", part: "id" }),
+  id: Object.freeze({
+    [currentCaseRefBrand]: true,
+    kind: "case-ref" as const,
+    part: "id" as const,
+  }),
 });
 
 export function literal<const T extends JsonValue>(value: T): LiteralRef<T> {
@@ -226,12 +231,14 @@ export function isArgRef(value: unknown): value is AnyArgRef {
     return false;
   }
   const kind: unknown = value.kind;
+  if (kind === "case-ref") {
+    return currentCaseRefBrand in value;
+  }
   return (
     kind === "field" ||
     kind === "answer-ref" ||
     kind === "seat-ref" ||
     kind === "cause-ref" ||
-    kind === "case-ref" ||
     kind === "literal-ref"
   );
 }

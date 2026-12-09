@@ -33,7 +33,6 @@ import {
   step,
   t,
   withGuide,
-  type CaseRef,
   type CurrentCaseRef,
   type Infer,
   type InstallationInput,
@@ -637,11 +636,9 @@ describe("tsrs compile-time type safety", () => {
       ],
     });
     const ref: CurrentCaseRef = currentCase.id;
-    const branded: CaseRef | undefined = undefined;
-    expect(branded).toBeUndefined();
     expect(Object.isFrozen(currentCase)).toBe(true);
     expect(Object.isFrozen(ref)).toBe(true);
-    expect(ref).toEqual({ kind: "case-ref", part: "id" });
+    expect({ kind: ref.kind, part: ref.part }).toEqual({ kind: "case-ref", part: "id" });
 
     const compiled = compile(
       installation({
@@ -677,6 +674,53 @@ describe("tsrs compile-time type safety", () => {
     ]);
     expect(compiled.protocols["work"]?.steps[1]?.then).toEqual([
       { kind: "cancel-children", reason: { $case: "id" } },
+    ]);
+  });
+
+  it("keeps plain JSON shaped like CurrentCaseRef as a $literal while lowering currentCase.id to $case", () => {
+    const structInput = contract("struct-check-in", {
+      payload: t.struct({ kind: nonEmpty, part: nonEmpty }),
+      caseId: nonEmpty,
+    });
+    const inspect = check("world.inspect", { input: structInput });
+    const p = protocol("work", {
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      data: fields({ title: nonEmpty }),
+      steps: [
+        step("finish", {
+          from: "open",
+          to: "done",
+          needs: [
+            inspect({
+              payload: { kind: "case-ref", part: "id" },
+              caseId: currentCase.id,
+            }),
+          ],
+        }),
+      ],
+    });
+    const compiled = compile(
+      installation({
+        name: "plain-json-case-ref",
+        roles: [user],
+        classes: [cls],
+        checks: [inspect],
+        root: p,
+        protocols: [p],
+        roster: { seating: {}, caps: {}, grants: {} },
+      }),
+    );
+    expect(compiled.protocols["work"]?.steps[0]?.needs).toEqual([
+      {
+        kind: "check",
+        check: "world.inspect",
+        args: {
+          payload: { $literal: { kind: "case-ref", part: "id" } },
+          caseId: { $case: "id" },
+        },
+      },
     ]);
   });
 });
