@@ -33,6 +33,7 @@ import {
   step,
   t,
   withGuide,
+  type ArgInput,
   type CurrentCaseRef,
   type Infer,
   type InstallationInput,
@@ -117,6 +118,8 @@ const bindingInstallation = (roster: DeskRoster) =>
     protocols: [deskProto],
     roster,
   });
+const acceptCurrentCaseRef = (ref: CurrentCaseRef): CurrentCaseRef => ref;
+const acceptStringArg = (arg: ArgInput<string>): ArgInput<string> => arg;
 
 describe("tsrs compile-time type safety", () => {
   it("infers static types from contracts and rejects invalid authoring at compile time", () => {
@@ -678,11 +681,21 @@ describe("tsrs compile-time type safety", () => {
   });
 
   it("keeps plain JSON shaped like CurrentCaseRef as a $literal while lowering currentCase.id to $case", () => {
+    // @ts-expect-error unbranded lookalike must not satisfy CurrentCaseRef
+    acceptCurrentCaseRef({ kind: "case-ref", part: "id" });
+    // @ts-expect-error unbranded lookalike must not satisfy ArgInput<string>
+    acceptStringArg({ kind: "case-ref", part: "id" });
+
     const structInput = contract("struct-check-in", {
       payload: t.struct({ kind: nonEmpty, part: nonEmpty }),
       caseId: nonEmpty,
     });
     const inspect = check("world.inspect", { input: structInput });
+    inspect({
+      payload: { kind: "case-ref", part: "id" },
+      // @ts-expect-error unbranded lookalike must not pass as a string check argument
+      caseId: { kind: "case-ref", part: "id" },
+    });
     const p = protocol("work", {
       states: ["open", "done"],
       start: "open",

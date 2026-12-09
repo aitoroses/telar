@@ -908,10 +908,10 @@ Frozen authoring reference `{ kind: "cause-ref", part: "fact" }` for the causing
 
 ```ts
 import type { CurrentCaseRef } from "telar/spec";
-type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<CurrentCaseRef, { readonly kind: "case-ref"; readonly part: "id" }> = true;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: [Eq<keyof CurrentCaseRef & string, "kind" | "part">, Eq<Pick<CurrentCaseRef, "kind" | "part">, { readonly kind: "case-ref"; readonly part: "id" }>, Eq<{ readonly kind: "case-ref"; readonly part: "id" } extends CurrentCaseRef ? true : false, false>] = [true, true, true];
 ```
 
-Frozen authoring reference `{ kind: "case-ref", part: "id" }` for the id of the running case; see [`currentCase`](spec-schema.md#currentcase) for the `currentCase.id` handle and compiled wire mapping. See [Case](../learn/01-why-telar.md#case).
+Opaque frozen authoring reference for the id of the running case, branded with a private symbol so unbranded `{ kind: "case-ref", part: "id" }` objects do not satisfy `CurrentCaseRef` and remain JSON literals; see [`currentCase`](spec-schema.md#currentcase) for the `currentCase.id` handle and compiled wire mapping. See [Case](../learn/01-why-telar.md#case).
 
 ### `EngineByFieldOpts`
 

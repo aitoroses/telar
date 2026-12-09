@@ -9,7 +9,7 @@ import type { ArgValue, EngineManagedFieldPolicy, JsonValue, Rec } from "./types
 
 declare const argRefBrand: unique symbol;
 declare const fieldTableBrand: unique symbol;
-const currentCaseRefBrand = Symbol("telar.currentCaseRef");
+const currentCaseRefBrand: unique symbol = Symbol("telar.currentCaseRef");
 
 export type FieldRef<Name extends string = string, T = unknown> = TypedFieldHandle<Name, T>;
 
@@ -30,6 +30,7 @@ export interface CauseRef {
 }
 
 export interface CurrentCaseRef {
+  readonly [currentCaseRefBrand]: true;
   readonly kind: "case-ref";
   readonly part: "id";
 }
@@ -83,7 +84,7 @@ export const cause: { readonly fact: CauseRef } = Object.freeze({
 
 export const currentCase: { readonly id: CurrentCaseRef } = Object.freeze({
   id: Object.freeze({
-    [currentCaseRefBrand]: true,
+    [currentCaseRefBrand]: true as const,
     kind: "case-ref" as const,
     part: "id" as const,
   }),
