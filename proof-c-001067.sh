@@ -29,7 +29,7 @@ const pdata = fields({ origin: t.optional(t.string()) });
 const parent = protocol("parent", { states: ["open", "spawned", "done"], start: "open", final: ["done"], data: pdata, children: [kid],
   steps: [
     step("spawn", { from: "open", to: "spawned", then: [openChild(kid, { for: w, data: { parent: ID } }), set(pdata.origin, ID), echo({ id: ID })] }),
-    step("gate", { from: "spawned", to: "done", needs: [compareString({ left: ID, op: "eq", right: "$AUTO_RIGHT" })] }),
+    step("gate", { from: "spawned", to: "done", needs: [compareString({ left: ID, op: "ne", right: "none" })] }),
   ] });
 const manual = protocol("manual", { states: ["open", "handed", "done"], start: "open", final: ["done"], data: pdata, children: [kid],
   steps: [step("hand-off", { from: "open", to: "handed", needs: [answer(w, note)], then: [openChild(kid, { for: w, data: { parent: ID } }), set(pdata.origin, ID)] }), step("close", { from: "handed", to: "done", needs: [answer(w, note)] })] });
@@ -60,7 +60,7 @@ host() {
   tl init ./installation.ts >"$W/init.out" 2>&1 || { echo "INIT_REFUSED"; sed -n 1,3p "$W/init.out"; return 1; }
   config
   sed -i.bak 's|initialCases: \[.*\] } as never|initialCases: [{ kind: "open", protocol: "parent", data: {} }, { kind: "open", protocol: "parent", data: {} }] } as never|' "$W/team/telar.config.ts"
-  tl host --once >"$W/host.out" 2>&1
+  tl host --once >"$W/host.out" 2>&1 || { echo "HOST_FAILED"; sed -n 1,3p "$W/host.out"; return 1; }
 }
 tally() {
   echo "$1: $(facts "$2")"
@@ -81,8 +81,8 @@ case "$SECTION" in
   test) install ', currentCase' 'currentCase.id' c-000001; tl init ./installation.ts >"$W/init.out" 2>&1 || { echo INIT_REFUSED; sed -n 1,2p "$W/init.out"; return; }; config; tl test 2>&1 | grep -E '^(PASSED|FAILED|TESTED)' | sed -E 's/, [0-9]+ steps, replay ok//' ;;
   reject-other-field)
     install ', currentCase' '({ ...currentCase.id, part: "state" } as never)' c-000001
-    if tl init ./installation.ts >"$W/init.out" 2>&1; then echo "admitted"; else echo "refused"; fi
-    if grep -qF '$case' "$W/init.out"; then echo "message names \$case"; else echo "message does not name \$case"; fi ;;
+    if tl init ./installation.ts >"$W/adm.out" 2>&1 && config && tl test >>"$W/adm.out" 2>&1; then echo "admitted"; else echo "refused"; fi
+    if grep -qF '$case' "$W/adm.out"; then echo "message names \$case"; else echo "message does not name \$case"; fi ;;
   docs)
     grep -q "currentCase" docs/reference/spec-schema.md && echo "spec-schema documents currentCase" || echo "spec-schema lacks currentCase"
     grep -qE 'ArgValue.*\$case: "id"' docs/reference/spec-wire-types.md && echo 'spec-wire-types ArgValue lists $case' || echo 'spec-wire-types ArgValue lacks $case'
