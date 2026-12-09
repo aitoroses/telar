@@ -52,8 +52,10 @@ impl FileWatcher {
         &mut self,
         files: &FilesPower,
         relative_path: &str,
+        watch_subdirs: &[&str],
     ) -> Result<(), FilesError> {
-        let watcher = build_dir_json_watcher(files.root(), relative_path, self.tx.clone())?;
+        let watcher =
+            build_dir_json_watcher(files.root(), relative_path, watch_subdirs, self.tx.clone())?;
         self.watchers.push(watcher);
         Ok(())
     }
@@ -176,6 +178,7 @@ fn matches_file_event(event: &Event, names: &[OsString]) -> bool {
 fn build_dir_json_watcher(
     root: &Path,
     relative_path: &str,
+    watch_subdirs: &[&str],
     tx: Sender<WatchChange>,
 ) -> Result<RecommendedWatcher, FilesError> {
     let Some(canonical_root) = canonical_root_if_present(root)? else {
@@ -190,9 +193,10 @@ fn build_dir_json_watcher(
         });
     }
     let watch_dir = target.clone();
+    let subdirs: Vec<OsString> = watch_subdirs.iter().map(OsString::from).collect();
     let mut watcher = recommended_watcher(move |res: notify::Result<Event>| {
         if let Ok(event) = res
-            && matches_json_dir_event(&event, &watch_dir)
+            && matches_json_dir_event(&event, &watch_dir, &subdirs)
             && tx.send(WatchChange).is_err()
         {}
     })
@@ -233,7 +237,7 @@ fn watch_existing_json_files(
     Ok(())
 }
 
-fn matches_json_dir_event(event: &Event, dir: &Path) -> bool {
+fn matches_json_dir_event(event: &Event, dir: &Path, subdirs: &[OsString]) -> bool {
     if matches!(event.kind, EventKind::Access(_)) {
         return false;
     }
@@ -244,10 +248,13 @@ fn matches_json_dir_event(event: &Event, dir: &Path) -> bool {
     if matches!(event.kind, EventKind::Create(_)) {
         return true;
     }
-    event
-        .paths
-        .iter()
-        .any(|path| path == dir || path.extension().is_some_and(|ext| ext == "json"))
+    event.paths.iter().any(|path| {
+        path == dir
+            || path.extension().is_some_and(|ext| ext == "json")
+            || path
+                .file_name()
+                .is_some_and(|name| subdirs.iter().any(|sub| sub == name))
+    })
 }
 
 fn watch_err(err: &notify::Error) -> FilesError {

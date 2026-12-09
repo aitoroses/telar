@@ -1,7 +1,7 @@
 use super::Streams;
 use super::args::Format;
 use super::context::Context;
-use super::home::{CliEnv, InstallationHome, RegisteredEntry, TRAIL_FILE, Terminal};
+use super::home::{CliEnv, InstallationHome, RegisteredEntry, TRAIL_FILE, Terminal, files_for_dir};
 use super::refusal::cli_refusal;
 use std::io::{self, ErrorKind, Write};
 use telar_core::case::Refusal;
@@ -40,10 +40,22 @@ pub(super) struct WatchFrame {
     pub flow: WatchFlow,
 }
 
+pub(super) struct WatchHandle {
+    watcher: FileWatcher,
+    pending_state: Vec<PendingState>,
+}
+
+struct PendingState {
+    home: InstallationHome,
+    rel: &'static str,
+}
+
+const STATE_WATCH_SUBDIRS: &[&str] = &["turns", "seats"];
+
 pub(super) fn open_context_watcher(
     cli_env: &CliEnv,
     state: StateWatch,
-) -> Result<Option<FileWatcher>, Refusal> {
+) -> Result<Option<WatchHandle>, Refusal> {
     let homes = match Context::resolve(cli_env) {
         Ok(ctx) => vec![ctx.home(cli_env)?],
         Err(r)
@@ -75,8 +87,9 @@ pub(super) fn open_context_watcher(
     open_watcher(&targets)
 }
 
-pub(super) fn open_watcher(targets: &[WatchTarget<'_>]) -> Result<Option<FileWatcher>, Refusal> {
+pub(super) fn open_watcher(targets: &[WatchTarget<'_>]) -> Result<Option<WatchHandle>, Refusal> {
     let mut watcher: Option<FileWatcher> = None;
+    let mut pending_state = Vec::new();
     for target in targets {
         let share = target
             .home
@@ -90,13 +103,20 @@ pub(super) fn open_watcher(targets: &[WatchTarget<'_>]) -> Result<Option<FileWat
         if target.state == StateWatch::TrailAndState
             && let Some(existing) = &mut watcher
         {
-            attach_state_watches(existing, target.home)?;
+            attach_state_watches(existing, target.home, &mut pending_state)?;
         }
     }
-    Ok(watcher)
+    Ok(watcher.map(|w| WatchHandle {
+        watcher: w,
+        pending_state,
+    }))
 }
 
-fn attach_state_watches(watcher: &mut FileWatcher, home: &InstallationHome) -> Result<(), Refusal> {
+fn watch_state_rel(
+    watcher: &mut FileWatcher,
+    home: &InstallationHome,
+    rel: &'static str,
+) -> Result<bool, Refusal> {
     let state_files = home.state_files().map_err(|msg| {
         cli_refusal(
             "TRAIL_ERROR",
@@ -104,18 +124,65 @@ fn attach_state_watches(watcher: &mut FileWatcher, home: &InstallationHome) -> R
             "Check the installation state directory.",
         )
     })?;
+    let subdirs = if rel == "." { STATE_WATCH_SUBDIRS } else { &[] };
+    match watcher.add_dir_json(&state_files, rel, subdirs) {
+        Ok(()) => Ok(true),
+        Err(FilesError::NotFound { .. }) => Ok(false),
+        Err(err) => Err(cli_refusal(
+            "TRAIL_ERROR",
+            format!("cannot watch state {rel:?} for {}: {err}", home.name),
+            "Check permissions and watcher limits on the state directory.",
+        )),
+    }
+}
+
+fn attach_state_watches(
+    watcher: &mut FileWatcher,
+    home: &InstallationHome,
+    pending: &mut Vec<PendingState>,
+) -> Result<(), Refusal> {
+    let mut root_missing = false;
     for rel in [".", "turns", "seats"] {
-        match watcher.add_dir_json(&state_files, rel) {
+        if !watch_state_rel(watcher, home, rel)? {
+            if rel == "." {
+                root_missing = true;
+            }
+            pending.push(PendingState {
+                home: home.clone(),
+                rel,
+            });
+        }
+    }
+    if root_missing
+        && let Some(parent) = home.state_dir.parent()
+        && let Ok(parent_files) = files_for_dir(parent)
+        && let Some(leaf) = home.state_dir.file_name().and_then(|n| n.to_str())
+    {
+        match watcher.add_dir_json(&parent_files, ".", &[leaf]) {
             Ok(()) | Err(FilesError::NotFound { .. }) => {}
             Err(err) => {
                 return Err(cli_refusal(
                     "TRAIL_ERROR",
-                    format!("cannot watch state {rel:?} for {}: {err}", home.name),
+                    format!("cannot watch state parent for {}: {err}", home.name),
                     "Check permissions and watcher limits on the state directory.",
                 ));
             }
         }
     }
+    Ok(())
+}
+
+fn attach_pending_state(handle: &mut WatchHandle) -> Result<(), Refusal> {
+    if handle.pending_state.is_empty() {
+        return Ok(());
+    }
+    let mut still_pending = Vec::new();
+    for item in handle.pending_state.drain(..) {
+        if !watch_state_rel(&mut handle.watcher, &item.home, item.rel)? {
+            still_pending.push(item);
+        }
+    }
+    handle.pending_state = still_pending;
     Ok(())
 }
 
@@ -139,7 +206,7 @@ fn attach_trail(
 }
 
 pub(super) fn run_loop<O: Write, E: Write>(
-    watcher: Option<FileWatcher>,
+    watcher: Option<WatchHandle>,
     format: Format,
     terminal: &Terminal,
     streams: &mut Streams<'_, O, E>,
@@ -155,15 +222,18 @@ pub(super) fn run_loop<O: Write, E: Write>(
     if first.flow == WatchFlow::Done {
         return Ok(ExitCode::SUCCESS);
     }
-    let Some(watcher) = watcher else {
+    let Some(mut handle) = watcher else {
         return Ok(ExitCode::SUCCESS);
     };
     let mut last_key = first.key;
     loop {
-        if watcher.recv().is_err() {
+        if handle.watcher.recv().is_err() {
             return Ok(ExitCode::SUCCESS);
         }
-        while watcher.try_recv().is_some() {}
+        while handle.watcher.try_recv().is_some() {}
+        if let Err(refusal) = attach_pending_state(&mut handle) {
+            return streams.refused(&refusal);
+        }
         let frame = match render(streams.err)? {
             Ok(frame) => frame,
             Err(refusal) => return streams.refused(&refusal),

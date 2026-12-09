@@ -7,6 +7,7 @@ mod tests {
     use telar_powers::files::{FilesError, FilesPower};
     use telar_powers::network::NetworkPower;
     use telar_powers::process::ProcessPower;
+    use telar_scratch::Scratch;
 
     #[test]
     fn powers_cannot_be_constructed_without_a_grant() {
@@ -99,14 +100,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn files_watch_enforces_root_containment_and_observes_sqlite_wal() {
-        let dir = telar_scratch::scratch("files-watch").unwrap();
+    fn granted_files(tag: &str) -> (Scratch, FilesPower) {
+        let dir = telar_scratch::scratch(tag).unwrap();
         let kind = PowerKind::Files {
             root: dir.to_str().unwrap().to_owned(),
         };
         let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
-        let files = FilesPower::from_grant(grant).unwrap();
+        (dir, FilesPower::from_grant(grant).unwrap())
+    }
+
+    #[test]
+    fn files_watch_enforces_root_containment_and_observes_sqlite_wal() {
+        let (_dir, files) = granted_files("files-watch");
 
         assert!(matches!(
             files.watch("../escape.sqlite").unwrap_err(),
@@ -123,23 +128,20 @@ mod tests {
         assert!(got.is_some(), "expected WAL write to wake watcher");
 
         assert!(matches!(
-            watcher.add_dir_json(&files, "../outside").unwrap_err(),
+            watcher.add_dir_json(&files, "../outside", &[]).unwrap_err(),
             FilesError::PathEscape { .. }
         ));
         assert!(matches!(
-            watcher.add_dir_json(&files, "missing-subdir").unwrap_err(),
+            watcher
+                .add_dir_json(&files, "missing-subdir", &[])
+                .unwrap_err(),
             FilesError::NotFound { .. }
         ));
-        let state_dir = telar_scratch::scratch("files-watch-state").unwrap();
+        let (state_dir, state_files) = granted_files("files-watch-state");
         fs::create_dir_all(state_dir.join("roots")).unwrap();
-        let state_kind = PowerKind::Files {
-            root: state_dir.to_str().unwrap().to_owned(),
-        };
-        let state_grant = GrantIssuer::new(vec![state_kind.clone()])
-            .issue(state_kind)
+        watcher
+            .add_dir_json(&state_files, ".", &["turns", "seats"])
             .unwrap();
-        let state_files = FilesPower::from_grant(state_grant).unwrap();
-        watcher.add_dir_json(&state_files, ".").unwrap();
         while watcher.try_recv().is_some() {}
         state_files.write_string("roots/nested.json", "{}").unwrap();
         state_files.write_string("host.log", "line\n").unwrap();

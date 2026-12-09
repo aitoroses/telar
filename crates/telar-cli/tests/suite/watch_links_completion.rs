@@ -10,6 +10,18 @@ mod tests {
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::thread::{self, JoinHandle};
     use std::time::Instant;
+    use telar_cli::cli::complete_cases_in;
+    use telar_core::case::{CaseMove, DebtSubject, Engine, OpenCaseRequest};
+    use telar_core::protocol::{
+        DataMap, ExactJson, InstallationSpec, ProtocolName, RoleName, StoredInstallationSpec,
+        UpcasterId, ValidatorRegistry,
+    };
+    use telar_core::seat::SeatKey;
+    use telar_core::trail::CaseUpcast;
+    use telar_core::world::{GrantIssuer, ManualClock, NoEvaluators, PowerKind, TimestampMs};
+    use telar_powers::files::FilesPower;
+    use telar_std::host::{StuckReason, TurnPhase, TurnRecord};
+    use telar_store::sqlite::SqliteTrailStore;
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/show");
 
@@ -21,12 +33,6 @@ mod tests {
 
     fn bin() -> PathBuf {
         PathBuf::from(env!("CARGO_BIN_EXE_telar"))
-    }
-
-    struct WatchPipe {
-        child: Child,
-        lines: Receiver<Option<String>>,
-        reader: Option<JoinHandle<()>>,
     }
 
     fn pump_stdout(stdout: ChildStdout, tx: &Sender<Option<String>>) {
@@ -46,6 +52,12 @@ mod tests {
                 break;
             }
         }
+    }
+
+    struct WatchPipe {
+        child: Child,
+        lines: Receiver<Option<String>>,
+        reader: Option<JoinHandle<()>>,
     }
 
     impl WatchPipe {
@@ -77,11 +89,13 @@ mod tests {
             }
         }
 
-        fn next_line(&self) -> String {
-            self.lines
+        fn next_json(&self) -> Value {
+            let line = self
+                .lines
                 .recv_timeout(Duration::from_secs(10))
                 .expect("timed out waiting for watch line")
-                .expect("watch stdout closed unexpectedly")
+                .expect("watch stdout closed unexpectedly");
+            serde_json::from_str(&line).unwrap_or_else(|e| panic!("invalid JSON ({e}): {line}"))
         }
 
         fn expect_eof(&mut self) {
@@ -126,15 +140,21 @@ mod tests {
         String::from_utf8(out.stdout).unwrap()
     }
 
-    fn answer_verdict(home: &Home, case_id: &str) {
-        let ans_file = home.root.join("verdict.json");
+    fn answer_verdict(home: &Home, seat: &str, case_id: &str) {
+        let ans_file = home.root.join(format!("verdict-{case_id}.json"));
         fs::write(&ans_file, "{}").unwrap();
         let ans = home
-            .seat("s-000002")
+            .seat(seat)
             .args(["answer", case_id, ans_file.to_str().unwrap()])
             .output()
             .unwrap();
         assert!(ans.status.success(), "{ans:?}");
+    }
+
+    fn write_atomic(path: &Path, body: &str) {
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, body).unwrap();
+        fs::rename(&tmp, path).unwrap();
     }
 
     #[test]
@@ -291,7 +311,13 @@ export function call(frame) {
             !blind_cases.contains("c-000003") && !blind_cases.contains("c-000004"),
             "blind seat saw out-of-view case: {blind_cases}"
         );
-        let blind_roles = complete(&home, blind, &["send", "c-000002", "--role", ""]);
+        let blind_roles = complete(&home, blind, &["send", "c-000002", "--as", ""]);
+        assert!(
+            blind_roles
+                .lines()
+                .any(|l| l.split('\t').next() == Some("reader")),
+            "expected in-view role reader in --as completion: {blind_roles}"
+        );
         assert!(
             !blind_roles.contains("secret-auditor"),
             "blind seat saw out-of-view role: {blind_roles}"
@@ -311,7 +337,7 @@ export function call(frame) {
         assert!(opened_facts.len() >= 4, "{opened_facts:?}");
         assert!(
             !blind_facts.contains(opened_facts[0]),
-            "blind seat saw out-of-view secret_case fact {}: {blind_facts}",
+            "blind seat saw out-of-view secret-case fact {}: {blind_facts}",
             opened_facts[0]
         );
     }
@@ -353,21 +379,21 @@ export function call(frame) {
     }
 
     fn large_title(i: u32) -> String {
-        if i == 180 {
-            String::from("Recorded closed title 180")
+        if i == 480 {
+            String::from("Recorded closed title 480")
         } else {
             format!("Item {i}")
         }
     }
 
-    fn build_large_trail(home: &Home) {
+    fn build_large_trail(home: &Home, count: u32) {
         let spec = large_trail_spec();
         let mut inputs = vec![json!({"kind": "bind-seat", "binding": "all", "role": "lead"})];
-        for i in 1..=210_u32 {
+        for i in 1..=count {
             inputs.push(
                 json!({"kind": "open", "protocol": "item", "data": {"title": format!("Item {i}")}}),
             );
-            if i > 1 && i < 210 {
+            if i > 1 && i < count {
                 inputs.push(json!({
                     "kind": "answer",
                     "seat": "s-000001",
@@ -380,86 +406,293 @@ export function call(frame) {
     }
 
     #[test]
-    fn completion_over_200_cases_returns_open_then_newest_with_recorded_titles_under_300ms() {
-        let home = Home::fixture("s5-comp-210");
-        build_large_trail(&home);
+    fn completion_over_500_cases_returns_open_first_and_meets_300ms_in_process() {
+        let home = Home::fixture("s5-comp-501");
+        build_large_trail(&home, 501);
+        let (cfg, data, state) = (
+            home.root.join("xdg-config"),
+            home.root.join("xdg-data"),
+            home.root.join("xdg-state"),
+        );
 
         let start = Instant::now();
-        let all_out = complete(&home, None, &["case", ""]);
+        let all = complete_cases_in(&home.config, &cfg, &data, &state, "");
         let elapsed = start.elapsed();
         assert!(
             elapsed < Duration::from_millis(300),
-            "D17 completion took {elapsed:?} (>= 300ms)"
+            "in-process D17 completion took {elapsed:?} (>= 300ms)"
         );
-        let ids: Vec<&str> = all_out
-            .lines()
-            .filter_map(|l| l.split('\t').next())
-            .filter(|id| id.starts_with("c-"))
-            .collect();
-        assert_eq!(ids.first().copied(), Some("c-000210"), "{ids:?}");
-        assert_eq!(ids.get(1).copied(), Some("c-000001"), "{ids:?}");
-        assert_eq!(ids.get(2).copied(), Some("c-000209"), "{ids:?}");
+        assert_eq!(all.first().map(|(id, _)| id.as_str()), Some("c-000501"));
+        assert_eq!(all.get(1).map(|(id, _)| id.as_str()), Some("c-000001"));
+        assert_eq!(all.get(2).map(|(id, _)| id.as_str()), Some("c-000500"));
         assert!(
-            all_out.contains("c-000180\tRecorded closed title 180"),
-            "closed-case recorded title lost past 50 ids: {all_out}"
+            all.iter().any(
+                |(id, t)| id == "c-000480" && t.as_deref() == Some("Recorded closed title 480")
+            ),
+            "closed-case recorded title missing: {all:?}"
         );
 
-        let pref_out = complete(&home, None, &["case", "c-000"]);
-        let pref_ids: Vec<&str> = pref_out
-            .lines()
-            .filter_map(|l| l.split('\t').next())
-            .filter(|id| id.starts_with("c-"))
-            .collect();
-        assert_eq!(pref_ids.first().copied(), Some("c-000210"), "{pref_ids:?}");
-        assert_eq!(pref_ids.get(1).copied(), Some("c-000001"), "{pref_ids:?}");
-        assert_eq!(pref_ids.get(2).copied(), Some("c-000209"), "{pref_ids:?}");
+        let pref = complete_cases_in(&home.config, &cfg, &data, &state, "c-000");
+        assert_eq!(pref.first().map(|(id, _)| id.as_str()), Some("c-000501"));
+        assert_eq!(pref.get(1).map(|(id, _)| id.as_str()), Some("c-000001"));
+        assert_eq!(pref.get(2).map(|(id, _)| id.as_str()), Some("c-000500"));
+    }
+
+    fn upcast_spec_v1() -> Value {
+        json!({
+            "format": "telar.spec/1",
+            "name": "upcast-comp",
+            "schemas": {
+                "str": {"kind": "string", "nonEmpty": true},
+                "data": {"kind": "struct", "fields": {"title": {"schema": {"kind": "ref", "schema": "str"}}}},
+                "ans": {"kind": "struct", "fields": {"title": {"schema": {"kind": "ref", "schema": "str"}}}}
+            },
+            "classes": {},
+            "roles": {"lead": {"view": "all"}},
+            "checks": {},
+            "actions": {},
+            "messages": {},
+            "root": "item",
+            "protocols": {
+                "item": {
+                    "states": ["open", "mid", "done"],
+                    "start": "open",
+                    "final": ["done"],
+                    "data": "data",
+                    "display": {"title": "{{title}}"},
+                    "children": [],
+                    "steps": [
+                        {
+                            "name": "rename",
+                            "from": "open",
+                            "to": "mid",
+                            "needs": [{"kind": "answer", "roles": ["lead"], "shape": "ans"}],
+                            "then": [{"kind": "record-data", "targetField": "title", "mode": "set", "fromAnswerField": "title"}]
+                        },
+                        {
+                            "name": "finish",
+                            "from": "mid",
+                            "to": "done",
+                            "needs": [{"kind": "answer", "roles": ["lead"], "shape": "ans"}],
+                            "then": []
+                        }
+                    ]
+                }
+            },
+            "roster": {"bindings": {"lead": {"by": "all"}}, "seating": {}, "caps": {}, "grants": {}}
+        })
+    }
+
+    fn upcast_spec_v2() -> Value {
+        let mut spec = upcast_spec_v1();
+        spec["schemas"]["data"]["fields"]["title"] =
+            json!({"schema": {"kind": "enum", "values": ["upcasted-title", "other"]}});
+        spec["protocols"]["item"]["upcaster"] = json!("upcast-comp/upcaster/item/1");
+        spec
+    }
+
+    fn open_granted_store(dir: &Path) -> SqliteTrailStore {
+        fs::create_dir_all(dir).unwrap();
+        let kind = PowerKind::Files {
+            root: dir.to_str().unwrap().to_owned(),
+        };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        let files = FilesPower::from_grant(grant).unwrap();
+        let db = files.open_sqlite("trail.sqlite").unwrap();
+        SqliteTrailStore::open_granted(db).unwrap()
+    }
+
+    fn admit_spec(val: &Value) -> InstallationSpec {
+        StoredInstallationSpec::from_json_str(&val.to_string())
+            .unwrap()
+            .admit()
+            .unwrap()
+    }
+
+    fn title_data(title: &str) -> DataMap {
+        DataMap::from([(String::from("title"), ExactJson::String(title.to_owned()))])
+    }
+
+    fn seed_upcast_case(home: &Home) -> String {
+        let store = open_granted_store(home.trail().parent().unwrap());
+        let mut eng = Engine::new(
+            admit_spec(&upcast_spec_v1()),
+            store,
+            ManualClock::new(TimestampMs::new(1_000)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
+        )
+        .unwrap();
+        let seat = eng
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+        let case_id = eng
+            .open_case_with(OpenCaseRequest {
+                protocol: ProtocolName::new("item").unwrap(),
+                parent: None,
+                for_role: None,
+                scope: None,
+                data: title_data("v1-initial"),
+            })
+            .unwrap()
+            .case_id;
+        let admitted = eng
+            .admit_answer(
+                &case_id,
+                &seat,
+                DebtSubject::State,
+                &title_data("pre-move-recorded"),
+            )
+            .unwrap();
+        drop(eng.submit_answer(&seat, admitted).unwrap());
+        drop(eng.adopt_spec(admit_spec(&upcast_spec_v2()), None).unwrap());
+        let upcast = CaseUpcast {
+            upcaster: UpcasterId::new("upcast-comp/upcaster/item/1").unwrap(),
+            data: title_data("upcasted-title"),
+        };
+        drop(
+            eng.move_cases(&[CaseMove {
+                case: case_id.clone(),
+                upcast: Some(upcast),
+            }])
+            .unwrap(),
+        );
+        case_id.as_str().to_owned()
+    }
+
+    #[test]
+    fn completion_title_matches_telar_case_across_pre_move_record_and_upcast() {
+        let home = Home::fixture("s5-comp-upcast");
+        let case_id = seed_upcast_case(&home);
+        let shown = home
+            .telar()
+            .args(["case", &case_id, "--json"])
+            .output()
+            .unwrap();
+        assert!(shown.status.success(), "{shown:?}");
+        let doc: Value = serde_json::from_slice(&shown.stdout).unwrap();
+        let cands = complete_cases_in(
+            &home.config,
+            &home.root.join("xdg-config"),
+            &home.root.join("xdg-data"),
+            &home.root.join("xdg-state"),
+            &case_id,
+        );
+        assert_eq!(doc["title"], "upcasted-title");
+        assert_eq!(
+            cands.first(),
+            Some(&(case_id, Some(String::from("upcasted-title"))))
+        );
+    }
+
+    fn mark_read(home: &Home, seat: &str, msg_id: &str) {
+        let out = home.seat(seat).args(["read", msg_id]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    fn seed_last_pass(home: &Home, ts: i64) {
+        let state_dir = home.state_dir();
+        fs::create_dir_all(&state_dir).unwrap();
+        write_atomic(
+            &state_dir.join("last-pass.json"),
+            &format!("{{\"lastPassAt\":{ts}}}\n"),
+        );
     }
 
     #[test]
     fn watch_streams_exactly_one_line_per_change_ignores_heartbeat_and_exits_on_close() {
         let home = base("s5-watch-ndjson");
-        let state_dir = home.state_dir();
-        fs::create_dir_all(&state_dir).unwrap();
-        fs::write(
-            state_dir.join("last-pass.json"),
-            "{\"at\":1700000000000,\"pass\":1}\n",
-        )
-        .unwrap();
-
-        let mut case_watch =
-            WatchPipe::spawn(&home, None, &["case", "c-000002", "--watch", "--json"]);
-        let show_watch = WatchPipe::spawn(
+        seed_last_pass(&home, 1_700_000_000_000);
+        let mut case_w = WatchPipe::spawn(&home, None, &["case", "c-000002", "--watch", "--json"]);
+        let show_w = WatchPipe::spawn(
             &home,
             Some("fixture/s-000002"),
             &["show", "--watch", "--json"],
         );
-        let status_watch = WatchPipe::spawn(&home, None, &["status", "--watch", "--json"]);
+        let status_w = WatchPipe::spawn(&home, None, &["status", "--watch", "--json"]);
 
-        let case_0: Value = serde_json::from_str(&case_watch.next_line()).unwrap();
-        let show_0: Value = serde_json::from_str(&show_watch.next_line()).unwrap();
-        let status_0: Value = serde_json::from_str(&status_watch.next_line()).unwrap();
+        let (case_0, show_0, status_0) =
+            (case_w.next_json(), show_w.next_json(), status_w.next_json());
         assert_eq!(case_0["state"], "asked");
         assert_eq!(status_0["format"], "telar.status/2");
+        assert!(status_0["instances"][0]["error"].is_null(), "{status_0}");
+        assert_eq!(
+            status_0["instances"][0]["lastPassAt"],
+            1_700_000_000_000_i64
+        );
 
-        let tmp = state_dir.join("last-pass.json.tmp");
-        fs::write(&tmp, "{\"at\":1700000005000,\"pass\":2}\n").unwrap();
-        fs::rename(&tmp, state_dir.join("last-pass.json")).unwrap();
+        seed_last_pass(&home, 1_700_000_005_000);
+        answer_verdict(&home, "s-000002", "c-000002");
 
-        answer_verdict(&home, "c-000002");
+        assert_eq!(case_w.next_json()["state"], "done");
+        case_w.expect_eof();
 
-        let case_1: Value = serde_json::from_str(&case_watch.next_line()).unwrap();
-        assert_eq!(case_1["state"], "done");
-        case_watch.expect_eof();
-
-        let show_1: Value = serde_json::from_str(&show_watch.next_line()).unwrap();
+        let show_1 = show_w.next_json();
         assert_ne!(show_0["digest"], show_1["digest"]);
-
-        let status_1: Value = serde_json::from_str(&status_watch.next_line()).unwrap();
-        assert_eq!(status_1["format"], "telar.status/2");
-        let status_1_text = status_1.to_string();
+        let status_1 = status_w.next_json().to_string();
         assert!(
-            !status_1_text.contains("c-000002"),
-            "idle heartbeat emitted a stale frame before the answer change: {status_1}"
+            !status_1.contains("c-000002") && status_1.contains("c-000003"),
+            "idle heartbeat emitted before change 1: {status_1}"
+        );
+
+        mark_read(
+            &home,
+            "s-000002",
+            show_0["unread"][0]["message"].as_str().unwrap(),
+        );
+        let show_2 = show_w.next_json();
+        assert_ne!(show_1["digest"], show_2["digest"]);
+        assert_eq!(show_2["unread"].as_array().map(Vec::len), Some(0));
+
+        answer_verdict(&home, "s-000003", "c-000003");
+        let status_2 = status_w.next_json().to_string();
+        assert!(
+            !status_2.contains("c-000003"),
+            "change 1 emitted a duplicate frame before change 2: {status_2}"
+        );
+    }
+
+    #[test]
+    fn watch_attaches_turns_directory_created_after_start_and_emits_state_only_change() {
+        let home = base("s5-watch-late-turns");
+        let state_dir = home.state_dir();
+        fs::create_dir_all(&state_dir).unwrap();
+        write_atomic(
+            &state_dir.join("last-pass.json"),
+            "{\"lastPassAt\":1700000000000}\n",
+        );
+        assert!(!state_dir.join("turns").exists());
+
+        let status_watch = WatchPipe::spawn(&home, None, &["status", "--watch", "--json"]);
+        let status_0 = status_watch.next_json();
+        assert_eq!(status_0["stuck"].as_array().map(Vec::len), Some(0));
+
+        let turns_dir = state_dir.join("turns");
+        fs::create_dir_all(&turns_dir).unwrap();
+        let rec = TurnRecord {
+            seat: String::from("s-000002"),
+            thread: String::from("thread-late-1"),
+            digest: String::from("d-1"),
+            told_turn: String::from("t-1"),
+            phase: TurnPhase::Stuck,
+            cases: vec![String::from("c-000002")],
+            debt_digests: Vec::new(),
+            standing_only: false,
+            standing_digests: Vec::new(),
+            reason: Some(StuckReason::EndedIdleWithoutActing),
+            notified_episode: None,
+        };
+        write_atomic(
+            &turns_dir.join("s-000002.json"),
+            &serde_json::to_string(&rec).unwrap(),
+        );
+
+        let status_1 = status_watch.next_json();
+        let stuck = status_1["stuck"].as_array().unwrap();
+        assert!(
+            stuck.iter().any(|row| row["case"] == "c-000002"),
+            "state-only change in late-created turns/ was missed: {status_1}"
         );
     }
 

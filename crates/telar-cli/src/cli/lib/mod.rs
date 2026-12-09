@@ -57,7 +57,7 @@ use self::build::{BuildArgs, cmd_build};
 use self::case_view::{CaseCmd, CaseMode, PagerMode, cmd_case, qualifier_conflict};
 use self::cases_view::{CasesCmd, cmd_cases};
 use self::completion::cmd_completion;
-pub use self::completion::try_complete;
+pub use self::completion::{CompletionEntry, complete_cases_in, try_complete};
 use self::config_check::{cmd_check_all, cmd_check_config};
 use self::config_init::cmd_init;
 use self::config_update::cmd_update;
