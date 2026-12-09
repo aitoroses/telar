@@ -46,12 +46,19 @@ S=$(date +%s)
 "$BIN" host --once >/dev/null 2>&1
 E=$(date +%s)
 N=$((E-S))
-echo "outcome=$("$BIN" status --json 2>&1 | jq -r '.instances[0].unobservable[0].why // "none"')"
+WHY=$("$BIN" status --json 2>&1 | jq -r '.instances[0].unobservable[0].why // "none"')
+if [ -e "$D/cfg/spawned" ]; then SP=yes; else SP=no; fi
+case "$WHY" in
+  returned*) echo "outcome=$WHY" ;;
+  "threw RUNNER_ERROR") if [ "$SP" = yes ]; then echo "outcome=failed"; else echo "outcome=refused"; fi ;;
+  *) echo "outcome=failed" ;;
+esac
 if [ "$N" -ge "$LO" ] && [ "$N" -le "$HI" ]; then echo "elapsed=in-window"; else echo "elapsed=outside-window(${N}s not in ${LO}..${HI})"; fi
-[ -e "$D/cfg/spawned" ] && echo spawned=yes || echo spawned=no
+echo spawned=$SP
 )
-echo "== omit-30s-default"; j omit 30 8 14 2>&1 | awk '/^outcome=returned/{print "outcome=returned";next} /^outcome=threw RUNNER_ERROR/{print "outcome=refused";next} /^outcome=/{print "outcome=failed";next}1'
-echo "== 2000-vs-10s"; j 2000 10 1 4 2>&1 | awk '/^outcome=returned/{print "outcome=returned";next} /^outcome=threw RUNNER_ERROR/{print "outcome=refused";next} /^outcome=/{print "outcome=failed";next}1'
-echo "== 60000-vs-30s-clamped"; j 60000 30 8 14 2>&1 | awk '/^outcome=returned/{print "outcome=returned";next} /^outcome=threw RUNNER_ERROR/{print "outcome=refused";next} /^outcome=/{print "outcome=failed";next}1'
-echo "== 0-refused"; j 0 10 0 2 2>&1 | awk '/^outcome=returned/{print "outcome=returned";next} /^outcome=threw RUNNER_ERROR/{print "outcome=refused";next} /^outcome=/{print "outcome=failed";next}1'
-echo "== 5000-vs-1s-completes"; j 5000 1 0 4 2>&1 | awk '/^outcome=returned/{print "outcome=returned";next} /^outcome=threw RUNNER_ERROR/{print "outcome=refused";next} /^outcome=/{print "outcome=failed";next}1'
+echo "== omit-30s-default"; j omit 30 8 14 2>&1
+echo "== 2000-vs-10s"; j 2000 10 1 4 2>&1
+echo "== 60000-vs-30s-clamped"; j 60000 30 8 14 2>&1
+echo "== 0-refused"; j 0 10 0 2 2>&1
+echo "== 5000-vs-1s-completes"; j 5000 1 0 4 2>&1
+echo "== 1e20-vs-1s-clamped"; j 1e20 1 0 4 2>&1
