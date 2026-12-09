@@ -62,7 +62,7 @@ jobs:
               run=true
             fi
           else
-            merged_commit="$(gh pr list --repo "$GITHUB_REPOSITORY" --state merged --base main --label 'autorelease: pending' --json mergeCommit --jq '.[0].mergeCommit.oid // empty')"
+            merged_commit="$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100" --jq '[.[] | select(.merged_at != null and (.merge_commit_sha // "") != "" and any(.labels[]; .name == "autorelease: pending"))][0].merge_commit_sha // empty')"
             if [ -n "$merged_commit" ]; then
               m_parent="$(gh api "repos/$GITHUB_REPOSITORY/commits/$merged_commit" --jq '.parents[0].sha')"
               m_cur="$(gh api "repos/$GITHUB_REPOSITORY/contents/.release-please-manifest.json?ref=$m_parent" --jq .content | base64 -d | jq -r '."."')"
@@ -73,7 +73,7 @@ jobs:
               fi
             fi
             if [ "$run" != true ]; then
-              pr_head="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main --label 'autorelease: pending' --json headRefOid --jq '.[0].headRefOid // empty')"
+              pr_head="$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&sort=updated&direction=desc&per_page=100" --jq '[.[] | select(any(.labels[]; .name == "autorelease: pending"))][0].head.sha // empty')"
               if [ -n "$pr_head" ]; then
                 cur="$(jq -r '."."' .release-please-manifest.json)"
                 next="$(gh api "repos/$GITHUB_REPOSITORY/contents/.release-please-manifest.json?ref=$pr_head" --jq .content | base64 -d | jq -r '."."')"

@@ -68,9 +68,11 @@ expect fail "release.yml omits major_compat" 'release.yml:del(.jobs.release.with
 expect fail "release.yml omits major_compat_sha" 'release.yml:del(.jobs.release.with.major_compat_sha)' 'pass major_compat'
 expect fail "release.yml skips on check-guild failure" 'release.yml:.jobs.release.if = "${{ always() && !cancelled() && (needs.check-guild.result == '\''success'\'' || needs.check-guild.result == '\''skipped'\'') }}"' 'keep jobs.release running when check-guild fails'
 expect fail "release.yml omits result check in major_compat" 'release.yml:.jobs.release.with.major_compat = "${{ needs.check-guild.outputs.ok == '\''true'\'' }}"' 'pass major_compat'
+expect fail "release-pr.yml uses Search-backed gh pr list --state merged" 'release-pr.yml:(.jobs.release.steps[] | select(.id == "pending")).run = "gh pr list --repo \"$GITHUB_REPOSITORY\" --state merged --base main"' 'repos/$GITHUB_REPOSITORY/pulls'
+expect fail "release.yml uses Search-backed gh pr list --label" 'release.yml:(.jobs["check-guild"].steps[] | select(.id == "detect")).run = "gh pr list --repo \"$GITHUB_REPOSITORY\" --state open --base main --label '\''autorelease: pending'\''"' 'repos/$GITHUB_REPOSITORY/pulls'
 expect pass "a PR under auto/ with its ci.yml dispatch" "release-pr.yml:$(printf "$pr_step" 'gh pr create --head auto/x; gh workflow run ci.yml --ref auto/x')"
 
 if [ "$failed" -ne 0 ]; then
   exit 1
 fi
-echo "ci-lint-test: the release lint passes main's workflows and a workflow PR under auto/ with its CI, and refuses 5 release-race mutants, a caller outside the release group, release-please outside release-pr.yml, an App token, another secret, a workflow PR with no CI or no merge, a ci.yml with no workflow_dispatch, a workflow PR whose merge step or release caller is gone, a merge step disabled by its if or its job's, a release-please config without bump-minor-pre-major, and missing major_compat guards"
+echo "ci-lint-test: the release lint passes main's workflows and a workflow PR under auto/ with its CI, and refuses 5 release-race mutants, a caller outside the release group, release-please outside release-pr.yml, an App token, another secret, a workflow PR with no CI or no merge, a ci.yml with no workflow_dispatch, a workflow PR whose merge step or release caller is gone, a merge step disabled by its if or its job's, a release-please config without bump-minor-pre-major, missing major_compat guards, and Search-backed gh pr list calls in release workflows"
