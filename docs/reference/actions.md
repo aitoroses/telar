@@ -64,7 +64,7 @@ In scenarios (`telar check`, `telar test`, and `telar explore` seed playback), `
 | `clock` | boolean | Grants access to the wall clock. |
 | `read` | boolean | Grants read-only trail access through `powers.read` (`case`, `lineage`, `seats`, `query`, and `rules`), scoped to the requesting case's lineage [view](../learn/03-roles-seats-and-views.md#view) (the case, its ancestors, all descendants including blind children, and eligible active seats; [ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md)). Requires `"read"` in `defineInstallation({ capabilities })`. |
 
-`telar host` commits facts recorded earlier in the pass before calling `action:run`, so `powers.read.query` sees the triggering step and `action-requested` fact without holding the trail write lock across the call. `telar test` and `telar explore` enforce `roster.grants[<namespace>].read` and clear the read view after every call identically, and `checkAction` fails its `grant` rule if an action swallows a `GRANT_REFUSED` refusal from `powers.read`.
+`telar host` commits facts recorded earlier in the pass before calling `action:run`, so `powers.read.query` sees the triggering step and `action-requested` fact without holding the trail write lock across the call. `telar test` and `telar explore` enforce `roster.grants[<namespace>].read` and clear the read view after every call identically, and [`checkAction`](contract.md#checkaction) checks the same `grant` rule for `powers.read`.
 
 A `powers.network` request's optional `bearerSecret` uses `"env:NAME"`, resolved in Rust after checking that the matching `(method, pathPrefixes)` grant entry lists it (HTTPS or loopback HTTP only). An unset variable records `SECRET_NOT_FOUND` with fix `export NAME`.
 
