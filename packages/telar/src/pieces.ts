@@ -25,6 +25,22 @@ import type { ArgInput, FieldRef, LiteralRef } from "./values.js";
 export type SeatLabelsDef = Readonly<Record<string, NonEmpty<string>>>;
 export type NoSeatLabels = { readonly [key: string]: never };
 
+export type SectionArgInput = "$case" | "$parent" | FieldRef | { readonly $field: string };
+
+export interface DisplaySectionInput {
+  readonly view: string;
+  readonly args?: Rec<SectionArgInput> | undefined;
+  readonly show?: readonly string[] | undefined;
+  readonly limit?: number | undefined;
+}
+
+export interface RoleProtocolBriefInput {
+  readonly fields?: readonly (string | FieldRef)[] | undefined;
+  readonly sections?: readonly DisplaySectionInput[] | undefined;
+}
+
+export type RoleBriefMap = Rec<RoleProtocolBriefInput>;
+
 export interface Role<Name extends string = string, Labels extends SeatLabelsDef = SeatLabelsDef> {
   readonly kind: "role";
   readonly name: Name;
@@ -32,7 +48,7 @@ export interface Role<Name extends string = string, Labels extends SeatLabelsDef
   readonly includePredecessor?: boolean;
   readonly seatLabels?: Labels;
   readonly guide?: string;
-  readonly brief?: readonly BriefPiece[];
+  readonly brief?: readonly BriefPiece[] | RoleBriefMap;
 }
 
 export type AnyRole = Role;
@@ -213,6 +229,12 @@ export interface NamedBound<Name extends string = string> {
 export type AnyNamedBound = NamedBound;
 export type StepBoundInput = InlineBound | AnyNamedBound;
 
+function isBriefPieceList(
+  brief: readonly BriefPiece[] | RoleBriefMap,
+): brief is readonly BriefPiece[] {
+  return Array.isArray(brief);
+}
+
 export function role<const Name extends string, const Labels extends SeatLabelsDef = NoSeatLabels>(
   name: Name,
   def: {
@@ -220,9 +242,15 @@ export function role<const Name extends string, const Labels extends SeatLabelsD
     readonly includePredecessor?: boolean | undefined;
     readonly seatLabels?: Labels | undefined;
     readonly guide?: Guide | undefined;
-    readonly brief?: readonly BriefPiece[] | undefined;
+    readonly brief?: readonly BriefPiece[] | RoleBriefMap | undefined;
   },
 ): Role<Name, Labels> {
+  const brief =
+    def.brief === undefined
+      ? undefined
+      : isBriefPieceList(def.brief)
+        ? Object.freeze([...def.brief])
+        : Object.freeze({ ...def.brief });
   return Object.freeze({
     kind: "role",
     name,
@@ -230,7 +258,7 @@ export function role<const Name extends string, const Labels extends SeatLabelsD
     ...(def.includePredecessor !== undefined ? { includePredecessor: def.includePredecessor } : {}),
     ...(def.seatLabels !== undefined ? { seatLabels: def.seatLabels } : {}),
     ...(def.guide !== undefined ? { guide: def.guide.template } : {}),
-    ...(def.brief !== undefined ? { brief: Object.freeze([...def.brief]) } : {}),
+    ...(brief !== undefined ? { brief } : {}),
   });
 }
 

@@ -11,6 +11,7 @@ mod tests {
     use telar_scratch::{Scratch, scratch};
 
     const SHOW_SCHEMA: &str = include_str!("../../../../docs/design/telar.show.v1.schema.json");
+    const SHOW_V2_SCHEMA: &str = include_str!("../../../../docs/design/telar.show.v2.schema.json");
 
     struct FakeWorld {
         root: Scratch,
@@ -109,6 +110,15 @@ mod tests {
         let exact = parse_exact_json(&text).unwrap();
         let errors = validate_json_schema(&schema, &[], &exact);
         assert!(errors.is_empty(), "{text} breaks telar.show/1: {errors:?}");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn parse_and_validate_show_v2(bytes: &[u8]) -> Value {
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        let schema = parse_exact_json(SHOW_V2_SCHEMA).unwrap();
+        let exact = parse_exact_json(&text).unwrap();
+        let errors = validate_json_schema(&schema, &[], &exact);
+        assert!(errors.is_empty(), "{text} breaks telar.show/2: {errors:?}");
         serde_json::from_str(&text).unwrap()
     }
 
@@ -575,13 +585,13 @@ export default {{
         fs::create_dir_all(&seat_cwd).unwrap();
         let seat_out = world
             .seat_cmd("acme/s-000001", &seat_cwd)
-            .arg("show")
+            .args(["show", "--json"])
             .assert()
             .code(0)
             .get_output()
             .stdout
             .clone();
-        let seat_view = parse_and_validate_show(&seat_out);
+        let seat_view = parse_and_validate_show_v2(&seat_out);
         assert_eq!(seat_view["seat"]["id"], json!("s-000001"));
         assert_eq!(seat_view["debts"].as_array().unwrap().len(), 1);
 
@@ -692,7 +702,7 @@ export default {
         assert_eq!(p1["stuckSeats"], json!([]));
         assert_eq!(world.read_log().lines().count(), 1);
         assert!(world.read_log().contains("CLAUDE seat=beta/s-000001"));
-        assert!(world.read_log().contains(r#""view":"seat""#));
+        assert!(world.read_log().contains("c-000001"));
 
         let p2 = host_with_path();
         assert_eq!(p2["stuckSeats"], json!([]));
@@ -836,7 +846,7 @@ export default {{
         );
         assert_eq!(dry["ok"], json!(true));
         assert_eq!(
-            seat_json(world, &["show"])["debts"]
+            seat_json(world, &["show", "--json"])["debts"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -849,7 +859,7 @@ export default {{
             .assert()
             .code(0);
         assert_eq!(
-            seat_json(world, &["show"])["debts"]
+            seat_json(world, &["show", "--json"])["debts"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -875,7 +885,7 @@ export default {{
                 .code(2);
         }
 
-        let before = seat_json(&world, &["show"]);
+        let before = seat_json(&world, &["show", "--json"]);
         let debts = before["debts"].as_array().unwrap();
         assert_eq!(debts.len(), 2);
         let msg_id = debts
@@ -896,7 +906,7 @@ export default {{
             .args(["answer", "c-000001", empty_file.to_str().unwrap()])
             .assert()
             .code(0);
-        assert_eq!(seat_json(&world, &["show"])["debts"], json!([]));
+        assert_eq!(seat_json(&world, &["show", "--json"])["debts"], json!([]));
     }
 
     const GATED_INSTALL_JS: &str = r#"export const declare = {
@@ -1056,17 +1066,17 @@ export default {{
 
         let show_out = world
             .seat_cmd("gated/s-000001", &unrelated)
-            .arg("show")
+            .args(["show", "--json"])
             .assert()
             .code(0)
             .get_output()
             .stdout
             .clone();
-        let shown = parse_and_validate_show(&show_out);
-        assert_eq!(shown["view"], json!("seat"));
-        assert_eq!(shown["messages"][0]["delivery"], json!("delivered"));
-        assert_eq!(shown["messages"][0]["read"], json!(false));
-        let msg_id = shown["messages"][0]["message"].as_str().unwrap().to_owned();
+        let shown = parse_and_validate_show_v2(&show_out);
+        assert_eq!(shown["format"], json!("telar.show/2"));
+        assert_eq!(shown["unread"][0]["delivery"], json!("delivered"));
+        assert_eq!(shown["unread"][0]["read"], json!(false));
+        let msg_id = shown["unread"][0]["message"].as_str().unwrap().to_owned();
 
         world
             .seat_cmd("gated/s-000001", &unrelated)
@@ -1084,15 +1094,15 @@ export default {{
 
         let after_out = world
             .seat_cmd("gated/s-000001", &unrelated)
-            .arg("show")
+            .args(["show", "--json"])
             .assert()
             .code(0)
             .get_output()
             .stdout
             .clone();
-        let after = parse_and_validate_show(&after_out);
+        let after = parse_and_validate_show_v2(&after_out);
         assert_eq!(after["debts"], json!([]));
-        assert_eq!(after["messages"][0]["read"], json!(true));
+        assert_eq!(after["unread"], json!([]));
     }
 
     fn unknown_seat_refusal(world: &FakeWorld, addr: &str, verb: &[&str]) -> Value {
@@ -1183,25 +1193,27 @@ export default {{
 
         let unrelated = world.root.join("unrelated-seat-cwd");
         fs::create_dir_all(&unrelated).unwrap();
-        let shown = parse_and_validate_show(&run_seat_shell(show_cmd, &unrelated, &fake_home));
-        assert_eq!(shown["view"], json!("seat"));
+        let shown_text =
+            String::from_utf8(run_seat_shell(show_cmd, &unrelated, &fake_home)).unwrap();
+        assert!(shown_text.contains("s-000001") && shown_text.contains("c-000001"));
+        let show_json = format!("{show_cmd} --json");
+        let shown = parse_and_validate_show_v2(&run_seat_shell(&show_json, &unrelated, &fake_home));
         assert_eq!(shown["seat"]["id"], json!("s-000001"));
         assert_eq!(shown["debts"].as_array().unwrap().len(), 1);
-        let msg_id = shown["messages"][0]["message"].as_str().unwrap().to_owned();
-
-        let read_cmd = read_tpl.replace("<message>", &msg_id);
+        let msg_id = shown["unread"][0]["message"].as_str().unwrap();
+        let read_cmd = read_tpl.replace("<message>", msg_id);
         drop(run_seat_shell(&read_cmd, &unrelated, &fake_home));
-
         let empty_file = world.root.join("empty.json");
         fs::write(&empty_file, "{}\n").unwrap();
         let answer_cmd = answer_tpl
             .replace("<case-or-message>", "c-000001")
             .replace("<file>", empty_file.to_str().unwrap());
         drop(run_seat_shell(&answer_cmd, &unrelated, &fake_home));
-
-        let after = parse_and_validate_show(&run_seat_shell(show_cmd, &unrelated, &fake_home));
-        assert_eq!(after["debts"], json!([]));
-        assert_eq!(after["messages"][0]["read"], json!(true));
+        let after = parse_and_validate_show_v2(&run_seat_shell(&show_json, &unrelated, &fake_home));
+        assert_eq!(
+            (&after["debts"], &after["unread"]),
+            (&json!([]), &json!([]))
+        );
     }
 
     const WAITING_INSTALL_JS: &str = r#"export const declare = {
@@ -1758,7 +1770,7 @@ export default {{
         assert_eq!(v3["stuckSeats"], json!([]));
         let seat_show = world
             .seat_cmd("closewait/s-000002", &world.root)
-            .arg("show")
+            .args(["show", "--json", "--full"])
             .assert()
             .code(0)
             .get_output()

@@ -21,14 +21,15 @@ use std::cell::RefCell;
 use std::io::{self, Write};
 use std::path::Path;
 use std::rc::Rc;
-use telar_core::case::AdoptionPlan;
-use telar_core::protocol::{InstallationSpec, Namespace};
+use telar_core::case::{AdoptionPlan, Refusal};
+use telar_core::protocol::{CasesSpec, DisplaySectionSpec, InstallationSpec, Namespace};
 use telar_js::VerifiedModule;
 use telar_powers::process::ExitCode;
 use telar_scenario::loader::load_scenario_from_str;
 use telar_scenario::plugin::{PluginHost, PluginSet};
 use telar_scenario::runner::prepare_moves;
 use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
+use telar_view::doc::{ColumnRole, ViewMeta};
 use telar_view::render::{render_table, truncate_cell};
 
 struct CheckedInstallation {
@@ -241,7 +242,8 @@ fn check_config(
         )));
     }
     require_current_lock(dir, &admitted.lock).map_err(ConfigFailure::Refused)?;
-    admit_views_for_check(&mut admitted.transport).map_err(ConfigFailure::Refused)?;
+    let views = admit_views_for_check(&mut admitted.transport).map_err(ConfigFailure::Refused)?;
+    validate_declared_sections(admitted.spec.cases(), &views).map_err(ConfigFailure::Refused)?;
     let pack = installation_call(&mut admitted.transport, "install:pack", &admitted.config)?;
     let plugins = ScenarioPlugins::from_transport(
         &admitted.source,
@@ -263,6 +265,104 @@ fn check_config(
         delta_lines,
         stuck_lines,
     })
+}
+
+fn validate_declared_sections(cases: &CasesSpec, views: &[ViewMeta]) -> Result<(), Refusal> {
+    for (pname, proto) in cases.protocols() {
+        if let Some(display) = &proto.display {
+            for (idx, sec) in display.sections.iter().enumerate() {
+                let loc = format!("protocols.{pname}.display.sections[{idx}]");
+                validate_one_section(&loc, sec, views)?;
+            }
+        }
+    }
+    for (rname, per_proto) in cases.role_protocol_briefs() {
+        for (pname, brief) in per_proto {
+            for (idx, sec) in brief.sections.iter().enumerate() {
+                let loc = format!("roles.{rname}.brief.{pname}.sections[{idx}]");
+                validate_one_section(&loc, sec, views)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_one_section(
+    loc: &str,
+    sec: &DisplaySectionSpec,
+    views: &[ViewMeta],
+) -> Result<(), Refusal> {
+    let Some(meta) = views.iter().find(|v| v.name == sec.view.as_str()) else {
+        return Err(cli_refusal(
+            "INVALID_SECTION",
+            format!("{loc}: unknown view {:?}", sec.view.as_str()),
+            "Reference a view declared by the installation.",
+        ));
+    };
+    for arg_name in sec.args.keys() {
+        if !meta.args.iter().any(|a| &a.name == arg_name) {
+            return Err(cli_refusal(
+                "INVALID_SECTION",
+                format!(
+                    "{loc}: unknown argument {arg_name:?} for view {:?}",
+                    meta.name
+                ),
+                format!("Pass only arguments declared by view {:?}.", meta.name),
+            ));
+        }
+    }
+    for req in &meta.args {
+        if !sec.args.contains_key(&req.name) {
+            return Err(cli_refusal(
+                "INVALID_SECTION",
+                format!(
+                    "{loc}: missing argument {:?} for view {:?}",
+                    req.name, meta.name
+                ),
+                format!(
+                    "Bind argument {:?} in {loc}.args (using \"$case\", \"$parent\", or {{ \"$field\": ... }}).",
+                    req.name
+                ),
+            ));
+        }
+    }
+    validate_section_show(loc, sec, meta)
+}
+
+fn validate_section_show(
+    loc: &str,
+    sec: &DisplaySectionSpec,
+    meta: &ViewMeta,
+) -> Result<(), Refusal> {
+    let Some(cols) = &sec.show else {
+        return Ok(());
+    };
+    for col in cols {
+        match meta.columns.get(col) {
+            None => {
+                return Err(cli_refusal(
+                    "INVALID_SECTION",
+                    format!(
+                        "{loc}: unknown show column {col:?} for view {:?}",
+                        meta.name
+                    ),
+                    format!("Use column names declared by view {:?}.", meta.name),
+                ));
+            }
+            Some(role) if ColumnRole::is_json(role) => {
+                return Err(cli_refusal(
+                    "INVALID_SECTION",
+                    format!(
+                        "{loc}: show column {col:?} has role \"json\" on view {:?}",
+                        meta.name
+                    ),
+                    "Remove json-only columns from section show.",
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
 }
 
 fn check_trail_compatibility(

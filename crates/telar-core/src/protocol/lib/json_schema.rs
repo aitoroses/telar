@@ -298,6 +298,13 @@ fn matches_known_pattern(ctx: SchemaCtx<'_>, pattern: &str, value: &str) -> bool
         }
         "^env:[A-Za-z_][A-Za-z0-9_]*$" => parse_env_secret_ref(value).is_some(),
         "^(\\*|[a-z][a-z0-9-]*)$" => is_valid_instance_grant(value),
+        "^[0-9a-f]{64}$" => {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }
+        "Z$" => value.ends_with('Z'),
         _ => false,
     }
 }
@@ -347,6 +354,14 @@ fn check_array(
         errors.push(JsonSchemaError::new(
             path,
             format!("expected at least {min} items"),
+        ));
+    }
+    if let Some(max) = schema_usize(sobj, "maxItems")
+        && items.len() > max
+    {
+        errors.push(JsonSchemaError::new(
+            path,
+            format!("expected at most {max} items"),
         ));
     }
     if sobj.get("uniqueItems").and_then(ExactJson::as_bool) == Some(true) {

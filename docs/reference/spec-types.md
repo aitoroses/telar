@@ -322,14 +322,50 @@ type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 
 
 Minimal target shape (`{ kind: "protocol" | "protocol-ref", name }`) satisfied by both [`Protocol`](#protocol) and [`ProtocolRef`](#protocolref) in [`openChild`](spec-core.md#openchild), [`childrenEnded`](spec-core.md#childrenended), and [`openOnMiss`](spec-core.md#openonmiss). See [Protocol](../learn/01-why-telar.md#protocol).
 
+### `SectionArgInput`
+
+```ts
+import type { FieldRef, SectionArgInput } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<SectionArgInput, "$case" | "$parent" | FieldRef | { readonly $field: string }> = true;
+```
+
+Argument binding value in [`DisplaySectionInput`](#displaysectioninput)`.args`, resolving `"$case"`, `"$parent"`, or a case data field (`FieldRef` or `{ $field }`). See [Protocol](../learn/01-why-telar.md#protocol) and [View](../learn/03-roles-seats-and-views.md#view).
+
+### `DisplaySectionInput`
+
+```ts
+import type { DisplaySectionInput, SectionArgInput } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<DisplaySectionInput, { readonly view: string; readonly args?: Readonly<Record<string, SectionArgInput>> | undefined; readonly show?: readonly string[] | undefined; readonly limit?: number | undefined }> = true;
+```
+
+Embedded view section declaration in [`ProtocolDisplay`](#protocoldisplay)`.sections` or [`RoleProtocolBriefInput`](#roleprotocolbriefinput)`.sections`, naming a declared `view`, optional argument bindings, optional `show` override (1 to 4 non-json columns), and optional positive `limit`. See [View](../learn/03-roles-seats-and-views.md#view), [`telar case`](cli.md#telar-case), and [`telar show`](cli.md#telar-show).
+
+### `RoleProtocolBriefInput`
+
+```ts
+import type { DisplaySectionInput, FieldRef, RoleProtocolBriefInput } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RoleProtocolBriefInput, { readonly fields?: readonly (string | FieldRef)[] | undefined; readonly sections?: readonly DisplaySectionInput[] | undefined }> = true;
+```
+
+Per-protocol brief entry in [`RoleBriefMap`](#rolebriefmap), selecting ordered `fields` and embedded `sections` for a role's debts on that protocol in [`telar show`](cli.md#telar-show). See [Role](../learn/02-protocols-and-needs.md#role) and [View](../learn/03-roles-seats-and-views.md#view).
+
+### `RoleBriefMap`
+
+```ts
+import type { RoleBriefMap, RoleProtocolBriefInput } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RoleBriefMap, Readonly<Record<string, RoleProtocolBriefInput>>> = true;
+```
+
+Map from protocol name to [`RoleProtocolBriefInput`](#roleprotocolbriefinput) accepted by [`role`](spec-core.md#role)`.brief` in place of a legacy `BriefPiece[]` array. See [Role](../learn/02-protocols-and-needs.md#role).
+
 ### `Role`
 
 ```ts
-import type { BriefPiece, NonEmpty, Role, ViewKind } from "telar/spec";
-type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type L = { readonly tier: NonEmpty<"a"> }; export const check: Eq<Role<"lead", L>, { readonly kind: "role"; readonly name: "lead"; readonly view: ViewKind; readonly includePredecessor?: boolean; readonly seatLabels?: L; readonly guide?: string; readonly brief?: readonly BriefPiece[] }> = true;
+import type { BriefPiece, NonEmpty, Role, RoleBriefMap, ViewKind } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type L = { readonly tier: NonEmpty<"a"> }; export const check: Eq<Role<"lead", L>, { readonly kind: "role"; readonly name: "lead"; readonly view: ViewKind; readonly includePredecessor?: boolean; readonly seatLabels?: L; readonly guide?: string; readonly brief?: readonly BriefPiece[] | RoleBriefMap }> = true;
 ```
 
-Frozen role AST returned by [`role`](spec-core.md#role), carrying `name`, default `view`, optional `includePredecessor`, `seatLabels`, `guide`, and default `brief` pieces. See [Role](../learn/02-protocols-and-needs.md#role) and [View](../learn/03-roles-seats-and-views.md#view).
+Frozen role AST returned by [`role`](spec-core.md#role), carrying `name`, default `view`, optional `includePredecessor`, `seatLabels`, `guide`, and `brief` (`BriefPiece[]` or [`RoleBriefMap`](#rolebriefmap)). See [Role](../learn/02-protocols-and-needs.md#role) and [View](../learn/03-roles-seats-and-views.md#view).
 
 ### `RoleBriefOverride`
 
@@ -441,14 +477,23 @@ type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 
 
 Discriminated union of all step-need ASTs (`"check-need"`, `"answer-need"`, `"auth-need"`, `"auth-from-field-need"`, `"children-need"`, `"message-need"`, `"bound-reached-need"`, `"cases-ended-need"`, `"parent-need"`, `"slot-need"`, `"any-need"`), constructed by the need helpers in [Spec core](spec-core.md#protocols-steps-needs-and-effects). See [Need](../learn/02-protocols-and-needs.md#need).
 
+### `ProtocolDisplay`
+
+```ts
+import type { DisplaySectionInput, ProtocolDisplay } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ProtocolDisplay, { readonly title?: string; readonly fields?: readonly string[]; readonly sections?: readonly DisplaySectionInput[] }> = true;
+```
+
+Protocol-level display AST stored on [`Protocol`](#protocol)`.display`, declaring an optional `title` template, ordered `fields`, and embedded `sections`. See [Protocol](../learn/01-why-telar.md#protocol), [`telar case`](cli.md#telar-case), and [`telar cases`](cli.md#telar-cases).
+
 ### `Protocol`
 
 ```ts
-import type { AnyStep, BriefPiece, NonEmpty, Protocol, ProtocolAckOverride, ProtocolTarget, ProtocolWithdraw, RoleBriefOverride, RoleViewOverride, TypeDef, UpcasterId } from "telar/spec";
-type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type D = { readonly title: TypeDef<string> }; export const check: Eq<Protocol<"work", "open" | "done", "done", D>, { readonly kind: "protocol"; readonly name: "work"; readonly states: readonly ["open" | "done", "open" | "done", ...("open" | "done")[]]; readonly start: "open" | "done"; readonly final: NonEmpty<"done">; readonly standing?: readonly ("open" | "done")[]; readonly slots?: Readonly<Record<string, NonEmpty<"open" | "done">>>; readonly data: D; readonly dataName?: string; readonly openDataName?: string; readonly predecessor?: { readonly field: string; readonly protocol?: ProtocolTarget }; readonly roleViews: readonly RoleViewOverride[]; readonly brief?: readonly BriefPiece[]; readonly roleBriefs: readonly RoleBriefOverride[]; readonly guide?: string; readonly children: readonly ProtocolTarget[]; readonly acks: readonly ProtocolAckOverride[]; readonly upcaster?: UpcasterId; readonly withdraw?: ProtocolWithdraw<"open" | "done">; readonly steps: NonEmpty<AnyStep> }> = true;
+import type { AnyStep, BriefPiece, NonEmpty, Protocol, ProtocolAckOverride, ProtocolDisplay, ProtocolTarget, ProtocolWithdraw, RoleBriefOverride, RoleViewOverride, TypeDef, UpcasterId } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type D = { readonly title: TypeDef<string> }; export const check: Eq<Protocol<"work", "open" | "done", "done", D>, { readonly kind: "protocol"; readonly name: "work"; readonly states: readonly ["open" | "done", "open" | "done", ...("open" | "done")[]]; readonly start: "open" | "done"; readonly final: NonEmpty<"done">; readonly standing?: readonly ("open" | "done")[]; readonly slots?: Readonly<Record<string, NonEmpty<"open" | "done">>>; readonly data: D; readonly dataName?: string; readonly openDataName?: string; readonly predecessor?: { readonly field: string; readonly protocol?: ProtocolTarget }; readonly roleViews: readonly RoleViewOverride[]; readonly brief?: readonly BriefPiece[]; readonly roleBriefs: readonly RoleBriefOverride[]; readonly display?: ProtocolDisplay; readonly guide?: string; readonly children: readonly ProtocolTarget[]; readonly acks: readonly ProtocolAckOverride[]; readonly upcaster?: UpcasterId; readonly withdraw?: ProtocolWithdraw<"open" | "done">; readonly steps: NonEmpty<AnyStep> }> = true;
 ```
 
-Frozen protocol AST returned by [`protocol`](spec-core.md#protocol), recording states, start/final/standing sets, optional named `slots`, case `data`, predecessor linkage, view/brief/ack overrides, child targets, the optional [`upcaster`](upcasters.md) id, optional [`ProtocolWithdraw`](#protocolwithdraw), and `steps`. See [Protocol](../learn/01-why-telar.md#protocol).
+Frozen protocol AST returned by [`protocol`](spec-core.md#protocol), recording states, start/final/standing sets, optional named `slots`, case `data`, predecessor linkage, view/brief/ack overrides, optional [`ProtocolDisplay`](#protocoldisplay), child targets, the optional [`upcaster`](upcasters.md) id, optional [`ProtocolWithdraw`](#protocolwithdraw), and `steps`. See [Protocol](../learn/01-why-telar.md#protocol).
 
 ### `ProtocolWithdraw`
 

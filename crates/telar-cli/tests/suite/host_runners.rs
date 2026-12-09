@@ -508,7 +508,7 @@ pub(crate) mod tests {
                 c.env("TELAR_SEAT", "acme/s-000001");
                 c
             };
-            let shown = seat().arg("show").output().unwrap();
+            let shown = seat().args(["show", "--json"]).output().unwrap();
             let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
             assert_eq!(shown["debts"], json!([]), "{tag}: {shown}");
             seat().args(["answer", "c-000001"]).assert().code(0);
@@ -529,13 +529,13 @@ pub(crate) mod tests {
             if let Some((k, v)) = env {
                 cmd.env(k, v);
             }
-            cmd.arg("show").assert()
+            cmd.args(["show", "--json"]).assert()
         };
         let out = show(Some(("FAKE_THREAD", "thread-1"))).code(0);
         let seat: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
         assert_eq!(
-            (&seat["view"], &seat["seat"]["id"]),
-            (&json!("seat"), &json!("s-000001"))
+            (&seat["format"], &seat["seat"]["id"]),
+            (&json!("telar.show/2"), &json!("s-000001"))
         );
         for env in [Some(("FAKE_THREAD", "thread-2")), None] {
             let out = show(env).code(1);
@@ -1359,7 +1359,7 @@ pub(crate) mod tests {
         let show: Value = serde_json::from_slice(
             &w.telar()
                 .env("TELAR_SEAT", "acme/s-000001")
-                .arg("show")
+                .args(["show", "--json"])
                 .assert()
                 .code(0)
                 .get_output()
@@ -1367,7 +1367,6 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(show["debts"][0]["waiting"], json!(true), "{show}");
-        assert_eq!(show["brief"]["owes"][0]["missing"], json!([]), "{show}");
 
         let ans = w.dir.join("close.json");
         fs::write(&ans, r#"{"_tag":"Close"}"#).unwrap();

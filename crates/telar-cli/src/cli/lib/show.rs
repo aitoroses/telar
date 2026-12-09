@@ -1,5 +1,5 @@
-use super::Streams;
 use super::args::Format;
+use super::case_view::{PagerMode, emit_paged, layout, now};
 use super::context::Context;
 use super::draft::{
     OpenedTrail, TrailMode, close_plugins, engine_err, open_home_trail, open_seat_trail,
@@ -10,35 +10,43 @@ use super::home::{
     SEAT_KEY_ERRORS, UnobservableMap, awaited_check_key, seat_key_error_key,
 };
 use super::plugins::InstallationSource;
+use super::query::{SectionTarget, cache_for, evaluate_sections, open_readonly_store};
 use super::refusal::{cli_refusal, render_refusal};
 use super::seat_identity::{
-    resolve_manual_seat_for_read, resolve_manual_seat_for_show, resolve_seat_context,
+    resolve_manual_seat_for_read, resolve_manual_seat_for_show_world, resolve_seat_context,
 };
 use super::status_all::cmd_status_all;
 use super::status_text::render_instance;
+use super::{Streams, default_evaluators, default_validators};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use telar_core::case::{
-    AwaitedCheck, BriefCaseGuide, BriefCaseSummary, BriefCondition, BriefDebt, BriefFileRef,
-    BriefGuideSet, BriefParentOrder, BriefStep, BriefYou, CaseDoc, CasePhase, CaseSnapshot, Engine,
-    OpenDebt, ReadScope, ReceiptKind, Refusal, SeatBrief, SeatDelivery, SeatDoc, SeatMessage,
+    AwaitedCheck, CasePhase, CaseSnapshot, Engine, OpenDebt, ReceiptKind, Refusal, ReplayedWorld,
+    SeatDoc, replay_from_store_with,
 };
-use telar_core::protocol::{BriefPiece, CaseId, FactId, data_map_to_value};
-use telar_core::seat::{Principal, SeatId, SeatKey, SeatPhase};
+use telar_core::protocol::{CaseId, DisplaySectionSpec, FactId, data_map_to_value};
+use telar_core::seat::{Principal, SeatId, SeatKey, SeatPhase, SeatRecord};
 use telar_core::world::{ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
 use telar_scenario::explore::stranded_cases;
-use telar_scenario::runner::{case_doc_value, debt_value};
+use telar_scenario::runner::debt_value;
 use telar_std::host::{ToldRecord, holder_rotations};
 use telar_store::sqlite::SqliteTrailStore;
+use telar_view::build::{self, ShowInputs, ShowMode};
+use telar_view::doc::ShowDoc;
+use telar_view::render::{self, FieldError};
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
 
 pub(super) enum ShowArgs {
     Show {
         seat: Option<String>,
+        fields: Vec<String>,
+        mode: ShowMode,
+        pager: PagerMode,
+        format: Format,
     },
     Read {
         message: FactId,
@@ -57,6 +65,22 @@ pub(super) fn cmd_show<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
+    if let ShowArgs::Show {
+        seat,
+        fields,
+        mode,
+        pager,
+        format,
+    } = args
+    {
+        return cmd_show_seat(
+            seat.as_deref(),
+            fields,
+            (*mode, *pager, *format),
+            cli_env,
+            streams,
+        );
+    }
     let res = match args {
         ShowArgs::StatusAll { format } => cmd_status_all(*format, cli_env, streams.err)
             .map_err(|refusal| render_refusal(&refusal)),
@@ -70,10 +94,9 @@ pub(super) fn cmd_show<O: Write, E: Write>(
                     "Run telar show for this seat's view, or telar status without TELAR_SEAT.",
                 ))),
             }),
-        ShowArgs::Show { seat } => resolve_seat_context(seat.as_deref(), cli_env)
-            .and_then(|context| seat_command(args, &context, cli_env, streams.err)),
-        ShowArgs::Read { seat, .. } => resolve_seat_context(seat.as_deref(), cli_env)
-            .and_then(|context| seat_command(args, &context, cli_env, streams.err)),
+        ShowArgs::Read { message, seat } => resolve_seat_context(seat.as_deref(), cli_env)
+            .and_then(|context| read_command(message, &context, cli_env, streams.err)),
+        ShowArgs::Show { .. } => Ok(String::new()),
     };
     match res {
         Ok(line) => {
@@ -82,6 +105,193 @@ pub(super) fn cmd_show<O: Write, E: Write>(
         }
         Err(msg) => streams.failed(&msg),
     }
+}
+
+fn cmd_show_seat<O: Write, E: Write>(
+    explicit_seat: Option<&str>,
+    fields: &[String],
+    (mode, pager, format): (ShowMode, PagerMode, Format),
+    cli_env: &CliEnv,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    let context = match resolve_seat_context(explicit_seat, cli_env) {
+        Ok(ctx) => ctx,
+        Err(msg) => return streams.failed(&msg),
+    };
+    let (doc, now) = match build_show_doc(&context, mode, cli_env) {
+        Ok(built) => built,
+        Err(refusal) => return streams.refused(&refusal),
+    };
+    emit_show_doc(&doc, fields, (mode, pager, format, now), cli_env, streams)
+}
+
+fn build_show_doc(
+    context: &Context,
+    mode: ShowMode,
+    cli_env: &CliEnv,
+) -> Result<(ShowDoc, TimestampMs), Refusal> {
+    let home = context.home(cli_env)?;
+    let world = replay_show_world(&home, context.seat().map(|a| a.seat.as_str()))?;
+    let seat_id = match context.seat() {
+        Some(address) => SeatId::new(&address.seat).map_err(|e| {
+            cli_refusal(
+                "INVALID_SEAT",
+                e.to_string(),
+                "Use the TELAR_SEAT the host gave this seat.",
+            )
+        })?,
+        None => resolve_manual_seat_for_show_world(&world, &home.name)?,
+    };
+    let Some(seat) = world.seats().get(&seat_id) else {
+        return Err(cli_refusal(
+            "UNKNOWN_SEAT",
+            format!("the trail has no seat {seat_id}"),
+            "Use the TELAR_SEAT the host gave this seat.",
+        ));
+    };
+    let now = now();
+    let targets = collect_seat_section_targets(&world, seat, &seat_id);
+    let sections = evaluate_sections(
+        &home,
+        &Principal::Seat(seat_id.clone()),
+        cache_for(cli_env),
+        now,
+        &targets,
+    )?;
+    let inputs = ShowInputs {
+        instance: home.name,
+        world: &world,
+        seat_id: &seat_id,
+        sections,
+        now,
+        mode,
+    };
+    let doc = build::show(&inputs).ok_or_else(|| {
+        cli_refusal(
+            "UNKNOWN_SEAT",
+            format!("the trail has no seat {seat_id}"),
+            "Use the TELAR_SEAT the host gave this seat.",
+        )
+    })?;
+    Ok((doc, now))
+}
+
+fn replay_show_world(
+    home: &InstallationHome,
+    seat: Option<&str>,
+) -> Result<ReplayedWorld, Refusal> {
+    if let Some(seat_id) = seat
+        && !home.has_trail()
+    {
+        return Err(cli_refusal(
+            "UNKNOWN_SEAT",
+            format!(
+                "TELAR_SEAT names seat {seat_id} of installation {}, which has no trail at {}",
+                home.name,
+                home.trail_path().display()
+            ),
+            "Use the TELAR_SEAT the host gave this seat, or run `telar host` once in the configuration's directory to create the installation's home.",
+        ));
+    }
+    let store = open_readonly_store(home).map_err(|(code, msg)| {
+        cli_refusal(code, msg, "Run telar host once to create the trail.")
+    })?;
+    replay_from_store_with(&store, &default_validators(), &mut default_evaluators()).map_err(
+        |err| {
+            cli_refusal(
+                "REPLAY_ERROR",
+                err.to_string(),
+                "Run telar replay to see where the trail breaks.",
+            )
+        },
+    )
+}
+
+fn collect_seat_section_targets<'a>(
+    world: &'a ReplayedWorld,
+    seat: &SeatRecord,
+    seat_id: &SeatId,
+) -> Vec<SectionTarget<'a>> {
+    let mut seen = BTreeSet::new();
+    let mut targets = Vec::new();
+    for debt in world.seat_debts(seat_id) {
+        if !seen.insert(debt.case_id()) {
+            continue;
+        }
+        let Some(snap) = world.cases().get(debt.case_id()) else {
+            continue;
+        };
+        let secs: &[DisplaySectionSpec] = world
+            .spec(snap.spec_version())
+            .and_then(|s| {
+                s.role_protocol_brief(seat.role(), snap.protocol())
+                    .map(|b| b.sections.as_slice())
+                    .or_else(|| {
+                        s.protocols()
+                            .get(snap.protocol())
+                            .and_then(|p| p.display.as_ref())
+                            .map(|d| d.sections.as_slice())
+                    })
+            })
+            .unwrap_or(&[]);
+        if !secs.is_empty() {
+            targets.push(SectionTarget {
+                case: snap,
+                sections: secs,
+            });
+        }
+    }
+    targets
+}
+
+fn emit_show_doc<O: Write, E: Write>(
+    doc: &ShowDoc,
+    fields: &[String],
+    (mode, pager, format, now): (ShowMode, PagerMode, Format, TimestampMs),
+    cli_env: &CliEnv,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    if format == Format::Json {
+        let out = if fields.is_empty() {
+            render::json(doc).map_err(io::Error::other)?
+        } else {
+            match render::json_fields(doc, fields) {
+                Ok(text) => text,
+                Err(err) => return streams.refused(&show_field_refusal(&err)),
+            }
+        };
+        writeln!(streams.out, "{out}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let lay = layout(&cli_env.terminal, now);
+    let raw = render::show(doc, &lay, mode);
+    let lines = if fields.is_empty() {
+        raw
+    } else {
+        let value = serde_json::to_value(doc).map_err(io::Error::other)?;
+        match render::filter_lines(&value, raw, fields) {
+            Ok(filtered) => filtered,
+            Err(err) => return streams.refused(&show_field_refusal(&err)),
+        }
+    };
+    let effective_pager = if mode == ShowMode::Full {
+        pager
+    } else {
+        PagerMode::Never
+    };
+    emit_paged(&lines, effective_pager, &cli_env.terminal, streams.out)
+}
+
+fn show_field_refusal(err: &FieldError) -> Refusal {
+    let fix = err.suggestion.as_ref().map_or_else(
+        || String::from("telar show --help"),
+        |s| format!("telar show --fields {s}"),
+    );
+    cli_refusal(
+        "UNKNOWN_FIELD",
+        format!("unknown field {:?}", err.field),
+        fix,
+    )
 }
 
 fn host_status(
@@ -116,38 +326,22 @@ fn host_status(
     view
 }
 
-fn seat_command(
-    args: &ShowArgs,
+fn read_command(
+    message: &FactId,
     context: &Context,
     cli_env: &CliEnv,
     err: &mut impl Write,
 ) -> Result<String, String> {
     let home = context.home(cli_env).map_err(|r| render_refusal(&r))?;
-    let mode = match args {
-        ShowArgs::Read { .. } => TrailMode::ReadWrite,
-        ShowArgs::Show { .. } | ShowArgs::Status { .. } | ShowArgs::StatusAll { .. } => {
-            TrailMode::ReadOnly
-        }
-    };
     let mut opened = match context.seat() {
-        Some(address) => open_seat_trail(&home, &address.seat, mode)?,
-        None => open_home_trail(&home, mode)?,
+        Some(address) => open_seat_trail(&home, &address.seat, TrailMode::ReadWrite)?,
+        None => open_home_trail(&home, TrailMode::ReadWrite)?,
     };
-    let seat_id = match (context.seat(), args) {
-        (Some(address), _) => SeatId::new(&address.seat).map_err(|e| format!("INVALID_SEAT: {e}")),
-        (None, ShowArgs::Read { message, .. }) => {
-            resolve_manual_seat_for_read(&opened.engine, &home.name, message)
-        }
-        (None, ShowArgs::Show { .. } | ShowArgs::Status { .. } | ShowArgs::StatusAll { .. }) => {
-            resolve_manual_seat_for_show(&opened.engine, &home.name)
-        }
+    let seat_id = match context.seat() {
+        Some(address) => SeatId::new(&address.seat).map_err(|e| format!("INVALID_SEAT: {e}")),
+        None => resolve_manual_seat_for_read(&opened.engine, &home.name, message),
     };
-    let res = seat_id.and_then(|sid| match args {
-        ShowArgs::Read { message, .. } => record_read(&mut opened, &sid, message),
-        ShowArgs::Show { .. } | ShowArgs::Status { .. } | ShowArgs::StatusAll { .. } => {
-            seat_view(&opened.engine, &sid).map(|v| v.to_string())
-        }
-    });
+    let res = seat_id.and_then(|sid| record_read(&mut opened, &sid, message));
     close_plugins(&opened.plugins, err).map_err(|e| e.to_string())?;
     res
 }
@@ -200,231 +394,6 @@ pub(super) fn seat_doc_value(seat: &SeatDoc) -> Value {
         "labels": labels,
         "phase": phase,
     })
-}
-
-fn awaiting_case_value(scope: &ReadScope<'_>, case: &CaseDoc) -> Value {
-    let mut value = case_doc_value(case);
-    let awaits: Vec<Value> = (scope.awaits(&case.id).iter())
-        .map(|awaited| json!({"case": awaited.case, "phase": awaited.phase.map(CasePhase::as_str)}))
-        .collect();
-    if let Some(map) = value.as_object_mut().filter(|_| !awaits.is_empty()) {
-        map.insert(String::from("awaits"), Value::Array(awaits));
-    }
-    value
-}
-
-fn brief_you_value(you: &BriefYou) -> Value {
-    let labels: Map<String, Value> = you
-        .labels
-        .iter()
-        .map(|(k, v)| (k.as_str().to_owned(), json!(v.as_str())))
-        .collect();
-    json!({
-        "id": you.seat_id.as_str(),
-        "role": you.role.as_str(),
-        "binding": binding_value(&you.binding),
-        "labels": labels,
-        "guide": you.guide,
-    })
-}
-
-fn brief_cond_value(c: &BriefCondition) -> Value {
-    json!({
-        "kind": c.kind,
-        "detail": c.detail,
-        "met": c.met,
-        "guide": c.guide,
-    })
-}
-
-fn brief_step_value(s: &BriefStep) -> Value {
-    let conds: Vec<Value> = s.conditions.iter().map(brief_cond_value).collect();
-    json!({
-        "name": s.name.as_str(),
-        "to": s.to.as_str(),
-        "guide": s.guide,
-        "boundGuide": s.bound_guide,
-        "conditions": conds,
-    })
-}
-
-fn brief_debt_value(d: &BriefDebt) -> Value {
-    let steps: Vec<Value> = d.steps.iter().map(brief_step_value).collect();
-    let missing: Vec<Value> = d.missing.iter().map(brief_cond_value).collect();
-    json!({
-        "debt": debt_value(&d.debt),
-        "protocol": d.protocol.as_str(),
-        "state": d.state.as_str(),
-        "specVersion": d.spec_version.as_str(),
-        "contract": d.contract.to_json_value(),
-        "contractGuide": d.contract_guide,
-        "boundGuide": d.bound_guide,
-        "steps": steps,
-        "missing": missing,
-    })
-}
-
-fn brief_case_guide_value(c: &BriefCaseGuide) -> Value {
-    let steps: Vec<Value> = c
-        .steps
-        .iter()
-        .map(|s| json!({"step": s.step.as_str(), "guide": s.guide}))
-        .collect();
-    let conditions: Vec<Value> = c
-        .conditions
-        .iter()
-        .map(|cond| {
-            json!({
-                "step": cond.step.as_str(),
-                "kind": cond.kind,
-                "detail": cond.detail,
-                "met": cond.met,
-                "guide": cond.guide,
-            })
-        })
-        .collect();
-    let classes: Vec<Value> = c
-        .classes
-        .iter()
-        .map(|cl| json!({"class": cl.class.as_str(), "guide": cl.guide}))
-        .collect();
-    let contracts: Vec<Value> = c
-        .contracts
-        .iter()
-        .map(|ct| json!({"shape": ct.shape.as_str(), "guide": ct.guide}))
-        .collect();
-    json!({
-        "case": c.case_id.as_str(),
-        "protocol": c.protocol.as_str(),
-        "state": c.state.as_str(),
-        "specVersion": c.spec_version.as_str(),
-        "role": c.role,
-        "protocolGuide": c.protocol_guide,
-        "steps": steps,
-        "conditions": conditions,
-        "classes": classes,
-        "contracts": contracts,
-    })
-}
-
-fn brief_guide_value(g: &BriefGuideSet) -> Value {
-    let cases: Vec<Value> = g.cases.iter().map(brief_case_guide_value).collect();
-    json!({ "role": g.role, "cases": cases })
-}
-
-fn brief_parent_value(p: &BriefParentOrder) -> Value {
-    json!({
-        "case": p.case_id.as_str(),
-        "parent": p.parent_id.as_str(),
-        "protocol": p.protocol.as_str(),
-        "state": p.state.as_str(),
-        "data": data_map_to_value(&p.data),
-    })
-}
-
-fn brief_file_value(f: &BriefFileRef) -> Value {
-    json!({
-        "case": f.case_id.as_str(),
-        "field": f.field,
-        "path": f.path,
-    })
-}
-
-fn brief_summary_value(s: &BriefCaseSummary) -> Value {
-    json!({
-        "case": s.case_id.as_str(),
-        "protocol": s.protocol.as_str(),
-        "state": s.state.as_str(),
-        "phase": s.phase.as_str(),
-        "data": data_map_to_value(&s.data),
-    })
-}
-
-fn brief_value(brief: &SeatBrief) -> Value {
-    let pieces: Vec<&str> = brief
-        .pieces
-        .iter()
-        .copied()
-        .map(BriefPiece::as_str)
-        .collect();
-    let mut map = Map::new();
-    map.insert(String::from("pieces"), json!(pieces));
-    if let Some(you) = &brief.you {
-        map.insert(String::from("you"), brief_you_value(you));
-    }
-    if let Some(owes) = &brief.owes {
-        let items: Vec<Value> = owes.iter().map(brief_debt_value).collect();
-        map.insert(String::from("owes"), Value::Array(items));
-    }
-    if let Some(guide) = &brief.guide {
-        map.insert(String::from("guide"), brief_guide_value(guide));
-    }
-    if let Some(asked) = &brief.asked {
-        let items: Vec<Value> = asked.iter().map(message_value).collect();
-        map.insert(String::from("asked"), Value::Array(items));
-    }
-    if let Some(parents) = &brief.parent_order {
-        let items: Vec<Value> = parents.iter().map(brief_parent_value).collect();
-        map.insert(String::from("parentOrder"), Value::Array(items));
-    }
-    if let Some(files) = &brief.file {
-        let items: Vec<Value> = files.iter().map(brief_file_value).collect();
-        map.insert(String::from("file"), Value::Array(items));
-    }
-    if let Some(summaries) = &brief.summary {
-        let items: Vec<Value> = summaries.iter().map(brief_summary_value).collect();
-        map.insert(String::from("summary"), Value::Array(items));
-    }
-    Value::Object(map)
-}
-
-fn message_value(msg: &SeatMessage) -> Value {
-    let (delivery, text, read) = match &msg.delivery {
-        SeatDelivery::Delivered { rendered, read } => ("delivered", Some(rendered), *read),
-        SeatDelivery::Withheld => ("withheld", None, false),
-    };
-    json!({
-        "case": msg.case_id.as_str(),
-        "message": msg.message.as_str(),
-        "kind": msg.message_kind.as_str(),
-        "ack": msg.ack.as_str(),
-        "delivery": delivery,
-        "text": text,
-        "read": read,
-    })
-}
-
-fn seat_view(engine: &TrailEngine, seat_id: &SeatId) -> Result<Value, String> {
-    let unknown = || {
-        render_refusal(&cli_refusal(
-            "UNKNOWN_SEAT",
-            format!("the trail has no seat {seat_id}"),
-            "Use the TELAR_SEAT the host gave this seat.",
-        ))
-    };
-    let seat = engine.seats().get(seat_id).ok_or_else(unknown)?;
-    let brief = engine.seat_brief(seat_id).ok_or_else(unknown)?;
-    let scope = engine.read_scope(&Principal::Seat(seat_id.clone()));
-    let cases: Vec<Value> = (scope.visible().iter())
-        .filter_map(|id| {
-            scope
-                .case(id)
-                .map(|case| awaiting_case_value(&scope, &case))
-        })
-        .collect();
-    let debts: Vec<Value> = engine.seat_debts(seat_id).iter().map(debt_value).collect();
-    let messages: Vec<Value> = (engine.seat_messages(seat_id).iter())
-        .map(message_value)
-        .collect();
-    Ok(json!({
-        "format": "telar.show/1",
-        "view": "seat",
-        "seat": seat_doc_value(&SeatDoc::from(seat)),
-        "debts": debts,
-        "cases": cases,
-        "messages": messages,
-        "brief": brief_value(&brief),
-    }))
 }
 
 fn active_seats(engine: &TrailEngine) -> impl Iterator<Item = &SeatId> {

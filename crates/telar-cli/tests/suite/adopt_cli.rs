@@ -646,7 +646,7 @@ export function call(frame) {{
             json!({"runner": "manual"})
         );
         assert_eq!(
-            json_stdout(&env, &["show"])["seat"]["id"],
+            json_stdout(&env, &["show", "--json"])["seat"]["id"],
             json!("s-000001")
         );
         fs::write(env.team.join("ask.json"), "{}").unwrap();
@@ -1265,7 +1265,7 @@ export function call(frame) {{
         let out = env
             .telar()
             .env("TELAR_SEAT", "adopt-cli-demo/s-000001")
-            .arg("show")
+            .args(["show", "--json"])
             .output()
             .unwrap();
         assert!(

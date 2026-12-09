@@ -1,9 +1,11 @@
+use super::view as render_view;
 use crate::doc::{CaseDoc, StoryDoc};
 use crate::layout::Layout;
 use core::mem;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
 use telar_core::world::TimestampMs;
 
 const LABEL_WIDTH: usize = 13;
@@ -327,8 +329,30 @@ pub fn case(doc: &CaseDoc, layout: &Layout) -> serde_json::Result<Vec<Line>> {
     children(&mut w);
     spec(&mut w);
     fields(&mut w);
-    data(&mut w);
+    data(&mut w, &doc.fields);
+    for (idx, section) in doc.sections.iter().enumerate() {
+        w.lines.push(Vec::new());
+        let sec_lines = render_view::view(section, layout);
+        w.lines
+            .extend(prefix_lines(sec_lines, &format!("/sections/{idx}")));
+    }
     Ok(w.lines)
+}
+
+pub(super) fn prefix_lines(lines: Vec<Line>, prefix: &str) -> Vec<Line> {
+    lines
+        .into_iter()
+        .map(|line| {
+            line.into_iter()
+                .map(|mut span| {
+                    if let Some(src) = span.source {
+                        span.source = Some(format!("{prefix}{src}"));
+                    }
+                    span
+                })
+                .collect()
+        })
+        .collect()
 }
 
 pub fn story(doc: &StoryDoc, layout: &Layout) -> serde_json::Result<Vec<Line>> {
@@ -544,7 +568,7 @@ fn cost(w: &mut Writer<'_>) {
     w.row("cost", spans);
 }
 
-fn data(w: &mut Writer<'_>) {
+fn data(w: &mut Writer<'_>, field_order: &[String]) {
     let Some(val) = w.doc.get("data").cloned() else {
         return;
     };
@@ -555,9 +579,20 @@ fn data(w: &mut Writer<'_>) {
         w.row("data", vec![Span::label("none")]);
         return;
     }
+    let mut seen = BTreeSet::new();
+    for key in field_order {
+        if let Some(item) = map.get(key)
+            && seen.insert(key.as_str())
+        {
+            let escaped = key.replace('~', "~0").replace('/', "~1");
+            render_data_leaf(w, &format!("/data/{escaped}"), item);
+        }
+    }
     for (key, item) in map {
-        let escaped = key.replace('~', "~0").replace('/', "~1");
-        render_data_leaf(w, &format!("/data/{escaped}"), item);
+        if seen.insert(key.as_str()) {
+            let escaped = key.replace('~', "~0").replace('/', "~1");
+            render_data_leaf(w, &format!("/data/{escaped}"), item);
+        }
     }
 }
 

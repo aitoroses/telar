@@ -262,7 +262,7 @@ fields       head
 ```
 
 - The first line: case, protocol, state, when the case entered it, when it opened, and its parent when it has one.
-- The title: `<protocol> of <parent>`, or `<protocol>` for a root case.
+- The title: the protocol's declared `display.title` rendered against case data (`titleSource: "declared"`), or fallback `<protocol> of <parent>` / `<protocol>` (`titleSource: "fallback"`).
 - `waiting on`: each waiting [debt](../learn/03-roles-seats-and-views.md#debt) with its role, the seat that owes it (`unseated` when none does) and its shape, or `nobody owes a debt`. A case that waits on a check owes no debt.
 - `next steps`: each step leaving the current state with its target state, bound-block status, and each need's kind, detail and status (`met`, `pending`, `failed`, or `blocked`), or `none` when closed.
 - `cost`: USD sum only when every attributed `work-recorded` turn carries `readingsScope: "turn"`; turns of a case-keyed seat always count for that case, shared seats' turns count only when answering this case alone, and multi-case turns are reported as shared and never split.
@@ -271,13 +271,14 @@ fields       head
 - `repeated`, only when there are any: each step taken more than once, with its count, steps that keep the case in its state included.
 - `children`: case, protocol, state and the role of the first waiting debt of each child, or `none`.
 - `spec`: the case's spec version, and each move to another version with when it happened ([Case moves](trail.md#case-moves)).
-- `fields`: the case's data keys, or `none`.
-- `--data`: includes the full case data map (`data` in JSON and `data` rows in text).
+- `fields`: the case's data keys (ordered with declared `display.fields` first), or `none`.
+- `sections`, only when the protocol declares `display.sections`: embedded `telar.view/1` tables evaluated against the trail (the installation JS runtime is loaded only when sections are declared).
+- `--data`: includes the full case data map (`data` in JSON and `data` rows in text, ordered with `display.fields` first).
 - `--story`: prints `telar.story/1` ([schema](../design/telar.story.v1.schema.json)), folded to one event per batch with `HH:MM` UTC clock time, passed computed guards in brackets, first decision quoted at 80 characters, and seat updates hidden behind a counted marker. `--story --all` prints every fact on the case.
 - `--fields <a,b>`: selects top-level fields in both text and JSON, refusing unknown fields with `UNKNOWN_FIELD` and a suggestion.
 - `--no-pager`: bypasses the TTY pager (`$TELAR_PAGER`, then `$PAGER`, then `less -FRX`), which otherwise runs only for `--story` and `--data` when stdout is a TTY taller than the screen height.
 
-Hashes and commit ids show their first 12 characters. Times show how long ago they were. `--json` prints the `telar.case/1` document ([schema](../design/telar.case.v1.schema.json)) or, with `--story`, `telar.story/1` ([schema](../design/telar.story.v1.schema.json)), where every value the text shows is whole: times are ISO-8601 UTC, durations are `durationMs`, and `titleSource` is `fallback`.
+Hashes and commit ids show their first 12 characters. Times show how long ago they were. `--json` prints the `telar.case/1` document ([schema](../design/telar.case.v1.schema.json)) or, with `--story`, `telar.story/1` ([schema](../design/telar.story.v1.schema.json)), where every value the text shows is whole: times are ISO-8601 UTC, durations are `durationMs`, and `titleSource` is `"declared"` or `"fallback"`.
 
 ```json
 {"format":"telar.case/1","case":"c-000002","protocol":"reading","state":"asked","stateSince":"2026-01-01T00:00:00Z","openedAt":"2026-01-01T00:00:00Z","parent":"c-000001","title":"reading of c-000001","titleSource":"fallback","waitingOn":[{"role":"reader","seat":"s-000002","shape":"verdict","since":"2026-01-01T00:00:00Z"}],"nextSteps":[{"step":"decide","to":"done","blockedByBound":false,"needs":[{"kind":"answer","detail":"reader verdict","status":"pending"}]}],"cost":{"known":false,"usd":null,"reason":"no work recorded","turns":0,"unknownTurns":0,"sharedTurns":0},"links":[],"time":[{"state":"open","from":"2026-01-01T00:00:00Z","durationMs":0,"current":false},{"state":"asked","from":"2026-01-01T00:00:00Z","durationMs":240000,"current":true}],"repeated":[],"children":[],"spec":{"version":"28e0228aa82c0cca030de89a9faf81039be5bcbb723f7c26bcc613baacc07cc9","moves":[]},"fields":[]}
@@ -309,10 +310,17 @@ Lists declared views (with no `<name>`), prints per-view help (`<name> --help`),
 ### `telar show`
 
 ```sh
-telar show [--seat <seat>]
+telar show [--seat <seat>] [--fields <a,b>] [--full] [--no-pager] [--json]
 ```
 
-Reads the trail read-only without marking messages read and prints the seat view (`telar.show/1` JSON with `brief`, `cases`, `debts`, `messages`, and `seat`). Refuses with `NO_SEAT`, `UNKNOWN_SEAT`, `INVALID_SEAT`, `AMBIGUOUS_SEAT`, `SEAT_VIEW_REFUSED`, or `NO_INSTANCE`. See [Seat](../learn/03-roles-seats-and-views.md#seat), [Debt](../learn/03-roles-seats-and-views.md#debt), and [View](../learn/03-roles-seats-and-views.md#view).
+Reads the trail read-only without marking messages read and renders the seat brief from `telar.show/2` ([schema](../design/telar.show.v2.schema.json)). By default it prints compact text bounded to at most 8 KB per owed debt (truncating long values with `<head>… (<n> chars, telar case <id> --data)`), listing each owed debt's declared brief `fields`, embedded `sections`, children, `answerFields`, and runnable `telar answer` / `--dry-run` commands, alongside `optionalSteps` (both `step.optional` transitions and eligible protocol-level `withdraw` acts, capped to 10 lines by default) and `unread` messages with `telar read <id>`. When nothing waits on the seat and no messages are unread, it prints `nothing waits on <role> <seat> in <instance>` (at most 1 KB). The `digest` hashes owed debts and unread messages only, excluding `optionalSteps` so optional transitions never wake a seat. When no brief or display sections are declared on the seat's debts, `telar show` skips loading the installation JS runtime.
+
+- `--full`: include untruncated brief values, full role and case `guide` text, all visible `cases`, and all `optionalSteps`. Paged on a TTY unless `--no-pager` is passed.
+- `--fields <a,b>`: select top-level `telar.show/2` fields in both text and JSON, refusing unknown fields with `UNKNOWN_FIELD` and a suggestion.
+- `--no-pager`: bypass the TTY pager under `--full`.
+- `--json`: print the `telar.show/2` JSON document ([schema](../design/telar.show.v2.schema.json)).
+
+Refuses with `NO_SEAT`, `UNKNOWN_SEAT`, `INVALID_SEAT`, `AMBIGUOUS_SEAT`, `SEAT_VIEW_REFUSED`, `UNKNOWN_FIELD`, or `NO_INSTANCE`. See [Seat](../learn/03-roles-seats-and-views.md#seat), [Debt](../learn/03-roles-seats-and-views.md#debt), and [View](../learn/03-roles-seats-and-views.md#view).
 
 ### `telar read`
 

@@ -1,0 +1,209 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://telar.dev/schemas/telar.show.v2.schema.json",
+  "title": "telar.show/2",
+  "description": "Seat brief document printed by telar show --json. The text view is a pure render of this document.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "instance",
+    "digest",
+    "seat",
+    "debts",
+    "optionalSteps",
+    "unread"
+  ],
+  "properties": {
+    "format": { "const": "telar.show/2" },
+    "instance": { "$ref": "#/$defs/nonEmptyString" },
+    "digest": {
+      "description": "SHA-256 hex digest over the seat's owed debts and unread messages. Excludes optionalSteps so optional transitions do not trigger seat wakeups.",
+      "$ref": "#/$defs/hash"
+    },
+    "seat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "role", "binding", "labels", "phase", "guideBytes"],
+      "properties": {
+        "id": { "$ref": "#/$defs/nonEmptyString" },
+        "role": { "$ref": "#/$defs/nonEmptyString" },
+        "binding": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {
+            "kind": { "enum": ["case", "all", "field", "ancestor"] },
+            "case": { "$ref": "#/$defs/nonEmptyString" },
+            "field": { "$ref": "#/$defs/nonEmptyString" },
+            "value": { "$ref": "#/$defs/nonEmptyString" },
+            "protocol": { "$ref": "#/$defs/nonEmptyString" }
+          }
+        },
+        "labels": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "phase": { "enum": ["active", "closed"] },
+        "guideBytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "debts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "case",
+          "protocol",
+          "state",
+          "stateSince",
+          "title",
+          "role",
+          "shape",
+          "waiting",
+          "fields",
+          "answerFields",
+          "command",
+          "dryRunCommand",
+          "guideBytes"
+        ],
+        "properties": {
+          "case": { "$ref": "#/$defs/nonEmptyString" },
+          "protocol": { "$ref": "#/$defs/nonEmptyString" },
+          "state": { "$ref": "#/$defs/nonEmptyString" },
+          "stateSince": { "$ref": "#/$defs/utc" },
+          "title": { "$ref": "#/$defs/nonEmptyString" },
+          "role": { "$ref": "#/$defs/nonEmptyString" },
+          "shape": { "$ref": "#/$defs/nonEmptyString" },
+          "variants": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/nonEmptyString" }
+          },
+          "waiting": { "type": "boolean" },
+          "message": { "$ref": "#/$defs/nonEmptyString" },
+          "seatLabel": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["key", "values"],
+            "properties": {
+              "key": { "$ref": "#/$defs/nonEmptyString" },
+              "values": {
+                "type": "array",
+                "items": { "$ref": "#/$defs/nonEmptyString" }
+              }
+            }
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "value", "escapeCommand"],
+              "properties": {
+                "name": { "$ref": "#/$defs/nonEmptyString" },
+                "value": {},
+                "escapeCommand": { "$ref": "#/$defs/nonEmptyString" }
+              }
+            }
+          },
+          "sections": {
+            "type": "array",
+            "items": { "type": "object" }
+          },
+          "children": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["case", "protocol", "state", "waiting"],
+              "properties": {
+                "case": { "$ref": "#/$defs/nonEmptyString" },
+                "protocol": { "$ref": "#/$defs/nonEmptyString" },
+                "state": { "$ref": "#/$defs/nonEmptyString" },
+                "waiting": {
+                  "oneOf": [{ "$ref": "#/$defs/nonEmptyString" }, { "type": "null" }]
+                }
+              }
+            }
+          },
+          "answerFields": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/nonEmptyString" }
+          },
+          "command": { "$ref": "#/$defs/nonEmptyString" },
+          "dryRunCommand": { "$ref": "#/$defs/nonEmptyString" },
+          "guideBytes": { "type": "integer", "minimum": 0 },
+          "guide": { "type": "string" }
+        }
+      }
+    },
+    "optionalSteps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["role", "case", "protocol", "state", "step", "what", "command"],
+        "properties": {
+          "role": { "$ref": "#/$defs/nonEmptyString" },
+          "case": { "$ref": "#/$defs/nonEmptyString" },
+          "protocol": { "$ref": "#/$defs/nonEmptyString" },
+          "state": { "$ref": "#/$defs/nonEmptyString" },
+          "step": { "$ref": "#/$defs/nonEmptyString" },
+          "to": { "$ref": "#/$defs/nonEmptyString" },
+          "what": { "$ref": "#/$defs/nonEmptyString" },
+          "command": { "$ref": "#/$defs/nonEmptyString" }
+        }
+      }
+    },
+    "unread": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["case", "message", "kind", "ack", "delivery", "read", "command"],
+        "properties": {
+          "case": { "$ref": "#/$defs/nonEmptyString" },
+          "message": { "$ref": "#/$defs/nonEmptyString" },
+          "kind": { "$ref": "#/$defs/nonEmptyString" },
+          "ack": { "$ref": "#/$defs/nonEmptyString" },
+          "delivery": { "enum": ["delivered", "withheld"] },
+          "text": { "type": "string" },
+          "read": { "type": "boolean" },
+          "command": { "$ref": "#/$defs/nonEmptyString" }
+        }
+      }
+    },
+    "guide": {
+      "description": "Present only when --full is passed and the role declares a guide.",
+      "type": "string"
+    },
+    "cases": {
+      "description": "Present only when --full is passed: all cases visible to this seat.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["case", "protocol", "state", "phase", "title"],
+        "properties": {
+          "case": { "$ref": "#/$defs/nonEmptyString" },
+          "protocol": { "$ref": "#/$defs/nonEmptyString" },
+          "state": { "$ref": "#/$defs/nonEmptyString" },
+          "phase": { "$ref": "#/$defs/nonEmptyString" },
+          "parent": { "$ref": "#/$defs/nonEmptyString" },
+          "title": { "$ref": "#/$defs/nonEmptyString" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "nonEmptyString": { "type": "string", "minLength": 1 },
+    "hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "utc": {
+      "description": "ISO-8601 UTC, such as 2026-01-01T00:00:00Z.",
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    }
+  }
+}

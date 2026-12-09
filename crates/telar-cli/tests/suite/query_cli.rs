@@ -453,14 +453,14 @@ const views = [
             let out = team
                 .telar()
                 .env("TELAR_SEAT", format!("acme/{seat}"))
-                .arg("show")
+                .args(["show", "--json", "--full"])
                 .output()
                 .unwrap();
             let shown: Value = serde_json::from_slice(&out.stdout).unwrap();
             let rows = seat_rows(team, seat, &["model-cases"]);
             assert_eq!(
                 column(&rows, "case"),
-                column(&shown["cases"], "id"),
+                column(&shown["cases"], "case"),
                 "{seat}"
             );
         }

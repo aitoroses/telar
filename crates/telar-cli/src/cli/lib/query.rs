@@ -18,7 +18,8 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
-use telar_core::case::Refusal;
+use telar_core::case::{CaseSnapshot, Refusal};
+use telar_core::protocol::{CaseId, DisplaySectionSpec, ExactJson, SectionArg};
 use telar_core::seat::{Principal, SeatId};
 use telar_core::world::TimestampMs;
 use telar_powers::files::FilesError;
@@ -27,7 +28,7 @@ use telar_scenario::plugin::{PluginTransport, StdioFrame};
 use telar_scenario::runner::READ_MODEL_TABLES;
 use telar_store::sqlite::{SelectError, SqliteTrailStore};
 use telar_view::build::{self, InstanceViewRows, ViewBuildError, ViewFilter, ViewInputs};
-use telar_view::doc::{ColumnRole, ScalarColumnRole, SkippedInstance, ViewMeta};
+use telar_view::doc::{ColumnRole, ScalarColumnRole, SkippedInstance, ViewDoc, ViewMeta};
 use telar_view::render::{self, render_table, suggest, view_help, view_json_fields};
 
 const FIX: &str = "Run telar query to list the views the installation declares.";
@@ -784,7 +785,110 @@ fn load_views_in(dir: &Path, cache: CachePolicy) -> Result<Vec<ViewMeta>, Refusa
     admit_views_with_installation(&mut transport)
 }
 
-const fn cache_for(cli_env: &CliEnv) -> CachePolicy {
+pub(super) type SectionsByCase = BTreeMap<CaseId, Vec<ViewDoc>>;
+
+pub(super) struct SectionTarget<'a> {
+    pub(super) case: &'a CaseSnapshot,
+    pub(super) sections: &'a [DisplaySectionSpec],
+}
+
+pub(super) fn evaluate_sections(
+    home: &InstallationHome,
+    principal: &Principal,
+    cache: CachePolicy,
+    now: TimestampMs,
+    targets: &[SectionTarget<'_>],
+) -> Result<SectionsByCase, Refusal> {
+    if !targets.iter().any(|t| !t.sections.is_empty()) {
+        return Ok(BTreeMap::new());
+    }
+    let failed = |message: String| failure(("QUERY_FAILED", message));
+    let config_dir = home
+        .read_config_dir()
+        .map_err(failed)?
+        .ok_or_else(|| failed(format!("no config directory registered for {}", home.name)))?;
+    let Some((_, module)) = verified_installation_in_with(&config_dir, cache)? else {
+        return Err(failed(String::from(
+            "telar.config.ts imports no installation",
+        )));
+    };
+    let mut transport = JsTransport::open(&module, CallDeadline::default_call())
+        .map_err(|e| failed(e.to_string()))?;
+    let views = admit_views_with_installation(&mut transport)?;
+    let ctx = QueryContext {
+        home: home.clone(),
+        principal: principal.clone(),
+    };
+    let mut out: SectionsByCase = BTreeMap::new();
+    for target in targets {
+        for sec in target.sections {
+            let doc = eval_one_section(&mut transport, &views, (&ctx, now), target.case, sec)?;
+            out.entry(target.case.id().clone()).or_default().push(doc);
+        }
+    }
+    Ok(out)
+}
+
+fn eval_one_section(
+    transport: &mut JsTransport,
+    views: &[ViewMeta],
+    (ctx, now): (&QueryContext, TimestampMs),
+    snap: &CaseSnapshot,
+    sec: &DisplaySectionSpec,
+) -> Result<ViewDoc, Refusal> {
+    let meta = views
+        .iter()
+        .find(|v| v.name == sec.view.as_str())
+        .ok_or_else(|| unknown_view_refusal(sec.view.as_str(), views))?;
+    let pos_args: Vec<String> = meta
+        .args
+        .iter()
+        .map(|arg| resolve_section_arg(snap, sec.args.get(&arg.name)))
+        .collect();
+    let res = run_query_with_transport(transport, sec.view.as_str(), &pos_args, ctx)?;
+    let inputs = ViewInputs {
+        meta: res.meta,
+        args: res.args,
+        instances: vec![InstanceViewRows {
+            instance: ctx.home.name.clone(),
+            rows: res.rows,
+        }],
+        multi_instance: false,
+        skipped: Vec::new(),
+        now,
+    };
+    let filter = ViewFilter {
+        fields: sec.show.clone().unwrap_or_default(),
+        match_patterns: Vec::new(),
+        since: None,
+        limit: sec.limit.and_then(|n| usize::try_from(n.get()).ok()),
+    };
+    build::view(&inputs, &filter).map_err(|e| view_build_refusal(&e))
+}
+
+fn resolve_section_arg(snap: &CaseSnapshot, arg: Option<&SectionArg>) -> String {
+    match arg {
+        Some(SectionArg::Case) => snap.id().as_str().to_owned(),
+        Some(SectionArg::Parent) => snap
+            .parent()
+            .map_or_else(String::new, |p| p.as_str().to_owned()),
+        Some(SectionArg::Field(field)) => {
+            snap.data()
+                .get(field.as_str())
+                .map_or_else(String::new, |v| match v {
+                    ExactJson::String(s) => s.clone(),
+                    ExactJson::Null
+                    | ExactJson::Bool(_)
+                    | ExactJson::Number(_)
+                    | ExactJson::Array(_)
+                    | ExactJson::Object(_) => v.to_value().to_string(),
+                })
+        }
+        None => String::new(),
+    }
+}
+
+pub(super) const fn cache_for(cli_env: &CliEnv) -> CachePolicy {
     if cli_env.telar_seat.is_some() {
         CachePolicy::ReadOnly
     } else {
@@ -853,8 +957,18 @@ fn run_query_in(
     };
     let mut transport = JsTransport::open(&module, CallDeadline::default_call())
         .map_err(|e| failed(e.to_string()))?;
+    run_query_with_transport(&mut transport, name, args, context)
+}
+
+fn run_query_with_transport(
+    transport: &mut JsTransport,
+    name: &str,
+    args: &[String],
+    context: &QueryContext,
+) -> Result<QueryResult, Refusal> {
+    let failed = |message: String| failure(("QUERY_FAILED", message));
     let resolved: Resolved = installation_call_with(
-        &mut transport,
+        transport,
         "install:query",
         json!({ "name": name, "args": args }),
     )
@@ -869,7 +983,7 @@ fn run_query_in(
         } => (sql, params, args, *meta),
         Resolved::Refused { code, message, fix } => {
             if code == "UNKNOWN_QUERY"
-                && let Ok(Some(reply)) = load_views(&mut transport)
+                && let Ok(Some(reply)) = load_views(transport)
                 && let Some(near) = suggest(name, reply.views.iter().map(|v| v.name.as_str()))
             {
                 return Err(cli_refusal(
@@ -883,7 +997,7 @@ fn run_query_in(
     };
     let raw_rows = select(context, &sql, &params)?;
     let decoded = installation_call_with(
-        &mut transport,
+        transport,
         "install:query-rows",
         json!({ "name": name, "rows": raw_rows }),
     )

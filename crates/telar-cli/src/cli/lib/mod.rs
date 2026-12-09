@@ -96,7 +96,7 @@ use telar_scenario::loader::ValidationIssue;
 use telar_scenario::runner::ScenarioOutcome;
 use telar_std::host::SeatAddress;
 use telar_std::{register_evaluators, register_validators};
-use telar_view::build::StoryMode;
+use telar_view::build::{ShowMode, StoryMode};
 
 pub(super) fn default_validators() -> ValidatorRegistry {
     let mut registry = ValidatorRegistry::new();
@@ -217,7 +217,11 @@ fn print_styled(styled: &StyledStr, terminal: &Terminal, out: &mut impl Write) -
 const fn format_of(command: &Command) -> Format {
     match command {
         Command::CheckAll { format }
-        | Command::Show(ShowArgs::Status { format } | ShowArgs::StatusAll { format }) => *format,
+        | Command::Show(
+            ShowArgs::Show { format, .. }
+            | ShowArgs::Status { format }
+            | ShowArgs::StatusAll { format },
+        ) => *format,
         Command::Case(cmd) => cmd.format,
         Command::Cases(cmd) => cmd.format,
         Command::QueryAll(args) | Command::InConfig(ConfigVerb::Query(args)) => args.format(),
@@ -235,7 +239,7 @@ const fn format_of(command: &Command) -> Format {
         | Command::Send(_)
         | Command::Wait(_)
         | Command::Withdraw(_)
-        | Command::Show(ShowArgs::Show { .. } | ShowArgs::Read { .. })
+        | Command::Show(ShowArgs::Read { .. })
         | Command::HostAll(_)
         | Command::InConfig(
             ConfigVerb::Update
@@ -302,7 +306,27 @@ fn into_act_command(verb: Verb) -> Command {
         Verb::Update => Command::InConfig(ConfigVerb::Update),
         Verb::Cases { .. } => cases_view::from_verb(verb).map_or(Command::Home, Command::Cases),
         Verb::Case { .. } => case_cmd(verb),
-        Verb::Show { seat } => Command::Show(ShowArgs::Show { seat }),
+        Verb::Show {
+            seat,
+            fields,
+            full,
+            no_pager,
+            json,
+        } => Command::Show(ShowArgs::Show {
+            seat,
+            fields,
+            mode: if full {
+                ShowMode::Full
+            } else {
+                ShowMode::Compact
+            },
+            pager: if no_pager {
+                PagerMode::Never
+            } else {
+                PagerMode::Auto
+            },
+            format: if json { Format::Json } else { Format::Text },
+        }),
         Verb::Read { message, seat } => Command::Show(ShowArgs::Read { message, seat }),
         Verb::Answer(args) => Command::Answer(args.into_seat()),
         Verb::Send(args) => Command::Send(args),

@@ -40,10 +40,10 @@
       "oneOf": [{ "$ref": "#/$defs/caseId" }, { "type": "null" }]
     },
     "title": {
-      "description": "With titleSource fallback: `<protocol> of <parent>`, or `<protocol>` for a root case.",
+      "description": "Declared display.title rendered against case data when present, or fallback `<protocol> of <parent>` / `<protocol>`.",
       "$ref": "#/$defs/nonEmptyString"
     },
-    "titleSource": { "enum": ["fallback"] },
+    "titleSource": { "enum": ["declared", "fallback"] },
     "waitingOn": {
       "description": "Each waiting debt on the case.",
       "type": "array",
@@ -190,9 +190,14 @@
       }
     },
     "fields": {
-      "description": "The case's data keys, in data order. A key may be empty, as the engine allows.",
+      "description": "The case's data keys, ordered with protocol display.fields first followed by remaining keys.",
       "type": "array",
       "items": { "type": "string" }
+    },
+    "sections": {
+      "description": "Present when the protocol declares display.sections: evaluated telar.view/1 documents.",
+      "type": "array",
+      "items": { "type": "object" }
     },
     "data": {
       "description": "Present only when --data is passed: the full case data map.",

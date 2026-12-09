@@ -7,9 +7,9 @@ pub use self::lib::{
     BriefGuideSet, BriefParentOrder, BriefStep, BriefStepGuide, BriefYou, Candidate, CaseDoc,
     CaseMove, CasePhase, CaseSnapshot, CheckOutcome, DebtReason, DebtSubject, Engine, EngineError,
     MessageMove, MovePlan, MoveProblem, NeedStatus, NextNeed, NextStep, OpenCaseRequest, OpenDebt,
-    OpenReceipt, OpenedCase, PendingAction, PinnedCase, ReadScope, ReadSnapshot, ReceiptKind,
-    Refusal, ReplayError, ReplayedWorld, RoleAvailability, SeatBrief, SeatDelivery, SeatDoc,
-    SeatFilter, SeatMessage, SendMessageRequest, UpcastProblem, answer_instructions,
+    OpenReceipt, OpenedCase, OptionalStep, PendingAction, PinnedCase, ReadScope, ReadSnapshot,
+    ReceiptKind, Refusal, ReplayError, ReplayedWorld, RoleAvailability, SeatBrief, SeatDelivery,
+    SeatDoc, SeatFilter, SeatMessage, SendMessageRequest, UpcastProblem, answer_instructions,
     answer_instructions_for_variant, replay_from_store, replay_from_store_with,
     replay_view_from_store_with,
 };

@@ -720,6 +720,34 @@ impl WithdrawSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SectionArg {
+    Case,
+    Parent,
+    Field(FieldName),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplaySectionSpec {
+    pub view: String,
+    pub args: BTreeMap<String, SectionArg>,
+    pub show: Option<Vec<String>>,
+    pub limit: Option<NonZeroU64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplaySpec {
+    pub title: Option<GuideTemplate>,
+    pub fields: Vec<FieldName>,
+    pub sections: Vec<DisplaySectionSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleProtocolBriefSpec {
+    pub fields: Vec<FieldName>,
+    pub sections: Vec<DisplaySectionSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolSpec {
     pub states: Vec<StateName>,
     pub start: StateName,
@@ -734,6 +762,7 @@ pub struct ProtocolSpec {
     pub role_views: BTreeMap<RoleName, ViewPolicy>,
     pub brief: Option<Vec<BriefPiece>>,
     pub role_briefs: BTreeMap<RoleName, Vec<BriefPiece>>,
+    pub display: Option<DisplaySpec>,
     pub guide: Option<GuideTemplate>,
     pub children: Vec<ProtocolName>,
     pub bounds: BTreeMap<BoundName, BoundSpec>,
