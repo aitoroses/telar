@@ -363,7 +363,7 @@ fn convert_network_grants(
             .path_prefixes
             .unwrap_or_else(|| vec![String::from("/")]);
         validate_prefixes(&path, &prefixes, problems);
-        validate_secrets(&path, &item.secrets, problems);
+        validate_secrets(&path, &scheme, &item.authority, &item.secrets, problems);
         out.push(NetworkGrantDecl {
             scheme,
             authority: item.authority.to_ascii_lowercase(),
@@ -414,8 +414,24 @@ fn validate_prefixes(path: &str, prefixes: &[String], problems: &mut Vec<SpecPro
     }
 }
 
+pub const GITHUB_TOKEN_SECRET_REF: &str = "github:token";
+pub const GITHUB_API_AUTHORITY: &str = "api.github.com";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretRef<'a> {
+    Env(&'a str),
+    GithubToken,
+}
+
 #[must_use]
-pub fn parse_env_secret_ref(raw: &str) -> Option<&str> {
+pub fn parse_secret_ref(raw: &str) -> Option<SecretRef<'_>> {
+    if raw == GITHUB_TOKEN_SECRET_REF {
+        return Some(SecretRef::GithubToken);
+    }
+    parse_env_secret_ref(raw).map(SecretRef::Env)
+}
+
+fn parse_env_secret_ref(raw: &str) -> Option<&str> {
     let name = raw.strip_prefix("env:")?;
     let first = name.as_bytes().first()?;
     let valid_first = first.is_ascii_alphabetic() || *first == b'_';
@@ -423,13 +439,34 @@ pub fn parse_env_secret_ref(raw: &str) -> Option<&str> {
     (valid_first && valid_rest).then_some(name)
 }
 
-fn validate_secrets(path: &str, secrets: &[String], problems: &mut Vec<SpecProblem>) {
+fn validate_secrets(
+    path: &str,
+    scheme: &str,
+    authority: &str,
+    secrets: &[String],
+    problems: &mut Vec<SpecProblem>,
+) {
     for (i, s) in secrets.iter().enumerate() {
-        if parse_env_secret_ref(s).is_none() {
-            problems.push(schema_err(
-                &format!("{path}.secrets[{i}]"),
-                format!("invalid secret reference {s:?}: expected \"env:NAME\""),
-            ));
+        match parse_secret_ref(s) {
+            Some(SecretRef::Env(_)) => {}
+            Some(SecretRef::GithubToken) => {
+                if scheme != "https" || !authority.eq_ignore_ascii_case(GITHUB_API_AUTHORITY) {
+                    problems.push(schema_err(
+                        &format!("{path}.secrets[{i}]"),
+                        format!(
+                            "secret reference {GITHUB_TOKEN_SECRET_REF:?} is only allowed for https://{GITHUB_API_AUTHORITY}"
+                        ),
+                    ));
+                }
+            }
+            None => {
+                problems.push(schema_err(
+                    &format!("{path}.secrets[{i}]"),
+                    format!(
+                        "invalid secret reference {s:?}: expected \"env:NAME\" or {GITHUB_TOKEN_SECRET_REF:?}"
+                    ),
+                ));
+            }
         }
     }
 }

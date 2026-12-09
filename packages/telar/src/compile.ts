@@ -1593,7 +1593,16 @@ const HTTP_METHODS: ReadonlySet<string> = new Set<HttpMethod>([
   "HEAD",
 ]);
 
-function lowerNetworkGrant(g: NetworkGrantDecl, path: string): NetworkGrantDecl {
+const ENV_SECRET_REF_RE = /^env:[A-Za-z_][A-Za-z0-9_]*$/;
+const GITHUB_TOKEN_SECRET_REF = "github:token";
+const GITHUB_API_AUTHORITY = "api.github.com";
+
+function lowerNetworkGrant(
+  g: NetworkGrantDecl,
+  path: string,
+  grantee: string,
+  githubTokenOwners: ReadonlySet<string>,
+): NetworkGrantDecl {
   if (g.scheme !== undefined && g.scheme !== "http" && g.scheme !== "https") {
     fail(`${path}.scheme`, `unsupported network scheme ${JSON.stringify(g.scheme)}`);
   }
@@ -1621,12 +1630,26 @@ function lowerNetworkGrant(g: NetworkGrantDecl, path: string): NetworkGrantDecl 
     }
   }
   if (g.secrets !== undefined) {
+    const scheme = g.scheme ?? "https";
     for (let i = 0; i < g.secrets.length; i += 1) {
       const s = g.secrets[i];
-      if (s === undefined || !/^env:[A-Za-z_][A-Za-z0-9_]*$/.test(s)) {
+      if (s === GITHUB_TOKEN_SECRET_REF) {
+        if (scheme !== "https" || g.authority.toLowerCase() !== GITHUB_API_AUTHORITY) {
+          fail(
+            `${path}.secrets[${i}]`,
+            `secret reference "${GITHUB_TOKEN_SECRET_REF}" is only allowed for https://${GITHUB_API_AUTHORITY}`,
+          );
+        }
+        if (!githubTokenOwners.has(grantee)) {
+          fail(
+            `${path}.secrets[${i}]`,
+            `secret reference "${GITHUB_TOKEN_SECRET_REF}" requires grantee ${JSON.stringify(grantee)} to own at least one declared observer or action`,
+          );
+        }
+      } else if (s === undefined || !ENV_SECRET_REF_RE.test(s)) {
         fail(
           `${path}.secrets[${i}]`,
-          `invalid secret reference ${JSON.stringify(s)}: expected "env:NAME"`,
+          `invalid secret reference ${JSON.stringify(s)}: expected "env:NAME" or "${GITHUB_TOKEN_SECRET_REF}"`,
         );
       }
     }
@@ -1723,7 +1746,27 @@ function lowerInstanceGrants(instances: readonly string[], path: string): readon
   });
 }
 
-function lowerGranteeGrants(g: GranteeGrantsDecl, path: string): GranteeGrantsDecl {
+function collectGithubTokenOwners(ctx: CompileCtx): ReadonlySet<string> {
+  const owners = new Set<string>();
+  const addOwner = (id: string): void => {
+    const slash = id.indexOf("/");
+    if (slash > 0) owners.add(id.slice(0, slash));
+  };
+  for (const chk of Object.values(ctx.checks)) {
+    if (chk.observe !== undefined) addOwner(chk.observe.observer);
+  }
+  for (const actionId of Object.keys(ctx.actions)) {
+    addOwner(actionId);
+  }
+  return owners;
+}
+
+function lowerGranteeGrants(
+  g: GranteeGrantsDecl,
+  path: string,
+  grantee: string,
+  githubTokenOwners: ReadonlySet<string>,
+): GranteeGrantsDecl {
   const roots =
     g.roots !== undefined
       ? g.roots.map((item, i) => lowerRootGrant(item, `${path}.roots[${i}]`))
@@ -1738,7 +1781,11 @@ function lowerGranteeGrants(g: GranteeGrantsDecl, path: string): GranteeGrantsDe
       ? { files: lowerFilesGrants(g.files, declaredRoots, path) }
       : {}),
     ...(g.network !== undefined
-      ? { network: g.network.map((item, i) => lowerNetworkGrant(item, `${path}.network[${i}]`)) }
+      ? {
+          network: g.network.map((item, i) =>
+            lowerNetworkGrant(item, `${path}.network[${i}]`, grantee, githubTokenOwners),
+          ),
+        }
       : {}),
     ...(g.clock !== undefined ? { clock: g.clock } : {}),
     ...(g.read !== undefined ? { read: g.read } : {}),
@@ -1749,7 +1796,11 @@ function lowerGranteeGrants(g: GranteeGrantsDecl, path: string): GranteeGrantsDe
   };
 }
 
-function lowerRoster(roster: RosterInput, declaredSlots: ReadonlySet<string>): RosterDecl {
+function lowerRoster(
+  roster: RosterInput,
+  declaredSlots: ReadonlySet<string>,
+  githubTokenOwners: ReadonlySet<string>,
+): RosterDecl {
   const seating: Record<string, SeatBindingDecl> = {};
   for (const [k, v] of Object.entries(roster.seating)) {
     checkId(k, `roster.seating.${k}`);
@@ -1780,7 +1831,7 @@ function lowerRoster(roster: RosterInput, declaredSlots: ReadonlySet<string>): R
       if (!NS_OR_ID_RE.test(k)) {
         fail(`roster.grants.${k}`, `invalid grantee id ${JSON.stringify(k)}`);
       }
-      grants[k] = lowerGranteeGrants(v, `roster.grants.${k}`);
+      grants[k] = lowerGranteeGrants(v, `roster.grants.${k}`, k, githubTokenOwners);
     }
   }
   const slots: Record<string, number> = {};
@@ -1939,7 +1990,7 @@ export function compile(inst: Installation): TelarSpecV1 {
     }
   }
 
-  const roster = lowerRoster(inst.roster, declaredSlots);
+  const roster = lowerRoster(inst.roster, declaredSlots, collectGithubTokenOwners(ctx));
   let hooks: HooksDecl | undefined;
   if (inst.hooks?.send !== undefined) {
     hooks = { send: checkNsId(inst.hooks.send, "hooks.send") };

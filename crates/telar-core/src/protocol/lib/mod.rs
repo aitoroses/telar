@@ -26,9 +26,9 @@ pub use self::computed::{
     CaseField, CauseField, CheckKind, EvaluatorId, RoleSeatLabels, SeatField, SeatLabel,
 };
 pub use self::grants::{
-    FilesGrantDecl, FilesGrantMode, GitGrantDecl, GranteeGrants, NetworkGrantDecl,
-    ProcessGrantDecl, ReadGrant, is_valid_instance_grant, is_valid_instance_name,
-    parse_env_secret_ref,
+    FilesGrantDecl, FilesGrantMode, GITHUB_API_AUTHORITY, GITHUB_TOKEN_SECRET_REF, GitGrantDecl,
+    GranteeGrants, NetworkGrantDecl, ProcessGrantDecl, ReadGrant, SecretRef,
+    is_valid_instance_grant, is_valid_instance_name, parse_secret_ref,
 };
 pub use self::ids::RulesHash;
 pub use self::ids::{

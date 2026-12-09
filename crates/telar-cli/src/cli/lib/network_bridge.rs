@@ -2,7 +2,8 @@ use super::config::HostConfig;
 use super::refusal::cli_refusal;
 use super::runner_impl::now_utc_ms;
 use super::secrets::{
-    gets_github_token, github_auth_missing, github_token, invalid_secret_ref, resolve_env_secret,
+    gets_github_token, github_auth_missing, github_secret_not_found, github_token,
+    invalid_secret_ref, resolve_env_secret,
 };
 use core::time::Duration;
 use serde::Deserialize;
@@ -10,12 +11,14 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use telar_core::case::Refusal;
-use telar_core::protocol::{RosterSpec, parse_env_secret_ref};
+use telar_core::protocol::{
+    GITHUB_API_AUTHORITY, GITHUB_TOKEN_SECRET_REF, RosterSpec, SecretRef, parse_secret_ref,
+};
 use telar_core::world::{AllowedOrigin, GrantIssuer, HttpMethod, NetworkScheme, PowerKind};
 use telar_js::JsNetworkBridge;
 use telar_powers::network::{DEFAULT_NETWORK_TIMEOUT, HttpRequest, NetworkError, NetworkPower};
 use telar_scenario::loader::NetworkStub;
-use telar_std::host::{GrantedBridge, PieceId, format_utc_iso};
+use telar_std::host::{GrantedBridge, PieceId, PieceKind, format_utc_iso};
 
 const MAX_TIMEOUT_MS: u64 = 15_000;
 pub(super) const STUB_ISO_UTC: &str = "1970-01-01T00:00:00.000Z";
@@ -145,9 +148,9 @@ impl GrantedJsNetworkBridge {
         req: &JsNetworkReq,
     ) -> Result<ResolvedAuth, Refusal> {
         resolve_auth_with(
-            &self.roster,
-            &self.backend,
             AuthContext {
+                roster: &self.roster,
+                backend: &self.backend,
                 piece,
                 origin,
                 target,
@@ -213,6 +216,8 @@ impl GrantedJsNetworkBridge {
 
 #[derive(Clone, Copy)]
 struct AuthContext<'a> {
+    roster: &'a RosterSpec,
+    backend: &'a NetworkBackend,
     piece: &'a PieceId,
     origin: &'a AllowedOrigin,
     target: &'a ParsedTarget,
@@ -220,8 +225,6 @@ struct AuthContext<'a> {
 }
 
 fn resolve_auth_with(
-    roster: &RosterSpec,
-    backend: &NetworkBackend,
     ctx: AuthContext<'_>,
     resolve_env: impl FnOnce(&str) -> Result<String, Refusal>,
     resolve_github: impl FnOnce() -> Option<String>,
@@ -233,9 +236,9 @@ fn resolve_auth_with(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     if ctx.req.bearer_secret.is_some() {
-        return resolve_explicit_secret(roster, backend, ctx, headers, resolve_env);
+        return resolve_explicit_secret(ctx, headers, resolve_env, resolve_github);
     }
-    let auto_github = matches!(backend, NetworkBackend::Live)
+    let auto_github = matches!(ctx.backend, NetworkBackend::Live)
         && gets_github_token(ctx.piece, ctx.target.scheme, &ctx.target.authority)
         && !has_auth_header(ctx.req);
     if !auto_github {
@@ -255,11 +258,10 @@ fn resolve_auth_with(
 }
 
 fn resolve_explicit_secret(
-    roster: &RosterSpec,
-    backend: &NetworkBackend,
     ctx: AuthContext<'_>,
     mut headers: HeaderList,
     resolve_env: impl FnOnce(&str) -> Result<String, Refusal>,
+    resolve_github: impl FnOnce() -> Option<String>,
 ) -> Result<ResolvedAuth, Refusal> {
     let Some(secret_ref) = ctx.req.bearer_secret.as_deref() else {
         return Ok(ResolvedAuth {
@@ -267,7 +269,16 @@ fn resolve_explicit_secret(
             github_auth: GithubAuthState::NotApplicable,
         });
     };
-    if !GrantIssuer::allows_network_secret(roster, ctx.piece.grantee(), secret_ref, ctx.origin) {
+    let Some(parsed) = parse_secret_ref(secret_ref) else {
+        return Err(invalid_secret_ref(secret_ref));
+    };
+    if matches!(parsed, SecretRef::GithubToken)
+        && !matches!(ctx.piece.kind(), PieceKind::Observer | PieceKind::Action)
+    {
+        return Err(github_secret_piece_refused(ctx.piece));
+    }
+    if !GrantIssuer::allows_network_secret(ctx.roster, ctx.piece.grantee(), secret_ref, ctx.origin)
+    {
         let prefix = ctx
             .origin
             .path_prefixes()
@@ -280,8 +291,11 @@ fn resolve_explicit_secret(
             prefix,
         ));
     }
-    if matches!(backend, NetworkBackend::Live) {
-        let val = resolve_env(secret_ref)?;
+    if matches!(ctx.backend, NetworkBackend::Live) {
+        let val = match parsed {
+            SecretRef::Env(_) => resolve_env(secret_ref)?,
+            SecretRef::GithubToken => resolve_github().ok_or_else(github_secret_not_found)?,
+        };
         headers.push((String::from("Authorization"), format!("Bearer {val}")));
     }
     Ok(ResolvedAuth {
@@ -385,18 +399,31 @@ fn validate_secret_request(
     let Some(secret_ref) = req.bearer_secret.as_deref() else {
         return Ok(());
     };
-    if parse_env_secret_ref(secret_ref).is_none() {
+    let Some(parsed) = parse_secret_ref(secret_ref) else {
         return Err(invalid_secret_ref(secret_ref));
-    }
+    };
     if has_auth_header(req) {
         return Err(invalid_req(
             "do not pass both Authorization header and bearerSecret",
         ));
     }
-    if scheme != NetworkScheme::Https && !is_loopback_authority(authority) {
-        return Err(invalid_req(
-            "bearerSecret requires https:// (plain http:// is allowed only for loopback 127.0.0.1, [::1], or localhost)",
-        ));
+    match parsed {
+        SecretRef::Env(_) => {
+            if scheme != NetworkScheme::Https && !is_loopback_authority(authority) {
+                return Err(invalid_req(
+                    "bearerSecret requires https:// (plain http:// is allowed only for loopback 127.0.0.1, [::1], or localhost)",
+                ));
+            }
+        }
+        SecretRef::GithubToken => {
+            if scheme != NetworkScheme::Https
+                || !authority.eq_ignore_ascii_case(GITHUB_API_AUTHORITY)
+            {
+                return Err(invalid_req(&format!(
+                    "bearerSecret {GITHUB_TOKEN_SECRET_REF:?} is only allowed for https://{GITHUB_API_AUTHORITY}"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -474,6 +501,20 @@ fn grant_refused(grantee: &str, t: &ParsedTarget, prefix: &str) -> Refusal {
     )
 }
 
+fn github_secret_piece_refused(piece: &PieceId) -> Refusal {
+    cli_refusal(
+        "GRANT_REFUSED",
+        format!(
+            "secret {GITHUB_TOKEN_SECRET_REF:?} is only allowed for observers and actions, not {} {}",
+            piece.kind().as_str(),
+            piece.as_str()
+        ),
+        format!(
+            "Use bearerSecret {GITHUB_TOKEN_SECRET_REF:?} only from a granted observer or action."
+        ),
+    )
+}
+
 fn secret_not_granted(grantee: &str, secret_ref: &str, t: &ParsedTarget, prefix: &str) -> Refusal {
     cli_refusal(
         "SECRET_NOT_GRANTED",
@@ -510,7 +551,7 @@ fn net_err(detail: &str) -> Refusal {
 mod tests {
     use super::{
         AuthContext, GithubAuthState, JsNetworkReq, NetworkBackend, ParsedTarget, ResolvedAuth,
-        check_github_auth_status, resolve_auth_with,
+        check_github_auth_status, resolve_auth_with, validate_secret_request,
     };
     use core::time::Duration;
     use std::collections::BTreeMap;
@@ -520,12 +561,16 @@ mod tests {
     use telar_std::host::PieceId;
 
     fn roster_from_grants(grants_json: &str) -> RosterSpec {
+        roster_from_checks_and_grants("{}", grants_json)
+    }
+
+    fn roster_from_checks_and_grants(checks_json: &str, grants_json: &str) -> RosterSpec {
         let raw = format!(
             r#"{{
               "format":"telar.spec/1","name":"demo",              "schemas":{{"empty":{{"kind":"struct","fields":{{}}}}}},
               "classes":{{"ops":{{"authorizedRoles":["w"],"requires":[],"admitsImpossible":false}}}},
               "roles":{{"w":{{"view":"all"}}}},
-              "checks":{{}},"actions":{{}},"messages":{{}},"root":"p",
+              "checks":{checks_json},"actions":{{}},"messages":{{}},"root":"p",
               "protocols":{{"p":{{"states":["open","done"],"start":"open","final":["done"],"data":"empty","children":[],"steps":[{{"name":"go","from":"open","to":"done","needs":[{{"kind":"answer","roles":["w"],"shape":"empty"}}],"then":[]}}]}}}},
               "roster":{{"seating":{{}},"caps":{{}},"grants":{grants_json}}}
             }}"#
@@ -575,9 +620,9 @@ mod tests {
         gh: Option<&str>,
     ) -> Result<ResolvedAuth, Refusal> {
         resolve_auth_with(
-            roster,
-            &NetworkBackend::Live,
             AuthContext {
+                roster,
+                backend: &NetworkBackend::Live,
                 piece: &PieceId::parse(piece).unwrap(),
                 origin: &target.1,
                 target: &target.0,
@@ -722,6 +767,148 @@ mod tests {
                 .unwrap_err()
                 .code(),
             "SECRET_NOT_GRANTED"
+        );
+    }
+
+    #[test]
+    fn github_token_secret_allows_granted_observers_and_actions_and_fails_closed() {
+        let roster = roster_from_checks_and_grants(
+            r#"{"ci":{"input":"empty","observe":{"observer":"acme/observe/ci/1","params":{}}}}"#,
+            r#"{"acme":{"network":[{"scheme":"https","authority":"api.github.com","methods":["GET"],"pathPrefixes":["/repos/"],"secrets":["github:token"]},{"scheme":"https","authority":"api.github.com","methods":["POST"],"pathPrefixes":["/repos/"]}]}}"#,
+        );
+        let get_repo = target_for(
+            NetworkScheme::Https,
+            "api.github.com",
+            HttpMethod::Get,
+            "/repos/o/r",
+        );
+        let req = req_for("https://api.github.com/repos/o/r", Some("github:token"));
+        for piece in ["acme/observe/ci/1", "acme/action/rerun/1"] {
+            let ok = call_auth(&roster, piece, &req, &get_repo, Some("ghp_tok")).unwrap();
+            assert_eq!(
+                ok.headers,
+                vec![(
+                    String::from("Authorization"),
+                    String::from("Bearer ghp_tok")
+                )],
+                "{piece}"
+            );
+            let miss = call_auth(&roster, piece, &req, &get_repo, None).unwrap_err();
+            assert_eq!(miss.code(), "SECRET_NOT_FOUND", "{piece}");
+            assert_eq!(miss.fix(), "run `gh auth login`, or set GH_TOKEN");
+        }
+        let post_repo = target_for(
+            NetworkScheme::Https,
+            "api.github.com",
+            HttpMethod::Post,
+            "/repos/o/r",
+        );
+        assert_eq!(
+            call_auth(
+                &roster,
+                "acme/observe/ci/1",
+                &req,
+                &post_repo,
+                Some("ghp_tok")
+            )
+            .unwrap_err()
+            .code(),
+            "SECRET_NOT_GRANTED"
+        );
+    }
+
+    #[test]
+    fn github_token_secret_refuses_non_observer_non_action_pieces_on_live_and_stub() {
+        let roster = roster_from_checks_and_grants(
+            r#"{"ci":{"input":"empty","observe":{"observer":"acme/observe/ci/1","params":{}}}}"#,
+            r#"{"acme":{"network":[{"scheme":"https","authority":"api.github.com","methods":["GET"],"pathPrefixes":["/repos/"],"secrets":["github:token"]}]}}"#,
+        );
+        let get_repo = target_for(
+            NetworkScheme::Https,
+            "api.github.com",
+            HttpMethod::Get,
+            "/repos/o/r",
+        );
+        let req = req_for("https://api.github.com/repos/o/r", Some("github:token"));
+        for piece in [
+            "acme/runner/net/1",
+            "acme/source/inbox/1",
+            "acme/hook/send/1",
+            "acme/other/x/1",
+        ] {
+            assert_piece_refused_github_token(&roster, piece, &get_repo, &req);
+        }
+    }
+
+    fn assert_piece_refused_github_token(
+        roster: &RosterSpec,
+        piece: &str,
+        target: &(ParsedTarget, AllowedOrigin),
+        req: &JsNetworkReq,
+    ) {
+        let piece_id = PieceId::parse(piece).unwrap();
+        for backend in [NetworkBackend::Live, NetworkBackend::Stub(Vec::new())] {
+            let mut env_called = false;
+            let mut gh_called = false;
+            let ctx = AuthContext {
+                roster,
+                backend: &backend,
+                piece: &piece_id,
+                origin: &target.1,
+                target: &target.0,
+                req,
+            };
+            let err = resolve_auth_with(
+                ctx,
+                |_| {
+                    env_called = true;
+                    Ok(String::new())
+                },
+                || {
+                    gh_called = true;
+                    Some(String::from("ghp_should_not_read"))
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code(), "GRANT_REFUSED", "{piece}");
+            assert!(err.message().contains("github:token"), "{piece}: {err:?}");
+            assert!(!env_called && !gh_called, "{piece}");
+        }
+    }
+
+    #[test]
+    fn github_token_request_validation_locks_to_https_api_github_com() {
+        let req = req_for("https://api.github.com/repos/o/r", Some("github:token"));
+        assert!(validate_secret_request(&req, NetworkScheme::Https, "api.github.com").is_ok());
+        assert!(validate_secret_request(&req, NetworkScheme::Https, "API.GITHUB.COM").is_ok());
+        for (scheme, authority) in [
+            (NetworkScheme::Http, "api.github.com"),
+            (NetworkScheme::Http, "127.0.0.1:9"),
+            (NetworkScheme::Http, "localhost:8080"),
+            (NetworkScheme::Https, "api.github.com:443"),
+            (NetworkScheme::Https, "example.com"),
+            (NetworkScheme::Https, "api.github.com.evil.test"),
+        ] {
+            let err = validate_secret_request(&req, scheme, authority).unwrap_err();
+            assert_eq!(
+                err.code(),
+                "INVALID_NETWORK_REQUEST",
+                "{scheme}://{authority}"
+            );
+            assert!(
+                err.message().contains("github:token") && err.message().contains("api.github.com"),
+                "{err:?}"
+            );
+        }
+        let mut with_auth = req;
+        with_auth
+            .headers
+            .insert(String::from("Authorization"), String::from("Bearer x"));
+        assert_eq!(
+            validate_secret_request(&with_auth, NetworkScheme::Https, "api.github.com")
+                .unwrap_err()
+                .code(),
+            "INVALID_NETWORK_REQUEST"
         );
     }
 }

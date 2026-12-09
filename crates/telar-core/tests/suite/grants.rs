@@ -13,8 +13,16 @@ mod tests {
     };
 
     fn spec_with_grants(grants_json: &str) -> String {
+        spec_with_checks_actions_grants("{}", "{}", grants_json)
+    }
+
+    fn spec_with_checks_actions_grants(
+        checks_json: &str,
+        actions_json: &str,
+        grants_json: &str,
+    ) -> String {
         format!(
-            r#"{{"format":"telar.spec/1","name":"g","schemas":{{"d":{{"kind":"struct","fields":{{}}}}}},"classes":{{"ops":{{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}}}},"roles":{{"lead":{{"view":"all"}}}},"checks":{{}},"actions":{{}},"messages":{{}},"root":"p","protocols":{{"p":{{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{{"name":"done","from":"open","to":"done","needs":[],"then":[]}}]}}}},"roster":{{"seating":{{}},"caps":{{}},"grants":{grants_json}}}}}"#
+            r#"{{"format":"telar.spec/1","name":"g","schemas":{{"d":{{"kind":"struct","fields":{{}}}}}},"classes":{{"ops":{{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}}}},"roles":{{"lead":{{"view":"all"}}}},"checks":{checks_json},"actions":{actions_json},"messages":{{}},"root":"p","protocols":{{"p":{{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{{"name":"done","from":"open","to":"done","needs":[],"then":[]}}]}}}},"roster":{{"seating":{{}},"caps":{{}},"grants":{grants_json}}}}}"#
         )
     }
 
@@ -311,6 +319,7 @@ mod tests {
             r#"{"g":{"network":[{"authority":"api.example.com","secrets":["keychain:svc"]}]}}"#,
             r#"{"g":{"network":[{"authority":"api.example.com","secrets":["env:"]}]}}"#,
             r#"{"g":{"network":[{"authority":"api.example.com","secrets":["env:1BAD"]}]}}"#,
+            r#"{"g":{"network":[{"authority":"api.github.com","secrets":["github:other"]}]}}"#,
         ] {
             assert!(
                 StoredInstallationSpec::from_json_str(&spec_with_grants(bad))
@@ -318,6 +327,93 @@ mod tests {
                     .admit()
                     .is_err(),
                 "expected refusal for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn network_grant_github_token_requires_https_api_github_com() {
+        let obs = r#"{"ci":{"input":"d","observe":{"observer":"g/observe/ci/1","params":{}}}}"#;
+        for good in [
+            r#"{"g":{"network":[{"scheme":"https","authority":"api.github.com","secrets":["github:token"]}]}}"#,
+            r#"{"g":{"network":[{"authority":"API.GITHUB.COM","secrets":["github:token"]}]}}"#,
+        ] {
+            let raw = spec_with_checks_actions_grants(obs, "{}", good);
+            let spec = StoredInstallationSpec::from_json_str(&raw)
+                .unwrap()
+                .admit()
+                .unwrap();
+            let origin = AllowedOrigin::new(
+                NetworkScheme::Https,
+                "api.github.com",
+                vec![HttpMethod::Get],
+                vec![String::from("/repos/org/r")],
+            )
+            .unwrap();
+            assert!(GrantIssuer::allows_network_secret(
+                spec.roster(),
+                "g",
+                "github:token",
+                &origin
+            ));
+        }
+        for bad in [
+            r#"{"g":{"network":[{"scheme":"http","authority":"api.github.com","secrets":["github:token"]}]}}"#,
+            r#"{"g":{"network":[{"scheme":"http","authority":"127.0.0.1:9","secrets":["github:token"]}]}}"#,
+            r#"{"g":{"network":[{"scheme":"https","authority":"api.github.com:443","secrets":["github:token"]}]}}"#,
+            r#"{"g":{"network":[{"scheme":"https","authority":"example.com","secrets":["github:token"]}]}}"#,
+            r#"{"g":{"network":[{"scheme":"https","authority":"api.github.com.evil.test","secrets":["github:token"]}]}}"#,
+        ] {
+            let raw = spec_with_checks_actions_grants(obs, "{}", bad);
+            let problems = StoredInstallationSpec::from_json_str(&raw)
+                .unwrap()
+                .admit()
+                .unwrap_err();
+            let joined = problems
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                joined.contains("github:token") && joined.contains("api.github.com"),
+                "expected github:token + api.github.com error for {bad}, got: {joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn network_grant_github_token_requires_observer_or_action_owner() {
+        let grants = r#"{"g":{"network":[{"scheme":"https","authority":"api.github.com","secrets":["github:token"]}]}}"#;
+        let obs_g = r#"{"ci":{"input":"d","observe":{"observer":"g/observe/ci/1","params":{}}}}"#;
+        let act_g = r#"{"g/action/rerun/1":{"input":"d","output":"d"}}"#;
+        for (checks, actions) in [(obs_g, "{}"), ("{}", act_g)] {
+            let raw = spec_with_checks_actions_grants(checks, actions, grants);
+            assert!(
+                StoredInstallationSpec::from_json_str(&raw)
+                    .unwrap()
+                    .admit()
+                    .is_ok(),
+                "expected admission for checks={checks} actions={actions}"
+            );
+        }
+        let non_observed = r#"{"ci":{"input":"d"}}"#;
+        let other_obs =
+            r#"{"ci":{"input":"d","observe":{"observer":"other/observe/ci/1","params":{}}}}"#;
+        let other_act = r#"{"other/action/rerun/1":{"input":"d","output":"d"}}"#;
+        for (checks, actions) in [("{}", "{}"), (non_observed, "{}"), (other_obs, other_act)] {
+            let raw = spec_with_checks_actions_grants(checks, actions, grants);
+            let problems = StoredInstallationSpec::from_json_str(&raw)
+                .unwrap()
+                .admit()
+                .unwrap_err();
+            let joined = problems
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                joined.contains("github:token") && joined.contains("observer or action"),
+                "expected owner refusal for checks={checks} actions={actions}, got: {joined}"
             );
         }
     }

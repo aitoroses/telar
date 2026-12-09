@@ -145,8 +145,8 @@ Exported as `httpStatusObserver` from `telar/std` ([packages/telar/src/std/obser
 - **Params:**
   - Direct: `{ url, expectStatus, versionField?, head?, secretRef? }`
   - Table lookup: `{ project: { "$check": "project" }, head?: { "$check": "head" }, byProject: { ... } }` or `byRepo` with `repo`.
-- **Grants:** `capabilities: ["network"]` and `network` GET to the endpoint URL's scheme, authority, and path prefix on `roster.grants["telar.std"]` (with `secrets: ["env:NAME"]` on the matching `(method, pathPrefixes)` grant entry when `secretRef` is set).
-- **Secrets:** Optional `secretRef` (`"env:NAME"`) resolved in Rust and sent as `Authorization: Bearer <token>` (HTTPS or loopback HTTP only).
+- **Grants:** `capabilities: ["network"]` and `network` GET to the endpoint URL's scheme, authority, and path prefix on `roster.grants["telar.std"]` (with `secrets: ["env:NAME"]` or `secrets: ["github:token"]` on the matching `(method, pathPrefixes)` grant entry when `secretRef` is set).
+- **Secrets:** Optional `secretRef` (`"env:NAME"` for HTTPS or loopback HTTP, or `"github:token"` for `https://api.github.com` only; see [Grants and secrets](actions.md#grants-and-secrets)) resolved in Rust and sent as `Authorization: Bearer <token>`.
 - **Result:**
   - `ok: false` when the HTTP status differs from `expectStatus`.
   - `ok: true` when the status matches and either `versionField` is unset or the dot-path string field in the JSON body equals `head`.
@@ -195,7 +195,7 @@ Exported as `instanceCaseObserver` (`INSTANCE_CASE_OBSERVER_ID`) from `telar/std
 | `UNKNOWN_OBSERVER` | `observe.observer` is not declared by the installation (at `telar check`). |
 | `OBSERVER_BREAKS_OPEN_CASE` | The new bundle's observers refuse an open case's awaited `observe` declaration (at `telar check` and host adoption). |
 | `SECRET_NOT_GRANTED` | Named `secretRef` is not listed in `secrets` on the matching `(method, pathPrefixes)` grant entry in `roster.grants`. |
-| `SECRET_NOT_FOUND` | Environment variable named by `env:NAME` is unset or empty. |
+| `SECRET_NOT_FOUND` | Environment variable named by `env:NAME` is unset or empty, or no GitHub token is available for `"github:token"`. |
 | `SECRET_ERROR` | Environment variable named by `env:NAME` contains invalid control characters. |
 | `GITHUB_AUTH_MISSING` | GitHub API returned 401 or 404 with no credential (`gh auth login`, or set `GH_TOKEN`). |
 | `GITHUB_UNKNOWN_COMMIT` | GitHub API returned 422 because `head` is not in `owner/name`. |

@@ -829,7 +829,7 @@ fn map_js_err(code: &str, message: &str) -> String {
         )),
         "SECRET_NOT_FOUND" => Some((
             "SECRET_NOT_FOUND",
-            "Export the environment variable named in the env:NAME secret reference.",
+            "Export the environment variable for env:NAME, or run `gh auth login` / set GH_TOKEN for github:token.",
         )),
         "SECRET_ERROR" => Some((
             "SECRET_ERROR",
