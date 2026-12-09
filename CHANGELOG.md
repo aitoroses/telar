@@ -1,5 +1,12 @@
 # Changelog
 
+## [5.0.1](https://github.com/aitoroses/telar/compare/v5.0.0...v5.0.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* serialize stuck-notice replies in local SQLite store ([#486](https://github.com/aitoroses/telar/issues/486)) ([959c019](https://github.com/aitoroses/telar/commit/959c01912907c02019c8e1b091abd0b9c8081377))
+
 ## [5.0.0](https://github.com/aitoroses/telar/compare/v4.2.0...v5.0.0) (2026-12-09)
 
 
