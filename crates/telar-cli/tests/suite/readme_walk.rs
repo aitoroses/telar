@@ -163,9 +163,14 @@ mod tests {
 
     fn assert_host_text(raw: &str, name: &str) {
         let first = raw.lines().next().unwrap_or_default();
-        let header = format!("{name}  host paused  telar {}", env!("CARGO_PKG_VERSION"));
-        assert_eq!(first, header, "{raw}");
-        assert!(raw.contains("\nwaiting on you\n"), "{raw}");
+        let prefix = format!("{name} · host paused · {}", env!("CARGO_PKG_VERSION"));
+        assert!(first.starts_with(&prefix), "{raw}");
+        for heading in ["your turn", "stuck", "running", "waiting"] {
+            assert!(
+                raw.lines().any(|line| line.starts_with(heading)),
+                "missing {heading}:\n{raw}"
+            );
+        }
     }
 
     fn assert_relative_sdk_paths(work_dir: &Path, home_dir: &Path) {

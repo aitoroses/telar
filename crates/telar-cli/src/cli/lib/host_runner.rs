@@ -1558,18 +1558,7 @@ fn legacy_seat_ref(home: &InstallationHome, seat: &str) -> Result<Option<String>
 }
 
 fn read_seat_state(home: &InstallationHome, seat: &str) -> Result<SeatRunnerState, String> {
-    let state = home.state_files()?;
-    let rel = format!("seats/{seat}.json");
-    if !state
-        .exists(&rel)
-        .map_err(|e| format!("STATE_ERROR: {e}"))?
-    {
-        return Ok(SeatRunnerState::default());
-    }
-    let raw = state
-        .read_to_string(&rel)
-        .map_err(|e| format!("STATE_ERROR: {e}"))?;
-    serde_json::from_str(&raw).map_err(|e| format!("STATE_ERROR: invalid seat state {rel}: {e}"))
+    home.read_seat_state(seat)
 }
 
 fn write_seat_state(

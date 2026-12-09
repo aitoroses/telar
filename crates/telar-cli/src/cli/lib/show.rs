@@ -5,10 +5,7 @@ use super::draft::{
     OpenedTrail, TrailMode, close_plugins, engine_err, open_home_trail, open_seat_trail,
     open_trail_from,
 };
-use super::home::{
-    CHECK_ERRORS, CliEnv, ErrorRecord, InstallationHome, PauseState, RegisteredInstance,
-    SEAT_KEY_ERRORS, UnobservableMap, awaited_check_key, seat_key_error_key,
-};
+use super::home::{CliEnv, InstallationHome, UnobservableMap, awaited_check_key};
 use super::host_runner::verified_stuck_notice_replies;
 use super::plugins::InstallationSource;
 use super::query::{SectionTarget, cache_for, evaluate_sections, open_readonly_store};
@@ -16,16 +13,13 @@ use super::refusal::{cli_refusal, render_refusal};
 use super::seat_identity::{
     resolve_manual_seat_for_read, resolve_manual_seat_for_show_world, resolve_seat_context,
 };
-use super::status_all::cmd_status_all;
-use super::status_text::render_instance;
 use super::{Streams, default_evaluators, default_validators};
-use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use telar_core::case::{
-    AwaitedCheck, CasePhase, CaseSnapshot, Engine, OpenDebt, ReceiptKind, Refusal, ReplayedWorld,
-    SeatDoc, replay_from_store_with,
+    AwaitedCheck, CasePhase, CaseSnapshot, Engine, OpenDebt, Refusal, ReplayedWorld, SeatDoc,
+    replay_from_store_with,
 };
 use telar_core::protocol::{CaseId, DisplaySectionSpec, FactId, data_map_to_value};
 use telar_core::seat::{Principal, SeatId, SeatKey, SeatPhase, SeatRecord};
@@ -33,7 +27,6 @@ use telar_core::world::{ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
 use telar_scenario::explore::stranded_cases;
 use telar_scenario::runner::debt_value;
-use telar_std::host::{StuckReason, TurnRecord, holder_rotations};
 use telar_store::sqlite::SqliteTrailStore;
 use telar_view::build::{self, ShowInputs, ShowMode};
 use telar_view::doc::ShowDoc;
@@ -53,12 +46,6 @@ pub(super) enum ShowArgs {
         message: FactId,
         seat: Option<String>,
     },
-    Status {
-        format: Format,
-    },
-    StatusAll {
-        format: Format,
-    },
 }
 
 pub(super) fn cmd_show<O: Write, E: Write>(
@@ -66,45 +53,31 @@ pub(super) fn cmd_show<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    if let ShowArgs::Show {
-        seat,
-        fields,
-        mode,
-        pager,
-        format,
-    } = args
-    {
-        return cmd_show_seat(
+    match args {
+        ShowArgs::Show {
+            seat,
+            fields,
+            mode,
+            pager,
+            format,
+        } => cmd_show_seat(
             seat.as_deref(),
             fields,
             (*mode, *pager, *format),
             cli_env,
             streams,
-        );
-    }
-    let res = match args {
-        ShowArgs::StatusAll { format } => cmd_status_all(*format, cli_env, streams.err)
-            .map_err(|refusal| render_refusal(&refusal)),
-        ShowArgs::Status { format } => Context::resolve(cli_env)
-            .map_err(|refusal| render_refusal(&refusal))
-            .and_then(|context| match context.seat() {
-                None => host_status(&context, *format, cli_env, streams.err),
-                Some(_) => Err(render_refusal(&cli_refusal(
-                    "STATUS_NEEDS_HOST",
-                    "the host view shows every case, and a seat sees only its own view",
-                    "Run telar show for this seat's view, or telar status without TELAR_SEAT.",
-                ))),
-            }),
-        ShowArgs::Read { message, seat } => resolve_seat_context(seat.as_deref(), cli_env)
-            .and_then(|context| read_command(message, &context, cli_env, streams.err)),
-        ShowArgs::Show { .. } => Ok(String::new()),
-    };
-    match res {
-        Ok(line) => {
-            writeln!(streams.out, "{line}")?;
-            Ok(ExitCode::SUCCESS)
+        ),
+        ShowArgs::Read { message, seat } => {
+            match resolve_seat_context(seat.as_deref(), cli_env)
+                .and_then(|context| read_command(message, &context, cli_env, streams.err))
+            {
+                Ok(line) => {
+                    writeln!(streams.out, "{line}")?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(msg) => streams.failed(&msg),
+            }
         }
-        Err(msg) => streams.failed(&msg),
     }
 }
 
@@ -198,11 +171,13 @@ fn build_show_doc(
         now,
         &targets,
     )?;
+    let stranded = stranded_map_for_home(&home, StuckDetail::Scoped);
     let inputs = ShowInputs {
         instance: home.name.clone(),
         world: &world,
         seat_id: &seat_id,
         sections,
+        stranded,
         now,
         mode,
     };
@@ -335,38 +310,6 @@ fn show_field_refusal(err: &FieldError) -> Refusal {
     )
 }
 
-fn host_status(
-    context: &Context,
-    format: Format,
-    cli_env: &CliEnv,
-    err: &mut impl Write,
-) -> Result<String, String> {
-    let rendered = |refusal: Refusal| render_refusal(&refusal);
-    let home = context.home(cli_env).map_err(rendered)?;
-    let dir = context.require_config_dir(cli_env).map_err(rendered)?;
-    if format == Format::Text {
-        let paused = home
-            .read_host_meta()?
-            .map_or(PauseState::Active, |m| m.paused);
-        let reg = RegisteredInstance {
-            home,
-            config_dir: dir,
-            paused,
-        };
-        return Ok(render_instance(&reg, err));
-    }
-    let opened = open_trail_from(
-        &home.trail_path_str()?,
-        TrailMode::ReadOnly,
-        InstallationSource::Dir(&dir),
-    )?;
-    let unobservable = home.read_unobservable(err);
-    let view =
-        host_view_with_home(&opened.engine, (Some(&home), &unobservable)).map(|v| v.to_string());
-    close_plugins(&opened.plugins, err).map_err(|e| e.to_string())?;
-    view
-}
-
 fn read_command(
     message: &FactId,
     context: &Context,
@@ -496,74 +439,6 @@ pub(super) fn uncovered_debts(engine: &TrailEngine) -> Vec<OpenDebt> {
         .collect()
 }
 
-fn seated_debts(engine: &TrailEngine) -> Vec<OpenDebt> {
-    active_seats(engine)
-        .flat_map(|sid| engine.seat_debts(sid))
-        .collect()
-}
-
-pub(super) fn unseated(engine: &TrailEngine) -> Vec<OpenDebt> {
-    let seated = seated_debts(engine);
-    let cases = engine.snapshots().into_keys();
-    let debts = cases.flat_map(|cid| engine.debts(&cid));
-    debts
-        .filter(|debt| uncovered(debt, &seated).is_some())
-        .collect()
-}
-
-fn unseated_debts(engine: &TrailEngine, errors: &BTreeMap<String, ErrorRecord>) -> Vec<Value> {
-    let seated = seated_debts(engine);
-    let with_error = |debt: &OpenDebt, mut value: Value| {
-        let key = seat_key_error_key(debt.role().as_str(), debt.case_id().as_str());
-        if let Some(err) = errors.get(&key)
-            && let Some(obj) = value.as_object_mut()
-        {
-            obj.insert(String::from("error"), error_value(err));
-        }
-        value
-    };
-    unseated(engine)
-        .iter()
-        .filter_map(|debt| uncovered(debt, &seated).map(|v| with_error(debt, v)))
-        .collect()
-}
-
-fn error_value(err: &ErrorRecord) -> Value {
-    json!({"code": err.code, "message": err.message, "fix": err.fix})
-}
-
-fn home_map<T: DeserializeOwned>(
-    home: Option<&InstallationHome>,
-    file: &str,
-) -> Result<BTreeMap<String, T>, String> {
-    home.map_or_else(|| Ok(BTreeMap::new()), |h| h.read_state_map(file))
-}
-
-fn seated(engine: &TrailEngine) -> Vec<Value> {
-    let seats = engine.seats().iter();
-    seats
-        .filter(|(_, s)| s.as_active().is_some())
-        .map(|(id, s)| {
-            let mut seat = json!({"seat": id.as_str(), "role": s.role().as_str()});
-            if let (Some(n), Some(map)) = (holder_rotations(s.holder()), seat.as_object_mut()) {
-                map.insert(String::from("rotations"), json!(n));
-            }
-            seat
-        })
-        .collect()
-}
-
-fn unread_seats(engine: &TrailEngine) -> Vec<Value> {
-    let unread = active_seats(engine).filter_map(|sid| {
-        let messages: Vec<Value> = (engine.seat_messages(sid).iter())
-            .filter(|m| m.is_unread())
-            .map(|m| json!({"case": m.case_id.as_str(), "message": m.message.as_str()}))
-            .collect();
-        (!messages.is_empty()).then(|| json!({"seat": sid.as_str(), "messages": messages}))
-    });
-    unread.collect()
-}
-
 pub(super) fn ended_seat_ids(engine: &TrailEngine) -> Vec<SeatId> {
     let ended = |cid: &CaseId| {
         let phase = engine.snapshot(cid).map(CaseSnapshot::phase);
@@ -584,47 +459,26 @@ pub(super) fn ended_seat_ids(engine: &TrailEngine) -> Vec<SeatId> {
         .collect()
 }
 
-fn ended_seats(engine: &TrailEngine) -> Vec<Value> {
-    ended_seat_ids(engine)
-        .iter()
-        .map(|sid| json!(sid.as_str()))
-        .collect()
-}
-
-fn awaited_checks_view(
-    engine: &TrailEngine,
-    (home, unobservable): (Option<&InstallationHome>, &UnobservableMap),
-) -> Result<Vec<Value>, String> {
-    let check_errors: BTreeMap<String, ErrorRecord> = home_map(home, CHECK_ERRORS)?;
-    Ok(engine
-        .awaited_checks()
-        .iter()
-        .map(|c| {
-            let key = awaited_check_key(c);
-            let mut item =
-                json!({"check": c.check().as_str(), "args": data_map_to_value(c.args())});
-            if let Some(obj) = item.as_object_mut() {
-                if let Some(err) = check_errors.get(&key) {
-                    obj.insert(String::from("error"), error_value(err));
-                }
-                if let Some(u) = unobservable.get(&key) {
-                    obj.insert(
-                        String::from("unobservable"),
-                        json!({"why": u.why, "since": u.since}),
-                    );
-                }
-            }
-            item
-        })
-        .collect())
-}
-
 pub(super) struct StuckCase {
     pub case: CaseId,
     pub waits: Vec<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StuckDetail {
+    Host,
+    Scoped,
+}
+
 pub(super) fn stuck_cases(engine: &TrailEngine, unobservable: &UnobservableMap) -> Vec<StuckCase> {
+    stuck_cases_with_detail(engine, unobservable, StuckDetail::Host)
+}
+
+pub(super) fn stuck_cases_with_detail(
+    engine: &TrailEngine,
+    unobservable: &UnobservableMap,
+    detail: StuckDetail,
+) -> Vec<StuckCase> {
     let why = |c: &AwaitedCheck| unobservable.get(&awaited_check_key(c));
     let stuck = stranded_cases(engine, |c| why(c).is_some()).into_iter();
     stuck
@@ -632,8 +486,14 @@ pub(super) fn stuck_cases(engine: &TrailEngine, unobservable: &UnobservableMap) 
             let checks = engine.case_awaited_checks(case.id());
             let mut waits: Vec<String> = (checks.iter())
                 .filter_map(|c| {
-                    let (check, args) = (c.check().as_str(), data_map_to_value(c.args()));
-                    why(c).map(|u| format!("waits on {check} {args}: {}", u.why))
+                    let check = c.check().as_str();
+                    why(c).map(|u| match detail {
+                        StuckDetail::Host => {
+                            let args = data_map_to_value(c.args());
+                            format!("waits on {check} {args}: {}", u.why)
+                        }
+                        StuckDetail::Scoped => format!("waits on {check} (unobservable)"),
+                    })
                 })
                 .collect();
             let state = case.state();
@@ -648,106 +508,47 @@ pub(super) fn stuck_cases(engine: &TrailEngine, unobservable: &UnobservableMap) 
         .collect()
 }
 
-const STOPPED_HOST_HINT: &str = "No telar host is running. Start it with `telar host`, or run it under launchd, systemd, or cron (see docs/reference/host.md).";
-
-fn open_receipts_view(engine: &TrailEngine) -> Vec<Value> {
-    (engine.open_receipts().iter())
-        .map(|r| {
-            let kind = match r.kind() {
-                ReceiptKind::Read => "read",
-                ReceiptKind::Answer => "answer",
+pub(super) fn stranded_map_with_detail(
+    engine: &TrailEngine,
+    unobservable: &UnobservableMap,
+    detail: StuckDetail,
+) -> BTreeMap<CaseId, String> {
+    stuck_cases_with_detail(engine, unobservable, detail)
+        .into_iter()
+        .map(|s| {
+            let why = if s.waits.is_empty() {
+                String::from("deadlock")
+            } else {
+                s.waits.join("; ")
             };
-            let delivered: Vec<&str> = r.delivered_seats().iter().map(SeatId::as_str).collect();
-            json!({
-                "case": r.case_id().as_str(),
-                "message": r.message().as_str(),
-                "toRole": r.to_role().as_str(),
-                "kind": kind,
-                "deliveredSeats": delivered,
-                "deadlineAt": r.deadline_at().map(TimestampMs::as_i64),
-            })
+            (s.case, why)
         })
         .collect()
 }
 
-pub(super) fn stuck_seat_json(rec: &TurnRecord) -> Value {
-    let thread = if rec.thread.is_empty() {
-        Value::Null
-    } else {
-        json!(rec.thread)
+pub(super) fn stranded_map_for_home(
+    home: &InstallationHome,
+    detail: StuckDetail,
+) -> BTreeMap<CaseId, String> {
+    let Ok(true) = home.probe_trail() else {
+        return BTreeMap::new();
     };
-    let mut map = Map::new();
-    map.insert(String::from("seat"), json!(rec.seat));
-    map.insert(String::from("thread"), thread);
-    map.insert(String::from("digest"), json!(rec.digest));
-    if let Some(StuckReason::WakeFailed(error)) = &rec.reason
-        && !error.is_empty()
-    {
-        map.insert(String::from("error"), json!(error));
-    }
-    Value::Object(map)
+    let Ok(path) = home.trail_path_str() else {
+        return BTreeMap::new();
+    };
+    let Ok(opened) = open_trail_from(&path, TrailMode::Inspect, InstallationSource::None) else {
+        return BTreeMap::new();
+    };
+    let unobs_map = home.read_unobservable(&mut io::sink());
+    let map = stranded_map_with_detail(&opened.engine, &unobs_map, detail);
+    drop(close_plugins(&opened.plugins, &mut io::sink()));
+    map
 }
 
-fn stuck_seats_view(
-    engine: &TrailEngine,
-    home: Option<&InstallationHome>,
-) -> Result<Vec<Value>, String> {
-    let active: BTreeSet<String> = active_seats(engine)
-        .map(|sid| sid.as_str().to_owned())
-        .collect();
-    match home {
-        Some(h) => Ok(h
-            .read_stuck_seats(&active)?
-            .iter()
-            .map(stuck_seat_json)
-            .collect()),
-        None => Ok(Vec::new()),
-    }
-}
-
-fn has_waiting_work(engine: &TrailEngine, queues: &[&[Value]]) -> bool {
-    queues.iter().any(|q| !q.is_empty())
-        || engine.next_deadline().is_some()
-        || !engine.pending_actions().is_empty()
-        || active_seats(engine).any(|sid| engine.seat_debts(sid).iter().any(OpenDebt::is_waiting))
-}
-
-fn host_view_with_home(
-    engine: &TrailEngine,
-    (home, unobservable): (Option<&InstallationHome>, &UnobservableMap),
-) -> Result<Value, String> {
-    let host_running = match home {
-        Some(h) => h.is_host_running()?,
-        None => false,
-    };
-    let last_pass_at = match home {
-        Some(h) => h.read_last_pass()?,
-        None => None,
-    };
-    let checks = awaited_checks_view(engine, (home, unobservable))?;
-    let unseated = unseated_debts(engine, &home_map(home, SEAT_KEY_ERRORS)?);
-    let unread = unread_seats(engine);
-    let ended = ended_seats(engine);
-    let waiting = has_waiting_work(engine, &[&checks, &unseated, &unread, &ended]);
-    let mut doc = json!({
-        "format": "telar.show/1",
-        "view": "host",
-        "hostRunning": host_running,
-        "lastPassAt": last_pass_at.map(|record| record.last_pass_at),
-        "awaitedChecks": checks,
-        "seats": seated(engine),
-        "unseatedDebts": unseated,
-        "unreadSeats": unread,
-        "openReceipts": open_receipts_view(engine),
-        "nextDeadline": engine.next_deadline().map(TimestampMs::as_i64),
-        "endedSeats": ended,
-        "stuckSeats": stuck_seats_view(engine, home)?,
-    });
-    if !host_running
-        && waiting
-        && let Some(map) = doc.as_object_mut()
-    {
-        map.insert(String::from("hint"), json!(STOPPED_HOST_HINT));
-    }
-    Ok(doc)
+pub(super) fn stranded_reason_for_case(
+    home: &InstallationHome,
+    cid: &CaseId,
+    detail: StuckDetail,
+) -> Option<String> {
+    stranded_map_for_home(home, detail).remove(cid)
 }

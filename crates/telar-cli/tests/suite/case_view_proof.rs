@@ -249,36 +249,42 @@ mod tests {
     }
 
     #[test]
-    fn bare_telar_prints_the_home_view_and_help_stays_on_help() {
+    fn bare_telar_prints_the_status_view_and_help_stays_on_help() {
         let home = base("case-proof-home");
         let bare = telar(&home, &[]);
         assert_eq!(bare.code, Some(0), "{}{}", bare.stdout, bare.stderr);
-        assert!(bare.stdout.starts_with("bin: "), "{}", bare.stdout);
+        assert!(
+            bare.stdout.starts_with("fixture · host "),
+            "{}",
+            bare.stdout
+        );
         assert!(
             !bare.stdout.to_lowercase().contains("usage"),
             "{}",
             bare.stdout
         );
         assert!(!bare.stdout.contains('\u{1b}'));
-        let counts = bare
-            .stdout
-            .lines()
-            .find(|line| line.starts_with("fixture: "))
-            .unwrap_or_else(|| panic!("{}", bare.stdout));
-        assert!(counts.contains("3 open cases"), "{counts}");
-        assert!(counts.contains("0 unseated debts"), "{counts}");
-        assert!(counts.contains("host last pass"), "{counts}");
-        for next in ["telar status", "telar case", "telar --help"] {
+        for section in ["your turn", "stuck", "running", "waiting"] {
             assert!(
-                bare.stdout.contains(next),
-                "home lacks {next}: {}",
+                bare.stdout.lines().any(|line| line.starts_with(section)),
+                "bare telar lacks {section}:\n{}",
                 bare.stdout
             );
         }
+        assert!(
+            bare.stdout.contains("waiting on check ci.green"),
+            "{}",
+            bare.stdout
+        );
+        assert!(
+            bare.stdout.contains("next: telar case <id>"),
+            "{}",
+            bare.stdout
+        );
         let help = telar(&home, &["--help"]);
         assert_eq!(help.code, Some(0));
         assert!(help.stdout.to_lowercase().contains("usage"));
-        assert!(!help.stdout.starts_with("bin: "));
+        assert!(!help.stdout.starts_with("fixture · host "));
     }
 
     #[test]

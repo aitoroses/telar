@@ -13,7 +13,7 @@ mod tests {
     use telar_core::protocol::{parse_exact_json, validate_json_schema};
     use telar_scratch::{Scratch, scratch};
 
-    const SHOW_SCHEMA: &str = include_str!("../../../../docs/design/telar.show.v1.schema.json");
+    const STATUS_SCHEMA: &str = include_str!("../../../../docs/design/telar.status.v2.schema.json");
 
     struct HostHarness {
         _root: Scratch,
@@ -57,10 +57,13 @@ mod tests {
 
     fn parse_show(bytes: &[u8]) -> Value {
         let text = String::from_utf8(bytes.to_vec()).unwrap();
-        let schema = parse_exact_json(SHOW_SCHEMA).unwrap();
+        let schema = parse_exact_json(STATUS_SCHEMA).unwrap();
         let exact = parse_exact_json(&text).unwrap();
         let errors = validate_json_schema(&schema, &[], &exact);
-        assert!(errors.is_empty(), "{text} breaks telar.show/1: {errors:?}");
+        assert!(
+            errors.is_empty(),
+            "{text} breaks telar.status/2: {errors:?}"
+        );
         serde_json::from_str(&text).unwrap()
     }
 
@@ -155,7 +158,8 @@ mod tests {
             .stdout
             .clone();
         let view = parse_show(&out);
-        assert_eq!(view["awaitedChecks"], json!([]));
+        assert_eq!(view["waiting"], json!([]));
+        assert!(view["instances"][0].get("checkErrors").is_none(), "{view}");
         assert!(
             !h.fallback_marker.exists(),
             "check with observe must never be sent to checks.command"
@@ -202,15 +206,15 @@ mod tests {
         assert_eq!(output.stdout, b"");
         let status = h.telar().args(["status", "--json"]).assert().code(0);
         let view = parse_show(&status.get_output().stdout);
-        let awaited = view["awaitedChecks"].as_array().unwrap();
+        let errors = view["instances"][0]["checkErrors"].as_array().unwrap();
         assert_eq!(
-            awaited.len(),
+            errors.len(),
             1,
             "granted check should have been observed: {view}"
         );
-        assert_eq!(awaited[0]["check"], json!("health.denied"));
-        assert_eq!(awaited[0]["error"]["code"], json!("GRANT_REFUSED"));
-        assert_ne!(awaited[0]["error"]["fix"].as_str().unwrap_or(""), "");
+        assert_eq!(errors[0]["check"], json!("health.denied"));
+        assert_eq!(errors[0]["code"], json!("GRANT_REFUSED"));
+        assert_ne!(errors[0]["fix"].as_str().unwrap_or(""), "");
 
         let show_out = h
             .telar()
@@ -222,7 +226,7 @@ mod tests {
             .clone();
         let show_view = parse_show(&show_out);
         assert_eq!(
-            show_view["awaitedChecks"][0]["error"]["code"],
+            show_view["instances"][0]["checkErrors"][0]["code"],
             json!("GRANT_REFUSED")
         );
         assert!(
@@ -385,7 +389,7 @@ mod tests {
             .get_output()
             .stdout
             .clone();
-        assert_eq!(parse_show(&status_out)["awaitedChecks"], json!([]));
+        assert_eq!(parse_show(&status_out)["waiting"], json!([]));
         assert!(
             srv.join()
                 .unwrap()
@@ -444,7 +448,7 @@ mod tests {
                 .get_output()
                 .stdout,
         );
-        assert_eq!(view["awaitedChecks"], json!([]));
+        assert_eq!(view["waiting"], json!([]));
     }
 
     const PULL_INST: &str = concat!(
@@ -486,9 +490,12 @@ mod tests {
     fn unobservable(h: &HostHarness) -> Vec<(Value, Value)> {
         let out = h.telar().args(["status", "--json"]).assert().code(0);
         let view = parse_show(&out.get_output().stdout);
-        let checks = view["awaitedChecks"].as_array().unwrap().iter();
-        checks
-            .map(|c| (c["args"]["repo"].clone(), c["unobservable"].clone()))
+        view["instances"][0]
+            .get("unobservable")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|u| (u["args"]["repo"].clone(), u.clone()))
             .collect()
     }
 
@@ -544,17 +551,32 @@ mod tests {
             .stdout
             .clone();
         let text = String::from_utf8(text).unwrap();
-        let stuck = text
+        let stuck_block: Vec<&str> = text
             .lines()
-            .skip_while(|l| *l != "stuck cases")
-            .nth(1)
-            .unwrap_or_default();
+            .skip_while(|l| *l != "stuck")
+            .skip(1)
+            .take_while(|l| l.starts_with("  "))
+            .collect();
+        let stuck = stuck_block.join("\n");
         assert!(stuck.contains("c-000001"), "{text}");
         assert!(
-            stuck.ends_with(r#"waits on github.merged {"repo":"api"}: no pull request has head"#),
+            stuck.contains(r#"github.merged {"repo":"api"}: no pull request has head"#),
             "{text}"
         );
-        assert!(!text.contains("c-000002"), "{text}");
+        assert!(!stuck.contains("c-000002"), "{text}");
+    }
+
+    fn case_status(h: &HostHarness, cid: &str) -> Value {
+        let out = h
+            .telar()
+            .args(["case", cid, "--json"])
+            .assert()
+            .code(0)
+            .get_output()
+            .stdout
+            .clone();
+        let doc: Value = serde_json::from_slice(&out).unwrap();
+        doc["status"].clone()
     }
 
     #[test]
@@ -564,6 +586,7 @@ mod tests {
         h.telar().args(["host", "--once"]).assert().code(0);
 
         let seen = unobservable(&h);
+        assert_eq!(seen.len(), 1, "{seen:?}");
         let since = seen[0].1["since"].clone();
         assert_eq!(seen[0].0, json!("api"), "{seen:?}");
         assert_eq!(
@@ -571,13 +594,28 @@ mod tests {
             json!("no pull request has head"),
             "{seen:?}"
         );
-        assert_eq!(seen[1], (json!("web"), Value::Null), "{seen:?}");
         assert_eq!(
             stuck_lines(&h),
             [r#"STUCK c-000001 waits on github.merged {"repo":"api"}: no pull request has head"#]
         );
 
         assert_status_text_names_the_stuck_case(&h);
+        let c1_stuck = case_status(&h, "c-000001");
+        assert_eq!(c1_stuck["kind"], json!("stuck"), "{c1_stuck}");
+        assert!(
+            c1_stuck["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("no pull request has head")),
+            "{c1_stuck}"
+        );
+        let c2_wait = case_status(&h, "c-000002");
+        assert_eq!(c2_wait["kind"], json!("waiting"), "{c2_wait}");
+        assert!(
+            c2_wait["missing"]
+                .as_str()
+                .is_some_and(|m| m.contains("github.merged")),
+            "{c2_wait}"
+        );
 
         h.telar().args(["host", "--once"]).assert().code(0);
         assert_eq!(unobservable(&h)[0].1["since"], since);
@@ -586,8 +624,9 @@ mod tests {
 
         pull_mode(&h, "api", "open");
         h.telar().args(["host", "--once"]).assert().code(0);
-        assert_eq!(unobservable(&h)[0], (json!("api"), Value::Null));
+        assert_eq!(unobservable(&h), Vec::new());
         assert_eq!(stuck_lines(&h), Vec::<String>::new());
+        assert_eq!(case_status(&h, "c-000001")["kind"], json!("waiting"));
     }
 
     #[test]
@@ -616,9 +655,8 @@ mod tests {
         write_pull_config(&h, &json!([case("1"), case("2")]));
         h.telar().args(["host", "--once"]).assert().code(0);
 
-        let seen: Vec<Value> = unobservable(&h).into_iter().map(|(_, u)| u).collect();
-        assert_eq!(seen.len(), 2, "{seen:?}");
-        assert_eq!(seen.iter().filter(|u| u.is_null()).count(), 1, "{seen:?}");
+        let seen = unobservable(&h);
+        assert_eq!(seen.len(), 1, "{seen:?}");
         assert_eq!(
             stuck_lines(&h),
             [r#"STUCK c-000002 waits on github.merged {"repo":"api"}: no pull request has head"#]
@@ -635,13 +673,7 @@ mod tests {
 
         let out = h.telar().args(["status", "--json"]).assert().code(0);
         let view = parse_show(&out.get_output().stdout);
-        assert!(
-            view["awaitedChecks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|c| c.get("unobservable").is_none())
-        );
+        assert!(view["instances"][0].get("unobservable").is_none(), "{view}");
         let note = String::from_utf8(out.get_output().stderr.clone()).unwrap();
         assert!(
             note.contains("check-unobservable.json is unreadable"),
@@ -729,7 +761,7 @@ mod tests {
         let text = String::from_utf8(text.get_output().stdout.clone()).unwrap();
         let stuck: Vec<&str> = text
             .lines()
-            .skip_while(|l| *l != "stuck cases")
+            .skip_while(|l| *l != "stuck")
             .skip(1)
             .take_while(|l| l.starts_with("  "))
             .collect();
@@ -737,9 +769,154 @@ mod tests {
         assert!(stuck[0].contains("c-000001"), "{text}");
         assert!(
             stuck[0]
-                .ends_with("step escalate by worker already ran from open and left the case there"),
+                .contains("step escalate by worker already ran from open and left the case there"),
             "{text}"
         );
         h.telar().arg("replay").assert().code(0);
+    }
+
+    const BLIND_UNOBS_INST: &str = concat!(
+        "import { answer, check, contract, defineClass, defineInstallation, defineObserver, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "const w = role(\"watcher\", { view: \"blind\" });\n",
+        "const ops = defineClass(\"ops\", { authorized: [w] });\n",
+        "const pr = contract(\"pr\", { repo: t.string({ nonEmpty: true }) });\n",
+        "const go = contract(\"go\", {});\n",
+        "const params: StandardSchema<{ readonly executable: string }> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => ({ value: { executable: String(Reflect.get(Object(raw), \"executable\")) } }) } };\n",
+        "const pull = defineObserver({ id: \"acme/observe/pull/1\", params, observe: ({ args, params }, powers) => {\n",
+        "  const out = powers.process({ executable: params.executable, args: [], stdin: String(args[\"repo\"]) }).stdout.trim();\n",
+        "  return out === \"none\" ? { ok: null, unobservable: \"missing PR for out-of-view c-000002\" } : { ok: null };\n",
+        "} });\n",
+        "const merged = check(\"github.merged\", { input: pr, observe: { observer: \"acme/observe/pull/1\", params: { executable: \"__PULLS__\" } } });\n",
+        "const data = fields({ repo: t.string({ nonEmpty: true }) });\n",
+        "const work = protocol(\"work\", { data, states: [\"open\", \"waiting\", \"done\"], start: \"open\", final: [\"done\"], steps: [\n",
+        "  step(\"start\", { from: \"open\", to: \"waiting\", needs: [answer(w, go)] }),\n",
+        "  step(\"merged\", { from: \"waiting\", to: \"done\", needs: [merged({ repo: data.repo })] })] });\n",
+        "export const acme = defineInstallation({ name: \"acme\", observers: [pull], capabilities: [\"process\"],\n",
+        "  spec: ({ name }: { readonly name: string }) => installation({ name, roles: [w], classes: [ops], root: work, protocols: [work],\n",
+        "    roster: { seating: {}, bindings: { watcher: { by: \"case\" } }, caps: {}, grants: { acme: { process: [{ executable: \"__PULLS__\", args: [] }] } } } }) });\n",
+        "export const { declare, call } = acme;\n",
+    );
+
+    fn setup_blind_unobservable(h: &HostHarness) {
+        let pulls = h.config_dir.join("pulls.sh");
+        write_exec(&pulls, "#!/bin/sh\ncat >/dev/null\necho none\n");
+        let inst = BLIND_UNOBS_INST.replace("__PULLS__", &pulls.display().to_string());
+        fs::write(h.config_dir.join("installation.ts"), inst).unwrap();
+        h.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let config_ts = concat!(
+            "import { acme } from \"./installation.ts\";\n",
+            "export default acme.config({ name: \"obs-blind\", seating: { roles: { watcher: { manual: true } } }, initialCases: [\n",
+            "  { kind: \"open\", protocol: \"work\", data: { repo: \"secret-arg-c-000002\" } },\n",
+            "  { kind: \"open\", protocol: \"work\", data: { repo: \"other\" } }\n",
+            "] } as never);\n",
+        );
+        fs::write(h.config_dir.join("telar.config.ts"), config_ts).unwrap();
+        h.telar().arg("check").assert().code(0);
+        h.telar().args(["host", "--once"]).assert().code(0);
+        let mut draft_cmd = h.telar();
+        draft_cmd.env("TELAR_SEAT", "obs-blind/s-000001");
+        let draft = draft_cmd.args(["answer", "c-000001"]).assert().success();
+        let mut doc: Value = serde_json::from_slice(&draft.get_output().stdout).unwrap();
+        doc["answer"] = json!({});
+        let path = h.config_dir.join("answer-go.json");
+        fs::write(&path, doc.to_string()).unwrap();
+        let mut ans_cmd = h.telar();
+        ans_cmd.env("TELAR_SEAT", "obs-blind/s-000001");
+        ans_cmd
+            .args(["answer", "c-000001"])
+            .arg(&path)
+            .assert()
+            .success();
+        h.telar().args(["host", "--once"]).assert().code(0);
+    }
+
+    fn assert_no_blind_unobs_leaks(haystack: &str) {
+        for leaked in ["secret-arg", "c-000002", "missing PR"] {
+            assert!(!haystack.contains(leaked), "{leaked} in {haystack}");
+        }
+    }
+
+    fn assert_blind_show_stranded(h: &HostHarness) {
+        let seat = || {
+            let mut cmd = h.telar();
+            cmd.env("TELAR_SEAT", "obs-blind/s-000001");
+            cmd
+        };
+        let show_json_out = seat().args(["show", "--json"]).assert().code(0);
+        let show_json = String::from_utf8(show_json_out.get_output().stdout.clone()).unwrap();
+        let show_doc: Value = serde_json::from_str(&show_json).unwrap();
+        assert_eq!(
+            show_doc["waiting"][0]["case"],
+            json!("c-000001"),
+            "{show_json}"
+        );
+        assert_eq!(show_doc["waiting"][0]["stuck"], json!(true), "{show_json}");
+        assert_eq!(
+            show_doc["waiting"][0]["missing"],
+            json!("waits on github.merged (unobservable)"),
+            "{show_json}"
+        );
+        assert_no_blind_unobs_leaks(&show_json);
+
+        let show_text_out = seat().arg("show").assert().code(0);
+        let show_text = String::from_utf8(show_text_out.get_output().stdout.clone()).unwrap();
+        assert!(
+            show_text.contains("stuck\n")
+                && show_text.contains("waits on github.merged (unobservable)"),
+            "{show_text}"
+        );
+        assert!(
+            !show_text.contains("waiting (do nothing; you will be woken)"),
+            "{show_text}"
+        );
+        assert!(
+            !show_text.contains("waiting on check github.merged"),
+            "{show_text}"
+        );
+        assert_no_blind_unobs_leaks(&show_text);
+    }
+
+    #[test]
+    fn blind_seat_stranded_case_hides_check_args_and_observer_text() {
+        let h = HostHarness::new("host-obs-blind-unobs");
+        setup_blind_unobservable(&h);
+
+        let host_status = case_status(&h, "c-000001");
+        assert_eq!(host_status["kind"], json!("stuck"), "{host_status}");
+        let host_reason = host_status["reason"].as_str().unwrap_or("");
+        assert!(host_reason.contains("secret-arg-c-000002"), "{host_status}");
+        assert!(
+            host_reason.contains("missing PR for out-of-view c-000002"),
+            "{host_status}"
+        );
+
+        let seat = || {
+            let mut cmd = h.telar();
+            cmd.env("TELAR_SEAT", "obs-blind/s-000001");
+            cmd
+        };
+        let blind_json_out = seat().args(["case", "c-000001", "--json"]).assert().code(0);
+        let blind_json = String::from_utf8(blind_json_out.get_output().stdout.clone()).unwrap();
+        let blind_doc: Value = serde_json::from_str(&blind_json).unwrap();
+        assert_eq!(blind_doc["status"]["kind"], json!("stuck"), "{blind_json}");
+        assert_eq!(
+            blind_doc["status"]["reason"],
+            json!("waits on github.merged (unobservable)"),
+            "{blind_json}"
+        );
+        assert_no_blind_unobs_leaks(&blind_json);
+
+        let blind_text_out = seat().args(["case", "c-000001"]).assert().code(0);
+        let blind_text = String::from_utf8(blind_text_out.get_output().stdout.clone()).unwrap();
+        assert!(
+            blind_text.contains("stuck: waits on github.merged (unobservable)"),
+            "{blind_text}"
+        );
+        assert_no_blind_unobs_leaks(&blind_text);
+
+        assert_blind_show_stranded(&h);
     }
 }

@@ -1,0 +1,581 @@
+use super::lib::{Line, Span, Style, duration};
+use crate::doc::{
+    StatusActionableDoc, StatusDoc, StatusInstanceDoc, StatusSinceDoc, StatusStuckDoc,
+    StatusWaitingDoc,
+};
+use crate::layout::Layout;
+
+const GROUP_LABEL_WIDTH: usize = 12;
+
+#[must_use]
+pub fn status(doc: &StatusDoc, _layout: &Layout) -> Vec<Line> {
+    let mut lines = Vec::new();
+    for (idx, inst) in doc.instances.iter().enumerate() {
+        if idx > 0 {
+            lines.push(Vec::new());
+        }
+        render_instance(idx, inst, &mut lines);
+    }
+    if !doc.instances.is_empty() {
+        lines.push(Vec::new());
+    }
+    render_actionable_group("your turn", "/yourTurn", &doc.your_turn, &mut lines);
+    render_stuck_group(&doc.stuck, &mut lines);
+    render_actionable_group("running", "/running", &doc.running, &mut lines);
+    render_waiting_group(&doc.waiting, &mut lines);
+    if let Some(since) = &doc.since {
+        lines.push(Vec::new());
+        lines.push(render_since(since));
+    }
+    if !doc.next.is_empty() {
+        lines.push(Vec::new());
+        lines.push(render_next(&doc.next));
+    }
+    lines
+}
+
+const fn sourced(text: String, style: Style, pointer: String) -> Span {
+    Span {
+        text,
+        style,
+        link: None,
+        source: Some(pointer),
+    }
+}
+
+fn render_instance(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<Line>) {
+    lines.push(instance_header(idx, inst));
+    if !inst.imports.is_empty() {
+        lines.push(instance_imports(idx, &inst.imports));
+    }
+    if let Some(err) = &inst.error {
+        lines.push(vec![
+            Span::gap(2),
+            Span::label("error"),
+            Span::gap(2),
+            sourced(
+                err.code.clone(),
+                Style::State,
+                format!("/instances/{idx}/error/code"),
+            ),
+            Span::label(":"),
+            Span::gap(1),
+            sourced(
+                err.message.clone(),
+                Style::Plain,
+                format!("/instances/{idx}/error/message"),
+            ),
+        ]);
+    }
+    if let Some(hint) = &inst.hint {
+        lines.push(vec![
+            Span::gap(2),
+            Span::label("hint"),
+            Span::gap(2),
+            sourced(hint.clone(), Style::Dim, format!("/instances/{idx}/hint")),
+        ]);
+    }
+    render_instance_checks(idx, inst, lines);
+    render_instance_extras(idx, inst, lines);
+}
+
+fn instance_header(idx: usize, inst: &StatusInstanceDoc) -> Line {
+    let mut spans = vec![
+        sourced(
+            inst.name.clone(),
+            Style::Id,
+            format!("/instances/{idx}/name"),
+        ),
+        Span::gap(1),
+        Span::label("·"),
+        Span::gap(1),
+        Span::label("host"),
+        Span::gap(1),
+        sourced(
+            inst.host.clone(),
+            Style::State,
+            format!("/instances/{idx}/host"),
+        ),
+    ];
+    if let Some(ver) = &inst.telar_version {
+        spans.extend([
+            Span::gap(1),
+            Span::label("·"),
+            Span::gap(1),
+            sourced(
+                ver.clone(),
+                Style::Dim,
+                format!("/instances/{idx}/telarVersion"),
+            ),
+        ]);
+    }
+    if let Some(cli) = &inst.cli_version {
+        spans.extend([
+            Span::gap(1),
+            Span::label("("),
+            Span::label("cli"),
+            Span::gap(1),
+            sourced(
+                cli.clone(),
+                Style::Dim,
+                format!("/instances/{idx}/cliVersion"),
+            ),
+            Span::label(")"),
+        ]);
+    }
+    append_install_and_age(idx, inst, &mut spans);
+    spans
+}
+
+fn append_install_and_age(idx: usize, inst: &StatusInstanceDoc, spans: &mut Line) {
+    if let Some(name) = &inst.install_name {
+        spans.extend([
+            Span::gap(1),
+            Span::label("·"),
+            Span::gap(1),
+            sourced(
+                name.clone(),
+                Style::Plain,
+                format!("/instances/{idx}/installName"),
+            ),
+        ]);
+        if let Some(ver) = &inst.install_version {
+            spans.extend([
+                Span::gap(1),
+                sourced(
+                    ver.clone(),
+                    Style::Dim,
+                    format!("/instances/{idx}/installVersion"),
+                ),
+            ]);
+        }
+    } else if let Some(ver) = &inst.install_version {
+        spans.extend([
+            Span::gap(1),
+            Span::label("·"),
+            Span::gap(1),
+            sourced(
+                ver.clone(),
+                Style::Dim,
+                format!("/instances/{idx}/installVersion"),
+            ),
+        ]);
+    }
+    if let Some(age) = inst.last_pass_age_ms {
+        spans.extend([
+            Span::gap(1),
+            Span::label("·"),
+            Span::gap(1),
+            sourced(
+                duration(age),
+                Style::Dim,
+                format!("/instances/{idx}/lastPassAgeMs"),
+            ),
+            Span::gap(1),
+            Span::label("ago"),
+        ]);
+    }
+}
+
+fn instance_imports(idx: usize, imports: &[String]) -> Line {
+    let mut spans = vec![Span::gap(2), Span::label("imports"), Span::gap(2)];
+    for (imp_idx, imp) in imports.iter().enumerate() {
+        if imp_idx > 0 {
+            spans.extend([Span::label(","), Span::gap(1)]);
+        }
+        spans.push(sourced(
+            imp.clone(),
+            Style::Dim,
+            format!("/instances/{idx}/imports/{imp_idx}"),
+        ));
+    }
+    spans
+}
+
+fn render_instance_checks(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<Line>) {
+    let Some(checks) = &inst.checks else {
+        return;
+    };
+    for (c_idx, chk) in checks.iter().enumerate() {
+        let mut spans = vec![
+            Span::gap(2),
+            Span::label("check"),
+            Span::gap(2),
+            sourced(
+                chk.name.clone(),
+                Style::Plain,
+                format!("/instances/{idx}/checks/{c_idx}/name"),
+            ),
+            Span::gap(1),
+            Span::label(if chk.ok { "ok" } else { "fail" }),
+        ];
+        if let Some(detail) = &chk.detail {
+            spans.extend([
+                Span::gap(1),
+                sourced(
+                    detail.clone(),
+                    Style::Dim,
+                    format!("/instances/{idx}/checks/{c_idx}/detail"),
+                ),
+            ]);
+        }
+        lines.push(spans);
+    }
+}
+
+fn render_instance_extras(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<Line>) {
+    render_unobservable(idx, inst, lines);
+    render_check_errors(idx, inst, lines);
+    render_seat_key_errors(idx, inst, lines);
+    render_pinned(idx, inst, lines);
+    render_rotated(idx, inst, lines);
+}
+
+fn render_unobservable(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<Line>) {
+    for (u_idx, item) in inst.unobservable.iter().enumerate() {
+        lines.push(vec![
+            Span::gap(2),
+            Span::label("unobservable"),
+            Span::gap(2),
+            sourced(
+                item.check.clone(),
+                Style::Plain,
+                format!("/instances/{idx}/unobservable/{u_idx}/check"),
+            ),
+            Span::label(":"),
+            Span::gap(1),
+            sourced(
+                item.why.clone(),
+                Style::Dim,
+                format!("/instances/{idx}/unobservable/{u_idx}/why"),
+            ),
+        ]);
+    }
+}
+
+fn render_check_errors(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<Line>) {
+    for (e_idx, item) in inst.check_errors.iter().enumerate() {
+        lines.push(vec![
+            Span::gap(2),
+            Span::label("check error"),
+            Span::gap(2),
+            sourced(
+                item.check.clone(),
+                Style::Plain,
+                format!("/instances/{idx}/checkErrors/{e_idx}/check"),
+            ),
+            Span::gap(1),
+            sourced(
+                item.code.clone(),
+                Style::State,
+                format!("/instances/{idx}/checkErrors/{e_idx}/code"),
+            ),
+            Span::label(":"),
+            Span::gap(1),
+            sourced(
+                item.message.clone(),
+                Style::Dim,
+                format!("/instances/{idx}/checkErrors/{e_idx}/message"),
+            ),
+        ]);
+    }
+}
+
+fn render_seat_key_errors(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<Line>) {
+    for (s_idx, item) in inst.seat_key_errors.iter().enumerate() {
+        lines.push(vec![
+            Span::gap(2),
+            Span::label("seat error"),
+            Span::gap(2),
+            sourced(
+                item.role.clone(),
+                Style::Plain,
+                format!("/instances/{idx}/seatKeyErrors/{s_idx}/role"),
+            ),
+            Span::gap(1),
+            sourced(
+                item.case.clone(),
+                Style::Id,
+                format!("/instances/{idx}/seatKeyErrors/{s_idx}/case"),
+            ),
+            Span::gap(1),
+            sourced(
+                item.code.clone(),
+                Style::State,
+                format!("/instances/{idx}/seatKeyErrors/{s_idx}/code"),
+            ),
+            Span::label(":"),
+            Span::gap(1),
+            sourced(
+                item.message.clone(),
+                Style::Dim,
+                format!("/instances/{idx}/seatKeyErrors/{s_idx}/message"),
+            ),
+        ]);
+    }
+}
+
+fn render_pinned(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<Line>) {
+    for (p_idx, item) in inst.pinned.iter().enumerate() {
+        let short_ver: String = item.version.chars().take(12).collect();
+        lines.push(vec![
+            Span::gap(2),
+            Span::label("pinned"),
+            Span::gap(2),
+            sourced(
+                item.case.clone(),
+                Style::Id,
+                format!("/instances/{idx}/pinned/{p_idx}/case"),
+            ),
+            Span::gap(1),
+            sourced(
+                item.protocol.clone(),
+                Style::Plain,
+                format!("/instances/{idx}/pinned/{p_idx}/protocol"),
+            ),
+            Span::gap(1),
+            sourced(
+                item.state.clone(),
+                Style::State,
+                format!("/instances/{idx}/pinned/{p_idx}/state"),
+            ),
+            Span::gap(1),
+            sourced(
+                short_ver,
+                Style::Dim,
+                format!("/instances/{idx}/pinned/{p_idx}/version"),
+            ),
+            Span::gap(1),
+            sourced(
+                item.why.clone(),
+                Style::Dim,
+                format!("/instances/{idx}/pinned/{p_idx}/why"),
+            ),
+        ]);
+    }
+}
+
+fn render_rotated(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<Line>) {
+    for (r_idx, item) in inst.rotated_seats.iter().enumerate() {
+        let mut spans = vec![
+            Span::gap(2),
+            Span::label("rotated"),
+            Span::gap(2),
+            sourced(
+                item.role.clone(),
+                Style::Plain,
+                format!("/instances/{idx}/rotatedSeats/{r_idx}/role"),
+            ),
+        ];
+        if let Some(case) = &item.case {
+            spans.extend([
+                Span::gap(1),
+                sourced(
+                    case.clone(),
+                    Style::Id,
+                    format!("/instances/{idx}/rotatedSeats/{r_idx}/case"),
+                ),
+            ]);
+        }
+        spans.extend([
+            Span::gap(1),
+            sourced(
+                item.rotations.to_string(),
+                Style::Dim,
+                format!("/instances/{idx}/rotatedSeats/{r_idx}/rotations"),
+            ),
+            Span::gap(1),
+            Span::label("rotations"),
+        ]);
+        lines.push(spans);
+    }
+}
+
+fn empty_group_line(label: &str) -> Line {
+    vec![
+        Span::label(label),
+        Span::gap(GROUP_LABEL_WIDTH.saturating_sub(label.len()).max(2)),
+        Span::label("nothing"),
+    ]
+}
+
+fn push_case_id_spans(instance: Option<&str>, case: &str, ptr_base: &str, spans: &mut Line) {
+    if let Some(inst) = instance {
+        spans.push(sourced(
+            inst.to_owned(),
+            Style::Id,
+            format!("{ptr_base}/instance"),
+        ));
+        spans.push(Span::label("/"));
+    }
+    spans.push(sourced(
+        case.to_owned(),
+        Style::Id,
+        format!("{ptr_base}/case"),
+    ));
+}
+
+fn render_actionable_group(
+    label: &str,
+    ptr_root: &str,
+    items: &[StatusActionableDoc],
+    lines: &mut Vec<Line>,
+) {
+    if items.is_empty() {
+        lines.push(empty_group_line(label));
+        return;
+    }
+    lines.push(vec![Span::label(label)]);
+    for (idx, item) in items.iter().enumerate() {
+        let base = format!("{ptr_root}/{idx}");
+        let mut spans = vec![Span::gap(2)];
+        push_case_id_spans(item.instance.as_deref(), &item.case, &base, &mut spans);
+        spans.extend([
+            Span::gap(2),
+            sourced(item.title.clone(), Style::Plain, format!("{base}/title")),
+            Span::gap(2),
+            sourced(item.state.clone(), Style::State, format!("{base}/state")),
+            Span::gap(1),
+            Span::label("·"),
+            Span::gap(1),
+        ]);
+        for (r_idx, role) in item.roles.iter().enumerate() {
+            if r_idx > 0 {
+                spans.extend([Span::label(","), Span::gap(1)]);
+            }
+            spans.push(sourced(
+                role.clone(),
+                Style::Plain,
+                format!("{base}/roles/{r_idx}"),
+            ));
+        }
+        spans.extend([
+            Span::gap(1),
+            Span::label("·"),
+            Span::gap(1),
+            sourced(duration(item.age_ms), Style::Dim, format!("{base}/ageMs")),
+        ]);
+        lines.push(spans);
+    }
+}
+
+fn render_stuck_group(items: &[StatusStuckDoc], lines: &mut Vec<Line>) {
+    if items.is_empty() {
+        lines.push(empty_group_line("stuck"));
+        return;
+    }
+    lines.push(vec![Span::label("stuck")]);
+    for (idx, item) in items.iter().enumerate() {
+        let base = format!("/stuck/{idx}");
+        let mut spans = vec![Span::gap(2)];
+        push_case_id_spans(item.instance.as_deref(), &item.case, &base, &mut spans);
+        spans.extend([
+            Span::gap(2),
+            sourced(item.title.clone(), Style::Plain, format!("{base}/title")),
+            Span::gap(2),
+            sourced(item.state.clone(), Style::State, format!("{base}/state")),
+        ]);
+        if let Some(role) = &item.role {
+            spans.extend([
+                Span::gap(1),
+                Span::label("·"),
+                Span::gap(1),
+                sourced(role.clone(), Style::Plain, format!("{base}/role")),
+            ]);
+        }
+        spans.extend([
+            Span::gap(1),
+            Span::label("·"),
+            Span::gap(1),
+            sourced(item.reason.clone(), Style::Plain, format!("{base}/reason")),
+            Span::gap(1),
+            Span::label("·"),
+            Span::gap(1),
+            sourced(duration(item.age_ms), Style::Dim, format!("{base}/ageMs")),
+        ]);
+        lines.push(spans);
+        if let Some(reply) = &item.last_reply {
+            lines.push(vec![
+                Span::gap(4),
+                Span::label("last reply:"),
+                Span::gap(1),
+                sourced(reply.clone(), Style::Dim, format!("{base}/lastReply")),
+            ]);
+        }
+    }
+}
+
+fn render_waiting_group(items: &[StatusWaitingDoc], lines: &mut Vec<Line>) {
+    if items.is_empty() {
+        lines.push(empty_group_line("waiting"));
+        return;
+    }
+    lines.push(vec![Span::label("waiting")]);
+    for (idx, item) in items.iter().enumerate() {
+        let base = format!("/waiting/{idx}");
+        let mut spans = vec![Span::gap(2)];
+        push_case_id_spans(item.instance.as_deref(), &item.case, &base, &mut spans);
+        spans.extend([
+            Span::gap(2),
+            sourced(item.title.clone(), Style::Plain, format!("{base}/title")),
+            Span::gap(2),
+            sourced(
+                item.missing.clone(),
+                Style::Plain,
+                format!("{base}/missing"),
+            ),
+            Span::gap(1),
+            Span::label("·"),
+            Span::gap(1),
+            sourced(duration(item.age_ms), Style::Dim, format!("{base}/ageMs")),
+        ]);
+        lines.push(spans);
+    }
+}
+
+fn render_since(since: &StatusSinceDoc) -> Line {
+    vec![
+        Span::label("since"),
+        Span::gap(1),
+        sourced(since.raw.clone(), Style::Dim, String::from("/since/raw")),
+        Span::gap(2),
+        Span::label("opened"),
+        Span::gap(1),
+        sourced(
+            since.opened.to_string(),
+            Style::Plain,
+            String::from("/since/opened"),
+        ),
+        Span::gap(1),
+        Span::label("·"),
+        Span::gap(1),
+        Span::label("closed"),
+        Span::gap(1),
+        sourced(
+            since.closed.to_string(),
+            Style::Plain,
+            String::from("/since/closed"),
+        ),
+        Span::gap(1),
+        Span::label("·"),
+        Span::gap(1),
+        Span::label("cancelled"),
+        Span::gap(1),
+        sourced(
+            since.cancelled.to_string(),
+            Style::Plain,
+            String::from("/since/cancelled"),
+        ),
+    ]
+}
+
+fn render_next(next: &[String]) -> Line {
+    let mut spans = vec![Span::label("next:"), Span::gap(1)];
+    for (idx, cmd) in next.iter().enumerate() {
+        if idx > 0 {
+            spans.extend([Span::gap(1), Span::label("·"), Span::gap(1)]);
+        }
+        spans.push(sourced(cmd.clone(), Style::Dim, format!("/next/{idx}")));
+    }
+    spans
+}

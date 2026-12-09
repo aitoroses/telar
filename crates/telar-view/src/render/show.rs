@@ -3,6 +3,7 @@ use super::view as render_view;
 use crate::build::ShowMode;
 use crate::doc::{
     ShowBriefFieldDoc, ShowDebtDoc, ShowDoc, ShowMessageDoc, ShowOptionalStepDoc, ShowSeatDoc,
+    ShowWaitingDoc,
 };
 use crate::layout::Layout;
 use serde_json::Value;
@@ -10,6 +11,7 @@ use telar_core::world::TimestampMs;
 
 const LABEL_WIDTH: usize = 13;
 const OPTIONAL_COMPACT_LIMIT: usize = 10;
+const WAITING_COMPACT_LIMIT: usize = 10;
 const META_LIST_COMPACT_LIMIT: usize = 24;
 const DEBT_FIELD_BUDGET_CHARS: usize = 3_600;
 const FIELD_COMPACT_MAX_CHARS: usize = 240;
@@ -78,6 +80,10 @@ pub fn show(doc: &ShowDoc, layout: &Layout, mode: ShowMode) -> Vec<Line> {
     let is_empty = doc.debts.is_empty() && doc.unread.is_empty();
     if is_empty && mode == ShowMode::Compact {
         lines.push(empty_line(doc, mode));
+        if !doc.waiting.is_empty() {
+            lines.push(Vec::new());
+            render_waiting(&doc.waiting, ShowMode::Compact, &mut lines);
+        }
         if !doc.optional_steps.is_empty() {
             lines.push(Vec::new());
             render_optional_steps(&doc.optional_steps, ShowMode::Compact, &mut lines);
@@ -87,18 +93,29 @@ pub fn show(doc: &ShowDoc, layout: &Layout, mode: ShowMode) -> Vec<Line> {
     lines.push(seat_header_line(&doc.seat, &doc.instance, mode));
     if is_empty {
         lines.push(empty_line(doc, mode));
-    }
-    for (idx, debt) in doc.debts.iter().enumerate() {
+    } else {
         lines.push(Vec::new());
-        render_debt(idx, debt, layout, mode, &mut lines);
+        lines.push(vec![Span::label("your turn")]);
+        for (idx, debt) in doc.debts.iter().enumerate() {
+            if idx > 0 {
+                lines.push(Vec::new());
+            }
+            render_debt(idx, debt, layout, mode, &mut lines);
+        }
+        if !doc.unread.is_empty() {
+            if !doc.debts.is_empty() {
+                lines.push(Vec::new());
+            }
+            render_unread(&doc.unread, mode, &mut lines);
+        }
+    }
+    if !doc.waiting.is_empty() {
+        lines.push(Vec::new());
+        render_waiting(&doc.waiting, mode, &mut lines);
     }
     if !doc.optional_steps.is_empty() {
         lines.push(Vec::new());
         render_optional_steps(&doc.optional_steps, mode, &mut lines);
-    }
-    if !doc.unread.is_empty() {
-        lines.push(Vec::new());
-        render_unread(&doc.unread, mode, &mut lines);
     }
     render_full_tail(doc, mode, &mut lines);
     lines
@@ -771,7 +788,82 @@ fn render_debt_guide(debt_idx: usize, debt: &ShowDebtDoc, mode: ShowMode, lines:
     }
 }
 
+fn render_waiting(waiting: &[ShowWaitingDoc], mode: ShowMode, lines: &mut Vec<Line>) {
+    let stuck: Vec<(usize, &ShowWaitingDoc)> = waiting
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.stuck)
+        .collect();
+    let normal: Vec<(usize, &ShowWaitingDoc)> = waiting
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| !item.stuck)
+        .collect();
+    if !stuck.is_empty() {
+        render_waiting_group("stuck", "more stuck cases:", &stuck, mode, lines);
+    }
+    if !normal.is_empty() {
+        if !stuck.is_empty() {
+            lines.push(Vec::new());
+        }
+        render_waiting_group(
+            "waiting (do nothing; you will be woken)",
+            "more waiting cases:",
+            &normal,
+            mode,
+            lines,
+        );
+    }
+}
+
+fn render_waiting_group(
+    heading: &str,
+    more_label: &str,
+    items: &[(usize, &ShowWaitingDoc)],
+    mode: ShowMode,
+    lines: &mut Vec<Line>,
+) {
+    lines.push(vec![Span::label(heading)]);
+    let limit = if mode == ShowMode::Full {
+        items.len()
+    } else {
+        items.len().min(WAITING_COMPACT_LIMIT)
+    };
+    for &(idx, item) in items.iter().take(limit) {
+        lines.push(vec![
+            Span::gap(2),
+            sourced(item.case.clone(), Style::Id, format!("/waiting/{idx}/case")),
+            Span::gap(2),
+            sourced(
+                format_compact_meta(&item.title, mode),
+                Style::Plain,
+                format!("/waiting/{idx}/title"),
+            ),
+            Span::gap(2),
+            sourced(
+                format_compact_meta(&item.missing, mode),
+                Style::Dim,
+                format!("/waiting/{idx}/missing"),
+            ),
+        ]);
+    }
+    if items.len() > limit {
+        let omitted = items.len().saturating_sub(limit);
+        lines.push(vec![
+            Span::gap(2),
+            Span::label("…"),
+            Span::gap(1),
+            sourced(omitted.to_string(), Style::Dim, String::from("/waiting")),
+            Span::gap(1),
+            Span::label(more_label),
+            Span::gap(1),
+            Span::label("telar show --full"),
+        ]);
+    }
+}
+
 fn render_optional_steps(steps: &[ShowOptionalStepDoc], mode: ShowMode, lines: &mut Vec<Line>) {
+    lines.push(vec![Span::label("you can also")]);
     let limit = if mode == ShowMode::Full {
         steps.len()
     } else {

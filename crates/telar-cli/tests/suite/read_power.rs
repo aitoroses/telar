@@ -303,7 +303,8 @@ mod tests {
         let out = w.telar().args(["host", "--once"]).assert().code(0);
         let stderr = String::from_utf8_lossy(&out.get_output().stderr);
         assert!(stderr.is_empty(), "unexpected host stderr: {stderr}");
-        assert_eq!(w.status()["awaitedChecks"], serde_json::json!([]));
+        assert_eq!(w.status()["waiting"], serde_json::json!([]));
+        assert_eq!(w.status()["stuck"], serde_json::json!([]));
         w.telar().arg("replay").assert().code(0);
     }
 

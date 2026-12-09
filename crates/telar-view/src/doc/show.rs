@@ -12,6 +12,7 @@ pub struct ShowDoc {
     pub digest: String,
     pub seat: ShowSeatDoc,
     pub debts: Vec<ShowDebtDoc>,
+    pub waiting: Vec<ShowWaitingDoc>,
     pub optional_steps: Vec<ShowOptionalStepDoc>,
     pub unread: Vec<ShowMessageDoc>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -33,6 +34,9 @@ impl ShowDoc {
         "/debts/*/waiting",
         "/debts/*/fields/*/escapeCommand",
         "/debts/*/guideBytes",
+        "/waiting/*/protocol",
+        "/waiting/*/state",
+        "/waiting/*/stuck",
         "/optionalSteps/*/protocol",
         "/optionalSteps/*/state",
         "/optionalSteps/*/to",
@@ -44,6 +48,10 @@ impl ShowDoc {
     ];
     pub const LABELS: &'static [&'static str] = &[
         "you",
+        "your turn",
+        "stuck",
+        "waiting (do nothing; you will be woken)",
+        "you can also",
         "owe",
         "optional",
         "unread",
@@ -74,7 +82,21 @@ impl ShowDoc {
         "bytes",
         "…",
         "more optional steps:",
+        "more stuck cases:",
+        "more waiting cases:",
     ];
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowWaitingDoc {
+    pub case: String,
+    pub protocol: String,
+    pub state: String,
+    pub title: String,
+    pub missing: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stuck: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

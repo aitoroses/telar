@@ -1,0 +1,424 @@
+use super::lib::iso;
+use crate::doc::{
+    CasesScope, StatusActionableDoc, StatusCheckDoc, StatusCheckErrorDoc, StatusDoc,
+    StatusErrorDoc, StatusInstanceDoc, StatusPinnedDoc, StatusRotatedDoc, StatusSeatKeyErrorDoc,
+    StatusSinceDoc, StatusStuckDoc, StatusUnobservableDoc, StatusWaitingDoc,
+};
+use std::collections::BTreeSet;
+use telar_core::case::{CaseSnapshot, MissingNeed, ReplayedWorld};
+use telar_core::protocol::{CaseId, NonEmptyString, ProtocolName};
+use telar_core::trail::WaitTarget;
+use telar_core::world::TimestampMs;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusCaseKind {
+    YourTurn {
+        roles: Vec<String>,
+    },
+    Running {
+        roles: Vec<String>,
+    },
+    Waiting {
+        missing: String,
+    },
+    Stuck {
+        role: Option<String>,
+        reason: String,
+        last_reply: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusCaseInput {
+    pub case: String,
+    pub instance: String,
+    pub protocol: String,
+    pub state: String,
+    pub title: String,
+    pub since_ms: TimestampMs,
+    pub kind: StatusCaseKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusInstanceInput {
+    pub name: String,
+    pub host: String,
+    pub telar_version: Option<String>,
+    pub cli_version: Option<String>,
+    pub install_name: Option<String>,
+    pub install_version: Option<String>,
+    pub imports: Vec<String>,
+    pub last_pass_at: Option<i64>,
+    pub hint: Option<String>,
+    pub error: Option<StatusErrorDoc>,
+    pub unobservable: Vec<StatusUnobservableDoc>,
+    pub check_errors: Vec<StatusCheckErrorDoc>,
+    pub seat_key_errors: Vec<StatusSeatKeyErrorDoc>,
+    pub pinned: Vec<StatusPinnedDoc>,
+    pub rotated_seats: Vec<StatusRotatedDoc>,
+    pub checks: Option<Vec<StatusCheckDoc>>,
+    pub cases: Vec<StatusCaseInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusSinceInput {
+    pub raw: String,
+    pub cutoff: TimestampMs,
+    pub opened: usize,
+    pub closed: usize,
+    pub cancelled: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusInputs {
+    pub multi_instance: bool,
+    pub instances: Vec<StatusInstanceInput>,
+    pub since: Option<StatusSinceInput>,
+    pub now: TimestampMs,
+}
+
+#[must_use]
+pub fn format_missing_need(missing: &MissingNeed, world: Option<&ReplayedWorld>) -> String {
+    format_missing_need_scoped(missing, world, None)
+}
+
+#[must_use]
+pub fn format_missing_need_scoped(
+    missing: &MissingNeed,
+    world: Option<&ReplayedWorld>,
+    visible: Option<&BTreeSet<CaseId>>,
+) -> String {
+    let lookup = |id: &CaseId| {
+        if visible.is_some_and(|set| !set.contains(id)) {
+            return None;
+        }
+        world.and_then(|w| w.cases().get(id))
+    };
+    format_missing_need_inner(missing, &lookup, visible)
+}
+
+#[must_use]
+pub fn format_missing_need_with<'a>(
+    missing: &MissingNeed,
+    lookup: impl Fn(&CaseId) -> Option<&'a CaseSnapshot>,
+) -> String {
+    format_missing_need_inner(missing, &lookup, None)
+}
+
+fn format_missing_need_inner<'a>(
+    missing: &MissingNeed,
+    lookup: &impl Fn(&CaseId) -> Option<&'a CaseSnapshot>,
+    visible: Option<&BTreeSet<CaseId>>,
+) -> String {
+    match missing {
+        MissingNeed::CaseWait { targets, reason } => {
+            format_case_wait(targets, reason.as_ref(), lookup, visible)
+        }
+        MissingNeed::CasesEnded { field, pending } => {
+            format_cases_ended(field.as_str(), pending, lookup, visible)
+        }
+        MissingNeed::Slot { slot, used, limit } => limit.map_or_else(
+            || format!("waiting for slot {slot} ({used})"),
+            |lim| format!("waiting for slot {slot} ({used}/{})", lim.get()),
+        ),
+        MissingNeed::Children { protocol, open } => {
+            format_children_need(protocol.as_ref(), open, visible)
+        }
+        MissingNeed::Check {
+            check,
+            expect,
+            failed,
+        } => {
+            if *failed {
+                format!("waiting on check {check} (failed)")
+            } else if !*expect {
+                format!("waiting on check {check} == false")
+            } else {
+                format!("waiting on check {check}")
+            }
+        }
+        MissingNeed::Parent { detail } => format!("waiting on parent ({detail})"),
+        MissingNeed::Deadline { message, at } => {
+            format!("waiting on deadline {} ({message})", iso(*at))
+        }
+        MissingNeed::BoundReached { step } => format!("waiting on bound {step}"),
+        MissingNeed::Authorization { detail } => format!("waiting on authorization {detail}"),
+        MissingNeed::Message { message_kind } => format!("waiting on message {message_kind}"),
+        MissingNeed::NoExit => String::from("no outgoing step"),
+    }
+}
+
+fn format_case_ref<'a>(
+    id: &CaseId,
+    lookup: &impl Fn(&CaseId) -> Option<&'a CaseSnapshot>,
+) -> String {
+    lookup(id).map_or_else(
+        || id.as_str().to_owned(),
+        |snap| format!("{id} ({})", snap.state()),
+    )
+}
+
+fn join_with_hidden_cases(mut items: Vec<String>, hidden: usize) -> String {
+    if hidden == 0 {
+        return items.join(", ");
+    }
+    let hidden_label = if items.is_empty() {
+        if hidden == 1 {
+            String::from("1 case")
+        } else {
+            format!("{hidden} cases")
+        }
+    } else if hidden == 1 {
+        String::from("1 other case")
+    } else {
+        format!("{hidden} other cases")
+    };
+    items.push(hidden_label);
+    items.join(", ")
+}
+
+fn format_case_wait<'a>(
+    targets: &[WaitTarget],
+    reason: Option<&NonEmptyString>,
+    lookup: &impl Fn(&CaseId) -> Option<&'a CaseSnapshot>,
+    visible: Option<&BTreeSet<CaseId>>,
+) -> String {
+    let mut list = Vec::new();
+    let mut hidden: usize = 0;
+    for target in targets {
+        match target {
+            WaitTarget::Case { case_id } => {
+                if visible.is_some_and(|set| !set.contains(case_id)) {
+                    hidden = hidden.saturating_add(1);
+                } else {
+                    list.push(format_case_ref(case_id, lookup));
+                }
+            }
+            WaitTarget::Check { check, .. } => list.push(format!("check {check}")),
+        }
+    }
+    let joined = join_with_hidden_cases(list, hidden);
+    reason.map_or_else(
+        || format!("waiting on {joined}"),
+        |r| format!("waiting on {joined}: {r}"),
+    )
+}
+
+fn format_cases_ended<'a>(
+    field: &str,
+    pending: &[CaseId],
+    lookup: &impl Fn(&CaseId) -> Option<&'a CaseSnapshot>,
+    visible: Option<&BTreeSet<CaseId>>,
+) -> String {
+    if pending.is_empty() {
+        return format!("waiting on {field}");
+    }
+    let mut list = Vec::new();
+    let mut hidden: usize = 0;
+    for id in pending {
+        if visible.is_some_and(|set| !set.contains(id)) {
+            hidden = hidden.saturating_add(1);
+        } else {
+            list.push(format_case_ref(id, lookup));
+        }
+    }
+    format!("waiting on {}", join_with_hidden_cases(list, hidden))
+}
+
+fn format_children_need(
+    protocol: Option<&ProtocolName>,
+    open: &[CaseId],
+    visible: Option<&BTreeSet<CaseId>>,
+) -> String {
+    let mut ids = Vec::new();
+    let mut hidden: usize = 0;
+    for id in open {
+        if visible.is_some_and(|set| !set.contains(id)) {
+            hidden = hidden.saturating_add(1);
+        } else {
+            ids.push(id.as_str());
+        }
+    }
+    match (protocol, ids.is_empty(), hidden) {
+        (Some(proto), true, 0) => format!("waiting on child {proto}"),
+        (Some(proto), true, 1) => format!("waiting on 1 child {proto}"),
+        (Some(proto), true, n) => format!("waiting on {n} child {proto} cases"),
+        (Some(proto), false, 0) => format!("waiting on child {proto} ({})", ids.join(", ")),
+        (Some(proto), false, n) => {
+            format!("waiting on child {proto} ({}, +{n} other)", ids.join(", "))
+        }
+        (None, true, 0) => String::from("waiting on children"),
+        (None, true, 1) => String::from("waiting on 1 child"),
+        (None, true, n) => format!("waiting on {n} children"),
+        (None, false, 0) => format!("waiting on children ({})", ids.join(", ")),
+        (None, false, n) => format!("waiting on children ({}, +{n} other)", ids.join(", ")),
+    }
+}
+
+#[must_use]
+pub fn status(inputs: &StatusInputs) -> StatusDoc {
+    let mut instances = Vec::with_capacity(inputs.instances.len());
+    let mut your_turn = Vec::new();
+    let mut stuck = Vec::new();
+    let mut running = Vec::new();
+    let mut waiting = Vec::new();
+    let scope = if inputs.multi_instance {
+        CasesScope::Multi
+    } else {
+        CasesScope::Single
+    };
+    for inst in &inputs.instances {
+        instances.push(build_instance_doc(inst, inputs.now));
+        for item in &inst.cases {
+            push_case(
+                item,
+                scope,
+                inputs.now,
+                (&mut your_turn, &mut stuck, &mut running, &mut waiting),
+            );
+        }
+    }
+    sort_status_groups(&mut your_turn, &mut stuck, &mut running, &mut waiting);
+    let since = inputs.since.as_ref().map(|s| StatusSinceDoc {
+        raw: s.raw.clone(),
+        cutoff: iso(s.cutoff),
+        opened: s.opened,
+        closed: s.closed,
+        cancelled: s.cancelled,
+    });
+    StatusDoc {
+        format: StatusDoc::FORMAT,
+        multi_instance: inputs.multi_instance,
+        instances,
+        your_turn,
+        stuck,
+        running,
+        waiting,
+        since,
+        next: vec![String::from("telar case <id>")],
+    }
+}
+
+fn build_instance_doc(inst: &StatusInstanceInput, now: TimestampMs) -> StatusInstanceDoc {
+    let last_pass_age_ms = inst
+        .last_pass_at
+        .map(|at| now.as_i64().saturating_sub(at).max(0));
+    StatusInstanceDoc {
+        name: inst.name.clone(),
+        host: inst.host.clone(),
+        telar_version: inst.telar_version.clone(),
+        cli_version: inst.cli_version.clone(),
+        install_name: inst.install_name.clone(),
+        install_version: inst.install_version.clone(),
+        imports: inst.imports.clone(),
+        last_pass_at: inst.last_pass_at,
+        last_pass_age_ms,
+        hint: inst.hint.clone(),
+        error: inst.error.clone(),
+        unobservable: inst.unobservable.clone(),
+        check_errors: inst.check_errors.clone(),
+        seat_key_errors: inst.seat_key_errors.clone(),
+        pinned: inst.pinned.clone(),
+        rotated_seats: inst.rotated_seats.clone(),
+        checks: inst.checks.clone(),
+    }
+}
+
+type StatusGroups<'a> = (
+    &'a mut Vec<StatusActionableDoc>,
+    &'a mut Vec<StatusStuckDoc>,
+    &'a mut Vec<StatusActionableDoc>,
+    &'a mut Vec<StatusWaitingDoc>,
+);
+
+fn actionable_doc(
+    item: &StatusCaseInput,
+    instance: Option<String>,
+    roles: &[String],
+    (since_ms, age_ms): (i64, i64),
+) -> StatusActionableDoc {
+    StatusActionableDoc {
+        case: item.case.clone(),
+        instance,
+        protocol: item.protocol.clone(),
+        state: item.state.clone(),
+        title: item.title.clone(),
+        roles: roles.to_vec(),
+        since_ms,
+        age_ms,
+    }
+}
+
+fn push_case(
+    item: &StatusCaseInput,
+    scope: CasesScope,
+    now: TimestampMs,
+    groups: StatusGroups<'_>,
+) {
+    let (your_turn, stuck, running, waiting) = groups;
+    let instance = scope.is_multi().then(|| item.instance.clone());
+    let since_ms = item.since_ms.as_i64();
+    let age_ms = now.as_i64().saturating_sub(since_ms).max(0);
+    match &item.kind {
+        StatusCaseKind::YourTurn { roles } => {
+            your_turn.push(actionable_doc(item, instance, roles, (since_ms, age_ms)));
+        }
+        StatusCaseKind::Running { roles } => {
+            running.push(actionable_doc(item, instance, roles, (since_ms, age_ms)));
+        }
+        StatusCaseKind::Waiting { missing } => waiting.push(StatusWaitingDoc {
+            case: item.case.clone(),
+            instance,
+            protocol: item.protocol.clone(),
+            state: item.state.clone(),
+            title: item.title.clone(),
+            missing: missing.clone(),
+            since_ms,
+            age_ms,
+        }),
+        StatusCaseKind::Stuck {
+            role,
+            reason,
+            last_reply,
+        } => stuck.push(StatusStuckDoc {
+            case: item.case.clone(),
+            instance,
+            protocol: item.protocol.clone(),
+            state: item.state.clone(),
+            title: item.title.clone(),
+            role: role.clone(),
+            reason: reason.clone(),
+            last_reply: last_reply.clone(),
+            since_ms,
+            age_ms,
+        }),
+    }
+}
+
+fn sort_status_groups(
+    your_turn: &mut [StatusActionableDoc],
+    stuck: &mut [StatusStuckDoc],
+    running: &mut [StatusActionableDoc],
+    waiting: &mut [StatusWaitingDoc],
+) {
+    your_turn.sort_by(|a, b| {
+        a.instance
+            .cmp(&b.instance)
+            .then_with(|| a.case.cmp(&b.case))
+    });
+    stuck.sort_by(|a, b| {
+        a.instance
+            .cmp(&b.instance)
+            .then_with(|| a.case.cmp(&b.case))
+    });
+    running.sort_by(|a, b| {
+        a.instance
+            .cmp(&b.instance)
+            .then_with(|| a.case.cmp(&b.case))
+    });
+    waiting.sort_by(|a, b| {
+        a.instance
+            .cmp(&b.instance)
+            .then_with(|| a.case.cmp(&b.case))
+    });
+}

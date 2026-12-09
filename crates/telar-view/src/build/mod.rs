@@ -1,6 +1,7 @@
 mod cases;
 mod lib;
 mod show;
+mod status;
 mod view;
 
 pub use self::cases::{
@@ -9,7 +10,12 @@ pub use self::cases::{
 };
 pub use self::lib::{
     CaseInputs, ChildCase, DataMode, Owed, StoryMode, ViewScope, case, case_inputs,
-    case_inputs_scoped, case_title, case_with_data, fallback_title, iso, story,
+    case_inputs_scoped, case_title, case_title_with_spec, case_with_data, fallback_title, iso,
+    story,
 };
 pub use self::show::{ShowInputs, ShowMode, show};
+pub use self::status::{
+    StatusCaseInput, StatusCaseKind, StatusInputs, StatusInstanceInput, StatusSinceInput,
+    format_missing_need, format_missing_need_scoped, format_missing_need_with, status,
+};
 pub use self::view::{InstanceViewRows, ViewBuildError, ViewFilter, ViewInputs, view};

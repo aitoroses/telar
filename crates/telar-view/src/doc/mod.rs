@@ -1,15 +1,21 @@
 mod lib;
 mod show;
+mod status;
 mod view;
 
 pub use self::lib::{
-    CaseDoc, CasesDoc, CasesRow, CasesScope, Child, CostDoc, FoldedChildren, InstanceCount, Link,
-    NextNeedDoc, NextStepDoc, OverflowMarker, Repeat, SkippedInstance, SpecDoc, SpecMove,
-    StateTime, StoryDoc, StoryEvent, Waiting,
+    CaseDoc, CaseStatusDoc, CasesDoc, CasesRow, CasesScope, Child, CostDoc, FoldedChildren,
+    InstanceCount, Link, NextNeedDoc, NextStepDoc, OverflowMarker, Repeat, SkippedInstance,
+    SpecDoc, SpecMove, StateTime, StoryDoc, StoryEvent, Waiting,
 };
 pub use self::show::{
     ShowBindingDoc, ShowBriefFieldDoc, ShowCaseDoc, ShowDebtDoc, ShowDoc, ShowMessageDoc,
-    ShowOptionalStepDoc, ShowSeatDoc, ShowSeatLabelDoc,
+    ShowOptionalStepDoc, ShowSeatDoc, ShowSeatLabelDoc, ShowWaitingDoc,
+};
+pub use self::status::{
+    StatusActionableDoc, StatusCheckDoc, StatusCheckErrorDoc, StatusDoc, StatusErrorDoc,
+    StatusInstanceDoc, StatusPinnedDoc, StatusRotatedDoc, StatusSeatKeyErrorDoc, StatusSinceDoc,
+    StatusStuckDoc, StatusUnobservableDoc, StatusWaitingDoc,
 };
 pub use self::view::{
     ColumnRole, ScalarColumnRole, ViewArgMeta, ViewCompletes, ViewDoc, ViewMeta, format_view_cmd,

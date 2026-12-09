@@ -10,7 +10,12 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command as StdCommand, Stdio};
     use std::time::Duration;
+    use telar_core::case::Engine;
+    use telar_core::protocol::ValidatorRegistry;
+    use telar_core::world::{GrantIssuer, ManualClock, NoEvaluators, PowerKind, TimestampMs};
+    use telar_powers::files::FilesPower;
     use telar_scratch::{Scratch, scratch, wait_until};
+    use telar_store::sqlite::SqliteTrailStore;
 
     struct Fleet {
         root: Scratch,
@@ -271,7 +276,7 @@ export default installation.config({{
             .as_array()
             .unwrap()
             .iter()
-            .find(|i| i["instance"] == name)
+            .find(|i| i.get("name").or_else(|| i.get("instance")) == Some(&json!(name)))
             .unwrap()
             .clone()
     }
@@ -281,8 +286,8 @@ export default installation.config({{
         st["instances"]
             .as_array()?
             .iter()
-            .find(|i| i["instance"] == name)
-            .and_then(|i| i["hostStatus"].as_str())
+            .find(|i| i["name"] == name)
+            .and_then(|i| i["host"].as_str())
             .map(ToOwned::to_owned)
     }
 
@@ -298,16 +303,54 @@ export default installation.config({{
         }
     }
 
-    fn seat_id_for_role(status: &Value, role: &str) -> String {
-        status["seats"]
-            .as_array()
+    fn open_fleet_engine(fleet: &Fleet, instance: &str) -> Engine<SqliteTrailStore, ManualClock> {
+        let root = fleet
+            .xdg_data
+            .join("telar")
+            .join(instance)
+            .to_str()
             .unwrap()
+            .to_owned();
+        let kind = PowerKind::Files { root };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        let db = FilesPower::from_grant(grant)
+            .unwrap()
+            .open_sqlite("trail.sqlite")
+            .unwrap();
+        let store = SqliteTrailStore::open_granted(db).unwrap();
+        Engine::open_existing(
+            store,
+            ManualClock::new(TimestampMs::new(0)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), |_| Ok(None)),
+        )
+        .unwrap()
+    }
+
+    fn seat_id_for_role(fleet: &Fleet, instance: &str, role: &str) -> String {
+        let eng = open_fleet_engine(fleet, instance);
+        eng.seats()
             .iter()
-            .find(|s| s["role"] == role)
-            .unwrap()["seat"]
-            .as_str()
+            .find(|(_, rec)| rec.as_active().is_some() && rec.role().as_str() == role)
             .unwrap()
+            .0
+            .as_str()
             .to_owned()
+    }
+
+    fn first_holder_thread(fleet: &Fleet, instance: &str) -> String {
+        let eng = open_fleet_engine(fleet, instance);
+        eng.seats()
+            .values()
+            .find_map(|rec| {
+                let active = rec.as_active()?;
+                active
+                    .holder()
+                    .iter()
+                    .find(|(k, _)| k.as_str() == "thread")
+                    .map(|(_, v)| v.as_str().to_owned())
+            })
+            .unwrap()
     }
 
     fn assert_cross_instance_refused(fleet: &Fleet, seat: &str) {
@@ -379,12 +422,9 @@ export default installation.config({{
 
         fleet.run_ok(&["host", "--all", "--once"]);
         let st = fleet.status_all();
-        assert_eq!(
-            status_entry(&st, "alpha")["seats"][0]["holder"]["thread"],
-            "thread-alpha"
-        );
+        assert_eq!(first_holder_thread(&fleet, "alpha"), "thread-alpha");
         for name in ["scratch", "fresh"] {
-            assert_eq!(status_entry(&st, name)["hostStatus"], "paused");
+            assert_eq!(status_entry(&st, name)["host"], "paused");
             assert!(!fleet.trail_path(name).exists());
         }
 
@@ -392,12 +432,8 @@ export default installation.config({{
             assert_eq!(fleet.run_ok(&["resume", name]), format!("RESUMED {name}\n"));
         }
         fleet.run_ok(&["host", "--all", "--once"]);
-        let st = fleet.status_all();
         for name in ["scratch", "fresh"] {
-            assert_eq!(
-                status_entry(&st, name)["seats"][0]["holder"]["thread"],
-                format!("thread-{name}")
-            );
+            assert_eq!(first_holder_thread(&fleet, name), format!("thread-{name}"));
         }
     }
 
@@ -485,8 +521,8 @@ export default installation.config({{
         fleet.run_ok(&["-i", "beta", "update"]);
         fleet.run_ok(&["--instance", "beta", "host", "--once"]);
         assert_eq!(
-            fleet.run_json(&["-i", "beta", "status", "--json"])["view"],
-            "host"
+            fleet.run_json(&["-i", "beta", "status", "--json"])["format"],
+            "telar.status/2"
         );
         let qr = fleet.run_json(&["--instance=beta", "query", "cases", "--json"]);
         assert_eq!(qr["rows"].as_array().unwrap().len(), 1);
@@ -544,16 +580,18 @@ export default installation.config({{
         fleet.add_runner("spoke", QuerySet::StandardOnly);
         fleet.run_ok(&["host", "--all", "--once"]);
 
-        let hub_status = fleet.run_json(&["-i", "hub", "status", "--json"]);
-        let op_seat = format!("hub/{}", seat_id_for_role(&hub_status, "operator"));
-        let lead_seat = format!("hub/{}", seat_id_for_role(&hub_status, "lead"));
-        let rev_seat = format!("hub/{}", seat_id_for_role(&hub_status, "reviewer"));
+        let op_seat = format!("hub/{}", seat_id_for_role(&fleet, "hub", "operator"));
+        let lead_seat = format!("hub/{}", seat_id_for_role(&fleet, "hub", "lead"));
+        let rev_seat = format!("hub/{}", seat_id_for_role(&fleet, "hub", "reviewer"));
 
         let all_st = json_stdout(fleet.telar_seat(&op_seat).args(STATUS_ALL_JSON));
-        assert_eq!(
-            status_entry(&all_st, "spoke")["seats"][0]["holder"]["thread"],
-            "thread-spoke"
-        );
+        assert_eq!(status_entry(&all_st, "spoke")["name"], "spoke");
+        let spoke_running = all_st["running"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["instance"] == "spoke");
+        assert!(spoke_running, "{all_st}");
         let all_q = json_stdout(fleet.telar_seat(&op_seat).args(QUERY_ALL_JSON));
         assert_eq!(all_q["rows"].as_array().unwrap().len(), 2);
         let all_chk = json_stdout(fleet.telar_seat(&op_seat).args(CHECK_ALL_JSON));
@@ -568,7 +606,7 @@ export default installation.config({{
             fleet.telar_seat(&op_seat).args(ok).assert().success();
         }
         assert_all_view_foreign_verbs_refused(&fleet, &op_seat);
-        let lead_only = seat_id_for_role(&hub_status, "lead");
+        let lead_only = seat_id_for_role(&fleet, "hub", "lead");
         assert_eq!(
             refusal_code(
                 fleet
@@ -597,9 +635,8 @@ export default installation.config({{
         let spoke_dir = fleet.add_runner("spoke", QuerySet::StandardOnly);
         fleet.run_ok(&["host", "--all", "--once"]);
 
-        let hub_status = fleet.run_json(&["-i", "hub", "status", "--json"]);
-        let op_seat = format!("hub/{}", seat_id_for_role(&hub_status, "operator"));
-        let rev_seat = format!("hub/{}", seat_id_for_role(&hub_status, "reviewer"));
+        let op_seat = format!("hub/{}", seat_id_for_role(&fleet, "hub", "operator"));
+        let rev_seat = format!("hub/{}", seat_id_for_role(&fleet, "hub", "reviewer"));
 
         for seat in [&op_seat, &rev_seat] {
             fleet
@@ -642,10 +679,10 @@ export default installation.config({{
         let st = fleet.run_json(&["status", "--all", "--json"]);
         let instances = st["instances"].as_array().unwrap();
         assert_eq!(instances.len(), 3);
-        assert_eq!(instances[0]["hostStatus"], "running");
-        assert_eq!(instances[0]["seats"][0]["holder"]["thread"], "thread-alpha");
-        assert_eq!(instances[1]["hostStatus"], "stopped");
-        assert_eq!(instances[2]["hostStatus"], "paused");
+        assert_eq!(instances[0]["host"], "ok");
+        assert_eq!(first_holder_thread(&fleet, "alpha"), "thread-alpha");
+        assert_eq!(instances[1]["host"], "stopped");
+        assert_eq!(instances[2]["host"], "paused");
         assert!(!fleet.state_dir("gamma").join("host.lock").exists());
         assert!(!fleet.trail_path("gamma").exists());
         lock.unlock().unwrap();
@@ -723,19 +760,19 @@ export default installation.config({{
         );
 
         let st = fleet.status_all();
-        assert_eq!(status_entry(&st, "alpha")["hostStatus"], "stopped");
-        assert_eq!(status_entry(&st, "beta")["hostStatus"], "paused");
-        assert_eq!(status_entry(&st, "gamma")["hostStatus"], "running");
-        assert_eq!(status_entry(&st, "broken")["hostStatus"], "error");
-        assert!(status_entry(&st, "broken").get("lastError").is_some());
+        assert_eq!(status_entry(&st, "alpha")["host"], "stopped");
+        assert_eq!(status_entry(&st, "beta")["host"], "paused");
+        assert_eq!(status_entry(&st, "gamma")["host"], "ok");
+        assert_eq!(status_entry(&st, "broken")["host"], "error");
+        assert!(status_entry(&st, "broken").get("error").is_some());
         gamma_lock.unlock().unwrap();
 
         fs::write(broken_dir.join("telar.config.ts"), good_cfg).unwrap();
         fleet.run_ok(&["host", "--all", "--once"]);
         assert!(!fleet.state_dir("broken").join("last-error.json").exists());
         let after = status_entry(&fleet.status_all(), "broken");
-        assert_eq!(after["hostStatus"], "stopped");
-        assert!(after.get("lastError").is_none());
+        assert_eq!(after["host"], "stopped");
+        assert!(after.get("error").is_none());
     }
 
     #[test]
@@ -745,14 +782,14 @@ export default installation.config({{
         let _child = fleet.spawn_host_all();
 
         wait_until(Duration::from_secs(5), "alpha supervised", || {
-            instance_host_status(&fleet, "alpha").as_deref() == Some("running")
+            instance_host_status(&fleet, "alpha").as_deref() == Some("ok")
                 && fleet.state_dir("alpha").join("last-pass.json").is_file()
         })
         .unwrap();
 
         fleet.add_manual("beta", QuerySet::StandardOnly);
         wait_until(Duration::from_secs(5), "beta discovered", || {
-            instance_host_status(&fleet, "beta").as_deref() == Some("running")
+            instance_host_status(&fleet, "beta").as_deref() == Some("ok")
                 && fleet.state_dir("beta").join("last-pass.json").is_file()
         })
         .unwrap();
@@ -768,14 +805,11 @@ export default installation.config({{
             },
         )
         .unwrap();
-        assert_eq!(
-            instance_host_status(&fleet, "alpha").as_deref(),
-            Some("running")
-        );
+        assert_eq!(instance_host_status(&fleet, "alpha").as_deref(), Some("ok"));
 
         fleet.run_ok(&["resume", "beta"]);
         wait_until(Duration::from_secs(5), "beta resumed", || {
-            instance_host_status(&fleet, "beta").as_deref() == Some("running")
+            instance_host_status(&fleet, "beta").as_deref() == Some("ok")
         })
         .unwrap();
     }
@@ -793,10 +827,10 @@ export default installation.config({{
         assert!(fleet.state_dir("corrupt").join("last-error.json").is_file());
 
         let st = fleet.status_all();
-        assert_eq!(status_entry(&st, "alpha")["hostStatus"], "stopped");
+        assert_eq!(status_entry(&st, "alpha")["host"], "stopped");
         let corrupt_st = status_entry(&st, "corrupt");
-        assert_eq!(corrupt_st["hostStatus"], "error");
-        assert_eq!(corrupt_st["lastError"]["code"], "INVALID_REGISTRATION");
+        assert_eq!(corrupt_st["host"], "error");
+        assert_eq!(corrupt_st["error"]["code"], "INVALID_REGISTRATION");
 
         let qr = fleet.run_json(&["query", "--all", "--json", "cases"]);
         assert_eq!(qr["rows"].as_array().unwrap().len(), 1);
@@ -843,14 +877,14 @@ export default installation.config({{
         fs::write(&last_err_path, format!("{stale}\n")).unwrap();
         let lock_guard = ModeGuard::lock_down(fleet.state_dir("alpha").join("host.lock"), 0o644);
         let st_lock = status_entry(&fleet.status_all(), "alpha");
-        assert_eq!(st_lock["hostStatus"], "error", "{st_lock}");
-        assert_eq!(st_lock["lastError"]["code"], "STATE_ERROR", "{st_lock}");
+        assert_eq!(st_lock["host"], "error", "{st_lock}");
+        assert_eq!(st_lock["error"]["code"], "STATE_ERROR", "{st_lock}");
         drop(lock_guard);
         fs::remove_file(&last_err_path).unwrap();
 
         let state_guard = ModeGuard::lock_down(fleet.state_dir("alpha"), 0o755);
         assert_eq!(
-            status_entry(&fleet.status_all(), "alpha")["lastError"]["code"],
+            status_entry(&fleet.status_all(), "alpha")["error"]["code"],
             "STATE_ERROR"
         );
         drop(state_guard);
@@ -858,7 +892,7 @@ export default installation.config({{
         let share_dir = fleet.xdg_data.join("telar/alpha");
         let share_guard = ModeGuard::lock_down(share_dir.clone(), 0o755);
         assert_eq!(
-            status_entry(&fleet.status_all(), "alpha")["lastError"]["code"],
+            status_entry(&fleet.status_all(), "alpha")["error"]["code"],
             "TRAIL_ERROR"
         );
         let qr = fleet.run_json(&["query", "--all", "--json", "cases"]);
@@ -868,13 +902,13 @@ export default installation.config({{
         fleet.run_ok(&["pause", "alpha"]);
         let paused_guard = ModeGuard::lock_down(share_dir, 0o755);
         let st_paused = status_entry(&fleet.status_all(), "alpha");
-        assert_eq!(st_paused["hostStatus"], "error", "{st_paused}");
-        assert_eq!(st_paused["lastError"]["code"], "TRAIL_ERROR", "{st_paused}");
+        assert_eq!(st_paused["host"], "error", "{st_paused}");
+        assert_eq!(st_paused["error"]["code"], "TRAIL_ERROR", "{st_paused}");
         drop(paused_guard);
 
         fleet.run_ok(&["resume", "alpha"]);
         assert_eq!(
-            status_entry(&fleet.status_all(), "alpha")["hostStatus"],
+            status_entry(&fleet.status_all(), "alpha")["host"],
             "stopped"
         );
     }
@@ -943,15 +977,11 @@ export default installation.config({
         fleet.run_ok(&["host", "--all", "--once"]);
 
         let st = fleet.run_json(&["status", "--all", "--json"]);
-        let calm = status_entry(&st, "calm");
-        assert_eq!(calm["actionableDebts"], 0, "{calm}");
-        assert_eq!(calm["standingDebts"], 1, "{calm}");
-        assert_eq!(calm["waitingDebts"], 1, "{calm}");
-
-        let busy = status_entry(&st, "busy");
-        assert_eq!(busy["actionableDebts"], 1, "{busy}");
-        assert_eq!(busy["standingDebts"], 1, "{busy}");
-        assert_eq!(busy["waitingDebts"], 2, "{busy}");
+        let your_turn = st["yourTurn"].as_array().unwrap();
+        assert_eq!(your_turn.len(), 1, "{st}");
+        assert_eq!(your_turn[0]["instance"], "busy", "{st}");
+        assert_eq!(your_turn[0]["protocol"], "work", "{st}");
+        assert_eq!(st["running"], json!([]), "{st}");
     }
 
     #[test]
@@ -1133,7 +1163,10 @@ export default installation.config({
         let (fleet, hub_dir) = setup_observer_fleet("mi-instance-case-observer");
         fleet.run_ok(&["-i", "hub", "host", "--once"]);
         let denied = fleet.run_json(&["-i", "hub", "status", "--json"]);
-        assert_eq!(denied["awaitedChecks"][0]["error"]["code"], "GRANT_REFUSED");
+        assert_eq!(
+            denied["instances"][0]["checkErrors"][0]["code"],
+            "GRANT_REFUSED"
+        );
 
         fs::write(
             hub_dir.join("installation.ts"),
@@ -1144,15 +1177,22 @@ export default installation.config({
         fleet.telar(&hub_dir).arg("check").assert().success();
         fleet.run_ok(&["-i", "hub", "host", "--once"]);
         let pending = fleet.run_json(&["-i", "hub", "status", "--json"]);
-        assert_eq!(pending["awaitedChecks"].as_array().unwrap().len(), 3);
-        assert!(pending["awaitedChecks"][0].get("error").is_none());
+        assert_eq!(pending["waiting"].as_array().unwrap().len(), 3);
+        assert!(pending["instances"][0].get("checkErrors").is_none());
 
         answer_spoke(&fleet, "c-000001", "Escalate");
         answer_spoke(&fleet, "c-000002", "Finish");
         fleet.run_ok(&["-i", "hub", "host", "--once"]);
         let after = fleet.run_json(&["-i", "hub", "status", "--json"]);
-        assert_eq!(after["awaitedChecks"].as_array().unwrap().len(), 1);
-        assert_eq!(after["awaitedChecks"][0]["args"]["case"], "c-000099");
+        assert_eq!(after["waiting"].as_array().unwrap().len(), 1);
+        assert_eq!(after["waiting"][0]["case"], "c-000003", "{after}");
+        assert!(
+            after["waiting"][0]["missing"]
+                .as_str()
+                .unwrap()
+                .contains("instance.case"),
+            "{after}"
+        );
 
         let rows = fleet.run_json(&["-i", "hub", "cases", "--all", "--flat", "--json"])["rows"]
             .as_array()
@@ -1215,8 +1255,7 @@ export default installation.config({
         fleet.add_manual("spoke", QuerySet::StandardOnly);
         fleet.run_ok(&["host", "--all", "--once"]);
         fleet.add_manual("fresh", QuerySet::StandardOnly);
-        let hub_status = fleet.run_json(&["-i", "hub", "status", "--json"]);
-        let op_seat = format!("hub/{}", seat_id_for_role(&hub_status, "operator"));
+        let op_seat = format!("hub/{}", seat_id_for_role(&fleet, "hub", "operator"));
         let cold_cache = fleet.root.join("cold-xdg-cache");
         assert!(!cold_cache.exists());
 
@@ -1321,7 +1360,7 @@ export default installation.config({
         fleet.run_ok(&["-i", "hub", "host", "--once"]);
         let bad_json = fleet.run_json(&["-i", "hub", "status", "--json"]);
         assert_eq!(
-            bad_json["awaitedChecks"][0]["error"]["code"], "INVALID_REGISTRATION",
+            bad_json["instances"][0]["checkErrors"][0]["code"], "INVALID_REGISTRATION",
             "{bad_json}"
         );
 
@@ -1330,7 +1369,7 @@ export default installation.config({
         fleet.run_ok(&["-i", "hub", "host", "--once"]);
         let bad_name = fleet.run_json(&["-i", "hub", "status", "--json"]);
         assert_eq!(
-            bad_name["awaitedChecks"][0]["error"]["code"], "INVALID_REGISTRATION",
+            bad_name["instances"][0]["checkErrors"][0]["code"], "INVALID_REGISTRATION",
             "{bad_name}"
         );
 
@@ -1343,7 +1382,7 @@ export default installation.config({
             drop(guard);
             let bad_trail = fleet.run_json(&["-i", "hub", "status", "--json"]);
             assert_eq!(
-                bad_trail["awaitedChecks"][0]["error"]["code"], "TRAIL_ERROR",
+                bad_trail["instances"][0]["checkErrors"][0]["code"], "TRAIL_ERROR",
                 "{bad_trail}"
             );
         }

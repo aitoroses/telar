@@ -376,10 +376,10 @@ export function call(frame) {{
         env.telar().args(["host", "--once"]).assert().success();
         let status = env.telar().arg("status").assert().success();
         let status = String::from_utf8(status.get_output().stdout.clone()).unwrap();
-        let row = status.lines().skip_while(|l| *l != "pinned cases").nth(1);
-        let row = row.unwrap_or_default();
         assert!(
-            row.contains(c1.as_str()) && row.contains("owner"),
+            status
+                .lines()
+                .any(|l| l.contains("pinned") && l.contains(c1.as_str()) && l.contains("owner")),
             "{status}"
         );
         let reopened = Engine::open_existing(
@@ -636,11 +636,8 @@ export function call(frame) {{
         setup_manual_v1_home(&env);
 
         let status = json_stdout(&env, &["status", "--json"]);
-        assert_eq!(
-            status["seats"],
-            json!([{"seat": "s-000001", "role": "user"}])
-        );
-        assert_eq!(status["unseatedDebts"], json!([]));
+        assert_eq!(status["format"], json!("telar.status/2"));
+        assert_eq!(status["stuck"], json!([]));
         assert_eq!(
             seat_holder(&env.trail, "s-000001"),
             json!({"runner": "manual"})
@@ -684,17 +681,33 @@ export function call(frame) {{
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
+    struct HostLivenessInstance {
+        host: String,
+        last_pass_at: Option<i64>,
+    }
+
+    #[derive(Deserialize)]
+    struct HostLivenessDoc {
+        instances: Vec<HostLivenessInstance>,
+    }
+
     struct HostLiveness {
-        host_running: bool,
+        host_ok: bool,
         last_pass_at: Option<i64>,
     }
 
     fn host_liveness(env: &AdoptEnv) -> Option<HostLiveness> {
         let out = env.telar().args(["status", "--json"]).output().ok()?;
-        out.status
+        let doc: HostLivenessDoc = out
+            .status
             .success()
             .then(|| serde_json::from_slice(&out.stdout).ok())
-            .flatten()
+            .flatten()?;
+        let inst = doc.instances.first()?;
+        Some(HostLiveness {
+            host_ok: inst.host == "ok",
+            last_pass_at: inst.last_pass_at,
+        })
     }
 
     fn verify_live_reload(env: &AdoptEnv, base: &Value) {
@@ -705,9 +718,8 @@ export function call(frame) {{
         let initial_pass = host_liveness(env).and_then(|s| s.last_pass_at).unwrap_or(0);
         let mut child = env.spawn_host_all_loop();
         let ready = wait_until(Duration::from_secs(5), "host loop running", || {
-            host_liveness(env).is_some_and(|s| {
-                s.host_running && s.last_pass_at.is_some_and(|at| at > initial_pass)
-            })
+            host_liveness(env)
+                .is_some_and(|s| s.host_ok && s.last_pass_at.is_some_and(|at| at > initial_pass))
         });
         if let Err(err) = ready {
             drop(child.kill());
@@ -829,12 +841,13 @@ export function call(frame) {{
             vec![json!({"rules": plain_hash})]
         );
 
+        env.telar()
+            .args(["resume", "adopt-cli-demo"])
+            .assert()
+            .success();
         let mut child = env.spawn_host_loop();
         let ready = wait_until(Duration::from_secs(5), "host loop running", || {
-            let out = env.telar().args(["status", "--json"]).output().unwrap();
-            out.status.success()
-                && serde_json::from_slice::<Value>(&out.stdout)
-                    .is_ok_and(|v| v["hostRunning"] == json!(true))
+            host_liveness(&env).is_some_and(|s| s.host_ok)
         });
         if let Err(err) = ready {
             drop(child.kill());

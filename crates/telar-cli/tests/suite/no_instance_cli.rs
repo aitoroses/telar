@@ -79,11 +79,37 @@ mod tests {
         files
     }
 
+    fn strip_volatile_ages(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                map.remove("ageMs");
+                map.remove("lastPassAgeMs");
+                for v in map.values_mut() {
+                    strip_volatile_ages(v);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    strip_volatile_ages(item);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+
     fn assert_runs_as_all(home: &Home, verb: &[&str], all: &[&str]) {
         let fallback = run(home, verb);
         let explicit = run(home, all);
         assert_eq!(fallback.code, explicit.code, "{verb:?}");
-        assert_eq!(fallback.stdout, explicit.stdout, "{verb:?}");
+        if verb.contains(&"--json") {
+            let mut a: Value = serde_json::from_slice(&fallback.stdout).unwrap();
+            let mut b: Value = serde_json::from_slice(&explicit.stdout).unwrap();
+            strip_volatile_ages(&mut a);
+            strip_volatile_ages(&mut b);
+            assert_eq!(a, b, "{verb:?}");
+        } else {
+            assert_eq!(fallback.stdout, explicit.stdout, "{verb:?}");
+        }
         assert!(!fallback.stdout.is_empty(), "{verb:?}");
         assert_eq!(fallback.stderr, LINE, "{verb:?}");
         assert!(!explicit.stderr.contains("no instance chosen"), "{all:?}");

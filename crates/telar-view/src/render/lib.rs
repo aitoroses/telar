@@ -11,7 +11,7 @@ use telar_core::world::TimestampMs;
 const LABEL_WIDTH: usize = 13;
 const HASH_LENS: [usize; 2] = [40, 64];
 const SHORT_HASH: usize = 12;
-const SUFFIXES: [&str; 3] = ["+", "×", "]"];
+const SUFFIXES: [&str; 6] = ["+", "×", "]", ")", ",", ":"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldError {
@@ -183,7 +183,11 @@ pub fn shown(pointer: &str, value: &Value, now: TimestampMs) -> String {
             clock_hm(text)
         }
         Value::String(text) => shown_text(text, now),
-        Value::Number(_) if pointer.ends_with("/durationMs") || pointer.ends_with("/ageMs") => {
+        Value::Number(_)
+            if pointer.ends_with("/durationMs")
+                || pointer.ends_with("/ageMs")
+                || pointer.ends_with("/lastPassAgeMs") =>
+        {
             i64::deserialize(value).map_or_else(|_| value.to_string(), duration)
         }
         Value::Number(num) if pointer.ends_with("/cost/usd") => num
@@ -417,8 +421,20 @@ fn head(w: &mut Writer<'_>) {
 
 fn waiting(w: &mut Writer<'_>) {
     let count = w.items("/waitingOn");
+    let status_kind = w.doc.pointer("/status/kind").and_then(Value::as_str);
     if count == 0 {
-        w.row("waiting on", vec![Span::label("nobody owes a debt")]);
+        match status_kind {
+            Some("waiting")
+                if w.doc
+                    .pointer("/status/missing")
+                    .is_some_and(|v| !v.is_null()) =>
+            {
+                w.row("waiting on", vec![w.value("/status/missing", Style::Plain)]);
+            }
+            Some("stuck") => render_stuck_status(w, "waiting on"),
+            _ => w.row("waiting on", vec![Span::label("none")]),
+        }
+        return;
     }
     for index in 0..count {
         let at = |field: &str| format!("/waitingOn/{index}/{field}");
@@ -437,6 +453,61 @@ fn waiting(w: &mut Writer<'_>) {
             w.value(&at("since"), Style::Dim),
         ];
         w.row("waiting on", spans);
+    }
+    if status_kind == Some("stuck") {
+        render_stuck_status(w, "status");
+    }
+}
+
+fn render_stuck_status(w: &mut Writer<'_>, label: &str) {
+    let has_role = w.doc.pointer("/status/role").is_some_and(|v| !v.is_null());
+    let has_seat = w.doc.pointer("/status/seat").is_some_and(|v| !v.is_null());
+    let has_thread = w
+        .doc
+        .pointer("/status/thread")
+        .is_some_and(|v| !v.is_null());
+    let mut spans = vec![Span::label(if has_role || has_seat || has_thread {
+        "stuck on"
+    } else {
+        "stuck"
+    })];
+    if has_role {
+        spans.push(w.value("/status/role", Style::Plain));
+    }
+    if has_seat || has_thread {
+        spans.push(Span::label("("));
+        if has_seat {
+            spans.push(w.value("/status/seat", Style::Id));
+        }
+        if has_seat && has_thread {
+            spans.push(Span::label(","));
+        }
+        if has_thread {
+            spans.push(Span::label("thread"));
+            spans.push(w.value("/status/thread", Style::Id));
+        }
+        spans.push(Span::label(")"));
+    }
+    if w.doc
+        .pointer("/status/reason")
+        .is_some_and(|v| !v.is_null())
+    {
+        spans.push(Span::label(":"));
+        spans.push(w.value("/status/reason", Style::Plain));
+    }
+    w.row(label, spans);
+    if w.doc
+        .pointer("/status/lastReply")
+        .is_some_and(|v| !v.is_null())
+    {
+        w.row(
+            label,
+            vec![
+                Span::label("last reply"),
+                Span::label(":"),
+                w.value("/status/lastReply", Style::Dim),
+            ],
+        );
     }
 }
 

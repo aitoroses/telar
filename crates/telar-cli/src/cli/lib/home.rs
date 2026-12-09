@@ -17,7 +17,7 @@ use telar_core::world::{GrantIssuer, PowerKind, TimestampMs};
 use telar_powers::clock::ClockPower;
 use telar_powers::files::{FileIdentity, FilesError, FilesPower, HeldLock};
 use telar_std::host::{
-    SeatAddress, StuckNotice, StuckReason, TELAR_SEAT_ENV, TurnPhase, TurnRecord,
+    SeatAddress, SeatRunnerState, StuckNotice, StuckReason, TELAR_SEAT_ENV, TurnRecord,
 };
 use telar_store::sqlite::{StoredNoticeReply, StuckNoticeReplyStore};
 
@@ -742,21 +742,21 @@ impl InstallationHome {
         }
     }
 
-    pub(super) fn read_stuck_seats(
+    pub(super) fn read_turns(
         &self,
         active: &BTreeSet<String>,
-    ) -> Result<Vec<TurnRecord>, String> {
+    ) -> Result<BTreeMap<String, TurnRecord>, String> {
         let state = self.state_files()?;
         if !state
             .probe_exists("turns")
             .map_err(|e| format!("STATE_ERROR: {e}"))?
         {
-            return Ok(Vec::new());
+            return Ok(BTreeMap::new());
         }
         let files = state
             .list_files("turns")
             .map_err(|e| format!("STATE_ERROR: {e}"))?;
-        let mut stuck = Vec::new();
+        let mut turns = BTreeMap::new();
         for name in files {
             if !Path::new(&name)
                 .extension()
@@ -770,12 +770,27 @@ impl InstallationHome {
                 .map_err(|e| format!("STATE_ERROR: {e}"))?;
             let rec: TurnRecord = serde_json::from_str(&raw)
                 .map_err(|e| format!("STATE_ERROR: invalid turn record {rel}: {e}"))?;
-            if rec.phase == TurnPhase::Stuck && active.contains(&rec.seat) {
-                stuck.push(rec);
+            if active.contains(&rec.seat) {
+                turns.insert(rec.seat.clone(), rec);
             }
         }
-        stuck.sort_by(|a, b| a.seat.cmp(&b.seat));
-        Ok(stuck)
+        Ok(turns)
+    }
+
+    pub(super) fn read_seat_state(&self, seat: &str) -> Result<SeatRunnerState, String> {
+        let state = self.state_files()?;
+        let rel = format!("seats/{seat}.json");
+        if !state
+            .probe_exists(&rel)
+            .map_err(|e| format!("STATE_ERROR: {e}"))?
+        {
+            return Ok(SeatRunnerState::default());
+        }
+        let raw = state
+            .read_to_string(&rel)
+            .map_err(|e| format!("STATE_ERROR: {e}"))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("STATE_ERROR: invalid seat state {rel}: {e}"))
     }
 
     pub(super) fn read_state_map<T: DeserializeOwned>(

@@ -285,10 +285,6 @@ CHECKED action-demo (1 scenarios, replay ok, cases 5289bdcdc9d7bc2554022c85e6537
 telar host --once
 ```
 
-```json
-{"awaitedChecks":[],"endedSeats":[],"format":"telar.show/1","nextDeadline":null,"openReceipts":[],"seats":[],"stuckSeats":[],"unreadSeats":[],"unseatedDebts":[],"view":"host"}
-```
-
 Inspect the action facts in the trail:
 
 ```sh

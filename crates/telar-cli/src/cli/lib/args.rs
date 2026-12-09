@@ -160,12 +160,23 @@ pub(super) enum Verb {
         once: bool,
     },
     #[command(
-        about = "The host view: awaited checks, seats and unseated debts",
-        after_help = "Examples:\n  telar status\n  telar status --all\n  telar status --json"
+        about = "Case-centred status: your turn, stuck, running, and waiting cases",
+        after_help = "Examples:\n  telar status\n  telar status --all\n  telar status --since 1d\n  telar status --check\n  telar status --json"
     )]
     Status {
         #[arg(long, help = "Show every registered instance")]
         all: bool,
+        #[arg(
+            long,
+            value_name = "DURATION|DATE",
+            help = "Count cases opened or ended since a duration or ISO date"
+        )]
+        since: Option<String>,
+        #[arg(
+            long,
+            help = "Check host and case health and exit 1 if anything is stuck or failing"
+        )]
+        check: bool,
         #[arg(long, help = "Print JSON")]
         json: bool,
     },

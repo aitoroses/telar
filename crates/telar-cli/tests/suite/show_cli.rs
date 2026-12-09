@@ -20,11 +20,10 @@ mod tests {
     use telar_store::sqlite::SqliteTrailStore;
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/show");
-    const SCHEMA: &str = include_str!("../../../../docs/design/telar.show.v1.schema.json");
+    const STATUS_SCHEMA: &str = include_str!("../../../../docs/design/telar.status.v2.schema.json");
     const SCHEMA_V2: &str = include_str!("../../../../docs/design/telar.show.v2.schema.json");
     const OUTCOME: &str = "c-000001";
     const READING_1: &str = "c-000002";
-    const READING_2: &str = "c-000003";
     const READER_1: &str = "s-000002";
     const READER_2: &str = "s-000003";
     const BRIEF_1: &str = "f-000004";
@@ -50,8 +49,8 @@ mod tests {
                 (
                     home.telar(),
                     &["status", "--json"][..],
-                    SCHEMA,
-                    "telar.show/1",
+                    STATUS_SCHEMA,
+                    "telar.status/2",
                 )
             },
             |seat| {
@@ -69,6 +68,36 @@ mod tests {
         let errors = validate_json_schema(&schema, &[], &parse_exact_json(&text).unwrap());
         assert!(errors.is_empty(), "{text} breaks {label}: {errors:?}");
         serde_json::from_str(&text).unwrap()
+    }
+
+    fn open_engine(home: &Home) -> Engine<SqliteTrailStore, ManualClock> {
+        let root = home.share_dir().to_str().unwrap().to_owned();
+        let kind = PowerKind::Files { root };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        let db = FilesPower::from_grant(grant)
+            .unwrap()
+            .open_sqlite("trail.sqlite")
+            .unwrap();
+        let store = SqliteTrailStore::open_granted(db).unwrap();
+        Engine::open_existing(
+            store,
+            ManualClock::new(TimestampMs::new(0)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), |_| Ok(None)),
+        )
+        .unwrap()
+    }
+
+    fn case_json(home: &Home, case_id: &str) -> Value {
+        let out = home
+            .telar()
+            .args(["case", case_id, "--json"])
+            .assert()
+            .code(0)
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&out).unwrap()
     }
 
     fn read(home: &Home, seat: &str, message: &str) -> Assert {
@@ -111,20 +140,27 @@ mod tests {
         let home = Home::fixture("show-check");
         trail(&home, "base");
         let base = show(&home, None);
-        assert_eq!(
-            base["awaitedChecks"],
-            json!([{"check": "ci.green", "args": {"head": "abc123"}}])
+        assert_eq!(ids(&base["waiting"], "case"), [json!(OUTCOME)]);
+        assert!(
+            base["waiting"][0]["missing"]
+                .as_str()
+                .unwrap()
+                .contains("ci.green"),
+            "{base}"
         );
-        assert_eq!(base["unseatedDebts"], json!([]));
         trail(&home, "checked");
         let checked = show(&home, None);
-        assert_eq!(checked["awaitedChecks"], json!([]));
-        assert_eq!(
-            checked["unseatedDebts"],
-            json!([{"case": OUTCOME, "role": "owner", "shape": "verdict", "variants": null, "waiting": true}])
-        );
+        assert_eq!(checked["waiting"], json!([]));
+        let checked_waiting = case_json(&home, OUTCOME)["waitingOn"].clone();
+        assert_eq!(checked_waiting[0]["role"], json!("owner"));
+        assert_eq!(checked_waiting[0]["shape"], json!("verdict"));
+        assert_eq!(checked_waiting[0]["seat"], json!(null));
         trail(&home, "seated");
-        assert_eq!(show(&home, None)["unseatedDebts"], json!([]));
+        let seated = show(&home, None);
+        assert_eq!(seated["waiting"], json!([]));
+        let seated_waiting = case_json(&home, OUTCOME)["waitingOn"].clone();
+        assert_eq!(seated_waiting[0]["role"], json!("owner"));
+        assert_eq!(seated_waiting[0]["seat"], json!("s-000004"));
         assert_eq!(
             ids(&show(&home, Some("s-000004"))["debts"], "case"),
             [json!(OUTCOME)]
@@ -135,32 +171,34 @@ mod tests {
     fn a_read_by_its_seat_clears_the_unread_delivery_and_meets_the_ack() {
         let home = Home::fixture("show-read");
         trail(&home, "base");
-        let unread = |seat, case, message| json!({"seat": seat, "messages": [{"case": case, "message": message}]});
-        let before = show(&home, None);
+        drop(show(&home, None));
         assert_eq!(
-            before["unreadSeats"],
-            json!([
-                unread(READER_1, READING_1, BRIEF_1),
-                unread(READER_2, READING_2, BRIEF_2)
-            ])
+            ids(&show(&home, Some(READER_1))["unread"], "message"),
+            [json!(BRIEF_1)]
         );
-        assert_eq!(before["openReceipts"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            ids(&show(&home, Some(READER_2))["unread"], "message"),
+            [json!(BRIEF_2)]
+        );
+        assert_eq!(open_engine(&home).open_receipts().len(), 2);
         read(&home, READER_1, BRIEF_2)
             .code(1)
             .stdout(contains("UNKNOWN_MESSAGE"));
-        assert_eq!(show(&home, None)["unreadSeats"], before["unreadSeats"]);
+        assert_eq!(open_engine(&home).open_receipts().len(), 2);
         read(&home, READER_1, BRIEF_1)
             .code(0)
             .stdout(contains(format!(
                 "READ_RECORDED {READING_1} {READER_1} {BRIEF_1}"
             )));
-        let after = show(&home, None);
-        assert_eq!(
-            after["unreadSeats"],
-            json!([unread(READER_2, READING_2, BRIEF_2)])
-        );
-        assert_eq!(ids(&after["openReceipts"], "message"), [json!(BRIEF_2)]);
+        drop(show(&home, None));
+        let receipts = open_engine(&home).open_receipts();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].message().as_str(), BRIEF_2);
         assert_eq!(show(&home, Some(READER_1))["unread"], json!([]));
+        assert_eq!(
+            ids(&show(&home, Some(READER_2))["unread"], "message"),
+            [json!(BRIEF_2)]
+        );
         home.telar().arg("replay").assert().code(0);
     }
 
@@ -186,7 +224,8 @@ mod tests {
     fn a_seat_whose_cases_have_all_ended_is_listed() {
         let home = Home::fixture("show-ended");
         trail(&home, "base");
-        assert_eq!(show(&home, None)["endedSeats"], json!([]));
+        let before = show(&home, None);
+        assert!(ids(&before["running"], "case").contains(&json!(READING_1)));
         let draft = home.root.join("draft.json");
         let printed = home
             .seat(READER_1)
@@ -199,34 +238,36 @@ mod tests {
             .arg(&draft)
             .assert()
             .code(0);
-        assert_eq!(show(&home, None)["endedSeats"], json!([READER_1]));
+        let after = show(&home, None);
+        assert!(!ids(&after["running"], "case").contains(&json!(READING_1)));
+        assert_eq!(show(&home, Some(READER_1))["debts"], json!([]));
     }
 
     #[test]
     fn host_counts_a_variant_as_seated_when_any_seat_can_pay_it() {
         let home = Home::fixture("show-rungs");
-        let cheap = json!({
-            "case": OUTCOME,
-            "role": "writer",
-            "shape": "pick",
-            "variants": ["Cheap"],
-            "waiting": true,
-            "seatLabel": {"key": "rung", "values": ["cheap"]}
-        });
-        let strong = json!({
-            "case": OUTCOME,
-            "role": "writer",
-            "shape": "pick",
-            "variants": ["Strong"],
-            "waiting": true,
-            "seatLabel": {"key": "rung", "values": ["strong"]}
-        });
         trail(&home, "rung-none");
-        assert_eq!(show(&home, None)["unseatedDebts"], json!([cheap, strong]));
+        drop(show(&home, None));
+        assert_eq!(
+            ids(&case_json(&home, OUTCOME)["waitingOn"], "seat"),
+            [json!(null), json!(null)]
+        );
         trail(&home, "rung-one");
-        assert_eq!(show(&home, None)["unseatedDebts"], json!([strong]));
+        drop(show(&home, None));
+        assert_eq!(
+            ids(&show(&home, Some("s-000001"))["debts"], "variants"),
+            [json!(["Cheap"])]
+        );
         trail(&home, "rung-both");
-        assert_eq!(show(&home, None)["unseatedDebts"], json!([]));
+        drop(show(&home, None));
+        assert_eq!(
+            ids(&show(&home, Some("s-000001"))["debts"], "variants"),
+            [json!(["Cheap"])]
+        );
+        assert_eq!(
+            ids(&show(&home, Some("s-000002"))["debts"], "variants"),
+            [json!(["Strong"])]
+        );
     }
 
     fn spec_file(path: &str) -> Value {
@@ -246,22 +287,22 @@ mod tests {
             r#"[{"kind":"bind-seat","role":"reviewer","binding":"case","case":"c-000001"}]"#;
         let wrong = r#"[{"kind":"bind-seat","role":"reviewer","binding":"case","case":"c-000001","labels":{"rung":"strong"}}]"#;
         let cheap = r#"[{"kind":"bind-seat","role":"reviewer","binding":"case","case":"c-000001","labels":{"rung":"cheap"}}]"#;
-        let expected = json!([{
-            "case": OUTCOME,
-            "role": "reviewer",
-            "shape": "verdict",
-            "variants": null,
-            "waiting": true,
-            "seatLabel": {"key": "rung", "values": ["cheap"]}
-        }]);
         home.apply(Some(&spec), &inputs(open));
-        assert_eq!(show(&home, None)["unseatedDebts"], expected);
+        drop(show(&home, None));
+        assert_eq!(
+            ids(&case_json(&home, OUTCOME)["waitingOn"], "seat"),
+            [json!(null)]
+        );
         home.apply(None, &inputs(plain));
-        assert_eq!(show(&home, None)["unseatedDebts"], expected);
+        assert_eq!(show(&home, Some("s-000001"))["debts"], json!([]));
         home.apply(None, &inputs(wrong));
-        assert_eq!(show(&home, None)["unseatedDebts"], expected);
+        assert_eq!(show(&home, Some("s-000002"))["debts"], json!([]));
         home.apply(None, &inputs(cheap));
-        assert_eq!(show(&home, None)["unseatedDebts"], json!([]));
+        drop(show(&home, None));
+        assert_eq!(
+            ids(&case_json(&home, OUTCOME)["waitingOn"], "seat"),
+            [json!("s-000003")]
+        );
         let seat_debts = show(&home, Some("s-000003"))["debts"].clone();
         assert_eq!(seat_debts.as_array().unwrap().len(), 1);
         assert_eq!(seat_debts[0]["case"], json!(OUTCOME));
@@ -679,12 +720,113 @@ mod tests {
             {"kind":"bind-seat","role":"by-all","binding":"all"}
         ]"#;
         home.apply(Some(&binding_kinds_spec_json()), &inputs(setup));
-        assert_eq!(show(&home, None)["endedSeats"], json!([]));
+        assert_eq!(ids(&show(&home, None)["running"], "case"), [json!(OUTCOME)]);
         let close = r#"[{"kind":"answer","case":"c-000001","seat":"s-000001","payload":{}}]"#;
         home.apply(None, &inputs(close));
-        assert_eq!(
-            show(&home, None)["endedSeats"],
-            json!(["s-000001", "s-000002"])
-        );
+        assert_eq!(show(&home, None)["running"], json!([]));
+    }
+
+    #[test]
+    fn blind_seat_show_and_case_do_not_leak_out_of_view_waits() {
+        let home = Home::fixture("show-blind-wait-isolation");
+        let init = r#"[
+            {"kind":"open","protocol":"work","data":{"title":"a"}},
+            {"kind":"open","protocol":"work","data":{"title":"b"}},
+            {"kind":"bind-seat","role":"lead","binding":"all"},
+            {"kind":"bind-seat","role":"watch","binding":"case","case":"c-000002"},
+            {"kind":"answer","case":"c-000002","seat":"s-000001","payload":{"_tag":"Plan","after":["c-000001","c-000099"]}}
+        ]"#;
+        home.apply(Some(&after_spec_json()), &inputs(init));
+        let watch_show_json = show(&home, Some("s-000002")).to_string();
+        assert!(!watch_show_json.contains("c-000001"), "{watch_show_json}");
+        assert!(!watch_show_json.contains("c-000099"), "{watch_show_json}");
+        let watch_case_out = home
+            .seat("s-000002")
+            .args(["case", "c-000002", "--json"])
+            .assert()
+            .code(0);
+        let watch_case = String::from_utf8(watch_case_out.get_output().stdout.clone()).unwrap();
+        assert!(!watch_case.contains("c-000001"), "{watch_case}");
+        assert!(!watch_case.contains("c-000099"), "{watch_case}");
+    }
+
+    #[test]
+    fn blind_seat_parent_case_hides_sibling_ids_and_other_seat_state() {
+        let base_home = Home::fixture("show-blind-parent-state");
+        trail(&base_home, "checked");
+        trail(&base_home, "seated");
+        let turns_dir = base_home.state_dir().join("turns");
+        let seats_dir = base_home.state_dir().join("seats");
+        fs::create_dir_all(&turns_dir).unwrap();
+        fs::create_dir_all(&seats_dir).unwrap();
+        fs::write(
+            turns_dir.join("s-000004.json"),
+            r#"{"seat":"s-000004","thread":"secret-thread","digest":"d","toldTurn":"t1","phase":"stuck","cases":["c-000001"],"reason":{"kind":"ended-idle-without-acting"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            seats_dir.join("s-000004.json"),
+            r#"{"lastReply":"SECRET_REPLY"}"#,
+        )
+        .unwrap();
+
+        let host_parent = case_json(&base_home, OUTCOME).to_string();
+        assert!(host_parent.contains("secret-thread"), "{host_parent}");
+        assert!(host_parent.contains("SECRET_REPLY"), "{host_parent}");
+        let blind_out = base_home
+            .seat(READER_1)
+            .args(["case", OUTCOME, "--json"])
+            .assert()
+            .code(0);
+        let blind_parent = String::from_utf8(blind_out.get_output().stdout.clone()).unwrap();
+        assert!(!blind_parent.contains("c-000003"), "{blind_parent}");
+        assert!(!blind_parent.contains("secret-thread"), "{blind_parent}");
+        assert!(!blind_parent.contains("SECRET_REPLY"), "{blind_parent}");
+    }
+
+    #[test]
+    fn blind_seat_parent_waiting_on_children_omits_hidden_sibling_ids() {
+        let home = Home::fixture("show-blind-children-wait");
+        let empty = json!({"kind": "struct", "fields": {}});
+        let spec = json!({
+            "format": "telar.spec/1", "name": "show-blind-children", "root": "parent",
+            "schemas": {"empty": empty},
+            "classes": {"ops": {"authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false}},
+            "roles": {"lead": {"view": "all"}, "reader": {"view": "blind"}},
+            "checks": {}, "actions": {}, "messages": {},
+            "protocols": {
+                "parent": {
+                    "states": ["open", "done"], "start": "open", "final": ["done"],
+                    "data": "empty", "children": ["reading"],
+                    "steps": [{"name": "finish", "from": "open", "to": "done",
+                        "needs": [{"kind": "children", "protocol": "reading", "condition": "ended", "allowEmpty": false}], "then": []}]
+                },
+                "reading": {
+                    "states": ["open", "done"], "start": "open", "final": ["done"],
+                    "data": "empty", "children": [],
+                    "steps": [{"name": "close", "from": "open", "to": "done",
+                        "needs": [{"kind": "answer", "roles": ["reader"], "shape": "empty"}], "then": []}]
+                }
+            },
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": {}}
+        });
+        let init = r#"[
+            {"kind":"open","protocol":"parent","data":{}},
+            {"kind":"open","protocol":"reading","parent":"c-000001","data":{}},
+            {"kind":"open","protocol":"reading","parent":"c-000001","data":{}},
+            {"kind":"bind-seat","role":"reader","binding":"case","case":"c-000002"}
+        ]"#;
+        home.apply(Some(&spec), &inputs(init));
+        let host_parent = case_json(&home, OUTCOME).to_string();
+        assert!(host_parent.contains("c-000002") && host_parent.contains("c-000003"));
+        let blind_out = home
+            .seat("s-000001")
+            .args(["case", OUTCOME, "--json"])
+            .assert()
+            .code(0);
+        let blind_parent = String::from_utf8(blind_out.get_output().stdout.clone()).unwrap();
+        assert!(blind_parent.contains("c-000002"), "{blind_parent}");
+        assert!(!blind_parent.contains("c-000003"), "{blind_parent}");
+        assert!(blind_parent.contains("+1 other"), "{blind_parent}");
     }
 }
