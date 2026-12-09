@@ -1,3 +1,4 @@
+use super::grants::{GITHUB_TOKEN_SECRET_REF, NetworkGrantDecl};
 use super::ids::{ClassName, MessageKindName, RoleName, SchemaName, StepName};
 use super::jcs::ExactJson;
 use super::schema::{TypeSchema, TypeSchemaKind, find_schema_ref_issues};
@@ -565,10 +566,59 @@ fn verify_roster(cases: &CasesSpec, roster: &RosterSpec, problems: &mut Vec<Spec
             ));
         }
     }
+    verify_github_token_grant_owners(cases, roster, problems);
     problems.extend(super::admit_bindings::verify_bindings(
         cases,
         &roster.bindings,
     ));
+}
+
+fn grantee_owns_observer_or_action(cases: &CasesSpec, grantee: &str) -> bool {
+    let owns_observer = cases.checks().values().any(|chk| {
+        chk.observe
+            .as_ref()
+            .and_then(|obs| obs.observer.as_str().split_once('/'))
+            .is_some_and(|(ns, _)| ns == grantee)
+    });
+    let owns_action = cases.actions().keys().any(|aid| {
+        aid.as_str()
+            .split_once('/')
+            .is_some_and(|(ns, _)| ns == grantee)
+    });
+    owns_observer || owns_action
+}
+
+fn verify_github_token_grant_owners(
+    cases: &CasesSpec,
+    roster: &RosterSpec,
+    problems: &mut Vec<SpecProblem>,
+) {
+    for (grantee, grants) in &roster.grants {
+        if grantee_owns_observer_or_action(cases, grantee) {
+            continue;
+        }
+        push_unowned_github_token_problems(grantee, &grants.network, problems);
+    }
+}
+
+fn push_unowned_github_token_problems(
+    grantee: &str,
+    network: &[NetworkGrantDecl],
+    problems: &mut Vec<SpecProblem>,
+) {
+    for (ni, net) in network.iter().enumerate() {
+        for (si, secret) in net.secrets.iter().enumerate() {
+            if secret == GITHUB_TOKEN_SECRET_REF {
+                problems.push(SpecProblem::new(
+                    &format!("roster.grants.{grantee}.network[{ni}].secrets[{si}]"),
+                    format!(
+                        "secret reference {GITHUB_TOKEN_SECRET_REF:?} requires grantee {grantee:?} to own at least one declared observer or action"
+                    ),
+                    SpecProblemKind::SchemaViolation,
+                ));
+            }
+        }
+    }
 }
 
 pub(super) fn check_role_exists(

@@ -525,17 +525,59 @@ mod tests {
     }
 
     #[test]
-    fn github_token_refuses_runner_in_grantee_namespace_without_leaking_token() {
+    fn github_token_admission_refuses_runner_only_grantee() {
         let grants = r#"{acme:{network:[{scheme:"https",authority:"api.github.com",methods:["GET"],pathPrefixes:["/repos/"],secrets:["github:token"]}]}}"#;
         let inst = net_inst(NET, grants);
-        let sentinel = "ghp_SENTINELRUNNER0123";
         let w = World::new(
-            "net-gh-runner",
+            "net-gh-runner-only",
             &inst,
             &cfg_for(
                 &json!({"url": "https://api.github.com/repos/o/r", "bearerSecret": "github:token"}),
             ),
         );
+        let out = w.telar().arg("check").assert().code(1).get_output().clone();
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            text.contains("github:token") && text.contains("observer or action"),
+            "{text}"
+        );
+    }
+
+    fn net_inst_with_observer(grants: &str) -> String {
+        net_inst(NET, grants)
+            .replace(
+                "defineRunner, defineSource,",
+                "check, defineObserver, defineRunner, defineSource,",
+            )
+            .replace(
+                "const netSource =",
+                concat!(
+                    "const probeObs = defineObserver({ id: \"acme/observe/probe/1\", params: anyS, observe: () => ({ ok: null }) });\n",
+                    "const probeChk = check(\"acme.probe\", { input: contract(\"probe-in\", {}), observe: { observer: probeObs.id, params: {} } });\n",
+                    "const netSource =",
+                ),
+            )
+            .replace("runners: [netRunner],", "observers: [probeObs], runners: [netRunner],")
+            .replace("classes: [ops], root: work,", "classes: [ops], checks: [probeChk], root: work,")
+    }
+
+    #[test]
+    fn github_token_refuses_runner_sharing_namespace_with_observer_without_leaking_token() {
+        let grants = r#"{acme:{network:[{scheme:"https",authority:"api.github.com",methods:["GET"],pathPrefixes:["/repos/"],secrets:["github:token"]}]}}"#;
+        let inst = net_inst_with_observer(grants);
+        let sentinel = "ghp_SENTINELRUNNER0123";
+        let w = World::new(
+            "net-gh-runner-shared",
+            &inst,
+            &cfg_for(
+                &json!({"url": "https://api.github.com/repos/o/r", "bearerSecret": "github:token"}),
+            ),
+        );
+        w.telar().arg("check").assert().code(0);
         let out = w
             .telar()
             .env("GH_TOKEN", sentinel)
@@ -547,11 +589,7 @@ mod tests {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let line = stderr
             .lines()
-            .find_map(|l| {
-                l.strip_prefix("seat ")?
-                    .split_once(": ")
-                    .map(|(_, rest)| rest)
-            })
+            .find_map(|l| l.strip_prefix("seat ")?.split_once(": ").map(|(_, r)| r))
             .unwrap_or_else(|| panic!("no seat failure in {stderr}"));
         let r: Value = serde_json::from_str(line).unwrap();
         assert_eq!(r["code"], "GRANT_REFUSED", "{r}");

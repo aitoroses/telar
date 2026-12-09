@@ -561,12 +561,16 @@ mod tests {
     use telar_std::host::PieceId;
 
     fn roster_from_grants(grants_json: &str) -> RosterSpec {
+        roster_from_checks_and_grants("{}", grants_json)
+    }
+
+    fn roster_from_checks_and_grants(checks_json: &str, grants_json: &str) -> RosterSpec {
         let raw = format!(
             r#"{{
               "format":"telar.spec/1","name":"demo",              "schemas":{{"empty":{{"kind":"struct","fields":{{}}}}}},
               "classes":{{"ops":{{"authorizedRoles":["w"],"requires":[],"admitsImpossible":false}}}},
               "roles":{{"w":{{"view":"all"}}}},
-              "checks":{{}},"actions":{{}},"messages":{{}},"root":"p",
+              "checks":{checks_json},"actions":{{}},"messages":{{}},"root":"p",
               "protocols":{{"p":{{"states":["open","done"],"start":"open","final":["done"],"data":"empty","children":[],"steps":[{{"name":"go","from":"open","to":"done","needs":[{{"kind":"answer","roles":["w"],"shape":"empty"}}],"then":[]}}]}}}},
               "roster":{{"seating":{{}},"caps":{{}},"grants":{grants_json}}}
             }}"#
@@ -768,7 +772,8 @@ mod tests {
 
     #[test]
     fn github_token_secret_allows_granted_observers_and_actions_and_fails_closed() {
-        let roster = roster_from_grants(
+        let roster = roster_from_checks_and_grants(
+            r#"{"ci":{"input":"empty","observe":{"observer":"acme/observe/ci/1","params":{}}}}"#,
             r#"{"acme":{"network":[{"scheme":"https","authority":"api.github.com","methods":["GET"],"pathPrefixes":["/repos/"],"secrets":["github:token"]},{"scheme":"https","authority":"api.github.com","methods":["POST"],"pathPrefixes":["/repos/"]}]}}"#,
         );
         let get_repo = target_for(
@@ -814,7 +819,8 @@ mod tests {
 
     #[test]
     fn github_token_secret_refuses_non_observer_non_action_pieces_on_live_and_stub() {
-        let roster = roster_from_grants(
+        let roster = roster_from_checks_and_grants(
+            r#"{"ci":{"input":"empty","observe":{"observer":"acme/observe/ci/1","params":{}}}}"#,
             r#"{"acme":{"network":[{"scheme":"https","authority":"api.github.com","methods":["GET"],"pathPrefixes":["/repos/"],"secrets":["github:token"]}]}}"#,
         );
         let get_repo = target_for(
