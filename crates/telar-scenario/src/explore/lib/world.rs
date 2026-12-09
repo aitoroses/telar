@@ -309,9 +309,6 @@ pub(super) fn stranded<S: TrailStore, C: Clock>(
     let broken: BTreeSet<&CaseId> = ids()
         .filter(|id| case_has_broken_gate(eng, id, &unobservable))
         .collect();
-    let broken_wait: BTreeSet<&CaseId> = ids()
-        .filter(|id| active_wait_broken(eng, id, &eng.case_awaited_checks(id), &unobservable))
-        .collect();
     let held = receipts.iter().filter(|r| {
         r.deadline_at().is_some()
             || (r.kind() == ReceiptKind::Read && !r.delivered_seats().is_empty())
@@ -327,15 +324,16 @@ pub(super) fn stranded<S: TrailStore, C: Clock>(
     let mut live: BTreeSet<&CaseId> = held.chain(ids().filter(alone)).collect();
     let awaiting: Awaiting<'_> = open
         .iter()
-        .filter(|s| !broken_wait.contains(s.id()))
+        .filter(|s| !broken.contains(s.id()))
         .map(|s| (s, eng.awaited_cases(s.id())))
         .filter(|(_, cases)| !cases.is_empty())
         .map(|(s, cases)| (s.id(), cases))
         .collect();
-    while let Some(case) = open
-        .iter()
-        .find(|s| !live.contains(s.id()) && lent_a_move(s, &open, (&awaiting, &live)))
-    {
+    while let Some(case) = open.iter().find(|s| {
+        !live.contains(s.id())
+            && !broken.contains(s.id())
+            && lent_a_move(s, &open, (&awaiting, &live))
+    }) {
         live.insert(case.id());
     }
     open.into_iter()
@@ -372,30 +370,85 @@ fn find_awaited<'a>(
         .find(|item| item.check() == check && cmp_data_map(item.args(), args) == Ordering::Equal)
 }
 
-fn need_is_broken(
-    need: &NeedSpec,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BranchState {
+    Broken,
+    Dead,
+    Viable,
+}
+
+type CheckRef<'a> = (&'a CheckId, &'a BTreeMap<String, ArgValue>, bool);
+
+fn check_branch_state<S: TrailStore, C: Clock>(
+    eng: &Engine<S, C>,
     (case_id, data): (&CaseId, &DataMap),
+    (check, args, expect): CheckRef<'_>,
     awaited: &[AwaitedCheck],
     fault: &impl Fn(&AwaitedCheck) -> bool,
-) -> bool {
+) -> BranchState {
+    let Some(resolved) = resolve_check_args(args, case_id, data) else {
+        let waits_on_event = args.values().any(|v| {
+            matches!(
+                v,
+                ArgValue::Answer(_) | ArgValue::Seat(_) | ArgValue::Cause(_)
+            )
+        });
+        return if waits_on_event {
+            BranchState::Viable
+        } else {
+            BranchState::Dead
+        };
+    };
+    if eng.case_check_outcome(case_id, check, &resolved) == Some(!expect) {
+        return BranchState::Dead;
+    }
+    match find_awaited(awaited, check, &resolved) {
+        Some(item) if fault(item) => BranchState::Broken,
+        Some(_) => BranchState::Viable,
+        None => BranchState::Dead,
+    }
+}
+
+fn need_branch_state<S: TrailStore, C: Clock>(
+    eng: &Engine<S, C>,
+    need: &NeedSpec,
+    case_data @ (case_id, data): (&CaseId, &DataMap),
+    awaited: &[AwaitedCheck],
+    fault: &impl Fn(&AwaitedCheck) -> bool,
+) -> BranchState {
     match need {
-        NeedSpec::Check { check, args, .. } => resolve_check_args(args, case_id, data)
-            .and_then(|resolved| find_awaited(awaited, check, &resolved))
-            .is_some_and(fault),
+        NeedSpec::Check {
+            check,
+            args,
+            expect,
+        } => check_branch_state(eng, (case_id, data), (check, args, *expect), awaited, fault),
         NeedSpec::Any { of } => {
-            !of.is_empty()
-                && of
-                    .iter()
-                    .all(|sub| need_is_broken(sub, (case_id, data), awaited, fault))
+            let states: Vec<BranchState> = of
+                .iter()
+                .map(|sub| need_branch_state(eng, sub, case_data, awaited, fault))
+                .collect();
+            if states.contains(&BranchState::Viable) {
+                BranchState::Viable
+            } else if states.contains(&BranchState::Broken) {
+                BranchState::Broken
+            } else {
+                BranchState::Dead
+            }
+        }
+        NeedSpec::Authorization(target) => {
+            if target.resolve_class(data).is_err() {
+                BranchState::Dead
+            } else {
+                BranchState::Viable
+            }
         }
         NeedSpec::Answer { .. }
-        | NeedSpec::Authorization(_)
         | NeedSpec::Children { .. }
         | NeedSpec::CasesEnded { .. }
         | NeedSpec::Parent(_)
         | NeedSpec::Slot { .. }
         | NeedSpec::Message { .. }
-        | NeedSpec::BoundReached { .. } => false,
+        | NeedSpec::BoundReached { .. } => BranchState::Viable,
     }
 }
 
@@ -454,7 +507,8 @@ fn case_has_broken_gate<S: TrailStore, C: Clock>(
         !step.optional
             && step.needs.iter().zip(ns.needs.iter()).any(|(need, next)| {
                 next.status != NeedStatus::Met
-                    && need_is_broken(need, (case_id, snap.data()), &awaited, fault)
+                    && need_branch_state(eng, need, (case_id, snap.data()), &awaited, fault)
+                        == BranchState::Broken
             })
     })
 }

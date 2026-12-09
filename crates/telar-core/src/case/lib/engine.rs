@@ -28,8 +28,8 @@ use super::rule_version::RuleVersion;
 use super::table_apply::awaited_checks_for_record;
 use super::wait_withdraw::{ActiveWait, run_record_wait, run_withdraw_case};
 use super::{
-    ActionOutcome, AwaitedCheck, CaseSnapshot, CheckOutcome, PendingAction, ReadScope,
-    ReadSnapshot, ReplayError, WorldReducer,
+    ActionOutcome, AwaitedCheck, CaseSnapshot, CheckOutcome, ExactCheckArgs, PendingAction,
+    ReadScope, ReadSnapshot, ReplayError, WorldReducer,
 };
 use crate::protocol::{
     CaseId, CasesSpec, CheckId, DataMap, FactId, InstallationSpec, NamespacedName, NonEmptyString,
@@ -509,6 +509,19 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         let mut evals = self.evaluators.borrow_mut();
         self.reducer
             .case_awaited_checks(case_id, (&self.validators, &mut **evals))
+    }
+
+    #[must_use]
+    pub fn case_check_outcome(
+        &self,
+        case_id: &CaseId,
+        check: &CheckId,
+        args: &DataMap,
+    ) -> Option<bool> {
+        let rec = self.reducer.table().cases.get(case_id)?;
+        rec.observations
+            .get(&(check.clone(), ExactCheckArgs(args.clone())))
+            .copied()
     }
 
     #[must_use]

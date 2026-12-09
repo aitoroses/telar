@@ -26,7 +26,8 @@ use telar_core::trail::TrailStore;
 use telar_core::world::{ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
 use telar_std::host::{
-    CaseSeatStatus, CaseStatus, RunnerState, TurnRecord, classify_case_status, holder_rotations,
+    CaseSeatStatus, CaseStatus, RunnerState, StuckReason, TurnRecord, classify_case_status,
+    holder_rotations,
 };
 use telar_store::sqlite::SqliteTrailStore;
 use telar_view::build::{
@@ -571,7 +572,8 @@ fn inspect_engine(
         .map_err(|msg| status_err("STATE_ERROR", msg))?;
     let replies = read_active_replies(home, &active_ids);
     let faults = combine_gate_faults(&unobs_map, &check_err_map);
-    let stranded = stranded_map(engine, &faults);
+    let mut stranded = stranded_map(engine, &faults);
+    merge_active_gate_notices(engine, home, &mut stranded);
     let cases = collect_cases(engine, &home.name, (&turns, &replies, &stranded));
     let has_waiting_work = !cases.is_empty()
         || !engine.awaited_checks().is_empty()
@@ -587,6 +589,36 @@ fn inspect_engine(
         rotated_seats: build_rotated_docs(engine),
         has_waiting_work,
     })
+}
+
+fn merge_active_gate_notices(
+    engine: &TrailEngine,
+    home: &InstallationHome,
+    stranded: &mut BTreeMap<CaseId, String>,
+) {
+    let Ok(notices) = home.read_stuck_notices() else {
+        return;
+    };
+    for (key, notice) in notices {
+        if !key.starts_with("gate:") {
+            continue;
+        }
+        let StuckReason::GateBroken { ref check, .. } = notice.reason else {
+            continue;
+        };
+        for raw in &notice.cases {
+            if let Ok(cid) = CaseId::new(raw)
+                && engine
+                    .case_awaited_checks(&cid)
+                    .iter()
+                    .any(|c| c.check().as_str() == check)
+            {
+                stranded
+                    .entry(cid)
+                    .or_insert_with(|| notice.reason.summary());
+            }
+        }
+    }
 }
 
 fn read_active_replies(

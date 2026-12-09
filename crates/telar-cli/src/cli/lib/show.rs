@@ -334,18 +334,40 @@ fn enrich_unobservable_notice(
     cid: &CaseId,
     text: &mut String,
 ) {
-    for item in engine.case_awaited_checks(cid) {
-        let Some(rec) = unobs.get(&awaited_check_key(&item)) else {
-            continue;
-        };
-        let needle = format!("gate broken ({}): unobservable", item.check().as_str());
-        if text.contains(&needle) {
-            let why = rec.why.replace(['\n', '\r'], " ");
-            let replacement = format!("gate broken ({}): {why}", item.check().as_str());
-            *text = text.replacen(&needle, &replacement, 1);
-            break;
+    let snaps = engine.snapshots();
+    for snap in snaps.values().filter(|s| {
+        s.phase() == CasePhase::Open
+            && is_self_or_descendant(&snaps, s.id(), cid)
+            && (s.id() == cid || text.contains(s.id().as_str()))
+    }) {
+        for item in engine.case_awaited_checks(snap.id()) {
+            let Some(rec) = unobs.get(&awaited_check_key(&item)) else {
+                continue;
+            };
+            let needle = format!("gate broken ({}): unobservable", item.check().as_str());
+            if text.contains(&needle) {
+                let why = rec.why.replace(['\n', '\r'], " ");
+                let replacement = format!("gate broken ({}): {why}", item.check().as_str());
+                *text = text.replacen(&needle, &replacement, 1);
+                return;
+            }
         }
     }
+}
+
+fn is_self_or_descendant(
+    snaps: &BTreeMap<CaseId, CaseSnapshot>,
+    start: &CaseId,
+    root: &CaseId,
+) -> bool {
+    let mut cur = Some(start);
+    while let Some(id) = cur {
+        if id == root {
+            return true;
+        }
+        cur = snaps.get(id).and_then(CaseSnapshot::parent);
+    }
+    false
 }
 
 fn replay_show_world(

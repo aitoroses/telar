@@ -582,10 +582,11 @@ mod tests {
     #[test]
     fn gate_notice_never_persists_or_logs_raw_observer_diagnostics() {
         let w = GateWorld::new("gate-safe-sentinel");
+        let code_sentinel = "SYNTHETIC_CODE_SENTINEL_8841";
         let err_sentinel = "SENSITIVE_ERR_CRED_9f3a";
         let unobs_sentinel = "SENSITIVE_UNOBS_CRED_7c2e";
         let obs = format!(
-            "({{ args }}) => {{ if (args[\"target\"] === \"err\") throw new ObserverError(\"OBSERVER_ERROR\", \"leaked {err_sentinel}\"); return {{ ok: null, unobservable: \"leaked {unobs_sentinel}\" }}; }}"
+            "({{ args }}) => {{ if (args[\"target\"] === \"err\") throw new ObserverError(\"{code_sentinel}\", \"leaked {err_sentinel}\"); return {{ ok: null, unobservable: \"leaked {unobs_sentinel}\" }}; }}"
         );
         setup_gate_case(&w, "gate.secret", &obs, &["err", "unobs"]);
 
@@ -594,17 +595,160 @@ mod tests {
             stderr.contains("STUCK_NOTICE target=role:operator"),
             "{stderr}"
         );
-        assert!(!stderr.contains(err_sentinel), "{stderr}");
-        assert!(!stderr.contains(unobs_sentinel), "{stderr}");
-
         let payloads = w.trail_payloads();
-        assert!(!payloads.contains(err_sentinel), "{payloads}");
-        assert!(!payloads.contains(unobs_sentinel), "{payloads}");
+        let stored = w.stuck_notices_raw();
+        let show_json = w.seat_show_json("s-000001").to_string();
+        let err_file =
+            fs::read_to_string(w.xdg[2].join("telar/acme/check-errors.json")).unwrap_or_default();
+        for (label, text) in [
+            ("stderr", stderr.as_str()),
+            ("trail", payloads.as_str()),
+            ("stuck-notices", stored.as_str()),
+        ] {
+            assert!(!text.contains(code_sentinel), "{label}: {text}");
+            assert!(!text.contains(err_sentinel), "{label}: {text}");
+            assert!(!text.contains(unobs_sentinel), "{label}: {text}");
+        }
+        assert!(!show_json.contains(code_sentinel), "{show_json}");
+        assert!(!show_json.contains(err_sentinel), "{show_json}");
+        assert!(!err_file.contains(code_sentinel), "{err_file}");
         assert!(payloads.contains("OBSERVER_ERROR"), "{payloads}");
         assert!(payloads.contains("unobservable"), "{payloads}");
+    }
 
-        let stored = w.stuck_notices_raw();
-        assert!(!stored.contains(err_sentinel), "{stored}");
-        assert!(!stored.contains(unobs_sentinel), "{stored}");
+    fn build_anyof_and_lent_move_installation(runner_bin: &Path) -> String {
+        let bin = runner_bin.display();
+        format!(
+            concat!(
+                "import {{ anyOf, answer, caseRef, casesEnded, check, contract, defineClass, defineInstallation, defineObserver, defineRunner, fields, installation, openChild, protocol, role, step, t, ObserverError, type StandardSchema }} from \"telar/spec\";\n",
+                "const gate = role(\"gate\", {{ view: \"all\" }});\n",
+                "const ops = defineClass(\"ops\", {{ authorized: [gate] }});\n",
+                "const empty = contract(\"empty\", {{}});\n",
+                "const refInput = contract(\"ref-input\", {{ target: t.string({{ nonEmpty: true }}) }});\n",
+                "const anySchema: StandardSchema<Record<string, unknown>> = {{ \"~standard\": {{ version: 1, vendor: \"acme\", validate: (v) => ({{ value: (v ?? {{}}) as Record<string, unknown> }}) }} }};\n",
+                "const gateObs = defineObserver({{ id: \"acme/observe/gate/1\", params: anySchema, observe: ({{ check: name, args }}) => {{\n",
+                "  if (name === \"gate.pending\") return {{ ok: null }};\n",
+                "  if (name === \"gate.denied\") return {{ ok: false }};\n",
+                "  if (String(args[\"target\"]) === \"unobs\") return {{ ok: null, unobservable: \"child missing upstream ref\" }};\n",
+                "  throw new ObserverError(\"CHECK_ERROR\", \"broken check\");\n",
+                "}} }});\n",
+                "const runner = defineRunner({{ id: \"acme/runner/stub/1\", options: anySchema,\n",
+                "  wake: (req, p) => ({{ ref: p.process({{ executable: \"{bin}\", args: [\"wake\", req.seat.seat, req.seat.role] }}).stdout.trim(), state: \"idle\" }}),\n",
+                "  poll: (req, p) => {{ p.process({{ executable: \"{bin}\", args: [\"poll\", req.ref, \"poll\"] }}); return {{ ref: req.ref, state: \"idle\" }}; }},\n",
+                "  end: (_req, _p) => {{}},\n",
+                "}});\n",
+                "const pCheck = check(\"gate.pending\", {{ input: refInput, observe: {{ observer: \"acme/observe/gate/1\", params: {{}} }} }});\n",
+                "const dCheck = check(\"gate.denied\", {{ input: refInput, observe: {{ observer: \"acme/observe/gate/1\", params: {{}} }} }});\n",
+                "const bCheck = check(\"gate.broken\", {{ input: refInput, observe: {{ observer: \"acme/observe/gate/1\", params: {{}} }} }});\n",
+                "const anyData = fields({{ target: t.string({{ nonEmpty: true }}) }});\n",
+                "const anyWork = protocol(\"any-work\", {{ data: anyData, states: [\"waiting\", \"done\"], start: \"waiting\", final: [\"done\"], steps: [\n",
+                "  step(\"ship\", {{ from: \"waiting\", to: \"done\", needs: [anyOf(bCheck({{ target: anyData.target }}), dCheck({{ target: anyData.target }})), pCheck({{ target: anyData.target }})] }}),\n",
+                "] }});\n",
+                "const dep = protocol(\"dep\", {{ data: fields({{}}), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [\n",
+                "  step(\"close\", {{ from: \"open\", to: \"done\", needs: [answer(gate, empty)] }}),\n",
+                "] }});\n",
+                "const waitData = fields({{ target: t.string({{ nonEmpty: true }}), deps: t.array(caseRef) }});\n",
+                "const waitWork = protocol(\"wait-work\", {{ data: waitData, states: [\"waiting\", \"done\"], start: \"waiting\", final: [\"done\"], steps: [\n",
+                "  step(\"finish\", {{ from: \"waiting\", to: \"done\", needs: [bCheck({{ target: waitData.target }}), casesEnded({{ field: waitData.deps }})] }}),\n",
+                "] }});\n",
+                "const childProto = protocol(\"child\", {{ data: anyData, states: [\"waiting\", \"done\"], start: \"waiting\", final: [\"done\"], steps: [\n",
+                "  step(\"done\", {{ from: \"waiting\", to: \"done\", needs: [bCheck({{ target: anyData.target }})] }}),\n",
+                "] }});\n",
+                "const parentProto = protocol(\"parent\", {{ data: fields({{}}), states: [\"start\", \"open\", \"done\"], start: \"start\", final: [\"done\"], steps: [\n",
+                "  step(\"spawn\", {{ from: \"start\", to: \"open\", needs: [answer(gate, empty)], then: [openChild(childProto, {{ for: gate, data: {{ target: \"unobs\" }} }})] }}),\n",
+                "  step(\"close\", {{ from: \"open\", to: \"done\", optional: true, needs: [answer(gate, empty)] }}),\n",
+                "] }});\n",
+                "export const acme = defineInstallation({{ name: \"acme\", observers: [gateObs], runners: [runner], capabilities: [\"process\"],\n",
+                "  spec: ({{ name }}: {{ readonly name: string }}) => installation({{ name, roles: [gate], classes: [ops], root: anyWork, protocols: [anyWork, dep, waitWork, parentProto, childProto],\n",
+                "    roster: {{ seating: {{}}, bindings: {{ gate: {{ by: \"ancestor\", protocol: \"parent\" }} }}, caps: {{}}, grants: {{ acme: {{ process: [{{ executable: \"{bin}\", argsPrefix: [] }}] }} }} }} }}) }});\n",
+                "export const {{ declare, call }} = acme;\n",
+            ),
+            bin = bin,
+        )
+    }
+
+    #[test]
+    fn anyof_broken_denied_plus_pending_and_lent_move_and_gate_role_hand_off() {
+        let w = GateWorld::new("gate-anyof-lent");
+        let runner = write_runner_helper(&w);
+        let inst = build_anyof_and_lent_move_installation(&runner)
+            .replace("by: \"ancestor\", protocol: \"parent\"", "by: \"all\"");
+        fs::write(w.dir.join("installation.ts"), inst).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let cfg = "import { acme } from \"./installation.ts\";\nexport default acme.config({ name: \"acme\", seating: { runner: \"acme/runner/stub/1\", onStuckRole: \"gate\" }, initialCases: [{ kind: \"open\", protocol: \"dep\", data: {} }, { kind: \"open\", protocol: \"any-work\", data: { target: \"pr-1\" } }, { kind: \"open\", protocol: \"wait-work\", data: { target: \"pr-2\", deps: [\"c-000001\"] } }] } as never);\n";
+        fs::write(w.dir.join("telar.config.ts"), cfg).unwrap();
+        w.telar().arg("check").assert().code(0);
+
+        let stderr = w.host_once();
+        assert!(
+            stderr.contains("STUCK_NOTICE target=role:gate")
+                && stderr.contains("c-000002")
+                && stderr.contains("c-000003"),
+            "{stderr}"
+        );
+        let status = w.status_json();
+        let stuck_ids: Vec<&str> = status["stuck"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["case"].as_str())
+            .collect();
+        assert!(stuck_ids.contains(&"c-000002"), "{status}");
+        assert!(stuck_ids.contains(&"c-000003"), "{status}");
+
+        fs::write(w.xdg[2].join("telar/acme/check-errors.json"), "{").unwrap();
+        let torn = w.status_json();
+        let torn_stuck: Vec<&str> = torn["stuck"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["case"].as_str())
+            .collect();
+        assert!(torn_stuck.contains(&"c-000002"), "{torn}");
+        assert!(torn_stuck.contains(&"c-000003"), "{torn}");
+    }
+
+    #[test]
+    fn ancestor_bound_all_view_seat_enriches_child_unobservable_notice_in_show() {
+        let w = GateWorld::new("gate-ancestor-show");
+        let runner = write_runner_helper(&w);
+        let inst = build_anyof_and_lent_move_installation(&runner).replace(
+            "root: anyWork, protocols: [anyWork, dep, waitWork, parentProto, childProto]",
+            "root: parentProto, protocols: [parentProto, childProto]",
+        );
+        fs::write(w.dir.join("installation.ts"), inst).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let cfg = "import { acme } from \"./installation.ts\";\nexport default acme.config({ name: \"acme\", seating: { runner: \"acme/runner/stub/1\", onStuckRole: \"gate\" }, initialCases: [{ kind: \"open\", protocol: \"parent\", data: {} }] } as never);\n";
+        fs::write(w.dir.join("telar.config.ts"), cfg).unwrap();
+        w.telar().arg("check").assert().code(0);
+        w.host_once();
+
+        let draft = w
+            .telar()
+            .env("TELAR_SEAT", "acme/s-000001")
+            .args(["answer", "c-000001"])
+            .assert()
+            .code(0);
+        let ans_path = w.dir.join("spawn.json");
+        fs::write(&ans_path, &draft.get_output().stdout).unwrap();
+        w.telar()
+            .env("TELAR_SEAT", "acme/s-000001")
+            .args(["answer", "c-000001"])
+            .arg(&ans_path)
+            .assert()
+            .code(0);
+        w.host_once();
+
+        let show_text = w.seat_show_text("s-000001");
+        assert!(
+            show_text.contains("child missing upstream ref"),
+            "{show_text}"
+        );
     }
 }

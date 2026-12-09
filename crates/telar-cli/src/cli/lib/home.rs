@@ -102,7 +102,7 @@ impl GateFault {
         }
     }
 
-    pub(super) fn scoped_reason(&self) -> &str {
+    pub(super) fn scoped_reason(&self) -> &'static str {
         match self {
             Self::Unobservable(_) => "unobservable",
             Self::Error(e) => safe_fault_code(&e.code),
@@ -117,13 +117,35 @@ impl GateFault {
     }
 }
 
-pub(super) fn safe_fault_code(code: &str) -> &str {
-    let valid = !code.is_empty()
-        && code.len() <= 64
-        && code
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    if valid { code } else { "OBSERVER_ERROR" }
+const SAFE_FAULT_CODES: &[&str] = &[
+    "CHECK_ERROR",
+    "FILES_ERROR",
+    "GITHUB_API_ERROR",
+    "GITHUB_AUTH_MISSING",
+    "GITHUB_UNKNOWN_COMMIT",
+    "GRANT_REFUSED",
+    "HOME_ERROR",
+    "INVALID_INSTANCE",
+    "INVALID_NETWORK_REQUEST",
+    "INVALID_OBSERVER_PARAMS",
+    "INVALID_OBSERVER_RESPONSE",
+    "INVALID_REGISTRATION",
+    "NETWORK_ERROR",
+    "OBSERVER_COMMAND_FAILED",
+    "PROCESS_ERROR",
+    "REPLAY_ERROR",
+    "SECRET_ERROR",
+    "SECRET_NOT_FOUND",
+    "TRAIL_ERROR",
+    "UNKNOWN_OBSERVER",
+];
+
+pub(super) fn safe_fault_code(code: &str) -> &'static str {
+    SAFE_FAULT_CODES
+        .iter()
+        .copied()
+        .find(|&c| c == code)
+        .unwrap_or("OBSERVER_ERROR")
 }
 
 pub(super) type GateFaultMap = BTreeMap<String, GateFault>;

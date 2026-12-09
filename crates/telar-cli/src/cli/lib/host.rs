@@ -391,13 +391,10 @@ fn observe_awaited_checks(
                 }
                 write_observed(opened, &item, &answer)?;
             }
-            Err(rec) => {
-                drop(writeln!(
-                    err,
-                    "{}: check {} failed",
-                    super::home::safe_fault_code(&rec.code),
-                    item.check()
-                ));
+            Err(mut rec) => {
+                let code = super::home::safe_fault_code(&rec.code);
+                code.clone_into(&mut rec.code);
+                drop(writeln!(err, "{code}: check {} failed", item.check()));
                 errors.insert(key, rec);
             }
         }

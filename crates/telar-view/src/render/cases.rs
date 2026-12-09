@@ -413,7 +413,17 @@ fn cell_spans(ctx: &RenderCtx<'_>, i: usize, col: &Col, pref: &[Span]) -> Line {
             at("ageMs", Style::Dim),
         ],
         Col::State { with_age: false } => vec![at("state", Style::State)],
-        Col::WaitingOn => waiting_on_spans(ctx, i, row),
+        Col::WaitingOn => with_broken_tag(
+            (0..row.waiting_on.len())
+                .flat_map(|j| {
+                    (j > 0)
+                        .then(|| Span::label(","))
+                        .into_iter()
+                        .chain([at(&format!("waitingOn/{j}"), Style::Plain)])
+                })
+                .collect(),
+            row,
+        ),
         Col::Cost => row.cost.usd.as_ref().map_or_else(
             || vec![Span::label("unknown")],
             |_| vec![at("cost/usd", Style::Plain)],
@@ -431,31 +441,18 @@ fn cell_spans(ctx: &RenderCtx<'_>, i: usize, col: &Col, pref: &[Span]) -> Line {
     }
 }
 
-fn waiting_on_spans(ctx: &RenderCtx<'_>, i: usize, row: &CasesRow) -> Line {
-    if row.waiting_on.is_empty() {
-        return if row.gate_broken {
-            vec![Span::label("[gate broken]")]
+fn with_broken_tag(mut spans: Line, row: &CasesRow) -> Line {
+    if spans.is_empty() {
+        return vec![Span::label(if row.gate_broken {
+            "[gate broken]"
         } else {
-            vec![Span::label("-")]
-        };
+            "-"
+        })];
     }
-    let mut out: Line = (0..row.waiting_on.len())
-        .flat_map(|j| {
-            (j > 0)
-                .then(|| Span::label(","))
-                .into_iter()
-                .chain([val_span(
-                    &ctx.val,
-                    &format!("/rows/{i}/waitingOn/{j}"),
-                    Style::Plain,
-                    ctx.now,
-                )])
-        })
-        .collect();
     if row.gate_broken {
-        out.extend([Span::gap(1), Span::label("[gate broken]")]);
+        spans.extend([Span::gap(1), Span::label("[gate broken]")]);
     }
-    out
+    spans
 }
 
 fn tree_prefix(doc: &CasesDoc, indices: &[usize], pos: usize, depth: usize, more: Toggle) -> Line {

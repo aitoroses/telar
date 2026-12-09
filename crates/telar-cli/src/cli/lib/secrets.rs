@@ -279,36 +279,21 @@ mod tests {
     }
 
     #[test]
-    fn gh_candidates_probe_system_paths_first_and_skip_shims() {
-        let candidates = gh_candidates(Some(
+    fn gh_candidates_probe_system_paths_and_skip_shims_empty_and_relative() {
+        let want = vec![
+            String::from("/opt/homebrew/bin/gh"),
+            String::from("/usr/local/bin/gh"),
+            String::from("/usr/bin/gh"),
+            String::from("/custom/bin/gh"),
+        ];
+        for path in [
             "/Users/dev/.local/share/mise/shims:/opt/shims/bin:/usr/local/bin:/custom/bin",
-        ));
-        assert_eq!(
-            candidates,
-            vec![
-                String::from("/opt/homebrew/bin/gh"),
-                String::from("/usr/local/bin/gh"),
-                String::from("/usr/bin/gh"),
-                String::from("/custom/bin/gh"),
-            ]
-        );
-    }
-
-    #[test]
-    fn gh_candidates_skip_empty_and_relative_path_entries() {
-        let candidates = gh_candidates(Some(
             ":/Users/dev/.local/share/mise/shims::.:./bin:relative/dir:/custom/bin:",
-        ));
-        assert_eq!(
-            candidates,
-            vec![
-                String::from("/opt/homebrew/bin/gh"),
-                String::from("/usr/local/bin/gh"),
-                String::from("/usr/bin/gh"),
-                String::from("/custom/bin/gh"),
-            ]
-        );
-        assert!(candidates.iter().all(|c| Path::new(c).is_absolute()));
+        ] {
+            let candidates = gh_candidates(Some(path));
+            assert_eq!(candidates, want, "{path}");
+            assert!(candidates.iter().all(|c| Path::new(c).is_absolute()));
+        }
     }
 
     #[test]

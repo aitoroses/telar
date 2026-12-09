@@ -817,17 +817,15 @@ mod tests {
 
         pay(&h, "c-000001", "Escalate");
         pay(&h, "c-000003", "Escalate");
-        assert_eq!(stuck_lines(&h), Vec::<String>::new());
+        let want = [
+            r#"STUCK c-000001 gate broken (github.merged {"repo":"api"}): no pull request has head; step escalate by worker already ran from open and left the case there"#,
+        ];
+        assert_eq!(stuck_lines(&h), want);
         pay(&h, "c-000005", "Close");
         pay(&h, "c-000006", "Close");
         h.telar().args(["host", "--once"]).assert().code(0);
 
-        assert_eq!(
-            stuck_lines(&h),
-            [
-                r#"STUCK c-000001 gate broken (github.merged {"repo":"api"}): no pull request has head; step escalate by worker already ran from open and left the case there"#
-            ]
-        );
+        assert_eq!(stuck_lines(&h), want);
         let text = h.telar().arg("status").assert().code(0);
         let text = String::from_utf8(text.get_output().stdout.clone()).unwrap();
         let stuck: Vec<&str> = text

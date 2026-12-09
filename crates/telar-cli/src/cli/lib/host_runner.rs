@@ -1295,14 +1295,16 @@ fn deliver_stuck_notice(
     if open_cases.is_empty() {
         return Ok(None);
     }
-    for role in stuck_candidate_roles(config, &trail.engine, &item.seat_role) {
+    let is_gate = item.seat.starts_with("gate:");
+    let skip_role = if is_gate { "" } else { item.seat_role.as_str() };
+    for role in stuck_candidate_roles(config, &trail.engine, skip_role) {
         if let Some(notice) =
             try_deliver_notice_to_role((config, home), (trail, err), item, &open_cases, role)?
         {
             return Ok(Some(notice));
         }
     }
-    if has_unread_stuck_notice(&trail.engine, &item.seat, &open_cases) {
+    if is_gate || has_unread_stuck_notice(&trail.engine, &item.seat, &open_cases) {
         return Ok(None);
     }
     let Some(notice) = try_deliver_notice_to_role(
