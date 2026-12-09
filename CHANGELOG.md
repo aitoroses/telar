@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.3.1](https://github.com/aitoroses/telar/compare/v6.3.0...v6.3.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* post pr-title commit status before merging release PRs ([#503](https://github.com/aitoroses/telar/issues/503)) ([b198316](https://github.com/aitoroses/telar/commit/b19831636d670fb59a848fdfba62323dcd1238d4))
+
 ## [6.3.0](https://github.com/aitoroses/telar/compare/v6.2.0...v6.3.0) (2026-12-09)
 
 
