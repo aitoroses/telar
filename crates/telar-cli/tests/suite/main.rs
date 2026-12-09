@@ -34,6 +34,7 @@ mod seam_ids;
 mod seating_cli;
 mod send_cli;
 mod show_cli;
+mod show_parity;
 mod status_cli;
 mod stuck_escalation;
 mod support;

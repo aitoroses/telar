@@ -4,7 +4,7 @@ use crate::protocol::{
     AckDecl, CasesHash, CasesSpec, EffectSpec, MissAction, ProtocolName, ProtocolSpec, RoleBinding,
     RoleName, RosterHash, RulesHash, RulesSpec, SlotLimit, SlotName, verify_bindings_for_protocols,
 };
-use crate::trail::{Entry, Fact, TrailStore};
+use crate::trail::{Entry, Fact, StoredRulesArtifact, TrailStore};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,9 +51,26 @@ impl RulesState {
     }
 
     pub(super) fn load(&mut self, store: &dyn TrailStore) -> Result<(), ReplayError> {
-        for raw in store.read_rules_artifacts()? {
+        self.load_stored(store.read_rules_artifacts()?)
+    }
+
+    pub(super) fn load_stored(
+        &mut self,
+        artifacts: Vec<StoredRulesArtifact>,
+    ) -> Result<(), ReplayError> {
+        for raw in artifacts {
             let rules = raw.check()?;
             self.artifacts.insert(rules.hash().clone(), rules);
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_current_hash(&mut self, hash: &RulesHash) -> Result<(), ReplayError> {
+        if hash != self.current.hash() {
+            let err = || ReplayError::MissingRulesArtifact {
+                rules_hash: hash.to_string(),
+            };
+            self.current = self.artifacts.get(hash).ok_or_else(err)?.clone();
         }
         Ok(())
     }

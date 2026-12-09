@@ -6,6 +6,7 @@ use super::inbox::{SeatMessage, compute_seat_messages};
 use super::next_steps::{NextStep, compute_next_steps};
 use super::optional_steps::{OptionalStep, compute_seat_optional_steps};
 use super::progress::{CaseProgress, compute_case_progress};
+use super::projection::TargetedSeatData;
 use super::queries::{
     Listing, OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view,
 };
@@ -20,9 +21,9 @@ use crate::protocol::{CaseId, CasesHash, CasesSpec, RoleName, ValidatorRegistry}
 use crate::seat::{Principal, SeatId, SeatRecord, SeatView};
 use crate::trail::{
     BatchId, Entry, ExtensionObservation, Fact, OpenOrigin, Seq, StepIndex, StoredEntry,
-    TrailError, TrailStore,
+    StoredSpecArtifact, TrailError, TrailStore,
 };
-use crate::world::{CheckEvaluator, NoEvaluators};
+use crate::world::{CheckEvaluator, NoEvaluators, TimestampMs};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,9 +45,42 @@ pub struct ReplayedWorld {
     awaited_checks: Vec<AwaitedCheck>,
     pending_actions: Vec<PendingAction>,
     active_waits: BTreeMap<CaseId, ActiveWait>,
+    case_state_since: BTreeMap<CaseId, TimestampMs>,
 }
 
 impl ReplayedWorld {
+    pub(super) fn from_seat_parts(
+        reducer: &WorldReducer,
+        debts: BTreeMap<CaseId, Vec<OpenDebt>>,
+        case_progress: BTreeMap<CaseId, CaseProgress>,
+        seat_data: TargetedSeatData,
+    ) -> Self {
+        Self {
+            specs: reducer.artifacts.clone(),
+            cases: reducer.snapshots(),
+            seats: reducer.table.seats.clone(),
+            role_availability: reducer.table.role_availability.clone(),
+            debts,
+            next_steps: BTreeMap::new(),
+            case_progress,
+            seat_debts: seat_data.debts,
+            seat_optional_steps: seat_data.optional_steps,
+            seat_messages: seat_data.messages,
+            seat_views: seat_data.views,
+            seat_briefs: seat_data.briefs,
+            extension_observations: reducer.extension_observations.clone(),
+            entries: Vec::new(),
+            awaited_checks: Vec::new(),
+            pending_actions: reducer.table.pending_actions.values().cloned().collect(),
+            active_waits: collect_active_waits(reducer),
+            case_state_since: state_since(reducer),
+        }
+    }
+
+    #[must_use]
+    pub fn case_state_since(&self, case_id: &CaseId) -> Option<TimestampMs> {
+        self.case_state_since.get(case_id).copied()
+    }
     #[must_use]
     pub const fn specs(&self) -> &BTreeMap<CasesHash, CasesSpec> {
         &self.specs
@@ -375,7 +409,16 @@ fn build_replayed_world(
         active_waits: collect_active_waits(reducer),
         extension_observations: reducer.extension_observations.clone(),
         entries,
+        case_state_since: state_since(reducer),
     }
+}
+
+fn state_since(r: &WorldReducer) -> BTreeMap<CaseId, TimestampMs> {
+    r.table
+        .cases
+        .iter()
+        .map(|(c, rec)| (c.clone(), rec.state_since))
+        .collect()
 }
 
 fn collect_case_progress(
@@ -492,7 +535,15 @@ pub(super) fn load_replay_artifacts_with(
     known_specs: &[CasesSpec],
 ) -> Result<(), ReplayError> {
     reducer.rules.load(store)?;
-    for raw_artifact in store.read_spec_artifacts()? {
+    load_stored_spec_artifacts(reducer, store.read_spec_artifacts()?, known_specs)
+}
+
+pub(super) fn load_stored_spec_artifacts(
+    reducer: &mut WorldReducer,
+    raw_artifacts: Vec<StoredSpecArtifact>,
+    known_specs: &[CasesSpec],
+) -> Result<(), ReplayError> {
+    for raw_artifact in raw_artifacts {
         let checked = raw_artifact.check().map_err(|err| {
             if let TrailError::ArtifactHashMismatch { expected, actual } = err {
                 ReplayError::ArtifactHashMismatch { expected, actual }

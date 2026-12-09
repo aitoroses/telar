@@ -240,6 +240,23 @@ impl SeatRecord {
             SeatPhase::Closed => None,
         }
     }
+    #[must_use]
+    pub(crate) fn from_restored(
+        (id, role, binding, labels): (SeatId, RoleName, SeatKey, SeatLabels),
+        (holder, identity, phase): (SeatHolder, Option<SeatIdentity>, SeatPhase),
+    ) -> Self {
+        let work = BTreeSet::new();
+        Self {
+            id,
+            role,
+            binding,
+            labels,
+            holder,
+            identity,
+            work,
+            phase,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

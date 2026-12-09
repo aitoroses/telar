@@ -572,7 +572,7 @@ pub(super) fn apply_step_taken_t5a(
     Ok(())
 }
 
-fn record_state_entry(
+pub(super) fn record_state_entry(
     table: &mut CaseTable,
     case_id: &CaseId,
     (proto, step_spec, mv): (&ProtocolSpec, &StepSpec, &StepMove<'_>),
@@ -592,6 +592,7 @@ fn record_state_entry(
     rec.state_entered_at = at;
     if let Some(order) = entered {
         rec.state_entered_order = order;
+        rec.state_since = at;
         for (slot, states) in &proto.slots {
             if !states.contains(mv.from) && states.contains(mv.to) {
                 let count = rec.slot_visits.entry(slot.clone()).or_insert(0);

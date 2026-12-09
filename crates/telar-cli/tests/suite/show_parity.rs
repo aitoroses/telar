@@ -1,0 +1,492 @@
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+    use std::env;
+    use std::io::{self, Write};
+    use std::num::NonZeroUsize;
+    use std::path::Path;
+    use std::thread;
+    use telar_core::case::{
+        ActiveProjectionInputs, DebtSubject, Engine, OpenCaseRequest, ReplayedWorld,
+        SeatProjection, SeatTarget, SendMessageRequest, replay_from_store_with,
+    };
+    use telar_core::protocol::{
+        CaseId, DataMap, FieldName, InstallationSpec, MessageKindName, NonEmptyString,
+        ProtocolName, RoleName, StoredInstallationSpec, ValidatorRegistry, parse_exact_json,
+    };
+    use telar_core::seat::{SeatId, SeatKey, SeatPhase, ViewKind};
+    use telar_core::trail::{StoredSpecArtifact, WaitTarget};
+    use telar_core::world::{EvaluatorRegistry, GrantIssuer, ManualClock, PowerKind, TimestampMs};
+    use telar_powers::files::FilesPower;
+    use telar_scratch::scratch;
+    use telar_std::{register_evaluators, register_validators};
+    use telar_store::sqlite::SqliteTrailStore;
+    use telar_view::build::{ShowInputs, ShowMode, show};
+
+    type TestEngine = Engine<SqliteTrailStore, ManualClock>;
+
+    fn default_validators() -> ValidatorRegistry {
+        let mut reg = ValidatorRegistry::new();
+        register_validators(&mut reg);
+        reg
+    }
+
+    fn default_evaluators() -> EvaluatorRegistry {
+        let mut reg = EvaluatorRegistry::new();
+        register_evaluators(&mut reg);
+        reg
+    }
+
+    fn files_power(root: &Path) -> FilesPower {
+        let kind = PowerKind::Files {
+            root: root.to_str().unwrap().to_owned(),
+        };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        FilesPower::from_grant(grant).unwrap()
+    }
+
+    fn dm(entries: &[(&str, Value)]) -> DataMap {
+        entries
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), parse_exact_json(&v.to_string()).unwrap()))
+            .collect()
+    }
+
+    fn show_json(world: &ReplayedWorld, seat_id: &SeatId, now: TimestampMs) -> String {
+        let doc = show(&ShowInputs {
+            instance: String::from("parity"),
+            world,
+            seat_id,
+            sections: BTreeMap::new(),
+            stranded: BTreeMap::new(),
+            now,
+            mode: ShowMode::Compact,
+        });
+        serde_json::to_string(&doc).unwrap()
+    }
+
+    fn answer(
+        engine: &mut Engine<SqliteTrailStore, ManualClock>,
+        case_id: &CaseId,
+        seat_id: &SeatId,
+        payload: &DataMap,
+    ) {
+        let admitted = engine
+            .admit_answer(case_id, seat_id, DebtSubject::State, payload)
+            .unwrap();
+        engine.submit_answer(seat_id, admitted).unwrap();
+    }
+
+    const SPEC_V1: &str = r#"{
+        "format":"telar.spec/1","name":"parity-test","root":"parent",
+        "schemas":{
+            "empty":{"kind":"struct","fields":{}},
+            "note":{"kind":"struct","fields":{"text":{"schema":{"kind":"string"}}}},
+            "parent-data":{"kind":"struct","fields":{"area":{"schema":{"kind":"string"}},"after":{"schema":{"kind":"array","item":{"kind":"string","brand":"CaseRef"}},"optional":true}}},
+            "choice":{"kind":"union","tag":"_tag","variants":{"Loop":{"kind":"struct","fields":{"text":{"schema":{"kind":"string"}}}},"Advance":{"kind":"struct","fields":{}},"Finish":{"kind":"struct","fields":{}}}},
+            "child-data":{"kind":"struct","fields":{"label":{"schema":{"kind":"string"}}}}
+        },
+        "classes":{"ops":{"authorizedRoles":["lead","owner"],"requires":[],"admitsImpossible":false}},
+        "roles":{"lead":{"view":"all","guide":"Lead guide v1"},"owner":{"view":"lineage","guide":"Owner guide v1"},"worker":{"view":"blind","guide":"Worker guide v1"}},
+        "checks":{},"actions":{},
+        "messages":{
+            "ping":{"payload":"note","template":"{{text}}","ack":{"kind":"read","within":60000,"onMiss":[{"kind":"redeliver"}]}},
+            "ask":{"payload":"note","template":"{{text}}","ack":{"kind":"answer","shape":"note","within":60000,"onMiss":[{"kind":"redeliver"}]}}
+        },
+        "protocols":{
+            "parent":{
+                "states":["open","waiting","done"],"start":"open","final":["done"],
+                "data":"parent-data","children":["child"],
+                "steps":[
+                    {"name":"loop","from":"open","to":"open","bound":{"max":3,"onLimit":"lead"},"needs":[{"kind":"answer","roles":["lead"],"shape":"choice","variants":["Loop"]}],"then":[]},
+                    {"name":"advance","from":"open","to":"waiting","needs":[{"kind":"answer","roles":["lead"],"shape":"choice","variants":["Advance"]}],"then":[]},
+                    {"name":"finish","from":"waiting","to":"done","needs":[{"kind":"answer","roles":["lead"],"shape":"choice","variants":["Finish"]},{"kind":"cases-ended","field":"after"}],"then":[]},
+                    {"name":"owner-finish","from":"waiting","to":"done","needs":[{"kind":"answer","roles":["owner"],"shape":"choice","variants":["Finish"]}],"then":[]}
+                ]
+            },
+            "child":{
+                "states":["open","done"],"start":"open","final":["done"],
+                "data":"child-data","children":[],
+                "steps":[{"name":"complete","from":"open","to":"done","needs":[{"kind":"answer","roles":["worker"],"shape":"empty"}],"then":[]}]
+            }
+        },
+        "roster":{"seating":{},"bindings":{"lead":{"by":"all"},"owner":{"by":"field","field":"area"},"worker":{"by":"case"}},"caps":{},"grants":{}}
+    }"#;
+
+    const SPEC_V2: &str = r#"{
+        "format":"telar.spec/1","name":"parity-test","root":"parent",
+        "schemas":{
+            "empty":{"kind":"struct","fields":{}},
+            "note":{"kind":"struct","fields":{"text":{"schema":{"kind":"string"}}}},
+            "parent-data":{"kind":"struct","fields":{"area":{"schema":{"kind":"string"}},"after":{"schema":{"kind":"array","item":{"kind":"string","brand":"CaseRef"}},"optional":true}}},
+            "choice":{"kind":"union","tag":"_tag","variants":{"Loop":{"kind":"struct","fields":{"text":{"schema":{"kind":"string"}}}},"Advance":{"kind":"struct","fields":{}},"Finish":{"kind":"struct","fields":{}}}},
+            "child-data":{"kind":"struct","fields":{"label":{"schema":{"kind":"string"}}}}
+        },
+        "classes":{"ops":{"authorizedRoles":["lead","owner"],"requires":[],"admitsImpossible":false}},
+        "roles":{"lead":{"view":"all","guide":"Lead guide v2 extended"},"owner":{"view":"lineage","guide":"Owner guide v2 extended"},"worker":{"view":"blind","guide":"Worker guide v2 extended"}},
+        "checks":{},"actions":{},
+        "messages":{
+            "ping":{"payload":"note","template":"{{text}}","ack":{"kind":"read","within":60000,"onMiss":[{"kind":"redeliver"}]}},
+            "ask":{"payload":"note","template":"{{text}}","ack":{"kind":"answer","shape":"note","within":60000,"onMiss":[{"kind":"redeliver"}]}}
+        },
+        "protocols":{
+            "parent":{
+                "states":["open","waiting","done"],"start":"open","final":["done"],
+                "data":"parent-data","children":["child"],
+                "steps":[
+                    {"name":"loop","from":"open","to":"open","bound":{"max":3,"onLimit":"lead"},"needs":[{"kind":"answer","roles":["lead"],"shape":"choice","variants":["Loop"]}],"then":[]},
+                    {"name":"advance","from":"open","to":"waiting","needs":[{"kind":"answer","roles":["lead"],"shape":"choice","variants":["Advance"]}],"then":[]},
+                    {"name":"finish","from":"waiting","to":"done","needs":[{"kind":"answer","roles":["lead"],"shape":"choice","variants":["Finish"]},{"kind":"cases-ended","field":"after"}],"then":[]},
+                    {"name":"owner-finish","from":"waiting","to":"done","needs":[{"kind":"answer","roles":["owner"],"shape":"choice","variants":["Finish"]}],"then":[]}
+                ]
+            },
+            "child":{
+                "states":["open","done"],"start":"open","final":["done"],
+                "data":"child-data","children":[],
+                "steps":[{"name":"complete","from":"open","to":"done","needs":[{"kind":"answer","roles":["worker"],"shape":"empty"}],"then":[]}]
+            }
+        },
+        "roster":{"seating":{},"bindings":{"lead":{"by":"all"},"owner":{"by":"field","field":"area"},"worker":{"by":"case"}},"caps":{},"grants":{}}
+    }"#;
+
+    fn spec(raw: &str) -> InstallationSpec {
+        StoredInstallationSpec::from_json_str(raw)
+            .unwrap()
+            .admit()
+            .unwrap()
+    }
+
+    fn new_engine(dir: &Path, raw_spec: &str) -> Engine<SqliteTrailStore, ManualClock> {
+        let power = files_power(dir);
+        let store =
+            SqliteTrailStore::open_granted(power.open_sqlite("trail.sqlite").unwrap()).unwrap();
+        Engine::new(
+            spec(raw_spec),
+            store,
+            ManualClock::new(TimestampMs::new(1_000)),
+            default_validators(),
+            (Box::new(default_evaluators()), None),
+        )
+        .unwrap()
+    }
+
+    fn assert_all_seats_parity(store: &SqliteTrailStore, now: TimestampMs) -> usize {
+        let validators = default_validators();
+        let mut evaluators = default_evaluators();
+        let full = replay_from_store_with(store, &validators, &mut evaluators).unwrap();
+        for seat_id in full.seats().keys() {
+            let inputs = store
+                .read_active_projection(Some(seat_id.as_str()))
+                .unwrap();
+            let projected = SeatProjection::from_active_inputs(inputs, None)
+                .unwrap()
+                .build_world(SeatTarget::Single(seat_id), (&validators, &mut evaluators));
+            assert_eq!(
+                show_json(&projected, seat_id, now),
+                show_json(&full, seat_id, now),
+                "ShowDoc mismatch for seat {seat_id}"
+            );
+        }
+        full.seats().len()
+    }
+
+    fn open_parent(engine: &mut Engine<SqliteTrailStore, ManualClock>, data: DataMap) -> CaseId {
+        engine
+            .open_case_with(OpenCaseRequest {
+                protocol: ProtocolName::new("parent").unwrap(),
+                parent: None,
+                for_role: None,
+                scope: None,
+                data,
+            })
+            .unwrap()
+            .case_id
+    }
+
+    fn open_child(
+        engine: &mut Engine<SqliteTrailStore, ManualClock>,
+        parent: &CaseId,
+        label: &str,
+    ) -> (CaseId, SeatId) {
+        let child = engine
+            .open_case_with(OpenCaseRequest {
+                protocol: ProtocolName::new("child").unwrap(),
+                parent: Some(parent.clone()),
+                for_role: None,
+                scope: None,
+                data: dm(&[("label", json!(label))]),
+            })
+            .unwrap()
+            .case_id;
+        let seat = engine
+            .bind_seat(
+                RoleName::new("worker").unwrap(),
+                SeatKey::Case {
+                    case_id: child.clone(),
+                },
+            )
+            .unwrap()
+            .seat_id;
+        (child, seat)
+    }
+
+    fn build_active_blind_fixture(dir: &Path) -> (TestEngine, Vec<SeatId>) {
+        let mut engine = new_engine(dir, SPEC_V1);
+        let lead = engine
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+        let owner = engine
+            .bind_seat(
+                RoleName::new("owner").unwrap(),
+                SeatKey::Field {
+                    field: FieldName::new("area").unwrap(),
+                    value: NonEmptyString::new("alpha").unwrap(),
+                },
+            )
+            .unwrap()
+            .seat_id;
+        let dep = open_parent(&mut engine, dm(&[("area", json!("alpha"))]));
+        answer(&mut engine, &dep, &lead, &dm(&[("_tag", json!("Advance"))]));
+        answer(&mut engine, &dep, &owner, &dm(&[("_tag", json!("Finish"))]));
+
+        let parent = open_parent(
+            &mut engine,
+            dm(&[("area", json!("alpha")), ("after", json!([dep.as_str()]))]),
+        );
+        engine.clock_mut().set(TimestampMs::new(2_000));
+        answer(
+            &mut engine,
+            &parent,
+            &lead,
+            &dm(&[("_tag", json!("Loop")), ("text", json!("self"))]),
+        );
+        engine.clock_mut().set(TimestampMs::new(3_000));
+        answer(
+            &mut engine,
+            &parent,
+            &lead,
+            &dm(&[("_tag", json!("Advance"))]),
+        );
+        let (open_worker, closed_worker) = add_fixture_children(&mut engine, &parent, &lead);
+        (engine, vec![lead, owner, open_worker, closed_worker])
+    }
+
+    fn add_fixture_children(
+        engine: &mut TestEngine,
+        parent: &CaseId,
+        lead: &SeatId,
+    ) -> (SeatId, SeatId) {
+        let (closed_kid, closed_worker) = open_child(engine, parent, "done-kid");
+        send_msg(engine, &closed_kid, lead, "ask", "open-ack-on-closed");
+        answer(engine, &closed_kid, &closed_worker, &dm(&[]));
+        let (cancel_kid, _) = open_child(engine, parent, "cancel-kid");
+        engine
+            .cancel_case(&cancel_kid, String::from("cancelled"))
+            .unwrap();
+        let (open_kid, open_worker) = open_child(engine, parent, "open-kid");
+        let waiting_case = open_parent(engine, dm(&[("area", json!("alpha"))]));
+        engine
+            .record_wait(
+                &waiting_case,
+                lead,
+                vec![WaitTarget::Case {
+                    case_id: open_kid.clone(),
+                }],
+                None,
+            )
+            .unwrap();
+        send_msg(engine, &open_kid, lead, "ping", "unread-msg");
+        (open_worker, closed_worker)
+    }
+
+    fn send_msg(
+        engine: &mut Engine<SqliteTrailStore, ManualClock>,
+        case_id: &CaseId,
+        seat_id: &SeatId,
+        kind: &str,
+        text: &str,
+    ) {
+        engine
+            .send_message(SendMessageRequest {
+                case_id: case_id.clone(),
+                seat_id: seat_id.clone(),
+                to_role: RoleName::new("worker").unwrap(),
+                message_kind: MessageKindName::new(kind).unwrap(),
+                payload: dm(&[("text", json!(text))]),
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn show_parity_fixture_active_and_blind_seats() {
+        let dir = scratch("show-parity-active-blind").unwrap();
+        let (engine, active_seats) = build_active_blind_fixture(&dir);
+        let store = engine.store();
+        let now = TimestampMs::new(9_000);
+        assert!(assert_all_seats_parity(store, now) >= 5);
+
+        let proj =
+            SeatProjection::from_active_inputs(store.read_active_projection(None).unwrap(), None)
+                .unwrap();
+        let validators = default_validators();
+        let mut evaluators = default_evaluators();
+        let active_world =
+            proj.build_world(SeatTarget::ActiveSeats, (&validators, &mut evaluators));
+        let full = replay_from_store_with(store, &validators, &mut evaluators).unwrap();
+        for sid in &active_seats {
+            assert_eq!(
+                show_json(&active_world, sid, now),
+                show_json(&full, sid, now)
+            );
+        }
+
+        let bad = ActiveProjectionInputs {
+            entries: Vec::new(),
+            spec_artifacts: vec![StoredSpecArtifact {
+                cases_hash: String::from("not-a-hash"),
+                canonical_json: String::from("{}"),
+                stored_at_ms: 0,
+            }],
+            rules_artifacts: Vec::new(),
+        };
+        assert!(SeatProjection::from_active_inputs(bad, None).is_err());
+    }
+
+    #[test]
+    fn show_parity_fixture_closed_seats_and_upcasts() {
+        let dir = scratch("show-parity-closed-upcasts").unwrap();
+        let mut engine = new_engine(&dir, SPEC_V1);
+        let lead = engine
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+        let closed_owner = engine
+            .bind_seat(
+                RoleName::new("owner").unwrap(),
+                SeatKey::Field {
+                    field: FieldName::new("area").unwrap(),
+                    value: NonEmptyString::new("alpha").unwrap(),
+                },
+            )
+            .unwrap()
+            .seat_id;
+        let c1 = open_parent(&mut engine, dm(&[("area", json!("alpha"))]));
+        let (kid, closed_worker) = open_child(&mut engine, &c1, "k1");
+        answer(&mut engine, &kid, &closed_worker, &dm(&[]));
+        engine.close_seat(&closed_worker).unwrap();
+        answer(&mut engine, &c1, &lead, &dm(&[("_tag", json!("Advance"))]));
+        answer(
+            &mut engine,
+            &c1,
+            &closed_owner,
+            &dm(&[("_tag", json!("Finish"))]),
+        );
+        engine.close_seat(&closed_owner).unwrap();
+
+        engine.adopt_spec(spec(SPEC_V2), None).unwrap();
+        let c2 = open_parent(&mut engine, dm(&[("area", json!("beta"))]));
+        answer(&mut engine, &c2, &lead, &dm(&[("_tag", json!("Advance"))]));
+        assert_eq!(
+            assert_all_seats_parity(engine.store(), TimestampMs::new(5_000)),
+            3
+        );
+    }
+
+    fn verify_live_worker(
+        (dir, name): (&Path, &str),
+        (full, validators): (&ReplayedWorld, &ValidatorRegistry),
+        seat_ids: &[&SeatId],
+        (wi, workers, now): (usize, usize, TimestampMs),
+    ) {
+        let store = SqliteTrailStore::open_existing_granted(
+            files_power(dir).open_existing_sqlite(name).unwrap(),
+        )
+        .unwrap();
+        let mut evals = default_evaluators();
+        for (idx, &seat_id) in seat_ids.iter().skip(wi).step_by(workers).enumerate() {
+            let inputs = store
+                .read_active_projection(Some(seat_id.as_str()))
+                .unwrap();
+            let cached = (!(wi == 1 && idx == 0)).then_some(full.specs());
+            let projected = SeatProjection::from_active_inputs(inputs, cached)
+                .unwrap()
+                .build_world(SeatTarget::Single(seat_id), (validators, &mut evals));
+            assert_eq!(
+                show_json(&projected, seat_id, now),
+                show_json(full, seat_id, now),
+                "ShowDoc mismatch on live trail copy for seat {seat_id}"
+            );
+        }
+    }
+
+    fn seat_counts(full: &ReplayedWorld) -> (usize, usize, usize) {
+        let active = full
+            .seats()
+            .values()
+            .filter(|s| s.phase() == SeatPhase::Active)
+            .count();
+        let closed = full.seats().len().saturating_sub(active);
+        let blind = full
+            .seats()
+            .values()
+            .filter(|s| is_blind_seat(full, s.role()))
+            .count();
+        (active, closed, blind)
+    }
+
+    #[test]
+    fn show_parity_live_trail_copy() {
+        let Some(trail_path) = env::var_os("TELAR_PARITY_TRAIL") else {
+            return;
+        };
+        let path = Path::new(&trail_path);
+        let dir = path.parent().unwrap();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let store = SqliteTrailStore::open_existing_granted(
+            files_power(dir).open_existing_sqlite(name).unwrap(),
+        )
+        .unwrap();
+        let validators = default_validators();
+        let mut evaluators = default_evaluators();
+        let full = replay_from_store_with(&store, &validators, &mut evaluators).unwrap();
+        let now = TimestampMs::new(1_700_000_000_000);
+        let seat_ids: Vec<&SeatId> = full.seats().keys().collect();
+        let (active, closed, blind) = seat_counts(&full);
+        let workers = thread::available_parallelism()
+            .map_or(4, NonZeroUsize::get)
+            .clamp(1, 16);
+        let run = |wi| {
+            verify_live_worker(
+                (dir, name),
+                (&full, &validators),
+                &seat_ids,
+                (wi, workers, now),
+            );
+        };
+        thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|wi| scope.spawn(move || run(wi)))
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+        let total = seat_ids.len();
+        writeln!(
+            io::stdout().lock(),
+            "compared {total} seats ({active} active, {closed} closed, {blind} blind): 0 mismatches"
+        )
+        .unwrap();
+    }
+
+    fn is_blind_seat(world: &ReplayedWorld, role: &RoleName) -> bool {
+        world.specs().values().any(|spec| {
+            spec.protocols().keys().any(|proto| {
+                spec.effective_role_view(proto, role)
+                    .is_some_and(|v| v.kind() == ViewKind::Blind)
+            })
+        })
+    }
+}
