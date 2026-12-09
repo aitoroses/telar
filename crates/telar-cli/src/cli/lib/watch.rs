@@ -89,11 +89,34 @@ pub(super) fn open_watcher(targets: &[WatchTarget<'_>]) -> Result<Option<FileWat
         }
         if target.state == StateWatch::TrailAndState
             && let Some(existing) = &mut watcher
-            && let Ok(state_files) = target.home.state_files()
-            && existing.add_dir(&state_files, ".").is_err()
-        {}
+        {
+            attach_state_watches(existing, target.home)?;
+        }
     }
     Ok(watcher)
+}
+
+fn attach_state_watches(watcher: &mut FileWatcher, home: &InstallationHome) -> Result<(), Refusal> {
+    let state_files = home.state_files().map_err(|msg| {
+        cli_refusal(
+            "TRAIL_ERROR",
+            msg,
+            "Check the installation state directory.",
+        )
+    })?;
+    for rel in [".", "turns", "seats"] {
+        match watcher.add_dir_json(&state_files, rel) {
+            Ok(()) | Err(FilesError::NotFound { .. }) => {}
+            Err(err) => {
+                return Err(cli_refusal(
+                    "TRAIL_ERROR",
+                    format!("cannot watch state {rel:?} for {}: {err}", home.name),
+                    "Check permissions and watcher limits on the state directory.",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn attach_trail(
@@ -187,6 +210,7 @@ fn write_or_broken_pipe(out: &mut impl Write, bytes: &[u8]) -> io::Result<bool> 
 pub(super) fn status_key(doc: &StatusDoc) -> io::Result<String> {
     let mut normalized = doc.clone();
     for inst in &mut normalized.instances {
+        inst.last_pass_at = None;
         inst.last_pass_age_ms = None;
     }
     for row in normalized

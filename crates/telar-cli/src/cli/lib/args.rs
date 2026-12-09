@@ -1,5 +1,5 @@
 use super::build::BuildArgs;
-use super::completion;
+use super::completion::{self, CaseCompleter};
 use super::draft::{SeatAnswerArgs, SeatAnswerMode};
 use super::explore::ExploreArgs;
 use super::query::QueryArgs;
@@ -9,7 +9,7 @@ use anstream::ColorChoice;
 use anstyle::{AnsiColor, Style};
 use clap::builder::{NonEmptyStringValueParser, Styles};
 use clap::{Parser, Subcommand, ValueEnum};
-use clap_complete::engine::ArgValueCandidates;
+use clap_complete::engine::{ArgValueCandidates, ArgValueCompleter};
 use telar_core::protocol::FactId;
 
 const STYLES: Styles = Styles::styled()
@@ -252,7 +252,7 @@ pub(super) enum Verb {
         #[arg(
             long,
             value_name = "CASE",
-            add = ArgValueCandidates::new(completion::cases),
+            add = ArgValueCompleter::new(CaseCompleter),
             help = "Subtree under <id> or <instance>/<id>"
         )]
         under: Option<String>,
@@ -288,7 +288,7 @@ pub(super) enum Verb {
             required = true,
             num_args = 1..,
             value_name = "QUERY",
-            add = ArgValueCandidates::new(completion::cases),
+            add = ArgValueCompleter::new(CaseCompleter),
             help = "Case id (<id> or <instance>/<id>) or title words"
         )]
         query: Vec<String>,
@@ -430,7 +430,7 @@ pub(super) enum Verb {
 pub(super) struct AnswerArgs {
     #[arg(
         value_name = "CASE-OR-MESSAGE",
-        add = ArgValueCandidates::new(completion::cases),
+        add = ArgValueCompleter::new(CaseCompleter),
         help = "The case or message to answer"
     )]
     target: String,

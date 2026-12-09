@@ -1,11 +1,11 @@
 use super::Streams;
-use super::completion;
+use super::completion::{self, CaseCompleter};
 use super::draft::{OpenedTrail, close_plugins, engine_err};
 use super::home::CliEnv;
 use super::seat_identity::resolve_seat_context;
 use super::send::{Sender, open_as_sender, resolve_sender_seat};
 use clap::ArgAction;
-use clap_complete::engine::ArgValueCandidates;
+use clap_complete::engine::{ArgValueCandidates, ArgValueCompleter};
 use std::io::{self, Write};
 use telar_core::protocol::{CaseId, CheckId, DataMap, NonEmptyString, parse_exact_json};
 use telar_core::trail::WaitTarget;
@@ -14,7 +14,7 @@ use telar_powers::process::ExitCode;
 #[derive(clap::Args)]
 pub(super) struct WaitArgs {
     #[arg(
-        add = ArgValueCandidates::new(completion::cases),
+        add = ArgValueCompleter::new(CaseCompleter),
         help = "The open case to wait"
     )]
     case: String,
@@ -22,7 +22,7 @@ pub(super) struct WaitArgs {
         long = "on",
         value_name = "CASE",
         action = ArgAction::Append,
-        add = ArgValueCandidates::new(completion::cases),
+        add = ArgValueCompleter::new(CaseCompleter),
         help = "Wait until this open case ends (repeatable)"
     )]
     on: Vec<String>,
@@ -62,7 +62,7 @@ pub(super) struct WaitArgs {
 #[derive(clap::Args)]
 pub(super) struct WithdrawArgs {
     #[arg(
-        add = ArgValueCandidates::new(completion::cases),
+        add = ArgValueCompleter::new(CaseCompleter),
         help = "The open case to withdraw"
     )]
     case: String,

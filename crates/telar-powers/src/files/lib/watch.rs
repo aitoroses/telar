@@ -1,6 +1,6 @@
 use super::{
-    FilesError, FilesPower, SQLITE_SIDECARS, canonical_root_dir, check_sqlite_and_sidecars,
-    parse_relative_path, reject_if_symlink, resolve_entry_under_root,
+    FilesError, FilesPower, SQLITE_SIDECARS, canonical_root_dir, canonical_root_if_present,
+    check_sqlite_and_sidecars, parse_relative_path, reject_if_symlink, resolve_entry_under_root,
     walk_existing_without_symlinks,
 };
 use core::fmt;
@@ -48,8 +48,12 @@ impl FileWatcher {
         Ok(())
     }
 
-    pub fn add_dir(&mut self, files: &FilesPower, relative_path: &str) -> Result<(), FilesError> {
-        let watcher = build_dir_watcher(files.root(), relative_path, self.tx.clone())?;
+    pub fn add_dir_json(
+        &mut self,
+        files: &FilesPower,
+        relative_path: &str,
+    ) -> Result<(), FilesError> {
+        let watcher = build_dir_json_watcher(files.root(), relative_path, self.tx.clone())?;
         self.watchers.push(watcher);
         Ok(())
     }
@@ -122,10 +126,11 @@ fn build_file_watcher(
     tx: Sender<WatchChange>,
 ) -> Result<RecommendedWatcher, FilesError> {
     let (parent, names) = resolve_watch_target(root, relative_path)?;
-    let watch_names = names.clone();
+    #[cfg(target_os = "macos")]
+    let macos_names = names.clone();
     let mut watcher = recommended_watcher(move |res: notify::Result<Event>| {
         if let Ok(event) = res
-            && matches_file_event(&event, &watch_names)
+            && matches_file_event(&event, &names)
             && tx.send(WatchChange).is_err()
         {}
     })
@@ -134,7 +139,7 @@ fn build_file_watcher(
         .watch(&parent, RecursiveMode::NonRecursive)
         .map_err(|err| watch_err(&err))?;
     #[cfg(target_os = "macos")]
-    watch_existing_siblings(&mut watcher, &parent, &names)?;
+    watch_existing_siblings(&mut watcher, &parent, &macos_names)?;
     Ok(watcher)
 }
 
@@ -168,30 +173,81 @@ fn matches_file_event(event: &Event, names: &[OsString]) -> bool {
     })
 }
 
-fn build_dir_watcher(
+fn build_dir_json_watcher(
     root: &Path,
     relative_path: &str,
     tx: Sender<WatchChange>,
 ) -> Result<RecommendedWatcher, FilesError> {
-    reject_if_symlink(root)?;
-    let canonical_root = canonical_root_dir(root)?;
+    let Some(canonical_root) = canonical_root_if_present(root)? else {
+        return Err(FilesError::NotFound {
+            path: relative_path.to_owned(),
+        });
+    };
     let (target, _) = resolve_entry_under_root(&canonical_root, relative_path)?;
     if !target.is_dir() {
         return Err(FilesError::InvalidRoot {
             message: format!("{} is not a directory", target.display()),
         });
     }
+    let watch_dir = target.clone();
     let mut watcher = recommended_watcher(move |res: notify::Result<Event>| {
         if let Ok(event) = res
-            && !matches!(event.kind, EventKind::Access(_))
+            && matches_json_dir_event(&event, &watch_dir)
             && tx.send(WatchChange).is_err()
         {}
     })
     .map_err(|err| watch_err(&err))?;
     watcher
-        .watch(&target, RecursiveMode::Recursive)
+        .watch(&target, RecursiveMode::NonRecursive)
         .map_err(|err| watch_err(&err))?;
+    #[cfg(target_os = "macos")]
+    if relative_path == "." {
+        watch_existing_json_files(&mut watcher, &target)?;
+    }
     Ok(watcher)
+}
+
+#[cfg(target_os = "macos")]
+fn watch_existing_json_files(
+    watcher: &mut RecommendedWatcher,
+    dir: &Path,
+) -> Result<(), FilesError> {
+    let entries = fs::read_dir(dir).map_err(|err| FilesError::Io {
+        message: err.to_string(),
+    })?;
+    for entry in entries {
+        let path = entry
+            .map_err(|err| FilesError::Io {
+                message: err.to_string(),
+            })?
+            .path();
+        if path.extension().is_some_and(|ext| ext == "json")
+            && fs::symlink_metadata(&path)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && !meta.file_type().is_dir())
+        {
+            watcher
+                .watch(&path, RecursiveMode::NonRecursive)
+                .map_err(|err| watch_err(&err))?;
+        }
+    }
+    Ok(())
+}
+
+fn matches_json_dir_event(event: &Event, dir: &Path) -> bool {
+    if matches!(event.kind, EventKind::Access(_)) {
+        return false;
+    }
+    if event.need_rescan() {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if matches!(event.kind, EventKind::Create(_)) {
+        return true;
+    }
+    event
+        .paths
+        .iter()
+        .any(|path| path == dir || path.extension().is_some_and(|ext| ext == "json"))
 }
 
 fn watch_err(err: &notify::Error) -> FilesError {

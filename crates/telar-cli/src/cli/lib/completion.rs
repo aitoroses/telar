@@ -1,23 +1,31 @@
 use super::args::{Cli, CompletionShell};
-use super::case_view::load_context;
 use super::context::Context;
 use super::home::{CliEnv, InstallationHome, RegisteredEntry};
 use super::query::{load_views_for_completion_in, open_readonly_store};
+use super::read_model::{Now, select_with_read_model};
 use super::release::CachePolicy;
+use super::{default_evaluators, default_validators};
 use clap::CommandFactory;
 use clap_complete::CompleteEnv;
 use clap_complete::engine::{CompletionCandidate, ValueCompleter};
 use clap_complete::env::{Bash, EnvCompleter, Zsh};
+use core::fmt::Write as _;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsStr;
 use std::io::{self, Write};
-use telar_core::case::CasePhase;
+use telar_core::case::{
+    CasePhase, ReadSnapshot, ReplayedWorld, SeatFilter, replay_view_from_store_with,
+};
+use telar_core::protocol::{
+    DataMap, ExactJson, NeedSpec, ProtocolSpec, TypeSchema, TypeSchemaKind, parse_exact_json,
+};
+use telar_core::seat::{Principal, SeatId};
 use telar_core::trail::TrailStore;
 use telar_powers::process::ExitCode;
 use telar_store::sqlite::SqliteTrailStore;
-use telar_view::build::{InstanceVocab, case_title};
+use telar_view::build::{InstanceVocab, case_title, case_title_from_parts};
 use telar_view::doc::{ViewCompletes, ViewMeta};
 
 const CASES_BASE_FIELDS: &[&str] = &[
@@ -74,6 +82,9 @@ const SHOW_FIELDS: &[&str] = &[
 
 const FISH_REGISTRATION: &str = "function __telar_complete\n    set -l tokens (commandline --current-process --tokenize --cut-at-cursor)\n    set -l current (commandline --current-token)\n    COMPLETE=fish telar -- $tokens $current\nend\ncomplete --erase --command telar\ncomplete --keep-order --exclusive --command telar --arguments \"(__telar_complete)\"\n";
 
+const CANDIDATE_LIMIT: usize = 200;
+const FULL_OPEN_SCAN_MAX: usize = 500;
+
 type TitleTemplates = BTreeMap<String, BTreeMap<String, String>>;
 type TemplatesAndFields = (TitleTemplates, BTreeSet<String>);
 
@@ -102,6 +113,16 @@ pub(super) fn cmd_completion(shell: CompletionShell, out: &mut impl Write) -> io
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct CaseCompleter;
+
+impl ValueCompleter for CaseCompleter {
+    fn complete(&self, current: &OsStr) -> Vec<CompletionCandidate> {
+        let prefix = current.to_str().unwrap_or_default();
+        cases_with_prefix(prefix)
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct QueryArgCompleter;
 
 impl ValueCompleter for QueryArgCompleter {
@@ -120,23 +141,26 @@ impl ValueCompleter for QueryArgCompleter {
         let Some(arg) = meta.args.get(arg_index) else {
             return Vec::new();
         };
-        let raw = match arg.completes.as_ref() {
-            Some(ViewCompletes::Kind(kind)) => complete_kind(kind),
-            Some(ViewCompletes::Values(values)) => {
-                values.iter().map(CompletionCandidate::new).collect()
-            }
-            None => Vec::new(),
+        let Some(completes) = &arg.completes else {
+            return Vec::new();
         };
-        filter_prefix(raw, prefix)
+        match completes {
+            ViewCompletes::Kind(kind) => complete_kind(kind, prefix),
+            ViewCompletes::Values(values) => filter_prefix(
+                values.iter().map(CompletionCandidate::new).collect(),
+                prefix,
+            ),
+        }
     }
 }
 
-fn complete_kind(kind: &str) -> Vec<CompletionCandidate> {
+fn complete_kind(kind: &str, prefix: &str) -> Vec<CompletionCandidate> {
     match kind {
-        "case" => cases(),
-        "seat" => seats(),
-        "role" => roles(),
-        "fact" => facts(),
+        "case" => cases_with_prefix(prefix),
+        "seat" => filter_prefix(seats(), prefix),
+        "role" => filter_prefix(roles(), prefix),
+        "fact" => filter_prefix(facts(), prefix),
+        "instance" => filter_prefix(instances(), prefix),
         _ => Vec::new(),
     }
 }
@@ -168,39 +192,19 @@ pub(super) fn instances() -> Vec<CompletionCandidate> {
         .collect()
 }
 
-pub(super) fn cases() -> Vec<CompletionCandidate> {
-    let prefix = current_token_prefix();
-    cases_with_prefix(&prefix)
-}
-
 fn cases_with_prefix(prefix: &str) -> Vec<CompletionCandidate> {
-    let cli_env = completion_env();
-    let Ok(ctx) = Context::resolve(&cli_env) else {
+    let Some((home, principal)) = resolve_completion_principal() else {
         return Vec::new();
     };
-    if cli_env.telar_seat.is_some() {
-        return scoped_cases(&ctx, &cli_env);
-    }
-    let Ok(home) = ctx.home(&cli_env) else {
+    let Ok(store) = open_readonly_store(&home) else {
         return Vec::new();
     };
-    fast_cases(&home, prefix).unwrap_or_default()
-}
-
-fn current_token_prefix() -> String {
-    let words = completion_words();
-    let Some(last) = words.last() else {
-        return String::new();
-    };
-    if let Some((_, val)) = last.split_once('=')
-        && last.starts_with('-')
-    {
-        return val.to_owned();
+    match principal {
+        Principal::Seat(_) | Principal::Case(_) => {
+            scoped_cases(&store, &principal, prefix).unwrap_or_default()
+        }
+        Principal::Installation => installation_cases(&store, prefix).unwrap_or_default(),
     }
-    if last.starts_with('-') {
-        return String::new();
-    }
-    last.clone()
 }
 
 pub(super) fn views() -> Vec<CompletionCandidate> {
@@ -231,8 +235,8 @@ pub(super) fn cases_fields() -> Vec<CompletionCandidate> {
             out.push(CompletionCandidate::new(*field));
         }
     }
-    if let Some(store) = open_completion_store() {
-        for field in fast_vocab(&store).fields {
+    if let Some(vocab) = completion_vocab() {
+        for field in vocab.fields {
             if seen.insert(field.clone()) {
                 out.push(CompletionCandidate::new(field));
             }
@@ -250,8 +254,8 @@ pub(super) fn show_fields() -> Vec<CompletionCandidate> {
 }
 
 pub(super) fn protocols() -> Vec<CompletionCandidate> {
-    open_completion_store().map_or_else(Vec::new, |store| {
-        fast_vocab(&store)
+    completion_vocab().map_or_else(Vec::new, |vocab| {
+        vocab
             .protocols
             .into_iter()
             .map(CompletionCandidate::new)
@@ -260,8 +264,8 @@ pub(super) fn protocols() -> Vec<CompletionCandidate> {
 }
 
 pub(super) fn states() -> Vec<CompletionCandidate> {
-    open_completion_store().map_or_else(Vec::new, |store| {
-        fast_vocab(&store)
+    completion_vocab().map_or_else(Vec::new, |vocab| {
+        vocab
             .states
             .into_iter()
             .map(CompletionCandidate::new)
@@ -270,8 +274,8 @@ pub(super) fn states() -> Vec<CompletionCandidate> {
 }
 
 pub(super) fn roles() -> Vec<CompletionCandidate> {
-    open_completion_store().map_or_else(Vec::new, |store| {
-        fast_vocab(&store)
+    completion_vocab().map_or_else(Vec::new, |vocab| {
+        vocab
             .roles
             .into_iter()
             .map(CompletionCandidate::new)
@@ -280,10 +284,18 @@ pub(super) fn roles() -> Vec<CompletionCandidate> {
 }
 
 pub(super) fn seats() -> Vec<CompletionCandidate> {
-    let Some(store) = open_completion_store() else {
+    let Some((home, principal)) = resolve_completion_principal() else {
         return Vec::new();
     };
-    fast_seats(&store).unwrap_or_default()
+    let Ok(store) = open_readonly_store(&home) else {
+        return Vec::new();
+    };
+    match principal {
+        Principal::Seat(_) | Principal::Case(_) => {
+            scoped_seats(&store, &principal).unwrap_or_default()
+        }
+        Principal::Installation => installation_seats(&store).unwrap_or_default(),
+    }
 }
 
 pub(super) fn waiting_on() -> Vec<CompletionCandidate> {
@@ -294,20 +306,162 @@ pub(super) fn waiting_on() -> Vec<CompletionCandidate> {
 }
 
 fn facts() -> Vec<CompletionCandidate> {
-    let Some(store) = open_completion_store() else {
+    let Some((home, principal)) = resolve_completion_principal() else {
+        return Vec::new();
+    };
+    let Ok(store) = open_readonly_store(&home) else {
         return Vec::new();
     };
     let sql = "SELECT id, kind FROM facts ORDER BY seq DESC LIMIT 200";
-    let Ok(rows) = store.select_rows(sql, &Map::new(), &[], &mut || Ok(Vec::new())) else {
+    let Ok(rows) = select_with_read_model(&store, sql, &Map::new(), Now::LastFact, &principal)
+    else {
         return Vec::new();
     };
     rows.into_iter()
         .filter_map(|row| {
-            let id = row.get("id")?.as_str()?.to_owned();
-            let kind = row.get("kind").and_then(Value::as_str).unwrap_or_default();
-            Some(CompletionCandidate::new(id).help(Some(kind.to_owned().into())))
+            let id = row_str(&row, "id")?;
+            let kind = row_str(&row, "kind").unwrap_or_default();
+            Some(CompletionCandidate::new(id).help(Some(kind.into())))
         })
         .collect()
+}
+
+fn resolve_completion_principal() -> Option<(InstallationHome, Principal)> {
+    let cli_env = completion_env();
+    let ctx = Context::resolve(&cli_env).ok()?;
+    let home = ctx.home(&cli_env).ok()?;
+    let seat_opt = cli_env.seat_address().ok()?;
+    let Some(addr) = seat_opt else {
+        return Some((home, Principal::Installation));
+    };
+    if addr.installation != home.name {
+        return None;
+    }
+    let seat = SeatId::new(&addr.seat).ok()?;
+    Some((home, Principal::Seat(seat)))
+}
+
+fn completion_vocab() -> Option<InstanceVocab> {
+    let (home, principal) = resolve_completion_principal()?;
+    let store = open_readonly_store(&home).ok()?;
+    match principal {
+        Principal::Seat(_) | Principal::Case(_) => {
+            let (world, snap) = replay_principal(&store, &principal)?;
+            Some(scoped_vocab(&world, &snap))
+        }
+        Principal::Installation => Some(installation_vocab(&store)),
+    }
+}
+
+fn replay_principal(
+    store: &SqliteTrailStore,
+    principal: &Principal,
+) -> Option<(ReplayedWorld, ReadSnapshot)> {
+    let (world, snap) = replay_view_from_store_with(
+        store,
+        &default_validators(),
+        &mut default_evaluators(),
+        principal,
+    )
+    .ok()?;
+    if let Principal::Seat(seat) = principal
+        && !world.seats().contains_key(seat)
+    {
+        return None;
+    }
+    Some((world, snap))
+}
+
+fn scoped_cases(
+    store: &SqliteTrailStore,
+    principal: &Principal,
+    prefix: &str,
+) -> Option<Vec<CompletionCandidate>> {
+    let (world, snapshot) = replay_principal(store, principal)?;
+    let mut items: Vec<(bool, String, String)> = snapshot
+        .scope()
+        .visible()
+        .iter()
+        .filter(|id| prefix.is_empty() || id.as_str().starts_with(prefix))
+        .filter_map(|id| world.cases().get(id))
+        .map(|snap| {
+            let open = snap.phase() == CasePhase::Open;
+            let (title, _) = case_title(&world, snap);
+            (open, snap.id().as_str().to_owned(), collapse_line(&title))
+        })
+        .collect();
+    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    Some(
+        items
+            .into_iter()
+            .map(|(_, id, title)| CompletionCandidate::new(id).help(Some(title.into())))
+            .collect(),
+    )
+}
+
+fn scoped_seats(
+    store: &SqliteTrailStore,
+    principal: &Principal,
+) -> Option<Vec<CompletionCandidate>> {
+    let (_, snapshot) = replay_principal(store, principal)?;
+    let mut items: Vec<(String, String)> = snapshot
+        .scope()
+        .seats(&SeatFilter::default())
+        .into_iter()
+        .map(|seat| (seat.id.as_str().to_owned(), seat.role.as_str().to_owned()))
+        .collect();
+    items.sort_by(|a, b| b.0.cmp(&a.0));
+    Some(
+        items
+            .into_iter()
+            .map(|(id, role)| CompletionCandidate::new(id).help(Some(role.into())))
+            .collect(),
+    )
+}
+
+fn scoped_vocab(world: &ReplayedWorld, snapshot: &ReadSnapshot) -> InstanceVocab {
+    let mut vocab = InstanceVocab::default();
+    for seat in snapshot.scope().seats(&SeatFilter::default()) {
+        vocab.roles.insert(seat.role.as_str().to_owned());
+    }
+    for id in snapshot.scope().visible() {
+        let Some(snap) = world.cases().get(id) else {
+            continue;
+        };
+        vocab.protocols.insert(snap.protocol().as_str().to_owned());
+        vocab.fields.extend(snap.data().keys().cloned());
+        let Some(spec) = world.spec(snap.spec_version()) else {
+            continue;
+        };
+        let Some(proto) = spec.protocols().get(snap.protocol()) else {
+            continue;
+        };
+        vocab
+            .states
+            .extend(proto.states.iter().map(|s| s.as_str().to_owned()));
+        if let Some(TypeSchema {
+            kind: TypeSchemaKind::Struct { fields, .. },
+            ..
+        }) = spec.schemas().get(&proto.data_schema)
+        {
+            vocab.fields.extend(fields.keys().cloned());
+        }
+        collect_protocol_roles(proto, &mut vocab.roles);
+    }
+    vocab
+}
+
+fn collect_protocol_roles(proto: &ProtocolSpec, roles: &mut BTreeSet<String>) {
+    for step in &proto.steps {
+        for need in &step.needs {
+            if let NeedSpec::Answer {
+                roles: step_roles, ..
+            } = need
+            {
+                roles.extend(step_roles.iter().map(|r| r.as_str().to_owned()));
+            }
+        }
+    }
 }
 
 fn completion_words() -> Vec<String> {
@@ -360,13 +514,6 @@ fn query_view_name(words: &[String]) -> Option<String> {
     None
 }
 
-fn open_completion_store() -> Option<SqliteTrailStore> {
-    let cli_env = completion_env();
-    let ctx = Context::resolve(&cli_env).ok()?;
-    let home = ctx.home(&cli_env).ok()?;
-    open_readonly_store(&home).ok()
-}
-
 fn load_views_for_completion() -> Vec<ViewMeta> {
     let cli_env = completion_env();
     let Ok(ctx) = Context::resolve(&cli_env) else {
@@ -384,34 +531,7 @@ fn load_view_meta(name: &str) -> Option<ViewMeta> {
         .find(|v| v.name == name)
 }
 
-fn scoped_cases(ctx: &Context, cli_env: &CliEnv) -> Vec<CompletionCandidate> {
-    let Ok(loaded) = load_context(ctx, cli_env) else {
-        return Vec::new();
-    };
-    let mut items: Vec<(bool, String, String)> = loaded
-        .world
-        .cases()
-        .values()
-        .filter(|snap| {
-            loaded
-                .visible
-                .as_ref()
-                .is_none_or(|vis| vis.contains(snap.id()))
-        })
-        .map(|snap| {
-            let open = snap.phase() == CasePhase::Open;
-            let (title, _) = case_title(&loaded.world, snap);
-            (open, snap.id().as_str().to_owned(), collapse_line(&title))
-        })
-        .collect();
-    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    items
-        .into_iter()
-        .map(|(_, id, title)| CompletionCandidate::new(id).help(Some(title.into())))
-        .collect()
-}
-
-fn fast_vocab(store: &SqliteTrailStore) -> InstanceVocab {
+fn installation_vocab(store: &SqliteTrailStore) -> InstanceVocab {
     let mut vocab = InstanceVocab::default();
     let Ok(artifacts) = store.read_spec_artifacts() else {
         return vocab;
@@ -453,13 +573,11 @@ fn collect_spec_vocab(doc: &Value, vocab: &mut InstanceVocab) {
     }
 }
 
-struct FastCase {
+struct ProjectedCase {
     protocol: String,
     parent: Option<String>,
     spec_version: String,
-    title: Option<String>,
-    raw_data: Option<String>,
-    overrides: BTreeMap<String, String>,
+    data: DataMap,
 }
 
 fn query_rows(
@@ -472,26 +590,34 @@ fn query_rows(
         .unwrap_or_default()
 }
 
-fn fast_cases(home: &InstallationHome, prefix: &str) -> Option<Vec<CompletionCandidate>> {
-    let store = open_readonly_store(home).ok()?;
-    let (mut map, ids, mut svs) = read_opened_cases(&store, prefix)?;
+fn row_str(row: &Map<String, Value>, key: &str) -> Option<String> {
+    row.get(key).and_then(Value::as_str).map(ToOwned::to_owned)
+}
+
+fn installation_cases(store: &SqliteTrailStore, prefix: &str) -> Option<Vec<CompletionCandidate>> {
+    let ids = select_candidate_case_ids(store, prefix)?;
     if ids.is_empty() {
         return Some(Vec::new());
     }
-    apply_case_moves(&store, &ids, &mut svs, &mut map);
-    let (templates, title_fields) = load_title_templates_for(&store, &svs);
-    let closed = read_closed_cases_for(&store, &ids);
-    let data_ids: Vec<String> = if ids.len() <= 50 {
-        ids
-    } else {
-        ids.into_iter().filter(|id| !closed.contains(id)).collect()
-    };
-    apply_title_data_for(&store, &data_ids, &title_fields, &mut map);
+    let (mut map, mut svs) = read_opened_shells(store, &ids)?;
+    let has_moves = collect_move_specs(store, &ids, &mut svs, &mut map);
+    let (templates, title_fields) = load_title_templates_for(store, &svs);
+    load_opened_title_fields(store, &ids, &title_fields, &mut map);
+    if has_moves {
+        load_moved_title_fields(store, &ids, &title_fields, &mut map);
+    }
+    apply_title_data(store, &ids, &title_fields, &mut map);
+    let closed = read_closed_cases(store, &ids);
     let mut rows: Vec<(bool, String, String)> = map
         .into_iter()
         .map(|(id, item)| {
             let open = !closed.contains(&id);
-            let title = render_fast_title(&templates, &item);
+            let tpl = templates
+                .get(&item.spec_version)
+                .and_then(|protos| protos.get(&item.protocol))
+                .map(String::as_str);
+            let (title, _) =
+                case_title_from_parts(tpl, &item.protocol, item.parent.as_deref(), &item.data);
             (open, id, collapse_line(&title))
         })
         .collect();
@@ -501,6 +627,85 @@ fn fast_cases(home: &InstallationHome, prefix: &str) -> Option<Vec<CompletionCan
             .map(|(_, id, title)| CompletionCandidate::new(id).help(Some(title.into())))
             .collect(),
     )
+}
+
+fn select_candidate_case_ids(store: &SqliteTrailStore, prefix: &str) -> Option<Vec<String>> {
+    let total = count_opened_cases(store);
+    let mut ids = Vec::new();
+    let mut seen = BTreeSet::new();
+    if total <= FULL_OPEN_SCAN_MAX {
+        for id in read_open_case_ids(store, prefix) {
+            if seen.insert(id.clone()) {
+                ids.push(id);
+            }
+        }
+    }
+    for id in read_recent_opened_ids(store, prefix)? {
+        if ids.len() >= CANDIDATE_LIMIT {
+            break;
+        }
+        if seen.insert(id.clone()) {
+            ids.push(id);
+        }
+    }
+    if total > FULL_OPEN_SCAN_MAX {
+        for id in read_recent_moved_ids(store, prefix) {
+            if seen.insert(id.clone()) {
+                ids.push(id);
+            }
+        }
+    }
+    Some(ids)
+}
+
+fn count_opened_cases(store: &SqliteTrailStore) -> usize {
+    let sql = "SELECT CAST(count(*) AS TEXT) AS n FROM facts WHERE kind = 'case-opened'";
+    query_rows(store, sql, &Map::new())
+        .first()
+        .and_then(|row| row_str(row, "n"))
+        .and_then(|text| text.parse::<usize>().ok())
+        .unwrap_or(usize::MAX)
+}
+
+fn read_open_case_ids(store: &SqliteTrailStore, prefix: &str) -> Vec<String> {
+    let sql = "SELECT case_id FROM facts WHERE kind = 'case-opened' EXCEPT SELECT case_id FROM facts WHERE kind IN ('case-closed', 'case-cancelled')";
+    let mut out: Vec<String> = query_rows(store, sql, &Map::new())
+        .into_iter()
+        .filter_map(|row| row_str(&row, "case_id"))
+        .filter(|id| prefix.is_empty() || id.starts_with(prefix))
+        .collect();
+    out.sort_by(|a, b| b.cmp(a));
+    out
+}
+
+fn read_recent_opened_ids(store: &SqliteTrailStore, prefix: &str) -> Option<Vec<String>> {
+    let mut params = Map::new();
+    let sql = if !prefix.is_empty()
+        && let Some(hi) = prefix_upper_bound(prefix)
+    {
+        params.insert("lo".to_owned(), Value::String(prefix.to_owned()));
+        params.insert("hi".to_owned(), Value::String(hi));
+        "SELECT case_id FROM facts WHERE case_id >= :lo AND case_id < :hi AND +kind = 'case-opened' ORDER BY case_id DESC LIMIT 200"
+    } else {
+        "SELECT case_id FROM facts WHERE kind = 'case-opened' ORDER BY seq DESC LIMIT 200"
+    };
+    let rows = store
+        .select_rows(sql, &params, &[], &mut || Ok(Vec::new()))
+        .ok()?;
+    Some(
+        rows.into_iter()
+            .filter_map(|row| row_str(&row, "case_id"))
+            .collect(),
+    )
+}
+
+fn read_recent_moved_ids(store: &SqliteTrailStore, prefix: &str) -> Vec<String> {
+    let sql = "SELECT case_id FROM facts WHERE kind = 'case-moved' ORDER BY seq DESC LIMIT 200";
+    query_rows(store, sql, &Map::new())
+        .into_iter()
+        .filter_map(|row| row_str(&row, "case_id"))
+        .filter(|id| prefix.is_empty() || id.starts_with(prefix))
+        .collect()
 }
 
 fn bind_list(prefix: &str, items: &[String], params: &mut Map<String, Value>) -> String {
@@ -524,31 +729,18 @@ fn prefix_upper_bound(prefix: &str) -> Option<String> {
     None
 }
 
-type OpenedCases = (BTreeMap<String, FastCase>, Vec<String>, BTreeSet<String>);
+type OpenedMap = (BTreeMap<String, ProjectedCase>, BTreeSet<String>);
 
-fn row_str(row: &Map<String, Value>, key: &str) -> Option<String> {
-    row.get(key).and_then(Value::as_str).map(ToOwned::to_owned)
-}
-
-fn read_opened_cases(store: &SqliteTrailStore, prefix: &str) -> Option<OpenedCases> {
+fn read_opened_shells(store: &SqliteTrailStore, ids: &[String]) -> Option<OpenedMap> {
     let mut params = Map::new();
-    let sql = if !prefix.is_empty()
-        && let Some(hi) = prefix_upper_bound(prefix)
-    {
-        params.insert("lo".to_owned(), Value::String(prefix.to_owned()));
-        params.insert("hi".to_owned(), Value::String(hi));
-        "SELECT case_id, spec_version, json_extract(payload, '$.protocol') AS protocol, json_extract(payload, '$.parent') AS parent, json_extract(payload, '$.data.\"title\"') AS title, json_extract(payload, '$.data') AS data FROM facts WHERE case_id >= :lo AND case_id < :hi AND +kind = 'case-opened' LIMIT 200"
-    } else {
-        "SELECT case_id, spec_version, json_extract(payload, '$.protocol') AS protocol, json_extract(payload, '$.parent') AS parent, json_extract(payload, '$.data.\"title\"') AS title, json_extract(payload, '$.data') AS data FROM facts WHERE kind = 'case-opened' ORDER BY seq DESC LIMIT 200"
-    };
-    let rows = store
-        .select_rows(sql, &params, &[], &mut || Ok(Vec::new()))
-        .ok()?;
-    let (mut map, mut ids, mut svs) = (
-        BTreeMap::new(),
-        Vec::with_capacity(rows.len()),
-        BTreeSet::new(),
+    let ph = bind_list("id", ids, &mut params);
+    let sql = format!(
+        "SELECT case_id, spec_version, json_extract(payload, '$.protocol') AS protocol, json_extract(payload, '$.parent') AS parent FROM facts WHERE case_id IN ({ph}) AND +kind = 'case-opened'"
     );
+    let rows = store
+        .select_rows(&sql, &params, &[], &mut || Ok(Vec::new()))
+        .ok()?;
+    let (mut map, mut svs) = (BTreeMap::new(), BTreeSet::new());
     for row in rows {
         let Some(id) = row_str(&row, "case_id") else {
             continue;
@@ -557,47 +749,134 @@ fn read_opened_cases(store: &SqliteTrailStore, prefix: &str) -> Option<OpenedCas
         if !sv.is_empty() {
             svs.insert(sv.clone());
         }
-        ids.push(id.clone());
         map.insert(
             id,
-            FastCase {
+            ProjectedCase {
                 protocol: row_str(&row, "protocol").unwrap_or_default(),
                 parent: row_str(&row, "parent"),
                 spec_version: sv,
-                title: row.get("title").and_then(scalar_to_text),
-                raw_data: row_str(&row, "data"),
-                overrides: BTreeMap::new(),
+                data: DataMap::new(),
             },
         );
     }
-    Some((map, ids, svs))
+    Some((map, svs))
 }
 
-fn apply_case_moves(
+fn collect_move_specs(
     store: &SqliteTrailStore,
     ids: &[String],
     svs: &mut BTreeSet<String>,
-    map: &mut BTreeMap<String, FastCase>,
-) {
+    map: &mut BTreeMap<String, ProjectedCase>,
+) -> bool {
     let mut params = Map::new();
     let ph = bind_list("id", ids, &mut params);
     let sql = format!(
-        "SELECT case_id, json_extract(payload, '$.to') AS to_sv, json_extract(payload, '$.upcast.data') AS udata FROM facts WHERE case_id IN ({ph}) AND +kind = 'case-moved' ORDER BY case_id ASC, seq ASC"
+        "SELECT case_id, json_extract(payload, '$.to') AS to_sv FROM facts WHERE case_id IN ({ph}) AND +kind = 'case-moved' ORDER BY case_id ASC, seq ASC"
+    );
+    let rows = query_rows(store, &sql, &params);
+    for row in &rows {
+        let Some(id) = row_str(row, "case_id") else {
+            continue;
+        };
+        let Some(entry) = map.get_mut(&id) else {
+            continue;
+        };
+        if let Some(to_sv) = row_str(row, "to_sv") {
+            svs.insert(to_sv.clone());
+            entry.spec_version = to_sv;
+        }
+    }
+    !rows.is_empty()
+}
+
+fn load_opened_title_fields(
+    store: &SqliteTrailStore,
+    ids: &[String],
+    title_fields: &BTreeSet<String>,
+    map: &mut BTreeMap<String, ProjectedCase>,
+) {
+    load_json_fields_from(store, ids, ("case-opened", "$.data."), title_fields, map);
+}
+
+fn load_moved_title_fields(
+    store: &SqliteTrailStore,
+    ids: &[String],
+    title_fields: &BTreeSet<String>,
+    map: &mut BTreeMap<String, ProjectedCase>,
+) {
+    load_json_fields_from(
+        store,
+        ids,
+        ("case-moved", "$.upcast.data."),
+        title_fields,
+        map,
+    );
+}
+
+fn load_json_fields_from(
+    store: &SqliteTrailStore,
+    ids: &[String],
+    (kind, json_prefix): (&str, &str),
+    title_fields: &BTreeSet<String>,
+    map: &mut BTreeMap<String, ProjectedCase>,
+) {
+    let fields: Vec<String> = title_fields
+        .iter()
+        .filter(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+        .cloned()
+        .collect();
+    if fields.is_empty() {
+        return;
+    }
+    let mut selects = String::new();
+    for (idx, field) in fields.iter().enumerate() {
+        if write!(
+            selects,
+            ", json_type(payload, '{json_prefix}\"{field}\"') AS t{idx}, json_extract(payload, '{json_prefix}\"{field}\"') AS f{idx}"
+        )
+        .is_err()
+        {
+            return;
+        }
+    }
+    let mut params = Map::new();
+    let ph = bind_list("id", ids, &mut params);
+    let sql = format!(
+        "SELECT case_id{selects} FROM facts WHERE case_id IN ({ph}) AND +kind = '{kind}' ORDER BY case_id ASC, seq ASC"
     );
     for row in query_rows(store, &sql, &params) {
-        let Some(id) = row.get("case_id").and_then(Value::as_str) else {
+        let Some(id) = row_str(&row, "case_id") else {
             continue;
         };
-        let Some(entry) = map.get_mut(id) else {
+        let Some(entry) = map.get_mut(&id) else {
             continue;
         };
-        if let Some(to_sv) = row.get("to_sv").and_then(Value::as_str) {
-            svs.insert(to_sv.to_owned());
-            to_sv.clone_into(&mut entry.spec_version);
+        for (idx, field) in fields.iter().enumerate() {
+            if let Some(exact) =
+                decode_sqlite_json_cell(&row, &format!("t{idx}"), &format!("f{idx}"))
+            {
+                entry.data.insert(field.clone(), exact);
+            }
         }
-        if let Some(raw) = row.get("udata").and_then(Value::as_str) {
-            merge_json_scalars(raw, &mut entry.overrides);
-        }
+    }
+}
+
+fn decode_sqlite_json_cell(
+    row: &Map<String, Value>,
+    type_key: &str,
+    val_key: &str,
+) -> Option<ExactJson> {
+    let kind = row.get(type_key)?.as_str()?;
+    let val = row.get(val_key)?;
+    if kind == "object" || kind == "array" {
+        parse_exact_json(val.as_str()?).ok()
+    } else {
+        parse_exact_json(&val.to_string()).ok()
     }
 }
 
@@ -606,7 +885,7 @@ fn load_title_templates_for(
     svs: &BTreeSet<String>,
 ) -> TemplatesAndFields {
     let mut templates = TitleTemplates::new();
-    let mut fields = BTreeSet::from(["title".to_owned()]);
+    let mut fields = BTreeSet::new();
     if svs.is_empty() {
         return (templates, fields);
     }
@@ -617,39 +896,39 @@ fn load_title_templates_for(
         "SELECT sa.cases_hash AS h, j.key AS proto, json_extract(j.value, '$.display.title') AS title FROM spec_artifacts sa, json_each(sa.canonical_json, '$.protocols') j WHERE sa.cases_hash IN ({ph}) AND json_extract(j.value, '$.display.title') IS NOT NULL"
     );
     for row in query_rows(store, &sql, &params) {
-        let Some(hash) = row.get("h").and_then(Value::as_str) else {
+        let Some(hash) = row_str(&row, "h") else {
             continue;
         };
-        let Some(proto) = row.get("proto").and_then(Value::as_str) else {
+        let Some(proto) = row_str(&row, "proto") else {
             continue;
         };
-        let Some(tpl) = row.get("title").and_then(Value::as_str) else {
+        let Some(tpl) = row_str(&row, "title") else {
             continue;
         };
-        let mut rest = tpl;
-        while let Some((_, after)) = rest.split_once("{{") {
-            let Some((inside, tail)) = after.split_once("}}") else {
-                break;
-            };
-            let root = inside.split('.').next().unwrap_or_default().trim();
-            if !root.is_empty() {
-                fields.insert(root.to_owned());
-            }
-            rest = tail;
-        }
-        templates
-            .entry(hash.to_owned())
-            .or_default()
-            .insert(proto.to_owned(), tpl.to_owned());
+        collect_placeholder_keys(&tpl, &mut fields);
+        templates.entry(hash).or_default().insert(proto, tpl);
     }
     (templates, fields)
 }
 
-fn apply_title_data_for(
+fn collect_placeholder_keys(raw: &str, out: &mut BTreeSet<String>) {
+    let mut rest = raw;
+    while let Some((_, after)) = rest.split_once("{{") {
+        let Some((inside, tail)) = after.split_once("}}") else {
+            break;
+        };
+        if !inside.is_empty() {
+            out.insert(inside.to_owned());
+        }
+        rest = tail;
+    }
+}
+
+fn apply_title_data(
     store: &SqliteTrailStore,
     ids: &[String],
     title_fields: &BTreeSet<String>,
-    map: &mut BTreeMap<String, FastCase>,
+    map: &mut BTreeMap<String, ProjectedCase>,
 ) {
     if ids.is_empty() || title_fields.is_empty() {
         return;
@@ -659,27 +938,38 @@ fn apply_title_data_for(
     let id_ph = bind_list("id", ids, &mut params);
     let field_ph = bind_list("f", &fields, &mut params);
     let sql = format!(
-        "SELECT case_id, json_extract(payload, '$.field') AS field, json_extract(payload, '$.mode') AS mode, json_extract(payload, '$.value') AS val FROM facts WHERE case_id IN ({id_ph}) AND +kind = 'case-data-recorded' AND json_extract(payload, '$.field') IN ({field_ph}) ORDER BY case_id ASC, seq ASC"
+        "SELECT case_id, json_extract(payload, '$.field') AS field, json_extract(payload, '$.mode') AS mode, json_type(payload, '$.value') AS vtype, json_extract(payload, '$.value') AS val FROM facts WHERE case_id IN ({id_ph}) AND +kind = 'case-data-recorded' AND json_extract(payload, '$.field') IN ({field_ph}) ORDER BY case_id ASC, seq ASC"
     );
     for row in query_rows(store, &sql, &params) {
-        let Some(id) = row.get("case_id").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(field) = row.get("field").and_then(Value::as_str) else {
-            continue;
-        };
-        if row.get("mode").and_then(Value::as_str) == Some("append") {
-            continue;
-        }
-        if let Some(entry) = map.get_mut(id)
-            && let Some(text) = row.get("val").and_then(scalar_to_text)
-        {
-            entry.overrides.insert(field.to_owned(), text);
-        }
+        apply_one_data_row(&row, map);
     }
 }
 
-fn read_closed_cases_for(store: &SqliteTrailStore, ids: &[String]) -> BTreeSet<String> {
+fn apply_one_data_row(row: &Map<String, Value>, map: &mut BTreeMap<String, ProjectedCase>) {
+    let Some(id) = row_str(row, "case_id") else {
+        return;
+    };
+    let Some(field) = row_str(row, "field") else {
+        return;
+    };
+    let Some(entry) = map.get_mut(&id) else {
+        return;
+    };
+    let Some(val) = decode_sqlite_json_cell(row, "vtype", "val") else {
+        return;
+    };
+    if row.get("mode").and_then(Value::as_str) == Some("append") {
+        if let Some(ExactJson::Array(items)) = entry.data.get_mut(&field) {
+            items.push(val);
+        } else {
+            entry.data.insert(field, ExactJson::Array(vec![val]));
+        }
+    } else {
+        entry.data.insert(field, val);
+    }
+}
+
+fn read_closed_cases(store: &SqliteTrailStore, ids: &[String]) -> BTreeSet<String> {
     let mut params = Map::new();
     let ph = bind_list("id", ids, &mut params);
     let sql = format!(
@@ -687,119 +977,26 @@ fn read_closed_cases_for(store: &SqliteTrailStore, ids: &[String]) -> BTreeSet<S
     );
     query_rows(store, &sql, &params)
         .into_iter()
-        .filter_map(|row| row.get("case_id")?.as_str().map(ToOwned::to_owned))
+        .filter_map(|row| row_str(&row, "case_id"))
         .collect()
 }
 
-fn scalar_to_text(val: &Value) -> Option<String> {
-    match val {
-        Value::String(s) => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        Value::Bool(b) => Some(b.to_string()),
-        Value::Null | Value::Array(_) | Value::Object(_) => None,
-    }
-}
-
-fn render_fast_title(templates: &TitleTemplates, item: &FastCase) -> String {
-    let title = item.overrides.get("title").or(item.title.as_ref());
-    if let Some(tpl) = templates
-        .get(&item.spec_version)
-        .and_then(|protos| protos.get(&item.protocol))
-    {
-        if tpl == "{{title}}"
-            && let Some(t) = title
-            && !t.trim().is_empty()
-        {
-            return t.clone();
-        }
-        let data = resolve_case_data(item);
-        let rendered = render_template_lenient(tpl, &data);
-        if !rendered.trim().is_empty() {
-            return rendered;
-        }
-    }
-    if let Some(t) = title
-        && !t.trim().is_empty()
-    {
-        return t.clone();
-    }
-    item.parent.as_ref().map_or_else(
-        || item.protocol.clone(),
-        |parent| format!("{} of {parent}", item.protocol),
-    )
-}
-
-fn merge_json_scalars(raw: &str, out: &mut BTreeMap<String, String>) {
-    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw) else {
-        return;
-    };
-    for (k, v) in obj {
-        if let Some(text) = scalar_to_text(&v) {
-            out.insert(k, text);
-        }
-    }
-}
-
-fn resolve_case_data(item: &FastCase) -> BTreeMap<String, String> {
-    let mut data = BTreeMap::new();
-    if let Some(raw) = &item.raw_data {
-        merge_json_scalars(raw, &mut data);
-    }
-    if let Some(title) = &item.title {
-        data.insert("title".to_owned(), title.clone());
-    }
-    for (k, v) in &item.overrides {
-        data.insert(k.clone(), v.clone());
-    }
-    data
-}
-
-fn render_template_lenient(tpl: &str, data: &BTreeMap<String, String>) -> String {
-    let mut out = String::new();
-    let mut rest = tpl;
-    while let Some((before, after_open)) = rest.split_once("{{") {
-        out.push_str(before);
-        let Some((key, after_close)) = after_open.split_once("}}") else {
-            out.push_str("{{");
-            out.push_str(after_open);
-            return out;
-        };
-        if let Some(val) = data.get(key.trim()) {
-            out.push_str(val);
-        } else {
-            out.push_str("{{");
-            out.push_str(key);
-            out.push_str("}}");
-        }
-        rest = after_close;
-    }
-    out.push_str(rest);
-    out
-}
-
-fn fast_seats(store: &SqliteTrailStore) -> Option<Vec<CompletionCandidate>> {
+fn installation_seats(store: &SqliteTrailStore) -> Option<Vec<CompletionCandidate>> {
     let bound_sql = "SELECT json_extract(payload, '$.seat_id') AS sid, json_extract(payload, '$.role') AS role FROM facts WHERE kind = 'seat-bound' ORDER BY seq ASC";
     let bound = store
         .select_rows(bound_sql, &Map::new(), &[], &mut || Ok(Vec::new()))
         .ok()?;
     let closed_sql =
         "SELECT json_extract(payload, '$.seat_id') AS sid FROM facts WHERE kind = 'seat-closed'";
-    let closed: BTreeSet<String> = store
-        .select_rows(closed_sql, &Map::new(), &[], &mut || Ok(Vec::new()))
-        .ok()
+    let closed: BTreeSet<String> = query_rows(store, closed_sql, &Map::new())
         .into_iter()
-        .flatten()
-        .filter_map(|row| row.get("sid")?.as_str().map(ToOwned::to_owned))
+        .filter_map(|row| row_str(&row, "sid"))
         .collect();
     let mut rows: Vec<(bool, String, String)> = bound
         .into_iter()
         .filter_map(|row| {
-            let sid = row.get("sid")?.as_str()?.to_owned();
-            let role = row
-                .get("role")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
+            let sid = row_str(&row, "sid")?;
+            let role = row_str(&row, "role").unwrap_or_default();
             Some((!closed.contains(&sid), sid, role))
         })
         .collect();

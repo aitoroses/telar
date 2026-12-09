@@ -1,5 +1,5 @@
 use super::Streams;
-use super::completion;
+use super::completion::{self, CaseCompleter};
 use super::config::{HostConfig, SeatingMode};
 use super::context::Context;
 use super::draft::{
@@ -10,7 +10,7 @@ use super::home::CliEnv;
 use super::host::{bind_configured_seat, is_manual_role, load_host_state};
 use super::refusal::{cli_refusal, render_refusal};
 use super::seat_identity::resolve_seat_context;
-use clap_complete::engine::ArgValueCandidates;
+use clap_complete::engine::{ArgValueCandidates, ArgValueCompleter};
 use std::cell::RefCell;
 use std::io::{self, Write};
 use std::rc::Rc;
@@ -26,7 +26,7 @@ use telar_scenario::plugin::PluginHost;
 #[derive(clap::Args)]
 pub(super) struct SendArgs {
     #[arg(
-        add = ArgValueCandidates::new(completion::cases),
+        add = ArgValueCompleter::new(CaseCompleter),
         help = "The case the message is about"
     )]
     case: String,

@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use core::time::Duration;
+    use std::fs;
     use telar_core::world::{Grant, GrantError, GrantIssuer, PowerKind};
     use telar_powers::clock::ClockPower;
     use telar_powers::files::{FilesError, FilesPower};
@@ -116,9 +117,39 @@ mod tests {
             FilesError::PathEscape { .. }
         ));
 
-        let watcher = files.watch("trail.sqlite").unwrap();
+        let mut watcher = files.watch("trail.sqlite").unwrap();
         files.write_string("trail.sqlite-wal", "wal-frame").unwrap();
         let got = watcher.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(got.is_some(), "expected WAL write to wake watcher");
+
+        assert!(matches!(
+            watcher.add_dir_json(&files, "../outside").unwrap_err(),
+            FilesError::PathEscape { .. }
+        ));
+        assert!(matches!(
+            watcher.add_dir_json(&files, "missing-subdir").unwrap_err(),
+            FilesError::NotFound { .. }
+        ));
+        let state_dir = telar_scratch::scratch("files-watch-state").unwrap();
+        fs::create_dir_all(state_dir.join("roots")).unwrap();
+        let state_kind = PowerKind::Files {
+            root: state_dir.to_str().unwrap().to_owned(),
+        };
+        let state_grant = GrantIssuer::new(vec![state_kind.clone()])
+            .issue(state_kind)
+            .unwrap();
+        let state_files = FilesPower::from_grant(state_grant).unwrap();
+        watcher.add_dir_json(&state_files, ".").unwrap();
+        while watcher.try_recv().is_some() {}
+        state_files.write_string("roots/nested.json", "{}").unwrap();
+        state_files.write_string("host.log", "line\n").unwrap();
+        state_files
+            .replace_string("last-pass.json", "{\"at\":1}\n")
+            .unwrap();
+        let state_got = watcher.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            state_got.is_some(),
+            "expected top-level JSON write to wake watcher"
+        );
     }
 }
