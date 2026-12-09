@@ -152,10 +152,8 @@ export {
   type UpcasterId,
 } from "./upcaster.js";
 export {
-  QueryError,
   bindQuery,
   decodeQueryRows,
-  defineQuery,
   type NoQueryArgs,
   type Query,
   type QueryArg,
