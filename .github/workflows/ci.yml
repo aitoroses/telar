@@ -85,3 +85,62 @@ jobs:
         run: TELAR_EXPLORE_WORKERS="$(nproc)" just ${{ matrix.recipe }} ${ALL:+--all}
         env:
           ALL: ${{ matrix.recipe == 'test' && github.event_name != 'pull_request' && 'true' || '' }}
+
+  check-guild:
+    name: check-guild
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: affected
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          code=true
+          changed="$(git diff --no-renames --name-only HEAD^1 HEAD)"
+          if [ "$EVENT" = pull_request ] && [ -n "$changed" ]; then
+            code=false
+            while IFS= read -r file; do
+              case "$file" in
+                *.md) git grep -qF -e "$file" -- crates packages examples scripts && code=true ;;
+                *) code=true ;;
+              esac
+            done <<<"$changed"
+          fi
+          echo "code=$code" >>"$GITHUB_OUTPUT"
+      - name: docs only
+        if: steps.affected.outputs.code != 'true'
+        run: echo "only Markdown that no code reads changed; check-guild has nothing to check"
+      - id: rustup
+        if: steps.affected.outputs.code == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu
+          key: rustup-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
+      - if: steps.affected.outputs.code == 'true' && steps.rustup.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.0"
+          components: clippy, rustfmt
+      - if: steps.affected.outputs.code == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: check-guild
+      - name: Build telar
+        if: steps.affected.outputs.code == 'true'
+        run: cargo build --locked -p telar-cli
+      - name: Check latest guild installation against built telar
+        if: steps.affected.outputs.code == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! scripts/check-installation-compat.sh ./target/debug/telar --github aitoroses/telar-guild; then
+            {
+              echo "check-guild: latest aitoroses/telar-guild release failed compatibility check against built telar ($(git rev-parse HEAD))."
+              echo "fix: keep it deprecated until guild moves to its replacement (mark any export or API the installation uses @deprecated, then remove it in a later major release)."
+            } >>"$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
