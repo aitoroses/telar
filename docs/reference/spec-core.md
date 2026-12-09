@@ -316,7 +316,36 @@ import { boundReached, type Guide, type Need } from "telar/spec";
 boundReached satisfies (stepName: string, opts?: { readonly guide?: Guide }) => Need;
 ```
 
-Returns a frozen `Need` (`kind: "bound-reached-need"`) that holds for an answer-driven step when the named [step](../learn/01-why-telar.md#step)'s [bound](../learn/02-protocols-and-needs.md#bound) has recorded `bound-limit-reached` or blocks the step (its count is at or above its effective limit, or it is locked), opening an escalation or fallback step without requiring an extra failing hit; automatic, answer-free step selection still requires a recorded `bound-limit-reached`. Invalid step names fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Bound](../learn/02-protocols-and-needs.md#bound).
+Returns a frozen `Need` (`kind: "bound-reached-need"`) that holds for an answer-driven step when the named [step](../learn/01-why-telar.md#step)'s [bound](../learn/02-protocols-and-needs.md#bound) has recorded `bound-limit-reached` or blocks the step (its count is at or above its effective limit, or it is locked), opening an escalation or fallback step without requiring an extra failing hit. Automatic, answer-free step selection still requires a recorded `bound-limit-reached`.
+
+Inside [`anyOf`](#anyof), if any branch (including a nested `anyOf` branch) is an [`answer`](#answer) that matches the seat's submitted answer, `boundReached` within that `anyOf` uses the recorded-marker rule (requiring a recorded `bound-limit-reached` on linked-bound cases) rather than the blocked-bound fallback so the matching `answer` branch consumes the seat's answer instead of being short-circuited. When `anyOf` contains only unrelated answers that do not match the submitted answer, `boundReached` keeps the blocked-bound fallback so an outer remedy answer is offered and accepted ([ADR 0067](../adr/0067-bound-reached-holds-when-marked-or-bound-blocked-without-move-pruning.md)).
+
+```ts
+import { anyOf, answer, boundReached, contract, role, t } from "telar/spec";
+
+const lead = role("lead", { view: "all" });
+const choice = contract("choice", t.union({ Ping: {}, LoopEscalation: {} }));
+
+// Unrelated answer inside anyOf: once "reopen" is blocked (even unmarked),
+// LoopEscalation does not match Ping, so boundReached("reopen") holds and
+// the outer LoopEscalation answer is offered and accepted.
+const outerRemedyNeeds = [
+  anyOf(boundReached("reopen"), answer(lead, choice, ["Ping"])),
+  answer(lead, choice, ["LoopEscalation"]),
+];
+
+// Matching answer inside anyOf (direct or nested): once "reopen" is blocked
+// without a recorded bound-limit-reached fact, boundReached("reopen") uses the
+// recorded-marker rule so LoopEscalation takes the answer branch instead of
+// leaving the seat's answer unconsumed.
+const matchingAnyNeeds = [
+  anyOf(boundReached("reopen"), answer(lead, choice, ["LoopEscalation"])),
+];
+
+void [outerRemedyNeeds, matchingAnyNeeds];
+```
+
+Invalid step names fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Bound](../learn/02-protocols-and-needs.md#bound).
 
 ### `casesEnded`
 
