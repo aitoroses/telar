@@ -31,6 +31,7 @@ jobs:
       actions: write
       contents: write
       pull-requests: write
+      statuses: read
     outputs:
       release_created: ${{ steps.cut.outputs.release_created }}
       tag_name: ${{ steps.cut.outputs.tag_name }}
@@ -136,7 +137,7 @@ jobs:
               fi
             fi
             if [ "${MAJOR_COMPAT_SHA:-}" != unchecked ]; then
-              runs="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch "$branch" --commit "$head" --json status,conclusion)"
+              runs="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --event workflow_dispatch --branch "$branch" --commit "$head" --json status,conclusion)"
               if [ "$(jq 'length' <<<"$runs")" = 0 ]; then
                 gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
                 echo "release: #$number waits for ci.yml on $head; dispatched ci.yml on $branch" >>"$GITHUB_STEP_SUMMARY"
@@ -145,6 +146,16 @@ jobs:
               if [ "$(jq '(.[0].status == "completed") and (.[0].conclusion == "success")' <<<"$runs")" != true ]; then
                 latest="$(jq -r '.[0] | ((.conclusion | select(. != null and . != "")) // (.status | select(. != null and . != "")) // "pending")' <<<"$runs")"
                 echo "release: #$number waits for green ci.yml on $head (now: ${latest:-pending})" >>"$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              status="$(gh api "repos/$GITHUB_REPOSITORY/commits/$head/status" --jq '[.statuses[] | select(.context == "check-guild")][0].state // empty')"
+              if [ -z "$status" ]; then
+                gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
+                echo "release: #$number waits for check-guild commit status on $head; dispatched ci.yml on $branch" >>"$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              if [ "$status" != success ]; then
+                echo "release: #$number waits for green check-guild commit status on $head (now: $status)" >>"$GITHUB_STEP_SUMMARY"
                 exit 0
               fi
             fi
