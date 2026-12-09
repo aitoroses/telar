@@ -743,11 +743,10 @@ pub(super) fn compute_message_moves(
 }
 
 pub(super) fn bound_opens_owner_step(
-    artifacts: &BTreeMap<CasesHash, CasesSpec>,
-    proto: &ProtocolSpec,
-    table: &CaseTable,
+    world: (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
+    (proto, owner): (&ProtocolSpec, &RoleName),
     (before, after): (&CaseRecord, &CaseRecord),
-    owner: &RoleName,
+    eval: &mut PeerEval<'_>,
 ) -> bool {
     proto
         .steps
@@ -759,23 +758,22 @@ pub(super) fn bound_opens_owner_step(
                 .any(|(roles, _, _)| roles.contains(owner))
         })
         .any(|s| {
-            step_reachable_for_debt(artifacts, proto, s, table, after)
-                && !step_reachable_for_debt(artifacts, proto, s, table, before)
+            step_reachable_for_debt(world, (proto, s), after, eval)
+                && !step_reachable_for_debt(world, (proto, s), before, eval)
         })
 }
 
 fn step_reachable_for_debt(
-    artifacts: &BTreeMap<CasesHash, CasesSpec>,
-    proto: &ProtocolSpec,
-    step: &StepSpec,
-    table: &CaseTable,
+    world: (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
+    (proto, step): (&ProtocolSpec, &StepSpec),
     rec: &CaseRecord,
+    eval: &mut PeerEval<'_>,
 ) -> bool {
     !bound_spent(step, rec)
         && step
             .needs
             .iter()
-            .all(|n| need_reachable_for_debt(artifacts, proto, n, table, rec))
+            .all(|n| need_reachable_for_debt(world, (proto, n), rec, eval))
 }
 
 fn bound_spent(step: &StepSpec, rec: &CaseRecord) -> bool {
@@ -784,11 +782,10 @@ fn bound_spent(step: &StepSpec, rec: &CaseRecord) -> bool {
 }
 
 fn need_reachable_for_debt(
-    artifacts: &BTreeMap<CasesHash, CasesSpec>,
-    proto: &ProtocolSpec,
-    need: &NeedSpec,
-    table: &CaseTable,
+    world @ (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
+    (proto, need): (&ProtocolSpec, &NeedSpec),
     rec: &CaseRecord,
+    eval: &mut PeerEval<'_>,
 ) -> bool {
     match need {
         NeedSpec::Children {
@@ -804,10 +801,10 @@ fn need_reachable_for_debt(
         NeedSpec::BoundReached { step } => bound_reached_marked(proto, rec, step),
         NeedSpec::CasesEnded { field } => cases_ended_met(table, rec, field),
         NeedSpec::Parent(need) => parent_need_met(table, rec, need),
-        NeedSpec::Slot { slot } => slot_met((artifacts, table), rec, slot, &mut PeerEval::None),
+        NeedSpec::Slot { slot } => slot_met((artifacts, table), rec, slot, eval),
         NeedSpec::Any { of } => of
             .iter()
-            .any(|sub| need_reachable_for_debt(artifacts, proto, sub, table, rec)),
+            .any(|sub| need_reachable_for_debt(world, (proto, sub), rec, eval)),
         NeedSpec::Check { .. }
         | NeedSpec::Answer { .. }
         | NeedSpec::Authorization(_)

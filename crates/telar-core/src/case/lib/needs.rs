@@ -70,23 +70,18 @@ fn unj_auth(cid: &CaseId, reason: impl Into<String>) -> ReplayError {
 }
 
 pub(super) enum PeerEval<'a> {
-    None,
     Check(&'a ValidatorRegistry, &'a mut dyn CheckEvaluator),
     Case(&'a ValidatorRegistry, &'a mut dyn CaseEvaluator),
 }
 
 impl PeerEval<'_> {
     fn validate_args(&self, spec: &CasesSpec, decl: &CheckDecl, resolved: &DataMap) -> bool {
-        let validators = match self {
-            Self::None => return true,
-            Self::Check(v, _) | Self::Case(v, _) => *v,
-        };
+        let (Self::Check(validators, _) | Self::Case(validators, _)) = self;
         validate_data_map(&decl.input_schema, resolved, spec.schemas(), validators).is_empty()
     }
 
     fn eval_std(&mut self, evaluator: &EvaluatorId, resolved: &DataMap) -> Option<bool> {
         match self {
-            Self::None => None,
             Self::Check(_, evals) => evals.evaluate(evaluator, resolved).ok().map(|e| e.holds()),
             Self::Case(_, evals) => evals
                 .evaluate_case(evaluator, resolved)

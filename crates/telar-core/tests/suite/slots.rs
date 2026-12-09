@@ -750,4 +750,110 @@ mod tests {
         assert_eq!(eng.snapshot(&b).unwrap().state().as_str(), "working");
         assert_replays(&eng);
     }
+
+    fn linked_and_message_slot_spec() -> Value {
+        let mut spec = computed_slot_spec(1, ComputedMode::Seat);
+        spec["messages"]["ping"] =
+            json!({"payload": "empty", "template": "ping", "ack": {"kind": "none"}});
+        let chk =
+            json!({"kind": "check", "check": "score.ok", "args": {"score": {"$field": "score"}}});
+        let slot = json!({"kind": "slot", "slot": "build"});
+        let ping = json!({"kind": "message", "messageKind": "ping", "fromRoles": ["worker"]});
+        spec["protocols"]["linked"] = json!({
+            "states": ["queued", "building", "done"],
+            "start": "queued",
+            "final": ["done"],
+            "slots": {"build": ["building"]},
+            "data": "work-data",
+            "children": [],
+            "steps": [
+                {"name": "poke", "from": "queued", "to": "queued", "bound": {"max": 1, "onLimit": "worker"}, "needs": [ans("worker", "Rework")], "then": []},
+                {"name": "enter-build", "from": "queued", "to": "building", "needs": [ans("worker", "Start"), {"kind": "bound-reached", "step": "poke"}, chk, slot], "then": []},
+                {"name": "finish", "from": "building", "to": "done", "needs": [ans("worker", "Done")], "then": []}
+            ]
+        });
+        spec["protocols"]["msgp"] = json!({
+            "states": ["queued", "building", "done"],
+            "start": "queued",
+            "final": ["done"],
+            "slots": {"build": ["building"]},
+            "data": "work-data",
+            "children": [],
+            "steps": [
+                {"name": "enter-by-msg", "from": "queued", "to": "building", "needs": [ping, slot], "then": []},
+                {"name": "fallback-poke", "from": "queued", "to": "queued", "bound": {"max": 1, "onLimit": "worker"}, "needs": [ping], "then": []},
+                {"name": "finish", "from": "building", "to": "done", "needs": [ans("worker", "Done")], "then": []}
+            ]
+        });
+        spec
+    }
+
+    fn open_scored_proto(eng: &mut Eng, proto: &str, title: &str, score: i64) -> CaseId {
+        let proto = ProtocolName::new(proto).unwrap();
+        eng.open_case(
+            &proto,
+            data(&[("title", json!(title)), ("score", json!(score))]),
+        )
+        .unwrap()
+        .case_id
+    }
+
+    fn ping_req(case_id: &CaseId, worker: &SeatId) -> SendMessageRequest {
+        SendMessageRequest {
+            case_id: case_id.clone(),
+            seat_id: worker.clone(),
+            to_role: RoleName::new("worker").unwrap(),
+            message_kind: MessageKindName::new("ping").unwrap(),
+            payload: DataMap::new(),
+        }
+    }
+
+    #[test]
+    fn review_linked_bound_ignores_failed_std_peer() {
+        let mut eng = new_std_engine(admit(&linked_and_message_slot_spec()));
+        let worker = bind_worker(&mut eng);
+        let _failed_peer = open_scored_proto(&mut eng, "work", "failed", 0);
+        let newer = open_scored_proto(&mut eng, "linked", "ready", 10);
+
+        submit_tag(&mut eng, &newer, &worker, "Rework");
+        let rework = data(&[("_tag", json!("Rework"))]);
+        let admitted = eng
+            .admit_answer(&newer, &worker, DebtSubject::State, &rework)
+            .unwrap();
+        let err = eng.submit_answer(&worker, admitted).unwrap_err();
+        assert!(matches!(err, EngineError::BoundReached { .. }), "{err:?}");
+
+        let debts = eng.debts(&newer);
+        assert!(!debts.iter().any(|d| d.shape().is_bound_resolution()));
+        assert!(debts.iter().any(|d| d.shape().as_str() == "work-ans"));
+
+        submit_tag(&mut eng, &newer, &worker, "Start");
+        assert_eq!(eng.snapshot(&newer).unwrap().state().as_str(), "building");
+        assert_replays_std(&eng);
+    }
+
+    #[test]
+    fn message_bound_block_check_ignores_failed_std_peer() {
+        let mut eng = new_std_engine(admit(&linked_and_message_slot_spec()));
+        let worker = bind_worker(&mut eng);
+        let occ = open_scored_proto(&mut eng, "work", "occupant", 10);
+        submit_tag(&mut eng, &occ, &worker, "Start");
+        let _failed_peer = open_scored_proto(&mut eng, "work", "failed", 0);
+        let target = open_scored_proto(&mut eng, "msgp", "target", 10);
+
+        eng.send_message(ping_req(&target, &worker)).unwrap();
+        let err = eng.send_message(ping_req(&target, &worker)).unwrap_err();
+        assert!(matches!(err, EngineError::BoundReached { .. }), "{err:?}");
+
+        let hold = data(&[("_tag", json!("Hold")), ("rationale", json!("lock"))]);
+        let admitted = eng
+            .admit_answer(&target, &worker, DebtSubject::State, &hold)
+            .unwrap();
+        eng.submit_answer(&worker, admitted).unwrap();
+        submit_tag(&mut eng, &occ, &worker, "Done");
+
+        eng.send_message(ping_req(&target, &worker)).unwrap();
+        assert_eq!(eng.snapshot(&target).unwrap().state().as_str(), "building");
+        assert_replays_std(&eng);
+    }
 }

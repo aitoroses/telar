@@ -474,7 +474,7 @@ fn apply_fact_to_table(
         | Fact::ActionRequested { .. }
         | Fact::ActionCompleted { .. }
         | Fact::WorkRecorded { .. } => {
-            apply_t5a_fact(artifacts, table, (spec, at), (fact, fact_id), seams.0)
+            apply_t5a_fact(artifacts, table, (spec, at), (fact, fact_id), seams)
         }
     }
 }

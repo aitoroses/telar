@@ -19,7 +19,7 @@ use super::{
 use crate::protocol::{
     BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, DataMap, EffectSpec, ExactJson, FactId,
     JsonInteger, NonEmptyString, ProtocolName, ProtocolSpec, RecordMode, RoleName, StateName,
-    StepSpec, ValidatorRegistry, validate_data_map,
+    StepName, StepSpec, ValidatorRegistry, validate_data_map,
 };
 use crate::trail::{
     BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, MessageOrigin, OpenOrigin,
@@ -285,6 +285,7 @@ pub(super) fn apply_bound_limit(
     table: &mut CaseTable,
     spec: &CasesSpec,
     fact: &Fact,
+    seams: CaseSeams<'_>,
 ) -> Result<(), ReplayError> {
     let Fact::BoundLimitReached {
         case_id,
@@ -298,25 +299,15 @@ pub(super) fn apply_bound_limit(
     };
     let rec = require_pinned_case(table, case_id, spec.cases_hash())?;
     let proto = proto_for(spec, &rec.snapshot.protocol)?;
-    let Some(step_spec) = proto.step_by_name(step) else {
-        return Err(inv_bound(case_id, format!("step {step} is not bounded")));
-    };
-    let Some((resolved_key, bspec)) = proto.resolve_bound(step_spec) else {
-        return Err(inv_bound(case_id, format!("step {step} is not bounded")));
-    };
-    if !bound_limit_matches(
-        rec,
-        &step_spec.from,
-        (&resolved_key, &bspec.on_limit),
-        (bound, *limit, owner_role),
-    ) {
-        return Err(inv_bound(
-            case_id,
-            "bound-limit-reached does not match case bound state",
-        ));
-    }
+    verify_bound_limit_step(case_id, proto, rec, (step, bound, *limit, owner_role))?;
     let before = rec.clone();
-    let linked = links_at_limit(artifacts, proto, table, &before, (bound, owner_role));
+    let linked = links_at_limit(
+        (artifacts, table),
+        proto,
+        &before,
+        (bound, owner_role),
+        seams,
+    );
     let rec = require_pinned_case(table, case_id, spec.cases_hash())?;
     if linked {
         rec.reached_bounds.insert(bound.clone());
@@ -336,17 +327,44 @@ pub(super) fn apply_bound_limit(
     Ok(())
 }
 
-fn links_at_limit(
-    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+fn verify_bound_limit_step(
+    case_id: &CaseId,
     proto: &ProtocolSpec,
-    table: &CaseTable,
+    rec: &CaseRecord,
+    (step, bound, limit, owner_role): (&StepName, &BoundKey, BoundLimit, &RoleName),
+) -> Result<(), ReplayError> {
+    let Some(step_spec) = proto.step_by_name(step) else {
+        return Err(inv_bound(case_id, format!("step {step} is not bounded")));
+    };
+    let Some((resolved_key, bspec)) = proto.resolve_bound(step_spec) else {
+        return Err(inv_bound(case_id, format!("step {step} is not bounded")));
+    };
+    if !bound_limit_matches(
+        rec,
+        &step_spec.from,
+        (&resolved_key, &bspec.on_limit),
+        (bound, limit, owner_role),
+    ) {
+        return Err(inv_bound(
+            case_id,
+            "bound-limit-reached does not match case bound state",
+        ));
+    }
+    Ok(())
+}
+
+fn links_at_limit(
+    world: (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
+    proto: &ProtocolSpec,
     before: &CaseRecord,
     (bound, owner): (&BoundKey, &RoleName),
+    (validators, evaluators): CaseSeams<'_>,
 ) -> bool {
     let mut after = before.clone();
     after.reached_bounds.insert(bound.clone());
+    let mut eval = PeerEval::Case(validators, evaluators);
     before.rules.bound_rule == BoundRule::Linked
-        && bound_opens_owner_step(artifacts, proto, table, (before, &after), owner)
+        && bound_opens_owner_step(world, (proto, owner), (before, &after), &mut eval)
 }
 
 pub(super) fn apply_bound_resolved(

@@ -1,4 +1,5 @@
 use super::acks::verify_miss_open;
+use super::computed::CaseSeams;
 use super::delivery::{
     MessageMeta, queue_seat_bound_deliveries, record_message_and_queue_deliveries,
 };
@@ -327,7 +328,7 @@ pub(super) fn apply_t5a_fact(
     table: &mut CaseTable,
     (spec, at): (&CasesSpec, TimestampMs),
     (fact, fact_id): (&Fact, &FactId),
-    validators: &ValidatorRegistry,
+    seams: CaseSeams<'_>,
 ) -> Result<(), ReplayError> {
     match fact {
         Fact::SeatBound { .. } => apply_seat_bound(table, spec, fact),
@@ -343,17 +344,15 @@ pub(super) fn apply_t5a_fact(
             table.role_availability.insert(role.clone(), *available);
             Ok(())
         }
-        Fact::AnswerRecorded { .. } => {
-            apply_answer_recorded(table, spec, (fact, fact_id), validators)
-        }
+        Fact::AnswerRecorded { .. } => apply_answer_recorded(table, spec, (fact, fact_id), seams.0),
         Fact::AuthorizationRecorded { .. } => apply_auth_recorded(table, spec, fact),
         Fact::MessageRecorded { .. } => {
-            apply_message_recorded((artifacts, table), (spec, at), (fact_id, fact), validators)
+            apply_message_recorded((artifacts, table), (spec, at), (fact_id, fact), seams)
         }
-        Fact::BoundLimitReached { .. } => apply_bound_limit(artifacts, table, spec, fact),
+        Fact::BoundLimitReached { .. } => apply_bound_limit(artifacts, table, spec, fact, seams),
         Fact::BoundResolved { .. } => apply_bound_resolved(table, spec, fact),
         Fact::ChildEnded { .. } => apply_child_ended(table, spec, fact),
-        Fact::CaseDataRecorded { .. } => apply_data_recorded(table, spec, fact, validators),
+        Fact::CaseDataRecorded { .. } => apply_data_recorded(table, spec, fact, seams.0),
         Fact::ActionRequested { .. } => apply_action_requested(table, spec, (fact, fact_id)),
         Fact::ActionCompleted { .. } => apply_action_completed(table, spec, fact),
         Fact::WorkRecorded { seat_id, work } => apply_work_recorded(table, seat_id, &work.id),
@@ -605,7 +604,7 @@ fn apply_message_recorded(
     (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &mut CaseTable),
     (spec, at): (&CasesSpec, TimestampMs),
     (fact_id, fact): (&FactId, &Fact),
-    validators: &ValidatorRegistry,
+    seams: CaseSeams<'_>,
 ) -> Result<(), ReplayError> {
     let Fact::MessageRecorded {
         case_id,
@@ -633,7 +632,7 @@ fn apply_message_recorded(
                 spec,
                 (case_id, from_seat, phase),
                 (from_role.as_ref(), to_role, message_kind, payload, rendered),
-                validators,
+                seams,
             )?,
         },
     };
@@ -667,7 +666,7 @@ fn verify_direct_message_recorded(
     spec: &CasesSpec,
     (case_id, from_seat, phase): DirectMsgTarget<'_>,
     (from_role, to_role, message_kind, payload, rendered): DirectMsgFields<'_>,
-    validators: &ValidatorRegistry,
+    seams: CaseSeams<'_>,
 ) -> Result<RoleName, ReplayError> {
     if phase != CasePhase::Open {
         return Err(inv_msg(case_id, "case is not open"));
@@ -681,7 +680,7 @@ fn verify_direct_message_recorded(
         case_id,
         (to_role, message_kind, payload, rendered),
         spec,
-        validators,
+        seams.0,
     )?;
     if table.batch_messages.contains_key(case_id) {
         return Err(inv_msg(case_id, "duplicate unconsumed message in batch"));
@@ -690,17 +689,16 @@ fn verify_direct_message_recorded(
         from_role: from_role.cloned(),
         message_kind: message_kind.clone(),
     };
-    verify_message_not_bound_blocked(artifacts, table, spec, case_id, &batch_msg)?;
+    verify_message_not_bound_blocked((artifacts, table), (spec, case_id), &batch_msg, seams)?;
     table.batch_messages.insert(case_id.clone(), batch_msg);
     Ok(role)
 }
 
 fn verify_message_not_bound_blocked(
-    artifacts: &BTreeMap<CasesHash, CasesSpec>,
-    table: &CaseTable,
-    spec: &CasesSpec,
-    case_id: &CaseId,
+    (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
+    (spec, case_id): (&CasesSpec, &CaseId),
     msg: &BatchMessage,
+    (validators, evaluators): CaseSeams<'_>,
 ) -> Result<(), ReplayError> {
     let Some(rec) = table.cases.get(case_id) else {
         return Ok(());
@@ -713,8 +711,8 @@ fn verify_message_not_bound_blocked(
         message: Some(msg),
         ..NeedInputs::default()
     };
-    if let Some(step) =
-        select_message_step((artifacts, table), proto, rec, inputs, &mut PeerEval::None)
+    let mut eval = PeerEval::Case(validators, evaluators);
+    if let Some(step) = select_message_step((artifacts, table), proto, rec, inputs, &mut eval)
         && step_bound_blocked(rec, step)
     {
         return Err(ReplayError::InvalidBound {
