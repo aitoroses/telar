@@ -1,5 +1,24 @@
 # Changelog
 
+## [5.0.0](https://github.com/aitoroses/telar/compare/v4.2.0...v5.0.0) (2026-12-09)
+
+
+### ⚠ BREAKING CHANGES
+
+* Removes defineQuery, Query, bindQuery, decodeQueryRows, QueryError, checkQuery, QueryFixture, DefineInstallationInput.queries, and TrailProof.query in favor of defineView, View, bindView, decodeViewRows, ViewError, checkView, ViewFixture, DefineInstallationInput.views, and TrailProof.view.
+
+### Features
+
+* named slots with host-configured capacities and re-entry priority ([#480](https://github.com/aitoroses/telar/issues/480)) ([22ed827](https://github.com/aitoroses/telar/commit/22ed827fa9b5b265a2ac7d371941bf0c7328d6b8))
+* protocol display/brief declarations and telar.show/2 ([#484](https://github.com/aitoroses/telar/issues/484)) ([d7a75e0](https://github.com/aitoroses/telar/commit/d7a75e06e50142aaf0447918a92d2bd7f32d70df))
+* replace defineQuery with defineView, column roles, and telar.view/1 rendering ([#479](https://github.com/aitoroses/telar/issues/479)) ([0202cd5](https://github.com/aitoroses/telar/commit/0202cd5a5f406924acae2085854cd9e24e803825))
+* replace digest nudging with CaseProgress, Turn wakes, and stuck escalation ([#483](https://github.com/aitoroses/telar/issues/483)) ([2c21945](https://github.com/aitoroses/telar/commit/2c21945ddd38d63e8ffdbae4a9c11fc8463dd694))
+
+
+### Bug Fixes
+
+* restore deprecated Query API beside View API ([#485](https://github.com/aitoroses/telar/issues/485)) ([00b73b1](https://github.com/aitoroses/telar/commit/00b73b15049b4cad174fb5bd3d94c25e1444759c))
+
 ## [4.2.0](https://github.com/aitoroses/telar/compare/v4.1.0...v4.2.0) (2026-12-09)
 
 
