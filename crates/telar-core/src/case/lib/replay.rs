@@ -3,6 +3,7 @@ use super::brief::{SeatBrief, compute_seat_brief};
 use super::computed::{BatchEvaluator, RecordedPlugins, recorded_answers};
 use super::engine::NextCounters;
 use super::next_steps::{NextStep, compute_next_steps};
+use super::progress::{CaseProgress, compute_case_progress};
 use super::queries::{
     Listing, OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view,
 };
@@ -29,6 +30,7 @@ pub struct ReplayedWorld {
     role_availability: BTreeMap<RoleName, bool>,
     debts: BTreeMap<CaseId, Vec<OpenDebt>>,
     next_steps: BTreeMap<CaseId, Vec<NextStep>>,
+    case_progress: BTreeMap<CaseId, CaseProgress>,
     seat_debts: BTreeMap<SeatId, Vec<OpenDebt>>,
     seat_views: BTreeMap<SeatId, SeatView>,
     seat_briefs: BTreeMap<SeatId, SeatBrief>,
@@ -59,6 +61,10 @@ impl ReplayedWorld {
     #[must_use]
     pub fn next_steps(&self, case_id: &CaseId) -> &[NextStep] {
         self.next_steps.get(case_id).map_or(&[], Vec::as_slice)
+    }
+    #[must_use]
+    pub fn case_progress(&self, case_id: &CaseId) -> Option<&CaseProgress> {
+        self.case_progress.get(case_id)
     }
     #[must_use]
     pub fn seat_debts(&self, seat_id: &SeatId) -> &[OpenDebt] {
@@ -322,6 +328,7 @@ fn build_replayed_world(
             ),
         );
     }
+    let case_progress = collect_case_progress(reducer, (validators, &mut *evaluators));
     let seat_debts = collect_seat_debts(reducer, (validators, &mut *evaluators));
     let seat_views = collect_seat_views(reducer);
     let seat_briefs = collect_seat_briefs(reducer, (validators, &mut *evaluators));
@@ -331,6 +338,7 @@ fn build_replayed_world(
         role_availability: reducer.table.role_availability.clone(),
         debts,
         next_steps,
+        case_progress,
         seat_debts,
         seat_views,
         seat_briefs,
@@ -340,6 +348,26 @@ fn build_replayed_world(
         extension_observations: reducer.extension_observations.clone(),
         entries,
     }
+}
+
+fn collect_case_progress(
+    reducer: &WorldReducer,
+    (validators, evaluators): Seams<'_>,
+) -> BTreeMap<CaseId, CaseProgress> {
+    reducer
+        .table
+        .cases
+        .keys()
+        .filter_map(|cid| {
+            let p = compute_case_progress(
+                &reducer.artifacts,
+                &reducer.table,
+                cid,
+                (validators, &mut *evaluators),
+            )?;
+            Some((cid.clone(), p))
+        })
+        .collect()
 }
 
 fn collect_seat_debts(

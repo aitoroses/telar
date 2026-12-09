@@ -111,7 +111,8 @@ const CLAUDE_INSTALL = `import { answer, contract, defineClass, defineInstallati
 import { claudeCodeRunner } from "telar/std";
 const w = role("worker", { view: "all" });
 const ops = defineClass("ops", { authorized: [w] });
-const work = protocol("work", { data: fields({ title: t.string({ nonEmpty: true }) }), states: ["open", "done"], start: "open", final: ["done"], steps: [step("finish", { from: "open", to: "done", needs: [answer(w, contract("empty", {}))] })] });
+const empty = contract("empty", {});
+const work = protocol("work", { data: fields({ title: t.string({ nonEmpty: true }) }), states: ["open", "mid", "done"], start: "open", final: ["done"], steps: [step("advance", { from: "open", to: "mid", needs: [answer(w, empty)] }), step("finish", { from: "mid", to: "done", needs: [answer(w, empty)] })] });
 export const acme = defineInstallation({ name: "acme", capabilities: ["process"], runners: [claudeCodeRunner], spec: ({ name }) => installation({ name, roles: [w], classes: [ops], root: work, protocols: [work], roster: { seating: {}, caps: {}, grants: { "telar.std": { process: [{ executable: "claude", argsPrefix: [] }] } } } }) });
 export const { declare, call } = acme;
 `;
@@ -209,6 +210,16 @@ describe("checkRunner (telar/contract)", () => {
         expect.stringContaining("finite"),
       ]),
     );
+    expect(rulesOf(brokenWith({ ref: "r-1", state: "idle", lastReply: "done" }))).not.toContain(
+      "lastReply",
+    );
+    const badReply: RunnerReport = {
+      ref: "r-1",
+      state: "idle",
+      // @ts-expect-error lastReply must be a string
+      lastReply: 42,
+    };
+    expect(rulesOf(brokenWith(badReply))).toContain("lastReply");
   });
 
   it("passes directly for TS telar.std/runner/claude-code/1", () => {
@@ -222,7 +233,7 @@ describe("checkRunner (telar/contract)", () => {
         return {
           exitCode: 0,
           stdout:
-            '{"session_id":"sess-42","uuid":"w-1","model":"sonnet","total_cost_usd":0.12,"duration_ms":1500,"usage":{"input_tokens":50,"output_tokens":20}}',
+            '{"session_id":"sess-42","uuid":"w-1","model":"sonnet","result":"stuck on missing token","total_cost_usd":0.12,"duration_ms":1500,"usage":{"input_tokens":50,"output_tokens":20}}',
           stderr: "",
           startedAt: "2026-11-30T10:00:00Z",
           endedAt: "2026-11-30T10:00:02Z",
@@ -255,6 +266,7 @@ describe("checkRunner (telar/contract)", () => {
       { seat, prompt: "go", debts: [], continuing: false, options: { model: "sonnet" } },
       claudePowers,
     );
+    expect(woke.lastReply).toBe("stuck on missing token");
     expect(woke.work?.[0]?.evidence).toEqual({
       readings: { usd: 0.12, "tokens.input": 50, "tokens.output": 20 },
     });
@@ -319,6 +331,13 @@ describe("checkRunner (telar/contract)", () => {
         `import { acme as i } from "./installation.mjs";\nexport default { ...i.config({ name: "acme", seating: { runner: ${JSON.stringify(CLAUDE_CODE_RUNNER_ID)}, options: { model: "sonnet", effort: "high" }, roles: { worker: { manual: false } } } }), initialCases: [{ kind: "open", protocol: "work", data: { title: "C" } }] };\n`,
       );
       execFileSync(bin, ["host", "--once"], { cwd: dir, env, stdio: "pipe" });
+      const answerPath = join(root, "empty.json");
+      writeFileSync(answerPath, "{}");
+      execFileSync(bin, ["answer", "c-000001", answerPath], {
+        cwd: dir,
+        env: { ...env, TELAR_SEAT: "acme/s-000001" },
+        stdio: "pipe",
+      });
       execFileSync(bin, ["host", "--once"], { cwd: dir, env, stdio: "pipe" });
 
       const calls = readFileSync(logPath, "utf8")

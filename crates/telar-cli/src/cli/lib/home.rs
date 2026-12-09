@@ -16,7 +16,7 @@ use telar_core::protocol::{
 use telar_core::world::{GrantIssuer, PowerKind, TimestampMs};
 use telar_powers::clock::ClockPower;
 use telar_powers::files::{FileIdentity, FilesError, FilesPower, HeldLock};
-use telar_std::host::{NudgePhase, SeatAddress, TELAR_SEAT_ENV, ToldRecord};
+use telar_std::host::{SeatAddress, StuckNotice, TELAR_SEAT_ENV, TurnPhase, TurnRecord};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ErrorRecord {
@@ -535,9 +535,9 @@ impl InstallationHome {
         files_for_dir(&self.state_dir)
     }
 
-    pub(super) fn read_told(&self, seat: &str) -> Result<Option<ToldRecord>, String> {
+    pub(super) fn read_turn(&self, seat: &str) -> Result<Option<TurnRecord>, String> {
         let state = self.state_files()?;
-        let rel = format!("told/{seat}.json");
+        let rel = format!("turns/{seat}.json");
         if !state
             .exists(&rel)
             .map_err(|e| format!("STATE_ERROR: {e}"))?
@@ -547,14 +547,14 @@ impl InstallationHome {
         let raw = state
             .read_to_string(&rel)
             .map_err(|e| format!("STATE_ERROR: {e}"))?;
-        let rec: ToldRecord = serde_json::from_str(&raw)
-            .map_err(|e| format!("STATE_ERROR: invalid told record {rel}: {e}"))?;
+        let rec: TurnRecord = serde_json::from_str(&raw)
+            .map_err(|e| format!("STATE_ERROR: invalid turn record {rel}: {e}"))?;
         Ok(Some(rec))
     }
 
-    pub(super) fn write_told(&self, record: &ToldRecord) -> Result<(), String> {
+    pub(super) fn write_turn(&self, record: &TurnRecord) -> Result<(), String> {
         let state = self.state_files()?;
-        let rel = format!("told/{}.json", record.seat);
+        let rel = format!("turns/{}.json", record.seat);
         let text = format!(
             "{}\n",
             serde_json::to_string_pretty(record).map_err(|e| e.to_string())?
@@ -564,27 +564,41 @@ impl InstallationHome {
             .map_err(|e| format!("STATE_ERROR: {e}"))
     }
 
-    pub(super) fn remove_told(&self, seat: &str) -> Result<(), String> {
+    pub(super) fn remove_turn(&self, seat: &str) -> Result<(), String> {
         let state = self.state_files()?;
         let _ = state
-            .remove_file(&format!("told/{seat}.json"))
+            .remove_file(&format!("turns/{seat}.json"))
             .map_err(|e| format!("STATE_ERROR: {e}"))?;
+        Ok(())
+    }
+
+    pub(super) fn record_stuck_notice(&self, notice: &StuckNotice) -> Result<(), String> {
+        let mut map: BTreeMap<String, StuckNotice> = self.read_state_map("stuck-notices.json")?;
+        map.insert(notice.seat.clone(), notice.clone());
+        self.write_state_map("stuck-notices.json", &map)
+    }
+
+    pub(super) fn clear_stuck_notice(&self, seat: &str) -> Result<(), String> {
+        let mut map: BTreeMap<String, StuckNotice> = self.read_state_map("stuck-notices.json")?;
+        if map.remove(seat).is_some() {
+            self.write_state_map("stuck-notices.json", &map)?;
+        }
         Ok(())
     }
 
     pub(super) fn read_stuck_seats(
         &self,
         active: &BTreeSet<String>,
-    ) -> Result<Vec<ToldRecord>, String> {
+    ) -> Result<Vec<TurnRecord>, String> {
         let state = self.state_files()?;
         if !state
-            .probe_exists("told")
+            .probe_exists("turns")
             .map_err(|e| format!("STATE_ERROR: {e}"))?
         {
             return Ok(Vec::new());
         }
         let files = state
-            .list_files("told")
+            .list_files("turns")
             .map_err(|e| format!("STATE_ERROR: {e}"))?;
         let mut stuck = Vec::new();
         for name in files {
@@ -594,13 +608,13 @@ impl InstallationHome {
             {
                 continue;
             }
-            let rel = format!("told/{name}");
+            let rel = format!("turns/{name}");
             let raw = state
                 .read_to_string(&rel)
                 .map_err(|e| format!("STATE_ERROR: {e}"))?;
-            let rec: ToldRecord = serde_json::from_str(&raw)
-                .map_err(|e| format!("STATE_ERROR: invalid told record {rel}: {e}"))?;
-            if rec.phase == NudgePhase::Stuck && active.contains(&rec.seat) {
+            let rec: TurnRecord = serde_json::from_str(&raw)
+                .map_err(|e| format!("STATE_ERROR: invalid turn record {rel}: {e}"))?;
+            if rec.phase == TurnPhase::Stuck && active.contains(&rec.seat) {
                 stuck.push(rec);
             }
         }

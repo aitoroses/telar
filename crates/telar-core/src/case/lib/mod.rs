@@ -17,6 +17,7 @@ mod inbox;
 mod moves;
 mod needs;
 mod next_steps;
+mod progress;
 mod queries;
 mod read;
 mod reducer;
@@ -44,6 +45,7 @@ pub use self::engine_errors::{
 pub use self::inbox::{SeatDelivery, SeatMessage};
 pub use self::moves::{CaseMove, MovePlan, MoveProblem, PinnedCase, UpcastProblem};
 pub use self::next_steps::{NeedStatus, NextNeed, NextStep};
+pub use self::progress::{CaseProgress, MissingNeed, UnreadCaseMessage};
 pub use self::queries::{
     AnswerNeed, DebtReason, DebtSubject, MessageMove, OpenDebt, OpenReceipt, ReceiptKind,
 };
@@ -68,7 +70,7 @@ use crate::trail::{
     AnswerShape, ChildEndOutcome, Evidence, ExtensionObservation, Fact, SourceEvent, StepIndex,
     StoreError, TrailError, WaitClearCause,
 };
-use crate::world::CheckEvaluator;
+use crate::world::{CheckEvaluator, TimestampMs};
 use core::cmp::Ordering;
 use core::ops::Deref;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -550,6 +552,7 @@ pub(super) struct CaseRecord {
     pub lineage: Vec<(ProtocolName, CaseId)>,
     pub active_wait: Option<ActiveWait>,
     pub state_entered_order: u64,
+    pub state_entered_at: TimestampMs,
     pub slot_visits: BTreeMap<SlotName, u64>,
 }
 
@@ -610,6 +613,7 @@ impl CaseRecord {
             lineage,
             active_wait: None,
             state_entered_order: 0,
+            state_entered_at: TimestampMs::new(0),
             slot_visits: BTreeMap::new(),
         }
     }

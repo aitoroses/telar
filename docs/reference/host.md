@@ -39,12 +39,16 @@ Before each pass, `telar host` checks whether `telar.config.ts`, `telar.lock`, o
 
 ## Stuck seats
 
-The host marks an active [seat](../learn/03-roles-seats-and-views.md#seat) stuck in `$XDG_STATE_HOME/telar/<name>/told/<seat>.json` and stops waking it for the same work digest in two cases:
+Each open [case](../learn/01-why-telar.md#case) has one pure progress state (`CaseProgress::Actionable` when a waiting [debt](../learn/03-roles-seats-and-views.md#debt) or unread delivered message is open, otherwise `CaseProgress::Waiting` naming the exact missing need). Combining `CaseProgress` with local runner state yields `CaseStatus` (`YourTurn`, `Running`, `Waiting`, or `Stuck`).
 
-- **Turn stalled:** its turn ended with identical work still owed after its single re-wake.
-- **Repeated wake failure:** `runner.wake` failed with the same error on 3 consecutive passes for the same work digest (initial or follow-up wake). Passes 1 and 2 log `seat <id> (tried again on the next pass): <error>`; pass 3 logs `seat <id> marked stuck after 3 identical wake failures: <error>` and records the error on the seat's told record. Subsequent passes do not wake the seat or log again while its work digest is unchanged.
+The host gates every `runner.wake` on a `Turn` built only from `CaseProgress::Actionable`, stores per-seat turn state in `$XDG_STATE_HOME/telar/<name>/turns/<seat>.json`, and marks a seat `Stuck` immediately—with no re-wake or wake retry loop—in two cases:
 
-A successful retry, a different error message, a new work digest, or clearing the seat's work resets the failure counter and clears the stuck state. [`telar status`](cli.md#telar-status) lists each stuck seat under `stuck seats` (showing `-` when initial wake failed before any runner thread existed, followed by the wake error when present) and excludes stuck seats from `working now`. In JSON (`telar status --json` and `telar status --all --json`), each `stuckSeats` entry carries `seat`, nullable `thread`, `digest`, and optional `error`.
+- **Turn ended without acting:** a woken thread returns `idle` while the same work digest is still actionable without answering or recording a wait.
+- **Wake failed:** `runner.wake` returns an error for the actionable work digest (initial or follow-up wake).
+
+On the first transition into `Stuck` for an episode, the host raises at most one stuck notice carrying the case ids, role, reason, and capped `lastReply` (at most 2,000 characters, kept locally on the host only; see [`RunnerReport`](runners.md#runnerreport)). The notice routes to [`seating.onStuckRole`](runners.md#seating) when configured, distinct from the stuck role, automated, and seated; otherwise—and whenever notifying that target fails—it promotes to the person (`target=user`) with no retry loop. Active notices are persisted in `$XDG_STATE_HOME/telar/<name>/stuck-notices.json`, one `STUCK_NOTICE` line is written to stderr / `host.log`, and both the stuck phase and notice clear automatically once the seat's work changes or clears.
+
+[`telar status`](cli.md#telar-status) lists each stuck seat under `stuck seats` (showing `-` when initial wake failed before any runner thread existed, followed by the wake error when present) and excludes stuck seats from `working now`. In JSON (`telar status --json` and `telar status --all --json`), each `stuckSeats` entry carries `seat`, nullable `thread`, `digest`, and optional `error`.
 
 ## Liveness in telar status
 

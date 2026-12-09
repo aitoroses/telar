@@ -31,7 +31,7 @@ use telar_core::world::{ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
 use telar_scenario::explore::stranded_cases;
 use telar_scenario::runner::{case_doc_value, debt_value};
-use telar_std::host::{ToldRecord, holder_rotations};
+use telar_std::host::{StuckReason, TurnRecord, holder_rotations};
 use telar_store::sqlite::SqliteTrailStore;
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
@@ -646,7 +646,7 @@ fn open_receipts_view(engine: &TrailEngine) -> Vec<Value> {
         .collect()
 }
 
-pub(super) fn stuck_seat_json(rec: &ToldRecord) -> Value {
+pub(super) fn stuck_seat_json(rec: &TurnRecord) -> Value {
     let thread = if rec.thread.is_empty() {
         Value::Null
     } else {
@@ -656,7 +656,7 @@ pub(super) fn stuck_seat_json(rec: &ToldRecord) -> Value {
     map.insert(String::from("seat"), json!(rec.seat));
     map.insert(String::from("thread"), thread);
     map.insert(String::from("digest"), json!(rec.digest));
-    if let Some(error) = &rec.error
+    if let Some(StuckReason::WakeFailed(error)) = &rec.reason
         && !error.is_empty()
     {
         map.insert(String::from("error"), json!(error));

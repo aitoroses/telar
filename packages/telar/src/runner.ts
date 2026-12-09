@@ -58,6 +58,8 @@ export interface RunnerReport {
   readonly identity?: RunnerIdentity;
   readonly work?: readonly RunnerWork[];
   readonly answers?: readonly RunnerAnswer[];
+  /** Last reply text from the runner session, capped at 2,000 characters and kept locally on the host. */
+  readonly lastReply?: string | undefined;
 }
 
 /** One debt the seat owes at this pass; `message` is set when the debt answers a message. */
@@ -74,7 +76,7 @@ export interface RunnerWakeInput<Options = Readonly<Record<string, unknown>>> {
   /** The seat's waiting debts at this pass, the same set the prompt names; `[]` when none. */
   readonly debts: readonly RunnerDebt[];
   readonly ref?: string;
-  /** True when `ref` is given and the seat's told record from before this pass exists and is not Clear. Otherwise false. See docs/reference/runners.md. */
+  /** True when `ref` is given and the seat's turn record from before this pass exists and is not Clear. Otherwise false. See docs/reference/runners.md. */
   readonly continuing: boolean;
   readonly options: Options;
 }

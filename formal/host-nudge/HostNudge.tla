@@ -21,25 +21,25 @@ VARIABLES
     turnParity,
     told,
     toldTurn,
-    attempts,
-    reported,
+    phase,
     lastObservedWork,
     everWoken,
     turnInFlight,
     lastWokenWork,
     wakesSameWork,
+    noticesSameWork,
     missedAction,
     repeatWake,
     missedRecurrence,
     wokeWithoutWork,
     stuckWithoutWork,
-    toldWhileReported
+    toldWhileStuck
 
 vars == <<
     debts, twoMover, nonWaiting, unread, caseState, thread, pendingWake, turnParity,
-    told, toldTurn, attempts, reported,
-    lastObservedWork, everWoken, turnInFlight, lastWokenWork, wakesSameWork,
-    missedAction, repeatWake, missedRecurrence, wokeWithoutWork, stuckWithoutWork, toldWhileReported
+    told, toldTurn, phase,
+    lastObservedWork, everWoken, turnInFlight, lastWokenWork, wakesSameWork, noticesSameWork,
+    missedAction, repeatWake, missedRecurrence, wokeWithoutWork, stuckWithoutWork, toldWhileStuck
 >>
 
 Work(s) == [debts |-> debts[s] \cup twoMover[s], unread |-> unread[s]]
@@ -95,43 +95,27 @@ DiffersFromTold(s) ==
 
 TurnEndedSinceTell(s) == turnParity[s] # toldTurn[s]
 
-SupportsRewake == Mode \in {"rewake_then_stuck", "with_case_state", "with_non_waiting", "skip_two_mover"}
+SupportsStuck == Mode \in {"turn_then_stuck", "with_case_state", "with_non_waiting", "skip_two_mover"}
 
-WillInitialWake(s) == HasWork(ActiveWork(s)) /\ DiffersFromTold(s)
-
-WillRewake(s) ==
-    /\ SupportsRewake
-    /\ HasWork(ActiveWork(s))
-    /\ ~DiffersFromTold(s)
-    /\ TurnEndedSinceTell(s)
-    /\ attempts[s] = 1
-    /\ ~reported[s]
-
-WillTell(s) == WillInitialWake(s) \/ WillRewake(s)
+WillWake(s) == HasWork(ActiveWork(s)) /\ DiffersFromTold(s)
 
 WillMarkStuck(s) ==
-    /\ SupportsRewake
+    /\ SupportsStuck
     /\ HasWork(ActiveWork(s))
     /\ ~DiffersFromTold(s)
     /\ TurnEndedSinceTell(s)
-    /\ attempts[s] = 2
-    /\ ~reported[s]
+    /\ phase[s] = "Woken"
 
 NextTold(s) ==
     IF Mode = "told_set"
-    THEN IF WillTell(s) THEN told[s] \cup {Digest(s)} ELSE told[s]
+    THEN IF WillWake(s) THEN told[s] \cup {Digest(s)} ELSE told[s]
     ELSE Digest(s)
 
-NextAttempts(s) ==
-    IF ~HasWork(ActiveWork(s)) THEN 0
-    ELSE IF WillInitialWake(s) THEN 1
-    ELSE IF WillRewake(s) THEN 2
-    ELSE attempts[s]
-
-NextReported(s) ==
-    IF ~HasWork(ActiveWork(s)) \/ WillInitialWake(s) THEN FALSE
-    ELSE IF WillMarkStuck(s) THEN TRUE
-    ELSE reported[s]
+NextPhase(s) ==
+    IF ~HasWork(ActiveWork(s)) THEN "Clear"
+    ELSE IF WillWake(s) THEN "Woken"
+    ELSE IF WillMarkStuck(s) THEN "Stuck"
+    ELSE phase[s]
 
 TypeOK ==
     /\ debts \in [Seats -> SUBSET Debts]
@@ -147,19 +131,19 @@ TypeOK ==
            THEN told[s] \subseteq DigestSpace(s)
            ELSE told[s] \in DigestSpace(s)
     /\ toldTurn \in [Seats -> {0, 1}]
-    /\ attempts \in [Seats -> 0..2]
-    /\ reported \in [Seats -> BOOLEAN]
+    /\ phase \in [Seats -> {"Clear", "Woken", "Stuck"}]
     /\ lastObservedWork \in [Seats -> ({NoObserved} \cup {Observed(w) : w \in WorkSpace})]
     /\ everWoken \in [Seats -> SUBSET WorkSpace]
     /\ turnInFlight \in [Seats -> BOOLEAN]
     /\ lastWokenWork \in [Seats -> ({NoObserved} \cup {Observed(w) : w \in WorkSpace})]
-    /\ wakesSameWork \in [Seats -> 0..3]
+    /\ wakesSameWork \in [Seats -> 0..2]
+    /\ noticesSameWork \in [Seats -> 0..2]
     /\ missedAction \in [Seats -> BOOLEAN]
     /\ repeatWake \in [Seats -> BOOLEAN]
     /\ missedRecurrence \in [Seats -> BOOLEAN]
     /\ wokeWithoutWork \in [Seats -> BOOLEAN]
     /\ stuckWithoutWork \in [Seats -> BOOLEAN]
-    /\ toldWhileReported \in [Seats -> BOOLEAN]
+    /\ toldWhileStuck \in [Seats -> BOOLEAN]
 
 Init ==
     /\ debts = [s \in Seats |-> {}]
@@ -172,19 +156,19 @@ Init ==
     /\ turnParity = [s \in Seats |-> 0]
     /\ told = [s \in Seats |-> IF Mode = "told_set" THEN {} ELSE NoDigest(s)]
     /\ toldTurn = [s \in Seats |-> 0]
-    /\ attempts = [s \in Seats |-> 0]
-    /\ reported = [s \in Seats |-> FALSE]
+    /\ phase = [s \in Seats |-> "Clear"]
     /\ lastObservedWork = [s \in Seats |-> NoObserved]
     /\ everWoken = [s \in Seats |-> {}]
     /\ turnInFlight = [s \in Seats |-> FALSE]
     /\ lastWokenWork = [s \in Seats |-> NoObserved]
     /\ wakesSameWork = [s \in Seats |-> 0]
+    /\ noticesSameWork = [s \in Seats |-> 0]
     /\ missedAction = [s \in Seats |-> FALSE]
     /\ repeatWake = [s \in Seats |-> FALSE]
     /\ missedRecurrence = [s \in Seats |-> FALSE]
     /\ wokeWithoutWork = [s \in Seats |-> FALSE]
     /\ stuckWithoutWork = [s \in Seats |-> FALSE]
-    /\ toldWhileReported = [s \in Seats |-> FALSE]
+    /\ toldWhileStuck = [s \in Seats |-> FALSE]
 
 WorkChange(s) ==
     \E w \in AllDebtSpace :
@@ -195,9 +179,9 @@ WorkChange(s) ==
         /\ unread' = [unread EXCEPT ![s] = w.unread]
         /\ UNCHANGED <<
                caseState, thread, pendingWake, turnParity,
-               told, toldTurn, attempts, reported,
-               lastObservedWork, everWoken, turnInFlight, lastWokenWork, wakesSameWork,
-               missedAction, repeatWake, missedRecurrence, wokeWithoutWork, stuckWithoutWork, toldWhileReported
+               told, toldTurn, phase,
+               lastObservedWork, everWoken, turnInFlight, lastWokenWork, wakesSameWork, noticesSameWork,
+               missedAction, repeatWake, missedRecurrence, wokeWithoutWork, stuckWithoutWork, toldWhileStuck
            >>
 
 CaseStateChange ==
@@ -206,9 +190,9 @@ CaseStateChange ==
         /\ caseState' = cs
         /\ UNCHANGED <<
                debts, twoMover, nonWaiting, unread, thread, pendingWake, turnParity,
-               told, toldTurn, attempts, reported,
-               lastObservedWork, everWoken, turnInFlight, lastWokenWork, wakesSameWork,
-               missedAction, repeatWake, missedRecurrence, wokeWithoutWork, stuckWithoutWork, toldWhileReported
+               told, toldTurn, phase,
+               lastObservedWork, everWoken, turnInFlight, lastWokenWork, wakesSameWork, noticesSameWork,
+               missedAction, repeatWake, missedRecurrence, wokeWithoutWork, stuckWithoutWork, toldWhileStuck
            >>
 
 Wake(s) ==
@@ -218,9 +202,9 @@ Wake(s) ==
     /\ pendingWake' = [pendingWake EXCEPT ![s] = FALSE]
     /\ UNCHANGED <<
            debts, twoMover, nonWaiting, unread, caseState, turnParity,
-           told, toldTurn, attempts, reported,
-           lastObservedWork, everWoken, turnInFlight, lastWokenWork, wakesSameWork,
-           missedAction, repeatWake, missedRecurrence, wokeWithoutWork, stuckWithoutWork, toldWhileReported
+           told, toldTurn, phase,
+           lastObservedWork, everWoken, turnInFlight, lastWokenWork, wakesSameWork, noticesSameWork,
+           missedAction, repeatWake, missedRecurrence, wokeWithoutWork, stuckWithoutWork, toldWhileStuck
        >>
 
 TurnEnds(s) ==
@@ -235,57 +219,61 @@ TurnEnds(s) ==
         /\ turnInFlight' = [turnInFlight EXCEPT ![s] = FALSE]
         /\ UNCHANGED <<
                caseState, pendingWake,
-               told, toldTurn, attempts, reported,
-               lastObservedWork, everWoken, lastWokenWork, wakesSameWork,
-               missedAction, repeatWake, missedRecurrence, wokeWithoutWork, stuckWithoutWork, toldWhileReported
+               told, toldTurn, phase,
+               lastObservedWork, everWoken, lastWokenWork, wakesSameWork, noticesSameWork,
+               missedAction, repeatWake, missedRecurrence, wokeWithoutWork, stuckWithoutWork, toldWhileStuck
            >>
 
 Pass(s) ==
     /\ thread[s] = "idle"
     /\ told' = [told EXCEPT ![s] = NextTold(s)]
-    /\ toldTurn' = [toldTurn EXCEPT ![s] = IF WillTell(s) THEN turnParity[s] ELSE toldTurn[s]]
-    /\ attempts' = [attempts EXCEPT ![s] = NextAttempts(s)]
-    /\ reported' = [reported EXCEPT ![s] = NextReported(s)]
-    /\ pendingWake' = [pendingWake EXCEPT ![s] = pendingWake[s] \/ WillTell(s)]
+    /\ toldTurn' = [toldTurn EXCEPT ![s] = IF WillWake(s) THEN turnParity[s] ELSE toldTurn[s]]
+    /\ phase' = [phase EXCEPT ![s] = NextPhase(s)]
+    /\ pendingWake' = [pendingWake EXCEPT ![s] = pendingWake[s] \/ WillWake(s)]
     /\ lastObservedWork' = [lastObservedWork EXCEPT ![s] = Observed(Work(s))]
     /\ everWoken' = [everWoken EXCEPT ![s] =
-           IF WillTell(s) THEN everWoken[s] \cup {Work(s)} ELSE everWoken[s]]
+           IF WillWake(s) THEN everWoken[s] \cup {Work(s)} ELSE everWoken[s]]
     /\ turnInFlight' = [turnInFlight EXCEPT ![s] =
-           IF WillTell(s) THEN TRUE ELSE turnInFlight[s]]
+           IF WillWake(s) THEN TRUE ELSE turnInFlight[s]]
     /\ lastWokenWork' = [lastWokenWork EXCEPT ![s] =
-           IF WillTell(s) THEN Observed(Work(s)) ELSE lastWokenWork[s]]
+           IF WillWake(s) THEN Observed(Work(s)) ELSE lastWokenWork[s]]
     /\ wakesSameWork' = [wakesSameWork EXCEPT ![s] =
            IF ~HasWork(Work(s)) THEN 0
-           ELSE IF Observed(Work(s)) # lastObservedWork[s] THEN (IF WillTell(s) THEN 1 ELSE 0)
-           ELSE IF WillTell(s) THEN (IF wakesSameWork[s] < 3 THEN wakesSameWork[s] + 1 ELSE 3)
+           ELSE IF Observed(Work(s)) # lastObservedWork[s] THEN (IF WillWake(s) THEN 1 ELSE 0)
+           ELSE IF WillWake(s) THEN (IF wakesSameWork[s] < 2 THEN wakesSameWork[s] + 1 ELSE 2)
            ELSE wakesSameWork[s]]
+    /\ noticesSameWork' = [noticesSameWork EXCEPT ![s] =
+           IF ~HasWork(Work(s)) THEN 0
+           ELSE IF Observed(Work(s)) # lastObservedWork[s] THEN (IF WillMarkStuck(s) THEN 1 ELSE 0)
+           ELSE IF WillMarkStuck(s) THEN (IF noticesSameWork[s] < 2 THEN noticesSameWork[s] + 1 ELSE 2)
+           ELSE noticesSameWork[s]]
     /\ missedAction' = [missedAction EXCEPT ![s] =
            missedAction[s] \/ (
                HasWork(Work(s))
-               /\ ~(pendingWake[s] \/ WillTell(s))
-               /\ ~NextReported(s)
+               /\ ~(pendingWake[s] \/ WillWake(s))
+               /\ NextPhase(s) # "Stuck"
            )]
     /\ repeatWake' = [repeatWake EXCEPT ![s] =
            repeatWake[s] \/ (
                turnInFlight[s]
                /\ Observed(Work(s)) = lastObservedWork[s]
                /\ Observed(Work(s)) = lastWokenWork[s]
-               /\ WillTell(s)
+               /\ WillWake(s)
            )]
     /\ missedRecurrence' = [missedRecurrence EXCEPT ![s] =
            missedRecurrence[s] \/ (
                HasWork(Work(s))
                /\ Observed(Work(s)) # lastObservedWork[s]
                /\ Work(s) \in everWoken[s]
-               /\ ~WillTell(s)
+               /\ ~WillWake(s)
            )]
     /\ wokeWithoutWork' = [wokeWithoutWork EXCEPT ![s] =
-           wokeWithoutWork[s] \/ (~HasWork(Work(s)) /\ WillTell(s))]
+           wokeWithoutWork[s] \/ (~HasWork(Work(s)) /\ WillWake(s))]
     /\ stuckWithoutWork' = [stuckWithoutWork EXCEPT ![s] =
-           stuckWithoutWork[s] \/ (~HasWork(Work(s)) /\ NextReported(s))]
-    /\ toldWhileReported' = [toldWhileReported EXCEPT ![s] =
-           toldWhileReported[s] \/ (
-               reported[s] /\ Observed(Work(s)) = lastObservedWork[s] /\ WillTell(s)
+           stuckWithoutWork[s] \/ (~HasWork(Work(s)) /\ NextPhase(s) = "Stuck")]
+    /\ toldWhileStuck' = [toldWhileStuck EXCEPT ![s] =
+           toldWhileStuck[s] \/ (
+               phase[s] = "Stuck" /\ Observed(Work(s)) = lastObservedWork[s] /\ WillWake(s)
            )]
     /\ UNCHANGED <<debts, twoMover, nonWaiting, unread, caseState, thread, turnParity>>
 
@@ -305,7 +293,7 @@ ActedWithinOnePass == \A s \in Seats : ~missedAction[s]
 
 NoRepeat == \A s \in Seats : ~repeatWake[s]
 
-StuckBounded == \A s \in Seats : wakesSameWork[s] <= 2 /\ ~toldWhileReported[s]
+StuckBounded == \A s \in Seats : wakesSameWork[s] <= 1 /\ noticesSameWork[s] <= 1 /\ ~toldWhileStuck[s]
 
 RecurrenceWakes == \A s \in Seats : ~missedRecurrence[s]
 
@@ -316,7 +304,7 @@ NoStuckWithoutWork == \A s \in Seats : ~stuckWithoutWork[s]
 Liveness ==
     \A s \in Seats :
         (thread[s] = "idle" /\ HasWork(Work(s))) ~>
-            (thread[s] = "busy" \/ ~HasWork(Work(s)) \/ reported[s])
+            (thread[s] = "busy" \/ ~HasWork(Work(s)) \/ phase[s] = "Stuck")
 
-NeverReported == \A s \in Seats : ~reported[s]
+NeverStuck == \A s \in Seats : phase[s] # "Stuck"
 ====

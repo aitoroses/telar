@@ -159,7 +159,7 @@ mod tests {
         let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
         let line = stderr
             .lines()
-            .find_map(|l| l.strip_prefix("seat s-000001 (tried again on the next pass): "))
+            .find_map(|l| l.split_once("reason=wake failed: ").map(|(_, rest)| rest))
             .unwrap_or_else(|| panic!("no seat failure in {stderr}"));
         let refusal: Value = serde_json::from_str(line).unwrap();
         assert_eq!(refusal["code"], "GRANT_REFUSED");

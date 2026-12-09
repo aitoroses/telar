@@ -15,6 +15,7 @@ use super::inbox::{SeatMessage, compute_seat_cases, compute_seat_messages};
 use super::moves::{self, CaseMove, MovePlan};
 use super::needs::{PeerEval, case_awaited_cases};
 use super::next_steps::{NextStep, compute_next_steps};
+use super::progress::{CaseProgress, compute_case_progress};
 use super::queries::{
     AnswerNeed, DebtSubject, Listing, MessageMove, OpenDebt, OpenReceipt, compute_answer_needs,
     compute_case_debts, compute_message_moves, compute_open_receipts, compute_seat_debts,
@@ -403,6 +404,17 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     pub fn next_steps(&self, case_id: &CaseId) -> Vec<NextStep> {
         let mut evals = self.evaluators.borrow_mut();
         compute_next_steps(
+            self.reducer.artifacts(),
+            self.reducer.table(),
+            case_id,
+            (&self.validators, &mut **evals),
+        )
+    }
+
+    #[must_use]
+    pub fn case_progress(&self, case_id: &CaseId) -> Option<CaseProgress> {
+        let mut evals = self.evaluators.borrow_mut();
+        compute_case_progress(
             self.reducer.artifacts(),
             self.reducer.table(),
             case_id,

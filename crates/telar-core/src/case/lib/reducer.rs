@@ -55,7 +55,7 @@ fn inv_msg(cid: &CaseId, reason: impl Into<String>) -> ReplayError {
 pub(super) fn apply_open_t5a(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &mut CaseTable,
-    spec: &CasesSpec,
+    (spec, at): (&CasesSpec, TimestampMs),
     fact: &Fact,
     validators: &ValidatorRegistry,
 ) -> Result<(), ReplayError> {
@@ -103,7 +103,7 @@ pub(super) fn apply_open_t5a(
         data: data.clone(),
         cancel_reason: None,
     };
-    insert_open(table, snapshot, proto, rules);
+    insert_open(table, snapshot, proto, rules, at);
     Ok(())
 }
 
@@ -112,6 +112,7 @@ fn insert_open(
     snapshot: CaseSnapshot,
     proto: &ProtocolSpec,
     rules: OpenRules,
+    at: TimestampMs,
 ) {
     let bounds = resolve_effective_bounds(proto, &snapshot.data);
     let inherited = snapshot
@@ -129,6 +130,7 @@ fn insert_open(
     table.state_seq = table.state_seq.saturating_add(1);
     let mut rec = CaseRecord::new_open(snapshot, bounds, rules, lineage);
     rec.state_entered_order = table.state_seq;
+    rec.state_entered_at = at;
     for (slot, states) in &proto.slots {
         if states.contains(&rec.snapshot.state) {
             rec.slot_visits.insert(slot.clone(), 1);

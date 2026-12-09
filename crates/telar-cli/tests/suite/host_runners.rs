@@ -73,11 +73,12 @@ pub(crate) mod tests {
         fn seat_failure(&self, seat: &str) -> String {
             let stderr = self.host_once_stderr();
             let prefix = format!("seat {seat} (tried again on the next pass): ");
-            let line = stderr
+            let stuck_seat = format!("seat={seat} ");
+            stderr
                 .lines()
-                .find_map(|l| l.strip_prefix(prefix.as_str()))
-                .unwrap_or_else(|| panic!("no failure for {seat} in {stderr}"));
-            line.to_owned()
+                .find_map(|l| parse_seat_failure_line(l, &prefix, &stuck_seat))
+                .unwrap_or_else(|| panic!("no failure for {seat} in {stderr}"))
+                .to_owned()
         }
 
         fn seat_refusal(&self, seat: &str) -> Value {
@@ -123,6 +124,22 @@ pub(crate) mod tests {
                 .last()
                 .map_or(Value::Null, |p| p["holder"]["ref"].clone())
         }
+    }
+
+    fn parse_seat_failure_line<'a>(
+        line: &'a str,
+        prefix: &str,
+        stuck_seat: &str,
+    ) -> Option<&'a str> {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            return Some(rest);
+        }
+        if line.starts_with("STUCK_NOTICE ") && line.contains(stuck_seat) {
+            return line
+                .split_once("reason=wake failed: ")
+                .map(|(_, rest)| rest);
+        }
+        None
     }
 
     fn write_exec(path: &Path, body: &str) {
@@ -248,10 +265,11 @@ pub(crate) mod tests {
                 .filter(|l| l.contains("WAKE_RESUME"))
                 .count()
         };
-        w.host_once();
-        assert_eq!(resumes(), 1);
-        w.host_once();
-        assert_eq!(resumes(), 1);
+        let stuck_stderr = w.host_once_stderr();
+        assert!(stuck_stderr.contains("STUCK_NOTICE"), "{stuck_stderr}");
+        assert_eq!(resumes(), 0);
+        assert_eq!(w.host_once_stderr(), "");
+        assert_eq!(resumes(), 0);
         assert_eq!(
             w.payloads("work-recorded"),
             [
@@ -284,22 +302,19 @@ pub(crate) mod tests {
         assert!(workspace.is_dir());
         fs::write(&w.mode, "work").unwrap();
         w.host_once();
-        let report = |r: Value| fs::write(w.mode.with_extension("txt.thread-1"), r.to_string());
-        let turn = json!({"id": "w-2", "startedAt": "2026-11-30T10:01:00.000Z", "endedAt": "2026-11-30T10:01:05.000Z"});
-        report(json!({"ref": "thread-1", "state": "idle", "work": [turn]})).unwrap();
-        w.host_once();
-        let told = w.xdg[2].join("telar/acme/told/s-000001.json");
-        let record: Value = serde_json::from_str(&fs::read_to_string(&told).unwrap()).unwrap();
+        let turn_file = w.xdg[2].join("telar/acme/turns/s-000001.json");
+        let record: Value = serde_json::from_str(&fs::read_to_string(&turn_file).unwrap()).unwrap();
         assert_eq!(record["phase"], json!("stuck"));
 
+        let report = |r: Value| fs::write(w.mode.with_extension("txt.thread-1"), r.to_string());
         report(json!({"ref": "thread-1", "state": "ended"})).unwrap();
-        let told_dir = told.parent().unwrap();
-        fs::set_permissions(told_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let turns_dir = turn_file.parent().unwrap();
+        fs::set_permissions(turns_dir, fs::Permissions::from_mode(0o555)).unwrap();
         let failed = w.telar().args(["host", "--once"]).assert().failure();
-        fs::set_permissions(told_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(turns_dir, fs::Permissions::from_mode(0o755)).unwrap();
         let failed = String::from_utf8_lossy(&failed.get_output().stdout).into_owned();
         assert!(failed.contains("STATE_ERROR"), "{failed}");
-        assert!(told.exists());
+        assert!(turn_file.exists());
         assert_eq!(w.trail_ref(), json!("thread-1"));
 
         let stderr = w.host_once_stderr();
@@ -309,7 +324,7 @@ pub(crate) mod tests {
         );
         assert!(!w.log_text().contains("END "), "{}", w.log_text());
         assert!(workspace.is_dir());
-        assert!(!told.exists());
+        assert!(!turn_file.exists());
         assert_eq!(w.trail_ref(), Value::Null);
 
         w.host_once();
@@ -322,7 +337,7 @@ pub(crate) mod tests {
         assert!(workspace.is_dir());
         assert_eq!(w.seat_state("s-000001").get("lostRef"), None);
         assert_eq!(w.trail_ref(), json!("thread-1"));
-        assert!(told.exists());
+        assert!(turn_file.exists());
     }
 
     fn lost_then_closed(tag: &str) -> (World, PathBuf) {
@@ -579,7 +594,7 @@ pub(crate) mod tests {
     pub(crate) const TWO_CASES: &str = r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"A"}},{kind:"open",protocol:"work",data:{title:"B"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#;
 
     #[test]
-    fn one_seats_failed_wake_does_not_stop_the_pass_and_is_retried() {
+    fn one_seats_failed_wake_does_not_stop_the_pass_and_marks_stuck_without_retry() {
         let w = World::new("host-runner-wake-isolation");
         write_agent(&w);
         init(&w, TWO_CASES, " as never");
@@ -591,9 +606,8 @@ pub(crate) mod tests {
 
         fs::remove_file(&w.fail).unwrap();
         fs::write(&w.mode, "working").unwrap();
-        w.host_once();
-        assert!(w.log_text().contains("WAKE_NEW seat=s-000001"));
-        assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
+        assert_eq!(w.host_once_stderr(), "");
+        assert!(!w.log_text().contains("WAKE_NEW seat=s-000001"));
     }
 
     #[test]
@@ -770,18 +784,28 @@ pub(crate) mod tests {
     #[test]
     fn claude_std_runner_wakes_and_resumes_session() {
         let w = World::new("host-claude-std-runner");
+        write_agent(&w);
         let script = format!(
-            "#!/bin/sh\nset -eu\nprintf 'CLAUDE env=%s args=%s\\n' \"${{TELAR_SEAT:-}}\" \"$(printf '%s' \"$*\" | tr '\\n' '|')\" >> '{}'\nprintf '{{\"session_id\":\"sess_42\",\"uuid\":\"u-1\",\"model\":\"sonnet\",\"total_cost_usd\":0.33,\"usage\":{{\"input_tokens\":200}}}}\\n'\n",
+            "#!/bin/sh\nset -eu\nprintf 'CLAUDE env=%s args=%s\\n' \"${{TELAR_SEAT:-}}\" \"$(printf '%s' \"$*\" | tr '\\n' '|')\" >> '{}'\nprintf '{{\"session_id\":\"sess_42\",\"uuid\":\"u-1\",\"model\":\"sonnet\",\"result\":\"waiting on info\",\"total_cost_usd\":0.33,\"usage\":{{\"input_tokens\":200}}}}\\n'\n",
             w.log.display()
         );
         write_exec(&w.bin.join("claude"), &script);
         init(
             &w,
-            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Claude"}}],seating:{runner:"telar.std/runner/claude-code/1",options:{model:"sonnet",effort:"high"},roles:{worker:{manual:false}}}"#,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Claude"}}],sources:{more:{source:"acme/source/more/1",options:{},opens:{protocol:"work",data:{}}}},bindings:{worker:{by:"all"}},seating:{runner:"telar.std/runner/claude-code/1",options:{model:"sonnet",effort:"high"},roles:{worker:{manual:false}}}"#,
             " as never",
         );
         w.telar().arg("check").assert().code(0);
         w.host_once();
+        assert_eq!(
+            w.seat_state("s-000001")["lastReply"],
+            json!("waiting on info")
+        );
+        fs::write(
+            &w.events,
+            r#"[{"key":"more-1","at":"2026-01-01T00:00:00Z","data":{"title":"More"}}]"#,
+        )
+        .unwrap();
         w.host_once();
         let lines: Vec<String> = w.log_text().lines().map(ToOwned::to_owned).collect();
         assert_eq!(lines.len(), 2);

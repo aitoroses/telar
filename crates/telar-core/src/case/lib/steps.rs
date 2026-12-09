@@ -25,6 +25,7 @@ use crate::trail::{
     BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, MessageOrigin, OpenOrigin,
     TrailError, WaitClearCause,
 };
+use crate::world::TimestampMs;
 use std::collections::{BTreeMap, VecDeque};
 
 fn inv_bound(cid: &CaseId, reason: impl Into<String>) -> ReplayError {
@@ -519,7 +520,7 @@ pub(super) fn apply_child_ended(
 
 pub(super) fn apply_step_taken_t5a(
     (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &mut CaseTable),
-    (spec, policy): (&CasesSpec, ChildOpenPolicy<'_>),
+    (spec, at, policy): (&CasesSpec, TimestampMs, ChildOpenPolicy<'_>),
     case_id: &CaseId,
     mv: &StepMove<'_>,
     (validators, evaluators): CaseSeams<'_>,
@@ -554,7 +555,7 @@ pub(super) fn apply_step_taken_t5a(
             EffectProblem::ChildOpen(err) => map_open_data_problem(case_id, err),
             EffectProblem::Unjustified(reason) => unj_eff(case_id, reason),
         })?;
-    record_state_entry(table, case_id, (proto, step_spec, mv))?;
+    record_state_entry(table, case_id, (proto, step_spec, mv), at)?;
     table.pending_effects.extend(effects);
     Ok(())
 }
@@ -563,6 +564,7 @@ fn record_state_entry(
     table: &mut CaseTable,
     case_id: &CaseId,
     (proto, step_spec, mv): (&ProtocolSpec, &StepSpec, &StepMove<'_>),
+    at: TimestampMs,
 ) -> Result<(), ReplayError> {
     let entered = (mv.from != mv.to).then(|| {
         table.state_seq = table.state_seq.saturating_add(1);
@@ -575,6 +577,7 @@ fn record_state_entry(
     rec.snapshot.state = mv.to.clone();
     rec.snapshot.visit = next_visit(rec.snapshot.visit())?;
     rec.observations.clear();
+    rec.state_entered_at = at;
     if let Some(order) = entered {
         rec.state_entered_order = order;
         for (slot, states) in &proto.slots {

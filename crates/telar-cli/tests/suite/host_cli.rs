@@ -407,35 +407,16 @@ export default {{
         assert_eq!(tell_lines(world).len(), 0);
 
         set_fake_thread(world, "idle", 1);
-        drop(world.host_once());
-        let tells = tell_lines(world);
-        assert_eq!(tells.len(), 1);
-        assert_wake_debts_match_prompt(&tells[0], &worker_debt());
-        assert!(tells[0].contains("your turn ended with this still owed"));
-        assert!(
-            tells[0].contains(" continuing=boolean:true "),
-            "{}",
-            tells[0]
-        );
-        assert!(tells[0].contains("TELAR_SEAT=acme/s-000001 "));
-        assert!(tells[0].contains(" show`"));
-        assert!(tells[0].contains(" read <message>`"));
-        assert!(tells[0].contains(" answer <case-or-message> <file>`"));
-
-        drop(world.host_once());
-        assert_eq!(tell_lines(world).len(), 1);
-
-        set_fake_thread(world, "idle", 2);
         let stuck_view = world.host_once();
-        assert_eq!(tell_lines(world).len(), 1);
+        assert_eq!(tell_lines(world).len(), 0);
         assert_eq!(stuck_view["stuckSeats"].as_array().unwrap().len(), 1);
         assert_eq!(stuck_view["stuckSeats"][0]["seat"], json!("s-000001"));
         assert_eq!(stuck_view["stuckSeats"][0]["thread"], json!("thread-1"));
         assert_eq!(world.host_show()["stuckSeats"], stuck_view["stuckSeats"]);
 
-        set_fake_thread(world, "idle", 3);
+        set_fake_thread(world, "idle", 2);
         drop(world.host_once());
-        assert_eq!(tell_lines(world).len(), 1);
+        assert_eq!(tell_lines(world).len(), 0);
     }
 
     fn assert_recurrence_and_close(world: &FakeWorld, seat_cwd: &Path) {
@@ -451,17 +432,17 @@ export default {{
         fs::remove_file(&world.check_file).unwrap();
         let clear_view = world.host_once();
         assert_eq!(clear_view["stuckSeats"], json!([]));
-        assert_eq!(tell_lines(world).len(), 1);
+        assert_eq!(tell_lines(world).len(), 0);
 
         fs::write(&world.check_file, "world.reopen").unwrap();
         drop(world.host_once());
         let tells = tell_lines(world);
-        assert_eq!(tells.len(), 2);
-        assert!(tells[1].contains("you have work."));
+        assert_eq!(tells.len(), 1);
+        assert!(tells[0].contains("you have work."));
         assert!(
-            tells[1].contains(" continuing=boolean:false "),
+            tells[0].contains(" continuing=boolean:false "),
             "{}",
-            tells[1]
+            tells[0]
         );
 
         world
@@ -558,7 +539,7 @@ export default {{
         assert!(
             world
                 .xdg_state
-                .join("telar/acme/told/s-000001.json")
+                .join("telar/acme/turns/s-000001.json")
                 .exists()
         );
         assert_spawn_prompt_once(&world.read_log());
@@ -695,20 +676,13 @@ export default {
         assert!(world.read_log().contains(r#""view":"seat""#));
 
         let p2 = host_with_path();
-        assert_eq!(p2["stuckSeats"], json!([]));
-        let lines: Vec<String> = world.read_log().lines().map(ToOwned::to_owned).collect();
-        assert_eq!(lines.len(), 2);
-        assert!(lines[1].contains("--resume sess_1"));
-        assert!(lines[1].contains("your turn ended with this still owed"));
+        assert_eq!(p2["stuckSeats"].as_array().unwrap().len(), 1);
+        assert_eq!(p2["stuckSeats"][0]["seat"], json!("s-000001"));
+        assert_eq!(world.read_log().lines().count(), 1);
 
         let p3 = host_with_path();
-        assert_eq!(p3["stuckSeats"].as_array().unwrap().len(), 1);
-        assert_eq!(p3["stuckSeats"][0]["seat"], json!("s-000001"));
-        assert_eq!(world.read_log().lines().count(), 2);
-
-        let p4 = host_with_path();
-        assert_eq!(p4["stuckSeats"], p3["stuckSeats"]);
-        assert_eq!(world.read_log().lines().count(), 2);
+        assert_eq!(p3["stuckSeats"], p2["stuckSeats"]);
+        assert_eq!(world.read_log().lines().count(), 1);
     }
 
     #[test]
@@ -1901,7 +1875,7 @@ export default {{
         let stderr = String::from_utf8(out).unwrap();
         let line = stderr
             .lines()
-            .find_map(|l| l.strip_prefix("seat s-000001 (tried again on the next pass): "))
+            .find_map(|l| l.split_once("reason=wake failed: ").map(|(_, rest)| rest))
             .unwrap_or_else(|| panic!("no seat failure in {stderr}"));
         let refusal: Value = serde_json::from_str(line).unwrap();
         assert_eq!(refusal["code"], json!("RUNNER_NOT_FOUND"), "{refusal}");
@@ -1921,16 +1895,17 @@ export default {{
         let fix = refusal["fix"].as_str().unwrap();
         assert!(fix.contains("claude") && fix.contains("PATH"));
 
-        let missing_bin = world.root.join("no-such-runner");
+        let explicit_world = FakeWorld::new("host-missing-explicit-runner");
+        let missing_bin = explicit_world.root.join("no-such-runner");
         let missing_str = missing_bin.to_str().unwrap();
         write_missing_runner_config(
-            &world,
+            &explicit_world,
             &format!(r#"runner: "acme/runner/fake/1", options: {{ bin: {missing_str:?} }},"#),
             &format!(
                 "{{ acme: {{ process: [{{ executable: {missing_str:?}, argsPrefix: [] }}] }} }}"
             ),
         );
-        let explicit = missing_runner_refusal(&world);
+        let explicit = missing_runner_refusal(&explicit_world);
         assert!(explicit["message"].as_str().unwrap().contains(missing_str));
     }
 
@@ -2255,14 +2230,14 @@ export default {{
         set_fake_thread(&world, "idle", 1);
         assert_eq!(world.host_once()["stuckSeats"], json!([]));
         assert_eq!(tell_lines(&world), Vec::<String>::new());
-        let told: Value = serde_json::from_str(
-            &fs::read_to_string(world.xdg_state.join("telar/acme/told/s-000001.json")).unwrap(),
+        let turn: Value = serde_json::from_str(
+            &fs::read_to_string(world.xdg_state.join("telar/acme/turns/s-000001.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(
-            told["standingDigests"].as_array().map(Vec::len),
+            turn["standingDigests"].as_array().map(Vec::len),
             Some(2),
-            "{told}"
+            "{turn}"
         );
     }
 
@@ -2333,26 +2308,15 @@ export default {{
         assert_eq!(&all["instances"][0]["stuckSeats"], expected);
     }
 
-    fn assert_three_failures_mark_stuck(
+    fn assert_single_failure_marks_stuck(
         world: &FakeWorld,
         expected_error: &str,
         expected_thread: &Value,
     ) -> Value {
-        for pass in 1..=2 {
-            let stderr = run_host_once_stderr(world);
-            assert!(
-                stderr.contains("seat s-000001 (tried again on the next pass):"),
-                "pass {pass}: {stderr}"
-            );
-            assert!(stderr.contains(expected_error), "pass {pass}: {stderr}");
-        }
-        assert_eq!(world.host_show()["stuckSeats"], json!([]));
-        let stderr3 = run_host_once_stderr(world);
-        assert!(
-            stderr3.contains("seat s-000001 marked stuck after 3 identical wake failures:"),
-            "{stderr3}"
-        );
-        assert!(stderr3.contains(expected_error), "{stderr3}");
+        let stderr = run_host_once_stderr(world);
+        assert!(stderr.contains("STUCK_NOTICE "), "{stderr}");
+        assert!(stderr.contains("seat=s-000001"), "{stderr}");
+        assert!(stderr.contains(expected_error), "{stderr}");
         let stuck = world.host_show()["stuckSeats"].clone();
         assert_eq!(stuck.as_array().unwrap().len(), 1);
         assert_eq!(stuck[0]["seat"], json!("s-000001"));
@@ -2371,9 +2335,9 @@ export default {{
         let check_bin = write_fake_checker(&world);
         write_runner_config(&world, &runner_bin, &check_bin);
 
-        let stuck = assert_three_failures_mark_stuck(&world, "auth token expired", &Value::Null);
+        let stuck = assert_single_failure_marks_stuck(&world, "auth token expired", &Value::Null);
         assert_status_all_matches_stuck(&world, &stuck);
-        for pass in 4..=6 {
+        for pass in 2..=4 {
             assert_eq!(
                 run_host_once_stderr(&world),
                 "",
@@ -2386,7 +2350,7 @@ export default {{
             .lines()
             .filter(|l| l.starts_with("SPAWN "))
             .count();
-        assert_eq!(spawns, 3);
+        assert_eq!(spawns, 1);
 
         let text = status_text(&world);
         assert!(
@@ -2400,11 +2364,17 @@ export default {{
         assert_eq!(run_host_once_stderr(&world), "");
         assert_eq!(world.host_show()["stuckSeats"], json!([]));
         assert!(!status_text(&world).contains("\nstuck seats\n"));
+        let notices_file = world.xdg_state.join("telar/acme/stuck-notices.json");
+        if notices_file.exists() {
+            let map: Value =
+                serde_json::from_str(&fs::read_to_string(&notices_file).unwrap()).unwrap();
+            assert_eq!(map, json!({}));
+        }
     }
 
     #[test]
-    fn retried_rewake_commits_rewoken_so_next_unchanged_turn_marks_stuck_without_second_rewake() {
-        let world = FakeWorld::new("host-retried-rewake-no-second-rewake");
+    fn unchanged_idle_turn_marks_stuck_immediately_with_one_notice_and_no_rewake() {
+        let world = FakeWorld::new("host-unchanged-turn-immediate-stuck");
         let spawn_fail = world.root.join("spawn-fail");
         let tell_fail = world.root.join("tell-fail");
         let runner_bin = write_failing_runner(&world, &spawn_fail, &tell_fail);
@@ -2413,27 +2383,24 @@ export default {{
 
         assert_eq!(run_host_once_stderr(&world), "");
         set_fake_thread(&world, "idle", 1);
-        fs::write(&tell_fail, "temporary lock busy").unwrap();
-        assert!(run_host_once_stderr(&world).contains("temporary lock busy"));
-
-        fs::remove_file(&tell_fail).unwrap();
-        assert_eq!(run_host_once_stderr(&world), "");
-        assert_eq!(world.host_show()["stuckSeats"], json!([]));
-        assert_eq!(tell_lines(&world).len(), 2);
-
-        set_fake_thread(&world, "idle", 2);
-        assert_eq!(run_host_once_stderr(&world), "");
-        assert_eq!(tell_lines(&world).len(), 2);
+        let stderr = run_host_once_stderr(&world);
+        assert!(stderr.contains("STUCK_NOTICE "), "{stderr}");
+        assert!(stderr.contains("c-000001"), "{stderr}");
+        assert_eq!(tell_lines(&world).len(), 0);
         let stuck = world.host_show()["stuckSeats"].clone();
         assert_eq!(stuck.as_array().unwrap().len(), 1);
         assert_eq!(stuck[0]["seat"], json!("s-000001"));
         assert_eq!(stuck[0]["thread"], json!("thread-1"));
         assert!(stuck[0].get("error").is_none(), "{stuck}");
+
+        set_fake_thread(&world, "idle", 2);
+        assert_eq!(run_host_once_stderr(&world), "");
+        assert_eq!(tell_lines(&world).len(), 0);
     }
 
     #[test]
-    fn busy_pass_breaks_followup_wake_failure_streak_and_empty_work_clears_stuck_while_busy() {
-        let world = FakeWorld::new("host-followup-busy-streak-and-clear");
+    fn followup_wake_failure_marks_stuck_and_empty_work_clears_stuck_while_busy() {
+        let world = FakeWorld::new("host-followup-wake-fail-and-clear");
         let spawn_fail = world.root.join("spawn-fail");
         let tell_fail = world.root.join("tell-fail");
         let runner_bin = write_failing_runner(&world, &spawn_fail, &tell_fail);
@@ -2441,19 +2408,16 @@ export default {{
         write_runner_config(&world, &runner_bin, &check_bin);
 
         assert_eq!(run_host_once_stderr(&world), "");
-        set_fake_thread(&world, "idle", 1);
-        fs::write(&tell_fail, "permanent tell failure").unwrap();
-        assert!(run_host_once_stderr(&world).contains("permanent tell failure"));
-
-        set_fake_thread(&world, "active", 1);
+        answer_empty(&world, "acme/s-000001", "c-000001");
         assert_eq!(run_host_once_stderr(&world), "");
 
-        set_fake_thread(&world, "idle", 1);
+        fs::write(&world.check_file, "world.reopen").unwrap();
+        fs::write(&tell_fail, "permanent tell failure").unwrap();
         let stuck =
-            assert_three_failures_mark_stuck(&world, "permanent tell failure", &json!("thread-1"));
+            assert_single_failure_marks_stuck(&world, "permanent tell failure", &json!("thread-1"));
         assert_status_all_matches_stuck(&world, &stuck);
         assert_eq!(run_host_once_stderr(&world), "");
-        assert_eq!(tell_lines(&world).len(), 4);
+        assert_eq!(tell_lines(&world).len(), 1);
         let text = status_text(&world);
         assert!(
             text.contains("\nstuck seats\n  s-000001  worker  thread-1  "),
@@ -2462,10 +2426,11 @@ export default {{
         assert!(text.contains("permanent tell failure"), "{text}");
         assert!(text.contains("\nworking now\n  nothing"), "{text}");
 
+        fs::remove_file(&world.check_file).unwrap();
         answer_empty(&world, "acme/s-000001", "c-000001");
         set_fake_thread(&world, "active", 1);
         assert_eq!(run_host_once_stderr(&world), "");
         assert_eq!(world.host_show()["stuckSeats"], json!([]));
-        assert_eq!(tell_lines(&world).len(), 4);
+        assert_eq!(tell_lines(&world).len(), 1);
     }
 }

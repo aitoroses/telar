@@ -16,7 +16,7 @@ use super::home::{
 use super::host_openings::open_initial_cases;
 use super::host_runner::{
     ActiveSeatInfo, RoutePolicy, build_seat_work, end_and_settle_seats, observe_check_command,
-    run_seat_nudge_pass,
+    run_seat_turn_pass,
 };
 use super::installation::{CONFIG, LOCK, read_module_in, verify_locked_imports};
 use super::observers::observe_in_installation;
@@ -290,7 +290,7 @@ fn execute_opened_pass(
     adopt_and_move_for_host(opened, (&config.spec, &loaded.module, home))?;
     let attempted_displaced = close_displaced_seats(opened, config, home, &mut *err)?;
     let seats = prepare_pass_state(opened, config, home, (reports, &mut *err))?;
-    run_seat_nudge_pass(config, home, (opened, &mut *err), &seats)?;
+    run_seat_turn_pass(config, home, (opened, &mut *err), &seats)?;
     close_ended_seats(opened, config, home, &mut *err, &attempted_displaced)?;
     home.write_last_pass(mint_clock_power()?.now_utc_ms())?;
     home.clear_last_error()
@@ -579,16 +579,16 @@ fn collect_active_seat_info(engine: &TrailEngine, config: &HostConfig) -> Vec<Ac
         }
         let debts = engine.seat_debts(seat_id);
         let messages = engine.seat_messages(seat_id);
-        let (work, debt_lines, unread_lines, wake_debts) =
-            build_seat_work(seat_id.as_str(), &debts, &messages);
+        let built = build_seat_work(engine, seat_id.as_str(), &debts, &messages);
         out.push(ActiveSeatInfo {
             id: seat_id.as_str().to_owned(),
             role: record.role().as_str().to_owned(),
             binding: record.binding().clone(),
-            work,
-            debt_lines,
-            unread_lines,
-            wake_debts,
+            work: built.work,
+            cases: built.cases,
+            debt_lines: built.debt_lines,
+            unread_lines: built.unread_lines,
+            wake_debts: built.wake_debts,
         });
     }
     out

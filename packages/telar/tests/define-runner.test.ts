@@ -291,6 +291,7 @@ describe("defineRunner", () => {
         {
           runner: "acme/runner/fake/1",
           options: { model: "sonnet" },
+          onStuckRole: "worker",
           roles: {
             worker: {
               manual: false,
@@ -310,6 +311,7 @@ describe("defineRunner", () => {
     ).toEqual({
       runner: "acme/runner/fake/1",
       options: { model: "opus" },
+      onStuckRole: "worker",
       roles: {
         worker: {
           manual: false,
@@ -318,6 +320,12 @@ describe("defineRunner", () => {
         },
       },
     });
+    expect(
+      mergeSeating<readonly [typeof fake, typeof claudeCodeRunner]>(
+        { onStuckRole: "worker" },
+        { onStuckRole: "chief" },
+      ),
+    ).toEqual({ onStuckRole: "chief", roles: {} });
 
     const negativeCases = (): void => {
       acme.config({
