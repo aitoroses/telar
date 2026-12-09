@@ -213,13 +213,8 @@ pub(super) enum Verb {
         under: Option<String>,
         #[arg(long, help = "Show only stuck cases")]
         stuck: bool,
-        #[arg(
-            long,
-            default_value_t = 50,
-            value_name = "N",
-            help = "Max rows (0 unlimited)"
-        )]
-        limit: usize,
+        #[arg(long, value_name = "N", help = "Max rows (default 50; 0 unlimited)")]
+        limit: Option<usize>,
         #[arg(long, help = "Flat list without tree indentation or folding")]
         flat: bool,
         #[arg(long = "match", value_name = "WORDS", help = "Match title words")]
@@ -275,8 +270,8 @@ pub(super) enum Verb {
         json: bool,
     },
     #[command(
-        about = "The seat's debts, cases and messages",
-        after_help = "Examples:\n  telar show\n  telar show --seat s-000001"
+        about = "The seat's debts, optional steps and unread messages",
+        after_help = "Examples:\n  telar show\n  telar show --seat s-000001\n  telar show --full\n  telar show --json"
     )]
     Show {
         #[arg(
@@ -285,6 +280,19 @@ pub(super) enum Verb {
             help = "Show this seat when TELAR_SEAT is not set"
         )]
         seat: Option<String>,
+        #[arg(
+            long,
+            value_delimiter = ',',
+            value_name = "FIELDS",
+            help = "Select fields for text and JSON"
+        )]
+        fields: Vec<String>,
+        #[arg(long, help = "Include full field values, guides and visible cases")]
+        full: bool,
+        #[arg(long, help = "Do not run a pager")]
+        no_pager: bool,
+        #[arg(long, help = "Print JSON")]
+        json: bool,
     },
     #[command(
         about = "Print a message and record the read",

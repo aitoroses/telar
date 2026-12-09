@@ -139,6 +139,79 @@
       "items": { "$ref": "#/$defs/briefPiece" },
       "description": "Ordered subset of the closed brief piece set composed by telar show at the case's spec version."
     },
+    "sectionArg": {
+      "oneOf": [
+        { "enum": ["$case", "$parent"] },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["$field"],
+          "properties": {
+            "$field": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    },
+    "displaySectionDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["view"],
+      "properties": {
+        "view": { "$ref": "#/$defs/identifier" },
+        "args": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/sectionArg" }
+        },
+        "show": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "displayDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "title": { "$ref": "#/$defs/guideText" },
+        "fields": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "sections": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/displaySectionDecl" }
+        }
+      }
+    },
+    "roleProtocolBriefDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "fields": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "sections": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/displaySectionDecl" }
+        }
+      }
+    },
+    "roleBriefMap": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/identifier" },
+      "additionalProperties": { "$ref": "#/$defs/roleProtocolBriefDecl" }
+    },
     "namespacedId": {
       "type": "string",
       "minLength": 1,
@@ -391,7 +464,12 @@
           }
         },
         "guide": { "$ref": "#/$defs/guideText" },
-        "brief": { "$ref": "#/$defs/briefPieces" }
+        "brief": {
+          "oneOf": [
+            { "$ref": "#/$defs/briefPieces" },
+            { "$ref": "#/$defs/roleBriefMap" }
+          ]
+        }
       }
     },
     "checkDecl": {
@@ -1054,6 +1132,7 @@
           "additionalProperties": { "$ref": "#/$defs/viewPolicyDecl" }
         },
         "brief": { "$ref": "#/$defs/briefPieces" },
+        "display": { "$ref": "#/$defs/displayDecl" },
         "guide": { "$ref": "#/$defs/guideText" },
         "roleBriefs": {
           "type": "object",

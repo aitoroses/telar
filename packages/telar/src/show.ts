@@ -1,4 +1,4 @@
-/** A case as `telar.show/1` renders it, and as `read` returns it. */
+/** A case projection returned by `powers.read` (`read.case` and `read.lineage`). */
 export interface ShowCase {
   readonly id: string;
   readonly protocol: string;

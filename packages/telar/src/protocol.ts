@@ -7,6 +7,7 @@ import type {
   ArgsForContract,
   CallActionEffectNode,
   CheckNeedNode,
+  DisplaySectionInput,
   MessageKind,
   ProtocolTarget,
   Role,
@@ -220,6 +221,12 @@ type BindingFieldOfData<D> =
 
 export type BindingFieldOf<P extends AnyProtocol> = BindingFieldOfData<P["data"]>;
 
+export interface ProtocolDisplay {
+  readonly title?: string;
+  readonly fields?: readonly string[];
+  readonly sections?: readonly DisplaySectionInput[];
+}
+
 export interface Protocol<
   Name extends string = string,
   S extends string = string,
@@ -243,6 +250,7 @@ export interface Protocol<
   readonly roleViews: readonly RoleViewOverride[];
   readonly brief?: readonly BriefPiece[];
   readonly roleBriefs: readonly RoleBriefOverride[];
+  readonly display?: ProtocolDisplay;
   readonly guide?: string;
   readonly children: readonly ProtocolTarget[];
   readonly acks: readonly ProtocolAckOverride[];
@@ -634,6 +642,13 @@ export function protocol<
     readonly roleViews?: readonly RoleViewOverride[] | undefined;
     readonly brief?: readonly BriefPiece[] | undefined;
     readonly roleBriefs?: readonly RoleBriefOverride[] | undefined;
+    readonly display?:
+      | {
+          readonly title?: Guide | ((data: FieldHandlesOfProtocolData<D>) => Guide) | undefined;
+          readonly fields?: readonly (string | FieldRef)[] | undefined;
+          readonly sections?: readonly DisplaySectionInput[] | undefined;
+        }
+      | undefined;
     readonly guide?: Guide | ((data: FieldHandlesOfProtocolData<D>) => Guide) | undefined;
     readonly children?: readonly ProtocolTarget[] | undefined;
     readonly acks?: readonly ProtocolAckOverride[] | undefined;
@@ -660,6 +675,19 @@ export function protocol<
         ? g(protocolFieldHandles(def.data)).template
         : g.template;
   const resolvedGuide = resolveGuide(def.guide);
+  const displayTitle = resolveGuide(def.display?.title);
+  const resolvedDisplay: ProtocolDisplay | undefined =
+    def.display !== undefined
+      ? Object.freeze({
+          ...(displayTitle !== undefined ? { title: displayTitle } : {}),
+          ...(def.display.fields !== undefined
+            ? { fields: Object.freeze(def.display.fields.map(fieldRefName)) }
+            : {}),
+          ...(def.display.sections !== undefined
+            ? { sections: Object.freeze([...def.display.sections]) }
+            : {}),
+        })
+      : undefined;
   const withdrawGuide = resolveGuide(def.withdraw?.guide);
   const resolvedWithdraw: ProtocolWithdraw<S> | undefined =
     def.withdraw !== undefined
@@ -707,6 +735,7 @@ export function protocol<
     roleViews: Object.freeze([...(def.roleViews ?? [])]),
     ...(def.brief !== undefined ? { brief: Object.freeze([...def.brief]) } : {}),
     roleBriefs: Object.freeze([...(def.roleBriefs ?? [])]),
+    ...(resolvedDisplay !== undefined ? { display: resolvedDisplay } : {}),
     ...(resolvedGuide !== undefined ? { guide: resolvedGuide } : {}),
     children: Object.freeze([...(def.children ?? [])]),
     acks: Object.freeze([...(def.acks ?? [])]),

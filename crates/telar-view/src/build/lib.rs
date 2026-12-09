@@ -1,13 +1,13 @@
 use crate::doc::{
     CaseDoc, Child, CostDoc, Link, NextNeedDoc, NextStepDoc, Repeat, SpecDoc, SpecMove, StateTime,
-    StoryDoc, StoryEvent, Waiting,
+    StoryDoc, StoryEvent, ViewDoc, Waiting,
 };
 use core::iter;
 use jiff::Timestamp;
 use serde_json::Number;
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::case::{CaseSnapshot, NextStep, OpenDebt, ReplayedWorld};
-use telar_core::protocol::{CaseId, CasesHash, ExactJson, FactId};
+use telar_core::protocol::{CaseId, CasesHash, CasesSpec, ExactJson, FactId};
 use telar_core::seat::{SeatId, SeatKey, SeatRecord};
 use telar_core::trail::{
     BatchId, CheckMethod, Entry, Fact, OpenOrigin, ReadingsScope, WaitTarget, WorkEvidence,
@@ -36,6 +36,8 @@ pub enum StoryMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaseInputs {
     pub case: CaseSnapshot,
+    pub spec: Option<CasesSpec>,
+    pub sections: Vec<ViewDoc>,
     pub waiting: Vec<Owed>,
     pub next_steps: Vec<NextStep>,
     pub children: Vec<ChildCase>,
@@ -52,6 +54,50 @@ pub fn fallback_title(snap: &CaseSnapshot) -> String {
     let protocol = snap.protocol().as_str();
     snap.parent()
         .map_or_else(|| protocol.to_owned(), |p| format!("{protocol} of {p}"))
+}
+
+#[must_use]
+pub fn case_title(world: &ReplayedWorld, snap: &CaseSnapshot) -> (String, &'static str) {
+    case_title_with_spec(world.spec(snap.spec_version()), snap)
+}
+
+#[must_use]
+pub(super) fn case_title_with_spec(
+    spec: Option<&CasesSpec>,
+    snap: &CaseSnapshot,
+) -> (String, &'static str) {
+    if let Some(title) = spec
+        .and_then(|s| s.protocols().get(snap.protocol()))
+        .and_then(|p| p.display.as_ref())
+        .and_then(|d| d.title.as_ref())
+    {
+        let rendered = title.render_lenient(snap.data());
+        if !rendered.trim().is_empty() {
+            return (rendered, "declared");
+        }
+    }
+    (fallback_title(snap), "fallback")
+}
+
+fn ordered_fields(spec: Option<&CasesSpec>, snap: &CaseSnapshot) -> Vec<String> {
+    let declared = spec
+        .and_then(|s| s.protocols().get(snap.protocol()))
+        .and_then(|p| p.display.as_ref())
+        .map_or(&[][..], |d| d.fields.as_slice());
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for field in declared {
+        let name = field.as_str();
+        if snap.data().contains_key(name) && seen.insert(name.to_owned()) {
+            out.push(name.to_owned());
+        }
+    }
+    for key in snap.data().keys() {
+        if seen.insert(key.clone()) {
+            out.push(key.clone());
+        }
+    }
+    out
 }
 
 #[must_use]
@@ -91,8 +137,11 @@ pub fn case_inputs_scoped(
         .cloned()
         .collect();
     let trail = world.entries().to_vec();
+    let spec = world.spec(case.spec_version()).cloned();
     Some(CaseInputs {
         case,
+        spec,
+        sections: Vec::new(),
         waiting,
         next_steps: world.next_steps(id).to_vec(),
         children,
@@ -145,13 +194,15 @@ pub fn case_with_data(inputs: &CaseInputs, mode: DataMode) -> CaseDoc {
             .map(|(k, v)| (k.clone(), v.to_value()))
             .collect()
     });
+    let (title, title_source) = case_title_with_spec(inputs.spec.as_ref(), snap);
+    let fields = ordered_fields(inputs.spec.as_ref(), snap);
     CaseDoc {
         format: CaseDoc::FORMAT,
         case: snap.id().as_str().to_owned(),
         state: snap.state().as_str().to_owned(),
         opened_at: iso(opened_at(inputs)),
-        title: fallback_title(snap),
-        title_source: "fallback",
+        title,
+        title_source,
         waiting_on: waiting(inputs, &state_since),
         next_steps: next_steps(&inputs.next_steps),
         cost: cost_map(&inputs.trail, &inputs.seats)
@@ -161,7 +212,8 @@ pub fn case_with_data(inputs: &CaseInputs, mode: DataMode) -> CaseDoc {
         repeated: repeated(&inputs.entries),
         children: children(inputs),
         spec: spec(inputs),
-        fields: snap.data().keys().cloned().collect(),
+        fields,
+        sections: inputs.sections.clone(),
         data,
         protocol,
         parent,

@@ -3,7 +3,7 @@ use super::args::Format;
 use super::context::{Context, seat_address};
 use super::home::{CliEnv, InstallationHome, Links, RegisteredEntry, Terminal};
 use super::host::mint_clock_power;
-use super::query::open_readonly_store;
+use super::query::{SectionTarget, cache_for, evaluate_sections, open_readonly_store};
 use super::refusal::cli_refusal;
 use super::{default_evaluators, default_validators};
 use anstream::{AutoStream, ColorChoice};
@@ -22,8 +22,8 @@ use telar_core::world::{AllowedCommand, Clock, GrantIssuer, PowerKind, Timestamp
 use telar_powers::process::{CommandRequest, ExitCode, ProcessPower};
 use telar_store::sqlite::SqliteTrailStore;
 use telar_view::build::{
-    CaseInputs, DataMode, InstanceVocab, StoryMode, case_inputs_scoped, case_with_data,
-    fallback_title, story,
+    CaseInputs, DataMode, InstanceVocab, StoryMode, case_inputs_scoped, case_title, case_with_data,
+    story,
 };
 use telar_view::doc::SkippedInstance;
 use telar_view::layout::{Layout, Toggle};
@@ -69,6 +69,8 @@ pub(super) struct Loaded {
 
 type Qualified<'a> = (&'a str, Vec<String>);
 type Hit<'a> = (usize, &'a CaseSnapshot, i64);
+type CaseRef<'a> = (&'a str, &'a ReplayedWorld, &'a CaseSnapshot);
+type PickOpts = (TimestampMs, CaseMode, super::release::CachePolicy);
 
 pub(super) fn qualifier_conflict(query: &[String], flag_instance: &str) -> Result<(), String> {
     match split_qualifier(query) {
@@ -97,7 +99,7 @@ pub(super) fn cmd_case<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let (inputs, now) = match resolve_case(&cmd.query, cli_env) {
+    let (inputs, now) = match resolve_case(&cmd.query, cmd.mode, cli_env) {
         Ok(found) => found,
         Err(refusal) => return streams.refused(&refusal),
     };
@@ -108,13 +110,18 @@ pub(super) fn now() -> TimestampMs {
     mint_clock_power().map_or(TimestampMs::new(0), |clock| clock.now_utc_ms())
 }
 
-fn resolve_case(query: &[String], cli_env: &CliEnv) -> Result<(CaseInputs, TimestampMs), Refusal> {
+fn resolve_case(
+    query: &[String],
+    mode: CaseMode,
+    cli_env: &CliEnv,
+) -> Result<(CaseInputs, TimestampMs), Refusal> {
     let now = now();
+    let cache = cache_for(cli_env);
     match Context::resolve(cli_env) {
         Ok(ctx) => pick(
             &[load_context(&ctx, cli_env)?],
             query,
-            now,
+            (now, mode, cache),
             ScopeKind::Single,
         ),
         Err(r)
@@ -126,7 +133,7 @@ fn resolve_case(query: &[String], cli_env: &CliEnv) -> Result<(CaseInputs, Times
             if loaded.is_empty() {
                 return Err(r);
             }
-            pick(&loaded, query, now, ScopeKind::Multi)
+            pick(&loaded, query, (now, mode, cache), ScopeKind::Multi)
         }
         Err(r) => Err(r),
     }
@@ -275,7 +282,7 @@ pub(super) fn load_all_with_skipped(cli_env: &CliEnv) -> Result<AllLoaded, Refus
 fn pick(
     loaded: &[Loaded],
     query: &[String],
-    now: TimestampMs,
+    opts: PickOpts,
     scope: ScopeKind,
 ) -> Result<(CaseInputs, TimestampMs), Refusal> {
     let mut hits: Vec<Hit<'_>> = loaded
@@ -302,19 +309,48 @@ fn pick(
     });
     match hits.as_slice() {
         [] => Err(not_found(query, loaded, scope)),
-        [(idx, snap, _)] => loaded
-            .get(*idx)
-            .and_then(|item| {
-                let scope = item
-                    .visible
-                    .as_ref()
-                    .map(|v| (v, item.viewer_seat.as_ref()));
-                case_inputs_scoped(&item.world, snap.id(), scope, now)
-            })
-            .map(|inputs| (inputs, now))
-            .ok_or_else(|| not_found(query, loaded, scope)),
+        [(idx, snap, _)] => build_picked_inputs(loaded, *idx, snap, opts, scope),
         many => Err(ambiguous(query, loaded, many, scope)),
     }
+}
+
+fn build_picked_inputs(
+    loaded: &[Loaded],
+    idx: usize,
+    snap: &CaseSnapshot,
+    (now, mode, cache): PickOpts,
+    scope_kind: ScopeKind,
+) -> Result<(CaseInputs, TimestampMs), Refusal> {
+    let Some(item) = loaded.get(idx) else {
+        return Err(not_found(&[], loaded, scope_kind));
+    };
+    let scope = item
+        .visible
+        .as_ref()
+        .map(|v| (v, item.viewer_seat.as_ref()));
+    let mut inputs = case_inputs_scoped(&item.world, snap.id(), scope, now)
+        .ok_or_else(|| not_found(&[], loaded, scope_kind))?;
+    if !matches!(mode, CaseMode::Story(_))
+        && let Some(secs) = inputs
+            .spec
+            .as_ref()
+            .and_then(|s| s.protocols().get(snap.protocol()))
+            .and_then(|p| p.display.as_ref())
+            .map(|d| d.sections.as_slice())
+        && !secs.is_empty()
+    {
+        let principal = item
+            .viewer_seat
+            .as_ref()
+            .map_or(Principal::Installation, |s| Principal::Seat(s.clone()));
+        let target = [SectionTarget {
+            case: snap,
+            sections: secs,
+        }];
+        let mut evaluated = evaluate_sections(&item.home, &principal, cache, now, &target)?;
+        inputs.sections = evaluated.remove(snap.id()).unwrap_or_default();
+    }
+    Ok((inputs, now))
 }
 
 fn is_case_id_query(token: &str) -> bool {
@@ -355,7 +391,7 @@ fn match_cases<'a>(loaded: &'a Loaded, query: &[String]) -> Vec<(&'a CaseSnapsho
         .values()
         .filter(|s| {
             vis(s.id()) && {
-                let low = fallback_title(s).to_lowercase();
+                let low = case_title(&loaded.world, s).0.to_lowercase();
                 words.iter().all(|w| low.contains(w.as_str()))
             }
         })
@@ -372,12 +408,11 @@ fn ambiguous(query: &[String], loaded: &[Loaded], hits: &[Hit<'_>], scope: Scope
         .iter()
         .take(MAX_CANDIDATES)
         .map(|(i, s, _)| {
-            format!(
-                "  {}  {}  {}",
-                label(*i, s.id()),
-                s.state(),
-                fallback_title(s)
-            )
+            let title = loaded.get(*i).map_or_else(
+                || s.protocol().as_str().to_owned(),
+                |l| case_title(&l.world, s).0,
+            );
+            format!("  {}  {}  {}", label(*i, s.id()), s.state(), title)
         })
         .collect();
     let first = hits
@@ -400,14 +435,14 @@ fn not_found(query: &[String], loaded: &[Loaded], scope: ScopeKind) -> Refusal {
     let wanted = (!digits.is_empty() && raw.starts_with("c-"))
         .then(|| digits.parse::<u64>().ok())
         .flatten();
-    let cases: Vec<(&str, &CaseSnapshot)> = loaded
+    let cases: Vec<CaseRef<'_>> = loaded
         .iter()
         .flat_map(|l| {
             l.world
                 .cases()
                 .values()
                 .filter(|s| l.visible.as_ref().is_none_or(|v| v.contains(s.id())))
-                .map(move |s| (l.instance.as_str(), s))
+                .map(move |s| (l.instance.as_str(), &l.world, s))
         })
         .collect();
     let fmt_id = |inst: &str, id: &CaseId| match scope {
@@ -419,13 +454,13 @@ fn not_found(query: &[String], loaded: &[Loaded], scope: ScopeKind) -> Refusal {
             let num = |id: &CaseId| id.as_str().trim_start_matches("c-").parse::<u64>().ok();
             cases
                 .iter()
-                .min_by_key(|(_, s)| num(s.id()).map_or(u64::MAX, |n| w.abs_diff(n)))
+                .min_by_key(|(_, _, s)| num(s.id()).map_or(u64::MAX, |n| w.abs_diff(n)))
         })
-        .map(|(inst, s)| fmt_id(inst, s.id()))
+        .map(|(inst, _, s)| fmt_id(inst, s.id()))
         .or_else(|| {
             let titles: Vec<_> = cases
                 .iter()
-                .map(|(i, s)| (fallback_title(s), *i, s.id()))
+                .map(|(i, w, s)| (case_title(w, s).0, *i, s.id()))
                 .collect();
             let best = render::suggest(&raw, titles.iter().map(|(t, _, _)| t.as_str()))?;
             titles

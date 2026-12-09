@@ -197,15 +197,65 @@ export const check: Eq<SeatLabelsDecl, Readonly<Record<string, NonEmpty<string>>
 
 Map of seat label keys to allowed [`NonEmpty`](#nonempty)`<string>` value sets on [`RoleDecl`](#roledecl)`.seatLabels`, lowered from [`role`](spec-core.md#role). See [Seat](../learn/03-roles-seats-and-views.md#seat).
 
+### `SectionArgDecl`
+
+```ts
+import type { SectionArgDecl } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
+export const check: Eq<SectionArgDecl, "$case" | "$parent" | { readonly $field: string }> = true;
+```
+
+Compiled argument binding on [`DisplaySectionDecl`](#displaysectiondecl)`.args` in `telar.spec/1`. See [Protocol](../learn/01-why-telar.md#protocol).
+
+### `DisplaySectionDecl`
+
+```ts
+import type { DisplaySectionDecl, SectionArgDecl } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
+export const check: Eq<DisplaySectionDecl, { readonly view: string; readonly args?: Readonly<Record<string, SectionArgDecl>>; readonly show?: readonly string[]; readonly limit?: number }> = true;
+```
+
+Compiled embedded view section on [`DisplayDecl`](#displaydecl)`.sections` or [`RoleProtocolBriefDecl`](#roleprotocolbriefdecl)`.sections`. See [View](../learn/03-roles-seats-and-views.md#view).
+
+### `DisplayDecl`
+
+```ts
+import type { DisplayDecl, DisplaySectionDecl } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
+export const check: Eq<DisplayDecl, { readonly title?: string; readonly fields?: readonly string[]; readonly sections?: readonly DisplaySectionDecl[] }> = true;
+```
+
+Compiled protocol display configuration on [`ProtocolDecl`](#protocoldecl)`.display`, lowered from [`protocol`](spec-core.md#protocol). See [Protocol](../learn/01-why-telar.md#protocol).
+
+### `RoleProtocolBriefDecl`
+
+```ts
+import type { DisplaySectionDecl, RoleProtocolBriefDecl } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
+export const check: Eq<RoleProtocolBriefDecl, { readonly fields?: readonly string[]; readonly sections?: readonly DisplaySectionDecl[] }> = true;
+```
+
+Compiled per-protocol brief declaration inside [`RoleBriefMapDecl`](#rolebriefmapdecl). See [Role](../learn/02-protocols-and-needs.md#role).
+
+### `RoleBriefMapDecl`
+
+```ts
+import type { RoleBriefMapDecl, RoleProtocolBriefDecl } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
+export const check: Eq<RoleBriefMapDecl, Readonly<Record<string, RoleProtocolBriefDecl>>> = true;
+```
+
+Compiled map from protocol name to [`RoleProtocolBriefDecl`](#roleprotocolbriefdecl) on [`RoleDecl`](#roledecl)`.brief`. See [Role](../learn/02-protocols-and-needs.md#role).
+
 ### `RoleDecl`
 
 ```ts
-import type { BriefPiece, RoleDecl, SeatLabelsDecl, ViewKind } from "telar/spec";
+import type { BriefPiece, RoleBriefMapDecl, RoleDecl, SeatLabelsDecl, ViewKind } from "telar/spec";
 type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
-export const check: Eq<RoleDecl, { readonly view: ViewKind; readonly includePredecessor?: boolean; readonly seatLabels?: SeatLabelsDecl; readonly guide?: string; readonly brief?: readonly BriefPiece[] }> = true;
+export const check: Eq<RoleDecl, { readonly view: ViewKind; readonly includePredecessor?: boolean; readonly seatLabels?: SeatLabelsDecl; readonly guide?: string; readonly brief?: readonly BriefPiece[] | RoleBriefMapDecl }> = true;
 ```
 
-Compiled role entry in [`TelarSpecV1`](#telarspecv1)`.roles`, extending [`ViewPolicyDecl`](#viewpolicydecl) with optional `seatLabels`, `guide`, and `brief` from [`role`](spec-core.md#role). See [Role](../learn/02-protocols-and-needs.md#role).
+Compiled role entry in [`TelarSpecV1`](#telarspecv1)`.roles`, extending [`ViewPolicyDecl`](#viewpolicydecl) with optional `seatLabels`, `guide`, and `brief` (`BriefPiece[]` or [`RoleBriefMapDecl`](#rolebriefmapdecl)) from [`role`](spec-core.md#role). See [Role](../learn/02-protocols-and-needs.md#role).
 
 ### `CheckObserveDecl`
 
@@ -445,12 +495,12 @@ Compiled withdraw rule on [`ProtocolDecl`](#protocoldecl)`.withdraw`, lowered fr
 ### `ProtocolDecl`
 
 ```ts
-import type { BoundDecl, BriefPiece, EngineManagedFieldPolicy, NonEmpty, ProtocolDecl, SpecAckDecl, StepDecl, ViewPolicyDecl, WithdrawDecl } from "telar/spec";
+import type { BoundDecl, BriefPiece, DisplayDecl, EngineManagedFieldPolicy, NonEmpty, ProtocolDecl, SpecAckDecl, StepDecl, ViewPolicyDecl, WithdrawDecl } from "telar/spec";
 type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
-export const check: Eq<ProtocolDecl, { readonly states: readonly [string, string, ...string[]]; readonly start: string; readonly final: NonEmpty<string>; readonly standing?: readonly string[]; readonly slots?: Readonly<Record<string, NonEmpty<string>>>; readonly data: string; readonly openData?: string; readonly engineManagedFields?: Readonly<Record<string, EngineManagedFieldPolicy>>; readonly predecessorField?: string; readonly predecessorProtocol?: string; readonly roleViews?: Readonly<Record<string, ViewPolicyDecl>>; readonly brief?: readonly BriefPiece[]; readonly roleBriefs?: Readonly<Record<string, readonly BriefPiece[]>>; readonly guide?: string; readonly children: readonly string[]; readonly bounds?: Readonly<Record<string, BoundDecl>>; readonly acks?: Readonly<Record<string, SpecAckDecl>>; readonly upcaster?: string; readonly withdraw?: WithdrawDecl; readonly steps: NonEmpty<StepDecl> }> = true;
+export const check: Eq<ProtocolDecl, { readonly states: readonly [string, string, ...string[]]; readonly start: string; readonly final: NonEmpty<string>; readonly standing?: readonly string[]; readonly slots?: Readonly<Record<string, NonEmpty<string>>>; readonly data: string; readonly openData?: string; readonly engineManagedFields?: Readonly<Record<string, EngineManagedFieldPolicy>>; readonly predecessorField?: string; readonly predecessorProtocol?: string; readonly roleViews?: Readonly<Record<string, ViewPolicyDecl>>; readonly brief?: readonly BriefPiece[]; readonly roleBriefs?: Readonly<Record<string, readonly BriefPiece[]>>; readonly display?: DisplayDecl; readonly guide?: string; readonly children: readonly string[]; readonly bounds?: Readonly<Record<string, BoundDecl>>; readonly acks?: Readonly<Record<string, SpecAckDecl>>; readonly upcaster?: string; readonly withdraw?: WithdrawDecl; readonly steps: NonEmpty<StepDecl> }> = true;
 ```
 
-Compiled protocol in [`TelarSpecV1`](#telarspecv1)`.protocols`, lowered from [`protocol`](spec-core.md#protocol) with states, optional named `slots`, case data schema ids, engine-managed fields, view/brief/ack overrides, child protocols, shared bounds, optional [`WithdrawDecl`](#withdrawdecl), and steps. See [Protocol](../learn/01-why-telar.md#protocol).
+Compiled protocol in [`TelarSpecV1`](#telarspecv1)`.protocols`, lowered from [`protocol`](spec-core.md#protocol) with states, optional named `slots`, case data schema ids, engine-managed fields, view/brief/ack overrides, optional [`DisplayDecl`](#displaydecl), child protocols, shared bounds, optional [`WithdrawDecl`](#withdrawdecl), and steps. See [Protocol](../learn/01-why-telar.md#protocol).
 
 ## Roster, seating, and grants
 
@@ -780,7 +830,7 @@ type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 
 export const check: Eq<ShowCase, { readonly id: string; readonly protocol: string; readonly parent: string | null; readonly scope: string | null; readonly state: string; readonly phase: "open" | "final-pending-effects" | "closed" | "cancelled"; readonly data: Readonly<Record<string, unknown>> }> = true;
 ```
 
-Case projection rendered by `telar.show/1` and returned by [`Read`](#read)`.case` and [`Read`](#read)`.lineage`, carrying `id`, `protocol`, `parent`, `scope`, `state`, `phase`, and `data`. See [Case](../learn/01-why-telar.md#case) and [View](../learn/03-roles-seats-and-views.md#view).
+Case projection returned by [`Read`](#read)`.case` and [`Read`](#read)`.lineage`, carrying `id`, `protocol`, `parent`, `scope`, `state`, `phase`, and `data`. See [Case](../learn/01-why-telar.md#case) and [View](../learn/03-roles-seats-and-views.md#view).
 
 ### `ShowSeatBinding`
 

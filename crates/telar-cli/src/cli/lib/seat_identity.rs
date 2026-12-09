@@ -1,11 +1,13 @@
 use super::context::{Context, seat_address};
-use super::draft::{TrailMode, open_trail_from};
 use super::home::{CliEnv, InstallationHome, read_env};
-use super::plugins::InstallationSource;
+use super::query::open_readonly_store;
 use super::refusal::{cli_refusal, render_refusal};
-use telar_core::case::{DebtSubject, Engine, SeatMessage};
+use super::{default_evaluators, default_validators};
+use telar_core::case::{
+    DebtSubject, Engine, Refusal, ReplayedWorld, SeatMessage, replay_from_store_with,
+};
 use telar_core::protocol::{CaseId, FactId, NonEmptyString};
-use telar_core::seat::{SeatHolder, SeatId, SeatRecord};
+use telar_core::seat::{SeatHolder, SeatId, SeatPhase, SeatRecord};
 use telar_core::world::ManualClock;
 use telar_std::host::SeatAddress;
 use telar_store::sqlite::SqliteTrailStore;
@@ -229,29 +231,39 @@ pub(super) fn resolve_manual_seat_for_read(
     )
 }
 
-pub(super) fn resolve_manual_seat_for_show(
-    engine: &TrailEngine,
+pub(super) fn resolve_manual_seat_for_show_world(
+    world: &ReplayedWorld,
     instance: &str,
-) -> Result<SeatId, String> {
-    let all = active_manual_seats(engine);
+) -> Result<SeatId, Refusal> {
+    let all: Vec<(&SeatId, &SeatRecord)> = world
+        .seats()
+        .iter()
+        .filter(|(_, rec)| rec.as_active().is_some() && is_manual_holder(rec.holder()))
+        .collect();
     let owing: Vec<(&SeatId, &SeatRecord)> = all
         .iter()
         .copied()
         .filter(|(sid, _)| {
-            !engine.seat_debts(sid).is_empty()
-                || engine.seat_messages(sid).iter().any(SeatMessage::is_unread)
+            !world.seat_debts(sid).is_empty()
+                || world.seat_messages(sid).iter().any(SeatMessage::is_unread)
         })
         .collect();
     let candidates = if owing.is_empty() { all } else { owing };
-    pick_manual_seat(
-        &candidates,
-        instance,
-        String::from("no seat resolves from this context"),
-        "multiple manual seats are active",
-        format!(
-            "Pass --seat <seat> or set TELAR_SEAT={instance}/<seat>. For the host view, run telar status."
-        ),
-    )
+    match candidates.as_slice() {
+        [(seat, _)] => Ok((*seat).clone()),
+        [] => Err(cli_refusal(
+            "NO_SEAT",
+            "no seat resolves from this context",
+            format!(
+                "Pass --seat <seat> or set TELAR_SEAT={instance}/<seat>. For the host view, run telar status."
+            ),
+        )),
+        many => Err(cli_refusal(
+            "AMBIGUOUS_SEAT",
+            format!("multiple manual seats are active: {}", describe_seats(many)),
+            format!("Pass --seat <seat> or set TELAR_SEAT={instance}/<seat> to pick one of them."),
+        )),
+    }
 }
 
 fn interim_seat_by_identity_in_context_instance(
@@ -260,14 +272,31 @@ fn interim_seat_by_identity_in_context_instance(
     if !home.has_trail() {
         return Ok(None);
     }
-    let config_dir = home.read_config_dir()?;
-    let source = config_dir
-        .as_deref()
-        .map_or(InstallationSource::None, InstallationSource::Dir);
-    let opened = open_trail_from(&home.trail_path_str()?, TrailMode::ReadOnly, source)?;
-    let seats = opened.engine.seats_with_identity(|identity| {
-        read_env(identity.env.as_str()).as_deref() == Some(identity.value.as_str())
-    });
+    let store = open_readonly_store(home).map_err(|(code, msg)| {
+        render_refusal(&cli_refusal(
+            code,
+            msg,
+            "Run telar host once to create the trail.",
+        ))
+    })?;
+    let world = replay_from_store_with(&store, &default_validators(), &mut default_evaluators())
+        .map_err(|err| {
+            render_refusal(&cli_refusal(
+                "REPLAY_ERROR",
+                err.to_string(),
+                "Run telar replay to see where the trail breaks.",
+            ))
+        })?;
+    let seats: Vec<SeatId> = world
+        .seats()
+        .values()
+        .filter(|seat| seat.phase() == SeatPhase::Active)
+        .filter(|seat| {
+            seat.identity()
+                .is_some_and(|id| read_env(id.env.as_str()).as_deref() == Some(id.value.as_str()))
+        })
+        .map(|seat| seat.id().clone())
+        .collect();
     let name = &home.name;
     match seats.as_slice() {
         [] => Ok(None),

@@ -2,7 +2,9 @@ use super::adoption;
 use super::brief::{SeatBrief, compute_seat_brief};
 use super::computed::{BatchEvaluator, RecordedPlugins, recorded_answers};
 use super::engine::NextCounters;
+use super::inbox::{SeatMessage, compute_seat_messages};
 use super::next_steps::{NextStep, compute_next_steps};
+use super::optional_steps::{OptionalStep, compute_seat_optional_steps};
 use super::queries::{
     Listing, OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view,
 };
@@ -24,12 +26,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayedWorld {
+    specs: BTreeMap<CasesHash, CasesSpec>,
     cases: BTreeMap<CaseId, CaseSnapshot>,
     seats: BTreeMap<SeatId, SeatRecord>,
     role_availability: BTreeMap<RoleName, bool>,
     debts: BTreeMap<CaseId, Vec<OpenDebt>>,
     next_steps: BTreeMap<CaseId, Vec<NextStep>>,
     seat_debts: BTreeMap<SeatId, Vec<OpenDebt>>,
+    seat_optional_steps: BTreeMap<SeatId, Vec<OptionalStep>>,
+    seat_messages: BTreeMap<SeatId, Vec<SeatMessage>>,
     seat_views: BTreeMap<SeatId, SeatView>,
     seat_briefs: BTreeMap<SeatId, SeatBrief>,
     extension_observations: BTreeMap<StepIndex, ExtensionObservation>,
@@ -40,6 +45,14 @@ pub struct ReplayedWorld {
 }
 
 impl ReplayedWorld {
+    #[must_use]
+    pub const fn specs(&self) -> &BTreeMap<CasesHash, CasesSpec> {
+        &self.specs
+    }
+    #[must_use]
+    pub fn spec(&self, hash: &CasesHash) -> Option<&CasesSpec> {
+        self.specs.get(hash)
+    }
     #[must_use]
     pub const fn cases(&self) -> &BTreeMap<CaseId, CaseSnapshot> {
         &self.cases
@@ -63,6 +76,16 @@ impl ReplayedWorld {
     #[must_use]
     pub fn seat_debts(&self, seat_id: &SeatId) -> &[OpenDebt] {
         self.seat_debts.get(seat_id).map_or(&[], Vec::as_slice)
+    }
+    #[must_use]
+    pub fn seat_optional_steps(&self, seat_id: &SeatId) -> &[OptionalStep] {
+        self.seat_optional_steps
+            .get(seat_id)
+            .map_or(&[], Vec::as_slice)
+    }
+    #[must_use]
+    pub fn seat_messages(&self, seat_id: &SeatId) -> &[SeatMessage] {
+        self.seat_messages.get(seat_id).map_or(&[], Vec::as_slice)
     }
     #[must_use]
     pub fn seat_view(&self, seat_id: &SeatId) -> Option<&SeatView> {
@@ -323,15 +346,20 @@ fn build_replayed_world(
         );
     }
     let seat_debts = collect_seat_debts(reducer, (validators, &mut *evaluators));
+    let seat_optional_steps = collect_seat_optional_steps(reducer, (validators, &mut *evaluators));
+    let seat_messages = collect_seat_messages(reducer);
     let seat_views = collect_seat_views(reducer);
     let seat_briefs = collect_seat_briefs(reducer, (validators, &mut *evaluators));
     ReplayedWorld {
+        specs: reducer.artifacts.clone(),
         cases: reducer.snapshots(),
         seats: reducer.table.seats.clone(),
         role_availability: reducer.table.role_availability.clone(),
         debts,
         next_steps,
         seat_debts,
+        seat_optional_steps,
+        seat_messages,
         seat_views,
         seat_briefs,
         awaited_checks: reducer.awaited_checks((validators, &mut *evaluators)),
@@ -340,6 +368,35 @@ fn build_replayed_world(
         extension_observations: reducer.extension_observations.clone(),
         entries,
     }
+}
+
+fn collect_seat_optional_steps(
+    reducer: &WorldReducer,
+    (validators, evaluators): Seams<'_>,
+) -> BTreeMap<SeatId, Vec<OptionalStep>> {
+    reducer
+        .table
+        .seats
+        .keys()
+        .map(|sid| {
+            let steps = compute_seat_optional_steps(
+                &reducer.artifacts,
+                &reducer.table,
+                sid,
+                (validators, &mut *evaluators),
+            );
+            (sid.clone(), steps)
+        })
+        .collect()
+}
+
+fn collect_seat_messages(reducer: &WorldReducer) -> BTreeMap<SeatId, Vec<SeatMessage>> {
+    reducer
+        .table
+        .seats
+        .keys()
+        .map(|sid| (sid.clone(), compute_seat_messages(&reducer.table, sid)))
+        .collect()
 }
 
 fn collect_seat_debts(

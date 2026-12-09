@@ -47,6 +47,7 @@ pub(super) fn verify_semantics(
             super::admit_protocol::verify_protocol(pname, proto, cases, problems),
         );
     }
+    verify_role_protocol_briefs(cases, problems);
     verify_roster(cases, roster, problems);
     super::admit_guides::verify_and_compile_guides(cases, problems);
     if problems.is_empty() {
@@ -494,6 +495,55 @@ fn compile_message_template(
             ));
             None
         }
+    }
+}
+
+fn verify_role_protocol_briefs(cases: &CasesSpec, problems: &mut Vec<SpecProblem>) {
+    for (role, by_proto) in cases.role_protocol_briefs() {
+        for (pname, brief) in by_proto {
+            let base = format!("roles.{role}.brief.{pname}");
+            let Some(proto) = cases.protocols().get(pname) else {
+                problems.push(SpecProblem::new(
+                    &base,
+                    format!("unknown protocol {pname}"),
+                    SpecProblemKind::UnknownReference,
+                ));
+                continue;
+            };
+            let data = resolve_struct_field_map(cases.schemas(), &proto.data_schema);
+            super::admit_protocol::verify_display_fields_and_sections(
+                &brief.fields,
+                &brief.sections,
+                data,
+                &base,
+                problems,
+            );
+        }
+    }
+}
+
+fn resolve_struct_field_map<'a>(
+    schemas: &'a BTreeMap<SchemaName, TypeSchema>,
+    name: &SchemaName,
+) -> Option<&'a BTreeMap<String, super::schema::FieldSchema>> {
+    let mut cur = schemas.get(name)?;
+    let mut seen = BTreeSet::new();
+    while let TypeSchemaKind::Ref(next) = &cur.kind {
+        if !seen.insert(next) {
+            return None;
+        }
+        cur = schemas.get(next)?;
+    }
+    match &cur.kind {
+        TypeSchemaKind::Struct { fields, .. } => Some(fields),
+        TypeSchemaKind::String { .. }
+        | TypeSchemaKind::Number { .. }
+        | TypeSchemaKind::Boolean { .. }
+        | TypeSchemaKind::Literal(_)
+        | TypeSchemaKind::Enum { .. }
+        | TypeSchemaKind::Array { .. }
+        | TypeSchemaKind::Union { .. }
+        | TypeSchemaKind::Ref(_) => None,
     }
 }
 

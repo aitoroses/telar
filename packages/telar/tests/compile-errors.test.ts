@@ -205,4 +205,74 @@ describe("compile() structural validation", () => {
       /standing state .* not in states/,
     );
   });
+
+  it("compiles and validates protocol display and role brief maps", () => {
+    const dataFields = fields({
+      project: t.string({ nonEmpty: true }),
+      doneWhen: t.string({ nonEmpty: true }),
+    });
+    const lead = role("lead", {
+      view: "all",
+      brief: {
+        root: {
+          fields: [dataFields.doneWhen],
+          sections: [{ view: "decisions", args: { case: "$case" }, show: ["note"], limit: 3 }],
+        },
+      },
+    });
+    const p = protocol("root", {
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      data: dataFields,
+      display: {
+        title: (d) => guide`Ship ${d.project} (${d.doneWhen})`,
+        fields: [dataFields.project, dataFields.doneWhen],
+        sections: [{ view: "decisions", args: { case: "$case", project: dataFields.project } }],
+      },
+      steps: [step("close", { from: "open", to: "done" })],
+    });
+    const compiled = compile(
+      installation({
+        name: "display-ok",
+        roles: [lead],
+        classes: [defineClass("ops", { authorized: [lead] })],
+        root: p,
+        protocols: [p],
+        roster: { seating: {}, caps: {}, grants: {} },
+      }),
+    );
+    expect(compiled.protocols["root"]?.display).toEqual({
+      title: "Ship {{project}} ({{doneWhen}})",
+      fields: ["project", "doneWhen"],
+      sections: [{ view: "decisions", args: { case: "$case", project: { $field: "project" } } }],
+    });
+    expect(compiled.roles["lead"]?.brief).toEqual({
+      root: {
+        fields: ["doneWhen"],
+        sections: [{ view: "decisions", args: { case: "$case" }, show: ["note"], limit: 3 }],
+      },
+    });
+
+    const badTitle = protocol("root", {
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      data: dataFields,
+      display: { title: guide`Ship ${"ghost"}` },
+      steps: [step("close", { from: "open", to: "done" })],
+    });
+    expect(() =>
+      compile(
+        installation({
+          name: "bad-title",
+          roles: [lead],
+          classes: [defineClass("ops", { authorized: [lead] })],
+          root: badTitle,
+          protocols: [badTitle],
+          roster: { seating: {}, caps: {}, grants: {} },
+        }),
+      ),
+    ).toThrow(/unknown template placeholder "ghost"/);
+  });
 });
