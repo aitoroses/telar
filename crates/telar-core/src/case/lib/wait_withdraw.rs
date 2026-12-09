@@ -580,6 +580,64 @@ pub(super) fn apply_wait_recorded(
     Ok(())
 }
 
+fn consume_step_taken_wait_clear(table: &mut CaseTable, case_id: &CaseId) -> bool {
+    if table.pending_wait_clears.get(case_id) == Some(&WaitClearCause::StepTaken) {
+        table.pending_wait_clears.remove(case_id);
+        return true;
+    }
+    if table.batch_moved_with_wait.remove(case_id) {
+        if table.pending_wait_clears.get(case_id) == Some(&WaitClearCause::SpecMoved) {
+            table.pending_wait_clears.remove(case_id);
+        }
+        return true;
+    }
+    if table.batch_bound_with_wait.remove(case_id) {
+        if table.pending_wait_clears.get(case_id) == Some(&WaitClearCause::BoundLimit) {
+            table.pending_wait_clears.remove(case_id);
+        }
+        return true;
+    }
+    false
+}
+
+fn verify_wait_clear_cause(
+    table: &mut CaseTable,
+    case_id: &CaseId,
+    (phase, owner_seat): (CasePhase, SeatId),
+    cause: WaitClearCause,
+) -> Result<(), ReplayError> {
+    match cause {
+        WaitClearCause::Replaced => {
+            if phase != CasePhase::Open {
+                return Err(inv_wait(case_id, "cannot replace wait on non-open case"));
+            }
+            table
+                .pending_wait_replace
+                .insert(case_id.clone(), owner_seat);
+        }
+        WaitClearCause::Settled | WaitClearCause::SpecMoved | WaitClearCause::BoundLimit => {
+            if phase != CasePhase::Open || table.pending_wait_clears.remove(case_id) != Some(cause)
+            {
+                return Err(inv_wait(
+                    case_id,
+                    format!("wait-cleared {} is not justified", cause.as_str()),
+                ));
+            }
+        }
+        WaitClearCause::StepTaken => {
+            if !matches!(phase, CasePhase::Open | CasePhase::FinalPendingEffects)
+                || !consume_step_taken_wait_clear(table, case_id)
+            {
+                return Err(inv_wait(
+                    case_id,
+                    "wait-cleared step-taken is not justified",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn apply_wait_cleared(
     table: &mut CaseTable,
     spec: &CasesSpec,
@@ -596,33 +654,7 @@ pub(super) fn apply_wait_cleared(
     let Some(owner_seat) = owner_seat else {
         return Err(inv_wait(case_id, "case has no active wait to clear"));
     };
-    match cause {
-        WaitClearCause::Replaced => {
-            if phase != CasePhase::Open {
-                return Err(inv_wait(case_id, "cannot replace wait on non-open case"));
-            }
-            table
-                .pending_wait_replace
-                .insert(case_id.clone(), owner_seat);
-        }
-        WaitClearCause::Settled => {
-            if phase != CasePhase::Open
-                || table.pending_wait_clears.remove(case_id) != Some(WaitClearCause::Settled)
-            {
-                return Err(inv_wait(case_id, "wait-cleared settled is not justified"));
-            }
-        }
-        WaitClearCause::StepTaken => {
-            if !matches!(phase, CasePhase::Open | CasePhase::FinalPendingEffects)
-                || table.pending_wait_clears.remove(case_id) != Some(WaitClearCause::StepTaken)
-            {
-                return Err(inv_wait(
-                    case_id,
-                    "wait-cleared step-taken is not justified",
-                ));
-            }
-        }
-    }
+    verify_wait_clear_cause(table, case_id, (phase, owner_seat), cause)?;
     if let Some(rec) = table.cases.get_mut(case_id) {
         rec.active_wait = None;
     }

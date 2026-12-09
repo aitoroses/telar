@@ -231,4 +231,58 @@ export default installation.config({
         assert_eq!(replay.code, 0, "{}", replay.stderr);
         assert!(replay.stdout.contains("REPLAY_OK ww"));
     }
+
+    #[test]
+    fn wait_survives_update_and_clears_as_spec_moved_when_check_removed() {
+        let w = setup("wait-move-cli");
+        let on_case = run(
+            &w,
+            Some("s-000001"),
+            &["wait", "c-000002", "--on", "c-000001"],
+        );
+        assert_eq!(on_case.code, 0, "{}", on_case.stderr);
+        let on_check = run(
+            &w,
+            Some("s-000001"),
+            &[
+                "wait",
+                "c-000001",
+                "--check",
+                "ci.green",
+                "--args",
+                r#"{"title":"first"}"#,
+            ],
+        );
+        assert_eq!(on_check.code, 0, "{}", on_check.stderr);
+
+        let v2 = INSTALLATION.replace(r#"name: "finish""#, r#"name: "finish-v2""#);
+        fs::write(w.dir.join("installation.js"), v2).unwrap();
+        w.telar().arg("update").assert().code(0);
+        w.host_once();
+
+        let status1 = run(&w, None, &["status"]);
+        assert_eq!(status1.code, 0, "{}", status1.stderr);
+        assert_eq!(status1.stdout.matches("waiting on").count(), 2);
+        let story1 = run(&w, None, &["case", "c-000001", "--story"]);
+        assert!(!story1.stdout.contains("wait cleared"));
+        assert!(story1.stdout.contains("waiting on check ci.green"));
+        assert_eq!(run(&w, None, &["replay"]).code, 0);
+
+        let v3 = INSTALLATION.replace(
+            r#"checks: { "ci.green": { input: "ci-in" } },"#,
+            r#"checks: { "ci.other": { input: "ci-in" } },"#,
+        );
+        fs::write(w.dir.join("installation.js"), v3).unwrap();
+        w.telar().arg("update").assert().code(0);
+        w.host_once();
+
+        let status2 = run(&w, None, &["status"]);
+        assert_eq!(status2.code, 0, "{}", status2.stderr);
+        assert_eq!(status2.stdout.matches("waiting on").count(), 1);
+        let story2 = run(&w, None, &["case", "c-000001", "--story"]);
+        assert!(story2.stdout.contains("wait cleared (spec-moved)"));
+        let replay = run(&w, None, &["replay"]);
+        assert_eq!(replay.code, 0, "{}", replay.stderr);
+        assert!(replay.stdout.contains("REPLAY_OK ww"));
+    }
 }

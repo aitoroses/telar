@@ -3,13 +3,14 @@ use super::effects::{child_fits_parent, resolve_effective_bounds};
 use super::engine_errors::EngineError;
 use super::engine_stager::{StagedBatch, Stager};
 use super::table_apply::{join_display, resolve_args, validate_check_observation};
+use super::wait_withdraw::ActiveWait;
 use super::{CasePhase, CaseRecord, CaseTable, ReplayError};
 use crate::protocol::{
-    CaseId, CasesHash, CasesSpec, CheckId, DataMap, MessageKindName, NeedSpec, ProtocolName,
-    ProtocolSpec, RoleName, StateName, UpcasterId, ValidatorRegistry, cmp_exact_json,
+    CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, MessageKindName, NeedSpec,
+    ProtocolName, ProtocolSpec, RoleName, StateName, UpcasterId, ValidatorRegistry, cmp_exact_json,
     validate_data_map,
 };
-use crate::trail::{CaseUpcast, Fact, WaitClearCause};
+use crate::trail::{CaseUpcast, Fact, WaitClearCause, WaitTarget};
 use core::cmp::Ordering;
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
@@ -477,15 +478,44 @@ pub(super) fn apply_case_moved(
         )));
     }
     update_moved_slot_visits(artifacts, spec, from, &mut moved);
-    let had_wait = moved.active_wait.is_some();
+    record_moved_wait_state(
+        table,
+        case_id,
+        moved.active_wait.as_ref(),
+        (spec, validators),
+    );
     table.cases.insert(case_id.clone(), moved);
-    if had_wait {
+    Ok(())
+}
+
+fn wait_targets_valid(wait: &ActiveWait, spec: &CasesSpec, validators: &ValidatorRegistry) -> bool {
+    wait.targets.iter().all(|target| match target {
+        WaitTarget::Case { .. } => true,
+        WaitTarget::Check { check, args } => {
+            spec.checks()
+                .get(check)
+                .is_some_and(|decl| decl.kind == CheckKind::Observed)
+                && validate_check_observation(spec, check, args, validators).is_ok()
+        }
+    })
+}
+
+fn record_moved_wait_state(
+    table: &mut CaseTable,
+    case_id: &CaseId,
+    wait: Option<&ActiveWait>,
+    (spec, validators): (&CasesSpec, &ValidatorRegistry),
+) {
+    let Some(wait) = wait else {
+        return;
+    };
+    table.batch_moved_with_wait.insert(case_id.clone());
+    if !wait_targets_valid(wait, spec, validators) {
         table
             .pending_wait_clears
             .entry(case_id.clone())
-            .or_insert(WaitClearCause::StepTaken);
+            .or_insert(WaitClearCause::SpecMoved);
     }
-    Ok(())
 }
 
 pub(super) fn apply_projected_case_moved(

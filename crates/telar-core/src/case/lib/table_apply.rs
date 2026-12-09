@@ -221,6 +221,8 @@ impl WorldReducer {
             && t.batch_entered.is_empty()
             && t.batch_touched.is_empty()
             && t.batch_checks.is_empty()
+            && t.batch_moved_with_wait.is_empty()
+            && t.batch_bound_with_wait.is_empty()
     }
 }
 

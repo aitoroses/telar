@@ -3,8 +3,8 @@ mod tests {
     use serde_json::{Value, json};
     use std::fmt::Debug;
     use telar_core::case::{
-        ActionOutcome, CasePhase, CheckOutcome, DebtSubject, Engine, EngineError, Refusal,
-        ReplayError, replay_from_store,
+        ActionOutcome, CaseMove, CasePhase, CheckOutcome, DebtSubject, Engine, EngineError,
+        Refusal, ReplayError, replay_from_store,
     };
     use telar_core::protocol::{
         CaseId, CheckId, DataMap, InstallationSpec, NonEmptyString, ProtocolName, RoleName,
@@ -711,7 +711,7 @@ mod tests {
             e.fact(),
             Fact::CaseWaitCleared {
                 case_id,
-                cause: WaitClearCause::StepTaken,
+                cause: WaitClearCause::BoundLimit,
                 ..
             } if case_id == &c1
         )));
@@ -723,5 +723,277 @@ mod tests {
                 .any(|d| d.case_id() == &c1 && d.is_waiting())
         );
         w.assert_replay_agrees();
+    }
+
+    fn renamed_step_spec() -> Value {
+        let mut raw = base_spec();
+        raw["protocols"]["work"]["steps"][0]["name"] = json!("build-v2");
+        raw
+    }
+
+    fn dropped_check_spec() -> Value {
+        let mut raw = base_spec();
+        raw["checks"] = json!({
+            "ci.other": {"input": "ci-in"},
+            "comp.ok": {"input": "ci-in", "evaluator": "ev.ok"}
+        });
+        raw
+    }
+
+    fn computed_check_spec() -> Value {
+        let mut raw = base_spec();
+        raw["checks"]["ci.green"] = json!({"input": "ci-in", "evaluator": "ev.ok"});
+        raw
+    }
+
+    fn insert_into_last_batch(
+        store: &MemoryTrailStore,
+        hash: &str,
+        kind: &str,
+        payload: &Value,
+    ) -> MemoryTrailStore {
+        let mut entries = store.read_all().unwrap();
+        let last = entries.last().unwrap().clone();
+        let seq = u64::try_from(entries.len()).unwrap().saturating_add(1);
+        entries.push(StoredEntry {
+            seq: Some(seq),
+            batch_id: last.batch_id,
+            id: format!("f-{seq:06}"),
+            at_ms: last.at_ms,
+            spec_version: hash.to_owned(),
+            case_id: payload
+                .get("case_id")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned),
+            provenance: StoredProvenance {
+                source: "engine".into(),
+                r#ref: None,
+                method: "wait-clear".into(),
+            },
+            kind: kind.to_owned(),
+            payload: parse_exact_json(&payload.to_string()).unwrap(),
+        });
+        MemoryTrailStore::from_parts(store.read_spec_artifacts().unwrap(), entries)
+    }
+
+    #[test]
+    fn waits_survive_spec_move_and_still_settle_after_move() {
+        let mut w = World::new();
+        let (c1, c2) = (w.open("first"), w.open("second"));
+        let ci = CheckId::new("ci.green").unwrap();
+        let args = data(&[("title", json!("first"))]);
+        let check_wait = vec![WaitTarget::Check {
+            check: ci.clone(),
+            args: args.clone(),
+        }];
+        let case_wait = vec![WaitTarget::Case {
+            case_id: c1.clone(),
+        }];
+        w.eng.record_wait(&c1, &w.lead, check_wait, None).unwrap();
+        w.eng.record_wait(&c2, &w.lead, case_wait, None).unwrap();
+        w.eng.adopt_spec(admit(&renamed_step_spec()), None).unwrap();
+        let moved = w
+            .eng
+            .move_cases(&[CaseMove::plain(c1.clone()), CaseMove::plain(c2.clone())])
+            .unwrap();
+        assert!(
+            !moved
+                .iter()
+                .any(|e| matches!(e.fact(), Fact::CaseWaitCleared { .. }))
+        );
+        assert!(w.eng.active_wait(&c1).is_some());
+        assert!(w.eng.active_wait(&c2).is_some());
+        assert_eq!(w.eng.awaited_checks().len(), 1);
+        assert!(w.eng.awaited_cases(&c2).contains(&c1));
+        w.assert_replay_agrees();
+
+        let settled = w
+            .eng
+            .observe_check(&ci, &args, CheckOutcome::Passed, None)
+            .unwrap();
+        assert!(settled.iter().any(|e| matches!(
+            e.fact(),
+            Fact::CaseWaitCleared {
+                case_id,
+                cause: WaitClearCause::Settled,
+            } if case_id == &c1
+        )));
+        assert!(w.eng.active_wait(&c1).is_none());
+        assert!(w.eng.active_wait(&c2).is_some());
+        w.assert_replay_agrees();
+    }
+
+    #[test]
+    fn spec_move_invalidating_check_clears_only_that_wait_with_spec_moved() {
+        let mut w = World::new();
+        let (c1, c2) = (w.open("first"), w.open("second"));
+        let ci = CheckId::new("ci.green").unwrap();
+        let args = data(&[("title", json!("first"))]);
+        w.eng
+            .record_wait(
+                &c1,
+                &w.lead,
+                vec![WaitTarget::Check { check: ci, args }],
+                None,
+            )
+            .unwrap();
+        w.eng
+            .record_wait(
+                &c2,
+                &w.lead,
+                vec![WaitTarget::Case {
+                    case_id: c1.clone(),
+                }],
+                None,
+            )
+            .unwrap();
+        w.eng
+            .adopt_spec(admit(&dropped_check_spec()), None)
+            .unwrap();
+        let moved = w
+            .eng
+            .move_cases(&[CaseMove::plain(c1.clone()), CaseMove::plain(c2.clone())])
+            .unwrap();
+        assert!(moved.iter().any(|e| matches!(
+            e.fact(),
+            Fact::CaseWaitCleared {
+                case_id,
+                cause: WaitClearCause::SpecMoved,
+            } if case_id == &c1
+        )));
+        assert!(w.eng.active_wait(&c1).is_none());
+        assert!(w.eng.active_wait(&c2).is_some());
+        assert!(
+            w.eng
+                .seat_debts(&w.lead)
+                .iter()
+                .any(|d| d.case_id() == &c1 && d.is_waiting())
+        );
+        w.assert_replay_agrees();
+    }
+
+    #[test]
+    fn spec_move_turning_waited_check_computed_clears_with_spec_moved() {
+        let mut w = World::new();
+        let c1 = w.open("first");
+        let ci = CheckId::new("ci.green").unwrap();
+        let args = data(&[("title", json!("first"))]);
+        w.eng
+            .record_wait(
+                &c1,
+                &w.lead,
+                vec![WaitTarget::Check { check: ci, args }],
+                None,
+            )
+            .unwrap();
+        w.eng
+            .adopt_spec(admit(&computed_check_spec()), None)
+            .unwrap();
+        let moved = w.eng.move_cases(&[CaseMove::plain(c1.clone())]).unwrap();
+        assert!(moved.iter().any(|e| matches!(
+            e.fact(),
+            Fact::CaseWaitCleared {
+                case_id,
+                cause: WaitClearCause::SpecMoved,
+            } if case_id == &c1
+        )));
+        assert!(w.eng.active_wait(&c1).is_none());
+        w.assert_replay_agrees();
+    }
+
+    #[test]
+    fn legacy_step_taken_wait_clear_in_case_moved_batch_replays_and_stray_is_refused() {
+        let mut w = World::new();
+        let (c1, c2) = (w.open("first"), w.open("second"));
+        w.eng
+            .record_wait(&c2, &w.lead, vec![WaitTarget::Case { case_id: c1 }], None)
+            .unwrap();
+        w.eng.adopt_spec(admit(&renamed_step_spec()), None).unwrap();
+        w.eng.move_cases(&[CaseMove::plain(c2.clone())]).unwrap();
+        let hash = w.eng.cases_spec().cases_hash().as_str().to_owned();
+        let payload = json!({"case_id": c2.as_str(), "cause": "step-taken"});
+
+        let legacy = insert_into_last_batch(w.eng.store(), &hash, "case-wait-cleared", &payload);
+        let replayed = replay_from_store(&legacy, &ValidatorRegistry::new()).unwrap();
+        assert!(replayed.active_wait(&c2).is_none());
+
+        let stray = push_forged(w.eng.store(), &hash, "case-wait-cleared", &payload);
+        assert!(matches!(
+            replay_from_store(&stray, &ValidatorRegistry::new()),
+            Err(ReplayError::InvalidWait { .. })
+        ));
+
+        let forged_spec_moved = insert_into_last_batch(
+            w.eng.store(),
+            &hash,
+            "case-wait-cleared",
+            &json!({"case_id": c2.as_str(), "cause": "spec-moved"}),
+        );
+        assert!(matches!(
+            replay_from_store(&forged_spec_moved, &ValidatorRegistry::new()),
+            Err(ReplayError::InvalidWait { .. })
+        ));
+    }
+
+    #[test]
+    fn legacy_step_taken_wait_clear_for_invalidated_move_and_bound_limit_replays() {
+        let mut w = World::new();
+        let (c1, c2) = (w.open("first"), w.open("second"));
+        let lead = w.lead.clone();
+        w.answer(&lead, &c1, &[("_tag", json!("Plan")), ("after", json!([]))])
+            .unwrap();
+        w.eng
+            .record_wait(&c1, &lead, vec![WaitTarget::Case { case_id: c2 }], None)
+            .unwrap();
+        assert!(matches!(
+            w.answer(&lead, &c1, &[("_tag", json!("Plan")), ("after", json!([]))]),
+            Err(EngineError::BoundReached { .. })
+        ));
+        let mut entries = w.eng.store().read_all().unwrap();
+        for entry in &mut entries {
+            if entry.kind == "case-wait-cleared" {
+                entry.payload = parse_exact_json(
+                    &json!({"case_id": c1.as_str(), "cause": "step-taken"}).to_string(),
+                )
+                .unwrap();
+            }
+        }
+        let legacy_bound =
+            MemoryTrailStore::from_parts(w.eng.store().read_spec_artifacts().unwrap(), entries);
+        let replayed = replay_from_store(&legacy_bound, &ValidatorRegistry::new()).unwrap();
+        assert!(replayed.active_wait(&c1).is_none());
+    }
+
+    #[test]
+    fn legacy_step_taken_wait_clear_when_move_invalidates_check_replays() {
+        let mut w = World::new();
+        let c1 = w.open("first");
+        let ci = CheckId::new("ci.green").unwrap();
+        let args = data(&[("title", json!("first"))]);
+        w.eng
+            .record_wait(
+                &c1,
+                &w.lead,
+                vec![WaitTarget::Check { check: ci, args }],
+                None,
+            )
+            .unwrap();
+        w.eng
+            .adopt_spec(admit(&dropped_check_spec()), None)
+            .unwrap();
+        w.eng.move_cases(&[CaseMove::plain(c1.clone())]).unwrap();
+        let mut entries = w.eng.store().read_all().unwrap();
+        for entry in &mut entries {
+            if entry.kind == "case-wait-cleared" {
+                entry.payload = parse_exact_json(
+                    &json!({"case_id": c1.as_str(), "cause": "step-taken"}).to_string(),
+                )
+                .unwrap();
+            }
+        }
+        let legacy_move =
+            MemoryTrailStore::from_parts(w.eng.store().read_spec_artifacts().unwrap(), entries);
+        let replayed = replay_from_store(&legacy_move, &ValidatorRegistry::new()).unwrap();
+        assert!(replayed.active_wait(&c1).is_none());
     }
 }

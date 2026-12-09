@@ -327,9 +327,10 @@ pub(super) fn apply_bound_limit(
         });
     }
     if rec.active_wait.is_some() {
+        table.batch_bound_with_wait.insert(case_id.clone());
         table
             .pending_wait_clears
-            .insert(case_id.clone(), WaitClearCause::StepTaken);
+            .insert(case_id.clone(), WaitClearCause::BoundLimit);
     }
     Ok(())
 }
