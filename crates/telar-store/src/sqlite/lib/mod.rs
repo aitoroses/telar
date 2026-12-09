@@ -1,5 +1,7 @@
+mod local;
 mod view;
 
+pub use self::local::StuckNoticeReplyStore;
 pub use self::view::ViewFilter;
 use self::view::copy_view;
 

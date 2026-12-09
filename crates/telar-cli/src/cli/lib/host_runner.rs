@@ -19,7 +19,7 @@ use telar_core::protocol::{
     CaseId, DataMap, ExactJson, FactId, MessageKindName, RoleName, parse_exact_json,
 };
 use telar_core::seat::{SeatId, SeatKey, SeatRecord};
-use telar_core::trail::Fact;
+use telar_core::trail::{Entry, Fact};
 use telar_core::world::{AllowedCommand, GrantIssuer, ManualClock, PowerKind};
 use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
 use telar_std::host::{
@@ -980,12 +980,13 @@ fn deliver_stuck_notice(
                 item.last_reply.clone(),
                 StuckTarget::Role { role: role.clone() },
             );
-            if let Ok(message_id) =
-                deliver_notice_message(config, trail, &item.token, (&case_id, &role), &role_notice)
-            {
-                if let Some(reply) = role_notice.last_reply.as_deref() {
-                    home.record_stuck_notice_reply(message_id.as_str(), reply)?;
-                }
+            if deliver_notice_message(
+                (config, home),
+                trail,
+                &item.token,
+                (&case_id, &role),
+                &role_notice,
+            )? {
                 role_notice
             } else {
                 item.token
@@ -1026,13 +1027,26 @@ fn stuck_notice_payload(token: &StuckNoticeToken, notice: &StuckNotice) -> DataM
     payload
 }
 
+fn delivered_notice_id(entries: &[Entry]) -> Option<FactId> {
+    let delivered = entries
+        .iter()
+        .any(|e| matches!(e.fact(), Fact::MessageDelivered(_)));
+    if !delivered {
+        return None;
+    }
+    entries
+        .iter()
+        .find(|e| matches!(e.fact(), Fact::MessageRecorded { .. }))
+        .map(|e| e.id().clone())
+}
+
 fn deliver_notice_message(
-    config: &HostConfig,
+    (config, home): (&HostConfig, &InstallationHome),
     trail: &mut OpenedTrail,
     token: &StuckNoticeToken,
     (case_id, role): (&CaseId, &str),
     notice: &StuckNotice,
-) -> Result<FactId, String> {
+) -> Result<bool, String> {
     let to_role = RoleName::new(role).map_err(|e| format!("HOST_ERROR: {e}"))?;
     let message_kind =
         MessageKindName::new("stuck-notice").map_err(|e| format!("HOST_ERROR: {e}"))?;
@@ -1045,20 +1059,21 @@ fn deliver_notice_message(
     };
     trail.begin_write()?;
     trail.sync_from_store(slice::from_ref(config.spec.cases()))?;
-    let res = trail.engine.record_notice(req);
-    trail.commit()?;
-    let entries = res.map_err(|e| engine_err(&e))?;
-    let delivered = entries
-        .iter()
-        .any(|e| matches!(e.fact(), Fact::MessageDelivered(_)));
-    let recorded = entries
-        .iter()
-        .find(|e| matches!(e.fact(), Fact::MessageRecorded { .. }))
-        .map(|e| e.id().clone());
-    match (delivered, recorded) {
-        (true, Some(message_id)) => Ok(message_id),
-        _ => Err(String::from("no eligible seat received stuck notice")),
+    let message_id = trail
+        .engine
+        .record_notice(req)
+        .ok()
+        .and_then(|entries| delivered_notice_id(&entries));
+    if let (Some(id), Some(reply)) = (&message_id, notice.last_reply.as_deref()) {
+        home.record_stuck_notice_reply(id.as_str(), reply)?;
     }
+    if let Err(err) = trail.commit() {
+        if let (Some(id), Some(_)) = (&message_id, notice.last_reply.as_deref()) {
+            drop(home.remove_stuck_notice_reply(id.as_str()));
+        }
+        return Err(err);
+    }
+    Ok(message_id.is_some())
 }
 
 fn format_stuck_notice_line(notice: &StuckNotice) -> String {

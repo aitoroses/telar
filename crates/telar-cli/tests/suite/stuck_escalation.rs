@@ -101,9 +101,32 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
         }
 
+        fn stuck_notice_replies_db_path(&self) -> PathBuf {
+            self.xdg[2].join("telar/acme/stuck-notice-replies.sqlite")
+        }
+
         fn stuck_notice_replies(&self) -> Value {
-            let path = self.xdg[2].join("telar/acme/stuck-notice-replies.json");
-            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+            assert!(
+                !self.xdg[2]
+                    .join("telar/acme/stuck-notice-replies.json")
+                    .exists()
+            );
+            let path = self.stuck_notice_replies_db_path();
+            let db = rusqlite::Connection::open(path).unwrap();
+            let mut stmt = db
+                .prepare("SELECT message_id, reply FROM stuck_notice_replies ORDER BY message_id")
+                .unwrap();
+            let mut map = serde_json::Map::new();
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .unwrap();
+            for row in rows {
+                let (id, reply) = row.unwrap();
+                map.insert(id, json!(reply));
+            }
+            Value::Object(map)
         }
 
         fn read_message(&self, seat: &str, msg_id: &str) {
@@ -646,6 +669,62 @@ mod tests {
         );
         world.read_message("s-000002", &msg2);
         assert_eq!(world.stuck_notice_replies(), json!({}));
+        world.telar().args(["replay"]).assert().code(0);
+    }
+
+    #[test]
+    fn read_without_stuck_replies_does_not_create_db_and_concurrent_read_preserves_new_notice() {
+        let world = setup_world_cases(
+            "read-vs-notice-race",
+            r#"onStuckRole: "chief","#,
+            r#"{ kind: "open", protocol: "closemsg", data: { title: "Ping" } }, { kind: "open", protocol: "twostep", data: { title: "Two episodes" } }"#,
+        );
+        assert_eq!(world.host_once_stderr(), "");
+        world.answer_empty("s-000001", "c-000001");
+        let ping_id = world.seat_show_json("s-000002")["unread"][0]["message"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        world.read_message("s-000002", &ping_id);
+        assert!(!world.stuck_notice_replies_db_path().exists());
+
+        fs::write(&world.mode, "idle").unwrap();
+        fs::write(&world.reply, "first race reply").unwrap();
+        assert!(
+            world
+                .host_once_stderr()
+                .contains("STUCK_NOTICE target=role:chief")
+        );
+        let msg1 = world.stuck_notice_ids("s-000001").pop().unwrap();
+        assert_eq!(
+            world.stuck_notice_replies(),
+            json!({ &msg1: "first race reply" })
+        );
+
+        world.answer_empty("s-000002", "c-000002");
+        assert_eq!(world.host_once_stderr(), "");
+
+        fs::write(&world.reply, "second race reply").unwrap();
+        let telar_bin = assert_cmd::cargo::cargo_bin!("telar");
+        let hook = format!(
+            "#!/bin/sh\nset -eu\nrm -f '{}'\nTELAR_SEAT=acme/s-000001 '{}' read '{}' >/dev/null\n",
+            world.poll_hook.display(),
+            telar_bin.display(),
+            msg1,
+        );
+        write_exec(&world.poll_hook, &hook);
+        assert!(
+            world
+                .host_once_stderr()
+                .contains("STUCK_NOTICE target=role:chief")
+        );
+        let ids = world.stuck_notice_ids("s-000001");
+        assert_eq!(ids.len(), 1, "{ids:?}");
+        assert_ne!(ids[0], msg1);
+        assert_eq!(
+            world.stuck_notice_replies(),
+            json!({ &ids[0]: "second race reply" })
+        );
         world.telar().args(["replay"]).assert().code(0);
     }
 }
