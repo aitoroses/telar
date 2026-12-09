@@ -538,6 +538,13 @@ pub(super) fn resolve_child_open(
         .protocols()
         .get(target.protocol)
         .ok_or_else(|| format!("unknown child protocol {}", target.protocol))?;
+    if !parent_spec.roles().contains_key(target.for_role) {
+        return Err(EffectProblem::Unjustified(format!(
+            "unknown role {} on parent spec {}",
+            target.for_role,
+            parent_spec.cases_hash()
+        )));
+    }
     let admitted = admit_child_open_data(child_proto, raw_data, cases, (parent_spec, validators))
         .map_err(EffectProblem::ChildOpen)?
         .into_inner();
@@ -918,26 +925,62 @@ fn find_open_ancestor<'a>(
 
 type AttachTarget<'a> = (CaseId, &'a CasesSpec, &'a ProtocolSpec);
 
+pub(super) fn step_open_child_problem(
+    (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
+    case_id: &CaseId,
+    step: &StepSpec,
+) -> Option<String> {
+    for effect in &step.then {
+        let EffectSpec::OpenChild {
+            protocol,
+            under: Some(target_proto),
+            ..
+        } = effect
+        else {
+            continue;
+        };
+        if let Err(err) =
+            resolve_under_ancestor((case_id, protocol, target_proto), (artifacts, &table.cases))
+        {
+            return Some(err);
+        }
+    }
+    None
+}
+
+fn resolve_under_ancestor<'a>(
+    (case_id, protocol, target_proto): (&CaseId, &ProtocolName, &ProtocolName),
+    (artifacts, cases): EffectWorld<'a>,
+) -> Result<AttachTarget<'a>, String> {
+    let ancestor = find_open_ancestor(cases, case_id, target_proto)
+        .ok_or_else(|| format!("no open ancestor of protocol {target_proto}"))?;
+    let attach_spec = artifacts
+        .get(&ancestor.snapshot.spec_version)
+        .ok_or_else(|| format!("missing spec artifact {}", ancestor.snapshot.spec_version))?;
+    let attach_proto = attach_spec
+        .protocols()
+        .get(&ancestor.snapshot.protocol)
+        .ok_or_else(|| format!("unknown protocol {}", ancestor.snapshot.protocol))?;
+    if !attach_proto.children.contains(protocol) {
+        return Err(format!(
+            "{protocol} is not a declared child of {} on {}",
+            ancestor.snapshot.protocol, ancestor.snapshot.id
+        ));
+    }
+    Ok((ancestor.snapshot.id.clone(), attach_spec, attach_proto))
+}
+
 fn resolve_attach_parent<'a>(
     (parent_case_id, parent_proto): (&CaseId, &'a ProtocolSpec),
-    under: Option<&ProtocolName>,
-    (artifacts, cases): EffectWorld<'a>,
+    (protocol, under): (&ProtocolName, Option<&ProtocolName>),
+    world: EffectWorld<'a>,
     spec: &'a CasesSpec,
 ) -> Result<AttachTarget<'a>, EffectProblem> {
     let Some(target_proto) = under else {
         return Ok((parent_case_id.clone(), spec, parent_proto));
     };
-    let ancestor = find_open_ancestor(cases, parent_case_id, target_proto).ok_or_else(|| {
-        EffectProblem::Unjustified(format!("no open ancestor of protocol {target_proto}"))
-    })?;
-    let attach_spec = artifacts
-        .get(&ancestor.snapshot.spec_version)
-        .unwrap_or(spec);
-    let attach_proto = attach_spec
-        .protocols()
-        .get(&ancestor.snapshot.protocol)
-        .ok_or_else(|| format!("unknown protocol {}", ancestor.snapshot.protocol))?;
-    Ok((ancestor.snapshot.id.clone(), attach_spec, attach_proto))
+    resolve_under_ancestor((parent_case_id, protocol, target_proto), world)
+        .map_err(EffectProblem::Unjustified)
 }
 
 fn build_open_child(
@@ -948,7 +991,7 @@ fn build_open_child(
 ) -> Result<PendingEffect, EffectProblem> {
     let raw_data = eval_arg_map(data_map, ctx.case_data, ctx.batch_answer)?;
     let (attach_parent_id, attach_spec, attach_proto) =
-        resolve_attach_parent((ctx.case_id, ctx.proto), under, world, spec)?;
+        resolve_attach_parent((ctx.case_id, ctx.proto), (protocol, under), world, spec)?;
     let target = ChildOpenTarget {
         parent: Some((attach_spec, attach_proto)),
         protocol,
@@ -956,7 +999,7 @@ fn build_open_child(
         scope_field,
     };
     let (spec_version, admitted, scope) =
-        resolve_child_open(&target, raw_data, cases, (spec, validators), policy)?;
+        resolve_child_open(&target, raw_data, cases, (attach_spec, validators), policy)?;
     Ok(PendingEffect::OpenChild {
         spec_version,
         parent_case_id: ctx.case_id.clone(),

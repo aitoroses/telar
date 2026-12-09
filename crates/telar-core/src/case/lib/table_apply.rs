@@ -4,7 +4,7 @@ use super::computed::{
     CaseEvaluator, CaseSeams, Selector, eval_std_computed, select_step, verify_check_method,
 };
 use super::delivery::{apply_delivery_fact, apply_hook_observed};
-use super::effects::{ChildOpenPolicy, PendingEffect};
+use super::effects::{ChildOpenPolicy, PendingEffect, step_open_child_problem};
 use super::moves::apply_case_moved;
 use super::needs::{
     NeedInputs, PeerEval, UsedNeeds, cases_awaiting, cases_awaiting_slot, children_awaiting_parent,
@@ -985,11 +985,11 @@ pub(super) fn awaited_checks_for_record(
     }
     let mut seen: BTreeSet<(CheckId, ExactCheckArgs)> = BTreeSet::new();
     let mut out = Vec::new();
-    for step in proto
-        .steps
-        .iter()
-        .filter(|s| s.from == rec.snapshot.state && !step_bound_blocked(rec, s))
-    {
+    for step in proto.steps.iter().filter(|s| {
+        s.from == rec.snapshot.state
+            && !step_bound_blocked(rec, s)
+            && step_open_child_problem((artifacts, table), &rec.snapshot.id, s).is_none()
+    }) {
         let seams: Seams<'_> = (validators, &mut *evaluators);
         let Some(computed) = std_computed_unless_ruled_out(seams, spec, rec, step) else {
             continue;

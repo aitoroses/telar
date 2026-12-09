@@ -1,4 +1,5 @@
 use super::computed::CaseEvaluator;
+use super::effects::step_open_child_problem;
 use super::read::AwaitedCase;
 use super::reducer::has_open_children;
 use super::steps::step_bound_blocked;
@@ -101,6 +102,9 @@ pub(super) fn eval_step_needs(
     inputs: NeedInputs<'_>,
     eval: &mut PeerEval<'_>,
 ) -> Result<Option<UsedNeeds>, ReplayError> {
+    if step_open_child_problem(world, case_id, step).is_some() {
+        return Ok(None);
+    }
     let mut used = UsedNeeds::default();
     for need in &step.needs {
         if !eval_need(
@@ -900,6 +904,7 @@ fn peer_ready_for_slot(
             || step.optional
             || step_bound_blocked(peer, step)
             || closes_over_open_children(proto, step, table, peer)
+            || step_open_child_problem(world, &peer.snapshot.id, step).is_some()
             || !step.slot_needs().contains(&slot)
         {
             continue;

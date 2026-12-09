@@ -1,5 +1,5 @@
 use super::computed::Memo;
-use super::effects::{AuthorizationProof, authorize_seat};
+use super::effects::{AuthorizationProof, authorize_seat, step_open_child_problem};
 use super::engine::Engine;
 use super::engine_errors::EngineError;
 use super::engine_ops::{attach_case_guide, check_case_and_seat, pinned_spec};
@@ -144,6 +144,12 @@ pub(super) fn verify_answer_step_needs(
     if closes_over_open_children(proto, step, table, rec) {
         return Err(EngineError::OpenChildrenRemain {
             case_id: case_id.as_str().to_owned(),
+            guide: None,
+        });
+    }
+    if let Some(reason) = step_open_child_problem(world, case_id, step) {
+        return Err(EngineError::UnsatisfiedNeed {
+            reason,
             guide: None,
         });
     }

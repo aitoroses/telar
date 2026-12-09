@@ -2,7 +2,8 @@
 mod tests {
     use serde_json::{Value, json};
     use telar_core::case::{
-        CasePhase, DebtSubject, Engine, EngineError, ReplayError, replay_from_store,
+        Admission, Candidate, CaseMove, CasePhase, DebtSubject, Engine, EngineError, ReplayError,
+        replay_from_store,
     };
     use telar_core::protocol::{
         CaseId, DataMap, InstallationSpec, NonEmptyString, ProtocolName, RoleName, SpecProblemKind,
@@ -316,19 +317,209 @@ mod tests {
         w.replay_ok();
     }
 
+    fn seat_variants(eng: &Eng, seat: &SeatId, case: &CaseId) -> Vec<String> {
+        let mut out: Vec<String> = eng
+            .seat_debts(seat)
+            .into_iter()
+            .filter(|d| d.case_id() == case)
+            .flat_map(|d| d.variants().unwrap_or(&[]).to_vec())
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn next_step_names(eng: &Eng, case: &CaseId) -> Vec<String> {
+        eng.next_steps(case)
+            .into_iter()
+            .map(|s| s.step.as_str().to_owned())
+            .collect()
+    }
+
     #[test]
-    fn under_with_no_matching_open_ancestor_refuses_atomically() {
+    fn under_with_no_matching_open_ancestor_is_not_listed_and_refuses_atomically() {
         let mut w = World::new(&base_spec());
         let root = w.root.clone();
+        assert!(!seat_variants(&w.eng, &w.lead, &root).contains(&String::from("FollowUp")));
+        assert!(!next_step_names(&w.eng, &root).contains(&String::from("followup-up")));
+        let cand = Candidate::Answer {
+            variant: Some(String::from("FollowUp")),
+        };
+        assert_eq!(
+            w.eng.admission((&root, &w.lead), &cand).unwrap_err().code(),
+            "UNSATISFIED_NEED"
+        );
+
         let before_len = w.eng.store().read_all().unwrap().len();
         let before_snaps = w.eng.snapshots();
         let err = w.answer(&root, "FollowUp").unwrap_err();
-        assert!(matches!(
-            err,
-            EngineError::Replay(ReplayError::UnjustifiedEffect { .. })
-        ));
+        assert_eq!(err.code(), "UNSATISFIED_NEED");
         assert_eq!(w.eng.store().read_all().unwrap().len(), before_len);
         assert_eq!(w.eng.snapshots(), before_snaps);
+
+        let inner = opened_id(&w.answer(&root, "Nest").unwrap());
+        assert!(seat_variants(&w.eng, &w.lead, &inner).contains(&String::from("FollowUp")));
+        assert!(next_step_names(&w.eng, &inner).contains(&String::from("followup-up")));
+        assert!(matches!(
+            w.eng.admission((&inner, &w.lead), &cand).unwrap(),
+            Admission::Step(s) if s.as_str() == "followup-up"
+        ));
+        let followup = opened_id(&w.answer(&inner, "FollowUp").unwrap());
+        assert_eq!(w.eng.snapshot(&followup).unwrap().parent(), Some(&root));
+        w.replay_ok();
+    }
+
+    #[test]
+    fn automatic_under_step_skips_when_missing_ancestor_and_fires_when_nested() {
+        let mut spec = base_spec();
+        spec["protocols"]["conv"]["states"] = json!(["open", "spawned", "done"]);
+        spec["protocols"]["conv"]["steps"] = json!([
+            {"name": "auto-followup", "from": "open", "to": "spawned", "needs": [], "then": [open_eff("followup", Some("conv"))]},
+            {"name": "nest", "from": "open", "to": "open", "needs": [lead_ans("Nest")], "bound": {"max": 3, "onLimit": "lead"}, "then": [open_eff("conv", None)]},
+            {"name": "finish-open", "from": "open", "to": "done", "needs": [lead_ans("Finish")], "then": []},
+            {"name": "finish-spawned", "from": "spawned", "to": "done", "needs": [lead_ans("Finish")], "then": []}
+        ]);
+        let mut w = World::new(&spec);
+        let root = w.root.clone();
+        assert_eq!(w.eng.snapshot(&root).unwrap().state().as_str(), "open");
+        assert!(!next_step_names(&w.eng, &root).contains(&String::from("auto-followup")));
+
+        let entries = w.answer(&root, "Nest").unwrap();
+        let opened: Vec<_> = entries
+            .iter()
+            .filter_map(|e| {
+                if let Fact::CaseOpened {
+                    case_id,
+                    protocol,
+                    parent,
+                    ..
+                } = e.fact()
+                {
+                    Some((
+                        case_id.clone(),
+                        protocol.as_str().to_owned(),
+                        parent.clone(),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(opened.len(), 2);
+        let inner = &opened[0].0;
+        let followup = &opened[1].0;
+        assert_eq!(w.eng.snapshot(inner).unwrap().state().as_str(), "spawned");
+        assert_eq!(opened[1].1, "followup");
+        assert_eq!(opened[1].2.as_ref(), Some(&root));
+        assert_eq!(w.eng.snapshot(followup).unwrap().parent(), Some(&root));
+        w.replay_ok();
+    }
+
+    fn mixed_v1_no_followup() -> Value {
+        let mut v1 = base_spec();
+        v1["protocols"]["conv"]["children"] = json!(["outcome"]);
+        v1["protocols"]["conv"]["steps"] = json!([
+            {"name": "spawn", "from": "open", "to": "open", "needs": [lead_ans("Spawn")], "bound": {"max": 3, "onLimit": "lead"}, "then": [open_eff("outcome", None)]},
+            {"name": "finish", "from": "open", "to": "done", "needs": [lead_ans("Finish")], "then": []}
+        ]);
+        v1["protocols"]["outcome"]["children"] = json!([]);
+        v1["protocols"]["outcome"]["steps"] = json!([
+            {"name": "finish", "from": "open", "to": "done", "needs": [lead_ans("Finish")], "then": []}
+        ]);
+        v1["protocols"].as_object_mut().unwrap().remove("esc");
+        v1["protocols"].as_object_mut().unwrap().remove("followup");
+        v1
+    }
+
+    #[test]
+    fn mixed_version_incompatible_under_placement_is_ineligible() {
+        let mut w = World::new(&mixed_v1_no_followup());
+        let conv = w.root.clone();
+        let outcome = opened_id(&w.answer(&conv, "Spawn").unwrap());
+
+        let v2 = admit(&base_spec());
+        w.eng.adopt_spec(v2, None).unwrap();
+        w.eng
+            .move_cases(&[CaseMove::plain(outcome.clone())])
+            .unwrap();
+
+        let cand = Candidate::Answer {
+            variant: Some(String::from("FollowUp")),
+        };
+        assert!(!seat_variants(&w.eng, &w.lead, &outcome).contains(&String::from("FollowUp")));
+        assert!(!next_step_names(&w.eng, &outcome).contains(&String::from("followup")));
+        assert_eq!(
+            w.eng
+                .admission((&outcome, &w.lead), &cand)
+                .unwrap_err()
+                .code(),
+            "UNSATISFIED_NEED"
+        );
+        let before_len = w.eng.store().read_all().unwrap().len();
+        let err = w.answer(&outcome, "FollowUp").unwrap_err();
+        assert_eq!(err.code(), "UNSATISFIED_NEED");
+        assert_eq!(w.eng.store().read_all().unwrap().len(), before_len);
+
+        w.eng.move_cases(&[CaseMove::plain(conv.clone())]).unwrap();
+        assert!(seat_variants(&w.eng, &w.lead, &outcome).contains(&String::from("FollowUp")));
+        let followup = opened_id(&w.answer(&outcome, "FollowUp").unwrap());
+        assert_eq!(w.eng.snapshot(&followup).unwrap().parent(), Some(&conv));
+        w.replay_ok();
+    }
+
+    fn fallback_spec(followup_final: &str) -> Value {
+        let mut s = base_spec();
+        s["protocols"]["conv"]["children"] = json!(["outcome", "followup"]);
+        s["protocols"]["conv"]["steps"] = json!([
+            {"name": "spawn", "from": "open", "to": "open", "needs": [lead_ans("Spawn")], "bound": {"max": 3, "onLimit": "lead"}, "then": [open_eff("outcome", None)]},
+            {"name": "finish", "from": "open", "to": "done", "needs": [
+                lead_ans("Finish"),
+                {"kind": "children", "protocol": "followup", "condition": "ended-in", "state": followup_final, "allowEmpty": true}
+            ], "then": []}
+        ]);
+        s["protocols"]["followup"]["states"] = json!(["open", followup_final]);
+        s["protocols"]["followup"]["final"] = json!([followup_final]);
+        s["protocols"]["followup"]["steps"] = json!([
+            {"name": "finish", "from": "open", "to": followup_final, "needs": [lead_ans("Finish")], "then": []}
+        ]);
+        s["protocols"].as_object_mut().unwrap().remove("esc");
+        s["protocols"]["outcome"]["children"] = json!([]);
+        s["protocols"]["outcome"]["steps"] = json!([
+            {"name": "followup", "from": "open", "to": "open", "needs": [lead_ans("FollowUp")], "bound": {"max": 3, "onLimit": "lead"}, "then": [open_eff("followup", Some("conv"))]},
+            {"name": "finish", "from": "open", "to": "done", "needs": [lead_ans("Finish")], "then": []}
+        ]);
+        s
+    }
+
+    #[test]
+    fn mixed_version_under_falls_back_to_attachment_parent_pinned_spec() {
+        let v1_raw = fallback_spec("v1-done");
+        let v1_hash = admit(&v1_raw).cases().cases_hash().clone();
+        let mut w = World::new(&v1_raw);
+        let conv = w.root.clone();
+        let outcome = opened_id(&w.answer(&conv, "Spawn").unwrap());
+
+        let v2 = admit(&fallback_spec("v2-done"));
+        let v2_hash = v2.cases().cases_hash().clone();
+        w.eng.adopt_spec(v2, None).unwrap();
+        w.eng
+            .move_cases(&[CaseMove::plain(outcome.clone())])
+            .unwrap();
+        assert_eq!(w.eng.snapshot(&conv).unwrap().spec_version(), &v1_hash);
+        assert_eq!(w.eng.snapshot(&outcome).unwrap().spec_version(), &v2_hash);
+
+        let followup = opened_id(&w.answer(&outcome, "FollowUp").unwrap());
+        assert_eq!(w.eng.snapshot(&followup).unwrap().parent(), Some(&conv));
+        assert_eq!(w.eng.snapshot(&followup).unwrap().spec_version(), &v1_hash);
+
+        w.answer(&followup, "Finish").unwrap();
+        assert_eq!(
+            w.eng.snapshot(&followup).unwrap().state().as_str(),
+            "v1-done"
+        );
+        w.answer(&outcome, "Finish").unwrap();
+        w.answer(&conv, "Finish").unwrap();
+        assert_eq!(w.eng.snapshot(&conv).unwrap().phase(), CasePhase::Closed);
+        w.replay_ok();
     }
 
     #[test]
