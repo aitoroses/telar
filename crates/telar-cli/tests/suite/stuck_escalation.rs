@@ -762,7 +762,7 @@ mod tests {
         copy_dir_files(&world.xdg[2].join("telar/acme/seats"), &snap.join("seats"));
     }
 
-    fn restore_interrupted_commit(world: &StuckWorld, snap: &Path, msg_id: &str) {
+    fn restore_pre_stuck_files(world: &StuckWorld, snap: &Path) {
         copy_sqlite_files(
             &snap.join("trail.sqlite"),
             &world.xdg[1].join("telar/acme/trail.sqlite"),
@@ -773,10 +773,14 @@ mod tests {
             world.xdg[2].join("telar/acme/stuck-notices.json"),
         ));
         drop(fs::remove_file(&world.log));
+    }
+
+    fn restore_interrupted_commit(world: &StuckWorld, snap: &Path, msg_id: &str) {
+        restore_pre_stuck_files(world, snap);
         let db = rusqlite::Connection::open(world.stuck_notice_replies_db_path()).unwrap();
         db.execute(
-            "INSERT OR REPLACE INTO stuck_notice_replies (message_id, reply) VALUES (?1, ?2)",
-            rusqlite::params![msg_id, "orphaned reply"],
+            "INSERT OR REPLACE INTO stuck_notice_replies (message_id, binding, reply) VALUES (?1, ?2, ?3)",
+            rusqlite::params![msg_id, "orphaned-binding", "orphaned reply"],
         )
         .unwrap();
     }
@@ -861,6 +865,56 @@ mod tests {
         assert!(!log.contains("reply on corrupt store"), "{log}");
 
         world.read_message("s-000002", msg_id);
+        world.telar().args(["replay"]).assert().code(0);
+    }
+
+    #[test]
+    fn interrupted_commit_reused_id_with_delete_blocked_never_attaches_orphaned_reply() {
+        let world = setup_world("delete-blocked-reuse", r#"onStuckRole: "chief","#);
+        let snap = scratch("delete-blocked-snap").unwrap();
+        assert_eq!(world.host_once_stderr(), "");
+        snapshot_pre_stuck(&world, &snap);
+
+        fs::write(&world.mode, "idle").unwrap();
+        fs::write(&world.reply, "orphaned reply").unwrap();
+        assert!(
+            world
+                .host_once_stderr()
+                .contains("STUCK_NOTICE target=role:chief")
+        );
+        let msg_id = world.stuck_notice_ids("s-000002").pop().unwrap();
+        assert_eq!(
+            world.stuck_notice_replies(),
+            json!({ &msg_id: "orphaned reply" })
+        );
+
+        restore_pre_stuck_files(&world, &snap);
+        drop(fs::remove_file(&world.reply));
+
+        let db = rusqlite::Connection::open(world.stuck_notice_replies_db_path()).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER deny_delete BEFORE DELETE ON stuck_notice_replies \
+             BEGIN SELECT RAISE(ABORT, 'delete blocked'); END;",
+        )
+        .unwrap();
+        drop(db);
+
+        let p2 = world.host_once_stderr();
+        assert!(p2.contains("NOTE: stuck-notice-replies.sqlite"), "{p2}");
+        assert!(p2.contains("STUCK_NOTICE target=role:chief"), "{p2}");
+        assert_eq!(world.stuck_notice_ids("s-000002"), vec![msg_id.clone()]);
+        assert_eq!(
+            world.stuck_notice_replies(),
+            json!({ &msg_id: "orphaned reply" })
+        );
+
+        assert_eq!(world.host_once_stderr(), "");
+        let log = world.log_text();
+        assert!(log.contains("wake-new s-000002 chief"), "{log}");
+        assert_eq!(reply_following_notice(&log, &msg_id), None);
+        assert!(!log.contains("orphaned reply"), "{log}");
+
+        world.read_message("s-000002", &msg_id);
         world.telar().args(["replay"]).assert().code(0);
     }
 }

@@ -7,7 +7,7 @@ mod tests {
     use telar_core::world::{GrantIssuer, PowerKind};
     use telar_powers::files::FilesPower;
     use telar_scratch::scratch;
-    use telar_store::sqlite::StuckNoticeReplyStore;
+    use telar_store::sqlite::{StoredNoticeReply, StuckNoticeReplyStore};
 
     const DB_NAME: &str = "stuck-notice-replies.sqlite";
 
@@ -17,6 +17,13 @@ mod tests {
         };
         let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
         FilesPower::from_grant(grant).unwrap()
+    }
+
+    fn stored(binding: &str, reply: &str) -> StoredNoticeReply {
+        StoredNoticeReply {
+            binding: binding.to_owned(),
+            reply: reply.to_owned(),
+        }
     }
 
     #[test]
@@ -33,20 +40,23 @@ mod tests {
         assert_eq!(ro_empty.read_all().unwrap(), BTreeMap::new());
 
         let mut store = StuckNoticeReplyStore::open(files.open_sqlite(DB_NAME).unwrap()).unwrap();
-        store.record("f-000001", "first reply").unwrap();
-        store.record("f-000002", "second reply").unwrap();
-        store.record("f-000001", "updated reply").unwrap();
+        store.record("f-000001", "bind-1a", "first reply").unwrap();
+        store.record("f-000002", "bind-2", "second reply").unwrap();
+        store
+            .record("f-000001", "bind-1b", "updated reply")
+            .unwrap();
 
         let ro = StuckNoticeReplyStore::open_existing(files.open_existing_sqlite(DB_NAME).unwrap())
             .unwrap();
         let expected = BTreeMap::from([
-            (String::from("f-000001"), String::from("updated reply")),
-            (String::from("f-000002"), String::from("second reply")),
+            (String::from("f-000001"), stored("bind-1b", "updated reply")),
+            (String::from("f-000002"), stored("bind-2", "second reply")),
         ]);
         assert_eq!(ro.read_all().unwrap(), expected);
 
         store.remove("f-000001").unwrap();
-        let remaining = BTreeMap::from([(String::from("f-000002"), String::from("second reply"))]);
+        let remaining =
+            BTreeMap::from([(String::from("f-000002"), stored("bind-2", "second reply"))]);
         assert_eq!(ro.read_all().unwrap(), remaining);
     }
 
@@ -55,10 +65,11 @@ mod tests {
         gate.wait();
         for idx in 0..per_writer {
             let id = format!("f-new-{worker:02}-{idx:03}");
+            let binding = format!("bind-{worker}-{idx}");
             let reply = format!("reply-{worker}-{idx}");
             let mut store =
                 StuckNoticeReplyStore::open(files.open_sqlite(DB_NAME).unwrap()).unwrap();
-            store.record(&id, &reply).unwrap();
+            store.record(&id, &binding, &reply).unwrap();
         }
     }
 
@@ -91,18 +102,24 @@ mod tests {
         for worker in 0..removers {
             for idx in 0..per_remover {
                 let id = format!("f-old-{worker:02}-{idx:03}");
-                seed.record(&id, "stale reply").unwrap();
+                seed.record(&id, "stale-bind", "stale reply").unwrap();
             }
         }
     }
 
-    fn expected_new_replies(writers: usize, per_writer: usize) -> BTreeMap<String, String> {
+    fn expected_new_replies(
+        writers: usize,
+        per_writer: usize,
+    ) -> BTreeMap<String, StoredNoticeReply> {
         let mut expected = BTreeMap::new();
         for worker in 0..writers {
             for idx in 0..per_writer {
                 expected.insert(
                     format!("f-new-{worker:02}-{idx:03}"),
-                    format!("reply-{worker}-{idx}"),
+                    stored(
+                        &format!("bind-{worker}-{idx}"),
+                        &format!("reply-{worker}-{idx}"),
+                    ),
                 );
             }
         }

@@ -17,7 +17,7 @@ use telar_core::world::{GrantIssuer, PowerKind, TimestampMs};
 use telar_powers::clock::ClockPower;
 use telar_powers::files::{FileIdentity, FilesError, FilesPower, HeldLock};
 use telar_std::host::{SeatAddress, StuckNotice, TELAR_SEAT_ENV, TurnPhase, TurnRecord};
-use telar_store::sqlite::StuckNoticeReplyStore;
+use telar_store::sqlite::{StoredNoticeReply, StuckNoticeReplyStore};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ErrorRecord {
@@ -588,7 +588,9 @@ impl InstallationHome {
         Ok(())
     }
 
-    pub(super) fn read_stuck_notice_replies(&self) -> Result<BTreeMap<String, String>, String> {
+    pub(super) fn read_stuck_notice_replies(
+        &self,
+    ) -> Result<BTreeMap<String, StoredNoticeReply>, String> {
         let state = self.state_files()?;
         if !state
             .probe_exists(STUCK_NOTICE_REPLIES)
@@ -609,6 +611,7 @@ impl InstallationHome {
     pub(super) fn record_stuck_notice_reply(
         &self,
         message_id: &str,
+        binding: &str,
         reply: &str,
     ) -> Result<(), String> {
         let state = self.state_files()?;
@@ -620,7 +623,7 @@ impl InstallationHome {
             .map_err(|e| format!("STATE_ERROR: {e}"))?;
         let mut store = StuckNoticeReplyStore::open(db).map_err(|e| format!("STATE_ERROR: {e}"))?;
         store
-            .record(message_id, reply)
+            .record(message_id, binding, reply)
             .map_err(|e| format!("STATE_ERROR: {e}"))
     }
 
