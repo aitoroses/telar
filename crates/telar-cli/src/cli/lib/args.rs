@@ -3,6 +3,7 @@ use super::draft::{SeatAnswerArgs, SeatAnswerMode};
 use super::explore::ExploreArgs;
 use super::query::QueryArgs;
 use super::send::SendArgs;
+use super::wait_withdraw::{WaitArgs, WithdrawArgs};
 use anstream::ColorChoice;
 use anstyle::{AnsiColor, Style};
 use clap::builder::{NonEmptyStringValueParser, Styles};
@@ -308,6 +309,16 @@ pub(super) enum Verb {
         after_help = "Examples:\n  telar send c-000001 message.json\n  telar send c-000001 message.json --as user --dry-run"
     )]
     Send(SendArgs),
+    #[command(
+        about = "Declare that an open case waits on another case or an observed check",
+        after_help = "Examples:\n  telar wait c-000002 --on c-000001 --reason \"needs the first project\"\n  telar wait c-000002 --check ci.green --args '{\"project\":\"alpha\"}'"
+    )]
+    Wait(WaitArgs),
+    #[command(
+        about = "Withdraw an open case using the protocol's withdraw rules",
+        after_help = "Examples:\n  telar withdraw c-000002 --reason \"no longer needed\"\n  telar withdraw c-000002 --as user --dry-run"
+    )]
+    Withdraw(WithdrawArgs),
     #[command(
         about = "Pack and verify the installation into <name>.telar.json",
         after_help = "Examples:\n  telar build dist/index.mjs dist/index.d.mts\n  telar build dist/index.mjs dist/index.d.mts --out release"

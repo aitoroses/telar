@@ -84,6 +84,12 @@ fn verify_protocol_guides(
         let path = format!("{ppath}.guide");
         compile_guide(guide, &case_fields, &path, problems);
     }
+    if let Some(withdraw) = proto.withdraw.as_mut()
+        && let Some(guide) = withdraw.guide.as_mut()
+    {
+        let path = format!("{ppath}.withdraw.guide");
+        compile_guide(guide, &case_fields, &path, problems);
+    }
     for (bname, bound) in &mut proto.bounds {
         if let Some(guide) = bound.guide.as_mut() {
             let path = format!("{ppath}.bounds.{bname}.guide");

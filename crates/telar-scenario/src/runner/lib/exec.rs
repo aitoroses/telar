@@ -554,7 +554,9 @@ fn run_single_input(
         | ScenarioInput::RoleAvailability { .. }
         | ScenarioInput::Answer { .. }
         | ScenarioInput::Read { .. }
-        | ScenarioInput::Message { .. } => {
+        | ScenarioInput::Message { .. }
+        | ScenarioInput::Wait { .. }
+        | ScenarioInput::Withdraw { .. } => {
             Ok(StepResult::fail("UNSUPPORTED", "handled by run_t5a_input"))
         }
         ScenarioInput::Extension { kind, payload } => run_extension_input(idx, kind, payload, ctx),

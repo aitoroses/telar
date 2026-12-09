@@ -10,6 +10,9 @@ use super::needs::{NeedInputs, UsedNeeds, cases_awaiting, children_awaiting_pare
 use super::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
 use super::rule_version::RuleVersion;
 use super::steps::{apply_step_taken_t5a, step_bound_blocked};
+use super::wait_withdraw::{
+    apply_case_withdrawn, apply_wait_cleared, apply_wait_recorded, queue_settled_waits,
+};
 use super::{
     AwaitedCheck, CasePhase, CaseRecord, CaseSnapshot, CaseTable, CheckArgProblem, ComputedHolds,
     ExactCheckArgs, ReplayError, Seams, StepMove, WorldReducer,
@@ -21,7 +24,7 @@ use crate::protocol::{
 };
 use crate::trail::{
     BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation, ExtensionPoint, Fact,
-    StepIndex,
+    StepIndex, WaitTarget,
 };
 use crate::world::TimestampMs;
 use core::cmp::Ordering;
@@ -199,12 +202,7 @@ impl WorldReducer {
     }
 }
 
-pub(super) fn verify_table_batch_complete(
-    artifacts: &BTreeMap<CasesHash, CasesSpec>,
-    table: &mut CaseTable,
-    batch_id: &BatchId,
-    (validators, evaluators): CaseSeams<'_>,
-) -> Result<(), ReplayError> {
+fn verify_batch_pending_clear(table: &CaseTable, batch_id: &BatchId) -> Result<(), ReplayError> {
     if !table.pending_effects.is_empty() {
         return Err(ReplayError::IncompleteBatchPendingEffects {
             batch_id: batch_id.as_str().to_owned(),
@@ -221,6 +219,14 @@ pub(super) fn verify_table_batch_complete(
             case_id: cid.as_str().to_owned(),
         });
     }
+    if let Some(cid) = table.pending_wait_replace.iter().next() {
+        return Err(ReplayError::InvalidWait {
+            case_id: cid.as_str().to_owned(),
+            reason: String::from(
+                "wait-cleared with cause replaced must be followed by case-wait-recorded in the same batch",
+            ),
+        });
+    }
     let final_pending = table.batch_touched.iter().filter(|id| {
         (table.cases.get(*id))
             .is_some_and(|rec| rec.snapshot.phase == CasePhase::FinalPendingEffects)
@@ -228,6 +234,8 @@ pub(super) fn verify_table_batch_complete(
     if let Some(cid) = table
         .pending_aborts
         .keys()
+        .chain(table.pending_withdraws.keys())
+        .chain(table.pending_wait_clears.keys())
         .chain(table.pending_child_ended.keys())
         .chain(final_pending)
         .next()
@@ -237,6 +245,16 @@ pub(super) fn verify_table_batch_complete(
             case_id: cid.as_str().to_owned(),
         });
     }
+    Ok(())
+}
+
+pub(super) fn verify_table_batch_complete(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &mut CaseTable,
+    batch_id: &BatchId,
+    (validators, evaluators): CaseSeams<'_>,
+) -> Result<(), ReplayError> {
+    verify_batch_pending_clear(table, batch_id)?;
     let mut sel = Selector {
         validators,
         evaluators,
@@ -380,7 +398,10 @@ fn touched_cases(table: &CaseTable, fact: &Fact) -> Vec<CaseId> {
         | Fact::ExtensionObserved(_)
         | Fact::ActionRequested { .. }
         | Fact::ActionCompleted { .. }
-        | Fact::WorkRecorded { .. } => Vec::new(),
+        | Fact::WorkRecorded { .. }
+        | Fact::CaseWaitRecorded { .. }
+        | Fact::CaseWaitCleared { .. }
+        | Fact::CaseWithdrawn { .. } => Vec::new(),
     }
 }
 
@@ -416,9 +437,12 @@ fn apply_fact_to_table(
             ..
         } => apply_check_observed(table, spec, (fact, (id, check, args, *ok)), method, seams),
         Fact::StepTaken { .. } => apply_step_fact(table, (spec, policy), fact, seams),
-        Fact::CaseClosed { case_id, state } => apply_case_closed(table, spec, case_id, state),
-        Fact::CaseCancelled { case_id, reason } => {
-            apply_case_cancelled(table, spec, case_id, reason.as_str())
+        Fact::CaseClosed { .. }
+        | Fact::CaseCancelled { .. }
+        | Fact::CaseWaitRecorded { .. }
+        | Fact::CaseWaitCleared { .. }
+        | Fact::CaseWithdrawn { .. } => {
+            apply_case_lifecycle(artifacts, table, spec, (fact, fact_id), seams.0)
         }
         Fact::ExtensionObserved(obs) => apply_hook_observed(table, spec, obs),
         Fact::MessageDelivered(_) | Fact::MessageWithheld { .. } => {
@@ -445,6 +469,31 @@ fn apply_fact_to_table(
         | Fact::ActionCompleted { .. }
         | Fact::WorkRecorded { .. } => apply_t5a_fact(table, (spec, at), (fact, fact_id), seams.0),
     }
+}
+
+fn apply_case_lifecycle(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    (fact, fact_id): (&Fact, &FactId),
+    validators: &ValidatorRegistry,
+) -> Result<(), ReplayError> {
+    if let Fact::CaseClosed { case_id, state } = fact {
+        return apply_case_closed(table, spec, case_id, state);
+    }
+    if let Fact::CaseCancelled { case_id, reason } = fact {
+        return apply_case_cancelled(table, spec, case_id, reason.as_str());
+    }
+    if let Fact::CaseWaitRecorded { .. } = fact {
+        return apply_wait_recorded(artifacts, table, spec, fact, validators);
+    }
+    if let Fact::CaseWaitCleared { case_id, cause } = fact {
+        return apply_wait_cleared(table, spec, case_id, *cause);
+    }
+    if let Fact::CaseWithdrawn { .. } = fact {
+        return apply_case_withdrawn(table, spec, (fact, fact_id), validators);
+    }
+    Ok(())
 }
 
 fn apply_step_fact(
@@ -537,6 +586,9 @@ fn apply_check_observed(
         record
             .observations
             .insert((check.clone(), ExactCheckArgs(args.clone())), ok);
+        if ok {
+            queue_settled_waits(table);
+        }
     }
     Ok(())
 }
@@ -550,6 +602,12 @@ fn ensure_close_pending_clear(table: &CaseTable, case_id: &CaseId) -> Result<(),
         return Err(ReplayError::InvalidClose {
             case_id: case_id.as_str().to_owned(),
             reason: String::from("pending step effects remain"),
+        });
+    }
+    if table.pending_wait_clears.contains_key(case_id) {
+        return Err(ReplayError::InvalidClose {
+            case_id: case_id.as_str().to_owned(),
+            reason: String::from("pending wait clear remains"),
         });
     }
     if table
@@ -609,6 +667,7 @@ fn apply_case_closed(
             .pending_child_ended
             .insert(case_id.clone(), (pid, proto_name, ChildEndOutcome::Closed));
     }
+    queue_settled_waits(table);
     Ok(())
 }
 
@@ -663,6 +722,34 @@ fn queue_cancelled_child_ended(
     }
 }
 
+fn check_pending_cancel_reason(
+    table: &mut CaseTable,
+    case_id: &CaseId,
+    reason: &str,
+) -> Result<(), ReplayError> {
+    let inv = |msg: String| ReplayError::InvalidCancel {
+        case_id: case_id.as_str().to_owned(),
+        reason: msg,
+    };
+    if let Some(expected) = table.pending_aborts.remove(case_id)
+        && expected.as_str() != reason
+    {
+        return Err(inv(format!(
+            "cancel reason {reason:?} disagrees with abort note {:?}",
+            expected.as_str()
+        )));
+    }
+    if let Some(expected) = table.pending_withdraws.remove(case_id)
+        && expected.as_str() != reason
+    {
+        return Err(inv(format!(
+            "cancel reason {reason:?} disagrees with withdraw reason {:?}",
+            expected.as_str()
+        )));
+    }
+    Ok(())
+}
+
 fn apply_case_cancelled(
     table: &mut CaseTable,
     spec: &CasesSpec,
@@ -691,14 +778,8 @@ fn apply_case_cancelled(
     if has_open {
         return Err(inv(String::from("open children remain")));
     }
-    if let Some(expected) = table.pending_aborts.remove(case_id)
-        && expected.as_str() != reason
-    {
-        return Err(inv(format!(
-            "cancel reason {reason:?} disagrees with abort note {:?}",
-            expected.as_str()
-        )));
-    }
+    check_pending_cancel_reason(table, case_id, reason)?;
+    table.pending_wait_clears.remove(case_id);
     let Some(record) = table.cases.get_mut(case_id) else {
         return Ok(());
     };
@@ -706,10 +787,12 @@ fn apply_case_cancelled(
     record.snapshot.cancel_reason = Some(reason.to_owned());
     record.observations.clear();
     record.pending_bound = None;
+    record.active_wait = None;
     if let Some(pid) = record.snapshot.parent.clone() {
         let proto = record.snapshot.protocol.clone();
         queue_cancelled_child_ended(table, (case_id, pid, proto), cancel_owner);
     }
+    queue_settled_waits(table);
     Ok(())
 }
 
@@ -870,7 +953,34 @@ pub(super) fn awaited_checks_for_record(
             (&mut seen, &mut out),
         );
     }
+    collect_awaited_wait_checks(spec, rec, (&mut seen, &mut out));
     out
+}
+
+fn collect_awaited_wait_checks(spec: &CasesSpec, rec: &CaseRecord, (seen, out): AwaitedAcc<'_>) {
+    let Some(wait) = &rec.active_wait else {
+        return;
+    };
+    for target in &wait.targets {
+        let WaitTarget::Check { check, args } = target else {
+            continue;
+        };
+        let Some(decl) = spec
+            .checks()
+            .get(check)
+            .filter(|decl| decl.kind == CheckKind::Observed)
+        else {
+            continue;
+        };
+        let key = (check.clone(), ExactCheckArgs(args.clone()));
+        if rec.observations.get(&key) != Some(&true) && seen.insert(key) {
+            out.push(AwaitedCheck::new(
+                check.clone(),
+                args.clone(),
+                decl.observe.clone(),
+            ));
+        }
+    }
 }
 
 fn collect_awaited_in_needs(
@@ -1001,7 +1111,17 @@ pub(super) fn case_listens_for_check(
     check: &CheckId,
     args: &DataMap,
 ) -> bool {
-    resolved_step_checks(proto, record)
+    let step_listens = resolved_step_checks(proto, record)
         .iter()
-        .any(|rc| &rc.check == check && cmp_data_map(&rc.args, args) == Ordering::Equal)
+        .any(|rc| &rc.check == check && cmp_data_map(&rc.args, args) == Ordering::Equal);
+    let wait_listens = record.active_wait.as_ref().is_some_and(|wait| {
+        wait.targets.iter().any(|target| {
+            matches!(
+                target,
+                WaitTarget::Check { check: c, args: a }
+                    if c == check && cmp_data_map(a, args) == Ordering::Equal
+            )
+        })
+    });
+    step_listens || wait_listens
 }

@@ -313,6 +313,13 @@ export type EngineManagedFieldPolicy =
   | { readonly digestOf: string; readonly allowFromParentEffect?: boolean }
   | { readonly fromPredecessor: string; readonly allowFromParentEffect?: false };
 
+export interface WithdrawDecl {
+  readonly roles: NonEmpty<string>;
+  readonly states?: NonEmpty<string>;
+  readonly then: readonly EffectDecl[];
+  readonly guide?: string;
+}
+
 export interface ProtocolDecl {
   readonly states: readonly [string, string, ...string[]];
   readonly start: string;
@@ -332,6 +339,7 @@ export interface ProtocolDecl {
   readonly acks?: Rec<SpecAckDecl>;
   readonly upcaster?: string;
   readonly steps: NonEmpty<StepDecl>;
+  readonly withdraw?: WithdrawDecl;
 }
 
 export interface FallbackSeatBindingDecl {

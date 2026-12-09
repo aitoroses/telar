@@ -1061,7 +1061,35 @@
           "type": "array",
           "minItems": 1,
           "items": { "$ref": "#/$defs/stepDecl" }
+        },
+        "withdraw": {
+          "$ref": "#/$defs/withdrawDecl",
+          "description": "Optional protocol-level withdraw rule: roles allowed to withdraw an open case, optional allowed non-final states, cleanup effects, and optional refusal guide."
         }
+      }
+    },
+    "withdrawDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["roles", "then"],
+      "properties": {
+        "roles": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/identifier" }
+        },
+        "states": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/identifier" }
+        },
+        "then": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/effectDecl" }
+        },
+        "guide": { "$ref": "#/$defs/guideText" }
       }
     },
     "roleBindingDecl": {

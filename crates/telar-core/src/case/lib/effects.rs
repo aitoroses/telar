@@ -7,7 +7,8 @@ use crate::protocol::{
     CauseField, ChildrenCondition, ClassAuthority, ClassName, DataMap, EffectSpec, ExactJson,
     FactId, ManagedFieldSource, MessageKindName, NeedSpec, NonEmptyString, ProtocolName,
     ProtocolSpec, RecordDataSource, RecordMode, RoleName, SchemaName, SeatField, StepBound,
-    StepName, StepSpec, TypeSchema, TypeSchemaKind, ValidatorRegistry, validate_data_map,
+    StepName, StepSpec, TypeSchema, TypeSchemaKind, ValidatorRegistry, WithdrawSpec,
+    validate_data_map,
 };
 use crate::seat::{EligibleSeat, SeatId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -716,13 +717,110 @@ fn collect_cancel_descendants_rec(
     out.push(case_id.clone());
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct CausalMeta<'a> {
+    pub fact: &'a FactId,
+    pub seat_id: &'a SeatId,
+    pub role: &'a RoleName,
+}
+
+impl<'a> CausalMeta<'a> {
+    fn from_answer(ans: &'a BatchAnswer) -> Self {
+        Self {
+            fact: &ans.fact,
+            seat_id: &ans.seat_id,
+            role: &ans.role,
+        }
+    }
+}
+
+pub(super) struct WithdrawEffectContext<'a> {
+    pub case_id: &'a CaseId,
+    pub case_data: &'a DataMap,
+    pub causal: CausalMeta<'a>,
+    pub reason: &'a NonEmptyString,
+}
+
+pub(super) fn recompute_withdraw_effects(
+    withdraw: &WithdrawSpec,
+    ctx: &WithdrawEffectContext<'_>,
+    cases: &BTreeMap<CaseId, CaseRecord>,
+    (spec, validators): (&CasesSpec, &ValidatorRegistry),
+) -> Result<Vec<PendingEffect>, EffectProblem> {
+    let step = StepName::new("withdraw").map_err(|e| EffectProblem::Unjustified(e.to_string()))?;
+    let mut out = Vec::new();
+    for effect in &withdraw.then {
+        recompute_one_withdraw_effect((&step, effect), ctx, (spec, validators), &mut out)?;
+    }
+    for child_case_id in collect_cancel_descendants(cases, ctx.case_id) {
+        out.push(PendingEffect::CancelChild {
+            owner_case_id: ctx.case_id.clone(),
+            child_case_id,
+            reason: ctx.reason.clone(),
+        });
+    }
+    Ok(out)
+}
+
+fn recompute_one_withdraw_effect(
+    (step, effect): (&StepName, &EffectSpec),
+    ctx: &WithdrawEffectContext<'_>,
+    (spec, validators): (&CasesSpec, &ValidatorRegistry),
+    out: &mut Vec<PendingEffect>,
+) -> Result<(), EffectProblem> {
+    let causal = Some(ctx.causal);
+    match effect {
+        EffectSpec::RecordData {
+            mode,
+            target_field,
+            source,
+        } => out.push(PendingEffect::RecordData {
+            case_id: ctx.case_id.clone(),
+            field: target_field.clone(),
+            mode: *mode,
+            value: eval_record_source_with(source, ctx.case_data, None, causal)?,
+        }),
+        EffectSpec::EmitMessage {
+            message_kind,
+            to_role,
+            payload_map,
+        } => out.push(build_emit_message_with(
+            (ctx.case_id, step, Some(ctx.causal.role.clone())),
+            (ctx.case_data, None, causal),
+            (message_kind, to_role, payload_map),
+            (spec, validators),
+        )?),
+        EffectSpec::CallAction { action, args } => out.push(build_call_action_with(
+            (ctx.case_id, step),
+            (ctx.case_data, None, causal),
+            (action, args),
+            (spec, validators),
+        )?),
+        EffectSpec::OpenChild { .. } | EffectSpec::CancelChildren { .. } => {
+            return Err(EffectProblem::Unjustified(String::from(
+                "withdraw.then cannot open or explicitly cancel children",
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn eval_arg(
     arg: &ArgValue,
     data: &DataMap,
     ans: Option<&BatchAnswer>,
 ) -> Result<ExactJson, String> {
+    eval_arg_with(arg, data, ans, ans.map(CausalMeta::from_answer))
+}
+
+fn eval_arg_with(
+    arg: &ArgValue,
+    data: &DataMap,
+    ans: Option<&BatchAnswer>,
+    causal: Option<CausalMeta<'_>>,
+) -> Result<ExactJson, String> {
     let text = |value: &str| ExactJson::String(value.to_owned());
-    let causal = || ans.ok_or_else(|| String::from("$seat and $cause need a causal answer"));
+    let need_causal = || causal.ok_or_else(|| String::from("$seat and $cause need a causal seat"));
     match arg {
         ArgValue::Field(f) => data
             .get(f)
@@ -733,9 +831,9 @@ fn eval_arg(
             .cloned()
             .ok_or_else(|| format!("missing answer field {f:?}")),
         ArgValue::Literal(v) => Ok(v.clone()),
-        ArgValue::Seat(SeatField::Id) => causal().map(|a| text(a.seat_id.as_str())),
-        ArgValue::Seat(SeatField::Role) => causal().map(|a| text(a.role.as_str())),
-        ArgValue::Cause(CauseField::Fact) => causal().map(|a| text(a.fact.as_str())),
+        ArgValue::Seat(SeatField::Id) => need_causal().map(|c| text(c.seat_id.as_str())),
+        ArgValue::Seat(SeatField::Role) => need_causal().map(|c| text(c.role.as_str())),
+        ArgValue::Cause(CauseField::Fact) => need_causal().map(|c| text(c.fact.as_str())),
     }
 }
 
@@ -744,8 +842,17 @@ fn eval_arg_map(
     data: &DataMap,
     ans: Option<&BatchAnswer>,
 ) -> Result<DataMap, String> {
+    eval_arg_map_with(map, data, ans, ans.map(CausalMeta::from_answer))
+}
+
+fn eval_arg_map_with(
+    map: &BTreeMap<String, ArgValue>,
+    data: &DataMap,
+    ans: Option<&BatchAnswer>,
+    causal: Option<CausalMeta<'_>>,
+) -> Result<DataMap, String> {
     map.iter()
-        .map(|(k, v)| Ok((k.clone(), eval_arg(v, data, ans)?)))
+        .map(|(k, v)| Ok((k.clone(), eval_arg_with(v, data, ans, causal)?)))
         .collect()
 }
 
@@ -754,13 +861,24 @@ fn eval_record_source(
     data: &DataMap,
     ans: Option<&BatchAnswer>,
 ) -> Result<ExactJson, String> {
+    eval_record_source_with(source, data, ans, ans.map(CausalMeta::from_answer))
+}
+
+fn eval_record_source_with(
+    source: &RecordDataSource,
+    data: &DataMap,
+    ans: Option<&BatchAnswer>,
+    causal: Option<CausalMeta<'_>>,
+) -> Result<ExactJson, String> {
     match source {
         RecordDataSource::FromAnswerField(f) => ans
             .and_then(|a| a.payload.get(f))
             .cloned()
             .ok_or_else(|| format!("missing answer field {f:?}")),
-        RecordDataSource::Value(arg) => eval_arg(arg, data, ans),
-        RecordDataSource::ValueMap(map) => Ok(ExactJson::Object(eval_arg_map(map, data, ans)?)),
+        RecordDataSource::Value(arg) => eval_arg_with(arg, data, ans, causal),
+        RecordDataSource::ValueMap(map) => Ok(ExactJson::Object(eval_arg_map_with(
+            map, data, ans, causal,
+        )?)),
     }
 }
 
@@ -806,27 +924,42 @@ fn build_open_child(
 fn build_emit_message(
     step: &StepSpec,
     ctx: &EffectContext<'_>,
-    (kind, to_role, payload_map): EmitSpecTuple<'_>,
+    emit: EmitSpecTuple<'_>,
     spec: &CasesSpec,
     validators: &ValidatorRegistry,
+) -> Result<PendingEffect, String> {
+    let from_role =
+        derive_step_effect_from_role(ctx.batch_answer, ctx.batch_message, ctx.case_for_role);
+    let causal = ctx.batch_answer.map(CausalMeta::from_answer);
+    build_emit_message_with(
+        (ctx.case_id, &step.name, from_role),
+        (ctx.case_data, ctx.batch_answer, causal),
+        emit,
+        (spec, validators),
+    )
+}
+
+type EvalEnv<'a> = (&'a DataMap, Option<&'a BatchAnswer>, Option<CausalMeta<'a>>);
+
+fn build_emit_message_with(
+    (case_id, step, from_role): (&CaseId, &StepName, Option<RoleName>),
+    (case_data, ans, causal): EvalEnv<'_>,
+    (kind, to_role, payload_map): EmitSpecTuple<'_>,
+    (spec, validators): (&CasesSpec, &ValidatorRegistry),
 ) -> Result<PendingEffect, String> {
     let decl = spec
         .messages()
         .get(kind)
         .ok_or_else(|| format!("unknown message kind {kind}"))?;
-    let payload = eval_arg_map(payload_map, ctx.case_data, ctx.batch_answer)?;
+    let payload = eval_arg_map_with(payload_map, case_data, ans, causal)?;
     let errs = validate_data_map(&decl.payload_schema, &payload, spec.schemas(), validators);
     if !errs.is_empty() {
         return Err(join_display(errs));
     }
     Ok(PendingEffect::EmitMessage {
-        case_id: ctx.case_id.clone(),
-        step: step.name.clone(),
-        from_role: derive_step_effect_from_role(
-            ctx.batch_answer,
-            ctx.batch_message,
-            ctx.case_for_role,
-        ),
+        case_id: case_id.clone(),
+        step: step.clone(),
+        from_role,
         to_role: to_role.clone(),
         message_kind: kind.clone(),
         rendered: decl.parsed_template.render_with_validators(
@@ -842,22 +975,37 @@ fn build_emit_message(
 fn build_call_action(
     step: &StepSpec,
     ctx: &EffectContext<'_>,
-    (action, args): (&ActionId, &BTreeMap<String, ArgValue>),
+    action_args: (&ActionId, &BTreeMap<String, ArgValue>),
     spec: &CasesSpec,
     validators: &ValidatorRegistry,
+) -> Result<PendingEffect, String> {
+    let causal = ctx.batch_answer.map(CausalMeta::from_answer);
+    build_call_action_with(
+        (ctx.case_id, &step.name),
+        (ctx.case_data, ctx.batch_answer, causal),
+        action_args,
+        (spec, validators),
+    )
+}
+
+fn build_call_action_with(
+    (case_id, step): (&CaseId, &StepName),
+    (case_data, ans, causal): EvalEnv<'_>,
+    (action, args): (&ActionId, &BTreeMap<String, ArgValue>),
+    (spec, validators): (&CasesSpec, &ValidatorRegistry),
 ) -> Result<PendingEffect, String> {
     let decl = spec
         .actions()
         .get(action)
         .ok_or_else(|| format!("unknown action {action}"))?;
-    let evaluated = eval_arg_map(args, ctx.case_data, ctx.batch_answer)?;
+    let evaluated = eval_arg_map_with(args, case_data, ans, causal)?;
     let errs = validate_data_map(&decl.input_schema, &evaluated, spec.schemas(), validators);
     if !errs.is_empty() {
         return Err(join_display(errs));
     }
     Ok(PendingEffect::CallAction {
-        case_id: ctx.case_id.clone(),
-        step: step.name.clone(),
+        case_id: case_id.clone(),
+        step: step.clone(),
         action: action.clone(),
         args: evaluated,
     })

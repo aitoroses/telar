@@ -26,7 +26,7 @@ import type { ScenarioIssue } from "telar/scenario"; type Eq<A, B> = (<T>() => T
 Structured compile issue (`path`, `message`) stored in [`ScenarioCompileError`](scenario.md#scenariocompileerror)`.issues`; see [Scenario](../learn/05-versions-and-queries.md#scenario).
 ### `ScenarioBuilder`
 ```ts
-import type { ScenarioBuilder, TelarScenarioV1 } from "telar/scenario"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<[keyof ScenarioBuilder, ReturnType<ScenarioBuilder["build"]>], ["world" | "config" | "open" | "openUnbound" | "bindSeat" | "closeSeat" | "runnerReport" | "roleAvailability" | "answer" | "message" | "read" | "worldEvent" | "clock" | "cancel" | "adopt" | "extension" | "withScope" | "build", TelarScenarioV1]> = true;
+import type { ScenarioBuilder, TelarScenarioV1 } from "telar/scenario"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<[keyof ScenarioBuilder, ReturnType<ScenarioBuilder["build"]>], ["world" | "config" | "open" | "openUnbound" | "bindSeat" | "closeSeat" | "runnerReport" | "roleAvailability" | "answer" | "message" | "read" | "worldEvent" | "clock" | "cancel" | "wait" | "withdraw" | "adopt" | "extension" | "withScope" | "build", TelarScenarioV1]> = true;
 ```
 Fluent immutable builder returned by [`scenario`](scenario.md#scenario) tracking case (`C`), seat (`S`), message (`M`), and source (`Src`) type maps through `.build()`; see [Scenario](../learn/05-versions-and-queries.md#scenario).
 
@@ -246,6 +246,21 @@ Input payload for `.clock(...)` moving the fake clock either to an ISO-UTC `at` 
 import type { CancelInput } from "telar/scenario"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<CancelInput<{ $c: "w" }>, { readonly case: "$c"; readonly reason: string }> = true;
 ```
 Input payload for `.cancel(...)` cancelling a bound case with a `reason`; see [Scenario](../learn/05-versions-and-queries.md#scenario).
+### `WaitTargetInput`
+```ts
+import type { CheckInput, WaitTargetInput } from "telar/scenario"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<WaitTargetInput<{ $c: "w" }>, { readonly kind: "case"; readonly case: "$c" } | { readonly kind: "check"; readonly check: CheckInput; readonly args?: Readonly<Record<string, unknown>> | undefined }> = true;
+```
+One target inside [`WaitInput`](#waitinput)`.targets`: either an open bound case or an observed check with optional arguments; see [Scenario](../learn/05-versions-and-queries.md#scenario) and [`telar wait`](cli.md#telar-wait).
+### `WaitInput`
+```ts
+import type { WaitInput, WaitTargetInput } from "telar/scenario"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<WaitInput<{ $c: "w" }, { $s: "lead" }>, { readonly case: "$c"; readonly seat: "$s"; readonly targets: readonly WaitTargetInput<{ $c: "w" }>[]; readonly reason?: string | undefined }> = true;
+```
+Input payload for `.wait(...)` recording a seat-declared wait on a bound case with `targets` and an optional `reason`; see [Scenario](../learn/05-versions-and-queries.md#scenario) and [`telar wait`](cli.md#telar-wait).
+### `WithdrawInput`
+```ts
+import type { WithdrawInput } from "telar/scenario"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<WithdrawInput<{ $c: "w" }, { $s: "lead" }>, { readonly case: "$c"; readonly seat: "$s"; readonly reason?: string | undefined }> = true;
+```
+Input payload for `.withdraw(...)` withdrawing a bound case as a bound seat with an optional `reason`; see [Scenario](../learn/05-versions-and-queries.md#scenario) and [`telar withdraw`](cli.md#telar-withdraw).
 ### `AdoptInput`
 ```ts
 import type { AdoptInput, SpecInput } from "telar/scenario"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AdoptInput, { readonly spec: SpecInput; readonly migration?: Readonly<Record<string, unknown>> | undefined }> = true;

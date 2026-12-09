@@ -23,7 +23,7 @@ use crate::protocol::{
 };
 use crate::trail::{
     BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, MessageOrigin, OpenOrigin,
-    TrailError,
+    TrailError, WaitClearCause,
 };
 use std::collections::VecDeque;
 
@@ -523,8 +523,15 @@ pub(super) fn apply_step_taken_t5a(
     rec.snapshot.state = mv.to.clone();
     rec.snapshot.visit = next_visit(rec.snapshot.visit())?;
     rec.observations.clear();
+    let had_wait = rec.active_wait.is_some();
     if proto.is_final(mv.to) {
         rec.snapshot.phase = CasePhase::FinalPendingEffects;
+    }
+    if had_wait {
+        table
+            .pending_wait_clears
+            .entry(case_id.clone())
+            .or_insert(WaitClearCause::StepTaken);
     }
     table.pending_effects.extend(effects);
     Ok(())

@@ -64,5 +64,6 @@ pub use self::spec_protocol::{
     EngineManagedFieldPolicy, FinalStateName, ManagedFieldSource, MessageDecl, MessageField,
     MissAction, MissArg, MissPolicy, NeedSpec, ParentNeed, ParentOp, ProtocolSpec,
     RecordDataSource, RecordMode, RoleAnswerShapeMap, StepBound, StepSpec, ViewKind, ViewPolicy,
+    WithdrawSpec,
 };
 pub use self::template::{GuideTemplate, ParsedTemplate, render_guide_str};

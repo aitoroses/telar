@@ -302,7 +302,7 @@ Runs a declared read-only SQL query `<name>` with positional `<arg>` values agai
 
 ## Seat acts
 
-`telar show`, `telar read`, `telar answer`, and `telar send` accept `--seat <seat>` (resolved against the CLI instance context) or `--seat <instance>/<seat>` (naming both directly), refusing malformed values with `INVALID_SEAT`. `--seat` does not override `TELAR_SEAT`: when `TELAR_SEAT` is set, passing a `--seat` that resolves to a different seat or instance, or passing a foreign `-i`/`--instance`, is refused with `SEAT_VIEW_REFUSED`; unset `TELAR_SEAT` before selecting another seat with `--seat`. When `--seat` is omitted, the verb resolves from `TELAR_SEAT`, then a single active seat whose runner declared a matching `identity` environment variable, then a single matching active manual seat (refusing with `NO_SEAT` or `AMBIGUOUS_SEAT` otherwise), except `telar send`, which takes `--as <role>` in place of the manual-seat lookup.
+`telar show`, `telar read`, `telar answer`, `telar send`, `telar wait`, and `telar withdraw` accept `--seat <seat>` (resolved against the CLI instance context) or `--seat <instance>/<seat>` (naming both directly), refusing malformed values with `INVALID_SEAT`. `--seat` does not override `TELAR_SEAT`: when `TELAR_SEAT` is set, passing a `--seat` that resolves to a different seat or instance, or passing a foreign `-i`/`--instance`, is refused with `SEAT_VIEW_REFUSED`; unset `TELAR_SEAT` before selecting another seat with `--seat`. When `--seat` is omitted, the verb resolves from `TELAR_SEAT`, then a single active seat whose runner declared a matching `identity` environment variable, then a single matching active manual seat (refusing with `NO_SEAT` or `AMBIGUOUS_SEAT` otherwise), except `telar send`, `telar wait`, and `telar withdraw`, which take `--as <role>` in place of the manual-seat lookup.
 
 ### `telar show`
 
@@ -355,6 +355,32 @@ telar send c-000001 brief.json --as chief
 ```
 
 Refuses with `SENDER_REQUIRED` (no seat and no `--as`), `NOT_A_MANUAL_ROLE` (`--as` names a role a runner seats), `SENDER_CONFLICT` (`--as` beside a seat), `INVALID_DRAFT`, `INVALID_CASE`, `UNKNOWN_ROLE`, `INVALID_MESSAGE`, `UNKNOWN_CASE`, `CASE_NOT_OPEN`, `SEAT_NOT_ELIGIBLE`, `SEAT_CLOSED`, `PLUGIN_REQUIRED`, `NO_CONFIG`, `NO_SEAT`, `UNKNOWN_SEAT`, `INVALID_SEAT`, `SEAT_VIEW_REFUSED`, `READ_ERROR`, or `TRAIL_ERROR`. A refusal writes nothing. See [Message](../learn/03-roles-seats-and-views.md#message) and [Seat](../learn/03-roles-seats-and-views.md#seat).
+
+### `telar wait`
+
+```sh
+telar wait <case> [--on <case>...] [--check <id> [--args <json>]] [--reason <text>] [--seat <seat>] [--as <role>] [--dry-run]
+```
+
+Declares that open case `<case>` waits until every named target settles: each `--on <case>` (repeatable) ends (`closed` or `cancelled`), or `--check <id>` (with optional JSON object `--args`, defaulting to `{}`) is observed `ok: true` ([ADR 0068](../adr/0068-telar-wait-and-telar-withdraw-amend-the-verb-set.md)). Sender resolution matches [`telar send`](#telar-send). The seat must hold an open waiting state debt on `<case>` (or replace its own active wait). Each target case must be open, each target check must be an observed check that has not yet passed in this visit, and any cycle across wait targets, `casesEnded`, or `parent` needs is refused with `WAIT_CYCLE`.
+
+- Without `--dry-run`: writes `case-wait-recorded` (preceded by `case-wait-cleared` with `cause: "replaced"` when replacing an active wait) and prints `WAITING <case>`. When the last target settles, or when `<case>` takes a step or moves, the engine writes `case-wait-cleared` automatically in the same batch.
+- With `--dry-run`: runs the same checks and prints `DRY_RUN <case>` without writing.
+
+Refuses with `WAIT_CYCLE`, `INVALID_WAIT`, `INVALID_CASE`, `UNKNOWN_CASE`, `CASE_NOT_OPEN`, `UNKNOWN_CHECK`, `INVALID_CHECK`, `INVALID_CHECK_ARGS`, `COMPUTED_CHECK_NOT_OBSERVABLE`, `SENDER_REQUIRED`, `NOT_A_MANUAL_ROLE`, `SENDER_CONFLICT`, `SEAT_NOT_ELIGIBLE`, `SEAT_CLOSED`, `NO_CONFIG`, `NO_SEAT`, `UNKNOWN_SEAT`, `INVALID_SEAT`, `SEAT_VIEW_REFUSED`, or `TRAIL_ERROR`. See [Debt](../learn/03-roles-seats-and-views.md#debt) and [Trail](trail.md#fact-kinds).
+
+### `telar withdraw`
+
+```sh
+telar withdraw <case> [--reason <text>] [--seat <seat>] [--as <role>] [--dry-run]
+```
+
+Withdraws open case `<case>` under the protocol's `withdraw` rule ([ADR 0068](../adr/0068-telar-wait-and-telar-withdraw-amend-the-verb-set.md)). Sender resolution matches [`telar send`](#telar-send). The protocol must declare `withdraw`, the seat's role must be listed in `withdraw.roles`, and `<case>`'s current state must be allowed by `withdraw.states` (any non-final state when `states` is omitted). `--reason` defaults to `"withdrawn"`.
+
+- Without `--dry-run`: writes `case-withdrawn`, runs declared `withdraw.then` effects (`record-data`, `emit-message`, `call-action`), cancels all open descendants in post-order, ends `<case>` with `case-cancelled` (and `child-ended` when it has a parent) in one batch, and prints `WITHDRAWN <case>`. Any cleanup `call-action` stays pending for the host to run after cancellation.
+- With `--dry-run`: runs the same checks and prints `DRY_RUN <case>` without writing.
+
+Refuses with `WITHDRAW_NOT_ALLOWED`, `WITHDRAW_NOT_ALLOWED_IN_STATE` (carrying `withdraw.guide` when declared), `WRONG_ROLE`, `INVALID_CASE`, `INVALID_CANCEL`, `UNKNOWN_CASE`, `CASE_NOT_OPEN`, `SENDER_REQUIRED`, `NOT_A_MANUAL_ROLE`, `SENDER_CONFLICT`, `SEAT_NOT_ELIGIBLE`, `SEAT_CLOSED`, `NO_CONFIG`, `NO_SEAT`, `UNKNOWN_SEAT`, `INVALID_SEAT`, `SEAT_VIEW_REFUSED`, or `TRAIL_ERROR`. See [Protocol](../learn/01-why-telar.md#protocol) and [Trail](trail.md#fact-kinds).
 
 ## Authoring and verification
 

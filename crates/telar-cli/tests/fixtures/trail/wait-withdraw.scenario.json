@@ -1,0 +1,131 @@
+{
+  "format": "telar.scenario/1",
+  "id": "trail/wait-withdraw",
+  "title": "Record and clear a case wait, then withdraw a case",
+  "spec": {
+    "format": "telar.spec/1",
+    "name": "trail-wait-withdraw",
+    "schemas": {
+      "str": { "kind": "string", "nonEmpty": true },
+      "work-data": {
+        "kind": "struct",
+        "fields": {
+          "title": { "schema": { "kind": "ref", "schema": "str" } },
+          "withdrawnBy": { "schema": { "kind": "ref", "schema": "str" }, "optional": true }
+        }
+      },
+      "work-open": {
+        "kind": "struct",
+        "fields": {
+          "title": { "schema": { "kind": "ref", "schema": "str" } }
+        }
+      },
+      "done-ans": { "kind": "struct", "fields": {} }
+    },
+    "classes": {
+      "ops": { "authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false }
+    },
+    "roles": {
+      "lead": { "view": "all" }
+    },
+    "checks": {},
+    "actions": {},
+    "messages": {},
+    "root": "work",
+    "protocols": {
+      "work": {
+        "states": ["open", "done"],
+        "start": "open",
+        "final": ["done"],
+        "data": "work-data",
+        "openData": "work-open",
+        "children": [],
+        "steps": [
+          {
+            "name": "finish",
+            "from": "open",
+            "to": "done",
+            "needs": [{ "kind": "answer", "roles": ["lead"], "shape": "done-ans" }],
+            "then": []
+          }
+        ],
+        "withdraw": {
+          "roles": ["lead"],
+          "states": ["open"],
+          "then": [
+            {
+              "kind": "record-data",
+              "mode": "set",
+              "targetField": "withdrawnBy",
+              "value": { "$seat": "id" }
+            }
+          ]
+        }
+      }
+    },
+    "roster": {
+      "bindings": { "lead": { "by": "all" } },
+      "seating": {},
+      "caps": {},
+      "grants": {}
+    }
+  },
+  "world": {},
+  "steps": [
+    {
+      "input": { "kind": "open", "protocol": "work", "data": { "title": "first" }, "as": "c1" }
+    },
+    {
+      "input": { "kind": "open", "protocol": "work", "data": { "title": "second" }, "as": "c2" }
+    },
+    {
+      "input": { "kind": "bind-seat", "binding": "all", "role": "lead", "as": "l" }
+    },
+    {
+      "input": {
+        "kind": "wait",
+        "case": "$c2",
+        "seat": "$l",
+        "targets": [{ "kind": "case", "case": "$c1" }],
+        "reason": "needs first"
+      },
+      "expect": {
+        "trail": {
+          "scope": "step",
+          "contains": [{ "kind": "case-wait-recorded", "case_id": "$c2" }]
+        }
+      }
+    },
+    {
+      "input": { "kind": "answer", "case": "$c1", "seat": "$l", "payload": {} },
+      "expect": {
+        "states": { "$c1": "done" },
+        "trail": {
+          "scope": "step",
+          "contains": [
+            { "kind": "case-closed", "case_id": "$c1" },
+            { "kind": "case-wait-cleared", "case_id": "$c2", "cause": "settled" }
+          ]
+        }
+      }
+    },
+    {
+      "input": {
+        "kind": "withdraw",
+        "case": "$c2",
+        "seat": "$l",
+        "reason": "no longer needed"
+      },
+      "expect": {
+        "phases": { "$c2": "cancelled" },
+        "trail": {
+          "scope": "step",
+          "contains": [
+            { "kind": "case-withdrawn", "case_id": "$c2", "reason": "no longer needed" },
+            { "kind": "case-cancelled", "case_id": "$c2", "reason": "no longer needed" }
+          ]
+        }
+      }
+    }
+  ]
+}

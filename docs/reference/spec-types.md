@@ -444,11 +444,20 @@ Discriminated union of all step-need ASTs (`"check-need"`, `"answer-need"`, `"au
 ### `Protocol`
 
 ```ts
-import type { AnyStep, BriefPiece, NonEmpty, Protocol, ProtocolAckOverride, ProtocolTarget, RoleBriefOverride, RoleViewOverride, TypeDef, UpcasterId } from "telar/spec";
-type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type D = { readonly title: TypeDef<string> }; export const check: Eq<Protocol<"work", "open" | "done", "done", D>, { readonly kind: "protocol"; readonly name: "work"; readonly states: readonly ["open" | "done", "open" | "done", ...("open" | "done")[]]; readonly start: "open" | "done"; readonly final: NonEmpty<"done">; readonly standing?: readonly ("open" | "done")[]; readonly data: D; readonly dataName?: string; readonly openDataName?: string; readonly predecessor?: { readonly field: string; readonly protocol?: ProtocolTarget }; readonly roleViews: readonly RoleViewOverride[]; readonly brief?: readonly BriefPiece[]; readonly roleBriefs: readonly RoleBriefOverride[]; readonly guide?: string; readonly children: readonly ProtocolTarget[]; readonly acks: readonly ProtocolAckOverride[]; readonly upcaster?: UpcasterId; readonly steps: NonEmpty<AnyStep> }> = true;
+import type { AnyStep, BriefPiece, NonEmpty, Protocol, ProtocolAckOverride, ProtocolTarget, ProtocolWithdraw, RoleBriefOverride, RoleViewOverride, TypeDef, UpcasterId } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type D = { readonly title: TypeDef<string> }; export const check: Eq<Protocol<"work", "open" | "done", "done", D>, { readonly kind: "protocol"; readonly name: "work"; readonly states: readonly ["open" | "done", "open" | "done", ...("open" | "done")[]]; readonly start: "open" | "done"; readonly final: NonEmpty<"done">; readonly standing?: readonly ("open" | "done")[]; readonly data: D; readonly dataName?: string; readonly openDataName?: string; readonly predecessor?: { readonly field: string; readonly protocol?: ProtocolTarget }; readonly roleViews: readonly RoleViewOverride[]; readonly brief?: readonly BriefPiece[]; readonly roleBriefs: readonly RoleBriefOverride[]; readonly guide?: string; readonly children: readonly ProtocolTarget[]; readonly acks: readonly ProtocolAckOverride[]; readonly upcaster?: UpcasterId; readonly withdraw?: ProtocolWithdraw<"open" | "done">; readonly steps: NonEmpty<AnyStep> }> = true;
 ```
 
-Frozen protocol AST returned by [`protocol`](spec-core.md#protocol), recording states, start/final/standing sets, case `data`, predecessor linkage, view/brief/ack overrides, child targets, the optional [`upcaster`](upcasters.md) id, and `steps`. See [Protocol](../learn/01-why-telar.md#protocol).
+Frozen protocol AST returned by [`protocol`](spec-core.md#protocol), recording states, start/final/standing sets, case `data`, predecessor linkage, view/brief/ack overrides, child targets, the optional [`upcaster`](upcasters.md) id, optional [`ProtocolWithdraw`](#protocolwithdraw), and `steps`. See [Protocol](../learn/01-why-telar.md#protocol).
+
+### `ProtocolWithdraw`
+
+```ts
+import type { AnyRole, Effect, NonEmpty, ProtocolWithdraw } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ProtocolWithdraw<"open" | "done">, { readonly roles: NonEmpty<AnyRole>; readonly states?: NonEmpty<"open" | "done">; readonly then: readonly Effect[]; readonly guide?: string }> = true;
+```
+
+Protocol-level withdraw AST stored on [`Protocol`](#protocol)`.withdraw`, declaring authorized `roles`, optional allowed non-final `states`, cleanup `then` effects, and optional refusal `guide`. See [Protocol](../learn/01-why-telar.md#protocol) and [`telar withdraw`](cli.md#telar-withdraw).
 
 ### `ProtocolAckOverride`
 

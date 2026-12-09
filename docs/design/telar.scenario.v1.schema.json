@@ -481,6 +481,55 @@
         {
           "type": "object",
           "additionalProperties": false,
+          "required": ["kind", "case", "seat", "targets"],
+          "properties": {
+            "kind": { "const": "wait" },
+            "case": { "type": "string", "minLength": 1 },
+            "seat": { "type": "string", "minLength": 1 },
+            "targets": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind", "case"],
+                    "properties": {
+                      "kind": { "const": "case" },
+                      "case": { "type": "string", "minLength": 1 }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind", "check"],
+                    "properties": {
+                      "kind": { "const": "check" },
+                      "check": { "type": "string", "minLength": 1 },
+                      "args": { "$ref": "#/$defs/jsonObject" }
+                    }
+                  }
+                ]
+              }
+            },
+            "reason": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "case", "seat"],
+          "properties": {
+            "kind": { "const": "withdraw" },
+            "case": { "type": "string", "minLength": 1 },
+            "seat": { "type": "string", "minLength": 1 },
+            "reason": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
           "required": ["kind", "spec"],
           "properties": {
             "kind": { "const": "adopt" },

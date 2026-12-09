@@ -44,6 +44,7 @@ mod tests {
         "crates/telar-scenario/tests/fixtures/t8a-gated-same-state-remedy.scenario.json",
         "crates/telar-scenario/tests/fixtures/t8a-wrong-state-hold.scenario.json",
         "crates/telar-cli/tests/fixtures/trail/kinds.scenario.json",
+        "crates/telar-cli/tests/fixtures/trail/wait-withdraw.scenario.json",
         "docs/design/examples/t2-gated-check.scenario.json",
         "docs/design/examples/t9a-ack-two-misses.scenario.json",
     ];

@@ -83,6 +83,9 @@ Each row in `facts` uses one of the `Fact::KINDS` values below.
 | `action-requested` | case | `case_id`, `step`, `action`, `args` |
 | `action-completed` | case | `case_id`, `request` (fact id), `action`, `ok`, `output`. Optional: `code`, `evidence` |
 | `work-recorded` | `NULL` | `seat_id`, `work_id`, `started_at`, `ended_at`. Optional: `evidence` (no `at` or `durationMs`) |
+| `case-wait-recorded` | case | `case_id`, `by_seat`, `by_role`, `targets` (non-empty array of `{ kind: "case", case_id }` or `{ kind: "check", check, args }`). Optional: `reason` |
+| `case-wait-cleared` | case | `case_id`, `cause` (`settled`, `replaced`, or `step-taken`) |
+| `case-withdrawn` | case | `case_id`, `by_seat`, `by_role`, `reason` |
 
 ## Seat labels and holder
 

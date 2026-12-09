@@ -4,8 +4,8 @@ use super::exec::{
 };
 use crate::loader::{
     DebtExpect, InstructionFieldExpect, InstructionsExpect, LoadedScenario, RoleDebts,
-    ScenarioInput, ScenarioSeatBinding, ScriptedSeatReply, SeatDebtExpect, StepBind, StepExpect,
-    ViewExpect,
+    ScenarioInput, ScenarioSeatBinding, ScenarioWaitTarget, ScriptedSeatReply, SeatDebtExpect,
+    StepBind, StepExpect, ViewExpect,
 };
 use crate::matcher::{matches_subset, substitute_aliases};
 use std::collections::BTreeMap;
@@ -18,7 +18,7 @@ use telar_core::protocol::{
     NonEmptyString, RoleName,
 };
 use telar_core::seat::{LEGACY_SCOPE_FIELD, SeatId, SeatKey, SeatPhase, SeatView};
-use telar_core::trail::{Entry, Fact, TrailStore};
+use telar_core::trail::{Entry, Fact, TrailStore, WaitTarget};
 use telar_core::world::ManualClock;
 use telar_std::host::{RunnerReport, record_report};
 use telar_store::sqlite::SqliteTrailStore;
@@ -45,6 +45,9 @@ pub(super) fn run_t5a_input(
     input: &ScenarioInput,
     aliases: &mut Aliases,
 ) -> Option<StepResult> {
+    if let Some(res) = run_case_action_input(engine, input, aliases) {
+        return Some(res);
+    }
     match input {
         ScenarioInput::Open { .. } => Some(run_open_t5a(engine, input, aliases)),
         ScenarioInput::BindSeat { .. } => Some(run_bind_seat(engine, input, aliases)),
@@ -71,19 +74,10 @@ pub(super) fn run_t5a_input(
             seat_alias,
             message_alias,
         } => Some(run_read(engine, (seat_alias, message_alias), aliases)),
-        ScenarioInput::Message {
-            case_alias,
-            seat_alias,
-            to_role,
-            message_kind,
-            payload,
-        } => Some(run_message(
-            engine,
-            (case_alias, seat_alias),
-            (to_role, message_kind, payload),
-            aliases,
-        )),
-        ScenarioInput::CheckEvent { .. }
+        ScenarioInput::Message { .. }
+        | ScenarioInput::Wait { .. }
+        | ScenarioInput::Withdraw { .. }
+        | ScenarioInput::CheckEvent { .. }
         | ScenarioInput::ClockAt(_)
         | ScenarioInput::ClockAdvanceMs(_)
         | ScenarioInput::Cancel { .. }
@@ -92,6 +86,56 @@ pub(super) fn run_t5a_input(
         | ScenarioInput::Extension { .. }
         | ScenarioInput::Unsupported { .. } => None,
     }
+}
+
+fn run_case_action_input(
+    engine: &mut LiveEngine,
+    input: &ScenarioInput,
+    aliases: &Aliases,
+) -> Option<StepResult> {
+    if let ScenarioInput::Message {
+        case_alias,
+        seat_alias,
+        to_role,
+        message_kind,
+        payload,
+    } = input
+    {
+        return Some(run_message(
+            engine,
+            (case_alias, seat_alias),
+            (to_role, message_kind, payload),
+            aliases,
+        ));
+    }
+    if let ScenarioInput::Wait {
+        case_alias,
+        seat_alias,
+        targets,
+        reason,
+    } = input
+    {
+        return Some(run_wait(
+            engine,
+            (case_alias, seat_alias),
+            (targets, reason.as_ref()),
+            aliases,
+        ));
+    }
+    if let ScenarioInput::Withdraw {
+        case_alias,
+        seat_alias,
+        reason,
+    } = input
+    {
+        return Some(run_withdraw(
+            engine,
+            (case_alias, seat_alias),
+            reason.as_ref(),
+            aliases,
+        ));
+    }
+    None
 }
 
 fn run_open_t5a(
@@ -306,6 +350,50 @@ fn run_answer(
             }
         }
         (Err(e), _) | (_, Err(e)) => *e,
+    }
+}
+
+fn run_wait(
+    engine: &mut LiveEngine,
+    (case_alias, seat_alias): (&str, &str),
+    (targets, reason): (&[ScenarioWaitTarget], Option<&NonEmptyString>),
+    aliases: &Aliases,
+) -> StepResult {
+    let (case_id, seat_id) = match resolve_case_seat(case_alias, seat_alias, aliases) {
+        Ok(pair) => pair,
+        Err(err) => return *err,
+    };
+    let mut resolved = Vec::with_capacity(targets.len());
+    for target in targets {
+        match target {
+            ScenarioWaitTarget::Case { case_alias: alias } => {
+                let Some(target_id) = resolve_case_alias(alias, aliases) else {
+                    return StepResult::custom_err("UNKNOWN_CASE", format!("unbound {alias}"));
+                };
+                resolved.push(WaitTarget::Case { case_id: target_id });
+            }
+            ScenarioWaitTarget::Check { check, args } => {
+                resolved.push(WaitTarget::Check {
+                    check: check.clone(),
+                    args: substitute_data_map(args, aliases),
+                });
+            }
+        }
+    }
+    StepResult::from_res(engine.record_wait(&case_id, &seat_id, resolved, reason.cloned()))
+}
+
+fn run_withdraw(
+    engine: &mut LiveEngine,
+    (case_alias, seat_alias): (&str, &str),
+    reason: Option<&NonEmptyString>,
+    aliases: &Aliases,
+) -> StepResult {
+    match resolve_case_seat(case_alias, seat_alias, aliases) {
+        Ok((case_id, seat_id)) => {
+            StepResult::from_res(engine.withdraw_case(&case_id, &seat_id, reason.cloned()))
+        }
+        Err(err) => *err,
     }
 }
 

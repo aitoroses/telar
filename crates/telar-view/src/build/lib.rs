@@ -10,7 +10,7 @@ use telar_core::case::{CaseSnapshot, NextStep, OpenDebt, ReplayedWorld};
 use telar_core::protocol::{CaseId, CasesHash, ExactJson, FactId};
 use telar_core::seat::{SeatId, SeatKey, SeatRecord};
 use telar_core::trail::{
-    BatchId, CheckMethod, Entry, Fact, OpenOrigin, ReadingsScope, WorkEvidence,
+    BatchId, CheckMethod, Entry, Fact, OpenOrigin, ReadingsScope, WaitTarget, WorkEvidence,
 };
 use telar_core::world::TimestampMs;
 
@@ -387,7 +387,10 @@ fn viewer_messages<'a>(trail: &'a [Entry], viewer: Option<&SeatId>) -> BTreeSet<
             | Fact::AckMissOpenRefused { .. }
             | Fact::ActionRequested { .. }
             | Fact::ActionCompleted { .. }
-            | Fact::WorkRecorded { .. } => None,
+            | Fact::WorkRecorded { .. }
+            | Fact::CaseWaitRecorded { .. }
+            | Fact::CaseWaitCleared { .. }
+            | Fact::CaseWithdrawn { .. } => None,
         })
         .collect()
 }
@@ -434,7 +437,10 @@ fn entry_visible_to_viewer(
         | Fact::ClockAdvanced { .. }
         | Fact::ActionRequested { .. }
         | Fact::ActionCompleted { .. }
-        | Fact::WorkRecorded { .. } => true,
+        | Fact::WorkRecorded { .. }
+        | Fact::CaseWaitRecorded { .. }
+        | Fact::CaseWaitCleared { .. }
+        | Fact::CaseWithdrawn { .. } => true,
     }
 }
 
@@ -558,7 +564,49 @@ fn single_fact_summary(fact: &Fact) -> String {
     if let Fact::CaseCancelled { reason, .. } = fact {
         return format!("cancelled: {reason}");
     }
+    if let Some(summary) = wait_withdraw_summary(fact) {
+        return summary;
+    }
     fact.kind_str().to_owned()
+}
+
+fn wait_withdraw_summary(fact: &Fact) -> Option<String> {
+    if let Fact::CaseWaitRecorded {
+        by_role,
+        by_seat,
+        targets,
+        reason,
+        ..
+    } = fact
+    {
+        let target_list = targets
+            .iter()
+            .map(|t| match t {
+                WaitTarget::Case { case_id } => case_id.as_str().to_owned(),
+                WaitTarget::Check { check, .. } => format!("check {check}"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let suffix = reason
+            .as_ref()
+            .map_or_else(String::new, |r| format!(": \"{r}\""));
+        return Some(format!(
+            "{by_role} {by_seat} waiting on {target_list}{suffix}"
+        ));
+    }
+    if let Fact::CaseWaitCleared { cause, .. } = fact {
+        return Some(format!("wait cleared ({})", cause.as_str()));
+    }
+    if let Fact::CaseWithdrawn {
+        by_role,
+        by_seat,
+        reason,
+        ..
+    } = fact
+    {
+        return Some(format!("{by_role} {by_seat} withdrawn: {reason}"));
+    }
+    None
 }
 
 fn core_fact_summary(fact: &Fact) -> Option<String> {

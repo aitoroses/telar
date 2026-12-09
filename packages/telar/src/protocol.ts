@@ -166,6 +166,13 @@ export interface ProtocolAckOverride {
   readonly ack: AckDef;
 }
 
+export interface ProtocolWithdraw<S extends string = string> {
+  readonly roles: NonEmpty<AnyRole>;
+  readonly states?: NonEmpty<S>;
+  readonly then: readonly Effect[];
+  readonly guide?: string;
+}
+
 export type ProtocolDataInput = FieldTable | AnyContract | FieldSchemaMap;
 
 export type FieldHandlesOfProtocolData<D extends ProtocolDataInput> =
@@ -239,6 +246,7 @@ export interface Protocol<
   readonly acks: readonly ProtocolAckOverride[];
   readonly upcaster?: UpcasterId;
   readonly steps: NonEmpty<AnyStep>;
+  readonly withdraw?: ProtocolWithdraw<S>;
 }
 
 export type AnyProtocol = Protocol;
@@ -620,16 +628,39 @@ export function protocol<
     readonly acks?: readonly ProtocolAckOverride[] | undefined;
     readonly upcaster?: UpcasterId | undefined;
     readonly steps: NonEmpty<Step<string, NoInfer<S>, NoInfer<S>>>;
+    readonly withdraw?:
+      | {
+          readonly roles: AnyRole | NonEmpty<AnyRole>;
+          readonly states?: NonEmpty<NoInfer<S>> | undefined;
+          readonly then?: readonly Effect[] | undefined;
+          readonly guide?: Guide | ((data: FieldHandlesOfProtocolData<D>) => Guide) | undefined;
+        }
+      | undefined;
   },
 ): Protocol<Name, S, F, D> {
   const [s0, s1, ...sRest] = def.states;
   const states: readonly [S, S, ...S[]] = Object.freeze([s0, s1, ...sRest]);
-  const resolvedGuide =
-    def.guide === undefined
+  const resolveGuide = (
+    g: Guide | ((data: FieldHandlesOfProtocolData<D>) => Guide) | undefined,
+  ): string | undefined =>
+    g === undefined
       ? undefined
-      : typeof def.guide === "function"
-        ? def.guide(protocolFieldHandles(def.data)).template
-        : def.guide.template;
+      : typeof g === "function"
+        ? g(protocolFieldHandles(def.data)).template
+        : g.template;
+  const resolvedGuide = resolveGuide(def.guide);
+  const withdrawGuide = resolveGuide(def.withdraw?.guide);
+  const resolvedWithdraw: ProtocolWithdraw<S> | undefined =
+    def.withdraw !== undefined
+      ? Object.freeze({
+          roles: normalizeRoles(def.withdraw.roles),
+          ...(def.withdraw.states !== undefined
+            ? { states: freezeNonEmpty<S>(def.withdraw.states) }
+            : {}),
+          [THEN]: Object.freeze([...(def.withdraw.then ?? [])]),
+          ...(withdrawGuide !== undefined ? { guide: withdrawGuide } : {}),
+        })
+      : undefined;
   return Object.freeze({
     kind: "protocol",
     name,
@@ -658,5 +689,6 @@ export function protocol<
     acks: Object.freeze([...(def.acks ?? [])]),
     ...(def.upcaster !== undefined ? { upcaster: def.upcaster } : {}),
     steps: freezeNonEmpty<AnyStep>(def.steps),
+    ...(resolvedWithdraw !== undefined ? { withdraw: resolvedWithdraw } : {}),
   });
 }

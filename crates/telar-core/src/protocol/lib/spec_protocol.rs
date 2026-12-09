@@ -666,6 +666,30 @@ pub type RoleAnswerShapeMap = BTreeMap<(StateName, RoleName), AdmittedRoleAnswer
 pub(super) type ProtocolAdmission = (RoleAnswerShapeMap, BTreeSet<BoundKey>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WithdrawSpec {
+    pub roles: NonEmptyVec<RoleName>,
+    pub states: Option<Vec<StateName>>,
+    pub then: Vec<EffectSpec>,
+    pub guide: Option<GuideTemplate>,
+}
+
+impl WithdrawSpec {
+    #[must_use]
+    pub fn allows_role(&self, role: &RoleName) -> bool {
+        self.roles.iter().any(|r| r == role)
+    }
+
+    #[must_use]
+    pub fn allows_state(&self, state: &StateName, proto: &ProtocolSpec) -> bool {
+        !proto.is_final(state)
+            && self
+                .states
+                .as_ref()
+                .is_none_or(|states| states.contains(state))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolSpec {
     pub states: Vec<StateName>,
     pub start: StateName,
@@ -683,6 +707,7 @@ pub struct ProtocolSpec {
     pub children: Vec<ProtocolName>,
     pub bounds: BTreeMap<BoundName, BoundSpec>,
     pub steps: Vec<StepSpec>,
+    pub withdraw: Option<WithdrawSpec>,
     pub role_answer_shapes: RoleAnswerShapeMap,
     pub deciding_states: BTreeSet<StateName>,
     pub linked_bounds: BTreeSet<BoundKey>,

@@ -44,7 +44,8 @@
           "message-withheld", "case-data-recorded", "bound-limit-reached", "bound-resolved",
           "check-observed", "step-taken", "case-closed", "case-cancelled", "child-ended",
           "extension-observed", "clock-advanced", "message-read", "message-acked", "ack-missed",
-          "ack-miss-open-refused", "action-requested", "action-completed", "work-recorded"
+          "ack-miss-open-refused", "action-requested", "action-completed", "work-recorded",
+          "case-wait-recorded", "case-wait-cleared", "case-withdrawn"
         ]},
         "case_id": {"oneOf": [{"$ref": "#/$defs/case_id"}, {"type": "null"}]},
         "spec_version": {"$ref": "#/$defs/sha256", "description": "The spec_artifacts.cases_hash in force when the fact was written."},
@@ -82,7 +83,10 @@
         {"properties": {"kind": {"const": "ack-miss-open-refused"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/ack-miss-open-refused"}}},
         {"properties": {"kind": {"const": "action-requested"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/action-requested"}}},
         {"properties": {"kind": {"const": "action-completed"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/action-completed"}}},
-        {"properties": {"kind": {"const": "work-recorded"}, "case_id": {"type": "null"}, "payload": {"$ref": "#/$defs/work-recorded"}}}
+        {"properties": {"kind": {"const": "work-recorded"}, "case_id": {"type": "null"}, "payload": {"$ref": "#/$defs/work-recorded"}}},
+        {"properties": {"kind": {"const": "case-wait-recorded"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/case-wait-recorded"}}},
+        {"properties": {"kind": {"const": "case-wait-cleared"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/case-wait-cleared"}}},
+        {"properties": {"kind": {"const": "case-withdrawn"}, "case_id": {"$ref": "#/$defs/case_id"}, "payload": {"$ref": "#/$defs/case-withdrawn"}}}
       ]
     },
 
@@ -468,6 +472,59 @@
         "started_at": {"$ref": "#/$defs/text"},
         "ended_at": {"$ref": "#/$defs/text"},
         "evidence": {"$ref": "#/$defs/workEvidence"}
+      }
+    },
+    "waitTarget": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "case_id"],
+          "properties": {
+            "kind": {"const": "case"},
+            "case_id": {"$ref": "#/$defs/case_id"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "check", "args"],
+          "properties": {
+            "kind": {"const": "check"},
+            "check": {"$ref": "#/$defs/namespaced_or_name"},
+            "args": {"$ref": "#/$defs/data"}
+          }
+        }
+      ]
+    },
+    "case-wait-recorded": {
+      "description": "A seat declared that an open case waits on one or more open cases or observed checks.",
+      "type": "object", "additionalProperties": false,
+      "required": ["case_id", "by_seat", "by_role", "targets"],
+      "properties": {
+        "case_id": {"$ref": "#/$defs/case_id"},
+        "by_seat": {"$ref": "#/$defs/seat_id"},
+        "by_role": {"$ref": "#/$defs/name"},
+        "targets": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/waitTarget"}},
+        "reason": {"$ref": "#/$defs/text"}
+      }
+    },
+    "case-wait-cleared": {
+      "description": "An open case's active wait cleared because its targets settled, a new wait replaced it, or the case took a step.",
+      "type": "object", "additionalProperties": false,
+      "required": ["case_id", "cause"],
+      "properties": {
+        "case_id": {"$ref": "#/$defs/case_id"},
+        "cause": {"enum": ["settled", "replaced", "step-taken"]}
+      }
+    },
+    "case-withdrawn": {
+      "description": "An authorized seat withdrew an open case under the protocol's withdraw rules, before its cleanup effects, descendant cancellations, and case-cancelled.",
+      "type": "object", "additionalProperties": false,
+      "required": ["case_id", "by_seat", "by_role", "reason"],
+      "properties": {
+        "case_id": {"$ref": "#/$defs/case_id"},
+        "by_seat": {"$ref": "#/$defs/seat_id"},
+        "by_role": {"$ref": "#/$defs/name"},
+        "reason": {"$ref": "#/$defs/text"}
       }
     }
   }

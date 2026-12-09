@@ -701,52 +701,23 @@ fn write_case_moved(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
 }
 
 fn write_delivery_fields(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
-    match fact {
-        Fact::MessageDelivered(delivery) => {
-            map.insert("case_id".to_owned(), s(delivery.case_id().as_str()));
-            map.insert("message".to_owned(), s(delivery.message().as_str()));
-            map.insert("seat_id".to_owned(), s(delivery.seat_id().as_str()));
-            map.insert("attempt".to_owned(), encode_attempt(delivery.attempt()));
-        }
-        Fact::MessageWithheld {
-            case_id,
-            message,
-            seat_id,
-            attempt,
-            reason,
-        } => {
-            map.insert("case_id".to_owned(), s(case_id.as_str()));
-            map.insert("message".to_owned(), s(message.as_str()));
-            map.insert("seat_id".to_owned(), s(seat_id.as_str()));
-            map.insert("attempt".to_owned(), encode_attempt(*attempt));
-            map.insert("reason".to_owned(), s(reason.as_str()));
-        }
-        Fact::SpecAdopted { .. }
-        | Fact::RulesAdopted { .. }
-        | Fact::CaseMoved { .. }
-        | Fact::CaseOpened { .. }
-        | Fact::ClockAdvanced { .. }
-        | Fact::MessageRead { .. }
-        | Fact::MessageAcked { .. }
-        | Fact::AckMissed { .. }
-        | Fact::AckMissOpenRefused { .. }
-        | Fact::SeatBound { .. }
-        | Fact::SeatClosed { .. }
-        | Fact::RoleAvailabilityChanged { .. }
-        | Fact::AnswerRecorded { .. }
-        | Fact::AuthorizationRecorded { .. }
-        | Fact::MessageRecorded { .. }
-        | Fact::CaseDataRecorded { .. }
-        | Fact::BoundLimitReached { .. }
-        | Fact::BoundResolved { .. }
-        | Fact::CheckObserved { .. }
-        | Fact::StepTaken { .. }
-        | Fact::CaseClosed { .. }
-        | Fact::CaseCancelled { .. }
-        | Fact::ChildEnded { .. }
-        | Fact::ExtensionObserved(_)
-        | Fact::ActionRequested { .. }
-        | Fact::ActionCompleted { .. }
-        | Fact::WorkRecorded { .. } => {}
+    if let Fact::MessageDelivered(delivery) = fact {
+        map.insert("case_id".to_owned(), s(delivery.case_id().as_str()));
+        map.insert("message".to_owned(), s(delivery.message().as_str()));
+        map.insert("seat_id".to_owned(), s(delivery.seat_id().as_str()));
+        map.insert("attempt".to_owned(), encode_attempt(delivery.attempt()));
+    } else if let Fact::MessageWithheld {
+        case_id,
+        message,
+        seat_id,
+        attempt,
+        reason,
+    } = fact
+    {
+        map.insert("case_id".to_owned(), s(case_id.as_str()));
+        map.insert("message".to_owned(), s(message.as_str()));
+        map.insert("seat_id".to_owned(), s(seat_id.as_str()));
+        map.insert("attempt".to_owned(), encode_attempt(*attempt));
+        map.insert("reason".to_owned(), s(reason.as_str()));
     }
 }

@@ -431,7 +431,7 @@ fn case_waits_on(
     role: &RoleName,
     (validators, evaluators): Seams<'_>,
 ) -> bool {
-    if rec.snapshot.phase != CasePhase::Open {
+    if rec.snapshot.phase != CasePhase::Open || rec.active_wait.is_some() {
         return false;
     }
     if let Some(pb) = &rec.pending_bound {

@@ -12,7 +12,14 @@ import type {
   MissArgInput,
 } from "./pieces.js";
 import { isValidActionId } from "./pieces.js";
-import type { AnyProtocol, BindingFieldOf, Effect, Need, ProtocolDataInput } from "./protocol.js";
+import type {
+  AnyProtocol,
+  BindingFieldOf,
+  Effect,
+  Need,
+  ProtocolDataInput,
+  ProtocolWithdraw,
+} from "./protocol.js";
 import type {
   AnyContract,
   AnyFieldSchemaEntry,
@@ -58,6 +65,7 @@ import type {
   TelarSpecV1,
   TypeSchema,
   ViewPolicyDecl,
+  WithdrawDecl,
 } from "./types.js";
 import {
   assertJsonValue,
@@ -1207,6 +1215,11 @@ function lowerProtocol(ctx: CompileCtx, p: AnyProtocol): ProtocolDecl {
     fail(`${ppath}.steps`, "protocol must declare at least one step");
   }
 
+  const withdraw =
+    p.withdraw !== undefined
+      ? lowerWithdraw(ctx, p.withdraw, stateSet, finalSet, caseFields, `${ppath}.withdraw`)
+      : undefined;
+
   return {
     states: [...p.states],
     start: p.start,
@@ -1234,6 +1247,104 @@ function lowerProtocol(ctx: CompileCtx, p: AnyProtocol): ProtocolDecl {
       ? { upcaster: checkUpcasterId(p.upcaster, `${ppath}.upcaster`) }
       : {}),
     steps: [firstStep, ...restSteps],
+    ...(withdraw !== undefined ? { withdraw } : {}),
+  };
+}
+
+function checkWithdrawArg(arg: ArgValue, argPath: string): void {
+  if ("$answer" in arg) {
+    fail(argPath, "withdraw.then does not allow $answer references");
+  }
+}
+
+function rejectAnswerRefs(effect: EffectDecl, path: string): void {
+  if (effect.kind === "record-data") {
+    if ("fromAnswerField" in effect) {
+      fail(`${path}.fromAnswerField`, "withdraw.then does not allow $answer references");
+    }
+    if ("value" in effect) checkWithdrawArg(effect.value, `${path}.value`);
+    if ("valueMap" in effect) {
+      for (const [k, v] of Object.entries(effect.valueMap)) {
+        checkWithdrawArg(v, `${path}.valueMap.${k}`);
+      }
+    }
+  } else if (effect.kind === "emit-message" && effect.payloadMap !== undefined) {
+    for (const [k, v] of Object.entries(effect.payloadMap)) {
+      checkWithdrawArg(v, `${path}.payloadMap.${k}`);
+    }
+  } else if (effect.kind === "call-action") {
+    for (const [k, v] of Object.entries(effect.args)) checkWithdrawArg(v, `${path}.args.${k}`);
+  }
+}
+
+function lowerWithdraw(
+  ctx: CompileCtx,
+  w: ProtocolWithdraw,
+  stateSet: ReadonlySet<string>,
+  finalSet: ReadonlySet<string>,
+  caseFields: ReadonlySet<string>,
+  wpath: string,
+): WithdrawDecl {
+  const seenRoles = new Set<string>();
+  const roleNames: string[] = [];
+  for (const [i, r] of w.roles.entries()) {
+    if (r === undefined) {
+      fail(`${wpath}.roles`, "withdraw roles must not be empty");
+    }
+    if (!ctx.roleNames.has(r.name)) {
+      fail(`${wpath}.roles[${String(i)}]`, `unknown role ${JSON.stringify(r.name)}`);
+    }
+    if (seenRoles.has(r.name)) {
+      fail(`${wpath}.roles[${String(i)}]`, `duplicate withdraw role ${JSON.stringify(r.name)}`);
+    }
+    seenRoles.add(r.name);
+    roleNames.push(r.name);
+  }
+  const [firstRole, ...restRoles] = roleNames;
+  if (firstRole === undefined) {
+    fail(`${wpath}.roles`, "withdraw roles must not be empty");
+  }
+  let states: NonEmpty<string> | undefined;
+  if (w.states !== undefined) {
+    const seenStates = new Set<string>();
+    const list: string[] = [];
+    for (const [i, st] of w.states.entries()) {
+      if (st === undefined) {
+        fail(`${wpath}.states`, "withdraw states must not be empty when present");
+      }
+      const spath = `${wpath}.states[${String(i)}]`;
+      if (!stateSet.has(st)) fail(spath, `unknown withdraw state ${JSON.stringify(st)}`);
+      if (seenStates.has(st)) fail(spath, `duplicate withdraw state ${JSON.stringify(st)}`);
+      if (finalSet.has(st)) fail(spath, `withdraw state ${JSON.stringify(st)} cannot be final`);
+      seenStates.add(st);
+      list.push(st);
+    }
+    const [firstState, ...restStates] = list;
+    if (firstState === undefined) {
+      fail(`${wpath}.states`, "withdraw states must not be empty when present");
+    }
+    states = [firstState, ...restStates];
+  }
+  if (w.guide !== undefined) {
+    validateTemplate(w.guide, caseFields, `${wpath}.guide`);
+  }
+  const thenEffects = w.then.map((e, ei) => {
+    const epath = `${wpath}.then[${String(ei)}]`;
+    if (e.kind === "open-child-effect") {
+      fail(epath, "withdraw.then does not allow open-child");
+    }
+    if (e.kind === "cancel-children-effect") {
+      fail(epath, "withdraw.then does not allow cancel-children");
+    }
+    const lowered = lowerEffect(ctx, e, epath);
+    rejectAnswerRefs(lowered, epath);
+    return lowered;
+  });
+  return {
+    roles: [firstRole, ...restRoles],
+    ...(states !== undefined ? { states } : {}),
+    [THEN]: thenEffects,
+    ...(w.guide !== undefined ? { guide: w.guide } : {}),
   };
 }
 

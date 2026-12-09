@@ -365,7 +365,10 @@ pub(super) fn apply_t5a_fact(
         | Fact::AckMissOpenRefused { .. }
         | Fact::SpecAdopted { .. }
         | Fact::CaseMoved { .. }
-        | Fact::RulesAdopted { .. } => Ok(()),
+        | Fact::RulesAdopted { .. }
+        | Fact::CaseWaitRecorded { .. }
+        | Fact::CaseWaitCleared { .. }
+        | Fact::CaseWithdrawn { .. } => Ok(()),
     }
 }
 

@@ -33,6 +33,9 @@ import {
   type StepBindingDescriptor,
   type StepExpect,
   type TelarScenarioV1,
+  type WaitInput,
+  type WaitTargetInput,
+  type WithdrawInput,
   type WorldConfig,
   type SourceNames,
   type WorldEventInput,
@@ -333,6 +336,8 @@ function defaultStepIdBase(input: Rec): string {
   if (kind === "message") return `message-${slug(input["case"])}-${slug(input["messageKind"])}`;
   if (kind === "read") return `read-${slug(input["seat"])}-${slug(input["message"])}`;
   if (kind === "cancel") return `cancel-${slug(input["case"])}`;
+  if (kind === "wait") return `wait-${slug(input["case"])}`;
+  if (kind === "withdraw") return `withdraw-${slug(input["case"])}`;
   if (kind === "adopt") return "adopt-spec";
   if (kind === "world-event") {
     const ev = isRec(input["event"]) ? input["event"] : undefined;
@@ -526,6 +531,17 @@ function worldEventWire(event: WorldEventInput): Rec {
     };
   }
   return { kind: "world-event", event: { kind: "source", instance: event.instance } };
+}
+
+function waitTargetWire(target: WaitTargetInput): Rec {
+  if (target.kind === "case") {
+    return { kind: "case", case: refAlias(target.case) };
+  }
+  return {
+    kind: "check",
+    check: resolveCheck(target.check),
+    args: target.args ?? {},
+  };
 }
 
 function clockWire(input: ClockInput): Rec {
@@ -747,6 +763,29 @@ function createBuilder(state: BuilderState): ScenarioBuilder<StrRec, StrRec, Str
     cancel(input: CancelInput, options?: RawStepOptions) {
       return pushStep(
         { kind: "cancel", case: refAlias(input.case), reason: input.reason },
+        options,
+      );
+    },
+    wait(input: WaitInput, options?: RawStepOptions) {
+      return pushStep(
+        omitUndef({
+          kind: "wait",
+          case: refAlias(input.case),
+          seat: refAlias(input.seat),
+          targets: input.targets.map(waitTargetWire),
+          reason: input.reason,
+        }),
+        options,
+      );
+    },
+    withdraw(input: WithdrawInput, options?: RawStepOptions) {
+      return pushStep(
+        omitUndef({
+          kind: "withdraw",
+          case: refAlias(input.case),
+          seat: refAlias(input.seat),
+          reason: input.reason,
+        }),
         options,
       );
     },

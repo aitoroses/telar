@@ -348,6 +348,8 @@ fn preflight_step(
         | ScenarioInput::ClockAt(_)
         | ScenarioInput::ClockAdvanceMs(_)
         | ScenarioInput::Cancel { .. }
+        | ScenarioInput::Wait { .. }
+        | ScenarioInput::Withdraw { .. }
         | ScenarioInput::Adopt { .. }
         | ScenarioInput::SourcePoll { .. } => {}
     }

@@ -26,6 +26,7 @@ mod restage;
 mod rule_version;
 mod steps;
 mod table_apply;
+mod wait_withdraw;
 
 pub use self::admission::{Admission, Candidate};
 pub use self::adoption::AdoptionPlan;
@@ -51,6 +52,7 @@ pub use self::refusal::Refusal;
 pub use self::replay::{
     ReplayedWorld, replay_from_store, replay_from_store_with, replay_view_from_store_with,
 };
+pub use self::wait_withdraw::ActiveWait;
 
 use self::delivery::{PendingDelivery, RecordedMessage};
 use self::effects::PendingEffect;
@@ -63,7 +65,7 @@ use crate::protocol::{
 use crate::seat::{SeatId, SeatLabels, SeatRecord, SeatingCase};
 use crate::trail::{
     AnswerShape, ChildEndOutcome, Evidence, ExtensionObservation, Fact, SourceEvent, StepIndex,
-    StoreError, TrailError,
+    StoreError, TrailError, WaitClearCause,
 };
 use crate::world::CheckEvaluator;
 use core::cmp::Ordering;
@@ -449,6 +451,10 @@ pub enum ReplayError {
     MissingMissEffect { batch_id: String },
     #[error("batch {batch_id} differs from what live staging writes at entry {index}")]
     RestageMismatch { batch_id: String, index: usize },
+    #[error("invalid wait on {case_id}: {reason}")]
+    InvalidWait { case_id: String, reason: String },
+    #[error("invalid withdraw on {case_id}: {reason}")]
+    InvalidWithdraw { case_id: String, reason: String },
 }
 
 pub(super) enum CheckArgProblem {
@@ -541,6 +547,7 @@ pub(super) struct CaseRecord {
     pub children: BTreeSet<CaseId>,
     pub messages: Vec<RecordedMessage>,
     pub lineage: Vec<(ProtocolName, CaseId)>,
+    pub active_wait: Option<ActiveWait>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -598,6 +605,7 @@ impl CaseRecord {
             children: BTreeSet::new(),
             messages: Vec::new(),
             lineage,
+            active_wait: None,
         }
     }
 
@@ -625,6 +633,9 @@ pub(super) struct CaseTable {
     pub pending_effects: VecDeque<PendingEffect>,
     pub pending_actions: BTreeMap<FactId, PendingAction>,
     pub pending_aborts: BTreeMap<CaseId, NonEmptyString>,
+    pub pending_withdraws: BTreeMap<CaseId, NonEmptyString>,
+    pub pending_wait_clears: BTreeMap<CaseId, WaitClearCause>,
+    pub pending_wait_replace: BTreeSet<CaseId>,
     pub pending_child_ended: BTreeMap<CaseId, PendingChildEnd>,
     pub pending_deliveries: VecDeque<PendingDelivery>,
     pub pending_hook_observation: Option<ExtensionObservation>,

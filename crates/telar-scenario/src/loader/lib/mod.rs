@@ -4,9 +4,9 @@ mod types;
 pub use self::types::{
     ActionStub, AwaitedCheckExpect, CountExpect, DebtExpect, FieldProblemExpect,
     InstructionFieldExpect, InstructionsExpect, LoadedScenario, NetworkStub, ProcessStub,
-    ResultExpect, RoleDebts, ScenarioInput, ScenarioSeatBinding, ScenarioStep, ScenarioWorld,
-    ScriptedSeatReply, SeatDebtExpect, StepBind, StepExpect, TrailExpect, TrailScope,
-    UnsupportedNotice, ValidationIssue, ViewExpect, WorldExpect,
+    ResultExpect, RoleDebts, ScenarioInput, ScenarioSeatBinding, ScenarioStep, ScenarioWaitTarget,
+    ScenarioWorld, ScriptedSeatReply, SeatDebtExpect, StepBind, StepExpect, TrailExpect,
+    TrailScope, UnsupportedNotice, ValidationIssue, ViewExpect, WorldExpect,
 };
 
 use self::steps::{extract_data_map, join, parse_live_input, parse_steps};

@@ -361,6 +361,7 @@ fn stage_step_and_close(
     };
     writer.stage(staged, "step", moved)?;
     writer.drain_pending_effects(staged)?;
+    writer.drain_pending_wait_clears(staged)?;
     if proto.is_final(&step.to) {
         writer.close_case_and_notify(staged, case_id, step.to.clone())?;
     }
