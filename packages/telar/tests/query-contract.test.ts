@@ -5,6 +5,7 @@ import {
   admitView,
   defineView,
   guide,
+  viewMeta,
   type StandardSchema,
   type View,
   type ViewArg,
@@ -146,7 +147,8 @@ describe("checkView", () => {
     expect(broken({ args: { kind: { schema: anything } } })).toEqual(["args"]);
     expect(broken({ show: ["n"] })).toEqual(["admit"]);
     expect(broken({ match: ["n"] })).toEqual(["admit"]);
-    expect(broken({ examples: ["ls -la"] })).toEqual(["admit"]);
+    expect(broken({ examples: ["telar query facts-of-kind\u0085case-data-recorded"] })).toEqual([]);
+    expect(broken({ examples: ["ls -la"] })).toEqual([]);
     expect(broken({ next: ["telar case <missing>"] })).toEqual(["admit"]);
     expect(broken({ columns: { kind: "id" } })).toEqual(["admit", "rows"]);
     expect(rules(checkView(factsOfKind, { ...fakeFixture, rows: [] }))).toEqual(["rows"]);
@@ -155,7 +157,7 @@ describe("checkView", () => {
     ).toBeGreaterThan(0);
   });
 
-  it("checks structural example prefixes and row schema field coverage in admitView", () => {
+  it("defers example parsing to the CLI and checks row schema field coverage in admitView", () => {
     const eventRow = {
       "~standard": {
         version: 1 as const,
@@ -176,11 +178,13 @@ describe("checkView", () => {
       examples: [
         'telar query events "case-opened" --match "" --json',
         "telar query events case-opened --limit 9007199254740992 --json",
+        "telar query events case-opened\u0085--json",
       ],
     });
     expect(admitView(withTime)).toEqual([]);
-    expect(admitView({ ...withTime, examples: ['telar query events "unclosed'] })).not.toEqual([]);
-    expect(admitView({ ...withTime, examples: ["ls -la"] })).not.toEqual([]);
+    expect(viewMeta(withTime).examples).toContain("telar query events case-opened\u0085--json");
+    expect(admitView({ ...withTime, examples: ['telar query events "unclosed'] })).toEqual([]);
+    expect(admitView({ ...withTime, examples: ["ls -la"] })).toEqual([]);
     expect(
       admitView({
         ...withTime,
