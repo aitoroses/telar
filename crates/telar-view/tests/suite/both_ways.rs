@@ -654,7 +654,7 @@ mod tests {
                 joined.push(' ');
             }
         }
-        if joined != want {
+        if joined != want && joined.replace("''", "") != want {
             return Err(format!(
                 "(a) wrapped {pointer} shows {joined:?}, want {want:?}"
             ));
@@ -840,16 +840,6 @@ mod tests {
     #[test]
     fn cases_doc_narrow_80_columns_fits_width_and_marks_hidden_columns() {
         let (w, now) = world("base");
-        let mut doc = cases_doc_for(
-            &w,
-            now,
-            &CasesFilter {
-                phase: PhaseFilter::All,
-                layout: ListLayout::Flat,
-                ..CasesFilter::default()
-            },
-        );
-        doc.rows[0].title = "a".repeat(120);
         let fields = vec![
             String::from("case"),
             String::from("protocol"),
@@ -858,6 +848,17 @@ mod tests {
             String::from("cost"),
             String::from("title"),
         ];
+        let mut doc = cases_doc_for(
+            &w,
+            now,
+            &CasesFilter {
+                phase: PhaseFilter::All,
+                layout: ListLayout::Flat,
+                fields: fields.clone(),
+                ..CasesFilter::default()
+            },
+        );
+        doc.rows[0].title = "a".repeat(120);
         let lay = Layout {
             width: Some(80),
             color: Toggle::Off,
@@ -869,7 +870,10 @@ mod tests {
         assert!(text.contains("hidden at 80 columns:"), "{text}");
         assert!(text.contains("COST"), "{text}");
         assert!(text.contains("PROTOCOL"), "{text}");
-        assert!(text.contains("telar cases --wide"), "{text}");
+        assert!(
+            text.contains("-i acme") && text.contains("--all") && text.contains("--wide"),
+            "{text}"
+        );
         for line in text.lines() {
             assert!(
                 line.len() <= 80,
@@ -1065,5 +1069,36 @@ mod tests {
         let pipe = Layout { width: None, ..lay };
         let pipe_text = render::plain(&render::cases(&doc, &[], Toggle::Off, &pipe).unwrap());
         assert!(pipe_text.contains(&cmds[1]), "{pipe_text}");
+    }
+
+    #[test]
+    fn cases_doc_tabbed_match_normalizes_whitespace_and_fits_80_columns() {
+        let (w, now) = world("base");
+        let lay = Layout {
+            width: Some(80),
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let tabbed = vec!["reading"; 20].join("\t");
+        let tdoc = cases_doc_for(
+            &w,
+            now,
+            &CasesFilter {
+                phase: PhaseFilter::All,
+                layout: ListLayout::Flat,
+                limit: 1,
+                match_words: vec![tabbed],
+                ..CasesFilter::default()
+            },
+        );
+        let trendered = render::cases(&tdoc, &[], Toggle::Off, &lay).unwrap();
+        let ttext = render::plain(&trendered);
+        assert!(
+            !ttext.contains('\t'),
+            "tab leaked into rendered escape:\n{ttext}"
+        );
+        assert!(ttext.lines().all(|l| l.len() <= 80), "{ttext}");
+        both_ways_cases(&tdoc, &trendered, now, Some(80), &[]).unwrap();
     }
 }

@@ -220,6 +220,7 @@ pub struct CasesDoc {
     pub rows: Vec<CasesRow>,
     pub folded: Vec<FoldedChildren>,
     pub overflow: Option<OverflowMarker>,
+    pub wide_command: String,
     pub skipped: Vec<SkippedInstance>,
     #[serde(skip)]
     pub known_fields: BTreeSet<String>,
@@ -249,6 +250,7 @@ impl CasesDoc {
         "/rows/*/cost/sharedTurns",
         "/folded/*/parent",
         "/overflow/hidden",
+        "/wideCommand",
     ];
     pub const LABELS: &'static [&'static str] = &[
         "INSTANCE",
@@ -279,7 +281,6 @@ impl CasesDoc {
         "hidden at",
         "columns:",
         "titles cut",
-        "telar cases --wide",
         "No matching cases.",
         "Skipped:",
         "unknown",

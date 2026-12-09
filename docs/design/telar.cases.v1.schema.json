@@ -16,6 +16,7 @@
     "rows",
     "folded",
     "overflow",
+    "wideCommand",
     "skipped"
   ],
   "properties": {
@@ -131,6 +132,10 @@
         },
         { "type": "null" }
       ]
+    },
+    "wideCommand": {
+      "description": "Runnable telar cases command preserving instance and active filters with --wide.",
+      "$ref": "#/$defs/nonEmptyString"
     },
     "skipped": {
       "type": "array",

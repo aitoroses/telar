@@ -41,6 +41,7 @@ pub struct CasesFilter {
     pub limit: usize,
     pub layout: ListLayout,
     pub match_words: Vec<String>,
+    pub fields: Vec<String>,
 }
 
 impl Default for CasesFilter {
@@ -56,6 +57,7 @@ impl Default for CasesFilter {
             limit: 50,
             layout: ListLayout::Tree,
             match_words: Vec::new(),
+            fields: Vec::new(),
         }
     }
 }
@@ -133,6 +135,7 @@ pub fn cases(inputs: &CasesInputs<'_>, filter: &CasesFilter) -> Result<CasesDoc,
         .then(|| inputs.instances.first().map(|i| i.instance.clone()))
         .flatten();
     let overflow = apply_limit(inputs, &mut slots, &mut folded, filter, instance.as_deref());
+    let wide_command = wide_cmd(filter, instance.as_deref());
     let rows = build_rows(inputs, &slots, &all_timings);
     let instances = instance_counts(inputs.scope, &rows);
     Ok(CasesDoc {
@@ -146,6 +149,7 @@ pub fn cases(inputs: &CasesInputs<'_>, filter: &CasesFilter) -> Result<CasesDoc,
         rows,
         folded,
         overflow,
+        wide_command,
         skipped: inputs.skipped.clone(),
         known_fields: vocab.fields,
     })
@@ -718,7 +722,7 @@ fn shell_q(raw: &str) -> String {
     }
 }
 
-fn overflow_cmd(filter: &CasesFilter, single_inst: Option<&str>) -> String {
+fn base_cmd(filter: &CasesFilter, single_inst: Option<&str>) -> Vec<String> {
     let mut parts = vec![String::from("telar cases")];
     if let Some(inst) = single_inst {
         parts.push(format!("-i {}", shell_q(inst)));
@@ -748,9 +752,26 @@ fn overflow_cmd(filter: &CasesFilter, single_inst: Option<&str>) -> String {
         parts.push(String::from("--flat"));
     }
     for m in &filter.match_words {
-        parts.push(format!("--match {}", shell_q(m)));
+        let norm = m.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !norm.is_empty() {
+            parts.push(format!("--match {}", shell_q(&norm)));
+        }
     }
+    if !filter.fields.is_empty() {
+        parts.push(format!("--fields {}", shell_q(&filter.fields.join(","))));
+    }
+    parts
+}
+
+fn overflow_cmd(filter: &CasesFilter, single_inst: Option<&str>) -> String {
+    let mut parts = base_cmd(filter, single_inst);
     parts.push(String::from("--limit 0"));
+    parts.join(" ")
+}
+
+fn wide_cmd(filter: &CasesFilter, single_inst: Option<&str>) -> String {
+    let mut parts = base_cmd(filter, single_inst);
+    parts.push(String::from("--wide"));
     parts.join(" ")
 }
 

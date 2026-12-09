@@ -71,6 +71,7 @@ pub(super) fn from_verb(verb: Verb) -> Option<CasesCmd> {
             limit,
             layout,
             match_words,
+            fields: fields.clone(),
         },
         since_raw: since,
         fields,

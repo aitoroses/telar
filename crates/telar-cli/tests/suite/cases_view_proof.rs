@@ -374,4 +374,93 @@ sys.exit(p.wait())
             "{replay_out}"
         );
     }
+
+    #[test]
+    fn cases_80_column_wide_footer_replays_instance_and_filters() {
+        let (home, outside) = two_instances("cases-cli-wide-footer");
+        let bin_dir = home.root.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        symlink(env!("CARGO_BIN_EXE_telar"), bin_dir.join("telar")).unwrap();
+        let fields = "case,protocol,state,phase,openedAt,stateSince,age,cost,title";
+        let args = [
+            "-i", "fixture", "cases", "--all", "--state", "open", "--fields", fields, "--color",
+            "never",
+        ];
+        let text = run_pty_80(&home, &outside, &args);
+        assert!(text.lines().all(|l| l.len() <= 80), "{text}");
+        assert!(text.contains("hidden at 80 columns:"), "{text}");
+        let footer: Vec<&str> = text
+            .lines()
+            .skip_while(|l| !l.contains("hidden at 80 columns:"))
+            .collect();
+        let joined = footer
+            .first()
+            .and_then(|l| l.split_once("telar cases"))
+            .map_or_else(
+                || {
+                    footer
+                        .iter()
+                        .skip(1)
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                },
+                |(_, rest)| format!("telar cases{rest}"),
+            );
+        assert!(
+            joined.contains("-i fixture")
+                && joined.contains("--state open")
+                && joined.contains("--wide"),
+            "wide footer dropped instance/filters:\n{text}"
+        );
+        let replay_out = run_shell_escape(&home, &outside, &bin_dir, &joined);
+        assert!(
+            replay_out.contains("COST")
+                && replay_out.contains("PROTOCOL")
+                && replay_out.contains("c-000001")
+                && !replay_out.contains("c-000002")
+                && !replay_out.contains("beta/"),
+            "{replay_out}"
+        );
+    }
+
+    #[test]
+    fn cases_80_column_tabbed_match_escape_fits_and_runs() {
+        let (home, outside) = two_instances("cases-cli-tab-match");
+        let bin_dir = home.root.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        symlink(env!("CARGO_BIN_EXE_telar"), bin_dir.join("telar")).unwrap();
+        let tabbed = vec!["reading"; 13].join("\t");
+        let args = [
+            "-i",
+            "fixture",
+            "cases",
+            "--all",
+            "--flat",
+            "--protocol",
+            "reading",
+            "--limit",
+            "1",
+            "--match",
+            &tabbed,
+            "--color",
+            "never",
+        ];
+        let text = run_pty_80(&home, &outside, &args);
+        assert!(!text.contains('\t'), "literal tab in output:\n{text}");
+        assert!(text.lines().all(|l| l.len() <= 80), "{text}");
+        let escape = text
+            .lines()
+            .skip_while(|l| !l.starts_with('…'))
+            .skip(1)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let replay_out = run_shell_escape(&home, &outside, &bin_dir, &escape);
+        assert!(
+            replay_out.contains("c-000002")
+                && replay_out.contains("c-000003")
+                && !replay_out.contains("beta/"),
+            "{replay_out}"
+        );
+    }
 }

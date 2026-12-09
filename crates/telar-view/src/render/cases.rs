@@ -751,7 +751,8 @@ fn push_hidden_footer(ctx: &mut RenderCtx<'_>, w: usize) {
         }
         left.push(Span::label("titles cut"));
     }
-    push_split_command(ctx, left, Span::label("telar cases --wide"));
+    let cmd = val_span(&ctx.val, "/wideCommand", Style::Dim, ctx.now);
+    push_split_command(ctx, left, cmd);
 }
 
 fn format_span_row(cells: &[Line], widths: &[usize]) -> Line {
