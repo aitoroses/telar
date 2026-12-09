@@ -124,7 +124,7 @@ check_shared_release() {
 }
 
 check_workflow_prs() {
-  local ci="$dir/ci.yml" shared_file="$dir/release-pr.yml" release_file="$dir/release.yml"
+  local ci="$dir/ci.yml" shared_file="$dir/release-pr.yml" release_file="$dir/release.yml" wf
   if [ -e "$shared_file" ] && ! yq -o=json -I=0 '.' "$shared_file" |
     jq -e --arg cond "$merge_step_if" '[.jobs[] | select(has("if") | not) | .steps[]? | select(.name == "Merge green workflow-opened PRs" and .if == $cond) | (.run // "") | select(test("gh pr merge") and test("auto/") and test("--event workflow_dispatch") and test("gh workflow run ci\\.yml --repo \"\\$GITHUB_REPOSITORY\" --ref main"))] | length == 1' >/dev/null; then
     fail "${shared_file#"$repo_root"/}" "keep one step 'Merge green workflow-opened PRs', in a job with no if, with its if exactly $merge_step_if, that merges auto/ PRs on a green workflow_dispatch ci.yml run of their head and then dispatches ci.yml on main; workflow-opened PRs have no other merge path"
@@ -143,9 +143,17 @@ check_workflow_prs() {
   fi
   if [ -e "$repo_root/scripts/check-installation-compat.sh" ] && [ -e "$shared_file" ]; then
     if [ ! -e "$ci" ] || ! yq -o=json -I=0 '.' "$ci" |
-      jq -e '(.jobs["check-guild"] // null) as $job | $job != null and (($job | has("if")) | not) and (($job | has("continue-on-error")) | not) and ([$job.steps[]? | select(((.run // "") | test("scripts/check-installation-compat\\.sh")) and ((.run // "") | test("--github[[:space:]]+aitoroses/telar-guild")) and (has("continue-on-error") | not))] | length > 0)' >/dev/null; then
-      fail "${ci#"$repo_root"/}" "keep job check-guild in ci.yml running scripts/check-installation-compat.sh against --github aitoroses/telar-guild with no continue-on-error"
+      jq -e '(.jobs["check-guild"] // null) as $job | $job != null and (($job.name // "check-guild") == "check-guild") and (($job | has("if")) | not) and (($job | has("continue-on-error")) | not) and ([$job.steps[]? | select(((.run // "") | test("scripts/check-installation-compat\\.sh")) and ((.run // "") | test("--github[[:space:]]+aitoroses/telar-guild")) and ((.if // "") == "steps.affected.outputs.code == '\''true'\''") and (has("continue-on-error") | not))] | length > 0)' >/dev/null; then
+      fail "${ci#"$repo_root"/}" "keep job check-guild in ci.yml named check-guild running scripts/check-installation-compat.sh against --github aitoroses/telar-guild with if steps.affected.outputs.code == 'true' and no continue-on-error"
     fi
+    for wf in "$dir"/*.yml "$dir"/*.yaml; do
+      [ -e "$wf" ] || continue
+      [ "$wf" = "$ci" ] && continue
+      if yq -o=json -I=0 '.' "$wf" |
+        jq -e '[.jobs | to_entries[] | select((.value.name // .key) == "check-guild")] | length > 0' >/dev/null; then
+        fail "${wf#"$repo_root"/}" "only ci.yml may publish check name check-guild; give this job a distinct name (such as release-check-guild)"
+      fi
+    done
   fi
   if [ "${#pr_openers[@]}" -gt 0 ] && [ "${#release_callers[@]}" -eq 0 ]; then
     fail "${pr_openers[*]}" "opens a PR, but no workflow calls $shared, which merges it; call it from release.yml"

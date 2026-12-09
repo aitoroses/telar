@@ -71,9 +71,13 @@ expect fail "release.yml omits result check in major_compat" 'release.yml:.jobs.
 expect fail "release-pr.yml uses Search-backed gh pr list --state merged" 'release-pr.yml:(.jobs.release.steps[] | select(.id == "pending")).run = "gh pr list --repo \"$GITHUB_REPOSITORY\" --state merged --base main"' 'repos/$GITHUB_REPOSITORY/pulls'
 expect fail "release.yml uses Search-backed gh pr list --label" 'release.yml:(.jobs["check-guild"].steps[] | select(.id == "detect")).run = "gh pr list --repo \"$GITHUB_REPOSITORY\" --state open --base main --label '\''autorelease: pending'\''"' 'repos/$GITHUB_REPOSITORY/pulls'
 expect fail "ci.yml omits check-guild" 'ci.yml:del(.jobs["check-guild"])' 'keep job check-guild in ci.yml'
+expect fail "ci.yml check-guild renames check" 'ci.yml:.jobs["check-guild"].name = "other-check"' 'keep job check-guild in ci.yml'
 expect fail "ci.yml check-guild step sets continue-on-error" 'ci.yml:(.jobs["check-guild"].steps[] | select((.run // "") | test("check-installation-compat")))."continue-on-error" = true' 'keep job check-guild in ci.yml'
+expect fail "ci.yml check-guild step disabled by if false" 'ci.yml:(.jobs["check-guild"].steps[] | select((.run // "") | test("check-installation-compat"))).if = "false"' 'keep job check-guild in ci.yml'
 expect fail "ci.yml check-guild job sets continue-on-error" 'ci.yml:.jobs["check-guild"]."continue-on-error" = true' 'keep job check-guild in ci.yml'
 expect fail "ci.yml check-guild job disabled by if" 'ci.yml:.jobs["check-guild"].if = "${{ false }}"' 'keep job check-guild in ci.yml'
+expect fail "release.yml check-guild omits distinct name" 'release.yml:del(.jobs["check-guild"].name)' 'only ci.yml may publish check name check-guild'
+expect fail "release.yml check-guild duplicates check-guild name" 'release.yml:.jobs["check-guild"].name = "check-guild"' 'only ci.yml may publish check name check-guild'
 expect pass "a PR under auto/ with its ci.yml dispatch" "release-pr.yml:$(printf "$pr_step" 'gh pr create --head auto/x; gh workflow run ci.yml --ref auto/x')"
 
 guild_work="$work/guild-like"

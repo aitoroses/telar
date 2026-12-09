@@ -39,6 +39,7 @@ case "$1 $2" in
   "pr view")
     case "$(flag --json)" in
       headRefOid) cat "$state/head" ;;
+      headRefName,headRefOid) printf '%s\t%s\n' "$(read_or "$state/branch" release-please--branches--main--components--telar)" "$(cat "$state/head")" ;;
       mergeCommit) cat "$state/merged" ;;
       *) exit 2 ;;
     esac
@@ -53,7 +54,12 @@ case "$1 $2" in
       ci.yml)
         branch="$(flag --branch)"
         if [ "$branch" != main ]; then
-          runs="$(read_or "$state/runs.${branch//\//_}" '[]')"
+          commit="$(flag --commit)"
+          if [ -n "$commit" ] && [ -e "$state/runs.${branch//\//_}.$commit" ]; then
+            runs="$(cat "$state/runs.${branch//\//_}.$commit")"
+          else
+            runs="$(read_or "$state/runs.${branch//\//_}" '[]')"
+          fi
           if [ -n "$(flag --jq)" ]; then jq -r "$(flag --jq)" <<<"$runs"; else printf '%s\n' "$runs"; fi
           exit 0
         fi
@@ -261,6 +267,7 @@ merge="$work/release-merge.sh"
 chmod +x "$merge"
 pr_head=5555555555555555555555555555555555555555
 pr_merge=6666666666666666666666666666666666666666
+release_branch=release-please--branches--main--components--telar
 release_pr() {
   rm -rf "$state"
   mkdir "$state"
@@ -270,6 +277,8 @@ release_pr() {
   echo "$2" >"$state/manifest.$SHA"
   echo "$3" >"$state/manifest.$pr_head"
   echo "$6" >"$state/parent.$pr_head"
+  local default_runs='[{"status":"completed","conclusion":"success"}]'
+  printf '%s\n' "${7:-$default_runs}" >"$state/runs.${release_branch//\//_}.$pr_head"
   : >"$state/calls"
   : >"$work/summary"
   : >"$work/output"
@@ -325,13 +334,56 @@ release_pr "$SHA" 3.0.0 4.0.0 true "$SHA" "$old"
   fail "M4: a major release PR whose parent differs from assessed commit, want no commit to cut, got: $(cat "$work/output")"
 [ "$(cat "$work/summary")" = "release: #7 bumps major 3.0.0 -> 4.0.0 but compatibility check pinned $SHA (need main $SHA and PR parent $old); waits for re-check on $pr_head" ] ||
   fail "M4: summary: $(cat "$work/summary")"
-release_pr "$SHA" 3.0.0 4.0.0 true unchecked "$old"
+release_pr "$SHA" 3.0.0 4.0.0 true unchecked "$old" '[]'
 [ "$(calls)" = "merge 7 $pr_head" ] ||
-  fail "M5: caller omitting major_compat_sha (default unchecked), want a merge at its exact head, got: $(calls)"
+  fail "M5: caller omitting major_compat_sha (default unchecked), want a direct merge with no ci.yml run, got: $(calls)"
 [ "$(cat "$work/output")" = "commit=$pr_merge" ] ||
   fail "M5: unchecked caller major merge, want commit=$pr_merge, got: $(cat "$work/output")"
 [ -z "$(cat "$work/summary")" ] ||
   fail "M5: unchecked caller major merge, want no summary, got: $(cat "$work/summary")"
+
+release_pr "$SHA" 3.0.0 3.1.0 false "" "$SHA" '[]'
+[ "$(calls)" = "workflow run ci.yml --ref $release_branch" ] ||
+  fail "AL: release PR with no ci.yml run must dispatch ci.yml and not merge, got: $(calls)"
+[ -z "$(cat "$work/output")" ] ||
+  fail "AL: unmerged release PR must emit no commit, got: $(cat "$work/output")"
+[ "$(cat "$work/summary")" = "release: #7 waits for ci.yml on $pr_head; dispatched ci.yml on $release_branch" ] ||
+  fail "AL: summary: $(cat "$work/summary")"
+
+release_pr "$SHA" 3.0.0 3.1.0 false "" "$SHA" '[{"status":"in_progress","conclusion":""}]'
+[ -z "$(calls)" ] ||
+  fail "AM: release PR with in-progress ci.yml run must not dispatch again or merge, got: $(calls)"
+[ -z "$(cat "$work/output")" ] ||
+  fail "AM: unmerged release PR must emit no commit, got: $(cat "$work/output")"
+[ "$(cat "$work/summary")" = "release: #7 waits for green ci.yml on $pr_head (now: in_progress)" ] ||
+  fail "AM: summary: $(cat "$work/summary")"
+
+release_pr "$SHA" 3.0.0 3.1.0 false "" "$SHA" '[{"status":"completed","conclusion":"failure"}]'
+[ -z "$(calls)" ] ||
+  fail "AN: release PR with failed ci.yml run must not merge or duplicate dispatch, got: $(calls)"
+[ -z "$(cat "$work/output")" ] ||
+  fail "AN: unmerged release PR must emit no commit, got: $(cat "$work/output")"
+[ "$(cat "$work/summary")" = "release: #7 waits for green ci.yml on $pr_head (now: failure)" ] ||
+  fail "AN: summary: $(cat "$work/summary")"
+
+rm -rf "$state"
+mkdir "$state"
+echo "$SHA" >"$state/main"
+echo "$pr_head" >"$state/head"
+echo "$pr_merge" >"$state/merged"
+echo 3.0.0 >"$state/manifest.$SHA"
+echo 3.1.0 >"$state/manifest.$pr_head"
+echo "$SHA" >"$state/parent.$pr_head"
+printf '%s\n' '[{"status":"completed","conclusion":"success"}]' >"$state/runs.${release_branch//\//_}.$old"
+: >"$state/calls"
+: >"$work/summary"
+: >"$work/output"
+PENDING="" PR='{"number":7}' MAJOR_COMPAT=false MAJOR_COMPAT_SHA="" GITHUB_OUTPUT="$work/output" "$merge" ||
+  fail "AO: merge step stopped with exit $?"
+[ "$(calls)" = "workflow run ci.yml --ref $release_branch" ] ||
+  fail "AO: green ci.yml on stale head $old must not satisfy $pr_head, want ci.yml dispatch, got: $(calls)"
+[ -z "$(cat "$work/output")" ] ||
+  fail "AO: stale-head run must emit no commit, got: $(cat "$work/output")"
 
 rerun="$work/release-rerun.sh"
 {
@@ -456,6 +508,7 @@ echo 4.0.0 >"$state/manifest.$pr_merge"
 echo "$parent" >"$state/parent.$pr_head"
 echo "$next" >"$state/parent.$pr_merge"
 echo success >"$state/ci.$next"
+printf '%s\n' '[{"status":"completed","conclusion":"success"}]' >"$state/runs.${release_branch//\//_}.$pr_head"
 echo "$pr_merge" >"$state/pending"
 echo "refs/heads/release-cut/$old" >"$state/refs"
 printf 'echo %s >"%s/main"\n' "$next" "$state" >"$state/before.merge"
@@ -619,6 +672,7 @@ echo "$pr_merge" >"$state/merged"
 echo 3.0.0 >"$state/manifest.$parent"
 echo 3.1.0 >"$state/manifest.$pr_head"
 echo "$parent" >"$state/parent.$pr_head"
+printf '%s\n' '[{"status":"completed","conclusion":"success"}]' >"$state/runs.${release_branch//\//_}.$pr_head"
 printf '[{"number":5,"labels":[{"name":"other"}]},{"number":7,"labels":[{"name":"autorelease: pending"}]}]\n' >"$state/pulls.open.json"
 : >"$state/calls"
 : >"$work/summary"
