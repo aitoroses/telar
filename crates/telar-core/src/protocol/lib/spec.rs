@@ -10,7 +10,8 @@ use super::jcs::{ExactJson, parse_exact_json};
 use super::rules::RulesSpec;
 use super::schema::{DataMap, TypeSchema};
 use super::spec_protocol::{
-    AckDecl, BriefPiece, MessageDecl, ProtocolAdmission, ProtocolSpec, ViewPolicy,
+    AckDecl, BriefPiece, MessageDecl, ProtocolAdmission, ProtocolSpec, RoleProtocolBriefSpec,
+    ViewPolicy,
 };
 use super::template::{GuideTemplate, ParsedTemplate};
 use core::fmt;
@@ -317,6 +318,7 @@ struct CasesSpecBody {
     role_seat_labels: BTreeMap<RoleName, RoleSeatLabels>,
     role_guides: BTreeMap<RoleName, GuideTemplate>,
     role_briefs: BTreeMap<RoleName, Vec<BriefPiece>>,
+    role_protocol_briefs: BTreeMap<RoleName, BTreeMap<ProtocolName, RoleProtocolBriefSpec>>,
     checks: BTreeMap<CheckId, CheckDecl>,
     actions: BTreeMap<ActionId, ActionDecl>,
     messages: BTreeMap<MessageKindName, MessageDecl>,
@@ -335,6 +337,7 @@ pub(super) struct CasesSpecParts {
     pub role_seat_labels: BTreeMap<RoleName, RoleSeatLabels>,
     pub role_guides: BTreeMap<RoleName, GuideTemplate>,
     pub role_briefs: BTreeMap<RoleName, Vec<BriefPiece>>,
+    pub role_protocol_briefs: BTreeMap<RoleName, BTreeMap<ProtocolName, RoleProtocolBriefSpec>>,
     pub checks: BTreeMap<CheckId, CheckDecl>,
     pub actions: BTreeMap<ActionId, ActionDecl>,
     pub messages: BTreeMap<MessageKindName, MessageDecl>,
@@ -358,6 +361,7 @@ impl CasesSpec {
             role_seat_labels: parts.role_seat_labels,
             role_guides: parts.role_guides,
             role_briefs: parts.role_briefs,
+            role_protocol_briefs: parts.role_protocol_briefs,
             checks: parts.checks,
             actions: parts.actions,
             messages: parts.messages,
@@ -485,6 +489,22 @@ impl CasesSpec {
     #[must_use]
     pub fn role_briefs(&self) -> &BTreeMap<RoleName, Vec<BriefPiece>> {
         &self.body.role_briefs
+    }
+
+    #[must_use]
+    pub fn role_protocol_briefs(
+        &self,
+    ) -> &BTreeMap<RoleName, BTreeMap<ProtocolName, RoleProtocolBriefSpec>> {
+        &self.body.role_protocol_briefs
+    }
+
+    #[must_use]
+    pub fn role_protocol_brief(
+        &self,
+        role: &RoleName,
+        protocol: &ProtocolName,
+    ) -> Option<&RoleProtocolBriefSpec> {
+        self.body.role_protocol_briefs.get(role)?.get(protocol)
     }
 
     #[must_use]

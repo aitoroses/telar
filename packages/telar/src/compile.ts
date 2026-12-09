@@ -8,8 +8,11 @@ import type {
   AnyMessageKind,
   AnyRole,
   BoundSpecInput,
+  DisplaySectionInput,
   MissActionDef,
   MissArgInput,
+  RoleBriefMap,
+  SectionArgInput,
 } from "./pieces.js";
 import { isValidActionId } from "./pieces.js";
 import type {
@@ -18,6 +21,7 @@ import type {
   Effect,
   Need,
   ProtocolDataInput,
+  ProtocolDisplay,
   ProtocolWithdraw,
 } from "./protocol.js";
 import type {
@@ -35,6 +39,8 @@ import type {
   CheckDecl,
   CheckObserveDecl,
   ClassDecl,
+  DisplayDecl,
+  DisplaySectionDecl,
   EffectDecl,
   EngineManagedFieldPolicy,
   FilesGrantDecl,
@@ -55,9 +61,12 @@ import type {
   RootGrantDecl,
   Rec,
   RoleBindingDecl,
+  RoleBriefMapDecl,
   RoleDecl,
+  RoleProtocolBriefDecl,
   RosterDecl,
   SeatBindingDecl,
+  SectionArgDecl,
   SpecAckDecl,
   StepBoundDecl,
   StepDecl,
@@ -1152,6 +1161,8 @@ function lowerProtocol(ctx: CompileCtx, p: AnyProtocol): ProtocolDecl {
     validateTemplate(p.guide, caseFields, `${ppath}.guide`);
   }
   const brief = p.brief !== undefined ? validateBriefPieces(p.brief, `${ppath}.brief`) : undefined;
+  const display =
+    p.display !== undefined ? lowerDisplay(p.display, caseFields, `${ppath}.display`) : undefined;
 
   const roleViews: Record<string, ViewPolicyDecl> = {};
   for (const rv of p.roleViews) {
@@ -1278,6 +1289,7 @@ function lowerProtocol(ctx: CompileCtx, p: AnyProtocol): ProtocolDecl {
     ...(Object.keys(roleViews).length > 0 ? { roleViews } : {}),
     ...(brief !== undefined ? { brief } : {}),
     ...(Object.keys(roleBriefs).length > 0 ? { roleBriefs } : {}),
+    ...(display !== undefined ? { display } : {}),
     ...(p.guide !== undefined ? { guide: p.guide } : {}),
     children: childNames,
     ...(Object.keys(bounds).length > 0 ? { bounds } : {}),
@@ -1385,6 +1397,151 @@ function lowerWithdraw(
     [THEN]: thenEffects,
     ...(w.guide !== undefined ? { guide: w.guide } : {}),
   };
+}
+
+function lowerSectionArg(
+  arg: SectionArgInput,
+  caseFields: ReadonlySet<string>,
+  path: string,
+): SectionArgDecl {
+  if (arg === "$case" || arg === "$parent") {
+    return arg;
+  }
+  if (typeof arg === "object" && "kind" in arg && arg.kind === "field") {
+    if (!caseFields.has(arg.name)) {
+      fail(path, `unknown data field ${JSON.stringify(arg.name)}`);
+    }
+    return { $field: arg.name };
+  }
+  if (typeof arg === "object" && "$field" in arg && typeof arg.$field === "string") {
+    if (arg.$field.length === 0 || !caseFields.has(arg.$field)) {
+      fail(path, `unknown data field ${JSON.stringify(arg.$field)}`);
+    }
+    return { $field: arg.$field };
+  }
+  return fail(path, 'section arg must be "$case", "$parent", or { $field: "<name>" }');
+}
+
+function lowerDisplayFields(
+  fields: readonly (string | { readonly kind: "field"; readonly name: string })[],
+  caseFields: ReadonlySet<string>,
+  path: string,
+): readonly string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const [i, item] of fields.entries()) {
+    const name = typeof item === "string" ? item : item.name;
+    const fpath = `${path}[${String(i)}]`;
+    if (seen.has(name)) {
+      fail(fpath, `duplicate display field ${JSON.stringify(name)}`);
+    }
+    if (!caseFields.has(name)) {
+      fail(fpath, `unknown data field ${JSON.stringify(name)}`);
+    }
+    seen.add(name);
+    out.push(name);
+  }
+  return out;
+}
+
+function lowerDisplaySections(
+  sections: readonly DisplaySectionInput[],
+  caseFields: ReadonlySet<string>,
+  path: string,
+): readonly DisplaySectionDecl[] {
+  return sections.map((sec, i) => {
+    const spath = `${path}[${String(i)}]`;
+    checkId(sec.view, `${spath}.view`);
+    const args: Record<string, SectionArgDecl> = {};
+    for (const [k, v] of Object.entries(sec.args ?? {})) {
+      args[k] = lowerSectionArg(v, caseFields, `${spath}.args.${k}`);
+    }
+    let show: readonly string[] | undefined;
+    if (sec.show !== undefined) {
+      if (sec.show.length === 0 || sec.show.length > 4) {
+        fail(`${spath}.show`, "section show must list between 1 and 4 columns");
+      }
+      const seen = new Set<string>();
+      for (const [ci, col] of sec.show.entries()) {
+        if (col.length === 0) fail(`${spath}.show[${String(ci)}]`, "column name must be non-empty");
+        if (seen.has(col)) {
+          fail(
+            `${spath}.show[${String(ci)}]`,
+            `duplicate section show column ${JSON.stringify(col)}`,
+          );
+        }
+        seen.add(col);
+      }
+      show = [...sec.show];
+    }
+    const limit =
+      sec.limit !== undefined ? checkPositiveInt(sec.limit, `${spath}.limit`) : undefined;
+    return {
+      view: sec.view,
+      ...(Object.keys(args).length > 0 ? { args } : {}),
+      ...(show !== undefined ? { show } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    };
+  });
+}
+
+function lowerDisplay(
+  display: ProtocolDisplay,
+  caseFields: ReadonlySet<string>,
+  path: string,
+): DisplayDecl {
+  if (display.title !== undefined) {
+    validateTemplate(display.title, caseFields, `${path}.title`);
+  }
+  const fields =
+    display.fields !== undefined
+      ? lowerDisplayFields(display.fields, caseFields, `${path}.fields`)
+      : undefined;
+  const sections =
+    display.sections !== undefined
+      ? lowerDisplaySections(display.sections, caseFields, `${path}.sections`)
+      : undefined;
+  return {
+    ...(display.title !== undefined ? { title: display.title } : {}),
+    ...(fields !== undefined ? { fields } : {}),
+    ...(sections !== undefined ? { sections } : {}),
+  };
+}
+
+function isBriefPieceArray(
+  brief: readonly BriefPiece[] | RoleBriefMap,
+): brief is readonly BriefPiece[] {
+  return Array.isArray(brief);
+}
+
+function lowerRoleBriefMap(
+  ctx: CompileCtx,
+  protocols: Readonly<Record<string, ProtocolDecl>>,
+  brief: RoleBriefMap,
+  path: string,
+): RoleBriefMapDecl {
+  const out: Record<string, RoleProtocolBriefDecl> = {};
+  for (const [pname, pbrief] of Object.entries(brief)) {
+    const ppath = `${path}.${pname}`;
+    const proto = protocols[pname];
+    if (proto === undefined) {
+      fail(ppath, `unknown protocol ${JSON.stringify(pname)}`);
+    }
+    const caseFields = schemaFieldSet(ctx, proto.data);
+    const fields =
+      pbrief.fields !== undefined
+        ? lowerDisplayFields(pbrief.fields, caseFields, `${ppath}.fields`)
+        : undefined;
+    const sections =
+      pbrief.sections !== undefined
+        ? lowerDisplaySections(pbrief.sections, caseFields, `${ppath}.sections`)
+        : undefined;
+    out[pname] = {
+      ...(fields !== undefined ? { fields } : {}),
+      ...(sections !== undefined ? { sections } : {}),
+    };
+  }
+  return out;
 }
 
 function checkUpcasterId(id: string, path: string): string {
@@ -1673,7 +1830,9 @@ export function compile(inst: Installation): TelarSpecV1 {
       validateTemplate(r.guide, EMPTY_FIELDS, `roles.${r.name}.guide`);
     }
     const roleBrief =
-      r.brief !== undefined ? validateBriefPieces(r.brief, `roles.${r.name}.brief`) : undefined;
+      r.brief !== undefined && Array.isArray(r.brief)
+        ? validateBriefPieces(r.brief, `roles.${r.name}.brief`)
+        : undefined;
     roles[r.name] = {
       view: r.view,
       ...(r.includePredecessor !== undefined ? { includePredecessor: r.includePredecessor } : {}),
@@ -1764,6 +1923,17 @@ export function compile(inst: Installation): TelarSpecV1 {
     protocols[p.name] = lowered;
     for (const slotName of Object.keys(lowered.slots ?? {})) {
       declaredSlots.add(slotName);
+    }
+  }
+  for (const r of inst.roles) {
+    if (r.brief !== undefined && !isBriefPieceArray(r.brief)) {
+      const existing = roles[r.name];
+      if (existing !== undefined) {
+        roles[r.name] = {
+          ...existing,
+          brief: lowerRoleBriefMap(ctx, protocols, r.brief, `roles.${r.name}.brief`),
+        };
+      }
     }
   }
 

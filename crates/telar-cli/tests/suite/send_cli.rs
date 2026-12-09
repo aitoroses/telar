@@ -167,23 +167,22 @@ export default installation.config({ name: "acme", initialCases: [{ kind: "open"
     }
 
     fn shown(w: &World, seat: &str) -> Value {
-        let out = run(w, Some(seat), &["show"]);
+        let out = run(w, Some(seat), &["show", "--json"]);
         serde_json::from_str(&out.stdout).unwrap()
     }
 
     fn delivery(w: &World, seat: &str, id: &str) -> Value {
         let shown = shown(w, seat);
-        shown["messages"]
+        shown["unread"]
             .as_array()
             .unwrap()
             .iter()
             .find(|m| m["message"] == id)
-            .unwrap()["delivery"]
-            .clone()
+            .map_or_else(|| Value::from("withheld"), |m| m["delivery"].clone())
     }
 
     fn unread(w: &World, seat: &str) -> Vec<(String, String)> {
-        shown(w, seat)["messages"]
+        shown(w, seat)["unread"]
             .as_array()
             .unwrap()
             .iter()

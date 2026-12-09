@@ -93,10 +93,32 @@ export interface ViewPolicyDecl {
 
 export type SeatLabelsDecl = Rec<NonEmpty<string>>;
 
+export type SectionArgDecl = "$case" | "$parent" | { readonly $field: string };
+
+export interface DisplaySectionDecl {
+  readonly view: string;
+  readonly args?: Rec<SectionArgDecl>;
+  readonly show?: readonly string[];
+  readonly limit?: number;
+}
+
+export interface DisplayDecl {
+  readonly title?: string;
+  readonly fields?: readonly string[];
+  readonly sections?: readonly DisplaySectionDecl[];
+}
+
+export interface RoleProtocolBriefDecl {
+  readonly fields?: readonly string[];
+  readonly sections?: readonly DisplaySectionDecl[];
+}
+
+export type RoleBriefMapDecl = Rec<RoleProtocolBriefDecl>;
+
 export interface RoleDecl extends ViewPolicyDecl {
   readonly seatLabels?: SeatLabelsDecl;
   readonly guide?: string;
-  readonly brief?: readonly BriefPiece[];
+  readonly brief?: readonly BriefPiece[] | RoleBriefMapDecl;
 }
 
 export interface CheckObserveDecl {
@@ -335,6 +357,7 @@ export interface ProtocolDecl {
   readonly roleViews?: Rec<ViewPolicyDecl>;
   readonly brief?: readonly BriefPiece[];
   readonly roleBriefs?: Rec<readonly BriefPiece[]>;
+  readonly display?: DisplayDecl;
   readonly guide?: string;
   readonly children: readonly string[];
   readonly bounds?: Rec<BoundDecl>;

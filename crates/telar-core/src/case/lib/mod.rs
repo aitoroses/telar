@@ -17,6 +17,7 @@ mod inbox;
 mod moves;
 mod needs;
 mod next_steps;
+mod optional_steps;
 mod progress;
 mod queries;
 mod read;
@@ -46,6 +47,7 @@ pub use self::engine_errors::{
 pub use self::inbox::{SeatDelivery, SeatMessage};
 pub use self::moves::{CaseMove, MovePlan, MoveProblem, PinnedCase, UpcastProblem};
 pub use self::next_steps::{NeedStatus, NextNeed, NextStep};
+pub use self::optional_steps::OptionalStep;
 pub use self::progress::{CaseProgress, MissingNeed, UnreadCaseMessage};
 pub use self::queries::{
     AnswerNeed, DebtReason, DebtSubject, MessageMove, OpenDebt, OpenReceipt, ReceiptKind,

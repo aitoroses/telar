@@ -21,6 +21,7 @@ mod tests {
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/show");
     const SCHEMA: &str = include_str!("../../../../docs/design/telar.show.v1.schema.json");
+    const SCHEMA_V2: &str = include_str!("../../../../docs/design/telar.show.v2.schema.json");
     const OUTCOME: &str = "c-000001";
     const READING_1: &str = "c-000002";
     const READING_2: &str = "c-000003";
@@ -44,15 +45,29 @@ mod tests {
     }
 
     fn show(home: &Home, seat: Option<&str>) -> Value {
-        let (mut cmd, verb) = seat.map_or_else(
-            || (home.telar(), &["status", "--json"][..]),
-            |seat| (home.seat(seat), &["show"][..]),
+        let (mut cmd, verb, raw_schema, label) = seat.map_or_else(
+            || {
+                (
+                    home.telar(),
+                    &["status", "--json"][..],
+                    SCHEMA,
+                    "telar.show/1",
+                )
+            },
+            |seat| {
+                (
+                    home.seat(seat),
+                    &["show", "--json", "--full"][..],
+                    SCHEMA_V2,
+                    "telar.show/2",
+                )
+            },
         );
         let out = cmd.args(verb).assert().code(0).get_output().stdout.clone();
         let text = String::from_utf8(out).unwrap();
-        let schema = parse_exact_json(SCHEMA).unwrap();
+        let schema = parse_exact_json(raw_schema).unwrap();
         let errors = validate_json_schema(&schema, &[], &parse_exact_json(&text).unwrap());
-        assert!(errors.is_empty(), "{text} breaks telar.show/1: {errors:?}");
+        assert!(errors.is_empty(), "{text} breaks {label}: {errors:?}");
         serde_json::from_str(&text).unwrap()
     }
 
@@ -79,14 +94,15 @@ mod tests {
             json!({"kind": "case", "case": READING_1})
         );
         assert_eq!(
-            ids(&view["cases"], "id"),
+            ids(&view["cases"], "case"),
             [json!(OUTCOME), json!(READING_1)]
         );
         assert_eq!(ids(&view["debts"], "case"), [json!(READING_1)]);
         assert_eq!(
-            view["messages"],
+            view["unread"],
             json!([{"case": READING_1, "message": BRIEF_1, "kind": "brief", "ack": "open",
-                    "delivery": "delivered", "text": "read the head blind", "read": false}])
+                    "delivery": "delivered", "text": "read the head blind", "read": false,
+                    "command": format!("telar read {BRIEF_1}")}])
         );
     }
 
@@ -144,11 +160,7 @@ mod tests {
             json!([unread(READER_2, READING_2, BRIEF_2)])
         );
         assert_eq!(ids(&after["openReceipts"], "message"), [json!(BRIEF_2)]);
-        let message = &show(&home, Some(READER_1))["messages"][0];
-        assert_eq!(
-            (&message["read"], &message["ack"]),
-            (&json!(true), &json!("met"))
-        );
+        assert_eq!(show(&home, Some(READER_1))["unread"], json!([]));
         home.telar().arg("replay").assert().code(0);
     }
 
@@ -159,7 +171,6 @@ mod tests {
         let read = ["read", "--trail", "t.sqlite", "--seat", READER_1];
         for (args, usage) in [
             (&show[..], "Usage: telar show"),
-            (&["show", "--json"][..], "Usage: telar show"),
             (&read[..], "Usage: telar read"),
             (&["read"][..], "Usage: telar read"),
         ] {
@@ -251,7 +262,16 @@ mod tests {
         assert_eq!(show(&home, None)["unseatedDebts"], expected);
         home.apply(None, &inputs(cheap));
         assert_eq!(show(&home, None)["unseatedDebts"], json!([]));
-        assert_eq!(show(&home, Some("s-000003"))["debts"], expected);
+        let seat_debts = show(&home, Some("s-000003"))["debts"].clone();
+        assert_eq!(seat_debts.as_array().unwrap().len(), 1);
+        assert_eq!(seat_debts[0]["case"], json!(OUTCOME));
+        assert_eq!(seat_debts[0]["role"], json!("reviewer"));
+        assert_eq!(seat_debts[0]["shape"], json!("verdict"));
+        assert_eq!(seat_debts[0]["waiting"], json!(true));
+        assert_eq!(
+            seat_debts[0]["seatLabel"],
+            json!({"key": "rung", "values": ["cheap"]})
+        );
     }
 
     #[test]
@@ -272,11 +292,7 @@ mod tests {
         home.place(&scenario, &[hold]);
         let view = show(&home, Some(READER_1));
         assert_eq!(view["seat"]["phase"], json!("closed"));
-        assert_eq!(
-            view["messages"],
-            json!([{"case": OUTCOME, "message": "f-000005", "kind": "brief", "ack": "open",
-                    "delivery": "withheld", "text": null, "read": false}])
-        );
+        assert_eq!(view["unread"], json!([]));
         read(&home, READER_1, "f-000005")
             .code(1)
             .stdout(contains("SEAT_CLOSED"));
@@ -433,17 +449,10 @@ mod tests {
         spec["roster"]["bindings"] = json!({"worker": {"by": "all"}});
         home.apply(Some(&spec), &inputs(init));
         let view = show(&home, Some("s-000001"));
-        assert_eq!(
-            view["brief"]["pieces"],
-            json!(["you", "owes", "guide", "file"])
-        );
-        assert!(view["brief"].get("asked").is_none());
-        assert_eq!(view["brief"]["you"]["guide"], json!("v1-role"));
-        assert_eq!(view["brief"]["file"][0]["path"], json!("src/a.rs"));
-        assert_eq!(
-            view["brief"]["guide"]["cases"][0]["steps"][0]["guide"],
-            json!("v1-step for alpha")
-        );
+        assert_eq!(view["guide"], json!("v1-role"));
+        let debt_guide = view["debts"][0]["guide"].as_str().unwrap();
+        assert!(debt_guide.contains("v1-step for alpha"), "{debt_guide}");
+        assert!(debt_guide.contains("v1-check on main"), "{debt_guide}");
         let draft = home.root.join("bad.draft.json");
         let printed = home
             .seat("s-000001")
@@ -522,16 +531,18 @@ mod tests {
         let (s1, s2) = seed_p3_trail(&home);
         let v1_view = show(&home, Some(&s1));
         let v2_view = show(&home, Some(&s2));
-        assert_eq!(v1_view["brief"]["you"]["guide"], json!("v1-role"));
-        assert_eq!(v2_view["brief"]["you"]["guide"], json!("v2-role"));
-        let v1_case = &v1_view["brief"]["guide"]["cases"][0];
-        let v2_case = &v2_view["brief"]["guide"]["cases"][1];
-        assert_eq!(v1_case["case"], json!("c-000001"));
-        assert_eq!(v2_case["case"], json!("c-000002"));
-        assert_eq!(v1_case["steps"][0]["guide"], json!("v1-step for alpha"));
-        assert_eq!(v2_case["steps"][0]["guide"], json!("v2-step for beta"));
-        assert_eq!(v1_case["conditions"][0]["guide"], json!("v1-check on main"));
-        assert_eq!(v2_case["conditions"][0]["guide"], json!("v2-check on dev"));
+        assert_eq!(v1_view["guide"], json!("v1-role"));
+        assert_eq!(v2_view["guide"], json!("v2-role"));
+        let v1_debt = &v1_view["debts"][0];
+        let v2_debt = &v2_view["debts"][0];
+        assert_eq!(v1_debt["case"], json!("c-000001"));
+        assert_eq!(v2_debt["case"], json!("c-000002"));
+        let v1_guide = v1_debt["guide"].as_str().unwrap();
+        let v2_guide = v2_debt["guide"].as_str().unwrap();
+        assert!(v1_guide.contains("v1-step for alpha"), "{v1_guide}");
+        assert!(v2_guide.contains("v2-step for beta"), "{v2_guide}");
+        assert!(v1_guide.contains("v1-check on main"), "{v1_guide}");
+        assert!(v2_guide.contains("v2-check on dev"), "{v2_guide}");
     }
 
     fn after_spec_json() -> Value {
@@ -570,11 +581,15 @@ mod tests {
 
     fn case_entry(view: &Value, id: &str) -> Value {
         let cases = view["cases"].as_array().unwrap();
-        cases.iter().find(|c| c["id"] == json!(id)).unwrap().clone()
+        cases
+            .iter()
+            .find(|c| c["case"] == json!(id))
+            .unwrap()
+            .clone()
     }
 
     #[test]
-    fn a_waiting_case_names_the_cases_it_waits_on_and_marks_the_ones_its_reader_cannot_see() {
+    fn a_waiting_case_respects_reader_visibility_and_blocks_until_after_ends() {
         let home = Home::fixture("show-after");
         let init = r#"[
             {"kind":"open","protocol":"work","data":{"title":"a"}},
@@ -585,19 +600,12 @@ mod tests {
         ]"#;
         home.apply(Some(&after_spec_json()), &inputs(init));
         let lead = show(&home, Some("s-000001"));
-        let open_a = json!({"case": "c-000001", "phase": "open"});
-        let unknown = json!({"case": "c-000099", "phase": null});
         assert_eq!(
-            case_entry(&lead, "c-000002")["awaits"],
-            json!([open_a, unknown])
+            ids(&lead["cases"], "case"),
+            [json!("c-000001"), json!("c-000002")]
         );
-        assert_eq!(case_entry(&lead, "c-000001").get("awaits"), None);
-        let hidden_a = json!({"case": "c-000001", "phase": null});
         let watch = show(&home, Some("s-000002"));
-        assert_eq!(
-            case_entry(&watch, "c-000002")["awaits"],
-            json!([hidden_a, unknown])
-        );
+        assert_eq!(ids(&watch["cases"], "case"), [json!("c-000002")]);
         let end_a = r#"[
             {"kind":"answer","case":"c-000001","seat":"s-000001","payload":{"_tag":"Plan","after":[]}},
             {"kind":"answer","case":"c-000001","seat":"s-000001","payload":{"_tag":"Done"}}
@@ -605,33 +613,29 @@ mod tests {
         home.apply(None, &inputs(end_a));
         let stalled = case_entry(&show(&home, Some("s-000001")), "c-000002");
         assert_eq!(stalled["state"], json!("queued"));
-        assert_eq!(stalled["awaits"], json!([unknown]));
-        let blind = case_entry(&show(&home, Some("s-000002")), "c-000002");
-        assert_eq!(blind["awaits"], json!([hidden_a, unknown]));
     }
 
     #[test]
-    fn default_brief_omits_duplicate_pieces_while_cases_and_messages_stay_intact() {
+    fn default_show_v2_omits_cases_and_guide_while_full_includes_them() {
         let home = Home::fixture("show-default-brief");
         trail(&home, "base");
-        let view = show(&home, Some(READER_1));
-        assert_eq!(
-            view["brief"]["pieces"],
-            json!(["you", "owes", "guide", "file"])
-        );
-        assert!(view["brief"].get("you").is_some());
-        assert!(view["brief"].get("owes").is_some());
-        assert!(view["brief"].get("guide").is_some());
-        assert!(view["brief"].get("file").is_some());
-        assert!(view["brief"].get("parentOrder").is_none());
-        assert!(view["brief"].get("summary").is_none());
-        assert!(view["brief"].get("asked").is_none());
-        assert_eq!(
-            case_entry(&view, OUTCOME)["data"],
-            json!({"head": "abc123"})
-        );
-        assert_eq!(case_entry(&view, READING_1)["parent"], json!(OUTCOME));
-        assert_eq!(view["messages"][0]["message"], json!(BRIEF_1));
+        let compact_out = home
+            .seat(READER_1)
+            .args(["show", "--json"])
+            .assert()
+            .code(0)
+            .get_output()
+            .stdout
+            .clone();
+        let compact: Value = serde_json::from_slice(&compact_out).unwrap();
+        assert_eq!(compact["format"], json!("telar.show/2"));
+        assert!(compact.get("cases").is_none());
+        assert!(compact.get("guide").is_none());
+        assert_eq!(compact["unread"][0]["message"], json!(BRIEF_1));
+
+        let full = show(&home, Some(READER_1));
+        assert_eq!(case_entry(&full, READING_1)["parent"], json!(OUTCOME));
+        assert_eq!(full["unread"][0]["message"], json!(BRIEF_1));
     }
 
     fn binding_kinds_spec_json() -> Value {

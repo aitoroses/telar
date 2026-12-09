@@ -66,7 +66,7 @@ mod tests {
             let out = self
                 .telar()
                 .env("TELAR_SEAT", format!("acme/{seat}"))
-                .args(["show"])
+                .args(["show", "--json"])
                 .assert()
                 .code(0);
             serde_json::from_slice(&out.get_output().stdout).unwrap()
@@ -115,7 +115,7 @@ mod tests {
         }
 
         fn stuck_notice_ids(&self, seat: &str) -> Vec<String> {
-            self.seat_show_json(seat)["messages"]
+            self.seat_show_json(seat)["unread"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -316,7 +316,7 @@ mod tests {
         assert!(!world.log_text().contains("chief ==="));
         assert!(!world.trail_contains("blocked on missing token"));
         let show = world.seat_show_json("s-000002");
-        let msgs = show["messages"].as_array().unwrap();
+        let msgs = show["unread"].as_array().unwrap();
         assert_eq!(msgs.len(), 1, "{show}");
         assert_eq!(msgs[0]["kind"], json!("stuck-notice"));
         assert_eq!(msgs[0]["read"], json!(false));
@@ -373,7 +373,7 @@ mod tests {
         );
         assert!(!world.trail_contains("stuck across two cases"));
         let show = world.seat_show_json("s-000001");
-        let notice_msg = show["messages"]
+        let notice_msg = show["unread"]
             .as_array()
             .unwrap()
             .iter()

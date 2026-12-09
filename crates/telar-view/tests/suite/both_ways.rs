@@ -2,9 +2,10 @@
 mod tests {
     use serde_json::{Number, Value, json};
     use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
     use std::path::Path;
     use telar_core::case::{ReplayedWorld, replay_from_store};
-    use telar_core::protocol::{CaseId, ValidatorRegistry, parse_exact_json};
+    use telar_core::protocol::{CaseId, ValidatorRegistry, parse_exact_json, validate_json_schema};
     use telar_core::seat::SeatId;
     use telar_core::trail::{Entry, Fact, StoredEntry, StoredProvenance};
     use telar_core::world::{GrantIssuer, PowerKind, TimestampMs};
@@ -13,12 +14,13 @@ mod tests {
     use telar_store::sqlite::SqliteTrailStore;
     use telar_view::build::{
         CaseInputs, CasesFilter, CasesInputs, DataMode, InstanceCases, InstanceViewRows,
-        InstanceVocab, ListLayout, PhaseFilter, StoryMode, ViewFilter, ViewInputs, case,
-        case_inputs, case_inputs_scoped, case_with_data, cases, story, view,
+        InstanceVocab, ListLayout, PhaseFilter, ShowInputs, ShowMode, StoryMode, ViewFilter,
+        ViewInputs, case, case_inputs, case_inputs_scoped, case_with_data, cases, show, story,
+        view,
     };
     use telar_view::doc::{
-        CaseDoc, CasesDoc, CasesScope, ColumnRole, ScalarColumnRole, StoryDoc, ViewArgMeta,
-        ViewDoc, ViewMeta,
+        CaseDoc, CasesDoc, CasesScope, ColumnRole, ScalarColumnRole, ShowBriefFieldDoc, ShowDoc,
+        ShowOptionalStepDoc, StoryDoc, ViewArgMeta, ViewDoc, ViewMeta,
     };
     use telar_view::layout::{Layout, Toggle};
     use telar_view::render::{
@@ -35,6 +37,7 @@ mod tests {
     const STORY_SCHEMA: &str = include_str!("../../../../docs/design/telar.story.v1.schema.json");
     const CASES_SCHEMA: &str = include_str!("../../../../docs/design/telar.cases.v1.schema.json");
     const VIEW_SCHEMA: &str = include_str!("../../../../docs/design/telar.view.v1.schema.json");
+    const SHOW_V2_SCHEMA: &str = include_str!("../../../../docs/design/telar.show.v2.schema.json");
 
     fn world(name: &str) -> (ReplayedWorld, TimestampMs) {
         let dir = telar_scratch::scratch(name).unwrap();
@@ -93,12 +96,120 @@ mod tests {
         })
     }
 
+    type SectionMap = BTreeMap<String, Vec<Line>>;
+    type PartitionedLines = (Vec<Line>, SectionMap);
+    type PrefixExtractor = fn(&str) -> Option<String>;
+
+    fn partition_section_lines(lines: &[Line], extract: PrefixExtractor) -> PartitionedLines {
+        let mut main = Vec::new();
+        let mut secs: SectionMap = BTreeMap::new();
+        let mut active_prefix: Option<String> = None;
+        for line in lines {
+            if let Some(prefix) = line_section_prefix(line, extract) {
+                active_prefix = Some(prefix.clone());
+                secs.entry(prefix.clone())
+                    .or_default()
+                    .push(strip_prefix_line(line, &prefix));
+                continue;
+            }
+            let has_source = line.iter().any(|s| s.source.is_some());
+            if let Some(prefix) = &active_prefix
+                && !has_source
+                && !line.is_empty()
+            {
+                secs.entry(prefix.clone()).or_default().push(line.clone());
+                continue;
+            }
+            active_prefix = None;
+            main.push(line.clone());
+        }
+        (main, secs)
+    }
+
+    fn line_section_prefix(line: &Line, extract: PrefixExtractor) -> Option<String> {
+        for span in line {
+            if let Some(src) = span.source.as_deref()
+                && let Some(prefix) = extract(src)
+            {
+                return Some(prefix);
+            }
+        }
+        None
+    }
+
+    fn strip_prefix_line(line: &Line, prefix: &str) -> Line {
+        line.iter()
+            .cloned()
+            .map(|mut span| {
+                if let Some(src) = &span.source
+                    && let Some(rest) = src.strip_prefix(prefix)
+                {
+                    span.source = Some(rest.to_owned());
+                }
+                span
+            })
+            .collect()
+    }
+
+    fn extract_case_section_prefix(ptr: &str) -> Option<String> {
+        let segs: Vec<&str> = ptr.split('/').collect();
+        if segs.len() >= 3 && segs.get(1) == Some(&"sections") {
+            let idx = segs.get(2)?;
+            return Some(format!("/sections/{idx}"));
+        }
+        None
+    }
+
+    fn extract_show_section_prefix(ptr: &str) -> Option<String> {
+        let segs: Vec<&str> = ptr.split('/').collect();
+        if segs.len() >= 6 && segs.get(1) == Some(&"debts") && segs.get(3) == Some(&"sections") {
+            let d = segs.get(2)?;
+            let s = segs.get(4)?;
+            return Some(format!("/debts/{d}/sections/{s}"));
+        }
+        None
+    }
+
     fn both_ways(doc: &CaseDoc, lines: &[Line], now: TimestampMs) -> Result<(), String> {
         let value = serde_json::to_value(doc).map_err(|e| e.to_string())?;
-        let spans: Vec<&Span> = lines.iter().flatten().collect();
+        let (main_lines, sec_map) = partition_section_lines(lines, extract_case_section_prefix);
+        let lay = Layout {
+            width: Some(80),
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        for (idx, sec) in doc.sections.iter().enumerate() {
+            let prefix = format!("/sections/{idx}");
+            let empty = Vec::new();
+            let sec_lines = sec_map.get(&prefix).unwrap_or(&empty);
+            verify_view_both_ways(sec, sec_lines, &lay)?;
+        }
+        let spans: Vec<&Span> = main_lines.iter().flatten().collect();
         sources_render_their_values(&value, &spans, now)?;
-        every_leaf_is_shown(&value, &spans, CaseDoc::JSON_ONLY)?;
+        every_case_leaf_is_shown(&value, &spans, CaseDoc::JSON_ONLY)?;
         labels_are_in_the_vocabulary(&spans, CaseDoc::LABELS)
+    }
+
+    fn every_case_leaf_is_shown(
+        value: &Value,
+        spans: &[&Span],
+        allowed_only: &[&str],
+    ) -> Result<(), String> {
+        let mut all = Vec::new();
+        leaves(value, "", &mut all);
+        for pointer in all {
+            if pointer.starts_with("/sections/") {
+                continue;
+            }
+            let seen = spans
+                .iter()
+                .any(|span| span.source.as_deref() == Some(pointer.as_str()));
+            if !seen && !json_only_in(&pointer, allowed_only) {
+                return Err(format!("(b) {pointer} is in the JSON and not in the text"));
+            }
+        }
+        Ok(())
     }
 
     fn both_ways_story(doc: &StoryDoc, lines: &[Line], now: TimestampMs) -> Result<(), String> {
@@ -1028,7 +1139,7 @@ mod tests {
             &CasesFilter {
                 phase: PhaseFilter::All,
                 layout: ListLayout::Flat,
-                limit: 1,
+                limit: Some(1),
                 ..CasesFilter::default()
             },
         );
@@ -1086,7 +1197,7 @@ mod tests {
             &CasesFilter {
                 phase: PhaseFilter::All,
                 layout: ListLayout::Flat,
-                limit: 1,
+                limit: Some(1),
                 match_words: vec![tabbed],
                 ..CasesFilter::default()
             },
@@ -1362,5 +1473,905 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(since_err.fix, "telar query decisions --since 1d -- -x");
+    }
+
+    #[test]
+    fn cases_wide_command_preserves_explicit_limit_while_overflow_forces_zero() {
+        let (w, now) = world("base");
+        let explicit = cases_doc_for(
+            &w,
+            now,
+            &CasesFilter {
+                phase: PhaseFilter::All,
+                layout: ListLayout::Flat,
+                limit: Some(1),
+                ..CasesFilter::default()
+            },
+        );
+        assert!(
+            explicit.wide_command.contains("--limit 1") && explicit.wide_command.contains("--wide"),
+            "{}",
+            explicit.wide_command
+        );
+        assert!(
+            explicit
+                .overflow
+                .as_ref()
+                .unwrap()
+                .command
+                .contains("--limit 0"),
+            "{:?}",
+            explicit.overflow
+        );
+        let default_doc = cases_doc_for(&w, now, &CasesFilter::default());
+        assert!(
+            !default_doc.wide_command.contains("--limit"),
+            "{}",
+            default_doc.wide_command
+        );
+    }
+
+    fn verify_show_both_ways(
+        doc: &ShowDoc,
+        lines: &[Line],
+        layout: &Layout,
+        mode: ShowMode,
+    ) -> Result<(), String> {
+        let value = serde_json::to_value(doc).map_err(|e| e.to_string())?;
+        let (main_lines, sec_map) = partition_section_lines(lines, extract_show_section_prefix);
+        let main_spans: Vec<&Span> = main_lines.iter().flatten().collect();
+        let overflow = collect_show_overflow(&main_spans)?;
+        verify_show_sections(doc, &sec_map, &overflow, layout, mode)?;
+        check_show_spans_a(doc, &value, &main_spans, layout.now, mode)?;
+        check_show_leaves_b(doc, &value, &main_spans, &overflow, mode)?;
+        check_show_labels_c(&main_spans)
+    }
+
+    fn verify_show_sections(
+        doc: &ShowDoc,
+        sec_map: &BTreeMap<String, Vec<Line>>,
+        overflow: &BTreeMap<String, usize>,
+        layout: &Layout,
+        mode: ShowMode,
+    ) -> Result<(), String> {
+        for (d_idx, debt) in doc.debts.iter().enumerate() {
+            let omitted = overflow
+                .get(&format!("/debts/{d_idx}/sections"))
+                .copied()
+                .unwrap_or(0);
+            if mode == ShowMode::Full && omitted > 0 {
+                return Err(String::from(
+                    "(a) unexpected sections overflow in Full mode",
+                ));
+            }
+            verify_debt_sections(d_idx, &debt.sections, omitted, (sec_map, layout))?;
+        }
+        Ok(())
+    }
+
+    fn verify_debt_sections(
+        d_idx: usize,
+        sections: &[ViewDoc],
+        omitted: usize,
+        (sec_map, layout): (&SectionMap, &Layout),
+    ) -> Result<(), String> {
+        let shown_count = sections.len().saturating_sub(omitted);
+        let empty = Vec::new();
+        for (s_idx, sec) in sections.iter().enumerate() {
+            let prefix = format!("/debts/{d_idx}/sections/{s_idx}");
+            if s_idx >= shown_count && sec_map.contains_key(&prefix) {
+                return Err(format!("(a) omitted section {prefix} still rendered"));
+            }
+            if s_idx >= shown_count {
+                continue;
+            }
+            let sec_lines = sec_map.get(&prefix).unwrap_or(&empty);
+            verify_view_both_ways(sec, sec_lines, layout)?;
+        }
+        Ok(())
+    }
+
+    fn collect_show_overflow(spans: &[&Span]) -> Result<BTreeMap<String, usize>, String> {
+        let mut out = BTreeMap::new();
+        for span in spans {
+            let Some(ptr) = span.source.as_deref() else {
+                continue;
+            };
+            if !is_debt_overflow_array(ptr) {
+                continue;
+            }
+            let count: usize = span.text.parse().map_err(|err| {
+                format!(
+                    "(a) {ptr} overflow count {:?} is not a usize: {err}",
+                    span.text
+                )
+            })?;
+            if count == 0 {
+                return Err(format!("(a) {ptr} overflow count must be positive"));
+            }
+            out.insert(ptr.to_owned(), count);
+        }
+        Ok(out)
+    }
+
+    fn check_show_spans_a(
+        doc: &ShowDoc,
+        value: &Value,
+        spans: &[&Span],
+        now: TimestampMs,
+        mode: ShowMode,
+    ) -> Result<(), String> {
+        let seen: BTreeSet<&str> = spans.iter().filter_map(|s| s.source.as_deref()).collect();
+        for span in spans {
+            check_one_show_span(doc, value, span, (&seen, now), mode)?;
+        }
+        Ok(())
+    }
+
+    fn check_one_show_span(
+        doc: &ShowDoc,
+        value: &Value,
+        span: &Span,
+        (seen, now): (&BTreeSet<&str>, TimestampMs),
+        mode: ShowMode,
+    ) -> Result<(), String> {
+        let Some(ptr) = span.source.as_deref() else {
+            return Ok(());
+        };
+        let text = span.text.as_str();
+        if let Some(rest) = ptr.strip_prefix("/seat/labels/") {
+            let key = rest.replace("~1", "/").replace("~0", "~");
+            let val = doc.seat.labels.get(&key).map_or("", String::as_str);
+            let want = format!("{key}={val}");
+            return (text == want)
+                .then_some(())
+                .ok_or_else(|| format!("(a) {ptr} shows {text:?}, want {want:?}"));
+        }
+        if is_debt_overflow_array(ptr) {
+            return check_overflow_count_span(ptr, text, value, seen, mode);
+        }
+        let target = value.pointer(ptr).unwrap_or(&Value::Null);
+        if is_brief_field_value(ptr) || (is_debt_title(ptr) && mode == ShowMode::Compact) {
+            return check_brief_value_span(ptr, text, target, mode);
+        }
+        if (is_unread_text(ptr) || is_compact_meta_ptr(ptr)) && mode == ShowMode::Compact {
+            return check_truncated_text_span(ptr, text, target);
+        }
+        let want = shown(ptr, target, now);
+        (text == want)
+            .then_some(())
+            .ok_or_else(|| format!("(a) {ptr} shows {text:?}, want {want:?}"))
+    }
+
+    fn check_overflow_count_span(
+        ptr: &str,
+        text: &str,
+        value: &Value,
+        seen: &BTreeSet<&str>,
+        mode: ShowMode,
+    ) -> Result<(), String> {
+        if mode != ShowMode::Compact {
+            return Err(format!("(a) overflow span {ptr} not allowed in Full mode"));
+        }
+        let total = value
+            .pointer(ptr)
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let claimed: usize = text
+            .parse()
+            .map_err(|err| format!("(a) {ptr} overflow {text:?} is not a number: {err}"))?;
+        if ptr.ends_with("/sections") {
+            return (claimed > 0 && claimed <= total)
+                .then_some(())
+                .ok_or_else(|| format!("(a) {ptr} claimed {claimed} omitted of {total}"));
+        }
+        let shown_count = count_shown_indices(ptr, total, seen);
+        let expected = total.saturating_sub(shown_count);
+        (claimed == expected)
+            .then_some(())
+            .ok_or_else(|| format!("(a) {ptr} claims {claimed} omitted, want {expected}"))
+    }
+
+    fn count_shown_indices(array_ptr: &str, total: usize, seen: &BTreeSet<&str>) -> usize {
+        let prefix = format!("{array_ptr}/");
+        (0..total)
+            .filter(|idx| {
+                let exact = format!("{prefix}{idx}");
+                let nested = format!("{prefix}{idx}/");
+                seen.contains(exact.as_str()) || seen.iter().any(|s| s.starts_with(&nested))
+            })
+            .count()
+    }
+
+    fn check_brief_value_span(
+        ptr: &str,
+        text: &str,
+        target: &Value,
+        mode: ShowMode,
+    ) -> Result<(), String> {
+        let raw = match target {
+            Value::String(s) => s.clone(),
+            Value::Null => String::from("-"),
+            Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => {
+                target.to_string()
+            }
+        };
+        if mode == ShowMode::Full {
+            if text != raw {
+                return Err(format!("(a) {ptr} shows {text:?}, want {raw:?}"));
+            }
+            return Ok(());
+        }
+        let clean: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text == clean {
+            return Ok(());
+        }
+        let ok = text.split_once("… (").is_some_and(|(head, tail)| {
+            clean.starts_with(head) && tail.contains("chars, telar case ")
+        });
+        if !ok {
+            return Err(format!(
+                "(a) {ptr} shows {text:?}, not a valid preview of {clean:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_truncated_text_span(ptr: &str, text: &str, target: &Value) -> Result<(), String> {
+        let raw = target.as_str().unwrap_or("");
+        let clean: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text == clean {
+            return Ok(());
+        }
+        let ok = text.split_once("… (").is_some_and(|(head, tail)| {
+            clean.starts_with(head) && tail.contains("telar show --full")
+        });
+        if !ok {
+            return Err(format!(
+                "(a) {ptr} shows {text:?}, not a valid preview of {clean:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_show_leaves_b(
+        doc: &ShowDoc,
+        value: &Value,
+        spans: &[&Span],
+        overflow: &BTreeMap<String, usize>,
+        mode: ShowMode,
+    ) -> Result<(), String> {
+        let seen: BTreeSet<&str> = spans.iter().filter_map(|s| s.source.as_deref()).collect();
+        let is_empty_compact =
+            doc.debts.is_empty() && doc.unread.is_empty() && mode == ShowMode::Compact;
+        let mut all = Vec::new();
+        collect_show_leaves(value, "", &mut all);
+        for ptr in all {
+            let is_sec = ptr.starts_with("/debts/") && ptr.contains("/sections/");
+            if seen.contains(ptr.as_str())
+                || json_only_in(&ptr, ShowDoc::JSON_ONLY)
+                || is_sec
+                || (is_empty_compact
+                    && (ptr.starts_with("/seat/binding/") || ptr.starts_with("/seat/labels/")))
+                || (mode == ShowMode::Compact && is_counted_debt_overflow(&ptr, value, overflow))
+            {
+                continue;
+            }
+            return Err(format!("(b) {ptr} is in the JSON and not in the text"));
+        }
+        Ok(())
+    }
+
+    fn is_counted_debt_overflow(
+        ptr: &str,
+        value: &Value,
+        overflow: &BTreeMap<String, usize>,
+    ) -> bool {
+        let segs: Vec<&str> = ptr.split('/').collect();
+        let (array_ptr, idx_str) = match segs.as_slice() {
+            ["", "optionalSteps", idx, ..] => (String::from("/optionalSteps"), *idx),
+            [
+                "",
+                "debts",
+                d,
+                kind @ ("fields" | "children" | "variants" | "answerFields"),
+                idx,
+                ..,
+            ] => (format!("/debts/{d}/{kind}"), *idx),
+            ["", "debts", d, "seatLabel", "values", idx] => {
+                (format!("/debts/{d}/seatLabel/values"), *idx)
+            }
+            _ => return false,
+        };
+        let Some(&omitted) = overflow.get(&array_ptr) else {
+            return false;
+        };
+        let total = value
+            .pointer(&array_ptr)
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let cutoff = total.saturating_sub(omitted);
+        idx_str.parse::<usize>().is_ok_and(|idx| idx >= cutoff)
+    }
+
+    fn is_debt_overflow_array(ptr: &str) -> bool {
+        let segs: Vec<&str> = ptr.split('/').collect();
+        matches!(
+            segs.as_slice(),
+            ["", "optionalSteps"]
+                | [
+                    "",
+                    "debts",
+                    _,
+                    "fields" | "sections" | "children" | "variants" | "answerFields",
+                ]
+                | ["", "debts", _, "seatLabel", "values"]
+        )
+    }
+
+    fn is_compact_meta_ptr(ptr: &str) -> bool {
+        let segs: Vec<&str> = ptr.split('/').collect();
+        matches!(
+            segs.as_slice(),
+            ["", "seat", "role"]
+                | ["", "seat", "binding", "field" | "value" | "protocol"]
+                | ["", "debts", _, "shape" | "state"]
+                | ["", "debts", _, "variants" | "answerFields", _]
+                | ["", "debts", _, "seatLabel", "key"]
+                | ["", "debts", _, "seatLabel", "values", _]
+                | ["", "debts", _, "fields", _, "name"]
+                | [
+                    "",
+                    "debts",
+                    _,
+                    "children",
+                    _,
+                    "protocol" | "state" | "waiting"
+                ]
+                | ["", "optionalSteps", _, "role" | "step" | "what"]
+                | ["", "unread", _, "kind"]
+        )
+    }
+
+    fn collect_show_leaves(value: &Value, at: &str, out: &mut Vec<String>) {
+        if is_brief_field_value(at) {
+            if !value.is_null() {
+                out.push(at.to_owned());
+            }
+            return;
+        }
+        match value {
+            Value::Array(items) => {
+                for (idx, item) in items.iter().enumerate() {
+                    collect_show_leaves(item, &format!("{at}/{idx}"), out);
+                }
+            }
+            Value::Object(map) => {
+                for (key, item) in map {
+                    let esc = key.replace('~', "~0").replace('/', "~1");
+                    collect_show_leaves(item, &format!("{at}/{esc}"), out);
+                }
+            }
+            Value::Null => {}
+            Value::String(_) | Value::Number(_) | Value::Bool(_) => out.push(at.to_owned()),
+        }
+    }
+
+    fn check_show_labels_c(spans: &[&Span]) -> Result<(), String> {
+        for span in spans.iter().filter(|s| s.source.is_none()) {
+            let text = span.text.trim();
+            if !text.is_empty() && !ShowDoc::LABELS.contains(&text) {
+                return Err(format!("(c) label {text:?} is not in ShowDoc vocabulary"));
+            }
+        }
+        Ok(())
+    }
+
+    fn is_debt_title(ptr: &str) -> bool {
+        let segs: Vec<&str> = ptr.split('/').collect();
+        segs.len() == 4 && segs.get(1) == Some(&"debts") && segs.get(3) == Some(&"title")
+    }
+
+    fn is_brief_field_value(ptr: &str) -> bool {
+        let segs: Vec<&str> = ptr.split('/').collect();
+        segs.len() == 6
+            && segs.get(1) == Some(&"debts")
+            && segs.get(3) == Some(&"fields")
+            && segs.get(5) == Some(&"value")
+    }
+
+    fn is_unread_text(ptr: &str) -> bool {
+        let segs: Vec<&str> = ptr.split('/').collect();
+        segs.len() == 4 && segs.get(1) == Some(&"unread") && segs.get(3) == Some(&"text")
+    }
+
+    #[test]
+    fn show_doc_holds_both_ways_schema_and_truncation() {
+        let (w, now) = world("base");
+        let seat_id = SeatId::new("s-000002").unwrap();
+        let lay = Layout {
+            width: Some(80),
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let sec = view(&parameterized_view_inputs(now), &ViewFilter::default()).unwrap();
+        let mut sections = BTreeMap::new();
+        sections.insert(CaseId::new("c-000002").unwrap(), vec![sec]);
+        let schema = parse_exact_json(SHOW_V2_SCHEMA).unwrap();
+        for mode in [ShowMode::Compact, ShowMode::Full] {
+            let mut doc = show(&ShowInputs {
+                instance: String::from("fixture"),
+                world: &w,
+                seat_id: &seat_id,
+                sections: sections.clone(),
+                now,
+                mode,
+            })
+            .unwrap();
+            let big = format!("{} ENDMARK", "x".repeat(30_000));
+            doc.debts[0].fields.push(ShowBriefFieldDoc {
+                name: String::from("doneWhen"),
+                value: Value::String(big),
+                escape_command: String::from("telar case c-000002 --data"),
+            });
+            let json_text = render::json(&doc).unwrap();
+            let errors = validate_json_schema(&schema, &[], &parse_exact_json(&json_text).unwrap());
+            assert!(errors.is_empty(), "{json_text}: {errors:?}");
+            let lines = render::show(&doc, &lay, mode);
+            verify_show_both_ways(&doc, &lines, &lay, mode).unwrap();
+            let text = render::plain(&lines);
+            if mode == ShowMode::Compact {
+                assert!(text.len() <= 8192, "compact show {} bytes", text.len());
+                assert!(!text.contains("ENDMARK"), "{text}");
+                assert!(text.contains("telar case c-000002 --data"), "{text}");
+            } else {
+                assert!(text.contains("ENDMARK"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn show_doc_empty_state_and_optional_steps_hold_both_ways() {
+        let (w, now) = world("base");
+        let seat_id = SeatId::new("s-000002").unwrap();
+        let lay = Layout {
+            width: Some(80),
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let mut empty_doc = show(&ShowInputs {
+            instance: String::from("fixture"),
+            world: &w,
+            seat_id: &seat_id,
+            sections: BTreeMap::new(),
+            now,
+            mode: ShowMode::Compact,
+        })
+        .unwrap();
+        empty_doc.debts.clear();
+        empty_doc.unread.clear();
+        empty_doc.optional_steps.clear();
+        let mut empty_lines = render::show(&empty_doc, &lay, ShowMode::Compact);
+        verify_show_both_ways(&empty_doc, &empty_lines, &lay, ShowMode::Compact).unwrap();
+        let empty_text = render::plain(&empty_lines);
+        assert!(empty_text.len() <= 1024, "{empty_text}");
+        assert!(
+            empty_text.contains("nothing waits on reader s-000002 in fixture"),
+            "{empty_text}"
+        );
+        empty_lines[0].retain(|s| s.source.as_deref() != Some("/instance"));
+        let err =
+            verify_show_both_ways(&empty_doc, &empty_lines, &lay, ShowMode::Compact).unwrap_err();
+        assert!(err.starts_with("(b) /instance"), "{err}");
+
+        empty_doc.optional_steps.push(ShowOptionalStepDoc {
+            role: String::from("reader"),
+            case: String::from("c-000002"),
+            protocol: String::from("reading"),
+            state: String::from("asked"),
+            step: String::from("withdraw"),
+            to: None,
+            what: String::from("withdraw reading case"),
+            command: String::from("telar withdraw c-000002"),
+        });
+        let opt_lines = render::show(&empty_doc, &lay, ShowMode::Compact);
+        verify_show_both_ways(&empty_doc, &opt_lines, &lay, ShowMode::Compact).unwrap();
+    }
+
+    fn declared_display_spec() -> Value {
+        json!({
+            "format": "telar.spec/1",
+            "name": "display-demo",
+            "schemas": {
+                "work-data": {
+                    "kind": "struct",
+                    "fields": {
+                        "summary": { "schema": { "kind": "string" } },
+                        "project": { "schema": { "kind": "string" } },
+                        "extra": { "schema": { "kind": "string" }, "optional": true }
+                    }
+                },
+                "done": {
+                    "kind": "struct",
+                    "fields": { "note": { "schema": { "kind": "string" } } }
+                }
+            },
+            "roles": {
+                "lead": { "view": "all", "brief": { "work": { "fields": ["project", "summary"] } } }
+            },
+            "classes": {}, "checks": {}, "actions": {}, "messages": {},
+            "roster": { "seating": {}, "caps": {}, "grants": {} },
+            "root": "work",
+            "protocols": {
+                "work": {
+                    "data": "work-data",
+                    "display": { "title": "Ship {{project}} ({{summary}})", "fields": ["project", "summary"] },
+                    "states": ["open", "closed"], "start": "open", "final": ["closed"],
+                    "children": [],
+                    "steps": [{
+                        "name": "finish", "from": "open", "to": "closed",
+                        "needs": [{ "kind": "answer", "roles": ["lead"], "shape": "done" }],
+                        "then": []
+                    }]
+                }
+            }
+        })
+    }
+
+    fn declared_display_world() -> (ReplayedWorld, TimestampMs) {
+        let dir = telar_scratch::scratch("declared-display").unwrap();
+        let spec_path = dir.join("spec.json");
+        let scen_path = dir.join("scen.scenario.json");
+        let raw_scen = json!({
+            "format": "telar.scenario/1",
+            "id": "display/case",
+            "title": "Declared display case",
+            "spec": "spec.json",
+            "steps": [{
+                "input": {
+                    "kind": "open",
+                    "protocol": "work",
+                    "data": { "summary": "go", "project": "alpha", "extra": "z" },
+                    "as": "w"
+                }
+            }]
+        });
+        fs::write(&spec_path, declared_display_spec().to_string()).unwrap();
+        fs::write(&scen_path, raw_scen.to_string()).unwrap();
+        write_trail(&scen_path, &dir.join("trail.sqlite"), &[]).unwrap();
+        let kind = PowerKind::Files {
+            root: dir.to_str().unwrap().to_owned(),
+        };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        let files = FilesPower::from_grant(grant).unwrap();
+        let db = files.open_existing_sqlite("trail.sqlite").unwrap();
+        let store = SqliteTrailStore::open_existing_granted(db).unwrap();
+        let world = replay_from_store(&store, &ValidatorRegistry::new()).unwrap();
+        let last = world.entries().last().unwrap().at().as_i64();
+        (world, TimestampMs::new(last.saturating_add(90_000)))
+    }
+
+    #[test]
+    fn case_doc_declared_display_title_fields_and_sections_hold_both_ways() {
+        let (w, now) = declared_display_world();
+        let sec = view(&parameterized_view_inputs(now), &ViewFilter::default()).unwrap();
+        let mut inp = inputs(&w, "c-000001", now);
+        inp.sections = vec![sec];
+        let doc = case_with_data(&inp, DataMode::WithData);
+        assert_eq!(doc.title, "Ship alpha (go)");
+        assert_eq!(doc.title_source, "declared");
+        assert_eq!(doc.fields, vec!["project", "summary", "extra"]);
+        assert_eq!(doc.sections.len(), 1);
+        let schema = parse_exact_json(SCHEMA).unwrap();
+        let json_text = render::json(&doc).unwrap();
+        let errs = validate_json_schema(&schema, &[], &parse_exact_json(&json_text).unwrap());
+        assert!(errs.is_empty(), "{json_text}: {errs:?}");
+        let mut rendered = lines(&doc, now);
+        both_ways(&doc, &rendered, now).unwrap();
+        let plain = render::plain(&rendered);
+        assert!(plain.contains("Ship alpha (go)"), "{plain}");
+        assert!(plain.contains("decisions"), "{plain}");
+        for line in &mut rendered {
+            line.retain(|s| s.source.as_deref() != Some("/sections/0/rows/0/id"));
+        }
+        let err = both_ways(&doc, &rendered, now).unwrap_err();
+        assert!(err.starts_with("(b) /rows/0/id"), "{err}");
+    }
+
+    fn big_view_section(now: TimestampMs, rows_count: usize) -> ViewDoc {
+        let mut meta = sample_view_meta();
+        meta.limit = rows_count;
+        let rows: Vec<_> = (0..rows_count)
+            .map(|i| {
+                json!({
+                    "id": format!("f-{i:06}"),
+                    "title": format!("Decision row {i} with enough text to exceed the compact budget"),
+                    "at": "2026-12-06T10:00:00Z",
+                    "cost": 1.25,
+                    "raw": { "n": i },
+                    "supersedes": null
+                })
+                .as_object()
+                .unwrap()
+                .clone()
+            })
+            .collect();
+        let inputs = ViewInputs {
+            meta,
+            args: BTreeMap::new(),
+            instances: vec![InstanceViewRows {
+                instance: String::from("acme"),
+                rows,
+            }],
+            multi_instance: false,
+            skipped: Vec::new(),
+            now,
+        };
+        view(&inputs, &ViewFilter::default()).unwrap()
+    }
+
+    #[test]
+    fn show_compact_preserves_answer_and_guide_and_marks_overflow_over_8kb() {
+        let (w, now) = world("base");
+        let seat_id = SeatId::new("s-000002").unwrap();
+        let lay = Layout {
+            width: Some(80),
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let mut doc = show(&ShowInputs {
+            instance: String::from("fixture"),
+            world: &w,
+            seat_id: &seat_id,
+            sections: BTreeMap::new(),
+            now,
+            mode: ShowMode::Compact,
+        })
+        .unwrap();
+        doc.debts[0].guide_bytes = 512;
+        doc.debts[0].sections = vec![big_view_section(now, 80), big_view_section(now, 80)];
+        let lines = render::show(&doc, &lay, ShowMode::Compact);
+        verify_show_both_ways(&doc, &lines, &lay, ShowMode::Compact).unwrap();
+        let text = render::plain(&lines);
+        assert!(text.len() <= 8192, "compact show {} bytes", text.len());
+        assert!(text.contains("owe"), "{text}");
+        assert!(text.contains(&doc.debts[0].command), "{text}");
+        assert!(text.contains(&doc.debts[0].dry_run_command), "{text}");
+        assert!(text.contains("512 bytes · telar show --full"), "{text}");
+        assert!(
+            text.contains("omitted:")
+                && text.contains("sections")
+                && text.contains("telar show --json"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn show_compact_caps_long_state_name_below_8kb() {
+        let (w, now) = world("base");
+        let seat_id = SeatId::new("s-000002").unwrap();
+        let lay = Layout {
+            width: Some(80),
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let long_state = "s".repeat(9_000);
+        for mode in [ShowMode::Compact, ShowMode::Full] {
+            let mut doc = show(&ShowInputs {
+                instance: String::from("fixture"),
+                world: &w,
+                seat_id: &seat_id,
+                sections: BTreeMap::new(),
+                now,
+                mode,
+            })
+            .unwrap();
+            doc.debts[0].state = long_state.clone();
+            let lines = render::show(&doc, &lay, mode);
+            verify_show_both_ways(&doc, &lines, &lay, mode).unwrap();
+            let text = render::plain(&lines);
+            if mode == ShowMode::Compact {
+                assert!(text.len() <= 8192, "compact show {} bytes", text.len());
+                assert!(text.contains("9000 chars, telar show --full"), "{text}");
+                assert!(text.contains(&doc.debts[0].command), "{text}");
+            } else {
+                assert!(text.contains(&long_state), "full mode must keep state");
+            }
+        }
+    }
+
+    #[test]
+    fn show_compact_120_brief_fields_marks_exact_overflow() {
+        let (w, now) = world("base");
+        let seat_id = SeatId::new("s-000002").unwrap();
+        let lay = Layout {
+            width: Some(80),
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let mut doc = show(&ShowInputs {
+            instance: String::from("fixture"),
+            world: &w,
+            seat_id: &seat_id,
+            sections: BTreeMap::new(),
+            now,
+            mode: ShowMode::Compact,
+        })
+        .unwrap();
+        doc.debts[0].guide_bytes = 256;
+        doc.debts[0].fields = (0..120)
+            .map(|i| ShowBriefFieldDoc {
+                name: format!("field_{i:03}"),
+                value: Value::String(format!("value-{i:03}-{}", "v".repeat(60))),
+                escape_command: String::from("telar case c-000002 --data"),
+            })
+            .collect();
+        let mut lines = render::show(&doc, &lay, ShowMode::Compact);
+        verify_show_both_ways(&doc, &lines, &lay, ShowMode::Compact).unwrap();
+        let text = render::plain(&lines);
+        assert!(text.len() <= 8192, "compact show {} bytes", text.len());
+        assert!(text.contains(&doc.debts[0].command), "{text}");
+        assert!(text.contains(&doc.debts[0].dry_run_command), "{text}");
+        assert!(text.contains("256 bytes · telar show --full"), "{text}");
+        assert!(
+            text.contains("omitted:")
+                && text.contains("fields")
+                && text.contains("telar show --json"),
+            "{text}"
+        );
+        lines.retain(|line| {
+            !line
+                .iter()
+                .any(|s| s.source.as_deref() == Some("/debts/0/fields"))
+        });
+        let err = verify_show_both_ways(&doc, &lines, &lay, ShowMode::Compact).unwrap_err();
+        assert!(err.starts_with("(b) /debts/0/fields/"), "{err}");
+    }
+
+    fn unicode_meta_spec() -> Value {
+        let prefix = "😀".repeat(80);
+        let mut variants = serde_json::Map::new();
+        let mut steps = Vec::new();
+        for i in 0..24 {
+            let vname = format!("{prefix}v{i:02}");
+            let mut fields = serde_json::Map::new();
+            fields.insert(
+                format!("{prefix}{i:02}"),
+                json!({ "schema": { "kind": "string" } }),
+            );
+            variants.insert(vname.clone(), json!({ "kind": "struct", "fields": fields }));
+            steps.push(json!({
+                "name": format!("finish-{i:02}"), "from": "open", "to": "closed",
+                "needs": [{ "kind": "answer", "roles": ["lead"], "shape": "big-union", "variants": [vname] }],
+                "then": []
+            }));
+        }
+        json!({
+            "format": "telar.spec/1", "name": "unicode-meta",
+            "schemas": {
+                "work-data": { "kind": "struct", "fields": {} },
+                "big-union": { "kind": "union", "tag": "_tag", "variants": variants }
+            },
+            "roles": { "lead": { "view": "all" } },
+            "classes": {}, "checks": {}, "actions": {}, "messages": {},
+            "roster": { "seating": {}, "caps": {}, "grants": {} }, "root": "work",
+            "protocols": { "work": {
+                "data": "work-data", "states": ["open", "closed"], "start": "open", "final": ["closed"],
+                "children": [], "steps": steps
+            }}
+        })
+    }
+
+    fn unicode_meta_world() -> (ReplayedWorld, TimestampMs) {
+        let dir = telar_scratch::scratch("unicode-meta").unwrap();
+        let spec_path = dir.join("spec.json");
+        let scen_path = dir.join("scen.scenario.json");
+        let raw_scen = json!({
+            "format": "telar.scenario/1", "id": "unicode/meta", "title": "24 unicode variants and fields",
+            "spec": "spec.json",
+            "steps": [
+                { "input": { "kind": "open", "protocol": "work", "data": {}, "as": "w" } },
+                { "input": { "kind": "bind-seat", "binding": "case", "case": "$w", "role": "lead", "as": "l" } }
+            ]
+        });
+        fs::write(&spec_path, unicode_meta_spec().to_string()).unwrap();
+        fs::write(&scen_path, raw_scen.to_string()).unwrap();
+        write_trail(&scen_path, &dir.join("trail.sqlite"), &[]).unwrap();
+        let kind = PowerKind::Files {
+            root: dir.to_str().unwrap().to_owned(),
+        };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        let files = FilesPower::from_grant(grant).unwrap();
+        let db = files.open_existing_sqlite("trail.sqlite").unwrap();
+        let store = SqliteTrailStore::open_existing_granted(db).unwrap();
+        let world = replay_from_store(&store, &ValidatorRegistry::new()).unwrap();
+        let last = world.entries().last().unwrap().at().as_i64();
+        (world, TimestampMs::new(last.saturating_add(90_000)))
+    }
+
+    #[test]
+    fn show_compact_budgets_24_unicode_variants_and_answer_fields_on_admitted_spec() {
+        let (w, now) = unicode_meta_world();
+        let seat_id = SeatId::new("s-000001").unwrap();
+        let lay = Layout {
+            width: Some(80),
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        for mode in [ShowMode::Compact, ShowMode::Full] {
+            let doc = show(&ShowInputs {
+                instance: String::from("unicode-meta"),
+                world: &w,
+                seat_id: &seat_id,
+                sections: BTreeMap::new(),
+                now,
+                mode,
+            })
+            .unwrap();
+            assert_eq!(doc.debts[0].variants.as_ref().unwrap().len(), 24);
+            assert_eq!(doc.debts[0].answer_fields.len(), 24);
+            let lines = render::show(&doc, &lay, mode);
+            verify_show_both_ways(&doc, &lines, &lay, mode).unwrap();
+            let text = render::plain(&lines);
+            if mode == ShowMode::Compact {
+                assert!(text.len() <= 8192, "compact show {} bytes", text.len());
+                assert!(text.contains(&doc.debts[0].command), "{text}");
+                assert!(text.contains(&doc.debts[0].dry_run_command), "{text}");
+                assert!(text.contains("telar show --json"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn show_compact_optional_steps_overflow_counts_hidden_steps() {
+        let (w, now) = world("base");
+        let seat_id = SeatId::new("s-000002").unwrap();
+        let lay = Layout {
+            width: Some(80),
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let mut doc = show(&ShowInputs {
+            instance: String::from("fixture"),
+            world: &w,
+            seat_id: &seat_id,
+            sections: BTreeMap::new(),
+            now,
+            mode: ShowMode::Compact,
+        })
+        .unwrap();
+        doc.optional_steps = (0..15)
+            .map(|i| ShowOptionalStepDoc {
+                role: String::from("reader"),
+                case: format!("c-{i:06}"),
+                protocol: String::from("reading"),
+                state: String::from("asked"),
+                step: String::from("withdraw"),
+                to: None,
+                what: String::from("withdraw reading case"),
+                command: format!("telar withdraw c-{i:06}"),
+            })
+            .collect();
+        let mut lines = render::show(&doc, &lay, ShowMode::Compact);
+        verify_show_both_ways(&doc, &lines, &lay, ShowMode::Compact).unwrap();
+        let text = render::plain(&lines);
+        assert!(
+            text.contains("… 5 more optional steps: telar show --full"),
+            "{text}"
+        );
+        lines.retain(|line| {
+            !line
+                .iter()
+                .any(|s| s.source.as_deref() == Some("/optionalSteps"))
+        });
+        let err = verify_show_both_ways(&doc, &lines, &lay, ShowMode::Compact).unwrap_err();
+        assert!(err.starts_with("(b) /optionalSteps/10/"), "{err}");
     }
 }

@@ -65,7 +65,9 @@ mod tests {
 
         fn seat_show(&self, seat: &str) -> Value {
             let mut cmd = self.telar();
-            let out = cmd.env("TELAR_SEAT", format!("acme/{seat}")).arg("show");
+            let out = cmd
+                .env("TELAR_SEAT", format!("acme/{seat}"))
+                .args(["show", "--json", "--full"]);
             serde_json::from_slice(&out.assert().code(0).get_output().stdout).unwrap()
         }
 

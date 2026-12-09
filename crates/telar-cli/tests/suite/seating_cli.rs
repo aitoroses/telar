@@ -609,7 +609,7 @@ export const call = multi.call;
         assert_eq!(amb_show["code"], "AMBIGUOUS_SEAT", "{amb_show}");
         assert!(amb_show["fix"].as_str().unwrap().contains("--seat"));
         assert_eq!(
-            json_out(&team, &["show", "--seat", "s-000002"])["seat"]["id"],
+            json_out(&team, &["show", "--json", "--seat", "s-000002"])["seat"]["id"],
             "s-000002"
         );
 

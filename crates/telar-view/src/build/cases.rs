@@ -1,4 +1,4 @@
-use super::lib::{cost_map, empty_cost, fallback_title, iso, waiting_debts};
+use super::lib::{case_title, cost_map, empty_cost, iso, waiting_debts};
 use crate::doc::{
     CasesDoc, CasesRow, CasesScope, CostDoc, FoldedChildren, InstanceCount, OverflowMarker,
     SkippedInstance,
@@ -29,6 +29,8 @@ pub enum ListLayout {
     Flat,
 }
 
+pub const DEFAULT_CASES_LIMIT: usize = 50;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CasesFilter {
     pub phase: PhaseFilter,
@@ -38,7 +40,7 @@ pub struct CasesFilter {
     pub waiting_on: Option<String>,
     pub under: Option<String>,
     pub stuck: Toggle,
-    pub limit: usize,
+    pub limit: Option<usize>,
     pub layout: ListLayout,
     pub match_words: Vec<String>,
     pub fields: Vec<String>,
@@ -54,7 +56,7 @@ impl Default for CasesFilter {
             waiting_on: None,
             under: None,
             stuck: Toggle::Off,
-            limit: 50,
+            limit: None,
             layout: ListLayout::Tree,
             match_words: Vec::new(),
             fields: Vec::new(),
@@ -217,10 +219,11 @@ fn apply_limit(
     single_inst: Option<&str>,
 ) -> Option<OverflowMarker> {
     let total = slots.len();
-    if filter.limit == 0 || total <= filter.limit {
+    let limit = filter.limit.unwrap_or(DEFAULT_CASES_LIMIT);
+    if limit == 0 || total <= limit {
         return None;
     }
-    slots.truncate(filter.limit);
+    slots.truncate(limit);
     let kept: BTreeSet<String> = slots
         .iter()
         .filter_map(|(i, id, _)| {
@@ -593,7 +596,7 @@ fn matches_case(
         return false;
     }
     q.words.is_empty() || {
-        let low = fallback_title(snap).to_lowercase();
+        let low = case_title(inst.world, snap).0.to_lowercase();
         q.words.iter().all(|w| low.contains(w.as_str()))
     }
 }
@@ -696,7 +699,7 @@ fn make_row(
         state_since: iso(state_since),
         age_ms,
         waiting_on: waiting_on.into_iter().collect(),
-        title: fallback_title(snap),
+        title: case_title(inst.world, snap).0,
         cost,
         data: snap
             .data()
@@ -771,6 +774,9 @@ fn overflow_cmd(filter: &CasesFilter, single_inst: Option<&str>) -> String {
 
 fn wide_cmd(filter: &CasesFilter, single_inst: Option<&str>) -> String {
     let mut parts = base_cmd(filter, single_inst);
+    if let Some(limit) = filter.limit {
+        parts.push(format!("--limit {limit}"));
+    }
     parts.push(String::from("--wide"));
     parts.join(" ")
 }

@@ -3,7 +3,7 @@ use super::grants::{RawGranteeGrants, convert_roster_grants};
 use super::ids::{
     ActionId, BoundName, CasesHash, CheckId, ClassName, FieldName, LabelKey, LabelValue,
     MessageKindName, ObserverId, ProtocolName, RoleName, RosterHash, SchemaName, SlotLimit,
-    SlotName, StateName, StepName, UpcasterId,
+    SlotName, StateName, StepName, UpcasterId, is_identifier,
 };
 use super::jcs::{ExactJson, JsonInteger};
 use super::problems::NonEmptyVec;
@@ -14,12 +14,14 @@ use super::spec::{
 };
 use super::spec_protocol::{
     AckDecl, ArgValue, AuthorizationTarget, BoundByField, BoundLimit, BoundSpec, BriefPiece,
-    ChildFilter, ChildrenCondition, DurationMs, EffectSpec, EngineManagedFieldPolicy,
-    FinalStateName, ManagedFieldSource, MessageDecl, MessageField, MissAction, MissArg, MissPolicy,
-    NeedSpec, ParentNeed, ParentOp, ProtocolSpec, RecordDataSource, RecordMode, StepBound,
-    StepSpec, ViewKind, ViewPolicy, WithdrawSpec,
+    ChildFilter, ChildrenCondition, DisplaySectionSpec, DisplaySpec, DurationMs, EffectSpec,
+    EngineManagedFieldPolicy, FinalStateName, ManagedFieldSource, MessageDecl, MessageField,
+    MissAction, MissArg, MissPolicy, NeedSpec, ParentNeed, ParentOp, ProtocolSpec,
+    RecordDataSource, RecordMode, RoleProtocolBriefSpec, SectionArg, StepBound, StepSpec, ViewKind,
+    ViewPolicy, WithdrawSpec,
 };
 use super::template::{GuideTemplate, ParsedTemplate};
+use core::num::NonZeroU64;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,18 +30,22 @@ fn map_views(raw: BTreeMap<RoleName, RawViewPolicy>) -> BTreeMap<RoleName, ViewP
     BTreeMap::from_iter(raw.into_iter().map(|(k, v)| (k, convert_view_policy(&v))))
 }
 
+type RoleProtocolBriefs = BTreeMap<RoleName, BTreeMap<ProtocolName, RoleProtocolBriefSpec>>;
+
 type RoleDecls = (
     BTreeMap<RoleName, ViewPolicy>,
     BTreeMap<RoleName, RoleSeatLabels>,
     BTreeMap<RoleName, GuideTemplate>,
     BTreeMap<RoleName, Vec<BriefPiece>>,
+    RoleProtocolBriefs,
 );
 
-fn map_roles(raw: BTreeMap<RoleName, RawRoleDecl>) -> RoleDecls {
+fn map_roles(raw: BTreeMap<RoleName, RawRoleDecl>) -> Result<RoleDecls, Vec<SpecProblem>> {
     let mut views = BTreeMap::new();
     let mut labels = BTreeMap::new();
     let mut guides = BTreeMap::new();
     let mut briefs = BTreeMap::new();
+    let mut proto_briefs = BTreeMap::new();
     for (role, decl) in raw {
         let view = convert_view_policy(&RawViewPolicy {
             view: decl.view,
@@ -55,11 +61,99 @@ fn map_roles(raw: BTreeMap<RoleName, RawRoleDecl>) -> RoleDecls {
         if let Some(guide) = decl.guide {
             guides.insert(role.clone(), GuideTemplate::unparsed(guide));
         }
-        if let Some(brief) = decl.brief {
-            briefs.insert(role, brief);
+        match decl.brief {
+            Some(RawRoleBrief::Pieces(pieces)) => {
+                briefs.insert(role, pieces);
+            }
+            Some(RawRoleBrief::Protocols(map)) => {
+                let converted = convert_role_protocol_briefs(&role, map)?;
+                proto_briefs.insert(role, converted);
+            }
+            None => {}
         }
     }
-    (views, labels, guides, briefs)
+    Ok((views, labels, guides, briefs, proto_briefs))
+}
+
+type ProtocolBriefMap = BTreeMap<ProtocolName, RoleProtocolBriefSpec>;
+
+fn convert_role_protocol_briefs(
+    role: &RoleName,
+    raw: BTreeMap<ProtocolName, RawProtocolBriefDecl>,
+) -> Result<ProtocolBriefMap, Vec<SpecProblem>> {
+    try_map(raw, |pname, decl| {
+        let base = format!("roles.{role}.brief.{pname}");
+        let sections = convert_display_sections(decl.sections, &format!("{base}.sections"))?;
+        Ok(RoleProtocolBriefSpec {
+            fields: decl.fields,
+            sections,
+        })
+    })
+}
+
+fn convert_display(raw: RawDisplayDecl, path: &str) -> Result<DisplaySpec, SpecProblem> {
+    let sections = convert_display_sections(raw.sections, &format!("{path}.sections"))?;
+    Ok(DisplaySpec {
+        title: raw.title.map(GuideTemplate::unparsed),
+        fields: raw.fields,
+        sections,
+    })
+}
+
+fn convert_display_sections(
+    raw: Vec<RawDisplaySectionDecl>,
+    path: &str,
+) -> Result<Vec<DisplaySectionSpec>, SpecProblem> {
+    raw.into_iter()
+        .enumerate()
+        .map(|(i, sec)| convert_display_section(sec, &format!("{path}[{i}]")))
+        .collect()
+}
+
+fn convert_display_section(
+    raw: RawDisplaySectionDecl,
+    path: &str,
+) -> Result<DisplaySectionSpec, SpecProblem> {
+    if !is_identifier(&raw.view) {
+        return Err(wire_err(
+            &format!("{path}.view"),
+            format!("invalid view identifier {:?}", raw.view),
+        ));
+    }
+    let mut args = BTreeMap::new();
+    for (k, v) in raw.args {
+        args.insert(
+            k.clone(),
+            convert_section_arg(v, &format!("{path}.args.{k}"))?,
+        );
+    }
+    let limit = raw
+        .limit
+        .map(|n| {
+            NonZeroU64::new(n)
+                .ok_or_else(|| wire_err(&format!("{path}.limit"), "section limit must be >= 1"))
+        })
+        .transpose()?;
+    Ok(DisplaySectionSpec {
+        view: raw.view,
+        args,
+        show: raw.show,
+        limit,
+    })
+}
+
+fn convert_section_arg(raw: RawSectionArg, path: &str) -> Result<SectionArg, SpecProblem> {
+    match raw {
+        RawSectionArg::Token(tok) if tok == "$case" => Ok(SectionArg::Case),
+        RawSectionArg::Token(tok) if tok == "$parent" => Ok(SectionArg::Parent),
+        RawSectionArg::Token(tok) => Err(wire_err(
+            path,
+            format!(
+                "unknown section arg {tok:?}; expected \"$case\", \"$parent\", or {{\"$field\": \"<name>\"}}"
+            ),
+        )),
+        RawSectionArg::Field { field } => Ok(SectionArg::Field(field)),
+    }
 }
 
 fn convert_seat_label(raw: RawSeatLabel, path: &str) -> Result<SeatLabel, SpecProblem> {
@@ -134,6 +228,52 @@ struct RawViewPolicy {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum RawSectionArg {
+    Token(String),
+    Field {
+        #[serde(rename = "$field")]
+        field: FieldName,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDisplaySectionDecl {
+    view: String,
+    #[serde(default)]
+    args: BTreeMap<String, RawSectionArg>,
+    show: Option<Vec<String>>,
+    limit: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDisplayDecl {
+    title: Option<String>,
+    #[serde(default)]
+    fields: Vec<FieldName>,
+    #[serde(default)]
+    sections: Vec<RawDisplaySectionDecl>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProtocolBriefDecl {
+    #[serde(default)]
+    fields: Vec<FieldName>,
+    #[serde(default)]
+    sections: Vec<RawDisplaySectionDecl>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawRoleBrief {
+    Pieces(Vec<BriefPiece>),
+    Protocols(BTreeMap<ProtocolName, RawProtocolBriefDecl>),
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawRoleDecl {
     view: ViewKind,
@@ -142,7 +282,7 @@ struct RawRoleDecl {
     #[serde(default)]
     seat_labels: BTreeMap<LabelKey, Vec<LabelValue>>,
     guide: Option<String>,
-    brief: Option<Vec<BriefPiece>>,
+    brief: Option<RawRoleBrief>,
 }
 
 #[derive(Deserialize)]
@@ -187,6 +327,7 @@ struct RawProtocol {
     brief: Option<Vec<BriefPiece>>,
     #[serde(default)]
     role_briefs: BTreeMap<RoleName, Vec<BriefPiece>>,
+    display: Option<RawDisplayDecl>,
     guide: Option<String>,
     children: Vec<ProtocolName>,
     #[serde(default, rename = "bounds")]
@@ -407,18 +548,9 @@ pub(super) fn convert_raw_spec(
     let checks = try_map(raw.checks, |k, v| {
         convert_check(k, v, exact_checks.and_then(|c| c.get(k.as_str())))
     })?;
-    let exact_msgs = exact.get("messages");
-    let messages = try_map(raw.messages, |k, v| {
-        let path = format!("messages.{k}.ack");
-        let ack = exact_msgs.and_then(|m| m.get(k.as_str())?.get("ack"));
-        Ok(MessageDecl {
-            payload_schema: v.payload,
-            template: v.template,
-            parsed_template: ParsedTemplate::uninitialized(),
-            ack: convert_ack(ack, &path)?,
-        })
-    })?;
-    let (roles, role_seat_labels, role_guides, role_briefs) = map_roles(raw.roles);
+    let messages = convert_messages(raw.messages, exact.get("messages"))?;
+    let (roles, role_seat_labels, role_guides, role_briefs, role_protocol_briefs) =
+        map_roles(raw.roles)?;
     let cases = CasesSpec::from_parts(CasesSpecParts {
         name: raw.name,
         schemas,
@@ -426,6 +558,7 @@ pub(super) fn convert_raw_spec(
         role_seat_labels,
         role_guides,
         role_briefs,
+        role_protocol_briefs,
         classes: raw.classes,
         checks,
         actions: raw.actions,
@@ -447,6 +580,24 @@ pub(super) fn convert_raw_spec(
         roster_hash,
     };
     Ok((cases, roster))
+}
+
+type MessageDeclMap = BTreeMap<MessageKindName, MessageDecl>;
+
+fn convert_messages(
+    raw: BTreeMap<MessageKindName, RawMessage>,
+    exact_msgs: Option<&ExactJson>,
+) -> Result<MessageDeclMap, Vec<SpecProblem>> {
+    try_map(raw, |k, v| {
+        let path = format!("messages.{k}.ack");
+        let ack = exact_msgs.and_then(|m| m.get(k.as_str())?.get("ack"));
+        Ok(MessageDecl {
+            payload_schema: v.payload,
+            template: v.template,
+            parsed_template: ParsedTemplate::uninitialized(),
+            ack: convert_ack(ack, &path)?,
+        })
+    })
 }
 
 type SlotLimits = BTreeMap<SlotName, SlotLimit>;
@@ -575,6 +726,10 @@ fn convert_protocol(
         .withdraw
         .map(|w| convert_withdraw(w, exact_w, &format!("{ppath}.withdraw")))
         .transpose()?;
+    let display = raw
+        .display
+        .map(|d| convert_display(d, &format!("{ppath}.display")))
+        .transpose()?;
     Ok(ProtocolSpec {
         states: raw.states,
         start: raw.start,
@@ -589,6 +744,7 @@ fn convert_protocol(
         role_views: map_views(raw.role_views),
         brief: raw.brief,
         role_briefs: raw.role_briefs,
+        display,
         guide: raw.guide.map(GuideTemplate::unparsed),
         children: raw.children,
         bounds,

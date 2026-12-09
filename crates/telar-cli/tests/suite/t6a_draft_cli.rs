@@ -565,7 +565,7 @@ export function call(frame) {
     }
 
     fn show_variants(home: &Home) -> Vec<String> {
-        let out = home.seat(LEAD).arg("show").output().unwrap();
+        let out = home.seat(LEAD).args(["show", "--json"]).output().unwrap();
         assert!(out.status.success(), "{}", stderr(&out));
         let view: Value = serde_json::from_slice(&out.stdout).unwrap();
         view["debts"][0]["variants"]
@@ -672,7 +672,11 @@ export function call(frame) {
     }
 
     fn show_case_state(home: &Home) -> String {
-        let out = home.seat(LEAD).arg("show").output().unwrap();
+        let out = home
+            .seat(LEAD)
+            .args(["show", "--json", "--full"])
+            .output()
+            .unwrap();
         assert!(out.status.success(), "{}", stderr(&out));
         let view: Value = serde_json::from_slice(&out.stdout).unwrap();
         view["cases"][0]["state"].as_str().unwrap().to_owned()
@@ -722,7 +726,7 @@ export function call(frame) {
         scenario["steps"].as_array_mut().unwrap().truncate(2);
         let home = Home::new("t6a-optional-draft", "t6a");
         home.place_value(&scenario, &[]);
-        let shown = home.seat(LEAD).arg("show").output().unwrap();
+        let shown = home.seat(LEAD).args(["show", "--json"]).output().unwrap();
         let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
         let listed: Vec<&Value> = shown["debts"].as_array().unwrap().iter().collect();
         assert_eq!(

@@ -16,6 +16,7 @@ use super::inbox::{SeatMessage, compute_seat_cases, compute_seat_messages};
 use super::moves::{self, CaseMove, MovePlan};
 use super::needs::{PeerEval, case_awaited_cases};
 use super::next_steps::{NextStep, compute_next_steps};
+use super::optional_steps::{OptionalStep, compute_seat_optional_steps};
 use super::progress::{CaseProgress, compute_case_progress};
 use super::queries::{
     AnswerNeed, DebtSubject, Listing, MessageMove, OpenDebt, OpenReceipt, compute_answer_needs,
@@ -345,6 +346,17 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     #[must_use]
     pub fn seat_answerable(&self, seat_id: &SeatId) -> Vec<OpenDebt> {
         self.listed_seat_debts(seat_id, Listing::Answerable)
+    }
+
+    #[must_use]
+    pub fn seat_optional_steps(&self, seat_id: &SeatId) -> Vec<OptionalStep> {
+        let mut evals = self.evaluators.borrow_mut();
+        compute_seat_optional_steps(
+            self.reducer.artifacts(),
+            self.reducer.table(),
+            seat_id,
+            (&self.validators, &mut **evals),
+        )
     }
 
     fn listed_seat_debts(&self, seat_id: &SeatId, listing: Listing) -> Vec<OpenDebt> {

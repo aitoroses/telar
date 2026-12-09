@@ -69,15 +69,15 @@ Error (`name: "SpecCompileError"`) thrown by [`compile`](#compile) with `path` l
 ### `role`
 
 ```ts
-import { role, type BriefPiece, type Guide, type Role, type SeatLabelsDef, type ViewKind } from "telar/spec";
+import { role, type BriefPiece, type Guide, type Role, type RoleBriefMap, type SeatLabelsDef, type ViewKind } from "telar/spec";
 
 role satisfies <const Name extends string, const Labels extends SeatLabelsDef>(
   name: Name,
-  def: { readonly view: ViewKind; readonly includePredecessor?: boolean; readonly seatLabels?: Labels; readonly guide?: Guide; readonly brief?: readonly BriefPiece[] },
+  def: { readonly view: ViewKind; readonly includePredecessor?: boolean; readonly seatLabels?: Labels; readonly guide?: Guide; readonly brief?: readonly BriefPiece[] | RoleBriefMap },
 ) => Role<Name, Labels>;
 ```
 
-Declares a frozen `Role<Name, Labels>` with default [view](../learn/03-roles-seats-and-views.md#view) (`"all" | "lineage" | "blind"`) and optional `includePredecessor`, `seatLabels`, [`guide`](#guide), and default `brief` pieces. Invalid names, duplicate labels, or unknown brief pieces fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Role](../learn/02-protocols-and-needs.md#role) and [View](../learn/03-roles-seats-and-views.md#view).
+Declares a frozen `Role<Name, Labels>` with default [view](../learn/03-roles-seats-and-views.md#view) (`"all" | "lineage" | "blind"`) and optional `includePredecessor`, `seatLabels`, [`guide`](#guide), and `brief` — either a legacy `BriefPiece[]` array or a per-protocol [`RoleBriefMap`](spec-types.md#rolebriefmap) declaring `fields` and `sections` rendered in [`telar show`](cli.md#telar-show). Invalid names, duplicate labels, unknown brief pieces, unknown protocol keys, unknown fields, or invalid section declarations fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Role](../learn/02-protocols-and-needs.md#role) and [View](../learn/03-roles-seats-and-views.md#view).
 
 ### `roleBrief`
 
@@ -217,10 +217,10 @@ Frozen namespace of `MessageArgRef` handles (`msg.id`, `msg.kind`, `msg.toRole`,
 
 ```ts
 import {
-  protocol, type AnyRole, type BriefPiece, type Effect, type FieldHandlesOfProtocolData,
-  type FieldRef, type Guide, type NonEmpty, type Protocol, type ProtocolAckOverride,
-  type ProtocolDataInput, type ProtocolTarget, type RoleBriefOverride, type RoleViewOverride,
-  type Step, type UpcasterId,
+  protocol, type AnyRole, type BriefPiece, type DisplaySectionInput, type Effect,
+  type FieldHandlesOfProtocolData, type FieldRef, type Guide, type NonEmpty, type Protocol,
+  type ProtocolAckOverride, type ProtocolDataInput, type ProtocolTarget, type RoleBriefOverride,
+  type RoleViewOverride, type Step, type UpcasterId,
 } from "telar/spec";
 
 protocol satisfies <const Name extends string, const S extends string, const F extends NoInfer<S>, D extends ProtocolDataInput = ProtocolDataInput>(
@@ -231,6 +231,11 @@ protocol satisfies <const Name extends string, const S extends string, const F e
     readonly data: D; readonly dataName?: string; readonly openDataName?: string;
     readonly predecessor?: { readonly field: FieldRef<string, string | undefined>; readonly protocol?: ProtocolTarget };
     readonly roleViews?: readonly RoleViewOverride[]; readonly brief?: readonly BriefPiece[]; readonly roleBriefs?: readonly RoleBriefOverride[];
+    readonly display?: {
+      readonly title?: Guide | ((data: FieldHandlesOfProtocolData<D>) => Guide);
+      readonly fields?: readonly (string | FieldRef)[];
+      readonly sections?: readonly DisplaySectionInput[];
+    };
     readonly guide?: Guide | ((data: FieldHandlesOfProtocolData<D>) => Guide);
     readonly children?: readonly ProtocolTarget[]; readonly acks?: readonly ProtocolAckOverride[];
     readonly upcaster?: UpcasterId;
@@ -245,7 +250,7 @@ protocol satisfies <const Name extends string, const S extends string, const F e
 ) => Protocol<Name, S, F, D>;
 ```
 
-Declares a frozen `Protocol<Name, S, F, D>` with at least two `states`, `start`, non-empty `final`, optional `standing`, optional `slots` (mapping each named [slot](../learn/02-protocols-and-needs.md#slot) to the non-empty list of non-final states that occupy it), `data` ([`fields`](spec-schema.md#fields), a [contract](../learn/02-protocols-and-needs.md#contract), or a plain field map), optional `dataName`, `openDataName`, `predecessor`, `roleViews`, `brief`, `roleBriefs`, `guide`, `children`, `acks`, an [`upcaster`](upcasters.md) id, an optional `withdraw` rule (`roles`, optional `states`, optional cleanup `then` effects, and optional `guide`), and non-empty `steps`. Duplicate states/steps, states outside `states`, standing or slot states also marked final, or invalid references fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Protocol](../learn/01-why-telar.md#protocol).
+Declares a frozen `Protocol<Name, S, F, D>` with at least two `states`, `start`, non-empty `final`, optional `standing`, optional `slots` (mapping each named [slot](../learn/02-protocols-and-needs.md#slot) to the non-empty list of non-final states that occupy it), `data` ([`fields`](spec-schema.md#fields), a [contract](../learn/02-protocols-and-needs.md#contract), or a plain field map), optional `dataName`, `openDataName`, `predecessor`, `roleViews`, `brief`, `roleBriefs`, optional `display` (`title` template over case data, ordered `fields` list, and `sections` referencing declared views), `guide`, `children`, `acks`, an [`upcaster`](upcasters.md) id, an optional `withdraw` rule (`roles`, optional `states`, optional cleanup `then` effects, and optional `guide`), and non-empty `steps`. Duplicate states/steps, states outside `states`, standing or slot states also marked final, unknown display/section field references, or invalid references fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Protocol](../learn/01-why-telar.md#protocol).
 
 ### `protocolRef`
 

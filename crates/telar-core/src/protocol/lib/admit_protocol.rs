@@ -1,11 +1,14 @@
 use super::admit_computed::verify_seat_label;
 use super::admit_verifier::{ArgMap, PinnedClassMap, RoleAccMap, StepCtx, Verifier};
 use super::admit_verify::{check_role_exists, check_schema_exists};
-use super::ids::{CheckId, MessageKindName, ProtocolName, RoleName, StateName, StepName};
+use super::ids::{
+    CheckId, FieldName, MessageKindName, ProtocolName, RoleName, StateName, StepName,
+};
+use super::schema::FieldSchema;
 use super::spec::{CasesSpec, SpecProblem, SpecProblemKind};
 use super::spec_protocol::{
-    AuthorizationTarget, BoundKey, ChildFilter, ChildrenCondition, EffectSpec, NeedSpec,
-    ParentNeed, ProtocolAdmission, ProtocolSpec, StepSpec, WithdrawSpec,
+    AuthorizationTarget, BoundKey, ChildFilter, ChildrenCondition, DisplaySectionSpec, EffectSpec,
+    NeedSpec, ParentNeed, ProtocolAdmission, ProtocolSpec, SectionArg, StepSpec, WithdrawSpec,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -198,21 +201,50 @@ fn verify_protocol_steps(
             shapes: &mut shapes,
             linked: &mut linked,
         };
-        for (ni, need) in step.needs.iter().enumerate() {
-            verify_need(
-                &mut v,
-                &ctx,
-                need,
-                &format!("{spath}.needs[{ni}]"),
-                &mut acc,
-            );
-        }
-        for (ei, eff) in step.then.iter().enumerate() {
-            verify_effect(&mut v, &ctx, ei, eff, &format!("{spath}.then[{ei}]"));
-        }
+        verify_step_clauses(&mut v, &ctx, step, &spath, &mut acc);
+    }
+    verify_protocol_display_and_withdraw(proto, ppath, (data, &pinned), cases, problems);
+    (
+        Verifier::new(cases, problems).finalize_shapes(shapes),
+        linked,
+    )
+}
+
+fn verify_step_clauses(
+    v: &mut Verifier<'_, '_>,
+    ctx: &StepCtx<'_>,
+    step: &StepSpec,
+    spath: &str,
+    acc: &mut NeedAcc<'_>,
+) {
+    for (ni, need) in step.needs.iter().enumerate() {
+        verify_need(v, ctx, need, &format!("{spath}.needs[{ni}]"), acc);
+    }
+    for (ei, eff) in step.then.iter().enumerate() {
+        verify_effect(v, ctx, ei, eff, &format!("{spath}.then[{ei}]"));
+    }
+}
+
+type DataFields<'a> = Option<&'a BTreeMap<String, FieldSchema>>;
+
+fn verify_protocol_display_and_withdraw(
+    proto: &ProtocolSpec,
+    ppath: &str,
+    (data, pinned): (DataFields<'_>, &PinnedClassMap<'_>),
+    cases: &CasesSpec,
+    problems: &mut Vec<SpecProblem>,
+) {
+    if let Some(display) = &proto.display {
+        verify_display_fields_and_sections(
+            &display.fields,
+            &display.sections,
+            data,
+            &format!("{ppath}.display"),
+            problems,
+        );
     }
     if let Some(withdraw) = &proto.withdraw {
-        let ctx = StepCtx::for_withdraw(proto, data, &pinned);
+        let ctx = StepCtx::for_withdraw(proto, data, pinned);
         verify_withdraw(
             withdraw,
             &ctx,
@@ -221,10 +253,84 @@ fn verify_protocol_steps(
             problems,
         );
     }
-    (
-        Verifier::new(cases, problems).finalize_shapes(shapes),
-        linked,
-    )
+}
+
+pub(super) fn verify_display_fields_and_sections(
+    fields: &[FieldName],
+    sections: &[DisplaySectionSpec],
+    data: Option<&BTreeMap<String, FieldSchema>>,
+    base_path: &str,
+    problems: &mut Vec<SpecProblem>,
+) {
+    let mut seen = BTreeSet::new();
+    for (i, field) in fields.iter().enumerate() {
+        let path = format!("{base_path}.fields[{i}]");
+        if !seen.insert(field) {
+            problems.push(SpecProblem::new(
+                &path,
+                format!("duplicate display field {field:?}"),
+                SpecProblemKind::SchemaViolation,
+            ));
+        } else if data.is_some_and(|df| !df.contains_key(field.as_str())) {
+            problems.push(SpecProblem::new(
+                &path,
+                format!("unknown data field {field:?}"),
+                SpecProblemKind::UnknownReference,
+            ));
+        }
+    }
+    for (i, sec) in sections.iter().enumerate() {
+        verify_display_section(sec, data, &format!("{base_path}.sections[{i}]"), problems);
+    }
+}
+
+fn verify_display_section(
+    sec: &DisplaySectionSpec,
+    data: Option<&BTreeMap<String, FieldSchema>>,
+    spath: &str,
+    problems: &mut Vec<SpecProblem>,
+) {
+    for (arg_name, arg) in &sec.args {
+        if let SectionArg::Field(field) = arg
+            && data.is_some_and(|df| !df.contains_key(field.as_str()))
+        {
+            problems.push(SpecProblem::new(
+                &format!("{spath}.args.{arg_name}"),
+                format!("unknown data field {field:?}"),
+                SpecProblemKind::UnknownReference,
+            ));
+        }
+    }
+    if let Some(show) = &sec.show {
+        verify_section_show(show, &format!("{spath}.show"), problems);
+    }
+}
+
+fn verify_section_show(show: &[String], path: &str, problems: &mut Vec<SpecProblem>) {
+    if show.is_empty() || show.len() > 4 {
+        problems.push(SpecProblem::new(
+            path,
+            "section show must list between 1 and 4 columns",
+            SpecProblemKind::SchemaViolation,
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for (i, col) in show.iter().enumerate() {
+        let cpath = format!("{path}[{i}]");
+        if col.is_empty() {
+            problems.push(SpecProblem::new(
+                &cpath,
+                "section show column must be non-empty",
+                SpecProblemKind::SchemaViolation,
+            ));
+        } else if !seen.insert(col) {
+            problems.push(SpecProblem::new(
+                &cpath,
+                format!("duplicate section show column {col:?}"),
+                SpecProblemKind::SchemaViolation,
+            ));
+        }
+    }
 }
 
 fn verify_withdraw(
