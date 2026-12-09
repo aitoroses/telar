@@ -31,7 +31,7 @@ jobs:
       actions: write
       contents: write
       pull-requests: write
-      statuses: read
+      statuses: write
     outputs:
       release_created: ${{ steps.cut.outputs.release_created }}
       tag_name: ${{ steps.cut.outputs.tag_name }}
@@ -92,6 +92,7 @@ jobs:
           PR: ${{ steps.release.outputs.pr }}
           MAJOR_COMPAT: ${{ inputs.major_compat }}
           MAJOR_COMPAT_SHA: ${{ inputs.major_compat_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           commit="$PENDING"
           if [ -z "$commit" ]; then
@@ -158,6 +159,34 @@ jobs:
                 echo "release: #$number waits for green check-guild commit status on $head (now: $status)" >>"$GITHUB_STEP_SUMMARY"
                 exit 0
               fi
+            fi
+            fresh_pr="$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json headRefOid,title)"
+            fresh_head="$(jq -r '.headRefOid // empty' <<<"$fresh_pr")"
+            title="$(jq -r '.title // empty' <<<"$fresh_pr")"
+            if [ -z "$fresh_head" ] || [ "$fresh_head" != "$head" ]; then
+              echo "release: #$number head moved from $head to ${fresh_head:-none}; the next run re-checks" >>"$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            if (
+              export LC_ALL=C
+              title_re='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9][a-z0-9._,/-]*\))?!?: (.+)$'
+              [[ "$title" =~ $title_re ]] || exit 1
+              subject="${BASH_REMATCH[3]}"
+              [[ ! "$subject" =~ [[:cntrl:]] ]] && [[ "$subject" =~ [^[:space:]] ]]
+            ); then
+              gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$head" \
+                -f state=success \
+                -f context=pr-title \
+                -f description="PR title follows Conventional Commits" \
+                -f target_url="$RUN_URL" >/dev/null
+            else
+              gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$head" \
+                -f state=failure \
+                -f context=pr-title \
+                -f description="PR title must follow Conventional Commits" \
+                -f target_url="$RUN_URL" >/dev/null
+              echo "release: #$number title is not a Conventional Commit; refusing to merge" >>"$GITHUB_STEP_SUMMARY"
+              exit 0
             fi
             gh pr merge "$number" --repo "$GITHUB_REPOSITORY" --merge --match-head-commit "$head"
             commit="$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json mergeCommit --jq .mergeCommit.oid)"

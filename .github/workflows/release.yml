@@ -137,7 +137,7 @@ jobs:
       actions: write
       contents: write
       pull-requests: write
-      statuses: read
+      statuses: write
     uses: ./.github/workflows/release-pr.yml # zizmor: ignore[self-repository] c-000497 proof matches the ./ form
     with:
       major_compat: ${{ needs.check-guild.result == 'success' && needs.check-guild.outputs.ok == 'true' }}
