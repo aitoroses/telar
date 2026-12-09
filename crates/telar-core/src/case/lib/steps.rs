@@ -327,12 +327,18 @@ pub(super) fn apply_bound_limit(
         });
     }
     if rec.active_wait.is_some() {
+        let cause = bound_wait_clear_cause(table.wait_clear_mode);
         table.batch_bound_with_wait.insert(case_id.clone());
-        table
-            .pending_wait_clears
-            .insert(case_id.clone(), WaitClearCause::BoundLimit);
+        table.pending_wait_clears.insert(case_id.clone(), cause);
     }
     Ok(())
+}
+
+const fn bound_wait_clear_cause(mode: super::WaitClearMode) -> WaitClearCause {
+    match mode {
+        super::WaitClearMode::Current => WaitClearCause::BoundLimit,
+        super::WaitClearMode::LegacyStepTaken => WaitClearCause::StepTaken,
+    }
 }
 
 fn verify_bound_limit_step(

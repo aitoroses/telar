@@ -18,7 +18,7 @@ use super::wait_withdraw::{
 };
 use super::{
     AwaitedCheck, CasePhase, CaseRecord, CaseSnapshot, CaseTable, CheckArgProblem, ComputedHolds,
-    ExactCheckArgs, ReplayError, Seams, StepMove, WorldReducer,
+    ExactCheckArgs, ReplayError, Seams, StepMove, WaitClearMode, WorldReducer,
 };
 use crate::protocol::{
     ArgValue, CaseField, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, EvaluatorId,
@@ -223,6 +223,7 @@ impl WorldReducer {
             && t.batch_checks.is_empty()
             && t.batch_moved_with_wait.is_empty()
             && t.batch_bound_with_wait.is_empty()
+            && t.wait_clear_mode == WaitClearMode::Current
     }
 }
 

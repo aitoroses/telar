@@ -4,7 +4,7 @@ use super::engine_errors::EngineError;
 use super::engine_stager::{StagedBatch, Stager};
 use super::table_apply::{join_display, resolve_args, validate_check_observation};
 use super::wait_withdraw::ActiveWait;
-use super::{CasePhase, CaseRecord, CaseTable, ReplayError};
+use super::{CasePhase, CaseRecord, CaseTable, ReplayError, WaitClearMode};
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, MessageKindName, NeedSpec,
     ProtocolName, ProtocolSpec, RoleName, StateName, UpcasterId, ValidatorRegistry, cmp_exact_json,
@@ -510,11 +510,21 @@ fn record_moved_wait_state(
         return;
     };
     table.batch_moved_with_wait.insert(case_id.clone());
-    if !wait_targets_valid(wait, spec, validators) {
-        table
-            .pending_wait_clears
-            .entry(case_id.clone())
-            .or_insert(WaitClearCause::SpecMoved);
+    match table.wait_clear_mode {
+        WaitClearMode::LegacyStepTaken => {
+            table
+                .pending_wait_clears
+                .entry(case_id.clone())
+                .or_insert(WaitClearCause::StepTaken);
+        }
+        WaitClearMode::Current => {
+            if !wait_targets_valid(wait, spec, validators) {
+                table
+                    .pending_wait_clears
+                    .entry(case_id.clone())
+                    .or_insert(WaitClearCause::SpecMoved);
+            }
+        }
     }
 }
 

@@ -28,7 +28,7 @@ A [seat](#seat) that holds an open waiting state [debt](#debt) on a [case](01-wh
 - Recording a wait writes `case-wait-recorded` and pauses the waiting flag on the case's state debts while exposing the awaited cases and checks to the host and explorer.
 - `telar` rejects empty or duplicate targets, non-open cases, non-observed or already-passed checks, and any cycle across active waits, [`casesEnded`](../reference/spec-core.md#casesended), or `parent` needs (`WAIT_CYCLE`).
 - Only the seat that recorded the active wait may replace it (emitting `case-wait-cleared` with `cause: "replaced"` followed by `case-wait-recorded`).
-- Steps remain answerable while a wait is active, and active waits survive spec moves whenever their targets remain valid under the new spec. When every target settles, or when a step, bound-limit hit, or spec move invalidating a wait target occurs on the case, the engine clears the wait automatically in the same batch (`case-wait-cleared` with `cause: "settled"`, `"step-taken"`, `"bound-limit"`, or `"spec-moved"`).
+- Steps remain answerable while a wait is active, and active waits survive spec moves whenever their targets remain valid under the new spec. When every target settles, or when a step, bound-limit hit, or spec move invalidating a wait target occurs on the case, the engine clears the wait automatically in the same batch (`case-wait-cleared` with `cause: "settled"`, `"step-taken"`, `"bound-limit"`, or `"spec-moved"`, [ADR 0069](../adr/0069-active-waits-survive-spec-moves-and-record-true-clear-causes.md)).
 
 ## View
 

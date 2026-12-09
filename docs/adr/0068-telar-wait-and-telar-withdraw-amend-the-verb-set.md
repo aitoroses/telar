@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. User, 2026-12-09 (ideal experience P1, case `c-000842`). Amends the verb table of [ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md) and reuses the sender resolution of [ADR 0058](0058-telar-send-and-telar-upgrade-amend-the-verb-set.md) and [ADR 0051](0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md) §3.
+Amended. User, 2026-12-09 (ideal experience P1, case `c-000842`). Amends the verb table of [ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md) and reuses the sender resolution of [ADR 0058](0058-telar-send-and-telar-upgrade-amend-the-verb-set.md) and [ADR 0051](0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md) §3.
 
 ## Context
 
@@ -40,3 +40,7 @@ A protocol in `telar.spec/1` may declare an optional `withdraw` rule: `{ roles, 
 - `telar.spec/1` stays backwards compatible because `withdraw` is optional.
 - `telar.trail/1` gains three additive fact kinds (`case-wait-recorded`, `case-wait-cleared`, `case-withdrawn`).
 - `telar.scenario/1` gains `wait` and `withdraw` core inputs.
+
+## Amended
+
+[ADR 0069](0069-active-waits-survive-spec-moves-and-record-true-clear-causes.md) amends §1.4: a spec move (`case-moved`) keeps an active wait intact whenever all wait targets remain valid under the adopted spec, clears only waits whose check target is invalidated with `cause: "spec-moved"`, and clears waits on bound-limit hits with `cause: "bound-limit"`. Historical trails with legacy `cause: "step-taken"` clears inside `case-moved` or `bound-limit-reached` batches continue to replay unchanged.

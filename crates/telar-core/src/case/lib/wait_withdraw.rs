@@ -577,6 +577,8 @@ pub(super) fn apply_wait_recorded(
             reason: reason.clone(),
         });
     }
+    table.batch_moved_with_wait.remove(case_id);
+    table.batch_bound_with_wait.remove(case_id);
     Ok(())
 }
 
@@ -610,6 +612,9 @@ fn verify_wait_clear_cause(
         WaitClearCause::Replaced => {
             if phase != CasePhase::Open {
                 return Err(inv_wait(case_id, "cannot replace wait on non-open case"));
+            }
+            if table.pending_wait_clears.contains_key(case_id) {
+                return Err(inv_wait(case_id, "cannot replace wait with pending clear"));
             }
             table
                 .pending_wait_replace
@@ -655,6 +660,8 @@ pub(super) fn apply_wait_cleared(
         return Err(inv_wait(case_id, "case has no active wait to clear"));
     };
     verify_wait_clear_cause(table, case_id, (phase, owner_seat), cause)?;
+    table.batch_moved_with_wait.remove(case_id);
+    table.batch_bound_with_wait.remove(case_id);
     if let Some(rec) = table.cases.get_mut(case_id) {
         rec.active_wait = None;
     }
