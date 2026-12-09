@@ -152,6 +152,23 @@ export {
   type UpcasterId,
 } from "./upcaster.js";
 export {
+  QueryError,
+  bindQuery,
+  decodeQueryRows,
+  defineQuery,
+  type NoQueryArgs,
+  type Query,
+  type QueryArg,
+  type QueryArgInput,
+  type QueryArgs,
+  type QueryBinding,
+  type QueryParam,
+  type QueryRowIssue,
+  type QueryRowIssuePath,
+  type QueryRowResult,
+  type QueryRowSchema,
+} from "./query.js";
+export {
   ViewError,
   admitView,
   bindView,

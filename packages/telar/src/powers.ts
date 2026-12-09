@@ -1,11 +1,12 @@
 import {
-  bindView,
-  decodeViewRows,
+  bindQuery,
+  decodeQueryRows,
   issueText,
-  type View,
-  type ViewArgInput,
-  type ViewArgs,
-} from "./view.js";
+  type Query,
+  type QueryArgInput,
+  type QueryArgs,
+} from "./query.js";
+import { bindView, decodeViewRows, isViewDeclaration } from "./view.js";
 import type { InstanceCaseStatus, Read, ReadSeatsFilter } from "./read.js";
 import type { ShowCase, ShowSeat } from "./show.js";
 
@@ -190,12 +191,14 @@ const HOST_READ: Read = Object.freeze({
       }),
       isShowSeat,
     ),
-  query: <Row, A extends ViewArgs>(view: View<Row, A>, args: ViewArgInput<A>) => {
-    const bound = bindView(view, args);
+  query: <Row, A extends QueryArgs>(query: Query<Row, A>, args: QueryArgInput<A>) => {
+    const view = isViewDeclaration(query);
+    const bound = view ? bindView(query, args) : bindQuery(query, args);
     if (!bound.ok) {
       throw new PowerError("INVALID_QUERY_ARGS", bound.issues.map(issueText).join("; "));
     }
-    return decodeViewRows(view, hostRead({ op: "query", sql: bound.sql, params: bound.params }));
+    const raw = hostRead({ op: "query", sql: bound.sql, params: bound.params });
+    return view ? decodeViewRows(query, raw) : decodeQueryRows(query, raw);
   },
   rules: (): unknown => {
     const value = hostRead({ op: "rules" });

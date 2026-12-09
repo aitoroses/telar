@@ -3,11 +3,13 @@ import { scenario } from "../src/scenario.js";
 import {
   type InstallationTest,
   EvaluatorError,
+  QueryError,
   answer,
   contract,
   defineClass,
   defineEvaluator,
   defineInstallation,
+  defineQuery,
   defineView,
   engine,
   fields,
@@ -469,5 +471,99 @@ describe("defineInstallation", () => {
       code: "INVALID_INPUT",
       message: "install:test next called without an active stream",
     });
+  });
+
+  it("supports deprecated queries beside views while keeping install:views scoped to views", () => {
+    const rowSchema = {
+      "~standard": {
+        version: 1 as const,
+        vendor: "test",
+        validate: (v: unknown) => {
+          const n: unknown = typeof v === "object" && v !== null ? Reflect.get(v, "n") : undefined;
+          return typeof n === "number" ? { value: { n } } : { issues: [{ message: "expected n" }] };
+        },
+      },
+    };
+    const modernView = defineView({
+      name: "modern-view",
+      summary: "Modern view",
+      sql: "SELECT 1 AS n",
+      row: rowSchema,
+      columns: { n: "id" },
+      show: ["n"],
+    });
+    const legacyQuery = defineQuery({
+      name: "legacy-count",
+      sql: "SELECT 2 AS n",
+      row: rowSchema,
+    });
+    const compat = defineInstallation({
+      name: "compat",
+      spec: ({ name }) => buildSpec(name),
+      views: [modernView],
+      queries: [legacyQuery],
+      test: (_cfg, spec) => [
+        {
+          scenario: scenario({ id: "compat/1", title: "legacy proof", spec })
+            .open("$r", { protocol: request, data: { title: "One" } })
+            .build(),
+          proofs: [{ query: legacyQuery, rows: [{ n: 2 }] }],
+        },
+      ],
+    });
+    const viewsReply = compat.call({ type: "call", id: "v", point: "install:views", args: {} });
+    expect(viewsReply).toMatchObject({
+      type: "answer",
+      id: "v",
+      value: { views: [{ name: "modern-view" }], problems: [] },
+    });
+    expect(
+      compat.call({
+        type: "call",
+        id: "q",
+        point: "install:query",
+        args: { name: "legacy-count", args: [] },
+      }),
+    ).toMatchObject({
+      type: "answer",
+      id: "q",
+      value: { ok: true, sql: "SELECT 2 AS n", params: {}, meta: { name: "legacy-count" } },
+    });
+    expect(
+      compat.call({
+        type: "call",
+        id: "qr",
+        point: "install:query-rows",
+        args: { name: "legacy-count", rows: [{ n: 2 }] },
+      }),
+    ).toEqual({ type: "answer", id: "qr", value: [{ n: 2 }] });
+    expect(
+      compat.call({
+        type: "call",
+        id: "qbad",
+        point: "install:query-rows",
+        args: { name: "legacy-count", rows: [{ n: "bad" }] },
+      }),
+    ).toMatchObject({ type: "error", id: "qbad", code: "ROW_DECODE_ERROR" });
+    const cfg = compat.config({ name: "compat" });
+    expect(
+      compat.call({ type: "call", id: "t", point: "install:test", args: { config: cfg } }),
+    ).toMatchObject({
+      type: "answer",
+      id: "t",
+      value: [
+        {
+          proofs: [{ query: "legacy-count", sql: "SELECT 2 AS n", params: {}, rows: [{ n: 2 }] }],
+        },
+      ],
+    });
+    expect(() =>
+      defineInstallation({
+        name: "dup",
+        spec: ({ name }) => buildSpec(name),
+        views: [modernView],
+        queries: [defineQuery({ name: "modern-view", sql: "SELECT 1 AS n", row: rowSchema })],
+      }),
+    ).toThrow(QueryError);
   });
 });

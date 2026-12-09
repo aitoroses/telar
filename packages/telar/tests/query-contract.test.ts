@@ -1,11 +1,14 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { checkView, type ViewFixture } from "../src/contract.js";
+import { checkQuery, checkView, type QueryFixture, type ViewFixture } from "../src/contract.js";
 import {
   admitView,
+  defineQuery,
   defineView,
   guide,
   viewMeta,
+  type Query,
+  type QueryArg,
   type StandardSchema,
   type View,
   type ViewArg,
@@ -192,5 +195,48 @@ describe("checkView", () => {
         examples: ["telar query events case-opened"],
       }).some((p) => p.message.includes('"raw"')),
     ).toBe(true);
+  });
+});
+
+describe("checkQuery (deprecated)", () => {
+  type LegacyKindArgs = { readonly kind: QueryArg<string> };
+  const legacyFactsOfKind: Query<{ readonly kind: string; readonly n: number }, LegacyKindArgs> =
+    defineQuery({
+      name: "legacy-facts-of-kind",
+      args: { kind: { schema: nonEmpty, description: "a fact kind" } },
+      sql: "SELECT :kind AS kind, COUNT(*) AS n FROM facts WHERE kind = :kind",
+      row: count,
+    });
+  const legacyFixture: QueryFixture<LegacyKindArgs> = {
+    select: trail(judged),
+    args: { kind: "case-data-recorded" },
+    rows: [{ kind: "case-data-recorded", n: 2 }],
+    invalidArgs: [{ args: { kind: "" }, path: ["kind"] }],
+  };
+
+  it("passes legacy defineQuery and std judgmentAccuracy", () => {
+    expect(checkQuery(legacyFactsOfKind, legacyFixture)).toEqual([]);
+    const row = { question: "release-ready", questionVersion: "1", rung: 0 };
+    expect(
+      checkQuery(judgmentAccuracy, {
+        select: trail(judged),
+        args: {},
+        rows: [{ ...row, labelled: 1, correct: 1, unlabelled: 0, accuracy: 1 }],
+      }),
+    ).toEqual([]);
+  });
+
+  it("reports name, args, params, rows, and purity violations", () => {
+    const broken = (patch: Partial<typeof legacyFactsOfKind>) =>
+      rules(checkQuery({ ...legacyFactsOfKind, ...patch }, legacyFixture));
+    expect(broken({ name: "Bad_Name" })).toEqual(["name"]);
+    expect(broken({ sql: "SELECT 'x' AS kind, 1 AS n" })).toEqual(["params"]);
+    expect(broken({ sql: "SELECT :kind AS kind, 0 AS n" })).toEqual(["rows"]);
+    expect(
+      broken({
+        sql: "SELECT :kind AS kind, abs(random() % 1000000000) + 0 * length(:kind) AS n",
+      }),
+    ).toEqual(["pure", "rows"]);
+    expect(rules(checkQuery(legacyFactsOfKind, { ...legacyFixture, rows: [] }))).toEqual(["rows"]);
   });
 });

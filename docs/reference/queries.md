@@ -174,7 +174,6 @@ GROUP BY c.id
 
 ## API entries
 
-<a id="queryerror"></a><a id="bindquery"></a><a id="decodequeryrows"></a><a id="definequery"></a><a id="noqueryargs"></a><a id="query"></a><a id="queryarg"></a><a id="queryarginput"></a><a id="queryargs"></a><a id="querybinding"></a><a id="queryparam"></a><a id="queryrowissue"></a><a id="queryrowissuepath"></a><a id="queryrowresult"></a><a id="queryrowschema"></a>
 ### `ViewError`
 ```ts
 import { ViewError } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: [Eq<ConstructorParameters<typeof ViewError>, [code: string, message: string]>, Eq<Flat<ViewError>, Flat<Omit<Error, "name"> & { readonly name: string; readonly code: string }>>] = [true, true];
@@ -316,3 +315,97 @@ Validation result returned by [`ViewRowSchema`](#viewrowschema)'s `validate` fun
 import type { ViewRowResult, ViewRowSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ViewRowSchema<number>, { readonly "~standard": { readonly version: 1; readonly vendor: string; readonly validate: (value: unknown) => ViewRowResult<number> | PromiseLike<ViewRowResult<number>> } }> = true;
 ```
 Standard Schema v1 validator interface used to decode each SQLite row returned by a [`View`](#view). See [Query](../learn/05-versions-and-queries.md#query).
+
+### `QueryError`
+```ts
+import { QueryError } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: [Eq<ConstructorParameters<typeof QueryError>, [code: string, message: string]>, Eq<Flat<QueryError>, Flat<Omit<Error, "name"> & { readonly name: string; readonly code: string }>>] = [true, true];
+```
+Deprecated (use [`ViewError`](#viewerror)). Typed refusal (`name: "QueryError"`) thrown by [`defineQuery`](#definequery) (`INVALID_QUERY`) or [`decodeQueryRows`](#decodequeryrows) (`ROW_DECODE_ERROR`). See [Query](../learn/05-versions-and-queries.md#query).
+
+### `bindQuery`
+```ts
+import { bindQuery, type Query, type QueryArgInput, type QueryArgs, type QueryBinding } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof bindQuery, <A extends QueryArgs>(query: Query<unknown, A>, input: QueryArgInput<A>) => QueryBinding> = true;
+```
+Deprecated (use [`bindView`](#bindview)). Validates string caller arguments against `query.args` schemas synchronously and returns `{ ok: true, sql, params }` or `{ ok: false, issues }`. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `decodeQueryRows`
+```ts
+import { decodeQueryRows, type Query } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof decodeQueryRows, <Row>(query: Query<Row>, rows: unknown) => readonly Row[]> = true;
+```
+Deprecated (use [`decodeViewRows`](#decodeviewrows)). Decodes a raw SQLite row array through `query.row` synchronously, throwing [`QueryError`](#queryerror) (`ROW_DECODE_ERROR`) on failure. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `defineQuery`
+```ts
+import { defineQuery, type NoQueryArgs, type Query, type QueryArgs, type QueryRowSchema } from "telar/spec";
+defineQuery satisfies {
+  <Row>(query: { readonly name: string; readonly sql: string; readonly row: QueryRowSchema<Row> }): Query<Row, NoQueryArgs>;
+  <Row, A extends QueryArgs>(query: { readonly name: string; readonly args: A; readonly sql: string; readonly row: QueryRowSchema<Row> }): Query<Row, A>;
+};
+```
+Deprecated (use [`defineView`](#defineview)). Declares a frozen read-only [`Query`](#query) over the trail for legacy `defineInstallation({ queries })` declarations. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `NoQueryArgs`
+```ts
+import type { NoQueryArgs } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<NoQueryArgs, Readonly<Record<string, never>>> = true;
+```
+Deprecated (use [`NoViewArgs`](#noviewargs)). Empty argument map type for a [`Query`](#query) that takes no positional CLI arguments. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `Query`
+```ts
+import type { Query, QueryArg, QueryRowSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<Query<number, { readonly k: QueryArg<string> }>, { readonly name: string; readonly args: { readonly k: QueryArg<string> }; readonly sql: string; readonly row: QueryRowSchema<number> }> = true;
+```
+Deprecated (use [`View`](#view)). Legacy declared query shape holding `name`, `args`, read-only `SELECT` `sql`, and `row` validator. [`View`](#view) structurally satisfies `Query`. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `QueryArg`
+```ts
+import type { QueryArg, StandardSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<QueryArg<string>, { readonly schema: StandardSchema<string>; readonly description?: string }> = true;
+```
+Deprecated (use [`ViewArg`](#viewarg)). Single query argument declaration pairing a synchronous `StandardSchema` (decoding string input to [`QueryParam`](#queryparam)) with an optional usage `description`. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `QueryArgInput`
+```ts
+import type { QueryArg, QueryArgInput } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<QueryArgInput<{ readonly k: QueryArg<string> }>, { readonly k: string }> = true;
+```
+Deprecated (use [`ViewArgInput`](#viewarginput)). String-valued input map passed to [`bindQuery`](#bindquery) or `powers.read.query`, keyed by the query's declared arguments. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `QueryArgs`
+```ts
+import type { QueryArg, QueryArgs } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<QueryArgs, Readonly<Record<string, QueryArg>>> = true;
+```
+Deprecated (use [`ViewArgs`](#viewargs)). Readonly map of argument names to [`QueryArg`](#queryarg) declarations. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `QueryBinding`
+```ts
+import type { QueryBinding, QueryParam, QueryRowIssue } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<QueryBinding, { readonly ok: true; readonly sql: string; readonly params: Readonly<Record<string, QueryParam>> } | { readonly ok: false; readonly issues: readonly QueryRowIssue[] }> = true;
+```
+Deprecated (use [`ViewBinding`](#viewbinding)). Discriminated result returned by [`bindQuery`](#bindquery) carrying either bound `sql` and `params` or validation `issues`. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `QueryParam`
+```ts
+import type { QueryParam } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<QueryParam, string | number | null> = true;
+```
+Deprecated (use [`ViewParam`](#viewparam)). SQLite-bindable parameter scalar (`string | number | null`, finite numbers only) produced by decoding a [`QueryArg`](#queryarg). See [Query](../learn/05-versions-and-queries.md#query).
+
+### `QueryRowIssue`
+```ts
+import type { QueryRowIssue, QueryRowIssuePath } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<QueryRowIssue, { readonly message: string; readonly path?: QueryRowIssuePath | undefined }> = true;
+```
+Deprecated (use [`ViewRowIssue`](#viewrowissue)). Single argument or row decoding failure entry with `message` and optional [`QueryRowIssuePath`](#queryrowissuepath). See [Query](../learn/05-versions-and-queries.md#query).
+
+### `QueryRowIssuePath`
+```ts
+import type { QueryRowIssuePath } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<QueryRowIssuePath, readonly (PropertyKey | { readonly key: PropertyKey })[]> = true;
+```
+Deprecated (use [`ViewRowIssuePath`](#viewrowissuepath)). Standard Schema v1 issue path array attached to a [`QueryRowIssue`](#queryrowissue). See [Query](../learn/05-versions-and-queries.md#query).
+
+### `QueryRowResult`
+```ts
+import type { QueryRowIssue, QueryRowResult } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<QueryRowResult<number>, { readonly value: number; readonly issues?: undefined } | { readonly issues: readonly QueryRowIssue[] }> = true;
+```
+Deprecated (use [`ViewRowResult`](#viewrowresult)). Validation result returned by [`QueryRowSchema`](#queryrowschema)'s `validate` function. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `QueryRowSchema`
+```ts
+import type { QueryRowResult, QueryRowSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<QueryRowSchema<number>, { readonly "~standard": { readonly version: 1; readonly vendor: string; readonly validate: (value: unknown) => QueryRowResult<number> | PromiseLike<QueryRowResult<number>> } }> = true;
+```
+Deprecated (use [`ViewRowSchema`](#viewrowschema)). Standard Schema v1 validator interface used to decode each SQLite row returned by a [`Query`](#query). See [Query](../learn/05-versions-and-queries.md#query).

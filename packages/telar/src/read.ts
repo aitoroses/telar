@@ -1,5 +1,6 @@
-import { decodeViewRows, type View, type ViewArgInput, type ViewArgs } from "./view.js";
+import { decodeQueryRows, type Query, type QueryArgInput, type QueryArgs } from "./query.js";
 import type { ShowCase, ShowSeat } from "./show.js";
+import { decodeViewRows, isViewDeclaration } from "./view.js";
 
 /** Which seats `read.seats` returns: by role, and eligible for one case. */
 export interface ReadSeatsFilter {
@@ -26,12 +27,13 @@ export interface Read {
   /** Active seats eligible for a visible case, with their `holder`. */
   readonly seats: (filter?: ReadSeatsFilter) => readonly ShowSeat[];
   /**
-   * A declared view's rows, run on this principal's view of the trail: the read-model tables and
-   * `facts` hold only what the view shows (ADR 0050 D2). The rows are decoded with the view's `row`.
+   * A declared view's (or deprecated query's) rows, run on this principal's view of the trail: the
+   * read-model tables and `facts` hold only what the view shows (ADR 0050 D2). The rows are decoded
+   * with the view's `row`.
    */
-  readonly query: <Row, A extends ViewArgs>(
-    view: View<Row, A>,
-    args: ViewArgInput<A>,
+  readonly query: <Row, A extends QueryArgs>(
+    query: Query<Row, A>,
+    args: QueryArgInput<A>,
   ) => readonly Row[];
   /** The adopted live rules object from the trail (ADR 0009); not filtered by view. */
   readonly rules: () => unknown;
@@ -83,8 +85,10 @@ export function fakeRead(
           (s) => filter.eligibleFor === undefined || s.eligibleFor.includes(filter.eligibleFor),
         )
         .map(({ eligibleFor: _eligibleFor, ...seat }) => seat),
-    query: <Row, A extends ViewArgs>(view: View<Row, A>, _args: ViewArgInput<A>) =>
-      decodeViewRows(view, input.rows?.[view.name] ?? []),
+    query: <Row, A extends QueryArgs>(query: Query<Row, A>, _args: QueryArgInput<A>) => {
+      const raw = input.rows?.[query.name] ?? [];
+      return isViewDeclaration(query) ? decodeViewRows(query, raw) : decodeQueryRows(query, raw);
+    },
     rules: () => rules,
     instanceCase: (instance: string, caseId: string): InstanceCaseStatus =>
       instanceCases[instance]?.[caseId] ?? { exists: false },
