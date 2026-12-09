@@ -9,7 +9,7 @@ use crate::protocol::{
     ProtocolSpec, RoleName, StateName, UpcasterId, ValidatorRegistry, cmp_exact_json,
     validate_data_map,
 };
-use crate::trail::{CaseUpcast, Fact};
+use crate::trail::{CaseUpcast, Fact, WaitClearCause};
 use core::cmp::Ordering;
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
@@ -476,7 +476,14 @@ pub(super) fn apply_case_moved(
             "the recorded upcast data is not the data the move applies",
         )));
     }
+    let had_wait = moved.active_wait.is_some();
     table.cases.insert(case_id.clone(), moved);
+    if had_wait {
+        table
+            .pending_wait_clears
+            .entry(case_id.clone())
+            .or_insert(WaitClearCause::StepTaken);
+    }
     Ok(())
 }
 

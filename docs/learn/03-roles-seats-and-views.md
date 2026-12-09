@@ -21,6 +21,15 @@ A **debt** is what a [role](02-protocols-and-needs.md#role) owes now on a [case]
 
 `telar` computes debts from the case's current state and outgoing [steps](01-why-telar.md#step) ([ADR 0034](../adr/0034-a-debt-is-a-step-its-seat-can-pay-now.md)). A step whose other [needs](02-protocols-and-needs.md#need) are unmet does not appear as a payable debt, and a [seat](#seat) sees only the debts it is eligible to pay.
 
+## Wait
+
+A [seat](#seat) that holds an open waiting state [debt](#debt) on a [case](01-why-telar.md#case) can declare with [`telar wait`](../reference/cli.md#telar-wait) that the case is waiting on one or more open cases or observed [checks](02-protocols-and-needs.md#check) ([ADR 0068](../adr/0068-telar-wait-and-telar-withdraw-amend-the-verb-set.md)).
+
+- Recording a wait writes `case-wait-recorded` and pauses the waiting flag on the case's state debts while exposing the awaited cases and checks to the host and explorer.
+- `telar` rejects empty or duplicate targets, non-open cases, non-observed or already-passed checks, and any cycle across active waits, [`casesEnded`](../reference/spec-core.md#casesended), or `parent` needs (`WAIT_CYCLE`).
+- Only the seat that recorded the active wait may replace it (emitting `case-wait-cleared` with `cause: "replaced"` followed by `case-wait-recorded`).
+- Steps remain answerable while a wait is active. When every target settles, or when a step, bound-limit hit, or spec move occurs on the case, the engine clears the wait automatically in the same batch (`case-wait-cleared` with `cause: "settled"` or `"step-taken"`).
+
 ## View
 
 A **view** is what a [seat](#seat) sees of the [trail](01-why-telar.md#trail). Declare each [role](02-protocols-and-needs.md#role) and its default view with [`role`](../reference/spec-core.md#role), and override it per [protocol](01-why-telar.md#protocol) with [`roleView`](../reference/spec-core.md#roleview) ([ADR 0014](../adr/0014-a-seats-view-is-declared-by-the-installation.md)):

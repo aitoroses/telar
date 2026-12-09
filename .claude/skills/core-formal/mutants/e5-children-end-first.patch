@@ -19,7 +19,7 @@ diff --git a/crates/telar-core/src/case/lib/table_apply.rs b/crates/telar-core/s
 index 77bd9262..50a9a267 100644
 --- a/crates/telar-core/src/case/lib/table_apply.rs
 +++ b/crates/telar-core/src/case/lib/table_apply.rs
-@@ -587,7 +587,7 @@ fn apply_case_cancelled(
+@@ -775,7 +775,7 @@ fn apply_case_cancelled(
              record.snapshot.phase.as_str()
          )));
      }
@@ -27,4 +27,4 @@ index 77bd9262..50a9a267 100644
 +    if has_open && reason.is_empty() {
          return Err(inv(String::from("open children remain")));
      }
-     if let Some(expected) = table.pending_aborts.remove(case_id)
+     check_pending_cancel_reason(table, case_id, reason)?;

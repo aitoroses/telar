@@ -4,7 +4,7 @@ pub use self::lib::{
     ActionStub, AwaitedCheckExpect, CountExpect, DebtExpect, FieldProblemExpect,
     InstructionFieldExpect, InstructionsExpect, LiveInput, LoadedScenario, NetworkStub,
     ProcessStub, ResultExpect, RoleDebts, ScenarioInput, ScenarioSeatBinding, ScenarioStep,
-    ScenarioWorld, ScriptedSeatReply, SeatDebtExpect, StepBind, StepExpect, TrailExpect,
-    TrailScope, UnsupportedNotice, ValidationIssue, ViewExpect, WorldExpect, load_scenario,
-    load_scenario_from_str,
+    ScenarioWaitTarget, ScenarioWorld, ScriptedSeatReply, SeatDebtExpect, StepBind, StepExpect,
+    TrailExpect, TrailScope, UnsupportedNotice, ValidationIssue, ViewExpect, WorldExpect,
+    load_scenario, load_scenario_from_str,
 };

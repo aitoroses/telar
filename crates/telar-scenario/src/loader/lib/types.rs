@@ -154,6 +154,12 @@ pub enum ScenarioSeatBinding {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScenarioWaitTarget {
+    Case { case_alias: String },
+    Check { check: CheckId, args: DataMap },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScenarioInput {
     Open {
@@ -211,6 +217,17 @@ pub enum ScenarioInput {
     Cancel {
         case_alias: String,
         reason: String,
+    },
+    Wait {
+        case_alias: String,
+        seat_alias: String,
+        targets: Vec<ScenarioWaitTarget>,
+        reason: Option<NonEmptyString>,
+    },
+    Withdraw {
+        case_alias: String,
+        seat_alias: String,
+        reason: Option<NonEmptyString>,
     },
     Adopt {
         spec: Box<InstallationSpec>,

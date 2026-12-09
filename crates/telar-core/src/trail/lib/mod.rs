@@ -8,6 +8,7 @@ mod fact;
 mod memory;
 mod method;
 mod rules;
+mod wait;
 mod work;
 
 pub use self::acks::MissActionKind;
@@ -26,6 +27,7 @@ pub use self::fact::{
 pub use self::memory::MemoryTrailStore;
 pub use self::method::CheckMethod;
 pub use self::rules::StoredRulesArtifact;
+pub use self::wait::{WaitClearCause, WaitTarget};
 pub use self::work::Work;
 pub use crate::protocol::{Attempt, FactId};
 
@@ -36,6 +38,7 @@ use self::evidence::parse_evidence_field;
 use self::extension::parse_extension_observed;
 use self::method::parse_method;
 use self::rules::parse_rules_adopted;
+use self::wait::parse_wait_fact;
 use self::work::parse_work_recorded;
 use crate::protocol::{
     CaseId, CasesHash, CheckId, ClassName, DataMap, ExactJson, JsonInteger, NonEmptyString,
@@ -113,6 +116,7 @@ fn parse_fact(kind: &str, payload: &ExactJson) -> Result<Fact, TrailError> {
         "extension-observed" => parse_extension_observed(obj),
         "work-recorded" => parse_work_recorded(obj),
         other => parse_action_fact(other, obj)
+            .or_else(|| parse_wait_fact(other, obj))
             .or_else(|| parse_ack_fact(other, obj))
             .unwrap_or_else(|| parse_t5a_fact(other, obj)),
     }

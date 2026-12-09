@@ -50,6 +50,7 @@ mod status_text;
 mod suite;
 mod typescript;
 mod upgrade;
+mod wait_withdraw;
 
 use self::args::{Cli, Format, Verb};
 use self::build::{BuildArgs, cmd_build};
@@ -76,6 +77,7 @@ use self::send::{SendArgs, cmd_send};
 use self::show::{ShowArgs, cmd_show};
 use self::suite::cmd_test;
 use self::upgrade::cmd_upgrade;
+use self::wait_withdraw::{WaitArgs, WithdrawArgs, cmd_wait, cmd_withdraw};
 use anstream::AutoStream;
 use clap::builder::StyledStr;
 use clap::error::{Error as ClapError, ErrorKind};
@@ -123,6 +125,8 @@ enum Command {
     Replay,
     Answer(SeatAnswerArgs),
     Send(SendArgs),
+    Wait(WaitArgs),
+    Withdraw(WithdrawArgs),
     Show(ShowArgs),
     CheckAll { format: Format },
     QueryAll(QueryArgs),
@@ -220,6 +224,8 @@ const fn format_of(command: &Command) -> Format {
         | Command::Replay
         | Command::Answer(_)
         | Command::Send(_)
+        | Command::Wait(_)
+        | Command::Withdraw(_)
         | Command::Show(ShowArgs::Show { .. } | ShowArgs::Read { .. })
         | Command::HostAll(_)
         | Command::InConfig(
@@ -239,13 +245,6 @@ fn into_command(verb: Option<Verb>) -> Command {
     let format = |json| if json { Format::Json } else { Format::Text };
     let host_mode = |once| if once { HostMode::Once } else { HostMode::Loop };
     match verb {
-        Verb::Init { installation } => Command::Init(installation),
-        Verb::Use { name } => Command::Use(name),
-        Verb::Context => Command::Context,
-        Verb::Pause { name } => Command::Pause(name),
-        Verb::Resume { name } => Command::Resume(name),
-        Verb::Retire { name } => Command::Retire(name),
-        Verb::Update => Command::InConfig(ConfigVerb::Update),
         Verb::Check { all: true, json } => Command::CheckAll {
             format: format(json),
         },
@@ -260,17 +259,54 @@ fn into_command(verb: Option<Verb>) -> Command {
         }),
         Verb::Query { all: true, query } => Command::QueryAll(query),
         Verb::Query { all: false, query } => Command::InConfig(ConfigVerb::Query(query)),
+        verb @ (Verb::Init { .. }
+        | Verb::Use { .. }
+        | Verb::Context
+        | Verb::Pause { .. }
+        | Verb::Resume { .. }
+        | Verb::Retire { .. }
+        | Verb::Update
+        | Verb::Cases { .. }
+        | Verb::Case { .. }
+        | Verb::Show { .. }
+        | Verb::Read { .. }
+        | Verb::Answer(_)
+        | Verb::Send(_)
+        | Verb::Wait(_)
+        | Verb::Withdraw(_)
+        | Verb::Build(_)
+        | Verb::Test
+        | Verb::Replay
+        | Verb::Explore(_)
+        | Verb::Upgrade { .. }) => into_act_command(verb),
+    }
+}
+
+fn into_act_command(verb: Verb) -> Command {
+    match verb {
+        Verb::Init { installation } => Command::Init(installation),
+        Verb::Use { name } => Command::Use(name),
+        Verb::Context => Command::Context,
+        Verb::Pause { name } => Command::Pause(name),
+        Verb::Resume { name } => Command::Resume(name),
+        Verb::Retire { name } => Command::Retire(name),
+        Verb::Update => Command::InConfig(ConfigVerb::Update),
         Verb::Cases { .. } => cases_view::from_verb(verb).map_or(Command::Home, Command::Cases),
         Verb::Case { .. } => case_cmd(verb),
         Verb::Show { seat } => Command::Show(ShowArgs::Show { seat }),
         Verb::Read { message, seat } => Command::Show(ShowArgs::Read { message, seat }),
         Verb::Answer(args) => Command::Answer(args.into_seat()),
         Verb::Send(args) => Command::Send(args),
+        Verb::Wait(args) => Command::Wait(args),
+        Verb::Withdraw(args) => Command::Withdraw(args),
         Verb::Build(args) => Command::Build(args),
         Verb::Test => Command::InConfig(ConfigVerb::Test),
         Verb::Replay => Command::Replay,
         Verb::Explore(args) => Command::InConfig(ConfigVerb::Explore(args)),
         Verb::Upgrade { version } => Command::Upgrade(version),
+        Verb::Check { .. } | Verb::Host { .. } | Verb::Status { .. } | Verb::Query { .. } => {
+            Command::Home
+        }
     }
 }
 
@@ -357,6 +393,8 @@ fn dispatch<O: Write, E: Write>(
         Command::Context => print_line(describe(cli_env), streams),
         Command::Answer(answer_cmd) => cmd_answer(&answer_cmd, cli_env, streams),
         Command::Send(send_args) => cmd_send(&send_args, cli_env, streams),
+        Command::Wait(wait_args) => cmd_wait(&wait_args, cli_env, streams),
+        Command::Withdraw(withdraw_args) => cmd_withdraw(&withdraw_args, cli_env, streams),
         Command::Show(show_args) => cmd_show(&show_args, cli_env, streams),
         Command::CheckAll { format } => cmd_check_all(format, cli_env, streams),
         Command::QueryAll(query_args) => cmd_query_all(&query_args, cli_env, streams),
@@ -504,6 +542,8 @@ fn validate_instance_flag_target(command: &Command, instance: &str) -> Result<()
         | Command::Replay
         | Command::Answer(_)
         | Command::Send(_)
+        | Command::Wait(_)
+        | Command::Withdraw(_)
         | Command::Show(ShowArgs::Show { .. } | ShowArgs::Read { .. } | ShowArgs::Status { .. })
         | Command::InConfig(_) => Ok(()),
     }

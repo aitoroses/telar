@@ -247,6 +247,7 @@ export {
   type ProtocolAckOverride,
   type ProtocolDataInput,
   type ProtocolRef,
+  type ProtocolWithdraw,
   type SeatLabelReq,
   type Step,
 } from "./protocol.js";
@@ -342,6 +343,7 @@ export type {
   TypeSchema,
   ViewKind,
   ViewPolicyDecl,
+  WithdrawDecl,
 } from "./types.js";
 export {
   cause,

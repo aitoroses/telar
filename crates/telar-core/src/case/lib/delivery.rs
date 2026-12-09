@@ -316,7 +316,10 @@ fn extract_delivery_parts(fact: &Fact) -> Option<DeliveryParts<'_>> {
         | Fact::RulesAdopted { .. }
         | Fact::ActionRequested { .. }
         | Fact::ActionCompleted { .. }
-        | Fact::WorkRecorded { .. } => None,
+        | Fact::WorkRecorded { .. }
+        | Fact::CaseWaitRecorded { .. }
+        | Fact::CaseWaitCleared { .. }
+        | Fact::CaseWithdrawn { .. } => None,
     }
 }
 

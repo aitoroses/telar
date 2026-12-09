@@ -41,7 +41,8 @@ pub(super) struct StepCtx<'a> {
     pub(super) data: Option<&'a FieldMap>,
     pinned: &'a PinnedClassMap<'a>,
     answer: Option<AnsRef<'a>>,
-    step: &'a StepSpec,
+    has_causal_seat: bool,
+    step: Option<&'a StepSpec>,
 }
 
 impl<'a> StepCtx<'a> {
@@ -65,8 +66,24 @@ impl<'a> StepCtx<'a> {
             proto: p,
             data: d,
             pinned: pin,
+            has_causal_seat: answer.is_some(),
             answer,
-            step: s,
+            step: Some(s),
+        }
+    }
+
+    pub(super) const fn for_withdraw(
+        p: &'a ProtocolSpec,
+        d: Option<&'a FieldMap>,
+        pin: &'a PinnedClassMap<'a>,
+    ) -> Self {
+        Self {
+            proto: p,
+            data: d,
+            pinned: pin,
+            answer: None,
+            has_causal_seat: true,
+            step: None,
         }
     }
 }
@@ -433,8 +450,11 @@ impl<'a, 'b> Verifier<'a, 'b> {
         }
         check_schema_exists(self.cases, shape, &format!("{np}.shape"), self.problems);
         self.verify_variants(shape, vars, np);
+        let Some(step) = ctx.step else {
+            return;
+        };
         for role in roles {
-            let key = (ctx.step.from.clone(), role.clone());
+            let key = (step.from.clone(), role.clone());
             let acc = sh.entry(key.clone()).or_insert_with(|| RoleShapeAcc {
                 shape: shape.clone(),
                 variant_steps: BTreeMap::new(),
@@ -442,7 +462,7 @@ impl<'a, 'b> Verifier<'a, 'b> {
             });
             let label = format!("({}, {})", key.0, key.1);
             if &acc.shape == shape {
-                self.record_role_vars(acc, (&label, &ctx.step.name), vars, np);
+                self.record_role_vars(acc, (&label, &step.name), vars, np);
             } else {
                 self.ambig(&format!("{np}.shape"), format!("ambiguous shape {label}"));
             }
@@ -641,21 +661,24 @@ impl<'a, 'b> Verifier<'a, 'b> {
         reason: &ArgValue,
         p: &str,
     ) {
-        if !ctx.proto.is_final(&ctx.step.to) {
+        let Some(step) = ctx.step else {
+            return;
+        };
+        if !ctx.proto.is_final(&step.to) {
             self.viol(
                 p,
                 format!(
                     "cancel-children requires a final target state, not {}",
-                    ctx.step.to
+                    step.to
                 ),
             );
         }
-        let dup = (ctx.step.then.iter().take(index))
-            .any(|e| matches!(e, EffectSpec::CancelChildren { .. }));
+        let dup =
+            (step.then.iter().take(index)).any(|e| matches!(e, EffectSpec::CancelChildren { .. }));
         if dup {
             self.viol(p, "duplicate cancel-children effect on step");
         }
-        if (ctx.step.then.iter()).any(|e| matches!(e, EffectSpec::OpenChild { .. })) {
+        if (step.then.iter()).any(|e| matches!(e, EffectSpec::OpenChild { .. })) {
             self.viol(p, "cancel-children cannot be combined with open-child");
         }
         let rpath = format!("{p}.reason");
@@ -786,7 +809,7 @@ impl<'a, 'b> Verifier<'a, 'b> {
                 self.unknown(p, format!("unknown $field {f:?}"));
             }
             ArgValue::Answer(f) => self.verify_ans_field(ctx, f, p),
-            ArgValue::Seat(_) | ArgValue::Cause(_) if ctx.answer.is_none() => {
+            ArgValue::Seat(_) | ArgValue::Cause(_) if !ctx.has_causal_seat => {
                 self.viol(p, "$seat and $cause require answer need");
             }
             ArgValue::Field(_) | ArgValue::Literal(_) | ArgValue::Seat(_) | ArgValue::Cause(_) => {}

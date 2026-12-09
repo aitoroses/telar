@@ -44,3 +44,4 @@ mod telar_skill;
 mod test_cli;
 mod trail_schema;
 mod upgrade_cli;
+mod wait_withdraw_cli;

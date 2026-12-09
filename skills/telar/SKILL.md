@@ -91,6 +91,10 @@ The host gives your seat `TELAR_SEAT`. Every verb below reads it. If `TELAR_SEAT
 
 To tell a role on a case something, write `{"to": <role>, "kind": <message kind>, "payload": {...}}` to a file and run `telar send <case> <file>`. It reaches whichever seat holds that role, through every rotation of its thread, so never reach a seat by its thread id. It prints `SENT <message> to <role> on <case>`, then `DELIVERED <seat>` or `WITHHELD <seat>` (the send hook declined it) per seat, or `PENDING` until a seat binds. With no seat, add `--as <role>` with a role that seating marks `manual: true`. `--dry-run` writes nothing.
 
+To declare that an open case waits on another open case or an observed check, run `telar wait <case> --on <case-id>...` or `telar wait <case> --check <name> [--args <json>]` (with optional `--reason <text>`, `--as <role>`, and `--dry-run`). It prints `WAITING <case>` (or `DRY_RUN <case>`). Wait cycles are refused with `WAIT_CYCLE`; the wait clears automatically when all targets settle, or when a step or move is taken on the case.
+
+To withdraw an open case when its protocol declares `withdraw`, run `telar withdraw <case> [--reason <text>] [--as <role>] [--dry-run]`. It prints `WITHDRAWN <case>` and runs the protocol's declared cleanup effects and open-descendant cancellation.
+
 ## Plugins
 
 The installation that `telar.config.ts` imports is the only plugin. A seat verb loads it from the configuration directory the host recorded in the home. When the spec declares a send hook, `answer` runs it on the draft and on the submitted file. A `WARNING: plugin shutdown failed` line on stderr does not change the verb's result.
@@ -107,7 +111,10 @@ A refusal exits 1 and prints `error: <message> (<CODE>)` on stdout, then `  try:
 | `INVALID_DRAFT` | The answer file is not a JSON object or a `telar.draft/1` document. | Print the draft again and edit only `answer`. |
 | `INVALID_SEAT`, `INVALID_CASE`, `INVALID_MESSAGE` | An id is malformed. | Copy the id from `show`. |
 | `UNKNOWN_SEAT` | No seat has that id, or its installation has no trail on this machine. | Use the `TELAR_SEAT` the host gave you. |
-| `SENDER_REQUIRED`, `NOT_A_MANUAL_ROLE`, `SENDER_CONFLICT` | `send` has no sender, `--as` names a role a runner seats, or `--as` sits beside a seat. | With no seat, pass `--as` with a manual role the fix names. Under a seat, drop `--as`. |
+| `SENDER_REQUIRED`, `NOT_A_MANUAL_ROLE`, `SENDER_CONFLICT` | `send`, `wait`, or `withdraw` has no sender, `--as` names a role a runner seats, or `--as` sits beside a seat. | With no seat, pass `--as` with a manual role the fix names. Under a seat, drop `--as`. |
+| `WAIT_CYCLE` | `wait` would introduce a cycle in the wait-for graph. | Wait only on cases that do not transitively wait on this case. |
+| `INVALID_WAIT`, `INVALID_CHECK`, `INVALID_CHECK_ARGS` | `wait` has no target, duplicate targets, an ended or unknown case, a non-observed or already-passed check, or malformed `--args` JSON. | Pass open case ids or observed checks with valid JSON object args. |
+| `WITHDRAW_NOT_ALLOWED`, `WITHDRAW_NOT_ALLOWED_IN_STATE`, `INVALID_CANCEL` | The protocol does not declare `withdraw`, the case is not in a state listed in `withdraw.states`, or `--reason` is empty. | Follow the guide in the refusal message. |
 | `UNKNOWN_ROLE` | `send` names a role the spec does not declare. | Use a role from the spec. |
 | `UNKNOWN_MESSAGE` | The message was never sent to your seat. | Read only messages your view lists. |
 | `MESSAGE_NOT_DELIVERED` | The message was withheld from your seat. | Nothing to read. Wait for a redelivery. |

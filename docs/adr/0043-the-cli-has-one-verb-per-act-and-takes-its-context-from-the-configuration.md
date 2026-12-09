@@ -21,6 +21,8 @@ The context comes from `telar.config.ts` in the working directory, the installat
 | Seat | `telar read <message>` | Prints the message and records the read |
 | Seat | `telar answer <case> [file]` | With no file, prints the draft. With a file, checks and submits. `--dry-run` only checks |
 | Seat | `telar send <case> <file>` | Sends the file's message to a role on the case. With no seat, `--as <role>` names a manual role. `--dry-run` writes nothing (amended 2026-12-05, [ADR 0058](0058-telar-send-and-telar-upgrade-amend-the-verb-set.md)) |
+| Seat | `telar wait <case> [--on <case>...] [--check <id> --args <json>]` | Declares that an open case waits on open cases or observed checks, rejecting cycles and clearing automatically when settled (amended 2026-12-09, [ADR 0068](0068-telar-wait-and-telar-withdraw-amend-the-verb-set.md)) |
+| Seat | `telar withdraw <case> [--reason <text>]` | Withdraws an open case under the protocol's `withdraw` rule, running declared cleanup effects and cancelling open descendants (amended 2026-12-09, [ADR 0068](0068-telar-wait-and-telar-withdraw-amend-the-verb-set.md)) |
 | Author | `telar build <module.mjs> <types.d.mts> [--out <dir>]` | Packs and verifies the installation into `<name>.telar.json` (`telar.bundle/1`, [docs/design/telar.bundle.v1.schema.json](../design/telar.bundle.v1.schema.json)). It embeds no bundler: the npm package `telar` makes the module |
 | Author, debug | `telar test`, `telar replay`, `telar explore` | Scenarios, replay and exploration |
 
@@ -44,3 +46,5 @@ A terminal gets a rendered view, and a pipe gets JSON (replaced 2026-12-07, [ADR
 [ADR 0064](0064-telar-status-prints-text-by-default.md) changes the output rule for `telar status`: it prints a text view on a terminal and on a pipe, and JSON only with `--json`.
 
 2026-12-07, [ADR 0066](0066-each-noun-has-a-list-a-describe-and-a-story-rendered-from-one-versioned-document.md): context resolution stays as decided here. The rule "a terminal gets a rendered view, and a pipe gets JSON" is replaced: text is the default everywhere and `--json` picks the document. The verbs gain `telar cases` and `telar case`, `telar show` prints `telar.show/2`, and a refusal goes to stdout in the command's format with exit codes 0, 1 and 2.
+
+2026-12-09, [ADR 0068](0068-telar-wait-and-telar-withdraw-amend-the-verb-set.md): adds Seat verbs `telar wait` (engine-native wait-for with cycle rejection and auto-clear) and `telar withdraw` (protocol-level withdraw with cleanup effects and descendant cancellation).

@@ -18,12 +18,12 @@ use super::{
 };
 use crate::protocol::{
     BoundKey, BoundLimit, CaseId, CasesSpec, DataMap, EffectSpec, ExactJson, FactId, JsonInteger,
-    NonEmptyString, ProtocolName, ProtocolSpec, RecordMode, RoleName, StepSpec, ValidatorRegistry,
-    validate_data_map,
+    NonEmptyString, ProtocolName, ProtocolSpec, RecordMode, RoleName, StateName, StepSpec,
+    ValidatorRegistry, validate_data_map,
 };
 use crate::trail::{
     BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, MessageOrigin, OpenOrigin,
-    TrailError,
+    TrailError, WaitClearCause,
 };
 use std::collections::VecDeque;
 
@@ -262,6 +262,24 @@ fn mutate_case_data(
     Ok(())
 }
 
+fn bound_limit_matches(
+    rec: &CaseRecord,
+    step_from: &StateName,
+    (resolved_key, on_limit): (&BoundKey, &RoleName),
+    (bound, limit, owner_role): (&BoundKey, BoundLimit, &RoleName),
+) -> bool {
+    let count = rec.bound_counts.get(bound).copied().unwrap_or(0);
+    rec.snapshot.phase == CasePhase::Open
+        && rec.pending_bound.is_none()
+        && step_from == &rec.snapshot.state
+        && resolved_key == bound
+        && rec.effective_bounds.get(bound) == Some(&limit)
+        && count >= limit.get()
+        && on_limit == owner_role
+        && !rec.locked_bounds.contains(bound)
+        && !rec.reached_bounds.contains(bound)
+}
+
 pub(super) fn apply_bound_limit(
     table: &mut CaseTable,
     spec: &CasesSpec,
@@ -285,17 +303,12 @@ pub(super) fn apply_bound_limit(
     let Some((resolved_key, bspec)) = proto.resolve_bound(step_spec) else {
         return Err(inv_bound(case_id, format!("step {step} is not bounded")));
     };
-    let count = rec.bound_counts.get(bound).copied().unwrap_or(0);
-    if rec.snapshot.phase != CasePhase::Open
-        || rec.pending_bound.is_some()
-        || step_spec.from != rec.snapshot.state
-        || &resolved_key != bound
-        || rec.effective_bounds.get(bound) != Some(limit)
-        || count < limit.get()
-        || &bspec.on_limit != owner_role
-        || rec.locked_bounds.contains(bound)
-        || rec.reached_bounds.contains(bound)
-    {
+    if !bound_limit_matches(
+        rec,
+        &step_spec.from,
+        (&resolved_key, &bspec.on_limit),
+        (bound, *limit, owner_role),
+    ) {
         return Err(inv_bound(
             case_id,
             "bound-limit-reached does not match case bound state",
@@ -313,6 +326,11 @@ pub(super) fn apply_bound_limit(
             limit: *limit,
             owner_role: owner_role.clone(),
         });
+    }
+    if rec.active_wait.is_some() {
+        table
+            .pending_wait_clears
+            .insert(case_id.clone(), WaitClearCause::StepTaken);
     }
     Ok(())
 }
@@ -523,8 +541,15 @@ pub(super) fn apply_step_taken_t5a(
     rec.snapshot.state = mv.to.clone();
     rec.snapshot.visit = next_visit(rec.snapshot.visit())?;
     rec.observations.clear();
+    let had_wait = rec.active_wait.is_some();
     if proto.is_final(mv.to) {
         rec.snapshot.phase = CasePhase::FinalPendingEffects;
+    }
+    if had_wait {
+        table
+            .pending_wait_clears
+            .entry(case_id.clone())
+            .or_insert(WaitClearCause::StepTaken);
     }
     table.pending_effects.extend(effects);
     Ok(())

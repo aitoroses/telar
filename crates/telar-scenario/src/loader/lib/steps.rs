@@ -2,8 +2,8 @@ use super::admit_spec_value;
 use super::types::{
     AwaitedCheckExpect, CountExpect, DebtExpect, FieldProblemExpect, InstructionFieldExpect,
     InstructionsExpect, ResultExpect, RoleDebts, ScenarioInput, ScenarioSeatBinding, ScenarioStep,
-    SeatDebtExpect, StepBind, StepExpect, TrailExpect, TrailScope, ValidationIssue, ViewExpect,
-    WorldExpect,
+    ScenarioWaitTarget, SeatDebtExpect, StepBind, StepExpect, TrailExpect, TrailScope,
+    ValidationIssue, ViewExpect, WorldExpect,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -313,6 +313,8 @@ impl StepCtx<'_> {
                 case_alias: self.check_case_alias(obj.get("case")?, &join(path, "case"))?,
                 reason: str_opt(obj, "reason")?.to_owned(),
             }),
+            "wait" => self.parse_wait_input(obj, path),
+            "withdraw" => self.parse_withdraw_input(obj, path),
             other => {
                 if let Ok(kind) = NamespacedName::new(other) {
                     return Some(ScenarioInput::Extension {
@@ -449,6 +451,56 @@ impl StepCtx<'_> {
         self.adopted.push(spec.clone());
         Some(ScenarioInput::Adopt {
             spec: Box::new(spec),
+        })
+    }
+
+    fn parse_wait_input(&mut self, obj: &Obj, path: &str) -> Option<ScenarioInput> {
+        let case_alias = self.opt_case(obj, "case", path);
+        let seat_alias = self.check_seat_alias(obj, "seat", path);
+        let reason = self.opt_non_empty(obj, "reason", path);
+        let raw_targets = arr_opt(obj, "targets")?;
+        let mut targets = Vec::with_capacity(raw_targets.len());
+        for (i, item) in raw_targets.iter().enumerate() {
+            let tpath = format!("{path}.targets[{i}]");
+            if let Some(target) = self.parse_wait_target(item, &tpath) {
+                targets.push(target);
+            }
+        }
+        Some(ScenarioInput::Wait {
+            case_alias: case_alias?,
+            seat_alias: seat_alias?,
+            targets,
+            reason,
+        })
+    }
+
+    fn parse_wait_target(&mut self, item: &ExactJson, path: &str) -> Option<ScenarioWaitTarget> {
+        let obj = item.as_object()?;
+        match str_opt(obj, "kind")? {
+            "case" => Some(ScenarioWaitTarget::Case {
+                case_alias: self.opt_case(obj, "case", path)?,
+            }),
+            "check" => {
+                let check = self.check_id((obj, "check"), path, CheckId::new, |s, id| {
+                    s.cases().checks().contains_key(id)
+                })?;
+                Some(ScenarioWaitTarget::Check {
+                    check,
+                    args: extract_data_map(obj.get("args")),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_withdraw_input(&mut self, obj: &Obj, path: &str) -> Option<ScenarioInput> {
+        let case_alias = self.opt_case(obj, "case", path);
+        let seat_alias = self.check_seat_alias(obj, "seat", path);
+        let reason = self.opt_non_empty(obj, "reason", path);
+        Some(ScenarioInput::Withdraw {
+            case_alias: case_alias?,
+            seat_alias: seat_alias?,
+            reason,
         })
     }
 

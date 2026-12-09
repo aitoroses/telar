@@ -12,6 +12,7 @@ use super::engine_stager::{
 };
 use super::moves::{CaseMove, stage_move};
 use super::rule_version::RuleVersion;
+use super::wait_withdraw::{stage_record_wait, stage_withdraw};
 use super::{CaseTable, ReplayError, WorldReducer};
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, DataMap, FactId, NonEmptyString, RoleName, ValidatorRegistry,
@@ -19,7 +20,7 @@ use crate::protocol::{
 use crate::seat::SeatId;
 use crate::trail::{
     BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionPoint, Fact, MessageOrigin, OpenOrigin,
-    Provenance,
+    Provenance, WaitClearCause, WaitTarget,
 };
 use crate::world::{CheckEvaluator, TimestampMs};
 
@@ -70,6 +71,14 @@ enum Input<'a> {
     Answer(RecordedAnswer<'a>),
     Cancel(&'a CaseId, &'a NonEmptyString),
     Moves(Vec<CaseMove>),
+    Wait(
+        &'a CaseId,
+        &'a SeatId,
+        &'a RoleName,
+        &'a [WaitTarget],
+        Option<&'a NonEmptyString>,
+    ),
+    Withdraw(&'a CaseId, &'a SeatId, &'a RoleName, &'a NonEmptyString),
 }
 
 struct RecordedAnswer<'a> {
@@ -211,6 +220,57 @@ fn world_check(fact: &Fact) -> Option<WorldCheck<'_>> {
     })
 }
 
+fn recorded_wait(rest: &[Entry]) -> Option<Input<'_>> {
+    let idx = usize::from(matches!(
+        rest.first().map(Entry::fact),
+        Some(Fact::CaseWaitCleared {
+            cause: WaitClearCause::Replaced,
+            ..
+        })
+    ));
+    let Fact::CaseWaitRecorded {
+        case_id,
+        by_seat,
+        by_role,
+        targets,
+        reason,
+    } = rest.get(idx)?.fact()
+    else {
+        return None;
+    };
+    Some(Input::Wait(
+        case_id,
+        by_seat,
+        by_role,
+        targets.as_slice(),
+        reason.as_ref(),
+    ))
+}
+
+fn recorded_wait_or_withdraw(rest: &[Entry]) -> Option<Input<'_>> {
+    let fact = rest.first()?.fact();
+    if let Fact::CaseWithdrawn {
+        case_id,
+        by_seat,
+        by_role,
+        reason,
+    } = fact
+    {
+        return Some(Input::Withdraw(case_id, by_seat, by_role, reason));
+    }
+    if matches!(
+        fact,
+        Fact::CaseWaitRecorded { .. }
+            | Fact::CaseWaitCleared {
+                cause: WaitClearCause::Replaced,
+                ..
+            }
+    ) {
+        return recorded_wait(rest);
+    }
+    None
+}
+
 fn recover_input(batch: &[Entry], at: usize) -> Result<Input<'_>, ReplayError> {
     if matches!(
         batch.first().map(Entry::fact),
@@ -233,6 +293,9 @@ fn recover_input(batch: &[Entry], at: usize) -> Result<Input<'_>, ReplayError> {
             ..
         }
     );
+    if let Some(ww) = recorded_wait_or_withdraw(rest) {
+        return Ok(ww);
+    }
     let input = if matches!(fact, Fact::MessageRead { .. }) {
         Some(Input::Read(fact))
     } else if let Fact::MessageAcked {
@@ -383,6 +446,15 @@ fn stage_input(
         Input::Answer(recorded) => stage_recorded_answer(writer, staged, &recorded),
         Input::Cancel(root, reason) => writer.stage_cascading_cancel(staged, root, reason),
         Input::Moves(cases) => (cases.iter()).try_for_each(|mv| stage_move(writer, staged, mv)),
+        Input::Wait(case_id, by_seat, by_role, targets, reason) => stage_record_wait(
+            writer,
+            staged,
+            (case_id, by_seat, by_role),
+            (targets.to_vec(), reason.cloned()),
+        ),
+        Input::Withdraw(case_id, by_seat, by_role, reason) => {
+            stage_withdraw(writer, staged, (case_id, by_seat, by_role), reason)
+        }
     }
 }
 

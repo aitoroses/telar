@@ -6,6 +6,7 @@ use super::ids::{
     StepName, UpcasterId,
 };
 use super::jcs::{ExactJson, JsonInteger};
+use super::problems::NonEmptyVec;
 use super::schema::{TypeSchema, decode_type_schema};
 use super::spec::{
     ActionDecl, CasesSpec, CasesSpecParts, CheckDecl, CheckObserveDecl, ClassDecl, HooksDecl,
@@ -16,7 +17,7 @@ use super::spec_protocol::{
     ChildFilter, ChildrenCondition, DurationMs, EffectSpec, EngineManagedFieldPolicy,
     FinalStateName, ManagedFieldSource, MessageDecl, MessageField, MissAction, MissArg, MissPolicy,
     NeedSpec, ParentNeed, ParentOp, ProtocolSpec, RecordDataSource, RecordMode, StepBound,
-    StepSpec, ViewKind, ViewPolicy,
+    StepSpec, ViewKind, ViewPolicy, WithdrawSpec,
 };
 use super::template::{GuideTemplate, ParsedTemplate};
 use serde::Deserialize;
@@ -191,7 +192,19 @@ struct RawProtocol {
     #[serde(default, rename = "acks")]
     _acks: Option<IgnoredAny>,
     steps: Vec<RawStep>,
+    #[serde(default)]
+    withdraw: Option<RawWithdraw>,
     upcaster: Option<UpcasterId>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWithdraw {
+    roles: Vec<RoleName>,
+    states: Option<Vec<StateName>>,
+    #[serde(default)]
+    then: Vec<RawEffect>,
+    guide: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -520,22 +533,15 @@ fn convert_protocol(
 ) -> Result<ProtocolSpec, SpecProblem> {
     let ppath = format!("protocols.{pname}");
     let bounds = convert_protocol_bounds(exact_proto, &ppath)?;
-    let exact_steps = exact_proto.and_then(|p| p.get("steps")?.as_array());
-    let steps = raw
-        .steps
-        .into_iter()
-        .enumerate()
-        .map(|(i, s)| {
-            convert_step(
-                s,
-                exact_steps.and_then(|a| a.get(i)),
-                &format!("{ppath}.steps[{i}]"),
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let steps = convert_protocol_steps(raw.steps, exact_proto, &ppath)?;
     let engine_managed_fields =
         convert_managed_fields(raw.engine_managed_fields, exact_proto, &ppath)?;
     let acks = convert_protocol_acks(exact_proto, &ppath)?;
+    let exact_w = exact_proto.and_then(|p| p.get("withdraw"));
+    let withdraw = raw
+        .withdraw
+        .map(|w| convert_withdraw(w, exact_w, &format!("{ppath}.withdraw")))
+        .transpose()?;
     Ok(ProtocolSpec {
         states: raw.states,
         start: raw.start,
@@ -553,11 +559,63 @@ fn convert_protocol(
         children: raw.children,
         bounds,
         steps,
+        withdraw,
         role_answer_shapes: BTreeMap::new(),
         deciding_states: BTreeSet::new(),
         linked_bounds: BTreeSet::new(),
         acks,
         upcaster: raw.upcaster,
+    })
+}
+
+fn convert_protocol_steps(
+    raw_steps: Vec<RawStep>,
+    exact_proto: Option<&ExactJson>,
+    ppath: &str,
+) -> Result<Vec<StepSpec>, SpecProblem> {
+    let exact_steps = exact_proto.and_then(|p| p.get("steps")?.as_array());
+    raw_steps
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| {
+            convert_step(
+                s,
+                exact_steps.and_then(|a| a.get(i)),
+                &format!("{ppath}.steps[{i}]"),
+            )
+        })
+        .collect()
+}
+
+fn convert_withdraw(
+    raw: RawWithdraw,
+    exact: Option<&ExactJson>,
+    wpath: &str,
+) -> Result<WithdrawSpec, SpecProblem> {
+    let roles = NonEmptyVec::from_vec(raw.roles).ok_or_else(|| {
+        wire_err(
+            &format!("{wpath}.roles"),
+            "withdraw roles must not be empty",
+        )
+    })?;
+    let exact_then = exact.and_then(|w| w.get("then")?.as_array());
+    let then = raw
+        .then
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| {
+            convert_effect(
+                e,
+                exact_then.and_then(|a| a.get(i)),
+                &format!("{wpath}.then[{i}]"),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(WithdrawSpec {
+        roles,
+        states: raw.states,
+        then,
+        guide: raw.guide.map(GuideTemplate::unparsed),
     })
 }
 

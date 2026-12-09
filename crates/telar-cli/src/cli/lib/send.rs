@@ -45,7 +45,7 @@ struct Letter {
     payload: DataMap,
 }
 
-enum Sender {
+pub(super) enum Sender {
     Seat(SeatId),
     Manual(RoleName, Box<HostConfig>),
 }
@@ -57,7 +57,8 @@ pub(super) fn cmd_send<O: Write, E: Write>(
 ) -> io::Result<ExitCode> {
     let opened = read_letter(&args.file).and_then(|letter| {
         let context = resolve_seat_context(args.seat.as_deref(), cli_env)?;
-        open_as_sender(args, &context, cli_env).map(|(opened, sender)| (opened, sender, letter))
+        open_as_sender(args.sender.as_deref(), "send", &context, cli_env)
+            .map(|(opened, sender)| (opened, sender, letter))
     });
     let (mut opened, sender, letter) = match opened {
         Ok(opened) => opened,
@@ -108,18 +109,21 @@ fn read_letter(path: &str) -> Result<Letter, String> {
     Ok(Letter { to, kind, payload })
 }
 
-fn open_as_sender(
-    args: &SendArgs,
+pub(super) fn open_as_sender(
+    sender_role: Option<&str>,
+    verb: &str,
     context: &Context,
     cli_env: &CliEnv,
 ) -> Result<(OpenedTrail, Sender), String> {
     let home = context.home(cli_env).map_err(|r| render_refusal(&r))?;
     if let Some(address) = context.seat() {
-        if let Some(role) = &args.sender {
+        if let Some(role) = sender_role {
             return Err(refused(
                 "SENDER_CONFLICT",
-                &format!("seat {} sends as itself, not as {role}", address.seat),
-                String::from("Drop --as, or unset TELAR_SEAT and --seat to send as a manual role."),
+                &format!("seat {} acts as itself, not as {role}", address.seat),
+                format!(
+                    "Drop --as, or unset TELAR_SEAT and --seat to run {verb} as a manual role."
+                ),
             ));
         }
         let seat = SeatId::new(&address.seat).map_err(|e| format!("INVALID_SEAT: {e}"))?;
@@ -130,7 +134,7 @@ fn open_as_sender(
         .require_config_dir(cli_env)
         .map_err(|r| render_refusal(&r))?;
     let loaded = load_host_state(&dir)?;
-    let role = manual_sender(args.sender.as_deref(), &loaded.config)?;
+    let role = manual_sender(sender_role, verb, &loaded.config)?;
     let plugins = Rc::new(RefCell::new(PluginHost::new(Some(&loaded.plugins))));
     let opened = open_trail_with(
         &home.trail_path_str()?,
@@ -141,7 +145,11 @@ fn open_as_sender(
     Ok((opened, Sender::Manual(role, Box::new(loaded.config))))
 }
 
-fn manual_sender(sender: Option<&str>, config: &HostConfig) -> Result<RoleName, String> {
+fn manual_sender(
+    sender: Option<&str>,
+    verb: &str,
+    config: &HostConfig,
+) -> Result<RoleName, String> {
     let manual: Vec<&str> = config
         .seating
         .roles
@@ -157,14 +165,14 @@ fn manual_sender(sender: Option<&str>, config: &HostConfig) -> Result<RoleName, 
     let Some(raw) = sender else {
         return Err(refused(
             "SENDER_REQUIRED",
-            "no seat resolves from this context, so send needs --as <role>",
+            &format!("no seat resolves from this context, so {verb} needs --as <role>"),
             format!("Pass --as <role> or set TELAR_SEAT. {roster}"),
         ));
     };
     if !is_manual_role(config, raw) {
         return Err(refused(
             "NOT_A_MANUAL_ROLE",
-            &format!("role {raw} is not seated manually, so it cannot be sent as from outside"),
+            &format!("role {raw} is not seated manually, so it cannot be acted as from outside"),
             format!("Pass --as with a role that seating marks manual: true. {roster}"),
         ));
     }
@@ -183,10 +191,7 @@ fn send_letter(
     letter: Letter,
 ) -> Result<String, String> {
     let case_id = CaseId::new(&args.case).map_err(|e| format!("INVALID_CASE: {e}"))?;
-    let seat_id = match sender {
-        Sender::Seat(seat) => seat,
-        Sender::Manual(role, config) => manual_seat(opened, &config, role, &case_id)?,
-    };
+    let seat_id = resolve_sender_seat(opened, sender, &case_id)?;
     let to = letter.to.clone();
     let entries = opened
         .engine
@@ -200,6 +205,17 @@ fn send_letter(
         .map_err(|e| engine_err(&e))?;
     let word = if args.dry_run { "DRY_RUN" } else { "SENT" };
     report(&entries, word, (&to, &case_id))
+}
+
+pub(super) fn resolve_sender_seat(
+    opened: &mut OpenedTrail,
+    sender: Sender,
+    case_id: &CaseId,
+) -> Result<SeatId, String> {
+    match sender {
+        Sender::Seat(seat) => Ok(seat),
+        Sender::Manual(role, config) => manual_seat(opened, &config, role, case_id),
+    }
 }
 
 fn manual_seat(

@@ -12,7 +12,7 @@ use crate::protocol::{
     ParentOp, ProtocolName, ProtocolSpec, RoleName, SchemaName, SeatLabel, StateName, StepName,
     StepSpec, cmp_exact_json,
 };
-use crate::trail::Fact;
+use crate::trail::{Fact, WaitTarget};
 use core::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -511,6 +511,19 @@ pub(super) fn listed_cases(
             });
         }
     }
+    if let Some(wait) = &rec.active_wait {
+        for target in &wait.targets {
+            if let WaitTarget::Case { case_id } = target
+                && !out.iter().any(|seen| seen.case == case_id.as_str())
+            {
+                let phase = table.cases.get(case_id).map(|case| case.snapshot.phase);
+                out.push(AwaitedCase {
+                    case: case_id.as_str().to_owned(),
+                    phase,
+                });
+            }
+        }
+    }
     out
 }
 
@@ -568,12 +581,36 @@ pub(super) fn case_awaited_cases(
     case_id: &CaseId,
 ) -> BTreeSet<CaseId> {
     let mut out = BTreeSet::new();
-    if let Some(rec) = table.cases.get(case_id) {
-        for step in open_steps(artifacts, rec) {
-            awaited_by(table, rec, &step.needs, &mut out);
-        }
+    let Some(rec) = table.cases.get(case_id) else {
+        return out;
+    };
+    for step in open_steps(artifacts, rec) {
+        awaited_by(table, rec, &step.needs, &mut out);
+    }
+    if rec.snapshot.phase == CasePhase::Open {
+        awaited_by_active_wait(table, rec, &mut out);
     }
     out
+}
+
+fn awaited_by_active_wait(table: &CaseTable, rec: &CaseRecord, out: &mut BTreeSet<CaseId>) {
+    let Some(wait) = &rec.active_wait else {
+        return;
+    };
+    for target in &wait.targets {
+        let WaitTarget::Case { case_id: target_id } = target else {
+            continue;
+        };
+        let open = table.cases.get(target_id).is_some_and(|c| {
+            matches!(
+                c.snapshot.phase,
+                CasePhase::Open | CasePhase::FinalPendingEffects
+            )
+        });
+        if open {
+            out.insert(target_id.clone());
+        }
+    }
 }
 
 fn awaited_by(table: &CaseTable, rec: &CaseRecord, needs: &[NeedSpec], out: &mut BTreeSet<CaseId>) {

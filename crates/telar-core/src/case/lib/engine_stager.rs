@@ -20,6 +20,7 @@ use crate::seat::{Principal, SeatKey};
 use crate::trail::{
     BatchId, CheckMethod, ChildEndOutcome, Entry, Evidence, ExtensionObservation, ExtensionPoint,
     Fact, InputDigest, MessageDelivery, MessageOrigin, OpenOrigin, Provenance, StepIndex,
+    WaitClearCause,
 };
 use crate::world::{CheckEvaluator, SendGate, SendInput, SendVerdict, TimestampMs};
 use std::collections::{BTreeMap, BTreeSet};
@@ -202,6 +203,28 @@ impl<'a> Stager<'a> {
         Ok(())
     }
 
+    pub(super) fn drain_pending_wait_clears(
+        &mut self,
+        staged: &mut StagedBatch,
+    ) -> Result<(), EngineError> {
+        let clears: Vec<(CaseId, WaitClearCause)> = staged
+            .table
+            .pending_wait_clears
+            .iter()
+            .map(|(cid, cause)| (cid.clone(), *cause))
+            .collect();
+        for (case_id, cause) in clears {
+            if staged.table.pending_wait_clears.get(&case_id) == Some(&cause) {
+                self.stage(
+                    staged,
+                    "wait-clear",
+                    Fact::CaseWaitCleared { case_id, cause },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn close_case_and_notify(
         &mut self,
         staged: &mut StagedBatch,
@@ -245,6 +268,7 @@ impl<'a> Stager<'a> {
     }
 
     fn advance_ready_steps(&mut self, staged: &mut StagedBatch) -> Result<(), EngineError> {
+        self.drain_pending_wait_clears(staged)?;
         let mut iterations = 0_usize;
         while let Some(next) = self.find_next_step(staged)? {
             iterations = iterations.saturating_add(1);
@@ -258,8 +282,10 @@ impl<'a> Stager<'a> {
             }
             self.stage(staged, "step", next.fact)?;
             self.drain_pending_effects(staged)?;
+            self.drain_pending_wait_clears(staged)?;
             if let Some(state) = next.close_state {
                 self.close_case_and_notify(staged, &next.case_id, state)?;
+                self.drain_pending_wait_clears(staged)?;
             }
         }
         Ok(())
@@ -367,6 +393,7 @@ impl<'a> Stager<'a> {
         staged: &mut StagedBatch,
     ) -> Result<(), EngineError> {
         self.advance_ready_steps(staged)?;
+        self.drain_pending_wait_clears(staged)?;
         self.stage_stays(staged)?;
         self.drain_pending_deliveries(staged)?;
         let artifacts = self.artifacts;

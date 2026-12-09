@@ -478,6 +478,23 @@ export interface CancelInput<C extends StrRec = StrRec> {
   readonly reason: string;
 }
 
+export type WaitTargetInput<C extends StrRec = StrRec> =
+  | { readonly kind: "case"; readonly case: keyof C & string }
+  | { readonly kind: "check"; readonly check: CheckInput; readonly args?: Rec | undefined };
+
+export interface WaitInput<C extends StrRec = StrRec, S extends StrRec = StrRec> {
+  readonly case: keyof C & string;
+  readonly seat: keyof S & string;
+  readonly targets: readonly WaitTargetInput<C>[];
+  readonly reason?: string | undefined;
+}
+
+export interface WithdrawInput<C extends StrRec = StrRec, S extends StrRec = StrRec> {
+  readonly case: keyof C & string;
+  readonly seat: keyof S & string;
+  readonly reason?: string | undefined;
+}
+
 export interface AdoptInput {
   readonly spec: SpecInput;
   readonly migration?: Rec | undefined;
@@ -704,6 +721,27 @@ export interface ScenarioBuilder<
     input: CancelInput<C>,
     options?: StepOptions<C, S, M, E>,
   ): ScenarioBuilder<C, S, M, Src>;
+
+  wait<const E extends StepExpect<C, S, M> = StepExpect<C, S, M>>(
+    input: WaitInput<C, S>,
+    options?: StepOptions<C, S, M, E>,
+  ): ScenarioBuilder<C, S, M, Src>;
+
+  withdraw<const E extends StepExpect<C, S, M> = StepExpect<C, S, M>>(
+    input: WithdrawInput<C, S>,
+    options?: StepOptions<C, S, M, E>,
+  ): ScenarioBuilder<C, S, M, Src>;
+  withdraw<
+    const B extends StepBindMap<C>,
+    const E extends StepExpect<BC<C, B>, BS<S, B>, BM<M, B>> = StepExpect<
+      BC<C, B>,
+      BS<S, B>,
+      BM<M, B>
+    >,
+  >(
+    input: WithdrawInput<C, S>,
+    options: BindStepOptions<C, S, M, B, E>,
+  ): ScenarioBuilder<BC<C, B>, BS<S, B>, BM<M, B>, Src>;
 
   adopt<const E extends StepExpect<C, S, M> = StepExpect<C, S, M>>(
     input: AdoptInput,

@@ -431,15 +431,25 @@ export const check: Eq<EngineManagedFieldPolicy, { readonly default?: JsonValue;
 
 Compiled policy in [`ProtocolDecl`](#protocoldecl)`.engineManagedFields` declaring how the engine initializes a case field (`default`, `byField`, `digestOf`, or `fromPredecessor`), lowered from [`engine`](spec-schema.md#engine). See [Schema](../learn/02-protocols-and-needs.md#schema).
 
+### `WithdrawDecl`
+
+```ts
+import type { EffectDecl, NonEmpty, WithdrawDecl } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
+export const check: Eq<WithdrawDecl, { readonly roles: NonEmpty<string>; readonly states?: NonEmpty<string>; readonly then: readonly EffectDecl[]; readonly guide?: string }> = true;
+```
+
+Compiled withdraw rule on [`ProtocolDecl`](#protocoldecl)`.withdraw`, lowered from [`protocol`](spec-core.md#protocol) with authorized `roles`, optional allowed non-final `states`, cleanup `then` effects, and optional `guide`. See [Withdraw](../learn/02-protocols-and-needs.md#withdraw) and [`telar withdraw`](cli.md#telar-withdraw).
+
 ### `ProtocolDecl`
 
 ```ts
-import type { BoundDecl, BriefPiece, EngineManagedFieldPolicy, NonEmpty, ProtocolDecl, SpecAckDecl, StepDecl, ViewPolicyDecl } from "telar/spec";
+import type { BoundDecl, BriefPiece, EngineManagedFieldPolicy, NonEmpty, ProtocolDecl, SpecAckDecl, StepDecl, ViewPolicyDecl, WithdrawDecl } from "telar/spec";
 type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
-export const check: Eq<ProtocolDecl, { readonly states: readonly [string, string, ...string[]]; readonly start: string; readonly final: NonEmpty<string>; readonly standing?: readonly string[]; readonly data: string; readonly openData?: string; readonly engineManagedFields?: Readonly<Record<string, EngineManagedFieldPolicy>>; readonly predecessorField?: string; readonly predecessorProtocol?: string; readonly roleViews?: Readonly<Record<string, ViewPolicyDecl>>; readonly brief?: readonly BriefPiece[]; readonly roleBriefs?: Readonly<Record<string, readonly BriefPiece[]>>; readonly guide?: string; readonly children: readonly string[]; readonly bounds?: Readonly<Record<string, BoundDecl>>; readonly acks?: Readonly<Record<string, SpecAckDecl>>; readonly upcaster?: string; readonly steps: NonEmpty<StepDecl> }> = true;
+export const check: Eq<ProtocolDecl, { readonly states: readonly [string, string, ...string[]]; readonly start: string; readonly final: NonEmpty<string>; readonly standing?: readonly string[]; readonly data: string; readonly openData?: string; readonly engineManagedFields?: Readonly<Record<string, EngineManagedFieldPolicy>>; readonly predecessorField?: string; readonly predecessorProtocol?: string; readonly roleViews?: Readonly<Record<string, ViewPolicyDecl>>; readonly brief?: readonly BriefPiece[]; readonly roleBriefs?: Readonly<Record<string, readonly BriefPiece[]>>; readonly guide?: string; readonly children: readonly string[]; readonly bounds?: Readonly<Record<string, BoundDecl>>; readonly acks?: Readonly<Record<string, SpecAckDecl>>; readonly upcaster?: string; readonly withdraw?: WithdrawDecl; readonly steps: NonEmpty<StepDecl> }> = true;
 ```
 
-Compiled protocol in [`TelarSpecV1`](#telarspecv1)`.protocols`, lowered from [`protocol`](spec-core.md#protocol) with states, case data schema ids, engine-managed fields, view/brief/ack overrides, child protocols, shared bounds, and steps. See [Protocol](../learn/01-why-telar.md#protocol).
+Compiled protocol in [`TelarSpecV1`](#telarspecv1)`.protocols`, lowered from [`protocol`](spec-core.md#protocol) with states, case data schema ids, engine-managed fields, view/brief/ack overrides, child protocols, shared bounds, optional [`WithdrawDecl`](#withdrawdecl), and steps. See [Protocol](../learn/01-why-telar.md#protocol).
 
 ## Roster, seating, and grants
 

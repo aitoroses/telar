@@ -5,7 +5,7 @@ use super::ids::{CheckId, MessageKindName, ProtocolName, RoleName, StateName, St
 use super::spec::{CasesSpec, SpecProblem, SpecProblemKind};
 use super::spec_protocol::{
     AuthorizationTarget, BoundKey, ChildFilter, ChildrenCondition, EffectSpec, NeedSpec,
-    ParentNeed, ProtocolAdmission, ProtocolSpec, StepSpec,
+    ParentNeed, ProtocolAdmission, ProtocolSpec, StepSpec, WithdrawSpec,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -173,10 +173,98 @@ fn verify_protocol_steps(
             verify_effect(&mut v, &ctx, ei, eff, &format!("{spath}.then[{ei}]"));
         }
     }
+    if let Some(withdraw) = &proto.withdraw {
+        let ctx = StepCtx::for_withdraw(proto, data, &pinned);
+        verify_withdraw(
+            withdraw,
+            &ctx,
+            &format!("{ppath}.withdraw"),
+            cases,
+            problems,
+        );
+    }
     (
         Verifier::new(cases, problems).finalize_shapes(shapes),
         linked,
     )
+}
+
+fn verify_withdraw(
+    withdraw: &WithdrawSpec,
+    ctx: &StepCtx<'_>,
+    wpath: &str,
+    cases: &CasesSpec,
+    problems: &mut Vec<SpecProblem>,
+) {
+    let mut seen_roles = BTreeSet::new();
+    for (i, role) in withdraw.roles.iter().enumerate() {
+        let rpath = format!("{wpath}.roles[{i}]");
+        check_role_exists(cases, role, &rpath, problems);
+        if !seen_roles.insert(role) {
+            problems.push(SpecProblem::new(
+                &rpath,
+                format!("duplicate withdraw role {role}"),
+                SpecProblemKind::SchemaViolation,
+            ));
+        }
+    }
+    if let Some(states) = &withdraw.states {
+        verify_withdraw_states(ctx.proto, states, wpath, problems);
+    }
+    let mut v = Verifier::new(cases, problems);
+    for (ei, eff) in withdraw.then.iter().enumerate() {
+        let epath = format!("{wpath}.then[{ei}]");
+        match eff {
+            EffectSpec::OpenChild { .. } => {
+                v.viol(&epath, "withdraw.then does not allow open-child");
+            }
+            EffectSpec::CancelChildren { .. } => {
+                v.viol(&epath, "withdraw.then does not allow cancel-children");
+            }
+            EffectSpec::RecordData { .. }
+            | EffectSpec::EmitMessage { .. }
+            | EffectSpec::CallAction { .. } => verify_effect(&mut v, ctx, ei, eff, &epath),
+        }
+    }
+}
+
+fn verify_withdraw_states(
+    proto: &ProtocolSpec,
+    states: &[StateName],
+    wpath: &str,
+    problems: &mut Vec<SpecProblem>,
+) {
+    if states.is_empty() {
+        problems.push(SpecProblem::new(
+            &format!("{wpath}.states"),
+            "withdraw states must not be empty when present",
+            SpecProblemKind::SchemaViolation,
+        ));
+        return;
+    }
+    let mut seen = BTreeSet::new();
+    for (i, st) in states.iter().enumerate() {
+        let spath = format!("{wpath}.states[{i}]");
+        if !proto.states.contains(st) {
+            problems.push(SpecProblem::new(
+                &spath,
+                format!("unknown withdraw state {st}"),
+                SpecProblemKind::UnknownReference,
+            ));
+        } else if !seen.insert(st) {
+            problems.push(SpecProblem::new(
+                &spath,
+                format!("duplicate withdraw state {st}"),
+                SpecProblemKind::SchemaViolation,
+            ));
+        } else if proto.is_final(st) {
+            problems.push(SpecProblem::new(
+                &spath,
+                format!("withdraw state {st} cannot be final"),
+                SpecProblemKind::SchemaViolation,
+            ));
+        }
+    }
 }
 
 fn verify_step_endpoints<'a>(

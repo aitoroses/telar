@@ -23,6 +23,7 @@ use super::queries::{
 use super::replay::{ReplayedWorld, replay_entries_with, replay_from_store_with};
 use super::rule_version::RuleVersion;
 use super::table_apply::awaited_checks_for_record;
+use super::wait_withdraw::{ActiveWait, run_record_wait, run_withdraw_case};
 use super::{
     ActionOutcome, AwaitedCheck, CaseSnapshot, CheckOutcome, PendingAction, ReadScope,
     ReadSnapshot, ReplayError, WorldReducer,
@@ -37,7 +38,7 @@ use crate::seat::{
 };
 use crate::trail::{
     BatchId, Entry, Evidence, ExtensionObservation, ExtensionPoint, Fact, MemoryTrailStore,
-    OpenOrigin, Seq, SourceEvent, StepIndex, StoredEntry, TrailStore, Work,
+    OpenOrigin, Seq, SourceEvent, StepIndex, StoredEntry, TrailStore, WaitTarget, Work,
 };
 use crate::world::{
     CheckEvaluator, Clock, GateError, SendGate, SendInput, SendVerdict, TimestampMs,
@@ -289,6 +290,15 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     #[must_use]
     pub fn snapshot(&self, case_id: &CaseId) -> Option<&CaseSnapshot> {
         self.reducer.snapshot(case_id)
+    }
+
+    #[must_use]
+    pub fn active_wait(&self, case_id: &CaseId) -> Option<&ActiveWait> {
+        self.reducer
+            .table()
+            .cases
+            .get(case_id)
+            .and_then(|rec| rec.active_wait.as_ref())
     }
 
     #[must_use]
@@ -675,6 +685,50 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         reason: String,
     ) -> Result<Vec<Entry>, EngineError> {
         engine_commands::cancel_case(self, case_id, reason)
+    }
+
+    pub fn record_wait(
+        &mut self,
+        case_id: &CaseId,
+        seat_id: &SeatId,
+        targets: Vec<WaitTarget>,
+        reason: Option<NonEmptyString>,
+    ) -> Result<Vec<Entry>, EngineError> {
+        run_record_wait(self, (case_id, seat_id), targets, reason)
+    }
+
+    pub fn rehearse_wait(
+        &mut self,
+        case_id: &CaseId,
+        seat_id: &SeatId,
+        targets: Vec<WaitTarget>,
+        reason: Option<NonEmptyString>,
+    ) -> Result<Vec<Entry>, EngineError> {
+        self.rehearsing = true;
+        let staged = run_record_wait(self, (case_id, seat_id), targets, reason);
+        self.rehearsing = false;
+        staged
+    }
+
+    pub fn withdraw_case(
+        &mut self,
+        case_id: &CaseId,
+        seat_id: &SeatId,
+        reason: Option<NonEmptyString>,
+    ) -> Result<Vec<Entry>, EngineError> {
+        run_withdraw_case(self, (case_id, seat_id), reason)
+    }
+
+    pub fn rehearse_withdraw(
+        &mut self,
+        case_id: &CaseId,
+        seat_id: &SeatId,
+        reason: Option<NonEmptyString>,
+    ) -> Result<Vec<Entry>, EngineError> {
+        self.rehearsing = true;
+        let staged = run_withdraw_case(self, (case_id, seat_id), reason);
+        self.rehearsing = false;
+        staged
     }
 
     pub fn draft_send_input(

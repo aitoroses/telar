@@ -164,6 +164,18 @@ pub enum EngineError {
     UnknownPendingAction { case_id: String, request: String },
     #[error("invalid evidence: {message}")]
     InvalidEvidence { message: String },
+    #[error("wait on {case_id} would form a cycle: {cycle}")]
+    WaitCycle { case_id: String, cycle: String },
+    #[error("invalid wait on {case_id}: {reason}")]
+    InvalidWait { case_id: String, reason: String },
+    #[error("protocol {protocol} does not declare withdraw")]
+    WithdrawNotAllowed { protocol: String },
+    #[error("case {case_id} cannot be withdrawn in state {state}")]
+    WithdrawNotAllowedInState {
+        case_id: String,
+        state: String,
+        guide: Option<String>,
+    },
 }
 
 impl EngineError {
@@ -248,6 +260,10 @@ impl EngineError {
             Self::MessageNotDelivered { .. } => "MESSAGE_NOT_DELIVERED",
             Self::UnknownPendingAction { .. } => "UNKNOWN_PENDING_ACTION",
             Self::InvalidEvidence { .. } => "INVALID_EVIDENCE",
+            Self::WaitCycle { .. } => "WAIT_CYCLE",
+            Self::InvalidWait { .. } => "INVALID_WAIT",
+            Self::WithdrawNotAllowed { .. } => "WITHDRAW_NOT_ALLOWED",
+            Self::WithdrawNotAllowedInState { .. } => "WITHDRAW_NOT_ALLOWED_IN_STATE",
         }
     }
 
@@ -260,7 +276,8 @@ impl EngineError {
             | Self::BoundReached { guide, .. }
             | Self::UnauthorizedClass { guide, .. }
             | Self::OpenChildrenRemain { guide, .. }
-            | Self::UnsatisfiedNeed { guide, .. } => guide.as_deref(),
+            | Self::UnsatisfiedNeed { guide, .. }
+            | Self::WithdrawNotAllowedInState { guide, .. } => guide.as_deref(),
             Self::AdoptionRefused { .. }
             | Self::CaseMoveRefused { .. }
             | Self::Store(_)
@@ -296,7 +313,10 @@ impl EngineError {
             | Self::DebtNotOpen { .. }
             | Self::MessageNotDelivered { .. }
             | Self::UnknownPendingAction { .. }
-            | Self::InvalidEvidence { .. } => None,
+            | Self::InvalidEvidence { .. }
+            | Self::WaitCycle { .. }
+            | Self::InvalidWait { .. }
+            | Self::WithdrawNotAllowed { .. } => None,
         }
     }
 

@@ -10,7 +10,9 @@ use super::read::{ReadScope, ReadSnapshot};
 use super::restage::restage_batch;
 use super::rule_version::{RuleVersion, batch_version};
 use super::table_apply::join_display;
-use super::{AwaitedCheck, CaseSnapshot, PendingAction, ReplayError, Seams, WorldReducer};
+use super::{
+    ActiveWait, AwaitedCheck, CaseSnapshot, PendingAction, ReplayError, Seams, WorldReducer,
+};
 use crate::protocol::{CaseId, CasesHash, CasesSpec, RoleName, ValidatorRegistry};
 use crate::seat::{Principal, SeatId, SeatRecord, SeatView};
 use crate::trail::{
@@ -34,6 +36,7 @@ pub struct ReplayedWorld {
     entries: Vec<Entry>,
     awaited_checks: Vec<AwaitedCheck>,
     pending_actions: Vec<PendingAction>,
+    active_waits: BTreeMap<CaseId, ActiveWait>,
 }
 
 impl ReplayedWorld {
@@ -84,6 +87,10 @@ impl ReplayedWorld {
     #[must_use]
     pub fn pending_actions(&self) -> &[PendingAction] {
         &self.pending_actions
+    }
+    #[must_use]
+    pub fn active_wait(&self, case_id: &CaseId) -> Option<&ActiveWait> {
+        self.active_waits.get(case_id)
     }
 }
 
@@ -315,18 +322,7 @@ fn build_replayed_world(
             ),
         );
     }
-    let mut seat_debts = BTreeMap::new();
-    for sid in reducer.table.seats.keys() {
-        seat_debts.insert(
-            sid.clone(),
-            compute_seat_debts(
-                &reducer.artifacts,
-                &reducer.table,
-                (sid, Listing::Owed),
-                (validators, &mut *evaluators),
-            ),
-        );
-    }
+    let seat_debts = collect_seat_debts(reducer, (validators, &mut *evaluators));
     let seat_views = collect_seat_views(reducer);
     let seat_briefs = collect_seat_briefs(reducer, (validators, &mut *evaluators));
     ReplayedWorld {
@@ -340,9 +336,39 @@ fn build_replayed_world(
         seat_briefs,
         awaited_checks: reducer.awaited_checks((validators, &mut *evaluators)),
         pending_actions: reducer.table.pending_actions.values().cloned().collect(),
+        active_waits: collect_active_waits(reducer),
         extension_observations: reducer.extension_observations.clone(),
         entries,
     }
+}
+
+fn collect_seat_debts(
+    reducer: &WorldReducer,
+    (validators, evaluators): Seams<'_>,
+) -> BTreeMap<SeatId, Vec<OpenDebt>> {
+    reducer
+        .table
+        .seats
+        .keys()
+        .map(|sid| {
+            let d = compute_seat_debts(
+                &reducer.artifacts,
+                &reducer.table,
+                (sid, Listing::Owed),
+                (validators, &mut *evaluators),
+            );
+            (sid.clone(), d)
+        })
+        .collect()
+}
+
+fn collect_active_waits(reducer: &WorldReducer) -> BTreeMap<CaseId, ActiveWait> {
+    reducer
+        .table
+        .cases
+        .iter()
+        .filter_map(|(cid, rec)| Some((cid.clone(), rec.active_wait.clone()?)))
+        .collect()
 }
 
 fn collect_seat_views(reducer: &WorldReducer) -> BTreeMap<SeatId, SeatView> {

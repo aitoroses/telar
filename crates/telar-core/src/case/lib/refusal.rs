@@ -89,6 +89,9 @@ pub(super) fn error_fix(err: &EngineError) -> String {
             "use evidence.durationMs (observers); work time is startedAt/endedAt; the host measures actions",
         );
     }
+    if let Some(fix) = wait_withdraw_fix(err) {
+        return fix.to_owned();
+    }
     static_error_fix(err).to_owned()
 }
 
@@ -103,57 +106,82 @@ fn unresolved_key_fix(role: &str, binding: &RoleBinding) -> String {
 const ONLY_DELIVERED: &str = "read or answer only messages delivered to this seat";
 const FALLBACK_FIX: &str = "inspect the error details and retry once resolved";
 
-const fn static_error_fix(err: &EngineError) -> &'static str {
-    match err {
-        EngineError::WrongRole { .. } => "submit from a seat bound to the role that owes this debt",
-        EngineError::BoundReached { .. } => "wait for the bound owner to resolve the bound",
-        EngineError::OpenChildrenRemain { .. } => {
-            "wait for open child cases to end before answering"
-        }
-        EngineError::UnsatisfiedNeed { .. } => {
-            "satisfy the step's unmet conditions before answering"
-        }
-        EngineError::UnknownCase { .. } | EngineError::CaseNotOpen { .. } => {
-            "check open cases in the trail before acting"
-        }
-        EngineError::UnknownSeat { .. }
-        | EngineError::SeatClosed { .. }
-        | EngineError::SeatNotEligible { .. }
-        | EngineError::BindingKindMismatch { .. }
-        | EngineError::SeatKeyUnresolved { .. } => "use an active seat eligible for this case",
-        EngineError::DebtNotOpen { .. } => "check current open debts before acting",
-        EngineError::MessageNotDelivered { .. } => ONLY_DELIVERED,
-        EngineError::InvalidMessage { .. } => "check the message kind and payload schema",
+const fn is_spec_input_error(err: &EngineError) -> bool {
+    matches!(
+        err,
         EngineError::UnknownProtocol { .. }
-        | EngineError::UnknownRole { .. }
-        | EngineError::UnknownCheck { .. }
-        | EngineError::InvalidCheckArgs { .. }
-        | EngineError::InvalidCaseData { .. }
-        | EngineError::ForbiddenInitialField { .. }
-        | EngineError::PredecessorNotClosed { .. }
-        | EngineError::PredecessorProtocolMismatch { .. }
-        | EngineError::PredecessorFieldMissing { .. }
-        | EngineError::InvalidSeatBinding { .. }
-        | EngineError::InvalidCancel { .. }
-        | EngineError::ComputedCheckNotObservable { .. } => "check the spec and input data",
-        EngineError::Store(_)
-        | EngineError::Replay(_)
-        | EngineError::StepLoopLimit { .. }
-        | EngineError::SendGate { .. }
-        | EngineError::Gate(_)
-        | EngineError::SendGateRequired { .. }
-        | EngineError::SendGateUndeclared
-        | EngineError::EvaluatorFailed { .. }
-        | EngineError::AmbiguousStep { .. }
-        | EngineError::NoDecision { .. }
-        | EngineError::AdoptionRefused { .. }
-        | EngineError::CaseMoveRefused { .. }
-        | EngineError::InvalidAnswerShape { .. }
-        | EngineError::WrongSeatLabel { .. }
-        | EngineError::UnauthorizedClass { .. }
-        | EngineError::UnknownPendingAction { .. }
-        | EngineError::InvalidEvidence { .. } => FALLBACK_FIX,
+            | EngineError::UnknownRole { .. }
+            | EngineError::UnknownCheck { .. }
+            | EngineError::InvalidCheckArgs { .. }
+            | EngineError::InvalidCaseData { .. }
+            | EngineError::ForbiddenInitialField { .. }
+            | EngineError::PredecessorNotClosed { .. }
+            | EngineError::PredecessorProtocolMismatch { .. }
+            | EngineError::PredecessorFieldMissing { .. }
+            | EngineError::InvalidSeatBinding { .. }
+            | EngineError::InvalidCancel { .. }
+            | EngineError::ComputedCheckNotObservable { .. }
+    )
+}
+
+const fn static_error_fix(err: &EngineError) -> &'static str {
+    if is_spec_input_error(err) {
+        return "check the spec and input data";
     }
+    if matches!(
+        err,
+        EngineError::UnknownSeat { .. }
+            | EngineError::SeatClosed { .. }
+            | EngineError::SeatNotEligible { .. }
+            | EngineError::BindingKindMismatch { .. }
+            | EngineError::SeatKeyUnresolved { .. }
+    ) {
+        return "use an active seat eligible for this case";
+    }
+    if matches!(err, EngineError::WrongRole { .. }) {
+        return "submit from a seat bound to the role that owes this debt";
+    }
+    if matches!(err, EngineError::BoundReached { .. }) {
+        return "wait for the bound owner to resolve the bound";
+    }
+    if matches!(err, EngineError::OpenChildrenRemain { .. }) {
+        return "wait for open child cases to end before answering";
+    }
+    if matches!(err, EngineError::UnsatisfiedNeed { .. }) {
+        return "satisfy the step's unmet conditions before answering";
+    }
+    if matches!(
+        err,
+        EngineError::UnknownCase { .. } | EngineError::CaseNotOpen { .. }
+    ) {
+        return "check open cases in the trail before acting";
+    }
+    if matches!(err, EngineError::DebtNotOpen { .. }) {
+        return "check current open debts before acting";
+    }
+    if matches!(err, EngineError::MessageNotDelivered { .. }) {
+        return ONLY_DELIVERED;
+    }
+    if matches!(err, EngineError::InvalidMessage { .. }) {
+        return "check the message kind and payload schema";
+    }
+    FALLBACK_FIX
+}
+
+const fn wait_withdraw_fix(err: &EngineError) -> Option<&'static str> {
+    if matches!(err, EngineError::WaitCycle { .. }) {
+        return Some("wait only on cases that do not already wait on this case");
+    }
+    if matches!(err, EngineError::InvalidWait { .. }) {
+        return Some("wait only on open cases or observed checks not yet met");
+    }
+    if matches!(err, EngineError::WithdrawNotAllowed { .. }) {
+        return Some("this protocol does not allow withdraw; use an allowed step instead");
+    }
+    if matches!(err, EngineError::WithdrawNotAllowedInState { .. }) {
+        return Some("withdraw is only allowed in the states declared on the protocol");
+    }
+    None
 }
 
 pub(super) fn role_guide(spec: &CasesSpec, role: &RoleName) -> Option<String> {

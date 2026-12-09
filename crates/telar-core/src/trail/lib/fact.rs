@@ -5,6 +5,7 @@ use super::evidence::{Evidence, write_evidence};
 use super::extension::{ExtensionObservation, write_extension_observed};
 use super::method::{CheckMethod, write_method};
 use super::rules::write_rules_adopted;
+use super::wait::{WaitClearCause, WaitTarget, write_wait_fields};
 use super::work::{Work, write_work_recorded};
 use super::{TrailError, malformed};
 use crate::protocol::{
@@ -423,6 +424,23 @@ pub enum Fact {
         seat_id: SeatId,
         work: Work,
     },
+    CaseWaitRecorded {
+        case_id: CaseId,
+        by_seat: SeatId,
+        by_role: RoleName,
+        targets: Vec<WaitTarget>,
+        reason: Option<NonEmptyString>,
+    },
+    CaseWaitCleared {
+        case_id: CaseId,
+        cause: WaitClearCause,
+    },
+    CaseWithdrawn {
+        case_id: CaseId,
+        by_seat: SeatId,
+        by_role: RoleName,
+        reason: NonEmptyString,
+    },
 }
 
 macro_rules! fact_kinds {
@@ -470,6 +488,9 @@ fact_kinds! {
     ActionRequested => "action-requested",
     ActionCompleted => "action-completed",
     WorkRecorded => "work-recorded",
+    CaseWaitRecorded => "case-wait-recorded",
+    CaseWaitCleared => "case-wait-cleared",
+    CaseWithdrawn => "case-withdrawn",
 }
 
 impl Fact {
@@ -494,7 +515,10 @@ impl Fact {
             | Self::AckMissed { case_id, .. }
             | Self::AckMissOpenRefused { case_id, .. }
             | Self::ActionRequested { case_id, .. }
-            | Self::ActionCompleted { case_id, .. } => Some(case_id),
+            | Self::ActionCompleted { case_id, .. }
+            | Self::CaseWaitRecorded { case_id, .. }
+            | Self::CaseWaitCleared { case_id, .. }
+            | Self::CaseWithdrawn { case_id, .. } => Some(case_id),
             Self::MessageDelivered(delivery) => Some(delivery.case_id()),
             Self::ChildEnded { parent_case_id, .. } => Some(parent_case_id),
             Self::SeatBound { binding, .. } => match binding {
@@ -554,6 +578,9 @@ impl Fact {
                 write_action_fields(self, map);
             }
             Self::WorkRecorded { seat_id, work } => write_work_recorded(seat_id, work, map),
+            Self::CaseWaitRecorded { .. }
+            | Self::CaseWaitCleared { .. }
+            | Self::CaseWithdrawn { .. } => write_wait_fields(self, map),
             Self::RulesAdopted { rules } => {
                 write_rules_adopted(rules, map);
             }
