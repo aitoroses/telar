@@ -39,7 +39,13 @@ case "$1 $2" in
   "pr view")
     case "$(flag --json)" in
       headRefOid) cat "$state/head" ;;
-      headRefName,headRefOid) printf '%s\t%s\n' "$(read_or "$state/branch" release-please--branches--main--components--telar)" "$(cat "$state/head")" ;;
+      headRefName,headRefOid,title)
+        jq -nc \
+          --arg b "$(read_or "$state/branch" release-please--branches--main--components--telar)" \
+          --arg h "$(cat "$state/head")" \
+          --arg t "$(read_or "$state/title" "chore(main): release 3.1.0")" \
+          '{headRefName: $b, headRefOid: $h, title: $t}'
+        ;;
       mergeCommit) cat "$state/merged" ;;
       *) exit 2 ;;
     esac
@@ -191,7 +197,8 @@ cut="$work/release-cut.sh"
   yq -r '.jobs.release.steps[] | select(.id == "dispatch") | .run' "$repo/.github/workflows/release-pr.yml"
 } >"$cut"
 chmod +x "$cut"
-export PATH="$work/bin:$PATH" FAKE_GH_STATE="$state" GITHUB_REPOSITORY=aitoroses/telar GITHUB_STEP_SUMMARY="$work/summary"
+run_url="https://github.com/aitoroses/telar/actions/runs/123"
+export PATH="$work/bin:$PATH" FAKE_GH_STATE="$state" GITHUB_REPOSITORY=aitoroses/telar GITHUB_STEP_SUMMARY="$work/summary" RUN_URL="$run_url"
 
 fail() { echo "release-cut test failed: $1" >&2; exit 1; }
 old=0000000000000000000000000000000000000000
@@ -289,6 +296,7 @@ merge="$work/release-merge.sh"
 chmod +x "$merge"
 pr_head=5555555555555555555555555555555555555555
 pr_merge=6666666666666666666666666666666666666666
+merged_calls="status $pr_head pr-title success $run_url"$'\n'"merge 7 $pr_head"
 release_branch=release-please--branches--main--components--telar
 release_pr() {
   rm -rf "$state"
@@ -303,6 +311,7 @@ release_pr() {
   local default_status='{"state":"success","statuses":[{"context":"check-guild","state":"success"}]}'
   printf '%s\n' "${7:-$default_runs}" >"$state/runs.${release_branch//\//_}.$pr_head"
   printf '%s\n' "${8:-$default_status}" >"$state/status.$pr_head"
+  if [ "${9+x}" = x ]; then printf '%s\n' "$9" >"$state/title"; fi
   : >"$state/calls"
   : >"$work/summary"
   : >"$work/output"
@@ -310,8 +319,8 @@ release_pr() {
 }
 export SHA="$parent"
 release_pr "$SHA" 3.0.0 3.1.0 false "" "$SHA"
-[ "$(calls)" = "merge 7 $pr_head" ] ||
-  fail "J: a minor release PR when check-guild failed (MAJOR_COMPAT=false, empty SHA), want a merge at its exact head, got: $(calls)"
+[ "$(calls)" = "$merged_calls" ] ||
+  fail "J: a minor release PR when check-guild failed (MAJOR_COMPAT=false, empty SHA), want pr-title success then merge at its exact head, got: $(calls)"
 [ "$(cat "$work/output")" = "commit=$pr_merge" ] ||
   fail "J: a merged minor release PR, want commit=$pr_merge, got: $(cat "$work/output")"
 [ -z "$(cat "$work/summary")" ] ||
@@ -331,8 +340,8 @@ release_pr "$SHA" 3.0.0 4.0.0 false "" "$SHA"
 [ "$(cat "$work/summary")" = "release: #7 bumps major 3.0.0 -> 4.0.0 and waits for downstream installation compatibility check on $pr_head" ] ||
   fail "L: summary: $(cat "$work/summary")"
 release_pr "$SHA" 3.0.0 4.0.0 true "$SHA" "$SHA"
-[ "$(calls)" = "merge 7 $pr_head" ] ||
-  fail "M: a major release PR matching assessed commit $SHA, want a merge at its exact head, got: $(calls)"
+[ "$(calls)" = "$merged_calls" ] ||
+  fail "M: a major release PR matching assessed commit $SHA, want pr-title success then merge at its exact head, got: $(calls)"
 [ "$(cat "$work/output")" = "commit=$pr_merge" ] ||
   fail "M: a merged major release PR, want commit=$pr_merge, got: $(cat "$work/output")"
 [ -z "$(cat "$work/summary")" ] ||
@@ -359,8 +368,8 @@ release_pr "$SHA" 3.0.0 4.0.0 true "$SHA" "$old"
 [ "$(cat "$work/summary")" = "release: #7 bumps major 3.0.0 -> 4.0.0 but compatibility check pinned $SHA (need main $SHA and PR parent $old); waits for re-check on $pr_head" ] ||
   fail "M4: summary: $(cat "$work/summary")"
 release_pr "$SHA" 3.0.0 4.0.0 true unchecked "$old" '[]' '{"state":"pending","statuses":[]}'
-[ "$(calls)" = "merge 7 $pr_head" ] ||
-  fail "M5: caller omitting major_compat_sha (default unchecked), want a direct merge with no ci.yml run or commit status, got: $(calls)"
+[ "$(calls)" = "$merged_calls" ] ||
+  fail "M5: caller omitting major_compat_sha (default unchecked), want pr-title success then direct merge with no ci.yml run or check-guild status, got: $(calls)"
 [ "$(cat "$work/output")" = "commit=$pr_merge" ] ||
   fail "M5: unchecked caller major merge, want commit=$pr_merge, got: $(cat "$work/output")"
 [ -z "$(cat "$work/summary")" ] ||
@@ -426,8 +435,8 @@ release_pr "$SHA" 3.0.0 3.1.0 false "" "$SHA" '[{"status":"in_progress","conclus
   fail "AQ: summary: $(cat "$work/summary")"
 
 release_pr "$SHA" 3.0.0 3.1.0 false "" "$SHA" '[{"status":"completed","conclusion":"success"},{"status":"completed","conclusion":"failure"}]'
-[ "$(calls)" = "merge 7 $pr_head" ] ||
-  fail "AR: newest ci.yml run succeeded after an older failure, want merge at $pr_head, got: $(calls)"
+[ "$(calls)" = "$merged_calls" ] ||
+  fail "AR: newest ci.yml run succeeded after an older failure, want pr-title success then merge at $pr_head, got: $(calls)"
 [ "$(cat "$work/output")" = "commit=$pr_merge" ] ||
   fail "AR: newest green run must emit commit=$pr_merge, got: $(cat "$work/output")"
 
@@ -440,8 +449,8 @@ release_pr "$SHA" 3.0.0 3.1.0 false "" "$SHA" '[{"event":"pull_request","status"
   fail "AS: summary: $(cat "$work/summary")"
 
 release_pr "$SHA" 3.0.0 3.1.0 false "" "$SHA" '[{"event":"pull_request","status":"completed","conclusion":"action_required"},{"event":"workflow_dispatch","status":"completed","conclusion":"success"}]'
-[ "$(calls)" = "merge 7 $pr_head" ] ||
-  fail "AT: passing workflow_dispatch run behind an action_required pull_request run must merge at $pr_head, got: $(calls)"
+[ "$(calls)" = "$merged_calls" ] ||
+  fail "AT: passing workflow_dispatch run behind an action_required pull_request run must post pr-title success then merge at $pr_head, got: $(calls)"
 [ "$(cat "$work/output")" = "commit=$pr_merge" ] ||
   fail "AT: passing workflow_dispatch run must emit commit=$pr_merge, got: $(cat "$work/output")"
 
@@ -451,7 +460,6 @@ report_status="$work/ci-check-guild-status.sh"
   yq -r '.jobs["check-guild"].steps[] | select(.name == "Report check-guild commit status on workflow_dispatch") | .run' "$repo/.github/workflows/ci.yml"
 } >"$report_status"
 chmod +x "$report_status"
-run_url="https://github.com/aitoroses/telar/actions/runs/123"
 check_status_case() {
   local label="$1" affected="$2" compat="$3" want="$4"
   : >"$state/calls"
@@ -483,10 +491,36 @@ release_pr "$SHA" 3.0.0 3.1.0 false "" "$SHA" '[{"event":"workflow_dispatch","st
   fail "AW: summary: $(cat "$work/summary")"
 
 release_pr "$SHA" 3.0.0 3.1.0 false "" "$SHA" '[{"event":"workflow_dispatch","status":"completed","conclusion":"success"}]' '{"state":"success","statuses":[{"context":"other","state":"failure"},{"context":"check-guild","state":"success"}]}'
-[ "$(calls)" = "merge 7 $pr_head" ] ||
-  fail "AX: green workflow_dispatch run with passing check-guild commit status must merge at $pr_head, got: $(calls)"
+[ "$(calls)" = "$merged_calls" ] ||
+  fail "AX: green workflow_dispatch run with passing check-guild commit status must post pr-title success then merge at $pr_head, got: $(calls)"
 [ "$(cat "$work/output")" = "commit=$pr_merge" ] ||
   fail "AX: green run with check-guild status must emit commit=$pr_merge, got: $(cat "$work/output")"
+
+for bad_title in "Release 3.1.0" "chore(main):release 3.1.0" "chore(): release 3.1.0" "chore(main):   " ""; do
+  release_pr "$SHA" 3.0.0 3.1.0 false "" "$SHA" '[{"status":"completed","conclusion":"success"}]' '{"state":"success","statuses":[{"context":"check-guild","state":"success"}]}' "$bad_title"
+  [ "$(calls)" = "status $pr_head pr-title failure $run_url" ] ||
+    fail "AY ($bad_title): invalid release PR title must post pr-title failure and refuse merge, got: $(calls)"
+  [ -z "$(cat "$work/output")" ] ||
+    fail "AY ($bad_title): invalid release PR title must emit no commit, got: $(cat "$work/output")"
+  [ "$(cat "$work/summary")" = "release: #7 title is not a Conventional Commit; refusing to merge" ] ||
+    fail "AY ($bad_title): summary: $(cat "$work/summary")"
+done
+
+release_pr "$SHA" 3.0.0 3.1.0 true unchecked "$old" '[]' '{"state":"pending","statuses":[]}' "Release 0.24.0"
+[ "$(calls)" = "status $pr_head pr-title failure $run_url" ] ||
+  fail "AZ: downstream unchecked caller with invalid PR title must post pr-title failure and refuse merge, got: $(calls)"
+[ -z "$(cat "$work/output")" ] ||
+  fail "AZ: downstream unchecked caller with invalid PR title must emit no commit, got: $(cat "$work/output")"
+[ "$(cat "$work/summary")" = "release: #7 title is not a Conventional Commit; refusing to merge" ] ||
+  fail "AZ: summary: $(cat "$work/summary")"
+
+for good_title in "chore: release 0.24.0" "feat(ci/release)!: bump 4.0.0" "fix(a_b.c,d-e): patch"; do
+  release_pr "$SHA" 3.0.0 3.1.0 true unchecked "$old" '[]' '{"state":"pending","statuses":[]}' "$good_title"
+  [ "$(calls)" = "$merged_calls" ] ||
+    fail "BB ($good_title): valid conventional title must post pr-title success then merge, got: $(calls)"
+  [ "$(cat "$work/output")" = "commit=$pr_merge" ] ||
+    fail "BB ($good_title): valid conventional title must emit commit=$pr_merge, got: $(cat "$work/output")"
+done
 
 rerun="$work/release-rerun.sh"
 {
@@ -621,7 +655,7 @@ printf 'echo %s >"%s/main"\n' "$next" "$state" >"$state/before.merge"
 : >"$work/output"
 SHA="$parent" PENDING="" PR='{"number":7}' MAJOR_COMPAT=true MAJOR_COMPAT_SHA="$parent" GITHUB_OUTPUT="$work/output" "$merge" ||
   fail "AD: merge step stopped with exit $?"
-[ "$(calls)" = "merge 7 $pr_head" ] || fail "AD: expected merge after race, got: $(calls)"
+[ "$(calls)" = "$merged_calls" ] || fail "AD: expected pr-title success then merge after race, got: $(calls)"
 [ "$(cat "$work/output")" = "commit=$pr_merge" ] || fail "AD: expected commit=$pr_merge, got: $(cat "$work/output")"
 [ "$(cat "$state/main")" = "$next" ] || fail "AD: expected main to advance during merge"
 : >"$state/calls"
@@ -784,7 +818,7 @@ printf '[{"number":5,"labels":[{"name":"other"}]},{"number":7,"labels":[{"name":
 : >"$work/output"
 SHA="$parent" PENDING="" PR="" MAJOR_COMPAT=false MAJOR_COMPAT_SHA="" GITHUB_OUTPUT="$work/output" "$merge" ||
   fail "AK: merge fallback via REST pulls stopped with exit $?"
-[ "$(calls)" = "merge 7 $pr_head" ] || fail "AK: merge fallback must find open pending PR #7 via REST pulls, got: $(calls)"
+[ "$(calls)" = "$merged_calls" ] || fail "AK: merge fallback must find open pending PR #7 via REST pulls, post pr-title success, and merge, got: $(calls)"
 [ "$(cat "$work/output")" = "commit=$pr_merge" ] || fail "AK: merge fallback output: $(cat "$work/output")"
 
-echo "release cut: a tick dispatches a pending release once its parent's ci.yml is green, never on a pending or red parent, a running cut or a cut release, never deletes the cut ref of an overlapping or newer release, and a failed cleanup never blocks the dispatch; pending, merge, dispatch, and head read release PRs from strongly-consistent REST pulls (never Search-backed pr list) ignoring closed-unmerged, empty-sha, and tagged PRs while immediately dispatching and cutting a freshly merged pending release PR; minor cuts dispatch and cut with no assessment, major cuts wait in both dispatch and head unless MAJOR_COMPAT=true pins the exact cut commit (even when main advances after the merge-step read), failed or invalid manifest lookups refuse merge, dispatch, and cut under bash -e without pipefail, merge-time holds remain as an early signal, jobs.release still runs on check-guild failure mapping missing evidence to false, and any merge skips when main moved past the verified commit; a release or workflow PR whose newest ci.yml run never started, whatever its conclusion, gets one rerun, or one ci.yml dispatch when GitHub refuses it or the run waits for approval (action_required), and stays red after that, and a retry that fails keeps the other PRs' retries and the merge of green workflow PRs and fails the step after them"
+echo "release cut: a tick dispatches a pending release once its parent's ci.yml is green, never on a pending or red parent, a running cut or a cut release, never deletes the cut ref of an overlapping or newer release, and a failed cleanup never blocks the dispatch; pending, merge, dispatch, and head read release PRs from strongly-consistent REST pulls (never Search-backed pr list) ignoring closed-unmerged, empty-sha, and tagged PRs while immediately dispatching and cutting a freshly merged pending release PR; steps.merge verifies Conventional Commit PR titles and posts commit status pr-title (success before merging, failure without merging on invalid titles) for both telar and unchecked callers; minor cuts dispatch and cut with no assessment, major cuts wait in both dispatch and head unless MAJOR_COMPAT=true pins the exact cut commit (even when main advances after the merge-step read), failed or invalid manifest lookups refuse merge, dispatch, and cut under bash -e without pipefail, merge-time holds remain as an early signal, jobs.release still runs on check-guild failure mapping missing evidence to false, and any merge skips when main moved past the verified commit; a release or workflow PR whose newest ci.yml run never started, whatever its conclusion, gets one rerun, or one ci.yml dispatch when GitHub refuses it or the run waits for approval (action_required), and stays red after that, and a retry that fails keeps the other PRs' retries and the merge of green workflow PRs and fails the step after them"

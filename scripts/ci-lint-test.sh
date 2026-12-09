@@ -85,9 +85,12 @@ expect fail "ci.yml check-guild omits workflow_dispatch status step" 'ci.yml:del
 expect fail "ci.yml check-guild status step omits always()" 'ci.yml:(.jobs["check-guild"].steps[] | select((.run // "") | test("/statuses/"))).if = "${{ github.event_name == '\''workflow_dispatch'\'' && !cancelled() }}"' 'give only job check-guild permissions.statuses: write'
 expect fail "release-pr.yml steps.merge omits --event workflow_dispatch" 'release-pr.yml:(.jobs.release.steps[] | select(.id == "merge")).run |= sub("--event workflow_dispatch "; "")' 'filter ci.yml runs in steps.merge with --event workflow_dispatch'
 expect fail "release-pr.yml steps.merge omits check-guild status check" 'release-pr.yml:(.jobs.release.steps[] | select(.id == "merge")).run |= sub("commits/\\$head/status"; "commits/$head/ignored")' 'require check-guild commit status on head before merging'
-expect fail "release.yml omits statuses: read on release caller" 'release.yml:del(.jobs.release.permissions.statuses)' 'reusable workflows cannot elevate caller permissions'
+expect fail "release.yml omits statuses: write on release caller" 'release.yml:del(.jobs.release.permissions.statuses)' 'reusable workflows cannot elevate caller permissions'
+expect fail "release.yml downgrades statuses to read on release caller" 'release.yml:.jobs.release.permissions.statuses = "read"' 'statuses: write'
 expect fail "release.yml downgrades contents on release caller" 'release.yml:.jobs.release.permissions.contents = "read"' 'reusable workflows cannot elevate caller permissions'
-expect pass "release.yml granting statuses: write satisfies statuses: read" 'release.yml:.jobs.release.permissions.statuses = "write"'
+expect fail "release-pr.yml steps.merge omits pr-title status posting" 'release-pr.yml:(.jobs.release.steps[] | select(.id == "merge")).run |= sub("context=pr-title"; "context=other")' 'post fail-closed pr-title commit status'
+expect fail "release-pr.yml steps.merge omits pr-title failure status" 'release-pr.yml:(.jobs.release.steps[] | select(.id == "merge")).run |= sub("state=failure"; "state=skipped")' 'post fail-closed pr-title commit status'
+expect fail "release-pr.yml downgrades statuses to read" 'release-pr.yml:.jobs.release.permissions.statuses = "read"' 'post fail-closed pr-title commit status'
 expect pass "a PR under auto/ with its ci.yml dispatch" "release-pr.yml:$(printf "$pr_step" 'gh pr create --head auto/x; gh workflow run ci.yml --ref auto/x')"
 
 guild_work="$work/guild-like"
@@ -120,4 +123,4 @@ fi
 if [ "$failed" -ne 0 ]; then
   exit 1
 fi
-echo "ci-lint-test: the release lint passes main's workflows, guild-like repos without check-guild, and a workflow PR under auto/ with its CI, and refuses 5 release-race mutants, a caller outside the release group, release-please outside release-pr.yml, an App token, another secret, a workflow PR with no CI or no merge, a ci.yml with no workflow_dispatch, a workflow PR whose merge step or release caller is gone, a merge step disabled by its if or its job's, a release-please config without bump-minor-pre-major, missing major_compat guards, Search-backed gh pr list calls in release workflows, removing or weakening check-guild or its workflow_dispatch commit status in ci.yml, and omitting --event workflow_dispatch in steps.merge"
+echo "ci-lint-test: the release lint passes main's workflows, guild-like repos without check-guild, and a workflow PR under auto/ with its CI, and refuses 5 release-race mutants, a caller outside the release group, release-please outside release-pr.yml, an App token, another secret, a workflow PR with no CI or no merge, a ci.yml with no workflow_dispatch, a workflow PR whose merge step or release caller is gone, a merge step disabled by its if or its job's, a release-please config without bump-minor-pre-major, missing major_compat guards, Search-backed gh pr list calls in release workflows, removing or weakening check-guild or its workflow_dispatch commit status in ci.yml, omitting --event workflow_dispatch or fail-closed pr-title commit status in steps.merge, and callers not granting statuses: write"
