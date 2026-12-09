@@ -141,6 +141,12 @@ check_workflow_prs() {
     jq -e '[.jobs[] | select((.uses // "") | test("(^|/)\\.github/workflows/release-pr\\.yml(@|$)")) | select(((.if // "") | (test("always\\(\\)") and test("needs\\.check-guild\\.result != '\''cancelled'\''") and (test("needs\\.check-guild\\.result == '\''success'\''") | not))) | not)] | length > 0' >/dev/null; then
     fail "${release_file#"$repo_root"/}" "keep jobs.release running when check-guild fails (always() and needs.check-guild.result != 'cancelled') so a failed compat check never stalls minor/patch or auto/ merges"
   fi
+  if [ -e "$repo_root/scripts/check-installation-compat.sh" ] && [ -e "$shared_file" ]; then
+    if [ ! -e "$ci" ] || ! yq -o=json -I=0 '.' "$ci" |
+      jq -e '(.jobs["check-guild"] // null) as $job | $job != null and (($job | has("if")) | not) and (($job | has("continue-on-error")) | not) and ([$job.steps[]? | select(((.run // "") | test("scripts/check-installation-compat\\.sh")) and ((.run // "") | test("--github[[:space:]]+aitoroses/telar-guild")) and (has("continue-on-error") | not))] | length > 0)' >/dev/null; then
+      fail "${ci#"$repo_root"/}" "keep job check-guild in ci.yml running scripts/check-installation-compat.sh against --github aitoroses/telar-guild with no continue-on-error"
+    fi
+  fi
   if [ "${#pr_openers[@]}" -gt 0 ] && [ "${#release_callers[@]}" -eq 0 ]; then
     fail "${pr_openers[*]}" "opens a PR, but no workflow calls $shared, which merges it; call it from release.yml"
   fi
