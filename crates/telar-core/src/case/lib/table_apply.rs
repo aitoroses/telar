@@ -815,21 +815,49 @@ fn apply_case_cancelled(
         return Err(inv(String::from("open children remain")));
     }
     check_pending_cancel_reason(table, case_id, reason)?;
-    table.pending_wait_clears.remove(case_id);
-    let Some(record) = table.cases.get_mut(case_id) else {
-        return Ok(());
-    };
-    record.snapshot.phase = CasePhase::Cancelled;
-    record.snapshot.cancel_reason = Some(reason.to_owned());
-    record.observations.clear();
-    record.pending_bound = None;
-    record.active_wait = None;
-    if let Some(pid) = record.snapshot.parent.clone() {
-        let proto = record.snapshot.protocol.clone();
+    if let Some((pid, proto)) = record_case_cancelled(table, case_id, reason) {
         queue_cancelled_child_ended(table, (case_id, pid, proto), cancel_owner);
     }
     queue_settled_waits(table);
     Ok(())
+}
+
+pub(super) fn record_case_closed(t: &mut CaseTable, c: &CaseId, st: &StateName) {
+    if let Some(r) = t.cases.get_mut(c) {
+        (r.snapshot.phase, r.snapshot.state, r.active_wait) = (CasePhase::Closed, st.clone(), None);
+    }
+}
+
+pub(super) fn record_case_cancelled(
+    t: &mut CaseTable,
+    c: &CaseId,
+    reason: &str,
+) -> Option<(CaseId, ProtocolName)> {
+    t.pending_wait_clears.remove(c);
+    let r = t.cases.get_mut(c)?;
+    (r.snapshot.phase, r.snapshot.cancel_reason) = (CasePhase::Cancelled, Some(reason.to_owned()));
+    r.observations.clear();
+    (r.pending_bound, r.active_wait) = (None, None);
+    r.snapshot
+        .parent
+        .clone()
+        .map(|pid| (pid, r.snapshot.protocol.clone()))
+}
+
+pub(super) fn record_check_observation(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    (case_id, check, args, ok): CheckFields<'_>,
+    method: &CheckMethod,
+) {
+    if !matches!(method, CheckMethod::Computed { .. })
+        && let Some(rec) = table.cases.get_mut(case_id)
+        && let Ok(proto) = proto_for(spec, &rec.snapshot.protocol)
+        && case_listens_for_check(proto, rec, check, args)
+    {
+        rec.observations
+            .insert((check.clone(), ExactCheckArgs(args.clone())), ok);
+    }
 }
 
 pub(super) fn require_pinned_case<'a>(

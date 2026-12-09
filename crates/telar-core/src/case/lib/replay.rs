@@ -6,7 +6,6 @@ use super::inbox::{SeatMessage, compute_seat_messages};
 use super::next_steps::{NextStep, compute_next_steps};
 use super::optional_steps::{OptionalStep, compute_seat_optional_steps};
 use super::progress::{CaseProgress, compute_case_progress};
-use super::projection::TargetedSeatData;
 use super::queries::{
     Listing, OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view,
 };
@@ -49,34 +48,6 @@ pub struct ReplayedWorld {
 }
 
 impl ReplayedWorld {
-    pub(super) fn from_seat_parts(
-        reducer: &WorldReducer,
-        debts: BTreeMap<CaseId, Vec<OpenDebt>>,
-        case_progress: BTreeMap<CaseId, CaseProgress>,
-        seat_data: TargetedSeatData,
-    ) -> Self {
-        Self {
-            specs: reducer.artifacts.clone(),
-            cases: reducer.snapshots(),
-            seats: reducer.table.seats.clone(),
-            role_availability: reducer.table.role_availability.clone(),
-            debts,
-            next_steps: BTreeMap::new(),
-            case_progress,
-            seat_debts: seat_data.debts,
-            seat_optional_steps: seat_data.optional_steps,
-            seat_messages: seat_data.messages,
-            seat_views: seat_data.views,
-            seat_briefs: seat_data.briefs,
-            extension_observations: reducer.extension_observations.clone(),
-            entries: Vec::new(),
-            awaited_checks: Vec::new(),
-            pending_actions: reducer.table.pending_actions.values().cloned().collect(),
-            active_waits: collect_active_waits(reducer),
-            case_state_since: state_since(reducer),
-        }
-    }
-
     #[must_use]
     pub fn case_state_since(&self, case_id: &CaseId) -> Option<TimestampMs> {
         self.case_state_since.get(case_id).copied()
@@ -358,7 +329,7 @@ fn verify_batch_timestamp(batch: &[Entry]) -> Result<(), ReplayError> {
     Ok(())
 }
 
-fn build_replayed_world(
+pub(super) fn build_replayed_world(
     reducer: &WorldReducer,
     entries: Vec<Entry>,
     (validators, evaluators): Seams<'_>,

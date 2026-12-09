@@ -370,15 +370,34 @@ pub(super) fn stage_record_read(
             message: message_id(),
         });
     }
-    let ack = ack_of(writer.artifacts, &rec.snapshot, msg);
-    let met = msg.ack_status == AckStatus::Open && matches!(ack, Some(AckDecl::Read { .. }));
     let entry = writer.entry_for(staged, Provenance::engine("read"), read.clone());
     staged.entries.push(entry);
-    mark_read(&mut staged.table, (case_id, message), seat_id);
-    if met {
-        mark_met(&mut staged.table, case_id, message);
-    }
+    record_message_read(
+        writer.artifacts,
+        &mut staged.table,
+        (case_id, message),
+        seat_id,
+    );
     Ok(())
+}
+
+pub(super) fn record_message_read(
+    artifacts: &Artifacts,
+    table: &mut CaseTable,
+    target @ (case_id, message): (&CaseId, &FactId),
+    seat_id: &SeatId,
+) {
+    mark_read(table, target, seat_id);
+    if let Some(rec) = table.cases.get(case_id)
+        && let Some(m) = rec.messages.iter().find(|m| &m.fact_id == message)
+        && m.ack_status == AckStatus::Open
+        && matches!(
+            ack_of(artifacts, &rec.snapshot, m),
+            Some(AckDecl::Read { .. })
+        )
+    {
+        mark_met(table, case_id, message);
+    }
 }
 
 fn mark_read(table: &mut CaseTable, (case_id, message): (&CaseId, &FactId), seat_id: &SeatId) {
@@ -388,7 +407,7 @@ fn mark_read(table: &mut CaseTable, (case_id, message): (&CaseId, &FactId), seat
     }
 }
 
-fn mark_met(table: &mut CaseTable, case_id: &CaseId, message: &FactId) {
+pub(super) fn mark_met(table: &mut CaseTable, case_id: &CaseId, message: &FactId) {
     let rec = table.cases.get_mut(case_id);
     if let Some(msg) = rec.and_then(|rec| rec.messages.iter_mut().find(|m| &m.fact_id == message)) {
         msg.ack_status = AckStatus::Met;

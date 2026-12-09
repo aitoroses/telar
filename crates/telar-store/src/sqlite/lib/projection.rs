@@ -3,20 +3,21 @@ use super::{
     map_raw_entry_row,
 };
 use rusqlite::{Error as SqlErr, Row, ToSql};
-use std::collections::{BTreeMap, BTreeSet};
-use telar_core::case::ActiveProjectionInputs;
+use std::collections::BTreeSet;
+use telar_core::case::{ActiveProjectionHead, ActiveProjectionInputs};
 use telar_core::protocol::{CaseId, ExactJson, RulesSpec};
 use telar_core::trail::{StoreError, StoredEntry, TrailStore};
 
-type MetaScan = (Vec<StoredEntry>, bool);
+type HeadMeta = (ActiveProjectionHead, Vec<StoredEntry>, bool);
 type TargetCase = Option<(String, String)>;
-type SeatScan = (Vec<StoredEntry>, BTreeSet<String>, TargetCase);
-type CaseScan = (BTreeSet<String>, BTreeSet<String>);
+type CaseScan = (Vec<StoredEntry>, BTreeSet<String>, BTreeSet<String>);
 
+const META_WHERE: &str = "seq IN (SELECT seq FROM facts WHERE kind = 'role-availability-changed' UNION ALL SELECT MAX(seq) FROM facts WHERE kind = 'spec-adopted' UNION ALL SELECT MAX(seq) FROM facts WHERE kind = 'rules-adopted') ORDER BY seq ASC";
+const HEAD_SQL: &str = "SELECT (SELECT id FROM facts ORDER BY seq ASC LIMIT 1), MAX(seq), (SELECT id FROM facts ORDER BY seq DESC LIMIT 1) FROM facts";
 const OPEN_SQL: &str = "SELECT case_id FROM facts WHERE kind = 'case-opened' EXCEPT SELECT case_id FROM facts WHERE kind IN ('case-closed', 'case-cancelled')";
 const UNREAD_SQL: &str = "SELECT DISTINCT d.case_id FROM facts d WHERE d.kind = 'message-delivered' AND d.case_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM facts r WHERE r.kind = 'message-read' AND r.case_id = d.case_id AND json_extract(r.payload, '$.message') = json_extract(d.payload, '$.message') AND json_extract(r.payload, '$.seat_id') = json_extract(d.payload, '$.seat_id'))";
 const UNREAD_SEAT: &str = "SELECT DISTINCT d.case_id FROM facts d WHERE d.kind = 'message-delivered' AND d.case_id IS NOT NULL AND json_extract(d.payload, '$.seat_id') = ?1 AND NOT EXISTS (SELECT 1 FROM facts r WHERE r.kind = 'message-read' AND r.case_id = d.case_id AND json_extract(r.payload, '$.message') = json_extract(d.payload, '$.message') AND json_extract(r.payload, '$.seat_id') = ?1)";
-const ACK_KINDS: &str = "SELECT j.key FROM spec_artifacts, json_each(canonical_json, '$.messages') j WHERE cases_hash = ?1 AND json_extract(j.value, '$.ack.kind') = 'answer' UNION SELECT a.key FROM spec_artifacts, json_each(canonical_json, '$.protocols') p, json_each(COALESCE(json_extract(p.value, '$.acks'), '{}')) a WHERE cases_hash = ?1 AND json_extract(a.value, '$.kind') = 'answer'";
+const ACK_KINDS: &str = "SELECT DISTINCT j.key FROM spec_artifacts, json_each(canonical_json, '$.messages') j WHERE json_extract(j.value, '$.ack.kind') = 'answer' UNION SELECT DISTINCT a.key FROM spec_artifacts, json_each(canonical_json, '$.protocols') p, json_each(COALESCE(json_extract(p.value, '$.acks'), '{}')) a WHERE json_extract(a.value, '$.kind') = 'answer'";
 const ACK_SQL: &str = "SELECT DISTINCT m.case_id FROM facts m WHERE m.kind = 'message-recorded' AND m.case_id IS NOT NULL AND json_extract(m.payload, '$.message_kind') IN ({}) AND NOT EXISTS (SELECT 1 FROM facts a WHERE a.kind = 'message-acked' AND a.case_id = m.case_id AND json_extract(a.payload, '$.message') = m.id)";
 const ACTIVE_SEATS: &str = "seq IN (SELECT MAX(seq) FROM facts WHERE kind = 'seat-bound' GROUP BY json_extract(payload, '$.seat_id')) AND json_extract(payload, '$.seat_id') NOT IN (SELECT json_extract(payload, '$.seat_id') FROM facts WHERE kind = 'seat-closed') ORDER BY seq ASC";
 const PARENT_SQL: &str = "SELECT DISTINCT json_extract(payload, '$.parent') FROM facts WHERE kind = 'case-opened' AND case_id IN ({})";
@@ -27,112 +28,128 @@ const SPEC_SQL: &str = "SELECT cases_hash, canonical_json, stored_at_ms FROM spe
 
 pub(super) fn read_active_projection(
     store: &SqliteTrailStore,
-    target_seat: Option<&str>,
+    target: Option<&str>,
 ) -> Result<ActiveProjectionInputs, StoreError> {
-    let r = Reader(store);
-    let (mut entries, needs_rules) = r.meta()?;
-    let (mut seats, bound, case_target) = r.seats(target_seat)?;
-    let (full, mut sum) = r.discover(&entries, target_seat, &mut seats, (&bound, case_target))?;
-    let cases = r.in_entries("case_id IN ({}) ORDER BY seq ASC", &full)?;
-    for e in &cases {
-        if matches!(
-            e.kind.as_str(),
-            "case-wait-recorded" | "case-data-recorded" | "case-opened" | "case-moved"
-        ) {
-            scan_ids(&e.payload, &full, &mut sum);
-        }
-    }
-    let sum_entries = r.in_entries(SUMMARY_WHERE, &sum)?;
-    let canc: BTreeSet<String> = sum_entries
-        .iter()
-        .filter(|e| e.kind == "case-cancelled")
-        .filter_map(|e| e.case_id.clone())
-        .collect();
-    let chain = seats
-        .into_iter()
-        .chain(cases)
-        .chain(sum_entries)
-        .chain(r.in_entries(LAST_STEPS, &canc)?);
-    entries.extend(chain);
-    entries.sort_by_key(|e| e.seq.unwrap_or(0));
-    let spec_artifacts = r.query_in(SPEC_SQL, &r.spec_hashes(&entries)?, map_artifact_row)?;
-    let rules_artifacts = if needs_rules {
-        store.read_rules_artifacts()?
-    } else {
-        Vec::new()
-    };
-    Ok(ActiveProjectionInputs {
-        entries,
-        spec_artifacts,
-        rules_artifacts,
-    })
+    let run = || Reader(store).load(target);
+    store.db.with_read_transaction(|e| map_files_err(&e), run)
 }
 
 struct Reader<'a>(&'a SqliteTrailStore);
 
 impl Reader<'_> {
-    fn meta(&self) -> Result<MetaScan, StoreError> {
-        let mut out = self.entries("kind = 'role-availability-changed' ORDER BY seq ASC", &[])?;
-        out.extend(self.entries("kind = 'spec-adopted' ORDER BY seq DESC LIMIT 1", &[])?);
-        let last = self
-            .entries("kind = 'rules-adopted' ORDER BY seq DESC LIMIT 1", &[])?
-            .into_iter()
-            .next();
-        let def = RulesSpec::default();
-        let needs = last.as_ref().is_some_and(|e| {
-            e.payload.as_object().and_then(|o| o.get("rules")?.as_str())
-                != Some(def.hash().as_str())
-        });
-        out.extend(last);
-        Ok((out, needs))
+    fn load(&self, target: Option<&str>) -> Result<ActiveProjectionInputs, StoreError> {
+        let (head, mut entries, needs_rules) = self.head_meta()?;
+        let (seats, full, mut sum) = self.discover(target)?;
+        let cases = self.entries("case_id IN ({}) ORDER BY seq ASC", &[], Some(&full))?;
+        for e in cases.iter().filter(|e| {
+            matches!(
+                e.kind.as_str(),
+                "case-wait-recorded" | "case-data-recorded" | "case-opened" | "case-moved"
+            )
+        }) {
+            scan_ids(&e.payload, &full, &mut sum);
+        }
+        let sum_e = self.entries(SUMMARY_WHERE, &[], Some(&sum))?;
+        let canc: BTreeSet<String> = sum_e
+            .iter()
+            .filter(|e| e.kind == "case-cancelled")
+            .filter_map(|e| e.case_id.clone())
+            .collect();
+        let steps = self.entries(LAST_STEPS, &[], Some(&canc))?;
+        entries.extend(seats.into_iter().chain(cases).chain(sum_e).chain(steps));
+        entries.sort_by_key(|e| e.seq.unwrap_or(0));
+        entries.dedup_by_key(|e| e.seq);
+        let mut hashes: BTreeSet<String> = entries.iter().map(|e| e.spec_version.clone()).collect();
+        for e in entries.iter().filter(|e| e.kind == "case-moved") {
+            let to = e.payload.as_object().and_then(|o| o.get("to")?.as_str());
+            hashes.extend(to.map(str::to_owned));
+        }
+        if hashes.is_empty() {
+            hashes = self.str_set(
+                "SELECT cases_hash FROM spec_artifacts ORDER BY cases_hash ASC LIMIT 1",
+                &[],
+                None,
+            )?;
+        }
+        let spec_artifacts = self.query(SPEC_SQL, &[], Some(&hashes), map_artifact_row)?;
+        let rules_artifacts = if needs_rules {
+            self.0.read_rules_artifacts()?
+        } else {
+            Vec::new()
+        };
+        Ok(ActiveProjectionInputs {
+            head,
+            entries,
+            spec_artifacts,
+            rules_artifacts,
+        })
     }
 
-    fn seats(&self, target: Option<&str>) -> Result<SeatScan, StoreError> {
-        let out = match target {
-            Some(s) => [
-                self.entries("kind = 'seat-bound' AND json_extract(payload, '$.seat_id') = ?1 ORDER BY seq DESC LIMIT 1", &[&s])?,
-                self.entries("kind = 'seat-closed' AND json_extract(payload, '$.seat_id') = ?1 ORDER BY seq DESC LIMIT 1", &[&s])?,
-            ].concat(),
-            None => self.entries(ACTIVE_SEATS, &[])?,
+    fn head_meta(&self) -> Result<HeadMeta, StoreError> {
+        let map = |r: &Row<'_>| {
+            Ok((
+                r.get(0)?,
+                r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                r.get(2)?,
+            ))
         };
-        let (mut bound, mut case_target) = (BTreeSet::new(), None);
-        for ent in out.iter().filter(|e| e.kind == "seat-bound") {
-            let Some(obj) = ent.payload.as_object() else {
+        let (first_fact_id, seq, last_fact_id) = self
+            .query(HEAD_SQL, &[], None, map)?
+            .pop()
+            .unwrap_or_default();
+        let last_seq = u64::try_from(seq).map_err(|e| StoreError::Backend {
+            message: format!("bad seq {seq}: {e}"),
+        })?;
+        let head = ActiveProjectionHead {
+            first_fact_id,
+            last_seq,
+            last_fact_id,
+        };
+        let out = self.entries(META_WHERE, &[], None)?;
+        let def = RulesSpec::default();
+        let needs = out
+            .iter()
+            .find(|e| e.kind == "rules-adopted")
+            .is_some_and(|e| {
+                e.payload.as_object().and_then(|o| o.get("rules")?.as_str())
+                    != Some(def.hash().as_str())
+            });
+        Ok((head, out, needs))
+    }
+
+    fn scan_seats(
+        &self,
+        rows: &[StoredEntry],
+        target: Option<&str>,
+        bound: &mut BTreeSet<String>,
+    ) -> Result<TargetCase, StoreError> {
+        let mut ct = None;
+        for ent in rows.iter().filter(|e| e.kind == "seat-bound") {
+            let Some((obj, b)) = ent
+                .payload
+                .as_object()
+                .and_then(|o| Some((o, o.get("binding")?.as_object()?)))
+            else {
                 continue;
             };
-            let Some(b) = obj.get("binding").and_then(ExactJson::as_object) else {
-                continue;
-            };
-            if let Some(cid) = b.get("case_id").and_then(ExactJson::as_str) {
+            let get = |k| b.get(k).and_then(ExactJson::as_str);
+            if let Some(cid) = get("case_id") {
                 bound.insert(cid.to_owned());
-                let role = target.and_then(|_| obj.get("role")?.as_str());
-                case_target = role.map(|r| (r.to_owned(), cid.to_owned())).or(case_target);
-            } else if target.is_some() {
-                bound.extend(self.fallback_cases(b)?);
+                let role = (get("kind") == Some("case"))
+                    .then(|| target.and_then(|_| obj.get("role")?.as_str()))
+                    .flatten();
+                ct = role.map(|r| (r.to_owned(), cid.to_owned())).or(ct);
+            } else if get("kind") == Some("all") {
+                bound.extend(self.str_set("SELECT case_id FROM facts WHERE kind = 'case-opened' ORDER BY case_id ASC LIMIT 1", &[], None)?);
+            } else if get("kind") == Some("field")
+                && let (Some(f), Some(v)) = (get("field"), get("value"))
+            {
+                let mut ids = self.str_set("SELECT case_id FROM facts WHERE kind = 'case-opened' AND json_extract(payload, ?1) = ?2 ORDER BY case_id ASC LIMIT 1", &[&format!("$.data.\"{f}\""), &v], None)?;
+                ids.extend(self.str_set("SELECT case_id FROM facts WHERE kind = 'case-data-recorded' AND json_extract(payload, '$.field') = ?1 AND json_extract(payload, '$.value') = ?2 ORDER BY case_id ASC LIMIT 1", &[&f, &v], None)?);
+                bound.extend(ids.into_iter().take(1));
             }
         }
-        Ok((out, bound, case_target))
-    }
-
-    fn fallback_cases(
-        &self,
-        b: &BTreeMap<String, ExactJson>,
-    ) -> Result<BTreeSet<String>, StoreError> {
-        let get = |k| b.get(k).and_then(ExactJson::as_str);
-        if get("kind") == Some("all") {
-            return self.str_set(
-                "SELECT case_id FROM facts WHERE kind = 'case-opened' ORDER BY case_id ASC LIMIT 1",
-                &[],
-            );
-        }
-        if get("kind") == Some("field")
-            && let (Some(f), Some(v)) = (get("field"), get("value"))
-        {
-            let mut ids = self.str_set("SELECT case_id FROM facts WHERE kind = 'case-opened' AND json_extract(payload, ?1) = ?2 ORDER BY case_id ASC LIMIT 1", &[&format!("$.data.\"{f}\""), &v])?;
-            ids.extend(self.str_set("SELECT case_id FROM facts WHERE kind = 'case-data-recorded' AND json_extract(payload, '$.field') = ?1 AND json_extract(payload, '$.value') = ?2 ORDER BY case_id ASC LIMIT 1", &[&f, &v])?);
-            return Ok(ids.into_iter().take(1).collect());
-        }
-        Ok(BTreeSet::new())
+        Ok(ct)
     }
 
     fn walk_parents(
@@ -142,8 +159,8 @@ impl Reader<'_> {
         dest: &mut BTreeSet<String>,
     ) -> Result<(), StoreError> {
         while !front.is_empty() {
-            front = self
-                .in_str(PARENT_SQL, &front)?
+            let next = self.str_set(PARENT_SQL, &[], Some(&front))?;
+            front = next
                 .into_iter()
                 .filter(|p| !full.contains(p) && dest.insert(p.clone()))
                 .collect();
@@ -151,134 +168,83 @@ impl Reader<'_> {
         Ok(())
     }
 
-    fn discover(
-        &self,
-        meta: &[StoredEntry],
-        target: Option<&str>,
-        seats: &mut Vec<StoredEntry>,
-        (bound, case_target): (&BTreeSet<String>, TargetCase),
-    ) -> Result<CaseScan, StoreError> {
-        let adopted = meta
-            .iter()
-            .rev()
-            .find(|e| e.kind == "spec-adopted")
-            .map(|e| e.spec_version.as_str());
-        if let (Some(s), Some((role, c))) = (target, case_target)
+    fn discover(&self, target: Option<&str>) -> Result<CaseScan, StoreError> {
+        let mut seats = match target {
+            Some(s) => [
+                self.entries("kind = 'seat-bound' AND json_extract(payload, '$.seat_id') = ?1 ORDER BY seq DESC LIMIT 1", &[&s], None)?,
+                self.entries("kind = 'seat-closed' AND json_extract(payload, '$.seat_id') = ?1 ORDER BY seq DESC LIMIT 1", &[&s], None)?,
+            ].concat(),
+            None => self.entries(ACTIVE_SEATS, &[], None)?,
+        };
+        let mut bound = BTreeSet::new();
+        let ct = self.scan_seats(&seats, target, &mut bound)?;
+        if let (Some(s), Some((role, c))) = (target, ct)
             && seats.iter().any(|e| e.kind == "seat-closed")
-            && !self
-                .str_set("SELECT case_id FROM facts WHERE case_id = ?1 AND kind IN ('case-closed', 'case-cancelled') LIMIT 1", &[&c])?
-                .is_empty()
-            && !adopted.is_some_and(|h| {
-                self.str_set("SELECT json_extract(canonical_json, ?1) FROM spec_artifacts WHERE cases_hash = ?2", &[&format!("$.roles.\"{role}\".view"), &h])
-                    .is_ok_and(|v| v.contains("all"))
-            })
+            && !self.str_set("SELECT case_id FROM facts WHERE case_id = ?1 AND kind IN ('case-closed', 'case-cancelled') LIMIT 1", &[&c], None)?.is_empty()
+            && self.str_set("SELECT cases_hash FROM spec_artifacts WHERE json_extract(canonical_json, ?1) = 'all' LIMIT 1", &[&format!("$.roles.\"{role}\".view")], None)?.is_empty()
         {
-            let full = self.str_set(UNREAD_SEAT, &[&s])?;
+            let full = self.str_set(UNREAD_SEAT, &[&s], None)?;
             let mut sum = (!full.contains(&c)).then_some(c).into_iter().collect();
             self.walk_parents(full.union(&sum).cloned().collect(), &full, &mut sum)?;
-            return Ok((full, sum));
+            return Ok((seats, full, sum));
         }
         if target.is_some() {
-            seats.extend(self.entries(ACTIVE_SEATS, &[])?);
+            let active = self.entries(ACTIVE_SEATS, &[], None)?;
+            self.scan_seats(&active, None, &mut bound)?;
+            seats.extend(active);
         }
-        let acks = match adopted {
-            Some(h) => self.str_set(ACK_KINDS, &[&h])?,
-            None => BTreeSet::new(),
-        };
-        let mut full = self.str_set(OPEN_SQL, &[])?;
-        full.extend(self.str_set(UNREAD_SQL, &[])?);
-        full.extend(self.in_str(ACK_SQL, &acks)?);
-        full.extend(bound.iter().cloned());
+        let acks = self.str_set(ACK_KINDS, &[], None)?;
+        let mut full = self.str_set(OPEN_SQL, &[], None)?;
+        full.extend(self.str_set(UNREAD_SQL, &[], None)?);
+        full.extend(self.str_set(ACK_SQL, &[], Some(&acks))?);
+        full.extend(bound);
         self.walk_parents(full.clone(), &BTreeSet::new(), &mut full)?;
-        let kids = self
-            .in_str(KIDS_SQL, &full)?
-            .into_iter()
-            .filter(|c| !full.contains(c))
-            .collect();
-        Ok((full, kids))
+        let kids = self.str_set(KIDS_SQL, &[], Some(&full))?;
+        let sum = kids.into_iter().filter(|c| !full.contains(c)).collect();
+        Ok((seats, full, sum))
     }
 
-    fn spec_hashes(&self, entries: &[StoredEntry]) -> Result<BTreeSet<String>, StoreError> {
-        let mut out = self.str_set(
-            "SELECT cases_hash FROM spec_artifacts ORDER BY cases_hash ASC LIMIT 1",
-            &[],
-        )?;
-        let mut by_case: BTreeMap<&str, &str> = BTreeMap::new();
-        for e in entries {
-            let sv = match (e.kind.as_str(), e.case_id.as_deref()) {
-                ("spec-adopted", _) => {
-                    out.insert(e.spec_version.clone());
-                    continue;
-                }
-                ("case-opened", Some(c)) => Some((c, e.spec_version.as_str())),
-                ("case-moved", Some(c)) => e
-                    .payload
-                    .as_object()
-                    .and_then(|o| Some((c, o.get("to")?.as_str()?))),
-                _ => None,
-            };
-            if let Some((c, h)) = sv {
-                by_case.insert(c, h);
-            }
-        }
-        out.extend(by_case.into_values().map(str::to_owned));
-        Ok(out)
-    }
-
-    fn query_in<T>(
+    fn query<T>(
         &self,
         sql: &str,
-        set: &BTreeSet<String>,
+        p: &[&dyn ToSql],
+        in_set: Option<&BTreeSet<String>>,
         map: impl FnMut(&Row<'_>) -> Result<T, SqlErr>,
     ) -> Result<Vec<T>, StoreError> {
-        if set.is_empty() {
-            return Ok(Vec::new());
-        }
-        let refs: Vec<&dyn ToSql> = set.iter().map(|s| -> &dyn ToSql { s }).collect();
-        let q = sql.replace("{}", &vec!["?"; set.len()].join(", "));
+        let (q, refs);
+        let (sql, params) = match in_set {
+            Some(s) if s.is_empty() => return Ok(Vec::new()),
+            Some(s) => {
+                refs = s.iter().map(|x| -> &dyn ToSql { x }).collect::<Vec<_>>();
+                q = sql.replace("{}", &vec!["?"; s.len()].join(", "));
+                (q.as_str(), refs.as_slice())
+            }
+            None => (sql, p),
+        };
         self.0
             .db
-            .query_rows(&q, &refs, map)
+            .query_rows(sql, params, map)
             .map_err(|e| map_files_err(&e))
     }
 
-    fn str_set(&self, sql: &str, p: &[&dyn ToSql]) -> Result<BTreeSet<String>, StoreError> {
-        let rows = self
-            .0
-            .db
-            .query_rows(sql, p, |r| r.get::<_, Option<String>>(0))
-            .map_err(|e| map_files_err(&e))?;
+    fn str_set(
+        &self,
+        sql: &str,
+        p: &[&dyn ToSql],
+        set: Option<&BTreeSet<String>>,
+    ) -> Result<BTreeSet<String>, StoreError> {
+        let rows = self.query(sql, p, set, |r| r.get::<_, Option<String>>(0))?;
         Ok(rows.into_iter().flatten().collect())
     }
 
-    fn entries(&self, clause: &str, p: &[&dyn ToSql]) -> Result<Vec<StoredEntry>, StoreError> {
-        let sql = format!("SELECT {FACT_COLUMNS} FROM facts WHERE {clause}");
-        decode_raw_rows(
-            self.0
-                .db
-                .query_rows(&sql, p, map_raw_entry_row)
-                .map_err(|e| map_files_err(&e))?,
-        )
-    }
-
-    fn in_str(&self, tpl: &str, set: &BTreeSet<String>) -> Result<BTreeSet<String>, StoreError> {
-        Ok(self
-            .query_in(tpl, set, |r| r.get::<_, Option<String>>(0))?
-            .into_iter()
-            .flatten()
-            .collect())
-    }
-
-    fn in_entries(
+    fn entries(
         &self,
         clause: &str,
-        set: &BTreeSet<String>,
+        p: &[&dyn ToSql],
+        set: Option<&BTreeSet<String>>,
     ) -> Result<Vec<StoredEntry>, StoreError> {
-        decode_raw_rows(self.query_in(
-            &format!("SELECT {FACT_COLUMNS} FROM facts WHERE {clause}"),
-            set,
-            map_raw_entry_row,
-        )?)
+        let sql = format!("SELECT {FACT_COLUMNS} FROM facts WHERE {clause}");
+        decode_raw_rows(self.query(&sql, p, set, map_raw_entry_row)?)
     }
 }
 

@@ -107,7 +107,46 @@ pub(super) fn apply_open_t5a(
     Ok(())
 }
 
-pub(super) fn insert_open(
+pub(super) fn apply_open_projected(
+    table: &mut CaseTable,
+    (spec, at): (&CasesSpec, TimestampMs),
+    fact: &Fact,
+) -> Result<(), ReplayError> {
+    let Fact::CaseOpened {
+        case_id: id,
+        protocol: p,
+        parent: pa,
+        for_role: fr,
+        scope: sc,
+        data: d,
+        ..
+    } = fact
+    else {
+        return Ok(());
+    };
+    let proto = proto_for(spec, p)?;
+    let rules = open_rules(spec, proto, fact)?;
+    if let Some(prec) = pa.as_ref().and_then(|pid| table.cases.get_mut(pid)) {
+        prec.children.insert(id.clone());
+    }
+    let snap = CaseSnapshot {
+        id: id.clone(),
+        protocol: p.clone(),
+        spec_version: spec.cases_hash().clone(),
+        parent: pa.clone(),
+        for_role: fr.clone(),
+        scope: sc.clone(),
+        state: proto.start.clone(),
+        phase: CasePhase::Open,
+        visit: JsonInteger::ONE,
+        data: d.clone(),
+        cancel_reason: None,
+    };
+    insert_open(table, snap, proto, rules, at);
+    Ok(())
+}
+
+fn insert_open(
     table: &mut CaseTable,
     snapshot: CaseSnapshot,
     proto: &ProtocolSpec,
@@ -140,7 +179,7 @@ pub(super) fn insert_open(
     table.cases.insert(id, rec);
 }
 
-pub(super) fn open_rules(
+fn open_rules(
     spec: &CasesSpec,
     proto: &ProtocolSpec,
     fact: &Fact,
@@ -167,7 +206,7 @@ pub(super) fn open_rules(
     })
 }
 
-pub(super) fn blind_roles(spec: &CasesSpec, protocol: &ProtocolName) -> BTreeSet<RoleName> {
+fn blind_roles(spec: &CasesSpec, protocol: &ProtocolName) -> BTreeSet<RoleName> {
     let blind = |role: &&RoleName| {
         let view = spec.effective_role_view(protocol, role);
         view.is_some_and(|view| view.kind() == ViewKind::Blind)

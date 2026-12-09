@@ -689,6 +689,30 @@ impl GrantedSqlite {
         tx.commit().map_err(|err| sqlite_err(&err))?;
         Ok(result)
     }
+
+    pub fn with_read_transaction<T, E>(
+        &self,
+        map_err: impl Fn(FilesError) -> E,
+        work: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        if !self.conn.is_autocommit() {
+            return work();
+        }
+        self.conn
+            .execute_batch("BEGIN DEFERRED")
+            .map_err(|err| map_err(sqlite_err(&err)))?;
+        let _guard = ReadTxGuard(&self.conn);
+        work()
+    }
+}
+
+struct ReadTxGuard<'a>(&'a Connection);
+impl Drop for ReadTxGuard<'_> {
+    fn drop(&mut self) {
+        if !self.0.is_autocommit() {
+            drop(self.0.execute_batch("ROLLBACK"));
+        }
+    }
 }
 
 pub struct GrantedTx<'conn> {

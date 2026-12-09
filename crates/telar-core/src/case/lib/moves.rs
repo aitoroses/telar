@@ -488,6 +488,34 @@ pub(super) fn apply_case_moved(
     Ok(())
 }
 
+pub(super) fn apply_projected_case_moved(
+    arts: &BTreeMap<CasesHash, CasesSpec>,
+    tbl: &mut CaseTable,
+    sp: &CasesSpec,
+    fact: &Fact,
+) {
+    if let Fact::CaseMoved {
+        case_id,
+        from,
+        to,
+        upcast,
+    } = fact
+        && let Some(mut moved) = tbl.cases.remove(case_id)
+    {
+        if let Some(up) = upcast {
+            moved.snapshot.data = up.data.clone();
+        }
+        if let Some(proto) = sp.protocols().get(&moved.snapshot.protocol) {
+            apply_move(&mut moved, (sp, proto));
+            update_moved_slot_visits(arts, sp, from, &mut moved);
+        } else {
+            moved.snapshot.spec_version = to.clone();
+        }
+        tbl.cases.insert(case_id.clone(), moved);
+        tbl.sync_open_acks(case_id);
+    }
+}
+
 fn update_moved_slot_visits(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     next: &CasesSpec,
