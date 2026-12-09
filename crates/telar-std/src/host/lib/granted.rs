@@ -1,25 +1,76 @@
 use serde_json::Value;
 use telar_core::case::Refusal;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PieceKind {
+    Observer,
+    Action,
+    Runner,
+    Source,
+    Hook,
+    Other,
+}
+
+impl PieceKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Observer => "observer",
+            Self::Action => "action",
+            Self::Runner => "runner",
+            Self::Source => "source",
+            Self::Hook => "hook",
+            Self::Other => "piece",
+        }
+    }
+
+    fn from_seam(seam: &str) -> Self {
+        match seam {
+            "observer" => Self::Observer,
+            "action" => Self::Action,
+            "runner" => Self::Runner,
+            "source" => Self::Source,
+            "hook" => Self::Hook,
+            _ => Self::Other,
+        }
+    }
+
+    fn from_segment(segment: &str) -> Self {
+        match segment {
+            "observe" | "observer" => Self::Observer,
+            "action" => Self::Action,
+            "runner" => Self::Runner,
+            "source" => Self::Source,
+            "hook" => Self::Hook,
+            _ => Self::Other,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PieceId {
     id: String,
     grantee: String,
+    kind: PieceKind,
 }
 
 impl PieceId {
     #[must_use]
     pub fn parse(id: &str) -> Option<Self> {
-        let (grantee, _) = id.split_once('/')?;
+        let (grantee, rest) = id.split_once('/')?;
+        let segment = rest.split('/').next().unwrap_or("");
         Some(Self {
             id: id.to_owned(),
             grantee: grantee.to_owned(),
+            kind: PieceKind::from_segment(segment),
         })
     }
 
     fn of_call(point: &str, args: &Value) -> Option<Self> {
         let (seam, _) = point.split_once(':')?;
-        Self::parse(args.get(seam)?.as_str()?)
+        let mut piece = Self::parse(args.get(seam)?.as_str()?)?;
+        piece.kind = PieceKind::from_seam(seam);
+        Some(piece)
     }
 
     #[must_use]
@@ -30,6 +81,11 @@ impl PieceId {
     #[must_use]
     pub fn grantee(&self) -> &str {
         &self.grantee
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> PieceKind {
+        self.kind
     }
 }
 
@@ -80,7 +136,7 @@ pub fn exchange_granted<T>(
 
 #[cfg(test)]
 mod tests {
-    use super::{GrantedBridge, NamedBridge, PieceId, exchange_granted};
+    use super::{GrantedBridge, NamedBridge, PieceId, PieceKind, exchange_granted};
     use serde_json::json;
     use std::sync::Mutex;
     use telar_core::case::Refusal;
@@ -125,8 +181,8 @@ mod tests {
         });
         let piece = granted.reply.unwrap();
         assert_eq!(
-            (piece.as_str(), piece.grantee()),
-            ("acme/observe/flag/1", "acme")
+            (piece.as_str(), piece.grantee(), piece.kind()),
+            ("acme/observe/flag/1", "acme", PieceKind::Observer)
         );
         for bridge in [&process, &network] {
             assert_eq!(bridge.seen.lock().unwrap().as_ref(), Some(&piece));
@@ -155,5 +211,55 @@ mod tests {
             .unwrap();
         assert_eq!((name, by_code.message()), ("process", "process says no"));
         assert!(granted.refusal_for("OBSERVER_ERROR", "unrelated").is_none());
+    }
+
+    #[test]
+    fn piece_kind_comes_from_call_seam_and_falls_back_to_segment_in_parse() {
+        for (id, expected) in [
+            ("acme/observe/flag/1", PieceKind::Observer),
+            ("acme/action/deploy/1", PieceKind::Action),
+            ("acme/runner/net/1", PieceKind::Runner),
+            ("acme/source/inbox/1", PieceKind::Source),
+            ("acme/hook/send/1", PieceKind::Hook),
+            ("acme/custom/thing/1", PieceKind::Other),
+        ] {
+            assert_eq!(PieceId::parse(id).unwrap().kind(), expected, "{id}");
+        }
+        let bridge = Bridge::refusing("X", "x");
+        let bridges: [NamedBridge<'_>; 1] = [("network", &bridge)];
+        for (point, args, expected) in [
+            (
+                "observer:observe",
+                json!({ "observer": "acme/custom/flag/1" }),
+                PieceKind::Observer,
+            ),
+            (
+                "action:run",
+                json!({ "action": "acme/action/deploy/1" }),
+                PieceKind::Action,
+            ),
+            (
+                "runner:wake",
+                json!({ "runner": "acme/runner/net/1" }),
+                PieceKind::Runner,
+            ),
+            (
+                "source:poll",
+                json!({ "source": "acme/source/inbox/1" }),
+                PieceKind::Source,
+            ),
+            (
+                "hook:send",
+                json!({ "hook": "acme/hook/send/1" }),
+                PieceKind::Hook,
+            ),
+        ] {
+            let got = exchange_granted(&bridges, point, args, |_| {
+                bridge.grantee.lock().unwrap().clone()
+            })
+            .reply
+            .unwrap();
+            assert_eq!(got.kind(), expected, "{point}");
+        }
     }
 }

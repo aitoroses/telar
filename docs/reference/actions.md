@@ -60,13 +60,13 @@ In scenarios (`telar check`, `telar test`, and `telar explore` seed playback), `
 | --- | --- | --- |
 | `process` | `{ executable, args? \| argsPrefix? }[]` | Exact argv match with `args`, prefix match with `argsPrefix`, or empty argv when both are omitted. Setting both fails admission. |
 | `roots` | `{ root }[]` | A relative path under the installation's `state/<installation>/roots/` directory, without `..` segments; `config` and `artifacts` are reserved. The grantee's pieces see it in `powers.roots` ([Seat runners](runners.md#powers)). |
-| `network` | `{ scheme?, authority, methods?, pathPrefixes?, secrets? }[]` | Defaults `scheme` to `"https"`, `methods` to `["GET"]`, and `pathPrefixes` to `["/"]`. Allowed methods are `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, and `HEAD`. `secrets` lists `"env:NAME"` references allowed on that exact `(method, pathPrefixes)` entry. |
+| `network` | `{ scheme?, authority, methods?, pathPrefixes?, secrets? }[]` | Defaults `scheme` to `"https"`, `methods` to `["GET"]`, and `pathPrefixes` to `["/"]`. Allowed methods are `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, and `HEAD`. `secrets` lists `"env:NAME"` or `"github:token"` references allowed on that exact `(method, pathPrefixes)` entry (`"github:token"` requires `https://api.github.com` and is usable only by observers and actions). |
 | `clock` | boolean | Grants access to the wall clock. |
 | `read` | boolean | Grants read-only trail access through `powers.read` (`case`, `lineage`, `seats`, `query`, and `rules`), scoped to the requesting case's lineage [view](../learn/03-roles-seats-and-views.md#view) (the case, its ancestors, all descendants including blind children, and eligible active seats; [ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md)). Requires `"read"` in `defineInstallation({ capabilities })`. |
 
 `telar host` commits facts recorded earlier in the pass before calling `action:run`, so `powers.read.query` sees the triggering step and `action-requested` fact without holding the trail write lock across the call. `telar test` and `telar explore` enforce `roster.grants[<namespace>].read` and clear the read view after every call identically, and [`checkAction`](contract.md#checkaction) checks the same `grant` rule for `powers.read`.
 
-A `powers.network` request's optional `bearerSecret` uses `"env:NAME"`, resolved in Rust after checking that the matching `(method, pathPrefixes)` grant entry lists it (HTTPS or loopback HTTP only). An unset variable records `SECRET_NOT_FOUND` with fix `export NAME`.
+A `powers.network` request's optional `bearerSecret` accepts `"env:NAME"` (HTTPS or loopback HTTP) or `"github:token"` (`https://api.github.com` only, observers and actions only), resolved in Rust after checking that the matching `(method, pathPrefixes)` grant entry lists it. `"github:token"` resolves through the host's cached GitHub token lookup (`GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth token --hostname github.com`). A missing secret records `SECRET_NOT_FOUND` (fix `export NAME` for `"env:NAME"`, or `run \`gh auth login\`, or set GH_TOKEN` for `"github:token"`). Runners, sources, and hooks requesting `"github:token"` are refused with `GRANT_REFUSED`.
 
 ## std actions
 
@@ -148,9 +148,9 @@ When an action fails or is refused, `telar host` records `action-completed` with
 | `HANDLER_ERROR` | `run` threw an error without a code; throw `ActionError(code, message)` instead |
 | `CWD_OUTSIDE_ROOTS` | A process call's `cwd` is outside the configuration's directory and the namespace's granted roots |
 | `INVALID_INPUT` | Action argument failed domain validation |
-| `GRANT_REFUSED` | Roster lacks a matching grant for the requested power |
+| `GRANT_REFUSED` | Roster lacks a matching grant for the requested power, or a non-observer/non-action piece requested `"github:token"` |
 | `SECRET_NOT_GRANTED` | `bearerSecret` is not listed in `secrets` on the matching `(method, pathPrefixes)` grant entry |
-| `SECRET_NOT_FOUND` | Environment variable named by `env:NAME` is unset or empty |
+| `SECRET_NOT_FOUND` | Environment variable named by `env:NAME` is unset or empty, or no GitHub token is available for `"github:token"` |
 | `SECRET_ERROR` | Environment variable named by `env:NAME` contains invalid control characters |
 | `NETWORK_ERROR` | HTTP transport failed |
 | `GIT_COMMAND_FAILED` | `git` exited non-zero or returned unexpected output |

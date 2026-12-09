@@ -459,6 +459,43 @@ describe("std HTTP observers (github-checks and http-status)", () => {
     expect(httpAns.ok).toBe(true);
     expect(httpSeen[0]?.bearerSecret).toBe("env:PROBE_KEY");
 
+    const ghTokenSeen: WorldNetworkRequest[] = [];
+    const ghTokenAns = httpStatusObserver.observe(
+      {
+        check: "gh.ok",
+        args: {},
+        params: {
+          url: "https://api.github.com/repos/acme/api",
+          expectStatus: 200,
+          secretRef: "github:token",
+        },
+      },
+      netWorld([{ path: "/repos/acme/api", status: 200, body: "{}" }], ghTokenSeen),
+    );
+    expect(ghTokenAns.ok).toBe(true);
+    expect(ghTokenSeen[0]?.bearerSecret).toBe("github:token");
+    expect(
+      httpStatusObserver.params["~standard"].validate({
+        url: "https://api.github.com/repos/acme/api",
+        expectStatus: 200,
+        secretRef: "github:token",
+      }),
+    ).toEqual({
+      value: {
+        url: "https://api.github.com/repos/acme/api",
+        expectStatus: 200,
+        secretRef: "github:token",
+      },
+    });
+    expect(
+      "issues" in
+        httpStatusObserver.params["~standard"].validate({
+          url: "https://api.github.com/repos/acme/api",
+          expectStatus: 200,
+          secretRef: "github:other",
+        }),
+    ).toBe(true);
+
     expect(() =>
       githubChecksObserver.observe(
         {

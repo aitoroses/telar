@@ -523,4 +523,44 @@ mod tests {
             assert_eq!(r["code"], "INVALID_NETWORK_REQUEST", "{tag}: {r}");
         }
     }
+
+    #[test]
+    fn github_token_refuses_runner_in_grantee_namespace_without_leaking_token() {
+        let grants = r#"{acme:{network:[{scheme:"https",authority:"api.github.com",methods:["GET"],pathPrefixes:["/repos/"],secrets:["github:token"]}]}}"#;
+        let inst = net_inst(NET, grants);
+        let sentinel = "ghp_SENTINELRUNNER0123";
+        let w = World::new(
+            "net-gh-runner",
+            &inst,
+            &cfg_for(
+                &json!({"url": "https://api.github.com/repos/o/r", "bearerSecret": "github:token"}),
+            ),
+        );
+        let out = w
+            .telar()
+            .env("GH_TOKEN", sentinel)
+            .args(["host", "--once"])
+            .assert()
+            .code(0)
+            .get_output()
+            .clone();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let line = stderr
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("seat ")?
+                    .split_once(": ")
+                    .map(|(_, rest)| rest)
+            })
+            .unwrap_or_else(|| panic!("no seat failure in {stderr}"));
+        let r: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(r["code"], "GRANT_REFUSED", "{r}");
+        assert!(
+            r["message"].as_str().unwrap_or("").contains("github:token"),
+            "{r}"
+        );
+        assert!(!stderr.contains(sentinel));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(sentinel));
+        assert!(!w.all_trail_payloads().contains(sentinel));
+    }
 }

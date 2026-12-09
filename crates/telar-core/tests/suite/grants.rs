@@ -311,6 +311,7 @@ mod tests {
             r#"{"g":{"network":[{"authority":"api.example.com","secrets":["keychain:svc"]}]}}"#,
             r#"{"g":{"network":[{"authority":"api.example.com","secrets":["env:"]}]}}"#,
             r#"{"g":{"network":[{"authority":"api.example.com","secrets":["env:1BAD"]}]}}"#,
+            r#"{"g":{"network":[{"authority":"api.github.com","secrets":["github:other"]}]}}"#,
         ] {
             assert!(
                 StoredInstallationSpec::from_json_str(&spec_with_grants(bad))
@@ -318,6 +319,53 @@ mod tests {
                     .admit()
                     .is_err(),
                 "expected refusal for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn network_grant_github_token_requires_https_api_github_com() {
+        for good in [
+            r#"{"g":{"network":[{"scheme":"https","authority":"api.github.com","secrets":["github:token"]}]}}"#,
+            r#"{"g":{"network":[{"authority":"API.GITHUB.COM","secrets":["github:token"]}]}}"#,
+        ] {
+            let spec = StoredInstallationSpec::from_json_str(&spec_with_grants(good))
+                .unwrap()
+                .admit()
+                .unwrap();
+            let origin = AllowedOrigin::new(
+                NetworkScheme::Https,
+                "api.github.com",
+                vec![HttpMethod::Get],
+                vec![String::from("/repos/org/r")],
+            )
+            .unwrap();
+            assert!(GrantIssuer::allows_network_secret(
+                spec.roster(),
+                "g",
+                "github:token",
+                &origin
+            ));
+        }
+        for bad in [
+            r#"{"g":{"network":[{"scheme":"http","authority":"api.github.com","secrets":["github:token"]}]}}"#,
+            r#"{"g":{"network":[{"scheme":"http","authority":"127.0.0.1:9","secrets":["github:token"]}]}}"#,
+            r#"{"g":{"network":[{"scheme":"https","authority":"api.github.com:443","secrets":["github:token"]}]}}"#,
+            r#"{"g":{"network":[{"scheme":"https","authority":"example.com","secrets":["github:token"]}]}}"#,
+            r#"{"g":{"network":[{"scheme":"https","authority":"api.github.com.evil.test","secrets":["github:token"]}]}}"#,
+        ] {
+            let problems = StoredInstallationSpec::from_json_str(&spec_with_grants(bad))
+                .unwrap()
+                .admit()
+                .unwrap_err();
+            let joined = problems
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                joined.contains("github:token") && joined.contains("api.github.com"),
+                "expected github:token + api.github.com error for {bad}, got: {joined}"
             );
         }
     }

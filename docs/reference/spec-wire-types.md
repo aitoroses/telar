@@ -592,7 +592,7 @@ type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 
 export const check: Eq<NetworkGrantDecl, { readonly scheme?: NetworkScheme | undefined; readonly authority: string; readonly methods?: NonEmpty<HttpMethod> | undefined; readonly pathPrefixes?: NonEmpty<string> | undefined; readonly secrets?: readonly string[] | undefined }> = true;
 ```
 
-Outbound HTTP allowlist rule inside [`GranteeGrantsDecl`](#granteegrantsdecl)`.network`, scoping `authority`, optional `scheme`, `methods`, `pathPrefixes`, and allowed bearer `secrets`. See [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
+Outbound HTTP allowlist rule inside [`GranteeGrantsDecl`](#granteegrantsdecl)`.network`, scoping `authority`, optional `scheme`, `methods`, `pathPrefixes`, and allowed bearer `secrets` (`"env:NAME"` or `"github:token"` for `https://api.github.com`). See [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants) and [Grants and secrets](actions.md#grants-and-secrets).
 
 ### `GitGrantDecl`
 
@@ -674,7 +674,7 @@ type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 
 export const check: Eq<WorldNetworkRequest, { readonly url: string; readonly method?: WorldHttpMethod; readonly headers?: Readonly<Record<string, string>>; readonly body?: string; readonly bearerSecret?: string; readonly timeoutMs?: number }> = true;
 ```
 
-Request passed to [`WorldPowers`](#worldpowers)`.network`, carrying `url` plus optional `method`, `headers`, `body`, `bearerSecret` (`"env:NAME"` resolved in Rust after grant checks), and `timeoutMs`. See [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
+Request passed to [`WorldPowers`](#worldpowers)`.network`, carrying `url` plus optional `method`, `headers`, `body`, `bearerSecret` (`"env:NAME"` or `"github:token"` for `https://api.github.com` from observers and actions, resolved in Rust after grant checks), and `timeoutMs`. See [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants) and [Grants and secrets](actions.md#grants-and-secrets).
 
 ### `WorldNetworkResponse`
 

@@ -1593,6 +1593,10 @@ const HTTP_METHODS: ReadonlySet<string> = new Set<HttpMethod>([
   "HEAD",
 ]);
 
+const ENV_SECRET_REF_RE = /^env:[A-Za-z_][A-Za-z0-9_]*$/;
+const GITHUB_TOKEN_SECRET_REF = "github:token";
+const GITHUB_API_AUTHORITY = "api.github.com";
+
 function lowerNetworkGrant(g: NetworkGrantDecl, path: string): NetworkGrantDecl {
   if (g.scheme !== undefined && g.scheme !== "http" && g.scheme !== "https") {
     fail(`${path}.scheme`, `unsupported network scheme ${JSON.stringify(g.scheme)}`);
@@ -1621,12 +1625,20 @@ function lowerNetworkGrant(g: NetworkGrantDecl, path: string): NetworkGrantDecl 
     }
   }
   if (g.secrets !== undefined) {
+    const scheme = g.scheme ?? "https";
     for (let i = 0; i < g.secrets.length; i += 1) {
       const s = g.secrets[i];
-      if (s === undefined || !/^env:[A-Za-z_][A-Za-z0-9_]*$/.test(s)) {
+      if (s === GITHUB_TOKEN_SECRET_REF) {
+        if (scheme !== "https" || g.authority.toLowerCase() !== GITHUB_API_AUTHORITY) {
+          fail(
+            `${path}.secrets[${i}]`,
+            `secret reference "${GITHUB_TOKEN_SECRET_REF}" is only allowed for https://${GITHUB_API_AUTHORITY}`,
+          );
+        }
+      } else if (s === undefined || !ENV_SECRET_REF_RE.test(s)) {
         fail(
           `${path}.secrets[${i}]`,
-          `invalid secret reference ${JSON.stringify(s)}: expected "env:NAME"`,
+          `invalid secret reference ${JSON.stringify(s)}: expected "env:NAME" or "${GITHUB_TOKEN_SECRET_REF}"`,
         );
       }
     }

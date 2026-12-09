@@ -275,4 +275,51 @@ describe("compile() structural validation", () => {
       ),
     ).toThrow(/unknown template placeholder "ghost"/);
   });
+
+  it("restricts github:token network grant secret to https://api.github.com", () => {
+    const lead = role("lead", { view: "all" });
+    const p = protocol("root", {
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      data: fields({}),
+      steps: [step("close", { from: "open", to: "done" })],
+    });
+    const makeSpec = (network: {
+      readonly scheme?: "http" | "https";
+      readonly authority: string;
+      readonly secrets: readonly string[];
+    }) =>
+      compile(
+        installation({
+          name: "gh-secret",
+          roles: [lead],
+          classes: [defineClass("ops", { authorized: [lead] })],
+          root: p,
+          protocols: [p],
+          roster: { seating: {}, caps: {}, grants: { acme: { network: [network] } } },
+        }),
+      );
+
+    expect(
+      makeSpec({ scheme: "https", authority: "api.github.com", secrets: ["github:token"] }).roster
+        .grants["acme"]?.network?.[0]?.secrets,
+    ).toEqual(["github:token"]);
+    expect(
+      makeSpec({ authority: "API.GITHUB.COM", secrets: ["github:token"] }).roster.grants["acme"]
+        ?.network?.[0]?.secrets,
+    ).toEqual(["github:token"]);
+
+    for (const bad of [
+      { scheme: "http" as const, authority: "127.0.0.1:9", secrets: ["github:token"] },
+      { scheme: "http" as const, authority: "api.github.com", secrets: ["github:token"] },
+      { scheme: "https" as const, authority: "api.github.com:443", secrets: ["github:token"] },
+      { scheme: "https" as const, authority: "example.com", secrets: ["github:token"] },
+    ]) {
+      expect(() => makeSpec(bad)).toThrow(/github:token.*api\.github\.com/);
+    }
+    expect(() =>
+      makeSpec({ scheme: "https", authority: "api.github.com", secrets: ["github:other"] }),
+    ).toThrow(/invalid secret reference/);
+  });
 });

@@ -3,7 +3,9 @@ use super::refusal::cli_refusal;
 use core::time::Duration;
 use std::sync::OnceLock;
 use telar_core::case::Refusal;
-use telar_core::protocol::parse_env_secret_ref;
+use telar_core::protocol::{
+    GITHUB_API_AUTHORITY, GITHUB_TOKEN_SECRET_REF, SecretRef, parse_secret_ref,
+};
 use telar_core::world::{AllowedCommand, GrantIssuer, NetworkScheme, PowerKind};
 use telar_powers::process::{CommandRequest, ProcessPower};
 use telar_std::action::GITHUB_PIECES;
@@ -32,7 +34,7 @@ static GITHUB_TOKEN_CACHE: GithubTokenCache = GithubTokenCache::new();
 pub(super) fn gets_github_token(piece: &PieceId, scheme: NetworkScheme, authority: &str) -> bool {
     GITHUB_PIECES.contains(&piece.as_str())
         && scheme == NetworkScheme::Https
-        && authority.eq_ignore_ascii_case("api.github.com")
+        && authority.eq_ignore_ascii_case(GITHUB_API_AUTHORITY)
 }
 
 pub(super) fn github_token() -> Option<String> {
@@ -51,7 +53,7 @@ pub(super) fn resolve_env_secret_with(
     secret_ref: &str,
     read_var: impl FnOnce(&str) -> Option<String>,
 ) -> Result<String, Refusal> {
-    let Some(name) = parse_env_secret_ref(secret_ref) else {
+    let Some(SecretRef::Env(name)) = parse_secret_ref(secret_ref) else {
         return Err(invalid_secret_ref(secret_ref));
     };
     let Some(raw) = read_var(name) else {
@@ -78,8 +80,18 @@ pub(super) fn github_auth_missing(status: u16) -> Refusal {
 pub(super) fn invalid_secret_ref(secret_ref: &str) -> Refusal {
     cli_refusal(
         "INVALID_NETWORK_REQUEST",
-        format!("invalid secret reference {secret_ref:?}: expected \"env:NAME\""),
-        "Use a secret reference of the form \"env:NAME\".",
+        format!(
+            "invalid secret reference {secret_ref:?}: expected \"env:NAME\" or {GITHUB_TOKEN_SECRET_REF:?}"
+        ),
+        format!("Use a secret reference of the form \"env:NAME\" or {GITHUB_TOKEN_SECRET_REF:?}."),
+    )
+}
+
+pub(super) fn github_secret_not_found() -> Refusal {
+    cli_refusal(
+        "SECRET_NOT_FOUND",
+        format!("secret {GITHUB_TOKEN_SECRET_REF:?} not found"),
+        "run `gh auth login`, or set GH_TOKEN",
     )
 }
 
@@ -144,7 +156,7 @@ fn has_header_unsafe_chars(raw: &str) -> bool {
 mod tests {
     use super::{
         GithubTokenCache, gets_github_token, gh_auth_token, github_auth_missing,
-        resolve_env_secret_with, resolve_github_token_with,
+        github_secret_not_found, resolve_env_secret_with, resolve_github_token_with,
     };
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -297,7 +309,15 @@ mod tests {
         assert!(!bad_val.message().contains("FAKE_LEAK_1"));
         assert!(!bad_val.fix().contains("FAKE_LEAK_1"));
 
-        for bad in ["github", "gh_token", "keychain:svc", "env:", "env:1BAD"] {
+        for bad in [
+            "github",
+            "github:token",
+            "github:other",
+            "gh_token",
+            "keychain:svc",
+            "env:",
+            "env:1BAD",
+        ] {
             let err = resolve_env_secret_with(bad, |_| Some(String::from("x"))).unwrap_err();
             assert_eq!(err.code(), "INVALID_NETWORK_REQUEST", "{bad}");
         }
@@ -305,5 +325,9 @@ mod tests {
         let auth = github_auth_missing(404);
         assert_eq!(auth.code(), "GITHUB_AUTH_MISSING");
         assert_eq!(auth.fix(), "run `gh auth login`, or set GH_TOKEN");
+
+        let missing_gh = github_secret_not_found();
+        assert_eq!(missing_gh.code(), "SECRET_NOT_FOUND");
+        assert_eq!(missing_gh.fix(), "run `gh auth login`, or set GH_TOKEN");
     }
 }

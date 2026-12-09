@@ -7,7 +7,9 @@ mod source;
 mod turn;
 
 pub use self::answer::{SeatAnswerError, admit_as_seat, gate_draft, resolve_seat_answer_target};
-pub use self::granted::{Granted, GrantedBridge, NamedBridge, PieceId, exchange_granted};
+pub use self::granted::{
+    Granted, GrantedBridge, NamedBridge, PieceId, PieceKind, exchange_granted,
+};
 pub use self::process::{
     ARTIFACTS_ROOT, GRANTED_ROOTS_DIR, GrantedProcess, GrantedRequest, ProcessExecutor,
     ProcessFailure, ProcessRequest, ProcessRun, WorldProcess, WorldRoots, grant_refused,

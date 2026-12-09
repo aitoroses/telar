@@ -77,6 +77,7 @@ function optStr(
 }
 
 const ENV_SECRET_REF_RE = /^env:[A-Za-z_][A-Za-z0-9_]*$/;
+const GITHUB_TOKEN_SECRET_REF = "github:token";
 
 function optSecretRef(
   raw: Readonly<Record<string, unknown>>,
@@ -84,11 +85,19 @@ function optSecretRef(
 ): Parsed<{ readonly secretRef?: string }> {
   const value = raw["secretRef"];
   if (value === undefined) return { value: {} };
-  if (typeof value === "string" && ENV_SECRET_REF_RE.test(value)) {
+  if (
+    typeof value === "string" &&
+    (value === GITHUB_TOKEN_SECRET_REF || ENV_SECRET_REF_RE.test(value))
+  ) {
     return { value: { secretRef: value } };
   }
   return {
-    issues: [{ path: [...path, "secretRef"], message: 'secretRef must have the form "env:NAME"' }],
+    issues: [
+      {
+        path: [...path, "secretRef"],
+        message: 'secretRef must be "env:NAME" or "github:token"',
+      },
+    ],
   };
 }
 
