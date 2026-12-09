@@ -41,7 +41,7 @@ Before each pass, `telar host` checks whether `telar.config.ts`, `telar.lock`, o
 
 Each open [case](../learn/01-why-telar.md#case) has one pure progress state (`CaseProgress::Actionable` when a waiting [debt](../learn/03-roles-seats-and-views.md#debt) or unread delivered message is open, otherwise `CaseProgress::Waiting` naming the exact missing need). Combining `CaseProgress` with local runner state yields `CaseStatus` (`YourTurn`, `Running`, `Waiting`, or `Stuck`).
 
-The host gates every `runner.wake` on a `Turn` built only from `CaseProgress::Actionable`, stores per-seat turn state in `$XDG_STATE_HOME/telar/<name>/turns/<seat>.json`, and marks a seat `Stuck` in two cases:
+The host gates every `runner.wake` on a `Turn` built only from `CaseProgress::Actionable`, stores per-seat turn state in `$XDG_STATE_HOME/telar/<name>/turns/<seat>.json`, and marks a seat or case `Stuck` in three cases:
 
 - **Turn ended without acting:** a woken thread returns `idle` while the same work digest is still actionable without answering or recording a wait. It enters `Stuck` immediately with no re-wake.
 - **Wake failed:** `runner.wake` returns an error for the actionable work digest (initial or follow-up wake). The first failure records `WakeFailed` with the error (still treated as `Running`, with no stuck notice) and retries automatically on the next pass; any intervening non-failing pass (such as polling `working` or a successful retry writing `Woken`) resets the streak and clears the error. Only when the exact same wake error repeats on consecutive passes for the same work digest does the seat enter `Stuck`, with no further retry loop.

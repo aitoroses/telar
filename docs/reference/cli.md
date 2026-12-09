@@ -220,7 +220,7 @@ Each status document carries:
 - `instances`: one entry per inspected instance with `name`, `host` (`ok`, `stale`, `stopped`, `paused`, or `error`), `telarVersion`, `cliVersion` (when the binary version differs), `installName`, `installVersion`, `imports`, `lastPassAt`, `lastPassAgeMs`, optional `hint` (when stopped with waiting work), optional `error`, and non-empty `unobservable`, `checkErrors`, `seatKeyErrors`, `pinned`, `rotatedSeats` (`role`, optional `case`, `rotations`), and `checks` (under `--check`).
 - Four open-case groups rendered in order (showing `nothing` when empty):
   - `your turn` (`yourTurn`): open cases actionable by a manual role.
-  - `stuck`: open cases whose actionable seat ended idle without acting or failed wake (with optional `lastReply`), or cases stranded on an unobservable check or deadlock.
+  - `stuck`: open cases whose actionable seat ended idle without acting or failed wake (with optional `lastReply`), or cases stranded on a broken gate (unobservable or errored check, rendered with `[gate broken]`) or deadlock.
   - `running`: open cases actionable by an automated role.
   - `waiting`: open cases where no role can act yet, each stating its exact missing need (`waiting on <case> (<state>)`, `waiting for slot <name> (<used>/<limit>)`, `waiting on check <id>`, `waiting on child <protocol>`, etc.).
 - `--since <dur|date>`: adds a `since` block counting cases `opened`, `closed`, and `cancelled` at or after the duration (`1h`, `7d`) or ISO-8601 date.
@@ -243,7 +243,7 @@ Replays the trail read-only and lists [cases](../learn/01-why-telar.md#case) as 
 - `--since <dur|date>`: keep cases whose latest lifecycle event (`case-opened`, `step-taken`, `case-closed`, `case-cancelled`) is at or after a duration (`1h`, `7d`, `2w`) or ISO-8601 date/timestamp (`2026-01-01`).
 - `--protocol <p>`, `--state <s>`, `--waiting-on <role|seat|me>`: filter by protocol, current state, or waiting role, seat id, or `me` (requires `TELAR_SEAT`). Unknown names refuse on stdout at exit `1` with a suggestion.
 - `--under <case>`: restrict to the subtree rooted at `<id>` or `<instance>/<id>` (disagreeing with `-i` refuses with exit `2`; an unqualified `<id>` matching multiple instances refuses with `AMBIGUOUS_CASE`). Direct children of the `--under` root are not folded.
-- `--stuck`: keep only open cases that are stranded or waiting on an unobservable check.
+- `--stuck`: keep only open cases that are stranded or blocked by a broken gate (unobservable or errored check; `rows[].gateBroken: true`, rendered as `[gate broken]` while `rows[].waitingOn` keeps role names only).
 - `--match <words>`: match titles case-insensitively (all words must appear); searches open and closed cases unless `--closed` is set.
 - `--flat`: flat list without tree prefixes or closed-child folding.
 - `--limit <n>`: cap shown rows (default `50`, `0` for unlimited) and print a counted overflow marker with the runnable command that shows all (keeping `-i <instance>` in single-instance mode).

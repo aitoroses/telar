@@ -5,9 +5,9 @@ use super::case_view::{emit, layout, now};
 use super::context::{Context, authorize_cross_instance};
 use super::draft::{TrailMode, close_plugins, open_trail_from};
 use super::home::{
-    CHECK_ERRORS, CliEnv, ErrorRecord, GateFaultMap, HostLastError, InstallationHome,
-    LastPassRecord, PauseState, RegisteredEntry, RegisteredInstance, SEAT_KEY_ERRORS,
-    awaited_check_key, combine_gate_faults, seat_key_error_key,
+    CliEnv, ErrorRecord, GateFaultMap, HostLastError, InstallationHome, LastPassRecord, PauseState,
+    RegisteredEntry, RegisteredInstance, SEAT_KEY_ERRORS, awaited_check_key, combine_gate_faults,
+    seat_key_error_key,
 };
 use super::installation::locked_hashes;
 use super::plugins::InstallationSource;
@@ -556,9 +556,7 @@ fn inspect_engine(
     }
     let unobs_map = home.read_unobservable(err);
     let pins = home.read_case_pins(err);
-    let check_err_map: BTreeMap<String, ErrorRecord> = home
-        .read_state_map(CHECK_ERRORS)
-        .map_err(|msg| status_err("STATE_ERROR", msg))?;
+    let check_err_map = home.read_check_errors(err);
     let seat_err_map: BTreeMap<String, ErrorRecord> = home
         .read_state_map(SEAT_KEY_ERRORS)
         .map_err(|msg| status_err("STATE_ERROR", msg))?;

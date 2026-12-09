@@ -205,9 +205,13 @@ fn build_cases_doc<E: Write>(
     let stuck_sets: Vec<Option<StuckSets>> = loaded
         .iter()
         .map(|item| {
-            (filter.stuck == Toggle::On)
-                .then(|| compute_stuck(&item.home, err))
-                .flatten()
+            if filter.stuck == Toggle::On {
+                compute_stuck(&item.home, err, StuckLoad::Always)
+            } else if filter.phase != PhaseFilter::Closed {
+                compute_stuck(&item.home, err, StuckLoad::FaultsOnly)
+            } else {
+                None
+            }
         })
         .collect();
     let instances: Vec<InstanceCases<'_>> = loaded
@@ -218,7 +222,9 @@ fn build_cases_doc<E: Write>(
             world: &item.world,
             visible: item.visible.as_ref(),
             viewer_seat: item.viewer_seat.as_ref(),
-            stuck: stuck.as_ref().map(|(all, _)| all),
+            stuck: (filter.stuck == Toggle::On)
+                .then(|| stuck.as_ref().map(|(all, _)| all))
+                .flatten(),
             gate_broken: stuck.as_ref().map(|(_, broken)| broken),
             vocab: item.vocab.clone(),
         })
@@ -275,12 +281,25 @@ fn load_targets<E: Write>(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StuckLoad {
+    Always,
+    FaultsOnly,
+}
+
 type StuckSets = (BTreeSet<CaseId>, BTreeSet<CaseId>);
 
-fn compute_stuck<E: Write>(home: &InstallationHome, err: &mut E) -> Option<StuckSets> {
+fn compute_stuck<E: Write>(
+    home: &InstallationHome,
+    err: &mut E,
+    mode: StuckLoad,
+) -> Option<StuckSets> {
+    let faults = home.read_gate_faults(err);
+    if mode == StuckLoad::FaultsOnly && faults.is_empty() {
+        return None;
+    }
     let path = home.trail_path_str().ok()?;
     let opened = open_trail_from(&path, TrailMode::Inspect, InstallationSource::None).ok()?;
-    let faults = home.read_gate_faults(err);
     let stuck = stuck_cases(&opened.engine, &faults);
     let mut ids = BTreeSet::new();
     let mut gate_broken = BTreeSet::new();

@@ -95,6 +95,8 @@ expect fail "release-pr.yml downgrades statuses to read" 'release-pr.yml:.jobs.r
 expect fail "ci.yml check-guild compat step omits timeout-minutes" 'ci.yml:del((.jobs["check-guild"].steps[] | select(.id == "compat"))["timeout-minutes"])' 'set step timeout-minutes strictly below job timeout-minutes 10'
 expect fail "ci.yml check-guild compat step timeout equals job timeout" 'ci.yml:(.jobs["check-guild"].steps[] | select(.id == "compat"))["timeout-minutes"] = 10' 'set step timeout-minutes strictly below job timeout-minutes 10'
 expect fail "ci.yml check-guild compat step timeout exceeds job timeout" 'ci.yml:(.jobs["check-guild"].steps[] | select(.id == "compat"))["timeout-minutes"] = 11' 'set step timeout-minutes strictly below job timeout-minutes 10'
+expect fail "ci.yml integration job with untimed step fails" 'ci.yml:.jobs.integration = {"name":"Integration suite","runs-on":"ubuntu-latest","timeout-minutes":10,"steps":[{"name":"Run suite","run":"just test --all"}]}' 'job integration: step '\''Run suite'\'' runs a per-PR compat/integration check, so set step timeout-minutes strictly below job timeout-minutes 10'
+expect pass "ci.yml integration job with timed step below job timeout passes" 'ci.yml:.jobs.integration = {"name":"Integration suite","runs-on":"ubuntu-latest","timeout-minutes":10,"steps":[{"name":"Run suite","timeout-minutes":8,"run":"just test --all"}]}'
 expect pass "a PR under auto/ with its ci.yml dispatch" "release-pr.yml:$(printf "$pr_step" 'gh pr create --head auto/x; gh workflow run ci.yml --ref auto/x')"
 
 guild_work="$work/guild-like"

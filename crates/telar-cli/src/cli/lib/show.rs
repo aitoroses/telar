@@ -5,7 +5,7 @@ use super::draft::{
     OpenedTrail, TrailMode, close_plugins, engine_err, open_home_trail, open_seat_trail,
     open_trail_from,
 };
-use super::home::{CliEnv, GateFaultMap, InstallationHome, awaited_check_key};
+use super::home::{CliEnv, GateFaultMap, InstallationHome, UnobservableMap, awaited_check_key};
 use super::host_runner::verified_stuck_notice_replies;
 use super::plugins::InstallationSource;
 use super::query::{SectionTarget, cache_for, evaluate_sections, open_readonly_store};
@@ -24,7 +24,9 @@ use telar_core::case::{
     AwaitedCheck, CasePhase, CaseSnapshot, Engine, OpenDebt, Refusal, ReplayedWorld, SeatDoc,
     replay_from_store_with,
 };
-use telar_core::protocol::{CaseId, DisplaySectionSpec, FactId, data_map_to_value};
+use telar_core::protocol::{
+    CaseId, DisplaySectionSpec, FactId, RoleName, ViewKind, data_map_to_value,
+};
 use telar_core::seat::{Principal, SeatId, SeatKey, SeatPhase, SeatRecord};
 use telar_core::world::{ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
@@ -278,7 +280,72 @@ fn build_show_doc(
         )
     })?;
     attach_show_stuck_replies(&home, &store, &mut doc, err);
+    attach_show_unobservable_reasons(&home, seat.role(), &mut doc, err);
     Ok((doc, now))
+}
+
+fn attach_show_unobservable_reasons(
+    home: &InstallationHome,
+    role: &RoleName,
+    doc: &mut ShowDoc,
+    err: &mut impl Write,
+) {
+    let needs_lookup = doc.unread.iter().any(|m| {
+        m.kind == "stuck-notice"
+            && m.text
+                .as_deref()
+                .is_some_and(|t| t.contains("gate broken (") && t.contains("): unobservable"))
+    });
+    if !needs_lookup {
+        return;
+    }
+    let unobs = home.read_unobservable(err);
+    if unobs.is_empty() {
+        return;
+    }
+    let Ok(path) = home.trail_path_str() else {
+        return;
+    };
+    let Ok(opened) = open_trail_from(&path, TrailMode::Inspect, InstallationSource::None) else {
+        return;
+    };
+    let is_all = opened
+        .engine
+        .cases_spec()
+        .roles()
+        .get(role)
+        .is_some_and(|r| r.kind() == ViewKind::All);
+    if is_all {
+        for msg in &mut doc.unread {
+            if msg.kind == "stuck-notice"
+                && let Ok(cid) = CaseId::new(&msg.case)
+                && let Some(text) = &mut msg.text
+            {
+                enrich_unobservable_notice(&opened.engine, &unobs, &cid, text);
+            }
+        }
+    }
+    drop(close_plugins(&opened.plugins, err));
+}
+
+fn enrich_unobservable_notice(
+    engine: &TrailEngine,
+    unobs: &UnobservableMap,
+    cid: &CaseId,
+    text: &mut String,
+) {
+    for item in engine.case_awaited_checks(cid) {
+        let Some(rec) = unobs.get(&awaited_check_key(&item)) else {
+            continue;
+        };
+        let needle = format!("gate broken ({}): unobservable", item.check().as_str());
+        if text.contains(&needle) {
+            let why = rec.why.replace(['\n', '\r'], " ");
+            let replacement = format!("gate broken ({}): {why}", item.check().as_str());
+            *text = text.replacen(&needle, &replacement, 1);
+            break;
+        }
+    }
 }
 
 fn replay_show_world(

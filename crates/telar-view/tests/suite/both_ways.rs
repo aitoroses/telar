@@ -891,6 +891,48 @@ mod tests {
     }
 
     #[test]
+    fn cases_doc_gate_broken_keeps_waiting_on_roles_and_renders_label() {
+        let (w, now) = world("checked");
+        let cid = CaseId::new("c-000001").unwrap();
+        let broken = BTreeSet::from([cid]);
+        let inputs = CasesInputs {
+            instances: vec![InstanceCases {
+                instance: String::from("acme"),
+                world: &w,
+                visible: None,
+                viewer_seat: None,
+                stuck: None,
+                gate_broken: Some(&broken),
+                vocab: InstanceVocab::default(),
+            }],
+            scope: CasesScope::Single,
+            skipped: Vec::new(),
+            now,
+        };
+        let doc = cases(&inputs, &CasesFilter::default()).unwrap();
+        let val = serde_json::to_value(&doc).unwrap();
+        let row = &val["rows"][0];
+        assert_eq!(row["gateBroken"], json!(true), "{val}");
+        assert!(
+            row["waitingOn"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r != &json!("[gate broken]")),
+            "{val}"
+        );
+        let lay = Layout {
+            width: None,
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let rendered = render::cases(&doc, &[], Toggle::Off, &lay).unwrap();
+        both_ways_cases(&doc, &rendered, now, None, &[]).unwrap();
+        assert!(render::plain(&rendered).contains("[gate broken]"));
+    }
+
+    #[test]
     fn cases_doc_fields_mode_selects_columns_and_json_and_suggests_typos() {
         let (w, now) = world("checked");
         let doc = cases_doc_for(&w, now, &CasesFilter::default());

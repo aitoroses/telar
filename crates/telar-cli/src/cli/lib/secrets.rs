@@ -156,7 +156,7 @@ fn gh_candidates_with(system_paths: &[&str], path_var: Option<&str>) -> Vec<Stri
     }
     if let Some(raw_path) = path_var {
         for dir in env::split_paths(raw_path) {
-            if is_shim_dir(&dir) {
+            if !dir.is_absolute() || is_shim_dir(&dir) {
                 continue;
             }
             if let Some(text) = dir.join("gh").to_str() {
@@ -292,6 +292,23 @@ mod tests {
                 String::from("/custom/bin/gh"),
             ]
         );
+    }
+
+    #[test]
+    fn gh_candidates_skip_empty_and_relative_path_entries() {
+        let candidates = gh_candidates(Some(
+            ":/Users/dev/.local/share/mise/shims::.:./bin:relative/dir:/custom/bin:",
+        ));
+        assert_eq!(
+            candidates,
+            vec![
+                String::from("/opt/homebrew/bin/gh"),
+                String::from("/usr/local/bin/gh"),
+                String::from("/usr/bin/gh"),
+                String::from("/custom/bin/gh"),
+            ]
+        );
+        assert!(candidates.iter().all(|c| Path::new(c).is_absolute()));
     }
 
     #[test]

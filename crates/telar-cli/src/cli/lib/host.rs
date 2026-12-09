@@ -392,7 +392,12 @@ fn observe_awaited_checks(
                 write_observed(opened, &item, &answer)?;
             }
             Err(rec) => {
-                drop(writeln!(err, "{}: {} ({})", rec.code, rec.message, rec.fix));
+                drop(writeln!(
+                    err,
+                    "{}: check {} failed",
+                    super::home::safe_fault_code(&rec.code),
+                    item.check()
+                ));
                 errors.insert(key, rec);
             }
         }

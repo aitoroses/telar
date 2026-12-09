@@ -19,7 +19,7 @@ use telar_core::case::{
     SeatDelivery, SeatMessage,
 };
 use telar_core::protocol::{
-    CaseId, DataMap, ExactJson, FactId, MessageKindName, RoleName, ViewKind, canonicalize_json,
+    CaseId, DataMap, ExactJson, FactId, MessageKindName, RoleName, canonicalize_json,
     data_map_to_value, parse_exact_json, sha256_hex,
 };
 use telar_core::seat::{SeatId, SeatKey, SeatLabels, SeatRecord};
@@ -197,7 +197,6 @@ struct PendingStuckNotice {
     seat_role: String,
     cases: Vec<String>,
     reason: StuckReason,
-    scoped_reason: Option<StuckReason>,
     last_reply: Option<String>,
 }
 
@@ -209,7 +208,6 @@ impl PendingStuckNotice {
             seat_role,
             cases: token.cases().to_vec(),
             reason: token.reason().clone(),
-            scoped_reason: None,
             last_reply,
         }
     }
@@ -221,25 +219,17 @@ impl PendingStuckNotice {
             seat_role: legacy.role,
             cases: legacy.cases,
             reason: legacy.reason,
-            scoped_reason: None,
             last_reply: legacy.last_reply,
         }
     }
 
-    fn to_notice(&self, target: StuckTarget, view: ViewKind) -> StuckNotice {
-        let reason = if view == ViewKind::All {
-            self.reason.clone()
-        } else {
-            self.scoped_reason
-                .clone()
-                .unwrap_or_else(|| self.reason.clone())
-        };
+    fn to_notice(&self, target: StuckTarget) -> StuckNotice {
         StuckNotice {
             episode: self.episode.clone(),
             seat: self.seat.clone(),
             role: self.seat_role.clone(),
             cases: self.cases.clone(),
-            reason,
+            reason: self.reason.clone(),
             last_reply: self.last_reply.clone(),
             target,
         }
@@ -1210,12 +1200,8 @@ fn active_gate_notices(
                     cases: vec![case.id().as_str().to_owned()],
                     reason: StuckReason::GateBroken {
                         check: check.to_owned(),
-                        detail: fault.notice_detail(),
-                    },
-                    scoped_reason: Some(StuckReason::GateBroken {
-                        check: check.to_owned(),
                         detail: fault.scoped_reason().to_owned(),
-                    }),
+                    },
                     last_reply: None,
                 });
         }
@@ -1285,13 +1271,7 @@ fn try_deliver_notice_to_role(
     let Some(case_id) = find_escalation_case(&trail.engine, &role_name, open_cases) else {
         return Ok(None);
     };
-    let view = config
-        .spec
-        .cases()
-        .roles()
-        .get(&role_name)
-        .map_or(ViewKind::Blind, |r| r.kind());
-    let notice = item.to_notice(StuckTarget::Role { role }, view);
+    let notice = item.to_notice(StuckTarget::Role { role });
     if deliver_notice_message(
         (config, home),
         (trail, err),

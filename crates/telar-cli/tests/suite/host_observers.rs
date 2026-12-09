@@ -643,6 +643,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(observed, 0);
+        let leaked: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM facts WHERE payload LIKE '%no pull request has head%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leaked, 0);
         let notices: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM facts WHERE kind = 'message-recorded' AND payload LIKE '%stuck-notice%'",
@@ -724,6 +732,29 @@ mod tests {
 
         h.telar().args(["host", "--once"]).assert().code(0);
         assert_eq!(stuck_lines(&h).len(), 1);
+    }
+
+    #[test]
+    fn an_unreadable_check_errors_report_leaves_status_and_check_working() {
+        let h = HostHarness::new("host-obs-torn-errors");
+        setup_pull_observer(&h);
+        h.telar().args(["host", "--once"]).assert().code(0);
+        let report = h.xdg_state.join("telar/obs-pull/check-errors.json");
+        fs::write(&report, "{").unwrap();
+
+        let out = h.telar().args(["status", "--json"]).assert().code(0);
+        let view = parse_show(&out.get_output().stdout);
+        assert!(view["instances"][0].get("checkErrors").is_none(), "{view}");
+        let note = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+        assert!(note.contains("check-errors.json is unreadable"), "{note}");
+        h.telar().arg("status").assert().code(0);
+
+        let checked = h.telar().arg("check").assert().code(0);
+        let check_note = String::from_utf8(checked.get_output().stderr.clone()).unwrap();
+        assert!(
+            check_note.contains("check-errors.json is unreadable"),
+            "{check_note}"
+        );
     }
 
     const SPENT_INST: &str = concat!(

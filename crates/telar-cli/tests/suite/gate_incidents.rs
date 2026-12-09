@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use assert_cmd::Command;
+    use rusqlite::Connection;
     use serde_json::{Value, json};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -64,6 +65,24 @@ mod tests {
         fn cases_stuck_text(&self) -> String {
             let out = self.telar().args(["cases", "--stuck"]).assert().code(0);
             String::from_utf8(out.get_output().stdout.clone()).unwrap()
+        }
+
+        fn cases_json(&self, args: &[&str]) -> Value {
+            let mut cmd = self.telar();
+            cmd.arg("cases").args(args).arg("--json");
+            let out = cmd.assert().code(0);
+            serde_json::from_slice(&out.get_output().stdout).unwrap()
+        }
+
+        fn trail_payloads(&self) -> String {
+            let conn = Connection::open(self.xdg[1].join("telar/acme/trail.sqlite")).unwrap();
+            let mut stmt = conn.prepare("SELECT payload FROM facts").unwrap();
+            let rows: Vec<String> = stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            rows.join("\n")
         }
 
         fn case_text(&self, cid: &str) -> String {
@@ -288,7 +307,7 @@ mod tests {
             "{}",
             w.wakes()
         );
-        assert_operator_received_notice(&w, "c-000001", "ci.pr-title", "startup_failure");
+        assert_operator_received_notice(&w, "c-000001", "ci.pr-title", "CHECK_ERROR");
         let case_out = w.case_text("c-000001");
         assert!(
             case_out.contains("stuck [gate broken]: gate broken (ci.pr-title"),
@@ -319,7 +338,7 @@ mod tests {
             "{}",
             w.wakes()
         );
-        assert_operator_received_notice(&w, "c-000001", "ci.check-guild", "timed out");
+        assert_operator_received_notice(&w, "c-000001", "ci.check-guild", "CHECK_ERROR");
 
         let status = w.status_json();
         assert_eq!(status["stuck"].as_array().unwrap().len(), 1, "{status}");
@@ -358,10 +377,7 @@ mod tests {
             "{status_json}"
         );
         let show_text = w.seat_show_text("s-000001");
-        assert!(
-            show_text.contains("GITHUB_AUTH_MISSING") && show_text.contains("403"),
-            "{show_text}"
-        );
+        assert!(show_text.contains("GITHUB_AUTH_MISSING"), "{show_text}");
     }
 
     fn build_wake_installation(runner_bin: &Path) -> String {
@@ -433,5 +449,162 @@ mod tests {
         assert_eq!(notices.len(), 1, "{show}");
         let text = notices[0]["text"].as_str().unwrap();
         assert!(text.contains("show/2 wake timeout"), "{text}");
+    }
+
+    fn build_optional_and_conjunctive_installation(runner_bin: &Path) -> String {
+        let bin = runner_bin.display();
+        format!(
+            concat!(
+                "import {{ answer, check, contract, defineClass, defineInstallation, defineObserver, defineRunner, fields, installation, protocol, role, step, t, ObserverError, type StandardSchema }} from \"telar/spec\";\n",
+                "const operator = role(\"operator\", {{ view: \"all\" }});\n",
+                "const ops = defineClass(\"ops\", {{ authorized: [operator] }});\n",
+                "const empty = contract(\"empty\", {{}});\n",
+                "const refInput = contract(\"ref-input\", {{ target: t.string({{ nonEmpty: true }}) }});\n",
+                "const anySchema: StandardSchema<Record<string, unknown>> = {{ \"~standard\": {{ version: 1, vendor: \"acme\", validate: (v) => ({{ value: (v ?? {{}}) as Record<string, unknown> }}) }} }};\n",
+                "const gateObs = defineObserver({{ id: \"acme/observe/gate/1\", params: anySchema, observe: ({{ check: name, args }}) => {{\n",
+                "  const target = String(args[\"target\"] ?? \"\");\n",
+                "  if (name === \"gate.pending\" || target === \"pending\") return {{ ok: null }};\n",
+                "  throw new ObserverError(\"CHECK_ERROR\", `broken ${{name}} ${{target}}`);\n",
+                "}} }});\n",
+                "const runner = defineRunner({{ id: \"acme/runner/stub/1\", options: anySchema,\n",
+                "  wake: (req, p) => {{\n",
+                "    const out = p.process({{ executable: \"{bin}\", args: [\"wake\", req.seat.seat, req.seat.role] }});\n",
+                "    return {{ ref: out.stdout.trim(), state: \"idle\" }};\n",
+                "  }},\n",
+                "  poll: (req, p) => {{ p.process({{ executable: \"{bin}\", args: [\"poll\", req.ref, \"poll\"] }}); return {{ ref: req.ref, state: \"idle\" }}; }},\n",
+                "  end: (_req, _p) => {{}},\n",
+                "}});\n",
+                "const pendingCheck = check(\"gate.pending\", {{ input: refInput, observe: {{ observer: \"acme/observe/gate/1\", params: {{}} }} }});\n",
+                "const brokenCheck = check(\"gate.broken\", {{ input: refInput, observe: {{ observer: \"acme/observe/gate/1\", params: {{}} }} }});\n",
+                "const data = fields({{ target: t.string({{ nonEmpty: true }}) }});\n",
+                "const optWork = protocol(\"opt-work\", {{ data, states: [\"waiting\", \"done\"], start: \"waiting\", final: [\"done\"], steps: [\n",
+                "  step(\"pass\", {{ from: \"waiting\", to: \"done\", needs: [brokenCheck({{ target: data.target }})] }}),\n",
+                "  step(\"cancel\", {{ from: \"waiting\", to: \"done\", optional: true, needs: [answer(operator, empty)] }}),\n",
+                "] }});\n",
+                "const idleOpt = protocol(\"idle-opt\", {{ data: fields({{}}), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [\n",
+                "  step(\"close\", {{ from: \"open\", to: \"done\", optional: true, needs: [answer(operator, empty)] }}),\n",
+                "] }});\n",
+                "const conjWork = protocol(\"conj-work\", {{ data, states: [\"waiting\", \"done\"], start: \"waiting\", final: [\"done\"], steps: [\n",
+                "  step(\"ship\", {{ from: \"waiting\", to: \"done\", needs: [pendingCheck({{ target: data.target }}), brokenCheck({{ target: data.target }})] }}),\n",
+                "] }});\n",
+                "export const acme = defineInstallation({{ name: \"acme\", observers: [gateObs], runners: [runner], capabilities: [\"process\"],\n",
+                "  spec: ({{ name }}: {{ readonly name: string }}) => installation({{ name, roles: [operator], classes: [ops], root: optWork, protocols: [optWork, idleOpt, conjWork],\n",
+                "    roster: {{ seating: {{}}, bindings: {{ operator: {{ by: \"all\" }} }}, caps: {{}}, grants: {{ acme: {{ process: [{{ executable: \"{bin}\", argsPrefix: [] }}] }} }} }} }}) }});\n",
+                "export const {{ declare, call }} = acme;\n",
+            ),
+            bin = bin,
+        )
+    }
+
+    #[test]
+    fn broken_gate_hands_off_with_optional_step_and_keeps_idle_optional_case_live() {
+        let w = GateWorld::new("gate-optional-step");
+        let runner = write_runner_helper(&w);
+        fs::write(
+            w.dir.join("installation.ts"),
+            build_optional_and_conjunctive_installation(&runner),
+        )
+        .unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let cfg = "import { acme } from \"./installation.ts\";\nexport default acme.config({ name: \"acme\", seating: { runner: \"acme/runner/stub/1\", onStuckRole: \"operator\" }, initialCases: [{ kind: \"open\", protocol: \"opt-work\", data: { target: \"broken\" } }, { kind: \"open\", protocol: \"idle-opt\", data: {} }] } as never);\n";
+        fs::write(w.dir.join("telar.config.ts"), cfg).unwrap();
+        w.telar().arg("check").assert().code(0);
+
+        let stderr = w.host_once();
+        assert!(
+            stderr.contains("STUCK_NOTICE target=role:operator") && stderr.contains("c-000001"),
+            "{stderr}"
+        );
+        assert!(
+            w.wakes().contains("wake:operator:s-000001"),
+            "{}",
+            w.wakes()
+        );
+        assert_operator_received_notice(&w, "c-000001", "gate.broken", "CHECK_ERROR");
+        let status = w.status_json();
+        let stuck_ids: Vec<&str> = status["stuck"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["case"].as_str())
+            .collect();
+        assert_eq!(stuck_ids, vec!["c-000001"], "{status}");
+    }
+
+    #[test]
+    fn broken_gate_hands_off_on_mixed_pending_and_broken_conjunctive_step_and_clean_cases_json() {
+        let w = GateWorld::new("gate-conjunctive");
+        let runner = write_runner_helper(&w);
+        fs::write(
+            w.dir.join("installation.ts"),
+            build_optional_and_conjunctive_installation(&runner),
+        )
+        .unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let cfg = "import { acme } from \"./installation.ts\";\nexport default acme.config({ name: \"acme\", seating: { runner: \"acme/runner/stub/1\", onStuckRole: \"operator\" }, initialCases: [{ kind: \"open\", protocol: \"conj-work\", data: { target: \"pr-7\" } }] } as never);\n";
+        fs::write(w.dir.join("telar.config.ts"), cfg).unwrap();
+        w.telar().arg("check").assert().code(0);
+
+        let stderr = w.host_once();
+        assert!(
+            stderr.contains("STUCK_NOTICE target=role:operator") && stderr.contains("c-000001"),
+            "{stderr}"
+        );
+        assert_operator_received_notice(&w, "c-000001", "gate.broken", "CHECK_ERROR");
+
+        let all_cases = w.cases_json(&[]);
+        let stuck_cases = w.cases_json(&["--stuck"]);
+        assert_eq!(all_cases["rows"][0]["waitingOn"], json!([]), "{all_cases}");
+        assert_eq!(
+            all_cases["rows"][0]["gateBroken"],
+            json!(true),
+            "{all_cases}"
+        );
+        assert_eq!(
+            stuck_cases["rows"][0]["waitingOn"],
+            json!([]),
+            "{stuck_cases}"
+        );
+        assert_eq!(
+            stuck_cases["rows"][0]["gateBroken"],
+            json!(true),
+            "{stuck_cases}"
+        );
+        assert!(w.cases_stuck_text().contains("[gate broken]"));
+    }
+
+    #[test]
+    fn gate_notice_never_persists_or_logs_raw_observer_diagnostics() {
+        let w = GateWorld::new("gate-safe-sentinel");
+        let err_sentinel = "SENSITIVE_ERR_CRED_9f3a";
+        let unobs_sentinel = "SENSITIVE_UNOBS_CRED_7c2e";
+        let obs = format!(
+            "({{ args }}) => {{ if (args[\"target\"] === \"err\") throw new ObserverError(\"OBSERVER_ERROR\", \"leaked {err_sentinel}\"); return {{ ok: null, unobservable: \"leaked {unobs_sentinel}\" }}; }}"
+        );
+        setup_gate_case(&w, "gate.secret", &obs, &["err", "unobs"]);
+
+        let stderr = w.host_once();
+        assert!(
+            stderr.contains("STUCK_NOTICE target=role:operator"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(err_sentinel), "{stderr}");
+        assert!(!stderr.contains(unobs_sentinel), "{stderr}");
+
+        let payloads = w.trail_payloads();
+        assert!(!payloads.contains(err_sentinel), "{payloads}");
+        assert!(!payloads.contains(unobs_sentinel), "{payloads}");
+        assert!(payloads.contains("OBSERVER_ERROR"), "{payloads}");
+        assert!(payloads.contains("unobservable"), "{payloads}");
+
+        let stored = w.stuck_notices_raw();
+        assert!(!stored.contains(err_sentinel), "{stored}");
+        assert!(!stored.contains(unobs_sentinel), "{stored}");
     }
 }

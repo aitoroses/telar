@@ -102,27 +102,28 @@ impl GateFault {
         }
     }
 
-    pub(super) const fn scoped_reason(&self) -> &str {
+    pub(super) fn scoped_reason(&self) -> &str {
         match self {
             Self::Unobservable(_) => "unobservable",
-            Self::Error(e) => e.code.as_str(),
+            Self::Error(e) => safe_fault_code(&e.code),
         }
-    }
-
-    pub(super) fn notice_detail(&self) -> String {
-        self.host_reason()
-            .replace(['\n', '\r'], " ")
-            .chars()
-            .take(400)
-            .collect()
     }
 
     pub(super) fn fingerprint_input(&self) -> String {
         match self {
             Self::Unobservable(u) => format!("unobservable|{}", u.why),
-            Self::Error(e) => format!("error|{}|{}", e.code, e.message),
+            Self::Error(e) => format!("error|{}", safe_fault_code(&e.code)),
         }
     }
+}
+
+pub(super) fn safe_fault_code(code: &str) -> &str {
+    let valid = !code.is_empty()
+        && code.len() <= 64
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if valid { code } else { "OBSERVER_ERROR" }
 }
 
 pub(super) type GateFaultMap = BTreeMap<String, GateFault>;
