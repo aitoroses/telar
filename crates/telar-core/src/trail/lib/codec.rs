@@ -127,12 +127,11 @@ pub(super) fn parse_open_origin(
         }
         "child-effect" => {
             o.allow(&["kind", "parent_case_id", "parent_step"])?;
-            let pid = o.id("parent_case_id", CaseId::new)?;
-            if parent != Some(&pid) {
-                return Err(malformed(o.1, "child-effect origin must match parent"));
+            if parent.is_none() {
+                return Err(malformed(o.1, "child-effect origin requires a parent"));
             }
             Ok(OpenOrigin::ChildEffect {
-                parent_case_id: pid,
+                parent_case_id: o.id("parent_case_id", CaseId::new)?,
                 parent_step: o.id("parent_step", StepName::new)?,
             })
         }

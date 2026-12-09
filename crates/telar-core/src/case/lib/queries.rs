@@ -3,6 +3,7 @@ use super::admission::{
     Candidate, admit_seated, admit_unseated, message_kinds, role_labels, step_seat_label,
 };
 use super::delivery::{AckStatus, RecordedMessage};
+use super::effects::step_open_child_blocked;
 use super::engine_commit::{BoundOutcome, bound_outcome};
 use super::engine_ops::{answer_debts, variant_step};
 use super::needs::{
@@ -485,7 +486,11 @@ fn child_can_move(
     proto
         .steps
         .iter()
-        .filter(|s| s.from == rec.snapshot.state && !step_bound_blocked(rec, s))
+        .filter(|s| {
+            s.from == rec.snapshot.state
+                && !step_bound_blocked(rec, s)
+                && !step_open_child_blocked(tables, (&rec.snapshot.id, s), validators)
+        })
         .any(|step| {
             let seams: Seams<'_> = (validators, &mut *evaluators);
             let Some(computed) = std_computed_unless_ruled_out(seams, spec, rec, step) else {
@@ -512,7 +517,11 @@ fn cases_can_move(
     proto
         .steps
         .iter()
-        .filter(|s| s.from == rec.snapshot.state && !step_bound_blocked(rec, s))
+        .filter(|s| {
+            s.from == rec.snapshot.state
+                && !step_bound_blocked(rec, s)
+                && !step_open_child_blocked(tables, (&rec.snapshot.id, s), validators)
+        })
         .any(|step| {
             let seams: Seams<'_> = (validators, &mut *evaluators);
             let Some(computed) = std_computed_unless_ruled_out(seams, spec, rec, step) else {
@@ -770,6 +779,7 @@ fn step_reachable_for_debt(
     eval: &mut PeerEval<'_>,
 ) -> bool {
     !bound_spent(step, rec)
+        && !step_open_child_blocked(world, (&rec.snapshot.id, step), eval.validators())
         && step
             .needs
             .iter()

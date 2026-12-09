@@ -912,6 +912,7 @@
           "properties": {
             "kind": { "const": "open-child" },
             "protocol": { "$ref": "#/$defs/identifier" },
+            "under": { "$ref": "#/$defs/identifier" },
             "forRole": { "$ref": "#/$defs/identifier" },
             "seatScopeFromField": { "type": "string", "minLength": 1 },
             "dataMap": {

@@ -116,6 +116,7 @@ export type Effect =
   | {
       readonly kind: "open-child-effect";
       readonly protocol: ProtocolTarget;
+      readonly under?: ProtocolTarget;
       readonly forRole: AnyRole;
       readonly seatScopeFrom?: string;
       readonly data: Rec<unknown>;
@@ -507,6 +508,7 @@ export function append<E>(target: FieldRef<string, readonly E[]>, item: RecordIn
 export function openChild(
   target: ProtocolTarget,
   opts: {
+    readonly under?: ProtocolTarget | undefined;
     readonly for: AnyRole;
     readonly seatScopeFrom?: string | FieldRef | undefined;
     readonly data: Rec<unknown>;
@@ -521,6 +523,7 @@ export function openChild(
   return Object.freeze({
     kind: "open-child-effect",
     protocol: target,
+    ...(opts.under !== undefined ? { under: opts.under } : {}),
     forRole: opts.for,
     ...(scopeField !== undefined ? { seatScopeFrom: scopeField } : {}),
     data: opts.data,

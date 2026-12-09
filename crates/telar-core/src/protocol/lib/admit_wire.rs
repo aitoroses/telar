@@ -491,6 +491,8 @@ enum RawEffect {
     },
     OpenChild {
         protocol: ProtocolName,
+        #[serde(default)]
+        under: Option<ProtocolName>,
         for_role: RoleName,
         seat_scope_from_field: Option<String>,
         #[serde(rename = "dataMap")]
@@ -1393,11 +1395,13 @@ fn convert_effect(
         } => convert_record_data(mode, target_field, from_answer_field, exact_eff, epath),
         RawEffect::OpenChild {
             protocol,
+            under,
             for_role,
             seat_scope_from_field,
             ..
         } => Ok(EffectSpec::OpenChild {
             protocol,
+            under,
             for_role,
             seat_scope_from_field,
             data_map: parse_arg_map(exact_eff, "dataMap", epath)?,

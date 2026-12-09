@@ -391,6 +391,7 @@ pub enum EffectSpec {
     },
     OpenChild {
         protocol: ProtocolName,
+        under: Option<ProtocolName>,
         for_role: RoleName,
         seat_scope_from_field: Option<String>,
         data_map: BTreeMap<String, ArgValue>,

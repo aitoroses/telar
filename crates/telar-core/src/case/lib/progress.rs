@@ -1,6 +1,7 @@
 use super::acks::ack_deadline;
 use super::computed::eval_std_computed;
 use super::delivery::AckStatus;
+use super::effects::step_open_child_blocked;
 use super::needs::{PeerEval, slot_occupancy};
 use super::queries::{Listing, OpenDebt, compute_case_debts};
 use super::steps::step_bound_blocked;
@@ -243,7 +244,9 @@ fn nearest_step_missing(
     }
     let mut best: Option<StepCandidate> = None;
     for step in outgoing {
-        if step_bound_blocked(rec, step) {
+        if step_bound_blocked(rec, step)
+            || step_open_child_blocked((artifacts, table), (&rec.snapshot.id, step), validators)
+        {
             continue;
         }
         let Some(candidate) = step_missing_candidate(
