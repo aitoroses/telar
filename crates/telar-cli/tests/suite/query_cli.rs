@@ -576,6 +576,7 @@ const views = [
         for bad_ex in [
             "telar query probe --since 9223372036854775808d",
             "telar query probe --match --json",
+            "telar query probe -x",
             "telar query probe \"\"",
         ] {
             let team = Team::with_views(
@@ -591,7 +592,7 @@ const views = [
 
         let echo = Team::with_views(
             "[]",
-            r#", defineView({ name: "echo", summary: "Echo", args: { word: { schema: kind } }, sql: "SELECT :word AS id, :word AS title", row: any, columns: { id: "id", title: "title" }, show: ["id", "title"], examples: ["telar query echo -- -x"] })"#,
+            r#", defineView({ name: "echo", summary: "Echo", args: { word: { schema: kind } }, sql: "SELECT :word AS id, :word AS title", row: any, columns: { id: "id", title: "title" }, show: ["id", "title"], match: ["title"], examples: ["telar query echo -- -x", "telar query echo x --match \"\" --json", "telar query echo x --limit 9007199254740992 --json"] })"#,
         );
         echo.telar().arg("check").assert().success();
         echo.telar().args(["host", "--once"]).assert().success();

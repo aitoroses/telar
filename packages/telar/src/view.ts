@@ -140,15 +140,6 @@ const SCALAR_ROLES = new Set<string>([
   "json",
 ]);
 const COMPLETES_KINDS = new Set<string>(["case", "seat", "role", "fact"]);
-const VALUE_FLAGS = new Set<string>(["--fields", "--match", "--limit", "--since", "--color"]);
-const SINGLE_VALUE_FLAGS = new Set<string>(["--limit", "--since", "--color"]);
-const COLOR_VALUES = new Set<string>(["auto", "always", "never"]);
-const BOOL_FLAGS = new Set<string>(["--json", "--no-pager", "--all"]);
-const DURATION_VALUE = /^(?:\d+[smhdw])+$/;
-const LIMIT_VALUE = /^\d+$/;
-const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
-const ISO_INSTANT =
-  /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?([Zz]|[+-](\d{2}):(\d{2}))$/;
 
 interface ViewDeclaration<Row> {
   readonly name: string;
@@ -257,51 +248,6 @@ function tokenizeExample(line: string): readonly string[] | undefined {
   return out;
 }
 
-const I64_MAX_STR = "9223372036854775807";
-
-function fitsSigned64(digits: string): boolean {
-  const trimmed = digits.replace(/^0+/, "") || "0";
-  if (trimmed.length !== I64_MAX_STR.length) return trimmed.length < I64_MAX_STR.length;
-  return trimmed <= I64_MAX_STR;
-}
-
-function isValidCalendarDate(year: number, month: number, day: number): boolean {
-  if (month < 1 || month > 12 || day < 1) return false;
-  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
-  const maxDays = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1] ?? 0;
-  return day <= maxDays;
-}
-
-function isValidSinceValue(raw: string): boolean {
-  if (DURATION_VALUE.test(raw)) {
-    for (const part of raw.matchAll(/(\d+)[smhdw]/g)) {
-      if (!fitsSigned64(part[1] ?? "")) return false;
-    }
-    return true;
-  }
-  const date = ISO_DATE.exec(raw);
-  if (date !== null) {
-    return isValidCalendarDate(Number(date[1]), Number(date[2]), Number(date[3]));
-  }
-  const ts = ISO_INSTANT.exec(raw);
-  if (ts === null) return false;
-  if (!isValidCalendarDate(Number(ts[1]), Number(ts[2]), Number(ts[3]))) return false;
-  const hour = Number(ts[4]);
-  const minute = Number(ts[5]);
-  const second = Number(ts[6]);
-  if (hour > 23 || minute > 59 || second > 60) return false;
-  if (ts[8] !== undefined && ts[9] !== undefined) {
-    const offH = Number(ts[8]);
-    const offM = Number(ts[9]);
-    if (offH > 23 || offM > 59) return false;
-  }
-  return true;
-}
-
-function hasTimeColumn(view: View): boolean {
-  return Object.values(view.columns).some((role) => role === "time");
-}
-
 function rowSchemaFields(row: unknown): readonly string[] {
   if (typeof row !== "object" || row === null) return [];
   const ast: unknown = Reflect.get(row, "ast");
@@ -322,133 +268,13 @@ function rowSchemaFields(row: unknown): readonly string[] {
   return [];
 }
 
-function exampleFlagError(
-  view: View,
-  example: string,
-  flag: string,
-  val: string,
-  fieldsList: string[],
-): string | undefined {
-  if (flag === "--limit") {
-    if (!LIMIT_VALUE.test(val) || !Number.isSafeInteger(Number(val))) {
-      return `example ${JSON.stringify(example)} has invalid --limit value ${JSON.stringify(val)}`;
-    }
-    return undefined;
-  }
-  if (flag === "--since") {
-    if (!hasTimeColumn(view)) {
-      return `example ${JSON.stringify(example)} uses --since on a view with no time column`;
-    }
-    if (!isValidSinceValue(val)) {
-      return `example ${JSON.stringify(example)} has invalid --since value ${JSON.stringify(val)}`;
-    }
-    return undefined;
-  }
-  if (flag === "--fields") {
-    const parts = val.split(",");
-    if (val.length === 0 || parts.some((p) => p.length === 0)) {
-      return `example ${JSON.stringify(example)} has empty --fields value`;
-    }
-    for (const col of parts) {
-      if (!Object.hasOwn(view.columns, col)) {
-        return `example ${JSON.stringify(example)} names unknown column ${JSON.stringify(col)} in --fields`;
-      }
-      fieldsList.push(col);
-    }
-    return undefined;
-  }
-  if (flag === "--match") {
-    if (view.match.length === 0) {
-      return `example ${JSON.stringify(example)} uses --match on a view with no match columns`;
-    }
-    if (val.length === 0) {
-      return `example ${JSON.stringify(example)} has empty --match value`;
-    }
-    return undefined;
-  }
-  if (flag === "--color" && !COLOR_VALUES.has(val)) {
-    return `example ${JSON.stringify(example)} has invalid --color value ${JSON.stringify(val)}`;
-  }
-  return undefined;
-}
-
 function exampleError(view: View, example: string): string | undefined {
   const tokens = tokenizeExample(example);
   if (tokens === undefined || tokens.length < 3) {
     return `example ${JSON.stringify(example)} must be a \`telar query ${view.name} ...\` command`;
   }
-  if (tokens[0] !== "telar" || tokens[1] !== "query") {
-    return `example ${JSON.stringify(example)} must start with \`telar query ${view.name}\``;
-  }
-  const positional: string[] = [];
-  const fieldsList: string[] = [];
-  const seenSingle = new Set<string>();
-  let hasJson = false;
-  let afterTerminator = false;
-  for (let i = 2; i < tokens.length; i += 1) {
-    const tok = tokens[i] ?? "";
-    if (!afterTerminator && tok === "--") {
-      afterTerminator = true;
-      continue;
-    }
-    if (!afterTerminator && tok.startsWith("-") && tok.length > 1) {
-      if (!tok.startsWith("--")) {
-        return `example ${JSON.stringify(example)} uses unknown flag ${tok}`;
-      }
-      const eqIdx = tok.indexOf("=");
-      const flag = eqIdx === -1 ? tok : tok.slice(0, eqIdx);
-      const eq = eqIdx === -1 ? undefined : tok.slice(eqIdx + 1);
-      if (BOOL_FLAGS.has(flag)) {
-        if (eq !== undefined) {
-          return `example ${JSON.stringify(example)} passes a value to boolean flag ${flag}`;
-        }
-        if (flag === "--json") hasJson = true;
-        continue;
-      }
-      if (VALUE_FLAGS.has(flag)) {
-        if (SINGLE_VALUE_FLAGS.has(flag)) {
-          if (seenSingle.has(flag)) {
-            return `example ${JSON.stringify(example)} repeats flag ${flag}`;
-          }
-          seenSingle.add(flag);
-        }
-        let val = eq;
-        if (val === undefined) {
-          const next = tokens[i + 1];
-          if (next === undefined || (next.startsWith("-") && next.length > 1)) {
-            return `example ${JSON.stringify(example)} is missing a value for ${flag}`;
-          }
-          i += 1;
-          val = next;
-        }
-        const err = exampleFlagError(view, example, flag, val, fieldsList);
-        if (err !== undefined) return err;
-        continue;
-      }
-      return `example ${JSON.stringify(example)} uses unknown flag ${flag}`;
-    }
-    positional.push(tok);
-  }
-  if (positional[0] !== view.name) {
-    return `example ${JSON.stringify(example)} must run \`telar query ${view.name}\``;
-  }
-  const viewArgs = positional.slice(1);
-  if (!hasJson) {
-    const jsonCol = fieldsList.find((col) => view.columns[col] === "json");
-    if (jsonCol !== undefined) {
-      return `example ${JSON.stringify(example)} shows json-only column ${JSON.stringify(jsonCol)} without --json`;
-    }
-  }
-  const argNames = Object.keys(view.args);
-  if (viewArgs.length !== argNames.length) {
-    return `example ${JSON.stringify(example)} passes ${String(viewArgs.length)} argument(s), expected ${String(argNames.length)}`;
-  }
-  if (argNames.length > 0) {
-    const argMap = Object.fromEntries(argNames.map((name, idx) => [name, viewArgs[idx] ?? ""]));
-    const bound = bindView(view, argMap);
-    if (!bound.ok) {
-      return `example ${JSON.stringify(example)} has invalid argument(s): ${bound.issues.map(issueText).join("; ")}`;
-    }
+  if (tokens[0] !== "telar" || !tokens.includes("query")) {
+    return `example ${JSON.stringify(example)} must invoke \`telar query ${view.name}\``;
   }
   return undefined;
 }

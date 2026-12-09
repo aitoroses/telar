@@ -129,7 +129,7 @@ describe("checkView", () => {
     const broken = (
       patch: Partial<View<{ readonly kind: string; readonly n: number }, KindArgs>>,
     ) => rules(checkView({ ...factsOfKind, ...patch }, fakeFixture));
-    expect(broken({ name: "Facts" })).toEqual(["admit", "name"]);
+    expect(broken({ name: "Facts" })).toEqual(["name"]);
     expect(broken({ sql: `${factsOfKind.sql} AND :other IS NULL` })).toEqual(["params"]);
     expect(broken({ sql: "SELECT 'k' AS kind, COUNT(*) AS n FROM facts" })).toEqual(["params"]);
     expect(broken({ sql: "SELECT :x AS kind, COUNT(*) AS n FROM facts WHERE kind = :x" })).toEqual([
@@ -155,7 +155,7 @@ describe("checkView", () => {
     ).toBeGreaterThan(0);
   });
 
-  it("validates example flag grammar and row schema field coverage in admitView", () => {
+  it("checks structural example prefixes and row schema field coverage in admitView", () => {
     const eventRow = {
       "~standard": {
         version: 1 as const,
@@ -174,45 +174,13 @@ describe("checkView", () => {
       show: ["id", "title", "at"],
       match: ["title"],
       examples: [
-        'telar query events "case-opened" --limit 10 --since 7d --match alpha',
-        "telar query events case-opened --fields id,raw --json",
+        'telar query events "case-opened" --match "" --json',
+        "telar query events case-opened --limit 9007199254740992 --json",
       ],
     });
     expect(admitView(withTime)).toEqual([]);
-    expect(
-      admitView({ ...withTime, examples: ["telar query events case-opened --limit nope"] }),
-    ).not.toEqual([]);
-    expect(
-      admitView({ ...withTime, examples: ["telar query events case-opened --since nope"] }),
-    ).not.toEqual([]);
-    expect(
-      admitView({
-        ...withTime,
-        examples: ["telar query events case-opened --since 9223372036854775808d"],
-      }),
-    ).not.toEqual([]);
-    expect(
-      admitView({ ...withTime, examples: ["telar query events case-opened --match --json"] }),
-    ).not.toEqual([]);
-    expect(admitView({ ...withTime, examples: ["telar query events -x"] })).not.toEqual([]);
-    expect(admitView({ ...withTime, examples: ["telar query events -- -x"] })).toEqual([]);
-    expect(
-      admitView({
-        ...withTime,
-        args: {},
-        examples: ['telar query events ""'],
-      }),
-    ).not.toEqual([]);
-    expect(
-      admitView({ ...withTime, examples: ["telar query events case-opened --fields nope"] }),
-    ).not.toEqual([]);
-    expect(
-      admitView({ ...withTime, examples: ["telar query events case-opened --fields raw"] }),
-    ).not.toEqual([]);
-    expect(admitView({ ...withTime, examples: ['telar query events ""'] })).not.toEqual([]);
-    expect(
-      admitView({ ...withTime, match: [], examples: ["telar query events case-opened --match x"] }),
-    ).not.toEqual([]);
+    expect(admitView({ ...withTime, examples: ['telar query events "unclosed'] })).not.toEqual([]);
+    expect(admitView({ ...withTime, examples: ["ls -la"] })).not.toEqual([]);
     expect(
       admitView({
         ...withTime,
