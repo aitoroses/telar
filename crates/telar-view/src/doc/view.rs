@@ -158,26 +158,43 @@ impl ViewDoc {
     ];
 
     #[must_use]
-    pub fn cmd_prefix(&self) -> String {
+    pub fn cmd_with_options(&self, options: &[&str]) -> String {
         if !self.positional_args.is_empty() || self.args.is_empty() {
-            return format_view_cmd(&self.view, &self.positional_args);
+            return format_view_cmd(&self.view, options, &self.positional_args);
         }
         let fallback: Vec<String> = self.args.values().cloned().collect();
-        format_view_cmd(&self.view, &fallback)
+        format_view_cmd(&self.view, options, &fallback)
     }
 
     #[must_use]
     pub fn escape_cmd(&self) -> String {
-        format!("{} --json", self.cmd_prefix())
+        self.cmd_with_options(&["--json"])
     }
 }
 
 #[must_use]
-pub fn format_view_cmd(view: &str, positional_args: &[String]) -> String {
+pub fn format_view_cmd(view: &str, options: &[&str], positional_args: &[String]) -> String {
     let mut out = format!("telar query {view}");
-    for arg in positional_args {
-        out.push(' ');
-        out.push_str(&format_arg(arg));
+    let needs_terminator = positional_args.iter().any(|arg| arg.starts_with('-'));
+    if needs_terminator {
+        for opt in options {
+            out.push(' ');
+            out.push_str(&format_arg(opt));
+        }
+        out.push_str(" --");
+        for arg in positional_args {
+            out.push(' ');
+            out.push_str(&format_arg(arg));
+        }
+    } else {
+        for arg in positional_args {
+            out.push(' ');
+            out.push_str(&format_arg(arg));
+        }
+        for opt in options {
+            out.push(' ');
+            out.push_str(&format_arg(opt));
+        }
     }
     out
 }
@@ -185,7 +202,8 @@ pub fn format_view_cmd(view: &str, positional_args: &[String]) -> String {
 fn format_arg(raw: &str) -> String {
     let safe = !raw.is_empty()
         && raw.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b'+')
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b'+' | b',')
         });
     if safe {
         raw.to_owned()

@@ -186,6 +186,24 @@ describe("checkView", () => {
       admitView({ ...withTime, examples: ["telar query events case-opened --since nope"] }),
     ).not.toEqual([]);
     expect(
+      admitView({
+        ...withTime,
+        examples: ["telar query events case-opened --since 9223372036854775808d"],
+      }),
+    ).not.toEqual([]);
+    expect(
+      admitView({ ...withTime, examples: ["telar query events case-opened --match --json"] }),
+    ).not.toEqual([]);
+    expect(admitView({ ...withTime, examples: ["telar query events -x"] })).not.toEqual([]);
+    expect(admitView({ ...withTime, examples: ["telar query events -- -x"] })).toEqual([]);
+    expect(
+      admitView({
+        ...withTime,
+        args: {},
+        examples: ['telar query events ""'],
+      }),
+    ).not.toEqual([]);
+    expect(
       admitView({ ...withTime, examples: ["telar query events case-opened --fields nope"] }),
     ).not.toEqual([]);
     expect(

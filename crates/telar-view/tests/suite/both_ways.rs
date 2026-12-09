@@ -1325,4 +1325,42 @@ mod tests {
         .unwrap_err();
         assert_eq!(since_err.fix, "telar query decisions c-000001 --since 1d");
     }
+
+    #[test]
+    fn leading_dash_positional_puts_options_before_double_dash() {
+        let now = TimestampMs::new(1_796_800_000_000);
+        let mut inputs = parameterized_view_inputs(now);
+        inputs.args = BTreeMap::from([(String::from("case"), String::from("-x"))]);
+        let doc = view(
+            &inputs,
+            &ViewFilter {
+                fields: vec![String::from("id"), String::from("body")],
+                ..ViewFilter::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(doc.escape_cmd(), "telar query decisions --json -- -x");
+        assert_eq!(
+            doc.cmd_with_options(&["--fields", "raw", "--json"]),
+            "telar query decisions --fields raw --json -- -x"
+        );
+        let field_err = view(
+            &inputs,
+            &ViewFilter {
+                fields: vec![String::from("bdy")],
+                ..ViewFilter::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(field_err.fix, "telar query decisions --fields body -- -x");
+        let since_err = view(
+            &inputs,
+            &ViewFilter {
+                since: Some(String::from("bad")),
+                ..ViewFilter::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(since_err.fix, "telar query decisions --since 1d -- -x");
+    }
 }

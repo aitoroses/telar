@@ -4,11 +4,10 @@ use super::configuration::{
 };
 use super::installation::{evaluate_locked_config_in, verified_installation_in};
 use super::js_transport::JsTransport;
-use super::query::{RowMaps, admit_views_with_installation, decode_row_maps};
+use super::query::{RowMaps, admit_views_for_check, decode_row_maps, parse_view_example};
 use super::read_model::{Now, select_with_read_model};
 use super::refusal::cli_refusal;
 use super::{Streams, default_evaluators, default_validators, report_outcome, write_issues};
-use core::mem;
 use core::num::NonZero;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use serde::Deserialize;
@@ -261,7 +260,7 @@ fn verify_decoded_rows(
 }
 
 fn load_runnable_views(transport: &mut JsTransport) -> Result<Vec<RunnableView>, Refusal> {
-    let declared = admit_views_with_installation(transport)?;
+    let declared = admit_views_for_check(transport)?;
     let mut out = Vec::new();
     for meta in declared {
         let pos_args = default_view_args(&meta)?;
@@ -324,88 +323,7 @@ fn default_view_args(meta: &ViewMeta) -> Result<Vec<String>, Refusal> {
             format!("Add an example starting with `telar query {}`.", meta.name),
         ));
     };
-    let Some(tokens) = tokenize_example(example) else {
-        return Err(cli_refusal(
-            "INVALID_VIEW",
-            format!(
-                "view {} example {example:?} has an unclosed quote",
-                meta.name
-            ),
-            format!("Fix examples[0] on view {}.", meta.name),
-        ));
-    };
-    let prefix_ok = tokens.len() >= 3
-        && tokens.first().map(String::as_str) == Some("telar")
-        && tokens.get(1).map(String::as_str) == Some("query")
-        && tokens.get(2).map(String::as_str) == Some(meta.name.as_str());
-    let args = if prefix_ok {
-        extract_positional_args(tokens.get(3..).unwrap_or(&[]))
-    } else {
-        Vec::new()
-    };
-    if !prefix_ok || args.len() != meta.args.len() {
-        return Err(cli_refusal(
-            "INVALID_VIEW",
-            format!(
-                "view {} example {example:?} does not supply {} argument(s) for telar test",
-                meta.name,
-                meta.args.len()
-            ),
-            format!("Fix examples[0] on view {}.", meta.name),
-        ));
-    }
-    Ok(args)
-}
-
-fn tokenize_example(line: &str) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    for ch in line.chars() {
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
-            } else {
-                cur.push(ch);
-            }
-        } else if ch == '\'' || ch == '"' {
-            quote = Some(ch);
-        } else if ch.is_whitespace() {
-            if !cur.is_empty() {
-                out.push(mem::take(&mut cur));
-            }
-        } else {
-            cur.push(ch);
-        }
-    }
-    if quote.is_some() {
-        return None;
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    Some(out)
-}
-
-fn extract_positional_args(tokens: &[String]) -> Vec<String> {
-    let mut args = Vec::new();
-    let mut skip_next = false;
-    for tok in tokens {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        if tok.starts_with("--") {
-            let needs_val = matches!(
-                tok.as_str(),
-                "--fields" | "--match" | "--limit" | "--since" | "--color"
-            );
-            skip_next = needs_val && !tok.contains('=');
-            continue;
-        }
-        args.push(tok.clone());
-    }
-    args
+    parse_view_example(meta, example)
 }
 
 pub(super) fn load_tests(dir: &Path) -> Result<LoadedTests, Refusal> {

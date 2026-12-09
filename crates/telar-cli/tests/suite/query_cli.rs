@@ -558,5 +558,56 @@ const views = [
         );
         let (code, out, err) = telar_test(&quoted);
         assert_eq!(code, 0, "{out}{err}");
+
+        let zero_row_missing = Team::with_views(
+            "[]",
+            r#", defineView({ name: "zero-leak", summary: "Zero rows missing role", sql: "SELECT 'x' AS id, 1 AS extra WHERE 0", row: any, columns: { id: "id" }, show: ["id"] })"#,
+        );
+        let (code, out, err) = telar_test(&zero_row_missing);
+        assert_eq!(code, 1, "{out}{err}");
+        assert!(
+            out.contains("MISSING_COLUMN_ROLE") && out.contains("extra"),
+            "{out}{err}"
+        );
+    }
+
+    #[test]
+    fn check_rejects_overflowing_since_and_flag_as_match_and_dash_fix_runs_cleanly() {
+        for bad_ex in [
+            "telar query probe --since 9223372036854775808d",
+            "telar query probe --match --json",
+            "telar query probe \"\"",
+        ] {
+            let team = Team::with_views(
+                "[]",
+                &format!(
+                    r#", defineView({{ name: "probe", summary: "Probe", sql: "SELECT 'x' AS id, 't' AS title, 0 AS at", row: any, columns: {{ id: "id", title: "title", at: "time" }}, show: ["id", "title", "at"], match: ["title"], examples: [{bad_ex:?}] }})"#
+                ),
+            );
+            let out = team.telar().arg("check").assert().code(1);
+            let err = parse_refusal(&out.get_output().stdout);
+            assert_eq!(err["code"], "INVALID_VIEW", "{bad_ex}: {err}");
+        }
+
+        let echo = Team::with_views(
+            "[]",
+            r#", defineView({ name: "echo", summary: "Echo", args: { word: { schema: kind } }, sql: "SELECT :word AS id, :word AS title", row: any, columns: { id: "id", title: "title" }, show: ["id", "title"], examples: ["telar query echo -- -x"] })"#,
+        );
+        echo.telar().arg("check").assert().success();
+        echo.telar().args(["host", "--once"]).assert().success();
+        let bad_field = echo
+            .telar()
+            .args(["query", "--fields", "titlez", "echo", "--", "-x"])
+            .assert()
+            .code(1);
+        let err = parse_refusal(&bad_field.get_output().stdout);
+        assert_eq!(err["fix"], "telar query echo --fields title -- -x");
+        let rerun = echo
+            .telar()
+            .args(["query", "echo", "--fields", "title", "--", "-x"])
+            .assert()
+            .success();
+        let text = String::from_utf8(rerun.get_output().stdout.clone()).unwrap();
+        assert!(text.contains("-x"), "{text}");
     }
 }

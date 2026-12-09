@@ -1,5 +1,5 @@
 use super::Streams;
-use super::args::Format;
+use super::args::{Cli, Format, Verb};
 use super::case_view::{PagerMode, emit_paged, layout, now};
 use super::configuration::installation_call_with;
 use super::context::{Context, authorize_cross_instance};
@@ -11,6 +11,8 @@ use super::js_transport::JsTransport;
 use super::read_model::{Now, select_with_read_model};
 use super::refusal::{cli_refusal, render_refusal};
 use super::release::CachePolicy;
+use clap::Parser;
+use core::mem;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -18,6 +20,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use telar_core::case::Refusal;
 use telar_core::seat::{Principal, SeatId};
+use telar_core::world::TimestampMs;
 use telar_powers::files::FilesError;
 use telar_powers::process::{CallDeadline, ExitCode};
 use telar_scenario::plugin::{PluginTransport, StdioFrame};
@@ -186,6 +189,7 @@ pub(super) fn admit_views_for_check(transport: &mut JsTransport) -> Result<Vec<V
     if !reply.sqls.is_empty() {
         check_view_sql_columns(&reply.views, &reply.sqls)?;
     }
+    check_view_examples_bind(transport, &reply.views)?;
     Ok(reply.views)
 }
 
@@ -215,8 +219,140 @@ fn admit_views_reply(transport: &mut JsTransport) -> Result<Option<ViewsReply>, 
     }
     for meta in &reply.views {
         admit_view_meta(meta)?;
+        for example in &meta.examples {
+            parse_view_example(meta, example)?;
+        }
     }
     Ok(Some(reply))
+}
+
+fn check_view_examples_bind(
+    transport: &mut JsTransport,
+    views: &[ViewMeta],
+) -> Result<(), Refusal> {
+    for meta in views {
+        if meta.args.is_empty() {
+            continue;
+        }
+        for example in &meta.examples {
+            let pos_args = parse_view_example(meta, example)?;
+            let raw = installation_call_with(
+                transport,
+                "install:query",
+                json!({ "name": meta.name, "args": pos_args }),
+            )
+            .map_err(|msg| {
+                cli_refusal(
+                    "INVALID_VIEW",
+                    format!("view {} example {example:?}: {msg}", meta.name),
+                    format!("Fix the example on view {} and run telar check.", meta.name),
+                )
+            })?;
+            let resolved: Resolved = serde_json::from_value(raw).map_err(|err| {
+                cli_refusal(
+                    "INVALID_VIEW",
+                    format!("install:query: {err}"),
+                    "Fix the view declaration and run telar check.",
+                )
+            })?;
+            if let Resolved::Refused { message, fix, .. } = resolved {
+                return Err(cli_refusal(
+                    "INVALID_VIEW",
+                    format!("view {} example {example:?}: {message}", meta.name),
+                    fix,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn parse_view_example(meta: &ViewMeta, example: &str) -> Result<Vec<String>, Refusal> {
+    let invalid = |detail: String| {
+        cli_refusal(
+            "INVALID_VIEW",
+            format!("view {} example {example:?}: {detail}", meta.name),
+            format!("Fix the example on view {} and run telar check.", meta.name),
+        )
+    };
+    let tokens =
+        tokenize_example(example).ok_or_else(|| invalid(String::from("unclosed quote")))?;
+    if tokens.first().map(String::as_str) != Some("telar") {
+        return Err(invalid(format!(
+            "must start with `telar query {}`",
+            meta.name
+        )));
+    }
+    let cli = Cli::try_parse_from(&tokens).map_err(|err| invalid(err.to_string()))?;
+    let Some(Verb::Query { all, query }) = cli.verb else {
+        return Err(invalid(format!("must invoke `telar query {}`", meta.name)));
+    };
+    if query.wants_help() || query.name.as_deref() != Some(meta.name.as_str()) {
+        return Err(invalid(format!("must run view {}", meta.name)));
+    }
+    if query.args.len() != meta.args.len() {
+        return Err(invalid(format!(
+            "passes {} argument(s), expected {}",
+            query.args.len(),
+            meta.args.len()
+        )));
+    }
+    let inputs = ViewInputs {
+        meta: meta.clone(),
+        args: BTreeMap::new(),
+        instances: Vec::new(),
+        multi_instance: all,
+        skipped: Vec::new(),
+        now: TimestampMs::new(1_796_800_000_000),
+    };
+    validate_example_filter(&inputs, &query).map_err(invalid)?;
+    Ok(query.args)
+}
+
+fn validate_example_filter(inputs: &ViewInputs, query: &QueryArgs) -> Result<(), String> {
+    let doc = build::view(inputs, &query.filter()).map_err(|err| err.message)?;
+    if query.format() != Format::Json
+        && let Some(col) = query
+            .fields
+            .iter()
+            .find(|f| doc.columns.get(*f).is_some_and(ColumnRole::is_json))
+    {
+        return Err(format!(
+            "column {col:?} has role \"json\" and requires --json"
+        ));
+    }
+    Ok(())
+}
+
+fn tokenize_example(line: &str) -> Option<Vec<String>> {
+    let (mut out, mut cur, mut has_token, mut quote) = (Vec::new(), String::new(), false, None);
+    for ch in line.chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            has_token = true;
+        } else if ch.is_whitespace() {
+            if has_token {
+                out.push(mem::take(&mut cur));
+                has_token = false;
+            }
+        } else {
+            cur.push(ch);
+            has_token = true;
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if has_token {
+        out.push(cur);
+    }
+    Some(out)
 }
 
 fn check_view_sql_columns(
@@ -387,14 +523,11 @@ fn emit_view_doc<O: Write, E: Write>(
         .iter()
         .find(|f| doc.columns.get(*f).is_some_and(ColumnRole::is_json))
     {
+        let joined = query.fields.join(",");
         return streams.refused(&cli_refusal(
             "JSON_ONLY_COLUMN",
             format!("column {json_col:?} has role \"json\" and cannot be shown in text"),
-            format!(
-                "{} --fields {} --json",
-                doc.cmd_prefix(),
-                query.fields.join(",")
-            ),
+            doc.cmd_with_options(&["--fields", &joined, "--json"]),
         ));
     }
     let lay = layout(&cli_env.terminal, inputs.now);

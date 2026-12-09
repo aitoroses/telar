@@ -232,6 +232,7 @@ function placeholders(template: string): readonly string[] {
 function tokenizeExample(line: string): readonly string[] | undefined {
   const out: string[] = [];
   let cur = "";
+  let hasToken = false;
   let quote: string | undefined;
   for (const ch of line) {
     if (quote !== undefined) {
@@ -239,18 +240,29 @@ function tokenizeExample(line: string): readonly string[] | undefined {
       else cur += ch;
     } else if (ch === "'" || ch === '"') {
       quote = ch;
+      hasToken = true;
     } else if (/\s/.test(ch)) {
-      if (cur.length > 0) {
+      if (hasToken) {
         out.push(cur);
         cur = "";
+        hasToken = false;
       }
     } else {
       cur += ch;
+      hasToken = true;
     }
   }
   if (quote !== undefined) return undefined;
-  if (cur.length > 0) out.push(cur);
+  if (hasToken) out.push(cur);
   return out;
+}
+
+const I64_MAX_STR = "9223372036854775807";
+
+function fitsSigned64(digits: string): boolean {
+  const trimmed = digits.replace(/^0+/, "") || "0";
+  if (trimmed.length !== I64_MAX_STR.length) return trimmed.length < I64_MAX_STR.length;
+  return trimmed <= I64_MAX_STR;
 }
 
 function isValidCalendarDate(year: number, month: number, day: number): boolean {
@@ -261,7 +273,12 @@ function isValidCalendarDate(year: number, month: number, day: number): boolean 
 }
 
 function isValidSinceValue(raw: string): boolean {
-  if (DURATION_VALUE.test(raw)) return true;
+  if (DURATION_VALUE.test(raw)) {
+    for (const part of raw.matchAll(/(\d+)[smhdw]/g)) {
+      if (!fitsSigned64(part[1] ?? "")) return false;
+    }
+    return true;
+  }
   const date = ISO_DATE.exec(raw);
   if (date !== null) {
     return isValidCalendarDate(Number(date[1]), Number(date[2]), Number(date[3]));
@@ -360,16 +377,24 @@ function exampleError(view: View, example: string): string | undefined {
   if (tokens === undefined || tokens.length < 3) {
     return `example ${JSON.stringify(example)} must be a \`telar query ${view.name} ...\` command`;
   }
-  if (tokens[0] !== "telar" || tokens[1] !== "query" || tokens[2] !== view.name) {
+  if (tokens[0] !== "telar" || tokens[1] !== "query") {
     return `example ${JSON.stringify(example)} must start with \`telar query ${view.name}\``;
   }
   const positional: string[] = [];
   const fieldsList: string[] = [];
   const seenSingle = new Set<string>();
   let hasJson = false;
-  for (let i = 3; i < tokens.length; i += 1) {
+  let afterTerminator = false;
+  for (let i = 2; i < tokens.length; i += 1) {
     const tok = tokens[i] ?? "";
-    if (tok.startsWith("--")) {
+    if (!afterTerminator && tok === "--") {
+      afterTerminator = true;
+      continue;
+    }
+    if (!afterTerminator && tok.startsWith("-") && tok.length > 1) {
+      if (!tok.startsWith("--")) {
+        return `example ${JSON.stringify(example)} uses unknown flag ${tok}`;
+      }
       const eqIdx = tok.indexOf("=");
       const flag = eqIdx === -1 ? tok : tok.slice(0, eqIdx);
       const eq = eqIdx === -1 ? undefined : tok.slice(eqIdx + 1);
@@ -389,11 +414,12 @@ function exampleError(view: View, example: string): string | undefined {
         }
         let val = eq;
         if (val === undefined) {
-          if (i + 1 >= tokens.length) {
+          const next = tokens[i + 1];
+          if (next === undefined || (next.startsWith("-") && next.length > 1)) {
             return `example ${JSON.stringify(example)} is missing a value for ${flag}`;
           }
           i += 1;
-          val = tokens[i] ?? "";
+          val = next;
         }
         const err = exampleFlagError(view, example, flag, val, fieldsList);
         if (err !== undefined) return err;
@@ -403,6 +429,10 @@ function exampleError(view: View, example: string): string | undefined {
     }
     positional.push(tok);
   }
+  if (positional[0] !== view.name) {
+    return `example ${JSON.stringify(example)} must run \`telar query ${view.name}\``;
+  }
+  const viewArgs = positional.slice(1);
   if (!hasJson) {
     const jsonCol = fieldsList.find((col) => view.columns[col] === "json");
     if (jsonCol !== undefined) {
@@ -410,11 +440,11 @@ function exampleError(view: View, example: string): string | undefined {
     }
   }
   const argNames = Object.keys(view.args);
-  if (positional.length !== argNames.length) {
-    return `example ${JSON.stringify(example)} passes ${String(positional.length)} argument(s), expected ${String(argNames.length)}`;
+  if (viewArgs.length !== argNames.length) {
+    return `example ${JSON.stringify(example)} passes ${String(viewArgs.length)} argument(s), expected ${String(argNames.length)}`;
   }
   if (argNames.length > 0) {
-    const argMap = Object.fromEntries(argNames.map((name, idx) => [name, positional[idx] ?? ""]));
+    const argMap = Object.fromEntries(argNames.map((name, idx) => [name, viewArgs[idx] ?? ""]));
     const bound = bindView(view, argMap);
     if (!bound.ok) {
       return `example ${JSON.stringify(example)} has invalid argument(s): ${bound.issues.map(issueText).join("; ")}`;

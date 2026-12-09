@@ -45,17 +45,16 @@ pub struct ViewInputs {
 
 pub fn view(inputs: &ViewInputs, filter: &ViewFilter) -> Result<ViewDoc, ViewBuildError> {
     let (columns, show) = effective_columns_and_show(inputs);
-    let positional_args = positional_args(inputs);
-    let cmd_prefix = format_view_cmd(&inputs.meta.name, &positional_args);
+    let pos_args = positional_args(inputs);
     let active_show = resolve_fields(
-        (&inputs.meta.name, &cmd_prefix),
+        (&inputs.meta.name, &pos_args),
         &columns,
         &show,
         &filter.fields,
     )?;
     let patterns = validate_match(&inputs.meta, &filter.match_patterns)?;
     let since_rule = validate_since(
-        (&inputs.meta, &cmd_prefix),
+        (&inputs.meta, &pos_args),
         &columns,
         filter.since.as_deref(),
         inputs.now,
@@ -86,7 +85,7 @@ pub fn view(inputs: &ViewInputs, filter: &ViewFilter) -> Result<ViewDoc, ViewBui
         empty: inputs.meta.empty.clone(),
         next: inputs.meta.next.clone(),
         skipped: inputs.skipped.clone(),
-        positional_args,
+        positional_args: pos_args,
     })
 }
 
@@ -114,7 +113,7 @@ fn positional_args(inputs: &ViewInputs) -> Vec<String> {
 }
 
 fn resolve_fields(
-    (view_name, cmd_prefix): (&str, &str),
+    (view_name, pos_args): (&str, &[String]),
     columns: &BTreeMap<String, ColumnRole>,
     default_show: &[String],
     requested: &[String],
@@ -127,7 +126,7 @@ fn resolve_fields(
             let suggestion = suggest(field, columns.keys().map(String::as_str));
             let fix = suggestion.as_ref().map_or_else(
                 || format!("telar query {view_name} --help"),
-                |s| format!("{cmd_prefix} --fields {s}"),
+                |s| format_view_cmd(view_name, &["--fields", s], pos_args),
             );
             let hint = suggestion
                 .as_ref()
@@ -157,7 +156,7 @@ fn validate_match(meta: &ViewMeta, patterns: &[String]) -> Result<Vec<String>, V
 }
 
 fn validate_since(
-    (meta, cmd_prefix): (&ViewMeta, &str),
+    (meta, pos_args): (&ViewMeta, &[String]),
     columns: &BTreeMap<String, ColumnRole>,
     raw: Option<&str>,
     now: TimestampMs,
@@ -189,7 +188,7 @@ fn validate_since(
     let cutoff = parse_since(raw, now).ok_or_else(|| ViewBuildError {
         code: "INVALID_SINCE",
         message: format!("invalid --since value {raw:?}"),
-        fix: format!("{cmd_prefix} --since 1d"),
+        fix: format_view_cmd(&meta.name, &["--since", "1d"], pos_args),
     })?;
     Ok(Some((time_col, cutoff)))
 }

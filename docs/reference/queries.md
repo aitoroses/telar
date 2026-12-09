@@ -50,7 +50,7 @@ Declare custom views with [`defineView`](#defineview) from `telar/spec` and list
 - `next` (optional): runnable follow-up commands printed after the list; every `<arg>` placeholder must name a declared arg.
 - `examples` (optional): checked `telar query <name> ...` examples printed in `--help`.
 
-`telar check` admits every declared view via [`admitView`](#admitview), and `telar test` executes views on every scenario world and verifies the text render both ways against `telar.view/1` JSON.
+`telar check` admits every declared view via [`admitView`](#admitview), validates every example through the CLI query parser and filter rules, and verifies column-role coverage for SQL output columns and introspectable row schemas; opaque `StandardSchema` row validators that add or rename fields at runtime are verified when rows decode in `telar test` and `telar query` (`MISSING_COLUMN_ROLE`). `telar test` runs the same admission checks (including SQL column-role coverage on zero-row views), executes every declared view on every scenario world and every `TrailProof`, and verifies the text render both ways against `telar.view/1` JSON.
 
 ```ts
 import { defineInstallation, defineView, guide, type Installation, type StandardSchema, type ViewRowSchema } from "telar/spec";
@@ -164,6 +164,7 @@ GROUP BY c.id
 | `INVALID_QUERY_ARGS` | Wrong number of arguments, or an argument its schema refuses. `fix` gives the view's call shape |
 | `INVALID_QUERY` | The SQL's `:<name>` parameters differ from the declared arguments |
 | `INVALID_VIEW` | A view fails §16.1 admission (`show`, `match`, `empty`, `next`, `examples`, or column roles) |
+| `MISSING_COLUMN_ROLE` | `telar check`, `telar test`, or row decoding sees a SQL or decoded row field with no role in `columns` |
 | `UNKNOWN_FIELD` | `--fields` names a column the view does not declare (with a did-you-mean suggestion) |
 | `JSON_ONLY_COLUMN` | `--fields` selects a `json`-role column in text mode (pass `--json`) |
 | `NO_MATCH_COLUMNS` | `--match` is passed on a view that declares no `match` columns |
