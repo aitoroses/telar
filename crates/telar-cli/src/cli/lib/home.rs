@@ -644,6 +644,19 @@ impl InstallationHome {
             .map_err(|e| format!("STATE_ERROR: {e}"))
     }
 
+    pub(super) fn remove_stuck_notice_reply_best_effort(
+        &self,
+        message_id: &str,
+        err: &mut impl Write,
+    ) {
+        if let Err(reply_err) = self.remove_stuck_notice_reply(message_id) {
+            drop(writeln!(
+                err,
+                "NOTE: {STUCK_NOTICE_REPLIES} delete skipped for {message_id} ({reply_err})"
+            ));
+        }
+    }
+
     pub(super) fn read_stuck_seats(
         &self,
         active: &BTreeSet<String>,
