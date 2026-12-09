@@ -1,5 +1,6 @@
 mod blind_seats;
 mod cancel_children;
+mod case_arg_value;
 mod case_moves;
 mod cases_ended;
 mod check_expect;

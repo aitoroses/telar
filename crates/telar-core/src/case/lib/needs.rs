@@ -196,7 +196,7 @@ fn eval_check_need(
     inputs: NeedInputs<'_>,
     (check, args, expect): CheckNeed<'_>,
 ) -> bool {
-    resolve_args(args, &rec.snapshot.data).is_some_and(|r| {
+    resolve_args(args, &rec.snapshot.id, &rec.snapshot.data).is_some_and(|r| {
         let key = (check.clone(), ExactCheckArgs(r));
         rec.observations.get(&key) == Some(&expect)
             || inputs
@@ -1008,7 +1008,7 @@ fn peer_check_met(
     let CheckKind::Computed(evaluator) = &decl.kind else {
         return eval_check_need(peer, NeedInputs::default(), (check, args, expect));
     };
-    let Some(resolved) = resolve_args(args, &peer.snapshot.data) else {
+    let Some(resolved) = resolve_args(args, &peer.snapshot.id, &peer.snapshot.data) else {
         return false;
     };
     if !eval.validate_args(spec, decl, &resolved) {

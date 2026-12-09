@@ -1,4 +1,4 @@
-use super::computed::{CauseField, SeatField, SeatLabel};
+use super::computed::{CaseField, CauseField, SeatField, SeatLabel};
 use super::ids::{
     ActionId, Attempt, BoundName, CheckId, ClassName, FieldName, MessageKindName, ProtocolName,
     RoleName, SchemaName, SlotName, StateName, StepName, UpcasterId,
@@ -186,6 +186,7 @@ pub enum ArgValue {
     Literal(ExactJson),
     Seat(SeatField),
     Cause(CauseField),
+    Case(CaseField),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

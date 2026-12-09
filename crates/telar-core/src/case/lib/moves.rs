@@ -347,7 +347,7 @@ fn check_problem(
             };
             let data = &rec.snapshot.data;
             let known = next.checks().contains_key(check);
-            let valid = resolve_args(args, data).is_some_and(|resolved| {
+            let valid = resolve_args(args, &rec.snapshot.id, data).is_some_and(|resolved| {
                 validate_check_observation(next, check, &resolved, validators).is_ok()
             });
             (!(known && valid)).then(|| MoveProblem::CheckArgs {

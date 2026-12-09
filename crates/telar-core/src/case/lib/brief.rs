@@ -452,9 +452,9 @@ fn brief_condition(
     };
     BriefCondition {
         kind: need_kind_str(need),
-        detail: need_detail(artifacts, table, need, visible),
+        detail: need_detail(artifacts, table, need, (rec.snapshot.id(), visible)),
         met,
-        guide: render_need_guide(spec, step, path, need, visible),
+        guide: render_need_guide(spec, step, path, need, (rec.snapshot.id(), visible)),
     }
 }
 
@@ -477,7 +477,7 @@ fn need_detail(
     artifacts: Artifacts<'_>,
     table: &CaseTable,
     need: &NeedSpec,
-    data: &DataMap,
+    (case_id, data): (&CaseId, &DataMap),
 ) -> String {
     match need {
         NeedSpec::Check {
@@ -485,7 +485,7 @@ fn need_detail(
             args,
             expect,
         } => {
-            let resolved = resolve_args(args, data).map_or(0, |m| m.len());
+            let resolved = resolve_args(args, case_id, data).map_or(0, |m| m.len());
             if *expect {
                 format!("{check} ({resolved} args)")
             } else {

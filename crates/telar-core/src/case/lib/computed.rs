@@ -231,7 +231,7 @@ fn resolve_computed<'a>(
         let CheckKind::Computed(evaluator) = &decl.kind else {
             continue;
         };
-        let Some(args) = resolve_args(args, &rec.snapshot.data) else {
+        let Some(args) = resolve_args(args, &rec.snapshot.id, &rec.snapshot.data) else {
             continue;
         };
         if seen.insert((check, ExactCheckArgs(args.clone()))) {
@@ -279,7 +279,7 @@ pub(super) fn eval_std_computed(
         let CheckKind::Computed(evaluator @ EvaluatorId::Std(_)) = &decl.kind else {
             continue;
         };
-        let Some(resolved) = resolve_args(args, &rec.snapshot.data) else {
+        let Some(resolved) = resolve_args(args, &rec.snapshot.id, &rec.snapshot.data) else {
             continue;
         };
         let key = (check.clone(), ExactCheckArgs(resolved.clone()));

@@ -738,7 +738,7 @@ impl<'a, 'b> Verifier<'a, 'b> {
                 }
             }
             ArgValue::Answer(f) => self.verify_non_empty_ans_field(ctx, f, p),
-            ArgValue::Seat(_) | ArgValue::Cause(_) => {}
+            ArgValue::Seat(_) | ArgValue::Cause(_) | ArgValue::Case(_) => {}
         }
     }
     fn verify_non_empty_ans_field(&mut self, ctx: &StepCtx<'_>, field: &str, p: &str) {
@@ -846,7 +846,11 @@ impl<'a, 'b> Verifier<'a, 'b> {
             ArgValue::Seat(_) | ArgValue::Cause(_) if !ctx.has_causal_seat => {
                 self.viol(p, "$seat and $cause require answer need");
             }
-            ArgValue::Field(_) | ArgValue::Literal(_) | ArgValue::Seat(_) | ArgValue::Cause(_) => {}
+            ArgValue::Field(_)
+            | ArgValue::Literal(_)
+            | ArgValue::Seat(_)
+            | ArgValue::Cause(_)
+            | ArgValue::Case(_) => {}
         }
     }
     pub(super) fn verify_check_arg(&mut self, ctx: &StepCtx<'_>, arg: &ArgValue, p: &str) {
@@ -855,7 +859,7 @@ impl<'a, 'b> Verifier<'a, 'b> {
             ArgValue::Seat(_) | ArgValue::Cause(_) => {
                 self.viol(p, "$seat and $cause are not allowed in check args");
             }
-            ArgValue::Answer(_) | ArgValue::Literal(_) => {}
+            ArgValue::Answer(_) | ArgValue::Literal(_) | ArgValue::Case(_) => {}
         }
     }
     pub(super) fn verify_map_struct(&mut self, map: &ArgMap, fields: &FieldMap, p: &str) {

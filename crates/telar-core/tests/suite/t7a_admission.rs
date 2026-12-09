@@ -2,7 +2,7 @@
 mod tests {
     use serde_json::{Value, json};
     use telar_core::protocol::{
-        ArgValue, CauseField, CheckId, CheckKind, EffectSpec, EvaluatorId, FieldName,
+        ArgValue, CaseField, CauseField, CheckId, CheckKind, EffectSpec, EvaluatorId, FieldName,
         InstallationSpec, LabelValue, ManagedFieldSource, NeedSpec, ProtocolName, RecordDataSource,
         RoleName, SeatField, SpecProblem, SpecProblemKind, StoredInstallationSpec,
         parse_strict_json,
@@ -220,5 +220,46 @@ mod tests {
             p.path.starts_with("protocols.judge.steps[0].then[0]") && p.message.contains("digestOf")
         });
         assert!(found, "{problems:?}");
+    }
+
+    #[test]
+    fn case_id_is_admitted_on_automatic_steps_and_check_args() {
+        let mut spec = base();
+        spec["protocols"]["judge"]["steps"][1]["needs"][0]["args"]["input"] =
+            json!({ "$case": "id" });
+        spec["protocols"]["judge"]["steps"][1]["then"] = json!([
+            { "kind": "record-data", "mode": "set", "targetField": "who", "value": { "$case": "id" } }
+        ]);
+        let admitted = admit(&spec).unwrap();
+        let proto = &admitted.cases().protocols()[&ProtocolName::new("judge").unwrap()];
+        let step1 = &proto.steps[1];
+        let NeedSpec::Check { args, .. } = &step1.needs[0] else {
+            panic!("expected check need");
+        };
+        assert_eq!(args.get("input"), Some(&ArgValue::Case(CaseField::Id)));
+        let EffectSpec::RecordData {
+            source: RecordDataSource::Value(arg),
+            ..
+        } = &step1.then[0]
+        else {
+            panic!("expected record-data value");
+        };
+        assert_eq!(arg, &ArgValue::Case(CaseField::Id));
+    }
+
+    #[test]
+    fn case_arg_rejects_fields_other_than_id() {
+        for bad in [
+            json!({ "$case": "state" }),
+            json!({ "$case": "parent" }),
+            json!({ "$case": "protocol" }),
+            json!({ "$case": 1 }),
+        ] {
+            let problems = refused(&format!("{STEP1}/needs/0/args/input"), bad.clone());
+            assert!(
+                problems.iter().any(|p| p.path.contains("$case")),
+                "{bad}: {problems:?}"
+            );
+        }
     }
 }

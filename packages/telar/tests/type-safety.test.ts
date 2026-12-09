@@ -13,6 +13,7 @@ import {
   childrenEndedIn,
   compile,
   contract,
+  currentCase,
   defineAction,
   defineClass,
   emit,
@@ -22,6 +23,7 @@ import {
   guide,
   installation,
   message,
+  openChild,
   parentField,
   protocol,
   protocolRef,
@@ -31,6 +33,8 @@ import {
   step,
   t,
   withGuide,
+  type CaseRef,
+  type CurrentCaseRef,
   type Infer,
   type InstallationInput,
 } from "../src/spec.js";
@@ -576,6 +580,103 @@ describe("tsrs compile-time type safety", () => {
     ]);
     expect(compiled.protocols["work"]?.steps[1]?.then).toEqual([
       { kind: "cancel-children", reason: { $literal: "parent-abandoned" } },
+    ]);
+  });
+
+  it("lowers currentCase.id to {$case: 'id'} across effects and checks", () => {
+    const idArg = contract("id-arg", { id: nonEmpty });
+    const echo = defineAction({
+      id: "acme/action/echo/1",
+      input: idArg,
+      output: idArg,
+      run: ({ id }) => ({ id }),
+    });
+    const ready = check("world.ready", { input: idArg });
+    const ping = message("ping", {
+      payload: idArg,
+      template: (p) => guide`case=${p.id}`,
+      ack: ack.none(),
+    });
+    const kidData = fields({ parent: nonEmpty });
+    const kid = protocol("kid", {
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      data: kidData,
+      steps: [step("done", { from: "open", to: "done" })],
+    });
+    const workData = fields({
+      origin: t.optional(nonEmpty),
+      log: t.array(nonEmpty),
+      linked: t.optional(caseRef),
+    });
+    const work = protocol("work", {
+      states: ["open", "spawned", "done"],
+      start: "open",
+      final: ["done"],
+      data: workData,
+      children: [kid],
+      steps: [
+        step("spawn", {
+          from: "open",
+          to: "spawned",
+          then: [
+            openChild(kid, { for: user, data: { parent: currentCase.id } }),
+            set(workData.origin, currentCase.id),
+            append(workData.log, currentCase.id),
+            echo({ id: currentCase.id }),
+            emit(ping, { to: user, payload: { id: currentCase.id } }),
+          ],
+        }),
+        step("gate", {
+          from: "spawned",
+          to: "done",
+          needs: [ready({ id: currentCase.id })],
+          then: [cancelChildren({ reason: currentCase.id })],
+        }),
+      ],
+    });
+    const ref: CurrentCaseRef = currentCase.id;
+    const branded: CaseRef | undefined = undefined;
+    expect(branded).toBeUndefined();
+    expect(Object.isFrozen(currentCase)).toBe(true);
+    expect(Object.isFrozen(ref)).toBe(true);
+    expect(ref).toEqual({ kind: "case-ref", part: "id" });
+
+    const compiled = compile(
+      installation({
+        name: "current-case-test",
+        roles: [user],
+        classes: [cls],
+        checks: [ready],
+        messages: [ping],
+        root: work,
+        protocols: [work, kid],
+        roster: { seating: {}, caps: {}, grants: {} },
+      }),
+    );
+    expect(compiled.protocols["work"]?.steps[0]?.then).toEqual([
+      {
+        kind: "open-child",
+        protocol: "kid",
+        forRole: "user",
+        dataMap: { parent: { $case: "id" } },
+      },
+      { kind: "record-data", mode: "set", targetField: "origin", value: { $case: "id" } },
+      { kind: "record-data", mode: "append", targetField: "log", value: { $case: "id" } },
+      { kind: "call-action", action: "acme/action/echo/1", args: { id: { $case: "id" } } },
+      {
+        kind: "emit-message",
+        messageKind: "ping",
+        toRole: "user",
+        payloadMap: { id: { $case: "id" } },
+      },
+    ]);
+    expect(compiled.protocols["work"]?.steps[1]?.needs).toEqual([
+      { kind: "check", check: "world.ready", args: { id: { $case: "id" } } },
+    ]);
+    expect(compiled.protocols["work"]?.steps[1]?.then).toEqual([
+      { kind: "cancel-children", reason: { $case: "id" } },
     ]);
   });
 });

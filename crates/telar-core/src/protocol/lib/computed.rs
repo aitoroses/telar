@@ -111,3 +111,8 @@ pub enum SeatField {
 pub enum CauseField {
     Fact,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CaseField {
+    Id,
+}

@@ -5,7 +5,7 @@ use super::queries::OpenDebt;
 use super::table_apply::resolve_args;
 use super::{CaseRecord, CaseTable};
 use crate::protocol::{
-    ArgValue, CasesHash, CasesSpec, ClassName, DataMap, ExactJson, NeedSpec, ProtocolSpec,
+    ArgValue, CaseId, CasesHash, CasesSpec, ClassName, DataMap, ExactJson, NeedSpec, ProtocolSpec,
     RoleBinding, RoleName, SchemaName, StepSpec, TypeSchema, TypeSchemaKind, render_guide_str,
 };
 use std::collections::BTreeMap;
@@ -298,11 +298,11 @@ pub(super) fn render_need_guide(
     step: &StepSpec,
     path: &[usize],
     need: &NeedSpec,
-    data: &DataMap,
+    (case_id, data): (&CaseId, &DataMap),
 ) -> Option<String> {
     match need {
         NeedSpec::Check { check, args, .. } => {
-            let merged = merged_check_data(args, data);
+            let merged = merged_check_data(args, case_id, data);
             step.need_guide(path)
                 .map(|g| g.render_lenient(&merged))
                 .or_else(|| {
@@ -330,7 +330,7 @@ pub(super) fn render_need_guide(
                 of.iter().enumerate().find_map(|(bi, branch)| {
                     let mut child = path.to_vec();
                     child.push(bi);
-                    render_need_guide(spec, step, &child, branch, data)
+                    render_need_guide(spec, step, &child, branch, (case_id, data))
                 })
             }),
         NeedSpec::Answer { .. }
@@ -343,9 +343,13 @@ pub(super) fn render_need_guide(
     }
 }
 
-fn merged_check_data(args: &BTreeMap<String, ArgValue>, data: &DataMap) -> DataMap {
+fn merged_check_data(
+    args: &BTreeMap<String, ArgValue>,
+    case_id: &CaseId,
+    data: &DataMap,
+) -> DataMap {
     let mut merged = data.clone();
-    if let Some(resolved) = resolve_args(args, data) {
+    if let Some(resolved) = resolve_args(args, case_id, data) {
         merged.extend(resolved);
     }
     merged
@@ -371,7 +375,7 @@ pub(super) fn unmet_need_guide(
         )
         .unwrap_or(false);
         if !met {
-            if let Some(g) = render_need_guide(spec, step, &[idx], need, data) {
+            if let Some(g) = render_need_guide(spec, step, &[idx], need, (case_id, data)) {
                 return Some(g);
             }
             return step_guide(step, data);

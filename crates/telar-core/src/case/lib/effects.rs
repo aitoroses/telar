@@ -3,9 +3,9 @@ use super::rule_version::RuleVersion;
 use super::table_apply::join_display;
 use super::{AnswerEvidence, BatchAnswer, BatchMessage, CasePhase, CaseRecord, CaseTable};
 use crate::protocol::{
-    ActionId, ArgValue, Attempt, BoundKey, BoundLimit, BoundSpec, CaseId, CasesHash, CasesSpec,
-    CauseField, ChildrenCondition, ClassAuthority, ClassName, DataMap, EffectSpec, ExactJson,
-    FactId, FieldSchema, ManagedFieldSource, MessageKindName, NeedSpec, NonEmptyString,
+    ActionId, ArgValue, Attempt, BoundKey, BoundLimit, BoundSpec, CaseField, CaseId, CasesHash,
+    CasesSpec, CauseField, ChildrenCondition, ClassAuthority, ClassName, DataMap, EffectSpec,
+    ExactJson, FactId, FieldSchema, ManagedFieldSource, MessageKindName, NeedSpec, NonEmptyString,
     ProtocolName, ProtocolSpec, RecordDataSource, RecordMode, RoleName, SchemaName, SeatField,
     StepBound, StepName, StepSpec, TypeSchema, TypeSchemaKind, ValidatorRegistry, WithdrawSpec,
     validate_data_map, validate_value,
@@ -795,7 +795,7 @@ fn recompute_one_effect(
             case_id: ctx.case_id.clone(),
             field: target_field.clone(),
             mode: *mode,
-            value: eval_record_source(source, ctx.case_data, ctx.batch_answer)?,
+            value: eval_record_source(source, (ctx.case_id, ctx.case_data), ctx.batch_answer)?,
         },
         EffectSpec::OpenChild {
             protocol,
@@ -837,7 +837,7 @@ fn append_cancel_children(
     cases: &BTreeMap<CaseId, CaseRecord>,
     out: &mut Vec<PendingEffect>,
 ) -> Result<(), EffectProblem> {
-    let val = eval_arg(reason_arg, ctx.case_data, ctx.batch_answer)?;
+    let val = eval_arg(reason_arg, (ctx.case_id, ctx.case_data), ctx.batch_answer)?;
     let raw = val
         .as_str()
         .ok_or_else(|| String::from("cancel-children reason must be a string"))?;
@@ -943,7 +943,7 @@ fn recompute_one_withdraw_effect(
             case_id: ctx.case_id.clone(),
             field: target_field.clone(),
             mode: *mode,
-            value: eval_record_source_with(source, ctx.case_data, None, causal)?,
+            value: eval_record_source_with(source, (ctx.case_id, ctx.case_data), None, causal)?,
         }),
         EffectSpec::EmitMessage {
             message_kind,
@@ -972,15 +972,15 @@ fn recompute_one_withdraw_effect(
 
 fn eval_arg(
     arg: &ArgValue,
-    data: &DataMap,
+    case: (&CaseId, &DataMap),
     ans: Option<&BatchAnswer>,
 ) -> Result<ExactJson, String> {
-    eval_arg_with(arg, data, ans, ans.map(CausalMeta::from_answer))
+    eval_arg_with(arg, case, ans, ans.map(CausalMeta::from_answer))
 }
 
 fn eval_arg_with(
     arg: &ArgValue,
-    data: &DataMap,
+    (case_id, data): (&CaseId, &DataMap),
     ans: Option<&BatchAnswer>,
     causal: Option<CausalMeta<'_>>,
 ) -> Result<ExactJson, String> {
@@ -999,39 +999,40 @@ fn eval_arg_with(
         ArgValue::Seat(SeatField::Id) => need_causal().map(|c| text(c.seat_id.as_str())),
         ArgValue::Seat(SeatField::Role) => need_causal().map(|c| text(c.role.as_str())),
         ArgValue::Cause(CauseField::Fact) => need_causal().map(|c| text(c.fact.as_str())),
+        ArgValue::Case(CaseField::Id) => Ok(text(case_id.as_str())),
     }
 }
 
 fn eval_arg_map(
     map: &BTreeMap<String, ArgValue>,
-    data: &DataMap,
+    case: (&CaseId, &DataMap),
     ans: Option<&BatchAnswer>,
 ) -> Result<DataMap, String> {
-    eval_arg_map_with(map, data, ans, ans.map(CausalMeta::from_answer))
+    eval_arg_map_with(map, case, ans, ans.map(CausalMeta::from_answer))
 }
 
 fn eval_arg_map_with(
     map: &BTreeMap<String, ArgValue>,
-    data: &DataMap,
+    case: (&CaseId, &DataMap),
     ans: Option<&BatchAnswer>,
     causal: Option<CausalMeta<'_>>,
 ) -> Result<DataMap, String> {
     map.iter()
-        .map(|(k, v)| Ok((k.clone(), eval_arg_with(v, data, ans, causal)?)))
+        .map(|(k, v)| Ok((k.clone(), eval_arg_with(v, case, ans, causal)?)))
         .collect()
 }
 
 fn eval_record_source(
     source: &RecordDataSource,
-    data: &DataMap,
+    case: (&CaseId, &DataMap),
     ans: Option<&BatchAnswer>,
 ) -> Result<ExactJson, String> {
-    eval_record_source_with(source, data, ans, ans.map(CausalMeta::from_answer))
+    eval_record_source_with(source, case, ans, ans.map(CausalMeta::from_answer))
 }
 
 fn eval_record_source_with(
     source: &RecordDataSource,
-    data: &DataMap,
+    case: (&CaseId, &DataMap),
     ans: Option<&BatchAnswer>,
     causal: Option<CausalMeta<'_>>,
 ) -> Result<ExactJson, String> {
@@ -1040,9 +1041,9 @@ fn eval_record_source_with(
             .and_then(|a| a.payload.get(f))
             .cloned()
             .ok_or_else(|| format!("missing answer field {f:?}")),
-        RecordDataSource::Value(arg) => eval_arg_with(arg, data, ans, causal),
+        RecordDataSource::Value(arg) => eval_arg_with(arg, case, ans, causal),
         RecordDataSource::ValueMap(map) => Ok(ExactJson::Object(eval_arg_map_with(
-            map, data, ans, causal,
+            map, case, ans, causal,
         )?)),
     }
 }
@@ -1093,11 +1094,11 @@ pub(super) struct OpenChildRequest<'a> {
 
 fn eval_child_data(
     data_map: &BTreeMap<String, ArgValue>,
-    case_data: &DataMap,
+    case: (&CaseId, &DataMap),
     input: OpenChildInput<'_>,
 ) -> Result<EvaluatedChildData, EffectProblem> {
     match input {
-        OpenChildInput::Full(ans) => eval_arg_map(data_map, case_data, ans)
+        OpenChildInput::Full(ans) => eval_arg_map(data_map, case, ans)
             .map(EvaluatedChildData::Complete)
             .map_err(EffectProblem::Unjustified),
         OpenChildInput::Answer(evidence) => {
@@ -1105,24 +1106,24 @@ fn eval_child_data(
                 fact: FactId::from_counter(1),
                 evidence: evidence.clone(),
             };
-            eval_arg_map(data_map, case_data, Some(&ans))
+            eval_arg_map(data_map, case, Some(&ans))
                 .map(EvaluatedChildData::Complete)
                 .map_err(EffectProblem::Unjustified)
         }
-        OpenChildInput::PreAnswer => eval_pre_answer_data(data_map, case_data),
+        OpenChildInput::PreAnswer => eval_pre_answer_data(data_map, case),
     }
 }
 
 fn eval_pre_answer_data(
     data_map: &BTreeMap<String, ArgValue>,
-    case_data: &DataMap,
+    case: (&CaseId, &DataMap),
 ) -> Result<EvaluatedChildData, EffectProblem> {
     let mut known = DataMap::new();
     let mut deferred = BTreeSet::new();
     for (key, arg) in data_map {
         match arg {
-            ArgValue::Field(_) | ArgValue::Literal(_) => {
-                let value = eval_arg(arg, case_data, None).map_err(EffectProblem::Unjustified)?;
+            ArgValue::Field(_) | ArgValue::Literal(_) | ArgValue::Case(_) => {
+                let value = eval_arg(arg, case, None).map_err(EffectProblem::Unjustified)?;
                 known.insert(key.clone(), value);
             }
             ArgValue::Answer(_) | ArgValue::Seat(_) | ArgValue::Cause(_) => {
@@ -1146,7 +1147,7 @@ pub(super) fn resolve_open_child(
     let (protocol, under, for_role, scope_field, data_map) = req.effect;
     let (attach_parent_id, attach_spec, attach_proto) =
         resolve_attach_parent((req.case_id, req.proto), (protocol, under), world, req.spec)?;
-    let evaluated = eval_child_data(data_map, req.case_data, req.input)?;
+    let evaluated = eval_child_data(data_map, (req.case_id, req.case_data), req.input)?;
     let target = ChildOpenTarget {
         parent: Some((attach_spec, attach_proto)),
         protocol,
@@ -1329,7 +1330,7 @@ fn build_emit_message_with(
         .messages()
         .get(kind)
         .ok_or_else(|| format!("unknown message kind {kind}"))?;
-    let payload = eval_arg_map_with(payload_map, case_data, ans, causal)?;
+    let payload = eval_arg_map_with(payload_map, (case_id, case_data), ans, causal)?;
     let errs = validate_data_map(&decl.payload_schema, &payload, spec.schemas(), validators);
     if !errs.is_empty() {
         return Err(join_display(errs));
@@ -1376,7 +1377,7 @@ fn build_call_action_with(
         .actions()
         .get(action)
         .ok_or_else(|| format!("unknown action {action}"))?;
-    let evaluated = eval_arg_map_with(args, case_data, ans, causal)?;
+    let evaluated = eval_arg_map_with(args, (case_id, case_data), ans, causal)?;
     let errs = validate_data_map(&decl.input_schema, &evaluated, spec.schemas(), validators);
     if !errs.is_empty() {
         return Err(join_display(errs));

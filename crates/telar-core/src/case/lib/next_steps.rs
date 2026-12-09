@@ -242,7 +242,7 @@ fn unresolved_check_status(
     rec: &CaseRecord,
     (check, args, expect): NextCheckSpec<'_>,
 ) -> NeedStatus {
-    let Some(resolved) = resolve_args(args, &rec.snapshot.data) else {
+    let Some(resolved) = resolve_args(args, &rec.snapshot.id, &rec.snapshot.data) else {
         let waits_on_event = args.values().any(|v| {
             matches!(
                 v,

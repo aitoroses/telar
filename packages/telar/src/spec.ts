@@ -383,6 +383,7 @@ export type {
 } from "./types.js";
 export {
   cause,
+  currentCase,
   engine,
   field,
   fields,
@@ -394,6 +395,7 @@ export {
   type ArgInput,
   type ArgMapInput,
   type CauseRef,
+  type CurrentCaseRef,
   type EngineByFieldOpts,
   type EngineDigestOpts,
   type EngineFieldDef,

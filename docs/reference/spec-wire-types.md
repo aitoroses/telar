@@ -344,10 +344,10 @@ Compiled message kind in [`TelarSpecV1`](#telarspecv1)`.messages`, pairing `payl
 ```ts
 import type { ArgValue, JsonValue } from "telar/spec";
 type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
-export const check: Eq<ArgValue, { readonly $field: string } | { readonly $answer: string } | { readonly $seat: "id" | "role" } | { readonly $cause: "fact" } | { readonly $literal: JsonValue }> = true;
+export const check: Eq<ArgValue, { readonly $field: string } | { readonly $answer: string } | { readonly $seat: "id" | "role" } | { readonly $cause: "fact" } | { readonly $case: "id" } | { readonly $literal: JsonValue }> = true;
 ```
 
-Compiled wire value expression (`$field`, `$answer`, `$seat`, `$cause`, or `$literal`) used in [`NeedDecl`](#needdecl) and [`EffectDecl`](#effectdecl), lowered from the value-ref constructors in [Spec schema and values](spec-schema.md#case-fields-and-value-refs). See [Effect](../learn/02-protocols-and-needs.md#effect).
+Compiled wire value expression (`$field`, `$answer`, `$seat`, `$cause`, `$case`, or `$literal`) used in [`NeedDecl`](#needdecl) and [`EffectDecl`](#effectdecl), lowered from the value-ref constructors in [Spec schema and values](spec-schema.md#case-fields-and-value-refs). See [Effect](../learn/02-protocols-and-needs.md#effect).
 
 ### `ChildFilterDecl`
 

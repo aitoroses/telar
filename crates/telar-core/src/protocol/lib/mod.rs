@@ -23,7 +23,7 @@ mod template;
 pub use self::admit::spec_schema_value;
 pub use self::admit_bindings::{verify_bindings, verify_bindings_for_protocols};
 pub use self::computed::{
-    CauseField, CheckKind, EvaluatorId, RoleSeatLabels, SeatField, SeatLabel,
+    CaseField, CauseField, CheckKind, EvaluatorId, RoleSeatLabels, SeatField, SeatLabel,
 };
 pub use self::grants::{
     FilesGrantDecl, FilesGrantMode, GitGrantDecl, GranteeGrants, NetworkGrantDecl,

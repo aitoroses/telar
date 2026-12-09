@@ -28,12 +28,17 @@ export interface CauseRef {
   readonly part: "fact";
 }
 
+export interface CurrentCaseRef {
+  readonly kind: "case-ref";
+  readonly part: "id";
+}
+
 export interface LiteralRef<T extends JsonValue = JsonValue> {
   readonly kind: "literal-ref";
   readonly value: T;
 }
 
-export type AnyArgRef = FieldRef | AnswerRef | SeatRef | CauseRef | LiteralRef;
+export type AnyArgRef = FieldRef | AnswerRef | SeatRef | CauseRef | CurrentCaseRef | LiteralRef;
 
 export type ArgInput<T = unknown> =
   | FieldRef<string, T>
@@ -42,6 +47,7 @@ export type ArgInput<T = unknown> =
   | AnswerRef
   | SeatRef
   | CauseRef
+  | CurrentCaseRef
   | LiteralRef
   | (NonNullable<T> extends JsonValue ? NonNullable<T> : never);
 
@@ -72,6 +78,10 @@ export const seat: { readonly id: SeatRef; readonly role: SeatRef } = Object.fre
 
 export const cause: { readonly fact: CauseRef } = Object.freeze({
   fact: Object.freeze({ kind: "cause-ref", part: "fact" }),
+});
+
+export const currentCase: { readonly id: CurrentCaseRef } = Object.freeze({
+  id: Object.freeze({ kind: "case-ref", part: "id" }),
 });
 
 export function literal<const T extends JsonValue>(value: T): LiteralRef<T> {
@@ -221,6 +231,7 @@ export function isArgRef(value: unknown): value is AnyArgRef {
     kind === "answer-ref" ||
     kind === "seat-ref" ||
     kind === "cause-ref" ||
+    kind === "case-ref" ||
     kind === "literal-ref"
   );
 }
@@ -260,6 +271,8 @@ export function liftArg(value: unknown, at: string): ArgValue {
         return { $seat: value.part };
       case "cause-ref":
         return { $cause: value.part };
+      case "case-ref":
+        return { $case: value.part };
       case "literal-ref":
         return { $literal: assertJsonValue(value.value, at) };
     }
