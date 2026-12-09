@@ -773,6 +773,7 @@ fn open_child_effect_to_fact(
 ) -> (&'static str, Fact) {
     if let PendingEffect::OpenChild {
         parent_case_id,
+        attach_parent_id,
         parent_step,
         protocol,
         for_role,
@@ -782,11 +783,11 @@ fn open_child_effect_to_fact(
     } = effect
     {
         let origin = OpenOrigin::ChildEffect {
-            parent_case_id: parent_case_id.clone(),
+            parent_case_id,
             parent_step,
         };
         let open = (protocol, Some(for_role), origin, data);
-        let fact = opened_fact(staged, cases, open, (Some(parent_case_id), scope));
+        let fact = opened_fact(staged, cases, open, (Some(attach_parent_id), scope));
         return ("effect:open-child", fact);
     }
     pending_effect_to_fact(effect, staged, cases)

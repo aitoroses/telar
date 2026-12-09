@@ -279,6 +279,7 @@ export type EffectDecl =
   | {
       readonly kind: "open-child";
       readonly protocol: string;
+      readonly under?: string;
       readonly forRole: string;
       readonly seatScopeFromField?: string;
       readonly dataMap: Rec<ArgValue>;

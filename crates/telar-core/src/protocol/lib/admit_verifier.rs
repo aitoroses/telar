@@ -13,7 +13,7 @@ use super::spec_protocol::{
     ManagedFieldSource, NeedSpec, ProtocolSpec, RecordDataSource, RecordMode, RoleAnswerShapeMap,
     StepBound, StepSpec,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const CASE_REF_BRAND: &str = "CaseRef";
 
@@ -23,6 +23,7 @@ pub(super) type ArgMap = BTreeMap<String, ArgValue>;
 pub(super) type RoleAccMap = BTreeMap<(StateName, RoleName), RoleShapeAcc>;
 pub(super) type PinnedClassMap<'a> = BTreeMap<&'a str, BTreeSet<&'a ClassName>>;
 pub(super) type AnsParts<'a> = (&'a [RoleName], &'a SchemaName, Option<&'a [String]>);
+pub(super) type ChildVerifyRef<'a> = (&'a ProtocolName, Option<&'a ProtocolName>, Option<&'a str>);
 
 #[derive(Clone, Copy)]
 enum StrKind {
@@ -37,6 +38,7 @@ pub(super) struct RoleShapeAcc {
 }
 
 pub(super) struct StepCtx<'a> {
+    pub(super) proto_name: &'a ProtocolName,
     pub(super) proto: &'a ProtocolSpec,
     pub(super) data: Option<&'a FieldMap>,
     pinned: &'a PinnedClassMap<'a>,
@@ -47,7 +49,7 @@ pub(super) struct StepCtx<'a> {
 
 impl<'a> StepCtx<'a> {
     pub(super) fn new(
-        p: &'a ProtocolSpec,
+        (pname, p): (&'a ProtocolName, &'a ProtocolSpec),
         d: Option<&'a FieldMap>,
         pin: &'a PinnedClassMap<'a>,
         s: &'a StepSpec,
@@ -63,6 +65,7 @@ impl<'a> StepCtx<'a> {
             }
         });
         Self {
+            proto_name: pname,
             proto: p,
             data: d,
             pinned: pin,
@@ -73,11 +76,12 @@ impl<'a> StepCtx<'a> {
     }
 
     pub(super) const fn for_withdraw(
-        p: &'a ProtocolSpec,
+        (pname, p): (&'a ProtocolName, &'a ProtocolSpec),
         d: Option<&'a FieldMap>,
         pin: &'a PinnedClassMap<'a>,
     ) -> Self {
         Self {
+            proto_name: pname,
             proto: p,
             data: d,
             pinned: pin,
@@ -604,7 +608,7 @@ impl<'a, 'b> Verifier<'a, 'b> {
     pub(super) fn verify_child(
         &mut self,
         ctx: &StepCtx<'_>,
-        (child, sf): (&ProtocolName, Option<&str>),
+        (child, under, sf): ChildVerifyRef<'_>,
         map: &ArgMap,
         ep: &str,
     ) {
@@ -616,12 +620,7 @@ impl<'a, 'b> Verifier<'a, 'b> {
                 format!("unknown protocol {child}"),
             );
         };
-        if !ctx.proto.children.contains(child) {
-            self.unknown(
-                &format!("{ep}.protocol"),
-                format!("{child} not in children"),
-            );
-        }
+        self.verify_child_attach(ctx, child, under, ep);
         let Some(cf) = self.struct_fields(&cp.data_schema) else {
             return;
         };
@@ -652,6 +651,41 @@ impl<'a, 'b> Verifier<'a, 'b> {
             if !map.contains_key(sf) {
                 self.viol(&sp, format!("{sf:?} must be in dataMap"));
             }
+        }
+    }
+    fn verify_child_attach(
+        &mut self,
+        ctx: &StepCtx<'_>,
+        child: &ProtocolName,
+        under: Option<&ProtocolName>,
+        ep: &str,
+    ) {
+        let Some(target_proto) = under else {
+            if !ctx.proto.children.contains(child) {
+                self.unknown(
+                    &format!("{ep}.protocol"),
+                    format!("{child} not in children"),
+                );
+            }
+            return;
+        };
+        let Some(target) = self.cases.protocols().get(target_proto) else {
+            return self.unknown(
+                &format!("{ep}.under"),
+                format!("unknown under protocol {target_proto}"),
+            );
+        };
+        if !target.children.contains(child) {
+            self.unknown(
+                &format!("{ep}.protocol"),
+                format!("{child} not in children of {target_proto}"),
+            );
+        }
+        if !is_strict_ancestor(self.cases, target_proto, ctx.proto_name) {
+            self.viol(
+                &format!("{ep}.under"),
+                format!("{target_proto} is not an ancestor of {}", ctx.proto_name),
+            );
         }
     }
     pub(super) fn verify_cancel_children(
@@ -865,4 +899,29 @@ impl<'a, 'b> Verifier<'a, 'b> {
             }
         }
     }
+}
+
+fn is_strict_ancestor(
+    cases: &CasesSpec,
+    ancestor: &ProtocolName,
+    descendant: &ProtocolName,
+) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    for (pname, proto) in cases.protocols() {
+        if proto.children.contains(descendant) && visited.insert(pname) {
+            queue.push_back(pname);
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        if cur == ancestor {
+            return true;
+        }
+        for (pname, proto) in cases.protocols() {
+            if proto.children.contains(cur) && visited.insert(pname) {
+                queue.push_back(pname);
+            }
+        }
+    }
+    false
 }

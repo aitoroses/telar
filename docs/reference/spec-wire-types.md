@@ -403,7 +403,7 @@ export const check: Eq<
   | { readonly kind: "record-data"; readonly mode: RecordMode; readonly targetField: string; readonly fromAnswerField: string }
   | { readonly kind: "record-data"; readonly mode: RecordMode; readonly targetField: string; readonly value: ArgValue }
   | { readonly kind: "record-data"; readonly mode: RecordMode; readonly targetField: string; readonly valueMap: Readonly<Record<string, ArgValue>> }
-  | { readonly kind: "open-child"; readonly protocol: string; readonly forRole: string; readonly seatScopeFromField?: string; readonly dataMap: Readonly<Record<string, ArgValue>> }
+  | { readonly kind: "open-child"; readonly protocol: string; readonly under?: string; readonly forRole: string; readonly seatScopeFromField?: string; readonly dataMap: Readonly<Record<string, ArgValue>> }
   | { readonly kind: "emit-message"; readonly messageKind: string; readonly toRole: string; readonly payloadMap?: Readonly<Record<string, ArgValue>> }
   | { readonly kind: "call-action"; readonly action: string; readonly args: Readonly<Record<string, ArgValue>> }
   | { readonly kind: "cancel-children"; readonly reason: ArgValue }

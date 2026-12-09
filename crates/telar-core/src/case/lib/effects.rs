@@ -297,6 +297,7 @@ pub(in crate::case) enum PendingEffect {
     OpenChild {
         spec_version: CasesHash,
         parent_case_id: CaseId,
+        attach_parent_id: CaseId,
         parent_step: StepName,
         protocol: ProtocolName,
         for_role: RoleName,
@@ -589,10 +590,15 @@ pub(super) struct EffectContext<'a> {
     pub batch_message: Option<&'a BatchMessage>,
 }
 
+pub(super) type EffectWorld<'a> = (
+    &'a BTreeMap<CasesHash, CasesSpec>,
+    &'a BTreeMap<CaseId, CaseRecord>,
+);
+
 pub(super) fn recompute_step_effects(
     step: &StepSpec,
     ctx: &EffectContext<'_>,
-    cases: &BTreeMap<CaseId, CaseRecord>,
+    world: EffectWorld<'_>,
     seams: (&CasesSpec, &ValidatorRegistry),
     policy: ChildOpenPolicy<'_>,
 ) -> Result<Vec<PendingEffect>, EffectProblem> {
@@ -601,7 +607,7 @@ pub(super) fn recompute_step_effects(
         recompute_one_effect(
             (step, effect),
             ctx,
-            cases,
+            world,
             (seams.0, seams.1, policy),
             &mut out,
         )?;
@@ -612,59 +618,52 @@ pub(super) fn recompute_step_effects(
 fn recompute_one_effect(
     (step, effect): (&StepSpec, &EffectSpec),
     ctx: &EffectContext<'_>,
-    cases: &BTreeMap<CaseId, CaseRecord>,
-    (spec, validators, policy): (&CasesSpec, &ValidatorRegistry, ChildOpenPolicy<'_>),
+    world @ (_, cases): EffectWorld<'_>,
+    seams @ (spec, validators, _): (&CasesSpec, &ValidatorRegistry, ChildOpenPolicy<'_>),
     out: &mut Vec<PendingEffect>,
 ) -> Result<(), EffectProblem> {
-    let ans = ctx.batch_answer;
-    match effect {
+    let eff = match effect {
         EffectSpec::RecordData {
             mode,
             target_field,
             source,
-        } => out.push(PendingEffect::RecordData {
+        } => PendingEffect::RecordData {
             case_id: ctx.case_id.clone(),
             field: target_field.clone(),
             mode: *mode,
-            value: eval_record_source(source, ctx.case_data, ans)?,
-        }),
+            value: eval_record_source(source, ctx.case_data, ctx.batch_answer)?,
+        },
         EffectSpec::OpenChild {
             protocol,
+            under,
             for_role,
-            seat_scope_from_field,
+            seat_scope_from_field: sf,
             data_map,
-        } => out.push(build_open_child(
-            (ctx.case_id, ctx.proto, &step.name),
-            (
-                protocol,
-                for_role,
-                seat_scope_from_field.as_deref(),
-                data_map,
-            ),
-            (ctx.case_data, ans),
-            cases,
-            (spec, validators, policy),
-        )?),
+        } => build_open_child(
+            (&step.name, ctx),
+            (protocol, under.as_ref(), for_role, sf.as_deref(), data_map),
+            world,
+            seams,
+        )?,
         EffectSpec::EmitMessage {
             message_kind,
             to_role,
             payload_map,
-        } => out.push(build_emit_message(
+        } => build_emit_message(
             step,
             ctx,
             (message_kind, to_role, payload_map),
             spec,
             validators,
-        )?),
-        EffectSpec::CallAction { action, args } => out.push(build_call_action(
-            step,
-            ctx,
-            (action, args),
-            spec,
-            validators,
-        )?),
-        EffectSpec::CancelChildren { reason } => append_cancel_children(ctx, reason, cases, out)?,
-    }
+        )?,
+        EffectSpec::CallAction { action, args } => {
+            build_call_action(step, ctx, (action, args), spec, validators)?
+        }
+        EffectSpec::CancelChildren { reason } => {
+            return append_cancel_children(ctx, reason, cases, out);
+        }
+    };
+    out.push(eff);
     Ok(())
 }
 
@@ -886,6 +885,7 @@ fn eval_record_source_with(
 
 type ChildSpecTuple<'a> = (
     &'a ProtocolName,
+    Option<&'a ProtocolName>,
     &'a RoleName,
     Option<&'a str>,
     &'a BTreeMap<String, ArgValue>,
@@ -896,16 +896,61 @@ type EmitSpecTuple<'a> = (
     &'a BTreeMap<String, ArgValue>,
 );
 
+fn find_open_ancestor<'a>(
+    cases: &'a BTreeMap<CaseId, CaseRecord>,
+    case_id: &CaseId,
+    target_proto: &ProtocolName,
+) -> Option<&'a CaseRecord> {
+    let mut cur = cases.get(case_id)?.snapshot.parent.as_ref();
+    let mut seen = BTreeSet::new();
+    while let Some(pid) = cur {
+        if !seen.insert(pid) {
+            break;
+        }
+        let rec = cases.get(pid)?;
+        if &rec.snapshot.protocol == target_proto && rec.snapshot.phase == CasePhase::Open {
+            return Some(rec);
+        }
+        cur = rec.snapshot.parent.as_ref();
+    }
+    None
+}
+
+type AttachTarget<'a> = (CaseId, &'a CasesSpec, &'a ProtocolSpec);
+
+fn resolve_attach_parent<'a>(
+    (parent_case_id, parent_proto): (&CaseId, &'a ProtocolSpec),
+    under: Option<&ProtocolName>,
+    (artifacts, cases): EffectWorld<'a>,
+    spec: &'a CasesSpec,
+) -> Result<AttachTarget<'a>, EffectProblem> {
+    let Some(target_proto) = under else {
+        return Ok((parent_case_id.clone(), spec, parent_proto));
+    };
+    let ancestor = find_open_ancestor(cases, parent_case_id, target_proto).ok_or_else(|| {
+        EffectProblem::Unjustified(format!("no open ancestor of protocol {target_proto}"))
+    })?;
+    let attach_spec = artifacts
+        .get(&ancestor.snapshot.spec_version)
+        .unwrap_or(spec);
+    let attach_proto = attach_spec
+        .protocols()
+        .get(&ancestor.snapshot.protocol)
+        .ok_or_else(|| format!("unknown protocol {}", ancestor.snapshot.protocol))?;
+    Ok((ancestor.snapshot.id.clone(), attach_spec, attach_proto))
+}
+
 fn build_open_child(
-    (parent_case_id, parent_proto, parent_step): (&CaseId, &ProtocolSpec, &StepName),
-    (protocol, for_role, scope_field, data_map): ChildSpecTuple<'_>,
-    (case_data, answer): (&DataMap, Option<&BatchAnswer>),
-    cases: &BTreeMap<CaseId, CaseRecord>,
+    (parent_step, ctx): (&StepName, &EffectContext<'_>),
+    (protocol, under, for_role, scope_field, data_map): ChildSpecTuple<'_>,
+    world @ (_, cases): EffectWorld<'_>,
     (spec, validators, policy): (&CasesSpec, &ValidatorRegistry, ChildOpenPolicy<'_>),
 ) -> Result<PendingEffect, EffectProblem> {
-    let raw_data = eval_arg_map(data_map, case_data, answer)?;
+    let raw_data = eval_arg_map(data_map, ctx.case_data, ctx.batch_answer)?;
+    let (attach_parent_id, attach_spec, attach_proto) =
+        resolve_attach_parent((ctx.case_id, ctx.proto), under, world, spec)?;
     let target = ChildOpenTarget {
-        parent: Some((spec, parent_proto)),
+        parent: Some((attach_spec, attach_proto)),
         protocol,
         for_role,
         scope_field,
@@ -914,7 +959,8 @@ fn build_open_child(
         resolve_child_open(&target, raw_data, cases, (spec, validators), policy)?;
     Ok(PendingEffect::OpenChild {
         spec_version,
-        parent_case_id: parent_case_id.clone(),
+        parent_case_id: ctx.case_id.clone(),
+        attach_parent_id,
         parent_step: parent_step.clone(),
         protocol: protocol.clone(),
         for_role: for_role.clone(),

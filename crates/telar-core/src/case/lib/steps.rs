@@ -70,18 +70,23 @@ pub(super) fn verify_child_effect_open(
             case_id: case_id.as_str().to_owned(),
             reason: String::from("missing for_role"),
         })?;
+    let attach_parent_id = parent
+        .clone()
+        .ok_or_else(|| ReplayError::UnjustifiedChildOpen {
+            case_id: case_id.as_str().to_owned(),
+            reason: String::from("missing parent"),
+        })?;
     let expected = PendingEffect::OpenChild {
         spec_version: spec.cases_hash().clone(),
         parent_case_id: parent_case_id.clone(),
+        attach_parent_id,
         parent_step: parent_step.clone(),
         protocol: protocol.clone(),
         for_role: role,
         scope: scope.clone(),
         data: data.clone(),
     };
-    if parent.as_ref() != Some(parent_case_id)
-        || table.pending_effects.pop_front().as_ref() != Some(&expected)
-    {
+    if table.pending_effects.pop_front().as_ref() != Some(&expected) {
         return Err(ReplayError::UnjustifiedChildOpen {
             case_id: case_id.as_str().to_owned(),
             reason: String::from("does not match pending open-child effect"),
@@ -550,11 +555,17 @@ pub(super) fn apply_step_taken_t5a(
         batch_answer: ans.as_ref(),
         batch_message: msg.as_ref(),
     };
-    let effects = recompute_step_effects(step_spec, &ctx, &table.cases, (spec, validators), policy)
-        .map_err(|p| match p {
-            EffectProblem::ChildOpen(err) => map_open_data_problem(case_id, err),
-            EffectProblem::Unjustified(reason) => unj_eff(case_id, reason),
-        })?;
+    let effects = recompute_step_effects(
+        step_spec,
+        &ctx,
+        (artifacts, &table.cases),
+        (spec, validators),
+        policy,
+    )
+    .map_err(|p| match p {
+        EffectProblem::ChildOpen(err) => map_open_data_problem(case_id, err),
+        EffectProblem::Unjustified(reason) => unj_eff(case_id, reason),
+    })?;
     record_state_entry(table, case_id, (proto, step_spec, mv), at)?;
     table.pending_effects.extend(effects);
     Ok(())

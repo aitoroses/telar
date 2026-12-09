@@ -961,12 +961,14 @@ function lowerEffect(ctx: CompileCtx, eff: Effect, path: string): EffectDecl {
     }
     case "open-child-effect": {
       checkId(eff.protocol.name, `${path}.protocol`);
+      const under = eff.under !== undefined ? checkId(eff.under.name, `${path}.under`) : undefined;
       if (!ctx.roleNames.has(eff.forRole.name)) {
         fail(`${path}.forRole`, `unknown role ${JSON.stringify(eff.forRole.name)}`);
       }
       return {
         kind: "open-child",
         protocol: eff.protocol.name,
+        ...(under !== undefined ? { under } : {}),
         forRole: eff.forRole.name,
         ...(eff.seatScopeFrom !== undefined ? { seatScopeFromField: eff.seatScopeFrom } : {}),
         dataMap: lowerArgMap(eff.data, `${path}.dataMap`),
@@ -1225,7 +1227,7 @@ function lowerProtocol(ctx: CompileCtx, p: AnyProtocol): ProtocolDecl {
       validateTemplate(s.guide, caseFields, `${spath}.guide`);
     }
     const thenEffects = s.then.map((e, ei) => {
-      if (e.kind === "open-child-effect") {
+      if (e.kind === "open-child-effect" && e.under === undefined) {
         addChild(e.protocol.name, `${spath}.then[${String(ei)}].protocol`);
       }
       return lowerEffect(ctx, e, `${spath}.then[${String(ei)}]`);

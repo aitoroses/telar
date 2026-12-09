@@ -192,7 +192,7 @@ fn verify_protocol_steps(
     for (idx, step) in proto.steps.iter().enumerate() {
         let spath = format!("{ppath}.steps[{idx}]");
         verify_step_endpoints(proto, step, &spath, &mut seen, problems);
-        let ctx = StepCtx::new(proto, data, &pinned, step);
+        let ctx = StepCtx::new((pname, proto), data, &pinned, step);
         let mut v = Verifier::new(cases, problems);
         v.verify_step_bound(&ctx, step.bound.as_ref(), &spath);
         let mut acc = NeedAcc {
@@ -203,7 +203,7 @@ fn verify_protocol_steps(
         };
         verify_step_clauses(&mut v, &ctx, step, &spath, &mut acc);
     }
-    verify_protocol_display_and_withdraw(proto, ppath, (data, &pinned), cases, problems);
+    verify_protocol_display_and_withdraw((pname, proto), ppath, (data, &pinned), cases, problems);
     (
         Verifier::new(cases, problems).finalize_shapes(shapes),
         linked,
@@ -228,7 +228,7 @@ fn verify_step_clauses(
 type DataFields<'a> = Option<&'a BTreeMap<String, FieldSchema>>;
 
 fn verify_protocol_display_and_withdraw(
-    proto: &ProtocolSpec,
+    (pname, proto): (&ProtocolName, &ProtocolSpec),
     ppath: &str,
     (data, pinned): (DataFields<'_>, &PinnedClassMap<'_>),
     cases: &CasesSpec,
@@ -244,7 +244,7 @@ fn verify_protocol_display_and_withdraw(
         );
     }
     if let Some(withdraw) = &proto.withdraw {
-        let ctx = StepCtx::for_withdraw(proto, data, pinned);
+        let ctx = StepCtx::for_withdraw((pname, proto), data, pinned);
         verify_withdraw(
             withdraw,
             &ctx,
@@ -784,6 +784,7 @@ fn verify_effect(
         } => v.verify_record(ctx, (*mode, target_field), source, p),
         EffectSpec::OpenChild {
             protocol,
+            under,
             for_role,
             seat_scope_from_field,
             data_map,
@@ -791,7 +792,7 @@ fn verify_effect(
             check_role_exists(v.cases, for_role, &format!("{p}.forRole"), v.problems);
             v.verify_child(
                 ctx,
-                (protocol, seat_scope_from_field.as_deref()),
+                (protocol, under.as_ref(), seat_scope_from_field.as_deref()),
                 data_map,
                 p,
             );

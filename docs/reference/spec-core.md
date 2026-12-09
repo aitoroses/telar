@@ -487,10 +487,10 @@ Returns a frozen step [effect](../learn/02-protocols-and-needs.md#effect) (`kind
 ```ts
 import { openChild, type AnyRole, type Effect, type FieldRef, type ProtocolTarget } from "telar/spec";
 
-openChild satisfies (target: ProtocolTarget, opts: { readonly for: AnyRole; readonly seatScopeFrom?: string | FieldRef; readonly data: Readonly<Record<string, unknown>> }) => Effect;
+openChild satisfies (target: ProtocolTarget, opts: { readonly under?: ProtocolTarget; readonly for: AnyRole; readonly seatScopeFrom?: string | FieldRef; readonly data: Readonly<Record<string, unknown>> }) => Effect;
 ```
 
-Returns a frozen step [effect](../learn/02-protocols-and-needs.md#effect) (`kind: "open-child-effect"`) opening a child [case](../learn/01-why-telar.md#case) of `target` for `opts.for` with `opts.data` and optional `seatScopeFrom` field; [`compile`](#compile) also adds `target` to the parent protocol's `children`. Unknown roles or invalid protocol names fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Effect](../learn/02-protocols-and-needs.md#effect) and [Case](../learn/01-why-telar.md#case).
+Returns a frozen step [effect](../learn/02-protocols-and-needs.md#effect) (`kind: "open-child-effect"`) opening a child [case](../learn/01-why-telar.md#case) of `target` for `opts.for` with `opts.data` and optional `seatScopeFrom` field. When `opts.under` is omitted, the opened case attaches under the step's case and [`compile`](#compile) adds `target` to the declaring protocol's `children`. When `opts.under` is set, the opened case attaches under the nearest open strict ancestor of that protocol (keeping the step's case as causal origin, so it survives `withdraw` of the opener or intermediate ancestors below `opts.under`), [`compile`](#compile) does not add `target` to the declaring protocol's `children`, and admission checks that `opts.under` exists, lists `target` in its `children`, and is a strict ancestor of the declaring protocol; at runtime, the step refuses atomically if no open ancestor of `opts.under` exists. Unknown roles or invalid protocol names fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Effect](../learn/02-protocols-and-needs.md#effect) and [Case](../learn/01-why-telar.md#case).
 
 ### `cancelChildren`
 
