@@ -649,4 +649,123 @@ const views = [
             );
         }
     }
+
+    fn absent_section_args_installation(spec: &str) -> String {
+        format!(
+            r#"import {{ defineInstallation, defineView }} from "telar/spec";
+const any = {{ "~standard": {{ version: 1, vendor: "test", validate: (v) => ({{ value: v }}) }} }};
+const nonEmpty = {{
+  "~standard": {{
+    version: 1,
+    vendor: "test",
+    validate: (v) => (typeof v === "string" && v.length > 0 ? {{ value: v }} : {{ issues: [{{ message: "must be non-empty" }}] }})
+  }}
+}};
+const views = [
+  defineView({{ name: "by-parent", summary: "By parent", args: {{ p: {{ schema: nonEmpty }} }}, sql: "SELECT :p AS id", row: any, columns: {{ id: "id" }}, show: ["id"] }}),
+  defineView({{ name: "by-tag", summary: "By tag", args: {{ t: {{ schema: nonEmpty }} }}, sql: "SELECT :t AS id", row: any, columns: {{ id: "id" }}, show: ["id"] }}),
+  defineView({{ name: "by-case", summary: "By case", args: {{ c: {{ schema: nonEmpty }} }}, sql: "SELECT :c AS id", row: any, columns: {{ id: "id" }}, show: ["id"] }}),
+];
+export const acme = defineInstallation({{ name: "acme", spec: () => ({spec}), views }});
+export const declare = acme.declare;
+export const call = acme.call;
+"#
+        )
+    }
+
+    fn absent_section_args_spec() -> Value {
+        let sections = json!([
+            { "view": "by-parent", "args": { "p": "$parent" } },
+            { "view": "by-tag", "args": { "t": { "$field": "tag" } } },
+            { "view": "by-case", "args": { "c": "$case" } }
+        ]);
+        json!({
+            "format": "telar.spec/1", "name": "acme",
+            "schemas": {
+                "work-data": { "kind": "struct", "fields": {
+                    "title": { "schema": { "kind": "string" } },
+                    "tag": { "schema": { "kind": "string" }, "optional": true }
+                }},
+                "done": { "kind": "struct", "fields": {} }
+            },
+            "roles": { "lead": { "view": "all", "brief": { "work": { "fields": ["title"], "sections": sections } } } },
+            "classes": {}, "checks": {}, "actions": {}, "messages": {},
+            "roster": { "seating": {}, "caps": {}, "grants": {} }, "root": "work",
+            "protocols": { "work": {
+                "data": "work-data",
+                "display": { "title": "{{title}}", "fields": ["title"], "sections": sections },
+                "states": ["open", "closed"], "start": "open", "final": ["closed"], "children": [],
+                "steps": [{ "name": "finish", "from": "open", "to": "closed",
+                    "needs": [{ "kind": "answer", "roles": ["lead"], "shape": "done" }], "then": [] }]
+            }}
+        })
+    }
+
+    fn seeded_absent_section_team() -> Team {
+        let root = scratch("absent-section-args").unwrap();
+        let (dir, data) = (root.join("team"), root.join("xdg-data"));
+        fs::create_dir_all(dir.join("home/.config/telar/acme")).unwrap();
+        let spec_str = absent_section_args_spec().to_string();
+        fs::write(
+            dir.join("installation.js"),
+            absent_section_args_installation(&spec_str),
+        )
+        .unwrap();
+        fs::write(dir.join("spec.json"), &spec_str).unwrap();
+        let scen = json!({
+            "format": "telar.scenario/1", "id": "absent/root", "title": "Root without parent or tag",
+            "spec": "spec.json",
+            "steps": [
+                { "input": { "kind": "open", "protocol": "work", "data": { "title": "Root work" }, "as": "w" } },
+                { "input": { "kind": "bind-seat", "binding": "case", "case": "$w", "role": "lead", "as": "l" } }
+            ]
+        });
+        let scen_path = dir.join("root.scenario.json");
+        fs::write(&scen_path, scen.to_string()).unwrap();
+        let team = Team {
+            _root: root,
+            dir,
+            data,
+        };
+        team.telar()
+            .args(["init", "./installation.js"])
+            .assert()
+            .code(0);
+        fs::create_dir_all(team.trail().parent().unwrap()).unwrap();
+        write_trail(&scen_path, &team.trail(), &[]).unwrap();
+        team
+    }
+
+    #[test]
+    fn absent_parent_and_optional_field_sections_are_skipped_not_refused() {
+        let team = seeded_absent_section_team();
+        let case_out = team
+            .telar()
+            .args(["case", "c-000001", "--json"])
+            .assert()
+            .code(0);
+        let case_doc: Value = serde_json::from_slice(&case_out.get_output().stdout).unwrap();
+        let case_views: Vec<&str> = case_doc["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["view"].as_str().unwrap())
+            .collect();
+        assert_eq!(case_views, vec!["by-case"]);
+
+        let show_out = team
+            .telar()
+            .env("TELAR_SEAT", "acme/s-000001")
+            .args(["show", "--json"])
+            .assert()
+            .code(0);
+        let show_doc: Value = serde_json::from_slice(&show_out.get_output().stdout).unwrap();
+        let show_views: Vec<&str> = show_doc["debts"][0]["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["view"].as_str().unwrap())
+            .collect();
+        assert_eq!(show_views, vec!["by-case"]);
+    }
 }

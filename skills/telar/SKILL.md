@@ -1,6 +1,6 @@
 ---
 name: telar
-description: Drive a live telar installation with the telar CLI. `telar show` prints a seat's debts, cases and messages, `telar status` prints what waits on you and what is stuck or working, `telar status --json` prints the host's awaited checks and unseated debts, `telar read` marks a message read, `telar answer` prints a debt's draft, checks it and pays it, and `telar replay` checks the trail. Use when you hold a `TELAR_SEAT` and must find and pay your debts, when you run the host of an installation, or when you inspect its trail.
+description: Drive a live telar installation with the telar CLI. `telar show` prints a seat's debts, optional steps and unread messages, `telar status` prints what waits on you and what is stuck or working, `telar status --json` prints the host's awaited checks and unseated debts, `telar read` marks a message read, `telar answer` prints a debt's draft, checks it and pays it, and `telar replay` checks the trail. Use when you hold a `TELAR_SEAT` and must find and pay your debts, when you run the host of an installation, or when you inspect its trail.
 ---
 
 # Drive a live telar trail
@@ -53,17 +53,21 @@ Run these with no `TELAR_SEAT` (or from an active `view: "all"` seat for cross-i
 
 The host gives your seat `TELAR_SEAT`. Every verb below reads it. If `TELAR_SEAT` is not set, a verb acts as the seat whose runner declared an identity that this environment matches (for example `BB_THREAD_ID`). If several seats match, it refuses with `AMBIGUOUS_SEAT`.
 
-1. Show your view.
+1. Show your view ([format and schema](https://github.com/aitoroses/telar/blob/main/docs/reference/cli.md#telar-show)).
 
    ```sh
    telar show
    ```
 
-   - `debts`: what you owe now, each with its `case` and `shape`. A debt with `message` is an ack on that message.
-   - `cases`: the cases you may see, with `state`, `phase` and `data`. A blind seat sees only its own case and that case's parent.
-   - `messages`: what was sent to you. `delivery` is `delivered`, with `text`, or `withheld`. `read` says whether you read it. `ack` is `none`, `open`, `withheld`, `met` or `exhausted`.
+   By default `telar show` prints compact text listing what you owe, your declared brief fields and sections, your optional steps, and your unread messages (or `nothing waits on <role> <seat> in <instance>`). Pass `--full` for guides, visible cases (without full `data`), and untruncated fields; pass `--json` for the `telar.show/2` JSON document ([schema](https://github.com/aitoroses/telar/blob/main/docs/design/telar.show.v2.schema.json)):
 
-2. Mark each delivered message with `"read": false` as read.
+   - `debts`: what you owe now, each with `case`, `shape`, `title`, declared `fields`, `sections`, `command`, `dryRunCommand`, and `guideBytes` (`guide` with `--full`). A debt with `message` is an ack on that message.
+   - `optionalSteps`: optional steps and `withdraw` moves you may take now, each with its `command`.
+   - `unread`: unread delivered messages, each with `message`, `case`, `kind`, `text`, and `command`.
+   - `digest`: SHA-256 hash over `debts` and `unread` only (stable across optional-step changes).
+   - `cases` and `guide` (`--full` only): the cases visible under your view (without full `data`) and your seat guide. Use `telar case <id> --data` when you need full case data.
+
+2. Mark each message listed under `unread` as read.
 
    ```sh
    telar read "$MESSAGE"

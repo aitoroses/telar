@@ -822,8 +822,11 @@ pub(super) fn evaluate_sections(
     let mut out: SectionsByCase = BTreeMap::new();
     for target in targets {
         for sec in target.sections {
-            let doc = eval_one_section(&mut transport, &views, (&ctx, now), target.case, sec)?;
-            out.entry(target.case.id().clone()).or_default().push(doc);
+            if let Some(doc) =
+                eval_one_section(&mut transport, &views, (&ctx, now), target.case, sec)?
+            {
+                out.entry(target.case.id().clone()).or_default().push(doc);
+            }
         }
     }
     Ok(out)
@@ -835,16 +838,18 @@ fn eval_one_section(
     (ctx, now): (&QueryContext, TimestampMs),
     snap: &CaseSnapshot,
     sec: &DisplaySectionSpec,
-) -> Result<ViewDoc, Refusal> {
+) -> Result<Option<ViewDoc>, Refusal> {
     let meta = views
         .iter()
         .find(|v| v.name == sec.view.as_str())
         .ok_or_else(|| unknown_view_refusal(sec.view.as_str(), views))?;
-    let pos_args: Vec<String> = meta
-        .args
-        .iter()
-        .map(|arg| resolve_section_arg(snap, sec.args.get(&arg.name)))
-        .collect();
+    let mut pos_args = Vec::with_capacity(meta.args.len());
+    for arg in &meta.args {
+        let Some(val) = resolve_section_arg(snap, sec.args.get(&arg.name)) else {
+            return Ok(None);
+        };
+        pos_args.push(val);
+    }
     let res = run_query_with_transport(transport, sec.view.as_str(), &pos_args, ctx)?;
     let inputs = ViewInputs {
         meta: res.meta,
@@ -863,28 +868,23 @@ fn eval_one_section(
         since: None,
         limit: sec.limit.and_then(|n| usize::try_from(n.get()).ok()),
     };
-    build::view(&inputs, &filter).map_err(|e| view_build_refusal(&e))
+    build::view(&inputs, &filter)
+        .map(Some)
+        .map_err(|e| view_build_refusal(&e))
 }
 
-fn resolve_section_arg(snap: &CaseSnapshot, arg: Option<&SectionArg>) -> String {
-    match arg {
-        Some(SectionArg::Case) => snap.id().as_str().to_owned(),
-        Some(SectionArg::Parent) => snap
-            .parent()
-            .map_or_else(String::new, |p| p.as_str().to_owned()),
-        Some(SectionArg::Field(field)) => {
-            snap.data()
-                .get(field.as_str())
-                .map_or_else(String::new, |v| match v {
-                    ExactJson::String(s) => s.clone(),
-                    ExactJson::Null
-                    | ExactJson::Bool(_)
-                    | ExactJson::Number(_)
-                    | ExactJson::Array(_)
-                    | ExactJson::Object(_) => v.to_value().to_string(),
-                })
-        }
-        None => String::new(),
+fn resolve_section_arg(snap: &CaseSnapshot, arg: Option<&SectionArg>) -> Option<String> {
+    match arg? {
+        SectionArg::Case => Some(snap.id().as_str().to_owned()),
+        SectionArg::Parent => snap.parent().map(|p| p.as_str().to_owned()),
+        SectionArg::Field(field) => match snap.data().get(field.as_str())? {
+            ExactJson::Null => None,
+            ExactJson::String(s) => Some(s.clone()),
+            other @ (ExactJson::Bool(_)
+            | ExactJson::Number(_)
+            | ExactJson::Array(_)
+            | ExactJson::Object(_)) => Some(other.to_value().to_string()),
+        },
     }
 }
 

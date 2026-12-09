@@ -11,11 +11,11 @@ export TELAR_SEAT="demo/s-000001"
 telar show
 ```
 
-[`telar show`](../reference/cli.md#telar-show) prints a `telar.show/1` JSON document listing your `debts`, the [cases](../learn/01-why-telar.md#case) visible under your [view](../learn/03-roles-seats-and-views.md#view), and your `messages`, including each delivered message's rendered `text`.
+[`telar show`](../reference/cli.md#telar-show) prints a compact text summary of your open [debts](../learn/03-roles-seats-and-views.md#debt) (with brief fields, sections, and answer commands), optional steps, and unread [messages](../learn/03-roles-seats-and-views.md#message). Pass `--full` to include guides, untruncated values, and visible [cases](../learn/01-why-telar.md#case) under your [view](../learn/03-roles-seats-and-views.md#view), or `--json` for the `telar.show/2` JSON document (`debts`, `optionalSteps`, `unread`, and `digest`; see [`telar show`](../reference/cli.md#telar-show) and the [`telar.show/2` schema](../design/telar.show.v2.schema.json)).
 
 ## 2. Mark delivered messages read
 
-For every delivered message with `"read": false`, run [`telar read`](../reference/cli.md#telar-read).
+For every message listed under `unread` (in text or in `telar show --json`), run [`telar read`](../reference/cli.md#telar-read).
 
 ```sh
 MESSAGE="f-000002"
