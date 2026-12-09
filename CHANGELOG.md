@@ -1,5 +1,12 @@
 # Changelog
 
+## [5.0.3](https://github.com/aitoroses/telar/compare/v5.0.2...v5.0.3) (2026-12-09)
+
+
+### Bug Fixes
+
+* report check-guild commit status on workflow_dispatch and gate release PR merge ([#493](https://github.com/aitoroses/telar/issues/493)) ([c739abd](https://github.com/aitoroses/telar/commit/c739abd8c6e43d0eef086d2d3d20c3575860f271))
+
 ## [5.0.2](https://github.com/aitoroses/telar/compare/v5.0.1...v5.0.2) (2026-12-09)
 
 
