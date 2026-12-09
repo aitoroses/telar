@@ -341,7 +341,7 @@ fn read_command(
         Some(address) => SeatId::new(&address.seat).map_err(|e| format!("INVALID_SEAT: {e}")),
         None => resolve_manual_seat_for_read(&opened.engine, &home.name, message),
     };
-    let res = seat_id.and_then(|sid| record_read(&mut opened, &home, &sid, message));
+    let res = seat_id.and_then(|sid| record_read(&mut opened, &home, &sid, message, err));
     close_plugins(&opened.plugins, err).map_err(|e| e.to_string())?;
     res
 }
@@ -360,6 +360,7 @@ fn record_read(
     home: &InstallationHome,
     seat_id: &SeatId,
     message: &FactId,
+    err: &mut impl Write,
 ) -> Result<String, String> {
     let messages = opened.engine.seat_messages(seat_id).into_iter();
     let case_id = (messages.map(|m| (m.case_id, m.message)))
@@ -369,7 +370,7 @@ fn record_read(
         (opened.engine.record_read(&case_id, seat_id, message)).map_err(|e| engine_err(&e))?;
     opened.commit()?;
     if !any_seat_unread(&opened.engine, message) {
-        home.remove_stuck_notice_reply(message.as_str())?;
+        home.remove_stuck_notice_reply_best_effort(message.as_str(), err);
     }
     Ok(format!(
         "READ_RECORDED {case_id} {seat_id} {message} ({} entries)",

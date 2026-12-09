@@ -672,6 +672,9 @@ impl GrantedSqlite {
             savepoint.commit().map_err(|err| sqlite_err(&err))?;
             return Ok(result);
         }
+        self.conn
+            .busy_timeout(WRITE_WAIT)
+            .map_err(|err| sqlite_err(&err))?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -855,6 +858,8 @@ fn open_guarded_rw_connection(target: &Path) -> Result<Connection, FilesError> {
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let conn = Connection::open_with_flags(target, flags).map_err(|err| sqlite_err(&err))?;
+    conn.busy_timeout(WRITE_WAIT)
+        .map_err(|err| sqlite_err(&err))?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = FULL;
@@ -868,12 +873,16 @@ fn open_guarded_rw_connection(target: &Path) -> Result<Connection, FilesError> {
 fn open_guarded_ro_connection(target: &Path) -> Result<Connection, FilesError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let conn = Connection::open_with_flags(target, flags).map_err(|err| sqlite_err(&err))?;
+    conn.busy_timeout(WRITE_WAIT)
+        .map_err(|err| sqlite_err(&err))?;
     Ok(conn)
 }
 
 fn open_guarded_existing_rw_connection(target: &Path) -> Result<Connection, FilesError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let conn = Connection::open_with_flags(target, flags).map_err(|err| sqlite_err(&err))?;
+    conn.busy_timeout(WRITE_WAIT)
+        .map_err(|err| sqlite_err(&err))?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = FULL;

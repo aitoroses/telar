@@ -17,6 +17,7 @@ use telar_core::world::{GrantIssuer, PowerKind, TimestampMs};
 use telar_powers::clock::ClockPower;
 use telar_powers::files::{FileIdentity, FilesError, FilesPower, HeldLock};
 use telar_std::host::{SeatAddress, StuckNotice, TELAR_SEAT_ENV, TurnPhase, TurnRecord};
+use telar_store::sqlite::{StoredNoticeReply, StuckNoticeReplyStore};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ErrorRecord {
@@ -173,6 +174,7 @@ const LAST_PASS: &str = "last-pass.json";
 const LAST_ERROR: &str = "last-error.json";
 const HOST_LOG: &str = "host.log";
 const SEAT_RUNNERS: &str = "seat-runners.json";
+const STUCK_NOTICE_REPLIES: &str = "stuck-notice-replies.sqlite";
 const ARCHIVE_DIR: &str = "_archive";
 const ARCHIVE_SLOTS: u32 = 1_000;
 
@@ -586,26 +588,76 @@ impl InstallationHome {
         Ok(())
     }
 
-    pub(super) fn read_stuck_notice_replies(&self) -> Result<BTreeMap<String, String>, String> {
-        self.read_state_map("stuck-notice-replies.json")
+    pub(super) fn read_stuck_notice_replies(
+        &self,
+    ) -> Result<BTreeMap<String, StoredNoticeReply>, String> {
+        let state = self.state_files()?;
+        if !state
+            .probe_exists(STUCK_NOTICE_REPLIES)
+            .map_err(|e| format!("STATE_ERROR: {e}"))?
+        {
+            return Ok(BTreeMap::new());
+        }
+        let db = match state.open_existing_sqlite(STUCK_NOTICE_REPLIES) {
+            Ok(db) => db,
+            Err(FilesError::NotFound { .. }) => return Ok(BTreeMap::new()),
+            Err(e) => return Err(format!("STATE_ERROR: {e}")),
+        };
+        let store =
+            StuckNoticeReplyStore::open_existing(db).map_err(|e| format!("STATE_ERROR: {e}"))?;
+        store.read_all().map_err(|e| format!("STATE_ERROR: {e}"))
     }
 
     pub(super) fn record_stuck_notice_reply(
         &self,
         message_id: &str,
+        binding: &str,
         reply: &str,
     ) -> Result<(), String> {
-        let mut map: BTreeMap<String, String> = self.read_state_map("stuck-notice-replies.json")?;
-        map.insert(message_id.to_owned(), reply.to_owned());
-        self.write_state_map("stuck-notice-replies.json", &map)
+        let state = self.state_files()?;
+        state
+            .ensure_root()
+            .map_err(|e| format!("STATE_ERROR: {e}"))?;
+        let db = state
+            .open_sqlite(STUCK_NOTICE_REPLIES)
+            .map_err(|e| format!("STATE_ERROR: {e}"))?;
+        let mut store = StuckNoticeReplyStore::open(db).map_err(|e| format!("STATE_ERROR: {e}"))?;
+        store
+            .record(message_id, binding, reply)
+            .map_err(|e| format!("STATE_ERROR: {e}"))
     }
 
     pub(super) fn remove_stuck_notice_reply(&self, message_id: &str) -> Result<(), String> {
-        let mut map: BTreeMap<String, String> = self.read_state_map("stuck-notice-replies.json")?;
-        if map.remove(message_id).is_some() {
-            self.write_state_map("stuck-notice-replies.json", &map)?;
+        let state = self.state_files()?;
+        if !state
+            .probe_exists(STUCK_NOTICE_REPLIES)
+            .map_err(|e| format!("STATE_ERROR: {e}"))?
+        {
+            return Ok(());
         }
-        Ok(())
+        let db = match state.open_existing_sqlite_rw(STUCK_NOTICE_REPLIES) {
+            Ok(db) => db,
+            Err(FilesError::NotFound { .. }) => return Ok(()),
+            Err(e) => return Err(format!("STATE_ERROR: {e}")),
+        };
+        let mut store =
+            StuckNoticeReplyStore::open_existing(db).map_err(|e| format!("STATE_ERROR: {e}"))?;
+        store
+            .remove(message_id)
+            .map_err(|e| format!("STATE_ERROR: {e}"))
+    }
+
+    pub(super) fn remove_stuck_notice_reply_best_effort(
+        &self,
+        message_id: &str,
+        err: &mut impl Write,
+    ) {
+        if let Err(reply_err) = self.remove_stuck_notice_reply(message_id) {
+            drop(writeln!(
+                err,
+                "NOTE: {STUCK_NOTICE_REPLIES} delete skipped for {message_id} ({reply_err})"
+            ));
+        }
     }
 
     pub(super) fn read_stuck_seats(
