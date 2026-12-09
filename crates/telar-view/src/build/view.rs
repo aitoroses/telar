@@ -92,6 +92,9 @@ pub fn view(inputs: &ViewInputs, filter: &ViewFilter) -> Result<ViewDoc, ViewBui
 fn effective_columns_and_show(inputs: &ViewInputs) -> ColumnShow {
     let mut columns = inputs.meta.columns.clone();
     let mut show = inputs.meta.show.clone();
+    if columns.is_empty() {
+        derive_fallback_columns(inputs, &mut columns, &mut show);
+    }
     if inputs.multi_instance {
         columns
             .entry(String::from("instance"))
@@ -101,6 +104,53 @@ fn effective_columns_and_show(inputs: &ViewInputs) -> ColumnShow {
         }
     }
     (columns, show)
+}
+
+const fn fallback_role(value: &Value) -> ColumnRole {
+    match value {
+        Value::Array(_) | Value::Object(_) => ColumnRole::Scalar(ScalarColumnRole::Json),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            ColumnRole::Scalar(ScalarColumnRole::Text)
+        }
+    }
+}
+
+fn record_fallback_row(
+    row: &Map<String, Value>,
+    columns: &mut BTreeMap<String, ColumnRole>,
+    order: &mut Vec<String>,
+) {
+    for (key, value) in row {
+        let role = fallback_role(value);
+        match columns.get_mut(key) {
+            None => {
+                order.push(key.clone());
+                columns.insert(key.clone(), role);
+            }
+            Some(existing) if role.is_json() => *existing = role,
+            Some(_) => {}
+        }
+    }
+}
+
+fn derive_fallback_columns(
+    inputs: &ViewInputs,
+    columns: &mut BTreeMap<String, ColumnRole>,
+    show: &mut Vec<String>,
+) {
+    let mut order = Vec::new();
+    for group in &inputs.instances {
+        for row in &group.rows {
+            record_fallback_row(row, columns, &mut order);
+        }
+    }
+    if show.is_empty() {
+        for key in order {
+            if !columns.get(&key).is_some_and(ColumnRole::is_json) {
+                show.push(key);
+            }
+        }
+    }
 }
 
 fn positional_args(inputs: &ViewInputs) -> Vec<String> {

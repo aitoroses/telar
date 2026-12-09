@@ -80,7 +80,6 @@ Evaluates every case in `fixture.cases` twice and checks determinism, output dec
 
 See [Evaluators](evaluators.md) and [Check](../learn/02-protocols-and-needs.md#check).
 
-<a id="checkquery"></a>
 ### `checkView`
 
 ```ts
@@ -98,6 +97,26 @@ Validates a declared view's §16.1 admission, argument binding, SQL parameter pa
 - **Parameters**: `typed` — declared `View` to test; `typedFixture` — [`ViewFixture`](#viewfixture) supplying `select`, valid `args`, expected non-empty `rows`, and optional `invalidArgs`.
 - **Returns**: `ContractViolation[]` (empty on pass).
 - **Rules checked**: `name` (matches `/^[a-z][a-z0-9-]*$/`), `admit` (every §16.1 admission rule via `admitView`), `args` (binds `fixture.args`, refuses `invalidArgs`, extra arguments, and each omitted declared argument at the expected path), `params` (SQL `Variable` count equals declared argument count), `rows` (fixture expects at least one row, every row key has a column role, and decoded rows match canonically), and `pure` (repeat query returns identical canonical rows).
+
+See [Queries and views](queries.md) and [Trail](../learn/01-why-telar.md#trail).
+
+### `checkQuery`
+
+```ts
+import { checkQuery, type ContractViolation, type QueryFixture } from "telar/contract";
+import type { Query, QueryArgs } from "telar/spec";
+
+checkQuery satisfies <Row, A extends QueryArgs>(
+  typed: Query<Row, A>,
+  typedFixture: QueryFixture<A>,
+) => ContractViolation[];
+```
+
+Deprecated (use [`checkView`](#checkview)). Validates a declared legacy query's name, argument binding, SQL parameter parity via `EXPLAIN`, row decoding, and determinism.
+
+- **Parameters**: `typed` — declared `Query` to test; `typedFixture` — [`QueryFixture`](#queryfixture) supplying `select`, valid `args`, expected non-empty `rows`, and optional `invalidArgs`.
+- **Returns**: `ContractViolation[]` (empty on pass).
+- **Rules checked**: `name` (matches `/^[a-z][a-z0-9-]*$/`), `args` (binds `fixture.args`, refuses `invalidArgs`, extra arguments, and each omitted declared argument at the expected path), `params` (SQL `Variable` count equals declared argument count), `rows` (fixture expects at least one row and decoded rows match canonically), and `pure` (repeat query returns identical canonical rows).
 
 See [Queries and views](queries.md) and [Trail](../learn/01-why-telar.md#trail).
 
@@ -244,7 +263,6 @@ export const asEvaluatorFixture = (f: EvaluatorFixture): {
 
 Input fixture for [`checkEvaluator`](#checkevaluator). Each entry supplies `args` and expected `holds`; the list must reach both `true` and `false`. See [Check](../learn/02-protocols-and-needs.md#check).
 
-<a id="queryfixture"></a>
 ### `ViewFixture`
 
 ```ts
@@ -263,6 +281,25 @@ export const asViewFixture = <A extends ViewArgs>(f: ViewFixture<A>): {
 ```
 
 Input fixture for [`checkView`](#checkview). `select` executes SQL (including `EXPLAIN <sql>`) on a trail, `args` supplies valid view arguments, `rows` lists at least one expected decoded row, and `invalidArgs` lists raw string maps with expected refusal paths. See [Trail](../learn/01-why-telar.md#trail).
+
+### `QueryFixture`
+
+```ts
+import type { QueryFixture } from "telar/contract";
+import type { QueryArgInput, QueryArgs, QueryParam } from "telar/spec";
+
+export const asQueryFixture = <A extends QueryArgs>(f: QueryFixture<A>): {
+  readonly select: (sql: string, params: Readonly<Record<string, QueryParam>>) => readonly unknown[];
+  readonly args: QueryArgInput<A>;
+  readonly rows: readonly unknown[];
+  readonly invalidArgs?: readonly {
+    readonly args: Readonly<Record<string, string>>;
+    readonly path: readonly string[];
+  }[];
+} => f;
+```
+
+Deprecated (use [`ViewFixture`](#viewfixture)). Input fixture for [`checkQuery`](#checkquery). `select` executes SQL (including `EXPLAIN <sql>`) on a trail, `args` supplies valid query arguments, `rows` lists at least one expected decoded row, and `invalidArgs` lists raw string maps with expected refusal paths. See [Trail](../learn/01-why-telar.md#trail).
 
 ### `ActionCase`
 

@@ -768,4 +768,97 @@ export const call = acme.call;
             .collect();
         assert_eq!(show_views, vec!["by-case"]);
     }
+
+    const LEGACY_INSTALLATION: &str = r#"import { defineInstallation, defineQuery } from "telar/spec";
+import { judgmentAccuracy } from "telar/std";
+
+const legacyList = defineQuery({
+  name: "legacy-list",
+  sql: "SELECT 'c-000001' AS id, 2 AS total, json_array('a', 'b') AS tags",
+  row: {
+    "~standard": {
+      version: 1,
+      vendor: "test",
+      validate: (raw) => ({
+        value: { id: raw.id, total: raw.total, tags: JSON.parse(raw.tags) },
+      }),
+    },
+  },
+});
+
+export const acme = defineInstallation({
+  name: "acme",
+  spec: () => (__SPEC__),
+  queries: [legacyList, judgmentAccuracy],
+  test: () => [
+    {
+      scenario: __SCENARIO__,
+      proofs: [
+        { query: legacyList, rows: [{ id: "c-000001", total: 2, tags: ["a", "b"] }] },
+        {
+          query: judgmentAccuracy,
+          rows: [
+            { question: "release-ready", questionVersion: "1", rung: 0, labelled: 1, correct: 0, unlabelled: 1, accuracy: 0 },
+            { question: "release-ready", questionVersion: "1", rung: 1, labelled: 1, correct: 1, unlabelled: 0, accuracy: 1 },
+          ],
+        },
+      ],
+    },
+  ],
+});
+export const declare = acme.declare;
+export const call = acme.call;
+"#;
+
+    #[test]
+    fn deprecated_queries_pass_check_test_and_render_with_fallback_columns() {
+        let root = scratch("telar-legacy-query").unwrap();
+        let (dir, data) = (root.join("team"), root.join("xdg-data"));
+        fs::create_dir_all(dir.join("home")).unwrap();
+        let scenario: Value = serde_json::from_str(&fs::read_to_string(SCENARIO).unwrap()).unwrap();
+        let module = LEGACY_INSTALLATION
+            .replace("__SPEC__", &scenario["spec"].to_string())
+            .replace("__SCENARIO__", &scenario.to_string());
+        fs::write(dir.join("installation.js"), module).unwrap();
+        let team = Team {
+            dir,
+            data,
+            _root: root,
+        };
+        team.telar()
+            .args(["init", "./installation.js"])
+            .assert()
+            .code(0);
+        team.telar().arg("check").assert().code(0);
+        let test_out = team.telar().arg("test").output().unwrap();
+        assert_eq!(test_out.status.code(), Some(0));
+        let test_stdout = String::from_utf8_lossy(&test_out.stdout);
+        assert!(test_stdout.contains("PROVED test 0"));
+        assert!(test_stdout.contains("legacy-list"));
+
+        fs::create_dir_all(team.trail().parent().unwrap()).unwrap();
+        write_trail(Path::new(SCENARIO), &team.trail(), &[]).unwrap();
+        let (code, doc) = team.show("legacy-list");
+        assert_eq!(code, 0);
+        assert_eq!(doc["columns"]["id"], "text");
+        assert_eq!(doc["columns"]["total"], "text");
+        assert_eq!(doc["columns"]["tags"], "json");
+        assert_eq!(doc["show"], json!(["id", "total"]));
+
+        let rendered_out = team
+            .telar()
+            .args(["query", "legacy-list"])
+            .output()
+            .unwrap();
+        assert_eq!(rendered_out.status.code(), Some(0));
+        let rendered = String::from_utf8_lossy(&rendered_out.stdout);
+        assert!(
+            rendered.contains("c-000001"),
+            "expected row value in text:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("tags (json-only)"),
+            "expected json column in footer:\n{rendered}"
+        );
+    }
 }

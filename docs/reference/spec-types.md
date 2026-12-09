@@ -34,11 +34,11 @@ Frozen plugin declaration frame exposed as `DefinedInstallation.declare` by [`de
 ### `DefineInstallationInput`
 
 ```ts
-import type { AdmissionProblem, AnyEvaluator, AnyObserver, AnyUpcaster, DefineInstallationInput, Installation, InstallationConfigBase, InstallationTest, RunnableAction, Seating, TelarSpecV1, View } from "telar/spec";
-type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<DefineInstallationInput<"acme", InstallationConfigBase>, { readonly name: "acme"; readonly config?: (settings: InstallationConfigBase) => InstallationConfigBase; readonly spec: (config: InstallationConfigBase) => Installation | TelarSpecV1; readonly pack?: (config: InstallationConfigBase, spec: TelarSpecV1) => readonly unknown[]; readonly test?: (config: InstallationConfigBase, spec: TelarSpecV1) => Iterable<InstallationTest>; readonly admit?: (config: InstallationConfigBase) => readonly AdmissionProblem[]; readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>; readonly views?: readonly View[]; readonly runners?: readonly []; readonly sources?: readonly []; readonly evaluators?: readonly AnyEvaluator[]; readonly upcasters?: readonly AnyUpcaster[]; readonly observers?: readonly AnyObserver[]; readonly actions?: readonly RunnableAction[]; readonly seating?: Seating<readonly []>; readonly capabilities?: readonly string[]; readonly opens?: readonly string[]; readonly wraps?: readonly string[] }> = true;
+import type { AdmissionProblem, AnyEvaluator, AnyObserver, AnyUpcaster, DefineInstallationInput, Installation, InstallationConfigBase, InstallationTest, Query, RunnableAction, Seating, TelarSpecV1, View } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<DefineInstallationInput<"acme", InstallationConfigBase>, { readonly name: "acme"; readonly config?: (settings: InstallationConfigBase) => InstallationConfigBase; readonly spec: (config: InstallationConfigBase) => Installation | TelarSpecV1; readonly pack?: (config: InstallationConfigBase, spec: TelarSpecV1) => readonly unknown[]; readonly test?: (config: InstallationConfigBase, spec: TelarSpecV1) => Iterable<InstallationTest>; readonly admit?: (config: InstallationConfigBase) => readonly AdmissionProblem[]; readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>; readonly views?: readonly View[]; readonly queries?: readonly Query[]; readonly runners?: readonly []; readonly sources?: readonly []; readonly evaluators?: readonly AnyEvaluator[]; readonly upcasters?: readonly AnyUpcaster[]; readonly observers?: readonly AnyObserver[]; readonly actions?: readonly RunnableAction[]; readonly seating?: Seating<readonly []>; readonly capabilities?: readonly string[]; readonly opens?: readonly string[]; readonly wraps?: readonly string[] }> = true;
 ```
 
-Input object accepted by [`defineInstallation`](spec-core.md#defineinstallation), binding `name` and `spec` with optional `config`, `pack`, `test`, `admit`, `fills`, `views`, `runners`, `sources`, `evaluators`, [`upcasters`](upcasters.md), `observers`, `actions`, `seating`, `capabilities`, `opens`, and `wraps`. See [Installation](../learn/01-why-telar.md#installation).
+Input object accepted by [`defineInstallation`](spec-core.md#defineinstallation), binding `name` and `spec` with optional `config`, `pack`, `test`, `admit`, `fills`, `views`, deprecated `queries`, `runners`, `sources`, `evaluators`, [`upcasters`](upcasters.md), `observers`, `actions`, `seating`, `capabilities`, `opens`, and `wraps`. See [Installation](../learn/01-why-telar.md#installation).
 
 ### `DefinedInstallation`
 
@@ -98,11 +98,11 @@ Utility type extracting the typed `SourcesConfig<Sources>` configuration shape f
 ### `TrailProof`
 
 ```ts
-import type { TrailProof, View, ViewArgInput, ViewArgs } from "telar/spec";
-type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<TrailProof<number, ViewArgs>, { readonly view: View<number, ViewArgs>; readonly args?: ViewArgInput<ViewArgs>; readonly rows: readonly number[] }> = true;
+import type { Query, QueryArgInput, QueryArgs, TrailProof, View, ViewArgInput } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<TrailProof<number, QueryArgs>, { readonly view: View<number, QueryArgs>; readonly query?: undefined; readonly args?: ViewArgInput<QueryArgs>; readonly rows: readonly number[] } | { readonly query: Query<number, QueryArgs>; readonly view?: undefined; readonly args?: QueryArgInput<QueryArgs>; readonly rows: readonly number[] }> = true;
 ```
 
-View assertion attached to a passing [`InstallationTest`](#installationtest) in [`defineInstallation`](spec-core.md#defineinstallation), naming a declared `view`, optional `args`, and expected decoded `rows`. See [Query](../learn/05-versions-and-queries.md#query) and [Scenario](../learn/05-versions-and-queries.md#scenario).
+View (or deprecated query) assertion attached to a passing [`InstallationTest`](#installationtest) in [`defineInstallation`](spec-core.md#defineinstallation), naming a declared `view` (or deprecated `query`), optional `args`, and expected decoded `rows`. See [Query](../learn/05-versions-and-queries.md#query) and [Scenario](../learn/05-versions-and-queries.md#scenario).
 
 ### `Installation`
 

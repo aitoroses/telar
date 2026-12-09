@@ -13,6 +13,16 @@ import {
   type Upcast,
 } from "./upcaster.js";
 import {
+  QueryError,
+  bindQuery,
+  decodeQueryRows,
+  issueText as queryIssueText,
+  queryUsage,
+  type Query,
+  type QueryArgInput,
+  type QueryArgs,
+} from "./query.js";
+import {
   ViewError,
   admitView,
   bindView,
@@ -23,7 +33,6 @@ import {
   viewUsage,
   type View,
   type ViewArgInput,
-  type ViewArgs,
   type ViewMeta,
   type ViewParam,
 } from "./view.js";
@@ -54,12 +63,25 @@ export interface InstallationConfigBase<
   readonly slots?: Readonly<Record<string, number>> | undefined;
 }
 
-/** Runs a declared view on the scenario's trail, as `telar query` runs it, and expects its decoded rows. */
-export interface TrailProof<Row = unknown, A extends ViewArgs = ViewArgs> {
+interface ViewTrailProof<Row = unknown, A extends QueryArgs = QueryArgs> {
   readonly view: View<Row, A>;
+  readonly query?: undefined;
   readonly args?: ViewArgInput<A>;
   readonly rows: readonly Row[];
 }
+
+interface QueryTrailProof<Row = unknown, A extends QueryArgs = QueryArgs> {
+  /** @deprecated Use `view` with `defineView` instead. */
+  readonly query: Query<Row, A>;
+  readonly view?: undefined;
+  readonly args?: QueryArgInput<A>;
+  readonly rows: readonly Row[];
+}
+
+/** Runs a declared view (or deprecated query) on the scenario's trail, as `telar query` runs it, and expects its decoded rows. */
+export type TrailProof<Row = unknown, A extends QueryArgs = QueryArgs> =
+  | ViewTrailProof<Row, A>
+  | QueryTrailProof<Row, A>;
 
 /**
  * One scenario `telar test` runs. With `failsWith` it is a mutant: it must fail, and its failure
@@ -122,6 +144,8 @@ export interface DefineInstallationInput<
   readonly admit?: (config: OutputConfig) => readonly AdmissionProblem[];
   readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>;
   readonly views?: readonly View[];
+  /** @deprecated Use `views` with `defineView` instead. */
+  readonly queries?: readonly Query[];
   readonly runners?: Runners;
   readonly sources?: Sources;
   readonly evaluators?: readonly AnyEvaluator[];
@@ -223,6 +247,7 @@ interface RuntimeInstallInput {
   admit?(config: RuntimeConfigBase): readonly AdmissionProblem[];
   readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>;
   readonly views?: readonly View[];
+  readonly queries?: readonly Query[];
   readonly runners?: readonly AnyRunner[];
   readonly sources?: readonly AnySource[];
   readonly evaluators?: readonly AnyEvaluator[];
@@ -246,6 +271,20 @@ function viewTable(views: readonly View[]): ReadonlyMap<string, View> {
   return table;
 }
 
+function queryTable(
+  queries: readonly Query[],
+  views: ReadonlyMap<string, View>,
+): ReadonlyMap<string, Query> {
+  const table = new Map<string, Query>();
+  for (const query of queries) {
+    if (views.has(query.name) || table.has(query.name)) {
+      throw new QueryError("INVALID_QUERY", `query ${query.name} is declared twice`);
+    }
+    table.set(query.name, query);
+  }
+  return table;
+}
+
 type ViewResolution =
   | {
       readonly ok: true;
@@ -256,7 +295,41 @@ type ViewResolution =
     }
   | { readonly ok: false; readonly code: string; readonly message: string; readonly fix: string };
 
-function resolveView(views: ReadonlyMap<string, View>, args: unknown): ViewResolution {
+function resolveDeprecatedQuery(query: Query, given: readonly string[]): ViewResolution {
+  const usage = `Run ${queryUsage(query)}.`;
+  const names = Object.keys(query.args);
+  if (given.length !== names.length) {
+    const message = `query ${query.name} takes ${String(names.length)} argument(s), got ${String(given.length)}`;
+    return { ok: false, code: "INVALID_QUERY_ARGS", message, fix: usage };
+  }
+  const argMap = Object.fromEntries(names.map((arg, i) => [arg, given[i] ?? ""]));
+  const bound = bindQuery(query, argMap);
+  if (!bound.ok) {
+    const message = `query ${query.name}: ${bound.issues.map(queryIssueText).join("; ")}`;
+    return { ok: false, code: "INVALID_QUERY_ARGS", message, fix: usage };
+  }
+  const meta: ViewMeta = {
+    name: query.name,
+    summary: "",
+    args: Object.entries(query.args).map(([argName, arg]) => ({
+      name: argName,
+      ...(arg.description !== undefined ? { description: arg.description } : {}),
+    })),
+    columns: {},
+    show: [],
+    match: [],
+    limit: 0,
+    next: [],
+    examples: [],
+  };
+  return { ok: true, sql: bound.sql, params: bound.params, args: argMap, meta };
+}
+
+function resolveView(
+  views: ReadonlyMap<string, View>,
+  queries: ReadonlyMap<string, Query>,
+  args: unknown,
+): ViewResolution {
   const name = isRec(args) ? args["name"] : undefined;
   const raw: unknown = isRec(args) ? args["args"] : undefined;
   const given = Array.isArray(raw)
@@ -264,7 +337,9 @@ function resolveView(views: ReadonlyMap<string, View>, args: unknown): ViewResol
     : [];
   const view = typeof name === "string" ? views.get(name) : undefined;
   if (view === undefined) {
-    const known = [...views.values()].map(viewUsage);
+    const query = typeof name === "string" ? queries.get(name) : undefined;
+    if (query !== undefined) return resolveDeprecatedQuery(query, given);
+    const known = [...[...views.values()].map(viewUsage), ...[...queries.values()].map(queryUsage)];
     return {
       ok: false,
       code: "UNKNOWN_QUERY",
@@ -303,21 +378,46 @@ function resolveView(views: ReadonlyMap<string, View>, args: unknown): ViewResol
   return { ok: true, sql: bound.sql, params: bound.params, args: argMap, meta };
 }
 
-function proofWire(views: ReadonlyMap<string, View>, proof: TrailProof): unknown {
-  const { view } = proof;
-  if (views.get(view.name) !== view) {
-    throw new ViewError(
+function proofWire(
+  views: ReadonlyMap<string, View>,
+  queries: ReadonlyMap<string, Query>,
+  proof: TrailProof,
+): unknown {
+  if (proof.view !== undefined) {
+    const { view } = proof;
+    if (views.get(view.name) !== view) {
+      throw new ViewError(
+        "UNKNOWN_QUERY",
+        `proof view ${view.name} is not declared; list it in defineInstallation({ views })`,
+      );
+    }
+    const bound = bindView(view, proof.args ?? {});
+    if (!bound.ok) {
+      const detail = bound.issues.map(issueText).join("; ");
+      throw new ViewError("INVALID_QUERY_ARGS", `proof of ${view.name}: ${detail}`);
+    }
+    return {
+      view: view.name,
+      sql: bound.sql,
+      params: bound.params,
+      args: proof.args ?? {},
+      rows: proof.rows,
+    };
+  }
+  const { query } = proof;
+  if (queries.get(query.name) !== query && views.get(query.name) !== query) {
+    throw new QueryError(
       "UNKNOWN_QUERY",
-      `proof view ${view.name} is not declared; list it in defineInstallation({ views })`,
+      `proof query ${query.name} is not declared; list it in defineInstallation({ queries })`,
     );
   }
-  const bound = bindView(view, proof.args ?? {});
+  const bound = bindQuery(query, proof.args ?? {});
   if (!bound.ok) {
-    const detail = bound.issues.map(issueText).join("; ");
-    throw new ViewError("INVALID_QUERY_ARGS", `proof of ${view.name}: ${detail}`);
+    const detail = bound.issues.map(queryIssueText).join("; ");
+    throw new QueryError("INVALID_QUERY_ARGS", `proof of ${query.name}: ${detail}`);
   }
   return {
-    view: view.name,
+    query: query.name,
     sql: bound.sql,
     params: bound.params,
     args: proof.args ?? {},
@@ -325,19 +425,31 @@ function proofWire(views: ReadonlyMap<string, View>, proof: TrailProof): unknown
   };
 }
 
-function formatInstallationTest(views: ReadonlyMap<string, View>, test: InstallationTest): unknown {
+function formatInstallationTest(
+  views: ReadonlyMap<string, View>,
+  queries: ReadonlyMap<string, Query>,
+  test: InstallationTest,
+): unknown {
   return test.proofs === undefined
     ? test
-    : { ...test, proofs: test.proofs.map((proof) => proofWire(views, proof)) };
+    : { ...test, proofs: test.proofs.map((proof) => proofWire(views, queries, proof)) };
 }
 
-function viewRows(views: ReadonlyMap<string, View>, args: unknown): readonly unknown[] {
+function viewRows(
+  views: ReadonlyMap<string, View>,
+  queries: ReadonlyMap<string, Query>,
+  args: unknown,
+): readonly unknown[] {
   const name = isRec(args) ? args["name"] : undefined;
   const view = typeof name === "string" ? views.get(name) : undefined;
-  if (view === undefined) {
-    throw new ViewError("UNKNOWN_QUERY", `no declared view named ${JSON.stringify(name)}`);
+  if (view !== undefined) {
+    return decodeViewRows(view, isRec(args) ? args["rows"] : undefined);
   }
-  return decodeViewRows(view, isRec(args) ? args["rows"] : undefined);
+  const query = typeof name === "string" ? queries.get(name) : undefined;
+  if (query !== undefined) {
+    return decodeQueryRows(query, isRec(args) ? args["rows"] : undefined);
+  }
+  throw new ViewError("UNKNOWN_QUERY", `no declared view named ${JSON.stringify(name)}`);
 }
 
 const RUNNER_FILL_POINTS = ["runner:wake", "runner:poll", "runner:end"] as const;
@@ -594,6 +706,7 @@ export function defineInstallation(
 > {
   const fills = input.fills ?? {};
   const views = viewTable(input.views ?? []);
+  const queries = queryTable(input.queries ?? [], views);
   const runnerList = Object.freeze([...(input.runners ?? [])]);
   const runners = runnerTable(input.name, runnerList, fills);
   const sourceList = Object.freeze([...(input.sources ?? [])]);
@@ -636,7 +749,7 @@ export function defineInstallation(
       return {
         type: "answer",
         id,
-        value: { done: false, test: formatInstallationTest(views, step.value) },
+        value: { done: false, test: formatInstallationTest(views, queries, step.value) },
       };
     } catch (err) {
       testStream = undefined;
@@ -721,7 +834,9 @@ export function defineInstallation(
         const compiled = resolveCompiledSpec(cfg);
         const tests =
           input.test !== undefined
-            ? Array.from(input.test(cfg, compiled), (test) => formatInstallationTest(views, test))
+            ? Array.from(input.test(cfg, compiled), (test) =>
+                formatInstallationTest(views, queries, test),
+              )
             : [];
         return { type: "answer", id, value: tests };
       }
@@ -738,10 +853,10 @@ export function defineInstallation(
         };
       }
       if (point === "install:query") {
-        return { type: "answer", id, value: resolveView(views, args) };
+        return { type: "answer", id, value: resolveView(views, queries, args) };
       }
       if (point === "install:query-rows") {
-        return { type: "answer", id, value: viewRows(views, args) };
+        return { type: "answer", id, value: viewRows(views, queries, args) };
       }
       if (point === "install:runners") {
         return { type: "answer", id, value: [...runners.keys()] };
@@ -823,6 +938,7 @@ export function defineInstallation(
         err instanceof ActionError ||
         err instanceof EvaluatorError ||
         err instanceof UpcasterError ||
+        err instanceof QueryError ||
         err instanceof ViewError ||
         err instanceof RunnerError ||
         err instanceof SourceError ||
