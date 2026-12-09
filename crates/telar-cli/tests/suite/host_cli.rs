@@ -1887,7 +1887,7 @@ export default {{
         let stderr = String::from_utf8(out).unwrap();
         let line = stderr
             .lines()
-            .find_map(|l| l.split_once("reason=wake failed: ").map(|(_, rest)| rest))
+            .find_map(|l| l.strip_prefix("seat s-000001: "))
             .unwrap_or_else(|| panic!("no seat failure in {stderr}"));
         let refusal: Value = serde_json::from_str(line).unwrap();
         assert_eq!(refusal["code"], json!("RUNNER_NOT_FOUND"), "{refusal}");
@@ -2307,6 +2307,50 @@ export default {{
         bin
     }
 
+    fn write_runner_config_with_user(world: &FakeWorld, runner_bin: &Path, check_bin: &Path) {
+        write_installation_module(world);
+        let bin = runner_bin.to_str().unwrap();
+        let cfg = format!(
+            r#"import {{ workSpec }} from "./installation.js";
+
+const spec = {{
+  ...workSpec,
+  roles: {{ ...workSpec.roles, user: {{ view: "all" }} }},
+  roster: {{ seating: {{}}, caps: {{}}, bindings: {{ user: {{ by: "all" }} }}, grants: {{ acme: {{ process: [{{ executable: {bin:?}, argsPrefix: [] }}] }} }} }},
+}};
+
+export default {{
+  name: "acme",
+  spec,
+  initialCases: [
+    {{ kind: "open", protocol: "work", data: {{ title: "Ship host" }} }},
+    {{ kind: "open", protocol: "watcher", data: {{ title: "Other case" }} }},
+  ],
+  seating: {{
+    runner: "acme/runner/fake/1",
+    options: {{ bin: {bin:?} }},
+    roles: {{ user: {{ manual: true }} }},
+  }},
+  checks: {{ command: [{:?}] }},
+}};
+"#,
+            check_bin.to_str().unwrap()
+        );
+        fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
+    }
+
+    fn bare_show_json(world: &FakeWorld) -> Value {
+        let out = world
+            .telar()
+            .args(["show", "--json"])
+            .assert()
+            .code(0)
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&out).unwrap()
+    }
+
     fn assert_status_all_matches_stuck(world: &FakeWorld, expected: &Value) {
         let out = world
             .telar()
@@ -2320,13 +2364,27 @@ export default {{
         assert_eq!(&all["instances"][0]["stuckSeats"], expected);
     }
 
-    fn assert_single_failure_marks_stuck(
+    fn assert_consecutive_failure_marks_stuck(
         world: &FakeWorld,
         expected_error: &str,
         expected_thread: &Value,
     ) -> Value {
+        let first_stderr = run_host_once_stderr(world);
+        assert!(first_stderr.contains("seat s-000001:"), "{first_stderr}");
+        assert!(first_stderr.contains(expected_error), "{first_stderr}");
+        assert!(!first_stderr.contains("STUCK_NOTICE"), "{first_stderr}");
+        assert_eq!(world.host_show()["stuckSeats"], json!([]));
+        let turn: Value = serde_json::from_str(
+            &fs::read_to_string(world.xdg_state.join("telar/acme/turns/s-000001.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(turn["phase"], json!("wake-failed"));
+
         let stderr = run_host_once_stderr(world);
-        assert!(stderr.contains("STUCK_NOTICE "), "{stderr}");
+        assert!(
+            stderr.contains("STUCK_NOTICE target=role:user "),
+            "{stderr}"
+        );
         assert!(stderr.contains("seat=s-000001"), "{stderr}");
         assert!(stderr.contains(expected_error), "{stderr}");
         let stuck = world.host_show()["stuckSeats"].clone();
@@ -2334,7 +2392,55 @@ export default {{
         assert_eq!(stuck[0]["seat"], json!("s-000001"));
         assert_eq!(&stuck[0]["thread"], expected_thread);
         assert!(stuck[0]["error"].as_str().unwrap().contains(expected_error));
+        let user_show = bare_show_json(world);
+        assert_eq!(user_show["seat"]["role"], json!("user"));
+        let unread = user_show["unread"].as_array().unwrap();
+        assert_eq!(unread.len(), 1, "{user_show}");
+        assert_eq!(unread[0]["kind"], json!("stuck-notice"));
+        assert!(unread[0]["text"].as_str().unwrap().contains(expected_error));
         stuck
+    }
+
+    #[test]
+    fn transient_wake_failure_retries_and_recovers_on_next_pass() {
+        let world = FakeWorld::new("host-transient-wake-retry");
+        let spawn_fail = world.root.join("spawn-fail");
+        let tell_fail = world.root.join("tell-fail");
+        fs::write(&spawn_fail, "timed out after 10000ms").unwrap();
+        let runner_bin = write_failing_runner(&world, &spawn_fail, &tell_fail);
+        let check_bin = write_fake_checker(&world);
+        write_runner_config_with_user(&world, &runner_bin, &check_bin);
+
+        let p1 = run_host_once_stderr(&world);
+        assert!(p1.contains("timed out after 10000ms"), "{p1}");
+        assert!(!p1.contains("STUCK_NOTICE"), "{p1}");
+        assert_eq!(world.host_show()["stuckSeats"], json!([]));
+
+        fs::remove_file(&spawn_fail).unwrap();
+        assert_eq!(run_host_once_stderr(&world), "");
+        assert_eq!(world.host_show()["stuckSeats"], json!([]));
+        let spawns = world
+            .read_log()
+            .lines()
+            .filter(|l| l.starts_with("SPAWN "))
+            .count();
+        assert_eq!(spawns, 2);
+
+        answer_empty(&world, "acme/s-000001", "c-000001");
+        set_fake_thread(&world, "idle", 1);
+        assert_eq!(run_host_once_stderr(&world), "");
+
+        fs::write(&world.check_file, "world.reopen").unwrap();
+        fs::write(&tell_fail, "transient tell timeout").unwrap();
+        let p3 = run_host_once_stderr(&world);
+        assert!(p3.contains("transient tell timeout"), "{p3}");
+        assert!(!p3.contains("STUCK_NOTICE"), "{p3}");
+        assert_eq!(world.host_show()["stuckSeats"], json!([]));
+
+        fs::remove_file(&tell_fail).unwrap();
+        assert_eq!(run_host_once_stderr(&world), "");
+        assert_eq!(world.host_show()["stuckSeats"], json!([]));
+        assert_eq!(tell_lines(&world).len(), 2);
     }
 
     #[test]
@@ -2345,11 +2451,12 @@ export default {{
         fs::write(&spawn_fail, "auth token expired").unwrap();
         let runner_bin = write_failing_runner(&world, &spawn_fail, &tell_fail);
         let check_bin = write_fake_checker(&world);
-        write_runner_config(&world, &runner_bin, &check_bin);
+        write_runner_config_with_user(&world, &runner_bin, &check_bin);
 
-        let stuck = assert_single_failure_marks_stuck(&world, "auth token expired", &Value::Null);
+        let stuck =
+            assert_consecutive_failure_marks_stuck(&world, "auth token expired", &Value::Null);
         assert_status_all_matches_stuck(&world, &stuck);
-        for pass in 2..=4 {
+        for pass in 3..=5 {
             assert_eq!(
                 run_host_once_stderr(&world),
                 "",
@@ -2362,7 +2469,7 @@ export default {{
             .lines()
             .filter(|l| l.starts_with("SPAWN "))
             .count();
-        assert_eq!(spawns, 1);
+        assert_eq!(spawns, 2);
 
         let text = status_text(&world);
         assert!(
@@ -2391,12 +2498,15 @@ export default {{
         let tell_fail = world.root.join("tell-fail");
         let runner_bin = write_failing_runner(&world, &spawn_fail, &tell_fail);
         let check_bin = write_fake_checker(&world);
-        write_runner_config(&world, &runner_bin, &check_bin);
+        write_runner_config_with_user(&world, &runner_bin, &check_bin);
 
         assert_eq!(run_host_once_stderr(&world), "");
         set_fake_thread(&world, "idle", 1);
         let stderr = run_host_once_stderr(&world);
-        assert!(stderr.contains("STUCK_NOTICE "), "{stderr}");
+        assert!(
+            stderr.contains("STUCK_NOTICE target=role:user "),
+            "{stderr}"
+        );
         assert!(stderr.contains("c-000001"), "{stderr}");
         assert_eq!(tell_lines(&world).len(), 0);
         let stuck = world.host_show()["stuckSeats"].clone();
@@ -2404,6 +2514,9 @@ export default {{
         assert_eq!(stuck[0]["seat"], json!("s-000001"));
         assert_eq!(stuck[0]["thread"], json!("thread-1"));
         assert!(stuck[0].get("error").is_none(), "{stuck}");
+        let user_show = bare_show_json(&world);
+        assert_eq!(user_show["seat"]["role"], json!("user"));
+        assert_eq!(user_show["unread"].as_array().unwrap().len(), 1);
 
         set_fake_thread(&world, "idle", 2);
         assert_eq!(run_host_once_stderr(&world), "");
@@ -2417,7 +2530,7 @@ export default {{
         let tell_fail = world.root.join("tell-fail");
         let runner_bin = write_failing_runner(&world, &spawn_fail, &tell_fail);
         let check_bin = write_fake_checker(&world);
-        write_runner_config(&world, &runner_bin, &check_bin);
+        write_runner_config_with_user(&world, &runner_bin, &check_bin);
 
         assert_eq!(run_host_once_stderr(&world), "");
         answer_empty(&world, "acme/s-000001", "c-000001");
@@ -2426,11 +2539,14 @@ export default {{
 
         fs::write(&world.check_file, "world.reopen").unwrap();
         fs::write(&tell_fail, "permanent tell failure").unwrap();
-        let stuck =
-            assert_single_failure_marks_stuck(&world, "permanent tell failure", &json!("thread-1"));
+        let stuck = assert_consecutive_failure_marks_stuck(
+            &world,
+            "permanent tell failure",
+            &json!("thread-1"),
+        );
         assert_status_all_matches_stuck(&world, &stuck);
         assert_eq!(run_host_once_stderr(&world), "");
-        assert_eq!(tell_lines(&world).len(), 1);
+        assert_eq!(tell_lines(&world).len(), 2);
         let text = status_text(&world);
         assert!(
             text.contains("\nstuck seats\n  s-000001  worker  thread-1  "),
@@ -2444,6 +2560,6 @@ export default {{
         set_fake_thread(&world, "active", 1);
         assert_eq!(run_host_once_stderr(&world), "");
         assert_eq!(world.host_show()["stuckSeats"], json!([]));
-        assert_eq!(tell_lines(&world).len(), 1);
+        assert_eq!(tell_lines(&world).len(), 2);
     }
 }

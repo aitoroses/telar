@@ -9,6 +9,7 @@ use super::home::{
     CHECK_ERRORS, CliEnv, ErrorRecord, InstallationHome, PauseState, RegisteredInstance,
     SEAT_KEY_ERRORS, UnobservableMap, awaited_check_key, seat_key_error_key,
 };
+use super::host_runner::verified_stuck_notice_replies;
 use super::plugins::InstallationSource;
 use super::query::{SectionTarget, cache_for, evaluate_sections, open_readonly_store};
 use super::refusal::{cli_refusal, render_refusal};
@@ -118,30 +119,69 @@ fn cmd_show_seat<O: Write, E: Write>(
         Ok(ctx) => ctx,
         Err(msg) => return streams.failed(&msg),
     };
-    let (doc, now) = match build_show_doc(&context, mode, cli_env) {
+    let (doc, now) = match build_show_doc(&context, mode, cli_env, streams.err) {
         Ok(built) => built,
         Err(refusal) => return streams.refused(&refusal),
     };
     emit_show_doc(&doc, fields, (mode, pager, format, now), cli_env, streams)
 }
 
+fn resolve_show_seat_id(
+    context: &Context,
+    world: &ReplayedWorld,
+    instance: &str,
+) -> Result<SeatId, Refusal> {
+    context.seat().map_or_else(
+        || resolve_manual_seat_for_show_world(world, instance),
+        |address| {
+            SeatId::new(&address.seat).map_err(|e| {
+                cli_refusal(
+                    "INVALID_SEAT",
+                    e.to_string(),
+                    "Use the TELAR_SEAT the host gave this seat.",
+                )
+            })
+        },
+    )
+}
+
+fn attach_show_stuck_replies(
+    home: &InstallationHome,
+    store: &SqliteTrailStore,
+    doc: &mut ShowDoc,
+    err: &mut impl Write,
+) {
+    let targets: Vec<(CaseId, String)> = doc
+        .unread
+        .iter()
+        .filter(|m| m.kind == "stuck-notice" && m.text.is_some())
+        .filter_map(|m| Some((CaseId::new(&m.case).ok()?, m.message.clone())))
+        .collect();
+    let mut notes = Vec::new();
+    let matched = verified_stuck_notice_replies(home, store, &targets, &mut notes);
+    for note in notes {
+        drop(writeln!(err, "{note}"));
+    }
+    for msg in &mut doc.unread {
+        if msg.kind == "stuck-notice"
+            && let Some(reply) = matched.get(&msg.message)
+            && let Some(text) = &mut msg.text
+        {
+            text.push_str("\nLast reply: ");
+            text.push_str(reply);
+        }
+    }
+}
+
 fn build_show_doc(
     context: &Context,
     mode: ShowMode,
     cli_env: &CliEnv,
+    err: &mut impl Write,
 ) -> Result<(ShowDoc, TimestampMs), Refusal> {
     let home = context.home(cli_env)?;
-    let world = replay_show_world(&home, context.seat().map(|a| a.seat.as_str()))?;
-    let seat_id = match context.seat() {
-        Some(address) => SeatId::new(&address.seat).map_err(|e| {
-            cli_refusal(
-                "INVALID_SEAT",
-                e.to_string(),
-                "Use the TELAR_SEAT the host gave this seat.",
-            )
-        })?,
-        None => resolve_manual_seat_for_show_world(&world, &home.name)?,
-    };
+    let (world, store) = replay_show_world(&home, context.seat().map(|a| a.seat.as_str()))?;
+    let seat_id = resolve_show_seat_id(context, &world, &home.name)?;
     let Some(seat) = world.seats().get(&seat_id) else {
         return Err(cli_refusal(
             "UNKNOWN_SEAT",
@@ -159,27 +199,28 @@ fn build_show_doc(
         &targets,
     )?;
     let inputs = ShowInputs {
-        instance: home.name,
+        instance: home.name.clone(),
         world: &world,
         seat_id: &seat_id,
         sections,
         now,
         mode,
     };
-    let doc = build::show(&inputs).ok_or_else(|| {
+    let mut doc = build::show(&inputs).ok_or_else(|| {
         cli_refusal(
             "UNKNOWN_SEAT",
             format!("the trail has no seat {seat_id}"),
             "Use the TELAR_SEAT the host gave this seat.",
         )
     })?;
+    attach_show_stuck_replies(&home, &store, &mut doc, err);
     Ok((doc, now))
 }
 
 fn replay_show_world(
     home: &InstallationHome,
     seat: Option<&str>,
-) -> Result<ReplayedWorld, Refusal> {
+) -> Result<(ReplayedWorld, SqliteTrailStore), Refusal> {
     if let Some(seat_id) = seat
         && !home.has_trail()
     {
@@ -196,15 +237,15 @@ fn replay_show_world(
     let store = open_readonly_store(home).map_err(|(code, msg)| {
         cli_refusal(code, msg, "Run telar host once to create the trail.")
     })?;
-    replay_from_store_with(&store, &default_validators(), &mut default_evaluators()).map_err(
-        |err| {
+    let world = replay_from_store_with(&store, &default_validators(), &mut default_evaluators())
+        .map_err(|err| {
             cli_refusal(
                 "REPLAY_ERROR",
                 err.to_string(),
                 "Run telar replay to see where the trail breaks.",
             )
-        },
-    )
+        })?;
+    Ok((world, store))
 }
 
 fn collect_seat_section_targets<'a>(

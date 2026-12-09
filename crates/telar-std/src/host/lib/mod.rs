@@ -22,11 +22,10 @@ pub use self::seat::{
 };
 pub use self::source::{SourceInstance, SourcePoll, SourceProblem, parse_sources, poll_source};
 pub use self::turn::{
-    ActionableRoles, CaseSeatStatus, CaseStatus, EscalationSeatState, SeatWork, StuckNotice,
-    StuckNoticeToken, StuckReason, StuckTarget, ThreadSnapshot, ThreadStatus, Turn, TurnOutcome,
-    TurnPhase, TurnRecord, WakeFailure, WakeKind, classify_case_status, decide_turn,
-    initial_turn_record, initial_wake_kind, record_turn_wake_failure, resolve_stuck_target,
-    short_digest,
+    ActionableRoles, CaseSeatStatus, CaseStatus, SeatWork, StuckNotice, StuckNoticeToken,
+    StuckReason, StuckTarget, ThreadSnapshot, ThreadStatus, Turn, TurnOutcome, TurnPhase,
+    TurnRecord, WakeFailure, WakeKind, classify_case_status, decide_turn, initial_turn_record,
+    initial_wake_kind, record_turn_wake_failure, resolve_stuck_role, short_digest,
 };
 
 use thiserror::Error;

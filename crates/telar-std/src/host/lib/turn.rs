@@ -157,6 +157,7 @@ impl StuckReason {
 pub enum TurnPhase {
     Clear,
     Woken,
+    WakeFailed,
     Stuck,
 }
 
@@ -186,7 +187,6 @@ pub struct TurnRecord {
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum StuckTarget {
     Role { role: String },
-    User,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,28 +250,19 @@ impl StuckNoticeToken {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EscalationSeatState {
-    AutomatedSeated,
-    Manual,
-    Unseated,
-}
-
 #[must_use]
-pub fn resolve_stuck_target(
+pub fn resolve_stuck_role(
     on_stuck_role: Option<&str>,
     stuck_role: &str,
-    seat_state: EscalationSeatState,
-) -> StuckTarget {
-    let Some(role) = on_stuck_role else {
-        return StuckTarget::User;
-    };
-    if role == stuck_role || seat_state != EscalationSeatState::AutomatedSeated {
-        return StuckTarget::User;
+    fallback_roles: &[String],
+) -> Option<String> {
+    if let Some(role) = on_stuck_role.filter(|r| *r != stuck_role) {
+        return Some(role.to_owned());
     }
-    StuckTarget::Role {
-        role: role.to_owned(),
-    }
+    fallback_roles
+        .iter()
+        .find(|r| r.as_str() != stuck_role)
+        .cloned()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -424,27 +415,34 @@ pub fn record_turn_wake_failure(
 ) -> Result<WakeFailure, HostStdError> {
     let digest = work.digest()?;
     let reason = StuckReason::WakeFailed(error.to_owned());
-    let episode = episode_id(&digest, &told_turn);
-    let already_notified = prev.is_some_and(|p| {
-        p.phase == TurnPhase::Stuck && p.digest == digest && p.notified_episode.as_deref().is_some()
+    let already_stuck = prev.is_some_and(|p| p.phase == TurnPhase::Stuck && p.digest == digest);
+    let repeated_failure = prev.is_some_and(|p| {
+        p.phase == TurnPhase::WakeFailed && p.digest == digest && p.reason.as_ref() == Some(&reason)
     });
-    let notice = (!already_notified).then(|| StuckNoticeToken {
-        episode: episode.clone(),
-        seat: work.seat.clone(),
-        cases: cases.clone(),
-        reason: reason.clone(),
-    });
-    let notified_episode = if already_notified {
-        prev.and_then(|p| p.notified_episode.clone())
+    let (phase, notice, notified_episode) = if already_stuck {
+        (
+            TurnPhase::Stuck,
+            None,
+            prev.and_then(|p| p.notified_episode.clone()),
+        )
+    } else if repeated_failure {
+        let episode = episode_id(&digest, &told_turn);
+        let token = StuckNoticeToken {
+            episode: episode.clone(),
+            seat: work.seat.clone(),
+            cases: cases.clone(),
+            reason: reason.clone(),
+        };
+        (TurnPhase::Stuck, Some(token), Some(episode))
     } else {
-        Some(episode)
+        (TurnPhase::WakeFailed, None, None)
     };
     let record = TurnRecord {
         seat: work.seat.clone(),
         thread,
         digest,
         told_turn,
-        phase: TurnPhase::Stuck,
+        phase,
         cases,
         debt_digests: work.debt_digests()?,
         standing_only: work.standing_only,
@@ -573,7 +571,7 @@ fn decide_same_digest(
 ) -> TurnOutcome {
     match prior.phase {
         TurnPhase::Stuck => TurnOutcome::NoOp,
-        TurnPhase::Clear => {
+        TurnPhase::Clear | TurnPhase::WakeFailed => {
             let kind = WakeKind::Work;
             let record = make_record(
                 (work, cases),

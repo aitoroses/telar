@@ -5,11 +5,11 @@ mod tests {
     use telar_core::protocol::{CaseId, CheckId, RoleName, parse_exact_json};
     use telar_core::world::TimestampMs;
     use telar_std::host::{
-        CaseSeatStatus, CaseStatus, EscalationSeatState, LAST_REPLY_MAX_CHARS, RunnerReport,
-        RunnerState, SeatRunnerState, SeatWork, StuckReason, StuckTarget, ThreadSnapshot,
-        ThreadStatus, Turn, TurnOutcome, TurnPhase, WakeFailure, WakeKind, cap_last_reply,
-        classify_case_status, decide_turn, initial_turn_record, parse_runner_report,
-        record_turn_wake_failure, resolve_stuck_target,
+        CaseSeatStatus, CaseStatus, LAST_REPLY_MAX_CHARS, RunnerReport, RunnerState,
+        SeatRunnerState, SeatWork, StuckReason, ThreadSnapshot, ThreadStatus, Turn, TurnOutcome,
+        TurnPhase, TurnRecord, WakeFailure, WakeKind, cap_last_reply, classify_case_status,
+        decide_turn, initial_turn_record, parse_runner_report, record_turn_wake_failure,
+        resolve_stuck_role,
     };
 
     fn idle(turn: &str) -> ThreadSnapshot {
@@ -173,6 +173,17 @@ mod tests {
         assert_eq!(second.phase, TurnPhase::Woken);
     }
 
+    fn fail_wake(prev: Option<&TurnRecord>, work: &SeatWork, err: &str) -> WakeFailure {
+        record_turn_wake_failure(
+            prev,
+            work,
+            vec![String::from("c-000001")],
+            (String::from("thread-1"), String::from("turn:0")),
+            err,
+        )
+        .unwrap()
+    }
+
     #[test]
     fn turn_classify_case_status_covers_all_four_states() {
         let worker = RoleName::new("worker").unwrap();
@@ -190,21 +201,27 @@ mod tests {
             classify_case_status(&act_worker, |_| false, &[]),
             CaseStatus::Running(_)
         ));
-        let WakeFailure {
-            record: stuck_rec, ..
-        } = record_turn_wake_failure(
-            None,
-            &work_with_debt("d1"),
-            vec![String::from("c-000001")],
-            (String::from("thread-1"), String::from("t0")),
-            "boom",
-        )
-        .unwrap();
-        let seat_info = CaseSeatStatus {
+        let work = work_with_debt("d1");
+        let failed_once = fail_wake(None, &work, "boom");
+        assert_eq!(failed_once.record.phase, TurnPhase::WakeFailed);
+        assert!(failed_once.notice.is_none());
+        let seat_once = CaseSeatStatus {
+            role: worker.clone(),
+            seat: "s-000001",
+            runner_state: RunnerState::Idle,
+            turn: Some(&failed_once.record),
+            last_reply: Some("blocked on tool"),
+        };
+        assert!(matches!(
+            classify_case_status(&act_worker, |_| false, &[seat_once]),
+            CaseStatus::Running(_)
+        ));
+        let stuck = fail_wake(Some(&failed_once.record), &work, "boom");
+        let seat_stuck = CaseSeatStatus {
             role: worker,
             seat: "s-000001",
             runner_state: RunnerState::Idle,
-            turn: Some(&stuck_rec),
+            turn: Some(&stuck.record),
             last_reply: Some("blocked on tool"),
         };
         let CaseStatus::Stuck {
@@ -212,7 +229,7 @@ mod tests {
             reason,
             last_reply,
             ..
-        } = classify_case_status(&act_worker, |_| false, &[seat_info])
+        } = classify_case_status(&act_worker, |_| false, &[seat_stuck])
         else {
             panic!("expected Stuck");
         };
@@ -271,23 +288,54 @@ mod tests {
     }
 
     #[test]
-    fn stuck_wake_error_marks_stuck_immediately_with_one_notice() {
+    fn wake_failure_retries_once_and_sticks_on_identical_repeat() {
         let work = work_with_debt("d1");
         let cases = vec![String::from("c-000001")];
-        let WakeFailure { record, notice } = record_turn_wake_failure(
-            None,
-            &work,
-            cases,
-            (String::new(), String::from("turn:0")),
-            "runner unavailable",
-        )
-        .unwrap();
-        assert_eq!(record.phase, TurnPhase::Stuck);
+        let first = fail_wake(None, &work, "runner unavailable");
+        assert_eq!(first.record.phase, TurnPhase::WakeFailed);
         assert_eq!(
-            record.reason,
+            first.record.reason,
             Some(StuckReason::WakeFailed(String::from("runner unavailable")))
         );
-        assert!(notice.is_some());
+        assert!(first.record.notified_episode.is_none());
+        assert!(first.notice.is_none());
+
+        let TurnOutcome::Wake {
+            kind: WakeKind::Work,
+            record: retried,
+            ..
+        } = decide_turn(Some(&first.record), &work, cases, &idle("turn:0")).unwrap()
+        else {
+            panic!("expected retry Wake after WakeFailed");
+        };
+        assert_eq!(retried.phase, TurnPhase::Woken);
+        assert!(retried.reason.is_none());
+
+        let stuck = fail_wake(Some(&first.record), &work, "runner unavailable");
+        assert_eq!(stuck.record.phase, TurnPhase::Stuck);
+        assert!(stuck.record.notified_episode.is_some());
+        assert!(stuck.notice.is_some());
+    }
+
+    #[test]
+    fn wake_failure_different_error_or_digest_stays_wake_failed() {
+        let work = work_with_debt("d1");
+        let first = fail_wake(None, &work, "timeout 1");
+        let diff_err = fail_wake(Some(&first.record), &work, "timeout 2");
+        assert_eq!(diff_err.record.phase, TurnPhase::WakeFailed);
+        assert_eq!(
+            diff_err.record.reason,
+            Some(StuckReason::WakeFailed(String::from("timeout 2")))
+        );
+        assert!(diff_err.notice.is_none());
+
+        let diff_digest = fail_wake(Some(&diff_err.record), &work_with_debt("d2"), "timeout 2");
+        assert_eq!(diff_digest.record.phase, TurnPhase::WakeFailed);
+        assert!(diff_digest.notice.is_none());
+
+        let stuck = fail_wake(Some(&diff_err.record), &work, "timeout 2");
+        assert_eq!(stuck.record.phase, TurnPhase::Stuck);
+        assert!(stuck.notice.is_some());
     }
 
     #[test]
@@ -295,10 +343,22 @@ mod tests {
         let work = work_with_debt("d1");
         let cases = vec![String::from("c-000001")];
         let WakeFailure {
+            record: failed_once,
+            notice: n0,
+        } = record_turn_wake_failure(
+            None,
+            &work,
+            cases.clone(),
+            (String::from("thread-1"), String::from("turn:0")),
+            "boom",
+        )
+        .unwrap();
+        assert!(n0.is_none());
+        let WakeFailure {
             record: stuck,
             notice: first_notice,
         } = record_turn_wake_failure(
-            None,
+            Some(&failed_once),
             &work,
             cases.clone(),
             (String::from("thread-1"), String::from("turn:0")),
@@ -311,8 +371,8 @@ mod tests {
             TurnOutcome::NoOp
         );
         let WakeFailure {
+            record: still_stuck,
             notice: second_notice,
-            ..
         } = record_turn_wake_failure(
             Some(&stuck),
             &work,
@@ -321,6 +381,7 @@ mod tests {
             "boom",
         )
         .unwrap();
+        assert_eq!(still_stuck.phase, TurnPhase::Stuck);
         assert!(second_notice.is_none());
     }
 
@@ -371,7 +432,10 @@ mod tests {
     #[test]
     fn stuck_busy_with_cleared_work_clears_stuck_phase() {
         let work = work_with_debt("d1");
-        let WakeFailure { record: stuck, .. } = record_turn_wake_failure(
+        let WakeFailure {
+            record: failed_once,
+            ..
+        } = record_turn_wake_failure(
             None,
             &work,
             vec![String::from("c-000001")],
@@ -379,6 +443,15 @@ mod tests {
             "err",
         )
         .unwrap();
+        let WakeFailure { record: stuck, .. } = record_turn_wake_failure(
+            Some(&failed_once),
+            &work,
+            vec![String::from("c-000001")],
+            (String::from("thread-1"), String::from("t0")),
+            "err",
+        )
+        .unwrap();
+        assert_eq!(stuck.phase, TurnPhase::Stuck);
         let TurnOutcome::RecordOnly { record } =
             decide_turn(Some(&stuck), &empty_work(), Vec::new(), &busy("t1")).unwrap()
         else {
@@ -388,45 +461,40 @@ mod tests {
     }
 
     #[test]
-    fn on_stuck_role_routes_to_configured_automated_seated_role() {
+    fn resolve_stuck_role_prefers_configured_role_when_distinct() {
         assert_eq!(
-            resolve_stuck_target(Some("lead"), "worker", EscalationSeatState::AutomatedSeated),
-            StuckTarget::Role {
-                role: String::from("lead")
-            }
+            resolve_stuck_role(
+                Some("lead"),
+                "worker",
+                &[String::from("user"), String::from("chief")]
+            ),
+            Some(String::from("lead"))
         );
     }
 
     #[test]
-    fn on_stuck_role_promotes_to_user_when_unset() {
+    fn resolve_stuck_role_falls_back_when_unset_or_equal_to_stuck_role() {
         assert_eq!(
-            resolve_stuck_target(None, "worker", EscalationSeatState::AutomatedSeated),
-            StuckTarget::User
+            resolve_stuck_role(
+                None,
+                "worker",
+                &[String::from("user"), String::from("lead")]
+            ),
+            Some(String::from("user"))
         );
-    }
-
-    #[test]
-    fn on_stuck_role_promotes_to_user_when_equal_to_stuck_role() {
         assert_eq!(
-            resolve_stuck_target(
+            resolve_stuck_role(
                 Some("worker"),
                 "worker",
-                EscalationSeatState::AutomatedSeated
+                &[String::from("worker"), String::from("user")]
             ),
-            StuckTarget::User
-        );
-    }
-
-    #[test]
-    fn on_stuck_role_promotes_to_user_when_manual_or_unseated() {
-        assert_eq!(
-            resolve_stuck_target(Some("lead"), "worker", EscalationSeatState::Manual),
-            StuckTarget::User
+            Some(String::from("user"))
         );
         assert_eq!(
-            resolve_stuck_target(Some("lead"), "worker", EscalationSeatState::Unseated),
-            StuckTarget::User
+            resolve_stuck_role(Some("worker"), "worker", &[String::from("worker")]),
+            None
         );
+        assert_eq!(resolve_stuck_role(None, "worker", &[]), None);
     }
 
     #[test]

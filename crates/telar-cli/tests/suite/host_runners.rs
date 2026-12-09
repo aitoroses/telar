@@ -112,6 +112,11 @@ pub(crate) mod tests {
             serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap()
         }
 
+        fn turn_phase(&self, seat: &str) -> Value {
+            let p = self.xdg[2].join(format!("telar/acme/turns/{seat}.json"));
+            serde_json::from_str::<Value>(&fs::read_to_string(p).unwrap()).unwrap()["phase"].clone()
+        }
+
         fn seat_trail_ref(&self, seat: &str) -> Value {
             self.payloads("seat-bound")
                 .iter()
@@ -265,11 +270,9 @@ pub(crate) mod tests {
                 .filter(|l| l.contains("WAKE_RESUME"))
                 .count()
         };
-        let stuck_stderr = w.host_once_stderr();
-        assert!(stuck_stderr.contains("STUCK_NOTICE"), "{stuck_stderr}");
-        assert_eq!(resumes(), 0);
         assert_eq!(w.host_once_stderr(), "");
-        assert_eq!(resumes(), 0);
+        assert_eq!((w.turn_phase("s-000001"), resumes()), (json!("stuck"), 0));
+        assert_eq!((w.host_once_stderr().as_str(), resumes()), ("", 0));
         assert_eq!(
             w.payloads("work-recorded"),
             [
@@ -594,7 +597,7 @@ pub(crate) mod tests {
     pub(crate) const TWO_CASES: &str = r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"A"}},{kind:"open",protocol:"work",data:{title:"B"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#;
 
     #[test]
-    fn one_seats_failed_wake_does_not_stop_the_pass_and_marks_stuck_without_retry() {
+    fn one_seats_failed_wake_does_not_stop_the_pass_and_marks_stuck_after_second_failure() {
         let w = World::new("host-runner-wake-isolation");
         write_agent(&w);
         init(&w, TWO_CASES, " as never");
@@ -604,8 +607,13 @@ pub(crate) mod tests {
         assert!(!w.log_text().contains("WAKE_NEW seat=s-000001"));
         assert_eq!(w.seat_trail_ref("s-000002"), json!("thread-2"));
 
-        fs::remove_file(&w.fail).unwrap();
         fs::write(&w.mode, "working").unwrap();
+        assert_eq!(w.host_once_stderr(), "");
+        let turn_file = w.xdg[2].join("telar/acme/turns/s-000001.json");
+        let turn: Value = serde_json::from_str(&fs::read_to_string(&turn_file).unwrap()).unwrap();
+        assert_eq!(turn["phase"], json!("stuck"));
+
+        fs::remove_file(&w.fail).unwrap();
         assert_eq!(w.host_once_stderr(), "");
         assert!(!w.log_text().contains("WAKE_NEW seat=s-000001"));
     }

@@ -72,6 +72,25 @@ mod tests {
             serde_json::from_slice(&out.get_output().stdout).unwrap()
         }
 
+        fn bare_show_json(&self) -> Value {
+            let out = self.telar().args(["show", "--json"]).assert().code(0);
+            serde_json::from_slice(&out.get_output().stdout).unwrap()
+        }
+
+        fn bare_show_text(&self) -> String {
+            let out = self.telar().args(["show"]).assert().code(0);
+            String::from_utf8(out.get_output().stdout.clone()).unwrap()
+        }
+
+        fn bare_show_full_text(&self) -> String {
+            let out = self.telar().args(["show", "--full"]).assert().code(0);
+            String::from_utf8(out.get_output().stdout.clone()).unwrap()
+        }
+
+        fn bare_read(&self, msg_id: &str) {
+            self.telar().args(["read", msg_id]).assert().code(0);
+        }
+
         fn log_text(&self) -> String {
             fs::read_to_string(&self.log).unwrap_or_default()
         }
@@ -169,7 +188,8 @@ mod tests {
         "import { ack, answer, check, contract, defineClass, defineInstallation, defineRunner, emit, fields, guide, installation, message, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
         "const w = role(\"worker\", { view: \"all\" });\n",
         "const c = role(\"chief\", { view: \"all\" });\n",
-        "const ops = defineClass(\"ops\", { authorized: [w, c] });\n",
+        "const u = role(\"user\", { view: \"all\" });\n",
+        "const ops = defineClass(\"ops\", { authorized: [w, c, u] });\n",
         "const empty = contract(\"empty\", {});\n",
         "const gate = check(\"gate.done\", { input: empty });\n",
         "const ping = message(\"ping\", { payload: empty, template: () => guide`ping`, ack: ack.none() });\n",
@@ -230,13 +250,13 @@ mod tests {
         "  runners: [fake],\n",
         "  spec: ({ name }) => installation({\n",
         "    name,\n",
-        "    roles: [w, c],\n",
+        "    roles: [w, c, u],\n",
         "    classes: [ops],\n",
         "    root: work,\n",
         "    protocols: [work, desk, closemsg, twostep],\n",
         "    checks: [gate],\n",
         "    messages: [ping],\n",
-        "    roster: { seating: {}, caps: {}, bindings: { worker: { by: \"all\" }, chief: { by: \"all\" } }, grants: { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }] } } },\n",
+        "    roster: { seating: {}, caps: {}, bindings: { worker: { by: \"all\" }, chief: { by: \"all\" }, user: { by: \"all\" } }, grants: { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }] } } },\n",
         "  }),\n",
         "});\n",
         "export const { declare, call } = acme;\n",
@@ -291,7 +311,7 @@ mod tests {
             .assert()
             .code(0);
         let cfg = format!(
-            "import {{ acme as installation }} from \"./installation.ts\";\nexport default {{ ...installation.config({{ name: \"acme\", {config_extra} seating: {{ runner: \"acme/runner/fake/1\", {seating_extra} roles: {{ worker: {{ manual: false }}, chief: {{ manual: false }} }} }} }}), initialCases: [{initial_cases}] }};\n"
+            "import {{ acme as installation }} from \"./installation.ts\";\nexport default {{ ...installation.config({{ name: \"acme\", {config_extra} seating: {{ runner: \"acme/runner/fake/1\", {seating_extra} roles: {{ worker: {{ manual: false }}, chief: {{ manual: false }}, user: {{ manual: true }} }} }} }}), initialCases: [{initial_cases}] }};\n"
         );
         fs::write(world.dir.join("telar.config.ts"), cfg).unwrap();
         fs::write(&world.mode, "working").unwrap();
@@ -346,7 +366,10 @@ mod tests {
         let msg_id = msgs[0]["message"].as_str().unwrap().to_owned();
         let rendered = msgs[0]["text"].as_str().unwrap();
         assert!(rendered.contains("c-000001"), "{rendered}");
-        assert!(!rendered.contains("blocked on missing token"), "{rendered}");
+        assert!(
+            rendered.contains("Last reply: blocked on missing token"),
+            "{rendered}"
+        );
 
         assert_eq!(world.host_once_stderr(), "");
         let log = world.log_text();
@@ -414,9 +437,9 @@ mod tests {
     }
 
     #[test]
-    fn on_stuck_role_delivery_failure_promotes_to_user_without_retry() {
+    fn on_stuck_role_auto_binds_unbound_role() {
         let unseated = setup_world_cases(
-            "on-stuck-role-unseated-promote",
+            "on-stuck-role-autobind-chief",
             r#"onStuckRole: "chief","#,
             r#"{ kind: "open", protocol: "work", data: { title: "Ship P3" } }"#,
         );
@@ -424,13 +447,20 @@ mod tests {
         fs::write(&unseated.mode, "idle").unwrap();
         let stderr = unseated.host_once_stderr();
         assert!(
-            stderr.contains("STUCK_NOTICE target=user seat=s-000001 role=worker cases=c-000001"),
+            stderr.contains(
+                "STUCK_NOTICE target=role:chief seat=s-000001 role=worker cases=c-000001"
+            ),
             "{stderr}"
         );
+        assert_eq!(unseated.stuck_notice_ids("s-000002").len(), 1);
         assert_eq!(unseated.host_once_stderr(), "");
+        assert!(unseated.log_text().contains("wake-new s-000002 chief"));
+    }
 
+    #[test]
+    fn on_stuck_role_falls_back_to_manual_user_when_self_stuck() {
         let world = setup_world_cases(
-            "on-stuck-role-fail-promote",
+            "on-stuck-role-self-stuck-to-user",
             r#"onStuckRole: "chief","#,
             r#"{ kind: "open", protocol: "desk", data: { title: "Chief desk" } }, { kind: "open", protocol: "work", data: { title: "Ship P3" } }"#,
         );
@@ -442,13 +472,29 @@ mod tests {
         assert!(p2.contains("STUCK_NOTICE target=role:chief"), "{p2}");
 
         let p3 = world.host_once_stderr();
+        assert!(p3.contains("seat s-000001:"), "{p3}");
+        assert!(!p3.contains("STUCK_NOTICE"), "{p3}");
+        assert_eq!(world.turn_state("s-000001")["phase"], json!("wake-failed"));
+
+        let p4 = world.host_once_stderr();
         assert!(
-            p3.contains("STUCK_NOTICE target=user seat=s-000001 role=chief cases=c-000002"),
-            "{p3}"
+            p4.contains("STUCK_NOTICE target=role:user seat=s-000001 role=chief cases=c-000002"),
+            "{p4}"
         );
         assert_eq!(
             world.stuck_notices()["s-000001"]["target"],
-            json!({ "kind": "user" })
+            json!({ "kind": "role", "role": "user" })
+        );
+        let user_show = world.bare_show_json();
+        assert_eq!(user_show["seat"]["role"], json!("user"));
+        let unread = user_show["unread"].as_array().unwrap();
+        assert_eq!(unread.len(), 1, "{user_show}");
+        assert_eq!(unread[0]["kind"], json!("stuck-notice"));
+        assert!(
+            unread[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("chief on s-000001")
         );
         assert_eq!(world.host_once_stderr(), "");
         assert_eq!(
@@ -470,7 +516,7 @@ mod tests {
         fs::write(&world.mode, "idle").unwrap();
         fs::write(&world.reply, &long_reply).unwrap();
         let stderr = world.host_once_stderr();
-        assert!(stderr.contains("STUCK_NOTICE target=user"), "{stderr}");
+        assert!(stderr.contains("STUCK_NOTICE target=role:user"), "{stderr}");
 
         let saved = world.seat_state("s-000001")["lastReply"]
             .as_str()
@@ -479,6 +525,17 @@ mod tests {
         assert_eq!(saved.chars().count(), 2_000);
         assert!(saved.starts_with("MARKER_"));
         assert!(!world.trail_contains("MARKER_"));
+
+        let show = world.bare_show_json();
+        assert_eq!(show["seat"]["role"], json!("user"));
+        let msg = &show["unread"][0];
+        let msg_id = msg["message"].as_str().unwrap().to_owned();
+        let text = msg["text"].as_str().unwrap();
+        assert!(text.contains(&format!("\nLast reply: {saved}")), "{text}");
+        assert!(world.bare_show_text().contains("Last reply: MARKER_"));
+        assert!(world.bare_show_full_text().contains(&saved));
+        world.bare_read(&msg_id);
+        assert_eq!(world.stuck_notice_replies(), json!({}));
     }
 
     #[test]
@@ -538,10 +595,13 @@ mod tests {
         let p2 = world.host_once_stderr();
         assert!(
             p2.contains(
-                "STUCK_NOTICE target=user seat=s-000001 role=worker cases=c-000001 reason=ended idle without acting"
+                "STUCK_NOTICE target=role:user seat=s-000001 role=worker cases=c-000001 reason=ended idle without acting"
             ),
             "{p2}"
         );
+        let user_show = world.bare_show_json();
+        assert_eq!(user_show["seat"]["role"], json!("user"));
+        assert_eq!(user_show["unread"].as_array().unwrap().len(), 1);
         assert_eq!(
             world.host_status_json()["stuckSeats"]
                 .as_array()
@@ -625,22 +685,14 @@ mod tests {
 
         fs::write(&world.mode, "idle").unwrap();
         fs::write(&world.reply, "episode one reply").unwrap();
-        assert!(
-            world
-                .host_once_stderr()
-                .contains("STUCK_NOTICE target=role:chief")
-        );
+        assert!(world.host_once_stderr().contains("target=role:chief"));
         let msg1 = world.stuck_notice_ids("s-000002").pop().unwrap();
 
         world.answer_empty("s-000001", "c-000001");
         assert_eq!(world.host_once_stderr(), "");
 
         fs::write(&world.reply, "episode two reply").unwrap();
-        assert!(
-            world
-                .host_once_stderr()
-                .contains("STUCK_NOTICE target=role:chief")
-        );
+        assert!(world.host_once_stderr().contains("target=role:chief"));
         let ids = world.stuck_notice_ids("s-000002");
         assert_eq!(ids.len(), 2, "{ids:?}");
         let msg2 = ids.iter().find(|id| *id != &msg1).unwrap().clone();
@@ -652,22 +704,67 @@ mod tests {
             .nth(1)
             .unwrap();
         assert_eq!(
-            reply_following_notice(second_wake, &msg1),
-            Some("episode one reply")
+            (
+                reply_following_notice(second_wake, &msg1),
+                reply_following_notice(second_wake, &msg2)
+            ),
+            (Some("episode one reply"), Some("episode two reply"))
         );
-        assert_eq!(
-            reply_following_notice(second_wake, &msg2),
-            Some("episode two reply")
+        assert!(
+            !world.trail_contains("episode one reply")
+                && !world.trail_contains("episode two reply")
         );
-        assert!(!world.trail_contains("episode one reply"));
-        assert!(!world.trail_contains("episode two reply"));
 
         world.read_message("s-000002", &msg1);
+        assert!(world.stuck_notice_replies().get(&msg1).is_none());
         assert_eq!(
-            world.stuck_notice_replies(),
-            json!({ &msg2: "episode two reply" })
+            world.stuck_notice_replies()[&msg2],
+            json!("episode two reply")
         );
         world.read_message("s-000002", &msg2);
+        for user_msg in world.stuck_notice_ids("s-000003") {
+            world.bare_read(&user_msg);
+        }
+        assert_eq!(world.stuck_notice_replies(), json!({}));
+        world.telar().args(["replay"]).assert().code(0);
+    }
+
+    #[test]
+    fn manual_on_stuck_role_receives_notice_with_last_reply_in_telar_show() {
+        let world = setup_world("manual-on-stuck-role-show", r#"onStuckRole: "user","#);
+        assert_eq!(world.host_once_stderr(), "");
+
+        fs::write(&world.mode, "idle").unwrap();
+        fs::write(&world.reply, "waiting on manual review").unwrap();
+        let stderr = world.host_once_stderr();
+        assert!(
+            stderr
+                .contains("STUCK_NOTICE target=role:user seat=s-000001 role=worker cases=c-000001"),
+            "{stderr}"
+        );
+        assert!(!world.trail_contains("waiting on manual review"));
+
+        let show = world.bare_show_json();
+        assert_eq!(show["seat"]["role"], json!("user"));
+        let msg = &show["unread"][0];
+        let msg_id = msg["message"].as_str().unwrap().to_owned();
+        let text = msg["text"].as_str().unwrap();
+        assert!(
+            text.contains("Last reply: waiting on manual review"),
+            "{text}"
+        );
+        let compact = world.bare_show_text();
+        assert!(
+            compact.contains("Last reply: waiting on manual review"),
+            "{compact}"
+        );
+        let full = world.bare_show_full_text();
+        assert!(
+            full.contains("Last reply: waiting on manual review"),
+            "{full}"
+        );
+
+        world.bare_read(&msg_id);
         assert_eq!(world.stuck_notice_replies(), json!({}));
         world.telar().args(["replay"]).assert().code(0);
     }
