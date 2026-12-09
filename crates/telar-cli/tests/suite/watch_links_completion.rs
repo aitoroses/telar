@@ -13,11 +13,13 @@ mod tests {
     use telar_cli::cli::complete_cases_in;
     use telar_core::case::{CaseMove, DebtSubject, Engine, OpenCaseRequest};
     use telar_core::protocol::{
-        DataMap, ExactJson, InstallationSpec, ProtocolName, RoleName, StoredInstallationSpec,
-        UpcasterId, ValidatorRegistry,
+        CasesHash, DataMap, ExactJson, InstallationSpec, ProtocolName, RoleName,
+        StoredInstallationSpec, UpcasterId, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::SeatKey;
-    use telar_core::trail::CaseUpcast;
+    use telar_core::trail::{
+        CaseUpcast, Entry, MemoryTrailStore, StoredEntry, StoredSpecArtifact, TrailStore,
+    };
     use telar_core::world::{GrantIssuer, ManualClock, NoEvaluators, PowerKind, TimestampMs};
     use telar_powers::files::FilesPower;
     use telar_std::host::{StuckReason, TurnPhase, TurnRecord};
@@ -394,23 +396,117 @@ export function call(frame) {
         }
     }
 
+    fn stamp_case_entry(
+        template: &StoredEntry,
+        case_id: &str,
+        batch_id: &str,
+        fact_id: &str,
+        title: &str,
+    ) -> Entry {
+        let mut raw = template.clone();
+        raw.seq = None;
+        raw.batch_id = batch_id.to_owned();
+        raw.id = fact_id.to_owned();
+        raw.case_id = Some(case_id.to_owned());
+        let text = raw
+            .payload
+            .to_json_string()
+            .replace("c-000002", case_id)
+            .replace("c-000001", case_id)
+            .replace("__TITLE__", title);
+        raw.payload = parse_exact_json(&text).unwrap();
+        raw.check().unwrap()
+    }
+
+    fn seed_template_entries() -> (StoredSpecArtifact, Vec<StoredEntry>) {
+        let mut eng = Engine::new(
+            admit_spec(&large_trail_spec()),
+            MemoryTrailStore::new(),
+            ManualClock::new(TimestampMs::new(1_000)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
+        )
+        .unwrap();
+        let seat = eng
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+        let open_item = |e: &mut Engine<MemoryTrailStore, ManualClock>, t: &str| {
+            e.open_case_with(OpenCaseRequest {
+                protocol: ProtocolName::new("item").unwrap(),
+                parent: None,
+                for_role: None,
+                scope: None,
+                data: title_data(t),
+            })
+            .unwrap()
+            .case_id
+        };
+        drop(open_item(&mut eng, "Item 1"));
+        let c2 = open_item(&mut eng, "__TITLE__");
+        let adm = eng
+            .admit_answer(&c2, &seat, DebtSubject::State, &title_data("__TITLE__"))
+            .unwrap();
+        drop(eng.submit_answer(&seat, adm).unwrap());
+        let art = eng.store().read_spec_artifacts().unwrap().remove(0);
+        let all = eng.store().read_all().unwrap();
+        (art, all)
+    }
+
+    fn push_stamped_batch(
+        tmpls: &[StoredEntry],
+        (cid, title): (&str, &str),
+        (bid, fid): (&mut u64, &mut u64),
+        out: &mut Vec<Entry>,
+    ) {
+        let batch = format!("b-{:06}", *bid);
+        *bid = bid.saturating_add(1);
+        for tmpl in tmpls {
+            out.push(stamp_case_entry(
+                tmpl,
+                cid,
+                &batch,
+                &format!("f-{:06}", *fid),
+                title,
+            ));
+            *fid = fid.saturating_add(1);
+        }
+    }
+
     fn build_large_trail(home: &Home, count: u32) {
-        let spec = large_trail_spec();
-        let mut inputs = vec![json!({"kind": "bind-seat", "binding": "all", "role": "lead"})];
-        for i in 1..=count {
-            inputs.push(
-                json!({"kind": "open", "protocol": "item", "data": {"title": format!("Item {i}")}}),
+        let (art, tmpl) = seed_template_entries();
+        let mut store = open_granted_store(home.trail().parent().unwrap());
+        let hash = CasesHash::new(&art.cases_hash).unwrap();
+        store
+            .put_spec_artifact(&hash, &art.canonical_json, TimestampMs::new(1_000))
+            .unwrap();
+        let cap = usize::try_from(count).unwrap().saturating_mul(5);
+        let mut entries: Vec<Entry> = Vec::with_capacity(cap);
+        for raw in &tmpl[..2] {
+            let mut copy = raw.clone();
+            copy.seq = None;
+            entries.push(copy.check().unwrap());
+        }
+        let (mut fid, mut bid): (u64, u64) = (10, 10);
+        for i in 2..=count {
+            let cid = format!("c-{i:06}");
+            push_stamped_batch(
+                &tmpl[2..3],
+                (&cid, &format!("Item {i}")),
+                (&mut bid, &mut fid),
+                &mut entries,
             );
-            if i > 1 && i < count {
-                inputs.push(json!({
-                    "kind": "answer",
-                    "seat": "s-000001",
-                    "case": format!("c-{i:06}"),
-                    "payload": {"title": large_title(i)}
-                }));
+            if i < count {
+                push_stamped_batch(
+                    &tmpl[3..],
+                    (&cid, &large_title(i)),
+                    (&mut bid, &mut fid),
+                    &mut entries,
+                );
             }
         }
-        drop(home.apply(Some(&spec), &inputs));
+        drop(store.append_batch(&entries).unwrap());
+        store.handle().commit_write().unwrap();
     }
 
     #[test]
