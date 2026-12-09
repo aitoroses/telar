@@ -121,7 +121,7 @@ assert.deepEqual(checkView(factsOf, {
 | Rule | Holds when |
 |---|---|
 | `name` | the name matches `^[a-z][a-z0-9-]*$` |
-| `admit` | every §16.1 admission rule passes (`summary`, `columns`, `show`, `match`, `limit`, `empty`, `next`, `examples`) |
+| `admit` | every SDK admission rule passes (`summary`, `columns`, `show`, `match`, `limit`, `empty`, `next`); `telar check` and `telar test` validate `examples` through the CLI query parser |
 | `args` | the fixture's args bind; each `invalidArgs` entry, a missing argument and an extra one are refused at their path |
 | `params` | the SQL names exactly the declared arguments as `:<name>` |
 | `rows` | the rows decode with `row`, every row field has a column role, and decoded rows equal `fixture.rows` (non-empty) |
@@ -185,7 +185,7 @@ Typed refusal (`name: "ViewError"`) thrown by [`defineView`](#defineview) (`INVA
 ```ts
 import { admitView, type View, type ViewProblem } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof admitView, (view: View) => readonly ViewProblem[]> = true;
 ```
-Checks a [`View`](#view) against every §16.1 admission rule (`name`, `summary`, `args`, `sql`, `columns`, `show`, `match`, `limit`, `empty`, `next`, `examples`) and returns all [`ViewProblem`](#viewproblem) violations. See [Query](../learn/05-versions-and-queries.md#query).
+Checks a [`View`](#view) against SDK admission rules (`name`, `summary`, `args`, `sql`, `columns`, `show`, `match`, `limit`, `empty`, `next`) and returns all [`ViewProblem`](#viewproblem) violations; `telar check` and `telar test` validate `examples` through the CLI query parser. See [Query](../learn/05-versions-and-queries.md#query).
 
 ### `bindView`
 ```ts

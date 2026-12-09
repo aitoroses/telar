@@ -220,34 +220,6 @@ function placeholders(template: string): readonly string[] {
   return names;
 }
 
-function tokenizeExample(line: string): readonly string[] | undefined {
-  const out: string[] = [];
-  let cur = "";
-  let hasToken = false;
-  let quote: string | undefined;
-  for (const ch of line) {
-    if (quote !== undefined) {
-      if (ch === quote) quote = undefined;
-      else cur += ch;
-    } else if (ch === "'" || ch === '"') {
-      quote = ch;
-      hasToken = true;
-    } else if (/\s/.test(ch)) {
-      if (hasToken) {
-        out.push(cur);
-        cur = "";
-        hasToken = false;
-      }
-    } else {
-      cur += ch;
-      hasToken = true;
-    }
-  }
-  if (quote !== undefined) return undefined;
-  if (hasToken) out.push(cur);
-  return out;
-}
-
 function rowSchemaFields(row: unknown): readonly string[] {
   if (typeof row !== "object" || row === null) return [];
   const ast: unknown = Reflect.get(row, "ast");
@@ -266,17 +238,6 @@ function rowSchemaFields(row: unknown): readonly string[] {
     return Object.keys(props);
   }
   return [];
-}
-
-function exampleError(view: View, example: string): string | undefined {
-  const tokens = tokenizeExample(example);
-  if (tokens === undefined || tokens.length < 3) {
-    return `example ${JSON.stringify(example)} must be a \`telar query ${view.name} ...\` command`;
-  }
-  if (tokens[0] !== "telar" || !tokens.includes("query")) {
-    return `example ${JSON.stringify(example)} must invoke \`telar query ${view.name}\``;
-  }
-  return undefined;
 }
 
 export function admitView(view: View): readonly ViewProblem[] {
@@ -438,16 +399,6 @@ export function admitView(view: View): readonly ViewProblem[] {
           `Declare ${ref} in args or remove <${ref}> from next.`,
         );
       }
-    }
-  });
-  view.examples.forEach((example, idx) => {
-    const err = exampleError(view, example);
-    if (err !== undefined) {
-      add(
-        `${base}.examples[${String(idx)}]`,
-        err,
-        `Write an example starting with \`telar query ${view.name}\`.`,
-      );
     }
   });
   return problems;

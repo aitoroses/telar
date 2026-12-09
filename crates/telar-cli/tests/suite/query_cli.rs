@@ -611,4 +611,42 @@ const views = [
         let text = String::from_utf8(rerun.get_output().stdout.clone()).unwrap();
         assert!(text.contains("-x"), "{text}");
     }
+
+    #[test]
+    fn check_accepts_unicode_whitespace_examples_and_refuses_invalid_ones_via_rust() {
+        let nel = Team::with_views(
+            "[]",
+            r#",
+            defineView({ name: "nel", summary: "NEL whitespace", sql: "SELECT 'x' AS id", row: any, columns: { id: "id" }, show: ["id"], examples: ["telar\u0085query\u0085nel", "telar query nel\u0085--json"] }),
+            defineView({ name: "nel-arg", summary: "NEL arg whitespace", args: { kind: { schema: kind } }, sql: "SELECT :kind AS id", row: any, columns: { id: "id" }, show: ["id"], examples: ["telar\u0085query\u0085nel-arg\u0085case-opened\u0085--json"] })"#,
+        );
+        nel.telar().arg("check").assert().success();
+        let (code, out, err) = telar_test(&nel);
+        assert_eq!(code, 0, "{out}{err}");
+
+        for bad_ex in [
+            "ls -la",
+            "telar query bad-arg \"unclosed",
+            "telar query bad-arg case-opened --unknown-flag",
+            "telar query bad-arg",
+            "telar query bad-arg \"\"",
+        ] {
+            let team = Team::with_views(
+                "[]",
+                &format!(
+                    r#", defineView({{ name: "bad-arg", summary: "Bad arg", args: {{ kind: {{ schema: kind }} }}, sql: "SELECT :kind AS id", row: any, columns: {{ id: "id" }}, show: ["id"], examples: [{bad_ex:?}] }})"#
+                ),
+            );
+            let out = team.telar().arg("check").assert().code(1);
+            let err = parse_refusal(&out.get_output().stdout);
+            assert_eq!(err["code"], "INVALID_VIEW", "{bad_ex}: {err}");
+            assert!(
+                err["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("view bad-arg example"),
+                "{bad_ex}: {err}"
+            );
+        }
+    }
 }
