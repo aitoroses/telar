@@ -12,7 +12,7 @@ type HeadMeta = (ActiveProjectionHead, Vec<StoredEntry>, bool);
 type TargetCase = Option<(String, String)>;
 type CaseScan = (Vec<StoredEntry>, BTreeSet<String>, BTreeSet<String>);
 
-const META_WHERE: &str = "seq IN (SELECT seq FROM facts WHERE kind = 'role-availability-changed' UNION ALL SELECT MAX(seq) FROM facts WHERE kind = 'spec-adopted' UNION ALL SELECT MAX(seq) FROM facts WHERE kind = 'rules-adopted') ORDER BY seq ASC";
+const META_WHERE: &str = "seq IN (SELECT seq FROM facts WHERE kind = 'role-availability-changed' UNION ALL SELECT MAX(seq) FROM facts WHERE kind = 'spec-adopted' UNION ALL SELECT MAX(seq) FROM facts WHERE kind = 'rules-adopted' UNION ALL SELECT r.seq FROM facts r WHERE r.kind = 'action-requested' AND NOT EXISTS (SELECT 1 FROM facts c WHERE c.kind = 'action-completed' AND c.case_id = r.case_id AND json_extract(c.payload, '$.request') = r.id)) ORDER BY seq ASC";
 const HEAD_SQL: &str = "SELECT (SELECT id FROM facts ORDER BY seq ASC LIMIT 1), MAX(seq), (SELECT id FROM facts ORDER BY seq DESC LIMIT 1) FROM facts";
 const OPEN_SQL: &str = "SELECT case_id FROM facts WHERE kind = 'case-opened' EXCEPT SELECT case_id FROM facts WHERE kind IN ('case-closed', 'case-cancelled')";
 const UNREAD_SQL: &str = "SELECT DISTINCT d.case_id FROM facts d WHERE d.kind = 'message-delivered' AND d.case_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM facts r WHERE r.kind = 'message-read' AND r.case_id = d.case_id AND json_extract(r.payload, '$.message') = json_extract(d.payload, '$.message') AND json_extract(r.payload, '$.seat_id') = json_extract(d.payload, '$.seat_id'))";
@@ -25,32 +25,42 @@ const KIDS_SQL: &str = "SELECT DISTINCT case_id FROM facts WHERE kind = 'case-op
 const SUMMARY_WHERE: &str = "case_id IN ({}) AND kind IN ('case-opened', 'case-data-recorded', 'case-moved', 'case-closed', 'case-cancelled') ORDER BY seq ASC";
 const LAST_STEPS: &str = "seq IN (SELECT MAX(seq) FROM facts WHERE kind = 'step-taken' AND case_id IN ({}) GROUP BY case_id)";
 const SPEC_SQL: &str = "SELECT cases_hash, canonical_json, stored_at_ms FROM spec_artifacts WHERE cases_hash IN ({}) ORDER BY cases_hash ASC";
+const LEAST_SPEC: &str = "SELECT cases_hash FROM spec_artifacts ORDER BY cases_hash ASC LIMIT 1";
 
-pub(super) fn read_active_projection(
+pub(super) fn read_active_projection_between(
     store: &SqliteTrailStore,
     target: Option<&str>,
+    on_stage: impl FnMut(u8),
 ) -> Result<ActiveProjectionInputs, StoreError> {
-    let run = || Reader(store).load(target);
-    store.db.with_read_transaction(|e| map_files_err(&e), run)
+    store.db.with_read_transaction(
+        |e| map_files_err(&e),
+        || Reader(store).load(target, on_stage),
+    )
 }
 
 struct Reader<'a>(&'a SqliteTrailStore);
 
 impl Reader<'_> {
-    fn load(&self, target: Option<&str>) -> Result<ActiveProjectionInputs, StoreError> {
+    fn load(
+        &self,
+        target: Option<&str>,
+        mut on_stage: impl FnMut(u8),
+    ) -> Result<ActiveProjectionInputs, StoreError> {
         let (head, mut entries, needs_rules) = self.head_meta()?;
+        on_stage(0);
         let (seats, full, mut sum) = self.discover(target)?;
+        on_stage(1);
         let cases = self.entries("case_id IN ({}) ORDER BY seq ASC", &[], Some(&full))?;
-        for e in cases.iter().filter(|e| {
-            matches!(
+        for e in &cases {
+            if matches!(
                 e.kind.as_str(),
                 "case-wait-recorded" | "case-data-recorded" | "case-opened" | "case-moved"
-            )
-        }) {
-            scan_ids(&e.payload, &full, &mut sum);
+            ) {
+                scan_ids(&e.payload, &full, &mut sum);
+            }
         }
         let sum_e = self.entries(SUMMARY_WHERE, &[], Some(&sum))?;
-        let canc: BTreeSet<String> = sum_e
+        let canc = sum_e
             .iter()
             .filter(|e| e.kind == "case-cancelled")
             .filter_map(|e| e.case_id.clone())
@@ -61,22 +71,19 @@ impl Reader<'_> {
         entries.dedup_by_key(|e| e.seq);
         let mut hashes: BTreeSet<String> = entries.iter().map(|e| e.spec_version.clone()).collect();
         for e in entries.iter().filter(|e| e.kind == "case-moved") {
-            let to = e.payload.as_object().and_then(|o| o.get("to")?.as_str());
-            hashes.extend(to.map(str::to_owned));
+            hashes.extend(
+                e.payload
+                    .as_object()
+                    .and_then(|o| o.get("to")?.as_str())
+                    .map(str::to_owned),
+            );
         }
-        if hashes.is_empty() {
-            hashes = self.str_set(
-                "SELECT cases_hash FROM spec_artifacts ORDER BY cases_hash ASC LIMIT 1",
-                &[],
-                None,
-            )?;
-        }
+        hashes.extend(self.str_set(LEAST_SPEC, &[], None)?);
         let spec_artifacts = self.query(SPEC_SQL, &[], Some(&hashes), map_artifact_row)?;
-        let rules_artifacts = if needs_rules {
-            self.0.read_rules_artifacts()?
-        } else {
-            Vec::new()
-        };
+        let rules_artifacts = needs_rules
+            .then(|| self.0.read_rules_artifacts())
+            .transpose()?
+            .unwrap_or_default();
         Ok(ActiveProjectionInputs {
             head,
             entries,
@@ -100,11 +107,6 @@ impl Reader<'_> {
         let last_seq = u64::try_from(seq).map_err(|e| StoreError::Backend {
             message: format!("bad seq {seq}: {e}"),
         })?;
-        let head = ActiveProjectionHead {
-            first_fact_id,
-            last_seq,
-            last_fact_id,
-        };
         let out = self.entries(META_WHERE, &[], None)?;
         let def = RulesSpec::default();
         let needs = out
@@ -114,7 +116,15 @@ impl Reader<'_> {
                 e.payload.as_object().and_then(|o| o.get("rules")?.as_str())
                     != Some(def.hash().as_str())
             });
-        Ok((head, out, needs))
+        Ok((
+            ActiveProjectionHead {
+                first_fact_id,
+                last_seq,
+                last_fact_id,
+            },
+            out,
+            needs,
+        ))
     }
 
     fn scan_seats(
@@ -159,8 +169,8 @@ impl Reader<'_> {
         dest: &mut BTreeSet<String>,
     ) -> Result<(), StoreError> {
         while !front.is_empty() {
-            let next = self.str_set(PARENT_SQL, &[], Some(&front))?;
-            front = next
+            front = self
+                .str_set(PARENT_SQL, &[], Some(&front))?
                 .into_iter()
                 .filter(|p| !full.contains(p) && dest.insert(p.clone()))
                 .collect();
@@ -233,8 +243,11 @@ impl Reader<'_> {
         p: &[&dyn ToSql],
         set: Option<&BTreeSet<String>>,
     ) -> Result<BTreeSet<String>, StoreError> {
-        let rows = self.query(sql, p, set, |r| r.get::<_, Option<String>>(0))?;
-        Ok(rows.into_iter().flatten().collect())
+        Ok(self
+            .query(sql, p, set, |r| r.get::<_, Option<String>>(0))?
+            .into_iter()
+            .flatten()
+            .collect())
     }
 
     fn entries(

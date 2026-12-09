@@ -184,10 +184,12 @@ mod tests {
             let inputs = store
                 .read_active_projection(Some(seat_id.as_str()))
                 .unwrap();
-            let projected =
+            let proj =
                 SeatProjection::from_active_inputs(inputs, &[], (&validators, &mut evaluators))
-                    .unwrap()
-                    .build_world((&validators, &mut evaluators));
+                    .unwrap();
+            assert!(proj.state().0.batch_state_is_clear());
+            let projected = proj.build_world((&validators, &mut evaluators));
+            assert_eq!(projected.pending_actions(), full.pending_actions());
             assert_eq!(
                 show_json(&projected, seat_id, now),
                 show_json(&full, seat_id, now),
@@ -313,8 +315,8 @@ mod tests {
         seat_id: &SeatId,
         kind: &str,
         text: &str,
-    ) {
-        engine
+    ) -> FactId {
+        let entries = engine
             .send_message(SendMessageRequest {
                 case_id: case_id.clone(),
                 seat_id: seat_id.clone(),
@@ -323,6 +325,7 @@ mod tests {
                 payload: dm(&[("text", json!(text))]),
             })
             .unwrap();
+        entries[0].id().clone()
     }
 
     #[test]
@@ -509,6 +512,7 @@ mod tests {
         let inputs = store.read_active_projection(None).unwrap();
         let proj = SeatProjection::from_active_inputs(inputs, &[], (&validators, &mut evaluators))
             .unwrap();
+        assert!(proj.state().0.batch_state_is_clear());
         let world = proj.build_world((&validators, &mut evaluators));
         assert_eq!(world.pending_actions(), full.pending_actions());
         for sid in seats {
@@ -539,16 +543,7 @@ mod tests {
             .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
-        let cid = engine
-            .open_case_with(OpenCaseRequest {
-                protocol: ProtocolName::new("work").unwrap(),
-                parent: None,
-                for_role: None,
-                scope: None,
-                data: dm(&[]),
-            })
-            .unwrap()
-            .case_id;
+        let cid = open_work(&mut engine);
         let now = TimestampMs::new(5_000);
         answer(&mut engine, &cid, &lead, &dm(&[("_tag", json!("Reopen"))]));
         answer(&mut engine, &cid, &lead, &dm(&[("_tag", json!("Reopen"))]));
@@ -580,7 +575,105 @@ mod tests {
         };
         engine.record_action_result(&cid, &req, ok).unwrap();
         assert_active_parity(engine.store(), slice::from_ref(&lead), now);
+        let cid2 = open_work(&mut engine);
+        answer(&mut engine, &cid2, &lead, &dm(&[("_tag", json!("Ping"))]));
+        hit_bound(&mut engine, &cid2, &lead, &dm(&[("_tag", json!("Ping"))]));
+        answer(
+            &mut engine,
+            &cid2,
+            &lead,
+            &dm(&[("_tag", json!("Abort")), ("reason", json!("stop"))]),
+        );
+        assert_active_parity(engine.store(), slice::from_ref(&lead), now);
         assert_tampered_spec_rejected(engine.store());
+    }
+
+    fn open_work(engine: &mut TestEngine) -> CaseId {
+        engine
+            .open_case_with(OpenCaseRequest {
+                protocol: ProtocolName::new("work").unwrap(),
+                parent: None,
+                for_role: None,
+                scope: None,
+                data: dm(&[]),
+            })
+            .unwrap()
+            .case_id
+    }
+
+    const FINAL_ACTION_SPEC: &str = r#"{
+        "format":"telar.spec/1","name":"final-action","root":"work",
+        "schemas":{"empty":{"kind":"struct","fields":{}}},
+        "classes":{},
+        "roles":{"worker":{"view":"blind"}},
+        "checks":{},"actions":{"act.run":{"input":"empty","output":"empty"}},"messages":{},
+        "protocols":{"work":{
+            "states":["open","done"],"start":"open","final":["done"],
+            "data":"empty","children":[],
+            "steps":[{"name":"finish","from":"open","to":"done","needs":[{"kind":"answer","roles":["worker"],"shape":"empty"}],"then":[{"kind":"call-action","action":"act.run","args":{}}]}]
+        }},
+        "roster":{"seating":{},"bindings":{"worker":{"by":"case"}},"caps":{},"grants":{}}
+    }"#;
+
+    #[test]
+    fn show_parity_fixture_final_action() {
+        let dir = scratch("show-parity-final-action").unwrap();
+        let mut engine = new_engine(&dir, FINAL_ACTION_SPEC);
+        let c1 = open_work(&mut engine);
+        let w1 = engine
+            .bind_seat(
+                RoleName::new("worker").unwrap(),
+                SeatKey::Case {
+                    case_id: c1.clone(),
+                },
+            )
+            .unwrap()
+            .seat_id;
+        let c2 = open_work(&mut engine);
+        let w2 = engine
+            .bind_seat(
+                RoleName::new("worker").unwrap(),
+                SeatKey::Case { case_id: c2 },
+            )
+            .unwrap()
+            .seat_id;
+        answer(&mut engine, &c1, &w1, &dm(&[]));
+        engine.close_seat(&w1).unwrap();
+        let now = TimestampMs::new(6_000);
+        assert_all_seats_parity(engine.store(), now);
+        let active = assert_active_parity(engine.store(), slice::from_ref(&w2), now);
+        assert_eq!(active.pending_actions().len(), 1);
+        assert_eq!(active.pending_actions()[0].action().as_str(), "act.run");
+        let req = active.pending_actions()[0].request().clone();
+        let ok = ActionOutcome::Succeeded {
+            output: ExactJson::Object(DataMap::new()),
+            evidence: None,
+        };
+        engine.record_action_result(&c1, &req, ok).unwrap();
+        assert_all_seats_parity(engine.store(), now);
+        assert_eq!(
+            assert_active_parity(engine.store(), slice::from_ref(&w2), now).pending_actions(),
+            &[]
+        );
+    }
+
+    #[test]
+    fn show_parity_fixture_no_case_after_adoption() {
+        let now = TimestampMs::new(7_000);
+        for (idx, (first, second)) in [(SPEC_V1, SPEC_V2), (SPEC_V2, SPEC_V1)]
+            .into_iter()
+            .enumerate()
+        {
+            let dir = scratch(&format!("show-parity-no-case-adopt-{idx}")).unwrap();
+            let mut engine = new_engine(&dir, first);
+            engine.adopt_spec(spec(second), None).unwrap();
+            let lead = engine
+                .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
+                .unwrap()
+                .seat_id;
+            assert_eq!(assert_all_seats_parity(engine.store(), now), 1);
+            assert_active_parity(engine.store(), slice::from_ref(&lead), now);
+        }
     }
 
     fn assert_tampered_spec_rejected(store: &SqliteTrailStore) {
@@ -600,20 +693,7 @@ mod tests {
     fn show_parity_fixture_older_specs_ancestor_and_all_closed() {
         let dir = scratch("show-parity-older-specs-ancestor").unwrap();
         let mut engine = new_engine(&dir, EVOLVE_V1);
-        let lead = engine
-            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
-            .unwrap()
-            .seat_id;
-        let owner = engine
-            .bind_seat(
-                RoleName::new("owner").unwrap(),
-                SeatKey::Field {
-                    field: FieldName::new("area").unwrap(),
-                    value: NonEmptyString::new("a1").unwrap(),
-                },
-            )
-            .unwrap()
-            .seat_id;
+        let (lead, owner) = bind_lead_and_owner(&mut engine, "a1");
         let p = open_parent(&mut engine, dm(&[("area", json!("a1"))]));
         let watcher = engine
             .bind_seat(
@@ -626,25 +706,51 @@ mod tests {
             .unwrap()
             .seat_id;
         let (kid, worker) = open_child_empty(&mut engine, &p);
-        send_msg(&mut engine, &kid, &lead, "old-ask", "still-owed-on-v1");
+        let msg_id = send_msg(&mut engine, &kid, &lead, "old-ask", "still-owed-on-v1");
         answer(&mut engine, &kid, &worker, &dm(&[]));
+        engine.record_read(&kid, &worker, &msg_id).unwrap();
         answer(&mut engine, &p, &lead, &dm(&[("_tag", json!("Legacy"))]));
 
         engine.adopt_spec(spec(EVOLVE_V2), None).unwrap();
         engine.move_cases(&[CaseMove::plain(p.clone())]).unwrap();
         let now = TimestampMs::new(8_000);
         assert_all_seats_parity(engine.store(), now);
-        assert_active_parity(
+        let world = assert_active_parity(
             engine.store(),
-            &[lead.clone(), owner.clone(), watcher.clone()],
+            &[lead.clone(), owner.clone(), watcher.clone(), worker.clone()],
             now,
         );
+        assert!(
+            world
+                .seat_debts(&worker)
+                .iter()
+                .any(|d| d.case_id() == &kid)
+        );
+        assert!(show_json(&world, &worker, now).contains("\"unread\":[]"));
 
         answer(&mut engine, &p, &owner, &dm(&[("_tag", json!("Finish"))]));
         engine.close_seat(&watcher).unwrap();
         engine.close_seat(&worker).unwrap();
         assert_all_seats_parity(engine.store(), now);
         assert_active_parity(engine.store(), &[lead, owner], now);
+    }
+
+    fn bind_lead_and_owner(engine: &mut TestEngine, area: &str) -> (SeatId, SeatId) {
+        let lead = engine
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+        let owner = engine
+            .bind_seat(
+                RoleName::new("owner").unwrap(),
+                SeatKey::Field {
+                    field: FieldName::new("area").unwrap(),
+                    value: NonEmptyString::new(area).unwrap(),
+                },
+            )
+            .unwrap()
+            .seat_id;
+        (lead, owner)
     }
 
     fn open_child_empty(engine: &mut TestEngine, parent: &CaseId) -> (CaseId, SeatId) {
@@ -686,13 +792,15 @@ mod tests {
         let proj =
             SeatProjection::from_active_inputs(inputs.clone(), &[], (&validators, &mut evaluators))
                 .unwrap();
+        let (reducer, head) = proj.state();
+        assert!(reducer.batch_state_is_clear());
         assert_eq!(
-            proj.first_fact_id().map(FactId::as_str),
+            head.first_fact_id.as_ref().map(FactId::as_str),
             Some(all[0].id.as_str())
         );
-        assert_eq!(proj.last_seq(), all.last().unwrap().seq.unwrap());
+        assert_eq!(head.last_seq, all.last().unwrap().seq.unwrap());
         assert_eq!(
-            proj.last_fact_id().map(FactId::as_str),
+            head.last_fact_id.as_ref().map(FactId::as_str),
             Some(all.last().unwrap().id.as_str())
         );
 
@@ -709,38 +817,67 @@ mod tests {
                 .is_err()
         );
 
-        verify_wal_snapshot_pin(&dir, &mut engine, &c1, &lead);
+        verify_projection_snapshot_isolation(&dir, &mut engine, &c1, &lead);
         verify_concurrent_appends(&dir, engine, &lead);
     }
 
-    fn verify_wal_snapshot_pin(dir: &Path, engine: &mut TestEngine, c1: &CaseId, lead: &SeatId) {
-        let reader_db = files_power(dir)
-            .open_existing_sqlite("trail.sqlite")
+    fn verify_projection_snapshot_isolation(
+        dir: &Path,
+        engine: &mut TestEngine,
+        c1: &CaseId,
+        lead: &SeatId,
+    ) {
+        let (k1, _) = open_child(engine, c1, "old-kid");
+        let old_all = engine.store().read_all().unwrap();
+        let old_seq = old_all.last().unwrap().seq.unwrap();
+        let old_last = old_all.last().unwrap().id.clone();
+        let reader = SqliteTrailStore::open_existing_granted(
+            files_power(dir)
+                .open_existing_sqlite("trail.sqlite")
+                .unwrap(),
+        )
+        .unwrap();
+        let (mut k2, mut k3) = (None, None);
+        let inputs = reader
+            .read_active_projection_between(None, |stage| {
+                if stage == 0 {
+                    k2 = Some(open_child(engine, c1, "during-discover").0);
+                } else {
+                    let kid = open_child(engine, c1, "during-load").0;
+                    let target = vec![WaitTarget::Case {
+                        case_id: kid.clone(),
+                    }];
+                    engine.record_wait(c1, lead, target, None).unwrap();
+                    k3 = Some(kid);
+                }
+            })
             .unwrap();
-        let s1_count: i64 = reader_db
-            .query_rows("SELECT COUNT(*) FROM facts", &[], |r| r.get(0))
-            .unwrap()[0];
-        reader_db
-            .with_read_transaction(
-                |e| e,
-                || {
-                    let before: i64 = reader_db
-                        .query_rows("SELECT COUNT(*) FROM facts", &[], |r| r.get(0))
-                        .unwrap()[0];
-                    assert_eq!(before, s1_count);
-                    answer(engine, c1, lead, &dm(&[("_tag", json!("Advance"))]));
-                    let during: i64 = reader_db
-                        .query_rows("SELECT COUNT(*) FROM facts", &[], |r| r.get(0))
-                        .unwrap()[0];
-                    assert_eq!(during, s1_count);
-                    Ok(())
-                },
-            )
-            .unwrap();
-        let after: i64 = reader_db
-            .query_rows("SELECT COUNT(*) FROM facts", &[], |r| r.get(0))
-            .unwrap()[0];
-        assert!(after > s1_count);
+        let (k2, k3) = (k2.unwrap(), k3.unwrap());
+        let (vals, mut evals) = (default_validators(), default_evaluators());
+        let proj = SeatProjection::from_active_inputs(inputs, &[], (&vals, &mut evals)).unwrap();
+        let (reducer, head) = proj.state();
+        assert!(reducer.batch_state_is_clear() && head.last_seq == old_seq);
+        assert_eq!(
+            head.last_fact_id.as_ref().map(FactId::as_str),
+            Some(old_last.as_str())
+        );
+        let w = proj.build_world((&vals, &mut evals));
+        assert!(
+            w.cases().contains_key(&k1)
+                && !w.cases().contains_key(&k2)
+                && !w.cases().contains_key(&k3)
+                && w.active_wait(c1).is_none()
+        );
+
+        let after = reader.read_active_projection(None).unwrap();
+        let after_p = SeatProjection::from_active_inputs(after, &[], (&vals, &mut evals)).unwrap();
+        let aw = after_p.build_world((&vals, &mut evals));
+        assert!(
+            after_p.state().1.last_seq > old_seq
+                && aw.cases().contains_key(&k2)
+                && aw.cases().contains_key(&k3)
+                && aw.active_wait(c1).is_some()
+        );
     }
 
     fn verify_concurrent_appends(dir: &Path, mut engine: TestEngine, lead: &SeatId) {

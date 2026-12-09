@@ -385,11 +385,8 @@ pub(super) fn build_replayed_world(
 }
 
 fn state_since(r: &WorldReducer) -> BTreeMap<CaseId, TimestampMs> {
-    r.table
-        .cases
-        .iter()
-        .map(|(c, rec)| (c.clone(), rec.state_since))
-        .collect()
+    let f = |(c, rec): (&CaseId, &super::CaseRecord)| (c.clone(), rec.state_since);
+    r.table.cases.iter().map(f).collect()
 }
 
 fn collect_case_progress(

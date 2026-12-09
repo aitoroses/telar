@@ -549,7 +549,7 @@ pub(super) fn apply_wait_recorded(
         by_seat,
         by_role,
         targets,
-        ..
+        reason,
     } = fact
     else {
         return Ok(());
@@ -569,33 +569,15 @@ pub(super) fn apply_wait_recorded(
         targets,
         &mut seams,
     )?;
-    record_active_wait(table, fact);
-    Ok(())
-}
-
-pub(super) fn record_active_wait(t: &mut CaseTable, fact: &Fact) {
-    if let Fact::CaseWaitRecorded {
-        case_id: c,
-        by_seat: s,
-        by_role: b,
-        targets: tg,
-        reason: rs,
-    } = fact
-        && let Some(r) = t.cases.get_mut(c)
-    {
-        r.active_wait = Some(ActiveWait {
-            by_seat: s.clone(),
-            by_role: b.clone(),
-            targets: tg.clone(),
-            reason: rs.clone(),
+    if let Some(rec) = table.cases.get_mut(case_id) {
+        rec.active_wait = Some(ActiveWait {
+            by_seat: by_seat.clone(),
+            by_role: by_role.clone(),
+            targets: targets.clone(),
+            reason: reason.clone(),
         });
     }
-}
-
-pub(super) fn clear_active_wait(t: &mut CaseTable, c: &CaseId) {
-    if let Some(r) = t.cases.get_mut(c) {
-        r.active_wait = None;
-    }
+    Ok(())
 }
 
 pub(super) fn apply_wait_cleared(
@@ -641,7 +623,9 @@ pub(super) fn apply_wait_cleared(
             }
         }
     }
-    clear_active_wait(table, case_id);
+    if let Some(rec) = table.cases.get_mut(case_id) {
+        rec.active_wait = None;
+    }
     Ok(())
 }
 

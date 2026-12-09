@@ -151,27 +151,17 @@ pub(super) fn apply_action_requested(
     if table.pending_effects.pop_front().as_ref() != Some(&expected) {
         return Err(unj_eff(case_id, "action does not match pending effect"));
     }
-    record_action_requested(table, fact, fact_id);
-    Ok(())
-}
-
-pub(super) fn record_action_requested(table: &mut CaseTable, fact: &Fact, fact_id: &FactId) {
-    if let Fact::ActionRequested {
-        case_id: c,
-        step: s,
-        action: a,
-        args,
-    } = fact
-    {
-        let act = PendingAction::new(
-            c.clone(),
+    table.pending_actions.insert(
+        fact_id.clone(),
+        PendingAction::new(
+            case_id.clone(),
             fact_id.clone(),
-            s.clone(),
-            a.clone(),
+            step.clone(),
+            action.clone(),
             args.clone(),
-        );
-        table.pending_actions.insert(fact_id.clone(), act);
-    }
+        ),
+    );
+    Ok(())
 }
 
 pub(super) fn apply_action_completed(

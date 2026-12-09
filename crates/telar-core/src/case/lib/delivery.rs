@@ -354,14 +354,6 @@ pub(super) fn apply_delivery_fact(
     apply_delivery_inner(table, Some(spec), at, fact)
 }
 
-pub(super) fn apply_projected_delivery_fact(
-    table: &mut CaseTable,
-    at: TimestampMs,
-    fact: &Fact,
-) -> Result<(), ReplayError> {
-    apply_delivery_inner(table, None, at, fact)
-}
-
 fn verify_pending_delivery(
     table: &mut CaseTable,
     spec: &CasesSpec,
@@ -389,7 +381,7 @@ fn verify_pending_delivery(
     verify_hook_match(table, spec, &expected, &expected_verdict)
 }
 
-fn apply_delivery_inner(
+pub(super) fn apply_delivery_inner(
     table: &mut CaseTable,
     spec: Option<&CasesSpec>,
     at: TimestampMs,

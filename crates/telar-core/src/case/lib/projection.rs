@@ -1,24 +1,24 @@
 use super::acks::{apply_ack_missed, mark_met, record_message_read};
 use super::adoption::AdoptedVersion;
 use super::computed::{BatchEvaluator, CaseSeams, RecordedPlugins, recorded_answers};
-use super::delivery::{
-    MessageMeta, apply_projected_delivery_fact, record_message_and_queue_deliveries,
-};
+use super::delivery::{MessageMeta, apply_delivery_inner, record_message_and_queue_deliveries};
 use super::effects::ChildOpenPolicy;
 use super::moves::apply_projected_case_moved;
 use super::reducer::{apply_open_projected, apply_t5a_fact};
 use super::replay::{ReplayedWorld, build_replayed_world, load_stored_spec_artifacts};
 use super::rule_version::RuleVersion;
-use super::steps::{mutate_case_data, record_action_requested, record_state_entry};
+use super::steps::{mutate_case_data, record_state_entry};
 use super::table_apply::{
-    impossible_step, proto_for, record_case_cancelled, record_case_closed, record_check_observation,
+    case_listens_for_check, impossible_step, proto_for, record_case_cancelled,
 };
-use super::wait_withdraw::{clear_active_wait, record_active_wait};
-use super::{AnswerEvidence, BatchAnswer, CaseTable, ReplayError, Seams, StepMove, WorldReducer};
+use super::{
+    ActiveWait, AnswerEvidence, BatchAnswer, CasePhase, CaseTable, ExactCheckArgs, PendingAction,
+    ReplayError, Seams, StepMove, WorldReducer,
+};
 use crate::protocol::{CasesHash, CasesSpec, FactId, ValidatorRegistry};
 use crate::seat::SeatLabels;
 use crate::trail::{
-    Entry, Fact, MessageOrigin, StoredEntry, StoredRulesArtifact, StoredSpecArtifact,
+    CheckMethod, Entry, Fact, MessageOrigin, StoredEntry, StoredRulesArtifact, StoredSpecArtifact,
 };
 use crate::world::SendOrigin;
 
@@ -37,12 +37,18 @@ pub struct ActiveProjectionInputs {
     pub rules_artifacts: Vec<StoredRulesArtifact>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProjectionHead {
+    pub first_fact_id: Option<FactId>,
+    pub last_seq: u64,
+    pub last_fact_id: Option<FactId>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SeatProjection {
     reducer: WorldReducer,
-    first_fact_id: Option<FactId>,
-    last_seq: u64,
-    last_fact_id: Option<FactId>,
+    head: ProjectionHead,
 }
 
 impl SeatProjection {
@@ -51,14 +57,7 @@ impl SeatProjection {
         known_specs: &[CasesSpec],
         (vals, evals): Seams<'_>,
     ) -> Result<Self, ReplayError> {
-        let first_fact_id = parse_id(inputs.head.first_fact_id.as_deref())?;
-        let last_fact_id = parse_id(inputs.head.last_fact_id.as_deref())?;
-        let last_seq = inputs.head.last_seq;
-        let empty = last_seq == 0 && first_fact_id.is_none() && last_fact_id.is_none();
-        let filled = last_seq > 0 && first_fact_id.is_some() && last_fact_id.is_some();
-        if !empty && !filled {
-            return Err(ReplayError::InvalidSequence);
-        }
+        let head = check_head(&inputs.head)?;
         let mut red = WorldReducer::new();
         red.rules.load_stored(inputs.rules_artifacts)?;
         load_stored_spec_artifacts(&mut red, inputs.spec_artifacts, known_specs)?;
@@ -66,7 +65,7 @@ impl SeatProjection {
         for raw in inputs.entries {
             let e = raw.check()?;
             let seq = e.seq().ok_or(ReplayError::InvalidSequence)?.as_u64();
-            if seq <= prev || seq > last_seq {
+            if seq <= prev || seq > head.last_seq {
                 return Err(ReplayError::InvalidSequence);
             }
             prev = seq;
@@ -78,50 +77,59 @@ impl SeatProjection {
             for e in batch {
                 apply_entry(&mut red, e, (vals, &mut eval))?;
             }
-            red.table.batch_answers.clear();
+            red.table.clear_batch_state();
         }
-        red.table.state_seq = last_seq;
-        Ok(Self {
-            reducer: red,
-            first_fact_id,
-            last_seq,
-            last_fact_id,
-        })
+        red.table.state_seq = head.last_seq;
+        Ok(Self { reducer: red, head })
     }
 
     #[must_use]
-    pub const fn first_fact_id(&self) -> Option<&FactId> {
-        self.first_fact_id.as_ref()
+    pub const fn state(&self) -> (&WorldReducer, &ProjectionHead) {
+        (&self.reducer, &self.head)
     }
-    #[must_use]
-    pub const fn last_seq(&self) -> u64 {
-        self.last_seq
-    }
-    #[must_use]
-    pub const fn last_fact_id(&self) -> Option<&FactId> {
-        self.last_fact_id.as_ref()
-    }
+
     #[must_use]
     pub fn build_world(&self, seams: Seams<'_>) -> ReplayedWorld {
         build_replayed_world(&self.reducer, Vec::new(), seams)
     }
 }
 
-fn parse_id(raw: Option<&str>) -> Result<Option<FactId>, ReplayError> {
-    raw.map(|s| FactId::new(s).map_err(|_err| ReplayError::InvalidSequence))
-        .transpose()
+fn check_head(raw: &ActiveProjectionHead) -> Result<ProjectionHead, ReplayError> {
+    let id = |s: &Option<String>| {
+        s.as_deref()
+            .map(FactId::new)
+            .transpose()
+            .map_err(|_err| ReplayError::InvalidSequence)
+    };
+    let (first_fact_id, last_fact_id, last_seq) = (
+        id(&raw.first_fact_id)?,
+        id(&raw.last_fact_id)?,
+        raw.last_seq,
+    );
+    let ok = (last_seq == 0 && first_fact_id.is_none() && last_fact_id.is_none())
+        || (last_seq > 0 && first_fact_id.is_some() && last_fact_id.is_some());
+    ok.then_some(ProjectionHead {
+        first_fact_id,
+        last_seq,
+        last_fact_id,
+    })
+    .ok_or(ReplayError::InvalidSequence)
 }
 
 fn spec_for(red: &WorldReducer, h: &CasesHash) -> Result<CasesSpec, ReplayError> {
-    let err = || ReplayError::MissingSpecArtifact {
-        cases_hash: h.as_str().to_owned(),
-    };
-    red.artifacts.get(h).cloned().ok_or_else(err)
+    let cases_hash = h.as_str();
+    red.artifacts
+        .get(h)
+        .cloned()
+        .ok_or_else(|| ReplayError::MissingSpecArtifact {
+            cases_hash: cases_hash.to_owned(),
+        })
 }
 
 fn apply_entry(red: &mut WorldReducer, e: &Entry, seams: CaseSeams<'_>) -> Result<(), ReplayError> {
+    let f = e.fact();
     if matches!(
-        e.fact(),
+        f,
         Fact::SeatBound { .. }
             | Fact::SeatClosed { .. }
             | Fact::RoleAvailabilityChanged { .. }
@@ -130,169 +138,188 @@ fn apply_entry(red: &mut WorldReducer, e: &Entry, seams: CaseSeams<'_>) -> Resul
             | Fact::ActionCompleted { .. }
     ) {
         let sp = spec_for(red, e.spec_version())?;
-        let target = (&sp, e.at());
-        return apply_t5a_fact(
-            &red.artifacts,
-            &mut red.table,
-            target,
-            (e.fact(), e.id()),
-            seams,
-        );
+        let t = (&sp, e.at());
+        return apply_t5a_fact(&red.artifacts, &mut red.table, t, (f, e.id()), seams);
     }
-    if apply_case(red, e)? || apply_msg(red, e, seams.0)? {
-        return Ok(());
-    }
-    if let Fact::SpecAdopted { roster, slots, .. } = e.fact() {
-        let ver = AdoptedVersion {
+    if let Fact::SpecAdopted { roster, slots, .. } = f {
+        red.record_adoption(AdoptedVersion {
             cases: e.spec_version().clone(),
             roster: roster.clone(),
-        };
-        red.record_adoption(ver);
+        });
         red.set_slot_limits(slots.clone());
-    } else if let Fact::RulesAdopted { rules } = e.fact() {
+    } else if let Fact::RulesAdopted { rules } = f {
         red.rules.set_current_hash(rules)?;
+    } else {
+        apply_spec_fact(red, e, seams.0)?;
     }
     Ok(())
 }
 
-fn apply_case(red: &mut WorldReducer, e: &Entry) -> Result<bool, ReplayError> {
-    let seq = e.seq().ok_or(ReplayError::InvalidSequence)?.as_u64();
-    if matches!(e.fact(), Fact::CaseOpened { .. }) {
+fn apply_spec_fact(
+    red: &mut WorldReducer,
+    e: &Entry,
+    vals: &ValidatorRegistry,
+) -> Result<(), ReplayError> {
+    let f = e.fact();
+    if matches!(f, Fact::CaseOpened { .. }) {
         let sp = spec_for(red, e.spec_version())?;
+        let seq = e.seq().ok_or(ReplayError::InvalidSequence)?.as_u64();
         red.table.state_seq = seq.saturating_sub(1);
-        apply_open_projected(&mut red.table, (&sp, e.at()), e.fact())?;
-    } else if matches!(e.fact(), Fact::StepTaken { .. }) {
-        apply_step(red, e, seq)?;
-    } else if let Fact::CaseMoved { to, .. } = e.fact() {
+        apply_open_projected(&mut red.table, (&sp, e.at()), f)?;
+    } else if matches!(f, Fact::StepTaken { .. }) {
+        apply_step(red, e)?;
+    } else if let Fact::CaseMoved { to, .. } = f {
         let sp = spec_for(red, to)?;
-        apply_projected_case_moved(&red.artifacts, &mut red.table, &sp, e.fact());
+        apply_projected_case_moved(&red.artifacts, &mut red.table, &sp, f);
     } else if let Fact::CaseDataRecorded {
-        case_id: c,
-        field: f,
-        mode: m,
-        value: v,
-    } = e.fact()
+        case_id,
+        field,
+        mode,
+        value,
+    } = f
+        && let Some(rec) = red.table.cases.get_mut(case_id)
     {
-        if let Some(r) = red.table.cases.get_mut(c) {
-            mutate_case_data(c, &mut r.snapshot.data, f, *m, v)?;
-        }
+        mutate_case_data(case_id, &mut rec.snapshot.data, field, *mode, value)?;
     } else if let Fact::CheckObserved {
-        case_id: c,
-        check: k,
-        args: a,
+        case_id,
+        check,
+        args,
         ok,
         method,
         ..
-    } = e.fact()
+    } = f
+        && !matches!(method, CheckMethod::Computed { .. })
     {
         let sp = spec_for(red, e.spec_version())?;
-        record_check_observation(&mut red.table, &sp, (c, k, a, *ok), method);
-    } else if !apply_case_tail(&mut red.table, e) {
-        return Ok(false);
+        if let Some(rec) = red.table.cases.get_mut(case_id)
+            && let Ok(proto) = proto_for(&sp, &rec.snapshot.protocol)
+            && case_listens_for_check(proto, rec, check, args)
+        {
+            rec.observations
+                .insert((check.clone(), ExactCheckArgs(args.clone())), *ok);
+        }
+    } else {
+        apply_msg_fact(red, e, vals)?;
     }
-    Ok(true)
+    Ok(())
 }
 
-fn apply_case_tail(t: &mut CaseTable, e: &Entry) -> bool {
+fn apply_msg_fact(
+    red: &mut WorldReducer,
+    e: &Entry,
+    vals: &ValidatorRegistry,
+) -> Result<(), ReplayError> {
+    let f = e.fact();
+    if matches!(f, Fact::MessageRecorded { .. }) {
+        apply_msg_recorded(red, e)?;
+    } else if matches!(f, Fact::MessageDelivered(_) | Fact::MessageWithheld { .. }) {
+        apply_delivery_inner(&mut red.table, None, e.at(), f)?;
+    } else if let Fact::MessageRead {
+        case_id,
+        message,
+        seat_id,
+    } = f
+    {
+        record_message_read(&red.artifacts, &mut red.table, (case_id, message), seat_id);
+    } else if let Fact::MessageAcked {
+        case_id, message, ..
+    } = f
+    {
+        mark_met(&mut red.table, case_id, message);
+    } else if matches!(f, Fact::AckMissed { .. }) {
+        let sp = spec_for(red, e.spec_version())?;
+        let pol = ChildOpenPolicy {
+            adopted: red.adopted().and_then(|a| red.artifacts.get(&a.cases)),
+            rule_version: RuleVersion::AdoptedChild,
+        };
+        apply_ack_missed(&mut red.table, &red.artifacts, (&sp, vals, pol), e.at(), f)?;
+    } else {
+        apply_table_fact(&mut red.table, e);
+    }
+    Ok(())
+}
+
+fn apply_table_fact(t: &mut CaseTable, e: &Entry) {
     if let Fact::AnswerRecorded {
-        case_id: c,
-        seat_id: s,
-        role: r,
-        shape: sh,
-        payload: p,
+        case_id,
+        seat_id,
+        role,
+        shape,
+        payload,
     } = e.fact()
     {
         let labels = t
             .seats
-            .get(s)
+            .get(seat_id)
             .map_or_else(SeatLabels::default, |x| x.labels().clone());
         let evidence = AnswerEvidence {
-            seat_id: s.clone(),
-            role: r.clone(),
+            seat_id: seat_id.clone(),
+            role: role.clone(),
             labels,
-            shape: sh.clone(),
-            payload: p.clone(),
+            shape: shape.clone(),
+            payload: payload.clone(),
         };
-        t.batch_answers.insert(
-            c.clone(),
-            BatchAnswer {
-                fact: e.id().clone(),
-                evidence,
-            },
-        );
-    } else if matches!(e.fact(), Fact::ActionRequested { .. }) {
-        record_action_requested(t, e.fact(), e.id());
-    } else if matches!(e.fact(), Fact::CaseWaitRecorded { .. }) {
-        record_active_wait(t, e.fact());
-    } else if let Fact::CaseWaitCleared { case_id, .. } = e.fact() {
-        clear_active_wait(t, case_id);
-    } else if let Fact::CaseClosed { case_id, state } = e.fact() {
-        record_case_closed(t, case_id, state);
-    } else if let Fact::CaseCancelled {
-        case_id, reason, ..
+        let ans = BatchAnswer {
+            fact: e.id().clone(),
+            evidence,
+        };
+        t.batch_answers.insert(case_id.clone(), ans);
+    } else if let Fact::ActionRequested {
+        case_id,
+        step,
+        action,
+        args,
     } = e.fact()
     {
-        record_case_cancelled(t, case_id, reason.as_str());
+        let (id, c, s) = (e.id().clone(), case_id.clone(), step.clone());
+        let act = PendingAction::new(c, id.clone(), s, action.clone(), args.clone());
+        t.pending_actions.insert(id, act);
     } else {
-        return false;
+        apply_wait_or_end(t, e.fact());
     }
-    true
 }
 
-fn apply_msg(
-    red: &mut WorldReducer,
-    e: &Entry,
-    vals: &ValidatorRegistry,
-) -> Result<bool, ReplayError> {
-    if matches!(e.fact(), Fact::MessageRecorded { .. }) {
-        apply_msg_recorded(red, e)?;
-    } else if matches!(
-        e.fact(),
-        Fact::MessageDelivered(_) | Fact::MessageWithheld { .. }
-    ) {
-        apply_projected_delivery_fact(&mut red.table, e.at(), e.fact())?;
-    } else if let Fact::MessageRead {
-        case_id: c,
-        message: m,
-        seat_id: s,
-    } = e.fact()
+fn apply_wait_or_end(t: &mut CaseTable, f: &Fact) {
+    if let Fact::CaseWaitRecorded {
+        case_id,
+        by_seat,
+        by_role,
+        targets,
+        reason,
+    } = f
+        && let Some(r) = t.cases.get_mut(case_id)
     {
-        record_message_read(&red.artifacts, &mut red.table, (c, m), s);
-    } else if let Fact::MessageAcked {
-        case_id: c,
-        message: m,
-        ..
-    } = e.fact()
+        r.active_wait = Some(ActiveWait {
+            by_seat: by_seat.clone(),
+            by_role: by_role.clone(),
+            targets: targets.clone(),
+            reason: reason.clone(),
+        });
+    } else if let Fact::CaseWaitCleared { case_id, .. } = f
+        && let Some(r) = t.cases.get_mut(case_id)
     {
-        mark_met(&mut red.table, c, m);
-    } else if matches!(e.fact(), Fact::AckMissed { .. }) {
-        let sp = spec_for(red, e.spec_version())?;
-        let adopted = red.adopted().and_then(|a| red.artifacts.get(&a.cases));
-        let pol = ChildOpenPolicy {
-            adopted,
-            rule_version: RuleVersion::AdoptedChild,
-        };
-        apply_ack_missed(
-            &mut red.table,
-            &red.artifacts,
-            (&sp, vals, pol),
-            e.at(),
-            e.fact(),
-        )?;
-    } else {
-        return Ok(false);
+        r.active_wait = None;
+    } else if let Fact::CaseClosed { case_id, state } = f
+        && let Some(r) = t.cases.get_mut(case_id)
+    {
+        (r.snapshot.phase, r.snapshot.state, r.active_wait) =
+            (CasePhase::Closed, state.clone(), None);
+    } else if let Fact::CaseCancelled {
+        case_id, reason, ..
+    } = f
+    {
+        record_case_cancelled(t, case_id, reason.as_str());
     }
-    Ok(true)
 }
 
 fn apply_msg_recorded(red: &mut WorldReducer, e: &Entry) -> Result<(), ReplayError> {
     let Fact::MessageRecorded {
-        case_id: c,
+        case_id,
         origin,
-        from_role: fr,
-        to_role: tr,
-        message_kind: mk,
-        rendered: rd,
+        from_role,
+        to_role,
+        message_kind,
+        rendered,
         ..
     } = e.fact()
     else {
@@ -301,49 +328,61 @@ fn apply_msg_recorded(red: &mut WorldReducer, e: &Entry) -> Result<(), ReplayErr
     let sp = spec_for(red, e.spec_version())?;
     let orig = match origin {
         MessageOrigin::StepEffect { step } => SendOrigin::Step { step: step.clone() },
-        MessageOrigin::DirectSeat { from_seat: s } => SendOrigin::Seat {
-            seat: s.clone(),
-            role: fr.as_ref().unwrap_or(tr).clone(),
+        MessageOrigin::DirectSeat { from_seat } => SendOrigin::Seat {
+            seat: from_seat.clone(),
+            role: from_role.as_ref().unwrap_or(to_role).clone(),
         },
         MessageOrigin::System => SendOrigin::System,
     };
-    let m = MessageMeta {
+    let meta = MessageMeta {
         fact_id: e.id(),
-        case_id: c,
-        to_role: tr,
-        message_kind: mk,
-        rendered: rd,
+        case_id,
+        to_role,
+        message_kind,
+        rendered,
         origin: &orig,
         at: e.at(),
     };
-    record_message_and_queue_deliveries(&mut red.table, &sp, m);
+    record_message_and_queue_deliveries(&mut red.table, &sp, meta);
     Ok(())
 }
 
-fn apply_step(red: &mut WorldReducer, e: &Entry, seq: u64) -> Result<(), ReplayError> {
-    if let Fact::StepTaken {
-        case_id: c,
-        step: s,
-        from: fr,
+fn apply_step(red: &mut WorldReducer, e: &Entry) -> Result<(), ReplayError> {
+    let Fact::StepTaken {
+        case_id,
+        step,
+        from,
         to,
-        visit: v,
+        visit,
     } = e.fact()
-        && let Some(pname) = red.table.cases.get(c).map(|r| r.snapshot.protocol.clone())
-    {
-        let sp = spec_for(red, e.spec_version())?;
-        let proto = proto_for(&sp, &pname)?;
-        let mv = StepMove {
-            step: s,
-            from: fr,
-            to,
-            visit: *v,
-        };
-        let st = proto
-            .step_by_name(s)
-            .ok_or_else(|| impossible_step(c, &mv))?;
-        red.table.state_seq = seq.saturating_sub(1);
-        record_state_entry(&mut red.table, c, (proto, st, &mv), e.at())?;
-        red.table.batch_answers.remove(c);
-    }
+    else {
+        return Ok(());
+    };
+    let Some(pname) = red
+        .table
+        .cases
+        .get(case_id)
+        .map(|r| r.snapshot.protocol.clone())
+    else {
+        return Ok(());
+    };
+    let sp = spec_for(red, e.spec_version())?;
+    let proto = proto_for(&sp, &pname)?;
+    let mv = StepMove {
+        step,
+        from,
+        to,
+        visit: *visit,
+    };
+    let st = proto
+        .step_by_name(step)
+        .ok_or_else(|| impossible_step(case_id, &mv))?;
+    red.table.state_seq = e
+        .seq()
+        .ok_or(ReplayError::InvalidSequence)?
+        .as_u64()
+        .saturating_sub(1);
+    record_state_entry(&mut red.table, case_id, (proto, st, &mv), e.at())?;
+    red.table.batch_answers.remove(case_id);
     Ok(())
 }
