@@ -39,12 +39,15 @@ case "$1 $2" in
   "pr view")
     case "$(flag --json)" in
       headRefOid) cat "$state/head" ;;
-      headRefName,headRefOid,title)
+      headRefName,headRefOid)
+        printf '%s\t%s\n' "$(read_or "$state/branch" release-please--branches--main--components--telar)" "$(cat "$state/head")"
+        hook after_initial_pr_view
+        ;;
+      headRefOid,title)
         jq -nc \
-          --arg b "$(read_or "$state/branch" release-please--branches--main--components--telar)" \
           --arg h "$(cat "$state/head")" \
           --arg t "$(read_or "$state/title" "chore(main): release 3.1.0")" \
-          '{headRefName: $b, headRefOid: $h, title: $t}'
+          '{headRefOid: $h, title: $t}'
         ;;
       mergeCommit) cat "$state/merged" ;;
       *) exit 2 ;;
@@ -496,7 +499,7 @@ release_pr "$SHA" 3.0.0 3.1.0 false "" "$SHA" '[{"event":"workflow_dispatch","st
 [ "$(cat "$work/output")" = "commit=$pr_merge" ] ||
   fail "AX: green run with check-guild status must emit commit=$pr_merge, got: $(cat "$work/output")"
 
-for bad_title in "Release 3.1.0" "chore(main):release 3.1.0" "chore(): release 3.1.0" "chore(main):   " ""; do
+for bad_title in "Release 3.1.0" "chore(Main): release 0.41.0" "chore(mAin): release 0.41.0" "chore(_main): release 0.41.0" "chore(.main): release 0.41.0" $'chore(main): \trelease 0.41.0' "chore(main):release 3.1.0" "chore(): release 3.1.0" "chore(main):   " ""; do
   release_pr "$SHA" 3.0.0 3.1.0 false "" "$SHA" '[{"status":"completed","conclusion":"success"}]' '{"state":"success","statuses":[{"context":"check-guild","state":"success"}]}' "$bad_title"
   [ "$(calls)" = "status $pr_head pr-title failure $run_url" ] ||
     fail "AY ($bad_title): invalid release PR title must post pr-title failure and refuse merge, got: $(calls)"
@@ -514,13 +517,61 @@ release_pr "$SHA" 3.0.0 3.1.0 true unchecked "$old" '[]' '{"state":"pending","st
 [ "$(cat "$work/summary")" = "release: #7 title is not a Conventional Commit; refusing to merge" ] ||
   fail "AZ: summary: $(cat "$work/summary")"
 
-for good_title in "chore: release 0.24.0" "feat(ci/release)!: bump 4.0.0" "fix(a_b.c,d-e): patch"; do
+for good_title in "chore(main):  release 0.41.0" "chore: release 0.24.0" "feat(ci/release)!: bump 4.0.0" "fix(a_b.c,d-e): patch"; do
   release_pr "$SHA" 3.0.0 3.1.0 true unchecked "$old" '[]' '{"state":"pending","statuses":[]}' "$good_title"
   [ "$(calls)" = "$merged_calls" ] ||
     fail "BB ($good_title): valid conventional title must post pr-title success then merge, got: $(calls)"
   [ "$(cat "$work/output")" = "commit=$pr_merge" ] ||
     fail "BB ($good_title): valid conventional title must emit commit=$pr_merge, got: $(cat "$work/output")"
 done
+
+rm -rf "$state"
+mkdir "$state"
+echo "$SHA" >"$state/main"
+echo "$pr_head" >"$state/head"
+echo "$pr_merge" >"$state/merged"
+echo 3.0.0 >"$state/manifest.$SHA"
+echo 3.1.0 >"$state/manifest.$pr_head"
+echo "$SHA" >"$state/parent.$pr_head"
+echo "chore(main): release 3.1.0" >"$state/title"
+printf '%s\n' '[{"status":"completed","conclusion":"success"}]' >"$state/runs.${release_branch//\//_}.$pr_head"
+printf '%s\n' '{"state":"success","statuses":[{"context":"check-guild","state":"success"}]}' >"$state/status.$pr_head"
+printf 'echo "chore(Main): edited after initial read" >"%s/title"\n' "$state" >"$state/before.after_initial_pr_view"
+: >"$state/calls"
+: >"$work/summary"
+: >"$work/output"
+PENDING="" PR='{"number":7}' MAJOR_COMPAT=false MAJOR_COMPAT_SHA="" GITHUB_OUTPUT="$work/output" "$merge" ||
+  fail "BC: merge step stopped with exit $?"
+[ "$(calls)" = "status $pr_head pr-title failure $run_url" ] ||
+  fail "BC: title edited to invalid after earlier read must re-read fresh title, post pr-title failure, and refuse merge, got: $(calls)"
+[ -z "$(cat "$work/output")" ] ||
+  fail "BC: invalid re-read title must emit no commit, got: $(cat "$work/output")"
+[ "$(cat "$work/summary")" = "release: #7 title is not a Conventional Commit; refusing to merge" ] ||
+  fail "BC: summary: $(cat "$work/summary")"
+
+rm -rf "$state"
+mkdir "$state"
+echo "$SHA" >"$state/main"
+echo "$pr_head" >"$state/head"
+echo "$pr_merge" >"$state/merged"
+echo 3.0.0 >"$state/manifest.$SHA"
+echo 3.1.0 >"$state/manifest.$pr_head"
+echo "$SHA" >"$state/parent.$pr_head"
+echo "chore(main): release 3.1.0" >"$state/title"
+printf '%s\n' '[{"status":"completed","conclusion":"success"}]' >"$state/runs.${release_branch//\//_}.$pr_head"
+printf '%s\n' '{"state":"success","statuses":[{"context":"check-guild","state":"success"}]}' >"$state/status.$pr_head"
+printf 'echo "%s" >"%s/head"\n' "$next" "$state" >"$state/before.after_initial_pr_view"
+: >"$state/calls"
+: >"$work/summary"
+: >"$work/output"
+PENDING="" PR='{"number":7}' MAJOR_COMPAT=false MAJOR_COMPAT_SHA="" GITHUB_OUTPUT="$work/output" "$merge" ||
+  fail "BD: merge step stopped with exit $?"
+[ -z "$(calls)" ] ||
+  fail "BD: PR head moving after earlier gates must post no status and refuse merge, got: $(calls)"
+[ -z "$(cat "$work/output")" ] ||
+  fail "BD: moved PR head must emit no commit, got: $(cat "$work/output")"
+[ "$(cat "$work/summary")" = "release: #7 head moved from $pr_head to $next; the next run re-checks" ] ||
+  fail "BD: summary: $(cat "$work/summary")"
 
 rerun="$work/release-rerun.sh"
 {

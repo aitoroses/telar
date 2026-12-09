@@ -134,8 +134,8 @@ check_workflow_prs() {
     fail "${shared_file#"$repo_root"/}" "guard major release PRs and cuts in steps.merge, steps.dispatch, and steps.head with workflow_call inputs major_compat (default true) and major_compat_sha, pinning MAJOR_COMPAT_SHA to the cut commit"
   fi
   if [ -e "$shared_file" ] && ! yq -o=json -I=0 '.' "$shared_file" |
-    jq -e '[.jobs[] | select((.permissions.statuses // "") == "write") | .steps[]? | select(.id == "merge") | select((.env.RUN_URL // "") != "") | (.run // "") | select(test("repos/\\$GITHUB_REPOSITORY/statuses/\\$head") and test("context=\"?pr-title\"?") and test("state=success") and test("state=failure"))] | length == 1' >/dev/null; then
-    fail "${shared_file#"$repo_root"/}" "check the release PR title in steps.merge with statuses: write and post fail-closed pr-title commit status (state=success and state=failure) on head before merging"
+    jq -e '[.jobs[] | select((.permissions.statuses // "") == "write") | .steps[]? | select(.id == "merge") | select((.env.RUN_URL // "") != "") | (.run // "") | select(test("--json headRefOid,title") and test("repos/\\$GITHUB_REPOSITORY/statuses/\\$head") and test("context=\"?pr-title\"?") and test("state=success") and test("state=failure"))] | length == 1' >/dev/null; then
+    fail "${shared_file#"$repo_root"/}" "re-read headRefOid and title in steps.merge with statuses: write and post fail-closed pr-title commit status (state=success and state=failure) on head before merging"
   fi
   if [ -e "$shared_file" ] && [ -e "$release_file" ] && yq -o=json -I=0 '.' "$release_file" |
     jq -e '[.jobs[] | select((.uses // "") | test("(^|/)\\.github/workflows/release-pr\\.yml(@|$)")) | select(((.with // {}) | (has("major_compat") and has("major_compat_sha") and (.major_compat | tostring | test("needs\\.check-guild\\.result == '\''success'\''")) and (.major_compat_sha | tostring | test("needs\\.check-guild\\.outputs\\.sha")))) | not)] | length > 0' >/dev/null; then

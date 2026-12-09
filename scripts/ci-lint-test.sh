@@ -90,6 +90,7 @@ expect fail "release.yml downgrades statuses to read on release caller" 'release
 expect fail "release.yml downgrades contents on release caller" 'release.yml:.jobs.release.permissions.contents = "read"' 'reusable workflows cannot elevate caller permissions'
 expect fail "release-pr.yml steps.merge omits pr-title status posting" 'release-pr.yml:(.jobs.release.steps[] | select(.id == "merge")).run |= sub("context=pr-title"; "context=other")' 'post fail-closed pr-title commit status'
 expect fail "release-pr.yml steps.merge omits pr-title failure status" 'release-pr.yml:(.jobs.release.steps[] | select(.id == "merge")).run |= sub("state=failure"; "state=skipped")' 'post fail-closed pr-title commit status'
+expect fail "release-pr.yml steps.merge omits fresh title re-read" 'release-pr.yml:(.jobs.release.steps[] | select(.id == "merge")).run |= sub("--json headRefOid,title"; "--json headRefOid")' 're-read headRefOid and title'
 expect fail "release-pr.yml downgrades statuses to read" 'release-pr.yml:.jobs.release.permissions.statuses = "read"' 'post fail-closed pr-title commit status'
 expect pass "a PR under auto/ with its ci.yml dispatch" "release-pr.yml:$(printf "$pr_step" 'gh pr create --head auto/x; gh workflow run ci.yml --ref auto/x')"
 
