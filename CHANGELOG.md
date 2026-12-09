@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.3.0](https://github.com/aitoroses/telar/compare/v6.2.0...v6.3.0) (2026-12-09)
+
+
+### Features
+
+* add --watch, TTY-only OSC 8 links, dynamic completion, and drive-telar quickstart ([#496](https://github.com/aitoroses/telar/issues/496)) ([62f44c6](https://github.com/aitoroses/telar/commit/62f44c6e75a87da9baa7481f5df8ef2f35c5455a))
+
 ## [6.2.0](https://github.com/aitoroses/telar/compare/v6.1.0...v6.2.0) (2026-12-09)
 
 
