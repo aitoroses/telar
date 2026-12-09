@@ -385,6 +385,28 @@ PENDING="" PR='{"number":7}' MAJOR_COMPAT=false MAJOR_COMPAT_SHA="" GITHUB_OUTPU
 [ -z "$(cat "$work/output")" ] ||
   fail "AO: stale-head run must emit no commit, got: $(cat "$work/output")"
 
+release_pr "$SHA" 3.0.0 3.1.0 false "" "$SHA" '[{"status":"completed","conclusion":"failure"},{"status":"completed","conclusion":"success"}]'
+[ -z "$(calls)" ] ||
+  fail "AP: newest ci.yml run failed after an older success, want no merge and no dispatch, got: $(calls)"
+[ -z "$(cat "$work/output")" ] ||
+  fail "AP: newest failing run must emit no commit, got: $(cat "$work/output")"
+[ "$(cat "$work/summary")" = "release: #7 waits for green ci.yml on $pr_head (now: failure)" ] ||
+  fail "AP: summary: $(cat "$work/summary")"
+
+release_pr "$SHA" 3.0.0 3.1.0 false "" "$SHA" '[{"status":"in_progress","conclusion":""},{"status":"completed","conclusion":"success"}]'
+[ -z "$(calls)" ] ||
+  fail "AQ: newest ci.yml run in progress after an older success, want no merge and no dispatch, got: $(calls)"
+[ -z "$(cat "$work/output")" ] ||
+  fail "AQ: newest pending run must emit no commit, got: $(cat "$work/output")"
+[ "$(cat "$work/summary")" = "release: #7 waits for green ci.yml on $pr_head (now: in_progress)" ] ||
+  fail "AQ: summary: $(cat "$work/summary")"
+
+release_pr "$SHA" 3.0.0 3.1.0 false "" "$SHA" '[{"status":"completed","conclusion":"success"},{"status":"completed","conclusion":"failure"}]'
+[ "$(calls)" = "merge 7 $pr_head" ] ||
+  fail "AR: newest ci.yml run succeeded after an older failure, want merge at $pr_head, got: $(calls)"
+[ "$(cat "$work/output")" = "commit=$pr_merge" ] ||
+  fail "AR: newest green run must emit commit=$pr_merge, got: $(cat "$work/output")"
+
 rerun="$work/release-rerun.sh"
 {
   printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail'

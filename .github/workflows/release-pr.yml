@@ -137,14 +137,14 @@ jobs:
             fi
             if [ "${MAJOR_COMPAT_SHA:-}" != unchecked ]; then
               runs="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch "$branch" --commit "$head" --json status,conclusion)"
-              if [ "$(jq '[.[] | select(.conclusion == "success")] | length' <<<"$runs")" = 0 ]; then
-                if [ "$(jq 'length' <<<"$runs")" = 0 ]; then
-                  gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
-                  echo "release: #$number waits for ci.yml on $head; dispatched ci.yml on $branch" >>"$GITHUB_STEP_SUMMARY"
-                else
-                  latest="$(jq -r '.[0] | ((.conclusion | select(. != null and . != "")) // (.status | select(. != null and . != "")) // "pending")' <<<"$runs")"
-                  echo "release: #$number waits for green ci.yml on $head (now: ${latest:-pending})" >>"$GITHUB_STEP_SUMMARY"
-                fi
+              if [ "$(jq 'length' <<<"$runs")" = 0 ]; then
+                gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
+                echo "release: #$number waits for ci.yml on $head; dispatched ci.yml on $branch" >>"$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              if [ "$(jq '(.[0].status == "completed") and (.[0].conclusion == "success")' <<<"$runs")" != true ]; then
+                latest="$(jq -r '.[0] | ((.conclusion | select(. != null and . != "")) // (.status | select(. != null and . != "")) // "pending")' <<<"$runs")"
+                echo "release: #$number waits for green ci.yml on $head (now: ${latest:-pending})" >>"$GITHUB_STEP_SUMMARY"
                 exit 0
               fi
             fi
