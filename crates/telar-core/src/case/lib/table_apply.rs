@@ -433,7 +433,7 @@ fn apply_fact_to_table(
         Fact::SpecAdopted { .. } | Fact::CaseMoved { .. } | Fact::RulesAdopted { .. } => {
             apply_adoption_or_move((artifacts, table), (spec, policy.adopted), fact, seams.0)
         }
-        Fact::CaseOpened { .. } => apply_open_t5a(artifacts, table, spec, fact, seams.0),
+        Fact::CaseOpened { .. } => apply_open_t5a(artifacts, table, (spec, at), fact, seams.0),
         Fact::CheckObserved {
             case_id: id,
             check,
@@ -442,7 +442,9 @@ fn apply_fact_to_table(
             method,
             ..
         } => apply_check_observed(table, spec, (fact, (id, check, args, *ok)), method, seams),
-        Fact::StepTaken { .. } => apply_step_fact(artifacts, table, (spec, policy), fact, seams),
+        Fact::StepTaken { .. } => {
+            apply_step_fact(artifacts, table, (spec, at, policy), fact, seams)
+        }
         Fact::CaseClosed { .. }
         | Fact::CaseCancelled { .. }
         | Fact::CaseWaitRecorded { .. }
@@ -524,7 +526,7 @@ fn apply_case_lifecycle(
 fn apply_step_fact(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &mut CaseTable,
-    (spec, policy): (&CasesSpec, ChildOpenPolicy<'_>),
+    (spec, at, policy): (&CasesSpec, TimestampMs, ChildOpenPolicy<'_>),
     fact: &Fact,
     seams: CaseSeams<'_>,
 ) -> Result<(), ReplayError> {
@@ -544,7 +546,7 @@ fn apply_step_fact(
         to,
         visit: *visit,
     };
-    apply_step_taken_t5a((artifacts, table), (spec, policy), case_id, &mv, seams)
+    apply_step_taken_t5a((artifacts, table), (spec, at, policy), case_id, &mv, seams)
 }
 
 pub(super) fn join_display<T: Display>(items: Vec<T>) -> String {

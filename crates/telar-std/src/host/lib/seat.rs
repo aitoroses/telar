@@ -1,4 +1,4 @@
-use super::{HostStdError, TellKind, short_digest};
+use super::{HostStdError, StuckNotice, WakeKind, short_digest};
 
 pub const TELAR_SEAT_ENV: &str = "TELAR_SEAT";
 
@@ -82,28 +82,40 @@ pub fn start_prompt(cli: SeatCli<'_>) -> String {
 }
 
 #[must_use]
-pub fn nudge_prompt(
+pub fn turn_prompt(
     cli: SeatCli<'_>,
-    kind: TellKind,
+    kind: WakeKind,
     digest: &str,
     debt_lines: &[String],
     unread_lines: &[String],
 ) -> String {
     let tag = short_digest(digest);
     let head = match kind {
-        TellKind::Work => format!("telar {tag}: you have work."),
-        TellKind::Standby => format!(
+        WakeKind::Work => format!("telar {tag}: you have work."),
+        WakeKind::Standby => format!(
             "telar {tag}: you are seated and standing by (no immediate action needed until a person messages you or new work arrives)."
         ),
-        TellKind::Rewake => {
-            format!("telar {tag}: your turn ended with this still owed.")
-        }
     };
     let mut lines = vec![head];
     lines.extend(debt_lines.iter().cloned());
     lines.extend(unread_lines.iter().cloned());
     lines.push(command_sentence(cli));
     lines.join("\n")
+}
+
+#[must_use]
+pub fn stuck_notice_rendered(notice: &StuckNotice) -> String {
+    let cases = if notice.cases.is_empty() {
+        String::from("unknown")
+    } else {
+        notice.cases.join(", ")
+    };
+    format!(
+        "telar stuck notice: case {cases} ({} on {}) is stuck: {}.",
+        notice.role,
+        notice.seat,
+        notice.reason.summary()
+    )
 }
 
 #[cfg(test)]
@@ -135,9 +147,9 @@ mod tests {
         assert_eq!(start, "You are seat acme/s-000001 of a telar installation.");
         assert!(!start.contains("show"));
 
-        let nudge = nudge_prompt(
+        let prompt = turn_prompt(
             cli,
-            TellKind::Work,
+            WakeKind::Work,
             "abcdef0123456789",
             &[String::from("- worker owes `empty` on case c-000001")],
             &[],
@@ -146,11 +158,11 @@ mod tests {
         let read_cmd = "`TELAR_SEAT=acme/s-000001 /opt/telar/bin/telar read <message>`";
         let answer_cmd =
             "`TELAR_SEAT=acme/s-000001 /opt/telar/bin/telar answer <case-or-message> <file>`";
-        assert!(nudge.contains(show_cmd));
-        assert!(nudge.contains(read_cmd));
-        assert!(nudge.contains(answer_cmd));
+        assert!(prompt.contains(show_cmd));
+        assert!(prompt.contains(read_cmd));
+        assert!(prompt.contains(answer_cmd));
 
-        let combined = format!("{start}\n\n{nudge}");
+        let combined = format!("{start}\n\n{prompt}");
         assert_eq!(combined.matches(show_cmd).count(), 1);
         assert_eq!(combined.matches(read_cmd).count(), 1);
         assert_eq!(combined.matches(answer_cmd).count(), 1);
@@ -166,7 +178,7 @@ mod tests {
     }
 
     #[test]
-    fn standby_nudge_prompt_describes_standby_without_claiming_work() {
+    fn standby_turn_prompt_describes_standby_without_claiming_work() {
         let addr = SeatAddress {
             installation: String::from("acme"),
             seat: String::from("s-000001"),
@@ -175,9 +187,9 @@ mod tests {
             addr: &addr,
             telar_bin: "/opt/telar/bin/telar",
         };
-        let prompt = nudge_prompt(
+        let prompt = turn_prompt(
             cli,
-            TellKind::Standby,
+            WakeKind::Standby,
             "abcdef0123456789",
             &[String::from("- worker owes `empty` on case c-000001")],
             &[],

@@ -5,9 +5,10 @@ use super::answer::AdmittedAnswer;
 use super::brief::{SeatBrief, compute_seat_brief};
 use super::computed::{BatchEvaluator, LiveEvaluator, Memo, Selector};
 use super::engine_commands;
-use super::engine_commit::run_send_message;
+use super::engine_commit::{run_record_notice, run_send_message};
 use super::engine_errors::{
-    BoundSeat, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability, SendMessageRequest,
+    BoundSeat, EngineError, OpenCaseRequest, OpenedCase, RecordNoticeRequest, RoleAvailability,
+    SendMessageRequest,
 };
 use super::engine_ops::{run_admit_answer, run_submit_answer};
 use super::engine_stager::{HookGate, StagedBatch, Stager, StagerEval, pair_send_gate};
@@ -16,6 +17,7 @@ use super::moves::{self, CaseMove, MovePlan};
 use super::needs::{PeerEval, case_awaited_cases};
 use super::next_steps::{NextStep, compute_next_steps};
 use super::optional_steps::{OptionalStep, compute_seat_optional_steps};
+use super::progress::{CaseProgress, compute_case_progress};
 use super::queries::{
     AnswerNeed, DebtSubject, Listing, MessageMove, OpenDebt, OpenReceipt, compute_answer_needs,
     compute_case_debts, compute_message_moves, compute_open_receipts, compute_seat_debts,
@@ -422,6 +424,17 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         )
     }
 
+    #[must_use]
+    pub fn case_progress(&self, case_id: &CaseId) -> Option<CaseProgress> {
+        let mut evals = self.evaluators.borrow_mut();
+        compute_case_progress(
+            self.reducer.artifacts(),
+            self.reducer.table(),
+            case_id,
+            (&self.validators, &mut **evals),
+        )
+    }
+
     pub fn admission(
         &self,
         (case_id, seat_id): (&CaseId, &SeatId),
@@ -807,6 +820,14 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             self,
             (&req.case_id, &req.seat_id),
             (&req.to_role, &req.message_kind, req.payload),
+        )
+    }
+
+    pub fn record_notice(&mut self, req: RecordNoticeRequest) -> Result<Vec<Entry>, EngineError> {
+        run_record_notice(
+            self,
+            (&req.case_id, &req.to_role, &req.message_kind),
+            (req.payload, req.rendered),
         )
     }
 

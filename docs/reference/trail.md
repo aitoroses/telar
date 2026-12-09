@@ -63,7 +63,7 @@ Each row in `facts` uses one of the `Fact::KINDS` values below.
 | `role-availability-changed` | `NULL` | `role`, `available`. Optional: `reason` |
 | `answer-recorded` | case | `case_id`, `seat_id`, `role`, `shape` (schema name, `bound-resolution`, or `ack`), `payload` |
 | `authorization-recorded` | case | `case_id`, `class`, `by_seat`, `by_role`. Optional: `on_behalf_of` |
-| `message-recorded` | case | `case_id`, `origin` (`direct-seat` or `step-effect`), `to_role`, `message_kind`, `payload`, `rendered`. Optional: `from_role` |
+| `message-recorded` | case | `case_id`, `origin` (`direct-seat`, `step-effect`, or `system`), `to_role`, `message_kind`, `payload`, `rendered`. Optional: `from_role` |
 | `message-delivered` | case | `case_id`, `message` (fact id), `seat_id`, `attempt` |
 | `message-withheld` | case | `case_id`, `message` (fact id), `seat_id`, `attempt`, `reason` |
 | `case-data-recorded` | case | `case_id`, `field`, `mode` (`set` or `append`), `value` |

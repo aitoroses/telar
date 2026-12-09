@@ -32,7 +32,7 @@ use telar_core::world::{ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
 use telar_scenario::explore::stranded_cases;
 use telar_scenario::runner::debt_value;
-use telar_std::host::{ToldRecord, holder_rotations};
+use telar_std::host::{StuckReason, TurnRecord, holder_rotations};
 use telar_store::sqlite::SqliteTrailStore;
 use telar_view::build::{self, ShowInputs, ShowMode};
 use telar_view::doc::ShowDoc;
@@ -341,13 +341,23 @@ fn read_command(
         Some(address) => SeatId::new(&address.seat).map_err(|e| format!("INVALID_SEAT: {e}")),
         None => resolve_manual_seat_for_read(&opened.engine, &home.name, message),
     };
-    let res = seat_id.and_then(|sid| record_read(&mut opened, &sid, message));
+    let res = seat_id.and_then(|sid| record_read(&mut opened, &home, &sid, message));
     close_plugins(&opened.plugins, err).map_err(|e| e.to_string())?;
     res
 }
 
+fn any_seat_unread(engine: &TrailEngine, message: &FactId) -> bool {
+    active_seats(engine).any(|sid| {
+        engine
+            .seat_messages(sid)
+            .iter()
+            .any(|msg| &msg.message == message && msg.is_unread())
+    })
+}
+
 fn record_read(
     opened: &mut OpenedTrail,
+    home: &InstallationHome,
     seat_id: &SeatId,
     message: &FactId,
 ) -> Result<String, String> {
@@ -358,6 +368,9 @@ fn record_read(
     let entries =
         (opened.engine.record_read(&case_id, seat_id, message)).map_err(|e| engine_err(&e))?;
     opened.commit()?;
+    if !any_seat_unread(&opened.engine, message) {
+        home.remove_stuck_notice_reply(message.as_str())?;
+    }
     Ok(format!(
         "READ_RECORDED {case_id} {seat_id} {message} ({} entries)",
         entries.len()
@@ -615,7 +628,7 @@ fn open_receipts_view(engine: &TrailEngine) -> Vec<Value> {
         .collect()
 }
 
-pub(super) fn stuck_seat_json(rec: &ToldRecord) -> Value {
+pub(super) fn stuck_seat_json(rec: &TurnRecord) -> Value {
     let thread = if rec.thread.is_empty() {
         Value::Null
     } else {
@@ -625,7 +638,7 @@ pub(super) fn stuck_seat_json(rec: &ToldRecord) -> Value {
     map.insert(String::from("seat"), json!(rec.seat));
     map.insert(String::from("thread"), thread);
     map.insert(String::from("digest"), json!(rec.digest));
-    if let Some(error) = &rec.error
+    if let Some(StuckReason::WakeFailed(error)) = &rec.reason
         && !error.is_empty()
     {
         map.insert(String::from("error"), json!(error));

@@ -1,0 +1,638 @@
+use super::{HostStdError, RunnerState};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use telar_core::case::{CaseProgress, MissingNeed};
+use telar_core::protocol::{CaseId, ExactJson, RoleName, canonicalize_json, sha256_bytes_hex};
+use telar_core::world::TimestampMs;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThreadStatus {
+    Idle,
+    Busy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadSnapshot {
+    pub id: String,
+    pub title: String,
+    pub status: ThreadStatus,
+    pub turn_marker: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatWork {
+    pub seat: String,
+    pub debts: Vec<ExactJson>,
+    pub unread: Vec<ExactJson>,
+    pub standing_only: bool,
+    pub standing_debts: Vec<ExactJson>,
+}
+
+impl SeatWork {
+    #[must_use]
+    pub const fn has_work(&self) -> bool {
+        !self.debts.is_empty() || !self.unread.is_empty()
+    }
+
+    pub fn digest(&self) -> Result<String, HostStdError> {
+        let mut map = BTreeMap::new();
+        map.insert(String::from("debts"), ExactJson::Array(self.debts.clone()));
+        map.insert(String::from("seat"), ExactJson::String(self.seat.clone()));
+        if self.standing_only {
+            map.insert(String::from("standingOnly"), ExactJson::Bool(true));
+        }
+        map.insert(
+            String::from("unread"),
+            ExactJson::Array(self.unread.clone()),
+        );
+        let value = ExactJson::Object(map).to_value();
+        let canonical = canonicalize_json(&value).map_err(|err| HostStdError::Digest {
+            message: err.to_string(),
+        })?;
+        Ok(sha256_bytes_hex(canonical.as_bytes()))
+    }
+
+    pub fn debt_digests(&self) -> Result<Vec<String>, HostStdError> {
+        sorted_digests(&self.debts)
+    }
+
+    pub fn standing_digests(&self) -> Result<Vec<String>, HostStdError> {
+        if self.standing_only {
+            return self.debt_digests();
+        }
+        sorted_digests(&self.standing_debts)
+    }
+}
+
+fn sorted_digests(items: &[ExactJson]) -> Result<Vec<String>, HostStdError> {
+    let mut digests = Vec::with_capacity(items.len());
+    for item in items {
+        let value = item.to_value();
+        let canonical = canonicalize_json(&value).map_err(|err| HostStdError::Digest {
+            message: err.to_string(),
+        })?;
+        digests.push(sha256_bytes_hex(canonical.as_bytes()));
+    }
+    digests.sort();
+    digests.dedup();
+    Ok(digests)
+}
+
+#[must_use]
+pub fn short_digest(digest: &str) -> &str {
+    digest.get(..12).unwrap_or(digest)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Turn {
+    seat: String,
+    cases: Vec<CaseId>,
+    digest: String,
+}
+
+impl Turn {
+    #[must_use]
+    pub fn from_actionable(
+        seat: String,
+        role: &RoleName,
+        progress: &[(&CaseId, &CaseProgress)],
+        digest: String,
+    ) -> Option<Self> {
+        let mut cases = Vec::new();
+        for (case_id, state) in progress {
+            if let CaseProgress::Actionable { roles, .. } = state
+                && roles.contains(role)
+            {
+                cases.push((*case_id).clone());
+            }
+        }
+        cases.sort();
+        cases.dedup();
+        if cases.is_empty() {
+            return None;
+        }
+        Some(Self {
+            seat,
+            cases,
+            digest,
+        })
+    }
+
+    #[must_use]
+    pub fn seat(&self) -> &str {
+        &self.seat
+    }
+
+    #[must_use]
+    pub fn cases(&self) -> &[CaseId] {
+        &self.cases
+    }
+
+    #[must_use]
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "error", rename_all = "kebab-case")]
+pub enum StuckReason {
+    EndedIdleWithoutActing,
+    WakeFailed(String),
+}
+
+impl StuckReason {
+    #[must_use]
+    pub fn summary(&self) -> String {
+        match self {
+            Self::EndedIdleWithoutActing => String::from("ended idle without acting"),
+            Self::WakeFailed(err) => format!("wake failed: {err}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TurnPhase {
+    Clear,
+    Woken,
+    Stuck,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TurnRecord {
+    pub seat: String,
+    pub thread: String,
+    pub digest: String,
+    pub told_turn: String,
+    pub phase: TurnPhase,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub debt_digests: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub standing_only: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub standing_digests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<StuckReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notified_episode: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum StuckTarget {
+    Role { role: String },
+    User,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StuckNotice {
+    pub episode: String,
+    pub seat: String,
+    pub role: String,
+    pub cases: Vec<String>,
+    pub reason: StuckReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reply: Option<String>,
+    pub target: StuckTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StuckNoticeToken {
+    episode: String,
+    seat: String,
+    cases: Vec<String>,
+    reason: StuckReason,
+}
+
+impl StuckNoticeToken {
+    #[must_use]
+    pub fn episode(&self) -> &str {
+        &self.episode
+    }
+
+    #[must_use]
+    pub fn seat(&self) -> &str {
+        &self.seat
+    }
+
+    #[must_use]
+    pub fn cases(&self) -> &[String] {
+        &self.cases
+    }
+
+    #[must_use]
+    pub const fn reason(&self) -> &StuckReason {
+        &self.reason
+    }
+
+    #[must_use]
+    pub fn into_notice(
+        self,
+        role: String,
+        last_reply: Option<String>,
+        target: StuckTarget,
+    ) -> StuckNotice {
+        StuckNotice {
+            episode: self.episode,
+            seat: self.seat,
+            role,
+            cases: self.cases,
+            reason: self.reason,
+            last_reply,
+            target,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscalationSeatState {
+    AutomatedSeated,
+    Manual,
+    Unseated,
+}
+
+#[must_use]
+pub fn resolve_stuck_target(
+    on_stuck_role: Option<&str>,
+    stuck_role: &str,
+    seat_state: EscalationSeatState,
+) -> StuckTarget {
+    let Some(role) = on_stuck_role else {
+        return StuckTarget::User;
+    };
+    if role == stuck_role || seat_state != EscalationSeatState::AutomatedSeated {
+        return StuckTarget::User;
+    }
+    StuckTarget::Role {
+        role: role.to_owned(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WakeKind {
+    Work,
+    Standby,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnOutcome {
+    SkipBusy,
+    NoOp,
+    RecordOnly {
+        record: TurnRecord,
+    },
+    Wake {
+        kind: WakeKind,
+        digest: String,
+        record: TurnRecord,
+    },
+    MarkStuck {
+        record: TurnRecord,
+        notice: Option<StuckNoticeToken>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionableRoles {
+    pub roles: BTreeSet<RoleName>,
+    pub since_ms: TimestampMs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaseStatus {
+    YourTurn(ActionableRoles),
+    Running(ActionableRoles),
+    Waiting {
+        missing: MissingNeed,
+        since_ms: TimestampMs,
+    },
+    Stuck {
+        role: RoleName,
+        seat: String,
+        reason: StuckReason,
+        last_reply: Option<String>,
+        since_ms: TimestampMs,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct CaseSeatStatus<'a> {
+    pub role: RoleName,
+    pub seat: &'a str,
+    pub runner_state: RunnerState,
+    pub turn: Option<&'a TurnRecord>,
+    pub last_reply: Option<&'a str>,
+}
+
+#[must_use]
+pub fn classify_case_status(
+    progress: &CaseProgress,
+    is_manual: impl Fn(&RoleName) -> bool,
+    seats: &[CaseSeatStatus<'_>],
+) -> CaseStatus {
+    match progress {
+        CaseProgress::Waiting { missing, since_ms } => CaseStatus::Waiting {
+            missing: missing.clone(),
+            since_ms: *since_ms,
+        },
+        CaseProgress::Actionable {
+            roles, since_ms, ..
+        } => {
+            for info in seats {
+                if !roles.contains(&info.role) {
+                    continue;
+                }
+                if let Some(record) = info.turn
+                    && record.phase == TurnPhase::Stuck
+                {
+                    let reason = record
+                        .reason
+                        .clone()
+                        .unwrap_or(StuckReason::EndedIdleWithoutActing);
+                    return CaseStatus::Stuck {
+                        role: info.role.clone(),
+                        seat: info.seat.to_owned(),
+                        reason,
+                        last_reply: info.last_reply.map(ToOwned::to_owned),
+                        since_ms: *since_ms,
+                    };
+                }
+            }
+            let actionable = ActionableRoles {
+                roles: roles.clone(),
+                since_ms: *since_ms,
+            };
+            if roles.iter().any(&is_manual) {
+                CaseStatus::YourTurn(actionable)
+            } else {
+                CaseStatus::Running(actionable)
+            }
+        }
+    }
+}
+
+#[must_use]
+pub const fn initial_wake_kind(work: &SeatWork) -> WakeKind {
+    if work.standing_only && work.unread.is_empty() {
+        WakeKind::Standby
+    } else {
+        WakeKind::Work
+    }
+}
+
+pub fn initial_turn_record(
+    work: &SeatWork,
+    cases: Vec<String>,
+    thread: String,
+    digest: String,
+    told_turn: String,
+) -> Result<TurnRecord, HostStdError> {
+    Ok(TurnRecord {
+        seat: work.seat.clone(),
+        thread,
+        digest,
+        told_turn,
+        phase: TurnPhase::Woken,
+        cases,
+        debt_digests: work.debt_digests()?,
+        standing_only: work.standing_only,
+        standing_digests: work.standing_digests()?,
+        reason: None,
+        notified_episode: None,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeFailure {
+    pub record: TurnRecord,
+    pub notice: Option<StuckNoticeToken>,
+}
+
+pub fn record_turn_wake_failure(
+    prev: Option<&TurnRecord>,
+    work: &SeatWork,
+    cases: Vec<String>,
+    (thread, told_turn): (String, String),
+    error: &str,
+) -> Result<WakeFailure, HostStdError> {
+    let digest = work.digest()?;
+    let reason = StuckReason::WakeFailed(error.to_owned());
+    let episode = episode_id(&digest, &told_turn);
+    let already_notified = prev.is_some_and(|p| {
+        p.phase == TurnPhase::Stuck && p.digest == digest && p.notified_episode.as_deref().is_some()
+    });
+    let notice = (!already_notified).then(|| StuckNoticeToken {
+        episode: episode.clone(),
+        seat: work.seat.clone(),
+        cases: cases.clone(),
+        reason: reason.clone(),
+    });
+    let notified_episode = if already_notified {
+        prev.and_then(|p| p.notified_episode.clone())
+    } else {
+        Some(episode)
+    };
+    let record = TurnRecord {
+        seat: work.seat.clone(),
+        thread,
+        digest,
+        told_turn,
+        phase: TurnPhase::Stuck,
+        cases,
+        debt_digests: work.debt_digests()?,
+        standing_only: work.standing_only,
+        standing_digests: work.standing_digests()?,
+        reason: Some(reason),
+        notified_episode,
+    };
+    Ok(WakeFailure { record, notice })
+}
+
+fn decide_clear(
+    prev: Option<&TurnRecord>,
+    work: &SeatWork,
+    thread: &ThreadSnapshot,
+    digest: String,
+) -> TurnOutcome {
+    let record = make_record(
+        (work, Vec::new()),
+        thread,
+        digest,
+        TurnPhase::Clear,
+        DebtDigests::default(),
+    );
+    if prev.is_some_and(|p| p == &record) {
+        TurnOutcome::NoOp
+    } else {
+        TurnOutcome::RecordOnly { record }
+    }
+}
+
+pub fn decide_turn(
+    prev: Option<&TurnRecord>,
+    work: &SeatWork,
+    cases: Vec<String>,
+    thread: &ThreadSnapshot,
+) -> Result<TurnOutcome, HostStdError> {
+    if thread.status == ThreadStatus::Busy {
+        return decide_busy(prev, work, thread);
+    }
+    let digest = work.digest()?;
+    if !work.has_work() {
+        return Ok(decide_clear(prev, work, thread, digest));
+    }
+    let digests = DebtDigests {
+        all: work.debt_digests()?,
+        standing: work.standing_digests()?,
+    };
+    if let Some(prior) = prev.filter(|p| p.digest == digest) {
+        return Ok(decide_same_digest(
+            prior,
+            (work, cases),
+            thread,
+            digest,
+            digests,
+        ));
+    }
+    if prev.is_some_and(|prior| is_known_standing_shrink(prior, work, &digests.all)) {
+        let record = make_record((work, cases), thread, digest, TurnPhase::Woken, digests);
+        return Ok(TurnOutcome::RecordOnly { record });
+    }
+    let kind = if prev.is_none() {
+        initial_wake_kind(work)
+    } else {
+        WakeKind::Work
+    };
+    let record = make_record(
+        (work, cases),
+        thread,
+        digest.clone(),
+        TurnPhase::Woken,
+        digests,
+    );
+    Ok(TurnOutcome::Wake {
+        kind,
+        digest,
+        record,
+    })
+}
+
+#[derive(Default)]
+struct DebtDigests {
+    all: Vec<String>,
+    standing: Vec<String>,
+}
+
+fn episode_id(digest: &str, told_turn: &str) -> String {
+    format!("{}:{told_turn}", short_digest(digest))
+}
+
+fn is_known_standing_shrink(prior: &TurnRecord, work: &SeatWork, current_debts: &[String]) -> bool {
+    work.standing_only
+        && work.unread.is_empty()
+        && prior.phase == TurnPhase::Woken
+        && !current_debts.is_empty()
+        && current_debts.len() < prior.debt_digests.len()
+        && current_debts.iter().all(|d| {
+            prior.debt_digests.binary_search(d).is_ok()
+                && prior.standing_digests.binary_search(d).is_ok()
+        })
+}
+
+fn decide_busy(
+    prev: Option<&TurnRecord>,
+    work: &SeatWork,
+    thread: &ThreadSnapshot,
+) -> Result<TurnOutcome, HostStdError> {
+    if !work.has_work() && prev.is_some_and(|p| p.phase != TurnPhase::Clear) {
+        let record = make_record(
+            (work, Vec::new()),
+            thread,
+            work.digest()?,
+            TurnPhase::Clear,
+            DebtDigests::default(),
+        );
+        return Ok(TurnOutcome::RecordOnly { record });
+    }
+    Ok(TurnOutcome::SkipBusy)
+}
+
+fn decide_same_digest(
+    prior: &TurnRecord,
+    (work, cases): (&SeatWork, Vec<String>),
+    thread: &ThreadSnapshot,
+    digest: String,
+    digests: DebtDigests,
+) -> TurnOutcome {
+    match prior.phase {
+        TurnPhase::Stuck => TurnOutcome::NoOp,
+        TurnPhase::Clear => {
+            let kind = WakeKind::Work;
+            let record = make_record(
+                (work, cases),
+                thread,
+                digest.clone(),
+                TurnPhase::Woken,
+                digests,
+            );
+            TurnOutcome::Wake {
+                kind,
+                digest,
+                record,
+            }
+        }
+        TurnPhase::Woken => {
+            if thread.turn_marker == prior.told_turn {
+                return TurnOutcome::NoOp;
+            }
+            if work.standing_only {
+                let record = make_record((work, cases), thread, digest, TurnPhase::Woken, digests);
+                return TurnOutcome::RecordOnly { record };
+            }
+            let reason = StuckReason::EndedIdleWithoutActing;
+            let episode = episode_id(&digest, &thread.turn_marker);
+            let notice = StuckNoticeToken {
+                episode: episode.clone(),
+                seat: work.seat.clone(),
+                cases: cases.clone(),
+                reason: reason.clone(),
+            };
+            let mut record = make_record((work, cases), thread, digest, TurnPhase::Stuck, digests);
+            record.reason = Some(reason);
+            record.notified_episode = Some(episode);
+            TurnOutcome::MarkStuck {
+                record,
+                notice: Some(notice),
+            }
+        }
+    }
+}
+
+fn make_record(
+    (work, cases): (&SeatWork, Vec<String>),
+    thread: &ThreadSnapshot,
+    digest: String,
+    phase: TurnPhase,
+    digests: DebtDigests,
+) -> TurnRecord {
+    TurnRecord {
+        seat: work.seat.clone(),
+        thread: thread.id.clone(),
+        digest,
+        told_turn: thread.turn_marker.clone(),
+        phase,
+        cases,
+        debt_digests: digests.all,
+        standing_only: work.standing_only,
+        standing_digests: digests.standing,
+        reason: None,
+        notified_episode: None,
+    }
+}

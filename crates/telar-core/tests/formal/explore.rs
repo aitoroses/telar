@@ -1527,6 +1527,7 @@ mod tests {
                 seat: from_seat.clone(),
                 role: from_role.clone()?,
             },
+            MessageOrigin::System => SendOrigin::System,
         })
     }
 

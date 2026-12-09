@@ -37,11 +37,14 @@ export type RoleSeating<Runners extends readonly AnyRunner[] = readonly []> = Ro
 /** Which runner and typed options `telar host` uses for each role. */
 export type Seating<Runners extends readonly AnyRunner[] = readonly []> = RunnerChoice<Runners> & {
   readonly roles?: Readonly<Record<string, RoleSeating<Runners>>> | undefined;
+  /** Role notified once when a case becomes stuck; promotes to the person when unset or equal to the stuck role. */
+  readonly onStuckRole?: string | undefined;
 };
 
 interface RuntimeSeating {
   readonly runner?: string | undefined;
   readonly options?: unknown;
+  readonly onStuckRole?: string | undefined;
   readonly roles?:
     | Readonly<
         Record<
@@ -92,5 +95,12 @@ export function mergeSeating(
     roles[role] = { ...roles[role], ...entry, ...(options !== undefined ? { options } : {}) };
   }
   const options = mergeOptions(defaults.options, team.options);
-  return { ...defaults, ...team, ...(options !== undefined ? { options } : {}), roles };
+  const onStuckRole = team.onStuckRole ?? defaults.onStuckRole;
+  return {
+    ...defaults,
+    ...team,
+    ...(onStuckRole !== undefined ? { onStuckRole } : {}),
+    ...(options !== undefined ? { options } : {}),
+    roles,
+  };
 }

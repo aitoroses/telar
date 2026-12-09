@@ -35,6 +35,7 @@ mod seating_cli;
 mod send_cli;
 mod show_cli;
 mod status_cli;
+mod stuck_escalation;
 mod support;
 mod t5a_exact_int;
 mod t6a_draft_cli;

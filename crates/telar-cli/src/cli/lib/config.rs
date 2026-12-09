@@ -28,6 +28,7 @@ pub(super) struct SeatingConfig {
     pub runner: Option<String>,
     pub options: BTreeMap<String, ExactJson>,
     pub roles: BTreeMap<String, RoleSeatingConfig>,
+    pub on_stuck_role: Option<String>,
 }
 
 impl SeatingConfig {
@@ -132,6 +133,7 @@ pub(super) fn parse_seating(raw: Option<&ExactJson>) -> Result<SeatingConfig, St
         return Ok(cfg);
     };
     cfg.runner = opt_str(val, "runner");
+    cfg.on_stuck_role = parse_opt_non_empty_str(val, "onStuckRole", "seating.onStuckRole")?;
     cfg.options = parse_options_map("seating.options", val.get("options"))?;
     if let Some(roles_obj) = val.get("roles").and_then(ExactJson::as_object) {
         for (role, entry) in roles_obj {
@@ -220,6 +222,18 @@ fn opt_str(val: &ExactJson, key: &str) -> Option<String> {
         .and_then(ExactJson::as_str)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+}
+
+fn parse_opt_non_empty_str(
+    val: &ExactJson,
+    key: &str,
+    path: &str,
+) -> Result<Option<String>, String> {
+    match val.get(key) {
+        None | Some(ExactJson::Null) => Ok(None),
+        Some(ExactJson::String(s)) if !s.is_empty() => Ok(Some(s.clone())),
+        Some(_) => Err(format!("INVALID_CONFIG: {path} must be a non-empty string")),
+    }
 }
 
 fn opt_str_list(raw: Option<&ExactJson>) -> Result<Vec<String>, String> {

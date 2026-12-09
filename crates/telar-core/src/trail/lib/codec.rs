@@ -315,6 +315,7 @@ fn parse_message(o: Obj<'_>) -> Result<Fact, TrailError> {
         "step-effect" => MessageOrigin::StepEffect {
             step: orig.kind_id("step", StepName::new)?,
         },
+        "system" => MessageOrigin::System,
         other => return Err(malformed(o.1, format!("unknown message origin {other:?}"))),
     };
     Ok(Fact::MessageRecorded {
@@ -584,6 +585,9 @@ fn write_t5a_more(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
             }
             MessageOrigin::StepEffect { step: st } => {
                 payload_pair("kind", "step-effect", "step", st.as_str())
+            }
+            MessageOrigin::System => {
+                ExactJson::Object(BTreeMap::from([(String::from("kind"), s("system"))]))
             }
         };
         map.insert("case_id".to_owned(), s(c.as_str()));

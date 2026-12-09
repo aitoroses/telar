@@ -113,6 +113,7 @@ pub struct SourceEvent {
 pub enum MessageOrigin {
     DirectSeat { from_seat: SeatId },
     StepEffect { step: StepName },
+    System,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

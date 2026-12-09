@@ -64,6 +64,20 @@ struct WireWork {
     evidence: Option<serde_json::Value>,
 }
 
+pub const LAST_REPLY_MAX_CHARS: usize = 2_000;
+
+#[must_use]
+pub fn cap_last_reply(raw: Option<String>) -> Option<String> {
+    let text = raw?;
+    if text.is_empty() {
+        return None;
+    }
+    if text.chars().count() <= LAST_REPLY_MAX_CHARS {
+        return Some(text);
+    }
+    Some(text.chars().take(LAST_REPLY_MAX_CHARS).collect())
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WireReport {
@@ -78,6 +92,8 @@ struct WireReport {
     work: Vec<WireWork>,
     #[serde(default)]
     answers: Vec<WireAnswer>,
+    #[serde(default)]
+    last_reply: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -158,6 +174,7 @@ pub struct RunnerReport {
     pub identity: Option<SeatIdentity>,
     pub work: Vec<Work>,
     pub answers: Vec<RelayedAnswer>,
+    pub last_reply: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,18 +208,24 @@ pub struct SeatRunnerState {
     pub legacy_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lost_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reply: Option<String>,
 }
 
 impl SeatRunnerState {
     pub fn apply_wake(&mut self, report: &RunnerReport) {
-        if report.state == RunnerState::Idle && !report.work.is_empty() {
+        if report.state == RunnerState::Idle {
             self.completed_turns = self.completed_turns.saturating_add(1);
         }
         self.last_state = report.state;
         self.lost_ref = None;
+        self.last_reply = cap_last_reply(report.last_reply.clone());
     }
 
     pub fn apply_poll(&mut self, report: &RunnerReport) -> bool {
+        if let Some(reply) = cap_last_reply(report.last_reply.clone()) {
+            self.last_reply = Some(reply);
+        }
         if report.state == RunnerState::Ended {
             self.last_state = RunnerState::Ended;
             return true;
@@ -415,6 +438,7 @@ pub fn parse_runner_report(json: &str) -> Result<RunnerReport, HostStdError> {
         identity,
         work,
         answers,
+        last_reply: cap_last_reply(wire.last_reply),
     })
 }
 
@@ -471,6 +495,7 @@ mod tests {
             identity: None,
             work: Vec::new(),
             answers: Vec::new(),
+            last_reply: None,
         });
         assert_eq!(state.completed_turns, 0);
         let text = |v: &str| NonEmptyString::new(v).unwrap();
@@ -487,6 +512,7 @@ mod tests {
             identity: None,
             work: vec![w.clone()],
             answers: Vec::new(),
+            last_reply: None,
         }));
         assert!(!state.apply_poll(&RunnerReport {
             runner_ref: String::from("thread-1"),
@@ -495,6 +521,7 @@ mod tests {
             identity: None,
             work: vec![w],
             answers: Vec::new(),
+            last_reply: None,
         }));
         assert_eq!(state.completed_turns, 1);
         let stored = serde_json::to_string(&state).unwrap();

@@ -4,24 +4,39 @@ use super::home::{InstallationHome, SeatRunnerRoute};
 use super::host::is_manual_role;
 use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::RunnerRegistry;
+use super::seat_identity::is_manual_holder;
 use core::slice;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::io::Write;
 use std::path::Path;
-use telar_core::case::{DebtSubject, Engine, OpenDebt, Refusal, SeatDelivery, SeatMessage};
-use telar_core::protocol::{ExactJson, parse_exact_json};
+use telar_core::case::{
+    CasePhase, CaseProgress, DebtSubject, Engine, OpenDebt, RecordNoticeRequest, Refusal,
+    SeatDelivery, SeatMessage,
+};
+use telar_core::protocol::{
+    CaseId, DataMap, ExactJson, FactId, MessageKindName, RoleName, parse_exact_json,
+};
 use telar_core::seat::{SeatId, SeatKey, SeatRecord};
+use telar_core::trail::Fact;
 use telar_core::world::{AllowedCommand, GrantIssuer, ManualClock, PowerKind};
 use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
 use telar_std::host::{
-    NudgePhase, PassOutcome, RelayRefusal, RunnerReport, RunnerState, SeatAddress, SeatCli,
-    SeatRef, SeatRunnerState, SeatWork, TellKind, ThreadSnapshot, ThreadStatus, ToldRecord,
-    clear_wake_failure_streak, decide_pass, hold_ref, initial_told_record, nudge_prompt,
-    record_report, record_wake_failure, recorded_ref, start_prompt,
+    EscalationSeatState, RelayRefusal, RunnerReport, RunnerState, SeatAddress, SeatCli, SeatRef,
+    SeatRunnerState, SeatWork, StuckNotice, StuckNoticeToken, StuckTarget, ThreadSnapshot,
+    ThreadStatus, Turn, TurnOutcome, TurnPhase, TurnRecord, WakeFailure, WakeKind, decide_turn,
+    hold_ref, initial_turn_record, initial_wake_kind, record_report, record_turn_wake_failure,
+    recorded_ref, resolve_stuck_target, start_prompt, stuck_notice_rendered, turn_prompt,
 };
 use telar_store::sqlite::SqliteTrailStore;
+
+#[derive(Debug, Clone)]
+pub(super) struct UnreadLine {
+    pub message: FactId,
+    pub kind: String,
+    pub text: String,
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct ActiveSeatInfo {
@@ -29,8 +44,17 @@ pub(super) struct ActiveSeatInfo {
     pub role: String,
     pub binding: SeatKey,
     pub work: SeatWork,
+    pub cases: Vec<CaseId>,
     pub debt_lines: Vec<String>,
-    pub unread_lines: Vec<String>,
+    pub unread_lines: Vec<UnreadLine>,
+    pub wake_debts: Vec<ExactJson>,
+}
+
+pub(super) struct BuiltSeatWork {
+    pub work: SeatWork,
+    pub cases: Vec<CaseId>,
+    pub debt_lines: Vec<String>,
+    pub unread_lines: Vec<UnreadLine>,
     pub wake_debts: Vec<ExactJson>,
 }
 
@@ -116,7 +140,6 @@ pub(super) fn observe_check_command(
 
 enum SeatPassError {
     Runner(String),
-    StuckWake { error: String, attempts: u32 },
     Host(String),
 }
 
@@ -127,7 +150,7 @@ impl From<String> for SeatPassError {
 }
 
 fn report_seat_failure(err: &mut impl Write, seat: &str, e: &str) -> Result<(), String> {
-    writeln!(err, "seat {seat} (tried again on the next pass): {e}").map_err(|e| e.to_string())
+    writeln!(err, "seat {seat}: {e}").map_err(|e| e.to_string())
 }
 
 fn report_relay_refusals(
@@ -146,18 +169,27 @@ fn report_relay_refusals(
     Ok(())
 }
 
-pub(super) fn run_seat_nudge_pass(
+struct PendingStuckNotice {
+    seat_role: String,
+    token: StuckNoticeToken,
+    last_reply: Option<String>,
+}
+
+pub(super) fn run_seat_turn_pass(
     config: &HostConfig,
     home: &InstallationHome,
     (trail, err): (&mut OpenedTrail, &mut impl Write),
     seats: &[ActiveSeatInfo],
 ) -> Result<(), String> {
     let registry = RunnerRegistry::new(config, home);
+    let mut pending_notices = Vec::new();
+    let mut pass_err = None;
     for seat in seats {
         let Some(runner_id) = config.seating.effective_runner(&seat.role) else {
-            return Err(render_refusal(
+            pass_err = Some(render_refusal(
                 &registry.missing_runner(&format!("seating.roles.{}.runner", seat.role)),
             ));
+            break;
         };
         let mut ctx = SeatPassCtx {
             config,
@@ -169,9 +201,11 @@ pub(super) fn run_seat_nudge_pass(
             options: &config.seating.effective_options(&seat.role),
             refused: Vec::new(),
             ended_under: false,
+            pending_notices: Vec::new(),
         };
         let passed = pass_seat(&mut ctx);
         report_relay_refusals(err, &seat.id, &ctx.refused)?;
+        pending_notices.extend(ctx.pending_notices);
         if ctx.ended_under {
             writeln!(
                 err,
@@ -183,16 +217,14 @@ pub(super) fn run_seat_nudge_pass(
         match passed {
             Ok(()) => {}
             Err(SeatPassError::Runner(e)) => report_seat_failure(err, &seat.id, &e)?,
-            Err(SeatPassError::StuckWake { error, attempts }) => writeln!(
-                err,
-                "seat {} marked stuck after {attempts} identical wake failures: {error}",
-                seat.id
-            )
-            .map_err(|e| e.to_string())?,
-            Err(SeatPassError::Host(e)) => return Err(e),
+            Err(SeatPassError::Host(e)) => {
+                pass_err = Some(e);
+                break;
+            }
         }
     }
-    Ok(())
+    let flushed = flush_pending_stuck_notices(config, home, (trail, err), pending_notices);
+    pass_err.map_or(flushed, Err)
 }
 
 fn record_on_trail(ctx: &mut SeatPassCtx<'_>, report: &RunnerReport) -> Result<(), String> {
@@ -366,7 +398,7 @@ where
                 format!(
                     "displaced seat {sid} holds live runner ref {ref_id} whose cleanup runner is unavailable: {err}"
                 ),
-                "Keep the displaced seat's runner declared with compatible options until it closes, then retry.",
+                "Keep the displaced seat's runner declared with compatible options until it closes, then adopt again.",
             )));
         }
     }
@@ -519,6 +551,8 @@ where
     if matches!(cleanup, RefCleanup::Lost) {
         forget_lost_ref(ctx.home, sid.as_str())?;
     }
+    ctx.home.remove_turn(sid.as_str())?;
+    ctx.home.clear_stuck_notice(sid.as_str())?;
     ctx.home.remove_seat_runner(sid.as_str())
 }
 
@@ -561,6 +595,7 @@ struct SeatPassCtx<'a> {
     options: &'a BTreeMap<String, ExactJson>,
     refused: Vec<RelayRefusal>,
     ended_under: bool,
+    pending_notices: Vec<PendingStuckNotice>,
 }
 
 fn seat_context(ctx: &SeatPassCtx<'_>) -> SeatRef {
@@ -572,16 +607,37 @@ fn seat_context(ctx: &SeatPassCtx<'_>) -> SeatRef {
     }
 }
 
+fn seat_case_strings(cases: &[CaseId]) -> Vec<String> {
+    cases.iter().map(|c| c.as_str().to_owned()).collect()
+}
+
+fn build_seat_turn(ctx: &SeatPassCtx<'_>, digest: String) -> Result<Option<Turn>, String> {
+    let role = RoleName::new(&ctx.seat.role).map_err(|e| format!("HOST_ERROR: {e}"))?;
+    let progresses: Vec<(CaseId, CaseProgress)> = ctx
+        .seat
+        .cases
+        .iter()
+        .filter_map(|cid| Some((cid.clone(), ctx.trail.engine.case_progress(cid)?)))
+        .collect();
+    let refs: Vec<(&CaseId, &CaseProgress)> = progresses.iter().map(|(cid, p)| (cid, p)).collect();
+    Ok(Turn::from_actionable(
+        ctx.seat.id.clone(),
+        &role,
+        &refs,
+        digest,
+    ))
+}
+
 fn refresh_seat_work(ctx: &mut SeatPassCtx<'_>) -> Result<(), String> {
     let seat_id = SeatId::new(ctx.seat.id.as_str()).map_err(|e| format!("HOST_ERROR: {e}"))?;
     let debts = ctx.trail.engine.seat_debts(&seat_id);
     let messages = ctx.trail.engine.seat_messages(&seat_id);
-    (
-        ctx.seat.work,
-        ctx.seat.debt_lines,
-        ctx.seat.unread_lines,
-        ctx.seat.wake_debts,
-    ) = build_seat_work(seat_id.as_str(), &debts, &messages);
+    let built = build_seat_work(&ctx.trail.engine, seat_id.as_str(), &debts, &messages);
+    ctx.seat.work = built.work;
+    ctx.seat.cases = built.cases;
+    ctx.seat.debt_lines = built.debt_lines;
+    ctx.seat.unread_lines = built.unread_lines;
+    ctx.seat.wake_debts = built.wake_debts;
     Ok(())
 }
 
@@ -590,12 +646,27 @@ fn end_polled_seat(
     ref_id: &str,
     state: &mut SeatRunnerState,
 ) -> Result<(), SeatPassError> {
-    ctx.home.remove_told(&ctx.seat.id)?;
+    ctx.home.remove_turn(&ctx.seat.id)?;
+    ctx.home.clear_stuck_notice(&ctx.seat.id)?;
     state.mark_lost(ref_id);
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
     hold_ref_on_trail(ctx, None)?;
     ctx.ended_under = true;
     Ok(())
+}
+
+fn sync_and_refresh_seat(ctx: &mut SeatPassCtx<'_>) -> Result<bool, String> {
+    ctx.trail
+        .sync_from_store(slice::from_ref(ctx.config.spec.cases()))?;
+    let seat_id = SeatId::new(ctx.seat.id.as_str()).map_err(|e| format!("HOST_ERROR: {e}"))?;
+    let active = ctx.trail.engine.seats().get(&seat_id).is_some_and(|rec| {
+        rec.as_active().is_some() && ctx.trail.engine.seat_matches_binding(&seat_id)
+    });
+    if !active {
+        return Ok(false);
+    }
+    refresh_seat_work(ctx)?;
+    Ok(true)
 }
 
 fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
@@ -604,36 +675,31 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
     let Some(ref_id) = seat_ref(ctx, &mut state)? else {
         return wake_initial_seat(ctx, &mut state);
     };
-    let polled = match ctx.registry.poll(
-        &ctx.trail.engine,
-        &ctx.seat.id,
-        ctx.runner_id,
-        &PollRequest {
-            runner_ref: &ref_id,
-            options: ctx.options,
-        },
-    ) {
-        Ok(polled) => polled,
-        Err(e) => {
-            if let Some(cleared) = home
-                .read_told(&ctx.seat.id)?
-                .as_ref()
-                .and_then(clear_wake_failure_streak)
-            {
-                home.write_told(&cleared)?;
-            }
-            return Err(SeatPassError::Runner(e));
-        }
-    };
+    let polled = ctx
+        .registry
+        .poll(
+            &ctx.trail.engine,
+            &ctx.seat.id,
+            ctx.runner_id,
+            &PollRequest {
+                runner_ref: &ref_id,
+                options: ctx.options,
+            },
+        )
+        .map_err(SeatPassError::Runner)?;
     record_on_trail(ctx, &polled)?;
-    if !polled.answers.is_empty() {
-        refresh_seat_work(ctx)?;
-    }
     if state.apply_poll(&polled) {
         return end_polled_seat(ctx, &ref_id, &mut state);
     }
     write_seat_state(home, &ctx.seat.id, &state)?;
+    if !sync_and_refresh_seat(ctx)? {
+        return Ok(());
+    }
     let seat = &ctx.seat;
+    let turn_marker = match polled.work.last() {
+        Some(w) => format!("turn:{}:{}", state.completed_turns, w.id.as_str()),
+        None => format!("turn:{}", state.completed_turns),
+    };
     let snapshot = ThreadSnapshot {
         id: ref_id.clone(),
         title: format!("telar {} {} · {}", config.name, seat.id, seat.role),
@@ -641,88 +707,116 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
             RunnerState::Working => ThreadStatus::Busy,
             RunnerState::Idle | RunnerState::Ended => ThreadStatus::Idle,
         },
-        turn_marker: polled.work.last().map_or_else(
-            || format!("turn:{}", state.completed_turns),
-            |w| w.id.as_str().to_owned(),
-        ),
+        turn_marker,
     };
-    let prev = home.read_told(&seat.id)?;
+    let prev = home.read_turn(&seat.id)?;
     apply_pass_outcome(ctx, &ref_id, &mut state, prev.as_ref(), &snapshot)
 }
 
 fn handle_wake_failure(
-    ctx: &SeatPassCtx<'_>,
-    prev: Option<&ToldRecord>,
+    ctx: &mut SeatPassCtx<'_>,
+    prev: Option<&TurnRecord>,
     (thread, told_turn): (String, String),
-    kind: TellKind,
-    error: String,
-) -> SeatPassError {
-    let record = match record_wake_failure(prev, &ctx.seat.work, (thread, told_turn), kind, &error)
-    {
-        Ok(record) => record,
-        Err(e) => return SeatPassError::Host(format!("HOST_ERROR: {e}")),
-    };
-    if let Err(e) = ctx.home.write_told(&record) {
-        return SeatPassError::Host(e);
+    last_reply: Option<String>,
+    error: &str,
+) -> Result<(), SeatPassError> {
+    let cases = seat_case_strings(&ctx.seat.cases);
+    let WakeFailure { record, notice } =
+        record_turn_wake_failure(prev, &ctx.seat.work, cases, (thread, told_turn), error)
+            .map_err(|e| SeatPassError::Host(format!("HOST_ERROR: {e}")))?;
+    ctx.home.write_turn(&record)?;
+    if let Some(token) = notice {
+        ctx.pending_notices.push(PendingStuckNotice {
+            seat_role: ctx.seat.role.clone(),
+            token,
+            last_reply,
+        });
     }
-    if record.phase == NudgePhase::Stuck {
-        SeatPassError::StuckWake {
-            error,
-            attempts: record.consecutive_wake_failures,
-        }
-    } else {
-        SeatPassError::Runner(error)
-    }
+    Ok(())
 }
 
 fn apply_pass_outcome(
     ctx: &mut SeatPassCtx<'_>,
     ref_id: &str,
     state: &mut SeatRunnerState,
-    prev: Option<&ToldRecord>,
+    prev: Option<&TurnRecord>,
     snapshot: &ThreadSnapshot,
 ) -> Result<(), SeatPassError> {
-    let outcome =
-        decide_pass(prev, &ctx.seat.work, snapshot).map_err(|e| format!("HOST_ERROR: {e}"))?;
+    let cases = seat_case_strings(&ctx.seat.cases);
+    let outcome = decide_turn(prev, &ctx.seat.work, cases, snapshot)
+        .map_err(|e| format!("HOST_ERROR: {e}"))?;
     match outcome {
-        PassOutcome::SkipBusy | PassOutcome::NoOp => Ok(()),
-        PassOutcome::RecordOnly { record } | PassOutcome::MarkStuck { record } => {
-            Ok(ctx.home.write_told(&record)?)
+        TurnOutcome::SkipBusy | TurnOutcome::NoOp => Ok(()),
+        TurnOutcome::RecordOnly { record } => {
+            if record.phase != TurnPhase::Stuck {
+                ctx.home.clear_stuck_notice(&ctx.seat.id)?;
+            }
+            Ok(ctx.home.write_turn(&record)?)
         }
-        PassOutcome::Tell {
+        TurnOutcome::MarkStuck { record, notice } => {
+            ctx.home.write_turn(&record)?;
+            if let Some(token) = notice {
+                ctx.pending_notices.push(PendingStuckNotice {
+                    seat_role: ctx.seat.role.clone(),
+                    token,
+                    last_reply: state.last_reply.clone(),
+                });
+            }
+            Ok(())
+        }
+        TurnOutcome::Wake {
             kind,
             digest,
-            mut record,
-        } => {
-            let prompt = build_followup_prompt(ctx.config, &ctx.seat, kind, &digest)?;
-            let req = WakeRequest {
-                seat: seat_context(ctx),
-                prompt,
-                debts: &ctx.seat.wake_debts,
-                runner_ref: Some(ref_id),
-                continuing: prev.is_some_and(|p| p.phase != NudgePhase::Clear),
-                options: ctx.options,
-            };
-            let report = ctx
-                .registry
-                .wake(&ctx.trail.engine, ctx.runner_id, &req)
-                .map_err(|err| {
-                    handle_wake_failure(
-                        ctx,
-                        prev,
-                        (ref_id.to_owned(), snapshot.turn_marker.clone()),
-                        kind,
-                        err,
-                    )
-                })?;
-            persist_ctx_route(ctx)?;
-            record_on_trail(ctx, &report)?;
-            record.thread.clone_from(&report.runner_ref);
-            state.apply_wake(&report);
-            write_seat_state(ctx.home, &ctx.seat.id, state)?;
-            Ok(ctx.home.write_told(&record)?)
-        }
+            record,
+        } => execute_followup_wake(
+            ctx,
+            (ref_id, state),
+            (prev, snapshot),
+            (kind, digest, record),
+        ),
     }
+}
+
+fn execute_followup_wake(
+    ctx: &mut SeatPassCtx<'_>,
+    (ref_id, state): (&str, &mut SeatRunnerState),
+    (prev, snapshot): (Option<&TurnRecord>, &ThreadSnapshot),
+    (kind, digest, mut record): (WakeKind, String, TurnRecord),
+) -> Result<(), SeatPassError> {
+    let Some(turn) = build_seat_turn(ctx, digest.clone())? else {
+        return Ok(());
+    };
+    let prompt = build_followup_prompt(ctx.config, ctx.home, &ctx.seat, kind, &digest)?;
+    let req = WakeRequest {
+        seat: seat_context(ctx),
+        prompt,
+        debts: &ctx.seat.wake_debts,
+        runner_ref: Some(ref_id),
+        continuing: prev.is_some_and(|p| p.phase != TurnPhase::Clear),
+        options: ctx.options,
+    };
+    let report = match ctx
+        .registry
+        .wake(&ctx.trail.engine, ctx.runner_id, &turn, &req)
+    {
+        Ok(report) => report,
+        Err(err) => {
+            return handle_wake_failure(
+                ctx,
+                prev,
+                (ref_id.to_owned(), snapshot.turn_marker.clone()),
+                state.last_reply.clone(),
+                &err,
+            );
+        }
+    };
+    persist_ctx_route(ctx)?;
+    record_on_trail(ctx, &report)?;
+    record.thread.clone_from(&report.runner_ref);
+    state.apply_wake(&report);
+    write_seat_state(ctx.home, &ctx.seat.id, state)?;
+    ctx.home.clear_stuck_notice(&ctx.seat.id)?;
+    Ok(ctx.home.write_turn(&record)?)
 }
 
 fn record_initial_wake(
@@ -737,26 +831,38 @@ fn record_initial_wake(
     let ref_id = report.runner_ref.clone();
     state.apply_wake(report);
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
-    let record = initial_told_record(
+    let record = initial_turn_record(
         &ctx.seat.work,
+        seat_case_strings(&ctx.seat.cases),
         ref_id,
         digest,
         format!("turn:{turn_before}"),
     )
     .map_err(|e| format!("HOST_ERROR: {e}"))?;
-    Ok(ctx.home.write_told(&record)?)
+    ctx.home.clear_stuck_notice(&ctx.seat.id)?;
+    Ok(ctx.home.write_turn(&record)?)
+}
+
+fn clear_initial_empty_work(
+    ctx: &SeatPassCtx<'_>,
+    prev: Option<&TurnRecord>,
+) -> Result<(), String> {
+    if prev.is_some() {
+        ctx.home.remove_turn(&ctx.seat.id)?;
+    }
+    ctx.home.clear_stuck_notice(&ctx.seat.id)
 }
 
 fn wake_initial_seat(
     ctx: &mut SeatPassCtx<'_>,
     state: &mut SeatRunnerState,
 ) -> Result<(), SeatPassError> {
-    let prev = ctx.home.read_told(&ctx.seat.id)?;
-    if !ctx.seat.work.has_work() {
-        if prev.is_some() {
-            ctx.home.remove_told(&ctx.seat.id)?;
-        }
+    if !sync_and_refresh_seat(ctx)? {
         return Ok(());
+    }
+    let prev = ctx.home.read_turn(&ctx.seat.id)?;
+    if !ctx.seat.work.has_work() {
+        return Ok(clear_initial_empty_work(ctx, prev.as_ref())?);
     }
     let digest = ctx
         .seat
@@ -765,12 +871,14 @@ fn wake_initial_seat(
         .map_err(|e| format!("HOST_ERROR: {e}"))?;
     if prev
         .as_ref()
-        .is_some_and(|p| p.phase == NudgePhase::Stuck && p.digest == digest)
+        .is_some_and(|p| p.phase == TurnPhase::Stuck && p.digest == digest)
     {
         return Ok(());
     }
-    let kind = initial_tell_kind(&ctx.seat.work);
-    let prompt = build_initial_prompt(ctx.config, &ctx.seat, &digest)?;
+    let Some(turn) = build_seat_turn(ctx, digest.clone())? else {
+        return Ok(());
+    };
+    let prompt = build_initial_prompt(ctx.config, ctx.home, &ctx.seat, &digest)?;
     let turn_before = state.completed_turns;
     let req = WakeRequest {
         seat: seat_context(ctx),
@@ -780,31 +888,229 @@ fn wake_initial_seat(
         continuing: false,
         options: ctx.options,
     };
-    let report = ctx
+    let report = match ctx
         .registry
-        .wake(&ctx.trail.engine, ctx.runner_id, &req)
-        .map_err(|err| {
-            handle_wake_failure(
+        .wake(&ctx.trail.engine, ctx.runner_id, &turn, &req)
+    {
+        Ok(report) => report,
+        Err(err) => {
+            return handle_wake_failure(
                 ctx,
                 prev.as_ref(),
                 (String::new(), format!("turn:{turn_before}")),
-                kind,
-                err,
-            )
-        })?;
+                state.last_reply.clone(),
+                &err,
+            );
+        }
+    };
     record_initial_wake(ctx, state, &report, digest, turn_before)
 }
 
-const fn initial_tell_kind(work: &SeatWork) -> TellKind {
-    if work.standing_only && work.unread.is_empty() {
-        TellKind::Standby
-    } else {
-        TellKind::Work
+fn has_automated_escalation_seat(
+    config: &HostConfig,
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    role: &str,
+    case_id: &CaseId,
+) -> bool {
+    if is_manual_role(config, role) || config.seating.effective_runner(role).is_none() {
+        return false;
     }
+    engine.seats().iter().any(|(sid, rec)| {
+        rec.as_active().is_some()
+            && rec.role().as_str() == role
+            && engine.seat_matches_binding(sid)
+            && !is_manual_holder(rec.holder())
+            && engine.seat_cases(sid).contains(case_id)
+    })
+}
+
+fn find_escalation_case(
+    config: &HostConfig,
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    role: &str,
+    cases: &[String],
+) -> Option<CaseId> {
+    cases.iter().find_map(|raw| {
+        let cid = CaseId::new(raw.as_str()).ok()?;
+        let open = engine
+            .snapshot(&cid)
+            .is_some_and(|s| s.phase() == CasePhase::Open);
+        (open && has_automated_escalation_seat(config, engine, role, &cid)).then_some(cid)
+    })
+}
+
+fn flush_pending_stuck_notices(
+    config: &HostConfig,
+    home: &InstallationHome,
+    (trail, err): (&mut OpenedTrail, &mut impl Write),
+    pending: Vec<PendingStuckNotice>,
+) -> Result<(), String> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    trail.sync_from_store(slice::from_ref(config.spec.cases()))?;
+    for item in pending {
+        let notice = deliver_stuck_notice(config, home, trail, item)?;
+        writeln!(err, "{}", format_stuck_notice_line(&notice)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn deliver_stuck_notice(
+    config: &HostConfig,
+    home: &InstallationHome,
+    trail: &mut OpenedTrail,
+    item: PendingStuckNotice,
+) -> Result<StuckNotice, String> {
+    let on_stuck_role = config.seating.on_stuck_role.as_deref();
+    let target_case = on_stuck_role
+        .and_then(|r| find_escalation_case(config, &trail.engine, r, item.token.cases()));
+    let seat_state = if on_stuck_role.is_some_and(|r| is_manual_role(config, r)) {
+        EscalationSeatState::Manual
+    } else if target_case.is_some() {
+        EscalationSeatState::AutomatedSeated
+    } else {
+        EscalationSeatState::Unseated
+    };
+    let target = resolve_stuck_target(on_stuck_role, &item.seat_role, seat_state);
+    let notice = match (target, target_case) {
+        (StuckTarget::Role { role }, Some(case_id)) => {
+            let role_notice = item.token.clone().into_notice(
+                item.seat_role.clone(),
+                item.last_reply.clone(),
+                StuckTarget::Role { role: role.clone() },
+            );
+            if let Ok(message_id) =
+                deliver_notice_message(config, trail, &item.token, (&case_id, &role), &role_notice)
+            {
+                if let Some(reply) = role_notice.last_reply.as_deref() {
+                    home.record_stuck_notice_reply(message_id.as_str(), reply)?;
+                }
+                role_notice
+            } else {
+                item.token
+                    .into_notice(item.seat_role, item.last_reply, StuckTarget::User)
+            }
+        }
+        _ => item
+            .token
+            .into_notice(item.seat_role, item.last_reply, StuckTarget::User),
+    };
+    home.record_stuck_notice(&notice)?;
+    Ok(notice)
+}
+
+fn stuck_notice_payload(token: &StuckNoticeToken, notice: &StuckNotice) -> DataMap {
+    let mut payload = DataMap::new();
+    payload.insert(
+        String::from("episode"),
+        ExactJson::String(token.episode().to_owned()),
+    );
+    payload.insert(String::from("seat"), ExactJson::String(notice.seat.clone()));
+    payload.insert(String::from("role"), ExactJson::String(notice.role.clone()));
+    payload.insert(
+        String::from("cases"),
+        ExactJson::Array(
+            notice
+                .cases
+                .iter()
+                .cloned()
+                .map(ExactJson::String)
+                .collect(),
+        ),
+    );
+    payload.insert(
+        String::from("reason"),
+        ExactJson::String(notice.reason.summary()),
+    );
+    payload
+}
+
+fn deliver_notice_message(
+    config: &HostConfig,
+    trail: &mut OpenedTrail,
+    token: &StuckNoticeToken,
+    (case_id, role): (&CaseId, &str),
+    notice: &StuckNotice,
+) -> Result<FactId, String> {
+    let to_role = RoleName::new(role).map_err(|e| format!("HOST_ERROR: {e}"))?;
+    let message_kind =
+        MessageKindName::new("stuck-notice").map_err(|e| format!("HOST_ERROR: {e}"))?;
+    let req = RecordNoticeRequest {
+        case_id: case_id.clone(),
+        to_role,
+        message_kind,
+        payload: stuck_notice_payload(token, notice),
+        rendered: stuck_notice_rendered(notice),
+    };
+    trail.begin_write()?;
+    trail.sync_from_store(slice::from_ref(config.spec.cases()))?;
+    let res = trail.engine.record_notice(req);
+    trail.commit()?;
+    let entries = res.map_err(|e| engine_err(&e))?;
+    let delivered = entries
+        .iter()
+        .any(|e| matches!(e.fact(), Fact::MessageDelivered(_)));
+    let recorded = entries
+        .iter()
+        .find(|e| matches!(e.fact(), Fact::MessageRecorded { .. }))
+        .map(|e| e.id().clone());
+    match (delivered, recorded) {
+        (true, Some(message_id)) => Ok(message_id),
+        _ => Err(String::from("no eligible seat received stuck notice")),
+    }
+}
+
+fn format_stuck_notice_line(notice: &StuckNotice) -> String {
+    let target = match &notice.target {
+        StuckTarget::User => String::from("user"),
+        StuckTarget::Role { role } => format!("role:{role}"),
+    };
+    let cases = if notice.cases.is_empty() {
+        String::from("-")
+    } else {
+        notice.cases.join(",")
+    };
+    let reason = notice.reason.summary().replace(['\n', '\r'], " ");
+    let base = format!(
+        "STUCK_NOTICE target={target} seat={} role={} cases={cases} reason={reason}",
+        notice.seat, notice.role
+    );
+    match &notice.last_reply {
+        Some(reply) => {
+            let clean = reply.replace(['\n', '\r'], " ");
+            format!("{base} lastReply={clean}")
+        }
+        None => base,
+    }
+}
+
+fn attach_local_stuck_replies(
+    home: &InstallationHome,
+    unread_lines: &[UnreadLine],
+) -> Result<Vec<String>, String> {
+    if !unread_lines.iter().any(|l| l.kind == "stuck-notice") {
+        return Ok(unread_lines.iter().map(|l| l.text.clone()).collect());
+    }
+    let replies = home.read_stuck_notice_replies()?;
+    let out = unread_lines
+        .iter()
+        .map(|line| {
+            let reply = (line.kind == "stuck-notice")
+                .then(|| replies.get(line.message.as_str()))
+                .flatten();
+            reply.map_or_else(
+                || line.text.clone(),
+                |reply| format!("{}\n  Last reply: {reply}", line.text),
+            )
+        })
+        .collect();
+    Ok(out)
 }
 
 fn build_initial_prompt(
     config: &HostConfig,
+    home: &InstallationHome,
     seat: &ActiveSeatInfo,
     digest: &str,
 ) -> Result<String, String> {
@@ -817,22 +1123,20 @@ fn build_initial_prompt(
         addr: &addr,
         telar_bin: &telar_bin,
     };
-    let kind = if seat.work.standing_only && seat.work.unread.is_empty() {
-        TellKind::Standby
-    } else {
-        TellKind::Work
-    };
+    let kind = initial_wake_kind(&seat.work);
+    let unread = attach_local_stuck_replies(home, &seat.unread_lines)?;
     Ok(format!(
         "{}\n\n{}",
         start_prompt(cli),
-        nudge_prompt(cli, kind, digest, &seat.debt_lines, &seat.unread_lines)
+        turn_prompt(cli, kind, digest, &seat.debt_lines, &unread)
     ))
 }
 
 fn build_followup_prompt(
     config: &HostConfig,
+    home: &InstallationHome,
     seat: &ActiveSeatInfo,
-    kind: TellKind,
+    kind: WakeKind,
     digest: &str,
 ) -> Result<String, String> {
     let addr = SeatAddress {
@@ -844,13 +1148,8 @@ fn build_followup_prompt(
         addr: &addr,
         telar_bin: &telar_bin,
     };
-    Ok(nudge_prompt(
-        cli,
-        kind,
-        digest,
-        &seat.debt_lines,
-        &seat.unread_lines,
-    ))
+    let unread = attach_local_stuck_replies(home, &seat.unread_lines)?;
+    Ok(turn_prompt(cli, kind, digest, &seat.debt_lines, &unread))
 }
 
 fn current_telar_bin() -> Result<String, String> {
@@ -896,9 +1195,8 @@ fn write_seat_state(
         .map_err(|e| format!("STATE_ERROR: {e}"))
 }
 
-pub(super) type BuiltSeatWork = (SeatWork, Vec<String>, Vec<String>, Vec<ExactJson>);
-
 pub(super) fn build_seat_work(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
     seat: &str,
     debts: &[OpenDebt],
     messages: &[SeatMessage],
@@ -907,14 +1205,17 @@ pub(super) fn build_seat_work(
     let mut debt_lines = Vec::new();
     let mut standing_debts = Vec::new();
     let mut wake_debts = Vec::new();
+    let mut cases = BTreeSet::new();
     for debt in debts {
         if !debt.is_waiting() {
             continue;
         }
+        cases.insert(debt.case_id().clone());
+        let item = debt_exact_json(engine, debt);
         if debt.is_standing() {
-            standing_debts.push(debt_exact_json(debt));
+            standing_debts.push(item.clone());
         }
-        debt_items.push(debt_exact_json(debt));
+        debt_items.push(item);
         debt_lines.push(describe_debt(debt));
         wake_debts.push(wake_debt_json(debt));
     }
@@ -924,28 +1225,27 @@ pub(super) fn build_seat_work(
         if let SeatDelivery::Delivered { rendered, read } = &msg.delivery
             && !read
         {
+            cases.insert(msg.case_id.clone());
             unread_items.push(unread_exact_json(msg, rendered));
-            unread_lines.push(format!(
-                "- unread {} {} on case {}",
-                msg.message_kind, msg.message, msg.case_id
-            ));
+            unread_lines.push(format_unread_line(msg, rendered));
         }
     }
     let standing_only = !debt_items.is_empty()
         && unread_items.is_empty()
         && standing_debts.len() == debt_items.len();
-    (
-        SeatWork {
+    BuiltSeatWork {
+        work: SeatWork {
             seat: seat.to_owned(),
             debts: debt_items,
             unread: unread_items,
             standing_only,
             standing_debts,
         },
+        cases: cases.into_iter().collect(),
         debt_lines,
         unread_lines,
         wake_debts,
-    )
+    }
 }
 
 fn wake_debt_json(debt: &OpenDebt) -> ExactJson {
@@ -961,12 +1261,18 @@ fn wake_debt_json(debt: &OpenDebt) -> ExactJson {
     ExactJson::Object(map)
 }
 
-fn debt_exact_json(debt: &OpenDebt) -> ExactJson {
+fn debt_exact_json(engine: &Engine<SqliteTrailStore, ManualClock>, debt: &OpenDebt) -> ExactJson {
     let mut map = BTreeMap::new();
     map.insert(
         String::from("case"),
         ExactJson::String(debt.case_id().as_str().to_owned()),
     );
+    if let Some(snap) = engine.snapshot(debt.case_id()) {
+        map.insert(
+            String::from("state"),
+            ExactJson::String(snap.state().as_str().to_owned()),
+        );
+    }
     map.insert(
         String::from("role"),
         ExactJson::String(debt.role().as_str().to_owned()),
@@ -1019,6 +1325,25 @@ fn unread_exact_json(msg: &SeatMessage, rendered: &str) -> ExactJson {
     );
     map.insert(String::from("text"), ExactJson::String(rendered.to_owned()));
     ExactJson::Object(map)
+}
+
+fn format_unread_line(msg: &SeatMessage, rendered: &str) -> UnreadLine {
+    let text = if msg.message_kind.as_str() == "stuck-notice" {
+        format!(
+            "- unread {} {} on case {}: {}",
+            msg.message_kind, msg.message, msg.case_id, rendered
+        )
+    } else {
+        format!(
+            "- unread {} {} on case {}",
+            msg.message_kind, msg.message, msg.case_id
+        )
+    };
+    UnreadLine {
+        message: msg.message.clone(),
+        kind: msg.message_kind.as_str().to_owned(),
+        text,
+    }
 }
 
 fn describe_debt(debt: &OpenDebt) -> String {

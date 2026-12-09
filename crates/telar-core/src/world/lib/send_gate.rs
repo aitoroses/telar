@@ -34,6 +34,7 @@ pub enum SendSubject {
 pub enum SendOrigin {
     Step { step: StepName },
     Seat { seat: SeatId, role: RoleName },
+    System,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,8 +97,8 @@ fn encode_subject(subject: &SendSubject) -> Value {
                 String::from("messageKind"),
                 Value::String(message_kind.as_str().to_owned()),
             );
-            if let Some(origin) = origin {
-                map.insert(String::from("origin"), encode_origin(origin));
+            if let Some(encoded) = origin.as_ref().and_then(encode_origin) {
+                map.insert(String::from("origin"), encoded);
             }
         }
         SendSubject::Draft { shape, variant } => {
@@ -114,21 +115,23 @@ fn encode_subject(subject: &SendSubject) -> Value {
     Value::Object(map)
 }
 
-fn encode_origin(origin: &SendOrigin) -> Value {
+fn encode_origin(origin: &SendOrigin) -> Option<Value> {
     let text = |value: &str| Value::String(value.to_owned());
     let mut map = Map::new();
     match origin {
         SendOrigin::Step { step } => {
             map.insert(String::from("_tag"), text("Step"));
             map.insert(String::from("step"), text(step.as_str()));
+            Some(Value::Object(map))
         }
         SendOrigin::Seat { seat, role } => {
             map.insert(String::from("_tag"), text("Seat"));
             map.insert(String::from("seat"), text(seat.as_str()));
             map.insert(String::from("role"), text(role.as_str()));
+            Some(Value::Object(map))
         }
+        SendOrigin::System => None,
     }
-    Value::Object(map)
 }
 
 fn encode_case(case: &CaseSummary) -> Value {

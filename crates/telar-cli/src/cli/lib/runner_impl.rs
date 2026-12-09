@@ -18,8 +18,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use telar_core::case::{Engine, Refusal};
 use telar_core::protocol::{
-    AckDecl, CaseId, CasesSpec, EffectSpec, ExactJson, InstallationSpec, ProtocolName, StepBound,
-    StepSpec, data_map_to_value, parse_exact_json,
+    AckDecl, CaseId, CasesSpec, EffectSpec, ExactJson, InstallationSpec, ProtocolName, RoleName,
+    StepBound, StepSpec, data_map_to_value, parse_exact_json,
 };
 use telar_core::seat::{Principal, SeatId};
 use telar_core::trail::TrailStore;
@@ -30,7 +30,7 @@ use telar_powers::process::{CallDeadline, CommandRequest, ProcessError, ProcessP
 use telar_scenario::plugin::{DeclaredPlugin, PluginError, PluginTransport, StdioFrame};
 use telar_std::host::{
     ARTIFACTS_ROOT, GRANTED_ROOTS_DIR, GrantedProcess, GrantedRequest, NamedBridge,
-    ProcessExecutor, ProcessFailure, ProcessRequest, ProcessRun, RunnerReport, WorldProcess,
+    ProcessExecutor, ProcessFailure, ProcessRequest, ProcessRun, RunnerReport, Turn, WorldProcess,
     WorldRoots, exchange_granted, format_utc_iso, grant_refused, parse_runner_report,
 };
 
@@ -53,9 +53,10 @@ impl<'a> RunnerRegistry<'a> {
         &self,
         engine: &Engine<S, C>,
         id: &str,
+        turn: &Turn,
         req: &WakeRequest<'_>,
     ) -> Result<RunnerReport, String> {
-        self.with_seat_view(engine, &req.seat.seat, |js| js.wake_id(id, req))
+        self.with_seat_view(engine, turn.seat(), |js| js.wake_id(id, req))
     }
 
     pub(super) fn poll<S: TrailStore, C: Clock>(
@@ -232,6 +233,16 @@ pub(super) fn validate_seating_with_installation(
         let clean = msg.strip_prefix("INVALID_CONFIG: ").unwrap_or(&msg);
         invalid_seating(clean, "Fix seating in telar.config.ts and run telar check.")
     })?;
+    if let Some(role) = seating.on_stuck_role.as_deref() {
+        let declared_role =
+            RoleName::new(role).is_ok_and(|r| spec.cases().roles().contains_key(&r));
+        if !declared_role {
+            return Err(invalid_seating(
+                format!("seating.onStuckRole: unknown role {role:?}"),
+                "Set seating.onStuckRole to a role declared in the installation spec, or omit it.",
+            ));
+        }
+    }
     let declared = inspect_runners(transport)?;
     if let Some(runner) = seating.runner.as_deref() {
         check_runner_id("seating.runner", runner, &declared)?;
