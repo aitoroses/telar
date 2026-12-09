@@ -624,6 +624,11 @@ impl GrantedSqlite {
             .collect())
     }
 
+    pub fn column_names(&self, sql: &str) -> Result<Vec<String>, FilesError> {
+        let stmt = self.conn.prepare(sql).map_err(|err| sqlite_err(&err))?;
+        Ok(stmt.column_names().map(str::to_owned).collect())
+    }
+
     pub fn query_rows<T>(
         &self,
         sql: &str,

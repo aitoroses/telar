@@ -22,7 +22,7 @@ next: telar status · telar case <id> · telar --help
 
 ## Output, refusals and exit codes
 
-Every verb prints text on a terminal and on a pipe alike. `--json` selects JSON on the verbs that have it: `status`, `case`, `check --all` and `query`. A single-instance `query` and `show` print JSON without it.
+Every verb prints text on a terminal and on a pipe alike. `--json` selects JSON on the verbs that have it: `status`, `case`, `check --all` and `query`. `show` prints JSON without it.
 
 A refusal goes to stdout in the verb's format. Text is the message and its code, then the fix when it has one:
 
@@ -86,7 +86,7 @@ telar resume alpha
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `TELAR_SEAT` | Unset (host view) | Acts as `<instance>/<seat>`. Limits cross-instance `status`, `check`, `query`, `pause`, and `resume` to active seats with `view: "all"` ([Multi-instance supervision, pause and resume](host.md#multi-instance-supervision-pause-and-resume)). |
-| `TELAR_PAGER`, `PAGER` | `less -FRX` | Pager command used by [`telar case`](#telar-case) `--story` and `--data` when stdout is a TTY taller than the screen height (`--no-pager` bypasses it). |
+| `TELAR_PAGER`, `PAGER` | `less -FRX` | Pager command used by [`telar case`](#telar-case) `--story` and `--data` and by [`telar query`](#telar-query) when `--fields` includes a `text` column, when stdout is a TTY taller than the screen height (`--no-pager` bypasses it). |
 | `XDG_CONFIG_HOME` | `$HOME/.config` | Stores `telar/context.json` and per-instance `telar/<instance>/host.json`. |
 | `XDG_DATA_HOME` | `$HOME/.local/share` | Stores each instance's `telar/<instance>/trail.sqlite` ([Trail](trail.md)). |
 | `XDG_STATE_HOME` | `$HOME/.local/state` | Stores `telar/<instance>/host.lock`, `host.log`, `last-pass.json`, `last-error.json`, `check-errors.json`, `check-unobservable.json`, `seat-key-errors.json`, `seat-runners.json`, and granted roots. |
@@ -295,10 +295,12 @@ Refuses with `NOT_FOUND`, `AMBIGUOUS_CASE`, `UNKNOWN_FIELD`, `NO_TRAIL`, `TRAIL_
 ### `telar query`
 
 ```sh
-telar query [--all] [--json] <name> [<arg>...]
+telar query
+telar query <name> --help
+telar query [--all] [--fields <cols>] [--match <text>] [--limit <n>] [--since <dur|date>] [--json] [--no-pager] <name> [<arg>...]
 ```
 
-Runs a declared read-only SQL query `<name>` with positional `<arg>` values against the trail and read model. Output formats, `--all` / `--json` handling, `TELAR_SEAT` view filtering, and query refusal codes live in [Queries](queries.md) and [Refusal codes](queries.md#refusal-codes). Instance resolution and seat-guard refusals (`NO_INSTANCE`, `NO_CONFIG`, `SEAT_VIEW_REFUSED`, `HOME_ERROR`) follow [Multi-instance supervision, pause and resume](host.md#multi-instance-supervision-pause-and-resume). See [Trail](../learn/01-why-telar.md#trail) and [View](../learn/03-roles-seats-and-views.md#view).
+Lists declared views (with no `<name>`), prints per-view help (`<name> --help`), or runs a declared read-only SQL view `<name>` with positional `<arg>` values against the trail and read model. Renders `telar.view/1` ([schema](../design/telar.view.v1.schema.json)) text by default and JSON with `--json`. Column roles, filters, paging, `--all` handling, `TELAR_SEAT` view filtering, and refusal codes live in [Queries and views](queries.md) and [Refusal codes](queries.md#refusal-codes). Instance resolution and seat-guard refusals (`NO_INSTANCE`, `NO_CONFIG`, `SEAT_VIEW_REFUSED`, `HOME_ERROR`) follow [Multi-instance supervision, pause and resume](host.md#multi-instance-supervision-pause-and-resume). See [Trail](../learn/01-why-telar.md#trail) and [View](../learn/03-roles-seats-and-views.md#view).
 
 ## Seat acts
 

@@ -690,9 +690,9 @@ Read-only metadata snapshot returned by [`Read`](#read)`.instanceCase(instance, 
 ### `Read`
 
 ```ts
-import type { InstanceCaseStatus, Query, QueryArgInput, QueryArgs, Read, ReadSeatsFilter, ShowCase, ShowSeat } from "telar/spec";
+import type { InstanceCaseStatus, Read, ReadSeatsFilter, ShowCase, ShowSeat, View, ViewArgInput, ViewArgs } from "telar/spec";
 type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
-export const check: Eq<Read, { readonly case: (id: string) => ShowCase | undefined; readonly lineage: (id: string) => readonly ShowCase[]; readonly seats: (filter?: ReadSeatsFilter) => readonly ShowSeat[]; readonly query: <Row, A extends QueryArgs>(query: Query<Row, A>, args: QueryArgInput<A>) => readonly Row[]; readonly rules: () => unknown; readonly instanceCase: (instance: string, caseId: string) => InstanceCaseStatus }> = true;
+export const check: Eq<Read, { readonly case: (id: string) => ShowCase | undefined; readonly lineage: (id: string) => readonly ShowCase[]; readonly seats: (filter?: ReadSeatsFilter) => readonly ShowSeat[]; readonly query: <Row, A extends ViewArgs>(view: View<Row, A>, args: ViewArgInput<A>) => readonly Row[]; readonly rules: () => unknown; readonly instanceCase: (instance: string, caseId: string) => InstanceCaseStatus }> = true;
 ```
 
 Principal-scoped read-only trail facade (`case`, `lineage`, `seats`, `query`, `rules`, `instanceCase`) exposed on [`WorldPowers`](#worldpowers)`.read` and constructed in tests by [`fakeRead`](spec-core.md#fakeread). See [View](../learn/03-roles-seats-and-views.md#view) and [Query](../learn/05-versions-and-queries.md#query).
@@ -841,4 +841,4 @@ type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 
 export const check: Eq<StandardSchema<{ readonly id: string }>, { readonly "~standard": { readonly version: 1; readonly vendor: string; readonly validate: (value: unknown) => StandardSchemaResult<{ readonly id: string }> | PromiseLike<StandardSchemaResult<{ readonly id: string }>> } }> = true;
 ```
 
-Standard Schema v1 validator contract accepted by runners ([Seat runners](runners.md)), sources ([Sources](sources.md)), observer `params` ([Observers](observers.md)), and query arguments (`QueryArg.schema` in [Queries](queries.md); query rows use the separate [`QueryRowSchema`](queries.md#queryrowschema)). At runtime, telar requires synchronous validation results and rejects async `PromiseLike` returns across all of these seams, including observer `params` (which throw `ObserverError` with code `INVALID_OBSERVER`). See [Schema](../learn/02-protocols-and-needs.md#schema), [Runner](../learn/04-world-and-powers.md#runner), [Observer](../learn/04-world-and-powers.md#observer), and [Query](../learn/05-versions-and-queries.md#query).
+Standard Schema v1 validator contract accepted by runners ([Seat runners](runners.md)), sources ([Sources](sources.md)), observer `params` ([Observers](observers.md)), and view arguments (`ViewArg.schema` in [Queries and views](queries.md); view rows use the separate [`ViewRowSchema`](queries.md#viewrowschema)). At runtime, telar requires synchronous validation results and rejects async `PromiseLike` returns across all of these seams, including observer `params` (which throw `ObserverError` with code `INVALID_OBSERVER`). See [Schema](../learn/02-protocols-and-needs.md#schema), [Runner](../learn/04-world-and-powers.md#runner), [Observer](../learn/04-world-and-powers.md#observer), and [Query](../learn/05-versions-and-queries.md#query).

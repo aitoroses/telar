@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://telar.dev/schemas/telar.view.v1.schema.json",
+  "title": "telar.view/1",
+  "description": "Declared view document printed by telar query <name> --json. The text view is a pure render of this document.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "view",
+    "args",
+    "count",
+    "total",
+    "limit",
+    "columns",
+    "show",
+    "rows",
+    "next",
+    "skipped"
+  ],
+  "properties": {
+    "format": { "const": "telar.view/1" },
+    "view": { "$ref": "#/$defs/nonEmptyString" },
+    "args": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "count": { "type": "integer", "minimum": 0 },
+    "total": { "type": "integer", "minimum": 0 },
+    "limit": { "type": "integer", "minimum": 0 },
+    "columns": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/columnRole" }
+    },
+    "show": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/nonEmptyString" }
+    },
+    "rows": {
+      "type": "array",
+      "items": { "type": "object" }
+    },
+    "empty": { "type": "string" },
+    "next": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/nonEmptyString" }
+    },
+    "skipped": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["instance", "reason"],
+        "properties": {
+          "instance": { "$ref": "#/$defs/nonEmptyString" },
+          "reason": { "$ref": "#/$defs/nonEmptyString" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "columnRole": {
+      "oneOf": [
+        {
+          "enum": [
+            "id",
+            "fact",
+            "case",
+            "title",
+            "text",
+            "state",
+            "role",
+            "enum",
+            "time",
+            "duration",
+            "money",
+            "count",
+            "ratio",
+            "link",
+            "refs",
+            "json"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["fact"],
+          "properties": {
+            "fact": { "$ref": "#/$defs/nonEmptyString" }
+          }
+        }
+      ]
+    },
+    "projection": {
+      "description": "Projected JSON shape emitted by telar query <name> --json --fields <a,b>.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fields", "rows"],
+      "properties": {
+        "fields": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/nonEmptyString" }
+        },
+        "rows": {
+          "type": "array",
+          "items": { "type": "object" }
+        }
+      }
+    },
+    "nonEmptyString": { "type": "string", "minLength": 1 }
+  }
+}

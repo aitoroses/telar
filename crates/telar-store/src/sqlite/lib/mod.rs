@@ -180,6 +180,24 @@ impl SqliteTrailStore {
         &self.db
     }
 
+    pub fn select_column_names(
+        &self,
+        sql: &str,
+        tables: &[ReadTable],
+    ) -> Result<Vec<String>, SelectError> {
+        let store_err = |err: &FilesError| SelectError::Store(map_files_err(err));
+        for table in tables {
+            self.db
+                .execute_batch(&format!(
+                    "DROP TABLE IF EXISTS temp.{0}; CREATE TEMP TABLE {0} ({1})",
+                    table.name,
+                    table.columns.join(", ")
+                ))
+                .map_err(|e| store_err(&e))?;
+        }
+        self.db.column_names(sql).map_err(|e| store_err(&e))
+    }
+
     pub fn select_rows(
         &self,
         sql: &str,

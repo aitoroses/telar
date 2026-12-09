@@ -1,7 +1,14 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { checkQuery, type QueryFixture } from "../src/contract.js";
-import type { Query, QueryArg, StandardSchema } from "../src/spec.js";
+import { checkView, type ViewFixture } from "../src/contract.js";
+import {
+  admitView,
+  defineView,
+  guide,
+  type StandardSchema,
+  type View,
+  type ViewArg,
+} from "../src/spec.js";
 import { judgmentAccuracy } from "../src/std.js";
 
 interface Fact {
@@ -10,7 +17,7 @@ interface Fact {
   readonly payload: unknown;
 }
 
-function trail(facts: readonly Fact[]): QueryFixture["select"] {
+function trail(facts: readonly Fact[]): ViewFixture["select"] {
   const db = new DatabaseSync(":memory:");
   db.exec(`CREATE TABLE facts (seq INTEGER PRIMARY KEY AUTOINCREMENT, batch_id TEXT NOT NULL,
     id TEXT NOT NULL, at_ms INTEGER NOT NULL, kind TEXT NOT NULL, case_id TEXT,
@@ -66,65 +73,120 @@ const nonEmpty: StandardSchema<string> = {
   },
 };
 
-const count: Query<{ readonly n: number }>["row"] = {
+const count: View<{ readonly kind: string; readonly n: number }>["row"] = {
   "~standard": {
     version: 1,
     vendor: "test",
     validate: (value) => {
+      const kind: unknown =
+        typeof value === "object" && value !== null ? Reflect.get(value, "kind") : undefined;
       const n: unknown =
         typeof value === "object" && value !== null ? Reflect.get(value, "n") : undefined;
-      return typeof n === "number"
-        ? { value: { n } }
-        : { issues: [{ message: "expected n", path: ["n"] }] };
+      return typeof kind === "string" && typeof n === "number"
+        ? { value: { kind, n } }
+        : { issues: [{ message: "expected kind and n", path: ["n"] }] };
     },
   },
 };
 
-type KindArgs = { readonly kind: QueryArg<string> };
+type KindArgs = { readonly kind: ViewArg<string> };
 
-const factsOfKind: Query<{ readonly n: number }, KindArgs> = {
+const factsOfKind: View<{ readonly kind: string; readonly n: number }, KindArgs> = defineView({
   name: "facts-of-kind",
+  summary: "Count facts of one kind",
   args: { kind: { schema: nonEmpty, description: "a fact kind" } },
-  sql: "SELECT COUNT(*) AS n FROM facts WHERE kind = :kind",
+  sql: "SELECT :kind AS kind, COUNT(*) AS n FROM facts WHERE kind = :kind",
   row: count,
-};
+  columns: { kind: "id", n: "count" },
+  show: ["kind", "n"],
+  empty: guide`no facts of ${"kind"} yet`,
+  next: ["telar cases --all"],
+  examples: ["telar query facts-of-kind case-data-recorded"],
+});
 
-const fakeFixture: QueryFixture<KindArgs> = {
+const fakeFixture: ViewFixture<KindArgs> = {
   select: trail(judged),
   args: { kind: "case-data-recorded" },
-  rows: [{ n: 2 }],
+  rows: [{ kind: "case-data-recorded", n: 2 }],
   invalidArgs: [{ args: { kind: "" }, path: ["kind"] }],
 };
 
 const rules = (violations: readonly { readonly rule: string }[]) =>
   [...new Set(violations.map((v) => v.rule))].toSorted();
 
-describe("checkQuery", () => {
+describe("checkView", () => {
   it("passes std judgmentAccuracy on a trail with one confirmed confident answer", () => {
     const row = { question: "release-ready", questionVersion: "1", rung: 0 };
     const rows = [{ ...row, labelled: 1, correct: 1, unlabelled: 0, accuracy: 1 }];
-    expect(checkQuery(judgmentAccuracy, { select: trail(judged), args: {}, rows })).toEqual([]);
+    expect(checkView(judgmentAccuracy, { select: trail(judged), args: {}, rows })).toEqual([]);
   });
 
   it("passes a JS fake that takes one argument", () => {
-    expect(checkQuery(factsOfKind, fakeFixture)).toEqual([]);
+    expect(checkView(factsOfKind, fakeFixture)).toEqual([]);
   });
 
-  it("names the rule each broken query breaks", () => {
-    const broken = (patch: Partial<Query<{ readonly n: number }, KindArgs>>) =>
-      rules(checkQuery({ ...factsOfKind, ...patch }, fakeFixture));
+  it("names the rule each broken view breaks", () => {
+    const broken = (
+      patch: Partial<View<{ readonly kind: string; readonly n: number }, KindArgs>>,
+    ) => rules(checkView({ ...factsOfKind, ...patch }, fakeFixture));
     expect(broken({ name: "Facts" })).toEqual(["name"]);
     expect(broken({ sql: `${factsOfKind.sql} AND :other IS NULL` })).toEqual(["params"]);
-    expect(broken({ sql: "SELECT COUNT(*) AS n FROM facts" })).toEqual(["params"]);
-    expect(broken({ sql: "SELECT COUNT(*) AS n FROM facts WHERE kind = :x" })).toEqual(["params"]);
-    expect(broken({ sql: "SELECT abs(random() % 1000000000) + 0 * length(:kind) AS n" })).toEqual([
-      "pure",
-      "rows",
+    expect(broken({ sql: "SELECT 'k' AS kind, COUNT(*) AS n FROM facts" })).toEqual(["params"]);
+    expect(broken({ sql: "SELECT :x AS kind, COUNT(*) AS n FROM facts WHERE kind = :x" })).toEqual([
+      "params",
     ]);
+    expect(
+      broken({
+        sql: "SELECT :kind AS kind, abs(random() % 1000000000) + 0 * length(:kind) AS n",
+      }),
+    ).toEqual(["pure", "rows"]);
     const anything: StandardSchema<string> = {
       "~standard": { version: 1, vendor: "test", validate: (value) => ({ value: String(value) }) },
     };
     expect(broken({ args: { kind: { schema: anything } } })).toEqual(["args"]);
-    expect(rules(checkQuery(factsOfKind, { ...fakeFixture, rows: [] }))).toEqual(["rows"]);
+    expect(broken({ show: ["n"] })).toEqual(["admit"]);
+    expect(broken({ match: ["n"] })).toEqual(["admit"]);
+    expect(broken({ examples: ["ls -la"] })).toEqual(["admit"]);
+    expect(broken({ next: ["telar case <missing>"] })).toEqual(["admit"]);
+    expect(broken({ columns: { kind: "id" } })).toEqual(["admit", "rows"]);
+    expect(rules(checkView(factsOfKind, { ...fakeFixture, rows: [] }))).toEqual(["rows"]);
+    expect(
+      admitView({ ...factsOfKind, show: ["kind", "n", "a", "b", "c"] }).length,
+    ).toBeGreaterThan(0);
+  });
+
+  it("checks structural example prefixes and row schema field coverage in admitView", () => {
+    const eventRow = {
+      "~standard": {
+        version: 1 as const,
+        vendor: "test",
+        validate: (value: unknown) => ({ value }),
+      },
+      properties: { id: {}, title: {}, at: {}, raw: {} },
+    };
+    const withTime = defineView({
+      name: "events",
+      summary: "Events with roles",
+      args: { kind: { schema: factsOfKind.args.kind.schema } },
+      sql: "SELECT :kind AS id, 't' AS title, '2026-12-08T10:00:00Z' AS at, '{}' AS raw",
+      row: eventRow,
+      columns: { id: "id", title: "title", at: "time", raw: "json" },
+      show: ["id", "title", "at"],
+      match: ["title"],
+      examples: [
+        'telar query events "case-opened" --match "" --json',
+        "telar query events case-opened --limit 9007199254740992 --json",
+      ],
+    });
+    expect(admitView(withTime)).toEqual([]);
+    expect(admitView({ ...withTime, examples: ['telar query events "unclosed'] })).not.toEqual([]);
+    expect(admitView({ ...withTime, examples: ["ls -la"] })).not.toEqual([]);
+    expect(
+      admitView({
+        ...withTime,
+        columns: { id: "id", title: "title", at: "time" },
+        examples: ["telar query events case-opened"],
+      }).some((p) => p.message.includes('"raw"')),
+    ).toBe(true);
   });
 });

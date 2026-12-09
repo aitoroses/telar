@@ -4,6 +4,7 @@ use super::configuration::{
 };
 use super::installation::{evaluate_locked_config_in, verified_installation_in};
 use super::js_transport::JsTransport;
+use super::query::{RowMaps, admit_views_for_check, decode_row_maps, parse_view_example};
 use super::read_model::{Now, select_with_read_model};
 use super::refusal::cli_refusal;
 use super::{Streams, default_evaluators, default_validators, report_outcome, write_issues};
@@ -11,15 +12,22 @@ use core::num::NonZero;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
 use std::thread;
 use telar_core::case::Refusal;
 use telar_core::seat::Principal;
+use telar_core::trail::TrailStore;
+use telar_core::world::TimestampMs;
 use telar_powers::process::{CallDeadline, ExitCode};
 use telar_scenario::loader::load_scenario_from_str;
 use telar_scenario::runner::{RunOptions, run_loaded_scenario_then};
 use telar_store::sqlite::SqliteTrailStore;
+use telar_view::build::{self, InstanceViewRows, ViewFilter, ViewInputs};
+use telar_view::doc::ViewMeta;
+use telar_view::layout::{Layout, Toggle};
+use telar_view::render::{self, verify_view_both_ways};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,10 +51,34 @@ impl InstallationTest {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TrailProof {
-    query: String,
+    #[serde(alias = "query")]
+    view: String,
     sql: String,
     params: Map<String, Value>,
+    #[serde(default)]
+    args: BTreeMap<String, String>,
     rows: Vec<Value>,
+}
+
+struct RunnableView {
+    meta: ViewMeta,
+    sql: String,
+    params: Map<String, Value>,
+    args: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct BoundViewReply {
+    #[serde(default)]
+    ok: bool,
+    sql: Option<String>,
+    #[serde(default)]
+    params: Map<String, Value>,
+    #[serde(default)]
+    args: BTreeMap<String, String>,
+    meta: Option<ViewMeta>,
+    #[serde(default)]
+    message: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -61,6 +93,7 @@ pub(super) struct LoadedTests {
     pub(super) name: String,
     pub(super) tests: Vec<InstallationTest>,
     pub(super) plugins: ScenarioPlugins,
+    views: Vec<RunnableView>,
     transport: JsTransport,
 }
 
@@ -73,6 +106,8 @@ pub(super) struct TestReport {
     pub(super) code: u8,
     label: String,
     selected: Vec<Selected>,
+    view_rows: Vec<Selected>,
+    last_fact_ms: i64,
 }
 
 pub(super) fn cmd_test<O: Write, E: Write>(
@@ -85,16 +120,28 @@ pub(super) fn cmd_test<O: Write, E: Write>(
             return streams.refused(&refusal);
         }
     };
-    let run = |index, test: &InstallationTest| run_test(index, test, &loaded.plugins);
+    let run =
+        |index, test: &InstallationTest| run_test(index, test, &loaded.plugins, &loaded.views);
     let reports = run_in_order(&loaded.tests, default_jobs(), run);
     let mut code = 0;
     let mut proofs = 0usize;
     for (report, test) in reports.iter().zip(&loaded.tests) {
         streams.out.write_all(&report.out)?;
         streams.err.write_all(&report.err)?;
-        let proved = prove_all(&mut loaded.transport, report, test, streams)?;
+        let proved = prove_all(
+            &mut loaded.transport,
+            (&loaded.name, &loaded.views),
+            (report, test),
+            streams,
+        )?;
+        let verified = verify_views_all(
+            &mut loaded.transport,
+            (&loaded.name, &loaded.views),
+            (report, test),
+            streams,
+        )?;
         proofs = proofs.saturating_add(test.proofs.len());
-        let report_code = report.code.max(proved);
+        let report_code = report.code.max(proved).max(verified);
         if report_code == 1 || code == 0 {
             code = code.max(report_code);
         }
@@ -111,15 +158,19 @@ pub(super) fn cmd_test<O: Write, E: Write>(
 
 fn prove_all<O: Write, E: Write>(
     transport: &mut JsTransport,
-    report: &TestReport,
-    test: &InstallationTest,
+    (inst_name, views): (&str, &[RunnableView]),
+    (report, test): (&TestReport, &InstallationTest),
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<u8> {
     let mut code = 0;
     for (proof, selected) in test.proofs.iter().zip(&report.selected) {
         let label = &report.label;
-        let name = &proof.query;
-        match prove(transport, proof, selected) {
+        let name = &proof.view;
+        match prove(
+            transport,
+            (inst_name, views),
+            (proof, selected, report.last_fact_ms),
+        ) {
             Ok(()) => writeln!(streams.out, "PROVED {label}: {name}")?,
             Err(detail) => {
                 code = 1;
@@ -128,6 +179,151 @@ fn prove_all<O: Write, E: Write>(
         }
     }
     Ok(code)
+}
+
+fn verify_views_all<O: Write, E: Write>(
+    transport: &mut JsTransport,
+    (inst_name, views): (&str, &[RunnableView]),
+    (report, test): (&TestReport, &InstallationTest),
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<u8> {
+    if test.fails_with.is_some() || report.code != 0 {
+        return Ok(0);
+    }
+    let mut code = 0;
+    for (rv, selected) in views.iter().zip(&report.view_rows) {
+        if let Err(detail) =
+            verify_one_view(transport, inst_name, rv, selected, report.last_fact_ms)
+        {
+            code = 1;
+            writeln!(
+                streams.err,
+                "FAILED {}: view {}: {detail}",
+                report.label, rv.meta.name
+            )?;
+        }
+    }
+    Ok(code)
+}
+
+fn verify_one_view(
+    transport: &mut JsTransport,
+    inst_name: &str,
+    rv: &RunnableView,
+    selected: &Selected,
+    last_fact_ms: i64,
+) -> Result<(), String> {
+    let raw_rows = selected.clone()?;
+    let decoded = installation_call_with(
+        transport,
+        "install:query-rows",
+        json!({ "name": rv.meta.name, "rows": raw_rows }),
+    )?;
+    let rows = decode_row_maps(decoded)?;
+    verify_decoded_rows(
+        inst_name,
+        rv.meta.clone(),
+        rv.args.clone(),
+        rows,
+        last_fact_ms,
+    )
+}
+
+fn verify_decoded_rows(
+    inst_name: &str,
+    meta: ViewMeta,
+    args: BTreeMap<String, String>,
+    rows: RowMaps,
+    last_fact_ms: i64,
+) -> Result<(), String> {
+    let now = TimestampMs::new(last_fact_ms);
+    let inputs = ViewInputs {
+        meta,
+        args,
+        instances: vec![InstanceViewRows {
+            instance: inst_name.to_owned(),
+            rows,
+        }],
+        multi_instance: false,
+        skipped: Vec::new(),
+        now,
+    };
+    let doc = build::view(&inputs, &ViewFilter::default()).map_err(|e| e.message)?;
+    let lay = Layout {
+        width: None,
+        color: Toggle::Off,
+        links: Toggle::Off,
+        now,
+    };
+    let lines = render::view(&doc, &lay);
+    verify_view_both_ways(&doc, &lines, &lay)
+}
+
+fn load_runnable_views(transport: &mut JsTransport) -> Result<Vec<RunnableView>, Refusal> {
+    let declared = admit_views_for_check(transport)?;
+    let mut out = Vec::new();
+    for meta in declared {
+        let pos_args = default_view_args(&meta)?;
+        let bound = bind_view_for_test(transport, &meta.name, &pos_args)?;
+        out.push(bound);
+    }
+    Ok(out)
+}
+
+fn bind_view_for_test(
+    transport: &mut JsTransport,
+    name: &str,
+    pos_args: &[String],
+) -> Result<RunnableView, Refusal> {
+    let raw = installation_call_with(
+        transport,
+        "install:query",
+        json!({ "name": name, "args": pos_args }),
+    )
+    .map_err(test_refusal)?;
+    let reply: BoundViewReply =
+        serde_json::from_value(raw).map_err(|err| test_refusal(format!("install:query: {err}")))?;
+    if !reply.ok {
+        let detail = reply
+            .message
+            .unwrap_or_else(|| String::from("failed to bind"));
+        return Err(cli_refusal(
+            "INVALID_VIEW",
+            format!("view {name} cannot bind in telar test: {detail}"),
+            format!("Fix examples[0] or args on view {name}."),
+        ));
+    }
+    let (Some(sql), Some(meta)) = (reply.sql, reply.meta) else {
+        return Err(cli_refusal(
+            "INVALID_VIEW",
+            format!("view {name} returned incomplete binding from install:query"),
+            format!("Fix view {name} and run telar test."),
+        ));
+    };
+    Ok(RunnableView {
+        meta,
+        sql,
+        params: reply.params,
+        args: reply.args,
+    })
+}
+
+fn default_view_args(meta: &ViewMeta) -> Result<Vec<String>, Refusal> {
+    if meta.args.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(example) = meta.examples.first() else {
+        return Err(cli_refusal(
+            "INVALID_VIEW",
+            format!(
+                "view {} takes {} argument(s) and declares no example for telar test",
+                meta.name,
+                meta.args.len()
+            ),
+            format!("Add an example starting with `telar query {}`.", meta.name),
+        ));
+    };
+    parse_view_example(meta, example)
 }
 
 pub(super) fn load_tests(dir: &Path) -> Result<LoadedTests, Refusal> {
@@ -145,6 +341,7 @@ pub(super) fn load_tests(dir: &Path) -> Result<LoadedTests, Refusal> {
     let mut transport = JsTransport::open(&module, CallDeadline::default_call())
         .map_err(|err| test_refusal(err.to_string()))?;
     admit_configuration(&mut transport, &config).map_err(test_refusal)?;
+    let views = load_runnable_views(&mut transport)?;
     let tests = load_test_items(&mut transport, &config)?;
     if tests.is_empty() {
         return Err(cli_refusal(
@@ -158,6 +355,7 @@ pub(super) fn load_tests(dir: &Path) -> Result<LoadedTests, Refusal> {
         name,
         tests,
         plugins,
+        views,
         transport,
     })
 }
@@ -274,10 +472,15 @@ pub(super) fn run_in_order(
         .collect()
 }
 
-fn run_test(index: usize, test: &InstallationTest, plugins: &ScenarioPlugins) -> TestReport {
+fn run_test(
+    index: usize,
+    test: &InstallationTest,
+    plugins: &ScenarioPlugins,
+    views: &[RunnableView],
+) -> TestReport {
     let mut report = TestReport::default();
     let display = format!("test {index}");
-    if let Err(error) = play_test(&display, test, plugins, &mut report) {
+    if let Err(error) = play_test(&display, test, plugins, views, &mut report) {
         report.code = 1;
         report
             .err
@@ -330,6 +533,7 @@ fn play_test(
     display: &str,
     test: &InstallationTest,
     plugins: &ScenarioPlugins,
+    views: &[RunnableView],
     report: &mut TestReport,
 ) -> io::Result<()> {
     let mut streams = Streams {
@@ -351,47 +555,77 @@ fn play_test(
         .with_evaluators(default_evaluators())
         .with_plugins(Some(active));
     let (outcome, selected) = run_loaded_scenario_then(&loaded, options, |store| {
-        test.proofs
+        let proof_rows = test
+            .proofs
             .iter()
-            .map(|proof| select(store, proof))
-            .collect::<Vec<_>>()
+            .map(|proof| select_sql(store, &proof.sql, &proof.params))
+            .collect::<Vec<_>>();
+        let view_rows = if test.fails_with.is_none() {
+            views
+                .iter()
+                .map(|rv| select_sql(store, &rv.sql, &rv.params))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let last_ms = store
+            .read_all()
+            .ok()
+            .and_then(|all| all.last().map(|e| e.at_ms))
+            .unwrap_or(0);
+        (proof_rows, view_rows, last_ms)
     });
     report.code = report_outcome(display, &loaded.id, outcome, &mut streams)?;
     report.label = format!("{display} ({})", loaded.id);
-    report.selected = selected.unwrap_or_default();
+    if let Some((proof_rows, view_rows, last_ms)) = selected {
+        report.selected = proof_rows;
+        report.view_rows = view_rows;
+        report.last_fact_ms = last_ms;
+    }
     Ok(())
 }
 
-fn select(store: &SqliteTrailStore, proof: &TrailProof) -> Selected {
-    select_with_read_model(
-        store,
-        &proof.sql,
-        &proof.params,
-        Now::LastFact,
-        &Principal::Installation,
-    )
-    .map(|rows| rows.into_iter().map(Value::Object).collect())
-    .map_err(|err| err.to_string())
+fn select_sql(store: &SqliteTrailStore, sql: &str, params: &Map<String, Value>) -> Selected {
+    select_with_read_model(store, sql, params, Now::LastFact, &Principal::Installation)
+        .map(|rows| rows.into_iter().map(Value::Object).collect())
+        .map_err(|err| err.to_string())
 }
 
 fn prove(
     transport: &mut JsTransport,
-    proof: &TrailProof,
-    selected: &Selected,
+    (inst_name, views): (&str, &[RunnableView]),
+    (proof, selected, last_fact_ms): (&TrailProof, &Selected, i64),
 ) -> Result<(), String> {
     let rows = selected.clone()?;
     let actual = installation_call_with(
         transport,
         "install:query-rows",
-        json!({ "name": proof.query, "rows": rows }),
+        json!({ "name": proof.view, "rows": rows }),
     )?;
     let expected = Value::from(proof.rows.clone());
-    if same_value(&expected, &actual) {
-        return Ok(());
+    if !same_value(&expected, &actual) {
+        return Err(format!(
+            "rows differ\n  expected: {expected}\n  actual:   {actual}"
+        ));
     }
-    Err(format!(
-        "rows differ\n  expected: {expected}\n  actual:   {actual}"
-    ))
+    let Some(rv) = views.iter().find(|v| v.meta.name == proof.view) else {
+        return Ok(());
+    };
+    let row_maps = decode_row_maps(actual)?;
+    let (meta, args) = if rv.meta.args.is_empty() {
+        (rv.meta.clone(), BTreeMap::new())
+    } else {
+        let pos: Vec<String> = rv
+            .meta
+            .args
+            .iter()
+            .map(|a| proof.args.get(&a.name).cloned().unwrap_or_default())
+            .collect();
+        let bound = bind_view_for_test(transport, &proof.view, &pos)
+            .map_err(|refusal| refusal.message().to_owned())?;
+        (bound.meta, bound.args)
+    };
+    verify_decoded_rows(inst_name, meta, args, row_maps, last_fact_ms)
 }
 
 fn same_value(left: &Value, right: &Value) -> bool {

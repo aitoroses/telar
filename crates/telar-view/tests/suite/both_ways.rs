@@ -12,14 +12,18 @@ mod tests {
     use telar_scenario::fixture::write_trail;
     use telar_store::sqlite::SqliteTrailStore;
     use telar_view::build::{
-        CaseInputs, CasesFilter, CasesInputs, DataMode, InstanceCases, InstanceVocab, ListLayout,
-        PhaseFilter, StoryMode, case, case_inputs, case_inputs_scoped, case_with_data, cases,
-        story,
+        CaseInputs, CasesFilter, CasesInputs, DataMode, InstanceCases, InstanceViewRows,
+        InstanceVocab, ListLayout, PhaseFilter, StoryMode, ViewFilter, ViewInputs, case,
+        case_inputs, case_inputs_scoped, case_with_data, cases, story, view,
     };
-    use telar_view::doc::{CaseDoc, CasesDoc, CasesScope, StoryDoc};
+    use telar_view::doc::{
+        CaseDoc, CasesDoc, CasesScope, ColumnRole, ScalarColumnRole, StoryDoc, ViewArgMeta,
+        ViewDoc, ViewMeta,
+    };
     use telar_view::layout::{Layout, Toggle};
     use telar_view::render::{
-        self, Line, Span, aligned_rows, format_age, render_query_all_table, render_table, shown,
+        self, Line, Span, Style, aligned_rows, format_age, render_table, shown,
+        verify_view_both_ways,
     };
 
     const SHOW: &str = concat!(
@@ -30,6 +34,7 @@ mod tests {
     const SCHEMA: &str = include_str!("../../../../docs/design/telar.case.v1.schema.json");
     const STORY_SCHEMA: &str = include_str!("../../../../docs/design/telar.story.v1.schema.json");
     const CASES_SCHEMA: &str = include_str!("../../../../docs/design/telar.cases.v1.schema.json");
+    const VIEW_SCHEMA: &str = include_str!("../../../../docs/design/telar.view.v1.schema.json");
 
     fn world(name: &str) -> (ReplayedWorld, TimestampMs) {
         let dir = telar_scratch::scratch(name).unwrap();
@@ -924,12 +929,6 @@ mod tests {
         );
         assert_eq!(format_age(10_000, 5_000), "5s ago");
         assert_eq!(format_age(200_000, 20_000), "3m ago");
-        let q = render_query_all_table(
-            "demo",
-            &[json!({"instance": "alpha", "case": "c-000001"})],
-            &[json!({"instance": "beta", "reason": "NO_TRAIL"})],
-        );
-        assert!(q.contains("INSTANCE  CASE") && q.contains("Skipped: beta (NO_TRAIL)"));
     }
 
     #[test]
@@ -1100,5 +1099,268 @@ mod tests {
         );
         assert!(ttext.lines().all(|l| l.len() <= 80), "{ttext}");
         both_ways_cases(&tdoc, &trendered, now, Some(80), &[]).unwrap();
+    }
+
+    fn sample_view_meta() -> ViewMeta {
+        let s = |r| ColumnRole::Scalar(r);
+        let columns = BTreeMap::from([
+            (String::from("id"), s(ScalarColumnRole::Id)),
+            (String::from("title"), s(ScalarColumnRole::Title)),
+            (String::from("at"), s(ScalarColumnRole::Time)),
+            (String::from("cost"), s(ScalarColumnRole::Money)),
+            (String::from("raw"), s(ScalarColumnRole::Json)),
+            (
+                String::from("supersedes"),
+                ColumnRole::Relation {
+                    fact: String::from("replaces"),
+                },
+            ),
+        ]);
+        ViewMeta {
+            name: String::from("decisions"),
+            summary: String::from("Decisions recorded"),
+            args: Vec::new(),
+            columns,
+            show: ["id", "title", "at", "cost"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            match_cols: vec![String::from("title")],
+            limit: 50,
+            empty: None,
+            next: vec![String::from("telar cases")],
+            examples: vec![String::from("telar query decisions")],
+        }
+    }
+
+    fn sample_view_doc(now: TimestampMs) -> ViewDoc {
+        let row = json!({
+            "id": "f-000001", "title": "Use defineView everywhere",
+            "at": "2026-12-06T10:00:00Z", "cost": 1.25,
+            "raw": { "secret": true }, "supersedes": "f-000000"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let inputs = ViewInputs {
+            meta: sample_view_meta(),
+            args: BTreeMap::new(),
+            instances: vec![InstanceViewRows {
+                instance: String::from("acme"),
+                rows: vec![row],
+            }],
+            multi_instance: false,
+            skipped: Vec::new(),
+            now,
+        };
+        view(&inputs, &ViewFilter::default()).unwrap()
+    }
+
+    #[test]
+    fn view_doc_holds_both_ways_and_schema_keys() {
+        let schema: Value = serde_json::from_str(VIEW_SCHEMA).unwrap();
+        let required: BTreeSet<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k.as_str().unwrap())
+            .collect();
+        let now = TimestampMs::new(1_796_800_000_000);
+        let doc = sample_view_doc(now);
+        let val = serde_json::to_value(&doc).unwrap();
+        let keys: BTreeSet<&str> = val
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, required, "telar.view/1 keys drift from schema");
+        let lay = Layout {
+            width: None,
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let lines = render::view(&doc, &lay);
+        verify_view_both_ways(&doc, &lines, &lay).unwrap();
+        let plain = render::plain(&lines);
+        assert!(plain.contains("(replaces f-000000)"), "{plain}");
+        assert!(!plain.contains("secret"), "{plain}");
+    }
+
+    #[test]
+    fn mutant_view_drop_role_span_fails_b() {
+        let now = TimestampMs::new(1_796_800_000_000);
+        let doc = sample_view_doc(now);
+        let lay = Layout {
+            width: None,
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let mut lines = render::view(&doc, &lay);
+        for line in &mut lines {
+            line.retain(|s| s.source.as_deref() != Some("/rows/0/cost"));
+        }
+        let err = verify_view_both_ways(&doc, &lines, &lay).unwrap_err();
+        assert!(err.starts_with("(b) /rows/0/cost"), "{err}");
+    }
+
+    #[test]
+    fn mutant_view_wrong_time_zone_fails_a() {
+        let now = TimestampMs::new(1_796_800_000_000);
+        let doc = sample_view_doc(now);
+        let lay = Layout {
+            width: None,
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let mut lines = render::view(&doc, &lay);
+        let span = lines
+            .iter_mut()
+            .flatten()
+            .find(|s| s.source.as_deref() == Some("/rows/0/at"))
+            .unwrap();
+        span.text = String::from("2026-12-06 12:00");
+        let err = verify_view_both_ways(&doc, &lines, &lay).unwrap_err();
+        assert!(err.starts_with("(a) /rows/0/at"), "{err}");
+    }
+
+    #[test]
+    fn mutant_view_show_json_column_fails_c() {
+        let now = TimestampMs::new(1_796_800_000_000);
+        let doc = sample_view_doc(now);
+        let lay = Layout {
+            width: None,
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let mut lines = render::view(&doc, &lay);
+        lines.push(vec![Span {
+            text: String::from("{\"secret\":true}"),
+            style: Style::Plain,
+            link: None,
+            source: Some(String::from("/rows/0/raw")),
+        }]);
+        let err = verify_view_both_ways(&doc, &lines, &lay).unwrap_err();
+        assert!(err.starts_with("(c)"), "{err}");
+    }
+
+    fn parameterized_view_inputs(now: TimestampMs) -> ViewInputs {
+        let mut meta = sample_view_meta();
+        meta.name = String::from("decisions");
+        meta.columns.insert(
+            String::from("body"),
+            ColumnRole::Scalar(ScalarColumnRole::Text),
+        );
+        meta.args = vec![ViewArgMeta {
+            name: String::from("case"),
+            completes: None,
+            description: None,
+        }];
+        let mut row = serde_json::Map::new();
+        row.insert(String::from("id"), json!("f-1"));
+        row.insert(String::from("title"), json!("Ship"));
+        row.insert(String::from("body"), json!("x".repeat(200)));
+        row.insert(String::from("at"), json!("2026-12-07T00:00:00Z"));
+        ViewInputs {
+            meta,
+            args: BTreeMap::from([(String::from("case"), String::from("c-000001"))]),
+            instances: vec![InstanceViewRows {
+                instance: String::from("acme"),
+                rows: vec![row],
+            }],
+            multi_instance: false,
+            skipped: Vec::new(),
+            now,
+        }
+    }
+
+    #[test]
+    fn parameterized_view_carries_positional_args_in_escape_and_fixes() {
+        let now = TimestampMs::new(1_796_800_000_000);
+        let inputs = parameterized_view_inputs(now);
+        let doc = view(
+            &inputs,
+            &ViewFilter {
+                fields: vec![String::from("id"), String::from("body")],
+                ..ViewFilter::default()
+            },
+        )
+        .unwrap();
+        let lay = Layout {
+            width: None,
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let lines = render::view(&doc, &lay);
+        verify_view_both_ways(&doc, &lines, &lay).unwrap();
+        let plain = render::plain(&lines);
+        assert!(
+            plain.contains("telar query decisions c-000001 --json"),
+            "{plain}"
+        );
+        let field_err = view(
+            &inputs,
+            &ViewFilter {
+                fields: vec![String::from("bdy")],
+                ..ViewFilter::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            field_err.fix,
+            "telar query decisions c-000001 --fields body"
+        );
+        let since_err = view(
+            &inputs,
+            &ViewFilter {
+                since: Some(String::from("bad")),
+                ..ViewFilter::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(since_err.fix, "telar query decisions c-000001 --since 1d");
+    }
+
+    #[test]
+    fn leading_dash_positional_puts_options_before_double_dash() {
+        let now = TimestampMs::new(1_796_800_000_000);
+        let mut inputs = parameterized_view_inputs(now);
+        inputs.args = BTreeMap::from([(String::from("case"), String::from("-x"))]);
+        let doc = view(
+            &inputs,
+            &ViewFilter {
+                fields: vec![String::from("id"), String::from("body")],
+                ..ViewFilter::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(doc.escape_cmd(), "telar query decisions --json -- -x");
+        assert_eq!(
+            doc.cmd_with_options(&["--fields", "raw", "--json"]),
+            "telar query decisions --fields raw --json -- -x"
+        );
+        let field_err = view(
+            &inputs,
+            &ViewFilter {
+                fields: vec![String::from("bdy")],
+                ..ViewFilter::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(field_err.fix, "telar query decisions --fields body -- -x");
+        let since_err = view(
+            &inputs,
+            &ViewFilter {
+                since: Some(String::from("bad")),
+                ..ViewFilter::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(since_err.fix, "telar query decisions --since 1d -- -x");
     }
 }

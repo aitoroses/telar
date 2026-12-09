@@ -203,13 +203,13 @@ mod tests {
     }
 
     const READ_INST: &str = concat!(
-        "import { contract, defineAction, defineClass, defineInstallation, defineQuery, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "import { contract, defineAction, defineClass, defineInstallation, defineView, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
         "import { scenario } from \"telar/scenario\";\n",
         "const w = role(\"worker\", { view: \"all\" });\n",
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const row: StandardSchema<unknown> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (value) => ({ value }) } };\n",
-        "const visibleCases = defineQuery({ name: \"visible-cases\", sql: \"SELECT id FROM cases ORDER BY id\", row });\n",
-        "const reqCount = defineQuery({ name: \"req-count\", sql: \"SELECT count(*) AS n FROM facts WHERE kind = 'action-requested'\", row });\n",
+        "const visibleCases = defineView({ name: \"visible-cases\", summary: \"Visible cases\", sql: \"SELECT id FROM cases ORDER BY id\", row, columns: { id: \"case\" }, show: [\"id\"] });\n",
+        "const reqCount = defineView({ name: \"req-count\", summary: \"Request count\", sql: \"SELECT count(*) AS n FROM facts WHERE kind = 'action-requested'\", row, columns: { n: \"id\" }, show: [\"n\"] });\n",
         "const snapOut = contract(\"snap-out\", { cases: t.string(), reqs: t.string() });\n",
         "const snap = defineAction({ id: \"acme/action/snap/1\", input: contract(\"snap-in\", {}), output: snapOut,\n",
         "  run: (_input, powers) => ({ cases: JSON.stringify(powers.read.query(visibleCases, {})), reqs: JSON.stringify(powers.read.query(reqCount, {})) }) });\n",

@@ -1,97 +1,119 @@
-# Queries
+<a id="queries"></a>
+# Queries and views
 
-[Queries](../learn/05-versions-and-queries.md#query) read an [installation](../learn/01-why-telar.md#installation)'s [trail](../learn/01-why-telar.md#trail) (`telar.trail/1`) without mutating it ([ADR 0038](../adr/0038-telar-runs-the-queries-an-installation-declares.md), [ADR 0043](../adr/0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md)). For a walkthrough, see [Declare and test a query](../guides/declare-a-query.md). Run any query from the team's configuration directory:
+[Views](../learn/05-versions-and-queries.md#query) read an [installation](../learn/01-why-telar.md#installation)'s [trail](../learn/01-why-telar.md#trail) (`telar.trail/1`) without mutating it ([ADR 0038](../adr/0038-telar-runs-the-queries-an-installation-declares.md), [ADR 0043](../adr/0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md), [ADR 0066](../adr/0066-each-noun-has-a-list-a-describe-and-a-story-rendered-from-one-versioned-document.md)). For a walkthrough, see [Declare and test a query](../guides/declare-a-query.md). Run or list views from the team's configuration directory:
 
 ```sh
-telar query [--all] [--json] <name> [<arg>...]
+telar query
+telar query <name> --help
+telar query [--all] [--fields <cols>] [--match <text>] [--limit <n>] [--since <dur|date>] [--json] [--no-pager] <name> [<arg>...]
 ```
 
-Every single-instance query prints `{"query":"<name>","rows":[...]}` on stdout (target another registered instance with `-i <instance>` before `query`). With `--all`, `telar query` runs `<name>` read-only across every registered instance, attaching `"instance": "<name>"` to each row and isolating per-instance skips or load faults (`NO_TRAIL`, `UNKNOWN_QUERY`, `INVALID_REGISTRATION`, `TRAIL_ERROR`, `CONFIG_NOT_FOUND`, `CONFIG_ERROR`, `QUERY_FAILED`) into `skipped` without aborting healthy instances; it prints an aligned table, or with `--json` `{"query":"<name>","rows":[...],"skipped":[...]}`. Without `TELAR_SEAT`, a query reads the whole trail as the host. With `TELAR_SEAT` set, a single-instance query reads only that seat's view ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md) D2, D4); see [Multi-instance supervision](host.md#multi-instance-supervision-pause-and-resume) for cross-instance `TELAR_SEAT` rules:
+Bare `telar query` lists every declared view as `NAME  SUMMARY` (or `{"views":[...]}` with `--json`). `telar query <name> --help` prints per-view help built from its `summary`, `args`, `columns` (marking `json` columns as JSON-only), flags, and `examples`. Running `telar query <name>` renders the `telar.view/1` document ([schema](../design/telar.view.v1.schema.json)) as text by default (with `--json` printing `telar.view/1`, or `{"fields":[...],"rows":[...]}` when combined with `--fields`). On a TTY, selecting a `text` column with `--fields` pages tall output unless `--no-pager` is passed. With `--all`, `telar query` runs `<name>` read-only across every registered instance, attaches `"instance": "<name>"`, qualifies `case` columns as `<instance>/<case>`, and records skipped instances in `skipped`. Without `TELAR_SEAT`, a view reads the whole trail as the host. With `TELAR_SEAT` set, a single-instance view reads only that seat's view ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md) D2, D4); see [Multi-instance supervision](host.md#multi-instance-supervision-pause-and-resume) for cross-instance `TELAR_SEAT` rules:
 
 - The SQL runs on an in-memory copy of the trail; the home trail is not attached. The copy holds every `spec_artifacts` row and the facts of the cases in the seat's view, except a `child-ended` fact whose child is out of view and the message facts of messages not delivered or withheld to this seat (the messages `telar show` gives it). It also holds the case-less `seat-bound` and `seat-closed` facts of the seat and of the seats eligible for a case in its view.
 - The read-model tables hold only the cases in the view, and `facts` only their facts. A case out of view reads the same as a case that does not exist.
-- The installation module is loaded from the configuration directory the home records, so a seat can run a query from its own directory.
+- The installation module is loaded from the configuration directory the home records, so a seat can run a view from its own directory.
 
-## Std queries
+<a id="std-queries"></a><a id="case-spend"></a><a id="case-story"></a><a id="cases"></a><a id="casespend"></a><a id="casespendrow"></a><a id="casesrow"></a><a id="casestory"></a><a id="casestoryrow"></a>
+## Std views
 
-<a id="case-spend"></a><a id="case-story"></a><a id="cases"></a><a id="casespend"></a><a id="casespendrow"></a><a id="casesrow"></a><a id="casestory"></a><a id="casestoryrow"></a>
-`telar/std` exports queries that an installation lists in `defineInstallation({ queries })`, like any query it declares. Telar runs only the queries an installation lists, and std queries get nothing a declared query does not. To list cases, use [`telar cases`](cli.md#telar-cases); for a case's history or cost, use [`telar case`](cli.md#telar-case) (`--story` and `cost`).
+`telar/std` exports views that an installation lists in `defineInstallation({ views })`, like any view it declares. Telar runs only the views an installation lists, and std views get nothing a declared view does not. To list cases, use [`telar cases`](cli.md#telar-cases); for a case's history or cost, use [`telar case`](cli.md#telar-case) (`--story` and `cost`).
 
 ```ts
 import { defineInstallation, type Installation } from "telar/spec";
 import { judgmentAccuracy } from "telar/std";
 declare const spec: () => Installation;
 
-export const acme = defineInstallation({ name: "acme", queries: [judgmentAccuracy], spec });
+export const acme = defineInstallation({ name: "acme", views: [judgmentAccuracy], spec });
 ```
 
 ### judgment-accuracy
 
 [`judgmentAccuracy`](std.md#judgmentaccuracy) (`name: "judgment-accuracy"`) queries judgment accuracy as [`JudgmentAccuracyRow`](std-types.md#judgmentaccuracyrow) rows.
 
-## Declaring installation queries
+<a id="declaring-installation-queries"></a>
+## Declaring installation views
 
-Declare custom queries with `defineQuery({ name, args, sql, row })` from `telar/spec` and list them in `defineInstallation({ queries })`:
+Declare custom views with [`defineView`](#defineview) from `telar/spec` and list them in `defineInstallation({ views })`:
 
 - `name`: matches `^[a-z][a-z0-9-]*$` and is unique within the installation.
-- `args` (optional): one entry per argument, in the order the CLI takes them. Each name matches `^[a-z][a-zA-Z0-9]*$`. Each entry is `{ schema, description? }`: `schema` is a Standard Schema v1 that decodes the string a caller gives into a string, a finite number or `null`, and `description` is shown when a call is refused.
-- `sql`: single read-only `SELECT` statement over [Trail](trail.md) (`PRAGMA query_only = ON`). It names each argument as `:<name>`. Telar refuses the query (`INVALID_QUERY`) when the SQL names a parameter that is not a declared argument, or a declared argument that the SQL never names.
-- `row`: Standard Schema v1 decoding each row synchronously (pass an Effect schema through `Schema.toStandardSchemaV1`).
+- `summary`: short non-empty description printed by bare `telar query` and `telar query <name> --help`.
+- `args` (optional): one entry per positional argument (`{ schema, completes?, description? }`). Each name matches `^[a-z][a-zA-Z0-9]*$`.
+- `sql`: single read-only `SELECT` statement over [Trail](trail.md) (`PRAGMA query_only = ON`) naming each argument as `:<name>`.
+- `row`: synchronous Standard Schema v1 decoding each row.
+- `columns`: map assigning every row field one [`ColumnRole`](#columnrole) (`id`, `fact`, `case`, `title`, `text`, `state`, `role`, `enum`, `time`, `duration`, `money`, `count`, `ratio`, `link`, `refs`, `json`, or `{ fact: "<relation>" }`).
+- `show`: 1 to 4 default columns including at least one `title` or `id` column and never a `json` column.
+- `match` (optional): columns searched case-insensitively by `--match`; must name only `title` or `text` columns.
+- `limit` (optional): default row bound (positive integer, defaults to `50`).
+- `empty` (optional): message or [`guide`](spec-core.md#guide) template shown when 0 rows match; every placeholder must name a declared arg.
+- `next` (optional): runnable follow-up commands printed after the list; every `<arg>` placeholder must name a declared arg.
+- `examples` (optional): checked `telar query <name> ...` examples printed in `--help`.
+
+`telar check` admits every declared view via [`admitView`](#admitview), validates every example through the CLI query parser and filter rules, and verifies column-role coverage for SQL output columns and introspectable row schemas; opaque `StandardSchema` row validators that add or rename fields at runtime are verified when rows decode in `telar test` and `telar query` (`MISSING_COLUMN_ROLE`). `telar test` runs the same admission checks (including SQL column-role coverage on zero-row views), executes every declared view on every scenario world and every `TrailProof`, and verifies the text render both ways against `telar.view/1` JSON.
 
 ```ts
-import { defineInstallation, defineQuery, type Installation, type QueryRowSchema, type StandardSchema } from "telar/spec";
+import { defineInstallation, defineView, guide, type Installation, type StandardSchema, type ViewRowSchema } from "telar/spec";
 declare const nonEmpty: StandardSchema<string>;
-declare const countRow: QueryRowSchema<{ readonly n: number }>;
+declare const countRow: ViewRowSchema<{ readonly kind: string; readonly n: number }>;
 declare const spec: () => Installation;
 
-const factsOf = defineQuery({
+const factsOf = defineView({
   name: "facts-of",
+  summary: "Count facts of one kind",
   args: {
     kind: {
       schema: nonEmpty,
       description: "a fact kind, such as case-opened",
     },
   },
-  sql: "SELECT COUNT(*) AS n FROM facts WHERE kind = :kind",
+  sql: "SELECT :kind AS kind, COUNT(*) AS n FROM facts WHERE kind = :kind",
   row: countRow,
+  columns: { kind: "id", n: "count" },
+  show: ["kind", "n"],
+  empty: guide`no facts of ${"kind"} yet`,
+  next: ["telar cases --all"],
+  examples: ["telar query facts-of case-opened"],
 });
 
-export const demo = defineInstallation({ name: "demo", spec, queries: [factsOf] });
+export const demo = defineInstallation({ name: "demo", spec, views: [factsOf] });
 ```
 
-`telar query facts-of case-opened` runs it. A wrong call is refused with the query's call shape in `fix`, `telar query facts-of <kind> (<kind>: a fact kind, such as case-opened)`, and `telar query <unknown>` lists every declared query that way.
-
-In TypeScript, `bindQuery(query, { kind: "case-opened" })` decodes the arguments the same way and returns the SQL and its named parameters, or the issues, each with the argument's path.
+In TypeScript, [`bindView`](#bindview) decodes arguments synchronously into bound SQL and parameters, and [`decodeViewRows`](#decodeviewrows) validates rows and verifies every row key has a declared column role.
 
 ## The contract
 
-`checkQuery(query, fixture)` from `telar/contract` returns the violations of the query contract, empty when it holds. std runs it on `judgmentAccuracy`. Run it in your installation's tests against each query you declare. `select` runs one statement on a trail you build, so the suite needs no runtime of its own. Back it with `node:sqlite`, which refuses a named parameter the SQL does not name.
+[`checkView`](contract.md#checkview) from `telar/contract` checks §16.1 admission, argument binding, SQL parameter parity, row decoding, column role coverage, and determinism. Run it in your installation's unit tests against each view you declare, backed by `node:sqlite`.
 
 ```ts
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { checkQuery } from "telar/contract";
-import { defineQuery, type QueryRowSchema, type StandardSchema } from "telar/spec";
+import { checkView } from "telar/contract";
+import { defineView, type StandardSchema, type ViewRowSchema } from "telar/spec";
 
 const nonEmpty: StandardSchema<string> = {
   "~standard": { version: 1, vendor: "demo", validate: (v) => (typeof v === "string" && v.length > 0 ? { value: v } : { issues: [{ message: "non-empty" }] }) },
 };
-const countRow: QueryRowSchema<{ readonly n: number }> = {
-  "~standard": { version: 1, vendor: "demo", validate: (v) => { const n: unknown = typeof v === "object" && v !== null ? Reflect.get(v, "n") : undefined; return typeof n === "number" ? { value: { n } } : { issues: [{ path: ["n"], message: "number" }] }; } },
+const countRow: ViewRowSchema<{ readonly kind: string; readonly n: number }> = {
+  "~standard": { version: 1, vendor: "demo", validate: (v) => { const kind: unknown = typeof v === "object" && v !== null ? Reflect.get(v, "kind") : undefined; const n: unknown = typeof v === "object" && v !== null ? Reflect.get(v, "n") : undefined; return typeof kind === "string" && typeof n === "number" ? { value: { kind, n } } : { issues: [{ path: ["n"], message: "expected kind and n" }] }; } },
 };
-const factsOf = defineQuery({
+const factsOf = defineView({
   name: "facts-of",
+  summary: "Count facts of one kind",
   args: { kind: { schema: nonEmpty, description: "a fact kind, such as case-opened" } },
-  sql: "SELECT COUNT(*) AS n FROM facts WHERE kind = :kind",
+  sql: "SELECT :kind AS kind, COUNT(*) AS n FROM facts WHERE kind = :kind",
   row: countRow,
+  columns: { kind: "id", n: "count" },
+  show: ["kind", "n"],
+  examples: ["telar query facts-of case-opened"],
 });
 
 const db = new DatabaseSync(":memory:");
 db.exec("CREATE TABLE facts (kind TEXT); INSERT INTO facts VALUES ('case-opened');");
-assert.deepEqual(checkQuery(factsOf, {
+assert.deepEqual(checkView(factsOf, {
   select: (sql, params) => db.prepare(sql).all(params),
   args: { kind: "case-opened" },
-  rows: [{ n: 1 }],
+  rows: [{ kind: "case-opened", n: 1 }],
   invalidArgs: [{ args: { kind: "" }, path: ["kind"] }],
 }), []);
 ```
@@ -99,14 +121,15 @@ assert.deepEqual(checkQuery(factsOf, {
 | Rule | Holds when |
 |---|---|
 | `name` | the name matches `^[a-z][a-z0-9-]*$` |
+| `admit` | every §16.1 admission rule passes (`summary`, `columns`, `show`, `match`, `limit`, `empty`, `next`, `examples`) |
 | `args` | the fixture's args bind; each `invalidArgs` entry, a missing argument and an extra one are refused at their path |
 | `params` | the SQL names exactly the declared arguments as `:<name>` |
-| `rows` | the rows decode with `row` and equal `fixture.rows`, which is not empty |
+| `rows` | the rows decode with `row`, every row field has a column role, and decoded rows equal `fixture.rows` (non-empty) |
 | `pure` | two runs with the same args return the same rows |
 
 ## The read model
 
-A query reads the engine's read model as three read-only tables beside the trail's `facts` and `spec_artifacts`. They are not stored facts: telar fills them from a replay of the trail when the query's SQL names one of them, so a query that does not name them pays nothing for them. telar fills them through the reader's `ReadScope`: every case for the host, and only the cases in the seat's view under `TELAR_SEAT`, so a case out of view stays absent ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md) D2). `cases` and `debts` mirror the `case` and `debt` shapes of `telar.show/1` ([schema](../design/telar.show.v1.schema.json)).
+A view reads the engine's read model as three read-only tables beside the trail's `facts` and `spec_artifacts`. They are not stored facts: telar fills them from a replay of the trail when the SQL names one of them, so a view that does not name them pays nothing for them. telar fills them through the reader's `ReadScope`: every case for the host, and only the cases in the seat's view under `TELAR_SEAT`, so a case out of view stays absent ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md) D2). `cases` and `debts` mirror the `case` and `debt` shapes of `telar.show/1` ([schema](../design/telar.show.v1.schema.json)).
 
 | Table | Column | Meaning |
 | --- | --- | --- |
@@ -137,99 +160,159 @@ GROUP BY c.id
 | Code | When |
 | --- | --- |
 | `NO_TRAIL` | `trail.sqlite` does not exist yet |
-| `UNKNOWN_QUERY` | The installation does not list the query. `fix` lists the queries it lists, with their arguments |
-| `INVALID_QUERY_ARGS` | Wrong number of arguments, or an argument its schema refuses. `fix` gives the query's call shape |
+| `UNKNOWN_QUERY` | The installation does not list the view. `fix` suggests a declared view |
+| `INVALID_QUERY_ARGS` | Wrong number of arguments, or an argument its schema refuses. `fix` gives the view's call shape |
 | `INVALID_QUERY` | The SQL's `:<name>` parameters differ from the declared arguments |
-| `QUERY_FAILED` | SQL error, write attempt, replay error, or row decode error |
+| `INVALID_VIEW` | A view fails §16.1 admission (`show`, `match`, `empty`, `next`, `examples`, or column roles) |
+| `MISSING_COLUMN_ROLE` | `telar check`, `telar test`, or row decoding sees a SQL or decoded row field with no role in `columns` |
+| `UNKNOWN_FIELD` | `--fields` names a column the view does not declare (with a did-you-mean suggestion) |
+| `JSON_ONLY_COLUMN` | `--fields` selects a `json`-role column in text mode (pass `--json`) |
+| `NO_MATCH_COLUMNS` | `--match` is passed on a view that declares no `match` columns |
+| `NO_TIME_COLUMN` | `--since` is passed on a view with no `time`-role column |
+| `INVALID_SINCE` | `--since` cannot be parsed as a duration or ISO-8601 UTC date/timestamp |
+| `QUERY_FAILED` | SQL error, write attempt, replay error, missing column role, or row decode error |
 
 ## API entries
 
-### `QueryError`
+<a id="queryerror"></a><a id="bindquery"></a><a id="decodequeryrows"></a><a id="definequery"></a><a id="noqueryargs"></a><a id="query"></a><a id="queryarg"></a><a id="queryarginput"></a><a id="queryargs"></a><a id="querybinding"></a><a id="queryparam"></a><a id="queryrowissue"></a><a id="queryrowissuepath"></a><a id="queryrowresult"></a><a id="queryrowschema"></a>
+### `ViewError`
 ```ts
-import { QueryError } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: [Eq<ConstructorParameters<typeof QueryError>, [code: string, message: string]>, Eq<Flat<QueryError>, Flat<Omit<Error, "name"> & { readonly name: string; readonly code: string }>>] = [true, true];
+import { ViewError } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: [Eq<ConstructorParameters<typeof ViewError>, [code: string, message: string]>, Eq<Flat<ViewError>, Flat<Omit<Error, "name"> & { readonly name: string; readonly code: string }>>] = [true, true];
 ```
-Typed refusal (`name: "QueryError"`) thrown by [`defineQuery`](#definequery) (`INVALID_QUERY`) or [`decodeQueryRows`](#decodequeryrows) (`ROW_DECODE_ERROR`). See [Query](../learn/05-versions-and-queries.md#query).
+Typed refusal (`name: "ViewError"`) thrown by [`defineView`](#defineview) (`INVALID_VIEW`) or [`decodeViewRows`](#decodeviewrows) (`ROW_DECODE_ERROR`, `MISSING_COLUMN_ROLE`). See [Query](../learn/05-versions-and-queries.md#query).
 
-### `bindQuery`
+### `admitView`
 ```ts
-import { bindQuery, type Query, type QueryArgInput, type QueryArgs, type QueryBinding } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof bindQuery, <A extends QueryArgs>(query: Query<unknown, A>, input: QueryArgInput<A>) => QueryBinding> = true;
+import { admitView, type View, type ViewProblem } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof admitView, (view: View) => readonly ViewProblem[]> = true;
 ```
-Validates string caller arguments against `query.args` schemas synchronously and returns `{ ok: true, sql, params }` or `{ ok: false, issues }`. See [Query](../learn/05-versions-and-queries.md#query).
+Checks a [`View`](#view) against every §16.1 admission rule (`name`, `summary`, `args`, `sql`, `columns`, `show`, `match`, `limit`, `empty`, `next`, `examples`) and returns all [`ViewProblem`](#viewproblem) violations. See [Query](../learn/05-versions-and-queries.md#query).
 
-### `decodeQueryRows`
+### `bindView`
 ```ts
-import { decodeQueryRows, type Query } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof decodeQueryRows, <Row>(query: Query<Row>, rows: unknown) => readonly Row[]> = true;
+import { bindView, type View, type ViewArgInput, type ViewArgs, type ViewBinding } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof bindView, <A extends ViewArgs>(view: View<unknown, A>, input: ViewArgInput<A>) => ViewBinding> = true;
 ```
-Decodes a raw SQLite row array through `query.row` synchronously, throwing [`QueryError`](#queryerror) (`ROW_DECODE_ERROR`) on invalid or async rows. See [Query](../learn/05-versions-and-queries.md#query).
+Validates string caller arguments against `view.args` schemas synchronously and returns `{ ok: true, sql, params }` or `{ ok: false, issues }`. See [Query](../learn/05-versions-and-queries.md#query).
 
-### `defineQuery`
+### `decodeViewRows`
 ```ts
-import { defineQuery, type NoQueryArgs, type Query, type QueryArgs, type QueryRowSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof defineQuery, { <Row>(query: { readonly name: string; readonly sql: string; readonly row: QueryRowSchema<Row> }): Query<Row, NoQueryArgs>; <Row, A extends QueryArgs>(query: { readonly name: string; readonly sql: string; readonly row: QueryRowSchema<Row> } & { readonly args: A }): Query<Row, A> }> = true;
+import { decodeViewRows, type View } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof decodeViewRows, <Row>(view: View<Row>, rows: unknown) => readonly Row[]> = true;
 ```
-Declares a frozen read-only [`Query`](#query) over the trail; throws [`QueryError`](#queryerror) (`INVALID_QUERY`) on an invalid name, invalid argument name, or empty SQL. See [Query](../learn/05-versions-and-queries.md#query).
+Decodes a raw SQLite row array through `view.row` synchronously and verifies every decoded row field has a role in `view.columns`, throwing [`ViewError`](#viewerror) (`ROW_DECODE_ERROR` or `MISSING_COLUMN_ROLE`) on failure. See [Query](../learn/05-versions-and-queries.md#query).
 
-### `NoQueryArgs`
+### `defineView`
 ```ts
-import type { NoQueryArgs } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<NoQueryArgs, Readonly<Record<string, never>>> = true;
+import { defineView, type ColumnRole, type Guide, type NoViewArgs, type View, type ViewArgs, type ViewRowSchema } from "telar/spec";
+defineView satisfies {
+  <Row>(view: { readonly name: string; readonly summary: string; readonly sql: string; readonly row: ViewRowSchema<Row>; readonly columns: Readonly<Record<string, ColumnRole>>; readonly show: readonly string[]; readonly match?: readonly string[]; readonly limit?: number; readonly empty?: Guide | string; readonly next?: readonly string[]; readonly examples?: readonly string[] }): View<Row, NoViewArgs>;
+  <Row, A extends ViewArgs>(view: { readonly name: string; readonly summary: string; readonly args: A; readonly sql: string; readonly row: ViewRowSchema<Row>; readonly columns: Readonly<Record<string, ColumnRole>>; readonly show: readonly string[]; readonly match?: readonly string[]; readonly limit?: number; readonly empty?: Guide | string; readonly next?: readonly string[]; readonly examples?: readonly string[] }): View<Row, A>;
+};
 ```
-Empty argument map type for a [`Query`](#query) that takes no positional CLI arguments. See [Query](../learn/05-versions-and-queries.md#query).
+Declares a frozen read-only [`View`](#view) over the trail with column roles, default `show` columns, optional `match`, `limit` (default 50), `empty`, `next`, and `examples`. See [Query](../learn/05-versions-and-queries.md#query).
 
-### `Query`
+### `viewMeta`
 ```ts
-import type { Query, QueryArg, QueryRowSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<Query<number, { readonly k: QueryArg<string> }>, { readonly name: string; readonly args: { readonly k: QueryArg<string> }; readonly sql: string; readonly row: QueryRowSchema<number> }> = true;
+import { viewMeta, type View, type ViewMeta } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof viewMeta, (view: View) => ViewMeta> = true;
 ```
-Declared query shape holding `name`, `args`, read-only `SELECT` `sql`, and `row` validator. See [Query](../learn/05-versions-and-queries.md#query).
+Extracts the serializable [`ViewMeta`](#viewmeta-1) description (name, summary, ordered args, column roles, show, match, limit, empty, next, examples) exposed by `install:views`. See [Query](../learn/05-versions-and-queries.md#query).
 
-### `QueryArg`
+### `ColumnRelation`
 ```ts
-import type { QueryArg, StandardSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<QueryArg<string>, { readonly schema: StandardSchema<string>; readonly description?: string }> = true;
+import type { ColumnRelation } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ColumnRelation, { readonly fact: string }> = true;
 ```
-Single query argument declaration pairing a synchronous `StandardSchema` (decoding string input to [`QueryParam`](#queryparam)) with an optional usage `description`. See [Query](../learn/05-versions-and-queries.md#query).
+Fact-relation column role (`{ fact: "<label>" }`, such as `{ fact: "replaces" }`) rendered as a prefix on the row's `title` column. See [Query](../learn/05-versions-and-queries.md#query).
 
-### `QueryArgInput`
+### `ColumnRole`
 ```ts
-import type { QueryArg, QueryArgInput } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<QueryArgInput<{ readonly k: QueryArg<string> }>, { readonly k: string }> = true;
+import type { ColumnRelation, ColumnRole, ScalarColumnRole } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ColumnRole, ScalarColumnRole | ColumnRelation> = true;
 ```
-String-valued input map passed to [`bindQuery`](#bindquery) or `powers.read.query`, keyed by the query's declared arguments. See [Query](../learn/05-versions-and-queries.md#query).
+Union of [`ScalarColumnRole`](#scalarcolumnrole) and [`ColumnRelation`](#columnrelation) describing how telar renders and validates a view column. See [Query](../learn/05-versions-and-queries.md#query).
 
-### `QueryArgs`
+### `NoViewArgs`
 ```ts
-import type { QueryArg, QueryArgs } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<QueryArgs, Readonly<Record<string, QueryArg>>> = true;
+import type { NoViewArgs } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<NoViewArgs, Readonly<Record<string, never>>> = true;
 ```
-Readonly map of argument names to [`QueryArg`](#queryarg) declarations. See [Query](../learn/05-versions-and-queries.md#query).
+Empty argument map type for a [`View`](#view) that takes no positional CLI arguments. See [Query](../learn/05-versions-and-queries.md#query).
 
-### `QueryBinding`
+### `ScalarColumnRole`
 ```ts
-import type { QueryBinding, QueryParam, QueryRowIssue } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<QueryBinding, { readonly ok: true; readonly sql: string; readonly params: Readonly<Record<string, QueryParam>> } | { readonly ok: false; readonly issues: readonly QueryRowIssue[] }> = true;
+import type { ScalarColumnRole } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ScalarColumnRole, "id" | "fact" | "case" | "title" | "text" | "state" | "role" | "enum" | "time" | "duration" | "money" | "count" | "ratio" | "link" | "refs" | "json"> = true;
 ```
-Discriminated result returned by [`bindQuery`](#bindquery) carrying either bound `sql` and `params` or validation `issues`. See [Query](../learn/05-versions-and-queries.md#query).
+The sixteen built-in scalar column roles telar renders generically in `telar.view/1` views. See [Query](../learn/05-versions-and-queries.md#query).
 
-### `QueryParam`
+### `View`
 ```ts
-import type { QueryParam } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<QueryParam, string | number | null> = true;
+import type { ColumnRole, View, ViewArg, ViewRowSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<View<number, { readonly k: ViewArg<string> }>, { readonly name: string; readonly summary: string; readonly args: { readonly k: ViewArg<string> }; readonly sql: string; readonly row: ViewRowSchema<number>; readonly columns: Readonly<Record<string, ColumnRole>>; readonly show: readonly string[]; readonly match: readonly string[]; readonly limit: number; readonly empty?: string; readonly next: readonly string[]; readonly examples: readonly string[] }> = true;
 ```
-SQLite-bindable parameter scalar (`string | number | null`, finite numbers only) produced by decoding a [`QueryArg`](#queryarg). See [Query](../learn/05-versions-and-queries.md#query).
+Declared view shape holding `name`, `summary`, `args`, read-only `SELECT` `sql`, `row` validator, `columns` role map, `show`, `match`, `limit`, `empty`, `next`, and `examples`. See [Query](../learn/05-versions-and-queries.md#query).
 
-### `QueryRowIssue`
+### `ViewArg`
 ```ts
-import type { QueryRowIssue, QueryRowIssuePath } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<QueryRowIssue, { readonly message: string; readonly path?: QueryRowIssuePath | undefined }> = true;
+import type { StandardSchema, ViewArg, ViewCompletes } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ViewArg<string>, { readonly schema: StandardSchema<string>; readonly completes?: ViewCompletes; readonly description?: string }> = true;
 ```
-Single argument or row decoding failure entry with `message` and optional [`QueryRowIssuePath`](#queryrowissuepath). See [Query](../learn/05-versions-and-queries.md#query).
+Single view argument declaration pairing a synchronous `StandardSchema` (decoding string input to [`ViewParam`](#viewparam)) with optional [`ViewCompletes`](#viewcompletes) and usage `description`. See [Query](../learn/05-versions-and-queries.md#query).
 
-### `QueryRowIssuePath`
+### `ViewArgInput`
 ```ts
-import type { QueryRowIssuePath } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<QueryRowIssuePath, readonly (PropertyKey | { readonly key: PropertyKey })[]> = true;
+import type { ViewArg, ViewArgInput } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ViewArgInput<{ readonly k: ViewArg<string> }>, { readonly k: string }> = true;
 ```
-Standard Schema v1 issue path array attached to a [`QueryRowIssue`](#queryrowissue). See [Query](../learn/05-versions-and-queries.md#query).
+String-valued input map passed to [`bindView`](#bindview) or `powers.read.query`, keyed by the view's declared arguments. See [Query](../learn/05-versions-and-queries.md#query).
 
-### `QueryRowResult`
+### `ViewArgs`
 ```ts
-import type { QueryRowIssue, QueryRowResult } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<QueryRowResult<number>, { readonly value: number; readonly issues?: undefined } | { readonly issues: readonly QueryRowIssue[] }> = true;
+import type { ViewArg, ViewArgs } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ViewArgs, Readonly<Record<string, ViewArg>>> = true;
 ```
-Validation result returned by [`QueryRowSchema`](#queryrowschema)'s `validate` function. See [Query](../learn/05-versions-and-queries.md#query).
+Readonly map of argument names to [`ViewArg`](#viewarg) declarations. See [Query](../learn/05-versions-and-queries.md#query).
 
-### `QueryRowSchema`
+### `ViewBinding`
 ```ts
-import type { QueryRowResult, QueryRowSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<QueryRowSchema<number>, { readonly "~standard": { readonly version: 1; readonly vendor: string; readonly validate: (value: unknown) => QueryRowResult<number> | PromiseLike<QueryRowResult<number>> } }> = true;
+import type { ViewBinding, ViewParam, ViewRowIssue } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ViewBinding, { readonly ok: true; readonly sql: string; readonly params: Readonly<Record<string, ViewParam>> } | { readonly ok: false; readonly issues: readonly ViewRowIssue[] }> = true;
 ```
-Standard Schema v1 validator interface used to decode each SQLite row returned by a [`Query`](#query). See [Query](../learn/05-versions-and-queries.md#query).
+Discriminated result returned by [`bindView`](#bindview) carrying either bound `sql` and `params` or validation `issues`. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `ViewCompletes`
+```ts
+import type { ViewCompletes } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ViewCompletes, "case" | "seat" | "role" | "fact" | readonly string[]> = true;
+```
+Completion source declared on a [`ViewArg`](#viewarg): one of `"case"`, `"seat"`, `"role"`, `"fact"`, or a static list of allowed enum values. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `ViewMeta`
+```ts
+import type { ColumnRole, ViewCompletes, ViewMeta } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ViewMeta, { readonly name: string; readonly summary: string; readonly args: readonly { readonly name: string; readonly completes?: ViewCompletes; readonly description?: string }[]; readonly columns: Readonly<Record<string, ColumnRole>>; readonly show: readonly string[]; readonly match: readonly string[]; readonly limit: number; readonly empty?: string; readonly next: readonly string[]; readonly examples: readonly string[] }> = true;
+```
+Serializable metadata for a declared [`View`](#view), returned by [`viewMeta`](#viewmeta) and `install:views`. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `ViewParam`
+```ts
+import type { ViewParam } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ViewParam, string | number | null> = true;
+```
+SQLite-bindable parameter scalar (`string | number | null`, finite numbers only) produced by decoding a [`ViewArg`](#viewarg). See [Query](../learn/05-versions-and-queries.md#query).
+
+### `ViewProblem`
+```ts
+import type { ViewProblem } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ViewProblem, { readonly path: string; readonly message: string; readonly fix: string }> = true;
+```
+Admission violation returned by [`admitView`](#admitview), carrying the failing `path`, `message`, and `fix`. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `ViewRowIssue`
+```ts
+import type { ViewRowIssue, ViewRowIssuePath } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ViewRowIssue, { readonly message: string; readonly path?: ViewRowIssuePath | undefined }> = true;
+```
+Single argument or row decoding failure entry with `message` and optional [`ViewRowIssuePath`](#viewrowissuepath). See [Query](../learn/05-versions-and-queries.md#query).
+
+### `ViewRowIssuePath`
+```ts
+import type { ViewRowIssuePath } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ViewRowIssuePath, readonly (PropertyKey | { readonly key: PropertyKey })[]> = true;
+```
+Standard Schema v1 issue path array attached to a [`ViewRowIssue`](#viewrowissue). See [Query](../learn/05-versions-and-queries.md#query).
+
+### `ViewRowResult`
+```ts
+import type { ViewRowIssue, ViewRowResult } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ViewRowResult<number>, { readonly value: number; readonly issues?: undefined } | { readonly issues: readonly ViewRowIssue[] }> = true;
+```
+Validation result returned by [`ViewRowSchema`](#viewrowschema)'s `validate` function. See [Query](../learn/05-versions-and-queries.md#query).
+
+### `ViewRowSchema`
+```ts
+import type { ViewRowResult, ViewRowSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ViewRowSchema<number>, { readonly "~standard": { readonly version: 1; readonly vendor: string; readonly validate: (value: unknown) => ViewRowResult<number> | PromiseLike<ViewRowResult<number>> } }> = true;
+```
+Standard Schema v1 validator interface used to decode each SQLite row returned by a [`View`](#view). See [Query](../learn/05-versions-and-queries.md#query).
