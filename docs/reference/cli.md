@@ -295,10 +295,12 @@ Refuses with `NOT_FOUND`, `AMBIGUOUS_CASE`, `UNKNOWN_FIELD`, `NO_TRAIL`, `TRAIL_
 ### `telar query`
 
 ```sh
-telar query [--all] [--json] <name> [<arg>...]
+telar query
+telar query <name> --help
+telar query [--all] [--fields <cols>] [--match <text>] [--limit <n>] [--since <dur|date>] [--json] [--no-pager] <name> [<arg>...]
 ```
 
-Runs a declared read-only SQL query `<name>` with positional `<arg>` values against the trail and read model. Output formats, `--all` / `--json` handling, `TELAR_SEAT` view filtering, and query refusal codes live in [Queries](queries.md) and [Refusal codes](queries.md#refusal-codes). Instance resolution and seat-guard refusals (`NO_INSTANCE`, `NO_CONFIG`, `SEAT_VIEW_REFUSED`, `HOME_ERROR`) follow [Multi-instance supervision, pause and resume](host.md#multi-instance-supervision-pause-and-resume). See [Trail](../learn/01-why-telar.md#trail) and [View](../learn/03-roles-seats-and-views.md#view).
+Lists declared views (with no `<name>`), prints per-view help (`<name> --help`), or runs a declared read-only SQL view `<name>` with positional `<arg>` values against the trail and read model. Renders `telar.view/1` ([schema](../design/telar.view.v1.schema.json)) text by default and JSON with `--json`. Column roles, filters, paging, `--all` handling, `TELAR_SEAT` view filtering, and refusal codes live in [Queries and views](queries.md) and [Refusal codes](queries.md#refusal-codes). Instance resolution and seat-guard refusals (`NO_INSTANCE`, `NO_CONFIG`, `SEAT_VIEW_REFUSED`, `HOME_ERROR`) follow [Multi-instance supervision, pause and resume](host.md#multi-instance-supervision-pause-and-resume). See [Trail](../learn/01-why-telar.md#trail) and [View](../learn/03-roles-seats-and-views.md#view).
 
 ## Seat acts
 

@@ -21,10 +21,14 @@ mod tests {
 
     impl Team {
         fn new() -> Self {
-            Self::proving("[]")
+            Self::with_views("[]", EXTRA_VIEWS)
         }
 
         fn proving(proofs: &str) -> Self {
+            Self::with_views(proofs, "")
+        }
+
+        fn with_views(proofs: &str, extra_views: &str) -> Self {
             let root = scratch("telar-query").unwrap();
             let dir = root.join("team");
             let data = root.join("xdg-data");
@@ -34,7 +38,8 @@ mod tests {
             let module = INSTALLATION
                 .replace("__SPEC__", &scenario["spec"].to_string())
                 .replace("__SCENARIO__", &scenario.to_string())
-                .replace("__PROOFS__", proofs);
+                .replace("__PROOFS__", proofs)
+                .replace("__EXTRA_VIEWS__", extra_views);
             fs::write(dir.join("installation.js"), module).unwrap();
             let team = Self {
                 dir,
@@ -63,15 +68,22 @@ mod tests {
         }
 
         fn show_args(&self, args: &[&str]) -> (i32, Value) {
-            let out = self.telar().arg("query").args(args).output().unwrap();
+            let out = self
+                .telar()
+                .arg("query")
+                .args(args)
+                .arg("--json")
+                .output()
+                .unwrap();
             let text = String::from_utf8_lossy(&out.stdout);
-            let parsed = if out.status.success() {
-                serde_json::from_str(text.trim())
-                    .unwrap_or_else(|err| panic!("show {args:?}: {err}: {text}"))
+            let parsed: Value = serde_json::from_str(text.trim())
+                .unwrap_or_else(|err| panic!("show {args:?}: {err}: {text}"));
+            let val = if out.status.success() {
+                parsed
             } else {
-                parse_refusal(&out.stdout)
+                parsed["error"].clone()
             };
-            (out.status.code().unwrap(), parsed)
+            (out.status.code().unwrap(), val)
         }
 
         fn show(&self, query: &str) -> (i32, Value) {
@@ -85,7 +97,14 @@ mod tests {
         }
     }
 
-    const INSTALLATION: &str = r#"import { defineInstallation, defineQuery } from "telar/spec";
+    const EXTRA_VIEWS: &str = r#",
+    defineView({ name: "renamed", summary: "Renamed row", sql: "SELECT 1 AS n", row: never, columns: { n: "id" }, show: ["n"] }),
+    defineView({ name: "deletes", summary: "Deletes facts", sql: "DELETE FROM facts", row: any, columns: { n: "id" }, show: ["n"] }),
+    defineView({ name: "two-statements", summary: "Two statements", sql: "SELECT 1; DELETE FROM facts", row: any, columns: { n: "id" }, show: ["n"] }),
+    defineView({ name: "undeclared-param", summary: "Undeclared param", sql: "SELECT :x AS n", row: any, columns: { n: "id" }, show: ["n"] }),
+    defineView({ name: "unused-arg", summary: "Unused arg", args: { kind: { schema: kind } }, sql: "SELECT 1 AS n", row: any, columns: { n: "id" }, show: ["n"] })"#;
+
+    const INSTALLATION: &str = r#"import { defineInstallation, defineView } from "telar/spec";
 import { judgmentAccuracy } from "telar/std";
 
 const any = { "~standard": { version: 1, vendor: "test", validate: (value) => ({ value }) } };
@@ -107,33 +126,41 @@ const never = {
   },
 };
 
-const factsOf = defineQuery({
+const factsOf = defineView({
   name: "facts-of",
+  summary: "Count facts by kind",
   args: { kind: { schema: kind, description: "a fact kind, such as case-opened" } },
   sql: "SELECT COUNT(*) AS n FROM facts WHERE kind = :kind AND :kind <> ''",
   row: any,
+  columns: { n: "id" },
+  show: ["n"],
 });
-const undeclared = defineQuery({ name: "undeclared", sql: "SELECT 1 AS n", row: any });
-const model = defineQuery({
+const undeclared = defineView({
+  name: "undeclared",
+  summary: "Undeclared",
+  sql: "SELECT 1 AS n",
+  row: any,
+  columns: { n: "id" },
+  show: ["n"],
+});
+const model = defineView({
   name: "model",
+  summary: "Read model check",
   sql: "SELECT (SELECT COUNT(*) FROM cases) AS cases, (SELECT now_ms FROM clock) - (SELECT MAX(at_ms) FROM facts) AS lag",
   row: any,
+  columns: { cases: "id", lag: "count" },
+  show: ["cases", "lag"],
 });
 
 export const acme = defineInstallation({
   name: "acme",
   spec: () => (__SPEC__),
   test: () => [{ scenario: __SCENARIO__, proofs: __PROOFS__ }],
-  queries: [
+  views: [
     judgmentAccuracy,
-    defineQuery({ name: "renamed", sql: "SELECT 1 AS n", row: never }),
-    defineQuery({ name: "deletes", sql: "DELETE FROM facts", row: any }),
-    defineQuery({ name: "two-statements", sql: "SELECT 1; DELETE FROM facts", row: any }),
-    defineQuery({ name: "fact-count", sql: "SELECT COUNT(*) AS n FROM facts", row: any }),
+    defineView({ name: "fact-count", summary: "Fact count", sql: "SELECT COUNT(*) AS n FROM facts", row: any, columns: { n: "id" }, show: ["n"] }),
     factsOf,
-    model,
-    defineQuery({ name: "undeclared-param", sql: "SELECT :x AS n", row: any }),
-    defineQuery({ name: "unused-arg", args: { kind: { schema: kind } }, sql: "SELECT 1 AS n", row: any }),
+    model__EXTRA_VIEWS__
   ],
 });
 export const declare = acme.declare;
@@ -155,7 +182,8 @@ export const call = acme.call;
 
         let (code, out) = team.show("judgment-accuracy");
         assert_eq!(code, 0, "{out}");
-        assert_eq!(out["query"], "judgment-accuracy");
+        assert_eq!(out["format"], "telar.view/1");
+        assert_eq!(out["view"], "judgment-accuracy");
         let row = |rung, labelled, correct, unlabelled, accuracy| {
             json!({ "question": "release-ready", "questionVersion": "1", "rung": rung,
                     "labelled": labelled, "correct": correct, "unlabelled": unlabelled,
@@ -178,7 +206,7 @@ export const call = acme.call;
             unlisted["fix"]
                 .as_str()
                 .unwrap()
-                .contains("defineInstallation({ queries })"),
+                .contains("defineInstallation({ views })"),
             "{unlisted}"
         );
         let unknown = team.refused("no-such-query");
@@ -202,7 +230,7 @@ export const call = acme.call;
 
         let (code, opened) = team.show_args(&["facts-of", "case-opened"]);
         assert_eq!(code, 0, "{opened}");
-        assert_eq!(opened["query"], "facts-of");
+        assert_eq!(opened["view"], "facts-of");
         assert_ne!(opened["rows"][0]["n"], json!(0), "{opened}");
         let (_, none) = team.show_args(&["facts-of", "no-such-kind"]);
         assert_eq!(none["rows"], json!([{ "n": 0 }]));
@@ -249,7 +277,7 @@ export const call = acme.call;
     #[test]
     fn a_trail_proof_runs_its_declared_query_with_args_and_compares_decoded_rows() {
         let proved = Team::proving(
-            r#"[{ query: factsOf, args: { kind: "case-opened" }, rows: [{ n: 7 }] }]"#,
+            r#"[{ view: factsOf, args: { kind: "case-opened" }, rows: [{ n: 7 }] }]"#,
         );
         let (code, out, err) = telar_test(&proved);
         assert_eq!(code, 0, "{out}{err}");
@@ -257,13 +285,13 @@ export const call = acme.call;
         assert!(out.contains("): facts-of"), "{out}");
 
         let wrong = Team::proving(
-            r#"[{ query: factsOf, args: { kind: "case-opened" }, rows: [{ n: 6 }] }]"#,
+            r#"[{ view: factsOf, args: { kind: "case-opened" }, rows: [{ n: 6 }] }]"#,
         );
         let (code, _, err) = telar_test(&wrong);
         assert_eq!(code, 1);
         assert!(err.contains("proof facts-of: rows differ"), "{err}");
 
-        let unbound = Team::proving(r#"[{ query: factsOf, args: { kind: "" }, rows: [] }]"#);
+        let unbound = Team::proving(r#"[{ view: factsOf, args: { kind: "" }, rows: [] }]"#);
         let (code, out, _) = telar_test(&unbound);
         assert_eq!(code, 1);
         assert!(
@@ -271,15 +299,15 @@ export const call = acme.call;
             "{out}"
         );
 
-        let read_model = Team::proving("[{ query: model, rows: [{ cases: 7, lag: 0 }] }]");
+        let read_model = Team::proving("[{ view: model, rows: [{ cases: 7, lag: 0 }] }]");
         let (code, out, err) = telar_test(&read_model);
         assert_eq!(code, 0, "{out}{err}");
 
-        let not_listed = Team::proving("[{ query: undeclared, rows: [{ n: 1 }] }]");
+        let not_listed = Team::proving("[{ view: undeclared, rows: [{ n: 1 }] }]");
         let (code, out, _) = telar_test(&not_listed);
         assert_eq!(code, 1);
         assert!(
-            out.contains("proof query undeclared is not declared"),
+            out.contains("proof view undeclared is not declared"),
             "{out}"
         );
     }
@@ -287,14 +315,14 @@ export const call = acme.call;
     const SHOW_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/show");
 
     const READ_MODEL_QUERIES: &str = r#"const any = { "~standard": { version: 1, vendor: "test", validate: (value) => ({ value }) } };
-const queries = [
-  defineQuery({ name: "model-cases", sql: "SELECT id AS \"case\", protocol, state, phase, parent FROM cases ORDER BY id", row: any }),
-  defineQuery({ name: "model-waiting", sql: "SELECT case_id AS \"case\", json_group_array(role) AS roles FROM (SELECT DISTINCT case_id, role FROM debts WHERE waiting ORDER BY case_id, role) GROUP BY case_id ORDER BY case_id", row: any }),
-  defineQuery({ name: "model-count", sql: "SELECT COUNT(*) AS n FROM cases", row: any }),
-  defineQuery({ name: "model-clock", sql: "SELECT now_ms > (SELECT MAX(at_ms) FROM facts) AS ahead FROM clock", row: any }),
-  defineQuery({ name: "fact-cases", sql: "SELECT DISTINCT case_id AS \"case\" FROM facts WHERE case_id IS NOT NULL ORDER BY case_id", row: any }),
-  defineQuery({ name: "all-facts", sql: "SELECT * FROM facts ORDER BY seq", row: any }),
-  defineQuery({ name: "fact-seats", sql: "SELECT json_extract(payload, '$.seat_id') AS seat FROM facts WHERE kind = 'seat-bound' ORDER BY seat", row: any }),
+const views = [
+  defineView({ name: "model-cases", summary: "Model cases", sql: "SELECT id AS \"case\", protocol, state, phase, parent FROM cases ORDER BY id", row: any, columns: { case: "id", protocol: "enum", state: "state", phase: "enum", parent: "case" }, show: ["case", "protocol", "state", "phase"] }),
+  defineView({ name: "model-waiting", summary: "Model waiting", sql: "SELECT case_id AS \"case\", json_group_array(role) AS roles FROM (SELECT DISTINCT case_id, role FROM debts WHERE waiting ORDER BY case_id, role) GROUP BY case_id ORDER BY case_id", row: any, columns: { case: "id", roles: "json" }, show: ["case"] }),
+  defineView({ name: "model-count", summary: "Model count", sql: "SELECT COUNT(*) AS n FROM cases", row: any, columns: { n: "id" }, show: ["n"] }),
+  defineView({ name: "model-clock", summary: "Model clock", sql: "SELECT now_ms > (SELECT MAX(at_ms) FROM facts) AS ahead FROM clock", row: any, columns: { ahead: "id" }, show: ["ahead"] }),
+  defineView({ name: "fact-cases", summary: "Fact cases", sql: "SELECT DISTINCT case_id AS \"case\" FROM facts WHERE case_id IS NOT NULL ORDER BY case_id", row: any, columns: { case: "id" }, show: ["case"] }),
+  defineView({ name: "all-facts", summary: "All facts", sql: "SELECT * FROM facts ORDER BY seq", row: any, columns: { seq: "id", batch_id: "id", id: "fact", at_ms: "time", kind: "enum", case_id: "case", spec_version: "id", source: "enum", ref: "id", method: "enum", payload: "json" }, show: ["seq", "id", "kind", "case_id"] }),
+  defineView({ name: "fact-seats", summary: "Fact seats", sql: "SELECT json_extract(payload, '$.seat_id') AS seat FROM facts WHERE kind = 'seat-bound' ORDER BY seat", row: any, columns: { seat: "id" }, show: ["seat"] }),
 ];"#;
 
     fn seeded_std_team(tag: &str) -> Team {
@@ -304,7 +332,7 @@ const queries = [
         let spec = fs::read_to_string(Path::new(SHOW_FIXTURES).join("show.spec.json")).unwrap();
         fs::write(
             dir.join("installation.js"),
-            format!("import {{ defineInstallation, defineQuery }} from \"telar/spec\";\n{READ_MODEL_QUERIES}\nexport const acme = defineInstallation({{ name: \"acme\", spec: () => ({spec}), queries }});\nexport const declare = acme.declare;\nexport const call = acme.call;\n"),
+            format!("import {{ defineInstallation, defineView }} from \"telar/spec\";\n{READ_MODEL_QUERIES}\nexport const acme = defineInstallation({{ name: \"acme\", spec: () => ({spec}), views }});\nexport const declare = acme.declare;\nexport const call = acme.call;\n"),
         )
         .unwrap();
         let team = Team {
@@ -383,6 +411,7 @@ const queries = [
             .env("TELAR_SEAT", format!("acme/{seat}"))
             .arg("query")
             .args(args)
+            .arg("--json")
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stderr);

@@ -22,7 +22,7 @@ defineInstallation satisfies {
 };
 ```
 
-Wraps an [installation](../learn/01-why-telar.md#installation)'s `name`, `spec`, optional `config` normalizer, `pack`, `test`, `admit`, `fills`, `queries`, `runners`, `sources`, `evaluators`, [`upcasters`](upcasters.md), `observers`, `actions`, `seating`, `capabilities`, `opens`, and `wraps` into the frozen `DefinedInstallation` (`name`, `runners`, `sources`, `declare`, `config(settings)`, `call(frame)`) loaded from `telar.config.ts`. Throws `QueryError`, `RunnerError`, `SourceError`, `EvaluatorError`, `UpcasterError`, `ObserverError`, or `ActionError` on duplicate or wrongly namespaced declarations; `call(frame)` converts typed plugin errors into `{ type: "error", id, code, message }`. See [Installation](../learn/01-why-telar.md#installation).
+Wraps an [installation](../learn/01-why-telar.md#installation)'s `name`, `spec`, optional `config` normalizer, `pack`, `test`, `admit`, `fills`, `views`, `runners`, `sources`, `evaluators`, [`upcasters`](upcasters.md), `observers`, `actions`, `seating`, `capabilities`, `opens`, and `wraps` into the frozen `DefinedInstallation` (`name`, `runners`, `sources`, `declare`, `config(settings)`, `call(frame)`) loaded from `telar.config.ts`. Throws `ViewError`, `RunnerError`, `SourceError`, `EvaluatorError`, `UpcasterError`, `ObserverError`, or `ActionError` on duplicate or wrongly namespaced declarations; `call(frame)` converts typed plugin errors into `{ type: "error", id, code, message }`. See [Installation](../learn/01-why-telar.md#installation).
 
 ### `PluginCallError`
 

@@ -45,10 +45,10 @@ Reverting an adoption sends new cases back to the previous version without needi
 
 A **query** reads an [instance](#instance)'s [trail](01-why-telar.md#trail) ([Trail](../reference/trail.md)) through a single read-only SQL `SELECT` statement with a synchronous Standard Schema v1 row decoder ([ADR 0038](../adr/0038-telar-runs-the-queries-an-installation-declares.md)).
 
-Declare a query with [`defineQuery`](../reference/queries.md#definequery) and list it in the installation. Queries can read [`facts`](../reference/trail.md#facts) and spec-artifact tables ([Trail](../reference/trail.md#storage-and-tables)) alongside the computed [read-model tables](../reference/queries.md#the-read-model) (cases, debts, and clock). When run under a [seat](03-roles-seats-and-views.md#seat), a query sees only the cases permitted by that seat's [view](03-roles-seats-and-views.md#view) ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md)).
+Declare a view with [`defineView`](../reference/queries.md#defineview) and list it in the installation. Views can read [`facts`](../reference/trail.md#facts) and spec-artifact tables ([Trail](../reference/trail.md#storage-and-tables)) alongside the computed [read-model tables](../reference/queries.md#the-read-model) (cases, debts, and clock). When run under a [seat](03-roles-seats-and-views.md#seat), a view sees only the cases permitted by that seat's [view](03-roles-seats-and-views.md#view) ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md)).
 
 ```ts
-import { defineQuery, type QueryRowSchema, type StandardSchema } from "telar/spec";
+import { defineView, type StandardSchema, type ViewRowSchema } from "telar/spec";
 
 const nonEmpty: StandardSchema<string> = {
   "~standard": {
@@ -61,25 +61,31 @@ const nonEmpty: StandardSchema<string> = {
   },
 };
 
-const countRow: QueryRowSchema<{ readonly total: number }> = {
+const countRow: ViewRowSchema<{ readonly kind: string; readonly total: number }> = {
   "~standard": {
     version: 1,
     vendor: "acme",
     validate: (raw) => {
+      const kind: unknown =
+        typeof raw === "object" && raw !== null ? Reflect.get(raw, "kind") : undefined;
       const total: unknown =
         typeof raw === "object" && raw !== null ? Reflect.get(raw, "total") : undefined;
-      return typeof total === "number"
-        ? { value: { total } }
-        : { issues: [{ path: ["total"], message: "expected a number" }] };
+      return typeof kind === "string" && typeof total === "number"
+        ? { value: { kind, total } }
+        : { issues: [{ path: ["total"], message: "expected kind and number" }] };
     },
   },
 };
 
-export const factsByKind = defineQuery({
+export const factsByKind = defineView({
   name: "facts-by-kind",
+  summary: "Count facts of one kind",
   args: { kind: { schema: nonEmpty, description: "fact kind such as case-opened" } },
-  sql: "SELECT COUNT(*) AS total FROM facts WHERE kind = :kind",
+  sql: "SELECT :kind AS kind, COUNT(*) AS total FROM facts WHERE kind = :kind",
   row: countRow,
+  columns: { kind: "id", total: "count" },
+  show: ["kind", "total"],
+  examples: ["telar query facts-by-kind case-opened"],
 });
 ```
 

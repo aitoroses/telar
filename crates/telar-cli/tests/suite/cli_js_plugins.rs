@@ -30,9 +30,10 @@ export function call(frame) {
     if (frame.point === "install:admit" || frame.point === "install:pack") return answer([]);
     if (frame.point === "install:spec") return answer(scenario.spec);
     if (frame.point === "install:test") return answer([{ scenario }]);
-    return answer({ extensions: {
+    if (frame.point === "input:guild.config-check") return answer({ extensions: {
         "guild.config-errors": [], "guild.team": frame.args.scenarioConfig.team
     } });
+    return { type: "error", id: frame.id, code: "UNKNOWN_POINT", message: frame.point };
 }
 "#;
 

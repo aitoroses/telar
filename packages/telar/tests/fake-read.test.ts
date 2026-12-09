@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { defineQuery, fakeRead, type StandardSchema } from "../src/spec.js";
+import { defineView, fakeRead, type StandardSchema } from "../src/spec.js";
 
 interface IdRow {
   readonly id: string;
@@ -19,7 +19,14 @@ const idRow: StandardSchema<IdRow> = {
   },
 };
 
-const caseIds = defineQuery({ name: "case-ids", sql: "SELECT id FROM cases", row: idRow });
+const caseIds = defineView({
+  name: "case-ids",
+  summary: "List case ids",
+  sql: "SELECT id FROM cases",
+  row: idRow,
+  columns: { id: "id" },
+  show: ["id"],
+});
 
 describe("fakeRead", () => {
   it("answers read.query with the rows given for the query's name, decoded by its row schema", () => {

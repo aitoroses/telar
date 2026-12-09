@@ -177,6 +177,15 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> io::R
         return Ok(ExitCode::SUCCESS);
     }
     cli_env.terminal.color = parsed.color.applied_to(cli_env.terminal.color);
+    if let Some(Verb::Query { ref query, .. }) = parsed.verb
+        && query.is_general_help()
+    {
+        let mut cmd = Cli::command();
+        if let Some(sub) = cmd.find_subcommand_mut("query") {
+            print_styled(&sub.render_help(), &cli_env.terminal, out)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
     let command = into_command(parsed.verb);
     if let Some(instance) = parsed.instance.as_deref()
         && let Err(message) = validate_instance_flag_target(&command, instance)

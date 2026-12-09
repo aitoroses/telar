@@ -6,9 +6,9 @@ Value exports from `telar/std` for [verdicts](../learn/06-std-patterns.md#verdic
 
 ### `judgmentAccuracy`
 ```ts
-import type { Query } from "telar/spec"; import { judgmentAccuracy, type JudgmentAccuracyRow } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof judgmentAccuracy, Query<JudgmentAccuracyRow>> = true;
+import type { NoViewArgs, View } from "telar/spec"; import { judgmentAccuracy, type JudgmentAccuracyRow } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof judgmentAccuracy, View<JudgmentAccuracyRow, NoViewArgs>> = true;
 ```
-Standard `"judgment-accuracy"` [query](../learn/05-versions-and-queries.md#query) returning [`JudgmentAccuracyRow`](std-types.md#judgmentaccuracyrow) rows from judgment and override facts; see [Judgment](../learn/06-std-patterns.md#judgment).
+Standard `"judgment-accuracy"` [view](../learn/05-versions-and-queries.md#query) returning [`JudgmentAccuracyRow`](std-types.md#judgmentaccuracyrow) rows from judgment and override facts; see [Judgment](../learn/06-std-patterns.md#judgment).
 
 ## Acknowledgments and missed-ack
 

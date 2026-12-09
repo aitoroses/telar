@@ -100,15 +100,15 @@ mod tests {
     }
 
     const INST: &str = concat!(
-        "import { answer, contract, defineClass, defineInstallation, defineQuery, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "import { answer, contract, defineClass, defineInstallation, defineRunner, defineView, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
         "const w = role(\"worker\", { view: \"lineage\" });\n",
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const work = protocol(\"work\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(w, contract(\"empty\", {}))] })] });\n",
         "const none: StandardSchema<Record<string, never>> = { \"~standard\": { version: 1, vendor: \"acme\", validate: () => ({ value: {} }) } };\n",
         "const row: StandardSchema<unknown> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (value) => ({ value }) } };\n",
-        "const modelCases = defineQuery({ name: \"model-cases\", sql: \"SELECT id FROM cases ORDER BY id\", row });\n",
-        "const factCases = defineQuery({ name: \"fact-cases\", sql: \"SELECT DISTINCT case_id AS id FROM facts WHERE case_id IS NOT NULL ORDER BY id\", row });\n",
-        "const held = defineQuery({ name: \"held\", sql: \"SELECT (SELECT state FROM cases WHERE id = c.case_id) AS state, count(*) AS facts FROM facts c WHERE c.case_id IS NOT NULL\", row });\n",
+        "const modelCases = defineView({ name: \"model-cases\", summary: \"Model cases\", sql: \"SELECT id FROM cases ORDER BY id\", row, columns: { id: \"case\" }, show: [\"id\"] });\n",
+        "const factCases = defineView({ name: \"fact-cases\", summary: \"Fact cases\", sql: \"SELECT DISTINCT case_id AS id FROM facts WHERE case_id IS NOT NULL ORDER BY id\", row, columns: { id: \"case\" }, show: [\"id\"] });\n",
+        "const held = defineView({ name: \"held\", summary: \"Held facts\", sql: \"SELECT (SELECT state FROM cases WHERE id = c.case_id) AS state, count(*) AS facts FROM facts c WHERE c.case_id IS NOT NULL\", row, columns: { state: \"id\", facts: \"count\" }, show: [\"state\", \"facts\"] });\n",
         "const reader = defineRunner({ id: \"acme/runner/reader/1\", options: none,\n",
         "  wake({ seat }, p) {\n",
         "    const own = seat.binding.kind === \"case\" ? seat.binding.case_id : \"\";\n",

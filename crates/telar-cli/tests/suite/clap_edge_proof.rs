@@ -133,7 +133,8 @@ mod tests {
         let json = run(home.telar().args(["query", "--all", "--json", "cases"]));
         assert_eq!(json.code, Some(0), "{}", json.stderr);
         let doc: Value = serde_json::from_str(&json.stdout).unwrap();
-        assert_eq!(doc["query"], "cases", "{}", json.stdout);
+        assert_eq!(doc["format"], "telar.view/1", "{}", json.stdout);
+        assert_eq!(doc["view"], "cases", "{}", json.stdout);
     }
 
     #[test]

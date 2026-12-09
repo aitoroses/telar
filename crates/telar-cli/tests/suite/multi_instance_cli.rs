@@ -170,10 +170,17 @@ mod tests {
         WithCustom,
     }
 
-    const MULTI_ROLE_TEMPLATE: &str = r#"import { answer, contract, defineClass, defineInstallation, defineQuery, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema } from "telar/spec";
+    const MULTI_ROLE_TEMPLATE: &str = r#"import { answer, contract, defineClass, defineInstallation, defineRunner, defineView, fields, installation, protocol, role, step, t, type StandardSchema } from "telar/spec";
 
 const anyRow: StandardSchema<Record<string, unknown>> = { "~standard": { version: 1, vendor: "test", validate: (value) => ({ value: (value ?? {}) as Record<string, unknown> }) } };
-const cases = defineQuery({ name: "cases", sql: "SELECT id AS \"case\", protocol, state, phase, parent FROM cases ORDER BY id", row: anyRow });
+const cases = defineView({
+  name: "cases",
+  summary: "List cases",
+  sql: "SELECT id AS \"case\", protocol, state, phase, parent FROM cases ORDER BY id",
+  row: anyRow,
+  columns: { case: "id", protocol: "enum", state: "state", phase: "enum", parent: "case" },
+  show: ["case", "protocol", "state", "phase"],
+});
 const doneContract = contract("done", { note: t.string({ nonEmpty: true }) });
 const operator = role("operator", { view: "all" });
 const lead = role("lead", { view: "lineage" });
@@ -216,7 +223,7 @@ const inst = defineInstallation({
     protocols: [task],
     roster: { bindings: { operator: { by: "all" }, lead: { by: "case" }, reviewer: { by: "case" } }, seating: {}, caps: {}, grants: {} },
   }),
-  queries: [cases__EXTRA_QUERY__],
+  views: [cases__EXTRA_QUERY__],
   runners: [holderRunner],
 });
 
@@ -229,7 +236,7 @@ export const call = inst.call;
         let extra = match queries {
             QuerySet::StandardOnly => "",
             QuerySet::WithCustom => {
-                r#", defineQuery({ name: "custom-q", sql: "SELECT COUNT(*) AS n FROM cases", row: anyRow })"#
+                r#", defineView({ name: "custom-q", summary: "Custom count", sql: "SELECT 'total' AS id, COUNT(*) AS n FROM cases", row: anyRow, columns: { id: "id", n: "count" }, show: ["id", "n"] })"#
             }
         };
         MULTI_ROLE_TEMPLATE
@@ -481,7 +488,7 @@ export default installation.config({{
             fleet.run_json(&["-i", "beta", "status", "--json"])["view"],
             "host"
         );
-        let qr = fleet.run_json(&["--instance=beta", "query", "cases"]);
+        let qr = fleet.run_json(&["--instance=beta", "query", "cases", "--json"]);
         assert_eq!(qr["rows"].as_array().unwrap().len(), 1);
         fleet.run_ok(&["-i", "beta", "replay"]);
         assert_eq!(fleet.run_ok(&["-i", "beta", "pause"]), "PAUSED beta\n");

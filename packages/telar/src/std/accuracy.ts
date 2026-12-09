@@ -1,4 +1,10 @@
-import { defineQuery, type Query, type QueryRowIssue, type QueryRowSchema } from "../query.js";
+import {
+  defineView,
+  type NoViewArgs,
+  type View,
+  type ViewRowIssue,
+  type ViewRowSchema,
+} from "../view.js";
 
 export interface JudgmentAccuracyRow {
   readonly question: string;
@@ -26,34 +32,34 @@ function isRec(value: unknown): value is Rec {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function nonEmpty(row: Rec, key: string, issues: QueryRowIssue[]): string {
+function nonEmpty(row: Rec, key: string, issues: ViewRowIssue[]): string {
   const value = row[key];
   if (typeof value === "string" && value.length > 0) return value;
   issues.push({ message: "expected a non-empty string", path: [key] });
   return "";
 }
 
-function count(row: Rec, key: string, issues: QueryRowIssue[]): number {
+function count(row: Rec, key: string, issues: ViewRowIssue[]): number {
   const value = row[key];
   if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return value;
   issues.push({ message: "expected a count", path: [key] });
   return 0;
 }
 
-function ratio(row: Rec, issues: QueryRowIssue[]): number | null {
+function ratio(row: Rec, issues: ViewRowIssue[]): number | null {
   const value = row["accuracy"];
   if (value === null || (typeof value === "number" && value >= 0 && value <= 1)) return value;
   issues.push({ message: "expected null or a number from 0 to 1", path: ["accuracy"] });
   return null;
 }
 
-const rowSchema: QueryRowSchema<JudgmentAccuracyRow> = {
+const rowSchema: ViewRowSchema<JudgmentAccuracyRow> = {
   "~standard": {
     version: 1,
     vendor: "telar.std",
     validate: (value) => {
       if (!isRec(value)) return { issues: [{ message: "expected an object" }] };
-      const issues: QueryRowIssue[] = Object.keys(value)
+      const issues: ViewRowIssue[] = Object.keys(value)
         .filter((key) => !COLUMNS.has(key))
         .map((key) => ({ message: "unexpected column", path: [key] }));
       const row: JudgmentAccuracyRow = {
@@ -131,8 +137,25 @@ ORDER BY question, questionVersion, rung
 `;
 
 /** Per question, version and rung: how many confident answers a later override labelled, and how many it confirmed. */
-export const judgmentAccuracy: Query<JudgmentAccuracyRow> = defineQuery({
+export const judgmentAccuracy: View<JudgmentAccuracyRow, NoViewArgs> = defineView({
   name: "judgment-accuracy",
+  summary: "Confirmed accuracy of confident judgment answers by question, version and rung",
   sql: SQL,
   row: rowSchema,
+  columns: {
+    question: "id",
+    questionVersion: "enum",
+    rung: "count",
+    labelled: "count",
+    correct: "count",
+    unlabelled: "count",
+    accuracy: "ratio",
+  },
+  show: ["question", "rung", "labelled", "accuracy"],
+  empty: "no confident judgment answers recorded yet",
+  next: ["telar cases --all"],
+  examples: [
+    "telar query judgment-accuracy",
+    "telar query judgment-accuracy --fields question,questionVersion,rung,labelled,correct,unlabelled,accuracy",
+  ],
 });

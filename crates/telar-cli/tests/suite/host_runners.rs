@@ -133,7 +133,7 @@ pub(crate) mod tests {
     }
 
     const INST: &str = concat!(
-        "import { answer, contract, defineClass, defineInstallation, defineQuery, defineRunner, defineSource, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "import { answer, contract, defineClass, defineInstallation, defineRunner, defineSource, defineView, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
         "import { claudeCodeRunner } from \"telar/std\";\n",
         "const w = role(\"worker\", { view: \"all\" });\n",
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
@@ -160,12 +160,12 @@ pub(crate) mod tests {
         "  poll({ ref, options }, p) { return JSON.parse(p.process({ executable: options.bin ?? \"fake-agent\", args: [\"poll\", ref] }).stdout); },\n",
         "  end({ seat, ref, options }, p) { if (p.process({ executable: options.bin ?? \"fake-agent\", args: [\"end\", ref, seat.seat] }).exitCode !== 0) throw new Error(`end ${ref} failed`); },\n});\n",
         "const rows: StandardSchema<Record<string, unknown>> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => ({ value: raw as Record<string, unknown> }) } };\n",
-        "const seatDims = defineQuery({ name: \"seat-dims\", row: rows, sql: \"SELECT seat_id AS seat, model, account, runtime FROM (SELECT json_extract(payload, '$.seat_id') AS seat_id, json_extract(payload, '$.holder.model') AS model, json_extract(payload, '$.holder.account') AS account, json_extract(payload, '$.holder.runtime') AS runtime, ROW_NUMBER() OVER (PARTITION BY json_extract(payload, '$.seat_id') ORDER BY seq DESC) AS rn FROM facts WHERE kind = 'seat-bound') WHERE rn = 1\" });\n",
+        "const seatDims = defineView({ name: \"seat-dims\", summary: \"Seat dimensions\", row: rows, columns: { seat: \"id\", model: \"enum\", account: \"enum\", runtime: \"enum\" }, show: [\"seat\", \"model\", \"account\", \"runtime\"], sql: \"SELECT seat_id AS seat, model, account, runtime FROM (SELECT json_extract(payload, '$.seat_id') AS seat_id, json_extract(payload, '$.holder.model') AS model, json_extract(payload, '$.holder.account') AS account, json_extract(payload, '$.holder.runtime') AS runtime, ROW_NUMBER() OVER (PARTITION BY json_extract(payload, '$.seat_id') ORDER BY seq DESC) AS rn FROM facts WHERE kind = 'seat-bound') WHERE rn = 1\" });\n",
         "const text: StandardSchema<string> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => typeof raw === \"string\" ? { value: raw } : { issues: [{ message: \"must be a string\" }] } } };\n",
         "const more = defineSource({ id: \"acme/source/more/1\", options: rows, event: { title: text },\n",
         "  poll: (_input, p) => JSON.parse(p.process({ executable: \"fake-agent\", args: [\"events\", \"-\"] }).stdout) });\n",
-        "const seatBounds = defineQuery({ name: \"seat-bounds\", row: rows, sql: \"SELECT json_extract(payload, '$.seat_id') AS seat, COALESCE(json_extract(payload, '$.holder'), '{}') AS holder FROM facts WHERE kind = 'seat-bound' AND case_id = 'c-000001' ORDER BY seq\" });\n",
-        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [fake, claudeCodeRunner], sources: [more], queries: [seatDims, seatBounds],\n",
+        "const seatBounds = defineView({ name: \"seat-bounds\", summary: \"Seat bindings\", row: rows, columns: { seat: \"id\", holder: \"text\" }, show: [\"seat\"], sql: \"SELECT json_extract(payload, '$.seat_id') AS seat, COALESCE(json_extract(payload, '$.holder'), '{}') AS holder FROM facts WHERE kind = 'seat-bound' AND case_id = 'c-000001' ORDER BY seq\" });\n",
+        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [fake, claudeCodeRunner], sources: [more], views: [seatDims, seatBounds],\n",
         "  spec: ({ name, grants, bindings }: { readonly name: string; readonly grants?: Record<string, unknown>; readonly bindings?: Record<string, unknown> }) => installation({\n",
         "    name, roles: [w], classes: [ops], root: work, protocols: [work, gate, idle],\n",
         "    roster: { seating: {}, caps: {}, grants: (grants ?? { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }] }, \"telar.std\": { process: [{ executable: \"claude\", argsPrefix: [] }] } }) as never, ...(bindings ? { bindings: bindings as never } : {}) },\n",
@@ -723,11 +723,19 @@ pub(crate) mod tests {
             " as never",
         );
         let dims = || {
-            let out = w.telar().args(["query", "seat-dims"]).assert().code(0);
+            let out = w
+                .telar()
+                .args(["query", "seat-dims", "--json"])
+                .assert()
+                .code(0);
             serde_json::from_slice::<Value>(&out.get_output().stdout).unwrap()["rows"].clone()
         };
         let bound = || {
-            let out = w.telar().args(["query", "seat-bounds"]).assert().code(0);
+            let out = w
+                .telar()
+                .args(["query", "seat-bounds", "--json"])
+                .assert()
+                .code(0);
             let res: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
             res["rows"]
                 .as_array()

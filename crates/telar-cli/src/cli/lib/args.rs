@@ -170,11 +170,12 @@ pub(super) enum Verb {
         json: bool,
     },
     #[command(
-        about = "Run a query the installation declares",
-        after_help = "Examples:\n  telar query decisions\n  telar query --all --json decisions"
+        about = "List or run a view the installation declares",
+        disable_help_flag = true,
+        after_help = "Examples:\n  telar query\n  telar query decisions\n  telar query --all --json decisions"
     )]
     Query {
-        #[arg(long, help = "Run the query on every registered instance")]
+        #[arg(long, help = "Run the view on every registered instance")]
         all: bool,
         #[command(flatten)]
         query: QueryArgs,

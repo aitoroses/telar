@@ -63,12 +63,12 @@ Every `wake` also carries `debts`: the seat's waiting [debts](../learn/03-roles-
 A runner reads what it needs through `powers.read`, limited to the view of the seat it acts for ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md)). On `wake`, `poll` and `end`, the host sets that view from the trail as it stands before the call. A case out of view reads the same as a case that does not exist.
 
 ```ts
-import type { InstanceCaseStatus, Query, QueryArgInput, QueryArgs, ReadSeatsFilter, ShowCase, ShowSeat } from "telar/spec";
+import type { InstanceCaseStatus, ReadSeatsFilter, ShowCase, ShowSeat, View, ViewArgInput, ViewArgs } from "telar/spec";
 interface PowersRead {
   case(id: string): ShowCase | undefined;
   lineage(id: string): readonly ShowCase[];
   seats(filter?: ReadSeatsFilter): readonly ShowSeat[];
-  query<Row, A extends QueryArgs>(query: Query<Row, A>, args: QueryArgInput<A>): readonly Row[];
+  query<Row, A extends ViewArgs>(view: View<Row, A>, args: ViewArgInput<A>): readonly Row[];
   rules(): unknown;
   instanceCase(instance: string, caseId: string): InstanceCaseStatus;
 }
@@ -78,7 +78,7 @@ interface PowersRead {
 - **Cross-instance metadata (`read.instanceCase`):** performs a logical read-only lookup on a registered sibling instance's trail and returns `{ exists, phase?, state?, waitingOn? }` with zero trail or case mutations, zero subprocesses, and zero case payload leakage. Because trails use SQLite WAL mode, opening a live or stopped trail with `SQLITE_OPEN_READ_ONLY | NOFOLLOW` may still materialize `-wal`/`-shm` sidecar files on read. Returns `{ exists: false }` only for genuine absence (unregistered instance, no trail file, or case id absent from the trail). Malformed or non-canonical instance names refuse with `INVALID_INSTANCE`; malformed or name-mismatched `host.json` refuses with `INVALID_REGISTRATION`; unreadable roots, rejected symlinks, or trail I/O faults refuse with `TRAIL_ERROR` or `HOME_ERROR`.
 - **Rules:** `read.rules()` returns the adopted `rules` object from the trail ([ADR 0009](../adr/0009-a-version-has-a-cases-part-and-a-roster-part.md)), `{}` before any non-empty rules are adopted. Every piece granted `read` (runners, observers, sources, actions) may call it, and it is not filtered by view.
 - **No view:** `end` for a seat the host has already closed has no view, and view-scoped calls (`case`, `lineage`, `seats`, `query`) fail with `READ_NO_VIEW`.
-- **Queries:** `read.query` takes the value `defineQuery` returns and one string per argument. It binds them as `telar show <query>` does (`INVALID_QUERY_ARGS` when an argument is refused), and runs the SQL on the trail as the seat sees it: the same view a seat's `telar show <query>` gets ([Queries](queries.md)). It reads the trail as the call's snapshot holds it: a fact committed during the call appears in neither `read.query` nor `read.case`, and the query replays nothing.
+- **Queries:** `read.query` takes the value `defineView` returns and one string per argument. It binds them as `telar query <view>` does (`INVALID_QUERY_ARGS` when an argument is refused), and runs the SQL on the trail as the seat sees it: the same view a seat's `telar query <view>` gets ([Queries and views](queries.md)). It reads the trail as the call's snapshot holds it: a fact committed during the call appears in neither `read.query` nor `read.case`, and the query replays nothing.
 - **Tests:** use [`fakeRead`](spec-core.md#fakeread) from `telar/spec` to give unit tests a fixed `Read`.
 
 ## Standard runner: `telar.std/runner/claude-code/1`

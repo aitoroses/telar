@@ -8,7 +8,7 @@ import {
   defineClass,
   defineEvaluator,
   defineInstallation,
-  defineQuery,
+  defineView,
   engine,
   fields,
   fromAnswer,
@@ -45,10 +45,13 @@ const request = protocol("request", {
   ],
 });
 
-const oneCase = defineQuery({
+const oneCase = defineView({
   name: "one-case",
-  sql: "SELECT 1 AS n",
+  summary: "Count one case",
+  sql: "SELECT 'one' AS id, 1 AS n",
   row: { "~standard": { version: 1, vendor: "test", validate: (value: unknown) => ({ value }) } },
+  columns: { id: "id", n: "count" },
+  show: ["id", "n"],
 });
 
 function buildSpec(name: string) {
@@ -85,7 +88,7 @@ describe("defineInstallation", () => {
     let specBuilds = 0;
     const demo = defineInstallation({
       name: "demo",
-      queries: [oneCase],
+      views: [oneCase],
       config: (settings: { readonly name: string; readonly label?: string }) => ({
         name: settings.name,
         label: settings.label ?? "default",
@@ -123,7 +126,7 @@ describe("defineInstallation", () => {
           scenario: scenario({ id: "demo/test", title: "opens", spec })
             .open("$r", { protocol: request, data: { title: "Ship" } })
             .build(),
-          proofs: [{ query: oneCase, rows: [{ n: 1 }] }],
+          proofs: [{ view: oneCase, rows: [{ id: "one", n: 1 }] }],
         },
       ],
       evaluators: [
@@ -203,7 +206,14 @@ describe("defineInstallation", () => {
       value: [
         {
           scenario: { id: "demo/test", spec: cfg.spec },
-          proofs: [{ query: "one-case", sql: "SELECT 1 AS n", params: {}, rows: [{ n: 1 }] }],
+          proofs: [
+            {
+              view: "one-case",
+              sql: "SELECT 'one' AS id, 1 AS n",
+              params: {},
+              rows: [{ id: "one", n: 1 }],
+            },
+          ],
         },
       ],
     });
@@ -258,14 +268,14 @@ describe("defineInstallation", () => {
 
     const fromArray = defineInstallation({
       name: "arr",
-      queries: [oneCase],
+      views: [oneCase],
       spec: ({ name }) => buildSpec(name),
       test: (_cfg, spec) => [
         {
           scenario: scenario({ id: "arr/1", title: "first", spec })
             .open("$r", { protocol: request, data: { title: "One" } })
             .build(),
-          proofs: [{ query: oneCase, rows: [{ n: 1 }] }],
+          proofs: [{ view: oneCase, rows: [{ id: "one", n: 1 }] }],
         },
         {
           scenario: scenario({ id: "arr/2", title: "second", spec })
@@ -298,7 +308,14 @@ describe("defineInstallation", () => {
         done: false,
         test: {
           scenario: { id: "arr/1" },
-          proofs: [{ query: "one-case", sql: "SELECT 1 AS n", params: {}, rows: [{ n: 1 }] }],
+          proofs: [
+            {
+              view: "one-case",
+              sql: "SELECT 'one' AS id, 1 AS n",
+              params: {},
+              rows: [{ id: "one", n: 1 }],
+            },
+          ],
         },
       },
     });

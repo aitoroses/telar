@@ -1,5 +1,3 @@
-use serde_json::Value;
-
 #[must_use]
 pub fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
     let widths = column_widths(headers.iter().map(|h| h.chars().count()).collect(), rows);
@@ -88,81 +86,12 @@ pub fn truncate_cell(raw: &str, max_chars: usize) -> String {
     format!("{prefix}...")
 }
 
-fn format_json_cell(value: &Value) -> String {
-    match value {
-        Value::Null => String::from("-"),
-        Value::String(s) => truncate_cell(s, 60),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::Array(_) | Value::Object(_) => truncate_cell(&value.to_string(), 60),
-    }
-}
-
-#[must_use]
-pub fn render_query_all_table(name: &str, rows: &[Value], skipped: &[Value]) -> String {
-    let mut out = if rows.is_empty() {
-        format!("No rows for query {name}.")
-    } else {
-        let keys = collect_row_columns(rows);
-        let upper: Vec<String> = keys.iter().map(|k| k.to_ascii_uppercase()).collect();
-        let headers: Vec<&str> = upper.iter().map(String::as_str).collect();
-        let table_rows: Vec<Vec<String>> = rows
-            .iter()
-            .map(|row| {
-                keys.iter()
-                    .map(|k| {
-                        row.get(k)
-                            .map_or_else(|| String::from("-"), format_json_cell)
-                    })
-                    .collect()
-            })
-            .collect();
-        render_table(&headers, &table_rows)
-    };
-    if let Some(footer) = format_skipped(skipped) {
-        out.push('\n');
-        out.push_str(&footer);
-    }
-    out
-}
-
-fn collect_row_columns(rows: &[Value]) -> Vec<String> {
-    let mut keys = vec![String::from("instance")];
-    for row in rows {
-        let Some(obj) = row.as_object() else {
-            continue;
-        };
-        for key in obj.keys() {
-            if !keys.iter().any(|existing| existing == key) {
-                keys.push(key.clone());
-            }
-        }
-    }
-    keys
-}
-
-fn format_skipped(skipped: &[Value]) -> Option<String> {
-    if skipped.is_empty() {
-        return None;
-    }
-    let parts: Vec<String> = skipped
-        .iter()
-        .map(|entry| {
-            let inst = entry.get("instance").and_then(Value::as_str).unwrap_or("?");
-            let reason = entry.get("reason").and_then(Value::as_str).unwrap_or("?");
-            format!("{inst} ({reason})")
-        })
-        .collect();
-    Some(format!("Skipped: {}", parts.join(", ")))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{format_age, render_query_all_table, render_table};
-    use serde_json::json;
+    use super::{format_age, render_table};
 
     #[test]
-    fn render_table_aligns_columns_and_query_all_formats_rows_and_skipped() {
+    fn render_table_aligns_columns() {
         let table = render_table(
             &["INSTANCE", "HOST"],
             &[
@@ -173,14 +102,5 @@ mod tests {
         assert_eq!(table, "INSTANCE  HOST\nalpha     running\nb         paused");
         assert_eq!(format_age(10_000, 5_000), "5s ago");
         assert_eq!(format_age(200_000, 20_000), "3m ago");
-
-        let rendered = render_query_all_table(
-            "cases",
-            &[json!({"instance": "alpha", "case": "c-000001", "state": "open"})],
-            &[json!({"instance": "beta", "reason": "NO_TRAIL"})],
-        );
-        assert!(rendered.contains("INSTANCE  CASE      STATE"), "{rendered}");
-        assert!(rendered.contains("alpha     c-000001  open"), "{rendered}");
-        assert!(rendered.contains("Skipped: beta (NO_TRAIL)"), "{rendered}");
     }
 }

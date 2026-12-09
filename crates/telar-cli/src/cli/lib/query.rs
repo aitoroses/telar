@@ -1,5 +1,6 @@
 use super::Streams;
 use super::args::Format;
+use super::case_view::{PagerMode, emit_paged, layout, now};
 use super::configuration::installation_call_with;
 use super::context::{Context, authorize_cross_instance};
 use super::home::{
@@ -12,29 +13,57 @@ use super::refusal::{cli_refusal, render_refusal};
 use super::release::CachePolicy;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
 use telar_core::case::Refusal;
 use telar_core::seat::{Principal, SeatId};
 use telar_powers::files::FilesError;
 use telar_powers::process::{CallDeadline, ExitCode};
+use telar_scenario::plugin::{PluginTransport, StdioFrame};
 use telar_store::sqlite::{SelectError, SqliteTrailStore};
-use telar_view::render::render_query_all_table;
+use telar_view::build::{self, InstanceViewRows, ViewBuildError, ViewFilter, ViewInputs};
+use telar_view::doc::{ColumnRole, ScalarColumnRole, SkippedInstance, ViewMeta};
+use telar_view::render::{self, render_table, suggest, view_help, view_json_fields};
 
-const FIX: &str = "Run telar query <name> [<arg>...] with a query the installation declares.";
+const FIX: &str = "Run telar query to list the views the installation declares.";
 
 pub(super) type QueryFailure = (&'static str, String);
+pub(super) type RowMaps = Vec<Map<String, Value>>;
 
 #[derive(clap::Args)]
 pub(super) struct QueryArgs {
     #[arg(
-        long,
-        help = "Print JSON (with --all; one instance always prints JSON)"
+        short = 'h',
+        long = "help",
+        action = clap::ArgAction::Count,
+        help = "Print help, or help for one view"
     )]
+    help: u8,
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "FIELDS",
+        help = "Select columns to show"
+    )]
+    fields: Vec<String>,
+    #[arg(
+        long = "match",
+        value_name = "TEXT",
+        help = "Filter declared match columns"
+    )]
+    match_patterns: Vec<String>,
+    #[arg(long, value_name = "N", help = "Max rows (0 unlimited)")]
+    limit: Option<usize>,
+    #[arg(long, value_name = "DURATION|DATE", help = "Filter the time column")]
+    since: Option<String>,
+    #[arg(long, help = "Print JSON")]
     json: bool,
-    #[arg(help = "The query's name")]
-    name: String,
-    #[arg(help = "The query's arguments")]
+    #[arg(long, action = clap::ArgAction::Count, help = "Do not run a pager")]
+    no_pager: u8,
+    #[arg(help = "The view's name (omit to list declared views)")]
+    name: Option<String>,
+    #[arg(help = "The view's arguments")]
     args: Vec<String>,
 }
 
@@ -46,6 +75,45 @@ impl QueryArgs {
             Format::Text
         }
     }
+
+    pub(super) const fn is_general_help(&self) -> bool {
+        self.help > 0 && self.name.is_none()
+    }
+
+    const fn wants_help(&self) -> bool {
+        self.help > 0
+    }
+
+    fn filter(&self) -> ViewFilter {
+        ViewFilter {
+            fields: self.fields.clone(),
+            match_patterns: self.match_patterns.clone(),
+            since: self.since.clone(),
+            limit: self.limit,
+        }
+    }
+
+    const fn pager_mode(&self) -> PagerMode {
+        if self.no_pager > 0 {
+            PagerMode::Never
+        } else {
+            PagerMode::Auto
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ViewProblem {
+    pub(super) path: String,
+    pub(super) message: String,
+    pub(super) fix: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ViewsReply {
+    pub(super) views: Vec<ViewMeta>,
+    #[serde(default)]
+    pub(super) problems: Vec<ViewProblem>,
 }
 
 #[derive(Deserialize)]
@@ -54,6 +122,9 @@ enum Resolved {
     Bound {
         sql: String,
         params: Map<String, Value>,
+        #[serde(default)]
+        args: BTreeMap<String, String>,
+        meta: Box<ViewMeta>,
     },
     Refused {
         code: String,
@@ -62,23 +133,146 @@ enum Resolved {
     },
 }
 
+struct QueryResult {
+    meta: ViewMeta,
+    args: BTreeMap<String, String>,
+    rows: Vec<Map<String, Value>>,
+}
+
+pub(super) fn load_views(transport: &mut JsTransport) -> Result<Option<ViewsReply>, String> {
+    let call = StdioFrame::Call {
+        id: String::from("install:views"),
+        point: String::from("install:views"),
+        args: Some(json!({})),
+        wrap: None,
+    };
+    match transport
+        .exchange(&call, CallDeadline::default_call())
+        .map_err(|err| format!("install:views: {err}"))?
+    {
+        StdioFrame::Answer { id, value } if id == "install:views" => serde_json::from_value(value)
+            .map(Some)
+            .map_err(|err| format!("install:views: {err}")),
+        StdioFrame::Error { id, code, .. }
+            if id == "install:views" && (code == "UNKNOWN_POINT" || code == "UNKNOWN") =>
+        {
+            Ok(None)
+        }
+        StdioFrame::Error { id, code, message } if id == "install:views" => {
+            Err(format!("install:views: {code}: {message}"))
+        }
+        StdioFrame::Answer { .. }
+        | StdioFrame::Error { .. }
+        | StdioFrame::Call { .. }
+        | StdioFrame::Declare { .. } => Err(String::from(
+            "install:views: expected an answer with the call id",
+        )),
+    }
+}
+
+pub(super) fn admit_views_with_installation(
+    transport: &mut JsTransport,
+) -> Result<Vec<ViewMeta>, Refusal> {
+    let reply = load_views(transport).map_err(|msg| {
+        cli_refusal(
+            "INVALID_VIEW",
+            msg,
+            "Fix the installation's view declarations and run telar check.",
+        )
+    })?;
+    let Some(reply) = reply else {
+        return Ok(Vec::new());
+    };
+    if !reply.problems.is_empty() {
+        let fix = reply
+            .problems
+            .first()
+            .map_or_else(|| String::from("Run telar check."), |p| p.fix.clone());
+        let msg = reply
+            .problems
+            .iter()
+            .map(|p| format!("{}: {}", p.path, p.message))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(cli_refusal("INVALID_VIEW", msg, fix));
+    }
+    for meta in &reply.views {
+        admit_view_meta(meta)?;
+    }
+    Ok(reply.views)
+}
+
+fn admit_view_meta(meta: &ViewMeta) -> Result<(), Refusal> {
+    if meta.show.is_empty() || meta.show.len() > 4 {
+        return Err(cli_refusal(
+            "INVALID_VIEW",
+            format!("view {} show must list 1 to 4 columns", meta.name),
+            "List between 1 and 4 default columns in show.",
+        ));
+    }
+    let mut has_id_or_title = false;
+    for col in &meta.show {
+        match meta.columns.get(col) {
+            None => {
+                return Err(cli_refusal(
+                    "INVALID_VIEW",
+                    format!("view {} show names undeclared column {col:?}", meta.name),
+                    "Declare the column in columns or remove it from show.",
+                ));
+            }
+            Some(role) if role.is_json() => {
+                return Err(cli_refusal(
+                    "INVALID_VIEW",
+                    format!("view {} show cannot include json column {col:?}", meta.name),
+                    "Remove the json column from show.",
+                ));
+            }
+            Some(ColumnRole::Scalar(ScalarColumnRole::Id | ScalarColumnRole::Title)) => {
+                has_id_or_title = true;
+            }
+            Some(_) => {}
+        }
+    }
+    if !has_id_or_title {
+        return Err(cli_refusal(
+            "INVALID_VIEW",
+            format!("view {} show must include a title or id column", meta.name),
+            "Include at least one title or id column in show.",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn cmd_query<O: Write, E: Write>(
     query: &QueryArgs,
     (context, dir): (&Context, &Path),
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    match run_query(&query.name, &query.args, (context, dir), cli_env) {
-        Ok(rows) => {
-            writeln!(
-                streams.out,
-                "{}",
-                json!({ "query": query.name, "rows": rows })
-            )?;
-            Ok(ExitCode::SUCCESS)
-        }
-        Err(refusal) => streams.refused(&refusal),
+    let cache = cache_for(cli_env);
+    let Some(name) = query.name.as_deref() else {
+        return list_views_cmd(query.format(), dir, cache, streams);
+    };
+    if query.wants_help() {
+        return view_help_cmd(name, dir, cache, streams);
     }
+    let result = match run_query(name, &query.args, (context, dir), cli_env) {
+        Ok(res) => res,
+        Err(refusal) => return streams.refused(&refusal),
+    };
+    let instance = context.instance().unwrap_or_default();
+    let inputs = ViewInputs {
+        meta: result.meta,
+        args: result.args,
+        instances: vec![InstanceViewRows {
+            instance,
+            rows: result.rows,
+        }],
+        multi_instance: false,
+        skipped: Vec::new(),
+        now: now(),
+    };
+    emit_view_doc(query, &inputs, cli_env, streams)
 }
 
 pub(super) fn cmd_query_all<O: Write, E: Write>(
@@ -86,81 +280,241 @@ pub(super) fn cmd_query_all<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    match run_query_all(query, cli_env) {
-        Ok(rendered) => {
-            writeln!(streams.out, "{rendered}")?;
-            Ok(ExitCode::SUCCESS)
+    if let Err(refusal) = authorize_cross_instance(cli_env) {
+        return streams.refused(&refusal);
+    }
+    let entries = match InstallationHome::list_registered(cli_env) {
+        Ok(entries) => entries,
+        Err(msg) => {
+            return streams.refused(&cli_refusal(
+                "HOME_ERROR",
+                msg,
+                "Check HOME and the XDG directories.",
+            ));
         }
+    };
+    let Some(name) = query.name.as_deref() else {
+        return list_views_all_cmd(query.format(), &entries, streams);
+    };
+    if query.wants_help() {
+        return view_help_all_cmd(name, &entries, streams);
+    }
+    match collect_query_all(name, query, &entries) {
+        Ok(inputs) => emit_view_doc(query, &inputs, cli_env, streams),
         Err(refusal) => streams.refused(&refusal),
     }
 }
 
-fn run_query_all(query: &QueryArgs, cli_env: &CliEnv) -> Result<String, Refusal> {
-    authorize_cross_instance(cli_env)?;
-    let entries = InstallationHome::list_registered(cli_env)
-        .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check HOME and the XDG directories."))?;
-    let mut rows = Vec::new();
-    let mut skipped = Vec::new();
-    for entry in entries {
-        match entry {
-            RegisteredEntry::Invalid { home, error } => {
-                skipped.push(json!({
-                    "instance": home.name,
-                    "reason": "INVALID_REGISTRATION",
-                    "message": error,
-                }));
-            }
-            RegisteredEntry::Valid(reg) => {
-                query_registered_instance(query, &reg, &mut rows, &mut skipped)?;
-            }
-        }
-    }
-    if query.format() == Format::Json {
-        Ok(json!({ "query": query.name, "rows": rows, "skipped": skipped }).to_string())
-    } else {
-        Ok(render_query_all_table(&query.name, &rows, &skipped))
-    }
-}
-
-fn probe_query_inputs(reg: &RegisteredInstance) -> Option<Value> {
-    match reg.home.probe_trail() {
-        Ok(false) => return Some(json!({ "instance": reg.home.name, "reason": "NO_TRAIL" })),
-        Err(msg) => {
-            return Some(json!({
-                "instance": reg.home.name,
-                "reason": "TRAIL_ERROR",
-                "message": msg,
-            }));
-        }
-        Ok(true) => {}
-    }
-    match files_for_dir(&reg.config_dir).and_then(|files| {
-        files
-            .probe_exists(CONFIG)
-            .map_err(|e| format!("{CONFIG}: {e}"))
-    }) {
-        Ok(false) => Some(json!({
-            "instance": reg.home.name,
-            "reason": "CONFIG_NOT_FOUND",
-            "message": format!("{} has no {CONFIG}", reg.config_dir.display()),
-        })),
-        Err(msg) => Some(json!({
-            "instance": reg.home.name,
-            "reason": "CONFIG_ERROR",
-            "message": msg,
-        })),
-        Ok(true) => None,
-    }
-}
-
-fn query_registered_instance(
+fn emit_view_doc<O: Write, E: Write>(
     query: &QueryArgs,
-    reg: &RegisteredInstance,
-    rows: &mut Vec<Value>,
-    skipped: &mut Vec<Value>,
+    inputs: &ViewInputs,
+    cli_env: &CliEnv,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    let doc = match build::view(inputs, &query.filter()) {
+        Ok(doc) => doc,
+        Err(err) => return streams.refused(&view_build_refusal(&err)),
+    };
+    if query.format() == Format::Json {
+        let out = if query.fields.is_empty() {
+            render::json(&doc).map_err(io::Error::other)?
+        } else {
+            view_json_fields(&doc, &query.fields)
+                .map_err(|e| io::Error::other(format!("unknown field {}", e.field)))?
+        };
+        writeln!(streams.out, "{out}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Some(json_col) = query
+        .fields
+        .iter()
+        .find(|f| doc.columns.get(*f).is_some_and(ColumnRole::is_json))
+    {
+        return streams.refused(&cli_refusal(
+            "JSON_ONLY_COLUMN",
+            format!("column {json_col:?} has role \"json\" and cannot be shown in text"),
+            format!(
+                "telar query {} --fields {} --json",
+                doc.view,
+                query.fields.join(",")
+            ),
+        ));
+    }
+    let lay = layout(&cli_env.terminal, inputs.now);
+    let lines = render::view(&doc, &lay);
+    let has_text = query
+        .fields
+        .iter()
+        .any(|f| doc.columns.get(f).is_some_and(ColumnRole::is_text));
+    let pager = if has_text {
+        query.pager_mode()
+    } else {
+        PagerMode::Never
+    };
+    emit_paged(&lines, pager, &cli_env.terminal, streams.out)
+}
+
+fn list_views_cmd<O: Write, E: Write>(
+    format: Format,
+    dir: &Path,
+    cache: CachePolicy,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    let views = match load_views_in(dir, cache) {
+        Ok(v) => v,
+        Err(refusal) => return streams.refused(&refusal),
+    };
+    if format == Format::Json {
+        let out = serde_json::to_string(&json!({ "views": views })).map_err(io::Error::other)?;
+        writeln!(streams.out, "{out}")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if views.is_empty() {
+        writeln!(streams.out, "No views declared.")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let rows: Vec<Vec<String>> = views.into_iter().map(|v| vec![v.name, v.summary]).collect();
+    writeln!(streams.out, "{}", render_table(&["NAME", "SUMMARY"], &rows))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn list_views_all_cmd<O: Write, E: Write>(
+    format: Format,
+    entries: &[RegisteredEntry],
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    let mut rows = Vec::new();
+    let mut json_rows = Vec::new();
+    for entry in entries {
+        if let RegisteredEntry::Valid(reg) = entry
+            && let Ok(views) = load_views_in(&reg.config_dir, CachePolicy::ReadOnly)
+        {
+            for v in views {
+                rows.push(vec![
+                    reg.home.name.clone(),
+                    v.name.clone(),
+                    v.summary.clone(),
+                ]);
+                json_rows.push(json!({ "instance": reg.home.name, "view": v }));
+            }
+        }
+    }
+    if format == Format::Json {
+        writeln!(streams.out, "{}", json!({ "views": json_rows }))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if rows.is_empty() {
+        writeln!(streams.out, "No views declared.")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    writeln!(
+        streams.out,
+        "{}",
+        render_table(&["INSTANCE", "NAME", "SUMMARY"], &rows)
+    )?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn view_help_cmd<O: Write, E: Write>(
+    name: &str,
+    dir: &Path,
+    cache: CachePolicy,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    let views = match load_views_in(dir, cache) {
+        Ok(v) => v,
+        Err(refusal) => return streams.refused(&refusal),
+    };
+    match views.iter().find(|v| v.name == name) {
+        Some(meta) => {
+            writeln!(streams.out, "{}", view_help(meta))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        None => streams.refused(&unknown_view_refusal(name, &views)),
+    }
+}
+
+fn view_help_all_cmd<O: Write, E: Write>(
+    name: &str,
+    entries: &[RegisteredEntry],
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    let mut seen = Vec::new();
+    for entry in entries {
+        if let RegisteredEntry::Valid(reg) = entry
+            && let Ok(views) = load_views_in(&reg.config_dir, CachePolicy::ReadOnly)
+        {
+            if let Some(meta) = views.iter().find(|v| v.name == name) {
+                writeln!(streams.out, "{}", view_help(meta))?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            seen.extend(views);
+        }
+    }
+    streams.refused(&unknown_view_refusal(name, &seen))
+}
+
+fn unknown_view_refusal(name: &str, views: &[ViewMeta]) -> Refusal {
+    let fix = suggest(name, views.iter().map(|v| v.name.as_str())).map_or_else(
+        || String::from("telar query"),
+        |s| format!("telar query {s}"),
+    );
+    cli_refusal(
+        "UNKNOWN_QUERY",
+        format!("the installation declares no view {name:?}"),
+        fix,
+    )
+}
+
+#[derive(Default)]
+struct CollectedAll {
+    first: FirstMeta,
+    instances: Vec<InstanceViewRows>,
+    skipped: Vec<SkippedInstance>,
+}
+
+fn collect_query_all(
+    name: &str,
+    query: &QueryArgs,
+    entries: &[RegisteredEntry],
+) -> Result<ViewInputs, Refusal> {
+    let mut state = CollectedAll::default();
+    for entry in entries {
+        collect_one_instance(name, query, entry, &mut state)?;
+    }
+    let (meta, args) = state
+        .first
+        .unwrap_or_else(|| (empty_view_meta(name), BTreeMap::new()));
+    Ok(ViewInputs {
+        meta,
+        args,
+        instances: state.instances,
+        multi_instance: true,
+        skipped: state.skipped,
+        now: now(),
+    })
+}
+
+type FirstMeta = Option<(ViewMeta, BTreeMap<String, String>)>;
+
+fn collect_one_instance(
+    name: &str,
+    query: &QueryArgs,
+    entry: &RegisteredEntry,
+    state: &mut CollectedAll,
 ) -> Result<(), Refusal> {
+    let reg = match entry {
+        RegisteredEntry::Invalid { home, .. } => {
+            state.skipped.push(SkippedInstance {
+                instance: home.name.clone(),
+                reason: String::from("INVALID_REGISTRATION"),
+            });
+            return Ok(());
+        }
+        RegisteredEntry::Valid(reg) => reg,
+    };
     if let Some(skip) = probe_query_inputs(reg) {
-        skipped.push(skip);
+        state.skipped.push(skip);
         return Ok(());
     }
     let ctx = QueryContext {
@@ -168,62 +522,87 @@ fn query_registered_instance(
         principal: Principal::Installation,
     };
     match run_query_in(
-        &query.name,
+        name,
         &query.args,
         &ctx,
         &reg.config_dir,
         CachePolicy::ReadOnly,
     ) {
-        Ok(decoded) => append_instance_rows(&reg.home.name, decoded, rows),
-        Err(refusal) if matches!(refusal.code(), "UNKNOWN_QUERY" | "NO_TRAIL") => {
-            skipped.push(json!({ "instance": reg.home.name, "reason": refusal.code() }));
+        Ok(res) => {
+            state.first.get_or_insert((res.meta, res.args));
+            state.instances.push(InstanceViewRows {
+                instance: reg.home.name.clone(),
+                rows: res.rows,
+            });
         }
         Err(refusal) if refusal.code() == "INVALID_QUERY_ARGS" => return Err(refusal),
-        Err(refusal) => {
-            skipped.push(json!({
-                "instance": reg.home.name,
-                "reason": refusal.code(),
-                "message": refusal.message(),
-            }));
-        }
+        Err(refusal) => state.skipped.push(SkippedInstance {
+            instance: reg.home.name.clone(),
+            reason: refusal.code().to_owned(),
+        }),
     }
     Ok(())
 }
 
-fn append_instance_rows(instance: &str, decoded: Value, out: &mut Vec<Value>) {
-    let items = match decoded {
-        Value::Array(items) => items,
-        other @ (Value::Null
-        | Value::Bool(_)
-        | Value::Number(_)
-        | Value::String(_)
-        | Value::Object(_)) => vec![other],
-    };
-    for item in items {
-        out.push(attach_instance_field(instance, item));
+fn empty_view_meta(name: &str) -> ViewMeta {
+    ViewMeta {
+        name: name.to_owned(),
+        summary: String::new(),
+        args: Vec::new(),
+        columns: BTreeMap::new(),
+        show: Vec::new(),
+        match_cols: Vec::new(),
+        limit: 50,
+        empty: None,
+        next: Vec::new(),
+        examples: Vec::new(),
     }
 }
 
-fn attach_instance_field(instance: &str, item: Value) -> Value {
-    let mut map = Map::new();
-    map.insert(String::from("instance"), json!(instance));
-    match item {
-        Value::Object(fields) => {
-            for (k, v) in fields {
-                if k != "instance" {
-                    map.insert(k, v);
-                }
-            }
-        }
-        other @ (Value::Null
-        | Value::Bool(_)
-        | Value::Number(_)
-        | Value::String(_)
-        | Value::Array(_)) => {
-            map.insert(String::from("value"), other);
-        }
+fn probe_query_inputs(reg: &RegisteredInstance) -> Option<SkippedInstance> {
+    let skip = |reason: &str| SkippedInstance {
+        instance: reg.home.name.clone(),
+        reason: reason.to_owned(),
+    };
+    match reg.home.probe_trail() {
+        Ok(false) => return Some(skip("NO_TRAIL")),
+        Err(_) => return Some(skip("TRAIL_ERROR")),
+        Ok(true) => {}
     }
-    Value::Object(map)
+    match files_for_dir(&reg.config_dir).and_then(|files| {
+        files
+            .probe_exists(CONFIG)
+            .map_err(|e| format!("{CONFIG}: {e}"))
+    }) {
+        Ok(false) => Some(skip("CONFIG_NOT_FOUND")),
+        Err(_) => Some(skip("CONFIG_ERROR")),
+        Ok(true) => None,
+    }
+}
+
+fn load_views_in(dir: &Path, cache: CachePolicy) -> Result<Vec<ViewMeta>, Refusal> {
+    let failed = |message: String| failure(("QUERY_FAILED", message));
+    let verified = verified_installation_in_with(dir, cache);
+    let Some((_, module)) = verified.map_err(|r| failed(render_refusal(&r)))? else {
+        return Err(failed(String::from(
+            "telar.config.ts imports no installation",
+        )));
+    };
+    let mut transport = JsTransport::open(&module, CallDeadline::default_call())
+        .map_err(|e| failed(e.to_string()))?;
+    admit_views_with_installation(&mut transport)
+}
+
+const fn cache_for(cli_env: &CliEnv) -> CachePolicy {
+    if cli_env.telar_seat.is_some() {
+        CachePolicy::ReadOnly
+    } else {
+        CachePolicy::ReadWrite
+    }
+}
+
+fn view_build_refusal(err: &ViewBuildError) -> Refusal {
+    cli_refusal(err.code, err.message.clone(), err.fix.clone())
 }
 
 fn failure((code, message): QueryFailure) -> Refusal {
@@ -262,14 +641,9 @@ fn run_query(
     args: &[String],
     (resolved, dir): (&Context, &Path),
     cli_env: &CliEnv,
-) -> Result<Value, Refusal> {
+) -> Result<QueryResult, Refusal> {
     let context = query_context(resolved, cli_env)?;
-    let cache = if cli_env.telar_seat.is_some() {
-        CachePolicy::ReadOnly
-    } else {
-        CachePolicy::ReadWrite
-    };
-    run_query_in(name, args, &context, dir, cache)
+    run_query_in(name, args, &context, dir, cache_for(cli_env))
 }
 
 fn run_query_in(
@@ -278,7 +652,7 @@ fn run_query_in(
     context: &QueryContext,
     dir: &Path,
     cache: CachePolicy,
-) -> Result<Value, Refusal> {
+) -> Result<QueryResult, Refusal> {
     let failed = |message: String| failure(("QUERY_FAILED", message));
     let verified = verified_installation_in_with(dir, cache);
     let Some((_, module)) = verified.map_err(|r| failed(render_refusal(&r)))? else {
@@ -295,25 +669,58 @@ fn run_query_in(
     )
     .and_then(|v| serde_json::from_value(v).map_err(|e| format!("install:query: {e}")))
     .map_err(failed)?;
-    let (sql, params) = match resolved {
-        Resolved::Bound { sql, params } => (sql, params),
+    let (sql, params, bound_args, meta) = match resolved {
+        Resolved::Bound {
+            sql,
+            params,
+            args,
+            meta,
+        } => (sql, params, args, *meta),
         Resolved::Refused { code, message, fix } => {
             return Err(cli_refusal(refusal_code(&code), message, fix));
         }
     };
-    let rows = select(context, &sql, &params)?;
-    installation_call_with(
+    let raw_rows = select(context, &sql, &params)?;
+    let decoded = installation_call_with(
         &mut transport,
         "install:query-rows",
-        json!({ "name": name, "rows": rows }),
+        json!({ "name": name, "rows": raw_rows }),
     )
-    .map_err(failed)
+    .map_err(failed)?;
+    let rows = decode_row_maps(decoded).map_err(failed)?;
+    Ok(QueryResult {
+        meta,
+        args: bound_args,
+        rows,
+    })
+}
+
+pub(super) fn decode_row_maps(value: Value) -> Result<RowMaps, String> {
+    let Value::Array(items) = value else {
+        return Err(String::from(
+            "install:query-rows: expected an array of row objects",
+        ));
+    };
+    items
+        .into_iter()
+        .map(|item| match item {
+            Value::Object(map) => Ok(map),
+            Value::Null
+            | Value::Bool(_)
+            | Value::Number(_)
+            | Value::String(_)
+            | Value::Array(_) => Err(String::from(
+                "install:query-rows: each row must be a JSON object",
+            )),
+        })
+        .collect()
 }
 
 fn refusal_code(code: &str) -> &'static str {
     match code {
         "UNKNOWN_QUERY" => "UNKNOWN_QUERY",
         "INVALID_QUERY_ARGS" => "INVALID_QUERY_ARGS",
+        "INVALID_VIEW" => "INVALID_VIEW",
         _ => "QUERY_FAILED",
     }
 }

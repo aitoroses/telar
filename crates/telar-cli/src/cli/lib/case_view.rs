@@ -522,11 +522,24 @@ fn emit_lines(
     terminal: &Terminal,
     out: &mut impl Write,
 ) -> io::Result<ExitCode> {
-    let full = matches!(cmd.mode, CaseMode::Story(_) | CaseMode::Data);
+    let pager = if matches!(cmd.mode, CaseMode::Story(_) | CaseMode::Data) {
+        cmd.pager
+    } else {
+        PagerMode::Never
+    };
+    emit_paged(lines, pager, terminal, out)
+}
+
+pub(super) fn emit_paged(
+    lines: &[Line],
+    pager: PagerMode,
+    terminal: &Terminal,
+    out: &mut impl Write,
+) -> io::Result<ExitCode> {
     let tall = terminal
         .height
         .is_some_and(|h| lines.len() > usize::from(h));
-    if full && terminal.tty && cmd.pager == PagerMode::Auto && tall {
+    if terminal.tty && pager == PagerMode::Auto && tall {
         let mut buf = Vec::new();
         emit(lines, terminal, &mut buf)?;
         if let Ok(text) = String::from_utf8(buf)

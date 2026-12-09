@@ -55,8 +55,8 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../packages/telar/src/read.ts"),
     ),
     (
-        "query.ts",
-        include_str!("../../../../../packages/telar/src/query.ts"),
+        "view.ts",
+        include_str!("../../../../../packages/telar/src/view.ts"),
     ),
     (
         "protocol.ts",
