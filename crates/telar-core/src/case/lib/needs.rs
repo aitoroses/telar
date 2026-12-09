@@ -1,5 +1,5 @@
 use super::computed::CaseEvaluator;
-use super::effects::step_open_child_problem;
+use super::effects::{ChildOpenPolicy, OpenChildInput, step_open_child_problem};
 use super::read::AwaitedCase;
 use super::reducer::has_open_children;
 use super::steps::step_bound_blocked;
@@ -50,6 +50,8 @@ pub(super) struct NeedInputs<'a> {
     pub computed: Option<&'a ComputedHolds>,
     pub possible_computed: Option<&'a PossibleComputed>,
     pub bound_eval: BoundEval,
+    pub child_input: OpenChildInput<'a>,
+    pub child_policy: Option<ChildOpenPolicy<'a>>,
 }
 
 impl<'a> NeedInputs<'a> {
@@ -76,6 +78,11 @@ pub(super) enum PeerEval<'a> {
 }
 
 impl PeerEval<'_> {
+    pub(super) const fn validators(&self) -> &ValidatorRegistry {
+        let (Self::Check(validators, _) | Self::Case(validators, _)) = self;
+        validators
+    }
+
     fn validate_args(&self, spec: &CasesSpec, decl: &CheckDecl, resolved: &DataMap) -> bool {
         let (Self::Check(validators, _) | Self::Case(validators, _)) = self;
         validate_data_map(&decl.input_schema, resolved, spec.schemas(), validators).is_empty()
@@ -102,7 +109,15 @@ pub(super) fn eval_step_needs(
     inputs: NeedInputs<'_>,
     eval: &mut PeerEval<'_>,
 ) -> Result<Option<UsedNeeds>, ReplayError> {
-    if step_open_child_problem(world, case_id, step).is_some() {
+    if step_open_child_problem(
+        world,
+        (case_id, step),
+        inputs.child_input,
+        eval.validators(),
+        inputs.child_policy,
+    )
+    .is_some()
+    {
         return Ok(None);
     }
     let mut used = UsedNeeds::default();
@@ -790,6 +805,7 @@ pub(super) fn step_needs_hold(
 ) -> bool {
     let inputs = NeedInputs {
         message: table.batch_messages.get(case_id),
+        child_input: OpenChildInput::Full(None),
         ..NeedInputs::default()
     }
     .with_overlay(computed);
@@ -904,7 +920,14 @@ fn peer_ready_for_slot(
             || step.optional
             || step_bound_blocked(peer, step)
             || closes_over_open_children(proto, step, table, peer)
-            || step_open_child_problem(world, &peer.snapshot.id, step).is_some()
+            || step_open_child_problem(
+                world,
+                (&peer.snapshot.id, step),
+                OpenChildInput::PreAnswer,
+                eval.validators(),
+                None,
+            )
+            .is_some()
             || !step.slot_needs().contains(&slot)
         {
             continue;

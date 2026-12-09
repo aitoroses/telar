@@ -1,5 +1,8 @@
 use super::computed::Memo;
-use super::effects::{AuthorizationProof, authorize_seat, step_open_child_problem};
+use super::effects::{
+    AuthorizationProof, EffectProblem, OpenChildInput, OpenDataProblem, authorize_seat,
+    step_open_child_problem,
+};
 use super::engine::Engine;
 use super::engine_errors::EngineError;
 use super::engine_ops::{attach_case_guide, check_case_and_seat, pinned_spec};
@@ -131,11 +134,64 @@ pub(super) fn step_authorization(
     })
 }
 
+fn open_child_refusal(problem: EffectProblem) -> EngineError {
+    match problem {
+        EffectProblem::ChildOpen(OpenDataProblem::UnknownCase(case_id)) => {
+            EngineError::UnknownCase { case_id }
+        }
+        EffectProblem::ChildOpen(OpenDataProblem::PredecessorNotClosed(case_id)) => {
+            EngineError::PredecessorNotClosed { case_id }
+        }
+        EffectProblem::ChildOpen(OpenDataProblem::PredecessorProtocolMismatch {
+            case_id,
+            expected,
+            actual,
+        }) => EngineError::PredecessorProtocolMismatch {
+            case_id,
+            expected,
+            actual,
+        },
+        EffectProblem::ChildOpen(OpenDataProblem::PredecessorFieldMissing { case_id, field }) => {
+            EngineError::PredecessorFieldMissing { case_id, field }
+        }
+        EffectProblem::ChildOpen(OpenDataProblem::ForbiddenField(field)) => {
+            EngineError::ForbiddenInitialField { field }
+        }
+        EffectProblem::ChildOpen(OpenDataProblem::InvalidData(reason))
+        | EffectProblem::Unjustified(reason) => EngineError::UnsatisfiedNeed {
+            reason,
+            guide: None,
+        },
+    }
+}
+
+pub(super) type AnswerNeedContext<'a> = (
+    &'a AnswerEvidence,
+    Option<&'a AuthorizationProof>,
+    OpenChildInput<'a>,
+);
+
 pub(super) fn verify_answer_step_needs(
+    world: (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
+    step: (&ProtocolSpec, &StepSpec),
+    case_id: &CaseId,
+    (ans, auth_proof): (&AnswerEvidence, Option<&AuthorizationProof>),
+    eval: (Option<ComputedOverlay<'_>>, &mut PeerEval<'_>),
+) -> Result<(), EngineError> {
+    verify_answer_step_needs_with(
+        world,
+        step,
+        case_id,
+        (ans, auth_proof, OpenChildInput::PreAnswer),
+        eval,
+    )
+}
+
+pub(super) fn verify_answer_step_needs_with(
     world @ (_, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
     (proto, step): (&ProtocolSpec, &StepSpec),
     case_id: &CaseId,
-    (ans, auth_proof): (&AnswerEvidence, Option<&AuthorizationProof>),
+    (ans, auth_proof, child_input): AnswerNeedContext<'_>,
     (computed, eval): (Option<ComputedOverlay<'_>>, &mut PeerEval<'_>),
 ) -> Result<(), EngineError> {
     let Some(rec) = table.cases.get(case_id) else {
@@ -147,11 +203,10 @@ pub(super) fn verify_answer_step_needs(
             guide: None,
         });
     }
-    if let Some(reason) = step_open_child_problem(world, case_id, step) {
-        return Err(EngineError::UnsatisfiedNeed {
-            reason,
-            guide: None,
-        });
+    if let Some(problem) =
+        step_open_child_problem(world, (case_id, step), child_input, eval.validators(), None)
+    {
+        return Err(open_child_refusal(problem));
     }
     let auth = auth_proof.map(|p| BatchAuthorization {
         class: p.class.clone(),
@@ -163,6 +218,7 @@ pub(super) fn verify_answer_step_needs(
         answer: Some(ans),
         auth: auth.as_ref(),
         bound_eval: BoundEval::OrBlocked,
+        child_input,
         ..NeedInputs::default()
     }
     .with_overlay(computed);
@@ -499,6 +555,7 @@ pub(super) fn direct_message_step(
     };
     let inputs = NeedInputs {
         message: Some(&msg),
+        child_input: OpenChildInput::Full(None),
         ..NeedInputs::default()
     };
     select_message_step(world, proto, rec, inputs, eval).cloned()

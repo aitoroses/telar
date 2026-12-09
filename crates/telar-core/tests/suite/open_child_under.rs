@@ -522,6 +522,196 @@ mod tests {
         w.replay_ok();
     }
 
+    fn fallback_v2_with_helper(followup_final: &str, conv_needs_final: Option<&str>) -> Value {
+        let mut s = fallback_spec(followup_final);
+        s["roles"]["helper"] = json!({"view": "all"});
+        s["roster"]["bindings"]["helper"] = json!({"by": "all"});
+        s["protocols"]["outcome"]["steps"][0]["then"][0]["forRole"] = json!("helper");
+        s["protocols"]["followup"]["steps"][0]["needs"] = json!([
+            {"kind": "answer", "roles": ["helper"], "shape": "ans", "variants": ["Finish"]}
+        ]);
+        if let Some(state) = conv_needs_final {
+            s["protocols"]["conv"]["steps"][1]["needs"][1] = json!({
+                "kind": "children", "protocol": "followup", "condition": "ended-in", "state": state, "allowEmpty": true
+            });
+        } else {
+            s["protocols"]["conv"]["steps"][1]["needs"][1] = json!({
+                "kind": "children", "protocol": "followup", "condition": "ended", "allowEmpty": true
+            });
+        }
+        s
+    }
+
+    #[test]
+    fn mixed_version_fallback_missing_role_is_ineligible_and_refuses_atomically() {
+        let v1_raw = fallback_spec("v1-done");
+        let mut w = World::new(&v1_raw);
+        let conv = w.root.clone();
+        let outcome = opened_id(&w.answer(&conv, "Spawn").unwrap());
+
+        let v2_raw = fallback_v2_with_helper("v2-done", Some("v2-done"));
+        let v2 = admit(&v2_raw);
+        let v2_hash = v2.cases().cases_hash().clone();
+        w.eng.adopt_spec(v2, None).unwrap();
+        w.eng
+            .move_cases(&[CaseMove::plain(outcome.clone())])
+            .unwrap();
+
+        let cand = Candidate::Answer {
+            variant: Some(String::from("FollowUp")),
+        };
+        assert!(!seat_variants(&w.eng, &w.lead, &outcome).contains(&String::from("FollowUp")));
+        assert!(!next_step_names(&w.eng, &outcome).contains(&String::from("followup")));
+        assert_eq!(
+            w.eng
+                .admission((&outcome, &w.lead), &cand)
+                .unwrap_err()
+                .code(),
+            "UNSATISFIED_NEED"
+        );
+
+        let before_len = w.eng.store().read_all().unwrap().len();
+        let before_snaps = w.eng.snapshots();
+        let err = w.answer(&outcome, "FollowUp").unwrap_err();
+        assert_eq!(err.code(), "UNSATISFIED_NEED");
+        assert_eq!(w.eng.store().read_all().unwrap().len(), before_len);
+        assert_eq!(w.eng.snapshots(), before_snaps);
+
+        w.eng.move_cases(&[CaseMove::plain(conv.clone())]).unwrap();
+        assert!(seat_variants(&w.eng, &w.lead, &outcome).contains(&String::from("FollowUp")));
+        assert!(next_step_names(&w.eng, &outcome).contains(&String::from("followup")));
+        assert!(matches!(
+            w.eng.admission((&outcome, &w.lead), &cand).unwrap(),
+            Admission::Step(s) if s.as_str() == "followup"
+        ));
+        let followup = opened_id(&w.answer(&outcome, "FollowUp").unwrap());
+        assert_eq!(w.eng.snapshot(&followup).unwrap().parent(), Some(&conv));
+        assert_eq!(w.eng.snapshot(&followup).unwrap().spec_version(), &v2_hash);
+        assert_eq!(
+            w.eng
+                .snapshot(&followup)
+                .unwrap()
+                .for_role()
+                .map(RoleName::as_str),
+            Some("helper")
+        );
+        w.replay_ok();
+    }
+
+    #[test]
+    fn mixed_version_automatic_under_skips_when_no_candidate_can_open_child() {
+        let v1_raw = fallback_spec("v1-done");
+        let mut w = World::new(&v1_raw);
+        let conv = w.root.clone();
+        let outcome = opened_id(&w.answer(&conv, "Spawn").unwrap());
+
+        let mut v2_raw = fallback_v2_with_helper("v2-done", Some("v2-done"));
+        v2_raw["protocols"]["outcome"]["states"] = json!(["open", "spawned", "done"]);
+        v2_raw["protocols"]["outcome"]["steps"] = json!([
+            {"name": "auto-followup", "from": "open", "to": "spawned", "needs": [], "then": [
+                {"kind": "open-child", "protocol": "followup", "under": "conv", "forRole": "helper", "dataMap": {"title": {"$field": "title"}}}
+            ]},
+            {"name": "finish-open", "from": "open", "to": "done", "needs": [lead_ans("Finish")], "then": []},
+            {"name": "finish-spawned", "from": "spawned", "to": "done", "needs": [lead_ans("Finish")], "then": []}
+        ]);
+        w.eng.adopt_spec(admit(&v2_raw), None).unwrap();
+        w.eng
+            .move_cases(&[CaseMove::plain(outcome.clone())])
+            .unwrap();
+
+        assert_eq!(w.eng.snapshot(&outcome).unwrap().state().as_str(), "open");
+        assert!(!next_step_names(&w.eng, &outcome).contains(&String::from("auto-followup")));
+        w.replay_ok();
+    }
+
+    #[test]
+    fn mixed_version_fallback_data_schema_mismatch_is_ineligible_and_refuses_atomically() {
+        let v1_raw = fallback_spec("v1-done");
+        let mut w = World::new(&v1_raw);
+        let conv = w.root.clone();
+        let outcome = opened_id(&w.answer(&conv, "Spawn").unwrap());
+
+        let mut v2_raw = fallback_spec("v2-done");
+        v2_raw["schemas"]["followup-data"] = json!({
+            "kind": "struct",
+            "fields": {
+                "title": {"schema": {"kind": "ref", "schema": "str"}},
+                "tag": {"schema": {"kind": "ref", "schema": "str"}}
+            }
+        });
+        v2_raw["protocols"]["followup"]["data"] = json!("followup-data");
+        v2_raw["protocols"]["outcome"]["steps"][0]["then"][0]["dataMap"] = json!({
+            "title": {"$field": "title"},
+            "tag": {"$literal": "urgent"}
+        });
+        w.eng.adopt_spec(admit(&v2_raw), None).unwrap();
+        w.eng
+            .move_cases(&[CaseMove::plain(outcome.clone())])
+            .unwrap();
+
+        let cand = Candidate::Answer {
+            variant: Some(String::from("FollowUp")),
+        };
+        assert!(!seat_variants(&w.eng, &w.lead, &outcome).contains(&String::from("FollowUp")));
+        assert!(!next_step_names(&w.eng, &outcome).contains(&String::from("followup")));
+        assert_eq!(
+            w.eng
+                .admission((&outcome, &w.lead), &cand)
+                .unwrap_err()
+                .code(),
+            "UNSATISFIED_NEED"
+        );
+        let before_len = w.eng.store().read_all().unwrap().len();
+        let err = w.answer(&outcome, "FollowUp").unwrap_err();
+        assert_eq!(err.code(), "UNSATISFIED_NEED");
+        assert_eq!(w.eng.store().read_all().unwrap().len(), before_len);
+        w.replay_ok();
+    }
+
+    #[test]
+    fn mixed_version_compatible_adopted_under_opens_with_new_role_on_adopted_spec() {
+        let mut v1_raw = fallback_spec("v1-done");
+        v1_raw["protocols"]["conv"]["steps"][1]["needs"][1] = json!({
+            "kind": "children", "protocol": "followup", "condition": "ended", "allowEmpty": true
+        });
+        let v1_hash = admit(&v1_raw).cases().cases_hash().clone();
+        let mut w = World::new(&v1_raw);
+        let conv = w.root.clone();
+        let outcome = opened_id(&w.answer(&conv, "Spawn").unwrap());
+
+        let v2_raw = fallback_v2_with_helper("v2-done", None);
+        let v2 = admit(&v2_raw);
+        let v2_hash = v2.cases().cases_hash().clone();
+        w.eng.adopt_spec(v2, None).unwrap();
+        w.eng
+            .move_cases(&[CaseMove::plain(outcome.clone())])
+            .unwrap();
+        assert_eq!(w.eng.snapshot(&conv).unwrap().spec_version(), &v1_hash);
+        assert_eq!(w.eng.snapshot(&outcome).unwrap().spec_version(), &v2_hash);
+
+        let cand = Candidate::Answer {
+            variant: Some(String::from("FollowUp")),
+        };
+        assert!(seat_variants(&w.eng, &w.lead, &outcome).contains(&String::from("FollowUp")));
+        assert!(next_step_names(&w.eng, &outcome).contains(&String::from("followup")));
+        assert!(matches!(
+            w.eng.admission((&outcome, &w.lead), &cand).unwrap(),
+            Admission::Step(s) if s.as_str() == "followup"
+        ));
+        let followup = opened_id(&w.answer(&outcome, "FollowUp").unwrap());
+        assert_eq!(w.eng.snapshot(&followup).unwrap().parent(), Some(&conv));
+        assert_eq!(w.eng.snapshot(&followup).unwrap().spec_version(), &v2_hash);
+        assert_eq!(
+            w.eng
+                .snapshot(&followup)
+                .unwrap()
+                .for_role()
+                .map(RoleName::as_str),
+            Some("helper")
+        );
+        w.replay_ok();
+    }
+
     #[test]
     fn replay_rejects_forged_parent_on_under_child_open() {
         let mut w = World::new(&base_spec());

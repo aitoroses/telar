@@ -1,10 +1,10 @@
 use super::acks::{admit_message_ack, stage_message_ack};
 use super::answer::{AdmittedAnswer, check_answer};
 use super::computed::{Memo, evaluate_step_computed};
-use super::effects::AuthorizationProof;
+use super::effects::{AuthorizationProof, OpenChildInput};
 use super::engine::Engine;
 use super::engine_commit::{
-    check_step_auth, check_step_bound, commit_answer_step, verify_answer_step_needs,
+    check_step_auth, check_step_bound, commit_answer_step, verify_answer_step_needs_with,
 };
 use super::engine_errors::EngineError;
 use super::engine_stager::{StagedBatch, Stager};
@@ -384,11 +384,11 @@ fn verify_needs_with_guide(
     (evidence, auth_proof, computed): AnswerCheckInputs<'_>,
     eval: &mut PeerEval<'_>,
 ) -> Result<(), EngineError> {
-    verify_answer_step_needs(
+    verify_answer_step_needs_with(
         (artifacts, table),
         (proto, step),
         case_id,
-        (evidence, auth_proof),
+        (evidence, auth_proof, OpenChildInput::Answer(evidence)),
         (computed.map(ComputedOverlay::Evaluated), eval),
     )
     .map_err(|err| {

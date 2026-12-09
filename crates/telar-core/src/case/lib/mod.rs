@@ -60,8 +60,8 @@ pub use self::replay::{
 pub use self::wait_withdraw::ActiveWait;
 
 use self::delivery::{PendingDelivery, RecordedMessage};
-use self::effects::PendingEffect;
-use self::rule_version::OpenRules;
+use self::effects::{ChildOpenPolicy, PendingEffect};
+use self::rule_version::{OpenRules, RuleVersion};
 use crate::protocol::{
     ActionId, BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckObserveDecl,
     ClassName, DataMap, ExactJson, FactId, JsonInteger, MessageKindName, NonEmptyString,
@@ -658,6 +658,7 @@ pub(super) struct CaseTable {
     pub sources: BTreeMap<NonEmptyString, SourceRecord>,
     pub slot_limits: BTreeMap<SlotName, SlotLimit>,
     pub state_seq: u64,
+    pub adopted_spec: Option<CasesHash>,
 }
 
 #[derive(Debug, Clone)]
@@ -681,6 +682,25 @@ impl CaseTable {
 
     pub(super) fn role_available(&self, role: &RoleName) -> bool {
         self.role_availability.get(role).copied().unwrap_or(true)
+    }
+
+    fn adopted_cases<'a>(
+        &self,
+        artifacts: &'a BTreeMap<CasesHash, CasesSpec>,
+    ) -> Option<&'a CasesSpec> {
+        self.adopted_spec
+            .as_ref()
+            .and_then(|hash| artifacts.get(hash))
+    }
+
+    fn child_open_policy<'a>(
+        &self,
+        artifacts: &'a BTreeMap<CasesHash, CasesSpec>,
+    ) -> ChildOpenPolicy<'a> {
+        ChildOpenPolicy {
+            adopted: self.adopted_cases(artifacts),
+            rule_version: RuleVersion::CURRENT,
+        }
     }
 }
 

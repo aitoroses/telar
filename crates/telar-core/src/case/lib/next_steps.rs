@@ -1,5 +1,5 @@
 use super::computed::eval_std_computed;
-use super::effects::step_open_child_problem;
+use super::effects::step_open_child_blocked;
 use super::needs::{PeerEval, slot_occupancy};
 use super::steps::step_bound_blocked;
 use super::table_apply::{any_need_already_met, need_ruled_out, resolve_args};
@@ -79,7 +79,7 @@ pub(super) fn compute_next_steps(
         .iter()
         .filter(|s| {
             s.from == rec.snapshot.state
-                && step_open_child_problem((artifacts, table), case_id, s).is_none()
+                && !step_open_child_blocked((artifacts, table), (case_id, s), validators)
         })
         .map(|step| {
             let computed =

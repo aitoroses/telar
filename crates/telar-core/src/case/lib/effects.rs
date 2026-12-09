@@ -1,14 +1,14 @@
 use super::digest::fill_digests;
 use super::rule_version::RuleVersion;
 use super::table_apply::join_display;
-use super::{BatchAnswer, BatchMessage, CasePhase, CaseRecord, CaseTable};
+use super::{AnswerEvidence, BatchAnswer, BatchMessage, CasePhase, CaseRecord, CaseTable};
 use crate::protocol::{
     ActionId, ArgValue, Attempt, BoundKey, BoundLimit, BoundSpec, CaseId, CasesHash, CasesSpec,
     CauseField, ChildrenCondition, ClassAuthority, ClassName, DataMap, EffectSpec, ExactJson,
-    FactId, ManagedFieldSource, MessageKindName, NeedSpec, NonEmptyString, ProtocolName,
-    ProtocolSpec, RecordDataSource, RecordMode, RoleName, SchemaName, SeatField, StepBound,
-    StepName, StepSpec, TypeSchema, TypeSchemaKind, ValidatorRegistry, WithdrawSpec,
-    validate_data_map,
+    FactId, FieldSchema, ManagedFieldSource, MessageKindName, NeedSpec, NonEmptyString,
+    ProtocolName, ProtocolSpec, RecordDataSource, RecordMode, RoleName, SchemaName, SeatField,
+    StepBound, StepName, StepSpec, TypeSchema, TypeSchemaKind, ValidatorRegistry, WithdrawSpec,
+    validate_data_map, validate_value,
 };
 use crate::seat::{EligibleSeat, SeatId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -377,7 +377,10 @@ pub(super) struct ChildOpenTarget<'a> {
     pub scope_field: Option<&'a str>,
 }
 
-fn struct_has_field(spec: &CasesSpec, schema: &SchemaName, field: &str) -> bool {
+fn struct_fields<'a>(
+    spec: &'a CasesSpec,
+    schema: &SchemaName,
+) -> Option<&'a BTreeMap<String, FieldSchema>> {
     let mut cur = spec.schemas().get(schema);
     let mut seen = BTreeSet::new();
     while let Some(TypeSchema {
@@ -386,14 +389,19 @@ fn struct_has_field(spec: &CasesSpec, schema: &SchemaName, field: &str) -> bool 
     }) = cur
     {
         if !seen.insert(target) {
-            return false;
+            return None;
         }
         cur = spec.schemas().get(target);
     }
-    matches!(
-        cur.map(|s| &s.kind),
-        Some(TypeSchemaKind::Struct { fields, .. }) if fields.contains_key(field)
-    )
+    if let Some(TypeSchemaKind::Struct { fields, .. }) = cur.map(|s| &s.kind) {
+        Some(fields)
+    } else {
+        None
+    }
+}
+
+fn struct_has_field(spec: &CasesSpec, schema: &SchemaName, field: &str) -> bool {
+    struct_fields(spec, schema).is_some_and(|fields| fields.contains_key(field))
 }
 
 fn needs_compatible_with_child(
@@ -496,7 +504,163 @@ fn resolve_scope_field(
         .transpose()
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) enum OpenChildInput<'a> {
+    Full(Option<&'a BatchAnswer>),
+    Answer(&'a AnswerEvidence),
+    #[default]
+    PreAnswer,
+}
+
+enum EvaluatedChildData {
+    Complete(DataMap),
+    Partial {
+        known: DataMap,
+        deferred: BTreeSet<String>,
+    },
+}
+
+pub(super) struct ResolvedOpenChild {
+    pub attach_parent_id: CaseId,
+    pub spec_version: CasesHash,
+    pub data: DataMap,
+    pub scope: Option<NonEmptyString>,
+}
+
+pub(super) enum OpenChildResolution {
+    Resolved(ResolvedOpenChild),
+    Deferred,
+}
+
 pub(super) type ResolvedChildOpen = (CasesHash, DataMap, Option<NonEmptyString>);
+
+fn managed_fills_field(proto: &ProtocolSpec, name: &str) -> bool {
+    proto
+        .engine_managed_fields
+        .get(name)
+        .is_some_and(|p| !matches!(p.source, ManagedFieldSource::Unsourced))
+}
+
+fn check_partial_child_data(
+    child_proto: &ProtocolSpec,
+    (known, deferred): (&DataMap, &BTreeSet<String>),
+    cases: &BTreeMap<CaseId, CaseRecord>,
+    (cand, validators): (&CasesSpec, &ValidatorRegistry),
+    scope_field: Option<&str>,
+) -> Result<(), EffectProblem> {
+    for (field, policy) in &child_proto.engine_managed_fields {
+        if !policy.allow_from_parent_effect
+            && (known.contains_key(field) || deferred.contains(field))
+        {
+            return Err(EffectProblem::ChildOpen(OpenDataProblem::ForbiddenField(
+                field.clone(),
+            )));
+        }
+    }
+    if let Some(pf) = child_proto.predecessor_field.as_deref()
+        && !deferred.contains(pf)
+    {
+        resolve_predecessor_for_open(child_proto, known, cases)
+            .map_err(EffectProblem::ChildOpen)?;
+    }
+    if let Some(fields) = struct_fields(cand, &child_proto.data_schema) {
+        validate_partial_struct_fields(child_proto, fields, (known, deferred), (cand, validators))?;
+    }
+    if let Some(sf) = scope_field
+        && !deferred.contains(sf)
+        && !managed_fills_field(child_proto, sf)
+    {
+        resolve_scope_field(known, Some(sf))?;
+    }
+    Ok(())
+}
+
+fn validate_partial_struct_fields(
+    child_proto: &ProtocolSpec,
+    fields: &BTreeMap<String, FieldSchema>,
+    (known, deferred): (&DataMap, &BTreeSet<String>),
+    (cand, validators): (&CasesSpec, &ValidatorRegistry),
+) -> Result<(), EffectProblem> {
+    for key in known.keys().chain(deferred.iter()) {
+        if !fields.contains_key(key) {
+            return Err(EffectProblem::ChildOpen(OpenDataProblem::InvalidData(
+                format!("unknown field {key:?}"),
+            )));
+        }
+    }
+    for (name, field) in fields {
+        if let Some(val) = known.get(name) {
+            let errs = validate_value(&field.schema, val, cand.schemas(), validators);
+            if !errs.is_empty() {
+                return Err(EffectProblem::ChildOpen(OpenDataProblem::InvalidData(
+                    join_display(errs),
+                )));
+            }
+        } else if !field.optional
+            && !deferred.contains(name)
+            && !managed_fills_field(child_proto, name)
+        {
+            return Err(EffectProblem::ChildOpen(OpenDataProblem::InvalidData(
+                format!("missing field {name:?}"),
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CandidateFit {
+    Adopted,
+    ParentPinned,
+}
+
+fn check_candidate_spec(
+    target: &ChildOpenTarget<'_>,
+    evaluated: &EvaluatedChildData,
+    cases: &BTreeMap<CaseId, CaseRecord>,
+    (cand, validators): (&CasesSpec, &ValidatorRegistry),
+    fit: CandidateFit,
+) -> Result<Option<ResolvedChildOpen>, EffectProblem> {
+    let child_proto = cand
+        .protocols()
+        .get(target.protocol)
+        .ok_or_else(|| format!("unknown child protocol {}", target.protocol))?;
+    if !cand.roles().contains_key(target.for_role) {
+        return Err(EffectProblem::Unjustified(format!(
+            "unknown role {} on parent spec {}",
+            target.for_role,
+            cand.cases_hash()
+        )));
+    }
+    if fit == CandidateFit::Adopted
+        && !child_fits_parent(target.parent, target.protocol, child_proto, cand)
+    {
+        return Err(EffectProblem::Unjustified(format!(
+            "adopted child {} does not fit attachment parent",
+            target.protocol
+        )));
+    }
+    match evaluated {
+        EvaluatedChildData::Complete(raw_data) => {
+            let admitted =
+                admit_child_open_data(child_proto, raw_data.clone(), cases, (cand, validators))
+                    .map_err(EffectProblem::ChildOpen)?
+                    .into_inner();
+            let scope = resolve_scope_field(&admitted, target.scope_field)?;
+            Ok(Some((cand.cases_hash().clone(), admitted, scope)))
+        }
+        EvaluatedChildData::Partial { known, deferred } => {
+            check_partial_child_data(
+                child_proto,
+                (known, deferred),
+                cases,
+                (cand, validators),
+                target.scope_field,
+            )?;
+            Ok(None)
+        }
+    }
+}
 
 fn try_adopt_child_open(
     target: &ChildOpenTarget<'_>,
@@ -504,52 +668,45 @@ fn try_adopt_child_open(
     cases: &BTreeMap<CaseId, CaseRecord>,
     (adopted, validators): (&CasesSpec, &ValidatorRegistry),
 ) -> Option<ResolvedChildOpen> {
-    let child_proto = adopted.protocols().get(target.protocol)?;
-    if !adopted.roles().contains_key(target.for_role) {
-        return None;
-    }
-    if !child_fits_parent(target.parent, target.protocol, child_proto, adopted) {
-        return None;
-    }
-    let admitted =
-        admit_child_open_data(child_proto, raw_data.clone(), cases, (adopted, validators))
-            .ok()?
-            .into_inner();
-    let scope = resolve_scope_field(&admitted, target.scope_field).ok()?;
-    Some((adopted.cases_hash().clone(), admitted, scope))
+    let evaluated = EvaluatedChildData::Complete(raw_data.clone());
+    check_candidate_spec(
+        target,
+        &evaluated,
+        cases,
+        (adopted, validators),
+        CandidateFit::Adopted,
+    )
+    .ok()
+    .flatten()
 }
 
-pub(super) fn resolve_child_open(
+fn resolve_child_for_candidates(
     target: &ChildOpenTarget<'_>,
-    raw_data: DataMap,
+    evaluated: &EvaluatedChildData,
     cases: &BTreeMap<CaseId, CaseRecord>,
-    (parent_spec, validators): (&CasesSpec, &ValidatorRegistry),
+    (attach_spec, validators): (&CasesSpec, &ValidatorRegistry),
     policy: ChildOpenPolicy<'_>,
-) -> Result<ResolvedChildOpen, EffectProblem> {
+) -> Result<Option<ResolvedChildOpen>, EffectProblem> {
     if policy.rule_version.adopts_child_version()
         && let Some(adopted) = policy.adopted
-        && adopted.cases_hash() != parent_spec.cases_hash()
-        && let Some(resolved) =
-            try_adopt_child_open(target, &raw_data, cases, (adopted, validators))
+        && adopted.cases_hash() != attach_spec.cases_hash()
+        && let Ok(resolved) = check_candidate_spec(
+            target,
+            evaluated,
+            cases,
+            (adopted, validators),
+            CandidateFit::Adopted,
+        )
     {
         return Ok(resolved);
     }
-    let child_proto = parent_spec
-        .protocols()
-        .get(target.protocol)
-        .ok_or_else(|| format!("unknown child protocol {}", target.protocol))?;
-    if !parent_spec.roles().contains_key(target.for_role) {
-        return Err(EffectProblem::Unjustified(format!(
-            "unknown role {} on parent spec {}",
-            target.for_role,
-            parent_spec.cases_hash()
-        )));
-    }
-    let admitted = admit_child_open_data(child_proto, raw_data, cases, (parent_spec, validators))
-        .map_err(EffectProblem::ChildOpen)?
-        .into_inner();
-    let scope = resolve_scope_field(&admitted, target.scope_field)?;
-    Ok((parent_spec.cases_hash().clone(), admitted, scope))
+    check_candidate_spec(
+        target,
+        evaluated,
+        cases,
+        (attach_spec, validators),
+        CandidateFit::ParentPinned,
+    )
 }
 
 pub(super) fn resolve_miss_open(
@@ -925,27 +1082,153 @@ fn find_open_ancestor<'a>(
 
 type AttachTarget<'a> = (CaseId, &'a CasesSpec, &'a ProtocolSpec);
 
+pub(super) struct OpenChildRequest<'a> {
+    pub case_id: &'a CaseId,
+    pub spec: &'a CasesSpec,
+    pub proto: &'a ProtocolSpec,
+    pub case_data: &'a DataMap,
+    pub effect: ChildSpecTuple<'a>,
+    pub input: OpenChildInput<'a>,
+}
+
+fn eval_child_data(
+    data_map: &BTreeMap<String, ArgValue>,
+    case_data: &DataMap,
+    input: OpenChildInput<'_>,
+) -> Result<EvaluatedChildData, EffectProblem> {
+    match input {
+        OpenChildInput::Full(ans) => eval_arg_map(data_map, case_data, ans)
+            .map(EvaluatedChildData::Complete)
+            .map_err(EffectProblem::Unjustified),
+        OpenChildInput::Answer(evidence) => {
+            let ans = BatchAnswer {
+                fact: FactId::from_counter(1),
+                evidence: evidence.clone(),
+            };
+            eval_arg_map(data_map, case_data, Some(&ans))
+                .map(EvaluatedChildData::Complete)
+                .map_err(EffectProblem::Unjustified)
+        }
+        OpenChildInput::PreAnswer => eval_pre_answer_data(data_map, case_data),
+    }
+}
+
+fn eval_pre_answer_data(
+    data_map: &BTreeMap<String, ArgValue>,
+    case_data: &DataMap,
+) -> Result<EvaluatedChildData, EffectProblem> {
+    let mut known = DataMap::new();
+    let mut deferred = BTreeSet::new();
+    for (key, arg) in data_map {
+        match arg {
+            ArgValue::Field(_) | ArgValue::Literal(_) => {
+                let value = eval_arg(arg, case_data, None).map_err(EffectProblem::Unjustified)?;
+                known.insert(key.clone(), value);
+            }
+            ArgValue::Answer(_) | ArgValue::Seat(_) | ArgValue::Cause(_) => {
+                deferred.insert(key.clone());
+            }
+        }
+    }
+    if deferred.is_empty() {
+        Ok(EvaluatedChildData::Complete(known))
+    } else {
+        Ok(EvaluatedChildData::Partial { known, deferred })
+    }
+}
+
+pub(super) fn resolve_open_child(
+    req: &OpenChildRequest<'_>,
+    world @ (_, cases): EffectWorld<'_>,
+    validators: &ValidatorRegistry,
+    policy: ChildOpenPolicy<'_>,
+) -> Result<OpenChildResolution, EffectProblem> {
+    let (protocol, under, for_role, scope_field, data_map) = req.effect;
+    let (attach_parent_id, attach_spec, attach_proto) =
+        resolve_attach_parent((req.case_id, req.proto), (protocol, under), world, req.spec)?;
+    let evaluated = eval_child_data(data_map, req.case_data, req.input)?;
+    let target = ChildOpenTarget {
+        parent: Some((attach_spec, attach_proto)),
+        protocol,
+        for_role,
+        scope_field,
+    };
+    let resolved = resolve_child_for_candidates(
+        &target,
+        &evaluated,
+        cases,
+        (attach_spec, validators),
+        policy,
+    )?;
+    Ok(match resolved {
+        Some((spec_version, data, scope)) => OpenChildResolution::Resolved(ResolvedOpenChild {
+            attach_parent_id,
+            spec_version,
+            data,
+            scope,
+        }),
+        None => OpenChildResolution::Deferred,
+    })
+}
+
 pub(super) fn step_open_child_problem(
     (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
-    case_id: &CaseId,
-    step: &StepSpec,
-) -> Option<String> {
+    (case_id, step): (&CaseId, &StepSpec),
+    input: OpenChildInput<'_>,
+    validators: &ValidatorRegistry,
+    policy: Option<ChildOpenPolicy<'_>>,
+) -> Option<EffectProblem> {
+    let rec = table.cases.get(case_id)?;
+    let spec = artifacts.get(&rec.snapshot.spec_version)?;
+    let proto = spec.protocols().get(&rec.snapshot.protocol)?;
+    let policy = policy.unwrap_or_else(|| table.child_open_policy(artifacts));
     for effect in &step.then {
         let EffectSpec::OpenChild {
             protocol,
-            under: Some(target_proto),
-            ..
+            under,
+            for_role,
+            seat_scope_from_field,
+            data_map,
         } = effect
         else {
             continue;
         };
-        if let Err(err) =
-            resolve_under_ancestor((case_id, protocol, target_proto), (artifacts, &table.cases))
+        let req = OpenChildRequest {
+            case_id,
+            spec,
+            proto,
+            case_data: &rec.snapshot.data,
+            effect: (
+                protocol,
+                under.as_ref(),
+                for_role,
+                seat_scope_from_field.as_deref(),
+                data_map,
+            ),
+            input,
+        };
+        if let Err(problem) =
+            resolve_open_child(&req, (artifacts, &table.cases), validators, policy)
         {
-            return Some(err);
+            return Some(problem);
         }
     }
     None
+}
+
+pub(super) fn step_open_child_blocked(
+    world: (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
+    target: (&CaseId, &StepSpec),
+    validators: &ValidatorRegistry,
+) -> bool {
+    matches!(
+        step_open_child_problem(world, target, OpenChildInput::PreAnswer, validators, None),
+        Some(problem)
+            if !matches!(
+                problem,
+                EffectProblem::ChildOpen(OpenDataProblem::PredecessorNotClosed(_))
+            )
+    )
 }
 
 fn resolve_under_ancestor<'a>(
@@ -985,30 +1268,34 @@ fn resolve_attach_parent<'a>(
 
 fn build_open_child(
     (parent_step, ctx): (&StepName, &EffectContext<'_>),
-    (protocol, under, for_role, scope_field, data_map): ChildSpecTuple<'_>,
-    world @ (_, cases): EffectWorld<'_>,
+    effect @ (protocol, _, for_role, _, _): ChildSpecTuple<'_>,
+    world: EffectWorld<'_>,
     (spec, validators, policy): (&CasesSpec, &ValidatorRegistry, ChildOpenPolicy<'_>),
 ) -> Result<PendingEffect, EffectProblem> {
-    let raw_data = eval_arg_map(data_map, ctx.case_data, ctx.batch_answer)?;
-    let (attach_parent_id, attach_spec, attach_proto) =
-        resolve_attach_parent((ctx.case_id, ctx.proto), (protocol, under), world, spec)?;
-    let target = ChildOpenTarget {
-        parent: Some((attach_spec, attach_proto)),
-        protocol,
-        for_role,
-        scope_field,
+    let req = OpenChildRequest {
+        case_id: ctx.case_id,
+        spec,
+        proto: ctx.proto,
+        case_data: ctx.case_data,
+        effect,
+        input: OpenChildInput::Full(ctx.batch_answer),
     };
-    let (spec_version, admitted, scope) =
-        resolve_child_open(&target, raw_data, cases, (attach_spec, validators), policy)?;
+    let OpenChildResolution::Resolved(resolved) =
+        resolve_open_child(&req, world, validators, policy)?
+    else {
+        return Err(EffectProblem::Unjustified(String::from(
+            "child open data could not be resolved",
+        )));
+    };
     Ok(PendingEffect::OpenChild {
-        spec_version,
+        spec_version: resolved.spec_version,
         parent_case_id: ctx.case_id.clone(),
-        attach_parent_id,
+        attach_parent_id: resolved.attach_parent_id,
         parent_step: parent_step.clone(),
         protocol: protocol.clone(),
         for_role: for_role.clone(),
-        scope,
-        data: admitted,
+        scope: resolved.scope,
+        data: resolved.data,
     })
 }
 

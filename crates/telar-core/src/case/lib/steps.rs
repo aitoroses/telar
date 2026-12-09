@@ -1,7 +1,8 @@
 use super::computed::{CaseSeams, Selector, evaluate_step_computed, select_step};
 use super::digest::digest_effects;
 use super::effects::{
-    ChildOpenPolicy, EffectContext, EffectProblem, PendingEffect, recompute_step_effects,
+    ChildOpenPolicy, EffectContext, EffectProblem, OpenChildInput, PendingEffect,
+    recompute_step_effects,
 };
 use super::needs::{
     BoundEval, NeedInputs, PeerEval, USED_ANS, USED_AUTH, USED_MSG, UsedNeeds,
@@ -539,7 +540,7 @@ pub(super) fn apply_step_taken_t5a(
     let used = verify_step_decision(
         (artifacts, table),
         (spec, proto, step_spec),
-        case_id,
+        (case_id, policy),
         &recorded,
         &mut sel,
     )?;
@@ -627,7 +628,7 @@ fn count_step(rec: &mut CaseRecord, step: &StepSpec, mv: &StepMove<'_>) {
 fn verify_step_decision(
     (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
     (spec, proto, step): (&CasesSpec, &ProtocolSpec, &StepSpec),
-    case_id: &CaseId,
+    (case_id, policy): (&CaseId, ChildOpenPolicy<'_>),
     recorded: &[Fact],
     sel: &mut Selector<'_>,
 ) -> Result<UsedNeeds, ReplayError> {
@@ -639,8 +640,8 @@ fn verify_step_decision(
     let evaluated = evaluate_step_computed((spec, table), case_id, step, sel)
         .map_err(|e| undecided(e.to_string()))?
         .unwrap_or_default();
-    let answer = table.batch_answers.get(case_id).map(|b| &b.evidence);
-    let inputs = batch_need_inputs(table, case_id, answer, &evaluated.holds);
+    let answer = table.batch_answers.get(case_id);
+    let inputs = batch_need_inputs(table, (case_id, policy), answer, &evaluated.holds);
     let mut eval = PeerEval::Case(sel.validators, sel.evaluators);
     let Some(used) = eval_step_needs(
         (artifacts, table),
@@ -681,16 +682,18 @@ fn verify_step_decision(
 
 fn batch_need_inputs<'a>(
     table: &'a CaseTable,
-    case_id: &CaseId,
-    answer: Option<&'a super::AnswerEvidence>,
+    (case_id, policy): (&CaseId, ChildOpenPolicy<'a>),
+    answer: Option<&'a BatchAnswer>,
     holds: &'a super::ComputedHolds,
 ) -> NeedInputs<'a> {
     NeedInputs {
-        answer,
+        answer: answer.map(|b| &b.evidence),
         auth: table.batch_authorizations.get(case_id),
         message: table.batch_messages.get(case_id),
         computed: Some(holds),
         bound_eval: answer.map_or(BoundEval::Rule, |_| BoundEval::OrBlocked),
+        child_input: OpenChildInput::Full(answer),
+        child_policy: Some(policy),
         ..NeedInputs::default()
     }
 }
@@ -762,6 +765,8 @@ fn verify_first_message_step(
     let mi = NeedInputs {
         auth: inputs.auth,
         message: inputs.message,
+        child_input: OpenChildInput::Full(None),
+        child_policy: inputs.child_policy,
         ..NeedInputs::default()
     };
     if select_message_step(world, proto, rec, mi, eval).map(|s| &s.name) != Some(&step_spec.name) {
