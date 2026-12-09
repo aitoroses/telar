@@ -637,6 +637,10 @@ fn apply_message_recorded(
                 seams,
             )?,
         },
+        MessageOrigin::System => {
+            verify_system_message_recorded(spec, (case_id, phase), (from_role.as_ref(), to_role))?;
+            SendOrigin::System
+        }
     };
     record_message_and_queue_deliveries(
         table,
@@ -651,6 +655,23 @@ fn apply_message_recorded(
             at,
         },
     );
+    Ok(())
+}
+
+fn verify_system_message_recorded(
+    spec: &CasesSpec,
+    (case_id, phase): (&CaseId, CasePhase),
+    (from_role, to_role): (Option<&RoleName>, &RoleName),
+) -> Result<(), ReplayError> {
+    if phase != CasePhase::Open {
+        return Err(inv_msg(case_id, "case is not open"));
+    }
+    if from_role.is_some() {
+        return Err(inv_msg(case_id, "system notice must not name from_role"));
+    }
+    if !spec.roles().contains_key(to_role) {
+        return Err(inv_msg(case_id, format!("unknown role {to_role}")));
+    }
     Ok(())
 }
 

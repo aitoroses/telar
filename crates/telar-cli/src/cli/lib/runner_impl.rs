@@ -30,9 +30,8 @@ use telar_powers::process::{CallDeadline, CommandRequest, ProcessError, ProcessP
 use telar_scenario::plugin::{DeclaredPlugin, PluginError, PluginTransport, StdioFrame};
 use telar_std::host::{
     ARTIFACTS_ROOT, GRANTED_ROOTS_DIR, GrantedProcess, GrantedRequest, NamedBridge,
-    ProcessExecutor, ProcessFailure, ProcessRequest, ProcessRun, RunnerReport, StuckNoticeToken,
-    Turn, WorldProcess, WorldRoots, exchange_granted, format_utc_iso, grant_refused,
-    parse_runner_report,
+    ProcessExecutor, ProcessFailure, ProcessRequest, ProcessRun, RunnerReport, Turn, WorldProcess,
+    WorldRoots, exchange_granted, format_utc_iso, grant_refused, parse_runner_report,
 };
 
 pub(super) struct RunnerRegistry<'a> {
@@ -58,16 +57,6 @@ impl<'a> RunnerRegistry<'a> {
         req: &WakeRequest<'_>,
     ) -> Result<RunnerReport, String> {
         self.with_seat_view(engine, turn.seat(), |js| js.wake_id(id, req))
-    }
-
-    pub(super) fn notify_stuck<S: TrailStore, C: Clock>(
-        &self,
-        engine: &Engine<S, C>,
-        id: &str,
-        _token: &StuckNoticeToken,
-        req: &WakeRequest<'_>,
-    ) -> Result<RunnerReport, String> {
-        self.with_seat_view(engine, &req.seat.seat, |js| js.wake_id(id, req))
     }
 
     pub(super) fn poll<S: TrailStore, C: Clock>(

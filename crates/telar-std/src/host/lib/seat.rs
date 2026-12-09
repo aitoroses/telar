@@ -104,7 +104,7 @@ pub fn turn_prompt(
 }
 
 #[must_use]
-pub fn stuck_notice_prompt(cli: SeatCli<'_>, notice: &StuckNotice) -> String {
+pub fn stuck_notice_rendered(notice: &StuckNotice) -> String {
     let cases = if notice.cases.is_empty() {
         String::from("unknown")
     } else {
@@ -119,7 +119,6 @@ pub fn stuck_notice_prompt(cli: SeatCli<'_>, notice: &StuckNotice) -> String {
     if let Some(reply) = &notice.last_reply {
         lines.push(format!("Last reply: {reply}"));
     }
-    lines.push(command_sentence(cli));
     lines.join("\n")
 }
 

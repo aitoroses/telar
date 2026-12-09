@@ -12,7 +12,7 @@ use super::next_steps::format_slot_detail;
 use super::reducer::has_open_children;
 use super::steps::select_message_step;
 use super::table_apply::join_display;
-use super::{AnswerEvidence, BatchAuthorization, BatchMessage, CaseRecord, CaseTable};
+use super::{AnswerEvidence, BatchAuthorization, BatchMessage, CasePhase, CaseRecord, CaseTable};
 use crate::protocol::{
     AuthorizationTarget, BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, ChildrenCondition,
     DataMap, JsonInteger, MessageDecl, MessageKindName, NeedSpec, ProtocolSpec, RoleName, StepSpec,
@@ -335,6 +335,45 @@ pub(super) fn run_send_message<S: TrailStore, C: Clock>(
     engine.commit_batch(staged)
 }
 
+pub(super) fn run_record_notice<S: TrailStore, C: Clock>(
+    engine: &mut Engine<S, C>,
+    (case_id, to_role, message_kind): (&CaseId, &RoleName, &MessageKindName),
+    (payload, rendered): (DataMap, String),
+) -> Result<Vec<Entry>, EngineError> {
+    let rec =
+        engine
+            .reducer()
+            .table()
+            .cases
+            .get(case_id)
+            .ok_or_else(|| EngineError::UnknownCase {
+                case_id: case_id.as_str().to_owned(),
+            })?;
+    if rec.snapshot.phase() != CasePhase::Open {
+        return Err(EngineError::CaseNotOpen {
+            case_id: case_id.as_str().to_owned(),
+        });
+    }
+    let spec = pinned_spec(engine, rec).clone();
+    if !spec.roles().contains_key(to_role) {
+        return Err(EngineError::UnknownRole {
+            role: to_role.as_str().to_owned(),
+        });
+    }
+    let mut staged = engine.begin_batch()?;
+    let fact = Fact::MessageRecorded {
+        case_id: case_id.clone(),
+        origin: MessageOrigin::System,
+        from_role: None,
+        to_role: to_role.clone(),
+        message_kind: message_kind.clone(),
+        payload,
+        rendered,
+    };
+    stage_direct_message(&mut engine.stager(), &mut staged, fact)?;
+    engine.commit_batch(staged)
+}
+
 pub(super) fn stage_direct_message(
     writer: &mut Stager<'_>,
     staged: &mut StagedBatch,
@@ -342,6 +381,7 @@ pub(super) fn stage_direct_message(
 ) -> Result<(), EngineError> {
     let Fact::MessageRecorded {
         case_id,
+        origin,
         from_role,
         message_kind,
         ..
@@ -351,6 +391,9 @@ pub(super) fn stage_direct_message(
             reason: String::from("only a recorded message can be staged as a direct message"),
         });
     };
+    if matches!(origin, MessageOrigin::System) {
+        return writer.stage(staged, "notice", fact);
+    }
     let case_id = case_id.clone();
     let step = staged.table.cases.get(&case_id).and_then(|rec| {
         let artifacts = writer.artifacts;

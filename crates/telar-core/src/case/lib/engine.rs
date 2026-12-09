@@ -5,9 +5,10 @@ use super::answer::AdmittedAnswer;
 use super::brief::{SeatBrief, compute_seat_brief};
 use super::computed::{BatchEvaluator, LiveEvaluator, Memo, Selector};
 use super::engine_commands;
-use super::engine_commit::run_send_message;
+use super::engine_commit::{run_record_notice, run_send_message};
 use super::engine_errors::{
-    BoundSeat, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability, SendMessageRequest,
+    BoundSeat, EngineError, OpenCaseRequest, OpenedCase, RecordNoticeRequest, RoleAvailability,
+    SendMessageRequest,
 };
 use super::engine_ops::{run_admit_answer, run_submit_answer};
 use super::engine_stager::{HookGate, StagedBatch, Stager, StagerEval, pair_send_gate};
@@ -807,6 +808,14 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             self,
             (&req.case_id, &req.seat_id),
             (&req.to_role, &req.message_kind, req.payload),
+        )
+    }
+
+    pub fn record_notice(&mut self, req: RecordNoticeRequest) -> Result<Vec<Entry>, EngineError> {
+        run_record_notice(
+            self,
+            (&req.case_id, &req.to_role, &req.message_kind),
+            (req.payload, req.rendered),
         )
     }
 

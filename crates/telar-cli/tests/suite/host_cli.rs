@@ -195,7 +195,7 @@ function handleFakeRunner(req) {
     const env = { TELAR_SEAT: `${seat.installation}/${seat.seat}`, CONTINUING: `${typeof continuing}:${continuing}`, DEBTS: JSON.stringify(req.args.debts) };
     if (ref) {
       const r = run(["tell", ref], prompt, env);
-      return r.err || { type: "answer", id: req.id, value: { ref, state: "idle" } };
+      return r.err || { type: "answer", id: req.id, value: { ref, state: "working" } };
     }
     const prefix = `telar ${seat.installation} ${seat.seat} ·`;
     const listed = run(["list"]);
@@ -204,11 +204,11 @@ function handleFakeRunner(req) {
     const existing = threads.find((t) => typeof t.title === "string" && t.title.startsWith(prefix));
     if (existing) {
       const r = run(["tell", existing.id], prompt, env);
-      return r.err || { type: "answer", id: req.id, value: { ref: existing.id, state: "idle" } };
+      return r.err || { type: "answer", id: req.id, value: { ref: existing.id, state: "working" } };
     }
     const title = `${prefix} ${seat.role}`;
     const spawned = run(["spawn", title], prompt, env);
-    return spawned.err || { type: "answer", id: req.id, value: { ref: spawned.stdout.trim(), state: "idle" } };
+    return spawned.err || { type: "answer", id: req.id, value: { ref: spawned.stdout.trim(), state: "working" } };
   }
   if (req.point === "runner:poll") {
     const listed = run(["list"]);
@@ -284,7 +284,7 @@ function handleFakeRunner(req) {
                 "  spawn)\n",
                 "    title=\"$2\"; prompt=\"$(cat)\"\n",
                 "    printf 'SPAWN seat=%s continuing=%s debts=%s title=%s prompt=%s\\n' \"${{TELAR_SEAT:-}}\" \"${{CONTINUING:-}}\" \"${{DEBTS:-}}\" \"$title\" \"$(printf '%s' \"$prompt\" | tr '\\n' '|')\" >> \"$LOG\"\n",
-                "    printf '[{{\"id\":\"thread-1\",\"title\":\"%s\",\"status\":\"idle\",\"completedTurns\":0}}]\\n' \"$title\" > \"$STATE\"\n",
+                "    printf '[{{\"id\":\"thread-1\",\"title\":\"%s\",\"status\":\"active\",\"completedTurns\":0}}]\\n' \"$title\" > \"$STATE\"\n",
                 "    printf 'thread-1\\n'\n",
                 "    ;;\n",
                 "  tell)\n",
@@ -396,7 +396,7 @@ export default {{
     }
 
     fn assert_incident_4_and_no_repeat(world: &FakeWorld) {
-        set_fake_thread(world, "idle", 0);
+        set_fake_thread(world, "active", 0);
         fs::write(&world.check_file, "world.moved").unwrap();
         let moved_view = world.host_once();
         assert_eq!(moved_view["stuckSeats"], json!([]));
@@ -1303,7 +1303,7 @@ export default {{
 
     fn set_wait_threads(world: &FakeWorld, lead_turns: u64) {
         let threads = json!([
-            {"id": "thread-1", "title": "telar wait s-000001 · reader", "status": "idle", "completedTurns": 0},
+            {"id": "thread-1", "title": "telar wait s-000001 · reader", "status": "active", "completedTurns": 0},
             {"id": "thread-2", "title": "telar wait s-000002 · lead", "status": "idle", "completedTurns": lead_turns},
         ]);
         fs::write(&world.state_file, format!("{threads}\n")).unwrap();
@@ -1662,7 +1662,7 @@ export default {{
             &bind_case("lead", case),
         );
         let threads = json!([
-            {"id": "thread-1", "title": "telar closewait s-000001 · reader", "status": "idle", "completedTurns": 0},
+            {"id": "thread-1", "title": "telar closewait s-000001 · reader", "status": "active", "completedTurns": 0},
             {"id": "thread-2", "title": "telar closewait s-000002 · lead", "status": "idle", "completedTurns": 0},
         ]);
         fs::write(&world.state_file, format!("{threads}\n")).unwrap();
@@ -2101,6 +2101,7 @@ export default {{
         );
 
         answer_empty(&world, "acme/s-000001", "c-000001");
+        set_fake_thread(&world, "idle", 1);
         let gap = world.host_once();
         assert_eq!(gap["endedSeats"], json!([]));
         assert_eq!(gap["seats"], active);
@@ -2121,8 +2122,7 @@ export default {{
         assert!(tells[0].contains("TELL thread=thread-1 seat=acme/s-000001"));
 
         answer_empty(&world, "acme/s-000001", "c-000002");
-        let after_second = world.host_once();
-        assert_eq!(after_second["seats"], active);
+        assert_eq!(world.host_once()["seats"], active);
         assert!(!world.read_log().contains("ARCHIVE"));
 
         write_field_seat_config(
@@ -2273,7 +2273,7 @@ export default {{
                 "    title=\"$2\"; cat >/dev/null\n",
                 "    printf 'SPAWN seat=%s\\n' \"${{TELAR_SEAT:-}}\" >> \"$LOG\"\n",
                 "    if [ -f \"$SPAWN_FAIL\" ]; then cat \"$SPAWN_FAIL\" >&2; exit 1; fi\n",
-                "    printf '[{{\"id\":\"thread-1\",\"title\":\"%s\",\"status\":\"idle\",\"completedTurns\":0}}]\\n' \"$title\" > \"$STATE\"\n",
+                "    printf '[{{\"id\":\"thread-1\",\"title\":\"%s\",\"status\":\"active\",\"completedTurns\":0}}]\\n' \"$title\" > \"$STATE\"\n",
                 "    printf 'thread-1\\n'\n",
                 "    ;;\n",
                 "  tell)\n",
@@ -2409,6 +2409,7 @@ export default {{
 
         assert_eq!(run_host_once_stderr(&world), "");
         answer_empty(&world, "acme/s-000001", "c-000001");
+        set_fake_thread(&world, "idle", 1);
         assert_eq!(run_host_once_stderr(&world), "");
 
         fs::write(&world.check_file, "world.reopen").unwrap();

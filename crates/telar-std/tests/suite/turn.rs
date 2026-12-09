@@ -470,5 +470,38 @@ mod tests {
             last_reply: Some(String::from("done")),
         });
         assert_eq!(state.last_reply.as_deref(), Some("done"));
+        assert_eq!(state.completed_turns, 1);
+    }
+
+    #[test]
+    fn last_reply_idle_wake_without_reply_clears_prior_reply_and_advances_turn() {
+        let mut state = SeatRunnerState::default();
+        let report = |state: RunnerState, last_reply: Option<&str>| RunnerReport {
+            runner_ref: String::from("t-1"),
+            state,
+            holder: BTreeMap::new(),
+            identity: None,
+            work: Vec::new(),
+            answers: Vec::new(),
+            last_reply: last_reply.map(ToOwned::to_owned),
+        };
+        state.apply_wake(&report(RunnerState::Idle, Some("turn 1 reply")));
+        assert_eq!(state.completed_turns, 1);
+        assert_eq!(state.last_reply.as_deref(), Some("turn 1 reply"));
+
+        assert!(!state.apply_poll(&report(RunnerState::Idle, None)));
+        assert_eq!(state.last_reply.as_deref(), Some("turn 1 reply"));
+
+        state.apply_wake(&report(RunnerState::Idle, None));
+        assert_eq!(state.completed_turns, 2);
+        assert_eq!(state.last_reply, None);
+
+        state.apply_wake(&report(RunnerState::Idle, Some("turn 3 reply")));
+        assert_eq!(state.completed_turns, 3);
+        assert_eq!(state.last_reply.as_deref(), Some("turn 3 reply"));
+
+        state.apply_wake(&report(RunnerState::Idle, Some("")));
+        assert_eq!(state.completed_turns, 4);
+        assert_eq!(state.last_reply, None);
     }
 }

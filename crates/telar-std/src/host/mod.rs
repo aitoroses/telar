@@ -13,5 +13,5 @@ pub use self::lib::{
     hold_ref, holder_rotations, initial_turn_record, initial_wake_kind, parse_runner_report,
     parse_sources, poll_source, record_report, record_turn_wake_failure, recorded_ref,
     resolve_seat_answer_target, resolve_stuck_target, short_digest, start_prompt,
-    stuck_notice_prompt, turn_prompt,
+    stuck_notice_rendered, turn_prompt,
 };

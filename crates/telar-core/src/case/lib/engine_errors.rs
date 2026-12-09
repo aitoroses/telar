@@ -46,6 +46,15 @@ pub struct SendMessageRequest {
     pub payload: DataMap,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordNoticeRequest {
+    pub case_id: CaseId,
+    pub to_role: RoleName,
+    pub message_kind: MessageKindName,
+    pub payload: DataMap,
+    pub rendered: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum EngineError {
     #[error("spec adoption refused: {reason}")]

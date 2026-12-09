@@ -13,9 +13,11 @@ mod tests {
         bin: PathBuf,
         xdg: [PathBuf; 3],
         log: PathBuf,
+        wake_state: PathBuf,
         mode: PathBuf,
         reply: PathBuf,
         fail: PathBuf,
+        poll_hook: PathBuf,
     }
 
     impl StuckWorld {
@@ -27,9 +29,11 @@ mod tests {
             let xdg = [root.join("cfg"), root.join("data"), root.join("state")];
             Self {
                 log: root.join("runner.log"),
+                wake_state: root.join("wake-state.txt"),
                 mode: root.join("poll-mode.txt"),
                 reply: root.join("reply.txt"),
                 fail: root.join("fail.txt"),
+                poll_hook: root.join("poll-hook.sh"),
                 _root: root,
                 dir,
                 bin,
@@ -53,6 +57,21 @@ mod tests {
             String::from_utf8(out.get_output().stderr.clone()).unwrap()
         }
 
+        fn host_status_json(&self) -> Value {
+            let out = self.telar().args(["status", "--json"]).assert().code(0);
+            serde_json::from_slice(&out.get_output().stdout).unwrap()
+        }
+
+        fn seat_show_json(&self, seat: &str) -> Value {
+            let out = self
+                .telar()
+                .env("TELAR_SEAT", format!("acme/{seat}"))
+                .args(["show"])
+                .assert()
+                .code(0);
+            serde_json::from_slice(&out.get_output().stdout).unwrap()
+        }
+
         fn log_text(&self) -> String {
             fs::read_to_string(&self.log).unwrap_or_default()
         }
@@ -69,6 +88,11 @@ mod tests {
 
         fn seat_state(&self, seat: &str) -> Value {
             let path = self.xdg[2].join(format!("telar/acme/seats/{seat}.json"));
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+        }
+
+        fn turn_state(&self, seat: &str) -> Value {
+            let path = self.xdg[2].join(format!("telar/acme/turns/{seat}.json"));
             serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
         }
 
@@ -147,7 +171,7 @@ mod tests {
         "    root: work,\n",
         "    protocols: [work, desk],\n",
         "    checks: [gate],\n",
-        "    roster: { seating: {}, caps: {}, grants: { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }] } } },\n",
+        "    roster: { seating: {}, caps: {}, bindings: { chief: { by: \"all\" } }, grants: { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }] } } },\n",
         "  }),\n",
         "});\n",
         "export const { declare, call } = acme;\n",
@@ -156,15 +180,17 @@ mod tests {
     fn write_fake_agent(world: &StuckWorld) {
         let script = format!(
             concat!(
-                "#!/bin/sh\nset -eu\nLOG='{}'\nMODE='{}'\nREPLY='{}'\nFAIL='{}'\n",
+                "#!/bin/sh\nset -eu\nLOG='{}'\nWSTATE='{}'\nMODE='{}'\nREPLY='{}'\nFAIL='{}'\nHOOK='{}'\n",
                 "case \"$1\" in\n",
                 "  wake-new|wake-resume)\n",
                 "    PROMPT=$(cat)\n",
                 "    if grep -qx \"$1:$3\" \"$FAIL\" 2>/dev/null; then printf 'notify refused\\n' >&2; exit 1; fi\n",
                 "    printf '=== %s %s %s ===\\n%s\\n' \"$1\" \"$2\" \"$3\" \"$PROMPT\" >> \"$LOG\"\n",
                 "    if [ \"$1\" = \"wake-new\" ]; then REF=\"thread-${{2#s-00000}}\"; else REF=\"$2\"; fi\n",
-                "    printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$REF\" ;;\n",
+                "    ST=$(cat \"$WSTATE\" 2>/dev/null || printf 'working')\n",
+                "    printf '{{\"ref\":\"%s\",\"state\":\"%s\"}}\\n' \"$REF\" \"$ST\" ;;\n",
                 "  poll)\n",
+                "    if [ -x \"$HOOK\" ]; then \"$HOOK\"; fi\n",
                 "    STATE=$(cat \"$MODE\" 2>/dev/null || printf 'working')\n",
                 "    if [ \"$STATE\" = \"idle\" ] && [ -f \"$REPLY\" ]; then\n",
                 "      R=$(cat \"$REPLY\")\n",
@@ -176,14 +202,16 @@ mod tests {
                 "esac\n",
             ),
             world.log.display(),
+            world.wake_state.display(),
             world.mode.display(),
             world.reply.display(),
             world.fail.display(),
+            world.poll_hook.display(),
         );
         write_exec(&world.bin.join("fake-agent"), &script);
     }
 
-    fn setup_world(tag: &str, seating_extra: &str) -> StuckWorld {
+    fn setup_world_cases(tag: &str, seating_extra: &str, initial_cases: &str) -> StuckWorld {
         let world = StuckWorld::new(tag);
         write_fake_agent(&world);
         fs::write(world.dir.join("installation.ts"), INST).unwrap();
@@ -193,11 +221,19 @@ mod tests {
             .assert()
             .code(0);
         let cfg = format!(
-            "import {{ acme as installation }} from \"./installation.ts\";\nexport default {{ ...installation.config({{ name: \"acme\", seating: {{ runner: \"acme/runner/fake/1\", {seating_extra} roles: {{ worker: {{ manual: false }}, chief: {{ manual: false }} }} }} }}), initialCases: [{{ kind: \"open\", protocol: \"work\", data: {{ title: \"Ship P3\" }} }}, {{ kind: \"open\", protocol: \"desk\", data: {{ title: \"Chief desk\" }} }}] }};\n"
+            "import {{ acme as installation }} from \"./installation.ts\";\nexport default {{ ...installation.config({{ name: \"acme\", seating: {{ runner: \"acme/runner/fake/1\", {seating_extra} roles: {{ worker: {{ manual: false }}, chief: {{ manual: false }} }} }} }}), initialCases: [{initial_cases}] }};\n"
         );
         fs::write(world.dir.join("telar.config.ts"), cfg).unwrap();
         fs::write(&world.mode, "working").unwrap();
         world
+    }
+
+    fn setup_world(tag: &str, seating_extra: &str) -> StuckWorld {
+        setup_world_cases(
+            tag,
+            seating_extra,
+            r#"{ kind: "open", protocol: "work", data: { title: "Ship P3" } }, { kind: "open", protocol: "desk", data: { title: "Chief desk" } }"#,
+        )
     }
 
     #[test]
@@ -214,7 +250,11 @@ mod tests {
 
     #[test]
     fn on_stuck_role_receives_one_notice_with_last_reply_and_clears_on_recovery() {
-        let world = setup_world("on-stuck-role-deliver", r#"onStuckRole: "chief","#);
+        let world = setup_world_cases(
+            "on-stuck-role-deliver",
+            r#"onStuckRole: "chief","#,
+            r#"{ kind: "open", protocol: "desk", data: { title: "Chief desk" } }, { kind: "open", protocol: "work", data: { title: "Ship P3" } }"#,
+        );
         assert_eq!(world.host_once_stderr(), "");
 
         fs::write(&world.mode, "idle").unwrap();
@@ -222,71 +262,90 @@ mod tests {
         let stderr = world.host_once_stderr();
         assert!(
             stderr.contains(
-                "STUCK_NOTICE target=role:chief seat=s-000001 role=worker cases=c-000001"
+                "STUCK_NOTICE target=role:chief seat=s-000002 role=worker cases=c-000002"
             ),
             "{stderr}"
         );
-        let log = world.log_text();
-        assert!(log.contains("wake-new s-000002 chief"), "{log}");
-        assert!(log.contains("c-000001"), "{log}");
-        assert!(log.contains("blocked on missing token"), "{log}");
-
-        let notices = world.stuck_notices();
-        assert_eq!(notices.as_object().unwrap().len(), 1);
-        assert_eq!(
-            notices["s-000001"]["target"],
-            json!({ "kind": "role", "role": "chief" })
-        );
-        assert_eq!(
-            notices["s-000001"]["lastReply"],
-            json!("blocked on missing token")
-        );
-        assert!(!world.trail_contains("blocked on missing token"));
+        assert!(!world.log_text().contains("chief ==="));
+        let show = world.seat_show_json("s-000001");
+        let msgs = show["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1, "{show}");
+        assert_eq!(msgs[0]["kind"], json!("stuck-notice"));
+        assert_eq!(msgs[0]["read"], json!(false));
+        let msg_id = msgs[0]["message"].as_str().unwrap().to_owned();
+        let rendered = msgs[0]["text"].as_str().unwrap();
+        assert!(rendered.contains("c-000002"), "{rendered}");
+        assert!(rendered.contains("blocked on missing token"), "{rendered}");
 
         assert_eq!(world.host_once_stderr(), "");
-        let chief_wakes = world
-            .log_text()
-            .lines()
-            .filter(|line| line.contains("chief ==="))
-            .count();
-        assert_eq!(chief_wakes, 1);
+        let log = world.log_text();
+        assert!(log.contains("wake-new s-000001 chief"), "{log}");
+        assert!(log.contains("blocked on missing token"), "{log}");
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.contains("chief ==="))
+                .count(),
+            1
+        );
 
-        world.answer_empty("s-000001", "c-000001");
+        world
+            .telar()
+            .env("TELAR_SEAT", "acme/s-000001")
+            .args(["read", &msg_id])
+            .assert()
+            .code(0);
+        world.telar().args(["replay"]).assert().code(0);
+        world.answer_empty("s-000002", "c-000002");
         assert_eq!(world.host_once_stderr(), "");
         assert_eq!(world.stuck_notices(), json!({}));
     }
 
     #[test]
     fn on_stuck_role_delivery_failure_promotes_to_user_without_retry() {
-        let world = setup_world("on-stuck-role-fail-promote", r#"onStuckRole: "chief","#);
-        assert_eq!(world.host_once_stderr(), "");
+        let unseated = setup_world_cases(
+            "on-stuck-role-unseated-promote",
+            r#"onStuckRole: "chief","#,
+            r#"{ kind: "open", protocol: "work", data: { title: "Ship P3" } }"#,
+        );
+        assert_eq!(unseated.host_once_stderr(), "");
+        fs::write(&unseated.mode, "idle").unwrap();
+        let stderr = unseated.host_once_stderr();
+        assert!(
+            stderr.contains("STUCK_NOTICE target=user seat=s-000001 role=worker cases=c-000001"),
+            "{stderr}"
+        );
+        assert_eq!(unseated.host_once_stderr(), "");
 
+        let world = setup_world_cases(
+            "on-stuck-role-fail-promote",
+            r#"onStuckRole: "chief","#,
+            r#"{ kind: "open", protocol: "desk", data: { title: "Chief desk" } }, { kind: "open", protocol: "work", data: { title: "Ship P3" } }"#,
+        );
+        assert_eq!(world.host_once_stderr(), "");
         fs::write(&world.mode, "idle").unwrap();
         fs::write(&world.reply, "stuck on build error").unwrap();
         fs::write(&world.fail, "wake-new:chief\n").unwrap();
-        let stderr = world.host_once_stderr();
-        let notice_lines: Vec<&str> = stderr
-            .lines()
-            .filter(|line| line.starts_with("STUCK_NOTICE "))
-            .collect();
-        assert_eq!(notice_lines.len(), 1, "{stderr}");
+        let p2 = world.host_once_stderr();
+        assert!(p2.contains("STUCK_NOTICE target=role:chief"), "{p2}");
+
+        let p3 = world.host_once_stderr();
         assert!(
-            notice_lines[0]
-                .contains("STUCK_NOTICE target=user seat=s-000001 role=worker cases=c-000001"),
-            "{stderr}"
+            p3.contains("STUCK_NOTICE target=user seat=s-000001 role=chief cases=c-000002"),
+            "{p3}"
         );
         assert_eq!(
             world.stuck_notices()["s-000001"]["target"],
             json!({ "kind": "user" })
         );
-
         assert_eq!(world.host_once_stderr(), "");
-        let chief_wakes = world
-            .log_text()
-            .lines()
-            .filter(|line| line.contains("chief ==="))
-            .count();
-        assert_eq!(chief_wakes, 0);
+        assert_eq!(
+            world
+                .log_text()
+                .lines()
+                .filter(|line| line.contains("chief ==="))
+                .count(),
+            0
+        );
     }
 
     #[test]
@@ -324,5 +383,67 @@ mod tests {
             .filter(|line| line.contains("worker ==="))
             .count();
         assert_eq!(worker_wakes, 1);
+    }
+
+    #[test]
+    fn cli_answer_before_poll_idle_clears_without_stuck_or_notice() {
+        let world = setup_world_cases(
+            "cli-answer-before-poll-idle",
+            "",
+            r#"{ kind: "open", protocol: "work", data: { title: "Race" } }"#,
+        );
+        assert_eq!(world.host_once_stderr(), "");
+
+        let payload = world.dir.join("empty.json");
+        fs::write(&payload, "{}").unwrap();
+        let telar_bin = assert_cmd::cargo::cargo_bin!("telar");
+        let hook = format!(
+            "#!/bin/sh\nset -eu\nrm -f '{}'\nTELAR_SEAT=acme/s-000001 '{}' answer c-000001 '{}' >/dev/null\n",
+            world.poll_hook.display(),
+            telar_bin.display(),
+            payload.display(),
+        );
+        write_exec(&world.poll_hook, &hook);
+        fs::write(&world.mode, "idle").unwrap();
+
+        assert_eq!(world.host_once_stderr(), "");
+        assert_eq!(world.host_status_json()["stuckSeats"], json!([]));
+        assert_eq!(world.turn_state("s-000001")["phase"], json!("clear"));
+    }
+
+    #[test]
+    fn idle_wake_without_work_telemetry_marks_stuck_with_one_notice() {
+        let world = setup_world_cases(
+            "idle-wake-no-work-stuck",
+            "",
+            r#"{ kind: "open", protocol: "work", data: { title: "No work" } }"#,
+        );
+        fs::write(&world.wake_state, "idle").unwrap();
+        fs::write(&world.mode, "idle").unwrap();
+
+        assert_eq!(world.host_once_stderr(), "");
+        let p2 = world.host_once_stderr();
+        assert!(
+            p2.contains(
+                "STUCK_NOTICE target=user seat=s-000001 role=worker cases=c-000001 reason=ended idle without acting"
+            ),
+            "{p2}"
+        );
+        assert_eq!(
+            world.host_status_json()["stuckSeats"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(world.host_once_stderr(), "");
+        assert_eq!(
+            world
+                .log_text()
+                .lines()
+                .filter(|line| line.contains("worker ==="))
+                .count(),
+            1
+        );
     }
 }

@@ -18,7 +18,7 @@ pub use self::runner::{
     parse_runner_report, record_report, recorded_ref,
 };
 pub use self::seat::{
-    SeatAddress, SeatCli, TELAR_SEAT_ENV, start_prompt, stuck_notice_prompt, turn_prompt,
+    SeatAddress, SeatCli, TELAR_SEAT_ENV, start_prompt, stuck_notice_rendered, turn_prompt,
 };
 pub use self::source::{SourceInstance, SourcePoll, SourceProblem, parse_sources, poll_source};
 pub use self::turn::{

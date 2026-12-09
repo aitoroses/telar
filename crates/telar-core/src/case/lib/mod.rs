@@ -40,7 +40,8 @@ pub use self::brief::{
 pub use self::delivery::AckStatus;
 pub use self::engine::Engine;
 pub use self::engine_errors::{
-    BoundSeat, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability, SendMessageRequest,
+    BoundSeat, EngineError, OpenCaseRequest, OpenedCase, RecordNoticeRequest, RoleAvailability,
+    SendMessageRequest,
 };
 pub use self::inbox::{SeatDelivery, SeatMessage};
 pub use self::moves::{CaseMove, MovePlan, MoveProblem, PinnedCase, UpcastProblem};

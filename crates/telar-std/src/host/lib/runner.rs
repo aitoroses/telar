@@ -214,16 +214,12 @@ pub struct SeatRunnerState {
 
 impl SeatRunnerState {
     pub fn apply_wake(&mut self, report: &RunnerReport) {
-        if report.state == RunnerState::Idle && !report.work.is_empty() {
+        if report.state == RunnerState::Idle {
             self.completed_turns = self.completed_turns.saturating_add(1);
         }
         self.last_state = report.state;
         self.lost_ref = None;
-        if let Some(reply) = cap_last_reply(report.last_reply.clone()) {
-            self.last_reply = Some(reply);
-        } else if report.state == RunnerState::Working {
-            self.last_reply = None;
-        }
+        self.last_reply = cap_last_reply(report.last_reply.clone());
     }
 
     pub fn apply_poll(&mut self, report: &RunnerReport) -> bool {

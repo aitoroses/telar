@@ -318,7 +318,7 @@ fn recover_rest_input<'a>(
     let direct = matches!(
         fact,
         Fact::MessageRecorded {
-            origin: MessageOrigin::DirectSeat { .. },
+            origin: MessageOrigin::DirectSeat { .. } | MessageOrigin::System,
             ..
         }
     );
