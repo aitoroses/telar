@@ -48,6 +48,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/cfg" "$work/home" "$work/xdg-config" "$work/xdg-state" "$work/xdg-data" "$work/xdg-cache"
 
+source_label="$source"
 if [[ "$source" != github:* ]]; then
   if [ ! -f "$source" ]; then
     echo "check-installation-compat: installation file not found: $source" >&2
@@ -86,5 +87,19 @@ run_telar() {
   )
 }
 
-run_telar init "$source"
-run_telar check
+fail_compat() {
+  local step="$1" status="$2"
+  echo "check-installation-compat: $source_label failed during telar $step against built telar." >&2
+  echo "fix: keep it deprecated until guild moves to its replacement (mark any export or API the installation uses @deprecated, then remove it in a later major release)." >&2
+  exit "$status"
+}
+
+status=0
+run_telar init "$source" || status=$?
+if [ "$status" -ne 0 ]; then
+  fail_compat init "$status"
+fi
+run_telar check || status=$?
+if [ "$status" -ne 0 ]; then
+  fail_compat check "$status"
+fi

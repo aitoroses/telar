@@ -70,9 +70,44 @@ expect fail "release.yml skips on check-guild failure" 'release.yml:.jobs.releas
 expect fail "release.yml omits result check in major_compat" 'release.yml:.jobs.release.with.major_compat = "${{ needs.check-guild.outputs.ok == '\''true'\'' }}"' 'pass major_compat'
 expect fail "release-pr.yml uses Search-backed gh pr list --state merged" 'release-pr.yml:(.jobs.release.steps[] | select(.id == "pending")).run = "gh pr list --repo \"$GITHUB_REPOSITORY\" --state merged --base main"' 'repos/$GITHUB_REPOSITORY/pulls'
 expect fail "release.yml uses Search-backed gh pr list --label" 'release.yml:(.jobs["check-guild"].steps[] | select(.id == "detect")).run = "gh pr list --repo \"$GITHUB_REPOSITORY\" --state open --base main --label '\''autorelease: pending'\''"' 'repos/$GITHUB_REPOSITORY/pulls'
+expect fail "ci.yml omits check-guild" 'ci.yml:del(.jobs["check-guild"])' 'keep job check-guild in ci.yml'
+expect fail "ci.yml check-guild renames check" 'ci.yml:.jobs["check-guild"].name = "other-check"' 'keep job check-guild in ci.yml'
+expect fail "ci.yml check-guild step sets continue-on-error" 'ci.yml:(.jobs["check-guild"].steps[] | select((.run // "") | test("check-installation-compat")))."continue-on-error" = true' 'keep job check-guild in ci.yml'
+expect fail "ci.yml check-guild step disabled by if false" 'ci.yml:(.jobs["check-guild"].steps[] | select((.run // "") | test("check-installation-compat"))).if = "false"' 'keep job check-guild in ci.yml'
+expect fail "ci.yml check-guild job sets continue-on-error" 'ci.yml:.jobs["check-guild"]."continue-on-error" = true' 'keep job check-guild in ci.yml'
+expect fail "ci.yml check-guild job disabled by if" 'ci.yml:.jobs["check-guild"].if = "${{ false }}"' 'keep job check-guild in ci.yml'
+expect fail "release.yml check-guild omits distinct name" 'release.yml:del(.jobs["check-guild"].name)' 'only ci.yml may publish check name check-guild'
+expect fail "release.yml check-guild duplicates check-guild name" 'release.yml:.jobs["check-guild"].name = "check-guild"' 'only ci.yml may publish check name check-guild'
 expect pass "a PR under auto/ with its ci.yml dispatch" "release-pr.yml:$(printf "$pr_step" 'gh pr create --head auto/x; gh workflow run ci.yml --ref auto/x')"
+
+guild_work="$work/guild-like"
+mkdir -p "$guild_work/scripts"
+cp "$repo/scripts/ci-lint.sh" "$guild_work/scripts/ci-lint.sh"
+cp -R "$repo/.github/workflows" "$guild_work/workflows"
+cp "$repo/release-please-config.json" "$guild_work/release-please-config.json"
+yq -i 'del(.jobs["check-guild"])' "$guild_work/workflows/ci.yml"
+out=""
+status=0
+out="$("$guild_work/scripts/ci-lint.sh" "$guild_work/workflows" "$guild_work/release-please-config.json" 2>&1)" || status=$?
+if [ "$status" -ne 0 ]; then
+  echo "ci-lint-test: guild-like repo without check-installation-compat.sh: want pass, got exit $status: $out" >&2
+  failed=1
+fi
+
+guild_caller="$work/guild-caller"
+mkdir -p "$guild_caller/workflows"
+cp "$repo/.github/workflows/ci.yml" "$guild_caller/workflows/ci.yml"
+cp "$repo/release-please-config.json" "$guild_caller/release-please-config.json"
+yq -i 'del(.jobs["check-guild"])' "$guild_caller/workflows/ci.yml"
+out=""
+status=0
+out="$("$repo/scripts/ci-lint.sh" "$guild_caller/workflows" "$guild_caller/release-please-config.json" 2>&1)" || status=$?
+if [ "$status" -ne 0 ]; then
+  echo "ci-lint-test: guild caller without release-pr.yml: want pass, got exit $status: $out" >&2
+  failed=1
+fi
 
 if [ "$failed" -ne 0 ]; then
   exit 1
 fi
-echo "ci-lint-test: the release lint passes main's workflows and a workflow PR under auto/ with its CI, and refuses 5 release-race mutants, a caller outside the release group, release-please outside release-pr.yml, an App token, another secret, a workflow PR with no CI or no merge, a ci.yml with no workflow_dispatch, a workflow PR whose merge step or release caller is gone, a merge step disabled by its if or its job's, a release-please config without bump-minor-pre-major, missing major_compat guards, and Search-backed gh pr list calls in release workflows"
+echo "ci-lint-test: the release lint passes main's workflows, guild-like repos without check-guild, and a workflow PR under auto/ with its CI, and refuses 5 release-race mutants, a caller outside the release group, release-please outside release-pr.yml, an App token, another secret, a workflow PR with no CI or no merge, a ci.yml with no workflow_dispatch, a workflow PR whose merge step or release caller is gone, a merge step disabled by its if or its job's, a release-please config without bump-minor-pre-major, missing major_compat guards, Search-backed gh pr list calls in release workflows, and removing or weakening check-guild in ci.yml"
