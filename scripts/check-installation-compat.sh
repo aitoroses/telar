@@ -105,14 +105,10 @@ scrub_github_env=(
 )
 
 run_telar() {
-  local extra_env=()
-  if [ "${1:-}" != "init" ] || [[ "${2:-}" != github:* ]]; then
-    extra_env=("${scrub_github_env[@]}")
-  fi
   (
     cd "$work/cfg"
     env -u TELAR_SEAT -u TELAR_INSTANCE \
-      ${extra_env[@]+"${extra_env[@]}"} \
+      "${scrub_github_env[@]}" \
       HOME="$work/home" \
       XDG_CONFIG_HOME="$work/xdg-config" \
       XDG_STATE_HOME="$work/xdg-state" \

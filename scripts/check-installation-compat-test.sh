@@ -128,6 +128,7 @@ EOF
 printf '%s\n' 'generated.txt linguist-generated=true' >"$repo_fixture/.gitattributes"
 printf '%s\n' 'export default {};' >"$repo_fixture/installation/telar.config.ts"
 
+init_marker="$work/init-ran"
 track_b_marker="$work/track-b-ran"
 check_marker="$work/check-ran"
 json_ok_bin="$work/telar-json-ok"
@@ -142,7 +143,11 @@ printf '%s\n' \
   '  done' \
   '}' \
   'case "${1:-}" in' \
-  '  init) exit 0 ;;' \
+  '  init)' \
+  '    assert_no_tokens init' \
+  "    touch \"$init_marker\"" \
+  '    exit 0' \
+  '    ;;' \
   '  check)' \
   '    assert_no_tokens check' \
   "    touch \"$check_marker\"" \
@@ -207,6 +212,9 @@ fi
 if [ -n "$out" ]; then
   fail "repo-dir success: expected silent output, got: $out"
 fi
+if [ ! -f "$init_marker" ]; then
+  fail "repo-dir success: expected telar init to run without GitHub tokens"
+fi
 if [ ! -f "$check_marker" ]; then
   fail "repo-dir success: expected telar check to run"
 fi
@@ -215,6 +223,59 @@ if [ ! -f "$install_marker" ]; then
 fi
 if [ ! -f "$track_b_marker" ]; then
   fail "repo-dir success: expected installation telar test track to run"
+fi
+
+release_tarball="$work/release.tar.gz"
+tar -czf "$release_tarball" -C "$work" repo-fixture
+gh_view_marker="$work/gh-view-ran"
+gh_tarball_marker="$work/gh-tarball-ran"
+printf '%s\n' \
+  '#!/usr/bin/env bash' \
+  'if [ "${GH_TOKEN:-}" != "dummy-gh-token" ]; then' \
+  '  echo "gh missing expected GH_TOKEN" >&2' \
+  '  exit 1' \
+  'fi' \
+  'if [ "${1:-}" = "release" ] && [ "${2:-}" = "view" ]; then' \
+  "  touch \"$gh_view_marker\"" \
+  '  echo "v1.0.0"' \
+  '  exit 0' \
+  'fi' \
+  'if [ "${1:-}" = "api" ] && [ "${2:-}" = "repos/example/install/tarball/v1.0.0" ]; then' \
+  "  touch \"$gh_tarball_marker\"" \
+  "  cat \"$release_tarball\"" \
+  '  exit 0' \
+  'fi' \
+  'echo "unexpected gh invocation: $*" >&2' \
+  'exit 1' >"$fake_pnpm_dir/gh"
+chmod +x "$fake_pnpm_dir/gh"
+
+rm -f "$init_marker" "$check_marker" "$install_marker" "$track_b_marker"
+out=""
+status=0
+out="$(
+  PATH="$fake_pnpm_dir:$PATH" \
+  CI=true \
+  TELAR_SEAT=telar/s-000001 \
+  TELAR_INSTANCE=telar \
+  GH_TOKEN=dummy-gh-token \
+  GITHUB_TOKEN=dummy-github-token \
+  GH_ENTERPRISE_TOKEN=dummy-ghe-token \
+  GITHUB_ENTERPRISE_TOKEN=dummy-github-ghe-token \
+  ACTIONS_RUNTIME_TOKEN=dummy-runtime-token \
+  ACTIONS_ID_TOKEN_REQUEST_TOKEN=dummy-oidc-token \
+  "$repo/scripts/check-installation-compat.sh" "$json_ok_bin" --github example/install 2>&1
+)" || status=$?
+if [ "$status" -ne 0 ]; then
+  fail "github source success: expected exit 0, got $status: $out"
+fi
+if [ -n "$out" ]; then
+  fail "github source success: expected silent output, got: $out"
+fi
+if [ ! -f "$gh_view_marker" ] || [ ! -f "$gh_tarball_marker" ]; then
+  fail "github source success: expected gh release view and tarball api to receive GH_TOKEN"
+fi
+if [ ! -f "$init_marker" ] || [ ! -f "$check_marker" ] || [ ! -f "$install_marker" ] || [ ! -f "$track_b_marker" ]; then
+  fail "github source success: expected init, check, pnpm install, and track-b to run without GitHub tokens"
 fi
 rm -f "$repo_fixture/pnpm-lock.yaml"
 
