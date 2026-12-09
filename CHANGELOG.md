@@ -1,5 +1,12 @@
 # Changelog
 
+## [5.0.2](https://github.com/aitoroses/telar/compare/v5.0.1...v5.0.2) (2026-12-09)
+
+
+### Bug Fixes
+
+* retry transient wake failures and deliver every stuck notice to a seat ([#490](https://github.com/aitoroses/telar/issues/490)) ([0f7cf5f](https://github.com/aitoroses/telar/commit/0f7cf5f460d7b3f08f7016da74a99a3aa5852330))
+
 ## [5.0.1](https://github.com/aitoroses/telar/compare/v5.0.0...v5.0.1) (2026-12-09)
 
 
