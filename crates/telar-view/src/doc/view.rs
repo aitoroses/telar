@@ -131,6 +131,8 @@ pub struct ViewDoc {
     pub empty: Option<String>,
     pub next: Vec<String>,
     pub skipped: Vec<SkippedInstance>,
+    #[serde(skip)]
+    pub positional_args: Vec<String>,
 }
 
 impl ViewDoc {
@@ -154,4 +156,40 @@ impl ViewDoc {
         "(json-only)",
         "-",
     ];
+
+    #[must_use]
+    pub fn cmd_prefix(&self) -> String {
+        if !self.positional_args.is_empty() || self.args.is_empty() {
+            return format_view_cmd(&self.view, &self.positional_args);
+        }
+        let fallback: Vec<String> = self.args.values().cloned().collect();
+        format_view_cmd(&self.view, &fallback)
+    }
+
+    #[must_use]
+    pub fn escape_cmd(&self) -> String {
+        format!("{} --json", self.cmd_prefix())
+    }
+}
+
+#[must_use]
+pub fn format_view_cmd(view: &str, positional_args: &[String]) -> String {
+    let mut out = format!("telar query {view}");
+    for arg in positional_args {
+        out.push(' ');
+        out.push_str(&format_arg(arg));
+    }
+    out
+}
+
+fn format_arg(raw: &str) -> String {
+    let safe = !raw.is_empty()
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b'+')
+        });
+    if safe {
+        raw.to_owned()
+    } else {
+        format!("'{}'", raw.replace('\'', "'\\''"))
+    }
 }

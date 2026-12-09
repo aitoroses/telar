@@ -134,6 +134,7 @@ const factsOf = defineView({
   row: any,
   columns: { n: "id" },
   show: ["n"],
+  examples: ["telar query facts-of case-opened"],
 });
 const undeclared = defineView({
   name: "undeclared",
@@ -503,5 +504,59 @@ const views = [
             before,
             "a seat query changed the trail"
         );
+    }
+
+    #[test]
+    fn query_typo_suggests_near_match_and_check_enforces_sql_roles_and_examples() {
+        let team = Team::new();
+        let typo = team.refused("fact-countz");
+        assert_eq!(typo["code"], "UNKNOWN_QUERY");
+        assert!(
+            typo["message"]
+                .as_str()
+                .unwrap()
+                .contains("did you mean \"fact-count\""),
+            "{typo}"
+        );
+        assert_eq!(typo["fix"], "telar query fact-count");
+
+        let missing_role = Team::with_views(
+            "[]",
+            r#", defineView({ name: "leak", summary: "Missing role", sql: "SELECT 'x' AS id, 1 AS extra", row: any, columns: { id: "id" }, show: ["id"] })"#,
+        );
+        let check_out = missing_role.telar().arg("check").assert().code(1);
+        let err = parse_refusal(&check_out.get_output().stdout);
+        assert_eq!(err["code"], "MISSING_COLUMN_ROLE");
+        assert!(err["message"].as_str().unwrap().contains("extra"), "{err}");
+
+        let bad_example = Team::with_views(
+            "[]",
+            r#", defineView({ name: "bad-ex", summary: "Bad example", sql: "SELECT 'x' AS id", row: any, columns: { id: "id" }, show: ["id"], examples: ["telar query bad-ex --limit nope"] })"#,
+        );
+        let ex_out = bad_example.telar().arg("check").assert().code(1);
+        let ex_err = parse_refusal(&ex_out.get_output().stdout);
+        assert_eq!(ex_err["code"], "INVALID_VIEW");
+        assert!(
+            ex_err["message"].as_str().unwrap().contains("--limit"),
+            "{ex_err}"
+        );
+    }
+
+    #[test]
+    fn telar_test_requires_binding_for_parameterized_views_and_tokenizes_quoted_examples() {
+        let no_example = Team::with_views(
+            "[]",
+            r#", defineView({ name: "needs-arg", summary: "Missing example", args: { kind: { schema: kind } }, sql: "SELECT :kind AS id FROM no_such_table", row: any, columns: { id: "id" }, show: ["id"] })"#,
+        );
+        let (code, out, err) = telar_test(&no_example);
+        assert_eq!(code, 1, "{out}{err}");
+        assert!(out.contains("needs-arg"), "{out}{err}");
+
+        let quoted = Team::with_views(
+            "[]",
+            r#", defineView({ name: "quoted-arg", summary: "Quoted example", args: { kind: { schema: kind } }, sql: "SELECT :kind AS id", row: any, columns: { id: "id" }, show: ["id"], examples: ["telar query quoted-arg \"hello world\""] })"#,
+        );
+        let (code, out, err) = telar_test(&quoted);
+        assert_eq!(code, 0, "{out}{err}");
     }
 }

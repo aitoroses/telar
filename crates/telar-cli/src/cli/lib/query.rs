@@ -21,6 +21,7 @@ use telar_core::seat::{Principal, SeatId};
 use telar_powers::files::FilesError;
 use telar_powers::process::{CallDeadline, ExitCode};
 use telar_scenario::plugin::{PluginTransport, StdioFrame};
+use telar_scenario::runner::READ_MODEL_TABLES;
 use telar_store::sqlite::{SelectError, SqliteTrailStore};
 use telar_view::build::{self, InstanceViewRows, ViewBuildError, ViewFilter, ViewInputs};
 use telar_view::doc::{ColumnRole, ScalarColumnRole, SkippedInstance, ViewMeta};
@@ -114,6 +115,8 @@ pub(super) struct ViewsReply {
     pub(super) views: Vec<ViewMeta>,
     #[serde(default)]
     pub(super) problems: Vec<ViewProblem>,
+    #[serde(default)]
+    pub(super) sqls: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -173,6 +176,20 @@ pub(super) fn load_views(transport: &mut JsTransport) -> Result<Option<ViewsRepl
 pub(super) fn admit_views_with_installation(
     transport: &mut JsTransport,
 ) -> Result<Vec<ViewMeta>, Refusal> {
+    Ok(admit_views_reply(transport)?.map_or_else(Vec::new, |reply| reply.views))
+}
+
+pub(super) fn admit_views_for_check(transport: &mut JsTransport) -> Result<Vec<ViewMeta>, Refusal> {
+    let Some(reply) = admit_views_reply(transport)? else {
+        return Ok(Vec::new());
+    };
+    if !reply.sqls.is_empty() {
+        check_view_sql_columns(&reply.views, &reply.sqls)?;
+    }
+    Ok(reply.views)
+}
+
+fn admit_views_reply(transport: &mut JsTransport) -> Result<Option<ViewsReply>, Refusal> {
     let reply = load_views(transport).map_err(|msg| {
         cli_refusal(
             "INVALID_VIEW",
@@ -181,7 +198,7 @@ pub(super) fn admit_views_with_installation(
         )
     })?;
     let Some(reply) = reply else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     if !reply.problems.is_empty() {
         let fix = reply
@@ -199,7 +216,47 @@ pub(super) fn admit_views_with_installation(
     for meta in &reply.views {
         admit_view_meta(meta)?;
     }
-    Ok(reply.views)
+    Ok(Some(reply))
+}
+
+fn check_view_sql_columns(
+    views: &[ViewMeta],
+    sqls: &BTreeMap<String, String>,
+) -> Result<(), Refusal> {
+    let store = SqliteTrailStore::open_in_memory().map_err(|err| {
+        cli_refusal(
+            "INVALID_VIEW",
+            format!("could not open in-memory trail store: {err}"),
+            "Run telar check again.",
+        )
+    })?;
+    for meta in views {
+        let Some(sql) = sqls.get(&meta.name) else {
+            continue;
+        };
+        let cols = store
+            .select_column_names(sql, &READ_MODEL_TABLES)
+            .map_err(|err| {
+                cli_refusal(
+                    "INVALID_VIEW",
+                    format!("view {} SQL failed to prepare: {err}", meta.name),
+                    "Fix the view SQL and run telar check.",
+                )
+            })?;
+        for col in cols {
+            if !meta.columns.contains_key(&col) {
+                return Err(cli_refusal(
+                    "MISSING_COLUMN_ROLE",
+                    format!(
+                        "view {} row field {col:?} has no column role in columns",
+                        meta.name
+                    ),
+                    format!("Declare a column role for {col:?} in view {}.", meta.name),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn admit_view_meta(meta: &ViewMeta) -> Result<(), Refusal> {
@@ -334,8 +391,8 @@ fn emit_view_doc<O: Write, E: Write>(
             "JSON_ONLY_COLUMN",
             format!("column {json_col:?} has role \"json\" and cannot be shown in text"),
             format!(
-                "telar query {} --fields {} --json",
-                doc.view,
+                "{} --fields {} --json",
+                doc.cmd_prefix(),
                 query.fields.join(",")
             ),
         ));
@@ -455,15 +512,16 @@ fn view_help_all_cmd<O: Write, E: Write>(
 }
 
 fn unknown_view_refusal(name: &str, views: &[ViewMeta]) -> Refusal {
-    let fix = suggest(name, views.iter().map(|v| v.name.as_str())).map_or_else(
+    let near = suggest(name, views.iter().map(|v| v.name.as_str()));
+    let message = near.as_ref().map_or_else(
+        || format!("the installation declares no view {name:?}"),
+        |s| format!("the installation declares no view {name:?}; did you mean {s:?}?"),
+    );
+    let fix = near.map_or_else(
         || String::from("telar query"),
         |s| format!("telar query {s}"),
     );
-    cli_refusal(
-        "UNKNOWN_QUERY",
-        format!("the installation declares no view {name:?}"),
-        fix,
-    )
+    cli_refusal("UNKNOWN_QUERY", message, fix)
 }
 
 #[derive(Default)]
@@ -677,6 +735,16 @@ fn run_query_in(
             meta,
         } => (sql, params, args, *meta),
         Resolved::Refused { code, message, fix } => {
+            if code == "UNKNOWN_QUERY"
+                && let Ok(Some(reply)) = load_views(&mut transport)
+                && let Some(near) = suggest(name, reply.views.iter().map(|v| v.name.as_str()))
+            {
+                return Err(cli_refusal(
+                    "UNKNOWN_QUERY",
+                    format!("the installation declares no view {name:?}; did you mean {near:?}?"),
+                    format!("telar query {near}"),
+                ));
+            }
             return Err(cli_refusal(refusal_code(&code), message, fix));
         }
     };

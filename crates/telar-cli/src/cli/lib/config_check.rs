@@ -10,7 +10,7 @@ use super::draft::{TrailMode, close_plugins, open_trail_with};
 use super::home::{CliEnv, InstallationHome, PauseState, RegisteredEntry, register_home};
 use super::installation::require_current_lock;
 use super::observers::{moved_check_refusals, verify_open_case_observers};
-use super::query::admit_views_with_installation;
+use super::query::admit_views_for_check;
 use super::refusal::cli_refusal;
 use super::release::CachePolicy;
 use super::show::stuck_cases;
@@ -241,7 +241,7 @@ fn check_config(
         )));
     }
     require_current_lock(dir, &admitted.lock).map_err(ConfigFailure::Refused)?;
-    admit_views_with_installation(&mut admitted.transport).map_err(ConfigFailure::Refused)?;
+    admit_views_for_check(&mut admitted.transport).map_err(ConfigFailure::Refused)?;
     let pack = installation_call(&mut admitted.transport, "install:pack", &admitted.config)?;
     let plugins = ScenarioPlugins::from_transport(
         &admitted.source,

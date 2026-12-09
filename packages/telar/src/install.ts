@@ -314,7 +314,13 @@ function proofWire(views: ReadonlyMap<string, View>, proof: TrailProof): unknown
     const detail = bound.issues.map(issueText).join("; ");
     throw new ViewError("INVALID_QUERY_ARGS", `proof of ${view.name}: ${detail}`);
   }
-  return { view: view.name, sql: bound.sql, params: bound.params, rows: proof.rows };
+  return {
+    view: view.name,
+    sql: bound.sql,
+    params: bound.params,
+    args: proof.args ?? {},
+    rows: proof.rows,
+  };
 }
 
 function formatInstallationTest(views: ReadonlyMap<string, View>, test: InstallationTest): unknown {
@@ -706,7 +712,11 @@ export function defineInstallation(
         return {
           type: "answer",
           id,
-          value: { views: list.map(viewMeta), problems: list.flatMap(admitView) },
+          value: {
+            views: list.map(viewMeta),
+            problems: list.flatMap(admitView),
+            sqls: Object.fromEntries(list.map((v) => [v.name, v.sql])),
+          },
         };
       }
       if (point === "install:query") {

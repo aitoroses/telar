@@ -154,4 +154,53 @@ describe("checkView", () => {
       admitView({ ...factsOfKind, show: ["kind", "n", "a", "b", "c"] }).length,
     ).toBeGreaterThan(0);
   });
+
+  it("validates example flag grammar and row schema field coverage in admitView", () => {
+    const eventRow = {
+      "~standard": {
+        version: 1 as const,
+        vendor: "test",
+        validate: (value: unknown) => ({ value }),
+      },
+      properties: { id: {}, title: {}, at: {}, raw: {} },
+    };
+    const withTime = defineView({
+      name: "events",
+      summary: "Events with roles",
+      args: { kind: { schema: factsOfKind.args.kind.schema } },
+      sql: "SELECT :kind AS id, 't' AS title, '2026-12-08T10:00:00Z' AS at, '{}' AS raw",
+      row: eventRow,
+      columns: { id: "id", title: "title", at: "time", raw: "json" },
+      show: ["id", "title", "at"],
+      match: ["title"],
+      examples: [
+        'telar query events "case-opened" --limit 10 --since 7d --match alpha',
+        "telar query events case-opened --fields id,raw --json",
+      ],
+    });
+    expect(admitView(withTime)).toEqual([]);
+    expect(
+      admitView({ ...withTime, examples: ["telar query events case-opened --limit nope"] }),
+    ).not.toEqual([]);
+    expect(
+      admitView({ ...withTime, examples: ["telar query events case-opened --since nope"] }),
+    ).not.toEqual([]);
+    expect(
+      admitView({ ...withTime, examples: ["telar query events case-opened --fields nope"] }),
+    ).not.toEqual([]);
+    expect(
+      admitView({ ...withTime, examples: ["telar query events case-opened --fields raw"] }),
+    ).not.toEqual([]);
+    expect(admitView({ ...withTime, examples: ['telar query events ""'] })).not.toEqual([]);
+    expect(
+      admitView({ ...withTime, match: [], examples: ["telar query events case-opened --match x"] }),
+    ).not.toEqual([]);
+    expect(
+      admitView({
+        ...withTime,
+        columns: { id: "id", title: "title", at: "time" },
+        examples: ["telar query events case-opened"],
+      }).some((p) => p.message.includes('"raw"')),
+    ).toBe(true);
+  });
 });

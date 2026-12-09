@@ -212,7 +212,7 @@ Declares a frozen read-only [`View`](#view) over the trail with column roles, de
 ```ts
 import { viewMeta, type View, type ViewMeta } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof viewMeta, (view: View) => ViewMeta> = true;
 ```
-Extracts the serializable [`ViewMeta`](#viewmeta) description (name, summary, ordered args, column roles, show, match, limit, empty, next, examples) exposed by `install:views`. See [Query](../learn/05-versions-and-queries.md#query).
+Extracts the serializable [`ViewMeta`](#viewmeta-1) description (name, summary, ordered args, column roles, show, match, limit, empty, next, examples) exposed by `install:views`. See [Query](../learn/05-versions-and-queries.md#query).
 
 ### `ColumnRelation`
 ```ts

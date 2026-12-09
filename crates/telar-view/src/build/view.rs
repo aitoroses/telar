@@ -1,5 +1,7 @@
 use super::cases::parse_since;
-use crate::doc::{ColumnRole, ScalarColumnRole, SkippedInstance, ViewDoc, ViewMeta};
+use crate::doc::{
+    ColumnRole, ScalarColumnRole, SkippedInstance, ViewDoc, ViewMeta, format_view_cmd,
+};
 use crate::render::suggest;
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -8,6 +10,7 @@ use std::collections::BTreeMap;
 use telar_core::world::TimestampMs;
 
 type SinceRule = Option<(String, TimestampMs)>;
+type ColumnShow = (BTreeMap<String, ColumnRole>, Vec<String>);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ViewFilter {
@@ -41,19 +44,22 @@ pub struct ViewInputs {
 }
 
 pub fn view(inputs: &ViewInputs, filter: &ViewFilter) -> Result<ViewDoc, ViewBuildError> {
-    let mut columns = inputs.meta.columns.clone();
-    let mut show = inputs.meta.show.clone();
-    if inputs.multi_instance {
-        columns
-            .entry(String::from("instance"))
-            .or_insert(ColumnRole::Scalar(ScalarColumnRole::Id));
-        if !show.iter().any(|c| c == "instance") {
-            show.insert(0, String::from("instance"));
-        }
-    }
-    let active_show = resolve_fields(&inputs.meta.name, &columns, &show, &filter.fields)?;
+    let (columns, show) = effective_columns_and_show(inputs);
+    let positional_args = positional_args(inputs);
+    let cmd_prefix = format_view_cmd(&inputs.meta.name, &positional_args);
+    let active_show = resolve_fields(
+        (&inputs.meta.name, &cmd_prefix),
+        &columns,
+        &show,
+        &filter.fields,
+    )?;
     let patterns = validate_match(&inputs.meta, &filter.match_patterns)?;
-    let since_rule = validate_since(&inputs.meta, &columns, filter.since.as_deref(), inputs.now)?;
+    let since_rule = validate_since(
+        (&inputs.meta, &cmd_prefix),
+        &columns,
+        filter.since.as_deref(),
+        inputs.now,
+    )?;
     let mut rows = collect_rows(inputs, &columns);
     if !patterns.is_empty() {
         rows.retain(|row| row_matches(row, &inputs.meta.match_cols, &patterns));
@@ -80,11 +86,35 @@ pub fn view(inputs: &ViewInputs, filter: &ViewFilter) -> Result<ViewDoc, ViewBui
         empty: inputs.meta.empty.clone(),
         next: inputs.meta.next.clone(),
         skipped: inputs.skipped.clone(),
+        positional_args,
     })
 }
 
+fn effective_columns_and_show(inputs: &ViewInputs) -> ColumnShow {
+    let mut columns = inputs.meta.columns.clone();
+    let mut show = inputs.meta.show.clone();
+    if inputs.multi_instance {
+        columns
+            .entry(String::from("instance"))
+            .or_insert(ColumnRole::Scalar(ScalarColumnRole::Id));
+        if !show.iter().any(|c| c == "instance") {
+            show.insert(0, String::from("instance"));
+        }
+    }
+    (columns, show)
+}
+
+fn positional_args(inputs: &ViewInputs) -> Vec<String> {
+    inputs
+        .meta
+        .args
+        .iter()
+        .filter_map(|arg| inputs.args.get(&arg.name).cloned())
+        .collect()
+}
+
 fn resolve_fields(
-    view_name: &str,
+    (view_name, cmd_prefix): (&str, &str),
     columns: &BTreeMap<String, ColumnRole>,
     default_show: &[String],
     requested: &[String],
@@ -97,7 +127,7 @@ fn resolve_fields(
             let suggestion = suggest(field, columns.keys().map(String::as_str));
             let fix = suggestion.as_ref().map_or_else(
                 || format!("telar query {view_name} --help"),
-                |s| format!("telar query {view_name} --fields {s}"),
+                |s| format!("{cmd_prefix} --fields {s}"),
             );
             let hint = suggestion
                 .as_ref()
@@ -127,7 +157,7 @@ fn validate_match(meta: &ViewMeta, patterns: &[String]) -> Result<Vec<String>, V
 }
 
 fn validate_since(
-    meta: &ViewMeta,
+    (meta, cmd_prefix): (&ViewMeta, &str),
     columns: &BTreeMap<String, ColumnRole>,
     raw: Option<&str>,
     now: TimestampMs,
@@ -159,7 +189,7 @@ fn validate_since(
     let cutoff = parse_since(raw, now).ok_or_else(|| ViewBuildError {
         code: "INVALID_SINCE",
         message: format!("invalid --since value {raw:?}"),
-        fix: format!("telar query {} --since 1d", meta.name),
+        fix: format!("{cmd_prefix} --since 1d"),
     })?;
     Ok(Some((time_col, cutoff)))
 }

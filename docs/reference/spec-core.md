@@ -145,10 +145,14 @@ Declares a loop [bound](../learn/02-protocols-and-needs.md#bound) with `{ max, o
 ```ts
 import { guide, type FieldRef, type Guide } from "telar/spec";
 
-guide satisfies (text: TemplateStringsArray, ...holes: readonly FieldRef[]) => Guide;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
+export const check: Eq<
+  typeof guide,
+  (text: TemplateStringsArray, ...holes: readonly (FieldRef | string)[]) => Guide
+> = true;
 ```
 
-Tagged template literal compiling interpolated `FieldRef` holes into `{{fieldName}}` placeholders for [message](../learn/03-roles-seats-and-views.md#message) templates and role, class, schema, check, protocol, step, need, and bound guides. Returns a frozen `Guide`. Bad braces, logic prefixes, or unknown placeholder names fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Message](../learn/03-roles-seats-and-views.md#message).
+Tagged template literal compiling interpolated `FieldRef` or plain `string` holes into `{{name}}` placeholders for [message](../learn/03-roles-seats-and-views.md#message) templates, role, class, schema, check, protocol, step, need, and bound guides, and [`defineView`](queries.md#defineview) `empty` messages (where string holes name view arguments). Returns a frozen `Guide`. Bad braces, logic prefixes, or unknown placeholder names fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror) or in [`admitView`](queries.md#admitview). See [Message](../learn/03-roles-seats-and-views.md#message).
 
 ### `message`
 
@@ -548,7 +552,7 @@ fakeRead satisfies (input?: {
 }) => Read;
 ```
 
-Returns a frozen in-memory `Read` (`case`, `lineage`, `seats`, `query`, `rules`, `instanceCase`) test double over fixed data (`rules` defaults to `{}`; missing `instanceCases` default to `{ exists: false }`). Enforces no [view](../learn/03-roles-seats-and-views.md#view) filtering; `read.query` throws `QueryError` if `rows[query.name]` fails row decoding. See [View](../learn/03-roles-seats-and-views.md#view) and [Trail](../learn/01-why-telar.md#trail).
+Returns a frozen in-memory `Read` (`case`, `lineage`, `seats`, `query`, `rules`, `instanceCase`) test double over fixed data (`rules` defaults to `{}`; missing `instanceCases` default to `{ exists: false }`). Enforces no [view](../learn/03-roles-seats-and-views.md#view) filtering; `read.query` throws [`ViewError`](queries.md#viewerror) (`ROW_DECODE_ERROR` or `MISSING_COLUMN_ROLE`) if `rows[view.name]` fails row decoding or omits a column role. See [View](../learn/03-roles-seats-and-views.md#view) and [Trail](../learn/01-why-telar.md#trail).
 
 ### `formatIsoUtc`
 

@@ -17,7 +17,8 @@ mod tests {
         case_inputs, case_inputs_scoped, case_with_data, cases, story, view,
     };
     use telar_view::doc::{
-        CaseDoc, CasesDoc, CasesScope, ColumnRole, ScalarColumnRole, StoryDoc, ViewDoc, ViewMeta,
+        CaseDoc, CasesDoc, CasesScope, ColumnRole, ScalarColumnRole, StoryDoc, ViewArgMeta,
+        ViewDoc, ViewMeta,
     };
     use telar_view::layout::{Layout, Toggle};
     use telar_view::render::{
@@ -1245,5 +1246,83 @@ mod tests {
         }]);
         let err = verify_view_both_ways(&doc, &lines, &lay).unwrap_err();
         assert!(err.starts_with("(c)"), "{err}");
+    }
+
+    fn parameterized_view_inputs(now: TimestampMs) -> ViewInputs {
+        let mut meta = sample_view_meta();
+        meta.name = String::from("decisions");
+        meta.columns.insert(
+            String::from("body"),
+            ColumnRole::Scalar(ScalarColumnRole::Text),
+        );
+        meta.args = vec![ViewArgMeta {
+            name: String::from("case"),
+            completes: None,
+            description: None,
+        }];
+        let mut row = serde_json::Map::new();
+        row.insert(String::from("id"), json!("f-1"));
+        row.insert(String::from("title"), json!("Ship"));
+        row.insert(String::from("body"), json!("x".repeat(200)));
+        row.insert(String::from("at"), json!("2026-12-07T00:00:00Z"));
+        ViewInputs {
+            meta,
+            args: BTreeMap::from([(String::from("case"), String::from("c-000001"))]),
+            instances: vec![InstanceViewRows {
+                instance: String::from("acme"),
+                rows: vec![row],
+            }],
+            multi_instance: false,
+            skipped: Vec::new(),
+            now,
+        }
+    }
+
+    #[test]
+    fn parameterized_view_carries_positional_args_in_escape_and_fixes() {
+        let now = TimestampMs::new(1_796_800_000_000);
+        let inputs = parameterized_view_inputs(now);
+        let doc = view(
+            &inputs,
+            &ViewFilter {
+                fields: vec![String::from("id"), String::from("body")],
+                ..ViewFilter::default()
+            },
+        )
+        .unwrap();
+        let lay = Layout {
+            width: None,
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let lines = render::view(&doc, &lay);
+        verify_view_both_ways(&doc, &lines, &lay).unwrap();
+        let plain = render::plain(&lines);
+        assert!(
+            plain.contains("telar query decisions c-000001 --json"),
+            "{plain}"
+        );
+        let field_err = view(
+            &inputs,
+            &ViewFilter {
+                fields: vec![String::from("bdy")],
+                ..ViewFilter::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            field_err.fix,
+            "telar query decisions c-000001 --fields body"
+        );
+        let since_err = view(
+            &inputs,
+            &ViewFilter {
+                since: Some(String::from("bad")),
+                ..ViewFilter::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(since_err.fix, "telar query decisions c-000001 --since 1d");
     }
 }

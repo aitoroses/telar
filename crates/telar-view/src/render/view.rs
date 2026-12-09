@@ -23,7 +23,7 @@ pub fn view(doc: &ViewDoc, layout: &Layout) -> Vec<Line> {
     lines.push(header_line(doc));
     let active_cols = shown_non_json_cols(doc);
     let hidden_rels = hidden_relation_cols(doc, &active_cols);
-    let escape_cmd = format!("telar query {} --json", doc.view);
+    let escape_cmd = doc.escape_cmd();
     if doc.rows.is_empty() {
         lines.push(empty_line(doc));
     } else {
@@ -157,7 +157,7 @@ fn append_help_flags_and_examples(meta: &ViewMeta, lines: &mut Vec<String>) {
 pub fn verify_view_both_ways(doc: &ViewDoc, lines: &[Line], layout: &Layout) -> Result<(), String> {
     let value = serde_json::to_value(doc).map_err(|e| e.to_string())?;
     let spans: Vec<&Span> = lines.iter().flatten().collect();
-    let escape_cmd = format!("telar query {} --json", doc.view);
+    let escape_cmd = doc.escape_cmd();
     check_spans_a(doc, &value, &spans, layout, &escape_cmd)?;
     check_shown_b(doc, &spans)?;
     check_labels_and_json_c(doc, &spans)
