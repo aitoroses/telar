@@ -56,7 +56,7 @@ mod tests {
             "engineManagedFields": {"after": {"allowFromParentEffect": false}},
             "steps": [
                 {"name": "build", "from": "open", "to": "built", "needs": [worker("Build")], "then": []},
-                {"name": "plan", "from": "open", "to": "open", "needs": [lead("Plan")], "bound": {"max": 3, "onLimit": "lead"},
+                {"name": "plan", "from": "open", "to": "open", "needs": [lead("Plan")], "bound": {"max": 1, "onLimit": "lead"},
                     "then": [{"kind": "record-data", "mode": "set", "targetField": "after", "fromAnswerField": "after"}]},
                 {"name": "spawn", "from": "open", "to": "open", "needs": [lead("Spawn")], "bound": {"max": 3, "onLimit": "lead"},
                     "then": [{"kind": "open-child", "protocol": "sub", "forRole": "lead", "dataMap": {"title": {"$field": "title"}}}]},
@@ -133,34 +133,46 @@ mod tests {
         res.unwrap_err().to_refusal()
     }
 
+    fn push_forged_batch(
+        store: &MemoryTrailStore,
+        hash: &str,
+        facts: &[(&str, Value)],
+    ) -> MemoryTrailStore {
+        let mut entries = store.read_all().unwrap();
+        let batch_num = u64::try_from(entries.len()).unwrap().saturating_add(1);
+        let batch_id = format!("b-{batch_num:06}");
+        for (kind, payload) in facts {
+            let seq = u64::try_from(entries.len()).unwrap().saturating_add(1);
+            let case_id = payload
+                .get("case_id")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned);
+            entries.push(StoredEntry {
+                seq: Some(seq),
+                batch_id: batch_id.clone(),
+                id: format!("f-{seq:06}"),
+                at_ms: 200,
+                spec_version: hash.to_owned(),
+                case_id,
+                provenance: StoredProvenance {
+                    source: "engine".into(),
+                    r#ref: None,
+                    method: "test".into(),
+                },
+                kind: (*kind).to_owned(),
+                payload: parse_exact_json(&payload.to_string()).unwrap(),
+            });
+        }
+        MemoryTrailStore::from_parts(store.read_spec_artifacts().unwrap(), entries)
+    }
+
     fn push_forged(
         store: &MemoryTrailStore,
         hash: &str,
         kind: &str,
         payload: &Value,
     ) -> MemoryTrailStore {
-        let mut entries = store.read_all().unwrap();
-        let seq = u64::try_from(entries.len()).unwrap().saturating_add(1);
-        let case_id = payload
-            .get("case_id")
-            .and_then(|v| v.as_str())
-            .map(ToOwned::to_owned);
-        entries.push(StoredEntry {
-            seq: Some(seq),
-            batch_id: format!("b-{seq:06}"),
-            id: format!("f-{seq:06}"),
-            at_ms: 200,
-            spec_version: hash.to_owned(),
-            case_id,
-            provenance: StoredProvenance {
-                source: "engine".into(),
-                r#ref: None,
-                method: "test".into(),
-            },
-            kind: kind.to_owned(),
-            payload: parse_exact_json(&payload.to_string()).unwrap(),
-        });
-        MemoryTrailStore::from_parts(store.read_spec_artifacts().unwrap(), entries)
+        push_forged_batch(store, hash, &[(kind, payload.clone())])
     }
 
     struct World {
@@ -534,5 +546,182 @@ mod tests {
             replay_from_store(&forged_withdraw, &ValidatorRegistry::new()),
             Err(ReplayError::InvalidWithdraw { .. })
         ));
+    }
+
+    #[test]
+    fn second_seat_cannot_replace_active_wait_live_or_in_replay() {
+        let mut w = World::new();
+        let (c1, c2, c3) = (w.open("first"), w.open("second"), w.open("third"));
+        let lead2 = w
+            .eng
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+        let on = |id: CaseId| vec![WaitTarget::Case { case_id: id }];
+        w.eng.record_wait(&c2, &w.lead, on(c1), None).unwrap();
+        let refused = refusal_of(w.eng.record_wait(&c2, &lead2, on(c3.clone()), None));
+        assert_eq!(refused.code(), "INVALID_WAIT");
+        let hash = w.eng.cases_spec().cases_hash().as_str().to_owned();
+        let forged = push_forged_batch(
+            w.eng.store(),
+            &hash,
+            &[
+                (
+                    "case-wait-cleared",
+                    json!({"case_id": c2.as_str(), "cause": "replaced"}),
+                ),
+                (
+                    "case-wait-recorded",
+                    json!({
+                        "case_id": c2.as_str(),
+                        "by_seat": lead2.as_str(),
+                        "by_role": "lead",
+                        "targets": [{"kind": "case", "case_id": c3.as_str()}]
+                    }),
+                ),
+            ],
+        );
+        assert!(matches!(
+            replay_from_store(&forged, &ValidatorRegistry::new()),
+            Err(ReplayError::InvalidWait { .. })
+        ));
+        w.eng.record_wait(&c2, &w.lead, on(c3), None).unwrap();
+        w.assert_replay_agrees();
+    }
+
+    fn ci_exit_spec() -> Value {
+        let mut raw = base_spec();
+        raw["protocols"]["work"]["steps"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "name": "ci-exit",
+                "from": "open",
+                "to": "done",
+                "needs": [{"kind": "check", "check": "ci.green", "args": {"title": {"$field": "title"}}}],
+                "then": []
+            }));
+        raw
+    }
+
+    #[test]
+    fn answer_shape_without_waiting_debt_is_refused_live_and_in_replay() {
+        let mut eng = Engine::new(
+            admit(&ci_exit_spec()),
+            MemoryTrailStore::default(),
+            ManualClock::new(TimestampMs::new(100)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
+        )
+        .unwrap();
+        let lead = eng
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+        let proto = ProtocolName::new("work").unwrap();
+        let c1 = eng
+            .open_case(&proto, data(&[("title", json!("a"))]))
+            .unwrap()
+            .case_id;
+        let c2 = eng
+            .open_case(&proto, data(&[("title", json!("b"))]))
+            .unwrap()
+            .case_id;
+        let wait = vec![WaitTarget::Case {
+            case_id: c1.clone(),
+        }];
+        assert_eq!(
+            refusal_of(eng.record_wait(&c2, &lead, wait, None)).code(),
+            "INVALID_WAIT"
+        );
+        let hash = eng.cases_spec().cases_hash().as_str().to_owned();
+        let forged = push_forged(
+            eng.store(),
+            &hash,
+            "case-wait-recorded",
+            &json!({
+                "case_id": c2.as_str(),
+                "by_seat": lead.as_str(),
+                "by_role": "lead",
+                "targets": [{"kind": "case", "case_id": c1.as_str()}]
+            }),
+        );
+        assert!(matches!(
+            replay_from_store(&forged, &ValidatorRegistry::new()),
+            Err(ReplayError::InvalidWait { .. })
+        ));
+    }
+
+    #[test]
+    fn replay_rejects_case_cancelled_before_withdraw_effects_drain() {
+        let mut w = World::new();
+        let c1 = w.open("alpha");
+        let hash = w.eng.cases_spec().cases_hash().as_str().to_owned();
+        let forged = push_forged_batch(
+            w.eng.store(),
+            &hash,
+            &[
+                (
+                    "case-withdrawn",
+                    json!({
+                        "case_id": c1.as_str(),
+                        "by_seat": w.lead.as_str(),
+                        "by_role": "lead",
+                        "reason": "drop"
+                    }),
+                ),
+                (
+                    "case-cancelled",
+                    json!({"case_id": c1.as_str(), "reason": "drop"}),
+                ),
+            ],
+        );
+        assert!(matches!(
+            replay_from_store(&forged, &ValidatorRegistry::new()),
+            Err(ReplayError::InvalidCancel { .. })
+        ));
+    }
+
+    #[test]
+    fn bound_limit_hit_clears_active_wait_and_wakes_bound_owner() {
+        let mut w = World::new();
+        let (c1, c2) = (w.open("first"), w.open("second"));
+        let lead = w.lead.clone();
+        w.answer(&lead, &c1, &[("_tag", json!("Plan")), ("after", json!([]))])
+            .unwrap();
+        w.eng
+            .record_wait(
+                &c1,
+                &lead,
+                vec![WaitTarget::Case { case_id: c2 }],
+                Some(nes("paused")),
+            )
+            .unwrap();
+        let hit = w
+            .answer(&lead, &c1, &[("_tag", json!("Plan")), ("after", json!([]))])
+            .unwrap_err();
+        let EngineError::BoundReached { entries, .. } = hit else {
+            panic!("expected BoundReached, got {hit:?}");
+        };
+        assert!(entries.iter().any(|e| matches!(
+            e.fact(),
+            Fact::BoundLimitReached { case_id, .. } if case_id == &c1
+        )));
+        assert!(entries.iter().any(|e| matches!(
+            e.fact(),
+            Fact::CaseWaitCleared {
+                case_id,
+                cause: WaitClearCause::StepTaken,
+                ..
+            } if case_id == &c1
+        )));
+        assert!(w.eng.active_wait(&c1).is_none());
+        assert!(
+            w.eng
+                .seat_debts(&lead)
+                .iter()
+                .any(|d| d.case_id() == &c1 && d.is_waiting())
+        );
+        w.assert_replay_agrees();
     }
 }

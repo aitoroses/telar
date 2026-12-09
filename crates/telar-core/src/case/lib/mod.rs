@@ -635,7 +635,7 @@ pub(super) struct CaseTable {
     pub pending_aborts: BTreeMap<CaseId, NonEmptyString>,
     pub pending_withdraws: BTreeMap<CaseId, NonEmptyString>,
     pub pending_wait_clears: BTreeMap<CaseId, WaitClearCause>,
-    pub pending_wait_replace: BTreeSet<CaseId>,
+    pub pending_wait_replace: BTreeMap<CaseId, SeatId>,
     pub pending_child_ended: BTreeMap<CaseId, PendingChildEnd>,
     pub pending_deliveries: VecDeque<PendingDelivery>,
     pub pending_hook_observation: Option<ExtensionObservation>,

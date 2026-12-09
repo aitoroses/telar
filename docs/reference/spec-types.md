@@ -457,7 +457,7 @@ import type { AnyRole, Effect, NonEmpty, ProtocolWithdraw } from "telar/spec";
 type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ProtocolWithdraw<"open" | "done">, { readonly roles: NonEmpty<AnyRole>; readonly states?: NonEmpty<"open" | "done">; readonly then: readonly Effect[]; readonly guide?: string }> = true;
 ```
 
-Protocol-level withdraw AST stored on [`Protocol`](#protocol)`.withdraw`, declaring authorized `roles`, optional allowed non-final `states`, cleanup `then` effects, and optional refusal `guide`. See [Protocol](../learn/01-why-telar.md#protocol) and [`telar withdraw`](cli.md#telar-withdraw).
+Protocol-level withdraw AST stored on [`Protocol`](#protocol)`.withdraw`, declaring authorized `roles`, optional allowed non-final `states`, cleanup `then` effects, and optional refusal `guide`. See [Withdraw](../learn/02-protocols-and-needs.md#withdraw) and [`telar withdraw`](cli.md#telar-withdraw).
 
 ### `ProtocolAckOverride`
 

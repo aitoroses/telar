@@ -1,9 +1,10 @@
+use super::computed::{CaseEvaluator, CaseSeams};
 use super::effects::{
     CausalMeta, EffectProblem, WithdrawEffectContext, recompute_withdraw_effects,
 };
 use super::engine::Engine;
 use super::engine_errors::EngineError;
-use super::engine_ops::{answer_debts, check_case_and_seat, pinned_spec};
+use super::engine_ops::{check_case_and_seat, pinned_spec};
 use super::engine_stager::{StagedBatch, Stager};
 use super::needs::case_awaited_cases;
 use super::queries::{DebtSubject, Listing, compute_case_debts};
@@ -12,14 +13,34 @@ use super::{
     CasePhase, CaseRecord, CaseTable, CheckArgProblem, ExactCheckArgs, ReplayError, Seams,
 };
 use crate::protocol::{
-    CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, FactId, NonEmptyString, RoleName,
-    ValidatorRegistry, WithdrawSpec, cmp_data_map,
+    CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, EvaluatorId, FactId, NonEmptyString,
+    RoleName, ValidatorRegistry, WithdrawSpec, cmp_data_map,
 };
 use crate::seat::{SeatId, SeatRecord, seat_eligible_for_case};
 use crate::trail::{ChildEndOutcome, Entry, Fact, TrailStore, WaitClearCause, WaitTarget};
-use crate::world::Clock;
+use crate::world::{CheckEvaluator, Clock, Evaluation, EvaluatorError};
 use core::cmp::Ordering;
+use core::fmt;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+struct CaseEvaluatorCheck<'a>(&'a mut dyn CaseEvaluator);
+
+impl fmt::Debug for CaseEvaluatorCheck<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CaseEvaluatorCheck")
+    }
+}
+
+impl CheckEvaluator for CaseEvaluatorCheck<'_> {
+    fn evaluate(&mut self, id: &EvaluatorId, args: &DataMap) -> Result<Evaluation, EvaluatorError> {
+        self.0
+            .evaluate_case(id, args)?
+            .ok_or_else(|| EvaluatorError {
+                evaluator: id.clone(),
+                reason: String::from("not recorded"),
+            })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveWait {
@@ -226,18 +247,20 @@ fn seat_holds_waiting_state_debt(
     seams: Seams<'_>,
 ) -> bool {
     let mut cloned;
-    let eval_table = if table
+    let eval_table = match table
         .cases
         .get(case_id)
-        .is_some_and(|rec| rec.active_wait.is_some())
+        .and_then(|r| r.active_wait.as_ref())
     {
-        cloned = table.clone();
-        if let Some(rec) = cloned.cases.get_mut(case_id) {
-            rec.active_wait = None;
+        Some(wait) if &wait.by_seat != seat_id => return false,
+        Some(_) => {
+            cloned = table.clone();
+            if let Some(rec) = cloned.cases.get_mut(case_id) {
+                rec.active_wait = None;
+            }
+            &cloned
         }
-        &cloned
-    } else {
-        table
+        None => table,
     };
     let Ok((_, eligible)) = check_case_and_seat(eval_table, case_id, seat_id) else {
         return false;
@@ -253,42 +276,63 @@ fn seat_holds_waiting_state_debt(
     .any(|d| d.subject() == &DebtSubject::State && d.role() == role && d.is_waiting())
 }
 
+fn validate_live_wait_caller(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    (case_id, seat_id): (&CaseId, &SeatId),
+    seams: Seams<'_>,
+) -> Result<RoleName, EngineError> {
+    let (rec, eligible) = check_case_and_seat(table, case_id, seat_id)?;
+    let role = eligible.role().clone();
+    if let Some(wait) = &rec.active_wait
+        && &wait.by_seat != seat_id
+    {
+        return Err(EngineError::InvalidWait {
+            case_id: case_id.as_str().to_owned(),
+            reason: format!(
+                "active wait on {case_id} is owned by seat {} and cannot be replaced by {seat_id}",
+                wait.by_seat
+            ),
+        });
+    }
+    if !seat_holds_waiting_state_debt(artifacts, table, (case_id, seat_id), seams) {
+        return Err(EngineError::InvalidWait {
+            case_id: case_id.as_str().to_owned(),
+            reason: format!("role {role} has no waiting state debt on {case_id}"),
+        });
+    }
+    Ok(role)
+}
+
 pub(super) fn run_record_wait<S: TrailStore, C: Clock>(
     engine: &mut Engine<S, C>,
     (case_id, seat_id): (&CaseId, &SeatId),
     targets: Vec<WaitTarget>,
     reason: Option<NonEmptyString>,
 ) -> Result<Vec<Entry>, EngineError> {
+    let mut staged = engine.begin_batch()?;
     let role = {
-        let table = engine.reducer().table();
-        let (rec, eligible) = check_case_and_seat(table, case_id, seat_id)?;
-        let spec = pinned_spec(engine, rec);
-        let role = eligible.role().clone();
-        let holds = {
+        let artifacts = engine.reducer().artifacts();
+        let role = {
             let mut evals = engine.evaluators.borrow_mut();
-            seat_holds_waiting_state_debt(
-                engine.reducer().artifacts(),
-                table,
+            validate_live_wait_caller(
+                artifacts,
+                &staged.table,
                 (case_id, seat_id),
                 (engine.validators(), &mut **evals),
-            )
+            )?
         };
-        if !holds {
-            return Err(EngineError::InvalidWait {
-                case_id: case_id.as_str().to_owned(),
-                reason: format!("role {role} has no waiting state debt on {case_id}"),
-            });
-        }
+        let (rec, _) = check_case_and_seat(&staged.table, case_id, seat_id)?;
+        let spec = pinned_spec(engine, rec);
         validate_live_targets(
-            engine.reducer().artifacts(),
-            table,
+            artifacts,
+            &staged.table,
             (spec, engine.validators()),
             (case_id, rec),
             &targets,
         )?;
         role
     };
-    let mut staged = engine.begin_batch()?;
     stage_record_wait(
         &mut engine.stager(),
         &mut staged,
@@ -454,12 +498,42 @@ fn require_pinned_open<'a>(
     Ok(rec)
 }
 
+fn validate_replay_wait(
+    (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
+    spec: &CasesSpec,
+    (case_id, by_seat, by_role): (&CaseId, &SeatId, &RoleName),
+    targets: &[WaitTarget],
+    seams: &mut CaseSeams<'_>,
+) -> Result<(), ReplayError> {
+    let rec = require_pinned_open(table, case_id, spec, |msg| inv_wait(case_id, msg))?;
+    if rec.active_wait.is_some() {
+        return Err(inv_wait(
+            case_id,
+            "active wait must be cleared before recording another",
+        ));
+    }
+    check_replay_seat(table, rec, (by_seat, by_role), |msg| inv_wait(case_id, msg))?;
+    let mut check_eval = CaseEvaluatorCheck(seams.1);
+    if !seat_holds_waiting_state_debt(
+        artifacts,
+        table,
+        (case_id, by_seat),
+        (seams.0, &mut check_eval),
+    ) {
+        return Err(inv_wait(
+            case_id,
+            format!("seat {by_seat} has no waiting state debt"),
+        ));
+    }
+    validate_replay_targets(artifacts, table, (spec, seams.0), (case_id, rec), targets)
+}
+
 pub(super) fn apply_wait_recorded(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &mut CaseTable,
     spec: &CasesSpec,
     fact: &Fact,
-    validators: &ValidatorRegistry,
+    mut seams: CaseSeams<'_>,
 ) -> Result<(), ReplayError> {
     let Fact::CaseWaitRecorded {
         case_id,
@@ -471,33 +545,21 @@ pub(super) fn apply_wait_recorded(
     else {
         return Ok(());
     };
+    if let Some(prev_owner) = table.pending_wait_replace.remove(case_id)
+        && &prev_owner != by_seat
     {
-        let rec = require_pinned_open(table, case_id, spec, |msg| inv_wait(case_id, msg))?;
-        if rec.active_wait.is_some() {
-            return Err(inv_wait(
-                case_id,
-                "active wait must be cleared before recording another",
-            ));
-        }
-        check_replay_seat(table, rec, (by_seat, by_role), |msg| inv_wait(case_id, msg))?;
-        if !answer_debts(spec, rec, case_id)
-            .iter()
-            .any(|debt| debt.role() == by_role)
-        {
-            return Err(inv_wait(
-                case_id,
-                format!("role {by_role} does not owe a state debt"),
-            ));
-        }
-        validate_replay_targets(
-            artifacts,
-            table,
-            (spec, validators),
-            (case_id, rec),
-            targets,
-        )?;
+        return Err(inv_wait(
+            case_id,
+            format!("seat {by_seat} cannot replace active wait owned by {prev_owner}"),
+        ));
     }
-    table.pending_wait_replace.remove(case_id);
+    validate_replay_wait(
+        (artifacts, table),
+        spec,
+        (case_id, by_seat, by_role),
+        targets,
+        &mut seams,
+    )?;
     if let Some(rec) = table.cases.get_mut(case_id) {
         rec.active_wait = Some(ActiveWait {
             by_seat: by_seat.clone(),
@@ -515,19 +577,24 @@ pub(super) fn apply_wait_cleared(
     case_id: &CaseId,
     cause: WaitClearCause,
 ) -> Result<(), ReplayError> {
-    let (phase, has_wait) = {
+    let (phase, owner_seat) = {
         let rec = require_pinned_case(table, case_id, spec.cases_hash())?;
-        (rec.snapshot.phase(), rec.active_wait.is_some())
+        (
+            rec.snapshot.phase(),
+            rec.active_wait.as_ref().map(|w| w.by_seat.clone()),
+        )
     };
-    if !has_wait {
+    let Some(owner_seat) = owner_seat else {
         return Err(inv_wait(case_id, "case has no active wait to clear"));
-    }
+    };
     match cause {
         WaitClearCause::Replaced => {
             if phase != CasePhase::Open {
                 return Err(inv_wait(case_id, "cannot replace wait on non-open case"));
             }
-            table.pending_wait_replace.insert(case_id.clone());
+            table
+                .pending_wait_replace
+                .insert(case_id.clone(), owner_seat);
         }
         WaitClearCause::Settled => {
             if phase != CasePhase::Open

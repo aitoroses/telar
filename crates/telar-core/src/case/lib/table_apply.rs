@@ -219,7 +219,7 @@ fn verify_batch_pending_clear(table: &CaseTable, batch_id: &BatchId) -> Result<(
             case_id: cid.as_str().to_owned(),
         });
     }
-    if let Some(cid) = table.pending_wait_replace.iter().next() {
+    if let Some(cid) = table.pending_wait_replace.keys().next() {
         return Err(ReplayError::InvalidWait {
             case_id: cid.as_str().to_owned(),
             reason: String::from(
@@ -442,7 +442,7 @@ fn apply_fact_to_table(
         | Fact::CaseWaitRecorded { .. }
         | Fact::CaseWaitCleared { .. }
         | Fact::CaseWithdrawn { .. } => {
-            apply_case_lifecycle(artifacts, table, spec, (fact, fact_id), seams.0)
+            apply_case_lifecycle(artifacts, table, spec, (fact, fact_id), seams)
         }
         Fact::ExtensionObserved(obs) => apply_hook_observed(table, spec, obs),
         Fact::MessageDelivered(_) | Fact::MessageWithheld { .. } => {
@@ -476,7 +476,7 @@ fn apply_case_lifecycle(
     table: &mut CaseTable,
     spec: &CasesSpec,
     (fact, fact_id): (&Fact, &FactId),
-    validators: &ValidatorRegistry,
+    seams: CaseSeams<'_>,
 ) -> Result<(), ReplayError> {
     if let Fact::CaseClosed { case_id, state } = fact {
         return apply_case_closed(table, spec, case_id, state);
@@ -485,13 +485,13 @@ fn apply_case_lifecycle(
         return apply_case_cancelled(table, spec, case_id, reason.as_str());
     }
     if let Fact::CaseWaitRecorded { .. } = fact {
-        return apply_wait_recorded(artifacts, table, spec, fact, validators);
+        return apply_wait_recorded(artifacts, table, spec, fact, seams);
     }
     if let Fact::CaseWaitCleared { case_id, cause } = fact {
         return apply_wait_cleared(table, spec, case_id, *cause);
     }
     if let Fact::CaseWithdrawn { .. } = fact {
-        return apply_case_withdrawn(table, spec, (fact, fact_id), validators);
+        return apply_case_withdrawn(table, spec, (fact, fact_id), seams.0);
     }
     Ok(())
 }
@@ -761,6 +761,13 @@ fn apply_case_cancelled(
         reason: msg,
     };
     let cancel_owner = consume_pending_cancel(table, case_id, reason)?;
+    if table
+        .pending_effects
+        .iter()
+        .any(|eff| eff.owner_case_id() == case_id)
+    {
+        return Err(inv(String::from("pending effects remain")));
+    }
     let has_open = table
         .cases
         .get(case_id)

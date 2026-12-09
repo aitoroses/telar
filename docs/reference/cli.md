@@ -364,10 +364,10 @@ telar wait <case> [--on <case>...] [--check <id> [--args <json>]] [--reason <tex
 
 Declares that open case `<case>` waits until every named target settles: each `--on <case>` (repeatable) ends (`closed` or `cancelled`), or `--check <id>` (with optional JSON object `--args`, defaulting to `{}`) is observed `ok: true` ([ADR 0068](../adr/0068-telar-wait-and-telar-withdraw-amend-the-verb-set.md)). Sender resolution matches [`telar send`](#telar-send). The seat must hold an open waiting state debt on `<case>` (or replace its own active wait). Each target case must be open, each target check must be an observed check that has not yet passed in this visit, and any cycle across wait targets, `casesEnded`, or `parent` needs is refused with `WAIT_CYCLE`.
 
-- Without `--dry-run`: writes `case-wait-recorded` (preceded by `case-wait-cleared` with `cause: "replaced"` when replacing an active wait) and prints `WAITING <case>`. When the last target settles, or when `<case>` takes a step or moves, the engine writes `case-wait-cleared` automatically in the same batch.
+- Without `--dry-run`: writes `case-wait-recorded` (preceded by `case-wait-cleared` with `cause: "replaced"` when replacing an active wait) and prints `WAITING <case>`. When the last target settles, or when `<case>` takes a step, hits a bound limit, or moves, the engine writes `case-wait-cleared` automatically in the same batch.
 - With `--dry-run`: runs the same checks and prints `DRY_RUN <case>` without writing.
 
-Refuses with `WAIT_CYCLE`, `INVALID_WAIT`, `INVALID_CASE`, `UNKNOWN_CASE`, `CASE_NOT_OPEN`, `UNKNOWN_CHECK`, `INVALID_CHECK`, `INVALID_CHECK_ARGS`, `COMPUTED_CHECK_NOT_OBSERVABLE`, `SENDER_REQUIRED`, `NOT_A_MANUAL_ROLE`, `SENDER_CONFLICT`, `SEAT_NOT_ELIGIBLE`, `SEAT_CLOSED`, `NO_CONFIG`, `NO_SEAT`, `UNKNOWN_SEAT`, `INVALID_SEAT`, `SEAT_VIEW_REFUSED`, or `TRAIL_ERROR`. See [Debt](../learn/03-roles-seats-and-views.md#debt) and [Trail](trail.md#fact-kinds).
+Refuses with `WAIT_CYCLE`, `INVALID_WAIT`, `INVALID_CASE`, `UNKNOWN_CASE`, `CASE_NOT_OPEN`, `UNKNOWN_CHECK`, `INVALID_CHECK`, `INVALID_CHECK_ARGS`, `COMPUTED_CHECK_NOT_OBSERVABLE`, `SENDER_REQUIRED`, `NOT_A_MANUAL_ROLE`, `SENDER_CONFLICT`, `SEAT_NOT_ELIGIBLE`, `SEAT_CLOSED`, `NO_CONFIG`, `NO_SEAT`, `UNKNOWN_SEAT`, `INVALID_SEAT`, `SEAT_VIEW_REFUSED`, or `TRAIL_ERROR`. See [Wait](../learn/03-roles-seats-and-views.md#wait) and [Trail](trail.md#fact-kinds).
 
 ### `telar withdraw`
 
@@ -380,7 +380,7 @@ Withdraws open case `<case>` under the protocol's `withdraw` rule ([ADR 0068](..
 - Without `--dry-run`: writes `case-withdrawn`, runs declared `withdraw.then` effects (`record-data`, `emit-message`, `call-action`), cancels all open descendants in post-order, ends `<case>` with `case-cancelled` (and `child-ended` when it has a parent) in one batch, and prints `WITHDRAWN <case>`. Any cleanup `call-action` stays pending for the host to run after cancellation.
 - With `--dry-run`: runs the same checks and prints `DRY_RUN <case>` without writing.
 
-Refuses with `WITHDRAW_NOT_ALLOWED`, `WITHDRAW_NOT_ALLOWED_IN_STATE` (carrying `withdraw.guide` when declared), `WRONG_ROLE`, `INVALID_CASE`, `INVALID_CANCEL`, `UNKNOWN_CASE`, `CASE_NOT_OPEN`, `SENDER_REQUIRED`, `NOT_A_MANUAL_ROLE`, `SENDER_CONFLICT`, `SEAT_NOT_ELIGIBLE`, `SEAT_CLOSED`, `NO_CONFIG`, `NO_SEAT`, `UNKNOWN_SEAT`, `INVALID_SEAT`, `SEAT_VIEW_REFUSED`, or `TRAIL_ERROR`. See [Protocol](../learn/01-why-telar.md#protocol) and [Trail](trail.md#fact-kinds).
+Refuses with `WITHDRAW_NOT_ALLOWED`, `WITHDRAW_NOT_ALLOWED_IN_STATE` (carrying `withdraw.guide` when declared), `WRONG_ROLE`, `INVALID_CASE`, `INVALID_CANCEL`, `UNKNOWN_CASE`, `CASE_NOT_OPEN`, `SENDER_REQUIRED`, `NOT_A_MANUAL_ROLE`, `SENDER_CONFLICT`, `SEAT_NOT_ELIGIBLE`, `SEAT_CLOSED`, `NO_CONFIG`, `NO_SEAT`, `UNKNOWN_SEAT`, `INVALID_SEAT`, `SEAT_VIEW_REFUSED`, or `TRAIL_ERROR`. See [Withdraw](../learn/02-protocols-and-needs.md#withdraw) and [Trail](trail.md#fact-kinds).
 
 ## Authoring and verification
 

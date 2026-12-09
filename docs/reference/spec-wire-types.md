@@ -439,7 +439,7 @@ type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 
 export const check: Eq<WithdrawDecl, { readonly roles: NonEmpty<string>; readonly states?: NonEmpty<string>; readonly then: readonly EffectDecl[]; readonly guide?: string }> = true;
 ```
 
-Compiled withdraw rule on [`ProtocolDecl`](#protocoldecl)`.withdraw`, lowered from [`protocol`](spec-core.md#protocol) with authorized `roles`, optional allowed non-final `states`, cleanup `then` effects, and optional `guide`. See [Protocol](../learn/01-why-telar.md#protocol) and [`telar withdraw`](cli.md#telar-withdraw).
+Compiled withdraw rule on [`ProtocolDecl`](#protocoldecl)`.withdraw`, lowered from [`protocol`](spec-core.md#protocol) with authorized `roles`, optional allowed non-final `states`, cleanup `then` effects, and optional `guide`. See [Withdraw](../learn/02-protocols-and-needs.md#withdraw) and [`telar withdraw`](cli.md#telar-withdraw).
 
 ### `ProtocolDecl`
 

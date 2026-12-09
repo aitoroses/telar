@@ -151,6 +151,16 @@ export function releaseProtocol(lead: Role) {
 }
 ```
 
+## Withdraw
+
+A protocol can declare an optional **`withdraw`** rule on [`protocol`](../reference/spec-core.md#protocol) so an authorized [role](#role) can end an open [case](01-why-telar.md#case) outside the normal [step](01-why-telar.md#step) path ([ADR 0068](../adr/0068-telar-wait-and-telar-withdraw-amend-the-verb-set.md)).
+
+- `roles`: one role or a non-empty list of roles allowed to withdraw.
+- `states` (optional): non-final states where withdrawal is allowed; when omitted, any non-final state is allowed. Requests outside `states` are refused with `WITHDRAW_NOT_ALLOWED_IN_STATE` and carry the rendered [`guide`](../reference/spec-core.md#guide) if declared.
+- `then` (optional): cleanup [effects](#effect) (`record-data`, `emit-message`, `call-action`) that run before the case is cancelled; `open-child`, `cancel-children`, and `$answer` references are rejected.
+
+Running [`telar withdraw`](../reference/cli.md#telar-withdraw) records `case-withdrawn`, executes `withdraw.then`, cancels all open descendants in post-order, and cancels the case in one batch. Declared cleanup [actions](#action) stay pending for the host to execute after cancellation.
+
 ## Ref
 
 A **ref** is a claim on the [trail](01-why-telar.md#trail) that something exists elsewhere, such as a URL, commit, pull request, [case](01-why-telar.md#case), fact, or path ([ADR 0051](../adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)).

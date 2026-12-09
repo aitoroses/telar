@@ -113,7 +113,7 @@ A refusal exits 1 and prints `error: <message> (<CODE>)` on stdout, then `  try:
 | `UNKNOWN_SEAT` | No seat has that id, or its installation has no trail on this machine. | Use the `TELAR_SEAT` the host gave you. |
 | `SENDER_REQUIRED`, `NOT_A_MANUAL_ROLE`, `SENDER_CONFLICT` | `send`, `wait`, or `withdraw` has no sender, `--as` names a role a runner seats, or `--as` sits beside a seat. | With no seat, pass `--as` with a manual role the fix names. Under a seat, drop `--as`. |
 | `WAIT_CYCLE` | `wait` would introduce a cycle in the wait-for graph. | Wait only on cases that do not transitively wait on this case. |
-| `INVALID_WAIT`, `INVALID_ARGS`, `INVALID_CHECK`, `INVALID_CHECK_ARGS` | `wait` has no target, duplicate targets, an ended or unknown case, a non-observed or already-passed check, or malformed `--args` JSON. | Pass open case ids or observed checks with valid JSON object args. |
+| `INVALID_WAIT`, `INVALID_CHECK`, `INVALID_CHECK_ARGS` | `wait` has no target, duplicate targets, an ended or unknown case, a non-observed or already-passed check, or malformed `--args` JSON. | Pass open case ids or observed checks with valid JSON object args. |
 | `WITHDRAW_NOT_ALLOWED`, `WITHDRAW_NOT_ALLOWED_IN_STATE`, `INVALID_CANCEL` | The protocol does not declare `withdraw`, the case is not in a state listed in `withdraw.states`, or `--reason` is empty. | Follow the guide in the refusal message. |
 | `UNKNOWN_ROLE` | `send` names a role the spec does not declare. | Use a role from the spec. |
 | `UNKNOWN_MESSAGE` | The message was never sent to your seat. | Read only messages your view lists. |

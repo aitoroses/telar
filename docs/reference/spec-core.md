@@ -230,7 +230,7 @@ protocol satisfies <const Name extends string, const S extends string, const F e
     readonly children?: readonly ProtocolTarget[]; readonly acks?: readonly ProtocolAckOverride[];
     readonly upcaster?: UpcasterId;
     readonly withdraw?: {
-      readonly roles: NonEmpty<AnyRole>;
+      readonly roles: AnyRole | NonEmpty<AnyRole>;
       readonly states?: NonEmpty<NoInfer<S>>;
       readonly then?: readonly Effect[];
       readonly guide?: Guide | ((data: FieldHandlesOfProtocolData<D>) => Guide);
