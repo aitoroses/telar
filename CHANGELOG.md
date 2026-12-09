@@ -1,5 +1,16 @@
 # Changelog
 
+## [4.0.0](https://github.com/aitoroses/telar/compare/v3.4.0...v4.0.0) (2026-12-09)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cli:** telar cases verb and telar-view table/tree renderer; delete table.rs and std cases ([#462](https://github.com/aitoroses/telar/issues/462))
+
+### Features
+
+* **cli:** telar cases verb and telar-view table/tree renderer; delete table.rs and std cases ([#462](https://github.com/aitoroses/telar/issues/462)) ([4923db0](https://github.com/aitoroses/telar/commit/4923db0d77e8e24fd1c6c4852f56bd6153da2b61))
+
 ## [3.4.0](https://github.com/aitoroses/telar/compare/v3.3.0...v3.4.0) (2026-12-09)
 
 
