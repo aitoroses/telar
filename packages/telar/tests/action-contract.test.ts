@@ -123,6 +123,37 @@ describe("checkAction", () => {
     expect(rules).toEqual(["grant"]);
   });
 
+  it("reports an action that swallows a read grant refusal and passes one that propagates it", () => {
+    const swallowRead = defineAction({
+      id: "contract/action/swallow-read/1",
+      input: echoInput,
+      output: echoOutput,
+      run: ({ text }, powers) => {
+        try {
+          return { text: powers.read.case("c-000001")?.state ?? text };
+        } catch {
+          return { text };
+        }
+      },
+    });
+    const propagateRead = defineAction({
+      id: "contract/action/propagate-read/1",
+      input: echoInput,
+      output: echoOutput,
+      run: ({ text }, powers) => ({ text: powers.read.case("c-000001")?.state ?? text }),
+    });
+    expect(
+      checkAction(swallowRead, {
+        cases: [{ input: { text: "hi" }, powers: world(() => ({})) }],
+      }).map((v) => v.rule),
+    ).toEqual(["grant"]);
+    expect(
+      checkAction(propagateRead, {
+        cases: [{ input: { text: "hi" }, powers: world(() => ({})) }],
+      }),
+    ).toEqual([]);
+  });
+
   it("reports a bare error and an outcome that changes on repeat", () => {
     let calls = 0;
     const flaky = defineAction({

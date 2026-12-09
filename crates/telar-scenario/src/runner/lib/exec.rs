@@ -455,7 +455,7 @@ fn finish_step_effects(
             let observed =
                 drain_world_observers(idx, scenario, engine, plugins, &mut state.observed_failed)
                     .map_err(failed)?;
-            let paid = drain_world_actions(idx, scenario, engine, &mut state.action_calls)
+            let paid = drain_world_actions(idx, scenario, engine, plugins, &mut state.action_calls)
                 .map_err(failed)?;
             if observed.is_empty() && paid.is_empty() {
                 break;

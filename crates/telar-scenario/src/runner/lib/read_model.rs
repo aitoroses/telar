@@ -1,0 +1,197 @@
+use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
+use telar_core::case::{CaseDoc, DebtReason, DebtSubject, OpenDebt, ReadSnapshot, SeatFilter};
+use telar_core::protocol::{CaseId, LabelValue, data_map_to_value};
+use telar_core::seat::Principal;
+use telar_core::trail::StoreError;
+use telar_store::sqlite::{
+    ReadTable, SelectError, SelectedRow, SqliteTrailStore, TableRows, ViewFilter,
+};
+
+const CASE_COLUMNS: [(&str, &str); 6] = [
+    ("id", "id"),
+    ("protocol", "protocol"),
+    ("parent", "parent"),
+    ("state", "state"),
+    ("phase", "phase"),
+    ("data", "data"),
+];
+
+const DEBT_COLUMNS: [(&str, &str); 8] = [
+    ("case_id", "case"),
+    ("role", "role"),
+    ("shape", "shape"),
+    ("variants", "variants"),
+    ("waiting", "waiting"),
+    ("seat_label", "seatLabel"),
+    ("message", "message"),
+    ("bound_reached", "boundReached"),
+];
+
+pub const READ_MODEL_TABLES: [ReadTable; 3] = [
+    ReadTable {
+        name: "cases",
+        columns: &["id", "protocol", "parent", "state", "phase", "data"],
+    },
+    ReadTable {
+        name: "debts",
+        columns: &[
+            "case_id",
+            "role",
+            "shape",
+            "variants",
+            "waiting",
+            "seat_label",
+            "message",
+            "bound_reached",
+        ],
+    },
+    ReadTable {
+        name: "clock",
+        columns: &["now_ms"],
+    },
+];
+
+#[must_use]
+pub fn case_doc_value(case: &CaseDoc) -> Value {
+    json!({
+        "id": case.id.as_str(),
+        "protocol": case.protocol.as_str(),
+        "parent": case.parent.as_ref().map(CaseId::as_str),
+        "scope": case.scope,
+        "state": case.state.as_str(),
+        "phase": case.phase.as_str(),
+        "data": data_map_to_value(&case.data),
+    })
+}
+
+#[must_use]
+pub fn debt_value(debt: &OpenDebt) -> Value {
+    let mut value = json!({
+        "case": debt.case_id().as_str(),
+        "role": debt.role().as_str(),
+        "shape": debt.shape().as_str(),
+        "variants": debt.variants(),
+        "waiting": debt.is_waiting(),
+    });
+    let message = match debt.subject() {
+        DebtSubject::Message(id) => Some(("message", json!(id.as_str()))),
+        DebtSubject::State => None,
+    };
+    let bound = (debt.reason())
+        .map(|DebtReason::BoundReached { step, .. }| ("boundReached", json!(step.as_str())));
+    let label = debt.seat_label().map(|label| {
+        let values: Vec<&str> = label.values().iter().map(LabelValue::as_str).collect();
+        (
+            "seatLabel",
+            json!({"key": label.key().as_str(), "values": values}),
+        )
+    });
+    if let Some(map) = value.as_object_mut() {
+        map.extend(
+            message
+                .into_iter()
+                .chain(bound)
+                .chain(label)
+                .map(|(k, v)| (k.to_owned(), v)),
+        );
+    }
+    value
+}
+
+#[must_use]
+pub fn read_model_tables(snapshot: &ReadSnapshot, now_ms: i64) -> Vec<TableRows> {
+    vec![
+        case_rows(snapshot),
+        debt_rows(snapshot),
+        vec![vec![json!(now_ms)]],
+    ]
+}
+
+pub fn build_view_store(
+    store: &SqliteTrailStore,
+    snapshot: &ReadSnapshot,
+    principal: &Principal,
+) -> Result<SqliteTrailStore, StoreError> {
+    let (cases, seats) = view_ids(snapshot, principal);
+    let seat = match principal {
+        Principal::Seat(seat) => Some(seat.as_str()),
+        Principal::Case(_) | Principal::Installation => None,
+    };
+    store.view(&ViewFilter {
+        cases: &cases,
+        seats: &seats,
+        seat,
+        upto: snapshot.upto(),
+    })
+}
+
+pub fn select_on_view_store(
+    view_store: &SqliteTrailStore,
+    sql: &str,
+    params: &Map<String, Value>,
+    snapshot: &ReadSnapshot,
+    now_ms: i64,
+) -> Result<Vec<SelectedRow>, SelectError> {
+    view_store.select_rows(sql, params, &READ_MODEL_TABLES, &mut || {
+        Ok(read_model_tables(snapshot, now_ms))
+    })
+}
+
+pub fn select_in_principal_view(
+    store: &SqliteTrailStore,
+    (sql, params): (&str, &Map<String, Value>),
+    (principal, snapshot): (&Principal, &ReadSnapshot),
+    now_ms: i64,
+) -> Result<Vec<SelectedRow>, SelectError> {
+    let view = build_view_store(store, snapshot, principal).map_err(SelectError::Store)?;
+    select_on_view_store(&view, sql, params, snapshot, now_ms)
+}
+
+fn view_ids(
+    snapshot: &ReadSnapshot,
+    principal: &Principal,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let scope = snapshot.scope();
+    let cases = scope
+        .visible()
+        .iter()
+        .map(|id| id.as_str().to_owned())
+        .collect();
+    let mut seats: BTreeSet<String> = scope
+        .seats(&SeatFilter::default())
+        .iter()
+        .map(|seat| seat.id.as_str().to_owned())
+        .collect();
+    if let Principal::Seat(seat) = principal {
+        seats.insert(seat.as_str().to_owned());
+    }
+    (cases, seats)
+}
+
+fn columns(value: &Value, columns: &[(&str, &str)]) -> Vec<Value> {
+    columns
+        .iter()
+        .map(|(_, key)| value.get(key).cloned().unwrap_or(Value::Null))
+        .collect()
+}
+
+fn case_rows(snapshot: &ReadSnapshot) -> TableRows {
+    let scope = snapshot.scope();
+    scope
+        .visible()
+        .iter()
+        .filter_map(|id| scope.case(id))
+        .map(|doc| columns(&case_doc_value(&doc), &CASE_COLUMNS))
+        .collect()
+}
+
+fn debt_rows(snapshot: &ReadSnapshot) -> TableRows {
+    snapshot
+        .scope()
+        .visible()
+        .iter()
+        .flat_map(|case| snapshot.debts(case))
+        .map(|debt| columns(&debt_value(debt), &DEBT_COLUMNS))
+        .collect()
+}

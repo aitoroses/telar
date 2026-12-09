@@ -2,10 +2,23 @@ use super::{
     MAX_CALLBACKS_PER_CALL, PluginError, StdioFrame, decode_wire_frame, encode_wire_frame,
 };
 use core::fmt;
+use serde_json::Value;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::Arc;
+use telar_core::case::ReadSnapshot;
+use telar_core::seat::Principal;
 use telar_core::world::AllowedCommand;
 use telar_powers::process::{CallDeadline, GrantedStdioProcess, ProcessPower};
+use telar_store::sqlite::SqliteTrailStore;
+
+#[derive(Debug)]
+pub struct CallReadView {
+    pub principal: Principal,
+    pub snapshot: ReadSnapshot,
+    pub store: SqliteTrailStore,
+    pub rules: Value,
+    pub now_ms: i64,
+}
 
 pub trait PluginTransport: Send + UnwindSafe + RefUnwindSafe {
     fn declare(&mut self, deadline: CallDeadline) -> Result<StdioFrame, PluginError>;
@@ -17,6 +30,9 @@ pub trait PluginTransport: Send + UnwindSafe + RefUnwindSafe {
     fn shutdown(self: Box<Self>) -> Result<(), PluginError>;
     fn refused_by(&self) -> Option<&'static str> {
         None
+    }
+    fn set_read_view(&mut self, view: Option<CallReadView>) {
+        drop(view);
     }
 }
 

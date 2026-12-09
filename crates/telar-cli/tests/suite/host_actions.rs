@@ -201,4 +201,113 @@ mod tests {
             "{refusal}"
         );
     }
+
+    const READ_INST: &str = concat!(
+        "import { contract, defineAction, defineClass, defineInstallation, defineQuery, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "import { scenario } from \"telar/scenario\";\n",
+        "const w = role(\"worker\", { view: \"all\" });\n",
+        "const ops = defineClass(\"ops\", { authorized: [w] });\n",
+        "const row: StandardSchema<unknown> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (value) => ({ value }) } };\n",
+        "const visibleCases = defineQuery({ name: \"visible-cases\", sql: \"SELECT id FROM cases ORDER BY id\", row });\n",
+        "const reqCount = defineQuery({ name: \"req-count\", sql: \"SELECT count(*) AS n FROM facts WHERE kind = 'action-requested'\", row });\n",
+        "const snapOut = contract(\"snap-out\", { cases: t.string(), reqs: t.string() });\n",
+        "const snap = defineAction({ id: \"acme/action/snap/1\", input: contract(\"snap-in\", {}), output: snapOut,\n",
+        "  run: (_input, powers) => ({ cases: JSON.stringify(powers.read.query(visibleCases, {})), reqs: JSON.stringify(powers.read.query(reqCount, {})) }) });\n",
+        "const work = protocol(\"work\", { data: fields({}), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"],\n",
+        "  steps: [step(\"run\", { from: \"open\", to: \"done\", then: [snap({})] })] });\n",
+        "export const acme = defineInstallation({ name: \"acme\", actions: [snap], capabilities: [\"read\"],\n",
+        "  spec: ({ name }: { readonly name: string }) => installation({\n",
+        "    name, roles: [w], classes: [ops], root: work, protocols: [work],\n",
+        "    roster: { seating: {}, caps: {}, grants: __GRANTS__ },\n",
+        "  }),\n",
+        "  test: (_cfg, spec) => [\n",
+        "    { scenario: scenario({ id: \"acme/unstubbed-read\", title: \"unstubbed action reads case view\", stories: [\"s-1\"], spec, world: { clockStart: \"2026-01-01T00:00:00Z\" } })\n",
+        "      .open(\"$a\", { protocol: work, data: {} }, { expect: { trail: { scope: \"step\", contains: [{ kind: \"action-completed\", case: \"$a\", __EXPECT_A__ }] } } })\n",
+        "      .open(\"$b\", { protocol: work, data: {} }, { expect: { trail: { scope: \"step\", contains: [{ kind: \"action-completed\", case: \"$b\", __EXPECT_B__ }] } } })\n",
+        "      .build() },\n",
+        "    { scenario: scenario({ id: \"acme/stubbed-keeps-stub\", title: \"stubbed action keeps stub\", stories: [\"s-1\"], spec,\n",
+        "      world: { clockStart: \"2026-01-01T00:00:00Z\", actions: { \"acme/action/snap/1\": { returns: { cases: \"stub\", reqs: \"0\" } } } } })\n",
+        "      .open(\"$a\", { protocol: work, data: {} }, { expect: { trail: { scope: \"step\", contains: [{ kind: \"action-completed\", case: \"$a\", ok: true, output: { cases: \"stub\", reqs: \"0\" } }] } } })\n",
+        "      .build() },\n",
+        "  ],\n",
+        "});\nexport const { declare, call } = acme;\n",
+    );
+
+    fn read_world(tag: &str, grants: &str, expect_a: &str, expect_b: &str) -> World {
+        let root = scratch(tag).unwrap();
+        let dir = root.join("team");
+        fs::create_dir_all(&dir).unwrap();
+        let xdg = [root.join("cfg"), root.join("data"), root.join("state")];
+        let inst = READ_INST
+            .replace("__GRANTS__", grants)
+            .replace("__EXPECT_A__", expect_a)
+            .replace("__EXPECT_B__", expect_b);
+        fs::write(dir.join("installation.ts"), inst).unwrap();
+        let world = World {
+            _root: root,
+            dir,
+            xdg,
+        };
+        world
+            .telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let cases = json!([
+            { "kind": "open", "protocol": "work", "scope": "a", "data": {} },
+            { "kind": "open", "protocol": "work", "scope": "b", "data": {} }
+        ]);
+        fs::write(
+            world.dir.join("telar.config.ts"),
+            CONFIG.replace("__CASES__", &cases.to_string()),
+        )
+        .unwrap();
+        world
+    }
+
+    #[test]
+    fn action_read_view_works_across_host_test_and_explore() {
+        let a = r#"ok: true, output: { cases: '[{"id":"c-000001"}]', reqs: '[{"n":1}]' }"#;
+        let b = r#"ok: true, output: { cases: '[{"id":"c-000002"}]', reqs: '[{"n":1}]' }"#;
+        let world = read_world("action-read-granted", "{ acme: { read: true } }", a, b);
+        world.telar().arg("test").assert().code(0);
+        world
+            .telar()
+            .args(["explore", "--depth", "1"])
+            .assert()
+            .code(0);
+        world.telar().args(["host", "--once"]).assert().code(0);
+        let facts = world.completed();
+        assert_eq!(facts.len(), 2, "{facts:?}");
+        assert_eq!(
+            outcome(&facts[0]),
+            (
+                true,
+                None,
+                &json!({ "cases": "[{\"id\":\"c-000001\"}]", "reqs": "[{\"n\":1}]" })
+            )
+        );
+        assert_eq!(
+            outcome(&facts[1]),
+            (
+                true,
+                None,
+                &json!({ "cases": "[{\"id\":\"c-000002\"}]", "reqs": "[{\"n\":1}]" })
+            )
+        );
+        world.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn action_read_without_grant_refuses_in_host_and_test() {
+        let refused = r#"ok: false, code: "GRANT_REFUSED""#;
+        let world = read_world("action-read-ungranted", "{}", refused, refused);
+        world.telar().arg("test").assert().code(0);
+        world.telar().args(["host", "--once"]).assert().code(0);
+        let facts = world.completed();
+        assert_eq!(facts.len(), 2, "{facts:?}");
+        assert_eq!(outcome(&facts[0]).1, Some("GRANT_REFUSED"), "{facts:?}");
+        assert_eq!(outcome(&facts[1]).1, Some("GRANT_REFUSED"), "{facts:?}");
+        world.telar().arg("replay").assert().code(0);
+    }
 }

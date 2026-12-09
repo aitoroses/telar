@@ -18,8 +18,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use telar_core::case::{Engine, Refusal};
 use telar_core::protocol::{
-    AckDecl, CasesSpec, EffectSpec, ExactJson, InstallationSpec, ProtocolName, StepBound, StepSpec,
-    data_map_to_value, parse_exact_json,
+    AckDecl, CaseId, CasesSpec, EffectSpec, ExactJson, InstallationSpec, ProtocolName, StepBound,
+    StepSpec, data_map_to_value, parse_exact_json,
 };
 use telar_core::seat::{Principal, SeatId};
 use telar_core::trail::TrailStore;
@@ -619,13 +619,16 @@ impl InstallationWorld {
         })
     }
 
-    fn read_as<S: TrailStore, C: Clock>(&self, engine: &Engine<S, C>, seat: &str) {
+    fn set_read_principal<S: TrailStore, C: Clock>(
+        &self,
+        engine: &Engine<S, C>,
+        principal: Option<Principal>,
+    ) {
         let Some(reader) = &self.reader else {
             return;
         };
         reader.set_rules(Some(data_map_to_value(engine.rules().data())));
-        let view = SeatId::new(seat).ok().map(|id| {
-            let principal = Principal::Seat(id);
+        let view = principal.map(|principal| {
             let viewed = Viewed {
                 snapshot: engine.read_snapshot(&principal),
                 last_at: Some(engine.clock().now_utc_ms().as_i64()),
@@ -633,6 +636,18 @@ impl InstallationWorld {
             View { viewed, principal }
         });
         reader.set_view(view);
+    }
+
+    fn read_as<S: TrailStore, C: Clock>(&self, engine: &Engine<S, C>, seat: &str) {
+        self.set_read_principal(engine, SeatId::new(seat).ok().map(Principal::Seat));
+    }
+
+    pub(super) fn read_as_case<S: TrailStore, C: Clock>(
+        &self,
+        engine: &Engine<S, C>,
+        case_id: &CaseId,
+    ) {
+        self.set_read_principal(engine, Some(Principal::Case(case_id.clone())));
     }
 
     fn declared_runners(&mut self) -> Vec<String> {

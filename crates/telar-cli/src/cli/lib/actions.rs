@@ -2,13 +2,14 @@ use super::config::HostConfig;
 use super::draft::{OpenedTrail, engine_err};
 use super::home::InstallationHome;
 use super::runner_impl::InstallationWorld;
+use core::slice;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use telar_core::case::{ActionOutcome, PendingAction};
-use telar_core::protocol::{
-    ExactJson, NonEmptyString, TypeSchema, TypeSchemaKind, data_map_to_value, parse_exact_json,
-    validate_value,
-};
+use telar_core::case::{ActionOutcome, Engine, PendingAction};
+use telar_core::protocol::{ExactJson, NonEmptyString, data_map_to_value};
+use telar_core::world::ManualClock;
+use telar_scenario::runner::validate_action_output;
+use telar_store::sqlite::SqliteTrailStore;
 
 struct ActionFailure {
     code: String,
@@ -51,12 +52,19 @@ pub(super) fn execute_pending_actions(
     if pending.is_empty() {
         return Ok(false);
     }
+    opened.commit()?;
     let mut world: Option<Result<InstallationWorld, String>> = None;
+    let known = slice::from_ref(config.spec.cases());
     for item in pending {
-        let outcome = run_in_installation(&mut world, config, home, &item)
-            .and_then(|output| checked_output(opened, &item, &output));
+        let outcome = run_in_installation(&mut world, config, home, &opened.engine, &item)
+            .and_then(|output| checked_output(&opened.engine, &item, &output));
+        opened.begin_write()?;
+        opened.sync_from_store(known)?;
         record_outcome(opened, &item, outcome)?;
+        opened.commit()?;
     }
+    opened.begin_write()?;
+    opened.sync_from_store(known)?;
     Ok(true)
 }
 
@@ -64,12 +72,14 @@ fn run_in_installation(
     world: &mut Option<Result<InstallationWorld, String>>,
     config: &HostConfig,
     home: &InstallationHome,
+    engine: &Engine<SqliteTrailStore, ManualClock>,
     item: &PendingAction,
 ) -> Result<Value, ActionFailure> {
     let world = world
         .get_or_insert_with(|| InstallationWorld::open(config, home))
         .as_mut()
         .map_err(|e| ActionFailure::from_world(e))?;
+    world.read_as_case(engine, item.case_id());
     let request = json!({
         "action": item.action().as_str(),
         "input": data_map_to_value(item.args()),
@@ -80,29 +90,12 @@ fn run_in_installation(
 }
 
 fn checked_output(
-    opened: &OpenedTrail,
+    engine: &Engine<SqliteTrailStore, ManualClock>,
     item: &PendingAction,
     output: &Value,
 ) -> Result<ExactJson, ActionFailure> {
-    let invalid = |message: String| ActionFailure::new("INVALID_OUTPUT", message);
-    let exact = parse_exact_json(&output.to_string()).map_err(|e| invalid(e.to_string()))?;
-    let id = item.action();
-    let spec = opened.engine.spec_for_case(item.case_id());
-    let Some((spec, decl)) = spec.and_then(|s| s.actions().get(id).map(|d| (s, d))) else {
-        return Err(invalid(format!("no declared output for {}", id.as_str())));
-    };
-    let schema = TypeSchema::new(TypeSchemaKind::Ref(decl.output_schema.clone()));
-    let errors = validate_value(&schema, &exact, spec.schemas(), opened.engine.validators());
-    if errors.is_empty() {
-        return Ok(exact);
-    }
-    let detail: Vec<String> = errors.iter().map(ToString::to_string).collect();
-    Err(invalid(format!(
-        "{} returned output that does not match {}: {}",
-        id.as_str(),
-        decl.output_schema.as_str(),
-        detail.join("; ")
-    )))
+    validate_action_output(engine, item, output)
+        .map_err(|message| ActionFailure::new("INVALID_OUTPUT", message))
 }
 
 fn record_outcome(
