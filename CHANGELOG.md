@@ -1,5 +1,25 @@
 # Changelog
 
+## [6.4.0](https://github.com/aitoroses/telar/compare/v6.3.1...v6.4.0) (2026-12-09)
+
+
+### Features
+
+* add ArgValue::Case(CaseField::Id) ({"$case": "id"}) and currentCase.id ([#508](https://github.com/aitoroses/telar/issues/508)) ([9533e05](https://github.com/aitoroses/telar/commit/9533e051b1affa22d0e4d9b8e7a5a75bfa4a8320))
+* add built-in github:token bearer secret reference ([#511](https://github.com/aitoroses/telar/issues/511)) ([c991d91](https://github.com/aitoroses/telar/commit/c991d91764ecd1cf5a3c07e499f42edefd59400c))
+* run latest installation test suite in check-guild ([#506](https://github.com/aitoroses/telar/issues/506)) ([50bb894](https://github.com/aitoroses/telar/commit/50bb89463ef38bdebb2dd9c83c2a6fea61cd7c4b))
+
+
+### Bug Fixes
+
+* carry active waits across spec moves and record true wait-clear causes ([#509](https://github.com/aitoroses/telar/issues/509)) ([05927a1](https://github.com/aitoroses/telar/commit/05927a13e757952869fff7a195fa7b055458cab8))
+* scope check-guild to compatibility subset with per-step timeouts ([#510](https://github.com/aitoroses/telar/issues/510)) ([21b51a2](https://github.com/aitoroses/telar/commit/21b51a2c12c46b2dda859ef29dc9ac87d1a3c43a))
+
+
+### Performance Improvements
+
+* **core,store:** add seat-scoped projection for show view ([#505](https://github.com/aitoroses/telar/issues/505)) ([bfa9f67](https://github.com/aitoroses/telar/commit/bfa9f6703a9e443a54b2f7f58de3ae8cc71b56bf))
+
 ## [6.3.1](https://github.com/aitoroses/telar/compare/v6.3.0...v6.3.1) (2026-12-09)
 
 
