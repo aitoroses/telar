@@ -508,6 +508,16 @@ function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   );
 }
 
+export function isViewDeclaration<Row, A extends ViewArgs>(value: {
+  readonly name: string;
+  readonly args: A;
+  readonly sql: string;
+  readonly row: ViewRowSchema<Row>;
+}): value is View<Row, A> {
+  const columns: unknown = Reflect.get(value, "columns");
+  return typeof columns === "object" && columns !== null && !Array.isArray(columns);
+}
+
 export function decodeViewRows<Row>(view: View<Row>, rows: unknown): readonly Row[] {
   if (!Array.isArray(rows)) {
     throw new ViewError("ROW_DECODE_ERROR", `view ${view.name} expected an array of rows`);

@@ -1,5 +1,6 @@
 import { decodeQueryRows, type Query, type QueryArgInput, type QueryArgs } from "./query.js";
 import type { ShowCase, ShowSeat } from "./show.js";
+import { decodeViewRows, isViewDeclaration } from "./view.js";
 
 /** Which seats `read.seats` returns: by role, and eligible for one case. */
 export interface ReadSeatsFilter {
@@ -84,8 +85,10 @@ export function fakeRead(
           (s) => filter.eligibleFor === undefined || s.eligibleFor.includes(filter.eligibleFor),
         )
         .map(({ eligibleFor: _eligibleFor, ...seat }) => seat),
-    query: <Row, A extends QueryArgs>(query: Query<Row, A>, _args: QueryArgInput<A>) =>
-      decodeQueryRows(query, input.rows?.[query.name] ?? []),
+    query: <Row, A extends QueryArgs>(query: Query<Row, A>, _args: QueryArgInput<A>) => {
+      const raw = input.rows?.[query.name] ?? [];
+      return isViewDeclaration(query) ? decodeViewRows(query, raw) : decodeQueryRows(query, raw);
+    },
     rules: () => rules,
     instanceCase: (instance: string, caseId: string): InstanceCaseStatus =>
       instanceCases[instance]?.[caseId] ?? { exists: false },
