@@ -8,7 +8,7 @@ use super::engine_commit::{
 };
 use super::engine_errors::EngineError;
 use super::engine_stager::{StagedBatch, Stager};
-use super::needs::{ComputedOverlay, NeedInputs};
+use super::needs::{BoundEval, ComputedOverlay, NeedInputs};
 use super::queries::{DebtCadence, DebtReason, DebtSubject, Listing, OpenDebt};
 use super::refusal::{answer_shape_guide, attach_step_guide, role_guide, seat_label_guide};
 use super::{
@@ -388,6 +388,7 @@ fn verify_needs_with_guide(
             answer: Some(evidence),
             auth: auth.as_ref(),
             computed,
+            bound_eval: BoundEval::OrBlocked,
             ..NeedInputs::default()
         };
         attach_case_guide(spec, (proto, step), (table, case_id), inputs, err)

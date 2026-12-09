@@ -8,7 +8,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command as StdCommand, Stdio};
+    use std::process::{Child, Command as StdCommand, Output, Stdio};
     use std::time::Duration;
     use telar_core::case::{DebtSubject, Engine};
     use telar_core::protocol::{
@@ -1207,5 +1207,241 @@ export function call(frame) {{
                 .join("telar/renamed-demo/trail.sqlite")
                 .exists()
         );
+    }
+
+    fn bound_move_spec(reopen_max: u64, mode: &str) -> Value {
+        let mut steps = vec![
+            json!({"name": "reopen", "from": "open", "to": "open", "bound": {"max": reopen_max, "onLimit": "lead"}, "needs": [{"kind": "answer", "roles": ["lead"], "shape": "choice", "variants": ["Reopen"]}], "then": []}),
+            json!({"name": "retry", "from": "open", "to": "open", "bound": {"max": 1, "onLimit": "lead"}, "needs": [{"kind": "answer", "roles": ["lead"], "shape": "choice", "variants": ["Retry"]}], "then": []}),
+        ];
+        match mode {
+            "one" => steps.push(json!({"name": "loop-escalation", "from": "open", "to": "done", "needs": [{"kind": "bound-reached", "step": "reopen"}, {"kind": "answer", "roles": ["lead"], "shape": "choice", "variants": ["LoopEscalation"]}], "then": []})),
+            "and" => {
+                steps.push(json!({"name": "esc-reopen", "from": "open", "to": "done", "needs": [{"kind": "bound-reached", "step": "reopen"}, {"kind": "answer", "roles": ["lead"], "shape": "choice", "variants": ["EscReopen"]}], "then": []}));
+                steps.push(json!({"name": "both", "from": "open", "to": "done", "needs": [{"kind": "bound-reached", "step": "reopen"}, {"kind": "bound-reached", "step": "retry"}, {"kind": "answer", "roles": ["lead"], "shape": "choice", "variants": ["Both"]}], "then": []}));
+            }
+            "any" => steps.push(json!({"name": "esc-any", "from": "open", "to": "done", "needs": [{"kind": "any", "of": [{"kind": "bound-reached", "step": "reopen"}, {"kind": "bound-reached", "step": "retry"}]}, {"kind": "answer", "roles": ["lead"], "shape": "choice", "variants": ["EscAny"]}], "then": []})),
+            other => panic!("unexpected mode {other}"),
+        }
+        let unit = json!({"kind": "struct", "fields": {}});
+        json!({
+            "format": "telar.spec/1", "name": "adopt-cli-demo",
+            "schemas": {
+                "empty": unit,
+                "choice": {"kind": "union", "tag": "_tag", "variants": {
+                    "Reopen": unit, "Retry": unit, "LoopEscalation": unit, "EscReopen": unit, "Both": unit, "EscAny": unit
+                }}
+            },
+            "classes": {"ops": {"authorizedRoles": ["lead"], "requires": [], "admitsImpossible": false}},
+            "roles": {"lead": {"view": "all"}},
+            "checks": {}, "actions": {}, "messages": {}, "root": "work",
+            "protocols": {"work": {
+                "states": ["open", "done"], "start": "open", "final": ["done"],
+                "data": "empty", "children": [], "steps": steps
+            }},
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": {}}
+        })
+    }
+
+    fn init_bound_cli(tag: &str, v1: &Value) -> AdoptEnv {
+        let env = AdoptEnv::new(tag);
+        let cfg = "import { demo } from \"./installation.mjs\";\nexport default demo.config({ name: \"adopt-cli-demo\", initialCases: [{ kind: \"open\", protocol: \"work\", data: {} }], seating: { roles: { lead: { manual: true } } } });\n";
+        install_with_config(&env, v1, cfg);
+        env.telar().args(["host", "--once"]).assert().success();
+        env
+    }
+
+    fn cli_answer(env: &AdoptEnv, name: &str, body: &Value) -> Output {
+        let path = env.team.join(format!("{name}.json"));
+        fs::write(&path, body.to_string()).unwrap();
+        env.telar()
+            .env("TELAR_SEAT", "adopt-cli-demo/s-000001")
+            .args(["answer", "c-000001", path.to_str().unwrap()])
+            .output()
+            .unwrap()
+    }
+
+    fn cli_lead_debts(env: &AdoptEnv) -> Value {
+        let out = env
+            .telar()
+            .env("TELAR_SEAT", "adopt-cli-demo/s-000001")
+            .arg("show")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let view: Value = serde_json::from_slice(&out.stdout).unwrap();
+        view["debts"].clone()
+    }
+
+    fn cli_update_spec(env: &AdoptEnv, next: &Value) {
+        fs::write(env.team.join("installation.mjs"), installation_module(next)).unwrap();
+        env.telar().arg("update").assert().success();
+    }
+
+    #[test]
+    fn cli_direct_loop_escalation_at_limit_without_extra_hit_replays() {
+        let env = init_bound_cli("cli-bound-direct-at-limit", &bound_move_spec(1, "one"));
+        assert!(
+            !cli_lead_debts(&env)[0]["variants"]
+                .to_string()
+                .contains("LoopEscalation")
+        );
+        assert!(
+            cli_answer(&env, "r1", &json!({"_tag": "Reopen"}))
+                .status
+                .success()
+        );
+        assert!(
+            cli_lead_debts(&env)[0]["variants"]
+                .to_string()
+                .contains("LoopEscalation")
+        );
+        assert!(
+            cli_answer(&env, "esc", &json!({"_tag": "LoopEscalation"}))
+                .status
+                .success()
+        );
+        env.telar().arg("replay").assert().success();
+    }
+
+    #[test]
+    fn cli_direct_loop_escalation_across_move_and_limit_lowered_replays() {
+        let env = init_bound_cli("cli-bound-direct-lower", &bound_move_spec(3, "one"));
+        assert!(
+            cli_answer(&env, "r1", &json!({"_tag": "Reopen"}))
+                .status
+                .success()
+        );
+        assert!(
+            cli_answer(&env, "r2", &json!({"_tag": "Reopen"}))
+                .status
+                .success()
+        );
+        assert!(
+            !cli_lead_debts(&env)[0]["variants"]
+                .to_string()
+                .contains("LoopEscalation")
+        );
+
+        cli_update_spec(&env, &bound_move_spec(1, "one"));
+        assert!(
+            cli_lead_debts(&env)[0]["variants"]
+                .to_string()
+                .contains("LoopEscalation")
+        );
+
+        let hit = cli_answer(&env, "r3", &json!({"_tag": "Reopen"}));
+        assert!(!hit.status.success());
+        assert!(String::from_utf8_lossy(&hit.stdout).contains("BOUND_REACHED"));
+        env.telar().arg("replay").assert().success();
+
+        assert!(
+            cli_answer(&env, "esc", &json!({"_tag": "LoopEscalation"}))
+                .status
+                .success()
+        );
+        env.telar().arg("replay").assert().success();
+    }
+
+    #[test]
+    fn cli_legacy_one_bound_hit_limit_raised_replays() {
+        let one = init_bound_cli("cli-legacy-one-bound", &bound_move_spec(1, "one"));
+        assert!(
+            cli_answer(&one, "r1", &json!({"_tag": "Reopen"}))
+                .status
+                .success()
+        );
+        assert!(
+            !cli_answer(&one, "r2", &json!({"_tag": "Reopen"}))
+                .status
+                .success()
+        );
+        cli_update_spec(&one, &bound_move_spec(3, "one"));
+        assert!(
+            cli_lead_debts(&one)[0]["variants"]
+                .to_string()
+                .contains("LoopEscalation")
+        );
+        assert!(
+            cli_answer(&one, "esc", &json!({"_tag": "LoopEscalation"}))
+                .status
+                .success()
+        );
+        one.telar().arg("replay").assert().success();
+    }
+
+    #[test]
+    fn cli_legacy_two_bound_hit_limit_raised_both_replays() {
+        let two = init_bound_cli("cli-legacy-two-bound", &bound_move_spec(1, "and"));
+        assert!(
+            cli_answer(&two, "r1", &json!({"_tag": "Reopen"}))
+                .status
+                .success()
+        );
+        assert!(
+            !cli_answer(&two, "r2", &json!({"_tag": "Reopen"}))
+                .status
+                .success()
+        );
+        cli_update_spec(&two, &bound_move_spec(3, "and"));
+        assert!(
+            cli_answer(&two, "t1", &json!({"_tag": "Retry"}))
+                .status
+                .success()
+        );
+        assert!(
+            !cli_answer(&two, "t2", &json!({"_tag": "Retry"}))
+                .status
+                .success()
+        );
+        assert!(
+            cli_lead_debts(&two)[0]["variants"]
+                .to_string()
+                .contains("Both")
+        );
+        two.telar().arg("replay").assert().success();
+        assert!(
+            cli_answer(&two, "both", &json!({"_tag": "Both"}))
+                .status
+                .success()
+        );
+        two.telar().arg("replay").assert().success();
+    }
+
+    #[test]
+    fn cli_legacy_any_reopen_retry_remedy_replays_hold() {
+        let any = init_bound_cli("cli-legacy-any-bound", &bound_move_spec(1, "any"));
+        assert!(
+            cli_answer(&any, "r1", &json!({"_tag": "Reopen"}))
+                .status
+                .success()
+        );
+        assert!(
+            !cli_answer(&any, "r2", &json!({"_tag": "Reopen"}))
+                .status
+                .success()
+        );
+        cli_update_spec(&any, &bound_move_spec(3, "any"));
+        assert!(
+            cli_answer(&any, "t1", &json!({"_tag": "Retry"}))
+                .status
+                .success()
+        );
+        assert!(
+            !cli_answer(&any, "t2", &json!({"_tag": "Retry"}))
+                .status
+                .success()
+        );
+        assert_eq!(cli_lead_debts(&any)[0]["shape"], json!("bound-resolution"));
+        assert!(
+            cli_answer(&any, "hold", &json!({"_tag": "Hold", "rationale": "ok"}))
+                .status
+                .success()
+        );
+        any.telar().arg("replay").assert().success();
     }
 }

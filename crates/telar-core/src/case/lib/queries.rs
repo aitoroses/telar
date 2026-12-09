@@ -6,7 +6,7 @@ use super::delivery::{AckStatus, RecordedMessage};
 use super::engine_commit::{BoundOutcome, bound_outcome};
 use super::engine_ops::{answer_debts, variant_step};
 use super::needs::{
-    awaits_open_case, awaits_open_parent, bound_reached_met, cases_ended_met, children_need_met,
+    awaits_open_case, awaits_open_parent, bound_reached_marked, cases_ended_met, children_need_met,
     parent_awaits_child, parent_need_met,
 };
 use super::steps::step_bound_blocked;
@@ -758,7 +758,7 @@ fn need_reachable_for_debt(
             rec,
             (protocol.as_ref(), condition, filter.as_ref(), *allow_empty),
         ),
-        NeedSpec::BoundReached { step } => bound_reached_met(proto, rec, step),
+        NeedSpec::BoundReached { step } => bound_reached_marked(proto, rec, step),
         NeedSpec::CasesEnded { field } => cases_ended_met(table, rec, field),
         NeedSpec::Parent(need) => parent_need_met(table, rec, need),
         NeedSpec::Any { of } => of

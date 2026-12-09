@@ -31,6 +31,13 @@ pub(super) enum ComputedOverlay<'a> {
 #[derive(Default, Clone, Copy)]
 pub(super) struct UsedNeeds(pub u8);
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum BoundEval {
+    #[default]
+    Rule,
+    OrBlocked,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct NeedInputs<'a> {
     pub answer: Option<&'a AnswerEvidence>,
@@ -38,6 +45,7 @@ pub(super) struct NeedInputs<'a> {
     pub message: Option<&'a BatchMessage>,
     pub computed: Option<&'a ComputedHolds>,
     pub possible_computed: Option<&'a PossibleComputed>,
+    pub bound_eval: BoundEval,
 }
 
 impl<'a> NeedInputs<'a> {
@@ -97,7 +105,11 @@ pub(super) fn eval_need(
             expect,
         } => Ok(eval_check_need(rec, inputs, (check, args, *expect))),
         NeedSpec::Any { of } => {
-            eval_any_need((proto, step_from), of, table, (case_id, inputs), used)
+            let mut inner = inputs;
+            if any_matches_answer((proto, step_from), of, inputs.answer) {
+                inner.bound_eval = BoundEval::Rule;
+            }
+            eval_any_need((proto, step_from), of, table, (case_id, inner), used)
         }
         NeedSpec::Answer {
             roles,
@@ -129,7 +141,7 @@ pub(super) fn eval_need(
             (message_kind, from_roles),
             used,
         )),
-        NeedSpec::BoundReached { step } => Ok(bound_reached_met(proto, rec, step)),
+        NeedSpec::BoundReached { step } => Ok(bound_reached_met(proto, rec, step, inputs)),
         NeedSpec::CasesEnded { field } => Ok(cases_ended_met(table, rec, field)),
         NeedSpec::Parent(need) => Ok(parent_need_met(table, rec, need)),
     }
@@ -180,6 +192,37 @@ fn eval_any_need(
         }
     }
     Ok(false)
+}
+
+fn any_matches_answer(
+    ctx: (&ProtocolSpec, &StateName),
+    of: &[NeedSpec],
+    answer: Option<&AnswerEvidence>,
+) -> bool {
+    of.iter().any(|need| match need {
+        NeedSpec::Answer {
+            roles,
+            shape,
+            variants,
+            seat_label,
+        } => {
+            let mut ignored = UsedNeeds::default();
+            eval_answer_need(
+                ctx,
+                answer,
+                (roles, shape, variants.as_deref(), seat_label.as_ref()),
+                &mut ignored,
+            )
+        }
+        NeedSpec::Any { of } => any_matches_answer(ctx, of, answer),
+        NeedSpec::Check { .. }
+        | NeedSpec::Authorization(_)
+        | NeedSpec::Children { .. }
+        | NeedSpec::Message { .. }
+        | NeedSpec::BoundReached { .. }
+        | NeedSpec::CasesEnded { .. }
+        | NeedSpec::Parent(_) => false,
+    })
 }
 
 type AnswerExpect<'a> = (
@@ -246,14 +289,35 @@ fn eval_auth_need(
     Ok(true)
 }
 
-pub(super) fn bound_reached_met(proto: &ProtocolSpec, rec: &CaseRecord, step: &StepName) -> bool {
+pub(super) fn bound_reached_marked(
+    proto: &ProtocolSpec,
+    rec: &CaseRecord,
+    step: &StepName,
+) -> bool {
+    proto
+        .step_by_name(step)
+        .and_then(StepSpec::bound_key)
+        .is_some_and(|k| rec.reached_bounds.contains(&k))
+}
+
+pub(super) fn bound_reached_met(
+    proto: &ProtocolSpec,
+    rec: &CaseRecord,
+    step: &StepName,
+    inputs: NeedInputs<'_>,
+) -> bool {
+    if matches!(inputs.bound_eval, BoundEval::OrBlocked) {
+        return proto
+            .step_by_name(step)
+            .is_some_and(|s| bound_reached_marked(proto, rec, step) || step_bound_blocked(rec, s));
+    }
+    if rec.rules.bound_rule == BoundRule::Linked {
+        return bound_reached_marked(proto, rec, step);
+    }
     proto
         .step_by_name(step)
         .and_then(StepSpec::bound_key)
         .is_some_and(|k| {
-            if rec.rules.bound_rule == BoundRule::Linked {
-                return rec.reached_bounds.contains(&k);
-            }
             let c = rec.bound_counts.get(&k).copied().unwrap_or(0);
             rec.effective_bounds
                 .get(&k)

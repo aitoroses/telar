@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. Amends the bound rule in [ADR 0027](0027-a-case-closes-only-when-its-children-have-ended.md) and states the T8a linked-bound rule cited in [ADR 0030](0030-message-delivery-is-a-fact-gated-by-a-send-hook.md) and [ADR 0034](0034-a-debt-is-a-step-its-seat-can-pay-now.md).
+Amended. Amends the bound rule in [ADR 0027](0027-a-case-closes-only-when-its-children-have-ended.md) and states the T8a linked-bound rule cited in [ADR 0030](0030-message-delivery-is-a-fact-gated-by-a-send-hook.md) and [ADR 0034](0034-a-debt-is-a-step-its-seat-can-pay-now.md).
 
 ## Context
 
@@ -30,3 +30,7 @@ Every directed cycle in a protocol's step graph passes a bounded step ([ADR 0006
 - A reached linked bound is always an explicit trail fact (`bound-limit-reached`), never an implicit side effect of reaching `count == limit`.
 - A seat at `count == limit` still sees the bounded step in `telar show`; submitting it commits `bound-limit-reached` and exits with `BOUND_REACHED`, after which `telar show` drops the exhausted step and lists the opened remedy step (or `Hold`/`Abort` when no remedy opens).
 - Pre-T8a trails without `links_bounds: true` continue to replay unchanged.
+
+## Amended
+
+[ADR 0067](0067-bound-reached-holds-when-marked-or-bound-blocked-without-move-pruning.md) amends points 3 and 4: during answer-driven evaluation, `bound_reached_met` holds when the bound key is in `reached_bounds` or `step_bound_blocked` holds (opening the linked answer remedy directly at `count >= limit` or when locked without requiring an extra hit), while automatic, answer-free step selection keeps the marker-only rule under `BoundRule::Linked`; `bound_opens_owner_step` stays marker-only via `bound_reached_marked`, `apply_move` never prunes `reached_bounds`, and `apply_bound_limit` admits `count >= limit` (`count < limit.get()` fails) so a first hit after a spec move lowers a limit still records and replays cleanly.
