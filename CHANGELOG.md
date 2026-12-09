@@ -1,5 +1,16 @@
 # Changelog
 
+## [6.0.0](https://github.com/aitoroses/telar/compare/v5.0.3...v6.0.0) (2026-12-09)
+
+
+### ⚠ BREAKING CHANGES
+
+* switch status to telar.status/2 and case-centred views ([#491](https://github.com/aitoroses/telar/issues/491))
+
+### Features
+
+* switch status to telar.status/2 and case-centred views ([#491](https://github.com/aitoroses/telar/issues/491)) ([881ea21](https://github.com/aitoroses/telar/commit/881ea210315cfa821dc305dc9e8fabf8b5e3da06))
+
 ## [5.0.3](https://github.com/aitoroses/telar/compare/v5.0.2...v5.0.3) (2026-12-09)
 
 
