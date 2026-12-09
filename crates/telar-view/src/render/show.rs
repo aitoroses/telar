@@ -37,6 +37,41 @@ impl DebtOmitted {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DebtLimits {
+    variants: usize,
+    seat_labels: usize,
+    answer_fields: usize,
+}
+
+impl DebtLimits {
+    fn for_debt(debt: &ShowDebtDoc, mode: ShowMode) -> Self {
+        let variants = debt.variants.as_ref().map_or(0, Vec::len);
+        let seat_labels = debt.seat_label.as_ref().map_or(0, |l| l.values.len());
+        let answer_fields = debt.answer_fields.len();
+        Self {
+            variants: list_limit(variants, mode),
+            seat_labels: list_limit(seat_labels, mode),
+            answer_fields: list_limit(answer_fields, mode),
+        }
+    }
+
+    const fn shrink_one(&mut self) -> bool {
+        if self.answer_fields > 0 {
+            self.answer_fields = self.answer_fields.saturating_sub(1);
+            true
+        } else if self.variants > 0 {
+            self.variants = self.variants.saturating_sub(1);
+            true
+        } else if self.seat_labels > 0 {
+            self.seat_labels = self.seat_labels.saturating_sub(1);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[must_use]
 pub fn show(doc: &ShowDoc, layout: &Layout, mode: ShowMode) -> Vec<Line> {
     let mut lines = Vec::new();
@@ -221,28 +256,17 @@ fn render_debt(
     mode: ShowMode,
     lines: &mut Vec<Line>,
 ) {
-    let head = vec![
-        debt_head_line(idx, debt, layout.now, mode),
-        labeled_row(
-            "",
-            vec![sourced(
-                format_debt_title(&debt.title, &debt.case, mode),
-                Style::Plain,
-                format!("/debts/{idx}/title"),
-            )],
-        ),
-    ];
     let body = DebtBody {
         fields: render_debt_fields(idx, &debt.fields, mode),
         sections: render_debt_sections(idx, debt, layout),
         children: render_debt_children(idx, debt, mode),
     };
-    let mut tail = Vec::new();
-    render_debt_answer(idx, debt, mode, &mut tail);
-    render_debt_guide(idx, debt, mode, &mut tail);
+    let limits = DebtLimits::for_debt(debt, mode);
     if mode == ShowMode::Compact {
-        lines.extend(assemble_compact_debt(idx, &head, body, &tail));
+        lines.extend(assemble_compact_debt(idx, debt, layout.now, body, limits));
     } else {
+        let head = render_debt_head_block(idx, debt, layout.now, limits, mode);
+        let tail = render_debt_tail_block(idx, debt, limits, mode);
         lines.extend(assemble_debt_lines(
             idx,
             &head,
@@ -253,15 +277,50 @@ fn render_debt(
     }
 }
 
+fn render_debt_head_block(
+    idx: usize,
+    debt: &ShowDebtDoc,
+    now: TimestampMs,
+    limits: DebtLimits,
+    mode: ShowMode,
+) -> Vec<Line> {
+    vec![
+        debt_head_line(idx, debt, now, limits, mode),
+        labeled_row(
+            "",
+            vec![sourced(
+                format_debt_title(&debt.title, &debt.case, mode),
+                Style::Plain,
+                format!("/debts/{idx}/title"),
+            )],
+        ),
+    ]
+}
+
+fn render_debt_tail_block(
+    idx: usize,
+    debt: &ShowDebtDoc,
+    limits: DebtLimits,
+    mode: ShowMode,
+) -> Vec<Line> {
+    let mut tail = Vec::new();
+    render_debt_answer(idx, debt, limits.answer_fields, mode, &mut tail);
+    render_debt_guide(idx, debt, mode, &mut tail);
+    tail
+}
+
 fn assemble_compact_debt(
     idx: usize,
-    head: &[Line],
+    debt: &ShowDebtDoc,
+    now: TimestampMs,
     mut body: DebtBody,
-    tail: &[Line],
+    mut limits: DebtLimits,
 ) -> Vec<Line> {
     let mut omitted = DebtOmitted::default();
     loop {
-        let lines = assemble_debt_lines(idx, head, &body, &omitted, tail);
+        let head = render_debt_head_block(idx, debt, now, limits, ShowMode::Compact);
+        let tail = render_debt_tail_block(idx, debt, limits, ShowMode::Compact);
+        let lines = assemble_debt_lines(idx, &head, &body, &omitted, &tail);
         if plain(&lines).len() <= DEBT_MAX_BYTES {
             return lines;
         }
@@ -271,7 +330,7 @@ fn assemble_compact_debt(
             omitted.sections = omitted.sections.saturating_add(1);
         } else if body.fields.pop().is_some() {
             omitted.fields = omitted.fields.saturating_add(1);
-        } else {
+        } else if !limits.shrink_one() {
             return lines;
         }
     }
@@ -382,7 +441,13 @@ fn take_bounded(clean: &str, max_chars: usize) -> Option<String> {
     Some(out)
 }
 
-fn debt_head_line(idx: usize, debt: &ShowDebtDoc, now: TimestampMs, mode: ShowMode) -> Line {
+fn debt_head_line(
+    idx: usize,
+    debt: &ShowDebtDoc,
+    now: TimestampMs,
+    limits: DebtLimits,
+    mode: ShowMode,
+) -> Line {
     let since_val = Value::String(debt.state_since.clone());
     let mut spans = vec![
         sourced(debt.case.clone(), Style::Id, format!("/debts/{idx}/case")),
@@ -396,7 +461,7 @@ fn debt_head_line(idx: usize, debt: &ShowDebtDoc, now: TimestampMs, mode: ShowMo
     if let Some(variants) = &debt.variants
         && !variants.is_empty()
     {
-        append_variants_spans(idx, variants, mode, &mut spans);
+        append_variants_spans(idx, variants, limits.variants, mode, &mut spans);
     }
     spans.extend([
         Span::gap(1),
@@ -416,14 +481,20 @@ fn debt_head_line(idx: usize, debt: &ShowDebtDoc, now: TimestampMs, mode: ShowMo
             format!("/debts/{idx}/stateSince"),
         ),
     ]);
-    append_debt_meta(idx, debt, mode, &mut spans);
+    append_debt_meta(idx, debt, limits.seat_labels, mode, &mut spans);
     labeled_row("owe", spans)
 }
 
-fn append_variants_spans(idx: usize, variants: &[String], mode: ShowMode, spans: &mut Line) {
-    let limit = list_limit(variants.len(), mode);
+fn append_variants_spans(
+    idx: usize,
+    variants: &[String],
+    limit: usize,
+    mode: ShowMode,
+    spans: &mut Line,
+) {
+    let shown_count = variants.len().min(limit);
     spans.extend([Span::gap(1), Span::label("(")]);
-    for (v_idx, var) in variants.iter().take(limit).enumerate() {
+    for (v_idx, var) in variants.iter().take(shown_count).enumerate() {
         if v_idx > 0 {
             spans.extend([Span::gap(1), Span::label("|"), Span::gap(1)]);
         }
@@ -433,9 +504,10 @@ fn append_variants_spans(idx: usize, variants: &[String], mode: ShowMode, spans:
             format!("/debts/{idx}/variants/{v_idx}"),
         ));
     }
-    if variants.len() > limit {
+    if variants.len() > shown_count {
         append_inline_overflow(
-            variants.len().saturating_sub(limit),
+            shown_count,
+            variants.len().saturating_sub(shown_count),
             format!("/debts/{idx}/variants"),
             spans,
         );
@@ -443,7 +515,13 @@ fn append_variants_spans(idx: usize, variants: &[String], mode: ShowMode, spans:
     spans.push(Span::label(")"));
 }
 
-fn append_debt_meta(idx: usize, debt: &ShowDebtDoc, mode: ShowMode, spans: &mut Line) {
+fn append_debt_meta(
+    idx: usize,
+    debt: &ShowDebtDoc,
+    label_limit: usize,
+    mode: ShowMode,
+    spans: &mut Line,
+) {
     if let Some(msg) = &debt.message {
         spans.extend([
             Span::gap(1),
@@ -453,7 +531,7 @@ fn append_debt_meta(idx: usize, debt: &ShowDebtDoc, mode: ShowMode, spans: &mut 
         ]);
     }
     if let Some(lbl) = &debt.seat_label {
-        let limit = list_limit(lbl.values.len(), mode);
+        let shown_count = lbl.values.len().min(label_limit);
         spans.extend([
             Span::gap(1),
             Span::label("label"),
@@ -465,7 +543,7 @@ fn append_debt_meta(idx: usize, debt: &ShowDebtDoc, mode: ShowMode, spans: &mut 
             ),
             Span::label("="),
         ]);
-        for (v_idx, val) in lbl.values.iter().take(limit).enumerate() {
+        for (v_idx, val) in lbl.values.iter().take(shown_count).enumerate() {
             if v_idx > 0 {
                 spans.push(Span::label(","));
             }
@@ -475,9 +553,10 @@ fn append_debt_meta(idx: usize, debt: &ShowDebtDoc, mode: ShowMode, spans: &mut 
                 format!("/debts/{idx}/seatLabel/values/{v_idx}"),
             ));
         }
-        if lbl.values.len() > limit {
+        if lbl.values.len() > shown_count {
             append_inline_overflow(
-                lbl.values.len().saturating_sub(limit),
+                shown_count,
+                lbl.values.len().saturating_sub(shown_count),
                 format!("/debts/{idx}/seatLabel/values"),
                 spans,
             );
@@ -493,10 +572,11 @@ fn list_limit(total: usize, mode: ShowMode) -> usize {
     }
 }
 
-fn append_inline_overflow(omitted: usize, ptr: String, spans: &mut Line) {
+fn append_inline_overflow(shown_count: usize, omitted: usize, ptr: String, spans: &mut Line) {
+    if shown_count > 0 {
+        spans.extend([Span::label(","), Span::gap(1)]);
+    }
     spans.extend([
-        Span::label(","),
-        Span::gap(1),
         Span::label("…"),
         Span::gap(1),
         sourced(omitted.to_string(), Style::Dim, ptr),
@@ -504,6 +584,10 @@ fn append_inline_overflow(omitted: usize, ptr: String, spans: &mut Line) {
         Span::label("·"),
         Span::gap(1),
         Span::label("telar show --full"),
+        Span::gap(1),
+        Span::label("/"),
+        Span::gap(1),
+        Span::label("telar show --json"),
     ]);
 }
 
@@ -609,16 +693,22 @@ fn render_debt_children(debt_idx: usize, debt: &ShowDebtDoc, mode: ShowMode) -> 
     out
 }
 
-fn render_debt_answer(debt_idx: usize, debt: &ShowDebtDoc, mode: ShowMode, lines: &mut Vec<Line>) {
+fn render_debt_answer(
+    debt_idx: usize,
+    debt: &ShowDebtDoc,
+    field_limit: usize,
+    mode: ShowMode,
+    lines: &mut Vec<Line>,
+) {
     let mut first = vec![sourced(
         debt.command.clone(),
         Style::Id,
         format!("/debts/{debt_idx}/command"),
     )];
     if !debt.answer_fields.is_empty() {
-        let limit = list_limit(debt.answer_fields.len(), mode);
+        let shown_count = debt.answer_fields.len().min(field_limit);
         first.extend([Span::gap(2), Span::label("(")]);
-        for (a_idx, f) in debt.answer_fields.iter().take(limit).enumerate() {
+        for (a_idx, f) in debt.answer_fields.iter().take(shown_count).enumerate() {
             if a_idx > 0 {
                 first.extend([Span::label(","), Span::gap(1)]);
             }
@@ -628,9 +718,10 @@ fn render_debt_answer(debt_idx: usize, debt: &ShowDebtDoc, mode: ShowMode, lines
                 format!("/debts/{debt_idx}/answerFields/{a_idx}"),
             ));
         }
-        if debt.answer_fields.len() > limit {
+        if debt.answer_fields.len() > shown_count {
             append_inline_overflow(
-                debt.answer_fields.len().saturating_sub(limit),
+                shown_count,
+                debt.answer_fields.len().saturating_sub(shown_count),
                 format!("/debts/{debt_idx}/answerFields"),
                 &mut first,
             );
@@ -690,10 +781,17 @@ fn render_optional_steps(steps: &[ShowOptionalStepDoc], mode: ShowMode, lines: &
         lines.push(optional_step_line(idx, step, mode));
     }
     if steps.len() > limit {
+        let omitted = steps.len().saturating_sub(limit);
         lines.push(labeled_row(
             "",
             vec![
                 Span::label("…"),
+                Span::gap(1),
+                sourced(
+                    omitted.to_string(),
+                    Style::Dim,
+                    String::from("/optionalSteps"),
+                ),
                 Span::gap(1),
                 Span::label("more optional steps:"),
                 Span::gap(1),

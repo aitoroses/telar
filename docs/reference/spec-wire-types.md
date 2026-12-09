@@ -830,7 +830,7 @@ type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 
 export const check: Eq<ShowCase, { readonly id: string; readonly protocol: string; readonly parent: string | null; readonly scope: string | null; readonly state: string; readonly phase: "open" | "final-pending-effects" | "closed" | "cancelled"; readonly data: Readonly<Record<string, unknown>> }> = true;
 ```
 
-Case projection rendered by `telar.show/1` and returned by [`Read`](#read)`.case` and [`Read`](#read)`.lineage`, carrying `id`, `protocol`, `parent`, `scope`, `state`, `phase`, and `data`. See [Case](../learn/01-why-telar.md#case) and [View](../learn/03-roles-seats-and-views.md#view).
+Case projection returned by [`Read`](#read)`.case` and [`Read`](#read)`.lineage`, carrying `id`, `protocol`, `parent`, `scope`, `state`, `phase`, and `data`. See [Case](../learn/01-why-telar.md#case) and [View](../learn/03-roles-seats-and-views.md#view).
 
 ### `ShowSeatBinding`
 

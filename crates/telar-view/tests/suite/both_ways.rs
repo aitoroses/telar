@@ -1753,7 +1753,6 @@ mod tests {
                 || is_sec
                 || (is_empty_compact
                     && (ptr.starts_with("/seat/binding/") || ptr.starts_with("/seat/labels/")))
-                || (mode == ShowMode::Compact && is_overflow_optional_step(&ptr))
                 || (mode == ShowMode::Compact && is_counted_debt_overflow(&ptr, value, overflow))
             {
                 continue;
@@ -1769,17 +1768,17 @@ mod tests {
         overflow: &BTreeMap<String, usize>,
     ) -> bool {
         let segs: Vec<&str> = ptr.split('/').collect();
-        if segs.get(1) != Some(&"debts") {
-            return false;
-        }
-        let Some(d) = segs.get(2) else {
-            return false;
-        };
-        let (array_ptr, idx_str) = match (segs.get(3), segs.get(4), segs.get(5)) {
-            (Some(&"fields" | &"children" | &"variants" | &"answerFields"), Some(idx), _) => {
-                (format!("/debts/{d}/{}", segs[3]), *idx)
-            }
-            (Some(&"seatLabel"), Some(&"values"), Some(idx)) => {
+        let (array_ptr, idx_str) = match segs.as_slice() {
+            ["", "optionalSteps", idx, ..] => (String::from("/optionalSteps"), *idx),
+            [
+                "",
+                "debts",
+                d,
+                kind @ ("fields" | "children" | "variants" | "answerFields"),
+                idx,
+                ..,
+            ] => (format!("/debts/{d}/{kind}"), *idx),
+            ["", "debts", d, "seatLabel", "values", idx] => {
                 (format!("/debts/{d}/seatLabel/values"), *idx)
             }
             _ => return false,
@@ -1799,12 +1798,14 @@ mod tests {
         let segs: Vec<&str> = ptr.split('/').collect();
         matches!(
             segs.as_slice(),
-            [
-                "",
-                "debts",
-                _,
-                "fields" | "sections" | "children" | "variants" | "answerFields",
-            ] | ["", "debts", _, "seatLabel", "values"]
+            ["", "optionalSteps"]
+                | [
+                    "",
+                    "debts",
+                    _,
+                    "fields" | "sections" | "children" | "variants" | "answerFields",
+                ]
+                | ["", "debts", _, "seatLabel", "values"]
         )
     }
 
@@ -1882,16 +1883,6 @@ mod tests {
     fn is_unread_text(ptr: &str) -> bool {
         let segs: Vec<&str> = ptr.split('/').collect();
         segs.len() == 4 && segs.get(1) == Some(&"unread") && segs.get(3) == Some(&"text")
-    }
-
-    fn is_overflow_optional_step(ptr: &str) -> bool {
-        let Some(rest) = ptr.strip_prefix("/optionalSteps/") else {
-            return false;
-        };
-        let Some((idx_str, _)) = rest.split_once('/') else {
-            return false;
-        };
-        idx_str.parse::<usize>().is_ok_and(|idx| idx >= 10)
     }
 
     #[test]
@@ -2240,5 +2231,147 @@ mod tests {
         });
         let err = verify_show_both_ways(&doc, &lines, &lay, ShowMode::Compact).unwrap_err();
         assert!(err.starts_with("(b) /debts/0/fields/"), "{err}");
+    }
+
+    fn unicode_meta_spec() -> Value {
+        let prefix = "😀".repeat(80);
+        let mut variants = serde_json::Map::new();
+        let mut steps = Vec::new();
+        for i in 0..24 {
+            let vname = format!("{prefix}v{i:02}");
+            let mut fields = serde_json::Map::new();
+            fields.insert(
+                format!("{prefix}{i:02}"),
+                json!({ "schema": { "kind": "string" } }),
+            );
+            variants.insert(vname.clone(), json!({ "kind": "struct", "fields": fields }));
+            steps.push(json!({
+                "name": format!("finish-{i:02}"), "from": "open", "to": "closed",
+                "needs": [{ "kind": "answer", "roles": ["lead"], "shape": "big-union", "variants": [vname] }],
+                "then": []
+            }));
+        }
+        json!({
+            "format": "telar.spec/1", "name": "unicode-meta",
+            "schemas": {
+                "work-data": { "kind": "struct", "fields": {} },
+                "big-union": { "kind": "union", "tag": "_tag", "variants": variants }
+            },
+            "roles": { "lead": { "view": "all" } },
+            "classes": {}, "checks": {}, "actions": {}, "messages": {},
+            "roster": { "seating": {}, "caps": {}, "grants": {} }, "root": "work",
+            "protocols": { "work": {
+                "data": "work-data", "states": ["open", "closed"], "start": "open", "final": ["closed"],
+                "children": [], "steps": steps
+            }}
+        })
+    }
+
+    fn unicode_meta_world() -> (ReplayedWorld, TimestampMs) {
+        let dir = telar_scratch::scratch("unicode-meta").unwrap();
+        let spec_path = dir.join("spec.json");
+        let scen_path = dir.join("scen.scenario.json");
+        let raw_scen = json!({
+            "format": "telar.scenario/1", "id": "unicode/meta", "title": "24 unicode variants and fields",
+            "spec": "spec.json",
+            "steps": [
+                { "input": { "kind": "open", "protocol": "work", "data": {}, "as": "w" } },
+                { "input": { "kind": "bind-seat", "binding": "case", "case": "$w", "role": "lead", "as": "l" } }
+            ]
+        });
+        fs::write(&spec_path, unicode_meta_spec().to_string()).unwrap();
+        fs::write(&scen_path, raw_scen.to_string()).unwrap();
+        write_trail(&scen_path, &dir.join("trail.sqlite"), &[]).unwrap();
+        let kind = PowerKind::Files {
+            root: dir.to_str().unwrap().to_owned(),
+        };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        let files = FilesPower::from_grant(grant).unwrap();
+        let db = files.open_existing_sqlite("trail.sqlite").unwrap();
+        let store = SqliteTrailStore::open_existing_granted(db).unwrap();
+        let world = replay_from_store(&store, &ValidatorRegistry::new()).unwrap();
+        let last = world.entries().last().unwrap().at().as_i64();
+        (world, TimestampMs::new(last.saturating_add(90_000)))
+    }
+
+    #[test]
+    fn show_compact_budgets_24_unicode_variants_and_answer_fields_on_admitted_spec() {
+        let (w, now) = unicode_meta_world();
+        let seat_id = SeatId::new("s-000001").unwrap();
+        let lay = Layout {
+            width: Some(80),
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        for mode in [ShowMode::Compact, ShowMode::Full] {
+            let doc = show(&ShowInputs {
+                instance: String::from("unicode-meta"),
+                world: &w,
+                seat_id: &seat_id,
+                sections: BTreeMap::new(),
+                now,
+                mode,
+            })
+            .unwrap();
+            assert_eq!(doc.debts[0].variants.as_ref().unwrap().len(), 24);
+            assert_eq!(doc.debts[0].answer_fields.len(), 24);
+            let lines = render::show(&doc, &lay, mode);
+            verify_show_both_ways(&doc, &lines, &lay, mode).unwrap();
+            let text = render::plain(&lines);
+            if mode == ShowMode::Compact {
+                assert!(text.len() <= 8192, "compact show {} bytes", text.len());
+                assert!(text.contains(&doc.debts[0].command), "{text}");
+                assert!(text.contains(&doc.debts[0].dry_run_command), "{text}");
+                assert!(text.contains("telar show --json"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn show_compact_optional_steps_overflow_counts_hidden_steps() {
+        let (w, now) = world("base");
+        let seat_id = SeatId::new("s-000002").unwrap();
+        let lay = Layout {
+            width: Some(80),
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let mut doc = show(&ShowInputs {
+            instance: String::from("fixture"),
+            world: &w,
+            seat_id: &seat_id,
+            sections: BTreeMap::new(),
+            now,
+            mode: ShowMode::Compact,
+        })
+        .unwrap();
+        doc.optional_steps = (0..15)
+            .map(|i| ShowOptionalStepDoc {
+                role: String::from("reader"),
+                case: format!("c-{i:06}"),
+                protocol: String::from("reading"),
+                state: String::from("asked"),
+                step: String::from("withdraw"),
+                to: None,
+                what: String::from("withdraw reading case"),
+                command: format!("telar withdraw c-{i:06}"),
+            })
+            .collect();
+        let mut lines = render::show(&doc, &lay, ShowMode::Compact);
+        verify_show_both_ways(&doc, &lines, &lay, ShowMode::Compact).unwrap();
+        let text = render::plain(&lines);
+        assert!(
+            text.contains("… 5 more optional steps: telar show --full"),
+            "{text}"
+        );
+        lines.retain(|line| {
+            !line
+                .iter()
+                .any(|s| s.source.as_deref() == Some("/optionalSteps"))
+        });
+        let err = verify_show_both_ways(&doc, &lines, &lay, ShowMode::Compact).unwrap_err();
+        assert!(err.starts_with("(b) /optionalSteps/10/"), "{err}");
     }
 }
