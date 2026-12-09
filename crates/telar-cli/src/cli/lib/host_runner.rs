@@ -1,6 +1,9 @@
 use super::config::{HostConfig, SeatingMode};
 use super::draft::{OpenedTrail, engine_err};
-use super::home::{InstallationHome, LegacyStuckNotice, SeatRunnerRoute};
+use super::home::{
+    GateFault, GateFaultMap, InstallationHome, LegacyStuckNotice, SeatRunnerRoute,
+    awaited_check_key,
+};
 use super::host::{bind_configured_seat, is_manual_role};
 use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::RunnerRegistry;
@@ -16,20 +19,23 @@ use telar_core::case::{
     SeatDelivery, SeatMessage,
 };
 use telar_core::protocol::{
-    CaseId, DataMap, ExactJson, FactId, MessageKindName, RoleName, canonicalize_json,
+    CaseId, DataMap, ExactJson, FactId, MessageKindName, RoleName, ViewKind, canonicalize_json,
     data_map_to_value, parse_exact_json, sha256_hex,
 };
 use telar_core::seat::{SeatId, SeatKey, SeatLabels, SeatRecord};
 use telar_core::trail::{Entry, Fact};
 use telar_core::world::{AllowedCommand, GrantIssuer, ManualClock, PowerKind};
 use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
+use telar_scenario::explore::stranded_cases;
 use telar_std::host::{
     RelayRefusal, RunnerReport, RunnerState, SeatAddress, SeatCli, SeatRef, SeatRunnerState,
     SeatWork, StuckNotice, StuckNoticeToken, StuckReason, StuckTarget, ThreadSnapshot,
     ThreadStatus, Turn, TurnOutcome, TurnPhase, TurnRecord, WakeFailure, WakeKind, decide_turn,
     hold_ref, initial_turn_record, initial_wake_kind, record_report, record_turn_wake_failure,
-    recorded_ref, resolve_stuck_role, start_prompt, stuck_notice_rendered, turn_prompt,
+    recorded_ref, resolve_stuck_role, short_digest, start_prompt, stuck_notice_rendered,
+    turn_prompt,
 };
+use telar_std::observe::{ObserverAnswer, parse_observer_answer};
 use telar_store::sqlite::SqliteTrailStore;
 
 #[derive(Debug, Clone)]
@@ -112,32 +118,38 @@ pub(super) fn observe_check_command(
     check: &str,
     args: &Value,
     cwd: &Path,
-) -> Result<Option<bool>, String> {
+) -> Result<ObserverAnswer, String> {
     let Some((exe, rest)) = cmd.split_first() else {
-        return Ok(None);
+        return Ok(ObserverAnswer::pending());
     };
     let payload = json!({"check": check, "args": args}).to_string();
     let out = run_granted_command(exe, rest, cwd, &payload)?;
     if out.exit_code() != 0 {
-        return Err(format!(
-            "CHECK_ERROR: {check} observer exited {}: {}",
-            out.exit_code(),
-            out.stderr().trim()
-        ));
+        let detail = out.stderr().trim();
+        return Err(if detail.is_empty() {
+            format!("{check} observer exited {}", out.exit_code())
+        } else {
+            format!("{check} observer exited {}: {detail}", out.exit_code())
+        });
     }
-    let trimmed = out.stdout().trim();
+    parse_check_command_stdout(check, out.stdout())
+}
+
+fn parse_check_command_stdout(check: &str, stdout: &str) -> Result<ObserverAnswer, String> {
+    let trimmed = stdout.trim();
     if trimmed.is_empty() {
-        return Ok(None);
+        return Ok(ObserverAnswer::pending());
     }
-    let parsed = parse_exact_json(trimmed)
-        .map_err(|e| format!("CHECK_ERROR: invalid observer JSON for {check}: {e}"))?;
-    match parsed.get("ok") {
-        Some(ExactJson::Bool(ok)) => Ok(Some(*ok)),
-        Some(ExactJson::Null) | None => Ok(None),
-        Some(_) => Err(format!(
-            "CHECK_ERROR: observer reply ok must be boolean or null for {check}"
-        )),
+    let parsed =
+        parse_exact_json(trimmed).map_err(|e| format!("invalid observer JSON for {check}: {e}"))?;
+    if parsed.get("ok").is_none()
+        && parsed.get("unobservable").is_none()
+        && parsed.get("evidence").is_none()
+    {
+        return Ok(ObserverAnswer::pending());
     }
+    parse_observer_answer(&parsed.to_value())
+        .map_err(|e| format!("invalid observer reply for {check}: {e}"))
 }
 
 enum SeatPassError {
@@ -185,6 +197,7 @@ struct PendingStuckNotice {
     seat_role: String,
     cases: Vec<String>,
     reason: StuckReason,
+    scoped_reason: Option<StuckReason>,
     last_reply: Option<String>,
 }
 
@@ -196,6 +209,7 @@ impl PendingStuckNotice {
             seat_role,
             cases: token.cases().to_vec(),
             reason: token.reason().clone(),
+            scoped_reason: None,
             last_reply,
         }
     }
@@ -207,17 +221,25 @@ impl PendingStuckNotice {
             seat_role: legacy.role,
             cases: legacy.cases,
             reason: legacy.reason,
+            scoped_reason: None,
             last_reply: legacy.last_reply,
         }
     }
 
-    fn to_notice(&self, target: StuckTarget) -> StuckNotice {
+    fn to_notice(&self, target: StuckTarget, view: ViewKind) -> StuckNotice {
+        let reason = if view == ViewKind::All {
+            self.reason.clone()
+        } else {
+            self.scoped_reason
+                .clone()
+                .unwrap_or_else(|| self.reason.clone())
+        };
         StuckNotice {
             episode: self.episode.clone(),
             seat: self.seat.clone(),
             role: self.seat_role.clone(),
             cases: self.cases.clone(),
-            reason: self.reason.clone(),
+            reason,
             last_reply: self.last_reply.clone(),
             target,
         }
@@ -1157,6 +1179,81 @@ fn migrate_legacy_stuck_notices(
     Ok(())
 }
 
+fn gate_fault_episode(case_id: &CaseId, state: &str, check: &str, fault: &GateFault) -> String {
+    let material = format!("{state}|{}", fault.fingerprint_input());
+    let hash = sha256_hex(&material);
+    format!("gate:{case_id}:{check}:{}", short_digest(&hash))
+}
+
+fn active_gate_notices(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    faults: &GateFaultMap,
+) -> BTreeMap<String, PendingStuckNotice> {
+    let mut out = BTreeMap::new();
+    if faults.is_empty() {
+        return out;
+    }
+    let stuck = stranded_cases(engine, |c| faults.contains_key(&awaited_check_key(c)));
+    for (case, _) in stuck {
+        for item in engine.case_awaited_checks(case.id()) {
+            let Some(fault) = faults.get(&awaited_check_key(&item)) else {
+                continue;
+            };
+            let check = item.check().as_str();
+            let key = format!("gate:{}:{check}", case.id());
+            let episode = gate_fault_episode(case.id(), case.state().as_str(), check, fault);
+            out.entry(key.clone())
+                .or_insert_with(|| PendingStuckNotice {
+                    episode,
+                    seat: key,
+                    seat_role: String::from("gate"),
+                    cases: vec![case.id().as_str().to_owned()],
+                    reason: StuckReason::GateBroken {
+                        check: check.to_owned(),
+                        detail: fault.notice_detail(),
+                    },
+                    scoped_reason: Some(StuckReason::GateBroken {
+                        check: check.to_owned(),
+                        detail: fault.scoped_reason().to_owned(),
+                    }),
+                    last_reply: None,
+                });
+        }
+    }
+    out
+}
+
+pub(super) fn reconcile_gate_stuck_notices(
+    config: &HostConfig,
+    home: &InstallationHome,
+    (trail, err): (&mut OpenedTrail, &mut impl Write),
+    faults: &GateFaultMap,
+) -> Result<(), String> {
+    let active = active_gate_notices(&trail.engine, faults);
+    let existing = home.read_stuck_notices()?;
+    let stale: Vec<String> = existing
+        .iter()
+        .filter(|(k, notice)| {
+            k.starts_with("gate:")
+                && active
+                    .get(*k)
+                    .is_none_or(|cur| cur.episode != notice.episode)
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    home.clear_stuck_notices(&stale)?;
+    let pending: Vec<PendingStuckNotice> = active
+        .into_iter()
+        .filter(|(k, item)| {
+            existing
+                .get(k)
+                .is_none_or(|prev| prev.episode != item.episode)
+        })
+        .map(|(_, item)| item)
+        .collect();
+    flush_pending_stuck_notices(config, home, (trail, err), &pending)
+}
+
 fn flush_pending_stuck_notices(
     config: &HostConfig,
     home: &InstallationHome,
@@ -1188,7 +1285,13 @@ fn try_deliver_notice_to_role(
     let Some(case_id) = find_escalation_case(&trail.engine, &role_name, open_cases) else {
         return Ok(None);
     };
-    let notice = item.to_notice(StuckTarget::Role { role });
+    let view = config
+        .spec
+        .cases()
+        .roles()
+        .get(&role_name)
+        .map_or(ViewKind::Blind, |r| r.kind());
+    let notice = item.to_notice(StuckTarget::Role { role }, view);
     if deliver_notice_message(
         (config, home),
         (trail, err),

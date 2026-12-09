@@ -80,6 +80,67 @@ pub(super) struct Unobservable {
 
 pub(super) type UnobservableMap = BTreeMap<String, Unobservable>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum GateFault {
+    Unobservable(Unobservable),
+    Error(ErrorRecord),
+}
+
+impl GateFault {
+    pub(super) fn host_reason(&self) -> String {
+        match self {
+            Self::Unobservable(u) => u.why.clone(),
+            Self::Error(e) => {
+                let prefix = format!("{}: ", e.code);
+                let msg = e.message.strip_prefix(&prefix).unwrap_or(&e.message).trim();
+                if msg.is_empty() {
+                    e.code.clone()
+                } else {
+                    format!("{}: {msg}", e.code)
+                }
+            }
+        }
+    }
+
+    pub(super) const fn scoped_reason(&self) -> &str {
+        match self {
+            Self::Unobservable(_) => "unobservable",
+            Self::Error(e) => e.code.as_str(),
+        }
+    }
+
+    pub(super) fn notice_detail(&self) -> String {
+        self.host_reason()
+            .replace(['\n', '\r'], " ")
+            .chars()
+            .take(400)
+            .collect()
+    }
+
+    pub(super) fn fingerprint_input(&self) -> String {
+        match self {
+            Self::Unobservable(u) => format!("unobservable|{}", u.why),
+            Self::Error(e) => format!("error|{}|{}", e.code, e.message),
+        }
+    }
+}
+
+pub(super) type GateFaultMap = BTreeMap<String, GateFault>;
+
+pub(super) fn combine_gate_faults(
+    unobservable: &UnobservableMap,
+    errors: &BTreeMap<String, ErrorRecord>,
+) -> GateFaultMap {
+    let mut faults = GateFaultMap::new();
+    for (key, item) in unobservable {
+        faults.insert(key.clone(), GateFault::Unobservable(item.clone()));
+    }
+    for (key, item) in errors {
+        faults.insert(key.clone(), GateFault::Error(item.clone()));
+    }
+    faults
+}
+
 pub(super) type CasePins = BTreeMap<String, String>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -658,6 +719,20 @@ impl InstallationHome {
         Ok(loaded.legacy)
     }
 
+    pub(super) fn read_stuck_notices(&self) -> Result<BTreeMap<String, StuckNotice>, String> {
+        let loaded = self.load_stuck_notices()?;
+        if loaded.dropped_invalid {
+            self.write_state_map(STUCK_NOTICES, &loaded.raw)?;
+        }
+        let mut out = BTreeMap::new();
+        for (key, val) in loaded.raw {
+            if let Ok(notice) = serde_json::from_value::<StuckNotice>(val) {
+                out.insert(key, notice);
+            }
+        }
+        Ok(out)
+    }
+
     pub(super) fn record_stuck_notice(&self, notice: &StuckNotice) -> Result<(), String> {
         let mut loaded = self.load_stuck_notices()?;
         let val = serde_json::to_value(notice).map_err(|e| e.to_string())?;
@@ -666,8 +741,20 @@ impl InstallationHome {
     }
 
     pub(super) fn clear_stuck_notice(&self, seat: &str) -> Result<(), String> {
+        self.clear_stuck_notices(&[seat.to_owned()])
+    }
+
+    pub(super) fn clear_stuck_notices(&self, keys: &[String]) -> Result<(), String> {
+        if keys.is_empty() {
+            return Ok(());
+        }
         let mut loaded = self.load_stuck_notices()?;
-        let removed = loaded.raw.remove(seat).is_some();
+        let mut removed = false;
+        for key in keys {
+            if loaded.raw.remove(key).is_some() {
+                removed = true;
+            }
+        }
         if removed || loaded.dropped_invalid {
             self.write_state_map(STUCK_NOTICES, &loaded.raw)?;
         }
@@ -837,6 +924,22 @@ impl InstallationHome {
             ));
             BTreeMap::new()
         })
+    }
+
+    pub(super) fn read_check_errors(&self, err: &mut impl Write) -> BTreeMap<String, ErrorRecord> {
+        self.read_state_map(CHECK_ERRORS).unwrap_or_else(|e| {
+            drop(writeln!(
+                err,
+                "NOTE: {CHECK_ERRORS} is unreadable and read as empty ({e})"
+            ));
+            BTreeMap::new()
+        })
+    }
+
+    pub(super) fn read_gate_faults(&self, err: &mut impl Write) -> GateFaultMap {
+        let unobs = self.read_unobservable(err);
+        let errors = self.read_check_errors(err);
+        combine_gate_faults(&unobs, &errors)
     }
 
     pub(super) fn read_case_pins(&self, err: &mut impl Write) -> CasePins {

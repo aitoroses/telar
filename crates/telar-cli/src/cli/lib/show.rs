@@ -5,7 +5,7 @@ use super::draft::{
     OpenedTrail, TrailMode, close_plugins, engine_err, open_home_trail, open_seat_trail,
     open_trail_from,
 };
-use super::home::{CliEnv, InstallationHome, UnobservableMap, awaited_check_key};
+use super::home::{CliEnv, GateFaultMap, InstallationHome, awaited_check_key};
 use super::host_runner::verified_stuck_notice_replies;
 use super::plugins::InstallationSource;
 use super::query::{SectionTarget, cache_for, evaluate_sections, open_readonly_store};
@@ -559,29 +559,31 @@ pub(super) enum StuckDetail {
     Scoped,
 }
 
-pub(super) fn stuck_cases(engine: &TrailEngine, unobservable: &UnobservableMap) -> Vec<StuckCase> {
-    stuck_cases_with_detail(engine, unobservable, StuckDetail::Host)
+pub(super) fn stuck_cases(engine: &TrailEngine, faults: &GateFaultMap) -> Vec<StuckCase> {
+    stuck_cases_with_detail(engine, faults, StuckDetail::Host)
 }
 
 pub(super) fn stuck_cases_with_detail(
     engine: &TrailEngine,
-    unobservable: &UnobservableMap,
+    faults: &GateFaultMap,
     detail: StuckDetail,
 ) -> Vec<StuckCase> {
-    let why = |c: &AwaitedCheck| unobservable.get(&awaited_check_key(c));
-    let stuck = stranded_cases(engine, |c| why(c).is_some()).into_iter();
+    let fault = |c: &AwaitedCheck| faults.get(&awaited_check_key(c));
+    let stuck = stranded_cases(engine, |c| fault(c).is_some()).into_iter();
     stuck
         .map(|(case, spent)| {
             let checks = engine.case_awaited_checks(case.id());
             let mut waits: Vec<String> = (checks.iter())
                 .filter_map(|c| {
                     let check = c.check().as_str();
-                    why(c).map(|u| match detail {
+                    fault(c).map(|f| match detail {
                         StuckDetail::Host => {
                             let args = data_map_to_value(c.args());
-                            format!("waits on {check} {args}: {}", u.why)
+                            format!("gate broken ({check} {args}): {}", f.host_reason())
                         }
-                        StuckDetail::Scoped => format!("waits on {check} (unobservable)"),
+                        StuckDetail::Scoped => {
+                            format!("gate broken ({check}): {}", f.scoped_reason())
+                        }
                     })
                 })
                 .collect();
@@ -599,10 +601,10 @@ pub(super) fn stuck_cases_with_detail(
 
 pub(super) fn stranded_map_with_detail(
     engine: &TrailEngine,
-    unobservable: &UnobservableMap,
+    faults: &GateFaultMap,
     detail: StuckDetail,
 ) -> BTreeMap<CaseId, String> {
-    stuck_cases_with_detail(engine, unobservable, detail)
+    stuck_cases_with_detail(engine, faults, detail)
         .into_iter()
         .map(|s| {
             let why = if s.waits.is_empty() {
@@ -628,8 +630,8 @@ pub(super) fn stranded_map_for_home(
     let Ok(opened) = open_trail_from(&path, TrailMode::Inspect, InstallationSource::None) else {
         return BTreeMap::new();
     };
-    let unobs_map = home.read_unobservable(&mut io::sink());
-    let map = stranded_map_with_detail(&opened.engine, &unobs_map, detail);
+    let faults = home.read_gate_faults(&mut io::sink());
+    let map = stranded_map_with_detail(&opened.engine, &faults, detail);
     drop(close_plugins(&opened.plugins, &mut io::sink()));
     map
 }

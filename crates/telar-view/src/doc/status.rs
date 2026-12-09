@@ -70,6 +70,7 @@ impl StatusDoc {
         "closed",
         "cancelled",
         "next:",
+        "[gate broken]",
     ];
 }
 

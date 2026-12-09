@@ -830,7 +830,7 @@ fn render_waiting_group(
         items.len().min(WAITING_COMPACT_LIMIT)
     };
     for &(idx, item) in items.iter().take(limit) {
-        lines.push(vec![
+        let mut spans = vec![
             Span::gap(2),
             sourced(item.case.clone(), Style::Id, format!("/waiting/{idx}/case")),
             Span::gap(2),
@@ -840,12 +840,16 @@ fn render_waiting_group(
                 format!("/waiting/{idx}/title"),
             ),
             Span::gap(2),
-            sourced(
-                format_compact_meta(&item.missing, mode),
-                Style::Dim,
-                format!("/waiting/{idx}/missing"),
-            ),
-        ]);
+        ];
+        if item.stuck && item.missing.starts_with("gate broken") {
+            spans.extend([Span::label("[gate broken]"), Span::gap(1)]);
+        }
+        spans.push(sourced(
+            format_compact_meta(&item.missing, mode),
+            Style::Dim,
+            format!("/waiting/{idx}/missing"),
+        ));
+        lines.push(spans);
     }
     if items.len() > limit {
         let omitted = items.len().saturating_sub(limit);

@@ -5,8 +5,9 @@ use super::case_view::{emit, layout, now};
 use super::context::{Context, authorize_cross_instance};
 use super::draft::{TrailMode, close_plugins, open_trail_from};
 use super::home::{
-    CHECK_ERRORS, CliEnv, ErrorRecord, HostLastError, InstallationHome, LastPassRecord, PauseState,
-    RegisteredEntry, RegisteredInstance, SEAT_KEY_ERRORS, awaited_check_key, seat_key_error_key,
+    CHECK_ERRORS, CliEnv, ErrorRecord, GateFaultMap, HostLastError, InstallationHome,
+    LastPassRecord, PauseState, RegisteredEntry, RegisteredInstance, SEAT_KEY_ERRORS,
+    awaited_check_key, combine_gate_faults, seat_key_error_key,
 };
 use super::installation::locked_hashes;
 use super::plugins::InstallationSource;
@@ -571,7 +572,8 @@ fn inspect_engine(
         .read_turns(&active_ids)
         .map_err(|msg| status_err("STATE_ERROR", msg))?;
     let replies = read_active_replies(home, &active_ids);
-    let stranded = stranded_map(engine, &unobs_map);
+    let faults = combine_gate_faults(&unobs_map, &check_err_map);
+    let stranded = stranded_map(engine, &faults);
     let cases = collect_cases(engine, &home.name, (&turns, &replies, &stranded));
     let has_waiting_work = !cases.is_empty()
         || !engine.awaited_checks().is_empty()
@@ -627,11 +629,8 @@ fn accumulate_since(
     Ok(())
 }
 
-fn stranded_map(
-    engine: &TrailEngine,
-    unobservable: &super::home::UnobservableMap,
-) -> BTreeMap<CaseId, String> {
-    stranded_map_with_detail(engine, unobservable, StuckDetail::Host)
+fn stranded_map(engine: &TrailEngine, faults: &GateFaultMap) -> BTreeMap<CaseId, String> {
+    stranded_map_with_detail(engine, faults, StuckDetail::Host)
 }
 
 type CaseMaps<'a> = (

@@ -305,7 +305,7 @@ fn resolve_explicit_secret(
 }
 
 fn check_github_auth_status(state: GithubAuthState, status: u16) -> Result<(), Refusal> {
-    if state == GithubAuthState::Anonymous && matches!(status, 401 | 404) {
+    if state == GithubAuthState::Anonymous && matches!(status, 401 | 403 | 404) {
         return Err(github_auth_missing(status));
     }
     Ok(())
@@ -704,8 +704,8 @@ mod tests {
     }
 
     #[test]
-    fn github_auth_missing_triggers_only_on_anonymous_401_or_404() {
-        for status in [401, 404] {
+    fn github_auth_missing_triggers_only_on_anonymous_401_403_or_404() {
+        for status in [401, 403, 404] {
             let err = check_github_auth_status(GithubAuthState::Anonymous, status).unwrap_err();
             assert_eq!(err.code(), "GITHUB_AUTH_MISSING");
             assert_eq!(err.fix(), "run `gh auth login`, or set GH_TOKEN");

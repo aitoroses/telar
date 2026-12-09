@@ -92,6 +92,9 @@ expect fail "release-pr.yml steps.merge omits pr-title status posting" 'release-
 expect fail "release-pr.yml steps.merge omits pr-title failure status" 'release-pr.yml:(.jobs.release.steps[] | select(.id == "merge")).run |= sub("state=failure"; "state=skipped")' 'post fail-closed pr-title commit status'
 expect fail "release-pr.yml steps.merge omits fresh title re-read" 'release-pr.yml:(.jobs.release.steps[] | select(.id == "merge")).run |= sub("--json headRefOid,title"; "--json headRefOid")' 're-read headRefOid and title'
 expect fail "release-pr.yml downgrades statuses to read" 'release-pr.yml:.jobs.release.permissions.statuses = "read"' 'post fail-closed pr-title commit status'
+expect fail "ci.yml check-guild compat step omits timeout-minutes" 'ci.yml:del((.jobs["check-guild"].steps[] | select(.id == "compat"))["timeout-minutes"])' 'set step timeout-minutes strictly below job timeout-minutes 10'
+expect fail "ci.yml check-guild compat step timeout equals job timeout" 'ci.yml:(.jobs["check-guild"].steps[] | select(.id == "compat"))["timeout-minutes"] = 10' 'set step timeout-minutes strictly below job timeout-minutes 10'
+expect fail "ci.yml check-guild compat step timeout exceeds job timeout" 'ci.yml:(.jobs["check-guild"].steps[] | select(.id == "compat"))["timeout-minutes"] = 11' 'set step timeout-minutes strictly below job timeout-minutes 10'
 expect pass "a PR under auto/ with its ci.yml dispatch" "release-pr.yml:$(printf "$pr_step" 'gh pr create --head auto/x; gh workflow run ci.yml --ref auto/x')"
 
 guild_work="$work/guild-like"

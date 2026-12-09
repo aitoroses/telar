@@ -466,43 +466,55 @@ fn render_stuck_group(items: &[StatusStuckDoc], lines: &mut Vec<Line>) {
     }
     lines.push(vec![Span::label("stuck")]);
     for (idx, item) in items.iter().enumerate() {
-        let base = format!("/stuck/{idx}");
-        let mut spans = vec![Span::gap(2)];
-        push_case_id_spans(item.instance.as_deref(), &item.case, &base, &mut spans);
-        spans.extend([
-            Span::gap(2),
-            sourced(item.title.clone(), Style::Plain, format!("{base}/title")),
-            Span::gap(2),
-            sourced(item.state.clone(), Style::State, format!("{base}/state")),
-        ]);
-        if let Some(role) = &item.role {
-            spans.extend([
-                Span::gap(1),
-                Span::label("·"),
-                Span::gap(1),
-                sourced(role.clone(), Style::Plain, format!("{base}/role")),
-            ]);
-        }
-        spans.extend([
-            Span::gap(1),
-            Span::label("·"),
-            Span::gap(1),
-            sourced(item.reason.clone(), Style::Plain, format!("{base}/reason")),
-            Span::gap(1),
-            Span::label("·"),
-            Span::gap(1),
-            sourced(duration(item.age_ms), Style::Dim, format!("{base}/ageMs")),
-        ]);
-        lines.push(spans);
+        lines.push(stuck_row_spans(idx, item));
         if let Some(reply) = &item.last_reply {
             lines.push(vec![
                 Span::gap(4),
                 Span::label("last reply:"),
                 Span::gap(1),
-                sourced(reply.clone(), Style::Dim, format!("{base}/lastReply")),
+                sourced(reply.clone(), Style::Dim, format!("/stuck/{idx}/lastReply")),
             ]);
         }
     }
+}
+
+fn stuck_row_spans(idx: usize, item: &StatusStuckDoc) -> Line {
+    let base = format!("/stuck/{idx}");
+    let mut spans = vec![Span::gap(2)];
+    push_case_id_spans(item.instance.as_deref(), &item.case, &base, &mut spans);
+    spans.extend([
+        Span::gap(2),
+        sourced(item.title.clone(), Style::Plain, format!("{base}/title")),
+        Span::gap(2),
+        sourced(item.state.clone(), Style::State, format!("{base}/state")),
+    ]);
+    if let Some(role) = &item.role {
+        spans.extend([
+            Span::gap(1),
+            Span::label("·"),
+            Span::gap(1),
+            sourced(role.clone(), Style::Plain, format!("{base}/role")),
+        ]);
+    }
+    if item.reason.starts_with("gate broken") {
+        spans.extend([
+            Span::gap(1),
+            Span::label("·"),
+            Span::gap(1),
+            Span::label("[gate broken]"),
+        ]);
+    }
+    spans.extend([
+        Span::gap(1),
+        Span::label("·"),
+        Span::gap(1),
+        sourced(item.reason.clone(), Style::Plain, format!("{base}/reason")),
+        Span::gap(1),
+        Span::label("·"),
+        Span::gap(1),
+        sourced(duration(item.age_ms), Style::Dim, format!("{base}/ageMs")),
+    ]);
+    spans
 }
 
 fn render_waiting_group(items: &[StatusWaitingDoc], lines: &mut Vec<Line>) {

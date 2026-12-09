@@ -1,4 +1,4 @@
-use super::{HostStdError, StuckNotice, WakeKind, short_digest};
+use super::{HostStdError, StuckNotice, StuckReason, WakeKind, short_digest};
 
 pub const TELAR_SEAT_ENV: &str = "TELAR_SEAT";
 
@@ -110,12 +110,20 @@ pub fn stuck_notice_rendered(notice: &StuckNotice) -> String {
     } else {
         notice.cases.join(", ")
     };
-    format!(
-        "telar stuck notice: case {cases} ({} on {}) is stuck: {}.",
-        notice.role,
-        notice.seat,
-        notice.reason.summary()
-    )
+    match &notice.reason {
+        StuckReason::GateBroken { .. } => {
+            format!(
+                "telar stuck notice: case {cases} is stuck: {}.",
+                notice.reason.summary()
+            )
+        }
+        StuckReason::EndedIdleWithoutActing | StuckReason::WakeFailed(_) => format!(
+            "telar stuck notice: case {cases} ({} on {}) is stuck: {}.",
+            notice.role,
+            notice.seat,
+            notice.reason.summary()
+        ),
+    }
 }
 
 #[cfg(test)]

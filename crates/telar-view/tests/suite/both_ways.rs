@@ -828,6 +828,7 @@ mod tests {
                 visible: None,
                 viewer_seat: None,
                 stuck: None,
+                gate_broken: None,
                 vocab: InstanceVocab::default(),
             }],
             scope: CasesScope::Single,
@@ -1098,6 +1099,7 @@ mod tests {
                     visible: None,
                     viewer_seat: None,
                     stuck: None,
+                    gate_broken: None,
                     vocab: InstanceVocab::default(),
                 },
                 InstanceCases {
@@ -1106,6 +1108,7 @@ mod tests {
                     visible: None,
                     viewer_seat: None,
                     stuck: None,
+                    gate_broken: None,
                     vocab: InstanceVocab::default(),
                 },
             ],
@@ -2760,7 +2763,7 @@ mod tests {
         let mut stranded_row = waiting_row(
             "c-000001",
             "Stranded",
-            "waits on github.merged (unobservable)",
+            "gate broken (github.merged): no pull request",
         );
         stranded_row.stuck = true;
         sdoc.waiting = vec![
@@ -2776,7 +2779,9 @@ mod tests {
             verify_show_both_ways(&sdoc, &lines, &lay, mode).unwrap();
             let text = render::plain(&lines);
             assert!(
-                text.contains("stuck\n  c-000001  Stranded  waits on github.merged (unobservable)"),
+                text.contains(
+                    "stuck\n  c-000001  Stranded  [gate broken] gate broken (github.merged): no pull request"
+                ),
                 "{text}"
             );
             assert!(text.contains("waiting (do nothing; you will be woken)\n  c-000002  Waiting  waiting on check ci.green"), "{text}");

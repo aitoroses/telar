@@ -469,6 +469,7 @@ fn render_stuck_status(w: &mut Writer<'_>, label: &str) {
         .doc
         .pointer("/status/thread")
         .is_some_and(|v| !v.is_null());
+    let reason = w.doc.pointer("/status/reason").and_then(Value::as_str);
     let mut spans = vec![Span::label(if has_role || has_seat || has_thread {
         "stuck on"
     } else {
@@ -478,23 +479,12 @@ fn render_stuck_status(w: &mut Writer<'_>, label: &str) {
         spans.push(w.value("/status/role", Style::Plain));
     }
     if has_seat || has_thread {
-        spans.push(Span::label("("));
-        if has_seat {
-            spans.push(w.value("/status/seat", Style::Id));
-        }
-        if has_seat && has_thread {
-            spans.push(Span::label(","));
-        }
-        if has_thread {
-            spans.push(Span::label("thread"));
-            spans.push(w.value("/status/thread", Style::Id));
-        }
-        spans.push(Span::label(")"));
+        append_stuck_seat_thread(w, &mut spans);
     }
-    if w.doc
-        .pointer("/status/reason")
-        .is_some_and(|v| !v.is_null())
-    {
+    if reason.is_some_and(|r| r.starts_with("gate broken")) {
+        spans.push(Span::label("[gate broken]"));
+    }
+    if reason.is_some() {
         spans.push(Span::label(":"));
         spans.push(w.value("/status/reason", Style::Plain));
     }
@@ -512,6 +502,26 @@ fn render_stuck_status(w: &mut Writer<'_>, label: &str) {
             ],
         );
     }
+}
+
+fn append_stuck_seat_thread(w: &Writer<'_>, spans: &mut Line) {
+    let has_seat = w.doc.pointer("/status/seat").is_some_and(|v| !v.is_null());
+    let has_thread = w
+        .doc
+        .pointer("/status/thread")
+        .is_some_and(|v| !v.is_null());
+    spans.push(Span::label("("));
+    if has_seat {
+        spans.push(w.value("/status/seat", Style::Id));
+    }
+    if has_seat && has_thread {
+        spans.push(Span::label(","));
+    }
+    if has_thread {
+        spans.push(Span::label("thread"));
+        spans.push(w.value("/status/thread", Style::Id));
+    }
+    spans.push(Span::label(")"));
 }
 
 pub(super) fn is_http_url(url: &str) -> bool {

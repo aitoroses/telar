@@ -60,6 +60,7 @@ impl CaseDoc {
         "data",
         "stuck",
         "stuck on",
+        "[gate broken]",
         "thread",
         "last reply",
         "none",

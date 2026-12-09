@@ -84,6 +84,7 @@ impl ShowDoc {
         "more optional steps:",
         "more stuck cases:",
         "more waiting cases:",
+        "[gate broken]",
     ];
 }
 

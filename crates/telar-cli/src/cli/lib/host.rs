@@ -9,14 +9,14 @@ use super::draft::{
 };
 use super::exe_watch::ExeWatch;
 use super::home::{
-    CHECK_ERRORS, CHECK_UNOBSERVABLE, CliEnv, ErrorRecord, HOST_LOCK, InstallationHome,
-    SEAT_KEY_ERRORS, Unobservable, awaited_check_key, files_for_dir, seat_key_error_key,
-    try_lock_host_with_retry,
+    CHECK_ERRORS, CHECK_UNOBSERVABLE, CliEnv, ErrorRecord, GateFaultMap, HOST_LOCK,
+    InstallationHome, SEAT_KEY_ERRORS, Unobservable, awaited_check_key, combine_gate_faults,
+    files_for_dir, seat_key_error_key, try_lock_host_with_retry,
 };
 use super::host_openings::open_initial_cases;
 use super::host_runner::{
     ActiveSeatInfo, RoutePolicy, build_seat_work, end_and_settle_seats, observe_check_command,
-    run_seat_turn_pass,
+    reconcile_gate_stuck_notices, run_seat_turn_pass,
 };
 use super::installation::{CONFIG, LOCK, read_module_in, verify_locked_imports};
 use super::observers::observe_in_installation;
@@ -346,11 +346,12 @@ fn prepare_pass_state(
     advance_live_clock(opened)?;
     open_initial_cases(opened, &config.initial_cases)?;
     poll_sources(opened, config, home, reports, err)?;
-    observe_awaited_checks(opened, config, home, err)?;
+    let faults = observe_awaited_checks(opened, config, home, err)?;
     let _ = execute_pending_actions(opened, config, home)?;
     bind_unseated_debts(opened, config, home, err)?;
-    let seats = collect_active_seat_info(&opened.engine, config);
     opened.commit()?;
+    reconcile_gate_stuck_notices(config, home, (opened, err), &faults)?;
+    let seats = collect_active_seat_info(&opened.engine, config);
     Ok(seats)
 }
 
@@ -370,7 +371,7 @@ fn observe_awaited_checks(
     config: &HostConfig,
     home: &InstallationHome,
     err: &mut impl Write,
-) -> Result<(), String> {
+) -> Result<GateFaultMap, String> {
     let awaited = opened.engine.awaited_checks();
     let now = opened.engine.clock_mut().now_utc_ms().as_i64();
     let previous = home.read_unobservable(err);
@@ -397,7 +398,8 @@ fn observe_awaited_checks(
         }
     }
     home.write_state_map(CHECK_UNOBSERVABLE, &unobservable)?;
-    home.write_state_map(CHECK_ERRORS, &errors)
+    home.write_state_map(CHECK_ERRORS, &errors)?;
+    Ok(combine_gate_faults(&unobservable, &errors))
 }
 
 fn write_observed(
@@ -444,7 +446,7 @@ impl CheckObservers<'_> {
             return Ok(ObserverAnswer::pending());
         };
         let args_val = data_map_to_value(item.args());
-        let ok = observe_check_command(
+        observe_check_command(
             cmd,
             item.check().as_str(),
             &args_val,
@@ -454,10 +456,6 @@ impl CheckObservers<'_> {
             code: String::from("CHECK_ERROR"),
             message: msg,
             fix: String::from("Fix the configured checks.command observer and retry."),
-        })?;
-        Ok(ObserverAnswer {
-            ok,
-            ..ObserverAnswer::pending()
         })
     }
 }

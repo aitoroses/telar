@@ -172,6 +172,7 @@ jobs:
           exit "$status"
       - id: compat
         name: Check latest guild installation against built telar
+        timeout-minutes: 8
         if: steps.affected.outputs.code == 'true'
         env:
           GH_TOKEN: ${{ github.token }}

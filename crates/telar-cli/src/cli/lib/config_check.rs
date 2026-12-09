@@ -395,7 +395,7 @@ fn check_trail_compatibility(
         Ok(None)
     };
     let observers = verify_open_case_observers(module, &opened);
-    let stuck = stuck_cases(&opened.engine, &home.read_unobservable(err));
+    let stuck = stuck_cases(&opened.engine, &home.read_gate_faults(err));
     let prepared = prepare_moves(&opened.engine, &opened.plugins, spec.cases());
     let refused = moved_check_refusals(module, &opened, (&prepared.moves, spec.cases()));
     drop(close_plugins(&opened.plugins, err));

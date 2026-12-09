@@ -79,6 +79,7 @@ pub struct InstanceCases<'a> {
     pub visible: Option<&'a BTreeSet<CaseId>>,
     pub viewer_seat: Option<&'a SeatId>,
     pub stuck: Option<&'a BTreeSet<CaseId>>,
+    pub gate_broken: Option<&'a BTreeSet<CaseId>>,
     pub vocab: InstanceVocab,
 }
 
@@ -684,9 +685,15 @@ fn make_row(
         let end = timing.and_then(|t| t.2.or(Some(t.3))).unwrap_or(now);
         end.as_i64().saturating_sub(opened.as_i64()).max(0)
     };
-    let waiting_on: BTreeSet<String> = waiting_debts(inst.world, snap.id())
+    let mut waiting_on: BTreeSet<String> = waiting_debts(inst.world, snap.id())
         .map(|d| d.role().as_str().to_owned())
         .collect();
+    if inst
+        .gate_broken
+        .is_some_and(|broken| broken.contains(snap.id()))
+    {
+        waiting_on.insert(String::from("[gate broken]"));
+    }
     CasesRow {
         instance: inst.instance.clone(),
         case: snap.id().as_str().to_owned(),
