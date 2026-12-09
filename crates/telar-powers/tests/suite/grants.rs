@@ -1,8 +1,9 @@
 #[cfg(test)]
 mod tests {
+    use core::time::Duration;
     use telar_core::world::{Grant, GrantError, GrantIssuer, PowerKind};
     use telar_powers::clock::ClockPower;
-    use telar_powers::files::FilesPower;
+    use telar_powers::files::{FilesError, FilesPower};
     use telar_powers::network::NetworkPower;
     use telar_powers::process::ProcessPower;
 
@@ -95,5 +96,29 @@ mod tests {
                 actual: process_kind,
             }
         );
+    }
+
+    #[test]
+    fn files_watch_enforces_root_containment_and_observes_sqlite_wal() {
+        let dir = telar_scratch::scratch("files-watch").unwrap();
+        let kind = PowerKind::Files {
+            root: dir.to_str().unwrap().to_owned(),
+        };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        let files = FilesPower::from_grant(grant).unwrap();
+
+        assert!(matches!(
+            files.watch("../escape.sqlite").unwrap_err(),
+            FilesError::PathEscape { .. }
+        ));
+        assert!(matches!(
+            files.watch("/etc/passwd").unwrap_err(),
+            FilesError::PathEscape { .. }
+        ));
+
+        let watcher = files.watch("trail.sqlite").unwrap();
+        files.write_string("trail.sqlite-wal", "wal-frame").unwrap();
+        let got = watcher.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(got.is_some(), "expected WAL write to wake watcher");
     }
 }

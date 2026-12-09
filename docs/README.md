@@ -5,6 +5,7 @@
 Pick your mode to reach working code without reading concepts first.
 
 - [Run an installation](quickstart/run-an-installation.md) — adopt a published installation, check its lock, and run a host pass.
+- [Drive telar](quickstart/drive-telar.md) — enable shell completion, inspect status and cases, watch live trail updates, and query declared views.
 - [Build an installation](quickstart/build-an-installation.md) — write a protocol and scenario on `telar/spec` and `telar/scenario`, run `telar test`, and build a bundle.
 - [Work as a seat](quickstart/work-as-a-seat.md) — inspect debts, read messages, draft an answer, check it, and submit it.
 

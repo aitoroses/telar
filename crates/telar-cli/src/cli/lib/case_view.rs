@@ -7,6 +7,10 @@ use super::query::{SectionTarget, cache_for, evaluate_sections, open_readonly_st
 use super::refusal::cli_refusal;
 use super::seat_identity::is_manual_holder;
 use super::show::{StuckDetail, stranded_reason_for_case};
+use super::watch::{
+    StateWatch, WatchFlow, WatchFrame, WatchMode, case_key, open_context_watcher, run_loop,
+    story_key,
+};
 use super::{default_evaluators, default_validators};
 use anstream::{AutoStream, ColorChoice};
 use anstyle::{AnsiColor, Style as Ansi};
@@ -32,7 +36,7 @@ use telar_view::build::{
 };
 use telar_view::doc::{CaseStatusDoc, SkippedInstance};
 use telar_view::layout::{Layout, Toggle};
-use telar_view::render::{self, FieldError, Line, Style};
+use telar_view::render::{self, FieldError, Line, Span, Style};
 
 const MAX_CANDIDATES: usize = 10;
 
@@ -54,6 +58,7 @@ pub(super) struct CaseCmd {
     pub(super) mode: CaseMode,
     pub(super) fields: Vec<String>,
     pub(super) pager: PagerMode,
+    pub(super) watch: WatchMode,
     pub(super) format: Format,
 }
 
@@ -104,11 +109,81 @@ pub(super) fn cmd_case<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let (inputs, now) = match resolve_case(&cmd.query, cmd.mode, cli_env) {
+    if cmd.watch == WatchMode::Watch {
+        return watch_case(cmd, cli_env, streams);
+    }
+    let resolved = match resolve_case(&cmd.query, cmd.mode, cli_env) {
         Ok(found) => found,
         Err(refusal) => return streams.refused(&refusal),
     };
-    emit_case(cmd, &inputs, now, &cli_env.terminal, streams)
+    emit_case(
+        cmd,
+        &resolved.inputs,
+        resolved.now,
+        &cli_env.terminal,
+        streams,
+    )
+}
+
+struct ResolvedCase {
+    inputs: CaseInputs,
+    now: TimestampMs,
+    phase: CasePhase,
+}
+
+fn watch_case<O: Write, E: Write>(
+    cmd: &CaseCmd,
+    cli_env: &CliEnv,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    let watcher = match open_context_watcher(cli_env, StateWatch::TrailAndState) {
+        Ok(watcher) => watcher,
+        Err(refusal) => return streams.refused(&refusal),
+    };
+    run_loop(watcher, cmd.format, &cli_env.terminal, streams, |_err| {
+        render_case_frame(cmd, cli_env)
+    })
+}
+
+fn render_case_frame(cmd: &CaseCmd, cli_env: &CliEnv) -> io::Result<Result<WatchFrame, Refusal>> {
+    let resolved = match resolve_case(&cmd.query, cmd.mode, cli_env) {
+        Ok(found) => found,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let lay = layout(&cli_env.terminal, resolved.now);
+    let (key, prep) = match cmd.mode {
+        CaseMode::Story(mode) => {
+            let doc = story(&resolved.inputs, mode);
+            let key = story_key(&doc)?;
+            let prep = prepare(&doc, &cmd.fields, cmd.format, || render::story(&doc, &lay))
+                .map_err(io::Error::other)?;
+            (key, prep)
+        }
+        CaseMode::Summary | CaseMode::Data => {
+            let dm = if cmd.mode == CaseMode::Data {
+                DataMode::WithData
+            } else {
+                DataMode::Summary
+            };
+            let doc = case_with_data(&resolved.inputs, dm);
+            let key = case_key(&doc)?;
+            let prep = prepare(&doc, &cmd.fields, cmd.format, || render::case(&doc, &lay))
+                .map_err(io::Error::other)?;
+            (key, prep)
+        }
+    };
+    let mut output = Vec::new();
+    match prep {
+        Err(err) => return Ok(Err(field_refusal(cmd, &err))),
+        Ok(Prepared::Json(text)) => writeln!(output, "{text}")?,
+        Ok(Prepared::Text(lines)) => emit(&lines, &cli_env.terminal, &mut output)?,
+    }
+    let flow = if matches!(resolved.phase, CasePhase::Closed | CasePhase::Cancelled) {
+        WatchFlow::Done
+    } else {
+        WatchFlow::Continue
+    };
+    Ok(Ok(WatchFrame { key, output, flow }))
 }
 
 pub(super) fn now() -> TimestampMs {
@@ -119,7 +194,7 @@ fn resolve_case(
     query: &[String],
     mode: CaseMode,
     cli_env: &CliEnv,
-) -> Result<(CaseInputs, TimestampMs), Refusal> {
+) -> Result<ResolvedCase, Refusal> {
     let now = now();
     let cache = cache_for(cli_env);
     match Context::resolve(cli_env) {
@@ -289,7 +364,7 @@ fn pick(
     query: &[String],
     opts: PickOpts,
     scope: ScopeKind,
-) -> Result<(CaseInputs, TimestampMs), Refusal> {
+) -> Result<ResolvedCase, Refusal> {
     let mut hits: Vec<Hit<'_>> = loaded
         .iter()
         .enumerate()
@@ -325,7 +400,7 @@ fn build_picked_inputs(
     snap: &CaseSnapshot,
     (now, mode, cache): PickOpts,
     scope_kind: ScopeKind,
-) -> Result<(CaseInputs, TimestampMs), Refusal> {
+) -> Result<ResolvedCase, Refusal> {
     let Some(item) = loaded.get(idx) else {
         return Err(not_found(&[], loaded, scope_kind));
     };
@@ -361,7 +436,11 @@ fn build_picked_inputs(
         let mut evaluated = evaluate_sections(&item.home, &principal, cache, now, &target)?;
         inputs.sections = evaluated.remove(snap.id()).unwrap_or_default();
     }
-    Ok((inputs, now))
+    Ok(ResolvedCase {
+        inputs,
+        now,
+        phase: snap.phase(),
+    })
 }
 
 type ViewerScope<'a> = (Option<&'a BTreeSet<CaseId>>, Option<&'a SeatId>);
@@ -817,15 +896,39 @@ pub(super) fn layout(terminal: &Terminal, now: TimestampMs) -> Layout {
 }
 
 pub(super) fn emit(lines: &[Line], terminal: &Terminal, out: &mut impl Write) -> io::Result<()> {
-    let mut stream = AutoStream::new(Vec::new(), terminal.color);
+    let mut buf = Vec::new();
     for line in lines {
         for span in line {
-            let style = ansi(span.style);
-            write!(stream, "{style}{}{style:#}", span.text)?;
+            emit_span(span, terminal, &mut buf)?;
         }
-        writeln!(stream)?;
+        buf.push(b'\n');
     }
-    out.write_all(&stream.into_inner())
+    out.write_all(&buf)
+}
+
+fn emit_span(span: &Span, terminal: &Terminal, out: &mut Vec<u8>) -> io::Result<()> {
+    let url = (terminal.links == Links::Osc8)
+        .then_some(span.link.as_deref())
+        .flatten()
+        .map(sanitize_osc8_url)
+        .filter(|clean| !clean.is_empty());
+    if let Some(ref clean) = url {
+        write!(out, "\x1b]8;;{clean}\x1b\\")?;
+    }
+    let mut styled = AutoStream::new(Vec::new(), terminal.color);
+    let style = ansi(span.style);
+    write!(styled, "{style}{}{style:#}", span.text)?;
+    out.extend_from_slice(&styled.into_inner());
+    if url.is_some() {
+        out.extend_from_slice(b"\x1b]8;;\x1b\\");
+    }
+    Ok(())
+}
+
+fn sanitize_osc8_url(url: &str) -> String {
+    url.chars()
+        .filter(|ch| !ch.is_control() && *ch != '\u{007f}')
+        .collect()
 }
 
 const fn ansi(style: Style) -> Ansi {
@@ -854,6 +957,7 @@ mod tests {
             mode: CaseMode::Story(StoryMode::All),
             fields: Vec::new(),
             pager: PagerMode::Auto,
+            watch: super::WatchMode::Once,
             format: Format::Text,
         }
     }
@@ -894,5 +998,33 @@ mod tests {
         let ok_code = emit_lines(&lines, &story_cmd(), &tty_with("true"), &mut ok_out).unwrap();
         assert_eq!(ok_code, ExitCode::SUCCESS);
         assert_eq!(ok_out, Vec::<u8>::new());
+    }
+
+    #[test]
+    fn emit_wraps_osc8_on_tty_preserves_under_no_color_and_sanitizes_control_chars() {
+        let linked = Span {
+            text: String::from("#491"),
+            style: super::Style::Id,
+            source: Some(String::from("/links/0/id")),
+            link: Some(String::from("https://github.com/a/b/pull/491\x1b\r\n")),
+        };
+        let lines = vec![vec![linked]];
+
+        let mut no_color_tty = tty_with("cat");
+        no_color_tty.links = Links::Osc8;
+        let mut out = Vec::new();
+        super::emit(&lines, &no_color_tty, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("\x1b]8;;https://github.com/a/b/pull/491\x1b\\#491\x1b]8;;\x1b\\"),
+            "{text:?}"
+        );
+        assert!(!text.contains("\x1b["), "NO_COLOR must strip SGR: {text:?}");
+
+        let mut plain_term = tty_with("cat");
+        plain_term.links = Links::Plain;
+        let mut plain_out = Vec::new();
+        super::emit(&lines, &plain_term, &mut plain_out).unwrap();
+        assert_eq!(String::from_utf8(plain_out).unwrap(), "#491\n");
     }
 }

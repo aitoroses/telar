@@ -1,17 +1,21 @@
 use super::Streams;
 use super::args::{Cli, Format, Verb};
 use super::case_view::{PagerMode, emit_paged, layout, now};
+use super::completion::{self, QueryArgCompleter};
 use super::configuration::installation_call_with;
 use super::context::{Context, authorize_cross_instance};
 use super::home::{
     CliEnv, InstallationHome, RegisteredEntry, RegisteredInstance, TRAIL_FILE, files_for_dir,
 };
-use super::installation::{CONFIG, verified_installation_in_with};
+use super::installation::{
+    CONFIG, verified_installation_in_with, verified_locked_installation_in_with,
+};
 use super::js_transport::JsTransport;
 use super::read_model::{Now, select_with_read_model};
 use super::refusal::{cli_refusal, render_refusal};
 use super::release::CachePolicy;
 use clap::Parser;
+use clap_complete::engine::{ArgValueCandidates, ArgValueCompleter};
 use core::mem;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -49,6 +53,7 @@ pub(super) struct QueryArgs {
         long,
         value_delimiter = ',',
         value_name = "FIELDS",
+        add = ArgValueCandidates::new(completion::query_fields),
         help = "Select columns to show"
     )]
     fields: Vec<String>,
@@ -66,9 +71,15 @@ pub(super) struct QueryArgs {
     json: bool,
     #[arg(long, action = clap::ArgAction::Count, help = "Do not run a pager")]
     no_pager: u8,
-    #[arg(help = "The view's name (omit to list declared views)")]
+    #[arg(
+        add = ArgValueCandidates::new(completion::views),
+        help = "The view's name (omit to list declared views)"
+    )]
     name: Option<String>,
-    #[arg(help = "The view's arguments")]
+    #[arg(
+        add = ArgValueCompleter::new(QueryArgCompleter),
+        help = "The view's arguments"
+    )]
     args: Vec<String>,
 }
 
@@ -780,6 +791,19 @@ fn load_views_in(dir: &Path, cache: CachePolicy) -> Result<Vec<ViewMeta>, Refusa
             "telar.config.ts imports no installation",
         )));
     };
+    let mut transport = JsTransport::open(&module, CallDeadline::default_call())
+        .map_err(|e| failed(e.to_string()))?;
+    admit_views_with_installation(&mut transport)
+}
+
+pub(super) fn load_views_for_completion_in(
+    dir: &Path,
+    cache: CachePolicy,
+) -> Result<Vec<ViewMeta>, Refusal> {
+    let Ok(Some((_, module))) = verified_locked_installation_in_with(dir, cache) else {
+        return load_views_in(dir, cache);
+    };
+    let failed = |message: String| failure(("QUERY_FAILED", message));
     let mut transport = JsTransport::open(&module, CallDeadline::default_call())
         .map_err(|e| failed(e.to_string()))?;
     admit_views_with_installation(&mut transport)

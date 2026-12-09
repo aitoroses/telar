@@ -7,6 +7,9 @@ use super::home::{CliEnv, InstallationHome};
 use super::plugins::InstallationSource;
 use super::refusal::cli_refusal;
 use super::show::stuck_cases;
+use super::watch::{
+    StateWatch, WatchFlow, WatchFrame, WatchMode, cases_key, open_context_watcher, run_loop,
+};
 use std::collections::BTreeSet;
 use std::io::{self, Write};
 use telar_core::case::Refusal;
@@ -25,6 +28,7 @@ pub(super) struct CasesCmd {
     pub(super) since_raw: Option<String>,
     pub(super) fields: Vec<String>,
     pub(super) wide: Toggle,
+    pub(super) watch: WatchMode,
     pub(super) format: Format,
 }
 
@@ -43,41 +47,62 @@ pub(super) fn from_verb(verb: Verb) -> Option<CasesCmd> {
         match_words,
         fields,
         wide,
+        watch,
         json,
     } = verb
     else {
         return None;
     };
     let toggle = |b| if b { Toggle::On } else { Toggle::Off };
-    let phase = match (closed, all) {
-        (true, _) => PhaseFilter::Closed,
-        (false, true) => PhaseFilter::All,
-        (false, false) => PhaseFilter::Open,
-    };
-    let layout = if flat {
-        ListLayout::Flat
-    } else {
-        ListLayout::Tree
-    };
-    Some(CasesCmd {
-        filter: CasesFilter {
-            phase,
-            since: None,
-            protocol,
-            state,
-            waiting_on,
-            under,
-            stuck: toggle(stuck),
-            limit,
-            layout,
-            match_words,
-            fields: fields.clone(),
+    let filter = CasesFilter {
+        phase: match (closed, all) {
+            (true, _) => PhaseFilter::Closed,
+            (false, true) => PhaseFilter::All,
+            (false, false) => PhaseFilter::Open,
         },
-        since_raw: since,
+        since: None,
+        protocol,
+        state,
+        waiting_on,
+        under,
+        stuck: toggle(stuck),
+        limit,
+        layout: if flat {
+            ListLayout::Flat
+        } else {
+            ListLayout::Tree
+        },
+        match_words,
+        fields: fields.clone(),
+    };
+    Some(finish_cases_cmd(
+        filter,
+        since,
         fields,
-        wide: toggle(wide),
+        toggle(wide),
+        (watch, json),
+    ))
+}
+
+const fn finish_cases_cmd(
+    filter: CasesFilter,
+    since_raw: Option<String>,
+    fields: Vec<String>,
+    wide: Toggle,
+    (watch, json): (bool, bool),
+) -> CasesCmd {
+    CasesCmd {
+        filter,
+        since_raw,
+        fields,
+        wide,
+        watch: if watch {
+            WatchMode::Watch
+        } else {
+            WatchMode::Once
+        },
         format: if json { Format::Json } else { Format::Text },
-    })
+    }
 }
 
 pub(super) fn cmd_cases<O: Write, E: Write>(
@@ -85,27 +110,103 @@ pub(super) fn cmd_cases<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
+    if cmd.watch == WatchMode::Watch {
+        return watch_cases(cmd, cli_env, streams);
+    }
     let now = now();
+    let doc = match build_cases_doc(cmd, now, cli_env, streams.err, NoticeMode::Print)? {
+        Ok(doc) => doc,
+        Err(refusal) => return streams.refused(&refusal),
+    };
+    emit_cases(cmd, &doc, now, cli_env, streams)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoticeMode {
+    Print,
+    Quiet,
+}
+
+fn watch_cases<O: Write, E: Write>(
+    cmd: &CasesCmd,
+    cli_env: &CliEnv,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    if let Some(raw) = cmd.since_raw.as_deref()
+        && parse_since(raw, now()).is_none()
+    {
+        return streams.refused(&invalid_since(raw));
+    }
+    let state = if cmd.filter.stuck == Toggle::On {
+        StateWatch::TrailAndState
+    } else {
+        StateWatch::TrailOnly
+    };
+    let watcher = match open_context_watcher(cli_env, state) {
+        Ok(watcher) => watcher,
+        Err(refusal) => return streams.refused(&refusal),
+    };
+    if Context::resolve(cli_env).is_err() {
+        print_multi_notice(cli_env, streams.err)?;
+    }
+    run_loop(watcher, cmd.format, &cli_env.terminal, streams, |err| {
+        render_cases_frame(cmd, cli_env, err)
+    })
+}
+
+fn render_cases_frame<E: Write>(
+    cmd: &CasesCmd,
+    cli_env: &CliEnv,
+    err: &mut E,
+) -> io::Result<Result<WatchFrame, Refusal>> {
+    let now = now();
+    let doc = match build_cases_doc(cmd, now, cli_env, err, NoticeMode::Quiet)? {
+        Ok(doc) => doc,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let key = cases_key(&doc)?;
+    let mut output = Vec::new();
+    match write_cases_bytes(cmd, &doc, now, cli_env, &mut output)? {
+        Ok(()) => Ok(Ok(WatchFrame {
+            key,
+            output,
+            flow: WatchFlow::Continue,
+        })),
+        Err(refusal) => Ok(Err(refusal)),
+    }
+}
+
+fn invalid_since(raw: &str) -> Refusal {
+    cli_refusal(
+        "INVALID_SINCE",
+        format!("invalid --since value {raw:?}"),
+        "Use a duration like 1h or 7d, or an ISO-8601 date like 2026-01-01.",
+    )
+}
+
+fn build_cases_doc<E: Write>(
+    cmd: &CasesCmd,
+    now: TimestampMs,
+    cli_env: &CliEnv,
+    err: &mut E,
+    notice: NoticeMode,
+) -> io::Result<Result<CasesDoc, Refusal>> {
     let mut filter = cmd.filter.clone();
     if let Some(raw) = cmd.since_raw.as_deref() {
         let Some(cutoff) = parse_since(raw, now) else {
-            return streams.refused(&cli_refusal(
-                "INVALID_SINCE",
-                format!("invalid --since value {raw:?}"),
-                "Use a duration like 1h or 7d, or an ISO-8601 date like 2026-01-01.",
-            ));
+            return Ok(Err(invalid_since(raw)));
         };
         filter.since = Some((cutoff, raw.to_owned()));
     }
-    let (loaded, skipped, scope) = match load_targets(cli_env, streams.err)? {
+    let (loaded, skipped, scope) = match load_targets(cli_env, err, notice)? {
         Ok(targets) => targets,
-        Err(refusal) => return streams.refused(&refusal),
+        Err(refusal) => return Ok(Err(refusal)),
     };
     let stuck_sets: Vec<Option<BTreeSet<CaseId>>> = loaded
         .iter()
         .map(|item| {
             (filter.stuck == Toggle::On)
-                .then(|| compute_stuck(&item.home, streams.err))
+                .then(|| compute_stuck(&item.home, err))
                 .flatten()
         })
         .collect();
@@ -127,11 +228,19 @@ pub(super) fn cmd_cases<O: Write, E: Write>(
         skipped,
         now,
     };
-    let doc = match cases(&inputs, &filter) {
-        Ok(doc) => doc,
-        Err(err) => return streams.refused(&cli_refusal(err.code, err.message, err.fix)),
-    };
-    emit_cases(cmd, &doc, now, cli_env, streams)
+    Ok(cases(&inputs, &filter).map_err(|e| cli_refusal(e.code, e.message, e.fix)))
+}
+
+fn print_multi_notice<E: Write>(cli_env: &CliEnv, err: &mut E) -> io::Result<()> {
+    if let Some(names) = unresolved_names(cli_env) {
+        writeln!(
+            err,
+            "no instance chosen; showing all {} ({}). Pick one with telar use <instance>.",
+            names.len(),
+            names.join(", ")
+        )?;
+    }
+    Ok(())
 }
 
 type LoadedTargets = (Vec<Loaded>, Vec<SkippedInstance>, CasesScope);
@@ -139,6 +248,7 @@ type LoadedTargets = (Vec<Loaded>, Vec<SkippedInstance>, CasesScope);
 fn load_targets<E: Write>(
     cli_env: &CliEnv,
     err: &mut E,
+    notice: NoticeMode,
 ) -> io::Result<Result<LoadedTargets, Refusal>> {
     match Context::resolve(cli_env) {
         Ok(ctx) => Ok(
@@ -149,13 +259,8 @@ fn load_targets<E: Write>(
                 && cli_env.explicit_instance.is_none()
                 && cli_env.telar_seat.is_none() =>
         {
-            if let Some(names) = unresolved_names(cli_env) {
-                writeln!(
-                    err,
-                    "no instance chosen; showing all {} ({}). Pick one with telar use <instance>.",
-                    names.len(),
-                    names.join(", ")
-                )?;
+            if notice == NoticeMode::Print {
+                print_multi_notice(cli_env, err)?;
             }
             match load_all_with_skipped(cli_env) {
                 Ok((loaded, skipped)) if !loaded.is_empty() || !skipped.is_empty() => {
@@ -188,25 +293,38 @@ fn emit_cases<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
+    match write_cases_bytes(cmd, doc, now, cli_env, streams.out)? {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(refusal) => streams.refused(&refusal),
+    }
+}
+
+fn write_cases_bytes<O: Write>(
+    cmd: &CasesCmd,
+    doc: &CasesDoc,
+    now: TimestampMs,
+    cli_env: &CliEnv,
+    out: &mut O,
+) -> io::Result<Result<(), Refusal>> {
     if cmd.format == Format::Json {
-        let out = if cmd.fields.is_empty() {
+        let text = if cmd.fields.is_empty() {
             render::json(doc).map_err(io::Error::other)?
         } else {
             match render::cases_json_fields(doc, &cmd.fields) {
                 Ok(text) => text,
-                Err(err) => return streams.refused(&field_refusal(&err)),
+                Err(err) => return Ok(Err(field_refusal(&err))),
             }
         };
-        writeln!(streams.out, "{out}")?;
-        return Ok(ExitCode::SUCCESS);
+        writeln!(out, "{text}")?;
+        return Ok(Ok(()));
     }
     let lay = layout(&cli_env.terminal, now);
     match render::cases(doc, &cmd.fields, cmd.wide, &lay) {
         Ok(lines) => {
-            emit(&lines, &cli_env.terminal, streams.out)?;
-            Ok(ExitCode::SUCCESS)
+            emit(&lines, &cli_env.terminal, out)?;
+            Ok(Ok(()))
         }
-        Err(err) => streams.refused(&field_refusal(&err)),
+        Err(err) => Ok(Err(field_refusal(&err))),
     }
 }
 

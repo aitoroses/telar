@@ -1,9 +1,11 @@
 use super::Streams;
+use super::completion;
 use super::draft::{OpenedTrail, close_plugins, engine_err};
 use super::home::CliEnv;
 use super::seat_identity::resolve_seat_context;
 use super::send::{Sender, open_as_sender, resolve_sender_seat};
 use clap::ArgAction;
+use clap_complete::engine::ArgValueCandidates;
 use std::io::{self, Write};
 use telar_core::protocol::{CaseId, CheckId, DataMap, NonEmptyString, parse_exact_json};
 use telar_core::trail::WaitTarget;
@@ -11,12 +13,16 @@ use telar_powers::process::ExitCode;
 
 #[derive(clap::Args)]
 pub(super) struct WaitArgs {
-    #[arg(help = "The open case to wait")]
+    #[arg(
+        add = ArgValueCandidates::new(completion::cases),
+        help = "The open case to wait"
+    )]
     case: String,
     #[arg(
         long = "on",
         value_name = "CASE",
         action = ArgAction::Append,
+        add = ArgValueCandidates::new(completion::cases),
         help = "Wait until this open case ends (repeatable)"
     )]
     on: Vec<String>,
@@ -38,10 +44,16 @@ pub(super) struct WaitArgs {
     #[arg(
         long,
         value_name = "SEAT",
+        add = ArgValueCandidates::new(completion::seats),
         help = "Wait as this seat when TELAR_SEAT is not set"
     )]
     seat: Option<String>,
-    #[arg(long = "as", value_name = "ROLE", help = "Wait as this manual role")]
+    #[arg(
+        long = "as",
+        value_name = "ROLE",
+        add = ArgValueCandidates::new(completion::roles),
+        help = "Wait as this manual role"
+    )]
     sender: Option<String>,
     #[arg(long, help = "Check the wait without recording it")]
     dry_run: bool,
@@ -49,19 +61,24 @@ pub(super) struct WaitArgs {
 
 #[derive(clap::Args)]
 pub(super) struct WithdrawArgs {
-    #[arg(help = "The open case to withdraw")]
+    #[arg(
+        add = ArgValueCandidates::new(completion::cases),
+        help = "The open case to withdraw"
+    )]
     case: String,
     #[arg(long, value_name = "TEXT", help = "Reason for withdrawing")]
     reason: Option<String>,
     #[arg(
         long,
         value_name = "SEAT",
+        add = ArgValueCandidates::new(completion::seats),
         help = "Withdraw as this seat when TELAR_SEAT is not set"
     )]
     seat: Option<String>,
     #[arg(
         long = "as",
         value_name = "ROLE",
+        add = ArgValueCandidates::new(completion::roles),
         help = "Withdraw as this manual role"
     )]
     sender: Option<String>,

@@ -1,4 +1,4 @@
-use super::lib::{FieldError, Line, Span, Style, ago, suggest};
+use super::lib::{FieldError, Line, Span, Style, ago, is_http_url, suggest};
 use crate::doc::{ColumnRole, ScalarColumnRole, ViewDoc, ViewMeta};
 use crate::layout::{Layout, Toggle};
 use jiff::{SignedDuration, Timestamp};
@@ -462,7 +462,7 @@ fn cell_line(ctx: &ViewTableCtx<'_>, row_idx: usize, row: &Map<String, Value>, c
     let text = format_role_value(role, val, ctx.layout.now, ctx.escape_cmd);
     let link = matches!(role, ColumnRole::Scalar(ScalarColumnRole::Link))
         && ctx.layout.links == Toggle::On
-        && val.is_string();
+        && val.as_str().is_some_and(is_http_url);
     let ptr = format!("/rows/{row_idx}/{}", escape_ptr(col));
     let mut spans = Vec::new();
     if matches!(role, ColumnRole::Scalar(ScalarColumnRole::Title)) {

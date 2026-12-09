@@ -1,4 +1,5 @@
 use super::build::BuildArgs;
+use super::completion;
 use super::draft::{SeatAnswerArgs, SeatAnswerMode};
 use super::explore::ExploreArgs;
 use super::query::QueryArgs;
@@ -8,6 +9,7 @@ use anstream::ColorChoice;
 use anstyle::{AnsiColor, Style};
 use clap::builder::{NonEmptyStringValueParser, Styles};
 use clap::{Parser, Subcommand, ValueEnum};
+use clap_complete::engine::ArgValueCandidates;
 use telar_core::protocol::FactId;
 
 const STYLES: Styles = Styles::styled()
@@ -34,6 +36,7 @@ pub(super) struct Cli {
         global = true,
         value_name = "INSTANCE",
         value_parser = NonEmptyStringValueParser::new(),
+        add = ArgValueCandidates::new(completion::instances),
         help = "Run the verb on this instance"
     )]
     pub(super) instance: Option<String>,
@@ -81,6 +84,13 @@ pub(super) enum Format {
     Json,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(super) enum CompletionShell {
+    Zsh,
+    Bash,
+    Fish,
+}
+
 #[derive(Subcommand)]
 pub(super) enum Verb {
     #[command(
@@ -96,7 +106,11 @@ pub(super) enum Verb {
         after_help = "Examples:\n  telar use guild\n  telar use telar"
     )]
     Use {
-        #[arg(value_name = "INSTANCE", help = "The instance to make active")]
+        #[arg(
+            value_name = "INSTANCE",
+            add = ArgValueCandidates::new(completion::instances),
+            help = "The instance to make active"
+        )]
         name: String,
     },
     #[command(
@@ -111,6 +125,7 @@ pub(super) enum Verb {
     Pause {
         #[arg(
             value_name = "INSTANCE",
+            add = ArgValueCandidates::new(completion::instances),
             help = "The instance to pause; the resolved one when left out"
         )]
         name: Option<String>,
@@ -122,6 +137,7 @@ pub(super) enum Verb {
     Resume {
         #[arg(
             value_name = "INSTANCE",
+            add = ArgValueCandidates::new(completion::instances),
             help = "The instance to resume; the resolved one when left out"
         )]
         name: Option<String>,
@@ -131,7 +147,11 @@ pub(super) enum Verb {
         after_help = "Examples:\n  telar retire guild\n  telar retire old-team"
     )]
     Retire {
-        #[arg(value_name = "INSTANCE", help = "The instance to retire")]
+        #[arg(
+            value_name = "INSTANCE",
+            add = ArgValueCandidates::new(completion::instances),
+            help = "The instance to retire"
+        )]
         name: String,
     },
     #[command(
@@ -177,6 +197,8 @@ pub(super) enum Verb {
             help = "Check host and case health and exit 1 if anything is stuck or failing"
         )]
         check: bool,
+        #[arg(long, help = "Redraw on trail changes (NDJSON with --json)")]
+        watch: bool,
         #[arg(long, help = "Print JSON")]
         json: bool,
     },
@@ -206,19 +228,31 @@ pub(super) enum Verb {
             help = "Since duration or ISO date"
         )]
         since: Option<String>,
-        #[arg(long, value_name = "PROTOCOL", help = "Filter by protocol")]
+        #[arg(
+            long,
+            value_name = "PROTOCOL",
+            add = ArgValueCandidates::new(completion::protocols),
+            help = "Filter by protocol"
+        )]
         protocol: Option<String>,
-        #[arg(long, value_name = "STATE", help = "Filter by state")]
+        #[arg(
+            long,
+            value_name = "STATE",
+            add = ArgValueCandidates::new(completion::states),
+            help = "Filter by state"
+        )]
         state: Option<String>,
         #[arg(
             long,
             value_name = "ROLE|SEAT|me",
+            add = ArgValueCandidates::new(completion::waiting_on),
             help = "Filter by waiting role, seat or me"
         )]
         waiting_on: Option<String>,
         #[arg(
             long,
             value_name = "CASE",
+            add = ArgValueCandidates::new(completion::cases),
             help = "Subtree under <id> or <instance>/<id>"
         )]
         under: Option<String>,
@@ -234,11 +268,14 @@ pub(super) enum Verb {
             long,
             value_delimiter = ',',
             value_name = "FIELDS",
+            add = ArgValueCandidates::new(completion::cases_fields),
             help = "Select fields"
         )]
         fields: Vec<String>,
         #[arg(long, help = "Do not drop columns or cut titles at terminal width")]
         wide: bool,
+        #[arg(long, help = "Redraw on trail changes (NDJSON with --json)")]
+        watch: bool,
         #[arg(long, help = "Print JSON")]
         json: bool,
     },
@@ -251,6 +288,7 @@ pub(super) enum Verb {
             required = true,
             num_args = 1..,
             value_name = "QUERY",
+            add = ArgValueCandidates::new(completion::cases),
             help = "Case id (<id> or <instance>/<id>) or title words"
         )]
         query: Vec<String>,
@@ -272,11 +310,17 @@ pub(super) enum Verb {
             long,
             value_delimiter = ',',
             value_name = "FIELDS",
+            add = ArgValueCandidates::new(completion::case_fields),
             help = "Select fields for text and JSON"
         )]
         fields: Vec<String>,
         #[arg(long, help = "Do not run a pager")]
         no_pager: bool,
+        #[arg(
+            long,
+            help = "Redraw on trail changes and exit 0 when the case ends (NDJSON with --json)"
+        )]
+        watch: bool,
         #[arg(long, help = "Print JSON")]
         json: bool,
     },
@@ -288,6 +332,7 @@ pub(super) enum Verb {
         #[arg(
             long,
             value_name = "SEAT",
+            add = ArgValueCandidates::new(completion::seats),
             help = "Show this seat when TELAR_SEAT is not set"
         )]
         seat: Option<String>,
@@ -295,6 +340,7 @@ pub(super) enum Verb {
             long,
             value_delimiter = ',',
             value_name = "FIELDS",
+            add = ArgValueCandidates::new(completion::show_fields),
             help = "Select fields for text and JSON"
         )]
         fields: Vec<String>,
@@ -302,6 +348,8 @@ pub(super) enum Verb {
         full: bool,
         #[arg(long, help = "Do not run a pager")]
         no_pager: bool,
+        #[arg(long, help = "Redraw on changes (NDJSON digest feed with --json)")]
+        watch: bool,
         #[arg(long, help = "Print JSON")]
         json: bool,
     },
@@ -315,6 +363,7 @@ pub(super) enum Verb {
         #[arg(
             long,
             value_name = "SEAT",
+            add = ArgValueCandidates::new(completion::seats),
             help = "Read as this seat when TELAR_SEAT is not set"
         )]
         seat: Option<String>,
@@ -367,11 +416,23 @@ pub(super) enum Verb {
         #[arg(help = "The release version")]
         version: String,
     },
+    #[command(
+        about = "Print a shell completion script for zsh, bash, or fish",
+        after_help = "Examples:\n  telar completion zsh\n  telar completion bash\n  telar completion fish"
+    )]
+    Completion {
+        #[arg(value_enum, help = "Target shell")]
+        shell: CompletionShell,
+    },
 }
 
 #[derive(clap::Args)]
 pub(super) struct AnswerArgs {
-    #[arg(value_name = "CASE-OR-MESSAGE", help = "The case or message to answer")]
+    #[arg(
+        value_name = "CASE-OR-MESSAGE",
+        add = ArgValueCandidates::new(completion::cases),
+        help = "The case or message to answer"
+    )]
     target: String,
     #[arg(help = "JSON file holding the answer, or - for stdin; without it, print the draft")]
     file: Option<String>,
@@ -380,6 +441,7 @@ pub(super) struct AnswerArgs {
     #[arg(
         long,
         value_name = "SEAT",
+        add = ArgValueCandidates::new(completion::seats),
         help = "Answer as this seat when TELAR_SEAT is not set"
     )]
     seat: Option<String>,

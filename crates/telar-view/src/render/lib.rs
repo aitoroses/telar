@@ -1,6 +1,6 @@
 use super::view as render_view;
 use crate::doc::{CaseDoc, StoryDoc};
-use crate::layout::Layout;
+use crate::layout::{Layout, Toggle};
 use core::mem;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -266,6 +266,7 @@ pub fn plain(lines: &[Line]) -> String {
 struct Writer<'a> {
     doc: &'a Value,
     now: TimestampMs,
+    links: Toggle,
     label: String,
     lines: Vec<Line>,
 }
@@ -320,6 +321,7 @@ pub fn case(doc: &CaseDoc, layout: &Layout) -> serde_json::Result<Vec<Line>> {
     let mut w = Writer {
         doc: &value,
         now: layout.now,
+        links: layout.links,
         label: String::new(),
         lines: Vec::new(),
     };
@@ -364,6 +366,7 @@ pub fn story(doc: &StoryDoc, layout: &Layout) -> serde_json::Result<Vec<Line>> {
     let w = Writer {
         doc: &value,
         now: layout.now,
+        links: layout.links,
         label: String::new(),
         lines: Vec::new(),
     };
@@ -511,6 +514,10 @@ fn render_stuck_status(w: &mut Writer<'_>, label: &str) {
     }
 }
 
+pub(super) fn is_http_url(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
 fn links(w: &mut Writer<'_>) {
     for index in 0..w.items("/links") {
         let at = |field: &str| format!("/links/{index}/{field}");
@@ -518,14 +525,31 @@ fn links(w: &mut Writer<'_>) {
             w.value(&at("check"), Style::Plain),
             w.value(&at("kind"), Style::Plain),
         ];
-        for field in ["id", "url"] {
-            if w.doc.pointer(&at(field)).is_some_and(|v| !v.is_null()) {
-                let mut span = w.value(&at(field), Style::Id);
-                span.link = (field == "url").then(|| span.text.clone());
-                spans.push(span);
-            }
+        let has_id = w.doc.pointer(&at("id")).is_some_and(|v| !v.is_null());
+        let target_url = w
+            .doc
+            .pointer(&at("url"))
+            .and_then(Value::as_str)
+            .filter(|u| is_http_url(u))
+            .map(ToOwned::to_owned);
+        if w.links == Toggle::On
+            && let Some(url) = target_url
+        {
+            let mut span = w.value(&at(if has_id { "id" } else { "url" }), Style::Id);
+            span.link = Some(url);
+            spans.push(span);
+        } else {
+            push_plain_link_fields(w, &at, &mut spans);
         }
         w.row("links", spans);
+    }
+}
+
+fn push_plain_link_fields(w: &Writer<'_>, at: &impl Fn(&str) -> String, spans: &mut Vec<Span>) {
+    for field in ["id", "url"] {
+        if w.doc.pointer(&at(field)).is_some_and(|v| !v.is_null()) {
+            spans.push(w.value(&at(field), Style::Id));
+        }
     }
 }
 
