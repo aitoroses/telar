@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.4.0](https://github.com/aitoroses/telar/compare/v3.3.0...v3.4.0) (2026-12-09)
+
+
+### Features
+
+* **core:** meet boundReached when marked or bound-blocked with answer-matched any() guard ([#471](https://github.com/aitoroses/telar/issues/471)) ([9e492c9](https://github.com/aitoroses/telar/commit/9e492c9e56e3f1f0124fe50fc536492ae4cdfe2d))
+
 ## [3.3.0](https://github.com/aitoroses/telar/compare/v3.2.0...v3.3.0) (2026-12-08)
 
 
