@@ -20,6 +20,7 @@ import {
   decodeQueryRows,
   defineInstallation,
   defineQuery,
+  defineView,
   fakeRead,
   type Query,
   type QueryArg,
@@ -152,9 +153,17 @@ describe("deprecated checkQuery keeps its pre-removal behavior", () => {
   });
 });
 
-const fixtureRoles = defineInstallation({ name: "legacy", queries: [factsOfKind] });
+const fixtureRoles = defineInstallation({
+  name: "legacy",
+  queries: [factsOfKind],
+  spec: ({ name }) => buildSpec(name),
+});
 
-function callPoint(inst: typeof fixtureRoles, point: string, args: unknown) {
+interface Callable {
+  call(frame: { type: "call"; id: string; point: string; args: unknown }): unknown;
+}
+
+function callPoint(inst: Callable, point: string, args: unknown) {
   return inst.call({ type: "call", id: "p", point, args });
 }
 
@@ -215,6 +224,27 @@ describe("deprecated Query API beside views", () => {
     ).toMatchObject({ type: "error", code: "ROW_DECODE_ERROR" });
   });
 
+  it("still refuses a View row field without a column role when read through Read.query", () => {
+    const unroled = defineView({
+      name: "unroled",
+      summary: "A view whose rows carry a field with no column role",
+      sql: "SELECT 'a' AS id, 1 AS n",
+      row: {
+        "~standard": {
+          version: 1,
+          vendor: "test",
+          validate: (value: unknown) => ({ value }),
+        },
+      },
+      columns: { id: "id" },
+      show: ["id"],
+    });
+    const read = fakeRead({ rows: { unroled: [{ id: "a", n: 1 }] } });
+    expect(() => read.query(unroled, {})).toThrow(
+      expect.objectContaining({ code: "MISSING_COLUMN_ROLE" }),
+    );
+  });
+
   it("keeps install:views to views only, so a legacy query never fails admission", () => {
     expect(callPoint(fixtureRoles, "install:views", {})).toMatchObject({
       type: "answer",
@@ -223,17 +253,30 @@ describe("deprecated Query API beside views", () => {
   });
 
   it("rejects a name declared twice among queries, and across views and queries", () => {
-    expect(() => defineInstallation({ name: "dup", queries: [factsOfKind, factsOfKind] })).toThrow(
-      QueryError,
-    );
+    expect(() =>
+      defineInstallation({
+        name: "dup",
+        queries: [factsOfKind, factsOfKind],
+        spec: ({ name }) => buildSpec(name),
+      }),
+    ).toThrow(QueryError);
     const view = { ...judgmentAccuracy, name: factsOfKind.name };
     expect(() =>
-      defineInstallation({ name: "dup", views: [view], queries: [factsOfKind] }),
+      defineInstallation({
+        name: "dup",
+        views: [view],
+        queries: [factsOfKind],
+        spec: ({ name }) => buildSpec(name),
+      }),
     ).toThrow();
   });
 
   it("accepts a std view where a query is expected, in queries and in read.query", () => {
-    const inst = defineInstallation({ name: "mixed", queries: [judgmentAccuracy, factsOfKind] });
+    const inst = defineInstallation({
+      name: "mixed",
+      queries: [judgmentAccuracy, factsOfKind],
+      spec: ({ name }) => buildSpec(name),
+    });
     expect(
       callPoint(inst, "install:query", { name: judgmentAccuracy.name, args: [] }),
     ).toMatchObject({ type: "answer", value: { ok: true } });
