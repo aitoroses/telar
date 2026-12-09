@@ -5,27 +5,32 @@ use super::home::{CliEnv, InstallationHome, Links, RegisteredEntry, Terminal};
 use super::host::mint_clock_power;
 use super::query::{SectionTarget, cache_for, evaluate_sections, open_readonly_store};
 use super::refusal::cli_refusal;
+use super::seat_identity::is_manual_holder;
+use super::show::{StuckDetail, stranded_reason_for_case};
 use super::{default_evaluators, default_validators};
 use anstream::{AutoStream, ColorChoice};
 use anstyle::{AnsiColor, Style as Ansi};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use telar_core::case::{
     CasePhase, CaseSnapshot, Refusal, ReplayError, ReplayedWorld, replay_from_store_with,
     replay_view_from_store_with,
 };
-use telar_core::protocol::{CaseId, CasesSpec, TypeSchema, TypeSchemaKind, is_valid_instance_name};
+use telar_core::protocol::{
+    CaseId, CasesSpec, NonEmptyString, RoleName, TypeSchema, TypeSchemaKind, is_valid_instance_name,
+};
 use telar_core::seat::{Principal, SeatId};
 use telar_core::trail::{Fact, TrailStore};
 use telar_core::world::{AllowedCommand, Clock, GrantIssuer, PowerKind, TimestampMs};
 use telar_powers::process::{CommandRequest, ExitCode, ProcessPower};
+use telar_std::host::{CaseSeatStatus, CaseStatus, RunnerState, TurnRecord, classify_case_status};
 use telar_store::sqlite::SqliteTrailStore;
 use telar_view::build::{
     CaseInputs, DataMode, InstanceVocab, StoryMode, case_inputs_scoped, case_title, case_with_data,
-    story,
+    format_missing_need_scoped, story,
 };
-use telar_view::doc::SkippedInstance;
+use telar_view::doc::{CaseStatusDoc, SkippedInstance};
 use telar_view::layout::{Layout, Toggle};
 use telar_view::render::{self, FieldError, Line, Style};
 
@@ -330,6 +335,12 @@ fn build_picked_inputs(
         .map(|v| (v, item.viewer_seat.as_ref()));
     let mut inputs = case_inputs_scoped(&item.world, snap.id(), scope, now)
         .ok_or_else(|| not_found(&[], loaded, scope_kind))?;
+    inputs.status = refine_case_status(
+        &item.home,
+        &item.world,
+        snap,
+        (item.visible.as_ref(), item.viewer_seat.as_ref()),
+    );
     if !matches!(mode, CaseMode::Story(_))
         && let Some(secs) = inputs
             .spec
@@ -351,6 +362,188 @@ fn build_picked_inputs(
         inputs.sections = evaluated.remove(snap.id()).unwrap_or_default();
     }
     Ok((inputs, now))
+}
+
+type ViewerScope<'a> = (Option<&'a BTreeSet<CaseId>>, Option<&'a SeatId>);
+
+fn refine_case_status(
+    home: &InstallationHome,
+    world: &ReplayedWorld,
+    snap: &CaseSnapshot,
+    (visible, viewer_seat): ViewerScope<'_>,
+) -> Option<CaseStatusDoc> {
+    let cid = snap.id();
+    let progress = world.case_progress(cid)?;
+    let detail = if visible.is_some() || viewer_seat.is_some() {
+        StuckDetail::Scoped
+    } else {
+        StuckDetail::Host
+    };
+    if let Some(why) = stranded_reason_for_case(home, cid, detail) {
+        return Some(CaseStatusDoc {
+            kind: String::from("stuck"),
+            roles: Vec::new(),
+            missing: None,
+            role: None,
+            seat: None,
+            thread: None,
+            reason: Some(why),
+            last_reply: None,
+        });
+    }
+    let scoped_ids = scoped_active_seat_ids(world, viewer_seat);
+    let turns = home.read_turns(&scoped_ids).unwrap_or_default();
+    let replies = read_case_replies(home, &scoped_ids);
+    let manual_roles: BTreeSet<RoleName> = world
+        .seats()
+        .values()
+        .filter(|rec| rec.as_active().is_some() && is_manual_holder(rec.holder()))
+        .map(|rec| rec.role().clone())
+        .collect();
+    let seats = build_case_seat_statuses(world, cid, viewer_seat, &turns, &replies);
+    let status = classify_case_status(progress, |role| manual_roles.contains(role), &seats);
+    Some(case_status_to_doc(world, visible, &turns, status))
+}
+
+fn scoped_active_seat_ids(world: &ReplayedWorld, viewer_seat: Option<&SeatId>) -> BTreeSet<String> {
+    if let Some(viewer) = viewer_seat {
+        if world
+            .seats()
+            .get(viewer)
+            .is_some_and(|rec| rec.as_active().is_some())
+        {
+            return BTreeSet::from([viewer.as_str().to_owned()]);
+        }
+        return BTreeSet::new();
+    }
+    world
+        .seats()
+        .iter()
+        .filter(|(_, rec)| rec.as_active().is_some())
+        .map(|(id, _)| id.as_str().to_owned())
+        .collect()
+}
+
+fn read_case_replies(
+    home: &InstallationHome,
+    active: &BTreeSet<String>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for sid in active {
+        if let Ok(state) = home.read_seat_state(sid)
+            && let Some(reply) = state.last_reply
+        {
+            out.insert(sid.clone(), reply);
+        }
+    }
+    out
+}
+
+fn build_case_seat_statuses<'a>(
+    world: &'a ReplayedWorld,
+    cid: &CaseId,
+    viewer_seat: Option<&SeatId>,
+    turns: &'a BTreeMap<String, TurnRecord>,
+    replies: &'a BTreeMap<String, String>,
+) -> Vec<CaseSeatStatus<'a>> {
+    let mut out = Vec::new();
+    for (sid, rec) in world.seats() {
+        if viewer_seat.is_some_and(|viewer| viewer != sid) {
+            continue;
+        }
+        let covers = world
+            .seat_debts(sid)
+            .iter()
+            .any(|d| d.case_id() == cid && d.is_waiting())
+            || world
+                .seat_messages(sid)
+                .iter()
+                .any(|m| &m.case_id == cid && m.is_unread());
+        if rec.as_active().is_none() || !covers {
+            continue;
+        }
+        let turn = turns
+            .get(sid.as_str())
+            .filter(|t| t.cases.is_empty() || t.cases.iter().any(|c| c == cid.as_str()));
+        out.push(CaseSeatStatus {
+            role: rec.role().clone(),
+            seat: sid.as_str(),
+            runner_state: RunnerState::Idle,
+            turn,
+            last_reply: replies.get(sid.as_str()).map(String::as_str),
+        });
+    }
+    out
+}
+
+fn actionable_status_doc(kind: &str, roles: &BTreeSet<RoleName>) -> CaseStatusDoc {
+    CaseStatusDoc {
+        kind: kind.to_owned(),
+        roles: roles.iter().map(|r| r.as_str().to_owned()).collect(),
+        missing: None,
+        role: None,
+        seat: None,
+        thread: None,
+        reason: None,
+        last_reply: None,
+    }
+}
+
+fn case_status_to_doc(
+    world: &ReplayedWorld,
+    visible: Option<&BTreeSet<CaseId>>,
+    turns: &BTreeMap<String, TurnRecord>,
+    status: CaseStatus,
+) -> CaseStatusDoc {
+    match status {
+        CaseStatus::YourTurn(a) => actionable_status_doc("your-turn", &a.roles),
+        CaseStatus::Running(a) => actionable_status_doc("running", &a.roles),
+        CaseStatus::Waiting { missing, .. } => CaseStatusDoc {
+            kind: String::from("waiting"),
+            roles: Vec::new(),
+            missing: Some(format_missing_need_scoped(&missing, Some(world), visible)),
+            role: None,
+            seat: None,
+            thread: None,
+            reason: None,
+            last_reply: None,
+        },
+        CaseStatus::Stuck {
+            role,
+            seat,
+            reason,
+            last_reply,
+            ..
+        } => {
+            let thread = stuck_seat_thread(world, turns, &seat);
+            CaseStatusDoc {
+                kind: String::from("stuck"),
+                roles: Vec::new(),
+                missing: None,
+                role: Some(role.as_str().to_owned()),
+                seat: Some(seat),
+                thread,
+                reason: Some(reason.summary()),
+                last_reply,
+            }
+        }
+    }
+}
+
+fn stuck_seat_thread(
+    world: &ReplayedWorld,
+    turns: &BTreeMap<String, TurnRecord>,
+    seat: &str,
+) -> Option<String> {
+    if let Some(rec) = turns.get(seat)
+        && !rec.thread.is_empty()
+    {
+        return Some(rec.thread.clone());
+    }
+    let sid = SeatId::new(seat).ok()?;
+    let holder = world.seats().get(&sid)?.holder();
+    let key = NonEmptyString::new("thread").ok()?;
+    holder.get(&key).map(|v| v.as_str().to_owned())
 }
 
 fn is_case_id_query(token: &str) -> bool {

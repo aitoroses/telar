@@ -162,7 +162,8 @@ mod tests {
         let w = World::new("js-observer-host", "acme", FLAG, PARAMS);
         w.telar().arg("check").assert().code(0);
         let view = w.host_once();
-        assert_eq!(view["awaitedChecks"], serde_json::json!([]), "{view}");
+        assert_eq!(view["waiting"], serde_json::json!([]), "{view}");
+        assert!(view["instances"][0].get("checkErrors").is_none(), "{view}");
         w.telar().arg("replay").assert().code(0);
         let conn = Connection::open(w.xdg[1].join("telar/acme/trail.sqlite")).unwrap();
         let payload: String = conn
@@ -181,7 +182,7 @@ mod tests {
     fn an_observers_process_is_granted_under_its_ids_namespace() {
         let w = World::new("js-observer-grantee", "telar.std", FLAG, PARAMS);
         let view = w.host_once();
-        let error = &view["awaitedChecks"][0]["error"];
+        let error = &view["instances"][0]["checkErrors"][0];
         assert_eq!(error["code"], "GRANT_REFUSED", "{view}");
         assert!(
             error["message"]
@@ -201,7 +202,8 @@ mod tests {
             PARAMS,
         );
         let view = w.host_once();
-        assert_eq!(view["awaitedChecks"], serde_json::json!([]), "{view}");
+        assert_eq!(view["waiting"], serde_json::json!([]), "{view}");
+        assert!(view["instances"][0].get("checkErrors").is_none(), "{view}");
     }
 
     #[test]
@@ -213,7 +215,7 @@ mod tests {
             PARAMS,
         );
         let view = w.host_once();
-        let error = &view["awaitedChecks"][0]["error"];
+        let error = &view["instances"][0]["checkErrors"][0];
         assert_ne!(error["code"], "GRANT_REFUSED", "{view}");
         assert!(
             error["message"]
@@ -245,7 +247,13 @@ mod tests {
         let w = World::new(tag, "acme", FLAG, PARAMS);
         w.flags("off");
         let view = w.host_once();
-        assert_eq!(view["awaitedChecks"][0]["check"], "health.ok", "{view}");
+        assert!(
+            view["waiting"][0]["missing"]
+                .as_str()
+                .unwrap()
+                .contains("health.ok"),
+            "{view}"
+        );
         w
     }
 
@@ -255,7 +263,7 @@ mod tests {
         w.install(&NEEDS_AT);
         w.flags("on");
         let view = w.host_once();
-        assert_eq!(view["awaitedChecks"], serde_json::json!([]), "{view}");
+        assert_eq!(view["waiting"], serde_json::json!([]), "{view}");
         w.telar().arg("replay").assert().code(0);
     }
 
@@ -328,7 +336,7 @@ mod tests {
         .unwrap();
         w.install(&NEEDS_AT);
         w.flags("off");
-        assert_eq!(w.host_once()["awaitedChecks"].as_array().unwrap().len(), 2);
+        assert_eq!(w.host_once()["waiting"].as_array().unwrap().len(), 2);
         let mut breaking = NEEDS_AT.to_vec();
         breaking.push(REFUSES_AT_API);
         w.install(&breaking);
@@ -342,13 +350,10 @@ mod tests {
 
         w.flags("on");
         let view = w.host_once();
-        let awaited = view["awaitedChecks"].as_array().unwrap();
-        assert_eq!(awaited.len(), 1, "{view}");
-        assert_eq!(awaited[0]["args"]["at"], "api", "{view}");
-        assert_eq!(
-            awaited[0]["error"]["code"], "INVALID_OBSERVER_PARAMS",
-            "{view}"
-        );
+        let errors = view["instances"][0]["checkErrors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{view}");
+        assert_eq!(errors[0]["args"]["at"], "api", "{view}");
+        assert_eq!(errors[0]["code"], "INVALID_OBSERVER_PARAMS", "{view}");
     }
 
     #[test]
@@ -364,18 +369,19 @@ mod tests {
         assert!(line.contains("observer refuses check health.ok"), "{check}");
         assert!(!check.contains("MOVE c-000001 "), "{check}");
         let view = w.host_once();
-        let awaited = &view["awaitedChecks"][0];
+        assert_eq!(view["waiting"].as_array().unwrap().len(), 1, "{view}");
         assert_eq!(
-            awaited["args"],
-            serde_json::json!({"repo": "api"}),
+            view["instances"][0]["pinned"][0]["case"], "c-000001",
             "{view}"
         );
         let status = w.telar().arg("status").assert().code(0);
         let status = String::from_utf8_lossy(&status.get_output().stdout).into_owned();
-        let row = status.lines().skip_while(|l| *l != "pinned cases").nth(1);
-        let row = row.unwrap_or_default();
-        assert!(row.contains("c-000001"), "{status}");
-        assert!(row.contains("observer refuses check health.ok"), "{status}");
+        assert!(
+            status.lines().any(|l| l.contains("pinned")
+                && l.contains("c-000001")
+                && l.contains("observer refuses check health.ok")),
+            "{status}"
+        );
         w.telar().arg("replay").assert().code(0);
     }
 

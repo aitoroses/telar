@@ -36,51 +36,44 @@ mod tests {
         let out = home.telar().arg("status").assert().success();
         let text = String::from_utf8(out.get_output().stdout.clone()).unwrap();
         let first = text.lines().next().unwrap();
-        assert!(first.contains("  host stopped  telar "), "{text}");
-        assert!(text.contains("\nwaiting on you\n") && text.contains("\nworking now\n"));
-        assert_eq!(status_json(&home)["view"], "host");
+        assert!(first.contains(" · host stopped · "), "{text}");
+        for heading in ["your turn", "stuck", "running", "waiting"] {
+            assert!(
+                text.lines().any(|line| line.starts_with(heading)),
+                "missing {heading}:\n{text}"
+            );
+        }
+        assert_eq!(status_json(&home)["format"], "telar.status/2");
         assert_eq!(
             refusal_code(home.seat("s-000001").arg("status")),
             "STATUS_NEEDS_HOST"
         );
     }
 
-    const HOST_KEYS: [&str; 12] = [
-        "awaitedChecks",
-        "endedSeats",
+    const STATUS_KEYS: [&str; 8] = [
         "format",
-        "hostRunning",
-        "lastPassAt",
-        "nextDeadline",
-        "openReceipts",
-        "seats",
-        "stuckSeats",
-        "unreadSeats",
-        "unseatedDebts",
-        "view",
-    ];
-
-    const INSTANCE_KEYS: [&str; 10] = [
-        "actionableDebts",
-        "configDir",
-        "hostStatus",
-        "instance",
-        "lastPassAt",
-        "lastPassVersion",
-        "seats",
-        "standingDebts",
-        "stuckSeats",
-        "waitingDebts",
+        "instances",
+        "multiInstance",
+        "next",
+        "running",
+        "stuck",
+        "waiting",
+        "yourTurn",
     ];
 
     #[test]
     fn status_json_and_status_all_json_keep_their_keys() {
         let home = Home::checkable("status-json-keys");
         home.telar().args(["host", "--once"]).assert().success();
-        assert_eq!(keys(&status_json(&home)), HOST_KEYS);
+        let single = status_json(&home);
+        assert_eq!(keys(&single), STATUS_KEYS);
+        assert_eq!(single["format"], "telar.status/2");
+        assert_eq!(single["multiInstance"], false);
         let out = home.telar().args(["status", "--all", "--json"]).assert();
         let all: Value = serde_json::from_slice(&out.success().get_output().stdout).unwrap();
-        assert_eq!(keys(&all["instances"][0]), INSTANCE_KEYS);
+        assert_eq!(keys(&all), STATUS_KEYS);
+        assert_eq!(all["multiInstance"], true);
+        assert_eq!(all["instances"][0]["name"], "fixture");
     }
 
     fn collect_files(dir: &Path, found: &mut BTreeMap<PathBuf, Vec<u8>>) {
@@ -121,9 +114,9 @@ mod tests {
             cmd.current_dir(&home.root);
             let out = cmd.env("XDG_CACHE_HOME", &cache).args(args).assert();
             let text = String::from_utf8(out.success().get_output().stdout.clone()).unwrap();
-            assert!(text.starts_with("fixture  host "), "{args:?}: {text}");
-            assert!(!text.contains("\nerror "), "{args:?}: {text}");
-            assert!(text.contains("\nwaiting on you\n"), "{args:?}: {text}");
+            assert!(text.starts_with("fixture · host "), "{args:?}: {text}");
+            assert!(!text.contains("\n  error "), "{args:?}: {text}");
+            assert!(text.contains("\nyour turn"), "{args:?}: {text}");
             assert!(text.contains("acme/kit@v1.0.0"), "{args:?}: {text}");
         }
         assert!(!cache.exists());
@@ -182,10 +175,9 @@ mod tests {
     fn status_reports_host_running_last_pass_at_and_stopped_hint() {
         let home = Home::checkable("status-liveness");
         home.telar().args(["host", "--once"]).assert().success();
-        let idle = status_json(&home);
-        assert_eq!(idle["hostRunning"], serde_json::json!(false), "{idle}");
-        assert!(idle["lastPassAt"].is_number(), "{idle}");
-        assert!(idle.get("hint").is_none(), "{idle}");
+        let idle = &status_json(&home)["instances"][0];
+        assert_eq!(idle["host"], serde_json::json!("stopped"), "{idle}");
+        assert!(idle["lastPassAt"].is_number() && idle.get("hint").is_none());
 
         let cfg = fs::read_to_string(home.config.join("telar.config.ts")).unwrap();
         let with_case = cfg.replace(
@@ -195,12 +187,8 @@ mod tests {
         fs::write(home.config.join("telar.config.ts"), with_case).unwrap();
         home.telar().args(["host", "--once"]).assert().success();
 
-        let stopped = status_json(&home);
-        assert_eq!(
-            stopped["hostRunning"],
-            serde_json::json!(false),
-            "{stopped}"
-        );
+        let stopped = &status_json(&home)["instances"][0];
+        assert_eq!(stopped["host"], serde_json::json!("stopped"), "{stopped}");
         assert!(stopped["lastPassAt"].is_number(), "{stopped}");
         let hint = stopped["hint"].as_str().unwrap_or_default();
         assert!(
@@ -216,10 +204,56 @@ mod tests {
             .open(home.state_dir().join("host.lock"))
             .unwrap();
         held.try_lock().unwrap();
-        let running = status_json(&home);
-        assert_eq!(running["hostRunning"], serde_json::json!(true), "{running}");
-        assert!(running["lastPassAt"].is_number(), "{running}");
-        assert!(running.get("hint").is_none(), "{running}");
+        let running = &status_json(&home)["instances"][0];
+        assert_eq!(running["host"], serde_json::json!("ok"), "{running}");
+        assert!(running["lastPassAt"].is_number() && running.get("hint").is_none());
         held.unlock().unwrap();
+    }
+
+    #[test]
+    fn status_check_and_since_validate_arguments_and_exit_codes() {
+        let home = Home::checkable("status-check-since");
+        home.telar().args(["host", "--once"]).assert().success();
+
+        let check_ok = home
+            .telar()
+            .args(["status", "--check", "--json"])
+            .assert()
+            .code(0);
+        let check_doc: Value = serde_json::from_slice(&check_ok.get_output().stdout).unwrap();
+        assert!(
+            check_doc["instances"][0]["checks"].is_array(),
+            "{check_doc}"
+        );
+
+        let since_out = home
+            .telar()
+            .args(["status", "--since", "1d", "--json"])
+            .assert()
+            .code(0);
+        let since_doc: Value = serde_json::from_slice(&since_out.get_output().stdout).unwrap();
+        assert_eq!(since_doc["since"]["raw"], serde_json::json!("1d"));
+        assert!(since_doc["since"]["cutoff"].is_string(), "{since_doc}");
+
+        let bad_since = home
+            .telar()
+            .args(["status", "--since", "bogus"])
+            .assert()
+            .code(1);
+        let bad_text = String::from_utf8(bad_since.get_output().stdout.clone()).unwrap();
+        assert!(bad_text.contains("INVALID_SINCE"), "{bad_text}");
+
+        fs::write(
+            home.state_dir().join("last-error.json"),
+            r#"{"at":1,"code":"BROKEN","message":"boom"}"#,
+        )
+        .unwrap();
+        let check_fail = home
+            .telar()
+            .args(["status", "--check", "--json"])
+            .assert()
+            .code(1);
+        let fail_doc: Value = serde_json::from_slice(&check_fail.get_output().stdout).unwrap();
+        assert_eq!(fail_doc["instances"][0]["host"], serde_json::json!("error"));
     }
 }

@@ -15,6 +15,7 @@ pub struct CaseDoc {
     pub parent: Option<String>,
     pub title: String,
     pub title_source: &'static str,
+    pub status: Option<CaseStatusDoc>,
     pub waiting_on: Vec<Waiting>,
     pub next_steps: Vec<NextStepDoc>,
     pub cost: CostDoc,
@@ -35,6 +36,8 @@ impl CaseDoc {
     pub const JSON_ONLY: &'static [&'static str] = &[
         "/format",
         "/titleSource",
+        "/status/kind",
+        "/status/roles/*",
         "/nextSteps/*/blockedByBound",
         "/cost/known",
         "/cost/turns",
@@ -44,6 +47,7 @@ impl CaseDoc {
         "/time/*/current",
     ];
     pub const LABELS: &'static [&'static str] = &[
+        "status",
         "waiting on",
         "next steps",
         "cost",
@@ -54,7 +58,10 @@ impl CaseDoc {
         "spec",
         "fields",
         "data",
-        "nobody owes a debt",
+        "stuck",
+        "stuck on",
+        "thread",
+        "last reply",
         "none",
         "opened",
         "under",
@@ -68,11 +75,35 @@ impl CaseDoc {
         "moved from",
         "to",
         "at",
+        "(",
+        ")",
+        ",",
+        ":",
         "→",
         "·",
         "+",
         "×",
     ];
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaseStatusDoc {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seat: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_reply: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

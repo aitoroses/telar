@@ -1,16 +1,18 @@
 use super::lib::{case_title, iso, waiting_debts};
+use super::status::format_missing_need_scoped;
 use crate::doc::{
     Child, ShowBindingDoc, ShowBriefFieldDoc, ShowCaseDoc, ShowDebtDoc, ShowDoc, ShowMessageDoc,
-    ShowOptionalStepDoc, ShowSeatDoc, ShowSeatLabelDoc, ViewDoc,
+    ShowOptionalStepDoc, ShowSeatDoc, ShowSeatLabelDoc, ShowWaitingDoc, ViewDoc,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::case::{
-    BriefCaseGuide, CaseSnapshot, DebtSubject, OpenDebt, OptionalStep, ReplayedWorld, SeatDelivery,
-    SeatMessage, answer_instructions,
+    BriefCaseGuide, CasePhase, CaseProgress, CaseSnapshot, DebtSubject, OpenDebt, OptionalStep,
+    ReplayedWorld, SeatDelivery, SeatMessage, answer_instructions,
 };
 use telar_core::protocol::{
-    CaseId, CasesSpec, DataMap, FieldName, Instructions, LabelValue, canonicalize_json, sha256_hex,
+    CaseId, CasesSpec, DataMap, ExactJson, FieldName, Instructions, LabelValue, NeedSpec, RoleName,
+    canonicalize_json, sha256_hex,
 };
 use telar_core::seat::{SeatId, SeatKey, SeatPhase, SeatRecord, SeatView};
 use telar_core::trail::{Entry, Fact};
@@ -30,6 +32,7 @@ pub struct ShowInputs<'a> {
     pub world: &'a ReplayedWorld,
     pub seat_id: &'a SeatId,
     pub sections: BTreeMap<CaseId, Vec<ViewDoc>>,
+    pub stranded: BTreeMap<CaseId, String>,
     pub now: TimestampMs,
     pub mode: ShowMode,
 }
@@ -59,6 +62,8 @@ pub fn show(inputs: &ShowInputs<'_>) -> Option<ShowDoc> {
         .map(build_unread_message)
         .collect();
     let digest = compute_show_digest(inputs.seat_id, raw_debts, &unread);
+    let debt_cases: BTreeSet<&CaseId> = raw_debts.iter().map(OpenDebt::case_id).collect();
+    let waiting = build_waiting_cases(inputs, seat, &debt_cases);
     let cases = full.then(|| build_visible_cases(inputs.world, inputs.seat_id));
     Some(ShowDoc {
         format: ShowDoc::FORMAT,
@@ -66,11 +71,135 @@ pub fn show(inputs: &ShowInputs<'_>) -> Option<ShowDoc> {
         digest,
         seat: seat_doc,
         debts,
+        waiting,
         optional_steps,
         unread,
         guide: full.then_some(role_guide).flatten(),
         cases,
     })
+}
+
+fn build_waiting_cases(
+    inputs: &ShowInputs<'_>,
+    seat: &SeatRecord,
+    debt_cases: &BTreeSet<&CaseId>,
+) -> Vec<ShowWaitingDoc> {
+    let world = inputs.world;
+    let Some(view) = world.seat_view(inputs.seat_id) else {
+        return Vec::new();
+    };
+    let visible: BTreeSet<CaseId> = view.case_data().keys().cloned().collect();
+    let mut out = Vec::new();
+    for cid in &visible {
+        let Some(snap) = world.cases().get(cid) else {
+            continue;
+        };
+        if snap.phase() != CasePhase::Open
+            || !waiting_case_matches_seat(world, inputs.seat_id, seat, snap)
+        {
+            continue;
+        }
+        let (missing, stuck) = if let Some(reason) = inputs.stranded.get(cid) {
+            if debt_cases.contains(cid) {
+                continue;
+            }
+            (reason.clone(), true)
+        } else if let Some(CaseProgress::Waiting { missing, .. }) = world.case_progress(cid) {
+            (
+                format_missing_need_scoped(missing, Some(world), Some(&visible)),
+                false,
+            )
+        } else {
+            continue;
+        };
+        let (title, _) = case_title(world, snap);
+        out.push(ShowWaitingDoc {
+            case: snap.id().as_str().to_owned(),
+            protocol: snap.protocol().as_str().to_owned(),
+            state: snap.state().as_str().to_owned(),
+            title,
+            missing,
+            stuck,
+        });
+    }
+    out
+}
+
+fn waiting_case_matches_seat(
+    world: &ReplayedWorld,
+    seat_id: &SeatId,
+    seat: &SeatRecord,
+    snap: &CaseSnapshot,
+) -> bool {
+    let cid = snap.id();
+    if world
+        .active_wait(cid)
+        .is_some_and(|w| &w.by_seat == seat_id)
+    {
+        return true;
+    }
+    let matches_binding = match seat.binding() {
+        SeatKey::Case { case_id } => return case_id == cid,
+        SeatKey::Field { field, value } => {
+            snap.data().get(field.as_str()).and_then(ExactJson::as_str) == Some(value.as_str())
+        }
+        SeatKey::Ancestor { case_id, .. } => is_self_or_descendant(world, cid, case_id),
+        SeatKey::All => true,
+    };
+    if !matches_binding {
+        return false;
+    }
+    world.debts(cid).iter().any(|d| d.role() == seat.role())
+        || outgoing_steps_mention_role(world, snap, seat.role())
+}
+
+fn is_self_or_descendant(world: &ReplayedWorld, start: &CaseId, ancestor: &CaseId) -> bool {
+    let mut cur = Some(start);
+    let mut hops = 0_usize;
+    while let Some(cid) = cur {
+        if cid == ancestor {
+            return true;
+        }
+        hops = hops.saturating_add(1);
+        if hops > world.cases().len() {
+            return false;
+        }
+        cur = world.cases().get(cid).and_then(CaseSnapshot::parent);
+    }
+    false
+}
+
+fn outgoing_steps_mention_role(
+    world: &ReplayedWorld,
+    snap: &CaseSnapshot,
+    role: &RoleName,
+) -> bool {
+    let Some(proto) = world
+        .spec(snap.spec_version())
+        .and_then(|s| s.protocols().get(snap.protocol()))
+    else {
+        return false;
+    };
+    proto
+        .steps
+        .iter()
+        .filter(|s| &s.from == snap.state())
+        .any(|s| s.needs.iter().any(|n| need_mentions_role(n, role)))
+}
+
+fn need_mentions_role(need: &NeedSpec, role: &RoleName) -> bool {
+    match need {
+        NeedSpec::Answer { roles, .. } => roles.contains(role),
+        NeedSpec::Any { of } => of.iter().any(|sub| need_mentions_role(sub, role)),
+        NeedSpec::Check { .. }
+        | NeedSpec::CasesEnded { .. }
+        | NeedSpec::Slot { .. }
+        | NeedSpec::Children { .. }
+        | NeedSpec::Parent(_)
+        | NeedSpec::BoundReached { .. }
+        | NeedSpec::Authorization(_)
+        | NeedSpec::Message { .. } => false,
+    }
 }
 
 fn build_seat_doc(seat: &SeatRecord, guide_bytes: usize) -> ShowSeatDoc {

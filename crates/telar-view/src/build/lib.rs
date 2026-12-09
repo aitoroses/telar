@@ -1,12 +1,13 @@
+use super::status::format_missing_need_scoped;
 use crate::doc::{
-    CaseDoc, Child, CostDoc, Link, NextNeedDoc, NextStepDoc, Repeat, SpecDoc, SpecMove, StateTime,
-    StoryDoc, StoryEvent, ViewDoc, Waiting,
+    CaseDoc, CaseStatusDoc, Child, CostDoc, Link, NextNeedDoc, NextStepDoc, Repeat, SpecDoc,
+    SpecMove, StateTime, StoryDoc, StoryEvent, ViewDoc, Waiting,
 };
 use core::iter;
 use jiff::Timestamp;
 use serde_json::Number;
 use std::collections::{BTreeMap, BTreeSet};
-use telar_core::case::{CaseSnapshot, NextStep, OpenDebt, ReplayedWorld};
+use telar_core::case::{CaseProgress, CaseSnapshot, NextStep, OpenDebt, ReplayedWorld};
 use telar_core::protocol::{CaseId, CasesHash, CasesSpec, ExactJson, FactId};
 use telar_core::seat::{SeatId, SeatKey, SeatRecord};
 use telar_core::trail::{
@@ -37,6 +38,7 @@ pub enum StoryMode {
 pub struct CaseInputs {
     pub case: CaseSnapshot,
     pub spec: Option<CasesSpec>,
+    pub status: Option<CaseStatusDoc>,
     pub sections: Vec<ViewDoc>,
     pub waiting: Vec<Owed>,
     pub next_steps: Vec<NextStep>,
@@ -62,7 +64,7 @@ pub fn case_title(world: &ReplayedWorld, snap: &CaseSnapshot) -> (String, &'stat
 }
 
 #[must_use]
-pub(super) fn case_title_with_spec(
+pub fn case_title_with_spec(
     spec: Option<&CasesSpec>,
     snap: &CaseSnapshot,
 ) -> (String, &'static str) {
@@ -138,9 +140,11 @@ pub fn case_inputs_scoped(
         .collect();
     let trail = world.entries().to_vec();
     let spec = world.spec(case.spec_version()).cloned();
+    let status = default_case_status(world, id, visible);
     Some(CaseInputs {
         case,
         spec,
+        status,
         sections: Vec::new(),
         waiting,
         next_steps: world.next_steps(id).to_vec(),
@@ -152,6 +156,35 @@ pub fn case_inputs_scoped(
         viewer_seat: scope.and_then(|(_, s)| s.cloned()),
         now,
     })
+}
+
+fn default_case_status(
+    world: &ReplayedWorld,
+    id: &CaseId,
+    visible: Option<&BTreeSet<CaseId>>,
+) -> Option<CaseStatusDoc> {
+    match world.case_progress(id)? {
+        CaseProgress::Actionable { roles, .. } => Some(CaseStatusDoc {
+            kind: String::from("running"),
+            roles: roles.iter().map(|r| r.as_str().to_owned()).collect(),
+            missing: None,
+            role: None,
+            seat: None,
+            thread: None,
+            reason: None,
+            last_reply: None,
+        }),
+        CaseProgress::Waiting { missing, .. } => Some(CaseStatusDoc {
+            kind: String::from("waiting"),
+            roles: Vec::new(),
+            missing: Some(format_missing_need_scoped(missing, Some(world), visible)),
+            role: None,
+            seat: None,
+            thread: None,
+            reason: None,
+            last_reply: None,
+        }),
+    }
 }
 
 pub(super) fn waiting_debts<'a>(
@@ -203,6 +236,7 @@ pub fn case_with_data(inputs: &CaseInputs, mode: DataMode) -> CaseDoc {
         opened_at: iso(opened_at(inputs)),
         title,
         title_source,
+        status: inputs.status.clone(),
         waiting_on: waiting(inputs, &state_since),
         next_steps: next_steps(&inputs.next_steps),
         cost: cost_map(&inputs.trail, &inputs.seats)

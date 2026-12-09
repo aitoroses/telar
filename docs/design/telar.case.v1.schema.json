@@ -15,6 +15,7 @@
     "parent",
     "title",
     "titleSource",
+    "status",
     "waitingOn",
     "nextSteps",
     "cost",
@@ -44,6 +45,30 @@
       "$ref": "#/$defs/nonEmptyString"
     },
     "titleSource": { "enum": ["declared", "fallback"] },
+    "status": {
+      "description": "Unified case progress and host runner status for an open case, or null when closed or cancelled.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {
+            "kind": { "enum": ["your-turn", "running", "waiting", "stuck"] },
+            "roles": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/nonEmptyString" }
+            },
+            "missing": { "$ref": "#/$defs/nonEmptyString" },
+            "role": { "$ref": "#/$defs/nonEmptyString" },
+            "seat": { "$ref": "#/$defs/nonEmptyString" },
+            "thread": { "$ref": "#/$defs/nonEmptyString" },
+            "reason": { "$ref": "#/$defs/nonEmptyString" },
+            "lastReply": { "type": "string" }
+          }
+        },
+        { "type": "null" }
+      ]
+    },
     "waitingOn": {
       "description": "Each waiting debt on the case.",
       "type": "array",

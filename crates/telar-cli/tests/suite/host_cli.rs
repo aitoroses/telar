@@ -6,11 +6,15 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use telar_core::protocol::{parse_exact_json, validate_json_schema};
+    use telar_core::case::replay_from_store_with;
+    use telar_core::protocol::{ValidatorRegistry, parse_exact_json, validate_json_schema};
+    use telar_core::world::{GrantIssuer, NoEvaluators, PowerKind};
+    use telar_powers::files::FilesPower;
     use telar_scenario::fixture;
     use telar_scratch::{Scratch, scratch};
+    use telar_store::sqlite::SqliteTrailStore;
 
-    const SHOW_SCHEMA: &str = include_str!("../../../../docs/design/telar.show.v1.schema.json");
+    const STATUS_SCHEMA: &str = include_str!("../../../../docs/design/telar.status.v2.schema.json");
     const SHOW_V2_SCHEMA: &str = include_str!("../../../../docs/design/telar.show.v2.schema.json");
 
     struct FakeWorld {
@@ -102,15 +106,71 @@ mod tests {
         fn read_log(&self) -> String {
             fs::read_to_string(&self.log_file).unwrap_or_default()
         }
+
+        fn case_json(&self, case_id: &str) -> Value {
+            let out = self
+                .telar()
+                .args(["case", case_id, "--json"])
+                .assert()
+                .code(0)
+                .get_output()
+                .stdout
+                .clone();
+            serde_json::from_slice(&out).unwrap()
+        }
+
+        fn active_seats(&self, instance: &str) -> Value {
+            let root = self
+                .xdg_data
+                .join("telar")
+                .join(instance)
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let kind = PowerKind::Files { root };
+            let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+            let db = FilesPower::from_grant(grant)
+                .unwrap()
+                .open_sqlite("trail.sqlite")
+                .unwrap();
+            let store = SqliteTrailStore::open_granted(db).unwrap();
+            let world =
+                replay_from_store_with(&store, &ValidatorRegistry::new(), &mut NoEvaluators)
+                    .unwrap();
+            let rows: Vec<Value> = world
+                .seats()
+                .iter()
+                .filter(|(_, rec)| rec.as_active().is_some())
+                .map(|(sid, rec)| json!({"seat": sid.as_str(), "role": rec.role().as_str()}))
+                .collect();
+            Value::Array(rows)
+        }
     }
 
     fn parse_and_validate_show(bytes: &[u8]) -> Value {
         let text = String::from_utf8(bytes.to_vec()).unwrap();
-        let schema = parse_exact_json(SHOW_SCHEMA).unwrap();
+        let schema = parse_exact_json(STATUS_SCHEMA).unwrap();
         let exact = parse_exact_json(&text).unwrap();
         let errors = validate_json_schema(&schema, &[], &exact);
-        assert!(errors.is_empty(), "{text} breaks telar.show/1: {errors:?}");
+        assert!(
+            errors.is_empty(),
+            "{text} breaks telar.status/2: {errors:?}"
+        );
         serde_json::from_str(&text).unwrap()
+    }
+
+    fn strip_stuck_volatile(value: &Value) -> Value {
+        let mut cloned = value.clone();
+        for obj in cloned
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object_mut)
+        {
+            obj.remove("ageMs");
+            obj.remove("instance");
+        }
+        cloned
     }
 
     fn parse_and_validate_show_v2(bytes: &[u8]) -> Value {
@@ -409,7 +469,7 @@ export default {{
         set_fake_thread(world, "active", 0);
         fs::write(&world.check_file, "world.moved").unwrap();
         let moved_view = world.host_once();
-        assert_eq!(moved_view["stuckSeats"], json!([]));
+        assert_eq!(moved_view["stuck"], json!([]));
         assert_eq!(tell_lines(world).len(), 0);
 
         set_fake_thread(world, "active", 0);
@@ -419,10 +479,16 @@ export default {{
         set_fake_thread(world, "idle", 1);
         let stuck_view = world.host_once();
         assert_eq!(tell_lines(world).len(), 0);
-        assert_eq!(stuck_view["stuckSeats"].as_array().unwrap().len(), 1);
-        assert_eq!(stuck_view["stuckSeats"][0]["seat"], json!("s-000001"));
-        assert_eq!(stuck_view["stuckSeats"][0]["thread"], json!("thread-1"));
-        assert_eq!(world.host_show()["stuckSeats"], stuck_view["stuckSeats"]);
+        assert_eq!(stuck_view["stuck"].as_array().unwrap().len(), 1);
+        assert_eq!(stuck_view["stuck"][0]["case"], json!("c-000001"));
+        assert_eq!(stuck_view["stuck"][0]["role"], json!("worker"));
+        let case_status = world.case_json("c-000001")["status"].clone();
+        assert_eq!(case_status["seat"], json!("s-000001"));
+        assert_eq!(case_status["thread"], json!("thread-1"));
+        assert_eq!(
+            strip_stuck_volatile(&world.host_show()["stuck"]),
+            strip_stuck_volatile(&stuck_view["stuck"])
+        );
 
         set_fake_thread(world, "idle", 2);
         drop(world.host_once());
@@ -441,7 +507,7 @@ export default {{
 
         fs::remove_file(&world.check_file).unwrap();
         let clear_view = world.host_once();
-        assert_eq!(clear_view["stuckSeats"], json!([]));
+        assert_eq!(clear_view["stuck"], json!([]));
         assert_eq!(tell_lines(world).len(), 0);
 
         fs::write(&world.check_file, "world.reopen").unwrap();
@@ -463,7 +529,8 @@ export default {{
             .code(0);
         fs::write(&world.check_file, "world.done").unwrap();
         let done_view = world.host_once();
-        assert_eq!(done_view["endedSeats"], json!([]));
+        assert_eq!(done_view["running"], json!([]));
+        assert_eq!(world.active_seats("acme"), json!([]));
         assert!(world.read_log().contains("ARCHIVE thread=thread-1"));
     }
 
@@ -507,11 +574,11 @@ export default {{
         write_runner_config(&world, &runner_bin, &check_bin);
 
         let unrecorded = world.host_once();
-        assert_eq!(
-            unrecorded["seats"],
-            json!([{"seat": "s-000001", "role": "worker"}])
+        assert!(
+            unrecorded["instances"][0].get("rotatedSeats").is_none(),
+            "{unrecorded}"
         );
-        assert!(!status_text(&world).contains("rotated seats"));
+        assert!(!status_text(&world).contains("rotated"));
 
         let rows = json!([{
             "id": "thread-1",
@@ -522,15 +589,18 @@ export default {{
         }]);
         fs::write(&world.state_file, format!("{rows}\n")).unwrap();
         let recorded = world.host_once();
-        assert_eq!(
-            recorded["seats"],
-            json!([{"seat": "s-000001", "role": "worker", "rotations": 3}])
-        );
+        let rotated = recorded["instances"][0]["rotatedSeats"].as_array().unwrap();
+        assert_eq!(rotated.len(), 1, "{recorded}");
+        assert_eq!(rotated[0]["role"], json!("worker"));
+        assert_eq!(rotated[0]["rotations"], json!(3));
         let text = status_text(&world);
         assert!(
-            text.ends_with("rotated seats\n  worker  s-000001  3 rotations\n"),
+            text.lines().any(|l| l.contains("rotated")
+                && l.contains("worker")
+                && l.contains("3 rotations")),
             "{text}"
         );
+        assert!(!text.contains("s-000001"), "{text}");
     }
 
     #[test]
@@ -541,8 +611,11 @@ export default {{
         write_runner_config(&world, &runner_bin, &check_bin);
 
         let initial = world.host_once();
-        assert_eq!(initial["unseatedDebts"], json!([]));
-        assert_eq!(initial["stuckSeats"], json!([]));
+        assert_eq!(initial["stuck"], json!([]));
+        assert_eq!(
+            world.active_seats("acme"),
+            json!([{"seat": "s-000001", "role": "worker"}])
+        );
         assert!(world.config_dir.join("telar.lock").exists());
         assert!(world.xdg_config.join("telar/acme/host.json").exists());
         assert!(world.xdg_data.join("telar/acme/trail.sqlite").exists());
@@ -680,18 +753,25 @@ export default {
         };
 
         let p1 = host_with_path();
-        assert_eq!(p1["stuckSeats"], json!([]));
+        assert_eq!(p1["stuck"], json!([]));
         assert_eq!(world.read_log().lines().count(), 1);
         assert!(world.read_log().contains("CLAUDE seat=beta/s-000001"));
         assert!(world.read_log().contains("c-000001"));
 
         let p2 = host_with_path();
-        assert_eq!(p2["stuckSeats"].as_array().unwrap().len(), 1);
-        assert_eq!(p2["stuckSeats"][0]["seat"], json!("s-000001"));
+        assert_eq!(p2["stuck"].as_array().unwrap().len(), 1);
+        assert_eq!(p2["stuck"][0]["case"], json!("c-000001"));
+        assert_eq!(
+            world.case_json("c-000001")["status"]["seat"],
+            json!("s-000001")
+        );
         assert_eq!(world.read_log().lines().count(), 1);
 
         let p3 = host_with_path();
-        assert_eq!(p3["stuckSeats"], p2["stuckSeats"]);
+        assert_eq!(
+            strip_stuck_volatile(&p3["stuck"]),
+            strip_stuck_volatile(&p2["stuck"])
+        );
         assert_eq!(world.read_log().lines().count(), 1);
     }
 
@@ -1015,11 +1095,13 @@ export default {{
         let runner_bin = write_fake_runner(&world);
         write_gated_setup(&world, &runner_bin, "blocked", HookFill::Present);
         let view = world.host_once();
-        assert_eq!(view["view"], json!("host"));
-        assert_eq!(view["unseatedDebts"], json!([]));
+        assert_eq!(view["format"], json!("telar.status/2"));
         assert!(world.config_dir.join("telar.lock").exists());
         assert!(world.xdg_data.join("telar/gated/trail.sqlite").exists());
-        assert_eq!(view["unreadSeats"], json!([]));
+        assert_eq!(
+            world.active_seats("gated"),
+            json!([{"seat": "s-000001", "role": "worker"}])
+        );
     }
 
     #[test]
@@ -1028,7 +1110,7 @@ export default {{
         let runner_bin = write_fake_runner(&world);
         write_gated_setup(&world, &runner_bin, "approved", HookFill::Present);
         let view = world.host_once();
-        assert_eq!(view["unseatedDebts"], json!([]));
+        assert_eq!(view["format"], json!("telar.status/2"));
 
         let unrelated = world.root.join("unrelated-repo");
         fs::create_dir_all(&unrelated).unwrap();
@@ -1156,7 +1238,7 @@ export default {{
         };
         assert_eq!(with_home(&["host", "--once"]), b"");
         let view = parse_and_validate_show(&with_home(&["status", "--json"]));
-        assert_eq!(view["unseatedDebts"], json!([]));
+        assert_eq!(view["format"], json!("telar.status/2"));
 
         let kickoff = world.read_log();
         let cmds = extract_backtick_commands(&kickoff);
@@ -1328,25 +1410,26 @@ export default {{
         write_waiting_setup(&world, &runner_bin);
 
         let v1 = world.host_once();
-        assert_eq!(v1["stuckSeats"], json!([]));
-        assert_eq!(v1["seats"], json!([{"seat": "s-000001", "role": "reader"}]));
+        assert_eq!(v1["stuck"], json!([]));
+        assert_eq!(
+            world.active_seats("wait"),
+            json!([{"seat": "s-000001", "role": "reader"}])
+        );
         assert!(world.read_log().contains("telar wait s-000001 · reader"));
         assert!(!world.read_log().contains("· lead"));
-        assert_eq!(v1["unseatedDebts"].as_array().unwrap().len(), 1);
-        assert_eq!(v1["unseatedDebts"][0]["role"], json!("lead"));
-        assert_eq!(v1["unseatedDebts"][0]["waiting"], json!(false));
+        assert_eq!(v1["waiting"][0]["case"], json!("c-000001"));
 
         apply_inputs(
             &world.xdg_data.join("telar/wait/trail.sqlite"),
-            &bind_case("lead", &v1["unseatedDebts"][0]["case"]),
+            &bind_case("lead", &json!("c-000001")),
         );
 
-        assert_eq!(world.host_once()["stuckSeats"], json!([]));
+        assert_eq!(world.host_once()["stuck"], json!([]));
         assert!(!world.read_log().contains("· lead"));
 
         for turns in [1, 2] {
             set_wait_threads(&world, turns);
-            assert_eq!(world.host_once()["stuckSeats"], json!([]));
+            assert_eq!(world.host_once()["stuck"], json!([]));
             assert_eq!(tell_lines(&world).len(), 0);
         }
 
@@ -1359,7 +1442,7 @@ export default {{
             .code(0);
 
         let v3 = world.host_once();
-        assert_eq!(v3["stuckSeats"], json!([]));
+        assert_eq!(v3["stuck"], json!([]));
         let tells = tell_lines(&world);
         assert_eq!(tells.len(), 1);
         assert!(tells[0].contains("thread=thread-2"));
@@ -1386,18 +1469,17 @@ export default {
         fs::write(world.config_dir.join("telar.config.ts"), cfg).unwrap();
 
         let view = world.host_once();
-        assert_eq!(view["stuckSeats"], json!([]));
+        assert_eq!(view["stuck"], json!([]));
         assert_eq!(world.read_log(), "");
-        assert_eq!(view["unseatedDebts"], json!([]));
         assert_eq!(
-            view["seats"],
+            world.active_seats("manual"),
             json!([{"seat": "s-000001", "role": "worker"}])
         );
 
         let second = world.host_once();
-        assert_eq!(second["stuckSeats"], json!([]));
+        assert_eq!(second["stuck"], json!([]));
         assert_eq!(
-            second["seats"],
+            world.active_seats("manual"),
             json!([{"seat": "s-000001", "role": "worker"}])
         );
         assert_eq!(world.read_log(), "");
@@ -1433,18 +1515,23 @@ export default {{
         let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
         assert!(stderr.contains("SEAT_KEY_UNRESOLVED"), "{stderr}");
         let view = world.host_once();
-        assert_eq!(view["seats"], json!([]));
-        let unseated = view["unseatedDebts"].as_array().unwrap();
-        assert_eq!(unseated.len(), 1);
+        assert_eq!(world.active_seats("acme"), json!([]));
+        let errors = view["instances"][0]["seatKeyErrors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
         assert_eq!(
-            unseated[0]["error"],
+            errors[0],
             json!({
+                "role": "worker",
+                "case": "c-000001",
                 "code": "SEAT_KEY_UNRESOLVED",
                 "message": "role worker binds by field title, and case c-000001 has no such key",
                 "fix": "the case needs field title",
             })
         );
-        assert_eq!(world.host_show()["unseatedDebts"], view["unseatedDebts"]);
+        assert_eq!(
+            world.host_show()["instances"][0]["seatKeyErrors"],
+            view["instances"][0]["seatKeyErrors"]
+        );
     }
 
     fn write_manual_config(world: &FakeWorld, initial_cases: &str) {
@@ -1690,12 +1777,8 @@ export default {{
             .code(0);
     }
 
-    fn has_role_seat(view: &Value, role: &str) -> bool {
-        view["seats"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s["role"] == role)
+    fn has_role_seat(seats: &Value, role: &str) -> bool {
+        seats.as_array().unwrap().iter().any(|s| s["role"] == role)
     }
 
     #[test]
@@ -1705,26 +1788,27 @@ export default {{
         write_closing_setup(&world, &runner_bin);
 
         let v1 = world.host_once();
-        assert_eq!(v1["stuckSeats"], json!([]));
+        assert_eq!(v1["stuck"], json!([]));
         assert!(
             world
                 .read_log()
                 .contains("telar closewait s-000001 · reader")
         );
         assert!(!world.read_log().contains("· lead") && !world.read_log().contains("· user"));
-        assert_eq!(v1["unseatedDebts"][0]["role"], json!("lead"));
-        assert_eq!(v1["unseatedDebts"][0]["waiting"], json!(false));
+        assert_eq!(v1["waiting"][0]["case"], json!("c-000001"));
 
-        bind_closewait_lead(&world, &v1["unseatedDebts"][0]["case"]);
-        assert_eq!(world.host_once()["stuckSeats"], json!([]));
+        bind_closewait_lead(&world, &json!("c-000001"));
+        assert_eq!(world.host_once()["stuck"], json!([]));
         assert_eq!(tell_lines(&world).len(), 0);
 
         answer_seat(&world, "closewait/s-000001", "c-000002", "empty.json", "{}");
 
         let v2 = world.host_once();
-        assert_eq!(v2["stuckSeats"], json!([]));
-        assert_eq!(v2["unseatedDebts"], json!([]));
-        assert!(!world.read_log().contains("· user") && has_role_seat(&v2, "user"));
+        assert_eq!(v2["stuck"], json!([]));
+        assert!(
+            !world.read_log().contains("· user")
+                && has_role_seat(&world.active_seats("closewait"), "user")
+        );
         let tells = tell_lines(&world);
         assert_eq!(tells.len(), 1);
         assert!(
@@ -1740,8 +1824,8 @@ export default {{
         );
 
         let v3 = world.host_once();
-        assert_eq!(v3["unseatedDebts"], json!([]));
-        assert_eq!(v3["stuckSeats"], json!([]));
+        assert_eq!(v3["stuck"], json!([]));
+        assert_eq!(v3["running"], json!([]));
         let seat_show = world
             .seat_cmd("closewait/s-000002", &world.root)
             .args(["show", "--json", "--full"])
@@ -1818,7 +1902,11 @@ export default {{
                 .read_log()
                 .contains("telar closewait s-000001 · setter")
         );
-        assert_eq!(v1["unseatedDebts"], json!([]));
+        assert_eq!(v1["stuck"], json!([]));
+        assert_eq!(
+            world.active_seats("closewait"),
+            json!([{"seat": "s-000001", "role": "setter"}])
+        );
         apply_inputs(
             &world.xdg_data.join("telar/closewait/trail.sqlite"),
             &bind_case("lead", &json!("c-000001")),
@@ -2026,7 +2114,7 @@ export default {{
         write_standing_runner_config(&world, &runner_bin, &check_bin);
 
         let initial = world.host_once();
-        assert_eq!(initial["stuckSeats"], json!([]));
+        assert_eq!(initial["stuck"], json!([]));
         assert_eq!(
             world
                 .read_log()
@@ -2039,7 +2127,7 @@ export default {{
         for turns in [1, 2, 3] {
             set_fake_thread(&world, "idle", turns);
             let view = world.host_once();
-            assert_eq!(view["stuckSeats"], json!([]));
+            assert_eq!(view["stuck"], json!([]));
             assert_eq!(tell_lines(&world).len(), 0);
         }
         assert!(
@@ -2102,39 +2190,35 @@ export default {{
         let active = json!([{"seat": "s-000001", "role": "worker"}]);
 
         write_field_seat_config(&world, &runner_bin, by_field, case1);
-        assert_eq!(world.host_once()["seats"], active);
-        assert_eq!(
+        drop(world.host_once());
+        assert_eq!(world.active_seats("acme"), active);
+        let spawns = || {
             world
                 .read_log()
                 .lines()
                 .filter(|l| l.starts_with("SPAWN "))
-                .count(),
-            1
-        );
+                .count()
+        };
+        assert_eq!(spawns(), 1);
 
         answer_empty(&world, "acme/s-000001", "c-000001");
         set_fake_thread(&world, "idle", 1);
         let gap = world.host_once();
-        assert_eq!(gap["endedSeats"], json!([]));
-        assert_eq!(gap["seats"], active);
+        assert_eq!(gap["running"], json!([]));
+        assert_eq!(world.active_seats("acme"), active);
         assert!(!world.read_log().contains("ARCHIVE"));
 
         write_field_seat_config(&world, &runner_bin, by_field, &format!("{case1}, {case2}"));
-        assert_eq!(world.host_once()["seats"], active);
-        assert_eq!(
-            world
-                .read_log()
-                .lines()
-                .filter(|l| l.starts_with("SPAWN "))
-                .count(),
-            1
-        );
+        drop(world.host_once());
+        assert_eq!(world.active_seats("acme"), active);
+        assert_eq!(spawns(), 1);
         let tells = tell_lines(&world);
         assert_eq!(tells.len(), 1);
         assert!(tells[0].contains("TELL thread=thread-1 seat=acme/s-000001"));
 
         answer_empty(&world, "acme/s-000001", "c-000002");
-        assert_eq!(world.host_once()["seats"], active);
+        drop(world.host_once());
+        assert_eq!(world.active_seats("acme"), active);
         assert!(!world.read_log().contains("ARCHIVE"));
 
         write_field_seat_config(
@@ -2143,8 +2227,8 @@ export default {{
             r#"{ by: "case" }"#,
             &format!("{case1}, {case2}"),
         );
-        let displaced = world.host_once();
-        assert_eq!(displaced["seats"], json!([]));
+        drop(world.host_once());
+        assert_eq!(world.active_seats("acme"), json!([]));
         assert!(world.read_log().contains("ARCHIVE thread=thread-1"));
     }
 
@@ -2182,7 +2266,7 @@ export default {{
 
         write_standing_all_config(&world, &runner_bin, &format!("{c1}, {c2}"));
         let booted = world.host_once();
-        assert_eq!(booted["stuckSeats"], json!([]));
+        assert_eq!(booted["stuck"], json!([]));
         let spawn = world
             .read_log()
             .lines()
@@ -2201,11 +2285,11 @@ export default {{
 
         answer_empty(&world, "acme/s-000001", "c-000002");
         set_fake_thread(&world, "idle", 1);
-        assert_eq!(world.host_once()["stuckSeats"], json!([]));
+        assert_eq!(world.host_once()["stuck"], json!([]));
         assert_eq!(tell_lines(&world).len(), 0);
 
         write_standing_all_config(&world, &runner_bin, &format!("{c1}, {c2}, {c3}"));
-        assert_eq!(world.host_once()["stuckSeats"], json!([]));
+        assert_eq!(world.host_once()["stuck"], json!([]));
         let tells = tell_lines(&world);
         assert_eq!(tells.len(), 1);
         assert!(tells[0].contains("you have work."), "{}", tells[0]);
@@ -2213,7 +2297,7 @@ export default {{
 
         answer_empty(&world, "acme/s-000001", "c-000003");
         set_fake_thread(&world, "idle", 2);
-        assert_eq!(world.host_once()["stuckSeats"], json!([]));
+        assert_eq!(world.host_once()["stuck"], json!([]));
         assert_eq!(tell_lines(&world).len(), 1);
     }
 
@@ -2230,7 +2314,7 @@ export default {{
             &runner_bin,
             &format!("{standing}, {standing}, {real}"),
         );
-        assert_eq!(world.host_once()["stuckSeats"], json!([]));
+        assert_eq!(world.host_once()["stuck"], json!([]));
         let log = world.read_log();
         let spawn = log
             .lines()
@@ -2240,7 +2324,7 @@ export default {{
 
         answer_empty(&world, "acme/s-000001", "c-000003");
         set_fake_thread(&world, "idle", 1);
-        assert_eq!(world.host_once()["stuckSeats"], json!([]));
+        assert_eq!(world.host_once()["stuck"], json!([]));
         assert_eq!(tell_lines(&world), Vec::<String>::new());
         let turn: Value = serde_json::from_str(
             &fs::read_to_string(world.xdg_state.join("telar/acme/turns/s-000001.json")).unwrap(),
@@ -2361,7 +2445,10 @@ export default {{
             .stdout
             .clone();
         let all: Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(&all["instances"][0]["stuckSeats"], expected);
+        assert_eq!(
+            strip_stuck_volatile(&all["stuck"]),
+            strip_stuck_volatile(expected)
+        );
     }
 
     fn assert_consecutive_failure_marks_stuck(
@@ -2373,7 +2460,7 @@ export default {{
         assert!(first_stderr.contains("seat s-000001:"), "{first_stderr}");
         assert!(first_stderr.contains(expected_error), "{first_stderr}");
         assert!(!first_stderr.contains("STUCK_NOTICE"), "{first_stderr}");
-        assert_eq!(world.host_show()["stuckSeats"], json!([]));
+        assert_eq!(world.host_show()["stuck"], json!([]));
         let turn: Value = serde_json::from_str(
             &fs::read_to_string(world.xdg_state.join("telar/acme/turns/s-000001.json")).unwrap(),
         )
@@ -2387,11 +2474,23 @@ export default {{
         );
         assert!(stderr.contains("seat=s-000001"), "{stderr}");
         assert!(stderr.contains(expected_error), "{stderr}");
-        let stuck = world.host_show()["stuckSeats"].clone();
+        let stuck = world.host_show()["stuck"].clone();
         assert_eq!(stuck.as_array().unwrap().len(), 1);
-        assert_eq!(stuck[0]["seat"], json!("s-000001"));
-        assert_eq!(&stuck[0]["thread"], expected_thread);
-        assert!(stuck[0]["error"].as_str().unwrap().contains(expected_error));
+        assert_eq!(stuck[0]["case"], json!("c-000001"));
+        assert_eq!(stuck[0]["role"], json!("worker"));
+        assert!(
+            stuck[0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains(expected_error),
+            "{stuck}"
+        );
+        let case_status = world.case_json("c-000001")["status"].clone();
+        assert_eq!(case_status["seat"], json!("s-000001"));
+        assert_eq!(
+            case_status.get("thread").unwrap_or(&Value::Null),
+            expected_thread
+        );
         let user_show = bare_show_json(world);
         assert_eq!(user_show["seat"]["role"], json!("user"));
         let unread = user_show["unread"].as_array().unwrap();
@@ -2414,11 +2513,11 @@ export default {{
         let p1 = run_host_once_stderr(&world);
         assert!(p1.contains("timed out after 10000ms"), "{p1}");
         assert!(!p1.contains("STUCK_NOTICE"), "{p1}");
-        assert_eq!(world.host_show()["stuckSeats"], json!([]));
+        assert_eq!(world.host_show()["stuck"], json!([]));
 
         fs::remove_file(&spawn_fail).unwrap();
         assert_eq!(run_host_once_stderr(&world), "");
-        assert_eq!(world.host_show()["stuckSeats"], json!([]));
+        assert_eq!(world.host_show()["stuck"], json!([]));
         let spawns = world
             .read_log()
             .lines()
@@ -2435,11 +2534,11 @@ export default {{
         let p3 = run_host_once_stderr(&world);
         assert!(p3.contains("transient tell timeout"), "{p3}");
         assert!(!p3.contains("STUCK_NOTICE"), "{p3}");
-        assert_eq!(world.host_show()["stuckSeats"], json!([]));
+        assert_eq!(world.host_show()["stuck"], json!([]));
 
         fs::remove_file(&tell_fail).unwrap();
         assert_eq!(run_host_once_stderr(&world), "");
-        assert_eq!(world.host_show()["stuckSeats"], json!([]));
+        assert_eq!(world.host_show()["stuck"], json!([]));
         assert_eq!(tell_lines(&world).len(), 2);
     }
 
@@ -2461,7 +2560,7 @@ export default {{
         fs::write(&tell_fail, "intermittent tell timeout").unwrap();
         let f1 = run_host_once_stderr(&world);
         assert!(f1.contains("intermittent tell timeout") && !f1.contains("STUCK_NOTICE"));
-        assert_eq!(world.host_show()["stuckSeats"], json!([]));
+        assert_eq!(world.host_show()["stuck"], json!([]));
 
         set_fake_thread(&world, "active", 1);
         assert_eq!(run_host_once_stderr(&world), "");
@@ -2474,11 +2573,11 @@ export default {{
         set_fake_thread(&world, "idle", 1);
         let f2 = run_host_once_stderr(&world);
         assert!(f2.contains("intermittent tell timeout") && !f2.contains("STUCK_NOTICE"));
-        assert_eq!(world.host_show()["stuckSeats"], json!([]));
+        assert_eq!(world.host_show()["stuck"], json!([]));
 
         let f3 = run_host_once_stderr(&world);
         assert!(f3.contains("STUCK_NOTICE target=role:user "), "{f3}");
-        assert_eq!(world.host_show()["stuckSeats"].as_array().unwrap().len(), 1);
+        assert_eq!(world.host_show()["stuck"].as_array().unwrap().len(), 1);
     }
 
     #[test]
@@ -2501,7 +2600,10 @@ export default {{
                 "pass {pass} must be silent"
             );
         }
-        assert_eq!(world.host_show()["stuckSeats"], stuck);
+        assert_eq!(
+            strip_stuck_volatile(&world.host_show()["stuck"]),
+            strip_stuck_volatile(&stuck)
+        );
         let spawns = world
             .read_log()
             .lines()
@@ -2510,17 +2612,20 @@ export default {{
         assert_eq!(spawns, 2);
 
         let text = status_text(&world);
+        assert!(text.contains("\nstuck\n"), "{text}");
         assert!(
-            text.contains("\nstuck seats\n  s-000001  worker  -  "),
+            text.lines().any(|l| l.contains("c-000001")
+                && l.contains("worker")
+                && l.contains("auth token expired")),
             "{text}"
         );
-        assert!(text.contains("auth token expired"), "{text}");
-        assert!(text.contains("\nworking now\n  nothing"), "{text}");
+        assert!(!text.contains("s-000001"), "{text}");
+        assert_eq!(world.host_show()["running"], json!([]));
 
         answer_empty(&world, "acme/s-000001", "c-000001");
         assert_eq!(run_host_once_stderr(&world), "");
-        assert_eq!(world.host_show()["stuckSeats"], json!([]));
-        assert!(!status_text(&world).contains("\nstuck seats\n"));
+        assert_eq!(world.host_show()["stuck"], json!([]));
+        assert!(!status_text(&world).contains("\nstuck\n"));
         let notices_file = world.xdg_state.join("telar/acme/stuck-notices.json");
         if notices_file.exists() {
             let map: Value =
@@ -2547,11 +2652,13 @@ export default {{
         );
         assert!(stderr.contains("c-000001"), "{stderr}");
         assert_eq!(tell_lines(&world).len(), 0);
-        let stuck = world.host_show()["stuckSeats"].clone();
+        let stuck = world.host_show()["stuck"].clone();
         assert_eq!(stuck.as_array().unwrap().len(), 1);
-        assert_eq!(stuck[0]["seat"], json!("s-000001"));
-        assert_eq!(stuck[0]["thread"], json!("thread-1"));
-        assert!(stuck[0].get("error").is_none(), "{stuck}");
+        assert_eq!(stuck[0]["case"], json!("c-000001"));
+        assert_eq!(stuck[0]["role"], json!("worker"));
+        let case_status = world.case_json("c-000001")["status"].clone();
+        assert_eq!(case_status["seat"], json!("s-000001"));
+        assert_eq!(case_status["thread"], json!("thread-1"));
         let user_show = bare_show_json(&world);
         assert_eq!(user_show["seat"]["role"], json!("user"));
         assert_eq!(user_show["unread"].as_array().unwrap().len(), 1);
@@ -2586,18 +2693,54 @@ export default {{
         assert_eq!(run_host_once_stderr(&world), "");
         assert_eq!(tell_lines(&world).len(), 2);
         let text = status_text(&world);
+        assert!(text.contains("\nstuck\n"), "{text}");
         assert!(
-            text.contains("\nstuck seats\n  s-000001  worker  thread-1  "),
+            text.lines().any(|l| l.contains("c-000001")
+                && l.contains("worker")
+                && l.contains("permanent tell failure")),
             "{text}"
         );
-        assert!(text.contains("permanent tell failure"), "{text}");
-        assert!(text.contains("\nworking now\n  nothing"), "{text}");
+        assert!(!text.contains("s-000001"), "{text}");
+        assert_eq!(world.host_show()["running"], json!([]));
 
         fs::remove_file(&world.check_file).unwrap();
         answer_empty(&world, "acme/s-000001", "c-000001");
         set_fake_thread(&world, "active", 1);
         assert_eq!(run_host_once_stderr(&world), "");
-        assert_eq!(world.host_show()["stuckSeats"], json!([]));
+        assert_eq!(world.host_show()["stuck"], json!([]));
         assert_eq!(tell_lines(&world).len(), 2);
+    }
+
+    #[test]
+    fn standing_only_seat_wake_failure_shows_in_stuck_and_fails_status_check() {
+        let world = FakeWorld::new("host-standing-wake-fail-stuck");
+        write_installation_module(&world);
+        let spawn_fail = world.root.join("spawn-fail");
+        let tell_fail = world.root.join("tell-fail");
+        fs::write(&spawn_fail, "standing wake broken").unwrap();
+        let runner_bin = write_failing_runner(&world, &spawn_fail, &tell_fail);
+        let standing = r#"{ kind: "open", protocol: "work", data: { title: "Area" } }"#;
+        write_standing_all_config(&world, &runner_bin, standing);
+
+        let p1 = run_host_once_stderr(&world);
+        assert!(p1.contains("standing wake broken"), "{p1}");
+        let stderr = run_host_once_stderr(&world);
+        assert!(stderr.contains("STUCK_NOTICE "), "{stderr}");
+        let doc = world.host_show();
+        assert_eq!(doc["stuck"].as_array().unwrap().len(), 1, "{doc}");
+        assert_eq!(doc["stuck"][0]["case"], json!("c-000001"), "{doc}");
+        assert_eq!(doc["stuck"][0]["role"], json!("worker"), "{doc}");
+        assert!(
+            doc["stuck"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("standing wake broken"),
+            "{doc}"
+        );
+        world
+            .telar()
+            .args(["status", "--check", "--json"])
+            .assert()
+            .code(1);
     }
 }

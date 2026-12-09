@@ -175,7 +175,7 @@ protocol("bad", {
       );
       // 3. Admit the emitted spec as an installation's spec and read the host view
       const shown = admitWithTelar(JSON.parse(specJson)).showJson;
-      expect(JSON.parse(shown)).toMatchObject({ format: "telar.show/1" });
+      expect(JSON.parse(shown)).toMatchObject({ format: "telar.status/2" });
 
       // 4. The consumer has no rolldown, so telar-module refuses with the install fix
       const manifest: unknown = JSON.parse(

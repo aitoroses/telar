@@ -585,10 +585,13 @@ export const call = multi.call;
         let log = fs::read_to_string(team.log()).unwrap();
         assert!(!log.contains("s-000001"), "manual seat touched: {log}");
         assert!(log.contains("END s-000002 worker ref-s-000002"), "{log}");
-        assert_eq!(
-            json_out(&team, &["status", "--json"])["seats"],
-            serde_json::json!([])
-        );
+        let status = json_out(&team, &["status", "--json"]);
+        assert_eq!(status["running"], serde_json::json!([]));
+        assert_eq!(status["yourTurn"], serde_json::json!([]));
+        assert_eq!(status["waiting"], serde_json::json!([]));
+        assert_eq!(status["stuck"], serde_json::json!([]));
+        let c1 = json_out(&team, &["case", "c-000001", "--json"]);
+        assert_eq!(c1["state"], "done");
     }
 
     #[test]
@@ -621,11 +624,8 @@ export const call = multi.call;
             .assert()
             .code(0);
 
-        let status = json_out(&team, &["status", "--json"]);
-        let msg_id = status["unreadSeats"][0]["messages"][0]["message"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let show = json_out(&team, &["show", "--json", "--seat", "s-000002"]);
+        let msg_id = show["unread"][0]["message"].as_str().unwrap().to_owned();
         let read_out = team.telar().args(["read", &msg_id]).assert().code(0);
         assert!(
             String::from_utf8_lossy(&read_out.get_output().stdout).contains("READ_RECORDED"),

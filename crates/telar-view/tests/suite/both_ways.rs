@@ -4,23 +4,28 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::path::Path;
-    use telar_core::case::{ReplayedWorld, replay_from_store};
-    use telar_core::protocol::{CaseId, ValidatorRegistry, parse_exact_json, validate_json_schema};
+    use telar_core::case::{MissingNeed, ReplayedWorld, replay_from_store};
+    use telar_core::protocol::{
+        CaseId, FieldName, ProtocolName, ValidatorRegistry, parse_exact_json, validate_json_schema,
+    };
     use telar_core::seat::SeatId;
-    use telar_core::trail::{Entry, Fact, StoredEntry, StoredProvenance};
+    use telar_core::trail::{Entry, Fact, StoredEntry, StoredProvenance, WaitTarget};
     use telar_core::world::{GrantIssuer, PowerKind, TimestampMs};
     use telar_powers::files::FilesPower;
     use telar_scenario::fixture::write_trail;
     use telar_store::sqlite::SqliteTrailStore;
     use telar_view::build::{
         CaseInputs, CasesFilter, CasesInputs, DataMode, InstanceCases, InstanceViewRows,
-        InstanceVocab, ListLayout, PhaseFilter, ShowInputs, ShowMode, StoryMode, ViewFilter,
-        ViewInputs, case, case_inputs, case_inputs_scoped, case_with_data, cases, show, story,
-        view,
+        InstanceVocab, ListLayout, PhaseFilter, ShowInputs, ShowMode, StatusCaseInput,
+        StatusCaseKind, StatusInputs, StatusInstanceInput, StatusSinceInput, StoryMode, ViewFilter,
+        ViewInputs, case, case_inputs, case_inputs_scoped, case_with_data, cases,
+        format_missing_need_scoped, show, status, story, view,
     };
     use telar_view::doc::{
-        CaseDoc, CasesDoc, CasesScope, ColumnRole, ScalarColumnRole, ShowBriefFieldDoc, ShowDoc,
-        ShowOptionalStepDoc, StoryDoc, ViewArgMeta, ViewDoc, ViewMeta,
+        CaseDoc, CaseStatusDoc, CasesDoc, CasesScope, ColumnRole, ScalarColumnRole,
+        ShowBriefFieldDoc, ShowDoc, ShowOptionalStepDoc, ShowWaitingDoc, StatusCheckDoc,
+        StatusCheckErrorDoc, StatusDoc, StatusErrorDoc, StatusPinnedDoc, StatusRotatedDoc,
+        StatusSeatKeyErrorDoc, StatusUnobservableDoc, StoryDoc, ViewArgMeta, ViewDoc, ViewMeta,
     };
     use telar_view::layout::{Layout, Toggle};
     use telar_view::render::{
@@ -38,6 +43,8 @@ mod tests {
     const CASES_SCHEMA: &str = include_str!("../../../../docs/design/telar.cases.v1.schema.json");
     const VIEW_SCHEMA: &str = include_str!("../../../../docs/design/telar.view.v1.schema.json");
     const SHOW_V2_SCHEMA: &str = include_str!("../../../../docs/design/telar.show.v2.schema.json");
+    const STATUS_V2_SCHEMA: &str =
+        include_str!("../../../../docs/design/telar.status.v2.schema.json");
 
     fn world(name: &str) -> (ReplayedWorld, TimestampMs) {
         let dir = telar_scratch::scratch(name).unwrap();
@@ -1770,6 +1777,7 @@ mod tests {
         let segs: Vec<&str> = ptr.split('/').collect();
         let (array_ptr, idx_str) = match segs.as_slice() {
             ["", "optionalSteps", idx, ..] => (String::from("/optionalSteps"), *idx),
+            ["", "waiting", idx, ..] => (String::from("/waiting"), *idx),
             [
                 "",
                 "debts",
@@ -1798,7 +1806,7 @@ mod tests {
         let segs: Vec<&str> = ptr.split('/').collect();
         matches!(
             segs.as_slice(),
-            ["", "optionalSteps"]
+            ["", "optionalSteps" | "waiting"]
                 | [
                     "",
                     "debts",
@@ -1828,6 +1836,7 @@ mod tests {
                     _,
                     "protocol" | "state" | "waiting"
                 ]
+                | ["", "waiting", _, "title" | "missing"]
                 | ["", "optionalSteps", _, "role" | "step" | "what"]
                 | ["", "unread", _, "kind"]
         )
@@ -1905,6 +1914,7 @@ mod tests {
                 world: &w,
                 seat_id: &seat_id,
                 sections: sections.clone(),
+                stranded: BTreeMap::new(),
                 now,
                 mode,
             })
@@ -1946,6 +1956,7 @@ mod tests {
             world: &w,
             seat_id: &seat_id,
             sections: BTreeMap::new(),
+            stranded: BTreeMap::new(),
             now,
             mode: ShowMode::Compact,
         })
@@ -2127,6 +2138,7 @@ mod tests {
             world: &w,
             seat_id: &seat_id,
             sections: BTreeMap::new(),
+            stranded: BTreeMap::new(),
             now,
             mode: ShowMode::Compact,
         })
@@ -2166,6 +2178,7 @@ mod tests {
                 world: &w,
                 seat_id: &seat_id,
                 sections: BTreeMap::new(),
+                stranded: BTreeMap::new(),
                 now,
                 mode,
             })
@@ -2199,6 +2212,7 @@ mod tests {
             world: &w,
             seat_id: &seat_id,
             sections: BTreeMap::new(),
+            stranded: BTreeMap::new(),
             now,
             mode: ShowMode::Compact,
         })
@@ -2310,6 +2324,7 @@ mod tests {
                 world: &w,
                 seat_id: &seat_id,
                 sections: BTreeMap::new(),
+                stranded: BTreeMap::new(),
                 now,
                 mode,
             })
@@ -2343,6 +2358,7 @@ mod tests {
             world: &w,
             seat_id: &seat_id,
             sections: BTreeMap::new(),
+            stranded: BTreeMap::new(),
             now,
             mode: ShowMode::Compact,
         })
@@ -2373,5 +2389,397 @@ mod tests {
         });
         let err = verify_show_both_ways(&doc, &lines, &lay, ShowMode::Compact).unwrap_err();
         assert!(err.starts_with("(b) /optionalSteps/10/"), "{err}");
+    }
+
+    fn both_ways_status(doc: &StatusDoc, lines: &[Line], now: TimestampMs) -> Result<(), String> {
+        let value = serde_json::to_value(doc).map_err(|e| e.to_string())?;
+        let spans: Vec<&Span> = lines.iter().flatten().collect();
+        sources_render_their_values(&value, &spans, now)?;
+        let mut all = Vec::new();
+        leaves(&value, "", &mut all);
+        for pointer in all {
+            let is_args = pointer.contains("/unobservable/") && pointer.contains("/args/")
+                || pointer.contains("/checkErrors/") && pointer.contains("/args/");
+            let seen = spans
+                .iter()
+                .any(|span| span.source.as_deref() == Some(pointer.as_str()));
+            if !seen && !is_args && !json_only_in(&pointer, StatusDoc::JSON_ONLY) {
+                return Err(format!("(b) {pointer} is in the JSON and not in the text"));
+            }
+        }
+        labels_are_in_the_vocabulary(&spans, StatusDoc::LABELS)
+    }
+
+    fn sample_status_cases(now: TimestampMs) -> Vec<StatusCaseInput> {
+        let ago = |ms: i64| TimestampMs::new(now.as_i64().saturating_sub(ms));
+        vec![
+            StatusCaseInput {
+                case: String::from("c-000001"),
+                instance: String::from("telar"),
+                protocol: String::from("brief"),
+                state: String::from("open"),
+                title: String::from("Approve release"),
+                since_ms: ago(120_000),
+                kind: StatusCaseKind::YourTurn {
+                    roles: vec![String::from("user")],
+                },
+            },
+            StatusCaseInput {
+                case: String::from("c-000002"),
+                instance: String::from("telar"),
+                protocol: String::from("outcome"),
+                state: String::from("building"),
+                title: String::from("Ship P4"),
+                since_ms: ago(300_000),
+                kind: StatusCaseKind::Stuck {
+                    role: Some(String::from("builder")),
+                    reason: String::from("ended idle without acting"),
+                    last_reply: Some(String::from("waiting on check")),
+                },
+            },
+            StatusCaseInput {
+                case: String::from("c-000003"),
+                instance: String::from("telar"),
+                protocol: String::from("outcome"),
+                state: String::from("building"),
+                title: String::from("Build feature"),
+                since_ms: ago(60_000),
+                kind: StatusCaseKind::Running {
+                    roles: vec![String::from("builder")],
+                },
+            },
+            StatusCaseInput {
+                case: String::from("c-000004"),
+                instance: String::from("telar"),
+                protocol: String::from("outcome"),
+                state: String::from("shaped"),
+                title: String::from("Queued slice"),
+                since_ms: ago(180_000),
+                kind: StatusCaseKind::Waiting {
+                    missing: String::from("waiting for slot build (2/2)"),
+                },
+            },
+        ]
+    }
+
+    fn sample_status_checks() -> Vec<StatusCheckDoc> {
+        vec![
+            StatusCheckDoc {
+                name: String::from("trail"),
+                ok: true,
+                detail: None,
+            },
+            StatusCheckDoc {
+                name: String::from("stuck"),
+                ok: false,
+                detail: Some(String::from("1 stuck")),
+            },
+        ]
+    }
+
+    fn sample_status_instance(now: TimestampMs) -> StatusInstanceInput {
+        StatusInstanceInput {
+            name: String::from("telar"),
+            host: String::from("ok"),
+            telar_version: Some(String::from("5.0.0")),
+            cli_version: Some(String::from("6.0.0")),
+            install_name: Some(String::from("guild")),
+            install_version: Some(String::from("v0.36.0")),
+            imports: vec![String::from("aitoroses/telar-guild@v0.36.0")],
+            last_pass_at: Some(now.as_i64().saturating_sub(30_000)),
+            hint: Some(String::from("Start host")),
+            error: Some(StatusErrorDoc {
+                code: String::from("HOST_WARN"),
+                message: String::from("transient glitch"),
+            }),
+            unobservable: vec![StatusUnobservableDoc {
+                check: String::from("github.merged"),
+                args: json!({"repo": "api"}),
+                why: String::from("no pull request"),
+                since: now.as_i64().saturating_sub(60_000),
+            }],
+            check_errors: vec![StatusCheckErrorDoc {
+                check: String::from("ci.green"),
+                args: json!({"head": "abc"}),
+                code: String::from("CHECK_ERROR"),
+                message: String::from("timeout"),
+                fix: String::from("retry"),
+            }],
+            seat_key_errors: vec![StatusSeatKeyErrorDoc {
+                role: String::from("lead"),
+                case: String::from("c-000001"),
+                code: String::from("SEAT_KEY_UNRESOLVED"),
+                message: String::from("missing field"),
+                fix: String::from("set field"),
+            }],
+            pinned: vec![StatusPinnedDoc {
+                case: String::from("c-000005"),
+                protocol: String::from("outcome"),
+                state: String::from("open"),
+                version: "a".repeat(64),
+                why: String::from("not moved yet"),
+            }],
+            rotated_seats: vec![StatusRotatedDoc {
+                role: String::from("builder"),
+                case: Some(String::from("c-000002")),
+                rotations: 3,
+            }],
+            checks: Some(sample_status_checks()),
+            cases: sample_status_cases(now),
+        }
+    }
+
+    fn sample_status_inputs(now: TimestampMs) -> StatusInputs {
+        StatusInputs {
+            multi_instance: true,
+            instances: vec![sample_status_instance(now)],
+            since: Some(StatusSinceInput {
+                raw: String::from("1d"),
+                cutoff: TimestampMs::new(now.as_i64().saturating_sub(86_400_000)),
+                opened: 4,
+                closed: 2,
+                cancelled: 1,
+            }),
+            now,
+        }
+    }
+
+    #[test]
+    fn status_doc_v2_holds_both_ways_and_schema() {
+        let now = TimestampMs::new(1_796_800_000_000);
+        let lay = Layout {
+            width: Some(80),
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let doc = status(&sample_status_inputs(now));
+        let schema = parse_exact_json(STATUS_V2_SCHEMA).unwrap();
+        let json_text = render::json(&doc).unwrap();
+        let errors = validate_json_schema(&schema, &[], &parse_exact_json(&json_text).unwrap());
+        assert!(errors.is_empty(), "{json_text}: {errors:?}");
+        let rendered = render::status(&doc, &lay);
+        both_ways_status(&doc, &rendered, now).unwrap();
+        let text = render::plain(&rendered);
+        for heading in ["your turn", "stuck", "running", "waiting"] {
+            assert!(
+                text.lines().any(|l| l == heading),
+                "missing heading {heading} in:\n{text}"
+            );
+        }
+        assert!(text.contains("waiting for slot build (2/2)"), "{text}");
+        assert!(text.contains("next: telar case <id>"), "{text}");
+
+        let empty = status(&StatusInputs {
+            multi_instance: false,
+            instances: Vec::new(),
+            since: None,
+            now,
+        });
+        let empty_lines = render::status(&empty, &lay);
+        both_ways_status(&empty, &empty_lines, now).unwrap();
+        let empty_text = render::plain(&empty_lines);
+        for heading in ["your turn", "stuck", "running", "waiting"] {
+            assert!(
+                empty_text
+                    .lines()
+                    .any(|l| l.starts_with(heading) && l.ends_with("nothing")),
+                "empty group {heading} missing in:\n{empty_text}"
+            );
+        }
+    }
+
+    #[test]
+    fn case_doc_stuck_holds_both_ways_and_schema() {
+        let (w, now) = world("base");
+        let mut inp = inputs(&w, "c-000001", now);
+        inp.status = Some(CaseStatusDoc {
+            kind: String::from("stuck"),
+            roles: Vec::new(),
+            missing: None,
+            role: Some(String::from("builder")),
+            seat: Some(String::from("s-000001")),
+            thread: Some(String::from("thread-1")),
+            reason: Some(String::from("ended idle without acting")),
+            last_reply: Some(String::from("holding for CI")),
+        });
+        let cdoc = case(&inp);
+        let cschema = parse_exact_json(SCHEMA).unwrap();
+        let cjson = render::json(&cdoc).unwrap();
+        let cerrs = validate_json_schema(&cschema, &[], &parse_exact_json(&cjson).unwrap());
+        assert!(cerrs.is_empty(), "{cjson}: {cerrs:?}");
+        let clines = lines(&cdoc, now);
+        both_ways(&cdoc, &clines, now).unwrap();
+        let ctext = render::plain(&clines);
+        assert!(
+            ctext.contains(
+                "stuck on builder (s-000001, thread thread-1): ended idle without acting",
+            ),
+            "{ctext}"
+        );
+        assert!(ctext.contains("last reply: holding for CI"), "{ctext}");
+        assert!(!ctext.contains("nobody owes"), "{ctext}");
+    }
+
+    #[test]
+    fn show_doc_waiting_holds_both_ways_and_preserves_digest() {
+        let (w, now) = world("base");
+        let lay = Layout {
+            width: Some(80),
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let seat_id = SeatId::new("s-000002").unwrap();
+        let mut sdoc = show(&ShowInputs {
+            instance: String::from("fixture"),
+            world: &w,
+            seat_id: &seat_id,
+            sections: BTreeMap::new(),
+            stranded: BTreeMap::new(),
+            now,
+            mode: ShowMode::Compact,
+        })
+        .unwrap();
+        let before_digest = sdoc.digest.clone();
+        sdoc.waiting = (0..12)
+            .map(|i| ShowWaitingDoc {
+                case: format!("c-{i:06}"),
+                protocol: String::from("outcome"),
+                state: String::from("building"),
+                title: format!("Item {i}"),
+                missing: String::from("waiting on c-000099 (open)"),
+                stuck: false,
+            })
+            .collect();
+        assert_eq!(sdoc.digest, before_digest);
+        let sschema = parse_exact_json(SHOW_V2_SCHEMA).unwrap();
+        let sjson = render::json(&sdoc).unwrap();
+        let serrs = validate_json_schema(&sschema, &[], &parse_exact_json(&sjson).unwrap());
+        assert!(serrs.is_empty(), "{sjson}: {serrs:?}");
+        let slines = render::show(&sdoc, &lay, ShowMode::Compact);
+        verify_show_both_ways(&sdoc, &slines, &lay, ShowMode::Compact).unwrap();
+        let stext = render::plain(&slines);
+        assert!(
+            stext.contains("waiting (do nothing; you will be woken)"),
+            "{stext}"
+        );
+        assert!(
+            stext.contains("… 2 more waiting cases: telar show --full"),
+            "{stext}"
+        );
+    }
+
+    #[test]
+    fn scoped_missing_need_omits_out_of_view_cases_and_stranded_case_holds_both_ways() {
+        let (w, now) = world("base");
+        let c1 = CaseId::new("c-000001").unwrap();
+        let c2 = CaseId::new("c-000002").unwrap();
+        let c3 = CaseId::new("c-000003").unwrap();
+        let vis = BTreeSet::from([c1, c2.clone()]);
+
+        let children = MissingNeed::Children {
+            protocol: Some(ProtocolName::new("reading").unwrap()),
+            open: vec![c2, c3.clone()],
+        };
+        let scoped_children = format_missing_need_scoped(&children, Some(&w), Some(&vis));
+        assert!(scoped_children.contains("c-000002"), "{scoped_children}");
+        assert!(!scoped_children.contains("c-000003"), "{scoped_children}");
+        assert!(scoped_children.contains("+1 other"), "{scoped_children}");
+
+        let wait = MissingNeed::CaseWait {
+            targets: vec![WaitTarget::Case {
+                case_id: c3.clone(),
+            }],
+            reason: None,
+        };
+        let scoped_wait = format_missing_need_scoped(&wait, Some(&w), Some(&vis));
+        assert_eq!(scoped_wait, "waiting on 1 case");
+
+        let ended = MissingNeed::CasesEnded {
+            field: FieldName::new("after").unwrap(),
+            pending: vec![c3],
+        };
+        let scoped_ended = format_missing_need_scoped(&ended, Some(&w), Some(&vis));
+        assert_eq!(scoped_ended, "waiting on 1 case");
+
+        let mut inp = inputs(&w, "c-000001", now);
+        inp.status = Some(CaseStatusDoc {
+            kind: String::from("stuck"),
+            roles: Vec::new(),
+            missing: None,
+            role: None,
+            seat: None,
+            thread: None,
+            reason: Some(String::from("waits on github.merged: no pull request")),
+            last_reply: None,
+        });
+        let cdoc = case(&inp);
+        let clines = lines(&cdoc, now);
+        both_ways(&cdoc, &clines, now).unwrap();
+        let ctext = render::plain(&clines);
+        assert!(
+            ctext.contains("stuck: waits on github.merged: no pull request"),
+            "{ctext}"
+        );
+    }
+
+    fn waiting_row(case: &str, title: &str, missing: &str) -> ShowWaitingDoc {
+        ShowWaitingDoc {
+            case: case.to_owned(),
+            protocol: String::from("work"),
+            state: String::from("waiting"),
+            title: title.to_owned(),
+            missing: missing.to_owned(),
+            stuck: false,
+        }
+    }
+
+    #[test]
+    fn show_doc_stranded_waiting_case_renders_under_stuck_and_holds_both_ways() {
+        let (w, now) = world("base");
+        let lay = Layout {
+            width: Some(80),
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let seat_id = SeatId::new("s-000002").unwrap();
+        let mut sdoc = show(&ShowInputs {
+            instance: String::from("fixture"),
+            world: &w,
+            seat_id: &seat_id,
+            sections: BTreeMap::new(),
+            stranded: BTreeMap::new(),
+            now,
+            mode: ShowMode::Compact,
+        })
+        .unwrap();
+        sdoc.debts.clear();
+        sdoc.unread.clear();
+        let mut stranded_row = waiting_row(
+            "c-000001",
+            "Stranded",
+            "waits on github.merged (unobservable)",
+        );
+        stranded_row.stuck = true;
+        sdoc.waiting = vec![
+            stranded_row,
+            waiting_row("c-000002", "Waiting", "waiting on check ci.green"),
+        ];
+        let schema = parse_exact_json(SHOW_V2_SCHEMA).unwrap();
+        let json_text = render::json(&sdoc).unwrap();
+        let errs = validate_json_schema(&schema, &[], &parse_exact_json(&json_text).unwrap());
+        assert!(errs.is_empty(), "{json_text}: {errs:?}");
+        for mode in [ShowMode::Compact, ShowMode::Full] {
+            let lines = render::show(&sdoc, &lay, mode);
+            verify_show_both_ways(&sdoc, &lines, &lay, mode).unwrap();
+            let text = render::plain(&lines);
+            assert!(
+                text.contains("stuck\n  c-000001  Stranded  waits on github.merged (unobservable)"),
+                "{text}"
+            );
+            assert!(text.contains("waiting (do nothing; you will be woken)\n  c-000002  Waiting  waiting on check ci.green"), "{text}");
+        }
     }
 }

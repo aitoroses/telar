@@ -1015,7 +1015,7 @@ describe("guild conversation protocol parity fixture", () => {
 
     // Verify real telar binary admission
     const admitted = admitWithTelar(spec);
-    expect(JSON.parse(admitted.showJson)).toMatchObject({ format: "telar.show/1" });
+    expect(JSON.parse(admitted.showJson)).toMatchObject({ format: "telar.status/2" });
   });
 
   it("omits byField on exchanges bound when areaMaxExchanges is empty", () => {

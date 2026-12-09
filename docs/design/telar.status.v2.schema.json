@@ -1,0 +1,227 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://telar.dev/schemas/telar.status.v2.schema.json",
+  "title": "telar.status/2",
+  "description": "Case-centred status view printed by telar and telar status --json (single-instance and --all). The text view is a pure render of this document. Seat and thread identifiers never appear here; they live in telar case <id>.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "multiInstance",
+    "instances",
+    "yourTurn",
+    "stuck",
+    "running",
+    "waiting",
+    "next"
+  ],
+  "properties": {
+    "format": { "const": "telar.status/2" },
+    "multiInstance": { "type": "boolean" },
+    "instances": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "host", "lastPassAt"],
+        "properties": {
+          "name": { "$ref": "#/$defs/nonEmptyString" },
+          "host": { "enum": ["ok", "stale", "stopped", "paused", "error"] },
+          "telarVersion": { "$ref": "#/$defs/nonEmptyString" },
+          "cliVersion": { "$ref": "#/$defs/nonEmptyString" },
+          "installName": { "$ref": "#/$defs/nonEmptyString" },
+          "installVersion": { "$ref": "#/$defs/nonEmptyString" },
+          "imports": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/nonEmptyString" }
+          },
+          "lastPassAt": { "oneOf": [{ "type": "integer" }, { "type": "null" }] },
+          "lastPassAgeMs": { "type": "integer", "minimum": 0 },
+          "hint": { "$ref": "#/$defs/nonEmptyString" },
+          "error": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["code", "message"],
+            "properties": {
+              "code": { "$ref": "#/$defs/nonEmptyString" },
+              "message": { "type": "string" }
+            }
+          },
+          "unobservable": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["check", "args", "why", "since"],
+              "properties": {
+                "check": { "$ref": "#/$defs/nonEmptyString" },
+                "args": { "type": "object" },
+                "why": { "$ref": "#/$defs/nonEmptyString" },
+                "since": { "type": "integer" }
+              }
+            }
+          },
+          "checkErrors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["check", "args", "code", "message", "fix"],
+              "properties": {
+                "check": { "$ref": "#/$defs/nonEmptyString" },
+                "args": { "type": "object" },
+                "code": { "$ref": "#/$defs/nonEmptyString" },
+                "message": { "type": "string" },
+                "fix": { "type": "string" }
+              }
+            }
+          },
+          "seatKeyErrors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["role", "case", "code", "message", "fix"],
+              "properties": {
+                "role": { "$ref": "#/$defs/nonEmptyString" },
+                "case": { "$ref": "#/$defs/nonEmptyString" },
+                "code": { "$ref": "#/$defs/nonEmptyString" },
+                "message": { "type": "string" },
+                "fix": { "type": "string" }
+              }
+            }
+          },
+          "pinned": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["case", "protocol", "state", "version", "why"],
+              "properties": {
+                "case": { "$ref": "#/$defs/nonEmptyString" },
+                "protocol": { "$ref": "#/$defs/nonEmptyString" },
+                "state": { "$ref": "#/$defs/nonEmptyString" },
+                "version": { "$ref": "#/$defs/nonEmptyString" },
+                "why": { "$ref": "#/$defs/nonEmptyString" }
+              }
+            }
+          },
+          "rotatedSeats": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["role", "rotations"],
+              "properties": {
+                "role": { "$ref": "#/$defs/nonEmptyString" },
+                "case": { "$ref": "#/$defs/nonEmptyString" },
+                "rotations": { "type": "integer", "minimum": 0 }
+              }
+            }
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "ok"],
+              "properties": {
+                "name": { "$ref": "#/$defs/nonEmptyString" },
+                "ok": { "type": "boolean" },
+                "detail": { "$ref": "#/$defs/nonEmptyString" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "yourTurn": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/actionableCase" }
+    },
+    "stuck": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["case", "protocol", "state", "title", "reason", "sinceMs", "ageMs"],
+        "properties": {
+          "case": { "$ref": "#/$defs/nonEmptyString" },
+          "instance": { "$ref": "#/$defs/nonEmptyString" },
+          "protocol": { "$ref": "#/$defs/nonEmptyString" },
+          "state": { "$ref": "#/$defs/nonEmptyString" },
+          "title": { "$ref": "#/$defs/nonEmptyString" },
+          "role": { "$ref": "#/$defs/nonEmptyString" },
+          "reason": { "$ref": "#/$defs/nonEmptyString" },
+          "lastReply": { "type": "string" },
+          "sinceMs": { "type": "integer" },
+          "ageMs": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "running": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/actionableCase" }
+    },
+    "waiting": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["case", "protocol", "state", "title", "missing", "sinceMs", "ageMs"],
+        "properties": {
+          "case": { "$ref": "#/$defs/nonEmptyString" },
+          "instance": { "$ref": "#/$defs/nonEmptyString" },
+          "protocol": { "$ref": "#/$defs/nonEmptyString" },
+          "state": { "$ref": "#/$defs/nonEmptyString" },
+          "title": { "$ref": "#/$defs/nonEmptyString" },
+          "missing": { "$ref": "#/$defs/nonEmptyString" },
+          "sinceMs": { "type": "integer" },
+          "ageMs": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "since": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["raw", "cutoff", "opened", "closed", "cancelled"],
+      "properties": {
+        "raw": { "$ref": "#/$defs/nonEmptyString" },
+        "cutoff": { "$ref": "#/$defs/utc" },
+        "opened": { "type": "integer", "minimum": 0 },
+        "closed": { "type": "integer", "minimum": 0 },
+        "cancelled": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "next": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/nonEmptyString" }
+    }
+  },
+  "$defs": {
+    "nonEmptyString": { "type": "string", "minLength": 1 },
+    "utc": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "actionableCase": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["case", "protocol", "state", "title", "roles", "sinceMs", "ageMs"],
+      "properties": {
+        "case": { "$ref": "#/$defs/nonEmptyString" },
+        "instance": { "$ref": "#/$defs/nonEmptyString" },
+        "protocol": { "$ref": "#/$defs/nonEmptyString" },
+        "state": { "$ref": "#/$defs/nonEmptyString" },
+        "title": { "$ref": "#/$defs/nonEmptyString" },
+        "roles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/nonEmptyString" }
+        },
+        "sinceMs": { "type": "integer" },
+        "ageMs": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

@@ -195,7 +195,7 @@ export const compiled = compile(
       );
       // 3. Admit the emitted spec as an installation's spec and read the host view
       const shown = admitWithTelar(JSON.parse(specJson)).showJson;
-      expect(JSON.parse(shown)).toMatchObject({ format: "telar.show/1" });
+      expect(JSON.parse(shown)).toMatchObject({ format: "telar.status/2" });
     });
   });
 });

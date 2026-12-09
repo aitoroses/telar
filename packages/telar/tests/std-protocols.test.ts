@@ -332,7 +332,7 @@ describe("telar/std protocols (judgment + override, brief, ack, reading, plan)",
     expect(spec.messages["ask-brief"]?.template).toBe("{{brief}}");
 
     const admitted = admitWithTelar(spec);
-    expect(JSON.parse(admitted.showJson)).toMatchObject({ format: "telar.show/1" });
+    expect(JSON.parse(admitted.showJson)).toMatchObject({ format: "telar.status/2" });
   });
 
   it("annotates every leaf field of an annotated choice judgment answer and leaves unannotated cost unchanged", () => {
@@ -457,7 +457,7 @@ describe("telar/std protocols (judgment + override, brief, ack, reading, plan)",
       },
     });
     const admitted = admitWithTelar(spec);
-    expect(JSON.parse(admitted.showJson)).toMatchObject({ format: "telar.show/1" });
+    expect(JSON.parse(admitted.showJson)).toMatchObject({ format: "telar.status/2" });
 
     for (const reserved of [
       "question",

@@ -577,7 +577,7 @@ mod tests {
         fs::write(&world.mode, "idle").unwrap();
 
         assert_eq!(world.host_once_stderr(), "");
-        assert_eq!(world.host_status_json()["stuckSeats"], json!([]));
+        assert_eq!(world.host_status_json()["stuck"], json!([]));
         assert_eq!(world.turn_state("s-000001")["phase"], json!("clear"));
     }
 
@@ -602,13 +602,10 @@ mod tests {
         let user_show = world.bare_show_json();
         assert_eq!(user_show["seat"]["role"], json!("user"));
         assert_eq!(user_show["unread"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            world.host_status_json()["stuckSeats"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
+        let status = world.host_status_json();
+        assert_eq!(status["stuck"].as_array().unwrap().len(), 1);
+        assert_eq!(status["stuck"][0]["case"], json!("c-000001"));
+        assert_eq!(status["stuck"][0]["role"], json!("worker"));
         assert_eq!(world.host_once_stderr(), "");
         assert_eq!(
             world

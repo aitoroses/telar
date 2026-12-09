@@ -76,7 +76,18 @@ mod tests {
             let out = shell(block, Some(&seat_address)).output().unwrap();
             assert!(out.status.success(), "{block}: {out:?}");
         }
-        assert_eq!(host_show(&home)["endedSeats"], json!([READER_1]));
+        let c2 = home
+            .telar()
+            .args(["case", READING_1, "--json"])
+            .assert()
+            .code(0)
+            .get_output()
+            .stdout
+            .clone();
+        let c2_doc: Value = serde_json::from_slice(&c2).unwrap();
+        assert_eq!(c2_doc["state"], json!("done"));
+        assert!(c2_doc["status"].is_null());
+        assert_eq!(host_show(&home)["format"], json!("telar.status/2"));
     }
 
     fn refusal_code(text: &str) -> Option<&str> {

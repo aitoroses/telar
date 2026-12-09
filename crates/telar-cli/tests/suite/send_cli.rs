@@ -6,6 +6,11 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+    use telar_core::case::Engine;
+    use telar_core::protocol::ValidatorRegistry;
+    use telar_core::world::{GrantIssuer, ManualClock, NoEvaluators, PowerKind, TimestampMs};
+    use telar_powers::files::FilesPower;
+    use telar_store::sqlite::SqliteTrailStore;
 
     const INSTALLATION: &str = r#"import { defineInstallation, defineRunner } from "telar/spec";
 
@@ -196,15 +201,31 @@ export default installation.config({ name: "acme", initialCases: [{ kind: "open"
             .collect()
     }
 
-    fn seat_roles(w: &World) -> Vec<String> {
-        let out = run(w, None, &["status", "--json"]);
-        let status: Value = serde_json::from_str(&out.stdout).unwrap();
-        status["seats"]
-            .as_array()
+    fn active_seats(w: &World) -> Vec<(String, String)> {
+        let root = w.xdg[1].join("telar/acme").to_str().unwrap().to_owned();
+        let kind = PowerKind::Files { root };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        let db = FilesPower::from_grant(grant)
             .unwrap()
+            .open_sqlite("trail.sqlite")
+            .unwrap();
+        let store = SqliteTrailStore::open_granted(db).unwrap();
+        let eng = Engine::open_existing(
+            store,
+            ManualClock::new(TimestampMs::new(0)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), |_| Ok(None)),
+        )
+        .unwrap();
+        eng.seats()
             .iter()
-            .map(|s| s["role"].as_str().unwrap().to_owned())
+            .filter(|(_, rec)| rec.as_active().is_some())
+            .map(|(sid, rec)| (sid.as_str().to_owned(), rec.role().as_str().to_owned()))
             .collect()
+    }
+
+    fn seat_roles(w: &World) -> Vec<String> {
+        active_seats(w).into_iter().map(|(_, role)| role).collect()
     }
 
     fn trail(w: &World) -> Vec<u8> {
@@ -287,17 +308,11 @@ export default installation.config({ name: "acme", initialCases: [{ kind: "open"
             0
         );
         w.host_once();
-        let lead = run(&w, None, &["status", "--json"]);
-        let status: Value = serde_json::from_str(&lead.stdout).unwrap();
-        let seat = status["seats"]
-            .as_array()
+        let seat = active_seats(&w)
+            .into_iter()
+            .find(|(_, role)| role == "lead")
             .unwrap()
-            .iter()
-            .find(|s| s["role"] == "lead")
-            .unwrap()["seat"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+            .0;
         assert_eq!(unread(&w, &seat), [(id, String::from("hello"))]);
         assert_replays(&w);
     }
@@ -435,8 +450,14 @@ export default installation.config({ name: "acme", initialCases: [{ kind: "open"
             let text = String::from_utf8_lossy(&out.stdout).into_owned();
             assert!(out.status.success(), "{args:?}: {text}");
             assert!(!text.contains("\nerror "), "{args:?}: {text}");
-            let row = "\nworking now\n  writer  s-000001  c-000001  work  open  ";
-            assert!(text.contains(row), "{args:?}: {text}");
+            assert!(
+                text.contains("\nrunning\n")
+                    && text
+                        .lines()
+                        .any(|l| l.contains("c-000001") && l.contains("writer")),
+                "{args:?}: {text}"
+            );
+            assert!(!text.contains("s-000001"), "{args:?}: {text}");
         }
     }
 }

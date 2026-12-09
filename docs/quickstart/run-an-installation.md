@@ -65,15 +65,18 @@ telar status
 ```
 
 ```text
-my-team  host paused  telar 0.23.3
-imports  aitoroses/telar-guild@v0.15.0
-waiting on you
-  + 1 standing
-working now
-  nothing
+my-team · host paused · 5.0.0 · guild v0.15.0 · 0s ago
+  imports  aitoroses/telar-guild@v0.15.0
+
+your turn   nothing
+stuck       nothing
+running     nothing
+waiting     nothing
+
+next: telar case <id>
 ```
 
-The host is `paused` because [`telar check`](../reference/cli.md#telar-check) registers a new instance paused. [`telar resume my-team`](../reference/cli.md#telar-resume) lets [`telar host --all`](../reference/cli.md#telar-host) run it. Pass `--json` for the `telar.show/1` host view that scripts parse ([`telar status`](../reference/cli.md#telar-status)).
+The host is `paused` because [`telar check`](../reference/cli.md#telar-check) registers a new instance paused. [`telar resume my-team`](../reference/cli.md#telar-resume) lets [`telar host --all`](../reference/cli.md#telar-host) run it. Pass `--json` for the `telar.status/2` JSON document ([`telar status`](../reference/cli.md#telar-status)).
 
 Run [`telar host`](../reference/cli.md#telar-host) without `--once` to keep a continuous loop running, or supervise it with `launchd`, `systemd`, or `cron` ([Running outside a terminal](../reference/host.md#running-outside-a-terminal)).
 

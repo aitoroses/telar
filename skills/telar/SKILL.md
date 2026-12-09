@@ -1,6 +1,6 @@
 ---
 name: telar
-description: Drive a live telar installation with the telar CLI. `telar show` prints a seat's debts, optional steps and unread messages, `telar status` prints what waits on you and what is stuck or working, `telar status --json` prints the host's awaited checks and unseated debts, `telar read` marks a message read, `telar answer` prints a debt's draft, checks it and pays it, and `telar replay` checks the trail. Use when you hold a `TELAR_SEAT` and must find and pay your debts, when you run the host of an installation, or when you inspect its trail.
+description: Drive a live telar installation with the telar CLI. `telar show` prints a seat's debts, waiting cases, optional steps and unread messages, `telar status` prints the case-centred `telar.status/2` view (`your turn`, `stuck`, `running`, `waiting`), `telar read` marks a message read, `telar answer` prints a debt's draft, checks it and pays it, and `telar replay` checks the trail. Use when you hold a `TELAR_SEAT` and must find and pay your debts, when you run the host of an installation, or when you inspect its trail.
 ---
 
 # Drive a live telar trail
@@ -24,20 +24,18 @@ Run these with no `TELAR_SEAT` (or from an active `view: "all"` seat for cross-i
 
 `telar host [--all] [--once]` runs one installation, or with `--all` supervises every non-paused registered installation in one loop (see [docs/reference/host.md](https://github.com/aitoroses/telar/blob/main/docs/reference/host.md)). `telar init`, `telar check` and `telar host` register an installation paused, and `telar resume [instance]` is the one way to let `telar host --all` run it. An active registration is never repointed at another checkout (`INSTANCE_ELSEWHERE`); see [Registration](https://github.com/aitoroses/telar/blob/main/docs/reference/cli.md#registration). `telar pause [instance]` and `telar resume [instance]` toggle paused state in `host.json`. `telar check [--all] [--json]` validates one installation's `telar.config.ts` and lock, or with `--all` checks every non-paused registered instance in one shot. `--once` runs one pass and prints nothing. Each instance holds its own `host.lock`, so a second single-instance host is refused with `HOST_RUNNING`.
 
-1. Show the host view. `telar status` prints text for a person: the host state and telar version, the imports, stuck seats and stuck cases first, then what waits on you and what is working now ([format](https://github.com/aitoroses/telar/blob/main/docs/reference/cli.md#telar-status)). Pass `--all` for every registered instance. Read it as an agent with `--json`: a `telar.show/1` JSON document ([schema](https://github.com/aitoroses/telar/blob/main/docs/design/telar.show.v1.schema.json)), or with `--all --json` `{ "instances": [...] }` including each active seat's `holder`. Run `telar query --all <name> [args]` to run a declared query across all registered instances.
+1. Show the case-centred status view. Bare `telar` and `telar status` render `telar.status/2` ([format](https://github.com/aitoroses/telar/blob/main/docs/reference/cli.md#telar-status), [schema](https://github.com/aitoroses/telar/blob/main/docs/design/telar.status.v2.schema.json)): instance liveness (`ok`, `stale`, `stopped`, `paused`, `error`), followed by open cases grouped into `your turn`, `stuck`, `running`, and `waiting` (every waiting line names its exact missing need; seat and thread IDs appear only in `telar case <id>`). Pass `--all` for every registered instance, `--since <dur|date>` to count opened/closed/cancelled cases since a cutoff, `--check` to exit `1` if anything is stuck or failing, and `--json` for the `telar.status/2` JSON document. Run `telar query --all <name> [args]` to run a declared query across all registered instances.
 
    ```sh
    telar status --json
    ```
 
-   - `hostRunning` and `lastPassAt`: whether `host.lock` is held and the UTC ms timestamp of the last finished pass (`null` before any pass).
-   - `hint`: present when `hostRunning` is `false` and work is waiting, pointing to `telar host` and service setup (launchd, systemd, cron).
-   - `seats`: the active seats and their roles. Read one with `TELAR_SEAT=<installation>/<seat> telar show`.
-   - `awaitedChecks`: checks an open case waits on, with the `args` an observation must match.
-   - `unseatedDebts`: debts no active seat owes. When the step requires a seat label, the debt carries `seatLabel: {"key", "values"}`. When the host cannot find the seat key the role binds by, the debt carries `error: {"code": "SEAT_KEY_UNRESOLVED", "message", "fix"}`.
-   - `unreadSeats`: seats with delivered messages they have not read.
-   - `openReceipts` and `nextDeadline`: acks still owed, and the earliest deadline in ms since the epoch.
-   - `endedSeats`: seats whose cases have all closed or been cancelled.
+   - `instances`: each inspected instance's `name`, `host` state, `telarVersion`, `installName`/`installVersion`, `lastPassAt`/`lastPassAgeMs`, optional `hint`, `error`, `unobservable`, `checkErrors`, `seatKeyErrors`, `pinned`, `rotatedSeats`, and `--check` `checks`.
+   - `yourTurn`: open cases actionable by a manual role.
+   - `stuck`: open cases stuck on a seat/role (with `reason` and optional `lastReply`) or stranded on an unobservable check.
+   - `running`: open cases actionable by an automated role.
+   - `waiting`: open cases waiting on another case, check, slot, child, or deadline, each with its exact `missing` reason.
+   - `since` (`--since` only): `opened`, `closed`, and `cancelled` counts since the cutoff.
 
 2. Check that the trail replays to the same world.
 
@@ -59,12 +57,13 @@ The host gives your seat `TELAR_SEAT`. Every verb below reads it. If `TELAR_SEAT
    telar show
    ```
 
-   By default `telar show` prints compact text listing what you owe, your declared brief fields and sections, your optional steps, and your unread messages (or `nothing waits on <role> <seat> in <instance>`). Pass `--full` for guides, visible cases (without full `data`), and untruncated fields; pass `--json` for the `telar.show/2` JSON document ([schema](https://github.com/aitoroses/telar/blob/main/docs/design/telar.show.v2.schema.json)):
+   By default `telar show` prints compact text grouped into `your turn` (what you owe, declared brief fields and sections, and unread messages), `waiting (do nothing; you will be woken)` (open waiting cases for your seat), and `you can also` (optional steps), or `nothing waits on <role> <seat> in <instance>`. Pass `--full` for guides, visible cases (without full `data`), all waiting cases, and untruncated fields; pass `--json` for the `telar.show/2` JSON document ([schema](https://github.com/aitoroses/telar/blob/main/docs/design/telar.show.v2.schema.json)):
 
    - `debts`: what you owe now, each with `case`, `shape`, `title`, declared `fields`, `sections`, `command`, `dryRunCommand`, and `guideBytes` (`guide` with `--full`). A debt with `message` is an ack on that message.
+   - `waiting`: open cases for this seat that are waiting on another case, check, slot, or child, each with its exact `missing` reason.
    - `optionalSteps`: optional steps and `withdraw` moves you may take now, each with its `command`.
    - `unread`: unread delivered messages, each with `message`, `case`, `kind`, `text`, and `command`.
-   - `digest`: SHA-256 hash over `debts` and `unread` only (stable across optional-step changes).
+   - `digest`: SHA-256 hash over `debts` and `unread` only (stable across waiting-case and optional-step changes).
    - `cases` and `guide` (`--full` only): the cases visible under your view (without full `data`) and your seat guide. Use `telar case <id> --data` when you need full case data.
 
 2. Mark each message listed under `unread` as read.
@@ -119,6 +118,7 @@ A refusal exits 1 and prints `error: <message> (<CODE>)` on stdout, then `  try:
 | `WAIT_CYCLE` | `wait` would introduce a cycle in the wait-for graph. | Wait only on cases that do not transitively wait on this case. |
 | `INVALID_WAIT`, `INVALID_CHECK`, `INVALID_CHECK_ARGS` | `wait` has no target, duplicate targets, an ended or unknown case, a non-observed or already-passed check, or malformed `--args` JSON. | Pass open case ids or observed checks with valid JSON object args. |
 | `WITHDRAW_NOT_ALLOWED`, `WITHDRAW_NOT_ALLOWED_IN_STATE`, `INVALID_CANCEL` | The protocol does not declare `withdraw`, the case is not in a state listed in `withdraw.states`, or `--reason` is empty. | Follow the guide in the refusal message. |
+| `INVALID_SINCE` | `--since` is not a valid duration (`1h`, `7d`) or ISO-8601 date (`2026-01-01`). | Pass a valid duration or date. |
 | `UNKNOWN_ROLE` | `send` names a role the spec does not declare. | Use a role from the spec. |
 | `UNKNOWN_MESSAGE` | The message was never sent to your seat. | Read only messages your view lists. |
 | `MESSAGE_NOT_DELIVERED` | The message was withheld from your seat. | Nothing to read. Wait for a redelivery. |

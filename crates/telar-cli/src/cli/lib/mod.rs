@@ -18,7 +18,6 @@ mod exe_watch;
 mod explore;
 mod files_bridge;
 mod home;
-mod home_view;
 mod host;
 mod host_openings;
 mod host_runner;
@@ -45,8 +44,7 @@ mod secrets;
 mod send;
 mod show;
 mod sources;
-mod status_all;
-mod status_text;
+mod status_view;
 mod suite;
 mod typescript;
 mod upgrade;
@@ -66,7 +64,6 @@ use self::context::{
 use self::draft::{SeatAnswerArgs, cmd_answer};
 use self::explore::{ExploreArgs, cmd_explore};
 use self::home::{CliEnv, Terminal};
-use self::home_view::cmd_home;
 use self::host::{HostMode, cmd_host};
 use self::multi_host::cmd_host_all;
 use self::query::{QueryArgs, cmd_query, cmd_query_all};
@@ -75,6 +72,7 @@ use self::replay::cmd_replay;
 use self::retire::cmd_retire;
 use self::send::{SendArgs, cmd_send};
 use self::show::{ShowArgs, cmd_show};
+use self::status_view::{CheckMode, StatusCmd, StatusScope, cmd_bare, cmd_status};
 use self::suite::cmd_test;
 use self::upgrade::cmd_upgrade;
 use self::wait_withdraw::{WaitArgs, WithdrawArgs, cmd_wait, cmd_withdraw};
@@ -128,6 +126,7 @@ enum Command {
     Wait(WaitArgs),
     Withdraw(WithdrawArgs),
     Show(ShowArgs),
+    Status(StatusCmd),
     CheckAll { format: Format },
     QueryAll(QueryArgs),
     HostAll(HostMode),
@@ -216,12 +215,8 @@ fn print_styled(styled: &StyledStr, terminal: &Terminal, out: &mut impl Write) -
 
 const fn format_of(command: &Command) -> Format {
     match command {
-        Command::CheckAll { format }
-        | Command::Show(
-            ShowArgs::Show { format, .. }
-            | ShowArgs::Status { format }
-            | ShowArgs::StatusAll { format },
-        ) => *format,
+        Command::CheckAll { format } | Command::Show(ShowArgs::Show { format, .. }) => *format,
+        Command::Status(cmd) => cmd.format,
         Command::Case(cmd) => cmd.format,
         Command::Cases(cmd) => cmd.format,
         Command::QueryAll(args) | Command::InConfig(ConfigVerb::Query(args)) => args.format(),
@@ -264,12 +259,7 @@ fn into_command(verb: Option<Verb>) -> Command {
         Verb::Check { all: false, .. } => Command::InConfig(ConfigVerb::Check),
         Verb::Host { all: true, once } => Command::HostAll(host_mode(once)),
         Verb::Host { all: false, once } => Command::InConfig(ConfigVerb::Host(host_mode(once))),
-        Verb::Status { all: true, json } => Command::Show(ShowArgs::StatusAll {
-            format: format(json),
-        }),
-        Verb::Status { all: false, json } => Command::Show(ShowArgs::Status {
-            format: format(json),
-        }),
+        Verb::Status { .. } => status_cmd(verb),
         Verb::Query { all: true, query } => Command::QueryAll(query),
         Verb::Query { all: false, query } => Command::InConfig(ConfigVerb::Query(query)),
         verb @ (Verb::Init { .. }
@@ -343,6 +333,32 @@ fn into_act_command(verb: Verb) -> Command {
     }
 }
 
+fn status_cmd(verb: Verb) -> Command {
+    let Verb::Status {
+        all,
+        since,
+        check,
+        json,
+    } = verb
+    else {
+        return Command::Home;
+    };
+    Command::Status(StatusCmd {
+        scope: if all {
+            StatusScope::All
+        } else {
+            StatusScope::Single
+        },
+        since_raw: since,
+        check: if check {
+            CheckMode::Check
+        } else {
+            CheckMode::Normal
+        },
+        format: if json { Format::Json } else { Format::Text },
+    })
+}
+
 fn case_cmd(verb: Verb) -> Command {
     let Verb::Case {
         query,
@@ -404,7 +420,7 @@ fn dispatch<O: Write, E: Write>(
     }
     let command = fall_back_to_all(command, cli_env, streams.err)?;
     match command {
-        Command::Home => cmd_home(cli_env, streams.out, streams.err),
+        Command::Home => cmd_bare(cli_env, streams),
         Command::Case(cmd) => cmd_case(&cmd, cli_env, streams),
         Command::Cases(cmd) => cmd_cases(&cmd, cli_env, streams),
         Command::Init(source) => {
@@ -429,6 +445,7 @@ fn dispatch<O: Write, E: Write>(
         Command::Wait(wait_args) => cmd_wait(&wait_args, cli_env, streams),
         Command::Withdraw(withdraw_args) => cmd_withdraw(&withdraw_args, cli_env, streams),
         Command::Show(show_args) => cmd_show(&show_args, cli_env, streams),
+        Command::Status(status_cmd) => cmd_status(&status_cmd, cli_env, streams),
         Command::CheckAll { format } => cmd_check_all(format, cli_env, streams),
         Command::QueryAll(query_args) => cmd_query_all(&query_args, cli_env, streams),
         Command::HostAll(mode) => cmd_host_all(mode, cli_env, streams),
@@ -443,8 +460,10 @@ fn fall_back_to_all<E: Write>(
 ) -> io::Result<Command> {
     let has_all = matches!(
         command,
-        Command::Show(ShowArgs::Status { .. })
-            | Command::InConfig(ConfigVerb::Query(_) | ConfigVerb::Check)
+        Command::Status(StatusCmd {
+            scope: StatusScope::Single,
+            ..
+        }) | Command::InConfig(ConfigVerb::Query(_) | ConfigVerb::Check)
     );
     if !has_all || cli_env.explicit_instance.is_some() {
         return Ok(command);
@@ -458,8 +477,9 @@ fn fall_back_to_all<E: Write>(
         names.len(),
         names.join(", ")
     )?;
-    if let Command::Show(ShowArgs::Status { format }) = command {
-        return Ok(Command::Show(ShowArgs::StatusAll { format }));
+    if let Command::Status(mut cmd) = command {
+        cmd.scope = StatusScope::All;
+        return Ok(Command::Status(cmd));
     }
     if let Command::InConfig(ConfigVerb::Query(args)) = command {
         return Ok(Command::QueryAll(args));
@@ -484,7 +504,7 @@ fn authorize_seat_command(command: &Command, cli_env: &CliEnv) -> Result<(), Ref
     let allowed = matches!(
         command,
         Command::Home
-            | Command::Show(ShowArgs::Status { .. })
+            | Command::Status(_)
             | Command::InConfig(ConfigVerb::Query(_) | ConfigVerb::Check)
             | Command::Pause(_)
             | Command::Resume(_)
@@ -548,7 +568,10 @@ fn print_line<O: Write, E: Write>(
 
 fn validate_instance_flag_target(command: &Command, instance: &str) -> Result<(), String> {
     match command {
-        Command::Show(ShowArgs::StatusAll { .. })
+        Command::Status(StatusCmd {
+            scope: StatusScope::All,
+            ..
+        })
         | Command::CheckAll { .. }
         | Command::QueryAll(_)
         | Command::HostAll(_) => Err(String::from("-i/--instance cannot be combined with --all")),
@@ -577,7 +600,11 @@ fn validate_instance_flag_target(command: &Command, instance: &str) -> Result<()
         | Command::Send(_)
         | Command::Wait(_)
         | Command::Withdraw(_)
-        | Command::Show(ShowArgs::Show { .. } | ShowArgs::Read { .. } | ShowArgs::Status { .. })
+        | Command::Status(StatusCmd {
+            scope: StatusScope::Single,
+            ..
+        })
+        | Command::Show(ShowArgs::Show { .. } | ShowArgs::Read { .. })
         | Command::InConfig(_) => Ok(()),
     }
 }

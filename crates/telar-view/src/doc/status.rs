@@ -1,0 +1,230 @@
+use serde::Serialize;
+use serde_json::Value;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusDoc {
+    pub format: &'static str,
+    pub multi_instance: bool,
+    pub instances: Vec<StatusInstanceDoc>,
+    pub your_turn: Vec<StatusActionableDoc>,
+    pub stuck: Vec<StatusStuckDoc>,
+    pub running: Vec<StatusActionableDoc>,
+    pub waiting: Vec<StatusWaitingDoc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<StatusSinceDoc>,
+    pub next: Vec<String>,
+}
+
+impl StatusDoc {
+    pub const FORMAT: &'static str = "telar.status/2";
+    pub const JSON_ONLY: &'static [&'static str] = &[
+        "/format",
+        "/multiInstance",
+        "/instances/*/lastPassAt",
+        "/instances/*/unobservable/*/since",
+        "/instances/*/checkErrors/*/fix",
+        "/instances/*/seatKeyErrors/*/fix",
+        "/instances/*/checks/*/ok",
+        "/yourTurn/*/protocol",
+        "/yourTurn/*/sinceMs",
+        "/stuck/*/protocol",
+        "/stuck/*/sinceMs",
+        "/running/*/protocol",
+        "/running/*/sinceMs",
+        "/waiting/*/protocol",
+        "/waiting/*/state",
+        "/waiting/*/sinceMs",
+        "/since/cutoff",
+    ];
+    pub const LABELS: &'static [&'static str] = &[
+        "host",
+        "·",
+        "(",
+        ")",
+        ",",
+        ":",
+        "/",
+        "cli",
+        "ago",
+        "imports",
+        "error",
+        "hint",
+        "check",
+        "ok",
+        "fail",
+        "unobservable",
+        "check error",
+        "seat error",
+        "pinned",
+        "rotated",
+        "rotations",
+        "your turn",
+        "stuck",
+        "running",
+        "waiting",
+        "nothing",
+        "last reply:",
+        "since",
+        "opened",
+        "closed",
+        "cancelled",
+        "next:",
+    ];
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusInstanceDoc {
+    pub name: String,
+    pub host: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub telar_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imports: Vec<String>,
+    pub last_pass_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_pass_age_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<StatusErrorDoc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unobservable: Vec<StatusUnobservableDoc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub check_errors: Vec<StatusCheckErrorDoc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seat_key_errors: Vec<StatusSeatKeyErrorDoc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned: Vec<StatusPinnedDoc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rotated_seats: Vec<StatusRotatedDoc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Vec<StatusCheckDoc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusErrorDoc {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusUnobservableDoc {
+    pub check: String,
+    pub args: Value,
+    pub why: String,
+    pub since: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusCheckErrorDoc {
+    pub check: String,
+    pub args: Value,
+    pub code: String,
+    pub message: String,
+    pub fix: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusSeatKeyErrorDoc {
+    pub role: String,
+    pub case: String,
+    pub code: String,
+    pub message: String,
+    pub fix: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusPinnedDoc {
+    pub case: String,
+    pub protocol: String,
+    pub state: String,
+    pub version: String,
+    pub why: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusRotatedDoc {
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub case: Option<String>,
+    pub rotations: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusCheckDoc {
+    pub name: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusActionableDoc {
+    pub case: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    pub protocol: String,
+    pub state: String,
+    pub title: String,
+    pub roles: Vec<String>,
+    pub since_ms: i64,
+    pub age_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusStuckDoc {
+    pub case: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    pub protocol: String,
+    pub state: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_reply: Option<String>,
+    pub since_ms: i64,
+    pub age_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusWaitingDoc {
+    pub case: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    pub protocol: String,
+    pub state: String,
+    pub title: String,
+    pub missing: String,
+    pub since_ms: i64,
+    pub age_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusSinceDoc {
+    pub raw: String,
+    pub cutoff: String,
+    pub opened: usize,
+    pub closed: usize,
+    pub cancelled: usize,
+}

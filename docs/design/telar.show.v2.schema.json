@@ -11,6 +11,7 @@
     "digest",
     "seat",
     "debts",
+    "waiting",
     "optionalSteps",
     "unread"
   ],
@@ -135,6 +136,23 @@
           "dryRunCommand": { "$ref": "#/$defs/nonEmptyString" },
           "guideBytes": { "type": "integer", "minimum": 0 },
           "guide": { "type": "string" }
+        }
+      }
+    },
+    "waiting": {
+      "description": "Open cases for this seat that are waiting on another case, check, slot, or child, or are stranded (stuck: true).",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["case", "protocol", "state", "title", "missing"],
+        "properties": {
+          "case": { "$ref": "#/$defs/nonEmptyString" },
+          "protocol": { "$ref": "#/$defs/nonEmptyString" },
+          "state": { "$ref": "#/$defs/nonEmptyString" },
+          "title": { "$ref": "#/$defs/nonEmptyString" },
+          "missing": { "$ref": "#/$defs/nonEmptyString" },
+          "stuck": { "type": "boolean" }
         }
       }
     },

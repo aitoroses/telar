@@ -1,0 +1,891 @@
+use super::Streams;
+use super::args::Format;
+use super::case_moves::pinned_rows;
+use super::case_view::{emit, layout, now};
+use super::context::{Context, authorize_cross_instance};
+use super::draft::{TrailMode, close_plugins, open_trail_from};
+use super::home::{
+    CHECK_ERRORS, CliEnv, ErrorRecord, HostLastError, InstallationHome, LastPassRecord, PauseState,
+    RegisteredEntry, RegisteredInstance, SEAT_KEY_ERRORS, awaited_check_key, seat_key_error_key,
+};
+use super::installation::locked_hashes;
+use super::plugins::InstallationSource;
+use super::refusal::cli_refusal;
+use super::seat_identity::is_manual_holder;
+use super::show::{StuckDetail, stranded_map_with_detail};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
+use telar_core::case::{CasePhase, CaseProgress, Engine, OpenDebt, Refusal};
+use telar_core::protocol::{CaseId, RoleName, data_map_to_value};
+use telar_core::seat::{SeatId, SeatKey, SeatRecord};
+use telar_core::trail::TrailStore;
+use telar_core::world::{ManualClock, TimestampMs};
+use telar_powers::process::ExitCode;
+use telar_std::host::{
+    CaseSeatStatus, CaseStatus, RunnerState, TurnRecord, classify_case_status, holder_rotations,
+};
+use telar_store::sqlite::SqliteTrailStore;
+use telar_view::build::{
+    StatusCaseInput, StatusCaseKind, StatusInputs, StatusInstanceInput, StatusSinceInput,
+    case_title_with_spec, format_missing_need_with, parse_since, status,
+};
+use telar_view::doc::{
+    StatusCheckDoc, StatusCheckErrorDoc, StatusDoc, StatusErrorDoc, StatusPinnedDoc,
+    StatusRotatedDoc, StatusSeatKeyErrorDoc, StatusUnobservableDoc,
+};
+use telar_view::render;
+
+type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
+
+const STOPPED_HOST_HINT: &str = "No telar host is running. Start it with `telar host`, or run it under launchd, systemd, or cron (see docs/reference/host.md).";
+const STALE_PASS_MS: i64 = 300_000;
+const ONBOARDING_LINE: &str = "no instance is registered; start with telar init <installation>";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StatusScope {
+    Single,
+    All,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CheckMode {
+    Normal,
+    Check,
+}
+
+#[derive(Clone)]
+pub(super) struct StatusCmd {
+    pub scope: StatusScope,
+    pub since_raw: Option<String>,
+    pub check: CheckMode,
+    pub format: Format,
+}
+
+type ParsedSince = (String, TimestampMs);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LockState {
+    Held,
+    Free,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrailHealth {
+    Ok,
+    Error,
+}
+
+#[derive(Default)]
+struct SinceCounts {
+    opened: usize,
+    closed: usize,
+    cancelled: usize,
+}
+
+struct HostProbe {
+    host: &'static str,
+    last_pass: Option<LastPassRecord>,
+    error: Option<StatusErrorDoc>,
+}
+
+struct TrailInspect {
+    install_name: Option<String>,
+    cases: Vec<StatusCaseInput>,
+    unobservable: Vec<StatusUnobservableDoc>,
+    check_errors: Vec<StatusCheckErrorDoc>,
+    seat_key_errors: Vec<StatusSeatKeyErrorDoc>,
+    pinned: Vec<StatusPinnedDoc>,
+    rotated_seats: Vec<StatusRotatedDoc>,
+    has_waiting_work: bool,
+}
+
+pub(super) fn cmd_bare<O: Write, E: Write>(
+    cli_env: &CliEnv,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    match Context::resolve(cli_env) {
+        Ok(_) => {
+            let cmd = StatusCmd {
+                scope: StatusScope::Single,
+                since_raw: None,
+                check: CheckMode::Normal,
+                format: Format::Text,
+            };
+            cmd_status(&cmd, cli_env, streams)
+        }
+        Err(refusal) if refusal.code() == "NO_INSTANCE" => {
+            let entries = match InstallationHome::list_registered(cli_env) {
+                Ok(entries) => entries,
+                Err(msg) => {
+                    return streams.refused(&cli_refusal(
+                        "HOME_ERROR",
+                        msg,
+                        "Check HOME and the XDG directories.",
+                    ));
+                }
+            };
+            if entries.is_empty() {
+                writeln!(streams.out, "{ONBOARDING_LINE}")?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            let cmd = StatusCmd {
+                scope: StatusScope::All,
+                since_raw: None,
+                check: CheckMode::Normal,
+                format: Format::Text,
+            };
+            cmd_status(&cmd, cli_env, streams)
+        }
+        Err(refusal) => streams.refused(&refusal),
+    }
+}
+
+pub(super) fn cmd_status<O: Write, E: Write>(
+    cmd: &StatusCmd,
+    cli_env: &CliEnv,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    let now = now();
+    let since_opt = match parse_since_opt(cmd.since_raw.as_deref(), now) {
+        Ok(opt) => opt,
+        Err(refusal) => return streams.refused(&refusal),
+    };
+    let doc = match build_status_doc((cmd.scope, cmd.check), since_opt, now, cli_env, streams.err) {
+        Ok(doc) => doc,
+        Err(refusal) => return streams.refused(&refusal),
+    };
+    emit_status(&doc, cmd.format, now, cli_env, streams.out)?;
+    if cmd.check == CheckMode::Check && has_check_failure(&doc) {
+        return Ok(ExitCode::from(1));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn parse_since_opt(raw: Option<&str>, now: TimestampMs) -> Result<Option<ParsedSince>, Refusal> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    parse_since(raw, now)
+        .map(|cutoff| Some((raw.to_owned(), cutoff)))
+        .ok_or_else(|| {
+            cli_refusal(
+                "INVALID_SINCE",
+                format!("invalid --since value {raw:?}"),
+                "Use a duration like 1h or 7d, or an ISO-8601 date like 2026-01-01.",
+            )
+        })
+}
+
+fn build_status_doc(
+    (scope, check_mode): (StatusScope, CheckMode),
+    since_opt: Option<ParsedSince>,
+    now: TimestampMs,
+    cli_env: &CliEnv,
+    err: &mut impl Write,
+) -> Result<StatusDoc, Refusal> {
+    let cutoff = since_opt.as_ref().map(|(_, ts)| *ts);
+    let mut counts = SinceCounts::default();
+    let entries = resolve_entries(scope, cli_env)?;
+    let mut instances = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        instances.push(inspect_entry(
+            entry,
+            (cutoff, check_mode, now),
+            &mut counts,
+            err,
+        ));
+    }
+    let since = since_opt.map(|(raw, cutoff)| StatusSinceInput {
+        raw,
+        cutoff,
+        opened: counts.opened,
+        closed: counts.closed,
+        cancelled: counts.cancelled,
+    });
+    Ok(status(&StatusInputs {
+        multi_instance: scope == StatusScope::All,
+        instances,
+        since,
+        now,
+    }))
+}
+
+fn resolve_entries(scope: StatusScope, cli_env: &CliEnv) -> Result<Vec<RegisteredEntry>, Refusal> {
+    if scope == StatusScope::All {
+        authorize_cross_instance(cli_env)?;
+        return InstallationHome::list_registered(cli_env)
+            .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check HOME and the XDG directories."));
+    }
+    let context = Context::resolve(cli_env)?;
+    if context.seat().is_some() {
+        return Err(cli_refusal(
+            "STATUS_NEEDS_HOST",
+            "the host view shows every case, and a seat sees only its own view",
+            "Run telar show for this seat's view, or telar status without TELAR_SEAT.",
+        ));
+    }
+    let home = context.home(cli_env)?;
+    let config_dir = context.require_config_dir(cli_env)?;
+    let paused = home
+        .read_host_meta()
+        .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check host.json for this instance."))?
+        .map_or(PauseState::Active, |meta| meta.paused);
+    Ok(vec![RegisteredEntry::Valid(RegisteredInstance {
+        home,
+        config_dir,
+        paused,
+    })])
+}
+
+fn inspect_entry(
+    entry: &RegisteredEntry,
+    opts: (Option<TimestampMs>, CheckMode, TimestampMs),
+    counts: &mut SinceCounts,
+    err: &mut impl Write,
+) -> StatusInstanceInput {
+    match entry {
+        RegisteredEntry::Valid(reg) => inspect_instance(reg, opts, counts, err),
+        RegisteredEntry::Invalid { home, error } => inspect_invalid(home, error, opts.1),
+    }
+}
+
+fn inspect_invalid(
+    home: &InstallationHome,
+    error: &str,
+    check_mode: CheckMode,
+) -> StatusInstanceInput {
+    let last_pass = home.read_last_pass().ok().flatten();
+    let telar_version = last_pass.as_ref().and_then(|p| p.version.clone());
+    let cli_version = mismatched_cli_version(telar_version.as_deref());
+    let err_doc = StatusErrorDoc {
+        code: String::from("INVALID_REGISTRATION"),
+        message: error.to_owned(),
+    };
+    let checks = (check_mode == CheckMode::Check).then(|| {
+        vec![StatusCheckDoc {
+            name: String::from("registration"),
+            ok: false,
+            detail: Some(error.to_owned()),
+        }]
+    });
+    StatusInstanceInput {
+        name: home.name.clone(),
+        host: String::from("error"),
+        telar_version,
+        cli_version,
+        install_name: None,
+        install_version: None,
+        imports: Vec::new(),
+        last_pass_at: last_pass.map(|p| p.last_pass_at),
+        hint: None,
+        error: Some(err_doc),
+        unobservable: Vec::new(),
+        check_errors: Vec::new(),
+        seat_key_errors: Vec::new(),
+        pinned: Vec::new(),
+        rotated_seats: Vec::new(),
+        checks,
+        cases: Vec::new(),
+    }
+}
+
+fn inspect_instance(
+    reg: &RegisteredInstance,
+    (cutoff, check_mode, now): (Option<TimestampMs>, CheckMode, TimestampMs),
+    counts: &mut SinceCounts,
+    err: &mut impl Write,
+) -> StatusInstanceInput {
+    let imports: Vec<String> = locked_hashes(&reg.config_dir)
+        .into_keys()
+        .map(|s| s.strip_prefix("github:").unwrap_or(&s).to_owned())
+        .collect();
+    let install_version = first_install_version(&imports);
+    let trail = inspect_trail(reg, cutoff, counts, err);
+    let trail_err = trail.as_ref().err().cloned();
+    let probe = probe_host(reg, trail_err, now);
+    let telar_version = probe.last_pass.as_ref().and_then(|p| p.version.clone());
+    let cli_version = mismatched_cli_version(telar_version.as_deref());
+    let last_pass_at = probe.last_pass.map(|p| p.last_pass_at);
+    let trail_health = if trail.is_ok() {
+        TrailHealth::Ok
+    } else {
+        TrailHealth::Error
+    };
+    let data = trail.unwrap_or_else(|_| empty_trail_inspect());
+    let hint =
+        (probe.host == "stopped" && data.has_waiting_work).then(|| STOPPED_HOST_HINT.to_owned());
+    let checks = (check_mode == CheckMode::Check)
+        .then(|| build_instance_checks(probe.host, trail_health, &data));
+    StatusInstanceInput {
+        name: reg.home.name.clone(),
+        host: probe.host.to_owned(),
+        telar_version,
+        cli_version,
+        install_name: data.install_name,
+        install_version,
+        imports,
+        last_pass_at,
+        hint,
+        error: probe.error,
+        unobservable: data.unobservable,
+        check_errors: data.check_errors,
+        seat_key_errors: data.seat_key_errors,
+        pinned: data.pinned,
+        rotated_seats: data.rotated_seats,
+        checks,
+        cases: data.cases,
+    }
+}
+
+fn build_instance_checks(
+    host: &str,
+    trail_health: TrailHealth,
+    data: &TrailInspect,
+) -> Vec<StatusCheckDoc> {
+    let trail_ok = trail_health == TrailHealth::Ok;
+    let stuck_count = data
+        .cases
+        .iter()
+        .filter(|c| matches!(c.kind, StatusCaseKind::Stuck { .. }))
+        .count();
+    vec![
+        StatusCheckDoc {
+            name: String::from("trail"),
+            ok: trail_ok,
+            detail: (!trail_ok).then(|| String::from("trail unreadable")),
+        },
+        StatusCheckDoc {
+            name: String::from("host"),
+            ok: host != "error",
+            detail: Some(host.to_owned()),
+        },
+        StatusCheckDoc {
+            name: String::from("stuck"),
+            ok: stuck_count == 0,
+            detail: Some(format!("{stuck_count} stuck")),
+        },
+        StatusCheckDoc {
+            name: String::from("unobservable"),
+            ok: data.unobservable.is_empty(),
+            detail: (!data.unobservable.is_empty())
+                .then(|| format!("{} unobservable", data.unobservable.len())),
+        },
+    ]
+}
+
+const fn empty_trail_inspect() -> TrailInspect {
+    TrailInspect {
+        install_name: None,
+        cases: Vec::new(),
+        unobservable: Vec::new(),
+        check_errors: Vec::new(),
+        seat_key_errors: Vec::new(),
+        pinned: Vec::new(),
+        rotated_seats: Vec::new(),
+        has_waiting_work: false,
+    }
+}
+
+fn probe_host(
+    reg: &RegisteredInstance,
+    trail_err: Option<StatusErrorDoc>,
+    now: TimestampMs,
+) -> HostProbe {
+    let mut probe_err: Option<StatusErrorDoc> = None;
+    let lock = match reg.home.is_host_running() {
+        Ok(true) => LockState::Held,
+        Ok(false) => LockState::Free,
+        Err(msg) => {
+            probe_err = Some(status_err("STATE_ERROR", msg));
+            LockState::Free
+        }
+    };
+    let last_pass = match reg.home.read_last_pass() {
+        Ok(rec) => rec,
+        Err(msg) => {
+            probe_err.get_or_insert_with(|| status_err("STATE_ERROR", msg));
+            None
+        }
+    };
+    let persisted = match reg.home.read_last_error() {
+        Ok(err) => err.map(host_last_to_err),
+        Err(msg) => {
+            probe_err.get_or_insert_with(|| status_err("STATE_ERROR", msg));
+            None
+        }
+    };
+    if let Some(err) = trail_err {
+        probe_err.get_or_insert(err);
+    }
+    let error = probe_err.clone().or(persisted);
+    let host = classify_host_state(
+        reg.paused,
+        lock,
+        (probe_err.is_some(), error.is_some()),
+        last_pass.as_ref().map(|p| p.last_pass_at),
+        now,
+    );
+    HostProbe {
+        host,
+        last_pass,
+        error,
+    }
+}
+
+const fn classify_host_state(
+    paused: PauseState,
+    lock: LockState,
+    (live_err, any_err): (bool, bool),
+    last_pass_at: Option<i64>,
+    now: TimestampMs,
+) -> &'static str {
+    if live_err {
+        "error"
+    } else if matches!(paused, PauseState::Paused) {
+        "paused"
+    } else if any_err {
+        "error"
+    } else if matches!(lock, LockState::Held) {
+        match last_pass_at {
+            Some(at) if now.as_i64().saturating_sub(at) > STALE_PASS_MS => "stale",
+            Some(_) | None => "ok",
+        }
+    } else {
+        "stopped"
+    }
+}
+
+fn inspect_trail(
+    reg: &RegisteredInstance,
+    cutoff: Option<TimestampMs>,
+    counts: &mut SinceCounts,
+    err: &mut impl Write,
+) -> Result<TrailInspect, StatusErrorDoc> {
+    let has_trail = reg
+        .home
+        .probe_trail()
+        .map_err(|msg| status_err("TRAIL_ERROR", msg))?;
+    if !has_trail {
+        return Ok(empty_trail_inspect());
+    }
+    let path = reg
+        .home
+        .trail_path_str()
+        .map_err(|msg| status_err("TRAIL_ERROR", msg))?;
+    let opened = open_trail_from(&path, TrailMode::Inspect, InstallationSource::None)
+        .map_err(|raw| split_error_code(&raw))?;
+    let res = inspect_engine(&opened.engine, &reg.home, cutoff, counts, err);
+    close_plugins(&opened.plugins, err).map_err(|e| status_err("TRAIL_ERROR", e.to_string()))?;
+    res
+}
+
+fn inspect_engine(
+    engine: &TrailEngine,
+    home: &InstallationHome,
+    cutoff: Option<TimestampMs>,
+    counts: &mut SinceCounts,
+    err: &mut impl Write,
+) -> Result<TrailInspect, StatusErrorDoc> {
+    if let Some(cut) = cutoff {
+        accumulate_since(engine, cut, counts)?;
+    }
+    let unobs_map = home.read_unobservable(err);
+    let pins = home.read_case_pins(err);
+    let check_err_map: BTreeMap<String, ErrorRecord> = home
+        .read_state_map(CHECK_ERRORS)
+        .map_err(|msg| status_err("STATE_ERROR", msg))?;
+    let seat_err_map: BTreeMap<String, ErrorRecord> = home
+        .read_state_map(SEAT_KEY_ERRORS)
+        .map_err(|msg| status_err("STATE_ERROR", msg))?;
+    let active_ids: BTreeSet<String> = engine
+        .seats()
+        .iter()
+        .filter(|(_, r)| r.as_active().is_some())
+        .map(|(id, _)| id.as_str().to_owned())
+        .collect();
+    let turns = home
+        .read_turns(&active_ids)
+        .map_err(|msg| status_err("STATE_ERROR", msg))?;
+    let replies = read_active_replies(home, &active_ids);
+    let stranded = stranded_map(engine, &unobs_map);
+    let cases = collect_cases(engine, &home.name, (&turns, &replies, &stranded));
+    let has_waiting_work = !cases.is_empty()
+        || !engine.awaited_checks().is_empty()
+        || !engine.pending_actions().is_empty()
+        || engine.next_deadline().is_some();
+    Ok(TrailInspect {
+        install_name: Some(engine.cases_spec().name().to_owned()),
+        cases,
+        unobservable: build_unobservable_docs(engine, &unobs_map),
+        check_errors: build_check_error_docs(engine, &check_err_map),
+        seat_key_errors: build_seat_key_error_docs(&seat_err_map),
+        pinned: build_pinned_docs(engine, &pins),
+        rotated_seats: build_rotated_docs(engine),
+        has_waiting_work,
+    })
+}
+
+fn read_active_replies(
+    home: &InstallationHome,
+    active: &BTreeSet<String>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for sid in active {
+        if let Ok(state) = home.read_seat_state(sid)
+            && let Some(reply) = state.last_reply
+        {
+            out.insert(sid.clone(), reply);
+        }
+    }
+    out
+}
+
+fn accumulate_since(
+    engine: &TrailEngine,
+    cutoff: TimestampMs,
+    counts: &mut SinceCounts,
+) -> Result<(), StatusErrorDoc> {
+    let entries = engine
+        .store()
+        .read_all()
+        .map_err(|e| status_err("TRAIL_ERROR", e.to_string()))?;
+    for entry in entries {
+        if entry.at_ms < cutoff.as_i64() {
+            continue;
+        }
+        match entry.kind.as_str() {
+            "case-opened" => counts.opened = counts.opened.saturating_add(1),
+            "case-closed" => counts.closed = counts.closed.saturating_add(1),
+            "case-cancelled" => counts.cancelled = counts.cancelled.saturating_add(1),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn stranded_map(
+    engine: &TrailEngine,
+    unobservable: &super::home::UnobservableMap,
+) -> BTreeMap<CaseId, String> {
+    stranded_map_with_detail(engine, unobservable, StuckDetail::Host)
+}
+
+type CaseMaps<'a> = (
+    &'a BTreeMap<String, TurnRecord>,
+    &'a BTreeMap<String, String>,
+    &'a BTreeMap<CaseId, String>,
+);
+
+fn collect_cases(
+    engine: &TrailEngine,
+    instance: &str,
+    (turns, replies, stranded): CaseMaps<'_>,
+) -> Vec<StatusCaseInput> {
+    let manual_roles = collect_manual_roles(engine);
+    let mut out = Vec::new();
+    for (cid, snap) in engine.snapshots() {
+        if snap.phase() != CasePhase::Open {
+            continue;
+        }
+        let Some(progress) = engine.case_progress(&cid) else {
+            continue;
+        };
+        let kind = classify_for_status(
+            engine,
+            &cid,
+            &progress,
+            (&manual_roles, turns, replies, stranded),
+        );
+        if is_standing_only(&progress)
+            && matches!(
+                kind,
+                StatusCaseKind::YourTurn { .. } | StatusCaseKind::Running { .. }
+            )
+        {
+            continue;
+        }
+        let (title, _) = case_title_with_spec(engine.spec_for_case(&cid), &snap);
+        let since_ms = progress_since(&progress);
+        out.push(StatusCaseInput {
+            case: cid.as_str().to_owned(),
+            instance: instance.to_owned(),
+            protocol: snap.protocol().as_str().to_owned(),
+            state: snap.state().as_str().to_owned(),
+            title,
+            since_ms,
+            kind,
+        });
+    }
+    out
+}
+
+fn is_standing_only(progress: &CaseProgress) -> bool {
+    matches!(
+        progress,
+        CaseProgress::Actionable {
+            debts,
+            unread_messages,
+            ..
+        } if unread_messages.is_empty() && !debts.is_empty() && debts.iter().all(OpenDebt::is_standing)
+    )
+}
+
+const fn progress_since(progress: &CaseProgress) -> TimestampMs {
+    match progress {
+        CaseProgress::Actionable { since_ms, .. } | CaseProgress::Waiting { since_ms, .. } => {
+            *since_ms
+        }
+    }
+}
+
+type ClassifyCtx<'a> = (
+    &'a BTreeSet<RoleName>,
+    &'a BTreeMap<String, TurnRecord>,
+    &'a BTreeMap<String, String>,
+    &'a BTreeMap<CaseId, String>,
+);
+
+fn classify_for_status(
+    engine: &TrailEngine,
+    cid: &CaseId,
+    progress: &CaseProgress,
+    (manual_roles, turns, replies, stranded): ClassifyCtx<'_>,
+) -> StatusCaseKind {
+    if let Some(why) = stranded.get(cid) {
+        return StatusCaseKind::Stuck {
+            role: None,
+            reason: why.clone(),
+            last_reply: None,
+        };
+    }
+    let seats = case_seat_statuses(engine, cid, turns, replies);
+    let status = classify_case_status(progress, |role| manual_roles.contains(role), &seats);
+    match status {
+        CaseStatus::YourTurn(a) => StatusCaseKind::YourTurn {
+            roles: a.roles.iter().map(|r| r.as_str().to_owned()).collect(),
+        },
+        CaseStatus::Running(a) => StatusCaseKind::Running {
+            roles: a.roles.iter().map(|r| r.as_str().to_owned()).collect(),
+        },
+        CaseStatus::Waiting { missing, .. } => StatusCaseKind::Waiting {
+            missing: format_missing_need_with(&missing, |id| engine.snapshot(id)),
+        },
+        CaseStatus::Stuck {
+            role,
+            reason,
+            last_reply,
+            ..
+        } => StatusCaseKind::Stuck {
+            role: Some(role.as_str().to_owned()),
+            reason: reason.summary(),
+            last_reply,
+        },
+    }
+}
+
+fn case_seat_statuses<'a>(
+    engine: &'a TrailEngine,
+    cid: &CaseId,
+    turns: &'a BTreeMap<String, TurnRecord>,
+    replies: &'a BTreeMap<String, String>,
+) -> Vec<CaseSeatStatus<'a>> {
+    let mut out = Vec::new();
+    for (sid, rec) in engine.seats() {
+        if rec.as_active().is_none() || !seat_covers_case(engine, sid, cid) {
+            continue;
+        }
+        let turn = turns
+            .get(sid.as_str())
+            .filter(|t| t.cases.is_empty() || t.cases.iter().any(|c| c == cid.as_str()));
+        out.push(CaseSeatStatus {
+            role: rec.role().clone(),
+            seat: sid.as_str(),
+            runner_state: RunnerState::Idle,
+            turn,
+            last_reply: replies.get(sid.as_str()).map(String::as_str),
+        });
+    }
+    out
+}
+
+fn seat_covers_case(engine: &TrailEngine, sid: &SeatId, cid: &CaseId) -> bool {
+    engine
+        .seat_debts(sid)
+        .iter()
+        .any(|d| d.case_id() == cid && d.is_waiting())
+        || engine
+            .seat_messages(sid)
+            .iter()
+            .any(|m| &m.case_id == cid && m.is_unread())
+}
+
+fn collect_manual_roles(engine: &TrailEngine) -> BTreeSet<RoleName> {
+    engine
+        .seats()
+        .values()
+        .filter(|rec| rec.as_active().is_some() && is_manual_holder(rec.holder()))
+        .map(|rec| rec.role().clone())
+        .collect()
+}
+
+fn build_unobservable_docs(
+    engine: &TrailEngine,
+    unobs: &super::home::UnobservableMap,
+) -> Vec<StatusUnobservableDoc> {
+    engine
+        .awaited_checks()
+        .iter()
+        .filter_map(|chk| {
+            let key = awaited_check_key(chk);
+            let rec = unobs.get(&key)?;
+            Some(StatusUnobservableDoc {
+                check: chk.check().as_str().to_owned(),
+                args: data_map_to_value(chk.args()),
+                why: rec.why.clone(),
+                since: rec.since,
+            })
+        })
+        .collect()
+}
+
+fn build_check_error_docs(
+    engine: &TrailEngine,
+    errors: &BTreeMap<String, ErrorRecord>,
+) -> Vec<StatusCheckErrorDoc> {
+    engine
+        .awaited_checks()
+        .iter()
+        .filter_map(|chk| {
+            let key = awaited_check_key(chk);
+            let err = errors.get(&key)?;
+            Some(StatusCheckErrorDoc {
+                check: chk.check().as_str().to_owned(),
+                args: data_map_to_value(chk.args()),
+                code: err.code.clone(),
+                message: err.message.clone(),
+                fix: err.fix.clone(),
+            })
+        })
+        .collect()
+}
+
+fn build_seat_key_error_docs(errors: &BTreeMap<String, ErrorRecord>) -> Vec<StatusSeatKeyErrorDoc> {
+    errors
+        .iter()
+        .filter_map(|(key, err)| {
+            let (role, case) = key.split_once('|')?;
+            if seat_key_error_key(role, case) != *key {
+                return None;
+            }
+            Some(StatusSeatKeyErrorDoc {
+                role: role.to_owned(),
+                case: case.to_owned(),
+                code: err.code.clone(),
+                message: err.message.clone(),
+                fix: err.fix.clone(),
+            })
+        })
+        .collect()
+}
+
+fn build_pinned_docs(engine: &TrailEngine, pins: &super::home::CasePins) -> Vec<StatusPinnedDoc> {
+    let snaps = engine.snapshots();
+    pinned_rows(engine, pins)
+        .into_iter()
+        .map(|row| {
+            let snap = snaps.get(&row.case);
+            StatusPinnedDoc {
+                case: row.case.as_str().to_owned(),
+                protocol: snap.map_or_else(String::new, |s| s.protocol().as_str().to_owned()),
+                state: snap.map_or_else(String::new, |s| s.state().as_str().to_owned()),
+                version: row.version.as_str().to_owned(),
+                why: row.why,
+            }
+        })
+        .collect()
+}
+
+fn build_rotated_docs(engine: &TrailEngine) -> Vec<StatusRotatedDoc> {
+    engine
+        .seats()
+        .values()
+        .filter(|rec| rec.as_active().is_some())
+        .filter_map(|rec| {
+            let rotations = holder_rotations(rec.holder())?;
+            Some(StatusRotatedDoc {
+                role: rec.role().as_str().to_owned(),
+                case: seat_case_id(rec),
+                rotations,
+            })
+        })
+        .collect()
+}
+
+fn seat_case_id(rec: &SeatRecord) -> Option<String> {
+    match rec.binding() {
+        SeatKey::Case { case_id } | SeatKey::Ancestor { case_id, .. } => {
+            Some(case_id.as_str().to_owned())
+        }
+        SeatKey::All | SeatKey::Field { .. } => None,
+    }
+}
+
+fn first_install_version(imports: &[String]) -> Option<String> {
+    imports
+        .iter()
+        .find_map(|imp| imp.rsplit_once('@').map(|(_, tag)| tag.to_owned()))
+}
+
+fn mismatched_cli_version(version: Option<&str>) -> Option<String> {
+    let cli = env!("CARGO_PKG_VERSION");
+    (version != Some(cli)).then(|| cli.to_owned())
+}
+
+fn status_err(code: &str, message: String) -> StatusErrorDoc {
+    StatusErrorDoc {
+        code: code.to_owned(),
+        message,
+    }
+}
+
+fn host_last_to_err(err: HostLastError) -> StatusErrorDoc {
+    StatusErrorDoc {
+        code: err.code,
+        message: err.message,
+    }
+}
+
+fn split_error_code(raw: &str) -> StatusErrorDoc {
+    raw.split_once(": ").map_or_else(
+        || status_err("TRAIL_ERROR", raw.to_owned()),
+        |(code, msg)| status_err(code, msg.to_owned()),
+    )
+}
+
+fn has_check_failure(doc: &StatusDoc) -> bool {
+    !doc.stuck.is_empty()
+        || doc.instances.iter().any(|inst| {
+            inst.error.is_some()
+                || inst
+                    .checks
+                    .as_ref()
+                    .is_some_and(|list| list.iter().any(|c| !c.ok))
+        })
+}
+
+fn emit_status<O: Write>(
+    doc: &StatusDoc,
+    format: Format,
+    now: TimestampMs,
+    cli_env: &CliEnv,
+    out: &mut O,
+) -> io::Result<()> {
+    if format == Format::Json {
+        let text = render::json(doc).map_err(io::Error::other)?;
+        writeln!(out, "{text}")?;
+        return Ok(());
+    }
+    let lay = layout(&cli_env.terminal, now);
+    let lines = render::status(doc, &lay);
+    emit(&lines, &cli_env.terminal, out)
+}
