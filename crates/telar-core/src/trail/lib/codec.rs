@@ -6,7 +6,7 @@ use super::{
 use crate::protocol::{
     BoundKey, BoundLimit, BoundName, CaseId, ClassName, DataMap, ExactJson, FieldName, JsonInteger,
     JsonNumber, LabelKey, LabelValue, MessageKindName, NonEmptyString, ProtocolName, RecordMode,
-    RoleName, StepName,
+    RoleName, SlotLimit, SlotName, StepName,
 };
 use crate::seat::{LEGACY_SCOPE_FIELD, SeatHolder, SeatId, SeatIdentity, SeatKey, SeatLabels};
 use core::fmt::Display;
@@ -666,9 +666,15 @@ fn write_t5a_end(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
         map.insert("outcome".to_owned(), s(o.as_str()));
         return;
     }
-    if let Fact::SpecAdopted { previous, roster } = fact {
+    if let Fact::SpecAdopted {
+        previous,
+        roster,
+        slots,
+    } = fact
+    {
         map.insert("previous".to_owned(), s(previous.as_str()));
         map.insert("roster".to_owned(), s(roster.as_str()));
+        write_adoption_slots(slots, map);
         return;
     }
     if let Fact::CaseMoved { .. } = fact {
@@ -676,6 +682,25 @@ fn write_t5a_end(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
         return;
     }
     write_delivery_fields(fact, map);
+}
+
+fn write_adoption_slots(
+    slots: &BTreeMap<SlotName, SlotLimit>,
+    map: &mut BTreeMap<String, ExactJson>,
+) {
+    if slots.is_empty() {
+        return;
+    }
+    let encoded = slots
+        .iter()
+        .map(|(name, limit)| {
+            (
+                name.as_str().to_owned(),
+                ExactJson::Number(JsonNumber::from_json_integer(limit.as_json_integer())),
+            )
+        })
+        .collect();
+    map.insert("slots".to_owned(), ExactJson::Object(encoded));
 }
 
 fn write_case_moved(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {

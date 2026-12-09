@@ -2,7 +2,7 @@ use super::delivery::AckStatus;
 use super::{CasePhase, EngineError, ReplayError, WorldReducer};
 use crate::protocol::{
     AckDecl, CasesHash, CasesSpec, EffectSpec, MissAction, ProtocolName, ProtocolSpec, RoleBinding,
-    RoleName, RosterHash, RulesHash, RulesSpec, verify_bindings_for_protocols,
+    RoleName, RosterHash, RulesHash, RulesSpec, SlotLimit, SlotName, verify_bindings_for_protocols,
 };
 use crate::trail::{Entry, Fact, TrailStore};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -13,6 +13,7 @@ pub struct AdoptionPlan {
     pub next: CasesHash,
     pub previous_roster: Option<RosterHash>,
     pub roster: RosterHash,
+    pub slots: BTreeMap<SlotName, SlotLimit>,
     pub previous_rules: RulesHash,
     pub rules: RulesHash,
     pub open_by_version: BTreeMap<CasesHash, usize>,
@@ -65,6 +66,7 @@ pub(super) fn plan(
     previous: &CasesSpec,
     (next, roster, rules): (&CasesSpec, &RosterHash, &RulesHash),
     next_bindings: Option<&BTreeMap<RoleName, RoleBinding>>,
+    next_slots: &BTreeMap<SlotName, SlotLimit>,
 ) -> Result<AdoptionPlan, EngineError> {
     let (open_by_version, live_protocols) = collect_live(reducer);
     ensure_compatible(
@@ -78,6 +80,7 @@ pub(super) fn plan(
         next: next.cases_hash().clone(),
         previous_roster: reducer.adopted().map(|adopted| adopted.roster.clone()),
         roster: roster.clone(),
+        slots: next_slots.clone(),
         previous_rules: reducer.rules.current().hash().clone(),
         rules: rules.clone(),
         open_by_version,
@@ -277,7 +280,12 @@ fn replay_spec_adopted(
     legacy_active: Option<&CasesHash>,
 ) -> Result<(), ReplayError> {
     let invalid = |reason| ReplayError::InvalidAdoption { reason };
-    let Fact::SpecAdopted { previous, roster } = entry.fact() else {
+    let Fact::SpecAdopted {
+        previous,
+        roster,
+        slots,
+    } = entry.fact()
+    else {
         return Err(invalid(String::from("expected spec-adopted")));
     };
     let active = reducer
@@ -297,12 +305,23 @@ fn replay_spec_adopted(
         .artifacts()
         .get(entry.spec_version())
         .ok_or_else(|| invalid(format!("missing next version {}", entry.spec_version())))?;
+    for slot in slots.keys() {
+        if !next
+            .protocols()
+            .values()
+            .any(|p| p.slots.contains_key(slot))
+        {
+            return Err(invalid(format!("adoption names undeclared slot {slot}")));
+        }
+    }
     let rules = reducer.rules.current().hash();
-    plan(reducer, old, (next, roster, rules), None).map_err(|err| invalid(err.to_string()))?;
+    plan(reducer, old, (next, roster, rules), None, slots)
+        .map_err(|err| invalid(err.to_string()))?;
     reducer.record_adoption(AdoptedVersion {
         cases: entry.spec_version().clone(),
         roster: roster.clone(),
     });
+    reducer.set_slot_limits(slots.clone());
     Ok(())
 }
 

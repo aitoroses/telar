@@ -5,9 +5,9 @@ diff --git a/crates/telar-core/src/case/lib/steps.rs b/crates/telar-core/src/cas
 index b21aec8..2cda445 100644
 --- a/crates/telar-core/src/case/lib/steps.rs
 +++ b/crates/telar-core/src/case/lib/steps.rs
-@@ -520,10 +520,6 @@ fn verify_step_decision(
+@@ -628,10 +628,6 @@ fn verify_step_decision(
      } else if used.0 & USED_ANS == 0 {
-         let decision = select_step(table, (spec, proto), case_id, sel)
+         let decision = select_step(artifacts, table, (spec, proto), case_id, sel)
              .map_err(|e| undecided(e.to_string()))?;
 -        if decision.step.map(|s| &s.name) != Some(&step.name) {
 -            let chosen = decision.step.map_or("no step", |s| s.name.as_str());

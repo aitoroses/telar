@@ -742,6 +742,10 @@ fn run_adopt_input(ctx: &mut StepCtx<'_>, spec: &InstallationSpec) -> StepResult
             Err(err) => return StepResult::err(&err),
         }
     }
+    match ctx.engine.advance_slot_waiters() {
+        Ok(advanced) => entries.extend(advanced),
+        Err(err) => return StepResult::err(&err),
+    }
     StepResult::ok(entries)
 }
 

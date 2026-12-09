@@ -60,7 +60,8 @@ use self::rule_version::OpenRules;
 use crate::protocol::{
     ActionId, BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckObserveDecl,
     ClassName, DataMap, ExactJson, FactId, JsonInteger, MessageKindName, NonEmptyString,
-    ProtocolName, RoleName, StateName, StepName, ValidatorRegistry, cmp_data_map,
+    ProtocolName, RoleName, SlotLimit, SlotName, StateName, StepName, ValidatorRegistry,
+    cmp_data_map,
 };
 use crate::seat::{SeatId, SeatLabels, SeatRecord, SeatingCase};
 use crate::trail::{
@@ -548,6 +549,8 @@ pub(super) struct CaseRecord {
     pub messages: Vec<RecordedMessage>,
     pub lineage: Vec<(ProtocolName, CaseId)>,
     pub active_wait: Option<ActiveWait>,
+    pub state_entered_order: u64,
+    pub slot_visits: BTreeMap<SlotName, u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -606,6 +609,8 @@ impl CaseRecord {
             messages: Vec::new(),
             lineage,
             active_wait: None,
+            state_entered_order: 0,
+            slot_visits: BTreeMap::new(),
         }
     }
 
@@ -644,6 +649,8 @@ pub(super) struct CaseTable {
     pub batch_checks: BTreeMap<CaseId, Vec<Fact>>,
     pub open_acks: BTreeSet<CaseId>,
     pub sources: BTreeMap<NonEmptyString, SourceRecord>,
+    pub slot_limits: BTreeMap<SlotName, SlotLimit>,
+    pub state_seq: u64,
 }
 
 #[derive(Debug, Clone)]

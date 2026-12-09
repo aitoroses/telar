@@ -6,7 +6,10 @@ use super::computed::{
 use super::delivery::{apply_delivery_fact, apply_hook_observed};
 use super::effects::{ChildOpenPolicy, PendingEffect};
 use super::moves::apply_case_moved;
-use super::needs::{NeedInputs, UsedNeeds, cases_awaiting, children_awaiting_parent, eval_need};
+use super::needs::{
+    NeedInputs, PeerEval, UsedNeeds, cases_awaiting, cases_awaiting_slot, children_awaiting_parent,
+    eval_need,
+};
 use super::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
 use super::rule_version::RuleVersion;
 use super::steps::{apply_step_taken_t5a, step_bound_blocked};
@@ -19,8 +22,8 @@ use super::{
 };
 use crate::protocol::{
     ArgValue, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, EvaluatorId, FactId,
-    NeedSpec, ObserverId, ProtocolName, ProtocolSpec, StateName, StepSpec, ValidatorRegistry,
-    cmp_data_map, validate_data_map,
+    NeedSpec, ObserverId, ProtocolName, ProtocolSpec, SlotLimit, SlotName, StateName, StepSpec,
+    ValidatorRegistry, cmp_data_map, validate_data_map,
 };
 use crate::trail::{
     BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation, ExtensionPoint, Fact,
@@ -92,6 +95,10 @@ impl WorldReducer {
 
     pub(super) fn record_adoption(&mut self, version: adoption::AdoptedVersion) {
         self.adoption = Some(version);
+    }
+
+    pub(super) fn set_slot_limits(&mut self, limits: BTreeMap<SlotName, SlotLimit>) {
+        self.table.slot_limits = limits;
     }
 
     pub(super) fn check_extension_observation(
@@ -190,7 +197,7 @@ impl WorldReducer {
         let Some(proto) = spec.protocols().get(&rec.snapshot.protocol) else {
             return Vec::new();
         };
-        awaited_checks_for_record((spec, proto), &self.table, rec, seams)
+        awaited_checks_for_record(&self.artifacts, (spec, proto), &self.table, rec, seams)
     }
 
     pub(super) fn verify_batch_complete(
@@ -309,8 +316,8 @@ fn verify_no_step_left(
     let Some(proto) = spec.protocols().get(&rec.snapshot.protocol) else {
         return Ok(());
     };
-    let decision =
-        select_step(table, (spec, proto), id, sel).map_err(|e| undecided(e.to_string()))?;
+    let decision = select_step(artifacts, table, (spec, proto), id, sel)
+        .map_err(|e| undecided(e.to_string()))?;
     if let Some(step) = decision.step {
         return Err(ReplayError::IncompleteBatchPendingStep {
             batch_id: batch_id.as_str().to_owned(),
@@ -351,6 +358,9 @@ pub(super) fn apply_entry_to_table(
     table
         .batch_touched
         .extend(children_awaiting_parent(artifacts, table, entry.fact()));
+    table
+        .batch_touched
+        .extend(cases_awaiting_slot(artifacts, table, entry.fact()));
     Ok(())
 }
 
@@ -420,13 +430,9 @@ fn apply_fact_to_table(
     seams: CaseSeams<'_>,
 ) -> Result<(), ReplayError> {
     match fact {
-        Fact::SpecAdopted { .. } => Ok(()),
-        Fact::CaseMoved { .. } => {
-            apply_case_moved((artifacts, table), (spec, policy.adopted), fact, seams.0)
+        Fact::SpecAdopted { .. } | Fact::CaseMoved { .. } | Fact::RulesAdopted { .. } => {
+            apply_adoption_or_move((artifacts, table), (spec, policy.adopted), fact, seams.0)
         }
-        Fact::RulesAdopted { .. } => Err(ReplayError::InvalidAdoption {
-            reason: String::from("rules-adopted shares its batch with other facts"),
-        }),
         Fact::CaseOpened { .. } => apply_open_t5a(artifacts, table, spec, fact, seams.0),
         Fact::CheckObserved {
             case_id: id,
@@ -436,7 +442,7 @@ fn apply_fact_to_table(
             method,
             ..
         } => apply_check_observed(table, spec, (fact, (id, check, args, *ok)), method, seams),
-        Fact::StepTaken { .. } => apply_step_fact(table, (spec, policy), fact, seams),
+        Fact::StepTaken { .. } => apply_step_fact(artifacts, table, (spec, policy), fact, seams),
         Fact::CaseClosed { .. }
         | Fact::CaseCancelled { .. }
         | Fact::CaseWaitRecorded { .. }
@@ -467,8 +473,27 @@ fn apply_fact_to_table(
         | Fact::ChildEnded { .. }
         | Fact::ActionRequested { .. }
         | Fact::ActionCompleted { .. }
-        | Fact::WorkRecorded { .. } => apply_t5a_fact(table, (spec, at), (fact, fact_id), seams.0),
+        | Fact::WorkRecorded { .. } => {
+            apply_t5a_fact(artifacts, table, (spec, at), (fact, fact_id), seams)
+        }
     }
+}
+
+fn apply_adoption_or_move(
+    world: (&BTreeMap<CasesHash, CasesSpec>, &mut CaseTable),
+    target: (&CasesSpec, Option<&CasesSpec>),
+    fact: &Fact,
+    validators: &ValidatorRegistry,
+) -> Result<(), ReplayError> {
+    if matches!(fact, Fact::SpecAdopted { .. }) {
+        return Ok(());
+    }
+    if matches!(fact, Fact::RulesAdopted { .. }) {
+        return Err(ReplayError::InvalidAdoption {
+            reason: String::from("rules-adopted shares its batch with other facts"),
+        });
+    }
+    apply_case_moved(world, target, fact, validators)
 }
 
 fn apply_case_lifecycle(
@@ -497,6 +522,7 @@ fn apply_case_lifecycle(
 }
 
 fn apply_step_fact(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &mut CaseTable,
     (spec, policy): (&CasesSpec, ChildOpenPolicy<'_>),
     fact: &Fact,
@@ -518,7 +544,7 @@ fn apply_step_fact(
         to,
         visit: *visit,
     };
-    apply_step_taken_t5a(table, (spec, policy), case_id, &mv, seams)
+    apply_step_taken_t5a((artifacts, table), (spec, policy), case_id, &mv, seams)
 }
 
 pub(super) fn join_display<T: Display>(items: Vec<T>) -> String {
@@ -889,6 +915,7 @@ pub(super) fn need_ruled_out(
         | NeedSpec::Children { .. }
         | NeedSpec::CasesEnded { .. }
         | NeedSpec::Parent(_)
+        | NeedSpec::Slot { .. }
         | NeedSpec::Message { .. }
         | NeedSpec::BoundReached { .. } => false,
     }
@@ -909,11 +936,11 @@ pub(super) fn std_computed_unless_ruled_out(
 }
 
 pub(super) fn any_need_already_met(
+    world: (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
     ctx: (&ProtocolSpec, &StateName),
     need: &NeedSpec,
-    table: &CaseTable,
-    rec: &CaseRecord,
-    computed: &ComputedHolds,
+    (rec, computed): (&CaseRecord, &ComputedHolds),
+    eval: &mut PeerEval<'_>,
 ) -> bool {
     let inputs = NeedInputs {
         computed: Some(computed),
@@ -921,12 +948,23 @@ pub(super) fn any_need_already_met(
     };
     let mut used = UsedNeeds::default();
     matches!(
-        eval_need(ctx, need, table, (rec.snapshot.id(), inputs), &mut used),
+        eval_need(
+            world,
+            ctx,
+            need,
+            (rec.snapshot.id(), inputs),
+            (&mut used, eval)
+        ),
         Ok(true)
     )
 }
 
-type AwaitedCtx<'a> = (&'a CasesSpec, &'a ProtocolSpec, &'a StateName);
+type AwaitedCtx<'a> = (
+    &'a BTreeMap<CasesHash, CasesSpec>,
+    &'a CasesSpec,
+    &'a ProtocolSpec,
+    &'a StateName,
+);
 type AwaitedTarget<'a> = (&'a CaseTable, &'a CaseRecord, &'a ComputedHolds);
 type AwaitedAcc<'a> = (
     &'a mut BTreeSet<(CheckId, ExactCheckArgs)>,
@@ -934,6 +972,7 @@ type AwaitedAcc<'a> = (
 );
 
 pub(super) fn awaited_checks_for_record(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
     (spec, proto): (&CasesSpec, &ProtocolSpec),
     table: &CaseTable,
     rec: &CaseRecord,
@@ -953,11 +992,13 @@ pub(super) fn awaited_checks_for_record(
         let Some(computed) = std_computed_unless_ruled_out(seams, spec, rec, step) else {
             continue;
         };
+        let mut eval = PeerEval::Check(validators, &mut *evaluators);
         collect_awaited_in_needs(
-            (spec, proto, &step.from),
+            (artifacts, spec, proto, &step.from),
             (table, rec, &computed),
             &step.needs,
             (&mut seen, &mut out),
+            &mut eval,
         );
     }
     collect_awaited_wait_checks(spec, rec, (&mut seen, &mut out));
@@ -991,10 +1032,11 @@ fn collect_awaited_wait_checks(spec: &CasesSpec, rec: &CaseRecord, (seen, out): 
 }
 
 fn collect_awaited_in_needs(
-    ctx @ (spec, proto, step_from): AwaitedCtx<'_>,
+    ctx @ (artifacts, spec, proto, step_from): AwaitedCtx<'_>,
     target @ (table, rec, computed): AwaitedTarget<'_>,
     needs: &[NeedSpec],
     (seen, out): AwaitedAcc<'_>,
+    eval: &mut PeerEval<'_>,
 ) {
     for need in needs {
         match need {
@@ -1006,8 +1048,14 @@ fn collect_awaited_in_needs(
                 push_awaited_check(spec, rec, (check, args, *expect), (seen, out));
             }
             NeedSpec::Any { of } => {
-                if !any_need_already_met((proto, step_from), need, table, rec, computed) {
-                    collect_awaited_in_needs(ctx, target, of, (seen, out));
+                if !any_need_already_met(
+                    (artifacts, table),
+                    (proto, step_from),
+                    need,
+                    (rec, computed),
+                    eval,
+                ) {
+                    collect_awaited_in_needs(ctx, target, of, (seen, out), eval);
                 }
             }
             NeedSpec::Answer { .. }
@@ -1015,6 +1063,7 @@ fn collect_awaited_in_needs(
             | NeedSpec::Children { .. }
             | NeedSpec::CasesEnded { .. }
             | NeedSpec::Parent(_)
+            | NeedSpec::Slot { .. }
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => {}
         }
@@ -1106,6 +1155,7 @@ fn collect_resolved_checks(needs: &[NeedSpec], data: &DataMap, out: &mut Vec<Res
             | NeedSpec::Children { .. }
             | NeedSpec::CasesEnded { .. }
             | NeedSpec::Parent(_)
+            | NeedSpec::Slot { .. }
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => {}
         }

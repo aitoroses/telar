@@ -13,7 +13,7 @@ use super::engine_ops::{run_admit_answer, run_submit_answer};
 use super::engine_stager::{HookGate, StagedBatch, Stager, StagerEval, pair_send_gate};
 use super::inbox::{SeatMessage, compute_seat_cases, compute_seat_messages};
 use super::moves::{self, CaseMove, MovePlan};
-use super::needs::case_awaited_cases;
+use super::needs::{PeerEval, case_awaited_cases};
 use super::next_steps::{NextStep, compute_next_steps};
 use super::queries::{
     AnswerNeed, DebtSubject, Listing, MessageMove, OpenDebt, OpenReceipt, compute_answer_needs,
@@ -97,6 +97,8 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         let now = clock.now_utc_ms();
         let rules = spec.rules().clone();
         let bindings = spec.roster().bindings.clone();
+        let roster_hash = spec.version().roster_hash().clone();
+        let slots = spec.roster().slots.clone();
         let cases = spec.into_cases();
         store.put_spec_artifact(cases.cases_hash(), cases.canonical_cases_json(), now)?;
         let mut reducer = WorldReducer::new();
@@ -119,15 +121,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             seen_batches: BTreeSet::new(),
             rehearsing: false,
         };
-        if !rules.data().is_empty() {
-            engine.store.put_rules_artifact(&rules, now)?;
-            let fact = Fact::RulesAdopted {
-                rules: rules.hash().clone(),
-            };
-            let version = engine.cases.cases_hash().clone();
-            engine_commands::append_adoption(&mut engine, vec![fact], &version, now)?;
-            engine.reducer.rules.adopt(rules);
-        }
+        engine_commands::adopt_initial(&mut engine, (roster_hash, slots, rules), now)?;
         Ok(engine)
     }
 
@@ -210,6 +204,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             &self.cases,
             next,
             Some(&spec.roster().bindings),
+            &spec.roster().slots,
         )
     }
 
@@ -219,6 +214,10 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         gate: Option<Box<dyn SendGate>>,
     ) -> Result<Vec<Entry>, EngineError> {
         engine_commands::adopt_spec(self, spec, gate)
+    }
+
+    pub fn advance_slot_waiters(&mut self) -> Result<Vec<Entry>, EngineError> {
+        engine_commands::advance_slot_waiters(self)
     }
 
     #[must_use]
@@ -369,7 +368,19 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     #[must_use]
     pub fn awaited_cases(&self, case_id: &CaseId) -> BTreeSet<CaseId> {
-        case_awaited_cases(self.reducer.artifacts(), self.reducer.table(), case_id)
+        self.with_peer_eval(|eval| {
+            case_awaited_cases(
+                (self.reducer.artifacts(), self.reducer.table()),
+                case_id,
+                eval,
+            )
+        })
+    }
+
+    pub(super) fn with_peer_eval<R>(&self, f: impl FnOnce(&mut PeerEval<'_>) -> R) -> R {
+        let mut evals = self.evaluators.borrow_mut();
+        let mut eval = PeerEval::Check(&self.validators, &mut **evals);
+        f(&mut eval)
     }
 
     #[must_use]
@@ -407,8 +418,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         let spec = self.spec_for_case(case_id).unwrap_or(&self.cases);
         let mut evals = self.evaluators.borrow_mut();
         admit_seated(
-            spec,
-            self.reducer.table(),
+            (self.reducer.artifacts(), spec, self.reducer.table()),
             (case_id, seat_id),
             candidate,
             (&self.validators, &mut **evals),
@@ -493,6 +503,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         };
         let mut evals = self.evaluators.borrow_mut();
         awaited_checks_for_record(
+            self.reducer.artifacts(),
             (next, proto),
             self.reducer.table(),
             &moved,
@@ -839,6 +850,13 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         mut staged: StagedBatch,
     ) -> Result<Vec<Entry>, EngineError> {
         self.stager().stage_cascade_and_deliveries(&mut staged)?;
+        self.finalize_staged_batch(staged)
+    }
+
+    pub(super) fn finalize_staged_batch(
+        &mut self,
+        staged: StagedBatch,
+    ) -> Result<Vec<Entry>, EngineError> {
         if self.rehearsing {
             return Ok(staged.entries);
         }

@@ -337,10 +337,11 @@ export const check: Eq<
   | { readonly kind: "bound-reached"; readonly step: string; readonly guide?: string }
   | { readonly kind: "cases-ended"; readonly field: string; readonly guide?: string }
   | { readonly kind: "parent"; readonly parentField: string; readonly op: "eq" | "ne"; readonly childField: string; readonly guide?: string }
+  | { readonly kind: "slot"; readonly slot: string; readonly guide?: string }
 > = true;
 ```
 
-Discriminated union of all compiled step-need wire forms (`"check"`, `"any"`, `"answer"`, `"authorization"`, `"children"`, `"message"`, `"bound-reached"`, `"cases-ended"`, `"parent"`), lowered from the need constructors in [Spec core](spec-core.md#protocols-steps-needs-and-effects). See [Need](../learn/02-protocols-and-needs.md#need).
+Discriminated union of all compiled step-need wire forms (`"check"`, `"any"`, `"answer"`, `"authorization"`, `"children"`, `"message"`, `"bound-reached"`, `"cases-ended"`, `"parent"`, `"slot"`), lowered from the need constructors in [Spec core](spec-core.md#protocols-steps-needs-and-effects). See [Need](../learn/02-protocols-and-needs.md#need).
 
 ### `EffectDecl`
 
@@ -446,10 +447,10 @@ Compiled withdraw rule on [`ProtocolDecl`](#protocoldecl)`.withdraw`, lowered fr
 ```ts
 import type { BoundDecl, BriefPiece, EngineManagedFieldPolicy, NonEmpty, ProtocolDecl, SpecAckDecl, StepDecl, ViewPolicyDecl, WithdrawDecl } from "telar/spec";
 type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
-export const check: Eq<ProtocolDecl, { readonly states: readonly [string, string, ...string[]]; readonly start: string; readonly final: NonEmpty<string>; readonly standing?: readonly string[]; readonly data: string; readonly openData?: string; readonly engineManagedFields?: Readonly<Record<string, EngineManagedFieldPolicy>>; readonly predecessorField?: string; readonly predecessorProtocol?: string; readonly roleViews?: Readonly<Record<string, ViewPolicyDecl>>; readonly brief?: readonly BriefPiece[]; readonly roleBriefs?: Readonly<Record<string, readonly BriefPiece[]>>; readonly guide?: string; readonly children: readonly string[]; readonly bounds?: Readonly<Record<string, BoundDecl>>; readonly acks?: Readonly<Record<string, SpecAckDecl>>; readonly upcaster?: string; readonly withdraw?: WithdrawDecl; readonly steps: NonEmpty<StepDecl> }> = true;
+export const check: Eq<ProtocolDecl, { readonly states: readonly [string, string, ...string[]]; readonly start: string; readonly final: NonEmpty<string>; readonly standing?: readonly string[]; readonly slots?: Readonly<Record<string, NonEmpty<string>>>; readonly data: string; readonly openData?: string; readonly engineManagedFields?: Readonly<Record<string, EngineManagedFieldPolicy>>; readonly predecessorField?: string; readonly predecessorProtocol?: string; readonly roleViews?: Readonly<Record<string, ViewPolicyDecl>>; readonly brief?: readonly BriefPiece[]; readonly roleBriefs?: Readonly<Record<string, readonly BriefPiece[]>>; readonly guide?: string; readonly children: readonly string[]; readonly bounds?: Readonly<Record<string, BoundDecl>>; readonly acks?: Readonly<Record<string, SpecAckDecl>>; readonly upcaster?: string; readonly withdraw?: WithdrawDecl; readonly steps: NonEmpty<StepDecl> }> = true;
 ```
 
-Compiled protocol in [`TelarSpecV1`](#telarspecv1)`.protocols`, lowered from [`protocol`](spec-core.md#protocol) with states, case data schema ids, engine-managed fields, view/brief/ack overrides, child protocols, shared bounds, optional [`WithdrawDecl`](#withdrawdecl), and steps. See [Protocol](../learn/01-why-telar.md#protocol).
+Compiled protocol in [`TelarSpecV1`](#telarspecv1)`.protocols`, lowered from [`protocol`](spec-core.md#protocol) with states, optional named `slots`, case data schema ids, engine-managed fields, view/brief/ack overrides, child protocols, shared bounds, optional [`WithdrawDecl`](#withdrawdecl), and steps. See [Protocol](../learn/01-why-telar.md#protocol).
 
 ## Roster, seating, and grants
 
@@ -578,10 +579,10 @@ Seat-binding scope rule (`"case"`, `"all"`, `"field"`, or `"ancestor"`) in [`Ros
 ```ts
 import type { GranteeGrantsDecl, RoleBindingDecl, RosterDecl, SeatBindingDecl } from "telar/spec";
 type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
-export const check: Eq<RosterDecl, { readonly seating: Readonly<Record<string, SeatBindingDecl>>; readonly bindings?: Readonly<Record<string, RoleBindingDecl>>; readonly caps: Readonly<Record<string, number>>; readonly spendCapUsd?: number; readonly grants: Readonly<Record<string, GranteeGrantsDecl>> }> = true;
+export const check: Eq<RosterDecl, { readonly seating: Readonly<Record<string, SeatBindingDecl>>; readonly bindings?: Readonly<Record<string, RoleBindingDecl>>; readonly caps: Readonly<Record<string, number>>; readonly spendCapUsd?: number; readonly grants: Readonly<Record<string, GranteeGrantsDecl>>; readonly slots?: Readonly<Record<string, number>> }> = true;
 ```
 
-Compiled roster section of [`TelarSpecV1`](#telarspecv1)`.roster`, lowered from [`RosterInput`](spec-types.md#rosterinput) with `seating`, optional `bindings`, `caps`, optional `spendCapUsd`, and `grants`. See [Seat](../learn/03-roles-seats-and-views.md#seat) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
+Compiled roster section of [`TelarSpecV1`](#telarspecv1)`.roster`, lowered from [`RosterInput`](spec-types.md#rosterinput) with `seating`, optional `bindings`, `caps`, optional `spendCapUsd`, `grants`, and optional named [slot](../learn/02-protocols-and-needs.md#slot) `slots`. See [Seat](../learn/03-roles-seats-and-views.md#seat) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
 
 ## World powers
 

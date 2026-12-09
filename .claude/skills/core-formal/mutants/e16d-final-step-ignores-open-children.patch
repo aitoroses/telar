@@ -2,7 +2,6 @@ expect: shown debts are payable violated
 bug: the admission check takes a step to a final state without its needs, so it is shown while the case has an open child, which submission refuses with OPEN_CHILDREN_REMAIN
 
 diff --git a/crates/telar-core/src/case/lib/admission.rs b/crates/telar-core/src/case/lib/admission.rs
-index 3d6cccc..7b2736f 100644
 --- a/crates/telar-core/src/case/lib/admission.rs
 +++ b/crates/telar-core/src/case/lib/admission.rs
 @@ -175,7 +175,10 @@ fn admit_answer(
@@ -13,6 +12,6 @@ index 3d6cccc..7b2736f 100644
 +        return Ok(Admission::Step(step.name));
 +    }
      let needs = (&evidence, proof.as_ref());
+     let mut eval = PeerEval::Check(validators, &mut *evaluators);
      verify_answer_step_needs(
-         table,
-         (proto, &step),
+         (artifacts, table),

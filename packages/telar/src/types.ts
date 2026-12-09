@@ -232,7 +232,8 @@ export type NeedDecl =
       readonly op: "eq" | "ne";
       readonly childField: string;
       readonly guide?: string;
-    };
+    }
+  | { readonly kind: "slot"; readonly slot: string; readonly guide?: string };
 
 export type EffectDecl =
   | {
@@ -325,6 +326,7 @@ export interface ProtocolDecl {
   readonly start: string;
   readonly final: NonEmpty<string>;
   readonly standing?: readonly string[];
+  readonly slots?: Rec<NonEmpty<string>>;
   readonly data: string;
   readonly openData?: string;
   readonly engineManagedFields?: Rec<EngineManagedFieldPolicy>;
@@ -408,6 +410,7 @@ export interface RosterDecl {
   readonly caps: Rec<number>;
   readonly spendCapUsd?: number;
   readonly grants: Rec<GranteeGrantsDecl>;
+  readonly slots?: Rec<number>;
 }
 
 export interface HooksDecl {

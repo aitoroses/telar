@@ -1,7 +1,7 @@
 use super::computed::{CauseField, SeatField, SeatLabel};
 use super::ids::{
     ActionId, Attempt, BoundName, CheckId, ClassName, FieldName, MessageKindName, ProtocolName,
-    RoleName, SchemaName, StateName, StepName, UpcasterId,
+    RoleName, SchemaName, SlotName, StateName, StepName, UpcasterId,
 };
 use super::jcs::{ExactJson, JsonInteger};
 use super::problems::NonEmptyVec;
@@ -310,6 +310,9 @@ pub enum NeedSpec {
         field: FieldName,
     },
     Parent(ParentNeed),
+    Slot {
+        slot: SlotName,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -493,6 +496,7 @@ impl StepSpec {
             | NeedSpec::Children { .. }
             | NeedSpec::CasesEnded { .. }
             | NeedSpec::Parent(_)
+            | NeedSpec::Slot { .. }
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => None,
         })
@@ -513,6 +517,13 @@ impl StepSpec {
     }
 
     #[must_use]
+    pub fn slot_needs(&self) -> Vec<&SlotName> {
+        let mut out = Vec::new();
+        collect_slot_needs(&self.needs, &mut out);
+        out
+    }
+
+    #[must_use]
     pub fn cancels_children(&self) -> bool {
         self.then
             .iter()
@@ -523,6 +534,23 @@ impl StepSpec {
 type AnswerNeedRef<'a> = (&'a [RoleName], Option<&'a [String]>, Option<&'a SeatLabel>);
 
 type MessageNeedRef<'a> = (&'a MessageKindName, &'a [RoleName]);
+
+fn collect_slot_needs<'a>(needs: &'a [NeedSpec], out: &mut Vec<&'a SlotName>) {
+    for need in needs {
+        match need {
+            NeedSpec::Slot { slot } => out.push(slot),
+            NeedSpec::Any { of } => collect_slot_needs(of, out),
+            NeedSpec::Check { .. }
+            | NeedSpec::Authorization(_)
+            | NeedSpec::Children { .. }
+            | NeedSpec::CasesEnded { .. }
+            | NeedSpec::Parent(_)
+            | NeedSpec::Answer { .. }
+            | NeedSpec::Message { .. }
+            | NeedSpec::BoundReached { .. } => {}
+        }
+    }
+}
 
 fn collect_message_needs<'a>(needs: &'a [NeedSpec], out: &mut Vec<MessageNeedRef<'a>>) {
     for need in needs {
@@ -537,6 +565,7 @@ fn collect_message_needs<'a>(needs: &'a [NeedSpec], out: &mut Vec<MessageNeedRef
             | NeedSpec::Children { .. }
             | NeedSpec::CasesEnded { .. }
             | NeedSpec::Parent(_)
+            | NeedSpec::Slot { .. }
             | NeedSpec::Answer { .. }
             | NeedSpec::BoundReached { .. } => {}
         }
@@ -558,6 +587,7 @@ fn collect_answer_needs<'a>(needs: &'a [NeedSpec], out: &mut Vec<AnswerNeedRef<'
             | NeedSpec::Children { .. }
             | NeedSpec::CasesEnded { .. }
             | NeedSpec::Parent(_)
+            | NeedSpec::Slot { .. }
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => {}
         }
@@ -695,6 +725,7 @@ pub struct ProtocolSpec {
     pub start: StateName,
     pub final_states: Vec<StateName>,
     pub standing_states: Vec<StateName>,
+    pub slots: BTreeMap<SlotName, Vec<StateName>>,
     pub data_schema: SchemaName,
     pub open_data: Option<SchemaName>,
     pub engine_managed_fields: BTreeMap<String, EngineManagedFieldPolicy>,
@@ -724,6 +755,13 @@ impl ProtocolSpec {
     #[must_use]
     pub fn is_standing(&self, state: &StateName) -> bool {
         self.standing_states.contains(state)
+    }
+
+    #[must_use]
+    pub fn slot_contains(&self, slot: &SlotName, state: &StateName) -> bool {
+        self.slots
+            .get(slot)
+            .is_some_and(|states| states.contains(state))
     }
 
     #[must_use]

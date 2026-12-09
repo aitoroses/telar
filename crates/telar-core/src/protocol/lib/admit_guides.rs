@@ -199,6 +199,7 @@ fn need_fields(
         | NeedSpec::Children { .. }
         | NeedSpec::CasesEnded { .. }
         | NeedSpec::Parent(_)
+        | NeedSpec::Slot { .. }
         | NeedSpec::BoundReached { .. } => {}
     }
     fields

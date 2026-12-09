@@ -1975,6 +1975,7 @@ mod tests {
             NeedSpec::Check { .. }
             | NeedSpec::CasesEnded { .. }
             | NeedSpec::Parent(_)
+            | NeedSpec::Slot { .. }
             | NeedSpec::Answer { .. }
             | NeedSpec::Authorization(_)
             | NeedSpec::Message { .. }
@@ -2000,6 +2001,7 @@ mod tests {
             | NeedSpec::Answer { .. }
             | NeedSpec::Authorization(_)
             | NeedSpec::Children { .. }
+            | NeedSpec::Slot { .. }
             | NeedSpec::Message { .. }
             | NeedSpec::BoundReached { .. } => false,
         })

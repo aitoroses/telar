@@ -6,7 +6,7 @@ use super::engine::Engine;
 use super::engine_errors::EngineError;
 use super::engine_ops::{check_case_and_seat, pinned_spec};
 use super::engine_stager::{StagedBatch, Stager};
-use super::needs::case_awaited_cases;
+use super::needs::{PeerEval, case_awaited_cases};
 use super::queries::{DebtSubject, Listing, compute_case_debts};
 use super::table_apply::{proto_for, require_pinned_case, validate_check_observation};
 use super::{
@@ -92,10 +92,10 @@ fn has_duplicate_target(targets: &[WaitTarget]) -> bool {
 }
 
 fn find_wait_cycle(
-    artifacts: &BTreeMap<CasesHash, CasesSpec>,
-    table: &CaseTable,
+    world: (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
     case_id: &CaseId,
     targets: &[WaitTarget],
+    eval: &mut PeerEval<'_>,
 ) -> Option<String> {
     let mut visited = BTreeSet::new();
     let mut queue: VecDeque<Vec<CaseId>> = VecDeque::new();
@@ -114,7 +114,7 @@ fn find_wait_cycle(
         if !visited.insert(cur.clone()) {
             continue;
         }
-        for next in case_awaited_cases(artifacts, table, cur) {
+        for next in case_awaited_cases(world, cur, eval) {
             let mut next_path = path.clone();
             next_path.push(next.clone());
             if &next == case_id {
@@ -132,11 +132,11 @@ fn find_wait_cycle(
 }
 
 fn validate_live_targets(
-    artifacts: &BTreeMap<CasesHash, CasesSpec>,
-    table: &CaseTable,
+    world @ (_, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
     (spec, validators): (&CasesSpec, &ValidatorRegistry),
     (case_id, rec): (&CaseId, &CaseRecord),
     targets: &[WaitTarget],
+    eval: &mut PeerEval<'_>,
 ) -> Result<(), EngineError> {
     if targets.is_empty() {
         return Err(EngineError::InvalidWait {
@@ -153,7 +153,7 @@ fn validate_live_targets(
     for target in targets {
         validate_live_target(table, (spec, validators), (case_id, rec), target)?;
     }
-    if let Some(cycle) = find_wait_cycle(artifacts, table, case_id, targets) {
+    if let Some(cycle) = find_wait_cycle(world, case_id, targets, eval) {
         return Err(EngineError::WaitCycle {
             case_id: case_id.as_str().to_owned(),
             cycle,
@@ -324,13 +324,15 @@ pub(super) fn run_record_wait<S: TrailStore, C: Clock>(
         };
         let (rec, _) = check_case_and_seat(&staged.table, case_id, seat_id)?;
         let spec = pinned_spec(engine, rec);
-        validate_live_targets(
-            artifacts,
-            &staged.table,
-            (spec, engine.validators()),
-            (case_id, rec),
-            &targets,
-        )?;
+        engine.with_peer_eval(|eval| {
+            validate_live_targets(
+                (artifacts, &staged.table),
+                (spec, engine.validators()),
+                (case_id, rec),
+                &targets,
+                eval,
+            )
+        })?;
         role
     };
     stage_record_wait(
@@ -452,11 +454,11 @@ fn validate_replay_target(
 }
 
 fn validate_replay_targets(
-    artifacts: &BTreeMap<CasesHash, CasesSpec>,
-    table: &CaseTable,
+    world @ (_, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
     (spec, validators): (&CasesSpec, &ValidatorRegistry),
     (case_id, rec): (&CaseId, &CaseRecord),
     targets: &[WaitTarget],
+    eval: &mut PeerEval<'_>,
 ) -> Result<(), ReplayError> {
     if targets.is_empty() || has_duplicate_target(targets) {
         return Err(inv_wait(
@@ -467,7 +469,7 @@ fn validate_replay_targets(
     for target in targets {
         validate_replay_target(table, (spec, validators), (case_id, rec), target)?;
     }
-    if let Some(cycle) = find_wait_cycle(artifacts, table, case_id, targets) {
+    if let Some(cycle) = find_wait_cycle(world, case_id, targets, eval) {
         return Err(inv_wait(case_id, format!("wait cycle: {cycle}")));
     }
     Ok(())
@@ -525,7 +527,14 @@ fn validate_replay_wait(
             format!("seat {by_seat} has no waiting state debt"),
         ));
     }
-    validate_replay_targets(artifacts, table, (spec, seams.0), (case_id, rec), targets)
+    let mut eval = PeerEval::Case(seams.0, seams.1);
+    validate_replay_targets(
+        (artifacts, table),
+        (spec, seams.0),
+        (case_id, rec),
+        targets,
+        &mut eval,
+    )
 }
 
 pub(super) fn apply_wait_recorded(

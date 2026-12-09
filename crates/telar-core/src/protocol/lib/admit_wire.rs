@@ -2,8 +2,8 @@ use super::computed::{CauseField, CheckKind, EvaluatorId, RoleSeatLabels, SeatFi
 use super::grants::{RawGranteeGrants, convert_roster_grants};
 use super::ids::{
     ActionId, BoundName, CasesHash, CheckId, ClassName, FieldName, LabelKey, LabelValue,
-    MessageKindName, ObserverId, ProtocolName, RoleName, RosterHash, SchemaName, StateName,
-    StepName, UpcasterId,
+    MessageKindName, ObserverId, ProtocolName, RoleName, RosterHash, SchemaName, SlotLimit,
+    SlotName, StateName, StepName, UpcasterId,
 };
 use super::jcs::{ExactJson, JsonInteger};
 use super::problems::NonEmptyVec;
@@ -174,6 +174,8 @@ struct RawProtocol {
     final_states: Vec<StateName>,
     #[serde(default)]
     standing: Vec<StateName>,
+    #[serde(default)]
+    slots: BTreeMap<SlotName, Vec<StateName>>,
     data: SchemaName,
     open_data: Option<SchemaName>,
     #[serde(default)]
@@ -312,6 +314,11 @@ enum RawNeed {
         _guide: Option<String>,
     },
     Parent(RawParentNeed),
+    Slot {
+        slot: SlotName,
+        #[serde(rename = "guide")]
+        _guide: Option<String>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -374,6 +381,8 @@ struct RawRoster {
     caps: BTreeMap<String, f64>,
     spend_cap_usd: Option<f64>,
     grants: BTreeMap<String, RawGranteeGrants>,
+    #[serde(default, rename = "slots")]
+    _slots: Option<IgnoredAny>,
 }
 
 fn wire_err(path: &str, msg: impl Into<String>) -> SpecProblem {
@@ -427,17 +436,41 @@ pub(super) fn convert_raw_spec(
         canonical_cases_json,
         cases_hash,
     });
-    let grants = convert_roster_grants(raw.roster.grants)?;
     let roster = RosterSpec {
         seating: raw.roster.seating,
         bindings: raw.roster.bindings,
         caps: raw.roster.caps,
         spend_cap_usd: raw.roster.spend_cap_usd,
-        grants,
+        grants: convert_roster_grants(raw.roster.grants)?,
+        slots: convert_roster_slots(exact.get("roster"))?,
         canonical_roster_json,
         roster_hash,
     };
     Ok((cases, roster))
+}
+
+type SlotLimits = BTreeMap<SlotName, SlotLimit>;
+
+fn convert_roster_slots(exact_roster: Option<&ExactJson>) -> Result<SlotLimits, Vec<SpecProblem>> {
+    let Some(raw_slots) = exact_roster.and_then(|r| r.get("slots")) else {
+        return Ok(BTreeMap::new());
+    };
+    let map = raw_slots
+        .as_object()
+        .ok_or_else(|| vec![wire_err("roster.slots", "slots must be an object")])?;
+    let mut out = BTreeMap::new();
+    for (name_raw, val) in map {
+        let spath = format!("roster.slots.{name_raw}");
+        let name = SlotName::new(name_raw).map_err(|e| vec![wire_err(&spath, e.to_string())])?;
+        let limit = SlotLimit::from_exact(val).ok_or_else(|| {
+            vec![wire_err(
+                &spath,
+                "slot capacity must be a positive safe integer",
+            )]
+        })?;
+        out.insert(name, limit);
+    }
+    Ok(out)
 }
 
 fn convert_check(
@@ -547,6 +580,7 @@ fn convert_protocol(
         start: raw.start,
         final_states: raw.final_states,
         standing_states: raw.standing,
+        slots: raw.slots,
         data_schema: raw.data,
         open_data: raw.open_data,
         engine_managed_fields,
@@ -1074,12 +1108,7 @@ fn convert_need(
             filter,
             allow_empty,
             ..
-        } => Ok(NeedSpec::Children {
-            protocol,
-            condition: convert_child_cond(condition, state, npath)?,
-            filter: filter.map(|f| ChildFilter::new_admitted(f.child_field, f.parent_field)),
-            allow_empty,
-        }),
+        } => convert_children_need(protocol, (condition, state), (filter, allow_empty), npath),
         RawNeed::Message {
             message_kind,
             from_roles,
@@ -1091,7 +1120,22 @@ fn convert_need(
         RawNeed::BoundReached { step, .. } => Ok(NeedSpec::BoundReached { step }),
         RawNeed::CasesEnded { field, .. } => Ok(NeedSpec::CasesEnded { field }),
         RawNeed::Parent(raw) => Ok(NeedSpec::Parent(raw.admit())),
+        RawNeed::Slot { slot, .. } => Ok(NeedSpec::Slot { slot }),
     }
+}
+
+fn convert_children_need(
+    protocol: Option<ProtocolName>,
+    (condition, state): (RawChildrenCondition, Option<StateName>),
+    (filter, allow_empty): (Option<RawChildFilter>, bool),
+    npath: &str,
+) -> Result<NeedSpec, SpecProblem> {
+    Ok(NeedSpec::Children {
+        protocol,
+        condition: convert_child_cond(condition, state, npath)?,
+        filter: filter.map(|f| ChildFilter::new_admitted(f.child_field, f.parent_field)),
+        allow_empty,
+    })
 }
 
 fn convert_check_need(

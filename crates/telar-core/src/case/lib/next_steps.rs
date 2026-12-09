@@ -1,10 +1,11 @@
 use super::computed::eval_std_computed;
+use super::needs::{PeerEval, slot_occupancy};
 use super::steps::step_bound_blocked;
 use super::table_apply::{any_need_already_met, need_ruled_out, resolve_args};
 use super::{CasePhase, CaseRecord, CaseTable, ComputedHolds, ExactCheckArgs, Seams};
 use crate::protocol::{
-    ArgValue, CaseId, CasesHash, CasesSpec, CheckId, NeedSpec, ProtocolSpec, RoleName, StateName,
-    StepName,
+    ArgValue, CaseId, CasesHash, CasesSpec, CheckId, NeedSpec, ProtocolSpec, RoleName, SlotName,
+    StateName, StepName,
 };
 use std::collections::BTreeMap;
 
@@ -44,6 +45,7 @@ pub struct NextStep {
 }
 
 struct StepCtx<'a> {
+    artifacts: &'a BTreeMap<CasesHash, CasesSpec>,
     spec: &'a CasesSpec,
     proto: &'a ProtocolSpec,
     from: &'a StateName,
@@ -79,6 +81,7 @@ pub(super) fn compute_next_steps(
             let computed =
                 eval_std_computed((validators, &mut *evaluators), spec, rec, &step.needs);
             let ctx = StepCtx {
+                artifacts,
                 spec,
                 proto,
                 from: &step.from,
@@ -86,17 +89,22 @@ pub(super) fn compute_next_steps(
                 rec,
                 computed: &computed,
             };
+            let mut eval = PeerEval::Check(validators, &mut *evaluators);
             NextStep {
                 step: step.name.clone(),
                 to: step.to.clone(),
                 blocked_by_bound: rec.pending_bound.is_some() || step_bound_blocked(rec, step),
-                needs: step.needs.iter().map(|n| next_need(&ctx, n)).collect(),
+                needs: step
+                    .needs
+                    .iter()
+                    .map(|n| next_need(&ctx, n, &mut eval))
+                    .collect(),
             }
         })
         .collect()
 }
 
-fn next_need(ctx: &StepCtx<'_>, need: &NeedSpec) -> NextNeed {
+fn next_need(ctx: &StepCtx<'_>, need: &NeedSpec, eval: &mut PeerEval<'_>) -> NextNeed {
     let mk = |kind, detail, status| NextNeed {
         kind,
         detail,
@@ -107,7 +115,7 @@ fn next_need(ctx: &StepCtx<'_>, need: &NeedSpec) -> NextNeed {
             check,
             args,
             expect,
-        } => next_check_need(ctx, need, (check, args, *expect)),
+        } => next_check_need(ctx, need, (check, args, *expect), eval),
         NeedSpec::Answer { roles, shape, .. } => {
             let who: Vec<_> = roles.iter().map(RoleName::as_str).collect();
             mk(
@@ -131,21 +139,36 @@ fn next_need(ctx: &StepCtx<'_>, need: &NeedSpec) -> NextNeed {
             message_kind.as_str().to_owned(),
             NeedStatus::Pending,
         ),
-        NeedSpec::Any { of } => next_any_need(ctx, of),
+        NeedSpec::Any { of } => next_any_need(ctx, of, eval),
         NeedSpec::Children { .. }
         | NeedSpec::BoundReached { .. }
         | NeedSpec::CasesEnded { .. }
-        | NeedSpec::Parent(_) => next_state_need(ctx, need),
+        | NeedSpec::Parent(_)
+        | NeedSpec::Slot { .. } => next_state_need(ctx, need, eval),
     }
 }
 
-fn next_state_need(ctx: &StepCtx<'_>, need: &NeedSpec) -> NextNeed {
+pub(super) fn format_slot_detail(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    slot: &SlotName,
+) -> String {
+    table.slot_limits.get(slot).map_or_else(
+        || format!("{slot} (unlimited)"),
+        |limit| {
+            let used = slot_occupancy(artifacts, table, slot);
+            format!("{slot} ({used}/{})", limit.get())
+        },
+    )
+}
+
+fn next_state_need(ctx: &StepCtx<'_>, need: &NeedSpec, eval: &mut PeerEval<'_>) -> NextNeed {
     let ok = any_need_already_met(
+        (ctx.artifacts, ctx.table),
         (ctx.proto, ctx.from),
         need,
-        ctx.table,
-        ctx.rec,
-        ctx.computed,
+        (ctx.rec, ctx.computed),
+        eval,
     );
     let status = if ok {
         NeedStatus::Met
@@ -168,6 +191,7 @@ fn next_state_need(ctx: &StepCtx<'_>, need: &NeedSpec) -> NextNeed {
                 p.parent_field()
             ),
         ),
+        NeedSpec::Slot { slot } => ("slot", format_slot_detail(ctx.artifacts, ctx.table, slot)),
         NeedSpec::Check { .. }
         | NeedSpec::Answer { .. }
         | NeedSpec::Authorization(_)
@@ -187,13 +211,14 @@ fn next_check_need(
     ctx: &StepCtx<'_>,
     need: &NeedSpec,
     (check, args, expect): NextCheckSpec<'_>,
+    eval: &mut PeerEval<'_>,
 ) -> NextNeed {
     let status = if any_need_already_met(
+        (ctx.artifacts, ctx.table),
         (ctx.proto, ctx.from),
         need,
-        ctx.table,
-        ctx.rec,
-        ctx.computed,
+        (ctx.rec, ctx.computed),
+        eval,
     ) {
         NeedStatus::Met
     } else if need_ruled_out(ctx.spec, ctx.rec, ctx.computed, need) {
@@ -236,8 +261,8 @@ fn unresolved_check_status(
     }
 }
 
-fn next_any_need(ctx: &StepCtx<'_>, of: &[NeedSpec]) -> NextNeed {
-    let subs: Vec<NextNeed> = of.iter().map(|n| next_need(ctx, n)).collect();
+fn next_any_need(ctx: &StepCtx<'_>, of: &[NeedSpec], eval: &mut PeerEval<'_>) -> NextNeed {
+    let subs: Vec<NextNeed> = of.iter().map(|n| next_need(ctx, n, eval)).collect();
     let status = aggregate_any_status(&subs);
     let detail = subs
         .iter()

@@ -286,6 +286,43 @@ branded_id!(
 );
 branded_id!(ClassName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(BoundName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
+branded_id!(SlotName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SlotLimit(JsonInteger);
+
+impl SlotLimit {
+    #[must_use]
+    pub fn new(value: u64) -> Option<Self> {
+        JsonInteger::from_u64(value).and_then(Self::from_json_integer)
+    }
+
+    #[must_use]
+    pub fn from_json_integer(value: JsonInteger) -> Option<Self> {
+        value.is_positive().then_some(Self(value))
+    }
+
+    #[must_use]
+    pub fn from_exact(value: &ExactJson) -> Option<Self> {
+        JsonInteger::from_exact(value).and_then(Self::from_json_integer)
+    }
+
+    #[must_use]
+    pub const fn as_json_integer(self) -> JsonInteger {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.as_i64().unsigned_abs()
+    }
+}
+
+impl fmt::Display for SlotLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.get())
+    }
+}
 branded_id!(FieldName, is_non_empty_text, "must not be empty");
 branded_id!(NonEmptyString, is_non_empty_text, "must not be empty");
 

@@ -428,7 +428,8 @@ fn needs_compatible_with_child(
         | NeedSpec::Message { .. }
         | NeedSpec::BoundReached { .. }
         | NeedSpec::CasesEnded { .. }
-        | NeedSpec::Parent(_) => true,
+        | NeedSpec::Parent(_)
+        | NeedSpec::Slot { .. } => true,
     })
 }
 
@@ -461,7 +462,8 @@ fn parent_has_needed_fields(
         | NeedSpec::Authorization(_)
         | NeedSpec::Message { .. }
         | NeedSpec::BoundReached { .. }
-        | NeedSpec::CasesEnded { .. } => true,
+        | NeedSpec::CasesEnded { .. }
+        | NeedSpec::Slot { .. } => true,
     })
 }
 

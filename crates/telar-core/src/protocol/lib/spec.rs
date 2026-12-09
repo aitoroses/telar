@@ -4,7 +4,7 @@ use super::computed::{CheckKind, RoleSeatLabels};
 use super::grants::GranteeGrants;
 use super::ids::{
     ActionId, CasesHash, CheckId, ClassName, FieldName, MessageKindName, NamespacedName,
-    ObserverId, ProtocolName, RoleName, RosterHash, SchemaName, SpecHash,
+    ObserverId, ProtocolName, RoleName, RosterHash, SchemaName, SlotLimit, SlotName, SpecHash,
 };
 use super::jcs::{ExactJson, parse_exact_json};
 use super::rules::RulesSpec;
@@ -277,6 +277,7 @@ pub struct RosterSpec {
     pub caps: BTreeMap<String, f64>,
     pub spend_cap_usd: Option<f64>,
     pub grants: BTreeMap<String, GranteeGrants>,
+    pub slots: BTreeMap<SlotName, SlotLimit>,
     pub canonical_roster_json: String,
     pub roster_hash: RosterHash,
 }

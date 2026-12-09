@@ -5,6 +5,7 @@ use super::computed::{
 use super::delivery::build_message_send_input;
 use super::effects::{ChildOpenPolicy, PendingEffect};
 use super::engine_errors::EngineError;
+use super::needs::{PeerEval, case_slot_sort_key};
 use super::reducer::has_open_children;
 use super::rule_version::{Marker, RuleVersion};
 use super::table_apply::{
@@ -295,7 +296,18 @@ impl<'a> Stager<'a> {
         &mut self,
         staged: &mut StagedBatch,
     ) -> Result<Option<NextStep>, EngineError> {
-        let ids: Vec<CaseId> = staged.table.batch_touched.iter().cloned().collect();
+        let mut ids: Vec<CaseId> = staged.table.batch_touched.iter().cloned().collect();
+        let artifacts = self.artifacts;
+        let cases = &staged.table.cases;
+        ids.sort_by(|a, b| {
+            let ka = cases
+                .get(a)
+                .map_or((1, false, 0, a), |rec| case_slot_sort_key(artifacts, rec));
+            let kb = cases
+                .get(b)
+                .map_or((1, false, 0, b), |rec| case_slot_sort_key(artifacts, rec));
+            ka.cmp(&kb)
+        });
         for case_id in &ids {
             if let Some(next) = self.next_step_for(staged, case_id)? {
                 return Ok(Some(next));
@@ -322,7 +334,7 @@ impl<'a> Stager<'a> {
         };
         let table = &staged.table;
         let decision = self.with_selector(&mut staged.memo, |sel| {
-            select_step(table, (spec, proto), case_id, sel)
+            select_step(artifacts, table, (spec, proto), case_id, sel)
         })?;
         Ok(Some((proto, snap.visit_int(), decision)))
     }
@@ -361,6 +373,14 @@ impl<'a> Stager<'a> {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn peer_eval(&mut self) -> PeerEval<'_> {
+        match &mut self.evaluators {
+            StagerEval::Live(inner) | StagerEval::Recorded(inner) => {
+                PeerEval::Check(self.validators, &mut **inner)
+            }
+        }
     }
 
     pub(super) fn with_selector<R>(

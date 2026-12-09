@@ -4,9 +4,9 @@ bug: waiting clears whenever another role can also answer on the case, stranding
 diff --git a/crates/telar-core/src/case/lib/queries.rs b/crates/telar-core/src/case/lib/queries.rs
 --- a/crates/telar-core/src/case/lib/queries.rs
 +++ b/crates/telar-core/src/case/lib/queries.rs
-@@ -397,5 +397,8 @@ fn case_waits_on(
-     !check_can_move((spec, proto), table, rec, (validators, &mut *evaluators))
-         && !child_can_move((spec, proto), table, rec, (validators, &mut *evaluators))
+@@ -449,5 +449,8 @@ fn case_waits_on(
+         (validators, &mut *evaluators),
+     ) && !child_can_move((spec, proto), tables, rec, (validators, &mut *evaluators))
          && !cases_can_move((spec, proto), tables, rec, (validators, &mut *evaluators))
          && !clock_can_move(spec, rec, role)
 +        && !answer_debts(spec, rec, &rec.snapshot.id)
