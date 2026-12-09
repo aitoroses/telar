@@ -90,6 +90,9 @@ jobs:
     name: check-guild
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      statuses: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -132,7 +135,8 @@ jobs:
       - name: Build telar
         if: steps.affected.outputs.code == 'true'
         run: cargo build --locked -p telar-cli
-      - name: Check latest guild installation against built telar
+      - id: compat
+        name: Check latest guild installation against built telar
         if: steps.affected.outputs.code == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -144,3 +148,27 @@ jobs:
             } >>"$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+      - name: Report check-guild commit status on workflow_dispatch
+        if: ${{ always() && github.event_name == 'workflow_dispatch' && !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          AFFECTED: ${{ steps.affected.outputs.code }}
+          COMPAT: ${{ steps.compat.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "$AFFECTED" = false ]; then
+            state=success
+            desc="docs-only change; check-guild skipped"
+          elif [ "$COMPAT" = success ]; then
+            state=success
+            desc="latest aitoroses/telar-guild passed compatibility check"
+          else
+            state=failure
+            desc="check-guild failed (compat: ${COMPAT:-skipped})"
+          fi
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
+            -f state="$state" \
+            -f context="check-guild" \
+            -f description="$desc" \
+            -f target_url="$RUN_URL" >/dev/null

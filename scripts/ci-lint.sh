@@ -146,6 +146,14 @@ check_workflow_prs() {
       jq -e '(.jobs["check-guild"] // null) as $job | $job != null and (($job.name // "check-guild") == "check-guild") and (($job | has("if")) | not) and (($job | has("continue-on-error")) | not) and ([$job.steps[]? | select(((.run // "") | test("scripts/check-installation-compat\\.sh")) and ((.run // "") | test("--github[[:space:]]+aitoroses/telar-guild")) and ((.if // "") == "steps.affected.outputs.code == '\''true'\''") and (has("continue-on-error") | not))] | length > 0)' >/dev/null; then
       fail "${ci#"$repo_root"/}" "keep job check-guild in ci.yml named check-guild running scripts/check-installation-compat.sh against --github aitoroses/telar-guild with if steps.affected.outputs.code == 'true' and no continue-on-error"
     fi
+    if [ -e "$ci" ] && ! yq -o=json -I=0 '.' "$ci" |
+      jq -e '(.jobs["check-guild"] // null) as $job | ((.permissions // {}) | has("statuses") | not) and $job != null and (($job.permissions.statuses // "") == "write") and ([.jobs | to_entries[] | select(.key != "check-guild" and ((.value.permissions // {}) | has("statuses")))] | length == 0) and ([$job.steps[]? | select(.id == "compat" and ((.run // "") | test("scripts/check-installation-compat\\.sh")))] | length == 1) and ([$job.steps[]? | select(((.if // "") | (test("always\\(\\)") and test("github\\.event_name == '\''workflow_dispatch'\''") and test("!cancelled\\(\\)"))) and (has("continue-on-error") | not) and ((.env.GH_TOKEN // "") == "${{ github.token }}") and ((.env.SHA // "") == "${{ github.sha }}") and ((.env.COMPAT // "") == "${{ steps.compat.outcome }}") and ((.run // "") | (test("repos/\\$GITHUB_REPOSITORY/statuses/\\$SHA") and test("context=\"?check-guild\"?") and test("state=failure"))))] | length == 1)' >/dev/null; then
+      fail "${ci#"$repo_root"/}" "give only job check-guild permissions.statuses: write and report fail-closed commit status context check-guild on workflow_dispatch"
+    fi
+    if ! yq -o=json -I=0 '.' "$shared_file" |
+      jq -e '[.jobs[].steps[]? | select(.id == "merge") | (.run // "") | select((test("gh run list[^\\n]*--workflow ci\\.yml[^\\n]*--event workflow_dispatch") or test("gh run list[^\\n]*--event workflow_dispatch[^\\n]*--workflow ci\\.yml")) and test("repos/\\$GITHUB_REPOSITORY/commits/\\$head/status") and test("context == \"check-guild\""))] | length == 1' >/dev/null; then
+      fail "${shared_file#"$repo_root"/}" "filter ci.yml runs in steps.merge with --event workflow_dispatch and require check-guild commit status on head before merging"
+    fi
     for wf in "$dir"/*.yml "$dir"/*.yaml; do
       [ -e "$wf" ] || continue
       [ "$wf" = "$ci" ] && continue
@@ -162,6 +170,18 @@ check_workflow_prs() {
     if [ ! -e "$ci" ] || [ "$(yq '.on | (tag == "!!map" and has("workflow_dispatch")) or (tag == "!!seq" and any_c(. == "workflow_dispatch")) or (tag == "!!str" and . == "workflow_dispatch")' "$ci")" != true ]; then
       fail "${ci#"$repo_root"/}" "add on.workflow_dispatch: workflow-opened PRs and main after their merge get CI only by gh workflow run ci.yml, which $shared and the PR opener run"
     fi
+  fi
+  local callee="$shared_file" needed_perms missing_rows job missing
+  [ -e "$callee" ] || callee="$repo_root/.github/workflows/release-pr.yml"
+  if [ "${#release_callers[@]}" -gt 0 ] && [ -e "$callee" ]; then
+    needed_perms="$(yq -o=json -I=0 '.' "$callee" | jq -c 'def rank: if . == "write" then 2 elif . == "read" then 1 else 0 end; (.permissions // {}) as $top | reduce ([.jobs[] | (.permissions // $top) | select(type == "object") | to_entries[]] | .[]) as $e ({}; .[$e.key] = ([.[$e.key] // 0, ($e.value | rank)] | max)) | with_entries(select(.value > 0))')"
+    for wf in "${release_callers[@]}"; do
+      missing_rows="$(yq -o=json -I=0 '.' "$dir/${wf##*/}" | jq -r --argjson need "$needed_perms" 'def rank: if . == "write" then 2 elif . == "read" then 1 else 0 end; def perm_name: if . == 2 then "write" else "read" end; def grant($p; $k): if $p == "write-all" then 2 elif $p == "read-all" then 1 elif ($p | type) == "object" then (($p[$k] // "none") | rank) else 0 end; .permissions as $top | .jobs | to_entries[] | select((.value.uses // "") | test("(^|/)\\.github/workflows/release-pr\\.yml(@|$)")) | (.value.permissions // $top // {}) as $p | [($need | to_entries[]) | select(grant($p; .key) < .value) | "\(.key): \(.value | perm_name)"] as $miss | select(($miss | length) > 0) | [.key, ($miss | join(", "))] | @tsv')"
+      while IFS=$'\t' read -r job missing; do
+        [ -n "$job" ] || continue
+        fail "$wf" "job $job calls $shared without granting required permissions ($missing); reusable workflows cannot elevate caller permissions"
+      done <<<"$missing_rows"
+    done
   fi
 }
 

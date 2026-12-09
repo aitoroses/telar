@@ -60,6 +60,10 @@ case "$1 $2" in
           else
             runs="$(read_or "$state/runs.${branch//\//_}" '[]')"
           fi
+          event="$(flag --event)"
+          if [ -n "$event" ]; then
+            runs="$(jq -c --arg ev "$event" '[.[] | select((.event // "workflow_dispatch") == $ev)]' <<<"$runs")"
+          fi
           if [ -n "$(flag --jq)" ]; then jq -r "$(flag --jq)" <<<"$runs"; else printf '%s\n' "$runs"; fi
           exit 0
         fi
@@ -81,15 +85,27 @@ case "$1 $2" in
     echo 1 >"$state/active.${ref//\//_}"
     ;;
   "api -X")
-    hook delete
-    ref="${4#*/git/}"
-    if ! grep -qxF "$ref" "$state/refs"; then
-      echo "Reference does not exist" >&2
-      exit 1
-    fi
-    echo "delete $ref" >>"$state/calls"
-    grep -vxF "$ref" "$state/refs" >"$state/refs.next" || true
-    mv "$state/refs.next" "$state/refs"
+    case "$3 $4" in
+      DELETE\ */git/*)
+        hook delete
+        ref="${4#*/git/}"
+        if ! grep -qxF "$ref" "$state/refs"; then
+          echo "Reference does not exist" >&2
+          exit 1
+        fi
+        echo "delete $ref" >>"$state/calls"
+        grep -vxF "$ref" "$state/refs" >"$state/refs.next" || true
+        mv "$state/refs.next" "$state/refs"
+        ;;
+      POST\ */statuses/*)
+        sha="${4##*/}"
+        status_state="$(flag -f | sed -n 's/^state=//p')"
+        status_context="$(flag -f | sed -n 's/^context=//p')"
+        status_url="$(flag -f | sed -n 's/^target_url=//p')"
+        echo "status $sha $status_context $status_state $status_url" >>"$state/calls"
+        ;;
+      *) echo "fake gh: unexpected api -X call: $*" >&2; exit 2 ;;
+    esac
     ;;
   *)
     case "$1 $2" in
@@ -143,6 +159,12 @@ case "$1 $2" in
         if [ "$head" -gt "$base" ]; then echo ahead; elif [ "$head" -lt "$base" ]; then echo behind; else echo identical; fi
         ;;
       api\ */commits/main) cat "$state/main" ;;
+      api\ */commits/*/status)
+        sha="${2%/status}"
+        sha="${sha##*/}"
+        payload="$(read_or "$state/status.$sha" '{"state":"pending","statuses":[]}')"
+        jq -r "$(flag --jq)" <<<"$payload"
+        ;;
       api\ */commits/*) cat "$state/parent.${2##*/}" ;;
       api\ */contents/.release-please-manifest.json\?ref=*)
         ref="${2##*?ref=}"
@@ -278,7 +300,9 @@ release_pr() {
   echo "$3" >"$state/manifest.$pr_head"
   echo "$6" >"$state/parent.$pr_head"
   local default_runs='[{"status":"completed","conclusion":"success"}]'
+  local default_status='{"state":"success","statuses":[{"context":"check-guild","state":"success"}]}'
   printf '%s\n' "${7:-$default_runs}" >"$state/runs.${release_branch//\//_}.$pr_head"
+  printf '%s\n' "${8:-$default_status}" >"$state/status.$pr_head"
   : >"$state/calls"
   : >"$work/summary"
   : >"$work/output"
@@ -334,9 +358,9 @@ release_pr "$SHA" 3.0.0 4.0.0 true "$SHA" "$old"
   fail "M4: a major release PR whose parent differs from assessed commit, want no commit to cut, got: $(cat "$work/output")"
 [ "$(cat "$work/summary")" = "release: #7 bumps major 3.0.0 -> 4.0.0 but compatibility check pinned $SHA (need main $SHA and PR parent $old); waits for re-check on $pr_head" ] ||
   fail "M4: summary: $(cat "$work/summary")"
-release_pr "$SHA" 3.0.0 4.0.0 true unchecked "$old" '[]'
+release_pr "$SHA" 3.0.0 4.0.0 true unchecked "$old" '[]' '{"state":"pending","statuses":[]}'
 [ "$(calls)" = "merge 7 $pr_head" ] ||
-  fail "M5: caller omitting major_compat_sha (default unchecked), want a direct merge with no ci.yml run, got: $(calls)"
+  fail "M5: caller omitting major_compat_sha (default unchecked), want a direct merge with no ci.yml run or commit status, got: $(calls)"
 [ "$(cat "$work/output")" = "commit=$pr_merge" ] ||
   fail "M5: unchecked caller major merge, want commit=$pr_merge, got: $(cat "$work/output")"
 [ -z "$(cat "$work/summary")" ] ||
@@ -406,6 +430,63 @@ release_pr "$SHA" 3.0.0 3.1.0 false "" "$SHA" '[{"status":"completed","conclusio
   fail "AR: newest ci.yml run succeeded after an older failure, want merge at $pr_head, got: $(calls)"
 [ "$(cat "$work/output")" = "commit=$pr_merge" ] ||
   fail "AR: newest green run must emit commit=$pr_merge, got: $(cat "$work/output")"
+
+release_pr "$SHA" 3.0.0 3.1.0 false "" "$SHA" '[{"event":"pull_request","status":"action_required","conclusion":""}]'
+[ "$(calls)" = "workflow run ci.yml --ref $release_branch" ] ||
+  fail "AS: action_required pull_request run with no workflow_dispatch run must dispatch ci.yml immediately, got: $(calls)"
+[ -z "$(cat "$work/output")" ] ||
+  fail "AS: unmerged release PR must emit no commit, got: $(cat "$work/output")"
+[ "$(cat "$work/summary")" = "release: #7 waits for ci.yml on $pr_head; dispatched ci.yml on $release_branch" ] ||
+  fail "AS: summary: $(cat "$work/summary")"
+
+release_pr "$SHA" 3.0.0 3.1.0 false "" "$SHA" '[{"event":"pull_request","status":"completed","conclusion":"action_required"},{"event":"workflow_dispatch","status":"completed","conclusion":"success"}]'
+[ "$(calls)" = "merge 7 $pr_head" ] ||
+  fail "AT: passing workflow_dispatch run behind an action_required pull_request run must merge at $pr_head, got: $(calls)"
+[ "$(cat "$work/output")" = "commit=$pr_merge" ] ||
+  fail "AT: passing workflow_dispatch run must emit commit=$pr_merge, got: $(cat "$work/output")"
+
+report_status="$work/ci-check-guild-status.sh"
+{
+  printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail'
+  yq -r '.jobs["check-guild"].steps[] | select(.name == "Report check-guild commit status on workflow_dispatch") | .run' "$repo/.github/workflows/ci.yml"
+} >"$report_status"
+chmod +x "$report_status"
+run_url="https://github.com/aitoroses/telar/actions/runs/123"
+check_status_case() {
+  local label="$1" affected="$2" compat="$3" want="$4"
+  : >"$state/calls"
+  SHA="$pr_head" AFFECTED="$affected" COMPAT="$compat" RUN_URL="$run_url" "$report_status" ||
+    fail "AU ($label): status step stopped with exit $?"
+  [ "$(calls)" = "status $pr_head check-guild $want $run_url" ] ||
+    fail "AU ($label): want status $pr_head check-guild $want $run_url, got: $(calls)"
+}
+check_status_case "compat passed" true success success
+check_status_case "compat failed" true failure failure
+check_status_case "build failed" true skipped failure
+check_status_case "affected failed" "" skipped failure
+check_status_case "docs only" false skipped success
+
+release_pr "$SHA" 3.0.0 3.1.0 false "" "$SHA" '[{"event":"workflow_dispatch","status":"completed","conclusion":"success"}]' '{"state":"pending","statuses":[]}'
+[ "$(calls)" = "workflow run ci.yml --ref $release_branch" ] ||
+  fail "AV: green workflow_dispatch run without check-guild commit status must dispatch ci.yml and not merge, got: $(calls)"
+[ -z "$(cat "$work/output")" ] ||
+  fail "AV: green run without check-guild status must emit no commit, got: $(cat "$work/output")"
+[ "$(cat "$work/summary")" = "release: #7 waits for check-guild commit status on $pr_head; dispatched ci.yml on $release_branch" ] ||
+  fail "AV: summary: $(cat "$work/summary")"
+
+release_pr "$SHA" 3.0.0 3.1.0 false "" "$SHA" '[{"event":"workflow_dispatch","status":"completed","conclusion":"success"}]' '{"state":"failure","statuses":[{"context":"check-guild","state":"failure"}]}'
+[ -z "$(calls)" ] ||
+  fail "AW: failing check-guild commit status must not merge or dispatch, got: $(calls)"
+[ -z "$(cat "$work/output")" ] ||
+  fail "AW: failing check-guild status must emit no commit, got: $(cat "$work/output")"
+[ "$(cat "$work/summary")" = "release: #7 waits for green check-guild commit status on $pr_head (now: failure)" ] ||
+  fail "AW: summary: $(cat "$work/summary")"
+
+release_pr "$SHA" 3.0.0 3.1.0 false "" "$SHA" '[{"event":"workflow_dispatch","status":"completed","conclusion":"success"}]' '{"state":"success","statuses":[{"context":"other","state":"failure"},{"context":"check-guild","state":"success"}]}'
+[ "$(calls)" = "merge 7 $pr_head" ] ||
+  fail "AX: green workflow_dispatch run with passing check-guild commit status must merge at $pr_head, got: $(calls)"
+[ "$(cat "$work/output")" = "commit=$pr_merge" ] ||
+  fail "AX: green run with check-guild status must emit commit=$pr_merge, got: $(cat "$work/output")"
 
 rerun="$work/release-rerun.sh"
 {
@@ -531,6 +612,7 @@ echo "$parent" >"$state/parent.$pr_head"
 echo "$next" >"$state/parent.$pr_merge"
 echo success >"$state/ci.$next"
 printf '%s\n' '[{"status":"completed","conclusion":"success"}]' >"$state/runs.${release_branch//\//_}.$pr_head"
+printf '%s\n' '{"state":"success","statuses":[{"context":"check-guild","state":"success"}]}' >"$state/status.$pr_head"
 echo "$pr_merge" >"$state/pending"
 echo "refs/heads/release-cut/$old" >"$state/refs"
 printf 'echo %s >"%s/main"\n' "$next" "$state" >"$state/before.merge"
@@ -695,6 +777,7 @@ echo 3.0.0 >"$state/manifest.$parent"
 echo 3.1.0 >"$state/manifest.$pr_head"
 echo "$parent" >"$state/parent.$pr_head"
 printf '%s\n' '[{"status":"completed","conclusion":"success"}]' >"$state/runs.${release_branch//\//_}.$pr_head"
+printf '%s\n' '{"state":"success","statuses":[{"context":"check-guild","state":"success"}]}' >"$state/status.$pr_head"
 printf '[{"number":5,"labels":[{"name":"other"}]},{"number":7,"labels":[{"name":"autorelease: pending"}]}]\n' >"$state/pulls.open.json"
 : >"$state/calls"
 : >"$work/summary"

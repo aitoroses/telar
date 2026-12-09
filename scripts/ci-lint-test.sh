@@ -78,6 +78,16 @@ expect fail "ci.yml check-guild job sets continue-on-error" 'ci.yml:.jobs["check
 expect fail "ci.yml check-guild job disabled by if" 'ci.yml:.jobs["check-guild"].if = "${{ false }}"' 'keep job check-guild in ci.yml'
 expect fail "release.yml check-guild omits distinct name" 'release.yml:del(.jobs["check-guild"].name)' 'only ci.yml may publish check name check-guild'
 expect fail "release.yml check-guild duplicates check-guild name" 'release.yml:.jobs["check-guild"].name = "check-guild"' 'only ci.yml may publish check name check-guild'
+expect fail "ci.yml check-guild omits statuses write" 'ci.yml:del(.jobs["check-guild"].permissions.statuses)' 'give only job check-guild permissions.statuses: write'
+expect fail "ci.yml grants workflow-level statuses write" 'ci.yml:.permissions.statuses = "write"' 'give only job check-guild permissions.statuses: write'
+expect fail "ci.yml check job grants statuses write" 'ci.yml:.jobs.check.permissions.statuses = "write"' 'give only job check-guild permissions.statuses: write'
+expect fail "ci.yml check-guild omits workflow_dispatch status step" 'ci.yml:del(.jobs["check-guild"].steps[] | select((.run // "") | test("/statuses/")))' 'give only job check-guild permissions.statuses: write'
+expect fail "ci.yml check-guild status step omits always()" 'ci.yml:(.jobs["check-guild"].steps[] | select((.run // "") | test("/statuses/"))).if = "${{ github.event_name == '\''workflow_dispatch'\'' && !cancelled() }}"' 'give only job check-guild permissions.statuses: write'
+expect fail "release-pr.yml steps.merge omits --event workflow_dispatch" 'release-pr.yml:(.jobs.release.steps[] | select(.id == "merge")).run |= sub("--event workflow_dispatch "; "")' 'filter ci.yml runs in steps.merge with --event workflow_dispatch'
+expect fail "release-pr.yml steps.merge omits check-guild status check" 'release-pr.yml:(.jobs.release.steps[] | select(.id == "merge")).run |= sub("commits/\\$head/status"; "commits/$head/ignored")' 'require check-guild commit status on head before merging'
+expect fail "release.yml omits statuses: read on release caller" 'release.yml:del(.jobs.release.permissions.statuses)' 'reusable workflows cannot elevate caller permissions'
+expect fail "release.yml downgrades contents on release caller" 'release.yml:.jobs.release.permissions.contents = "read"' 'reusable workflows cannot elevate caller permissions'
+expect pass "release.yml granting statuses: write satisfies statuses: read" 'release.yml:.jobs.release.permissions.statuses = "write"'
 expect pass "a PR under auto/ with its ci.yml dispatch" "release-pr.yml:$(printf "$pr_step" 'gh pr create --head auto/x; gh workflow run ci.yml --ref auto/x')"
 
 guild_work="$work/guild-like"
@@ -110,4 +120,4 @@ fi
 if [ "$failed" -ne 0 ]; then
   exit 1
 fi
-echo "ci-lint-test: the release lint passes main's workflows, guild-like repos without check-guild, and a workflow PR under auto/ with its CI, and refuses 5 release-race mutants, a caller outside the release group, release-please outside release-pr.yml, an App token, another secret, a workflow PR with no CI or no merge, a ci.yml with no workflow_dispatch, a workflow PR whose merge step or release caller is gone, a merge step disabled by its if or its job's, a release-please config without bump-minor-pre-major, missing major_compat guards, Search-backed gh pr list calls in release workflows, and removing or weakening check-guild in ci.yml"
+echo "ci-lint-test: the release lint passes main's workflows, guild-like repos without check-guild, and a workflow PR under auto/ with its CI, and refuses 5 release-race mutants, a caller outside the release group, release-please outside release-pr.yml, an App token, another secret, a workflow PR with no CI or no merge, a ci.yml with no workflow_dispatch, a workflow PR whose merge step or release caller is gone, a merge step disabled by its if or its job's, a release-please config without bump-minor-pre-major, missing major_compat guards, Search-backed gh pr list calls in release workflows, removing or weakening check-guild or its workflow_dispatch commit status in ci.yml, and omitting --event workflow_dispatch in steps.merge"
