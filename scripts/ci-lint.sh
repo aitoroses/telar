@@ -116,6 +116,11 @@ check_shared_release() {
   while IFS= read -r found; do
     fail "$name" "step '$found' opens a PR, so push it to a branch under auto/ and dispatch gh workflow run ci.yml on it; $shared merges it on that green run"
   done < <(jq -r '.jobs[].steps[]? | select((.run // "") | test("gh pr create")) | select(((.run | test("auto/")) and (.run | test("gh workflow run ci\\.yml"))) | not) | .name // .id // "unnamed"' <<<"$json")
+  if [ "${name##*/}" = release-pr.yml ] || [ "${name##*/}" = release.yml ]; then
+    while IFS= read -r found; do
+      fail "$name" "step '$found' uses Search-backed gh pr list (--state merged or --label); query strongly-consistent REST repos/\$GITHUB_REPOSITORY/pulls instead (as $shared does)"
+    done < <(jq -r '.jobs[].steps[]? | select(((.run // "") | gsub("\\\\\\n"; " ")) | test("gh[[:space:]]+pr[[:space:]]+(list|ls)[^\\n;]*[[:space:]](((--state|-s)(=|[[:space:]]+)['\''\"]?merged\\b)|((--label|-l)(=|[[:space:]]+)))")) | .name // .id // "unnamed"' <<<"$json")
+  fi
 }
 
 check_workflow_prs() {

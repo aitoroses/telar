@@ -76,7 +76,7 @@ jobs:
         name: Find a merged release PR not yet cut
         if: github.event_name == 'push' || github.event_name == 'schedule'
         run: |
-          commit="$(gh pr list --repo "$GITHUB_REPOSITORY" --state merged --base main --label 'autorelease: pending' --json mergeCommit --jq '.[0].mergeCommit.oid // empty')"
+          commit="$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100" --jq '[.[] | select(.merged_at != null and (.merge_commit_sha // "") != "" and any(.labels[]; .name == "autorelease: pending"))][0].merge_commit_sha // empty')"
           echo "commit=$commit" >>"$GITHUB_OUTPUT"
       - id: release
         if: ${{ !steps.pending.outputs.commit && (steps.gate.outputs.go == 'true' || github.event_name == 'schedule') }}
@@ -96,7 +96,7 @@ jobs:
           if [ -z "$commit" ]; then
             number="$(jq -r '.number // empty' <<<"${PR:-null}")"
             if [ -z "$number" ]; then
-              number="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main --label 'autorelease: pending' --json number --jq '.[0].number // empty')"
+              number="$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&sort=updated&direction=desc&per_page=100" --jq '[.[] | select(any(.labels[]; .name == "autorelease: pending"))][0].number // empty')"
             fi
             if [ -z "$number" ]; then
               echo "release: no release PR is open; nothing to release" >>"$GITHUB_STEP_SUMMARY"
@@ -147,7 +147,7 @@ jobs:
           MAJOR_COMPAT_SHA: ${{ inputs.major_compat_sha }}
         run: |
           pending() {
-            gh pr list --repo "$GITHUB_REPOSITORY" --state merged --base main --label 'autorelease: pending' --json mergeCommit --jq '.[].mergeCommit.oid'
+            gh api "repos/$GITHUB_REPOSITORY/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100" --jq '.[] | select(.merged_at != null and (.merge_commit_sha // "") != "" and any(.labels[]; .name == "autorelease: pending")) | .merge_commit_sha'
           }
           commit="${COMMIT:-}"
           if [ -z "$commit" ]; then
@@ -268,7 +268,7 @@ jobs:
           MAJOR_COMPAT: ${{ inputs.major_compat }}
           MAJOR_COMPAT_SHA: ${{ inputs.major_compat_sha }}
         run: |
-          pending="$(gh pr list --repo "$GITHUB_REPOSITORY" --state merged --base main --label 'autorelease: pending' --json mergeCommit --jq '.[].mergeCommit.oid')"
+          pending="$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100" --jq '.[] | select(.merged_at != null and (.merge_commit_sha // "") != "" and any(.labels[]; .name == "autorelease: pending")) | .merge_commit_sha')"
           on_main="$(gh api "repos/$GITHUB_REPOSITORY/compare/$SHA...main" --jq .status)"
           parent="$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA" --jq '.parents[0].sha')"
           ci="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$parent" --branch main --json conclusion --jq '.[0].conclusion // empty')"

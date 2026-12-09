@@ -29,7 +29,13 @@ hook() {
 }
 position() { grep -nxF "$1" "$state/order" | cut -d: -f1; }
 case "$1 $2" in
-  "pr list") read_or "$state/pending" "" ;;
+  "pr list")
+    if [ ! -e "$state/open_prs_tsv" ] || [ "$(flag --state)" = merged ] || [ -n "$(flag --label)" ]; then
+      echo "fake gh: unexpected Search-backed or disallowed pr list: $*" >&2
+      exit 2
+    fi
+    cat "$state/open_prs_tsv"
+    ;;
   "pr view")
     case "$(flag --json)" in
       headRefOid) cat "$state/head" ;;
@@ -81,6 +87,29 @@ case "$1 $2" in
     ;;
   *)
     case "$1 $2" in
+      api\ */pulls\?*)
+        query="${2#*\?}"
+        case "$query" in
+          *state=closed*base=main*sort=updated*direction=desc*per_page=100*)
+            if [ -e "$state/pulls.closed.json" ]; then
+              payload="$(cat "$state/pulls.closed.json")"
+            elif [ -e "$state/pending" ]; then
+              payload="$(jq -R -s 'split("\n") | map(select(length > 0) | {merged_at: "2026-12-09T00:00:00Z", merge_commit_sha: ., labels: [{name: "autorelease: pending"}]})' "$state/pending")"
+            else
+              payload='[]'
+            fi
+            ;;
+          *state=open*base=main*sort=updated*direction=desc*per_page=100*)
+            if [ -e "$state/pulls.open.json" ]; then
+              payload="$(cat "$state/pulls.open.json")"
+            else
+              payload='[]'
+            fi
+            ;;
+          *) echo "fake gh: unexpected pulls query: $*" >&2; exit 2 ;;
+        esac
+        jq -r "$(flag --jq)" <<<"$payload"
+        ;;
       api\ */git/ref/heads/*) grep -qxF "refs/heads/${2#*/git/ref/heads/}" "$state/refs" ;;
       api\ */git/matching-refs/heads/release-cut/)
         hook matching
@@ -315,7 +344,7 @@ release=release-please--branches--main--components--telar
 zero_job() {
   rm -rf "$state"
   mkdir "$state"
-  printf '%s\t%s\t%s\n' 9 "$1" "$pr_head" >"$state/pending"
+  printf '%s\t%s\t%s\n' 9 "$1" "$pr_head" >"$state/open_prs_tsv"
   printf '[{"databaseId":%s,"attempt":%s,"status":"%s","conclusion":"%s"}%s]\n' 41 "$2" "$3" "$4" "$5" >"$state/runs.${1//\//_}"
   printf '{"jobs":%s}\n' "$6" >"$state/run.41"
 }
@@ -359,7 +388,7 @@ zero_job "$auto" 1 completed success "" '[]'
 rerun_again
 [ -z "$(calls)$(cat "$work/summary")" ] || fail "U: a green run, want no retry and no summary, got: $(calls) $(cat "$work/summary")"
 zero_job "$auto" 1 completed failure "" '[]'
-printf '%s\t%s\t%s\n' 10 auto/other "$pr_head" >>"$state/pending"
+printf '%s\t%s\t%s\n' 10 auto/other "$pr_head" >>"$state/open_prs_tsv"
 echo '[{"databaseId":42,"attempt":1,"status":"completed","conclusion":"failure"}]' >"$state/runs.auto_other"
 echo '{"jobs":[]}' >"$state/run.42"
 touch "$state/fail.rerun.41" "$state/fail.dispatch.${auto//\//_}"
@@ -535,4 +564,68 @@ SHA="$parent" PENDING="" PR='{"number":7}' MAJOR_COMPAT=false MAJOR_COMPAT_SHA="
   fail "AH (merge 03.1.0): merge summary: $(cat "$work/summary")"
 rm -f "$state/raw_manifest.$pr_head"
 
-echo "release cut: a tick dispatches a pending release once its parent's ci.yml is green, never on a pending or red parent, a running cut or a cut release, never deletes the cut ref of an overlapping or newer release, and a failed cleanup never blocks the dispatch; minor cuts dispatch and cut with no assessment, major cuts wait in both dispatch and head unless MAJOR_COMPAT=true pins the exact cut commit (even when main advances after the merge-step read), failed or invalid manifest lookups refuse merge, dispatch, and cut under bash -e without pipefail, merge-time holds remain as an early signal, jobs.release still runs on check-guild failure mapping missing evidence to false, and any merge skips when main moved past the verified commit; a release or workflow PR whose newest ci.yml run never started, whatever its conclusion, gets one rerun, or one ci.yml dispatch when GitHub refuses it or the run waits for approval (action_required), and stays red after that, and a retry that fails keeps the other PRs' retries and the merge of green workflow PRs and fails the step after them"
+pending_step="$work/release-pending.sh"
+{
+  printf '%s\n' '#!/usr/bin/env bash' 'set -e'
+  yq -r '.jobs.release.steps[] | select(.id == "pending") | .run' "$repo/.github/workflows/release-pr.yml"
+} >"$pending_step"
+chmod +x "$pending_step"
+
+rm -rf "$state"
+mkdir "$state"
+printf '%s\n' "$old" "$parent" "$pr_merge" >"$state/order"
+echo "$pr_merge" >"$state/main"
+echo "$parent" >"$state/parent.$pr_merge"
+echo success >"$state/ci.$parent"
+echo 3.0.0 >"$state/manifest.$parent"
+echo 3.1.0 >"$state/manifest.$pr_merge"
+echo "refs/heads/release-cut/$old" >"$state/refs"
+printf '[{"merged_at":null,"merge_commit_sha":"%s","labels":[{"name":"autorelease: pending"}]},{"merged_at":"2026-12-09T00:00:00Z","merge_commit_sha":"","labels":[{"name":"autorelease: pending"}]},{"merged_at":"2026-12-09T00:00:00Z","merge_commit_sha":"%s","labels":[{"name":"autorelease: tagged"}]}]\n' "$pr_merge" "$pr_merge" >"$state/pulls.closed.json"
+: >"$state/calls"
+: >"$work/summary"
+: >"$work/output"
+GITHUB_OUTPUT="$work/output" "$pending_step" || fail "AI: pending step stopped with exit $?"
+[ "$(cat "$work/output")" = "commit=" ] || fail "AI: closed-unmerged, empty-sha, and tagged PRs must be ignored by pending step, got: $(cat "$work/output")"
+MAJOR_COMPAT=false MAJOR_COMPAT_SHA="" "$cut" "$pr_merge" || fail "AI: dispatch step stopped with exit $?"
+[ "$(dispatches)" = 0 ] || fail "AI: closed-unmerged and tagged PRs must not dispatch, got: $(calls)"
+[ "$(cat "$work/summary")" = "release: $pr_merge is no longer the merge of a pending release PR; nothing is dispatched" ] ||
+  fail "AI: dispatch summary: $(cat "$work/summary")"
+: >"$work/summary"
+: >"$work/output"
+SHA="$pr_merge" MAJOR_COMPAT=false MAJOR_COMPAT_SHA="" GITHUB_OUTPUT="$work/output" "$head_step" ||
+  fail "AI: head step stopped with exit $?"
+[ "$(cat "$work/output")" = "cut=false" ] || fail "AI: closed-unmerged and tagged PRs must not cut, got: $(cat "$work/output")"
+
+printf '[{"merged_at":null,"merge_commit_sha":"%s","labels":[{"name":"autorelease: pending"}]},{"merged_at":"2026-12-09T00:00:00Z","merge_commit_sha":"%s","labels":[{"name":"autorelease: tagged"}]},{"merged_at":"2026-12-09T00:00:00Z","merge_commit_sha":"%s","labels":[{"name":"autorelease: pending"}]}]\n' "$old" "$old" "$pr_merge" >"$state/pulls.closed.json"
+: >"$state/calls"
+: >"$work/summary"
+: >"$work/output"
+GITHUB_OUTPUT="$work/output" "$pending_step" || fail "AJ: pending step stopped with exit $?"
+[ "$(cat "$work/output")" = "commit=$pr_merge" ] || fail "AJ: freshly merged pending PR must be returned by pending step, got: $(cat "$work/output")"
+MAJOR_COMPAT=false MAJOR_COMPAT_SHA="" "$cut" "$pr_merge" || fail "AJ: dispatch step stopped with exit $?"
+[ "$(calls | grep '^workflow run')" = "workflow run release.yml --ref release-cut/$pr_merge" ] ||
+  fail "AJ: freshly merged pending PR must dispatch immediately via REST pulls, got: $(calls)"
+: >"$work/summary"
+: >"$work/output"
+SHA="$pr_merge" MAJOR_COMPAT=false MAJOR_COMPAT_SHA="" GITHUB_OUTPUT="$work/output" "$head_step" ||
+  fail "AJ: head step stopped with exit $?"
+[ "$(cat "$work/output")" = "cut=true" ] || fail "AJ: freshly merged pending PR must cut via REST pulls, got: $(cat "$work/output")"
+
+rm -rf "$state"
+mkdir "$state"
+echo "$parent" >"$state/main"
+echo "$pr_head" >"$state/head"
+echo "$pr_merge" >"$state/merged"
+echo 3.0.0 >"$state/manifest.$parent"
+echo 3.1.0 >"$state/manifest.$pr_head"
+echo "$parent" >"$state/parent.$pr_head"
+printf '[{"number":5,"labels":[{"name":"other"}]},{"number":7,"labels":[{"name":"autorelease: pending"}]}]\n' >"$state/pulls.open.json"
+: >"$state/calls"
+: >"$work/summary"
+: >"$work/output"
+SHA="$parent" PENDING="" PR="" MAJOR_COMPAT=false MAJOR_COMPAT_SHA="" GITHUB_OUTPUT="$work/output" "$merge" ||
+  fail "AK: merge fallback via REST pulls stopped with exit $?"
+[ "$(calls)" = "merge 7 $pr_head" ] || fail "AK: merge fallback must find open pending PR #7 via REST pulls, got: $(calls)"
+[ "$(cat "$work/output")" = "commit=$pr_merge" ] || fail "AK: merge fallback output: $(cat "$work/output")"
+
+echo "release cut: a tick dispatches a pending release once its parent's ci.yml is green, never on a pending or red parent, a running cut or a cut release, never deletes the cut ref of an overlapping or newer release, and a failed cleanup never blocks the dispatch; pending, merge, dispatch, and head read release PRs from strongly-consistent REST pulls (never Search-backed pr list) ignoring closed-unmerged, empty-sha, and tagged PRs while immediately dispatching and cutting a freshly merged pending release PR; minor cuts dispatch and cut with no assessment, major cuts wait in both dispatch and head unless MAJOR_COMPAT=true pins the exact cut commit (even when main advances after the merge-step read), failed or invalid manifest lookups refuse merge, dispatch, and cut under bash -e without pipefail, merge-time holds remain as an early signal, jobs.release still runs on check-guild failure mapping missing evidence to false, and any merge skips when main moved past the verified commit; a release or workflow PR whose newest ci.yml run never started, whatever its conclusion, gets one rerun, or one ci.yml dispatch when GitHub refuses it or the run waits for approval (action_required), and stays red after that, and a retry that fails keeps the other PRs' retries and the merge of green workflow PRs and fails the step after them"
