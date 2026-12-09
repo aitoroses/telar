@@ -212,7 +212,7 @@ pub(crate) mod tests {
             concat!(
                 "#!/bin/sh\nset -eu\nLOG='{}'\nMODE='{}'\nFAIL='{}'\nEVENTS='{}'\n",
                 "if grep -qx \"$1:$2\" \"$FAIL\" 2>/dev/null; then exit 1; fi\ncase \"$1\" in\n",
-                "  wake-new) cat >/dev/null; mkdir -p \"$LOG.ws/$2\"; printf 'WAKE_NEW seat=%s env=%s binding=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" \"$3\" >> \"$LOG\"; printf '{{\"ref\":\"thread-%s\",\"state\":\"working\"}}\\n' \"${{2#s-00000}}\" ;;\n",
+                "  wake-new) cat > \"$LOG.prompt.$2\"; mkdir -p \"$LOG.ws/$2\"; printf 'WAKE_NEW seat=%s env=%s binding=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" \"$3\" >> \"$LOG\"; printf '{{\"ref\":\"thread-%s\",\"state\":\"working\"}}\\n' \"${{2#s-00000}}\" ;;\n",
                 "  wake-resume) cat >/dev/null; printf 'WAKE_RESUME ref=%s env=%s binding=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" \"$3\" >> \"$LOG\"; printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\n",
                 "  poll) if [ -f \"$MODE.$2\" ]; then cat \"$MODE.$2\"; exit 0; fi; m=\"$(cat \"$MODE\")\"; printf 'POLL ref=%s mode=%s\\n' \"$2\" \"$m\" >> \"$LOG\"\n",
                 "    case \"$m\" in\n",
@@ -319,7 +319,19 @@ pub(crate) mod tests {
         assert_eq!(w.host_once_stderr(), "");
         assert_eq!(w.host_once_stderr(), "");
         assert_eq!(w.log_text().matches("WAKE_RESUME").count(), 0);
+        assert_eq!(w.log_text().matches("WAKE_NEW").count(), 1);
         assert_eq!(w.turn_phase("s-000001"), json!("stuck"));
+
+        fs::write(&w.mode, "ended").unwrap();
+        assert!(w.host_once_stderr().contains("thread ended under it"));
+        assert_eq!(w.host_once_stderr(), "");
+        assert_eq!(w.log_text().matches("WAKE_NEW").count(), 2);
+        let prompt = fs::read_to_string(format!("{}.prompt.s-000001", w.log.display())).unwrap();
+        assert!(prompt.contains("- unread stuck-notice"), "{prompt}");
+        assert!(
+            prompt.contains("telar stuck notice: case c-000001"),
+            "{prompt}"
+        );
         w.telar().args(["replay"]).assert().code(0);
     }
 
@@ -364,12 +376,10 @@ pub(crate) mod tests {
         assert_eq!(w.trail_ref(), Value::Null);
 
         w.host_once();
-        let wakes = w
-            .log_text()
-            .lines()
-            .filter(|l| l.starts_with("WAKE_NEW seat=s-000001"))
-            .count();
+        let wakes = w.log_text().matches("WAKE_NEW seat=s-000001").count();
         assert_eq!(wakes, 2, "{}", w.log_text());
+        let prompt = fs::read_to_string(format!("{}.prompt.s-000001", w.log.display())).unwrap();
+        assert!(prompt.contains("- unread stuck-notice"), "{prompt}");
         assert!(workspace.is_dir());
         assert_eq!(w.seat_state("s-000001").get("lostRef"), None);
         assert_eq!(w.trail_ref(), json!("thread-1"));

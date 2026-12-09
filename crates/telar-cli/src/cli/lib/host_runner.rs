@@ -1625,11 +1625,12 @@ fn collect_unread_work(
     for msg in messages {
         if let SeatDelivery::Delivered { rendered, read } = &msg.delivery
             && !read
-            && !is_self_stuck_notice(engine, msg, seat)
         {
-            cases.insert(msg.case_id.clone());
-            unread_items.push(unread_exact_json(msg, rendered));
             unread_lines.push(format_unread_line(msg, rendered));
+            if !is_self_stuck_notice(engine, msg, seat) {
+                cases.insert(msg.case_id.clone());
+                unread_items.push(unread_exact_json(msg, rendered));
+            }
         }
     }
     (unread_items, unread_lines)
