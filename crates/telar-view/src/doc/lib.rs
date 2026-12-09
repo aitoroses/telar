@@ -1,6 +1,6 @@
 use serde::Serialize;
 use serde_json::{Number, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -186,4 +186,153 @@ pub struct SpecMove {
     pub from: String,
     pub to: String,
     pub at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CasesScope {
+    Single,
+    Multi,
+}
+
+impl CasesScope {
+    #[must_use]
+    pub const fn is_multi(self) -> bool {
+        matches!(self, Self::Multi)
+    }
+}
+
+impl Serialize for CasesScope {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(self.is_multi())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CasesDoc {
+    pub format: &'static str,
+    pub instance: Option<String>,
+    pub multi_instance: CasesScope,
+    pub instances: Vec<InstanceCount>,
+    pub total: usize,
+    pub shown: usize,
+    pub flat: bool,
+    pub rows: Vec<CasesRow>,
+    pub folded: Vec<FoldedChildren>,
+    pub overflow: Option<OverflowMarker>,
+    pub wide_command: String,
+    pub skipped: Vec<SkippedInstance>,
+    #[serde(skip)]
+    pub known_fields: BTreeSet<String>,
+}
+
+impl CasesDoc {
+    pub const FORMAT: &'static str = "telar.cases/1";
+    pub const JSON_ONLY: &'static [&'static str] = &[
+        "/format",
+        "/instance",
+        "/multiInstance",
+        "/total",
+        "/shown",
+        "/flat",
+        "/rows/*/instance",
+        "/rows/*/protocol",
+        "/rows/*/phase",
+        "/rows/*/parent",
+        "/rows/*/depth",
+        "/rows/*/openedAt",
+        "/rows/*/stateSince",
+        "/rows/*/cost/known",
+        "/rows/*/cost/usd",
+        "/rows/*/cost/reason",
+        "/rows/*/cost/turns",
+        "/rows/*/cost/unknownTurns",
+        "/rows/*/cost/sharedTurns",
+        "/folded/*/parent",
+        "/overflow/hidden",
+        "/wideCommand",
+    ];
+    pub const LABELS: &'static [&'static str] = &[
+        "INSTANCE",
+        "CASE",
+        "PROTOCOL",
+        "STATE",
+        "PHASE",
+        "PARENT",
+        "DEPTH",
+        "OPENED",
+        "STATE SINCE",
+        "AGE",
+        "WAITS ON",
+        "TITLE",
+        "COST",
+        "-",
+        "/",
+        "├",
+        "└",
+        "│",
+        "closed",
+        "(",
+        ")",
+        ",",
+        ";",
+        "\\",
+        "…",
+        "hidden at",
+        "columns:",
+        "titles cut",
+        "No matching cases.",
+        "Skipped:",
+        "unknown",
+    ];
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InstanceCount {
+    pub instance: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CasesRow {
+    pub instance: String,
+    pub case: String,
+    pub protocol: String,
+    pub state: String,
+    pub phase: String,
+    pub parent: Option<String>,
+    pub depth: usize,
+    pub opened_at: String,
+    pub state_since: String,
+    pub age_ms: i64,
+    pub waiting_on: Vec<String>,
+    pub title: String,
+    pub cost: CostDoc,
+    pub data: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoldedChildren {
+    pub parent: String,
+    pub protocol: String,
+    pub count: usize,
+    pub states: BTreeMap<String, usize>,
+    pub command: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverflowMarker {
+    pub hidden: usize,
+    pub summary: String,
+    pub command: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedInstance {
+    pub instance: String,
+    pub reason: String,
 }

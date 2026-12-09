@@ -3,6 +3,7 @@ mod args;
 mod build;
 mod case_moves;
 mod case_view;
+mod cases_view;
 mod config;
 mod config_check;
 mod config_imports;
@@ -47,13 +48,13 @@ mod sources;
 mod status_all;
 mod status_text;
 mod suite;
-mod table;
 mod typescript;
 mod upgrade;
 
 use self::args::{Cli, Format, Verb};
 use self::build::{BuildArgs, cmd_build};
 use self::case_view::{CaseCmd, CaseMode, PagerMode, cmd_case, qualifier_conflict};
+use self::cases_view::{CasesCmd, cmd_cases};
 use self::config_check::{cmd_check_all, cmd_check_config};
 use self::config_init::cmd_init;
 use self::config_update::cmd_update;
@@ -80,6 +81,7 @@ use clap::builder::StyledStr;
 use clap::error::{Error as ClapError, ErrorKind};
 use clap::{CommandFactory, Parser};
 use core::iter;
+use core::slice;
 use std::env;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -109,6 +111,7 @@ pub(super) fn default_evaluators() -> EvaluatorRegistry {
 enum Command {
     Home,
     Case(CaseCmd),
+    Cases(CasesCmd),
     Init(String),
     Use(String),
     Pause(Option<String>),
@@ -203,6 +206,7 @@ const fn format_of(command: &Command) -> Format {
         Command::CheckAll { format }
         | Command::Show(ShowArgs::Status { format } | ShowArgs::StatusAll { format }) => *format,
         Command::Case(cmd) => cmd.format,
+        Command::Cases(cmd) => cmd.format,
         Command::QueryAll(args) | Command::InConfig(ConfigVerb::Query(args)) => args.format(),
         Command::Home
         | Command::Init(_)
@@ -256,19 +260,8 @@ fn into_command(verb: Option<Verb>) -> Command {
         }),
         Verb::Query { all: true, query } => Command::QueryAll(query),
         Verb::Query { all: false, query } => Command::InConfig(ConfigVerb::Query(query)),
-        Verb::Case {
-            query,
-            story,
-            all,
-            data,
-            fields,
-            no_pager,
-            json,
-        } => Command::Case(case_cmd(
-            (query, fields),
-            (story, all, data),
-            (no_pager, json),
-        )),
+        Verb::Cases { .. } => cases_view::from_verb(verb).map_or(Command::Home, Command::Cases),
+        Verb::Case { .. } => case_cmd(verb),
         Verb::Show { seat } => Command::Show(ShowArgs::Show { seat }),
         Verb::Read { message, seat } => Command::Show(ShowArgs::Read { message, seat }),
         Verb::Answer(args) => Command::Answer(args.into_seat()),
@@ -281,14 +274,22 @@ fn into_command(verb: Option<Verb>) -> Command {
     }
 }
 
-fn case_cmd(
-    (query, fields): (Vec<String>, Vec<String>),
-    mode_flags: (bool, bool, bool),
-    (no_pager, json): (bool, bool),
-) -> CaseCmd {
-    CaseCmd {
+fn case_cmd(verb: Verb) -> Command {
+    let Verb::Case {
         query,
-        mode: match mode_flags {
+        story,
+        all,
+        data,
+        fields,
+        no_pager,
+        json,
+    } = verb
+    else {
+        return Command::Home;
+    };
+    Command::Case(CaseCmd {
+        query,
+        mode: match (story, all, data) {
             (true, true, _) => CaseMode::Story(StoryMode::All),
             (true, false, _) => CaseMode::Story(StoryMode::Folded),
             (false, _, true) => CaseMode::Data,
@@ -301,7 +302,7 @@ fn case_cmd(
             PagerMode::Auto
         },
         format: if json { Format::Json } else { Format::Text },
-    }
+    })
 }
 
 fn apply_case_qualifier(mut command: Command, cli_env: &CliEnv) -> (Command, CliEnv) {
@@ -311,6 +312,13 @@ fn apply_case_qualifier(mut command: Command, cli_env: &CliEnv) -> (Command, Cli
     {
         env.explicit_instance = Some(inst.to_owned());
         cmd.query = rest;
+    } else if let Command::Cases(ref mut cmd) = command
+        && let Some(raw) = cmd.filter.under.as_deref()
+        && let Some((inst, rest)) = case_view::split_qualifier(&[raw.to_owned()])
+        && let Some(case_id) = rest.into_iter().next()
+    {
+        env.explicit_instance = Some(inst.to_owned());
+        cmd.filter.under = Some(case_id);
     }
     (command, env)
 }
@@ -329,6 +337,7 @@ fn dispatch<O: Write, E: Write>(
     match command {
         Command::Home => cmd_home(cli_env, streams.out, streams.err),
         Command::Case(cmd) => cmd_case(&cmd, cli_env, streams),
+        Command::Cases(cmd) => cmd_cases(&cmd, cli_env, streams),
         Command::Init(source) => {
             let Some(cwd) = cli_env.cwd.as_deref() else {
                 return streams.refused(&cli_refusal(
@@ -484,6 +493,11 @@ fn validate_instance_flag_target(command: &Command, instance: &str) -> Result<()
             "-i/--instance is not supported with this verb",
         )),
         Command::Case(cmd) => qualifier_conflict(&cmd.query, instance),
+        Command::Cases(cmd) => cmd
+            .filter
+            .under
+            .as_ref()
+            .map_or(Ok(()), |u| qualifier_conflict(slice::from_ref(u), instance)),
         Command::Pause(None)
         | Command::Resume(None)
         | Command::Context

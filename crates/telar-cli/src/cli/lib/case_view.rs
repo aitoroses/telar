@@ -15,14 +15,17 @@ use telar_core::case::{
     CasePhase, CaseSnapshot, Refusal, ReplayError, ReplayedWorld, replay_from_store_with,
     replay_view_from_store_with,
 };
-use telar_core::protocol::{CaseId, is_valid_instance_name};
+use telar_core::protocol::{CaseId, CasesSpec, TypeSchema, TypeSchemaKind, is_valid_instance_name};
 use telar_core::seat::{Principal, SeatId};
-use telar_core::trail::Fact;
+use telar_core::trail::{Fact, TrailStore};
 use telar_core::world::{AllowedCommand, Clock, GrantIssuer, PowerKind, TimestampMs};
 use telar_powers::process::{CommandRequest, ExitCode, ProcessPower};
+use telar_store::sqlite::SqliteTrailStore;
 use telar_view::build::{
-    CaseInputs, DataMode, StoryMode, case_inputs_scoped, case_with_data, fallback_title, story,
+    CaseInputs, DataMode, InstanceVocab, StoryMode, case_inputs_scoped, case_with_data,
+    fallback_title, story,
 };
+use telar_view::doc::SkippedInstance;
 use telar_view::layout::{Layout, Toggle};
 use telar_view::render::{self, FieldError, Line, Style};
 
@@ -55,11 +58,13 @@ enum ScopeKind {
     Multi,
 }
 
-struct Loaded {
-    instance: String,
-    world: ReplayedWorld,
-    visible: Option<BTreeSet<CaseId>>,
-    viewer_seat: Option<SeatId>,
+pub(super) struct Loaded {
+    pub(super) instance: String,
+    pub(super) home: InstallationHome,
+    pub(super) world: ReplayedWorld,
+    pub(super) visible: Option<BTreeSet<CaseId>>,
+    pub(super) viewer_seat: Option<SeatId>,
+    pub(super) vocab: InstanceVocab,
 }
 
 type Qualified<'a> = (&'a str, Vec<String>);
@@ -127,11 +132,13 @@ fn resolve_case(query: &[String], cli_env: &CliEnv) -> Result<(CaseInputs, Times
     }
 }
 
-fn load_context(context: &Context, cli_env: &CliEnv) -> Result<Loaded, Refusal> {
+pub(super) fn load_context(context: &Context, cli_env: &CliEnv) -> Result<Loaded, Refusal> {
     let instance = context.instance()?;
-    let store = open_readonly_store(&context.home(cli_env)?).map_err(|(code, message)| {
+    let home = context.home(cli_env)?;
+    let store = open_readonly_store(&home).map_err(|(code, message)| {
         cli_refusal(code, message, "Run telar host once to create the trail.")
     })?;
+    let vocab = read_vocab(&store);
     let replay_err = |err: ReplayError| {
         cli_refusal(
             "REPLAY_ERROR",
@@ -159,46 +166,110 @@ fn load_context(context: &Context, cli_env: &CliEnv) -> Result<Loaded, Refusal> 
         let visible = snap.scope().visible().clone();
         return Ok(Loaded {
             instance,
+            home,
             world,
             visible: Some(visible),
             viewer_seat: Some(seat),
+            vocab,
         });
     }
     let world = replay_from_store_with(&store, &default_validators(), &mut default_evaluators())
         .map_err(replay_err)?;
     Ok(Loaded {
         instance,
+        home,
         world,
         visible: None,
         viewer_seat: None,
+        vocab,
     })
 }
 
+fn read_vocab(store: &SqliteTrailStore) -> InstanceVocab {
+    let mut vocab = InstanceVocab::default();
+    let Ok(artifacts) = store.read_spec_artifacts() else {
+        return vocab;
+    };
+    for raw in artifacts {
+        let Ok(art) = raw.check() else {
+            continue;
+        };
+        let Ok(spec) = CasesSpec::from_canonical_json(art.canonical_json()) else {
+            continue;
+        };
+        for (name, proto) in spec.protocols() {
+            vocab.protocols.insert(name.as_str().to_owned());
+            vocab
+                .states
+                .extend(proto.states.iter().map(|s| s.as_str().to_owned()));
+            if let Some(TypeSchema {
+                kind: TypeSchemaKind::Struct { fields, .. },
+                ..
+            }) = spec.schemas().get(&proto.data_schema)
+            {
+                vocab.fields.extend(fields.keys().cloned());
+            }
+        }
+        vocab
+            .roles
+            .extend(spec.roles().keys().map(|r| r.as_str().to_owned()));
+    }
+    vocab
+}
+
+pub(super) type AllLoaded = (Vec<Loaded>, Vec<SkippedInstance>);
+
 fn load_all(cli_env: &CliEnv) -> Result<Vec<Loaded>, Refusal> {
+    load_all_with_skipped(cli_env).map(|(loaded, _)| loaded)
+}
+
+pub(super) fn load_all_with_skipped(cli_env: &CliEnv) -> Result<AllLoaded, Refusal> {
     let entries = InstallationHome::list_registered(cli_env)
         .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check HOME and the XDG directories."))?;
-    Ok(entries
-        .into_iter()
-        .filter_map(|entry| {
-            let RegisteredEntry::Valid(reg) = entry else {
-                return None;
-            };
-            let store = reg
-                .home
-                .probe_trail()
-                .ok()?
-                .then(|| open_readonly_store(&reg.home).ok())??;
-            let world =
-                replay_from_store_with(&store, &default_validators(), &mut default_evaluators())
-                    .ok()?;
-            Some(Loaded {
-                instance: reg.home.name,
-                world,
-                visible: None,
-                viewer_seat: None,
-            })
-        })
-        .collect())
+    let (mut loaded, mut skipped) = (Vec::new(), Vec::new());
+    for entry in entries {
+        let home = match entry {
+            RegisteredEntry::Invalid { home, error } => {
+                skipped.push(SkippedInstance {
+                    instance: home.name,
+                    reason: error,
+                });
+                continue;
+            }
+            RegisteredEntry::Valid(reg) => reg.home,
+        };
+        let instance = home.name.clone();
+        let reason = match home.probe_trail() {
+            Ok(true) => match open_readonly_store(&home) {
+                Ok(store) => {
+                    let vocab = read_vocab(&store);
+                    match replay_from_store_with(
+                        &store,
+                        &default_validators(),
+                        &mut default_evaluators(),
+                    ) {
+                        Ok(world) => {
+                            loaded.push(Loaded {
+                                instance,
+                                home,
+                                world,
+                                visible: None,
+                                viewer_seat: None,
+                                vocab,
+                            });
+                            continue;
+                        }
+                        Err(_) => String::from("REPLAY_ERROR"),
+                    }
+                }
+                Err(_) => String::from("TRAIL_ERROR"),
+            },
+            Ok(false) => String::from("NO_TRAIL"),
+            Err(r) => r,
+        };
+        skipped.push(SkippedInstance { instance, reason });
+    }
+    Ok((loaded, skipped))
 }
 
 fn pick(
@@ -491,10 +562,10 @@ fn run_pager(configured: Option<&str>, text: String) -> Result<ExitCode, String>
         .map_err(|e| e.to_string())
 }
 
-fn layout(terminal: &Terminal, now: TimestampMs) -> Layout {
+pub(super) fn layout(terminal: &Terminal, now: TimestampMs) -> Layout {
     let on = |yes: bool| if yes { Toggle::On } else { Toggle::Off };
     Layout {
-        width: terminal.width,
+        width: terminal.tty.then_some(terminal.width).flatten(),
         color: on(matches!(
             terminal.color,
             ColorChoice::Always | ColorChoice::AlwaysAnsi
@@ -504,7 +575,7 @@ fn layout(terminal: &Terminal, now: TimestampMs) -> Layout {
     }
 }
 
-fn emit(lines: &[Line], terminal: &Terminal, out: &mut impl Write) -> io::Result<()> {
+pub(super) fn emit(lines: &[Line], terminal: &Terminal, out: &mut impl Write) -> io::Result<()> {
     let mut stream = AutoStream::new(Vec::new(), terminal.color);
     for line in lines {
         for span in line {

@@ -134,7 +134,7 @@ pub(crate) mod tests {
 
     const INST: &str = concat!(
         "import { answer, contract, defineClass, defineInstallation, defineQuery, defineRunner, defineSource, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
-        "import { cases, claudeCodeRunner } from \"telar/std\";\n",
+        "import { claudeCodeRunner } from \"telar/std\";\n",
         "const w = role(\"worker\", { view: \"all\" });\n",
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const empty = contract(\"empty\", {});\n",
@@ -165,7 +165,7 @@ pub(crate) mod tests {
         "const more = defineSource({ id: \"acme/source/more/1\", options: rows, event: { title: text },\n",
         "  poll: (_input, p) => JSON.parse(p.process({ executable: \"fake-agent\", args: [\"events\", \"-\"] }).stdout) });\n",
         "const seatBounds = defineQuery({ name: \"seat-bounds\", row: rows, sql: \"SELECT json_extract(payload, '$.seat_id') AS seat, COALESCE(json_extract(payload, '$.holder'), '{}') AS holder FROM facts WHERE kind = 'seat-bound' AND case_id = 'c-000001' ORDER BY seq\" });\n",
-        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [fake, claudeCodeRunner], sources: [more], queries: [cases, seatDims, seatBounds],\n",
+        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [fake, claudeCodeRunner], sources: [more], queries: [seatDims, seatBounds],\n",
         "  spec: ({ name, grants, bindings }: { readonly name: string; readonly grants?: Record<string, unknown>; readonly bindings?: Record<string, unknown> }) => installation({\n",
         "    name, roles: [w], classes: [ops], root: work, protocols: [work, gate, idle],\n",
         "    roster: { seating: {}, caps: {}, grants: (grants ?? { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }] }, \"telar.std\": { process: [{ executable: \"claude\", argsPrefix: [] }] } }) as never, ...(bindings ? { bindings: bindings as never } : {}) },\n",

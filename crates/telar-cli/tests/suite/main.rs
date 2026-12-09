@@ -1,6 +1,7 @@
 mod adopt_cli;
 mod build_cli;
 mod case_view_proof;
+mod cases_view_proof;
 mod clap_edge_proof;
 mod cli_apply;
 mod cli_configuration;

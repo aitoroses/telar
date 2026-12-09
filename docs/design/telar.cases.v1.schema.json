@@ -1,0 +1,178 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://telar.dev/schemas/telar.cases.v1.schema.json",
+  "title": "telar.cases/1",
+  "description": "Cases list, printed by telar cases --json. The text view is a pure render of this document.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "instance",
+    "multiInstance",
+    "instances",
+    "total",
+    "shown",
+    "flat",
+    "rows",
+    "folded",
+    "overflow",
+    "wideCommand",
+    "skipped"
+  ],
+  "properties": {
+    "format": { "const": "telar.cases/1" },
+    "instance": {
+      "description": "The single resolved instance name, or null when covering multiple instances.",
+      "oneOf": [{ "$ref": "#/$defs/nonEmptyString" }, { "type": "null" }]
+    },
+    "multiInstance": { "type": "boolean" },
+    "instances": {
+      "description": "Per-instance row counts shown in multi-instance mode; empty when multiInstance is false.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["instance", "count"],
+        "properties": {
+          "instance": { "$ref": "#/$defs/nonEmptyString" },
+          "count": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    "total": { "type": "integer", "minimum": 0 },
+    "shown": { "type": "integer", "minimum": 0 },
+    "flat": { "type": "boolean" },
+    "rows": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "instance",
+          "case",
+          "protocol",
+          "state",
+          "phase",
+          "parent",
+          "depth",
+          "openedAt",
+          "stateSince",
+          "ageMs",
+          "waitingOn",
+          "title",
+          "cost",
+          "data"
+        ],
+        "properties": {
+          "instance": { "$ref": "#/$defs/nonEmptyString" },
+          "case": { "$ref": "#/$defs/nonEmptyString" },
+          "protocol": { "$ref": "#/$defs/nonEmptyString" },
+          "state": { "$ref": "#/$defs/nonEmptyString" },
+          "phase": {
+            "enum": ["open", "final-pending-effects", "closed", "cancelled"]
+          },
+          "parent": {
+            "oneOf": [{ "$ref": "#/$defs/nonEmptyString" }, { "type": "null" }]
+          },
+          "depth": { "type": "integer", "minimum": 0 },
+          "openedAt": { "$ref": "#/$defs/utc" },
+          "stateSince": { "$ref": "#/$defs/utc" },
+          "ageMs": { "type": "integer", "minimum": 0 },
+          "waitingOn": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/nonEmptyString" }
+          },
+          "title": { "$ref": "#/$defs/nonEmptyString" },
+          "cost": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["known", "usd", "reason", "turns", "unknownTurns", "sharedTurns"],
+            "properties": {
+              "known": { "type": "boolean" },
+              "usd": { "oneOf": [{ "type": "number", "minimum": 0 }, { "type": "null" }] },
+              "reason": { "oneOf": [{ "$ref": "#/$defs/nonEmptyString" }, { "type": "null" }] },
+              "turns": { "type": "integer", "minimum": 0 },
+              "unknownTurns": { "type": "integer", "minimum": 0 },
+              "sharedTurns": { "type": "integer", "minimum": 0 }
+            }
+          },
+          "data": { "type": "object" }
+        }
+      }
+    },
+    "folded": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["parent", "protocol", "count", "states", "command"],
+        "properties": {
+          "parent": { "$ref": "#/$defs/nonEmptyString" },
+          "protocol": { "$ref": "#/$defs/nonEmptyString" },
+          "count": { "type": "integer", "minimum": 1 },
+          "states": {
+            "type": "object",
+            "additionalProperties": { "type": "integer", "minimum": 1 }
+          },
+          "command": { "$ref": "#/$defs/nonEmptyString" }
+        }
+      }
+    },
+    "overflow": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["hidden", "summary", "command"],
+          "properties": {
+            "hidden": { "type": "integer", "minimum": 1 },
+            "summary": { "$ref": "#/$defs/nonEmptyString" },
+            "command": { "$ref": "#/$defs/nonEmptyString" }
+          }
+        },
+        { "type": "null" }
+      ]
+    },
+    "wideCommand": {
+      "description": "Runnable telar cases command preserving instance and active filters with --wide.",
+      "$ref": "#/$defs/nonEmptyString"
+    },
+    "skipped": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["instance", "reason"],
+        "properties": {
+          "instance": { "$ref": "#/$defs/nonEmptyString" },
+          "reason": { "$ref": "#/$defs/nonEmptyString" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "projection": {
+      "description": "Projected JSON shape emitted by telar cases --json --fields <a,b>. Omits format so consumers distinguish projections from full telar.cases/1 documents.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fields", "rows"],
+      "properties": {
+        "fields": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/nonEmptyString" }
+        },
+        "rows": {
+          "type": "array",
+          "items": { "type": "object" }
+        }
+      }
+    },
+    "nonEmptyString": { "type": "string", "minLength": 1 },
+    "utc": {
+      "description": "ISO-8601 UTC, such as 2026-01-01T00:00:00Z.",
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    }
+  }
+}

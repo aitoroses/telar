@@ -1,6 +1,7 @@
 use serde_json::Value;
 
-pub(super) fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
+#[must_use]
+pub fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
     let widths = column_widths(headers.iter().map(|h| h.chars().count()).collect(), rows);
     let mut lines = Vec::with_capacity(rows.len().saturating_add(1));
     lines.push(format_row(headers.iter().copied(), &widths));
@@ -10,7 +11,8 @@ pub(super) fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
     lines.join("\n")
 }
 
-pub(super) fn aligned_rows(rows: &[Vec<String>]) -> Vec<String> {
+#[must_use]
+pub fn aligned_rows(rows: &[Vec<String>]) -> Vec<String> {
     let widths = column_widths(Vec::new(), rows);
     rows.iter()
         .map(|row| format_row(row.iter().map(String::as_str), &widths))
@@ -46,7 +48,8 @@ fn format_row<'a>(cells: impl Iterator<Item = &'a str>, widths: &[usize]) -> Str
     line.trim_end().to_owned()
 }
 
-pub(super) fn format_age(now_ms: i64, then_ms: i64) -> String {
+#[must_use]
+pub fn format_age(now_ms: i64, then_ms: i64) -> String {
     let delta_ms = now_ms.saturating_sub(then_ms).max(0);
     let secs = delta_ms.checked_div(1_000).unwrap_or(0);
     if secs < 60 {
@@ -64,7 +67,8 @@ pub(super) fn format_age(now_ms: i64, then_ms: i64) -> String {
     format!("{days}d ago")
 }
 
-pub(super) fn truncate_cell(raw: &str, max_chars: usize) -> String {
+#[must_use]
+pub fn truncate_cell(raw: &str, max_chars: usize) -> String {
     let clean: String = raw
         .chars()
         .map(|c| {
@@ -84,7 +88,7 @@ pub(super) fn truncate_cell(raw: &str, max_chars: usize) -> String {
     format!("{prefix}...")
 }
 
-pub(super) fn format_json_cell(value: &Value) -> String {
+fn format_json_cell(value: &Value) -> String {
     match value {
         Value::Null => String::from("-"),
         Value::String(s) => truncate_cell(s, 60),
@@ -94,7 +98,8 @@ pub(super) fn format_json_cell(value: &Value) -> String {
     }
 }
 
-pub(super) fn render_query_all_table(name: &str, rows: &[Value], skipped: &[Value]) -> String {
+#[must_use]
+pub fn render_query_all_table(name: &str, rows: &[Value], skipped: &[Value]) -> String {
     let mut out = if rows.is_empty() {
         format!("No rows for query {name}.")
     } else {

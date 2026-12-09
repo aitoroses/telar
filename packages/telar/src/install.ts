@@ -261,7 +261,7 @@ function resolveQuery(queries: ReadonlyMap<string, Query>, args: unknown): Query
       ok: false,
       code: "UNKNOWN_QUERY",
       message: `the installation declares no query ${JSON.stringify(name)}`,
-      fix: `${known.length > 0 ? `Run one of: ${known.join(", ")}. ` : ""}Declare a query in defineInstallation({ queries }); telar/std ships cases.`,
+      fix: `${known.length > 0 ? `Run one of: ${known.join(", ")}. ` : ""}Declare a query in defineInstallation({ queries }).`,
     };
   }
   const usage = `Run ${queryUsage(query)}.`;

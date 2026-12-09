@@ -74,13 +74,12 @@ export function proveClosedOf(query: Query<{ readonly closed: number }, { readon
 <a id="2-register-the-query-and-prove-it-on-a-scenario-trail"></a>
 ## 3. Register the query and prove it on a scenario trail
 
-Register your queries alongside std's [`cases`](../reference/queries.md#cases) in [`defineInstallation({ queries })`](../reference/spec-core.md#defineinstallation), and return a [`TrailProof`](../reference/spec-types.md#trailproof) from `test` to prove the SQL on a [scenario](../learn/05-versions-and-queries.md#scenario) trail. To prove a refusal bites, return a mutant `{ scenario, failsWith: "<text>" }` alongside it ([`telar explore`](../reference/cli.md#telar-explore) skips mutants).
+Register your queries in [`defineInstallation({ queries })`](../reference/spec-core.md#defineinstallation), and return a [`TrailProof`](../reference/spec-types.md#trailproof) from `test` to prove the SQL on a [scenario](../learn/05-versions-and-queries.md#scenario) trail. To prove a refusal bites, return a mutant `{ scenario, failsWith: "<text>" }` alongside it ([`telar explore`](../reference/cli.md#telar-explore) skips mutants).
 
 ```ts
 // fold-start
 import { scenario } from "telar/scenario";
 import { answer, contract, defineClass, defineInstallation, installation, protocol, role, step, t, type NoQueryArgs, type Query, type QueryArg } from "telar/spec";
-import { cases } from "telar/std";
 const reviewer = role("reviewer", { view: "all" });
 const review = defineClass("review", { authorized: [reviewer] });
 const decision = contract("decision", { approved: t.boolean(), note: t.string({ nonEmpty: true }) });
@@ -94,7 +93,7 @@ export function wireDemo(
   closedOf: Query<{ readonly closed: number }, { readonly protocol: QueryArg<string> }>,
 ) {
   return defineInstallation({
-    name: "demo", queries: [closedByProtocol, closedOf, cases],
+    name: "demo", queries: [closedByProtocol, closedOf],
     spec: ({ name }) => installation({ name, roles: [reviewer], classes: [review], root: request, protocols: [request], roster: { seating: {}, caps: {}, grants: {} } }),
     test: (_cfg, spec) => [{
       scenario: scenario({ id: "demo/request-closed", title: "closes one request", stories: ["story-1"], spec, world: { clockStart: "2026-01-01T00:00:00Z" } })
@@ -119,7 +118,6 @@ Save `installation.ts` with the exported queries, [`TrailProof`](../reference/sp
 // fold-start
 import { scenario } from "telar/scenario";
 import { answer, contract, defineClass, defineInstallation, defineQuery, installation, protocol, role, step, t, type StandardSchema } from "telar/spec";
-import { cases } from "telar/std";
 const schema = <T>(validate: StandardSchema<T>["~standard"]["validate"]): StandardSchema<T> => ({ "~standard": { version: 1, vendor: "demo", validate } });
 const nonEmpty = schema<string>((raw) => (typeof raw === "string" && raw.length > 0 ? { value: raw } : { issues: [{ message: "must be non-empty" }] }));
 const closedByProtocolRow = schema<{ readonly protocol: string; readonly closed: number }>((raw) => {
@@ -150,7 +148,7 @@ export const closedOf = defineQuery({
   sql: "SELECT COUNT(*) AS closed FROM facts c JOIN facts o ON o.case_id = c.case_id AND o.kind = 'case-opened' WHERE c.kind = 'case-closed' AND json_extract(o.payload, '$.protocol') = :protocol",
 });
 export const demo = defineInstallation({
-  name: "demo", queries: [closedByProtocol, closedOf, cases],
+  name: "demo", queries: [closedByProtocol, closedOf],
   spec: ({ name }) => installation({ name, roles: [reviewer], classes: [review], root: request, protocols: [request], roster: { seating: {}, caps: {}, grants: {} } }),
   test: (_cfg, spec) => [{
     scenario: scenario({ id: "demo/request-closed", title: "closes one request", stories: ["story-1"], spec, world: { clockStart: "2026-01-01T00:00:00Z" } })

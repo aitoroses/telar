@@ -217,6 +217,29 @@ Each block has these lines, in this order:
 
 The text view shows no seat holder field other than a stuck seat's thread and `rotations`. Awaited checks, open receipts and unread messages are only in `--json`. The text view reads only the trail, `telar.lock` and the home: it loads no installation module, so it never fetches an import or writes the release cache, and an instance with no trail yet shows empty sections. Refuses with `STATUS_NEEDS_HOST` (single-instance under `TELAR_SEAT`), `SEAT_VIEW_REFUSED`, `NO_TRAIL` (only with `--json`), `NO_INSTANCE`, `NO_CONFIG`, or `HOME_ERROR`. See [Debt](../learn/03-roles-seats-and-views.md#debt), [Seat](../learn/03-roles-seats-and-views.md#seat), and [View](../learn/03-roles-seats-and-views.md#view).
 
+### `telar cases`
+
+```sh
+telar cases [--closed | --all] [--since <dur|date>] [--protocol <p>] [--state <s>] [--waiting-on <role|seat|me>] [--under <case>] [--stuck] [--limit <n>] [--flat] [--match <words>] [--fields <a,b>] [--wide] [--json]
+```
+
+Replays the trail read-only and lists [cases](../learn/01-why-telar.md#case) as a tree or table, rendered from `telar.cases/1` ([schema](../design/telar.cases.v1.schema.json)). By default it shows open cases as a tree (newest roots first) with four columns (`CASE`, `STATE` with inline age, `WAITS ON`, `TITLE`) bounded to `--limit 50`. Under `TELAR_SEAT`, telar replays through the seat's view ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md)) so cases outside the view never appear and `--under` on an out-of-view case refuses with `NOT_FOUND`. When no instance resolves, telar lists every registered instance read-only with per-instance headers, qualified `<instance>/<case>` ids, and a diagnostic on stderr.
+
+- `--closed`: list only closed or cancelled cases (conflicts with `--all`).
+- `--all`: list open and closed cases, open first then newest.
+- `--since <dur|date>`: keep cases whose latest lifecycle event (`case-opened`, `step-taken`, `case-closed`, `case-cancelled`) is at or after a duration (`1h`, `7d`, `2w`) or ISO-8601 date/timestamp (`2026-01-01`).
+- `--protocol <p>`, `--state <s>`, `--waiting-on <role|seat|me>`: filter by protocol, current state, or waiting role, seat id, or `me` (requires `TELAR_SEAT`). Unknown names refuse on stdout at exit `1` with a suggestion.
+- `--under <case>`: restrict to the subtree rooted at `<id>` or `<instance>/<id>` (disagreeing with `-i` refuses with exit `2`; an unqualified `<id>` matching multiple instances refuses with `AMBIGUOUS_CASE`). Direct children of the `--under` root are not folded.
+- `--stuck`: keep only open cases that are stranded or waiting on an unobservable check.
+- `--match <words>`: match titles case-insensitively (all words must appear); searches open and closed cases unless `--closed` is set.
+- `--flat`: flat list without tree prefixes or closed-child folding.
+- `--limit <n>`: cap shown rows (default `50`, `0` for unlimited) and print a counted overflow marker with the runnable command that shows all (keeping `-i <instance>` in single-instance mode).
+- `--fields <a,b>`: choose row or case-data columns for both text and JSON (`instance`, `case`, `protocol`, `state`, `phase`, `parent`, `depth`, `openedAt`, `stateSince`, `age`/`ageMs`, `waitingOn`, `title`, `cost`, or any declared/visible case data field key, validated before filtering).
+- `--wide`: disable terminal-width column drops (`COST`, `PROTOCOL`, `AGE`), title ellipsis truncation, and continuation wrapping of long escape commands (pipes never drop columns, truncate, or wrap).
+- `--json`: print the full `telar.cases/1` JSON document (cost follows the same per-turn `readingsScope` rule as [`telar case`](#telar-case)). With `--fields <a,b>`, prints a projected `{"fields":[...],"rows":[...]}` object without `format` (see `$defs/projection` in the [schema](../design/telar.cases.v1.schema.json)).
+
+In tree mode, direct sibling groups of one protocol whose matched subtrees are all ended fold into one counted line with a runnable `telar cases [-i <instance>] --under <parent> --all` escape command. Empty results exit `0` with `No matching cases.` and no table header. Refuses with `UNKNOWN_PROTOCOL`, `UNKNOWN_STATE`, `UNKNOWN_WAITING_ON`, `UNKNOWN_FIELD`, `INVALID_SINCE`, `NOT_FOUND`, `AMBIGUOUS_CASE`, `NO_SEAT`, `NO_TRAIL`, `REPLAY_ERROR`, `NO_INSTANCE`, `NO_CONFIG`, `INVALID_SEAT`, or `SEAT_VIEW_REFUSED`.
+
 ### `telar case`
 
 ```sh

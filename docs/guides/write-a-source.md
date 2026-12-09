@@ -17,13 +17,13 @@ List [`schedule`](../reference/sources.md#schedule) in `installation.ts` with th
 ```ts
 // fold-start
 import { defineClass, defineInstallation, installation, protocol, role, step, t } from "telar/spec";
-import { cases, schedule } from "telar/std";
+import { schedule } from "telar/std";
 const lead = role("lead", { view: "all" });
 const ops = defineClass("ops", { authorized: [lead] });
 const healthRound = protocol("health-round", { data: { slot: t.string({ nonEmpty: true }), area: t.string({ nonEmpty: true }) }, states: ["open", "done"], start: "open", final: ["done"], steps: [step("close", { from: "open", to: "done" })] });
 // fold-end
 export const acme = defineInstallation({
-  name: "acme", sources: [schedule], queries: [cases],
+  name: "acme", sources: [schedule],
   spec: ({ name }) => installation({ name, roles: [lead], classes: [ops], root: healthRound, protocols: [healthRound], roster: { seating: {}, caps: {}, grants: {} } }),
 });
 export const { declare, call } = acme;
@@ -49,7 +49,7 @@ export default installation.config({
 EOF
 telar check
 telar host --once
-telar query cases
+telar cases
 ```
 
 <a id="3-write-your-own"></a>
@@ -142,7 +142,6 @@ Save `installation.ts` with the plugin entry points (`declare` and `call`), the 
 // fold-start
 import { scenario } from "telar/scenario";
 import { defineClass, defineInstallation, defineSource, formatIsoUtc, installation, parseIsoUtc, protocol, role, SourceError, step, t, type StandardSchema } from "telar/spec";
-import { cases } from "telar/std";
 const schema = <T>(validate: StandardSchema<T>["~standard"]["validate"]): StandardSchema<T> => ({ "~standard": { version: 1, vendor: "acme", validate } });
 const feedOptions = schema<{ readonly url: string }>((raw) => {
   const url: unknown = typeof raw === "object" && raw !== null ? Reflect.get(raw, "url") : undefined;
@@ -176,7 +175,7 @@ export const feed = defineSource({
   },
 });
 export const acme = defineInstallation({
-  name: "acme", sources: [feed], queries: [cases], capabilities: ["process"],
+  name: "acme", sources: [feed], capabilities: ["process"],
   spec: ({ name }) => installation({
     name, roles: [lead], classes: [ops], root: item, protocols: [item],
     roster: { seating: {}, caps: {}, grants: { acme: { process: [{ executable: "acme-feed", args: [feedUrl] }] } } },
@@ -212,6 +211,6 @@ export default installation.config({
 EOF
 telar check
 telar host --once
-telar query cases
+telar cases
 node --input-type=module -e 'import { feed } from "./installation.ts"; import { proveFeed } from "./source.test.ts"; proveFeed(feed);'
 ```

@@ -9,38 +9,21 @@ telar query [--all] [--json] <name> [<arg>...]
 Every single-instance query prints `{"query":"<name>","rows":[...]}` on stdout (target another registered instance with `-i <instance>` before `query`). With `--all`, `telar query` runs `<name>` read-only across every registered instance, attaching `"instance": "<name>"` to each row and isolating per-instance skips or load faults (`NO_TRAIL`, `UNKNOWN_QUERY`, `INVALID_REGISTRATION`, `TRAIL_ERROR`, `CONFIG_NOT_FOUND`, `CONFIG_ERROR`, `QUERY_FAILED`) into `skipped` without aborting healthy instances; it prints an aligned table, or with `--json` `{"query":"<name>","rows":[...],"skipped":[...]}`. Without `TELAR_SEAT`, a query reads the whole trail as the host. With `TELAR_SEAT` set, a single-instance query reads only that seat's view ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md) D2, D4); see [Multi-instance supervision](host.md#multi-instance-supervision-pause-and-resume) for cross-instance `TELAR_SEAT` rules:
 
 - The SQL runs on an in-memory copy of the trail; the home trail is not attached. The copy holds every `spec_artifacts` row and the facts of the cases in the seat's view, except a `child-ended` fact whose child is out of view and the message facts of messages not delivered or withheld to this seat (the messages `telar show` gives it). It also holds the case-less `seat-bound` and `seat-closed` facts of the seat and of the seats eligible for a case in its view.
-- The read-model tables hold only the cases in the view, and `facts` only their facts, so the std `cases` query does too. A case out of view reads the same as a case that does not exist.
+- The read-model tables hold only the cases in the view, and `facts` only their facts. A case out of view reads the same as a case that does not exist.
 - The installation module is loaded from the configuration directory the home records, so a seat can run a query from its own directory.
 
 ## Std queries
 
-<a id="case-spend"></a><a id="case-story"></a><a id="casespend"></a><a id="casespendrow"></a><a id="casestory"></a><a id="casestoryrow"></a>
-`telar/std` exports queries that an installation lists in `defineInstallation({ queries })`, like any query it declares. Telar runs only the queries an installation lists, and std queries get nothing a declared query does not. `telar/std` also exports the `CasesRow` row schema as a Standard Schema v1 validator. For a case's history or cost, use [`telar case`](cli.md#telar-case) (`--story` and `cost`).
+<a id="case-spend"></a><a id="case-story"></a><a id="cases"></a><a id="casespend"></a><a id="casespendrow"></a><a id="casesrow"></a><a id="casestory"></a><a id="casestoryrow"></a>
+`telar/std` exports queries that an installation lists in `defineInstallation({ queries })`, like any query it declares. Telar runs only the queries an installation lists, and std queries get nothing a declared query does not. To list cases, use [`telar cases`](cli.md#telar-cases); for a case's history or cost, use [`telar case`](cli.md#telar-case) (`--story` and `cost`).
 
 ```ts
 import { defineInstallation, type Installation } from "telar/spec";
-import { cases, judgmentAccuracy } from "telar/std";
+import { judgmentAccuracy } from "telar/std";
 declare const spec: () => Installation;
 
-export const acme = defineInstallation({ name: "acme", queries: [cases, judgmentAccuracy], spec });
+export const acme = defineInstallation({ name: "acme", queries: [judgmentAccuracy], spec });
 ```
-
-### `cases`
-```ts
-import { cases, type CasesRow } from "telar/std"; import type { Query } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof cases, Query<CasesRow>> = true;
-```
-`telar query cases` lists every [case](../learn/01-why-telar.md#case) on the [trail](../learn/01-why-telar.md#trail) in case-id order. It reads the `cases`, `debts` and `clock` tables of [the read model](#the-read-model). See [Query](../learn/05-versions-and-queries.md#query).
-
-| Field | Type | Meaning |
-| --- | --- | --- |
-| `case` | `string` | Case identifier (`c-000001`) |
-| `protocol` | `string` | Protocol name |
-| `state` | `string` | Current state name |
-| `phase` | `string` | `open`, `final-pending-effects`, `closed`, or `cancelled` |
-| `parent` | `string \| null` | Parent case identifier, or `null` for a root case |
-| `enteredAt` | `integer` | Unix milliseconds when the case entered `state` |
-| `timeInStateMs` | `integer` | Milliseconds in `state` (until now if open, or until close/cancel if ended) |
-| `waitingOn` | `string[]` | Sorted distinct roles the case currently waits on |
 
 ### judgment-accuracy
 
@@ -82,7 +65,7 @@ In TypeScript, `bindQuery(query, { kind: "case-opened" })` decodes the arguments
 
 ## The contract
 
-`checkQuery(query, fixture)` from `telar/contract` returns the violations of the query contract, empty when it holds. std runs it on `cases` and `judgmentAccuracy`. Run it in your installation's tests against each query you declare. `select` runs one statement on a trail you build, so the suite needs no runtime of its own. Back it with `node:sqlite`, which refuses a named parameter the SQL does not name.
+`checkQuery(query, fixture)` from `telar/contract` returns the violations of the query contract, empty when it holds. std runs it on `judgmentAccuracy`. Run it in your installation's tests against each query you declare. `select` runs one statement on a trail you build, so the suite needs no runtime of its own. Back it with `node:sqlite`, which refuses a named parameter the SQL does not name.
 
 ```ts
 import assert from "node:assert/strict";
@@ -250,9 +233,3 @@ Validation result returned by [`QueryRowSchema`](#queryrowschema)'s `validate` f
 import type { QueryRowResult, QueryRowSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<QueryRowSchema<number>, { readonly "~standard": { readonly version: 1; readonly vendor: string; readonly validate: (value: unknown) => QueryRowResult<number> | PromiseLike<QueryRowResult<number>> } }> = true;
 ```
 Standard Schema v1 validator interface used to decode each SQLite row returned by a [`Query`](#query). See [Query](../learn/05-versions-and-queries.md#query).
-
-### `CasesRow`
-```ts
-import { CasesRow } from "telar/std"; import type { CasePhase } from "telar/scenario"; import type { QueryRowSchema } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: [Eq<typeof CasesRow, QueryRowSchema<CasesRow>>, Eq<CasesRow, { readonly case: string; readonly protocol: string; readonly state: string; readonly phase: CasePhase; readonly parent: string | null; readonly enteredAt: number; readonly timeInStateMs: number; readonly waitingOn: readonly string[] }>] = [true, true];
-```
-Standard Schema validator and row interface (`case`, `protocol`, `state`, `phase`, `parent`, `enteredAt`, `timeInStateMs`, `waitingOn`) for [`cases`](#cases). See [Query](../learn/05-versions-and-queries.md#query) and [Case](../learn/01-why-telar.md#case).

@@ -171,9 +171,9 @@ mod tests {
     }
 
     const MULTI_ROLE_TEMPLATE: &str = r#"import { answer, contract, defineClass, defineInstallation, defineQuery, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema } from "telar/spec";
-import { cases } from "telar/std";
 
 const anyRow: StandardSchema<Record<string, unknown>> = { "~standard": { version: 1, vendor: "test", validate: (value) => ({ value: (value ?? {}) as Record<string, unknown> }) } };
+const cases = defineQuery({ name: "cases", sql: "SELECT id AS \"case\", protocol, state, phase, parent FROM cases ORDER BY id", row: anyRow });
 const doneContract = contract("done", { note: t.string({ nonEmpty: true }) });
 const operator = role("operator", { view: "all" });
 const lead = role("lead", { view: "lineage" });
@@ -1035,7 +1035,7 @@ export const call = inst.call;
 "#;
 
     const HUB_OBSERVER_MODULE: &str = r#"import { answer, check, checkFailed, contract, defineClass, defineInstallation, fields, installation, protocol, role, step, t } from "telar/spec";
-import { INSTANCE_CASE_OBSERVER_ID, cases, instanceCaseObserver } from "telar/std";
+import { INSTANCE_CASE_OBSERVER_ID, instanceCaseObserver } from "telar/std";
 const op = role("operator", { view: "all" });
 const ops = defineClass("ops", { authorized: [op] });
 const doneAns = contract("done-ans", {});
@@ -1066,7 +1066,6 @@ const inst = defineInstallation({
   name: "hub",
   capabilities: ["read"],
   observers: [instanceCaseObserver],
-  queries: [cases],
   spec: ({ name }: { readonly name: string }) => installation({
     name, roles: [op], classes: [ops], root: track, protocols: [track], checks: [remoteCase],
     roster: { bindings: { operator: { by: "all" } }, seating: {}, caps: {}, grants: { "telar.std": { __GRANT__ } } },
@@ -1148,7 +1147,7 @@ export default installation.config({
         assert_eq!(after["awaitedChecks"].as_array().unwrap().len(), 1);
         assert_eq!(after["awaitedChecks"][0]["args"]["case"], "c-000099");
 
-        let rows = fleet.run_json(&["-i", "hub", "query", "cases"])["rows"]
+        let rows = fleet.run_json(&["-i", "hub", "cases", "--all", "--flat", "--json"])["rows"]
             .as_array()
             .unwrap()
             .clone();

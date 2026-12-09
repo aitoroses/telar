@@ -10,7 +10,6 @@ use super::js_transport::JsTransport;
 use super::read_model::{Now, select_with_read_model};
 use super::refusal::{cli_refusal, render_refusal};
 use super::release::CachePolicy;
-use super::table::render_query_all_table;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
@@ -20,6 +19,7 @@ use telar_core::seat::{Principal, SeatId};
 use telar_powers::files::FilesError;
 use telar_powers::process::{CallDeadline, ExitCode};
 use telar_store::sqlite::{SelectError, SqliteTrailStore};
+use telar_view::render::render_query_all_table;
 
 const FIX: &str = "Run telar query <name> [<arg>...] with a query the installation declares.";
 
