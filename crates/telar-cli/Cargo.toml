@@ -16,6 +16,7 @@ path = "src/main.rs"
 anstream.workspace = true
 anstyle.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
 mimalloc.workspace = true
 oxc.workspace = true
 relative-path.workspace = true

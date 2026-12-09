@@ -43,3 +43,6 @@ rule:
             - kind: identifier
             - kind: type_identifier
         - regex: ^(SystemTime|Instant)$
+    - all:
+        - kind: identifier
+        - regex: ^notify$

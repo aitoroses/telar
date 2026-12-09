@@ -1,5 +1,5 @@
 use super::args::Format;
-use super::case_view::{PagerMode, emit_paged, layout, now};
+use super::case_view::{PagerMode, emit, emit_paged, layout, now};
 use super::context::Context;
 use super::draft::{
     OpenedTrail, TrailMode, close_plugins, engine_err, open_home_trail, open_seat_trail,
@@ -12,6 +12,9 @@ use super::query::{SectionTarget, cache_for, evaluate_sections, open_readonly_st
 use super::refusal::{cli_refusal, render_refusal};
 use super::seat_identity::{
     resolve_manual_seat_for_read, resolve_manual_seat_for_show_world, resolve_seat_context,
+};
+use super::watch::{
+    StateWatch, WatchFlow, WatchFrame, WatchMode, WatchTarget, open_watcher, run_loop,
 };
 use super::{Streams, default_evaluators, default_validators};
 use serde_json::{Map, Value, json};
@@ -40,6 +43,7 @@ pub(super) enum ShowArgs {
         fields: Vec<String>,
         mode: ShowMode,
         pager: PagerMode,
+        watch: WatchMode,
         format: Format,
     },
     Read {
@@ -59,11 +63,12 @@ pub(super) fn cmd_show<O: Write, E: Write>(
             fields,
             mode,
             pager,
+            watch,
             format,
         } => cmd_show_seat(
             seat.as_deref(),
             fields,
-            (*mode, *pager, *format),
+            (*mode, *pager, *watch, *format),
             cli_env,
             streams,
         ),
@@ -84,7 +89,7 @@ pub(super) fn cmd_show<O: Write, E: Write>(
 fn cmd_show_seat<O: Write, E: Write>(
     explicit_seat: Option<&str>,
     fields: &[String],
-    (mode, pager, format): (ShowMode, PagerMode, Format),
+    (mode, pager, watch, format): (ShowMode, PagerMode, WatchMode, Format),
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
@@ -92,11 +97,95 @@ fn cmd_show_seat<O: Write, E: Write>(
         Ok(ctx) => ctx,
         Err(msg) => return streams.failed(&msg),
     };
+    if watch == WatchMode::Watch {
+        return watch_show_seat(&context, fields, (mode, format), cli_env, streams);
+    }
     let (doc, now) = match build_show_doc(&context, mode, cli_env, streams.err) {
         Ok(built) => built,
         Err(refusal) => return streams.refused(&refusal),
     };
     emit_show_doc(&doc, fields, (mode, pager, format, now), cli_env, streams)
+}
+
+fn watch_show_seat<O: Write, E: Write>(
+    context: &Context,
+    fields: &[String],
+    (mode, format): (ShowMode, Format),
+    cli_env: &CliEnv,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    let home = match context.home(cli_env) {
+        Ok(home) => home,
+        Err(refusal) => return streams.refused(&refusal),
+    };
+    let targets = [WatchTarget {
+        home: &home,
+        state: StateWatch::TrailOnly,
+    }];
+    let watcher = match open_watcher(&targets) {
+        Ok(watcher) => watcher,
+        Err(refusal) => return streams.refused(&refusal),
+    };
+    run_loop(watcher, format, &cli_env.terminal, streams, |err| {
+        render_show_frame(context, fields, (mode, format), cli_env, err)
+    })
+}
+
+fn render_show_frame<E: Write>(
+    context: &Context,
+    fields: &[String],
+    (mode, format): (ShowMode, Format),
+    cli_env: &CliEnv,
+    err: &mut E,
+) -> io::Result<Result<WatchFrame, Refusal>> {
+    let (doc, now) = match build_show_doc(context, mode, cli_env, err) {
+        Ok(built) => built,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let key = doc.digest.clone();
+    let mut output = Vec::new();
+    match write_show_bytes(&doc, fields, (mode, format, now), cli_env, &mut output)? {
+        Ok(()) => Ok(Ok(WatchFrame {
+            key,
+            output,
+            flow: WatchFlow::Continue,
+        })),
+        Err(refusal) => Ok(Err(refusal)),
+    }
+}
+
+fn write_show_bytes<O: Write>(
+    doc: &ShowDoc,
+    fields: &[String],
+    (mode, format, now): (ShowMode, Format, TimestampMs),
+    cli_env: &CliEnv,
+    out: &mut O,
+) -> io::Result<Result<(), Refusal>> {
+    if format == Format::Json {
+        let text = if fields.is_empty() {
+            render::json(doc).map_err(io::Error::other)?
+        } else {
+            match render::json_fields(doc, fields) {
+                Ok(text) => text,
+                Err(err) => return Ok(Err(show_field_refusal(&err))),
+            }
+        };
+        writeln!(out, "{text}")?;
+        return Ok(Ok(()));
+    }
+    let lay = layout(&cli_env.terminal, now);
+    let raw = render::show(doc, &lay, mode);
+    let lines = if fields.is_empty() {
+        raw
+    } else {
+        let value = serde_json::to_value(doc).map_err(io::Error::other)?;
+        match render::filter_lines(&value, raw, fields) {
+            Ok(filtered) => filtered,
+            Err(err) => return Ok(Err(show_field_refusal(&err))),
+        }
+    };
+    emit(&lines, &cli_env.terminal, out)?;
+    Ok(Ok(()))
 }
 
 fn resolve_show_seat_id(

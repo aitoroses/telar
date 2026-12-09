@@ -12,3 +12,5 @@ invalid:
   - "fn f() { let _ = SystemTime::now(); }"
   - "fn f() { let _ = Instant::now(); }"
   - "fn f() { let _ = std::fs::read(\"a\"); }"
+  - "use notify::Watcher;"
+  - "fn f() { let _ = notify::recommended_watcher(|_| {}); }"

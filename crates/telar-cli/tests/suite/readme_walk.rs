@@ -389,9 +389,31 @@ mod tests {
         assert_eq!(
             verbs,
             vec![
-                "init", "use", "context", "pause", "resume", "retire", "update", "check", "host",
-                "status", "query", "cases", "case", "show", "read", "answer", "send", "wait",
-                "withdraw", "build", "test", "replay", "explore", "upgrade"
+                "init",
+                "use",
+                "context",
+                "pause",
+                "resume",
+                "retire",
+                "update",
+                "check",
+                "host",
+                "status",
+                "query",
+                "cases",
+                "case",
+                "show",
+                "read",
+                "answer",
+                "send",
+                "wait",
+                "withdraw",
+                "build",
+                "test",
+                "replay",
+                "explore",
+                "upgrade",
+                "completion"
             ]
         );
     }

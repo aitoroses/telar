@@ -8,7 +8,9 @@ use jiff::Timestamp;
 use serde_json::Number;
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::case::{CaseProgress, CaseSnapshot, NextStep, OpenDebt, ReplayedWorld};
-use telar_core::protocol::{CaseId, CasesHash, CasesSpec, ExactJson, FactId};
+use telar_core::protocol::{
+    CaseId, CasesHash, CasesSpec, DataMap, ExactJson, FactId, GuideTemplate, render_guide_str,
+};
 use telar_core::seat::{SeatId, SeatKey, SeatRecord};
 use telar_core::trail::{
     BatchId, CheckMethod, Entry, Fact, OpenOrigin, ReadingsScope, WaitTarget, WorkEvidence,
@@ -64,21 +66,38 @@ pub fn case_title(world: &ReplayedWorld, snap: &CaseSnapshot) -> (String, &'stat
 }
 
 #[must_use]
-pub fn case_title_with_spec(
-    spec: Option<&CasesSpec>,
-    snap: &CaseSnapshot,
+pub fn case_title_from_parts(
+    template: Option<&str>,
+    protocol: &str,
+    parent: Option<&str>,
+    data: &DataMap,
 ) -> (String, &'static str) {
-    if let Some(title) = spec
-        .and_then(|s| s.protocols().get(snap.protocol()))
-        .and_then(|p| p.display.as_ref())
-        .and_then(|d| d.title.as_ref())
-    {
-        let rendered = title.render_lenient(snap.data());
+    if let Some(raw) = template {
+        let rendered = render_guide_str(raw, data);
         if !rendered.trim().is_empty() {
             return (rendered, "declared");
         }
     }
-    (fallback_title(snap), "fallback")
+    let fallback = parent.map_or_else(|| protocol.to_owned(), |p| format!("{protocol} of {p}"));
+    (fallback, "fallback")
+}
+
+#[must_use]
+pub fn case_title_with_spec(
+    spec: Option<&CasesSpec>,
+    snap: &CaseSnapshot,
+) -> (String, &'static str) {
+    let template = spec
+        .and_then(|s| s.protocols().get(snap.protocol()))
+        .and_then(|p| p.display.as_ref())
+        .and_then(|d| d.title.as_ref())
+        .map(GuideTemplate::raw);
+    case_title_from_parts(
+        template,
+        snap.protocol().as_str(),
+        snap.parent().map(CaseId::as_str),
+        snap.data(),
+    )
 }
 
 fn ordered_fields(spec: Option<&CasesSpec>, snap: &CaseSnapshot) -> Vec<String> {

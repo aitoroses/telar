@@ -93,6 +93,29 @@ pub(super) fn verified_installation_in_with(
     Ok(Some((first.source, first.prepared)))
 }
 
+pub(super) fn verified_locked_installation_in_with(
+    dir: &Path,
+    cache: CachePolicy,
+) -> Result<Option<VerifiedInstallation>, Refusal> {
+    let files = files_for_dir(dir).map_err(installation_error)?;
+    let lock = read_lock(&files)?;
+    let mut found = None;
+    for entry in &lock.imports {
+        let bytes = read_module_in_with(dir, &entry.source, cache).map_err(installation_error)?;
+        let verified = pinned_module(&lock, &entry.source, &bytes)?;
+        if !exports_declare(verified.source()) {
+            continue;
+        }
+        let prepared = prepare_module(&entry.source, verified).map_err(installation_error)?;
+        if found.replace((entry.source.clone(), prepared)).is_some() {
+            return Err(installation_error(String::from(
+                "configuration imports more than one installation",
+            )));
+        }
+    }
+    Ok(found)
+}
+
 pub(super) fn evaluate_locked_config_in(dir: &Path) -> Result<EvaluatedConfig, Refusal> {
     let files = files_for_dir(dir).map_err(installation_error)?;
     let config = match files.read_to_string(CONFIG) {

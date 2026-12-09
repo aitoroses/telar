@@ -13,8 +13,10 @@ use telar_core::world::{Grant, GrantError, PowerKind};
 use thiserror::Error;
 
 mod identity;
+mod watch;
 
 pub use self::identity::FileIdentity;
+pub use self::watch::{FileWatcher, WatchChange};
 
 const SQLITE_SIDECARS: &[&str] = &["-wal", "-shm", "-journal"];
 const EXECUTABLE_MODE: u32 = 0o755;
@@ -94,6 +96,10 @@ impl FilesPower {
 
     pub fn path_identities(&self, relative: &str) -> Result<BTreeSet<FileIdentity>, FilesError> {
         identity::path_identities(&self.root, relative)
+    }
+
+    pub fn watch(&self, relative_path: &str) -> Result<FileWatcher, FilesError> {
+        FileWatcher::for_file(&self.root, relative_path)
     }
 
     pub fn read_to_string(&self, relative_path: &str) -> Result<String, FilesError> {

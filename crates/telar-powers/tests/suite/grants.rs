@@ -1,10 +1,13 @@
 #[cfg(test)]
 mod tests {
+    use core::time::Duration;
+    use std::fs;
     use telar_core::world::{Grant, GrantError, GrantIssuer, PowerKind};
     use telar_powers::clock::ClockPower;
-    use telar_powers::files::FilesPower;
+    use telar_powers::files::{FilesError, FilesPower};
     use telar_powers::network::NetworkPower;
     use telar_powers::process::ProcessPower;
+    use telar_scratch::Scratch;
 
     #[test]
     fn powers_cannot_be_constructed_without_a_grant() {
@@ -94,6 +97,61 @@ mod tests {
                 expected: PowerKind::Clock,
                 actual: process_kind,
             }
+        );
+    }
+
+    fn granted_files(tag: &str) -> (Scratch, FilesPower) {
+        let dir = telar_scratch::scratch(tag).unwrap();
+        let kind = PowerKind::Files {
+            root: dir.to_str().unwrap().to_owned(),
+        };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        (dir, FilesPower::from_grant(grant).unwrap())
+    }
+
+    #[test]
+    fn files_watch_enforces_root_containment_and_observes_sqlite_wal() {
+        let (_dir, files) = granted_files("files-watch");
+
+        assert!(matches!(
+            files.watch("../escape.sqlite").unwrap_err(),
+            FilesError::PathEscape { .. }
+        ));
+        assert!(matches!(
+            files.watch("/etc/passwd").unwrap_err(),
+            FilesError::PathEscape { .. }
+        ));
+
+        let mut watcher = files.watch("trail.sqlite").unwrap();
+        files.write_string("trail.sqlite-wal", "wal-frame").unwrap();
+        let got = watcher.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(got.is_some(), "expected WAL write to wake watcher");
+
+        assert!(matches!(
+            watcher.add_dir_json(&files, "../outside", &[]).unwrap_err(),
+            FilesError::PathEscape { .. }
+        ));
+        assert!(matches!(
+            watcher
+                .add_dir_json(&files, "missing-subdir", &[])
+                .unwrap_err(),
+            FilesError::NotFound { .. }
+        ));
+        let (state_dir, state_files) = granted_files("files-watch-state");
+        fs::create_dir_all(state_dir.join("roots")).unwrap();
+        watcher
+            .add_dir_json(&state_files, ".", &["turns", "seats"])
+            .unwrap();
+        while watcher.try_recv().is_some() {}
+        state_files.write_string("roots/nested.json", "{}").unwrap();
+        state_files.write_string("host.log", "line\n").unwrap();
+        state_files
+            .replace_string("last-pass.json", "{\"at\":1}\n")
+            .unwrap();
+        let state_got = watcher.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            state_got.is_some(),
+            "expected top-level JSON write to wake watcher"
         );
     }
 }

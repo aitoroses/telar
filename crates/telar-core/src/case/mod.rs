@@ -8,9 +8,9 @@ pub use self::lib::{
     CaseMove, CasePhase, CaseProgress, CaseSnapshot, CheckOutcome, DebtReason, DebtSubject, Engine,
     EngineError, MessageMove, MissingNeed, MovePlan, MoveProblem, NeedStatus, NextNeed, NextStep,
     OpenCaseRequest, OpenDebt, OpenReceipt, OpenedCase, OptionalStep, PendingAction, PinnedCase,
-    ReadScope, ReadSnapshot, ReceiptKind, RecordNoticeRequest, Refusal, ReplayError, ReplayedWorld,
-    RoleAvailability, SeatBrief, SeatDelivery, SeatDoc, SeatFilter, SeatMessage,
+    ProjectedCase, ReadScope, ReadSnapshot, ReceiptKind, RecordNoticeRequest, Refusal, ReplayError,
+    ReplayedWorld, RoleAvailability, SeatBrief, SeatDelivery, SeatDoc, SeatFilter, SeatMessage,
     SendMessageRequest, UnreadCaseMessage, UpcastProblem, answer_instructions,
-    answer_instructions_for_variant, replay_from_store, replay_from_store_with,
+    answer_instructions_for_variant, project_cases, replay_from_store, replay_from_store_with,
     replay_view_from_store_with,
 };

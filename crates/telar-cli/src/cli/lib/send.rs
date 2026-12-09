@@ -1,4 +1,5 @@
 use super::Streams;
+use super::completion::{self, CaseCompleter};
 use super::config::{HostConfig, SeatingMode};
 use super::context::Context;
 use super::draft::{
@@ -9,6 +10,7 @@ use super::home::CliEnv;
 use super::host::{bind_configured_seat, is_manual_role, load_host_state};
 use super::refusal::{cli_refusal, render_refusal};
 use super::seat_identity::resolve_seat_context;
+use clap_complete::engine::{ArgValueCandidates, ArgValueCompleter};
 use std::cell::RefCell;
 use std::io::{self, Write};
 use std::rc::Rc;
@@ -23,17 +25,26 @@ use telar_scenario::plugin::PluginHost;
 
 #[derive(clap::Args)]
 pub(super) struct SendArgs {
-    #[arg(help = "The case the message is about")]
+    #[arg(
+        add = ArgValueCompleter::new(CaseCompleter),
+        help = "The case the message is about"
+    )]
     case: String,
     #[arg(help = "JSON file holding { to, kind, payload }, or - for stdin")]
     file: String,
     #[arg(
         long,
         value_name = "SEAT",
+        add = ArgValueCandidates::new(completion::seats),
         help = "Send as this seat when TELAR_SEAT is not set"
     )]
     seat: Option<String>,
-    #[arg(long = "as", value_name = "ROLE", help = "Send as this manual role")]
+    #[arg(
+        long = "as",
+        value_name = "ROLE",
+        add = ArgValueCandidates::new(completion::roles),
+        help = "Send as this manual role"
+    )]
     sender: Option<String>,
     #[arg(long, help = "Check the message without sending it")]
     dry_run: bool,

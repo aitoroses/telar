@@ -4,6 +4,7 @@ mod build;
 mod case_moves;
 mod case_view;
 mod cases_view;
+mod completion;
 mod config;
 mod config_check;
 mod config_imports;
@@ -49,11 +50,14 @@ mod suite;
 mod typescript;
 mod upgrade;
 mod wait_withdraw;
+mod watch;
 
-use self::args::{Cli, Format, Verb};
+use self::args::{Cli, CompletionShell, Format, Verb};
 use self::build::{BuildArgs, cmd_build};
 use self::case_view::{CaseCmd, CaseMode, PagerMode, cmd_case, qualifier_conflict};
 use self::cases_view::{CasesCmd, cmd_cases};
+use self::completion::cmd_completion;
+pub use self::completion::{CompletionEntry, complete_cases_in, try_complete};
 use self::config_check::{cmd_check_all, cmd_check_config};
 use self::config_init::cmd_init;
 use self::config_update::cmd_update;
@@ -76,6 +80,7 @@ use self::status_view::{CheckMode, StatusCmd, StatusScope, cmd_bare, cmd_status}
 use self::suite::cmd_test;
 use self::upgrade::cmd_upgrade;
 use self::wait_withdraw::{WaitArgs, WithdrawArgs, cmd_wait, cmd_withdraw};
+use self::watch::WatchMode;
 use anstream::AutoStream;
 use clap::builder::StyledStr;
 use clap::error::{Error as ClapError, ErrorKind};
@@ -118,6 +123,7 @@ enum Command {
     Resume(Option<String>),
     Retire(String),
     Upgrade(String),
+    Completion(CompletionShell),
     Build(BuildArgs),
     Context,
     Replay,
@@ -227,6 +233,7 @@ const fn format_of(command: &Command) -> Format {
         | Command::Resume(_)
         | Command::Retire(_)
         | Command::Upgrade(_)
+        | Command::Completion(_)
         | Command::Build(_)
         | Command::Context
         | Command::Replay
@@ -281,7 +288,8 @@ fn into_command(verb: Option<Verb>) -> Command {
         | Verb::Test
         | Verb::Replay
         | Verb::Explore(_)
-        | Verb::Upgrade { .. }) => into_act_command(verb),
+        | Verb::Upgrade { .. }
+        | Verb::Completion { .. }) => into_act_command(verb),
     }
 }
 
@@ -296,27 +304,7 @@ fn into_act_command(verb: Verb) -> Command {
         Verb::Update => Command::InConfig(ConfigVerb::Update),
         Verb::Cases { .. } => cases_view::from_verb(verb).map_or(Command::Home, Command::Cases),
         Verb::Case { .. } => case_cmd(verb),
-        Verb::Show {
-            seat,
-            fields,
-            full,
-            no_pager,
-            json,
-        } => Command::Show(ShowArgs::Show {
-            seat,
-            fields,
-            mode: if full {
-                ShowMode::Full
-            } else {
-                ShowMode::Compact
-            },
-            pager: if no_pager {
-                PagerMode::Never
-            } else {
-                PagerMode::Auto
-            },
-            format: if json { Format::Json } else { Format::Text },
-        }),
+        Verb::Show { .. } => show_cmd(verb),
         Verb::Read { message, seat } => Command::Show(ShowArgs::Read { message, seat }),
         Verb::Answer(args) => Command::Answer(args.into_seat()),
         Verb::Send(args) => Command::Send(args),
@@ -327,10 +315,45 @@ fn into_act_command(verb: Verb) -> Command {
         Verb::Replay => Command::Replay,
         Verb::Explore(args) => Command::InConfig(ConfigVerb::Explore(args)),
         Verb::Upgrade { version } => Command::Upgrade(version),
+        Verb::Completion { shell } => Command::Completion(shell),
         Verb::Check { .. } | Verb::Host { .. } | Verb::Status { .. } | Verb::Query { .. } => {
             Command::Home
         }
     }
+}
+
+fn show_cmd(verb: Verb) -> Command {
+    let Verb::Show {
+        seat,
+        fields,
+        full,
+        no_pager,
+        watch,
+        json,
+    } = verb
+    else {
+        return Command::Home;
+    };
+    Command::Show(ShowArgs::Show {
+        seat,
+        fields,
+        mode: if full {
+            ShowMode::Full
+        } else {
+            ShowMode::Compact
+        },
+        pager: if no_pager || watch {
+            PagerMode::Never
+        } else {
+            PagerMode::Auto
+        },
+        watch: if watch {
+            WatchMode::Watch
+        } else {
+            WatchMode::Once
+        },
+        format: if json { Format::Json } else { Format::Text },
+    })
 }
 
 fn status_cmd(verb: Verb) -> Command {
@@ -338,6 +361,7 @@ fn status_cmd(verb: Verb) -> Command {
         all,
         since,
         check,
+        watch,
         json,
     } = verb
     else {
@@ -355,6 +379,11 @@ fn status_cmd(verb: Verb) -> Command {
         } else {
             CheckMode::Normal
         },
+        watch: if watch {
+            WatchMode::Watch
+        } else {
+            WatchMode::Once
+        },
         format: if json { Format::Json } else { Format::Text },
     })
 }
@@ -367,6 +396,7 @@ fn case_cmd(verb: Verb) -> Command {
         data,
         fields,
         no_pager,
+        watch,
         json,
     } = verb
     else {
@@ -381,10 +411,15 @@ fn case_cmd(verb: Verb) -> Command {
             (false, _, false) => CaseMode::Summary,
         },
         fields,
-        pager: if no_pager {
+        pager: if no_pager || watch {
             PagerMode::Never
         } else {
             PagerMode::Auto
+        },
+        watch: if watch {
+            WatchMode::Watch
+        } else {
+            WatchMode::Once
         },
         format: if json { Format::Json } else { Format::Text },
     })
@@ -439,6 +474,7 @@ fn dispatch<O: Write, E: Write>(
         Command::Resume(target) => print_line(resume_instance(target.as_deref(), cli_env), streams),
         Command::Retire(instance) => cmd_retire(&instance, cli_env, streams),
         Command::Upgrade(version) => cmd_upgrade(&version, cli_env, streams),
+        Command::Completion(shell) => cmd_completion(shell, streams.out),
         Command::Context => print_line(describe(cli_env), streams),
         Command::Answer(answer_cmd) => cmd_answer(&answer_cmd, cli_env, streams),
         Command::Send(send_args) => cmd_send(&send_args, cli_env, streams),
@@ -583,6 +619,7 @@ fn validate_instance_flag_target(command: &Command, instance: &str) -> Result<()
         | Command::Use(_)
         | Command::Retire(_)
         | Command::Upgrade(_)
+        | Command::Completion(_)
         | Command::Build(_) => Err(String::from(
             "-i/--instance is not supported with this verb",
         )),

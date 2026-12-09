@@ -134,7 +134,11 @@ impl Terminal {
             } else {
                 ColorChoice::Never
             },
-            links: if osc8 { Links::Osc8 } else { Links::Plain },
+            links: if tty && osc8 {
+                Links::Osc8
+            } else {
+                Links::Plain
+            },
             pager: read_env("TELAR_PAGER").or_else(|| read_env("PAGER")),
         }
     }

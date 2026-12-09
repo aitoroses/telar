@@ -13,6 +13,9 @@ use super::plugins::InstallationSource;
 use super::refusal::cli_refusal;
 use super::seat_identity::is_manual_holder;
 use super::show::{StuckDetail, stranded_map_with_detail};
+use super::watch::{
+    StateWatch, WatchFlow, WatchFrame, WatchMode, WatchTarget, open_watcher, run_loop, status_key,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use telar_core::case::{CasePhase, CaseProgress, Engine, OpenDebt, Refusal};
@@ -58,6 +61,7 @@ pub(super) struct StatusCmd {
     pub scope: StatusScope,
     pub since_raw: Option<String>,
     pub check: CheckMode,
+    pub watch: WatchMode,
     pub format: Format,
 }
 
@@ -109,6 +113,7 @@ pub(super) fn cmd_bare<O: Write, E: Write>(
                 scope: StatusScope::Single,
                 since_raw: None,
                 check: CheckMode::Normal,
+                watch: WatchMode::Once,
                 format: Format::Text,
             };
             cmd_status(&cmd, cli_env, streams)
@@ -132,6 +137,7 @@ pub(super) fn cmd_bare<O: Write, E: Write>(
                 scope: StatusScope::All,
                 since_raw: None,
                 check: CheckMode::Normal,
+                watch: WatchMode::Once,
                 format: Format::Text,
             };
             cmd_status(&cmd, cli_env, streams)
@@ -145,6 +151,9 @@ pub(super) fn cmd_status<O: Write, E: Write>(
     cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
+    if cmd.watch == WatchMode::Watch {
+        return watch_status(cmd, cli_env, streams);
+    }
     let now = now();
     let since_opt = match parse_since_opt(cmd.since_raw.as_deref(), now) {
         Ok(opt) => opt,
@@ -159,6 +168,61 @@ pub(super) fn cmd_status<O: Write, E: Write>(
         return Ok(ExitCode::from(1));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn watch_status<O: Write, E: Write>(
+    cmd: &StatusCmd,
+    cli_env: &CliEnv,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    if let Err(refusal) = parse_since_opt(cmd.since_raw.as_deref(), now()) {
+        return streams.refused(&refusal);
+    }
+    let entries = match resolve_entries(cmd.scope, cli_env) {
+        Ok(entries) => entries,
+        Err(refusal) => return streams.refused(&refusal),
+    };
+    let targets: Vec<WatchTarget<'_>> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            RegisteredEntry::Valid(reg) => Some(WatchTarget {
+                home: &reg.home,
+                state: StateWatch::TrailAndState,
+            }),
+            RegisteredEntry::Invalid { .. } => None,
+        })
+        .collect();
+    let watcher = match open_watcher(&targets) {
+        Ok(watcher) => watcher,
+        Err(refusal) => return streams.refused(&refusal),
+    };
+    run_loop(watcher, cmd.format, &cli_env.terminal, streams, |err| {
+        render_status_frame(cmd, cli_env, err)
+    })
+}
+
+fn render_status_frame<E: Write>(
+    cmd: &StatusCmd,
+    cli_env: &CliEnv,
+    err: &mut E,
+) -> io::Result<Result<WatchFrame, Refusal>> {
+    let now = now();
+    let since_opt = match parse_since_opt(cmd.since_raw.as_deref(), now) {
+        Ok(opt) => opt,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let doc = match build_status_doc((cmd.scope, cmd.check), since_opt, now, cli_env, err) {
+        Ok(doc) => doc,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let key = status_key(&doc)?;
+    let mut output = Vec::new();
+    emit_status(&doc, cmd.format, now, cli_env, &mut output)?;
+    Ok(Ok(WatchFrame {
+        key,
+        output,
+        flow: WatchFlow::Continue,
+    }))
 }
 
 fn parse_since_opt(raw: Option<&str>, now: TimestampMs) -> Result<Option<ParsedSince>, Refusal> {

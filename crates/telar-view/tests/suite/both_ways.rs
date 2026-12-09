@@ -22,7 +22,7 @@ mod tests {
         format_missing_need_scoped, show, status, story, view,
     };
     use telar_view::doc::{
-        CaseDoc, CaseStatusDoc, CasesDoc, CasesScope, ColumnRole, ScalarColumnRole,
+        CaseDoc, CaseStatusDoc, CasesDoc, CasesScope, ColumnRole, Link, ScalarColumnRole,
         ShowBriefFieldDoc, ShowDoc, ShowOptionalStepDoc, ShowWaitingDoc, StatusCheckDoc,
         StatusCheckErrorDoc, StatusDoc, StatusErrorDoc, StatusPinnedDoc, StatusRotatedDoc,
         StatusSeatKeyErrorDoc, StatusUnobservableDoc, StoryDoc, ViewArgMeta, ViewDoc, ViewMeta,
@@ -2781,5 +2781,124 @@ mod tests {
             );
             assert!(text.contains("waiting (do nothing; you will be woken)\n  c-000002  Waiting  waiting on check ci.green"), "{text}");
         }
+    }
+
+    fn sample_links() -> Vec<Link> {
+        vec![
+            Link {
+                check: String::from("github.pull"),
+                kind: String::from("pr"),
+                id: Some(String::from("#491")),
+                url: Some(String::from("https://github.com/aitoroses/telar/pull/491")),
+            },
+            Link {
+                check: String::from("ci.run"),
+                kind: String::from("run"),
+                id: None,
+                url: Some(String::from("https://example.com/runs/7")),
+            },
+            Link {
+                check: String::from("local"),
+                kind: String::from("note"),
+                id: Some(String::from("n-1")),
+                url: Some(String::from("file:///tmp/not-http")),
+            },
+        ]
+    }
+
+    #[test]
+    fn osc8_links_toggle_wraps_compact_labels_on_tty_and_prints_raw_urls_on_pipes() {
+        let (w, now) = world("checked");
+        let mut doc = case(&inputs(&w, "c-000001", now));
+        doc.links = sample_links();
+        let off_lay = Layout {
+            width: Some(120),
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let off_lines = render::case(&doc, &off_lay).unwrap();
+        both_ways(&doc, &off_lines, now).unwrap();
+        assert!(off_lines.iter().flatten().all(|s| s.link.is_none()));
+        let off_plain = render::plain(&off_lines);
+        assert!(off_plain.contains("https://github.com/aitoroses/telar/pull/491"));
+        let on_lay = Layout {
+            links: Toggle::On,
+            ..off_lay
+        };
+        let on_lines = render::case(&doc, &on_lay).unwrap();
+        let linked: Vec<(&str, &str)> = on_lines
+            .iter()
+            .flatten()
+            .filter_map(|s| Some((s.text.as_str(), s.link.as_deref()?)))
+            .collect();
+        assert_eq!(
+            linked,
+            vec![
+                ("#491", "https://github.com/aitoroses/telar/pull/491"),
+                ("https://example.com/runs/7", "https://example.com/runs/7"),
+            ]
+        );
+        assert!(
+            on_lines
+                .iter()
+                .flatten()
+                .filter(|s| s.source.as_deref() == Some("/case"))
+                .all(|s| s.link.is_none())
+        );
+    }
+
+    #[test]
+    fn view_link_column_wraps_http_urls_only_when_links_on() {
+        let (_, now) = world("checked");
+        let off_lay = Layout {
+            width: Some(120),
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let on_lay = Layout {
+            links: Toggle::On,
+            ..off_lay
+        };
+        let row = |id: &str, url: &str| json!({"id": id, "url": url}).as_object().unwrap().clone();
+        let vdoc = ViewDoc {
+            format: ViewDoc::FORMAT,
+            view: String::from("prs"),
+            args: BTreeMap::new(),
+            positional_args: Vec::new(),
+            limit: 50,
+            count: 2,
+            total: 2,
+            columns: BTreeMap::from([
+                (String::from("id"), ColumnRole::Scalar(ScalarColumnRole::Id)),
+                (
+                    String::from("url"),
+                    ColumnRole::Scalar(ScalarColumnRole::Link),
+                ),
+            ]),
+            show: vec![String::from("id"), String::from("url")],
+            rows: vec![
+                row("1", "https://github.com/aitoroses/telar/pull/491"),
+                row("2", "not-a-url"),
+            ],
+            empty: None,
+            next: Vec::new(),
+            skipped: Vec::new(),
+        };
+        let v_off = render::view(&vdoc, &off_lay);
+        verify_view_both_ways(&vdoc, &v_off, &off_lay).unwrap();
+        assert!(v_off.iter().flatten().all(|s| s.link.is_none()));
+        let v_on = render::view(&vdoc, &on_lay);
+        verify_view_both_ways(&vdoc, &v_on, &on_lay).unwrap();
+        let v_linked: Vec<&str> = v_on
+            .iter()
+            .flatten()
+            .filter_map(|s| s.link.as_deref())
+            .collect();
+        assert_eq!(
+            v_linked,
+            vec!["https://github.com/aitoroses/telar/pull/491"]
+        );
     }
 }

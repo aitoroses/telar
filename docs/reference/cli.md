@@ -92,7 +92,8 @@ telar resume alpha
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `TELAR_SEAT` | Unset (host view) | Acts as `<instance>/<seat>`. Limits cross-instance `status`, `check`, `query`, `pause`, and `resume` to active seats with `view: "all"` ([Multi-instance supervision, pause and resume](host.md#multi-instance-supervision-pause-and-resume)). |
-| `TELAR_PAGER`, `PAGER` | `less -FRX` | Pager command used by [`telar case`](#telar-case) `--story` and `--data` and by [`telar query`](#telar-query) when `--fields` includes a `text` column, when stdout is a TTY taller than the screen height (`--no-pager` bypasses it). |
+| `TELAR_HYPERLINKS` | Terminal detection | Controls OSC 8 clickable links on a TTY: `1` enables them, `0` disables them, and unset uses terminal hyperlink detection. Pipes never emit OSC 8 links regardless of `TELAR_HYPERLINKS` and always print full raw URLs; `NO_COLOR=1` strips color while keeping OSC 8 links on a TTY. |
+| `TELAR_PAGER`, `PAGER` | `less -FRX` | Pager command used by [`telar case`](#telar-case) `--story` and `--data`, [`telar show`](#telar-show) `--full`, and [`telar query`](#telar-query) when `--fields` includes a `text` column, when stdout is a TTY taller than the screen height (`--no-pager` or `--watch` bypasses it). |
 | `XDG_CONFIG_HOME` | `$HOME/.config` | Stores `telar/context.json` and per-instance `telar/<instance>/host.json`. |
 | `XDG_DATA_HOME` | `$HOME/.local/share` | Stores each instance's `telar/<instance>/trail.sqlite` ([Trail](trail.md)). |
 | `XDG_STATE_HOME` | `$HOME/.local/state` | Stores `telar/<instance>/host.lock`, `host.log`, `last-pass.json`, `last-error.json`, `check-errors.json`, `check-unobservable.json`, `seat-key-errors.json`, `seat-runners.json`, and granted roots. |
@@ -123,6 +124,14 @@ telar context
 ```
 
 Prints one JSON object naming the resolved `instance`, optional `seat`, resolution `rule` (`explicit`, `TELAR_SEAT`, `config`, `active`, or `only`; see [Instance resolution](#instance-resolution)), optional `configDir`, and `trail` path. Refuses with `NO_INSTANCE`, `INVALID_SEAT`, `INVALID_CONFIG`, `INVALID_CONTEXT`, `CONFIG_MISMATCH`, `SEAT_VIEW_REFUSED`, or `HOME_ERROR`. See [Trail](../learn/01-why-telar.md#trail) and [Seat](../learn/03-roles-seats-and-views.md#seat).
+
+### `telar completion`
+
+```sh
+telar completion <zsh|bash|fish>
+```
+
+Prints a dynamic shell completion script for `zsh`, `bash`, or `fish` (with no hidden completion subcommand). Source the script in your shell (`source <(telar completion zsh)`, `source <(telar completion bash)`, or `telar completion fish | source`) to complete verbs, flags, live case ids with titles, declared views with summaries, view arguments, comma-separated `--fields`, roles, seats, protocols, states, and registered instances. When no instance resolves, dynamic trail completions silently return empty. Does not accept `-i`/`--instance`. See [Drive telar](../quickstart/drive-telar.md#1-enable-shell-completion) and [Case](../learn/01-why-telar.md#case).
 
 ### `telar pause`
 
@@ -185,7 +194,7 @@ Runs one installation continuously or one pass with `--once`, after it registers
 ### `telar status`
 
 ```sh
-telar status [--all] [--since <dur|date>] [--check] [--json]
+telar status [--all] [--since <dur|date>] [--check] [--watch] [--json]
 ```
 
 Reads the trail read-only (loading no installation JS and writing no files) and renders the case-centred `telar.status/2` view ([schema](../design/telar.status.v2.schema.json)), both as text and with `--json`. With `--all`, it inspects every registered instance read-only. Seat and thread identifiers never appear in `telar status`; inspect one case with [`telar case <id>`](#telar-case) to see seat and thread details. See [Liveness in telar status](host.md#liveness-in-telar-status) for host liveness fields.
@@ -216,6 +225,7 @@ Each status document carries:
   - `waiting`: open cases where no role can act yet, each stating its exact missing need (`waiting on <case> (<state>)`, `waiting for slot <name> (<used>/<limit>)`, `waiting on check <id>`, `waiting on child <protocol>`, etc.).
 - `--since <dur|date>`: adds a `since` block counting cases `opened`, `closed`, and `cancelled` at or after the duration (`1h`, `7d`) or ISO-8601 date.
 - `--check`: populates per-instance health `checks` (`trail`, `host`, `stuck`, `unobservable`) and exits `1` when any case is stuck or any check fails (`0` when healthy).
+- `--watch`: watches each inspected instance's trail (including SQLite WAL updates) and local state directory with no polling loop, redrawing on a TTY or emitting one NDJSON line per change with `--json` (quiet when idle).
 - `next`: follow-up command (`telar case <id>`).
 
 Refuses with `STATUS_NEEDS_HOST` (single-instance under `TELAR_SEAT`), `SEAT_VIEW_REFUSED`, `INVALID_SINCE`, `NO_INSTANCE`, `NO_CONFIG`, or `HOME_ERROR`. See [Debt](../learn/03-roles-seats-and-views.md#debt), [Seat](../learn/03-roles-seats-and-views.md#seat), and [View](../learn/03-roles-seats-and-views.md#view).
@@ -223,7 +233,7 @@ Refuses with `STATUS_NEEDS_HOST` (single-instance under `TELAR_SEAT`), `SEAT_VIE
 ### `telar cases`
 
 ```sh
-telar cases [--closed | --all] [--since <dur|date>] [--protocol <p>] [--state <s>] [--waiting-on <role|seat|me>] [--under <case>] [--stuck] [--limit <n>] [--flat] [--match <words>] [--fields <a,b>] [--wide] [--json]
+telar cases [--closed | --all] [--since <dur|date>] [--protocol <p>] [--state <s>] [--waiting-on <role|seat|me>] [--under <case>] [--stuck] [--limit <n>] [--flat] [--match <words>] [--fields <a,b>] [--wide] [--watch] [--json]
 ```
 
 Replays the trail read-only and lists [cases](../learn/01-why-telar.md#case) as a tree or table, rendered from `telar.cases/1` ([schema](../design/telar.cases.v1.schema.json)). By default it shows open cases as a tree (newest roots first) with four columns (`CASE`, `STATE` with inline age, `WAITS ON`, `TITLE`) bounded to `--limit 50`. Under `TELAR_SEAT`, telar replays through the seat's view ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md)) so cases outside the view never appear and `--under` on an out-of-view case refuses with `NOT_FOUND`. When no instance resolves, telar lists every registered instance read-only with per-instance headers, qualified `<instance>/<case>` ids, and a diagnostic on stderr.
@@ -239,6 +249,7 @@ Replays the trail read-only and lists [cases](../learn/01-why-telar.md#case) as 
 - `--limit <n>`: cap shown rows (default `50`, `0` for unlimited) and print a counted overflow marker with the runnable command that shows all (keeping `-i <instance>` in single-instance mode).
 - `--fields <a,b>`: choose row or case-data columns for both text and JSON (`instance`, `case`, `protocol`, `state`, `phase`, `parent`, `depth`, `openedAt`, `stateSince`, `age`/`ageMs`, `waitingOn`, `title`, `cost`, or any declared/visible case data field key, validated before filtering).
 - `--wide`: disable terminal-width column drops (`COST`, `PROTOCOL`, `AGE`), title ellipsis truncation, and continuation wrapping of long escape commands (pipes never drop columns, truncate, or wrap).
+- `--watch`: watch the trail for changes and redraw on a TTY or emit one NDJSON line per change with `--json` (quiet when idle).
 - `--json`: print the full `telar.cases/1` JSON document (cost follows the same per-turn `readingsScope` rule as [`telar case`](#telar-case)). With `--fields <a,b>`, prints a projected `{"fields":[...],"rows":[...]}` object without `format` (see `$defs/projection` in the [schema](../design/telar.cases.v1.schema.json)).
 
 In tree mode, direct sibling groups of one protocol whose matched subtrees are all ended fold into one counted line with a runnable `telar cases [-i <instance>] --under <parent> --all` escape command. Empty results exit `0` with `No matching cases.` and no table header. Refuses with `UNKNOWN_PROTOCOL`, `UNKNOWN_STATE`, `UNKNOWN_WAITING_ON`, `UNKNOWN_FIELD`, `INVALID_SINCE`, `NOT_FOUND`, `AMBIGUOUS_CASE`, `NO_SEAT`, `NO_TRAIL`, `REPLAY_ERROR`, `NO_INSTANCE`, `NO_CONFIG`, `INVALID_SEAT`, or `SEAT_VIEW_REFUSED`.
@@ -246,7 +257,7 @@ In tree mode, direct sibling groups of one protocol whose matched subtrees are a
 ### `telar case`
 
 ```sh
-telar case <query...> [--story [--all]] [--data] [--fields <a,b>] [--no-pager] [--json]
+telar case <query...> [--story [--all]] [--data] [--fields <a,b>] [--no-pager] [--watch] [--json]
 ```
 
 Replays the trail read-only and prints one case: what it is, where it stands, what it waits on, its next steps and need statuses, its cost, the links its checks recorded, the time it spent in each state, the steps it took more than once, its children, its spec version and its data fields. `<query...>` accepts a case id (`c-000001`), a qualified id (`<instance>/c-000001`), or case-insensitive title words. When no instance resolves and `<query...>` is unqualified, telar searches every registered instance read-only without guessing; multiple matches refuse with `AMBIGUOUS_CASE` and exit `1`, and a qualifier that disagrees with `-i` refuses with exit `2`. Under `TELAR_SEAT`, telar replays through the seat's view ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md)) so cases outside the view read identically to absent cases.
@@ -269,7 +280,7 @@ fields       head
 - `waiting on` / `status`: each waiting [debt](../learn/03-roles-seats-and-views.md#debt) with its role, the seat that owes it (`unseated` when none does) and its shape. When no debt is open on an open case, `waiting on` names the exact missing need (`waiting on <case>`, `waiting on check <id>`, `waiting for slot <name> (<used>/<limit>)`, etc.). When a case is stuck, `telar case` prints `stuck on <role> (<seat>, thread <thread>): <reason>` (and `last reply` when present) — `telar case` is the sole home of seat and thread identifiers. Closed or cancelled cases show `none`.
 - `next steps`: each step leaving the current state with its target state, bound-block status, and each need's kind, detail and status (`met`, `pending`, `failed`, or `blocked`), or `none` when closed.
 - `cost`: USD sum only when every attributed `work-recorded` turn carries `readingsScope: "turn"`; turns of a case-keyed seat always count for that case, shared seats' turns count only when answering this case alone, and multi-case turns are reported as shared and never split.
-- `links`, only when there are any: the `evidence.refs` of each check's latest `check-observed` fact, as check, kind, id and URL.
+- `links`, only when there are any: the `evidence.refs` of each check's latest `check-observed` fact, as check, kind, id and URL. On a hyperlink-capable TTY (see `TELAR_HYPERLINKS`), HTTP(S) URLs wrap the compact label in OSC 8 (case ids are never links); on pipes or when disabled, full raw URLs print as plain text.
 - `time`: the state the case opened in, then each state a batch moved it to, in order, with how long it stayed. A state the case left within the same batch is not shown, and a step that keeps the case in its state adds no row. `+` marks the current state.
 - `repeated`, only when there are any: each step taken more than once, with its count, steps that keep the case in its state included.
 - `children`: case, protocol, state and the role of the first waiting debt of each child, or `none`.
@@ -280,6 +291,7 @@ fields       head
 - `--story`: prints `telar.story/1` ([schema](../design/telar.story.v1.schema.json)), folded to one event per batch with `HH:MM` UTC clock time, passed computed guards in brackets, first decision quoted at 80 characters, and seat updates hidden behind a counted marker. `--story --all` prints every fact on the case.
 - `--fields <a,b>`: selects top-level fields in both text and JSON, refusing unknown fields with `UNKNOWN_FIELD` and a suggestion.
 - `--no-pager`: bypasses the TTY pager (`$TELAR_PAGER`, then `$PAGER`, then `less -FRX`), which otherwise runs only for `--story` and `--data` when stdout is a TTY taller than the screen height.
+- `--watch`: watches the trail (never paging), redrawing on a TTY or emitting one NDJSON line per change with `--json`, and exits `0` once the case closes or cancels.
 
 Hashes and commit ids show their first 12 characters. Times show how long ago they were. `--json` prints the `telar.case/1` document ([schema](../design/telar.case.v1.schema.json)) or, with `--story`, `telar.story/1` ([schema](../design/telar.story.v1.schema.json)), where every value the text shows is whole: times are ISO-8601 UTC, durations are `durationMs`, and `titleSource` is `"declared"` or `"fallback"`.
 
@@ -313,7 +325,7 @@ Lists declared views (with no `<name>`), prints per-view help (`<name> --help`),
 ### `telar show`
 
 ```sh
-telar show [--seat <seat>] [--fields <a,b>] [--full] [--no-pager] [--json]
+telar show [--seat <seat>] [--fields <a,b>] [--full] [--no-pager] [--watch] [--json]
 ```
 
 Reads the trail read-only without marking messages read and renders the seat brief from `telar.show/2` ([schema](../design/telar.show.v2.schema.json)). By default it prints compact text grouped into `your turn` (each owed debt's declared brief `fields`, embedded `sections`, children, `answerFields`, and runnable `telar answer` / `--dry-run` commands, bounded to at most 8 KB per debt with `<head>… (<n> chars, telar case <id> --data)` truncation, plus `unread` messages with `telar read <id>`), `waiting (do nothing; you will be woken)` (open waiting cases for this seat with their exact missing need, capped to 10 lines by default, with stranded cases shown under `stuck` using a seat-scoped reason instead of instructing the seat to wait), and `you can also` (`optionalSteps`, capped to 10 lines by default). When nothing waits on the seat and no messages are unread, it prints `nothing waits on <role> <seat> in <instance>` (at most 1 KB), followed by any waiting cases or optional steps. The `digest` hashes owed debts and unread messages only, excluding `waiting` and `optionalSteps` so waiting cases and optional transitions never wake a seat. When no brief or display sections are declared on the seat's debts, `telar show` skips loading the installation JS runtime.
@@ -321,6 +333,7 @@ Reads the trail read-only without marking messages read and renders the seat bri
 - `--full`: include untruncated brief values, full role and case `guide` text, all visible `cases`, all `waiting` cases, and all `optionalSteps`. Paged on a TTY unless `--no-pager` is passed.
 - `--fields <a,b>`: select top-level `telar.show/2` fields in both text and JSON, refusing unknown fields with `UNKNOWN_FIELD` and a suggestion.
 - `--no-pager`: bypass the TTY pager under `--full`.
+- `--watch`: watch the trail (never paging) and re-emit only when `digest` changes; `telar show --watch --json` streams one NDJSON line per digest change as the seat change feed.
 - `--json`: print the `telar.show/2` JSON document ([schema](../design/telar.show.v2.schema.json)).
 
 Refuses with `NO_SEAT`, `UNKNOWN_SEAT`, `INVALID_SEAT`, `AMBIGUOUS_SEAT`, `SEAT_VIEW_REFUSED`, `UNKNOWN_FIELD`, or `NO_INSTANCE`. See [Seat](../learn/03-roles-seats-and-views.md#seat), [Debt](../learn/03-roles-seats-and-views.md#debt), and [View](../learn/03-roles-seats-and-views.md#view).
