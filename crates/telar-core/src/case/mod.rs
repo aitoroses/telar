@@ -14,3 +14,6 @@ pub use self::lib::{
     answer_instructions_for_variant, project_cases, replay_from_store, replay_from_store_with,
     replay_view_from_store_with,
 };
+pub use self::lib::{
+    ActiveProjectionHead, ActiveProjectionInputs, ProjectionHead, SeatProjection, WorldReducer,
+};

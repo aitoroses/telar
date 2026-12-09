@@ -107,6 +107,45 @@ pub(super) fn apply_open_t5a(
     Ok(())
 }
 
+pub(super) fn apply_open_projected(
+    table: &mut CaseTable,
+    (spec, at): (&CasesSpec, TimestampMs),
+    fact: &Fact,
+) -> Result<(), ReplayError> {
+    let Fact::CaseOpened {
+        case_id: id,
+        protocol: p,
+        parent: pa,
+        for_role: fr,
+        scope: sc,
+        data: d,
+        ..
+    } = fact
+    else {
+        return Ok(());
+    };
+    let proto = proto_for(spec, p)?;
+    let rules = open_rules(spec, proto, fact)?;
+    if let Some(prec) = pa.as_ref().and_then(|pid| table.cases.get_mut(pid)) {
+        prec.children.insert(id.clone());
+    }
+    let snap = CaseSnapshot {
+        id: id.clone(),
+        protocol: p.clone(),
+        spec_version: spec.cases_hash().clone(),
+        parent: pa.clone(),
+        for_role: fr.clone(),
+        scope: sc.clone(),
+        state: proto.start.clone(),
+        phase: CasePhase::Open,
+        visit: JsonInteger::ONE,
+        data: d.clone(),
+        cancel_reason: None,
+    };
+    insert_open(table, snap, proto, rules, at);
+    Ok(())
+}
+
 fn insert_open(
     table: &mut CaseTable,
     snapshot: CaseSnapshot,
@@ -131,6 +170,7 @@ fn insert_open(
     let mut rec = CaseRecord::new_open(snapshot, bounds, rules, lineage);
     rec.state_entered_order = table.state_seq;
     rec.state_entered_at = at;
+    rec.state_since = at;
     for (slot, states) in &proto.slots {
         if states.contains(&rec.snapshot.state) {
             rec.slot_visits.insert(slot.clone(), 1);

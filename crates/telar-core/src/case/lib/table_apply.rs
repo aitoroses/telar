@@ -208,6 +208,20 @@ impl WorldReducer {
     ) -> Result<(), ReplayError> {
         verify_table_batch_complete(&self.artifacts, &mut self.table, batch_id, seams)
     }
+
+    #[must_use]
+    pub fn batch_state_is_clear(&self) -> bool {
+        let Ok(bid) = BatchId::new("b-000001") else {
+            return false;
+        };
+        let t = &self.table;
+        verify_batch_pending_clear(t, &bid).is_ok()
+            && verify_batch_deliveries_settled(t, &bid).is_ok()
+            && t.batch_messages.is_empty()
+            && t.batch_entered.is_empty()
+            && t.batch_touched.is_empty()
+            && t.batch_checks.is_empty()
+    }
 }
 
 fn verify_batch_pending_clear(table: &CaseTable, batch_id: &BatchId) -> Result<(), ReplayError> {
@@ -271,10 +285,7 @@ pub(super) fn verify_table_batch_complete(
         verify_no_step_left(artifacts, table, (batch_id, id), &mut sel)?;
     }
     verify_batch_deliveries_settled(table, batch_id)?;
-    table.batch_messages.clear();
-    table.batch_entered.clear();
-    table.batch_touched.clear();
-    table.batch_checks.clear();
+    table.clear_batch_state();
     Ok(())
 }
 
@@ -815,21 +826,27 @@ fn apply_case_cancelled(
         return Err(inv(String::from("open children remain")));
     }
     check_pending_cancel_reason(table, case_id, reason)?;
-    table.pending_wait_clears.remove(case_id);
-    let Some(record) = table.cases.get_mut(case_id) else {
-        return Ok(());
-    };
-    record.snapshot.phase = CasePhase::Cancelled;
-    record.snapshot.cancel_reason = Some(reason.to_owned());
-    record.observations.clear();
-    record.pending_bound = None;
-    record.active_wait = None;
-    if let Some(pid) = record.snapshot.parent.clone() {
-        let proto = record.snapshot.protocol.clone();
+    if let Some((pid, proto)) = record_case_cancelled(table, case_id, reason) {
         queue_cancelled_child_ended(table, (case_id, pid, proto), cancel_owner);
     }
     queue_settled_waits(table);
     Ok(())
+}
+
+pub(super) fn record_case_cancelled(
+    t: &mut CaseTable,
+    c: &CaseId,
+    reason: &str,
+) -> Option<(CaseId, ProtocolName)> {
+    t.pending_wait_clears.remove(c);
+    let r = t.cases.get_mut(c)?;
+    (r.snapshot.phase, r.snapshot.cancel_reason) = (CasePhase::Cancelled, Some(reason.to_owned()));
+    r.observations.clear();
+    (r.pending_bound, r.active_wait) = (None, None);
+    r.snapshot
+        .parent
+        .clone()
+        .map(|pid| (pid, r.snapshot.protocol.clone()))
 }
 
 pub(super) fn require_pinned_case<'a>(

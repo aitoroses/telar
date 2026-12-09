@@ -20,9 +20,9 @@ use crate::protocol::{CaseId, CasesHash, CasesSpec, RoleName, ValidatorRegistry}
 use crate::seat::{Principal, SeatId, SeatRecord, SeatView};
 use crate::trail::{
     BatchId, Entry, ExtensionObservation, Fact, OpenOrigin, Seq, StepIndex, StoredEntry,
-    TrailError, TrailStore,
+    StoredSpecArtifact, TrailError, TrailStore,
 };
-use crate::world::{CheckEvaluator, NoEvaluators};
+use crate::world::{CheckEvaluator, NoEvaluators, TimestampMs};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,9 +44,14 @@ pub struct ReplayedWorld {
     awaited_checks: Vec<AwaitedCheck>,
     pending_actions: Vec<PendingAction>,
     active_waits: BTreeMap<CaseId, ActiveWait>,
+    case_state_since: BTreeMap<CaseId, TimestampMs>,
 }
 
 impl ReplayedWorld {
+    #[must_use]
+    pub fn case_state_since(&self, case_id: &CaseId) -> Option<TimestampMs> {
+        self.case_state_since.get(case_id).copied()
+    }
     #[must_use]
     pub const fn specs(&self) -> &BTreeMap<CasesHash, CasesSpec> {
         &self.specs
@@ -324,7 +329,7 @@ fn verify_batch_timestamp(batch: &[Entry]) -> Result<(), ReplayError> {
     Ok(())
 }
 
-fn build_replayed_world(
+pub(super) fn build_replayed_world(
     reducer: &WorldReducer,
     entries: Vec<Entry>,
     (validators, evaluators): Seams<'_>,
@@ -375,7 +380,13 @@ fn build_replayed_world(
         active_waits: collect_active_waits(reducer),
         extension_observations: reducer.extension_observations.clone(),
         entries,
+        case_state_since: state_since(reducer),
     }
+}
+
+fn state_since(r: &WorldReducer) -> BTreeMap<CaseId, TimestampMs> {
+    let f = |(c, rec): (&CaseId, &super::CaseRecord)| (c.clone(), rec.state_since);
+    r.table.cases.iter().map(f).collect()
 }
 
 fn collect_case_progress(
@@ -492,7 +503,15 @@ pub(super) fn load_replay_artifacts_with(
     known_specs: &[CasesSpec],
 ) -> Result<(), ReplayError> {
     reducer.rules.load(store)?;
-    for raw_artifact in store.read_spec_artifacts()? {
+    load_stored_spec_artifacts(reducer, store.read_spec_artifacts()?, known_specs)
+}
+
+pub(super) fn load_stored_spec_artifacts(
+    reducer: &mut WorldReducer,
+    raw_artifacts: Vec<StoredSpecArtifact>,
+    known_specs: &[CasesSpec],
+) -> Result<(), ReplayError> {
+    for raw_artifact in raw_artifacts {
         let checked = raw_artifact.check().map_err(|err| {
             if let TrailError::ArtifactHashMismatch { expected, actual } = err {
                 ReplayError::ArtifactHashMismatch { expected, actual }

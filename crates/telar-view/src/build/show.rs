@@ -15,7 +15,6 @@ use telar_core::protocol::{
     canonicalize_json, sha256_hex,
 };
 use telar_core::seat::{SeatId, SeatKey, SeatPhase, SeatRecord, SeatView};
-use telar_core::trail::{Entry, Fact};
 use telar_core::world::TimestampMs;
 
 const WHAT_MAX_CHARS: usize = 120;
@@ -263,11 +262,10 @@ fn build_debt_doc(
     let snap = inputs.world.cases().get(debt.case_id())?;
     let spec = inputs.world.spec(snap.spec_version());
     let case_id = snap.id().as_str().to_owned();
-    let state_since = iso(case_state_since(
-        inputs.world.entries(),
-        snap.id(),
-        inputs.now,
-    ));
+    let state_since = iso(inputs
+        .world
+        .case_state_since(snap.id())
+        .unwrap_or(inputs.now));
     let (title, _) = case_title(inputs.world, snap);
     let data = inputs
         .world
@@ -512,28 +510,6 @@ fn join_case_guide(g: &BriefCaseGuide) -> Option<String> {
         parts.push(format!("{}: {}", ct.shape, ct.guide));
     }
     (!parts.is_empty()).then(|| parts.join("\n"))
-}
-
-fn case_state_since(entries: &[Entry], case_id: &CaseId, fallback: TimestampMs) -> TimestampMs {
-    let mut since = None;
-    for entry in entries {
-        if let Fact::CaseOpened { case_id: cid, .. } = entry.fact() {
-            if cid == case_id {
-                since.get_or_insert_with(|| entry.at());
-            }
-        } else if let Fact::StepTaken {
-            case_id: cid,
-            from,
-            to,
-            ..
-        } = entry.fact()
-            && cid == case_id
-            && from != to
-        {
-            since = Some(entry.at());
-        }
-    }
-    since.unwrap_or(fallback)
 }
 
 fn compute_show_digest(seat_id: &SeatId, debts: &[OpenDebt], unread: &[ShowMessageDoc]) -> String {

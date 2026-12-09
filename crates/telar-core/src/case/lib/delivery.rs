@@ -351,10 +351,14 @@ pub(super) fn apply_delivery_fact(
     at: TimestampMs,
     fact: &Fact,
 ) -> Result<(), ReplayError> {
-    let Some((case_id, message, seat_id, attempt, expected_verdict)) = extract_delivery_parts(fact)
-    else {
-        return Ok(());
-    };
+    apply_delivery_inner(table, Some(spec), at, fact)
+}
+
+fn verify_pending_delivery(
+    table: &mut CaseTable,
+    spec: &CasesSpec,
+    (case_id, message, seat_id, attempt, expected_verdict): DeliveryParts<'_>,
+) -> Result<(), ReplayError> {
     let expected = table.pending_deliveries.pop_front().ok_or_else(|| {
         inv_del(
             case_id.as_str(),
@@ -374,7 +378,21 @@ pub(super) fn apply_delivery_fact(
             ),
         ));
     }
-    verify_hook_match(table, spec, &expected, &expected_verdict)?;
+    verify_hook_match(table, spec, &expected, &expected_verdict)
+}
+
+pub(super) fn apply_delivery_inner(
+    table: &mut CaseTable,
+    spec: Option<&CasesSpec>,
+    at: TimestampMs,
+    fact: &Fact,
+) -> Result<(), ReplayError> {
+    let Some(parts @ (case_id, message, seat_id, _, _)) = extract_delivery_parts(fact) else {
+        return Ok(());
+    };
+    if let Some(spec) = spec {
+        verify_pending_delivery(table, spec, parts)?;
+    }
     record_withholding(table, fact);
     if let Some(rec) = table.cases.get_mut(case_id)
         && let Some(msg) = rec.messages.iter_mut().find(|m| &m.fact_id == message)

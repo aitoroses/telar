@@ -20,6 +20,7 @@ mod next_steps;
 mod optional_steps;
 mod progress;
 mod project;
+mod projection;
 mod queries;
 mod read;
 mod reducer;
@@ -51,6 +52,9 @@ pub use self::next_steps::{NeedStatus, NextNeed, NextStep};
 pub use self::optional_steps::OptionalStep;
 pub use self::progress::{CaseProgress, MissingNeed, UnreadCaseMessage};
 pub use self::project::{ProjectedCase, project_cases};
+pub use self::projection::{
+    ActiveProjectionHead, ActiveProjectionInputs, ProjectionHead, SeatProjection,
+};
 pub use self::queries::{
     AnswerNeed, DebtReason, DebtSubject, MessageMove, OpenDebt, OpenReceipt, ReceiptKind,
 };
@@ -558,6 +562,7 @@ pub(super) struct CaseRecord {
     pub active_wait: Option<ActiveWait>,
     pub state_entered_order: u64,
     pub state_entered_at: TimestampMs,
+    pub state_since: TimestampMs,
     pub slot_visits: BTreeMap<SlotName, u64>,
 }
 
@@ -619,6 +624,7 @@ impl CaseRecord {
             active_wait: None,
             state_entered_order: 0,
             state_entered_at: TimestampMs::new(0),
+            state_since: TimestampMs::new(0),
             slot_visits: BTreeMap::new(),
         }
     }
@@ -704,10 +710,27 @@ impl CaseTable {
             rule_version: RuleVersion::CURRENT,
         }
     }
+
+    pub(super) fn clear_batch_state(&mut self) {
+        self.batch_answers.clear();
+        self.batch_authorizations.clear();
+        self.batch_messages.clear();
+        self.pending_effects.clear();
+        self.pending_aborts.clear();
+        self.pending_withdraws.clear();
+        self.pending_wait_clears.clear();
+        self.pending_wait_replace.clear();
+        self.pending_child_ended.clear();
+        self.pending_deliveries.clear();
+        self.pending_hook_observation = None;
+        self.batch_entered.clear();
+        self.batch_touched.clear();
+        self.batch_checks.clear();
+    }
 }
 
 #[derive(Debug, Clone, Default)]
-pub(super) struct WorldReducer {
+pub struct WorldReducer {
     artifacts: BTreeMap<CasesHash, CasesSpec>,
     table: CaseTable,
     extension_observations: BTreeMap<StepIndex, ExtensionObservation>,

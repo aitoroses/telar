@@ -1,4 +1,5 @@
 mod local;
+mod projection;
 mod view;
 
 pub use self::local::{StoredNoticeReply, StuckNoticeReplyStore};
@@ -11,6 +12,7 @@ use rusqlite::types::{Type, Value as SqlValue, ValueRef};
 use rusqlite::{Error as RusqliteError, Row, ToSql, params};
 use serde_json::{Map, Number, Value};
 use std::collections::BTreeSet;
+use telar_core::case::ActiveProjectionInputs;
 use telar_core::protocol::{
     CaseId, CasesHash, JsonInteger, RulesSpec, parse_exact_json, sha256_hex,
 };
@@ -137,6 +139,22 @@ impl SqliteTrailStore {
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let db = GrantedSqlite::open_in_memory().map_err(|err| map_files_err(&err))?;
         Self::open_granted(db)
+    }
+
+    pub fn read_active_projection(
+        &self,
+        target_seat: Option<&str>,
+    ) -> Result<ActiveProjectionInputs, StoreError> {
+        self.read_active_projection_between(target_seat, |_| {})
+    }
+
+    #[doc(hidden)]
+    pub fn read_active_projection_between(
+        &self,
+        target_seat: Option<&str>,
+        on_stage: impl FnMut(u8),
+    ) -> Result<ActiveProjectionInputs, StoreError> {
+        projection::read_active_projection_between(self, target_seat, on_stage)
     }
 
     pub fn read_case(&self, case: &CaseId) -> Result<Vec<StoredEntry>, StoreError> {
