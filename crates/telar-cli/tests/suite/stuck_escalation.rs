@@ -120,12 +120,13 @@ mod tests {
     }
 
     const INST: &str = concat!(
-        "import { answer, check, contract, defineClass, defineInstallation, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "import { ack, answer, check, contract, defineClass, defineInstallation, defineRunner, emit, fields, guide, installation, message, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
         "const w = role(\"worker\", { view: \"all\" });\n",
         "const c = role(\"chief\", { view: \"all\" });\n",
         "const ops = defineClass(\"ops\", { authorized: [w, c] });\n",
         "const empty = contract(\"empty\", {});\n",
         "const gate = check(\"gate.done\", { input: empty });\n",
+        "const ping = message(\"ping\", { payload: empty, template: () => guide`ping`, ack: ack.none() });\n",
         "const work = protocol(\"work\", {\n",
         "  data: fields({ title: t.string({ nonEmpty: true }) }),\n",
         "  states: [\"open\", \"waiting\", \"done\"],\n",
@@ -142,6 +143,13 @@ mod tests {
         "  start: \"open\",\n",
         "  final: [\"done\"],\n",
         "  steps: [step(\"close\", { from: \"open\", to: \"done\", needs: [answer(c, empty)], optional: true })],\n",
+        "});\n",
+        "const closemsg = protocol(\"closemsg\", {\n",
+        "  data: fields({ title: t.string({ nonEmpty: true }) }),\n",
+        "  states: [\"open\", \"done\"],\n",
+        "  start: \"open\",\n",
+        "  final: [\"done\"],\n",
+        "  steps: [step(\"notify\", { from: \"open\", to: \"done\", needs: [answer(c, empty)], then: [emit(ping, { to: w, payload: {} })] })],\n",
         "});\n",
         "const schema: StandardSchema<Record<string, never>> = { \"~standard\": { version: 1, vendor: \"acme\", validate: () => ({ value: {} }) } };\n",
         "const fake = defineRunner({\n",
@@ -169,9 +177,10 @@ mod tests {
         "    roles: [w, c],\n",
         "    classes: [ops],\n",
         "    root: work,\n",
-        "    protocols: [work, desk],\n",
+        "    protocols: [work, desk, closemsg],\n",
         "    checks: [gate],\n",
-        "    roster: { seating: {}, caps: {}, bindings: { chief: { by: \"all\" } }, grants: { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }] } } },\n",
+        "    messages: [ping],\n",
+        "    roster: { seating: {}, caps: {}, bindings: { worker: { by: \"all\" }, chief: { by: \"all\" } }, grants: { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }] } } },\n",
         "  }),\n",
         "});\n",
         "export const { declare, call } = acme;\n",
@@ -211,7 +220,12 @@ mod tests {
         write_exec(&world.bin.join("fake-agent"), &script);
     }
 
-    fn setup_world_cases(tag: &str, seating_extra: &str, initial_cases: &str) -> StuckWorld {
+    fn setup_world_full(
+        tag: &str,
+        config_extra: &str,
+        seating_extra: &str,
+        initial_cases: &str,
+    ) -> StuckWorld {
         let world = StuckWorld::new(tag);
         write_fake_agent(&world);
         fs::write(world.dir.join("installation.ts"), INST).unwrap();
@@ -221,11 +235,15 @@ mod tests {
             .assert()
             .code(0);
         let cfg = format!(
-            "import {{ acme as installation }} from \"./installation.ts\";\nexport default {{ ...installation.config({{ name: \"acme\", seating: {{ runner: \"acme/runner/fake/1\", {seating_extra} roles: {{ worker: {{ manual: false }}, chief: {{ manual: false }} }} }} }}), initialCases: [{initial_cases}] }};\n"
+            "import {{ acme as installation }} from \"./installation.ts\";\nexport default {{ ...installation.config({{ name: \"acme\", {config_extra} seating: {{ runner: \"acme/runner/fake/1\", {seating_extra} roles: {{ worker: {{ manual: false }}, chief: {{ manual: false }} }} }} }}), initialCases: [{initial_cases}] }};\n"
         );
         fs::write(world.dir.join("telar.config.ts"), cfg).unwrap();
         fs::write(&world.mode, "working").unwrap();
         world
+    }
+
+    fn setup_world_cases(tag: &str, seating_extra: &str, initial_cases: &str) -> StuckWorld {
+        setup_world_full(tag, "", seating_extra, initial_cases)
     }
 
     fn setup_world(tag: &str, seating_extra: &str) -> StuckWorld {
@@ -250,11 +268,7 @@ mod tests {
 
     #[test]
     fn on_stuck_role_receives_one_notice_with_last_reply_and_clears_on_recovery() {
-        let world = setup_world_cases(
-            "on-stuck-role-deliver",
-            r#"onStuckRole: "chief","#,
-            r#"{ kind: "open", protocol: "desk", data: { title: "Chief desk" } }, { kind: "open", protocol: "work", data: { title: "Ship P3" } }"#,
-        );
+        let world = setup_world("on-stuck-role-deliver", r#"onStuckRole: "chief","#);
         assert_eq!(world.host_once_stderr(), "");
 
         fs::write(&world.mode, "idle").unwrap();
@@ -262,25 +276,29 @@ mod tests {
         let stderr = world.host_once_stderr();
         assert!(
             stderr.contains(
-                "STUCK_NOTICE target=role:chief seat=s-000002 role=worker cases=c-000002"
+                "STUCK_NOTICE target=role:chief seat=s-000001 role=worker cases=c-000001"
             ),
             "{stderr}"
         );
         assert!(!world.log_text().contains("chief ==="));
-        let show = world.seat_show_json("s-000001");
+        assert!(!world.trail_contains("blocked on missing token"));
+        let show = world.seat_show_json("s-000002");
         let msgs = show["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 1, "{show}");
         assert_eq!(msgs[0]["kind"], json!("stuck-notice"));
         assert_eq!(msgs[0]["read"], json!(false));
         let msg_id = msgs[0]["message"].as_str().unwrap().to_owned();
         let rendered = msgs[0]["text"].as_str().unwrap();
-        assert!(rendered.contains("c-000002"), "{rendered}");
-        assert!(rendered.contains("blocked on missing token"), "{rendered}");
+        assert!(rendered.contains("c-000001"), "{rendered}");
+        assert!(!rendered.contains("blocked on missing token"), "{rendered}");
 
         assert_eq!(world.host_once_stderr(), "");
         let log = world.log_text();
-        assert!(log.contains("wake-new s-000001 chief"), "{log}");
-        assert!(log.contains("blocked on missing token"), "{log}");
+        assert!(log.contains("wake-new s-000002 chief"), "{log}");
+        assert!(
+            log.contains("Last reply: blocked on missing token"),
+            "{log}"
+        );
         assert_eq!(
             log.lines()
                 .filter(|line| line.contains("chief ==="))
@@ -290,14 +308,53 @@ mod tests {
 
         world
             .telar()
-            .env("TELAR_SEAT", "acme/s-000001")
+            .env("TELAR_SEAT", "acme/s-000002")
             .args(["read", &msg_id])
             .assert()
             .code(0);
         world.telar().args(["replay"]).assert().code(0);
-        world.answer_empty("s-000002", "c-000002");
+        world.answer_empty("s-000001", "c-000001");
         assert_eq!(world.host_once_stderr(), "");
         assert_eq!(world.stuck_notices(), json!({}));
+    }
+
+    #[test]
+    fn on_stuck_role_skips_closed_first_case_and_delivers_on_open_second_case() {
+        let world = setup_world_cases(
+            "on-stuck-role-closed-first",
+            r#"onStuckRole: "chief","#,
+            r#"{ kind: "open", protocol: "closemsg", data: { title: "Close first" } }, { kind: "open", protocol: "work", data: { title: "Open second" } }"#,
+        );
+        assert_eq!(world.host_once_stderr(), "");
+        world.answer_empty("s-000001", "c-000001");
+        fs::write(&world.mode, "idle").unwrap();
+        fs::write(&world.reply, "stuck across two cases").unwrap();
+        assert_eq!(world.host_once_stderr(), "");
+
+        let p3 = world.host_once_stderr();
+        assert!(
+            p3.contains(
+                "STUCK_NOTICE target=role:chief seat=s-000002 role=worker cases=c-000001,c-000002"
+            ),
+            "{p3}"
+        );
+        assert!(!world.trail_contains("stuck across two cases"));
+        let show = world.seat_show_json("s-000001");
+        let notice_msg = show["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["kind"] == json!("stuck-notice"))
+            .unwrap();
+        assert_eq!(notice_msg["case"], json!("c-000002"));
+
+        assert_eq!(world.host_once_stderr(), "");
+        assert!(
+            world
+                .log_text()
+                .contains("Last reply: stuck across two cases")
+        );
+        world.telar().args(["replay"]).assert().code(0);
     }
 
     #[test]

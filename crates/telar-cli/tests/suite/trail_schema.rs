@@ -5,11 +5,15 @@ mod tests {
     use std::collections::BTreeSet;
     use std::fs;
     use std::path::Path;
+    use telar_core::case::{Engine, RecordNoticeRequest};
     use telar_core::protocol::{
-        PatternMatcher, Sha256Hex, parse_exact_json, validate_json_schema_with_patterns,
+        DataMap, ExactJson, InstallationSpec, MessageKindName, PatternMatcher, ProtocolName,
+        RoleName, Sha256Hex, ValidatorRegistry, parse_exact_json,
+        validate_json_schema_with_patterns,
     };
-    use telar_core::trail::Fact;
-    use telar_core::world::TimestampMs;
+    use telar_core::seat::SeatKey;
+    use telar_core::trail::{Fact, MemoryTrailStore, TrailStore};
+    use telar_core::world::{ManualClock, NoEvaluators, TimestampMs};
     use telar_scratch::scratch;
 
     const SCHEMA: &str = include_str!("../../../../docs/design/telar.trail.v1.schema.json");
@@ -313,5 +317,99 @@ export function call(frame) {{
             codec,
             "parser failed to detect a drifted fact kind row"
         );
+    }
+
+    fn system_notice_fact_rows(store: &MemoryTrailStore) -> Vec<Value> {
+        store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .map(|e| {
+                json!({
+                    "seq": e.seq.unwrap(),
+                    "batch_id": e.batch_id,
+                    "id": e.id,
+                    "at_ms": e.at_ms,
+                    "kind": e.kind,
+                    "case_id": e.case_id,
+                    "spec_version": e.spec_version,
+                    "source": e.provenance.source,
+                    "ref": e.provenance.r#ref,
+                    "method": e.provenance.method,
+                    "payload": e.payload.to_value(),
+                })
+            })
+            .collect()
+    }
+
+    fn build_system_notice_trail() -> Value {
+        let raw_spec = json!({
+            "format": "telar.spec/1", "name": "acme",
+            "roles": { "worker": { "view": "all" }, "chief": { "view": "all" } },
+            "classes": { "ops": { "authorizedRoles": ["worker", "chief"], "requires": [], "admitsImpossible": false } },
+            "schemas": { "empty": { "kind": "struct", "fields": {} } },
+            "checks": {}, "actions": {}, "messages": {},
+            "protocols": { "work": { "data": "empty", "states": ["open", "done"], "start": "open", "final": ["done"], "children": [], "steps": [{ "name": "finish", "from": "open", "to": "done", "needs": [{ "kind": "answer", "roles": ["worker"], "shape": "empty" }], "then": [] }] } },
+            "root": "work",
+            "roster": { "seating": {}, "caps": {}, "bindings": { "chief": { "by": "all" } }, "grants": {} }
+        });
+        let spec = InstallationSpec::from_json(&raw_spec.to_string()).unwrap();
+        let cases_hash = spec.cases().cases_hash().as_str().to_owned();
+        let clock = ManualClock::new(TimestampMs::new(1_700_000_000_000));
+        let mut engine = Engine::new(
+            spec,
+            MemoryTrailStore::new(),
+            clock,
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
+        )
+        .unwrap();
+        let opened = engine
+            .open_case(&ProtocolName::new("work").unwrap(), DataMap::new())
+            .unwrap();
+        engine
+            .bind_seat(RoleName::new("chief").unwrap(), SeatKey::All)
+            .unwrap();
+        engine
+            .record_notice(RecordNoticeRequest {
+                case_id: opened.case_id,
+                to_role: RoleName::new("chief").unwrap(),
+                message_kind: MessageKindName::new("stuck-notice").unwrap(),
+                payload: DataMap::from([(
+                    String::from("seat"),
+                    ExactJson::String(String::from("s-000001")),
+                )]),
+                rendered: String::from("telar stuck notice: case c-000001"),
+            })
+            .unwrap();
+        json!({
+            "facts": system_notice_fact_rows(engine.store()),
+            "spec_artifacts": [{
+                "cases_hash": cases_hash,
+                "canonical_json": "{}",
+                "stored_at_ms": 1_700_000_000_000_i64
+            }],
+            "rules_artifacts": []
+        })
+    }
+
+    #[test]
+    fn system_origin_notice_fact_validates_against_telar_trail_v1() {
+        let mut trail = build_system_notice_trail();
+        assert!(trail["facts"].as_array().unwrap().iter().any(|f| {
+            f["kind"] == json!("message-recorded")
+                && f["payload"]["origin"] == json!({"kind": "system"})
+        }));
+        let errors = validate(&trail);
+        assert!(errors.is_empty(), "system origin rejected: {errors:?}");
+
+        let msg = trail["facts"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|f| f["kind"] == json!("message-recorded"))
+            .unwrap();
+        msg["payload"]["origin"] = json!({ "kind": "system", "from_seat": "s-000001" });
+        assert_ne!(validate(&trail), Vec::<String>::new());
     }
 }

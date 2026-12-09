@@ -12,6 +12,7 @@ mod guides_and_briefs;
 mod jcs_vectors;
 mod json_schema;
 mod memory_trail;
+mod notice;
 mod open_rule_versions;
 mod parent_need;
 mod progress;

@@ -110,16 +110,12 @@ pub fn stuck_notice_rendered(notice: &StuckNotice) -> String {
     } else {
         notice.cases.join(", ")
     };
-    let mut lines = vec![format!(
+    format!(
         "telar stuck notice: case {cases} ({} on {}) is stuck: {}.",
         notice.role,
         notice.seat,
         notice.reason.summary()
-    )];
-    if let Some(reply) = &notice.last_reply {
-        lines.push(format!("Last reply: {reply}"));
-    }
-    lines.join("\n")
+    )
 }
 
 #[cfg(test)]

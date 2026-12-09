@@ -572,6 +572,10 @@ impl InstallationHome {
         Ok(())
     }
 
+    pub(super) fn read_stuck_notices(&self) -> Result<BTreeMap<String, StuckNotice>, String> {
+        self.read_state_map("stuck-notices.json")
+    }
+
     pub(super) fn record_stuck_notice(&self, notice: &StuckNotice) -> Result<(), String> {
         let mut map: BTreeMap<String, StuckNotice> = self.read_state_map("stuck-notices.json")?;
         map.insert(notice.seat.clone(), notice.clone());
