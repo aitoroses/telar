@@ -113,7 +113,7 @@ Runs each case in `fixture.cases` twice and also probes `action.run` with ungran
 
 - **Parameters**: `action` — `RunnableAction` to test; `fixture` — [`ActionFixture`](#actionfixture) supplying input cases, optional powers, and expected refusal codes.
 - **Returns**: `ContractViolation[]` (empty on pass).
-- **Rules checked**: `id` (`<namespace>/action/<name>/<v>`), `outcome` (no bare errors without an `UPPER_SNAKE` `code`, output round-trips through JSON, outcome matches expected `code` or success), `repeat` (second call produces the same outcome kind), and `grant` (touching ungranted process, files, or network powers ends in `GRANT_REFUSED`).
+- **Rules checked**: `id` (`<namespace>/action/<name>/<v>`), `outcome` (no bare errors without an `UPPER_SNAKE` `code`, output round-trips through JSON, outcome matches expected `code` or success), `repeat` (second call produces the same outcome kind), and `grant` (touching ungranted process, files, network, or read powers ends in `GRANT_REFUSED`).
 
 See [Actions](actions.md) and [Action](../learn/02-protocols-and-needs.md#action).
 

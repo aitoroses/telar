@@ -22,15 +22,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use telar_core::case::{
     AwaitedCheck, BriefCaseGuide, BriefCaseSummary, BriefCondition, BriefDebt, BriefFileRef,
-    BriefGuideSet, BriefParentOrder, BriefStep, BriefYou, CaseDoc, CasePhase, CaseSnapshot,
-    DebtReason, DebtSubject, Engine, OpenDebt, ReadScope, ReceiptKind, Refusal, SeatBrief,
-    SeatDelivery, SeatDoc, SeatMessage,
+    BriefGuideSet, BriefParentOrder, BriefStep, BriefYou, CaseDoc, CasePhase, CaseSnapshot, Engine,
+    OpenDebt, ReadScope, ReceiptKind, Refusal, SeatBrief, SeatDelivery, SeatDoc, SeatMessage,
 };
-use telar_core::protocol::{BriefPiece, CaseId, FactId, LabelValue, data_map_to_value};
+use telar_core::protocol::{BriefPiece, CaseId, FactId, data_map_to_value};
 use telar_core::seat::{Principal, SeatId, SeatKey, SeatPhase};
 use telar_core::world::{ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
 use telar_scenario::explore::stranded_cases;
+use telar_scenario::runner::{case_doc_value, debt_value};
 use telar_std::host::{ToldRecord, holder_rotations};
 use telar_store::sqlite::SqliteTrailStore;
 
@@ -170,39 +170,6 @@ fn record_read(
     ))
 }
 
-pub(super) fn debt_value(debt: &OpenDebt) -> Value {
-    let mut value = json!({
-        "case": debt.case_id().as_str(),
-        "role": debt.role().as_str(),
-        "shape": debt.shape().as_str(),
-        "variants": debt.variants(),
-        "waiting": debt.is_waiting(),
-    });
-    let message = match debt.subject() {
-        DebtSubject::Message(id) => Some(("message", json!(id.as_str()))),
-        DebtSubject::State => None,
-    };
-    let bound = (debt.reason())
-        .map(|DebtReason::BoundReached { step, .. }| ("boundReached", json!(step.as_str())));
-    let label = debt.seat_label().map(|label| {
-        let values: Vec<&str> = label.values().iter().map(LabelValue::as_str).collect();
-        (
-            "seatLabel",
-            json!({"key": label.key().as_str(), "values": values}),
-        )
-    });
-    if let Some(map) = value.as_object_mut() {
-        map.extend(
-            message
-                .into_iter()
-                .chain(bound)
-                .chain(label)
-                .map(|(k, v)| (k.to_owned(), v)),
-        );
-    }
-    value
-}
-
 fn binding_value(binding: &SeatKey) -> Value {
     match binding {
         SeatKey::Case { case_id } => json!({"kind": "case", "case": case_id.as_str()}),
@@ -232,18 +199,6 @@ pub(super) fn seat_doc_value(seat: &SeatDoc) -> Value {
         "binding": binding_value(&seat.binding),
         "labels": labels,
         "phase": phase,
-    })
-}
-
-pub(super) fn case_doc_value(case: &CaseDoc) -> Value {
-    json!({
-        "id": case.id.as_str(),
-        "protocol": case.protocol.as_str(),
-        "parent": case.parent.as_ref().map(CaseId::as_str),
-        "scope": case.scope,
-        "state": case.state.as_str(),
-        "phase": case.phase.as_str(),
-        "data": data_map_to_value(&case.data),
     })
 }
 

@@ -1,5 +1,6 @@
 use super::network_bridge::GrantedJsNetworkBridge;
 use super::process_stub::StubProcess;
+use super::read_bridge::GrantedReadBridge;
 use super::sdk::sdk_js_modules;
 use std::collections::BTreeSet;
 use std::panic::AssertUnwindSafe;
@@ -13,7 +14,7 @@ use telar_js::plugin::{
 use telar_powers::process::{CallDeadline, ProcessError};
 use telar_scenario::loader::{NetworkStub, ProcessStub};
 use telar_scenario::plugin::{
-    PluginError, PluginTransport, StdioFrame, TransportFactory, decode_wire_frame,
+    CallReadView, PluginError, PluginTransport, StdioFrame, TransportFactory, decode_wire_frame,
     encode_wire_frame,
 };
 use telar_std::host::{GrantedProcess, NamedBridge, WorldProcess, WorldRoots, exchange_granted};
@@ -59,6 +60,7 @@ const SCENARIO_ARTIFACTS_DIR: &str = "/scenario/share/artifacts";
 struct WorldBridges {
     process: Option<Arc<GrantedProcess<StubProcess>>>,
     network: Option<Arc<GrantedJsNetworkBridge>>,
+    read: Option<Arc<GrantedReadBridge>>,
 }
 
 impl WorldBridges {
@@ -82,6 +84,7 @@ impl WorldBridges {
                     stubs.network.clone(),
                 ))
             }),
+            read: Some(Arc::new(GrantedReadBridge::new_scenario(roster.clone()))),
         }
     }
 
@@ -92,6 +95,9 @@ impl WorldBridges {
         }
         if let Some(network) = &self.network {
             named.push(("world.network", network.as_ref()));
+        }
+        if let Some(read) = &self.read {
+            named.push(("world.read", read.as_ref()));
         }
         named
     }
@@ -107,7 +113,10 @@ impl WorldBridges {
                 let bridge: Arc<dyn JsNetworkBridge> = network;
                 bridge
             }),
-            read: None,
+            read: self.read.clone().map(|read| {
+                let bridge: Arc<dyn JsReadBridge> = read;
+                bridge
+            }),
         }
     }
 }
@@ -220,11 +229,18 @@ impl PluginTransport for JsTransport {
             false,
         ) = (call, named.is_empty())
         else {
-            return self.exchange_line(call, deadline);
+            let reply = self.exchange_line(call, deadline);
+            if let Some(read) = &world.read {
+                read.clear_call();
+            }
+            return reply;
         };
         let granted = exchange_granted(&named, point, args.clone(), |_| {
             self.exchange_line(call, deadline)
         });
+        if let Some(read) = &world.read {
+            read.clear_call();
+        }
         let refused = match &granted.reply {
             Ok(StdioFrame::Error { code, message, .. }) => granted
                 .refusal_for(code, message)
@@ -245,6 +261,12 @@ impl PluginTransport for JsTransport {
 
     fn refused_by(&self) -> Option<&'static str> {
         self.refused_by
+    }
+
+    fn set_read_view(&mut self, view: Option<CallReadView>) {
+        if let Some(read) = &self.world.0.read {
+            read.set_call_view(view);
+        }
     }
 }
 

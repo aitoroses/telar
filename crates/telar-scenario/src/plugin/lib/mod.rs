@@ -7,7 +7,9 @@ pub use self::codec::{
     OpenDecl, StdioFrame, decode_wire_frame, encode_wire_frame, stdio_schema_value,
 };
 pub use self::send_hook::StdioSendGate;
-pub use self::transport::{PluginSource, PluginTransport, StdioTransport, TransportFactory};
+pub use self::transport::{
+    CallReadView, PluginSource, PluginTransport, StdioTransport, TransportFactory,
+};
 
 use core::fmt;
 use core::time::Duration;
@@ -693,7 +695,24 @@ impl PluginHost {
         Ok((active.id().to_owned(), reply))
     }
 
+    pub fn fills_world_point(&mut self, point: &str) -> Result<bool, PluginError> {
+        match self.find_world_filler(point) {
+            Ok(_) => Ok(true),
+            Err(PluginError::UnregisteredPoint { .. }) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     pub fn call_world(&mut self, point: &str, args: Value) -> Result<Value, PluginError> {
+        self.call_world_with_view(point, args, None)
+    }
+
+    pub fn call_world_with_view(
+        &mut self,
+        point: &str,
+        args: Value,
+        view: Option<CallReadView>,
+    ) -> Result<Value, PluginError> {
         let ns = self.find_world_filler(point)?;
         let call_timeout = self.call_timeout;
         let plugin = self
@@ -711,29 +730,12 @@ impl PluginHost {
             wrap: None,
         };
         let deadline = CallDeadline::start(call_timeout);
-        let reply = plugin.transport.exchange(&call, deadline)?;
-        match reply {
-            StdioFrame::Answer { id: rid, value } if rid == id => Ok(value),
-            StdioFrame::Error {
-                id: rid,
-                code,
-                message,
-            } if rid == id => Err(match plugin.transport.refused_by() {
-                Some(by) => PluginError::Refused { by, code, message },
-                None => PluginError::Reported { code, message },
-            }),
-            StdioFrame::Answer { id: actual, .. } | StdioFrame::Error { id: actual, .. } => {
-                Err(PluginError::CallIdMismatch {
-                    expected: id,
-                    actual,
-                })
-            }
-            StdioFrame::Declare { .. } | StdioFrame::Call { .. } => {
-                Err(PluginError::InvalidAnswer {
-                    message: String::from("expected answer or error reply"),
-                })
-            }
+        if view.is_some() {
+            plugin.transport.set_read_view(view);
         }
+        let reply = plugin.transport.exchange(&call, deadline);
+        plugin.transport.set_read_view(None);
+        decode_world_reply(&id, reply?, plugin.transport.refused_by())
     }
 
     fn find_world_filler(&mut self, point: &str) -> Result<Namespace, PluginError> {
@@ -878,6 +880,33 @@ fn answer_value(call_id: &str, frame: StdioFrame) -> Result<Value, PluginError> 
         });
     }
     Ok(value)
+}
+
+fn decode_world_reply(
+    id: &str,
+    reply: StdioFrame,
+    refused_by: Option<&'static str>,
+) -> Result<Value, PluginError> {
+    match reply {
+        StdioFrame::Answer { id: rid, value } if rid == id => Ok(value),
+        StdioFrame::Error {
+            id: rid,
+            code,
+            message,
+        } if rid == id => Err(match refused_by {
+            Some(by) => PluginError::Refused { by, code, message },
+            None => PluginError::Reported { code, message },
+        }),
+        StdioFrame::Answer { id: actual, .. } | StdioFrame::Error { id: actual, .. } => {
+            Err(PluginError::CallIdMismatch {
+                expected: id.to_owned(),
+                actual,
+            })
+        }
+        StdioFrame::Declare { .. } | StdioFrame::Call { .. } => Err(PluginError::InvalidAnswer {
+            message: String::from("expected answer or error reply"),
+        }),
+    }
 }
 
 const _: fn() = || {

@@ -2,7 +2,7 @@ use super::home::InstallationHome;
 use super::query::open_readonly_store;
 use super::read_model::{Now, Viewed, select_in_view};
 use super::refusal::cli_refusal;
-use super::show::{case_doc_value, seat_doc_value};
+use super::show::seat_doc_value;
 use super::{default_evaluators, default_validators};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -15,8 +15,10 @@ use telar_core::protocol::{
 use telar_core::seat::Principal;
 use telar_core::trail::{Fact, TrailStore};
 use telar_js::JsReadBridge;
+use telar_scenario::plugin::CallReadView;
+use telar_scenario::runner::{case_doc_value, select_on_view_store};
 use telar_std::host::{GrantedBridge, PieceId};
-use telar_store::sqlite::SelectError;
+use telar_store::sqlite::{SelectError, SqliteTrailStore};
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
@@ -52,11 +54,30 @@ pub(super) struct View {
     pub(super) principal: Principal,
 }
 
+enum ReadBacking {
+    Home(InstallationHome),
+    Scenario,
+}
+
+enum ViewSource {
+    Home,
+    Scenario {
+        store: SqliteTrailStore,
+        now_ms: i64,
+    },
+}
+
+struct ActiveView {
+    viewed: Viewed,
+    principal: Principal,
+    source: ViewSource,
+}
+
 pub(super) struct GrantedReadBridge {
     roster: RosterSpec,
-    home: InstallationHome,
+    backing: ReadBacking,
     grantee: Mutex<Option<String>>,
-    view: Mutex<Option<View>>,
+    view: Mutex<Option<ActiveView>>,
     rules: Mutex<Option<Value>>,
     last_refusal: Mutex<Option<Refusal>>,
 }
@@ -75,9 +96,17 @@ impl GrantedBridge for GrantedReadBridge {
 
 impl GrantedReadBridge {
     pub(super) const fn new(roster: RosterSpec, home: InstallationHome) -> Self {
+        Self::with_backing(roster, ReadBacking::Home(home))
+    }
+
+    pub(super) const fn new_scenario(roster: RosterSpec) -> Self {
+        Self::with_backing(roster, ReadBacking::Scenario)
+    }
+
+    const fn with_backing(roster: RosterSpec, backing: ReadBacking) -> Self {
         Self {
             roster,
-            home,
+            backing,
             grantee: Mutex::new(None),
             view: Mutex::new(None),
             rules: Mutex::new(None),
@@ -86,6 +115,35 @@ impl GrantedReadBridge {
     }
 
     pub(super) fn set_view(&self, view: Option<View>) {
+        let active = view.map(|v| ActiveView {
+            viewed: v.viewed,
+            principal: v.principal,
+            source: ViewSource::Home,
+        });
+        self.set_active_view(active);
+    }
+
+    pub(super) fn set_call_view(&self, view: Option<CallReadView>) {
+        match view {
+            Some(call) => {
+                self.set_rules(Some(call.rules));
+                self.set_active_view(Some(ActiveView {
+                    viewed: Viewed {
+                        snapshot: call.snapshot,
+                        last_at: Some(call.now_ms),
+                    },
+                    principal: call.principal,
+                    source: ViewSource::Scenario {
+                        store: call.store,
+                        now_ms: call.now_ms,
+                    },
+                }));
+            }
+            None => self.clear_call(),
+        }
+    }
+
+    fn set_active_view(&self, view: Option<ActiveView>) {
         if let Ok(mut guard) = self.view.lock() {
             *guard = view;
         }
@@ -98,25 +156,32 @@ impl GrantedReadBridge {
     }
 
     pub(super) fn clear_call(&self) {
-        self.set_view(None);
+        self.set_active_view(None);
         self.set_rules(None);
     }
 
-    fn answer_rules(&self) -> Result<Value, (&'static str, String)> {
+    fn answer_rules(&self) -> Result<Value, ReadFailure> {
         if let Ok(guard) = self.rules.lock()
             && let Some(cached) = guard.as_ref()
         {
             return Ok(cached.clone());
         }
-        let loaded = rules_from_store(&self.home)?;
-        self.set_rules(Some(loaded.clone()));
-        Ok(loaded)
+        match &self.backing {
+            ReadBacking::Home(home) => {
+                let loaded = rules_from_store(home)?;
+                self.set_rules(Some(loaded.clone()));
+                Ok(loaded)
+            }
+            ReadBacking::Scenario => {
+                Err(("READ_NO_VIEW", String::from("this call has no read view")))
+            }
+        }
     }
 
     fn with_view(
         &self,
-        f: impl FnOnce(&View) -> Result<Value, (&'static str, String)>,
-    ) -> Result<Value, (&'static str, String)> {
+        f: impl FnOnce(&ActiveView) -> Result<Value, ReadFailure>,
+    ) -> Result<Value, ReadFailure> {
         let Ok(guard) = self.view.lock() else {
             return Err(("READ_ERROR", String::from("read view is unavailable")));
         };
@@ -134,7 +199,7 @@ impl GrantedReadBridge {
             .ok_or_else(|| {
                 self.record(cli_refusal(
                     "GRANT_REFUSED",
-                    "a read outside a runner, source or observer call is not granted",
+                    "a read outside a runner, source, observer or action call is not granted",
                     "Call powers.read only from a piece's operation.",
                 ))
             })
@@ -184,7 +249,32 @@ impl GrantedReadBridge {
         }
         reply
     }
-    fn dispatch_local_read(&self, req: ReadRequest) -> Result<Value, (&'static str, String)> {
+
+    fn query_rows(
+        &self,
+        view: &ActiveView,
+        sql: &str,
+        params: &Map<String, Value>,
+    ) -> Result<Value, ReadFailure> {
+        let rows = match (&self.backing, &view.source) {
+            (ReadBacking::Home(home), ViewSource::Home) => {
+                let store = open_readonly_store(home)?;
+                let held = (&view.principal, &view.viewed);
+                select_in_view(&store, (sql, params), Now::Live, held).map_err(map_select_error)?
+            }
+            (
+                ReadBacking::Home(_) | ReadBacking::Scenario,
+                ViewSource::Scenario { store, now_ms },
+            ) => select_on_view_store(store, sql, params, &view.viewed.snapshot, *now_ms)
+                .map_err(map_select_error)?,
+            (ReadBacking::Scenario, ViewSource::Home) => {
+                return Err(("READ_NO_VIEW", String::from("this call has no read view")));
+            }
+        };
+        Ok(Value::Array(rows.into_iter().map(Value::Object).collect()))
+    }
+
+    fn dispatch_local_read(&self, req: ReadRequest) -> Result<Value, ReadFailure> {
         match req {
             ReadRequest::Rules => self.answer_rules(),
             ReadRequest::Case { id } => self.with_view(|view| {
@@ -209,7 +299,7 @@ impl GrantedReadBridge {
                 ))
             }),
             ReadRequest::Query { sql, params } => {
-                self.with_view(|view| query_rows(&self.home, view, &sql, &params))
+                self.with_view(|view| self.query_rows(view, &sql, &params))
             }
             ReadRequest::InstanceCase { .. } => Ok(json!({ "exists": false })),
         }
@@ -230,7 +320,11 @@ impl JsReadBridge for GrantedReadBridge {
             if let Err(reply) = self.check_instance_grant(&grantee, &instance) {
                 return reply;
             }
-            return match lookup_instance_case(&self.home, &instance, &case_id) {
+            let looked_up = match &self.backing {
+                ReadBacking::Home(home) => lookup_instance_case(home, &instance, &case_id),
+                ReadBacking::Scenario => Ok(json!({ "exists": false })),
+            };
+            return match looked_up {
                 Ok(value) => json!({ "ok": true, "value": value }).to_string(),
                 Err((code, message)) => self.record(cli_refusal(
                     code,
@@ -250,6 +344,14 @@ impl JsReadBridge for GrantedReadBridge {
 }
 
 type ReadFailure = (&'static str, String);
+
+fn map_select_error(err: SelectError) -> ReadFailure {
+    match err {
+        SelectError::Params(message) => ("INVALID_QUERY", message),
+        SelectError::ReadModel(message) => ("QUERY_FAILED", message),
+        SelectError::Store(err) => ("QUERY_FAILED", err.to_string()),
+    }
+}
 
 fn resolve_registered_sibling(
     home: &InstallationHome,
@@ -281,7 +383,7 @@ fn lookup_instance_case(
     home: &InstallationHome,
     instance: &str,
     raw_case_id: &str,
-) -> Result<Value, (&'static str, String)> {
+) -> Result<Value, ReadFailure> {
     let Some(sibling) = resolve_registered_sibling(home, instance)? else {
         return Ok(json!({ "exists": false }));
     };
@@ -319,7 +421,7 @@ fn lookup_instance_case(
     }))
 }
 
-fn rules_from_store(home: &InstallationHome) -> Result<Value, (&'static str, String)> {
+fn rules_from_store(home: &InstallationHome) -> Result<Value, ReadFailure> {
     let store = open_readonly_store(home)?;
     let entries = store
         .read_all()
@@ -350,22 +452,6 @@ fn rules_from_store(home: &InstallationHome) -> Result<Value, (&'static str, Str
         .check()
         .map_err(|err| ("READ_ERROR", err.to_string()))?;
     Ok(data_map_to_value(spec.data()))
-}
-
-fn query_rows(
-    home: &InstallationHome,
-    view: &View,
-    sql: &str,
-    params: &Map<String, Value>,
-) -> Result<Value, (&'static str, String)> {
-    let store = open_readonly_store(home)?;
-    let held = (&view.principal, &view.viewed);
-    let rows = select_in_view(&store, (sql, params), Now::Live, held).map_err(|err| match err {
-        SelectError::Params(message) => ("INVALID_QUERY", message),
-        SelectError::ReadModel(message) => ("QUERY_FAILED", message),
-        SelectError::Store(err) => ("QUERY_FAILED", err.to_string()),
-    })?;
-    Ok(Value::Array(rows.into_iter().map(Value::Object).collect()))
 }
 
 fn case_id(raw: &str) -> Option<CaseId> {

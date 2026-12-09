@@ -289,7 +289,10 @@ impl ScenarioPlugins {
     }
 
     pub(super) fn for_scenario(&self, scenario: &LoadedScenario) -> Option<PluginSet> {
-        if scenario.world.network.is_empty() && scenario.world.process.is_none() {
+        if scenario.world.network.is_empty()
+            && scenario.world.process.is_none()
+            && scenario.spec.cases().actions().is_empty()
+        {
             return None;
         }
         let factory = Arc::new(JsFactory::with_world_stubs(

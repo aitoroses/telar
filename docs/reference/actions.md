@@ -39,7 +39,7 @@ export const acme = defineInstallation({ name: "acme", actions: [deploy], capabi
 
 A protocol step invokes an action inside `then` by calling the handle (`deploy({ ... })`). When the step runs, the engine validates the evaluated arguments against `input` and appends an `action-requested` fact. `telar host` runs each pending action and appends an `action-completed` fact. See [Trail](trail.md) for both fact payloads. A host that stops between the effect and the record runs the action again, so `run` must give the same kind of outcome for the same input. `checkAction` from `telar/contract` tests that, and the rest of what the host relies on. See [Write an action](../guides/write-an-action.md).
 
-In scenarios (`telar check` and `telar test`), `world.actions` supplies stub return values for called actions instead of running them.
+In scenarios (`telar check`, `telar test`, and `telar explore` seed playback), `world.actions` supplies stub return values for matching actions instead of running them. When `world.actions` does not stub a called action and the installation fills `action:run`, the runner calls the action handler with the requesting case's read view under `roster.grants` and checks its output against `output`, matching `telar host`.
 
 ## Admission
 
@@ -62,6 +62,9 @@ In scenarios (`telar check` and `telar test`), `world.actions` supplies stub ret
 | `roots` | `{ root }[]` | A relative path under the installation's `state/<installation>/roots/` directory, without `..` segments; `config` and `artifacts` are reserved. The grantee's pieces see it in `powers.roots` ([Seat runners](runners.md#powers)). |
 | `network` | `{ scheme?, authority, methods?, pathPrefixes?, secrets? }[]` | Defaults `scheme` to `"https"`, `methods` to `["GET"]`, and `pathPrefixes` to `["/"]`. Allowed methods are `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, and `HEAD`. `secrets` lists `"env:NAME"` references allowed on that exact `(method, pathPrefixes)` entry. |
 | `clock` | boolean | Grants access to the wall clock. |
+| `read` | boolean | Grants read-only trail access through `powers.read` (`case`, `lineage`, `seats`, `query`, and `rules`), scoped to the requesting case's lineage [view](../learn/03-roles-seats-and-views.md#view) (the case, its ancestors, all descendants including blind children, and eligible active seats; [ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md)). Requires `"read"` in `defineInstallation({ capabilities })`. |
+
+`telar host` commits facts recorded earlier in the pass before calling `action:run`, so `powers.read.query` sees the triggering step and `action-requested` fact without holding the trail write lock across the call. `telar test` and `telar explore` enforce `roster.grants[<namespace>].read` and clear the read view after every call identically, and [`checkAction`](contract.md#checkaction) checks the same `grant` rule for `powers.read`.
 
 A `powers.network` request's optional `bearerSecret` uses `"env:NAME"`, resolved in Rust after checking that the matching `(method, pathPrefixes)` grant entry lists it (HTTPS or loopback HTTP only). An unset variable records `SECRET_NOT_FOUND` with fix `export NAME`.
 

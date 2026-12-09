@@ -7,7 +7,6 @@ import {
 import { evidenceProblems, workEvidenceProblems } from "./evidence.js";
 import { isValidObserverId, type AnyObserver, type Observed } from "./observer.js";
 import { isValidActionId, type RunnableAction } from "./pieces.js";
-import { fakeRead } from "./read.js";
 import { PowerError, hostWorldPowers, type WorldPowers } from "./powers.js";
 import {
   bindQuery,
@@ -622,6 +621,10 @@ function ungrantedPowers(): { readonly powers: WorldPowers; readonly touched: ()
     touched = true;
     throw new PowerError("GRANT_REFUSED", "the contract grants no files power");
   };
+  const refuseReadCall = (): never => {
+    touched = true;
+    throw new PowerError("GRANT_REFUSED", "the contract grants no read power");
+  };
   const powers: WorldPowers = Object.freeze({
     roots: {},
     process: (): never => {
@@ -637,7 +640,14 @@ function ungrantedPowers(): { readonly powers: WorldPowers; readonly touched: ()
       touched = true;
       throw new PowerError("GRANT_REFUSED", "the contract grants no network power");
     },
-    read: fakeRead(),
+    read: {
+      case: refuseReadCall,
+      lineage: refuseReadCall,
+      seats: refuseReadCall,
+      query: refuseReadCall,
+      rules: refuseReadCall,
+      instanceCase: refuseReadCall,
+    },
   });
   return { powers, touched: () => touched };
 }
