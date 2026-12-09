@@ -338,7 +338,364 @@ if [[ "$out" != *"scenario failure: unexpected output"* ]]; then
   fail "track-b failure: stderr must include track-b output, got: $out"
 fi
 
+vitest_fixture="$work/vitest-fixture"
+mkdir -p "$vitest_fixture/tests" "$vitest_fixture/installation"
+cat >"$vitest_fixture/package.json" <<'EOF'
+{
+  "name": "vitest-fixture-installation",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "vitest": "1.0.0"
+  }
+}
+EOF
+printf '%s\n' 'export default {};' >"$vitest_fixture/vitest.config.ts"
+printf '%s\n' 'export default {};' >"$vitest_fixture/installation/telar.config.ts"
+cat >"$vitest_fixture/tests/selected-compat.test.mjs" <<'EOF'
+import { execFileSync } from "node:child_process";
+
+const bin = process.env.TELAR_BIN;
+if (!bin) {
+  console.error("MISSING_BIN: TELAR_BIN not set");
+  process.exit(1);
+}
+const parsed = JSON.parse(execFileSync(bin, ["status", "--json"], { encoding: "utf8" }));
+if (typeof parsed.legacyField !== "string") {
+  console.error("BREAKING_JSON: missing legacyField in selected test");
+  process.exit(1);
+}
+EOF
+cat >"$vitest_fixture/tests/unselected-fail.test.mjs" <<'EOF'
+console.error("UNSELECTED_TEST_RAN");
+process.exit(1);
+EOF
+cat >"$vitest_fixture/tests/slow.test.mjs" <<'EOF'
+console.error("SLOW_VITEST_PARTIAL");
+setTimeout(() => {}, 30000);
+EOF
+
+fake_vitest_dir="$work/fake-vitest-bin"
+mkdir -p "$fake_vitest_dir"
+printf '%s\n' \
+  '#!/usr/bin/env bash' \
+  'set -euo pipefail' \
+  'if [ "${1:-}" = "exec" ] && [ "${2:-}" = "vitest" ] && [ "${3:-}" = "run" ]; then' \
+  '  shift 3' \
+  '  if [ "$#" -gt 0 ]; then' \
+  '    for p in "$@"; do' \
+  '      node "$p"' \
+  '    done' \
+  '    exit 0' \
+  '  fi' \
+  '  for p in tests/*.test.mjs; do' \
+  '    node "$p"' \
+  '  done' \
+  '  exit 0' \
+  'fi' \
+  'if [ "${1:-}" = "run" ] && [ "${2:-}" = "test:compat" ]; then' \
+  '  node tests/selected-compat.test.mjs' \
+  '  exit 0' \
+  'fi' \
+  "exec \"$real_pnpm\" \"\$@\"" >"$fake_vitest_dir/pnpm"
+chmod +x "$fake_vitest_dir/pnpm"
+
+out=""
+status=0
+out="$(
+  PATH="$fake_vitest_dir:$PATH" \
+  "$repo/scripts/check-installation-compat.sh" "$json_ok_bin" "$fixture" \
+    --repo-dir "$vitest_fixture" \
+    --test-path tests/selected-compat.test.mjs 2>&1
+)" || status=$?
+if [ "$status" -ne 0 ]; then
+  fail "test-path success: expected exit 0 skipping unselected failing test, got $status: $out"
+fi
+if [ -n "$out" ]; then
+  fail "test-path success: expected silent output, got: $out"
+fi
+
+out=""
+status=0
+out="$(
+  PATH="$fake_vitest_dir:$PATH" \
+  "$repo/scripts/check-installation-compat.sh" "$json_break_bin" "$fixture" \
+    --repo-dir "$vitest_fixture" \
+    --test-path tests/selected-compat.test.mjs 2>&1 >/dev/null
+)" || status=$?
+if [ "$status" -eq 0 ]; then
+  fail "test-path breaking JSON: expected non-zero exit, got 0"
+fi
+if [[ "$out" != *"BREAKING_JSON"* ]]; then
+  fail "test-path breaking JSON: stderr must include selected test failure, got: $out"
+fi
+if [[ "$out" != *"keep it deprecated until guild moves"* ]]; then
+  fail "test-path breaking JSON: stderr must include deprecation guidance, got: $out"
+fi
+
+cat >"$vitest_fixture/package.json" <<'EOF'
+{
+  "name": "vitest-fixture-installation",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:compat": "node tests/selected-compat.test.mjs"
+  },
+  "devDependencies": {
+    "vitest": "1.0.0"
+  }
+}
+EOF
+out=""
+status=0
+out="$(
+  PATH="$fake_vitest_dir:$PATH" \
+  "$repo/scripts/check-installation-compat.sh" "$json_ok_bin" "$fixture" \
+    --repo-dir "$vitest_fixture" 2>&1
+)" || status=$?
+if [ "$status" -ne 0 ]; then
+  fail "test:compat fallback: expected exit 0, got $status: $out"
+fi
+
+real_date="$(command -v date)"
+clock_file="$work/fake-clock"
+fake_clock_dir="$work/fake-clock-bin"
+mkdir -p "$fake_clock_dir"
+printf '%s\n' \
+  '#!/usr/bin/env bash' \
+  'if [ "${1:-}" = "+%s" ]; then' \
+  "  cat \"$clock_file\"" \
+  '  exit 0' \
+  'fi' \
+  "exec \"$real_date\" \"\$@\"" >"$fake_clock_dir/date"
+chmod +x "$fake_clock_dir/date"
+
+echo 1000 >"$clock_file"
+summary_file="$work/step-summary.md"
+: >"$summary_file"
+t0=$SECONDS
+out=""
+status=0
+out="$(
+  PATH="$fake_clock_dir:$fake_vitest_dir:$PATH" \
+  GITHUB_STEP_SUMMARY="$summary_file" \
+  "$repo/scripts/check-installation-compat.sh" "$json_ok_bin" "$fixture" \
+    --repo-dir "$vitest_fixture" \
+    --test-path tests/slow.test.mjs \
+    --timeout 1 2>&1 >/dev/null
+)" || status=$?
+elapsed=$((SECONDS - t0))
+if [ "$status" -eq 0 ]; then
+  fail "vitest timeout: expected non-zero exit, got 0"
+fi
+if [ "$elapsed" -gt 8 ]; then
+  fail "vitest timeout: expected timeout around 1s, took ${elapsed}s"
+fi
+if [[ "$out" != *'timed out after 1s during slow step "vitest"'* ]]; then
+  fail "vitest timeout: stderr must name slow step vitest at 1s, got: $out"
+fi
+if [[ "$out" != *"SLOW_VITEST_PARTIAL"* ]]; then
+  fail "vitest timeout: stderr must include partial log, got: $out"
+fi
+summary_text="$(cat "$summary_file")"
+if [[ "$summary_text" != *'timed out after 1s during slow step "vitest"'* ]]; then
+  fail "vitest timeout: GITHUB_STEP_SUMMARY must name slow step vitest at 1s, got: $summary_text"
+fi
+
+slow_scenarios_bin="$work/telar-slow-scenarios"
+printf '%s\n' \
+  '#!/usr/bin/env bash' \
+  'case "${1:-}" in' \
+  '  init|check) exit 0 ;;' \
+  '  status)' \
+  "    echo 1009 >\"$clock_file\"" \
+  '    echo '\''{"legacyField":"ok"}'\''' \
+  '    exit 0' \
+  '    ;;' \
+  '  test)' \
+  '    echo "SLOW_SCENARIO_PARTIAL" >&2' \
+  '    sleep 30' \
+  '    ;;' \
+  '  *) exit 1 ;;' \
+  'esac' >"$slow_scenarios_bin"
+chmod +x "$slow_scenarios_bin"
+
+echo 1000 >"$clock_file"
+t0=$SECONDS
+out=""
+status=0
+out="$(
+  PATH="$fake_clock_dir:$fake_vitest_dir:$PATH" \
+  "$repo/scripts/check-installation-compat.sh" "$slow_scenarios_bin" "$fixture" \
+    --repo-dir "$vitest_fixture" \
+    --test-path tests/selected-compat.test.mjs \
+    --deadline 1010 2>&1 >/dev/null
+)" || status=$?
+elapsed=$((SECONDS - t0))
+if [ "$status" -eq 0 ]; then
+  fail "scenarios timeout: expected non-zero exit, got 0"
+fi
+if [ "$elapsed" -gt 8 ]; then
+  fail "scenarios timeout: expected timeout around 1s, took ${elapsed}s"
+fi
+if [[ "$out" != *'timed out after 1s during slow step "scenarios"'* ]]; then
+  fail "scenarios timeout: stderr must name slow step scenarios at 1s, got: $out"
+fi
+if [[ "$out" != *"SLOW_SCENARIO_PARTIAL"* ]]; then
+  fail "scenarios timeout: stderr must include partial log, got: $out"
+fi
+
+shared_check_marker="$work/shared-check-ran"
+shared_deadline_bin="$work/telar-shared-deadline"
+printf '%s\n' \
+  '#!/usr/bin/env bash' \
+  'case "${1:-}" in' \
+  '  init)' \
+  "    echo 1010 >\"$clock_file\"" \
+  '    exit 0' \
+  '    ;;' \
+  '  check)' \
+  "    touch \"$shared_check_marker\"" \
+  '    exit 0' \
+  '    ;;' \
+  '  *) exit 1 ;;' \
+  'esac' >"$shared_deadline_bin"
+chmod +x "$shared_deadline_bin"
+
+echo 1000 >"$clock_file"
+out=""
+status=0
+out="$(
+  PATH="$fake_clock_dir:$PATH" \
+  "$repo/scripts/check-installation-compat.sh" "$shared_deadline_bin" "$fixture" \
+    --deadline 1010 2>&1 >/dev/null
+)" || status=$?
+if [ "$status" -eq 0 ]; then
+  fail "shared deadline exhausted: expected non-zero exit, got 0"
+fi
+if [ -f "$shared_check_marker" ]; then
+  fail "shared deadline exhausted: must not invoke check after init consumed the shared deadline"
+fi
+if [[ "$out" != *'timed out after 0s during slow step "check"'* ]]; then
+  fail "shared deadline exhausted: stderr must name active phase check at 0s, got: $out"
+fi
+
+expired_marker="$work/expired-init-ran"
+expired_bin="$work/telar-expired"
+printf '%s\n' \
+  '#!/usr/bin/env bash' \
+  "touch \"$expired_marker\"" \
+  'exit 0' >"$expired_bin"
+chmod +x "$expired_bin"
+
+echo 1000 >"$clock_file"
+out=""
+status=0
+out="$(
+  PATH="$fake_clock_dir:$PATH" \
+  "$repo/scripts/check-installation-compat.sh" "$expired_bin" "$fixture" \
+    --deadline 999 2>&1 >/dev/null
+)" || status=$?
+if [ "$status" -eq 0 ]; then
+  fail "expired deadline: expected non-zero exit, got 0"
+fi
+if [ -f "$expired_marker" ]; then
+  fail "expired deadline: must not invoke init after deadline passed"
+fi
+if [[ "$out" != *'timed out after 0s during slow step "init"'* ]]; then
+  fail "expired deadline: stderr must name init at 0s, got: $out"
+fi
+
+build_step="$work/build-telar.sh"
+yq -r '.jobs["check-guild"].steps[] | select(.name == "Build telar") | .run' "$repo/.github/workflows/ci.yml" >"$build_step"
+if [ ! -s "$build_step" ]; then
+  fail "slow build: could not extract Build telar step from ci.yml"
+fi
+
+fake_build_dir="$work/fake-build-bin"
+mkdir -p "$fake_build_dir"
+cargo_ran_marker="$work/cargo-ran"
+printf '%s\n' \
+  '#!/usr/bin/env bash' \
+  "touch \"$cargo_ran_marker\"" \
+  'echo "SLOW_CARGO_BUILD" >&2' \
+  'sleep 30' >"$fake_build_dir/cargo"
+chmod +x "$fake_build_dir/cargo"
+
+if ! command -v timeout >/dev/null 2>&1 || ! timeout --kill-after=1s 1 true >/dev/null 2>&1; then
+  printf '%s\n' \
+    '#!/usr/bin/env bash' \
+    'set -euo pipefail' \
+    'while [[ "${1:-}" == --* ]]; do shift; done' \
+    'secs="${1%s}"; shift' \
+    'perl -e '\''setpgrp(0, 0); exec { $ARGV[0] } @ARGV or exit 127'\'' -- "$@" &' \
+    'cmd_pid=$!' \
+    'marker="$(mktemp)"' \
+    'rm -f "$marker"' \
+    '( sleep "$secs" & sp=$!; trap '\''kill "$sp" 2>/dev/null || true; exit 0'\'' TERM INT; wait "$sp" 2>/dev/null || exit 0; : >"$marker"; kill -TERM -"$cmd_pid" 2>/dev/null || kill -TERM "$cmd_pid" 2>/dev/null || true ) </dev/null >/dev/null 2>&1 &' \
+    'wd_pid=$!' \
+    'rc=0; wait "$cmd_pid" 2>/dev/null || rc=$?' \
+    'kill "$wd_pid" 2>/dev/null || true; wait "$wd_pid" 2>/dev/null || true' \
+    'if [ -f "$marker" ]; then rm -f "$marker"; exit 124; fi' \
+    'exit "$rc"' >"$fake_build_dir/timeout"
+  chmod +x "$fake_build_dir/timeout"
+fi
+
+echo 1000 >"$clock_file"
+rm -f "$cargo_ran_marker"
+build_summary="$work/build-summary.md"
+: >"$build_summary"
+t0=$SECONDS
+out=""
+status=0
+out="$(
+  PATH="$fake_clock_dir:$fake_build_dir:$PATH" \
+  DEADLINE=1001 \
+  GITHUB_STEP_SUMMARY="$build_summary" \
+  bash -e "$build_step" 2>&1 >/dev/null
+)" || status=$?
+elapsed=$((SECONDS - t0))
+if [ "$status" -ne 1 ]; then
+  fail "slow build: expected exit 1, got $status: $out"
+fi
+if [ "$elapsed" -gt 8 ]; then
+  fail "slow build: expected timeout around 1s, took ${elapsed}s"
+fi
+if [ ! -f "$cargo_ran_marker" ]; then
+  fail "slow build: expected cargo to be invoked before timing out"
+fi
+if [[ "$out" != *"SLOW_CARGO_BUILD"* ]]; then
+  fail "slow build: stderr must include cargo output, got: $out"
+fi
+if [[ "$out" != *'timed out after 1s during slow step "build telar"'* ]]; then
+  fail "slow build: stderr must name slow step build telar at 1s, got: $out"
+fi
+if [[ "$(cat "$build_summary")" != *'timed out after 1s during slow step "build telar"'* ]]; then
+  fail "slow build: GITHUB_STEP_SUMMARY must name slow step build telar at 1s, got: $(cat "$build_summary")"
+fi
+
+echo 1000 >"$clock_file"
+rm -f "$cargo_ran_marker"
+: >"$build_summary"
+out=""
+status=0
+out="$(
+  PATH="$fake_clock_dir:$fake_build_dir:$PATH" \
+  DEADLINE=999 \
+  GITHUB_STEP_SUMMARY="$build_summary" \
+  bash -e "$build_step" 2>&1 >/dev/null
+)" || status=$?
+if [ "$status" -ne 1 ]; then
+  fail "expired build deadline: expected exit 1, got $status: $out"
+fi
+if [ -f "$cargo_ran_marker" ]; then
+  fail "expired build deadline: must not invoke cargo when deadline already passed"
+fi
+if [[ "$out" != *'timed out after 0s during slow step "build telar"'* ]]; then
+  fail "expired build deadline: stderr must name build telar at 0s, got: $out"
+fi
+
 if [ "$failed" -ne 0 ]; then
   exit 1
 fi
-echo "check-installation-compat-test: init failure, check failure, silent success, and repo-dir breaking-JSON tests pass"
+echo "check-installation-compat-test: init failure, check failure, silent success, repo-dir breaking-JSON, --test-path subset, test:compat, shared-deadline, and slow-build tests pass"
