@@ -33,6 +33,7 @@ mod scenario_sources;
 mod seam_ids;
 mod seating_cli;
 mod send_cli;
+mod show_cache;
 mod show_cli;
 mod status_cli;
 mod stuck_escalation;

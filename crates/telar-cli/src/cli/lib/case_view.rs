@@ -6,7 +6,7 @@ use super::host::mint_clock_power;
 use super::query::{SectionTarget, cache_for, evaluate_sections, open_readonly_store};
 use super::refusal::cli_refusal;
 use super::seat_identity::is_manual_holder;
-use super::show::{StuckDetail, stranded_reason_for_case};
+use super::show::{StuckDetail, stranded_map_from_world};
 use super::watch::{
     StateWatch, WatchFlow, WatchFrame, WatchMode, case_key, open_context_watcher, run_loop,
     story_key,
@@ -458,7 +458,8 @@ fn refine_case_status(
     } else {
         StuckDetail::Host
     };
-    if let Some(why) = stranded_reason_for_case(home, cid, detail) {
+    let unobs = home.read_unobservable(&mut io::sink());
+    if let Some(why) = stranded_map_from_world(world, &unobs, detail).remove(cid) {
         return Some(CaseStatusDoc {
             kind: String::from("stuck"),
             roles: Vec::new(),

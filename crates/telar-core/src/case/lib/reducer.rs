@@ -131,6 +131,7 @@ fn insert_open(
     let mut rec = CaseRecord::new_open(snapshot, bounds, rules, lineage);
     rec.state_entered_order = table.state_seq;
     rec.state_entered_at = at;
+    rec.state_since = at;
     for (slot, states) in &proto.slots {
         if states.contains(&rec.snapshot.state) {
             rec.slot_visits.insert(slot.clone(), 1);
@@ -139,7 +140,7 @@ fn insert_open(
     table.cases.insert(id, rec);
 }
 
-fn open_rules(
+pub(super) fn open_rules(
     spec: &CasesSpec,
     proto: &ProtocolSpec,
     fact: &Fact,
@@ -166,7 +167,7 @@ fn open_rules(
     })
 }
 
-fn blind_roles(spec: &CasesSpec, protocol: &ProtocolName) -> BTreeSet<RoleName> {
+pub(super) fn blind_roles(spec: &CasesSpec, protocol: &ProtocolName) -> BTreeSet<RoleName> {
     let blind = |role: &&RoleName| {
         let view = spec.effective_role_view(protocol, role);
         view.is_some_and(|view| view.kind() == ViewKind::Blind)

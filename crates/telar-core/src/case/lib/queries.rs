@@ -20,10 +20,10 @@ use crate::protocol::{
     NeedSpec, ProtocolSpec, RoleName, SeatLabel, StateName, StepName, StepSpec,
 };
 use crate::seat::{
-    EligibleSeat, SeatId, SeatLabels, SeatRecord, SeatView, ViewCaseNode, compute_seat_view,
+    EligibleSeat, SeatId, SeatKey, SeatLabels, SeatRecord, SeatView, ViewCaseNode,
     seat_eligible_for_case,
 };
-use crate::trail::AnswerShape;
+use crate::trail::{AnswerShape, WaitTarget};
 use crate::world::TimestampMs;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -729,8 +729,14 @@ pub(super) fn compute_message_moves(
         return Vec::new();
     };
     let kinds = message_kinds(proto.steps.iter().filter(|s| s.from == rec.snapshot.state));
+    if kinds.is_empty() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
-    for seat_id in table.seats.keys() {
+    for (seat_id, seat) in &table.seats {
+        if seat.as_active().is_none() {
+            continue;
+        }
         for kind in &kinds {
             let candidate = Candidate::Message { kind: kind.clone() };
             let seams: Seams<'_> = (validators, &mut *evaluators);
@@ -833,6 +839,11 @@ pub(super) fn compute_seat_debts(
     };
     let mut out = Vec::new();
     for (case_id, rec) in &table.cases {
+        if rec.snapshot.phase != CasePhase::Open
+            && !rec.messages.iter().any(|m| m.ack_status == AckStatus::Open)
+        {
+            continue;
+        }
         let Some(seat) = seat_eligible_for_case(active, rec.seating()) else {
             continue;
         };
@@ -850,10 +861,25 @@ pub(super) fn compute_seat_debts(
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeatViewScope {
+    Compact,
+    Full,
+}
+
 pub(super) fn compute_table_seat_view(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
     seat_id: &SeatId,
+) -> Option<SeatView> {
+    compute_table_seat_view_scoped(artifacts, table, seat_id, SeatViewScope::Full)
+}
+
+pub(super) fn compute_table_seat_view_scoped(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    seat_id: &SeatId,
+    scope: SeatViewScope,
 ) -> Option<SeatView> {
     let seat = table.seats.get(seat_id)?;
     let mut preds: BTreeMap<CaseId, CaseId> = BTreeMap::new();
@@ -888,5 +914,61 @@ pub(super) fn compute_table_seat_view(
             },
         );
     }
-    Some(compute_seat_view(seat, &nodes))
+    let linked = (scope == SeatViewScope::Compact).then(|| collect_linked_case_ids(table, seat));
+    Some(SeatView::compute_scoped(seat, &nodes, linked.as_ref()))
+}
+
+fn collect_linked_case_ids(table: &CaseTable, seat: &SeatRecord) -> BTreeSet<CaseId> {
+    let mut keep = BTreeSet::new();
+    for (cid, rec) in &table.cases {
+        let pending = rec.messages.iter().any(|m| {
+            m.ack_status == AckStatus::Open || !m.delivered_seats.is_subset(&m.read_seats)
+        });
+        if rec.snapshot.phase != CasePhase::Open && !pending {
+            continue;
+        }
+        insert_case_neighborhood(table, cid, &mut keep);
+    }
+    if let SeatKey::Case { case_id } | SeatKey::Ancestor { case_id, .. } = seat.binding() {
+        insert_case_neighborhood(table, case_id, &mut keep);
+    }
+    if keep.is_empty()
+        && let Some(first) = table.cases.keys().next()
+    {
+        keep.insert(first.clone());
+    }
+    keep
+}
+
+fn insert_case_neighborhood(table: &CaseTable, cid: &CaseId, keep: &mut BTreeSet<CaseId>) {
+    keep.insert(cid.clone());
+    let Some(rec) = table.cases.get(cid) else {
+        return;
+    };
+    for (_, ancestor) in &rec.lineage {
+        keep.insert(ancestor.clone());
+    }
+    for child in &rec.children {
+        keep.insert(child.clone());
+    }
+    if let Some(wait) = &rec.active_wait {
+        for target in &wait.targets {
+            if let WaitTarget::Case { case_id } = target {
+                keep.insert(case_id.clone());
+            }
+        }
+    }
+    for val in rec.snapshot.data.values() {
+        let ExactJson::Array(items) = val else {
+            continue;
+        };
+        for item in items {
+            if let Some(raw) = item.as_str()
+                && let Ok(ref_id) = CaseId::new(raw)
+                && table.cases.contains_key(&ref_id)
+            {
+                keep.insert(ref_id);
+            }
+        }
+    }
 }

@@ -3,11 +3,9 @@ use super::case_view::{PagerMode, emit, emit_paged, layout, now};
 use super::context::Context;
 use super::draft::{
     OpenedTrail, TrailMode, close_plugins, engine_err, open_home_trail, open_seat_trail,
-    open_trail_from,
 };
 use super::home::{CliEnv, InstallationHome, UnobservableMap, awaited_check_key};
 use super::host_runner::verified_stuck_notice_replies;
-use super::plugins::InstallationSource;
 use super::query::{SectionTarget, cache_for, evaluate_sections, open_readonly_store};
 use super::refusal::{cli_refusal, render_refusal};
 use super::seat_identity::{
@@ -21,16 +19,19 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use telar_core::case::{
-    AwaitedCheck, CasePhase, CaseSnapshot, Engine, OpenDebt, Refusal, ReplayedWorld, SeatDoc,
-    replay_from_store_with,
+    AwaitedCheck, CHECKPOINT_VERSION, CasePhase, CaseSnapshot, CheckpointCoverage,
+    CheckpointDeltaInputs, Engine, OpenDebt, Refusal, ReplayedWorld, SeatDoc, SeatTarget,
+    SeatViewScope, StoredCheckpointMeta, WorldCheckpoint, project_seat_from_active_subset_with,
+    replay_seat_from_checkpoint_with, replay_seat_from_store_with,
 };
-use telar_core::protocol::{CaseId, DisplaySectionSpec, FactId, data_map_to_value};
+use telar_core::protocol::{CaseId, DisplaySectionSpec, FactId, RulesSpec, data_map_to_value};
 use telar_core::seat::{Principal, SeatId, SeatKey, SeatPhase, SeatRecord};
+use telar_core::trail::{Seq, TrailStore};
 use telar_core::world::{ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
 use telar_scenario::explore::stranded_cases;
 use telar_scenario::runner::debt_value;
-use telar_store::sqlite::SqliteTrailStore;
+use telar_store::sqlite::{SqliteTrailStore, TrailHead};
 use telar_view::build::{self, ShowInputs, ShowMode};
 use telar_view::doc::ShowDoc;
 use telar_view::render::{self, FieldError};
@@ -242,7 +243,7 @@ fn build_show_doc(
     err: &mut impl Write,
 ) -> Result<(ShowDoc, TimestampMs), Refusal> {
     let home = context.home(cli_env)?;
-    let (world, store) = replay_show_world(&home, context.seat().map(|a| a.seat.as_str()))?;
+    let (world, store) = replay_show_world(&home, context.seat().map(|a| a.seat.as_str()), mode)?;
     let seat_id = resolve_show_seat_id(context, &world, &home.name)?;
     let Some(seat) = world.seats().get(&seat_id) else {
         return Err(cli_refusal(
@@ -260,7 +261,8 @@ fn build_show_doc(
         now,
         &targets,
     )?;
-    let stranded = stranded_map_for_home(&home, StuckDetail::Scoped);
+    let unobs_map = home.read_unobservable(&mut io::sink());
+    let stranded = stranded_map_from_world(&world, &unobs_map, StuckDetail::Scoped);
     let inputs = ShowInputs {
         instance: home.name.clone(),
         world: &world,
@@ -281,9 +283,55 @@ fn build_show_doc(
     Ok((doc, now))
 }
 
+fn parse_optional_seat(seat: Option<&str>) -> Result<Option<SeatId>, Refusal> {
+    seat.map(|raw| {
+        SeatId::new(raw).map_err(|e| {
+            cli_refusal(
+                "INVALID_SEAT",
+                e.to_string(),
+                "Use the TELAR_SEAT the host gave this seat.",
+            )
+        })
+    })
+    .transpose()
+}
+
+const ACTIVE_PROJECTION_THRESHOLD: u64 = 2_000;
+
+fn try_load_world_from_active_projection(
+    home: &InstallationHome,
+    store: &SqliteTrailStore,
+    target: SeatTarget<'_>,
+    scope: SeatViewScope,
+) -> Option<ReplayedWorld> {
+    if scope != SeatViewScope::Compact {
+        return None;
+    }
+    let head = store.trail_head().ok()?;
+    if head.last_seq <= ACTIVE_PROJECTION_THRESHOLD {
+        return None;
+    }
+    let seat_id = match target {
+        SeatTarget::Single(sid) => Some(sid.as_str()),
+        SeatTarget::ActiveSeats => None,
+    };
+    let inputs = store.read_active_projection(seat_id).ok()?;
+    let output = project_seat_from_active_subset_with(
+        inputs,
+        (target, scope),
+        (&default_validators(), &mut default_evaluators()),
+    )
+    .ok()?;
+    if let Ok(mut cache) = home.open_replay_cache_rw() {
+        drop(cache.replace_all(&output.checkpoint.to_stored()));
+    }
+    Some(output.world)
+}
+
 fn replay_show_world(
     home: &InstallationHome,
     seat: Option<&str>,
+    mode: ShowMode,
 ) -> Result<(ReplayedWorld, SqliteTrailStore), Refusal> {
     if let Some(seat_id) = seat
         && !home.has_trail()
@@ -298,18 +346,112 @@ fn replay_show_world(
             "Use the TELAR_SEAT the host gave this seat, or run `telar host` once in the configuration's directory to create the installation's home.",
         ));
     }
+    let parsed_seat = parse_optional_seat(seat)?;
     let store = open_readonly_store(home).map_err(|(code, msg)| {
         cli_refusal(code, msg, "Run telar host once to create the trail.")
     })?;
-    let world = replay_from_store_with(&store, &default_validators(), &mut default_evaluators())
-        .map_err(|err| {
-            cli_refusal(
-                "REPLAY_ERROR",
-                err.to_string(),
-                "Run telar replay to see where the trail breaks.",
-            )
-        })?;
-    Ok((world, store))
+    let scope = match mode {
+        ShowMode::Compact => SeatViewScope::Compact,
+        ShowMode::Full => SeatViewScope::Full,
+    };
+    let target = parsed_seat
+        .as_ref()
+        .map_or(SeatTarget::ActiveSeats, SeatTarget::Single);
+    if let Some(world) = try_load_world_from_checkpoint(home, &store, target, scope)
+        .or_else(|| try_load_world_from_active_projection(home, &store, target, scope))
+    {
+        return Ok((world, store));
+    }
+    let output = replay_seat_from_store_with(
+        &store,
+        target,
+        scope,
+        (&default_validators(), &mut default_evaluators()),
+    )
+    .map_err(|err| {
+        cli_refusal(
+            "REPLAY_ERROR",
+            err.to_string(),
+            "Run telar replay to see where the trail breaks.",
+        )
+    })?;
+    if let Ok(mut cache) = home.open_replay_cache_rw() {
+        drop(cache.replace_all(&output.checkpoint.to_stored()));
+    }
+    Ok((output.world, store))
+}
+
+fn checkpoint_matches_head(
+    store: &SqliteTrailStore,
+    meta: &StoredCheckpointMeta,
+    head: &TrailHead,
+    scope: SeatViewScope,
+) -> bool {
+    let coverage_ok = scope == SeatViewScope::Compact || meta.coverage == CheckpointCoverage::Full;
+    coverage_ok
+        && meta.cache_version == CHECKPOINT_VERSION
+        && meta.first_fact_id == head.first_fact_id
+        && meta.last_seq <= head.last_seq
+        && (meta.last_seq == 0
+            || store.fact_id_at(meta.last_seq).ok() == Some(meta.last_fact_id.clone()))
+}
+
+fn try_load_world_from_checkpoint(
+    home: &InstallationHome,
+    store: &SqliteTrailStore,
+    target: SeatTarget<'_>,
+    scope: SeatViewScope,
+) -> Option<ReplayedWorld> {
+    let head = store.trail_head().ok()?;
+    let cache = home.open_replay_cache_readonly().ok()??;
+    let meta = cache.read_meta().ok()??;
+    if !checkpoint_matches_head(store, &meta, &head, scope) {
+        return None;
+    }
+    let delta_entries = if meta.last_seq < head.last_seq {
+        store.read_since(Seq::new(meta.last_seq)?).ok()?
+    } else {
+        Vec::new()
+    };
+    let seat_id = match target {
+        SeatTarget::Single(sid) => Some(sid.as_str()),
+        SeatTarget::ActiveSeats => None,
+    };
+    let stored = if delta_entries.is_empty() && scope == SeatViewScope::Compact {
+        cache.read_compact_subset(seat_id).ok()??
+    } else {
+        cache.read_all().ok()??
+    };
+    let checkpoint = WorldCheckpoint::check(&stored).ok()?;
+    let spec_hashes = checkpoint.required_spec_hashes(&delta_entries, scope, target);
+    let spec_artifacts = store.read_spec_artifacts_by_hashes(&spec_hashes).ok()?;
+    let needs_rules = checkpoint.current_rules_hash() != RulesSpec::default().hash()
+        || delta_entries.iter().any(|e| e.kind == "rules-adopted");
+    let rules_artifacts = if needs_rules {
+        store.read_rules_artifacts().ok()?
+    } else {
+        Vec::new()
+    };
+    let base_seq = checkpoint.last_seq();
+    let inputs = CheckpointDeltaInputs {
+        delta_entries,
+        spec_artifacts,
+        rules_artifacts,
+    };
+    let output = replay_seat_from_checkpoint_with(
+        checkpoint,
+        inputs,
+        |bid| store.has_batch_up_to(bid, base_seq),
+        (target, scope),
+        (&default_validators(), &mut default_evaluators()),
+    )
+    .ok()?;
+    if output.delta.has_changes()
+        && let Ok(mut rw) = home.open_replay_cache_rw()
+    {
+        drop(rw.apply_delta(&output.checkpoint.to_delta_write(&output.delta)));
+    }
+    Some(output.world)
 }
 
 fn collect_seat_section_targets<'a>(
@@ -615,29 +757,43 @@ pub(super) fn stranded_map_with_detail(
         .collect()
 }
 
-pub(super) fn stranded_map_for_home(
-    home: &InstallationHome,
+pub(super) fn stranded_map_from_world(
+    world: &ReplayedWorld,
+    unobservable: &UnobservableMap,
     detail: StuckDetail,
 ) -> BTreeMap<CaseId, String> {
-    let Ok(true) = home.probe_trail() else {
-        return BTreeMap::new();
-    };
-    let Ok(path) = home.trail_path_str() else {
-        return BTreeMap::new();
-    };
-    let Ok(opened) = open_trail_from(&path, TrailMode::Inspect, InstallationSource::None) else {
-        return BTreeMap::new();
-    };
-    let unobs_map = home.read_unobservable(&mut io::sink());
-    let map = stranded_map_with_detail(&opened.engine, &unobs_map, detail);
-    drop(close_plugins(&opened.plugins, &mut io::sink()));
-    map
-}
-
-pub(super) fn stranded_reason_for_case(
-    home: &InstallationHome,
-    cid: &CaseId,
-    detail: StuckDetail,
-) -> Option<String> {
-    stranded_map_for_home(home, detail).remove(cid)
+    let why = |c: &AwaitedCheck| unobservable.get(&awaited_check_key(c));
+    world
+        .stranded_cases(|c| why(c).is_some())
+        .into_iter()
+        .map(|stuck| {
+            let mut waits: Vec<String> = stuck
+                .awaited_checks
+                .iter()
+                .filter_map(|c| {
+                    let check = c.check().as_str();
+                    why(c).map(|u| match detail {
+                        StuckDetail::Host => {
+                            let args = data_map_to_value(c.args());
+                            format!("waits on {check} {args}: {}", u.why)
+                        }
+                        StuckDetail::Scoped => format!("waits on {check} (unobservable)"),
+                    })
+                })
+                .collect();
+            let state = world
+                .cases()
+                .get(&stuck.case_id)
+                .map_or("", |snap| snap.state().as_str());
+            waits.extend(stuck.spent_steps.iter().map(|(step, role)| {
+                format!("step {step} by {role} already ran from {state} and left the case there")
+            }));
+            let reason = if waits.is_empty() {
+                String::from("deadlock")
+            } else {
+                waits.join("; ")
+            };
+            (stuck.case_id, reason)
+        })
+        .collect()
 }

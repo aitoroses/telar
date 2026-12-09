@@ -951,7 +951,7 @@ impl<C: Clock> Engine<MemoryTrailStore, C> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct NextCounters {
     pub(super) case: u64,
     pub(super) seat: u64,

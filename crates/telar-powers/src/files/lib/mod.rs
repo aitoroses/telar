@@ -708,6 +708,23 @@ impl GrantedTx<'_> {
             .map_err(|err| sqlite_err(&err))
     }
 
+    pub fn query_rows<T>(
+        &self,
+        sql: &str,
+        params: &[&dyn ToSql],
+        mut map: impl FnMut(&Row<'_>) -> Result<T, RusqliteError>,
+    ) -> Result<Vec<T>, FilesError> {
+        let mut stmt = self.conn.prepare(sql).map_err(|err| sqlite_err(&err))?;
+        let rows = stmt
+            .query_map(params, |row| map(row))
+            .map_err(|err| sqlite_err(&err))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|err| sqlite_err(&err))?);
+        }
+        Ok(out)
+    }
+
     #[must_use]
     pub fn last_insert_rowid(&self) -> i64 {
         self.conn.last_insert_rowid()

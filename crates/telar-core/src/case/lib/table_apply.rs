@@ -45,6 +45,20 @@ impl WorldReducer {
         }
     }
 
+    pub(super) fn from_checkpoint_parts(
+        table: CaseTable,
+        extension_observations: BTreeMap<StepIndex, ExtensionObservation>,
+        adoption: Option<adoption::AdoptedVersion>,
+    ) -> Self {
+        Self {
+            artifacts: BTreeMap::new(),
+            table,
+            extension_observations,
+            adoption,
+            rules: adoption::RulesState::default(),
+        }
+    }
+
     pub(super) fn register_artifact(&mut self, spec: CasesSpec) {
         self.artifacts.insert(spec.cases_hash().clone(), spec);
     }

@@ -19,7 +19,7 @@ use telar_powers::files::{FileIdentity, FilesError, FilesPower, HeldLock};
 use telar_std::host::{
     SeatAddress, SeatRunnerState, StuckNotice, StuckReason, TELAR_SEAT_ENV, TurnRecord,
 };
-use telar_store::sqlite::{StoredNoticeReply, StuckNoticeReplyStore};
+use telar_store::sqlite::{ReplayCheckpointStore, StoredNoticeReply, StuckNoticeReplyStore};
 
 const STUCK_NOTICES: &str = "stuck-notices.json";
 
@@ -225,6 +225,7 @@ const LAST_ERROR: &str = "last-error.json";
 const HOST_LOG: &str = "host.log";
 const SEAT_RUNNERS: &str = "seat-runners.json";
 const STUCK_NOTICE_REPLIES: &str = "stuck-notice-replies.sqlite";
+const REPLAY_CACHE: &str = "replay-cache.sqlite";
 const ARCHIVE_DIR: &str = "_archive";
 const ARCHIVE_SLOTS: u32 = 1_000;
 
@@ -672,6 +673,50 @@ impl InstallationHome {
             self.write_state_map(STUCK_NOTICES, &loaded.raw)?;
         }
         Ok(())
+    }
+
+    pub(super) fn open_replay_cache_readonly(
+        &self,
+    ) -> Result<Option<ReplayCheckpointStore>, String> {
+        let state = self.state_files()?;
+        if !state
+            .probe_exists(REPLAY_CACHE)
+            .map_err(|e| format!("STATE_ERROR: {e}"))?
+        {
+            return Ok(None);
+        }
+        let db = match state.open_existing_sqlite(REPLAY_CACHE) {
+            Ok(db) => db,
+            Err(FilesError::NotFound { .. }) => return Ok(None),
+            Err(e) => return Err(format!("STATE_ERROR: {e}")),
+        };
+        ReplayCheckpointStore::open_existing(db)
+            .map(Some)
+            .map_err(|e| format!("STATE_ERROR: {e}"))
+    }
+
+    pub(super) fn open_replay_cache_rw(&self) -> Result<ReplayCheckpointStore, String> {
+        let state = self.state_files()?;
+        state
+            .ensure_root()
+            .map_err(|e| format!("STATE_ERROR: {e}"))?;
+        let open_once = || {
+            let db = state
+                .open_sqlite(REPLAY_CACHE)
+                .map_err(|e| format!("STATE_ERROR: {e}"))?;
+            ReplayCheckpointStore::open(db).map_err(|e| format!("STATE_ERROR: {e}"))
+        };
+        if let Ok(store) = open_once() {
+            return Ok(store);
+        }
+        for name in [
+            REPLAY_CACHE,
+            "replay-cache.sqlite-wal",
+            "replay-cache.sqlite-shm",
+        ] {
+            drop(state.remove_file(name));
+        }
+        open_once()
     }
 
     pub(super) fn read_stuck_notice_replies(

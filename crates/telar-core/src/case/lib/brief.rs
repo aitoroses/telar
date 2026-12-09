@@ -148,12 +148,26 @@ pub(super) fn compute_seat_brief(
     seat_id: &SeatId,
     (validators, evaluators): Seams<'_>,
 ) -> Option<SeatBrief> {
-    let seat = table.seats.get(seat_id)?;
     let view = compute_table_seat_view(artifacts, table, seat_id)?;
     let owed = (seat_id, Listing::Owed);
     let debts = compute_seat_debts(artifacts, table, owed, (validators, &mut *evaluators));
-    let focus = focus_cases(seat, &debts, &view, table);
-    let primary = primary_spec(artifacts, table, seat, &debts, &focus);
+    compute_seat_brief_with(
+        artifacts,
+        table,
+        (seat_id, &view, &debts),
+        (validators, evaluators),
+    )
+}
+
+pub(super) fn compute_seat_brief_with(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    (seat_id, view, debts): (&SeatId, &SeatView, &[OpenDebt]),
+    (validators, evaluators): Seams<'_>,
+) -> Option<SeatBrief> {
+    let seat = table.seats.get(seat_id)?;
+    let focus = focus_cases(seat, debts, view, table);
+    let primary = primary_spec(artifacts, table, seat, debts, &focus);
     let pieces = primary.map_or_else(
         || BriefPiece::DEFAULT.to_vec(),
         |(spec, proto)| spec.effective_brief(proto, seat.role()).to_vec(),
@@ -166,14 +180,14 @@ pub(super) fn compute_seat_brief(
             build_owes(
                 artifacts,
                 table,
-                &view,
-                &debts,
+                view,
+                debts,
                 (validators, &mut *evaluators),
             )
         }),
         guide: has(BriefPiece::Guide).then(|| {
             build_guide_set(
-                (artifacts, table, &view),
+                (artifacts, table, view),
                 (seat, &focus),
                 primary_role_guide,
                 (validators, &mut *evaluators),
@@ -181,9 +195,9 @@ pub(super) fn compute_seat_brief(
         }),
         asked: has(BriefPiece::Asked).then(|| build_asked(table, seat_id, &focus)),
         parent_order: has(BriefPiece::ParentOrder)
-            .then(|| build_parent_orders(table, &view, &focus)),
-        file: has(BriefPiece::File).then(|| build_file_refs(artifacts, table, &view, &focus)),
-        summary: has(BriefPiece::Summary).then(|| build_summaries(table, &view, &focus)),
+            .then(|| build_parent_orders(table, view, &focus)),
+        file: has(BriefPiece::File).then(|| build_file_refs(artifacts, table, view, &focus)),
+        summary: has(BriefPiece::Summary).then(|| build_summaries(table, view, &focus)),
         pieces,
     })
 }

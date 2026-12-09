@@ -592,6 +592,7 @@ fn record_state_entry(
     rec.state_entered_at = at;
     if let Some(order) = entered {
         rec.state_entered_order = order;
+        rec.state_since = at;
         for (slot, states) in &proto.slots {
             if !states.contains(mv.from) && states.contains(mv.to) {
                 let count = rec.slot_visits.entry(slot.clone()).or_insert(0);
@@ -715,7 +716,7 @@ fn consume_batch_inputs(
     (ans, msg)
 }
 
-fn next_visit(current: u64) -> Result<JsonInteger, ReplayError> {
+pub(super) fn next_visit(current: u64) -> Result<JsonInteger, ReplayError> {
     JsonInteger::from_u64(current.saturating_add(1)).ok_or_else(|| {
         ReplayError::InvalidTrailEntry(TrailError::MalformedPayload {
             kind: String::from("step-taken"),

@@ -90,12 +90,13 @@ pub(super) fn fold_stored<S: TrailStore, C: Clock>(
         fact: engine.next_fact,
         hook_step: engine.next_hook_step,
     };
+    let mut legacy_active = Some(engine.cases.cases_hash().clone());
     apply_replay_batches(
         &mut reducer,
         &mut counters,
         &entries,
         (&engine.validators, &mut **engine.evaluators.borrow_mut()),
-        Some(engine.cases.cases_hash().clone()),
+        &mut legacy_active,
     )?;
     let cases = active_cases_spec(&reducer, &entries)?;
     Ok(Synced {

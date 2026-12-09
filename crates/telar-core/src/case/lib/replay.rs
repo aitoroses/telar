@@ -1,6 +1,7 @@
 use super::adoption;
 use super::brief::{SeatBrief, compute_seat_brief};
 use super::computed::{BatchEvaluator, RecordedPlugins, recorded_answers};
+use super::delivery::AckStatus;
 use super::engine::NextCounters;
 use super::inbox::{SeatMessage, compute_seat_messages};
 use super::next_steps::{NextStep, compute_next_steps};
@@ -12,17 +13,22 @@ use super::queries::{
 use super::read::{ReadScope, ReadSnapshot};
 use super::restage::restage_batch;
 use super::rule_version::{RuleVersion, batch_version};
+use super::seat_replay::{
+    OpenCaseLiveness, StrandedCase, TargetedSeatData, build_open_liveness,
+    collect_case_state_since, compute_stranded,
+};
 use super::table_apply::join_display;
 use super::{
-    ActiveWait, AwaitedCheck, CaseSnapshot, PendingAction, ReplayError, Seams, WorldReducer,
+    ActiveWait, AwaitedCheck, CasePhase, CaseSnapshot, PendingAction, ReplayError, Seams,
+    WorldReducer,
 };
 use crate::protocol::{CaseId, CasesHash, CasesSpec, RoleName, ValidatorRegistry};
 use crate::seat::{Principal, SeatId, SeatRecord, SeatView};
 use crate::trail::{
     BatchId, Entry, ExtensionObservation, Fact, OpenOrigin, Seq, StepIndex, StoredEntry,
-    TrailError, TrailStore,
+    StoredSpecArtifact, TrailError, TrailStore,
 };
-use crate::world::{CheckEvaluator, NoEvaluators};
+use crate::world::{CheckEvaluator, NoEvaluators, TimestampMs};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,9 +50,63 @@ pub struct ReplayedWorld {
     awaited_checks: Vec<AwaitedCheck>,
     pending_actions: Vec<PendingAction>,
     active_waits: BTreeMap<CaseId, ActiveWait>,
+    case_state_since: BTreeMap<CaseId, TimestampMs>,
+    open_liveness: BTreeMap<CaseId, OpenCaseLiveness>,
 }
 
+type SeatWorldCaseMaps = (
+    BTreeMap<CaseId, Vec<OpenDebt>>,
+    BTreeMap<CaseId, CaseProgress>,
+    BTreeMap<CaseId, ActiveWait>,
+);
+
+type SeatWorldMetaMaps = (
+    BTreeMap<CaseId, TimestampMs>,
+    BTreeMap<CaseId, OpenCaseLiveness>,
+);
+
 impl ReplayedWorld {
+    pub(super) fn from_seat_parts(
+        reducer: &WorldReducer,
+        (debts, case_progress, active_waits): SeatWorldCaseMaps,
+        seat_data: TargetedSeatData,
+        (case_state_since, open_liveness): SeatWorldMetaMaps,
+    ) -> Self {
+        Self {
+            specs: reducer.artifacts.clone(),
+            cases: reducer.snapshots(),
+            seats: reducer.table.seats.clone(),
+            role_availability: reducer.table.role_availability.clone(),
+            debts,
+            next_steps: BTreeMap::new(),
+            case_progress,
+            seat_debts: seat_data.debts,
+            seat_optional_steps: seat_data.optional_steps,
+            seat_messages: seat_data.messages,
+            seat_views: seat_data.views,
+            seat_briefs: seat_data.briefs,
+            extension_observations: reducer.extension_observations.clone(),
+            entries: Vec::new(),
+            awaited_checks: Vec::new(),
+            pending_actions: reducer.table.pending_actions.values().cloned().collect(),
+            active_waits,
+            case_state_since,
+            open_liveness,
+        }
+    }
+
+    #[must_use]
+    pub fn case_state_since(&self, case_id: &CaseId) -> Option<TimestampMs> {
+        self.case_state_since.get(case_id).copied()
+    }
+
+    #[must_use]
+    pub fn stranded_cases(
+        &self,
+        unobservable: impl Fn(&AwaitedCheck) -> bool,
+    ) -> Vec<StrandedCase> {
+        compute_stranded(&self.cases, &self.open_liveness, unobservable)
+    }
     #[must_use]
     pub const fn specs(&self) -> &BTreeMap<CasesHash, CasesSpec> {
         &self.specs
@@ -179,12 +239,13 @@ pub(super) fn replay_entries_with(
     load_replay_artifacts_with(store, &mut reducer, known_specs)?;
     let entries = check_and_verify_batches(store.read_all()?)?;
     let mut counters = NextCounters::FIRST;
+    let mut legacy_active = None;
     apply_replay_batches(
         &mut reducer,
         &mut counters,
         &entries,
         (validators, evaluators),
-        None,
+        &mut legacy_active,
     )?;
     Ok((reducer, entries))
 }
@@ -194,7 +255,7 @@ pub(super) fn apply_replay_batches(
     counters: &mut NextCounters,
     entries: &[Entry],
     (validators, evaluators): (&ValidatorRegistry, &mut dyn CheckEvaluator),
-    mut legacy_active: Option<CasesHash>,
+    legacy_active: &mut Option<CasesHash>,
 ) -> Result<(), ReplayError> {
     for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
         verify_batch_timestamp(batch)?;
@@ -204,10 +265,9 @@ pub(super) fn apply_replay_batches(
             }
             continue;
         }
-        legacy_active = batch
-            .last()
-            .map(|entry| entry.spec_version().clone())
-            .or(legacy_active);
+        if let Some(last) = batch.last() {
+            *legacy_active = Some(last.spec_version().clone());
+        }
         let version = batch_version(reducer.artifacts(), batch)?;
         if can_fallback_to_miss_child(reducer, version, batch) {
             replay_batch_with_fallback(reducer, counters, batch, (validators, evaluators))?;
@@ -324,39 +384,59 @@ fn verify_batch_timestamp(batch: &[Entry]) -> Result<(), ReplayError> {
     Ok(())
 }
 
+type CaseDebtsAndSteps = (
+    BTreeMap<CaseId, Vec<OpenDebt>>,
+    BTreeMap<CaseId, Vec<NextStep>>,
+);
+
+fn collect_case_debts_and_steps(
+    reducer: &WorldReducer,
+    (validators, evaluators): Seams<'_>,
+) -> CaseDebtsAndSteps {
+    let mut debts = BTreeMap::new();
+    let mut next_steps = BTreeMap::new();
+    for (cid, rec) in &reducer.table.cases {
+        let has_open_ack = rec.messages.iter().any(|m| m.ack_status == AckStatus::Open);
+        if rec.snapshot.phase == CasePhase::Open || has_open_ack {
+            debts.insert(
+                cid.clone(),
+                compute_case_debts(
+                    &reducer.artifacts,
+                    &reducer.table,
+                    (cid, None, Listing::Owed),
+                    (validators, &mut *evaluators),
+                ),
+            );
+        }
+        if rec.snapshot.phase == CasePhase::Open {
+            next_steps.insert(
+                cid.clone(),
+                compute_next_steps(
+                    &reducer.artifacts,
+                    &reducer.table,
+                    cid,
+                    (validators, &mut *evaluators),
+                ),
+            );
+        }
+    }
+    (debts, next_steps)
+}
+
 fn build_replayed_world(
     reducer: &WorldReducer,
     entries: Vec<Entry>,
     (validators, evaluators): Seams<'_>,
 ) -> ReplayedWorld {
-    let mut debts = BTreeMap::new();
-    let mut next_steps = BTreeMap::new();
-    for cid in reducer.table.cases.keys() {
-        debts.insert(
-            cid.clone(),
-            compute_case_debts(
-                &reducer.artifacts,
-                &reducer.table,
-                (cid, None, Listing::Owed),
-                (validators, &mut *evaluators),
-            ),
-        );
-        next_steps.insert(
-            cid.clone(),
-            compute_next_steps(
-                &reducer.artifacts,
-                &reducer.table,
-                cid,
-                (validators, &mut *evaluators),
-            ),
-        );
-    }
+    let (debts, next_steps) = collect_case_debts_and_steps(reducer, (validators, &mut *evaluators));
     let case_progress = collect_case_progress(reducer, (validators, &mut *evaluators));
     let seat_debts = collect_seat_debts(reducer, (validators, &mut *evaluators));
     let seat_optional_steps = collect_seat_optional_steps(reducer, (validators, &mut *evaluators));
     let seat_messages = collect_seat_messages(reducer);
     let seat_views = collect_seat_views(reducer);
     let seat_briefs = collect_seat_briefs(reducer, (validators, &mut *evaluators));
+    let open_liveness = build_open_liveness(reducer, (validators, &mut *evaluators));
+    let case_state_since = collect_case_state_since(reducer);
     ReplayedWorld {
         specs: reducer.artifacts.clone(),
         cases: reducer.snapshots(),
@@ -375,6 +455,8 @@ fn build_replayed_world(
         active_waits: collect_active_waits(reducer),
         extension_observations: reducer.extension_observations.clone(),
         entries,
+        case_state_since,
+        open_liveness,
     }
 }
 
@@ -385,8 +467,9 @@ fn collect_case_progress(
     reducer
         .table
         .cases
-        .keys()
-        .filter_map(|cid| {
+        .iter()
+        .filter(|(_, rec)| rec.snapshot.phase == CasePhase::Open)
+        .filter_map(|(cid, _)| {
             let p = compute_case_progress(
                 &reducer.artifacts,
                 &reducer.table,
@@ -405,8 +488,9 @@ fn collect_seat_optional_steps(
     reducer
         .table
         .seats
-        .keys()
-        .map(|sid| {
+        .iter()
+        .filter(|(_, seat)| seat.as_active().is_some())
+        .map(|(sid, _)| {
             let steps = compute_seat_optional_steps(
                 &reducer.artifacts,
                 &reducer.table,
@@ -434,8 +518,9 @@ fn collect_seat_debts(
     reducer
         .table
         .seats
-        .keys()
-        .map(|sid| {
+        .iter()
+        .filter(|(_, seat)| seat.as_active().is_some())
+        .map(|(sid, _)| {
             let d = compute_seat_debts(
                 &reducer.artifacts,
                 &reducer.table,
@@ -492,7 +577,15 @@ pub(super) fn load_replay_artifacts_with(
     known_specs: &[CasesSpec],
 ) -> Result<(), ReplayError> {
     reducer.rules.load(store)?;
-    for raw_artifact in store.read_spec_artifacts()? {
+    load_stored_spec_artifacts(reducer, store.read_spec_artifacts()?, known_specs)
+}
+
+pub(super) fn load_stored_spec_artifacts(
+    reducer: &mut WorldReducer,
+    raw_artifacts: Vec<StoredSpecArtifact>,
+    known_specs: &[CasesSpec],
+) -> Result<(), ReplayError> {
+    for raw_artifact in raw_artifacts {
         let checked = raw_artifact.check().map_err(|err| {
             if let TrailError::ArtifactHashMismatch { expected, actual } = err {
                 ReplayError::ArtifactHashMismatch { expected, actual }

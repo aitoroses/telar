@@ -3,6 +3,8 @@ mod admission;
 mod adoption;
 mod answer;
 mod brief;
+mod checkpoint;
+mod checkpoint_codec;
 mod computed;
 mod delivery;
 mod digest;
@@ -20,6 +22,7 @@ mod next_steps;
 mod optional_steps;
 mod progress;
 mod project;
+mod projection;
 mod queries;
 mod read;
 mod reducer;
@@ -27,6 +30,7 @@ mod refusal;
 mod replay;
 mod restage;
 mod rule_version;
+mod seat_replay;
 mod steps;
 mod table_apply;
 mod wait_withdraw;
@@ -39,6 +43,11 @@ pub use self::brief::{
     BriefContractGuide, BriefDebt, BriefFileRef, BriefGuideSet, BriefParentOrder, BriefStep,
     BriefStepGuide, BriefYou, SeatBrief,
 };
+pub use self::checkpoint::{
+    CHECKPOINT_VERSION, CheckpointCoverage, CheckpointDelta, CheckpointWrite, StoredCheckpointMeta,
+    StoredWorldCheckpoint, WorldCheckpoint,
+};
+pub use self::checkpoint_codec::{StoredCaseRecord, StoredSeatRecord};
 pub use self::delivery::AckStatus;
 pub use self::engine::Engine;
 pub use self::engine_errors::{
@@ -51,13 +60,21 @@ pub use self::next_steps::{NeedStatus, NextNeed, NextStep};
 pub use self::optional_steps::OptionalStep;
 pub use self::progress::{CaseProgress, MissingNeed, UnreadCaseMessage};
 pub use self::project::{ProjectedCase, project_cases};
+pub use self::projection::{
+    ActiveProjectionHead, ActiveProjectionInputs, project_seat_from_active_subset_with,
+};
 pub use self::queries::{
     AnswerNeed, DebtReason, DebtSubject, MessageMove, OpenDebt, OpenReceipt, ReceiptKind,
+    SeatViewScope,
 };
 pub use self::read::{AwaitedCase, CaseDoc, ReadScope, ReadSnapshot, SeatDoc, SeatFilter};
 pub use self::refusal::Refusal;
 pub use self::replay::{
     ReplayedWorld, replay_from_store, replay_from_store_with, replay_view_from_store_with,
+};
+pub use self::seat_replay::{
+    CheckpointDeltaInputs, SeatReplayOutput, SeatTarget, StrandedCase,
+    replay_seat_from_checkpoint_with, replay_seat_from_store_with,
 };
 pub use self::wait_withdraw::ActiveWait;
 
@@ -463,6 +480,8 @@ pub enum ReplayError {
     InvalidWait { case_id: String, reason: String },
     #[error("invalid withdraw on {case_id}: {reason}")]
     InvalidWithdraw { case_id: String, reason: String },
+    #[error("invalid replay checkpoint: {message}")]
+    InvalidCheckpoint { message: String },
 }
 
 pub(super) enum CheckArgProblem {
@@ -558,6 +577,7 @@ pub(super) struct CaseRecord {
     pub active_wait: Option<ActiveWait>,
     pub state_entered_order: u64,
     pub state_entered_at: TimestampMs,
+    pub state_since: TimestampMs,
     pub slot_visits: BTreeMap<SlotName, u64>,
 }
 
@@ -619,6 +639,7 @@ impl CaseRecord {
             active_wait: None,
             state_entered_order: 0,
             state_entered_at: TimestampMs::new(0),
+            state_since: TimestampMs::new(0),
             slot_visits: BTreeMap::new(),
         }
     }

@@ -170,6 +170,13 @@ pub struct SeatRecord {
     phase: SeatPhase,
 }
 
+type RestoredSeatParts = (
+    SeatHolder,
+    Option<SeatIdentity>,
+    BTreeSet<NonEmptyString>,
+    SeatPhase,
+);
+
 impl SeatRecord {
     #[must_use]
     pub fn new(id: SeatId, role: RoleName, binding: ValidatedSeatKey) -> Self {
@@ -238,6 +245,26 @@ impl SeatRecord {
         match self.phase {
             SeatPhase::Active => Some(ActiveSeat(self)),
             SeatPhase::Closed => None,
+        }
+    }
+    #[must_use]
+    pub(crate) const fn work_ids(&self) -> &BTreeSet<NonEmptyString> {
+        &self.work
+    }
+    #[must_use]
+    pub(crate) fn from_restored(
+        (id, role, binding, labels): (SeatId, RoleName, SeatKey, SeatLabels),
+        (holder, identity, work, phase): RestoredSeatParts,
+    ) -> Self {
+        Self {
+            id,
+            role,
+            binding,
+            labels,
+            holder,
+            identity,
+            work,
+            phase,
         }
     }
 }
@@ -366,6 +393,14 @@ impl SeatView {
     pub const fn case_data(&self) -> &BTreeMap<CaseId, DataMap> {
         &self.case_data
     }
+    #[must_use]
+    pub(crate) fn compute_scoped(
+        seat: &SeatRecord,
+        nodes: &BTreeMap<CaseId, ViewCaseNode<'_>>,
+        data_ids: Option<&BTreeSet<CaseId>>,
+    ) -> Self {
+        compute_seat_view_inner(seat, nodes, data_ids)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -382,6 +417,14 @@ pub struct ViewCaseNode<'a> {
 pub fn compute_seat_view(
     seat: &SeatRecord,
     nodes: &BTreeMap<CaseId, ViewCaseNode<'_>>,
+) -> SeatView {
+    compute_seat_view_inner(seat, nodes, None)
+}
+
+fn compute_seat_view_inner(
+    seat: &SeatRecord,
+    nodes: &BTreeMap<CaseId, ViewCaseNode<'_>>,
+    data_ids: Option<&BTreeSet<CaseId>>,
 ) -> SeatView {
     let anchors = nodes.values().filter(|n| binding_admits(seat, n.seating));
     let children = children_of(nodes);
@@ -406,6 +449,7 @@ pub fn compute_seat_view(
     }
     let case_data = visible
         .iter()
+        .filter(|id| data_ids.is_none_or(|keep| keep.contains(*id)))
         .filter_map(|id| nodes.get(id).map(|n| (id.clone(), n.seating.data.clone())))
         .collect();
     SeatView {

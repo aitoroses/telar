@@ -1,6 +1,9 @@
+mod checkpoint;
 mod local;
+mod projection;
 mod view;
 
+pub use self::checkpoint::ReplayCheckpointStore;
 pub use self::local::{StoredNoticeReply, StuckNoticeReplyStore};
 pub use self::view::ViewFilter;
 use self::view::copy_view;
@@ -11,12 +14,13 @@ use rusqlite::types::{Type, Value as SqlValue, ValueRef};
 use rusqlite::{Error as RusqliteError, Row, ToSql, params};
 use serde_json::{Map, Number, Value};
 use std::collections::BTreeSet;
+use telar_core::case::ActiveProjectionInputs;
 use telar_core::protocol::{
     CaseId, CasesHash, JsonInteger, RulesSpec, parse_exact_json, sha256_hex,
 };
 use telar_core::trail::{
-    Entry, Seq, StoreError, StoredEntry, StoredProvenance, StoredRulesArtifact, StoredSpecArtifact,
-    TrailStore,
+    BatchId, Entry, Seq, StoreError, StoredEntry, StoredProvenance, StoredRulesArtifact,
+    StoredSpecArtifact, TrailStore,
 };
 use telar_core::world::TimestampMs;
 use telar_powers::files::{FilesError, GrantedSqlite};
@@ -128,6 +132,13 @@ const SELECT_CASE_SQL: &str = "SELECT seq, batch_id, id, at_ms, spec_version, ca
 const SELECT_SINCE_SQL: &str = "SELECT seq, batch_id, id, at_ms, spec_version, case_id, source, ref, method, kind, payload FROM facts WHERE seq > ?1 ORDER BY seq ASC";
 const INSERT_FACT_SQL: &str = "INSERT INTO facts (batch_id, id, at_ms, spec_version, case_id, source, ref, method, kind, payload) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrailHead {
+    pub first_fact_id: Option<String>,
+    pub last_seq: u64,
+    pub last_fact_id: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct SqliteTrailStore {
     db: GrantedSqlite,
@@ -137,6 +148,92 @@ impl SqliteTrailStore {
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let db = GrantedSqlite::open_in_memory().map_err(|err| map_files_err(&err))?;
         Self::open_granted(db)
+    }
+
+    pub fn read_active_projection(
+        &self,
+        target_seat: Option<&str>,
+    ) -> Result<ActiveProjectionInputs, StoreError> {
+        projection::read_active_projection(self, target_seat)
+    }
+
+    pub fn trail_head(&self) -> Result<TrailHead, StoreError> {
+        let first = self
+            .db
+            .query_rows(
+                "SELECT id FROM facts ORDER BY seq ASC LIMIT 1",
+                &[],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|err| map_files_err(&err))?;
+        let last = self
+            .db
+            .query_rows(
+                "SELECT seq, id FROM facts ORDER BY seq DESC LIMIT 1",
+                &[],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .map_err(|err| map_files_err(&err))?;
+        let (last_seq, last_fact_id) = match last.into_iter().next() {
+            Some((seq, id)) => {
+                let seq_u64 = u64::try_from(seq).map_err(|_err| StoreError::Constraint {
+                    message: format!("negative seq {seq}"),
+                })?;
+                (seq_u64, Some(id))
+            }
+            None => (0, None),
+        };
+        Ok(TrailHead {
+            first_fact_id: first.into_iter().next(),
+            last_seq,
+            last_fact_id,
+        })
+    }
+
+    pub fn fact_id_at(&self, seq: u64) -> Result<Option<String>, StoreError> {
+        let seq_i64 = i64::try_from(seq).map_err(|_err| StoreError::Constraint {
+            message: format!("seq {seq} out of range"),
+        })?;
+        let rows = self
+            .db
+            .query_rows("SELECT id FROM facts WHERE seq = ?1", &[&seq_i64], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|err| map_files_err(&err))?;
+        Ok(rows.into_iter().next())
+    }
+
+    pub fn has_batch_up_to(&self, batch_id: &BatchId, seq: u64) -> Result<bool, StoreError> {
+        let seq_i64 = i64::try_from(seq).map_err(|_err| StoreError::Constraint {
+            message: format!("seq {seq} out of range"),
+        })?;
+        let rows = self
+            .db
+            .query_rows(
+                "SELECT 1 FROM facts WHERE batch_id = ?1 AND seq <= ?2 LIMIT 1",
+                params![batch_id.as_str(), seq_i64],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|err| map_files_err(&err))?;
+        Ok(!rows.is_empty())
+    }
+
+    pub fn read_spec_artifacts_by_hashes(
+        &self,
+        hashes: &BTreeSet<CasesHash>,
+    ) -> Result<Vec<StoredSpecArtifact>, StoreError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys: Vec<&str> = hashes.iter().map(CasesHash::as_str).collect();
+        let placeholders = vec!["?"; keys.len()].join(", ");
+        let sql = format!(
+            "SELECT cases_hash, canonical_json, stored_at_ms FROM spec_artifacts WHERE cases_hash IN ({placeholders}) ORDER BY cases_hash ASC"
+        );
+        let refs: Vec<&dyn ToSql> = keys.iter().map(|k| -> &dyn ToSql { k }).collect();
+        self.db
+            .query_rows(&sql, &refs, map_artifact_row)
+            .map_err(|err| map_files_err(&err))
     }
 
     pub fn read_case(&self, case: &CaseId) -> Result<Vec<StoredEntry>, StoreError> {
