@@ -19,7 +19,7 @@
     "format": { "const": "telar.show/2" },
     "instance": { "$ref": "#/$defs/nonEmptyString" },
     "digest": {
-      "description": "SHA-256 hex digest over the seat's owed debts and unread messages. Excludes optionalSteps so optional transitions do not trigger seat wakeups.",
+      "description": "SHA-256 hex digest over the seat's owed debts and open-case unread messages. Excludes optionalSteps so optional transitions do not trigger seat wakeups.",
       "$ref": "#/$defs/hash"
     },
     "seat": {

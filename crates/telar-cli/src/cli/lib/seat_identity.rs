@@ -4,7 +4,7 @@ use super::query::open_readonly_store;
 use super::refusal::{cli_refusal, render_refusal};
 use super::{default_evaluators, default_validators};
 use telar_core::case::{
-    DebtSubject, Engine, Refusal, ReplayedWorld, SeatMessage, replay_from_store_with,
+    DebtSubject, Engine, Refusal, ReplayedWorld, replay_from_store_with, seat_is_actionable,
 };
 use telar_core::protocol::{CaseId, FactId, NonEmptyString};
 use telar_core::seat::{SeatHolder, SeatId, SeatPhase, SeatRecord};
@@ -243,10 +243,7 @@ pub(super) fn resolve_manual_seat_for_show_world(
     let owing: Vec<(&SeatId, &SeatRecord)> = all
         .iter()
         .copied()
-        .filter(|(sid, _)| {
-            !world.seat_debts(sid).is_empty()
-                || world.seat_messages(sid).iter().any(SeatMessage::is_unread)
-        })
+        .filter(|(sid, _)| seat_is_actionable(world.seat_debts(sid), world.seat_messages(sid)))
         .collect();
     let candidates = if owing.is_empty() { all } else { owing };
     match candidates.as_slice() {

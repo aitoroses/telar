@@ -79,8 +79,13 @@
           "stateSince": { "$ref": "#/$defs/utc" },
           "ageMs": { "type": "integer", "minimum": 0 },
           "waitingOn": {
+            "description": "Role names that currently hold a turn on the case (waiting debts or open unread messages).",
             "type": "array",
             "items": { "$ref": "#/$defs/nonEmptyString" }
+          },
+          "missing": {
+            "description": "Formatted missing need when the open case is waiting with no actionable role, derived from the same CaseProgress as waitingOn and rendered in the WAITS ON column.",
+            "$ref": "#/$defs/nonEmptyString"
           },
           "gateBroken": {
             "description": "True when the open case is blocked by an unobservable or errored check.",

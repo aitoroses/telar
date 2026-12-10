@@ -256,4 +256,239 @@ mod tests {
         let fail_doc: Value = serde_json::from_slice(&check_fail.get_output().stdout).unwrap();
         assert_eq!(fail_doc["instances"][0]["host"], serde_json::json!("error"));
     }
+
+    fn parity_installation_ts() -> &'static str {
+        r#"import { ack, answer, contract, defineClass, defineInstallation, defineRunner, guide, installation, message, protocol, role, step, t, type StandardSchema } from "telar/spec";
+const w = role("worker", { view: "all" });
+const l = role("lead", { view: "all" });
+const b = role("bot", { view: "all" });
+const ops = defineClass("ops", { authorized: [w, l, b] });
+const note = contract("note", { text: t.string({ nonEmpty: true }) });
+const ask = message("ask", { payload: contract("ask-p", { text: t.string({ nonEmpty: true }) }), template: (p) => guide`Ask: ${p.text}`, ack: ack.none() });
+const opts: StandardSchema<{}> = { "~standard": { version: 1, vendor: "acme", validate: () => ({ value: {} }) } };
+const stub = defineRunner({ id: "acme/runner/stub/1", options: opts,
+  wake: ({ seat }) => ({ ref: "thread-" + seat.seat, state: "working", holder: { runner: "stub", thread: "thread-" + seat.seat } }),
+  poll: ({ ref }) => ({ ref, state: "working" }),
+  end: () => {} });
+const talk = protocol("talk", { states: ["open", "done", "reviewed"], start: "open", final: ["done", "reviewed"], data: {},
+  steps: [step("finish", { from: "open", to: "done", needs: [answer(w, note)] }), step("review", { from: "open", to: "reviewed", optional: true, needs: [answer(l, note)] })] });
+const chat = protocol("chat", { states: ["open", "done"], start: "open", final: ["done"], data: {},
+  steps: [step("end", { from: "open", to: "done", optional: true, needs: [answer(w, note)] })] });
+const job = protocol("job", { states: ["open", "build", "done"], start: "open", final: ["done"], data: {},
+  steps: [step("start", { from: "open", to: "build", needs: [answer(w, note)] }), step("build", { from: "build", to: "done", needs: [answer(b, note)] })] });
+const stand = protocol("stand", { states: ["open", "done"], start: "open", final: ["done"], standing: ["open"], data: {},
+  steps: [step("close", { from: "open", to: "done", needs: [answer(b, note)] })] });
+export const acme = defineInstallation({ name: "acme", runners: [stub],
+  spec: ({ name }) => installation({ name, roles: [w, l, b], classes: [ops], root: talk, protocols: [talk, chat, job, stand], messages: [ask], roster: { seating: {}, caps: {}, grants: {} } }),
+});
+export const { declare, call } = acme;
+"#
+    }
+
+    fn setup_parity_home(tag: &str, cases_ts: &str) -> Home {
+        let home = Home::new(tag, "acme");
+        fs::write(
+            home.config.join("installation.ts"),
+            parity_installation_ts(),
+        )
+        .unwrap();
+        home.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .success();
+        let cfg = format!(
+            "import {{ acme as installation }} from \"./installation.ts\";\nexport default installation.config({{ name: \"acme\", seating: {{ runner: \"acme/runner/stub/1\", roles: {{ worker: {{ manual: true }}, lead: {{ manual: true }} }} }}, initialCases: [{cases_ts}] }} as never);\n"
+        );
+        fs::write(home.config.join("telar.config.ts"), cfg).unwrap();
+        home.telar().args(["host", "--once"]).assert().success();
+        home
+    }
+
+    fn run_json(cmd: &mut Command) -> Value {
+        let out = cmd.assert().success().get_output().stdout.clone();
+        serde_json::from_slice(&out).unwrap()
+    }
+
+    fn group_has(status: &Value, group: &str, case_id: &str) -> bool {
+        status
+            .get(group)
+            .and_then(Value::as_array)
+            .is_some_and(|rows| rows.iter().any(|r| r["case"] == case_id))
+    }
+
+    fn cases_row<'a>(cases: &'a Value, case_id: &str) -> &'a Value {
+        cases["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["case"] == case_id)
+            .unwrap()
+    }
+
+    fn json_i64(v: &Value) -> i64 {
+        serde_json::from_value(v.clone()).unwrap()
+    }
+
+    fn seat_for_case_role(home: &Home, case_id: &str, role: &str) -> String {
+        for idx in 1..=12 {
+            let sid = format!("s-{idx:06}");
+            let out = home.seat(&sid).args(["show", "--json"]).output().unwrap();
+            if !out.status.success() {
+                continue;
+            }
+            let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+            if doc["seat"]["role"] == role && doc["seat"]["binding"]["case"] == case_id {
+                return sid;
+            }
+        }
+        panic!("no seat found for {case_id} {role}");
+    }
+
+    fn assert_waiting_and_idle_parity(home: &Home, status: &Value, cases: &Value) {
+        assert!(group_has(status, "waiting", "c-000002"));
+        let expected_wait = status["waiting"][0]["missing"].as_str().unwrap();
+        assert!(expected_wait.contains("c-000001 (open)"), "{expected_wait}");
+        assert_eq!(
+            cases_row(cases, "c-000002")["waitingOn"],
+            serde_json::json!([])
+        );
+        assert_eq!(cases_row(cases, "c-000002")["missing"], expected_wait);
+        let cases_out = home.telar().args(["cases"]).output().unwrap();
+        assert!(cases_out.status.success(), "{cases_out:?}");
+        let cases_text = String::from_utf8(cases_out.stdout).unwrap();
+        assert!(
+            cases_text
+                .lines()
+                .any(|line| line.contains("c-000002") && line.contains(expected_wait)),
+            "{cases_text}"
+        );
+        let c2_case = run_json(home.telar().args(["case", "c-000002", "--json"]));
+        assert_eq!(c2_case["status"]["missing"], expected_wait);
+
+        assert!(group_has(status, "idle", "c-000003"));
+        assert!(!group_has(status, "waiting", "c-000003"));
+        assert_eq!(
+            run_json(home.telar().args(["case", "c-000003", "--json"]))["status"]["kind"],
+            "idle"
+        );
+        assert_eq!(
+            cases_row(cases, "c-000003")["waitingOn"],
+            serde_json::json!([])
+        );
+        let chat_worker = seat_for_case_role(home, "c-000003", "worker");
+        let worker_show = run_json(home.seat(&chat_worker).args(["show", "--json"]));
+        assert!(
+            worker_show["optionalSteps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["case"] == "c-000003")
+        );
+
+        assert!(group_has(status, "idle", "c-000004"));
+        assert!(!group_has(status, "running", "c-000004"));
+        assert_eq!(
+            run_json(home.telar().args(["case", "c-000004", "--json"]))["status"]["kind"],
+            "idle"
+        );
+    }
+
+    fn assert_running_turn_start_age(home: &Home) {
+        let job_worker = seat_for_case_role(home, "c-000005", "worker");
+        home.seat(&job_worker)
+            .args(["answer", "c-000005", "note.json"])
+            .assert()
+            .success();
+        home.telar().args(["host", "--once"]).assert().success();
+        let turns_dir = home.state_dir().join("turns");
+        let turn_path = fs::read_dir(&turns_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| fs::read_to_string(p).is_ok_and(|s| s.contains("c-000005")))
+            .unwrap();
+        let mut turn: Value =
+            serde_json::from_str(&fs::read_to_string(&turn_path).unwrap()).unwrap();
+        let shifted = json_i64(&turn["startedAtMs"]).saturating_add(120_000);
+        turn["startedAtMs"] = serde_json::json!(shifted);
+        fs::write(&turn_path, turn.to_string()).unwrap();
+
+        let status_running = status_json(home);
+        let running_row = status_running["running"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["case"] == "c-000005")
+            .unwrap();
+        assert_eq!(json_i64(&running_row["sinceMs"]), shifted);
+    }
+
+    fn assert_closed_ask_parity(home: &Home) {
+        let lead = seat_for_case_role(home, "c-000001", "lead");
+        let worker = seat_for_case_role(home, "c-000001", "worker");
+        let status_open = status_json(home);
+        let cases_open = run_json(home.telar().args(["cases", "--json"]));
+        let lead_open = run_json(home.seat(&lead).args(["show", "--json"]));
+        let ask_id = lead_open["unread"][0]["message"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(group_has(&status_open, "yourTurn", "c-000001"));
+        let c1_case = run_json(home.telar().args(["case", "c-000001", "--json"]));
+        assert!(
+            c1_case["waitingOn"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["role"] == "lead")
+        );
+        assert!(
+            cases_row(&cases_open, "c-000001")["waitingOn"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r == "lead")
+        );
+        assert_waiting_and_idle_parity(home, &status_open, &cases_open);
+
+        fs::write(home.config.join("note.json"), r#"{"text":"done"}"#).unwrap();
+        home.seat(&worker)
+            .args(["answer", "c-000001", "note.json"])
+            .assert()
+            .success();
+        let lead_closed = run_json(home.seat(&lead).args(["show", "--json"]));
+        assert_eq!(lead_closed["unread"], serde_json::json!([]));
+        assert!(!group_has(&status_json(home), "yourTurn", "c-000001"));
+        home.seat(&lead).args(["read", &ask_id]).assert().success();
+    }
+
+    #[test]
+    fn three_views_agree_on_closed_ask_waits_on_idle_standby_and_turn_start_age() {
+        let initial = concat!(
+            "{ kind: \"open\", protocol: \"talk\", data: {} }, ",
+            "{ kind: \"open\", protocol: \"talk\", data: {} }, ",
+            "{ kind: \"open\", protocol: \"chat\", data: {} }, ",
+            "{ kind: \"open\", protocol: \"stand\", data: {} }, ",
+            "{ kind: \"open\", protocol: \"job\", data: {} }",
+        );
+        let home = setup_parity_home("three-views-parity", initial);
+        fs::write(
+            home.config.join("ask.json"),
+            r#"{"to":"lead","kind":"ask","payload":{"text":"ping"}}"#,
+        )
+        .unwrap();
+        home.telar()
+            .args(["send", "c-000001", "ask.json", "--as", "worker"])
+            .assert()
+            .success();
+        home.telar()
+            .args([
+                "wait", "c-000002", "--on", "c-000001", "--reason", "dep", "--as", "worker",
+            ])
+            .assert()
+            .success();
+        assert_closed_ask_parity(&home);
+        assert_running_turn_start_age(&home);
+        home.telar().arg("replay").assert().success();
+    }
 }

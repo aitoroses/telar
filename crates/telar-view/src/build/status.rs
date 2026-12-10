@@ -1,8 +1,8 @@
 use super::lib::iso;
 use crate::doc::{
     CasesScope, StatusActionableDoc, StatusCheckDoc, StatusCheckErrorDoc, StatusDoc,
-    StatusErrorDoc, StatusInstanceDoc, StatusPinnedDoc, StatusRotatedDoc, StatusSeatKeyErrorDoc,
-    StatusSinceDoc, StatusStuckDoc, StatusUnobservableDoc, StatusWaitingDoc,
+    StatusErrorDoc, StatusIdleDoc, StatusInstanceDoc, StatusPinnedDoc, StatusRotatedDoc,
+    StatusSeatKeyErrorDoc, StatusSinceDoc, StatusStuckDoc, StatusUnobservableDoc, StatusWaitingDoc,
 };
 use std::collections::BTreeSet;
 use telar_core::case::{CaseSnapshot, MissingNeed, ReplayedWorld};
@@ -21,6 +21,7 @@ pub enum StatusCaseKind {
     Waiting {
         missing: String,
     },
+    Idle,
     Stuck {
         role: Option<String>,
         reason: String,
@@ -258,10 +259,7 @@ fn format_children_need(
 #[must_use]
 pub fn status(inputs: &StatusInputs) -> StatusDoc {
     let mut instances = Vec::with_capacity(inputs.instances.len());
-    let mut your_turn = Vec::new();
-    let mut stuck = Vec::new();
-    let mut running = Vec::new();
-    let mut waiting = Vec::new();
+    let mut buckets = StatusBuckets::default();
     let scope = if inputs.multi_instance {
         CasesScope::Multi
     } else {
@@ -270,15 +268,10 @@ pub fn status(inputs: &StatusInputs) -> StatusDoc {
     for inst in &inputs.instances {
         instances.push(build_instance_doc(inst, inputs.now));
         for item in &inst.cases {
-            push_case(
-                item,
-                scope,
-                inputs.now,
-                (&mut your_turn, &mut stuck, &mut running, &mut waiting),
-            );
+            push_case(item, scope, inputs.now, &mut buckets);
         }
     }
-    sort_status_groups(&mut your_turn, &mut stuck, &mut running, &mut waiting);
+    sort_status_groups(&mut buckets);
     let since = inputs.since.as_ref().map(|s| StatusSinceDoc {
         raw: s.raw.clone(),
         cutoff: iso(s.cutoff),
@@ -290,10 +283,11 @@ pub fn status(inputs: &StatusInputs) -> StatusDoc {
         format: StatusDoc::FORMAT,
         multi_instance: inputs.multi_instance,
         instances,
-        your_turn,
-        stuck,
-        running,
-        waiting,
+        your_turn: buckets.your_turn,
+        stuck: buckets.stuck,
+        running: buckets.running,
+        waiting: buckets.waiting,
+        idle: buckets.idle,
         since,
         next: vec![String::from("telar case <id>")],
     }
@@ -324,12 +318,14 @@ fn build_instance_doc(inst: &StatusInstanceInput, now: TimestampMs) -> StatusIns
     }
 }
 
-type StatusGroups<'a> = (
-    &'a mut Vec<StatusActionableDoc>,
-    &'a mut Vec<StatusStuckDoc>,
-    &'a mut Vec<StatusActionableDoc>,
-    &'a mut Vec<StatusWaitingDoc>,
-);
+#[derive(Default)]
+struct StatusBuckets {
+    your_turn: Vec<StatusActionableDoc>,
+    stuck: Vec<StatusStuckDoc>,
+    running: Vec<StatusActionableDoc>,
+    waiting: Vec<StatusWaitingDoc>,
+    idle: Vec<StatusIdleDoc>,
+}
 
 fn actionable_doc(
     item: &StatusCaseInput,
@@ -353,20 +349,23 @@ fn push_case(
     item: &StatusCaseInput,
     scope: CasesScope,
     now: TimestampMs,
-    groups: StatusGroups<'_>,
+    buckets: &mut StatusBuckets,
 ) {
-    let (your_turn, stuck, running, waiting) = groups;
     let instance = scope.is_multi().then(|| item.instance.clone());
     let since_ms = item.since_ms.as_i64();
     let age_ms = now.as_i64().saturating_sub(since_ms).max(0);
     match &item.kind {
         StatusCaseKind::YourTurn { roles } => {
-            your_turn.push(actionable_doc(item, instance, roles, (since_ms, age_ms)));
+            buckets
+                .your_turn
+                .push(actionable_doc(item, instance, roles, (since_ms, age_ms)));
         }
         StatusCaseKind::Running { roles } => {
-            running.push(actionable_doc(item, instance, roles, (since_ms, age_ms)));
+            buckets
+                .running
+                .push(actionable_doc(item, instance, roles, (since_ms, age_ms)));
         }
-        StatusCaseKind::Waiting { missing } => waiting.push(StatusWaitingDoc {
+        StatusCaseKind::Waiting { missing } => buckets.waiting.push(StatusWaitingDoc {
             case: item.case.clone(),
             instance,
             protocol: item.protocol.clone(),
@@ -376,11 +375,20 @@ fn push_case(
             since_ms,
             age_ms,
         }),
+        StatusCaseKind::Idle => buckets.idle.push(StatusIdleDoc {
+            case: item.case.clone(),
+            instance,
+            protocol: item.protocol.clone(),
+            state: item.state.clone(),
+            title: item.title.clone(),
+            since_ms,
+            age_ms,
+        }),
         StatusCaseKind::Stuck {
             role,
             reason,
             last_reply,
-        } => stuck.push(StatusStuckDoc {
+        } => buckets.stuck.push(StatusStuckDoc {
             case: item.case.clone(),
             instance,
             protocol: item.protocol.clone(),
@@ -395,28 +403,28 @@ fn push_case(
     }
 }
 
-fn sort_status_groups(
-    your_turn: &mut [StatusActionableDoc],
-    stuck: &mut [StatusStuckDoc],
-    running: &mut [StatusActionableDoc],
-    waiting: &mut [StatusWaitingDoc],
-) {
-    your_turn.sort_by(|a, b| {
+fn sort_status_groups(buckets: &mut StatusBuckets) {
+    buckets.your_turn.sort_by(|a, b| {
         a.instance
             .cmp(&b.instance)
             .then_with(|| a.case.cmp(&b.case))
     });
-    stuck.sort_by(|a, b| {
+    buckets.stuck.sort_by(|a, b| {
         a.instance
             .cmp(&b.instance)
             .then_with(|| a.case.cmp(&b.case))
     });
-    running.sort_by(|a, b| {
+    buckets.running.sort_by(|a, b| {
         a.instance
             .cmp(&b.instance)
             .then_with(|| a.case.cmp(&b.case))
     });
-    waiting.sort_by(|a, b| {
+    buckets.waiting.sort_by(|a, b| {
+        a.instance
+            .cmp(&b.instance)
+            .then_with(|| a.case.cmp(&b.case))
+    });
+    buckets.idle.sort_by(|a, b| {
         a.instance
             .cmp(&b.instance)
             .then_with(|| a.case.cmp(&b.case))

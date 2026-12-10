@@ -217,6 +217,16 @@ mod tests {
         "  final: [\"done\"],\n",
         "  steps: [step(\"notify\", { from: \"open\", to: \"done\", needs: [answer(c, empty)], then: [emit(ping, { to: w, payload: {} })] })],\n",
         "});\n",
+        "const openmsg = protocol(\"openmsg\", {\n",
+        "  data: fields({ title: t.string({ nonEmpty: true }) }),\n",
+        "  states: [\"open\", \"notified\", \"done\"],\n",
+        "  start: \"open\",\n",
+        "  final: [\"done\"],\n",
+        "  steps: [\n",
+        "    step(\"notify\", { from: \"open\", to: \"notified\", needs: [answer(c, empty)], then: [emit(ping, { to: w, payload: {} })] }),\n",
+        "    step(\"finish\", { from: \"notified\", to: \"done\", optional: true, needs: [answer(c, empty)] }),\n",
+        "  ],\n",
+        "});\n",
         "const twostep = protocol(\"twostep\", {\n",
         "  data: fields({ title: t.string({ nonEmpty: true }) }),\n",
         "  states: [\"one\", \"two\", \"done\"],\n",
@@ -253,7 +263,7 @@ mod tests {
         "    roles: [w, c, u],\n",
         "    classes: [ops],\n",
         "    root: work,\n",
-        "    protocols: [work, desk, closemsg, twostep],\n",
+        "    protocols: [work, desk, closemsg, openmsg, twostep],\n",
         "    checks: [gate],\n",
         "    messages: [ping],\n",
         "    roster: { seating: {}, caps: {}, bindings: { worker: { by: \"all\" }, chief: { by: \"all\" }, user: { by: \"all\" } }, grants: { acme: { process: [{ executable: \"fake-agent\", argsPrefix: [] }] } } },\n",
@@ -408,14 +418,11 @@ mod tests {
         world.answer_empty("s-000001", "c-000001");
         fs::write(&world.mode, "idle").unwrap();
         fs::write(&world.reply, "stuck across two cases").unwrap();
-        assert_eq!(world.host_once_stderr(), "");
 
-        let p3 = world.host_once_stderr();
+        let p2 = world.host_once_stderr();
         assert!(
-            p3.contains(
-                "STUCK_NOTICE target=role:chief seat=s-000002 role=worker cases=c-000001,c-000002"
-            ),
-            "{p3}"
+            p2.contains("STUCK_NOTICE target=role:chief seat=s-000002 role=worker cases=c-000002"),
+            "{p2}"
         );
         assert!(!world.trail_contains("stuck across two cases"));
         let show = world.seat_show_json("s-000001");
@@ -426,6 +433,7 @@ mod tests {
             .find(|m| m["kind"] == json!("stuck-notice"))
             .unwrap();
         assert_eq!(notice_msg["case"], json!("c-000002"));
+        assert_eq!(world.seat_show_json("s-000002")["unread"], json!([]));
 
         assert_eq!(world.host_once_stderr(), "");
         assert!(
@@ -771,7 +779,7 @@ mod tests {
         let world = setup_world_cases(
             "read-vs-notice-race",
             r#"onStuckRole: "chief","#,
-            r#"{ kind: "open", protocol: "closemsg", data: { title: "Ping" } }, { kind: "open", protocol: "twostep", data: { title: "Two episodes" } }"#,
+            r#"{ kind: "open", protocol: "openmsg", data: { title: "Ping" } }, { kind: "open", protocol: "twostep", data: { title: "Two episodes" } }"#,
         );
         assert_eq!(world.host_once_stderr(), "");
         world.answer_empty("s-000001", "c-000001");

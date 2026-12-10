@@ -1,4 +1,4 @@
-use super::lib::{case_title, iso, waiting_debts};
+use super::lib::{case_title, iso};
 use super::status::format_missing_need_scoped;
 use crate::doc::{
     Child, ShowBindingDoc, ShowBriefFieldDoc, ShowCaseDoc, ShowDebtDoc, ShowDoc, ShowMessageDoc,
@@ -57,7 +57,7 @@ pub fn show(inputs: &ShowInputs<'_>) -> Option<ShowDoc> {
         .world
         .seat_messages(inputs.seat_id)
         .iter()
-        .filter(|m| m.is_unread())
+        .filter(|m| m.is_open_unread())
         .map(build_unread_message)
         .collect();
     let digest = compute_show_digest(inputs.seat_id, raw_debts, &unread);
@@ -355,9 +355,12 @@ fn build_debt_children(world: &ReplayedWorld, seat_id: &SeatId, parent: &CaseId)
             case: child.id().as_str().to_owned(),
             protocol: child.protocol().as_str().to_owned(),
             state: child.state().as_str().to_owned(),
-            waiting: waiting_debts(world, child.id())
-                .next()
-                .map(|d| d.role().as_str().to_owned()),
+            waiting: match world.case_progress(child.id()) {
+                Some(CaseProgress::Actionable { roles, .. }) => {
+                    roles.iter().next().map(|r| r.as_str().to_owned())
+                }
+                Some(CaseProgress::Waiting { .. } | CaseProgress::Idle { .. }) | None => None,
+            },
         })
         .collect()
 }

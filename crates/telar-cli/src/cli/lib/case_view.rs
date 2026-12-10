@@ -537,7 +537,7 @@ fn build_case_seat_statuses<'a>(
             || world
                 .seat_messages(sid)
                 .iter()
-                .any(|m| &m.case_id == cid && m.is_unread());
+                .any(|m| &m.case_id == cid && m.is_open_unread());
         if rec.as_active().is_none() || !covers {
             continue;
         }
@@ -581,6 +581,16 @@ fn case_status_to_doc(
             kind: String::from("waiting"),
             roles: Vec::new(),
             missing: Some(format_missing_need_scoped(&missing, Some(world), visible)),
+            role: None,
+            seat: None,
+            thread: None,
+            reason: None,
+            last_reply: None,
+        },
+        CaseStatus::Idle { .. } => CaseStatusDoc {
+            kind: String::from("idle"),
+            roles: Vec::new(),
+            missing: None,
             role: None,
             seat: None,
             thread: None,

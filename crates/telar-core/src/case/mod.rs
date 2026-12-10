@@ -12,7 +12,7 @@ pub use self::lib::{
     ReplayedWorld, RoleAvailability, SeatBrief, SeatDelivery, SeatDoc, SeatFilter, SeatMessage,
     SendMessageRequest, UnreadCaseMessage, UpcastProblem, answer_instructions,
     answer_instructions_for_variant, project_cases, replay_from_store, replay_from_store_with,
-    replay_view_from_store_with,
+    replay_view_from_store_with, seat_is_actionable,
 };
 pub use self::lib::{
     ActiveProjectionHead, ActiveProjectionInputs, ProjectionHead, SeatProjection, WorldReducer,

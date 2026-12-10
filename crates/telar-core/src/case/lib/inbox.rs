@@ -1,5 +1,6 @@
 use super::delivery::{AckStatus, RecordedMessage};
-use super::{CaseRecord, CaseTable};
+use super::queries::OpenDebt;
+use super::{CasePhase, CaseRecord, CaseTable};
 use crate::protocol::{CaseId, FactId, MessageKindName};
 use crate::seat::{SeatId, SeatRecord, seat_eligible_for_case};
 use crate::trail::Fact;
@@ -13,6 +14,7 @@ pub enum SeatDelivery {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeatMessage {
     pub case_id: CaseId,
+    pub case_phase: CasePhase,
     pub message: FactId,
     pub message_kind: MessageKindName,
     pub delivery: SeatDelivery,
@@ -24,9 +26,24 @@ impl SeatMessage {
     pub const fn is_unread(&self) -> bool {
         matches!(self.delivery, SeatDelivery::Delivered { read: false, .. })
     }
+
+    #[must_use]
+    pub const fn is_open_unread(&self) -> bool {
+        self.is_unread() && matches!(self.case_phase, CasePhase::Open)
+    }
 }
 
-fn seat_message(case_id: &CaseId, msg: &RecordedMessage, seat_id: &SeatId) -> Option<SeatMessage> {
+#[must_use]
+pub fn seat_is_actionable(debts: &[OpenDebt], messages: &[SeatMessage]) -> bool {
+    debts.iter().any(OpenDebt::is_waiting) || messages.iter().any(SeatMessage::is_open_unread)
+}
+
+fn seat_message(
+    case_id: &CaseId,
+    case_phase: CasePhase,
+    msg: &RecordedMessage,
+    seat_id: &SeatId,
+) -> Option<SeatMessage> {
     let delivery = if msg.delivered_seats.contains(seat_id) {
         let read = msg.read_seats.contains(seat_id);
         SeatDelivery::Delivered {
@@ -40,6 +57,7 @@ fn seat_message(case_id: &CaseId, msg: &RecordedMessage, seat_id: &SeatId) -> Op
     };
     Some(SeatMessage {
         case_id: case_id.clone(),
+        case_phase,
         message: msg.fact_id.clone(),
         message_kind: msg.message_kind.clone(),
         delivery,
@@ -50,7 +68,10 @@ fn seat_message(case_id: &CaseId, msg: &RecordedMessage, seat_id: &SeatId) -> Op
 pub(super) fn compute_seat_messages(table: &CaseTable, seat_id: &SeatId) -> Vec<SeatMessage> {
     let mut out = Vec::new();
     for (case_id, rec) in &table.cases {
-        out.extend((rec.messages.iter()).filter_map(|msg| seat_message(case_id, msg, seat_id)));
+        let phase = rec.snapshot.phase;
+        out.extend(
+            (rec.messages.iter()).filter_map(|msg| seat_message(case_id, phase, msg, seat_id)),
+        );
     }
     out
 }

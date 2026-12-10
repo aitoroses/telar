@@ -1,7 +1,7 @@
 use super::{HostStdError, RunnerState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use telar_core::case::{CaseProgress, MissingNeed};
+use telar_core::case::{CaseProgress, MissingNeed, OpenDebt, UnreadCaseMessage};
 use telar_core::protocol::{CaseId, ExactJson, RoleName, canonicalize_json, sha256_bytes_hex};
 use telar_core::world::TimestampMs;
 
@@ -183,6 +183,8 @@ pub struct TurnRecord {
     pub reason: Option<StuckReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notified_episode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,6 +308,9 @@ pub enum CaseStatus {
         missing: MissingNeed,
         since_ms: TimestampMs,
     },
+    Idle {
+        since_ms: TimestampMs,
+    },
     Stuck {
         role: RoleName,
         seat: String,
@@ -315,6 +320,18 @@ pub enum CaseStatus {
     },
 }
 
+impl CaseStatus {
+    #[must_use]
+    pub const fn since_ms(&self) -> TimestampMs {
+        match self {
+            Self::YourTurn(a) | Self::Running(a) => a.since_ms,
+            Self::Waiting { since_ms, .. }
+            | Self::Idle { since_ms }
+            | Self::Stuck { since_ms, .. } => *since_ms,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CaseSeatStatus<'a> {
     pub role: RoleName,
@@ -322,6 +339,55 @@ pub struct CaseSeatStatus<'a> {
     pub runner_state: RunnerState,
     pub turn: Option<&'a TurnRecord>,
     pub last_reply: Option<&'a str>,
+}
+
+fn is_standing_only(debts: &[OpenDebt], unread_messages: &[UnreadCaseMessage]) -> bool {
+    unread_messages.is_empty() && !debts.is_empty() && debts.iter().all(OpenDebt::is_standing)
+}
+
+fn find_stuck_status(
+    roles: &BTreeSet<RoleName>,
+    seats: &[CaseSeatStatus<'_>],
+    since_ms: TimestampMs,
+) -> Option<CaseStatus> {
+    for info in seats {
+        if !roles.contains(&info.role) {
+            continue;
+        }
+        if let Some(record) = info.turn
+            && record.phase == TurnPhase::Stuck
+        {
+            let reason = record
+                .reason
+                .clone()
+                .unwrap_or(StuckReason::EndedIdleWithoutActing);
+            return Some(CaseStatus::Stuck {
+                role: info.role.clone(),
+                seat: info.seat.to_owned(),
+                reason,
+                last_reply: info.last_reply.map(ToOwned::to_owned),
+                since_ms,
+            });
+        }
+    }
+    None
+}
+
+fn earliest_woken_start(
+    roles: &BTreeSet<RoleName>,
+    seats: &[CaseSeatStatus<'_>],
+) -> Option<TimestampMs> {
+    seats
+        .iter()
+        .filter(|info| roles.contains(&info.role))
+        .filter_map(|info| {
+            let rec = info.turn?;
+            (rec.phase == TurnPhase::Woken)
+                .then_some(rec.started_at_ms)
+                .flatten()
+        })
+        .min()
+        .map(TimestampMs::new)
 }
 
 #[must_use]
@@ -335,37 +401,33 @@ pub fn classify_case_status(
             missing: missing.clone(),
             since_ms: *since_ms,
         },
+        CaseProgress::Idle { since_ms } => CaseStatus::Idle {
+            since_ms: *since_ms,
+        },
         CaseProgress::Actionable {
-            roles, since_ms, ..
+            roles,
+            debts,
+            unread_messages,
+            since_ms,
         } => {
-            for info in seats {
-                if !roles.contains(&info.role) {
-                    continue;
-                }
-                if let Some(record) = info.turn
-                    && record.phase == TurnPhase::Stuck
-                {
-                    let reason = record
-                        .reason
-                        .clone()
-                        .unwrap_or(StuckReason::EndedIdleWithoutActing);
-                    return CaseStatus::Stuck {
-                        role: info.role.clone(),
-                        seat: info.seat.to_owned(),
-                        reason,
-                        last_reply: info.last_reply.map(ToOwned::to_owned),
-                        since_ms: *since_ms,
-                    };
-                }
+            if let Some(stuck) = find_stuck_status(roles, seats, *since_ms) {
+                return stuck;
             }
-            let actionable = ActionableRoles {
-                roles: roles.clone(),
-                since_ms: *since_ms,
-            };
+            if is_standing_only(debts, unread_messages) {
+                return CaseStatus::Idle {
+                    since_ms: *since_ms,
+                };
+            }
             if roles.iter().any(&is_manual) {
-                CaseStatus::YourTurn(actionable)
+                CaseStatus::YourTurn(ActionableRoles {
+                    roles: roles.clone(),
+                    since_ms: *since_ms,
+                })
             } else {
-                CaseStatus::Running(actionable)
+                CaseStatus::Running(ActionableRoles {
+                    roles: roles.clone(),
+                    since_ms: earliest_woken_start(roles, seats).unwrap_or(*since_ms),
+                })
             }
         }
     }
@@ -383,9 +445,9 @@ pub const fn initial_wake_kind(work: &SeatWork) -> WakeKind {
 pub fn initial_turn_record(
     work: &SeatWork,
     cases: Vec<String>,
-    thread: String,
+    (thread, told_turn): (String, String),
     digest: String,
-    told_turn: String,
+    now_ms: TimestampMs,
 ) -> Result<TurnRecord, HostStdError> {
     Ok(TurnRecord {
         seat: work.seat.clone(),
@@ -399,6 +461,7 @@ pub fn initial_turn_record(
         standing_digests: work.standing_digests()?,
         reason: None,
         notified_episode: None,
+        started_at_ms: Some(now_ms.as_i64()),
     })
 }
 
@@ -451,6 +514,7 @@ pub fn record_turn_wake_failure(
         standing_digests: work.standing_digests()?,
         reason: Some(reason),
         notified_episode,
+        started_at_ms: None,
     };
     Ok(WakeFailure { record, notice })
 }
@@ -466,7 +530,7 @@ fn decide_clear(
         thread,
         digest,
         TurnPhase::Clear,
-        DebtDigests::default(),
+        (DebtDigests::default(), None),
     );
     if prev.is_some_and(|p| p == &record) {
         TurnOutcome::NoOp
@@ -480,6 +544,7 @@ pub fn decide_turn(
     work: &SeatWork,
     cases: Vec<String>,
     thread: &ThreadSnapshot,
+    now_ms: TimestampMs,
 ) -> Result<TurnOutcome, HostStdError> {
     if thread.status == ThreadStatus::Busy {
         return decide_busy(prev, work, thread);
@@ -497,12 +562,18 @@ pub fn decide_turn(
             prior,
             (work, cases),
             thread,
-            digest,
-            digests,
+            (digest, digests),
+            now_ms,
         ));
     }
-    if prev.is_some_and(|prior| is_known_standing_shrink(prior, work, &digests.all)) {
-        let record = make_record((work, cases), thread, digest, TurnPhase::Woken, digests);
+    if let Some(prior) = prev.filter(|prior| is_known_standing_shrink(prior, work, &digests.all)) {
+        let record = make_record(
+            (work, cases),
+            thread,
+            digest,
+            TurnPhase::Woken,
+            (digests, prior.started_at_ms),
+        );
         return Ok(TurnOutcome::RecordOnly { record });
     }
     let kind = if prev.is_none() {
@@ -515,7 +586,7 @@ pub fn decide_turn(
         thread,
         digest.clone(),
         TurnPhase::Woken,
-        digests,
+        (digests, Some(now_ms.as_i64())),
     );
     Ok(TurnOutcome::Wake {
         kind,
@@ -559,33 +630,61 @@ fn decide_busy(
             thread,
             work.digest()?,
             TurnPhase::Clear,
-            DebtDigests::default(),
+            (DebtDigests::default(), None),
         );
         return Ok(TurnOutcome::RecordOnly { record });
     }
     Ok(TurnOutcome::SkipBusy)
 }
 
-fn decide_same_digest(
-    prior: &TurnRecord,
+fn mark_ended_idle_stuck(
     (work, cases): (&SeatWork, Vec<String>),
     thread: &ThreadSnapshot,
     digest: String,
     digests: DebtDigests,
 ) -> TurnOutcome {
+    let reason = StuckReason::EndedIdleWithoutActing;
+    let episode = episode_id(&digest, &thread.turn_marker);
+    let notice = StuckNoticeToken {
+        episode: episode.clone(),
+        seat: work.seat.clone(),
+        cases: cases.clone(),
+        reason: reason.clone(),
+    };
+    let mut record = make_record(
+        (work, cases),
+        thread,
+        digest,
+        TurnPhase::Stuck,
+        (digests, None),
+    );
+    record.reason = Some(reason);
+    record.notified_episode = Some(episode);
+    TurnOutcome::MarkStuck {
+        record,
+        notice: Some(notice),
+    }
+}
+
+fn decide_same_digest(
+    prior: &TurnRecord,
+    (work, cases): (&SeatWork, Vec<String>),
+    thread: &ThreadSnapshot,
+    (digest, digests): (String, DebtDigests),
+    now_ms: TimestampMs,
+) -> TurnOutcome {
     match prior.phase {
         TurnPhase::Stuck => TurnOutcome::NoOp,
         TurnPhase::Clear | TurnPhase::WakeFailed => {
-            let kind = WakeKind::Work;
             let record = make_record(
                 (work, cases),
                 thread,
                 digest.clone(),
                 TurnPhase::Woken,
-                digests,
+                (digests, Some(now_ms.as_i64())),
             );
             TurnOutcome::Wake {
-                kind,
+                kind: WakeKind::Work,
                 digest,
                 record,
             }
@@ -595,24 +694,16 @@ fn decide_same_digest(
                 return TurnOutcome::NoOp;
             }
             if work.standing_only {
-                let record = make_record((work, cases), thread, digest, TurnPhase::Woken, digests);
+                let record = make_record(
+                    (work, cases),
+                    thread,
+                    digest,
+                    TurnPhase::Woken,
+                    (digests, prior.started_at_ms),
+                );
                 return TurnOutcome::RecordOnly { record };
             }
-            let reason = StuckReason::EndedIdleWithoutActing;
-            let episode = episode_id(&digest, &thread.turn_marker);
-            let notice = StuckNoticeToken {
-                episode: episode.clone(),
-                seat: work.seat.clone(),
-                cases: cases.clone(),
-                reason: reason.clone(),
-            };
-            let mut record = make_record((work, cases), thread, digest, TurnPhase::Stuck, digests);
-            record.reason = Some(reason);
-            record.notified_episode = Some(episode);
-            TurnOutcome::MarkStuck {
-                record,
-                notice: Some(notice),
-            }
+            mark_ended_idle_stuck((work, cases), thread, digest, digests)
         }
     }
 }
@@ -622,7 +713,7 @@ fn make_record(
     thread: &ThreadSnapshot,
     digest: String,
     phase: TurnPhase,
-    digests: DebtDigests,
+    (digests, started_at_ms): (DebtDigests, Option<i64>),
 ) -> TurnRecord {
     TurnRecord {
         seat: work.seat.clone(),
@@ -636,5 +727,6 @@ fn make_record(
         standing_digests: digests.standing,
         reason: None,
         notified_episode: None,
+        started_at_ms,
     }
 }

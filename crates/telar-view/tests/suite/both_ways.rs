@@ -838,40 +838,39 @@ mod tests {
         cases(&inputs, filter).unwrap()
     }
 
+    fn obj_keys(val: &Value) -> BTreeSet<&str> {
+        val.as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect()
+    }
+
+    fn str_set(val: &Value) -> BTreeSet<&str> {
+        val.as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k.as_str().unwrap())
+            .collect()
+    }
+
     #[test]
     fn cases_doc_holds_both_ways_and_schema_keys_in_default_mode() {
         let schema: Value = serde_json::from_str(CASES_SCHEMA).unwrap();
-        let required: BTreeSet<&str> = schema["required"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|k| k.as_str().unwrap())
-            .collect();
-        let row_req: BTreeSet<&str> = schema["properties"]["rows"]["items"]["required"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|k| k.as_str().unwrap())
-            .collect();
+        let required = str_set(&schema["required"]);
+        let row_req = str_set(&schema["properties"]["rows"]["items"]["required"]);
+        let row_props = obj_keys(&schema["properties"]["rows"]["items"]["properties"]);
         for name in ["base", "checked", "loop"] {
             let (w, now) = world(name);
             let doc = cases_doc_for(&w, now, &CasesFilter::default());
             let val = serde_json::to_value(&doc).unwrap();
-            let keys: BTreeSet<&str> = val
-                .as_object()
-                .unwrap()
-                .keys()
-                .map(String::as_str)
-                .collect();
-            assert_eq!(keys, required, "telar.cases/1 keys drift");
+            assert_eq!(obj_keys(&val), required, "telar.cases/1 keys drift");
             if let Some(first) = val["rows"].as_array().unwrap().first() {
-                let rkeys: BTreeSet<&str> = first
-                    .as_object()
-                    .unwrap()
-                    .keys()
-                    .map(String::as_str)
-                    .collect();
-                assert_eq!(rkeys, row_req, "CasesRow keys drift");
+                let rkeys = obj_keys(first);
+                assert!(
+                    row_req.is_subset(&rkeys) && rkeys.is_subset(&row_props),
+                    "CasesRow keys drift: {rkeys:?}"
+                );
             }
             let lay = Layout {
                 width: None,
@@ -932,49 +931,9 @@ mod tests {
         assert!(render::plain(&rendered).contains("[gate broken]"));
     }
 
-    #[test]
-    fn cases_doc_fields_mode_selects_columns_and_json_and_suggests_typos() {
-        let (w, now) = world("checked");
-        let doc = cases_doc_for(&w, now, &CasesFilter::default());
-        let fields = vec![String::from("case"), String::from("title")];
-        let lay = Layout {
-            width: None,
-            color: Toggle::Off,
-            links: Toggle::Off,
-            now,
-        };
-        let rendered = render::cases(&doc, &fields, Toggle::Off, &lay).unwrap();
-        both_ways_cases(
-            &doc,
-            &rendered,
-            now,
-            None,
-            &["/rows/*/state", "/rows/*/ageMs", "/rows/*/waitingOn/*"],
-        )
-        .unwrap();
-        let text = render::plain(&rendered);
-        assert!(text.lines().next().unwrap().contains("CASE"));
-        assert!(!text.lines().next().unwrap().contains("STATE"));
-
-        let json_out = render::cases_json_fields(&doc, &fields).unwrap();
-        let parsed: Value = serde_json::from_str(&json_out).unwrap();
-        let top_keys: BTreeSet<&str> = parsed
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(top_keys, BTreeSet::from(["fields", "rows"]), "{json_out}");
-        assert_eq!(parsed["fields"], json!(["case", "title"]));
-        let row_obj = parsed["rows"][0].as_object().unwrap();
-        assert_eq!(row_obj.len(), 2);
-        assert!(row_obj.contains_key("case") && row_obj.contains_key("title"));
-
-        let err = render::cases(&doc, &[String::from("titlex")], Toggle::Off, &lay).unwrap_err();
-        assert_eq!(err.suggestion.as_deref(), Some("title"));
-
+    fn assert_empty_cases_fields(w: &ReplayedWorld, now: TimestampMs, lay: &Layout) {
         let empty = cases_doc_for(
-            &w,
+            w,
             now,
             &CasesFilter {
                 since: Some((
@@ -992,7 +951,7 @@ mod tests {
         );
         let empty_fields = vec![String::from("case"), String::from("head")];
         let empty_text =
-            render::plain(&render::cases(&empty, &empty_fields, Toggle::Off, &lay).unwrap());
+            render::plain(&render::cases(&empty, &empty_fields, Toggle::Off, lay).unwrap());
         assert_eq!(empty_text.trim(), "No matching cases.");
         let empty_json: Value =
             serde_json::from_str(&render::cases_json_fields(&empty, &empty_fields).unwrap())
@@ -1001,6 +960,46 @@ mod tests {
             empty_json,
             json!({ "fields": ["case", "head"], "rows": [] })
         );
+    }
+
+    #[test]
+    fn cases_doc_fields_mode_selects_columns_and_json_and_suggests_typos() {
+        let (w, now) = world("checked");
+        let doc = cases_doc_for(&w, now, &CasesFilter::default());
+        let fields = vec![String::from("case"), String::from("title")];
+        let lay = Layout {
+            width: None,
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let rendered = render::cases(&doc, &fields, Toggle::Off, &lay).unwrap();
+        let hidden = [
+            "/rows/*/state",
+            "/rows/*/ageMs",
+            "/rows/*/waitingOn/*",
+            "/rows/*/missing",
+        ];
+        both_ways_cases(&doc, &rendered, now, None, &hidden).unwrap();
+        let text = render::plain(&rendered);
+        assert!(text.lines().next().unwrap().contains("CASE"));
+        assert!(!text.lines().next().unwrap().contains("STATE"));
+
+        let json_out = render::cases_json_fields(&doc, &fields).unwrap();
+        let parsed: Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(
+            obj_keys(&parsed),
+            BTreeSet::from(["fields", "rows"]),
+            "{json_out}"
+        );
+        assert_eq!(parsed["fields"], json!(["case", "title"]));
+        let row_obj = parsed["rows"][0].as_object().unwrap();
+        assert_eq!(row_obj.len(), 2);
+        assert!(row_obj.contains_key("case") && row_obj.contains_key("title"));
+
+        let err = render::cases(&doc, &[String::from("titlex")], Toggle::Off, &lay).unwrap_err();
+        assert_eq!(err.suggestion.as_deref(), Some("title"));
+        assert_empty_cases_fields(&w, now, &lay);
     }
 
     #[test]
@@ -1052,7 +1051,7 @@ mod tests {
             &rendered,
             now,
             Some(80),
-            &["/rows/*/waitingOn/*", "/rows/*/ageMs"],
+            &["/rows/*/waitingOn/*", "/rows/*/missing", "/rows/*/ageMs"],
         )
         .unwrap();
     }
@@ -1125,7 +1124,12 @@ mod tests {
             &rendered,
             now,
             None,
-            &["/rows/*/state", "/rows/*/ageMs", "/rows/*/waitingOn/*"],
+            &[
+                "/rows/*/state",
+                "/rows/*/ageMs",
+                "/rows/*/waitingOn/*",
+                "/rows/*/missing",
+            ],
         )
         .unwrap();
     }
@@ -2455,55 +2459,60 @@ mod tests {
         labels_are_in_the_vocabulary(&spans, StatusDoc::LABELS)
     }
 
+    fn sample_case(
+        (case, protocol, state, title): (&str, &str, &str, &str),
+        since_ms: TimestampMs,
+        kind: StatusCaseKind,
+    ) -> StatusCaseInput {
+        StatusCaseInput {
+            case: case.to_owned(),
+            instance: String::from("telar"),
+            protocol: protocol.to_owned(),
+            state: state.to_owned(),
+            title: title.to_owned(),
+            since_ms,
+            kind,
+        }
+    }
+
     fn sample_status_cases(now: TimestampMs) -> Vec<StatusCaseInput> {
         let ago = |ms: i64| TimestampMs::new(now.as_i64().saturating_sub(ms));
         vec![
-            StatusCaseInput {
-                case: String::from("c-000001"),
-                instance: String::from("telar"),
-                protocol: String::from("brief"),
-                state: String::from("open"),
-                title: String::from("Approve release"),
-                since_ms: ago(120_000),
-                kind: StatusCaseKind::YourTurn {
+            sample_case(
+                ("c-000001", "brief", "open", "Approve release"),
+                ago(120_000),
+                StatusCaseKind::YourTurn {
                     roles: vec![String::from("user")],
                 },
-            },
-            StatusCaseInput {
-                case: String::from("c-000002"),
-                instance: String::from("telar"),
-                protocol: String::from("outcome"),
-                state: String::from("building"),
-                title: String::from("Ship P4"),
-                since_ms: ago(300_000),
-                kind: StatusCaseKind::Stuck {
+            ),
+            sample_case(
+                ("c-000002", "outcome", "building", "Ship P4"),
+                ago(300_000),
+                StatusCaseKind::Stuck {
                     role: Some(String::from("builder")),
                     reason: String::from("ended idle without acting"),
                     last_reply: Some(String::from("waiting on check")),
                 },
-            },
-            StatusCaseInput {
-                case: String::from("c-000003"),
-                instance: String::from("telar"),
-                protocol: String::from("outcome"),
-                state: String::from("building"),
-                title: String::from("Build feature"),
-                since_ms: ago(60_000),
-                kind: StatusCaseKind::Running {
+            ),
+            sample_case(
+                ("c-000003", "outcome", "building", "Build feature"),
+                ago(60_000),
+                StatusCaseKind::Running {
                     roles: vec![String::from("builder")],
                 },
-            },
-            StatusCaseInput {
-                case: String::from("c-000004"),
-                instance: String::from("telar"),
-                protocol: String::from("outcome"),
-                state: String::from("shaped"),
-                title: String::from("Queued slice"),
-                since_ms: ago(180_000),
-                kind: StatusCaseKind::Waiting {
+            ),
+            sample_case(
+                ("c-000004", "outcome", "shaped", "Queued slice"),
+                ago(180_000),
+                StatusCaseKind::Waiting {
                     missing: String::from("waiting for slot build (2/2)"),
                 },
-            },
+            ),
+            sample_case(
+                ("c-000005", "chat", "open", "Idle room"),
+                ago(240_000),
+                StatusCaseKind::Idle,
+            ),
         ]
     }
 
@@ -2606,12 +2615,13 @@ mod tests {
         let rendered = render::status(&doc, &lay);
         both_ways_status(&doc, &rendered, now).unwrap();
         let text = render::plain(&rendered);
-        for heading in ["your turn", "stuck", "running", "waiting"] {
+        for heading in ["your turn", "stuck", "running", "waiting", "idle"] {
             assert!(
                 text.lines().any(|l| l == heading),
                 "missing heading {heading} in:\n{text}"
             );
         }
+        assert!(text.contains("Idle room"), "{text}");
         assert!(text.contains("waiting for slot build (2/2)"), "{text}");
         assert!(text.contains("next: telar case <id>"), "{text}");
 
@@ -2664,6 +2674,33 @@ mod tests {
         );
         assert!(ctext.contains("last reply: holding for CI"), "{ctext}");
         assert!(!ctext.contains("nobody owes"), "{ctext}");
+    }
+
+    #[test]
+    fn case_doc_idle_holds_both_ways_and_schema() {
+        let (w, now) = world("base");
+        let mut inp = inputs(&w, "c-000001", now);
+        inp.waiting.clear();
+        inp.unread_messages.clear();
+        inp.status = Some(CaseStatusDoc {
+            kind: String::from("idle"),
+            roles: Vec::new(),
+            missing: None,
+            role: None,
+            seat: None,
+            thread: None,
+            reason: None,
+            last_reply: None,
+        });
+        let cdoc = case(&inp);
+        let cschema = parse_exact_json(SCHEMA).unwrap();
+        let cjson = render::json(&cdoc).unwrap();
+        let cerrs = validate_json_schema(&cschema, &[], &parse_exact_json(&cjson).unwrap());
+        assert!(cerrs.is_empty(), "{cjson}: {cerrs:?}");
+        let clines = lines(&cdoc, now);
+        both_ways(&cdoc, &clines, now).unwrap();
+        let ctext = render::plain(&clines);
+        assert!(ctext.contains("waiting on   idle"), "{ctext}");
     }
 
     #[test]

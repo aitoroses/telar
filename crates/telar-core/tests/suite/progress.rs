@@ -2,12 +2,12 @@
 mod tests {
     use serde_json::{Value, json};
     use telar_core::case::{
-        CaseProgress, CheckOutcome, DebtSubject, Engine, MissingNeed, SendMessageRequest,
-        replay_from_store,
+        CasePhase, CaseProgress, CheckOutcome, DebtSubject, Engine, MissingNeed,
+        SendMessageRequest, replay_from_store, seat_is_actionable,
     };
     use telar_core::protocol::{
         CaseId, CheckId, DataMap, FieldName, InstallationSpec, MessageKindName, NonEmptyString,
-        ProtocolName, RoleName, SlotLimit, SlotName, StepName, ValidatorRegistry, parse_exact_json,
+        ProtocolName, RoleName, SlotLimit, SlotName, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::{MemoryTrailStore, WaitTarget};
@@ -272,7 +272,7 @@ mod tests {
     }
 
     #[test]
-    fn progress_bound_reached_with_no_exit_is_named() {
+    fn progress_bound_reached_with_no_exit_is_idle() {
         let mut engine = new_engine();
         let worker = bind_all(&mut engine, "worker");
         let lead = bind_all(&mut engine, "lead");
@@ -294,14 +294,55 @@ mod tests {
             &cid,
             &json!({"_tag": "Hold", "rationale": "keep bound locked"}),
         );
-        let CaseProgress::Waiting {
-            missing: MissingNeed::BoundReached { step },
-            ..
-        } = engine.case_progress(&cid).unwrap()
-        else {
-            panic!("expected BoundReached");
-        };
-        assert_eq!(step, StepName::new("poke").unwrap());
+        assert!(matches!(
+            engine.case_progress(&cid),
+            Some(CaseProgress::Idle { .. })
+        ));
+    }
+
+    #[test]
+    fn closed_case_unread_message_is_not_a_turn_in_progress_or_inbox() {
+        let mut engine = new_engine();
+        let worker = bind_all(&mut engine, "worker");
+        let lead = bind_all(&mut engine, "lead");
+        let cid = open_work(&mut engine, "closing-ask");
+        answer(&mut engine, &worker, &cid, &json!({"_tag": "ToSlot"}));
+        engine
+            .send_message(SendMessageRequest {
+                case_id: cid.clone(),
+                seat_id: lead.clone(),
+                to_role: RoleName::new("worker").unwrap(),
+                message_kind: MessageKindName::new("ping").unwrap(),
+                payload: data_map(&json!({"text": "check this"})),
+            })
+            .unwrap();
+        let open_msgs = engine.seat_messages(&worker);
+        assert_eq!(open_msgs.len(), 1);
+        assert_eq!(open_msgs[0].case_phase, CasePhase::Open);
+        assert!(open_msgs[0].is_unread());
+        assert!(open_msgs[0].is_open_unread());
+        assert!(seat_is_actionable(&engine.seat_debts(&worker), &open_msgs));
+        assert!(matches!(
+            engine.case_progress(&cid),
+            Some(CaseProgress::Actionable { .. })
+        ));
+
+        answer(&mut engine, &lead, &cid, &json!({"_tag": "Finish"}));
+        let closed_msgs = engine.seat_messages(&worker);
+        assert_eq!(closed_msgs.len(), 1);
+        assert_eq!(closed_msgs[0].case_phase, CasePhase::Closed);
+        assert!(closed_msgs[0].is_unread());
+        assert!(!closed_msgs[0].is_open_unread());
+        assert!(!seat_is_actionable(
+            &engine.seat_debts(&worker),
+            &closed_msgs
+        ));
+        assert_eq!(engine.case_progress(&cid), None);
+
+        let replayed = replay_from_store(engine.store(), engine.validators()).unwrap();
+        assert_eq!(replayed.case_progress(&cid), None);
+        assert!(!replayed.seat_messages(&worker)[0].is_open_unread());
+        assert!(replayed.seat_messages(&worker)[0].is_unread());
     }
 
     #[test]

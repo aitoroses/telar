@@ -1,7 +1,7 @@
 use super::lib::{Line, Span, Style, duration};
 use crate::doc::{
-    StatusActionableDoc, StatusDoc, StatusInstanceDoc, StatusSinceDoc, StatusStuckDoc,
-    StatusWaitingDoc,
+    StatusActionableDoc, StatusDoc, StatusIdleDoc, StatusInstanceDoc, StatusSinceDoc,
+    StatusStuckDoc, StatusWaitingDoc,
 };
 use crate::layout::Layout;
 
@@ -23,6 +23,9 @@ pub fn status(doc: &StatusDoc, _layout: &Layout) -> Vec<Line> {
     render_stuck_group(&doc.stuck, &mut lines);
     render_actionable_group("running", "/running", &doc.running, &mut lines);
     render_waiting_group(&doc.waiting, &mut lines);
+    if !doc.idle.is_empty() {
+        render_idle_group(&doc.idle, &mut lines);
+    }
     if let Some(since) = &doc.since {
         lines.push(Vec::new());
         lines.push(render_since(since));
@@ -536,6 +539,26 @@ fn render_waiting_group(items: &[StatusWaitingDoc], lines: &mut Vec<Line>) {
                 Style::Plain,
                 format!("{base}/missing"),
             ),
+            Span::gap(1),
+            Span::label("·"),
+            Span::gap(1),
+            sourced(duration(item.age_ms), Style::Dim, format!("{base}/ageMs")),
+        ]);
+        lines.push(spans);
+    }
+}
+
+fn render_idle_group(items: &[StatusIdleDoc], lines: &mut Vec<Line>) {
+    lines.push(vec![Span::label("idle")]);
+    for (idx, item) in items.iter().enumerate() {
+        let base = format!("/idle/{idx}");
+        let mut spans = vec![Span::gap(2)];
+        push_case_id_spans(item.instance.as_deref(), &item.case, &base, &mut spans);
+        spans.extend([
+            Span::gap(2),
+            sourced(item.title.clone(), Style::Plain, format!("{base}/title")),
+            Span::gap(2),
+            sourced(item.state.clone(), Style::State, format!("{base}/state")),
             Span::gap(1),
             Span::label("·"),
             Span::gap(1),

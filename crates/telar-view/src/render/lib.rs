@@ -435,6 +435,7 @@ fn waiting(w: &mut Writer<'_>) {
                 w.row("waiting on", vec![w.value("/status/missing", Style::Plain)]);
             }
             Some("stuck") => render_stuck_status(w, "waiting on"),
+            Some("idle") => w.row("waiting on", vec![Span::label("idle")]),
             _ => w.row("waiting on", vec![Span::label("none")]),
         }
         return;

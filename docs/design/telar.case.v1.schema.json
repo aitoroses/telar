@@ -53,7 +53,7 @@
           "additionalProperties": false,
           "required": ["kind"],
           "properties": {
-            "kind": { "enum": ["your-turn", "running", "waiting", "stuck"] },
+            "kind": { "enum": ["your-turn", "running", "waiting", "idle", "stuck"] },
             "roles": {
               "type": "array",
               "items": { "$ref": "#/$defs/nonEmptyString" }
