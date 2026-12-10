@@ -5,7 +5,7 @@ mod view;
 
 pub use self::checkpoint::{
     PROJECTION_CACHE_FILE, ProjectionCheckpointStore, StoredCheckpointRow,
-    load_or_update_projection,
+    load_or_update_projection, load_or_update_projection_between,
 };
 pub use self::local::{StoredNoticeReply, StuckNoticeReplyStore};
 pub use self::projection::DeltaPlan;
@@ -174,7 +174,12 @@ impl SqliteTrailStore {
         &self,
         hashes: &BTreeSet<String>,
     ) -> Result<Vec<StoredRulesArtifact>, StoreError> {
-        projection::read_rules_artifacts(self, hashes)
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = self.read_rules_artifacts()?;
+        out.retain(|r| hashes.contains(&r.rules_hash));
+        Ok(out)
     }
 
     pub fn load_projection_delta(

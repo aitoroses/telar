@@ -1,5 +1,5 @@
 use super::adoption::AdoptedVersion;
-use super::projection::{ProjectionHead, SeatProjection};
+use super::projection::{ProjectionHead, SeatProjection, valid_head};
 use super::replay::load_stored_spec_artifacts;
 use super::{CaseRecord, PendingAction, ReplayError, SourceRecord, WorldReducer};
 use crate::protocol::{
@@ -47,10 +47,6 @@ pub struct ProjectionCheckpoint {
 }
 
 impl ProjectionCheckpoint {
-    #[must_use]
-    pub const fn version(&self) -> u32 {
-        self.version
-    }
     #[must_use]
     pub const fn scope(&self) -> &ProjectionScope {
         &self.scope
@@ -115,10 +111,10 @@ pub(super) fn restore_checkpoint(
     rules_artifacts: Vec<StoredRulesArtifact>,
     known_specs: &[CasesSpec],
 ) -> Result<(WorldReducer, ProjectionHead), ReplayError> {
-    let h = &cp.head;
-    let ok = (h.last_seq == 0 && h.first_fact_id.is_none() && h.last_fact_id.is_none())
-        || (h.last_seq > 0 && h.first_fact_id.is_some() && h.last_fact_id.is_some());
-    if cp.version != PROJECTION_CHECKPOINT_VERSION || !ok || cp.state_seq != h.last_seq {
+    if cp.version != PROJECTION_CHECKPOINT_VERSION
+        || !valid_head(&cp.head)
+        || cp.state_seq != cp.head.last_seq
+    {
         return Err(bad_cp("invalid checkpoint header"));
     }
     let mut red = WorldReducer::new();
@@ -226,24 +222,11 @@ pub(super) mod wait_targets_serde {
     }
 }
 
-pub(super) mod source_event_serde {
-    use super::{Deserializer, NonEmptyString, Serialize, Serializer, SourceEvent};
-    use serde::Deserialize;
-    pub(in crate::case) fn serialize<S: Serializer>(
-        e: &SourceEvent,
-        s: S,
-    ) -> Result<S::Ok, S::Error> {
-        [&e.instance, &e.source, &e.key, &e.at].serialize(s)
-    }
-    pub(in crate::case) fn deserialize<'de, D: Deserializer<'de>>(
-        d: D,
-    ) -> Result<SourceEvent, D::Error> {
-        let [instance, source, key, at] = <[NonEmptyString; 4]>::deserialize(d)?;
-        Ok(SourceEvent {
-            instance,
-            source,
-            key,
-            at,
-        })
-    }
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "SourceEvent")]
+pub(super) struct SourceEventWire {
+    instance: NonEmptyString,
+    source: NonEmptyString,
+    key: NonEmptyString,
+    at: NonEmptyString,
 }

@@ -8,11 +8,9 @@ use telar_core::case::{
     ActiveProjectionHead, ActiveProjectionInputs, ProjectionDeltaInputs, ProjectionHead,
     ProjectionScope,
 };
-use telar_core::protocol::{CaseId, ExactJson, FactId, RulesSpec};
+use telar_core::protocol::{CaseId, ExactJson, FactId, RulesSpec, Sha256Hex, sha256_hex};
 use telar_core::seat::SeatId;
-use telar_core::trail::{
-    StoreError, StoredEntry, StoredRulesArtifact, StoredSpecArtifact, TrailStore,
-};
+use telar_core::trail::{StoreError, StoredEntry, StoredSpecArtifact, TrailStore};
 
 #[derive(Debug, Clone)]
 pub enum DeltaPlan {
@@ -24,10 +22,11 @@ pub enum DeltaPlan {
 type HeadMeta = (ActiveProjectionHead, Vec<StoredEntry>, bool);
 type TargetCase = Option<(String, String)>;
 type CaseScan = (Vec<StoredEntry>, BTreeSet<String>, BTreeSet<String>);
+type AnchorRow = (Option<String>, String);
 
 const META_WHERE: &str = "seq IN (SELECT seq FROM facts WHERE kind = 'role-availability-changed' UNION ALL SELECT MAX(seq) FROM facts WHERE kind = 'spec-adopted' UNION ALL SELECT MAX(seq) FROM facts WHERE kind = 'rules-adopted' UNION ALL SELECT r.seq FROM facts r WHERE r.kind = 'action-requested' AND NOT EXISTS (SELECT 1 FROM facts c WHERE c.kind = 'action-completed' AND c.case_id = r.case_id AND json_extract(c.payload, '$.request') = r.id)) ORDER BY seq ASC";
 const HEAD_SQL: &str = "SELECT (SELECT id FROM facts ORDER BY seq ASC LIMIT 1), MAX(seq), (SELECT id FROM facts ORDER BY seq DESC LIMIT 1) FROM facts";
-const FACT_ID_AT_SQL: &str = "SELECT id FROM facts WHERE seq = ?1";
+const ANCHOR_SQL: &str = "SELECT (SELECT id FROM facts WHERE seq = ?1), json_array((SELECT json_array(seq, batch_id, id, at_ms, kind, case_id, spec_version, source, ref, method, payload) FROM facts ORDER BY seq ASC LIMIT 1), (SELECT json_array(seq, batch_id, id, at_ms, kind, case_id, spec_version, source, ref, method, payload) FROM facts WHERE seq = ?1), (SELECT json_array(seq, batch_id, id, at_ms, kind, case_id, spec_version, source, ref, method, payload) FROM facts WHERE kind = 'case-opened' AND seq <= ?1 ORDER BY seq DESC LIMIT 1), (SELECT json_array(seq, batch_id, id, at_ms, kind, case_id, spec_version, source, ref, method, payload) FROM facts WHERE kind = 'case-data-recorded' AND seq <= ?1 ORDER BY seq DESC LIMIT 1), (SELECT json_array(seq, batch_id, id, at_ms, kind, case_id, spec_version, source, ref, method, payload) FROM facts WHERE kind = 'answer-recorded' AND seq <= ?1 ORDER BY seq DESC LIMIT 1))";
 const SEAT_CLOSED_SQL: &str = "SELECT 1 FROM facts WHERE kind = 'seat-closed' AND json_extract(payload, '$.seat_id') = ?1 LIMIT 1";
 const CASE_EXISTS_SQL: &str = "SELECT 1 FROM facts WHERE case_id IN ({}) LIMIT 1";
 const OPEN_SQL: &str = "SELECT case_id FROM facts WHERE kind = 'case-opened' EXCEPT SELECT case_id FROM facts WHERE kind IN ('case-closed', 'case-cancelled')";
@@ -54,6 +53,17 @@ pub(super) fn read_active_projection_between(
     )
 }
 
+pub(super) fn read_active_projection_scoped(
+    store: &SqliteTrailStore,
+    target: Option<&str>,
+) -> Result<(ActiveProjectionInputs, ProjectionScope), StoreError> {
+    let r = Reader(store);
+    store.db.with_read_transaction(
+        |e| map_files_err(&e),
+        || Ok((r.load(target, |_| {})?, resolve_scope(store, target)?)),
+    )
+}
+
 pub(super) fn read_spec_artifacts(
     store: &SqliteTrailStore,
     hashes: &BTreeSet<String>,
@@ -68,20 +78,6 @@ pub(super) fn read_checkpoint_specs(
     let mut all = hashes.clone();
     all.extend(Reader(store).str_set(LEAST_SPEC, &[], None)?);
     Reader(store).query(SPEC_SQL, &[], Some(&all), map_artifact_row)
-}
-
-pub(super) fn read_rules_artifacts(
-    store: &SqliteTrailStore,
-    hashes: &BTreeSet<String>,
-) -> Result<Vec<StoredRulesArtifact>, StoreError> {
-    if hashes.is_empty() {
-        return Ok(Vec::new());
-    }
-    Ok(store
-        .read_rules_artifacts()?
-        .into_iter()
-        .filter(|r| hashes.contains(&r.rules_hash))
-        .collect())
 }
 
 pub(super) fn resolve_scope(
@@ -166,6 +162,14 @@ impl Reader<'_> {
         })
     }
 
+    fn anchor_at(&self, seq: i64) -> Result<AnchorRow, StoreError> {
+        let mut rows = self.query(ANCHOR_SQL, &[&seq], None, |r| {
+            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let (id, json) = rows.pop().unwrap_or_default();
+        Ok((id, sha256_hex(&json)))
+    }
+
     fn read_head(&self) -> Result<ActiveProjectionHead, StoreError> {
         let row = self.query(HEAD_SQL, &[], None, |r| {
             Ok((
@@ -178,10 +182,15 @@ impl Reader<'_> {
         let last_seq = u64::try_from(seq).map_err(|e| StoreError::Backend {
             message: format!("bad seq {seq}: {e}"),
         })?;
+        let anchor_hash = (seq > 0)
+            .then(|| self.anchor_at(seq))
+            .transpose()?
+            .map(|(_, h)| h);
         Ok(ActiveProjectionHead {
             first_fact_id,
             last_seq,
             last_fact_id,
+            anchor_hash,
         })
     }
 
@@ -196,21 +205,18 @@ impl Reader<'_> {
         if &resolve_scope(self.0, target)? != scope || cur.last_seq < head.last_seq {
             return Ok(DeltaPlan::Rebuild);
         }
-        if cur.last_seq == 0 && head.last_seq == 0 {
-            return Ok(DeltaPlan::UpToDate);
-        }
-        let Some(seq) = (head.last_seq > 0)
-            .then(|| i64::try_from(head.last_seq).ok())
-            .flatten()
-        else {
-            return Ok(DeltaPlan::Rebuild);
+        let Some(seq) = i64::try_from(head.last_seq).ok().filter(|&s| s > 0) else {
+            return Ok(if cur.last_seq == 0 {
+                DeltaPlan::UpToDate
+            } else {
+                DeltaPlan::Rebuild
+            });
         };
-        let at = self
-            .query(FACT_ID_AT_SQL, &[&seq], None, |r| r.get::<_, String>(0))?
-            .pop();
+        let (at_id, at_hash) = self.anchor_at(seq)?;
         let anchored = cur.first_fact_id.as_deref()
             == head.first_fact_id.as_ref().map(FactId::as_str)
-            && at.as_deref() == head.last_fact_id.as_ref().map(FactId::as_str);
+            && at_id.as_deref() == head.last_fact_id.as_ref().map(FactId::as_str)
+            && head.anchor_hash.as_ref().map(Sha256Hex::as_str) == Some(at_hash.as_str());
         if !anchored {
             return Ok(DeltaPlan::Rebuild);
         }
@@ -234,7 +240,7 @@ impl Reader<'_> {
         Ok(DeltaPlan::Apply(ProjectionDeltaInputs {
             head: cur,
             spec_artifacts: read_spec_artifacts(self.0, &spec_h)?,
-            rules_artifacts: read_rules_artifacts(self.0, &rules_h)?,
+            rules_artifacts: self.0.read_rules_artifacts_by_hashes(&rules_h)?,
             entries,
         }))
     }

@@ -242,7 +242,7 @@ fn build_show_doc(
     err: &mut impl Write,
 ) -> Result<(ShowDoc, TimestampMs), Refusal> {
     let home = context.home(cli_env)?;
-    let (world, store) = replay_show_world(&home, context.seat().map(|a| a.seat.as_str()), mode)?;
+    let (world, store) = replay_show_world(&home, context.seat().map(|a| a.seat.as_str()))?;
     let seat_id = resolve_show_seat_id(context, &world, &home.name)?;
     let Some(seat) = world.seats().get(&seat_id) else {
         return Err(cli_refusal(
@@ -284,7 +284,6 @@ fn build_show_doc(
 fn replay_show_world(
     home: &InstallationHome,
     seat: Option<&str>,
-    mode: ShowMode,
 ) -> Result<(ReplayedWorld, SqliteTrailStore), Refusal> {
     if let Some(seat_id) = seat
         && !home.has_trail()
@@ -302,20 +301,14 @@ fn replay_show_world(
     let store = open_readonly_store(home).map_err(|(code, msg)| {
         cli_refusal(code, msg, "Run telar host once to create the trail.")
     })?;
-    let world = if mode == ShowMode::Compact {
-        let (vals, mut evals) = (default_validators(), default_evaluators());
-        home.load_or_update_projection(&store, seat, &[], (&vals, &mut evals))
-            .map(|p| p.build_world((&vals, &mut evals)))
-    } else {
-        replay_from_store_with(&store, &default_validators(), &mut default_evaluators())
-    }
-    .map_err(|err| {
-        cli_refusal(
-            "REPLAY_ERROR",
-            err.to_string(),
-            "Run telar replay to see where the trail breaks.",
-        )
-    })?;
+    let world = replay_from_store_with(&store, &default_validators(), &mut default_evaluators())
+        .map_err(|err| {
+            cli_refusal(
+                "REPLAY_ERROR",
+                err.to_string(),
+                "Run telar replay to see where the trail breaks.",
+            )
+        })?;
     Ok((world, store))
 }
 

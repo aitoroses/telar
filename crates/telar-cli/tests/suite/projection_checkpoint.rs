@@ -5,7 +5,7 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use std::fs::{self, Permissions};
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::Path;
     use telar_core::case::{
         CheckOutcome, DebtSubject, Engine, OpenCaseRequest, PROJECTION_CHECKPOINT_VERSION,
@@ -13,9 +13,9 @@ mod tests {
         replay_from_store_with,
     };
     use telar_core::protocol::{
-        CaseId, CasesSpec, CheckId, DataMap, FieldName, InstallationSpec, MessageKindName,
-        NonEmptyString, ProtocolName, RoleName, StoredInstallationSpec, ValidatorRegistry,
-        parse_exact_json,
+        CaseId, CasesSpec, CheckId, DataMap, FactId, FieldName, InstallationSpec, MessageKindName,
+        NonEmptyString, ProtocolName, RoleName, Sha256Hex, StoredInstallationSpec,
+        ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::WaitTarget;
@@ -25,7 +25,7 @@ mod tests {
     use telar_std::{register_evaluators, register_validators};
     use telar_store::sqlite::{
         DeltaPlan, PROJECTION_CACHE_FILE, ProjectionCheckpointStore, SqliteTrailStore,
-        load_or_update_projection,
+        load_or_update_projection, load_or_update_projection_between,
     };
     use telar_view::build::{ShowInputs, ShowMode, show};
 
@@ -352,6 +352,9 @@ mod tests {
             restored.build_world((&vals, &mut evals)),
             orig.build_world((&vals, &mut evals))
         );
+        let mut bad_anchor: Value = serde_json::from_str(&encoded).unwrap();
+        bad_anchor["head"]["anchor_hash"] = json!("not-hex");
+        assert!(serde_json::from_value::<ProjectionCheckpoint>(bad_anchor).is_err());
         let mut with_extra: Value = serde_json::from_str(&encoded).unwrap();
         with_extra
             .as_object_mut()
@@ -513,6 +516,58 @@ mod tests {
         );
     }
 
+    fn seed_single_area(dir: &Path, area: &str) -> (TestEngine, CasesSpec, CaseId, SeatId) {
+        let (mut eng, spec) = open_engine(dir);
+        let case_id = open_case(&mut eng, "parent", None, dm(&[("area", json!(area))]));
+        let seat_id = eng
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+        (eng, spec, case_id, seat_id)
+    }
+
+    #[test]
+    fn checkpoint_stale_same_length_replacement_trail_rebuilds() {
+        let (dir_a, dir_b) = (scratch("cp-same-a").unwrap(), scratch("cp-same-b").unwrap());
+        let state = files_power(&dir_a.join("state"));
+        let (eng_a, spec, case_a, seat_a) = seed_single_area(&dir_a, "alpha-one");
+        let (eng_b, _, case_b, seat_b) = seed_single_area(&dir_b, "beta-two");
+        assert_eq!((case_a, &seat_a), (case_b, &seat_b));
+        let now = TimestampMs::new(3_000);
+        assert_seat_parity(eng_a.store(), &state, &spec, &seat_a, now);
+        let (_, cp_a) = read_active_cp(&state);
+        let head_b = eng_b.store().read_active_projection(None).unwrap().head;
+        assert_eq!(cp_a.head().last_seq, head_b.last_seq);
+        assert_eq!(
+            cp_a.head().first_fact_id.as_ref().map(FactId::as_str),
+            head_b.first_fact_id.as_deref()
+        );
+        assert_eq!(
+            cp_a.head().last_fact_id.as_ref().map(FactId::as_str),
+            head_b.last_fact_id.as_deref()
+        );
+        assert_ne!(
+            cp_a.head().anchor_hash.as_ref().map(Sha256Hex::as_str),
+            head_b.anchor_hash.as_deref()
+        );
+        let plan = eng_b
+            .store()
+            .load_projection_delta(
+                cp_a.head(),
+                &ProjectionScope::Active,
+                &cp_a.case_ids(),
+                Some(seat_b.as_str()),
+            )
+            .unwrap();
+        assert!(matches!(plan, DeltaPlan::Rebuild));
+        assert_seat_parity(eng_b.store(), &state, &spec, &seat_b, now);
+        let (_, cp_b) = read_active_cp(&state);
+        assert_eq!(
+            cp_b.head().anchor_hash.as_ref().map(Sha256Hex::as_str),
+            head_b.anchor_hash.as_deref()
+        );
+    }
+
     #[test]
     fn checkpoint_corrupt_sqlite_and_json_falls_back_self_heals_and_handles_readonly() {
         let dir = scratch("cp-corrupt").unwrap();
@@ -540,13 +595,119 @@ mod tests {
         drop(conn);
         assert_seat_parity(engine.store(), &state_files, &spec, &fx.lead, now);
         let (_, repaired) = read_active_cp(&state_files);
-        assert_eq!(repaired.version(), PROJECTION_CHECKPOINT_VERSION);
+        assert_eq!(
+            serde_json::to_value(&repaired).unwrap()["version"],
+            json!(PROJECTION_CHECKPOINT_VERSION)
+        );
         let ro_dir = dir.join("ro-corrupt");
         fs::create_dir_all(&ro_dir).unwrap();
         fs::write(ro_dir.join(PROJECTION_CACHE_FILE), b"corrupt bytes").unwrap();
         fs::set_permissions(&ro_dir, Permissions::from_mode(0o555)).unwrap();
         assert_seat_parity(engine.store(), &files_power(&ro_dir), &spec, &fx.lead, now);
         fs::set_permissions(&ro_dir, Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_corrupt_schema_heals_but_readonly_or_unreadable_file_is_not_purged() {
+        let dir = scratch("cp-nonpurge").unwrap();
+        let state_dir = dir.join("state");
+        let state_files = files_power(&state_dir);
+        let (mut engine, spec) = open_engine(&dir);
+        let fx = build_base_fixture(&mut engine);
+        let now = TimestampMs::new(3_000);
+        assert_seat_parity(engine.store(), &state_files, &spec, &fx.lead, now);
+        let cache_path = state_dir.join(PROJECTION_CACHE_FILE);
+        let ino = fs::metadata(&cache_path).unwrap().ino();
+        fs::set_permissions(&cache_path, Permissions::from_mode(0o444)).unwrap();
+        open_case(
+            &mut engine,
+            "parent",
+            None,
+            dm(&[("area", json!("after-ro"))]),
+        );
+        assert_seat_parity(engine.store(), &state_files, &spec, &fx.lead, now);
+        assert_eq!(fs::metadata(&cache_path).unwrap().ino(), ino);
+        fs::set_permissions(&cache_path, Permissions::from_mode(0o000)).unwrap();
+        assert_seat_parity(engine.store(), &state_files, &spec, &fx.lead, now);
+        assert_eq!(fs::metadata(&cache_path).unwrap().ino(), ino);
+        for suf in ["", "-wal", "-shm"] {
+            let p = state_dir.join(format!("{PROJECTION_CACHE_FILE}{suf}"));
+            if p.exists() {
+                fs::set_permissions(&p, Permissions::from_mode(0o644)).unwrap();
+            }
+        }
+        let conn = Connection::open(&cache_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE projection_checkpoints; CREATE TABLE projection_checkpoints (bad INT);",
+        )
+        .unwrap();
+        drop(conn);
+        assert_seat_parity(engine.store(), &state_files, &spec, &fx.lead, now);
+        let (ver, _) = read_active_cp(&state_files);
+        assert_eq!(ver, i64::from(PROJECTION_CHECKPOINT_VERSION));
+    }
+
+    fn set_active_payload(state_dir: &Path, payload: &str) {
+        let conn = Connection::open(state_dir.join(PROJECTION_CACHE_FILE)).unwrap();
+        conn.execute(
+            "UPDATE projection_checkpoints SET payload_json = ?1 WHERE scope_key = 'active'",
+            params![payload],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn checkpoint_concurrent_seat_close_never_poisons_active_scope() {
+        let dir = scratch("cp-close-race").unwrap();
+        let state_files = files_power(&dir.join("state"));
+        let (mut engine, spec) = open_engine(&dir);
+        let fx = build_base_fixture(&mut engine);
+        let now = TimestampMs::new(4_000);
+        assert_seat_parity(engine.store(), &state_files, &spec, &fx.lead, now);
+        set_active_payload(&dir.join("state"), "{bad");
+        let ro_db = files_power(&dir)
+            .open_existing_sqlite("trail.sqlite")
+            .unwrap();
+        let trail = SqliteTrailStore::open_existing_granted(ro_db).unwrap();
+        let (vals, mut evals) = (validators(), evaluators());
+        let (wid, cid) = (fx.worker.clone(), fx.child.clone());
+        let raced = load_or_update_projection_between(
+            (&trail, &state_files),
+            Some(wid.as_str()),
+            slice::from_ref(&spec),
+            (&vals, &mut evals),
+            || {
+                engine.cancel_case(&cid, String::from("done")).unwrap();
+                engine.close_seat(&wid).unwrap();
+            },
+        )
+        .unwrap();
+        let fresh_in = trail.read_active_projection(Some(wid.as_str())).unwrap();
+        let fresh = SeatProjection::from_active_inputs(
+            fresh_in,
+            slice::from_ref(&spec),
+            (&vals, &mut evals),
+        )
+        .unwrap();
+        assert_eq!(
+            show_json(&raced.build_world((&vals, &mut evals)), &wid, now),
+            show_json(&fresh.build_world((&vals, &mut evals)), &wid, now)
+        );
+        let db = state_files
+            .open_existing_sqlite(PROJECTION_CACHE_FILE)
+            .unwrap();
+        let store = ProjectionCheckpointStore::open_existing(db).unwrap();
+        assert!(
+            store
+                .read(&ProjectionScope::ClosedSeat(wid))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            store.read(&ProjectionScope::Active).unwrap().unwrap().1,
+            "{bad"
+        );
+        assert_seat_parity(engine.store(), &state_files, &spec, &fx.lead, now);
     }
 
     #[test]
@@ -579,6 +740,9 @@ mod tests {
         drop(conn);
         assert_seat_parity(engine.store(), &state_files, &spec, &fx.lead, now);
         let (_, rewritten) = read_active_cp(&state_files);
-        assert_eq!(rewritten.version(), PROJECTION_CHECKPOINT_VERSION);
+        assert_eq!(
+            serde_json::to_value(&rewritten).unwrap()["version"],
+            json!(PROJECTION_CHECKPOINT_VERSION)
+        );
     }
 }

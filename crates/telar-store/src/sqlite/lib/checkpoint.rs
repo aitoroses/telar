@@ -1,4 +1,6 @@
-use super::projection::{DeltaPlan, read_checkpoint_specs, resolve_scope};
+use super::projection::{
+    DeltaPlan, read_active_projection_scoped, read_checkpoint_specs, resolve_scope,
+};
 use super::{SqliteTrailStore, map_files_err};
 use rusqlite::params;
 use telar_core::case::{
@@ -8,10 +10,11 @@ use telar_core::case::{
 use telar_core::protocol::{CasesSpec, ValidatorRegistry};
 use telar_core::trail::StoreError;
 use telar_core::world::CheckEvaluator;
-use telar_powers::files::{FilesPower, GrantedSqlite};
+use telar_powers::files::{FilesError, FilesPower, GrantedSqlite};
 
 pub const PROJECTION_CACHE_FILE: &str = "projection-cache.sqlite";
 pub type StoredCheckpointRow = (i64, String);
+type Seams<'a> = (&'a ValidatorRegistry, &'a mut dyn CheckEvaluator);
 
 const INIT_SQL: &str = "CREATE TABLE IF NOT EXISTS projection_checkpoints (scope_key TEXT PRIMARY KEY NOT NULL, version INTEGER NOT NULL, last_seq INTEGER NOT NULL, payload_json TEXT NOT NULL) STRICT";
 const UPSERT_SQL: &str = "INSERT OR REPLACE INTO projection_checkpoints (scope_key, version, last_seq, payload_json) VALUES (?1, ?2, ?3, ?4)";
@@ -62,7 +65,7 @@ impl ProjectionCheckpointStore {
         let bad = |e: String| StoreError::Backend { message: e };
         let seq = i64::try_from(cp.head().last_seq).map_err(|e| bad(e.to_string()))?;
         let json = serde_json::to_string(cp).map_err(|e| bad(e.to_string()))?;
-        let (key, ver) = (cp.scope().key(), i64::from(cp.version()));
+        let (key, ver) = (cp.scope().key(), i64::from(PROJECTION_CHECKPOINT_VERSION));
         self.db
             .with_transaction(|tx| {
                 tx.execute(UPSERT_SQL, params![key, ver, seq, json])
@@ -72,46 +75,60 @@ impl ProjectionCheckpointStore {
     }
 }
 
-pub fn load_or_update_projection<'a>(
+enum CacheRead {
+    Hit(String),
+    Miss,
+    Corrupt,
+    Skip,
+}
+
+pub fn load_or_update_projection(
     trail: &SqliteTrailStore,
     state_files: &FilesPower,
     target_seat: Option<&str>,
     known_specs: &[CasesSpec],
-    seams: (&'a ValidatorRegistry, &'a mut dyn CheckEvaluator),
+    seams: Seams<'_>,
+) -> Result<SeatProjection, ReplayError> {
+    load_or_update_projection_between((trail, state_files), target_seat, known_specs, seams, || {})
+}
+
+pub fn load_or_update_projection_between(
+    (trail, files): (&SqliteTrailStore, &FilesPower),
+    target_seat: Option<&str>,
+    known_specs: &[CasesSpec],
+    seams: Seams<'_>,
+    mut on_before_rebuild: impl FnMut(),
 ) -> Result<SeatProjection, ReplayError> {
     let scope = resolve_scope(trail, target_seat)?;
-    let cached = read_cached(state_files, &scope);
-    if let Ok(Some(json)) = &cached {
-        let ctx = (json.as_str(), &scope, target_seat);
-        if let Some(p) = try_load(
-            trail,
-            state_files,
-            ctx,
+    let cached = read_cached(files, &scope);
+    if let CacheRead::Hit(json) = &cached
+        && let Some(p) = try_load(
+            (trail, files),
+            (json.as_str(), &scope, target_seat),
             known_specs,
             (seams.0, &mut *seams.1),
-        ) {
-            return Ok(p);
-        }
+        )
+    {
+        return Ok(p);
     }
-    let inputs = trail.read_active_projection(target_seat)?;
+    on_before_rebuild();
+    let (inputs, actual_scope) = read_active_projection_scoped(trail, target_seat)?;
     let proj = SeatProjection::from_active_inputs(inputs, known_specs, seams)?;
-    write_best_effort(
-        state_files,
-        &proj.to_checkpoint(scope),
-        cached.is_err().then_some(()),
-    );
+    if !matches!(cached, CacheRead::Skip) {
+        let purge = matches!(cached, CacheRead::Corrupt).then_some(());
+        write_best_effort(files, &proj.to_checkpoint(actual_scope), purge);
+    }
     Ok(proj)
 }
 
-fn try_load<'a>(
-    trail: &SqliteTrailStore,
-    files: &FilesPower,
+fn try_load(
+    (trail, files): (&SqliteTrailStore, &FilesPower),
     (json, scope, target): (&str, &ProjectionScope, Option<&str>),
     known_specs: &[CasesSpec],
-    seams: (&'a ValidatorRegistry, &'a mut dyn CheckEvaluator),
+    seams: Seams<'_>,
 ) -> Option<SeatProjection> {
     let cp: ProjectionCheckpoint = serde_json::from_str(json).ok()?;
-    if cp.version() != PROJECTION_CHECKPOINT_VERSION || cp.scope() != scope {
+    if cp.scope() != scope {
         return None;
     }
     let plan = trail
@@ -140,26 +157,47 @@ fn try_load<'a>(
     Some(proj)
 }
 
-fn read_cached(files: &FilesPower, scope: &ProjectionScope) -> Result<Option<String>, ()> {
-    if !matches!(files.probe_exists(PROJECTION_CACHE_FILE), Ok(true)) {
-        return Ok(None);
+fn is_corruption_error(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    [
+        "not a database",
+        "malformed",
+        "corrupt",
+        "no such column",
+        "has no column",
+    ]
+    .iter()
+    .any(|p| m.contains(p))
+}
+
+fn read_cached(files: &FilesPower, scope: &ProjectionScope) -> CacheRead {
+    let err = |m: &str| {
+        if is_corruption_error(m) {
+            CacheRead::Corrupt
+        } else {
+            CacheRead::Skip
+        }
+    };
+    match files.probe_exists(PROJECTION_CACHE_FILE) {
+        Ok(true) => {}
+        Ok(false) => return CacheRead::Miss,
+        Err(_) => return CacheRead::Skip,
     }
-    let db = files
-        .open_existing_sqlite(PROJECTION_CACHE_FILE)
-        .map_err(|_err| ())?;
+    let db = match files.open_existing_sqlite(PROJECTION_CACHE_FILE) {
+        Ok(db) => db,
+        Err(FilesError::NotFound { .. }) => return CacheRead::Miss,
+        Err(FilesError::Sqlite { message }) => return err(&message),
+        Err(_) => return CacheRead::Skip,
+    };
     match ProjectionCheckpointStore::open_existing(db).and_then(|s| s.read(scope)) {
-        Ok(Some((v, j))) if v == i64::from(PROJECTION_CHECKPOINT_VERSION) => Ok(Some(j)),
-        Ok(_) => Ok(None),
-        Err(_) => Err(()),
+        Ok(Some((v, j))) if v == i64::from(PROJECTION_CHECKPOINT_VERSION) => CacheRead::Hit(j),
+        Ok(_) => CacheRead::Miss,
+        Err(StoreError::Backend { message }) => err(&message),
+        Err(_) => CacheRead::Skip,
     }
 }
 
-fn write_best_effort(files: &FilesPower, cp: &ProjectionCheckpoint, heal: Option<()>) {
-    let purge = || {
-        for s in SIDECARS {
-            drop(files.remove_file(&format!("{PROJECTION_CACHE_FILE}{s}")));
-        }
-    };
+fn write_best_effort(files: &FilesPower, cp: &ProjectionCheckpoint, purge_first: Option<()>) {
     let write = || -> Result<(), StoreError> {
         let db = files
             .ensure_root()
@@ -167,11 +205,12 @@ fn write_best_effort(files: &FilesPower, cp: &ProjectionCheckpoint, heal: Option
             .map_err(|e| map_files_err(&e))?;
         ProjectionCheckpointStore::open(db)?.write(cp)
     };
-    if heal.is_some() {
-        purge();
-    }
-    if write().is_err() && heal.is_none() {
-        purge();
+    let corrupt = purge_first.is_some()
+        || matches!(write(), Err(StoreError::Backend { message }) if is_corruption_error(&message));
+    if corrupt {
+        for s in SIDECARS {
+            drop(files.remove_file(&format!("{PROJECTION_CACHE_FILE}{s}")));
+        }
         drop(write());
     }
 }

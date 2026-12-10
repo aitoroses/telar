@@ -358,6 +358,7 @@ mod tests {
                 first_fact_id: None,
                 last_seq: 0,
                 last_fact_id: None,
+                anchor_hash: None,
             },
             entries: Vec::new(),
             spec_artifacts: vec![StoredSpecArtifact {

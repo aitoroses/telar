@@ -18,7 +18,7 @@ use super::{
     ActiveWait, AnswerEvidence, BatchAnswer, CasePhase, CaseTable, ExactCheckArgs, PendingAction,
     ReplayError, Seams, StepMove, WorldReducer,
 };
-use crate::protocol::{CasesHash, CasesSpec, FactId, ValidatorRegistry};
+use crate::protocol::{CasesHash, CasesSpec, FactId, Sha256Hex, ValidatorRegistry};
 use crate::seat::SeatLabels;
 use crate::trail::{
     CheckMethod, Entry, Fact, MessageOrigin, Seq, StoredEntry, StoredRulesArtifact,
@@ -32,6 +32,7 @@ pub struct ActiveProjectionHead {
     pub first_fact_id: Option<String>,
     pub last_seq: u64,
     pub last_fact_id: Option<String>,
+    pub anchor_hash: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +51,13 @@ pub struct ProjectionHead {
     pub first_fact_id: Option<FactId>,
     pub last_seq: u64,
     pub last_fact_id: Option<FactId>,
+    pub anchor_hash: Option<Sha256Hex>,
+}
+
+pub(super) const fn valid_head(h: &ProjectionHead) -> bool {
+    let none = h.first_fact_id.is_none() && h.last_fact_id.is_none() && h.anchor_hash.is_none();
+    let some = h.first_fact_id.is_some() && h.last_fact_id.is_some() && h.anchor_hash.is_some();
+    (h.last_seq == 0 && none) || (h.last_seq > 0 && some)
 }
 
 #[derive(Debug, Clone)]
@@ -91,13 +99,8 @@ impl SeatProjection {
         }
         self.reducer.rules.load_stored(inputs.rules_artifacts)?;
         load_stored_spec_artifacts(&mut self.reducer, inputs.spec_artifacts, known_specs)?;
-        replay_checked(
-            &mut self.reducer,
-            inputs.entries,
-            self.head.last_seq,
-            &new_head,
-            seams,
-        )?;
+        let min = self.head.last_seq;
+        replay_checked(&mut self.reducer, inputs.entries, min, &new_head, seams)?;
         self.head = new_head;
         Ok(())
     }
@@ -175,14 +178,21 @@ fn check_head(raw: &ActiveProjectionHead) -> Result<ProjectionHead, ReplayError>
         id(&raw.last_fact_id)?,
         raw.last_seq,
     );
-    let ok = (last_seq == 0 && first_fact_id.is_none() && last_fact_id.is_none())
-        || (last_seq > 0 && first_fact_id.is_some() && last_fact_id.is_some());
-    ok.then_some(ProjectionHead {
+    let anchor_hash = raw
+        .anchor_hash
+        .as_deref()
+        .map(Sha256Hex::new)
+        .transpose()
+        .map_err(|_err| ReplayError::InvalidSequence)?;
+    let head = ProjectionHead {
         first_fact_id,
         last_seq,
         last_fact_id,
-    })
-    .ok_or(ReplayError::InvalidSequence)
+        anchor_hash,
+    };
+    valid_head(&head)
+        .then_some(head)
+        .ok_or(ReplayError::InvalidSequence)
 }
 
 fn spec_for(red: &WorldReducer, h: &CasesHash) -> Result<CasesSpec, ReplayError> {

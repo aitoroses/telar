@@ -8,20 +8,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use telar_core::case::{AwaitedCheck, Refusal, ReplayError, SeatProjection};
+use telar_core::case::{AwaitedCheck, Refusal};
 use telar_core::protocol::{
-    CasesSpec, DataMap, ExactJson, ValidatorRegistry, canonicalize_json, data_map_to_value,
-    is_valid_instance_name, parse_exact_json,
+    DataMap, ExactJson, canonicalize_json, data_map_to_value, is_valid_instance_name,
+    parse_exact_json,
 };
-use telar_core::world::{CheckEvaluator, GrantIssuer, PowerKind, TimestampMs};
+use telar_core::world::{GrantIssuer, PowerKind, TimestampMs};
 use telar_powers::clock::ClockPower;
 use telar_powers::files::{FileIdentity, FilesError, FilesPower, HeldLock};
 use telar_std::host::{
     SeatAddress, SeatRunnerState, StuckNotice, StuckReason, TELAR_SEAT_ENV, TurnRecord,
 };
-use telar_store::sqlite::{
-    SqliteTrailStore, StoredNoticeReply, StuckNoticeReplyStore, load_or_update_projection,
-};
+use telar_store::sqlite::{StoredNoticeReply, StuckNoticeReplyStore};
 
 const STUCK_NOTICES: &str = "stuck-notices.json";
 
@@ -674,19 +672,6 @@ impl InstallationHome {
             self.write_state_map(STUCK_NOTICES, &loaded.raw)?;
         }
         Ok(())
-    }
-
-    pub(super) fn load_or_update_projection<'a>(
-        &self,
-        store: &SqliteTrailStore,
-        target: Option<&str>,
-        known: &[CasesSpec],
-        seams: (&'a ValidatorRegistry, &'a mut dyn CheckEvaluator),
-    ) -> Result<SeatProjection, ReplayError> {
-        if let Ok(state) = self.state_files() {
-            return load_or_update_projection(store, &state, target, known, seams);
-        }
-        SeatProjection::from_active_inputs(store.read_active_projection(target)?, known, seams)
     }
 
     pub(super) fn read_stuck_notice_replies(

@@ -692,7 +692,7 @@ pub(super) struct CaseTable {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct SourceRecord {
     pub keys: BTreeSet<NonEmptyString>,
-    #[serde(with = "checkpoint::source_event_serde")]
+    #[serde(with = "checkpoint::SourceEventWire")]
     pub last: SourceEvent,
 }
 
