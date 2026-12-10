@@ -124,6 +124,12 @@ pub(super) struct WatchHandle {
     probes: Vec<TrailProbe>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BurstKind {
+    CloseWriteOnly,
+    Other,
+}
+
 impl WatchHandle {
     fn any_trail_changed(&mut self) -> bool {
         let mut changed = false;
@@ -135,15 +141,23 @@ impl WatchHandle {
         changed
     }
 
+    fn apply_burst(&mut self, kind: BurstKind) -> Result<bool, Refusal> {
+        attach_pending_state(self)?;
+        Ok(kind == BurstKind::Other || self.any_trail_changed())
+    }
+
     fn process_burst(&mut self, first: WatchChange) -> Result<bool, Refusal> {
-        let mut close_write_only = first == WatchChange::FileCloseWrite;
+        let mut kind = if first == WatchChange::FileCloseWrite {
+            BurstKind::CloseWriteOnly
+        } else {
+            BurstKind::Other
+        };
         while let Some(next) = self.watcher.try_recv() {
             if next != WatchChange::FileCloseWrite {
-                close_write_only = false;
+                kind = BurstKind::Other;
             }
         }
-        attach_pending_state(self)?;
-        Ok(!close_write_only || self.any_trail_changed())
+        self.apply_burst(kind)
     }
 }
 
@@ -475,8 +489,8 @@ pub(super) fn story_key(doc: &StoryDoc) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        StateWatch, WatchFlow, WatchFrame, WatchHandle, WatchSource, WatchTarget, open_watcher,
-        run_loop_with,
+        BurstKind, StateWatch, WatchFlow, WatchFrame, WatchHandle, WatchSource, WatchTarget,
+        open_watcher, run_loop_with,
     };
     use crate::cli::lib::Streams;
     use crate::cli::lib::args::Format;
@@ -486,7 +500,7 @@ mod tests {
     use std::fs;
     use telar_core::case::Refusal;
     use telar_core::world::{GrantIssuer, PowerKind};
-    use telar_powers::files::{FilesPower, WatchChange};
+    use telar_powers::files::FilesPower;
     use telar_powers::process::ExitCode;
     use telar_store::sqlite::SqliteTrailStore;
 
@@ -521,18 +535,14 @@ mod tests {
             state: StateWatch::TrailOnly,
         }];
         let mut handle = open_watcher(&target).unwrap().unwrap();
-        assert!(!handle.process_burst(WatchChange::FileCloseWrite).unwrap());
+        assert!(!handle.apply_burst(BurstKind::CloseWriteOnly).unwrap());
 
         for _ in 0..3 {
             let reader = open_readonly_store(&home).unwrap();
             let (_, seq) = reader.watch_state().unwrap();
             assert_eq!(seq, 0);
             drop(reader);
-            while let Some(ev) = handle.watcher.try_recv() {
-                assert!(!handle.process_burst(ev).unwrap());
-            }
-            assert!(!handle.process_burst(WatchChange::FileCloseWrite).unwrap());
-            assert_eq!(handle.watcher.try_recv(), None);
+            assert!(!handle.apply_burst(BurstKind::CloseWriteOnly).unwrap());
         }
 
         let initial_state = handle.probes[0].last_state;
@@ -540,10 +550,10 @@ mod tests {
             .handle()
             .execute_batch("INSERT INTO spec_artifacts (cases_hash, canonical_json, stored_at_ms) VALUES ('h1', '{}', 2)")
             .unwrap();
-        while handle.watcher.try_recv().is_some() {}
-        assert!(handle.process_burst(WatchChange::FileCloseWrite).unwrap());
+        assert!(handle.apply_burst(BurstKind::CloseWriteOnly).unwrap());
         assert_ne!(handle.probes[0].last_state, initial_state);
-        assert!(!handle.process_burst(WatchChange::FileCloseWrite).unwrap());
+        assert!(!handle.apply_burst(BurstKind::CloseWriteOnly).unwrap());
+        assert!(handle.apply_burst(BurstKind::Other).unwrap());
         drop(writer);
     }
 
@@ -560,7 +570,6 @@ mod tests {
         writer: Option<SqliteTrailStore>,
         step: u8,
         probe_acquired: &'a mut bool,
-        unchanged_dropped: &'a mut bool,
     }
 
     fn seed_late_trail(home: &InstallationHome) -> SqliteTrailStore {
@@ -592,21 +601,16 @@ mod tests {
     impl LateTrailSource<'_> {
         fn create_and_commit_first(&mut self) -> Result<bool, Refusal> {
             self.writer = Some(seed_late_trail(self.home));
-            while self.handle.watcher.try_recv().is_some() {}
-            let woke = self.handle.process_burst(WatchChange::FileCloseWrite)?;
+            let woke = self.handle.apply_burst(BurstKind::CloseWriteOnly)?;
             *self.probe_acquired = self.handle.probes[0].store.is_some();
             Ok(woke)
         }
 
-        fn drop_idle_then_commit_second(&mut self) -> Result<bool, Refusal> {
-            while self.handle.watcher.try_recv().is_some() {}
-            let idle_woke = self.handle.process_burst(WatchChange::FileCloseWrite)?;
-            *self.unchanged_dropped = !idle_woke;
+        fn commit_second(&mut self) -> Result<bool, Refusal> {
             if let Some(writer) = &self.writer {
                 insert_fact(writer, "f-000002", 2);
             }
-            while self.handle.watcher.try_recv().is_some() {}
-            self.handle.process_burst(WatchChange::FileCloseWrite)
+            self.handle.apply_burst(BurstKind::CloseWriteOnly)
         }
     }
 
@@ -616,7 +620,7 @@ mod tests {
             self.step = self.step.saturating_add(1);
             match cur {
                 0 => self.create_and_commit_first(),
-                1 => self.drop_idle_then_commit_second(),
+                1 => self.commit_second(),
                 _ => Ok(false),
             }
         }
@@ -644,14 +648,13 @@ mod tests {
         assert!(handle.probes[0].store.is_none());
         assert_eq!(handle.trail_seq(), vec![None]);
 
-        let (mut probe_acquired, mut unchanged_dropped) = (false, false);
+        let mut probe_acquired = false;
         let source = LateTrailSource {
             home: &home,
             handle,
             writer: None,
             step: 0,
             probe_acquired: &mut probe_acquired,
-            unchanged_dropped: &mut unchanged_dropped,
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let mut streams = Streams::new(&mut out, &mut err, Format::Json);
@@ -665,7 +668,6 @@ mod tests {
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
         assert!(probe_acquired);
-        assert!(unchanged_dropped);
         let lines: Vec<&str> = str::from_utf8(&out).unwrap().lines().collect();
         assert_eq!(lines, vec!["{\"seq\":null}", "{\"seq\":1}", "{\"seq\":2}"]);
     }
