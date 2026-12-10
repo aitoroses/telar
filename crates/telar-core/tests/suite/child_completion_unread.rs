@@ -113,6 +113,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "test setup requires protocol spec")]
     fn child_completion_message_actionable_when_parent_open() {
         let mut engine = new_engine();
         let owner = engine
