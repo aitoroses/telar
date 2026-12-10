@@ -58,7 +58,7 @@ An **authorization** requires a [class](#class) before a [step](01-why-telar.md#
 <details>
 <summary>Aside: why the core knows three kinds of need (ADR 0011)</summary>
 
-[ADR 0011](../adr/0011-the-core-knows-three-kinds-of-need.md) fixes the core need vocabulary to checks, answers, and authorizations. Judgments, scores, votes, rankings, auctions, and estimates are not core need kinds. Each is an answer with a user-land contract. Structural guards (such as waiting for child cases) coordinate case graphs without adding domain judgment kinds to the engine.
+[ADR 0011](../adr/0011-the-core-knows-three-kinds-of-need.md) fixes the core need vocabulary to checks, answers, and authorizations. Judgments, scores, votes, rankings, auctions, and estimates are not core need kinds. Each is an answer with a user-land contract. Structural guards (such as waiting for child cases with [`childrenEnded`](../reference/spec-core.md#childrenended), [`childrenIn`](../reference/spec-core.md#childrenin), [`childrenEndedIn`](../reference/spec-core.md#childrenendedin), or [`anyChildEndedIn`](../reference/spec-core.md#anychildendedin)) coordinate case graphs without adding domain judgment kinds to the engine.
 
 </details>
 

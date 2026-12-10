@@ -245,6 +245,7 @@ export {
 } from "./pieces.js";
 export {
   answer,
+  anyChildEndedIn,
   anyOf,
   append,
   authorize,

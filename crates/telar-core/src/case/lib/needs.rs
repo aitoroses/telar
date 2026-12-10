@@ -394,6 +394,7 @@ pub(super) fn children_need_met(
     (protocol, condition, filter, allow_empty): ChildrenQuery<'_>,
 ) -> bool {
     let mut matched = 0_usize;
+    let existential = matches!(condition, ChildrenCondition::AnyEndedIn(_));
     for child in parent
         .children
         .iter()
@@ -408,11 +409,19 @@ pub(super) fn children_need_met(
             continue;
         }
         matched = matched.saturating_add(1);
-        if !child_meets(child, condition) {
+        let ok = child_meets(child, condition);
+        if existential && ok {
+            return true;
+        }
+        if !existential && !ok {
             return false;
         }
     }
-    matched > 0 || allow_empty
+    if existential {
+        false
+    } else {
+        matched > 0 || allow_empty
+    }
 }
 
 fn child_meets(child: &CaseRecord, condition: &ChildrenCondition) -> bool {
@@ -424,8 +433,11 @@ fn child_meets(child: &CaseRecord, condition: &ChildrenCondition) -> bool {
         ChildrenCondition::State(st) => {
             child.snapshot.phase == CasePhase::Open && &child.snapshot.state == st
         }
-        ChildrenCondition::EndedIn(fs) => {
-            child.snapshot.phase == CasePhase::Closed && &child.snapshot.state == fs.as_state()
+        ChildrenCondition::EndedIn(states) | ChildrenCondition::AnyEndedIn(states) => {
+            child.snapshot.phase == CasePhase::Closed
+                && states
+                    .iter()
+                    .any(|fs| &child.snapshot.state == fs.as_state())
         }
     }
 }
@@ -475,11 +487,12 @@ pub(super) fn parent_awaits_child(
     parent.is_some_and(|parent| {
         open_steps(artifacts, parent)
             .filter(|step| !step_bound_blocked(parent, step))
-            .any(|step| child_blocks_children_need((parent, child), &step.needs))
+            .any(|step| child_blocks_children_need(table, (parent, child), &step.needs))
     })
 }
 
 fn child_blocks_children_need(
+    table: &CaseTable,
     (parent, child): (&CaseRecord, &CaseRecord),
     needs: &[NeedSpec],
 ) -> bool {
@@ -488,7 +501,7 @@ fn child_blocks_children_need(
             protocol,
             condition,
             filter,
-            ..
+            allow_empty,
         } => {
             protocol
                 .as_ref()
@@ -496,9 +509,18 @@ fn child_blocks_children_need(
                 && filter
                     .as_ref()
                     .is_none_or(|f| child_matches_filter(parent, child, f))
-                && !child_meets(child, condition)
+                && match condition {
+                    ChildrenCondition::AnyEndedIn(_) => !children_need_met(
+                        table,
+                        parent,
+                        (protocol.as_ref(), condition, filter.as_ref(), *allow_empty),
+                    ),
+                    ChildrenCondition::Ended
+                    | ChildrenCondition::State(_)
+                    | ChildrenCondition::EndedIn(_) => !child_meets(child, condition),
+                }
         }
-        NeedSpec::Any { of } => child_blocks_children_need((parent, child), of),
+        NeedSpec::Any { of } => child_blocks_children_need(table, (parent, child), of),
         NeedSpec::Check { .. }
         | NeedSpec::Answer { .. }
         | NeedSpec::Authorization(_)

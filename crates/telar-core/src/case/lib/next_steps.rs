@@ -5,8 +5,8 @@ use super::steps::step_bound_blocked;
 use super::table_apply::{any_need_already_met, need_ruled_out, resolve_args};
 use super::{CasePhase, CaseRecord, CaseTable, ComputedHolds, ExactCheckArgs, Seams};
 use crate::protocol::{
-    ArgValue, CaseId, CasesHash, CasesSpec, CheckId, NeedSpec, ProtocolSpec, RoleName, SlotName,
-    StateName, StepName,
+    ArgValue, CaseId, CasesHash, CasesSpec, CheckId, ChildrenCondition, FinalStateName, NeedSpec,
+    ProtocolName, ProtocolSpec, RoleName, SlotName, StateName, StepName,
 };
 use std::collections::BTreeMap;
 
@@ -166,6 +166,32 @@ pub(super) fn format_slot_detail(
     )
 }
 
+pub(super) fn format_children_detail(
+    protocol: Option<&ProtocolName>,
+    condition: &ChildrenCondition,
+    default_target: &str,
+) -> String {
+    let target = protocol.map_or(default_target, ProtocolName::as_str);
+    match condition {
+        ChildrenCondition::Ended => target.to_owned(),
+        ChildrenCondition::State(st) => format!("{target} in {st}"),
+        ChildrenCondition::EndedIn(states) => {
+            format!("{target} ended in {}", join_final_states(states))
+        }
+        ChildrenCondition::AnyEndedIn(states) => {
+            format!("any {target} ended in {}", join_final_states(states))
+        }
+    }
+}
+
+fn join_final_states(states: &[FinalStateName]) -> String {
+    states
+        .iter()
+        .map(FinalStateName::as_str)
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 fn next_state_need(ctx: &StepCtx<'_>, need: &NeedSpec, eval: &mut PeerEval<'_>) -> NextNeed {
     let ok = any_need_already_met(
         (ctx.artifacts, ctx.table),
@@ -180,9 +206,13 @@ fn next_state_need(ctx: &StepCtx<'_>, need: &NeedSpec, eval: &mut PeerEval<'_>) 
         NeedStatus::Pending
     };
     let (kind, detail) = match need {
-        NeedSpec::Children { protocol, .. } => (
+        NeedSpec::Children {
+            protocol,
+            condition,
+            ..
+        } => (
             "children",
-            protocol.as_ref().map_or("all", |p| p.as_str()).to_owned(),
+            format_children_detail(protocol.as_ref(), condition, "all"),
         ),
         NeedSpec::BoundReached { step } => ("bound-reached", step.as_str().to_owned()),
         NeedSpec::CasesEnded { field } => ("cases-ended", field.as_str().to_owned()),

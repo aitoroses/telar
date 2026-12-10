@@ -833,6 +833,67 @@
         {
           "type": "object",
           "additionalProperties": false,
+          "required": ["kind", "condition", "states", "allowEmpty"],
+          "properties": {
+            "kind": { "const": "children" },
+            "protocol": {
+              "$ref": "#/$defs/identifier",
+              "description": "Optional filter; when omitted, checks all direct children of any protocol."
+            },
+            "condition": { "const": "ended-in" },
+            "states": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/identifier" }
+            },
+            "where": { "$ref": "#/$defs/childFilter" },
+            "allowEmpty": { "type": "boolean" },
+            "guide": { "$ref": "#/$defs/guideText" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "condition", "state"],
+          "properties": {
+            "kind": { "const": "children" },
+            "protocol": {
+              "$ref": "#/$defs/identifier",
+              "description": "Optional filter; when omitted, checks all direct children of any protocol."
+            },
+            "condition": { "const": "any-ended-in" },
+            "state": { "$ref": "#/$defs/identifier" },
+            "where": { "$ref": "#/$defs/childFilter" },
+            "allowEmpty": { "enum": [false] },
+            "guide": { "$ref": "#/$defs/guideText" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "condition", "states"],
+          "properties": {
+            "kind": { "const": "children" },
+            "protocol": {
+              "$ref": "#/$defs/identifier",
+              "description": "Optional filter; when omitted, checks all direct children of any protocol."
+            },
+            "condition": { "const": "any-ended-in" },
+            "states": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/identifier" }
+            },
+            "where": { "$ref": "#/$defs/childFilter" },
+            "allowEmpty": { "enum": [false] },
+            "guide": { "$ref": "#/$defs/guideText" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
           "required": ["kind", "messageKind", "fromRoles"],
           "properties": {
             "kind": { "const": "message" },

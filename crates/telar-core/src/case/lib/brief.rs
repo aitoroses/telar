@@ -2,7 +2,7 @@ use super::answer::answer_instructions;
 use super::computed::eval_std_computed;
 use super::inbox::{SeatDelivery, SeatMessage, compute_seat_messages};
 use super::needs::{BoundEval, NeedInputs, PeerEval, UsedNeeds, eval_need};
-use super::next_steps::format_slot_detail;
+use super::next_steps::{format_children_detail, format_slot_detail};
 use super::queries::{
     DebtReason, DebtSubject, Listing, OpenDebt, compute_seat_debts, compute_table_seat_view,
 };
@@ -501,9 +501,11 @@ fn need_detail(
         NeedSpec::Authorization(target) => target
             .resolve_class(data)
             .map_or_else(|_| String::from("authorization"), |c| c.as_str().to_owned()),
-        NeedSpec::Children { protocol, .. } => protocol
-            .as_ref()
-            .map_or_else(|| String::from("children"), |p| p.as_str().to_owned()),
+        NeedSpec::Children {
+            protocol,
+            condition,
+            ..
+        } => format_children_detail(protocol.as_ref(), condition, "children"),
         NeedSpec::Message { message_kind, .. } => message_kind.as_str().to_owned(),
         NeedSpec::CasesEnded { field } => field.as_str().to_owned(),
         NeedSpec::Parent(p) => format!(

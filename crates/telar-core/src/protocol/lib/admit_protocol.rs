@@ -8,7 +8,8 @@ use super::schema::FieldSchema;
 use super::spec::{CasesSpec, SpecProblem, SpecProblemKind};
 use super::spec_protocol::{
     AuthorizationTarget, BoundKey, ChildFilter, ChildrenCondition, DisplaySectionSpec, EffectSpec,
-    NeedSpec, ParentNeed, ProtocolAdmission, ProtocolSpec, SectionArg, StepSpec, WithdrawSpec,
+    FinalStateName, NeedSpec, ParentNeed, ProtocolAdmission, ProtocolSpec, SectionArg, StepSpec,
+    WithdrawSpec,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -658,13 +659,30 @@ fn verify_any_child_cond(
                 check_child_state(v, child, st, sp);
             }
         }
-        ChildrenCondition::EndedIn(fs) => {
-            if ctx.proto.children.is_empty() {
-                v.unknown(sp, format!("ended-in state {fs} requires children"));
-            }
-            for child in &ctx.proto.children {
-                check_child_final(v, child, fs.as_state(), sp);
-            }
+        ChildrenCondition::EndedIn(states) => {
+            verify_any_child_finals(v, ctx, states, "ended-in", sp);
+        }
+        ChildrenCondition::AnyEndedIn(states) => {
+            verify_any_child_finals(v, ctx, states, "any-ended-in", sp);
+        }
+    }
+}
+
+fn verify_any_child_finals(
+    v: &mut Verifier<'_, '_>,
+    ctx: &StepCtx<'_>,
+    states: &[FinalStateName],
+    label: &str,
+    sp: &str,
+) {
+    if ctx.proto.children.is_empty() {
+        for fs in states {
+            v.unknown(sp, format!("{label} state {fs} requires children"));
+        }
+    }
+    for child in &ctx.proto.children {
+        for fs in states {
+            check_child_final(v, child, fs.as_state(), sp);
         }
     }
 }
@@ -751,21 +769,39 @@ fn check_children_protocol_ref(
                 SpecProblemKind::UnknownReference,
             ));
         }
-        ChildrenCondition::EndedIn(fs) if !cp.states.contains(fs.as_state()) => {
+        ChildrenCondition::EndedIn(states) | ChildrenCondition::AnyEndedIn(states) => {
+            check_protocol_final_states(p, cp, states, path, problems);
+        }
+        ChildrenCondition::Ended | ChildrenCondition::State(_) => {}
+    }
+}
+
+fn check_protocol_final_states(
+    p: &ProtocolName,
+    cp: &ProtocolSpec,
+    states: &[FinalStateName],
+    path: &str,
+    problems: &mut Vec<SpecProblem>,
+) {
+    for (i, fs) in states.iter().enumerate() {
+        let sp = if states.len() == 1 {
+            format!("{path}.state")
+        } else {
+            format!("{path}.states[{i}]")
+        };
+        if !cp.states.contains(fs.as_state()) {
             problems.push(SpecProblem::new(
-                &format!("{path}.state"),
+                &sp,
                 format!("unknown state {fs} on protocol {p}"),
                 SpecProblemKind::UnknownReference,
             ));
-        }
-        ChildrenCondition::EndedIn(fs) if !cp.is_final(fs.as_state()) => {
+        } else if !cp.is_final(fs.as_state()) {
             problems.push(SpecProblem::new(
-                &format!("{path}.state"),
+                &sp,
                 format!("state {fs} is not final on protocol {p}"),
                 SpecProblemKind::SchemaViolation,
             ));
         }
-        ChildrenCondition::Ended | ChildrenCondition::State(_) | ChildrenCondition::EndedIn(_) => {}
     }
 }
 

@@ -357,7 +357,7 @@ type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 
 export const check: Eq<ChildFilterDecl, { readonly childField: string; readonly parentField: string }> = true;
 ```
 
-Compiled field-equality filter `{ childField, parentField }` on `"children"` variants of [`NeedDecl`](#needdecl), lowered from [`childrenEnded`](spec-core.md#childrenended), [`childrenIn`](spec-core.md#childrenin), and [`childrenEndedIn`](spec-core.md#childrenendedin). See [Need](../learn/02-protocols-and-needs.md#need).
+Compiled field-equality filter `{ childField, parentField }` on `"children"` variants of [`NeedDecl`](#needdecl), lowered from [`childrenEnded`](spec-core.md#childrenended), [`childrenIn`](spec-core.md#childrenin), [`childrenEndedIn`](spec-core.md#childrenendedin), and [`anyChildEndedIn`](spec-core.md#anychildendedin). See [Need](../learn/02-protocols-and-needs.md#need).
 
 ### `SeatLabelNeedDecl`
 
@@ -382,7 +382,8 @@ export const check: Eq<
   | { readonly kind: "authorization"; readonly class: string; readonly guide?: string }
   | { readonly kind: "authorization"; readonly classFromCaseField: string; readonly allowedClasses: NonEmpty<string>; readonly guide?: string }
   | { readonly kind: "children"; readonly protocol?: string; readonly condition: "ended"; readonly where?: ChildFilterDecl; readonly allowEmpty: boolean; readonly guide?: string }
-  | { readonly kind: "children"; readonly protocol?: string; readonly condition: "state" | "ended-in"; readonly state: string; readonly where?: ChildFilterDecl; readonly allowEmpty: boolean; readonly guide?: string }
+  | { readonly kind: "children"; readonly protocol?: string; readonly condition: "state" | "ended-in" | "any-ended-in"; readonly state: string; readonly where?: ChildFilterDecl; readonly allowEmpty: boolean; readonly guide?: string }
+  | { readonly kind: "children"; readonly protocol?: string; readonly condition: "ended-in" | "any-ended-in"; readonly states: NonEmpty<string>; readonly where?: ChildFilterDecl; readonly allowEmpty: boolean; readonly guide?: string }
   | { readonly kind: "message"; readonly messageKind: string; readonly fromRoles: NonEmpty<string>; readonly guide?: string }
   | { readonly kind: "bound-reached"; readonly step: string; readonly guide?: string }
   | { readonly kind: "cases-ended"; readonly field: string; readonly guide?: string }

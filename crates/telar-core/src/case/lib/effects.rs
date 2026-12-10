@@ -423,7 +423,9 @@ fn needs_compatible_with_child(
             let cond_ok = match condition {
                 ChildrenCondition::Ended => true,
                 ChildrenCondition::State(st) => child_proto.states.contains(st),
-                ChildrenCondition::EndedIn(fs) => child_proto.is_final(fs.as_state()),
+                ChildrenCondition::EndedIn(states) | ChildrenCondition::AnyEndedIn(states) => {
+                    states.iter().all(|fs| child_proto.is_final(fs.as_state()))
+                }
             };
             let filter_ok = filter.as_ref().is_none_or(|f| {
                 struct_has_field(adopted, &child_proto.data_schema, f.child_field().as_str())

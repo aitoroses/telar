@@ -878,6 +878,47 @@ function lowerNeed(
           ...guideProp(),
         };
       }
+      if (need.condition === "any-ended-in" && need.allowEmpty) {
+        fail(
+          `${path}.allowEmpty`,
+          'allowEmpty cannot be true when children condition is "any-ended-in"',
+        );
+      }
+      if (need.states !== undefined) {
+        if (need.state !== undefined) {
+          fail(path, "cannot specify both state and states");
+        }
+        if (need.condition === "state") {
+          fail(`${path}.states`, 'states is forbidden when children condition is "state"');
+        }
+        const seen = new Set<string>();
+        const checked: string[] = [];
+        for (const [idx, st] of need.states.entries()) {
+          checkId(st, `${path}.states[${String(idx)}]`);
+          if (seen.has(st)) {
+            fail(
+              `${path}.states[${String(idx)}]`,
+              `duplicate children state ${JSON.stringify(st)}`,
+            );
+          }
+          seen.add(st);
+          checked.push(st);
+        }
+        const [first, ...rest] = checked;
+        if (first === undefined) {
+          fail(`${path}.states`, "children states must not be empty");
+        }
+        const states: NonEmpty<string> = [first, ...rest];
+        return {
+          kind: "children",
+          condition: need.condition,
+          states,
+          allowEmpty: need.allowEmpty,
+          ...(protocol !== undefined ? { protocol } : {}),
+          ...(where !== undefined ? { where } : {}),
+          ...guideProp(),
+        };
+      }
       if (need.state === undefined) {
         fail(`${path}.state`, "state is required for children condition");
       }

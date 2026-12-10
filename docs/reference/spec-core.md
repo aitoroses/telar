@@ -263,7 +263,7 @@ protocolRef satisfies <const Name extends string, const S extends string = strin
 ) => ProtocolRef<Name, S, F>;
 ```
 
-Creates a frozen forward reference `ProtocolRef<Name, S, F>` to a [protocol](../learn/01-why-telar.md#protocol) by name (with optional `states`, `final`, and `standing` sets for TypeScript checking) for [`openChild`](#openchild), [`childrenIn`](#childrenin), [`childrenEndedIn`](#childrenendedin), or [`openOnMiss`](#openonmiss). Invalid names fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Protocol](../learn/01-why-telar.md#protocol).
+Creates a frozen forward reference `ProtocolRef<Name, S, F>` to a [protocol](../learn/01-why-telar.md#protocol) by name (with optional `states`, `final`, and `standing` sets for TypeScript checking) for [`openChild`](#openchild), [`childrenIn`](#childrenin), [`childrenEndedIn`](#childrenendedin), [`anyChildEndedIn`](#anychildendedin), or [`openOnMiss`](#openonmiss). Invalid names fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Protocol](../learn/01-why-telar.md#protocol).
 
 ### `step`
 
@@ -301,6 +301,51 @@ answer satisfies <L extends SeatLabelsDef, C extends AnyContract>(
 ```
 
 Declares a frozen [answer](../learn/02-protocols-and-needs.md#answer) `Need` payable by `roles` (one `Role` or `NonEmpty<Role>`) in the `shape` [contract](../learn/02-protocols-and-needs.md#contract). Pass `variantsOrOpts` as a non-empty variant array or `{ variants?, seatLabel?, guide? }` to restrict union variants or require a seat label. Unknown roles fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Answer](../learn/02-protocols-and-needs.md#answer) and [Debt](../learn/03-roles-seats-and-views.md#debt).
+
+### `anyChildEndedIn`
+
+```ts
+import {
+  answer,
+  anyChildEndedIn,
+  contract,
+  protocol,
+  role,
+  step,
+  t,
+  type ChildFilterInput,
+  type Guide,
+  type Need,
+  type NonEmpty,
+  type Protocol,
+  type ProtocolRef,
+} from "telar/spec";
+
+anyChildEndedIn satisfies <F extends string>(
+  target: Protocol<string, string, F> | ProtocolRef<string, string, F>,
+  state: NoInfer<F> | NonEmpty<NoInfer<F>>,
+  opts?: { readonly where?: ChildFilterInput; readonly allowEmpty?: false; readonly guide?: Guide },
+) => Need;
+
+const worker = role("worker", { view: "all" });
+const endContract = contract("end", t.union({ Done: {}, Dropped: {} }));
+const task = protocol("task", {
+  states: ["open", "done", "dropped"],
+  start: "open",
+  final: ["done", "dropped"],
+  data: {},
+  steps: [
+    step("finish", { from: "open", to: "done", needs: [answer(worker, endContract, ["Done"])] }),
+    step("drop", { from: "open", to: "dropped", needs: [answer(worker, endContract, ["Dropped"])] }),
+  ],
+});
+
+const anyDone = anyChildEndedIn(task, "done");
+const anySettled = anyChildEndedIn(task, ["done", "dropped"], { allowEmpty: false });
+void [anyDone, anySettled];
+```
+
+Returns a frozen structural `Need` (`condition: "any-ended-in"`) that holds when at least one matching child [case](../learn/01-why-telar.md#case) of `target` has closed in `state` (a single final state or a non-empty list of final states), even while sibling children remain open. Passing a single state lowers to `"state"` on the wire; passing a state list lowers to `"states"`. `allowEmpty: true` is refused at compile time and admission (`allowEmpty` defaults to `false`), and closing a matching child re-evaluates the parent in the same batch. Invalid protocol names, empty or duplicate state lists, or non-final states fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror) or at admission. See [Need](../learn/02-protocols-and-needs.md#need) and [Case](../learn/01-why-telar.md#case).
 
 ### `anyOf`
 
@@ -397,16 +442,47 @@ Returns a frozen structural `Need` (`condition: "ended"`) that holds when all ma
 ### `childrenEndedIn`
 
 ```ts
-import { childrenEndedIn, type ChildFilterInput, type Guide, type Need, type Protocol, type ProtocolRef } from "telar/spec";
+import {
+  answer,
+  childrenEndedIn,
+  contract,
+  protocol,
+  role,
+  step,
+  t,
+  type ChildFilterInput,
+  type Guide,
+  type Need,
+  type NonEmpty,
+  type Protocol,
+  type ProtocolRef,
+} from "telar/spec";
 
 childrenEndedIn satisfies <F extends string>(
   target: Protocol<string, string, F> | ProtocolRef<string, string, F>,
-  state: NoInfer<F>,
+  state: NoInfer<F> | NonEmpty<NoInfer<F>>,
   opts: { readonly where?: ChildFilterInput; readonly allowEmpty: boolean; readonly guide?: Guide },
 ) => Need;
+
+const worker = role("worker", { view: "all" });
+const endContract = contract("end", t.union({ Done: {}, Dropped: {} }));
+const task = protocol("task", {
+  states: ["open", "done", "dropped"],
+  start: "open",
+  final: ["done", "dropped"],
+  data: {},
+  steps: [
+    step("finish", { from: "open", to: "done", needs: [answer(worker, endContract, ["Done"])] }),
+    step("drop", { from: "open", to: "dropped", needs: [answer(worker, endContract, ["Dropped"])] }),
+  ],
+});
+
+const allDone = childrenEndedIn(task, "done", { allowEmpty: false });
+const allSettled = childrenEndedIn(task, ["done", "dropped"], { allowEmpty: false });
+void [allDone, allSettled];
 ```
 
-Returns a frozen structural `Need` (`condition: "ended-in"`) that holds when all matching child [cases](../learn/01-why-telar.md#case) of `target` have ended in final `state`. Invalid protocol or state names fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Need](../learn/02-protocols-and-needs.md#need) and [Case](../learn/01-why-telar.md#case).
+Returns a frozen structural `Need` (`condition: "ended-in"`) that holds when all matching child [cases](../learn/01-why-telar.md#case) of `target` have closed in `state` (a single final state or a non-empty list of final states), with `allowEmpty` governing zero matches. Passing a single state lowers to `"state"` on the wire (preserving existing spec hashes); passing a state list lowers to `"states"`. Invalid protocol names, empty or duplicate state lists, or non-final states fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror) or at admission. See [Need](../learn/02-protocols-and-needs.md#need) and [Case](../learn/01-why-telar.md#case).
 
 ### `childrenIn`
 
@@ -430,7 +506,7 @@ import { parentField, type FieldRef, type Guide, type Need } from "telar/spec";
 parentField satisfies (opts: { readonly parentField: string | FieldRef; readonly op: "eq" | "ne"; readonly childField: string | FieldRef; readonly guide?: Guide }) => Need;
 ```
 
-Returns a frozen `Need` (`kind: "parent-need"`) that lets a child [case](../learn/01-why-telar.md#case)'s [step](../learn/01-why-telar.md#step) read one field of its parent. It holds when the case has a parent and the parent's `opts.parentField` equals (`"eq"`) or differs from (`"ne"`) the case's own `opts.childField`. It never holds on a root case or while either field is absent. A batch that records data on the parent also re-evaluates the open children that wait on it, so a step needing only `parentField` is taken in the same batch as the parent's change. A debt whose step needs it is shown only while it holds. The need only reads: no case writes another. [`compile`](#compile) lowers it to the `"parent"` wire need; admission refuses a `childField` outside the child's data, a protocol no protocol opens as a child, and a `parentField` outside a parent's data. After a spec adoption, a child that [`openChild`](#openchild) opens starts on the adopted version when that version admits the open, and otherwise on its parent's version. A version admits an open when, in this order, it declares the child protocol, it declares the `opts.for` role, the child fits the parent it attaches to, if any, the child's data passes admission, and the `seatScopeFrom` field of an [`openChild`](#openchild), when set, is a non-empty string in that data. The child fits the parent when the parent's protocol opens the child protocol as a child, every [`childrenEnded`](#childrenended), [`childrenEndedIn`](#childrenendedin) or [`childrenIn`](#childrenin) need on the parent's steps, including inside [`anyOf`](#anyof), that names the child protocol or no protocol fits the child protocol in the candidate version, and the data schema of the parent's protocol in the parent's pinned version declares every `parentField` the child's steps name, including inside [`anyOf`](#anyof). A children need fits when the state it names, if any, is a state of the child protocol (a final one for `childrenEndedIn`) and the child field of its filter, if any, is declared in the child protocol's data schema. These checks read schemas, not stored data, so an optional field that is unset still fits. A child that [`openOnMiss`](#openonmiss) opens takes the first of the adopted version, the attachment parent's version and the acknowledgment owner's version, each tried once, that admits the open. When no version admits it, the open records [`ack-miss-open-refused`](trail.md#fact-kinds) and no child opens. See [Need](../learn/02-protocols-and-needs.md#need) and [`childrenEnded`](#childrenended) for the other direction.
+Returns a frozen `Need` (`kind: "parent-need"`) that lets a child [case](../learn/01-why-telar.md#case)'s [step](../learn/01-why-telar.md#step) read one field of its parent. It holds when the case has a parent and the parent's `opts.parentField` equals (`"eq"`) or differs from (`"ne"`) the case's own `opts.childField`. It never holds on a root case or while either field is absent. A batch that records data on the parent also re-evaluates the open children that wait on it, so a step needing only `parentField` is taken in the same batch as the parent's change. A debt whose step needs it is shown only while it holds. The need only reads: no case writes another. [`compile`](#compile) lowers it to the `"parent"` wire need; admission refuses a `childField` outside the child's data, a protocol no protocol opens as a child, and a `parentField` outside a parent's data. After a spec adoption, a child that [`openChild`](#openchild) opens starts on the adopted version when that version admits the open, and otherwise on its parent's version. A version admits an open when, in this order, it declares the child protocol, it declares the `opts.for` role, the child fits the parent it attaches to, if any, the child's data passes admission, and the `seatScopeFrom` field of an [`openChild`](#openchild), when set, is a non-empty string in that data. The child fits the parent when the parent's protocol opens the child protocol as a child, every [`childrenEnded`](#childrenended), [`childrenEndedIn`](#childrenendedin), [`anyChildEndedIn`](#anychildendedin), or [`childrenIn`](#childrenin) need on the parent's steps, including inside [`anyOf`](#anyof), that names the child protocol or no protocol fits the child protocol in the candidate version, and the data schema of the parent's protocol in the parent's pinned version declares every `parentField` the child's steps name, including inside [`anyOf`](#anyof). A children need fits when every state it names, if any, is a state of the child protocol (a final one for `childrenEndedIn` and `anyChildEndedIn`) and the child field of its filter, if any, is declared in the child protocol's data schema. These checks read schemas, not stored data, so an optional field that is unset still fits. A child that [`openOnMiss`](#openonmiss) opens takes the first of the adopted version, the attachment parent's version and the acknowledgment owner's version, each tried once, that admits the open. When no version admits it, the open records [`ack-miss-open-refused`](trail.md#fact-kinds) and no child opens. See [Need](../learn/02-protocols-and-needs.md#need) and [`childrenEnded`](#childrenended) for the other direction.
 
 ### `received`
 
