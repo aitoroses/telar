@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.7.0](https://github.com/aitoroses/telar/compare/v6.6.0...v6.7.0) (2026-12-10)
+
+
+### Features
+
+* **view:** show lower-bound costs, clean wait labels, and fold optional steps and check links ([#517](https://github.com/aitoroses/telar/issues/517)) ([ea7fdae](https://github.com/aitoroses/telar/commit/ea7fdae01f0f67f79969402966d159f38ee8eb3f))
+
 ## [6.6.0](https://github.com/aitoroses/telar/compare/v6.5.0...v6.6.0) (2026-12-10)
 
 
