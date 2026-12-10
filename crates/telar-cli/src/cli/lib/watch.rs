@@ -90,9 +90,13 @@ impl TrailProbe {
         }
     }
 
-    fn sample(&self) -> Option<(i64, u64)> {
+    fn sample(&mut self) -> Option<(i64, u64)> {
         if !self.home.has_trail() {
+            self.store = None;
             return None;
+        }
+        if self.store.is_none() {
+            self.store = open_readonly_store(&self.home).ok();
         }
         self.store.as_ref()?.watch_state().ok()
     }
@@ -105,7 +109,10 @@ impl TrailProbe {
 
     fn has_changed(&mut self) -> bool {
         let sampled = self.sample();
-        let changed = sampled != self.last_state;
+        let changed = match (sampled, self.last_state) {
+            (Some(now), Some(prev)) => now != prev,
+            (None | Some(_), None) | (None, Some(_)) => true,
+        };
         self.last_state = sampled;
         changed
     }
@@ -467,12 +474,20 @@ pub(super) fn story_key(doc: &StoryDoc) -> io::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{StateWatch, WatchTarget, open_watcher};
-    use crate::cli::lib::home::{InstallationHome, TRAIL_FILE};
+    use super::{
+        StateWatch, WatchFlow, WatchFrame, WatchHandle, WatchSource, WatchTarget, open_watcher,
+        run_loop_with,
+    };
+    use crate::cli::lib::Streams;
+    use crate::cli::lib::args::Format;
+    use crate::cli::lib::home::{InstallationHome, TRAIL_FILE, Terminal};
     use crate::cli::lib::query::open_readonly_store;
+    use core::str;
     use std::fs;
+    use telar_core::case::Refusal;
     use telar_core::world::{GrantIssuer, PowerKind};
     use telar_powers::files::{FilesPower, WatchChange};
+    use telar_powers::process::ExitCode;
     use telar_store::sqlite::SqliteTrailStore;
 
     fn open_rw_trail(home: &InstallationHome) -> SqliteTrailStore {
@@ -530,5 +545,128 @@ mod tests {
         assert_ne!(handle.probes[0].last_state, initial_state);
         assert!(!handle.process_burst(WatchChange::FileCloseWrite).unwrap());
         drop(writer);
+    }
+
+    fn insert_fact(writer: &SqliteTrailStore, id: &str, at_ms: i64) {
+        let sql = format!(
+            "INSERT INTO facts (batch_id, id, at_ms, kind, case_id, spec_version, source, ref, method, payload) VALUES ('b-{id}', '{id}', {at_ms}, 'case-opened', 'c-000001', 'h0', 'host', NULL, 'direct', '{{}}')"
+        );
+        writer.handle().execute_batch(&sql).unwrap();
+    }
+
+    struct LateTrailSource<'a> {
+        home: &'a InstallationHome,
+        handle: WatchHandle,
+        writer: Option<SqliteTrailStore>,
+        step: u8,
+        probe_acquired: &'a mut bool,
+        unchanged_dropped: &'a mut bool,
+    }
+
+    fn seed_late_trail(home: &InstallationHome) -> SqliteTrailStore {
+        let writer = open_rw_trail(home);
+        writer
+            .handle()
+            .execute_batch("INSERT INTO spec_artifacts (cases_hash, canonical_json, stored_at_ms) VALUES ('h0', '{}', 1)")
+            .unwrap();
+        insert_fact(&writer, "f-000001", 1);
+        writer
+    }
+
+    fn render_seq_frame(home: &InstallationHome) -> WatchFrame {
+        let seq = open_readonly_store(home)
+            .ok()
+            .and_then(|s| s.watch_state().ok())
+            .map(|(_, seq)| seq);
+        let line = seq.map_or_else(
+            || String::from("{\"seq\":null}\n"),
+            |n| format!("{{\"seq\":{n}}}\n"),
+        );
+        WatchFrame {
+            key: line.clone(),
+            output: line.into_bytes(),
+            flow: WatchFlow::Continue,
+        }
+    }
+
+    impl LateTrailSource<'_> {
+        fn create_and_commit_first(&mut self) -> Result<bool, Refusal> {
+            self.writer = Some(seed_late_trail(self.home));
+            while self.handle.watcher.try_recv().is_some() {}
+            let woke = self.handle.process_burst(WatchChange::FileCloseWrite)?;
+            *self.probe_acquired = self.handle.probes[0].store.is_some();
+            Ok(woke)
+        }
+
+        fn drop_idle_then_commit_second(&mut self) -> Result<bool, Refusal> {
+            while self.handle.watcher.try_recv().is_some() {}
+            let idle_woke = self.handle.process_burst(WatchChange::FileCloseWrite)?;
+            *self.unchanged_dropped = !idle_woke;
+            if let Some(writer) = &self.writer {
+                insert_fact(writer, "f-000002", 2);
+            }
+            while self.handle.watcher.try_recv().is_some() {}
+            self.handle.process_burst(WatchChange::FileCloseWrite)
+        }
+    }
+
+    impl WatchSource for LateTrailSource<'_> {
+        fn wait_change(&mut self) -> Result<bool, Refusal> {
+            let cur = self.step;
+            self.step = self.step.saturating_add(1);
+            match cur {
+                0 => self.create_and_commit_first(),
+                1 => self.drop_idle_then_commit_second(),
+                _ => Ok(false),
+            }
+        }
+
+        fn trail_seq(&mut self) -> Vec<Option<u64>> {
+            self.handle.trail_seq()
+        }
+    }
+
+    #[test]
+    fn watch_started_before_trail_exists_acquires_probe_and_emits_committed_frame() {
+        let dir = telar_scratch::scratch("watch-late-trail").unwrap();
+        let home = InstallationHome {
+            name: String::from("late"),
+            config_dir: dir.join("cfg"),
+            share_dir: dir.join("share"),
+            state_dir: dir.join("state"),
+        };
+        fs::create_dir_all(&home.share_dir).unwrap();
+        let target = [WatchTarget {
+            home: &home,
+            state: StateWatch::TrailOnly,
+        }];
+        let mut handle = open_watcher(&target).unwrap().unwrap();
+        assert!(handle.probes[0].store.is_none());
+        assert_eq!(handle.trail_seq(), vec![None]);
+
+        let (mut probe_acquired, mut unchanged_dropped) = (false, false);
+        let source = LateTrailSource {
+            home: &home,
+            handle,
+            writer: None,
+            step: 0,
+            probe_acquired: &mut probe_acquired,
+            unchanged_dropped: &mut unchanged_dropped,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut streams = Streams::new(&mut out, &mut err, Format::Json);
+        let code = run_loop_with(
+            Some(source),
+            Format::Json,
+            &Terminal::default(),
+            &mut streams,
+            |_err| Ok(Ok(render_seq_frame(&home))),
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(probe_acquired);
+        assert!(unchanged_dropped);
+        let lines: Vec<&str> = str::from_utf8(&out).unwrap().lines().collect();
+        assert_eq!(lines, vec!["{\"seq\":null}", "{\"seq\":1}", "{\"seq\":2}"]);
     }
 }
