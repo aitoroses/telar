@@ -329,16 +329,8 @@ mod tests {
         let encoded = serde_json::to_string(&cp).unwrap();
         let decoded: ProjectionCheckpoint = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, cp);
-        let spec_hashes = decoded
-            .referenced_spec_hashes()
-            .into_iter()
-            .map(|h| h.as_str().to_owned())
-            .collect();
-        let rules_hashes = decoded
-            .referenced_rules_hashes()
-            .into_iter()
-            .map(|h| h.as_str().to_owned())
-            .collect();
+        let spec_hashes = decoded.referenced_spec_hashes();
+        let rules_hashes = decoded.referenced_rules_hashes();
         let restored = SeatProjection::from_checkpoint(
             decoded,
             trail.read_spec_artifacts_by_hashes(&spec_hashes).unwrap(),
@@ -831,5 +823,163 @@ mod tests {
             serde_json::to_value(&rewritten).unwrap()["version"],
             json!(PROJECTION_CHECKPOINT_VERSION)
         );
+    }
+
+    fn seed_mem_probe(area: &str) -> (TestEngine, CasesSpec, SeatId) {
+        let spec = parse_spec();
+        let cases = spec.cases().clone();
+        let store = SqliteTrailStore::open_in_memory().unwrap();
+        let mut eng = Engine::new(
+            spec,
+            store,
+            ManualClock::new(TimestampMs::new(1_000)),
+            validators(),
+            (Box::new(evaluators()), None),
+        )
+        .unwrap();
+        let seat = eng
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+        open_case(&mut eng, "parent", None, dm(&[("area", json!(area))]));
+        open_case(
+            &mut eng,
+            "parent",
+            None,
+            dm(&[("area", json!("shared-tail"))]),
+        );
+        (eng, cases, seat)
+    }
+
+    fn first_case_area(store: &SqliteTrailStore, state: &FilesPower, spec: &CasesSpec) -> String {
+        let (vals, mut evals) = (validators(), evaluators());
+        let proj = load_or_update_projection(
+            store,
+            state,
+            None,
+            slice::from_ref(spec),
+            (&vals, &mut evals),
+        )
+        .unwrap();
+        let world = proj.build_world((&vals, &mut evals));
+        let cid = CaseId::new("c-000001").unwrap();
+        world
+            .cases()
+            .get(&cid)
+            .unwrap()
+            .data()
+            .get("area")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn checkpoint_stale_in_place_overwrite_plus_append_and_in_memory_rebuild() {
+        let (dir_a, dir_b) = (
+            scratch("cp-ovr-app-a").unwrap(),
+            scratch("cp-ovr-app-b").unwrap(),
+        );
+        let state = files_power(&dir_a.join("state"));
+        let (eng_a, spec, seat_a) = seed_same_length_probe(&dir_a, "alpha-one");
+        let (mut eng_b, _, seat_b) = seed_same_length_probe(&dir_b, "beta-two");
+        open_case(&mut eng_b, "parent", None, dm(&[("area", json!("extra"))]));
+        drop((eng_a, eng_b));
+        let now = TimestampMs::new(3_000);
+        assert_eq!(
+            first_case_area(&open_ro_trail(&dir_a), &state, &spec),
+            "alpha-one"
+        );
+        let cp_a = read_active_cp(&state);
+        fs::copy(dir_b.join("trail.sqlite"), dir_a.join("trail.sqlite")).unwrap();
+        let ro_a = open_ro_trail(&dir_a);
+        assert!(matches!(
+            active_delta(&ro_a, &cp_a, &seat_a),
+            DeltaPlan::Rebuild
+        ));
+        assert_eq!(first_case_area(&ro_a, &state, &spec), "beta-two");
+        assert_seat_parity(&ro_a, &state, &spec, &seat_b, now);
+        let mem_state = files_power(&dir_a.join("state-mem"));
+        let (mem_a, _, first_mem_seat) = seed_mem_probe("alpha-one");
+        let (mem_b, _, second_mem_seat) = seed_mem_probe("beta-two");
+        assert_eq!(
+            first_case_area(mem_a.store(), &mem_state, &spec),
+            "alpha-one"
+        );
+        let mem_cp = read_active_cp(&mem_state);
+        assert!(matches!(
+            active_delta(mem_b.store(), &mem_cp, &second_mem_seat),
+            DeltaPlan::Rebuild
+        ));
+        assert_eq!(
+            first_case_area(mem_b.store(), &mem_state, &spec),
+            "beta-two"
+        );
+        assert_seat_parity(mem_b.store(), &mem_state, &spec, &first_mem_seat, now);
+    }
+
+    #[test]
+    fn checkpoint_warm_hit_survives_wal_checkpoint() {
+        let dir = scratch("cp-wal-ckpt").unwrap();
+        let state = files_power(&dir.join("state"));
+        let (eng, spec, seat) = seed_same_length_probe(&dir, "alpha-one");
+        let now = TimestampMs::new(3_000);
+        assert_seat_parity(eng.store(), &state, &spec, &seat, now);
+        let cp_before = read_active_cp(&state);
+        assert!(dir.join("trail.sqlite-wal").exists());
+        drop(eng);
+        let ro = open_ro_trail(&dir);
+        assert!(matches!(
+            active_delta(&ro, &cp_before, &seat),
+            DeltaPlan::UpToDate
+        ));
+        assert_seat_parity(&ro, &state, &spec, &seat, now);
+        let cp_after = read_active_cp(&state);
+        assert_ne!(cp_after.head().trail_stamp, cp_before.head().trail_stamp);
+        assert_eq!(cp_after.head().anchor_hash, cp_before.head().anchor_hash);
+        assert!(matches!(
+            active_delta(&ro, &cp_after, &seat),
+            DeltaPlan::UpToDate
+        ));
+    }
+
+    #[test]
+    fn checkpoint_constraint_and_trigger_with_corrupt_text_do_not_unlink_open_cache() {
+        let dir = scratch("cp-check-trigger").unwrap();
+        let state_dir = dir.join("state");
+        let state_files = files_power(&state_dir);
+        let (mut engine, spec) = open_engine(&dir);
+        let fx = build_base_fixture(&mut engine);
+        let now = TimestampMs::new(3_000);
+        assert_seat_parity(engine.store(), &state_files, &spec, &fx.lead, now);
+        let cache_path = state_dir.join(PROJECTION_CACHE_FILE);
+        let ino = fs::metadata(&cache_path).unwrap().ino();
+        let conn = Connection::open(&cache_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE projection_checkpoints;
+             CREATE TABLE projection_checkpoints (
+                 scope_key TEXT PRIMARY KEY NOT NULL,
+                 version INTEGER NOT NULL,
+                 last_seq INTEGER NOT NULL,
+                 payload_json TEXT NOT NULL CONSTRAINT corrupt_payload CHECK (length(payload_json) < 10)
+             ) STRICT;",
+        )
+        .unwrap();
+        assert_seat_parity(engine.store(), &state_files, &spec, &fx.lead, now);
+        assert_eq!(fs::metadata(&cache_path).unwrap().ino(), ino);
+        assert_eq!(
+            serde_json::to_value(read_active_cp(&state_files)).unwrap()["version"],
+            json!(PROJECTION_CHECKPOINT_VERSION)
+        );
+        conn.execute_batch(
+            "CREATE TRIGGER corrupt_trig BEFORE INSERT ON projection_checkpoints
+             BEGIN SELECT RAISE(ABORT, 'corrupt malformed not a database'); END;",
+        )
+        .unwrap();
+        open_case(&mut engine, "parent", None, dm(&[("area", json!("trig"))]));
+        assert_seat_parity(engine.store(), &state_files, &spec, &fx.lead, now);
+        assert_eq!(fs::metadata(&cache_path).unwrap().ino(), ino);
+        drop(conn);
     }
 }

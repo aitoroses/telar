@@ -22,13 +22,15 @@ pub enum DeltaPlan {
 type HeadMeta = (ActiveProjectionHead, Vec<StoredEntry>, bool);
 type TargetCase = Option<(String, String)>;
 type CaseScan = (Vec<StoredEntry>, BTreeSet<String>, BTreeSet<String>);
-type AnchorRow = (Option<String>, String);
+pub(super) type DeltaResult = (DeltaPlan, Option<ActiveProjectionHead>);
+type FastHead = (ActiveProjectionHead, i64, Option<String>);
 
 const META_WHERE: &str = "seq IN (SELECT seq FROM facts WHERE kind = 'role-availability-changed' UNION ALL SELECT MAX(seq) FROM facts WHERE kind = 'spec-adopted' UNION ALL SELECT MAX(seq) FROM facts WHERE kind = 'rules-adopted' UNION ALL SELECT r.seq FROM facts r WHERE r.kind = 'action-requested' AND NOT EXISTS (SELECT 1 FROM facts c WHERE c.kind = 'action-completed' AND c.case_id = r.case_id AND json_extract(c.payload, '$.request') = r.id)) ORDER BY seq ASC";
 const HEAD_SQL: &str = "SELECT (SELECT id FROM facts ORDER BY seq ASC LIMIT 1), MAX(seq), (SELECT id FROM facts ORDER BY seq DESC LIMIT 1) FROM facts";
-const ANCHOR_SQL: &str = "SELECT (SELECT id FROM facts WHERE seq = ?1), json_array((SELECT json_array(seq, batch_id, id, at_ms, kind, case_id, spec_version, source, ref, method, payload) FROM facts ORDER BY seq ASC LIMIT 1), (SELECT json_array(seq, batch_id, id, at_ms, kind, case_id, spec_version, source, ref, method, payload) FROM facts WHERE seq = ?1))";
-const SEAT_CLOSED_SQL: &str = "SELECT 1 FROM facts WHERE kind = 'seat-closed' AND json_extract(payload, '$.seat_id') = ?1 LIMIT 1";
-const CASE_EXISTS_SQL: &str = "SELECT 1 FROM facts WHERE case_id IN ({}) LIMIT 1";
+const AT_ID_SQL: &str = "SELECT id FROM facts WHERE seq = ?1";
+const ROW_JSON_SQL: &str = "SELECT json_array(seq, batch_id, id, at_ms, kind, case_id, spec_version, source, ref, method, payload) FROM facts WHERE seq > ?1 AND seq <= ?2 ORDER BY seq ASC";
+const SEAT_CLOSED_SQL: &str = "SELECT '1' FROM facts WHERE kind = 'seat-closed' AND json_extract(payload, '$.seat_id') = ?1 LIMIT 1";
+const CASE_EXISTS_SQL: &str = "SELECT '1' FROM facts WHERE case_id IN ({}) LIMIT 1";
 const OPEN_SQL: &str = "SELECT case_id FROM facts WHERE kind = 'case-opened' EXCEPT SELECT case_id FROM facts WHERE kind IN ('case-closed', 'case-cancelled')";
 const UNREAD_SQL: &str = "SELECT DISTINCT d.case_id FROM facts d WHERE d.kind = 'message-delivered' AND d.case_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM facts r WHERE r.kind = 'message-read' AND r.case_id = d.case_id AND json_extract(r.payload, '$.message') = json_extract(d.payload, '$.message') AND json_extract(r.payload, '$.seat_id') = json_extract(d.payload, '$.seat_id'))";
 const UNREAD_SEAT: &str = "SELECT DISTINCT d.case_id FROM facts d WHERE d.kind = 'message-delivered' AND d.case_id IS NOT NULL AND json_extract(d.payload, '$.seat_id') = ?1 AND NOT EXISTS (SELECT 1 FROM facts r WHERE r.kind = 'message-read' AND r.case_id = d.case_id AND json_extract(r.payload, '$.message') = json_extract(d.payload, '$.message') AND json_extract(r.payload, '$.seat_id') = ?1)";
@@ -70,9 +72,7 @@ impl Reader<'_> {
     pub(super) fn scope(&self, target: Option<&str>) -> Result<ProjectionScope, StoreError> {
         if let Some(sid) = target.and_then(|s| SeatId::new(s).ok())
             && !self
-                .query(SEAT_CLOSED_SQL, &[&sid.as_str()], None, |r| {
-                    r.get::<_, i64>(0)
-                })?
+                .str_set(SEAT_CLOSED_SQL, &[&sid.as_str()], None)?
                 .is_empty()
         {
             return Ok(ProjectionScope::ClosedSeat(sid));
@@ -131,42 +131,67 @@ impl Reader<'_> {
         })
     }
 
-    fn anchor_at(&self, seq: i64, file_id: &str) -> Result<AnchorRow, StoreError> {
-        let mut rows = self.query(ANCHOR_SQL, &[&seq], None, |r| {
-            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
+    fn fold_rows(&self, seed: &str, from_excl: i64, to_incl: i64) -> Result<String, StoreError> {
+        let mut acc = seed.to_owned();
+        self.query(ROW_JSON_SQL, &[&from_excl, &to_incl], None, |r| {
+            let row: String = r.get(0)?;
+            acc = sha256_hex(&format!("{acc}|{row}"));
+            Ok(())
         })?;
-        let (id, json) = rows.pop().unwrap_or_default();
-        Ok((id, sha256_hex(&format!("{file_id}|{json}"))))
+        Ok(acc)
     }
 
-    fn read_head(&self) -> Result<ActiveProjectionHead, StoreError> {
-        let (first_fact_id, seq, last_fact_id) = self
-            .query(HEAD_SQL, &[], None, |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get::<_, Option<i64>>(1)?.unwrap_or(0),
-                    r.get(2)?,
-                ))
-            })?
-            .pop()
-            .unwrap_or_default();
+    fn read_head_fast(&self) -> Result<FastHead, StoreError> {
+        let q = self.query(HEAD_SQL, &[], None, |r| {
+            Ok((
+                r.get(0)?,
+                r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                r.get(2)?,
+            ))
+        })?;
+        let (first_fact_id, seq, last_fact_id) = q.into_iter().next().unwrap_or_default();
         let last_seq = u64::try_from(seq).map_err(|e| StoreError::Backend {
             message: format!("bad seq {seq}: {e}"),
         })?;
-        let stamps = (seq > 0).then(|| self.0.db.file_stamps()).flatten();
-        let fid = stamps.as_ref().map_or("", |(id, _)| id.as_str());
-        let anchor_hash = (seq > 0)
-            .then(|| self.anchor_at(seq, fid))
-            .transpose()?
-            .map(|(_, h)| h);
-        let trail_stamp = stamps.map(|(_, wr)| sha256_hex(&wr));
-        Ok(ActiveProjectionHead {
+        let st = self.0.db.file_stamps();
+        let fid = st.as_ref().map(|s| s.0.clone());
+        let trail_stamp = st.filter(|_| seq > 0).map(|(_, m)| sha256_hex(&m));
+        let h = ActiveProjectionHead {
             first_fact_id,
             last_seq,
             last_fact_id,
-            anchor_hash,
+            anchor_hash: None,
             trail_stamp,
-        })
+        };
+        Ok((h, seq, fid))
+    }
+
+    fn check_same_seq(
+        &self,
+        mut cur: ActiveProjectionHead,
+        (seq, fid): (i64, &str),
+        h: &ProjectionHead,
+    ) -> Result<DeltaResult, StoreError> {
+        let f = h.first_fact_id.as_ref().map(FactId::as_str);
+        let l = h.last_fact_id.as_ref().map(FactId::as_str);
+        let t = h.trail_stamp.as_ref().map(Sha256Hex::as_str);
+        if seq == 0
+            || (cur.first_fact_id.as_deref() == f
+                && cur.last_fact_id.as_deref() == l
+                && t.is_some()
+                && cur.trail_stamp.as_deref() == t)
+        {
+            return Ok((DeltaPlan::UpToDate, None));
+        }
+        if cur.first_fact_id.as_deref() != f || cur.last_fact_id.as_deref() != l || t.is_none() {
+            return Ok((DeltaPlan::Rebuild, None));
+        }
+        let digest = self.fold_rows(fid, 0, seq)?;
+        if h.anchor_hash.as_ref().map(Sha256Hex::as_str) != Some(digest.as_str()) {
+            return Ok((DeltaPlan::Rebuild, None));
+        }
+        cur.anchor_hash = Some(digest);
+        Ok((DeltaPlan::UpToDate, Some(cur)))
     }
 
     pub(super) fn load_delta(
@@ -175,57 +200,63 @@ impl Reader<'_> {
         scope: &ProjectionScope,
         (known, open): (&BTreeSet<CaseId>, &BTreeSet<CaseId>),
         target: Option<&str>,
-    ) -> Result<DeltaPlan, StoreError> {
-        let cur = self.read_head()?;
+    ) -> Result<DeltaResult, StoreError> {
+        let (mut cur, tip, Some(fid)) = self.read_head_fast()? else {
+            return Ok((DeltaPlan::Rebuild, None));
+        };
         if &self.scope(target)? != scope || cur.last_seq < head.last_seq {
-            return Ok(DeltaPlan::Rebuild);
+            return Ok((DeltaPlan::Rebuild, None));
         }
         if cur.last_seq == head.last_seq {
-            return Ok(if same_head(&cur, head) {
-                DeltaPlan::UpToDate
-            } else {
-                DeltaPlan::Rebuild
-            });
+            return self.check_same_seq(cur, (tip, &fid), head);
         }
-        let Some(seq) = (!matches!(scope, ProjectionScope::ClosedSeat(_)))
-            .then(|| i64::try_from(head.last_seq).ok().filter(|&s| s > 0))
-            .flatten()
-        else {
-            return Ok(DeltaPlan::Rebuild);
+        let seq = i64::try_from(head.last_seq).ok().filter(|&s| s > 0);
+        let (Some(seq), Some(prev_h), Some(prev_st)) = (
+            seq.filter(|_| !matches!(scope, ProjectionScope::ClosedSeat(_))),
+            head.anchor_hash.as_ref().map(Sha256Hex::as_str),
+            head.trail_stamp.as_ref().map(Sha256Hex::as_str),
+        ) else {
+            return Ok((DeltaPlan::Rebuild, None));
         };
-        let fid = self.0.db.file_stamps().map_or_default(|(id, _)| id);
-        let (at_id, at_hash) = self.anchor_at(seq, &fid)?;
+        let at_id = self.str_set(AT_ID_SQL, &[&seq], None)?.pop_first();
         if cur.first_fact_id.as_deref() != head.first_fact_id.as_ref().map(FactId::as_str)
             || at_id.as_deref() != head.last_fact_id.as_ref().map(FactId::as_str)
-            || head.anchor_hash.as_ref().map(Sha256Hex::as_str) != Some(at_hash.as_str())
+            || (cur.trail_stamp.as_deref() != Some(prev_st)
+                && self.fold_rows(&fid, 0, seq)? != prev_h)
         {
-            return Ok(DeltaPlan::Rebuild);
+            return Ok((DeltaPlan::Rebuild, None));
         }
         let entries = self.entries("seq > ?1 ORDER BY seq ASC", &[&seq], None)?;
-        let mut seen = known.iter().map(ToString::to_string).collect();
-        let mut full = open.iter().map(ToString::to_string).collect();
-        let mut cand = BTreeSet::new();
+        let (mut seen, mut full, mut cand) = (
+            known.iter().map(ToString::to_string).collect(),
+            open.iter().map(ToString::to_string).collect(),
+            BTreeSet::new(),
+        );
         if !entries
             .iter()
             .all(|e| check_delta_entry(e, (&mut full, &mut seen), &mut cand))
-            || (!cand.is_empty()
-                && !self
-                    .query(CASE_EXISTS_SQL, &[], Some(&cand), |r| r.get::<_, i64>(0))?
-                    .is_empty())
+            || !self.str_set(CASE_EXISTS_SQL, &[], Some(&cand))?.is_empty()
         {
-            return Ok(DeltaPlan::Rebuild);
+            return Ok((DeltaPlan::Rebuild, None));
         }
-        let (spec_h, rules_h) = collect_delta_hashes(&entries);
-        Ok(DeltaPlan::Apply(ProjectionDeltaInputs {
-            head: cur,
-            spec_artifacts: self.spec_artifacts(spec_h, None)?,
-            rules_artifacts: self.0.read_rules_artifacts_by_hashes(&rules_h)?,
-            entries,
-        }))
+        cur.anchor_hash = Some(self.fold_rows(prev_h, seq, tip)?);
+        let (sh, rh) = collect_delta_hashes(&entries);
+        Ok((
+            DeltaPlan::Apply(ProjectionDeltaInputs {
+                head: cur,
+                spec_artifacts: self.spec_artifacts(sh, None)?,
+                rules_artifacts: self.0.read_rules_artifacts_by_hashes(&rh)?,
+                entries,
+            }),
+            None,
+        ))
     }
 
     fn head_meta(&self) -> Result<HeadMeta, StoreError> {
-        let head = self.read_head()?;
+        let (mut head, seq, fid) = self.read_head_fast()?;
+        if seq > 0 {
+            head.anchor_hash = Some(self.fold_rows(fid.as_deref().unwrap_or(""), 0, seq)?);
+        }
         let out = self.entries(META_WHERE, &[], None)?;
         let def = RulesSpec::default();
         let needs = out
@@ -372,13 +403,6 @@ impl Reader<'_> {
     }
 }
 
-fn same_head(cur: &ActiveProjectionHead, h: &ProjectionHead) -> bool {
-    cur.first_fact_id.as_deref() == h.first_fact_id.as_ref().map(FactId::as_str)
-        && cur.last_fact_id.as_deref() == h.last_fact_id.as_ref().map(FactId::as_str)
-        && cur.anchor_hash.as_deref() == h.anchor_hash.as_ref().map(Sha256Hex::as_str)
-        && cur.trail_stamp.as_deref() == h.trail_stamp.as_ref().map(Sha256Hex::as_str)
-}
-
 fn collect_delta_hashes(entries: &[StoredEntry]) -> (BTreeSet<String>, BTreeSet<String>) {
     let (mut specs, mut rules, def) = (BTreeSet::new(), BTreeSet::new(), RulesSpec::default());
     for e in entries {
@@ -386,12 +410,10 @@ fn collect_delta_hashes(entries: &[StoredEntry]) -> (BTreeSet<String>, BTreeSet<
         let get = |k| e.payload.as_object().and_then(|o| o.get(k)?.as_str());
         if e.kind == "case-moved" {
             specs.extend(get("to").map(str::to_owned));
-        } else if e.kind == "rules-adopted" {
-            rules.extend(
-                get("rules")
-                    .filter(|r| *r != def.hash().as_str())
-                    .map(str::to_owned),
-            );
+        } else if e.kind == "rules-adopted"
+            && let Some(r) = get("rules").filter(|r| *r != def.hash().as_str())
+        {
+            rules.insert(r.to_owned());
         }
     }
     (specs, rules)

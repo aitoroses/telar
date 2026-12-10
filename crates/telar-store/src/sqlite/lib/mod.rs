@@ -174,10 +174,11 @@ impl SqliteTrailStore {
         &self,
         hashes: &BTreeSet<String>,
     ) -> Result<Vec<StoredRulesArtifact>, StoreError> {
-        let mut out = (!hashes.is_empty())
-            .then(|| self.read_rules_artifacts())
-            .transpose()?
-            .unwrap_or_default();
+        let mut out = if hashes.is_empty() {
+            Vec::new()
+        } else {
+            self.read_rules_artifacts()?
+        };
         out.retain(|r| hashes.contains(&r.rules_hash));
         Ok(out)
     }
@@ -189,10 +190,8 @@ impl SqliteTrailStore {
         cases: (&BTreeSet<CaseId>, &BTreeSet<CaseId>),
         target_seat: Option<&str>,
     ) -> Result<DeltaPlan, StoreError> {
-        self.db.with_read_transaction(
-            |e| map_files_err(&e),
-            || projection::Reader(self).load_delta(head, scope, cases, target_seat),
-        )
+        let run = || projection::Reader(self).load_delta(head, scope, cases, target_seat);
+        Ok(self.db.with_read_transaction(|e| map_files_err(&e), run)?.0)
     }
 
     pub fn read_case(&self, case: &CaseId) -> Result<Vec<StoredEntry>, StoreError> {

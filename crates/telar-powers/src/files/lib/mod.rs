@@ -1,10 +1,12 @@
 use core::{fmt, mem};
 use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-use rusqlite::{Connection, Error as RusqliteError, OpenFlags, Row, ToSql, TransactionBehavior};
+use rusqlite::{
+    Connection, Error as RusqliteError, ErrorCode, OpenFlags, Row, ToSql, TransactionBehavior,
+};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -36,6 +38,8 @@ pub enum FilesError {
     Io { message: String },
     #[error("sqlite error: {message}")]
     Sqlite { message: String },
+    #[error("sqlite database corrupt: {message}")]
+    SqliteCorrupt { message: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -601,15 +605,17 @@ impl GrantedSqlite {
     #[must_use]
     pub fn file_stamps(&self) -> Option<(String, String)> {
         let path = self.conn.path().filter(|p| !p.is_empty())?;
-        let (m, w) = (
-            fs::metadata(path).ok()?,
-            fs::metadata(format!("{path}-wal")).ok(),
-        );
-        let (wm, wn, wl) = w.map_or((0, 0, 0), |x| (x.mtime(), x.mtime_nsec(), x.len()));
-        let (mt, mn, ml) = (m.mtime(), m.mtime_nsec(), m.len());
+        let m = fs::metadata(path).ok()?;
+        let mut h = [0_u8; 24];
+        let salt = File::open(format!("{path}-wal"))
+            .and_then(|mut f| f.read_exact(&mut h))
+            .ok()
+            .and_then(|()| h.get(16..24)?.try_into().ok())
+            .map_or(0, u64::from_be_bytes);
+        let fid = format!("{}:{}", m.dev(), m.ino());
         Some((
-            format!("{}:{}", m.dev(), m.ino()),
-            format!("{mt}:{mn}:{ml}:{wm}:{wn}:{wl}"),
+            fid.clone(),
+            format!("{fid}:{}:{}:{}:{salt}", m.mtime(), m.mtime_nsec(), m.len()),
         ))
     }
 
@@ -745,6 +751,19 @@ impl GrantedTx<'_> {
         self.conn
             .execute(sql, params)
             .map_err(|err| sqlite_err(&err))
+    }
+
+    pub fn query_rows<T>(
+        &self,
+        sql: &str,
+        params: &[&dyn ToSql],
+        mut map: impl FnMut(&Row<'_>) -> Result<T, RusqliteError>,
+    ) -> Result<Vec<T>, FilesError> {
+        let mut stmt = self.conn.prepare(sql).map_err(|e| sqlite_err(&e))?;
+        let rows = stmt
+            .query_map(params, |r| map(r))
+            .map_err(|e| sqlite_err(&e))?;
+        rows.map(|r| r.map_err(|e| sqlite_err(&e))).collect()
     }
 
     #[must_use]
@@ -967,8 +986,14 @@ fn harden_connection(conn: &mut Connection) -> Result<Reads, FilesError> {
 }
 
 fn sqlite_err(err: &RusqliteError) -> FilesError {
-    FilesError::Sqlite {
-        message: err.to_string(),
+    let message = err.to_string();
+    if matches!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+    ) {
+        FilesError::SqliteCorrupt { message }
+    } else {
+        FilesError::Sqlite { message }
     }
 }
 

@@ -36,7 +36,7 @@ pub struct ActiveProjectionHead {
     pub trail_stamp: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ActiveProjectionInputs {
     pub head: ActiveProjectionHead,
     pub entries: Vec<StoredEntry>,
@@ -46,7 +46,7 @@ pub struct ActiveProjectionInputs {
 
 pub type ProjectionDeltaInputs = ActiveProjectionInputs;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ProjectionHead {
     pub first_fact_id: Option<FactId>,
@@ -77,37 +77,60 @@ impl SeatProjection {
         known_specs: &[CasesSpec],
         seams: Seams<'_>,
     ) -> Result<Self, ReplayError> {
-        let head = check_head(&inputs.head)?;
-        let mut red = WorldReducer::new();
-        red.rules.load_stored(inputs.rules_artifacts)?;
-        load_stored_spec_artifacts(&mut red, inputs.spec_artifacts, known_specs)?;
-        replay_checked(&mut red, inputs.entries, 0, &head, seams)?;
-        Ok(Self { reducer: red, head })
+        let mut proj = Self {
+            reducer: WorldReducer::new(),
+            head: ProjectionHead::default(),
+        };
+        proj.apply_delta(inputs, known_specs, seams)?;
+        Ok(proj)
     }
 
     pub fn apply_delta(
         &mut self,
         inputs: ProjectionDeltaInputs,
         known_specs: &[CasesSpec],
-        seams: Seams<'_>,
+        (vals, evals): Seams<'_>,
     ) -> Result<(), ReplayError> {
-        let new_head = check_head(&inputs.head)?;
-        if new_head.last_seq == self.head.last_seq
-            && new_head == self.head
-            && inputs.entries.is_empty()
-        {
-            return Ok(());
-        }
-        if new_head.last_seq <= self.head.last_seq
-            || (self.head.last_seq > 0 && self.head.first_fact_id != new_head.first_fact_id)
+        let head = check_head(&inputs.head)?;
+        let same = head.last_seq == self.head.last_seq
+            && head.first_fact_id == self.head.first_fact_id
+            && head.last_fact_id == self.head.last_fact_id
+            && head.anchor_hash == self.head.anchor_hash;
+        if !(same && inputs.entries.is_empty())
+            && (head.last_seq <= self.head.last_seq
+                || (self.head.last_seq > 0 && self.head.first_fact_id != head.first_fact_id))
         {
             return Err(ReplayError::InvalidSequence);
         }
         self.reducer.rules.load_stored(inputs.rules_artifacts)?;
         load_stored_spec_artifacts(&mut self.reducer, inputs.spec_artifacts, known_specs)?;
-        let min = self.head.last_seq;
-        replay_checked(&mut self.reducer, inputs.entries, min, &new_head, seams)?;
-        self.head = new_head;
+        let (mut entries, mut prev) =
+            (Vec::with_capacity(inputs.entries.len()), self.head.last_seq);
+        for raw in inputs.entries {
+            let e = raw.check()?;
+            let seq = e.seq().ok_or(ReplayError::InvalidSequence)?.as_u64();
+            if seq <= prev || seq > head.last_seq {
+                return Err(ReplayError::InvalidSequence);
+            }
+            prev = seq;
+            entries.push(e);
+        }
+        if let Some(last) = entries.last()
+            && last.seq().map(Seq::as_u64) == Some(head.last_seq)
+            && head.last_fact_id.as_ref() != Some(last.id())
+        {
+            return Err(ReplayError::InvalidSequence);
+        }
+        for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
+            let (mut plugins, mut memo) = (RecordedPlugins(&mut *evals), recorded_answers(batch)?);
+            let mut eval = BatchEvaluator::new(&mut plugins, &mut memo);
+            for e in batch {
+                apply_entry(&mut self.reducer, e, (vals, &mut eval))?;
+            }
+            self.reducer.table.clear_batch_state();
+        }
+        self.reducer.table.state_seq = head.last_seq;
+        self.head = head;
         Ok(())
     }
 
@@ -134,41 +157,6 @@ impl SeatProjection {
     pub fn build_world(&self, seams: Seams<'_>) -> ReplayedWorld {
         build_replayed_world(&self.reducer, Vec::new(), seams)
     }
-}
-
-fn replay_checked(
-    red: &mut WorldReducer,
-    raws: Vec<StoredEntry>,
-    min_seq: u64,
-    head: &ProjectionHead,
-    (vals, evals): Seams<'_>,
-) -> Result<(), ReplayError> {
-    let (mut entries, mut prev) = (Vec::with_capacity(raws.len()), min_seq);
-    for raw in raws {
-        let e = raw.check()?;
-        let seq = e.seq().ok_or(ReplayError::InvalidSequence)?.as_u64();
-        if seq <= prev || seq > head.last_seq {
-            return Err(ReplayError::InvalidSequence);
-        }
-        prev = seq;
-        entries.push(e);
-    }
-    if let Some(last) = entries.last()
-        && last.seq().map(Seq::as_u64) == Some(head.last_seq)
-        && head.last_fact_id.as_ref() != Some(last.id())
-    {
-        return Err(ReplayError::InvalidSequence);
-    }
-    for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
-        let (mut plugins, mut memo) = (RecordedPlugins(&mut *evals), recorded_answers(batch)?);
-        let mut eval = BatchEvaluator::new(&mut plugins, &mut memo);
-        for e in batch {
-            apply_entry(red, e, (vals, &mut eval))?;
-        }
-        red.table.clear_batch_state();
-    }
-    red.table.state_seq = head.last_seq;
-    Ok(())
 }
 
 fn check_head(raw: &ActiveProjectionHead) -> Result<ProjectionHead, ReplayError> {

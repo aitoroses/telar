@@ -61,35 +61,38 @@ impl ProjectionCheckpoint {
     }
     #[must_use]
     pub fn open_case_ids(&self) -> BTreeSet<CaseId> {
-        let open = |p: CasePhase| matches!(p, CasePhase::Open | CasePhase::FinalPendingEffects);
+        let is_open = |p| matches!(p, CasePhase::Open | CasePhase::FinalPendingEffects);
         self.cases
             .iter()
-            .filter(|(_, r)| open(r.snapshot.phase))
+            .filter(|(_, r)| is_open(r.snapshot.phase))
             .map(|(id, _)| id.clone())
             .collect()
     }
     #[must_use]
-    pub fn referenced_spec_hashes(&self) -> BTreeSet<CasesHash> {
-        let mut out: BTreeSet<CasesHash> = self.adoption.iter().map(|a| a.cases.clone()).collect();
-        out.extend(
-            self.cases
-                .values()
-                .map(|r| r.snapshot.spec_version().clone()),
-        );
-        out
+    pub fn referenced_spec_hashes(&self) -> BTreeSet<String> {
+        self.adoption
+            .iter()
+            .map(|v| v.cases.as_str().to_owned())
+            .chain(
+                self.cases
+                    .values()
+                    .map(|r| r.snapshot.spec_version().as_str().to_owned()),
+            )
+            .collect()
     }
     #[must_use]
-    pub fn referenced_rules_hashes(&self) -> BTreeSet<RulesHash> {
-        (&self.current_rules != RulesSpec::default().hash())
-            .then(|| self.current_rules.clone())
+    pub fn referenced_rules_hashes(&self) -> BTreeSet<String> {
+        let r = &self.current_rules;
+        (r != RulesSpec::default().hash())
+            .then(|| r.as_str().to_owned())
             .into_iter()
             .collect()
     }
 }
 
-fn bad_cp(r: &str) -> ReplayError {
+fn bad_cp(reason: &str) -> ReplayError {
     ReplayError::InvalidCheckpoint {
-        reason: r.to_owned(),
+        reason: reason.to_owned(),
     }
 }
 
@@ -116,9 +119,9 @@ pub(super) fn build_checkpoint(
 
 pub(super) fn restore_checkpoint(
     cp: ProjectionCheckpoint,
-    spec_artifacts: Vec<StoredSpecArtifact>,
-    rules_artifacts: Vec<StoredRulesArtifact>,
-    known_specs: &[CasesSpec],
+    specs: Vec<StoredSpecArtifact>,
+    rules: Vec<StoredRulesArtifact>,
+    known: &[CasesSpec],
 ) -> Result<SeatProjection, ReplayError> {
     if cp.version != PROJECTION_CHECKPOINT_VERSION
         || !valid_head(&cp.head)
@@ -127,26 +130,24 @@ pub(super) fn restore_checkpoint(
         return Err(bad_cp("invalid checkpoint header"));
     }
     let mut red = WorldReducer::new();
-    red.rules.load_stored(rules_artifacts)?;
+    red.rules.load_stored(rules)?;
     red.rules.set_current_hash(&cp.current_rules)?;
-    load_stored_spec_artifacts(&mut red, spec_artifacts, known_specs)?;
+    load_stored_spec_artifacts(&mut red, specs, known)?;
     validate_records(&red.artifacts, &cp)?;
     if let Some(a) = cp.adoption {
-        red.artifacts
-            .contains_key(&a.cases)
-            .then(|| red.record_adoption(a))
-            .ok_or_else(|| bad_cp("missing adopted spec"))?;
+        if !red.artifacts.contains_key(&a.cases) {
+            return Err(bad_cp("missing adopted spec"));
+        }
+        red.record_adoption(a);
     }
     let ids: Vec<CaseId> = cp.cases.keys().cloned().collect();
-    red.table.cases = cp.cases;
-    red.table.seats = cp.seats;
-    red.table.role_availability = cp.role_availability;
-    red.table.pending_actions = cp.pending_actions;
-    red.table.sources = cp.sources;
-    red.table.slot_limits = cp.slot_limits;
-    red.table.state_seq = cp.state_seq;
+    let t = &mut red.table;
+    (t.cases, t.seats, t.role_availability) = (cp.cases, cp.seats, cp.role_availability);
+    (t.pending_actions, t.sources, t.slot_limits) =
+        (cp.pending_actions, cp.sources, cp.slot_limits);
+    t.state_seq = cp.state_seq;
     for cid in &ids {
-        red.table.sync_open_acks(cid);
+        t.sync_open_acks(cid);
     }
     Ok(SeatProjection {
         reducer: red,
@@ -158,39 +159,43 @@ fn validate_records(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     cp: &ProjectionCheckpoint,
 ) -> Result<(), ReplayError> {
-    for (cid, rec) in &cp.cases {
+    let case_ok = |(cid, rec): (&CaseId, &CaseRecord)| {
         let s = &rec.snapshot;
-        let ok = artifacts.get(s.spec_version()).is_some_and(|spec| {
-            spec.protocols()
+        let spec_ok = artifacts.get(s.spec_version()).is_some_and(|sp| {
+            sp.protocols()
                 .get(s.protocol())
                 .is_some_and(|p| p.states.contains(s.state()))
-                && s.for_role().is_none_or(|r| spec.roles().contains_key(r))
+                && s.for_role().is_none_or(|r| sp.roles().contains_key(r))
         });
-        if !ok || s.id() != cid || !s.visit_int().is_positive() {
-            return Err(bad_cp("invalid case record"));
-        }
+        spec_ok && s.id() == cid && s.visit_int().is_positive()
+    };
+    if !cp.cases.iter().all(case_ok)
+        || !cp.seats.iter().all(|(k, v)| v.id() == k)
+        || !cp.pending_actions.iter().all(|(k, v)| v.request() == k)
+    {
+        return Err(bad_cp("invalid checkpoint record"));
     }
-    let ok = cp.seats.iter().all(|(k, v)| v.id() == k)
-        && cp.pending_actions.iter().all(|(k, v)| v.request() == k);
-    ok.then_some(()).ok_or_else(|| bad_cp("key mismatch"))
+    Ok(())
 }
 
 pub(super) mod entries_serde {
     use super::{BTreeMap, Deserializer, Serialize, Serializer};
     use serde::Deserialize;
-    type DeResult<'de, K, V, D> = Result<BTreeMap<K, V>, <D as Deserializer<'de>>::Error>;
+    type DeMap<K, V, E> = Result<BTreeMap<K, V>, E>;
     pub(in crate::case) fn serialize<K: Serialize, V: Serialize, S: Serializer>(
         m: &BTreeMap<K, V>,
         s: S,
     ) -> Result<S::Ok, S::Error> {
         s.collect_seq(m)
     }
-    pub(in crate::case) fn deserialize<'de, K, V, D>(d: D) -> DeResult<'de, K, V, D>
-    where
+    pub(in crate::case) fn deserialize<
+        'de,
         K: Deserialize<'de> + Ord,
         V: Deserialize<'de>,
         D: Deserializer<'de>,
-    {
+    >(
+        d: D,
+    ) -> DeMap<K, V, D::Error> {
         Ok(Vec::<(K, V)>::deserialize(d)?.into_iter().collect())
     }
 }

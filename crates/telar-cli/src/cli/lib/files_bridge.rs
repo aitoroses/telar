@@ -211,7 +211,8 @@ fn map_files_err(err: &FilesError) -> Refusal {
         FilesError::InvalidRoot { .. }
         | FilesError::NotFound { .. }
         | FilesError::Io { .. }
-        | FilesError::Sqlite { .. } => files_err(&err.to_string()),
+        | FilesError::Sqlite { .. }
+        | FilesError::SqliteCorrupt { .. } => files_err(&err.to_string()),
     }
 }
 
