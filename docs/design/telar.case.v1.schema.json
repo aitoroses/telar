@@ -115,7 +115,7 @@
       }
     },
     "cost": {
-      "description": "Case cost from work-recorded turns with per-turn readingsScope.",
+      "description": "Case cost from work-recorded turns with per-turn readingsScope. When at least one owned turn has per-turn readings and other turns lack them, usd holds the known lower bound with known set to false.",
       "type": "object",
       "additionalProperties": false,
       "required": ["known", "usd", "reason", "turns", "unknownTurns", "sharedTurns"],
@@ -129,7 +129,7 @@
       }
     },
     "links": {
-      "description": "The evidence.refs of each check's latest check-observed fact, ordered by check.",
+      "description": "The evidence.refs of each check's latest check-observed fact, ordered by check, with optional pass/fail result.",
       "type": "array",
       "items": {
         "type": "object",
@@ -139,7 +139,8 @@
           "check": { "$ref": "#/$defs/nonEmptyString" },
           "kind": { "$ref": "#/$defs/nonEmptyString" },
           "id": { "oneOf": [{ "$ref": "#/$defs/nonEmptyString" }, { "type": "null" }] },
-          "url": { "oneOf": [{ "$ref": "#/$defs/nonEmptyString" }, { "type": "null" }] }
+          "url": { "oneOf": [{ "$ref": "#/$defs/nonEmptyString" }, { "type": "null" }] },
+          "result": { "enum": ["ok", "fail"] }
         }
       }
     },

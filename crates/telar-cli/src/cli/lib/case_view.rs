@@ -32,7 +32,7 @@ use telar_std::host::{CaseSeatStatus, CaseStatus, RunnerState, TurnRecord, class
 use telar_store::sqlite::SqliteTrailStore;
 use telar_view::build::{
     CaseInputs, DataMode, InstanceVocab, StoryMode, case_inputs_scoped, case_title, case_with_data,
-    format_missing_need_scoped, story,
+    format_missing_need_scoped, missing_need_reason, story,
 };
 use telar_view::doc::{CaseStatusDoc, SkippedInstance};
 use telar_view::layout::{Layout, Toggle};
@@ -584,7 +584,7 @@ fn case_status_to_doc(
             role: None,
             seat: None,
             thread: None,
-            reason: None,
+            reason: missing_need_reason(&missing),
             last_reply: None,
         },
         CaseStatus::Idle { .. } => CaseStatusDoc {

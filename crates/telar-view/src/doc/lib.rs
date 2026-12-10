@@ -43,12 +43,14 @@ impl CaseDoc {
         "/cost/turns",
         "/cost/unknownTurns",
         "/cost/sharedTurns",
+        "/links/*/kind",
         "/time/*/from",
         "/time/*/current",
     ];
     pub const LABELS: &'static [&'static str] = &[
         "status",
         "waiting on",
+        "note",
         "next steps",
         "cost",
         "links",
@@ -74,6 +76,7 @@ impl CaseDoc {
         "blocked",
         "unknown",
         "shared",
+        "runs",
         "moved from",
         "to",
         "at",
@@ -85,6 +88,7 @@ impl CaseDoc {
         "·",
         "+",
         "×",
+        "≥",
     ];
 }
 
@@ -186,6 +190,8 @@ pub struct Link {
     pub kind: String,
     pub id: Option<String>,
     pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -321,6 +327,7 @@ impl CasesDoc {
         "No matching cases.",
         "Skipped:",
         "unknown",
+        "≥",
         "[gate broken]",
     ];
 }

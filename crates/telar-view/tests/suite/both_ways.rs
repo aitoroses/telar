@@ -6,7 +6,8 @@ mod tests {
     use std::path::Path;
     use telar_core::case::{MissingNeed, ReplayedWorld, replay_from_store};
     use telar_core::protocol::{
-        CaseId, FieldName, ProtocolName, ValidatorRegistry, parse_exact_json, validate_json_schema,
+        CaseId, FieldName, NonEmptyString, ProtocolName, SlotLimit, SlotName, ValidatorRegistry,
+        parse_exact_json, validate_json_schema,
     };
     use telar_core::seat::SeatId;
     use telar_core::trail::{Entry, Fact, StoredEntry, StoredProvenance, WaitTarget};
@@ -19,10 +20,10 @@ mod tests {
         InstanceVocab, ListLayout, PhaseFilter, ShowInputs, ShowMode, StatusCaseInput,
         StatusCaseKind, StatusInputs, StatusInstanceInput, StatusSinceInput, StoryMode, ViewFilter,
         ViewInputs, case, case_inputs, case_inputs_scoped, case_with_data, cases,
-        format_missing_need_scoped, show, status, story, view,
+        format_missing_need_scoped, missing_need_reason, show, status, story, view,
     };
     use telar_view::doc::{
-        CaseDoc, CaseStatusDoc, CasesDoc, CasesScope, ColumnRole, Link, ScalarColumnRole,
+        CaseDoc, CaseStatusDoc, CasesDoc, CasesScope, ColumnRole, CostDoc, Link, ScalarColumnRole,
         ShowBriefFieldDoc, ShowDoc, ShowOptionalStepDoc, ShowWaitingDoc, StatusCheckDoc,
         StatusCheckErrorDoc, StatusDoc, StatusErrorDoc, StatusPinnedDoc, StatusRotatedDoc,
         StatusSeatKeyErrorDoc, StatusUnobservableDoc, StoryDoc, ViewArgMeta, ViewDoc, ViewMeta,
@@ -193,30 +194,135 @@ mod tests {
             verify_view_both_ways(sec, sec_lines, &lay)?;
         }
         let spans: Vec<&Span> = main_lines.iter().flatten().collect();
-        sources_render_their_values(&value, &spans, now)?;
-        every_case_leaf_is_shown(&value, &spans, CaseDoc::JSON_ONLY)?;
+        check_case_spans_a(doc, &value, &spans, now)?;
+        every_case_leaf_is_shown(doc, &value, &spans, CaseDoc::JSON_ONLY)?;
         labels_are_in_the_vocabulary(&spans, CaseDoc::LABELS)
     }
 
+    fn folded_link_index(pointer: &str) -> Option<usize> {
+        let segs: Vec<&str> = pointer.split('/').collect();
+        match segs.as_slice() {
+            ["", "links", idx] => idx.parse().ok(),
+            _ => None,
+        }
+    }
+
+    fn check_folded_link_span(
+        doc: &CaseDoc,
+        pointer: &str,
+        primary: usize,
+        text: &str,
+        seen: &BTreeSet<&str>,
+    ) -> Result<(), String> {
+        let claimed: usize = text
+            .parse()
+            .map_err(|e| format!("(a) {pointer} count {text:?} invalid: {e}"))?;
+        let check = doc
+            .links
+            .get(primary)
+            .map(|l| l.check.as_str())
+            .ok_or_else(|| format!("(a) {pointer} out of range"))?;
+        let actual = doc.links.iter().filter(|l| l.check == check).count();
+        if claimed <= 1 || claimed != actual {
+            return Err(format!(
+                "(a) {pointer} claims {claimed} runs for {check}, want {actual}"
+            ));
+        }
+        let check_ptr = format!("/links/{primary}/check");
+        if !seen.contains(check_ptr.as_str()) {
+            return Err(format!("(a) {pointer} missing primary span {check_ptr}"));
+        }
+        Ok(())
+    }
+
+    fn check_case_spans_a(
+        doc: &CaseDoc,
+        value: &Value,
+        spans: &[&Span],
+        now: TimestampMs,
+    ) -> Result<(), String> {
+        let seen: BTreeSet<&str> = spans.iter().filter_map(|s| s.source.as_deref()).collect();
+        for span in spans {
+            let Some(pointer) = &span.source else {
+                continue;
+            };
+            if let Some(primary) = folded_link_index(pointer) {
+                check_folded_link_span(doc, pointer, primary, &span.text, &seen)?;
+                continue;
+            }
+            let want = shown(pointer, value.pointer(pointer).unwrap_or(&Value::Null), now);
+            if span.text != want {
+                return Err(format!(
+                    "(a) {pointer} shows {:?}, its value renders {want:?}",
+                    span.text
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn every_case_leaf_is_shown(
+        doc: &CaseDoc,
         value: &Value,
         spans: &[&Span],
         allowed_only: &[&str],
     ) -> Result<(), String> {
+        let seen: BTreeSet<&str> = spans.iter().filter_map(|s| s.source.as_deref()).collect();
+        let folded_links: BTreeMap<&str, usize> = seen
+            .iter()
+            .filter_map(|ptr| {
+                let primary = folded_link_index(ptr)?;
+                Some((doc.links.get(primary)?.check.as_str(), primary))
+            })
+            .collect();
+        let shown_results: BTreeSet<&str> = seen
+            .iter()
+            .filter_map(|ptr| {
+                let segs: Vec<&str> = ptr.split('/').collect();
+                match segs.as_slice() {
+                    ["", "links", idx, "result"] => {
+                        let i: usize = idx.parse().ok()?;
+                        Some(doc.links.get(i)?.check.as_str())
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
         let mut all = Vec::new();
         leaves(value, "", &mut all);
         for pointer in all {
-            if pointer.starts_with("/sections/") {
+            if pointer.starts_with("/sections/")
+                || seen.contains(pointer.as_str())
+                || json_only_in(&pointer, allowed_only)
+                || folded_link_leaf_covered(&pointer, doc, &folded_links, &shown_results)
+            {
                 continue;
             }
-            let seen = spans
-                .iter()
-                .any(|span| span.source.as_deref() == Some(pointer.as_str()));
-            if !seen && !json_only_in(&pointer, allowed_only) {
-                return Err(format!("(b) {pointer} is in the JSON and not in the text"));
-            }
+            return Err(format!("(b) {pointer} is in the JSON and not in the text"));
         }
         Ok(())
+    }
+
+    fn folded_link_leaf_covered(
+        pointer: &str,
+        doc: &CaseDoc,
+        folded_links: &BTreeMap<&str, usize>,
+        shown_results: &BTreeSet<&str>,
+    ) -> bool {
+        let segs: Vec<&str> = pointer.split('/').collect();
+        let ["", "links", idx_str, field] = segs.as_slice() else {
+            return false;
+        };
+        let Ok(idx) = idx_str.parse::<usize>() else {
+            return false;
+        };
+        let Some(link) = doc.links.get(idx) else {
+            return false;
+        };
+        let Some(&primary) = folded_links.get(link.check.as_str()) else {
+            return false;
+        };
+        idx != primary || (*field == "result" && shown_results.contains(link.check.as_str()))
     }
 
     fn both_ways_story(doc: &StoryDoc, lines: &[Line], now: TimestampMs) -> Result<(), String> {
@@ -463,10 +569,20 @@ mod tests {
             "2026-01-01T00:03:00Z",
             &json!({ "readings": { "usd": 9.99 } }),
         ));
-        let unknown = case(&inp);
-        assert!(!unknown.cost.known);
-        assert!(unknown.cost.usd.is_none());
-        assert_eq!(unknown.cost.unknown_turns, 1);
+        let partial = case(&inp);
+        assert!(!partial.cost.known && partial.cost.unknown_turns == 1);
+        assert_eq!(partial.cost.usd, Number::from_f64(1.25));
+        both_ways(&partial, &lines(&partial, now), now).unwrap();
+        let mut u_inp = inputs(&world, "c-000002", now);
+        u_inp.trail.push(work_entry(
+            903,
+            case_seat,
+            "2026-01-01T00:02:00Z",
+            "2026-01-01T00:03:00Z",
+            &json!({ "readings": { "usd": 9.99 } }),
+        ));
+        let unknown = case(&u_inp);
+        assert!(!unknown.cost.known && unknown.cost.usd.is_none());
         both_ways(&unknown, &lines(&unknown, now), now).unwrap();
 
         let mut s_inp = inputs(&world, "c-000001", now);
@@ -1684,7 +1800,10 @@ mod tests {
                 .ok_or_else(|| format!("(a) {ptr} shows {text:?}, want {want:?}"));
         }
         if is_debt_overflow_array(ptr) {
-            return check_overflow_count_span(ptr, text, value, seen, mode);
+            return check_overflow_count_span(doc, ptr, text, value, (seen, mode));
+        }
+        if let Some(first_idx) = folded_optional_step_index(ptr) {
+            return check_folded_optional_span(doc, ptr, first_idx, text, (seen, mode));
         }
         let target = value.pointer(ptr).unwrap_or(&Value::Null);
         if is_brief_field_value(ptr) || (is_debt_title(ptr) && mode == ShowMode::Compact) {
@@ -1699,12 +1818,64 @@ mod tests {
             .ok_or_else(|| format!("(a) {ptr} shows {text:?}, want {want:?}"))
     }
 
+    fn folded_optional_step_index(ptr: &str) -> Option<usize> {
+        let segs: Vec<&str> = ptr.split('/').collect();
+        match segs.as_slice() {
+            ["", "optionalSteps", idx] => idx.parse().ok(),
+            _ => None,
+        }
+    }
+
+    fn folded_optional_cases<'a>(doc: &'a ShowDoc, seen: &BTreeSet<&str>) -> BTreeSet<&'a str> {
+        seen.iter()
+            .filter_map(|ptr| {
+                let first_idx = folded_optional_step_index(ptr)?;
+                Some(doc.optional_steps.get(first_idx)?.case.as_str())
+            })
+            .collect()
+    }
+
+    fn check_folded_optional_span(
+        doc: &ShowDoc,
+        ptr: &str,
+        first_idx: usize,
+        text: &str,
+        (seen, mode): (&BTreeSet<&str>, ShowMode),
+    ) -> Result<(), String> {
+        if mode != ShowMode::Compact {
+            return Err(format!("(a) folded span {ptr} not allowed in Full mode"));
+        }
+        let claimed: usize = text
+            .parse()
+            .map_err(|e| format!("(a) {ptr} count {text:?} is not a number: {e}"))?;
+        let case_id = doc
+            .optional_steps
+            .get(first_idx)
+            .map(|s| s.case.as_str())
+            .ok_or_else(|| format!("(a) {ptr} out of range"))?;
+        let actual = doc
+            .optional_steps
+            .iter()
+            .filter(|s| s.case == case_id)
+            .count();
+        if claimed <= 1 || claimed != actual {
+            return Err(format!(
+                "(a) {ptr} claims {claimed} optional steps for {case_id}, want {actual}"
+            ));
+        }
+        let case_ptr = format!("/optionalSteps/{first_idx}/case");
+        if !seen.contains(case_ptr.as_str()) {
+            return Err(format!("(a) {ptr} missing case span {case_ptr}"));
+        }
+        Ok(())
+    }
+
     fn check_overflow_count_span(
+        doc: &ShowDoc,
         ptr: &str,
         text: &str,
         value: &Value,
-        seen: &BTreeSet<&str>,
-        mode: ShowMode,
+        (seen, mode): (&BTreeSet<&str>, ShowMode),
     ) -> Result<(), String> {
         if mode != ShowMode::Compact {
             return Err(format!("(a) overflow span {ptr} not allowed in Full mode"));
@@ -1721,11 +1892,31 @@ mod tests {
                 .then_some(())
                 .ok_or_else(|| format!("(a) {ptr} claimed {claimed} omitted of {total}"));
         }
-        let shown_count = count_shown_indices(ptr, total, seen);
+        let shown_count = if ptr == "/optionalSteps" {
+            shown_optional_step_indices(doc, seen).len()
+        } else {
+            count_shown_indices(ptr, total, seen)
+        };
         let expected = total.saturating_sub(shown_count);
         (claimed == expected)
             .then_some(())
             .ok_or_else(|| format!("(a) {ptr} claims {claimed} omitted, want {expected}"))
+    }
+
+    fn shown_optional_step_indices(doc: &ShowDoc, seen: &BTreeSet<&str>) -> BTreeSet<usize> {
+        let folded = folded_optional_cases(doc, seen);
+        doc.optional_steps
+            .iter()
+            .enumerate()
+            .filter(|(idx, step)| {
+                let exact = format!("/optionalSteps/{idx}");
+                let nested = format!("/optionalSteps/{idx}/");
+                folded.contains(step.case.as_str())
+                    || seen.contains(exact.as_str())
+                    || seen.iter().any(|s| s.starts_with(&nested))
+            })
+            .map(|(idx, _)| idx)
+            .collect()
     }
 
     fn count_shown_indices(array_ptr: &str, total: usize, seen: &BTreeSet<&str>) -> usize {
@@ -1798,6 +1989,8 @@ mod tests {
         mode: ShowMode,
     ) -> Result<(), String> {
         let seen: BTreeSet<&str> = spans.iter().filter_map(|s| s.source.as_deref()).collect();
+        let folded_opt = folded_optional_cases(doc, &seen);
+        let shown_opt = shown_optional_step_indices(doc, &seen);
         let is_empty_compact =
             doc.debts.is_empty() && doc.unread.is_empty() && mode == ShowMode::Compact;
         let mut all = Vec::new();
@@ -1809,7 +2002,9 @@ mod tests {
                 || is_sec
                 || (is_empty_compact
                     && (ptr.starts_with("/seat/binding/") || ptr.starts_with("/seat/labels/")))
-                || (mode == ShowMode::Compact && is_counted_debt_overflow(&ptr, value, overflow))
+                || (mode == ShowMode::Compact
+                    && (is_folded_optional_leaf(&ptr, doc, &folded_opt)
+                        || is_counted_debt_overflow(&ptr, value, overflow, &shown_opt)))
             {
                 continue;
             }
@@ -1818,14 +2013,33 @@ mod tests {
         Ok(())
     }
 
+    fn is_folded_optional_leaf(ptr: &str, doc: &ShowDoc, folded_opt: &BTreeSet<&str>) -> bool {
+        let segs: Vec<&str> = ptr.split('/').collect();
+        let ["", "optionalSteps", idx_str, ..] = segs.as_slice() else {
+            return false;
+        };
+        let Ok(idx) = idx_str.parse::<usize>() else {
+            return false;
+        };
+        doc.optional_steps
+            .get(idx)
+            .is_some_and(|s| folded_opt.contains(s.case.as_str()))
+    }
+
     fn is_counted_debt_overflow(
         ptr: &str,
         value: &Value,
         overflow: &BTreeMap<String, usize>,
+        shown_opt: &BTreeSet<usize>,
     ) -> bool {
         let segs: Vec<&str> = ptr.split('/').collect();
+        if let ["", "optionalSteps", idx_str, ..] = segs.as_slice() {
+            return overflow.contains_key("/optionalSteps")
+                && idx_str
+                    .parse::<usize>()
+                    .is_ok_and(|idx| !shown_opt.contains(&idx));
+        }
         let (array_ptr, idx_str) = match segs.as_slice() {
-            ["", "optionalSteps", idx, ..] => (String::from("/optionalSteps"), *idx),
             ["", "waiting", idx, ..] => (String::from("/waiting"), *idx),
             [
                 "",
@@ -2874,18 +3088,21 @@ mod tests {
                 kind: String::from("pr"),
                 id: Some(String::from("#491")),
                 url: Some(String::from("https://github.com/aitoroses/telar/pull/491")),
+                result: Some(String::from("ok")),
             },
             Link {
                 check: String::from("ci.run"),
                 kind: String::from("run"),
                 id: None,
                 url: Some(String::from("https://example.com/runs/7")),
+                result: None,
             },
             Link {
                 check: String::from("local"),
                 kind: String::from("note"),
                 id: Some(String::from("n-1")),
                 url: Some(String::from("file:///tmp/not-http")),
+                result: None,
             },
         ]
     }
@@ -2984,5 +3201,368 @@ mod tests {
             v_linked,
             vec!["https://github.com/aitoroses/telar/pull/491"]
         );
+    }
+
+    fn assert_lower_bound_cases(w: &ReplayedWorld, now: TimestampMs, cost: CostDoc) {
+        let mut list = cases_doc_for(
+            w,
+            now,
+            &CasesFilter {
+                phase: PhaseFilter::All,
+                layout: ListLayout::Flat,
+                ..CasesFilter::default()
+            },
+        );
+        list.rows[0].cost = cost;
+        let fields = vec![String::from("case"), String::from("cost")];
+        let lay = Layout {
+            width: None,
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let rendered = render::cases(&list, &fields, Toggle::Off, &lay).unwrap();
+        let text = render::plain(&rendered);
+        assert!(text.contains("≥$1.25"), "{text}");
+        both_ways_cases(
+            &list,
+            &rendered,
+            now,
+            None,
+            &[
+                "/rows/*/state",
+                "/rows/*/ageMs",
+                "/rows/*/waitingOn/*",
+                "/rows/*/missing",
+                "/rows/*/title",
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn lower_bound_cost_renders_in_case_and_cases_and_holds_both_ways() {
+        let (w, now) = world("base");
+        let mut inp = inputs(&w, "c-000002", now);
+        inp.trail.extend([
+            work_entry(
+                950,
+                "s-000002",
+                "2026-01-01T00:00:00Z",
+                "2026-01-01T00:01:00Z",
+                &json!({ "readingsScope": "turn", "readings": { "usd": 1.25 } }),
+            ),
+            work_entry(
+                951,
+                "s-000002",
+                "2026-01-01T00:02:00Z",
+                "2026-01-01T00:03:00Z",
+                &json!({ "readings": { "usd": 4.0 } }),
+            ),
+        ]);
+        let cdoc = case(&inp);
+        let cschema = parse_exact_json(SCHEMA).unwrap();
+        let cjson = render::json(&cdoc).unwrap();
+        let cerrs = validate_json_schema(&cschema, &[], &parse_exact_json(&cjson).unwrap());
+        assert!(cerrs.is_empty(), "{cjson}: {cerrs:?}");
+        assert!(!cdoc.cost.known);
+        assert_eq!(cdoc.cost.usd.as_ref().and_then(Number::as_f64), Some(1.25));
+        let clines = lines(&cdoc, now);
+        both_ways(&cdoc, &clines, now).unwrap();
+        let ctext = render::plain(&clines);
+        assert!(
+            ctext.contains("cost         ≥ $1.25 (1 turns without per-turn readings)"),
+            "{ctext}"
+        );
+        assert_lower_bound_cases(&w, now, cdoc.cost);
+    }
+
+    fn assert_cases_strip_wait_prefixes(
+        w: &ReplayedWorld,
+        now: TimestampMs,
+        missing_text: String,
+        slot_text: String,
+    ) {
+        let mut list = cases_doc_for(
+            w,
+            now,
+            &CasesFilter {
+                phase: PhaseFilter::All,
+                layout: ListLayout::Flat,
+                ..CasesFilter::default()
+            },
+        );
+        list.rows[0].waiting_on.clear();
+        list.rows[0].missing = Some(missing_text);
+        list.rows[1].waiting_on.clear();
+        list.rows[1].missing = Some(slot_text);
+        let lay = Layout {
+            width: None,
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let rendered = render::cases(&list, &[], Toggle::Off, &lay).unwrap();
+        let text = render::plain(&rendered);
+        assert!(text.contains("c-000002 (asked)"), "{text}");
+        assert!(text.contains("slot build (2/2)"), "{text}");
+        assert!(!text.contains("waiting on "), "{text}");
+        assert!(!text.contains("waiting for "), "{text}");
+        assert!(!text.contains("blocked by upstream"), "{text}");
+        both_ways_cases(&list, &rendered, now, None, &[]).unwrap();
+    }
+
+    fn assert_case_wait_note_and_prefix(
+        w: &ReplayedWorld,
+        now: TimestampMs,
+        missing_text: &str,
+        reason: Option<String>,
+    ) {
+        let mut inp = inputs(w, "c-000001", now);
+        inp.waiting.clear();
+        inp.unread_messages.clear();
+        inp.status = Some(CaseStatusDoc {
+            kind: String::from("waiting"),
+            roles: Vec::new(),
+            missing: Some(missing_text.to_owned()),
+            role: None,
+            seat: None,
+            thread: None,
+            reason,
+            last_reply: None,
+        });
+        let cdoc = case(&inp);
+        let cschema = parse_exact_json(SCHEMA).unwrap();
+        let cjson = render::json(&cdoc).unwrap();
+        let cerrs = validate_json_schema(&cschema, &[], &parse_exact_json(&cjson).unwrap());
+        assert!(cerrs.is_empty(), "{cjson}: {cerrs:?}");
+        let mut clines = lines(&cdoc, now);
+        both_ways(&cdoc, &clines, now).unwrap();
+        let ctext = render::plain(&clines);
+        assert!(ctext.contains("waiting on   c-000002 (asked)\n"), "{ctext}");
+        assert!(!ctext.contains("waiting on   waiting on "), "{ctext}");
+        assert!(
+            ctext.contains("note         blocked by upstream\n"),
+            "{ctext}"
+        );
+        clines.retain(|line| {
+            !line
+                .iter()
+                .any(|s| s.source.as_deref() == Some("/status/reason"))
+        });
+        let err = both_ways(&cdoc, &clines, now).unwrap_err();
+        assert!(err.starts_with("(b) /status/reason"), "{err}");
+    }
+
+    #[test]
+    fn wait_reason_stays_out_of_summary_views_and_prefixes_strip_under_waiting_headers() {
+        let (w, now) = world("base");
+        let c2 = CaseId::new("c-000002").unwrap();
+        let wait = MissingNeed::CaseWait {
+            targets: vec![WaitTarget::Case { case_id: c2 }],
+            reason: Some(NonEmptyString::new("blocked by upstream").unwrap()),
+        };
+        let missing_text = format_missing_need_scoped(&wait, Some(&w), None);
+        assert_eq!(missing_text, "waiting on c-000002 (asked)");
+        assert_eq!(
+            missing_need_reason(&wait).as_deref(),
+            Some("blocked by upstream")
+        );
+        let slot = MissingNeed::Slot {
+            slot: SlotName::new("build").unwrap(),
+            used: 2,
+            limit: SlotLimit::new(2),
+        };
+        let slot_text = format_missing_need_scoped(&slot, Some(&w), None);
+        assert_eq!(slot_text, "waiting for slot build (2/2)");
+        assert_case_wait_note_and_prefix(&w, now, &missing_text, missing_need_reason(&wait));
+        assert_cases_strip_wait_prefixes(&w, now, missing_text, slot_text);
+    }
+
+    fn opt_step(case: &str, step: &str) -> ShowOptionalStepDoc {
+        ShowOptionalStepDoc {
+            role: String::from("lead"),
+            case: case.to_owned(),
+            protocol: String::from("outcome"),
+            state: String::from("building"),
+            step: step.to_owned(),
+            to: Some(String::from("escalated")),
+            what: format!("run {step}"),
+            command: format!("telar answer {case}"),
+        }
+    }
+
+    fn sample_folded_optional_steps() -> Vec<ShowOptionalStepDoc> {
+        vec![
+            opt_step("c-000001", "reprove"),
+            opt_step("c-000002", "withdraw"),
+            opt_step("c-000001", "stop-building"),
+            opt_step("c-000003", "abort"),
+            opt_step("c-000001", "cancel"),
+            opt_step("c-000003", "hold"),
+        ]
+    }
+
+    fn assert_full_and_mutant_optional_steps(doc: &ShowDoc, compact: &mut [Line], lay: &Layout) {
+        let full = render::show(doc, lay, ShowMode::Full);
+        verify_show_both_ways(doc, &full, lay, ShowMode::Full).unwrap();
+        let ftext = render::plain(&full);
+        for step in [
+            "reprove",
+            "withdraw",
+            "stop-building",
+            "abort",
+            "cancel",
+            "hold",
+        ] {
+            assert!(ftext.contains(step), "missing {step} in full:\n{ftext}");
+        }
+        let bad_span = compact
+            .iter_mut()
+            .flatten()
+            .find(|s| s.source.as_deref() == Some("/optionalSteps/0"))
+            .unwrap();
+        bad_span.text = String::from("2");
+        let err = verify_show_both_ways(doc, compact, lay, ShowMode::Compact).unwrap_err();
+        assert!(err.starts_with("(a) /optionalSteps/0"), "{err}");
+    }
+
+    #[test]
+    fn show_compact_folds_optional_steps_by_case_while_full_and_json_stay_unfolded() {
+        let (w, now) = world("base");
+        let seat_id = SeatId::new("s-000002").unwrap();
+        let lay = Layout {
+            width: Some(80),
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let mut doc = show(&ShowInputs {
+            instance: String::from("fixture"),
+            world: &w,
+            seat_id: &seat_id,
+            sections: BTreeMap::new(),
+            stranded: BTreeMap::new(),
+            now,
+            mode: ShowMode::Compact,
+        })
+        .unwrap();
+        doc.optional_steps = sample_folded_optional_steps();
+        let mut compact = render::show(&doc, &lay, ShowMode::Compact);
+        verify_show_both_ways(&doc, &compact, &lay, ShowMode::Compact).unwrap();
+        let ctext = render::plain(&compact);
+        assert!(
+            ctext.contains("optional     c-000001  3 optional steps · telar show --full"),
+            "{ctext}"
+        );
+        assert!(
+            ctext.contains(
+                "             lead c-000002 withdraw  run withdraw  telar answer c-000002"
+            ),
+            "{ctext}"
+        );
+        assert!(
+            ctext.contains("             c-000003  2 optional steps · telar show --full"),
+            "{ctext}"
+        );
+        assert_full_and_mutant_optional_steps(&doc, &mut compact, &lay);
+    }
+
+    fn check_observed_entry(seq: u64, check: &str, ok: Toggle, refs: &Value) -> Entry {
+        let payload = json!({
+            "case_id": "c-000001",
+            "check": check,
+            "args": { "head": "abc123" },
+            "ok": ok == Toggle::On,
+            "evidence": { "at": "2026-01-01T00:00:00.000Z", "refs": refs },
+        });
+        StoredEntry {
+            seq: Some(seq),
+            batch_id: format!("b-{seq:06}"),
+            id: format!("f-{seq:06}"),
+            at_ms: 1_767_225_600_000_i64.saturating_add(seq.cast_signed().saturating_mul(1000)),
+            spec_version: "a".repeat(64),
+            case_id: Some(String::from("c-000001")),
+            provenance: StoredProvenance {
+                source: String::from("host"),
+                r#ref: None,
+                method: String::from("observe"),
+            },
+            kind: String::from("check-observed"),
+            payload: parse_exact_json(&payload.to_string()).unwrap(),
+        }
+        .check()
+        .unwrap()
+    }
+
+    fn sample_check_link_entries() -> Vec<Entry> {
+        vec![
+            check_observed_entry(
+                960,
+                "ci.green",
+                Toggle::On,
+                &json!([
+                    { "kind": "run", "id": "#1", "url": "https://example.com/runs/1" },
+                    { "kind": "run", "id": "#2", "url": "https://example.com/runs/2" },
+                    { "kind": "run", "id": "#3", "url": "https://example.com/runs/3" }
+                ]),
+            ),
+            check_observed_entry(
+                961,
+                "lint.check",
+                Toggle::Off,
+                &json!([
+                    { "kind": "run", "id": "#10", "url": "https://example.com/lint/10" },
+                    { "kind": "run", "id": "#11", "url": "https://example.com/lint/11" }
+                ]),
+            ),
+            check_observed_entry(
+                962,
+                "github.pull",
+                Toggle::On,
+                &json!([
+                    { "kind": "pr", "id": "#491", "url": "https://github.com/aitoroses/telar/pull/491" }
+                ]),
+            ),
+        ]
+    }
+
+    #[test]
+    fn case_links_fold_by_check_family_with_result_and_count_and_hold_both_ways() {
+        let (w, now) = world("checked");
+        let mut inp = inputs(&w, "c-000001", now);
+        inp.entries.extend(sample_check_link_entries());
+        let doc = case(&inp);
+        assert_eq!(doc.links.len(), 6);
+        let schema = parse_exact_json(SCHEMA).unwrap();
+        let json_text = render::json(&doc).unwrap();
+        let errs = validate_json_schema(&schema, &[], &parse_exact_json(&json_text).unwrap());
+        assert!(errs.is_empty(), "{json_text}: {errs:?}");
+
+        let mut rendered = lines(&doc, now);
+        both_ways(&doc, &rendered, now).unwrap();
+        let text = render::plain(&rendered);
+        assert!(
+            text.contains("ci.green ok (3 runs) #1 https://example.com/runs/1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("lint.check fail (2 runs) #10 https://example.com/lint/10"),
+            "{text}"
+        );
+        assert!(
+            text.contains("github.pull ok #491 https://github.com/aitoroses/telar/pull/491"),
+            "{text}"
+        );
+        assert!(!text.contains("https://example.com/runs/2"), "{text}");
+
+        let count_span = rendered
+            .iter_mut()
+            .flatten()
+            .find(|s| s.source.as_deref() == Some("/links/0"))
+            .unwrap();
+        count_span.text = String::from("2");
+        let err = both_ways(&doc, &rendered, now).unwrap_err();
+        assert!(err.starts_with("(a) /links/0"), "{err}");
     }
 }

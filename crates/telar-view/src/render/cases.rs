@@ -414,10 +414,11 @@ fn cell_spans(ctx: &RenderCtx<'_>, i: usize, col: &Col, pref: &[Span]) -> Line {
         ],
         Col::State { with_age: false } => vec![at("state", Style::State)],
         Col::WaitingOn => waiting_on_spans(ctx, i, row),
-        Col::Cost => row.cost.usd.as_ref().map_or_else(
-            || vec![Span::label("unknown")],
-            |_| vec![at("cost/usd", Style::Plain)],
-        ),
+        Col::Cost => match (row.cost.known, row.cost.usd.as_ref()) {
+            (true, Some(_)) => vec![at("cost/usd", Style::Plain)],
+            (false, Some(_)) => vec![Span::label("≥"), at("cost/usd", Style::Plain)],
+            (_, None) => vec![Span::label("unknown")],
+        },
         Col::Parent => row
             .parent
             .as_ref()

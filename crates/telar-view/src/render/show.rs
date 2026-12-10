@@ -868,37 +868,95 @@ fn render_waiting_group(
 
 fn render_optional_steps(steps: &[ShowOptionalStepDoc], mode: ShowMode, lines: &mut Vec<Line>) {
     lines.push(vec![Span::label("you can also")]);
-    let limit = if mode == ShowMode::Full {
-        steps.len()
-    } else {
-        steps.len().min(OPTIONAL_COMPACT_LIMIT)
-    };
-    for (idx, step) in steps.iter().take(limit).enumerate() {
-        lines.push(optional_step_line(idx, step, mode));
+    if mode == ShowMode::Full {
+        for (idx, step) in steps.iter().enumerate() {
+            let lbl = if idx == 0 { "optional" } else { "" };
+            lines.push(optional_step_line(lbl, idx, step, mode));
+        }
+        return;
     }
-    if steps.len() > limit {
-        let omitted = steps.len().saturating_sub(limit);
-        lines.push(labeled_row(
-            "",
-            vec![
-                Span::label("…"),
-                Span::gap(1),
-                sourced(
-                    omitted.to_string(),
-                    Style::Dim,
-                    String::from("/optionalSteps"),
-                ),
-                Span::gap(1),
-                Span::label("more optional steps:"),
-                Span::gap(1),
-                Span::label("telar show --full"),
-            ],
-        ));
+    let groups = group_optional_steps(steps);
+    let limit = groups.len().min(OPTIONAL_COMPACT_LIMIT);
+    for (row_idx, (case_id, indices)) in groups.iter().take(limit).enumerate() {
+        let lbl = if row_idx == 0 { "optional" } else { "" };
+        if let &[idx] = indices.as_slice()
+            && let Some(step) = steps.get(idx)
+        {
+            lines.push(optional_step_line(lbl, idx, step, mode));
+        } else if let Some(&first_idx) = indices.first() {
+            lines.push(folded_optional_step_line(
+                lbl,
+                first_idx,
+                case_id,
+                indices.len(),
+            ));
+        }
+    }
+    let omitted: usize = groups.iter().skip(limit).map(|(_, list)| list.len()).sum();
+    if omitted > 0 {
+        lines.push(optional_steps_overflow_line(omitted));
     }
 }
 
-fn optional_step_line(idx: usize, step: &ShowOptionalStepDoc, mode: ShowMode) -> Line {
-    let lbl = if idx == 0 { "optional" } else { "" };
+type OptionalGroup<'a> = (&'a str, Vec<usize>);
+
+fn group_optional_steps(steps: &[ShowOptionalStepDoc]) -> Vec<OptionalGroup<'_>> {
+    let mut groups: Vec<OptionalGroup<'_>> = Vec::new();
+    for (idx, step) in steps.iter().enumerate() {
+        if let Some((_, list)) = groups.iter_mut().find(|(c, _)| *c == step.case.as_str()) {
+            list.push(idx);
+        } else {
+            groups.push((step.case.as_str(), vec![idx]));
+        }
+    }
+    groups
+}
+
+fn folded_optional_step_line(lbl: &str, first_idx: usize, case_id: &str, count: usize) -> Line {
+    labeled_row(
+        lbl,
+        vec![
+            sourced(
+                case_id.to_owned(),
+                Style::Id,
+                format!("/optionalSteps/{first_idx}/case"),
+            ),
+            Span::gap(2),
+            sourced(
+                count.to_string(),
+                Style::Dim,
+                format!("/optionalSteps/{first_idx}"),
+            ),
+            Span::gap(1),
+            Span::label("optional steps"),
+            Span::gap(1),
+            Span::label("·"),
+            Span::gap(1),
+            Span::label("telar show --full"),
+        ],
+    )
+}
+
+fn optional_steps_overflow_line(omitted: usize) -> Line {
+    labeled_row(
+        "",
+        vec![
+            Span::label("…"),
+            Span::gap(1),
+            sourced(
+                omitted.to_string(),
+                Style::Dim,
+                String::from("/optionalSteps"),
+            ),
+            Span::gap(1),
+            Span::label("more optional steps:"),
+            Span::gap(1),
+            Span::label("telar show --full"),
+        ],
+    )
+}
+
+fn optional_step_line(lbl: &str, idx: usize, step: &ShowOptionalStepDoc, mode: ShowMode) -> Line {
     labeled_row(
         lbl,
         vec![
