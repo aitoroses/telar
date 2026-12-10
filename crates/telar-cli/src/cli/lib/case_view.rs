@@ -8,8 +8,8 @@ use super::refusal::cli_refusal;
 use super::seat_identity::is_manual_holder;
 use super::show::{StuckDetail, stranded_reason_for_case};
 use super::watch::{
-    StateWatch, WatchFlow, WatchFrame, WatchMode, case_key, open_context_watcher, run_loop,
-    story_key,
+    StateWatch, WatchEnv, WatchFlow, WatchFrame, WatchMode, WatchSource, case_key,
+    open_context_watcher, run_loop, run_loop_with, story_key,
 };
 use super::{default_evaluators, default_validators};
 use anstream::{AutoStream, ColorChoice};
@@ -143,6 +143,32 @@ fn watch_case<O: Write, E: Write>(
     run_loop(watcher, cmd.format, &cli_env.terminal, streams, |_err| {
         render_case_frame(cmd, cli_env)
     })
+}
+
+pub fn watch_case_with_source<S: WatchSource, O: Write, E: Write>(
+    env: WatchEnv,
+    query: &[String],
+    source: S,
+    out: &mut O,
+    err: &mut E,
+) -> io::Result<ExitCode> {
+    let cli_env = env.into_cli_env();
+    let cmd = CaseCmd {
+        query: query.to_vec(),
+        mode: CaseMode::Summary,
+        fields: Vec::new(),
+        pager: PagerMode::Never,
+        watch: WatchMode::Watch,
+        format: Format::Json,
+    };
+    let mut streams = Streams::new(out, err, Format::Json);
+    run_loop_with(
+        Some(source),
+        cmd.format,
+        &cli_env.terminal,
+        &mut streams,
+        |_err| render_case_frame(&cmd, &cli_env),
+    )
 }
 
 fn render_case_frame(cmd: &CaseCmd, cli_env: &CliEnv) -> io::Result<Result<WatchFrame, Refusal>> {

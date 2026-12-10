@@ -84,6 +84,7 @@ const CANDIDATE_LIMIT: usize = 200;
 
 type TitleTemplates = BTreeMap<String, BTreeMap<String, String>>;
 type TemplatesAndFields = (TitleTemplates, BTreeSet<String>);
+type CandidateBatch = (Vec<CompletionCandidate>, CompletionStats);
 
 pub fn try_complete() -> bool {
     let cwd = env::current_dir().ok();
@@ -94,6 +95,19 @@ pub fn try_complete() -> bool {
 
 pub type CompletionEntry = (String, Option<String>);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CompletionStats {
+    pub used_fast_path: bool,
+    pub candidate_ids: usize,
+    pub entries_read: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CaseCompletionReport {
+    pub entries: Vec<CompletionEntry>,
+    pub stats: CompletionStats,
+}
+
 #[must_use]
 pub fn complete_cases_in(
     cwd: &Path,
@@ -102,6 +116,17 @@ pub fn complete_cases_in(
     xdg_state: &Path,
     prefix: &str,
 ) -> Vec<CompletionEntry> {
+    complete_cases_with_stats_in(cwd, xdg_config, xdg_data, xdg_state, prefix).entries
+}
+
+#[must_use]
+pub fn complete_cases_with_stats_in(
+    cwd: &Path,
+    xdg_config: &Path,
+    xdg_data: &Path,
+    xdg_state: &Path,
+    prefix: &str,
+) -> CaseCompletionReport {
     let cli_env = CliEnv {
         xdg_config_home: Some(xdg_config.to_string_lossy().into_owned()),
         xdg_data_home: Some(xdg_data.to_string_lossy().into_owned()),
@@ -109,14 +134,16 @@ pub fn complete_cases_in(
         cwd: Some(cwd.to_path_buf()),
         ..CliEnv::default()
     };
-    cases_with_prefix_env(&cli_env, prefix)
+    let (candidates, stats) = cases_with_prefix_env_stats(&cli_env, prefix);
+    let entries = candidates
         .into_iter()
         .map(|cand| {
             let id = cand.get_value().to_string_lossy().into_owned();
             let help = cand.get_help().map(ToString::to_string);
             (id, help)
         })
-        .collect()
+        .collect();
+    CaseCompletionReport { entries, stats }
 }
 
 pub(super) fn cmd_completion(shell: CompletionShell, out: &mut impl Write) -> io::Result<ExitCode> {
@@ -217,11 +244,15 @@ pub(super) fn instances() -> Vec<CompletionCandidate> {
 }
 
 fn cases_with_prefix_env(cli_env: &CliEnv, prefix: &str) -> Vec<CompletionCandidate> {
+    cases_with_prefix_env_stats(cli_env, prefix).0
+}
+
+fn cases_with_prefix_env_stats(cli_env: &CliEnv, prefix: &str) -> CandidateBatch {
     let Some((home, principal)) = resolve_principal(cli_env) else {
-        return Vec::new();
+        return (Vec::new(), CompletionStats::default());
     };
     let Ok(store) = open_readonly_store(&home) else {
-        return Vec::new();
+        return (Vec::new(), CompletionStats::default());
     };
     match principal {
         Principal::Seat(_) | Principal::Case(_) => {
@@ -399,8 +430,9 @@ fn scoped_cases(
     store: &SqliteTrailStore,
     principal: &Principal,
     prefix: &str,
-) -> Option<Vec<CompletionCandidate>> {
+) -> Option<CandidateBatch> {
     let (world, snapshot) = replay_principal(store, principal)?;
+    let entries_read = world.entries().len();
     let mut items: Vec<(bool, String, String)> = snapshot
         .scope()
         .visible()
@@ -414,12 +446,17 @@ fn scoped_cases(
         })
         .collect();
     items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    Some(
-        items
-            .into_iter()
-            .map(|(_, id, title)| CompletionCandidate::new(id).help(Some(title.into())))
-            .collect(),
-    )
+    let candidate_ids = items.len();
+    let candidates = items
+        .into_iter()
+        .map(|(_, id, title)| CompletionCandidate::new(id).help(Some(title.into())))
+        .collect();
+    let stats = CompletionStats {
+        used_fast_path: false,
+        candidate_ids,
+        entries_read,
+    };
+    Some((candidates, stats))
 }
 
 fn scoped_seats(
@@ -610,15 +647,22 @@ fn row_str(row: &Map<String, Value>, key: &str) -> Option<String> {
     row.get(key).and_then(Value::as_str).map(ToOwned::to_owned)
 }
 
-fn installation_cases(store: &SqliteTrailStore, prefix: &str) -> Option<Vec<CompletionCandidate>> {
+fn installation_cases(store: &SqliteTrailStore, prefix: &str) -> Option<CandidateBatch> {
     let ids = select_candidate_case_ids(store, prefix)?;
+    let candidate_ids = ids.len();
     if ids.is_empty() {
-        return Some(Vec::new());
+        let stats = CompletionStats {
+            used_fast_path: true,
+            candidate_ids: 0,
+            entries_read: 0,
+        };
+        return Some((Vec::new(), stats));
     }
     let svs = read_candidate_spec_versions(store, &ids);
     let (templates, title_fields) = load_title_templates_for(store, &svs);
     let fields: Vec<String> = title_fields.into_iter().collect();
     let stored = store.read_case_data_entries(&ids, &fields).ok()?;
+    let entries_read = stored.len();
     let entries: Vec<Entry> = stored
         .into_iter()
         .filter_map(|raw| raw.check().ok())
@@ -641,11 +685,16 @@ fn installation_cases(store: &SqliteTrailStore, prefix: &str) -> Option<Vec<Comp
         })
         .collect();
     rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    Some(
-        rows.into_iter()
-            .map(|(_, id, title)| CompletionCandidate::new(id).help(Some(title.into())))
-            .collect(),
-    )
+    let candidates = rows
+        .into_iter()
+        .map(|(_, id, title)| CompletionCandidate::new(id).help(Some(title.into())))
+        .collect();
+    let stats = CompletionStats {
+        used_fast_path: true,
+        candidate_ids,
+        entries_read,
+    };
+    Some((candidates, stats))
 }
 
 fn select_candidate_case_ids(store: &SqliteTrailStore, prefix: &str) -> Option<Vec<String>> {

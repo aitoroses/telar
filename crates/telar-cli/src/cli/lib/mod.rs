@@ -54,10 +54,14 @@ mod watch;
 
 use self::args::{Cli, CompletionShell, Format, Verb};
 use self::build::{BuildArgs, cmd_build};
+pub use self::case_view::watch_case_with_source;
 use self::case_view::{CaseCmd, CaseMode, PagerMode, cmd_case, qualifier_conflict};
 use self::cases_view::{CasesCmd, cmd_cases};
 use self::completion::cmd_completion;
-pub use self::completion::{CompletionEntry, complete_cases_in, try_complete};
+pub use self::completion::{
+    CaseCompletionReport, CompletionEntry, CompletionStats, complete_cases_in,
+    complete_cases_with_stats_in, try_complete,
+};
 use self::config_check::{cmd_check_all, cmd_check_config};
 use self::config_init::cmd_init;
 use self::config_update::cmd_update;
@@ -75,12 +79,15 @@ use self::refusal::{cli_refusal, write_failure, write_refusal};
 use self::replay::cmd_replay;
 use self::retire::cmd_retire;
 use self::send::{SendArgs, cmd_send};
+pub use self::show::watch_show_with_source;
 use self::show::{ShowArgs, cmd_show};
+pub use self::status_view::watch_status_with_source;
 use self::status_view::{CheckMode, StatusCmd, StatusScope, cmd_bare, cmd_status};
 use self::suite::cmd_test;
 use self::upgrade::cmd_upgrade;
 use self::wait_withdraw::{WaitArgs, WithdrawArgs, cmd_wait, cmd_withdraw};
 use self::watch::WatchMode;
+pub use self::watch::{WatchEnv, WatchSource};
 use anstream::AutoStream;
 use clap::builder::StyledStr;
 use clap::error::{Error as ClapError, ErrorKind};
@@ -154,7 +161,11 @@ pub(super) struct Streams<'a, O: Write, E: Write> {
     format: Format,
 }
 
-impl<O: Write, E: Write> Streams<'_, O, E> {
+impl<'a, O: Write, E: Write> Streams<'a, O, E> {
+    const fn new(out: &'a mut O, err: &'a mut E, format: Format) -> Self {
+        Self { out, err, format }
+    }
+
     pub(super) fn refused(&mut self, refusal: &Refusal) -> io::Result<ExitCode> {
         write_refusal(self.out, refusal, self.format)
     }
