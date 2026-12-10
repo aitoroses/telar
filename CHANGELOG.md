@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.6.0](https://github.com/aitoroses/telar/compare/v6.5.0...v6.6.0) (2026-12-10)
+
+
+### Features
+
+* unify turn and progress across views, add idle status, and count running age from turn start ([#513](https://github.com/aitoroses/telar/issues/513)) ([8d3e7bd](https://github.com/aitoroses/telar/commit/8d3e7bd7d867673f6c30beb8d0c1616e910ab416))
+
 ## [6.5.0](https://github.com/aitoroses/telar/compare/v6.4.0...v6.5.0) (2026-12-10)
 
 
