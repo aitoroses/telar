@@ -181,6 +181,23 @@
         }
       }
     },
+    "idle": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["case", "protocol", "state", "title", "sinceMs", "ageMs"],
+        "properties": {
+          "case": { "$ref": "#/$defs/nonEmptyString" },
+          "instance": { "$ref": "#/$defs/nonEmptyString" },
+          "protocol": { "$ref": "#/$defs/nonEmptyString" },
+          "state": { "$ref": "#/$defs/nonEmptyString" },
+          "title": { "$ref": "#/$defs/nonEmptyString" },
+          "sinceMs": { "type": "integer" },
+          "ageMs": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
     "since": {
       "type": "object",
       "additionalProperties": false,

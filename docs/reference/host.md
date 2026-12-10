@@ -39,7 +39,7 @@ Before each pass, `telar host` checks whether `telar.config.ts`, `telar.lock`, o
 
 ## Stuck seats
 
-Each open [case](../learn/01-why-telar.md#case) has one pure progress state (`CaseProgress::Actionable` when a waiting [debt](../learn/03-roles-seats-and-views.md#debt) or unread delivered message is open, otherwise `CaseProgress::Waiting` naming the exact missing need). Combining `CaseProgress` with local runner state yields `CaseStatus` (`YourTurn`, `Running`, `Waiting`, or `Stuck`).
+Each open [case](../learn/01-why-telar.md#case) has one pure progress state (`CaseProgress::Actionable` when a waiting [debt](../learn/03-roles-seats-and-views.md#debt) or unread delivered message on that open case is open, `CaseProgress::Idle` when only optional, reserved-authorization, exhausted-bound, or absent outgoing steps remain with no active wait or open receipt deadline, and `CaseProgress::Waiting` naming the exact missing need otherwise). Combining `CaseProgress` with local runner state yields `CaseStatus` (`YourTurn`, `Running` with age counted from the woken turn's start, `Waiting`, `Idle`, or `Stuck`); standing-only actionable cases map to `CaseStatus::Idle` in status while remaining `CaseProgress::Actionable` for standby wakes.
 
 The host gates every `runner.wake` on a `Turn` built only from `CaseProgress::Actionable`, stores per-seat turn state in `$XDG_STATE_HOME/telar/<name>/turns/<seat>.json`, and marks a seat or case `Stuck` in three cases:
 

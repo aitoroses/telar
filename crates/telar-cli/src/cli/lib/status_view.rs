@@ -19,7 +19,7 @@ use super::watch::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
-use telar_core::case::{CasePhase, CaseProgress, Engine, OpenDebt, Refusal};
+use telar_core::case::{CasePhase, CaseProgress, Engine, Refusal};
 use telar_core::protocol::{CaseId, RoleName, data_map_to_value};
 use telar_core::seat::{SeatId, SeatKey, SeatRecord};
 use telar_core::trail::TrailStore;
@@ -575,7 +575,9 @@ fn inspect_engine(
     let mut stranded = stranded_map(engine, &faults);
     merge_active_gate_notices(engine, home, &mut stranded);
     let cases = collect_cases(engine, &home.name, (&turns, &replies, &stranded));
-    let has_waiting_work = !cases.is_empty()
+    let has_waiting_work = cases
+        .iter()
+        .any(|c| !matches!(c.kind, StatusCaseKind::Idle))
         || !engine.awaited_checks().is_empty()
         || !engine.pending_actions().is_empty()
         || engine.next_deadline().is_some();
@@ -683,22 +685,13 @@ fn collect_cases(
         let Some(progress) = engine.case_progress(&cid) else {
             continue;
         };
-        let kind = classify_for_status(
+        let (kind, since_ms) = classify_for_status(
             engine,
             &cid,
             &progress,
             (&manual_roles, turns, replies, stranded),
         );
-        if is_standing_only(&progress)
-            && matches!(
-                kind,
-                StatusCaseKind::YourTurn { .. } | StatusCaseKind::Running { .. }
-            )
-        {
-            continue;
-        }
         let (title, _) = case_title_with_spec(engine.spec_for_case(&cid), &snap);
-        let since_ms = progress_since(&progress);
         out.push(StatusCaseInput {
             case: cid.as_str().to_owned(),
             instance: instance.to_owned(),
@@ -712,22 +705,11 @@ fn collect_cases(
     out
 }
 
-fn is_standing_only(progress: &CaseProgress) -> bool {
-    matches!(
-        progress,
-        CaseProgress::Actionable {
-            debts,
-            unread_messages,
-            ..
-        } if unread_messages.is_empty() && !debts.is_empty() && debts.iter().all(OpenDebt::is_standing)
-    )
-}
-
 const fn progress_since(progress: &CaseProgress) -> TimestampMs {
     match progress {
-        CaseProgress::Actionable { since_ms, .. } | CaseProgress::Waiting { since_ms, .. } => {
-            *since_ms
-        }
+        CaseProgress::Actionable { since_ms, .. }
+        | CaseProgress::Waiting { since_ms, .. }
+        | CaseProgress::Idle { since_ms } => *since_ms,
     }
 }
 
@@ -743,17 +725,21 @@ fn classify_for_status(
     cid: &CaseId,
     progress: &CaseProgress,
     (manual_roles, turns, replies, stranded): ClassifyCtx<'_>,
-) -> StatusCaseKind {
+) -> (StatusCaseKind, TimestampMs) {
     if let Some(why) = stranded.get(cid) {
-        return StatusCaseKind::Stuck {
-            role: None,
-            reason: why.clone(),
-            last_reply: None,
-        };
+        return (
+            StatusCaseKind::Stuck {
+                role: None,
+                reason: why.clone(),
+                last_reply: None,
+            },
+            progress_since(progress),
+        );
     }
     let seats = case_seat_statuses(engine, cid, turns, replies);
     let status = classify_case_status(progress, |role| manual_roles.contains(role), &seats);
-    match status {
+    let since_ms = status.since_ms();
+    let kind = match status {
         CaseStatus::YourTurn(a) => StatusCaseKind::YourTurn {
             roles: a.roles.iter().map(|r| r.as_str().to_owned()).collect(),
         },
@@ -763,6 +749,7 @@ fn classify_for_status(
         CaseStatus::Waiting { missing, .. } => StatusCaseKind::Waiting {
             missing: format_missing_need_with(&missing, |id| engine.snapshot(id)),
         },
+        CaseStatus::Idle { .. } => StatusCaseKind::Idle,
         CaseStatus::Stuck {
             role,
             reason,
@@ -773,7 +760,8 @@ fn classify_for_status(
             reason: reason.summary(),
             last_reply,
         },
-    }
+    };
+    (kind, since_ms)
 }
 
 fn case_seat_statuses<'a>(
@@ -809,7 +797,7 @@ fn seat_covers_case(engine: &TrailEngine, sid: &SeatId, cid: &CaseId) -> bool {
         || engine
             .seat_messages(sid)
             .iter()
-            .any(|m| &m.case_id == cid && m.is_unread())
+            .any(|m| &m.case_id == cid && m.is_open_unread())
 }
 
 fn collect_manual_roles(engine: &TrailEngine) -> BTreeSet<RoleName> {

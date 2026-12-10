@@ -413,17 +413,7 @@ fn cell_spans(ctx: &RenderCtx<'_>, i: usize, col: &Col, pref: &[Span]) -> Line {
             at("ageMs", Style::Dim),
         ],
         Col::State { with_age: false } => vec![at("state", Style::State)],
-        Col::WaitingOn => with_broken_tag(
-            (0..row.waiting_on.len())
-                .flat_map(|j| {
-                    (j > 0)
-                        .then(|| Span::label(","))
-                        .into_iter()
-                        .chain([at(&format!("waitingOn/{j}"), Style::Plain)])
-                })
-                .collect(),
-            row,
-        ),
+        Col::WaitingOn => waiting_on_spans(ctx, i, row),
         Col::Cost => row.cost.usd.as_ref().map_or_else(
             || vec![Span::label("unknown")],
             |_| vec![at("cost/usd", Style::Plain)],
@@ -439,6 +429,23 @@ fn cell_spans(ctx: &RenderCtx<'_>, i: usize, col: &Col, pref: &[Span]) -> Line {
         )],
         Col::Data(_) => vec![Span::label("-")],
     }
+}
+
+fn waiting_on_spans(ctx: &RenderCtx<'_>, i: usize, row: &CasesRow) -> Line {
+    let at = |f: &str| val_span(&ctx.val, &format!("/rows/{i}/{f}"), Style::Plain, ctx.now);
+    let spans = if row.waiting_on.is_empty() {
+        row.missing.as_ref().map_or_default(|_| vec![at("missing")])
+    } else {
+        (0..row.waiting_on.len())
+            .flat_map(|j| {
+                (j > 0)
+                    .then(|| Span::label(","))
+                    .into_iter()
+                    .chain([at(&format!("waitingOn/{j}"))])
+            })
+            .collect()
+    };
+    with_broken_tag(spans, row)
 }
 
 fn with_broken_tag(mut spans: Line, row: &CasesRow) -> Line {

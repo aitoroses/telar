@@ -7,7 +7,9 @@ use core::iter;
 use jiff::Timestamp;
 use serde_json::Number;
 use std::collections::{BTreeMap, BTreeSet};
-use telar_core::case::{CaseProgress, CaseSnapshot, NextStep, OpenDebt, ReplayedWorld};
+use telar_core::case::{
+    CaseProgress, CaseSnapshot, DebtSubject, NextStep, OpenDebt, ReplayedWorld, UnreadCaseMessage,
+};
 use telar_core::protocol::{
     CaseId, CasesHash, CasesSpec, DataMap, ExactJson, FactId, GuideTemplate, render_guide_str,
 };
@@ -43,6 +45,7 @@ pub struct CaseInputs {
     pub status: Option<CaseStatusDoc>,
     pub sections: Vec<ViewDoc>,
     pub waiting: Vec<Owed>,
+    pub unread_messages: Vec<UnreadCaseMessage>,
     pub next_steps: Vec<NextStep>,
     pub children: Vec<ChildCase>,
     pub entries: Vec<Entry>,
@@ -138,20 +141,12 @@ pub fn case_inputs_scoped(
         return None;
     }
     let case = world.cases().get(id)?.clone();
-    let waiting = waiting_debts(world, id)
-        .map(|debt| (debt.clone(), seat_of(world, debt)))
-        .collect();
+    let (waiting, unread_messages) = actionable_waiting(world, id);
     let children = (world.cases().values())
         .filter(|child| {
             child.parent() == Some(id) && visible.is_none_or(|set| set.contains(child.id()))
         })
-        .map(|child| {
-            let role = waiting_debts(world, child.id()).next();
-            (
-                child.clone(),
-                role.map(|debt| debt.role().as_str().to_owned()),
-            )
-        })
+        .map(|child| (child.clone(), first_actionable_role(world, child.id())))
         .collect();
     let entries = (world.entries().iter())
         .filter(|entry| entry.fact().case_id() == Some(id))
@@ -166,6 +161,7 @@ pub fn case_inputs_scoped(
         status,
         sections: Vec::new(),
         waiting,
+        unread_messages,
         next_steps: world.next_steps(id).to_vec(),
         children,
         entries,
@@ -175,6 +171,34 @@ pub fn case_inputs_scoped(
         viewer_seat: scope.and_then(|(_, s)| s.cloned()),
         now,
     })
+}
+
+fn actionable_waiting(world: &ReplayedWorld, id: &CaseId) -> (Vec<Owed>, Vec<UnreadCaseMessage>) {
+    match world.case_progress(id) {
+        Some(CaseProgress::Actionable {
+            debts,
+            unread_messages,
+            ..
+        }) => (
+            debts
+                .iter()
+                .map(|debt| (debt.clone(), seat_of(world, debt)))
+                .collect(),
+            unread_messages.clone(),
+        ),
+        Some(CaseProgress::Waiting { .. } | CaseProgress::Idle { .. }) | None => {
+            (Vec::new(), Vec::new())
+        }
+    }
+}
+
+fn first_actionable_role(world: &ReplayedWorld, id: &CaseId) -> Option<String> {
+    match world.case_progress(id) {
+        Some(CaseProgress::Actionable { roles, .. }) => {
+            roles.iter().next().map(|r| r.as_str().to_owned())
+        }
+        Some(CaseProgress::Waiting { .. } | CaseProgress::Idle { .. }) | None => None,
+    }
 }
 
 fn default_case_status(
@@ -203,14 +227,17 @@ fn default_case_status(
             reason: None,
             last_reply: None,
         }),
+        CaseProgress::Idle { .. } => Some(CaseStatusDoc {
+            kind: String::from("idle"),
+            roles: Vec::new(),
+            missing: None,
+            role: None,
+            seat: None,
+            thread: None,
+            reason: None,
+            last_reply: None,
+        }),
     }
-}
-
-pub(super) fn waiting_debts<'a>(
-    world: &'a ReplayedWorld,
-    id: &CaseId,
-) -> impl Iterator<Item = &'a OpenDebt> {
-    world.debts(id).iter().filter(|debt| debt.is_waiting())
 }
 
 fn seat_of(world: &ReplayedWorld, debt: &OpenDebt) -> Option<SeatId> {
@@ -835,14 +862,52 @@ fn state_changes(entries: &[Entry]) -> (Option<String>, Vec<Entered>) {
 }
 
 fn waiting(inputs: &CaseInputs, since: &str) -> Vec<Waiting> {
-    (inputs.waiting.iter())
+    let mut out: Vec<Waiting> = inputs
+        .waiting
+        .iter()
         .map(|(debt, seat)| Waiting {
             role: debt.role().as_str().to_owned(),
             seat: seat.as_ref().map(|s| s.as_str().to_owned()),
             shape: debt.shape().as_str().to_owned(),
             since: since.to_owned(),
         })
-        .collect()
+        .collect();
+    let ack_msgs: BTreeSet<&FactId> = inputs
+        .waiting
+        .iter()
+        .filter_map(|(debt, _)| match debt.subject() {
+            DebtSubject::Message(mid) => Some(mid),
+            DebtSubject::State => None,
+        })
+        .collect();
+    let debt_seats: BTreeSet<&SeatId> = inputs
+        .waiting
+        .iter()
+        .filter_map(|(_, seat)| seat.as_ref())
+        .collect();
+    for msg in &inputs.unread_messages {
+        if ack_msgs.contains(&msg.message) {
+            continue;
+        }
+        let msg_since = inputs
+            .entries
+            .iter()
+            .find(|e| e.id() == &msg.message)
+            .map_or_else(|| since.to_owned(), |e| iso(e.at()));
+        let shape = format!("read {}", msg.message_kind);
+        for sid in &msg.unread_seats {
+            if debt_seats.contains(sid) {
+                continue;
+            }
+            out.push(Waiting {
+                role: msg.to_role.as_str().to_owned(),
+                seat: Some(sid.as_str().to_owned()),
+                shape: shape.clone(),
+                since: msg_since.clone(),
+            });
+        }
+    }
+    out
 }
 
 fn links(entries: &[Entry]) -> Vec<Link> {

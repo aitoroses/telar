@@ -1,4 +1,5 @@
-use super::lib::{case_title, cost_map, empty_cost, iso, waiting_debts};
+use super::lib::{case_title, cost_map, empty_cost, iso};
+use super::status::format_missing_need_scoped;
 use crate::doc::{
     CasesDoc, CasesRow, CasesScope, CostDoc, FoldedChildren, InstanceCount, OverflowMarker,
     SkippedInstance,
@@ -8,7 +9,7 @@ use crate::render::suggest;
 use core::cmp::Reverse;
 use jiff::Timestamp;
 use std::collections::{BTreeMap, BTreeSet};
-use telar_core::case::{CasePhase, CaseSnapshot, ReplayedWorld};
+use telar_core::case::{CasePhase, CaseProgress, CaseSnapshot, ReplayedWorld};
 use telar_core::protocol::CaseId;
 use telar_core::seat::{SeatId, SeatKey};
 use telar_core::trail::{Entry, Fact};
@@ -608,6 +609,11 @@ fn matches_waiting_on(inst: &InstanceCases<'_>, id: &CaseId, target: &str) -> bo
             .seat_debts(s)
             .iter()
             .any(|d| d.is_waiting() && d.case_id() == id)
+            || inst
+                .world
+                .seat_messages(s)
+                .iter()
+                .any(|m| m.is_open_unread() && &m.case_id == id)
     };
     if target == "me" {
         return inst.viewer_seat.is_some_and(by_seat);
@@ -617,7 +623,10 @@ fn matches_waiting_on(inst: &InstanceCases<'_>, id: &CaseId, target: &str) -> bo
     {
         return by_seat(&seat);
     }
-    waiting_debts(inst.world, id).any(|d| d.role().as_str() == target)
+    matches!(
+        inst.world.case_progress(id),
+        Some(CaseProgress::Actionable { roles, .. }) if roles.iter().any(|r| r.as_str() == target)
+    )
 }
 
 fn subtree_ids(
@@ -685,9 +694,20 @@ fn make_row(
         let end = timing.and_then(|t| t.2.or(Some(t.3))).unwrap_or(now);
         end.as_i64().saturating_sub(opened.as_i64()).max(0)
     };
-    let waiting_on: BTreeSet<String> = waiting_debts(inst.world, snap.id())
-        .map(|d| d.role().as_str().to_owned())
-        .collect();
+    let (waiting_on, missing) = match inst.world.case_progress(snap.id()) {
+        Some(CaseProgress::Actionable { roles, .. }) => {
+            (roles.iter().map(|r| r.as_str().to_owned()).collect(), None)
+        }
+        Some(CaseProgress::Waiting { missing, .. }) => (
+            Vec::new(),
+            Some(format_missing_need_scoped(
+                missing,
+                Some(inst.world),
+                inst.visible,
+            )),
+        ),
+        Some(CaseProgress::Idle { .. }) | None => (Vec::new(), None),
+    };
     let gate_broken = is_open(snap.phase())
         && inst
             .gate_broken
@@ -703,7 +723,8 @@ fn make_row(
         opened_at: iso(opened),
         state_since: iso(state_since),
         age_ms,
-        waiting_on: waiting_on.into_iter().collect(),
+        waiting_on,
+        missing,
         gate_broken,
         title: case_title(inst.world, snap).0,
         cost,

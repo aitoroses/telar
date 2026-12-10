@@ -14,8 +14,8 @@ pub use self::show::{
 };
 pub use self::status::{
     StatusActionableDoc, StatusCheckDoc, StatusCheckErrorDoc, StatusDoc, StatusErrorDoc,
-    StatusInstanceDoc, StatusPinnedDoc, StatusRotatedDoc, StatusSeatKeyErrorDoc, StatusSinceDoc,
-    StatusStuckDoc, StatusUnobservableDoc, StatusWaitingDoc,
+    StatusIdleDoc, StatusInstanceDoc, StatusPinnedDoc, StatusRotatedDoc, StatusSeatKeyErrorDoc,
+    StatusSinceDoc, StatusStuckDoc, StatusUnobservableDoc, StatusWaitingDoc,
 };
 pub use self::view::{
     ColumnRole, ScalarColumnRole, ViewArgMeta, ViewCompletes, ViewDoc, ViewMeta, format_view_cmd,

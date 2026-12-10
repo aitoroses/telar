@@ -490,14 +490,15 @@ const spec = {
   root: "review",
   protocols: {
     review: {
-      states: ["open", "done"],
+      states: ["open", "notified", "done"],
       start: "open",
       final: ["done"],
       data: "empty",
       children: [],
       steps: [
-        { name: "approve", from: "open", to: "done", needs: [{ kind: "answer", roles: ["reviewer"], shape: "empty" }], then: [{ kind: "emit-message", messageKind: "ping", toRole: "user", payloadMap: {} }] },
+        { name: "approve", from: "open", to: "notified", needs: [{ kind: "answer", roles: ["reviewer"], shape: "empty" }], then: [{ kind: "emit-message", messageKind: "ping", toRole: "user", payloadMap: {} }] },
         { name: "cancel", from: "open", to: "done", needs: [{ kind: "answer", roles: ["user"], shape: "empty" }], then: [] },
+        { name: "finish", from: "notified", to: "done", optional: true, needs: [{ kind: "answer", roles: ["user"], shape: "empty" }], then: [] },
       ],
     },
   },

@@ -668,7 +668,7 @@ fn build_asked(table: &CaseTable, seat_id: &SeatId, focus: &[CaseId]) -> Vec<Sea
         .into_iter()
         .filter(|m| {
             matches!(m.delivery, SeatDelivery::Delivered { .. })
-                && (focus_set.is_empty() || focus_set.contains(&m.case_id) || m.is_unread())
+                && (focus_set.is_empty() || focus_set.contains(&m.case_id) || m.is_open_unread())
         })
         .collect()
 }

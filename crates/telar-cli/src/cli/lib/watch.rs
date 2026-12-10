@@ -296,6 +296,9 @@ pub(super) fn status_key(doc: &StatusDoc) -> io::Result<String> {
     for row in &mut normalized.waiting {
         row.age_ms = 0;
     }
+    for row in &mut normalized.idle {
+        row.age_ms = 0;
+    }
     serde_json::to_string(&normalized).map_err(io::Error::other)
 }
 

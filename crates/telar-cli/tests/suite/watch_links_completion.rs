@@ -849,27 +849,28 @@ export function call(frame) {
         );
 
         seed_last_pass(&home, 1_700_000_005_000);
-        answer_verdict(&home, "s-000002", "c-000002");
-
-        assert_eq!(case_w.next_json()["state"], "done");
-        case_w.expect_eof();
-
-        let show_1 = show_w.next_json();
-        assert_ne!(show_0["digest"], show_1["digest"]);
-        let status_1 = status_w.next_json().to_string();
-        assert!(
-            !status_1.contains("c-000002") && status_1.contains("c-000003"),
-            "idle heartbeat emitted before change 1: {status_1}"
-        );
-
         mark_read(
             &home,
             "s-000002",
             show_0["unread"][0]["message"].as_str().unwrap(),
         );
+        let show_1 = show_w.next_json();
+        assert_ne!(show_0["digest"], show_1["digest"]);
+        assert_eq!(show_1["unread"].as_array().map(Vec::len), Some(0));
+
+        answer_verdict(&home, "s-000002", "c-000002");
+
+        assert_eq!(case_w.next_json()["state"], "done");
+        case_w.expect_eof();
+
         let show_2 = show_w.next_json();
         assert_ne!(show_1["digest"], show_2["digest"]);
-        assert_eq!(show_2["unread"].as_array().map(Vec::len), Some(0));
+        assert_eq!(show_2["debts"].as_array().map(Vec::len), Some(0));
+        let status_1 = status_w.next_json().to_string();
+        assert!(
+            !status_1.contains("c-000002") && status_1.contains("c-000003"),
+            "idle heartbeat emitted before change 1: {status_1}"
+        );
 
         answer_verdict(&home, "s-000003", "c-000003");
         let status_2 = status_w.next_json().to_string();
@@ -914,6 +915,7 @@ export function call(frame) {
             standing_digests: Vec::new(),
             reason: Some(StuckReason::EndedIdleWithoutActing),
             notified_episode: None,
+            started_at_ms: None,
         };
         write_atomic(
             &turns_dir.join("s-000002.json"),

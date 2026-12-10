@@ -4,7 +4,7 @@ use super::home::{
     GateFault, GateFaultMap, InstallationHome, LegacyStuckNotice, SeatRunnerRoute,
     awaited_check_key,
 };
-use super::host::{bind_configured_seat, is_manual_role};
+use super::host::{bind_configured_seat, is_manual_role, mint_clock_power};
 use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::RunnerRegistry;
 use super::seat_identity::is_manual_holder;
@@ -24,7 +24,7 @@ use telar_core::protocol::{
 };
 use telar_core::seat::{SeatId, SeatKey, SeatLabels, SeatRecord};
 use telar_core::trail::{Entry, Fact};
-use telar_core::world::{AllowedCommand, GrantIssuer, ManualClock, PowerKind};
+use telar_core::world::{AllowedCommand, Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
 use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
 use telar_scenario::explore::stranded_cases;
 use telar_std::host::{
@@ -817,6 +817,12 @@ fn handle_wake_failure(
     Err(SeatPassError::StuckWake)
 }
 
+fn host_now() -> Result<TimestampMs, String> {
+    mint_clock_power()
+        .map(|clock| clock.now_utc_ms())
+        .map_err(|e| format!("HOST_ERROR: {e}"))
+}
+
 fn apply_pass_outcome(
     ctx: &mut SeatPassCtx<'_>,
     ref_id: &str,
@@ -825,7 +831,8 @@ fn apply_pass_outcome(
     snapshot: &ThreadSnapshot,
 ) -> Result<(), SeatPassError> {
     let cases = seat_case_strings(&ctx.seat.cases);
-    let outcome = decide_turn(prev, &ctx.seat.work, cases, snapshot)
+    let now_ms = host_now()?;
+    let outcome = decide_turn(prev, &ctx.seat.work, cases, snapshot, now_ms)
         .map_err(|e| format!("HOST_ERROR: {e}"))?;
     match outcome {
         TurnOutcome::SkipBusy | TurnOutcome::NoOp => Ok(()),
@@ -896,6 +903,7 @@ fn execute_followup_wake(
     persist_ctx_route(ctx)?;
     record_on_trail(ctx, &report)?;
     record.thread.clone_from(&report.runner_ref);
+    record.started_at_ms = Some(host_now()?.as_i64());
     state.apply_wake(&report);
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
     ctx.home.clear_stuck_notice(&ctx.seat.id)?;
@@ -917,9 +925,9 @@ fn record_initial_wake(
     let record = initial_turn_record(
         &ctx.seat.work,
         seat_case_strings(&ctx.seat.cases),
-        ref_id,
+        (ref_id, format!("turn:{turn_before}")),
         digest,
-        format!("turn:{turn_before}"),
+        host_now()?,
     )
     .map_err(|e| format!("HOST_ERROR: {e}"))?;
     ctx.home.clear_stuck_notice(&ctx.seat.id)?;
@@ -1125,7 +1133,7 @@ fn has_unread_stuck_notice(
     };
     engine.seat_messages(&seat_id).iter().any(|msg| {
         msg.message_kind.as_str() == "stuck-notice"
-            && msg.is_unread()
+            && msg.is_open_unread()
             && open_cases.contains(&msg.case_id)
     })
 }
@@ -1697,9 +1705,10 @@ fn collect_unread_work(
     let mut unread_items = Vec::new();
     let mut unread_lines = Vec::new();
     for msg in messages {
-        if let SeatDelivery::Delivered { rendered, read } = &msg.delivery
-            && !read
-        {
+        if !msg.is_open_unread() {
+            continue;
+        }
+        if let SeatDelivery::Delivered { rendered, .. } = &msg.delivery {
             unread_lines.push(format_unread_line(msg, rendered));
             if !is_self_stuck_notice(engine, msg, seat) {
                 cases.insert(msg.case_id.clone());

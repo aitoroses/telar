@@ -11,6 +11,8 @@ pub struct StatusDoc {
     pub stuck: Vec<StatusStuckDoc>,
     pub running: Vec<StatusActionableDoc>,
     pub waiting: Vec<StatusWaitingDoc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub idle: Vec<StatusIdleDoc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since: Option<StatusSinceDoc>,
     pub next: Vec<String>,
@@ -35,6 +37,8 @@ impl StatusDoc {
         "/waiting/*/protocol",
         "/waiting/*/state",
         "/waiting/*/sinceMs",
+        "/idle/*/protocol",
+        "/idle/*/sinceMs",
         "/since/cutoff",
     ];
     pub const LABELS: &'static [&'static str] = &[
@@ -63,6 +67,7 @@ impl StatusDoc {
         "stuck",
         "running",
         "waiting",
+        "idle",
         "nothing",
         "last reply:",
         "since",
@@ -216,6 +221,19 @@ pub struct StatusWaitingDoc {
     pub state: String,
     pub title: String,
     pub missing: String,
+    pub since_ms: i64,
+    pub age_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusIdleDoc {
+    pub case: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    pub protocol: String,
+    pub state: String,
+    pub title: String,
     pub since_ms: i64,
     pub age_ms: i64,
 }

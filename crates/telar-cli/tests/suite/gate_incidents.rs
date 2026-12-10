@@ -560,7 +560,11 @@ mod tests {
 
         let all_cases = w.cases_json(&[]);
         let stuck_cases = w.cases_json(&["--stuck"]);
-        assert_eq!(all_cases["rows"][0]["waitingOn"], json!([]), "{all_cases}");
+        assert_eq!(
+            all_cases["rows"][0]["waitingOn"],
+            json!(["operator"]),
+            "{all_cases}"
+        );
         assert_eq!(
             all_cases["rows"][0]["gateBroken"],
             json!(true),
@@ -568,7 +572,7 @@ mod tests {
         );
         assert_eq!(
             stuck_cases["rows"][0]["waitingOn"],
-            json!([]),
+            json!(["operator"]),
             "{stuck_cases}"
         );
         assert_eq!(

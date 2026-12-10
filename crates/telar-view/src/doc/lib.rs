@@ -63,6 +63,7 @@ impl CaseDoc {
         "[gate broken]",
         "thread",
         "last reply",
+        "idle",
         "none",
         "opened",
         "under",
@@ -344,6 +345,8 @@ pub struct CasesRow {
     pub state_since: String,
     pub age_ms: i64,
     pub waiting_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub gate_broken: bool,
     pub title: String,

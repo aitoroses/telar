@@ -126,6 +126,10 @@ mod tests {
         assert_eq!(turn.digest(), "digest-1");
     }
 
+    fn t(ms: i64) -> TimestampMs {
+        TimestampMs::new(ms)
+    }
+
     #[test]
     fn turn_first_wake_then_same_turn_noop_then_new_turn_marks_stuck() {
         let work = work_with_debt("d1");
@@ -134,17 +138,18 @@ mod tests {
             kind: WakeKind::Work,
             record: woken,
             ..
-        } = decide_turn(None, &work, cases.clone(), &idle("t0")).unwrap()
+        } = decide_turn(None, &work, cases.clone(), &idle("t0"), t(1_000)).unwrap()
         else {
             panic!("expected initial Wake");
         };
         assert_eq!(woken.phase, TurnPhase::Woken);
+        assert_eq!(woken.started_at_ms, Some(1_000));
         assert_eq!(
-            decide_turn(Some(&woken), &work, cases.clone(), &idle("t0")).unwrap(),
+            decide_turn(Some(&woken), &work, cases.clone(), &idle("t0"), t(2_000)).unwrap(),
             TurnOutcome::NoOp
         );
         let TurnOutcome::MarkStuck { record, notice } =
-            decide_turn(Some(&woken), &work, cases, &idle("t1")).unwrap()
+            decide_turn(Some(&woken), &work, cases, &idle("t1"), t(3_000)).unwrap()
         else {
             panic!("expected immediate MarkStuck on turn end without acting");
         };
@@ -161,16 +166,18 @@ mod tests {
             kind: WakeKind::Standby,
             record: first,
             ..
-        } = decide_turn(None, &work, cases.clone(), &idle("t0")).unwrap()
+        } = decide_turn(None, &work, cases.clone(), &idle("t0"), t(1_000)).unwrap()
         else {
             panic!("expected Standby Wake");
         };
+        assert_eq!(first.started_at_ms, Some(1_000));
         let TurnOutcome::RecordOnly { record: second } =
-            decide_turn(Some(&first), &work, cases, &idle("t1")).unwrap()
+            decide_turn(Some(&first), &work, cases, &idle("t1"), t(2_000)).unwrap()
         else {
             panic!("expected RecordOnly for standing seat");
         };
         assert_eq!(second.phase, TurnPhase::Woken);
+        assert_eq!(second.started_at_ms, Some(1_000));
     }
 
     fn fail_wake(prev: Option<&TurnRecord>, work: &SeatWork, err: &str) -> WakeFailure {
@@ -243,23 +250,31 @@ mod tests {
         let work = work_with_debt("d1");
         let cases = vec![String::from("c-000001")];
         let TurnOutcome::Wake { record: first, .. } =
-            decide_turn(None, &work, cases.clone(), &idle("t0")).unwrap()
+            decide_turn(None, &work, cases.clone(), &idle("t0"), t(1_000)).unwrap()
         else {
             panic!("expected Wake");
         };
-        let TurnOutcome::RecordOnly { record: cleared } =
-            decide_turn(Some(&first), &empty_work(), Vec::new(), &idle("t1")).unwrap()
-        else {
+        let TurnOutcome::RecordOnly { record: cleared } = decide_turn(
+            Some(&first),
+            &empty_work(),
+            Vec::new(),
+            &idle("t1"),
+            t(2_000),
+        )
+        .unwrap() else {
             panic!("expected Clear");
         };
         assert_eq!(cleared.phase, TurnPhase::Clear);
-        assert!(matches!(
-            decide_turn(Some(&cleared), &work, cases, &idle("t1")).unwrap(),
-            TurnOutcome::Wake {
-                kind: WakeKind::Work,
-                ..
-            }
-        ));
+        assert_eq!(cleared.started_at_ms, None);
+        let TurnOutcome::Wake {
+            kind: WakeKind::Work,
+            record: again,
+            ..
+        } = decide_turn(Some(&cleared), &work, cases, &idle("t1"), t(3_000)).unwrap()
+        else {
+            panic!("expected Wake after Clear");
+        };
+        assert_eq!(again.started_at_ms, Some(3_000));
     }
 
     #[test]
@@ -270,13 +285,14 @@ mod tests {
         let initial = initial_turn_record(
             &work,
             cases.clone(),
-            String::from("thread-1"),
+            (String::from("thread-1"), String::from("turn:0")),
             digest,
-            String::from("turn:0"),
+            t(5_000),
         )
         .unwrap();
+        assert_eq!(initial.started_at_ms, Some(5_000));
         let TurnOutcome::MarkStuck { record, notice } =
-            decide_turn(Some(&initial), &work, cases, &idle("turn:1")).unwrap()
+            decide_turn(Some(&initial), &work, cases, &idle("turn:1"), t(6_000)).unwrap()
         else {
             panic!("expected immediate MarkStuck");
         };
@@ -304,11 +320,12 @@ mod tests {
             kind: WakeKind::Work,
             record: retried,
             ..
-        } = decide_turn(Some(&first.record), &work, cases, &idle("turn:0")).unwrap()
+        } = decide_turn(Some(&first.record), &work, cases, &idle("turn:0"), t(4_000)).unwrap()
         else {
             panic!("expected retry Wake after WakeFailed");
         };
         assert_eq!(retried.phase, TurnPhase::Woken);
+        assert_eq!(retried.started_at_ms, Some(4_000));
         assert!(retried.reason.is_none());
 
         let stuck = fail_wake(Some(&first.record), &work, "runner unavailable");
@@ -346,15 +363,20 @@ mod tests {
         assert_eq!(first.record.phase, TurnPhase::WakeFailed);
         assert!(first.notice.is_none());
 
-        let TurnOutcome::RecordOnly { record: reset } =
-            decide_turn(Some(&first.record), &work, cases.clone(), &busy("turn:0")).unwrap()
-        else {
+        let TurnOutcome::RecordOnly { record: reset } = decide_turn(
+            Some(&first.record),
+            &work,
+            cases.clone(),
+            &busy("turn:0"),
+            t(1_000),
+        )
+        .unwrap() else {
             panic!("expected RecordOnly Clear on busy pass after WakeFailed");
         };
         assert_eq!(reset.phase, TurnPhase::Clear);
         assert!(reset.reason.is_none());
         assert_eq!(
-            decide_turn(Some(&reset), &work, cases, &busy("turn:0")).unwrap(),
+            decide_turn(Some(&reset), &work, cases, &busy("turn:0"), t(2_000)).unwrap(),
             TurnOutcome::SkipBusy
         );
 
@@ -396,7 +418,14 @@ mod tests {
         .unwrap();
         assert!(first_notice.is_some());
         assert_eq!(
-            decide_turn(Some(&stuck), &work, cases.clone(), &idle("turn:0")).unwrap(),
+            decide_turn(
+                Some(&stuck),
+                &work,
+                cases.clone(),
+                &idle("turn:0"),
+                t(1_000)
+            )
+            .unwrap(),
             TurnOutcome::NoOp
         );
         let WakeFailure {
@@ -419,21 +448,26 @@ mod tests {
         let work = work_with_debt("d1");
         let cases = vec![String::from("c-000001")];
         let TurnOutcome::Wake { record: first, .. } =
-            decide_turn(None, &work, cases.clone(), &idle("t0")).unwrap()
+            decide_turn(None, &work, cases.clone(), &idle("t0"), t(1_000)).unwrap()
         else {
             panic!("expected Wake");
         };
         let TurnOutcome::MarkStuck {
             record: stuck1,
             notice: n1,
-        } = decide_turn(Some(&first), &work, cases.clone(), &idle("t1")).unwrap()
+        } = decide_turn(Some(&first), &work, cases.clone(), &idle("t1"), t(2_000)).unwrap()
         else {
             panic!("expected MarkStuck");
         };
         assert!(n1.is_some());
-        let TurnOutcome::RecordOnly { record: cleared } =
-            decide_turn(Some(&stuck1), &empty_work(), Vec::new(), &idle("t2")).unwrap()
-        else {
+        let TurnOutcome::RecordOnly { record: cleared } = decide_turn(
+            Some(&stuck1),
+            &empty_work(),
+            Vec::new(),
+            &idle("t2"),
+            t(3_000),
+        )
+        .unwrap() else {
             panic!("expected Clear");
         };
         assert_eq!(cleared.phase, TurnPhase::Clear);
@@ -443,14 +477,14 @@ mod tests {
         let TurnOutcome::Wake {
             record: second_wake,
             ..
-        } = decide_turn(Some(&cleared), &work, cases.clone(), &idle("t2")).unwrap()
+        } = decide_turn(Some(&cleared), &work, cases.clone(), &idle("t2"), t(4_000)).unwrap()
         else {
             panic!("expected new Wake after recovery");
         };
         let TurnOutcome::MarkStuck {
             record: stuck2,
             notice: n2,
-        } = decide_turn(Some(&second_wake), &work, cases, &idle("t3")).unwrap()
+        } = decide_turn(Some(&second_wake), &work, cases, &idle("t3"), t(5_000)).unwrap()
         else {
             panic!("expected new MarkStuck episode");
         };
@@ -481,12 +515,71 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stuck.phase, TurnPhase::Stuck);
-        let TurnOutcome::RecordOnly { record } =
-            decide_turn(Some(&stuck), &empty_work(), Vec::new(), &busy("t1")).unwrap()
-        else {
+        let TurnOutcome::RecordOnly { record } = decide_turn(
+            Some(&stuck),
+            &empty_work(),
+            Vec::new(),
+            &busy("t1"),
+            t(1_000),
+        )
+        .unwrap() else {
             panic!("expected Clear while busy");
         };
         assert_eq!(record.phase, TurnPhase::Clear);
+    }
+
+    fn seat_status<'a>(role: &RoleName, seat: &'a str, turn: &'a TurnRecord) -> CaseSeatStatus<'a> {
+        CaseSeatStatus {
+            role: role.clone(),
+            seat,
+            runner_state: RunnerState::Working,
+            turn: Some(turn),
+            last_reply: None,
+        }
+    }
+
+    #[test]
+    fn running_status_uses_earliest_woken_start_and_falls_back_for_legacy_records() {
+        let worker = RoleName::new("worker").unwrap();
+        let act = actionable("worker");
+        let legacy: TurnRecord = serde_json::from_str(
+            r#"{"seat":"s-000001","thread":"t-1","digest":"d1","toldTurn":"turn:0","phase":"woken"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.started_at_ms, None);
+        assert_eq!(
+            classify_case_status(
+                &act,
+                |_| false,
+                &[seat_status(&worker, "s-000001", &legacy)]
+            )
+            .since_ms(),
+            TimestampMs::new(100)
+        );
+        let mut s1 = legacy.clone();
+        s1.started_at_ms = Some(5_000);
+        let mut s2 = legacy;
+        s2.started_at_ms = Some(3_000);
+        let seats = [
+            seat_status(&worker, "s-000001", &s1),
+            seat_status(&worker, "s-000002", &s2),
+        ];
+        assert_eq!(
+            classify_case_status(&act, |_| false, &seats).since_ms(),
+            TimestampMs::new(3_000)
+        );
+        assert_eq!(
+            classify_case_status(
+                &CaseProgress::Idle {
+                    since_ms: TimestampMs::new(777)
+                },
+                |_| false,
+                &[],
+            ),
+            CaseStatus::Idle {
+                since_ms: TimestampMs::new(777)
+            }
+        );
     }
 
     #[test]

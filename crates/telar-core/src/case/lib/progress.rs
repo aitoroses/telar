@@ -80,6 +80,16 @@ pub enum CaseProgress {
         missing: MissingNeed,
         since_ms: TimestampMs,
     },
+    Idle {
+        since_ms: TimestampMs,
+    },
+}
+
+const fn is_idle_missing(missing: &MissingNeed) -> bool {
+    matches!(
+        missing,
+        MissingNeed::Authorization { .. } | MissingNeed::BoundReached { .. } | MissingNeed::NoExit
+    )
 }
 
 struct ProgressCtx<'a> {
@@ -99,6 +109,9 @@ pub(super) fn compute_case_progress(
     (validators, evaluators): Seams<'_>,
 ) -> Option<CaseProgress> {
     let rec = table.cases.get(case_id)?;
+    if rec.snapshot.phase != CasePhase::Open {
+        return None;
+    }
     let debts: Vec<OpenDebt> = compute_case_debts(
         artifacts,
         table,
@@ -124,14 +137,17 @@ pub(super) fn compute_case_progress(
             since_ms: rec.state_entered_at,
         });
     }
-    if rec.snapshot.phase != CasePhase::Open {
-        return None;
-    }
     let missing = waiting_missing_need(artifacts, table, rec, (validators, evaluators));
-    Some(CaseProgress::Waiting {
-        missing,
-        since_ms: rec.state_entered_at,
-    })
+    if is_idle_missing(&missing) {
+        Some(CaseProgress::Idle {
+            since_ms: rec.state_entered_at,
+        })
+    } else {
+        Some(CaseProgress::Waiting {
+            missing,
+            since_ms: rec.state_entered_at,
+        })
+    }
 }
 
 fn unread_case_messages(table: &CaseTable, rec: &CaseRecord) -> Vec<UnreadCaseMessage> {
@@ -185,17 +201,21 @@ fn waiting_missing_need(
         .iter()
         .filter(|s| s.from == rec.snapshot.state)
         .collect();
-    if let Some(missing) = nearest_step_missing(
+    let step_missing = nearest_step_missing(
         artifacts,
         (spec, proto),
         (table, rec),
         &outgoing,
         (validators, evaluators),
-    ) {
-        return missing;
+    );
+    if let Some(missing) = step_missing.as_ref().filter(|m| !is_idle_missing(m)) {
+        return missing.clone();
     }
     if let Some(deadline) = earliest_receipt_deadline(spec, rec) {
         return deadline;
+    }
+    if let Some(missing) = step_missing {
+        return missing;
     }
     if let Some(step) = first_bound_blocked_step(rec, &outgoing) {
         return MissingNeed::BoundReached { step };
@@ -259,7 +279,15 @@ fn nearest_step_missing(
             continue;
         };
         let better = best.as_ref().is_none_or(|cur| {
-            (candidate.ruled_out, candidate.unmet_count) < (cur.ruled_out, cur.unmet_count)
+            (
+                is_idle_missing(&candidate.missing),
+                candidate.ruled_out,
+                candidate.unmet_count,
+            ) < (
+                is_idle_missing(&cur.missing),
+                cur.ruled_out,
+                cur.unmet_count,
+            )
         });
         if better {
             best = Some(candidate);
