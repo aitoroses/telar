@@ -4,11 +4,54 @@ mod tests {
     use crate::support::parse_refusal;
     use assert_cmd::Command;
     use serde_json::Value;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs::{self, OpenOptions};
     use std::path::{Path, PathBuf};
+    use telar_core::protocol::{parse_exact_json, validate_json_schema};
     use telar_core::world::TimestampMs;
     use telar_view::build::iso;
+
+    const CASES_V1_SCHEMA: &str =
+        include_str!("../../../../docs/design/telar.cases.v1.schema.json");
+    const PUBLISHED_V670_CASES_ROW_KEYS: &[&str] = &[
+        "instance",
+        "case",
+        "protocol",
+        "state",
+        "phase",
+        "parent",
+        "depth",
+        "openedAt",
+        "stateSince",
+        "ageMs",
+        "waitingOn",
+        "missing",
+        "gateBroken",
+        "title",
+        "cost",
+        "data",
+    ];
+
+    fn assert_cases_json_matches_v670_contract(doc: &Value) {
+        let schema = parse_exact_json(CASES_V1_SCHEMA).unwrap();
+        let raw = serde_json::to_string(doc).unwrap();
+        let errs = validate_json_schema(&schema, &[], &parse_exact_json(&raw).unwrap());
+        assert!(errs.is_empty(), "{raw}: {errs:?}");
+        let allowed: BTreeSet<&str> = PUBLISHED_V670_CASES_ROW_KEYS.iter().copied().collect();
+        for row in doc["rows"].as_array().unwrap() {
+            assert!(row.get("idle").is_none(), "unexpected idle key in {row}");
+            let rkeys: BTreeSet<&str> = row
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert!(
+                rkeys.is_subset(&allowed),
+                "CasesRow emitted keys outside v6.7.0 contract: {rkeys:?}"
+            );
+        }
+    }
 
     fn refusal_code(cmd: &mut Command) -> String {
         let output = cmd.assert().failure().get_output().clone();
@@ -376,14 +419,12 @@ export const { declare, call } = acme;
             run_json(home.telar().args(["case", "c-000003", "--json"]))["status"]["kind"],
             "idle"
         );
+        assert_cases_json_matches_v670_contract(cases);
         assert_eq!(
             cases_row(cases, "c-000003")["waitingOn"],
             serde_json::json!([])
         );
-        assert_eq!(
-            cases_row(cases, "c-000003")["idle"],
-            serde_json::json!(true)
-        );
+        assert!(cases_row(cases, "c-000003").get("idle").is_none());
         let chat_worker = seat_for_case_role(home, "c-000003", "worker");
         let worker_show = run_json(home.seat(&chat_worker).args(["show", "--json"]));
         assert!(
@@ -403,10 +444,7 @@ export const { declare, call } = acme;
             run_json(home.telar().args(["case", "c-000004", "--json"]))["status"]["kind"],
             "idle"
         );
-        assert_eq!(
-            cases_row(cases, "c-000004")["idle"],
-            serde_json::json!(true)
-        );
+        assert!(cases_row(cases, "c-000004").get("idle").is_none());
         assert_eq!(
             cases_row(cases, "c-000004")["waitingOn"],
             serde_json::json!(["bot"])
@@ -415,9 +453,10 @@ export const { declare, call } = acme;
             home.telar()
                 .args(["cases", "--waiting-on", "bot", "--json"]),
         );
+        assert_cases_json_matches_v670_contract(&filtered_json);
         let filtered_row = cases_row(&filtered_json, "c-000004");
         assert_eq!(filtered_row["waitingOn"], serde_json::json!(["bot"]));
-        assert_eq!(filtered_row["idle"], serde_json::json!(true));
+        assert!(filtered_row.get("idle").is_none());
         let filtered_text = run_stdout(home.telar().args(["cases", "--waiting-on", "bot"]));
         for text in [cases_text, filtered_text.as_str()] {
             assert!(

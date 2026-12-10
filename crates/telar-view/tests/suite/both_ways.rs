@@ -4003,6 +4003,7 @@ mod tests {
             ctext.contains("c-000001  talking · idle · last step 21m ago"),
             "{ctext}"
         );
+        assert_matches_v670_cases_schema(&cdoc);
         let c1_row = cdoc.rows.iter().find(|r| r.case == "c-000001").unwrap();
         assert!(
             c1_row.idle.is_idle() && c1_row.waiting_on.is_empty(),
@@ -4016,6 +4017,42 @@ mod tests {
             idle_text.contains("waiting on   idle · last step 21m ago"),
             "{idle_text}"
         );
+    }
+
+    const PUBLISHED_V670_CASES_ROW_KEYS: &[&str] = &[
+        "instance",
+        "case",
+        "protocol",
+        "state",
+        "phase",
+        "parent",
+        "depth",
+        "openedAt",
+        "stateSince",
+        "ageMs",
+        "waitingOn",
+        "missing",
+        "gateBroken",
+        "title",
+        "cost",
+        "data",
+    ];
+
+    fn assert_matches_v670_cases_schema(doc: &CasesDoc) {
+        let schema = parse_exact_json(CASES_SCHEMA).unwrap();
+        let json_text = render::json(doc).unwrap();
+        let errs = validate_json_schema(&schema, &[], &parse_exact_json(&json_text).unwrap());
+        assert!(errs.is_empty(), "{json_text}: {errs:?}");
+        let allowed: BTreeSet<&str> = PUBLISHED_V670_CASES_ROW_KEYS.iter().copied().collect();
+        let val: Value = serde_json::from_str(&json_text).unwrap();
+        for row in val["rows"].as_array().unwrap() {
+            assert!(row.get("idle").is_none(), "unexpected idle key in {row}");
+            let rkeys = obj_keys(row);
+            assert!(
+                rkeys.is_subset(&allowed),
+                "CasesRow emitted keys outside v6.7.0 contract: {rkeys:?}"
+            );
+        }
     }
 
     fn standing_idle_world() -> (ReplayedWorld, TimestampMs) {
@@ -4070,7 +4107,6 @@ mod tests {
     #[test]
     fn cases_doc_standing_idle_keeps_waiting_on_roles_and_renders_idle_label() {
         let (w, now) = standing_idle_world();
-        let schema = parse_exact_json(CASES_SCHEMA).unwrap();
         let lay = Layout {
             width: None,
             color: Toggle::Off,
@@ -4085,14 +4121,13 @@ mod tests {
             },
         ] {
             let doc = cases_doc_for(&w, now, &filter);
-            let json_text = render::json(&doc).unwrap();
-            let errs = validate_json_schema(&schema, &[], &parse_exact_json(&json_text).unwrap());
-            assert!(errs.is_empty(), "{json_text}: {errs:?}");
+            assert_matches_v670_cases_schema(&doc);
+            assert_eq!(doc.rows.len(), 1);
+            assert!(doc.rows[0].idle.is_idle());
             let val = serde_json::to_value(&doc).unwrap();
-            assert_eq!(val["rows"].as_array().unwrap().len(), 1, "{val}");
             let row = &val["rows"][0];
             assert_eq!(row["case"], json!("c-000001"), "{val}");
-            assert_eq!(row["idle"], json!(true), "{val}");
+            assert!(row.get("idle").is_none(), "{val}");
             assert_eq!(row["waitingOn"], json!(["bot"]), "{val}");
             let rendered = render::cases(&doc, &[], Toggle::Off, &lay).unwrap();
             both_ways_cases(&doc, &rendered, now, None, &[]).unwrap();

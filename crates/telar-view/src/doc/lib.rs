@@ -294,7 +294,6 @@ impl CasesDoc {
         "/rows/*/cost/unknownTurns",
         "/rows/*/cost/sharedTurns",
         "/rows/*/gateBroken",
-        "/rows/*/idle",
         "/folded/*/parent",
         "/overflow/hidden",
         "/wideCommand",
@@ -358,16 +357,6 @@ impl RowIdle {
     pub const fn is_idle(&self) -> bool {
         matches!(self, Self::Idle)
     }
-
-    const fn is_active(&self) -> bool {
-        matches!(self, Self::Active)
-    }
-}
-
-impl Serialize for RowIdle {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bool(self.is_idle())
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -388,7 +377,7 @@ pub struct CasesRow {
     pub missing: Option<String>,
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub gate_broken: bool,
-    #[serde(skip_serializing_if = "RowIdle::is_active")]
+    #[serde(skip)]
     pub idle: RowIdle,
     pub title: String,
     pub cost: CostDoc,
