@@ -4,6 +4,7 @@ use super::context::Context;
 use super::home::{CliEnv, InstallationHome, RegisteredEntry, TRAIL_FILE, Terminal, files_for_dir};
 use super::refusal::cli_refusal;
 use std::io::{self, ErrorKind, Write};
+use std::path::PathBuf;
 use telar_core::case::Refusal;
 use telar_powers::files::{FileWatcher, FilesError, FilesPower};
 use telar_powers::process::ExitCode;
@@ -40,9 +41,46 @@ pub(super) struct WatchFrame {
     pub flow: WatchFlow,
 }
 
+pub trait WatchSource {
+    fn wait_change(&mut self) -> Result<bool, Refusal>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WatchEnv {
+    pub cwd: PathBuf,
+    pub xdg_config: PathBuf,
+    pub xdg_data: PathBuf,
+    pub xdg_state: PathBuf,
+    pub seat: Option<String>,
+}
+
+impl WatchEnv {
+    pub(super) fn into_cli_env(self) -> CliEnv {
+        CliEnv {
+            xdg_config_home: Some(self.xdg_config.to_string_lossy().into_owned()),
+            xdg_data_home: Some(self.xdg_data.to_string_lossy().into_owned()),
+            xdg_state_home: Some(self.xdg_state.to_string_lossy().into_owned()),
+            telar_seat: self.seat,
+            cwd: Some(self.cwd),
+            ..CliEnv::default()
+        }
+    }
+}
+
 pub(super) struct WatchHandle {
     watcher: FileWatcher,
     pending_state: Vec<PendingState>,
+}
+
+impl WatchSource for WatchHandle {
+    fn wait_change(&mut self) -> Result<bool, Refusal> {
+        if self.watcher.recv().is_err() {
+            return Ok(false);
+        }
+        while self.watcher.try_recv().is_some() {}
+        attach_pending_state(self)?;
+        Ok(true)
+    }
 }
 
 struct PendingState {
@@ -210,6 +248,16 @@ pub(super) fn run_loop<O: Write, E: Write>(
     format: Format,
     terminal: &Terminal,
     streams: &mut Streams<'_, O, E>,
+    render: impl FnMut(&mut E) -> io::Result<Result<WatchFrame, Refusal>>,
+) -> io::Result<ExitCode> {
+    run_loop_with(watcher, format, terminal, streams, render)
+}
+
+pub(super) fn run_loop_with<S: WatchSource, O: Write, E: Write>(
+    source: Option<S>,
+    format: Format,
+    terminal: &Terminal,
+    streams: &mut Streams<'_, O, E>,
     mut render: impl FnMut(&mut E) -> io::Result<Result<WatchFrame, Refusal>>,
 ) -> io::Result<ExitCode> {
     let first = match render(streams.err)? {
@@ -222,17 +270,15 @@ pub(super) fn run_loop<O: Write, E: Write>(
     if first.flow == WatchFlow::Done {
         return Ok(ExitCode::SUCCESS);
     }
-    let Some(mut handle) = watcher else {
+    let Some(mut source) = source else {
         return Ok(ExitCode::SUCCESS);
     };
     let mut last_key = first.key;
     loop {
-        if handle.watcher.recv().is_err() {
-            return Ok(ExitCode::SUCCESS);
-        }
-        while handle.watcher.try_recv().is_some() {}
-        if let Err(refusal) = attach_pending_state(&mut handle) {
-            return streams.refused(&refusal);
+        match source.wait_change() {
+            Ok(true) => {}
+            Ok(false) => return Ok(ExitCode::SUCCESS),
+            Err(refusal) => return streams.refused(&refusal),
         }
         let frame = match render(streams.err)? {
             Ok(frame) => frame,

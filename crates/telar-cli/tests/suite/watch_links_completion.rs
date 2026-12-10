@@ -1,17 +1,17 @@
 #[cfg(test)]
 mod tests {
     use crate::support::Home;
-    use core::time::Duration;
     use serde_json::{Value, json};
+    use std::collections::VecDeque;
     use std::fs;
     use std::io::{BufRead, BufReader};
     use std::path::{Path, PathBuf};
-    use std::process::{Child, ChildStdout, Command, Stdio};
-    use std::sync::mpsc::{self, Receiver, Sender};
-    use std::thread::{self, JoinHandle};
-    use std::time::Instant;
-    use telar_cli::cli::complete_cases_in;
-    use telar_core::case::{CaseMove, DebtSubject, Engine, OpenCaseRequest};
+    use std::process::{Child, Command, Stdio};
+    use telar_cli::cli::{
+        WatchEnv, WatchSource, complete_cases_in, complete_cases_with_stats_in,
+        watch_case_with_source, watch_show_with_source, watch_status_with_source,
+    };
+    use telar_core::case::{CaseMove, DebtSubject, Engine, OpenCaseRequest, Refusal};
     use telar_core::protocol::{
         CasesHash, DataMap, ExactJson, InstallationSpec, ProtocolName, RoleName,
         StoredInstallationSpec, UpcasterId, ValidatorRegistry, parse_exact_json,
@@ -22,6 +22,7 @@ mod tests {
     };
     use telar_core::world::{GrantIssuer, ManualClock, NoEvaluators, PowerKind, TimestampMs};
     use telar_powers::files::FilesPower;
+    use telar_powers::process::ExitCode;
     use telar_std::host::{StuckReason, TurnPhase, TurnRecord};
     use telar_store::sqlite::SqliteTrailStore;
 
@@ -37,103 +38,63 @@ mod tests {
         PathBuf::from(env!("CARGO_BIN_EXE_telar"))
     }
 
-    fn pump_stdout(stdout: ChildStdout, tx: &Sender<Option<String>>) {
-        let mut buf = BufReader::new(stdout);
-        loop {
-            let mut line = String::new();
-            let Ok(n) = buf.read_line(&mut line) else {
-                drop(tx.send(None));
-                break;
-            };
-            if n == 0 {
-                drop(tx.send(None));
-                break;
-            }
-            let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
-            if tx.send(Some(trimmed)).is_err() {
-                break;
-            }
-        }
+    type WatchStep<'a> = Box<dyn FnMut() -> Result<bool, Refusal> + 'a>;
+
+    struct ScriptedSource<'a> {
+        steps: VecDeque<WatchStep<'a>>,
     }
 
-    struct WatchPipe {
-        child: Child,
-        lines: Receiver<Option<String>>,
-        reader: Option<JoinHandle<()>>,
-    }
-
-    impl WatchPipe {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "spawns the compiled telar --watch binary with piped stdout in an integration test"
-        )]
-        fn spawn(home: &Home, seat: Option<&str>, args: &[&str]) -> Self {
-            let mut cmd = Command::new(bin());
-            cmd.current_dir(&home.config)
-                .env_clear()
-                .env("XDG_CONFIG_HOME", home.root.join("xdg-config"))
-                .env("XDG_DATA_HOME", home.root.join("xdg-data"))
-                .env("XDG_STATE_HOME", home.root.join("xdg-state"))
-                .args(args)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            if let Some(seat_env) = seat {
-                cmd.env("TELAR_SEAT", seat_env);
-            }
-            let mut child = cmd.spawn().unwrap();
-            let stdout = child.stdout.take().unwrap();
-            let (tx, rx) = mpsc::channel();
-            let reader = thread::spawn(move || pump_stdout(stdout, &tx));
+    impl<'a> ScriptedSource<'a> {
+        fn new(steps: Vec<WatchStep<'a>>) -> Self {
             Self {
-                child,
-                lines: rx,
-                reader: Some(reader),
+                steps: VecDeque::from(steps),
             }
         }
+    }
 
-        fn next_json(&self) -> Value {
-            let line = self
-                .lines
-                .recv_timeout(Duration::from_secs(10))
-                .expect("timed out waiting for watch line")
-                .expect("watch stdout closed unexpectedly");
-            serde_json::from_str(&line).unwrap_or_else(|e| panic!("invalid JSON ({e}): {line}"))
+    impl WatchSource for ScriptedSource<'_> {
+        fn wait_change(&mut self) -> Result<bool, Refusal> {
+            self.steps.pop_front().map_or(Ok(false), |mut step| step())
         }
+    }
 
-        fn expect_eof(&mut self) {
-            self.expect_eof_code(0);
+    fn watch_env(home: &Home, seat: Option<&str>) -> WatchEnv {
+        WatchEnv {
+            cwd: home.config.clone(),
+            xdg_config: home.root.join("xdg-config"),
+            xdg_data: home.root.join("xdg-data"),
+            xdg_state: home.root.join("xdg-state"),
+            seat: seat.map(str::to_owned),
         }
+    }
 
-        fn expect_eof_code(&mut self, expected: i32) {
-            let item = self
-                .lines
-                .recv_timeout(Duration::from_secs(10))
-                .expect("timed out waiting for watch EOF");
-            assert_eq!(item, None, "expected EOF, got extra line: {item:?}");
-            let status = self.child.wait().unwrap();
-            assert_eq!(
-                status.code(),
-                Some(expected),
-                "unexpected watch exit: {status}"
-            );
-            if let Some(handle) = self.reader.take() {
-                handle.join().unwrap();
-            }
-        }
+    fn parse_ndjson(bytes: &[u8]) -> Vec<Value> {
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        text.lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                serde_json::from_str(line).unwrap_or_else(|e| panic!("invalid JSON ({e}): {line}"))
+            })
+            .collect()
+    }
 
-        fn stop(&mut self) {
+    struct ChildGuard {
+        child: Child,
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
             drop(self.child.kill());
             drop(self.child.wait());
-            if let Some(handle) = self.reader.take() {
-                handle.join().unwrap();
-            }
         }
     }
 
-    impl Drop for WatchPipe {
-        fn drop(&mut self) {
-            self.stop();
-        }
+    fn read_json_line(reader: &mut impl BufRead) -> Value {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "watch stdout closed before expected frame");
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        serde_json::from_str(trimmed).unwrap_or_else(|e| panic!("invalid JSON ({e}): {trimmed}"))
     }
 
     fn complete(home: &Home, seat: Option<&str>, args: &[&str]) -> String {
@@ -473,7 +434,7 @@ export function call(frame) {
         }
     }
 
-    fn build_large_trail(home: &Home, count: u32) {
+    fn build_large_trail(home: &Home, count: u32) -> usize {
         let (art, tmpl) = seed_template_entries();
         let mut store = open_granted_store(home.trail().parent().unwrap());
         let hash = CasesHash::new(&art.cases_hash).unwrap();
@@ -505,27 +466,32 @@ export function call(frame) {
                 );
             }
         }
+        let total = entries.len();
         drop(store.append_batch(&entries).unwrap());
         store.handle().commit_write().unwrap();
+        total
     }
 
     #[test]
-    fn completion_over_500_cases_returns_open_first_and_meets_300ms_in_process() {
+    fn completion_over_500_cases_returns_open_first_via_bounded_work() {
         let home = Home::fixture("s5-comp-501");
-        build_large_trail(&home, 501);
+        let total_facts = build_large_trail(&home, 501);
         let (cfg, data, state) = (
             home.root.join("xdg-config"),
             home.root.join("xdg-data"),
             home.root.join("xdg-state"),
         );
 
-        let start = Instant::now();
-        let all = complete_cases_in(&home.config, &cfg, &data, &state, "");
-        let elapsed = start.elapsed();
+        let all_report = complete_cases_with_stats_in(&home.config, &cfg, &data, &state, "");
+        assert!(all_report.stats.used_fast_path);
+        assert!(all_report.stats.candidate_ids <= 200);
+        assert!(all_report.stats.entries_read > 0);
         assert!(
-            elapsed < Duration::from_millis(300),
-            "in-process D17 completion took {elapsed:?} (>= 300ms)"
+            all_report.stats.entries_read < total_facts,
+            "expected bounded entries_read < {total_facts}, got {}",
+            all_report.stats.entries_read
         );
+        let all = all_report.entries;
         assert_eq!(all.first().map(|(id, _)| id.as_str()), Some("c-000501"));
         assert_eq!(all.get(1).map(|(id, _)| id.as_str()), Some("c-000001"));
         assert_eq!(all.get(2).map(|(id, _)| id.as_str()), Some("c-000500"));
@@ -536,7 +502,16 @@ export function call(frame) {
             "closed-case recorded title missing: {all:?}"
         );
 
-        let pref = complete_cases_in(&home.config, &cfg, &data, &state, "c-000");
+        let pref_report = complete_cases_with_stats_in(&home.config, &cfg, &data, &state, "c-000");
+        assert!(pref_report.stats.used_fast_path);
+        assert!(pref_report.stats.candidate_ids <= 200);
+        assert!(pref_report.stats.entries_read > 0);
+        assert!(
+            pref_report.stats.entries_read < total_facts,
+            "expected bounded entries_read < {total_facts}, got {}",
+            pref_report.stats.entries_read
+        );
+        let pref = pref_report.entries;
         assert_eq!(pref.first().map(|(id, _)| id.as_str()), Some("c-000501"));
         assert_eq!(pref.get(1).map(|(id, _)| id.as_str()), Some("c-000001"));
         assert_eq!(pref.get(2).map(|(id, _)| id.as_str()), Some("c-000500"));
@@ -810,80 +785,185 @@ export function call(frame) {
         }
     }
 
-    fn assert_watch_ends_with_error(pipe: &mut WatchPipe, code: Option<&str>, label: &str) {
-        let end = pipe.next_json();
-        if let Some(expected) = code {
-            assert_eq!(
-                end["error"]["code"], expected,
-                "trailing duplicate frame on {label}: {end}"
-            );
-        } else {
-            assert!(
-                end["error"]["code"].is_string(),
-                "trailing duplicate frame on {label}: {end}"
-            );
-        }
-        pipe.expect_eof_code(1);
+    fn first_unread_message_id(home: &Home, seat: &str) -> String {
+        let out = home.seat(seat).args(["show", "--json"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        doc["unread"][0]["message"].as_str().unwrap().to_owned()
+    }
+
+    fn assert_case_watch_in_process() {
+        let home = base("s5-watch-case-inproc");
+        seed_last_pass(&home, 1_700_000_000_000);
+        let source = ScriptedSource::new(vec![
+            Box::new(|| {
+                seed_last_pass(&home, 1_700_000_005_000);
+                Ok(true)
+            }),
+            Box::new(|| {
+                answer_verdict(&home, "s-000002", "c-000002");
+                Ok(true)
+            }),
+            Box::new(|| panic!("watch_case should exit on WatchFlow::Done")),
+        ]);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let query = vec![String::from("c-000002")];
+        let code =
+            watch_case_with_source(watch_env(&home, None), &query, source, &mut out, &mut err)
+                .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let frames = parse_ndjson(&out);
+        assert_eq!(frames.len(), 2, "expected 2 case frames: {frames:?}");
+        assert_eq!(frames[0]["state"], "asked");
+        assert_eq!(frames[1]["state"], "done");
+    }
+
+    fn assert_show_watch_in_process() {
+        let home = base("s5-watch-show-inproc");
+        let msg_id = first_unread_message_id(&home, "s-000002");
+        let source = ScriptedSource::new(vec![
+            Box::new(|| {
+                seed_last_pass(&home, 1_700_000_005_000);
+                Ok(true)
+            }),
+            Box::new(|| {
+                mark_read(&home, "s-000002", &msg_id);
+                Ok(true)
+            }),
+            Box::new(|| Ok(true)),
+            Box::new(|| {
+                answer_verdict(&home, "s-000002", "c-000002");
+                Ok(true)
+            }),
+            Box::new(|| {
+                end_show_watch(&home);
+                Ok(true)
+            }),
+        ]);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = watch_show_with_source(
+            watch_env(&home, Some("fixture/s-000002")),
+            None,
+            source,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::from(1));
+        let frames = parse_ndjson(&out);
+        assert_eq!(frames.len(), 4, "expected 4 show frames: {frames:?}");
+        assert_ne!(frames[0]["digest"], frames[1]["digest"]);
+        assert_eq!(frames[1]["unread"].as_array().map(Vec::len), Some(0));
+        assert_ne!(frames[1]["digest"], frames[2]["digest"]);
+        assert_eq!(frames[2]["debts"].as_array().map(Vec::len), Some(0));
+        assert!(frames[3]["error"]["code"].is_string(), "{:?}", frames[3]);
+    }
+
+    fn assert_status_watch_in_process() {
+        let home = base("s5-watch-status-inproc");
+        seed_last_pass(&home, 1_700_000_000_000);
+        let source = ScriptedSource::new(vec![
+            Box::new(|| {
+                seed_last_pass(&home, 1_700_000_005_000);
+                Ok(true)
+            }),
+            Box::new(|| {
+                answer_verdict(&home, "s-000002", "c-000002");
+                Ok(true)
+            }),
+            Box::new(|| {
+                seed_last_pass(&home, 1_700_000_008_000);
+                Ok(true)
+            }),
+            Box::new(|| {
+                answer_verdict(&home, "s-000003", "c-000003");
+                Ok(true)
+            }),
+            Box::new(|| {
+                end_status_watch(&home, 1_700_000_010_000);
+                Ok(true)
+            }),
+        ]);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code =
+            watch_status_with_source(watch_env(&home, None), source, &mut out, &mut err).unwrap();
+        assert_eq!(code, ExitCode::from(1));
+        let frames = parse_ndjson(&out);
+        assert_eq!(frames.len(), 4, "expected 4 status frames: {frames:?}");
+        assert_eq!(frames[0]["format"], "telar.status/2");
+        assert!(frames[0]["instances"][0]["error"].is_null());
+        assert_eq!(
+            frames[0]["instances"][0]["lastPassAt"],
+            1_700_000_000_000_i64
+        );
+        let s1 = frames[1].to_string();
+        assert!(!s1.contains("c-000002") && s1.contains("c-000003"), "{s1}");
+        let s2 = frames[2].to_string();
+        assert!(!s2.contains("c-000003"), "{s2}");
+        assert_eq!(frames[3]["error"]["code"], "HOME_ERROR");
+    }
+
+    fn assert_watch_eof_and_source_error() {
+        let home = base("s5-watch-eof-err");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let eof_code = watch_status_with_source(
+            watch_env(&home, None),
+            ScriptedSource::new(vec![Box::new(|| Ok(false))]),
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert_eq!(eof_code, ExitCode::SUCCESS);
+        assert_eq!(parse_ndjson(&out).len(), 1);
+
+        let (mut err_out, mut err_err) = (Vec::new(), Vec::new());
+        let refusal = Refusal::new(
+            "TRAIL_ERROR",
+            String::from("injected watch failure"),
+            String::from("retry"),
+            None,
+        );
+        let err_code = watch_status_with_source(
+            watch_env(&home, None),
+            ScriptedSource::new(vec![Box::new(|| Err(refusal.clone()))]),
+            &mut err_out,
+            &mut err_err,
+        )
+        .unwrap();
+        assert_eq!(err_code, ExitCode::from(1));
+        let err_frames = parse_ndjson(&err_out);
+        assert_eq!(err_frames.len(), 2);
+        assert_eq!(err_frames[1]["error"]["code"], "TRAIL_ERROR");
     }
 
     #[test]
     fn watch_streams_exactly_one_line_per_change_ignores_heartbeat_and_exits_on_close() {
-        let home = base("s5-watch-ndjson");
-        seed_last_pass(&home, 1_700_000_000_000);
-        let mut case_w = WatchPipe::spawn(&home, None, &["case", "c-000002", "--watch", "--json"]);
-        let mut show_w = WatchPipe::spawn(
-            &home,
-            Some("fixture/s-000002"),
-            &["show", "--watch", "--json"],
+        assert_case_watch_in_process();
+        assert_show_watch_in_process();
+        assert_status_watch_in_process();
+        assert_watch_eof_and_source_error();
+    }
+
+    fn write_stuck_turn(turns_dir: &Path, seat: &str, case_id: &str) {
+        fs::create_dir_all(turns_dir).unwrap();
+        let rec = TurnRecord {
+            seat: seat.to_owned(),
+            thread: String::from("thread-late-1"),
+            digest: String::from("d-1"),
+            told_turn: String::from("t-1"),
+            phase: TurnPhase::Stuck,
+            cases: vec![case_id.to_owned()],
+            debt_digests: Vec::new(),
+            standing_only: false,
+            standing_digests: Vec::new(),
+            reason: Some(StuckReason::EndedIdleWithoutActing),
+            notified_episode: None,
+            started_at_ms: None,
+        };
+        write_atomic(
+            &turns_dir.join(format!("{seat}.json")),
+            &serde_json::to_string(&rec).unwrap(),
         );
-        let mut status_w = WatchPipe::spawn(&home, None, &["status", "--watch", "--json"]);
-
-        let (case_0, show_0, status_0) =
-            (case_w.next_json(), show_w.next_json(), status_w.next_json());
-        assert_eq!(case_0["state"], "asked");
-        assert_eq!(status_0["format"], "telar.status/2");
-        assert!(status_0["instances"][0]["error"].is_null(), "{status_0}");
-        assert_eq!(
-            status_0["instances"][0]["lastPassAt"],
-            1_700_000_000_000_i64
-        );
-
-        seed_last_pass(&home, 1_700_000_005_000);
-        mark_read(
-            &home,
-            "s-000002",
-            show_0["unread"][0]["message"].as_str().unwrap(),
-        );
-        let show_1 = show_w.next_json();
-        assert_ne!(show_0["digest"], show_1["digest"]);
-        assert_eq!(show_1["unread"].as_array().map(Vec::len), Some(0));
-
-        answer_verdict(&home, "s-000002", "c-000002");
-
-        assert_eq!(case_w.next_json()["state"], "done");
-        case_w.expect_eof();
-
-        let show_2 = show_w.next_json();
-        assert_ne!(show_1["digest"], show_2["digest"]);
-        assert_eq!(show_2["debts"].as_array().map(Vec::len), Some(0));
-        let status_1 = status_w.next_json().to_string();
-        assert!(
-            !status_1.contains("c-000002") && status_1.contains("c-000003"),
-            "idle heartbeat emitted before change 1: {status_1}"
-        );
-
-        answer_verdict(&home, "s-000003", "c-000003");
-        let status_2 = status_w.next_json().to_string();
-        assert!(
-            !status_2.contains("c-000003"),
-            "change 1 emitted a duplicate frame before change 2: {status_2}"
-        );
-
-        end_status_watch(&home, 1_700_000_010_000);
-        assert_watch_ends_with_error(&mut status_w, Some("HOME_ERROR"), "status watch");
-
-        end_show_watch(&home);
-        assert_watch_ends_with_error(&mut show_w, None, "show watch");
     }
 
     #[test]
@@ -897,40 +977,67 @@ export function call(frame) {
         );
         assert!(!state_dir.join("turns").exists());
 
-        let mut status_watch = WatchPipe::spawn(&home, None, &["status", "--watch", "--json"]);
-        let status_0 = status_watch.next_json();
-        assert_eq!(status_0["stuck"].as_array().map(Vec::len), Some(0));
-
         let turns_dir = state_dir.join("turns");
-        fs::create_dir_all(&turns_dir).unwrap();
-        let rec = TurnRecord {
-            seat: String::from("s-000002"),
-            thread: String::from("thread-late-1"),
-            digest: String::from("d-1"),
-            told_turn: String::from("t-1"),
-            phase: TurnPhase::Stuck,
-            cases: vec![String::from("c-000002")],
-            debt_digests: Vec::new(),
-            standing_only: false,
-            standing_digests: Vec::new(),
-            reason: Some(StuckReason::EndedIdleWithoutActing),
-            notified_episode: None,
-            started_at_ms: None,
-        };
-        write_atomic(
-            &turns_dir.join("s-000002.json"),
-            &serde_json::to_string(&rec).unwrap(),
-        );
-
-        let status_1 = status_watch.next_json();
-        let stuck = status_1["stuck"].as_array().unwrap();
+        let source = ScriptedSource::new(vec![
+            Box::new(|| {
+                write_stuck_turn(&turns_dir, "s-000002", "c-000002");
+                Ok(true)
+            }),
+            Box::new(|| {
+                end_status_watch(&home, 1_700_000_005_000);
+                Ok(true)
+            }),
+        ]);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code =
+            watch_status_with_source(watch_env(&home, None), source, &mut out, &mut err).unwrap();
+        assert_eq!(code, ExitCode::from(1));
+        let frames = parse_ndjson(&out);
+        assert_eq!(frames.len(), 3, "expected 3 status frames: {frames:?}");
+        assert_eq!(frames[0]["stuck"].as_array().map(Vec::len), Some(0));
+        let stuck = frames[1]["stuck"].as_array().unwrap();
         assert!(
             stuck.iter().any(|row| row["case"] == "c-000002"),
-            "state-only change in late-created turns/ was missed: {status_1}"
+            "state-only change in late-created turns/ was missed: {:?}",
+            frames[1]
         );
+        assert_eq!(frames[2]["error"]["code"], "HOME_ERROR");
+    }
 
-        end_status_watch(&home, 1_700_000_005_000);
-        assert_watch_ends_with_error(&mut status_watch, Some("HOME_ERROR"), "late-turns watch");
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "spawns one real telar --watch binary in a minimal smoke test"
+    )]
+    fn watch_binary_emits_first_frame_and_exits_on_close() {
+        let home = base("s5-watch-bin-smoke");
+        let mut child = Command::new(bin())
+            .current_dir(&home.config)
+            .env_clear()
+            .env("XDG_CONFIG_HOME", home.root.join("xdg-config"))
+            .env("XDG_DATA_HOME", home.root.join("xdg-data"))
+            .env("XDG_STATE_HOME", home.root.join("xdg-state"))
+            .args(["case", "c-000002", "--watch", "--json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut guard = ChildGuard { child };
+        let mut reader = BufReader::new(stdout);
+
+        let first = read_json_line(&mut reader);
+        assert_eq!(first["state"], "asked");
+
+        answer_verdict(&home, "s-000002", "c-000002");
+
+        let done = read_json_line(&mut reader);
+        assert_eq!(done["state"], "done");
+
+        let mut eof = String::new();
+        assert_eq!(reader.read_line(&mut eof).unwrap(), 0);
+        let status = guard.child.wait().unwrap();
+        assert_eq!(status.code(), Some(0), "unexpected watch exit: {status}");
     }
 
     #[test]

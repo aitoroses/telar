@@ -15,7 +15,8 @@ use super::refusal::cli_refusal;
 use super::seat_identity::is_manual_holder;
 use super::show::{StuckDetail, stranded_map_with_detail};
 use super::watch::{
-    StateWatch, WatchFlow, WatchFrame, WatchMode, WatchTarget, open_watcher, run_loop, status_key,
+    StateWatch, WatchEnv, WatchFlow, WatchFrame, WatchMode, WatchSource, WatchTarget, open_watcher,
+    run_loop, run_loop_with, status_key,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
@@ -201,6 +202,30 @@ fn watch_status<O: Write, E: Write>(
     run_loop(watcher, cmd.format, &cli_env.terminal, streams, |err| {
         render_status_frame(cmd, cli_env, err)
     })
+}
+
+pub fn watch_status_with_source<S: WatchSource, O: Write, E: Write>(
+    env: WatchEnv,
+    source: S,
+    out: &mut O,
+    err: &mut E,
+) -> io::Result<ExitCode> {
+    let cli_env = env.into_cli_env();
+    let cmd = StatusCmd {
+        scope: StatusScope::Single,
+        since_raw: None,
+        check: CheckMode::Normal,
+        watch: WatchMode::Watch,
+        format: Format::Json,
+    };
+    let mut streams = Streams::new(out, err, Format::Json);
+    run_loop_with(
+        Some(source),
+        cmd.format,
+        &cli_env.terminal,
+        &mut streams,
+        |err| render_status_frame(&cmd, &cli_env, err),
+    )
 }
 
 fn render_status_frame<E: Write>(

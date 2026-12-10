@@ -15,7 +15,8 @@ use super::seat_identity::{
     resolve_seat_context,
 };
 use super::watch::{
-    StateWatch, WatchFlow, WatchFrame, WatchMode, WatchTarget, open_watcher, run_loop,
+    StateWatch, WatchEnv, WatchFlow, WatchFrame, WatchMode, WatchSource, WatchTarget, open_watcher,
+    run_loop, run_loop_with,
 };
 use super::{Streams, default_evaluators, default_validators};
 use serde_json::{Map, Value, json};
@@ -136,6 +137,36 @@ fn watch_show_seat<O: Write, E: Write>(
     run_loop(watcher, format, &cli_env.terminal, streams, |err| {
         render_show_frame(context, fields, (mode, format), cli_env, err)
     })
+}
+
+pub fn watch_show_with_source<S: WatchSource, O: Write, E: Write>(
+    env: WatchEnv,
+    seat: Option<&str>,
+    source: S,
+    out: &mut O,
+    err: &mut E,
+) -> io::Result<ExitCode> {
+    let cli_env = env.into_cli_env();
+    let mut streams = Streams::new(out, err, Format::Json);
+    let context = match resolve_seat_context(seat, &cli_env) {
+        Ok(ctx) => ctx,
+        Err(msg) => return streams.failed(&msg),
+    };
+    run_loop_with(
+        Some(source),
+        Format::Json,
+        &cli_env.terminal,
+        &mut streams,
+        |err| {
+            render_show_frame(
+                &context,
+                &[],
+                (ShowMode::Compact, Format::Json),
+                &cli_env,
+                err,
+            )
+        },
+    )
 }
 
 fn render_show_frame<E: Write>(
