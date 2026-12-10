@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.9.0](https://github.com/aitoroses/telar/compare/v6.8.0...v6.9.0) (2026-12-10)
+
+
+### Features
+
+* **core:** support multi-state ended-in and any-ended-in children needs ([#525](https://github.com/aitoroses/telar/issues/525)) ([702623f](https://github.com/aitoroses/telar/commit/702623fc25c9304407b2c94debd4979bb63806e7))
+
 ## [6.8.0](https://github.com/aitoroses/telar/compare/v6.7.0...v6.8.0) (2026-12-10)
 
 
