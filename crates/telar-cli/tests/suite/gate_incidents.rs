@@ -125,6 +125,14 @@ mod tests {
             String::from_utf8(out.get_output().stdout.clone()).unwrap()
         }
 
+        fn read_seat_message(&self, seat: &str, msg_id: &str) {
+            self.telar()
+                .env("TELAR_SEAT", format!("acme/{seat}"))
+                .args(["read", msg_id])
+                .assert()
+                .code(0);
+        }
+
         fn wakes(&self) -> String {
             fs::read_to_string(&self.wake_log).unwrap_or_default()
         }
@@ -304,34 +312,38 @@ mod tests {
         );
     }
 
-    #[test]
-    fn incident_2_pr_title_startup_failure_hands_off_to_named_seat() {
-        let w = GateWorld::new("inc2-startup");
-        w.set_check_script(
-            "#!/bin/sh\ncat >/dev/null\necho 'pr-title.yml startup_failure: workflow never started' >&2\nexit 1\n",
-        );
-        setup_gate_case(&w, "ci.pr-title", script_observer_js(), &["pr-502"]);
+    fn coded_observer_js() -> &'static str {
+        concat!(
+            "({ args }, p) => {\n",
+            "  const out = p.process({ executable: \"__CHECK__\", args: [], stdin: String(args[\"target\"]) });\n",
+            "  if (out.exitCode !== 0) {\n",
+            "    const raw = out.stderr.trim();\n",
+            "    const sep = raw.indexOf(\":\");\n",
+            "    const code = sep > 0 ? raw.slice(0, sep) : \"CHECK_ERROR\";\n",
+            "    const msg = sep > 0 ? raw.slice(sep + 1).trim() : (raw || \"observer exited non-zero\");\n",
+            "    throw new ObserverError(code, msg);\n",
+            "  }\n",
+            "  return JSON.parse(out.stdout);\n",
+            "}",
+        )
+    }
 
+    fn assert_incident_2_pass1_and_pass2(w: &GateWorld) {
         let pass1 = w.host_once();
         assert!(!pass1.contains("STUCK_NOTICE"), "{pass1}");
         assert!(!w.wakes().contains("wake:operator"), "{}", w.wakes());
         let status1 = w.status_json();
         assert_eq!(status1["stuck"], json!([]), "{status1}");
-        assert_eq!(
-            status1["waiting"][0]["case"],
-            json!("c-000001"),
-            "{status1}"
-        );
         assert!(
             status1["waiting"][0]["missing"]
                 .as_str()
                 .unwrap()
-                .contains("(retrying after CHECK_ERROR)"),
+                .contains("(retrying after PROCESS_ERROR)"),
             "{status1}"
         );
         let case1 = w.case_text("c-000001");
         assert!(
-            case1.contains("(retrying after CHECK_ERROR)") && !case1.contains("[gate broken]"),
+            case1.contains("(retrying after PROCESS_ERROR)") && !case1.contains("[gate broken]"),
             "{case1}"
         );
 
@@ -340,17 +352,58 @@ mod tests {
             pass2.contains("STUCK_NOTICE target=role:operator"),
             "{pass2}"
         );
-        assert!(
-            w.wakes().contains("wake:operator:s-000001"),
-            "{}",
-            w.wakes()
-        );
-        assert_operator_received_notice(&w, "c-000001", "ci.pr-title", "CHECK_ERROR");
+        assert_eq!(w.wakes().lines().count(), 1, "{}", w.wakes());
+        assert_operator_received_notice(w, "c-000001", "ci.pr-title", "PROCESS_ERROR");
         let case_out = w.case_text("c-000001");
         assert!(
-            case_out.contains("stuck [gate broken]: gate broken (ci.pr-title"),
+            case_out.contains("stuck [gate broken]: gate broken (ci.pr-title")
+                && case_out.contains("PROCESS_ERROR"),
             "{case_out}"
         );
+    }
+
+    #[test]
+    fn incident_2_pr_title_startup_failure_hands_off_to_named_seat() {
+        let w = GateWorld::new("inc2-startup");
+        w.set_check_script(
+            "#!/bin/sh\ncat >/dev/null\necho 'PROCESS_ERROR: pr-title.yml startup_failure: workflow never started' >&2\nexit 1\n",
+        );
+        setup_gate_case(&w, "ci.pr-title", coded_observer_js(), &["pr-502"]);
+
+        assert_incident_2_pass1_and_pass2(&w);
+        let msg_id = w.seat_show_json("s-000001")["unread"][0]["message"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        w.read_seat_message("s-000001", &msg_id);
+
+        w.set_check_script(
+            "#!/bin/sh\ncat >/dev/null\necho 'NETWORK_ERROR: upstream reset during startup check' >&2\nexit 1\n",
+        );
+        let pass3 = w.host_once();
+        assert!(!pass3.contains("STUCK_NOTICE"), "{pass3}");
+        assert_eq!(w.wakes().lines().count(), 1, "{}", w.wakes());
+        assert_eq!(w.seat_show_json("s-000001")["unread"], json!([]));
+        let case3 = w.case_text("c-000001");
+        assert!(
+            case3.contains("stuck [gate broken]: gate broken (ci.pr-title")
+                && case3.contains("NETWORK_ERROR"),
+            "{case3}"
+        );
+        assert!(
+            w.stuck_notices_raw().contains("NETWORK_ERROR"),
+            "{}",
+            w.stuck_notices_raw()
+        );
+
+        w.set_check_script("#!/bin/sh\ncat >/dev/null\nprintf '{\"ok\":null}'\n");
+        w.host_once();
+        assert!(
+            !w.stuck_notices_raw().contains("gate:c-000001"),
+            "{}",
+            w.stuck_notices_raw()
+        );
+        assert_eq!(w.status_json()["stuck"], json!([]));
     }
 
     #[test]
@@ -857,9 +910,14 @@ mod tests {
         );
     }
 
-    fn build_release_published_installation(runner_bin: &Path, check_bin: &Path) -> String {
+    fn build_release_published_installation(
+        runner_bin: &Path,
+        check_bin: &Path,
+        block_bin: &Path,
+    ) -> String {
         let bin = runner_bin.display();
         let chk = check_bin.display();
+        let blk = block_bin.display();
         format!(
             concat!(
                 "import {{ answer, check, contract, defineClass, defineInstallation, defineObserver, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema }} from \"telar/spec\";\n",
@@ -869,7 +927,10 @@ mod tests {
                 "const relIn = contract(\"rel-in\", {{ version: t.string({{ nonEmpty: true }}) }});\n",
                 "const anySchema: StandardSchema<Record<string, unknown>> = {{ \"~standard\": {{ version: 1, vendor: \"acme\", validate: (v) => ({{ value: (v ?? {{}}) as Record<string, unknown> }}) }} }};\n",
                 "const relObs = defineObserver({{ id: \"acme/observe/release/1\", params: anySchema, observe: ({{ args }}, p) => {{\n",
-                "  const out = p.process({{ executable: \"{chk}\", args: [], stdin: String(args[\"version\"]), timeoutMs: 120 }});\n",
+                "  const out = p.process({{ executable: \"{chk}\", args: [], stdin: String(args[\"version\"]) }});\n",
+                "  if (out.stdout.trim() === \"block\") {{\n",
+                "    p.process({{ executable: \"{blk}\", args: [], timeoutMs: 120 }});\n",
+                "  }}\n",
                 "  return JSON.parse(out.stdout);\n",
                 "}} }});\n",
                 "const runner = defineRunner({{ id: \"acme/runner/stub/1\", options: anySchema,\n",
@@ -885,11 +946,12 @@ mod tests {
                 "] }});\n",
                 "export const acme = defineInstallation({{ name: \"acme\", observers: [relObs], runners: [runner], capabilities: [\"process\"],\n",
                 "  spec: ({{ name }}: {{ readonly name: string }}) => installation({{ name, roles: [operator], classes: [ops], root: release, protocols: [release],\n",
-                "    roster: {{ seating: {{}}, bindings: {{ operator: {{ by: \"all\" }} }}, caps: {{}}, grants: {{ acme: {{ process: [{{ executable: \"{bin}\", argsPrefix: [] }}, {{ executable: \"{chk}\", args: [] }}] }} }} }} }}) }});\n",
+                "    roster: {{ seating: {{}}, bindings: {{ operator: {{ by: \"all\" }} }}, caps: {{}}, grants: {{ acme: {{ process: [{{ executable: \"{bin}\", argsPrefix: [] }}, {{ executable: \"{chk}\", args: [] }}, {{ executable: \"{blk}\", args: [] }}] }} }} }} }}) }});\n",
                 "export const {{ declare, call }} = acme;\n",
             ),
             bin = bin,
             chk = chk,
+            blk = blk,
         )
     }
 
@@ -968,9 +1030,18 @@ mod tests {
     fn setup_release_timeout_world() -> GateWorld {
         let w = GateWorld::new("gate-release-timeout");
         let runner = write_runner_helper(&w);
+        let block_bin = w.bin.join("block-io");
+        let fifo = w.dir.join("block.fifo");
+        write_exec(
+            &block_bin,
+            &format!(
+                "#!/bin/sh\nfifo=\"{}\"\n[ -p \"$fifo\" ] || mkfifo \"$fifo\"\nread _ < \"$fifo\"\n",
+                fifo.display()
+            ),
+        );
         fs::write(
             w.dir.join("installation.ts"),
-            build_release_published_installation(&runner, &w.check_script),
+            build_release_published_installation(&runner, &w.check_script, &block_bin),
         )
         .unwrap();
         w.telar()
@@ -987,7 +1058,7 @@ mod tests {
     fn transient_release_published_timeout_raises_no_stuck_notice_unless_repeated() {
         let w = setup_release_timeout_world();
 
-        w.set_check_script("#!/bin/sh\ncat >/dev/null\nsleep 5\n");
+        w.set_check_script("#!/bin/sh\ncat >/dev/null\nprintf 'block'\n");
         let pass1 = w.host_once();
         assert!(!pass1.contains("STUCK_NOTICE"), "{pass1}");
         assert!(w.wakes().is_empty(), "{}", w.wakes());
@@ -1011,13 +1082,13 @@ mod tests {
             "{clean}"
         );
 
-        w.set_check_script("#!/bin/sh\ncat >/dev/null\nsleep 5\n");
+        w.set_check_script("#!/bin/sh\ncat >/dev/null\nprintf 'block'\n");
         let pass3 = w.host_once();
         assert!(!pass3.contains("STUCK_NOTICE"), "{pass3}");
         assert_transient_timeout_views(&w);
 
         w.set_check_script(
-            "#!/bin/sh\nread ver\nif [ \"$ver\" = \"v6.7.0\" ]; then\n  sleep 5\nfi\nprintf '{\"ok\":null}'\n",
+            "#!/bin/sh\nread ver\nif [ \"$ver\" = \"v6.7.0\" ]; then\n  printf 'block'\nelse\n  printf '{\"ok\":null}'\nfi\n",
         );
         let pass4 = w.host_once();
         assert!(

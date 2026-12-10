@@ -131,7 +131,7 @@ impl GateFault {
     pub(super) fn fingerprint_input(&self) -> String {
         match self {
             Self::Unobservable(u) => format!("unobservable|{}", u.why),
-            Self::Error(e) => format!("error|{}", safe_fault_code(&e.code)),
+            Self::Error(_) => String::from("error"),
         }
     }
 }
@@ -1483,9 +1483,25 @@ mod tests {
 
         let pass2 = ErrorRecord {
             consecutive_failures: 2,
-            ..legacy
+            ..legacy.clone()
         };
         assert!(pass2.is_broken_gate());
+        let proc_fault = GateFault::Error(ErrorRecord {
+            code: String::from("PROCESS_ERROR"),
+            consecutive_failures: 2,
+            ..legacy.clone()
+        });
+        let net_fault = GateFault::Error(ErrorRecord {
+            code: String::from("NETWORK_ERROR"),
+            consecutive_failures: 3,
+            ..legacy
+        });
+        assert_eq!(
+            proc_fault.fingerprint_input(),
+            net_fault.fingerprint_input()
+        );
+        assert_eq!(proc_fault.scoped_reason(), "PROCESS_ERROR");
+        assert_eq!(net_fault.scoped_reason(), "NETWORK_ERROR");
 
         let unobs = BTreeMap::from([(
             String::from("u"),
