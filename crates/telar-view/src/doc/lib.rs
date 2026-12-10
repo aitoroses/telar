@@ -294,6 +294,7 @@ impl CasesDoc {
         "/rows/*/cost/unknownTurns",
         "/rows/*/cost/sharedTurns",
         "/rows/*/gateBroken",
+        "/rows/*/idle",
         "/folded/*/parent",
         "/overflow/hidden",
         "/wideCommand",
@@ -345,6 +346,30 @@ pub struct InstanceCount {
     pub count: usize,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RowIdle {
+    #[default]
+    Active,
+    Idle,
+}
+
+impl RowIdle {
+    #[must_use]
+    pub const fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    const fn is_active(&self) -> bool {
+        matches!(self, Self::Active)
+    }
+}
+
+impl Serialize for RowIdle {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(self.is_idle())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CasesRow {
@@ -363,6 +388,8 @@ pub struct CasesRow {
     pub missing: Option<String>,
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub gate_broken: bool,
+    #[serde(skip_serializing_if = "RowIdle::is_active")]
+    pub idle: RowIdle,
     pub title: String,
     pub cost: CostDoc,
     pub data: BTreeMap<String, Value>,

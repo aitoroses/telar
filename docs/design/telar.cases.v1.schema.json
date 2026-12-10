@@ -91,6 +91,10 @@
             "description": "True when the open case is blocked by an unobservable or errored check.",
             "type": "boolean"
           },
+          "idle": {
+            "description": "True when the open case is idle (no waiting debt, open unread message, active wait, or open receipt deadline, or only standing debts).",
+            "type": "boolean"
+          },
           "title": { "$ref": "#/$defs/nonEmptyString" },
           "cost": {
             "type": "object",

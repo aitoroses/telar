@@ -450,17 +450,21 @@ fn render_empty_waiting(w: &mut Writer<'_>, status_kind: Option<&str>) {
             }
         }
         Some("stuck") => render_stuck_status(w, "waiting on"),
-        Some("idle") => w.row(
-            "waiting on",
-            vec![
-                Span::label("idle"),
-                Span::label("·"),
-                Span::label("last step"),
-                w.value("/stateSince", Style::Dim),
-            ],
-        ),
+        Some("idle") => render_idle_status(w, "waiting on"),
         _ => w.row("waiting on", vec![Span::label("none")]),
     }
+}
+
+fn render_idle_status(w: &mut Writer<'_>, label: &str) {
+    w.row(
+        label,
+        vec![
+            Span::label("idle"),
+            Span::label("·"),
+            Span::label("last step"),
+            w.value("/stateSince", Style::Dim),
+        ],
+    );
 }
 
 fn waiting(w: &mut Writer<'_>) {
@@ -488,8 +492,10 @@ fn waiting(w: &mut Writer<'_>) {
         ];
         w.row("waiting on", spans);
     }
-    if status_kind == Some("stuck") {
-        render_stuck_status(w, "status");
+    match status_kind {
+        Some("stuck") => render_stuck_status(w, "status"),
+        Some("idle") => render_idle_status(w, "status"),
+        _ => {}
     }
 }
 

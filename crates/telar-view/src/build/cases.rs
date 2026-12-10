@@ -2,7 +2,7 @@ use super::lib::{CaseAgeInput, case_age, case_title, cost_map, empty_cost, iso};
 use super::status::format_missing_need_scoped;
 use crate::doc::{
     CasesDoc, CasesRow, CasesScope, CostDoc, FoldedChildren, InstanceCount, OverflowMarker,
-    SkippedInstance,
+    RowIdle, SkippedInstance,
 };
 use crate::layout::Toggle;
 use crate::render::suggest;
@@ -673,7 +673,13 @@ fn case_timings(trail: &[Entry], now: TimestampMs) -> BTreeMap<CaseId, Timing> {
     map
 }
 
-fn row_progress(inst: &InstanceCases<'_>, id: &CaseId) -> (Vec<String>, Option<String>) {
+struct RowProgress {
+    waiting_on: Vec<String>,
+    missing: Option<String>,
+    idle: RowIdle,
+}
+
+fn row_progress(inst: &InstanceCases<'_>, id: &CaseId) -> RowProgress {
     match inst.world.case_progress(id) {
         Some(CaseProgress::Actionable {
             roles,
@@ -681,24 +687,39 @@ fn row_progress(inst: &InstanceCases<'_>, id: &CaseId) -> (Vec<String>, Option<S
             unread_messages,
             ..
         }) => {
-            if unread_messages.is_empty()
+            let waiting_on = roles.iter().map(|r| r.as_str().to_owned()).collect();
+            let standing_only = unread_messages.is_empty()
                 && !debts.is_empty()
-                && debts.iter().all(OpenDebt::is_standing)
-            {
-                (Vec::new(), None)
-            } else {
-                (roles.iter().map(|r| r.as_str().to_owned()).collect(), None)
+                && debts.iter().all(OpenDebt::is_standing);
+            RowProgress {
+                waiting_on,
+                missing: None,
+                idle: if standing_only {
+                    RowIdle::Idle
+                } else {
+                    RowIdle::Active
+                },
             }
         }
-        Some(CaseProgress::Waiting { missing, .. }) => (
-            Vec::new(),
-            Some(format_missing_need_scoped(
+        Some(CaseProgress::Waiting { missing, .. }) => RowProgress {
+            waiting_on: Vec::new(),
+            missing: Some(format_missing_need_scoped(
                 missing,
                 Some(inst.world),
                 inst.visible,
             )),
-        ),
-        Some(CaseProgress::Idle { .. }) | None => (Vec::new(), None),
+            idle: RowIdle::Active,
+        },
+        Some(CaseProgress::Idle { .. }) => RowProgress {
+            waiting_on: Vec::new(),
+            missing: None,
+            idle: RowIdle::Idle,
+        },
+        None => RowProgress {
+            waiting_on: Vec::new(),
+            missing: None,
+            idle: RowIdle::Active,
+        },
     }
 }
 
@@ -719,11 +740,16 @@ fn make_row(
         running_turn_started_at: inst.running_turns.and_then(|m| m.get(snap.id()).copied()),
         now,
     });
-    let (waiting_on, missing) = row_progress(inst, snap.id());
+    let progress = row_progress(inst, snap.id());
     let gate_broken = is_open(snap.phase())
         && inst
             .gate_broken
             .is_some_and(|broken| broken.contains(snap.id()));
+    let idle = if gate_broken {
+        RowIdle::Active
+    } else {
+        progress.idle
+    };
     CasesRow {
         instance: inst.instance.clone(),
         case: snap.id().as_str().to_owned(),
@@ -735,9 +761,10 @@ fn make_row(
         opened_at: iso(opened),
         state_since: iso(age.since_ms),
         age_ms: age.age_ms,
-        waiting_on,
-        missing,
+        waiting_on: progress.waiting_on,
+        missing: progress.missing,
         gate_broken,
+        idle,
         title: case_title(inst.world, snap).0,
         cost,
         data: snap

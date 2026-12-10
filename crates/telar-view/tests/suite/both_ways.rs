@@ -4003,6 +4003,11 @@ mod tests {
             ctext.contains("c-000001  talking · idle · last step 21m ago"),
             "{ctext}"
         );
+        let c1_row = cdoc.rows.iter().find(|r| r.case == "c-000001").unwrap();
+        assert!(
+            c1_row.idle.is_idle() && c1_row.waiting_on.is_empty(),
+            "{c1_row:?}"
+        );
         assert!(ctext.contains("c-000002  building 4m"), "{ctext}");
         assert_all_five_cases_match(&w, now, (&sdoc, &cdoc), turn_start);
         let idle_text = render::plain(&lines(&case(&inputs(&w, "c-000001", now)), now));
@@ -4010,6 +4015,101 @@ mod tests {
         assert!(
             idle_text.contains("waiting on   idle · last step 21m ago"),
             "{idle_text}"
+        );
+    }
+
+    fn standing_idle_world() -> (ReplayedWorld, TimestampMs) {
+        let dir = telar_scratch::scratch("standing-idle-fixture").unwrap();
+        let spec_path = dir.join("spec.json");
+        let scen_path = dir.join("scen.scenario.json");
+        let raw_spec = json!({
+            "format": "telar.spec/1",
+            "name": "standing-idle",
+            "schemas": {
+                "empty": { "kind": "struct", "fields": {} },
+                "note": { "kind": "struct", "fields": { "text": { "schema": { "kind": "string" } } } }
+            },
+            "roles": { "bot": { "view": "all" } },
+            "classes": {},
+            "checks": {},
+            "actions": {},
+            "messages": {},
+            "roster": { "bindings": { "bot": { "by": "all" } }, "seating": {}, "caps": {}, "grants": {} },
+            "root": "stand",
+            "protocols": {
+                "stand": {
+                    "data": "empty", "states": ["open", "done"], "start": "open", "final": ["done"],
+                    "standing": ["open"], "children": [],
+                    "steps": [{ "name": "close", "from": "open", "to": "done",
+                        "needs": [{ "kind": "answer", "roles": ["bot"], "shape": "note" }], "then": [] }]
+                }
+            }
+        });
+        let raw_scen = json!({
+            "format": "telar.scenario/1",
+            "id": "standing/idle",
+            "title": "Standing-only case stays idle while keeping waitingOn roles",
+            "spec": "spec.json",
+            "steps": [{ "input": { "kind": "open", "protocol": "stand", "data": {}, "as": "stand" } }]
+        });
+        fs::write(&spec_path, raw_spec.to_string()).unwrap();
+        fs::write(&scen_path, raw_scen.to_string()).unwrap();
+        write_trail(&scen_path, &dir.join("trail.sqlite"), &[]).unwrap();
+        let kind = PowerKind::Files {
+            root: dir.to_str().unwrap().to_owned(),
+        };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        let files = FilesPower::from_grant(grant).unwrap();
+        let db = files.open_existing_sqlite("trail.sqlite").unwrap();
+        let store = SqliteTrailStore::open_existing_granted(db).unwrap();
+        let world = replay_from_store(&store, &ValidatorRegistry::new()).unwrap();
+        let last = world.entries().last().unwrap().at().as_i64();
+        (world, TimestampMs::new(last.saturating_add(600_000)))
+    }
+
+    #[test]
+    fn cases_doc_standing_idle_keeps_waiting_on_roles_and_renders_idle_label() {
+        let (w, now) = standing_idle_world();
+        let schema = parse_exact_json(CASES_SCHEMA).unwrap();
+        let lay = Layout {
+            width: None,
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        for filter in [
+            CasesFilter::default(),
+            CasesFilter {
+                waiting_on: Some(String::from("bot")),
+                ..CasesFilter::default()
+            },
+        ] {
+            let doc = cases_doc_for(&w, now, &filter);
+            let json_text = render::json(&doc).unwrap();
+            let errs = validate_json_schema(&schema, &[], &parse_exact_json(&json_text).unwrap());
+            assert!(errs.is_empty(), "{json_text}: {errs:?}");
+            let val = serde_json::to_value(&doc).unwrap();
+            assert_eq!(val["rows"].as_array().unwrap().len(), 1, "{val}");
+            let row = &val["rows"][0];
+            assert_eq!(row["case"], json!("c-000001"), "{val}");
+            assert_eq!(row["idle"], json!(true), "{val}");
+            assert_eq!(row["waitingOn"], json!(["bot"]), "{val}");
+            let rendered = render::cases(&doc, &[], Toggle::Off, &lay).unwrap();
+            both_ways_cases(&doc, &rendered, now, None, &[]).unwrap();
+            let text = render::plain(&rendered);
+            assert!(
+                text.contains("c-000001  open · idle · last step 10m ago") && text.contains("bot"),
+                "{text}"
+            );
+        }
+        let one_doc = case(&inputs(&w, "c-000001", now));
+        let one_lines = lines(&one_doc, now);
+        both_ways(&one_doc, &one_lines, now).unwrap();
+        let one_text = render::plain(&one_lines);
+        assert!(
+            one_text.contains("waiting on   bot ")
+                && one_text.contains("status       idle · last step 10m ago"),
+            "{one_text}"
         );
     }
 

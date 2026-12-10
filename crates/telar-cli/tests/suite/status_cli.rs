@@ -380,6 +380,10 @@ export const { declare, call } = acme;
             cases_row(cases, "c-000003")["waitingOn"],
             serde_json::json!([])
         );
+        assert_eq!(
+            cases_row(cases, "c-000003")["idle"],
+            serde_json::json!(true)
+        );
         let chat_worker = seat_for_case_role(home, "c-000003", "worker");
         let worker_show = run_json(home.seat(&chat_worker).args(["show", "--json"]));
         assert!(
@@ -389,12 +393,57 @@ export const { declare, call } = acme;
                 .iter()
                 .any(|s| s["case"] == "c-000003")
         );
+        assert_standing_idle_parity(home, status, cases, &cases_text);
+    }
 
+    fn assert_standing_idle_parity(home: &Home, status: &Value, cases: &Value, cases_text: &str) {
         assert!(group_has(status, "idle", "c-000004"));
         assert!(!group_has(status, "running", "c-000004"));
         assert_eq!(
             run_json(home.telar().args(["case", "c-000004", "--json"]))["status"]["kind"],
             "idle"
+        );
+        assert_eq!(
+            cases_row(cases, "c-000004")["idle"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            cases_row(cases, "c-000004")["waitingOn"],
+            serde_json::json!(["bot"])
+        );
+        let filtered_json = run_json(
+            home.telar()
+                .args(["cases", "--waiting-on", "bot", "--json"]),
+        );
+        let filtered_row = cases_row(&filtered_json, "c-000004");
+        assert_eq!(filtered_row["waitingOn"], serde_json::json!(["bot"]));
+        assert_eq!(filtered_row["idle"], serde_json::json!(true));
+        let filtered_text = run_stdout(home.telar().args(["cases", "--waiting-on", "bot"]));
+        for text in [cases_text, filtered_text.as_str()] {
+            assert!(
+                text.lines().any(|l| l.contains("c-000004")
+                    && l.contains("open · idle · last step ")
+                    && l.contains(" ago")
+                    && l.contains("bot")),
+                "{text}"
+            );
+        }
+        let home_text = run_stdout(&mut home.telar());
+        assert!(
+            home_text.lines().any(|l| l.contains("c-000004")
+                && l.contains("idle · last step ")
+                && l.ends_with(" ago")),
+            "{home_text}"
+        );
+        let one_text = run_stdout(home.telar().args(["case", "c-000004"]));
+        assert!(
+            one_text
+                .lines()
+                .any(|l| l.starts_with("waiting on   bot ") && l.contains("owes note"))
+                && one_text
+                    .lines()
+                    .any(|l| l.starts_with("status       idle · last step ") && l.ends_with(" ago")),
+            "{one_text}"
         );
     }
 

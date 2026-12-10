@@ -453,8 +453,8 @@ fn state_with_age_spans(row: &CasesRow, at: &impl Fn(&str, Style) -> Span) -> Li
     ]
 }
 
-fn is_idle_row(row: &CasesRow) -> bool {
-    row.phase == "open" && row.waiting_on.is_empty() && row.missing.is_none() && !row.gate_broken
+const fn is_idle_row(row: &CasesRow) -> bool {
+    row.idle.is_idle() && !row.gate_broken
 }
 
 fn waiting_on_spans(ctx: &RenderCtx<'_>, i: usize, row: &CasesRow) -> Line {

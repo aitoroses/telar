@@ -240,12 +240,35 @@ fn first_actionable_role(world: &ReplayedWorld, id: &CaseId) -> Option<String> {
     }
 }
 
+fn idle_case_status() -> CaseStatusDoc {
+    CaseStatusDoc {
+        kind: String::from("idle"),
+        roles: Vec::new(),
+        missing: None,
+        role: None,
+        seat: None,
+        thread: None,
+        reason: None,
+        last_reply: None,
+    }
+}
+
 fn default_case_status(
     world: &ReplayedWorld,
     id: &CaseId,
     visible: Option<&BTreeSet<CaseId>>,
 ) -> Option<CaseStatusDoc> {
     match world.case_progress(id)? {
+        CaseProgress::Actionable {
+            debts,
+            unread_messages,
+            ..
+        } if unread_messages.is_empty()
+            && !debts.is_empty()
+            && debts.iter().all(OpenDebt::is_standing) =>
+        {
+            Some(idle_case_status())
+        }
         CaseProgress::Actionable { roles, .. } => Some(CaseStatusDoc {
             kind: String::from("running"),
             roles: roles.iter().map(|r| r.as_str().to_owned()).collect(),
@@ -266,16 +289,7 @@ fn default_case_status(
             reason: missing_need_reason(missing),
             last_reply: None,
         }),
-        CaseProgress::Idle { .. } => Some(CaseStatusDoc {
-            kind: String::from("idle"),
-            roles: Vec::new(),
-            missing: None,
-            role: None,
-            seat: None,
-            thread: None,
-            reason: None,
-            last_reply: None,
-        }),
+        CaseProgress::Idle { .. } => Some(idle_case_status()),
     }
 }
 
