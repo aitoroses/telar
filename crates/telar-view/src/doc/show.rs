@@ -81,6 +81,7 @@ impl ShowDoc {
         "sections",
         "bytes",
         "…",
+        "optional steps",
         "more optional steps:",
         "more stuck cases:",
         "more waiting cases:",

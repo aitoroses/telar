@@ -1,4 +1,4 @@
-use super::status::format_missing_need_scoped;
+use super::status::{format_missing_need_scoped, missing_need_reason};
 use crate::doc::{
     CaseDoc, CaseStatusDoc, Child, CostDoc, Link, NextNeedDoc, NextStepDoc, Repeat, SpecDoc,
     SpecMove, StateTime, StoryDoc, StoryEvent, ViewDoc, Waiting,
@@ -224,7 +224,7 @@ fn default_case_status(
             role: None,
             seat: None,
             thread: None,
-            reason: None,
+            reason: missing_need_reason(missing),
             last_reply: None,
         }),
         CaseProgress::Idle { .. } => Some(CaseStatusDoc {
@@ -423,7 +423,9 @@ fn work_turn_usd(evidence: Option<&WorkEvidence>) -> Option<f64> {
 
 fn finish_cost(turns: usize, unknown_turns: usize, shared_turns: usize, usd_sum: f64) -> CostDoc {
     let known = turns > 0 && unknown_turns == 0;
-    let usd = known.then(|| Number::from_f64(usd_sum)).flatten();
+    let usd = (turns > unknown_turns)
+        .then(|| Number::from_f64(usd_sum))
+        .flatten();
     let mut parts = Vec::new();
     if unknown_turns > 0 {
         parts.push(format!("{unknown_turns} turns without per-turn readings"));
@@ -914,20 +916,25 @@ fn links(entries: &[Entry]) -> Vec<Link> {
     let mut latest = BTreeMap::new();
     for entry in entries {
         if let Fact::CheckObserved {
-            check, evidence, ..
+            check,
+            ok,
+            evidence,
+            ..
         } = entry.fact()
         {
             let refs = evidence.as_ref().map_or_default(|e| e.refs.clone());
-            latest.insert(check.as_str().to_owned(), refs);
+            let result = if *ok { "ok" } else { "fail" };
+            latest.insert(check.as_str().to_owned(), (result, refs));
         }
     }
     (latest.into_iter())
-        .flat_map(|(check, refs)| {
+        .flat_map(|(check, (result, refs))| {
             refs.into_iter().map(move |r| Link {
                 check: check.clone(),
                 kind: r.kind.as_str().to_owned(),
                 id: r.id.map(|id| id.as_str().to_owned()),
                 url: r.url.map(|url| url.as_str().to_owned()),
+                result: Some(result.to_owned()),
             })
         })
         .collect()

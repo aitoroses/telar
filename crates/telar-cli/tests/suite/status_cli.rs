@@ -356,10 +356,13 @@ export const { declare, call } = acme;
         let cases_out = home.telar().args(["cases"]).output().unwrap();
         assert!(cases_out.status.success(), "{cases_out:?}");
         let cases_text = String::from_utf8(cases_out.stdout).unwrap();
+        let expected_cell = expected_wait
+            .strip_prefix("waiting on ")
+            .unwrap_or(expected_wait);
         assert!(
-            cases_text
-                .lines()
-                .any(|line| line.contains("c-000002") && line.contains(expected_wait)),
+            cases_text.lines().any(|line| line.contains("c-000002")
+                && line.contains(expected_cell)
+                && !line.contains("waiting on ")),
             "{cases_text}"
         );
         let c2_case = run_json(home.telar().args(["case", "c-000002", "--json"]));

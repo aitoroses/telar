@@ -6,7 +6,7 @@ use crate::doc::{
 };
 use std::collections::BTreeSet;
 use telar_core::case::{CaseSnapshot, MissingNeed, ReplayedWorld};
-use telar_core::protocol::{CaseId, NonEmptyString, ProtocolName};
+use telar_core::protocol::{CaseId, ProtocolName};
 use telar_core::trail::WaitTarget;
 use telar_core::world::TimestampMs;
 
@@ -106,15 +106,30 @@ pub fn format_missing_need_with<'a>(
     format_missing_need_inner(missing, &lookup, None)
 }
 
+#[must_use]
+pub fn missing_need_reason(missing: &MissingNeed) -> Option<String> {
+    match missing {
+        MissingNeed::CaseWait { reason, .. } => reason.as_ref().map(|r| r.as_str().to_owned()),
+        MissingNeed::CasesEnded { .. }
+        | MissingNeed::Slot { .. }
+        | MissingNeed::Children { .. }
+        | MissingNeed::Check { .. }
+        | MissingNeed::Parent { .. }
+        | MissingNeed::Deadline { .. }
+        | MissingNeed::BoundReached { .. }
+        | MissingNeed::Authorization { .. }
+        | MissingNeed::Message { .. }
+        | MissingNeed::NoExit => None,
+    }
+}
+
 fn format_missing_need_inner<'a>(
     missing: &MissingNeed,
     lookup: &impl Fn(&CaseId) -> Option<&'a CaseSnapshot>,
     visible: Option<&BTreeSet<CaseId>>,
 ) -> String {
     match missing {
-        MissingNeed::CaseWait { targets, reason } => {
-            format_case_wait(targets, reason.as_ref(), lookup, visible)
-        }
+        MissingNeed::CaseWait { targets, .. } => format_case_wait(targets, lookup, visible),
         MissingNeed::CasesEnded { field, pending } => {
             format_cases_ended(field.as_str(), pending, lookup, visible)
         }
@@ -180,7 +195,6 @@ fn join_with_hidden_cases(mut items: Vec<String>, hidden: usize) -> String {
 
 fn format_case_wait<'a>(
     targets: &[WaitTarget],
-    reason: Option<&NonEmptyString>,
     lookup: &impl Fn(&CaseId) -> Option<&'a CaseSnapshot>,
     visible: Option<&BTreeSet<CaseId>>,
 ) -> String {
@@ -199,10 +213,7 @@ fn format_case_wait<'a>(
         }
     }
     let joined = join_with_hidden_cases(list, hidden);
-    reason.map_or_else(
-        || format!("waiting on {joined}"),
-        |r| format!("waiting on {joined}: {r}"),
-    )
+    format!("waiting on {joined}")
 }
 
 fn format_cases_ended<'a>(

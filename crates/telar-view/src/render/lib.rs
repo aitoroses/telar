@@ -182,6 +182,12 @@ pub fn shown(pointer: &str, value: &Value, now: TimestampMs) -> String {
         Value::String(text) if pointer.starts_with("/events/") && pointer.ends_with("/at") => {
             clock_hm(text)
         }
+        Value::String(text)
+            if pointer == "/status/missing"
+                || (pointer.starts_with("/rows/") && pointer.ends_with("/missing")) =>
+        {
+            strip_waiting_prefix(text).to_owned()
+        }
         Value::String(text) => shown_text(text, now),
         Value::Number(_)
             if pointer.ends_with("/durationMs")
@@ -196,6 +202,12 @@ pub fn shown(pointer: &str, value: &Value, now: TimestampMs) -> String {
         Value::Null => String::from("-"),
         Value::Number(_) | Value::Bool(_) | Value::Array(_) | Value::Object(_) => value.to_string(),
     }
+}
+
+fn strip_waiting_prefix(text: &str) -> &str {
+    text.strip_prefix("waiting on ")
+        .or_else(|| text.strip_prefix("waiting for "))
+        .unwrap_or(text)
 }
 
 fn folded_state_key(pointer: &str) -> Option<String> {
@@ -433,6 +445,12 @@ fn waiting(w: &mut Writer<'_>) {
                     .is_some_and(|v| !v.is_null()) =>
             {
                 w.row("waiting on", vec![w.value("/status/missing", Style::Plain)]);
+                if w.doc
+                    .pointer("/status/reason")
+                    .is_some_and(|v| !v.is_null())
+                {
+                    w.row("note", vec![w.value("/status/reason", Style::Dim)]);
+                }
             }
             Some("stuck") => render_stuck_status(w, "waiting on"),
             Some("idle") => w.row("waiting on", vec![Span::label("idle")]),
@@ -525,29 +543,91 @@ pub(super) fn is_http_url(url: &str) -> bool {
 }
 
 fn links(w: &mut Writer<'_>) {
-    for index in 0..w.items("/links") {
-        let at = |field: &str| format!("/links/{index}/{field}");
-        let mut spans = vec![
-            w.value(&at("check"), Style::Plain),
-            w.value(&at("kind"), Style::Plain),
-        ];
-        let has_id = w.doc.pointer(&at("id")).is_some_and(|v| !v.is_null());
-        let target_url = w
-            .doc
-            .pointer(&at("url"))
-            .and_then(Value::as_str)
-            .filter(|u| is_http_url(u))
-            .map(ToOwned::to_owned);
-        if w.links == Toggle::On
-            && let Some(url) = target_url
-        {
-            let mut span = w.value(&at(if has_id { "id" } else { "url" }), Style::Id);
-            span.link = Some(url);
-            spans.push(span);
-        } else {
-            push_plain_link_fields(w, &at, &mut spans);
+    for indices in group_link_indices(w) {
+        let Some(&first) = indices.first() else {
+            continue;
+        };
+        let primary = primary_link_index(w, &indices).unwrap_or(first);
+        let mut spans = vec![w.value(&format!("/links/{primary}/check"), Style::Plain)];
+        if let Some(res_idx) = latest_link_result_index(w, &indices) {
+            spans.push(w.value(&format!("/links/{res_idx}/result"), Style::State));
         }
+        if indices.len() > 1 {
+            spans.extend([
+                Span::label("("),
+                Span {
+                    text: indices.len().to_string(),
+                    style: Style::Dim,
+                    link: None,
+                    source: Some(format!("/links/{primary}")),
+                },
+                Span::label("runs"),
+                Span::label(")"),
+            ]);
+        }
+        push_primary_link(w, primary, &mut spans);
         w.row("links", spans);
+    }
+}
+
+type LinkGroup = (String, Vec<usize>);
+
+fn group_link_indices(w: &Writer<'_>) -> Vec<Vec<usize>> {
+    let mut groups: Vec<LinkGroup> = Vec::new();
+    for index in 0..w.items("/links") {
+        let check = w
+            .doc
+            .pointer(&format!("/links/{index}/check"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if let Some((_, list)) = groups.iter_mut().find(|(c, _)| *c == check) {
+            list.push(index);
+        } else {
+            groups.push((check, vec![index]));
+        }
+    }
+    groups.into_iter().map(|(_, list)| list).collect()
+}
+
+fn primary_link_index(w: &Writer<'_>, indices: &[usize]) -> Option<usize> {
+    indices
+        .iter()
+        .copied()
+        .find(|&idx| {
+            w.doc
+                .pointer(&format!("/links/{idx}/url"))
+                .and_then(Value::as_str)
+                .is_some_and(is_http_url)
+        })
+        .or_else(|| indices.first().copied())
+}
+
+fn latest_link_result_index(w: &Writer<'_>, indices: &[usize]) -> Option<usize> {
+    indices.iter().rev().copied().find(|&idx| {
+        w.doc
+            .pointer(&format!("/links/{idx}/result"))
+            .is_some_and(|v| !v.is_null())
+    })
+}
+
+fn push_primary_link(w: &Writer<'_>, primary: usize, spans: &mut Vec<Span>) {
+    let at = |field: &str| format!("/links/{primary}/{field}");
+    let has_id = w.doc.pointer(&at("id")).is_some_and(|v| !v.is_null());
+    let target_url = w
+        .doc
+        .pointer(&at("url"))
+        .and_then(Value::as_str)
+        .filter(|u| is_http_url(u))
+        .map(ToOwned::to_owned);
+    if w.links == Toggle::On
+        && let Some(url) = target_url
+    {
+        let mut span = w.value(&at(if has_id { "id" } else { "url" }), Style::Id);
+        span.link = Some(url);
+        spans.push(span);
+    } else {
+        push_plain_link_fields(w, &at, spans);
     }
 }
 
@@ -658,13 +738,27 @@ fn next_steps(w: &mut Writer<'_>) {
 }
 
 fn cost(w: &mut Writer<'_>) {
-    let mut spans = if w.doc.pointer("/cost/usd").is_some_and(|v| !v.is_null()) {
-        vec![w.value("/cost/usd", Style::Plain)]
+    let has_usd = w.doc.pointer("/cost/usd").is_some_and(|v| !v.is_null());
+    let known = w.doc.pointer("/cost/known") == Some(&Value::Bool(true));
+    let mut spans = if has_usd {
+        if known {
+            vec![w.value("/cost/usd", Style::Plain)]
+        } else {
+            vec![Span::label("≥"), w.value("/cost/usd", Style::Plain)]
+        }
     } else {
         vec![Span::label("unknown")]
     };
     if w.doc.pointer("/cost/reason").is_some_and(|v| !v.is_null()) {
-        spans.push(w.value("/cost/reason", Style::Dim));
+        if has_usd && !known {
+            spans.extend([
+                Span::label("("),
+                w.value("/cost/reason", Style::Dim),
+                Span::label(")"),
+            ]);
+        } else {
+            spans.push(w.value("/cost/reason", Style::Dim));
+        }
     }
     w.row("cost", spans);
 }
