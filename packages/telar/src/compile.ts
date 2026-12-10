@@ -909,29 +909,31 @@ function lowerNeed(
           fail(`${path}.states`, "children states must not be empty");
         }
         const states: NonEmpty<string> = [first, ...rest];
-        return {
-          kind: "children",
-          condition: need.condition,
+        const common = {
+          kind: "children" as const,
           states,
-          allowEmpty: need.allowEmpty,
           ...(protocol !== undefined ? { protocol } : {}),
           ...(where !== undefined ? { where } : {}),
           ...guideProp(),
         };
+        return need.condition === "any-ended-in"
+          ? { ...common, condition: "any-ended-in", allowEmpty: false }
+          : { ...common, condition: need.condition, allowEmpty: need.allowEmpty };
       }
       if (need.state === undefined) {
         fail(`${path}.state`, "state is required for children condition");
       }
       checkId(need.state, `${path}.state`);
-      return {
-        kind: "children",
-        condition: need.condition,
+      const common = {
+        kind: "children" as const,
         state: need.state,
-        allowEmpty: need.allowEmpty,
         ...(protocol !== undefined ? { protocol } : {}),
         ...(where !== undefined ? { where } : {}),
         ...guideProp(),
       };
+      return need.condition === "any-ended-in"
+        ? { ...common, condition: "any-ended-in", allowEmpty: false }
+        : { ...common, condition: need.condition, allowEmpty: need.allowEmpty };
     }
     case "message-need": {
       const messageKind = registerMessage(ctx, need.message, `${path}.messageKind`);

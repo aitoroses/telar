@@ -468,7 +468,7 @@ struct RawChildrenNeed {
     states: Option<Vec<StateName>>,
     #[serde(rename = "where")]
     filter: Option<RawChildFilter>,
-    allow_empty: Option<bool>,
+    allow_empty: bool,
     #[serde(rename = "guide")]
     _guide: Option<String>,
 }
@@ -1299,29 +1299,19 @@ type RawChildCondInput = (
 );
 
 fn convert_children_need(raw: RawChildrenNeed, npath: &str) -> Result<NeedSpec, SpecProblem> {
-    let allow_empty = match raw.condition {
-        RawChildrenCondition::AnyEndedIn => {
-            if raw.allow_empty == Some(true) {
-                return Err(wire_err(
-                    &format!("{npath}.allowEmpty"),
-                    "allowEmpty cannot be true when children condition is \"any-ended-in\"",
-                ));
-            }
-            false
-        }
-        RawChildrenCondition::Ended
-        | RawChildrenCondition::State
-        | RawChildrenCondition::EndedIn => raw
-            .allow_empty
-            .ok_or_else(|| wire_err(&format!("{npath}.allowEmpty"), "missing allowEmpty"))?,
-    };
+    if matches!(raw.condition, RawChildrenCondition::AnyEndedIn) && raw.allow_empty {
+        return Err(wire_err(
+            &format!("{npath}.allowEmpty"),
+            "allowEmpty cannot be true when children condition is \"any-ended-in\"",
+        ));
+    }
     Ok(NeedSpec::Children {
         protocol: raw.protocol,
         condition: convert_child_cond((raw.condition, raw.state, raw.states), npath)?,
         filter: raw
             .filter
             .map(|f| ChildFilter::new_admitted(f.child_field, f.parent_field)),
-        allow_empty,
+        allow_empty: raw.allow_empty,
     })
 }
 

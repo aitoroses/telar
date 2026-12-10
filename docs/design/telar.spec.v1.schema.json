@@ -855,7 +855,7 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "condition", "state"],
+          "required": ["kind", "condition", "state", "allowEmpty"],
           "properties": {
             "kind": { "const": "children" },
             "protocol": {
@@ -872,7 +872,7 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "condition", "states"],
+          "required": ["kind", "condition", "states", "allowEmpty"],
           "properties": {
             "kind": { "const": "children" },
             "protocol": {

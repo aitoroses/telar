@@ -388,6 +388,16 @@ pub(super) type ChildrenQuery<'a> = (
     bool,
 );
 
+pub(super) fn child_matches_need(
+    parent: &CaseRecord,
+    child: &CaseRecord,
+    protocol: Option<&ProtocolName>,
+    filter: Option<&ChildFilter>,
+) -> bool {
+    protocol.is_none_or(|p| &child.snapshot.protocol == p)
+        && filter.is_none_or(|f| child_matches_filter(parent, child, f))
+}
+
 pub(super) fn children_need_met(
     table: &CaseTable,
     parent: &CaseRecord,
@@ -400,12 +410,7 @@ pub(super) fn children_need_met(
         .iter()
         .filter_map(|cid| table.cases.get(cid))
     {
-        if protocol.is_some_and(|p| &child.snapshot.protocol != p) {
-            continue;
-        }
-        if let Some(f) = filter
-            && !child_matches_filter(parent, child, f)
-        {
+        if !child_matches_need(parent, child, protocol, filter) {
             continue;
         }
         matched = matched.saturating_add(1);
@@ -503,12 +508,7 @@ fn child_blocks_children_need(
             filter,
             allow_empty,
         } => {
-            protocol
-                .as_ref()
-                .is_none_or(|p| &child.snapshot.protocol == p)
-                && filter
-                    .as_ref()
-                    .is_none_or(|f| child_matches_filter(parent, child, f))
+            child_matches_need(parent, child, protocol.as_ref(), filter.as_ref())
                 && match condition {
                     ChildrenCondition::AnyEndedIn(_) => !children_need_met(
                         table,

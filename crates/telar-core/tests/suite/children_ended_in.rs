@@ -165,7 +165,6 @@ mod tests {
             json!({"kind": "children", "protocol": "task", "condition": "ended-in", "state": "done", "allowEmpty": false}),
             json!({"kind": "children", "protocol": "task", "condition": "ended-in", "states": ["done", "dropped"], "allowEmpty": false}),
             json!({"kind": "children", "protocol": "task", "condition": "any-ended-in", "state": "done", "allowEmpty": false}),
-            json!({"kind": "children", "protocol": "task", "condition": "any-ended-in", "state": "done"}),
             json!({"kind": "children", "protocol": "task", "condition": "any-ended-in", "states": ["done", "dropped"], "allowEmpty": false}),
         ] {
             assert!(admit(&build_spec(need, GoMode::Gated, finals)).is_ok());
@@ -182,6 +181,8 @@ mod tests {
             json!({"kind": "children", "protocol": "task", "condition": "ended-in", "allowEmpty": false}),
             json!({"kind": "children", "protocol": "task", "condition": "ended-in", "states": [], "allowEmpty": false}),
             json!({"kind": "children", "protocol": "task", "condition": "ended-in", "states": ["done", "done"], "allowEmpty": false}),
+            json!({"kind": "children", "protocol": "task", "condition": "any-ended-in", "state": "done"}),
+            json!({"kind": "children", "protocol": "task", "condition": "any-ended-in", "states": ["done", "dropped"]}),
             json!({"kind": "children", "protocol": "task", "condition": "any-ended-in", "state": "done", "allowEmpty": true}),
             json!({"kind": "children", "protocol": "task", "condition": "any-ended-in", "states": [], "allowEmpty": false}),
             json!({"kind": "children", "protocol": "task", "condition": "any-ended-in", "states": ["done", "done"], "allowEmpty": false}),
@@ -389,6 +390,44 @@ mod tests {
             w.eng.adopt_spec(v2, None).unwrap();
             let child = w.spawn("r1");
             assert_eq!(w.eng.snapshot(&child).unwrap().spec_version(), &v1_hash);
+        }
+    }
+
+    #[test]
+    fn irrelevant_child_does_not_suppress_parent_debt() {
+        for need in [
+            json!({
+                "kind": "children", "protocol": "task", "condition": "any-ended-in",
+                "state": "done",
+                "where": {"childField": "round", "parentField": "round"},
+                "allowEmpty": false
+            }),
+            json!({
+                "kind": "children", "protocol": "task", "condition": "ended-in",
+                "states": ["done", "dropped"],
+                "where": {"childField": "round", "parentField": "round"},
+                "allowEmpty": false
+            }),
+        ] {
+            let mut w = World::new(need, GoMode::Gated);
+            let waiting = |w: &World| {
+                w.eng
+                    .debts(&w.parent)
+                    .iter()
+                    .find(|d| d.role().as_str() == "lead")
+                    .unwrap()
+                    .is_waiting()
+            };
+            assert!(waiting(&w));
+            let _wrong_round = w.spawn("r0");
+            assert_eq!(w.go_need().1, NeedStatus::Pending);
+            assert!(waiting(&w));
+            let right_round = w.spawn("r1");
+            assert!(!waiting(&w));
+            w.end_child(&right_round, "Done");
+            assert_eq!(w.go_need().1, NeedStatus::Met);
+            assert!(waiting(&w));
+            w.replays();
         }
     }
 }
