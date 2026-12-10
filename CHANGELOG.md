@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.9.1](https://github.com/aitoroses/telar/compare/v6.9.0...v6.9.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **core,view:** treat messages on closed children with open parents as actionable ([#537](https://github.com/aitoroses/telar/issues/537)) ([0878cd3](https://github.com/aitoroses/telar/commit/0878cd3095352bf3d868b4672beb2537e9ea8b51))
+
 ## [6.9.0](https://github.com/aitoroses/telar/compare/v6.8.0...v6.9.0) (2026-12-10)
 
 
