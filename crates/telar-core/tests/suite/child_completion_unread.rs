@@ -11,7 +11,10 @@ mod tests {
 
     type Eng = Engine<MemoryTrailStore, ManualClock>;
 
-    #[expect(clippy::too_many_lines, reason = "protocol spec is unavoidably verbose")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "protocol spec is unavoidably verbose"
+    )]
     fn spec_json() -> Value {
         json!({
             "format": "telar.spec/1",
@@ -166,7 +169,12 @@ mod tests {
         assert_eq!(completion.case_phase, CasePhase::Closed);
         assert_eq!(completion.parent_phase, Some(CasePhase::Open));
         assert!(completion.is_actionable_unread());
-        assert!(seat_is_actionable(&engine.seat_debts(&owner), &messages));
+
+        let debts = engine.seat_debts(&owner);
+        assert!(
+            seat_is_actionable(&debts, &messages),
+            "seat should be actionable when parent is open and child completion message is unread"
+        );
     }
 
     #[test]
@@ -239,6 +247,11 @@ mod tests {
         assert!(completion.is_unread());
         assert_eq!(completion.parent_phase, Some(CasePhase::Closed));
         assert!(!completion.is_actionable_unread());
-        assert!(!seat_is_actionable(&engine.seat_debts(&owner), &messages));
+
+        let debts = engine.seat_debts(&owner);
+        assert!(
+            !seat_is_actionable(&debts, &messages),
+            "seat should not be actionable when both parent and child are closed (preserves PR #513)"
+        );
     }
 }
