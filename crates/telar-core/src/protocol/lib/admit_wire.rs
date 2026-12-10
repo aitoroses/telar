@@ -197,9 +197,12 @@ pub(super) struct RawSpec {
     protocols: BTreeMap<ProtocolName, RawProtocol>,
     #[serde(default)]
     hooks: HooksDecl,
+    #[serde(default)]
     roster: RawRoster,
     #[serde(default, rename = "rules")]
     _rules: IgnoredAny,
+    #[serde(default, rename = "governedBy")]
+    _governed_by: IgnoredAny,
 }
 
 #[derive(Deserialize)]
@@ -517,7 +520,7 @@ enum RawEffect {
     },
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawRoster {
     seating: BTreeMap<RoleName, SeatBinding>,

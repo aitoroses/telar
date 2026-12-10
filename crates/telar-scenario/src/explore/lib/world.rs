@@ -2,12 +2,14 @@ use super::bank::Bank;
 use crate::plugin::{PluginHost, StdioSendGate};
 use crate::runner::RunEvaluators;
 use core::cmp::Ordering;
+use core::fmt;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use telar_core::case::{
-    AnswerNeed, AwaitedCheck, CasePhase, CaseSnapshot, DebtSubject, Engine, EngineError,
-    NeedStatus, OpenDebt, OpenReceipt, ReceiptKind,
+    ActiveWait, AnswerNeed, AwaitedCheck, CaseGateContext, CasePhase, CaseSnapshot, DebtSubject,
+    Engine, EngineError, MessageMove, NeedStatus, OpenDebt, OpenReceipt, ReceiptKind,
+    SeatProjection,
 };
 use telar_core::protocol::{
     ArgValue, CaseField, CaseId, CasesSpec, CheckId, DataMap, ExactJson, NamespacedName, NeedSpec,
@@ -161,14 +163,124 @@ pub(super) const fn is_open(snapshot: &CaseSnapshot) -> bool {
     )
 }
 
-pub(super) fn shown_debts<S: TrailStore, C: Clock>(eng: &Engine<S, C>) -> Vec<(SeatId, OpenDebt)> {
-    let active = eng
-        .seats()
-        .iter()
-        .filter(|(_, rec)| rec.as_active().is_some());
-    let debts =
-        active.flat_map(|(s, _)| eng.seat_answerable(s).into_iter().map(|d| (s.clone(), d)));
-    debts.collect()
+pub trait StrandedSource {
+    fn shown_debts(&self) -> Vec<(SeatId, OpenDebt)>;
+    fn snapshots(&self) -> BTreeMap<CaseId, CaseSnapshot>;
+    fn debt_spent_steps(&self, debt: &OpenDebt) -> Option<Vec<StepName>>;
+    fn open_receipts(&self) -> Vec<OpenReceipt>;
+    fn message_moves(&self, cid: &CaseId) -> Vec<MessageMove>;
+    fn case_awaited_checks(&self, cid: &CaseId) -> Vec<AwaitedCheck>;
+    fn awaited_cases(&self, cid: &CaseId) -> BTreeSet<CaseId>;
+    fn case_check_outcome(&self, cid: &CaseId, check: &CheckId, args: &DataMap) -> Option<bool>;
+    fn case_gate_context(&self, cid: &CaseId) -> CaseGateContext<'_>;
+}
+
+impl<S: TrailStore, C: Clock> StrandedSource for Engine<S, C> {
+    fn shown_debts(&self) -> Vec<(SeatId, OpenDebt)> {
+        self.seats()
+            .iter()
+            .filter(|(_, r)| r.as_active().is_some())
+            .flat_map(|(s, _)| self.seat_answerable(s).into_iter().map(|d| (s.clone(), d)))
+            .collect()
+    }
+    fn snapshots(&self) -> BTreeMap<CaseId, CaseSnapshot> {
+        Self::snapshots(self)
+    }
+    fn debt_spent_steps(&self, debt: &OpenDebt) -> Option<Vec<StepName>> {
+        Self::debt_spent_steps(self, debt)
+    }
+    fn open_receipts(&self) -> Vec<OpenReceipt> {
+        Self::open_receipts(self)
+    }
+    fn message_moves(&self, cid: &CaseId) -> Vec<MessageMove> {
+        Self::message_moves(self, cid)
+    }
+    fn case_awaited_checks(&self, cid: &CaseId) -> Vec<AwaitedCheck> {
+        Self::case_awaited_checks(self, cid)
+    }
+    fn awaited_cases(&self, cid: &CaseId) -> BTreeSet<CaseId> {
+        Self::awaited_cases(self, cid)
+    }
+    fn case_check_outcome(&self, cid: &CaseId, check: &CheckId, args: &DataMap) -> Option<bool> {
+        Self::case_check_outcome(self, cid, check, args)
+    }
+    fn case_gate_context(&self, cid: &CaseId) -> CaseGateContext<'_> {
+        (
+            Self::active_wait(self, cid),
+            Self::spec_for_case(self, cid),
+            Self::next_steps(self, cid),
+        )
+    }
+}
+
+pub struct ProjectedStranded<'a> {
+    projection: &'a SeatProjection,
+    validators: &'a ValidatorRegistry,
+    evaluators: RefCell<&'a mut dyn CheckEvaluator>,
+}
+
+impl fmt::Debug for ProjectedStranded<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProjectedStranded").finish_non_exhaustive()
+    }
+}
+
+impl<'a> ProjectedStranded<'a> {
+    #[must_use]
+    pub fn new(
+        projection: &'a SeatProjection,
+        validators: &'a ValidatorRegistry,
+        evaluators: &'a mut dyn CheckEvaluator,
+    ) -> Self {
+        Self {
+            projection,
+            validators,
+            evaluators: RefCell::new(evaluators),
+        }
+    }
+}
+
+impl StrandedSource for ProjectedStranded<'_> {
+    fn shown_debts(&self) -> Vec<(SeatId, OpenDebt)> {
+        let mut e = self.evaluators.borrow_mut();
+        self.projection.shown_debts((self.validators, &mut **e))
+    }
+    fn snapshots(&self) -> BTreeMap<CaseId, CaseSnapshot> {
+        self.projection.snapshots()
+    }
+    fn debt_spent_steps(&self, debt: &OpenDebt) -> Option<Vec<StepName>> {
+        self.projection.debt_spent_steps(debt)
+    }
+    fn open_receipts(&self) -> Vec<OpenReceipt> {
+        self.projection.open_receipts()
+    }
+    fn message_moves(&self, cid: &CaseId) -> Vec<MessageMove> {
+        let mut e = self.evaluators.borrow_mut();
+        self.projection
+            .message_moves(cid, (self.validators, &mut **e))
+    }
+    fn case_awaited_checks(&self, cid: &CaseId) -> Vec<AwaitedCheck> {
+        let mut e = self.evaluators.borrow_mut();
+        self.projection
+            .case_awaited_checks(cid, (self.validators, &mut **e))
+    }
+    fn awaited_cases(&self, cid: &CaseId) -> BTreeSet<CaseId> {
+        let mut e = self.evaluators.borrow_mut();
+        self.projection
+            .awaited_cases(cid, (self.validators, &mut **e))
+    }
+    fn case_check_outcome(&self, cid: &CaseId, check: &CheckId, args: &DataMap) -> Option<bool> {
+        self.projection.case_check_outcome(cid, check, args)
+    }
+    fn case_gate_context(&self, cid: &CaseId) -> CaseGateContext<'_> {
+        let mut e = self.evaluators.borrow_mut();
+        self.projection
+            .case_gate_context(cid, (self.validators, &mut **e))
+    }
+}
+
+pub(super) fn shown_debts<T: StrandedSource>(eng: &T) -> Vec<(SeatId, OpenDebt)> {
+    eng.shown_debts()
 }
 
 pub(super) fn actions(
@@ -265,14 +377,14 @@ type Awaiting<'a> = BTreeMap<&'a CaseId, BTreeSet<CaseId>>;
 
 pub type SpentSteps = BTreeSet<(StepName, RoleName)>;
 
-pub fn stranded_cases<S: TrailStore, C: Clock>(
-    engine: &Engine<S, C>,
+pub fn stranded_cases<T: StrandedSource>(
+    engine: &T,
     unobservable: impl Fn(&AwaitedCheck) -> bool,
 ) -> Vec<(CaseSnapshot, SpentSteps)> {
-    let broken: BTreeSet<CaseId> = engine
-        .snapshots()
+    let snaps = engine.snapshots();
+    let broken: BTreeSet<CaseId> = snaps
         .values()
-        .filter(|s| is_open(s) && case_has_broken_gate(engine, s.id(), &unobservable))
+        .filter(|s| is_open(s) && case_has_broken_gate(engine, s, &unobservable))
         .map(|s| s.id().clone())
         .collect();
     let mut shown = Vec::new();
@@ -298,16 +410,18 @@ pub fn stranded_cases<S: TrailStore, C: Clock>(
         .collect()
 }
 
-pub(super) fn stranded<S: TrailStore, C: Clock>(
-    (eng, shown): (&Engine<S, C>, &Shown),
+pub(super) fn stranded<T: StrandedSource>(
+    (eng, shown): (&T, &Shown),
     unobservable: impl Fn(&AwaitedCheck) -> bool,
 ) -> Vec<CaseSnapshot> {
     let snapshots = eng.snapshots();
     let receipts = eng.open_receipts();
     let open: Vec<&CaseSnapshot> = snapshots.values().filter(|s| is_open(s)).collect();
     let ids = || open.iter().map(|s| s.id());
-    let broken: BTreeSet<&CaseId> = ids()
-        .filter(|id| case_has_broken_gate(eng, id, &unobservable))
+    let broken: BTreeSet<&CaseId> = open
+        .iter()
+        .filter(|s| case_has_broken_gate(eng, s, &unobservable))
+        .map(|s| s.id())
         .collect();
     let held = receipts.iter().filter(|r| {
         r.deadline_at().is_some()
@@ -379,8 +493,8 @@ enum BranchState {
 
 type CheckRef<'a> = (&'a CheckId, &'a BTreeMap<String, ArgValue>, bool);
 
-fn check_branch_state<S: TrailStore, C: Clock>(
-    eng: &Engine<S, C>,
+fn check_branch_state<T: StrandedSource>(
+    eng: &T,
     (case_id, data): (&CaseId, &DataMap),
     (check, args, expect): CheckRef<'_>,
     awaited: &[AwaitedCheck],
@@ -409,8 +523,8 @@ fn check_branch_state<S: TrailStore, C: Clock>(
     }
 }
 
-fn need_branch_state<S: TrailStore, C: Clock>(
-    eng: &Engine<S, C>,
+fn need_branch_state<T: StrandedSource>(
+    eng: &T,
     need: &NeedSpec,
     case_data @ (case_id, data): (&CaseId, &DataMap),
     awaited: &[AwaitedCheck],
@@ -452,13 +566,12 @@ fn need_branch_state<S: TrailStore, C: Clock>(
     }
 }
 
-fn active_wait_broken<S: TrailStore, C: Clock>(
-    eng: &Engine<S, C>,
-    case_id: &CaseId,
+fn active_wait_broken(
+    wait: Option<&ActiveWait>,
     awaited: &[AwaitedCheck],
     fault: &impl Fn(&AwaitedCheck) -> bool,
 ) -> bool {
-    let Some(wait) = eng.active_wait(case_id) else {
+    let Some(wait) = wait else {
         return false;
     };
     wait.targets.iter().any(|target| match target {
@@ -467,28 +580,24 @@ fn active_wait_broken<S: TrailStore, C: Clock>(
     })
 }
 
-fn case_has_broken_gate<S: TrailStore, C: Clock>(
-    eng: &Engine<S, C>,
-    case_id: &CaseId,
+fn case_has_broken_gate<T: StrandedSource>(
+    eng: &T,
+    snap: &CaseSnapshot,
     fault: &impl Fn(&AwaitedCheck) -> bool,
 ) -> bool {
+    let case_id = snap.id();
     let awaited = eng.case_awaited_checks(case_id);
     if !awaited.iter().any(fault) {
         return false;
     }
-    if active_wait_broken(eng, case_id, &awaited, fault) {
+    let (wait, spec, next_steps) = eng.case_gate_context(case_id);
+    if active_wait_broken(wait, &awaited, fault) {
         return true;
     }
-    let Some(snap) = eng.snapshot(case_id) else {
+    let Some(proto) = spec.and_then(|s| s.protocols().get(snap.protocol())) else {
         return false;
     };
-    let Some(proto) = eng
-        .spec_for_case(case_id)
-        .and_then(|spec| spec.protocols().get(snap.protocol()))
-    else {
-        return false;
-    };
-    eng.next_steps(case_id).iter().any(|ns| {
+    next_steps.iter().any(|ns| {
         let ruled_out = ns.blocked_by_bound
             || ns
                 .needs

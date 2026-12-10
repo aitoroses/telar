@@ -105,6 +105,9 @@ pub fn validate_json_schema_with_patterns(
         externals: external_refs,
         extra_patterns,
     };
+    if matches_node(ctx, root_schema, value) {
+        return Vec::new();
+    }
     let mut errors = Vec::new();
     check_node(ctx, root_schema, value, "", &mut errors);
     errors
@@ -487,6 +490,103 @@ fn check_one_of(
     if let Some((_, best_errs)) = results.into_iter().find(|(idx, _)| *idx == chosen) {
         errors.extend(best_errs);
     }
+}
+
+fn matches_node(ctx: SchemaCtx<'_>, schema: &ExactJson, value: &ExactJson) -> bool {
+    let Some(s) = schema.as_object() else {
+        return true;
+    };
+    if let Some(r) = s.get("$ref").and_then(ExactJson::as_str) {
+        return resolve_ref(ctx, r).is_some_and(|(n, t)| matches_node(n, t, value));
+    }
+    let ty_ok = match s.get("type") {
+        Some(ExactJson::String(e)) => matches_type(value, e),
+        Some(ExactJson::Array(a)) => a
+            .iter()
+            .filter_map(ExactJson::as_str)
+            .any(|e| matches_type(value, e)),
+        Some(
+            ExactJson::Null | ExactJson::Bool(_) | ExactJson::Number(_) | ExactJson::Object(_),
+        )
+        | None => true,
+    };
+    if !ty_ok
+        || s.get("const").is_some_and(|c| !exact_json_eq(value, c))
+        || s.get("enum")
+            .and_then(ExactJson::as_array)
+            .is_some_and(|a| !a.iter().any(|c| exact_json_eq(value, c)))
+    {
+        return false;
+    }
+    let kind_ok = match value {
+        ExactJson::String(v) => {
+            schema_usize(s, "minLength").is_none_or(|m| v.chars().count() >= m)
+                && s.get("pattern")
+                    .and_then(ExactJson::as_str)
+                    .is_none_or(|p| matches_known_pattern(ctx, p, v))
+        }
+        ExactJson::Number(n) => {
+            let num = |k| s.get(k).and_then(ExactJson::as_number);
+            num("minimum").is_none_or(|m| cmp_exact_number(n, m) != Ordering::Less)
+                && num("exclusiveMinimum")
+                    .is_none_or(|m| cmp_exact_number(n, m) == Ordering::Greater)
+                && num("maximum").is_none_or(|m| cmp_exact_number(n, m) != Ordering::Greater)
+        }
+        ExactJson::Array(xs) => matches_array(ctx, s, xs),
+        ExactJson::Object(map) => matches_object(ctx, s, map),
+        ExactJson::Null | ExactJson::Bool(_) => true,
+    };
+    kind_ok
+        && s.get("oneOf")
+            .and_then(ExactJson::as_array)
+            .is_none_or(|bs| bs.iter().filter(|b| matches_node(ctx, b, value)).count() == 1)
+}
+
+fn matches_array(ctx: SchemaCtx<'_>, s: &BTreeMap<String, ExactJson>, xs: &[ExactJson]) -> bool {
+    let dup = |i, x| {
+        xs.get(..i)
+            .is_some_and(|p| p.iter().any(|y| exact_json_eq(y, x)))
+    };
+    schema_usize(s, "minItems").is_none_or(|m| xs.len() >= m)
+        && schema_usize(s, "maxItems").is_none_or(|m| xs.len() <= m)
+        && (s.get("uniqueItems").and_then(ExactJson::as_bool) != Some(true)
+            || !xs.iter().enumerate().any(|(i, x)| dup(i, x)))
+        && s.get("items")
+            .is_none_or(|it| xs.iter().all(|x| matches_node(ctx, it, x)))
+}
+
+fn matches_object(
+    ctx: SchemaCtx<'_>,
+    s: &BTreeMap<String, ExactJson>,
+    map: &BTreeMap<String, ExactJson>,
+) -> bool {
+    let has_req = |r: &[ExactJson]| {
+        r.iter()
+            .filter_map(ExactJson::as_str)
+            .all(|k| map.contains_key(k))
+    };
+    if schema_usize(s, "minProperties").is_some_and(|m| map.len() < m)
+        || s.get("required")
+            .and_then(ExactJson::as_array)
+            .is_some_and(|r| !has_req(r))
+    {
+        return false;
+    }
+    let props = s.get("properties").and_then(ExactJson::as_object);
+    let (pnames, addl) = (s.get("propertyNames"), s.get("additionalProperties"));
+    map.iter().all(|(k, v)| {
+        let name_ok = pnames.is_none_or(|ns| matches_node(ctx, ns, &ExactJson::String(k.clone())));
+        let val_ok = props.and_then(|p| p.get(k)).map_or_else(
+            || {
+                !matches!(addl, Some(ExactJson::Bool(false)))
+                    && addl
+                        .filter(|a| a.as_object().is_some())
+                        .is_none_or(|a| matches_node(ctx, a, v))
+            },
+            |ps| matches_node(ctx, ps, v),
+        );
+        name_ok && val_ok
+    })
 }
 
 fn pick_best_branch(

@@ -14,15 +14,14 @@ type CaseScan = (Vec<StoredEntry>, BTreeSet<String>, BTreeSet<String>);
 
 const META_WHERE: &str = "seq IN (SELECT seq FROM facts WHERE kind = 'role-availability-changed' UNION ALL SELECT MAX(seq) FROM facts WHERE kind = 'spec-adopted' UNION ALL SELECT MAX(seq) FROM facts WHERE kind = 'rules-adopted' UNION ALL SELECT r.seq FROM facts r WHERE r.kind = 'action-requested' AND NOT EXISTS (SELECT 1 FROM facts c WHERE c.kind = 'action-completed' AND c.case_id = r.case_id AND json_extract(c.payload, '$.request') = r.id)) ORDER BY seq ASC";
 const HEAD_SQL: &str = "SELECT (SELECT id FROM facts ORDER BY seq ASC LIMIT 1), MAX(seq), (SELECT id FROM facts ORDER BY seq DESC LIMIT 1) FROM facts";
-const OPEN_SQL: &str = "SELECT case_id FROM facts WHERE kind = 'case-opened' EXCEPT SELECT case_id FROM facts WHERE kind IN ('case-closed', 'case-cancelled')";
-const UNREAD_SQL: &str = "SELECT DISTINCT d.case_id FROM facts d WHERE d.kind = 'message-delivered' AND d.case_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM facts r WHERE r.kind = 'message-read' AND r.case_id = d.case_id AND json_extract(r.payload, '$.message') = json_extract(d.payload, '$.message') AND json_extract(r.payload, '$.seat_id') = json_extract(d.payload, '$.seat_id'))";
-const UNREAD_SEAT: &str = "SELECT DISTINCT d.case_id FROM facts d WHERE d.kind = 'message-delivered' AND d.case_id IS NOT NULL AND json_extract(d.payload, '$.seat_id') = ?1 AND NOT EXISTS (SELECT 1 FROM facts r WHERE r.kind = 'message-read' AND r.case_id = d.case_id AND json_extract(r.payload, '$.message') = json_extract(d.payload, '$.message') AND json_extract(r.payload, '$.seat_id') = ?1)";
-const ACK_KINDS: &str = "SELECT DISTINCT j.key FROM spec_artifacts, json_each(canonical_json, '$.messages') j WHERE json_extract(j.value, '$.ack.kind') = 'answer' UNION SELECT DISTINCT a.key FROM spec_artifacts, json_each(canonical_json, '$.protocols') p, json_each(COALESCE(json_extract(p.value, '$.acks'), '{}')) a WHERE json_extract(a.value, '$.kind') = 'answer'";
-const ACK_SQL: &str = "SELECT DISTINCT m.case_id FROM facts m WHERE m.kind = 'message-recorded' AND m.case_id IS NOT NULL AND json_extract(m.payload, '$.message_kind') IN ({}) AND NOT EXISTS (SELECT 1 FROM facts a WHERE a.kind = 'message-acked' AND a.case_id = m.case_id AND json_extract(a.payload, '$.message') = m.id)";
-const ACTIVE_SEATS: &str = "seq IN (SELECT MAX(seq) FROM facts WHERE kind = 'seat-bound' GROUP BY json_extract(payload, '$.seat_id')) AND json_extract(payload, '$.seat_id') NOT IN (SELECT json_extract(payload, '$.seat_id') FROM facts WHERE kind = 'seat-closed') ORDER BY seq ASC";
+const OPEN_SQL: &str = "SELECT case_id FROM facts WHERE case_id IS NOT NULL GROUP BY case_id HAVING SUM(kind = 'case-opened') > 0 AND SUM(kind IN ('case-closed', 'case-cancelled')) = 0";
+const UNACKED_MSGS: &str = "SELECT DISTINCT m.case_id, json_extract(m.payload, '$.message_kind') FROM facts m WHERE m.kind = 'message-recorded' AND m.case_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM facts a WHERE a.kind = 'message-acked' AND a.case_id = m.case_id AND json_extract(a.payload, '$.message') = m.id)";
+const SPEC_JSONS: &str = "SELECT canonical_json FROM spec_artifacts";
+const ACK_KINDS: &str = "SELECT DISTINCT j.key FROM spec_artifacts, json_each(canonical_json, '$.messages') j WHERE canonical_json LIKE '%\"kind\":\"answer\"%' AND json_extract(j.value, '$.ack.kind') = 'answer' UNION SELECT DISTINCT a.key FROM spec_artifacts, json_each(canonical_json, '$.protocols') p, json_each(COALESCE(json_extract(p.value, '$.acks'), '{}')) a WHERE canonical_json LIKE '%\"kind\":\"answer\"%' AND json_extract(a.value, '$.kind') = 'answer'";
+const ACTIVE_SEATS: &str = "seq IN (SELECT MAX(seq) FROM facts WHERE kind = 'seat-bound' AND json_extract(payload, '$.seat_id') NOT IN (SELECT json_extract(payload, '$.seat_id') FROM facts WHERE kind = 'seat-closed') GROUP BY json_extract(payload, '$.seat_id')) ORDER BY seq ASC";
 const PARENT_SQL: &str = "SELECT DISTINCT json_extract(payload, '$.parent') FROM facts WHERE kind = 'case-opened' AND case_id IN ({})";
 const KIDS_SQL: &str = "SELECT DISTINCT case_id FROM facts WHERE kind = 'case-opened' AND json_extract(payload, '$.parent') IN ({})";
-const SUMMARY_WHERE: &str = "case_id IN ({}) AND kind IN ('case-opened', 'case-data-recorded', 'case-moved', 'case-closed', 'case-cancelled') ORDER BY seq ASC";
+const SUMMARY_WHERE: &str = "case_id IN ({}) AND kind IN ('case-opened', 'case-moved', 'case-closed', 'case-cancelled') ORDER BY seq ASC";
 const LAST_STEPS: &str = "seq IN (SELECT MAX(seq) FROM facts WHERE kind = 'step-taken' AND case_id IN ({}) GROUP BY case_id)";
 const SPEC_SQL: &str = "SELECT cases_hash, canonical_json, stored_at_ms FROM spec_artifacts WHERE cases_hash IN ({}) ORDER BY cases_hash ASC";
 const LEAST_SPEC: &str = "SELECT cases_hash FROM spec_artifacts ORDER BY cases_hash ASC LIMIT 1";
@@ -133,7 +132,7 @@ impl Reader<'_> {
         target: Option<&str>,
         bound: &mut BTreeSet<String>,
     ) -> Result<TargetCase, StoreError> {
-        let mut ct = None;
+        let (mut ct, mut seen_all, mut seen_fields) = (None, false, BTreeSet::new());
         for ent in rows.iter().filter(|e| e.kind == "seat-bound") {
             let Some((obj, b)) = ent
                 .payload
@@ -149,10 +148,12 @@ impl Reader<'_> {
                     .then(|| target.and_then(|_| obj.get("role")?.as_str()))
                     .flatten();
                 ct = role.map(|r| (r.to_owned(), cid.to_owned())).or(ct);
-            } else if get("kind") == Some("all") {
+            } else if get("kind") == Some("all") && !seen_all {
+                seen_all = true;
                 bound.extend(self.str_set("SELECT case_id FROM facts WHERE kind = 'case-opened' ORDER BY case_id ASC LIMIT 1", &[], None)?);
             } else if get("kind") == Some("field")
                 && let (Some(f), Some(v)) = (get("field"), get("value"))
+                && seen_fields.insert((f, v))
             {
                 let mut ids = self.str_set("SELECT case_id FROM facts WHERE kind = 'case-opened' AND json_extract(payload, ?1) = ?2 ORDER BY case_id ASC LIMIT 1", &[&format!("$.data.\"{f}\""), &v], None)?;
                 ids.extend(self.str_set("SELECT case_id FROM facts WHERE kind = 'case-data-recorded' AND json_extract(payload, '$.field') = ?1 AND json_extract(payload, '$.value') = ?2 ORDER BY case_id ASC LIMIT 1", &[&f, &v], None)?);
@@ -160,6 +161,47 @@ impl Reader<'_> {
             }
         }
         Ok(ct)
+    }
+
+    fn unacked_answer_cases(
+        &self,
+        open: &BTreeSet<String>,
+    ) -> Result<BTreeSet<String>, StoreError> {
+        let closed: Vec<(String, String)> = self
+            .query(UNACKED_MSGS, &[], None, |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?
+            .into_iter()
+            .filter_map(|(c, k)| (!open.contains(&c)).then(|| Some((c, k?))).flatten())
+            .collect();
+        if closed.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let pats: Vec<(String, String)> = closed
+            .iter()
+            .map(|(_, k)| k.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|k| {
+                (
+                    format!("\"{k}\":{{\"ack\":{{\"kind\":\"answer\""),
+                    format!("\"{k}\":{{\"kind\":\"answer\""),
+                )
+            })
+            .collect();
+        let hit = self
+            .query(SPEC_JSONS, &[], None, |r| r.get::<_, String>(0))?
+            .iter()
+            .any(|j| pats.iter().any(|(a, b)| j.contains(a) || j.contains(b)));
+        if !hit {
+            return Ok(BTreeSet::new());
+        }
+        let acks = self.str_set(ACK_KINDS, &[], None)?;
+        Ok(closed
+            .into_iter()
+            .filter(|(_, k)| acks.contains(k))
+            .map(|(c, _)| c)
+            .collect())
     }
 
     fn walk_parents(
@@ -188,25 +230,22 @@ impl Reader<'_> {
         };
         let mut bound = BTreeSet::new();
         let ct = self.scan_seats(&seats, target, &mut bound)?;
-        if let (Some(s), Some((role, c))) = (target, ct)
+        if let (Some(_), Some((role, c))) = (target, ct)
             && seats.iter().any(|e| e.kind == "seat-closed")
             && !self.str_set("SELECT case_id FROM facts WHERE case_id = ?1 AND kind IN ('case-closed', 'case-cancelled') LIMIT 1", &[&c], None)?.is_empty()
             && self.str_set("SELECT cases_hash FROM spec_artifacts WHERE json_extract(canonical_json, ?1) = 'all' LIMIT 1", &[&format!("$.roles.\"{role}\".view")], None)?.is_empty()
         {
-            let full = self.str_set(UNREAD_SEAT, &[&s], None)?;
-            let mut sum = (!full.contains(&c)).then_some(c).into_iter().collect();
-            self.walk_parents(full.union(&sum).cloned().collect(), &full, &mut sum)?;
+            let full = BTreeSet::new();
+            let mut sum = BTreeSet::from([c]);
+            self.walk_parents(sum.clone(), &full, &mut sum)?;
             return Ok((seats, full, sum));
         }
         if target.is_some() {
-            let active = self.entries(ACTIVE_SEATS, &[], None)?;
-            self.scan_seats(&active, None, &mut bound)?;
-            seats.extend(active);
+            seats.extend(self.entries(ACTIVE_SEATS, &[], None)?);
         }
-        let acks = self.str_set(ACK_KINDS, &[], None)?;
         let mut full = self.str_set(OPEN_SQL, &[], None)?;
-        full.extend(self.str_set(UNREAD_SQL, &[], None)?);
-        full.extend(self.str_set(ACK_SQL, &[], Some(&acks))?);
+        let ack_cases = self.unacked_answer_cases(&full)?;
+        full.extend(ack_cases);
         full.extend(bound);
         self.walk_parents(full.clone(), &BTreeSet::new(), &mut full)?;
         let kids = self.str_set(KIDS_SQL, &[], Some(&full))?;

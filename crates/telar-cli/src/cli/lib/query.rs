@@ -11,7 +11,7 @@ use super::installation::{
     CONFIG, verified_installation_in_with, verified_locked_installation_in_with,
 };
 use super::js_transport::JsTransport;
-use super::read_model::{Now, select_with_read_model};
+use super::read_model::{Now, Viewed, resolve_now, select_with_read_model};
 use super::refusal::{cli_refusal, render_refusal};
 use super::release::CachePolicy;
 use clap::Parser;
@@ -22,14 +22,16 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
-use telar_core::case::{CaseSnapshot, Refusal};
+use std::thread;
+use telar_core::case::{CaseSnapshot, ReadSnapshot, Refusal};
 use telar_core::protocol::{CaseId, DisplaySectionSpec, ExactJson, SectionArg};
 use telar_core::seat::{Principal, SeatId};
 use telar_core::world::TimestampMs;
+use telar_js::VerifiedModule;
 use telar_powers::files::FilesError;
 use telar_powers::process::{CallDeadline, ExitCode};
 use telar_scenario::plugin::{PluginTransport, StdioFrame};
-use telar_scenario::runner::READ_MODEL_TABLES;
+use telar_scenario::runner::{READ_MODEL_TABLES, build_view_store, select_on_view_store};
 use telar_store::sqlite::{SelectError, SqliteTrailStore};
 use telar_view::build::{self, InstanceViewRows, ViewBuildError, ViewFilter, ViewInputs};
 use telar_view::doc::{ColumnRole, ScalarColumnRole, SkippedInstance, ViewDoc, ViewMeta};
@@ -816,17 +818,36 @@ pub(super) struct SectionTarget<'a> {
     pub(super) sections: &'a [DisplaySectionSpec],
 }
 
+pub(super) type SectionReadModel<'a> = (&'a SqliteTrailStore, &'a ReadSnapshot, Option<i64>);
+type SectionStore<'a> = (&'a SqliteTrailStore, &'a ReadSnapshot, i64);
+type SectionRuntime = (JsTransport, Vec<ViewMeta>, Option<SqliteTrailStore>);
+
 pub(super) fn evaluate_sections(
     home: &InstallationHome,
+    precomputed: Option<SectionReadModel<'_>>,
     principal: &Principal,
-    cache: CachePolicy,
-    now: TimestampMs,
+    (cache, now): (CachePolicy, TimestampMs),
     targets: &[SectionTarget<'_>],
 ) -> Result<SectionsByCase, Refusal> {
     if !targets.iter().any(|t| !t.sections.is_empty()) {
         return Ok(BTreeMap::new());
     }
     let failed = |message: String| failure(("QUERY_FAILED", message));
+    let fallback = precomputed
+        .is_none()
+        .then(|| {
+            let store = open_readonly_store(home).map_err(failure)?;
+            let viewed = Viewed::replay(&store, principal).map_err(failed)?;
+            Ok::<_, Refusal>((store, viewed))
+        })
+        .transpose()?;
+    let (store, snapshot, last_at) = if let Some(rm) = precomputed {
+        rm
+    } else if let Some((s, v)) = &fallback {
+        (s, &v.snapshot, v.last_at)
+    } else {
+        return Ok(BTreeMap::new());
+    };
     let config_dir = home
         .read_config_dir()
         .map_err(failed)?
@@ -836,19 +857,20 @@ pub(super) fn evaluate_sections(
             "telar.config.ts imports no installation",
         )));
     };
-    let mut transport = JsTransport::open(&module, CallDeadline::default_call())
-        .map_err(|e| failed(e.to_string()))?;
-    let views = admit_views_with_installation(&mut transport)?;
-    let ctx = QueryContext {
-        home: home.clone(),
-        principal: principal.clone(),
-    };
+    let (mut transport, views, prebuilt) =
+        open_sections_runtime(home, &module, snapshot, principal)?;
+    let now_ms = resolve_now(last_at, Now::Live).map_err(failed)?;
+    let sec_store = (prebuilt.as_ref().unwrap_or(store), snapshot, now_ms);
     let mut out: SectionsByCase = BTreeMap::new();
     for target in targets {
         for sec in target.sections {
-            if let Some(doc) =
-                eval_one_section(&mut transport, &views, (&ctx, now), target.case, sec)?
-            {
+            if let Some(doc) = eval_one_section(
+                &mut transport,
+                &views,
+                (&home.name, sec_store, now),
+                target.case,
+                sec,
+            )? {
                 out.entry(target.case.id().clone()).or_default().push(doc);
             }
         }
@@ -856,10 +878,38 @@ pub(super) fn evaluate_sections(
     Ok(out)
 }
 
+fn open_sections_runtime(
+    home: &InstallationHome,
+    module: &VerifiedModule,
+    snapshot: &ReadSnapshot,
+    principal: &Principal,
+) -> Result<SectionRuntime, Refusal> {
+    let failed = |message: String| failure(("QUERY_FAILED", message));
+    let wants_view = matches!(principal, Principal::Seat(_) | Principal::Case(_));
+    thread::scope(|scope| {
+        let view_handle = wants_view.then(|| {
+            scope.spawn(|| {
+                let bg = open_readonly_store(home).map_err(failure)?;
+                build_view_store(&bg, snapshot, principal).map_err(|e| failed(e.to_string()))
+            })
+        });
+        let mut transport = JsTransport::open(module, CallDeadline::default_call())
+            .map_err(|e| failed(e.to_string()))?;
+        let views = admit_views_with_installation(&mut transport)?;
+        let prebuilt = view_handle
+            .map(|h| {
+                h.join()
+                    .map_err(|_p| failed(String::from("view store thread failed")))?
+            })
+            .transpose()?;
+        Ok((transport, views, prebuilt))
+    })
+}
+
 fn eval_one_section(
     transport: &mut JsTransport,
     views: &[ViewMeta],
-    (ctx, now): (&QueryContext, TimestampMs),
+    (instance, (store, snapshot, now_ms), now): (&str, SectionStore<'_>, TimestampMs),
     snap: &CaseSnapshot,
     sec: &DisplaySectionSpec,
 ) -> Result<Option<ViewDoc>, Refusal> {
@@ -874,12 +924,14 @@ fn eval_one_section(
         };
         pos_args.push(val);
     }
-    let res = run_query_with_transport(transport, sec.view.as_str(), &pos_args, ctx)?;
+    let res = run_query_with_select(transport, sec.view.as_str(), &pos_args, |sql, params| {
+        map_selected_rows(select_on_view_store(store, sql, params, snapshot, now_ms))
+    })?;
     let inputs = ViewInputs {
         meta: res.meta,
         args: res.args,
         instances: vec![InstanceViewRows {
-            instance: ctx.home.name.clone(),
+            instance: instance.to_owned(),
             rows: res.rows,
         }],
         multi_instance: false,
@@ -990,6 +1042,17 @@ fn run_query_with_transport(
     args: &[String],
     context: &QueryContext,
 ) -> Result<QueryResult, Refusal> {
+    run_query_with_select(transport, name, args, |sql, params| {
+        select(context, sql, params)
+    })
+}
+
+fn run_query_with_select(
+    transport: &mut JsTransport,
+    name: &str,
+    args: &[String],
+    select_rows: impl FnOnce(&str, &Map<String, Value>) -> Result<Vec<Value>, Refusal>,
+) -> Result<QueryResult, Refusal> {
     let failed = |message: String| failure(("QUERY_FAILED", message));
     let resolved: Resolved = installation_call_with(
         transport,
@@ -1019,7 +1082,7 @@ fn run_query_with_transport(
             return Err(cli_refusal(refusal_code(&code), message, fix));
         }
     };
-    let raw_rows = select(context, &sql, &params)?;
+    let raw_rows = select_rows(&sql, &params)?;
     let decoded = installation_call_with(
         transport,
         "install:query-rows",
@@ -1071,6 +1134,10 @@ fn select(
 ) -> Result<Vec<Value>, Refusal> {
     let store = open_readonly_store(&context.home).map_err(failure)?;
     let rows = select_with_read_model(&store, sql, params, Now::Live, &context.principal);
+    map_selected_rows(rows)
+}
+
+fn map_selected_rows(rows: Result<RowMaps, SelectError>) -> Result<Vec<Value>, Refusal> {
     let rows = rows.map_err(|err| match err {
         SelectError::Params(message) => cli_refusal(
             "INVALID_QUERY",

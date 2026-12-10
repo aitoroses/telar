@@ -37,11 +37,12 @@ struct Copied {
     rows: Vec<Vec<SqlValue>>,
 }
 
+const SPEC_IN_VIEW: &str = "WHERE cases_hash IN (SELECT value FROM json_each(?1))";
+
 pub(super) fn copy_view(
     store: &SqliteTrailStore,
     filter: &ViewFilter<'_>,
 ) -> Result<SqliteTrailStore, StoreError> {
-    let artifacts = copied(store, "spec_artifacts", "", &[])?;
     let (cases, seats) = (
         json!(filter.cases).to_string(),
         json!(filter.seats).to_string(),
@@ -53,13 +54,41 @@ pub(super) fn copy_view(
         FACTS_IN_VIEW,
         &[&cases, &seats, &filter.seat, &upto],
     )?;
+    let mut hashes = BTreeSet::new();
+    if let Some(col) = facts.columns.iter().position(|c| c == "spec_version") {
+        for r in &facts.rows {
+            if let Some(SqlValue::Text(h)) = r.get(col) {
+                hashes.insert(h.clone());
+            }
+        }
+    }
+    let artifacts = (!hashes.is_empty())
+        .then(|| {
+            copied(
+                store,
+                "spec_artifacts",
+                SPEC_IN_VIEW,
+                &[&json!(hashes).to_string()],
+            )
+        })
+        .transpose()?;
     let mut view = SqliteTrailStore::open_in_memory()?;
+    let drop_idx = "PRAGMA foreign_keys=OFF;DROP INDEX idx_facts_case_seq;DROP INDEX idx_facts_batch_seq;DROP INDEX idx_facts_kind_seq;";
+    let make_idx = "CREATE INDEX idx_facts_case_seq ON facts(case_id,seq);CREATE INDEX idx_facts_kind_seq ON facts(kind,seq);";
+    view.db
+        .execute_batch(drop_idx)
+        .map_err(|e| map_files_err(&e))?;
     view.db
         .with_transaction(|tx| {
-            insert_all(tx, &artifacts)?;
+            if let Some(specs) = &artifacts {
+                insert_all(tx, specs)?;
+            }
             insert_all(tx, &facts)
         })
         .map_err(|err| map_files_err(&err))?;
+    view.db
+        .execute_batch(make_idx)
+        .map_err(|e| map_files_err(&e))?;
     Ok(view)
 }
 
@@ -97,14 +126,19 @@ fn raw_row(row: &Row<'_>, count: usize) -> Result<Vec<SqlValue>, RusqliteError> 
 }
 
 fn insert_all(tx: &GrantedTx<'_>, copied: &Copied) -> Result<(), FilesError> {
-    let marks = vec!["?"; copied.columns.len()].join(", ");
-    let sql = format!(
-        "INSERT INTO {} ({}) VALUES ({marks})",
+    let marks = format!("({})", vec!["?"; copied.columns.len()].join(", "));
+    let prefix = format!(
+        "INSERT INTO {} ({}) VALUES ",
         copied.table,
         copied.columns.join(", ")
     );
-    for row in &copied.rows {
-        let refs: Vec<&dyn ToSql> = row.iter().map(|value| -> &dyn ToSql { value }).collect();
+    for chunk in copied.rows.chunks(50) {
+        let sql = format!("{prefix}{}", vec![marks.as_str(); chunk.len()].join(", "));
+        let refs: Vec<&dyn ToSql> = chunk
+            .iter()
+            .flatten()
+            .map(|v| -> &dyn ToSql { v })
+            .collect();
         tx.execute(&sql, &refs)?;
     }
     Ok(())

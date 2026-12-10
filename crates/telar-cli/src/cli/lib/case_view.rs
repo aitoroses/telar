@@ -433,7 +433,7 @@ fn build_picked_inputs(
             case: snap,
             sections: secs,
         }];
-        let mut evaluated = evaluate_sections(&item.home, &principal, cache, now, &target)?;
+        let mut evaluated = evaluate_sections(&item.home, None, &principal, (cache, now), &target)?;
         inputs.sections = evaluated.remove(snap.id()).unwrap_or_default();
     }
     Ok(ResolvedCase {

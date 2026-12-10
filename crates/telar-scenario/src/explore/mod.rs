@@ -1,3 +1,6 @@
 mod lib;
 
-pub use self::lib::{ExploreOptions, ExploreReport, SpentSteps, explore, stranded_cases};
+pub use self::lib::{
+    ExploreOptions, ExploreReport, ProjectedStranded, SpentSteps, StrandedSource, explore,
+    stranded_cases,
+};

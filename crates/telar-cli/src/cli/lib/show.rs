@@ -11,7 +11,8 @@ use super::plugins::InstallationSource;
 use super::query::{SectionTarget, cache_for, evaluate_sections, open_readonly_store};
 use super::refusal::{cli_refusal, render_refusal};
 use super::seat_identity::{
-    resolve_manual_seat_for_read, resolve_manual_seat_for_show_world, resolve_seat_context,
+    is_manual_holder, resolve_manual_seat_for_read, resolve_manual_seat_for_show_world,
+    resolve_seat_context,
 };
 use super::watch::{
     StateWatch, WatchFlow, WatchFrame, WatchMode, WatchTarget, open_watcher, run_loop,
@@ -20,17 +21,21 @@ use super::{Streams, default_evaluators, default_validators};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
+use std::num::NonZeroUsize;
+use std::thread;
 use telar_core::case::{
     AwaitedCheck, CasePhase, CaseSnapshot, Engine, OpenDebt, Refusal, ReplayedWorld, SeatDoc,
-    replay_from_store_with,
+    SeatProjection, replay_from_store_with,
 };
 use telar_core::protocol::{
-    CaseId, DisplaySectionSpec, FactId, RoleName, ViewKind, data_map_to_value,
+    CaseId, CasesSpec, DisplaySectionSpec, FactId, RoleName, ValidatorRegistry, ViewKind,
+    data_map_to_value,
 };
 use telar_core::seat::{Principal, SeatId, SeatKey, SeatPhase, SeatRecord};
-use telar_core::world::{ManualClock, TimestampMs};
+use telar_core::trail::StoredSpecArtifact;
+use telar_core::world::{CheckEvaluator, ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
-use telar_scenario::explore::stranded_cases;
+use telar_scenario::explore::{ProjectedStranded, StrandedSource, stranded_cases};
 use telar_scenario::runner::debt_value;
 use telar_store::sqlite::SqliteTrailStore;
 use telar_view::build::{self, ShowInputs, ShowMode};
@@ -244,6 +249,9 @@ fn build_show_doc(
     err: &mut impl Write,
 ) -> Result<(ShowDoc, TimestampMs), Refusal> {
     let home = context.home(cli_env)?;
+    if mode == ShowMode::Compact {
+        return build_compact_show_doc(&home, context, cli_env, err);
+    }
     let (world, store) = replay_show_world(&home, context.seat().map(|a| a.seat.as_str()))?;
     let seat_id = resolve_show_seat_id(context, &world, &home.name)?;
     let Some(seat) = world.seats().get(&seat_id) else {
@@ -257,9 +265,9 @@ fn build_show_doc(
     let targets = collect_seat_section_targets(&world, seat, &seat_id);
     let sections = evaluate_sections(
         &home,
+        None,
         &Principal::Seat(seat_id.clone()),
-        cache_for(cli_env),
-        now,
+        (cache_for(cli_env), now),
         &targets,
     )?;
     let stranded = stranded_map_for_home(&home, StuckDetail::Scoped);
@@ -282,6 +290,148 @@ fn build_show_doc(
     attach_show_stuck_replies(&home, &store, &mut doc, err);
     attach_show_unobservable_reasons(&home, seat.role(), &mut doc, err);
     Ok((doc, now))
+}
+
+pub(super) fn load_show_projection<'a>(
+    store: &SqliteTrailStore,
+    target_seat: Option<&str>,
+    seams: (&'a ValidatorRegistry, &'a mut dyn CheckEvaluator),
+) -> Result<SeatProjection, Refusal> {
+    let err =
+        |code, e: String| cli_refusal(code, e, "Run telar replay to see where the trail breaks.");
+    let inputs = store
+        .read_active_projection(target_seat)
+        .map_err(|e| err("TRAIL_ERROR", e.to_string()))?;
+    let known = decode_specs_parallel(&inputs.spec_artifacts);
+    SeatProjection::from_active_inputs(inputs, &known, seams)
+        .map_err(|e| err("REPLAY_ERROR", e.to_string()))
+}
+
+fn build_compact_show_doc(
+    home: &InstallationHome,
+    context: &Context,
+    cli_env: &CliEnv,
+    err: &mut impl Write,
+) -> Result<(ShowDoc, TimestampMs), Refusal> {
+    let target_seat = context.seat().map(|a| a.seat.as_str());
+    let store = open_show_store(home, target_seat)?;
+    let (vals, mut evals) = (default_validators(), default_evaluators());
+    let proj = load_show_projection(&store, target_seat, (&vals, &mut evals))?;
+    let seats = compact_target_seats(context, &proj)?;
+    let world = proj.build_world_for_seats(&seats, (&vals, &mut evals));
+    let seat_id = resolve_show_seat_id(context, &world, &home.name)?;
+    let no_seat = || {
+        let msg = format!("the trail has no seat {seat_id}");
+        cli_refusal(
+            "UNKNOWN_SEAT",
+            msg,
+            "Use the TELAR_SEAT the host gave this seat.",
+        )
+    };
+    let seat = world.seats().get(&seat_id).ok_or_else(no_seat)?;
+    let (now, targets) = (now(), collect_seat_section_targets(&world, seat, &seat_id));
+    let sections = if targets.is_empty() {
+        BTreeMap::new()
+    } else {
+        let p = Principal::Seat(seat_id.clone());
+        let snap = proj.read_snapshot(&p, (&vals, &mut evals));
+        let rm = (&store, &snap, proj.last_at().map(TimestampMs::as_i64));
+        evaluate_sections(home, Some(rm), &p, (cache_for(cli_env), now), &targets)?
+    };
+    let faults = home.read_gate_faults(&mut io::sink());
+    let src = ProjectedStranded::new(&proj, &vals, &mut evals);
+    let stranded = stranded_map_with_detail(&src, &faults, StuckDetail::Scoped);
+    let show_in = ShowInputs {
+        instance: home.name.clone(),
+        world: &world,
+        seat_id: &seat_id,
+        sections,
+        stranded,
+        now,
+        mode: ShowMode::Compact,
+    };
+    let mut doc = build::show(&show_in).ok_or_else(no_seat)?;
+    attach_show_stuck_replies(home, &store, &mut doc, err);
+    attach_unobservable_from(
+        home,
+        (&src, proj.adopted_spec(), seat.role()),
+        &mut doc,
+        err,
+    );
+    Ok((doc, now))
+}
+
+fn compact_target_seats(context: &Context, proj: &SeatProjection) -> Result<Vec<SeatId>, Refusal> {
+    if let Some(a) = context.seat() {
+        let fix = "Use the TELAR_SEAT the host gave this seat.";
+        return SeatId::new(&a.seat)
+            .map(|sid| vec![sid])
+            .map_err(|e| cli_refusal("INVALID_SEAT", e.to_string(), fix));
+    }
+    Ok(proj
+        .seats()
+        .iter()
+        .filter(|(_, r)| r.as_active().is_some() && is_manual_holder(r.holder()))
+        .map(|(id, _)| id.clone())
+        .collect())
+}
+
+fn decode_specs_parallel(artifacts: &[StoredSpecArtifact]) -> Vec<CasesSpec> {
+    if artifacts.len() <= 2 {
+        return Vec::new();
+    }
+    let decode = |raw: &StoredSpecArtifact| {
+        let sp = CasesSpec::from_canonical_json(&raw.canonical_json).ok()?;
+        (sp.cases_hash().as_str() == raw.cases_hash
+            && sp.canonical_cases_json() == raw.canonical_json)
+            .then_some(sp)
+    };
+    let workers = thread::available_parallelism()
+        .map_or(4, NonZeroUsize::get)
+        .clamp(1, 8)
+        .min(artifacts.len());
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in artifacts.chunks(artifacts.len().div_ceil(workers)) {
+            handles.push(scope.spawn(move || chunk.iter().filter_map(decode).collect::<Vec<_>>()));
+        }
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    })
+}
+
+fn attach_unobservable_from<T: StrandedSource>(
+    home: &InstallationHome,
+    (source, spec, role): (&T, Option<&CasesSpec>, &RoleName),
+    doc: &mut ShowDoc,
+    err: &mut impl Write,
+) {
+    let is_all = spec
+        .and_then(|s| s.roles().get(role))
+        .is_some_and(|r| r.kind() == ViewKind::All);
+    let has_unobs = doc.unread.iter().any(|m| {
+        m.kind == "stuck-notice"
+            && m.text
+                .as_deref()
+                .is_some_and(|t| t.contains("gate broken (") && t.contains("): unobservable"))
+    });
+    if !is_all || !has_unobs {
+        return;
+    }
+    let unobs = home.read_unobservable(err);
+    if unobs.is_empty() {
+        return;
+    }
+    for msg in &mut doc.unread {
+        if msg.kind == "stuck-notice"
+            && let Ok(cid) = CaseId::new(&msg.case)
+            && let Some(text) = &mut msg.text
+        {
+            enrich_unobservable_notice(source, &unobs, &cid, text);
+        }
+    }
 }
 
 fn attach_show_unobservable_reasons(
@@ -328,8 +478,8 @@ fn attach_show_unobservable_reasons(
     drop(close_plugins(&opened.plugins, err));
 }
 
-fn enrich_unobservable_notice(
-    engine: &TrailEngine,
+fn enrich_unobservable_notice<T: StrandedSource>(
+    engine: &T,
     unobs: &UnobservableMap,
     cid: &CaseId,
     text: &mut String,
@@ -370,10 +520,10 @@ fn is_self_or_descendant(
     false
 }
 
-fn replay_show_world(
+fn open_show_store(
     home: &InstallationHome,
     seat: Option<&str>,
-) -> Result<(ReplayedWorld, SqliteTrailStore), Refusal> {
+) -> Result<SqliteTrailStore, Refusal> {
     if let Some(seat_id) = seat
         && !home.has_trail()
     {
@@ -387,9 +537,15 @@ fn replay_show_world(
             "Use the TELAR_SEAT the host gave this seat, or run `telar host` once in the configuration's directory to create the installation's home.",
         ));
     }
-    let store = open_readonly_store(home).map_err(|(code, msg)| {
-        cli_refusal(code, msg, "Run telar host once to create the trail.")
-    })?;
+    open_readonly_store(home)
+        .map_err(|(code, msg)| cli_refusal(code, msg, "Run telar host once to create the trail."))
+}
+
+fn replay_show_world(
+    home: &InstallationHome,
+    seat: Option<&str>,
+) -> Result<(ReplayedWorld, SqliteTrailStore), Refusal> {
+    let store = open_show_store(home, seat)?;
     let world = replay_from_store_with(&store, &default_validators(), &mut default_evaluators())
         .map_err(|err| {
             cli_refusal(
@@ -652,8 +808,8 @@ pub(super) fn stuck_cases(engine: &TrailEngine, faults: &GateFaultMap) -> Vec<St
     stuck_cases_with_detail(engine, faults, StuckDetail::Host)
 }
 
-pub(super) fn stuck_cases_with_detail(
-    engine: &TrailEngine,
+pub(super) fn stuck_cases_with_detail<T: StrandedSource>(
+    engine: &T,
     faults: &GateFaultMap,
     detail: StuckDetail,
 ) -> Vec<StuckCase> {
@@ -688,8 +844,8 @@ pub(super) fn stuck_cases_with_detail(
         .collect()
 }
 
-pub(super) fn stranded_map_with_detail(
-    engine: &TrailEngine,
+pub(super) fn stranded_map_with_detail<T: StrandedSource>(
+    engine: &T,
     faults: &GateFaultMap,
     detail: StuckDetail,
 ) -> BTreeMap<CaseId, String> {
