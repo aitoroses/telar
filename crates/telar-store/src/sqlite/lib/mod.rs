@@ -1,6 +1,5 @@
 mod local;
 mod projection;
-mod summary;
 mod view;
 
 pub use self::local::{StoredNoticeReply, StuckNoticeReplyStore};

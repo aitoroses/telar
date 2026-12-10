@@ -10,6 +10,7 @@ use clap::CommandFactory;
 use clap_complete::CompleteEnv;
 use clap_complete::engine::{CompletionCandidate, ValueCompleter};
 use clap_complete::env::{Bash, EnvCompleter, Zsh};
+use core::fmt::Display;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::env;
@@ -244,11 +245,31 @@ fn cases_with_prefix_env(cli_env: &CliEnv, prefix: &str) -> Vec<CompletionCandid
     cases_with_prefix_env_stats(cli_env, prefix).0
 }
 
+fn report_completion_error(code: &str, msg: &str) {
+    drop(writeln!(io::stderr(), "error: {msg} ({code})"));
+}
+
+fn report_err<T, E: Display>(res: Result<T, E>, code: &str) -> Option<T> {
+    res.map_err(|err| report_completion_error(code, &err.to_string()))
+        .ok()
+}
+
+fn open_completion_store(home: &InstallationHome) -> Option<SqliteTrailStore> {
+    match open_readonly_store(home) {
+        Ok(store) => Some(store),
+        Err(("NO_TRAIL", _)) => None,
+        Err((code, msg)) => {
+            report_completion_error(code, &msg);
+            None
+        }
+    }
+}
+
 fn cases_with_prefix_env_stats(cli_env: &CliEnv, prefix: &str) -> CandidateBatch {
     let Some((home, principal)) = resolve_principal(cli_env) else {
         return (Vec::new(), CompletionStats::default());
     };
-    let Ok(store) = open_readonly_store(&home) else {
+    let Some(store) = open_completion_store(&home) else {
         return (Vec::new(), CompletionStats::default());
     };
     complete_cases_for(&store, &principal, prefix).unwrap_or_default()
@@ -334,7 +355,7 @@ pub(super) fn seats() -> Vec<CompletionCandidate> {
     let Some((home, principal)) = resolve_principal(&completion_env()) else {
         return Vec::new();
     };
-    let Ok(store) = open_readonly_store(&home) else {
+    let Some(store) = open_completion_store(&home) else {
         return Vec::new();
     };
     match principal {
@@ -356,13 +377,16 @@ fn facts() -> Vec<CompletionCandidate> {
     let Some((home, principal)) = resolve_principal(&completion_env()) else {
         return Vec::new();
     };
-    let Ok(store) = open_readonly_store(&home) else {
+    let Some(store) = open_completion_store(&home) else {
         return Vec::new();
     };
     let sql = "SELECT id, kind FROM facts ORDER BY seq DESC LIMIT 200";
-    let Ok(rows) = select_with_read_model(&store, sql, &Map::new(), Now::LastFact, &principal)
-    else {
-        return Vec::new();
+    let rows = match select_with_read_model(&store, sql, &Map::new(), Now::LastFact, &principal) {
+        Ok(rows) => rows,
+        Err(err) => {
+            report_completion_error("TRAIL_ERROR", &err.to_string());
+            return Vec::new();
+        }
     };
     rows.into_iter()
         .filter_map(|row| {
@@ -389,7 +413,7 @@ fn resolve_principal(cli_env: &CliEnv) -> Option<(InstallationHome, Principal)> 
 
 fn completion_vocab() -> Option<InstanceVocab> {
     let (home, principal) = resolve_principal(&completion_env())?;
-    let store = open_readonly_store(&home).ok()?;
+    let store = open_completion_store(&home)?;
     match principal {
         Principal::Seat(_) | Principal::Case(_) => {
             let (proj, snap) = replay_principal(&store, &principal)?;
@@ -407,10 +431,13 @@ fn replay_principal(
         Principal::Seat(seat) => Some(seat.as_str()),
         Principal::Case(_) | Principal::Installation => None,
     };
-    let inputs = store.read_active_projection(target).ok()?;
+    let inputs = report_err(store.read_active_projection(target), "TRAIL_ERROR")?;
     let known = decode_specs_parallel(&inputs.spec_artifacts);
     let (vals, mut evals) = (default_validators(), default_evaluators());
-    let proj = SeatProjection::from_active_inputs(inputs, &known, (&vals, &mut evals)).ok()?;
+    let proj = report_err(
+        SeatProjection::from_active_inputs(inputs, &known, (&vals, &mut evals)),
+        "REPLAY_ERROR",
+    )?;
     if let Principal::Seat(seat) = principal
         && !proj.seats().contains_key(seat)
     {
@@ -555,7 +582,7 @@ fn load_view_meta(name: &str) -> Option<ViewMeta> {
 
 fn installation_vocab(store: &SqliteTrailStore) -> InstanceVocab {
     let mut vocab = InstanceVocab::default();
-    let Ok(artifacts) = store.read_spec_artifacts() else {
+    let Some(artifacts) = report_err(store.read_spec_artifacts(), "TRAIL_ERROR") else {
         return vocab;
     };
     for raw in artifacts {
@@ -600,9 +627,13 @@ fn query_rows(
     sql: &str,
     params: &Map<String, Value>,
 ) -> Vec<Map<String, Value>> {
-    store
-        .select_rows(sql, params, &[], &mut || Ok(Vec::new()))
-        .unwrap_or_default()
+    match store.select_rows(sql, params, &[], &mut || Ok(Vec::new())) {
+        Ok(rows) => rows,
+        Err(err) => {
+            report_completion_error("TRAIL_ERROR", &err.to_string());
+            Vec::new()
+        }
+    }
 }
 
 fn row_str(row: &Map<String, Value>, key: &str) -> Option<String> {
@@ -618,13 +649,17 @@ fn complete_cases_for(
         Principal::Seat(seat) => Some(seat.as_str()),
         Principal::Case(_) | Principal::Installation => None,
     };
-    let inputs = store
-        .load_case_summary_projection_inputs(target, prefix, CANDIDATE_LIMIT)
-        .ok()?;
+    let inputs = report_err(
+        store.load_case_summary_projection_inputs(target, prefix, CANDIDATE_LIMIT),
+        "TRAIL_ERROR",
+    )?;
     let entries_read = inputs.entries.len();
     let known = decode_specs_parallel(&inputs.spec_artifacts);
     let (vals, mut evals) = (default_validators(), default_evaluators());
-    let proj = SeatProjection::from_active_inputs(inputs, &known, (&vals, &mut evals)).ok()?;
+    let proj = report_err(
+        SeatProjection::from_active_inputs(inputs, &known, (&vals, &mut evals)),
+        "REPLAY_ERROR",
+    )?;
     if let Principal::Seat(seat) = principal
         && !proj.seats().contains_key(seat)
     {
@@ -659,9 +694,10 @@ fn complete_cases_for(
 
 fn installation_seats(store: &SqliteTrailStore) -> Option<Vec<CompletionCandidate>> {
     let bound_sql = "SELECT json_extract(payload, '$.seat_id') AS sid, json_extract(payload, '$.role') AS role FROM facts WHERE kind = 'seat-bound' ORDER BY seq ASC";
-    let bound = store
-        .select_rows(bound_sql, &Map::new(), &[], &mut || Ok(Vec::new()))
-        .ok()?;
+    let bound = report_err(
+        store.select_rows(bound_sql, &Map::new(), &[], &mut || Ok(Vec::new())),
+        "TRAIL_ERROR",
+    )?;
     let closed_sql =
         "SELECT json_extract(payload, '$.seat_id') AS sid FROM facts WHERE kind = 'seat-closed'";
     let closed: BTreeSet<String> = query_rows(store, closed_sql, &Map::new())

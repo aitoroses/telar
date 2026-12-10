@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use crate::support::Home;
+    use rusqlite::{Connection, params};
     use serde_json::{Value, json};
     use std::collections::VecDeque;
     use std::fs;
@@ -902,6 +903,127 @@ export function call(frame) {
         assert!(!seated_all.contains("c-000001"), "{seated_all}");
         let seated_old = complete(&home, Some(&seat_env), &["case", "c-000001"]);
         assert!(!seated_old.contains("c-000001"), "{seated_old}");
+    }
+
+    fn seed_mixed_anchor_trail(home: &Home) -> String {
+        let mut v1 = large_trail_spec();
+        v1["roles"]["observer"] = json!({"view": "all"});
+        v1["roster"]["bindings"]["observer"] = json!({"by": "all"});
+        let mut v2 = v1.clone();
+        let base_proto = v1["protocols"]["item"].clone();
+        v2["protocols"]["item"]["roleViews"] = json!({"observer": {"view": "lineage"}});
+        v2["protocols"]["other"] = base_proto.clone();
+        v2["protocols"]["private"] = base_proto;
+        v2["protocols"]["private"]["roleViews"] = json!({"observer": {"view": "blind"}});
+        let store = open_granted_store(home.trail().parent().unwrap());
+        let mut eng = Engine::new(
+            admit_spec(&v1),
+            store,
+            ManualClock::new(TimestampMs::new(1_000)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
+        )
+        .unwrap();
+        let open_proto = |e: &mut Engine<SqliteTrailStore, ManualClock>, p: &str, t: &str| {
+            e.open_case_with(OpenCaseRequest {
+                protocol: ProtocolName::new(p).unwrap(),
+                parent: None,
+                for_role: None,
+                scope: None,
+                data: title_data(t),
+            })
+            .unwrap()
+        };
+        drop(open_proto(&mut eng, "item", "v1 all witness"));
+        drop(eng.adopt_spec(admit_spec(&v2), None).unwrap());
+        drop(open_proto(&mut eng, "item", "v2 lineage item"));
+        drop(open_proto(&mut eng, "private", "v2 blind private"));
+        eng.bind_seat(RoleName::new("observer").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id
+            .as_str()
+            .to_owned()
+    }
+
+    #[test]
+    fn mixed_spec_exact_prefix_keeps_v1_all_anchor_for_v2_blind_case() {
+        let home = Home::fixture("s5-comp-mixed-anchor");
+        let obs = seed_mixed_anchor_trail(&home);
+        let seat_env = format!("fixture/{obs}");
+        let shown = home
+            .seat(&obs)
+            .args(["case", "c-000003", "--json"])
+            .output()
+            .unwrap();
+        assert!(shown.status.success(), "{shown:?}");
+        let doc: Value = serde_json::from_slice(&shown.stdout).unwrap();
+        assert_eq!(doc["title"], "v2 blind private");
+        let exact = complete(&home, Some(&seat_env), &["case", "c-000003"]);
+        assert!(exact.contains("c-000003\tv2 blind private"), "{exact}");
+    }
+
+    fn seed_32767_field_roots(home: &Home) {
+        let spec = lineage_field_spec();
+        drop(home.apply(
+            Some(&spec),
+            &[
+                json!({"kind": "bind-seat", "binding": "field", "field": "project", "value": "alpha", "role": "lead"}),
+                json!({"kind": "open", "protocol": "item", "data": {"project": "alpha", "title": "Initial root 1"}}),
+                json!({"kind": "answer", "seat": "s-000001", "case": "c-000001", "payload": {"title": "Recorded root 1"}}),
+            ],
+        ));
+        let conn = Connection::open(home.trail()).unwrap();
+        let sv: String = conn
+            .query_row("SELECT spec_version FROM facts LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare("INSERT INTO facts (batch_id, id, at_ms, kind, case_id, spec_version, source, ref, method, payload) VALUES (?1, ?2, 2000, 'case-opened', ?3, ?4, 'host', NULL, 'case-opened', ?5)")
+                .unwrap();
+            for i in 2_u32..=32_767 {
+                let cid = format!("c-{i:06}");
+                let bid = format!("b-bulk-{i:06}");
+                let fid = format!("f-bulk-{i:06}");
+                let payload = format!(
+                    "{{\"case_id\":\"{cid}\",\"data\":{{\"project\":\"alpha\",\"title\":\"Root {i}\"}},\"protocol\":\"item\"}}"
+                );
+                stmt.execute(params![bid, fid, cid, sv, payload]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn field_lineage_completion_over_32767_roots_finds_exact_closed_root() {
+        let home = Home::fixture("s5-comp-32767");
+        seed_32767_field_roots(&home);
+        let seat = Some("fixture/s-000001");
+        let exact = complete(&home, seat, &["case", "c-000001"]);
+        assert!(exact.contains("c-000001\tRecorded root 1"), "{exact}");
+        let all = complete(&home, seat, &["case", ""]);
+        let cases: Vec<&str> = all.lines().filter(|l| l.starts_with("c-")).collect();
+        assert_eq!(cases.len(), 200);
+        assert_eq!(cases.first().copied(), Some("c-032767\tRoot 32767"));
+    }
+
+    #[test]
+    fn completion_reports_trail_read_error_on_stderr() {
+        let home = Home::fixture("s5-comp-corrupt");
+        let trail = home.trail();
+        fs::create_dir_all(trail.parent().unwrap()).unwrap();
+        fs::write(&trail, b"not a valid sqlite database").unwrap();
+        let out = home
+            .telar()
+            .env("COMPLETE", "fish")
+            .args(["--", "telar", "case", ""])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("error:") && stderr.contains("TRAIL_ERROR"),
+            "expected TRAIL_ERROR on stderr, got: {stderr:?}"
+        );
     }
 
     fn mark_read(home: &Home, seat: &str, msg_id: &str) {

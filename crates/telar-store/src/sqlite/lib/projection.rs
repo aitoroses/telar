@@ -14,17 +14,22 @@ type CaseScan = (Vec<StoredEntry>, BTreeSet<String>, BTreeSet<String>);
 
 const META_WHERE: &str = "seq IN (SELECT seq FROM facts WHERE kind = 'role-availability-changed' UNION ALL SELECT MAX(seq) FROM facts WHERE kind = 'spec-adopted' UNION ALL SELECT MAX(seq) FROM facts WHERE kind = 'rules-adopted' UNION ALL SELECT r.seq FROM facts r WHERE r.kind = 'action-requested' AND NOT EXISTS (SELECT 1 FROM facts c WHERE c.kind = 'action-completed' AND c.case_id = r.case_id AND json_extract(c.payload, '$.request') = r.id)) ORDER BY seq ASC";
 const HEAD_SQL: &str = "SELECT (SELECT id FROM facts ORDER BY seq ASC LIMIT 1), MAX(seq), (SELECT id FROM facts ORDER BY seq DESC LIMIT 1) FROM facts";
-pub(super) const OPEN_SQL: &str = "SELECT case_id FROM facts WHERE kind = 'case-opened' AND case_id IS NOT NULL EXCEPT SELECT case_id FROM facts WHERE kind IN ('case-closed', 'case-cancelled') AND case_id IS NOT NULL";
+const OPEN_SQL: &str = "SELECT case_id FROM facts WHERE kind = 'case-opened' AND case_id IS NOT NULL EXCEPT SELECT case_id FROM facts WHERE kind IN ('case-closed', 'case-cancelled') AND case_id IS NOT NULL";
+const RECENT_SQL: &str = "SELECT case_id FROM facts WHERE kind = 'case-opened' AND case_id IS NOT NULL ORDER BY seq DESC LIMIT ?1";
+const RECENT_RANGE_SQL: &str = "SELECT case_id FROM facts WHERE case_id >= ?1 AND case_id < ?2 AND +kind = 'case-opened' ORDER BY case_id DESC LIMIT ?3";
 const UNACKED_MSGS: &str = "SELECT DISTINCT m.case_id, json_extract(m.payload, '$.message_kind') FROM facts m WHERE m.kind = 'message-recorded' AND m.case_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM facts a WHERE a.kind = 'message-acked' AND a.case_id = m.case_id AND json_extract(a.payload, '$.message') = m.id)";
 const SPEC_JSONS: &str = "SELECT canonical_json FROM spec_artifacts";
 const ACK_KINDS: &str = "SELECT DISTINCT j.key FROM spec_artifacts, json_each(canonical_json, '$.messages') j WHERE canonical_json LIKE '%\"kind\":\"answer\"%' AND json_extract(j.value, '$.ack.kind') = 'answer' UNION SELECT DISTINCT a.key FROM spec_artifacts, json_each(canonical_json, '$.protocols') p, json_each(COALESCE(json_extract(p.value, '$.acks'), '{}')) a WHERE canonical_json LIKE '%\"kind\":\"answer\"%' AND json_extract(a.value, '$.kind') = 'answer'";
 const ACTIVE_SEATS: &str = "seq IN (SELECT MAX(seq) FROM facts WHERE kind = 'seat-bound' AND json_extract(payload, '$.seat_id') NOT IN (SELECT json_extract(payload, '$.seat_id') FROM facts WHERE kind = 'seat-closed') GROUP BY json_extract(payload, '$.seat_id')) ORDER BY seq ASC";
 const PARENT_SQL: &str = "SELECT DISTINCT json_extract(payload, '$.parent') FROM facts WHERE kind = 'case-opened' AND case_id IN ({})";
-pub(super) const KIDS_SQL: &str = "SELECT DISTINCT case_id FROM facts WHERE kind = 'case-opened' AND json_extract(payload, '$.parent') IN ({})";
+const KIDS_SQL: &str = "SELECT DISTINCT case_id FROM facts WHERE kind = 'case-opened' AND json_extract(payload, '$.parent') IN ({})";
 const SUMMARY_WHERE: &str = "case_id IN ({}) AND kind IN ('case-opened', 'case-moved', 'case-closed', 'case-cancelled') ORDER BY seq ASC";
-pub(super) const LAST_STEPS: &str = "seq IN (SELECT MAX(seq) FROM facts WHERE +kind = 'step-taken' AND case_id IN ({}) GROUP BY case_id)";
+const CASE_SUMMARY_WHERE: &str = "case_id IN ({}) AND +kind IN ('case-opened', 'case-moved', 'case-data-recorded', 'case-closed', 'case-cancelled') ORDER BY seq ASC";
+const ALL_CASE_SUMMARY_WHERE: &str = "kind IN ('case-opened', 'case-moved', 'case-data-recorded', 'case-closed', 'case-cancelled') ORDER BY seq ASC";
+const LAST_STEPS: &str = "seq IN (SELECT MAX(seq) FROM facts WHERE +kind = 'step-taken' AND case_id IN ({}) GROUP BY case_id)";
 const SPEC_SQL: &str = "SELECT cases_hash, canonical_json, stored_at_ms FROM spec_artifacts WHERE cases_hash IN ({}) ORDER BY cases_hash ASC";
 const LEAST_SPEC: &str = "SELECT cases_hash FROM spec_artifacts ORDER BY cases_hash ASC LIMIT 1";
+const SQL_IN_CHUNK: usize = 500;
 
 pub(super) fn read_active_projection_between(
     store: &SqliteTrailStore,
@@ -45,11 +50,11 @@ pub(super) fn load_case_summary_projection_inputs(
 ) -> Result<ActiveProjectionInputs, StoreError> {
     store.db.with_read_transaction(
         |e| map_files_err(&e),
-        || super::summary::load_case_summaries(&Reader(store), target_seat, prefix, limit),
+        || Reader(store).load_case_summaries(target_seat, prefix, limit),
     )
 }
 
-pub(super) struct Reader<'a>(&'a SqliteTrailStore);
+struct Reader<'a>(&'a SqliteTrailStore);
 
 impl Reader<'_> {
     fn load(
@@ -93,10 +98,91 @@ impl Reader<'_> {
         })
     }
 
-    pub(super) fn load_specs(
+    fn load_case_summaries(
         &self,
-        entries: &[StoredEntry],
-    ) -> Result<Vec<StoredSpecArtifact>, StoreError> {
+        target_seat: Option<&str>,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<ActiveProjectionInputs, StoreError> {
+        let head = self.read_head()?;
+        if head.last_seq == 0 || limit == 0 {
+            return Ok(empty_projection_inputs(head));
+        }
+        let mut entries = if let Some(seat_id) = target_seat {
+            let mut seats = [
+                self.entries(
+                    "kind = 'seat-bound' AND json_extract(payload, '$.seat_id') = ?1 ORDER BY seq DESC LIMIT 1",
+                    &[&seat_id],
+                    None,
+                )?,
+                self.entries(
+                    "kind = 'seat-closed' AND json_extract(payload, '$.seat_id') = ?1 ORDER BY seq DESC LIMIT 1",
+                    &[&seat_id],
+                    None,
+                )?,
+            ]
+            .concat();
+            if !seats.iter().any(|e| e.kind == "seat-bound") {
+                return Ok(empty_projection_inputs(head));
+            }
+            seats.extend(self.entries(ALL_CASE_SUMMARY_WHERE, &[], None)?);
+            seats
+        } else {
+            let candidates = self.select_summary_candidates(prefix, limit)?;
+            if candidates.is_empty() {
+                return Ok(empty_projection_inputs(head));
+            }
+            self.entries(CASE_SUMMARY_WHERE, &[], Some(&candidates))?
+        };
+        entries.sort_by_key(|e| e.seq.unwrap_or(0));
+        entries.dedup_by_key(|e| e.seq);
+        let spec_artifacts = self.load_specs(&entries)?;
+        Ok(ActiveProjectionInputs {
+            head,
+            entries,
+            spec_artifacts,
+            rules_artifacts: Vec::new(),
+        })
+    }
+
+    fn select_summary_candidates(
+        &self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<BTreeSet<String>, StoreError> {
+        let mut open: Vec<String> = self
+            .str_set(OPEN_SQL, &[], None)?
+            .into_iter()
+            .filter(|id| prefix.is_empty() || id.starts_with(prefix))
+            .collect();
+        open.sort_by(|a, b| b.cmp(a));
+        let mut selected: BTreeSet<String> = open.into_iter().take(limit).collect();
+        if selected.len() >= limit {
+            return Ok(selected);
+        }
+        let cap = i64::try_from(limit).unwrap_or(i64::MAX);
+        let map = |r: &Row<'_>| r.get::<_, Option<String>>(0);
+        let rows = if !prefix.is_empty()
+            && let Some(hi) = prefix_upper_bound(prefix)
+        {
+            self.query(RECENT_RANGE_SQL, &[&prefix, &hi, &cap], None, map)?
+        } else {
+            self.query(RECENT_SQL, &[&cap], None, map)?
+        };
+        for id in rows
+            .into_iter()
+            .flatten()
+            .filter(|id| prefix.is_empty() || id.starts_with(prefix))
+        {
+            if selected.len() >= limit {
+                break;
+            }
+            selected.insert(id);
+        }
+        Ok(selected)
+    }
+
+    fn load_specs(&self, entries: &[StoredEntry]) -> Result<Vec<StoredSpecArtifact>, StoreError> {
         let mut hashes: BTreeSet<String> = entries.iter().map(|e| e.spec_version.clone()).collect();
         for e in entries.iter().filter(|e| e.kind == "case-moved") {
             hashes.extend(
@@ -110,7 +196,7 @@ impl Reader<'_> {
         self.query(SPEC_SQL, &[], Some(&hashes), map_artifact_row)
     }
 
-    pub(super) fn read_head(&self) -> Result<ActiveProjectionHead, StoreError> {
+    fn read_head(&self) -> Result<ActiveProjectionHead, StoreError> {
         let map = |r: &Row<'_>| {
             Ok((
                 r.get(0)?,
@@ -273,30 +359,38 @@ impl Reader<'_> {
         Ok((seats, full, sum))
     }
 
-    pub(super) fn query<T>(
+    fn query<T>(
         &self,
         sql: &str,
         p: &[&dyn ToSql],
         in_set: Option<&BTreeSet<String>>,
-        map: impl FnMut(&Row<'_>) -> Result<T, SqlErr>,
+        mut map: impl FnMut(&Row<'_>) -> Result<T, SqlErr>,
     ) -> Result<Vec<T>, StoreError> {
-        let (q, refs);
-        let (sql, params) = match in_set {
-            Some(s) if s.is_empty() => return Ok(Vec::new()),
-            Some(s) => {
-                refs = s.iter().map(|x| -> &dyn ToSql { x }).collect::<Vec<_>>();
-                q = sql.replace("{}", &vec!["?"; s.len()].join(", "));
-                (q.as_str(), refs.as_slice())
-            }
-            None => (sql, p),
+        let Some(set) = in_set else {
+            return self
+                .0
+                .db
+                .query_rows(sql, p, map)
+                .map_err(|e| map_files_err(&e));
         };
-        self.0
-            .db
-            .query_rows(sql, params, map)
-            .map_err(|e| map_files_err(&e))
+        if set.is_empty() {
+            return Ok(Vec::new());
+        }
+        let items: Vec<&dyn ToSql> = set.iter().map(|x| -> &dyn ToSql { x }).collect();
+        let mut out = Vec::new();
+        for chunk in items.chunks(SQL_IN_CHUNK) {
+            let q = sql.replace("{}", &vec!["?"; chunk.len()].join(", "));
+            let rows = self
+                .0
+                .db
+                .query_rows(&q, chunk, &mut map)
+                .map_err(|e| map_files_err(&e))?;
+            out.extend(rows);
+        }
+        Ok(out)
     }
 
-    pub(super) fn str_set(
+    fn str_set(
         &self,
         sql: &str,
         p: &[&dyn ToSql],
@@ -309,18 +403,43 @@ impl Reader<'_> {
             .collect())
     }
 
-    pub(super) fn entries(
+    fn entries(
         &self,
         clause: &str,
         p: &[&dyn ToSql],
         set: Option<&BTreeSet<String>>,
     ) -> Result<Vec<StoredEntry>, StoreError> {
         let sql = format!("SELECT {FACT_COLUMNS} FROM facts WHERE {clause}");
-        decode_raw_rows(self.query(&sql, p, set, map_raw_entry_row)?)
+        let mut out = decode_raw_rows(self.query(&sql, p, set, map_raw_entry_row)?)?;
+        if set.is_some_and(|s| s.len() > SQL_IN_CHUNK) {
+            out.sort_by_key(|e| e.seq.unwrap_or(0));
+            out.dedup_by_key(|e| e.seq);
+        }
+        Ok(out)
     }
 }
 
-pub(super) fn scan_ids(v: &ExactJson, full: &BTreeSet<String>, out: &mut BTreeSet<String>) {
+const fn empty_projection_inputs(head: ActiveProjectionHead) -> ActiveProjectionInputs {
+    ActiveProjectionInputs {
+        head,
+        entries: Vec::new(),
+        spec_artifacts: Vec::new(),
+        rules_artifacts: Vec::new(),
+    }
+}
+
+fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut bytes = prefix.as_bytes().to_vec();
+    while let Some(last) = bytes.pop() {
+        if last < 0x7f {
+            bytes.push(last.saturating_add(1));
+            return String::from_utf8(bytes).ok();
+        }
+    }
+    None
+}
+
+fn scan_ids(v: &ExactJson, full: &BTreeSet<String>, out: &mut BTreeSet<String>) {
     if let Some(s) = v.as_str() {
         if CaseId::new(s).is_ok() && !full.contains(s) {
             out.insert(s.to_owned());
