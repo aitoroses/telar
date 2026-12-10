@@ -165,18 +165,30 @@ impl SqliteTrailStore {
         decode_raw_rows(raw_rows)
     }
 
-    pub fn last_seq(&self) -> Result<u64, StoreError> {
-        let raw = self
-            .db
-            .query_rows("SELECT COALESCE(MAX(seq), 0) FROM facts", &[], |row| {
-                row.get::<_, i64>(0)
-            })
-            .map_err(|err| map_files_err(&err))?
-            .pop()
-            .unwrap_or(0);
-        u64::try_from(raw).map_err(|err| StoreError::Backend {
-            message: format!("bad seq {raw}: {err}"),
-        })
+    pub fn watch_state(&self) -> Result<(i64, u64), StoreError> {
+        self.db.with_read_transaction(
+            |err| map_files_err(&err),
+            || {
+                let version = self
+                    .db
+                    .query_rows("PRAGMA data_version", &[], |row| row.get::<_, i64>(0))
+                    .map_err(|err| map_files_err(&err))?
+                    .pop()
+                    .unwrap_or(0);
+                let raw_seq = self
+                    .db
+                    .query_rows("SELECT COALESCE(MAX(seq), 0) FROM facts", &[], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .map_err(|err| map_files_err(&err))?
+                    .pop()
+                    .unwrap_or(0);
+                let last_seq = u64::try_from(raw_seq).map_err(|err| StoreError::Backend {
+                    message: format!("bad seq {raw_seq}: {err}"),
+                })?;
+                Ok((version, last_seq))
+            },
+        )
     }
 
     pub fn read_case_data_entries(

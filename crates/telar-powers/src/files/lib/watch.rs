@@ -16,7 +16,11 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 type WatchTarget = (PathBuf, Vec<OsString>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WatchChange;
+pub enum WatchChange {
+    File,
+    FileCloseWrite,
+    Dir,
+}
 
 pub struct FileWatcher {
     watchers: Vec<RecommendedWatcher>,
@@ -162,16 +166,26 @@ fn watch_existing_siblings(
     Ok(())
 }
 
+const fn is_close_write(kind: EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Access(AccessKind::Close(AccessMode::Write))
+    )
+}
+
 const fn is_ignored_access(kind: EventKind) -> bool {
-    matches!(kind, EventKind::Access(_))
-        && !matches!(
-            kind,
-            EventKind::Access(AccessKind::Close(AccessMode::Write))
-        )
+    matches!(kind, EventKind::Access(_)) && !is_close_write(kind)
 }
 
 fn dispatch_file_event(event: &Event, names: &[OsString], tx: &Sender<WatchChange>) {
-    if matches_file_event(event, names) && tx.send(WatchChange).is_err() {}
+    if matches_file_event(event, names) {
+        let change = if is_close_write(event.kind) {
+            WatchChange::FileCloseWrite
+        } else {
+            WatchChange::File
+        };
+        if tx.send(change).is_err() {}
+    }
 }
 
 fn matches_file_event(event: &Event, names: &[OsString]) -> bool {
@@ -209,7 +223,7 @@ fn build_dir_json_watcher(
     let mut watcher = recommended_watcher(move |res: notify::Result<Event>| {
         if let Ok(event) = res
             && matches_json_dir_event(&event, &watch_dir, &subdirs)
-            && tx.send(WatchChange).is_err()
+            && tx.send(WatchChange::Dir).is_err()
         {}
     })
     .map_err(|err| watch_err(&err))?;
@@ -299,7 +313,7 @@ mod tests {
         let early_modify =
             Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any))).add_path(wal.clone());
         dispatch_file_event(&early_modify, &names, &tx);
-        assert_eq!(rx.try_recv().ok(), Some(WatchChange));
+        assert_eq!(rx.try_recv().ok(), Some(WatchChange::File));
 
         let read_open =
             Event::new(EventKind::Access(AccessKind::Open(AccessMode::Any))).add_path(wal.clone());
@@ -316,7 +330,7 @@ mod tests {
             Event::new(EventKind::Access(AccessKind::Close(AccessMode::Write))).add_path(wal);
         assert!(matches_file_event(&wal_close_write, &names));
         dispatch_file_event(&wal_close_write, &names, &tx);
-        assert_eq!(rx.try_recv().ok(), Some(WatchChange));
+        assert_eq!(rx.try_recv().ok(), Some(WatchChange::FileCloseWrite));
 
         let dir = PathBuf::from("state");
         let json_close_write = Event::new(EventKind::Access(AccessKind::Close(AccessMode::Write)))

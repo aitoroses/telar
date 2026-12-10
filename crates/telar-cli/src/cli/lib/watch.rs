@@ -7,8 +7,9 @@ use super::refusal::cli_refusal;
 use std::io::{self, ErrorKind, Write};
 use std::path::PathBuf;
 use telar_core::case::Refusal;
-use telar_powers::files::{FileWatcher, FilesError, FilesPower};
+use telar_powers::files::{FileWatcher, FilesError, FilesPower, WatchChange};
 use telar_powers::process::ExitCode;
+use telar_store::sqlite::SqliteTrailStore;
 use telar_view::doc::{CaseDoc, CasesDoc, StatusDoc, StoryDoc};
 
 const CLEAR_HOME: &[u8] = b"\x1b[2J\x1b[H";
@@ -72,30 +73,88 @@ impl WatchEnv {
     }
 }
 
+struct TrailProbe {
+    home: InstallationHome,
+    store: Option<SqliteTrailStore>,
+    last_state: Option<(i64, u64)>,
+}
+
+impl TrailProbe {
+    fn open(home: InstallationHome) -> Self {
+        let store = open_readonly_store(&home).ok();
+        let last_state = store.as_ref().and_then(|s| s.watch_state().ok());
+        Self {
+            home,
+            store,
+            last_state,
+        }
+    }
+
+    fn sample(&self) -> Option<(i64, u64)> {
+        if !self.home.has_trail() {
+            return None;
+        }
+        self.store.as_ref()?.watch_state().ok()
+    }
+
+    fn read_seq(&mut self) -> Option<u64> {
+        let sampled = self.sample();
+        self.last_state = sampled;
+        sampled.map(|(_, seq)| seq)
+    }
+
+    fn has_changed(&mut self) -> bool {
+        let sampled = self.sample();
+        let changed = sampled != self.last_state;
+        self.last_state = sampled;
+        changed
+    }
+}
+
 pub(super) struct WatchHandle {
     watcher: FileWatcher,
     pending_state: Vec<PendingState>,
-    homes: Vec<InstallationHome>,
+    probes: Vec<TrailProbe>,
+}
+
+impl WatchHandle {
+    fn any_trail_changed(&mut self) -> bool {
+        let mut changed = false;
+        for probe in &mut self.probes {
+            if probe.has_changed() {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn process_burst(&mut self, first: WatchChange) -> Result<bool, Refusal> {
+        let mut close_write_only = first == WatchChange::FileCloseWrite;
+        while let Some(next) = self.watcher.try_recv() {
+            if next != WatchChange::FileCloseWrite {
+                close_write_only = false;
+            }
+        }
+        attach_pending_state(self)?;
+        Ok(!close_write_only || self.any_trail_changed())
+    }
 }
 
 impl WatchSource for WatchHandle {
     fn wait_change(&mut self) -> Result<bool, Refusal> {
-        if self.watcher.recv().is_err() {
-            return Ok(false);
+        loop {
+            let Ok(first) = self.watcher.recv() else {
+                return Ok(false);
+            };
+            if self.process_burst(first)? {
+                return Ok(true);
+            }
         }
-        while self.watcher.try_recv().is_some() {}
-        attach_pending_state(self)?;
-        Ok(true)
     }
 
     fn trail_seq(&mut self) -> Vec<Option<u64>> {
-        self.homes.iter().map(read_trail_last_seq).collect()
+        self.probes.iter_mut().map(TrailProbe::read_seq).collect()
     }
-}
-
-fn read_trail_last_seq(home: &InstallationHome) -> Option<u64> {
-    let store = open_readonly_store(home).ok()?;
-    store.last_seq().ok()
 }
 
 struct PendingState {
@@ -143,14 +202,14 @@ pub(super) fn open_context_watcher(
 pub(super) fn open_watcher(targets: &[WatchTarget<'_>]) -> Result<Option<WatchHandle>, Refusal> {
     let mut watcher: Option<FileWatcher> = None;
     let mut pending_state = Vec::new();
-    let mut homes = Vec::new();
+    let mut probes = Vec::new();
     for target in targets {
         let share = target
             .home
             .share_files()
             .map_err(|msg| cli_refusal("TRAIL_ERROR", msg, "Check the installation home."))?;
         match attach_trail(&mut watcher, &share, &target.home.name) {
-            Ok(()) => homes.push(target.home.clone()),
+            Ok(()) => probes.push(TrailProbe::open(target.home.clone())),
             Err(_) if targets.len() > 1 => continue,
             Err(refusal) => return Err(refusal),
         }
@@ -163,7 +222,7 @@ pub(super) fn open_watcher(targets: &[WatchTarget<'_>]) -> Result<Option<WatchHa
     Ok(watcher.map(|w| WatchHandle {
         watcher: w,
         pending_state,
-        homes,
+        probes,
     }))
 }
 
@@ -404,4 +463,72 @@ pub(super) fn case_key(doc: &CaseDoc) -> io::Result<String> {
 
 pub(super) fn story_key(doc: &StoryDoc) -> io::Result<String> {
     serde_json::to_string(doc).map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StateWatch, WatchTarget, open_watcher};
+    use crate::cli::lib::home::{InstallationHome, TRAIL_FILE};
+    use crate::cli::lib::query::open_readonly_store;
+    use std::fs;
+    use telar_core::world::{GrantIssuer, PowerKind};
+    use telar_powers::files::{FilesPower, WatchChange};
+    use telar_store::sqlite::SqliteTrailStore;
+
+    fn open_rw_trail(home: &InstallationHome) -> SqliteTrailStore {
+        fs::create_dir_all(&home.share_dir).unwrap();
+        let kind = PowerKind::Files {
+            root: home.share_dir.to_str().unwrap().to_owned(),
+        };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        let files = FilesPower::from_grant(grant).unwrap();
+        let db = files.open_sqlite(TRAIL_FILE).unwrap();
+        SqliteTrailStore::open_granted(db).unwrap()
+    }
+
+    #[test]
+    fn idle_wal_writer_and_ro_reader_closes_do_not_trigger_probe_change() {
+        let dir = telar_scratch::scratch("watch-idle-wal").unwrap();
+        let home = InstallationHome {
+            name: String::from("idle"),
+            config_dir: dir.join("cfg"),
+            share_dir: dir.join("share"),
+            state_dir: dir.join("state"),
+        };
+        let writer = open_rw_trail(&home);
+        writer
+            .handle()
+            .execute_batch("INSERT INTO spec_artifacts (cases_hash, canonical_json, stored_at_ms) VALUES ('h0', '{}', 1)")
+            .unwrap();
+
+        let target = [WatchTarget {
+            home: &home,
+            state: StateWatch::TrailOnly,
+        }];
+        let mut handle = open_watcher(&target).unwrap().unwrap();
+        assert!(!handle.process_burst(WatchChange::FileCloseWrite).unwrap());
+
+        for _ in 0..3 {
+            let reader = open_readonly_store(&home).unwrap();
+            let (_, seq) = reader.watch_state().unwrap();
+            assert_eq!(seq, 0);
+            drop(reader);
+            while let Some(ev) = handle.watcher.try_recv() {
+                assert!(!handle.process_burst(ev).unwrap());
+            }
+            assert!(!handle.process_burst(WatchChange::FileCloseWrite).unwrap());
+            assert_eq!(handle.watcher.try_recv(), None);
+        }
+
+        let initial_state = handle.probes[0].last_state;
+        writer
+            .handle()
+            .execute_batch("INSERT INTO spec_artifacts (cases_hash, canonical_json, stored_at_ms) VALUES ('h1', '{}', 2)")
+            .unwrap();
+        while handle.watcher.try_recv().is_some() {}
+        assert!(handle.process_burst(WatchChange::FileCloseWrite).unwrap());
+        assert_ne!(handle.probes[0].last_state, initial_state);
+        assert!(!handle.process_burst(WatchChange::FileCloseWrite).unwrap());
+        drop(writer);
+    }
 }

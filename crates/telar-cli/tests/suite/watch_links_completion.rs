@@ -1006,6 +1006,7 @@ export function call(frame) {
 
     struct CommitDuringRenderSource<'a> {
         home: &'a Home,
+        probe: SqliteTrailStore,
         wakes: usize,
         seq_reads: usize,
         committed: bool,
@@ -1031,19 +1032,28 @@ export function call(frame) {
                 answer_verdict(self.home, "s-000002", "c-000002");
                 self.committed = true;
             }
-            let store = open_granted_store(self.home.trail().parent().unwrap());
-            vec![store.last_seq().ok()]
+            vec![self.probe.watch_state().ok().map(|(_, seq)| seq)]
         }
+    }
+
+    fn open_ro_trail(dir: &Path) -> SqliteTrailStore {
+        let kind = PowerKind::Files {
+            root: dir.to_str().unwrap().to_owned(),
+        };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        let files = FilesPower::from_grant(grant).unwrap();
+        let db = files.open_existing_sqlite("trail.sqlite").unwrap();
+        SqliteTrailStore::open_existing_granted(db).unwrap()
     }
 
     #[test]
     fn watch_rereads_until_last_seq_is_stable_after_pre_commit_wake() {
         let home = base("s5-watch-stable-seq");
-        let pre_seq = open_granted_store(home.trail().parent().unwrap())
-            .last_seq()
-            .unwrap();
+        let probe = open_ro_trail(home.trail().parent().unwrap());
+        let (_, pre_seq) = probe.watch_state().unwrap();
         let source = CommitDuringRenderSource {
             home: &home,
+            probe,
             wakes: 0,
             seq_reads: 0,
             committed: false,
@@ -1054,14 +1064,86 @@ export function call(frame) {
             watch_case_with_source(watch_env(&home, None), &query, source, &mut out, &mut err)
                 .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
-        let post_seq = open_granted_store(home.trail().parent().unwrap())
-            .last_seq()
+        let (_, post_seq) = open_ro_trail(home.trail().parent().unwrap())
+            .watch_state()
             .unwrap();
         assert!(post_seq > pre_seq);
         let frames = parse_ndjson(&out);
         assert_eq!(frames.len(), 2, "expected 2 frames: {frames:?}");
         assert_eq!(frames[0]["state"], "asked");
         assert_eq!(frames[1]["state"], "done");
+    }
+
+    struct IdleWriterCloseWriteSource<'a> {
+        home: &'a Home,
+        probe: SqliteTrailStore,
+        last_state: Option<(i64, u64)>,
+        idle_wakes_left: usize,
+        probes: &'a mut usize,
+        dropped_close_writes: &'a mut usize,
+    }
+
+    impl IdleWriterCloseWriteSource<'_> {
+        fn probe_idle_wake(&mut self) -> bool {
+            let _ro_reader = open_ro_trail(self.home.trail().parent().unwrap());
+            *self.probes = self.probes.saturating_add(1);
+            let sampled = self.probe.watch_state().ok();
+            let changed = sampled != self.last_state;
+            self.last_state = sampled;
+            if !changed {
+                *self.dropped_close_writes = self.dropped_close_writes.saturating_add(1);
+            }
+            changed
+        }
+    }
+
+    impl WatchSource for IdleWriterCloseWriteSource<'_> {
+        fn wait_change(&mut self) -> Result<bool, Refusal> {
+            let remaining = self.idle_wakes_left;
+            self.idle_wakes_left = 0;
+            Ok((0..remaining).any(|_| self.probe_idle_wake()))
+        }
+
+        fn trail_seq(&mut self) -> Vec<Option<u64>> {
+            *self.probes = self.probes.saturating_add(1);
+            let sampled = self.probe.watch_state().ok();
+            self.last_state = sampled;
+            vec![sampled.map(|(_, seq)| seq)]
+        }
+    }
+
+    #[test]
+    fn watch_idle_wal_writer_bounds_probes_and_emits_no_extra_frames() {
+        let home = base("s5-watch-idle-wal");
+        let trail_dir = home.trail().parent().unwrap().to_path_buf();
+        let idle_writer = open_granted_store(&trail_dir);
+        let probe = open_ro_trail(&trail_dir);
+        let last_state = probe.watch_state().ok();
+        let (mut probes, mut dropped) = (0_usize, 0_usize);
+        let source = IdleWriterCloseWriteSource {
+            home: &home,
+            probe,
+            last_state,
+            idle_wakes_left: 5,
+            probes: &mut probes,
+            dropped_close_writes: &mut dropped,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let query = vec![String::from("c-000002")];
+        let code =
+            watch_case_with_source(watch_env(&home, None), &query, source, &mut out, &mut err)
+                .unwrap();
+        drop(idle_writer);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(dropped, 5);
+        assert_eq!(probes, 7);
+        let frames = parse_ndjson(&out);
+        assert_eq!(
+            frames.len(),
+            1,
+            "idle writer emitted extra frames: {frames:?}"
+        );
+        assert_eq!(frames[0]["state"], "asked");
     }
 
     #[test]
