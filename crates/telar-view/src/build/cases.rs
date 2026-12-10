@@ -614,7 +614,7 @@ fn matches_waiting_on(inst: &InstanceCases<'_>, id: &CaseId, target: &str) -> bo
                 .world
                 .seat_messages(s)
                 .iter()
-                .any(|m| m.is_open_unread() && &m.case_id == id)
+                .any(|m| m.is_actionable_unread() && &m.case_id == id)
     };
     if target == "me" {
         return inst.viewer_seat.is_some_and(by_seat);
