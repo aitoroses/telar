@@ -1,8 +1,14 @@
+mod checkpoint;
 mod local;
 mod projection;
 mod view;
 
+pub use self::checkpoint::{
+    PROJECTION_CACHE_FILE, ProjectionCheckpointStore, StoredCheckpointRow,
+    load_or_update_projection,
+};
 pub use self::local::{StoredNoticeReply, StuckNoticeReplyStore};
+pub use self::projection::DeltaPlan;
 pub use self::view::ViewFilter;
 use self::view::copy_view;
 
@@ -12,7 +18,7 @@ use rusqlite::types::{Type, Value as SqlValue, ValueRef};
 use rusqlite::{Error as RusqliteError, Row, ToSql, params};
 use serde_json::{Map, Number, Value};
 use std::collections::BTreeSet;
-use telar_core::case::ActiveProjectionInputs;
+use telar_core::case::{ActiveProjectionInputs, ProjectionHead, ProjectionScope};
 use telar_core::protocol::{
     CaseId, CasesHash, JsonInteger, RulesSpec, parse_exact_json, sha256_hex,
 };
@@ -155,6 +161,30 @@ impl SqliteTrailStore {
         on_stage: impl FnMut(u8),
     ) -> Result<ActiveProjectionInputs, StoreError> {
         projection::read_active_projection_between(self, target_seat, on_stage)
+    }
+
+    pub fn read_spec_artifacts_by_hashes(
+        &self,
+        hashes: &BTreeSet<String>,
+    ) -> Result<Vec<StoredSpecArtifact>, StoreError> {
+        projection::read_spec_artifacts(self, hashes)
+    }
+
+    pub fn read_rules_artifacts_by_hashes(
+        &self,
+        hashes: &BTreeSet<String>,
+    ) -> Result<Vec<StoredRulesArtifact>, StoreError> {
+        projection::read_rules_artifacts(self, hashes)
+    }
+
+    pub fn load_projection_delta(
+        &self,
+        head: &ProjectionHead,
+        scope: &ProjectionScope,
+        known_cases: &BTreeSet<CaseId>,
+        target_seat: Option<&str>,
+    ) -> Result<DeltaPlan, StoreError> {
+        projection::load_delta(self, head, scope, known_cases, target_seat)
     }
 
     pub fn read_case(&self, case: &CaseId) -> Result<Vec<StoredEntry>, StoreError> {

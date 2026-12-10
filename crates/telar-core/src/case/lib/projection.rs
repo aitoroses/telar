@@ -1,5 +1,8 @@
 use super::acks::{apply_ack_missed, mark_met, record_message_read};
 use super::adoption::AdoptedVersion;
+use super::checkpoint::{
+    ProjectionCheckpoint, ProjectionScope, build_checkpoint, restore_checkpoint,
+};
 use super::computed::{BatchEvaluator, CaseSeams, RecordedPlugins, recorded_answers};
 use super::delivery::{MessageMeta, apply_delivery_inner, record_message_and_queue_deliveries};
 use super::effects::ChildOpenPolicy;
@@ -18,9 +21,11 @@ use super::{
 use crate::protocol::{CasesHash, CasesSpec, FactId, ValidatorRegistry};
 use crate::seat::SeatLabels;
 use crate::trail::{
-    CheckMethod, Entry, Fact, MessageOrigin, StoredEntry, StoredRulesArtifact, StoredSpecArtifact,
+    CheckMethod, Entry, Fact, MessageOrigin, Seq, StoredEntry, StoredRulesArtifact,
+    StoredSpecArtifact,
 };
 use crate::world::SendOrigin;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActiveProjectionHead {
@@ -37,7 +42,9 @@ pub struct ActiveProjectionInputs {
     pub rules_artifacts: Vec<StoredRulesArtifact>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+pub type ProjectionDeltaInputs = ActiveProjectionInputs;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ProjectionHead {
     pub first_fact_id: Option<FactId>,
@@ -47,40 +54,67 @@ pub struct ProjectionHead {
 
 #[derive(Debug, Clone)]
 pub struct SeatProjection {
-    reducer: WorldReducer,
-    head: ProjectionHead,
+    pub(super) reducer: WorldReducer,
+    pub(super) head: ProjectionHead,
 }
 
 impl SeatProjection {
     pub fn from_active_inputs(
         inputs: ActiveProjectionInputs,
         known_specs: &[CasesSpec],
-        (vals, evals): Seams<'_>,
+        seams: Seams<'_>,
     ) -> Result<Self, ReplayError> {
         let head = check_head(&inputs.head)?;
         let mut red = WorldReducer::new();
         red.rules.load_stored(inputs.rules_artifacts)?;
         load_stored_spec_artifacts(&mut red, inputs.spec_artifacts, known_specs)?;
-        let (mut entries, mut prev) = (Vec::with_capacity(inputs.entries.len()), 0);
-        for raw in inputs.entries {
-            let e = raw.check()?;
-            let seq = e.seq().ok_or(ReplayError::InvalidSequence)?.as_u64();
-            if seq <= prev || seq > head.last_seq {
-                return Err(ReplayError::InvalidSequence);
-            }
-            prev = seq;
-            entries.push(e);
-        }
-        for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
-            let (mut plugins, mut memo) = (RecordedPlugins(&mut *evals), recorded_answers(batch)?);
-            let mut eval = BatchEvaluator::new(&mut plugins, &mut memo);
-            for e in batch {
-                apply_entry(&mut red, e, (vals, &mut eval))?;
-            }
-            red.table.clear_batch_state();
-        }
-        red.table.state_seq = head.last_seq;
+        replay_checked(&mut red, inputs.entries, 0, &head, seams)?;
         Ok(Self { reducer: red, head })
+    }
+
+    pub fn apply_delta(
+        &mut self,
+        inputs: ProjectionDeltaInputs,
+        known_specs: &[CasesSpec],
+        seams: Seams<'_>,
+    ) -> Result<(), ReplayError> {
+        let new_head = check_head(&inputs.head)?;
+        if new_head.last_seq == self.head.last_seq {
+            return (new_head == self.head && inputs.entries.is_empty())
+                .then_some(())
+                .ok_or(ReplayError::InvalidSequence);
+        }
+        if new_head.last_seq < self.head.last_seq
+            || (self.head.last_seq > 0 && self.head.first_fact_id != new_head.first_fact_id)
+        {
+            return Err(ReplayError::InvalidSequence);
+        }
+        self.reducer.rules.load_stored(inputs.rules_artifacts)?;
+        load_stored_spec_artifacts(&mut self.reducer, inputs.spec_artifacts, known_specs)?;
+        replay_checked(
+            &mut self.reducer,
+            inputs.entries,
+            self.head.last_seq,
+            &new_head,
+            seams,
+        )?;
+        self.head = new_head;
+        Ok(())
+    }
+
+    pub fn from_checkpoint(
+        cp: ProjectionCheckpoint,
+        specs: Vec<StoredSpecArtifact>,
+        rules: Vec<StoredRulesArtifact>,
+        known_specs: &[CasesSpec],
+    ) -> Result<Self, ReplayError> {
+        let (reducer, head) = restore_checkpoint(cp, specs, rules, known_specs)?;
+        Ok(Self { reducer, head })
+    }
+
+    #[must_use]
+    pub fn to_checkpoint(&self, scope: ProjectionScope) -> ProjectionCheckpoint {
+        build_checkpoint(self, scope)
     }
 
     #[must_use]
@@ -92,6 +126,41 @@ impl SeatProjection {
     pub fn build_world(&self, seams: Seams<'_>) -> ReplayedWorld {
         build_replayed_world(&self.reducer, Vec::new(), seams)
     }
+}
+
+fn replay_checked(
+    red: &mut WorldReducer,
+    raws: Vec<StoredEntry>,
+    min_seq: u64,
+    head: &ProjectionHead,
+    (vals, evals): Seams<'_>,
+) -> Result<(), ReplayError> {
+    let (mut entries, mut prev) = (Vec::with_capacity(raws.len()), min_seq);
+    for raw in raws {
+        let e = raw.check()?;
+        let seq = e.seq().ok_or(ReplayError::InvalidSequence)?.as_u64();
+        if seq <= prev || seq > head.last_seq {
+            return Err(ReplayError::InvalidSequence);
+        }
+        prev = seq;
+        entries.push(e);
+    }
+    if let Some(last) = entries.last()
+        && last.seq().map(Seq::as_u64) == Some(head.last_seq)
+        && head.last_fact_id.as_ref() != Some(last.id())
+    {
+        return Err(ReplayError::InvalidSequence);
+    }
+    for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
+        let (mut plugins, mut memo) = (RecordedPlugins(&mut *evals), recorded_answers(batch)?);
+        let mut eval = BatchEvaluator::new(&mut plugins, &mut memo);
+        for e in batch {
+            apply_entry(red, e, (vals, &mut eval))?;
+        }
+        red.table.clear_batch_state();
+    }
+    red.table.state_seq = head.last_seq;
+    Ok(())
 }
 
 fn check_head(raw: &ActiveProjectionHead) -> Result<ProjectionHead, ReplayError> {

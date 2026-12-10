@@ -15,5 +15,7 @@ pub use self::lib::{
     replay_view_from_store_with,
 };
 pub use self::lib::{
-    ActiveProjectionHead, ActiveProjectionInputs, ProjectionHead, SeatProjection, WorldReducer,
+    ActiveProjectionHead, ActiveProjectionInputs, PROJECTION_CHECKPOINT_VERSION,
+    ProjectionCheckpoint, ProjectionDeltaInputs, ProjectionHead, ProjectionScope, SeatProjection,
+    WorldReducer,
 };

@@ -1,3 +1,4 @@
+use super::checkpoint::wait_targets_serde;
 use super::computed::{CaseEvaluator, CaseSeams};
 use super::effects::{
     CausalMeta, EffectProblem, WithdrawEffectContext, recompute_withdraw_effects,
@@ -21,6 +22,7 @@ use crate::trail::{ChildEndOutcome, Entry, Fact, TrailStore, WaitClearCause, Wai
 use crate::world::{CheckEvaluator, Clock, Evaluation, EvaluatorError};
 use core::cmp::Ordering;
 use core::fmt;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 struct CaseEvaluatorCheck<'a>(&'a mut dyn CaseEvaluator);
@@ -42,10 +44,11 @@ impl CheckEvaluator for CaseEvaluatorCheck<'_> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveWait {
     pub by_seat: SeatId,
     pub by_role: RoleName,
+    #[serde(with = "wait_targets_serde")]
     pub targets: Vec<WaitTarget>,
     pub reason: Option<NonEmptyString>,
 }

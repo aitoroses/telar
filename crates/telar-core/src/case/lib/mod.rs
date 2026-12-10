@@ -3,6 +3,7 @@ mod admission;
 mod adoption;
 mod answer;
 mod brief;
+mod checkpoint;
 mod computed;
 mod delivery;
 mod digest;
@@ -40,6 +41,7 @@ pub use self::brief::{
     BriefContractGuide, BriefDebt, BriefFileRef, BriefGuideSet, BriefParentOrder, BriefStep,
     BriefStepGuide, BriefYou, SeatBrief,
 };
+pub use self::checkpoint::{PROJECTION_CHECKPOINT_VERSION, ProjectionCheckpoint, ProjectionScope};
 pub use self::delivery::AckStatus;
 pub use self::engine::Engine;
 pub use self::engine_errors::{
@@ -53,7 +55,8 @@ pub use self::optional_steps::OptionalStep;
 pub use self::progress::{CaseProgress, MissingNeed, UnreadCaseMessage};
 pub use self::project::{ProjectedCase, project_cases};
 pub use self::projection::{
-    ActiveProjectionHead, ActiveProjectionInputs, ProjectionHead, SeatProjection,
+    ActiveProjectionHead, ActiveProjectionInputs, ProjectionDeltaInputs, ProjectionHead,
+    SeatProjection,
 };
 pub use self::queries::{
     AnswerNeed, DebtReason, DebtSubject, MessageMove, OpenDebt, OpenReceipt, ReceiptKind,
@@ -82,6 +85,7 @@ use crate::trail::{
 use crate::world::{CheckEvaluator, TimestampMs};
 use core::cmp::Ordering;
 use core::ops::Deref;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
@@ -98,7 +102,7 @@ impl CheckOutcome {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CasePhase {
     Open,
     FinalPendingEffects,
@@ -118,7 +122,7 @@ impl CasePhase {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaseSnapshot {
     id: CaseId,
     protocol: ProtocolName,
@@ -207,7 +211,7 @@ pub enum ActionOutcome {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingAction {
     case_id: CaseId,
     request: FactId,
@@ -467,6 +471,8 @@ pub enum ReplayError {
     InvalidWait { case_id: String, reason: String },
     #[error("invalid withdraw on {case_id}: {reason}")]
     InvalidWithdraw { case_id: String, reason: String },
+    #[error("invalid projection checkpoint: {reason}")]
+    InvalidCheckpoint { reason: String },
 }
 
 pub(super) enum CheckArgProblem {
@@ -474,7 +480,7 @@ pub(super) enum CheckArgProblem {
     InvalidArgs(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct PendingBound {
     pub bound: BoundKey,
     pub step: StepName,
@@ -518,7 +524,8 @@ pub(super) struct BatchMessage {
     pub message_kind: MessageKindName,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
 pub(super) struct ExactCheckArgs(pub DataMap);
 
 pub(super) type Seams<'a> = (&'a ValidatorRegistry, &'a mut dyn CheckEvaluator);
@@ -545,11 +552,14 @@ impl PartialEq for ExactCheckArgs {
 
 impl Eq for ExactCheckArgs {}
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct CaseRecord {
     pub snapshot: CaseSnapshot,
+    #[serde(with = "checkpoint::entries_serde")]
     pub observations: ComputedHolds,
+    #[serde(with = "checkpoint::entries_serde")]
     pub effective_bounds: BTreeMap<BoundKey, BoundLimit>,
+    #[serde(with = "checkpoint::entries_serde")]
     pub bound_counts: BTreeMap<BoundKey, u64>,
     pub pending_bound: Option<PendingBound>,
     pub locked_bounds: BTreeSet<BoundKey>,
@@ -566,7 +576,7 @@ pub(super) struct CaseRecord {
     pub slot_visits: BTreeMap<SlotName, u64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum BoundRule {
     Linked,
     PreT8a,
@@ -679,9 +689,10 @@ pub(super) struct CaseTable {
     pub adopted_spec: Option<CasesHash>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct SourceRecord {
     pub keys: BTreeSet<NonEmptyString>,
+    #[serde(with = "checkpoint::source_event_serde")]
     pub last: SourceEvent,
 }
 

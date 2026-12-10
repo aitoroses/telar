@@ -9,7 +9,7 @@ use super::schema::DataMap;
 use super::template::{GuideTemplate, ParsedTemplate};
 use core::fmt;
 use core::num::NonZeroU64;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
@@ -411,7 +411,7 @@ pub enum EffectSpec {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct BoundLimit(JsonInteger);
 
 impl BoundLimit {
@@ -436,6 +436,13 @@ impl BoundLimit {
     }
 }
 
+impl<'de> Deserialize<'de> for BoundLimit {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::from_json_integer(JsonInteger::deserialize(deserializer)?)
+            .ok_or_else(|| D::Error::custom("bound limit must be positive"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundByField {
     pub field: String,
@@ -450,7 +457,7 @@ pub struct BoundSpec {
     pub guide: Option<GuideTemplate>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum BoundKey {
     Inline(StepName),
     Shared(BoundName),

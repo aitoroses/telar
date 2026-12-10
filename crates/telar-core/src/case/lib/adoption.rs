@@ -5,6 +5,7 @@ use crate::protocol::{
     RoleName, RosterHash, RulesHash, RulesSpec, SlotLimit, SlotName, verify_bindings_for_protocols,
 };
 use crate::trail::{Entry, Fact, StoredRulesArtifact, TrailStore};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +29,7 @@ impl AdoptionPlan {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct AdoptedVersion {
     pub(super) cases: CasesHash,
     pub(super) roster: RosterHash,

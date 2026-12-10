@@ -3,6 +3,7 @@ use crate::protocol::{
     CaseId, FactId, MessageKindName, NonEmptyString, ProtocolName, RoleName, SchemaName, StepName,
 };
 use crate::seat::SeatId;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -30,7 +31,7 @@ pub enum SendSubject {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SendOrigin {
     Step { step: StepName },
     Seat { seat: SeatId, role: RoleName },

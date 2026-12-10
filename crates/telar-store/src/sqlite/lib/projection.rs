@@ -4,9 +4,22 @@ use super::{
 };
 use rusqlite::{Error as SqlErr, Row, ToSql};
 use std::collections::BTreeSet;
-use telar_core::case::{ActiveProjectionHead, ActiveProjectionInputs};
-use telar_core::protocol::{CaseId, ExactJson, RulesSpec};
-use telar_core::trail::{StoreError, StoredEntry, TrailStore};
+use telar_core::case::{
+    ActiveProjectionHead, ActiveProjectionInputs, ProjectionDeltaInputs, ProjectionHead,
+    ProjectionScope,
+};
+use telar_core::protocol::{CaseId, ExactJson, FactId, RulesSpec};
+use telar_core::seat::SeatId;
+use telar_core::trail::{
+    StoreError, StoredEntry, StoredRulesArtifact, StoredSpecArtifact, TrailStore,
+};
+
+#[derive(Debug, Clone)]
+pub enum DeltaPlan {
+    UpToDate,
+    Apply(ProjectionDeltaInputs),
+    Rebuild,
+}
 
 type HeadMeta = (ActiveProjectionHead, Vec<StoredEntry>, bool);
 type TargetCase = Option<(String, String)>;
@@ -14,6 +27,9 @@ type CaseScan = (Vec<StoredEntry>, BTreeSet<String>, BTreeSet<String>);
 
 const META_WHERE: &str = "seq IN (SELECT seq FROM facts WHERE kind = 'role-availability-changed' UNION ALL SELECT MAX(seq) FROM facts WHERE kind = 'spec-adopted' UNION ALL SELECT MAX(seq) FROM facts WHERE kind = 'rules-adopted' UNION ALL SELECT r.seq FROM facts r WHERE r.kind = 'action-requested' AND NOT EXISTS (SELECT 1 FROM facts c WHERE c.kind = 'action-completed' AND c.case_id = r.case_id AND json_extract(c.payload, '$.request') = r.id)) ORDER BY seq ASC";
 const HEAD_SQL: &str = "SELECT (SELECT id FROM facts ORDER BY seq ASC LIMIT 1), MAX(seq), (SELECT id FROM facts ORDER BY seq DESC LIMIT 1) FROM facts";
+const FACT_ID_AT_SQL: &str = "SELECT id FROM facts WHERE seq = ?1";
+const SEAT_CLOSED_SQL: &str = "SELECT 1 FROM facts WHERE kind = 'seat-closed' AND json_extract(payload, '$.seat_id') = ?1 LIMIT 1";
+const CASE_EXISTS_SQL: &str = "SELECT 1 FROM facts WHERE case_id IN ({}) LIMIT 1";
 const OPEN_SQL: &str = "SELECT case_id FROM facts WHERE kind = 'case-opened' EXCEPT SELECT case_id FROM facts WHERE kind IN ('case-closed', 'case-cancelled')";
 const UNREAD_SQL: &str = "SELECT DISTINCT d.case_id FROM facts d WHERE d.kind = 'message-delivered' AND d.case_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM facts r WHERE r.kind = 'message-read' AND r.case_id = d.case_id AND json_extract(r.payload, '$.message') = json_extract(d.payload, '$.message') AND json_extract(r.payload, '$.seat_id') = json_extract(d.payload, '$.seat_id'))";
 const UNREAD_SEAT: &str = "SELECT DISTINCT d.case_id FROM facts d WHERE d.kind = 'message-delivered' AND d.case_id IS NOT NULL AND json_extract(d.payload, '$.seat_id') = ?1 AND NOT EXISTS (SELECT 1 FROM facts r WHERE r.kind = 'message-read' AND r.case_id = d.case_id AND json_extract(r.payload, '$.message') = json_extract(d.payload, '$.message') AND json_extract(r.payload, '$.seat_id') = ?1)";
@@ -35,6 +51,64 @@ pub(super) fn read_active_projection_between(
     store.db.with_read_transaction(
         |e| map_files_err(&e),
         || Reader(store).load(target, on_stage),
+    )
+}
+
+pub(super) fn read_spec_artifacts(
+    store: &SqliteTrailStore,
+    hashes: &BTreeSet<String>,
+) -> Result<Vec<StoredSpecArtifact>, StoreError> {
+    Reader(store).query(SPEC_SQL, &[], Some(hashes), map_artifact_row)
+}
+
+pub(super) fn read_checkpoint_specs(
+    store: &SqliteTrailStore,
+    hashes: &BTreeSet<String>,
+) -> Result<Vec<StoredSpecArtifact>, StoreError> {
+    let mut all = hashes.clone();
+    all.extend(Reader(store).str_set(LEAST_SPEC, &[], None)?);
+    Reader(store).query(SPEC_SQL, &[], Some(&all), map_artifact_row)
+}
+
+pub(super) fn read_rules_artifacts(
+    store: &SqliteTrailStore,
+    hashes: &BTreeSet<String>,
+) -> Result<Vec<StoredRulesArtifact>, StoreError> {
+    if hashes.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(store
+        .read_rules_artifacts()?
+        .into_iter()
+        .filter(|r| hashes.contains(&r.rules_hash))
+        .collect())
+}
+
+pub(super) fn resolve_scope(
+    store: &SqliteTrailStore,
+    target: Option<&str>,
+) -> Result<ProjectionScope, StoreError> {
+    if let Some(s) = target
+        && !Reader(store)
+            .query(SEAT_CLOSED_SQL, &[&s], None, |r| r.get::<_, i64>(0))?
+            .is_empty()
+        && let Ok(sid) = SeatId::new(s)
+    {
+        return Ok(ProjectionScope::ClosedSeat(sid));
+    }
+    Ok(ProjectionScope::Active)
+}
+
+pub(super) fn load_delta(
+    store: &SqliteTrailStore,
+    head: &ProjectionHead,
+    scope: &ProjectionScope,
+    known: &BTreeSet<CaseId>,
+    target: Option<&str>,
+) -> Result<DeltaPlan, StoreError> {
+    store.db.with_read_transaction(
+        |e| map_files_err(&e),
+        || Reader(store).load_delta(head, scope, known, target),
     )
 }
 
@@ -92,21 +166,81 @@ impl Reader<'_> {
         })
     }
 
-    fn head_meta(&self) -> Result<HeadMeta, StoreError> {
-        let map = |r: &Row<'_>| {
+    fn read_head(&self) -> Result<ActiveProjectionHead, StoreError> {
+        let row = self.query(HEAD_SQL, &[], None, |r| {
             Ok((
                 r.get(0)?,
                 r.get::<_, Option<i64>>(1)?.unwrap_or(0),
                 r.get(2)?,
             ))
-        };
-        let (first_fact_id, seq, last_fact_id) = self
-            .query(HEAD_SQL, &[], None, map)?
-            .pop()
-            .unwrap_or_default();
+        })?;
+        let (first_fact_id, seq, last_fact_id) = row.into_iter().next().unwrap_or_default();
         let last_seq = u64::try_from(seq).map_err(|e| StoreError::Backend {
             message: format!("bad seq {seq}: {e}"),
         })?;
+        Ok(ActiveProjectionHead {
+            first_fact_id,
+            last_seq,
+            last_fact_id,
+        })
+    }
+
+    fn load_delta(
+        &self,
+        head: &ProjectionHead,
+        scope: &ProjectionScope,
+        known: &BTreeSet<CaseId>,
+        target: Option<&str>,
+    ) -> Result<DeltaPlan, StoreError> {
+        let cur = self.read_head()?;
+        if &resolve_scope(self.0, target)? != scope || cur.last_seq < head.last_seq {
+            return Ok(DeltaPlan::Rebuild);
+        }
+        if cur.last_seq == 0 && head.last_seq == 0 {
+            return Ok(DeltaPlan::UpToDate);
+        }
+        let Some(seq) = (head.last_seq > 0)
+            .then(|| i64::try_from(head.last_seq).ok())
+            .flatten()
+        else {
+            return Ok(DeltaPlan::Rebuild);
+        };
+        let at = self
+            .query(FACT_ID_AT_SQL, &[&seq], None, |r| r.get::<_, String>(0))?
+            .pop();
+        let anchored = cur.first_fact_id.as_deref()
+            == head.first_fact_id.as_ref().map(FactId::as_str)
+            && at.as_deref() == head.last_fact_id.as_ref().map(FactId::as_str);
+        if !anchored {
+            return Ok(DeltaPlan::Rebuild);
+        }
+        if cur.last_seq == head.last_seq {
+            return Ok(DeltaPlan::UpToDate);
+        }
+        let entries = self.entries("seq > ?1 ORDER BY seq ASC", &[&seq], None)?;
+        let mut seen: BTreeSet<String> = known.iter().map(ToString::to_string).collect();
+        let mut cand = BTreeSet::new();
+        let ok = entries
+            .iter()
+            .all(|e| check_delta_entry(scope, e, &mut seen, &mut cand))
+            && (cand.is_empty()
+                || self
+                    .query(CASE_EXISTS_SQL, &[], Some(&cand), |r| r.get::<_, i64>(0))?
+                    .is_empty());
+        if !ok {
+            return Ok(DeltaPlan::Rebuild);
+        }
+        let (spec_h, rules_h) = collect_delta_hashes(&entries);
+        Ok(DeltaPlan::Apply(ProjectionDeltaInputs {
+            head: cur,
+            spec_artifacts: read_spec_artifacts(self.0, &spec_h)?,
+            rules_artifacts: read_rules_artifacts(self.0, &rules_h)?,
+            entries,
+        }))
+    }
+
+    fn head_meta(&self) -> Result<HeadMeta, StoreError> {
+        let head = self.read_head()?;
         let out = self.entries(META_WHERE, &[], None)?;
         let def = RulesSpec::default();
         let needs = out
@@ -116,15 +250,7 @@ impl Reader<'_> {
                 e.payload.as_object().and_then(|o| o.get("rules")?.as_str())
                     != Some(def.hash().as_str())
             });
-        Ok((
-            ActiveProjectionHead {
-                first_fact_id,
-                last_seq,
-                last_fact_id,
-            },
-            out,
-            needs,
-        ))
+        Ok((head, out, needs))
     }
 
     fn scan_seats(
@@ -259,6 +385,62 @@ impl Reader<'_> {
         let sql = format!("SELECT {FACT_COLUMNS} FROM facts WHERE {clause}");
         decode_raw_rows(self.query(&sql, p, set, map_raw_entry_row)?)
     }
+}
+
+fn collect_delta_hashes(entries: &[StoredEntry]) -> (BTreeSet<String>, BTreeSet<String>) {
+    let (mut specs, mut rules, def) = (BTreeSet::new(), BTreeSet::new(), RulesSpec::default());
+    for e in entries {
+        specs.insert(e.spec_version.clone());
+        let get = |k| e.payload.as_object().and_then(|o| o.get(k)?.as_str());
+        if e.kind == "case-moved" {
+            specs.extend(get("to").map(str::to_owned));
+        } else if e.kind == "rules-adopted" {
+            rules.extend(
+                get("rules")
+                    .filter(|r| *r != def.hash().as_str())
+                    .map(str::to_owned),
+            );
+        }
+    }
+    (specs, rules)
+}
+
+fn check_delta_entry(
+    scope: &ProjectionScope,
+    e: &StoredEntry,
+    seen: &mut BTreeSet<String>,
+    cand: &mut BTreeSet<String>,
+) -> bool {
+    if e.kind == "case-opened" {
+        if matches!(scope, ProjectionScope::ClosedSeat(_)) {
+            return false;
+        }
+        seen.extend(e.case_id.iter().cloned());
+        scan_ids(&e.payload, seen, cand);
+        return true;
+    }
+    if e.case_id.as_ref().is_some_and(|c| !seen.contains(c)) {
+        return false;
+    }
+    if matches!(
+        e.kind.as_str(),
+        "case-wait-recorded" | "case-data-recorded" | "case-moved"
+    ) {
+        scan_ids(&e.payload, seen, cand);
+    }
+    if e.kind == "seat-bound" {
+        let get = |k| {
+            e.payload
+                .as_object()?
+                .get("binding")?
+                .as_object()?
+                .get(k)?
+                .as_str()
+        };
+        return matches!(get("kind"), Some("case" | "ancestor"))
+            && get("case_id").is_some_and(|c| seen.contains(c));
+    }
+    true
 }
 
 fn scan_ids(v: &ExactJson, full: &BTreeSet<String>, out: &mut BTreeSet<String>) {

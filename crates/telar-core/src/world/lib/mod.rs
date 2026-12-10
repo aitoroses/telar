@@ -13,9 +13,11 @@ pub use self::send_gate::{
     CaseSummary, GateError, SeatSummary, SendGate, SendInput, SendOrigin, SendSubject, SendVerdict,
 };
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct TimestampMs(i64);
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
