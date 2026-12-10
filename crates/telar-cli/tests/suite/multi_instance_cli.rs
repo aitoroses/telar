@@ -1166,9 +1166,23 @@ export default installation.config({
         }
     }
 
-    #[test]
-    fn instance_case_observer_enforces_grant_and_tracks_missing_open_fail_and_closed() {
-        let (fleet, hub_dir) = setup_observer_fleet("mi-instance-case-observer");
+    fn assert_denied_grant_two_pass(fleet: &Fleet) {
+        fleet.run_ok(&["-i", "hub", "host", "--once"]);
+        let pass1 = fleet.run_json(&["-i", "hub", "status", "--json"]);
+        assert_eq!(
+            pass1["instances"][0]["checkErrors"][0]["code"],
+            "GRANT_REFUSED"
+        );
+        assert_eq!(pass1["stuck"].as_array().unwrap().len(), 0, "{pass1}");
+        assert_eq!(pass1["waiting"].as_array().unwrap().len(), 3, "{pass1}");
+        assert!(
+            pass1["waiting"][0]["missing"]
+                .as_str()
+                .unwrap()
+                .contains("(retrying after GRANT_REFUSED)"),
+            "{pass1}"
+        );
+
         fleet.run_ok(&["-i", "hub", "host", "--once"]);
         let denied = fleet.run_json(&["-i", "hub", "status", "--json"]);
         assert_eq!(
@@ -1176,7 +1190,13 @@ export default installation.config({
             "GRANT_REFUSED"
         );
         assert_eq!(denied["stuck"].as_array().unwrap().len(), 3, "{denied}");
-        read_all_unread(&fleet, "hub");
+        read_all_unread(fleet, "hub");
+    }
+
+    #[test]
+    fn instance_case_observer_enforces_grant_and_tracks_missing_open_fail_and_closed() {
+        let (fleet, hub_dir) = setup_observer_fleet("mi-instance-case-observer");
+        assert_denied_grant_two_pass(&fleet);
 
         fs::write(
             hub_dir.join("installation.ts"),

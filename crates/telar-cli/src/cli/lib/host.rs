@@ -375,6 +375,7 @@ fn observe_awaited_checks(
     let awaited = opened.engine.awaited_checks();
     let now = opened.engine.clock_mut().now_utc_ms().as_i64();
     let previous = home.read_unobservable(err);
+    let previous_errors = home.read_check_errors(err);
     let (mut errors, mut unobservable) = (BTreeMap::new(), BTreeMap::new());
     let mut observers = CheckObservers {
         config,
@@ -394,6 +395,9 @@ fn observe_awaited_checks(
             Err(mut rec) => {
                 let code = super::home::safe_fault_code(&rec.code);
                 code.clone_into(&mut rec.code);
+                rec.consecutive_failures = previous_errors
+                    .get(&key)
+                    .map_or(1, |prev| prev.consecutive_failures.max(1).saturating_add(1));
                 drop(writeln!(err, "{code}: check {} failed", item.check()));
                 errors.insert(key, rec);
             }
@@ -458,6 +462,7 @@ impl CheckObservers<'_> {
             code: String::from("CHECK_ERROR"),
             message: msg,
             fix: String::from("Fix the configured checks.command observer and retry."),
+            consecutive_failures: 0,
         })
     }
 }
@@ -513,6 +518,7 @@ fn resolve_seat_keys(engine: &TrailEngine) -> (SeatRequests, BTreeMap<String, Er
                     code: e.code().to_owned(),
                     message: e.to_string(),
                     fix: e.fix(),
+                    consecutive_failures: 0,
                 };
                 errors.insert(key, rec);
                 continue;

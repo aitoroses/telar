@@ -65,11 +65,30 @@ fn parse_stuck_notice_row(val: &Value) -> Option<StoredNoticeRow> {
     None
 }
 
+pub(super) const GATE_ERROR_BROKEN_PASSES: u32 = 2;
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes a field reference"
+)]
+const fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct ErrorRecord {
     pub code: String,
     pub message: String,
     pub fix: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub consecutive_failures: u32,
+}
+
+impl ErrorRecord {
+    pub(super) const fn is_broken_gate(&self) -> bool {
+        self.consecutive_failures >= GATE_ERROR_BROKEN_PASSES
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,9 +178,21 @@ pub(super) fn combine_gate_faults(
         faults.insert(key.clone(), GateFault::Unobservable(item.clone()));
     }
     for (key, item) in errors {
-        faults.insert(key.clone(), GateFault::Error(item.clone()));
+        if item.is_broken_gate() {
+            faults.insert(key.clone(), GateFault::Error(item.clone()));
+        }
     }
     faults
+}
+
+pub(super) fn transient_gate_errors(
+    errors: &BTreeMap<String, ErrorRecord>,
+) -> BTreeMap<String, ErrorRecord> {
+    errors
+        .iter()
+        .filter(|(_, item)| item.consecutive_failures == 1)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 pub(super) type CasePins = BTreeMap<String, String>;
@@ -965,6 +996,13 @@ impl InstallationHome {
         combine_gate_faults(&unobs, &errors)
     }
 
+    pub(super) fn read_transient_gate_errors(
+        &self,
+        err: &mut impl Write,
+    ) -> BTreeMap<String, ErrorRecord> {
+        transient_gate_errors(&self.read_check_errors(err))
+    }
+
     pub(super) fn read_case_pins(&self, err: &mut impl Write) -> CasePins {
         self.read_state_map(CASE_PINS).unwrap_or_else(|e| {
             drop(writeln!(
@@ -1301,8 +1339,10 @@ fn resolve_xdg(
 #[cfg(test)]
 mod tests {
     use super::{
-        CliEnv, InstallationHome, LAST_PASS, PauseState, RegisteredEntry, Registration, Terminal,
+        CliEnv, ErrorRecord, GateFault, InstallationHome, LAST_PASS, PauseState, RegisteredEntry,
+        Registration, Terminal, Unobservable, combine_gate_faults, transient_gate_errors,
     };
+    use std::collections::BTreeMap;
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
@@ -1421,5 +1461,45 @@ mod tests {
         let meta = home.read_host_meta().unwrap().unwrap();
         assert_eq!(meta.config_dir, elsewhere);
         assert_eq!(meta.paused, PauseState::Paused);
+    }
+
+    #[test]
+    fn error_record_tracks_consecutive_failures_backward_compatibly() {
+        let legacy: ErrorRecord =
+            serde_json::from_str(r#"{"code":"CHECK_ERROR","message":"boom","fix":"retry"}"#)
+                .unwrap();
+        assert_eq!(legacy.consecutive_failures, 0);
+        assert!(!legacy.is_broken_gate());
+        let encoded_legacy = serde_json::to_string(&legacy).unwrap();
+        assert!(!encoded_legacy.contains("consecutiveFailures"));
+
+        let pass1 = ErrorRecord {
+            consecutive_failures: 1,
+            ..legacy.clone()
+        };
+        assert!(!pass1.is_broken_gate());
+        let encoded_p1 = serde_json::to_string(&pass1).unwrap();
+        assert!(encoded_p1.contains("\"consecutiveFailures\":1"));
+
+        let pass2 = ErrorRecord {
+            consecutive_failures: 2,
+            ..legacy
+        };
+        assert!(pass2.is_broken_gate());
+
+        let unobs = BTreeMap::from([(
+            String::from("u"),
+            Unobservable {
+                why: String::from("missing"),
+                since: 1,
+            },
+        )]);
+        let errs = BTreeMap::from([(String::from("p1"), pass1), (String::from("p2"), pass2)]);
+        let faults = combine_gate_faults(&unobs, &errs);
+        assert!(matches!(faults.get("u"), Some(GateFault::Unobservable(_))));
+        assert!(!faults.contains_key("p1"));
+        assert!(matches!(faults.get("p2"), Some(GateFault::Error(_))));
+        let transient = transient_gate_errors(&errs);
+        assert_eq!(transient.keys().collect::<Vec<_>>(), vec!["p1"]);
     }
 }

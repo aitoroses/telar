@@ -5,7 +5,10 @@ use super::draft::{
     OpenedTrail, TrailMode, close_plugins, engine_err, open_home_trail, open_seat_trail,
     open_trail_from,
 };
-use super::home::{CliEnv, GateFaultMap, InstallationHome, UnobservableMap, awaited_check_key};
+use super::home::{
+    CliEnv, ErrorRecord, GateFaultMap, InstallationHome, UnobservableMap, awaited_check_key,
+    safe_fault_code,
+};
 use super::host_runner::verified_stuck_notice_replies;
 use super::plugins::InstallationSource;
 use super::query::{SectionTarget, cache_for, evaluate_sections, open_readonly_store};
@@ -270,13 +273,13 @@ fn build_show_doc(
         (cache_for(cli_env), now),
         &targets,
     )?;
-    let stranded = stranded_map_for_home(&home, StuckDetail::Scoped);
+    let gate = home_gate_state(&home, StuckDetail::Scoped);
     let inputs = ShowInputs {
         instance: home.name.clone(),
         world: &world,
         seat_id: &seat_id,
         sections,
-        stranded,
+        stranded: gate.stranded,
         now,
         mode,
     };
@@ -287,6 +290,7 @@ fn build_show_doc(
             "Use the TELAR_SEAT the host gave this seat.",
         )
     })?;
+    apply_transient_notes_to_show(&mut doc, &gate.transient);
     attach_show_stuck_replies(&home, &store, &mut doc, err);
     attach_show_unobservable_reasons(&home, seat.role(), &mut doc, err);
     Ok((doc, now))
@@ -351,14 +355,27 @@ fn build_compact_show_doc(
         mode: ShowMode::Compact,
     };
     let mut doc = build::show(&show_in).ok_or_else(no_seat)?;
-    attach_show_stuck_replies(home, &store, &mut doc, err);
-    attach_unobservable_from(
+    finish_compact_show(
         home,
+        &store,
         (&src, proj.adopted_spec(), seat.role()),
         &mut doc,
         err,
     );
     Ok((doc, now))
+}
+
+fn finish_compact_show<T: StrandedSource>(
+    home: &InstallationHome,
+    store: &SqliteTrailStore,
+    (source, spec, role): (&T, Option<&CasesSpec>, &RoleName),
+    doc: &mut ShowDoc,
+    err: &mut impl Write,
+) {
+    let transient = home.read_transient_gate_errors(&mut io::sink());
+    apply_transient_errors_to_show(source, &transient, doc);
+    attach_show_stuck_replies(home, store, doc, err);
+    attach_unobservable_from(home, (source, spec, role), doc, err);
 }
 
 fn compact_target_seats(context: &Context, proj: &SeatProjection) -> Result<Vec<SeatId>, Refusal> {
@@ -862,29 +879,119 @@ pub(super) fn stranded_map_with_detail<T: StrandedSource>(
         .collect()
 }
 
-pub(super) fn stranded_map_for_home(
-    home: &InstallationHome,
-    detail: StuckDetail,
-) -> BTreeMap<CaseId, String> {
-    let Ok(true) = home.probe_trail() else {
-        return BTreeMap::new();
-    };
-    let Ok(path) = home.trail_path_str() else {
-        return BTreeMap::new();
-    };
-    let Ok(opened) = open_trail_from(&path, TrailMode::Inspect, InstallationSource::None) else {
-        return BTreeMap::new();
-    };
-    let faults = home.read_gate_faults(&mut io::sink());
-    let map = stranded_map_with_detail(&opened.engine, &faults, detail);
-    drop(close_plugins(&opened.plugins, &mut io::sink()));
-    map
+pub(super) struct HomeGateState {
+    pub stranded: BTreeMap<CaseId, String>,
+    pub transient: BTreeMap<CaseId, String>,
 }
 
-pub(super) fn stranded_reason_for_case(
+pub(super) fn transient_retry_note<T: StrandedSource>(
+    engine: &T,
+    cid: &CaseId,
+    transient: &BTreeMap<String, ErrorRecord>,
+) -> Option<String> {
+    if transient.is_empty() {
+        return None;
+    }
+    let mut codes = Vec::new();
+    for item in engine.case_awaited_checks(cid) {
+        if let Some(rec) = transient.get(&awaited_check_key(&item)) {
+            let code = safe_fault_code(&rec.code);
+            if !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+    }
+    (!codes.is_empty()).then(|| format!("(retrying after {})", codes.join(", ")))
+}
+
+pub(super) fn append_transient_retry(missing: &mut String, note: Option<&str>) {
+    if let Some(note) = note {
+        missing.push(' ');
+        missing.push_str(note);
+    }
+}
+
+fn apply_transient_notes_to_show(doc: &mut ShowDoc, notes: &BTreeMap<CaseId, String>) {
+    if notes.is_empty() {
+        return;
+    }
+    for item in &mut doc.waiting {
+        if !item.stuck
+            && let Ok(cid) = CaseId::new(&item.case)
+        {
+            append_transient_retry(&mut item.missing, notes.get(&cid).map(String::as_str));
+        }
+    }
+}
+
+fn apply_transient_errors_to_show<T: StrandedSource>(
+    source: &T,
+    transient: &BTreeMap<String, ErrorRecord>,
+    doc: &mut ShowDoc,
+) {
+    if transient.is_empty() {
+        return;
+    }
+    for item in &mut doc.waiting {
+        if !item.stuck
+            && let Ok(cid) = CaseId::new(&item.case)
+        {
+            let note = transient_retry_note(source, &cid, transient);
+            append_transient_retry(&mut item.missing, note.as_deref());
+        }
+    }
+}
+
+pub(super) fn home_gate_state(home: &InstallationHome, detail: StuckDetail) -> HomeGateState {
+    let empty = HomeGateState {
+        stranded: BTreeMap::new(),
+        transient: BTreeMap::new(),
+    };
+    let Ok(true) = home.probe_trail() else {
+        return empty;
+    };
+    let Ok(path) = home.trail_path_str() else {
+        return empty;
+    };
+    let Ok(opened) = open_trail_from(&path, TrailMode::Inspect, InstallationSource::None) else {
+        return empty;
+    };
+    let faults = home.read_gate_faults(&mut io::sink());
+    let stranded = stranded_map_with_detail(&opened.engine, &faults, detail);
+    let transient_errors = home.read_transient_gate_errors(&mut io::sink());
+    let transient = collect_transient_notes(&opened.engine, &stranded, &transient_errors);
+    drop(close_plugins(&opened.plugins, &mut io::sink()));
+    HomeGateState {
+        stranded,
+        transient,
+    }
+}
+
+fn collect_transient_notes<T: StrandedSource>(
+    engine: &T,
+    stranded: &BTreeMap<CaseId, String>,
+    transient: &BTreeMap<String, ErrorRecord>,
+) -> BTreeMap<CaseId, String> {
+    if transient.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut notes = BTreeMap::new();
+    for (cid, snap) in engine.snapshots() {
+        if snap.phase() == CasePhase::Open
+            && !stranded.contains_key(&cid)
+            && let Some(note) = transient_retry_note(engine, &cid, transient)
+        {
+            notes.insert(cid, note);
+        }
+    }
+    notes
+}
+
+pub(super) fn case_gate_status(
     home: &InstallationHome,
     cid: &CaseId,
     detail: StuckDetail,
-) -> Option<String> {
-    stranded_map_for_home(home, detail).remove(cid)
+) -> (Option<String>, Option<String>) {
+    let mut state = home_gate_state(home, detail);
+    (state.stranded.remove(cid), state.transient.remove(cid))
 }
