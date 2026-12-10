@@ -60,7 +60,7 @@ use self::cases_view::{CasesCmd, cmd_cases};
 use self::completion::cmd_completion;
 pub use self::completion::{
     CaseCompletionReport, CompletionEntry, CompletionStats, complete_cases_in,
-    complete_cases_with_stats_in, try_complete,
+    complete_cases_with_stats_for_seat, complete_cases_with_stats_in, try_complete,
 };
 use self::config_check::{cmd_check_all, cmd_check_config};
 use self::config_init::cmd_init;

@@ -125,11 +125,21 @@ pub fn complete_cases_with_stats_in(
     xdg_state: &Path,
     prefix: &str,
 ) -> CaseCompletionReport {
+    complete_cases_with_stats_for_seat((cwd, xdg_config, xdg_data, xdg_state), None, prefix)
+}
+
+#[must_use]
+pub fn complete_cases_with_stats_for_seat(
+    (cwd, xdg_config, xdg_data, xdg_state): (&Path, &Path, &Path, &Path),
+    seat: Option<&str>,
+    prefix: &str,
+) -> CaseCompletionReport {
     let cli_env = CliEnv {
         xdg_config_home: Some(xdg_config.to_string_lossy().into_owned()),
         xdg_data_home: Some(xdg_data.to_string_lossy().into_owned()),
         xdg_state_home: Some(xdg_state.to_string_lossy().into_owned()),
         cwd: Some(cwd.to_path_buf()),
+        telar_seat: seat.map(str::to_owned),
         ..CliEnv::default()
     };
     let (candidates, stats) = cases_with_prefix_env_stats(&cli_env, prefix);
@@ -667,6 +677,7 @@ fn complete_cases_for(
     }
     let visible = proj.visible_cases(principal);
     let cases = proj.cases();
+    let candidate_ids = cases.len();
     let mut rows: Vec<(bool, String, String)> = visible
         .iter()
         .filter(|id| prefix.is_empty() || id.as_str().starts_with(prefix))
@@ -679,7 +690,6 @@ fn complete_cases_for(
         .collect();
     rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     rows.truncate(CANDIDATE_LIMIT);
-    let candidate_ids = rows.len();
     let candidates = rows
         .into_iter()
         .map(|(_, id, title)| CompletionCandidate::new(id).help(Some(title.into())))

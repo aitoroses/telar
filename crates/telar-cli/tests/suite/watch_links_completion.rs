@@ -9,8 +9,9 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use telar_cli::cli::{
-        WatchEnv, WatchSource, complete_cases_in, complete_cases_with_stats_in,
-        watch_case_with_source, watch_show_with_source, watch_status_with_source,
+        WatchEnv, WatchSource, complete_cases_in, complete_cases_with_stats_for_seat,
+        complete_cases_with_stats_in, watch_case_with_source, watch_show_with_source,
+        watch_status_with_source,
     };
     use telar_core::case::{CaseMove, DebtSubject, Engine, OpenCaseRequest, Refusal};
     use telar_core::protocol::{
@@ -998,13 +999,45 @@ export function call(frame) {
     fn field_lineage_completion_over_32767_roots_finds_exact_closed_root() {
         let home = Home::fixture("s5-comp-32767");
         seed_32767_field_roots(&home);
-        let seat = Some("fixture/s-000001");
-        let exact = complete(&home, seat, &["case", "c-000001"]);
-        assert!(exact.contains("c-000001\tRecorded root 1"), "{exact}");
-        let all = complete(&home, seat, &["case", ""]);
-        let cases: Vec<&str> = all.lines().filter(|l| l.starts_with("c-")).collect();
-        assert_eq!(cases.len(), 200);
-        assert_eq!(cases.first().copied(), Some("c-032767\tRoot 32767"));
+        let (cfg, data, state) = (
+            home.root.join("xdg-config"),
+            home.root.join("xdg-data"),
+            home.root.join("xdg-state"),
+        );
+        let run = |prefix: &str| {
+            complete_cases_with_stats_for_seat(
+                (&home.config, &cfg, &data, &state),
+                Some("fixture/s-000001"),
+                prefix,
+            )
+        };
+
+        let exact = run("c-000001");
+        assert!(exact.stats.used_fast_path);
+        assert!(exact.stats.candidate_ids <= 2, "{:?}", exact.stats);
+        assert!(exact.stats.entries_read <= 10, "{:?}", exact.stats);
+        assert_eq!(
+            exact.entries,
+            vec![(
+                String::from("c-000001"),
+                Some(String::from("Recorded root 1"))
+            )]
+        );
+
+        let miss = run("c-999999");
+        assert!(miss.entries.is_empty(), "{:?}", miss.entries);
+        assert_eq!(miss.stats.candidate_ids, 0);
+        assert_eq!(miss.stats.entries_read, 0);
+
+        let all = run("");
+        assert!(all.stats.used_fast_path);
+        assert!(all.stats.candidate_ids <= 200, "{:?}", all.stats);
+        assert!(all.stats.entries_read <= 210, "{:?}", all.stats);
+        assert_eq!(all.entries.len(), 200);
+        assert_eq!(
+            all.entries.first(),
+            Some(&(String::from("c-032767"), Some(String::from("Root 32767"))))
+        );
     }
 
     #[test]
