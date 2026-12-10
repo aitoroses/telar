@@ -274,7 +274,8 @@ impl ChildFilter {
 pub enum ChildrenCondition {
     Ended,
     State(StateName),
-    EndedIn(FinalStateName),
+    EndedIn(Vec<FinalStateName>),
+    AnyEndedIn(Vec<FinalStateName>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

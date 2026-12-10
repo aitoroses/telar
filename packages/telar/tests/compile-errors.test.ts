@@ -3,8 +3,10 @@ import {
   SpecCompileError,
   ack,
   answer,
+  anyChildEndedIn,
   bound,
   check,
+  childrenEndedIn,
   compile,
   contract,
   defineAction,
@@ -344,5 +346,110 @@ describe("compile() structural validation", () => {
     expect(() =>
       makeSpec({ scheme: "https", authority: "api.github.com", secrets: ["github:other"] }),
     ).toThrow(/invalid secret reference/);
+  });
+
+  it("compiles childrenEndedIn and anyChildEndedIn wire shapes and rejects invalid options", () => {
+    const lead = role("lead", { view: "all" });
+    const doneAns = contract("done-ans", t.tagged("Done", {}));
+    const task = protocol("task", {
+      states: ["open", "done", "dropped"],
+      start: "open",
+      final: ["done", "dropped"],
+      data: fields({}),
+      steps: [
+        step("finish", { from: "open", to: "done", needs: [answer(lead, doneAns)] }),
+        step("drop", { from: "open", to: "dropped", needs: [answer(lead, doneAns)] }),
+      ],
+    });
+    const compileWith = (need: ReturnType<typeof childrenEndedIn>) => {
+      const parent = protocol("parent", {
+        states: ["open", "done"],
+        start: "open",
+        final: ["done"],
+        data: fields({}),
+        children: [task],
+        steps: [step("go", { from: "open", to: "done", needs: [need] })],
+      });
+      return compile(
+        installation({
+          name: "children-wire",
+          roles: [lead],
+          classes: [defineClass("ops", { authorized: [lead] })],
+          root: parent,
+          protocols: [parent, task],
+          roster: { seating: {}, caps: {}, grants: {} },
+        }),
+      );
+    };
+
+    const single = compileWith(childrenEndedIn(task, "done", { allowEmpty: false }));
+    expect(single.protocols["parent"]?.steps[0]?.needs[0]).toEqual({
+      kind: "children",
+      protocol: "task",
+      condition: "ended-in",
+      state: "done",
+      allowEmpty: false,
+    });
+
+    const multi = compileWith(childrenEndedIn(task, ["done", "dropped"], { allowEmpty: false }));
+    expect(multi.protocols["parent"]?.steps[0]?.needs[0]).toEqual({
+      kind: "children",
+      protocol: "task",
+      condition: "ended-in",
+      states: ["done", "dropped"],
+      allowEmpty: false,
+    });
+
+    const anySingle = compileWith(anyChildEndedIn(task, "done"));
+    expect(anySingle.protocols["parent"]?.steps[0]?.needs[0]).toEqual({
+      kind: "children",
+      protocol: "task",
+      condition: "any-ended-in",
+      state: "done",
+      allowEmpty: false,
+    });
+
+    const anyMulti = compileWith(anyChildEndedIn(task, ["done", "dropped"]));
+    expect(anyMulti.protocols["parent"]?.steps[0]?.needs[0]).toEqual({
+      kind: "children",
+      protocol: "task",
+      condition: "any-ended-in",
+      states: ["done", "dropped"],
+      allowEmpty: false,
+    });
+
+    expect(() =>
+      compileWith({
+        kind: "children-need",
+        protocol: task,
+        condition: "any-ended-in",
+        state: "done",
+        allowEmpty: true,
+      }),
+    ).toThrow(/allowEmpty cannot be true/);
+    expect(() =>
+      compileWith({
+        kind: "children-need",
+        protocol: task,
+        condition: "ended-in",
+        states: [],
+        allowEmpty: false,
+      }),
+    ).toThrow(/must not be empty/);
+    expect(() =>
+      compileWith(childrenEndedIn(task, ["done", "done"], { allowEmpty: false })),
+    ).toThrow(/duplicate children state/);
+    expect(() =>
+      compileWith({
+        kind: "children-need",
+        protocol: task,
+        condition: "any-ended-in",
+        states: [],
+        allowEmpty: false,
+      }),
+    ).toThrow(/must not be empty/);
+    expect(() => compileWith(anyChildEndedIn(task, ["done", "done"]))).toThrow(
+      /duplicate children state/,
+    );
   });
 });

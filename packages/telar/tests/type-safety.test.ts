@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   ack,
   answer,
+  anyChildEndedIn,
   anyOf,
   append,
   authorize,
@@ -266,9 +267,20 @@ describe("tsrs compile-time type safety", () => {
       // @ts-expect-error "tier" is not a declared seatLabel key on reviewer
       answer(reviewer, decision, { seatLabel: { key: "tier", values: ["cheap"] } });
 
-      // 4. Non-final state in childrenEndedIn
+      // 4. Non-final state in childrenEndedIn / anyChildEndedIn, and allowEmpty: true on anyChildEndedIn
+      childrenEndedIn(childProto, ["settled-yes", "settled-no"], { allowEmpty: false });
+      anyChildEndedIn(childProto, "settled-yes");
+      anyChildEndedIn(childProto, ["settled-yes", "settled-no"], { allowEmpty: false });
       // @ts-expect-error "open" is not a final state of childProto
       childrenEndedIn(childProto, "open", { allowEmpty: false });
+      // @ts-expect-error "open" is not a final state of childProto
+      childrenEndedIn(childProto, ["settled-yes", "open"], { allowEmpty: false });
+      // @ts-expect-error "open" is not a final state of childProto
+      anyChildEndedIn(childProto, "open");
+      // @ts-expect-error "open" is not a final state of childProto
+      anyChildEndedIn(childProto, ["settled-yes", "open"], { allowEmpty: false });
+      // @ts-expect-error allowEmpty cannot be true on anyChildEndedIn
+      anyChildEndedIn(childProto, "settled-yes", { allowEmpty: true });
 
       // 5. Missing required check / action / emit arg
       // @ts-expect-error missing required arg "head"

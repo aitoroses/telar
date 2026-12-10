@@ -77,8 +77,9 @@ export type Need =
   | {
       readonly kind: "children-need";
       readonly protocol?: ProtocolTarget;
-      readonly condition: "ended" | "state" | "ended-in";
+      readonly condition: "ended" | "state" | "ended-in" | "any-ended-in";
       readonly state?: string;
+      readonly states?: readonly string[];
       readonly where?: ChildFilterInput;
       readonly allowEmpty: boolean;
       readonly guide?: string;
@@ -396,7 +397,7 @@ export function childrenIn<S extends string>(
 
 export function childrenEndedIn<F extends string>(
   target: Protocol<string, string, F> | ProtocolRef<string, string, F>,
-  state: NoInfer<F>,
+  state: NoInfer<F> | NonEmpty<NoInfer<F>>,
   opts: {
     readonly where?: ChildFilterInput | undefined;
     readonly allowEmpty: boolean;
@@ -407,10 +408,30 @@ export function childrenEndedIn<F extends string>(
     kind: "children-need",
     protocol: target,
     condition: "ended-in",
-    state,
+    ...(typeof state === "string" ? { state } : { states: Object.freeze([...state]) }),
     allowEmpty: opts.allowEmpty,
     ...(opts.where !== undefined ? { where: opts.where } : {}),
     ...(opts.guide !== undefined ? { guide: opts.guide.template } : {}),
+  });
+}
+
+export function anyChildEndedIn<F extends string>(
+  target: Protocol<string, string, F> | ProtocolRef<string, string, F>,
+  state: NoInfer<F> | NonEmpty<NoInfer<F>>,
+  opts?: {
+    readonly where?: ChildFilterInput | undefined;
+    readonly allowEmpty?: false | undefined;
+    readonly guide?: Guide | undefined;
+  },
+): Need {
+  return Object.freeze({
+    kind: "children-need",
+    protocol: target,
+    condition: "any-ended-in",
+    ...(typeof state === "string" ? { state } : { states: Object.freeze([...state]) }),
+    allowEmpty: opts?.allowEmpty ?? false,
+    ...(opts?.where !== undefined ? { where: opts.where } : {}),
+    ...(opts?.guide !== undefined ? { guide: opts.guide.template } : {}),
   });
 }
 

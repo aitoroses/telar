@@ -376,6 +376,7 @@ enum RawChildrenCondition {
     Ended,
     State,
     EndedIn,
+    AnyEndedIn,
 }
 
 #[derive(Deserialize)]
@@ -433,16 +434,7 @@ enum RawNeed {
         #[serde(rename = "guide")]
         _guide: Option<String>,
     },
-    Children {
-        protocol: Option<ProtocolName>,
-        condition: RawChildrenCondition,
-        state: Option<StateName>,
-        #[serde(rename = "where")]
-        filter: Option<RawChildFilter>,
-        allow_empty: bool,
-        #[serde(rename = "guide")]
-        _guide: Option<String>,
-    },
+    Children(RawChildrenNeed),
     Message {
         message_kind: MessageKindName,
         from_roles: Vec<RoleName>,
@@ -465,6 +457,20 @@ enum RawNeed {
         #[serde(rename = "guide")]
         _guide: Option<String>,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawChildrenNeed {
+    protocol: Option<ProtocolName>,
+    condition: RawChildrenCondition,
+    state: Option<StateName>,
+    states: Option<Vec<StateName>>,
+    #[serde(rename = "where")]
+    filter: Option<RawChildFilter>,
+    allow_empty: bool,
+    #[serde(rename = "guide")]
+    _guide: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1270,14 +1276,7 @@ fn convert_need(
             allowed_classes,
             ..
         } => convert_auth(class, class_from_case_field, allowed_classes, npath),
-        RawNeed::Children {
-            protocol,
-            condition,
-            state,
-            filter,
-            allow_empty,
-            ..
-        } => convert_children_need(protocol, (condition, state), (filter, allow_empty), npath),
+        RawNeed::Children(raw) => convert_children_need(raw, npath),
         RawNeed::Message {
             message_kind,
             from_roles,
@@ -1293,17 +1292,26 @@ fn convert_need(
     }
 }
 
-fn convert_children_need(
-    protocol: Option<ProtocolName>,
-    (condition, state): (RawChildrenCondition, Option<StateName>),
-    (filter, allow_empty): (Option<RawChildFilter>, bool),
-    npath: &str,
-) -> Result<NeedSpec, SpecProblem> {
+type RawChildCondInput = (
+    RawChildrenCondition,
+    Option<StateName>,
+    Option<Vec<StateName>>,
+);
+
+fn convert_children_need(raw: RawChildrenNeed, npath: &str) -> Result<NeedSpec, SpecProblem> {
+    if matches!(raw.condition, RawChildrenCondition::AnyEndedIn) && raw.allow_empty {
+        return Err(wire_err(
+            &format!("{npath}.allowEmpty"),
+            "allowEmpty cannot be true when children condition is \"any-ended-in\"",
+        ));
+    }
     Ok(NeedSpec::Children {
-        protocol,
-        condition: convert_child_cond(condition, state, npath)?,
-        filter: filter.map(|f| ChildFilter::new_admitted(f.child_field, f.parent_field)),
-        allow_empty,
+        protocol: raw.protocol,
+        condition: convert_child_cond((raw.condition, raw.state, raw.states), npath)?,
+        filter: raw
+            .filter
+            .map(|f| ChildFilter::new_admitted(f.child_field, f.parent_field)),
+        allow_empty: raw.allow_empty,
     })
 }
 
@@ -1350,22 +1358,77 @@ fn convert_auth(
 }
 
 fn convert_child_cond(
-    condition: RawChildrenCondition,
-    state: Option<StateName>,
+    (condition, state, states): RawChildCondInput,
     npath: &str,
 ) -> Result<ChildrenCondition, SpecProblem> {
     match condition {
-        RawChildrenCondition::Ended if state.is_some() => Err(wire_err(
+        RawChildrenCondition::Ended => {
+            if state.is_some() {
+                return Err(wire_err(
+                    &format!("{npath}.state"),
+                    "state is forbidden when children condition is \"ended\"",
+                ));
+            }
+            if states.is_some() {
+                return Err(wire_err(
+                    &format!("{npath}.states"),
+                    "states is forbidden when children condition is \"ended\"",
+                ));
+            }
+            Ok(ChildrenCondition::Ended)
+        }
+        RawChildrenCondition::State => {
+            if states.is_some() {
+                return Err(wire_err(
+                    &format!("{npath}.states"),
+                    "states is forbidden when children condition is \"state\"",
+                ));
+            }
+            state
+                .map(ChildrenCondition::State)
+                .ok_or_else(|| wire_err(&format!("{npath}.state"), "children state required"))
+        }
+        RawChildrenCondition::EndedIn => {
+            convert_child_final_states(state, states, npath).map(ChildrenCondition::EndedIn)
+        }
+        RawChildrenCondition::AnyEndedIn => {
+            convert_child_final_states(state, states, npath).map(ChildrenCondition::AnyEndedIn)
+        }
+    }
+}
+
+fn convert_child_final_states(
+    state: Option<StateName>,
+    states: Option<Vec<StateName>>,
+    npath: &str,
+) -> Result<Vec<FinalStateName>, SpecProblem> {
+    match (state, states) {
+        (Some(_), Some(_)) => Err(wire_err(npath, "cannot specify both state and states")),
+        (None, None) => Err(wire_err(
             &format!("{npath}.state"),
-            "state is forbidden when children condition is \"ended\"",
+            "children state or states required",
         )),
-        RawChildrenCondition::Ended => Ok(ChildrenCondition::Ended),
-        RawChildrenCondition::State => state
-            .map(ChildrenCondition::State)
-            .ok_or_else(|| wire_err(&format!("{npath}.state"), "children state required")),
-        RawChildrenCondition::EndedIn => state
-            .map(|s| ChildrenCondition::EndedIn(FinalStateName::new_admitted(s)))
-            .ok_or_else(|| wire_err(&format!("{npath}.state"), "children state required")),
+        (Some(s), None) => Ok(vec![FinalStateName::new_admitted(s)]),
+        (None, Some(list)) => {
+            if list.is_empty() {
+                return Err(wire_err(
+                    &format!("{npath}.states"),
+                    "children states must not be empty",
+                ));
+            }
+            let mut seen = BTreeSet::new();
+            let mut out = Vec::with_capacity(list.len());
+            for (i, st) in list.into_iter().enumerate() {
+                if !seen.insert(st.clone()) {
+                    return Err(wire_err(
+                        &format!("{npath}.states[{i}]"),
+                        format!("duplicate children state {st}"),
+                    ));
+                }
+                out.push(FinalStateName::new_admitted(st));
+            }
+            Ok(out)
+        }
     }
 }
 

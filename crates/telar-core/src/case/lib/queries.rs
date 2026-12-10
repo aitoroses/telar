@@ -8,7 +8,7 @@ use super::engine_commit::{BoundOutcome, bound_outcome};
 use super::engine_ops::{answer_debts, variant_step};
 use super::needs::{
     PeerEval, awaits_open_case, awaits_open_parent, bound_reached_marked, cases_ended_met,
-    children_need_met, parent_awaits_child, parent_need_met, slot_met,
+    child_matches_need, children_need_met, parent_awaits_child, parent_need_met, slot_met,
 };
 use super::steps::step_bound_blocked;
 use super::table_apply::{
@@ -587,7 +587,7 @@ fn needs_open_child(
             } => {
                 let matching = open_children
                     .iter()
-                    .any(|c| protocol.as_ref().is_none_or(|p| &c.snapshot.protocol == p));
+                    .any(|c| child_matches_need(rec, c, protocol.as_ref(), filter.as_ref()));
                 matching
                     && !children_need_met(
                         table,

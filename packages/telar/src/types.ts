@@ -242,6 +242,33 @@ export type NeedDecl =
       readonly guide?: string;
     }
   | {
+      readonly kind: "children";
+      readonly protocol?: string;
+      readonly condition: "ended-in";
+      readonly states: NonEmpty<string>;
+      readonly where?: ChildFilterDecl;
+      readonly allowEmpty: boolean;
+      readonly guide?: string;
+    }
+  | {
+      readonly kind: "children";
+      readonly protocol?: string;
+      readonly condition: "any-ended-in";
+      readonly state: string;
+      readonly where?: ChildFilterDecl;
+      readonly allowEmpty: false;
+      readonly guide?: string;
+    }
+  | {
+      readonly kind: "children";
+      readonly protocol?: string;
+      readonly condition: "any-ended-in";
+      readonly states: NonEmpty<string>;
+      readonly where?: ChildFilterDecl;
+      readonly allowEmpty: false;
+      readonly guide?: string;
+    }
+  | {
       readonly kind: "message";
       readonly messageKind: string;
       readonly fromRoles: NonEmpty<string>;
