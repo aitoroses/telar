@@ -2,6 +2,7 @@ use super::Streams;
 use super::args::Format;
 use super::context::Context;
 use super::home::{CliEnv, InstallationHome, RegisteredEntry, TRAIL_FILE, Terminal, files_for_dir};
+use super::query::open_readonly_store;
 use super::refusal::cli_refusal;
 use std::io::{self, ErrorKind, Write};
 use std::path::PathBuf;
@@ -43,6 +44,10 @@ pub(super) struct WatchFrame {
 
 pub trait WatchSource {
     fn wait_change(&mut self) -> Result<bool, Refusal>;
+
+    fn trail_seq(&mut self) -> Vec<Option<u64>> {
+        Vec::new()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -70,6 +75,7 @@ impl WatchEnv {
 pub(super) struct WatchHandle {
     watcher: FileWatcher,
     pending_state: Vec<PendingState>,
+    homes: Vec<InstallationHome>,
 }
 
 impl WatchSource for WatchHandle {
@@ -81,6 +87,15 @@ impl WatchSource for WatchHandle {
         attach_pending_state(self)?;
         Ok(true)
     }
+
+    fn trail_seq(&mut self) -> Vec<Option<u64>> {
+        self.homes.iter().map(read_trail_last_seq).collect()
+    }
+}
+
+fn read_trail_last_seq(home: &InstallationHome) -> Option<u64> {
+    let store = open_readonly_store(home).ok()?;
+    store.last_seq().ok()
 }
 
 struct PendingState {
@@ -128,13 +143,14 @@ pub(super) fn open_context_watcher(
 pub(super) fn open_watcher(targets: &[WatchTarget<'_>]) -> Result<Option<WatchHandle>, Refusal> {
     let mut watcher: Option<FileWatcher> = None;
     let mut pending_state = Vec::new();
+    let mut homes = Vec::new();
     for target in targets {
         let share = target
             .home
             .share_files()
             .map_err(|msg| cli_refusal("TRAIL_ERROR", msg, "Check the installation home."))?;
         match attach_trail(&mut watcher, &share, &target.home.name) {
-            Ok(()) => {}
+            Ok(()) => homes.push(target.home.clone()),
             Err(_) if targets.len() > 1 => continue,
             Err(refusal) => return Err(refusal),
         }
@@ -147,6 +163,7 @@ pub(super) fn open_watcher(targets: &[WatchTarget<'_>]) -> Result<Option<WatchHa
     Ok(watcher.map(|w| WatchHandle {
         watcher: w,
         pending_state,
+        homes,
     }))
 }
 
@@ -253,14 +270,35 @@ pub(super) fn run_loop<O: Write, E: Write>(
     run_loop_with(watcher, format, terminal, streams, render)
 }
 
+fn render_stable<S: WatchSource, E: Write>(
+    source: Option<&mut S>,
+    err: &mut E,
+    render: &mut impl FnMut(&mut E) -> io::Result<Result<WatchFrame, Refusal>>,
+) -> io::Result<Result<WatchFrame, Refusal>> {
+    let Some(source) = source else {
+        return render(err);
+    };
+    loop {
+        let before = source.trail_seq();
+        let frame = match render(err)? {
+            Ok(frame) => frame,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let after = source.trail_seq();
+        if before == after {
+            return Ok(Ok(frame));
+        }
+    }
+}
+
 pub(super) fn run_loop_with<S: WatchSource, O: Write, E: Write>(
-    source: Option<S>,
+    mut source: Option<S>,
     format: Format,
     terminal: &Terminal,
     streams: &mut Streams<'_, O, E>,
     mut render: impl FnMut(&mut E) -> io::Result<Result<WatchFrame, Refusal>>,
 ) -> io::Result<ExitCode> {
-    let first = match render(streams.err)? {
+    let first = match render_stable(source.as_mut(), streams.err, &mut render)? {
         Ok(frame) => frame,
         Err(refusal) => return streams.refused(&refusal),
     };
@@ -280,7 +318,7 @@ pub(super) fn run_loop_with<S: WatchSource, O: Write, E: Write>(
             Ok(false) => return Ok(ExitCode::SUCCESS),
             Err(refusal) => return streams.refused(&refusal),
         }
-        let frame = match render(streams.err)? {
+        let frame = match render_stable(Some(&mut source), streams.err, &mut render)? {
             Ok(frame) => frame,
             Err(refusal) => return streams.refused(&refusal),
         };

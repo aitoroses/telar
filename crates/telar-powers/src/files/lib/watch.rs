@@ -5,6 +5,7 @@ use super::{
 };
 use core::fmt;
 use core::time::Duration;
+use notify::event::{AccessKind, AccessMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher, recommended_watcher};
 use std::ffi::OsString;
 use std::fs;
@@ -131,10 +132,9 @@ fn build_file_watcher(
     #[cfg(target_os = "macos")]
     let macos_names = names.clone();
     let mut watcher = recommended_watcher(move |res: notify::Result<Event>| {
-        if let Ok(event) = res
-            && matches_file_event(&event, &names)
-            && tx.send(WatchChange).is_err()
-        {}
+        if let Ok(event) = res {
+            dispatch_file_event(&event, &names, &tx);
+        }
     })
     .map_err(|err| watch_err(&err))?;
     watcher
@@ -162,8 +162,20 @@ fn watch_existing_siblings(
     Ok(())
 }
 
+const fn is_ignored_access(kind: EventKind) -> bool {
+    matches!(kind, EventKind::Access(_))
+        && !matches!(
+            kind,
+            EventKind::Access(AccessKind::Close(AccessMode::Write))
+        )
+}
+
+fn dispatch_file_event(event: &Event, names: &[OsString], tx: &Sender<WatchChange>) {
+    if matches_file_event(event, names) && tx.send(WatchChange).is_err() {}
+}
+
 fn matches_file_event(event: &Event, names: &[OsString]) -> bool {
-    if matches!(event.kind, EventKind::Access(_)) {
+    if is_ignored_access(event.kind) {
         return false;
     }
     if event.need_rescan() {
@@ -238,7 +250,7 @@ fn watch_existing_json_files(
 }
 
 fn matches_json_dir_event(event: &Event, dir: &Path, subdirs: &[OsString]) -> bool {
-    if matches!(event.kind, EventKind::Access(_)) {
+    if is_ignored_access(event.kind) {
         return false;
     }
     if event.need_rescan() {
@@ -260,5 +272,58 @@ fn matches_json_dir_event(event: &Event, dir: &Path, subdirs: &[OsString]) -> bo
 fn watch_err(err: &notify::Error) -> FilesError {
     FilesError::Io {
         message: err.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WatchChange, dispatch_file_event, matches_file_event, matches_json_dir_event};
+    use notify::event::{AccessKind, AccessMode, DataChange, ModifyKind};
+    use notify::{Event, EventKind};
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+
+    #[test]
+    fn wal_close_write_wakes_watcher_while_read_access_stays_silent() {
+        let names = vec![
+            OsString::from("trail.sqlite"),
+            OsString::from("trail.sqlite-wal"),
+            OsString::from("trail.sqlite-shm"),
+            OsString::from("trail.sqlite-journal"),
+        ];
+        let wal = PathBuf::from("data/trail.sqlite-wal");
+        let other = PathBuf::from("data/other.txt");
+        let (tx, rx) = mpsc::channel();
+
+        let early_modify =
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any))).add_path(wal.clone());
+        dispatch_file_event(&early_modify, &names, &tx);
+        assert_eq!(rx.try_recv().ok(), Some(WatchChange));
+
+        let read_open =
+            Event::new(EventKind::Access(AccessKind::Open(AccessMode::Any))).add_path(wal.clone());
+        let read_close = Event::new(EventKind::Access(AccessKind::Close(AccessMode::Read)))
+            .add_path(wal.clone());
+        let unrelated_close_write =
+            Event::new(EventKind::Access(AccessKind::Close(AccessMode::Write))).add_path(other);
+        dispatch_file_event(&read_open, &names, &tx);
+        dispatch_file_event(&read_close, &names, &tx);
+        dispatch_file_event(&unrelated_close_write, &names, &tx);
+        assert_eq!(rx.try_recv().ok(), None);
+
+        let wal_close_write =
+            Event::new(EventKind::Access(AccessKind::Close(AccessMode::Write))).add_path(wal);
+        assert!(matches_file_event(&wal_close_write, &names));
+        dispatch_file_event(&wal_close_write, &names, &tx);
+        assert_eq!(rx.try_recv().ok(), Some(WatchChange));
+
+        let dir = PathBuf::from("state");
+        let json_close_write = Event::new(EventKind::Access(AccessKind::Close(AccessMode::Write)))
+            .add_path(dir.join("last-pass.json"));
+        let json_close_read = Event::new(EventKind::Access(AccessKind::Close(AccessMode::Read)))
+            .add_path(dir.join("last-pass.json"));
+        assert!(matches_json_dir_event(&json_close_write, &dir, &[]));
+        assert!(!matches_json_dir_event(&json_close_read, &dir, &[]));
     }
 }

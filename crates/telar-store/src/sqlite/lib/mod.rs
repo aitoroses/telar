@@ -165,6 +165,20 @@ impl SqliteTrailStore {
         decode_raw_rows(raw_rows)
     }
 
+    pub fn last_seq(&self) -> Result<u64, StoreError> {
+        let raw = self
+            .db
+            .query_rows("SELECT COALESCE(MAX(seq), 0) FROM facts", &[], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(|err| map_files_err(&err))?
+            .pop()
+            .unwrap_or(0);
+        u64::try_from(raw).map_err(|err| StoreError::Backend {
+            message: format!("bad seq {raw}: {err}"),
+        })
+    }
+
     pub fn read_case_data_entries(
         &self,
         cases: &[String],

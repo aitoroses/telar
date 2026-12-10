@@ -1004,6 +1004,66 @@ export function call(frame) {
         assert_eq!(frames[2]["error"]["code"], "HOME_ERROR");
     }
 
+    struct CommitDuringRenderSource<'a> {
+        home: &'a Home,
+        wakes: usize,
+        seq_reads: usize,
+        committed: bool,
+    }
+
+    impl WatchSource for CommitDuringRenderSource<'_> {
+        fn wait_change(&mut self) -> Result<bool, Refusal> {
+            self.wakes = self.wakes.saturating_add(1);
+            if self.wakes > 1 {
+                return Err(Refusal::new(
+                    "EXTRA_WAKE",
+                    String::from("expected stable re-read on first wake"),
+                    String::from("check render_stable"),
+                    None,
+                ));
+            }
+            Ok(true)
+        }
+
+        fn trail_seq(&mut self) -> Vec<Option<u64>> {
+            self.seq_reads = self.seq_reads.saturating_add(1);
+            if self.wakes == 1 && !self.committed && self.seq_reads == 4 {
+                answer_verdict(self.home, "s-000002", "c-000002");
+                self.committed = true;
+            }
+            let store = open_granted_store(self.home.trail().parent().unwrap());
+            vec![store.last_seq().ok()]
+        }
+    }
+
+    #[test]
+    fn watch_rereads_until_last_seq_is_stable_after_pre_commit_wake() {
+        let home = base("s5-watch-stable-seq");
+        let pre_seq = open_granted_store(home.trail().parent().unwrap())
+            .last_seq()
+            .unwrap();
+        let source = CommitDuringRenderSource {
+            home: &home,
+            wakes: 0,
+            seq_reads: 0,
+            committed: false,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let query = vec![String::from("c-000002")];
+        let code =
+            watch_case_with_source(watch_env(&home, None), &query, source, &mut out, &mut err)
+                .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let post_seq = open_granted_store(home.trail().parent().unwrap())
+            .last_seq()
+            .unwrap();
+        assert!(post_seq > pre_seq);
+        let frames = parse_ndjson(&out);
+        assert_eq!(frames.len(), 2, "expected 2 frames: {frames:?}");
+        assert_eq!(frames[0]["state"], "asked");
+        assert_eq!(frames[1]["state"], "done");
+    }
+
     #[test]
     #[expect(
         clippy::disallowed_methods,
