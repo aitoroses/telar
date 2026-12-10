@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.5.0](https://github.com/aitoroses/telar/compare/v6.4.0...v6.5.0) (2026-12-10)
+
+
+### Features
+
+* unify gate faults with one-pass handoff and path-independent GitHub auth ([#512](https://github.com/aitoroses/telar/issues/512)) ([ec2ec73](https://github.com/aitoroses/telar/commit/ec2ec731190bbd92a7c320cddc3416ecac995208))
+
 ## [6.4.0](https://github.com/aitoroses/telar/compare/v6.3.1...v6.4.0) (2026-12-09)
 
 
