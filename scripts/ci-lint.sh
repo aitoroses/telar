@@ -34,7 +34,7 @@ every_pull_request() {
 }
 
 check_jobs() {
-  local file="$1" name="$2" job timeout
+  local file="$1" name="$2" job timeout step_name step_timeout
   while IFS=$'\t' read -r job timeout; do
     if ! [[ "$timeout" =~ ^[0-9]+$ ]]; then
       fail "$name" "job $job: set timeout-minutes, so a hung job cannot run for hours (now: $timeout)"
@@ -42,6 +42,16 @@ check_jobs() {
       fail "$name" "job $job: runs on every pull request, so set timeout-minutes to at most 10 (now: $timeout)"
     fi
   done < <(yq -r '.jobs | to_entries[] | select(.value | has("uses") | not) | [.key, (.value["timeout-minutes"] // "none")] | @tsv' "$file")
+  if every_pull_request "$file"; then
+    while IFS=$'\t' read -r job timeout step_name step_timeout; do
+      if ! [[ "$timeout" =~ ^[0-9]+$ ]]; then
+        continue
+      fi
+      if ! [[ "$step_timeout" =~ ^[0-9]+$ ]] || [ "$step_timeout" -lt 1 ] || [ "$step_timeout" -ge "$timeout" ]; then
+        fail "$name" "job $job: step '$step_name' runs a per-PR compat/integration check, so set step timeout-minutes strictly below job timeout-minutes $timeout (now: $step_timeout)"
+      fi
+    done < <(yq -o=json -I=0 '.' "$file" | jq -r '.jobs | to_entries[] | select(.value | has("uses") | not) | select(((.key | test("compat|integration|check-guild"; "i")) or ((.value.name // "") | test("compat|integration|check-guild"; "i")) or ([.value.steps[]? | select((.id == "compat") or ((.run // "") | test("check-installation-compat\\.sh")))] | length > 0))) | .key as $job | (.value["timeout-minutes"] // "none") as $jt | [.value.steps[]? | select((.run // "") != "")] as $runs | if ($runs | length) > 0 then $runs[] | [$job, ($jt | tostring), (.name // .id // "unnamed"), ((.["timeout-minutes"] // "none") | tostring)] else [$job, ($jt | tostring), "<no timed execution step>", "none"] end | @tsv')
+  fi
   while IFS=$'\t' read -r job; do
     fail "$name" "job $job: give jdx/mise-action install_args with only the tools its recipe uses"
   done < <(yq -r '.jobs | to_entries[] | select([.value.steps[]? | select((.uses // "") | test("^jdx/mise-action@")) | select((.with.install_args // "") == "")] | length > 0) | .key' "$file")

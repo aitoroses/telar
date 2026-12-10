@@ -82,6 +82,10 @@
             "type": "array",
             "items": { "$ref": "#/$defs/nonEmptyString" }
           },
+          "gateBroken": {
+            "description": "True when the open case is blocked by an unobservable or errored check.",
+            "type": "boolean"
+          },
           "title": { "$ref": "#/$defs/nonEmptyString" },
           "cost": {
             "type": "object",

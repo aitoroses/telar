@@ -11,6 +11,7 @@ mod cli_plugins;
 mod cli_scenarios;
 mod context_cli;
 mod explore_cli;
+mod gate_incidents;
 mod host_actions;
 mod host_cli;
 mod host_files_power;

@@ -1158,6 +1158,14 @@ export default installation.config({
         (fleet, hub_dir)
     }
 
+    fn read_all_unread(fleet: &Fleet, instance: &str) {
+        let show = fleet.run_json(&["-i", instance, "show", "--json"]);
+        for msg in show["unread"].as_array().unwrap() {
+            let id = msg["message"].as_str().unwrap();
+            fleet.run_ok(&["-i", instance, "read", id]);
+        }
+    }
+
     #[test]
     fn instance_case_observer_enforces_grant_and_tracks_missing_open_fail_and_closed() {
         let (fleet, hub_dir) = setup_observer_fleet("mi-instance-case-observer");
@@ -1167,6 +1175,8 @@ export default installation.config({
             denied["instances"][0]["checkErrors"][0]["code"],
             "GRANT_REFUSED"
         );
+        assert_eq!(denied["stuck"].as_array().unwrap().len(), 3, "{denied}");
+        read_all_unread(&fleet, "hub");
 
         fs::write(
             hub_dir.join("installation.ts"),

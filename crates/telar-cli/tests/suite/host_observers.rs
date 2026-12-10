@@ -560,7 +560,9 @@ mod tests {
         let stuck = stuck_block.join("\n");
         assert!(stuck.contains("c-000001"), "{text}");
         assert!(
-            stuck.contains(r#"github.merged {"repo":"api"}: no pull request has head"#),
+            stuck.contains(
+                r#"gate broken (github.merged {"repo":"api"}): no pull request has head"#
+            ),
             "{text}"
         );
         assert!(!stuck.contains("c-000002"), "{text}");
@@ -596,7 +598,9 @@ mod tests {
         );
         assert_eq!(
             stuck_lines(&h),
-            [r#"STUCK c-000001 waits on github.merged {"repo":"api"}: no pull request has head"#]
+            [
+                r#"STUCK c-000001 gate broken (github.merged {"repo":"api"}): no pull request has head"#
+            ]
         );
 
         assert_status_text_names_the_stuck_case(&h);
@@ -620,13 +624,55 @@ mod tests {
         h.telar().args(["host", "--once"]).assert().code(0);
         assert_eq!(unobservable(&h)[0].1["since"], since);
         h.telar().arg("replay").assert().code(0);
-        assert_trail_free_of(&h, "obs-pull", "no pull request has head");
+        assert_unobservable_trail_and_read_notice(&h);
 
         pull_mode(&h, "api", "open");
         h.telar().args(["host", "--once"]).assert().code(0);
         assert_eq!(unobservable(&h), Vec::new());
         assert_eq!(stuck_lines(&h), Vec::<String>::new());
         assert_eq!(case_status(&h, "c-000001")["kind"], json!("waiting"));
+    }
+
+    fn assert_unobservable_trail_and_read_notice(h: &HostHarness) {
+        let conn = Connection::open(h.xdg_data.join("telar/obs-pull/trail.sqlite")).unwrap();
+        let observed: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM facts WHERE kind = 'check-observed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(observed, 0);
+        let leaked: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM facts WHERE payload LIKE '%no pull request has head%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leaked, 0);
+        let notices: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM facts WHERE kind = 'message-recorded' AND payload LIKE '%stuck-notice%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(notices, 1);
+
+        let show_out = h
+            .telar()
+            .env("TELAR_SEAT", "obs-pull/s-000001")
+            .args(["show", "--json"])
+            .assert()
+            .code(0);
+        let show_doc: Value = serde_json::from_slice(&show_out.get_output().stdout).unwrap();
+        let msg_id = show_doc["unread"][0]["message"].as_str().unwrap();
+        h.telar()
+            .env("TELAR_SEAT", "obs-pull/s-000001")
+            .args(["read", msg_id])
+            .assert()
+            .code(0);
     }
 
     #[test]
@@ -659,7 +705,9 @@ mod tests {
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert_eq!(
             stuck_lines(&h),
-            [r#"STUCK c-000002 waits on github.merged {"repo":"api"}: no pull request has head"#]
+            [
+                r#"STUCK c-000002 gate broken (github.merged {"repo":"api"}): no pull request has head"#
+            ]
         );
     }
 
@@ -684,6 +732,29 @@ mod tests {
 
         h.telar().args(["host", "--once"]).assert().code(0);
         assert_eq!(stuck_lines(&h).len(), 1);
+    }
+
+    #[test]
+    fn an_unreadable_check_errors_report_leaves_status_and_check_working() {
+        let h = HostHarness::new("host-obs-torn-errors");
+        setup_pull_observer(&h);
+        h.telar().args(["host", "--once"]).assert().code(0);
+        let report = h.xdg_state.join("telar/obs-pull/check-errors.json");
+        fs::write(&report, "{").unwrap();
+
+        let out = h.telar().args(["status", "--json"]).assert().code(0);
+        let view = parse_show(&out.get_output().stdout);
+        assert!(view["instances"][0].get("checkErrors").is_none(), "{view}");
+        let note = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+        assert!(note.contains("check-errors.json is unreadable"), "{note}");
+        h.telar().arg("status").assert().code(0);
+
+        let checked = h.telar().arg("check").assert().code(0);
+        let check_note = String::from_utf8(checked.get_output().stderr.clone()).unwrap();
+        assert!(
+            check_note.contains("check-errors.json is unreadable"),
+            "{check_note}"
+        );
     }
 
     const SPENT_INST: &str = concat!(
@@ -746,17 +817,15 @@ mod tests {
 
         pay(&h, "c-000001", "Escalate");
         pay(&h, "c-000003", "Escalate");
-        assert_eq!(stuck_lines(&h), Vec::<String>::new());
+        let want = [
+            r#"STUCK c-000001 gate broken (github.merged {"repo":"api"}): no pull request has head; step escalate by worker already ran from open and left the case there"#,
+        ];
+        assert_eq!(stuck_lines(&h), want);
         pay(&h, "c-000005", "Close");
         pay(&h, "c-000006", "Close");
         h.telar().args(["host", "--once"]).assert().code(0);
 
-        assert_eq!(
-            stuck_lines(&h),
-            [
-                r#"STUCK c-000001 waits on github.merged {"repo":"api"}: no pull request has head; step escalate by worker already ran from open and left the case there"#
-            ]
-        );
+        assert_eq!(stuck_lines(&h), want);
         let text = h.telar().arg("status").assert().code(0);
         let text = String::from_utf8(text.get_output().stdout.clone()).unwrap();
         let stuck: Vec<&str> = text
@@ -856,7 +925,7 @@ mod tests {
         assert_eq!(show_doc["waiting"][0]["stuck"], json!(true), "{show_json}");
         assert_eq!(
             show_doc["waiting"][0]["missing"],
-            json!("waits on github.merged (unobservable)"),
+            json!("gate broken (github.merged): unobservable"),
             "{show_json}"
         );
         assert_no_blind_unobs_leaks(&show_json);
@@ -865,7 +934,7 @@ mod tests {
         let show_text = String::from_utf8(show_text_out.get_output().stdout.clone()).unwrap();
         assert!(
             show_text.contains("stuck\n")
-                && show_text.contains("waits on github.merged (unobservable)"),
+                && show_text.contains("[gate broken] gate broken (github.merged): unobservable"),
             "{show_text}"
         );
         assert!(
@@ -904,7 +973,7 @@ mod tests {
         assert_eq!(blind_doc["status"]["kind"], json!("stuck"), "{blind_json}");
         assert_eq!(
             blind_doc["status"]["reason"],
-            json!("waits on github.merged (unobservable)"),
+            json!("gate broken (github.merged): unobservable"),
             "{blind_json}"
         );
         assert_no_blind_unobs_leaks(&blind_json);
@@ -912,7 +981,7 @@ mod tests {
         let blind_text_out = seat().args(["case", "c-000001"]).assert().code(0);
         let blind_text = String::from_utf8(blind_text_out.get_output().stdout.clone()).unwrap();
         assert!(
-            blind_text.contains("stuck: waits on github.merged (unobservable)"),
+            blind_text.contains("stuck [gate broken]: gate broken (github.merged): unobservable"),
             "{blind_text}"
         );
         assert_no_blind_unobs_leaks(&blind_text);

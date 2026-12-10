@@ -60,6 +60,7 @@ impl CaseDoc {
         "data",
         "stuck",
         "stuck on",
+        "[gate broken]",
         "thread",
         "last reply",
         "none",
@@ -282,6 +283,7 @@ impl CasesDoc {
         "/rows/*/cost/turns",
         "/rows/*/cost/unknownTurns",
         "/rows/*/cost/sharedTurns",
+        "/rows/*/gateBroken",
         "/folded/*/parent",
         "/overflow/hidden",
         "/wideCommand",
@@ -318,6 +320,7 @@ impl CasesDoc {
         "No matching cases.",
         "Skipped:",
         "unknown",
+        "[gate broken]",
     ];
 }
 
@@ -341,6 +344,8 @@ pub struct CasesRow {
     pub state_since: String,
     pub age_ms: i64,
     pub waiting_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub gate_broken: bool,
     pub title: String,
     pub cost: CostDoc,
     pub data: BTreeMap<String, Value>,

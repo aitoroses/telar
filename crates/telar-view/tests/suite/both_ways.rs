@@ -828,6 +828,7 @@ mod tests {
                 visible: None,
                 viewer_seat: None,
                 stuck: None,
+                gate_broken: None,
                 vocab: InstanceVocab::default(),
             }],
             scope: CasesScope::Single,
@@ -887,6 +888,48 @@ mod tests {
                 assert!(err.starts_with("(b) /rows/0/case"), "{err}");
             }
         }
+    }
+
+    #[test]
+    fn cases_doc_gate_broken_keeps_waiting_on_roles_and_renders_label() {
+        let (w, now) = world("checked");
+        let cid = CaseId::new("c-000001").unwrap();
+        let broken = BTreeSet::from([cid]);
+        let inputs = CasesInputs {
+            instances: vec![InstanceCases {
+                instance: String::from("acme"),
+                world: &w,
+                visible: None,
+                viewer_seat: None,
+                stuck: None,
+                gate_broken: Some(&broken),
+                vocab: InstanceVocab::default(),
+            }],
+            scope: CasesScope::Single,
+            skipped: Vec::new(),
+            now,
+        };
+        let doc = cases(&inputs, &CasesFilter::default()).unwrap();
+        let val = serde_json::to_value(&doc).unwrap();
+        let row = &val["rows"][0];
+        assert_eq!(row["gateBroken"], json!(true), "{val}");
+        assert!(
+            row["waitingOn"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r != &json!("[gate broken]")),
+            "{val}"
+        );
+        let lay = Layout {
+            width: None,
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let rendered = render::cases(&doc, &[], Toggle::Off, &lay).unwrap();
+        both_ways_cases(&doc, &rendered, now, None, &[]).unwrap();
+        assert!(render::plain(&rendered).contains("[gate broken]"));
     }
 
     #[test]
@@ -1098,6 +1141,7 @@ mod tests {
                     visible: None,
                     viewer_seat: None,
                     stuck: None,
+                    gate_broken: None,
                     vocab: InstanceVocab::default(),
                 },
                 InstanceCases {
@@ -1106,6 +1150,7 @@ mod tests {
                     visible: None,
                     viewer_seat: None,
                     stuck: None,
+                    gate_broken: None,
                     vocab: InstanceVocab::default(),
                 },
             ],
@@ -2760,7 +2805,7 @@ mod tests {
         let mut stranded_row = waiting_row(
             "c-000001",
             "Stranded",
-            "waits on github.merged (unobservable)",
+            "gate broken (github.merged): no pull request",
         );
         stranded_row.stuck = true;
         sdoc.waiting = vec![
@@ -2776,7 +2821,9 @@ mod tests {
             verify_show_both_ways(&sdoc, &lines, &lay, mode).unwrap();
             let text = render::plain(&lines);
             assert!(
-                text.contains("stuck\n  c-000001  Stranded  waits on github.merged (unobservable)"),
+                text.contains(
+                    "stuck\n  c-000001  Stranded  [gate broken] gate broken (github.merged): no pull request"
+                ),
                 "{text}"
             );
             assert!(text.contains("waiting (do nothing; you will be woken)\n  c-000002  Waiting  waiting on check ci.green"), "{text}");

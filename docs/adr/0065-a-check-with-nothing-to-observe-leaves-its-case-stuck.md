@@ -20,3 +20,7 @@ Case c-000502 waited in `merge-requested` on `github.merged` for a head already 
 
 - A head pushed moments before its pull request opens shows as stuck for one pass at most.
 - A case already open is reported once the installation is rebuilt with this telar's std observers and the instance updated to it.
+
+## Amended
+
+[ADR 0070](0070-gates-fail-to-a-named-seat-and-prove-on-real-work-before-blocking.md) unifies `check-unobservable.json` and `check-errors.json` into one `GateFaultMap` so errored checks mark cases stuck identically to unobservable checks, delivers a deduplicated `stuck-notice` within the same host pass, and renders `gate broken (<check> ...): <reason>` with `[gate broken]` across host and seat views.

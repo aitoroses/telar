@@ -79,6 +79,7 @@ pub struct InstanceCases<'a> {
     pub visible: Option<&'a BTreeSet<CaseId>>,
     pub viewer_seat: Option<&'a SeatId>,
     pub stuck: Option<&'a BTreeSet<CaseId>>,
+    pub gate_broken: Option<&'a BTreeSet<CaseId>>,
     pub vocab: InstanceVocab,
 }
 
@@ -687,6 +688,10 @@ fn make_row(
     let waiting_on: BTreeSet<String> = waiting_debts(inst.world, snap.id())
         .map(|d| d.role().as_str().to_owned())
         .collect();
+    let gate_broken = is_open(snap.phase())
+        && inst
+            .gate_broken
+            .is_some_and(|broken| broken.contains(snap.id()));
     CasesRow {
         instance: inst.instance.clone(),
         case: snap.id().as_str().to_owned(),
@@ -699,6 +704,7 @@ fn make_row(
         state_since: iso(state_since),
         age_ms,
         waiting_on: waiting_on.into_iter().collect(),
+        gate_broken,
         title: case_title(inst.world, snap).0,
         cost,
         data: snap

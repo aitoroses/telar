@@ -140,6 +140,7 @@ impl Turn {
 pub enum StuckReason {
     EndedIdleWithoutActing,
     WakeFailed(String),
+    GateBroken { check: String, detail: String },
 }
 
 impl StuckReason {
@@ -148,6 +149,7 @@ impl StuckReason {
         match self {
             Self::EndedIdleWithoutActing => String::from("ended idle without acting"),
             Self::WakeFailed(err) => format!("wake failed: {err}"),
+            Self::GateBroken { check, detail } => format!("gate broken ({check}): {detail}"),
         }
     }
 }

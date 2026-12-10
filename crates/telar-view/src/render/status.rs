@@ -483,6 +483,7 @@ fn render_stuck_group(items: &[StatusStuckDoc], lines: &mut Vec<Line>) {
                 sourced(role.clone(), Style::Plain, format!("{base}/role")),
             ]);
         }
+        push_gate_broken_badge(&mut spans, &item.reason);
         spans.extend([
             Span::gap(1),
             Span::label("·"),
@@ -502,6 +503,17 @@ fn render_stuck_group(items: &[StatusStuckDoc], lines: &mut Vec<Line>) {
                 sourced(reply.clone(), Style::Dim, format!("{base}/lastReply")),
             ]);
         }
+    }
+}
+
+fn push_gate_broken_badge(spans: &mut Line, reason: &str) {
+    if reason.starts_with("gate broken") {
+        spans.extend([
+            Span::gap(1),
+            Span::label("·"),
+            Span::gap(1),
+            Span::label("[gate broken]"),
+        ]);
     }
 }
 

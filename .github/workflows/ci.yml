@@ -95,12 +95,14 @@ jobs:
       statuses: write
     steps:
       - id: deadline
+        timeout-minutes: 1
         run: echo "epoch=$(($(date +%s) + 480))" >>"$GITHUB_OUTPUT"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
           persist-credentials: false
       - id: affected
+        timeout-minutes: 1
         env:
           EVENT: ${{ github.event_name }}
         run: |
@@ -117,6 +119,7 @@ jobs:
           fi
           echo "code=$code" >>"$GITHUB_OUTPUT"
       - name: docs only
+        timeout-minutes: 1
         if: steps.affected.outputs.code != 'true'
         run: echo "only Markdown that no code reads changed; check-guild has nothing to check"
       - id: rustup
@@ -135,6 +138,7 @@ jobs:
         with:
           install_args: node pnpm
       - id: pnpm-store
+        timeout-minutes: 1
         if: steps.affected.outputs.code == 'true'
         run: echo "path=$(pnpm store path --silent)" >>"$GITHUB_OUTPUT"
       - if: steps.affected.outputs.code == 'true'
@@ -149,6 +153,7 @@ jobs:
         with:
           key: check-guild-opt1
       - name: Build telar
+        timeout-minutes: 8
         if: steps.affected.outputs.code == 'true'
         env:
           CARGO_PROFILE_DEV_OPT_LEVEL: "1"
@@ -172,6 +177,7 @@ jobs:
           exit "$status"
       - id: compat
         name: Check latest guild installation against built telar
+        timeout-minutes: 8
         if: steps.affected.outputs.code == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -189,6 +195,7 @@ jobs:
             exit 1
           fi
       - name: Report check-guild commit status on workflow_dispatch
+        timeout-minutes: 1
         if: ${{ always() && github.event_name == 'workflow_dispatch' && !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}

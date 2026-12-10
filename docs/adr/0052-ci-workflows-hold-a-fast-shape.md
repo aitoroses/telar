@@ -22,3 +22,7 @@ Some CI waste is visible in a workflow file without measuring a run: a push run 
 
 - A workflow change that breaks one of these fails `just hygiene` with a message that names the fix.
 - The first run after a job's `install_args` changes misses the mise cache, because `install_args` is part of its cache key.
+
+## Amended
+
+[ADR 0070](0070-gates-fail-to-a-named-seat-and-prove-on-real-work-before-blocking.md) adds bounded-red inner step timeouts strictly below the job `timeout-minutes` on per-PR compatibility and integration jobs, enforced by `scripts/ci-lint.sh`.

@@ -1,7 +1,9 @@
 use super::home::read_env;
 use super::refusal::cli_refusal;
 use core::time::Duration;
-use std::sync::OnceLock;
+use std::env;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use telar_core::case::Refusal;
 use telar_core::protocol::{
     GITHUB_API_AUTHORITY, GITHUB_TOKEN_SECRET_REF, SecretRef, parse_secret_ref,
@@ -12,20 +14,30 @@ use telar_std::action::GITHUB_PIECES;
 use telar_std::host::PieceId;
 
 const GH_TOKEN_TIMEOUT: Duration = Duration::from_secs(5);
+const SYSTEM_GH_PATHS: &[&str] = &["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"];
 
 struct GithubTokenCache {
-    slot: OnceLock<Option<String>>,
+    slot: Mutex<Option<String>>,
 }
 
 impl GithubTokenCache {
     const fn new() -> Self {
         Self {
-            slot: OnceLock::new(),
+            slot: Mutex::new(None),
         }
     }
 
     fn get_or_init(&self, resolve: impl FnOnce() -> Option<String>) -> Option<String> {
-        self.slot.get_or_init(resolve).clone()
+        if let Ok(guard) = self.slot.lock()
+            && let Some(tok) = guard.as_ref()
+        {
+            return Some(tok.clone());
+        }
+        let resolved = resolve()?;
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = Some(resolved.clone());
+        }
+        Some(resolved)
     }
 }
 
@@ -41,7 +53,10 @@ pub(super) fn github_token() -> Option<String> {
     GITHUB_TOKEN_CACHE.get_or_init(|| {
         let gh = read_env("GH_TOKEN");
         let github = read_env("GITHUB_TOKEN");
-        resolve_github_token_with(gh.as_deref(), github.as_deref(), || gh_auth_token("gh"))
+        let path_var = read_env("PATH");
+        resolve_github_token_with(gh.as_deref(), github.as_deref(), || {
+            gh_auth_token_from_candidates(&gh_candidates(path_var.as_deref()))
+        })
     })
 }
 
@@ -125,6 +140,41 @@ fn resolve_github_token_with(
     gh_cli().and_then(|raw| clean_token(&raw))
 }
 
+fn gh_candidates(path_var: Option<&str>) -> Vec<String> {
+    gh_candidates_with(SYSTEM_GH_PATHS, path_var)
+}
+
+fn gh_candidates_with(system_paths: &[&str], path_var: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |candidate: String| {
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    };
+    for path in system_paths {
+        push_unique((*path).to_owned());
+    }
+    if let Some(raw_path) = path_var {
+        for dir in env::split_paths(raw_path) {
+            if !dir.is_absolute() || is_shim_dir(&dir) {
+                continue;
+            }
+            if let Some(text) = dir.join("gh").to_str() {
+                push_unique(text.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn is_shim_dir(dir: &Path) -> bool {
+    dir.components().any(|c| c.as_os_str() == "shims")
+}
+
+fn gh_auth_token_from_candidates(candidates: &[String]) -> Option<String> {
+    candidates.iter().find_map(|exe| gh_auth_token(exe))
+}
+
 fn gh_auth_token(exe: &str) -> Option<String> {
     let args = vec![
         String::from("auth"),
@@ -138,7 +188,9 @@ fn gh_auth_token(exe: &str) -> Option<String> {
     };
     let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).ok()?;
     let power = ProcessPower::from_grant(grant).ok()?;
-    let req = CommandRequest::new(exe, args).with_timeout(GH_TOKEN_TIMEOUT);
+    let req = CommandRequest::new(exe, args)
+        .with_cwd(PathBuf::from("/"))
+        .with_timeout(GH_TOKEN_TIMEOUT);
     let out = power.run_command(&req).ok()?;
     (out.exit_code() == 0).then(|| clean_token(out.stdout()))?
 }
@@ -155,8 +207,9 @@ fn has_header_unsafe_chars(raw: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        GithubTokenCache, gets_github_token, gh_auth_token, github_auth_missing,
-        github_secret_not_found, resolve_env_secret_with, resolve_github_token_with,
+        GithubTokenCache, gets_github_token, gh_auth_token, gh_auth_token_from_candidates,
+        gh_candidates, github_auth_missing, github_secret_not_found, resolve_env_secret_with,
+        resolve_github_token_with,
     };
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -202,9 +255,16 @@ mod tests {
     }
 
     #[test]
-    fn github_token_cache_runs_resolver_once() {
+    fn github_token_cache_never_caches_none_and_caches_first_success() {
         let cache = GithubTokenCache::new();
         let calls = AtomicUsize::new(0);
+        let miss = cache.get_or_init(|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            None
+        });
+        assert_eq!(miss, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
         let first = cache.get_or_init(|| {
             calls.fetch_add(1, Ordering::SeqCst);
             Some(String::from("cached-tok"))
@@ -215,16 +275,34 @@ mod tests {
         });
         assert_eq!(first.as_deref(), Some("cached-tok"));
         assert_eq!(second.as_deref(), Some("cached-tok"));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
-    fn gh_auth_token_invokes_expected_args_and_handles_missing_or_failed_cli() {
+    fn gh_candidates_probe_system_paths_and_skip_shims_empty_and_relative() {
+        let want = vec![
+            String::from("/opt/homebrew/bin/gh"),
+            String::from("/usr/local/bin/gh"),
+            String::from("/usr/bin/gh"),
+            String::from("/custom/bin/gh"),
+        ];
+        for path in [
+            "/Users/dev/.local/share/mise/shims:/opt/shims/bin:/usr/local/bin:/custom/bin",
+            ":/Users/dev/.local/share/mise/shims::.:./bin:relative/dir:/custom/bin:",
+        ] {
+            let candidates = gh_candidates(Some(path));
+            assert_eq!(candidates, want, "{path}");
+            assert!(candidates.iter().all(|c| Path::new(c).is_absolute()));
+        }
+    }
+
+    #[test]
+    fn gh_auth_token_uses_root_cwd_and_falls_through_failed_candidates() {
         let dir = scratch("gh-auth-token").unwrap();
         let fake_gh = dir.join("gh");
         write_exec(
             &fake_gh,
-            "#!/bin/sh\nif [ \"$*\" = \"auth token --hostname github.com\" ]; then printf 'fake_cli_tok\\n'; exit 0; fi\nexit 1\n",
+            "#!/bin/sh\nif [ \"$(pwd)\" = \"/\" ] && [ \"$*\" = \"auth token --hostname github.com\" ]; then printf 'fake_cli_tok\\n'; exit 0; fi\nexit 1\n",
         );
         let tok = gh_auth_token(fake_gh.to_str().unwrap());
         assert_eq!(tok.as_deref(), Some("fake_cli_tok"));
@@ -235,6 +313,13 @@ mod tests {
 
         let missing = dir.join("does-not-exist");
         assert_eq!(gh_auth_token(missing.to_str().unwrap()), None);
+
+        let resolved = gh_auth_token_from_candidates(&[
+            missing.to_str().unwrap().to_owned(),
+            failing_gh.to_str().unwrap().to_owned(),
+            fake_gh.to_str().unwrap().to_owned(),
+        ]);
+        assert_eq!(resolved.as_deref(), Some("fake_cli_tok"));
     }
 
     #[test]

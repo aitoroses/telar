@@ -32,9 +32,9 @@ Run these with no `TELAR_SEAT` (or from an active `view: "all"` seat for cross-i
 
    - `instances`: each inspected instance's `name`, `host` state, `telarVersion`, `installName`/`installVersion`, `lastPassAt`/`lastPassAgeMs`, optional `hint`, `error`, `unobservable`, `checkErrors`, `seatKeyErrors`, `pinned`, `rotatedSeats`, and `--check` `checks`.
    - `yourTurn`: open cases actionable by a manual role.
-   - `stuck`: open cases stuck on a seat/role (with `reason` and optional `lastReply`) or stranded on an unobservable check.
+   - `stuck`: open cases stuck on a seat/role (with `reason` and optional `lastReply`) or on a broken gate (`[gate broken]`, `gate broken (<check> <args>): <reason>`, covering both unobservable and errored checks).
    - `running`: open cases actionable by an automated role.
-   - `waiting`: open cases waiting on another case, check, slot, child, or deadline, each with its exact `missing` reason.
+   - `waiting`: open cases waiting on another case, check ("not yet"), slot, child, or deadline, each with its exact `missing` reason.
    - `since` (`--since` only): `opened`, `closed`, and `cancelled` counts since the cutoff.
 
 2. Check that the trail replays to the same world.
@@ -60,9 +60,9 @@ The host gives your seat `TELAR_SEAT`. Every verb below reads it. If `TELAR_SEAT
    By default `telar show` prints compact text grouped into `your turn` (what you owe, declared brief fields and sections, and unread messages), `waiting (do nothing; you will be woken)` (open waiting cases for your seat), and `you can also` (optional steps), or `nothing waits on <role> <seat> in <instance>`. Pass `--full` for guides, visible cases (without full `data`), all waiting cases, and untruncated fields; pass `--watch --json` to stream one NDJSON line each time `digest` changes; pass `--json` for the `telar.show/2` JSON document ([schema](https://github.com/aitoroses/telar/blob/main/docs/design/telar.show.v2.schema.json)):
 
    - `debts`: what you owe now, each with `case`, `shape`, `title`, declared `fields`, `sections`, `command`, `dryRunCommand`, and `guideBytes` (`guide` with `--full`). A debt with `message` is an ack on that message.
-   - `waiting`: open cases for this seat that are waiting on another case, check, slot, or child, each with its exact `missing` reason.
+   - `waiting`: open cases for this seat that are waiting ("not yet", `stuck: false` — do nothing; you will be woken) or stranded on a broken gate (`stuck: true`, rendered under `stuck` with `[gate broken]` and accompanied by an unread `stuck-notice` delivered to the escalation role). For CI checks, distinguish a broken gate (`stuck: true`, `[gate broken]`, observer error/unobservable) from a stale PR merge ref (`check-observed` `ok: false`, not `[gate broken]`, where a close/reopen ran an outdated `refs/pull/<n>/merge` predating a workflow fix on `main`; rebase or push to the PR branch to regenerate the merge ref).
    - `optionalSteps`: optional steps and `withdraw` moves you may take now, each with its `command`.
-   - `unread`: unread delivered messages, each with `message`, `case`, `kind`, `text`, and `command`.
+   - `unread`: unread delivered messages, each with `message`, `case`, `kind`, `text`, and `command`. When a check errors or cannot observe, the host delivers a deduplicated `stuck-notice` naming the case, check, and safe fault code or category (`gate broken (<check>): <reason>`) in the same pass.
    - `digest`: SHA-256 hash over `debts` and `unread` only (stable across waiting-case and optional-step changes).
    - `cases` and `guide` (`--full` only): the cases visible under your view (without full `data`) and your seat guide. Use `telar case <id> --data` when you need full case data.
 

@@ -202,12 +202,16 @@ fn build_cases_doc<E: Write>(
         Ok(targets) => targets,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let stuck_sets: Vec<Option<BTreeSet<CaseId>>> = loaded
+    let stuck_sets: Vec<Option<StuckSets>> = loaded
         .iter()
         .map(|item| {
-            (filter.stuck == Toggle::On)
-                .then(|| compute_stuck(&item.home, err))
-                .flatten()
+            if filter.stuck == Toggle::On {
+                compute_stuck(&item.home, err, StuckLoad::Always)
+            } else if filter.phase != PhaseFilter::Closed {
+                compute_stuck(&item.home, err, StuckLoad::FaultsOnly)
+            } else {
+                None
+            }
         })
         .collect();
     let instances: Vec<InstanceCases<'_>> = loaded
@@ -218,7 +222,10 @@ fn build_cases_doc<E: Write>(
             world: &item.world,
             visible: item.visible.as_ref(),
             viewer_seat: item.viewer_seat.as_ref(),
-            stuck: stuck.as_ref(),
+            stuck: (filter.stuck == Toggle::On)
+                .then(|| stuck.as_ref().map(|(all, _)| all))
+                .flatten(),
+            gate_broken: stuck.as_ref().map(|(_, broken)| broken),
             vocab: item.vocab.clone(),
         })
         .collect();
@@ -274,16 +281,36 @@ fn load_targets<E: Write>(
     }
 }
 
-fn compute_stuck<E: Write>(home: &InstallationHome, err: &mut E) -> Option<BTreeSet<CaseId>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StuckLoad {
+    Always,
+    FaultsOnly,
+}
+
+type StuckSets = (BTreeSet<CaseId>, BTreeSet<CaseId>);
+
+fn compute_stuck<E: Write>(
+    home: &InstallationHome,
+    err: &mut E,
+    mode: StuckLoad,
+) -> Option<StuckSets> {
+    let faults = home.read_gate_faults(err);
+    if mode == StuckLoad::FaultsOnly && faults.is_empty() {
+        return None;
+    }
     let path = home.trail_path_str().ok()?;
     let opened = open_trail_from(&path, TrailMode::Inspect, InstallationSource::None).ok()?;
-    let unobs = home.read_unobservable(err);
-    let ids = stuck_cases(&opened.engine, &unobs)
-        .into_iter()
-        .map(|s| s.case)
-        .collect();
+    let stuck = stuck_cases(&opened.engine, &faults);
+    let mut ids = BTreeSet::new();
+    let mut gate_broken = BTreeSet::new();
+    for item in stuck {
+        if item.waits.iter().any(|w| w.starts_with("gate broken")) {
+            gate_broken.insert(item.case.clone());
+        }
+        ids.insert(item.case);
+    }
     drop(close_plugins(&opened.plugins, err));
-    Some(ids)
+    Some((ids, gate_broken))
 }
 
 fn emit_cases<O: Write, E: Write>(
