@@ -25,4 +25,4 @@ Some CI waste is visible in a workflow file without measuring a run: a push run 
 
 ## Amended
 
-[ADR 0069](0069-gates-fail-to-a-named-seat-and-prove-on-real-work-before-blocking.md) adds bounded-red inner step timeouts strictly below the job `timeout-minutes` on per-PR compatibility and integration jobs, enforced by `scripts/ci-lint.sh`.
+[ADR 0070](0070-gates-fail-to-a-named-seat-and-prove-on-real-work-before-blocking.md) adds bounded-red inner step timeouts strictly below the job `timeout-minutes` on per-PR compatibility and integration jobs, enforced by `scripts/ci-lint.sh`.
