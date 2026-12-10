@@ -251,12 +251,7 @@ fn cases_with_prefix_env_stats(cli_env: &CliEnv, prefix: &str) -> CandidateBatch
     let Ok(store) = open_readonly_store(&home) else {
         return (Vec::new(), CompletionStats::default());
     };
-    match principal {
-        Principal::Seat(_) | Principal::Case(_) => {
-            scoped_cases(&store, &principal, prefix).unwrap_or_default()
-        }
-        Principal::Installation => installation_cases(&store, prefix).unwrap_or_default(),
-    }
+    complete_cases_for(&store, &principal, prefix).unwrap_or_default()
 }
 
 pub(super) fn views() -> Vec<CompletionCandidate> {
@@ -397,23 +392,22 @@ fn completion_vocab() -> Option<InstanceVocab> {
     let store = open_readonly_store(&home).ok()?;
     match principal {
         Principal::Seat(_) | Principal::Case(_) => {
-            let (proj, snap, _) = replay_principal(&store, &principal)?;
+            let (proj, snap) = replay_principal(&store, &principal)?;
             Some(scoped_vocab(&proj, &snap))
         }
         Principal::Installation => Some(installation_vocab(&store)),
     }
 }
 
-fn load_principal_projection(
+fn replay_principal(
     store: &SqliteTrailStore,
     principal: &Principal,
-) -> Option<(SeatProjection, usize)> {
+) -> Option<(SeatProjection, ReadSnapshot)> {
     let target = match principal {
         Principal::Seat(seat) => Some(seat.as_str()),
         Principal::Case(_) | Principal::Installation => None,
     };
     let inputs = store.read_active_projection(target).ok()?;
-    let entries_read = inputs.entries.len();
     let known = decode_specs_parallel(&inputs.spec_artifacts);
     let (vals, mut evals) = (default_validators(), default_evaluators());
     let proj = SeatProjection::from_active_inputs(inputs, &known, (&vals, &mut evals)).ok()?;
@@ -422,64 +416,15 @@ fn load_principal_projection(
     {
         return None;
     }
-    Some((proj, entries_read))
-}
-
-fn replay_principal(
-    store: &SqliteTrailStore,
-    principal: &Principal,
-) -> Option<(SeatProjection, ReadSnapshot, usize)> {
-    let (proj, entries_read) = load_principal_projection(store, principal)?;
-    let (vals, mut evals) = (default_validators(), default_evaluators());
     let snap = proj.read_snapshot(principal, (&vals, &mut evals));
-    Some((proj, snap, entries_read))
-}
-
-fn scoped_cases(
-    store: &SqliteTrailStore,
-    principal: &Principal,
-    prefix: &str,
-) -> Option<CandidateBatch> {
-    let (proj, entries_read) = load_principal_projection(store, principal)?;
-    if let Principal::Seat(seat) = principal
-        && proj.seat_sees_all(seat)
-    {
-        return installation_cases(store, prefix);
-    }
-    let (vals, mut evals) = (default_validators(), default_evaluators());
-    let snapshot = proj.read_snapshot(principal, (&vals, &mut evals));
-    let cases = proj.cases();
-    let mut items: Vec<(bool, String, String)> = snapshot
-        .scope()
-        .visible()
-        .iter()
-        .filter(|id| prefix.is_empty() || id.as_str().starts_with(prefix))
-        .filter_map(|id| cases.get(id).copied())
-        .map(|snap| {
-            let open = snap.phase() == CasePhase::Open;
-            let (title, _) = case_title_with_spec(proj.spec(snap.spec_version()), snap);
-            (open, snap.id().as_str().to_owned(), collapse_line(&title))
-        })
-        .collect();
-    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    let candidate_ids = items.len();
-    let candidates = items
-        .into_iter()
-        .map(|(_, id, title)| CompletionCandidate::new(id).help(Some(title.into())))
-        .collect();
-    let stats = CompletionStats {
-        used_fast_path: true,
-        candidate_ids,
-        entries_read,
-    };
-    Some((candidates, stats))
+    Some((proj, snap))
 }
 
 fn scoped_seats(
     store: &SqliteTrailStore,
     principal: &Principal,
 ) -> Option<Vec<CompletionCandidate>> {
-    let (_, snapshot, _) = replay_principal(store, principal)?;
+    let (_, snapshot) = replay_principal(store, principal)?;
     let mut items: Vec<(String, String)> = snapshot
         .scope()
         .seats(&SeatFilter::default())
@@ -664,25 +609,42 @@ fn row_str(row: &Map<String, Value>, key: &str) -> Option<String> {
     row.get(key).and_then(Value::as_str).map(ToOwned::to_owned)
 }
 
-fn installation_cases(store: &SqliteTrailStore, prefix: &str) -> Option<CandidateBatch> {
+fn complete_cases_for(
+    store: &SqliteTrailStore,
+    principal: &Principal,
+    prefix: &str,
+) -> Option<CandidateBatch> {
+    let target = match principal {
+        Principal::Seat(seat) => Some(seat.as_str()),
+        Principal::Case(_) | Principal::Installation => None,
+    };
     let inputs = store
-        .load_case_summary_projection_inputs(prefix, CANDIDATE_LIMIT)
+        .load_case_summary_projection_inputs(target, prefix, CANDIDATE_LIMIT)
         .ok()?;
     let entries_read = inputs.entries.len();
     let known = decode_specs_parallel(&inputs.spec_artifacts);
     let (vals, mut evals) = (default_validators(), default_evaluators());
     let proj = SeatProjection::from_active_inputs(inputs, &known, (&vals, &mut evals)).ok()?;
+    if let Principal::Seat(seat) = principal
+        && !proj.seats().contains_key(seat)
+    {
+        return None;
+    }
+    let visible = proj.visible_cases(principal);
     let cases = proj.cases();
-    let candidate_ids = cases.len();
-    let mut rows: Vec<(bool, String, String)> = cases
-        .into_iter()
-        .map(|(id, snap)| {
+    let mut rows: Vec<(bool, String, String)> = visible
+        .iter()
+        .filter(|id| prefix.is_empty() || id.as_str().starts_with(prefix))
+        .filter_map(|id| cases.get(id).copied())
+        .map(|snap| {
             let open = snap.phase() == CasePhase::Open;
             let (title, _) = case_title_with_spec(proj.spec(snap.spec_version()), snap);
-            (open, id.as_str().to_owned(), collapse_line(&title))
+            (open, snap.id().as_str().to_owned(), collapse_line(&title))
         })
         .collect();
     rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    rows.truncate(CANDIDATE_LIMIT);
+    let candidate_ids = rows.len();
     let candidates = rows
         .into_iter()
         .map(|(_, id, title)| CompletionCandidate::new(id).help(Some(title.into())))

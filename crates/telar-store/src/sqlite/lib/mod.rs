@@ -1,5 +1,6 @@
 mod local;
 mod projection;
+mod summary;
 mod view;
 
 pub use self::local::{StoredNoticeReply, StuckNoticeReplyStore};
@@ -193,10 +194,11 @@ impl SqliteTrailStore {
 
     pub fn load_case_summary_projection_inputs(
         &self,
+        target_seat: Option<&str>,
         prefix: &str,
         limit: usize,
     ) -> Result<ActiveProjectionInputs, StoreError> {
-        projection::load_case_summary_projection_inputs(self, prefix, limit)
+        projection::load_case_summary_projection_inputs(self, target_seat, prefix, limit)
     }
 
     pub fn view(&self, filter: &ViewFilter<'_>) -> Result<Self, StoreError> {

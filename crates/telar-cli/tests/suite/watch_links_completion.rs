@@ -766,6 +766,144 @@ export function call(frame) {
         );
     }
 
+    fn lineage_field_spec() -> Value {
+        json!({
+            "format": "telar.spec/1",
+            "name": "lineage-comp",
+            "schemas": {
+                "str": {"kind": "string", "nonEmpty": true},
+                "data": {"kind": "struct", "fields": {
+                    "project": {"schema": {"kind": "ref", "schema": "str"}},
+                    "title": {"schema": {"kind": "ref", "schema": "str"}}
+                }},
+                "ans": {"kind": "struct", "fields": {"title": {"schema": {"kind": "ref", "schema": "str"}}}}
+            },
+            "classes": {},
+            "roles": {"lead": {"view": "lineage"}},
+            "checks": {},
+            "actions": {},
+            "messages": {},
+            "root": "item",
+            "protocols": {
+                "item": {
+                    "states": ["open", "done"],
+                    "start": "open",
+                    "final": ["done"],
+                    "data": "data",
+                    "display": {"title": "{{title}}"},
+                    "children": [],
+                    "steps": [{
+                        "name": "finish",
+                        "from": "open",
+                        "to": "done",
+                        "needs": [{"kind": "answer", "roles": ["lead"], "shape": "ans"}],
+                        "then": [{"kind": "record-data", "targetField": "title", "mode": "set", "fromAnswerField": "title"}]
+                    }]
+                }
+            },
+            "roster": {"bindings": {"lead": {"by": "field", "field": "project"}}, "seating": {}, "caps": {}, "grants": {}}
+        })
+    }
+
+    #[test]
+    fn lineage_seat_completion_includes_closed_root_with_recorded_title() {
+        let home = Home::fixture("s5-comp-lineage-closed");
+        let spec = lineage_field_spec();
+        drop(home.apply(
+            Some(&spec),
+            &[
+                json!({"kind": "bind-seat", "binding": "field", "field": "project", "value": "alpha", "role": "lead"}),
+                json!({"kind": "open", "protocol": "item", "data": {"project": "alpha", "title": "Initial title"}}),
+                json!({"kind": "answer", "seat": "s-000001", "case": "c-000001", "payload": {"title": "Recorded title"}}),
+                json!({"kind": "open", "protocol": "item", "data": {"project": "alpha", "title": "Open root"}}),
+                json!({"kind": "open", "protocol": "item", "data": {"project": "beta", "title": "Other project"}}),
+            ],
+        ));
+        let seat = Some("fixture/s-000001");
+        let shown = home
+            .seat("s-000001")
+            .args(["case", "c-000001", "--json"])
+            .output()
+            .unwrap();
+        assert!(shown.status.success(), "{shown:?}");
+        let doc: Value = serde_json::from_slice(&shown.stdout).unwrap();
+        assert_eq!(doc["title"], "Recorded title");
+        let exact = complete(&home, seat, &["case", "c-000001"]);
+        assert!(exact.contains("c-000001\tRecorded title"), "{exact}");
+        let all = complete(&home, seat, &["case", ""]);
+        let cases: Vec<&str> = all.lines().filter(|l| l.starts_with("c-")).collect();
+        assert_eq!(
+            cases,
+            vec!["c-000002\tOpen root", "c-000001\tRecorded title"]
+        );
+        let hidden = complete(&home, seat, &["case", "c-000003"]);
+        assert!(!hidden.contains("c-000003"), "{hidden}");
+    }
+
+    fn seed_mixed_spec_trail(home: &Home) -> String {
+        let v1 = large_trail_spec();
+        let mut v2 = v1.clone();
+        v2["roles"]["observer"] = json!({"view": "all"});
+        v2["roster"]["bindings"]["observer"] = json!({"by": "all"});
+        let store = open_granted_store(home.trail().parent().unwrap());
+        let mut eng = Engine::new(
+            admit_spec(&v1),
+            store,
+            ManualClock::new(TimestampMs::new(1_000)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
+        )
+        .unwrap();
+        let open_item = |e: &mut Engine<SqliteTrailStore, ManualClock>, t: &str| {
+            e.open_case_with(OpenCaseRequest {
+                protocol: ProtocolName::new("item").unwrap(),
+                parent: None,
+                for_role: None,
+                scope: None,
+                data: title_data(t),
+            })
+            .unwrap()
+        };
+        drop(open_item(&mut eng, "Legacy v1 case"));
+        drop(eng.adopt_spec(admit_spec(&v2), None).unwrap());
+        drop(open_item(&mut eng, "Modern v2 case"));
+        eng.bind_seat(RoleName::new("observer").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id
+            .as_str()
+            .to_owned()
+    }
+
+    #[test]
+    fn mixed_spec_all_view_seat_completion_matches_telar_case_scope() {
+        let home = Home::fixture("s5-comp-mixed-spec");
+        let obs = seed_mixed_spec_trail(&home);
+        let seat_env = format!("fixture/{obs}");
+        let ok = home
+            .seat(&obs)
+            .args(["case", "c-000002", "--json"])
+            .output()
+            .unwrap();
+        assert!(ok.status.success(), "{ok:?}");
+        let denied = home
+            .seat(&obs)
+            .args(["case", "c-000001", "--json"])
+            .output()
+            .unwrap();
+        assert!(!denied.status.success(), "{denied:?}");
+        let host_all = complete(&home, None, &["case", ""]);
+        assert!(host_all.contains("c-000001\tLegacy v1 case"), "{host_all}");
+        assert!(host_all.contains("c-000002\tModern v2 case"), "{host_all}");
+        let seated_all = complete(&home, Some(&seat_env), &["case", ""]);
+        assert!(
+            seated_all.contains("c-000002\tModern v2 case"),
+            "{seated_all}"
+        );
+        assert!(!seated_all.contains("c-000001"), "{seated_all}");
+        let seated_old = complete(&home, Some(&seat_env), &["case", "c-000001"]);
+        assert!(!seated_old.contains("c-000001"), "{seated_old}");
+    }
+
     fn mark_read(home: &Home, seat: &str, msg_id: &str) {
         let out = home.seat(seat).args(["read", msg_id]).output().unwrap();
         assert!(out.status.success(), "{out:?}");

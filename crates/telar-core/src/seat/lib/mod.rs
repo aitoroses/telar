@@ -355,7 +355,6 @@ pub fn seat_eligible_for_case<'a>(
 pub struct SeatView {
     visible_cases: BTreeSet<CaseId>,
     case_data: BTreeMap<CaseId, DataMap>,
-    sees_all: bool,
 }
 
 impl SeatView {
@@ -366,10 +365,6 @@ impl SeatView {
     #[must_use]
     pub const fn case_data(&self) -> &BTreeMap<CaseId, DataMap> {
         &self.case_data
-    }
-    #[must_use]
-    pub const fn sees_all(&self) -> bool {
-        self.sees_all
     }
 }
 
@@ -416,7 +411,6 @@ pub fn compute_seat_view(
     SeatView {
         visible_cases: visible,
         case_data,
-        sees_all,
     }
 }
 
