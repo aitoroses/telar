@@ -9,7 +9,7 @@ use crate::render::suggest;
 use core::cmp::Reverse;
 use jiff::Timestamp;
 use std::collections::{BTreeMap, BTreeSet};
-use telar_core::case::{CasePhase, CaseProgress, CaseSnapshot, ReplayedWorld};
+use telar_core::case::{CasePhase, CaseProgress, CaseSnapshot, OpenDebt, ReplayedWorld};
 use telar_core::protocol::CaseId;
 use telar_core::seat::{SeatId, SeatKey};
 use telar_core::trail::{Entry, Fact};
@@ -673,6 +673,35 @@ fn case_timings(trail: &[Entry], now: TimestampMs) -> BTreeMap<CaseId, Timing> {
     map
 }
 
+fn row_progress(inst: &InstanceCases<'_>, id: &CaseId) -> (Vec<String>, Option<String>) {
+    match inst.world.case_progress(id) {
+        Some(CaseProgress::Actionable {
+            roles,
+            debts,
+            unread_messages,
+            ..
+        }) => {
+            if unread_messages.is_empty()
+                && !debts.is_empty()
+                && debts.iter().all(OpenDebt::is_standing)
+            {
+                (Vec::new(), None)
+            } else {
+                (roles.iter().map(|r| r.as_str().to_owned()).collect(), None)
+            }
+        }
+        Some(CaseProgress::Waiting { missing, .. }) => (
+            Vec::new(),
+            Some(format_missing_need_scoped(
+                missing,
+                Some(inst.world),
+                inst.visible,
+            )),
+        ),
+        Some(CaseProgress::Idle { .. }) | None => (Vec::new(), None),
+    }
+}
+
 fn make_row(
     inst: &InstanceCases<'_>,
     snap: &CaseSnapshot,
@@ -690,20 +719,7 @@ fn make_row(
         running_turn_started_at: inst.running_turns.and_then(|m| m.get(snap.id()).copied()),
         now,
     });
-    let (waiting_on, missing) = match inst.world.case_progress(snap.id()) {
-        Some(CaseProgress::Actionable { roles, .. }) => {
-            (roles.iter().map(|r| r.as_str().to_owned()).collect(), None)
-        }
-        Some(CaseProgress::Waiting { missing, .. }) => (
-            Vec::new(),
-            Some(format_missing_need_scoped(
-                missing,
-                Some(inst.world),
-                inst.visible,
-            )),
-        ),
-        Some(CaseProgress::Idle { .. }) | None => (Vec::new(), None),
-    };
+    let (waiting_on, missing) = row_progress(inst, snap.id());
     let gate_broken = is_open(snap.phase())
         && inst
             .gate_broken

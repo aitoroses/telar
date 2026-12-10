@@ -407,11 +407,7 @@ fn cell_spans(ctx: &RenderCtx<'_>, i: usize, col: &Col, pref: &[Span]) -> Line {
             out.push(at("case", Style::Id));
             out
         }
-        Col::State { with_age: true } => vec![
-            at("state", Style::State),
-            Span::gap(1),
-            at("ageMs", Style::Dim),
-        ],
+        Col::State { with_age: true } => state_with_age_spans(row, &at),
         Col::State { with_age: false } => vec![at("state", Style::State)],
         Col::WaitingOn => waiting_on_spans(ctx, i, row),
         Col::Cost => match (row.cost.known, row.cost.usd.as_ref()) {
@@ -430,6 +426,35 @@ fn cell_spans(ctx: &RenderCtx<'_>, i: usize, col: &Col, pref: &[Span]) -> Line {
         )],
         Col::Data(_) => vec![Span::label("-")],
     }
+}
+
+fn state_with_age_spans(row: &CasesRow, at: &impl Fn(&str, Style) -> Span) -> Line {
+    if !is_idle_row(row) {
+        return vec![
+            at("state", Style::State),
+            Span::gap(1),
+            at("ageMs", Style::Dim),
+        ];
+    }
+    vec![
+        at("state", Style::State),
+        Span::gap(1),
+        Span::label("·"),
+        Span::gap(1),
+        Span::label("idle"),
+        Span::gap(1),
+        Span::label("·"),
+        Span::gap(1),
+        Span::label("last step"),
+        Span::gap(1),
+        at("ageMs", Style::Dim),
+        Span::gap(1),
+        Span::label("ago"),
+    ]
+}
+
+fn is_idle_row(row: &CasesRow) -> bool {
+    row.phase == "open" && row.waiting_on.is_empty() && row.missing.is_none() && !row.gate_broken
 }
 
 fn waiting_on_spans(ctx: &RenderCtx<'_>, i: usize, row: &CasesRow) -> Line {

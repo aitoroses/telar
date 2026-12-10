@@ -3999,7 +3999,10 @@ mod tests {
         let clines = render::cases(&cdoc, &[], Toggle::Off, &lay).unwrap();
         both_ways_cases(&cdoc, &clines, now, None, &[]).unwrap();
         let ctext = render::plain(&clines);
-        assert!(ctext.contains("c-000001  talking 21m"), "{ctext}");
+        assert!(
+            ctext.contains("c-000001  talking · idle · last step 21m ago"),
+            "{ctext}"
+        );
         assert!(ctext.contains("c-000002  building 4m"), "{ctext}");
         assert_all_five_cases_match(&w, now, (&sdoc, &cdoc), turn_start);
         let idle_text = render::plain(&lines(&case(&inputs(&w, "c-000001", now)), now));

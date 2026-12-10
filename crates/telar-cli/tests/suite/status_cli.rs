@@ -436,6 +436,10 @@ export const { declare, call } = acme;
         assert_eq!(one_running["stateSince"], expected_iso);
     }
 
+    fn run_stdout(cmd: &mut Command) -> String {
+        String::from_utf8(cmd.assert().success().get_output().stdout.clone()).unwrap()
+    }
+
     fn assert_idle_self_loop_resets_age_across_three_views(home: &Home) {
         let chat_lead = seat_for_case_role(home, "c-000003", "lead");
         let before_case = run_json(home.telar().args(["case", "c-000003", "--json"]));
@@ -459,26 +463,26 @@ export const { declare, call } = acme;
         );
         let one_after = run_json(home.telar().args(["case", "c-000003", "--json"]));
         assert_eq!(one_after["stateSince"], idle_since_iso);
-        let status_text = String::from_utf8(home.telar().output().unwrap().stdout).unwrap();
+        let status_text = run_stdout(&mut home.telar());
         assert!(
             status_text.lines().any(|l| l.contains("c-000003")
                 && l.contains("idle · last step ")
                 && l.ends_with(" ago")),
             "{status_text}"
         );
-        let case_text = String::from_utf8(
-            home.telar()
-                .args(["case", "c-000003"])
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .unwrap();
+        let list_text = run_stdout(home.telar().args(["cases"]));
         assert!(
-            case_text
+            list_text.lines().any(|l| l.contains("c-000003")
+                && l.contains("open · idle · last step ")
+                && l.contains(" ago")),
+            "{list_text}"
+        );
+        let one_text = run_stdout(home.telar().args(["case", "c-000003"]));
+        assert!(
+            one_text
                 .lines()
                 .any(|l| l.starts_with("waiting on   idle · last step ") && l.ends_with(" ago")),
-            "{case_text}"
+            "{one_text}"
         );
     }
 
