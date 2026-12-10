@@ -20,17 +20,17 @@ mod tests {
         InstanceVocab, ListLayout, PhaseFilter, ShowInputs, ShowMode, StatusCaseInput,
         StatusCaseKind, StatusInputs, StatusInstanceInput, StatusSinceInput, StoryMode, ViewFilter,
         ViewInputs, case, case_inputs, case_inputs_scoped, case_with_data, cases,
-        format_missing_need_scoped, missing_need_reason, show, status, story, view,
+        format_missing_need_scoped, iso, missing_need_reason, show, status, story, view,
     };
     use telar_view::doc::{
         CaseDoc, CaseStatusDoc, CasesDoc, CasesScope, ColumnRole, CostDoc, Link, ScalarColumnRole,
-        ShowBriefFieldDoc, ShowDoc, ShowOptionalStepDoc, ShowWaitingDoc, StatusCheckDoc,
+        ShowBriefFieldDoc, ShowDoc, ShowOptionalStepDoc, ShowWaitingDoc, StateTime, StatusCheckDoc,
         StatusCheckErrorDoc, StatusDoc, StatusErrorDoc, StatusPinnedDoc, StatusRotatedDoc,
         StatusSeatKeyErrorDoc, StatusUnobservableDoc, StoryDoc, ViewArgMeta, ViewDoc, ViewMeta,
     };
     use telar_view::layout::{Layout, Toggle};
     use telar_view::render::{
-        self, Line, Span, Style, aligned_rows, format_age, render_table, shown,
+        self, Line, Span, Style, aligned_rows, duration, format_age, render_table, shown,
         verify_view_both_ways,
     };
 
@@ -207,6 +207,98 @@ mod tests {
         }
     }
 
+    fn folded_time_index(pointer: &str) -> Option<usize> {
+        let segs: Vec<&str> = pointer.split('/').collect();
+        match segs.as_slice() {
+            ["", "time", idx] => idx.parse().ok(),
+            _ => None,
+        }
+    }
+
+    fn time_duration_index(pointer: &str) -> Option<usize> {
+        let segs: Vec<&str> = pointer.split('/').collect();
+        match segs.as_slice() {
+            ["", "time", idx, "durationMs"] => idx.parse().ok(),
+            _ => None,
+        }
+    }
+
+    fn check_folded_spec_moves_span(
+        doc: &CaseDoc,
+        text: &str,
+        seen: &BTreeSet<&str>,
+    ) -> Result<(), String> {
+        let claimed: usize = text
+            .parse()
+            .map_err(|e| format!("(a) /spec/moves count {text:?} invalid: {e}"))?;
+        let actual = doc.spec.moves.len();
+        if claimed == 0 || claimed != actual {
+            return Err(format!(
+                "(a) /spec/moves claims {claimed} moves, want {actual}"
+            ));
+        }
+        if !seen.contains("/spec/version") {
+            return Err(String::from("(a) /spec/moves missing /spec/version"));
+        }
+        Ok(())
+    }
+
+    fn check_folded_time_span(
+        doc: &CaseDoc,
+        pointer: &str,
+        first: usize,
+        text: &str,
+        seen: &BTreeSet<&str>,
+    ) -> Result<(), String> {
+        let claimed: usize = text
+            .parse()
+            .map_err(|e| format!("(a) {pointer} count {text:?} invalid: {e}"))?;
+        let state = doc
+            .time
+            .get(first)
+            .map(|t| t.state.as_str())
+            .ok_or_else(|| format!("(a) {pointer} out of range"))?;
+        let actual = doc.time.iter().filter(|t| t.state == state).count();
+        if claimed <= 1 || claimed != actual {
+            return Err(format!(
+                "(a) {pointer} claims {claimed} visits for {state}, want {actual}"
+            ));
+        }
+        let state_ptr = format!("/time/{first}/state");
+        let dur_ptr = format!("/time/{first}/durationMs");
+        if !seen.contains(state_ptr.as_str()) || !seen.contains(dur_ptr.as_str()) {
+            return Err(format!(
+                "(a) {pointer} missing primary spans {state_ptr} / {dur_ptr}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_folded_time_duration_span(
+        doc: &CaseDoc,
+        pointer: &str,
+        first: usize,
+        text: &str,
+    ) -> Result<(), String> {
+        let state = doc
+            .time
+            .get(first)
+            .map(|t| t.state.as_str())
+            .ok_or_else(|| format!("(a) {pointer} out of range"))?;
+        let total = doc
+            .time
+            .iter()
+            .filter(|t| t.state == state)
+            .fold(0_i64, |acc, t| acc.saturating_add(t.duration_ms));
+        let want = duration(total);
+        if text != want {
+            return Err(format!(
+                "(a) {pointer} shows {text:?}, folded duration renders {want:?}"
+            ));
+        }
+        Ok(())
+    }
+
     fn check_folded_link_span(
         doc: &CaseDoc,
         pointer: &str,
@@ -246,8 +338,22 @@ mod tests {
             let Some(pointer) = &span.source else {
                 continue;
             };
+            if pointer == "/spec/moves" {
+                check_folded_spec_moves_span(doc, &span.text, &seen)?;
+                continue;
+            }
             if let Some(primary) = folded_link_index(pointer) {
                 check_folded_link_span(doc, pointer, primary, &span.text, &seen)?;
+                continue;
+            }
+            if let Some(first) = folded_time_index(pointer) {
+                check_folded_time_span(doc, pointer, first, &span.text, &seen)?;
+                continue;
+            }
+            if let Some(first) = time_duration_index(pointer)
+                && seen.contains(format!("/time/{first}").as_str())
+            {
+                check_folded_time_duration_span(doc, pointer, first, &span.text)?;
                 continue;
             }
             let want = shown(pointer, value.pointer(pointer).unwrap_or(&Value::Null), now);
@@ -275,8 +381,32 @@ mod tests {
                 Some((doc.links.get(primary)?.check.as_str(), primary))
             })
             .collect();
-        let shown_results: BTreeSet<&str> = seen
+        let folded_times: BTreeMap<&str, usize> = seen
             .iter()
+            .filter_map(|ptr| {
+                let first = folded_time_index(ptr)?;
+                Some((doc.time.get(first)?.state.as_str(), first))
+            })
+            .collect();
+        let shown_results = shown_link_results(doc, &seen);
+        let mut all = Vec::new();
+        leaves(value, "", &mut all);
+        for pointer in all {
+            if pointer.starts_with("/sections/")
+                || seen.contains(pointer.as_str())
+                || json_only_in(&pointer, allowed_only)
+                || folded_link_leaf_covered(&pointer, doc, &folded_links, &shown_results)
+                || folded_time_leaf_covered(&pointer, doc, &folded_times)
+            {
+                continue;
+            }
+            return Err(format!("(b) {pointer} is in the JSON and not in the text"));
+        }
+        Ok(())
+    }
+
+    fn shown_link_results<'a>(doc: &'a CaseDoc, seen: &BTreeSet<&str>) -> BTreeSet<&'a str> {
+        seen.iter()
             .filter_map(|ptr| {
                 let segs: Vec<&str> = ptr.split('/').collect();
                 match segs.as_slice() {
@@ -287,20 +417,27 @@ mod tests {
                     _ => None,
                 }
             })
-            .collect();
-        let mut all = Vec::new();
-        leaves(value, "", &mut all);
-        for pointer in all {
-            if pointer.starts_with("/sections/")
-                || seen.contains(pointer.as_str())
-                || json_only_in(&pointer, allowed_only)
-                || folded_link_leaf_covered(&pointer, doc, &folded_links, &shown_results)
-            {
-                continue;
-            }
-            return Err(format!("(b) {pointer} is in the JSON and not in the text"));
-        }
-        Ok(())
+            .collect()
+    }
+
+    fn folded_time_leaf_covered(
+        pointer: &str,
+        doc: &CaseDoc,
+        folded_times: &BTreeMap<&str, usize>,
+    ) -> bool {
+        let segs: Vec<&str> = pointer.split('/').collect();
+        let ["", "time", idx_str, _field] = segs.as_slice() else {
+            return false;
+        };
+        let Ok(idx) = idx_str.parse::<usize>() else {
+            return false;
+        };
+        let Some(entry) = doc.time.get(idx) else {
+            return false;
+        };
+        folded_times
+            .get(entry.state.as_str())
+            .is_some_and(|&first| idx != first)
     }
 
     fn folded_link_leaf_covered(
@@ -945,6 +1082,7 @@ mod tests {
                 viewer_seat: None,
                 stuck: None,
                 gate_broken: None,
+                running_turns: None,
                 vocab: InstanceVocab::default(),
             }],
             scope: CasesScope::Single,
@@ -1018,6 +1156,7 @@ mod tests {
                 viewer_seat: None,
                 stuck: None,
                 gate_broken: Some(&broken),
+                running_turns: None,
                 vocab: InstanceVocab::default(),
             }],
             scope: CasesScope::Single,
@@ -1262,6 +1401,7 @@ mod tests {
                     viewer_seat: None,
                     stuck: None,
                     gate_broken: None,
+                    running_turns: None,
                     vocab: InstanceVocab::default(),
                 },
                 InstanceCases {
@@ -1271,6 +1411,7 @@ mod tests {
                     viewer_seat: None,
                     stuck: None,
                     gate_broken: None,
+                    running_turns: None,
                     vocab: InstanceVocab::default(),
                 },
             ],
@@ -2685,6 +2826,7 @@ mod tests {
             state: state.to_owned(),
             title: title.to_owned(),
             since_ms,
+            running_turn_started_at: None,
             kind,
         }
     }
@@ -2835,7 +2977,10 @@ mod tests {
                 "missing heading {heading} in:\n{text}"
             );
         }
-        assert!(text.contains("Idle room"), "{text}");
+        assert!(
+            text.contains("Idle room  idle · last step 4m ago"),
+            "{text}"
+        );
         assert!(text.contains("waiting for slot build (2/2)"), "{text}");
         assert!(text.contains("next: telar case <id>"), "{text}");
 
@@ -2914,7 +3059,8 @@ mod tests {
         let clines = lines(&cdoc, now);
         both_ways(&cdoc, &clines, now).unwrap();
         let ctext = render::plain(&clines);
-        assert!(ctext.contains("waiting on   idle"), "{ctext}");
+        assert!(ctext.contains("waiting on   idle · last step "), "{ctext}");
+        assert!(ctext.contains(" ago\n"), "{ctext}");
     }
 
     #[test]
@@ -3564,5 +3710,588 @@ mod tests {
         count_span.text = String::from("2");
         let err = both_ways(&doc, &rendered, now).unwrap_err();
         assert!(err.starts_with("(a) /links/0"), "{err}");
+    }
+
+    fn age_parity_protocols() -> Value {
+        json!({
+            "chat": {
+                "data": "empty", "states": ["talking", "closed"], "start": "talking", "final": ["closed"], "children": [],
+                "steps": [
+                    { "name": "ping", "from": "talking", "to": "talking", "optional": true,
+                      "bound": { "max": 5, "onLimit": "chief" },
+                      "needs": [{ "kind": "answer", "roles": ["chief"], "shape": "note" }], "then": [] },
+                    { "name": "close", "from": "talking", "to": "closed", "optional": true,
+                      "needs": [{ "kind": "answer", "roles": ["owner"], "shape": "note" }], "then": [] }
+                ]
+            },
+            "work": {
+                "data": "empty", "states": ["building", "done"], "start": "building", "final": ["done"], "children": [],
+                "steps": [{ "name": "finish", "from": "building", "to": "done",
+                    "needs": [{ "kind": "answer", "roles": ["worker"], "shape": "note" }], "then": [] }]
+            },
+            "manual": {
+                "data": "empty", "states": ["review", "done"], "start": "review", "final": ["done"], "children": [],
+                "steps": [{ "name": "approve", "from": "review", "to": "done",
+                    "needs": [{ "kind": "answer", "roles": ["owner"], "shape": "note" }], "then": [] }]
+            },
+            "wait": {
+                "data": "empty", "states": ["checking", "done"], "start": "checking", "final": ["done"], "children": [],
+                "steps": [{ "name": "pass", "from": "checking", "to": "done",
+                    "needs": [{ "kind": "check", "check": "ci.green", "args": {}, "expect": true }], "then": [] }]
+            }
+        })
+    }
+
+    fn age_parity_spec() -> Value {
+        json!({
+            "format": "telar.spec/1",
+            "name": "age-parity",
+            "schemas": {
+                "empty": { "kind": "struct", "fields": {} },
+                "note": { "kind": "struct", "fields": { "text": { "schema": { "kind": "string" } } } }
+            },
+            "roles": {
+                "chief": { "view": "all" },
+                "worker": { "view": "all" },
+                "owner": { "view": "all" }
+            },
+            "classes": {},
+            "checks": { "ci.green": { "input": "empty" } },
+            "actions": {},
+            "messages": {},
+            "roster": {
+                "bindings": { "chief": { "by": "all" }, "worker": { "by": "all" }, "owner": { "by": "all" } },
+                "seating": {}, "caps": {}, "grants": {}
+            },
+            "root": "chat",
+            "protocols": age_parity_protocols()
+        })
+    }
+
+    fn age_parity_world() -> (ReplayedWorld, TimestampMs) {
+        let dir = telar_scratch::scratch("age-parity-fixture").unwrap();
+        let spec_path = dir.join("spec.json");
+        let scen_path = dir.join("scen.scenario.json");
+        let raw_scen = json!({
+            "format": "telar.scenario/1",
+            "id": "age/parity",
+            "title": "Age parity across idle self-loop, running, your-turn, waiting, stuck",
+            "spec": "spec.json",
+            "steps": [
+                { "input": { "kind": "bind-seat", "binding": "all", "role": "chief", "as": "chief" } },
+                { "input": { "kind": "open", "protocol": "chat", "data": {}, "as": "idle" } },
+                { "input": { "kind": "clock", "advanceMs": 3_600_000 } },
+                { "input": { "kind": "answer", "case": "$idle", "seat": "$chief", "payload": { "text": "hello" } } },
+                { "input": { "kind": "open", "protocol": "work", "data": {}, "as": "running" } },
+                { "input": { "kind": "open", "protocol": "manual", "data": {}, "as": "manual" } },
+                { "input": { "kind": "open", "protocol": "wait", "data": {}, "as": "waiting" } },
+                { "input": { "kind": "open", "protocol": "work", "data": {}, "as": "stuck" } }
+            ]
+        });
+        fs::write(&spec_path, age_parity_spec().to_string()).unwrap();
+        fs::write(&scen_path, raw_scen.to_string()).unwrap();
+        write_trail(&scen_path, &dir.join("trail.sqlite"), &[]).unwrap();
+        let kind = PowerKind::Files {
+            root: dir.to_str().unwrap().to_owned(),
+        };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        let files = FilesPower::from_grant(grant).unwrap();
+        let db = files.open_existing_sqlite("trail.sqlite").unwrap();
+        let store = SqliteTrailStore::open_existing_granted(db).unwrap();
+        let world = replay_from_store(&store, &ValidatorRegistry::new()).unwrap();
+        let last = world.entries().last().unwrap().at().as_i64();
+        (world, TimestampMs::new(last.saturating_add(1_260_000)))
+    }
+
+    fn parity_status_input(
+        w: &ReplayedWorld,
+        id: &str,
+        turn_start: Option<TimestampMs>,
+        kind: StatusCaseKind,
+    ) -> StatusCaseInput {
+        let cid = CaseId::new(id).unwrap();
+        let snap = &w.cases()[&cid];
+        StatusCaseInput {
+            case: id.to_owned(),
+            instance: String::from("telar"),
+            protocol: snap.protocol().as_str().to_owned(),
+            state: snap.state().as_str().to_owned(),
+            title: snap.protocol().as_str().to_owned(),
+            since_ms: w.case_last_step_at(&cid).unwrap(),
+            running_turn_started_at: turn_start,
+            kind,
+        }
+    }
+
+    fn parity_status_cases(w: &ReplayedWorld, turn_start: TimestampMs) -> Vec<StatusCaseInput> {
+        vec![
+            parity_status_input(w, "c-000001", None, StatusCaseKind::Idle),
+            parity_status_input(
+                w,
+                "c-000002",
+                Some(turn_start),
+                StatusCaseKind::Running {
+                    roles: vec![String::from("worker")],
+                },
+            ),
+            parity_status_input(
+                w,
+                "c-000003",
+                None,
+                StatusCaseKind::YourTurn {
+                    roles: vec![String::from("owner")],
+                },
+            ),
+            parity_status_input(
+                w,
+                "c-000004",
+                None,
+                StatusCaseKind::Waiting {
+                    missing: String::from("waiting on check ci.green"),
+                },
+            ),
+            parity_status_input(
+                w,
+                "c-000005",
+                None,
+                StatusCaseKind::Stuck {
+                    role: Some(String::from("worker")),
+                    reason: String::from("ended idle without acting"),
+                    last_reply: None,
+                },
+            ),
+        ]
+    }
+
+    fn build_parity_status(
+        w: &ReplayedWorld,
+        now: TimestampMs,
+        turn_start: TimestampMs,
+    ) -> StatusDoc {
+        status(&StatusInputs {
+            multi_instance: false,
+            instances: vec![StatusInstanceInput {
+                name: String::from("telar"),
+                host: String::from("ok"),
+                telar_version: None,
+                cli_version: None,
+                install_name: None,
+                install_version: None,
+                imports: Vec::new(),
+                last_pass_at: None,
+                hint: None,
+                error: None,
+                unobservable: Vec::new(),
+                check_errors: Vec::new(),
+                seat_key_errors: Vec::new(),
+                pinned: Vec::new(),
+                rotated_seats: Vec::new(),
+                checks: None,
+                cases: parity_status_cases(w, turn_start),
+            }],
+            since: None,
+            now,
+        })
+    }
+
+    fn assert_case_age_matches_all_three(
+        w: &ReplayedWorld,
+        now: TimestampMs,
+        (sdoc, cdoc): (&StatusDoc, &CasesDoc),
+        (id, want_since, want_age_ms): (&str, TimestampMs, i64),
+        turn_start: Option<TimestampMs>,
+    ) {
+        let row = cdoc.rows.iter().find(|r| r.case == id).unwrap();
+        assert_eq!(row.age_ms, want_age_ms, "cases age_ms mismatch on {id}");
+        assert_eq!(row.state_since, iso(want_since), "cases stateSince on {id}");
+        let mut inp = inputs(w, id, now);
+        inp.running_turn_started_at = turn_start;
+        let one = case(&inp);
+        assert_eq!(one.state_since, iso(want_since), "case stateSince on {id}");
+        both_ways(&one, &lines(&one, now), now).unwrap();
+        let status_age = sdoc
+            .idle
+            .iter()
+            .find(|c| c.case == id)
+            .map(|c| c.age_ms)
+            .or_else(|| sdoc.running.iter().find(|c| c.case == id).map(|c| c.age_ms))
+            .or_else(|| {
+                sdoc.your_turn
+                    .iter()
+                    .find(|c| c.case == id)
+                    .map(|c| c.age_ms)
+            })
+            .or_else(|| sdoc.waiting.iter().find(|c| c.case == id).map(|c| c.age_ms))
+            .or_else(|| sdoc.stuck.iter().find(|c| c.case == id).map(|c| c.age_ms))
+            .unwrap();
+        assert_eq!(status_age, want_age_ms, "home age_ms mismatch on {id}");
+    }
+
+    fn build_parity_cases(
+        w: &ReplayedWorld,
+        now: TimestampMs,
+        running_turns: &BTreeMap<CaseId, TimestampMs>,
+    ) -> CasesDoc {
+        cases(
+            &CasesInputs {
+                instances: vec![InstanceCases {
+                    instance: String::from("telar"),
+                    world: w,
+                    visible: None,
+                    viewer_seat: None,
+                    stuck: None,
+                    gate_broken: None,
+                    running_turns: Some(running_turns),
+                    vocab: InstanceVocab::default(),
+                }],
+                scope: CasesScope::Single,
+                skipped: Vec::new(),
+                now,
+            },
+            &CasesFilter::default(),
+        )
+        .unwrap()
+    }
+
+    fn assert_all_five_cases_match(
+        w: &ReplayedWorld,
+        now: TimestampMs,
+        (sdoc, cdoc): (&StatusDoc, &CasesDoc),
+        turn_start: TimestampMs,
+    ) {
+        let step_at = |id: &str| w.case_last_step_at(&CaseId::new(id).unwrap()).unwrap();
+        let c1 = CaseId::new("c-000001").unwrap();
+        let idle_step = w.case_last_step_at(&c1).unwrap();
+        assert!(idle_step > w.case_state_since(&c1).unwrap());
+        let expected = [
+            ("c-000001", idle_step, None),
+            ("c-000002", turn_start, Some(turn_start)),
+            ("c-000003", step_at("c-000003"), None),
+            ("c-000004", step_at("c-000004"), None),
+            ("c-000005", step_at("c-000005"), None),
+        ];
+        for (id, want_since, ts) in expected {
+            let want_age = now.as_i64().saturating_sub(want_since.as_i64());
+            assert_case_age_matches_all_three(w, now, (sdoc, cdoc), (id, want_since, want_age), ts);
+        }
+    }
+
+    #[test]
+    fn cross_view_age_parity_holds_both_ways_on_one_fixture() {
+        let (w, now) = age_parity_world();
+        let turn_start = TimestampMs::new(now.as_i64().saturating_sub(240_000));
+        let sdoc = build_parity_status(&w, now, turn_start);
+        let lay = Layout {
+            width: None,
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let slines = render::status(&sdoc, &lay);
+        both_ways_status(&sdoc, &slines, now).unwrap();
+        let stext = render::plain(&slines);
+        assert!(
+            stext.contains("c-000001  chat  idle · last step 21m ago"),
+            "{stext}"
+        );
+        let running_turns = BTreeMap::from([(CaseId::new("c-000002").unwrap(), turn_start)]);
+        let cdoc = build_parity_cases(&w, now, &running_turns);
+        let clines = render::cases(&cdoc, &[], Toggle::Off, &lay).unwrap();
+        both_ways_cases(&cdoc, &clines, now, None, &[]).unwrap();
+        let ctext = render::plain(&clines);
+        assert!(
+            ctext.contains("c-000001  talking · idle · last step 21m ago"),
+            "{ctext}"
+        );
+        assert_matches_v670_cases_schema(&cdoc);
+        let c1_row = cdoc.rows.iter().find(|r| r.case == "c-000001").unwrap();
+        assert!(
+            c1_row.idle.is_idle() && c1_row.waiting_on.is_empty(),
+            "{c1_row:?}"
+        );
+        assert!(ctext.contains("c-000002  building 4m"), "{ctext}");
+        assert_all_five_cases_match(&w, now, (&sdoc, &cdoc), turn_start);
+        let idle_text = render::plain(&lines(&case(&inputs(&w, "c-000001", now)), now));
+        assert!(idle_text.contains("talking since 21m ago"), "{idle_text}");
+        assert!(
+            idle_text.contains("waiting on   idle · last step 21m ago"),
+            "{idle_text}"
+        );
+    }
+
+    const PUBLISHED_V670_CASES_ROW_KEYS: &[&str] = &[
+        "instance",
+        "case",
+        "protocol",
+        "state",
+        "phase",
+        "parent",
+        "depth",
+        "openedAt",
+        "stateSince",
+        "ageMs",
+        "waitingOn",
+        "missing",
+        "gateBroken",
+        "title",
+        "cost",
+        "data",
+    ];
+
+    fn assert_matches_v670_cases_schema(doc: &CasesDoc) {
+        let schema = parse_exact_json(CASES_SCHEMA).unwrap();
+        let json_text = render::json(doc).unwrap();
+        let errs = validate_json_schema(&schema, &[], &parse_exact_json(&json_text).unwrap());
+        assert!(errs.is_empty(), "{json_text}: {errs:?}");
+        let allowed: BTreeSet<&str> = PUBLISHED_V670_CASES_ROW_KEYS.iter().copied().collect();
+        let val: Value = serde_json::from_str(&json_text).unwrap();
+        for row in val["rows"].as_array().unwrap() {
+            assert!(row.get("idle").is_none(), "unexpected idle key in {row}");
+            let rkeys = obj_keys(row);
+            assert!(
+                rkeys.is_subset(&allowed),
+                "CasesRow emitted keys outside v6.7.0 contract: {rkeys:?}"
+            );
+        }
+    }
+
+    fn standing_idle_world() -> (ReplayedWorld, TimestampMs) {
+        let dir = telar_scratch::scratch("standing-idle-fixture").unwrap();
+        let spec_path = dir.join("spec.json");
+        let scen_path = dir.join("scen.scenario.json");
+        let raw_spec = json!({
+            "format": "telar.spec/1",
+            "name": "standing-idle",
+            "schemas": {
+                "empty": { "kind": "struct", "fields": {} },
+                "note": { "kind": "struct", "fields": { "text": { "schema": { "kind": "string" } } } }
+            },
+            "roles": { "bot": { "view": "all" } },
+            "classes": {},
+            "checks": {},
+            "actions": {},
+            "messages": {},
+            "roster": { "bindings": { "bot": { "by": "all" } }, "seating": {}, "caps": {}, "grants": {} },
+            "root": "stand",
+            "protocols": {
+                "stand": {
+                    "data": "empty", "states": ["open", "done"], "start": "open", "final": ["done"],
+                    "standing": ["open"], "children": [],
+                    "steps": [{ "name": "close", "from": "open", "to": "done",
+                        "needs": [{ "kind": "answer", "roles": ["bot"], "shape": "note" }], "then": [] }]
+                }
+            }
+        });
+        let raw_scen = json!({
+            "format": "telar.scenario/1",
+            "id": "standing/idle",
+            "title": "Standing-only case stays idle while keeping waitingOn roles",
+            "spec": "spec.json",
+            "steps": [{ "input": { "kind": "open", "protocol": "stand", "data": {}, "as": "stand" } }]
+        });
+        fs::write(&spec_path, raw_spec.to_string()).unwrap();
+        fs::write(&scen_path, raw_scen.to_string()).unwrap();
+        write_trail(&scen_path, &dir.join("trail.sqlite"), &[]).unwrap();
+        let kind = PowerKind::Files {
+            root: dir.to_str().unwrap().to_owned(),
+        };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        let files = FilesPower::from_grant(grant).unwrap();
+        let db = files.open_existing_sqlite("trail.sqlite").unwrap();
+        let store = SqliteTrailStore::open_existing_granted(db).unwrap();
+        let world = replay_from_store(&store, &ValidatorRegistry::new()).unwrap();
+        let last = world.entries().last().unwrap().at().as_i64();
+        (world, TimestampMs::new(last.saturating_add(600_000)))
+    }
+
+    #[test]
+    fn cases_doc_standing_idle_keeps_waiting_on_roles_and_renders_idle_label() {
+        let (w, now) = standing_idle_world();
+        let lay = Layout {
+            width: None,
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        for filter in [
+            CasesFilter::default(),
+            CasesFilter {
+                waiting_on: Some(String::from("bot")),
+                ..CasesFilter::default()
+            },
+        ] {
+            let doc = cases_doc_for(&w, now, &filter);
+            assert_matches_v670_cases_schema(&doc);
+            assert_eq!(doc.rows.len(), 1);
+            assert!(doc.rows[0].idle.is_idle());
+            let val = serde_json::to_value(&doc).unwrap();
+            let row = &val["rows"][0];
+            assert_eq!(row["case"], json!("c-000001"), "{val}");
+            assert!(row.get("idle").is_none(), "{val}");
+            assert_eq!(row["waitingOn"], json!(["bot"]), "{val}");
+            let rendered = render::cases(&doc, &[], Toggle::Off, &lay).unwrap();
+            both_ways_cases(&doc, &rendered, now, None, &[]).unwrap();
+            let text = render::plain(&rendered);
+            assert!(
+                text.contains("c-000001  open · idle · last step 10m ago") && text.contains("bot"),
+                "{text}"
+            );
+        }
+        let one_doc = case(&inputs(&w, "c-000001", now));
+        let one_lines = lines(&one_doc, now);
+        both_ways(&one_doc, &one_lines, now).unwrap();
+        let one_text = render::plain(&one_lines);
+        assert!(
+            one_text.contains("waiting on   bot ")
+                && one_text.contains("status       idle · last step 10m ago"),
+            "{one_text}"
+        );
+    }
+
+    fn case_moved_entry(seq: u64, from_hex: &str, to_hex: &str) -> Entry {
+        let payload = json!({
+            "case_id": "c-000001",
+            "from": from_hex,
+            "to": to_hex,
+        });
+        StoredEntry {
+            seq: Some(seq),
+            batch_id: format!("b-{seq:06}"),
+            id: format!("f-{seq:06}"),
+            at_ms: 1_767_225_600_000_i64.saturating_add(seq.cast_signed().saturating_mul(1000)),
+            spec_version: to_hex.to_owned(),
+            case_id: Some(String::from("c-000001")),
+            provenance: StoredProvenance {
+                source: String::from("host"),
+                r#ref: None,
+                method: String::from("move"),
+            },
+            kind: String::from("case-moved"),
+            payload: parse_exact_json(&payload.to_string()).unwrap(),
+        }
+        .check()
+        .unwrap()
+    }
+
+    fn push_spec_move(inp: &mut CaseInputs, entry: Entry) {
+        inp.entries.push(entry.clone());
+        inp.trail.push(entry);
+    }
+
+    #[test]
+    fn case_spec_moves_fold_to_count_while_json_and_story_keep_each_move() {
+        let (w, now) = world("checked");
+        let mut inp = inputs(&w, "c-000001", now);
+        let zero_doc = case(&inp);
+        let short_ver = zero_doc.spec.version.get(..12).unwrap().to_owned();
+        let zero_text = render::plain(&lines(&zero_doc, now));
+        assert!(zero_text.contains(&format!("spec         {short_ver}\n")));
+
+        let (h1, h2, h3, h4) = (
+            "1".repeat(64),
+            "2".repeat(64),
+            "3".repeat(64),
+            "4".repeat(64),
+        );
+        push_spec_move(&mut inp, case_moved_entry(970, &h1, &h2));
+        let one_doc = case(&inp);
+        let one_lines = lines(&one_doc, now);
+        both_ways(&one_doc, &one_lines, now).unwrap();
+        assert!(
+            render::plain(&one_lines).contains(&format!("spec         {short_ver} (1 move)\n"))
+        );
+
+        push_spec_move(&mut inp, case_moved_entry(971, &h2, &h3));
+        push_spec_move(&mut inp, case_moved_entry(972, &h3, &h4));
+        let three_doc = case(&inp);
+        assert_eq!(three_doc.spec.moves.len(), 3);
+        let mut three_lines = lines(&three_doc, now);
+        both_ways(&three_doc, &three_lines, now).unwrap();
+        let three_text = render::plain(&three_lines);
+        assert!(three_text.contains(&format!("spec         {short_ver} (3 moves)\n")));
+        assert!(!three_text.contains("moved from"), "{three_text}");
+
+        let lay = Layout {
+            width: Some(80),
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let stext = render::plain(&render::story(&story(&inp, StoryMode::Folded), &lay).unwrap());
+        assert_eq!(stext.matches("spec moved ").count(), 3, "{stext}");
+        three_lines
+            .iter_mut()
+            .flatten()
+            .find(|s| s.source.as_deref() == Some("/spec/moves"))
+            .unwrap()
+            .text = String::from("2");
+        let err = both_ways(&three_doc, &three_lines, now).unwrap_err();
+        assert!(err.starts_with("(a) /spec/moves"), "{err}");
+    }
+
+    fn sample_repeated_time() -> Vec<StateTime> {
+        let row = |state: &str, from: &str, mins: i64, current: bool| StateTime {
+            state: state.to_owned(),
+            from: from.to_owned(),
+            duration_ms: mins.saturating_mul(60_000),
+            current,
+        };
+        vec![
+            row("ordered", "2026-01-01T00:00:00Z", 0, false),
+            row("designing", "2026-01-01T00:00:00Z", 2, false),
+            row("building", "2026-01-01T00:02:00Z", 10, false),
+            row("reviewing", "2026-01-01T00:12:00Z", 5, false),
+            row("building", "2026-01-01T00:17:00Z", 20, false),
+            row("reviewing", "2026-01-01T00:37:00Z", 3, false),
+            row("building", "2026-01-01T00:40:00Z", 24, true),
+        ]
+    }
+
+    #[test]
+    fn case_time_folds_repeated_visits_while_json_keeps_each_visit() {
+        let (w, now) = world("checked");
+        let mut doc = case(&inputs(&w, "c-000001", now));
+        doc.time = sample_repeated_time();
+        assert_eq!(doc.time.len(), 7);
+        let mut rendered = lines(&doc, now);
+        both_ways(&doc, &rendered, now).unwrap();
+        let text = render::plain(&rendered);
+        assert!(
+            text.contains(
+                "time         ordered 0s designing 2m building 3× 54m+ reviewing 2× 8m\n"
+            ),
+            "{text}"
+        );
+        let mut closed_doc = doc.clone();
+        if let Some(last) = closed_doc.time.last_mut() {
+            last.current = false;
+        }
+        let closed_lines = lines(&closed_doc, now);
+        both_ways(&closed_doc, &closed_lines, now).unwrap();
+        let closed_text = render::plain(&closed_lines);
+        assert!(
+            closed_text
+                .contains("time         ordered 0s designing 2m building 3× 54m reviewing 2× 8m\n"),
+            "{closed_text}"
+        );
+
+        let mut bad_count = rendered.clone();
+        bad_count
+            .iter_mut()
+            .flatten()
+            .find(|s| s.source.as_deref() == Some("/time/2"))
+            .unwrap()
+            .text = String::from("2");
+        let err = both_ways(&doc, &bad_count, now).unwrap_err();
+        assert!(err.starts_with("(a) /time/2"), "{err}");
+
+        rendered
+            .iter_mut()
+            .flatten()
+            .find(|s| s.source.as_deref() == Some("/time/2/durationMs"))
+            .unwrap()
+            .text = String::from("10m");
+        let err = both_ways(&doc, &rendered, now).unwrap_err();
+        assert!(err.starts_with("(a) /time/2/durationMs"), "{err}");
     }
 }

@@ -685,7 +685,10 @@ fn collect_cases(
         let Some(progress) = engine.case_progress(&cid) else {
             continue;
         };
-        let (kind, since_ms) = classify_for_status(
+        let last_step_at = engine
+            .case_last_step_at(&cid)
+            .unwrap_or_else(|| progress_since(&progress));
+        let (kind, running_turn_started_at) = classify_for_status(
             engine,
             &cid,
             &progress,
@@ -698,7 +701,8 @@ fn collect_cases(
             protocol: snap.protocol().as_str().to_owned(),
             state: snap.state().as_str().to_owned(),
             title,
-            since_ms,
+            since_ms: last_step_at,
+            running_turn_started_at,
             kind,
         });
     }
@@ -725,7 +729,7 @@ fn classify_for_status(
     cid: &CaseId,
     progress: &CaseProgress,
     (manual_roles, turns, replies, stranded): ClassifyCtx<'_>,
-) -> (StatusCaseKind, TimestampMs) {
+) -> (StatusCaseKind, Option<TimestampMs>) {
     if let Some(why) = stranded.get(cid) {
         return (
             StatusCaseKind::Stuck {
@@ -733,12 +737,18 @@ fn classify_for_status(
                 reason: why.clone(),
                 last_reply: None,
             },
-            progress_since(progress),
+            None,
         );
     }
     let seats = case_seat_statuses(engine, cid, turns, replies);
     let status = classify_case_status(progress, |role| manual_roles.contains(role), &seats);
-    let since_ms = status.since_ms();
+    let running_turn_started_at = match &status {
+        CaseStatus::Running(a) => Some(a.since_ms),
+        CaseStatus::YourTurn(_)
+        | CaseStatus::Waiting { .. }
+        | CaseStatus::Idle { .. }
+        | CaseStatus::Stuck { .. } => None,
+    };
     let kind = match status {
         CaseStatus::YourTurn(a) => StatusCaseKind::YourTurn {
             roles: a.roles.iter().map(|r| r.as_str().to_owned()).collect(),
@@ -761,7 +771,7 @@ fn classify_for_status(
             last_reply,
         },
     };
-    (kind, since_ms)
+    (kind, running_turn_started_at)
 }
 
 fn case_seat_statuses<'a>(

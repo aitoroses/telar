@@ -5,8 +5,8 @@ mod view;
 
 pub use self::lib::{
     CaseDoc, CaseStatusDoc, CasesDoc, CasesRow, CasesScope, Child, CostDoc, FoldedChildren,
-    InstanceCount, Link, NextNeedDoc, NextStepDoc, OverflowMarker, Repeat, SkippedInstance,
-    SpecDoc, SpecMove, StateTime, StoryDoc, StoryEvent, Waiting,
+    InstanceCount, Link, NextNeedDoc, NextStepDoc, OverflowMarker, Repeat, RowIdle,
+    SkippedInstance, SpecDoc, SpecMove, StateTime, StoryDoc, StoryEvent, Waiting,
 };
 pub use self::show::{
     ShowBindingDoc, ShowBriefFieldDoc, ShowCaseDoc, ShowDebtDoc, ShowDoc, ShowMessageDoc,

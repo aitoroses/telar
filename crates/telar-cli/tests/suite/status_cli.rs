@@ -4,9 +4,54 @@ mod tests {
     use crate::support::parse_refusal;
     use assert_cmd::Command;
     use serde_json::Value;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs::{self, OpenOptions};
     use std::path::{Path, PathBuf};
+    use telar_core::protocol::{parse_exact_json, validate_json_schema};
+    use telar_core::world::TimestampMs;
+    use telar_view::build::iso;
+
+    const CASES_V1_SCHEMA: &str =
+        include_str!("../../../../docs/design/telar.cases.v1.schema.json");
+    const PUBLISHED_V670_CASES_ROW_KEYS: &[&str] = &[
+        "instance",
+        "case",
+        "protocol",
+        "state",
+        "phase",
+        "parent",
+        "depth",
+        "openedAt",
+        "stateSince",
+        "ageMs",
+        "waitingOn",
+        "missing",
+        "gateBroken",
+        "title",
+        "cost",
+        "data",
+    ];
+
+    fn assert_cases_json_matches_v670_contract(doc: &Value) {
+        let schema = parse_exact_json(CASES_V1_SCHEMA).unwrap();
+        let raw = serde_json::to_string(doc).unwrap();
+        let errs = validate_json_schema(&schema, &[], &parse_exact_json(&raw).unwrap());
+        assert!(errs.is_empty(), "{raw}: {errs:?}");
+        let allowed: BTreeSet<&str> = PUBLISHED_V670_CASES_ROW_KEYS.iter().copied().collect();
+        for row in doc["rows"].as_array().unwrap() {
+            assert!(row.get("idle").is_none(), "unexpected idle key in {row}");
+            let rkeys: BTreeSet<&str> = row
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert!(
+                rkeys.is_subset(&allowed),
+                "CasesRow emitted keys outside v6.7.0 contract: {rkeys:?}"
+            );
+        }
+    }
 
     fn refusal_code(cmd: &mut Command) -> String {
         let output = cmd.assert().failure().get_output().clone();
@@ -258,7 +303,7 @@ mod tests {
     }
 
     fn parity_installation_ts() -> &'static str {
-        r#"import { ack, answer, contract, defineClass, defineInstallation, defineRunner, guide, installation, message, protocol, role, step, t, type StandardSchema } from "telar/spec";
+        r#"import { ack, answer, bound, contract, defineClass, defineInstallation, defineRunner, guide, installation, message, protocol, role, step, t, type StandardSchema } from "telar/spec";
 const w = role("worker", { view: "all" });
 const l = role("lead", { view: "all" });
 const b = role("bot", { view: "all" });
@@ -273,7 +318,7 @@ const stub = defineRunner({ id: "acme/runner/stub/1", options: opts,
 const talk = protocol("talk", { states: ["open", "done", "reviewed"], start: "open", final: ["done", "reviewed"], data: {},
   steps: [step("finish", { from: "open", to: "done", needs: [answer(w, note)] }), step("review", { from: "open", to: "reviewed", optional: true, needs: [answer(l, note)] })] });
 const chat = protocol("chat", { states: ["open", "done"], start: "open", final: ["done"], data: {},
-  steps: [step("end", { from: "open", to: "done", optional: true, needs: [answer(w, note)] })] });
+  steps: [step("end", { from: "open", to: "done", optional: true, needs: [answer(w, note)] }), step("ping", { from: "open", to: "open", optional: true, bound: bound({ max: 5, onLimit: l }), needs: [answer(l, note)] })] });
 const job = protocol("job", { states: ["open", "build", "done"], start: "open", final: ["done"], data: {},
   steps: [step("start", { from: "open", to: "build", needs: [answer(w, note)] }), step("build", { from: "build", to: "done", needs: [answer(b, note)] })] });
 const stand = protocol("stand", { states: ["open", "done"], start: "open", final: ["done"], standing: ["open"], data: {},
@@ -374,10 +419,12 @@ export const { declare, call } = acme;
             run_json(home.telar().args(["case", "c-000003", "--json"]))["status"]["kind"],
             "idle"
         );
+        assert_cases_json_matches_v670_contract(cases);
         assert_eq!(
             cases_row(cases, "c-000003")["waitingOn"],
             serde_json::json!([])
         );
+        assert!(cases_row(cases, "c-000003").get("idle").is_none());
         let chat_worker = seat_for_case_role(home, "c-000003", "worker");
         let worker_show = run_json(home.seat(&chat_worker).args(["show", "--json"]));
         assert!(
@@ -387,12 +434,55 @@ export const { declare, call } = acme;
                 .iter()
                 .any(|s| s["case"] == "c-000003")
         );
+        assert_standing_idle_parity(home, status, cases, &cases_text);
+    }
 
+    fn assert_standing_idle_parity(home: &Home, status: &Value, cases: &Value, cases_text: &str) {
         assert!(group_has(status, "idle", "c-000004"));
         assert!(!group_has(status, "running", "c-000004"));
         assert_eq!(
             run_json(home.telar().args(["case", "c-000004", "--json"]))["status"]["kind"],
             "idle"
+        );
+        assert!(cases_row(cases, "c-000004").get("idle").is_none());
+        assert_eq!(
+            cases_row(cases, "c-000004")["waitingOn"],
+            serde_json::json!(["bot"])
+        );
+        let filtered_json = run_json(
+            home.telar()
+                .args(["cases", "--waiting-on", "bot", "--json"]),
+        );
+        assert_cases_json_matches_v670_contract(&filtered_json);
+        let filtered_row = cases_row(&filtered_json, "c-000004");
+        assert_eq!(filtered_row["waitingOn"], serde_json::json!(["bot"]));
+        assert!(filtered_row.get("idle").is_none());
+        let filtered_text = run_stdout(home.telar().args(["cases", "--waiting-on", "bot"]));
+        for text in [cases_text, filtered_text.as_str()] {
+            assert!(
+                text.lines().any(|l| l.contains("c-000004")
+                    && l.contains("open · idle · last step ")
+                    && l.contains(" ago")
+                    && l.contains("bot")),
+                "{text}"
+            );
+        }
+        let home_text = run_stdout(&mut home.telar());
+        assert!(
+            home_text.lines().any(|l| l.contains("c-000004")
+                && l.contains("idle · last step ")
+                && l.ends_with(" ago")),
+            "{home_text}"
+        );
+        let one_text = run_stdout(home.telar().args(["case", "c-000004"]));
+        assert!(
+            one_text
+                .lines()
+                .any(|l| l.starts_with("waiting on   bot ") && l.contains("owes note"))
+                && one_text
+                    .lines()
+                    .any(|l| l.starts_with("status       idle · last step ") && l.ends_with(" ago")),
+            "{one_text}"
         );
     }
 
@@ -424,6 +514,64 @@ export const { declare, call } = acme;
             .find(|r| r["case"] == "c-000005")
             .unwrap();
         assert_eq!(json_i64(&running_row["sinceMs"]), shifted);
+        let expected_iso = iso(TimestampMs::new(shifted));
+        let list_running = run_json(home.telar().args(["cases", "--json"]));
+        assert_eq!(
+            cases_row(&list_running, "c-000005")["stateSince"],
+            expected_iso
+        );
+        let one_running = run_json(home.telar().args(["case", "c-000005", "--json"]));
+        assert_eq!(one_running["stateSince"], expected_iso);
+    }
+
+    fn run_stdout(cmd: &mut Command) -> String {
+        String::from_utf8(cmd.assert().success().get_output().stdout.clone()).unwrap()
+    }
+
+    fn assert_idle_self_loop_resets_age_across_three_views(home: &Home) {
+        let chat_lead = seat_for_case_role(home, "c-000003", "lead");
+        let before_case = run_json(home.telar().args(["case", "c-000003", "--json"]));
+        home.seat(&chat_lead)
+            .args(["answer", "c-000003", "note.json"])
+            .assert()
+            .success();
+        let status_after = status_json(home);
+        let idle_row = status_after["idle"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["case"] == "c-000003")
+            .unwrap();
+        let idle_since_iso = iso(TimestampMs::new(json_i64(&idle_row["sinceMs"])));
+        assert_ne!(idle_since_iso, before_case["openedAt"].as_str().unwrap());
+        let list_after = run_json(home.telar().args(["cases", "--json"]));
+        assert_eq!(
+            cases_row(&list_after, "c-000003")["stateSince"],
+            idle_since_iso
+        );
+        let one_after = run_json(home.telar().args(["case", "c-000003", "--json"]));
+        assert_eq!(one_after["stateSince"], idle_since_iso);
+        let status_text = run_stdout(&mut home.telar());
+        assert!(
+            status_text.lines().any(|l| l.contains("c-000003")
+                && l.contains("idle · last step ")
+                && l.ends_with(" ago")),
+            "{status_text}"
+        );
+        let list_text = run_stdout(home.telar().args(["cases"]));
+        assert!(
+            list_text.lines().any(|l| l.contains("c-000003")
+                && l.contains("open · idle · last step ")
+                && l.contains(" ago")),
+            "{list_text}"
+        );
+        let one_text = run_stdout(home.telar().args(["case", "c-000003"]));
+        assert!(
+            one_text
+                .lines()
+                .any(|l| l.starts_with("waiting on   idle · last step ") && l.ends_with(" ago")),
+            "{one_text}"
+        );
     }
 
     fn assert_closed_ask_parity(home: &Home) {
@@ -492,6 +640,7 @@ export const { declare, call } = acme;
             .success();
         assert_closed_ask_parity(&home);
         assert_running_turn_start_age(&home);
+        assert_idle_self_loop_resets_age_across_three_views(&home);
         home.telar().arg("replay").assert().success();
     }
 }

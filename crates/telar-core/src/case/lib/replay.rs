@@ -46,12 +46,17 @@ pub struct ReplayedWorld {
     pending_actions: Vec<PendingAction>,
     active_waits: BTreeMap<CaseId, ActiveWait>,
     case_state_since: BTreeMap<CaseId, TimestampMs>,
+    case_last_step_at: BTreeMap<CaseId, TimestampMs>,
 }
 
 impl ReplayedWorld {
     #[must_use]
     pub fn case_state_since(&self, case_id: &CaseId) -> Option<TimestampMs> {
         self.case_state_since.get(case_id).copied()
+    }
+    #[must_use]
+    pub fn case_last_step_at(&self, case_id: &CaseId) -> Option<TimestampMs> {
+        self.case_last_step_at.get(case_id).copied()
     }
     #[must_use]
     pub const fn specs(&self) -> &BTreeMap<CasesHash, CasesSpec> {
@@ -382,6 +387,7 @@ pub(super) fn build_replayed_world(
         extension_observations: reducer.extension_observations.clone(),
         entries,
         case_state_since: state_since(reducer),
+        case_last_step_at: last_step_at(reducer),
     }
 }
 
@@ -431,6 +437,11 @@ pub(super) fn build_replayed_world_for_seats(
 
 fn state_since(r: &WorldReducer) -> BTreeMap<CaseId, TimestampMs> {
     let f = |(c, rec): (&CaseId, &super::CaseRecord)| (c.clone(), rec.state_since);
+    r.table.cases.iter().map(f).collect()
+}
+
+fn last_step_at(r: &WorldReducer) -> BTreeMap<CaseId, TimestampMs> {
+    let f = |(c, rec): (&CaseId, &super::CaseRecord)| (c.clone(), rec.state_entered_at);
     r.table.cases.iter().map(f).collect()
 }
 

@@ -558,11 +558,15 @@ fn render_idle_group(items: &[StatusIdleDoc], lines: &mut Vec<Line>) {
             Span::gap(2),
             sourced(item.title.clone(), Style::Plain, format!("{base}/title")),
             Span::gap(2),
-            sourced(item.state.clone(), Style::State, format!("{base}/state")),
+            Span::label("idle"),
             Span::gap(1),
             Span::label("·"),
             Span::gap(1),
+            Span::label("last step"),
+            Span::gap(1),
             sourced(duration(item.age_ms), Style::Dim, format!("{base}/ageMs")),
+            Span::gap(1),
+            Span::label("ago"),
         ]);
         lines.push(spans);
     }

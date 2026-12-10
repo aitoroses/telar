@@ -46,6 +46,9 @@ impl CaseDoc {
         "/links/*/kind",
         "/time/*/from",
         "/time/*/current",
+        "/spec/moves/*/from",
+        "/spec/moves/*/to",
+        "/spec/moves/*/at",
     ];
     pub const LABELS: &'static [&'static str] = &[
         "status",
@@ -66,6 +69,7 @@ impl CaseDoc {
         "thread",
         "last reply",
         "idle",
+        "last step",
         "none",
         "opened",
         "under",
@@ -77,9 +81,8 @@ impl CaseDoc {
         "unknown",
         "shared",
         "runs",
-        "moved from",
-        "to",
-        "at",
+        "move",
+        "moves",
         "(",
         ")",
         ",",
@@ -311,6 +314,10 @@ impl CasesDoc {
         "COST",
         "-",
         "/",
+        "·",
+        "idle",
+        "last step",
+        "ago",
         "├",
         "└",
         "│",
@@ -338,6 +345,20 @@ pub struct InstanceCount {
     pub count: usize,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RowIdle {
+    #[default]
+    Active,
+    Idle,
+}
+
+impl RowIdle {
+    #[must_use]
+    pub const fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CasesRow {
@@ -356,6 +377,8 @@ pub struct CasesRow {
     pub missing: Option<String>,
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub gate_broken: bool,
+    #[serde(skip)]
+    pub idle: RowIdle,
     pub title: String,
     pub cost: CostDoc,
     pub data: BTreeMap<String, Value>,

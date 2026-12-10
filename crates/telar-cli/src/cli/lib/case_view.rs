@@ -410,12 +410,15 @@ fn build_picked_inputs(
         .map(|v| (v, item.viewer_seat.as_ref()));
     let mut inputs = case_inputs_scoped(&item.world, snap.id(), scope, now)
         .ok_or_else(|| not_found(&[], loaded, scope_kind))?;
-    inputs.status = refine_case_status(
+    if let Some((status, running_turn_started_at)) = refine_case_status(
         &item.home,
         &item.world,
         snap,
         (item.visible.as_ref(), item.viewer_seat.as_ref()),
-    );
+    ) {
+        inputs.status = Some(status);
+        inputs.running_turn_started_at = running_turn_started_at;
+    }
     if !matches!(mode, CaseMode::Story(_))
         && let Some(secs) = inputs
             .spec
@@ -444,13 +447,14 @@ fn build_picked_inputs(
 }
 
 type ViewerScope<'a> = (Option<&'a BTreeSet<CaseId>>, Option<&'a SeatId>);
+type RefinedStatus = (CaseStatusDoc, Option<TimestampMs>);
 
 fn refine_case_status(
     home: &InstallationHome,
     world: &ReplayedWorld,
     snap: &CaseSnapshot,
     (visible, viewer_seat): ViewerScope<'_>,
-) -> Option<CaseStatusDoc> {
+) -> Option<RefinedStatus> {
     let cid = snap.id();
     let progress = world.case_progress(cid)?;
     let detail = if visible.is_some() || viewer_seat.is_some() {
@@ -459,29 +463,77 @@ fn refine_case_status(
         StuckDetail::Host
     };
     if let Some(why) = stranded_reason_for_case(home, cid, detail) {
-        return Some(CaseStatusDoc {
-            kind: String::from("stuck"),
-            roles: Vec::new(),
-            missing: None,
-            role: None,
-            seat: None,
-            thread: None,
-            reason: Some(why),
-            last_reply: None,
-        });
+        return Some((
+            CaseStatusDoc {
+                kind: String::from("stuck"),
+                roles: Vec::new(),
+                missing: None,
+                role: None,
+                seat: None,
+                thread: None,
+                reason: Some(why),
+                last_reply: None,
+            },
+            None,
+        ));
     }
     let scoped_ids = scoped_active_seat_ids(world, viewer_seat);
     let turns = home.read_turns(&scoped_ids).unwrap_or_default();
     let replies = read_case_replies(home, &scoped_ids);
-    let manual_roles: BTreeSet<RoleName> = world
+    let manual_roles = world_manual_roles(world);
+    let seats = build_case_seat_statuses(world, cid, viewer_seat, &turns, &replies);
+    let status = classify_case_status(progress, |role| manual_roles.contains(role), &seats);
+    let running_turn_started_at = match &status {
+        CaseStatus::Running(a) => Some(a.since_ms),
+        CaseStatus::YourTurn(_)
+        | CaseStatus::Waiting { .. }
+        | CaseStatus::Idle { .. }
+        | CaseStatus::Stuck { .. } => None,
+    };
+    Some((
+        case_status_to_doc(world, visible, &turns, status),
+        running_turn_started_at,
+    ))
+}
+
+pub(super) fn running_turn_starts(
+    home: &InstallationHome,
+    world: &ReplayedWorld,
+    viewer_seat: Option<&SeatId>,
+    stranded: Option<&BTreeSet<CaseId>>,
+) -> BTreeMap<CaseId, TimestampMs> {
+    let scoped_ids = scoped_active_seat_ids(world, viewer_seat);
+    let turns = home.read_turns(&scoped_ids).unwrap_or_default();
+    if turns.is_empty() {
+        return BTreeMap::new();
+    }
+    let manual_roles = world_manual_roles(world);
+    let no_replies = BTreeMap::new();
+    let mut out = BTreeMap::new();
+    for (cid, snap) in world.cases() {
+        if snap.phase() != CasePhase::Open || stranded.is_some_and(|set| set.contains(cid)) {
+            continue;
+        }
+        let Some(progress) = world.case_progress(cid) else {
+            continue;
+        };
+        let seats = build_case_seat_statuses(world, cid, viewer_seat, &turns, &no_replies);
+        if let CaseStatus::Running(a) =
+            classify_case_status(progress, |role| manual_roles.contains(role), &seats)
+        {
+            out.insert(cid.clone(), a.since_ms);
+        }
+    }
+    out
+}
+
+fn world_manual_roles(world: &ReplayedWorld) -> BTreeSet<RoleName> {
+    world
         .seats()
         .values()
         .filter(|rec| rec.as_active().is_some() && is_manual_holder(rec.holder()))
         .map(|rec| rec.role().clone())
-        .collect();
-    let seats = build_case_seat_statuses(world, cid, viewer_seat, &turns, &replies);
-    let status = classify_case_status(progress, |role| manual_roles.contains(role), &seats);
-    Some(case_status_to_doc(world, visible, &turns, status))
+        .collect()
 }
 
 fn scoped_active_seat_ids(world: &ReplayedWorld, viewer_seat: Option<&SeatId>) -> BTreeSet<String> {

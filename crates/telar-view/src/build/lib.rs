@@ -8,7 +8,8 @@ use jiff::Timestamp;
 use serde_json::Number;
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::case::{
-    CaseProgress, CaseSnapshot, DebtSubject, NextStep, OpenDebt, ReplayedWorld, UnreadCaseMessage,
+    CasePhase, CaseProgress, CaseSnapshot, DebtSubject, NextStep, OpenDebt, ReplayedWorld,
+    UnreadCaseMessage,
 };
 use telar_core::protocol::{
     CaseId, CasesHash, CasesSpec, DataMap, ExactJson, FactId, GuideTemplate, render_guide_str,
@@ -38,6 +39,40 @@ pub enum StoryMode {
     All,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaseAge {
+    pub since_ms: TimestampMs,
+    pub age_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaseAgeInput {
+    pub phase: CasePhase,
+    pub opened_at: TimestampMs,
+    pub last_step_at: Option<TimestampMs>,
+    pub ended_at: Option<TimestampMs>,
+    pub running_turn_started_at: Option<TimestampMs>,
+    pub now: TimestampMs,
+}
+
+#[must_use]
+pub fn case_age(input: CaseAgeInput) -> CaseAge {
+    let last_step = input.last_step_at.unwrap_or(input.opened_at);
+    if !matches!(
+        input.phase,
+        CasePhase::Open | CasePhase::FinalPendingEffects
+    ) {
+        let end = input.ended_at.unwrap_or(last_step);
+        return CaseAge {
+            since_ms: last_step,
+            age_ms: end.as_i64().saturating_sub(input.opened_at.as_i64()).max(0),
+        };
+    }
+    let since_ms = input.running_turn_started_at.unwrap_or(last_step);
+    let age_ms = input.now.as_i64().saturating_sub(since_ms.as_i64()).max(0);
+    CaseAge { since_ms, age_ms }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaseInputs {
     pub case: CaseSnapshot,
@@ -53,6 +88,8 @@ pub struct CaseInputs {
     pub seats: BTreeMap<SeatId, SeatRecord>,
     pub visible_cases: Option<BTreeSet<CaseId>>,
     pub viewer_seat: Option<SeatId>,
+    pub last_step_at: Option<TimestampMs>,
+    pub running_turn_started_at: Option<TimestampMs>,
     pub now: TimestampMs,
 }
 
@@ -169,6 +206,8 @@ pub fn case_inputs_scoped(
         seats: world.seats().clone(),
         visible_cases: visible.cloned(),
         viewer_seat: scope.and_then(|(_, s)| s.cloned()),
+        last_step_at: world.case_last_step_at(id),
+        running_turn_started_at: None,
         now,
     })
 }
@@ -201,12 +240,35 @@ fn first_actionable_role(world: &ReplayedWorld, id: &CaseId) -> Option<String> {
     }
 }
 
+fn idle_case_status() -> CaseStatusDoc {
+    CaseStatusDoc {
+        kind: String::from("idle"),
+        roles: Vec::new(),
+        missing: None,
+        role: None,
+        seat: None,
+        thread: None,
+        reason: None,
+        last_reply: None,
+    }
+}
+
 fn default_case_status(
     world: &ReplayedWorld,
     id: &CaseId,
     visible: Option<&BTreeSet<CaseId>>,
 ) -> Option<CaseStatusDoc> {
     match world.case_progress(id)? {
+        CaseProgress::Actionable {
+            debts,
+            unread_messages,
+            ..
+        } if unread_messages.is_empty()
+            && !debts.is_empty()
+            && debts.iter().all(OpenDebt::is_standing) =>
+        {
+            Some(idle_case_status())
+        }
         CaseProgress::Actionable { roles, .. } => Some(CaseStatusDoc {
             kind: String::from("running"),
             roles: roles.iter().map(|r| r.as_str().to_owned()).collect(),
@@ -227,16 +289,7 @@ fn default_case_status(
             reason: missing_need_reason(missing),
             last_reply: None,
         }),
-        CaseProgress::Idle { .. } => Some(CaseStatusDoc {
-            kind: String::from("idle"),
-            roles: Vec::new(),
-            missing: None,
-            role: None,
-            seat: None,
-            thread: None,
-            reason: None,
-            last_reply: None,
-        }),
+        CaseProgress::Idle { .. } => Some(idle_case_status()),
     }
 }
 
@@ -264,7 +317,18 @@ pub fn case(inputs: &CaseInputs) -> CaseDoc {
 pub fn case_with_data(inputs: &CaseInputs, mode: DataMode) -> CaseDoc {
     let snap = &inputs.case;
     let time = time(inputs);
-    let state_since = time.last().map_or_else(String::new, |row| row.from.clone());
+    let opened = opened_at(inputs);
+    let age = case_age(CaseAgeInput {
+        phase: snap.phase(),
+        opened_at: opened,
+        last_step_at: inputs
+            .last_step_at
+            .or_else(|| last_step_at_from_entries(&inputs.entries)),
+        ended_at: ended_at(&inputs.entries),
+        running_turn_started_at: inputs.running_turn_started_at,
+        now: inputs.now,
+    });
+    let state_since = iso(age.since_ms);
     let protocol = snap.protocol().as_str().to_owned();
     let parent = snap.parent().map(|p| p.as_str().to_owned());
     let data = (mode == DataMode::WithData).then(|| {
@@ -279,7 +343,7 @@ pub fn case_with_data(inputs: &CaseInputs, mode: DataMode) -> CaseDoc {
         format: CaseDoc::FORMAT,
         case: snap.id().as_str().to_owned(),
         state: snap.state().as_str().to_owned(),
-        opened_at: iso(opened_at(inputs)),
+        opened_at: iso(opened),
         title,
         title_source,
         status: inputs.status.clone(),
@@ -819,6 +883,27 @@ fn opened_at(inputs: &CaseInputs) -> TimestampMs {
     (inputs.entries.iter())
         .find(|entry| matches!(entry.fact(), Fact::CaseOpened { .. }))
         .map_or(inputs.now, Entry::at)
+}
+
+fn last_step_at_from_entries(entries: &[Entry]) -> Option<TimestampMs> {
+    entries
+        .iter()
+        .rev()
+        .find(|entry| matches!(entry.fact(), Fact::StepTaken { .. }))
+        .map(Entry::at)
+}
+
+fn ended_at(entries: &[Entry]) -> Option<TimestampMs> {
+    entries
+        .iter()
+        .rev()
+        .find(|entry| {
+            matches!(
+                entry.fact(),
+                Fact::CaseClosed { .. } | Fact::CaseCancelled { .. }
+            )
+        })
+        .map(Entry::at)
 }
 
 fn time(inputs: &CaseInputs) -> Vec<StateTime> {
