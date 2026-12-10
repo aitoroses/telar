@@ -4,8 +4,8 @@ mod projection;
 mod view;
 
 pub use self::checkpoint::{
-    PROJECTION_CACHE_FILE, ProjectionCheckpointStore, StoredCheckpointRow,
-    load_or_update_projection, load_or_update_projection_between,
+    PROJECTION_CACHE_FILE, ProjectionCheckpointStore, load_or_update_projection,
+    load_or_update_projection_between,
 };
 pub use self::local::{StoredNoticeReply, StuckNoticeReplyStore};
 pub use self::projection::DeltaPlan;
@@ -167,17 +167,17 @@ impl SqliteTrailStore {
         &self,
         hashes: &BTreeSet<String>,
     ) -> Result<Vec<StoredSpecArtifact>, StoreError> {
-        projection::read_spec_artifacts(self, hashes)
+        projection::Reader(self).spec_artifacts(hashes.clone(), None)
     }
 
     pub fn read_rules_artifacts_by_hashes(
         &self,
         hashes: &BTreeSet<String>,
     ) -> Result<Vec<StoredRulesArtifact>, StoreError> {
-        if hashes.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut out = self.read_rules_artifacts()?;
+        let mut out = (!hashes.is_empty())
+            .then(|| self.read_rules_artifacts())
+            .transpose()?
+            .unwrap_or_default();
         out.retain(|r| hashes.contains(&r.rules_hash));
         Ok(out)
     }
@@ -186,10 +186,13 @@ impl SqliteTrailStore {
         &self,
         head: &ProjectionHead,
         scope: &ProjectionScope,
-        known_cases: &BTreeSet<CaseId>,
+        cases: (&BTreeSet<CaseId>, &BTreeSet<CaseId>),
         target_seat: Option<&str>,
     ) -> Result<DeltaPlan, StoreError> {
-        projection::load_delta(self, head, scope, known_cases, target_seat)
+        self.db.with_read_transaction(
+            |e| map_files_err(&e),
+            || projection::Reader(self).load_delta(head, scope, cases, target_seat),
+        )
     }
 
     pub fn read_case(&self, case: &CaseId) -> Result<Vec<StoredEntry>, StoreError> {

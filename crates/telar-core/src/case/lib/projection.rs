@@ -33,6 +33,7 @@ pub struct ActiveProjectionHead {
     pub last_seq: u64,
     pub last_fact_id: Option<String>,
     pub anchor_hash: Option<String>,
+    pub trail_stamp: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -52,10 +53,14 @@ pub struct ProjectionHead {
     pub last_seq: u64,
     pub last_fact_id: Option<FactId>,
     pub anchor_hash: Option<Sha256Hex>,
+    pub trail_stamp: Option<Sha256Hex>,
 }
 
 pub(super) const fn valid_head(h: &ProjectionHead) -> bool {
-    let none = h.first_fact_id.is_none() && h.last_fact_id.is_none() && h.anchor_hash.is_none();
+    let none = h.first_fact_id.is_none()
+        && h.last_fact_id.is_none()
+        && h.anchor_hash.is_none()
+        && h.trail_stamp.is_none();
     let some = h.first_fact_id.is_some() && h.last_fact_id.is_some() && h.anchor_hash.is_some();
     (h.last_seq == 0 && none) || (h.last_seq > 0 && some)
 }
@@ -87,12 +92,13 @@ impl SeatProjection {
         seams: Seams<'_>,
     ) -> Result<(), ReplayError> {
         let new_head = check_head(&inputs.head)?;
-        if new_head.last_seq == self.head.last_seq {
-            return (new_head == self.head && inputs.entries.is_empty())
-                .then_some(())
-                .ok_or(ReplayError::InvalidSequence);
+        if new_head.last_seq == self.head.last_seq
+            && new_head == self.head
+            && inputs.entries.is_empty()
+        {
+            return Ok(());
         }
-        if new_head.last_seq < self.head.last_seq
+        if new_head.last_seq <= self.head.last_seq
             || (self.head.last_seq > 0 && self.head.first_fact_id != new_head.first_fact_id)
         {
             return Err(ReplayError::InvalidSequence);
@@ -111,8 +117,7 @@ impl SeatProjection {
         rules: Vec<StoredRulesArtifact>,
         known_specs: &[CasesSpec],
     ) -> Result<Self, ReplayError> {
-        let (reducer, head) = restore_checkpoint(cp, specs, rules, known_specs)?;
-        Ok(Self { reducer, head })
+        restore_checkpoint(cp, specs, rules, known_specs)
     }
 
     #[must_use]
@@ -178,17 +183,18 @@ fn check_head(raw: &ActiveProjectionHead) -> Result<ProjectionHead, ReplayError>
         id(&raw.last_fact_id)?,
         raw.last_seq,
     );
-    let anchor_hash = raw
-        .anchor_hash
-        .as_deref()
-        .map(Sha256Hex::new)
-        .transpose()
-        .map_err(|_err| ReplayError::InvalidSequence)?;
+    let hex = |s: &Option<String>| {
+        s.as_deref()
+            .map(Sha256Hex::new)
+            .transpose()
+            .map_err(|_err| ReplayError::InvalidSequence)
+    };
     let head = ProjectionHead {
         first_fact_id,
         last_seq,
         last_fact_id,
-        anchor_hash,
+        anchor_hash: hex(&raw.anchor_hash)?,
+        trail_stamp: hex(&raw.trail_stamp)?,
     };
     valid_head(&head)
         .then_some(head)

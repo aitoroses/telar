@@ -1,8 +1,7 @@
-use super::projection::{
-    DeltaPlan, read_active_projection_scoped, read_checkpoint_specs, resolve_scope,
-};
+use super::projection::{DeltaPlan, Reader};
 use super::{SqliteTrailStore, map_files_err};
 use rusqlite::params;
+use std::collections::BTreeSet;
 use telar_core::case::{
     PROJECTION_CHECKPOINT_VERSION, ProjectionCheckpoint, ProjectionScope, ReplayError,
     SeatProjection,
@@ -13,62 +12,57 @@ use telar_core::world::CheckEvaluator;
 use telar_powers::files::{FilesError, FilesPower, GrantedSqlite};
 
 pub const PROJECTION_CACHE_FILE: &str = "projection-cache.sqlite";
-pub type StoredCheckpointRow = (i64, String);
 type Seams<'a> = (&'a ValidatorRegistry, &'a mut dyn CheckEvaluator);
 
 const INIT_SQL: &str = "CREATE TABLE IF NOT EXISTS projection_checkpoints (scope_key TEXT PRIMARY KEY NOT NULL, version INTEGER NOT NULL, last_seq INTEGER NOT NULL, payload_json TEXT NOT NULL) STRICT";
 const UPSERT_SQL: &str = "INSERT OR REPLACE INTO projection_checkpoints (scope_key, version, last_seq, payload_json) VALUES (?1, ?2, ?3, ?4)";
 const SELECT_SQL: &str =
-    "SELECT version, payload_json FROM projection_checkpoints WHERE scope_key = ?1";
-const HAS_TABLE_SQL: &str =
-    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'projection_checkpoints'";
-const SIDECARS: &[&str] = &["", "-wal", "-shm", "-journal"];
+    "SELECT payload_json FROM projection_checkpoints WHERE scope_key = ?1 AND version = ?2";
+const COLS_SQL: &str = "SELECT name FROM pragma_table_info('projection_checkpoints')";
 
 #[derive(Debug)]
 pub struct ProjectionCheckpointStore {
     db: GrantedSqlite,
-    has_table: bool,
 }
 
 impl ProjectionCheckpointStore {
     pub fn open(mut db: GrantedSqlite) -> Result<Self, StoreError> {
-        db.with_transaction(|tx| tx.execute(INIT_SQL, &[]).map(|_| ()))
+        let cols = db
+            .query_rows(COLS_SQL, &[], |r| r.get::<_, String>(0))
             .map_err(|e| map_files_err(&e))?;
-        Ok(Self {
-            db,
-            has_table: true,
+        let bad = cols != ["scope_key", "version", "last_seq", "payload_json"];
+        db.with_transaction(|tx| {
+            if bad {
+                tx.execute("DROP TABLE IF EXISTS projection_checkpoints", &[])?;
+            }
+            tx.execute(INIT_SQL, &[]).map(|_| ())
         })
+        .map_err(|e| map_files_err(&e))?;
+        Ok(Self { db })
     }
 
-    pub fn open_existing(db: GrantedSqlite) -> Result<Self, StoreError> {
-        let has_table = !db
-            .query_rows(HAS_TABLE_SQL, &[], |r| r.get::<_, String>(0))
-            .map_err(|e| map_files_err(&e))?
-            .is_empty();
-        Ok(Self { db, has_table })
+    #[must_use]
+    pub const fn open_existing(db: GrantedSqlite) -> Self {
+        Self { db }
     }
 
-    pub fn read(&self, scope: &ProjectionScope) -> Result<Option<StoredCheckpointRow>, StoreError> {
-        if !self.has_table {
-            return Ok(None);
-        }
-        let rows = self
+    pub fn read(&self, scope: &ProjectionScope) -> Result<Option<String>, StoreError> {
+        let ver = i64::from(PROJECTION_CHECKPOINT_VERSION);
+        let mut r = self
             .db
-            .query_rows(SELECT_SQL, params![scope.key()], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_rows(SELECT_SQL, params![scope.key(), ver], |r| r.get(0))
             .map_err(|e| map_files_err(&e))?;
-        Ok(rows.into_iter().next())
+        Ok(r.pop())
     }
 
     pub fn write(&mut self, cp: &ProjectionCheckpoint) -> Result<(), StoreError> {
         let bad = |e: String| StoreError::Backend { message: e };
         let seq = i64::try_from(cp.head().last_seq).map_err(|e| bad(e.to_string()))?;
         let json = serde_json::to_string(cp).map_err(|e| bad(e.to_string()))?;
-        let (key, ver) = (cp.scope().key(), i64::from(PROJECTION_CHECKPOINT_VERSION));
+        let ver = i64::from(PROJECTION_CHECKPOINT_VERSION);
         self.db
             .with_transaction(|tx| {
-                tx.execute(UPSERT_SQL, params![key, ver, seq, json])
+                tx.execute(UPSERT_SQL, params![cp.scope().key(), ver, seq, json])
                     .map(|_| ())
             })
             .map_err(|e| map_files_err(&e))
@@ -99,20 +93,22 @@ pub fn load_or_update_projection_between(
     seams: Seams<'_>,
     mut on_before_rebuild: impl FnMut(),
 ) -> Result<SeatProjection, ReplayError> {
-    let scope = resolve_scope(trail, target_seat)?;
+    let scope = Reader(trail).scope(target_seat)?;
     let cached = read_cached(files, &scope);
-    if let CacheRead::Hit(json) = &cached
-        && let Some(p) = try_load(
-            (trail, files),
-            (json.as_str(), &scope, target_seat),
-            known_specs,
-            (seams.0, &mut *seams.1),
-        )
-    {
-        return Ok(p);
+    if let CacheRead::Hit(json) = &cached {
+        let ctx = (json.as_str(), &scope, target_seat);
+        if let Some(p) = try_load((trail, files), ctx, known_specs, (seams.0, &mut *seams.1)) {
+            return Ok(p);
+        }
     }
     on_before_rebuild();
-    let (inputs, actual_scope) = read_active_projection_scoped(trail, target_seat)?;
+    let (inputs, actual_scope) = trail.db.with_read_transaction(
+        |e| map_files_err(&e),
+        || {
+            let r = Reader(trail);
+            Ok((r.load(target_seat, |_| {})?, r.scope(target_seat)?))
+        },
+    )?;
     let proj = SeatProjection::from_active_inputs(inputs, known_specs, seams)?;
     if !matches!(cached, CacheRead::Skip) {
         let purge = matches!(cached, CacheRead::Corrupt).then_some(());
@@ -131,23 +127,16 @@ fn try_load(
     if cp.scope() != scope {
         return None;
     }
+    let (all, open) = (cp.case_ids(), cp.open_case_ids());
     let plan = trail
-        .load_projection_delta(cp.head(), scope, &cp.case_ids(), target)
+        .load_projection_delta(cp.head(), scope, (&all, &open), target)
         .ok()?;
     if matches!(plan, DeltaPlan::Rebuild) {
         return None;
     }
-    let sh = cp
-        .referenced_spec_hashes()
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    let rh = cp
-        .referenced_rules_hashes()
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    let specs = read_checkpoint_specs(trail, &sh).ok()?;
+    let sh = to_strs(&cp.referenced_spec_hashes());
+    let rh = to_strs(&cp.referenced_rules_hashes());
+    let specs = Reader(trail).spec_artifacts(sh, Some(())).ok()?;
     let rules = trail.read_rules_artifacts_by_hashes(&rh).ok()?;
     let mut proj = SeatProjection::from_checkpoint(cp, specs, rules, known_specs).ok()?;
     if let DeltaPlan::Apply(delta) = plan {
@@ -157,42 +146,39 @@ fn try_load(
     Some(proj)
 }
 
-fn is_corruption_error(msg: &str) -> bool {
+fn to_strs<T: ToString>(set: &BTreeSet<T>) -> BTreeSet<String> {
+    set.iter().map(ToString::to_string).collect()
+}
+
+fn classify_err(msg: &str) -> CacheRead {
     let m = msg.to_ascii_lowercase();
-    [
-        "not a database",
-        "malformed",
-        "corrupt",
-        "no such column",
-        "has no column",
-    ]
-    .iter()
-    .any(|p| m.contains(p))
+    if ["not a database", "malformed", "corrupt"]
+        .into_iter()
+        .any(|p| m.contains(p))
+    {
+        CacheRead::Corrupt
+    } else if m.contains("no such column") || m.contains("no such table") {
+        CacheRead::Miss
+    } else {
+        CacheRead::Skip
+    }
 }
 
 fn read_cached(files: &FilesPower, scope: &ProjectionScope) -> CacheRead {
-    let err = |m: &str| {
-        if is_corruption_error(m) {
-            CacheRead::Corrupt
-        } else {
-            CacheRead::Skip
-        }
-    };
-    match files.probe_exists(PROJECTION_CACHE_FILE) {
-        Ok(true) => {}
+    let db = match files.probe_exists(PROJECTION_CACHE_FILE) {
+        Ok(true) => match files.open_existing_sqlite(PROJECTION_CACHE_FILE) {
+            Ok(db) => db,
+            Err(FilesError::NotFound { .. }) => return CacheRead::Miss,
+            Err(FilesError::Sqlite { message }) => return classify_err(&message),
+            Err(_) => return CacheRead::Skip,
+        },
         Ok(false) => return CacheRead::Miss,
         Err(_) => return CacheRead::Skip,
-    }
-    let db = match files.open_existing_sqlite(PROJECTION_CACHE_FILE) {
-        Ok(db) => db,
-        Err(FilesError::NotFound { .. }) => return CacheRead::Miss,
-        Err(FilesError::Sqlite { message }) => return err(&message),
-        Err(_) => return CacheRead::Skip,
     };
-    match ProjectionCheckpointStore::open_existing(db).and_then(|s| s.read(scope)) {
-        Ok(Some((v, j))) if v == i64::from(PROJECTION_CHECKPOINT_VERSION) => CacheRead::Hit(j),
-        Ok(_) => CacheRead::Miss,
-        Err(StoreError::Backend { message }) => err(&message),
+    match ProjectionCheckpointStore::open_existing(db).read(scope) {
+        Ok(Some(j)) => CacheRead::Hit(j),
+        Ok(None) => CacheRead::Miss,
+        Err(StoreError::Backend { message }) => classify_err(&message),
         Err(_) => CacheRead::Skip,
     }
 }
@@ -206,9 +192,9 @@ fn write_best_effort(files: &FilesPower, cp: &ProjectionCheckpoint, purge_first:
         ProjectionCheckpointStore::open(db)?.write(cp)
     };
     let corrupt = purge_first.is_some()
-        || matches!(write(), Err(StoreError::Backend { message }) if is_corruption_error(&message));
+        || matches!(write(), Err(StoreError::Backend { message }) if matches!(classify_err(&message), CacheRead::Corrupt));
     if corrupt {
-        for s in SIDECARS {
+        for s in ["", "-wal", "-shm", "-journal"] {
             drop(files.remove_file(&format!("{PROJECTION_CACHE_FILE}{s}")));
         }
         drop(write());

@@ -5,7 +5,7 @@ use rusqlite::{Connection, Error as RusqliteError, OpenFlags, Row, ToSql, Transa
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, ErrorKind, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -596,6 +596,21 @@ impl GrantedSqlite {
     fn hardened(mut conn: Connection) -> Result<Self, FilesError> {
         let reads = harden_connection(&mut conn)?;
         Ok(Self { conn, reads })
+    }
+
+    #[must_use]
+    pub fn file_stamps(&self) -> Option<(String, String)> {
+        let path = self.conn.path().filter(|p| !p.is_empty())?;
+        let (m, w) = (
+            fs::metadata(path).ok()?,
+            fs::metadata(format!("{path}-wal")).ok(),
+        );
+        let (wm, wn, wl) = w.map_or((0, 0, 0), |x| (x.mtime(), x.mtime_nsec(), x.len()));
+        let (mt, mn, ml) = (m.mtime(), m.mtime_nsec(), m.len());
+        Some((
+            format!("{}:{}", m.dev(), m.ino()),
+            format!("{mt}:{mn}:{ml}:{wm}:{wn}:{wl}"),
+        ))
     }
 
     pub fn execute_batch(&self, sql: &str) -> Result<(), FilesError> {

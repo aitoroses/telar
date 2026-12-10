@@ -301,15 +301,14 @@ mod tests {
         );
     }
 
-    fn read_active_cp(state_files: &FilesPower) -> (i64, ProjectionCheckpoint) {
+    fn read_active_cp(state_files: &FilesPower) -> ProjectionCheckpoint {
         let store = ProjectionCheckpointStore::open_existing(
             state_files
                 .open_existing_sqlite(PROJECTION_CACHE_FILE)
                 .unwrap(),
-        )
-        .unwrap();
-        let (ver, raw) = store.read(&ProjectionScope::Active).unwrap().unwrap();
-        (ver, serde_json::from_str(&raw).unwrap())
+        );
+        let raw = store.read(&ProjectionScope::Active).unwrap().unwrap();
+        serde_json::from_str(&raw).unwrap()
     }
 
     #[test]
@@ -368,11 +367,12 @@ mod tests {
         cp: &ProjectionCheckpoint,
         seat: &SeatId,
     ) -> DeltaPlan {
+        let (all, open) = (cp.case_ids(), cp.open_case_ids());
         store
             .load_projection_delta(
                 cp.head(),
                 &ProjectionScope::Active,
-                &cp.case_ids(),
+                (&all, &open),
                 Some(seat.as_str()),
             )
             .unwrap()
@@ -388,6 +388,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    fn clear_cache(state_files: &FilesPower) {
+        for s in ["", "-wal", "-shm", "-journal"] {
+            drop(state_files.remove_file(&format!("{PROJECTION_CACHE_FILE}{s}")));
+        }
     }
 
     #[test]
@@ -406,8 +412,7 @@ mod tests {
                 TimestampMs::new(5_000),
             );
         }
-        let (ver, cp_before) = read_active_cp(&state_files);
-        assert_eq!(ver, i64::from(PROJECTION_CHECKPOINT_VERSION));
+        let cp_before = read_active_cp(&state_files);
         assert!(matches!(
             active_delta(engine.store(), &cp_before, &fx.lead),
             DeltaPlan::UpToDate
@@ -426,15 +431,12 @@ mod tests {
             active_delta(engine.store(), &cp_before, &fx.lead),
             DeltaPlan::Apply(delta) if !delta.entries.is_empty()
         ));
+        let t7 = TimestampMs::new(7_000);
         for seat in [&fx.lead, &fx.owner, &fx.worker, &worker2, &fx.closed_worker] {
-            assert_seat_parity(
-                engine.store(),
-                &state_files,
-                &spec,
-                seat,
-                TimestampMs::new(7_000),
-            );
+            assert_seat_parity(engine.store(), &state_files, &spec, seat, t7);
         }
+        clear_cache(&state_files);
+        assert_seat_parity(engine.store(), &state_files, &spec, &fx.lead, t7);
         assert_trail_has_no_checkpoint_table(&dir);
     }
 
@@ -487,7 +489,7 @@ mod tests {
             .unwrap();
         let state2 = files_power(&dir2.join("state2"));
         assert_seat_parity(engine1.store(), &state2, &spec, &fx1.lead, now);
-        let (_, cp) = read_active_cp(&state2);
+        let cp = read_active_cp(&state2);
         assert!(!cp.case_ids().contains(&unseen));
         open_case(
             &mut engine1,
@@ -496,15 +498,7 @@ mod tests {
             dm(&[("area", json!("beta")), ("after", json!([unseen.as_str()]))]),
         );
         assert!(matches!(
-            engine1
-                .store()
-                .load_projection_delta(
-                    cp.head(),
-                    &ProjectionScope::Active,
-                    &cp.case_ids(),
-                    Some(fx1.lead.as_str()),
-                )
-                .unwrap(),
+            active_delta(engine1.store(), &cp, &fx1.lead),
             DeltaPlan::Rebuild
         ));
         assert_seat_parity(
@@ -516,26 +510,39 @@ mod tests {
         );
     }
 
-    fn seed_single_area(dir: &Path, area: &str) -> (TestEngine, CasesSpec, CaseId, SeatId) {
+    fn seed_same_length_probe(dir: &Path, area: &str) -> (TestEngine, CasesSpec, SeatId) {
         let (mut eng, spec) = open_engine(dir);
-        let case_id = open_case(&mut eng, "parent", None, dm(&[("area", json!(area))]));
         let seat_id = eng
             .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
             .unwrap()
             .seat_id;
-        (eng, spec, case_id, seat_id)
+        open_case(&mut eng, "parent", None, dm(&[("area", json!(area))]));
+        open_case(
+            &mut eng,
+            "parent",
+            None,
+            dm(&[("area", json!("shared-tail"))]),
+        );
+        (eng, spec, seat_id)
+    }
+
+    fn open_ro_trail(dir: &Path) -> SqliteTrailStore {
+        let db = files_power(dir)
+            .open_existing_sqlite("trail.sqlite")
+            .unwrap();
+        SqliteTrailStore::open_existing_granted(db).unwrap()
     }
 
     #[test]
     fn checkpoint_stale_same_length_replacement_trail_rebuilds() {
         let (dir_a, dir_b) = (scratch("cp-same-a").unwrap(), scratch("cp-same-b").unwrap());
         let state = files_power(&dir_a.join("state"));
-        let (eng_a, spec, case_a, seat_a) = seed_single_area(&dir_a, "alpha-one");
-        let (eng_b, _, case_b, seat_b) = seed_single_area(&dir_b, "beta-two");
-        assert_eq!((case_a, &seat_a), (case_b, &seat_b));
+        let (eng_a, spec, seat_a) = seed_same_length_probe(&dir_a, "alpha-one");
+        let (eng_b, _, seat_b) = seed_same_length_probe(&dir_b, "beta-two");
+        assert_eq!(seat_a, seat_b);
         let now = TimestampMs::new(3_000);
         assert_seat_parity(eng_a.store(), &state, &spec, &seat_a, now);
-        let (_, cp_a) = read_active_cp(&state);
+        let cp_a = read_active_cp(&state);
         let head_b = eng_b.store().read_active_projection(None).unwrap().head;
         assert_eq!(cp_a.head().last_seq, head_b.last_seq);
         assert_eq!(
@@ -550,21 +557,107 @@ mod tests {
             cp_a.head().anchor_hash.as_ref().map(Sha256Hex::as_str),
             head_b.anchor_hash.as_deref()
         );
-        let plan = eng_b
-            .store()
-            .load_projection_delta(
-                cp_a.head(),
-                &ProjectionScope::Active,
-                &cp_a.case_ids(),
-                Some(seat_b.as_str()),
-            )
-            .unwrap();
-        assert!(matches!(plan, DeltaPlan::Rebuild));
+        assert!(matches!(
+            active_delta(eng_b.store(), &cp_a, &seat_b),
+            DeltaPlan::Rebuild
+        ));
         assert_seat_parity(eng_b.store(), &state, &spec, &seat_b, now);
-        let (_, cp_b) = read_active_cp(&state);
-        assert_eq!(
-            cp_b.head().anchor_hash.as_ref().map(Sha256Hex::as_str),
-            head_b.anchor_hash.as_deref()
+        drop((eng_a, eng_b));
+        let in_place = files_power(&dir_a.join("state-inplace"));
+        assert_seat_parity(&open_ro_trail(&dir_a), &in_place, &spec, &seat_a, now);
+        fs::copy(dir_b.join("trail.sqlite"), dir_a.join("trail.sqlite")).unwrap();
+        assert_seat_parity(&open_ro_trail(&dir_a), &in_place, &spec, &seat_a, now);
+    }
+
+    #[test]
+    fn checkpoint_delta_rebuilds_on_summary_child_promotion() {
+        let dir = scratch("cp-summary-promo").unwrap();
+        let state_files = files_power(&dir.join("state"));
+        let (mut engine, spec) = open_engine(&dir);
+        let lead = engine
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+        let parent = open_case(&mut engine, "parent", None, dm(&[("area", json!("alpha"))]));
+        let child = open_case(
+            &mut engine,
+            "child",
+            Some(parent),
+            dm(&[("label", json!("c1"))]),
+        );
+        engine
+            .send_message(SendMessageRequest {
+                case_id: child.clone(),
+                seat_id: lead.clone(),
+                to_role: RoleName::new("worker").unwrap(),
+                message_kind: MessageKindName::new("ping").unwrap(),
+                payload: dm(&[("text", json!("deliver-on-bind"))]),
+            })
+            .unwrap();
+        engine.cancel_case(&child, String::from("done")).unwrap();
+        let now = TimestampMs::new(4_000);
+        assert_seat_parity(engine.store(), &state_files, &spec, &lead, now);
+        let cp = read_active_cp(&state_files);
+        assert!(cp.case_ids().contains(&child) && !cp.open_case_ids().contains(&child));
+        let worker = bind_worker(&mut engine, child);
+        assert!(matches!(
+            active_delta(engine.store(), &cp, &worker),
+            DeltaPlan::Rebuild
+        ));
+        assert_seat_parity(engine.store(), &state_files, &spec, &worker, now);
+        let (vals, mut evals) = (validators(), evaluators());
+        let proj = load_or_update_projection(
+            engine.store(),
+            &state_files,
+            Some(worker.as_str()),
+            slice::from_ref(&spec),
+            (&vals, &mut evals),
+        )
+        .unwrap();
+        assert!(
+            show_json(&proj.build_world((&vals, &mut evals)), &worker, now)
+                .contains("deliver-on-bind")
+        );
+    }
+
+    #[test]
+    fn checkpoint_delta_rebuilds_on_closed_seat_parent_step() {
+        let dir = scratch("cp-closed-ancestor").unwrap();
+        let state_files = files_power(&dir.join("state"));
+        let (mut engine, spec) = open_engine(&dir);
+        let lead = engine
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+        let parent = open_case(&mut engine, "parent", None, dm(&[("area", json!("alpha"))]));
+        let child = open_case(
+            &mut engine,
+            "child",
+            Some(parent.clone()),
+            dm(&[("label", json!("c2"))]),
+        );
+        let closed_w = bind_worker(&mut engine, child.clone());
+        engine.cancel_case(&child, String::from("done")).unwrap();
+        engine.close_seat(&closed_w).unwrap();
+        assert_seat_parity(
+            engine.store(),
+            &state_files,
+            &spec,
+            &closed_w,
+            TimestampMs::new(4_000),
+        );
+        answer(
+            &mut engine,
+            &parent,
+            &lead,
+            &dm(&[("_tag", json!("Advance"))]),
+        );
+        assert_seat_parity(
+            engine.store(),
+            &state_files,
+            &spec,
+            &closed_w,
+            TimestampMs::new(5_000),
         );
     }
 
@@ -584,17 +677,14 @@ mod tests {
         )
         .unwrap();
         assert_seat_parity(engine.store(), &state_files, &spec, &fx.lead, now);
-        let (ver, _) = read_active_cp(&state_files);
-        assert_eq!(ver, i64::from(PROJECTION_CHECKPOINT_VERSION));
-        let conn = Connection::open(state_dir.join(PROJECTION_CACHE_FILE)).unwrap();
-        conn.execute(
-            "UPDATE projection_checkpoints SET payload_json = ?1 WHERE scope_key = 'active'",
-            params!["{truncated"],
-        )
-        .unwrap();
-        drop(conn);
+        let healed = read_active_cp(&state_files);
+        assert_eq!(
+            serde_json::to_value(&healed).unwrap()["version"],
+            json!(PROJECTION_CHECKPOINT_VERSION)
+        );
+        set_active_payload(&state_dir, "{truncated");
         assert_seat_parity(engine.store(), &state_files, &spec, &fx.lead, now);
-        let (_, repaired) = read_active_cp(&state_files);
+        let repaired = read_active_cp(&state_files);
         assert_eq!(
             serde_json::to_value(&repaired).unwrap()["version"],
             json!(PROJECTION_CHECKPOINT_VERSION)
@@ -643,8 +733,12 @@ mod tests {
         .unwrap();
         drop(conn);
         assert_seat_parity(engine.store(), &state_files, &spec, &fx.lead, now);
-        let (ver, _) = read_active_cp(&state_files);
-        assert_eq!(ver, i64::from(PROJECTION_CHECKPOINT_VERSION));
+        assert_eq!(fs::metadata(&cache_path).unwrap().ino(), ino);
+        let repaired = read_active_cp(&state_files);
+        assert_eq!(
+            serde_json::to_value(&repaired).unwrap()["version"],
+            json!(PROJECTION_CHECKPOINT_VERSION)
+        );
     }
 
     fn set_active_payload(state_dir: &Path, payload: &str) {
@@ -696,7 +790,7 @@ mod tests {
         let db = state_files
             .open_existing_sqlite(PROJECTION_CACHE_FILE)
             .unwrap();
-        let store = ProjectionCheckpointStore::open_existing(db).unwrap();
+        let store = ProjectionCheckpointStore::open_existing(db);
         assert!(
             store
                 .read(&ProjectionScope::ClosedSeat(wid))
@@ -704,7 +798,7 @@ mod tests {
                 .is_some()
         );
         assert_eq!(
-            store.read(&ProjectionScope::Active).unwrap().unwrap().1,
+            store.read(&ProjectionScope::Active).unwrap().unwrap(),
             "{bad"
         );
         assert_seat_parity(engine.store(), &state_files, &spec, &fx.lead, now);
@@ -727,19 +821,12 @@ mod tests {
         .unwrap();
         drop(conn);
         assert_seat_parity(engine.store(), &state_files, &spec, &fx.lead, now);
-        let (ver, cp) = read_active_cp(&state_files);
-        assert_eq!(ver, i64::from(PROJECTION_CHECKPOINT_VERSION));
+        let cp = read_active_cp(&state_files);
         let mut val = serde_json::to_value(&cp).unwrap();
         val["version"] = json!(99);
-        let conn = Connection::open(state_dir.join(PROJECTION_CACHE_FILE)).unwrap();
-        conn.execute(
-            "UPDATE projection_checkpoints SET payload_json = ?1 WHERE scope_key = 'active'",
-            params![val.to_string()],
-        )
-        .unwrap();
-        drop(conn);
+        set_active_payload(&state_dir, &val.to_string());
         assert_seat_parity(engine.store(), &state_files, &spec, &fx.lead, now);
-        let (_, rewritten) = read_active_cp(&state_files);
+        let rewritten = read_active_cp(&state_files);
         assert_eq!(
             serde_json::to_value(&rewritten).unwrap()["version"],
             json!(PROJECTION_CHECKPOINT_VERSION)

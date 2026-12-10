@@ -354,12 +354,7 @@ mod tests {
         }
 
         let bad = ActiveProjectionInputs {
-            head: ActiveProjectionHead {
-                first_fact_id: None,
-                last_seq: 0,
-                last_fact_id: None,
-                anchor_hash: None,
-            },
+            head: ActiveProjectionHead::default(),
             entries: Vec::new(),
             spec_artifacts: vec![StoredSpecArtifact {
                 cases_hash: String::from("not-a-hash"),

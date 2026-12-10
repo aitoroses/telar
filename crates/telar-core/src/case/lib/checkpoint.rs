@@ -1,7 +1,7 @@
 use super::adoption::AdoptedVersion;
 use super::projection::{ProjectionHead, SeatProjection, valid_head};
 use super::replay::load_stored_spec_artifacts;
-use super::{CaseRecord, PendingAction, ReplayError, SourceRecord, WorldReducer};
+use super::{CasePhase, CaseRecord, PendingAction, ReplayError, SourceRecord, WorldReducer};
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, CheckId, DataMap, FactId, NonEmptyString, RoleName, RulesHash,
     RulesSpec, SlotLimit, SlotName,
@@ -60,6 +60,15 @@ impl ProjectionCheckpoint {
         self.cases.keys().cloned().collect()
     }
     #[must_use]
+    pub fn open_case_ids(&self) -> BTreeSet<CaseId> {
+        let open = |p: CasePhase| matches!(p, CasePhase::Open | CasePhase::FinalPendingEffects);
+        self.cases
+            .iter()
+            .filter(|(_, r)| open(r.snapshot.phase))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+    #[must_use]
     pub fn referenced_spec_hashes(&self) -> BTreeSet<CasesHash> {
         let mut out: BTreeSet<CasesHash> = self.adoption.iter().map(|a| a.cases.clone()).collect();
         out.extend(
@@ -78,9 +87,9 @@ impl ProjectionCheckpoint {
     }
 }
 
-fn bad_cp(reason: &str) -> ReplayError {
+fn bad_cp(r: &str) -> ReplayError {
     ReplayError::InvalidCheckpoint {
-        reason: reason.to_owned(),
+        reason: r.to_owned(),
     }
 }
 
@@ -110,7 +119,7 @@ pub(super) fn restore_checkpoint(
     spec_artifacts: Vec<StoredSpecArtifact>,
     rules_artifacts: Vec<StoredRulesArtifact>,
     known_specs: &[CasesSpec],
-) -> Result<(WorldReducer, ProjectionHead), ReplayError> {
+) -> Result<SeatProjection, ReplayError> {
     if cp.version != PROJECTION_CHECKPOINT_VERSION
         || !valid_head(&cp.head)
         || cp.state_seq != cp.head.last_seq
@@ -123,10 +132,10 @@ pub(super) fn restore_checkpoint(
     load_stored_spec_artifacts(&mut red, spec_artifacts, known_specs)?;
     validate_records(&red.artifacts, &cp)?;
     if let Some(a) = cp.adoption {
-        if !red.artifacts.contains_key(&a.cases) {
-            return Err(bad_cp("missing adopted spec"));
-        }
-        red.record_adoption(a);
+        red.artifacts
+            .contains_key(&a.cases)
+            .then(|| red.record_adoption(a))
+            .ok_or_else(|| bad_cp("missing adopted spec"))?;
     }
     let ids: Vec<CaseId> = cp.cases.keys().cloned().collect();
     red.table.cases = cp.cases;
@@ -139,7 +148,10 @@ pub(super) fn restore_checkpoint(
     for cid in &ids {
         red.table.sync_open_acks(cid);
     }
-    Ok((red, cp.head))
+    Ok(SeatProjection {
+        reducer: red,
+        head: cp.head,
+    })
 }
 
 fn validate_records(
@@ -148,18 +160,13 @@ fn validate_records(
 ) -> Result<(), ReplayError> {
     for (cid, rec) in &cp.cases {
         let s = &rec.snapshot;
-        let spec = artifacts
-            .get(s.spec_version())
-            .ok_or_else(|| bad_cp("missing spec"))?;
-        let proto = spec
-            .protocols()
-            .get(s.protocol())
-            .ok_or_else(|| bad_cp("unknown protocol"))?;
-        if s.id() != cid
-            || !s.visit_int().is_positive()
-            || !proto.states.contains(s.state())
-            || s.for_role().is_some_and(|r| !spec.roles().contains_key(r))
-        {
+        let ok = artifacts.get(s.spec_version()).is_some_and(|spec| {
+            spec.protocols()
+                .get(s.protocol())
+                .is_some_and(|p| p.states.contains(s.state()))
+                && s.for_role().is_none_or(|r| spec.roles().contains_key(r))
+        });
+        if !ok || s.id() != cid || !s.visit_int().is_positive() {
             return Err(bad_cp("invalid case record"));
         }
     }
@@ -176,7 +183,7 @@ pub(super) mod entries_serde {
         m: &BTreeMap<K, V>,
         s: S,
     ) -> Result<S::Ok, S::Error> {
-        m.iter().collect::<Vec<_>>().serialize(s)
+        s.collect_seq(m)
     }
     pub(in crate::case) fn deserialize<'de, K, V, D>(d: D) -> DeResult<'de, K, V, D>
     where
@@ -192,32 +199,25 @@ pub(super) mod wait_targets_serde {
     use super::{CaseId, CheckId, DataMap, Deserializer, Serialize, Serializer, WaitTarget};
     use serde::Deserialize;
     #[derive(Serialize, Deserialize)]
+    #[serde(remote = "WaitTarget")]
     enum Wire {
-        Case(CaseId),
-        Check(CheckId, DataMap),
+        Case { case_id: CaseId },
+        Check { check: CheckId, args: DataMap },
     }
+    #[derive(Serialize, Deserialize)]
+    struct Item(#[serde(with = "Wire")] WaitTarget);
     pub(in crate::case) fn serialize<S: Serializer>(
-        items: &[WaitTarget],
+        v: &[WaitTarget],
         s: S,
     ) -> Result<S::Ok, S::Error> {
-        items
-            .iter()
-            .map(|t| match t {
-                WaitTarget::Case { case_id } => Wire::Case(case_id.clone()),
-                WaitTarget::Check { check, args } => Wire::Check(check.clone(), args.clone()),
-            })
-            .collect::<Vec<_>>()
-            .serialize(s)
+        s.collect_seq(v.iter().cloned().map(Item))
     }
     pub(in crate::case) fn deserialize<'de, D: Deserializer<'de>>(
         d: D,
     ) -> Result<Vec<WaitTarget>, D::Error> {
-        Ok(Vec::<Wire>::deserialize(d)?
+        Ok(Vec::<Item>::deserialize(d)?
             .into_iter()
-            .map(|w| match w {
-                Wire::Case(case_id) => WaitTarget::Case { case_id },
-                Wire::Check(check, args) => WaitTarget::Check { check, args },
-            })
+            .map(|i| i.0)
             .collect())
     }
 }
