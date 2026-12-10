@@ -207,6 +207,7 @@ pub(super) fn observe_in_installation(
         code: e.code().to_owned(),
         message: e.to_string(),
         fix: e.fix(),
+        consecutive_failures: 0,
     })?;
     let reply = world
         .exchange("observer:observe", request)
@@ -217,6 +218,7 @@ pub(super) fn observe_in_installation(
         fix: String::from(
             "Return { ok: true | false | null, evidence? } or { ok: null, unobservable: \"<why>\" } with canonical UTC evidence.at (YYYY-MM-DDTHH:MM:SS.sssZ) and use evidence.durationMs (observers).",
         ),
+        consecutive_failures: 0,
     })
 }
 
@@ -238,5 +240,6 @@ fn world_error(message: &str) -> ErrorRecord {
         fix: field("fix").unwrap_or_else(|| {
             String::from("Fix the installation's observer and run telar check.")
         }),
+        consecutive_failures: 0,
     }
 }

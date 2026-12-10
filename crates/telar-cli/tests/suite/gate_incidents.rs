@@ -90,11 +90,26 @@ mod tests {
             String::from_utf8(out.get_output().stdout.clone()).unwrap()
         }
 
+        fn case_json(&self, cid: &str) -> Value {
+            let out = self.telar().args(["case", cid, "--json"]).assert().code(0);
+            serde_json::from_slice(&out.get_output().stdout).unwrap()
+        }
+
         fn seat_show_json(&self, seat: &str) -> Value {
             let out = self
                 .telar()
                 .env("TELAR_SEAT", format!("acme/{seat}"))
                 .args(["show", "--json"])
+                .assert()
+                .code(0);
+            serde_json::from_slice(&out.get_output().stdout).unwrap()
+        }
+
+        fn seat_show_full_json(&self, seat: &str) -> Value {
+            let out = self
+                .telar()
+                .env("TELAR_SEAT", format!("acme/{seat}"))
+                .args(["show", "--full", "--json"])
                 .assert()
                 .code(0);
             serde_json::from_slice(&out.get_output().stdout).unwrap()
@@ -108,6 +123,14 @@ mod tests {
                 .assert()
                 .code(0);
             String::from_utf8(out.get_output().stdout.clone()).unwrap()
+        }
+
+        fn read_seat_message(&self, seat: &str, msg_id: &str) {
+            self.telar()
+                .env("TELAR_SEAT", format!("acme/{seat}"))
+                .args(["read", msg_id])
+                .assert()
+                .code(0);
         }
 
         fn wakes(&self) -> String {
@@ -289,30 +312,98 @@ mod tests {
         );
     }
 
+    fn coded_observer_js() -> &'static str {
+        concat!(
+            "({ args }, p) => {\n",
+            "  const out = p.process({ executable: \"__CHECK__\", args: [], stdin: String(args[\"target\"]) });\n",
+            "  if (out.exitCode !== 0) {\n",
+            "    const raw = out.stderr.trim();\n",
+            "    const sep = raw.indexOf(\":\");\n",
+            "    const code = sep > 0 ? raw.slice(0, sep) : \"CHECK_ERROR\";\n",
+            "    const msg = sep > 0 ? raw.slice(sep + 1).trim() : (raw || \"observer exited non-zero\");\n",
+            "    throw new ObserverError(code, msg);\n",
+            "  }\n",
+            "  return JSON.parse(out.stdout);\n",
+            "}",
+        )
+    }
+
+    fn assert_incident_2_pass1_and_pass2(w: &GateWorld) {
+        let pass1 = w.host_once();
+        assert!(!pass1.contains("STUCK_NOTICE"), "{pass1}");
+        assert!(!w.wakes().contains("wake:operator"), "{}", w.wakes());
+        let status1 = w.status_json();
+        assert_eq!(status1["stuck"], json!([]), "{status1}");
+        assert!(
+            status1["waiting"][0]["missing"]
+                .as_str()
+                .unwrap()
+                .contains("(retrying after PROCESS_ERROR)"),
+            "{status1}"
+        );
+        let case1 = w.case_text("c-000001");
+        assert!(
+            case1.contains("(retrying after PROCESS_ERROR)") && !case1.contains("[gate broken]"),
+            "{case1}"
+        );
+
+        let pass2 = w.host_once();
+        assert!(
+            pass2.contains("STUCK_NOTICE target=role:operator"),
+            "{pass2}"
+        );
+        assert_eq!(w.wakes().lines().count(), 1, "{}", w.wakes());
+        assert_operator_received_notice(w, "c-000001", "ci.pr-title", "PROCESS_ERROR");
+        let case_out = w.case_text("c-000001");
+        assert!(
+            case_out.contains("stuck [gate broken]: gate broken (ci.pr-title")
+                && case_out.contains("PROCESS_ERROR"),
+            "{case_out}"
+        );
+    }
+
     #[test]
     fn incident_2_pr_title_startup_failure_hands_off_to_named_seat() {
         let w = GateWorld::new("inc2-startup");
         w.set_check_script(
-            "#!/bin/sh\ncat >/dev/null\necho 'pr-title.yml startup_failure: workflow never started' >&2\nexit 1\n",
+            "#!/bin/sh\ncat >/dev/null\necho 'PROCESS_ERROR: pr-title.yml startup_failure: workflow never started' >&2\nexit 1\n",
         );
-        setup_gate_case(&w, "ci.pr-title", script_observer_js(), &["pr-502"]);
+        setup_gate_case(&w, "ci.pr-title", coded_observer_js(), &["pr-502"]);
 
-        let stderr = w.host_once();
+        assert_incident_2_pass1_and_pass2(&w);
+        let msg_id = w.seat_show_json("s-000001")["unread"][0]["message"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        w.read_seat_message("s-000001", &msg_id);
+
+        w.set_check_script(
+            "#!/bin/sh\ncat >/dev/null\necho 'NETWORK_ERROR: upstream reset during startup check' >&2\nexit 1\n",
+        );
+        let pass3 = w.host_once();
+        assert!(!pass3.contains("STUCK_NOTICE"), "{pass3}");
+        assert_eq!(w.wakes().lines().count(), 1, "{}", w.wakes());
+        assert_eq!(w.seat_show_json("s-000001")["unread"], json!([]));
+        let case3 = w.case_text("c-000001");
         assert!(
-            stderr.contains("STUCK_NOTICE target=role:operator"),
-            "{stderr}"
+            case3.contains("stuck [gate broken]: gate broken (ci.pr-title")
+                && case3.contains("NETWORK_ERROR"),
+            "{case3}"
         );
         assert!(
-            w.wakes().contains("wake:operator:s-000001"),
+            w.stuck_notices_raw().contains("NETWORK_ERROR"),
             "{}",
-            w.wakes()
+            w.stuck_notices_raw()
         );
-        assert_operator_received_notice(&w, "c-000001", "ci.pr-title", "CHECK_ERROR");
-        let case_out = w.case_text("c-000001");
+
+        w.set_check_script("#!/bin/sh\ncat >/dev/null\nprintf '{\"ok\":null}'\n");
+        w.host_once();
         assert!(
-            case_out.contains("stuck [gate broken]: gate broken (ci.pr-title"),
-            "{case_out}"
+            !w.stuck_notices_raw().contains("gate:c-000001"),
+            "{}",
+            w.stuck_notices_raw()
         );
+        assert_eq!(w.status_json()["stuck"], json!([]));
     }
 
     #[test]
@@ -328,10 +419,29 @@ mod tests {
             &["slow-pr", "pending-pr"],
         );
 
-        let stderr = w.host_once();
+        let pass1 = w.host_once();
+        assert!(!pass1.contains("STUCK_NOTICE"), "{pass1}");
+        let status1 = w.status_json();
+        assert_eq!(status1["stuck"], json!([]), "{status1}");
+        assert_eq!(status1["waiting"].as_array().unwrap().len(), 2, "{status1}");
+        let c1_wait = status1["waiting"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["case"] == json!("c-000001"))
+            .unwrap();
         assert!(
-            stderr.contains("STUCK_NOTICE target=role:operator"),
-            "{stderr}"
+            c1_wait["missing"]
+                .as_str()
+                .unwrap()
+                .contains("(retrying after CHECK_ERROR)"),
+            "{status1}"
+        );
+
+        let pass2 = w.host_once();
+        assert!(
+            pass2.contains("STUCK_NOTICE target=role:operator"),
+            "{pass2}"
         );
         assert!(
             w.wakes().contains("wake:operator:s-000001"),
@@ -353,10 +463,27 @@ mod tests {
         let obs = "() => { throw new ObserverError(\"GITHUB_AUTH_MISSING\", \"GitHub API returned 403 with no credential\"); }";
         setup_gate_case(&w, "result.prod-size", obs, &["pr-505"]);
 
-        let stderr = w.host_once();
+        let pass1 = w.host_once();
+        assert!(!pass1.contains("STUCK_NOTICE"), "{pass1}");
+        let status1 = w.status_json();
+        assert_eq!(
+            status1["instances"][0]["checkErrors"][0]["code"],
+            json!("GITHUB_AUTH_MISSING"),
+            "{status1}"
+        );
+        assert_eq!(status1["stuck"], json!([]), "{status1}");
         assert!(
-            stderr.contains("STUCK_NOTICE target=role:operator"),
-            "{stderr}"
+            status1["waiting"][0]["missing"]
+                .as_str()
+                .unwrap()
+                .contains("(retrying after GITHUB_AUTH_MISSING)"),
+            "{status1}"
+        );
+
+        let pass2 = w.host_once();
+        assert!(
+            pass2.contains("STUCK_NOTICE target=role:operator"),
+            "{pass2}"
         );
         assert!(
             w.wakes().contains("wake:operator:s-000001"),
@@ -513,6 +640,18 @@ mod tests {
         fs::write(w.dir.join("telar.config.ts"), cfg).unwrap();
         w.telar().arg("check").assert().code(0);
 
+        let pass1 = w.host_once();
+        assert!(!pass1.contains("STUCK_NOTICE"), "{pass1}");
+        let status1 = w.status_json();
+        assert_eq!(status1["stuck"], json!([]), "{status1}");
+        assert!(
+            status1["waiting"][0]["missing"]
+                .as_str()
+                .unwrap()
+                .contains("(retrying after CHECK_ERROR)"),
+            "{status1}"
+        );
+
         let stderr = w.host_once();
         assert!(
             stderr.contains("STUCK_NOTICE target=role:operator") && stderr.contains("c-000001"),
@@ -534,6 +673,16 @@ mod tests {
         assert_eq!(stuck_ids, vec!["c-000001"], "{status}");
     }
 
+    fn assert_conjunctive_cases_broken(w: &GateWorld) {
+        let all_cases = w.cases_json(&[]);
+        let stuck_cases = w.cases_json(&["--stuck"]);
+        for doc in [&all_cases, &stuck_cases] {
+            assert_eq!(doc["rows"][0]["waitingOn"], json!(["operator"]), "{doc}");
+            assert_eq!(doc["rows"][0]["gateBroken"], json!(true), "{doc}");
+        }
+        assert!(w.cases_stuck_text().contains("[gate broken]"));
+    }
+
     #[test]
     fn broken_gate_hands_off_on_mixed_pending_and_broken_conjunctive_step_and_clean_cases_json() {
         let w = GateWorld::new("gate-conjunctive");
@@ -551,36 +700,22 @@ mod tests {
         fs::write(w.dir.join("telar.config.ts"), cfg).unwrap();
         w.telar().arg("check").assert().code(0);
 
+        let pass1 = w.host_once();
+        assert!(!pass1.contains("STUCK_NOTICE"), "{pass1}");
+        assert!(
+            w.cases_json(&[])["rows"][0].get("gateBroken").is_none(),
+            "{}",
+            w.cases_json(&[])
+        );
+        assert_eq!(w.cases_json(&["--stuck"])["rows"], json!([]));
+
         let stderr = w.host_once();
         assert!(
             stderr.contains("STUCK_NOTICE target=role:operator") && stderr.contains("c-000001"),
             "{stderr}"
         );
         assert_operator_received_notice(&w, "c-000001", "gate.broken", "CHECK_ERROR");
-
-        let all_cases = w.cases_json(&[]);
-        let stuck_cases = w.cases_json(&["--stuck"]);
-        assert_eq!(
-            all_cases["rows"][0]["waitingOn"],
-            json!(["operator"]),
-            "{all_cases}"
-        );
-        assert_eq!(
-            all_cases["rows"][0]["gateBroken"],
-            json!(true),
-            "{all_cases}"
-        );
-        assert_eq!(
-            stuck_cases["rows"][0]["waitingOn"],
-            json!(["operator"]),
-            "{stuck_cases}"
-        );
-        assert_eq!(
-            stuck_cases["rows"][0]["gateBroken"],
-            json!(true),
-            "{stuck_cases}"
-        );
-        assert!(w.cases_stuck_text().contains("[gate broken]"));
+        assert_conjunctive_cases_broken(&w);
     }
 
     #[test]
@@ -594,9 +729,23 @@ mod tests {
         );
         setup_gate_case(&w, "gate.secret", &obs, &["err", "unobs"]);
 
+        let pass1 = w.host_once();
+        assert!(
+            pass1.contains("STUCK_NOTICE target=role:operator") && pass1.contains("c-000002"),
+            "{pass1}"
+        );
+        assert!(!pass1.contains("cases=c-000001"), "{pass1}");
+        let pass1_case = w.case_text("c-000001");
+        assert!(
+            pass1_case.contains("(retrying after OBSERVER_ERROR)")
+                && !pass1_case.contains(code_sentinel)
+                && !pass1_case.contains(err_sentinel),
+            "{pass1_case}"
+        );
+
         let stderr = w.host_once();
         assert!(
-            stderr.contains("STUCK_NOTICE target=role:operator"),
+            stderr.contains("STUCK_NOTICE target=role:operator") && stderr.contains("c-000001"),
             "{stderr}"
         );
         let payloads = w.trail_payloads();
@@ -605,6 +754,7 @@ mod tests {
         let err_file =
             fs::read_to_string(w.xdg[2].join("telar/acme/check-errors.json")).unwrap_or_default();
         for (label, text) in [
+            ("pass1-stderr", pass1.as_str()),
             ("stderr", stderr.as_str()),
             ("trail", payloads.as_str()),
             ("stuck-notices", stored.as_str()),
@@ -686,6 +836,10 @@ mod tests {
         fs::write(w.dir.join("telar.config.ts"), cfg).unwrap();
         w.telar().arg("check").assert().code(0);
 
+        let pass1 = w.host_once();
+        assert!(!pass1.contains("STUCK_NOTICE"), "{pass1}");
+        assert_eq!(w.status_json()["stuck"], json!([]));
+
         let stderr = w.host_once();
         assert!(
             stderr.contains("STUCK_NOTICE target=role:gate")
@@ -754,5 +908,200 @@ mod tests {
             show_text.contains("child missing upstream ref"),
             "{show_text}"
         );
+    }
+
+    fn build_release_published_installation(
+        runner_bin: &Path,
+        check_bin: &Path,
+        block_bin: &Path,
+    ) -> String {
+        let bin = runner_bin.display();
+        let chk = check_bin.display();
+        let blk = block_bin.display();
+        format!(
+            concat!(
+                "import {{ answer, check, contract, defineClass, defineInstallation, defineObserver, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema }} from \"telar/spec\";\n",
+                "const operator = role(\"operator\", {{ view: \"all\" }});\n",
+                "const ops = defineClass(\"ops\", {{ authorized: [operator] }});\n",
+                "const empty = contract(\"empty\", {{}});\n",
+                "const relIn = contract(\"rel-in\", {{ version: t.string({{ nonEmpty: true }}) }});\n",
+                "const anySchema: StandardSchema<Record<string, unknown>> = {{ \"~standard\": {{ version: 1, vendor: \"acme\", validate: (v) => ({{ value: (v ?? {{}}) as Record<string, unknown> }}) }} }};\n",
+                "const relObs = defineObserver({{ id: \"acme/observe/release/1\", params: anySchema, observe: ({{ args }}, p) => {{\n",
+                "  const out = p.process({{ executable: \"{chk}\", args: [], stdin: String(args[\"version\"]) }});\n",
+                "  if (out.stdout.trim() === \"block\") {{\n",
+                "    p.process({{ executable: \"{blk}\", args: [], timeoutMs: 120 }});\n",
+                "  }}\n",
+                "  return JSON.parse(out.stdout);\n",
+                "}} }});\n",
+                "const runner = defineRunner({{ id: \"acme/runner/stub/1\", options: anySchema,\n",
+                "  wake: (req, p) => ({{ ref: p.process({{ executable: \"{bin}\", args: [\"wake\", req.seat.seat, req.seat.role] }}).stdout.trim(), state: \"idle\" }}),\n",
+                "  poll: (req, p) => {{ p.process({{ executable: \"{bin}\", args: [\"poll\", req.ref, \"poll\"] }}); return {{ ref: req.ref, state: \"idle\" }}; }},\n",
+                "  end: (_req, _p) => {{}},\n",
+                "}});\n",
+                "const published = check(\"release.published\", {{ input: relIn, observe: {{ observer: \"acme/observe/release/1\", params: {{}} }} }});\n",
+                "const data = fields({{ version: t.string({{ nonEmpty: true }}) }});\n",
+                "const release = protocol(\"release\", {{ data, states: [\"waiting\", \"done\"], start: \"waiting\", final: [\"done\"], steps: [\n",
+                "  step(\"finish\", {{ from: \"waiting\", to: \"done\", needs: [published({{ version: data.version }})] }}),\n",
+                "  step(\"cancel\", {{ from: \"waiting\", to: \"done\", optional: true, needs: [answer(operator, empty)] }}),\n",
+                "] }});\n",
+                "export const acme = defineInstallation({{ name: \"acme\", observers: [relObs], runners: [runner], capabilities: [\"process\"],\n",
+                "  spec: ({{ name }}: {{ readonly name: string }}) => installation({{ name, roles: [operator], classes: [ops], root: release, protocols: [release],\n",
+                "    roster: {{ seating: {{}}, bindings: {{ operator: {{ by: \"all\" }} }}, caps: {{}}, grants: {{ acme: {{ process: [{{ executable: \"{bin}\", argsPrefix: [] }}, {{ executable: \"{chk}\", args: [] }}, {{ executable: \"{blk}\", args: [] }}] }} }} }} }}) }});\n",
+                "export const {{ declare, call }} = acme;\n",
+            ),
+            bin = bin,
+            chk = chk,
+            blk = blk,
+        )
+    }
+
+    fn assert_transient_timeout_status_and_case(w: &GateWorld) {
+        let status = w.status_json();
+        assert_eq!(status["stuck"], json!([]), "{status}");
+        let errs = status["instances"][0]["checkErrors"].as_array().unwrap();
+        assert_eq!(errs.len(), 2, "{status}");
+        assert!(
+            errs.iter().all(|e| e["code"] == json!("OBSERVER_ERROR")
+                && e["message"].as_str().unwrap().contains("timed out")),
+            "{status}"
+        );
+        for item in status["waiting"].as_array().unwrap() {
+            assert!(
+                item["missing"]
+                    .as_str()
+                    .unwrap()
+                    .contains("(retrying after OBSERVER_ERROR)"),
+                "{status}"
+            );
+        }
+        let status_text = w.status_text();
+        assert!(
+            status_text.contains("check error")
+                && status_text.contains("(retrying after OBSERVER_ERROR)")
+                && !status_text.contains("[gate broken]"),
+            "{status_text}"
+        );
+        let case1 = w.case_json("c-000001");
+        assert_eq!(case1["status"]["kind"], json!("waiting"), "{case1}");
+        assert!(
+            case1["status"]["missing"]
+                .as_str()
+                .unwrap()
+                .contains("(retrying after OBSERVER_ERROR)"),
+            "{case1}"
+        );
+    }
+
+    fn assert_transient_timeout_show_and_cases(w: &GateWorld) {
+        for show in [
+            w.seat_show_json("s-000001"),
+            w.seat_show_full_json("s-000001"),
+        ] {
+            assert_eq!(show["unread"], json!([]), "{show}");
+            assert_eq!(show["waiting"].as_array().unwrap().len(), 2, "{show}");
+            for row in show["waiting"].as_array().unwrap() {
+                assert!(row.get("stuck").is_none(), "{show}");
+                assert!(
+                    row["missing"]
+                        .as_str()
+                        .unwrap()
+                        .contains("(retrying after OBSERVER_ERROR)"),
+                    "{show}"
+                );
+            }
+        }
+        let all_cases = w.cases_json(&[]);
+        assert!(
+            all_cases["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r.get("gateBroken").is_none()),
+            "{all_cases}"
+        );
+        assert_eq!(w.cases_json(&["--stuck"])["rows"], json!([]));
+    }
+
+    fn assert_transient_timeout_views(w: &GateWorld) {
+        assert_transient_timeout_status_and_case(w);
+        assert_transient_timeout_show_and_cases(w);
+    }
+
+    fn setup_release_timeout_world() -> GateWorld {
+        let w = GateWorld::new("gate-release-timeout");
+        let runner = write_runner_helper(&w);
+        let block_bin = w.bin.join("block-io");
+        let fifo = w.dir.join("block.fifo");
+        write_exec(
+            &block_bin,
+            &format!(
+                "#!/bin/sh\nfifo=\"{}\"\n[ -p \"$fifo\" ] || mkfifo \"$fifo\"\nread _ < \"$fifo\"\n",
+                fifo.display()
+            ),
+        );
+        fs::write(
+            w.dir.join("installation.ts"),
+            build_release_published_installation(&runner, &w.check_script, &block_bin),
+        )
+        .unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let cfg = "import { acme } from \"./installation.ts\";\nexport default acme.config({ name: \"acme\", seating: { runner: \"acme/runner/stub/1\", onStuckRole: \"operator\" }, initialCases: [{ kind: \"open\", protocol: \"release\", data: { version: \"v6.7.0\" } }, { kind: \"open\", protocol: \"release\", data: { version: \"v6.7.1\" } }] } as never);\n";
+        fs::write(w.dir.join("telar.config.ts"), cfg).unwrap();
+        w.telar().arg("check").assert().code(0);
+        w
+    }
+
+    #[test]
+    fn transient_release_published_timeout_raises_no_stuck_notice_unless_repeated() {
+        let w = setup_release_timeout_world();
+
+        w.set_check_script("#!/bin/sh\ncat >/dev/null\nprintf 'block'\n");
+        let pass1 = w.host_once();
+        assert!(!pass1.contains("STUCK_NOTICE"), "{pass1}");
+        assert!(w.wakes().is_empty(), "{}", w.wakes());
+        assert_transient_timeout_views(&w);
+
+        w.set_check_script("#!/bin/sh\ncat >/dev/null\nprintf '{\"ok\":null}'\n");
+        let pass2 = w.host_once();
+        assert!(!pass2.contains("STUCK_NOTICE"), "{pass2}");
+        let clean = w.status_json();
+        assert!(
+            clean["instances"][0].get("checkErrors").is_none(),
+            "{clean}"
+        );
+        assert_eq!(clean["stuck"], json!([]), "{clean}");
+        assert!(
+            clean["waiting"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|i| !i["missing"].as_str().unwrap().contains("retrying")),
+            "{clean}"
+        );
+
+        w.set_check_script("#!/bin/sh\ncat >/dev/null\nprintf 'block'\n");
+        let pass3 = w.host_once();
+        assert!(!pass3.contains("STUCK_NOTICE"), "{pass3}");
+        assert_transient_timeout_views(&w);
+
+        w.set_check_script(
+            "#!/bin/sh\nread ver\nif [ \"$ver\" = \"v6.7.0\" ]; then\n  printf 'block'\nelse\n  printf '{\"ok\":null}'\nfi\n",
+        );
+        let pass4 = w.host_once();
+        assert!(
+            pass4.contains("STUCK_NOTICE target=role:operator")
+                && pass4.contains("cases=c-000001")
+                && !pass4.contains("c-000002"),
+            "{pass4}"
+        );
+        assert_operator_received_notice(&w, "c-000001", "release.published", "OBSERVER_ERROR");
+        let broken = w.status_json();
+        assert_eq!(broken["stuck"].as_array().unwrap().len(), 1, "{broken}");
+        assert_eq!(broken["stuck"][0]["case"], json!("c-000001"), "{broken}");
+        assert_eq!(broken["waiting"].as_array().unwrap().len(), 1, "{broken}");
+        assert_eq!(broken["waiting"][0]["case"], json!("c-000002"), "{broken}");
     }
 }

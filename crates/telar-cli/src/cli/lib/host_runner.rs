@@ -1236,6 +1236,7 @@ pub(super) fn reconcile_gate_stuck_notices(
         .map(|(k, _)| k.clone())
         .collect();
     home.clear_stuck_notices(&stale)?;
+    update_existing_gate_reasons(home, &active, &existing)?;
     let pending: Vec<PendingStuckNotice> = active
         .into_iter()
         .filter(|(k, item)| {
@@ -1246,6 +1247,22 @@ pub(super) fn reconcile_gate_stuck_notices(
         .map(|(_, item)| item)
         .collect();
     flush_pending_stuck_notices(config, home, (trail, err), &pending)
+}
+
+fn update_existing_gate_reasons(
+    home: &InstallationHome,
+    active: &BTreeMap<String, PendingStuckNotice>,
+    existing: &BTreeMap<String, StuckNotice>,
+) -> Result<(), String> {
+    for (key, item) in active {
+        if let Some(prev) = existing.get(key)
+            && prev.episode == item.episode
+            && prev.reason != item.reason
+        {
+            home.record_stuck_notice(&item.to_notice(prev.target.clone()))?;
+        }
+    }
+    Ok(())
 }
 
 fn flush_pending_stuck_notices(
