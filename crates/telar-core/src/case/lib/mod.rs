@@ -19,7 +19,6 @@ mod needs;
 mod next_steps;
 mod optional_steps;
 mod progress;
-mod project;
 mod projection;
 mod queries;
 mod read;
@@ -51,7 +50,6 @@ pub use self::moves::{CaseMove, MovePlan, MoveProblem, PinnedCase, UpcastProblem
 pub use self::next_steps::{NeedStatus, NextNeed, NextStep};
 pub use self::optional_steps::OptionalStep;
 pub use self::progress::{CaseProgress, MissingNeed, UnreadCaseMessage};
-pub use self::project::{ProjectedCase, project_cases};
 pub use self::projection::{
     ActiveProjectionHead, ActiveProjectionInputs, CaseGateContext, ProjectionHead, SeatProjection,
 };

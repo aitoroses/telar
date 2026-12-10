@@ -8,7 +8,7 @@ use super::needs::{PeerEval, case_awaited_cases};
 use super::next_steps::{NextStep, compute_next_steps};
 use super::queries::{
     Listing, MessageMove, OpenDebt, OpenReceipt, compute_message_moves, compute_open_receipts,
-    compute_seat_debts, compute_spent_steps,
+    compute_seat_debts, compute_spent_steps, compute_table_seat_view,
 };
 use super::read::{ReadScope, ReadSnapshot};
 use super::reducer::{apply_open_projected, apply_t5a_fact};
@@ -113,6 +113,24 @@ impl SeatProjection {
     #[must_use]
     pub const fn seats(&self) -> &BTreeMap<SeatId, SeatRecord> {
         &self.reducer.table.seats
+    }
+    #[must_use]
+    pub fn cases(&self) -> BTreeMap<&CaseId, &CaseSnapshot> {
+        self.reducer
+            .table
+            .cases
+            .iter()
+            .map(|(id, rec)| (id, &rec.snapshot))
+            .collect()
+    }
+    #[must_use]
+    pub fn spec(&self, hash: &CasesHash) -> Option<&CasesSpec> {
+        self.reducer.artifacts.get(hash)
+    }
+    #[must_use]
+    pub fn seat_sees_all(&self, seat_id: &SeatId) -> bool {
+        compute_table_seat_view(&self.reducer.artifacts, &self.reducer.table, seat_id)
+            .is_some_and(|view| view.sees_all())
     }
     #[must_use]
     pub fn snapshots(&self) -> BTreeMap<CaseId, CaseSnapshot> {

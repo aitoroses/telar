@@ -424,7 +424,7 @@ fn compact_target_seats(context: &Context, proj: &SeatProjection) -> Result<Vec<
         .collect())
 }
 
-fn decode_specs_parallel(artifacts: &[StoredSpecArtifact]) -> Vec<CasesSpec> {
+pub(super) fn decode_specs_parallel(artifacts: &[StoredSpecArtifact]) -> Vec<CasesSpec> {
     if artifacts.len() <= 2 {
         return Vec::new();
     }

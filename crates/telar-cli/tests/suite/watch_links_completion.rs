@@ -311,6 +311,14 @@ export function call(frame) {
             "blind seat saw out-of-view secret-case fact {}: {blind_facts}",
             opened_facts[0]
         );
+        let lineage_cases = complete(&home, Some("fixture/s-000003"), &["case", ""]);
+        assert!(lineage_cases.contains("c-000004\t"), "{lineage_cases}");
+        assert!(
+            !lineage_cases.contains("c-000001")
+                && !lineage_cases.contains("c-000002")
+                && !lineage_cases.contains("c-000003"),
+            "lineage seat saw out-of-view case: {lineage_cases}"
+        );
     }
 
     fn large_trail_spec() -> Value {
@@ -515,6 +523,13 @@ export function call(frame) {
         assert_eq!(pref.first().map(|(id, _)| id.as_str()), Some("c-000501"));
         assert_eq!(pref.get(1).map(|(id, _)| id.as_str()), Some("c-000001"));
         assert_eq!(pref.get(2).map(|(id, _)| id.as_str()), Some("c-000500"));
+
+        let seated = complete(&home, Some("fixture/s-000001"), &["case", ""]);
+        let lines: Vec<&str> = seated.lines().filter(|l| l.starts_with("c-")).collect();
+        assert_eq!(lines.len(), 200, "{}", lines.len());
+        assert!(lines.first().is_some_and(|l| l.starts_with("c-000501\t")));
+        assert!(lines.get(1).is_some_and(|l| l.starts_with("c-000001\t")));
+        assert!(lines.contains(&"c-000480\tRecorded closed title 480"));
     }
 
     fn upcast_spec_v1() -> Value {

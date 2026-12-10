@@ -106,7 +106,7 @@ pub fn case_title(world: &ReplayedWorld, snap: &CaseSnapshot) -> (String, &'stat
 }
 
 #[must_use]
-pub fn case_title_from_parts(
+fn case_title_from_parts(
     template: Option<&str>,
     protocol: &str,
     parent: Option<&str>,

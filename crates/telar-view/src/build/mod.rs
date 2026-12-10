@@ -10,8 +10,8 @@ pub use self::cases::{
 };
 pub use self::lib::{
     CaseAge, CaseAgeInput, CaseInputs, ChildCase, DataMode, Owed, StoryMode, ViewScope, case,
-    case_age, case_inputs, case_inputs_scoped, case_title, case_title_from_parts,
-    case_title_with_spec, case_with_data, fallback_title, iso, story,
+    case_age, case_inputs, case_inputs_scoped, case_title, case_title_with_spec, case_with_data,
+    fallback_title, iso, story,
 };
 pub use self::show::{ShowInputs, ShowMode, show};
 pub use self::status::{
