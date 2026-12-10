@@ -1,5 +1,5 @@
 use super::view as render_view;
-use crate::doc::{CaseDoc, StoryDoc};
+use crate::doc::{CaseDoc, StateTime, StoryDoc};
 use crate::layout::{Layout, Toggle};
 use core::mem;
 use jiff::{SignedDuration, Timestamp};
@@ -342,7 +342,7 @@ pub fn case(doc: &CaseDoc, layout: &Layout) -> serde_json::Result<Vec<Line>> {
     next_steps(&mut w);
     cost(&mut w);
     links(&mut w);
-    time(&mut w);
+    time(&mut w, &doc.time);
     repeated(&mut w);
     children(&mut w);
     spec(&mut w);
@@ -434,28 +434,40 @@ fn head(w: &mut Writer<'_>) {
     w.lines.push(title);
 }
 
+fn render_empty_waiting(w: &mut Writer<'_>, status_kind: Option<&str>) {
+    match status_kind {
+        Some("waiting")
+            if w.doc
+                .pointer("/status/missing")
+                .is_some_and(|v| !v.is_null()) =>
+        {
+            w.row("waiting on", vec![w.value("/status/missing", Style::Plain)]);
+            if w.doc
+                .pointer("/status/reason")
+                .is_some_and(|v| !v.is_null())
+            {
+                w.row("note", vec![w.value("/status/reason", Style::Dim)]);
+            }
+        }
+        Some("stuck") => render_stuck_status(w, "waiting on"),
+        Some("idle") => w.row(
+            "waiting on",
+            vec![
+                Span::label("idle"),
+                Span::label("·"),
+                Span::label("last step"),
+                w.value("/stateSince", Style::Dim),
+            ],
+        ),
+        _ => w.row("waiting on", vec![Span::label("none")]),
+    }
+}
+
 fn waiting(w: &mut Writer<'_>) {
     let count = w.items("/waitingOn");
     let status_kind = w.doc.pointer("/status/kind").and_then(Value::as_str);
     if count == 0 {
-        match status_kind {
-            Some("waiting")
-                if w.doc
-                    .pointer("/status/missing")
-                    .is_some_and(|v| !v.is_null()) =>
-            {
-                w.row("waiting on", vec![w.value("/status/missing", Style::Plain)]);
-                if w.doc
-                    .pointer("/status/reason")
-                    .is_some_and(|v| !v.is_null())
-                {
-                    w.row("note", vec![w.value("/status/reason", Style::Dim)]);
-                }
-            }
-            Some("stuck") => render_stuck_status(w, "waiting on"),
-            Some("idle") => w.row("waiting on", vec![Span::label("idle")]),
-            _ => w.row("waiting on", vec![Span::label("none")]),
-        }
+        render_empty_waiting(w, status_kind);
         return;
     }
     for index in 0..count {
@@ -639,12 +651,58 @@ fn push_plain_link_fields(w: &Writer<'_>, at: &impl Fn(&str) -> String, spans: &
     }
 }
 
-fn time(w: &mut Writer<'_>) {
+struct TimeGroup<'a> {
+    state: &'a str,
+    first: usize,
+    visits: usize,
+    total_ms: i64,
+    current: bool,
+}
+
+fn group_time_visits(rows: &[StateTime]) -> Vec<TimeGroup<'_>> {
+    let mut groups: Vec<TimeGroup<'_>> = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        if let Some(group) = groups.iter_mut().find(|g| g.state == row.state) {
+            group.visits = group.visits.saturating_add(1);
+            group.total_ms = group.total_ms.saturating_add(row.duration_ms);
+            group.current |= row.current;
+        } else {
+            groups.push(TimeGroup {
+                state: row.state.as_str(),
+                first: index,
+                visits: 1,
+                total_ms: row.duration_ms,
+                current: row.current,
+            });
+        }
+    }
+    groups
+}
+
+fn time(w: &mut Writer<'_>, rows: &[StateTime]) {
     let mut spans = Vec::new();
-    for index in 0..w.items("/time") {
-        spans.push(w.value(&format!("/time/{index}/state"), Style::State));
-        spans.push(w.value(&format!("/time/{index}/durationMs"), Style::Dim));
-        if w.doc.pointer(&format!("/time/{index}/current")) == Some(&Value::Bool(true)) {
+    for group in group_time_visits(rows) {
+        spans.push(w.value(&format!("/time/{}/state", group.first), Style::State));
+        if group.visits > 1 {
+            spans.extend([
+                Span {
+                    text: group.visits.to_string(),
+                    style: Style::Dim,
+                    link: None,
+                    source: Some(format!("/time/{}", group.first)),
+                },
+                Span::label("×"),
+                Span {
+                    text: duration(group.total_ms),
+                    style: Style::Dim,
+                    link: None,
+                    source: Some(format!("/time/{}/durationMs", group.first)),
+                },
+            ]);
+        } else {
+            spans.push(w.value(&format!("/time/{}/durationMs", group.first), Style::Dim));
+        }
+        if group.current {
             spans.push(Span::label("+"));
         }
     }
@@ -684,15 +742,19 @@ fn children(w: &mut Writer<'_>) {
 
 fn spec(w: &mut Writer<'_>) {
     let mut spans = vec![w.value("/spec/version", Style::Id)];
-    for index in 0..w.items("/spec/moves") {
-        let at = |field: &str| format!("/spec/moves/{index}/{field}");
+    let count = w.items("/spec/moves");
+    if count > 0 {
+        let unit = if count == 1 { "move" } else { "moves" };
         spans.extend([
-            Span::label("moved from"),
-            w.value(&at("from"), Style::Id),
-            Span::label("to"),
-            w.value(&at("to"), Style::Id),
-            Span::label("at"),
-            w.value(&at("at"), Style::Dim),
+            Span::label("("),
+            Span {
+                text: count.to_string(),
+                style: Style::Dim,
+                link: None,
+                source: Some(String::from("/spec/moves")),
+            },
+            Span::label(unit),
+            Span::label(")"),
         ]);
     }
     w.row("spec", spans);

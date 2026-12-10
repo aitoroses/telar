@@ -1,4 +1,4 @@
-use super::lib::{case_title, cost_map, empty_cost, iso};
+use super::lib::{CaseAgeInput, case_age, case_title, cost_map, empty_cost, iso};
 use super::status::format_missing_need_scoped;
 use crate::doc::{
     CasesDoc, CasesRow, CasesScope, CostDoc, FoldedChildren, InstanceCount, OverflowMarker,
@@ -81,6 +81,7 @@ pub struct InstanceCases<'a> {
     pub viewer_seat: Option<&'a SeatId>,
     pub stuck: Option<&'a BTreeSet<CaseId>>,
     pub gate_broken: Option<&'a BTreeSet<CaseId>>,
+    pub running_turns: Option<&'a BTreeMap<CaseId, TimestampMs>>,
     pub vocab: InstanceVocab,
 }
 
@@ -99,7 +100,7 @@ pub struct CasesError {
     pub fix: String,
 }
 
-type Timing = (TimestampMs, TimestampMs, Option<TimestampMs>, TimestampMs);
+type Timing = (TimestampMs, Option<TimestampMs>, TimestampMs);
 type RowSlot = (usize, CaseId, usize);
 type KidsMap = BTreeMap<CaseId, Vec<CaseId>>;
 type InstCtx<'a> = (usize, &'a InstanceCases<'a>, &'a BTreeMap<CaseId, Timing>);
@@ -579,7 +580,7 @@ fn matches_case(
         || q.filter
             .since
             .as_ref()
-            .is_some_and(|(c, _)| timing.is_none_or(|t| t.3.as_i64() < c.as_i64()))
+            .is_some_and(|(c, _)| timing.is_none_or(|t| t.2.as_i64() < c.as_i64()))
         || q.filter
             .protocol
             .as_deref()
@@ -657,24 +658,16 @@ fn case_timings(trail: &[Entry], now: TimestampMs) -> BTreeMap<CaseId, Timing> {
     for entry in trail {
         let at = entry.at();
         if let Fact::CaseOpened { case_id, .. } = entry.fact() {
-            map.entry(case_id.clone()).or_insert((at, at, None, at));
-        } else if let Fact::StepTaken {
-            case_id, from, to, ..
-        } = entry.fact()
-        {
-            let t = map.entry(case_id.clone()).or_insert((now, at, None, at));
-            if from != to {
-                t.1 = at;
-            }
-            t.3 = at;
+            map.entry(case_id.clone()).or_insert((at, None, at));
+        } else if let Fact::StepTaken { case_id, .. } = entry.fact() {
+            let t = map.entry(case_id.clone()).or_insert((now, None, at));
+            t.2 = at;
         } else if let Fact::CaseClosed { case_id, .. } | Fact::CaseCancelled { case_id, .. } =
             entry.fact()
         {
-            let t = map
-                .entry(case_id.clone())
-                .or_insert((now, at, Some(at), at));
-            t.2 = Some(at);
-            t.3 = at;
+            let t = map.entry(case_id.clone()).or_insert((now, Some(at), at));
+            t.1 = Some(at);
+            t.2 = at;
         }
     }
     map
@@ -687,13 +680,16 @@ fn make_row(
     (now, depth): (TimestampMs, usize),
     cost: CostDoc,
 ) -> CasesRow {
-    let (opened, state_since) = (timing.map_or(now, |t| t.0), timing.map_or(now, |t| t.1));
-    let age_ms = if is_open(snap.phase()) {
-        now.as_i64().saturating_sub(state_since.as_i64()).max(0)
-    } else {
-        let end = timing.and_then(|t| t.2.or(Some(t.3))).unwrap_or(now);
-        end.as_i64().saturating_sub(opened.as_i64()).max(0)
-    };
+    let opened = timing.map_or(now, |t| t.0);
+    let ended = timing.and_then(|t| t.1.or(Some(t.2)));
+    let age = case_age(CaseAgeInput {
+        phase: snap.phase(),
+        opened_at: opened,
+        last_step_at: inst.world.case_last_step_at(snap.id()),
+        ended_at: ended,
+        running_turn_started_at: inst.running_turns.and_then(|m| m.get(snap.id()).copied()),
+        now,
+    });
     let (waiting_on, missing) = match inst.world.case_progress(snap.id()) {
         Some(CaseProgress::Actionable { roles, .. }) => {
             (roles.iter().map(|r| r.as_str().to_owned()).collect(), None)
@@ -721,8 +717,8 @@ fn make_row(
         parent: snap.parent().map(|p| p.as_str().to_owned()),
         depth,
         opened_at: iso(opened),
-        state_since: iso(state_since),
-        age_ms,
+        state_since: iso(age.since_ms),
+        age_ms: age.age_ms,
         waiting_on,
         missing,
         gate_broken,

@@ -304,6 +304,15 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     #[must_use]
+    pub fn case_last_step_at(&self, case_id: &CaseId) -> Option<TimestampMs> {
+        self.reducer
+            .table()
+            .cases
+            .get(case_id)
+            .map(|rec| rec.state_entered_at)
+    }
+
+    #[must_use]
     pub fn snapshots(&self) -> BTreeMap<CaseId, CaseSnapshot> {
         self.reducer.snapshots()
     }

@@ -1,6 +1,8 @@
 use super::Streams;
 use super::args::{Format, Verb};
-use super::case_view::{Loaded, emit, layout, load_all_with_skipped, load_context, now};
+use super::case_view::{
+    Loaded, emit, layout, load_all_with_skipped, load_context, now, running_turn_starts,
+};
 use super::context::{Context, unresolved_names};
 use super::draft::{TrailMode, close_plugins, open_trail_from};
 use super::home::{CliEnv, InstallationHome};
@@ -10,7 +12,7 @@ use super::show::stuck_cases;
 use super::watch::{
     StateWatch, WatchFlow, WatchFrame, WatchMode, cases_key, open_context_watcher, run_loop,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use telar_core::case::Refusal;
 use telar_core::protocol::CaseId;
@@ -137,7 +139,7 @@ fn watch_cases<O: Write, E: Write>(
     {
         return streams.refused(&invalid_since(raw));
     }
-    let state = if cmd.filter.stuck == Toggle::On {
+    let state = if cmd.filter.stuck == Toggle::On || cmd.filter.phase != PhaseFilter::Closed {
         StateWatch::TrailAndState
     } else {
         StateWatch::TrailOnly
@@ -202,22 +204,13 @@ fn build_cases_doc<E: Write>(
         Ok(targets) => targets,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let stuck_sets: Vec<Option<StuckSets>> = loaded
-        .iter()
-        .map(|item| {
-            if filter.stuck == Toggle::On {
-                compute_stuck(&item.home, err, StuckLoad::Always)
-            } else if filter.phase != PhaseFilter::Closed {
-                compute_stuck(&item.home, err, StuckLoad::FaultsOnly)
-            } else {
-                None
-            }
-        })
-        .collect();
+    let stuck_sets = load_stuck_sets(&loaded, &filter, err);
+    let turn_maps = load_running_turns(&loaded, &stuck_sets, filter.phase);
     let instances: Vec<InstanceCases<'_>> = loaded
         .iter()
         .zip(stuck_sets.iter())
-        .map(|(item, stuck)| InstanceCases {
+        .zip(turn_maps.iter())
+        .map(|((item, stuck), turns)| InstanceCases {
             instance: item.instance.clone(),
             world: &item.world,
             visible: item.visible.as_ref(),
@@ -226,6 +219,7 @@ fn build_cases_doc<E: Write>(
                 .then(|| stuck.as_ref().map(|(all, _)| all))
                 .flatten(),
             gate_broken: stuck.as_ref().map(|(_, broken)| broken),
+            running_turns: turns.as_ref(),
             vocab: item.vocab.clone(),
         })
         .collect();
@@ -236,6 +230,48 @@ fn build_cases_doc<E: Write>(
         now,
     };
     Ok(cases(&inputs, &filter).map_err(|e| cli_refusal(e.code, e.message, e.fix)))
+}
+
+fn load_stuck_sets<E: Write>(
+    loaded: &[Loaded],
+    filter: &CasesFilter,
+    err: &mut E,
+) -> Vec<Option<StuckSets>> {
+    loaded
+        .iter()
+        .map(|item| {
+            if filter.stuck == Toggle::On {
+                compute_stuck(&item.home, err, StuckLoad::Always)
+            } else if filter.phase != PhaseFilter::Closed {
+                compute_stuck(&item.home, err, StuckLoad::FaultsOnly)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+type RunningTurnMap = BTreeMap<CaseId, TimestampMs>;
+
+fn load_running_turns(
+    loaded: &[Loaded],
+    stuck_sets: &[Option<StuckSets>],
+    phase: PhaseFilter,
+) -> Vec<Option<RunningTurnMap>> {
+    loaded
+        .iter()
+        .zip(stuck_sets.iter())
+        .map(|(item, stuck)| {
+            (phase != PhaseFilter::Closed).then(|| {
+                running_turn_starts(
+                    &item.home,
+                    &item.world,
+                    item.viewer_seat.as_ref(),
+                    stuck.as_ref().map(|(all, _)| all),
+                )
+            })
+        })
+        .collect()
 }
 
 fn print_multi_notice<E: Write>(cli_env: &CliEnv, err: &mut E) -> io::Result<()> {

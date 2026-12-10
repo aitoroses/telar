@@ -38,6 +38,7 @@ impl StatusDoc {
         "/waiting/*/state",
         "/waiting/*/sinceMs",
         "/idle/*/protocol",
+        "/idle/*/state",
         "/idle/*/sinceMs",
         "/since/cutoff",
     ];
@@ -68,6 +69,7 @@ impl StatusDoc {
         "running",
         "waiting",
         "idle",
+        "last step",
         "nothing",
         "last reply:",
         "since",

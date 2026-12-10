@@ -7,6 +7,8 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs::{self, OpenOptions};
     use std::path::{Path, PathBuf};
+    use telar_core::world::TimestampMs;
+    use telar_view::build::iso;
 
     fn refusal_code(cmd: &mut Command) -> String {
         let output = cmd.assert().failure().get_output().clone();
@@ -258,7 +260,7 @@ mod tests {
     }
 
     fn parity_installation_ts() -> &'static str {
-        r#"import { ack, answer, contract, defineClass, defineInstallation, defineRunner, guide, installation, message, protocol, role, step, t, type StandardSchema } from "telar/spec";
+        r#"import { ack, answer, bound, contract, defineClass, defineInstallation, defineRunner, guide, installation, message, protocol, role, step, t, type StandardSchema } from "telar/spec";
 const w = role("worker", { view: "all" });
 const l = role("lead", { view: "all" });
 const b = role("bot", { view: "all" });
@@ -273,7 +275,7 @@ const stub = defineRunner({ id: "acme/runner/stub/1", options: opts,
 const talk = protocol("talk", { states: ["open", "done", "reviewed"], start: "open", final: ["done", "reviewed"], data: {},
   steps: [step("finish", { from: "open", to: "done", needs: [answer(w, note)] }), step("review", { from: "open", to: "reviewed", optional: true, needs: [answer(l, note)] })] });
 const chat = protocol("chat", { states: ["open", "done"], start: "open", final: ["done"], data: {},
-  steps: [step("end", { from: "open", to: "done", optional: true, needs: [answer(w, note)] })] });
+  steps: [step("end", { from: "open", to: "done", optional: true, needs: [answer(w, note)] }), step("ping", { from: "open", to: "open", optional: true, bound: bound({ max: 5, onLimit: l }), needs: [answer(l, note)] })] });
 const job = protocol("job", { states: ["open", "build", "done"], start: "open", final: ["done"], data: {},
   steps: [step("start", { from: "open", to: "build", needs: [answer(w, note)] }), step("build", { from: "build", to: "done", needs: [answer(b, note)] })] });
 const stand = protocol("stand", { states: ["open", "done"], start: "open", final: ["done"], standing: ["open"], data: {},
@@ -424,6 +426,60 @@ export const { declare, call } = acme;
             .find(|r| r["case"] == "c-000005")
             .unwrap();
         assert_eq!(json_i64(&running_row["sinceMs"]), shifted);
+        let expected_iso = iso(TimestampMs::new(shifted));
+        let list_running = run_json(home.telar().args(["cases", "--json"]));
+        assert_eq!(
+            cases_row(&list_running, "c-000005")["stateSince"],
+            expected_iso
+        );
+        let one_running = run_json(home.telar().args(["case", "c-000005", "--json"]));
+        assert_eq!(one_running["stateSince"], expected_iso);
+    }
+
+    fn assert_idle_self_loop_resets_age_across_three_views(home: &Home) {
+        let chat_lead = seat_for_case_role(home, "c-000003", "lead");
+        let before_case = run_json(home.telar().args(["case", "c-000003", "--json"]));
+        home.seat(&chat_lead)
+            .args(["answer", "c-000003", "note.json"])
+            .assert()
+            .success();
+        let status_after = status_json(home);
+        let idle_row = status_after["idle"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["case"] == "c-000003")
+            .unwrap();
+        let idle_since_iso = iso(TimestampMs::new(json_i64(&idle_row["sinceMs"])));
+        assert_ne!(idle_since_iso, before_case["openedAt"].as_str().unwrap());
+        let list_after = run_json(home.telar().args(["cases", "--json"]));
+        assert_eq!(
+            cases_row(&list_after, "c-000003")["stateSince"],
+            idle_since_iso
+        );
+        let one_after = run_json(home.telar().args(["case", "c-000003", "--json"]));
+        assert_eq!(one_after["stateSince"], idle_since_iso);
+        let status_text = String::from_utf8(home.telar().output().unwrap().stdout).unwrap();
+        assert!(
+            status_text.lines().any(|l| l.contains("c-000003")
+                && l.contains("idle · last step ")
+                && l.ends_with(" ago")),
+            "{status_text}"
+        );
+        let case_text = String::from_utf8(
+            home.telar()
+                .args(["case", "c-000003"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(
+            case_text
+                .lines()
+                .any(|l| l.starts_with("waiting on   idle · last step ") && l.ends_with(" ago")),
+            "{case_text}"
+        );
     }
 
     fn assert_closed_ask_parity(home: &Home) {
@@ -492,6 +548,7 @@ export const { declare, call } = acme;
             .success();
         assert_closed_ask_parity(&home);
         assert_running_turn_start_age(&home);
+        assert_idle_self_loop_resets_age_across_three_views(&home);
         home.telar().arg("replay").assert().success();
     }
 }

@@ -1,11 +1,11 @@
-use super::lib::iso;
+use super::lib::{CaseAgeInput, case_age, iso};
 use crate::doc::{
     CasesScope, StatusActionableDoc, StatusCheckDoc, StatusCheckErrorDoc, StatusDoc,
     StatusErrorDoc, StatusIdleDoc, StatusInstanceDoc, StatusPinnedDoc, StatusRotatedDoc,
     StatusSeatKeyErrorDoc, StatusSinceDoc, StatusStuckDoc, StatusUnobservableDoc, StatusWaitingDoc,
 };
 use std::collections::BTreeSet;
-use telar_core::case::{CaseSnapshot, MissingNeed, ReplayedWorld};
+use telar_core::case::{CasePhase, CaseSnapshot, MissingNeed, ReplayedWorld};
 use telar_core::protocol::{CaseId, ProtocolName};
 use telar_core::trail::WaitTarget;
 use telar_core::world::TimestampMs;
@@ -37,6 +37,7 @@ pub struct StatusCaseInput {
     pub state: String,
     pub title: String,
     pub since_ms: TimestampMs,
+    pub running_turn_started_at: Option<TimestampMs>,
     pub kind: StatusCaseKind,
 }
 
@@ -356,6 +357,21 @@ fn actionable_doc(
     }
 }
 
+fn status_case_age(item: &StatusCaseInput, now: TimestampMs) -> (i64, i64) {
+    let running_turn_started_at = matches!(item.kind, StatusCaseKind::Running { .. })
+        .then_some(item.running_turn_started_at)
+        .flatten();
+    let age = case_age(CaseAgeInput {
+        phase: CasePhase::Open,
+        opened_at: item.since_ms,
+        last_step_at: Some(item.since_ms),
+        ended_at: None,
+        running_turn_started_at,
+        now,
+    });
+    (age.since_ms.as_i64(), age.age_ms)
+}
+
 fn push_case(
     item: &StatusCaseInput,
     scope: CasesScope,
@@ -363,8 +379,7 @@ fn push_case(
     buckets: &mut StatusBuckets,
 ) {
     let instance = scope.is_multi().then(|| item.instance.clone());
-    let since_ms = item.since_ms.as_i64();
-    let age_ms = now.as_i64().saturating_sub(since_ms).max(0);
+    let (since_ms, age_ms) = status_case_age(item, now);
     match &item.kind {
         StatusCaseKind::YourTurn { roles } => {
             buckets
