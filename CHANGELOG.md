@@ -1,5 +1,23 @@
 # Changelog
 
+## [6.8.0](https://github.com/aitoroses/telar/compare/v6.7.0...v6.8.0) (2026-12-10)
+
+
+### Features
+
+* **host:** require two consecutive observer failures before marking a gate broken ([#523](https://github.com/aitoroses/telar/issues/523)) ([763b8be](https://github.com/aitoroses/telar/commit/763b8beb5d0df099cd26a3e2690e5f1b00037591))
+* **view:** unify case age across views and fold spec moves and time visits ([#520](https://github.com/aitoroses/telar/issues/520)) ([58c3845](https://github.com/aitoroses/telar/commit/58c38451e0bcbca65dde7b68abb5f44d1e8f9837))
+
+
+### Bug Fixes
+
+* **watch:** wake on WAL close-write, stabilize seq on re-read, and remove wall-clock tests ([#522](https://github.com/aitoroses/telar/issues/522)) ([a34f83d](https://github.com/aitoroses/telar/commit/a34f83d86604421d2f66f771eb5165cc84aaffe4))
+
+
+### Performance Improvements
+
+* **show:** serve compact telar show from one SeatProjection without full trail replay ([#519](https://github.com/aitoroses/telar/issues/519)) ([f9809d8](https://github.com/aitoroses/telar/commit/f9809d8cd09081e54249e5303d6fd67434a35f6c))
+
 ## [6.7.0](https://github.com/aitoroses/telar/compare/v6.6.0...v6.7.0) (2026-12-10)
 
 
