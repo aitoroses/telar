@@ -15,6 +15,7 @@ pub enum SeatDelivery {
 pub struct SeatMessage {
     pub case_id: CaseId,
     pub case_phase: CasePhase,
+    pub parent_phase: Option<CasePhase>,
     pub message: FactId,
     pub message_kind: MessageKindName,
     pub delivery: SeatDelivery,
@@ -31,16 +32,28 @@ impl SeatMessage {
     pub const fn is_open_unread(&self) -> bool {
         self.is_unread() && matches!(self.case_phase, CasePhase::Open)
     }
+
+    #[must_use]
+    pub const fn is_actionable_unread(&self) -> bool {
+        if !self.is_unread() {
+            return false;
+        }
+        if matches!(self.case_phase, CasePhase::Open) {
+            return true;
+        }
+        matches!(self.parent_phase, Some(CasePhase::Open))
+    }
 }
 
 #[must_use]
 pub fn seat_is_actionable(debts: &[OpenDebt], messages: &[SeatMessage]) -> bool {
-    debts.iter().any(OpenDebt::is_waiting) || messages.iter().any(SeatMessage::is_open_unread)
+    debts.iter().any(OpenDebt::is_waiting) || messages.iter().any(SeatMessage::is_actionable_unread)
 }
 
 fn seat_message(
     case_id: &CaseId,
     case_phase: CasePhase,
+    parent_phase: Option<CasePhase>,
     msg: &RecordedMessage,
     seat_id: &SeatId,
 ) -> Option<SeatMessage> {
@@ -58,6 +71,7 @@ fn seat_message(
     Some(SeatMessage {
         case_id: case_id.clone(),
         case_phase,
+        parent_phase,
         message: msg.fact_id.clone(),
         message_kind: msg.message_kind.clone(),
         delivery,
@@ -69,8 +83,15 @@ pub(super) fn compute_seat_messages(table: &CaseTable, seat_id: &SeatId) -> Vec<
     let mut out = Vec::new();
     for (case_id, rec) in &table.cases {
         let phase = rec.snapshot.phase;
+        let parent_phase = rec
+            .snapshot
+            .parent
+            .as_ref()
+            .and_then(|parent_id| table.cases.get(parent_id))
+            .map(|parent_rec| parent_rec.snapshot.phase);
         out.extend(
-            (rec.messages.iter()).filter_map(|msg| seat_message(case_id, phase, msg, seat_id)),
+            (rec.messages.iter())
+                .filter_map(|msg| seat_message(case_id, phase, parent_phase, msg, seat_id)),
         );
     }
     out

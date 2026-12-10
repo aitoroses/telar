@@ -57,7 +57,7 @@ pub fn show(inputs: &ShowInputs<'_>) -> Option<ShowDoc> {
         .world
         .seat_messages(inputs.seat_id)
         .iter()
-        .filter(|m| m.is_open_unread())
+        .filter(|m| m.is_actionable_unread())
         .map(build_unread_message)
         .collect();
     let digest = compute_show_digest(inputs.seat_id, raw_debts, &unread);

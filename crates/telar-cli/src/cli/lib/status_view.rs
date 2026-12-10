@@ -853,7 +853,7 @@ fn seat_covers_case(engine: &TrailEngine, sid: &SeatId, cid: &CaseId) -> bool {
         || engine
             .seat_messages(sid)
             .iter()
-            .any(|m| &m.case_id == cid && m.is_open_unread())
+            .any(|m| &m.case_id == cid && m.is_actionable_unread())
 }
 
 fn collect_manual_roles(engine: &TrailEngine) -> BTreeSet<RoleName> {
