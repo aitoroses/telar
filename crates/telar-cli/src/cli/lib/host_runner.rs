@@ -1133,7 +1133,7 @@ fn has_unread_stuck_notice(
     };
     engine.seat_messages(&seat_id).iter().any(|msg| {
         msg.message_kind.as_str() == "stuck-notice"
-            && msg.is_open_unread()
+            && msg.is_actionable_unread()
             && open_cases.contains(&msg.case_id)
     })
 }
@@ -1722,7 +1722,7 @@ fn collect_unread_work(
     let mut unread_items = Vec::new();
     let mut unread_lines = Vec::new();
     for msg in messages {
-        if !msg.is_open_unread() {
+        if !msg.is_actionable_unread() {
             continue;
         }
         if let SeatDelivery::Delivered { rendered, .. } = &msg.delivery {

@@ -616,7 +616,7 @@ fn build_case_seat_statuses<'a>(
             || world
                 .seat_messages(sid)
                 .iter()
-                .any(|m| &m.case_id == cid && m.is_open_unread());
+                .any(|m| &m.case_id == cid && m.is_actionable_unread());
         if rec.as_active().is_none() || !covers {
             continue;
         }
