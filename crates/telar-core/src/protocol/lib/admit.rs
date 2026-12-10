@@ -26,14 +26,14 @@ pub fn spec_schema_value() -> Result<&'static ExactJson, String> {
 }
 
 pub(super) fn admit_cases_json(raw: &str) -> Result<CasesSpec, Vec<SpecProblem>> {
-    let exact = parse_exact_json(raw).map_err(|err| {
+    let ExactJson::Object(mut obj) = parse_exact_json(raw).map_err(|err| {
         vec![SpecProblem::new(
             err.path(),
             err.detail(),
             SpecProblemKind::InvalidJson,
         )]
-    })?;
-    let Some(obj) = exact.as_object() else {
+    })?
+    else {
         return Err(decode_err(String::from("expected cases spec object")));
     };
     if obj.contains_key("roster") {
@@ -43,20 +43,48 @@ pub(super) fn admit_cases_json(raw: &str) -> Result<CasesSpec, Vec<SpecProblem>>
             SpecProblemKind::SchemaViolation,
         )]);
     }
-    let mut wrapped = obj.clone();
+    let rules = obj.remove("rules");
+    let mut exact = ExactJson::Object(obj);
+    let canon_cases = exact.to_json_string();
+    let cases_hash =
+        CasesHash::new(sha256_hex(&canon_cases)).map_err(|e| json_err(e.to_string()))?;
+    if let ExactJson::Object(map) = &mut exact {
+        if let Some(r) = rules {
+            map.insert(String::from("rules"), r);
+        }
+        map.remove("governedBy");
+        map.insert(String::from("roster"), empty_roster_json());
+    }
+    let errs = validate_json_schema(spec_schema_value().map_err(json_err)?, &[], &exact);
+    if !errs.is_empty() {
+        return Err(errs
+            .into_iter()
+            .map(|e| SpecProblem::new(&e.path, e.message, SpecProblemKind::SchemaViolation))
+            .collect());
+    }
+    let parsed: RawSpec = serde_json::from_str(raw).map_err(|e| decode_err(e.to_string()))?;
+    let zero = RosterHash::new("0".repeat(64)).map_err(|e| json_err(e.to_string()))?;
+    let (mut cases, roster) = convert_raw_spec(
+        parsed,
+        &exact,
+        (canon_cases, cases_hash, String::new(), zero),
+    )?;
+    let mut problems = Vec::new();
+    super::admit_verify::verify_semantics(&mut cases, &roster, &mut problems);
+    if problems.is_empty() {
+        Ok(cases)
+    } else {
+        Err(problems)
+    }
+}
+
+fn empty_roster_json() -> ExactJson {
     let empty = || ExactJson::Object(BTreeMap::new());
-    let roster = BTreeMap::from([
+    ExactJson::Object(BTreeMap::from([
         (String::from("seating"), empty()),
         (String::from("caps"), empty()),
         (String::from("grants"), empty()),
-    ]);
-    wrapped.insert(String::from("roster"), ExactJson::Object(roster));
-    let full = ExactJson::Object(wrapped);
-    Ok(
-        admit_installation_exact(&full, &full.to_value(), Admit::PinnedArtifact)?
-            .cases()
-            .clone(),
-    )
+    ]))
 }
 
 pub(super) fn admit_installation_exact(

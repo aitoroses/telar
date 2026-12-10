@@ -67,7 +67,7 @@ impl Viewed {
     }
 }
 
-fn resolve_now(last: Option<i64>, now: Now) -> Result<i64, String> {
+pub(super) fn resolve_now(last: Option<i64>, now: Now) -> Result<i64, String> {
     match now {
         Now::Live => Ok(live_clock(last)?.now_utc_ms().as_i64()),
         Now::LastFact => Ok(last.unwrap_or_default()),

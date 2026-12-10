@@ -767,6 +767,17 @@ export const call = acme.call;
             .map(|s| s["view"].as_str().unwrap())
             .collect();
         assert_eq!(show_views, vec!["by-case"]);
+
+        let full_out = team
+            .telar()
+            .env("TELAR_SEAT", "acme/s-000001")
+            .args(["show", "--full", "--json"])
+            .assert()
+            .code(0);
+        let full_doc: Value = serde_json::from_slice(&full_out.get_output().stdout).unwrap();
+        assert_eq!(show_doc["debts"], full_doc["debts"]);
+        assert_eq!(show_doc["unread"], full_doc["unread"]);
+        assert_eq!(show_doc["waiting"], full_doc["waiting"]);
     }
 
     const LEGACY_INSTALLATION: &str = r#"import { defineInstallation, defineQuery } from "telar/spec";

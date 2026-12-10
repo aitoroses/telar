@@ -11,23 +11,30 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
     use telar_core::case::{
-        ActionOutcome, ActiveProjectionHead, ActiveProjectionInputs, CaseMove, DebtSubject, Engine,
-        EngineError, OpenCaseRequest, ReplayedWorld, SeatProjection, SendMessageRequest,
-        replay_from_store_with,
+        ActionOutcome, ActiveProjectionHead, ActiveProjectionInputs, AwaitedCheck, CaseMove,
+        DebtSubject, Engine, EngineError, OpenCaseRequest, ReadScope, ReplayedWorld, SeatFilter,
+        SeatProjection, SendMessageRequest, replay_from_store_with, replay_view_from_store_with,
     };
     use telar_core::protocol::{
         CaseId, CasesSpec, DataMap, ExactJson, FactId, FieldName, InstallationSpec,
         MessageKindName, NonEmptyString, ProtocolName, RoleName, StoredInstallationSpec,
         ValidatorRegistry, parse_exact_json,
     };
-    use telar_core::seat::{SeatId, SeatKey, SeatPhase, ViewKind};
+    use telar_core::seat::{Principal, SeatId, SeatKey, SeatPhase, ViewKind};
     use telar_core::trail::{StoredSpecArtifact, TrailStore, WaitTarget};
-    use telar_core::world::{EvaluatorRegistry, GrantIssuer, ManualClock, PowerKind, TimestampMs};
+    use telar_core::world::{
+        EvaluatorRegistry, GateError, GrantIssuer, ManualClock, PowerKind, SendGate, SendInput,
+        SendVerdict, TimestampMs,
+    };
     use telar_powers::files::FilesPower;
+    use telar_scenario::explore::{ProjectedStranded, stranded_cases};
+    use telar_scenario::runner::{build_view_store, select_on_view_store};
     use telar_scratch::scratch;
     use telar_std::{register_evaluators, register_validators};
     use telar_store::sqlite::SqliteTrailStore;
     use telar_view::build::{ShowInputs, ShowMode, show};
+    use telar_view::layout::{Layout, Toggle};
+    use telar_view::render;
 
     type TestEngine = Engine<SqliteTrailStore, ManualClock>;
 
@@ -58,7 +65,11 @@ mod tests {
             .collect()
     }
 
-    fn show_json(world: &ReplayedWorld, seat_id: &SeatId, now: TimestampMs) -> String {
+    fn show_json_and_text(
+        world: &ReplayedWorld,
+        seat_id: &SeatId,
+        now: TimestampMs,
+    ) -> (String, String) {
         let doc = show(&ShowInputs {
             instance: String::from("parity"),
             world,
@@ -68,7 +79,21 @@ mod tests {
             now,
             mode: ShowMode::Compact,
         });
-        serde_json::to_string(&doc).unwrap()
+        let json_out = serde_json::to_string(&doc).unwrap();
+        let lay = Layout {
+            width: Some(100),
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let text_out = doc.as_ref().map_or_else(String::new, |d| {
+            render::plain(&render::show(d, &lay, ShowMode::Compact))
+        });
+        (json_out, text_out)
+    }
+
+    fn show_json(world: &ReplayedWorld, seat_id: &SeatId, now: TimestampMs) -> String {
+        show_json_and_text(world, seat_id, now).0
     }
 
     fn answer(
@@ -188,11 +213,12 @@ mod tests {
                 SeatProjection::from_active_inputs(inputs, &[], (&validators, &mut evaluators))
                     .unwrap();
             assert!(proj.state().0.batch_state_is_clear());
-            let projected = proj.build_world((&validators, &mut evaluators));
+            let projected = proj
+                .build_world_for_seats(slice::from_ref(seat_id), (&validators, &mut evaluators));
             assert_eq!(projected.pending_actions(), full.pending_actions());
             assert_eq!(
-                show_json(&projected, seat_id, now),
-                show_json(&full, seat_id, now),
+                show_json_and_text(&projected, seat_id, now),
+                show_json_and_text(&full, seat_id, now),
                 "ShowDoc mismatch for seat {seat_id}"
             );
         }
@@ -344,7 +370,8 @@ mod tests {
             (&validators, &mut evaluators),
         )
         .unwrap();
-        let active_world = proj.build_world((&validators, &mut evaluators));
+        let active_world =
+            proj.build_world_for_seats(&active_seats, (&validators, &mut evaluators));
         let full = replay_from_store_with(store, &validators, &mut evaluators).unwrap();
         for sid in &active_seats {
             assert_eq!(
@@ -513,7 +540,7 @@ mod tests {
         let proj = SeatProjection::from_active_inputs(inputs, &[], (&validators, &mut evaluators))
             .unwrap();
         assert!(proj.state().0.batch_state_is_clear());
-        let world = proj.build_world((&validators, &mut evaluators));
+        let world = proj.build_world_for_seats(seats, (&validators, &mut evaluators));
         assert_eq!(world.pending_actions(), full.pending_actions());
         for sid in seats {
             assert_eq!(
@@ -861,7 +888,7 @@ mod tests {
             head.last_fact_id.as_ref().map(FactId::as_str),
             Some(old_last.as_str())
         );
-        let w = proj.build_world((&vals, &mut evals));
+        let w = proj.build_world_for_seats(slice::from_ref(lead), (&vals, &mut evals));
         assert!(
             w.cases().contains_key(&k1)
                 && !w.cases().contains_key(&k2)
@@ -871,7 +898,7 @@ mod tests {
 
         let after = reader.read_active_projection(None).unwrap();
         let after_p = SeatProjection::from_active_inputs(after, &[], (&vals, &mut evals)).unwrap();
-        let aw = after_p.build_world((&vals, &mut evals));
+        let aw = after_p.build_world_for_seats(slice::from_ref(lead), (&vals, &mut evals));
         assert!(
             after_p.state().1.last_seq > old_seq
                 && aw.cases().contains_key(&k2)
@@ -898,7 +925,7 @@ mod tests {
                 let inp = store.read_active_projection(None).unwrap();
                 let proj =
                     SeatProjection::from_active_inputs(inp, &[], (&vals, &mut evals)).unwrap();
-                drop(proj.build_world((&vals, &mut evals)));
+                drop(proj.build_world_for_seats(&[], (&vals, &mut evals)));
                 reads = reads.saturating_add(1);
             }
             reads
@@ -932,10 +959,10 @@ mod tests {
             let projected =
                 SeatProjection::from_active_inputs(inputs, known, (validators, &mut evals))
                     .unwrap()
-                    .build_world((validators, &mut evals));
+                    .build_world_for_seats(slice::from_ref(seat_id), (validators, &mut evals));
             assert_eq!(
-                show_json(&projected, seat_id, now),
-                show_json(full, seat_id, now),
+                show_json_and_text(&projected, seat_id, now),
+                show_json_and_text(full, seat_id, now),
                 "ShowDoc mismatch on live trail copy for seat {seat_id}"
             );
         }
@@ -995,11 +1022,204 @@ mod tests {
             }
         });
         let total = seat_ids.len();
+        verify_live_stranded((dir, name), &store, &known, now);
         writeln!(
             io::stdout().lock(),
-            "compared {total} seats ({active} active, {closed} closed, {blind} blind): 0 mismatches"
+            "compared {total} seats ({active} active, {closed} closed, {blind} blind) + stranded: 0 mismatches"
         )
         .unwrap();
+    }
+
+    struct InspectGate;
+
+    impl SendGate for InspectGate {
+        fn decide(&mut self, _: &SendInput, _: &ReadScope<'_>) -> Result<SendVerdict, GateError> {
+            Ok(SendVerdict::Allow)
+        }
+    }
+
+    fn verify_live_stranded(
+        (dir, name): (&Path, &str),
+        store: &SqliteTrailStore,
+        known: &[CasesSpec],
+        now: TimestampMs,
+    ) {
+        let eng_store = SqliteTrailStore::open_existing_granted(
+            files_power(dir).open_existing_sqlite(name).unwrap(),
+        )
+        .unwrap();
+        let gate = |hook: Option<&_>| {
+            Ok(hook.map(|_| {
+                let g: Box<dyn SendGate> = Box::new(InspectGate);
+                g
+            }))
+        };
+        let engine = Engine::open_existing_with_specs(
+            eng_store,
+            ManualClock::new(now),
+            default_validators(),
+            known,
+            (Box::new(default_evaluators()), gate),
+        )
+        .unwrap();
+        let (vals, mut evals) = (default_validators(), default_evaluators());
+        let proj = SeatProjection::from_active_inputs(
+            store.read_active_projection(None).unwrap(),
+            known,
+            (&vals, &mut evals),
+        )
+        .unwrap();
+        let src = ProjectedStranded::new(&proj, &vals, &mut evals);
+        assert_eq!(
+            stranded_cases(&src, |_| false),
+            stranded_cases(&engine, |_| false),
+            "stranded_cases mismatch on live trail copy"
+        );
+    }
+
+    const STRANDED_SPEC: &str = r#"{
+        "format":"telar.spec/1","name":"stranded-parity","root":"work",
+        "schemas":{
+            "empty":{"kind":"struct","fields":{}},
+            "choice":{"kind":"union","tag":"_tag","variants":{"Loop":{"kind":"struct","fields":{}},"Go":{"kind":"struct","fields":{}}}}
+        },
+        "classes":{"ops":{"authorizedRoles":["lead"],"requires":[],"admitsImpossible":false}},
+        "roles":{"lead":{"view":"all"},"worker":{"view":"blind"}},
+        "checks":{"check.ready":{"input":"empty"}},
+        "actions":{},"messages":{},
+        "protocols":{
+            "work":{
+                "states":["open","done"],"start":"open","final":["done"],
+                "data":"empty","children":["gate"],
+                "steps":[
+                    {"name":"loop","from":"open","to":"open","bound":{"max":1,"onLimit":"lead"},"needs":[{"kind":"answer","roles":["lead"],"shape":"choice","variants":["Loop"]}],"then":[]},
+                    {"name":"finish","from":"open","to":"done","needs":[{"kind":"check","check":"check.ready","args":{},"expect":true}],"then":[]}
+                ]
+            },
+            "gate":{
+                "states":["open","done"],"start":"open","final":["done"],
+                "data":"empty","children":[],
+                "steps":[{"name":"done","from":"open","to":"done","needs":[{"kind":"check","check":"check.ready","args":{},"expect":true}],"then":[]}]
+            }
+        },
+        "roster":{"seating":{},"bindings":{"lead":{"by":"all"},"worker":{"by":"case"}},"caps":{},"grants":{}}
+    }"#;
+
+    fn seed_stranded_fixture(dir: &Path) -> (TestEngine, SeatId, SeatId, CaseId, CaseId) {
+        let mut engine = new_engine(dir, STRANDED_SPEC);
+        let lead = engine
+            .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+        let c1 = open_work(&mut engine);
+        let gate = engine
+            .open_case_with(OpenCaseRequest {
+                protocol: ProtocolName::new("gate").unwrap(),
+                parent: Some(c1.clone()),
+                for_role: None,
+                scope: None,
+                data: dm(&[]),
+            })
+            .unwrap()
+            .case_id;
+        let worker = engine
+            .bind_seat(
+                RoleName::new("worker").unwrap(),
+                SeatKey::Case {
+                    case_id: gate.clone(),
+                },
+            )
+            .unwrap()
+            .seat_id;
+        answer(&mut engine, &c1, &lead, &dm(&[("_tag", json!("Loop"))]));
+        hit_bound(&mut engine, &c1, &lead, &dm(&[("_tag", json!("Loop"))]));
+        engine
+            .record_wait(
+                &c1,
+                &lead,
+                vec![WaitTarget::Case {
+                    case_id: gate.clone(),
+                }],
+                None,
+            )
+            .unwrap();
+        (engine, lead, worker, c1, gate)
+    }
+
+    #[test]
+    fn show_parity_stranded_broken_gate_spent_loop_and_read_snapshot() {
+        let dir = scratch("show-parity-stranded-read-snapshot").unwrap();
+        let (engine, lead, worker, c1, gate) = seed_stranded_fixture(&dir);
+        let (vals, mut evals) = (default_validators(), default_evaluators());
+        let proj = SeatProjection::from_active_inputs(
+            engine.store().read_active_projection(None).unwrap(),
+            &[],
+            (&vals, &mut evals),
+        )
+        .unwrap();
+        let src = ProjectedStranded::new(&proj, &vals, &mut evals);
+        assert_eq!(
+            stranded_cases(&src, |_| false),
+            stranded_cases(&engine, |_| false)
+        );
+        let fault = |c: &AwaitedCheck| c.check().as_str() == "check.ready";
+        let broken_proj = stranded_cases(&src, fault);
+        assert_eq!(broken_proj, stranded_cases(&engine, fault));
+        assert!(broken_proj.iter().any(|(s, _)| s.id() == &gate));
+        for seat in [&lead, &worker] {
+            let principal = Principal::Seat(seat.clone());
+            let (_, full_snap) =
+                replay_view_from_store_with(engine.store(), &vals, &mut evals, &principal).unwrap();
+            let proj_snap = proj.read_snapshot(&principal, (&vals, &mut evals));
+            assert_eq!(proj_snap.upto(), full_snap.upto());
+            assert_eq!(
+                proj_snap.scope().seats(&SeatFilter::default()),
+                full_snap.scope().seats(&SeatFilter::default())
+            );
+            for cid in [&c1, &gate] {
+                assert_eq!(proj_snap.scope().case(cid), full_snap.scope().case(cid));
+                assert_eq!(proj_snap.debts(cid), full_snap.debts(cid));
+            }
+        }
+    }
+
+    #[test]
+    fn show_parity_copy_view_only_copies_referenced_spec_artifacts() {
+        let dir = scratch("show-parity-copy-view-specs").unwrap();
+        let mut engine = new_engine(&dir, SPEC_V1);
+        let c1 = open_parent(&mut engine, dm(&[("area", json!("a1"))]));
+        let (k1, w1) = open_child(&mut engine, &c1, "old");
+        answer(&mut engine, &k1, &w1, &dm(&[]));
+        engine.close_seat(&w1).unwrap();
+
+        engine.adopt_spec(spec(SPEC_V2), None).unwrap();
+        let c2 = open_parent(&mut engine, dm(&[("area", json!("a2"))]));
+        let (k2, w2) = open_child(&mut engine, &c2, "new");
+        let (vals, mut evals) = (default_validators(), default_evaluators());
+        let proj = SeatProjection::from_active_inputs(
+            engine
+                .store()
+                .read_active_projection(Some(w2.as_str()))
+                .unwrap(),
+            &[],
+            (&vals, &mut evals),
+        )
+        .unwrap();
+        let principal = Principal::Seat(w2);
+        let snap = proj.read_snapshot(&principal, (&vals, &mut evals));
+        let view_store = build_view_store(engine.store(), &snap, &principal).unwrap();
+        assert_eq!(engine.store().read_spec_artifacts().unwrap().len(), 2);
+        assert_eq!(view_store.read_spec_artifacts().unwrap().len(), 1);
+        let rows = select_on_view_store(
+            &view_store,
+            "SELECT id FROM cases ORDER BY id",
+            &serde_json::Map::new(),
+            &snap,
+            10_000,
+        )
+        .unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec![c2.as_str(), k2.as_str()]);
     }
 
     fn is_blind_seat(world: &ReplayedWorld, role: &RoleName) -> bool {

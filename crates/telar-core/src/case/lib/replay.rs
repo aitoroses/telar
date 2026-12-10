@@ -14,7 +14,8 @@ use super::restage::restage_batch;
 use super::rule_version::{RuleVersion, batch_version};
 use super::table_apply::join_display;
 use super::{
-    ActiveWait, AwaitedCheck, CaseSnapshot, PendingAction, ReplayError, Seams, WorldReducer,
+    ActiveWait, AwaitedCheck, CasePhase, CaseSnapshot, PendingAction, ReplayError, Seams,
+    WorldReducer,
 };
 use crate::protocol::{CaseId, CasesHash, CasesSpec, RoleName, ValidatorRegistry};
 use crate::seat::{Principal, SeatId, SeatRecord, SeatView};
@@ -25,7 +26,7 @@ use crate::trail::{
 use crate::world::{CheckEvaluator, NoEvaluators, TimestampMs};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReplayedWorld {
     specs: BTreeMap<CasesHash, CasesSpec>,
     cases: BTreeMap<CaseId, CaseSnapshot>,
@@ -384,6 +385,50 @@ pub(super) fn build_replayed_world(
     }
 }
 
+pub(super) fn build_replayed_world_for_seats(
+    reducer: &WorldReducer,
+    seat_ids: &[SeatId],
+    (vals, evals): Seams<'_>,
+) -> ReplayedWorld {
+    let (a, t) = (&reducer.artifacts, &reducer.table);
+    let mut world = ReplayedWorld {
+        specs: a.clone(),
+        cases: reducer.snapshots(),
+        seats: t.seats.clone(),
+        role_availability: t.role_availability.clone(),
+        pending_actions: t.pending_actions.values().cloned().collect(),
+        active_waits: collect_active_waits(reducer),
+        extension_observations: reducer.extension_observations.clone(),
+        case_state_since: state_since(reducer),
+        ..ReplayedWorld::default()
+    };
+    for (cid, rec) in &t.cases {
+        if rec.snapshot.phase == CasePhase::Open {
+            let d = compute_case_debts(a, t, (cid, None, Listing::Owed), (vals, &mut *evals));
+            world.debts.insert(cid.clone(), d);
+            if let Some(p) = compute_case_progress(a, t, cid, (vals, &mut *evals)) {
+                world.case_progress.insert(cid.clone(), p);
+            }
+        }
+    }
+    for sid in seat_ids.iter().filter(|s| t.seats.contains_key(*s)) {
+        let d = compute_seat_debts(a, t, (sid, Listing::Owed), (vals, &mut *evals));
+        let opt = compute_seat_optional_steps(a, t, sid, (vals, &mut *evals));
+        world.seat_debts.insert(sid.clone(), d);
+        world.seat_optional_steps.insert(sid.clone(), opt);
+        world
+            .seat_messages
+            .insert(sid.clone(), compute_seat_messages(t, sid));
+        if let Some(v) = compute_table_seat_view(a, t, sid) {
+            world.seat_views.insert(sid.clone(), v);
+        }
+        if let Some(b) = compute_seat_brief(a, t, sid, (vals, &mut *evals)) {
+            world.seat_briefs.insert(sid.clone(), b);
+        }
+    }
+    world
+}
+
 fn state_since(r: &WorldReducer) -> BTreeMap<CaseId, TimestampMs> {
     let f = |(c, rec): (&CaseId, &super::CaseRecord)| (c.clone(), rec.state_since);
     r.table.cases.iter().map(f).collect()
@@ -512,6 +557,13 @@ pub(super) fn load_stored_spec_artifacts(
     known_specs: &[CasesSpec],
 ) -> Result<(), ReplayError> {
     for raw_artifact in raw_artifacts {
+        if let Some(known) = known_specs.iter().find(|spec| {
+            spec.cases_hash().as_str() == raw_artifact.cases_hash
+                && spec.canonical_cases_json() == raw_artifact.canonical_json
+        }) {
+            reducer.register_artifact(known.clone());
+            continue;
+        }
         let checked = raw_artifact.check().map_err(|err| {
             if let TrailError::ArtifactHashMismatch { expected, actual } = err {
                 ReplayError::ArtifactHashMismatch { expected, actual }
@@ -525,12 +577,6 @@ pub(super) fn load_stored_spec_artifacts(
             .get(checked.cases_hash())
             .is_some_and(|existing| existing.canonical_cases_json() == canonical)
         {
-            continue;
-        }
-        if let Some(known) = known_specs.iter().find(|spec| {
-            spec.cases_hash() == checked.cases_hash() && spec.canonical_cases_json() == canonical
-        }) {
-            reducer.register_artifact(known.clone());
             continue;
         }
         let hash = checked.cases_hash().as_str().to_owned();

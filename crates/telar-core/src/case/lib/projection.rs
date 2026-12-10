@@ -4,23 +4,33 @@ use super::computed::{BatchEvaluator, CaseSeams, RecordedPlugins, recorded_answe
 use super::delivery::{MessageMeta, apply_delivery_inner, record_message_and_queue_deliveries};
 use super::effects::ChildOpenPolicy;
 use super::moves::apply_projected_case_moved;
+use super::needs::{PeerEval, case_awaited_cases};
+use super::next_steps::{NextStep, compute_next_steps};
+use super::queries::{
+    Listing, MessageMove, OpenDebt, OpenReceipt, compute_message_moves, compute_open_receipts,
+    compute_seat_debts, compute_spent_steps,
+};
+use super::read::{ReadScope, ReadSnapshot};
 use super::reducer::{apply_open_projected, apply_t5a_fact};
-use super::replay::{ReplayedWorld, build_replayed_world, load_stored_spec_artifacts};
+use super::replay::{ReplayedWorld, build_replayed_world_for_seats, load_stored_spec_artifacts};
 use super::rule_version::RuleVersion;
 use super::steps::{mutate_case_data, record_state_entry};
 use super::table_apply::{
     case_listens_for_check, impossible_step, proto_for, record_case_cancelled,
 };
 use super::{
-    ActiveWait, AnswerEvidence, BatchAnswer, CasePhase, CaseTable, ExactCheckArgs, PendingAction,
-    ReplayError, Seams, StepMove, WorldReducer,
+    ActiveWait, AnswerEvidence, AwaitedCheck, BatchAnswer, CasePhase, CaseSnapshot, CaseTable,
+    ExactCheckArgs, PendingAction, ReplayError, Seams, StepMove, WorldReducer,
 };
-use crate::protocol::{CasesHash, CasesSpec, FactId, ValidatorRegistry};
-use crate::seat::SeatLabels;
+use crate::protocol::{
+    CaseId, CasesHash, CasesSpec, CheckId, DataMap, FactId, StepName, ValidatorRegistry,
+};
+use crate::seat::{Principal, SeatId, SeatLabels, SeatRecord};
 use crate::trail::{
     CheckMethod, Entry, Fact, MessageOrigin, StoredEntry, StoredRulesArtifact, StoredSpecArtifact,
 };
-use crate::world::SendOrigin;
+use crate::world::{SendOrigin, TimestampMs};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActiveProjectionHead {
@@ -45,10 +55,13 @@ pub struct ProjectionHead {
     pub last_fact_id: Option<FactId>,
 }
 
+pub type CaseGateContext<'a> = (Option<&'a ActiveWait>, Option<&'a CasesSpec>, Vec<NextStep>);
+
 #[derive(Debug, Clone)]
 pub struct SeatProjection {
     reducer: WorldReducer,
     head: ProjectionHead,
+    last_at: Option<TimestampMs>,
 }
 
 impl SeatProjection {
@@ -71,6 +84,7 @@ impl SeatProjection {
             prev = seq;
             entries.push(e);
         }
+        let last_at = entries.iter().map(Entry::at).max();
         for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
             let (mut plugins, mut memo) = (RecordedPlugins(&mut *evals), recorded_answers(batch)?);
             let mut eval = BatchEvaluator::new(&mut plugins, &mut memo);
@@ -80,7 +94,11 @@ impl SeatProjection {
             red.table.clear_batch_state();
         }
         red.table.state_seq = head.last_seq;
-        Ok(Self { reducer: red, head })
+        Ok(Self {
+            reducer: red,
+            head,
+            last_at,
+        })
     }
 
     #[must_use]
@@ -89,8 +107,93 @@ impl SeatProjection {
     }
 
     #[must_use]
-    pub fn build_world(&self, seams: Seams<'_>) -> ReplayedWorld {
-        build_replayed_world(&self.reducer, Vec::new(), seams)
+    pub const fn last_at(&self) -> Option<TimestampMs> {
+        self.last_at
+    }
+    #[must_use]
+    pub const fn seats(&self) -> &BTreeMap<SeatId, SeatRecord> {
+        &self.reducer.table.seats
+    }
+    #[must_use]
+    pub fn snapshots(&self) -> BTreeMap<CaseId, CaseSnapshot> {
+        self.reducer.snapshots()
+    }
+    #[must_use]
+    pub fn adopted_spec(&self) -> Option<&CasesSpec> {
+        self.reducer
+            .adopted()
+            .and_then(|a| self.reducer.artifacts.get(&a.cases))
+            .or_else(|| self.reducer.artifacts.values().next())
+    }
+    #[must_use]
+    pub fn open_receipts(&self) -> Vec<OpenReceipt> {
+        compute_open_receipts(&self.reducer.artifacts, &self.reducer.table)
+    }
+    #[must_use]
+    pub fn debt_spent_steps(&self, debt: &OpenDebt) -> Option<Vec<StepName>> {
+        compute_spent_steps(&self.reducer.artifacts, &self.reducer.table, debt)
+    }
+    #[must_use]
+    pub fn case_check_outcome(
+        &self,
+        cid: &CaseId,
+        check: &CheckId,
+        args: &DataMap,
+    ) -> Option<bool> {
+        let obs = &self.reducer.table.cases.get(cid)?.observations;
+        obs.get(&(check.clone(), ExactCheckArgs(args.clone())))
+            .copied()
+    }
+    #[must_use]
+    pub fn shown_debts(&self, (vals, evals): Seams<'_>) -> Vec<(SeatId, OpenDebt)> {
+        let (a, t) = (&self.reducer.artifacts, &self.reducer.table);
+        let active = t.seats.iter().filter(|(_, r)| r.as_active().is_some());
+        active
+            .flat_map(|(s, _)| {
+                compute_seat_debts(a, t, (s, Listing::Answerable), (vals, &mut *evals))
+                    .into_iter()
+                    .map(|d| (s.clone(), d))
+            })
+            .collect()
+    }
+    #[must_use]
+    pub fn message_moves(&self, cid: &CaseId, seams: Seams<'_>) -> Vec<MessageMove> {
+        compute_message_moves(&self.reducer.artifacts, &self.reducer.table, cid, seams)
+    }
+    #[must_use]
+    pub fn case_awaited_checks(&self, cid: &CaseId, seams: Seams<'_>) -> Vec<AwaitedCheck> {
+        self.reducer.case_awaited_checks(cid, seams)
+    }
+    #[must_use]
+    pub fn awaited_cases(&self, cid: &CaseId, (vals, evals): Seams<'_>) -> BTreeSet<CaseId> {
+        let mut eval = PeerEval::Check(vals, evals);
+        case_awaited_cases(
+            (&self.reducer.artifacts, &self.reducer.table),
+            cid,
+            &mut eval,
+        )
+    }
+    #[must_use]
+    pub fn case_gate_context(&self, cid: &CaseId, seams: Seams<'_>) -> CaseGateContext<'_> {
+        let (a, t) = (&self.reducer.artifacts, &self.reducer.table);
+        let rec = t.cases.get(cid);
+        (
+            rec.and_then(|r| r.active_wait.as_ref()),
+            rec.and_then(|r| a.get(r.snapshot.spec_version())),
+            compute_next_steps(a, t, cid, seams),
+        )
+    }
+    #[must_use]
+    pub fn build_world_for_seats(&self, seat_ids: &[SeatId], seams: Seams<'_>) -> ReplayedWorld {
+        build_replayed_world_for_seats(&self.reducer, seat_ids, seams)
+    }
+    #[must_use]
+    pub fn read_snapshot(&self, principal: &Principal, seams: Seams<'_>) -> ReadSnapshot {
+        ReadScope::new(&self.reducer.table, &self.reducer.artifacts, principal).snapshot(
+            &self.reducer.artifacts,
+            self.head.last_seq,
+            seams,
+        )
     }
 }
 

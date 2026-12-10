@@ -2,10 +2,9 @@ use super::context::{Context, seat_address};
 use super::home::{CliEnv, InstallationHome, read_env};
 use super::query::open_readonly_store;
 use super::refusal::{cli_refusal, render_refusal};
+use super::show::load_show_projection;
 use super::{default_evaluators, default_validators};
-use telar_core::case::{
-    DebtSubject, Engine, Refusal, ReplayedWorld, replay_from_store_with, seat_is_actionable,
-};
+use telar_core::case::{DebtSubject, Engine, Refusal, ReplayedWorld, seat_is_actionable};
 use telar_core::protocol::{CaseId, FactId, NonEmptyString};
 use telar_core::seat::{SeatHolder, SeatId, SeatPhase, SeatRecord};
 use telar_core::world::ManualClock;
@@ -276,15 +275,13 @@ fn interim_seat_by_identity_in_context_instance(
             "Run telar host once to create the trail.",
         ))
     })?;
-    let world = replay_from_store_with(&store, &default_validators(), &mut default_evaluators())
-        .map_err(|err| {
-            render_refusal(&cli_refusal(
-                "REPLAY_ERROR",
-                err.to_string(),
-                "Run telar replay to see where the trail breaks.",
-            ))
-        })?;
-    let seats: Vec<SeatId> = world
+    let proj = load_show_projection(
+        &store,
+        None,
+        (&default_validators(), &mut default_evaluators()),
+    )
+    .map_err(|r| render_refusal(&r))?;
+    let seats: Vec<SeatId> = proj
         .seats()
         .values()
         .filter(|seat| seat.phase() == SeatPhase::Active)

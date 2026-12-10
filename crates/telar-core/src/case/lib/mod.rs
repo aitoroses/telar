@@ -53,7 +53,7 @@ pub use self::optional_steps::OptionalStep;
 pub use self::progress::{CaseProgress, MissingNeed, UnreadCaseMessage};
 pub use self::project::{ProjectedCase, project_cases};
 pub use self::projection::{
-    ActiveProjectionHead, ActiveProjectionInputs, ProjectionHead, SeatProjection,
+    ActiveProjectionHead, ActiveProjectionInputs, CaseGateContext, ProjectionHead, SeatProjection,
 };
 pub use self::queries::{
     AnswerNeed, DebtReason, DebtSubject, MessageMove, OpenDebt, OpenReceipt, ReceiptKind,
