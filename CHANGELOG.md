@@ -1,5 +1,13 @@
 # Changelog
 
+## [6.16.0](https://github.com/aitoroses/telar/compare/v6.15.1...v6.16.0) (2026-12-11)
+
+
+### Features
+
+* **core,view,sdk:** add evidence-gated class delegation and authorization links ([#553](https://github.com/aitoroses/telar/issues/553)) ([f05efc8](https://github.com/aitoroses/telar/commit/f05efc85805c06cabe6fb39b369058ddcd9c790c))
+* **host,std:** keep runner poll state out of seat-bound trail facts ([#556](https://github.com/aitoroses/telar/issues/556)) ([3b28be4](https://github.com/aitoroses/telar/commit/3b28be4f7c35794f92a41d180f6c439be4fe9ac3))
+
 ## [6.15.1](https://github.com/aitoroses/telar/compare/v6.15.0...v6.15.1) (2026-12-11)
 
 
