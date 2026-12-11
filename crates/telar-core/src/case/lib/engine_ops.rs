@@ -116,7 +116,7 @@ fn admit_state_answer<S: TrailStore, C: Clock>(
                 if !admitted.debt().shape().is_bound_resolution() {
                     let answer = (admitted.role(), admitted.payload());
                     let (_, step) = admitted_step(spec, rec, answer)?;
-                    check_seat_label_with_guide(&step, eligible.record(), rec)?;
+                    check_seat_label_with_guide(step, eligible.record(), rec)?;
                 }
                 return Ok(admitted);
             }
@@ -266,15 +266,15 @@ pub(super) fn run_submit_answer<S: TrailStore, C: Clock>(
     }
     let answer = (admitted.role(), admitted.payload());
     let (proto, step) = admitted_step(&spec, rec, answer)?;
-    check_seat_label_with_guide(&step, eligible.record(), rec)?;
-    commit_checked_answer(engine, &spec, seat_id, (proto, &step), admitted)
+    check_seat_label_with_guide(step, eligible.record(), rec)?;
+    commit_checked_answer(engine, &spec, seat_id, (proto, step), admitted)
 }
 
 pub(super) fn admitted_step<'a>(
     spec: &'a CasesSpec,
     rec: &CaseRecord,
     (role, payload): (&RoleName, &DataMap),
-) -> Result<(&'a ProtocolSpec, StepSpec), EngineError> {
+) -> Result<(&'a ProtocolSpec, &'a StepSpec), EngineError> {
     let key = (rec.snapshot.state().clone(), role.clone());
     let shape = (spec.protocols().get(rec.snapshot.protocol()))
         .and_then(|proto| proto.role_answer_shapes.get(&key));
@@ -288,7 +288,7 @@ pub(super) fn variant_step<'a>(
     rec: &CaseRecord,
     role: &RoleName,
     variant: Option<&str>,
-) -> Result<(&'a ProtocolSpec, StepSpec), EngineError> {
+) -> Result<(&'a ProtocolSpec, &'a StepSpec), EngineError> {
     let proto = lookup_proto(spec, rec.snapshot.protocol())?;
     let key = (rec.snapshot.state().clone(), role.clone());
     let Some(shape_info) = proto.role_answer_shapes.get(&key) else {
@@ -520,11 +520,11 @@ pub(super) fn stage_bound_answer(
     }
 }
 
-fn resolve_step_for_variant(
-    proto: &ProtocolSpec,
+fn resolve_step_for_variant<'a>(
+    proto: &'a ProtocolSpec,
     info: &AdmittedRoleAnswerShape,
     variant: Option<&str>,
-) -> Result<StepSpec, EngineError> {
+) -> Result<&'a StepSpec, EngineError> {
     let Some(step_name) = info.resolve_variant(variant) else {
         return Err(EngineError::InvalidAnswerShape {
             problems: Box::new(root_problem(
@@ -536,7 +536,6 @@ fn resolve_step_for_variant(
     };
     proto
         .step_by_name(step_name)
-        .cloned()
         .ok_or_else(|| EngineError::InvalidAnswerShape {
             problems: Box::new(root_problem(
                 &format!("unknown step {step_name}"),

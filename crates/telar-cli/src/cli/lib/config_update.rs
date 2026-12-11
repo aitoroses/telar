@@ -137,7 +137,7 @@ fn declared_config_name(
     text: &str,
     collected: &BTreeMap<String, CollectedModule>,
 ) -> Option<String> {
-    evaluate_for_check(text, collected)
+    evaluate_for_check(text, collected, CachePolicy::ReadWrite)
         .ok()
         .and_then(|ev| config_name(&ev.config).ok())
         .map(|name| name.as_str().to_owned())

@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use telar_powers::process::ExitCode;
 use telar_scenario::explore::{ExploreOptions, explore};
-use telar_scenario::loader::load_scenario_from_str;
+use telar_scenario::loader::{SpecAdmissionCache, load_scenario_from_value_cached};
 use telar_scenario::runner::{RunOptions, seed_trail};
 
 #[derive(clap::Args)]
@@ -35,7 +35,10 @@ pub(super) fn cmd_explore<O: Write, E: Write>(
         Ok(loaded) => loaded,
         Err(refusal) => return streams.refused(&refusal),
     };
-    let run = |index, test: &InstallationTest| explore_test(index, test, bounds, &loaded.plugins);
+    let spec_cache = SpecAdmissionCache::new();
+    let run = |index, test: &InstallationTest| {
+        explore_test(index, test, bounds, &loaded.plugins, &spec_cache)
+    };
     let mut code = 0u8;
     for report in run_in_order(&loaded.tests, default_jobs(), run) {
         streams.out.write_all(&report.out)?;
@@ -50,6 +53,7 @@ fn explore_test(
     test: &InstallationTest,
     bounds: &ExploreArgs,
     plugins: &ScenarioPlugins,
+    spec_cache: &SpecAdmissionCache,
 ) -> TestReport {
     let mut report = TestReport::default();
     let display = format!("test {index}");
@@ -57,7 +61,13 @@ fn explore_test(
     let explored = if test.fails_with.is_some() {
         writeln!(streams.0, "SKIPPED {display} ({}): must fail", test.id()).map(|()| 0)
     } else {
-        explore_scenario(&display, &test.scenario, bounds, plugins, streams)
+        explore_scenario(
+            &display,
+            &test.scenario,
+            bounds,
+            (plugins, spec_cache),
+            streams,
+        )
     };
     report.code = explored.unwrap_or(2);
     report
@@ -67,10 +77,10 @@ fn explore_scenario(
     display: &str,
     scenario: &Value,
     bounds: &ExploreArgs,
-    plugins: &ScenarioPlugins,
+    (plugins, spec_cache): (&ScenarioPlugins, &SpecAdmissionCache),
     (out, err): (&mut Vec<u8>, &mut Vec<u8>),
 ) -> io::Result<u8> {
-    let scenario = match load_scenario_from_str(&scenario.to_string(), None, "") {
+    let scenario = match load_scenario_from_value_cached(scenario, spec_cache) {
         Ok(scenario) => scenario,
         Err(issues) => {
             write_issues(display, &issues, err)?;

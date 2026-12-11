@@ -5,7 +5,7 @@ use super::configuration::{
 use super::installation::{evaluate_locked_config_in, verified_installation_in};
 use super::js_transport::JsTransport;
 use super::query::{RowMaps, admit_views_for_check, decode_row_maps, parse_view_example};
-use super::read_model::{Now, select_with_read_model};
+use super::read_model::{Now, select_many_installation};
 use super::refusal::cli_refusal;
 use super::{Streams, default_evaluators, default_validators, report_outcome, write_issues};
 use core::num::NonZero;
@@ -17,13 +17,12 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::thread;
 use telar_core::case::Refusal;
-use telar_core::seat::Principal;
 use telar_core::trail::TrailStore;
 use telar_core::world::TimestampMs;
 use telar_powers::process::{CallDeadline, ExitCode};
-use telar_scenario::loader::load_scenario_from_str;
+use telar_scenario::loader::{SpecAdmissionCache, load_scenario_from_value_cached};
 use telar_scenario::runner::{RunOptions, run_loaded_scenario_then};
-use telar_store::sqlite::SqliteTrailStore;
+use telar_store::sqlite::{SelectQuery, SqliteTrailStore};
 use telar_view::build::{self, InstanceViewRows, ViewFilter, ViewInputs};
 use telar_view::doc::ViewMeta;
 use telar_view::layout::{Layout, Toggle};
@@ -120,8 +119,10 @@ pub(super) fn cmd_test<O: Write, E: Write>(
             return streams.refused(&refusal);
         }
     };
-    let run =
-        |index, test: &InstallationTest| run_test(index, test, &loaded.plugins, &loaded.views);
+    let spec_cache = SpecAdmissionCache::new();
+    let run = |index, test: &InstallationTest| {
+        run_test(index, test, &loaded.plugins, &loaded.views, &spec_cache)
+    };
     let reports = run_in_order(&loaded.tests, default_jobs(), run);
     let mut code = 0;
     let mut proofs = 0usize;
@@ -380,6 +381,8 @@ fn load_test_items(
     }
 }
 
+const STREAM_GC_THRESHOLD_BYTES: usize = 24 * 1024 * 1024;
+
 fn pull_test_stream(
     transport: &mut JsTransport,
     first: Value,
@@ -396,7 +399,9 @@ fn pull_test_stream(
             }
             (false, Some(test)) => {
                 tests.push(test);
-                transport.run_gc();
+                if transport.memory_usage_bytes() > STREAM_GC_THRESHOLD_BYTES {
+                    transport.run_gc();
+                }
                 reply = installation_call_with(transport, "install:test", json!({ "next": true }))
                     .map_err(test_refusal)?;
             }
@@ -477,10 +482,11 @@ fn run_test(
     test: &InstallationTest,
     plugins: &ScenarioPlugins,
     views: &[RunnableView],
+    spec_cache: &SpecAdmissionCache,
 ) -> TestReport {
     let mut report = TestReport::default();
     let display = format!("test {index}");
-    if let Err(error) = play_test(&display, test, plugins, views, &mut report) {
+    if let Err(error) = play_test(&display, test, (plugins, spec_cache), views, &mut report) {
         report.code = 1;
         report
             .err
@@ -529,10 +535,53 @@ fn must_fail(
     report
 }
 
+type TestSelection = (Vec<Selected>, Vec<Selected>, i64);
+
+fn select_test_queries(
+    store: &SqliteTrailStore,
+    test: &InstallationTest,
+    views: &[RunnableView],
+) -> TestSelection {
+    let view_slice = if test.fails_with.is_none() {
+        views
+    } else {
+        &[]
+    };
+    let mut queries: Vec<SelectQuery<'_>> =
+        Vec::with_capacity(test.proofs.len().saturating_add(view_slice.len()));
+    for proof in &test.proofs {
+        queries.push((proof.sql.as_str(), &proof.params));
+    }
+    for rv in view_slice {
+        queries.push((rv.sql.as_str(), &rv.params));
+    }
+    let mut all_selected: Vec<Selected> =
+        match select_many_installation(store, &queries, Now::LastFact) {
+            Ok(batch) => batch
+                .into_iter()
+                .map(|item| {
+                    item.map(|rows| rows.into_iter().map(Value::Object).collect())
+                        .map_err(|err| err.to_string())
+                })
+                .collect(),
+            Err(err) => {
+                let message = err.to_string();
+                queries.iter().map(|_| Err(message.clone())).collect()
+            }
+        };
+    let view_rows = all_selected.split_off(test.proofs.len());
+    let last_ms = store
+        .read_all()
+        .ok()
+        .and_then(|all| all.last().map(|e| e.at_ms))
+        .unwrap_or(0);
+    (all_selected, view_rows, last_ms)
+}
+
 fn play_test(
     display: &str,
     test: &InstallationTest,
-    plugins: &ScenarioPlugins,
+    (plugins, spec_cache): (&ScenarioPlugins, &SpecAdmissionCache),
     views: &[RunnableView],
     report: &mut TestReport,
 ) -> io::Result<()> {
@@ -541,7 +590,7 @@ fn play_test(
         err: &mut report.err,
         format: Format::Text,
     };
-    let loaded = match load_scenario_from_str(&test.scenario.to_string(), None, "") {
+    let loaded = match load_scenario_from_value_cached(&test.scenario, spec_cache) {
         Ok(loaded) => loaded,
         Err(issues) => {
             write_issues(display, &issues, streams.err)?;
@@ -555,25 +604,7 @@ fn play_test(
         .with_evaluators(default_evaluators())
         .with_plugins(Some(active));
     let (outcome, selected) = run_loaded_scenario_then(&loaded, options, |store| {
-        let proof_rows = test
-            .proofs
-            .iter()
-            .map(|proof| select_sql(store, &proof.sql, &proof.params))
-            .collect::<Vec<_>>();
-        let view_rows = if test.fails_with.is_none() {
-            views
-                .iter()
-                .map(|rv| select_sql(store, &rv.sql, &rv.params))
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        let last_ms = store
-            .read_all()
-            .ok()
-            .and_then(|all| all.last().map(|e| e.at_ms))
-            .unwrap_or(0);
-        (proof_rows, view_rows, last_ms)
+        select_test_queries(store, test, views)
     });
     report.code = report_outcome(display, &loaded.id, outcome, &mut streams)?;
     report.label = format!("{display} ({})", loaded.id);
@@ -583,12 +614,6 @@ fn play_test(
         report.last_fact_ms = last_ms;
     }
     Ok(())
-}
-
-fn select_sql(store: &SqliteTrailStore, sql: &str, params: &Map<String, Value>) -> Selected {
-    select_with_read_model(store, sql, params, Now::LastFact, &Principal::Installation)
-        .map(|rows| rows.into_iter().map(Value::Object).collect())
-        .map_err(|err| err.to_string())
 }
 
 fn prove(

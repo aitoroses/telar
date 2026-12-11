@@ -93,7 +93,13 @@ fn init_uncovered_roles(
     namespace: &str,
 ) -> Vec<String> {
     let config = collect_modules(cwd, minimal_config)
-        .and_then(|collected| evaluate_for_check(minimal_config, &collected))
+        .and_then(|collected| {
+            evaluate_for_check(
+                minimal_config,
+                &collected,
+                super::release::CachePolicy::ReadWrite,
+            )
+        })
         .map_or_else(|_| json!({ "name": namespace }), |ev| ev.config);
     let Ok(mut transport) = JsTransport::open(module, CallDeadline::default_call()) else {
         return Vec::new();

@@ -8,7 +8,7 @@ use crate::protocol::{
 use crate::seat::{ActiveSeat, SeatId, SeatRecord, seat_eligible_for_case};
 use std::collections::BTreeMap;
 
-type StepVariantsMap = BTreeMap<StepName, (StepSpec, Vec<String>)>;
+type StepVariantsMap<'a> = BTreeMap<StepName, (&'a StepSpec, Vec<String>)>;
 type ShapeVariants = (Option<SchemaName>, Option<Vec<String>>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,11 +63,11 @@ fn collect_debt_optional_steps(
     let shape = SchemaName::new(debt.shape().as_str()).ok();
     let Some(vs) = debt.variants() else {
         if let Ok((_, step)) = variant_step(spec, rec, debt.role(), None) {
-            insert_step(out, rec, debt, &step, (shape, None));
+            insert_step(out, rec, debt, step, (shape, None));
         }
         return;
     };
-    let mut grouped: StepVariantsMap = BTreeMap::new();
+    let mut grouped: StepVariantsMap<'_> = BTreeMap::new();
     for v in vs {
         if let Ok((_, step)) = variant_step(spec, rec, debt.role(), Some(v.as_str())) {
             let entry = grouped
@@ -79,7 +79,7 @@ fn collect_debt_optional_steps(
         }
     }
     for (_, (step, variants)) in grouped {
-        insert_step(out, rec, debt, &step, (shape.clone(), Some(variants)));
+        insert_step(out, rec, debt, step, (shape.clone(), Some(variants)));
     }
 }
 

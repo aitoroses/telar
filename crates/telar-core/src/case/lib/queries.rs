@@ -652,14 +652,14 @@ pub(super) fn compute_spent_steps(
     for variant in candidates(debt.variants()) {
         let (proto, step) = variant_step(spec, rec, debt.role(), variant).ok()?;
         let first_hit = matches!(
-            bound_outcome(rec, proto, &step),
+            bound_outcome(rec, proto, step),
             BoundOutcome::FirstHit { .. }
         );
         if first_hit || !rec.spent_loops.contains(&step.name) {
             return None;
         }
         if !steps.contains(&step.name) {
-            steps.push(step.name);
+            steps.push(step.name.clone());
         }
     }
     Some(steps)

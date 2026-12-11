@@ -7,7 +7,7 @@ use super::config_modules::{
 use super::config_types::check_config_types;
 use super::home::files_for_dir;
 use super::installation::{CONFIG, LoadedImport, plugin_factory, plugin_factory_with_transport};
-use super::js_transport::{JsFactory, JsTransport, WorldStubs, installation_capabilities};
+use super::js_transport::{JsFactory, JsPool, JsTransport, WorldStubs, installation_capabilities};
 use super::observers::validate_observers_with_installation;
 use super::refusal::cli_refusal;
 use super::release::CachePolicy;
@@ -56,6 +56,7 @@ pub(super) struct HostAdmitted {
     pub spec: InstallationSpec,
     pub module: VerifiedModule,
     pub plugins: PluginSet,
+    pub js_pool: Arc<JsPool>,
     pub loaded_imports: Vec<LoadedImport>,
     pub local_imports: BTreeMap<String, String>,
     pub config_hash: String,
@@ -64,14 +65,15 @@ pub(super) struct HostAdmitted {
 pub(super) fn admit_config_for_host(dir: &Path) -> Result<HostAdmitted, Refusal> {
     let admitted = admitted_config(dir).map_err(check_refusal)?;
     let module = admitted.module.clone();
-    let plugins =
-        configured_plugins_with_transport(&admitted.source, admitted.module, admitted.transport)
+    let (plugins, js_pool) =
+        configured_plugins_and_pool(&admitted.source, admitted.module, admitted.transport)
             .map_err(|err| check_refusal(ConfigFailure::Failed(err)))?;
     Ok(HostAdmitted {
         config: admitted.config,
         spec: admitted.spec,
         module,
         plugins,
+        js_pool,
         loaded_imports: admitted.loaded_imports,
         local_imports: admitted.local_imports,
         config_hash: admitted.config_hash,
@@ -139,7 +141,7 @@ pub(super) fn admitted_config_with(
     let config_hash = sha256_bytes_hex(config_text.as_bytes());
     let collected = collect_modules_with(dir, &config_text, cache)?;
     check_config_types(dir, &config_text, &collected, cache)?;
-    let evaluated = evaluate_for_check(&config_text, &collected)?;
+    let evaluated = evaluate_for_check(&config_text, &collected, cache)?;
     for source in &evaluated.loaded_imports {
         if !collected.contains_key(source) {
             return Err(format!("CONFIG_EVALUATION: unknown loaded module {source:?}").into());
@@ -313,21 +315,26 @@ fn merge_config_slots(config: &Value, raw_spec: &mut Value) -> Result<(), String
 pub(super) struct ScenarioPlugins {
     pub(super) default: PluginSet,
     namespace: Namespace,
-    module: VerifiedModule,
+    pool: Arc<JsPool>,
 }
 
 impl ScenarioPlugins {
-    fn build(namespace: Namespace, factory: Arc<JsFactory>, module: VerifiedModule) -> Self {
+    fn build(namespace: Namespace, factory: Arc<JsFactory>) -> Self {
+        let pool = factory.pool();
         Self {
             default: plugin_set(namespace.clone(), factory),
             namespace,
-            module,
+            pool,
         }
     }
 
+    pub(super) const fn pool(&self) -> &Arc<JsPool> {
+        &self.pool
+    }
+
     pub(super) fn from_module(source: &str, module: VerifiedModule) -> Result<Self, String> {
-        let (ns, factory) = plugin_factory(source, module.clone())?;
-        Ok(Self::build(ns, factory, module))
+        let (ns, factory) = plugin_factory(source, module)?;
+        Ok(Self::build(ns, factory))
     }
 
     pub(super) fn from_transport(
@@ -335,8 +342,8 @@ impl ScenarioPlugins {
         module: VerifiedModule,
         transport: JsTransport,
     ) -> Result<Self, String> {
-        let (ns, factory) = plugin_factory_with_transport(source, module.clone(), transport)?;
-        Ok(Self::build(ns, factory, module))
+        let (ns, factory) = plugin_factory_with_transport(source, module, transport)?;
+        Ok(Self::build(ns, factory))
     }
 
     pub(super) fn for_scenario(&self, scenario: &LoadedScenario) -> Option<PluginSet> {
@@ -346,8 +353,8 @@ impl ScenarioPlugins {
         {
             return None;
         }
-        let factory = Arc::new(JsFactory::with_world_stubs(
-            self.module.clone(),
+        let factory = Arc::new(JsFactory::with_pool_and_stubs(
+            Arc::clone(&self.pool),
             scenario.spec.roster().clone(),
             WorldStubs {
                 network: scenario.world.network.clone(),
@@ -364,11 +371,22 @@ fn plugin_set(namespace: Namespace, factory: Arc<JsFactory>) -> PluginSet {
     plugins
 }
 
+pub(super) type ConfiguredPlugins = (PluginSet, Arc<JsPool>);
+
+pub(super) fn configured_plugins_and_pool(
+    source: &str,
+    module: VerifiedModule,
+    transport: JsTransport,
+) -> Result<ConfiguredPlugins, String> {
+    let (namespace, factory) = plugin_factory_with_transport(source, module, transport)?;
+    let pool = factory.pool();
+    Ok((plugin_set(namespace, factory), pool))
+}
+
 pub(super) fn configured_plugins_with_transport(
     source: &str,
     module: VerifiedModule,
     transport: JsTransport,
 ) -> Result<PluginSet, String> {
-    let (namespace, factory) = plugin_factory_with_transport(source, module, transport)?;
-    Ok(plugin_set(namespace, factory))
+    configured_plugins_and_pool(source, module, transport).map(|(plugins, _)| plugins)
 }

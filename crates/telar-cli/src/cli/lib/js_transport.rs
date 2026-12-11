@@ -2,6 +2,7 @@ use super::network_bridge::GrantedJsNetworkBridge;
 use super::process_stub::StubProcess;
 use super::read_bridge::GrantedReadBridge;
 use super::sdk::sdk_js_modules;
+use core::fmt;
 use std::collections::BTreeSet;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
@@ -186,6 +187,34 @@ impl JsTransport {
         self.plugin.run_gc();
     }
 
+    pub(super) fn memory_usage_bytes(&self) -> usize {
+        self.plugin.memory_usage_bytes()
+    }
+
+    pub(super) fn rebind_powers(&mut self, bridges: HostBridges) -> Result<(), PluginError> {
+        let host = JsHostPowers {
+            allowed_capabilities: installation_capabilities(),
+            process_bridge: bridges.process,
+            files_bridge: bridges.files,
+            network_bridge: bridges.network,
+            read_bridge: bridges.read,
+        };
+        self.plugin
+            .rebind_host(host)
+            .map_err(|err| PluginError::BadDeclare {
+                message: err.to_string(),
+            })?;
+        self.world = AssertUnwindSafe(WorldBridges::default());
+        self.refused_by = None;
+        Ok(())
+    }
+
+    fn rebind_world(&mut self, world: WorldBridges) -> Result<(), PluginError> {
+        self.rebind_powers(world.host_bridges())?;
+        self.world = AssertUnwindSafe(world);
+        Ok(())
+    }
+
     fn exchange_line(
         &mut self,
         call: &StdioFrame,
@@ -299,29 +328,165 @@ struct StubWorld {
     stubs: WorldStubs,
 }
 
-pub(super) struct JsFactory {
+const POOL_GC_THRESHOLD_BYTES: usize = 32 * 1024 * 1024;
+const POOL_MAX_IDLE: usize = 64;
+
+pub(super) struct JsPool {
     module: VerifiedModule,
-    first: Mutex<Option<JsTransport>>,
+    idle: Mutex<Vec<JsTransport>>,
+}
+
+impl fmt::Debug for JsPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JsPool").finish_non_exhaustive()
+    }
+}
+
+impl JsPool {
+    pub(super) fn with_transport(module: VerifiedModule, transport: JsTransport) -> Self {
+        Self {
+            module,
+            idle: Mutex::new(vec![transport]),
+        }
+    }
+
+    pub(super) fn acquire_powers(
+        &self,
+        bridges: HostBridges,
+        deadline: CallDeadline,
+    ) -> Result<JsTransport, PluginError> {
+        let cached = self
+            .idle
+            .lock()
+            .map_err(|err| PluginError::BadDeclare {
+                message: err.to_string(),
+            })?
+            .pop();
+        match cached {
+            Some(mut transport) => {
+                transport.rebind_powers(bridges)?;
+                Ok(transport)
+            }
+            None => JsTransport::open_with_powers(&self.module, bridges, deadline),
+        }
+    }
+
+    fn acquire_world(
+        &self,
+        world: WorldBridges,
+        deadline: CallDeadline,
+    ) -> Result<JsTransport, PluginError> {
+        let cached = self
+            .idle
+            .lock()
+            .map_err(|err| PluginError::BadDeclare {
+                message: err.to_string(),
+            })?
+            .pop();
+        match cached {
+            Some(mut transport) => {
+                transport.rebind_world(world)?;
+                Ok(transport)
+            }
+            None => JsTransport::open_with_world_stubs(&self.module, world, deadline),
+        }
+    }
+
+    pub(super) fn release(&self, mut transport: JsTransport) {
+        if transport.rebind_powers(HostBridges::default()).is_err() {
+            return;
+        }
+        if transport.memory_usage_bytes() > POOL_GC_THRESHOLD_BYTES {
+            transport.run_gc();
+        }
+        if let Ok(mut idle) = self.idle.lock()
+            && idle.len() < POOL_MAX_IDLE
+        {
+            idle.push(transport);
+        }
+    }
+}
+
+struct PooledJsTransport {
+    transport: Option<JsTransport>,
+    pool: Arc<JsPool>,
+}
+
+impl Drop for PooledJsTransport {
+    fn drop(&mut self) {
+        if let Some(transport) = self.transport.take() {
+            self.pool.release(transport);
+        }
+    }
+}
+
+impl PluginTransport for PooledJsTransport {
+    fn declare(&mut self, deadline: CallDeadline) -> Result<StdioFrame, PluginError> {
+        self.transport
+            .as_mut()
+            .ok_or_else(|| PluginError::BadDeclare {
+                message: String::from("transport already shut down"),
+            })?
+            .declare(deadline)
+    }
+
+    fn exchange(
+        &mut self,
+        call: &StdioFrame,
+        deadline: CallDeadline,
+    ) -> Result<StdioFrame, PluginError> {
+        self.transport
+            .as_mut()
+            .ok_or_else(|| PluginError::InvalidAnswer {
+                message: String::from("transport already shut down"),
+            })?
+            .exchange(call, deadline)
+    }
+
+    fn shutdown(mut self: Box<Self>) -> Result<(), PluginError> {
+        if let Some(transport) = self.transport.take() {
+            self.pool.release(transport);
+        }
+        Ok(())
+    }
+
+    fn refused_by(&self) -> Option<&'static str> {
+        self.transport
+            .as_ref()
+            .and_then(PluginTransport::refused_by)
+    }
+
+    fn set_read_view(&mut self, view: Option<CallReadView>) {
+        if let Some(transport) = self.transport.as_mut() {
+            transport.set_read_view(view);
+        }
+    }
+}
+
+pub(super) struct JsFactory {
+    pool: Arc<JsPool>,
     stub_world: Option<StubWorld>,
 }
 
 impl JsFactory {
-    pub(super) const fn new(module: VerifiedModule, first: JsTransport) -> Self {
+    pub(super) fn new(module: VerifiedModule, first: JsTransport) -> Self {
         Self {
-            module,
-            first: Mutex::new(Some(first)),
+            pool: Arc::new(JsPool::with_transport(module, first)),
             stub_world: None,
         }
     }
 
-    pub(super) const fn with_world_stubs(
-        module: VerifiedModule,
+    pub(super) fn pool(&self) -> Arc<JsPool> {
+        Arc::clone(&self.pool)
+    }
+
+    pub(super) const fn with_pool_and_stubs(
+        pool: Arc<JsPool>,
         roster: RosterSpec,
         stubs: WorldStubs,
     ) -> Self {
         Self {
-            module,
-            first: Mutex::new(None),
+            pool,
             stub_world: Some(StubWorld { roster, stubs }),
         }
     }
@@ -329,22 +494,17 @@ impl JsFactory {
 
 impl TransportFactory for JsFactory {
     fn open(&self, deadline: CallDeadline) -> Result<Box<dyn PluginTransport>, PluginError> {
-        let first = self
-            .first
-            .lock()
-            .map_err(|err| PluginError::BadDeclare {
-                message: err.to_string(),
-            })?
-            .take();
-        let transport = match (first, &self.stub_world) {
-            (Some(transport), _) => transport,
-            (None, Some(stub)) => {
+        let transport = match &self.stub_world {
+            Some(stub) => {
                 let world = WorldBridges::open(&stub.roster, &stub.stubs);
-                JsTransport::open_with_world_stubs(&self.module, world, deadline)?
+                self.pool.acquire_world(world, deadline)?
             }
-            (None, None) => JsTransport::open(&self.module, deadline)?,
+            None => self.pool.acquire_powers(HostBridges::default(), deadline)?,
         };
-        Ok(Box::new(transport))
+        Ok(Box::new(PooledJsTransport {
+            transport: Some(transport),
+            pool: Arc::clone(&self.pool),
+        }))
     }
 }
 
@@ -394,5 +554,65 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    struct FixedReadBridge(&'static str);
+
+    impl JsReadBridge for FixedReadBridge {
+        fn read(&self, _request_json: &str) -> String {
+            self.0.to_owned()
+        }
+    }
+
+    #[test]
+    fn js_pool_reuses_vm_and_rebinds_host_globals() {
+        let module = module(
+            r#"let calls = 0;
+            export const declare = { type: "declare", v: 1, name: "probe", capabilities: ["read"], opens: [], fills: ["probe:run"], wraps: [] };
+            export function call(f) {
+              calls += 1;
+              const readType = typeof globalThis.__telar_read;
+              const readVal = readType === "function" ? globalThis.__telar_read("{}") : null;
+              return { type: "answer", id: f.id, value: { calls, readType, readVal } };
+            }"#,
+        );
+        let first = JsTransport::open(&module, CallDeadline::default_call()).unwrap();
+        let factory = JsFactory::new(module, first);
+        let pool = factory.pool();
+        let call = decode_wire_frame(r#"{"type":"call","id":"c1","point":"probe:run"}"#).unwrap();
+
+        let mut first_run = pool
+            .acquire_powers(
+                HostBridges {
+                    read: Some(Arc::new(FixedReadBridge("first"))),
+                    ..HostBridges::default()
+                },
+                CallDeadline::default_call(),
+            )
+            .unwrap();
+        let reply1 = first_run
+            .exchange(&call, CallDeadline::default_call())
+            .unwrap();
+        pool.release(first_run);
+        assert_eq!(
+            reply1,
+            StdioFrame::Answer {
+                id: String::from("c1"),
+                value: serde_json::json!({ "calls": 1, "readType": "function", "readVal": "first" }),
+            }
+        );
+
+        let mut second_run = factory.open(CallDeadline::default_call()).unwrap();
+        let reply2 = second_run
+            .exchange(&call, CallDeadline::default_call())
+            .unwrap();
+        second_run.shutdown().unwrap();
+        assert_eq!(
+            reply2,
+            StdioFrame::Answer {
+                id: String::from("c1"),
+                value: serde_json::json!({ "calls": 2, "readType": "undefined", "readVal": null }),
+            }
+        );
     }
 }

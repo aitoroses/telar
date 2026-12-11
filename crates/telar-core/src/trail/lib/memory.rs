@@ -5,11 +5,12 @@ use super::{
 use crate::protocol::{CasesHash, RulesSpec, sha256_hex};
 use crate::world::TimestampMs;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[derive(Debug, Default, Clone)]
 pub struct MemoryTrailStore {
-    artifacts: BTreeMap<String, StoredSpecArtifact>,
-    rules: BTreeMap<String, StoredRulesArtifact>,
+    artifacts: Arc<BTreeMap<String, StoredSpecArtifact>>,
+    rules: Arc<BTreeMap<String, StoredRulesArtifact>>,
     entries: Vec<StoredEntry>,
 }
 
@@ -26,18 +27,20 @@ impl MemoryTrailStore {
             .map(|a| (a.cases_hash.clone(), a))
             .collect();
         Self {
-            artifacts,
-            rules: BTreeMap::new(),
+            artifacts: Arc::new(artifacts),
+            rules: Arc::new(BTreeMap::new()),
             entries,
         }
     }
 
     #[must_use]
     pub fn with_rules_artifacts(mut self, rules: Vec<StoredRulesArtifact>) -> Self {
-        self.rules = rules
-            .into_iter()
-            .map(|r| (r.rules_hash.clone(), r))
-            .collect();
+        self.rules = Arc::new(
+            rules
+                .into_iter()
+                .map(|r| (r.rules_hash.clone(), r))
+                .collect(),
+        );
         self
     }
 
@@ -64,13 +67,16 @@ impl TrailStore for MemoryTrailStore {
             });
         }
         let hash = cases_hash.as_str().to_owned();
-        self.artifacts
-            .entry(hash.clone())
-            .or_insert_with(|| StoredSpecArtifact {
-                cases_hash: hash,
-                canonical_json: canonical_cases_json.to_owned(),
-                stored_at_ms: stored_at.as_i64(),
-            });
+        if !self.artifacts.contains_key(&hash) {
+            Arc::make_mut(&mut self.artifacts).insert(
+                hash.clone(),
+                StoredSpecArtifact {
+                    cases_hash: hash,
+                    canonical_json: canonical_cases_json.to_owned(),
+                    stored_at_ms: stored_at.as_i64(),
+                },
+            );
+        }
         Ok(())
     }
 
@@ -80,13 +86,16 @@ impl TrailStore for MemoryTrailStore {
 
     fn put_rules_artifact(&mut self, rules: &RulesSpec, at: TimestampMs) -> Result<(), StoreError> {
         let hash = rules.hash().as_str().to_owned();
-        self.rules
-            .entry(hash.clone())
-            .or_insert_with(|| StoredRulesArtifact {
-                rules_hash: hash,
-                canonical_json: rules.canonical_json().to_owned(),
-                stored_at_ms: at.as_i64(),
-            });
+        if !self.rules.contains_key(&hash) {
+            Arc::make_mut(&mut self.rules).insert(
+                hash.clone(),
+                StoredRulesArtifact {
+                    rules_hash: hash,
+                    canonical_json: rules.canonical_json().to_owned(),
+                    stored_at_ms: at.as_i64(),
+                },
+            );
+        }
         Ok(())
     }
 

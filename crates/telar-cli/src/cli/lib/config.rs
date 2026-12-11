@@ -1,8 +1,10 @@
 use super::installation::evaluate_locked_config_in;
+use super::js_transport::JsPool;
 use super::refusal::render_refusal;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use telar_core::protocol::{ExactJson, InstallationSpec, JsonInteger, parse_exact_json};
 use telar_scenario::loader::{LiveInput, ScenarioInput};
 use telar_std::host::{SourceInstance, parse_sources};
@@ -85,6 +87,7 @@ pub(super) struct HostConfig {
         reason = "parsed on HostConfig; status reads diskBudgetBytes directly from config"
     )]
     pub disk_budget_bytes: u64,
+    pub js_pool: Option<Arc<JsPool>>,
 }
 
 pub(super) fn parse_host_config_from_value(
@@ -124,6 +127,7 @@ fn parse_host_config(
         check_command,
         poll_interval_ms,
         disk_budget_bytes,
+        js_pool: None,
     })
 }
 

@@ -1,4 +1,5 @@
 use super::config_imports::{exports_declare, parse_imports};
+use super::config_modules::{config_eval_key, read_cached_config_eval, write_cached_config_eval};
 use super::grant_for_path;
 use super::home::files_for_dir;
 use super::js_transport::{JsFactory, JsTransport, installation_capabilities};
@@ -138,13 +139,38 @@ pub(super) fn evaluate_locked_config_in_with(
     };
     let lock = read_lock(&files)?;
     let loaded = load_locked_modules(dir, &config, &lock, cache)?;
-    let compiled = strip_types(CONFIG, &config).map_err(installation_error)?;
+    let loaded_keys: BTreeSet<String> = loaded.iter().map(|m| m.source.clone()).collect();
+    let runtime_hashes: BTreeMap<String, String> = loaded
+        .iter()
+        .map(|m| (m.source.clone(), m.verified.sha256().as_str().to_owned()))
+        .collect();
+    let eval_key = config_eval_key(&config, &runtime_hashes);
+    let evaluated = match read_cached_config_eval(&eval_key) {
+        Some(cached) => cached,
+        None => eval_and_cache_locked_config(&config, loaded, &eval_key, cache)?,
+    };
+    for imported in &evaluated.loaded_imports {
+        if !is_sdk_module_key(imported) && !loaded_keys.contains(imported) {
+            return Err(installation_error(format!(
+                "{imported:?} was imported at run time but is not a static import"
+            )));
+        }
+    }
+    Ok(evaluated)
+}
+
+fn eval_and_cache_locked_config(
+    config: &str,
+    loaded: Vec<LockedModule>,
+    eval_key: &str,
+    cache: CachePolicy,
+) -> Result<EvaluatedConfig, Refusal> {
+    let compiled = strip_types(CONFIG, config).map_err(installation_error)?;
     let mut sources = vec![ModuleSource {
         path: CONFIG.to_owned(),
         source: compiled,
     }];
     sources.extend_from_slice(sdk_js_modules().map_err(installation_error)?);
-    let loaded_keys: BTreeSet<String> = loaded.iter().map(|m| m.source.clone()).collect();
     for module in loaded {
         sources.push(ModuleSource {
             path: module.source,
@@ -156,13 +182,7 @@ pub(super) fn evaluate_locked_config_in_with(
         deadline.is_expired()
     })
     .map_err(|err| installation_error(format!("INVALID_CONFIG: {CONFIG}: {err}")))?;
-    for imported in &evaluated.loaded_imports {
-        if !is_sdk_module_key(imported) && !loaded_keys.contains(imported) {
-            return Err(installation_error(format!(
-                "{imported:?} was imported at run time but is not a static import"
-            )));
-        }
-    }
+    write_cached_config_eval(eval_key, &evaluated, cache);
     Ok(evaluated)
 }
 

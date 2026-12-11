@@ -153,17 +153,17 @@ fn admit_answer(
         return Ok(Admission::BoundResolution);
     }
     let (proto, step) = variant_step(spec, rec, seat.role(), variant)?;
-    check_seat_label(&step, seat.record())?;
-    match bound_outcome(rec, proto, &step) {
+    check_seat_label(step, seat.record())?;
+    match bound_outcome(rec, proto, step) {
         BoundOutcome::Free => {}
-        BoundOutcome::FirstHit { .. } => return Ok(Admission::BoundLimit(step.name)),
-        BoundOutcome::Spent { limit } => return Err(bound_reached(&step, limit, Vec::new())),
+        BoundOutcome::FirstHit { .. } => return Ok(Admission::BoundLimit(step.name.clone())),
+        BoundOutcome::Spent { limit } => return Err(bound_reached(step, limit, Vec::new())),
     }
     let target = step.authorization();
     let proof = target
         .map(|t| step_authorization((spec, table), (rec, seat), t))
         .transpose()?;
-    let computed = possible_computed(spec, rec, &step);
+    let computed = possible_computed(spec, rec, step);
     let tag = (proto
         .role_answer_shapes
         .get(&(rec.snapshot.state().clone(), seat.role().clone())))
@@ -179,13 +179,13 @@ fn admit_answer(
     let mut eval = PeerEval::Check(validators, &mut *evaluators);
     verify_answer_step_needs(
         (artifacts, table),
-        (proto, &step),
+        (proto, step),
         case_id,
         needs,
         (Some(ComputedOverlay::Possible(&computed)), &mut eval),
     )?;
-    refuse_ruled_out((validators, evaluators), spec, rec, &step)?;
-    Ok(Admission::Step(step.name))
+    refuse_ruled_out((validators, evaluators), spec, rec, step)?;
+    Ok(Admission::Step(step.name.clone()))
 }
 
 fn select_role_debt(

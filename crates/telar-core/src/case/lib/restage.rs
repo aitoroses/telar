@@ -440,14 +440,14 @@ fn stage_recorded_answer(
     let (proto, step) = admitted_step(spec, rec, (recorded.role, recorded.payload))?;
     let table = &staged.table;
     let evaluated = writer.with_selector(&mut staged.memo, |sel| {
-        evaluate_step_computed((spec, table), recorded.case_id, &step, sel)
+        evaluate_step_computed((spec, table), recorded.case_id, step, sel)
     })?;
     let facts = AnswerFacts {
         computed: evaluated.map_or_default(|e| e.facts),
         answer,
         authorization: recorded.authorization.cloned(),
     };
-    let case = (recorded.case_id, proto, &step);
+    let case = (recorded.case_id, proto, step);
     stage_answer_step(writer, staged, case, facts)
 }
 

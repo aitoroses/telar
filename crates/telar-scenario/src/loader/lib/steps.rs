@@ -1,10 +1,10 @@
-use super::admit_spec_value;
 use super::types::{
     AwaitedCheckExpect, CountExpect, DebtExpect, FieldProblemExpect, InstructionFieldExpect,
     InstructionsExpect, ResultExpect, RoleDebts, ScenarioInput, ScenarioSeatBinding, ScenarioStep,
     ScenarioWaitTarget, SeatDebtExpect, StepBind, StepExpect, TrailExpect, TrailScope,
     ValidationIssue, ViewExpect, WorldExpect,
 };
+use super::{SpecAdmissionCache, admit_spec_value};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
@@ -39,6 +39,7 @@ struct StepCtx<'a> {
     spec: Option<&'a InstallationSpec>,
     adopted: Vec<InstallationSpec>,
     source: SpecSource<'a>,
+    cache: Option<&'a SpecAdmissionCache>,
     aliases: BTreeMap<String, Alias>,
     issues: &'a mut Vec<ValidationIssue>,
     live: bool,
@@ -447,7 +448,7 @@ impl StepCtx<'_> {
             });
         }
         let raw = (obj.get("spec")?, join(path, "spec"));
-        let spec = admit_spec_value((raw.0, &raw.1), self.source, self.issues)?;
+        let spec = admit_spec_value((raw.0, &raw.1), self.source, self.cache, self.issues)?;
         self.adopted.push(spec.clone());
         Some(ScenarioInput::Adopt {
             spec: Box::new(spec),
@@ -1103,6 +1104,7 @@ fn config_sources(config: Option<&Value>) -> Result<Vec<SourceInstance>, String>
 pub(super) fn parse_steps(
     raw: &ExactJson,
     (spec, source, config): StepsFrom<'_>,
+    cache: Option<&SpecAdmissionCache>,
     issues: &mut Vec<ValidationIssue>,
 ) -> (Vec<ScenarioStep>, BTreeSet<String>) {
     let Some(arr) = raw.as_array() else {
@@ -1112,6 +1114,7 @@ pub(super) fn parse_steps(
         spec,
         adopted: Vec::new(),
         source,
+        cache,
         aliases: BTreeMap::new(),
         issues,
         live: false,
@@ -1144,6 +1147,7 @@ pub(super) fn parse_live_input(
         spec: None,
         adopted: Vec::new(),
         source: (None, ""),
+        cache: None,
         aliases: BTreeMap::new(),
         issues: &mut issues,
         live: true,

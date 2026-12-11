@@ -27,7 +27,7 @@ mod tests {
     };
     use telar_powers::files::FilesPower;
     use telar_scratch::scratch;
-    use telar_store::sqlite::{SqliteTrailStore, ViewFilter};
+    use telar_store::sqlite::{ReadTable, SqliteTrailStore, ViewFilter};
 
     const GATED_SPEC_JSON: &str =
         include_str!("../../../../docs/design/examples/t2-gated-check.spec.json");
@@ -930,5 +930,34 @@ mod tests {
             })
             .unwrap();
         assert_eq!(fact_row(&view, "f-1"), fact_row(&store, "f-1"));
+    }
+
+    #[test]
+    fn select_many_fills_read_model_once_across_multiple_queries() {
+        let store = SqliteTrailStore::open_in_memory().unwrap();
+        let tables = [ReadTable {
+            name: "items",
+            columns: &["id", "val"],
+        }];
+        let empty = serde_json::Map::new();
+        let queries = [
+            ("SELECT id FROM items ORDER BY id", &empty),
+            ("SELECT COUNT(*) AS n FROM items", &empty),
+            ("SELECT val FROM items WHERE id = 'b'", &empty),
+        ];
+        let mut fill_calls = 0usize;
+        let mut fill = || {
+            fill_calls = fill_calls.saturating_add(1);
+            Ok(vec![vec![
+                vec![json!("a"), json!(1)],
+                vec![json!("b"), json!(2)],
+            ]])
+        };
+        let results = store.select_many(&queries, &tables, &mut fill).unwrap();
+        assert_eq!(fill_calls, 1);
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].as_ref().unwrap().len(), 2);
+        assert_eq!(results[1].as_ref().unwrap()[0]["n"], json!(2));
+        assert_eq!(results[2].as_ref().unwrap()[0]["val"], json!(2));
     }
 }
