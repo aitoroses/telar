@@ -146,7 +146,16 @@ pub fn replay_from_store_with(
     validators: &ValidatorRegistry,
     evaluators: &mut dyn CheckEvaluator,
 ) -> Result<ReplayedWorld, ReplayError> {
-    let (reducer, entries) = replay_entries(store, validators, evaluators)?;
+    replay_from_store_with_specs(store, validators, evaluators, &[])
+}
+
+pub(super) fn replay_from_store_with_specs(
+    store: &dyn TrailStore,
+    validators: &ValidatorRegistry,
+    evaluators: &mut dyn CheckEvaluator,
+    known_specs: &[CasesSpec],
+) -> Result<ReplayedWorld, ReplayError> {
+    let (reducer, entries) = replay_entries_with(store, validators, evaluators, known_specs)?;
     Ok(build_replayed_world(
         &reducer,
         entries,

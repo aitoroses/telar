@@ -44,7 +44,8 @@ mod tests {
                 .env("PATH", "")
                 .env("XDG_CONFIG_HOME", self.root.join("xdg-config"))
                 .env("XDG_DATA_HOME", self.root.join("xdg-data"))
-                .env("XDG_STATE_HOME", self.root.join("xdg-state"));
+                .env("XDG_STATE_HOME", self.root.join("xdg-state"))
+                .env("XDG_CACHE_HOME", self.root.join("xdg-cache"));
             cmd
         }
 

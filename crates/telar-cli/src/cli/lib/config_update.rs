@@ -8,7 +8,7 @@ use super::config_modules::{
 use super::config_types::write_editor_types;
 use super::configuration::{
     ConfigFailure, admitted_config_with, check_refusal, config_name,
-    configured_plugins_with_transport,
+    configured_plugins_with_declaration,
 };
 use super::draft::{OpenedTrail, TrailMode, close_plugins, open_trail_with};
 use super::home::{CliEnv, InstallationHome, PauseState, RegisteredEntry, files_for_dir, same_dir};
@@ -263,9 +263,10 @@ fn update_with_trail(
             admitted.name.as_str(),
         ));
     }
-    let plugins = configured_plugins_with_transport(
+    let plugins = configured_plugins_with_declaration(
         &admitted.source,
         admitted.module.clone(),
+        &admitted.declaration,
         admitted.transport,
     )?;
     let host = Rc::new(RefCell::new(PluginHost::new(Some(&plugins))));

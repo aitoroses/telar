@@ -39,9 +39,10 @@ pub use self::ids::{
     is_action_id, is_identifier,
 };
 pub use self::instructions::{FieldInstruction, Instructions, Limits, build_instructions};
+pub use self::jcs::canonicalize_exact;
 pub use self::jcs::{
     CanonicalError, ExactJson, JsonInteger, JsonNumber, StrictJsonError, canonicalize_json,
-    parse_exact_json, parse_strict_json, sha256_bytes_hex, sha256_hex,
+    parse_exact_json, parse_strict_json, sha256_bytes_hex, sha256_hex, value_content_hash,
 };
 pub use self::json_schema::{
     JsonSchemaError, PatternMatcher, cmp_data_map, cmp_exact_json, validate_json_schema,

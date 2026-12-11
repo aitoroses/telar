@@ -2,8 +2,8 @@
 mod tests {
     use serde_json::Value;
     use telar_core::protocol::{
-        JsonInteger, JsonNumber, StrictJsonError, canonicalize_json, parse_exact_json,
-        parse_strict_json, sha256_hex,
+        JsonInteger, JsonNumber, StrictJsonError, canonicalize_exact, canonicalize_json,
+        parse_exact_json, parse_strict_json, sha256_hex,
     };
 
     const VECTORS_JSON: &str =
@@ -123,6 +123,23 @@ mod tests {
             let num = JsonNumber::from_json_integer(int);
             assert_eq!(JsonNumber::from(int), num);
             assert_eq!(JsonNumber::parse(&raw_int.to_string()).unwrap(), num);
+        }
+    }
+
+    #[test]
+    fn canonicalize_exact_matches_canonicalize_json_for_fast_and_fallback_inputs() {
+        for raw in [
+            r#"{"z":1,"a":0,"m":-42,"arr":[true,false,null,"plain","esc\n\t\"\\\u0007"]}"#,
+            r#"{"\uE000":1,"\uD83D\uDE00":2}"#,
+            r#"{"f":5000.0,"neg":-0,"small":0.1,"big":9007199254740991}"#,
+            r#"{"nested":{"b":[1,2,3],"a":{"k":"v"}}}"#,
+        ] {
+            let exact = parse_exact_json(raw).unwrap();
+            assert_eq!(
+                canonicalize_exact(&exact).unwrap(),
+                canonicalize_json(&exact.to_value()).unwrap(),
+                "mismatch for {raw}"
+            );
         }
     }
 }

@@ -434,6 +434,44 @@ fn hash_str(s: &str, hasher: &mut Sha256) {
     hasher.update(s.as_bytes());
 }
 
+#[must_use]
+pub fn value_content_hash(value: &Value) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hash_value_into(value, &mut hasher);
+    hasher.finalize().into()
+}
+
+fn hash_value_into(value: &Value, hasher: &mut Sha256) {
+    match value {
+        Value::Null => hasher.update([0u8]),
+        Value::Bool(false) => hasher.update([1u8, 0u8]),
+        Value::Bool(true) => hasher.update([1u8, 1u8]),
+        Value::Number(n) => {
+            hasher.update([2u8]);
+            hash_str(&n.to_string(), hasher);
+        }
+        Value::String(s) => {
+            hasher.update([3u8]);
+            hash_str(s, hasher);
+        }
+        Value::Array(items) => {
+            hasher.update([4u8]);
+            hasher.update(u64::try_from(items.len()).unwrap_or(u64::MAX).to_le_bytes());
+            for item in items {
+                hash_value_into(item, hasher);
+            }
+        }
+        Value::Object(map) => {
+            hasher.update([5u8]);
+            hasher.update(u64::try_from(map.len()).unwrap_or(u64::MAX).to_le_bytes());
+            for (key, val) in map {
+                hash_str(key, hasher);
+                hash_value_into(val, hasher);
+            }
+        }
+    }
+}
+
 fn from_value_depth(value: &Value, depth: usize) -> Result<ExactJson, StrictJsonError> {
     if depth > MAX_JSON_DEPTH {
         return Err(StrictJsonError::Invalid {
@@ -465,9 +503,35 @@ fn from_value_depth(value: &Value, depth: usize) -> Result<ExactJson, StrictJson
 }
 
 fn write_json_str(s: &str, out: &mut String) {
-    if let Ok(encoded) = serde_json::to_string(s) {
-        out.push_str(&encoded);
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            0x08 => Some("\\b"),
+            0x0c => Some("\\f"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0x00..=0x1f => None,
+            _ => continue,
+        };
+        if let Some(chunk) = s.get(start..idx) {
+            out.push_str(chunk);
+        }
+        if let Some(lit) = esc {
+            out.push_str(lit);
+        } else if write!(out, "\\u{b:04x}").is_err() {
+            return;
+        }
+        start = idx.saturating_add(1);
     }
+    if let Some(tail) = s.get(start..) {
+        out.push_str(tail);
+    }
+    out.push('"');
 }
 
 fn write_json_array(items: &[ExactJson], out: &mut String) {
@@ -492,6 +556,12 @@ fn write_json_object(map: &BTreeMap<String, ExactJson>, out: &mut String) {
         val.write_json(out);
     }
     out.push('}');
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringEscape {
+    Plain,
+    Escaped,
 }
 
 enum PathSeg {
@@ -657,17 +727,33 @@ impl<'a> Cursor<'a> {
             return Err(self.err("expected string"));
         }
         let mut escaped = false;
+        let mut mode = StringEscape::Plain;
         while let Some(b) = self.bump() {
             if escaped {
                 escaped = false;
             } else if b == b'\\' {
                 escaped = true;
+                mode = StringEscape::Escaped;
             } else if b == b'"' {
-                return serde_json::from_str(self.slice(start, self.pos)?)
-                    .map_err(|err| self.err(&err.to_string()));
+                return self.decode_string_slice(start, mode);
+            } else if b < 0x20 {
+                return Err(self.err("control character in string"));
             }
         }
         Err(self.err("unterminated string"))
+    }
+
+    fn decode_string_slice(
+        &self,
+        start: usize,
+        mode: StringEscape,
+    ) -> Result<String, StrictJsonError> {
+        if mode == StringEscape::Plain {
+            let inner_start = start.saturating_add(1);
+            let inner_end = self.pos.saturating_sub(1);
+            return self.slice(inner_start, inner_end).map(str::to_owned);
+        }
+        serde_json::from_str(self.slice(start, self.pos)?).map_err(|err| self.err(&err.to_string()))
     }
 
     fn parse_number(&mut self) -> Result<JsonNumber, StrictJsonError> {
@@ -702,6 +788,13 @@ impl<'a> Cursor<'a> {
     }
 
     fn build_json_number(&self, raw: &str) -> Result<JsonNumber, StrictJsonError> {
+        if raw != "-0"
+            && !raw.contains(['.', 'e', 'E'])
+            && let Ok(i) = raw.parse::<i64>()
+            && let Some(safe) = JsonInteger::from_i64(i)
+        {
+            return Ok(JsonNumber::from_json_integer(safe));
+        }
         let Some(normalized) = normalize_decimal(raw) else {
             return Err(self.err("number exponent outside +/-10000"));
         };
@@ -812,6 +905,68 @@ pub fn canonicalize_json(value: &Value) -> Result<String, CanonicalError> {
     serde_json_canonicalizer::to_string(value).map_err(|err| CanonicalError::Serialize {
         message: err.to_string(),
     })
+}
+
+pub fn canonicalize_exact(value: &ExactJson) -> Result<String, CanonicalError> {
+    if is_jcs_fast_exact(value) {
+        return Ok(value.to_json_string());
+    }
+    canonicalize_json(&value.to_value())
+}
+
+pub(super) fn canonicalize_exact_object_excluding(
+    map: &BTreeMap<String, ExactJson>,
+    excluded: &[&str],
+) -> Result<String, CanonicalError> {
+    let fast = map
+        .iter()
+        .filter(|(k, _)| !excluded.contains(&k.as_str()))
+        .all(|(k, v)| k.is_ascii() && is_jcs_fast_exact(v));
+    if fast {
+        let mut out = String::new();
+        out.push('{');
+        let mut first = true;
+        for (key, val) in map {
+            if excluded.contains(&key.as_str()) {
+                continue;
+            }
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            write_json_str(key, &mut out);
+            out.push(':');
+            val.write_json(&mut out);
+        }
+        out.push('}');
+        return Ok(out);
+    }
+    let filtered: Map<String, Value> = map
+        .iter()
+        .filter(|(k, _)| !excluded.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.to_value()))
+        .collect();
+    canonicalize_json(&Value::Object(filtered))
+}
+
+fn is_jcs_fast_exact(value: &ExactJson) -> bool {
+    match value {
+        ExactJson::Null | ExactJson::Bool(_) | ExactJson::String(_) => true,
+        ExactJson::Number(n) => {
+            let raw = n.as_str();
+            raw != "-0"
+                && !raw.contains(['.', 'e', 'E'])
+                && raw
+                    .parse::<i64>()
+                    .ok()
+                    .and_then(JsonInteger::from_i64)
+                    .is_some()
+        }
+        ExactJson::Array(items) => items.iter().all(is_jcs_fast_exact),
+        ExactJson::Object(map) => map
+            .iter()
+            .all(|(k, v)| k.is_ascii() && is_jcs_fast_exact(v)),
+    }
 }
 
 #[must_use]

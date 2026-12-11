@@ -169,6 +169,7 @@ mod tests {
             .env("XDG_CONFIG_HOME", empty.join("cfg"))
             .env("XDG_DATA_HOME", empty.join("data"))
             .env("XDG_STATE_HOME", empty.join("state"))
+            .env("XDG_CACHE_HOME", empty.join("cache"))
             .args(["--", "telar", "case", ""])
             .output()
             .unwrap();
@@ -1159,6 +1160,7 @@ export function call(frame) {
             .env("XDG_CONFIG_HOME", home.root.join("xdg-config"))
             .env("XDG_DATA_HOME", home.root.join("xdg-data"))
             .env("XDG_STATE_HOME", home.root.join("xdg-state"))
+            .env("XDG_CACHE_HOME", home.root.join("xdg-cache"))
             .args(["case", "c-000002", "--watch", "--json"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1193,6 +1195,7 @@ export function call(frame) {
             .env("XDG_CONFIG_HOME", home.root.join("xdg-config"))
             .env("XDG_DATA_HOME", home.root.join("xdg-data"))
             .env("XDG_STATE_HOME", home.root.join("xdg-state"))
+            .env("XDG_CACHE_HOME", home.root.join("xdg-cache"))
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

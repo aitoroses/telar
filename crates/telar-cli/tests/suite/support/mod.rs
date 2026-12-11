@@ -18,6 +18,7 @@ const EXPLORE: &str = concat!(
 
 pub(super) struct Home {
     pub(super) root: Scratch,
+    cache: Scratch,
     pub(super) config: PathBuf,
     pub(super) name: String,
 }
@@ -25,10 +26,12 @@ pub(super) struct Home {
 impl Home {
     pub(super) fn new(tag: &str, name: &str) -> Self {
         let root = scratch(tag).unwrap();
+        let cache = scratch(&format!("{tag}-cache")).unwrap();
         let config = root.join("team");
         fs::create_dir_all(&config).unwrap();
         let home = Self {
             root,
+            cache,
             config,
             name: name.to_owned(),
         };
@@ -111,6 +114,7 @@ impl Home {
         cmd.current_dir(&self.config)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
+            .env("XDG_CACHE_HOME", self.cache.join("xdg-cache"))
             .env("XDG_CONFIG_HOME", self.root.join("xdg-config"))
             .env("XDG_DATA_HOME", self.root.join("xdg-data"))
             .env("XDG_STATE_HOME", self.root.join("xdg-state"));

@@ -323,15 +323,13 @@ fn check_config(
         )));
     }
     require_current_lock(dir, &admitted.lock).map_err(ConfigFailure::Refused)?;
-    let views = admit_views_for_check(&mut admitted.transport).map_err(ConfigFailure::Refused)?;
+    let mut transport = admitted.take_or_open_transport()?;
+    let views = admit_views_for_check(&mut transport).map_err(ConfigFailure::Refused)?;
     validate_declared_sections(admitted.spec.cases(), &views).map_err(ConfigFailure::Refused)?;
-    let pack = installation_call(&mut admitted.transport, "install:pack", &admitted.config)?;
-    let warn_mode = warn_mode_of(admitted.transport.declaration());
-    let plugins = ScenarioPlugins::from_transport(
-        &admitted.source,
-        admitted.module.clone(),
-        admitted.transport,
-    )?;
+    let pack = installation_call(&mut transport, "install:pack", &admitted.config)?;
+    let warn_mode = warn_mode_of(transport.declaration());
+    let plugins =
+        ScenarioPlugins::from_transport(&admitted.source, admitted.module.clone(), transport)?;
     let scenario_count = run_pack(&admitted.raw_spec, &admitted.config, pack, &plugins)?;
     let (delta_lines, stuck_lines) = check_trail_compatibility(
         (&admitted.name, &admitted.spec, &admitted.module),

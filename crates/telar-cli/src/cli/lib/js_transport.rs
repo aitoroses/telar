@@ -127,6 +127,7 @@ pub(super) struct JsTransport {
     declaration: StdioFrame,
     world: AssertUnwindSafe<WorldBridges>,
     refused_by: Option<&'static str>,
+    reuses: u32,
 }
 
 impl JsTransport {
@@ -176,6 +177,7 @@ impl JsTransport {
             declaration,
             world: AssertUnwindSafe(WorldBridges::default()),
             refused_by: None,
+            reuses: 0,
         })
     }
 
@@ -329,6 +331,7 @@ struct StubWorld {
 }
 
 const POOL_GC_THRESHOLD_BYTES: usize = 32 * 1024 * 1024;
+const POOL_GC_CHECK_INTERVAL: u32 = 32;
 const POOL_MAX_IDLE: usize = 64;
 
 pub(super) struct JsPool {
@@ -343,6 +346,13 @@ impl fmt::Debug for JsPool {
 }
 
 impl JsPool {
+    pub(super) const fn empty(module: VerifiedModule) -> Self {
+        Self {
+            module,
+            idle: Mutex::new(Vec::new()),
+        }
+    }
+
     pub(super) fn with_transport(module: VerifiedModule, transport: JsTransport) -> Self {
         Self {
             module,
@@ -396,7 +406,10 @@ impl JsPool {
         if transport.rebind_powers(HostBridges::default()).is_err() {
             return;
         }
-        if transport.memory_usage_bytes() > POOL_GC_THRESHOLD_BYTES {
+        transport.reuses = transport.reuses.wrapping_add(1);
+        if transport.reuses.is_multiple_of(POOL_GC_CHECK_INTERVAL)
+            && transport.memory_usage_bytes() > POOL_GC_THRESHOLD_BYTES
+        {
             transport.run_gc();
         }
         if let Ok(mut idle) = self.idle.lock()
@@ -469,6 +482,13 @@ pub(super) struct JsFactory {
 }
 
 impl JsFactory {
+    pub(super) fn lazy(module: VerifiedModule) -> Self {
+        Self {
+            pool: Arc::new(JsPool::empty(module)),
+            stub_world: None,
+        }
+    }
+
     pub(super) fn new(module: VerifiedModule, first: JsTransport) -> Self {
         Self {
             pool: Arc::new(JsPool::with_transport(module, first)),
@@ -614,5 +634,21 @@ mod tests {
                 value: serde_json::json!({ "calls": 2, "readType": "undefined", "readVal": null }),
             }
         );
+    }
+
+    #[test]
+    fn lazy_js_factory_defers_vm_boot_until_first_open() {
+        let broken =
+            module("for (;;) {} export const declare = {}; export function call(f) { return f; }");
+        let lazy = JsFactory::lazy(broken);
+        assert!(lazy.pool().idle.lock().unwrap().is_empty());
+        let deadline = CallDeadline::start(Duration::from_millis(20));
+        assert!(matches!(
+            lazy.open(deadline),
+            Err(PluginError::Process(ProcessError::TimedOut {
+                timeout_ms: 20,
+                ..
+            }))
+        ));
     }
 }
