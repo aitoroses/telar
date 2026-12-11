@@ -312,10 +312,14 @@ libc = "0.2"
             "sgconfig.yml",
             "scripts/rules.sh",
             "rules/no-wall-clock-tests.yml",
-            "utils/in-test.yml",
-            "utils/in-rust-unit-test.yml",
         ] {
             fs::copy(root.join(file), dir.join(file)).unwrap();
+        }
+        for entry in fs::read_dir(root.join("utils")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|s| s.to_str()) == Some("yml") {
+                fs::copy(&path, dir.join("utils").join(path.file_name().unwrap())).unwrap();
+            }
         }
     }
 
@@ -414,6 +418,29 @@ libc = "0.2"
         rules_sh(&dir, &["check", "HEAD"])
             .code(1)
             .stdout(contains("crates/demo/tests/suite/grants.rs:4:"))
+            .stdout(contains("WatchSource"));
+    }
+
+    #[test]
+    fn out_of_line_cfg_module_tree_distinguishes_prod_and_nested_test_modules() {
+        let lib_rs = "#[cfg(not(test))]\nmod prod;\n#[cfg(any(test, feature = \"bench\"))]\nmod dual;\n#[cfg(test)]\nmod unit {\n    mod inner;\n}\n#[cfg(all(test, unix))]\nmod unix_unit {\n    mod leaf;\n}\n";
+        let prod_wait = "pub fn wait(rx: &Receiver<()>) {\n    let _ = rx.recv_timeout(Duration::from_secs(1));\n}\n";
+        let test_helper = "fn wait_helper(rx: &Receiver<()>) {\n    assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok());\n}\n#[test]\nfn exercises_helper() {\n    let (_tx, rx) = channel();\n    wait_helper(&rx);\n}\n";
+        let files = [
+            ("crates/demo/src/lib.rs", lib_rs),
+            ("crates/demo/src/prod.rs", prod_wait),
+            ("crates/demo/src/dual.rs", prod_wait),
+            ("crates/demo/src/unit/inner.rs", test_helper),
+            ("crates/demo/src/unix_unit/leaf.rs", test_helper),
+        ];
+        let dir = repository("wall-clock-cfg-tree", &files, &files.map(|(p, _)| p));
+        install_wall_clock_rules(&dir);
+        rules_sh(&dir, &["check"])
+            .code(1)
+            .stdout(contains("crates/demo/src/prod.rs").not())
+            .stdout(contains("crates/demo/src/dual.rs").not())
+            .stdout(contains("crates/demo/src/unit/inner.rs:2:"))
+            .stdout(contains("crates/demo/src/unix_unit/leaf.rs:2:"))
             .stdout(contains("WatchSource"));
     }
 }

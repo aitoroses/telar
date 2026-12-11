@@ -73,6 +73,8 @@ id: no-wall-clock-tests-rust-unit-recv-timeout
 valid:
   - "fn prod_wait(&self, timeout: Duration) { let _ = self.rx.recv_timeout(timeout); }"
   - "pub fn prod_wait(rx: &Receiver<()>) { let _ = rx.recv_timeout(Duration::from_secs(1)); }\n#[test]\nfn unrelated_test() { assert_eq!(1, 1); }"
+  - "#[cfg(not(test))]\nmod prod { fn wait(rx: &Receiver<()>) { let _ = rx.recv_timeout(Duration::from_secs(1)); } }"
+  - "#[cfg(not(test))]\nfn prod_only(rx: &Receiver<()>) { let _ = rx.recv_timeout(Duration::from_secs(1)); }"
   - "#[cfg(test)]\nmod tests { fn t() { watch_case_with_source(env, &query, source, &mut out, &mut err); } }"
 invalid:
   - "#[cfg(test)]\nmod tests { fn wait_until_expired(rx: Receiver<()>) { let _ = rx.recv_timeout(Duration::from_millis(1)); } }"

@@ -1,0 +1,13 @@
+id: rust-wall-system-time
+language: rust
+rule:
+  any:
+    - all:
+        - kind: call_expression
+        - has: { field: function, kind: scoped_identifier, regex: "(^|::)SystemTime::now$" }
+    - all:
+        - kind: identifier
+        - regex: ^now$
+        - inside: { kind: token_tree, inside: { stopBy: end, kind: macro_invocation } }
+        - follows: { regex: ^::$, follows: { kind: identifier, regex: ^SystemTime$ } }
+        - precedes: { kind: token_tree }

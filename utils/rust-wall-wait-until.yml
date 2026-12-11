@@ -1,0 +1,25 @@
+id: rust-wall-wait-until
+language: rust
+rule:
+  any:
+    - all:
+        - kind: call_expression
+        - has:
+            field: function
+            any:
+              - all:
+                  - any: [{ kind: identifier }, { kind: scoped_identifier }]
+                  - regex: (^|::)wait_until$
+              - { kind: field_expression, has: { field: field, regex: ^wait_interval$ } }
+    - all:
+        - kind: identifier
+        - regex: ^wait_until$
+        - inside: { kind: token_tree, inside: { stopBy: end, kind: macro_invocation } }
+        - not: { follows: { regex: ^\.$ } }
+        - precedes: { kind: token_tree }
+    - all:
+        - kind: identifier
+        - regex: ^wait_interval$
+        - inside: { kind: token_tree, inside: { stopBy: end, kind: macro_invocation } }
+        - follows: { regex: ^\.$ }
+        - precedes: { kind: token_tree }
