@@ -591,10 +591,34 @@ pub(super) fn validate_check_observation(
     }
 }
 
+fn verify_observed_args(
+    spec: &CasesSpec,
+    (case_id, check, args, ok): CheckFields<'_>,
+    method: &CheckMethod,
+    validators: &ValidatorRegistry,
+) -> Result<(), ReplayError> {
+    let advisory_computed_fail = matches!(method, CheckMethod::Computed { .. })
+        && !ok
+        && spec.checks().get(check).is_some_and(|d| d.advisory);
+    match validate_check_observation(spec, check, args, validators) {
+        Ok(()) => Ok(()),
+        Err(CheckArgProblem::InvalidArgs(_)) if advisory_computed_fail => Ok(()),
+        Err(CheckArgProblem::UnknownCheck) => Err(ReplayError::UnknownCheck {
+            case_id: case_id.as_str().to_owned(),
+            check: check.as_str().to_owned(),
+        }),
+        Err(CheckArgProblem::InvalidArgs(message)) => Err(ReplayError::InvalidCheckArgs {
+            case_id: case_id.as_str().to_owned(),
+            check: check.as_str().to_owned(),
+            message,
+        }),
+    }
+}
+
 fn apply_check_observed(
     table: &mut CaseTable,
     spec: &CasesSpec,
-    (fact, (case_id, check, args, ok)): (&Fact, CheckFields<'_>),
+    (fact, fields @ (case_id, check, args, ok)): (&Fact, CheckFields<'_>),
     method: &CheckMethod,
     (validators, evaluators): CaseSeams<'_>,
 ) -> Result<(), ReplayError> {
@@ -604,18 +628,13 @@ fn apply_check_observed(
             case_id: case_id.as_str().to_owned(),
         });
     }
-    validate_check_observation(spec, check, args, validators).map_err(|err| match err {
-        CheckArgProblem::UnknownCheck => ReplayError::UnknownCheck {
-            case_id: case_id.as_str().to_owned(),
-            check: check.as_str().to_owned(),
-        },
-        CheckArgProblem::InvalidArgs(message) => ReplayError::InvalidCheckArgs {
-            case_id: case_id.as_str().to_owned(),
-            check: check.as_str().to_owned(),
-            message,
-        },
-    })?;
-    verify_check_method(spec, (case_id, check, args, ok), method, evaluators)?;
+    verify_observed_args(spec, fields, method, validators)?;
+    verify_check_method(
+        spec,
+        (case_id, check, args, ok),
+        method,
+        (validators, evaluators),
+    )?;
     if let CheckMethod::Computed { .. } = method {
         table
             .batch_checks
@@ -625,7 +644,7 @@ fn apply_check_observed(
         return Ok(());
     }
     let proto = proto_for(spec, &record.snapshot.protocol)?;
-    if case_listens_for_check(proto, record, check, args) {
+    if case_listens_for_check(spec, proto, record, check, args) {
         record
             .observations
             .insert((check.clone(), ExactCheckArgs(args.clone())), ok);
@@ -1182,12 +1201,18 @@ struct ResolvedCheck {
     args: DataMap,
 }
 
-fn resolved_step_checks(proto: &ProtocolSpec, record: &CaseRecord) -> Vec<ResolvedCheck> {
+fn resolved_step_checks(
+    spec: &CasesSpec,
+    proto: &ProtocolSpec,
+    record: &CaseRecord,
+    check: &CheckId,
+) -> Vec<ResolvedCheck> {
+    let any_step = spec.checks().get(check).is_some_and(|d| d.advisory);
     let mut out = Vec::new();
     for step in proto
         .steps
         .iter()
-        .filter(|s| s.from == record.snapshot.state)
+        .filter(|s| any_step || s.from == record.snapshot.state)
     {
         collect_resolved_checks(
             &step.needs,
@@ -1227,12 +1252,13 @@ fn collect_resolved_checks(
 }
 
 pub(super) fn case_listens_for_check(
+    spec: &CasesSpec,
     proto: &ProtocolSpec,
     record: &CaseRecord,
     check: &CheckId,
     args: &DataMap,
 ) -> bool {
-    let step_listens = resolved_step_checks(proto, record)
+    let step_listens = resolved_step_checks(spec, proto, record, check)
         .iter()
         .any(|rc| &rc.check == check && cmp_data_map(&rc.args, args) == Ordering::Equal);
     let wait_listens = record.active_wait.as_ref().is_some_and(|wait| {

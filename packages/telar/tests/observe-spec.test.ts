@@ -3,6 +3,7 @@ import {
   type Check,
   SpecCompileError,
   answer,
+  anyOf,
   bound,
   check,
   checkFailed,
@@ -272,5 +273,37 @@ describe("check observe declarations", () => {
     expect(explicitTrue.checks["ci.green"]?.advisory).toBe(true);
     const { showJson } = admitWithTelar(explicitTrue);
     expect(showJson.length).toBeGreaterThan(0);
+  });
+
+  it("refuses an advisory check inside anyOf (direct or nested)", () => {
+    const data = fields({
+      repo: t.string({ nonEmpty: true }),
+      head: t.string({ nonEmpty: true }),
+    });
+    const adv = check("adv.ci", { input: repoHead, advisory: true });
+    const gate = check("gate.ok", { input: repoHead });
+    const build = (need: ReturnType<typeof anyOf>) => {
+      const ship = protocol("ship", {
+        states: ["open", "done"],
+        start: "open",
+        final: ["done"],
+        data,
+        steps: [step("go", { from: "open", to: "done", needs: [need] })],
+      });
+      return compile(
+        installation({
+          name: "adv-any-demo",
+          roles: [lead],
+          classes: [ops],
+          root: ship,
+          protocols: [ship],
+          roster: { seating: {}, caps: {} },
+        }),
+      );
+    };
+    const a = adv({ repo: data.repo, head: data.head });
+    const g = gate({ repo: data.repo, head: data.head });
+    expect(() => build(anyOf(a, g))).toThrow(SpecCompileError);
+    expect(() => build(anyOf(g, anyOf(g, a)))).toThrow(SpecCompileError);
   });
 });

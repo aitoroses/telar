@@ -113,7 +113,7 @@ pub(super) fn check_recipients(
         if spec
             .protocols()
             .get(rec.snapshot.protocol())
-            .is_some_and(|proto| case_listens_for_check(proto, rec, check, args))
+            .is_some_and(|proto| case_listens_for_check(spec, proto, rec, check, args))
         {
             validate_observed_check(spec, check, args, validators)?;
             recipients.push(id.clone());

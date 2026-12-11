@@ -296,7 +296,7 @@ fn apply_spec_fact(
         let sp = spec_for(red, e.spec_version())?;
         if let Some(rec) = red.table.cases.get_mut(case_id)
             && let Ok(proto) = proto_for(&sp, &rec.snapshot.protocol)
-            && case_listens_for_check(proto, rec, check, args)
+            && case_listens_for_check(&sp, proto, rec, check, args)
         {
             rec.observations
                 .insert((check.clone(), ExactCheckArgs(args.clone())), *ok);

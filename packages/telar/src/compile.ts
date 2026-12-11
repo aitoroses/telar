@@ -805,6 +805,7 @@ function lowerNeed(
   caseFields: ReadonlySet<string>,
   slotNames: ReadonlySet<string>,
   path: string,
+  inAny = false,
 ): NeedDecl {
   const guideProp = (extraFields?: ReadonlySet<string>): { readonly guide?: string } => {
     if (need.guide === undefined) return {};
@@ -816,6 +817,9 @@ function lowerNeed(
   switch (need.kind) {
     case "check-need": {
       const id = registerCheck(ctx, need.check, `${path}.check`);
+      if (inAny && need.check.advisory === true) {
+        fail(`${path}.check`, `advisory check ${JSON.stringify(id)} cannot appear inside any`);
+      }
       const checkInput = ctx.checks[id]?.input;
       const extra = checkInput !== undefined ? schemaFieldSet(ctx, checkInput) : undefined;
       return {
@@ -831,10 +835,10 @@ function lowerNeed(
       return {
         kind: "any",
         of: [
-          lowerNeed(ctx, first, caseFields, slotNames, `${path}.of[0]`),
-          lowerNeed(ctx, second, caseFields, slotNames, `${path}.of[1]`),
+          lowerNeed(ctx, first, caseFields, slotNames, `${path}.of[0]`, true),
+          lowerNeed(ctx, second, caseFields, slotNames, `${path}.of[1]`, true),
           ...rest.map((item, idx) =>
-            lowerNeed(ctx, item, caseFields, slotNames, `${path}.of[${String(idx + 2)}]`),
+            lowerNeed(ctx, item, caseFields, slotNames, `${path}.of[${String(idx + 2)}]`, true),
           ),
         ],
         ...guideProp(),

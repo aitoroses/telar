@@ -47,6 +47,22 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct FailingEval;
+
+    impl CheckEvaluator for FailingEval {
+        fn evaluate(
+            &mut self,
+            id: &EvaluatorId,
+            _: &DataMap,
+        ) -> Result<Evaluation, EvaluatorError> {
+            Err(EvaluatorError {
+                evaluator: id.clone(),
+                reason: String::from("eval crashed"),
+            })
+        }
+    }
+
     fn text(pairs: &[(&str, &str)]) -> DataMap {
         pairs
             .iter()
@@ -54,7 +70,7 @@ mod tests {
             .collect()
     }
 
-    fn wrap_spec(name: &str, schemas: Value, checks: Value, needs: Vec<Value>) -> InstallationSpec {
+    fn wrap_spec(name: &str, schemas: &Value, checks: &Value, needs: &[Value]) -> InstallationSpec {
         let spec = json!({
             "format": "telar.spec/1",
             "name": name,
@@ -99,7 +115,12 @@ mod tests {
             "case-data": {"kind": "struct", "fields": {"version": req}},
             "ver-args": {"kind": "struct", "fields": {"version": req}}
         });
-        wrap_spec("advisory-test", schemas, json!({"ci.green": decl}), needs)
+        wrap_spec(
+            "advisory-test",
+            &schemas,
+            &json!({"ci.green": decl}),
+            &needs,
+        )
     }
 
     fn computed_spec(mode: Mode, shape: NeedsShape) -> InstallationSpec {
@@ -121,7 +142,12 @@ mod tests {
             "case-data": {"kind": "struct", "fields": {"left": req, "right": req}},
             "cmp-args": {"kind": "struct", "fields": {"left": req, "right": req}}
         });
-        wrap_spec("advisory-computed", schemas, json!({"cmp.eq": decl}), needs)
+        wrap_spec(
+            "advisory-computed",
+            &schemas,
+            &json!({"cmp.eq": decl}),
+            &needs,
+        )
     }
 
     fn engine(spec: InstallationSpec, evals: Box<dyn CheckEvaluator>) -> Eng {
@@ -273,5 +299,173 @@ mod tests {
             .unwrap();
         answer_empty(&mut eng, &cid, &seat).unwrap();
         assert_eq!(eng.snapshot(&cid).unwrap().phase(), CasePhase::Closed);
+    }
+
+    fn spec_with_any(any_need: &Value) -> Value {
+        let req = json!({"schema": {"kind": "string", "nonEmpty": true}});
+        json!({
+            "format": "telar.spec/1",
+            "name": "advisory-any",
+            "schemas": {
+                "empty": {"kind": "struct", "fields": {}},
+                "case-data": {"kind": "struct", "fields": {"version": req}},
+                "ver-args": {"kind": "struct", "fields": {"version": req}}
+            },
+            "classes": {},
+            "roles": {"lead": {"view": "all"}},
+            "checks": {
+                "adv.ci": {"input": "ver-args", "advisory": true},
+                "gate.ok": {"input": "ver-args"}
+            },
+            "actions": {},
+            "messages": {},
+            "root": "work",
+            "protocols": {
+                "work": {
+                    "states": ["open", "done"],
+                    "start": "open",
+                    "final": ["done"],
+                    "data": "case-data",
+                    "children": [],
+                    "steps": [{"name": "finish", "from": "open", "to": "done", "needs": [any_need], "then": []}]
+                }
+            },
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": {}}
+        })
+    }
+
+    #[test]
+    fn spec_admission_refuses_advisory_check_inside_direct_or_nested_any() {
+        let adv =
+            json!({"kind": "check", "check": "adv.ci", "args": {"version": {"$field": "version"}}});
+        let gate = json!({"kind": "check", "check": "gate.ok", "args": {"version": {"$field": "version"}}});
+        let direct = json!({"kind": "any", "of": [adv, gate]});
+        let direct_err =
+            InstallationSpec::from_json(&spec_with_any(&direct).to_string()).unwrap_err();
+        assert!(
+            direct_err.iter().any(|p| p.path.ends_with(".of[0].check")
+                && p.message.contains("cannot appear inside any")),
+            "{direct_err:?}"
+        );
+        let nested = json!({"kind": "any", "of": [gate, {"kind": "any", "of": [gate, adv]}]});
+        let nested_err =
+            InstallationSpec::from_json(&spec_with_any(&nested).to_string()).unwrap_err();
+        assert!(
+            nested_err
+                .iter()
+                .any(|p| p.path.ends_with(".of[1].of[1].check")
+                    && p.message.contains("cannot appear inside any")),
+            "{nested_err:?}"
+        );
+    }
+
+    #[test]
+    fn computed_advisory_evaluator_error_and_invalid_args_record_and_never_block() {
+        let err_spec = computed_spec(Mode::Advisory, NeedsShape::CheckOnly);
+        let mut eng = engine(err_spec, Box::new(FailingEval));
+        let proto = ProtocolName::new("work").unwrap();
+        let res = eng
+            .open_case(&proto, text(&[("left", "a"), ("right", "b")]))
+            .unwrap();
+        assert_eq!(
+            eng.snapshot(&res.case_id).unwrap().phase(),
+            CasePhase::Closed
+        );
+        assert!(res.entries.iter().any(|e| matches!(
+            e.fact(),
+            Fact::CheckObserved { ok: false, hint: Some(h), method: CheckMethod::Computed { .. }, .. }
+                if h.contains("evaluator failed")
+        )));
+        let rep = replay_from_store_with(eng.store(), &ValidatorRegistry::new(), &mut FailingEval)
+            .unwrap();
+        assert_eq!(rep.cases()[&res.case_id].phase(), CasePhase::Closed);
+
+        let req_str = json!({"schema": {"kind": "string", "nonEmpty": true}});
+        let req_num = json!({"schema": {"kind": "number"}});
+        let schemas = json!({
+            "case-data": {"kind": "struct", "fields": {"left": req_str, "right": req_str}},
+            "cmp-args": {"kind": "struct", "fields": {"left": req_num, "right": req_num}}
+        });
+        let checks = json!({"cmp.eq": {"input": "cmp-args", "evaluator": "telar.std/eq/1", "advisory": true}});
+        let needs = [
+            json!({"kind": "check", "check": "cmp.eq", "args": {"left": {"$field": "left"}, "right": {"$field": "right"}}}),
+        ];
+        let bad_args_spec = wrap_spec("advisory-bad-args", &schemas, &checks, &needs);
+        let mut eng2 = engine(bad_args_spec, Box::new(EqEval));
+        let res2 = eng2
+            .open_case(&proto, text(&[("left", "a"), ("right", "b")]))
+            .unwrap();
+        assert_eq!(
+            eng2.snapshot(&res2.case_id).unwrap().phase(),
+            CasePhase::Closed
+        );
+        assert!(res2.entries.iter().any(|e| matches!(
+            e.fact(),
+            Fact::CheckObserved { ok: false, hint: Some(h), method: CheckMethod::Computed { .. }, .. }
+                if h.contains("invalid args")
+        )));
+        let replayed_bad =
+            replay_from_store_with(eng2.store(), &ValidatorRegistry::new(), &mut EqEval).unwrap();
+        assert_eq!(
+            replayed_bad.cases()[&res2.case_id].phase(),
+            CasePhase::Closed
+        );
+    }
+
+    fn advisory_select_spec() -> InstallationSpec {
+        let req = json!({"schema": {"kind": "string", "nonEmpty": true}});
+        let gate_need =
+            json!({"kind": "check", "check": "gate.ok", "args": {"left": {"$field": "left"}}});
+        let adv_need = json!({"kind": "check", "check": "adv.eq", "args": {"left": {"$field": "left"}, "right": {"$field": "right"}}});
+        let spec_json = json!({
+            "format": "telar.spec/1",
+            "name": "advisory-select",
+            "schemas": {
+                "case-data": {"kind": "struct", "fields": {"left": req, "right": req}},
+                "cmp-args": {"kind": "struct", "fields": {"left": req, "right": req}},
+                "gate-args": {"kind": "struct", "fields": {"left": req}}
+            },
+            "classes": {},
+            "roles": {"lead": {"view": "all"}},
+            "checks": {
+                "gate.ok": {"input": "gate-args"},
+                "adv.eq": {"input": "cmp-args", "evaluator": "telar.std/eq/1", "advisory": true}
+            },
+            "actions": {},
+            "messages": {},
+            "root": "work",
+            "protocols": {
+                "work": {
+                    "states": ["open", "first", "second"],
+                    "start": "open",
+                    "final": ["first", "second"],
+                    "data": "case-data",
+                    "children": [],
+                    "steps": [
+                        {"name": "take-first", "from": "open", "to": "first", "needs": [gate_need, adv_need], "then": []},
+                        {"name": "take-second", "from": "open", "to": "second", "needs": [gate_need], "then": []}
+                    ]
+                }
+            },
+            "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": {}}
+        });
+        InstallationSpec::from_json(&spec_json.to_string()).unwrap()
+    }
+
+    #[test]
+    fn computed_advisory_check_never_causes_ambiguous_step_selection() {
+        let mut eng = engine(advisory_select_spec(), Box::new(EqEval));
+        let proto = ProtocolName::new("work").unwrap();
+        let cid = eng
+            .open_case(&proto, text(&[("left", "a"), ("right", "b")]))
+            .unwrap()
+            .case_id;
+        let gate = CheckId::new("gate.ok").unwrap();
+        eng.observe_check(&gate, &text(&[("left", "a")]), CheckOutcome::Passed, None)
+            .unwrap();
+        assert_eq!(eng.snapshot(&cid).unwrap().state().as_str(), "first");
+        let rep =
+            replay_from_store_with(eng.store(), &ValidatorRegistry::new(), &mut EqEval).unwrap();
+        assert_eq!(rep.cases()[&cid].state().as_str(), "first");
     }
 }

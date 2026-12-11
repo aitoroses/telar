@@ -3,9 +3,9 @@ use super::needs::{ComputedOverlay, PeerEval, PossibleComputed, step_blocked, st
 use super::table_apply::{join_display, resolve_args};
 use super::{CasePhase, CaseRecord, CaseTable, ComputedHolds, ExactCheckArgs, ReplayError, Seams};
 use crate::protocol::{
-    ArgValue, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, EvaluatorId, NeedSpec,
-    NonEmptyString, ProtocolSpec, SchemaName, StateName, StepName, StepSpec, ValidatorRegistry,
-    validate_data_map,
+    ArgValue, CaseId, CasesHash, CasesSpec, CheckDecl, CheckId, CheckKind, DataMap, EvaluatorId,
+    NeedSpec, NonEmptyString, ProtocolSpec, SchemaName, StateName, StepName, StepSpec,
+    ValidatorRegistry, validate_data_map,
 };
 use crate::trail::{CheckMethod, Entry, Fact};
 use crate::world::{CheckEvaluator, Evaluation, EvaluatorError};
@@ -17,18 +17,21 @@ pub(super) struct ResolvedComputed<'a> {
     evaluator: &'a EvaluatorId,
     input: &'a SchemaName,
     args: DataMap,
+    advisory: bool,
 }
 
 #[derive(Default)]
 pub(super) struct Evaluated {
     pub holds: ComputedHolds,
     pub facts: Vec<Fact>,
+    pub gating_facts: usize,
     pub missing_plugins: bool,
 }
 
 pub(super) struct Candidate<'a> {
     pub step: &'a StepSpec,
     pub facts: Vec<Fact>,
+    pub gating_facts: usize,
 }
 
 pub(super) struct Decision<'a> {
@@ -240,6 +243,7 @@ fn resolve_computed<'a>(
                 evaluator,
                 input: &decl.input_schema,
                 args,
+                advisory: decl.advisory,
             });
         }
     }
@@ -326,6 +330,29 @@ pub(super) fn evaluate_step_computed(
     evaluate_resolved(spec, case_id, resolved, sel).map(Some)
 }
 
+fn record_computed_fact(
+    case_id: &CaseId,
+    rc: ResolvedComputed<'_>,
+    (ok, hint): (bool, Option<String>),
+    out: &mut Evaluated,
+) {
+    out.holds.insert(holds_key(&rc), ok);
+    if !rc.advisory {
+        out.gating_facts = out.gating_facts.saturating_add(1);
+    }
+    out.facts.push(Fact::CheckObserved {
+        case_id: case_id.clone(),
+        check: rc.check.clone(),
+        args: rc.args,
+        ok,
+        hint,
+        evidence: None,
+        method: CheckMethod::Computed {
+            evaluator: rc.evaluator.clone(),
+        },
+    });
+}
+
 fn evaluate_resolved(
     spec: &CasesSpec,
     case_id: &CaseId,
@@ -336,36 +363,37 @@ fn evaluate_resolved(
     for rc in resolved {
         let errs = validate_data_map(rc.input, &rc.args, spec.schemas(), sel.validators);
         if !errs.is_empty() {
+            let message = join_display(errs);
+            if rc.advisory {
+                let hint = Some(format!("invalid args: {message}"));
+                record_computed_fact(case_id, rc, (false, hint), &mut out);
+                continue;
+            }
             return Err(SelectError::InvalidCheckArgs {
                 check: rc.check.clone(),
-                message: join_display(errs),
+                message,
             });
         }
-        let failed = |reason: String| SelectError::EvaluatorFailed {
-            check: rc.check.clone(),
-            reason,
+        let maybe_eval = match sel.evaluators.evaluate_case(rc.evaluator, &rc.args) {
+            Ok(eval) => eval,
+            Err(err) if rc.advisory => {
+                let hint = Some(format!("evaluator failed: {err}"));
+                record_computed_fact(case_id, rc, (false, hint), &mut out);
+                continue;
+            }
+            Err(err) => {
+                return Err(SelectError::EvaluatorFailed {
+                    check: rc.check.clone(),
+                    reason: err.to_string(),
+                });
+            }
         };
-        let maybe_eval = sel
-            .evaluators
-            .evaluate_case(rc.evaluator, &rc.args)
-            .map_err(|err| failed(err.to_string()))?;
         let Some(evaluation) = maybe_eval else {
             out.missing_plugins = true;
             continue;
         };
-        let method = CheckMethod::Computed {
-            evaluator: rc.evaluator.clone(),
-        };
-        out.holds.insert(holds_key(&rc), evaluation.holds());
-        out.facts.push(Fact::CheckObserved {
-            case_id: case_id.clone(),
-            check: rc.check.clone(),
-            args: rc.args,
-            ok: evaluation.holds(),
-            hint: evaluation.evidence().map(|e| e.as_str().to_owned()),
-            evidence: None,
-            method,
-        });
+        let hint = evaluation.evidence().map(|e| e.as_str().to_owned());
+        record_computed_fact(case_id, rc, (evaluation.holds(), hint), &mut out);
     }
     Ok(out)
 }
@@ -404,6 +432,7 @@ fn holding_steps<'a>(
             out.push(Candidate {
                 step,
                 facts: evaluated.facts,
+                gating_facts: evaluated.gating_facts,
             });
         }
     }
@@ -446,7 +475,7 @@ pub(super) fn select_step<'a>(
             }),
         };
     }
-    if enabled.len() > 1 && enabled.iter().any(|c| !c.facts.is_empty()) {
+    if enabled.len() > 1 && enabled.iter().any(|c| c.gating_facts > 0) {
         return Err(ambiguous(&enabled));
     }
     Ok(enabled
@@ -459,38 +488,60 @@ pub(super) fn verify_check_method(
     spec: &CasesSpec,
     (case_id, check, args, ok): (&CaseId, &CheckId, &DataMap, bool),
     method: &CheckMethod,
-    evaluators: &mut dyn CaseEvaluator,
+    (validators, evaluators): CaseSeams<'_>,
 ) -> Result<(), ReplayError> {
     let bad = |reason: &str| ReplayError::InvalidCheckMethod {
         case_id: case_id.as_str().to_owned(),
         check: check.as_str().to_owned(),
         reason: reason.to_owned(),
     };
-    let declared = spec.checks().get(check).map(|decl| &decl.kind);
-    let (Some(CheckKind::Computed(declared)), CheckMethod::Computed { evaluator }) =
-        (declared, method)
-    else {
-        return match (declared, method) {
+    let decl = spec.checks().get(check);
+    let (Some(decl), CheckMethod::Computed { evaluator }) = (decl, method) else {
+        return match (decl.map(|d| &d.kind), method) {
             (Some(CheckKind::Observed), CheckMethod::Observed) => Ok(()),
             _ => Err(bad("method disagrees with the declared check kind")),
         };
+    };
+    let CheckKind::Computed(declared) = &decl.kind else {
+        return Err(bad("method disagrees with the declared check kind"));
     };
     if declared != evaluator {
         return Err(bad("evaluator disagrees with the check"));
     }
     if let EvaluatorId::Std(_) = evaluator {
-        let Some(again) = evaluators
-            .evaluate_case(evaluator, args)
-            .map_err(|err| bad(&err.to_string()))?
-        else {
-            return Err(bad("std evaluator returned no answer"));
-        };
-        if again.holds() != ok {
-            return Err(bad(&format!(
-                "recorded ok={ok}, {evaluator} gives {}",
-                again.holds()
-            )));
-        }
+        verify_std_computed_method(
+            (spec, decl),
+            (evaluator, args, ok),
+            (validators, evaluators),
+            &bad,
+        )?;
+    }
+    Ok(())
+}
+
+fn verify_std_computed_method(
+    (spec, decl): (&CasesSpec, &CheckDecl),
+    (evaluator, args, ok): (&EvaluatorId, &DataMap, bool),
+    (validators, evaluators): CaseSeams<'_>,
+    bad: &impl Fn(&str) -> ReplayError,
+) -> Result<(), ReplayError> {
+    if decl.advisory
+        && !ok
+        && !validate_data_map(&decl.input_schema, args, spec.schemas(), validators).is_empty()
+    {
+        return Ok(());
+    }
+    let again = match evaluators.evaluate_case(evaluator, args) {
+        Ok(Some(eval)) => eval,
+        Ok(None) => return Err(bad("std evaluator returned no answer")),
+        Err(_) if decl.advisory && !ok => return Ok(()),
+        Err(err) => return Err(bad(&err.to_string())),
+    };
+    if again.holds() != ok {
+        return Err(bad(&format!(
+            "recorded ok={ok}, {evaluator} gives {}",
+            again.holds()
+        )));
     }
     Ok(())
 }

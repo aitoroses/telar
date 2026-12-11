@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use assert_cmd::Command;
+    use assert_cmd::assert::Assert;
     use predicates::str::contains;
     use rusqlite::Connection;
     use serde_json::{Value, json};
@@ -60,7 +61,7 @@ export const { declare, call } = acme;
 "#;
 
     struct HostWorld {
-        _root: Scratch,
+        root: Scratch,
         dir: PathBuf,
         bin: PathBuf,
         xdg: [PathBuf; 3],
@@ -76,7 +77,7 @@ export const { declare, call } = acme;
             let xdg = [root.join("cfg"), root.join("data"), root.join("state")];
             Self {
                 check_script: root.join("check.sh"),
-                _root: root,
+                root,
                 dir,
                 bin,
                 xdg,
@@ -243,8 +244,8 @@ export const { declare, call } = acme;
             .stdout(contains("PASSED test 2 (acme/advisory-error"));
     }
 
-    fn answer_case(w: &HostWorld, seat: &str, cid: &str) -> assert_cmd::assert::Assert {
-        let ans = w._root.join("ans.json");
+    fn answer_case(w: &HostWorld, seat: &str, cid: &str) -> Assert {
+        let ans = w.root.join("ans.json");
         fs::write(&ans, "{}").unwrap();
         w.telar()
             .env("TELAR_SEAT", format!("acme/{seat}"))
@@ -282,6 +283,38 @@ export const { declare, call } = acme;
         assert_eq!(w.case_json("c-000001")["state"], "done");
     }
 
+    fn assert_promotion_blocks_until_pass(w: &HostWorld, runner_bin: &Path) {
+        fs::write(
+            w.dir.join("installation.ts"),
+            build_host_inst(runner_bin, &w.check_script, CheckMode::Gating),
+        )
+        .unwrap();
+        w.telar().arg("update").assert().code(0);
+        w.host_once();
+
+        assert_eq!(
+            w.case_json("c-000001")["spec"]["moves"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let story_after = w.case_text("c-000001", &["--story"]);
+        assert!(story_after.contains("spec moved"), "{story_after}");
+        assert!(
+            story_after.contains("adv.gate failed (advisory)"),
+            "{story_after}"
+        );
+
+        answer_case(w, "s-000001", "c-000001")
+            .code(1)
+            .stdout(contains("DEBT_NOT_OPEN"));
+        w.set_check_script("#!/bin/sh\nprintf '{\"ok\":true}'\n");
+        w.host_once();
+        answer_case(w, "s-000001", "c-000001").code(0);
+        assert_eq!(w.case_json("c-000001")["state"], "done");
+    }
+
     #[test]
     fn advisory_unobservable_never_marks_gate_broken_and_fail_marks_views_then_promotion_gates() {
         let w = HostWorld::new("advisory-promote-host");
@@ -310,35 +343,6 @@ export const { declare, call } = acme;
             w.case_text("c-000001", &["--story"])
                 .contains("adv.gate failed (advisory)")
         );
-
-        fs::write(
-            w.dir.join("installation.ts"),
-            build_host_inst(&runner_bin, &w.check_script, CheckMode::Gating),
-        )
-        .unwrap();
-        w.telar().arg("update").assert().code(0);
-        w.host_once();
-
-        assert_eq!(
-            w.case_json("c-000001")["spec"]["moves"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-        let story_after = w.case_text("c-000001", &["--story"]);
-        assert!(story_after.contains("spec moved"), "{story_after}");
-        assert!(
-            story_after.contains("adv.gate failed (advisory)"),
-            "{story_after}"
-        );
-
-        answer_case(&w, "s-000001", "c-000001")
-            .code(1)
-            .stdout(contains("DEBT_NOT_OPEN"));
-        w.set_check_script("#!/bin/sh\nprintf '{\"ok\":true}'\n");
-        w.host_once();
-        answer_case(&w, "s-000001", "c-000001").code(0);
-        assert_eq!(w.case_json("c-000001")["state"], "done");
+        assert_promotion_blocks_until_pass(&w, &runner_bin);
     }
 }
