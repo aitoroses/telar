@@ -13,7 +13,10 @@ use telar_core::world::{Grant, GrantError, PowerKind};
 use thiserror::Error;
 
 mod identity;
+mod wal_snapshot;
 mod watch;
+
+use self::wal_snapshot::open_guarded_ro_snapshot_connection;
 
 pub use self::identity::FileIdentity;
 pub use self::watch::{FileWatcher, WatchChange};
@@ -924,49 +927,9 @@ fn open_guarded_rw_connection(target: &Path) -> Result<Connection, FilesError> {
     Ok(conn)
 }
 
-fn has_wal_sidecar(target: &Path) -> bool {
-    let base = target.as_os_str().to_os_string();
-    ["-wal", "-shm"].iter().any(|suffix| {
-        let mut sidecar = base.clone();
-        sidecar.push(suffix);
-        Path::new(&sidecar).exists()
-    })
-}
-
-fn immutable_sqlite_uri(target: &Path) -> Option<String> {
-    let raw = target.to_str()?;
-    let mut uri = String::from("file:");
-    for ch in raw.chars() {
-        match ch {
-            '%' => uri.push_str("%25"),
-            '?' => uri.push_str("%3F"),
-            '#' => uri.push_str("%23"),
-            other => uri.push(other),
-        }
-    }
-    uri.push_str("?immutable=1");
-    Some(uri)
-}
-
 fn open_guarded_ro_connection(target: &Path) -> Result<Connection, FilesError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let conn = Connection::open_with_flags(target, flags).map_err(|err| sqlite_err(&err))?;
-    conn.busy_timeout(WRITE_WAIT)
-        .map_err(|err| sqlite_err(&err))?;
-    Ok(conn)
-}
-
-fn open_guarded_ro_snapshot_connection(target: &Path) -> Result<Connection, FilesError> {
-    let conn = if !has_wal_sidecar(target)
-        && let Some(uri) = immutable_sqlite_uri(target)
-    {
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        Connection::open_with_flags(uri, flags).map_err(|err| sqlite_err(&err))?
-    } else {
-        return open_guarded_ro_connection(target);
-    };
     conn.busy_timeout(WRITE_WAIT)
         .map_err(|err| sqlite_err(&err))?;
     Ok(conn)

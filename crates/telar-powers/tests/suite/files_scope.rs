@@ -308,6 +308,80 @@ mod tests {
     }
 
     #[test]
+    fn open_existing_sqlite_snapshot_reads_empty_orphaned_wal_without_creating_shm() {
+        let dir = scratch("files-ro-orphan-empty-wal").unwrap();
+        let files = files_power_for(&dir);
+        let rw = files.open_sqlite("trail.sqlite").unwrap();
+        rw.execute_batch("CREATE TABLE items (n INTEGER); INSERT INTO items VALUES (42);")
+            .unwrap();
+        drop(rw);
+
+        fs::write(dir.join("trail.sqlite-wal"), b"").unwrap();
+        assert!(!dir.join("trail.sqlite-shm").exists());
+        let ro = files.open_existing_sqlite_snapshot("trail.sqlite").unwrap();
+        let rows: Vec<i64> = ro
+            .query_rows("SELECT n FROM items ORDER BY n", &[], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, vec![42]);
+        drop(ro);
+        assert!(!dir.join("trail.sqlite-shm").exists());
+        assert_eq!(fs::read(dir.join("trail.sqlite-wal")).unwrap(), b"");
+    }
+
+    #[test]
+    fn open_existing_sqlite_snapshot_reads_committed_orphaned_wal_without_creating_shm() {
+        let live = scratch("files-ro-orphan-committed-live").unwrap();
+        let live_files = files_power_for(&live);
+        let rw = live_files.open_sqlite("trail.sqlite").unwrap();
+        rw.execute_batch(
+            "CREATE TABLE items (n INTEGER);
+             INSERT INTO items VALUES (42);
+             PRAGMA wal_checkpoint(TRUNCATE);
+             PRAGMA wal_autocheckpoint = 0;
+             INSERT INTO items VALUES (99);",
+        )
+        .unwrap();
+        let wal_bytes = fs::read(live.join("trail.sqlite-wal")).unwrap();
+        let db_bytes = fs::read(live.join("trail.sqlite")).unwrap();
+        assert_ne!(wal_bytes.len(), 0);
+        drop(rw);
+
+        let orphan = scratch("files-ro-orphan-committed").unwrap();
+        fs::write(orphan.join("trail.sqlite"), &db_bytes).unwrap();
+        fs::write(orphan.join("trail.sqlite-wal"), &wal_bytes).unwrap();
+        assert!(!orphan.join("trail.sqlite-shm").exists());
+
+        let orphan_files = files_power_for(&orphan);
+        let ro = orphan_files
+            .open_existing_sqlite_snapshot("trail.sqlite")
+            .unwrap();
+        let rows: Vec<i64> = ro
+            .query_rows("SELECT n FROM items ORDER BY n", &[], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, vec![42, 99]);
+        drop(ro);
+        assert!(!orphan.join("trail.sqlite-shm").exists());
+        assert_eq!(fs::read(orphan.join("trail.sqlite")).unwrap(), db_bytes);
+        assert_eq!(
+            fs::read(orphan.join("trail.sqlite-wal")).unwrap(),
+            wal_bytes
+        );
+
+        let mut with_tail = wal_bytes;
+        with_tail.extend_from_slice(&[0xde; 64]);
+        fs::write(orphan.join("trail.sqlite-wal"), &with_tail).unwrap();
+        let ro_tail = orphan_files
+            .open_existing_sqlite_snapshot("trail.sqlite")
+            .unwrap();
+        let rows_tail: Vec<i64> = ro_tail
+            .query_rows("SELECT n FROM items ORDER BY n", &[], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows_tail, vec![42, 99]);
+        drop(ro_tail);
+        assert!(!orphan.join("trail.sqlite-shm").exists());
+    }
+
+    #[test]
     fn clock_power_reads_utc_epoch_ms_through_grant() {
         let grant = GrantIssuer::new(vec![PowerKind::Clock])
             .issue(PowerKind::Clock)

@@ -87,9 +87,7 @@ fn verify_protocol_guides(
         let path = format!("{ppath}.guide");
         compile_guide(guide, &case_fields, &path, problems);
     }
-    if let Some(withdraw) = proto.withdraw.as_mut()
-        && let Some(guide) = withdraw.guide.as_mut()
-    {
+    if let Some(guide) = proto.withdraw.as_mut().and_then(|w| w.guide.as_mut()) {
         let path = format!("{ppath}.withdraw.guide");
         compile_guide(guide, &case_fields, &path, problems);
     }
@@ -111,34 +109,19 @@ fn verify_protocol_guides(
 }
 
 fn verify_display_guides(
-    display: &mut DisplaySpec,
-    case_fields: &FieldMap,
+    d: &mut DisplaySpec,
+    fields: &FieldMap,
     ppath: &str,
     problems: &mut Vec<SpecProblem>,
 ) {
-    if let Some(title) = display.title.as_mut() {
-        compile_guide(
-            title,
-            case_fields,
-            &format!("{ppath}.display.title"),
-            problems,
-        );
-    }
-    if let Some(prompt) = display.prompt.as_mut() {
-        compile_guide(
-            prompt,
-            case_fields,
-            &format!("{ppath}.display.prompt"),
-            problems,
-        );
-    }
-    if let Some(link) = display.link.as_mut() {
-        compile_guide(
-            link,
-            case_fields,
-            &format!("{ppath}.display.link"),
-            problems,
-        );
+    for (name, g) in [
+        ("title", d.title.as_mut()),
+        ("prompt", d.prompt.as_mut()),
+        ("link", d.link.as_mut()),
+    ] {
+        if let Some(guide) = g {
+            compile_guide(guide, fields, &format!("{ppath}.display.{name}"), problems);
+        }
     }
 }
 

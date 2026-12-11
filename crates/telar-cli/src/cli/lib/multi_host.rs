@@ -318,6 +318,8 @@ fn run_instance_pass(inst: &mut SupervisedInstance, log: &mut impl Write) -> Res
             )));
         }
         inst.home.ensure_data_and_state_dirs()?;
+        inst.home
+            .record_disk_budget(loaded.config.disk_budget_bytes)?;
         inst.loaded = Some(loaded);
     }
     let Some(loaded) = inst.loaded.as_ref() else {

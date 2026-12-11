@@ -1,5 +1,5 @@
 use super::Streams;
-use super::config::parse_seating;
+use super::config::{DEFAULT_DISK_BUDGET_BYTES, parse_seating};
 use super::config_modules::{collect_modules, evaluate_for_check};
 use super::config_types::{add_types_paths, write_editor_types};
 use super::configuration::{ConfigFailure, admit_spec, installation_call, require_named_export};
@@ -30,7 +30,12 @@ pub(super) fn cmd_init(
 ) -> io::Result<ExitCode> {
     match init(source, cwd) {
         Ok(namespace) => {
-            let registration = match register_home(namespace.as_str(), cwd, cli_env) {
+            let registration = match register_home(
+                namespace.as_str(),
+                cwd,
+                Some(DEFAULT_DISK_BUDGET_BYTES),
+                cli_env,
+            ) {
                 Ok(registration) => registration,
                 Err(error) => {
                     return streams.refused(&cli_refusal(

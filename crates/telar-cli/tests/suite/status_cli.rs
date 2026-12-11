@@ -687,10 +687,9 @@ export const { declare, call } = acme;
             if meta.file_type().is_symlink() {
                 continue;
             }
-            let name = path.to_string_lossy().into_owned();
             if meta.is_dir() {
                 collect_real_files(&path, found);
-            } else if !name.ends_with("-wal") && !name.ends_with("-shm") {
+            } else {
                 found.insert(path.clone(), fs::read(&path).unwrap());
             }
         }
@@ -704,6 +703,7 @@ export const { declare, call } = acme;
 
     fn assert_disk_budget_under_and_over(home: &Home) {
         set_disk_budget(home, "1");
+        home.telar().arg("check").assert().success();
         let before_over = real_files_under(&home.root);
         let over_doc = status_json(home);
         assert_status_matches_v2_schema(&over_doc);
@@ -723,6 +723,7 @@ export const { declare, call } = acme;
         assert_eq!(real_files_under(&home.root), before_over);
 
         set_disk_budget(home, "1099511627776");
+        home.telar().arg("check").assert().success();
         let chk_ok = home
             .telar()
             .args(["status", "--check", "--json"])
@@ -775,22 +776,79 @@ export const { declare, call } = acme;
     }
 
     #[test]
-    fn invalid_disk_budget_bytes_is_refused_by_check_and_status() {
-        let home = Home::checkable("status-disk-invalid");
-        home.telar().args(["host", "--once"]).assert().success();
-        for bad in ["0", "-5", "1.5"] {
-            set_disk_budget(&home, bad);
-            for verb in ["check", "status"] {
-                let out = home.telar().arg(verb).assert().code(1).get_output().clone();
-                let stdout = String::from_utf8(out.stdout).unwrap();
+    fn invalid_disk_budget_is_refused_by_check_and_host_while_status_reads_persisted_budget() {
+        let home = setup_your_turn_home(
+            "status-disk-invalid",
+            r#"{ kind: "open", protocol: "approval", data: { project: "alpha" } }"#,
+        );
+        let cfg_path = home.config.join("telar.config.ts");
+        let original = fs::read_to_string(&cfg_path).unwrap();
+        for bad in ["0", "-1", "1.5"] {
+            let broken = original.replace(
+                "name: \"homekit\",",
+                &format!("name: \"homekit\", diskBudgetBytes: {bad},"),
+            );
+            fs::write(&cfg_path, broken).unwrap();
+            for args in [&["check"][..], &["host", "--once"][..]] {
+                let out = home
+                    .telar()
+                    .args(args)
+                    .assert()
+                    .code(1)
+                    .get_output()
+                    .clone();
+                let combined = format!(
+                    "{}{}",
+                    String::from_utf8(out.stdout).unwrap(),
+                    String::from_utf8(out.stderr).unwrap()
+                );
                 assert!(
-                    stdout.starts_with("error: ")
-                        && stdout.contains("diskBudgetBytes")
-                        && stdout.contains("(INVALID_CONFIG)"),
-                    "{verb} with {bad}: {stdout}"
+                    combined.contains("diskBudgetBytes") && combined.contains("INVALID_CONFIG"),
+                    "{args:?} with {bad}: {combined}"
+                );
+            }
+            for args in [&[][..], &["status"][..]] {
+                let text = run_stdout(home.telar().args(args));
+                assert_eq!(
+                    your_turn_section_lines(&text),
+                    vec!["  Approve alpha for release?  https://chat.example/t/alpha"],
+                    "{args:?} with {bad}: {text}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn registered_status_check_never_evaluates_js_even_on_top_level_throw() {
+        let home = setup_your_turn_home(
+            "status-disk-no-js-throw",
+            r#"{ kind: "open", protocol: "approval", data: { project: "alpha" } }"#,
+        );
+        let cfg_path = home.config.join("telar.config.ts");
+        let original = fs::read_to_string(&cfg_path).unwrap();
+        let marker = "MARKER_DISK_STATUS_MUST_NOT_EVAL_JS";
+        fs::write(
+            &cfg_path,
+            format!("{original}\nthrow new Error({marker:?});\n"),
+        )
+        .unwrap();
+        let chk = home
+            .telar()
+            .args(["status", "--check", "--json"])
+            .assert()
+            .code(0);
+        let stdout = String::from_utf8(chk.get_output().stdout.clone()).unwrap();
+        let stderr = String::from_utf8(chk.get_output().stderr.clone()).unwrap();
+        assert!(
+            !stdout.contains(marker) && !stderr.contains(marker),
+            "{stdout}{stderr}"
+        );
+        let doc: Value = serde_json::from_str(&stdout).unwrap();
+        assert_status_matches_v2_schema(&doc);
+        assert_eq!(
+            json_u64(&doc["instances"][0]["disk"]["budgetBytes"]),
+            53_687_091_200
+        );
     }
 
     fn assert_disk_check_unverified(inst: &Value) {
@@ -812,8 +870,8 @@ export const { declare, call } = acme;
     }
 
     #[test]
-    fn lock_mismatch_reports_unverified_disk_check_without_default_fallback() {
-        let home = Home::checkable("status-disk-lock-mismatch");
+    fn missing_host_meta_disk_budget_reports_unverified_without_default_fallback() {
+        let home = Home::checkable("status-disk-unverified-meta");
         set_disk_budget(&home, "1");
         home.telar().args(["host", "--once"]).assert().success();
         let over = home
@@ -827,23 +885,60 @@ export const { declare, call } = acme;
 
         let mod_path = home.config.join("installation.mjs");
         let original = fs::read_to_string(&mod_path).unwrap();
-        fs::write(&mod_path, format!("{original}\n// mutated\n")).unwrap();
-        let locked = home
+        fs::write(
+            &mod_path,
+            format!("{original}\nthrow new Error(\"MUTATED_MOD\");\n"),
+        )
+        .unwrap();
+        let persisted = home
             .telar()
             .current_dir(&home.root)
             .args(["-i", "fixture", "status", "--check", "--json"])
             .assert()
             .code(1);
-        let locked_doc: Value = serde_json::from_slice(&locked.get_output().stdout).unwrap();
-        assert_status_matches_v2_schema(&locked_doc);
-        assert_disk_check_unverified(&locked_doc["instances"][0]);
+        let persisted_stdout = String::from_utf8(persisted.get_output().stdout.clone()).unwrap();
+        assert!(
+            !persisted_stdout.contains("MUTATED_MOD"),
+            "{persisted_stdout}"
+        );
+        let persisted_doc: Value = serde_json::from_str(&persisted_stdout).unwrap();
+        assert_eq!(persisted_doc["instances"][0]["disk"]["overBudget"], true);
+
+        let host_meta_path = home.root.join("xdg-config/telar/fixture/host.json");
+        let mut meta: Value =
+            serde_json::from_str(&fs::read_to_string(&host_meta_path).unwrap()).unwrap();
+        meta.as_object_mut().unwrap().remove("diskBudgetBytes");
+        fs::write(
+            &host_meta_path,
+            format!("{}\n", serde_json::to_string_pretty(&meta).unwrap()),
+        )
+        .unwrap();
+
+        let unverified = home
+            .telar()
+            .current_dir(&home.root)
+            .args(["-i", "fixture", "status", "--check", "--json"])
+            .assert()
+            .code(1);
+        let unverified_doc: Value =
+            serde_json::from_slice(&unverified.get_output().stdout).unwrap();
+        assert_status_matches_v2_schema(&unverified_doc);
+        assert_disk_check_unverified(&unverified_doc["instances"][0]);
     }
 
     #[test]
-    fn status_all_invalid_disk_budget_omits_disk_and_fails_disk_check() {
+    fn status_all_invalid_disk_budget_in_host_meta_reports_invalid_registration() {
         let home = Home::checkable("status-disk-all-invalid");
         home.telar().args(["host", "--once"]).assert().success();
-        set_disk_budget(&home, "0");
+        let host_meta_path = home.root.join("xdg-config/telar/fixture/host.json");
+        let mut meta: Value =
+            serde_json::from_str(&fs::read_to_string(&host_meta_path).unwrap()).unwrap();
+        meta["diskBudgetBytes"] = serde_json::json!(0);
+        fs::write(
+            &host_meta_path,
+            format!("{}\n", serde_json::to_string_pretty(&meta).unwrap()),
+        )
+        .unwrap();
         let all = home
             .telar()
             .current_dir(&home.root)
@@ -853,8 +948,8 @@ export const { declare, call } = acme;
         let all_doc: Value = serde_json::from_slice(&all.get_output().stdout).unwrap();
         assert_status_matches_v2_schema(&all_doc);
         let inst = &all_doc["instances"][0];
-        assert_eq!(inst["error"]["code"], "INVALID_CONFIG", "{inst}");
-        assert_disk_check_unverified(inst);
+        assert_eq!(inst["error"]["code"], "INVALID_REGISTRATION", "{inst}");
+        assert!(inst.get("disk").is_none(), "{inst}");
     }
     const YOUR_TURN_INSTALLATION_TS: &str = r#"import { ack, answer, contract, defineClass, defineInstallation, defineRunner, fields, guide, installation, message, protocol, role, step, t, type StandardSchema } from "telar/spec";
 const owner = role("owner", { view: "all" });
@@ -1092,6 +1187,7 @@ export const { declare, call } = homekit;
             "your-turn-link-guard",
             concat!(
                 r#"{ kind: "open", protocol: "invalid-link", data: { title: "Bad link case", badLink: "https:///", url: "https://chat.example/t/valid-fallback" } }, "#,
+                r#"{ kind: "open", protocol: "invalid-link", data: { title: "Bad IPv4 case", badLink: "https://256.256.256.256/alpha", url: "https://chat.example/t/valid-fallback" } }, "#,
                 r#"{ kind: "open", protocol: "mixed", data: { title: "Mixed step case", url: "https://chat.example/t/user-room" } }"#,
             ),
         );
@@ -1101,12 +1197,14 @@ export const { declare, call } = homekit;
             lines,
             vec![
                 "  Approve Bad link case?  https://chat.example/t/valid-fallback",
+                "  Approve Bad IPv4 case?  https://chat.example/t/valid-fallback",
                 "  Mixed step case  https://chat.example/t/user-room",
             ],
             "{text}"
         );
         for line in &lines {
             assert!(!line.contains("https:///"), "{line}");
+            assert!(!line.contains("256.256.256.256"), "{line}");
             assert!(!line.contains("/holder/"), "{line}");
             assert!(!line.contains("s-0"), "{line}");
         }
@@ -1121,8 +1219,88 @@ export const { declare, call } = homekit;
             urls,
             vec![
                 "https://chat.example/t/valid-fallback",
+                "https://chat.example/t/valid-fallback",
                 "https://chat.example/t/user-room",
             ]
         );
+    }
+
+    #[test]
+    fn status_reads_empty_orphaned_wal_without_creating_shm() {
+        let home = setup_your_turn_home(
+            "your-turn-orphan-empty-wal",
+            r#"{ kind: "open", protocol: "fallback", data: { title: "Before WAL", url: "https://chat.example/t/wal" } }"#,
+        );
+        let wal = home.root.join("xdg-data/telar/homekit/trail.sqlite-wal");
+        let shm = home.root.join("xdg-data/telar/homekit/trail.sqlite-shm");
+        assert!(!wal.exists() && !shm.exists());
+
+        fs::write(&wal, b"").unwrap();
+        let before = real_files_under(&home.root);
+        let text = run_stdout(home.telar().arg("status"));
+        assert_eq!(
+            your_turn_section_lines(&text),
+            vec!["  Before WAL  https://chat.example/t/wal"],
+            "{text}"
+        );
+        assert!(!shm.exists());
+        assert_eq!(real_files_under(&home.root), before);
+    }
+
+    #[test]
+    fn status_reads_committed_orphaned_wal_without_creating_shm() {
+        let home = setup_your_turn_home(
+            "your-turn-orphan-committed-wal",
+            r#"{ kind: "open", protocol: "fallback", data: { title: "Before WAL", url: "https://chat.example/t/wal" } }"#,
+        );
+        let trail = home.root.join("xdg-data/telar/homekit/trail.sqlite");
+        let wal = home.root.join("xdg-data/telar/homekit/trail.sqlite-wal");
+        let shm = home.root.join("xdg-data/telar/homekit/trail.sqlite-shm");
+
+        let holder = rusqlite::Connection::open_with_flags(
+            &trail,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        holder
+            .execute_batch("BEGIN; SELECT 1 FROM sqlite_master LIMIT 1;")
+            .unwrap();
+        fs::write(
+            home.config.join("wal-msg.json"),
+            r#"{"to":"owner","kind":"prompt","payload":{"text":"Committed in WAL only?"}}"#,
+        )
+        .unwrap();
+        home.telar()
+            .args(["send", "c-000001", "wal-msg.json", "--as", "owner"])
+            .assert()
+            .success();
+        let db_bytes = fs::read(&trail).unwrap();
+        let wal_bytes = fs::read(&wal).unwrap();
+        assert_ne!(wal_bytes.len(), 0, "expected uncheckpointed WAL frames");
+        drop(holder);
+
+        let checkpoint = home
+            .root
+            .join("xdg-state/telar/homekit/engine-checkpoint.json");
+        drop(fs::remove_file(&checkpoint));
+        drop(fs::remove_file(&shm));
+        fs::write(&trail, &db_bytes).unwrap();
+        fs::write(&wal, &wal_bytes).unwrap();
+        assert!(!shm.exists());
+
+        let before = real_files_under(&home.root);
+        let text = run_stdout(home.telar().arg("status"));
+        assert_eq!(
+            your_turn_section_lines(&text),
+            vec!["  Committed in WAL only?  https://chat.example/t/wal"],
+            "{text}"
+        );
+        let json_doc = status_json(&home);
+        assert_eq!(
+            json_doc["yourTurn"][0]["question"],
+            serde_json::json!("Committed in WAL only?")
+        );
+        assert!(!shm.exists());
+        assert_eq!(real_files_under(&home.root), before);
     }
 }

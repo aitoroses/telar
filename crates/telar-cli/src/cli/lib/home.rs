@@ -1,3 +1,4 @@
+use super::config::parse_disk_budget_bytes;
 use super::refusal::cli_refusal;
 use anstream::ColorChoice;
 use core::time::Duration;
@@ -301,6 +302,7 @@ pub(super) struct HostMeta {
     pub name: Option<String>,
     pub config_dir: PathBuf,
     pub paused: PauseState,
+    pub disk_budget_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,6 +339,7 @@ pub(super) struct RegisteredInstance {
     pub home: InstallationHome,
     pub config_dir: PathBuf,
     pub paused: PauseState,
+    pub disk_budget_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -547,7 +550,16 @@ impl InstallationHome {
             .map_err(|e| format!("HOME_ERROR: {e}"))
     }
 
+    #[cfg(test)]
     pub(super) fn ensure_created(&self, config_checkout: &Path) -> Result<Registration, String> {
+        self.ensure_created_with_budget(config_checkout, None)
+    }
+
+    pub(super) fn ensure_created_with_budget(
+        &self,
+        config_checkout: &Path,
+        budget: Option<u64>,
+    ) -> Result<Registration, String> {
         let config_files = files_for_dir(&self.config_dir)?;
         config_files
             .ensure_root()
@@ -555,22 +567,33 @@ impl InstallationHome {
         self.ensure_data_and_state_dirs()?;
         let _meta_lock = lock_host_meta(&config_files)?;
         match self.read_host_meta().ok().flatten() {
-            Some(meta)
-                if meta.config_dir == config_checkout
-                    || same_dir(&meta.config_dir, config_checkout) =>
+            Some(m)
+                if m.config_dir == config_checkout || same_dir(&m.config_dir, config_checkout) =>
             {
+                if budget.is_some() && m.disk_budget_bytes != budget {
+                    self.write_host_meta(&config_files, &m.config_dir, m.paused, budget)?;
+                }
                 return Ok(Registration::Kept);
             }
-            Some(meta) if meta.paused == PauseState::Active => {
-                return Ok(Registration::Elsewhere(meta.config_dir));
+            Some(m) if m.paused == PauseState::Active => {
+                return Ok(Registration::Elsewhere(m.config_dir));
             }
             Some(_) | None => {}
         }
-        let checkout = config_checkout
-            .to_str()
-            .ok_or_else(|| String::from("non-UTF-8 config checkout path"))?;
-        self.write_host_meta(&config_files, checkout, PauseState::Paused)?;
+        self.write_host_meta(&config_files, config_checkout, PauseState::Paused, budget)?;
         Ok(Registration::Written)
+    }
+
+    pub(super) fn record_disk_budget(&self, budget: u64) -> Result<(), String> {
+        let config_files = files_for_dir(&self.config_dir)?;
+        let _meta_lock = lock_host_meta(&config_files)?;
+        let Some(m) = self.read_host_meta()? else {
+            return Ok(());
+        };
+        if m.disk_budget_bytes == Some(budget) {
+            return Ok(());
+        }
+        self.write_host_meta(&config_files, &m.config_dir, m.paused, Some(budget))
     }
 
     pub(super) fn read_host_meta(&self) -> Result<Option<HostMeta>, String> {
@@ -597,11 +620,12 @@ impl InstallationHome {
         let meta = self
             .read_host_meta()?
             .ok_or_else(|| format!("HOME_ERROR: instance {} has no host.json", self.name))?;
-        let checkout = meta
-            .config_dir
-            .to_str()
-            .ok_or_else(|| String::from("non-UTF-8 config checkout path"))?;
-        self.write_host_meta(&config_files, checkout, paused)
+        self.write_host_meta(
+            &config_files,
+            &meta.config_dir,
+            paused,
+            meta.disk_budget_bytes,
+        )
     }
 
     pub(super) fn list_registered(cli_env: &CliEnv) -> Result<Vec<RegisteredEntry>, String> {
@@ -621,6 +645,7 @@ impl InstallationHome {
                     home,
                     config_dir: meta.config_dir,
                     paused: meta.paused,
+                    disk_budget_bytes: meta.disk_budget_bytes,
                 })),
                 Ok(None) => {}
                 Err(error) => entries.push(RegisteredEntry::Invalid { home, error }),
@@ -715,15 +740,22 @@ impl InstallationHome {
     fn write_host_meta(
         &self,
         config_files: &FilesPower,
-        checkout: &str,
+        checkout: &Path,
         paused: PauseState,
+        disk_budget_bytes: Option<u64>,
     ) -> Result<(), String> {
+        let checkout = checkout
+            .to_str()
+            .ok_or_else(|| String::from("non-UTF-8 config checkout path"))?;
         let mut map = Map::new();
         map.insert(String::from("format"), json!("telar.home/1"));
         map.insert(String::from("name"), json!(self.name));
         map.insert(String::from("configDir"), json!(checkout));
         if paused == PauseState::Paused {
             map.insert(String::from("paused"), json!(true));
+        }
+        if let Some(budget) = disk_budget_bytes {
+            map.insert(String::from("diskBudgetBytes"), json!(budget));
         }
         let text = format!(
             "{}\n",
@@ -1340,12 +1372,13 @@ fn lock_host_meta(config_files: &FilesPower) -> Result<HeldLock, String> {
 pub(super) fn register_home(
     name: &str,
     config_checkout: &Path,
+    disk_budget_bytes: Option<u64>,
     cli_env: &CliEnv,
 ) -> Result<Registration, String> {
     let Ok(home) = InstallationHome::resolve(name, cli_env) else {
         return Ok(Registration::Kept);
     };
-    home.ensure_created(config_checkout)
+    home.ensure_created_with_budget(config_checkout, disk_budget_bytes)
 }
 
 fn parse_host_meta(raw: &str) -> Result<HostMeta, String> {
@@ -1374,10 +1407,18 @@ fn parse_host_meta(raw: &str) -> Result<HostMeta, String> {
             ));
         }
     };
+    let disk_budget_bytes = match doc.get("diskBudgetBytes") {
+        None => None,
+        Some(value) => Some(parse_disk_budget_bytes(Some(value)).map_err(|err| {
+            let clean = err.strip_prefix("INVALID_CONFIG: ").unwrap_or(&err);
+            format!("HOME_ERROR: {HOST_META} field {clean}")
+        })?),
+    };
     Ok(HostMeta {
         name,
         config_dir: PathBuf::from(dir),
         paused,
+        disk_budget_bytes,
     })
 }
 

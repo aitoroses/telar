@@ -131,10 +131,11 @@ pub(super) fn cmd_host<O: Write, E: Write>(
         Err(msg) => return streams.failed(&msg),
     };
     let checkout = &loaded.config.checkout_dir;
-    let registration = match home.ensure_created(checkout) {
-        Ok(registration) => registration,
-        Err(msg) => return streams.failed(&msg),
-    };
+    let registration =
+        match home.ensure_created_with_budget(checkout, Some(loaded.config.disk_budget_bytes)) {
+            Ok(registration) => registration,
+            Err(msg) => return streams.failed(&msg),
+        };
     match registration.notice(&home.name, checkout) {
         Ok(Some(line)) => writeln!(streams.err, "{line}")?,
         Ok(None) => {}
@@ -183,6 +184,7 @@ pub(super) fn reload_if_changed(
             "Stop this host before starting a host for a different installation name.",
         )));
     }
+    home.record_disk_budget(next.config.disk_budget_bytes)?;
     *loaded = next;
     Ok(())
 }
@@ -269,7 +271,10 @@ pub fn host_once_with_clock<O: Write, E: Write>(
     let mut run = || -> Result<(), String> {
         let loaded = load_host_state(&dir)?;
         let home = InstallationHome::resolve(&loaded.config.name, &cli_env)?;
-        drop(home.ensure_created(&loaded.config.checkout_dir)?);
+        drop(home.ensure_created_with_budget(
+            &loaded.config.checkout_dir,
+            Some(loaded.config.disk_budget_bytes),
+        )?);
         let _held = hold_host_lock(&home).map_err(|r| render_refusal(&r))?;
         ensure_trail_initialized(&loaded.config, &loaded.plugins, &home)?;
         let mut reports = SourceReports::default();
