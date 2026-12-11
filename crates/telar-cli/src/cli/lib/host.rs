@@ -9,9 +9,9 @@ use super::draft::{
 };
 use super::exe_watch::ExeWatch;
 use super::home::{
-    CHECK_ERRORS, CHECK_UNOBSERVABLE, CliEnv, ErrorRecord, GateFaultMap, HOST_LOCK,
-    InstallationHome, SEAT_KEY_ERRORS, Unobservable, awaited_check_key, combine_gate_faults,
-    files_for_dir, seat_key_error_key, try_lock_host_with_retry,
+    CHECK_ERRORS, CHECK_UNOBSERVABLE, CHECK_WAITING, CliEnv, ErrorRecord, GateFaultMap, HOST_LOCK,
+    InstallationHome, SEAT_KEY_ERRORS, Unobservable, WaitingCheck, awaited_check_key,
+    combine_gate_faults, files_for_dir, seat_key_error_key, try_lock_host_with_retry,
 };
 use super::host_openings::open_initial_cases;
 use super::host_runner::{
@@ -416,8 +416,10 @@ fn observe_awaited_checks(
     let awaited = opened.engine.awaited_checks();
     let now = opened.engine.clock_mut().now_utc_ms().as_i64();
     let previous = home.read_unobservable(err);
+    let previous_waiting = home.read_waiting_checks(err);
     let previous_errors = home.read_check_errors(err);
-    let (mut errors, mut unobservable) = (BTreeMap::new(), BTreeMap::new());
+    let (mut errors, mut unobservable, mut waiting) =
+        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     let mut observers = CheckObservers {
         config,
         home,
@@ -430,6 +432,9 @@ fn observe_awaited_checks(
                 if let Some(why) = answer.unobservable.clone() {
                     let since = previous.get(&key).map_or(now, |p| p.since);
                     unobservable.insert(key, Unobservable { why, since });
+                } else if let Some(why) = answer.waiting.clone() {
+                    let since = previous_waiting.get(&key).map_or(now, |p| p.since);
+                    waiting.insert(key, WaitingCheck { why, since });
                 }
                 write_observed(opened, &item, &answer)?;
             }
@@ -445,6 +450,7 @@ fn observe_awaited_checks(
         }
     }
     home.write_state_map(CHECK_UNOBSERVABLE, &unobservable)?;
+    home.write_state_map(CHECK_WAITING, &waiting)?;
     home.write_state_map(CHECK_ERRORS, &errors)?;
     Ok(combine_gate_faults(&unobservable, &errors))
 }

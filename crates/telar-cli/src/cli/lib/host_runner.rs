@@ -145,6 +145,7 @@ fn parse_check_command_stdout(check: &str, stdout: &str) -> Result<ObserverAnswe
         parse_exact_json(trimmed).map_err(|e| format!("invalid observer JSON for {check}: {e}"))?;
     if parsed.get("ok").is_none()
         && parsed.get("unobservable").is_none()
+        && parsed.get("waiting").is_none()
         && parsed.get("evidence").is_none()
     {
         return Ok(ObserverAnswer::pending());

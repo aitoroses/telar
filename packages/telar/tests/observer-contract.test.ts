@@ -109,6 +109,28 @@ describe("the observer contract", () => {
     expect(v?.rule).toBe("evidence");
     expect(v?.message).toContain("YYYY-MM-DDTHH:MM:SS.sssZ");
   });
+
+  it("admits a waiting reason beside ok: null", () => {
+    const waitObs = defineObserver({
+      id: "acme/observe/wait-flag/1",
+      params: flagParams,
+      observe: ({ check }, powers) => {
+        const out = powers.process({ executable: "flags", args: [check], stdin: "{}" });
+        return out.stdout.trim() === "on"
+          ? { ok: true }
+          : { ok: null, waiting: "release not published yet" };
+      },
+    });
+    expect(
+      checkObserver(waitObs, {
+        params: { executable: "flags" },
+        cases: [
+          { check: "release.published", args: {}, powers: world("pending"), ok: null },
+          { check: "release.published", args: {}, powers: world("on"), ok: true },
+        ],
+      }),
+    ).toEqual([]);
+  });
 });
 
 describe("an installation's observers", () => {

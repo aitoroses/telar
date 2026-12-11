@@ -1109,4 +1109,142 @@ mod tests {
         assert_eq!(broken["waiting"].as_array().unwrap().len(), 1, "{broken}");
         assert_eq!(broken["waiting"][0]["case"], json!("c-000002"), "{broken}");
     }
+
+    fn setup_seated_waiting_case(w: &GateWorld) {
+        let runner = write_runner_helper(w);
+        let inst = build_check_installation("release.published", &runner, script_observer_js())
+            .replace("__CHECK__", &w.check_script.display().to_string())
+            .replace(
+                "step(\"pass\", { from: \"waiting\", to: \"done\", needs: [gate({ target: data.target })] }),",
+                "step(\"pass\", { from: \"waiting\", to: \"done\", needs: [gate({ target: data.target })] }),\n  step(\"cancel\", { from: \"waiting\", to: \"done\", optional: true, needs: [answer(worker, empty)] }),",
+            );
+        fs::write(w.dir.join("installation.ts"), inst).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let cfg = "import { acme } from \"./installation.ts\";\nexport default acme.config({ name: \"acme\", seating: { runner: \"acme/runner/stub/1\", onStuckRole: \"operator\", roles: { worker: { manual: true } } }, initialCases: [{ kind: \"open\", protocol: \"work\", data: { target: \"v6.3.2\" } }] } as never);\n";
+        fs::write(w.dir.join("telar.config.ts"), cfg).unwrap();
+        w.telar().arg("check").assert().code(0);
+    }
+
+    fn assert_waiting_reason_across_views(w: &GateWorld, reason: &str) {
+        w.telar().args(["status", "--check"]).assert().code(0);
+        let status_json = w.status_json();
+        assert_eq!(status_json["stuck"], json!([]), "{status_json}");
+        let status_text = w.status_text();
+        assert!(
+            status_text.contains(reason) && !status_text.contains("gate broken"),
+            "{status_text}"
+        );
+        let cases_out = w.telar().arg("cases").assert().code(0);
+        let cases_text = String::from_utf8(cases_out.get_output().stdout.clone()).unwrap();
+        assert!(
+            cases_text.contains(reason) && !cases_text.contains("gate broken"),
+            "{cases_text}"
+        );
+        assert!(
+            !w.cases_stuck_text().contains("c-000001"),
+            "{}",
+            w.cases_stuck_text()
+        );
+        let cases_json = w.cases_json(&[]);
+        assert!(
+            cases_json["rows"][0].get("gateBroken").is_none(),
+            "{cases_json}"
+        );
+        assert!(
+            cases_json["rows"][0]["missing"]
+                .as_str()
+                .unwrap_or("")
+                .contains(reason),
+            "{cases_json}"
+        );
+        let detail_text = w.case_text("c-000001");
+        assert!(
+            detail_text.contains("release.published") && detail_text.contains(reason),
+            "{detail_text}"
+        );
+        for show_doc in [
+            w.seat_show_json("s-000001"),
+            w.seat_show_full_json("s-000001"),
+        ] {
+            assert!(show_doc["waiting"][0].get("stuck").is_none(), "{show_doc}");
+            let missing = show_doc["waiting"][0]["missing"].as_str().unwrap_or("");
+            assert!(
+                missing.contains("release.published") && missing.contains(reason),
+                "{show_doc}"
+            );
+        }
+        assert!(w.seat_show_text("s-000001").contains(reason));
+    }
+
+    #[test]
+    fn not_yet_gate_reads_as_waiting_across_views_without_stuck_notice() {
+        let w = GateWorld::new("gate-waiting-not-yet");
+        let reason = "release v6.3.2 is not published yet";
+        w.set_check_script(&format!(
+            "#!/bin/sh\ncat >/dev/null\nprintf '{{\"ok\":null,\"waiting\":\"{reason}\"}}'\n"
+        ));
+        setup_seated_waiting_case(&w);
+
+        let err1 = w.host_once();
+        let wait_file = w.xdg[2].join("telar/acme/check-waiting.json");
+        let first: Value = serde_json::from_str(&fs::read_to_string(&wait_file).unwrap()).unwrap();
+        let err2 = w.host_once();
+        let second: Value = serde_json::from_str(&fs::read_to_string(&wait_file).unwrap()).unwrap();
+        assert!(!err1.contains("STUCK_NOTICE") && !err2.contains("STUCK_NOTICE"));
+        assert!(w.wakes().is_empty(), "{}", w.wakes());
+        assert!(!w.stuck_notices_raw().contains("gate:"));
+        assert_eq!(first, second);
+        assert_waiting_reason_across_views(&w, reason);
+
+        w.set_check_script("#!/bin/sh\ncat >/dev/null\nprintf '{\"ok\":null}'\n");
+        w.host_once();
+        assert!(!w.status_text().contains(reason));
+        assert!(!w.case_text("c-000001").contains(reason));
+        assert!(!w.seat_show_text("s-000001").contains(reason));
+
+        w.set_check_script("#!/bin/sh\ncat >/dev/null\nprintf '{\"ok\":true}'\n");
+        w.host_once();
+        assert_eq!(w.case_json("c-000001")["state"], json!("done"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&fs::read_to_string(&wait_file).unwrap()).unwrap(),
+            json!({})
+        );
+        assert!(!w.stuck_notices_raw().contains("gate:"));
+    }
+
+    #[test]
+    fn waiting_beside_invalid_fields_refuses_and_marks_gate_broken_after_two_passes() {
+        let w = GateWorld::new("gate-waiting-invalid");
+        w.set_check_script("#!/bin/sh\ncat >/dev/null\nprintf '{\"ok\":null}'\n");
+        setup_gate_case(&w, "release.published", script_observer_js(), &["v6.3.2"]);
+        let bad_replies = [
+            r#"{"ok":true,"waiting":"x"}"#,
+            r#"{"ok":false,"waiting":"x"}"#,
+            r#"{"ok":null,"waiting":""}"#,
+            r#"{"ok":null,"waiting":7}"#,
+            r#"{"ok":null,"waiting":"x","unobservable":"y"}"#,
+            r#"{"ok":null,"waiting":"x","evidence":{"refs":[{"kind":"url","id":"u"}]}}"#,
+        ];
+        for body in bad_replies {
+            w.set_check_script(&format!("#!/bin/sh\ncat >/dev/null\nprintf '{body}'\n"));
+            w.host_once();
+            w.host_once();
+            let status_json = w.status_json();
+            assert_eq!(
+                status_json["instances"][0]["checkErrors"][0]["code"],
+                json!("INVALID_OBSERVER_RESPONSE"),
+                "{body}: {status_json}"
+            );
+            let status_text = w.status_text();
+            assert!(status_text.contains("gate broken"), "{body}: {status_text}");
+            let wait_file = w.xdg[2].join("telar/acme/check-waiting.json");
+            assert_eq!(
+                serde_json::from_str::<Value>(&fs::read_to_string(&wait_file).unwrap()).unwrap(),
+                json!({})
+            );
+        }
+    }
 }

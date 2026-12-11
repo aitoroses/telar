@@ -8,13 +8,13 @@ use super::draft::{TrailMode, close_plugins, open_trail_from};
 use super::home::{CliEnv, InstallationHome};
 use super::plugins::InstallationSource;
 use super::refusal::cli_refusal;
-use super::show::stuck_cases;
+use super::show::{append_missing_note, stuck_cases, waiting_check_note};
 use super::watch::{
     StateWatch, WatchFlow, WatchFrame, WatchMode, cases_key, open_context_watcher, run_loop,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
-use telar_core::case::Refusal;
+use telar_core::case::{CasePhase, Refusal};
 use telar_core::protocol::CaseId;
 use telar_core::world::TimestampMs;
 use telar_powers::process::ExitCode;
@@ -204,21 +204,21 @@ fn build_cases_doc<E: Write>(
         Ok(targets) => targets,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let stuck_sets = load_stuck_sets(&loaded, &filter, err);
-    let turn_maps = load_running_turns(&loaded, &stuck_sets, filter.phase);
+    let gate_infos = load_gate_infos(&loaded, &filter, err);
+    let turn_maps = load_running_turns(&loaded, &gate_infos, filter.phase);
     let instances: Vec<InstanceCases<'_>> = loaded
         .iter()
-        .zip(stuck_sets.iter())
+        .zip(gate_infos.iter())
         .zip(turn_maps.iter())
-        .map(|((item, stuck), turns)| InstanceCases {
+        .map(|((item, gate), turns)| InstanceCases {
             instance: item.instance.clone(),
             world: &item.world,
             visible: item.visible.as_ref(),
             viewer_seat: item.viewer_seat.as_ref(),
             stuck: (filter.stuck == Toggle::On)
-                .then(|| stuck.as_ref().map(|(all, _)| all))
+                .then(|| gate.as_ref().map(|g| &g.stuck))
                 .flatten(),
-            gate_broken: stuck.as_ref().map(|(_, broken)| broken),
+            gate_broken: gate.as_ref().map(|g| &g.gate_broken),
             running_turns: turns.as_ref(),
             vocab: item.vocab.clone(),
         })
@@ -229,21 +229,26 @@ fn build_cases_doc<E: Write>(
         skipped,
         now,
     };
-    Ok(cases(&inputs, &filter).map_err(|e| cli_refusal(e.code, e.message, e.fix)))
+    let mut doc = match cases(&inputs, &filter) {
+        Ok(doc) => doc,
+        Err(e) => return Ok(Err(cli_refusal(e.code, e.message, e.fix))),
+    };
+    apply_waiting_notes(&loaded, &gate_infos, &mut doc);
+    Ok(Ok(doc))
 }
 
-fn load_stuck_sets<E: Write>(
+fn load_gate_infos<E: Write>(
     loaded: &[Loaded],
     filter: &CasesFilter,
     err: &mut E,
-) -> Vec<Option<StuckSets>> {
+) -> Vec<Option<CaseGateInfo>> {
     loaded
         .iter()
         .map(|item| {
             if filter.stuck == Toggle::On {
-                compute_stuck(&item.home, err, StuckLoad::Always)
+                compute_gate_info(&item.home, err, StuckLoad::Always)
             } else if filter.phase != PhaseFilter::Closed {
-                compute_stuck(&item.home, err, StuckLoad::FaultsOnly)
+                compute_gate_info(&item.home, err, StuckLoad::FaultsOnly)
             } else {
                 None
             }
@@ -255,23 +260,46 @@ type RunningTurnMap = BTreeMap<CaseId, TimestampMs>;
 
 fn load_running_turns(
     loaded: &[Loaded],
-    stuck_sets: &[Option<StuckSets>],
+    gate_infos: &[Option<CaseGateInfo>],
     phase: PhaseFilter,
 ) -> Vec<Option<RunningTurnMap>> {
     loaded
         .iter()
-        .zip(stuck_sets.iter())
-        .map(|(item, stuck)| {
+        .zip(gate_infos.iter())
+        .map(|(item, gate)| {
             (phase != PhaseFilter::Closed).then(|| {
                 running_turn_starts(
                     &item.home,
                     &item.world,
                     item.viewer_seat.as_ref(),
-                    stuck.as_ref().map(|(all, _)| all),
+                    gate.as_ref().map(|g| &g.stuck),
                 )
             })
         })
         .collect()
+}
+
+fn apply_waiting_notes(loaded: &[Loaded], gate_infos: &[Option<CaseGateInfo>], doc: &mut CasesDoc) {
+    let by_instance: BTreeMap<&str, &BTreeMap<CaseId, String>> = loaded
+        .iter()
+        .zip(gate_infos.iter())
+        .filter_map(|(item, gate)| {
+            let notes = &gate.as_ref()?.waiting_notes;
+            (!notes.is_empty()).then_some((item.instance.as_str(), notes))
+        })
+        .collect();
+    if by_instance.is_empty() {
+        return;
+    }
+    for row in &mut doc.rows {
+        if !row.gate_broken
+            && let Some(missing) = &mut row.missing
+            && let Some(notes) = by_instance.get(row.instance.as_str())
+            && let Ok(cid) = CaseId::new(&row.case)
+        {
+            append_missing_note(missing, notes.get(&cid).map(String::as_str));
+        }
+    }
 }
 
 fn print_multi_notice<E: Write>(cli_env: &CliEnv, err: &mut E) -> io::Result<()> {
@@ -323,29 +351,50 @@ enum StuckLoad {
     FaultsOnly,
 }
 
-type StuckSets = (BTreeSet<CaseId>, BTreeSet<CaseId>);
+struct CaseGateInfo {
+    stuck: BTreeSet<CaseId>,
+    gate_broken: BTreeSet<CaseId>,
+    waiting_notes: BTreeMap<CaseId, String>,
+}
 
-fn compute_stuck<E: Write>(
+fn compute_gate_info<E: Write>(
     home: &InstallationHome,
     err: &mut E,
     mode: StuckLoad,
-) -> Option<StuckSets> {
+) -> Option<CaseGateInfo> {
     let faults = home.read_gate_faults(err);
-    if mode == StuckLoad::FaultsOnly && faults.is_empty() {
+    let waiting = home.read_waiting_checks(err);
+    if mode == StuckLoad::FaultsOnly && faults.is_empty() && waiting.is_empty() {
         return None;
     }
     let opened = open_trail_from(home, TrailMode::Inspect, InstallationSource::None).ok()?;
-    let stuck = stuck_cases(&opened.engine, &faults);
-    let mut ids = BTreeSet::new();
+    let mut stuck = BTreeSet::new();
     let mut gate_broken = BTreeSet::new();
-    for item in stuck {
-        if item.waits.iter().any(|w| w.starts_with("gate broken")) {
-            gate_broken.insert(item.case.clone());
+    if mode == StuckLoad::Always || !faults.is_empty() {
+        for item in stuck_cases(&opened.engine, &faults) {
+            if item.waits.iter().any(|w| w.starts_with("gate broken")) {
+                gate_broken.insert(item.case.clone());
+            }
+            stuck.insert(item.case);
         }
-        ids.insert(item.case);
+    }
+    let mut waiting_notes = BTreeMap::new();
+    if !waiting.is_empty() {
+        for (cid, snap) in opened.engine.snapshots() {
+            if snap.phase() == CasePhase::Open
+                && !stuck.contains(&cid)
+                && let Some(note) = waiting_check_note(&opened.engine, &cid, &waiting)
+            {
+                waiting_notes.insert(cid, note);
+            }
+        }
     }
     drop(close_plugins(&opened.plugins, err));
-    Some((ids, gate_broken))
+    Some(CaseGateInfo {
+        stuck,
+        gate_broken,
+        waiting_notes,
+    })
 }
 
 fn emit_cases<O: Write, E: Write>(

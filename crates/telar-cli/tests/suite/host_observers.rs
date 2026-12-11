@@ -988,4 +988,72 @@ mod tests {
 
         assert_blind_show_stranded(&h);
     }
+
+    #[test]
+    fn an_unreadable_check_waiting_report_leaves_status_working() {
+        let h = HostHarness::new("host-obs-torn-waiting");
+        setup_pull_observer(&h);
+        h.telar().args(["host", "--once"]).assert().code(0);
+        let report = h.xdg_state.join("telar/obs-pull/check-waiting.json");
+        fs::write(&report, "{").unwrap();
+
+        let out = h.telar().args(["status", "--json"]).assert().code(0);
+        let _view = parse_show(&out.get_output().stdout);
+        let note = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+        assert!(note.contains("check-waiting.json is unreadable"), "{note}");
+        h.telar().arg("status").assert().code(0);
+    }
+
+    #[test]
+    fn external_check_command_waiting_reason_surfaces_without_broken_gate() {
+        let h = HostHarness::new("host-obs-cmd-waiting");
+        let cmd_script = h.config_dir.join("cmd-wait.sh");
+        write_exec(
+            &cmd_script,
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"ok\":null,\"waiting\":\"artifact not uploaded yet\"}\\n'\n",
+        );
+        let inst = concat!(
+            "import { check, contract, defineClass, defineInstallation, fields, installation, protocol, role, step, t } from \"telar/spec\";\n",
+            "const w = role(\"worker\", { view: \"all\" });\n",
+            "const ops = defineClass(\"ops\", { authorized: [w] });\n",
+            "const item = contract(\"item\", { repo: t.string({ nonEmpty: true }) });\n",
+            "const data = fields({ repo: t.string({ nonEmpty: true }) });\n",
+            "const ready = check(\"artifact.ready\", { input: item });\n",
+            "const work = protocol(\"work\", { data, states: [\"open\", \"done\"], start: \"open\", final: [\"done\"],\n",
+            "  steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [ready({ repo: data.repo })] })] });\n",
+            "export const acme = defineInstallation({ name: \"acme\",\n",
+            "  spec: ({ name }: { readonly name: string }) => installation({\n",
+            "    name, roles: [w], classes: [ops], root: work, protocols: [work],\n",
+            "    roster: { seating: {}, caps: {} },\n",
+            "  }) });\nexport const { declare, call } = acme;\n",
+        );
+        fs::write(h.config_dir.join("installation.ts"), inst).unwrap();
+        h.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let cfg = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"obs-cmd\", seating: {{ roles: {{ worker: {{ manual: true }} }} }}, checks: {{ command: [{cmd:?}] }}, initialCases: [{{ kind: \"open\", protocol: \"work\", data: {{ repo: \"api\" }} }}] }} as never);\n",
+            cmd = cmd_script.display().to_string()
+        );
+        fs::write(h.config_dir.join("telar.config.ts"), cfg).unwrap();
+        h.telar().arg("check").assert().code(0);
+        h.telar().args(["host", "--once"]).assert().code(0);
+
+        let status = String::from_utf8(
+            h.telar()
+                .arg("status")
+                .assert()
+                .code(0)
+                .get_output()
+                .stdout
+                .clone(),
+        )
+        .unwrap();
+        assert!(
+            status.contains("artifact not uploaded yet") && !status.contains("gate broken"),
+            "{status}"
+        );
+        h.telar().args(["status", "--check"]).assert().code(0);
+    }
 }

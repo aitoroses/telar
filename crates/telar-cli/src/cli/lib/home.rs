@@ -128,6 +128,14 @@ pub(super) struct Unobservable {
 
 pub(super) type UnobservableMap = BTreeMap<String, Unobservable>;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct WaitingCheck {
+    pub why: String,
+    pub since: i64,
+}
+
+pub(super) type WaitingCheckMap = BTreeMap<String, WaitingCheck>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum GateFault {
     Unobservable(Unobservable),
@@ -357,6 +365,7 @@ pub(super) struct SeatRunnerRoute {
 pub(super) const HOST_LOCK: &str = "host.lock";
 pub(super) const CHECK_ERRORS: &str = "check-errors.json";
 pub(super) const CHECK_UNOBSERVABLE: &str = "check-unobservable.json";
+pub(super) const CHECK_WAITING: &str = "check-waiting.json";
 pub(super) const SEAT_KEY_ERRORS: &str = "seat-key-errors.json";
 pub(super) const RUNNER_ERRORS: &str = "runner-errors.json";
 pub(super) const CASE_PINS: &str = "case-pins.json";
@@ -1014,6 +1023,16 @@ impl InstallationHome {
             drop(writeln!(
                 err,
                 "NOTE: {CHECK_UNOBSERVABLE} is unreadable and read as empty ({e})"
+            ));
+            BTreeMap::new()
+        })
+    }
+
+    pub(super) fn read_waiting_checks(&self, err: &mut impl Write) -> WaitingCheckMap {
+        self.read_state_map(CHECK_WAITING).unwrap_or_else(|e| {
+            drop(writeln!(
+                err,
+                "NOTE: {CHECK_WAITING} is unreadable and read as empty ({e})"
             ));
             BTreeMap::new()
         })

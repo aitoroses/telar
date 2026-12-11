@@ -6,8 +6,8 @@ use super::draft::{
     open_trail_from,
 };
 use super::home::{
-    CliEnv, ErrorRecord, GateFaultMap, InstallationHome, UnobservableMap, awaited_check_key,
-    safe_fault_code,
+    CliEnv, ErrorRecord, GateFaultMap, InstallationHome, UnobservableMap, WaitingCheckMap,
+    awaited_check_key, safe_fault_code,
 };
 use super::host_runner::verified_stuck_notice_replies;
 use super::plugins::InstallationSource;
@@ -321,7 +321,8 @@ fn build_show_doc(
             "Use the TELAR_SEAT the host gave this seat.",
         )
     })?;
-    apply_transient_notes_to_show(&mut doc, &gate.transient);
+    apply_missing_notes_to_show(&mut doc, &gate.waiting);
+    apply_missing_notes_to_show(&mut doc, &gate.transient);
     attach_show_stuck_replies(&home, &store, &mut doc, err);
     attach_show_unobservable_reasons(&home, seat.role(), &mut doc, err);
     Ok((doc, now))
@@ -403,6 +404,8 @@ fn finish_compact_show<T: StrandedSource>(
     doc: &mut ShowDoc,
     err: &mut impl Write,
 ) {
+    let waiting = home.read_waiting_checks(&mut io::sink());
+    apply_waiting_checks_to_show(source, &waiting, doc);
     let transient = home.read_transient_gate_errors(&mut io::sink());
     apply_transient_errors_to_show(source, &transient, doc);
     attach_show_stuck_replies(home, store, doc, err);
@@ -909,7 +912,34 @@ pub(super) fn stranded_map_with_detail<T: StrandedSource>(
 
 pub(super) struct HomeGateState {
     pub stranded: BTreeMap<CaseId, String>,
+    pub waiting: BTreeMap<CaseId, String>,
     pub transient: BTreeMap<CaseId, String>,
+}
+
+pub(super) struct CaseGateStatus {
+    pub stranded: Option<String>,
+    pub waiting: Option<String>,
+    pub transient: Option<String>,
+}
+
+pub(super) fn waiting_check_note<T: StrandedSource>(
+    engine: &T,
+    cid: &CaseId,
+    waiting: &WaitingCheckMap,
+) -> Option<String> {
+    if waiting.is_empty() {
+        return None;
+    }
+    let mut reasons = Vec::new();
+    for item in engine.case_awaited_checks(cid) {
+        if let Some(rec) = waiting.get(&awaited_check_key(&item)) {
+            let why = rec.why.trim();
+            if !why.is_empty() && !reasons.iter().any(|r| r == why) {
+                reasons.push(why.to_owned());
+            }
+        }
+    }
+    (!reasons.is_empty()).then(|| format!("({})", reasons.join("; ")))
 }
 
 pub(super) fn transient_retry_note<T: StrandedSource>(
@@ -932,14 +962,14 @@ pub(super) fn transient_retry_note<T: StrandedSource>(
     (!codes.is_empty()).then(|| format!("(retrying after {})", codes.join(", ")))
 }
 
-pub(super) fn append_transient_retry(missing: &mut String, note: Option<&str>) {
+pub(super) fn append_missing_note(missing: &mut String, note: Option<&str>) {
     if let Some(note) = note {
         missing.push(' ');
         missing.push_str(note);
     }
 }
 
-fn apply_transient_notes_to_show(doc: &mut ShowDoc, notes: &BTreeMap<CaseId, String>) {
+fn apply_missing_notes_to_show(doc: &mut ShowDoc, notes: &BTreeMap<CaseId, String>) {
     if notes.is_empty() {
         return;
     }
@@ -947,7 +977,25 @@ fn apply_transient_notes_to_show(doc: &mut ShowDoc, notes: &BTreeMap<CaseId, Str
         if !item.stuck
             && let Ok(cid) = CaseId::new(&item.case)
         {
-            append_transient_retry(&mut item.missing, notes.get(&cid).map(String::as_str));
+            append_missing_note(&mut item.missing, notes.get(&cid).map(String::as_str));
+        }
+    }
+}
+
+fn apply_waiting_checks_to_show<T: StrandedSource>(
+    source: &T,
+    waiting: &WaitingCheckMap,
+    doc: &mut ShowDoc,
+) {
+    if waiting.is_empty() {
+        return;
+    }
+    for item in &mut doc.waiting {
+        if !item.stuck
+            && let Ok(cid) = CaseId::new(&item.case)
+        {
+            let note = waiting_check_note(source, &cid, waiting);
+            append_missing_note(&mut item.missing, note.as_deref());
         }
     }
 }
@@ -965,7 +1013,7 @@ fn apply_transient_errors_to_show<T: StrandedSource>(
             && let Ok(cid) = CaseId::new(&item.case)
         {
             let note = transient_retry_note(source, &cid, transient);
-            append_transient_retry(&mut item.missing, note.as_deref());
+            append_missing_note(&mut item.missing, note.as_deref());
         }
     }
 }
@@ -973,6 +1021,7 @@ fn apply_transient_errors_to_show<T: StrandedSource>(
 pub(super) fn home_gate_state(home: &InstallationHome, detail: StuckDetail) -> HomeGateState {
     let empty = HomeGateState {
         stranded: BTreeMap::new(),
+        waiting: BTreeMap::new(),
         transient: BTreeMap::new(),
     };
     let Ok(true) = home.probe_trail() else {
@@ -983,13 +1032,36 @@ pub(super) fn home_gate_state(home: &InstallationHome, detail: StuckDetail) -> H
     };
     let faults = home.read_gate_faults(&mut io::sink());
     let stranded = stranded_map_with_detail(&opened.engine, &faults, detail);
+    let waiting_checks = home.read_waiting_checks(&mut io::sink());
+    let waiting = collect_waiting_notes(&opened.engine, &stranded, &waiting_checks);
     let transient_errors = home.read_transient_gate_errors(&mut io::sink());
     let transient = collect_transient_notes(&opened.engine, &stranded, &transient_errors);
     drop(close_plugins(&opened.plugins, &mut io::sink()));
     HomeGateState {
         stranded,
+        waiting,
         transient,
     }
+}
+
+fn collect_waiting_notes<T: StrandedSource>(
+    engine: &T,
+    stranded: &BTreeMap<CaseId, String>,
+    waiting: &WaitingCheckMap,
+) -> BTreeMap<CaseId, String> {
+    if waiting.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut notes = BTreeMap::new();
+    for (cid, snap) in engine.snapshots() {
+        if snap.phase() == CasePhase::Open
+            && !stranded.contains_key(&cid)
+            && let Some(note) = waiting_check_note(engine, &cid, waiting)
+        {
+            notes.insert(cid, note);
+        }
+    }
+    notes
 }
 
 fn collect_transient_notes<T: StrandedSource>(
@@ -1016,7 +1088,11 @@ pub(super) fn case_gate_status(
     home: &InstallationHome,
     cid: &CaseId,
     detail: StuckDetail,
-) -> (Option<String>, Option<String>) {
+) -> CaseGateStatus {
     let mut state = home_gate_state(home, detail);
-    (state.stranded.remove(cid), state.transient.remove(cid))
+    CaseGateStatus {
+        stranded: state.stranded.remove(cid),
+        waiting: state.waiting.remove(cid),
+        transient: state.transient.remove(cid),
+    }
 }
