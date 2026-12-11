@@ -748,6 +748,15 @@ impl GrantedSqlite {
             .map_err(|err| sqlite_err(&err))
     }
 
+    pub fn rollback_write(&self) -> Result<(), FilesError> {
+        if self.conn.is_autocommit() {
+            return Ok(());
+        }
+        self.conn
+            .execute_batch("ROLLBACK")
+            .map_err(|err| sqlite_err(&err))
+    }
+
     pub fn with_transaction<T>(
         &mut self,
         work: impl FnOnce(&GrantedTx<'_>) -> Result<T, FilesError>,

@@ -8,7 +8,7 @@ use super::home::{
 use super::host::{bind_configured_seat, is_manual_role};
 use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::RunnerRegistry;
-use super::seat_identity::is_manual_holder;
+use super::seat_identity::is_manual_seat;
 use core::slice;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,25 +16,26 @@ use std::env;
 use std::io::Write;
 use std::path::Path;
 use telar_core::case::{
-    CasePhase, CaseProgress, DebtSubject, Engine, OpenDebt, RecordNoticeRequest, Refusal,
-    SeatDelivery, SeatMessage,
+    CasePhase, CaseProgress, DebtSubject, Engine, EngineError, OpenDebt, RecordNoticeRequest,
+    Refusal, SeatDelivery, SeatMessage,
 };
 use telar_core::protocol::{
-    CaseId, DataMap, ExactJson, FactId, MessageKindName, RoleName, canonicalize_json,
-    data_map_to_value, parse_exact_json, sha256_hex,
+    CaseId, DataMap, ExactJson, FactId, MessageKindName, NonEmptyString, RoleName,
+    canonicalize_json, data_map_to_value, parse_exact_json, sha256_hex,
 };
-use telar_core::seat::{SeatId, SeatKey, SeatLabels, SeatRecord};
+use telar_core::seat::{SeatHolder, SeatId, SeatKey, SeatLabels, SeatRecord};
 use telar_core::trail::{Entry, Fact, Seq, TrailStore};
 use telar_core::world::{AllowedCommand, Clock, GrantIssuer, ManualClock, PowerKind};
 use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
 use telar_scenario::explore::stranded_cases;
 use telar_std::host::{
     RelayRefusal, RunnerOp, RunnerReport, RunnerState, SeatAddress, SeatCli, SeatRef,
-    SeatRunnerState, SeatWork, StuckNotice, StuckNoticeToken, StuckReason, StuckTarget,
+    SeatRunnerState, SeatWork, SpillDelta, StuckNotice, StuckNoticeToken, StuckReason, StuckTarget,
     ThreadSnapshot, ThreadStatus, Turn, TurnOutcome, TurnPhase, TurnRecord, WakeFailure, WakeKind,
-    decide_turn, hold_ref, initial_turn_record, initial_wake_kind, normalize_runner_failure,
-    record_report, record_turn_wake_failure, recorded_ref, resolve_stuck_role, runner_backoff_ms,
-    runner_failure_episode, short_digest, start_prompt, stuck_notice_rendered, turn_prompt,
+    decide_turn, fit_trail_seat, hold_ref, initial_turn_record, initial_wake_kind,
+    normalize_runner_failure, partition_holder, record_report, record_turn_wake_failure,
+    recorded_ref, resolve_stuck_role, runner_backoff_ms, runner_failure_episode, short_digest,
+    start_prompt, stuck_notice_rendered, turn_prompt,
 };
 use telar_std::observe::{ObserverAnswer, parse_observer_answer};
 use telar_store::sqlite::SqliteTrailStore;
@@ -599,52 +600,175 @@ fn seed_in_flight_cases(
     Ok(())
 }
 
+fn persist_displaced_runtime(
+    home: &InstallationHome,
+    seat_id: &str,
+    seat_holder: Option<&SeatHolder>,
+    spilled: &BTreeMap<String, String>,
+    state: &mut SeatRunnerState,
+) -> Result<(), String> {
+    let prev = state.runtime_state.clone();
+    if let Some(holder) = seat_holder {
+        state.seed_displaced_runtime(holder, spilled);
+    } else {
+        for (key, value) in spilled {
+            if !value.is_empty() {
+                state.runtime_state.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    if state.runtime_state != prev {
+        write_seat_state(home, seat_id, state)?;
+    }
+    Ok(())
+}
+
+fn existing_spilled_from_holder(
+    seat_holder: &SeatHolder,
+    spilled: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    spilled
+        .keys()
+        .filter_map(|k| {
+            let key = NonEmptyString::new(k).ok()?;
+            Some((k.clone(), seat_holder.get(&key)?.as_str().to_owned()))
+        })
+        .collect()
+}
+
+fn invalid_runner_budget_err(reason: String) -> SeatPassError {
+    let refusal = cli_refusal(
+        "INVALID_RUNNER_OUTPUT",
+        reason,
+        "Keep report.ref and report.identity short so the encoded seat-bound fact stays under 1024 bytes.",
+    );
+    SeatPassError::Runner(render_refusal(&refusal))
+}
+
 fn record_polled_report(
     ctx: &mut SeatPassCtx<'_>,
     polled: &RunnerReport,
     state: &mut SeatRunnerState,
-) -> Result<(), String> {
+) -> Result<SpillDelta, SeatPassError> {
     seed_in_flight_cases(ctx.home, &ctx.seat.id, state)?;
     let in_flight = if polled.work.is_empty() || matches!(ctx.seat.binding, SeatKey::Case { .. }) {
         Vec::new()
     } else {
         in_flight_work_cases(ctx.home, &ctx.seat.id, state)?
     };
-    record_on_trail(ctx, polled, &in_flight)
+    record_on_trail(ctx, polled, &in_flight, state)
 }
 
 fn record_on_trail(
     ctx: &mut SeatPassCtx<'_>,
     report: &RunnerReport,
     in_flight: &[CaseId],
-) -> Result<(), String> {
+    state: &mut SeatRunnerState,
+) -> Result<SpillDelta, SeatPassError> {
     let seat_id = SeatId::new(ctx.seat.id.as_str()).map_err(|e| format!("HOST_ERROR: {e}"))?;
-    if report.holder.is_empty()
-        && report.identity.is_none()
-        && report.work.is_empty()
-        && report.answers.is_empty()
-        && recorded_ref(&ctx.trail.engine, &seat_id).as_deref() == Some(report.runner_ref.as_str())
-    {
-        return Ok(());
+    if let Some(seat) = ctx.trail.engine.seats().get(&seat_id) {
+        let fitted = fit_trail_seat(seat, report, None).map_err(invalid_runner_budget_err)?;
+        if report.work.is_empty()
+            && report.answers.is_empty()
+            && seat.holder() == &fitted.holder
+            && seat.identity() == fitted.identity.as_ref()
+        {
+            return Ok(fitted.delta);
+        }
+        let displaced = existing_spilled_from_holder(seat.holder(), &fitted.delta.spilled);
+        persist_displaced_runtime(
+            ctx.home,
+            &ctx.seat.id,
+            Some(seat.holder()),
+            &displaced,
+            state,
+        )?;
     }
-    let trail = &mut *ctx.trail;
-    trail.begin_write()?;
-    trail.sync_from_store(slice::from_ref(ctx.config.spec.cases()))?;
-    let attributed = attribute_report_work(&trail.engine, report, &ctx.seat.binding, in_flight);
-    let recorded =
-        record_report(&mut trail.engine, &seat_id, &attributed).map_err(|e| engine_err(&e))?;
-    trail.commit()?;
-    ctx.refused.extend(recorded.refused);
-    Ok(())
+    commit_report_on_trail(ctx, &seat_id, report, in_flight, state)
 }
 
-fn hold_ref_on_trail(ctx: &mut SeatPassCtx<'_>, runner_ref: Option<&str>) -> Result<(), String> {
+fn commit_report_on_trail(
+    ctx: &mut SeatPassCtx<'_>,
+    seat_id: &SeatId,
+    report: &RunnerReport,
+    in_flight: &[CaseId],
+    state: &mut SeatRunnerState,
+) -> Result<SpillDelta, SeatPassError> {
+    let trail = &mut *ctx.trail;
+    trail.begin_write()?;
+    trail.sync_from_store(slice::from_ref(ctx.config.spec.cases()))?;
+    let prev_holder = trail
+        .engine
+        .seats()
+        .get(seat_id)
+        .map(|s| s.holder().clone());
+    let attributed = attribute_report_work(&trail.engine, report, &ctx.seat.binding, in_flight);
+    match record_report(&mut trail.engine, seat_id, &attributed) {
+        Ok(recorded) => {
+            if let Err(err) = persist_displaced_runtime(
+                ctx.home,
+                &ctx.seat.id,
+                prev_holder.as_ref(),
+                &recorded.delta.spilled,
+                state,
+            ) {
+                trail.rollback();
+                return Err(SeatPassError::Host(err));
+            }
+            if let Err(err) = trail.commit() {
+                trail.rollback();
+                return Err(SeatPassError::Host(err));
+            }
+            ctx.refused.extend(recorded.refused);
+            Ok(recorded.delta)
+        }
+        Err(EngineError::InvalidSeatBinding { reason }) => {
+            trail.rollback();
+            Err(invalid_runner_budget_err(reason))
+        }
+        Err(err) => {
+            trail.rollback();
+            Err(SeatPassError::Host(engine_err(&err)))
+        }
+    }
+}
+
+fn hold_ref_on_trail(
+    ctx: &mut SeatPassCtx<'_>,
+    runner_ref: Option<&str>,
+    state: &mut SeatRunnerState,
+) -> Result<(), String> {
     let seat_id = SeatId::new(ctx.seat.id.as_str()).map_err(|e| format!("HOST_ERROR: {e}"))?;
     let trail = &mut *ctx.trail;
     trail.begin_write()?;
     trail.sync_from_store(slice::from_ref(ctx.config.spec.cases()))?;
-    drop(hold_ref(&mut trail.engine, &seat_id, runner_ref).map_err(|e| engine_err(&e))?);
-    trail.commit()
+    let prev_holder = trail
+        .engine
+        .seats()
+        .get(&seat_id)
+        .map(|s| s.holder().clone());
+    let held = match hold_ref(&mut trail.engine, &seat_id, runner_ref) {
+        Ok(held) => held,
+        Err(err) => {
+            trail.rollback();
+            return Err(engine_err(&err));
+        }
+    };
+    if let Err(err) = persist_displaced_runtime(
+        ctx.home,
+        &ctx.seat.id,
+        prev_holder.as_ref(),
+        &held.spilled,
+        state,
+    ) {
+        trail.rollback();
+        return Err(err);
+    }
+    if let Err(err) = trail.commit() {
+        trail.rollback();
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn persist_ctx_route(ctx: &SeatPassCtx<'_>) -> Result<(), String> {
@@ -669,7 +793,7 @@ fn seat_ref(
         return Ok(None);
     };
     persist_ctx_route(ctx)?;
-    hold_ref_on_trail(ctx, Some(&legacy))?;
+    hold_ref_on_trail(ctx, Some(&legacy), state)?;
     Ok(Some(legacy))
 }
 
@@ -837,29 +961,76 @@ fn record_cleanup_report(
     sid: &SeatId,
     report: &RunnerReport,
 ) -> Result<(), String> {
-    if report.work.is_empty() && report.holder.is_empty() && report.identity.is_none() {
+    let mut state = read_seat_state(ctx.home, sid.as_str())?;
+    let prev_runtime = state.runtime_state.clone();
+    if let Some(seat) = trail.engine.seats().get(sid) {
+        state.seed_legacy_runtime(seat.holder());
+    }
+    let delta = trail
+        .engine
+        .seats()
+        .get(sid)
+        .and_then(|seat| fit_trail_seat(seat, report, None).ok())
+        .map_or_default(|fitted| fitted.delta);
+    state.merge_holder_with_delta(&report.holder, &delta);
+    if state.runtime_state != prev_runtime {
+        write_seat_state(ctx.home, sid.as_str(), &state)?;
+    }
+    if report.work.is_empty()
+        && partition_holder(&report.holder).trail.is_empty()
+        && report.identity.is_none()
+    {
         return Ok(());
     }
+    commit_cleanup_report(ctx, trail, sid, report, &mut state)
+}
+
+fn commit_cleanup_report(
+    ctx: &CleanupCtx<'_>,
+    trail: &mut OpenedTrail,
+    sid: &SeatId,
+    report: &RunnerReport,
+    state: &mut SeatRunnerState,
+) -> Result<(), String> {
     trail.begin_write()?;
     trail.sync_from_store(slice::from_ref(ctx.config.spec.cases()))?;
-    if let Some(binding) = trail
+    let seat = trail
         .engine
         .seats()
         .get(sid)
         .filter(|rec| rec.as_active().is_some())
-        .map(|rec| rec.binding().clone())
-    {
+        .map(|rec| (rec.binding().clone(), rec.holder().clone()));
+    if let Some((binding, prev_holder)) = seat {
         let in_flight = if report.work.is_empty() || matches!(binding, SeatKey::Case { .. }) {
             Vec::new()
         } else {
-            let state = read_seat_state(ctx.home, sid.as_str())?;
-            in_flight_work_cases(ctx.home, sid.as_str(), &state)?
+            in_flight_work_cases(ctx.home, sid.as_str(), state)?
         };
         let mut ending = attribute_report_work(&trail.engine, report, &binding, &in_flight);
         ending.answers.clear();
-        drop(record_report(&mut trail.engine, sid, &ending).map_err(|e| engine_err(&e))?);
+        let recorded = match record_report(&mut trail.engine, sid, &ending) {
+            Ok(recorded) => recorded,
+            Err(err) => {
+                trail.rollback();
+                return Err(engine_err(&err));
+            }
+        };
+        if let Err(err) = persist_displaced_runtime(
+            ctx.home,
+            sid.as_str(),
+            Some(&prev_holder),
+            &recorded.delta.spilled,
+            state,
+        ) {
+            trail.rollback();
+            return Err(err);
+        }
     }
-    trail.commit()
+    if let Err(err) = trail.commit() {
+        trail.rollback();
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn end_live_seat(
@@ -984,8 +1155,14 @@ where
     trail.begin_write()?;
     trail.sync_from_store(slice::from_ref(ctx.config.spec.cases()))?;
     let still = still_closable(&trail.engine);
-    settle_ended_seat(trail, sid, cleanup, &still)?;
-    trail.commit()?;
+    if let Err(err) = settle_ended_seat(ctx.home, trail, sid, cleanup, &still) {
+        trail.rollback();
+        return Err(err);
+    }
+    if let Err(err) = trail.commit() {
+        trail.rollback();
+        return Err(err);
+    }
     if matches!(cleanup, RefCleanup::Lost) {
         forget_lost_ref(ctx.home, sid.as_str())?;
     }
@@ -996,22 +1173,31 @@ where
 }
 
 fn settle_ended_seat(
+    home: &InstallationHome,
     trail: &mut OpenedTrail,
     seat_id: &SeatId,
     cleanup: RefCleanup,
     still_ended: &[SeatId],
 ) -> Result<(), String> {
-    if trail
+    let Some(prev_holder) = trail
         .engine
         .seats()
         .get(seat_id)
-        .and_then(SeatRecord::as_active)
-        .is_none()
-    {
+        .filter(|rec| rec.as_active().is_some())
+        .map(|rec| rec.holder().clone())
+    else {
         return Ok(());
-    }
+    };
     if matches!(cleanup, RefCleanup::Clear) {
-        drop(hold_ref(&mut trail.engine, seat_id, None).map_err(|e| engine_err(&e))?);
+        let held = hold_ref(&mut trail.engine, seat_id, None).map_err(|e| engine_err(&e))?;
+        let mut state = read_seat_state(home, seat_id.as_str())?;
+        persist_displaced_runtime(
+            home,
+            seat_id.as_str(),
+            Some(&prev_holder),
+            &held.spilled,
+            &mut state,
+        )?;
     }
     if still_ended.contains(seat_id) {
         drop(
@@ -1092,7 +1278,7 @@ fn end_polled_seat(
     ctx.home.clear_runner_failure(&ctx.seat.id)?;
     state.mark_lost(ref_id);
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
-    hold_ref_on_trail(ctx, None)?;
+    hold_ref_on_trail(ctx, None, state)?;
     ctx.ended_under = true;
     Ok(())
 }
@@ -1158,6 +1344,21 @@ fn is_pass_backed_off(ctx: &mut SeatPassCtx<'_>, now_ms: i64) -> Result<bool, Se
     }
 }
 
+fn apply_polled_report(
+    ctx: &mut SeatPassCtx<'_>,
+    ref_id: &str,
+    state: &mut SeatRunnerState,
+    polled: &RunnerReport,
+) -> Result<bool, SeatPassError> {
+    let delta = record_polled_report(ctx, polled, state)?;
+    if state.apply_poll_with_delta(polled, &delta) {
+        end_polled_seat(ctx, ref_id, state)?;
+        return Ok(true);
+    }
+    write_seat_state(ctx.home, &ctx.seat.id, state)?;
+    Ok(false)
+}
+
 fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
     let (config, home) = (ctx.config, ctx.home);
     let mut state = read_seat_state(home, &ctx.seat.id)?;
@@ -1184,11 +1385,9 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
         }
     };
     clear_poll_failure(home, &ctx.seat.id, polled.state)?;
-    record_polled_report(ctx, &polled, &mut state)?;
-    if state.apply_poll(&polled) {
-        return end_polled_seat(ctx, &ref_id, &mut state);
+    if apply_polled_report(ctx, &ref_id, &mut state, &polled)? {
+        return Ok(());
     }
-    write_seat_state(home, &ctx.seat.id, &state)?;
     if !sync_and_refresh_seat(ctx)? {
         return Ok(());
     }
@@ -1404,10 +1603,10 @@ fn execute_followup_wake(
     ctx.home.clear_runner_failure(&ctx.seat.id)?;
     persist_ctx_route(ctx)?;
     let woken = normalize_case_ids(&ctx.seat.cases);
-    record_on_trail(ctx, &report, &woken)?;
+    let delta = record_on_trail(ctx, &report, &woken, state)?;
     record.thread.clone_from(&report.runner_ref);
     record.started_at_ms = Some(ctx.clock.now_utc_ms().as_i64());
-    state.apply_wake_for_cases(&report, seat_case_strings(&woken));
+    state.apply_wake_for_cases_with_delta(&report, seat_case_strings(&woken), &delta);
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
     ctx.home.clear_stuck_notice(&ctx.seat.id)?;
     Ok(ctx.home.write_turn(&record)?)
@@ -1423,9 +1622,9 @@ fn record_initial_wake(
     ctx.home.clear_runner_failure(&ctx.seat.id)?;
     persist_ctx_route(ctx)?;
     let woken = normalize_case_ids(&ctx.seat.cases);
-    record_on_trail(ctx, report, &woken)?;
+    let delta = record_on_trail(ctx, report, &woken, state)?;
     let ref_id = report.runner_ref.clone();
-    state.apply_wake_for_cases(report, seat_case_strings(&woken));
+    state.apply_wake_for_cases_with_delta(report, seat_case_strings(&woken), &delta);
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
     let record = initial_turn_record(
         &ctx.seat.work,
@@ -1543,6 +1742,7 @@ fn push_unique_role(
 }
 
 fn stuck_candidate_roles(
+    home: &InstallationHome,
     config: &HostConfig,
     engine: &Engine<SqliteTrailStore, ManualClock>,
     stuck_role: &str,
@@ -1555,10 +1755,10 @@ fn stuck_candidate_roles(
         .map(|r| r.as_str().to_owned())
         .collect();
     let mut fallbacks = Vec::new();
-    for rec in engine.seats().values() {
+    for (id, rec) in engine.seats() {
         let role = rec.role().as_str();
         if rec.as_active().is_some()
-            && (is_manual_role(config, role) || is_manual_holder(rec.holder()))
+            && (is_manual_role(config, role) || is_manual_seat(home, id.as_str(), rec.holder()))
         {
             push_unique_role(&mut fallbacks, &spec_roles, stuck_role, role);
         }
@@ -1853,7 +2053,7 @@ fn deliver_stuck_notice(
     }
     let is_gate = item.seat.starts_with("gate:");
     let skip_role = if is_gate { "" } else { item.seat_role.as_str() };
-    for role in stuck_candidate_roles(config, &trail.engine, skip_role) {
+    for role in stuck_candidate_roles(home, config, &trail.engine, skip_role) {
         if let Some(notice) =
             try_deliver_notice_to_role((config, home), (trail, err), item, &open_cases, role)?
         {
@@ -2208,13 +2408,16 @@ fn write_seat_state(
     local: &SeatRunnerState,
 ) -> Result<(), String> {
     let state = home.state_files()?;
+    state
+        .ensure_root()
+        .map_err(|e| format!("STATE_ERROR: {e}"))?;
     let rel = format!("seats/{seat}.json");
     let text = format!(
         "{}\n",
         serde_json::to_string_pretty(local).map_err(|e| e.to_string())?
     );
     state
-        .write_string(&rel, &text)
+        .replace_string(&rel, &text)
         .map_err(|e| format!("STATE_ERROR: {e}"))
 }
 

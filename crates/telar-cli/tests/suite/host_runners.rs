@@ -14,10 +14,13 @@ pub(crate) mod tests {
     use std::time::{Duration, Instant};
     use telar_cli::cli::{WatchEnv, host_once_with_clock};
     use telar_core::protocol::sha256_bytes_hex;
+    use telar_core::seat::SeatHolder;
     use telar_core::world::{Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
     use telar_powers::clock::ClockPower;
     use telar_powers::process::ExitCode;
     use telar_scratch::{Scratch, scratch};
+    use telar_std::host::SeatRunnerState;
+    use telar_store::sqlite::SqliteTrailStore;
 
     pub(crate) struct World {
         _root: Scratch,
@@ -3156,5 +3159,968 @@ pub(crate) mod tests {
             ),
             (0, json!("stuck"), 1)
         );
+    }
+
+    fn raw_seat_bound_payloads(w: &World) -> Vec<String> {
+        let db = rusqlite::Connection::open(w.xdg[1].join("telar/acme/trail.sqlite")).unwrap();
+        let mut stmt = db
+            .prepare("SELECT payload FROM facts WHERE kind = 'seat-bound' ORDER BY seq")
+            .unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn assert_clean_seat_bounds(payloads: &[String]) {
+        assert_ne!(payloads.len(), 0);
+        for raw in payloads {
+            assert!(
+                raw.len() < 1024,
+                "seat-bound payload {} bytes exceeds 1024: {raw}",
+                raw.len()
+            );
+            for key in [
+                "pollRecentTurns",
+                "pollLastSeq",
+                "pollTranscriptHomes",
+                "failedAccounts",
+            ] {
+                assert!(!raw.contains(key), "poll key {key} leaked to trail: {raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn seat_bound_payload_drops_poll_state_and_stays_under_1024_bytes() {
+        let w = World::new("seat-bound-payload-under-1024");
+        write_agent(&w);
+        init(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Slim"}}],seating:{runner:"acme/runner/fake/1",options:{model:"opus"},roles:{worker:{manual:false}}}"#,
+            " as never",
+        );
+        w.telar().arg("check").assert().code(0);
+        w.host_once();
+        let big_turns = "t".repeat(10_240);
+        let report = json!({
+            "ref": "thread-1", "state": "working",
+            "holder": {
+                "runner": "fake", "provider": "anthropic", "model": "claude-opus-4-6",
+                "effort": "high", "account": "acct-1", "runtime": "claude-code",
+                "thread": "thread-1", "rotations": "2", "pollLastSeq": "42",
+                "pollRecentTurns": big_turns, "pollTranscriptHomes": "/home/a,/home/b",
+                "failedAccounts": "acct-bad"
+            }
+        });
+        fs::write(w.mode.with_extension("txt.thread-1"), report.to_string()).unwrap();
+        w.host_once();
+
+        let payloads = raw_seat_bound_payloads(&w);
+        assert_clean_seat_bounds(&payloads);
+        let latest: Value = serde_json::from_str(payloads.last().unwrap()).unwrap();
+        assert_eq!(
+            latest["holder"],
+            json!({"account":"acct-1","effort":"high","model":"claude-opus-4-6","provider":"anthropic","ref":"thread-1","rotations":"2","runner":"fake","runtime":"claude-code","thread":"thread-1"})
+        );
+        let rt = &w.seat_state("s-000001")["runtimeState"];
+        assert_eq!(rt["pollLastSeq"], json!("42"));
+        assert_eq!(rt["pollRecentTurns"], json!(big_turns));
+        assert_eq!(rt["pollTranscriptHomes"], json!("/home/a,/home/b"));
+        assert_eq!(rt["failedAccounts"], json!("acct-bad"));
+        let replay = w.telar().arg("replay").assert().code(0);
+        let out = String::from_utf8(replay.get_output().stdout.clone()).unwrap();
+        assert!(out.starts_with("REPLAY_OK acme"));
+    }
+
+    #[test]
+    fn host_runner_poll_changing_only_poll_state_writes_no_seat_bound_fact() {
+        let w = World::new("host-runner-poll-state-unchanged");
+        write_agent(&w);
+        init(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"NoChurn"}}],seating:{runner:"acme/runner/fake/1",options:{model:"opus"},roles:{worker:{manual:false}}}"#,
+            " as never",
+        );
+        w.telar().arg("check").assert().code(0);
+        w.host_once();
+        let write_poll = |holder: Value| {
+            let report = json!({"ref": "thread-1", "state": "working", "holder": holder});
+            fs::write(w.mode.with_extension("txt.thread-1"), report.to_string()).unwrap();
+            w.host_once();
+        };
+        let count_after_wake = raw_seat_bound_payloads(&w).len();
+        write_poll(
+            json!({"pollLastSeq": "1", "pollRecentTurns": "a".repeat(10_240), "failedAccounts": "acct-bad"}),
+        );
+        let turns_2 = "b".repeat(10_500);
+        write_poll(json!({"pollLastSeq": "2", "pollRecentTurns": turns_2, "failedAccounts": ""}));
+        assert_eq!(raw_seat_bound_payloads(&w).len(), count_after_wake);
+        let runtime = w.seat_state("s-000001")["runtimeState"].clone();
+        assert_eq!(
+            (&runtime["pollLastSeq"], &runtime["pollRecentTurns"]),
+            (&json!("2"), &json!(turns_2))
+        );
+        assert!(runtime.get("failedAccounts").is_none());
+
+        write_poll(json!({"rotations": "3", "pollLastSeq": "3"}));
+        let after_rot = raw_seat_bound_payloads(&w);
+        assert_eq!(after_rot.len(), count_after_wake + 1);
+        assert_clean_seat_bounds(&after_rot);
+        let latest: Value = serde_json::from_str(after_rot.last().unwrap()).unwrap();
+        assert_eq!(latest["holder"]["rotations"], json!("3"));
+        assert_eq!(
+            w.seat_state("s-000001")["runtimeState"]["pollLastSeq"],
+            json!("3")
+        );
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    const READ_STATE_INST: &str = concat!(
+        "import { answer, contract, defineClass, defineInstallation, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "const o = role(\"owner\", { view: \"all\" });\n",
+        "const w = role(\"worker\", { view: \"all\" });\n",
+        "const ops = defineClass(\"ops\", { authorized: [o, w] });\n",
+        "const empty = contract(\"empty\", {});\n",
+        "const manual = protocol(\"manual\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"close\", { from: \"open\", to: \"done\", needs: [answer(o, empty)] })] });\n",
+        "const work = protocol(\"work\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"mid\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"first\", { from: \"open\", to: \"mid\", needs: [answer(w, empty)] }), step(\"second\", { from: \"mid\", to: \"done\", needs: [answer(w, empty)] })] });\n",
+        "const opts: StandardSchema<Record<string, never>> = { \"~standard\": { version: 1, vendor: \"acme\", validate: () => ({ value: {} }) } };\n",
+        "const r = defineRunner({ id: \"acme/runner/state/1\", options: opts,\n",
+        "  wake({ seat }, p) {\n",
+        "    const seen = p.read.seats({ role: \"worker\" }).find((s) => s.id === seat.seat)?.holder ?? {};\n",
+        "    const prev = p.files.read(\"workspaces\", \"seen.log\") ?? \"\";\n",
+        "    p.files.write(\"workspaces\", \"seen.log\", `${prev}wake:${JSON.stringify(seen)}\\n`);\n",
+        "    return JSON.parse(p.files.read(\"workspaces\", \"wake.json\") ?? \"{}\");\n",
+        "  },\n",
+        "  poll({ ref }, p) {\n",
+        "    const seen = p.read.seats({ role: \"worker\" }).find((s) => s.holder?.ref === ref)?.holder ?? {};\n",
+        "    const prev = p.files.read(\"workspaces\", \"seen.log\") ?? \"\";\n",
+        "    p.files.write(\"workspaces\", \"seen.log\", `${prev}poll:${JSON.stringify(seen)}\\n`);\n",
+        "    return JSON.parse(p.files.read(\"workspaces\", \"poll.json\") ?? \"{}\");\n",
+        "  },\n",
+        "  end() {},\n",
+        "});\n",
+        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"read\", \"files\"], runners: [r],\n",
+        "  spec: ({ name }) => installation({ name, roles: [o, w], classes: [ops], root: work, protocols: [work, manual],\n",
+        "    roster: { seating: {}, bindings: { owner: { by: \"all\" }, worker: { by: \"case\" } }, caps: {}, grants: { acme: { read: true, roots: [{ root: \"workspaces\" }], files: [{ root: \"workspaces\" }] } } } }) });\n",
+        "export const { declare, call } = acme;\n",
+    );
+
+    fn init_read_state_world(tag: &str, cfg_body: &str) -> World {
+        let w = World::new(tag);
+        fs::write(w.dir.join("installation.ts"), READ_STATE_INST).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let cfg = format!(
+            "import {{ acme as installation }} from \"./installation.ts\";\nexport default installation.config({{{cfg_body}}} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), cfg).unwrap();
+        w.telar().arg("check").assert().code(0);
+        w
+    }
+
+    fn write_ws_json(ws: &Path, name: &str, val: &Value) {
+        fs::write(ws.join(name), val.to_string()).unwrap();
+    }
+
+    fn parse_seen_line(lines: &[String], idx: usize, prefix: &str) -> Value {
+        serde_json::from_str(lines[idx].strip_prefix(prefix).unwrap()).unwrap()
+    }
+
+    fn run_restart_passes(w: &World, ws: &Path, big_turns: &str) {
+        let wake_1 = json!({"ref":"thread-1","state":"working","holder":{"runner":"fake","thread":"thread-1","pollLastSeq":"7","pollRecentTurns":big_turns,"failedAccounts":"acct-bad"}});
+        write_ws_json(ws, "wake.json", &wake_1);
+        w.host_once();
+        write_ws_json(
+            ws,
+            "poll.json",
+            &json!({"ref":"thread-1","state":"idle","holder":{"pollLastSeq":"8","failedAccounts":""}}),
+        );
+        w.host_once();
+        w.finish("s-000001", "c-000001");
+        write_ws_json(
+            ws,
+            "poll.json",
+            &json!({"ref":"thread-1","state":"idle","holder":{"pollLastSeq":"9"}}),
+        );
+        write_ws_json(
+            ws,
+            "wake.json",
+            &json!({"ref":"thread-1","state":"working","holder":{"runner":"fake","thread":"thread-1","pollLastSeq":"10"}}),
+        );
+        w.host_once();
+    }
+
+    #[test]
+    fn host_restart_preserves_poll_state_in_seat_state_via_powers_read_seats() {
+        let w = init_read_state_world(
+            "host-restart-poll-state",
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Restart"}}],seating:{runner:"acme/runner/state/1",roles:{owner:{manual:true},worker:{manual:false}}}"#,
+        );
+        let ws = w.xdg[2].join("telar/acme/roots/workspaces");
+        fs::create_dir_all(&ws).unwrap();
+        let big_turns = "z".repeat(10_240);
+        run_restart_passes(&w, &ws, &big_turns);
+
+        let seen: Vec<String> = fs::read_to_string(ws.join("seen.log"))
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        let poll_1 = parse_seen_line(&seen, 1, "poll:");
+        assert_eq!(poll_1["pollLastSeq"], json!("7"));
+        assert_eq!(poll_1["pollRecentTurns"], json!(big_turns));
+        assert_eq!(poll_1["failedAccounts"], json!("acct-bad"));
+        assert_eq!(
+            (&poll_1["runner"], &poll_1["ref"]),
+            (&json!("fake"), &json!("thread-1"))
+        );
+
+        let wake_2 = parse_seen_line(&seen, 3, "wake:");
+        assert_eq!(wake_2["pollLastSeq"], json!("9"));
+        assert_eq!(wake_2["pollRecentTurns"], json!(big_turns));
+        assert_eq!(wake_2["ref"], json!("thread-1"));
+        assert!(wake_2.get("failedAccounts").is_none());
+
+        let rt = &w.seat_state("s-000001")["runtimeState"];
+        assert_eq!(rt["pollLastSeq"], json!("10"));
+        assert_eq!(rt["pollRecentTurns"], json!(big_turns));
+        assert!(rt.get("failedAccounts").is_none());
+        assert_clean_seat_bounds(&raw_seat_bound_payloads(&w));
+    }
+
+    #[derive(Clone, Copy)]
+    enum ParityLayout {
+        LegacyOnTrail,
+        SplitLocal,
+    }
+
+    fn holder_pairs(items: &[(&str, &str)]) -> SeatHolder {
+        use telar_core::protocol::NonEmptyString;
+        items
+            .iter()
+            .map(|(k, v)| {
+                (
+                    NonEmptyString::new(*k).unwrap(),
+                    NonEmptyString::new(*v).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn write_split_runtime_state(w: &World, big_turns: &str) {
+        use std::collections::BTreeMap;
+        let seats_dir = w.xdg[2].join("telar/acme/seats");
+        fs::create_dir_all(&seats_dir).unwrap();
+        let state = SeatRunnerState {
+            runtime_state: BTreeMap::from([
+                (String::from("pollLastSeq"), String::from("5")),
+                (String::from("pollRecentTurns"), big_turns.to_owned()),
+                (String::from("failedAccounts"), String::from("acct-old")),
+            ]),
+            ..SeatRunnerState::default()
+        };
+        fs::write(
+            seats_dir.join("s-000002.json"),
+            serde_json::to_string_pretty(&state).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn open_granted_store(dir: &Path) -> SqliteTrailStore {
+        use telar_powers::files::FilesPower;
+        fs::create_dir_all(dir).unwrap();
+        let kind = PowerKind::Files {
+            root: dir.to_str().unwrap().to_owned(),
+        };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        let db = FilesPower::from_grant(grant)
+            .unwrap()
+            .open_sqlite("trail.sqlite")
+            .unwrap();
+        SqliteTrailStore::open_granted(db).unwrap()
+    }
+
+    fn parity_holders(
+        w: &World,
+        layout: ParityLayout,
+        big_turns: &str,
+    ) -> (SeatHolder, SeatHolder) {
+        match layout {
+            ParityLayout::LegacyOnTrail => (
+                holder_pairs(&[("runner", "manual"), ("pollLastSeq", "1")]),
+                holder_pairs(&[
+                    ("runner", "fake"),
+                    ("ref", "thread-legacy"),
+                    ("thread", "thread-legacy"),
+                    ("rotations", "3"),
+                    ("pollLastSeq", "5"),
+                    ("pollRecentTurns", big_turns),
+                    ("failedAccounts", "acct-old"),
+                ]),
+            ),
+            ParityLayout::SplitLocal => {
+                write_split_runtime_state(w, big_turns);
+                (
+                    holder_pairs(&[("runner", "manual")]),
+                    holder_pairs(&[
+                        ("runner", "fake"),
+                        ("ref", "thread-legacy"),
+                        ("thread", "thread-legacy"),
+                        ("rotations", "3"),
+                    ]),
+                )
+            }
+        }
+    }
+
+    fn seed_parity_trail(w: &World, layout: ParityLayout, big_turns: &str) {
+        use telar_core::case::{Engine, OpenCaseRequest};
+        use telar_core::protocol::{
+            DataMap, ExactJson, InstallationSpec, ProtocolName, RoleName, ValidatorRegistry,
+        };
+        use telar_core::seat::SeatKey;
+        use telar_core::world::NoEvaluators;
+
+        let spec_json = r#"{"format":"telar.spec/1","name":"acme","schemas":{"d":{"kind":"struct","fields":{"title":{"schema":{"kind":"string","nonEmpty":true}}}},"empty":{"kind":"struct","fields":{}}},"classes":{"ops":{"authorizedRoles":["owner","worker"],"requires":[],"admitsImpossible":false}},"roles":{"owner":{"view":"all"},"worker":{"view":"all"}},"checks":{},"actions":{},"messages":{},"root":"work","protocols":{"manual":{"states":["open","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"close","from":"open","to":"done","needs":[{"kind":"answer","roles":["owner"],"shape":"empty"}],"then":[]}]},"work":{"states":["open","mid","done"],"start":"open","final":["done"],"data":"d","children":[],"steps":[{"name":"first","from":"open","to":"mid","needs":[{"kind":"answer","roles":["worker"],"shape":"empty"}],"then":[]},{"name":"second","from":"mid","to":"done","needs":[{"kind":"answer","roles":["worker"],"shape":"empty"}],"then":[]}]}},"roster":{"seating":{},"bindings":{"owner":{"by":"all"},"worker":{"by":"case"}},"caps":{},"grants":{"acme":{"read":true,"roots":[{"root":"workspaces"}],"files":[{"root":"workspaces"}]}}}}"#;
+        let trail_dir = w.xdg[1].join("telar/acme");
+        let mut eng = Engine::new(
+            InstallationSpec::from_json(spec_json).unwrap(),
+            open_granted_store(&trail_dir),
+            ManualClock::new(TimestampMs::new(1_767_225_600_000)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
+        )
+        .unwrap();
+        let open = |e: &mut Engine<SqliteTrailStore, ManualClock>, proto: &str, title: &str| {
+            let data =
+                DataMap::from([(String::from("title"), ExactJson::String(title.to_owned()))]);
+            e.open_case_with(OpenCaseRequest {
+                protocol: ProtocolName::new(proto).unwrap(),
+                parent: None,
+                for_role: None,
+                scope: None,
+                data,
+            })
+            .unwrap()
+            .case_id
+        };
+        open(&mut eng, "manual", "ManualCase");
+        let c2 = open(&mut eng, "work", "WorkerCase");
+        let s1 = eng
+            .bind_seat(RoleName::new("owner").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+        let s2 = eng
+            .bind_seat(
+                RoleName::new("worker").unwrap(),
+                SeatKey::Case { case_id: c2 },
+            )
+            .unwrap()
+            .seat_id;
+        let (h1, h2) = parity_holders(w, layout, big_turns);
+        eng.hold_seat(&s1, h1, None).unwrap();
+        eng.hold_seat(&s2, h2, None).unwrap();
+    }
+
+    fn normalize_status_json(mut doc: Value) -> Value {
+        for section in ["yourTurn", "running", "stuck", "waiting"] {
+            let Some(items) = doc.get_mut(section).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for slot in items
+                .iter_mut()
+                .filter_map(|item| item.as_object_mut()?.get_mut("ageMs"))
+            {
+                *slot = json!(0);
+            }
+        }
+        if let Some(instances) = doc.get_mut("instances").and_then(Value::as_array_mut) {
+            for inst in instances.iter_mut().filter_map(Value::as_object_mut) {
+                inst.remove("disk");
+            }
+        }
+        doc
+    }
+
+    fn normalize_case_json(mut doc: Value) -> Value {
+        let Some(times) = doc.get_mut("time").and_then(Value::as_array_mut) else {
+            return doc;
+        };
+        for obj in times.iter_mut().filter_map(Value::as_object_mut) {
+            obj.insert(String::from("durationMs"), json!(0));
+        }
+        doc
+    }
+
+    fn run_json(w: &World, seat: Option<&str>, args: &[&str]) -> Value {
+        let mut cmd = w.telar();
+        if let Some(s) = seat {
+            cmd.env("TELAR_SEAT", s);
+        }
+        let out = cmd.args(args).assert().code(0);
+        serde_json::from_slice(&out.get_output().stdout).unwrap()
+    }
+
+    fn assert_legacy_post_upgrade_migration(legacy: &World, big_turns: &str) {
+        let ws = legacy.xdg[2].join("telar/acme/roots/workspaces");
+        fs::create_dir_all(&ws).unwrap();
+        write_ws_json(
+            &ws,
+            "poll.json",
+            &json!({"ref":"thread-legacy","state":"working","holder":{"pollLastSeq":"6"}}),
+        );
+        legacy.host_once();
+        let seen: Vec<String> = fs::read_to_string(ws.join("seen.log"))
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        let first_poll = parse_seen_line(&seen, 0, "poll:");
+        assert_eq!(
+            (&first_poll["pollLastSeq"], &first_poll["pollRecentTurns"]),
+            (&json!("5"), &json!(big_turns))
+        );
+        let rt = &legacy.seat_state("s-000002")["runtimeState"];
+        assert_eq!(
+            (
+                &rt["pollLastSeq"],
+                &rt["pollRecentTurns"],
+                &rt["failedAccounts"]
+            ),
+            (&json!("6"), &json!(big_turns), &json!("acct-old"))
+        );
+        let latest_raw = raw_seat_bound_payloads(legacy).pop().unwrap();
+        assert!(latest_raw.len() < 1024 && !latest_raw.contains("pollRecentTurns"));
+        legacy.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn legacy_seat_bound_with_poll_keys_replays_and_preserves_view_parity() {
+        let cfg = r#"name:"acme",seating:{runner:"acme/runner/state/1",roles:{owner:{manual:true},worker:{manual:false}}}"#;
+        let legacy = init_read_state_world("legacy-seat-bound-parity-old", cfg);
+        let split = init_read_state_world("legacy-seat-bound-parity-new", cfg);
+        let big_turns = "m".repeat(10_240);
+        seed_parity_trail(&legacy, ParityLayout::LegacyOnTrail, &big_turns);
+        seed_parity_trail(&split, ParityLayout::SplitLocal, &big_turns);
+
+        assert!(raw_seat_bound_payloads(&legacy).last().unwrap().len() > 10_000);
+        assert_clean_seat_bounds(&raw_seat_bound_payloads(&split));
+        for w in [&legacy, &split] {
+            let out = w.telar().arg("replay").assert().code(0);
+            assert!(
+                String::from_utf8(out.get_output().stdout.clone())
+                    .unwrap()
+                    .starts_with("REPLAY_OK acme")
+            );
+        }
+
+        let status = normalize_status_json(run_json(&legacy, None, &["status", "--json"]));
+        assert_eq!(
+            status,
+            normalize_status_json(run_json(&split, None, &["status", "--json"]))
+        );
+        assert_eq!(
+            (
+                &status["yourTurn"][0]["case"],
+                &status["running"][0]["case"],
+                &status["instances"][0]["rotatedSeats"][0]["rotations"]
+            ),
+            (&json!("c-000001"), &json!("c-000002"), &json!(3))
+        );
+        for seat in ["acme/s-000001", "acme/s-000002"] {
+            assert_eq!(
+                run_json(&legacy, Some(seat), &["show", "--json"]),
+                run_json(&split, Some(seat), &["show", "--json"])
+            );
+        }
+        for cid in ["c-000001", "c-000002"] {
+            assert_eq!(
+                normalize_case_json(run_json(&legacy, None, &["case", cid, "--json"])),
+                normalize_case_json(run_json(&split, None, &["case", cid, "--json"]))
+            );
+        }
+        assert_legacy_post_upgrade_migration(&legacy, &big_turns);
+    }
+
+    fn max_identity_report(id_val: &str) -> Value {
+        let rep = |c: &str| c.repeat(128);
+        json!({
+            "ref": rep("f"),
+            "state": "working",
+            "identity": {"env": "FAKE_THREAD", "value": id_val},
+            "holder": {
+                "runner": rep("r"),
+                "provider": rep("p"),
+                "model": rep("m"),
+                "effort": rep("e"),
+                "account": rep("a"),
+                "runtime": rep("u"),
+                "thread": rep("t"),
+                "rotations": "1"
+            }
+        })
+    }
+
+    #[test]
+    fn seat_bound_payload_enforces_1024_byte_budget_on_full_encoded_fact() {
+        let w = init_read_state_world(
+            "seat-bound-full-fact-1024-budget",
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Budget"}}],seating:{runner:"acme/runner/state/1",roles:{owner:{manual:true},worker:{manual:false}}}"#,
+        );
+        let ws = w.xdg[2].join("telar/acme/roots/workspaces");
+        fs::create_dir_all(&ws).unwrap();
+        let full = max_identity_report(&"i".repeat(128));
+        write_ws_json(&ws, "wake.json", &full);
+        w.host_once();
+
+        let payloads_1 = raw_seat_bound_payloads(&w);
+        assert_clean_seat_bounds(&payloads_1);
+        let count_after_wake = payloads_1.len();
+
+        write_ws_json(&ws, "poll.json", &full);
+        w.host_once();
+        assert_eq!(raw_seat_bound_payloads(&w).len(), count_after_wake);
+
+        let seen: Vec<String> = fs::read_to_string(ws.join("seen.log"))
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        let poll_seen = parse_seen_line(&seen, 1, "poll:");
+        assert_eq!(poll_seen["account"], json!("a".repeat(128)));
+        assert_eq!(poll_seen["effort"], json!("e".repeat(128)));
+        assert_eq!(poll_seen["runner"], json!("r".repeat(128)));
+
+        let impossible = json!({"ref": "f".repeat(128), "state": "working", "identity": {"env": "FAKE_THREAD", "value": "v".repeat(950)}});
+        write_ws_json(&ws, "poll.json", &impossible);
+        let stderr = w.host_once_stderr();
+        assert!(stderr.contains("INVALID_RUNNER_OUTPUT"), "{stderr}");
+        assert_clean_seat_bounds(&raw_seat_bound_payloads(&w));
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn legacy_seat_bound_interrupted_first_poll_preserves_cursor_before_commit() {
+        let cfg = r#"name:"acme",seating:{runner:"acme/runner/state/1",roles:{owner:{manual:true},worker:{manual:false}}}"#;
+        let w = init_read_state_world("legacy-interrupted-first-poll", cfg);
+        let big_turns = "k".repeat(10_240);
+        seed_parity_trail(&w, ParityLayout::LegacyOnTrail, &big_turns);
+        let ws = w.xdg[2].join("telar/acme/roots/workspaces");
+        fs::create_dir_all(&ws).unwrap();
+        write_ws_json(
+            &ws,
+            "poll.json",
+            &json!({"ref":"thread-legacy","state":"working","holder":{"pollLastSeq":"6"}}),
+        );
+
+        let seats_dir = w.xdg[2].join("telar/acme/seats");
+        fs::create_dir_all(&seats_dir).unwrap();
+        fs::set_permissions(&seats_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let blocked_state = w.telar().args(["host", "--once"]).assert();
+        fs::set_permissions(&seats_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        blocked_state.failure();
+        assert!(!seats_dir.join("s-000002.json").exists());
+        assert!(
+            raw_seat_bound_payloads(&w)
+                .last()
+                .unwrap()
+                .contains("pollLastSeq")
+        );
+
+        let db = rusqlite::Connection::open(w.xdg[1].join("telar/acme/trail.sqlite")).unwrap();
+        db.execute_batch("CREATE TRIGGER block_drop BEFORE INSERT ON facts BEGIN SELECT RAISE(ABORT, 'interrupted'); END;")
+            .unwrap();
+        w.telar().args(["host", "--once"]).assert().failure();
+        db.execute_batch("DROP TRIGGER block_drop;").unwrap();
+
+        let pre_commit = &w.seat_state("s-000002")["runtimeState"];
+        assert_eq!(pre_commit["pollLastSeq"], json!("5"));
+        assert_eq!(pre_commit["pollRecentTurns"], json!(big_turns));
+        assert_eq!(pre_commit["failedAccounts"], json!("acct-old"));
+
+        w.host_once();
+        let after = &w.seat_state("s-000002")["runtimeState"];
+        assert_eq!(after["pollLastSeq"], json!("6"));
+        assert_eq!(after["pollRecentTurns"], json!(big_turns));
+        let latest = raw_seat_bound_payloads(&w).pop().unwrap();
+        assert!(latest.len() < 1024 && !latest.contains("pollLastSeq"));
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    fn write_stuck_turn_without_thread(w: &World, seat: &str, case: &str) {
+        use telar_std::host::{StuckReason, TurnPhase, TurnRecord};
+        let turns_dir = w.xdg[2].join("telar/acme/turns");
+        fs::create_dir_all(&turns_dir).unwrap();
+        let rec = TurnRecord {
+            seat: seat.to_owned(),
+            thread: String::new(),
+            digest: String::from("d-1"),
+            told_turn: String::from("turn:1"),
+            phase: TurnPhase::Stuck,
+            cases: vec![case.to_owned()],
+            debt_digests: Vec::new(),
+            standing_only: false,
+            standing_digests: Vec::new(),
+            reason: Some(StuckReason::EndedIdleWithoutActing),
+            notified_episode: None,
+            started_at_ms: None,
+        };
+        fs::write(
+            turns_dir.join(format!("{seat}.json")),
+            serde_json::to_string_pretty(&rec).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn seed_long_thread_world(w: &World, layout: ParityLayout, long_thread: &str) {
+        use telar_core::case::Engine;
+        use telar_core::protocol::ValidatorRegistry;
+        use telar_core::seat::SeatId;
+        use telar_core::world::NoEvaluators;
+
+        let big_turns = "q".repeat(10_240);
+        seed_parity_trail(w, layout, &big_turns);
+        match layout {
+            ParityLayout::LegacyOnTrail => {
+                let mut eng = Engine::open_existing(
+                    open_granted_store(&w.xdg[1].join("telar/acme")),
+                    ManualClock::new(TimestampMs::new(1_767_225_600_000)),
+                    ValidatorRegistry::new(),
+                    (Box::new(NoEvaluators), |_| Ok(None)),
+                )
+                .unwrap();
+                let sid = SeatId::new("s-000002").unwrap();
+                let holder = holder_pairs(&[
+                    ("runner", "fake"),
+                    ("ref", "thread-legacy"),
+                    ("thread", long_thread),
+                    ("rotations", "3"),
+                ]);
+                eng.hold_seat(&sid, holder, None).unwrap();
+            }
+            ParityLayout::SplitLocal => {
+                let ws = w.xdg[2].join("telar/acme/roots/workspaces");
+                fs::create_dir_all(&ws).unwrap();
+                write_ws_json(
+                    &ws,
+                    "poll.json",
+                    &json!({"ref":"thread-legacy","state":"working","holder":{"thread":long_thread}}),
+                );
+                w.host_once();
+                let latest = raw_seat_bound_payloads(w).pop().unwrap();
+                assert!(latest.len() < 1024 && !latest.contains(long_thread));
+                assert_eq!(
+                    w.seat_state("s-000002")["runtimeState"]["thread"],
+                    json!(long_thread)
+                );
+            }
+        }
+        write_stuck_turn_without_thread(w, "s-000002", "c-000002");
+    }
+
+    #[test]
+    fn legacy_long_thread_id_preserves_case_and_status_parity() {
+        let cfg = r#"name:"acme",seating:{runner:"acme/runner/state/1",roles:{owner:{manual:true},worker:{manual:false}}}"#;
+        let legacy = init_read_state_world("legacy-long-thread-old", cfg);
+        let split = init_read_state_world("legacy-long-thread-new", cfg);
+        let long_thread = "x".repeat(129);
+        seed_long_thread_world(&legacy, ParityLayout::LegacyOnTrail, &long_thread);
+        seed_long_thread_world(&split, ParityLayout::SplitLocal, &long_thread);
+
+        let mut legacy_case =
+            normalize_case_json(run_json(&legacy, None, &["case", "c-000002", "--json"]));
+        let mut split_case =
+            normalize_case_json(run_json(&split, None, &["case", "c-000002", "--json"]));
+        assert_eq!(legacy_case["status"]["kind"], json!("stuck"));
+        assert_eq!(legacy_case["status"]["thread"], json!(long_thread));
+        assert_eq!(legacy_case["status"], split_case["status"]);
+        for c in [&mut legacy_case, &mut split_case] {
+            c.as_object_mut().unwrap().remove("spec");
+        }
+        assert_eq!(legacy_case, split_case);
+
+        let mut legacy_status =
+            normalize_status_json(run_json(&legacy, None, &["status", "--json"]));
+        let mut split_status = normalize_status_json(run_json(&split, None, &["status", "--json"]));
+        for s in [&mut legacy_status, &mut split_status] {
+            let inst = s["instances"][0].as_object_mut().unwrap();
+            inst.insert(String::from("lastPassAt"), Value::Null);
+            for k in ["lastPassAgeMs", "telarVersion", "cliVersion"] {
+                inst.remove(k);
+            }
+        }
+        assert_eq!(legacy_status, split_status);
+        assert_eq!(
+            run_json(&legacy, Some("acme/s-000002"), &["show", "--json"]),
+            run_json(&split, Some("acme/s-000002"), &["show", "--json"])
+        );
+    }
+
+    fn tight_identity(len: usize) -> Value {
+        json!({"env": "FAKE_THREAD", "value": "i".repeat(len)})
+    }
+
+    fn seen_lines(ws: &Path) -> Vec<String> {
+        fs::read_to_string(ws.join("seen.log"))
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn seat_bound_spilled_rotations_preserved_in_status_and_read_seats() {
+        let cfg = r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Rot"}}],seating:{runner:"acme/runner/state/1",roles:{owner:{manual:true},worker:{manual:false}}}"#;
+        let w = init_read_state_world("seat-bound-spilled-rotations", cfg);
+        let ws = w.xdg[2].join("telar/acme/roots/workspaces");
+        fs::create_dir_all(&ws).unwrap();
+        let max_rot = u64::MAX.to_string();
+        let ref_val = "f".repeat(128);
+        write_ws_json(
+            &ws,
+            "wake.json",
+            &json!({
+                "ref": ref_val,
+                "state": "working",
+                "holder": {"rotations": max_rot},
+                "identity": tight_identity(740),
+            }),
+        );
+        w.host_once();
+        let latest = raw_seat_bound_payloads(&w).pop().unwrap();
+        assert!(
+            latest.len() < 1024 && !latest.contains("rotations"),
+            "{latest}"
+        );
+        assert_eq!(
+            w.seat_state("s-000001")["runtimeState"]["rotations"],
+            json!(max_rot)
+        );
+        let status = run_json(&w, None, &["status", "--json"]);
+        assert_eq!(
+            status["instances"][0]["rotatedSeats"],
+            json!([{"role": "worker", "case": "c-000001", "rotations": u64::MAX}])
+        );
+        write_ws_json(
+            &ws,
+            "poll.json",
+            &json!({"ref": ref_val, "state": "working"}),
+        );
+        w.host_once();
+        let seen = seen_lines(&ws);
+        assert_eq!(
+            parse_seen_line(&seen, 1, "poll:")["rotations"],
+            json!(max_rot)
+        );
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    fn verify_on_trail_refusal_spills_on_later_no_answer_report(w: &World, ws: &Path) {
+        let ref_val = "g".repeat(128);
+        write_ws_json(
+            ws,
+            "poll.json",
+            &json!({
+                "ref": ref_val,
+                "state": "working",
+                "identity": tight_identity(20),
+                "answers": [{"case": "c-000001", "payload": {"bad": true}}],
+            }),
+        );
+        w.host_once();
+        let on_trail = raw_seat_bound_payloads(w).pop().unwrap();
+        assert!(
+            on_trail.contains("relayRefused") && on_trail.len() < 1024,
+            "{on_trail}"
+        );
+        write_ws_json(
+            ws,
+            "poll.json",
+            &json!({"ref": ref_val, "state": "working", "identity": tight_identity(740)}),
+        );
+        w.host_once();
+        let spilled = raw_seat_bound_payloads(w).pop().unwrap();
+        assert!(
+            spilled.len() < 1024 && !spilled.contains("relayRefused"),
+            "{spilled}"
+        );
+        assert!(
+            w.seat_state("s-000001")["runtimeState"]["relayRefused"]
+                .as_str()
+                .is_some_and(|s| s.contains("c-000001:"))
+        );
+        w.host_once();
+        let lines = seen_lines(ws);
+        let seen = parse_seen_line(&lines, lines.len().saturating_sub(1), "poll:");
+        assert!(
+            seen["relayRefused"]
+                .as_str()
+                .is_some_and(|s| s.contains("c-000001:")),
+            "{seen}"
+        );
+    }
+
+    fn assert_blocked_by_readonly_seats(w: &World) {
+        let seats_dir = w.xdg[2].join("telar/acme/seats");
+        fs::set_permissions(&seats_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let blocked = w.telar().args(["host", "--once"]).assert();
+        fs::set_permissions(&seats_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        blocked.failure();
+    }
+
+    fn verify_spilled_refusal_omission_and_clear(w: &World, ws: &Path, ref_val: &str) {
+        let latest = raw_seat_bound_payloads(w).pop().unwrap();
+        assert!(
+            latest.len() < 1024 && !latest.contains("relayRefused"),
+            "{latest}"
+        );
+        let refused = w.seat_state("s-000001")["runtimeState"]["relayRefused"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(refused.contains("c-000001:"), "{refused}");
+        write_ws_json(
+            ws,
+            "poll.json",
+            &json!({"ref": ref_val, "state": "working"}),
+        );
+        w.host_once();
+        let lines = seen_lines(ws);
+        assert_eq!(
+            parse_seen_line(&lines, lines.len().saturating_sub(1), "poll:")["relayRefused"],
+            json!(refused)
+        );
+        assert_eq!(
+            w.seat_state("s-000001")["runtimeState"]["relayRefused"],
+            json!(refused)
+        );
+        write_ws_json(
+            ws,
+            "poll.json",
+            &json!({"ref": ref_val, "state": "working", "answers": [{"case": "c-000001", "payload": {}}]}),
+        );
+        w.host_once();
+        assert!(
+            w.seat_state("s-000001")["runtimeState"]
+                .get("relayRefused")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn seat_bound_spilled_relay_refused_preserved_on_omission_and_cleared_on_success() {
+        let cfg = r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Ref"}}],seating:{runner:"acme/runner/state/1",roles:{owner:{manual:true},worker:{manual:false}}}"#;
+        let w = init_read_state_world("seat-bound-spilled-relay-refused", cfg);
+        let ws = w.xdg[2].join("telar/acme/roots/workspaces");
+        fs::create_dir_all(&ws).unwrap();
+        let ref_val = "f".repeat(128);
+        write_ws_json(
+            &ws,
+            "wake.json",
+            &json!({"ref": ref_val, "state": "working", "identity": tight_identity(740)}),
+        );
+        w.host_once();
+        write_ws_json(
+            &ws,
+            "poll.json",
+            &json!({
+                "ref": ref_val,
+                "state": "working",
+                "answers": [{"case": "c-000001", "payload": {"bad": true}}],
+            }),
+        );
+        assert_blocked_by_readonly_seats(&w);
+        w.host_once();
+        verify_spilled_refusal_omission_and_clear(&w, &ws, &ref_val);
+        verify_on_trail_refusal_spills_on_later_no_answer_report(&w, &ws);
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    fn capture_pre_commit_spill_state(w: &World) -> Vec<u8> {
+        let db = rusqlite::Connection::open(w.xdg[1].join("telar/acme/trail.sqlite")).unwrap();
+        db.execute_batch("CREATE TRIGGER block_spill BEFORE INSERT ON facts BEGIN SELECT RAISE(ABORT, 'interrupted'); END;")
+            .unwrap();
+        w.telar().args(["host", "--once"]).assert().failure();
+        db.execute_batch("DROP TRIGGER block_spill;").unwrap();
+        let state_path = w.xdg[2].join("telar/acme/seats/s-000001.json");
+        let pre_commit_bytes = fs::read(&state_path).unwrap();
+        assert_eq!(
+            w.seat_state("s-000001")["runtimeState"]["account"],
+            json!("previous-account")
+        );
+        pre_commit_bytes
+    }
+
+    fn verify_spill_survives_stop_after_commit(
+        w: &World,
+        ws: &Path,
+        ref_val: &str,
+        pre_commit_bytes: Vec<u8>,
+    ) {
+        w.host_once();
+        let committed = raw_seat_bound_payloads(w).pop().unwrap();
+        assert!(
+            committed.len() < 1024 && !committed.contains("previous-account"),
+            "{committed}"
+        );
+        fs::write(
+            w.xdg[2].join("telar/acme/seats/s-000001.json"),
+            pre_commit_bytes,
+        )
+        .unwrap();
+        write_ws_json(
+            ws,
+            "poll.json",
+            &json!({"ref": ref_val, "state": "working"}),
+        );
+        w.host_once();
+        let lines = seen_lines(ws);
+        let seen = parse_seen_line(&lines, lines.len().saturating_sub(1), "poll:");
+        assert_eq!(seen["account"], json!("previous-account"));
+        assert_eq!(
+            w.seat_state("s-000001")["runtimeState"]["account"],
+            json!("previous-account")
+        );
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn seat_bound_interrupted_budget_spill_preserves_existing_holder_after_commit() {
+        let cfg = r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Spill"}}],seating:{runner:"acme/runner/state/1",roles:{owner:{manual:true},worker:{manual:false}}}"#;
+        let w = init_read_state_world("seat-bound-interrupted-spill", cfg);
+        let ws = w.xdg[2].join("telar/acme/roots/workspaces");
+        fs::create_dir_all(&ws).unwrap();
+        write_ws_json(
+            &ws,
+            "wake.json",
+            &json!({"ref": "thread-1", "state": "working", "holder": {"account": "previous-account"}}),
+        );
+        w.host_once();
+        assert!(
+            raw_seat_bound_payloads(&w)
+                .last()
+                .unwrap()
+                .contains("previous-account")
+        );
+        assert!(w.seat_state("s-000001").get("runtimeState").is_none());
+        let ref_val = "f".repeat(128);
+        write_ws_json(
+            &ws,
+            "poll.json",
+            &json!({"ref": ref_val, "state": "working", "identity": tight_identity(740)}),
+        );
+        assert_blocked_by_readonly_seats(&w);
+        assert!(
+            raw_seat_bound_payloads(&w)
+                .last()
+                .unwrap()
+                .contains("previous-account")
+        );
+        let pre_commit_bytes = capture_pre_commit_spill_state(&w);
+        verify_spill_survives_stop_after_commit(&w, &ws, &ref_val, pre_commit_bytes);
     }
 }

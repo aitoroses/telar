@@ -84,6 +84,10 @@ impl OpenedTrail {
         Ok(())
     }
 
+    pub(super) fn rollback(&self) {
+        drop(self.engine.store().handle().rollback_write());
+    }
+
     fn persist_checkpoint_if_needed(&self) {
         let Some(home) = &self.checkpoint_home else {
             return;
@@ -447,7 +451,7 @@ pub(super) fn cmd_answer<O: Write, E: Write>(
     };
     let seat_id = match context.seat() {
         Some(addr) => SeatId::new(&addr.seat).map_err(|e| format!("INVALID_SEAT: {e}")),
-        None => resolve_manual_seat_for_answer(&opened.engine, &home.name, &args.target),
+        None => resolve_manual_seat_for_answer(&home, &opened.engine, &args.target),
     };
     let result = seat_id.and_then(|seat| execute_seat_answer(args, &seat, &mut opened));
     close_plugins(&opened.plugins, streams.err)?;

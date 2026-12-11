@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::case::{Engine, EngineError};
 use telar_core::protocol::{CaseId, DataMap, NonEmptyString, parse_exact_json, sha256_bytes_hex};
-use telar_core::seat::{SeatHolder, SeatId, SeatIdentity, SeatKey};
-use telar_core::trail::{Entry, TrailStore, Work, WorkEvidence};
+use telar_core::seat::{SeatHolder, SeatId, SeatIdentity, SeatKey, SeatRecord};
+use telar_core::trail::{Entry, Fact, TrailStore, Work, WorkEvidence};
 use telar_core::world::Clock;
 
 pub const MAX_RUNNER_BACKOFF_MS: i64 = 300_000;
@@ -321,10 +321,23 @@ pub struct RelayRefusal {
     pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SpillDelta {
+    pub spilled: BTreeMap<String, String>,
+    pub cleared: Vec<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct RecordedReport {
     pub entries: Vec<Entry>,
     pub refused: Vec<RelayRefusal>,
+    pub delta: SpillDelta,
+}
+
+#[derive(Debug, Default)]
+pub struct HeldRef {
+    pub entries: Vec<Entry>,
+    pub spilled: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -342,10 +355,73 @@ pub struct SeatRunnerState {
     pub last_reply: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub in_flight_cases: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runtime_state: BTreeMap<String, String>,
 }
 
 impl SeatRunnerState {
+    pub fn merge_holder(&mut self, holder: &BTreeMap<String, String>) {
+        self.merge_holder_with_delta(holder, &SpillDelta::default());
+    }
+
+    pub fn merge_holder_with_delta(
+        &mut self,
+        holder: &BTreeMap<String, String>,
+        delta: &SpillDelta,
+    ) {
+        let parts = partition_holder(holder);
+        for key in parts.trail.keys() {
+            if !delta.spilled.contains_key(key) {
+                self.runtime_state.remove(key);
+            }
+        }
+        for key in &delta.cleared {
+            if !delta.spilled.contains_key(key) {
+                self.runtime_state.remove(key);
+            }
+        }
+        for (key, value) in parts.runtime {
+            if value.is_empty() {
+                self.runtime_state.remove(&key);
+            } else {
+                self.runtime_state.insert(key, value);
+            }
+        }
+        for (key, value) in &delta.spilled {
+            if !value.is_empty() {
+                self.runtime_state.insert(key.clone(), value.clone());
+            }
+        }
+    }
+
+    pub fn seed_legacy_runtime(&mut self, seat_holder: &SeatHolder) {
+        for (key, value) in seat_holder {
+            if !is_retained_trail_entry(key.as_str(), value.as_str()) {
+                self.runtime_state
+                    .entry(key.as_str().to_owned())
+                    .or_insert_with(|| value.as_str().to_owned());
+            }
+        }
+    }
+
+    pub fn seed_displaced_runtime(
+        &mut self,
+        seat_holder: &SeatHolder,
+        spilled: &BTreeMap<String, String>,
+    ) {
+        self.seed_legacy_runtime(seat_holder);
+        for (key, value) in spilled {
+            if !value.is_empty() {
+                self.runtime_state.insert(key.clone(), value.clone());
+            }
+        }
+    }
+
     pub fn apply_wake(&mut self, report: &RunnerReport) {
+        self.apply_wake_with_delta(report, &SpillDelta::default());
+    }
+
+    pub fn apply_wake_with_delta(&mut self, report: &RunnerReport, delta: &SpillDelta) {
         if report.state == RunnerState::Idle {
             self.completed_turns = self.completed_turns.saturating_add(1);
         }
@@ -355,10 +431,20 @@ impl SeatRunnerState {
         self.last_state = report.state;
         self.lost_ref = None;
         self.last_reply = cap_last_reply(report.last_reply.clone());
+        self.merge_holder_with_delta(&report.holder, delta);
     }
 
     pub fn apply_wake_for_cases(&mut self, report: &RunnerReport, cases: Vec<String>) {
-        self.apply_wake(report);
+        self.apply_wake_for_cases_with_delta(report, cases, &SpillDelta::default());
+    }
+
+    pub fn apply_wake_for_cases_with_delta(
+        &mut self,
+        report: &RunnerReport,
+        cases: Vec<String>,
+        delta: &SpillDelta,
+    ) {
+        self.apply_wake_with_delta(report, delta);
         self.in_flight_cases = if report.state == RunnerState::Working {
             cases
         } else {
@@ -367,12 +453,17 @@ impl SeatRunnerState {
     }
 
     pub fn apply_poll(&mut self, report: &RunnerReport) -> bool {
+        self.apply_poll_with_delta(report, &SpillDelta::default())
+    }
+
+    pub fn apply_poll_with_delta(&mut self, report: &RunnerReport, delta: &SpillDelta) -> bool {
         if let Some(reply) = cap_last_reply(report.last_reply.clone()) {
             self.last_reply = Some(reply);
         }
         if report.state != RunnerState::Working {
             self.in_flight_cases.clear();
         }
+        self.merge_holder_with_delta(&report.holder, delta);
         if report.state == RunnerState::Ended {
             self.last_state = RunnerState::Ended;
             return true;
@@ -391,19 +482,100 @@ impl SeatRunnerState {
     }
 }
 
+pub const TRAIL_HOLDER_KEYS: &[&str] = &[
+    "runner",
+    "ref",
+    "provider",
+    "model",
+    "effort",
+    "account",
+    "runtime",
+    "thread",
+    "rotations",
+];
+pub const TRAIL_HOLDER_VALUE_MAX_BYTES: usize = 128;
+pub const MAX_SEAT_BOUND_PAYLOAD_BYTES: usize = 1023;
+
+const SPILL_ORDER: &[&str] = &[
+    "relayRefused",
+    "account",
+    "effort",
+    "runtime",
+    "provider",
+    "model",
+    "thread",
+    "rotations",
+    "runner",
+];
+
 const RUNNER_REF_KEY: &str = "ref";
 const RELAY_REFUSED_KEY: &str = "relayRefused";
 const ROTATIONS_KEY: &str = "rotations";
+
+#[must_use]
+pub fn is_trail_holder_key(key: &str) -> bool {
+    TRAIL_HOLDER_KEYS.contains(&key)
+}
+
+fn is_trail_holder_entry(key: &str, value: &str) -> bool {
+    is_trail_holder_key(key) && !value.is_empty() && value.len() <= TRAIL_HOLDER_VALUE_MAX_BYTES
+}
+
+fn is_retained_trail_key(key: &str) -> bool {
+    key == RUNNER_REF_KEY || key == RELAY_REFUSED_KEY || is_trail_holder_key(key)
+}
+
+fn is_retained_trail_entry(key: &str, value: &str) -> bool {
+    key == RUNNER_REF_KEY || key == RELAY_REFUSED_KEY || is_trail_holder_entry(key, value)
+}
+
+#[must_use]
+pub fn merge_seat_holder(
+    trail_holder: &SeatHolder,
+    runtime_state: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut merged: BTreeMap<String, String> = trail_holder
+        .iter()
+        .map(|(k, v)| (k.as_str().to_owned(), v.as_str().to_owned()))
+        .collect();
+    for (k, v) in runtime_state {
+        if !v.is_empty() && (!is_retained_trail_key(k) || !merged.contains_key(k)) {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    merged
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PartitionedHolder {
+    pub trail: BTreeMap<String, String>,
+    pub runtime: BTreeMap<String, String>,
+}
+
+#[must_use]
+pub fn partition_holder(holder: &BTreeMap<String, String>) -> PartitionedHolder {
+    let mut parts = PartitionedHolder::default();
+    for (key, value) in holder {
+        if key.is_empty() {
+            continue;
+        }
+        if is_trail_holder_entry(key, value) {
+            parts.trail.insert(key.clone(), value.clone());
+        } else {
+            parts.runtime.insert(key.clone(), value.clone());
+        }
+    }
+    parts
+}
 
 fn parse_rotations(value: &str) -> Option<u64> {
     value.parse::<u64>().ok().filter(|n| n.to_string() == value)
 }
 
 #[must_use]
-pub fn holder_rotations(holder: &SeatHolder) -> Option<u64> {
-    let key = NonEmptyString::new(ROTATIONS_KEY).ok()?;
+pub fn holder_rotations(holder: &BTreeMap<String, String>) -> Option<u64> {
     holder
-        .get(&key)
+        .get(ROTATIONS_KEY)
         .and_then(|value| parse_rotations(value.as_str()))
 }
 
@@ -420,22 +592,126 @@ pub fn recorded_ref<S: TrailStore, C: Clock>(
         .map(|value| value.as_str().to_owned())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FittedTrailSeat {
+    pub holder: SeatHolder,
+    pub identity: Option<SeatIdentity>,
+    pub delta: SpillDelta,
+}
+
+fn encoded_seat_bound_len(
+    seat: &SeatRecord,
+    holder: &SeatHolder,
+    identity: Option<&SeatIdentity>,
+) -> usize {
+    Fact::SeatBound {
+        seat_id: seat.id().clone(),
+        role: seat.role().clone(),
+        binding: seat.binding().clone(),
+        labels: seat.labels().clone(),
+        holder: holder.clone(),
+        identity: identity.cloned(),
+    }
+    .to_payload_exact()
+    .to_json_string()
+    .len()
+}
+
+fn fit_holder_to_budget(
+    seat: &SeatRecord,
+    mut holder: SeatHolder,
+    identity: Option<SeatIdentity>,
+) -> Result<FittedTrailSeat, String> {
+    let mut spilled = BTreeMap::new();
+    let mut size = encoded_seat_bound_len(seat, &holder, identity.as_ref());
+    for key in SPILL_ORDER {
+        if size <= MAX_SEAT_BOUND_PAYLOAD_BYTES {
+            break;
+        }
+        let Ok(k) = NonEmptyString::new(*key) else {
+            continue;
+        };
+        let Some(val) = holder.remove(&k) else {
+            continue;
+        };
+        spilled.insert((*key).to_owned(), val.as_str().to_owned());
+        size = encoded_seat_bound_len(seat, &holder, identity.as_ref());
+    }
+    if size > MAX_SEAT_BOUND_PAYLOAD_BYTES {
+        return Err(format!(
+            "seat-bound payload ({size} bytes) exceeds {MAX_SEAT_BOUND_PAYLOAD_BYTES} bytes"
+        ));
+    }
+    Ok(FittedTrailSeat {
+        holder,
+        identity,
+        delta: SpillDelta {
+            spilled,
+            cleared: Vec::new(),
+        },
+    })
+}
+
+pub fn fit_trail_seat(
+    seat: &SeatRecord,
+    report: &RunnerReport,
+    relay_refused: Option<&str>,
+) -> Result<FittedTrailSeat, String> {
+    let holder = next_trail_holder(seat.holder(), report, relay_refused);
+    let identity = report.identity.clone().or_else(|| seat.identity().cloned());
+    let mut fitted = fit_holder_to_budget(seat, holder, identity)?;
+    if relay_refused.is_some() && !fitted.delta.spilled.contains_key(RELAY_REFUSED_KEY) {
+        fitted.delta.cleared.push(String::from(RELAY_REFUSED_KEY));
+    }
+    Ok(fitted)
+}
+
 pub fn hold_ref<S: TrailStore, C: Clock>(
     engine: &mut Engine<S, C>,
     seat_id: &SeatId,
     runner_ref: Option<&str>,
-) -> Result<Vec<Entry>, EngineError> {
-    let seat = engine.seats().get(seat_id);
-    let mut holder = seat.map_or_default(|seat| seat.holder().clone());
-    let identity = seat.and_then(|seat| seat.identity().cloned());
+) -> Result<HeldRef, EngineError> {
+    let Some(seat) = engine.seats().get(seat_id) else {
+        return Err(EngineError::UnknownSeat {
+            seat_id: seat_id.as_str().to_owned(),
+        });
+    };
+    let mut holder: SeatHolder = seat
+        .holder()
+        .iter()
+        .filter(|(k, v)| is_retained_trail_entry(k.as_str(), v.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let identity = seat.identity().cloned();
     let Ok(key) = NonEmptyString::new(RUNNER_REF_KEY) else {
-        return Ok(Vec::new());
+        return Ok(HeldRef::default());
     };
     match runner_ref.and_then(|r| NonEmptyString::new(r).ok()) {
         Some(value) => holder.insert(key, value),
         None => holder.remove(&key),
     };
-    engine.hold_seat(seat_id, holder, identity)
+    let fitted = fit_holder_to_budget(seat, holder, identity)
+        .map_err(|reason| EngineError::InvalidSeatBinding { reason })?;
+    let entries = engine.hold_seat(seat_id, fitted.holder, fitted.identity)?;
+    Ok(HeldRef {
+        entries,
+        spilled: fitted.delta.spilled,
+    })
+}
+
+#[must_use]
+pub fn report_changes_trail_seat<S: TrailStore, C: Clock>(
+    engine: &Engine<S, C>,
+    seat_id: &SeatId,
+    report: &RunnerReport,
+) -> bool {
+    let Some(seat) = engine.seats().get(seat_id) else {
+        return true;
+    };
+    let Ok(fitted) = fit_trail_seat(seat, report, None) else {
+        return true;
+    };
+    seat.holder() != &fitted.holder || seat.identity() != fitted.identity.as_ref()
 }
 
 pub fn record_report<S: TrailStore, C: Clock>(
@@ -443,6 +719,10 @@ pub fn record_report<S: TrailStore, C: Clock>(
     seat_id: &SeatId,
     report: &RunnerReport,
 ) -> Result<RecordedReport, EngineError> {
+    if let Some(seat) = engine.seats().get(seat_id) {
+        fit_trail_seat(seat, report, None)
+            .map_err(|reason| EngineError::InvalidSeatBinding { reason })?;
+    }
     let mut recorded = RecordedReport::default();
     for answer in &report.answers {
         match relay_answer(engine, seat_id, answer) {
@@ -469,9 +749,9 @@ pub fn record_report<S: TrailStore, C: Clock>(
             .collect::<Vec<_>>()
             .join(" ")
     });
-    recorded
-        .entries
-        .extend(hold_reported(engine, seat_id, report, refused.as_deref())?);
+    let held = hold_reported(engine, seat_id, report, refused.as_deref())?;
+    recorded.entries.extend(held.entries);
+    recorded.delta = held.delta;
     for work in &report.work {
         let mut sanitized = work.clone();
         sanitized.cases.retain(|cid| engine.snapshot(cid).is_some());
@@ -499,20 +779,26 @@ fn relay_answer<S: TrailStore, C: Clock>(
         .map_err(SeatAnswerError::admission)
 }
 
-fn hold_reported<S: TrailStore, C: Clock>(
-    engine: &mut Engine<S, C>,
-    seat_id: &SeatId,
+fn next_trail_holder(
+    current: &SeatHolder,
     report: &RunnerReport,
     relay_refused: Option<&str>,
-) -> Result<Vec<Entry>, EngineError> {
-    let seat = engine.seats().get(seat_id);
-    let mut holder = seat.map_or_default(|seat| seat.holder().clone());
-    let identity = report
-        .identity
-        .clone()
-        .or_else(|| seat.and_then(|seat| seat.identity().cloned()));
-    let reported = report
-        .holder
+) -> SeatHolder {
+    let mut holder: SeatHolder = current
+        .iter()
+        .filter(|(k, v)| is_retained_trail_entry(k.as_str(), v.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let parts = partition_holder(&report.holder);
+    for key in parts.runtime.keys() {
+        if is_trail_holder_key(key)
+            && let Ok(k) = NonEmptyString::new(key)
+        {
+            holder.remove(&k);
+        }
+    }
+    let reported = parts
+        .trail
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .chain([(RUNNER_REF_KEY, report.runner_ref.as_str())]);
@@ -527,7 +813,32 @@ fn hold_reported<S: TrailStore, C: Clock>(
             Err(_) => holder.remove(&key),
         };
     }
-    engine.hold_seat(seat_id, holder, identity)
+    holder
+}
+
+struct HeldReport {
+    entries: Vec<Entry>,
+    delta: SpillDelta,
+}
+
+fn hold_reported<S: TrailStore, C: Clock>(
+    engine: &mut Engine<S, C>,
+    seat_id: &SeatId,
+    report: &RunnerReport,
+    relay_refused: Option<&str>,
+) -> Result<HeldReport, EngineError> {
+    let Some(seat) = engine.seats().get(seat_id) else {
+        return Err(EngineError::UnknownSeat {
+            seat_id: seat_id.as_str().to_owned(),
+        });
+    };
+    let fitted = fit_trail_seat(seat, report, relay_refused)
+        .map_err(|reason| EngineError::InvalidSeatBinding { reason })?;
+    let entries = engine.hold_seat(seat_id, fitted.holder, fitted.identity)?;
+    Ok(HeldReport {
+        entries,
+        delta: fitted.delta,
+    })
 }
 
 fn check_holder(holder: &BTreeMap<String, String>) -> Result<(), String> {

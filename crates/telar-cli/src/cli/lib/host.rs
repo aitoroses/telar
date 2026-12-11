@@ -22,7 +22,7 @@ use super::installation::{CONFIG, LOCK, read_module_in, verify_locked_imports};
 use super::observers::observe_in_installation;
 use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::InstallationWorld;
-use super::seat_identity::{is_manual_holder, manual_holder};
+use super::seat_identity::{is_manual_seat, manual_holder};
 use super::show::{ended_seat_ids, uncovered_debts};
 use super::sources::{SourceReports, poll_sources};
 use super::watch::WatchEnv;
@@ -399,7 +399,7 @@ fn prepare_pass_state(
     bind_unseated_debts(opened, config, home, err)?;
     opened.commit()?;
     reconcile_gate_stuck_notices(config, home, (opened, err), &faults)?;
-    let seats = collect_active_seat_info(&opened.engine, config);
+    let seats = collect_active_seat_info(home, &opened.engine, config);
     Ok(seats)
 }
 
@@ -640,7 +640,11 @@ fn seat_dedup_key(role: &RoleName, binding: &SeatKey, labels: &SeatLabels) -> St
     format!("{role}|{bind}|{}", lbls.join(","))
 }
 
-fn collect_active_seat_info(engine: &TrailEngine, config: &HostConfig) -> Vec<ActiveSeatInfo> {
+fn collect_active_seat_info(
+    home: &InstallationHome,
+    engine: &TrailEngine,
+    config: &HostConfig,
+) -> Vec<ActiveSeatInfo> {
     let ended: BTreeSet<SeatId> = ended_seat_ids(engine).into_iter().collect();
     let mut out = Vec::new();
     for (seat_id, record) in engine.seats() {
@@ -648,7 +652,7 @@ fn collect_active_seat_info(engine: &TrailEngine, config: &HostConfig) -> Vec<Ac
             || !engine.seat_matches_binding(seat_id)
             || ended.contains(seat_id)
             || is_manual_role(config, record.role().as_str())
-            || is_manual_holder(record.holder())
+            || is_manual_seat(home, seat_id.as_str(), record.holder())
         {
             continue;
         }

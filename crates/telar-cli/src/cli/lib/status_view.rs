@@ -13,7 +13,7 @@ use super::home::{
 use super::installation::locked_hashes;
 use super::plugins::InstallationSource;
 use super::refusal::cli_refusal;
-use super::seat_identity::is_manual_holder;
+use super::seat_identity::{is_manual_seat, merged_seat_holder};
 use super::show::{
     StuckDetail, append_missing_note, stranded_map_with_detail, transient_retry_note,
     waiting_check_note,
@@ -796,6 +796,7 @@ fn inspect_engine(
     let mut stranded = stranded_map(engine, &faults);
     merge_active_gate_notices(engine, home, &mut stranded);
     let maps = StatusCaseMaps {
+        home,
         turns: &turns,
         replies: &replies,
         stranded: &stranded,
@@ -803,7 +804,7 @@ fn inspect_engine(
         transient: &transient,
         runner_errors: &runner_err_map,
     };
-    let cases = collect_cases(engine, &home.name, &maps);
+    let cases = collect_cases(home, engine, &maps);
     let has_waiting_work = cases
         .iter()
         .any(|c| !matches!(c.kind, StatusCaseKind::Idle))
@@ -818,7 +819,7 @@ fn inspect_engine(
         seat_key_errors: build_seat_key_error_docs(&seat_err_map),
         runner_errors: build_runner_error_docs(&active_ids, &runner_err_map),
         pinned: build_pinned_docs(engine, &pins),
-        rotated_seats: build_rotated_docs(engine),
+        rotated_seats: build_rotated_docs(home, engine),
         has_waiting_work,
     })
 }
@@ -905,6 +906,7 @@ fn stranded_map(engine: &TrailEngine, faults: &GateFaultMap) -> BTreeMap<CaseId,
 }
 
 struct StatusCaseMaps<'a> {
+    home: &'a InstallationHome,
     turns: &'a BTreeMap<String, TurnRecord>,
     replies: &'a BTreeMap<String, String>,
     stranded: &'a BTreeMap<CaseId, String>,
@@ -914,11 +916,12 @@ struct StatusCaseMaps<'a> {
 }
 
 fn collect_cases(
+    home: &InstallationHome,
     engine: &TrailEngine,
-    instance: &str,
     maps: &StatusCaseMaps<'_>,
 ) -> Vec<StatusCaseInput> {
-    let manual_roles = collect_manual_roles(engine);
+    let instance = home.name.as_str();
+    let manual_roles = collect_manual_roles(home, engine);
     let mut out = Vec::new();
     for (cid, snap) in engine.snapshots() {
         if snap.phase() != CasePhase::Open {
@@ -1019,7 +1022,7 @@ fn classify_for_status(
         | CaseStatus::Stuck { .. } => None,
     };
     let kind = match status {
-        CaseStatus::YourTurn(a) => your_turn_case_kind(engine, cid, &a.roles),
+        CaseStatus::YourTurn(a) => your_turn_case_kind(maps.home, engine, cid, &a.roles),
         CaseStatus::Running(a) => StatusCaseKind::Running {
             roles: a.roles.iter().map(|r| r.as_str().to_owned()).collect(),
         },
@@ -1092,12 +1095,14 @@ pub(super) fn seat_covers_case(engine: &TrailEngine, sid: &SeatId, cid: &CaseId)
             .any(|m| &m.case_id == cid && m.is_actionable_unread())
 }
 
-fn collect_manual_roles(engine: &TrailEngine) -> BTreeSet<RoleName> {
+fn collect_manual_roles(home: &InstallationHome, engine: &TrailEngine) -> BTreeSet<RoleName> {
     engine
         .seats()
-        .values()
-        .filter(|rec| rec.as_active().is_some() && is_manual_holder(rec.holder()))
-        .map(|rec| rec.role().clone())
+        .iter()
+        .filter(|(id, rec)| {
+            rec.as_active().is_some() && is_manual_seat(home, id.as_str(), rec.holder())
+        })
+        .map(|(_, rec)| rec.role().clone())
         .collect()
 }
 
@@ -1236,13 +1241,14 @@ fn build_pinned_docs(engine: &TrailEngine, pins: &super::home::CasePins) -> Vec<
         .collect()
 }
 
-fn build_rotated_docs(engine: &TrailEngine) -> Vec<StatusRotatedDoc> {
+fn build_rotated_docs(home: &InstallationHome, engine: &TrailEngine) -> Vec<StatusRotatedDoc> {
     engine
         .seats()
-        .values()
-        .filter(|rec| rec.as_active().is_some())
-        .filter_map(|rec| {
-            let rotations = holder_rotations(rec.holder())?;
+        .iter()
+        .filter(|(_, rec)| rec.as_active().is_some())
+        .filter_map(|(id, rec)| {
+            let holder = merged_seat_holder(Some(home), id.as_str(), rec.holder());
+            let rotations = holder_rotations(&holder)?;
             Some(StatusRotatedDoc {
                 role: rec.role().as_str().to_owned(),
                 case: seat_case_id(rec),
