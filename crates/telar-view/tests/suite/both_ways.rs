@@ -26,7 +26,8 @@ mod tests {
         CaseDoc, CaseStatusDoc, CasesDoc, CasesScope, ColumnRole, CostDoc, Link, ScalarColumnRole,
         ShowBriefFieldDoc, ShowDoc, ShowOptionalStepDoc, ShowWaitingDoc, StateTime, StatusCheckDoc,
         StatusCheckErrorDoc, StatusDoc, StatusErrorDoc, StatusPinnedDoc, StatusRotatedDoc,
-        StatusSeatKeyErrorDoc, StatusUnobservableDoc, StoryDoc, ViewArgMeta, ViewDoc, ViewMeta,
+        StatusRunnerErrorDoc, StatusSeatKeyErrorDoc, StatusUnobservableDoc, StoryDoc, ViewArgMeta,
+        ViewDoc, ViewMeta,
     };
     use telar_view::layout::{Layout, Toggle};
     use telar_view::render::{
@@ -2887,6 +2888,18 @@ mod tests {
         ]
     }
 
+    fn sample_runner_errors(now: TimestampMs) -> Vec<StatusRunnerErrorDoc> {
+        vec![StatusRunnerErrorDoc {
+            role: String::from("worker"),
+            operation: String::from("poll"),
+            code: String::from("RUNNER_ERROR"),
+            message: String::from("runner unreachable"),
+            consecutive_failures: 3,
+            since_ms: now.as_i64().saturating_sub(120_000),
+            next_retry_at_ms: now.as_i64().saturating_add(20_000),
+        }]
+    }
+
     fn sample_status_instance(now: TimestampMs) -> StatusInstanceInput {
         StatusInstanceInput {
             name: String::from("telar"),
@@ -2922,6 +2935,7 @@ mod tests {
                 message: String::from("missing field"),
                 fix: String::from("set field"),
             }],
+            runner_errors: sample_runner_errors(now),
             pinned: vec![StatusPinnedDoc {
                 case: String::from("c-000005"),
                 protocol: String::from("outcome"),
@@ -3884,6 +3898,7 @@ mod tests {
                 unobservable: Vec::new(),
                 check_errors: Vec::new(),
                 seat_key_errors: Vec::new(),
+                runner_errors: Vec::new(),
                 pinned: Vec::new(),
                 rotated_seats: Vec::new(),
                 checks: None,

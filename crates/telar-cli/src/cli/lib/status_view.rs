@@ -6,8 +6,9 @@ use super::context::{Context, authorize_cross_instance};
 use super::draft::{TrailMode, close_plugins, open_trail_from};
 use super::home::{
     CliEnv, ErrorRecord, GateFaultMap, HostLastError, InstallationHome, LastPassRecord, PauseState,
-    RegisteredEntry, RegisteredInstance, SEAT_KEY_ERRORS, awaited_check_key, combine_gate_faults,
-    seat_key_error_key, transient_gate_errors,
+    RUNNER_FAILURE_STUCK_PASSES, RegisteredEntry, RegisteredInstance, RunnerErrorRecord,
+    SEAT_KEY_ERRORS, awaited_check_key, combine_gate_faults, seat_key_error_key,
+    transient_gate_errors,
 };
 use super::installation::locked_hashes;
 use super::plugins::InstallationSource;
@@ -39,7 +40,7 @@ use telar_view::build::{
 };
 use telar_view::doc::{
     StatusCheckDoc, StatusCheckErrorDoc, StatusDoc, StatusErrorDoc, StatusPinnedDoc,
-    StatusRotatedDoc, StatusSeatKeyErrorDoc, StatusUnobservableDoc,
+    StatusRotatedDoc, StatusRunnerErrorDoc, StatusSeatKeyErrorDoc, StatusUnobservableDoc,
 };
 use telar_view::render;
 
@@ -103,6 +104,7 @@ struct TrailInspect {
     unobservable: Vec<StatusUnobservableDoc>,
     check_errors: Vec<StatusCheckErrorDoc>,
     seat_key_errors: Vec<StatusSeatKeyErrorDoc>,
+    runner_errors: Vec<StatusRunnerErrorDoc>,
     pinned: Vec<StatusPinnedDoc>,
     rotated_seats: Vec<StatusRotatedDoc>,
     has_waiting_work: bool,
@@ -375,6 +377,7 @@ fn inspect_invalid(
         unobservable: Vec::new(),
         check_errors: Vec::new(),
         seat_key_errors: Vec::new(),
+        runner_errors: Vec::new(),
         pinned: Vec::new(),
         rotated_seats: Vec::new(),
         checks,
@@ -423,6 +426,7 @@ fn inspect_instance(
         unobservable: data.unobservable,
         check_errors: data.check_errors,
         seat_key_errors: data.seat_key_errors,
+        runner_errors: data.runner_errors,
         pinned: data.pinned,
         rotated_seats: data.rotated_seats,
         checks,
@@ -440,6 +444,11 @@ fn build_instance_checks(
         .cases
         .iter()
         .filter(|c| matches!(c.kind, StatusCaseKind::Stuck { .. }))
+        .count();
+    let failing_runners = data
+        .runner_errors
+        .iter()
+        .filter(|e| e.consecutive_failures >= RUNNER_FAILURE_STUCK_PASSES)
         .count();
     vec![
         StatusCheckDoc {
@@ -463,6 +472,11 @@ fn build_instance_checks(
             detail: (!data.unobservable.is_empty())
                 .then(|| format!("{} unobservable", data.unobservable.len())),
         },
+        StatusCheckDoc {
+            name: String::from("runner"),
+            ok: failing_runners == 0,
+            detail: (failing_runners > 0).then(|| format!("{failing_runners} failing")),
+        },
     ]
 }
 
@@ -473,6 +487,7 @@ const fn empty_trail_inspect() -> TrailInspect {
         unobservable: Vec::new(),
         check_errors: Vec::new(),
         seat_key_errors: Vec::new(),
+        runner_errors: Vec::new(),
         pinned: Vec::new(),
         rotated_seats: Vec::new(),
         has_waiting_work: false,
@@ -585,6 +600,7 @@ fn inspect_engine(
     let unobs_map = home.read_unobservable(err);
     let pins = home.read_case_pins(err);
     let check_err_map = home.read_check_errors(err);
+    let runner_err_map = home.read_runner_errors(err);
     let seat_err_map: BTreeMap<String, ErrorRecord> = home
         .read_state_map(SEAT_KEY_ERRORS)
         .map_err(|msg| status_err("STATE_ERROR", msg))?;
@@ -605,7 +621,7 @@ fn inspect_engine(
     let cases = collect_cases(
         engine,
         &home.name,
-        (&turns, &replies, &stranded, &transient),
+        (&turns, &replies, &stranded, &transient, &runner_err_map),
     );
     let has_waiting_work = cases
         .iter()
@@ -619,6 +635,7 @@ fn inspect_engine(
         unobservable: build_unobservable_docs(engine, &unobs_map),
         check_errors: build_check_error_docs(engine, &check_err_map),
         seat_key_errors: build_seat_key_error_docs(&seat_err_map),
+        runner_errors: build_runner_error_docs(&active_ids, &runner_err_map),
         pinned: build_pinned_docs(engine, &pins),
         rotated_seats: build_rotated_docs(engine),
         has_waiting_work,
@@ -702,12 +719,13 @@ type CaseMaps<'a> = (
     &'a BTreeMap<String, String>,
     &'a BTreeMap<CaseId, String>,
     &'a BTreeMap<String, ErrorRecord>,
+    &'a BTreeMap<String, RunnerErrorRecord>,
 );
 
 fn collect_cases(
     engine: &TrailEngine,
     instance: &str,
-    (turns, replies, stranded, transient): CaseMaps<'_>,
+    (turns, replies, stranded, transient, runner_errors): CaseMaps<'_>,
 ) -> Vec<StatusCaseInput> {
     let manual_roles = collect_manual_roles(engine);
     let mut out = Vec::new();
@@ -725,7 +743,14 @@ fn collect_cases(
             engine,
             &cid,
             &progress,
-            (&manual_roles, turns, replies, stranded, transient),
+            (
+                &manual_roles,
+                turns,
+                replies,
+                stranded,
+                transient,
+                runner_errors,
+            ),
         );
         let (title, _) = case_title_with_spec(engine.spec_for_case(&cid), &snap);
         out.push(StatusCaseInput {
@@ -756,13 +781,46 @@ type ClassifyCtx<'a> = (
     &'a BTreeMap<String, String>,
     &'a BTreeMap<CaseId, String>,
     &'a BTreeMap<String, ErrorRecord>,
+    &'a BTreeMap<String, RunnerErrorRecord>,
 );
+
+fn find_runner_failed_status(
+    engine: &TrailEngine,
+    cid: &CaseId,
+    progress: &CaseProgress,
+    runner_errors: &BTreeMap<String, RunnerErrorRecord>,
+    replies: &BTreeMap<String, String>,
+) -> Option<StatusCaseKind> {
+    let CaseProgress::Actionable { roles, .. } = progress else {
+        return None;
+    };
+    for (sid, rec) in engine.seats() {
+        if rec.as_active().is_none()
+            || !roles.contains(rec.role())
+            || !seat_covers_case(engine, sid, cid)
+        {
+            continue;
+        }
+        if let Some(err) = runner_errors.get(sid.as_str()).filter(|e| e.is_stuck()) {
+            return Some(StatusCaseKind::Stuck {
+                role: Some(rec.role().as_str().to_owned()),
+                reason: format!(
+                    "runner failed ({}): {}; inspect host.log or telar case <id>",
+                    err.operation.as_str(),
+                    status_runner_error_code(&err.code)
+                ),
+                last_reply: replies.get(sid.as_str()).cloned(),
+            });
+        }
+    }
+    None
+}
 
 fn classify_for_status(
     engine: &TrailEngine,
     cid: &CaseId,
     progress: &CaseProgress,
-    (manual_roles, turns, replies, stranded, transient): ClassifyCtx<'_>,
+    (manual_roles, turns, replies, stranded, transient, runner_errors): ClassifyCtx<'_>,
 ) -> (StatusCaseKind, Option<TimestampMs>) {
     if let Some(why) = stranded.get(cid) {
         return (
@@ -773,6 +831,9 @@ fn classify_for_status(
             },
             None,
         );
+    }
+    if let Some(stuck) = find_runner_failed_status(engine, cid, progress, runner_errors, replies) {
+        return (stuck, None);
     }
     let seats = case_seat_statuses(engine, cid, turns, replies);
     let status = classify_case_status(progress, |role| manual_roles.contains(role), &seats);
@@ -801,7 +862,7 @@ fn classify_for_status(
             ..
         } => StatusCaseKind::Stuck {
             role: Some(role.as_str().to_owned()),
-            reason: reason.summary(),
+            reason: status_stuck_reason(&reason),
             last_reply,
         },
     };
@@ -921,6 +982,62 @@ fn build_seat_key_error_docs(errors: &BTreeMap<String, ErrorRecord>) -> Vec<Stat
                 message: err.message.clone(),
                 fix: err.fix.clone(),
             })
+        })
+        .collect()
+}
+
+fn status_stuck_reason(reason: &StuckReason) -> String {
+    match reason {
+        StuckReason::WakeFailed(_) => {
+            String::from("wake failed (inspect host.log or telar case <id>)")
+        }
+        StuckReason::RunnerFailed { operation, .. } => {
+            format!("runner failed ({operation}): inspect host.log or telar case <id>")
+        }
+        StuckReason::EndedIdleWithoutActing | StuckReason::GateBroken { .. } => reason.summary(),
+    }
+}
+
+fn status_runner_error_code(code: &str) -> &'static str {
+    match code {
+        "HANDLER_ERROR" => "HANDLER_ERROR",
+        "INVALID_RUNNER_OUTPUT" => "INVALID_RUNNER_OUTPUT",
+        "RUNNER_NOT_FOUND" => "RUNNER_NOT_FOUND",
+        "GRANT_REFUSED" => "GRANT_REFUSED",
+        "FILES_ERROR" => "FILES_ERROR",
+        "SECRET_NOT_GRANTED" => "SECRET_NOT_GRANTED",
+        "SECRET_NOT_FOUND" => "SECRET_NOT_FOUND",
+        "SECRET_ERROR" => "SECRET_ERROR",
+        "GITHUB_AUTH_MISSING" => "GITHUB_AUTH_MISSING",
+        "INVALID_NETWORK_REQUEST" => "INVALID_NETWORK_REQUEST",
+        "NETWORK_ERROR" => "NETWORK_ERROR",
+        "PROCESS_ERROR" => "PROCESS_ERROR",
+        "INVALID_INPUT" => "INVALID_INPUT",
+        "INVALID_SEATING" => "INVALID_SEATING",
+        "INVALID_RUNNER" => "INVALID_RUNNER",
+        "UNKNOWN_RUNNER" => "UNKNOWN_RUNNER",
+        _ => "RUNNER_ERROR",
+    }
+}
+
+fn build_runner_error_docs(
+    active_ids: &BTreeSet<String>,
+    errors: &BTreeMap<String, RunnerErrorRecord>,
+) -> Vec<StatusRunnerErrorDoc> {
+    errors
+        .iter()
+        .filter(|(seat, rec)| active_ids.contains(*seat) && rec.is_stuck())
+        .map(|(_, rec)| StatusRunnerErrorDoc {
+            role: rec.role.clone(),
+            operation: rec.operation.as_str().to_owned(),
+            code: status_runner_error_code(&rec.code).to_owned(),
+            message: format!(
+                "runner {} failed; inspect host.log or telar case <id>",
+                rec.operation.as_str()
+            ),
+            consecutive_failures: rec.consecutive_failures,
+            since_ms: rec.first_failed_at_ms,
+            next_retry_at_ms: rec.next_retry_at_ms,
         })
         .collect()
 }

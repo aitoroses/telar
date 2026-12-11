@@ -15,9 +15,10 @@ pub use self::process::{
     ProcessFailure, ProcessRequest, ProcessRun, WorldProcess, WorldRoots, grant_refused,
 };
 pub use self::runner::{
-    LAST_REPLY_MAX_CHARS, RecordedReport, RelayRefusal, RelayedAnswer, RunnerReport, RunnerState,
-    SeatRef, SeatRunnerState, cap_last_reply, format_utc_iso, hold_ref, holder_rotations,
-    parse_runner_report, record_report, recorded_ref,
+    LAST_REPLY_MAX_CHARS, MAX_RUNNER_BACKOFF_MS, NormalizedRunnerFailure, RecordedReport,
+    RelayRefusal, RelayedAnswer, RunnerOp, RunnerReport, RunnerState, SeatRef, SeatRunnerState,
+    cap_last_reply, format_utc_iso, hold_ref, holder_rotations, normalize_runner_failure,
+    parse_runner_report, record_report, recorded_ref, runner_backoff_ms,
 };
 pub use self::seat::{
     SeatAddress, SeatCli, TELAR_SEAT_ENV, start_prompt, stuck_notice_rendered, turn_prompt,
@@ -27,7 +28,8 @@ pub use self::turn::{
     ActionableRoles, CaseSeatStatus, CaseStatus, SeatWork, StuckNotice, StuckNoticeToken,
     StuckReason, StuckTarget, ThreadSnapshot, ThreadStatus, Turn, TurnOutcome, TurnPhase,
     TurnRecord, WakeFailure, WakeKind, classify_case_status, decide_turn, initial_turn_record,
-    initial_wake_kind, record_turn_wake_failure, resolve_stuck_role, short_digest,
+    initial_wake_kind, record_turn_wake_failure, resolve_stuck_role, runner_failure_episode,
+    short_digest,
 };
 
 use thiserror::Error;

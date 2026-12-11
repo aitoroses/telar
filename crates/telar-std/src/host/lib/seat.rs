@@ -117,7 +117,9 @@ pub fn stuck_notice_rendered(notice: &StuckNotice) -> String {
                 notice.reason.summary()
             )
         }
-        StuckReason::EndedIdleWithoutActing | StuckReason::WakeFailed(_) => format!(
+        StuckReason::EndedIdleWithoutActing
+        | StuckReason::WakeFailed(_)
+        | StuckReason::RunnerFailed { .. } => format!(
             "telar stuck notice: case {cases} ({} on {}) is stuck: {}.",
             notice.role,
             notice.seat,

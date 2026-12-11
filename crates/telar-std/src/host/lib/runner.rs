@@ -3,10 +3,129 @@ use super::answer::{SeatAnswerError, admit_as_seat};
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::BTreeMap;
 use telar_core::case::{Engine, EngineError};
-use telar_core::protocol::{DataMap, NonEmptyString, parse_exact_json};
+use telar_core::protocol::{DataMap, NonEmptyString, parse_exact_json, sha256_bytes_hex};
 use telar_core::seat::{SeatHolder, SeatId, SeatIdentity, SeatKey};
 use telar_core::trail::{Entry, TrailStore, Work, WorkEvidence};
 use telar_core::world::Clock;
+
+pub const MAX_RUNNER_BACKOFF_MS: i64 = 300_000;
+const MAX_RUNNER_BACKOFF_U64: u64 = 300_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RunnerOp {
+    Wake,
+    Poll,
+    End,
+}
+
+impl RunnerOp {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Wake => "wake",
+            Self::Poll => "poll",
+            Self::End => "end",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedRunnerFailure {
+    pub code: String,
+    pub message: String,
+    pub fingerprint: String,
+}
+
+#[must_use]
+pub fn runner_backoff_ms(consecutive_failures: u32, poll_interval_ms: u64) -> i64 {
+    if consecutive_failures == 0 || poll_interval_ms == 0 {
+        return 0;
+    }
+    let shift = consecutive_failures.saturating_sub(1);
+    let delay = 1_u64
+        .checked_shl(shift)
+        .map_or(MAX_RUNNER_BACKOFF_U64, |factor| {
+            poll_interval_ms.saturating_mul(factor)
+        })
+        .min(MAX_RUNNER_BACKOFF_U64);
+    i64::try_from(delay).unwrap_or(MAX_RUNNER_BACKOFF_MS)
+}
+
+#[must_use]
+pub fn normalize_runner_failure(op: RunnerOp, raw_err: &str) -> NormalizedRunnerFailure {
+    let (code, body) = extract_runner_error_parts(raw_err);
+    let head = body.split_once("; ran:").map_or(body.as_str(), |(h, _)| h);
+    let collapsed = head.split_whitespace().collect::<Vec<_>>().join(" ");
+    let prefix = format!("runner:{}: ", op.as_str());
+    let stripped = collapsed.strip_prefix(&prefix).unwrap_or(&collapsed).trim();
+    let message = if stripped.is_empty() {
+        code.clone()
+    } else {
+        stripped.to_owned()
+    };
+    let norm = message
+        .split_whitespace()
+        .map(replace_duration_word)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let fingerprint = sha256_bytes_hex(format!("{}|{code}|{norm}", op.as_str()).as_bytes());
+    NormalizedRunnerFailure {
+        code,
+        message,
+        fingerprint,
+    }
+}
+
+fn is_error_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= 40
+        && code
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn extract_runner_error_parts(raw_err: &str) -> (String, String) {
+    let trimmed = raw_err.trim();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let (Some(code), Some(msg)) = (
+            val.get("code").and_then(serde_json::Value::as_str),
+            val.get("message").and_then(serde_json::Value::as_str),
+        )
+        && is_error_code(code)
+    {
+        return (code.to_owned(), msg.to_owned());
+    }
+    if let Some((code, rest)) = trimmed.split_once(": ")
+        && is_error_code(code)
+    {
+        return (code.to_owned(), rest.to_owned());
+    }
+    (String::from("RUNNER_ERROR"), trimmed.to_owned())
+}
+
+fn replace_duration_word(word: &str) -> String {
+    let core = word
+        .trim_start_matches(['(', '[', '{', '\'', '"'])
+        .trim_end_matches([')', ']', '}', ',', '.', ';', ':', '\'', '"']);
+    if !is_duration_token(core) {
+        return word.to_owned();
+    }
+    word.replacen(core, "<dur>", 1)
+}
+
+fn is_duration_token(token: &str) -> bool {
+    let Some(num) = ["ms", "us", "µs", "ns", "s"]
+        .iter()
+        .find_map(|unit| token.strip_suffix(unit))
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let mut parts = num.split('.');
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    parts.next().is_some_and(digits) && parts.next().is_none_or(digits) && parts.next().is_none()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

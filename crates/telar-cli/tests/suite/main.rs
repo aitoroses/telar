@@ -49,3 +49,48 @@ mod trail_schema;
 mod upgrade_cli;
 mod wait_withdraw_cli;
 mod watch_links_completion;
+
+#[test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "exact root test names required by proofChecks"
+)]
+fn runner_backoff_skips_attempts_inside_window() {
+    host_runners::tests::run_runner_backoff_skips_attempts_inside_window();
+}
+
+#[test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "exact root test names required by proofChecks"
+)]
+fn runner_failure_surfaces_once_as_stuck_notice() {
+    host_runners::tests::run_runner_failure_surfaces_once_as_stuck_notice();
+}
+
+#[test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "exact root test names required by proofChecks"
+)]
+fn runner_failure_in_status_and_check() {
+    host_runners::tests::run_runner_failure_in_status_and_check();
+}
+
+#[test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "exact root test names required by proofChecks"
+)]
+fn runner_success_clears_failure_state() {
+    host_runners::tests::run_runner_success_clears_failure_state();
+}
+
+#[test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "exact root test names required by proofChecks"
+)]
+fn retire_bypasses_runner_backoff() {
+    host_runners::tests::run_retire_bypasses_runner_backoff();
+}

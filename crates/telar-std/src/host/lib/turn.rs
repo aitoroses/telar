@@ -1,4 +1,4 @@
-use super::{HostStdError, RunnerState};
+use super::{HostStdError, RunnerOp, RunnerState, normalize_runner_failure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::case::{CaseProgress, MissingNeed, OpenDebt, UnreadCaseMessage};
@@ -141,6 +141,7 @@ pub enum StuckReason {
     EndedIdleWithoutActing,
     WakeFailed(String),
     GateBroken { check: String, detail: String },
+    RunnerFailed { operation: String, detail: String },
 }
 
 impl StuckReason {
@@ -150,6 +151,9 @@ impl StuckReason {
             Self::EndedIdleWithoutActing => String::from("ended idle without acting"),
             Self::WakeFailed(err) => format!("wake failed: {err}"),
             Self::GateBroken { check, detail } => format!("gate broken ({check}): {detail}"),
+            Self::RunnerFailed { operation, detail } => {
+                format!("runner failed ({operation}): {detail}")
+            }
         }
     }
 }
@@ -185,6 +189,16 @@ pub struct TurnRecord {
     pub notified_episode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<i64>,
+}
+
+impl TurnRecord {
+    #[must_use]
+    pub const fn is_wake_failure(&self) -> bool {
+        matches!(
+            (self.phase, &self.reason),
+            (TurnPhase::WakeFailed, _) | (TurnPhase::Stuck, Some(StuckReason::WakeFailed(_)))
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -471,6 +485,11 @@ pub struct WakeFailure {
     pub notice: Option<StuckNoticeToken>,
 }
 
+#[must_use]
+pub fn runner_failure_episode(seat: &str, fingerprint: &str) -> String {
+    format!("runner:{seat}:{}", short_digest(fingerprint))
+}
+
 pub fn record_turn_wake_failure(
     prev: Option<&TurnRecord>,
     work: &SeatWork,
@@ -480,18 +499,29 @@ pub fn record_turn_wake_failure(
 ) -> Result<WakeFailure, HostStdError> {
     let digest = work.digest()?;
     let reason = StuckReason::WakeFailed(error.to_owned());
-    let already_stuck = prev.is_some_and(|p| p.phase == TurnPhase::Stuck && p.digest == digest);
-    let repeated_failure = prev.is_some_and(|p| {
-        p.phase == TurnPhase::WakeFailed && p.digest == digest && p.reason.as_ref() == Some(&reason)
+    let fingerprint = normalize_runner_failure(RunnerOp::Wake, error).fingerprint;
+    let episode = runner_failure_episode(&work.seat, &fingerprint);
+    let same_error = prev.is_some_and(|p| {
+        p.digest == digest
+            && p.reason.as_ref().is_some_and(|prev_reason| {
+                matches!(
+                    prev_reason,
+                    StuckReason::WakeFailed(prev_err)
+                        if normalize_runner_failure(RunnerOp::Wake, prev_err).fingerprint
+                            == fingerprint
+                )
+            })
     });
+    let already_stuck = same_error && prev.is_some_and(|p| p.phase == TurnPhase::Stuck);
+    let repeated_failure = same_error && prev.is_some_and(|p| p.phase == TurnPhase::WakeFailed);
     let (phase, notice, notified_episode) = if already_stuck {
         (
             TurnPhase::Stuck,
             None,
-            prev.and_then(|p| p.notified_episode.clone()),
+            prev.and_then(|p| p.notified_episode.clone())
+                .or(Some(episode)),
         )
     } else if repeated_failure {
-        let episode = episode_id(&digest, &told_turn);
         let token = StuckNoticeToken {
             episode: episode.clone(),
             seat: work.seat.clone(),
@@ -623,7 +653,7 @@ fn decide_busy(
     thread: &ThreadSnapshot,
 ) -> Result<TurnOutcome, HostStdError> {
     if (!work.has_work() && prev.is_some_and(|p| p.phase != TurnPhase::Clear))
-        || prev.is_some_and(|p| p.phase == TurnPhase::WakeFailed)
+        || prev.is_some_and(TurnRecord::is_wake_failure)
     {
         let record = make_record(
             (work, Vec::new()),
@@ -674,8 +704,8 @@ fn decide_same_digest(
     now_ms: TimestampMs,
 ) -> TurnOutcome {
     match prior.phase {
-        TurnPhase::Stuck => TurnOutcome::NoOp,
-        TurnPhase::Clear | TurnPhase::WakeFailed => {
+        TurnPhase::Stuck if !prior.is_wake_failure() => TurnOutcome::NoOp,
+        TurnPhase::Clear | TurnPhase::WakeFailed | TurnPhase::Stuck => {
             let record = make_record(
                 (work, cases),
                 thread,

@@ -11,7 +11,11 @@ pub(crate) mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
+    use telar_cli::cli::{WatchEnv, host_once_with_clock};
     use telar_core::protocol::sha256_bytes_hex;
+    use telar_core::world::{Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
+    use telar_powers::clock::ClockPower;
+    use telar_powers::process::ExitCode;
     use telar_scratch::{Scratch, scratch};
 
     pub(crate) struct World {
@@ -659,6 +663,7 @@ pub(crate) mod tests {
         assert_eq!(w.seat_trail_ref("s-000002"), json!("thread-2"));
 
         fs::write(&w.mode, "working").unwrap();
+        expire_runner_backoff(&w, "s-000001");
         let stuck_stderr = w.host_once_stderr();
         assert!(
             stuck_stderr.contains("STUCK_NOTICE target=role:worker seat=s-000001"),
@@ -1862,5 +1867,736 @@ pub(crate) mod tests {
                 "{field}=null: {msg}"
             );
         }
+    }
+
+    fn expire_runner_backoff(w: &World, seat: &str) {
+        let path = w.xdg[2].join("telar/acme/runner-errors.json");
+        let mut map: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        map[seat]["nextRetryAtMs"] = json!(0);
+        fs::write(&path, serde_json::to_string_pretty(&map).unwrap()).unwrap();
+    }
+
+    fn watch_env(w: &World) -> WatchEnv {
+        WatchEnv {
+            cwd: w.dir.clone(),
+            xdg_config: w.xdg[0].clone(),
+            xdg_data: w.xdg[1].clone(),
+            xdg_state: w.xdg[2].clone(),
+            seat: None,
+        }
+    }
+
+    fn host_pass_at(w: &World, clock: &mut ManualClock, at_ms: i64) -> String {
+        clock.set(TimestampMs::new(at_ms));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = host_once_with_clock(watch_env(w), clock, &mut out, &mut err).unwrap();
+        assert_eq!(
+            code,
+            ExitCode::SUCCESS,
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&err)
+        );
+        String::from_utf8(err).unwrap()
+    }
+
+    fn write_backoff_agent(w: &World) -> PathBuf {
+        let bin = w.bin.join("backoff-agent");
+        let counter = w.dir.join("attempt-counter.txt");
+        let script = format!(
+            concat!(
+                "#!/bin/sh\nset -eu\nLOG='{}'\nMODE='{}'\nFAIL='{}'\nCNT='{}'\nEV='{}'\n",
+                "if [ \"$1\" = 'events' ]; then cat \"$EV\" 2>/dev/null || printf '[]\\n'; exit 0; fi\n",
+                "n=$(cat \"$CNT\" 2>/dev/null || printf '0')\nn=$((n + 1))\nprintf '%s' \"$n\" > \"$CNT\"\n",
+                "printf 'CALL op=%s arg=%s n=%s\\n' \"$1\" \"$2\" \"$n\" >> \"$LOG\"\n",
+                "if grep -qx \"$1:$2\" \"$FAIL\" 2>/dev/null; then\n",
+                "  printf 'connection refused for %s seat s-000001 after %sms; ran: backoff-agent %s 0.%ss\\n' \"$2\" \"$((n * 100))\" \"$1\" \"$n\" >&2\n",
+                "  exit 1\n",
+                "fi\n",
+                "custom=$(grep -m1 \"^$1:$2=\" \"$FAIL\" 2>/dev/null || true)\n",
+                "if [ -n \"$custom\" ]; then\n",
+                "  printf '%s\\n' \"${{custom#*=}}\" >&2\n",
+                "  exit 1\n",
+                "fi\n",
+                "case \"$1\" in\n",
+                "  wake-new) cat >/dev/null; printf '{{\"ref\":\"thread-%s\",\"state\":\"working\"}}\\n' \"${{2#s-00000}}\" ;;\n",
+                "  wake-resume) cat >/dev/null; printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\n",
+                "  poll) m=\"$(cat \"$MODE\" 2>/dev/null || printf 'working')\"; printf '{{\"ref\":\"%s\",\"state\":\"%s\"}}\\n' \"$2\" \"$m\" ;;\n",
+                "  end) printf 'END ref=%s seat=%s\\n' \"$2\" \"$3\" >> \"$LOG\" ;;\n",
+                "esac\n"
+            ),
+            w.log.display(),
+            w.mode.display(),
+            w.fail.display(),
+            counter.display(),
+            w.events.display()
+        );
+        write_exec(&bin, &script);
+        bin
+    }
+
+    const BACKOFF_INST: &str = concat!(
+        "import { RunnerError, answer, contract, defineClass, defineInstallation, defineRunner, defineSource, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "const w = role(\"worker\", { view: \"all\" });\n",
+        "const u = role(\"user\", { view: \"all\" });\n",
+        "const ops = defineClass(\"ops\", { authorized: [w, u] });\n",
+        "const empty = contract(\"empty\", {});\n",
+        "const work = protocol(\"work\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(w, empty)] })] });\n",
+        "interface Opts { readonly bin: string; }\n",
+        "const schema: StandardSchema<Opts> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => ({ value: raw as Opts }) } };\n",
+        "const text: StandardSchema<string> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => typeof raw === \"string\" ? { value: raw } : { issues: [{ message: \"str\" }] } } };\n",
+        "const fake = defineRunner({ id: \"acme/runner/fake/1\", options: schema,\n",
+        "  wake({ seat, prompt, ref, options }, p) {\n",
+        "    const args = ref ? [\"wake-resume\", ref] : [\"wake-new\", seat.seat];\n",
+        "    const out = p.process({ executable: options.bin, args, stdin: prompt });\n",
+        "    if (out.exitCode !== 0) {\n",
+        "      const msg = out.stderr.trim() || \"wake failed\";\n",
+        "      const eq = msg.indexOf(\"==\");\n",
+        "      if (eq > 0) throw new RunnerError(msg.slice(0, eq), msg.slice(eq + 2));\n",
+        "      throw new Error(msg);\n",
+        "    }\n",
+        "    const j = JSON.parse(out.stdout);\n",
+        "    return { ref: j.ref, state: j.state, holder: { runner: \"fake\", thread: j.ref } };\n  },\n",
+        "  poll({ ref, options }, p) {\n",
+        "    const out = p.process({ executable: options.bin, args: [\"poll\", ref] });\n",
+        "    if (out.exitCode !== 0) throw new Error(out.stderr.trim() || \"poll failed\");\n",
+        "    return JSON.parse(out.stdout);\n  },\n",
+        "  end({ seat, ref, options }, p) {\n",
+        "    const out = p.process({ executable: options.bin, args: [\"end\", ref, seat.seat] });\n",
+        "    if (out.exitCode !== 0) throw new Error(out.stderr.trim() || \"end failed\");\n  },\n});\n",
+        "const more = defineSource({ id: \"acme/source/more/1\", options: schema, event: { title: text },\n",
+        "  poll: ({ options }, p) => JSON.parse(p.process({ executable: options.bin, args: [\"events\", \"-\"] }).stdout) });\n",
+        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [fake], sources: [more],\n",
+        "  spec: ({ name, grants, bindings }: { readonly name: string; readonly grants?: Record<string, unknown>; readonly bindings?: Record<string, unknown> }) => installation({\n",
+        "    name, roles: [w, u], classes: [ops], root: work, protocols: [work],\n",
+        "    roster: { seating: {}, caps: {}, grants: (grants ?? {}) as never, ...(bindings ? { bindings: bindings as never } : {}) },\n",
+        "  }) });\nexport const { declare, call } = acme;\n",
+    );
+
+    fn init_backoff_world_with(tag: &str, poll_ms: u64, extra: &str) -> World {
+        let w = World::new(tag);
+        let bin = write_backoff_agent(&w);
+        fs::write(w.dir.join("installation.ts"), BACKOFF_INST).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let bin_str = serde_json::to_string(&bin.to_string_lossy().into_owned()).unwrap();
+        let cfg = format!(
+            "import {{ acme as installation }} from \"./installation.ts\";\nexport default installation.config({{ name: \"acme\", pollIntervalMs: {poll_ms}, {extra}grants: {{ acme: {{ process: [{{ executable: {bin_str}, argsPrefix: [] }}] }} }}, initialCases: [{{ kind: \"open\", protocol: \"work\", data: {{ title: \"Unreachable\" }} }}], sources: {{ more: {{ source: \"acme/source/more/1\", options: {{ bin: {bin_str} }}, opens: {{ protocol: \"work\", data: {{}} }} }} }}, seating: {{ runner: \"acme/runner/fake/1\", options: {{ bin: {bin_str} }}, roles: {{ worker: {{ manual: false }}, user: {{ manual: true }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), cfg).unwrap();
+        fs::write(&w.mode, "working").unwrap();
+        w
+    }
+
+    fn init_backoff_world(tag: &str, poll_ms: u64) -> World {
+        init_backoff_world_with(tag, poll_ms, "")
+    }
+
+    fn runner_errors_json(w: &World) -> Value {
+        let path = w.xdg[2].join("telar/acme/runner-errors.json");
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn stuck_notices_json(w: &World) -> Value {
+        let path = w.xdg[2].join("telar/acme/stuck-notices.json");
+        fs::read_to_string(path)
+            .ok()
+            .map_or_else(|| json!({}), |raw| serde_json::from_str(&raw).unwrap())
+    }
+
+    fn count_calls(w: &World, op: &str) -> usize {
+        let needle = format!("CALL op={op} ");
+        w.log_text()
+            .lines()
+            .filter(|l| l.starts_with(&needle))
+            .count()
+    }
+
+    fn real_now_ms() -> i64 {
+        let grant = GrantIssuer::new(vec![PowerKind::Clock])
+            .issue(PowerKind::Clock)
+            .unwrap();
+        ClockPower::from_grant(grant).unwrap().now_utc_ms().as_i64()
+    }
+
+    pub(crate) fn run_runner_backoff_skips_attempts_inside_window() {
+        let w = init_backoff_world("runner-backoff-window", 5_000);
+        let t0 = 1_796_800_000_000_i64;
+        let mut clock = ManualClock::new(TimestampMs::new(t0));
+        assert_eq!(host_pass_at(&w, &mut clock, t0), "");
+        assert_eq!(count_calls(&w, "wake-new"), 1);
+
+        fs::write(&w.fail, "poll:thread-1\n").unwrap();
+        assert_ne!(host_pass_at(&w, &mut clock, t0.saturating_add(1_000)), "");
+        assert_eq!(count_calls(&w, "poll"), 1);
+        assert_eq!(
+            runner_errors_json(&w)["s-000001"]["nextRetryAtMs"],
+            json!(t0.saturating_add(6_000))
+        );
+
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(2_000)), "");
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(5_999)), "");
+        assert_eq!(count_calls(&w, "poll"), 1);
+
+        drop(host_pass_at(&w, &mut clock, t0.saturating_add(6_000)));
+        assert_eq!(count_calls(&w, "poll"), 2);
+        assert_eq!(
+            runner_errors_json(&w)["s-000001"]["nextRetryAtMs"],
+            json!(t0.saturating_add(16_000))
+        );
+
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(15_999)), "");
+        assert_eq!(count_calls(&w, "poll"), 2);
+
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(16_000)), "");
+        assert_eq!(count_calls(&w, "poll"), 3);
+        assert_eq!(
+            runner_errors_json(&w)["s-000001"]["nextRetryAtMs"],
+            json!(t0.saturating_add(36_000))
+        );
+
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(35_999)), "");
+        assert_eq!(count_calls(&w, "poll"), 3);
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(36_000)), "");
+        assert_eq!(count_calls(&w, "poll"), 4);
+
+        assert_wake_backoff_retries_and_recovers(t0);
+    }
+
+    fn assert_wake_backoff_retries_and_recovers(t0: i64) {
+        let w = init_backoff_world("runner-backoff-wake-window", 5_000);
+        fs::write(&w.fail, "wake-new:s-000001\n").unwrap();
+        let mut clock = ManualClock::new(TimestampMs::new(t0));
+        assert_ne!(host_pass_at(&w, &mut clock, t0), "");
+        assert_eq!(count_calls(&w, "wake-new"), 1);
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(4_999)), "");
+        assert_eq!(count_calls(&w, "wake-new"), 1);
+        let p2 = host_pass_at(&w, &mut clock, t0.saturating_add(5_000));
+        assert_eq!(count_calls(&w, "wake-new"), 2);
+        assert!(p2.contains("STUCK_NOTICE "), "{p2}");
+        assert_eq!(
+            runner_errors_json(&w)["s-000001"]["nextRetryAtMs"],
+            json!(t0.saturating_add(15_000))
+        );
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(14_999)), "");
+        assert_eq!(count_calls(&w, "wake-new"), 2);
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(15_000)), "");
+        assert_eq!(count_calls(&w, "wake-new"), 3);
+        assert_eq!(
+            runner_errors_json(&w)["s-000001"]["nextRetryAtMs"],
+            json!(t0.saturating_add(35_000))
+        );
+        fs::remove_file(&w.fail).unwrap();
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(34_999)), "");
+        assert_eq!(count_calls(&w, "wake-new"), 3);
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(35_000)), "");
+        assert_eq!(count_calls(&w, "wake-new"), 4);
+        assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
+        assert_eq!(w.turn_phase("s-000001"), json!("woken"));
+        assert_eq!(runner_errors_json(&w), json!({}));
+        assert_eq!(stuck_notices_json(&w), json!({}));
+    }
+
+    pub(crate) fn run_runner_failure_surfaces_once_as_stuck_notice() {
+        let w = init_backoff_world("runner-failure-surfaces-once", 5_000);
+        let t0 = 1_796_800_000_000_i64;
+        let mut clock = ManualClock::new(TimestampMs::new(t0));
+        assert_eq!(host_pass_at(&w, &mut clock, t0), "");
+
+        fs::write(&w.fail, "poll:thread-1\n").unwrap();
+        let mut all_lines = Vec::new();
+        for offset in [1_000, 2_000, 6_000, 10_000, 16_000, 36_000, 76_000, 156_000] {
+            let stderr = host_pass_at(&w, &mut clock, t0.saturating_add(offset));
+            all_lines.extend(stderr.lines().map(ToOwned::to_owned));
+        }
+
+        let err_count = all_lines
+            .iter()
+            .filter(|l| l.starts_with("seat s-000001:"))
+            .count();
+        let stuck_lines: Vec<&String> = all_lines
+            .iter()
+            .filter(|l| l.starts_with("STUCK_NOTICE "))
+            .collect();
+        assert_eq!(err_count, 1, "all={all_lines:?}");
+        assert_eq!(stuck_lines.len(), 1, "all={all_lines:?}");
+        assert!(
+            stuck_lines[0].contains("reason=runner failed (poll):"),
+            "{stuck_lines:?}"
+        );
+        assert_eq!(
+            runner_errors_json(&w)["s-000001"]["consecutiveFailures"],
+            json!(6)
+        );
+        assert!(stuck_notices_json(&w).get("runner:s-000001").is_some());
+        let trail_notices = w
+            .payloads("message-recorded")
+            .into_iter()
+            .filter(|p| p["message_kind"] == json!("stuck-notice"))
+            .count();
+        assert_eq!(trail_notices, 1);
+    }
+
+    fn assert_status_json_shows_runner_failure(w: &World) {
+        let raw = String::from_utf8(
+            w.telar()
+                .args(["status", "--json"])
+                .assert()
+                .code(0)
+                .get_output()
+                .stdout
+                .clone(),
+        )
+        .unwrap();
+        assert!(
+            !raw.contains("s-000001")
+                && !raw.contains("thread-1")
+                && !raw.contains("connection refused"),
+            "{raw}"
+        );
+        let doc: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(doc["running"], json!([]));
+        assert_eq!(doc["stuck"].as_array().unwrap().len(), 1, "{doc}");
+        assert_eq!(doc["stuck"][0]["case"], json!("c-000001"));
+        assert_eq!(doc["stuck"][0]["role"], json!("worker"));
+        let reason = doc["stuck"][0]["reason"].as_str().unwrap();
+        assert_eq!(
+            reason,
+            "runner failed (poll): HANDLER_ERROR; inspect host.log or telar case <id>"
+        );
+        let errs = doc["instances"][0]["runnerErrors"].as_array().unwrap();
+        assert_eq!(errs.len(), 1, "{doc}");
+        assert_eq!(errs[0]["role"], json!("worker"));
+        assert_eq!(errs[0]["operation"], json!("poll"));
+        assert_eq!(errs[0]["consecutiveFailures"], json!(2));
+        assert_eq!(
+            errs[0]["message"],
+            json!("runner poll failed; inspect host.log or telar case <id>")
+        );
+    }
+
+    fn assert_status_text_and_check_show_runner_failure(w: &World) {
+        let text = String::from_utf8(
+            w.telar()
+                .args(["status"])
+                .assert()
+                .code(0)
+                .get_output()
+                .stdout
+                .clone(),
+        )
+        .unwrap();
+        assert!(
+            text.contains("runner error")
+                && text.contains("runner failed (poll): HANDLER_ERROR")
+                && text.contains("2 failures"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("s-000001")
+                && !text.contains("thread-1")
+                && !text.contains("connection refused"),
+            "{text}"
+        );
+        let check_out = w
+            .telar()
+            .args(["status", "--check", "--json"])
+            .assert()
+            .code(1);
+        let check_doc: Value = serde_json::from_slice(&check_out.get_output().stdout).unwrap();
+        let checks = check_doc["instances"][0]["checks"].as_array().unwrap();
+        assert!(
+            checks
+                .iter()
+                .any(|c| c["name"] == json!("runner") && c["ok"] == json!(false)),
+            "{checks:?}"
+        );
+    }
+
+    pub(crate) fn run_runner_failure_in_status_and_check() {
+        let w = init_backoff_world("runner-failure-status", 5_000);
+        let t0 = real_now_ms();
+        let mut clock = ManualClock::new(TimestampMs::new(t0));
+        assert_eq!(host_pass_at(&w, &mut clock, t0), "");
+
+        fs::write(&w.fail, "poll:thread-1\n").unwrap();
+        assert!(host_pass_at(&w, &mut clock, t0.saturating_add(1_000)).contains("seat s-000001:"));
+        let first_json: Value = serde_json::from_slice(
+            &w.telar()
+                .args(["status", "--json"])
+                .assert()
+                .code(0)
+                .get_output()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(first_json["stuck"], json!([]));
+        assert!(first_json["instances"][0].get("runnerErrors").is_none());
+        w.telar().args(["status", "--check"]).assert().code(0);
+
+        assert!(host_pass_at(&w, &mut clock, t0.saturating_add(6_000)).contains("STUCK_NOTICE "));
+        assert_status_json_shows_runner_failure(&w);
+        assert_status_text_and_check_show_runner_failure(&w);
+    }
+
+    pub(crate) fn run_runner_success_clears_failure_state() {
+        let w = init_backoff_world("runner-success-clears", 5_000);
+        let t0 = real_now_ms();
+        let mut clock = ManualClock::new(TimestampMs::new(t0));
+        assert_eq!(host_pass_at(&w, &mut clock, t0), "");
+
+        fs::write(&w.fail, "poll:thread-1\n").unwrap();
+        drop(host_pass_at(&w, &mut clock, t0.saturating_add(1_000)));
+        drop(host_pass_at(&w, &mut clock, t0.saturating_add(6_000)));
+        assert!(runner_errors_json(&w).get("s-000001").is_some());
+        assert!(stuck_notices_json(&w).get("runner:s-000001").is_some());
+        w.telar().args(["status", "--check"]).assert().code(1);
+
+        fs::remove_file(&w.fail).unwrap();
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(16_000)), "");
+        assert_eq!(runner_errors_json(&w), json!({}));
+        assert!(stuck_notices_json(&w).get("runner:s-000001").is_none());
+
+        let before = count_calls(&w, "poll");
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(16_001)), "");
+        assert_eq!(count_calls(&w, "poll"), before.saturating_add(1));
+
+        let doc: Value = serde_json::from_slice(
+            &w.telar()
+                .args(["status", "--json"])
+                .assert()
+                .code(0)
+                .get_output()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(doc["stuck"], json!([]));
+        assert!(doc["instances"][0].get("runnerErrors").is_none());
+        w.telar().args(["status", "--check"]).assert().code(0);
+    }
+
+    pub(crate) fn run_retire_bypasses_runner_backoff() {
+        let w = init_backoff_world("retire-bypasses-backoff", 60_000);
+        let t0 = real_now_ms();
+        let mut clock = ManualClock::new(TimestampMs::new(t0));
+        assert_eq!(host_pass_at(&w, &mut clock, t0), "");
+        w.finish("s-000001", "c-000001");
+
+        fs::write(&w.fail, "end:thread-1\n").unwrap();
+        let p1 = host_pass_at(&w, &mut clock, t0);
+        assert!(p1.contains("seat s-000001:"), "{p1}");
+        assert_eq!(count_calls(&w, "end"), 1);
+        let retry_at: i64 =
+            serde_json::from_value(runner_errors_json(&w)["s-000001"]["nextRetryAtMs"].clone())
+                .unwrap();
+        assert!(retry_at >= t0.saturating_add(60_000));
+
+        fs::remove_file(&w.fail).unwrap();
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(1_000)), "");
+        assert_eq!(count_calls(&w, "end"), 1);
+        assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
+
+        let retired = w.telar().args(["retire", "acme"]).assert().code(0);
+        let stdout = String::from_utf8(retired.get_output().stdout.clone()).unwrap();
+        assert!(stdout.contains("CLOSED s-000001"), "{stdout}");
+        assert!(stdout.contains("RETIRED acme"), "{stdout}");
+        assert_eq!(count_calls(&w, "end"), 2);
+        assert_eq!(runner_errors_json(&w), json!({}));
+    }
+
+    #[test]
+    fn ended_seat_with_unreachable_poll_and_end_backs_off_and_fails_status_check() {
+        let w = init_backoff_world("ended-seat-poll-and-end-fail", 5_000);
+        let t0 = real_now_ms();
+        let mut clock = ManualClock::new(TimestampMs::new(t0));
+        assert_eq!(host_pass_at(&w, &mut clock, t0), "");
+        w.finish("s-000001", "c-000001");
+
+        fs::write(&w.fail, "poll:thread-1\nend:thread-1\n").unwrap();
+        let p1 = host_pass_at(&w, &mut clock, t0);
+        assert_eq!(
+            p1.lines()
+                .filter(|l| l.starts_with("seat s-000001:"))
+                .count(),
+            1,
+            "{p1}"
+        );
+        assert_eq!(count_calls(&w, "poll"), 1);
+        assert_eq!(count_calls(&w, "end"), 1);
+        assert_eq!(
+            runner_errors_json(&w)["s-000001"]["operation"],
+            json!("end")
+        );
+        assert_eq!(
+            runner_errors_json(&w)["s-000001"]["consecutiveFailures"],
+            json!(1)
+        );
+
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(1_000)), "");
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(4_999)), "");
+        assert_eq!(count_calls(&w, "poll"), 1);
+        assert_eq!(count_calls(&w, "end"), 1);
+
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(5_000)), "");
+        assert_eq!(count_calls(&w, "end"), 2);
+        assert_eq!(
+            runner_errors_json(&w)["s-000001"]["consecutiveFailures"],
+            json!(2)
+        );
+        w.telar().args(["status", "--check"]).assert().code(1);
+    }
+
+    #[test]
+    fn idle_persistent_seat_delivers_runner_notice_once_case_opens() {
+        let w = init_backoff_world_with(
+            "idle-persistent-seat-notice",
+            5_000,
+            "bindings: { worker: { by: \"all\" } }, ",
+        );
+        let t0 = 1_796_800_000_000_i64;
+        let mut clock = ManualClock::new(TimestampMs::new(t0));
+        assert_eq!(host_pass_at(&w, &mut clock, t0), "");
+        w.finish("s-000001", "c-000001");
+
+        fs::write(&w.fail, "poll:thread-1\n").unwrap();
+        assert!(host_pass_at(&w, &mut clock, t0.saturating_add(1_000)).contains("seat s-000001:"));
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(6_000)), "");
+        assert_eq!(
+            runner_errors_json(&w)["s-000001"]["consecutiveFailures"],
+            json!(2)
+        );
+        assert!(
+            runner_errors_json(&w)["s-000001"]
+                .get("notifiedEpisode")
+                .is_none()
+        );
+
+        fs::write(
+            &w.events,
+            r#"[{"key":"e2","at":"2026-01-01T00:00:00.000Z","data":{"title":"Late"}}]"#,
+        )
+        .unwrap();
+        let p3 = host_pass_at(&w, &mut clock, t0.saturating_add(16_000));
+        assert!(p3.contains("STUCK_NOTICE "), "{p3}");
+        assert!(p3.contains("c-000002"), "{p3}");
+        assert!(
+            runner_errors_json(&w)["s-000001"]
+                .get("notifiedEpisode")
+                .is_some()
+        );
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(36_000)), "");
+    }
+
+    #[test]
+    fn wake_outage_across_digest_change_emits_one_stuck_notice() {
+        let w = init_backoff_world_with(
+            "wake-outage-digest-change",
+            5_000,
+            "bindings: { worker: { by: \"all\" } }, ",
+        );
+        let t0 = 1_796_800_000_000_i64;
+        let mut clock = ManualClock::new(TimestampMs::new(t0));
+        fs::write(&w.fail, "wake-new:s-000001\n").unwrap();
+
+        let p1 = host_pass_at(&w, &mut clock, t0);
+        assert!(
+            p1.contains("seat s-000001:") && !p1.contains("STUCK_NOTICE "),
+            "{p1}"
+        );
+
+        fs::write(
+            &w.events,
+            r#"[{"key":"e2","at":"2026-01-01T00:00:00.000Z","data":{"title":"Second"}}]"#,
+        )
+        .unwrap();
+        let p2 = host_pass_at(&w, &mut clock, t0.saturating_add(1_000));
+        assert!(
+            p2.contains("STUCK_NOTICE ") && !p2.contains("seat s-000001:"),
+            "{p2}"
+        );
+
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(11_000)), "");
+        assert_eq!(w.turn_phase("s-000001"), json!("stuck"));
+        let trail_notices = w
+            .payloads("message-recorded")
+            .into_iter()
+            .filter(|p| p["message_kind"] == json!("stuck-notice"))
+            .count();
+        assert_eq!(trail_notices, 1);
+    }
+
+    #[test]
+    fn followup_wake_failure_clears_on_working_poll_and_due_recovery() {
+        let w = init_backoff_world_with(
+            "followup-wake-recovery",
+            5_000,
+            "bindings: { worker: { by: \"all\" } }, ",
+        );
+        let t0 = real_now_ms();
+        let mut clock = ManualClock::new(TimestampMs::new(t0));
+        assert_eq!(host_pass_at(&w, &mut clock, t0), "");
+        fs::write(&w.mode, "idle").unwrap();
+        fs::write(
+            &w.events,
+            r#"[{"key":"e2","at":"2026-01-01T00:00:00.000Z","data":{"title":"More"}}]"#,
+        )
+        .unwrap();
+        fs::write(&w.fail, "wake-resume:thread-1\n").unwrap();
+
+        assert!(host_pass_at(&w, &mut clock, t0.saturating_add(1_000)).contains("seat s-000001:"));
+        assert!(host_pass_at(&w, &mut clock, t0.saturating_add(6_000)).contains("STUCK_NOTICE "));
+        assert_eq!(w.turn_phase("s-000001"), json!("stuck"));
+        w.telar().args(["status", "--check"]).assert().code(1);
+
+        let polls_before = count_calls(&w, "poll");
+        let wakes_before = count_calls(&w, "wake-resume");
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(7_000)), "");
+        assert_eq!(count_calls(&w, "poll"), polls_before);
+        assert_eq!(count_calls(&w, "wake-resume"), wakes_before);
+        w.telar().args(["status", "--check"]).assert().code(1);
+
+        fs::write(&w.mode, "working").unwrap();
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(16_000)), "");
+        assert_eq!(runner_errors_json(&w), json!({}));
+        assert_eq!(stuck_notices_json(&w), json!({}));
+        assert_eq!(w.turn_phase("s-000001"), json!("clear"));
+        w.telar().args(["status", "--check"]).assert().code(0);
+
+        fs::write(&w.mode, "idle").unwrap();
+        assert!(host_pass_at(&w, &mut clock, t0.saturating_add(17_000)).contains("seat s-000001:"));
+        assert!(host_pass_at(&w, &mut clock, t0.saturating_add(22_000)).contains("STUCK_NOTICE "));
+        fs::remove_file(&w.fail).unwrap();
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(32_000)), "");
+        assert_eq!(w.turn_phase("s-000001"), json!("woken"));
+        assert_eq!(runner_errors_json(&w), json!({}));
+        assert_eq!(stuck_notices_json(&w), json!({}));
+        w.telar().args(["status", "--check"]).assert().code(0);
+    }
+
+    #[test]
+    fn followup_wake_failure_clears_on_idle_poll_when_work_clears() {
+        let w = init_backoff_world_with(
+            "followup-wake-idle-poll-clears",
+            5_000,
+            "bindings: { worker: { by: \"all\" } }, ",
+        );
+        let t0 = real_now_ms();
+        let mut clock = ManualClock::new(TimestampMs::new(t0));
+        assert_eq!(host_pass_at(&w, &mut clock, t0), "");
+        fs::write(&w.mode, "idle").unwrap();
+        fs::write(
+            &w.events,
+            r#"[{"key":"e2","at":"2026-01-01T00:00:00.000Z","data":{"title":"More"}}]"#,
+        )
+        .unwrap();
+        fs::write(&w.fail, "wake-resume:thread-1\n").unwrap();
+
+        assert!(host_pass_at(&w, &mut clock, t0.saturating_add(1_000)).contains("seat s-000001:"));
+        assert!(host_pass_at(&w, &mut clock, t0.saturating_add(6_000)).contains("STUCK_NOTICE "));
+        w.telar().args(["status", "--check"]).assert().code(1);
+
+        w.finish("s-000001", "c-000001");
+        w.finish("s-000001", "c-000002");
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(7_000)), "");
+        assert_eq!(runner_errors_json(&w), json!({}));
+        assert_eq!(stuck_notices_json(&w), json!({}));
+        assert_eq!(w.turn_phase("s-000001"), json!("clear"));
+        w.telar().args(["status", "--check"]).assert().code(0);
+    }
+
+    #[test]
+    fn initial_wake_opaque_uuid_never_leaks_into_status() {
+        let w = init_backoff_world("initial-wake-opaque-uuid", 5_000);
+        let t0 = real_now_ms();
+        let mut clock = ManualClock::new(TimestampMs::new(t0));
+        let uuid = "9ac6b9b1-f1a2-4411-8024-b33de666ef54";
+        let raw_code = "THREAD_9AC6B9B1F1A244118024B33DE666EF54";
+        fs::write(
+            &w.fail,
+            format!("wake-new:s-000001={raw_code}==could not initialize thread {uuid}\n"),
+        )
+        .unwrap();
+        assert!(host_pass_at(&w, &mut clock, t0).contains(uuid));
+        assert!(host_pass_at(&w, &mut clock, t0.saturating_add(5_000)).contains("STUCK_NOTICE "));
+
+        let raw = String::from_utf8(
+            w.telar()
+                .args(["status", "--json"])
+                .assert()
+                .code(0)
+                .get_output()
+                .stdout
+                .clone(),
+        )
+        .unwrap();
+        let text = String::from_utf8(
+            w.telar()
+                .args(["status"])
+                .assert()
+                .code(0)
+                .get_output()
+                .stdout
+                .clone(),
+        )
+        .unwrap();
+        assert!(
+            !raw.contains(uuid)
+                && !text.contains(uuid)
+                && !raw.contains(raw_code)
+                && !text.contains(raw_code),
+            "{raw}\n{text}"
+        );
+        let doc: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            doc["instances"][0]["runnerErrors"][0]["code"],
+            json!("RUNNER_ERROR")
+        );
+        assert_eq!(
+            doc["stuck"][0]["reason"],
+            json!("runner failed (wake): RUNNER_ERROR; inspect host.log or telar case <id>")
+        );
+        w.telar().args(["status", "--check"]).assert().code(1);
+    }
+
+    #[test]
+    fn changed_wake_error_restarts_streak_and_logs_once() {
+        let w = init_backoff_world("changed-wake-error-streak", 5_000);
+        let t0 = real_now_ms();
+        let mut clock = ManualClock::new(TimestampMs::new(t0));
+        fs::write(&w.fail, "wake-new:s-000001=error alpha\n").unwrap();
+        assert!(host_pass_at(&w, &mut clock, t0).contains("error alpha"));
+        assert!(host_pass_at(&w, &mut clock, t0.saturating_add(5_000)).contains("STUCK_NOTICE "));
+        assert_eq!(w.turn_phase("s-000001"), json!("stuck"));
+        w.telar().args(["status", "--check"]).assert().code(1);
+
+        fs::write(&w.fail, "wake-new:s-000001=error beta\n").unwrap();
+        let p3 = host_pass_at(&w, &mut clock, t0.saturating_add(15_000));
+        assert!(
+            p3.contains("seat s-000001:")
+                && p3.contains("error beta")
+                && !p3.contains("STUCK_NOTICE "),
+            "{p3}"
+        );
+        assert_eq!(w.turn_phase("s-000001"), json!("wake-failed"));
+        assert_eq!(
+            runner_errors_json(&w)["s-000001"]["consecutiveFailures"],
+            json!(1)
+        );
+        assert_eq!(stuck_notices_json(&w), json!({}));
+        w.telar().args(["status", "--check"]).assert().code(0);
+
+        let p4 = host_pass_at(&w, &mut clock, t0.saturating_add(20_000));
+        assert!(
+            p4.contains("STUCK_NOTICE ") && p4.contains("error beta"),
+            "{p4}"
+        );
+        assert_eq!(w.turn_phase("s-000001"), json!("stuck"));
+        assert_eq!(
+            runner_errors_json(&w)["s-000001"]["consecutiveFailures"],
+            json!(2)
+        );
+        w.telar().args(["status", "--check"]).assert().code(1);
     }
 }

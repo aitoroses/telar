@@ -2451,6 +2451,13 @@ export default {{
         );
     }
 
+    fn expire_runner_backoff(world: &FakeWorld, seat: &str) {
+        let path = world.xdg_state.join("telar/acme/runner-errors.json");
+        let mut map: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        map[seat]["nextRetryAtMs"] = json!(0);
+        fs::write(&path, serde_json::to_string_pretty(&map).unwrap()).unwrap();
+    }
+
     fn assert_consecutive_failure_marks_stuck(
         world: &FakeWorld,
         expected_error: &str,
@@ -2467,6 +2474,7 @@ export default {{
         .unwrap();
         assert_eq!(turn["phase"], json!("wake-failed"));
 
+        expire_runner_backoff(world, "s-000001");
         let stderr = run_host_once_stderr(world);
         assert!(
             stderr.contains("STUCK_NOTICE target=role:user "),
@@ -2480,6 +2488,13 @@ export default {{
         assert_eq!(stuck[0]["role"], json!("worker"));
         assert!(
             stuck[0]["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("runner failed (wake): RUNNER_ERROR"),
+            "{stuck}"
+        );
+        assert!(
+            !stuck[0]["reason"]
                 .as_str()
                 .unwrap()
                 .contains(expected_error),
@@ -2516,6 +2531,7 @@ export default {{
         assert_eq!(world.host_show()["stuck"], json!([]));
 
         fs::remove_file(&spawn_fail).unwrap();
+        expire_runner_backoff(&world, "s-000001");
         assert_eq!(run_host_once_stderr(&world), "");
         assert_eq!(world.host_show()["stuck"], json!([]));
         let spawns = world
@@ -2537,6 +2553,7 @@ export default {{
         assert_eq!(world.host_show()["stuck"], json!([]));
 
         fs::remove_file(&tell_fail).unwrap();
+        expire_runner_backoff(&world, "s-000001");
         assert_eq!(run_host_once_stderr(&world), "");
         assert_eq!(world.host_show()["stuck"], json!([]));
         assert_eq!(tell_lines(&world).len(), 2);
@@ -2563,6 +2580,7 @@ export default {{
         assert_eq!(world.host_show()["stuck"], json!([]));
 
         set_fake_thread(&world, "active", 1);
+        expire_runner_backoff(&world, "s-000001");
         assert_eq!(run_host_once_stderr(&world), "");
         let turn: Value = serde_json::from_str(
             &fs::read_to_string(world.xdg_state.join("telar/acme/turns/s-000001.json")).unwrap(),
@@ -2575,6 +2593,7 @@ export default {{
         assert!(f2.contains("intermittent tell timeout") && !f2.contains("STUCK_NOTICE"));
         assert_eq!(world.host_show()["stuck"], json!([]));
 
+        expire_runner_backoff(&world, "s-000001");
         let f3 = run_host_once_stderr(&world);
         assert!(f3.contains("STUCK_NOTICE target=role:user "), "{f3}");
         assert_eq!(world.host_show()["stuck"].as_array().unwrap().len(), 1);
@@ -2616,9 +2635,10 @@ export default {{
         assert!(
             text.lines().any(|l| l.contains("c-000001")
                 && l.contains("worker")
-                && l.contains("auth token expired")),
+                && l.contains("runner failed (wake): RUNNER_ERROR")),
             "{text}"
         );
+        assert!(!text.contains("auth token expired"), "{text}");
         assert!(!text.contains("s-000001"), "{text}");
         assert_eq!(world.host_show()["running"], json!([]));
 
@@ -2697,15 +2717,17 @@ export default {{
         assert!(
             text.lines().any(|l| l.contains("c-000001")
                 && l.contains("worker")
-                && l.contains("permanent tell failure")),
+                && l.contains("runner failed (wake): RUNNER_ERROR")),
             "{text}"
         );
+        assert!(!text.contains("permanent tell failure"), "{text}");
         assert!(!text.contains("s-000001"), "{text}");
         assert_eq!(world.host_show()["running"], json!([]));
 
         fs::remove_file(&world.check_file).unwrap();
         answer_empty(&world, "acme/s-000001", "c-000001");
         set_fake_thread(&world, "active", 1);
+        expire_runner_backoff(&world, "s-000001");
         assert_eq!(run_host_once_stderr(&world), "");
         assert_eq!(world.host_show()["stuck"], json!([]));
         assert_eq!(tell_lines(&world).len(), 2);
@@ -2724,6 +2746,7 @@ export default {{
 
         let p1 = run_host_once_stderr(&world);
         assert!(p1.contains("standing wake broken"), "{p1}");
+        expire_runner_backoff(&world, "s-000001");
         let stderr = run_host_once_stderr(&world);
         assert!(stderr.contains("STUCK_NOTICE "), "{stderr}");
         let doc = world.host_show();
@@ -2732,6 +2755,13 @@ export default {{
         assert_eq!(doc["stuck"][0]["role"], json!("worker"), "{doc}");
         assert!(
             doc["stuck"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("runner failed (wake): RUNNER_ERROR"),
+            "{doc}"
+        );
+        assert!(
+            !doc["stuck"][0]["reason"]
                 .as_str()
                 .unwrap()
                 .contains("standing wake broken"),

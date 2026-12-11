@@ -17,7 +17,7 @@ use telar_core::world::{GrantIssuer, PowerKind, TimestampMs};
 use telar_powers::clock::ClockPower;
 use telar_powers::files::{FileIdentity, FilesError, FilesPower, HeldLock};
 use telar_std::host::{
-    SeatAddress, SeatRunnerState, StuckNotice, StuckReason, TELAR_SEAT_ENV, TurnRecord,
+    RunnerOp, SeatAddress, SeatRunnerState, StuckNotice, StuckReason, TELAR_SEAT_ENV, TurnRecord,
 };
 use telar_store::sqlite::{StoredNoticeReply, StuckNoticeReplyStore};
 
@@ -66,6 +66,35 @@ fn parse_stuck_notice_row(val: &Value) -> Option<StoredNoticeRow> {
 }
 
 pub(super) const GATE_ERROR_BROKEN_PASSES: u32 = 2;
+pub(super) const RUNNER_FAILURE_STUCK_PASSES: u32 = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RunnerErrorRecord {
+    pub role: String,
+    pub operation: RunnerOp,
+    pub code: String,
+    pub message: String,
+    pub fingerprint: String,
+    pub consecutive_failures: u32,
+    pub first_failed_at_ms: i64,
+    pub last_failed_at_ms: i64,
+    pub next_retry_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notified_episode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_digest: Option<String>,
+}
+
+impl RunnerErrorRecord {
+    pub(super) const fn is_stuck(&self) -> bool {
+        self.consecutive_failures >= RUNNER_FAILURE_STUCK_PASSES
+    }
+}
+
+pub(super) fn runner_notice_key(seat: &str) -> String {
+    format!("runner:{seat}")
+}
 
 #[expect(
     clippy::trivially_copy_pass_by_ref,
@@ -329,6 +358,7 @@ pub(super) const HOST_LOCK: &str = "host.lock";
 pub(super) const CHECK_ERRORS: &str = "check-errors.json";
 pub(super) const CHECK_UNOBSERVABLE: &str = "check-unobservable.json";
 pub(super) const SEAT_KEY_ERRORS: &str = "seat-key-errors.json";
+pub(super) const RUNNER_ERRORS: &str = "runner-errors.json";
 pub(super) const CASE_PINS: &str = "case-pins.json";
 const HOST_META: &str = "host.json";
 const HOST_META_LOCK: &str = "host.json.lock";
@@ -788,9 +818,17 @@ impl InstallationHome {
     }
 
     pub(super) fn record_stuck_notice(&self, notice: &StuckNotice) -> Result<(), String> {
+        self.record_stuck_notice_at(&notice.seat, notice)
+    }
+
+    pub(super) fn record_stuck_notice_at(
+        &self,
+        key: &str,
+        notice: &StuckNotice,
+    ) -> Result<(), String> {
         let mut loaded = self.load_stuck_notices()?;
         let val = serde_json::to_value(notice).map_err(|e| e.to_string())?;
-        loaded.raw.insert(notice.seat.clone(), val);
+        loaded.raw.insert(key.to_owned(), val);
         self.write_state_map(STUCK_NOTICES, &loaded.raw)
     }
 
@@ -988,6 +1026,27 @@ impl InstallationHome {
             ));
             BTreeMap::new()
         })
+    }
+
+    pub(super) fn read_runner_errors(
+        &self,
+        err: &mut impl Write,
+    ) -> BTreeMap<String, RunnerErrorRecord> {
+        self.read_state_map(RUNNER_ERRORS).unwrap_or_else(|e| {
+            drop(writeln!(
+                err,
+                "NOTE: {RUNNER_ERRORS} is unreadable and read as empty ({e})"
+            ));
+            BTreeMap::new()
+        })
+    }
+
+    pub(super) fn clear_runner_failure(&self, seat: &str) -> Result<(), String> {
+        let mut map: BTreeMap<String, RunnerErrorRecord> = self.read_state_map(RUNNER_ERRORS)?;
+        if map.remove(seat).is_some() {
+            self.write_state_map(RUNNER_ERRORS, &map)?;
+        }
+        self.clear_stuck_notice(&runner_notice_key(seat))
     }
 
     pub(super) fn read_gate_faults(&self, err: &mut impl Write) -> GateFaultMap {

@@ -27,6 +27,8 @@ impl StatusDoc {
         "/instances/*/unobservable/*/since",
         "/instances/*/checkErrors/*/fix",
         "/instances/*/seatKeyErrors/*/fix",
+        "/instances/*/runnerErrors/*/sinceMs",
+        "/instances/*/runnerErrors/*/nextRetryAtMs",
         "/instances/*/checks/*/ok",
         "/yourTurn/*/protocol",
         "/yourTurn/*/sinceMs",
@@ -61,6 +63,8 @@ impl StatusDoc {
         "unobservable",
         "check error",
         "seat error",
+        "runner error",
+        "failures",
         "pinned",
         "rotated",
         "rotations",
@@ -110,6 +114,8 @@ pub struct StatusInstanceDoc {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seat_key_errors: Vec<StatusSeatKeyErrorDoc>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runner_errors: Vec<StatusRunnerErrorDoc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned: Vec<StatusPinnedDoc>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rotated_seats: Vec<StatusRotatedDoc>,
@@ -151,6 +157,18 @@ pub struct StatusSeatKeyErrorDoc {
     pub code: String,
     pub message: String,
     pub fix: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusRunnerErrorDoc {
+    pub role: String,
+    pub operation: String,
+    pub code: String,
+    pub message: String,
+    pub consecutive_failures: u32,
+    pub since_ms: i64,
+    pub next_retry_at_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

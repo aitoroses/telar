@@ -561,6 +561,11 @@ mod tests {
 
         let pass1 = w.host_once();
         assert!(!pass1.contains("STUCK_NOTICE"), "{pass1}");
+        let err_path = w.xdg[2].join("telar/acme/runner-errors.json");
+        let mut errs: Value =
+            serde_json::from_str(&fs::read_to_string(&err_path).unwrap()).unwrap();
+        errs["s-000001"]["nextRetryAtMs"] = json!(0);
+        fs::write(&err_path, serde_json::to_string_pretty(&errs).unwrap()).unwrap();
         let pass2 = w.host_once();
         assert!(
             pass2.contains("STUCK_NOTICE target=role:operator"),
