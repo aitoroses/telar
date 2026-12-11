@@ -38,7 +38,7 @@ The bare repo is made with `git init --bare` and `remote.origin.fetch = +refs/he
 
 ## prepare
 
-Before any `git` call or directory write, both `prepare` and `remove` resolve `roots.workspaces` against writable entries in `powers.roots` (every granted root except read-only `config` and path-only `artifacts`), binding both operations to the same granted root name and relative prefix (empty when `roots.workspaces` equals the granted root, or `<subpath>` when inside it). An unsupported `roots.workspaces` throws `INVALID_ROOT` before either operation changes anything.
+Before any `git` call or directory write, both `prepare` and `remove` resolve `roots.workspaces` against writable entries in `powers.roots` (every granted root except read-only `config` and path-only `artifacts`), binding both operations to the same granted root name and relative prefix (empty when `roots.workspaces` equals the granted root, or `<subpath>` when inside it), and verify `powers.files` read-write authority on that root. An unsupported `roots.workspaces` throws `GitWorkspaceError` (`INVALID_ROOT`) and a root without a `read-write` `files` grant throws `PowerError` (`GRANT_REFUSED`), both before either operation changes anything.
 
 For each repo, in order, and safe to call again after any crash:
 
@@ -69,7 +69,7 @@ For each repo, resolves `roots.workspaces` through the same granted-root resolve
 |---|---|
 | `INVALID_SEGMENT` | `seat` or a repo `id` is not `[A-Za-z0-9._-]+`, starts with `-`, or is `.` or `..`. Checked before any `git` call |
 | `INVALID_REF` | `url`, `branch` or `base` is empty or starts with `-`, checked before any `git` call; or `branch` or `base` fails `git check-ref-format --branch` |
-| `INVALID_ROOT` | `roots.workspaces` is not a clean absolute path equal to or inside a writable granted root in `powers.roots` (excluding `config` and `artifacts`). Checked by both `prepare` and `remove` before modifying anything |
+| `INVALID_ROOT` | `roots.workspaces` is not a clean absolute path equal to or inside a writable granted root in `powers.roots` (excluding `config` and `artifacts`). Checked by both `prepare` and `remove` before modifying anything; if the resolved root lacks `read-write` access in `powers.files`, `PowerError` (`GRANT_REFUSED`) is thrown before any `git` call |
 | `WORKSPACE_BUSY` | the repo's lock is held by a fetch younger than 10 minutes |
 | `GIT_COMMAND_FAILED` | a `git` call failed; the message holds its exit code and stderr |
 

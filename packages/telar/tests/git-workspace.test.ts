@@ -708,4 +708,61 @@ describe("gitWorkspace", () => {
       expect(readFileSync(join(outside, "s-000001", "keep.txt"), "utf8")).toBe("untouched\n");
     });
   });
+
+  it("refuses a process root without a files write grant before any git call in prepare and remove", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const b = box(dir);
+      const repos = [{ id: "app", url: b.origin("app"), base: "main" }];
+      const teamDir = join(b.roots.workspaces, "team");
+      const prepared = gitWorkspace(b.powers, {
+        repos: b.roots.repos,
+        workspaces: teamDir,
+      }).prepare({
+        seat: "s-000001",
+        branch: "seat/s-000001",
+        repos,
+      });
+      const bare = join(b.roots.repos, "app.git");
+      const cases = [
+        { label: "absent files grant", files: fakeFiles({ roots: { other: {} } }) },
+        {
+          label: "read-only files grant",
+          files: fakeFiles({ roots: { workspaces: {} }, readOnly: ["workspaces"] }),
+        },
+      ];
+      for (const tc of cases) {
+        const calls: WorldProcessRequest[] = [];
+        const restricted: WorldPowers = {
+          ...b.powers,
+          files: tc.files,
+          process: (req) => {
+            calls.push(req);
+            return b.powers.process(req);
+          },
+        };
+        const ws = gitWorkspace(restricted, { repos: b.roots.repos, workspaces: teamDir });
+        for (const run of [
+          () => ws.prepare({ seat: "s-000002", branch: "seat/s-000002", repos }),
+          () => ws.remove({ seat: "s-000001", repos: ["app"] }),
+        ]) {
+          let caught: unknown;
+          try {
+            run();
+          } catch (err) {
+            caught = err;
+          }
+          expect(caught, tc.label).toBeInstanceOf(PowerError);
+          if (caught instanceof PowerError) {
+            expect(caught.code, tc.label).toBe("GRANT_REFUSED");
+          }
+        }
+        expect(calls, tc.label).toEqual([]);
+      }
+      expect(existsSync(join(teamDir, "s-000002"))).toBe(false);
+      expect(existsSync(prepared.dir)).toBe(true);
+      expect(entry(bare, join(prepared.dir, "app"))).toBeDefined();
+      expect(sh(bare, "branch", "--list", "seat/s-000001")).toContain("seat/s-000001");
+      expect(sh(bare, "config", "--get", "telar-workspace.s-000001.branch")).toBe("seat/s-000001");
+    });
+  });
 });

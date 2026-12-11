@@ -432,4 +432,86 @@ export const {{ declare, call }} = acme;
         assert!(stderr.is_empty(), "{stderr}");
         assert_failed_wake_cleaned(&w);
     }
+
+    fn nested_workspace_inst(origin: &Path, files_grant: &str) -> String {
+        let url = serde_json::to_string(&origin.display().to_string()).unwrap();
+        format!(
+            r#"import {{ answer, contract, defineClass, defineInstallation, defineRunner, fields, installation, protocol, role, step, type StandardSchema }} from "telar/spec";
+import {{ GIT_WORKSPACE_GRANT, gitWorkspace }} from "telar/std";
+const w = role("worker", {{ view: "all" }});
+const ops = defineClass("ops", {{ authorized: [w] }});
+const work = protocol("work", {{ data: fields({{}}), states: ["open", "done"], start: "open", final: ["done"], steps: [step("go", {{ from: "open", to: "done", needs: [answer(w, contract("e", {{}}))] }})] }});
+const opts: StandardSchema<Record<string, never>> = {{ "~standard": {{ version: 1, vendor: "acme", validate: () => ({{ value: {{}} }}) }} }};
+const rootsOf = (p: {{ readonly roots: Readonly<Record<string, string>> }}) => ({{ repos: p.roots["repos"] ?? "", workspaces: `${{p.roots["workspaces"] ?? ""}}/team` }});
+const r = defineRunner({{ id: "acme/runner/wsnest/1", options: opts,
+  wake({{ seat }}, powers) {{
+    gitWorkspace(powers, rootsOf(powers)).prepare({{ seat: seat.seat, branch: `acme/${{seat.seat}}`, repos: [{{ id: "app", url: {url}, base: "main" }}] }});
+    powers.files.write("workspaces", `team/${{seat.seat}}/notes.txt`, "private");
+    return {{ ref: "r-nest", state: "working" }};
+  }},
+  poll({{ ref }}) {{ return {{ ref, state: "idle" }}; }},
+  end({{ seat }}, powers) {{ gitWorkspace(powers, rootsOf(powers)).remove({{ seat: seat.seat, repos: ["app"] }}); }},
+}});
+export const acme = defineInstallation({{ name: "acme", capabilities: ["process", "files"], runners: [r],
+  spec: ({{ name }}) => installation({{ name, roles: [w], classes: [ops], root: work, protocols: [work],
+    roster: {{ seating: {{}}, caps: {{}}, grants: {{ acme: {{ roots: [{{ root: "repos" }}, {{ root: "workspaces" }}], {files_grant}process: [...GIT_WORKSPACE_GRANT] }} }} }} }}),
+}});
+export const {{ declare, call }} = acme;
+"#
+        )
+    }
+
+    #[test]
+    fn workspace_preflight_refuses_unwritable_process_root_and_cleans_writable_nested_root() {
+        let origin_scratch = scratch("ws-preflight-origin").unwrap();
+        let origin = origin_scratch.join("app");
+        fs::create_dir_all(&origin).unwrap();
+        run_git(&origin, &["init", "-q", "-b", "main"]);
+        run_git(&origin, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let cfg = r#"name: "acme", initialCases: [{ kind: "open", protocol: "work", data: {} }], seating: { runner: "acme/runner/wsnest/1" }"#;
+
+        for (tag, grant) in [
+            ("ws-preflight-absent", ""),
+            (
+                "ws-preflight-ro",
+                r#"files: [{ root: "workspaces", mode: "read" }], "#,
+            ),
+        ] {
+            let inst = nested_workspace_inst(&origin, grant);
+            let w = World::new(tag, &inst, cfg);
+            w.telar().arg("check").assert().code(0);
+            assert_eq!(w.host_refusal()["code"], json!("GRANT_REFUSED"), "{tag}");
+            let roots = w.xdg[2].join("telar/acme/roots");
+            assert!(!roots.join("repos/app.git").exists(), "{tag}");
+            assert!(!roots.join("workspaces/team").exists(), "{tag}");
+        }
+
+        let rw_inst = nested_workspace_inst(&origin, r#"files: [{ root: "workspaces" }], "#);
+        let rw = World::new("ws-preflight-rw", &rw_inst, cfg);
+        rw.telar().arg("check").assert().code(0);
+        rw.telar().args(["host", "--once"]).assert().code(0);
+        let rw_state = rw.xdg[2].join("telar/acme/roots");
+        assert!(rw_state.join("workspaces/team/s-000001/app").is_dir());
+        assert!(
+            rw_state
+                .join("workspaces/team/s-000001/notes.txt")
+                .is_file()
+        );
+        let answer_path = rw.dir.join("done.json");
+        fs::write(&answer_path, "{}").unwrap();
+        rw.telar()
+            .env("TELAR_SEAT", "acme/s-000001")
+            .args(["answer", "c-000001", answer_path.to_str().unwrap()])
+            .assert()
+            .code(0);
+        rw.telar().args(["host", "--once"]).assert().code(0);
+        assert!(!rw_state.join("workspaces/team/s-000001").exists());
+        assert_eq!(
+            run_git(
+                &rw_state.join("repos/app.git"),
+                &["branch", "--list", "acme/s-000001"]
+            ),
+            ""
+        );
+    }
 }

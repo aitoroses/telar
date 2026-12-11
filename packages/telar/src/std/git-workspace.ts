@@ -202,6 +202,11 @@ function resolveWorkspaceRoot(powers: WorldPowers, workspaces: string): Resolved
       `workspaces root ${JSON.stringify(workspaces)} is not inside a writable granted root in powers.roots`,
     );
   }
+  const probe =
+    best.relPrefix.length > 0
+      ? `${best.relPrefix}/+telar-workspace-write-check/+`
+      : "+telar-workspace-write-check/+";
+  powers.files.remove(best.rootName, probe);
   return best;
 }
 

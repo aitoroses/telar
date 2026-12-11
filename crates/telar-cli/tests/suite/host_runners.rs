@@ -3208,4 +3208,118 @@ pub(crate) mod tests {
         assert!(after.get("s-000001").is_none() && after.get("s-000002").is_some());
         assert!(st.join("seats/s-000002.json").exists());
     }
+
+    fn write_route_agent(w: &World) {
+        let agent = format!(
+            concat!(
+                "#!/bin/sh\nset -eu\nLOG='{}'\nMODE='{}'\nFAIL='{}'\n",
+                "case \"$1\" in\n",
+                "  wake-new) cat >/dev/null; printf 'WAKE_NEW model=%s seat=%s\\n' \"$3\" \"$2\" >> \"$LOG\"; printf '{{\"ref\":\"thread-1\",\"state\":\"working\"}}\\n' ;;\n",
+                "  wake-resume) cat >/dev/null; printf 'WAKE_RESUME model=%s ref=%s\\n' \"$3\" \"$2\" >> \"$LOG\"; if [ -f \"$FAIL\" ] && grep -qxF \"wake-resume:$2\" \"$FAIL\"; then echo boom >&2; exit 1; fi; next=\"$2\"; if [ -f \"$MODE\" ] && grep -q '^rotate:' \"$MODE\"; then next=$(sed -n 's/^rotate://p' \"$MODE\"); fi; printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$next\" ;;\n",
+                "  poll) st=working; if [ -f \"$MODE\" ]; then first=$(head -n1 \"$MODE\"); case \"$first\" in idle|working|ended) st=\"$first\" ;; esac; fi; printf '{{\"ref\":\"%s\",\"state\":\"%s\"}}\\n' \"$2\" \"$st\" ;;\n",
+                "  end) printf 'END model=%s ref=%s seat=%s\\n' \"$4\" \"$2\" \"$3\" >> \"$LOG\" ;;\n",
+                "esac\n"
+            ),
+            w.log.display(),
+            w.mode.display(),
+            w.fail.display()
+        );
+        write_exec(&w.bin.join("route-agent"), &agent);
+    }
+
+    const TWO_STEP_ROUTE_INST: &str = concat!(
+        "import { answer, contract, defineClass, defineInstallation, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "const w = role(\"worker\", { view: \"all\" });\n",
+        "const ops = defineClass(\"ops\", { authorized: [w] });\n",
+        "const empty = contract(\"empty\", {});\n",
+        "const work = protocol(\"work\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"mid\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"s1\", { from: \"open\", to: \"mid\", needs: [answer(w, empty)] }), step(\"s2\", { from: \"mid\", to: \"done\", needs: [answer(w, empty)] })] });\n",
+        "interface Opts { readonly model?: string; }\n",
+        "const schema: StandardSchema<Opts> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => ({ value: (raw ?? {}) as Opts }) } };\n",
+        "const fake = defineRunner({ id: \"acme/runner/fake/1\", options: schema,\n",
+        "  wake({ seat, prompt, ref, options }, p) {\n",
+        "    const args = ref ? [\"wake-resume\", ref, options.model ?? \"\"] : [\"wake-new\", seat.seat, options.model ?? \"\"];\n",
+        "    const out = p.process({ executable: \"route-agent\", args, stdin: prompt });\n",
+        "    if (out.exitCode !== 0) throw new Error(out.stderr.trim() || \"wake failed\");\n",
+        "    const j = JSON.parse(out.stdout);\n",
+        "    return { ref: j.ref, state: j.state, holder: { runner: \"fake\", thread: j.ref } };\n  },\n",
+        "  poll({ ref }, p) { return JSON.parse(p.process({ executable: \"route-agent\", args: [\"poll\", ref] }).stdout); },\n",
+        "  end({ seat, ref, options }, p) { if (p.process({ executable: \"route-agent\", args: [\"end\", ref, seat.seat, options.model ?? \"\"] }).exitCode !== 0) throw new Error(\"end failed\"); },\n});\n",
+        "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [fake],\n",
+        "  spec: ({ name }: { readonly name: string }) => installation({\n",
+        "    name, roles: [w], classes: [ops], root: work, protocols: [work],\n",
+        "    roster: { seating: {}, caps: {}, grants: { acme: { process: [{ executable: \"route-agent\", argsPrefix: [] }] } } as never },\n",
+        "  }) });\nexport const { declare, call } = acme;\n",
+    );
+
+    #[test]
+    fn failed_followup_wake_after_options_change_keeps_live_ref_cleanup_route() {
+        let w = World::new("host-failed-followup-keeps-route");
+        write_route_agent(&w);
+        fs::write(w.dir.join("installation.ts"), TWO_STEP_ROUTE_INST).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        write_config(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}}],seating:{runner:"acme/runner/fake/1",options:{model:"opus"},roles:{worker:{manual:false}}}"#,
+        );
+        w.host_once();
+        assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
+
+        w.finish("s-000001", "c-000001");
+        write_config(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}}],seating:{runner:"acme/runner/fake/1",options:{model:"sonnet"},roles:{worker:{manual:false}}}"#,
+        );
+        fs::write(&w.mode, "idle\n").unwrap();
+        fs::write(&w.fail, "wake-resume:thread-1\n").unwrap();
+        let stderr = w.host_once_stderr();
+        assert!(stderr.contains("seat s-000001"), "{stderr}");
+        let routes: Value = serde_json::from_str(
+            &fs::read_to_string(w.xdg[1].join("telar/acme/seat-runners.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(routes["s-000001"]["options"]["model"], json!("opus"));
+
+        w.finish("s-000001", "c-000001");
+        w.host_once();
+        let log = w.log_text();
+        assert!(
+            log.contains("END model=opus ref=thread-1 seat=s-000001"),
+            "{log}"
+        );
+        assert!(!log.contains("END model=sonnet"), "{log}");
+    }
+
+    #[test]
+    fn successful_followup_wake_with_new_ref_updates_cleanup_route() {
+        let w = World::new("host-rotated-followup-updates-route");
+        write_route_agent(&w);
+        fs::write(w.dir.join("installation.ts"), TWO_STEP_ROUTE_INST).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        write_config(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}}],seating:{runner:"acme/runner/fake/1",options:{model:"opus"},roles:{worker:{manual:false}}}"#,
+        );
+        w.host_once();
+        w.finish("s-000001", "c-000001");
+        write_config(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Alpha"}}],seating:{runner:"acme/runner/fake/1",options:{model:"sonnet"},roles:{worker:{manual:false}}}"#,
+        );
+        fs::write(&w.mode, "idle\nrotate:thread-2\n").unwrap();
+        w.host_once();
+        assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-2"));
+        w.finish("s-000001", "c-000001");
+        w.host_once();
+        let log = w.log_text();
+        assert!(
+            log.contains("END model=sonnet ref=thread-2 seat=s-000001"),
+            "{log}"
+        );
+    }
 }

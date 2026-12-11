@@ -1812,6 +1812,7 @@ mod tests {
             next_retry_at_ms: 2,
             notified_episode: None,
             work_digest: None,
+            first_failed_seq: None,
         }
     }
 

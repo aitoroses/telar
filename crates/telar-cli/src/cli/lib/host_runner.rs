@@ -657,6 +657,21 @@ fn persist_ctx_route(ctx: &SeatPassCtx<'_>) -> Result<(), String> {
     )
 }
 
+fn persist_route_if_absent(ctx: &SeatPassCtx<'_>) -> Result<(), String> {
+    if ctx.home.read_seat_runner(&ctx.seat.id)?.is_none() {
+        persist_ctx_route(ctx)?;
+    }
+    Ok(())
+}
+
+fn persist_initial_route(ctx: &SeatPassCtx<'_>, state: &SeatRunnerState) -> Result<(), String> {
+    if state.lost_ref.is_none() {
+        persist_ctx_route(ctx)
+    } else {
+        persist_route_if_absent(ctx)
+    }
+}
+
 fn seat_ref(
     ctx: &mut SeatPassCtx<'_>,
     state: &mut SeatRunnerState,
@@ -1410,7 +1425,6 @@ fn execute_followup_wake(
         continuing: prev.is_some_and(|p| p.phase != TurnPhase::Clear),
         options: ctx.options,
     };
-    persist_ctx_route(ctx)?;
     let report = match ctx
         .registry
         .wake(&ctx.trail.engine, ctx.runner_id, &turn, &req)
@@ -1427,6 +1441,11 @@ fn execute_followup_wake(
         }
     };
     ctx.home.clear_runner_failure(&ctx.seat.id)?;
+    if report.runner_ref == ref_id {
+        persist_route_if_absent(ctx)?;
+    } else {
+        persist_ctx_route(ctx)?;
+    }
     let woken = normalize_case_ids(&ctx.seat.cases);
     record_on_trail(ctx, &report, &woken)?;
     record.thread.clone_from(&report.runner_ref);
@@ -1445,6 +1464,7 @@ fn record_initial_wake(
     turn_before: u64,
 ) -> Result<(), SeatPassError> {
     ctx.home.clear_runner_failure(&ctx.seat.id)?;
+    persist_ctx_route(ctx)?;
     let woken = normalize_case_ids(&ctx.seat.cases);
     record_on_trail(ctx, report, &woken)?;
     let ref_id = report.runner_ref.clone();
@@ -1523,7 +1543,7 @@ fn wake_initial_seat(
         continuing: false,
         options: ctx.options,
     };
-    persist_ctx_route(ctx)?;
+    persist_initial_route(ctx, state)?;
     let report = match ctx
         .registry
         .wake(&ctx.trail.engine, ctx.runner_id, &turn, &req)
