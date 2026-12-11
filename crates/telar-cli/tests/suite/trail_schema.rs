@@ -412,4 +412,37 @@ export function call(frame) {{
         msg["payload"]["origin"] = json!({ "kind": "system", "from_seat": "s-000001" });
         assert_ne!(validate(&trail), Vec::<String>::new());
     }
+
+    #[test]
+    fn work_recorded_cases_validates_against_telar_trail_v1() {
+        let mut trail = build_system_notice_trail();
+        let spec_version = trail["spec_artifacts"][0]["cases_hash"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        trail["facts"].as_array_mut().unwrap().push(json!({
+            "seq": 99,
+            "batch_id": "b-000099",
+            "id": "f-000099",
+            "at_ms": 1_700_000_000_100_i64,
+            "kind": "work-recorded",
+            "case_id": null,
+            "spec_version": spec_version,
+            "source": "engine",
+            "ref": null,
+            "method": "record-work",
+            "payload": {
+                "seat_id": "s-000001",
+                "work_id": "w-1",
+                "started_at": "2026-11-30T10:00:00.000Z",
+                "ended_at": "2026-11-30T10:00:05.000Z",
+                "cases": ["c-000001"]
+            }
+        }));
+        let errors = validate(&trail);
+        assert!(
+            errors.is_empty(),
+            "work-recorded cases rejected: {errors:?}"
+        );
+    }
 }

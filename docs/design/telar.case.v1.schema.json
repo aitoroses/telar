@@ -115,7 +115,7 @@
       }
     },
     "cost": {
-      "description": "Case cost from work-recorded turns with per-turn readingsScope. When at least one owned turn has per-turn readings and other turns lack them, usd holds the known lower bound with known set to false.",
+      "description": "Case cost from work-recorded turns with per-turn readingsScope, splitting shared turns evenly across their attributed cases. When at least one attributed turn has per-turn readings and other turns lack them, usd holds the known lower bound with known set to false.",
       "type": "object",
       "additionalProperties": false,
       "required": ["known", "usd", "reason", "turns", "unknownTurns", "sharedTurns"],

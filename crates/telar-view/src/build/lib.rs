@@ -16,7 +16,8 @@ use telar_core::protocol::{
 };
 use telar_core::seat::{SeatId, SeatKey, SeatRecord};
 use telar_core::trail::{
-    BatchId, CheckMethod, Entry, Fact, OpenOrigin, ReadingsScope, WaitTarget, WorkEvidence,
+    BatchId, CheckMethod, Entry, Fact, MessageOrigin, OpenOrigin, ReadingsScope, WaitTarget, Work,
+    WorkEvidence,
 };
 use telar_core::world::TimestampMs;
 
@@ -387,61 +388,167 @@ fn next_steps(steps: &[NextStep]) -> Vec<NextStepDoc> {
 }
 
 type CostAcc = (usize, usize, usize, f64);
-type AnswerIndex<'a> = BTreeMap<&'a SeatId, Vec<(i64, &'a CaseId)>>;
+type SeatActIndex<'a> = BTreeMap<&'a SeatId, Vec<(i64, &'a CaseId)>>;
 
 pub(super) fn cost_map(
     trail: &[Entry],
     seats: &BTreeMap<SeatId, SeatRecord>,
 ) -> BTreeMap<CaseId, CostDoc> {
-    let mut answers: AnswerIndex<'_> = BTreeMap::new();
-    for entry in trail {
-        if let Fact::AnswerRecorded {
-            case_id, seat_id, ..
-        } = entry.fact()
-        {
-            answers
-                .entry(seat_id)
-                .or_default()
-                .push((entry.at().as_i64(), case_id));
-        }
-    }
-    for list in answers.values_mut() {
-        list.sort_unstable_by_key(|(at, _)| *at);
-    }
+    let known_cases = index_known_cases(trail);
+    let seat_acts = index_seat_acts(trail, seats);
     let mut acc: BTreeMap<CaseId, CostAcc> = BTreeMap::new();
     for entry in trail {
         let Fact::WorkRecorded { seat_id, work } = entry.fact() else {
             continue;
         };
         let usd = work_turn_usd(work.evidence.as_ref());
-        if let Some(SeatKey::Case { case_id }) = seats.get(seat_id).map(SeatRecord::binding) {
-            record_owned(acc.entry(case_id.clone()).or_default(), usd);
-            continue;
-        }
-        let cases = window_cases(
-            &answers,
-            seat_id,
-            work.started_at.as_str(),
-            work.ended_at.as_str(),
-        );
-        if cases.len() == 1
-            && let Some(&cid) = cases.first()
-        {
-            record_owned(acc.entry(cid.clone()).or_default(), usd);
-        } else if cases.len() > 1 {
-            for cid in cases {
-                let slot = acc.entry(cid.clone()).or_default();
-                slot.2 = slot.2.saturating_add(1);
-            }
-        }
+        let binding = seats.get(seat_id).map(SeatRecord::binding);
+        let targets = work_targets((&known_cases, &seat_acts), binding, seat_id, work);
+        record_work_cost(&mut acc, &targets, usd);
     }
     acc.into_iter()
         .map(|(id, (t, u, s, usd))| (id, finish_cost(t, u, s, usd)))
         .collect()
 }
 
+fn index_known_cases(trail: &[Entry]) -> BTreeSet<&CaseId> {
+    trail
+        .iter()
+        .filter_map(|entry| {
+            let Fact::CaseOpened { case_id, .. } = entry.fact() else {
+                return None;
+            };
+            Some(case_id)
+        })
+        .collect()
+}
+
+fn index_seat_acts<'a>(
+    trail: &'a [Entry],
+    seats: &'a BTreeMap<SeatId, SeatRecord>,
+) -> SeatActIndex<'a> {
+    let mut index: SeatActIndex<'a> = BTreeMap::new();
+    for entry in trail {
+        if let Some((seat_id, case_id)) = seat_act(entry, seats) {
+            index
+                .entry(seat_id)
+                .or_default()
+                .push((entry.at().as_i64(), case_id));
+        }
+    }
+    for list in index.values_mut() {
+        list.sort_unstable_by_key(|(at, _)| *at);
+    }
+    index
+}
+
+fn provenance_seat<'a>(
+    entry: &Entry,
+    seats: &'a BTreeMap<SeatId, SeatRecord>,
+) -> Option<&'a SeatId> {
+    let lookup = |raw: &str| {
+        let sid = SeatId::new(raw).ok()?;
+        seats.get_key_value(&sid).map(|(k, _)| k)
+    };
+    entry
+        .provenance()
+        .reference()
+        .and_then(lookup)
+        .or_else(|| lookup(entry.provenance().source()))
+}
+
+fn seat_act<'a>(
+    entry: &'a Entry,
+    seats: &'a BTreeMap<SeatId, SeatRecord>,
+) -> Option<(&'a SeatId, &'a CaseId)> {
+    if let Fact::AnswerRecorded {
+        case_id, seat_id, ..
+    }
+    | Fact::MessageRead {
+        case_id, seat_id, ..
+    }
+    | Fact::MessageAcked {
+        case_id, seat_id, ..
+    } = entry.fact()
+    {
+        return Some((seat_id, case_id));
+    }
+    if let Fact::MessageRecorded {
+        case_id,
+        origin: MessageOrigin::DirectSeat { from_seat },
+        ..
+    } = entry.fact()
+    {
+        return Some((from_seat, case_id));
+    }
+    if let Fact::CaseWaitRecorded {
+        case_id, by_seat, ..
+    }
+    | Fact::CaseWithdrawn {
+        case_id, by_seat, ..
+    } = entry.fact()
+    {
+        return Some((by_seat, case_id));
+    }
+    if let Fact::CaseOpened { case_id, .. } = entry.fact() {
+        return provenance_seat(entry, seats).map(|seat_id| (seat_id, case_id));
+    }
+    None
+}
+
+fn work_targets<'a>(
+    (known_cases, seat_acts): (&BTreeSet<&'a CaseId>, &SeatActIndex<'a>),
+    binding: Option<&'a SeatKey>,
+    seat_id: &SeatId,
+    work: &'a Work,
+) -> BTreeSet<&'a CaseId> {
+    if let Some(SeatKey::Case { case_id }) = binding {
+        return BTreeSet::from([case_id]);
+    }
+    if !work.cases.is_empty() {
+        let valid: BTreeSet<&'a CaseId> = work
+            .cases
+            .iter()
+            .filter(|cid| known_cases.contains(cid))
+            .collect();
+        if !valid.is_empty() {
+            return valid;
+        }
+    }
+    let inferred = window_cases(
+        seat_acts,
+        seat_id,
+        work.started_at.as_str(),
+        work.ended_at.as_str(),
+    );
+    if !inferred.is_empty() {
+        return inferred;
+    }
+    if let Some(SeatKey::Ancestor { case_id, .. }) = binding {
+        return BTreeSet::from([case_id]);
+    }
+    BTreeSet::new()
+}
+
+fn record_work_cost(
+    acc: &mut BTreeMap<CaseId, CostAcc>,
+    targets: &BTreeSet<&CaseId>,
+    usd: Option<f64>,
+) {
+    if targets.len() == 1
+        && let Some(&cid) = targets.first()
+    {
+        record_owned(acc.entry(cid.clone()).or_default(), usd);
+    } else if targets.len() > 1 {
+        let share = usd.and_then(|v| u32::try_from(targets.len()).ok().map(|n| v / f64::from(n)));
+        for &cid in targets {
+            record_shared(acc.entry(cid.clone()).or_default(), share);
+        }
+    }
+}
+
 fn window_cases<'a>(
-    answers: &AnswerIndex<'a>,
+    seat_acts: &SeatActIndex<'a>,
     seat: &SeatId,
     start: &str,
     end: &str,
@@ -449,7 +556,7 @@ fn window_cases<'a>(
     let (Ok(s), Ok(e)) = (start.parse::<Timestamp>(), end.parse::<Timestamp>()) else {
         return BTreeSet::new();
     };
-    let Some(list) = answers.get(seat) else {
+    let Some(list) = seat_acts.get(seat) else {
         return BTreeSet::new();
     };
     let (lo, hi) = (
@@ -466,6 +573,15 @@ fn window_cases<'a>(
 
 fn record_owned(slot: &mut CostAcc, usd: Option<f64>) {
     slot.0 = slot.0.saturating_add(1);
+    match usd {
+        Some(v) => slot.3 += v,
+        None => slot.1 = slot.1.saturating_add(1),
+    }
+}
+
+fn record_shared(slot: &mut CostAcc, usd: Option<f64>) {
+    slot.0 = slot.0.saturating_add(1);
+    slot.2 = slot.2.saturating_add(1);
     match usd {
         Some(v) => slot.3 += v,
         None => slot.1 = slot.1.saturating_add(1),
@@ -495,9 +611,7 @@ fn finish_cost(turns: usize, unknown_turns: usize, shared_turns: usize, usd_sum:
         parts.push(format!("{unknown_turns} turns without per-turn readings"));
     }
     if shared_turns > 0 {
-        parts.push(format!(
-            "{shared_turns} turns shared with other cases, not split"
-        ));
+        parts.push(format!("{shared_turns} shared turns split across cases"));
     }
     if !known && parts.is_empty() {
         parts.push(String::from("no work recorded"));

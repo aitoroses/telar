@@ -1,9 +1,9 @@
 use super::HostStdError;
 use super::answer::{SeatAnswerError, admit_as_seat};
 use serde::{Deserialize, Serialize, Serializer};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use telar_core::case::{Engine, EngineError};
-use telar_core::protocol::{DataMap, NonEmptyString, parse_exact_json, sha256_bytes_hex};
+use telar_core::protocol::{CaseId, DataMap, NonEmptyString, parse_exact_json, sha256_bytes_hex};
 use telar_core::seat::{SeatHolder, SeatId, SeatIdentity, SeatKey};
 use telar_core::trail::{Entry, TrailStore, Work, WorkEvidence};
 use telar_core::world::Clock;
@@ -181,6 +181,8 @@ struct WireWork {
     ended_at: String,
     #[serde(default)]
     evidence: Option<serde_json::Value>,
+    #[serde(default)]
+    cases: Option<Vec<String>>,
 }
 
 pub const LAST_REPLY_MAX_CHARS: usize = 2_000;
@@ -276,11 +278,20 @@ impl WireWork {
                     .into_non_empty()
             }
         };
+        let mut cases = BTreeSet::new();
+        if let Some(raw_cases) = self.cases {
+            for raw in raw_cases {
+                let cid = CaseId::new(raw.as_str())
+                    .map_err(|e| format!("work.cases contains invalid case id {raw:?}: {e}"))?;
+                cases.insert(cid);
+            }
+        }
         Ok(Work {
             id: text("id", &self.id)?,
             started_at: text("startedAt", &self.started_at)?,
             ended_at: text("endedAt", &self.ended_at)?,
             evidence,
+            cases: cases.into_iter().collect(),
         })
     }
 }
@@ -329,6 +340,8 @@ pub struct SeatRunnerState {
     pub lost_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reply: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub in_flight_cases: Vec<String>,
 }
 
 impl SeatRunnerState {
@@ -336,14 +349,29 @@ impl SeatRunnerState {
         if report.state == RunnerState::Idle {
             self.completed_turns = self.completed_turns.saturating_add(1);
         }
+        if report.state != RunnerState::Working {
+            self.in_flight_cases.clear();
+        }
         self.last_state = report.state;
         self.lost_ref = None;
         self.last_reply = cap_last_reply(report.last_reply.clone());
     }
 
+    pub fn apply_wake_for_cases(&mut self, report: &RunnerReport, cases: Vec<String>) {
+        self.apply_wake(report);
+        self.in_flight_cases = if report.state == RunnerState::Working {
+            cases
+        } else {
+            Vec::new()
+        };
+    }
+
     pub fn apply_poll(&mut self, report: &RunnerReport) -> bool {
         if let Some(reply) = cap_last_reply(report.last_reply.clone()) {
             self.last_reply = Some(reply);
+        }
+        if report.state != RunnerState::Working {
+            self.in_flight_cases.clear();
         }
         if report.state == RunnerState::Ended {
             self.last_state = RunnerState::Ended;
@@ -359,6 +387,7 @@ impl SeatRunnerState {
     pub fn mark_lost(&mut self, runner_ref: &str) {
         self.last_state = RunnerState::Ended;
         self.lost_ref = Some(runner_ref.to_owned());
+        self.in_flight_cases.clear();
     }
 }
 
@@ -444,9 +473,11 @@ pub fn record_report<S: TrailStore, C: Clock>(
         .entries
         .extend(hold_reported(engine, seat_id, report, refused.as_deref())?);
     for work in &report.work {
+        let mut sanitized = work.clone();
+        sanitized.cases.retain(|cid| engine.snapshot(cid).is_some());
         recorded
             .entries
-            .extend(engine.record_work(seat_id, work.clone())?);
+            .extend(engine.record_work(seat_id, sanitized)?);
     }
     Ok(recorded)
 }
@@ -623,6 +654,7 @@ mod tests {
             started_at: text("2026-11-30T10:00:00Z"),
             ended_at: text("2026-11-30T10:00:05Z"),
             evidence: None,
+            cases: Vec::new(),
         };
         assert!(!state.apply_poll(&RunnerReport {
             runner_ref: String::from("thread-1"),
@@ -714,7 +746,7 @@ mod tests {
 
     #[test]
     fn seat_ref_serializes_seat_key_in_trail_snake_case() {
-        use telar_core::protocol::{CaseId, FieldName, ProtocolName};
+        use telar_core::protocol::{FieldName, ProtocolName};
         let render = |binding: SeatKey| {
             serde_json::to_value(&SeatRef {
                 installation: String::from("acme"),
@@ -746,5 +778,55 @@ mod tests {
             }),
             serde_json::json!({"kind": "ancestor", "protocol": "sprint", "case_id": "c-000001"})
         );
+    }
+
+    #[test]
+    fn parse_runner_report_normalizes_optional_work_cases() {
+        let with_cases = parse_runner_report(
+            r#"{"ref":"t-1","state":"idle","work":[{"id":"w-1","startedAt":"2026-11-30T10:00:00.000Z","endedAt":"2026-11-30T10:00:05.000Z","cases":["c-000003","c-000001","c-000003"]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            with_cases.work[0].cases,
+            vec![
+                CaseId::new("c-000001").unwrap(),
+                CaseId::new("c-000003").unwrap(),
+            ]
+        );
+        let without = parse_runner_report(
+            r#"{"ref":"t-1","state":"idle","work":[{"id":"w-2","startedAt":"2026-11-30T10:00:00.000Z","endedAt":"2026-11-30T10:00:05.000Z"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(without.work[0].cases, Vec::new());
+        let bad = parse_runner_report(
+            r#"{"ref":"t-1","state":"idle","work":[{"id":"w-3","startedAt":"2026-11-30T10:00:00.000Z","endedAt":"2026-11-30T10:00:05.000Z","cases":[""]}]}"#,
+        );
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn seat_runner_state_keeps_in_flight_cases_while_working_and_clears_on_finish() {
+        let rep = |state: RunnerState| RunnerReport {
+            runner_ref: String::from("t-1"),
+            state,
+            holder: BTreeMap::new(),
+            identity: None,
+            work: Vec::new(),
+            answers: Vec::new(),
+            last_reply: None,
+        };
+        let mut st = SeatRunnerState::default();
+        let cases = vec![String::from("c-000001"), String::from("c-000002")];
+        st.apply_wake_for_cases(&rep(RunnerState::Working), cases.clone());
+        assert_eq!(st.in_flight_cases, cases);
+        assert!(!st.apply_poll(&rep(RunnerState::Working)));
+        assert_eq!(st.in_flight_cases, cases);
+        assert!(!st.apply_poll(&rep(RunnerState::Idle)));
+        assert_eq!(st.in_flight_cases, Vec::<String>::new());
+        st.apply_wake_for_cases(&rep(RunnerState::Idle), cases.clone());
+        assert_eq!(st.in_flight_cases, Vec::<String>::new());
+        st.apply_wake_for_cases(&rep(RunnerState::Working), cases);
+        st.mark_lost("t-1");
+        assert_eq!(st.in_flight_cases, Vec::<String>::new());
     }
 }

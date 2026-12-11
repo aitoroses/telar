@@ -1,6 +1,6 @@
 use super::evidence::{WorkEvidence, drop_legacy_duration_ms, parse_readings, write_work_evidence};
 use super::{Fact, TrailError, check_allowed_fields, malformed, req_str};
-use crate::protocol::{ExactJson, NonEmptyString};
+use crate::protocol::{CaseId, ExactJson, NonEmptyString};
 use crate::seat::SeatId;
 use std::collections::BTreeMap;
 
@@ -12,6 +12,7 @@ pub struct Work {
     pub started_at: NonEmptyString,
     pub ended_at: NonEmptyString,
     pub evidence: Option<WorkEvidence>,
+    pub cases: Vec<CaseId>,
 }
 
 pub(super) fn parse_work_recorded(obj: &BTreeMap<String, ExactJson>) -> Result<Fact, TrailError> {
@@ -24,6 +25,7 @@ pub(super) fn parse_work_recorded(obj: &BTreeMap<String, ExactJson>) -> Result<F
             "ended_at",
             "evidence",
             "readings",
+            "cases",
         ],
         KIND,
     )?;
@@ -37,6 +39,7 @@ pub(super) fn parse_work_recorded(obj: &BTreeMap<String, ExactJson>) -> Result<F
         NonEmptyString::new(req_str(obj, key, KIND)?).map_err(|e| malformed(KIND, e.to_string()))
     };
     let evidence = parse_work_evidence(obj)?;
+    let cases = parse_work_cases(obj)?;
     Ok(Fact::WorkRecorded {
         seat_id: SeatId::new(req_str(obj, "seat_id", KIND)?)
             .map_err(|e| malformed(KIND, e.to_string()))?,
@@ -45,8 +48,27 @@ pub(super) fn parse_work_recorded(obj: &BTreeMap<String, ExactJson>) -> Result<F
             started_at: text("started_at")?,
             ended_at: text("ended_at")?,
             evidence,
+            cases,
         },
     })
+}
+
+fn parse_work_cases(obj: &BTreeMap<String, ExactJson>) -> Result<Vec<CaseId>, TrailError> {
+    match obj.get("cases") {
+        None | Some(ExactJson::Null) => Ok(Vec::new()),
+        Some(ExactJson::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let raw = item
+                    .as_str()
+                    .ok_or_else(|| malformed(KIND, "cases entries must be case id strings"))?;
+                let cid = CaseId::new(raw).map_err(|e| malformed(KIND, e.to_string()))?;
+                out.push(cid);
+            }
+            Ok(out)
+        }
+        Some(_) => Err(malformed(KIND, "cases must be an array of case ids")),
+    }
 }
 
 fn parse_work_evidence(
@@ -78,4 +100,8 @@ pub(super) fn write_work_recorded(
     map.insert(String::from("started_at"), text(work.started_at.as_str()));
     map.insert(String::from("ended_at"), text(work.ended_at.as_str()));
     write_work_evidence(map, work.evidence.as_ref());
+    if !work.cases.is_empty() {
+        let items = work.cases.iter().map(|c| text(c.as_str())).collect();
+        map.insert(String::from("cases"), ExactJson::Array(items));
+    }
 }

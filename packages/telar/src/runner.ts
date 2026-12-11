@@ -33,6 +33,7 @@ export interface RunnerWork {
   readonly startedAt: string;
   readonly endedAt: string;
   readonly evidence?: WorkEvidence | undefined;
+  readonly cases?: readonly string[] | undefined;
 }
 
 /** How a command in the runner's thread finds this seat without TELAR_SEAT (ADR 0051 §6). */
