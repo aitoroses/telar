@@ -1,18 +1,22 @@
-use super::config::HostConfig;
 use super::draft::OpenedTrail;
 use super::home::InstallationHome;
+use super::host::LoadedHost;
 use super::js_transport::JsTransport;
 use super::refusal::cli_refusal;
 use super::runner_impl::InstallationWorld;
+use core::slice;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::iter;
 use telar_core::case::Refusal;
-use telar_core::protocol::{InstallationSpec, ProtocolName, data_map_to_value, parse_exact_json};
+use telar_core::protocol::{
+    InstallationSpec, NonEmptyString, ProtocolName, data_map_to_value, parse_exact_json,
+};
+use telar_core::world::Clock;
 use telar_powers::process::CallDeadline;
 use telar_scenario::plugin::{PluginTransport, StdioFrame};
-use telar_std::host::{SourceInstance, parse_sources, poll_source};
+use telar_std::host::{SourceInstance, format_utc_iso, parse_sources, poll_source};
 
 type DeclaredSources = BTreeMap<String, Vec<String>>;
 
@@ -183,27 +187,73 @@ impl SourceReports {
     }
 }
 
+fn source_poll_args(opened: &mut OpenedTrail, inst: &SourceInstance) -> Value {
+    let mut args = json!({
+        "source": inst.source,
+        "now": format_utc_iso(opened.engine.clock_mut().now_utc_ms().as_i64()),
+        "options": data_map_to_value(&inst.options),
+    });
+    let last = NonEmptyString::new(inst.name.as_str())
+        .ok()
+        .and_then(|name| opened.engine.source_last(&name));
+    if let (Some(last), Some(obj)) = (last, args.as_object_mut()) {
+        obj.insert(
+            String::from("last"),
+            json!({ "key": last.key.as_str(), "at": last.at.as_str() }),
+        );
+    }
+    args
+}
+
+fn reply_has_events(reply: &Result<Value, String>) -> bool {
+    reply
+        .as_ref()
+        .ok()
+        .and_then(|value| value.get("events"))
+        .and_then(Value::as_array)
+        .is_some_and(|events| !events.is_empty())
+}
+
 pub(super) fn poll_sources(
     opened: &mut OpenedTrail,
-    config: &HostConfig,
+    loaded: &LoadedHost,
     home: &InstallationHome,
     reports: &mut SourceReports,
     err: &mut impl Write,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let config = &loaded.config;
     if config.sources.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
+    opened.commit_if_writing()?;
     let mut world = match InstallationWorld::open(config, home) {
         Ok(world) => world,
-        Err(message) => return reports.report(err, "*", "", message),
+        Err(message) => {
+            reports.report(err, "*", "", message)?;
+            return Ok(true);
+        }
     };
+    let known = slice::from_ref(config.spec.cases());
     for inst in &config.sources {
-        let poll = poll_source(&mut opened.engine, inst, |point, args| {
-            world.exchange(point, args)
-        });
+        let args = source_poll_args(opened, inst);
+        let reply = world.exchange("source:poll", args);
+        let has_events = reply_has_events(&reply);
+        if has_events {
+            opened.ensure_write(known)?;
+            if !loaded.fingerprint_matches() {
+                opened.commit_if_writing()?;
+                return Ok(false);
+            }
+        } else if !loaded.fingerprint_matches() {
+            return Ok(false);
+        }
+        let poll = poll_source(&mut opened.engine, inst, |_, _| reply);
+        if has_events {
+            opened.commit_if_writing()?;
+        }
         for problem in poll.problems {
             reports.report(err, &inst.name, &problem.key, problem.message)?;
         }
     }
-    Ok(())
+    Ok(true)
 }

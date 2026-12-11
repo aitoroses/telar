@@ -1034,6 +1034,24 @@ impl InstallationHome {
         serde_json::from_str(&raw).map_err(|e| format!("STATE_ERROR: invalid {file}: {e}"))
     }
 
+    pub(super) fn write_state_map_if_changed<T: Serialize>(
+        &self,
+        file: &str,
+        map: &BTreeMap<String, T>,
+    ) -> Result<(), String> {
+        let state = self.state_files()?;
+        let text = format!(
+            "{}\n",
+            serde_json::to_string_pretty(map).map_err(|e| e.to_string())?
+        );
+        if state.probe_exists(file).unwrap_or(false)
+            && state.read_to_string(file).ok().as_deref() == Some(text.as_str())
+        {
+            return Ok(());
+        }
+        self.write_state_map(file, map)
+    }
+
     pub(super) fn write_state_map<T: Serialize>(
         &self,
         file: &str,
@@ -1196,6 +1214,12 @@ impl InstallationHome {
 
     pub(super) fn clear_last_error(&self) -> Result<(), String> {
         let state = self.state_files()?;
+        if !state
+            .probe_exists(LAST_ERROR)
+            .map_err(|e| format!("STATE_ERROR: {e}"))?
+        {
+            return Ok(());
+        }
         let _ = state
             .remove_file(LAST_ERROR)
             .map_err(|e| format!("STATE_ERROR: {e}"))?;

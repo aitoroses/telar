@@ -6,11 +6,9 @@ use super::home::{
     try_lock_host_with_retry,
 };
 use super::host::{
-    HostMode, LoadedHost, ensure_trail_initialized, execute_pass, load_host_state,
-    mint_clock_power, reload_if_changed,
+    HostMode, HostSession, ensure_trail_initialized, load_host_state, mint_clock_power,
 };
 use super::refusal::{cli_refusal, render_refusal};
-use super::sources::SourceReports;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -31,9 +29,8 @@ const MAX_BACKOFF_MS: i64 = 60_000;
 struct SupervisedInstance {
     home: InstallationHome,
     config_dir: PathBuf,
+    session: Option<HostSession>,
     lock: Option<HeldLock>,
-    loaded: Option<LoadedHost>,
-    reports: SourceReports,
     next_due_ms: i64,
     last_poll_ms: i64,
     consecutive_errors: u32,
@@ -44,9 +41,8 @@ impl SupervisedInstance {
         Self {
             home: reg.home,
             config_dir: reg.config_dir,
+            session: None,
             lock: None,
-            loaded: None,
-            reports: SourceReports::default(),
             next_due_ms: 0,
             last_poll_ms: DEFAULT_BACKOFF_BASE_MS,
             consecutive_errors: 0,
@@ -115,7 +111,7 @@ impl Supervisor {
         };
         if existing.config_dir != reg.config_dir {
             existing.config_dir = reg.config_dir;
-            existing.loaded = None;
+            existing.session = None;
             existing.next_due_ms = 0;
         }
     }
@@ -147,7 +143,7 @@ impl Supervisor {
             Ok(Some(meta)) => {
                 if inst.config_dir != meta.config_dir {
                     inst.config_dir = meta.config_dir;
-                    inst.loaded = None;
+                    inst.session = None;
                 }
                 tick_instance(inst, clock);
             }
@@ -227,7 +223,7 @@ fn tick_instance(inst: &mut SupervisedInstance, clock: &ClockPower) {
                 .saturating_add(inst.last_poll_ms);
         }
         Err(msg) => {
-            inst.loaded = None;
+            inst.session = None;
             record_fault(inst, clock, &msg);
         }
     }
@@ -303,9 +299,7 @@ fn acquire_lock(inst: &mut SupervisedInstance, clock: &ClockPower) -> bool {
 }
 
 fn run_instance_pass(inst: &mut SupervisedInstance, log: &mut impl Write) -> Result<u64, String> {
-    if let Some(loaded) = inst.loaded.as_mut() {
-        reload_if_changed(&inst.config_dir, &inst.home, loaded)?;
-    } else {
+    if inst.session.is_none() {
         let loaded = load_host_state(&inst.config_dir)?;
         if loaded.config.name != inst.home.name {
             return Err(render_refusal(&cli_refusal(
@@ -320,14 +314,19 @@ fn run_instance_pass(inst: &mut SupervisedInstance, log: &mut impl Write) -> Res
         inst.home.ensure_data_and_state_dirs()?;
         inst.home
             .record_disk_budget(loaded.config.disk_budget_bytes)?;
-        inst.loaded = Some(loaded);
+        ensure_trail_initialized(&loaded.config, &loaded.plugins, &inst.home)?;
+        inst.session = Some(HostSession::from_loaded(
+            inst.config_dir.clone(),
+            loaded,
+            inst.home.clone(),
+            None,
+        ));
     }
-    let Some(loaded) = inst.loaded.as_ref() else {
+    let Some(session) = inst.session.as_mut() else {
         return Err(String::from("HOST_ERROR: host state failed to load"));
     };
-    ensure_trail_initialized(&loaded.config, &loaded.plugins, &inst.home)?;
-    execute_pass(loaded, &inst.home, (&mut inst.reports, log))?;
-    Ok(loaded.config.poll_interval_ms)
+    let _ = session.run_pass(log)?;
+    Ok(session.poll_interval_ms())
 }
 
 fn append_stamped(home: &InstallationHome, clock: &ClockPower, record: &HostLastError) {

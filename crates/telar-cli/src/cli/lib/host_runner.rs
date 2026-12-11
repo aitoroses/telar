@@ -25,7 +25,7 @@ use telar_core::protocol::{
 };
 use telar_core::seat::{SeatHolder, SeatId, SeatKey, SeatLabels, SeatRecord};
 use telar_core::trail::{Entry, Fact, Seq, TrailStore};
-use telar_core::world::{AllowedCommand, Clock, GrantIssuer, ManualClock, PowerKind};
+use telar_core::world::{AllowedCommand, Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
 use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
 use telar_scenario::explore::stranded_cases;
 use telar_std::host::{
@@ -466,13 +466,37 @@ fn clear_runner_failure_if(
     Ok(())
 }
 
+fn finish_seat_pass(
+    err: &mut impl Write,
+    seat: &str,
+    ctx: &mut SeatPassCtx<'_>,
+    passed: Result<(), SeatPassError>,
+    pending_notices: &mut Vec<PendingStuckNotice>,
+) -> Result<Option<String>, String> {
+    report_relay_refusals(err, seat, &ctx.refused)?;
+    report_seat_notes(err, &ctx.notes)?;
+    pending_notices.append(&mut ctx.pending_notices);
+    if ctx.ended_under {
+        writeln!(
+            err,
+            "seat {seat}: its thread ended under it; waking a new one"
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    match passed {
+        Ok(()) | Err(SeatPassError::StuckWake) => Ok(None),
+        Err(SeatPassError::Runner(e)) => report_seat_failure(err, seat, &e).map(|()| None),
+        Err(SeatPassError::Host(e)) => Ok(Some(e)),
+    }
+}
+
 pub(super) fn run_seat_turn_pass(
     config: &HostConfig,
     home: &InstallationHome,
     clock: &dyn Clock,
     (trail, err): (&mut OpenedTrail, &mut impl Write),
     seats: &[ActiveSeatInfo],
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let registry = RunnerRegistry::new(config, home);
     let mut pending_notices = Vec::new();
     let mut pass_err = None;
@@ -498,29 +522,18 @@ pub(super) fn run_seat_turn_pass(
             pending_notices: Vec::new(),
         };
         let passed = pass_seat(&mut ctx);
-        report_relay_refusals(err, &seat.id, &ctx.refused)?;
-        report_seat_notes(err, &ctx.notes)?;
-        pending_notices.extend(ctx.pending_notices);
-        if ctx.ended_under {
-            writeln!(
-                err,
-                "seat {}: its thread ended under it; waking a new one",
-                seat.id
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        match passed {
-            Ok(()) | Err(SeatPassError::StuckWake) => {}
-            Err(SeatPassError::Runner(e)) => report_seat_failure(err, &seat.id, &e)?,
-            Err(SeatPassError::Host(e)) => {
-                pass_err = Some(e);
-                break;
-            }
+        if let Some(err) = finish_seat_pass(err, &seat.id, &mut ctx, passed, &mut pending_notices)?
+        {
+            pass_err = Some(err);
+            break;
         }
     }
     let migrated = migrate_legacy_stuck_notices(config, home, (trail, err));
     let flushed = flush_pending_stuck_notices(config, home, (trail, err), &pending_notices);
-    pass_err.map_or_else(|| migrated.and(flushed), Err)
+    if let Some(err) = pass_err {
+        return Err(err);
+    }
+    migrated.and(flushed).map(|()| registry.runner_spawns())
 }
 
 fn normalize_case_ids(cases: &[CaseId]) -> Vec<CaseId> {
@@ -928,12 +941,12 @@ pub(super) fn end_and_settle_seats<F>(
     (trail, err): (&mut OpenedTrail, &mut impl Write),
     (ended, policy, backoff): (&[SeatId], RoutePolicy, BackoffPolicy),
     still_closable: F,
-) -> Result<(), String>
+) -> Result<u64, String>
 where
     F: Fn(&Engine<SqliteTrailStore, ManualClock>) -> Vec<SeatId>,
 {
     if ended.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let registry = RunnerRegistry::new(config, home);
     let mut ctx = CleanupCtx {
@@ -952,7 +965,8 @@ where
             &still_closable,
         )?;
     }
-    flush_pending_stuck_notices(config, home, (trail, err), &ctx.pending_notices)
+    flush_pending_stuck_notices(config, home, (trail, err), &ctx.pending_notices)?;
+    Ok(registry.runner_spawns())
 }
 
 fn record_cleanup_report(
@@ -1319,28 +1333,84 @@ fn clear_poll_failure(
     })
 }
 
-fn is_pass_backed_off(ctx: &mut SeatPassCtx<'_>, now_ms: i64) -> Result<bool, SeatPassError> {
+fn seat_backoff_status(
+    ctx: &mut SeatPassCtx<'_>,
+    now_ms: i64,
+) -> Result<(bool, bool), SeatPassError> {
     let map: BTreeMap<String, RunnerErrorRecord> = ctx.home.read_state_map(RUNNER_ERRORS)?;
-    let Some(rec) = map
-        .get(&ctx.seat.id)
-        .filter(|r| now_ms < r.next_retry_at_ms)
-    else {
-        return Ok(false);
+    let Some(rec) = map.get(&ctx.seat.id) else {
+        return Ok((false, false));
     };
+    if rec.operation == RunnerOp::End {
+        return Ok((false, false));
+    }
+    if now_ms >= rec.next_retry_at_ms {
+        return Ok((false, true));
+    }
     match rec.operation {
-        RunnerOp::Poll => Ok(true),
+        RunnerOp::Poll => Ok((true, true)),
         RunnerOp::Wake => {
             if !sync_and_refresh_seat(ctx)? {
-                return Ok(true);
+                return Ok((true, true));
             }
             let digest = ctx
                 .seat
                 .work
                 .digest()
                 .map_err(|e| format!("HOST_ERROR: {e}"))?;
-            Ok(rec.work_digest.as_deref() == Some(digest.as_str()))
+            Ok((rec.work_digest.as_deref() == Some(digest.as_str()), true))
         }
-        RunnerOp::End => Ok(false),
+        RunnerOp::End => Ok((false, false)),
+    }
+}
+
+pub(super) fn can_skip_idle_poll(
+    state: &SeatRunnerState,
+    prev_turn: Option<&TurnRecord>,
+    seat: &ActiveSeatInfo,
+    (ref_id, config_name, now_ms): (&str, &str, TimestampMs),
+) -> Result<bool, String> {
+    if state.last_state != RunnerState::Idle {
+        return Ok(false);
+    }
+    if prev_turn.map(|t| t.phase) != Some(TurnPhase::Clear) {
+        return Ok(false);
+    }
+    let turn_marker = prev_turn.map_or_else(
+        || format!("turn:{}", state.completed_turns),
+        |turn| turn.told_turn.clone(),
+    );
+    let idle_snapshot = ThreadSnapshot {
+        id: ref_id.to_owned(),
+        title: format!("telar {config_name} {} · {}", seat.id, seat.role),
+        status: ThreadStatus::Idle,
+        turn_marker,
+    };
+    let cases = seat_case_strings(&seat.cases);
+    let outcome = decide_turn(prev_turn, &seat.work, cases, &idle_snapshot, now_ms)
+        .map_err(|e| format!("HOST_ERROR: {e}"))?;
+    Ok(matches!(outcome, TurnOutcome::NoOp))
+}
+
+fn polled_snapshot(
+    config_name: &str,
+    seat: &ActiveSeatInfo,
+    ref_id: &str,
+    state: &SeatRunnerState,
+    polled: &RunnerReport,
+) -> ThreadSnapshot {
+    let turn_marker = polled.work.last().map_or_else(
+        || format!("turn:{}", state.completed_turns),
+        |w| format!("turn:{}:{}", state.completed_turns, w.id.as_str()),
+    );
+    ThreadSnapshot {
+        id: ref_id.to_owned(),
+        title: format!("telar {config_name} {} · {}", seat.id, seat.role),
+        status: match state.last_state {
+            RunnerState::Working => ThreadStatus::Busy,
+            RunnerState::Idle | RunnerState::Ended => ThreadStatus::Idle,
+        },
+        turn_marker,
     }
 }
 
@@ -1365,8 +1435,20 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
     let Some(ref_id) = seat_ref(ctx, &mut state)? else {
         return wake_initial_seat(ctx, &mut state);
     };
-    let now_ms = ctx.clock.now_utc_ms().as_i64();
-    if is_pass_backed_off(ctx, now_ms)? {
+    let now = ctx.clock.now_utc_ms();
+    let (backed_off, has_error) = seat_backoff_status(ctx, now.as_i64())?;
+    if backed_off {
+        return Ok(());
+    }
+    let prev = home.read_turn(&ctx.seat.id)?;
+    if !has_error
+        && can_skip_idle_poll(
+            &state,
+            prev.as_ref(),
+            &ctx.seat,
+            (&ref_id, &config.name, now),
+        )?
+    {
         return Ok(());
     }
     let polled = match ctx.registry.poll(
@@ -1381,7 +1463,7 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
         Ok(polled) => polled,
         Err(err) => {
             reset_wake_failed_turn(home, &ctx.seat.id)?;
-            return handle_poll_failure(ctx, state.last_reply.clone(), &err, now_ms);
+            return handle_poll_failure(ctx, state.last_reply.clone(), &err, now.as_i64());
         }
     };
     clear_poll_failure(home, &ctx.seat.id, polled.state)?;
@@ -1391,21 +1473,8 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
     if !sync_and_refresh_seat(ctx)? {
         return Ok(());
     }
-    let seat = &ctx.seat;
-    let turn_marker = polled.work.last().map_or_else(
-        || format!("turn:{}", state.completed_turns),
-        |w| format!("turn:{}:{}", state.completed_turns, w.id.as_str()),
-    );
-    let snapshot = ThreadSnapshot {
-        id: ref_id.clone(),
-        title: format!("telar {} {} · {}", config.name, seat.id, seat.role),
-        status: match state.last_state {
-            RunnerState::Working => ThreadStatus::Busy,
-            RunnerState::Idle | RunnerState::Ended => ThreadStatus::Idle,
-        },
-        turn_marker,
-    };
-    let prev = home.read_turn(&seat.id)?;
+    let snapshot = polled_snapshot(&config.name, &ctx.seat, &ref_id, &state, &polled);
+    let prev = home.read_turn(&ctx.seat.id)?;
     apply_pass_outcome(ctx, &ref_id, &mut state, prev.as_ref(), &snapshot)
 }
 

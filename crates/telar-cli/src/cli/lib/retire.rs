@@ -107,7 +107,7 @@ fn settle_every_seat(
     let active = active_seat_ids(&opened.engine);
     opened.commit()?;
     let clock = mint_clock_power()?;
-    end_and_settle_seats(
+    let _ = end_and_settle_seats(
         (config, home, &clock),
         (&mut *opened, err),
         (
