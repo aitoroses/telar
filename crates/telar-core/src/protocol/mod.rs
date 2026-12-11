@@ -1,6 +1,6 @@
 mod lib;
 
-pub use self::lib::canonicalize_exact;
+pub use self::lib::{canonicalize_exact, is_blank};
 pub use self::lib::{
     AckDecl, ActionDecl, ActionId, AdmittedRoleAnswerShape, ArgValue, Attempt, Audience,
     AuthorizationTarget, BoundByField, BoundKey, BoundLimit, BoundName, BoundSpec, BriefPiece,

@@ -230,25 +230,21 @@ mod tests {
     fn evidence_delegation_admitted_with_reference() {
         let mut w = boot(EvidenceRule::With);
         let before = trail_len(&w.eng);
-        let wrong_kind = submit(
-            &mut w.eng,
-            &w.case,
-            &w.proxy,
-            &json!({"_tag": "Spend", "decisions": [{"decision": "approve", "evidence": [{"kind": "file", "id": "README.md"}]}]}),
-        )
-        .unwrap_err();
-        assert_eq!(wrong_kind.code(), "MISSING_AUTHORIZATION_EVIDENCE");
-        assert_eq!(trail_len(&w.eng), before);
-
-        let blank_ref = submit(
-            &mut w.eng,
-            &w.case,
-            &w.proxy,
-            &json!({"_tag": "Spend", "decisions": [{"decision": "approve", "evidence": [{"kind": "user-message", "id": "   "}]}]}),
-        )
-        .unwrap_err();
-        assert_eq!(blank_ref.code(), "MISSING_AUTHORIZATION_EVIDENCE");
-        assert_eq!(trail_len(&w.eng), before);
+        for bad in [
+            json!({"kind": "file", "id": "README.md"}),
+            json!({"kind": "user-message", "id": "   "}),
+            json!({"kind": "user-message", "id": "\u{0085}"}),
+        ] {
+            let err = submit(
+                &mut w.eng,
+                &w.case,
+                &w.proxy,
+                &json!({"_tag": "Spend", "decisions": [{"decision": "approve", "evidence": [bad]}]}),
+            )
+            .unwrap_err();
+            assert_eq!(err.code(), "MISSING_AUTHORIZATION_EVIDENCE");
+            assert_eq!(trail_len(&w.eng), before);
+        }
 
         let entries = submit(
             &mut w.eng,
@@ -491,10 +487,19 @@ mod tests {
             json!([{"role": "proxy", "forRole": "owner", "field": "decisions/ evidence", "kinds": ["user-message"]}]),
         );
         assert_invalid_delegation(
+            json!([{"role": "proxy", "forRole": "owner", "field": "decisions/\u{0085}/evidence", "kinds": ["user-message"]}]),
+        );
+        assert_invalid_delegation(
+            json!([{"role": "proxy", "forRole": "owner", "field": "decisions/\u{0085}evidence", "kinds": ["user-message"]}]),
+        );
+        assert_invalid_delegation(
             json!([{"role": "proxy", "forRole": "owner", "field": "decisions/*/evidence", "kinds": []}]),
         );
         assert_invalid_delegation(
             json!([{"role": "proxy", "forRole": "owner", "field": "decisions/*/evidence", "kinds": ["   "]}]),
+        );
+        assert_invalid_delegation(
+            json!([{"role": "proxy", "forRole": "owner", "field": "decisions/*/evidence", "kinds": ["\u{0085}"]}]),
         );
     }
 

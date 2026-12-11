@@ -2,7 +2,10 @@ use super::grants::{GITHUB_TOKEN_SECRET_REF, NetworkGrantDecl};
 use super::ids::{ClassName, MessageKindName, RoleName, SchemaName, StepName};
 use super::jcs::ExactJson;
 use super::schema::{TypeSchema, TypeSchemaKind, find_schema_ref_issues};
-use super::spec::{CasesSpec, EvidenceDelegationDecl, RosterSpec, SpecProblem, SpecProblemKind};
+use super::spec::{
+    CasesSpec, EvidenceDelegationDecl, RosterSpec, SpecProblem, SpecProblemKind, is_blank,
+    trim_blank,
+};
 use super::spec_protocol::{AuthorizationTarget, MessageDecl, NeedSpec, ProtocolSpec, StepSpec};
 use super::template::ParsedTemplate;
 use std::collections::{BTreeMap, BTreeSet};
@@ -396,7 +399,7 @@ fn verify_evidence_path_and_kinds(
         .field
         .as_str()
         .split(['.', '/'])
-        .any(|seg| seg.trim().is_empty() || seg != seg.trim());
+        .any(|seg| is_blank(seg) || trim_blank(seg) != seg);
     if invalid_field {
         problems.push(SpecProblem::new(
             &format!("{base}.field"),
@@ -412,7 +415,7 @@ fn verify_evidence_path_and_kinds(
         ));
     }
     for (ki, kind) in d.kinds.iter().enumerate() {
-        if kind.as_str().trim().is_empty() {
+        if is_blank(kind.as_str()) {
             problems.push(SpecProblem::new(
                 &format!("{base}.kinds[{ki}]"),
                 "delegatedWithEvidence kind must not be blank",

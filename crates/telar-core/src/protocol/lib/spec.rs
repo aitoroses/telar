@@ -127,6 +127,32 @@ pub struct EvidenceDelegationDecl {
     pub kinds: Vec<NonEmptyString>,
 }
 
+const fn is_blank_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0009}'..='\u{000D}'
+            | '\u{0020}'
+            | '\u{0085}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+    )
+}
+
+pub(super) fn trim_blank(s: &str) -> &str {
+    s.trim_matches(is_blank_char)
+}
+
+#[must_use]
+pub fn is_blank(s: &str) -> bool {
+    trim_blank(s).is_empty()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(from = "RawClassDecl")]
 pub struct ClassDecl {

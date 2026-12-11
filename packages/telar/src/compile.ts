@@ -1629,6 +1629,34 @@ function lowerRoleBriefMap(
   return out;
 }
 
+function isEvidenceBlankCode(code: number): boolean {
+  return (
+    (code >= 0x0009 && code <= 0x000d) ||
+    code === 0x0020 ||
+    code === 0x0085 ||
+    code === 0x00a0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000
+  );
+}
+
+function trimEvidenceBlank(s: string): string {
+  let start = 0;
+  let end = s.length;
+  while (start < end && isEvidenceBlankCode(s.charCodeAt(start))) start += 1;
+  while (end > start && isEvidenceBlankCode(s.charCodeAt(end - 1))) end -= 1;
+  return s.slice(start, end);
+}
+
+function isEvidenceBlank(s: string): boolean {
+  return trimEvidenceBlank(s).length === 0;
+}
+
 function checkUpcasterId(id: string, path: string): string {
   if (!isValidUpcasterId(id)) {
     fail(path, `upcaster id ${JSON.stringify(id)} must be <installation>/upcaster/<name>/<v>`);
@@ -2062,15 +2090,17 @@ export function compile(inst: Installation): TelarSpecV1 {
               );
             }
             if (
-              d.field.trim().length === 0 ||
-              d.field.split(/[./]/).some((seg) => seg.trim().length === 0 || seg !== seg.trim())
+              isEvidenceBlank(d.field) ||
+              d.field
+                .split(/[./]/)
+                .some((seg) => isEvidenceBlank(seg) || trimEvidenceBlank(seg) !== seg)
             ) {
               fail(`${base}.field`, `invalid evidence field path ${JSON.stringify(d.field)}`);
             }
             const [firstKind, ...restKinds] = d.kinds;
             const seenKinds = new Set<string>();
             for (const [kIdx, kind] of d.kinds.entries()) {
-              if (kind.trim().length === 0) {
+              if (isEvidenceBlank(kind)) {
                 fail(`${base}.kinds[${String(kIdx)}]`, "evidence kind must not be empty");
               }
               if (seenKinds.has(kind)) {

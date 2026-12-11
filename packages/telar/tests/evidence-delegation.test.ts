@@ -197,4 +197,49 @@ describe("defineClass delegatedWithEvidence", () => {
       ),
     ).toThrow(SpecCompileError);
   });
+
+  it("matches core blankness rule for U+0085 in paths and kinds", () => {
+    expect(() =>
+      buildSpec(
+        defineClass("money", {
+          authorized: [owner],
+          delegatedWithEvidence: [
+            {
+              role: proxy,
+              for: owner,
+              field: "decisions/\u0085/evidence",
+              kinds: ["user-message"],
+            },
+          ],
+        }),
+      ),
+    ).toThrow(SpecCompileError);
+
+    expect(() =>
+      buildSpec(
+        defineClass("money", {
+          authorized: [owner],
+          delegatedWithEvidence: [
+            {
+              role: proxy,
+              for: owner,
+              field: "decisions/\u0085evidence",
+              kinds: ["user-message"],
+            },
+          ],
+        }),
+      ),
+    ).toThrow(SpecCompileError);
+
+    expect(() =>
+      buildSpec(
+        defineClass("money", {
+          authorized: [owner],
+          delegatedWithEvidence: [
+            { role: proxy, for: owner, field: "evidence", kinds: ["\u0085"] },
+          ],
+        }),
+      ),
+    ).toThrow(SpecCompileError);
+  });
 });

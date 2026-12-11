@@ -8,7 +8,7 @@ use crate::protocol::{
     ExactJson, FactId, FieldSchema, ManagedFieldSource, MessageKindName, NeedSpec, NonEmptyString,
     ProtocolName, ProtocolSpec, RecordDataSource, RecordMode, RoleName, SchemaName, SeatField,
     StepBound, StepName, StepSpec, TypeSchema, TypeSchemaKind, ValidatorRegistry, WithdrawSpec,
-    validate_data_map, validate_value,
+    is_blank, validate_data_map, validate_value,
 };
 use crate::seat::{EligibleSeat, SeatId};
 use crate::trail::EvidenceRef;
@@ -337,7 +337,7 @@ pub(super) fn verify_recorded_authorization(
 }
 
 fn non_blank(val: Option<&NonEmptyString>) -> bool {
-    val.is_some_and(|s| !s.as_str().trim().is_empty())
+    val.is_some_and(|s| !is_blank(s.as_str()))
 }
 
 fn verify_evidence_refs(
@@ -442,12 +442,12 @@ fn candidate_evidence_ref(value: &ExactJson, kinds: &[NonEmptyString]) -> Option
     let id = obj
         .get("id")
         .and_then(ExactJson::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| !is_blank(s))
         .and_then(|s| NonEmptyString::new(s).ok());
     let url = obj
         .get("url")
         .and_then(ExactJson::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| !is_blank(s))
         .and_then(|s| NonEmptyString::new(s).ok());
     if id.is_none() && url.is_none() {
         return None;
