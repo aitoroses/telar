@@ -6,7 +6,7 @@ mod tests {
     use std::fs;
     use std::io::{BufRead, BufReader};
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Child, ChildStdout, Command, Stdio};
     use telar_cli::cli::{
         WatchEnv, WatchSource, complete_cases_in, complete_cases_with_stats_in,
         watch_case_with_source, watch_show_with_source, watch_status_with_source,
@@ -1182,37 +1182,45 @@ export function call(frame) {
         assert_eq!(status.code(), Some(0), "unexpected watch exit: {status}");
     }
 
-    #[test]
     #[expect(
         clippy::disallowed_methods,
-        reason = "spawns one real telar status --watch binary to verify disk budget crossing wakes"
+        reason = "spawns one real telar status --watch binary in disk watch tests"
     )]
-    fn watch_status_wakes_when_host_log_crosses_disk_budget() {
-        let home = Home::checkable("s5-watch-disk-crossing");
-        let cfg_path = home.config.join("telar.config.ts");
-        let cfg = fs::read_to_string(&cfg_path).unwrap().replace(
-            "name: \"fixture\",",
-            "name: \"fixture\", diskBudgetBytes: 200000,",
-        );
-        fs::write(&cfg_path, cfg).unwrap();
-        home.telar().args(["host", "--once"]).assert().success();
-        let log_path = home.state_dir().join("host.log");
-        fs::write(&log_path, "start\n").unwrap();
-
+    fn spawn_status_watch(home: &Home, args: &[&str]) -> (ChildGuard, BufReader<ChildStdout>) {
         let mut child = Command::new(bin())
             .current_dir(&home.root)
             .env_clear()
             .env("XDG_CONFIG_HOME", home.root.join("xdg-config"))
             .env("XDG_DATA_HOME", home.root.join("xdg-data"))
             .env("XDG_STATE_HOME", home.root.join("xdg-state"))
-            .args(["-i", "fixture", "status", "--watch", "--json"])
+            .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let stdout = child.stdout.take().unwrap();
-        let _guard = ChildGuard { child };
-        let mut reader = BufReader::new(stdout);
+        (ChildGuard { child }, BufReader::new(stdout))
+    }
+
+    fn setup_disk_watch_home(tag: &str, budget: u64) -> Home {
+        let home = Home::checkable(tag);
+        let cfg_path = home.config.join("telar.config.ts");
+        let cfg = fs::read_to_string(&cfg_path).unwrap().replace(
+            "name: \"fixture\",",
+            &format!("name: \"fixture\", diskBudgetBytes: {budget},"),
+        );
+        fs::write(&cfg_path, cfg).unwrap();
+        home.telar().args(["host", "--once"]).assert().success();
+        home
+    }
+
+    #[test]
+    fn watch_status_wakes_when_host_log_crosses_disk_budget() {
+        let home = setup_disk_watch_home("s5-watch-disk-crossing", 200_000);
+        let log_path = home.state_dir().join("host.log");
+        fs::write(&log_path, "start\n").unwrap();
+        let (_guard, mut reader) =
+            spawn_status_watch(&home, &["-i", "fixture", "status", "--watch", "--json"]);
 
         let first = read_json_line(&mut reader);
         assert_eq!(
@@ -1228,6 +1236,41 @@ export function call(frame) {
             second["instances"][0]["disk"]["overBudget"], true,
             "{second}"
         );
+    }
+
+    #[test]
+    fn watch_status_check_suppresses_same_budget_growth_and_wakes_on_shm_crossing() {
+        let home = setup_disk_watch_home("s5-watch-disk-check-shm", 500_000);
+        let log_path = home.state_dir().join("host.log");
+        let shm_path = home.state_dir().join("payload-shm");
+        fs::write(&log_path, "init").unwrap();
+        fs::write(&shm_path, "init").unwrap();
+        let (_guard, mut reader) = spawn_status_watch(
+            &home,
+            &["-i", "fixture", "status", "--watch", "--check", "--json"],
+        );
+
+        let first = read_json_line(&mut reader);
+        assert_eq!(
+            first["instances"][0]["disk"]["overBudget"], false,
+            "{first}"
+        );
+
+        fs::write(&log_path, vec![b'a'; 100_000]).unwrap();
+        fs::write(&shm_path, vec![b'z'; 600_000]).unwrap();
+
+        let second = read_json_line(&mut reader);
+        assert_eq!(
+            second["instances"][0]["disk"]["overBudget"], true,
+            "same-budget growth should be suppressed and -shm crossing should emit overBudget=true: {second}"
+        );
+        let disk_chk = second["instances"][0]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "disk")
+            .unwrap();
+        assert_eq!(disk_chk["ok"], false, "{disk_chk}");
     }
 
     #[test]

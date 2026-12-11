@@ -6,7 +6,9 @@ use super::{
 use core::fmt;
 use core::time::Duration;
 use notify::event::{AccessKind, AccessMode};
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher, recommended_watcher};
+use notify::{
+    Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher, recommended_watcher,
+};
 use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
@@ -305,12 +307,15 @@ fn build_tree_watcher(
             message: format!("{} is not a directory", target.display()),
         });
     }
-    let mut watcher = recommended_watcher(move |res: notify::Result<Event>| {
-        if let Ok(event) = res
-            && matches_tree_event(&event)
-            && tx.send(WatchChange::Dir).is_err()
-        {}
-    })
+    let config = Config::default().with_follow_symlinks(false);
+    let mut watcher = RecommendedWatcher::new(
+        move |res: notify::Result<Event>| {
+            if let Ok(event) = res {
+                dispatch_tree_event(&event, &tx);
+            }
+        },
+        config,
+    )
     .map_err(|err| watch_err(&err))?;
     watcher
         .watch(&target, RecursiveMode::Recursive)
@@ -318,20 +323,16 @@ fn build_tree_watcher(
     Ok(watcher)
 }
 
-fn matches_tree_event(event: &Event) -> bool {
+fn dispatch_tree_event(event: &Event, tx: &Sender<WatchChange>) {
     if is_ignored_access(event.kind) {
-        return false;
+        return;
     }
-    if event.need_rescan() {
-        return true;
-    }
-    event.paths.iter().any(|path| !is_sqlite_shm(path))
-}
-
-fn is_sqlite_shm(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.ends_with("-shm"))
+    let change = if is_close_write(event.kind) {
+        WatchChange::FileCloseWrite
+    } else {
+        WatchChange::Dir
+    };
+    if tx.send(change).is_err() {}
 }
 
 fn watch_err(err: &notify::Error) -> FilesError {
@@ -343,8 +344,8 @@ fn watch_err(err: &notify::Error) -> FilesError {
 #[cfg(test)]
 mod tests {
     use super::{
-        WatchChange, dispatch_file_event, matches_file_event, matches_json_dir_event,
-        matches_tree_event,
+        WatchChange, dispatch_file_event, dispatch_tree_event, matches_file_event,
+        matches_json_dir_event,
     };
     use notify::event::{AccessKind, AccessMode, DataChange, ModifyKind};
     use notify::{Event, EventKind};
@@ -396,19 +397,28 @@ mod tests {
     }
 
     #[test]
-    fn tree_event_wakes_on_log_and_nested_files_and_ignores_shm_and_reads() {
+    fn tree_event_wakes_on_log_nested_and_shm_writes_while_ignoring_reads() {
         let dir = PathBuf::from("state");
+        let (tx, rx) = mpsc::channel();
         let log_write = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
             .add_path(dir.join("host.log"));
         let nested_write = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
             .add_path(dir.join("roots/work/blob.bin"));
-        let shm_modify = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+        let shm_write = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+            .add_path(dir.join("payload-shm"));
+        let close_write = Event::new(EventKind::Access(AccessKind::Close(AccessMode::Write)))
             .add_path(PathBuf::from("data/trail.sqlite-shm"));
         let log_read = Event::new(EventKind::Access(AccessKind::Close(AccessMode::Read)))
             .add_path(dir.join("host.log"));
-        assert!(matches_tree_event(&log_write));
-        assert!(matches_tree_event(&nested_write));
-        assert!(!matches_tree_event(&shm_modify));
-        assert!(!matches_tree_event(&log_read));
+        dispatch_tree_event(&log_write, &tx);
+        assert_eq!(rx.try_recv().ok(), Some(WatchChange::Dir));
+        dispatch_tree_event(&nested_write, &tx);
+        assert_eq!(rx.try_recv().ok(), Some(WatchChange::Dir));
+        dispatch_tree_event(&shm_write, &tx);
+        assert_eq!(rx.try_recv().ok(), Some(WatchChange::Dir));
+        dispatch_tree_event(&close_write, &tx);
+        assert_eq!(rx.try_recv().ok(), Some(WatchChange::FileCloseWrite));
+        dispatch_tree_event(&log_read, &tx);
+        assert_eq!(rx.try_recv().ok(), None);
     }
 }

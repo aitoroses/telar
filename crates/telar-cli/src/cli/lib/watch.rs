@@ -510,10 +510,16 @@ pub(super) fn status_key(doc: &StatusDoc) -> io::Result<String> {
     for inst in &mut normalized.instances {
         inst.last_pass_at = None;
         inst.last_pass_age_ms = None;
+        let has_measured_disk = inst.disk.is_some();
         if let Some(disk) = &mut inst.disk {
             disk.total_bytes = 0;
             disk.share_bytes = 0;
             disk.state_bytes = 0;
+        }
+        if has_measured_disk && let Some(checks) = &mut inst.checks {
+            for check in checks.iter_mut().filter(|check| check.name == "disk") {
+                check.detail = None;
+            }
         }
     }
     for row in normalized
@@ -559,7 +565,7 @@ pub(super) fn story_key(doc: &StoryDoc) -> io::Result<String> {
 mod tests {
     use super::{
         BurstKind, StateWatch, WatchFlow, WatchFrame, WatchHandle, WatchSource, WatchTarget,
-        open_watcher, run_loop_with,
+        open_watcher, run_loop_with, status_key,
     };
     use crate::cli::lib::Streams;
     use crate::cli::lib::args::Format;
@@ -572,6 +578,7 @@ mod tests {
     use telar_powers::files::FilesPower;
     use telar_powers::process::ExitCode;
     use telar_store::sqlite::SqliteTrailStore;
+    use telar_view::doc::{DiskUsageDoc, StatusCheckDoc, StatusDoc, StatusInstanceDoc};
 
     fn open_rw_trail(home: &InstallationHome) -> SqliteTrailStore {
         fs::create_dir_all(&home.share_dir).unwrap();
@@ -739,5 +746,88 @@ mod tests {
         assert!(probe_acquired);
         let lines: Vec<&str> = str::from_utf8(&out).unwrap().lines().collect();
         assert_eq!(lines, vec!["{\"seq\":null}", "{\"seq\":1}", "{\"seq\":2}"]);
+    }
+
+    fn status_doc_for_key(disk: Option<DiskUsageDoc>, disk_check: StatusCheckDoc) -> StatusDoc {
+        StatusDoc {
+            format: StatusDoc::FORMAT,
+            multi_instance: false,
+            instances: vec![StatusInstanceDoc {
+                name: String::from("demo"),
+                host: String::from("ok"),
+                telar_version: None,
+                cli_version: None,
+                install_name: None,
+                install_version: None,
+                imports: Vec::new(),
+                last_pass_at: None,
+                last_pass_age_ms: None,
+                hint: None,
+                error: None,
+                unobservable: Vec::new(),
+                check_errors: Vec::new(),
+                seat_key_errors: Vec::new(),
+                runner_errors: Vec::new(),
+                pinned: Vec::new(),
+                rotated_seats: Vec::new(),
+                checks: Some(vec![disk_check]),
+                disk,
+            }],
+            your_turn: Vec::new(),
+            stuck: Vec::new(),
+            running: Vec::new(),
+            waiting: Vec::new(),
+            idle: Vec::new(),
+            since: None,
+            next: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn status_key_suppresses_measured_disk_check_detail_but_preserves_unverified_reason() {
+        let chk = |ok, detail: &str| StatusCheckDoc {
+            name: String::from("disk"),
+            ok,
+            detail: Some(detail.to_owned()),
+        };
+        let under_a = status_doc_for_key(
+            Some(DiskUsageDoc {
+                total_bytes: 1_000,
+                share_bytes: 900,
+                state_bytes: 100,
+                budget_bytes: 1_000_000,
+                over_budget: false,
+            }),
+            chk(true, "1.0 KiB / 976.6 KiB"),
+        );
+        let under_b = status_doc_for_key(
+            Some(DiskUsageDoc {
+                total_bytes: 100_000,
+                share_bytes: 900,
+                state_bytes: 99_100,
+                budget_bytes: 1_000_000,
+                over_budget: false,
+            }),
+            chk(true, "97.7 KiB / 976.6 KiB"),
+        );
+        let over = status_doc_for_key(
+            Some(DiskUsageDoc {
+                total_bytes: 2_000_000,
+                share_bytes: 900,
+                state_bytes: 1_999_100,
+                budget_bytes: 1_000_000,
+                over_budget: true,
+            }),
+            chk(false, "disk budget exceeded: 1.9 MiB / 976.6 KiB"),
+        );
+        assert_eq!(status_key(&under_a).unwrap(), status_key(&under_b).unwrap());
+        assert_ne!(status_key(&under_a).unwrap(), status_key(&over).unwrap());
+
+        let unverified_a = status_doc_for_key(None, chk(false, "disk budget unverified: lock"));
+        let unverified_b = status_doc_for_key(None, chk(false, "disk budget unverified: missing"));
+        assert_ne!(
+            status_key(&unverified_a).unwrap(),
+            status_key(&unverified_b).unwrap()
+        );
     }
 }

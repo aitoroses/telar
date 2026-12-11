@@ -156,15 +156,11 @@ mod tests {
     }
 
     #[test]
-    fn files_watcher_add_tree_wakes_on_non_json_and_nested_files_without_following_symlinks() {
-        use std::os::unix::fs::symlink;
-        use std::path::Path;
-
+    fn files_watcher_add_tree_wakes_on_non_json_shm_and_nested_files() {
         let (_share_dir, share_files) = granted_files("files-watch-tree-share");
         let (state_dir, state_files) = granted_files("files-watch-tree-state");
         share_files.write_string("trail.sqlite", "init").unwrap();
         fs::create_dir_all(state_dir.join("roots/work")).unwrap();
-        symlink(Path::new("/"), state_dir.join("loop")).unwrap();
 
         let mut watcher = share_files.watch("trail.sqlite").unwrap();
         assert!(matches!(
@@ -184,6 +180,16 @@ mod tests {
         );
         while watcher.try_recv().is_some() {}
 
+        state_files.write_string("payload-shm", "bytes").unwrap();
+        assert!(
+            watcher
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .is_some(),
+            "expected -shm file write to wake tree watcher"
+        );
+        while watcher.try_recv().is_some() {}
+
         state_files
             .write_string("roots/work/blob.bin", "payload")
             .unwrap();
@@ -193,6 +199,33 @@ mod tests {
                 .unwrap()
                 .is_some(),
             "expected nested file write to wake tree watcher"
+        );
+    }
+
+    #[test]
+    fn files_watcher_add_tree_does_not_follow_symlinks_outside_root() {
+        use std::os::unix::fs::symlink;
+        use std::path::Path;
+
+        let (_share_dir, share_files) = granted_files("files-watch-tree-sym-share");
+        let (state_dir, state_files) = granted_files("files-watch-tree-sym-state");
+        let outside = telar_scratch::scratch("files-watch-tree-outside").unwrap();
+        share_files.write_string("trail.sqlite", "init").unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        symlink(Path::new("/"), state_dir.join("loop")).unwrap();
+        symlink(&outside, state_dir.join("outside-link")).unwrap();
+
+        let mut watcher = share_files.watch("trail.sqlite").unwrap();
+        watcher.add_tree(&state_files, ".").unwrap();
+        while watcher.try_recv().is_some() {}
+
+        fs::write(outside.join("external.txt"), "outside").unwrap();
+        assert!(
+            watcher
+                .recv_timeout(Duration::from_millis(250))
+                .unwrap()
+                .is_none(),
+            "writes inside symlinked outside directory must not wake tree watcher"
         );
     }
 }

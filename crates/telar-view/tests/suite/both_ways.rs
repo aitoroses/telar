@@ -2910,6 +2910,16 @@ mod tests {
         }
     }
 
+    fn sample_pinned() -> Vec<StatusPinnedDoc> {
+        vec![StatusPinnedDoc {
+            case: String::from("c-000005"),
+            protocol: String::from("outcome"),
+            state: String::from("open"),
+            version: "a".repeat(64),
+            why: String::from("not moved yet"),
+        }]
+    }
+
     fn sample_status_instance(now: TimestampMs) -> StatusInstanceInput {
         StatusInstanceInput {
             name: String::from("telar"),
@@ -2946,13 +2956,7 @@ mod tests {
                 fix: String::from("set field"),
             }],
             runner_errors: sample_runner_errors(now),
-            pinned: vec![StatusPinnedDoc {
-                case: String::from("c-000005"),
-                protocol: String::from("outcome"),
-                state: String::from("open"),
-                version: "a".repeat(64),
-                why: String::from("not moved yet"),
-            }],
+            pinned: sample_pinned(),
             rotated_seats: vec![StatusRotatedDoc {
                 role: String::from("builder"),
                 case: Some(String::from("c-000002")),
