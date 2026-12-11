@@ -80,6 +80,10 @@ Across loop ticks, `telar host` and `telar host --all` keep one live engine and 
 - **Lazy write transactions:** the host opens `trail.sqlite` without starting a write transaction up front and begins `BEGIN IMMEDIATE` only when a pass has facts to write (spec adoption or case moves, due deadlines, missing initial cases, source events, check observations, pending actions, seat bindings, runner reports, or seat closures). Unchanged passes skip SQLite write transactions, skip rewriting unchanged state maps, remove `last-error.json` only when it exists, and still update `last-pass.json` so [liveness](#liveness-in-telar-status) stays current.
 - **Idle-seat poll skipping:** for an active ref-holding [seat](../learn/03-roles-seats-and-views.md#seat), the host skips `runner:poll` (zero runner spawns and zero seat-state writes) when its persisted runner state is `Idle`, its turn phase is `Clear`, no poll or wake failure record is active in `runner-errors.json`, and the turn decision evaluates to `NoOp`. A settled idle seat detects an external thread end only when polling resumes (for example, when new work arrives), while `Working`, `Ended`, `Woken`, `WakeFailed`, `Stuck`, failure-recovering, and newly actionable seats remain on the poll path, preserving [runner backoff and wake-failure recovery](#stuck-seats) and out-of-band thread-end detection for active or stuck seats.
 
+## Host pass telemetry
+
+After each completed pass, `telar host` records one row best-effort into regenerable state at `$XDG_STATE_HOME/telar/<name>/host-passes.sqlite` (`seq`, `at_ms`, `duration_ms`, `facts_replayed`, `runner_spawns`, `trail_head_seq`), retaining at most the 5,000 newest rows per insert. Telemetry never mutates `trail.sqlite` and is exposed lazily to views through the [`host_passes`](queries.md#the-read-model) read-model table and the built-in [`hostCost`](std.md#hostcost) (`host-cost`) std view.
+
 ## Running outside a terminal
 
 `telar` installs no background service. Run `telar host` in a terminal, or supervise it with your host OS.

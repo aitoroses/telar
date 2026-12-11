@@ -47,7 +47,7 @@ use telar_powers::process::ExitCode;
 use telar_scenario::plugin::{PluginHost, PluginSet};
 use telar_scenario::runner::RunEvaluators;
 use telar_std::observe::ObserverAnswer;
-use telar_store::sqlite::SqliteTrailStore;
+use telar_store::sqlite::{HostPassRecord, SqliteTrailStore};
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
 
@@ -229,6 +229,7 @@ impl HostSession {
         clock: &dyn Clock,
         err: &mut impl Write,
     ) -> Result<PassStats, String> {
+        let started_ms = clock.now_utc_ms().as_i64();
         if !self.loaded.fingerprint_matches() {
             return Ok(PassStats::default());
         }
@@ -255,6 +256,15 @@ impl HostSession {
                     .saturating_sub(replayed_before);
                 let watch = opened.watch_state()?;
                 self.last_watch = Some(watch);
+                let end_ms = clock.now_utc_ms().as_i64();
+                let record = HostPassRecord {
+                    at_ms: end_ms,
+                    duration_ms: end_ms.saturating_sub(started_ms).max(0),
+                    facts_replayed: i64::try_from(facts_replayed).unwrap_or(i64::MAX),
+                    runner_spawns: i64::try_from(runner_spawns).unwrap_or(i64::MAX),
+                    trail_head_seq: i64::try_from(opened.engine.last_seq()).unwrap_or(i64::MAX),
+                };
+                drop(self.home.record_host_pass(&record));
                 Ok(PassStats {
                     facts_replayed,
                     runner_spawns,

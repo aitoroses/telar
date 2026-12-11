@@ -33,8 +33,11 @@ mod observers;
 mod plugins;
 mod process_stub;
 mod query;
+mod query_cache;
 mod read_bridge;
 mod read_model;
+#[cfg(test)]
+mod read_model_test;
 mod refusal;
 mod release;
 mod replay;

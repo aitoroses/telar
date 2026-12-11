@@ -26,6 +26,7 @@ mod host_runners;
 mod host_sources;
 mod multi_instance_cli;
 mod no_instance_cli;
+mod query_cache_host_cost;
 mod query_cli;
 mod read_power;
 mod readme_walk;

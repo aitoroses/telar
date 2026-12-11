@@ -35,3 +35,4 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [Replay](./replay.md): `telar replay` on the home trail, as host and seat, `NO_TRAIL`, and tampered trails.
 - [Explore](./explore.md): `telar explore`, the `telar.explore.v1` reports, stranded cases, exit codes 0/1/2.
 - [Message acks](./acks.md): read and answer acks, misses, withheld seats, ack drafts by message id.
+- [Query cache and host cost](./query.md): `telar query` materialized cache, checkpointed read models, `host_passes` telemetry, and `host-cost` std view.

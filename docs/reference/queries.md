@@ -36,6 +36,10 @@ export const acme = defineInstallation({ name: "acme", views: [judgmentAccuracy]
 
 [`waivedFindings`](std.md#waivedfindings) (`name: "waived-findings"`) lists child findings on waived rounds as [`WaivedFindingRow`](std-types.md#waivedfindingrow) rows with each finding's case, text, and waiver reason.
 
+### host-cost
+
+[`hostCost`](std.md#hostcost) (`name: "host-cost"`) summarizes [host pass telemetry](host.md#host-pass-telemetry) by UTC hour as [`HostCostRow`](std-types.md#hostcostrow) rows (pass count, idle passes, facts replayed, runner spawns, and duration statistics) and supports `--since` over its `at` time column.
+
 <a id="declaring-installation-queries"></a>
 ## Declaring installation views
 
@@ -133,7 +137,7 @@ assert.deepEqual(checkView(factsOf, {
 
 ## The read model
 
-A view reads the engine's read model as three read-only tables beside the trail's `facts` and `spec_artifacts`. They are not stored facts: telar fills them from a replay of the trail when the SQL names one of them, so a view that does not name them pays nothing for them. telar fills them through the reader's `ReadScope`: every case for the host, and only the cases in the seat's view under `TELAR_SEAT`, so a case out of view stays absent ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md) D2). `cases` and `debts` mirror the `case` and `debt` shapes of `telar.show/1` ([schema](../design/telar.show.v1.schema.json)).
+A view reads the engine's read model as four read-only tables beside the trail's `facts` and `spec_artifacts`. They are not stored facts: telar fills only the tables the SQL names, so a view that does not name them pays nothing for them. Installation queries open the read model through the [engine checkpoint](host.md#engine-checkpoint) (replaying zero facts on a warm checkpoint) and batch temp-table inserts in one transaction. telar fills `cases` and `debts` through the reader's `ReadScope`: every case for the host, and only the cases in the seat's view under `TELAR_SEAT`, so a case out of view stays absent ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md) D2). `cases` and `debts` mirror the `case` and `debt` shapes of `telar.show/1` ([schema](../design/telar.show.v1.schema.json)). `host_passes` is loaded lazily from [host pass telemetry](host.md#host-pass-telemetry) for the host and `view: "all"` seats (empty when no telemetry file exists, in in-memory scenario runs, or for scoped seats).
 
 | Table | Column | Meaning |
 | --- | --- | --- |
@@ -152,6 +156,16 @@ A view reads the engine's read model as three read-only tables beside the trail'
 | | `message` | The message an ack debt answers, or `NULL` |
 | | `bound_reached` | The step whose bound was reached, or `NULL` |
 | `clock` | `now_ms` | One row. `telar query`: the wall clock, at least one millisecond after the last fact. `telar test`: the time of the scenario's last fact |
+| `host_passes` | `seq` | Monotonic pass sequence number |
+| | `at_ms` | UTC millisecond timestamp when the pass finished |
+| | `duration_ms` | Pass duration in milliseconds |
+| | `facts_replayed` | Trail facts replayed during the pass |
+| | `runner_spawns` | Runner calls (`wake`, `poll`, `end`) invoked during the pass |
+| | `trail_head_seq` | Trail head sequence number at the end of the pass |
+
+### Query cache
+
+`telar query` stores materialized row results in a regenerable cache at `$XDG_STATE_HOME/telar/<name>/query-cache.sqlite` ([ADR 0051](../adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)). Each entry is keyed by the SHA-256 of canonical JSON over cache version, view name, SQL, bound parameters, principal, and trail boundary identity (`first_fact_digest`, `last_seq`, `last_fact_digest`). Only read-only statements whose result depends solely on those keyed inputs are cached: SQLite's authorizer must observe only trail and trail-derived tables (`facts`, `spec_artifacts`, `rules_artifacts`, `cases`, `debts`, `json_each`, `json_tree`) and deterministic functions. Queries reading `clock`, `host_passes`, or non-trail/pragma tables, and queries invoking any SQLite date/time function (`date`, `time`, `datetime`, `julianday`, `strftime`, `unixepoch`, `timediff`, `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`) or volatile/host-dependent function (`random`, `randomblob`, `changes`, `last_insert_rowid`, `sqlite_*`) bypass the cache and run uncached. On a cache hit, `telar query` returns the cached rows without opening the read model or executing SQL; on a miss, it stores the result, prunes stale trail-head entries, and caps the table at 256 entries. Any corrupt, stale, or unwritable cache file falls back silently to uncached execution.
 
 ```sql
 SELECT c.id, json_group_array(d.role) AS waitingOn

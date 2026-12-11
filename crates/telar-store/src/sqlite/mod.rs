@@ -1,6 +1,7 @@
 mod lib;
 
 pub use self::lib::{
-    FillReadModel, ReadTable, SelectError, SelectOutcome, SelectQuery, SelectedRow,
-    SqliteTrailStore, StoredNoticeReply, StuckNoticeReplyStore, TableRows, ViewFilter,
+    FillReadModel, HostPassRecord, HostPassRow, HostPassStore, QueryCacheEntry, QueryCacheStore,
+    ReadTable, SelectError, SelectOutcome, SelectQuery, SelectedRow, SqliteTrailStore,
+    StatementAudit, StoredNoticeReply, StuckNoticeReplyStore, TableRows, ViewFilter,
 };

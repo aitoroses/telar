@@ -2,7 +2,7 @@ use super::args::{Cli, CompletionShell};
 use super::context::Context;
 use super::home::{CliEnv, InstallationHome, RegisteredEntry};
 use super::query::{load_views_for_completion_in, open_readonly_store};
-use super::read_model::{Now, select_with_read_model};
+use super::read_model::{Now, select_with_read_model_for_home};
 use super::release::CachePolicy;
 use super::{default_evaluators, default_validators};
 use clap::CommandFactory;
@@ -368,8 +368,13 @@ fn facts() -> Vec<CompletionCandidate> {
         return Vec::new();
     };
     let sql = "SELECT id, kind FROM facts ORDER BY seq DESC LIMIT 200";
-    let Ok(rows) = select_with_read_model(&store, sql, &Map::new(), Now::LastFact, &principal)
-    else {
+    let Ok(rows) = select_with_read_model_for_home(
+        &home,
+        &store,
+        (sql, &Map::new()),
+        Now::LastFact,
+        &principal,
+    ) else {
         return Vec::new();
     };
     rows.into_iter()
@@ -639,7 +644,7 @@ fn query_rows(
     params: &Map<String, Value>,
 ) -> Vec<Map<String, Value>> {
     store
-        .select_rows(sql, params, &[], &mut || Ok(Vec::new()))
+        .select_rows(sql, params, &[], &mut |_| Ok(Vec::new()))
         .unwrap_or_default()
 }
 
@@ -745,7 +750,7 @@ fn read_recent_opened_ids(store: &SqliteTrailStore, prefix: &str) -> Option<Vec<
         "SELECT case_id FROM facts WHERE kind = 'case-opened' ORDER BY seq DESC LIMIT 200"
     };
     let rows = store
-        .select_rows(sql, &params, &[], &mut || Ok(Vec::new()))
+        .select_rows(sql, &params, &[], &mut |_| Ok(Vec::new()))
         .ok()?;
     Some(
         rows.into_iter()
@@ -835,7 +840,7 @@ fn collect_placeholder_keys(raw: &str, out: &mut BTreeSet<String>) {
 fn installation_seats(store: &SqliteTrailStore) -> Option<Vec<CompletionCandidate>> {
     let bound_sql = "SELECT json_extract(payload, '$.seat_id') AS sid, json_extract(payload, '$.role') AS role FROM facts WHERE kind = 'seat-bound' ORDER BY seq ASC";
     let bound = store
-        .select_rows(bound_sql, &Map::new(), &[], &mut || Ok(Vec::new()))
+        .select_rows(bound_sql, &Map::new(), &[], &mut |_| Ok(Vec::new()))
         .ok()?;
     let closed_sql =
         "SELECT json_extract(payload, '$.seat_id') AS sid FROM facts WHERE kind = 'seat-closed'";
