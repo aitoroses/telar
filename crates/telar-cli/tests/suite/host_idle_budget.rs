@@ -471,4 +471,169 @@ mod tests {
         assert_wake_failure_clears_when_work_ends(&w, &mut session, &mut clock);
         assert_poll_failure_recovers_after_backoff(&w, &mut session, &mut clock);
     }
+
+    const CHECK_RACE_INST: &str = concat!(
+        "import { defineInstallation } from \"telar/spec\";\n",
+        "export const race = defineInstallation({\n",
+        "  name: \"race\",\n",
+        "  spec: ({ name }: { readonly name: string }) => ({\n",
+        "    format: \"telar.spec/1\",\n",
+        "    name,\n",
+        "    schemas: { empty: { kind: \"struct\", fields: {} } },\n",
+        "    classes: { ops: { authorizedRoles: [\"lead\"], requires: [], admitsImpossible: false } },\n",
+        "    roles: { lead: { view: \"all\" } },\n",
+        "    checks: { \"ci.green\": { input: \"empty\" } },\n",
+        "    actions: {},\n",
+        "    messages: {},\n",
+        "    root: \"work\",\n",
+        "    protocols: {\n",
+        "      work: {\n",
+        "        states: [\"open\", \"built\", \"done\"],\n",
+        "        start: \"open\",\n",
+        "        final: [\"done\"],\n",
+        "        data: \"empty\",\n",
+        "        children: [],\n",
+        "        steps: [\n",
+        "          { name: \"build\", from: \"open\", to: \"built\", needs: [{ kind: \"answer\", roles: [\"lead\"], shape: \"empty\" }], then: [] },\n",
+        "          { name: \"ship\", from: \"built\", to: \"done\", needs: [{ kind: \"check\", check: \"ci.green\", args: {} }], then: [] },\n",
+        "        ],\n",
+        "      },\n",
+        "    },\n",
+        "    roster: { seating: {}, bindings: { lead: { by: \"all\" } }, caps: {}, grants: {} },\n",
+        "  }) as never,\n",
+        "});\n",
+        "export const { declare, call } = race;\n",
+    );
+
+    fn write_race_config(dir: &Path, check_cmd: &Path) {
+        let cmd_json = serde_json::to_string(&check_cmd.to_string_lossy().into_owned()).unwrap();
+        let cfg = format!(
+            concat!(
+                "import {{ race as installation }} from \"./installation.ts\";\n",
+                "export default installation.config({{\n",
+                "  name: \"race\",\n",
+                "  initialCases: [{{ kind: \"open\", protocol: \"work\", data: {{}} }}],\n",
+                "  checks: {{ command: [{cmd_json}] }},\n",
+                "  seating: {{ roles: {{ lead: {{ manual: true }} }} }},\n",
+                "}} as never);\n"
+            ),
+            cmd_json = cmd_json,
+        );
+        fs::write(dir.join("telar.config.ts"), cfg).unwrap();
+    }
+
+    fn write_exec_script(path: &Path, content: &str) {
+        fs::write(path, content).unwrap();
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    fn race_telar(dir: &Path, xdg: &[PathBuf; 3]) -> Command {
+        let mut c = assert_cmd::cargo::cargo_bin_cmd!("telar");
+        c.current_dir(dir)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("XDG_CONFIG_HOME", &xdg[0])
+            .env("XDG_DATA_HOME", &xdg[1])
+            .env("XDG_STATE_HOME", &xdg[2]);
+        c
+    }
+
+    fn race_case_state(dir: &Path, xdg: &[PathBuf; 3]) -> Value {
+        let out = race_telar(dir, xdg)
+            .args(["case", "c-000001", "--json"])
+            .assert()
+            .code(0);
+        let parsed: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        parsed["state"].clone()
+    }
+
+    fn setup_observer_race_scripts(
+        root: &Path,
+        dir: &Path,
+        xdg: &[PathBuf; 3],
+    ) -> (PathBuf, PathBuf, PathBuf) {
+        let obs_v1 = root.join("obs-v1.sh");
+        let obs_v2 = root.join("obs-v2.sh");
+        let update_log = root.join("update.log");
+        let v2_log = root.join("v2.log");
+        let telar_bin = assert_cmd::cargo::cargo_bin!("telar");
+
+        write_exec_script(
+            &obs_v2,
+            &format!(
+                "#!/bin/sh\nset -eu\ncat >/dev/null\nprintf 'v2\\n' >> '{}'\nprintf '{{\"ok\":false}}\\n'\n",
+                v2_log.display()
+            ),
+        );
+        let v2_cfg = root.join("telar.config.v2.ts");
+        write_race_config(dir, &obs_v2);
+        fs::rename(dir.join("telar.config.ts"), &v2_cfg).unwrap();
+
+        write_exec_script(
+            &obs_v1,
+            &format!(
+                concat!(
+                    "#!/bin/sh\nset -eu\ncat >/dev/null\n",
+                    "cp '{}' '{}'\n",
+                    "XDG_CONFIG_HOME='{}' XDG_DATA_HOME='{}' XDG_STATE_HOME='{}' '{}' update > '{}' 2>&1\n",
+                    "printf '{{\"ok\":true}}\\n'\n"
+                ),
+                v2_cfg.display(),
+                dir.join("telar.config.ts").display(),
+                xdg[0].display(),
+                xdg[1].display(),
+                xdg[2].display(),
+                telar_bin.display(),
+                update_log.display()
+            ),
+        );
+        (obs_v1, update_log, v2_log)
+    }
+
+    #[test]
+    fn check_observer_raced_by_telar_update_drops_stale_observation() {
+        let root = scratch("host-observer-update-race").unwrap();
+        let dir = root.join("team");
+        let xdg = [root.join("cfg"), root.join("data"), root.join("state")];
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("installation.ts"), CHECK_RACE_INST).unwrap();
+        let (obs_v1, update_log, v2_log) = setup_observer_race_scripts(&root, &dir, &xdg);
+
+        race_telar(&dir, &xdg)
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        write_race_config(&dir, &obs_v1);
+        race_telar(&dir, &xdg)
+            .args(["host", "--once"])
+            .assert()
+            .code(0);
+
+        let answer = root.join("answer.json");
+        fs::write(&answer, "{}").unwrap();
+        race_telar(&dir, &xdg)
+            .env("TELAR_SEAT", "race/s-000001")
+            .args(["answer", "c-000001", answer.to_str().unwrap()])
+            .assert()
+            .code(0);
+        assert_eq!(race_case_state(&dir, &xdg), json!("built"));
+
+        race_telar(&dir, &xdg)
+            .args(["host", "--once"])
+            .assert()
+            .code(0);
+        let update_out = fs::read_to_string(&update_log).unwrap();
+        assert!(update_out.contains("UPDATED telar.lock"), "{update_out}");
+        assert_eq!(race_case_state(&dir, &xdg), json!("built"));
+
+        race_telar(&dir, &xdg)
+            .args(["host", "--once"])
+            .assert()
+            .code(0);
+        assert_eq!(fs::read_to_string(&v2_log).unwrap().trim(), "v2");
+        assert_eq!(race_case_state(&dir, &xdg), json!("built"));
+        race_telar(&dir, &xdg).arg("replay").assert().code(0);
+    }
 }

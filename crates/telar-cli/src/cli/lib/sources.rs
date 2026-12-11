@@ -1,6 +1,6 @@
-use super::config::HostConfig;
 use super::draft::OpenedTrail;
 use super::home::InstallationHome;
+use super::host::LoadedHost;
 use super::js_transport::JsTransport;
 use super::refusal::cli_refusal;
 use super::runner_impl::InstallationWorld;
@@ -216,18 +216,22 @@ fn reply_has_events(reply: &Result<Value, String>) -> bool {
 
 pub(super) fn poll_sources(
     opened: &mut OpenedTrail,
-    config: &HostConfig,
+    loaded: &LoadedHost,
     home: &InstallationHome,
     reports: &mut SourceReports,
     err: &mut impl Write,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let config = &loaded.config;
     if config.sources.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     opened.commit_if_writing()?;
     let mut world = match InstallationWorld::open(config, home) {
         Ok(world) => world,
-        Err(message) => return reports.report(err, "*", "", message),
+        Err(message) => {
+            reports.report(err, "*", "", message)?;
+            return Ok(true);
+        }
     };
     let known = slice::from_ref(config.spec.cases());
     for inst in &config.sources {
@@ -236,6 +240,12 @@ pub(super) fn poll_sources(
         let has_events = reply_has_events(&reply);
         if has_events {
             opened.ensure_write(known)?;
+            if !loaded.fingerprint_matches() {
+                opened.commit_if_writing()?;
+                return Ok(false);
+            }
+        } else if !loaded.fingerprint_matches() {
+            return Ok(false);
         }
         let poll = poll_source(&mut opened.engine, inst, |_, _| reply);
         if has_events {
@@ -245,5 +255,5 @@ pub(super) fn poll_sources(
             reports.report(err, &inst.name, &problem.key, problem.message)?;
         }
     }
-    Ok(())
+    Ok(true)
 }

@@ -22,6 +22,8 @@ mod home;
 mod host;
 mod host_openings;
 mod host_runner;
+#[cfg(test)]
+mod host_runner_test;
 mod installation;
 mod js_transport;
 mod lock_schema;

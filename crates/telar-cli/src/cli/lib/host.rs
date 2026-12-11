@@ -67,6 +67,12 @@ pub(super) struct LoadedHost {
     pub fingerprint: ConfigFingerprint,
 }
 
+impl LoadedHost {
+    pub(super) fn fingerprint_matches(&self) -> bool {
+        read_config_fingerprint(&self.config.checkout_dir, &self.watched_locals) == self.fingerprint
+    }
+}
+
 fn read_config_fingerprint(dir: &Path, watched_locals: &[String]) -> ConfigFingerprint {
     let mut fingerprint = BTreeMap::new();
     let files = files_for_dir(dir).ok();
@@ -223,11 +229,7 @@ impl HostSession {
         clock: &dyn Clock,
         err: &mut impl Write,
     ) -> Result<PassStats, String> {
-        if read_config_fingerprint(
-            &self.loaded.config.checkout_dir,
-            &self.loaded.watched_locals,
-        ) != self.loaded.fingerprint
-        {
+        if !self.loaded.fingerprint_matches() {
             return Ok(PassStats::default());
         }
         let replayed_before = match self.sync_or_open(err) {
@@ -240,31 +242,29 @@ impl HostSession {
         let Some(opened) = self.opened.as_mut() else {
             return Err(String::from("HOST_ERROR: host trail session is not open"));
         };
-        let result = execute_opened_pass(
+        match execute_opened_pass(
             opened,
             (&self.loaded, &self.home, clock),
             (&mut self.reports, err),
             self.last_watch,
-        );
-        let runner_spawns = match result {
-            Ok(spawns) => spawns,
+        ) {
+            Ok(runner_spawns) => {
+                let facts_replayed = opened
+                    .engine
+                    .facts_replayed()
+                    .saturating_sub(replayed_before);
+                let watch = opened.watch_state()?;
+                self.last_watch = Some(watch);
+                Ok(PassStats {
+                    facts_replayed,
+                    runner_spawns,
+                })
+            }
             Err(msg) => {
                 drop(self.close(err));
-                return Err(msg);
+                Err(msg)
             }
-        };
-        let Some(opened) = self.opened.as_ref() else {
-            return Err(String::from("HOST_ERROR: host trail session is not open"));
-        };
-        let facts_replayed = opened
-            .engine
-            .facts_replayed()
-            .saturating_sub(replayed_before);
-        self.last_watch = Some(opened.watch_state()?);
-        Ok(PassStats {
-            facts_replayed,
-            runner_spawns,
-        })
+        }
     }
 
     fn sync_or_open(&mut self, err: &mut impl Write) -> Result<u64, String> {
@@ -476,14 +476,16 @@ fn execute_opened_pass(
 ) -> Result<u64, String> {
     let config = &loaded.config;
     let keep_going = adopt_and_move_for_host(opened, (&config.spec, &loaded.module, home), || {
-        read_config_fingerprint(&config.checkout_dir, &loaded.watched_locals) == loaded.fingerprint
+        loaded.fingerprint_matches()
     })?;
     if !keep_going {
         return Ok(0);
     }
     let (attempted_displaced, displaced_spawns) =
         close_displaced_seats(opened, config, home, clock, &mut *err)?;
-    let seats = prepare_pass_state(opened, config, home, clock, (reports, &mut *err))?;
+    let Some(seats) = prepare_pass_state(opened, loaded, home, clock, (reports, &mut *err))? else {
+        return Ok(displaced_spawns);
+    };
     let turn_spawns = run_seat_turn_pass(config, home, clock, (opened, &mut *err), &seats)?;
     let ended_spawns = close_ended_seats(
         opened,
@@ -540,25 +542,30 @@ pub(super) fn hold_host_lock(home: &InstallationHome) -> Result<HeldLock, Refusa
 
 fn prepare_pass_state(
     opened: &mut OpenedTrail,
-    config: &HostConfig,
+    loaded: &LoadedHost,
     home: &InstallationHome,
     clock: &dyn Clock,
     (reports, err): (&mut SourceReports, &mut impl Write),
-) -> Result<Vec<ActiveSeatInfo>, String> {
+) -> Result<Option<Vec<ActiveSeatInfo>>, String> {
+    let config = &loaded.config;
     advance_live_clock(opened, config, clock)?;
     open_initial_cases(
         opened,
         &config.initial_cases,
         slice::from_ref(config.spec.cases()),
     )?;
-    poll_sources(opened, config, home, reports, err)?;
-    let faults = observe_awaited_checks(opened, config, home, err)?;
+    if !poll_sources(opened, loaded, home, reports, err)? {
+        return Ok(None);
+    }
+    let Some(faults) = observe_awaited_checks(opened, loaded, home, err)? else {
+        return Ok(None);
+    };
     let _ = execute_pending_actions(opened, config, home)?;
     bind_unseated_debts(opened, config, home, err)?;
     opened.commit_if_writing()?;
     reconcile_gate_stuck_notices(config, home, (opened, err), &faults)?;
     let seats = collect_active_seat_info(home, &opened.engine, config);
-    Ok(seats)
+    Ok(Some(seats))
 }
 
 fn advance_live_clock(
@@ -585,25 +592,76 @@ fn advance_live_clock(
 
 type PendingObservation = (AwaitedCheck, bool, Option<Evidence>);
 
+#[derive(Default)]
+struct ObservedCheckState {
+    unobservable: BTreeMap<String, Unobservable>,
+    waiting: BTreeMap<String, WaitingCheck>,
+    errors: BTreeMap<String, ErrorRecord>,
+    observed: Vec<PendingObservation>,
+}
+
+impl ObservedCheckState {
+    fn record_answer(
+        &mut self,
+        (item, key, now): (AwaitedCheck, String, i64),
+        answer: ObserverAnswer,
+        prev_unobs: &BTreeMap<String, Unobservable>,
+        prev_wait: &BTreeMap<String, WaitingCheck>,
+    ) {
+        if let Some(why) = answer.unobservable
+            && !item.advisory()
+        {
+            let since = prev_unobs.get(&key).map_or(now, |p| p.since);
+            self.unobservable.insert(key, Unobservable { why, since });
+        } else if let Some(why) = answer.waiting
+            && !item.advisory()
+        {
+            let since = prev_wait.get(&key).map_or(now, |p| p.since);
+            self.waiting.insert(key, WaitingCheck { why, since });
+        }
+        if let Some(ok) = answer.ok {
+            self.observed.push((item, ok, answer.evidence));
+        }
+    }
+
+    fn record_error(
+        &mut self,
+        (item, key): (&AwaitedCheck, String),
+        mut rec: ErrorRecord,
+        previous_errors: &BTreeMap<String, ErrorRecord>,
+        err: &mut impl Write,
+    ) {
+        let code = super::home::safe_fault_code(&rec.code);
+        code.clone_into(&mut rec.code);
+        drop(writeln!(err, "{code}: check {} failed", item.check()));
+        if !item.advisory() {
+            rec.consecutive_failures = previous_errors
+                .get(&key)
+                .map_or(1, |prev| prev.consecutive_failures.max(1).saturating_add(1));
+            self.errors.insert(key, rec);
+        }
+    }
+}
+
 fn observe_awaited_checks(
     opened: &mut OpenedTrail,
-    config: &HostConfig,
+    loaded: &LoadedHost,
     home: &InstallationHome,
     err: &mut impl Write,
-) -> Result<GateFaultMap, String> {
+) -> Result<Option<GateFaultMap>, String> {
+    let config = &loaded.config;
     let awaited = opened.engine.awaited_checks();
-    if !awaited.is_empty() {
+    let had_awaited = !awaited.is_empty();
+    if had_awaited {
         opened.commit_if_writing()?;
     }
     let now = opened.engine.clock_mut().now_utc_ms().as_i64();
-    let (previous, previous_waiting, previous_errors) = (
+    let (prev_unobs, prev_wait, prev_errors) = (
         home.read_unobservable(err),
         home.read_waiting_checks(err),
         home.read_check_errors(err),
     );
-    let (mut errors, mut unobservable, mut waiting) =
-        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
-    let mut observed = Vec::new();
+    let mut state = ObservedCheckState::default();
     let mut observers = CheckObservers {
         config,
         home,
@@ -612,52 +670,38 @@ fn observe_awaited_checks(
     for item in awaited {
         let key = awaited_check_key(&item);
         match observers.observe(&item) {
-            Ok(answer) => {
-                if let Some(why) = answer.unobservable.clone()
-                    && !item.advisory()
-                {
-                    let since = previous.get(&key).map_or(now, |p| p.since);
-                    unobservable.insert(key, Unobservable { why, since });
-                } else if let Some(why) = answer.waiting.clone()
-                    && !item.advisory()
-                {
-                    let since = previous_waiting.get(&key).map_or(now, |p| p.since);
-                    waiting.insert(key, WaitingCheck { why, since });
-                }
-                if let Some(ok) = answer.ok {
-                    observed.push((item, ok, answer.evidence));
-                }
-            }
-            Err(mut rec) => {
-                let code = super::home::safe_fault_code(&rec.code);
-                code.clone_into(&mut rec.code);
-                drop(writeln!(err, "{code}: check {} failed", item.check()));
-                if !item.advisory() {
-                    rec.consecutive_failures = previous_errors
-                        .get(&key)
-                        .map_or(1, |prev| prev.consecutive_failures.max(1).saturating_add(1));
-                    errors.insert(key, rec);
-                }
-            }
+            Ok(answer) => state.record_answer((item, key, now), answer, &prev_unobs, &prev_wait),
+            Err(rec) => state.record_error((&item, key), rec, &prev_errors, err),
         }
     }
-    write_observed_batch(opened, config, observed, err)?;
-    home.write_state_map_if_changed(CHECK_UNOBSERVABLE, &unobservable)?;
-    home.write_state_map_if_changed(CHECK_WAITING, &waiting)?;
-    home.write_state_map_if_changed(CHECK_ERRORS, &errors)?;
-    Ok(combine_gate_faults(&unobservable, &errors))
+    if (had_awaited && state.observed.is_empty() && !loaded.fingerprint_matches())
+        || !write_observed_batch(opened, loaded, state.observed, err)?
+    {
+        return Ok(None);
+    }
+    home.write_state_map_if_changed(CHECK_UNOBSERVABLE, &state.unobservable)?;
+    home.write_state_map_if_changed(CHECK_WAITING, &state.waiting)?;
+    home.write_state_map_if_changed(CHECK_ERRORS, &state.errors)?;
+    Ok(Some(combine_gate_faults(
+        &state.unobservable,
+        &state.errors,
+    )))
 }
 
 fn write_observed_batch(
     opened: &mut OpenedTrail,
-    config: &HostConfig,
+    loaded: &LoadedHost,
     observed: Vec<PendingObservation>,
     err: &mut impl Write,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if observed.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
-    opened.ensure_write(slice::from_ref(config.spec.cases()))?;
+    opened.ensure_write(slice::from_ref(loaded.config.spec.cases()))?;
+    if !loaded.fingerprint_matches() {
+        opened.commit_if_writing()?;
+        return Ok(false);
+    }
     for (item, ok, evidence) in observed {
         let outcome = if ok {
             CheckOutcome::Passed
@@ -682,7 +726,7 @@ fn write_observed_batch(
             return Err(msg);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 struct CheckObservers<'a> {

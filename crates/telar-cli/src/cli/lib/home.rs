@@ -1049,12 +1049,7 @@ impl InstallationHome {
         {
             return Ok(());
         }
-        state
-            .ensure_root()
-            .map_err(|e| format!("STATE_ERROR: {e}"))?;
-        state
-            .replace_string(file, &text)
-            .map_err(|e| format!("STATE_ERROR: {e}"))
+        self.write_state_map(file, map)
     }
 
     pub(super) fn write_state_map<T: Serialize>(
