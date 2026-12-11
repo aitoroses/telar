@@ -210,22 +210,47 @@ mod tests {
         let (_share_dir, share_files) = granted_files("files-watch-tree-sym-share");
         let (state_dir, state_files) = granted_files("files-watch-tree-sym-state");
         let outside = telar_scratch::scratch("files-watch-tree-outside").unwrap();
+        let outside_file = outside.join("target.txt");
+        fs::write(&outside_file, "before").unwrap();
         share_files.write_string("trail.sqlite", "init").unwrap();
         fs::create_dir_all(&state_dir).unwrap();
         symlink(Path::new("/"), state_dir.join("loop")).unwrap();
         symlink(&outside, state_dir.join("outside-link")).unwrap();
+        symlink(&outside_file, state_dir.join("outside-file-link")).unwrap();
+        symlink(outside.join("missing.txt"), state_dir.join("dangling")).unwrap();
 
         let mut watcher = share_files.watch("trail.sqlite").unwrap();
         watcher.add_tree(&state_files, ".").unwrap();
         while watcher.try_recv().is_some() {}
 
-        fs::write(outside.join("external.txt"), "outside").unwrap();
+        fs::write(&outside_file, "outside-file-1").unwrap();
+        fs::write(outside.join("external.txt"), "outside-dir-1").unwrap();
         assert!(
             watcher
                 .recv_timeout(Duration::from_millis(250))
                 .unwrap()
                 .is_none(),
-            "writes inside symlinked outside directory must not wake tree watcher"
+            "writes to symlinked outside targets must not wake tree watcher"
+        );
+
+        state_files.write_string("inside.txt", "ok").unwrap();
+        assert!(
+            watcher
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .is_some(),
+            "expected in-root write to wake tree watcher"
+        );
+        while watcher.try_recv().is_some() {}
+
+        fs::write(&outside_file, "outside-file-2").unwrap();
+        fs::write(outside.join("external.txt"), "outside-dir-2").unwrap();
+        assert!(
+            watcher
+                .recv_timeout(Duration::from_millis(250))
+                .unwrap()
+                .is_none(),
+            "post-event writes to symlinked outside targets must not wake tree watcher"
         );
     }
 }

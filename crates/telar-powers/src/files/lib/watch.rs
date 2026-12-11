@@ -6,9 +6,7 @@ use super::{
 use core::fmt;
 use core::time::Duration;
 use notify::event::{AccessKind, AccessMode};
-use notify::{
-    Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher, recommended_watcher,
-};
+use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
@@ -141,37 +139,20 @@ fn build_file_watcher(
     tx: Sender<WatchChange>,
 ) -> Result<RecommendedWatcher, FilesError> {
     let (parent, names) = resolve_watch_target(root, relative_path)?;
-    #[cfg(target_os = "macos")]
-    let macos_names = names.clone();
-    let mut watcher = recommended_watcher(move |res: notify::Result<Event>| {
-        if let Ok(event) = res {
-            dispatch_file_event(&event, &names, &tx);
-        }
-    })
+    let config = Config::default().with_follow_symlinks(false);
+    let mut watcher = RecommendedWatcher::new(
+        move |res: notify::Result<Event>| {
+            if let Ok(event) = res {
+                dispatch_file_event(&event, &names, &tx);
+            }
+        },
+        config,
+    )
     .map_err(|err| watch_err(&err))?;
     watcher
         .watch(&parent, RecursiveMode::NonRecursive)
         .map_err(|err| watch_err(&err))?;
-    #[cfg(target_os = "macos")]
-    watch_existing_siblings(&mut watcher, &parent, &macos_names)?;
     Ok(watcher)
-}
-
-#[cfg(target_os = "macos")]
-fn watch_existing_siblings(
-    watcher: &mut RecommendedWatcher,
-    parent: &Path,
-    names: &[OsString],
-) -> Result<(), FilesError> {
-    for name in names {
-        let candidate = parent.join(name);
-        if fs::symlink_metadata(&candidate).is_ok_and(|meta| !meta.file_type().is_symlink()) {
-            watcher
-                .watch(&candidate, RecursiveMode::NonRecursive)
-                .map_err(|err| watch_err(&err))?;
-        }
-    }
-    Ok(())
 }
 
 const fn is_close_write(kind: EventKind) -> bool {
@@ -228,47 +209,21 @@ fn build_dir_json_watcher(
     }
     let watch_dir = target.clone();
     let subdirs: Vec<OsString> = watch_subdirs.iter().map(OsString::from).collect();
-    let mut watcher = recommended_watcher(move |res: notify::Result<Event>| {
-        if let Ok(event) = res
-            && matches_json_dir_event(&event, &watch_dir, &subdirs)
-            && tx.send(WatchChange::Dir).is_err()
-        {}
-    })
+    let config = Config::default().with_follow_symlinks(false);
+    let mut watcher = RecommendedWatcher::new(
+        move |res: notify::Result<Event>| {
+            if let Ok(event) = res
+                && matches_json_dir_event(&event, &watch_dir, &subdirs)
+                && tx.send(WatchChange::Dir).is_err()
+            {}
+        },
+        config,
+    )
     .map_err(|err| watch_err(&err))?;
     watcher
         .watch(&target, RecursiveMode::NonRecursive)
         .map_err(|err| watch_err(&err))?;
-    #[cfg(target_os = "macos")]
-    if relative_path == "." {
-        watch_existing_json_files(&mut watcher, &target)?;
-    }
     Ok(watcher)
-}
-
-#[cfg(target_os = "macos")]
-fn watch_existing_json_files(
-    watcher: &mut RecommendedWatcher,
-    dir: &Path,
-) -> Result<(), FilesError> {
-    let entries = fs::read_dir(dir).map_err(|err| FilesError::Io {
-        message: err.to_string(),
-    })?;
-    for entry in entries {
-        let path = entry
-            .map_err(|err| FilesError::Io {
-                message: err.to_string(),
-            })?
-            .path();
-        if path.extension().is_some_and(|ext| ext == "json")
-            && fs::symlink_metadata(&path)
-                .is_ok_and(|meta| !meta.file_type().is_symlink() && !meta.file_type().is_dir())
-        {
-            watcher
-                .watch(&path, RecursiveMode::NonRecursive)
-                .map_err(|err| watch_err(&err))?;
-        }
-    }
-    Ok(())
 }
 
 fn matches_json_dir_event(event: &Event, dir: &Path, subdirs: &[OsString]) -> bool {
@@ -276,10 +231,6 @@ fn matches_json_dir_event(event: &Event, dir: &Path, subdirs: &[OsString]) -> bo
         return false;
     }
     if event.need_rescan() {
-        return true;
-    }
-    #[cfg(target_os = "macos")]
-    if matches!(event.kind, EventKind::Create(_)) {
         return true;
     }
     event.paths.iter().any(|path| {
@@ -420,5 +371,12 @@ mod tests {
         assert_eq!(rx.try_recv().ok(), Some(WatchChange::FileCloseWrite));
         dispatch_tree_event(&log_read, &tx);
         assert_eq!(rx.try_recv().ok(), None);
+    }
+
+    #[test]
+    fn recommended_watcher_never_uses_kqueue_backend() {
+        use notify::{RecommendedWatcher, Watcher, WatcherKind};
+
+        assert_ne!(RecommendedWatcher::kind(), WatcherKind::Kqueue);
     }
 }
