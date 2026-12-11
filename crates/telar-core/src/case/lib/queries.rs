@@ -233,6 +233,16 @@ pub(super) fn compute_open_receipts(
     open.collect()
 }
 
+type Arts = BTreeMap<CasesHash, CasesSpec>;
+
+pub(super) fn compute_case_open_receipts(a: &Arts, t: &CaseTable, c: &CaseId) -> Vec<OpenReceipt> {
+    let mut out = Vec::new();
+    if let Some(r) = t.cases.get(c) {
+        out.extend(r.messages.iter().filter_map(|m| open_receipt(a, t, r, m)));
+    }
+    out
+}
+
 fn open_receipt(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
@@ -892,6 +902,25 @@ pub(super) fn compute_seat_debts(
         ) {
             if &debt.role == active.role() {
                 out.push(debt);
+            }
+        }
+    }
+    out
+}
+
+type DebtRow = (SeatId, OpenDebt);
+
+pub(super) fn case_debts(a: &Arts, t: &CaseTable, c: &CaseId, (vs, ev): Seams<'_>) -> Vec<DebtRow> {
+    let mut out = Vec::new();
+    if let Some(rec) = t.cases.get(c) {
+        for (sid, sr) in &t.seats {
+            if let Some(act) = sr.as_active()
+                && let Some(st) = seat_eligible_for_case(act, rec.seating())
+            {
+                let tgt = (c, Some(st), Listing::Answerable);
+                let ds = compute_case_debts(a, t, tgt, (vs, &mut *ev));
+                let fit = |d: OpenDebt| (&d.role == act.role()).then(|| (sid.clone(), d));
+                out.extend(ds.into_iter().filter_map(fit));
             }
         }
     }

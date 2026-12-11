@@ -23,16 +23,14 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
-use std::thread;
 use telar_core::case::{CaseSnapshot, ReadSnapshot, Refusal};
 use telar_core::protocol::{CaseId, DisplaySectionSpec, ExactJson, SectionArg};
 use telar_core::seat::{Principal, SeatId};
 use telar_core::world::TimestampMs;
-use telar_js::VerifiedModule;
 use telar_powers::files::FilesError;
 use telar_powers::process::{CallDeadline, ExitCode};
 use telar_scenario::plugin::{PluginTransport, StdioFrame};
-use telar_scenario::runner::{READ_MODEL_TABLES, build_view_store, select_on_view_store};
+use telar_scenario::runner::{READ_MODEL_TABLES, select_in_principal_view};
 use telar_store::sqlite::{SelectError, SqliteTrailStore};
 use telar_view::build::{self, InstanceViewRows, ViewBuildError, ViewFilter, ViewInputs};
 use telar_view::doc::{ColumnRole, ScalarColumnRole, SkippedInstance, ViewDoc, ViewMeta};
@@ -820,8 +818,7 @@ pub(super) struct SectionTarget<'a> {
 }
 
 pub(super) type SectionReadModel<'a> = (&'a SqliteTrailStore, &'a ReadSnapshot, Option<i64>);
-type SectionStore<'a> = (&'a SqliteTrailStore, &'a ReadSnapshot, i64);
-type SectionRuntime = (JsTransport, Vec<ViewMeta>, Option<SqliteTrailStore>);
+type SectionStore<'a> = (&'a SqliteTrailStore, &'a ReadSnapshot, &'a Principal, i64);
 
 pub(super) fn evaluate_sections(
     home: &InstallationHome,
@@ -858,10 +855,11 @@ pub(super) fn evaluate_sections(
             "telar.config.ts imports no installation",
         )));
     };
-    let (mut transport, views, prebuilt) =
-        open_sections_runtime(home, &module, snapshot, principal)?;
+    let mut transport = JsTransport::open(&module, CallDeadline::default_call())
+        .map_err(|e| failed(e.to_string()))?;
+    let views = admit_views_with_installation(&mut transport)?;
     let now_ms = resolve_now(last_at, Now::Live).map_err(failed)?;
-    let sec_store = (prebuilt.as_ref().unwrap_or(store), snapshot, now_ms);
+    let sec_store = (store, snapshot, principal, now_ms);
     let mut out: SectionsByCase = BTreeMap::new();
     for target in targets {
         for sec in target.sections {
@@ -879,38 +877,10 @@ pub(super) fn evaluate_sections(
     Ok(out)
 }
 
-fn open_sections_runtime(
-    home: &InstallationHome,
-    module: &VerifiedModule,
-    snapshot: &ReadSnapshot,
-    principal: &Principal,
-) -> Result<SectionRuntime, Refusal> {
-    let failed = |message: String| failure(("QUERY_FAILED", message));
-    let wants_view = matches!(principal, Principal::Seat(_) | Principal::Case(_));
-    thread::scope(|scope| {
-        let view_handle = wants_view.then(|| {
-            scope.spawn(|| {
-                let bg = open_readonly_store(home).map_err(failure)?;
-                build_view_store(&bg, snapshot, principal).map_err(|e| failed(e.to_string()))
-            })
-        });
-        let mut transport = JsTransport::open(module, CallDeadline::default_call())
-            .map_err(|e| failed(e.to_string()))?;
-        let views = admit_views_with_installation(&mut transport)?;
-        let prebuilt = view_handle
-            .map(|h| {
-                h.join()
-                    .map_err(|_p| failed(String::from("view store thread failed")))?
-            })
-            .transpose()?;
-        Ok((transport, views, prebuilt))
-    })
-}
-
 fn eval_one_section(
     transport: &mut JsTransport,
     views: &[ViewMeta],
-    (instance, (store, snapshot, now_ms), now): (&str, SectionStore<'_>, TimestampMs),
+    (instance, (store, snapshot, principal, now_ms), now): (&str, SectionStore<'_>, TimestampMs),
     snap: &CaseSnapshot,
     sec: &DisplaySectionSpec,
 ) -> Result<Option<ViewDoc>, Refusal> {
@@ -926,7 +896,12 @@ fn eval_one_section(
         pos_args.push(val);
     }
     let res = run_query_with_select(transport, sec.view.as_str(), &pos_args, |sql, params| {
-        map_selected_rows(select_on_view_store(store, sql, params, snapshot, now_ms))
+        #[cfg(test)]
+        let before = store.handle().query_stats();
+        let rows = select_in_principal_view(store, (sql, params), (principal, snapshot), now_ms);
+        #[cfg(test)]
+        super::case_view_test::note_section_delta(before, store.handle().query_stats());
+        map_selected_rows(rows)
     })?;
     let inputs = ViewInputs {
         meta: res.meta,
@@ -1181,6 +1156,8 @@ fn map_selected_rows(rows: Result<RowMaps, SelectError>) -> Result<Vec<Value>, R
 pub(super) fn open_readonly_store(
     home: &InstallationHome,
 ) -> Result<SqliteTrailStore, QueryFailure> {
+    #[cfg(test)]
+    super::case_view_test::note_trail_open();
     let failed = |message: String| ("TRAIL_ERROR", message);
     let path = home.trail_path_str().map_err(failed)?;
     let no_trail = || {

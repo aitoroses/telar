@@ -4,7 +4,7 @@ mod tests {
     use serde_json::{Value, json};
     use std::fs;
     use std::path::PathBuf;
-    use telar_core::case::EngineCheckpoint;
+    use telar_core::case::{CHECKPOINT_FORMAT_VERSION, EngineCheckpoint};
 
     fn checkpoint_path(home: &Home) -> PathBuf {
         home.state_dir().join("engine-checkpoint.json")
@@ -74,7 +74,7 @@ mod tests {
         wrong_ver["format_version"] = json!(99);
         fs::write(&ckpt_path, wrong_ver.to_string()).unwrap();
         home.telar().args(["host", "--once"]).assert().success();
-        assert_eq!(read_ckpt(home).format_version(), 1);
+        assert_eq!(read_ckpt(home).format_version(), CHECKPOINT_FORMAT_VERSION);
 
         let mut wrong_trail = read_ckpt_json(home);
         wrong_trail["body"]["first_fact_digest"] = json!("0".repeat(64));
@@ -105,7 +105,7 @@ mod tests {
         let ckpt_path = checkpoint_path(&home);
         assert!(ckpt_path.exists());
         let original = read_ckpt(&home);
-        assert_eq!(original.format_version(), 1);
+        assert_eq!(original.format_version(), CHECKPOINT_FORMAT_VERSION);
         assert!(original.last_seq() >= 1);
         let expected_debts = show_json(&home, "s-000001")["debts"].clone();
         assert_ne!(expected_debts.as_array().unwrap().len(), 0);
@@ -213,5 +213,54 @@ mod tests {
         assert_eq!(fs::read_to_string(&ckpt_path).unwrap(), garbage);
         let after_mtime = fs::metadata(&ckpt_path).unwrap().modified().unwrap();
         assert_eq!(before_mtime, after_mtime);
+    }
+
+    fn strip_volatile(mut v: Value) -> Value {
+        if let Some(arr) = v.get_mut("time").and_then(Value::as_array_mut) {
+            arr.iter_mut()
+                .filter_map(Value::as_object_mut)
+                .for_each(|m| {
+                    m.remove("durationMs");
+                });
+        }
+        v
+    }
+
+    fn case_json(home: &Home, case: &str) -> Value {
+        let out = home
+            .telar()
+            .args(["case", case, "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        strip_volatile(serde_json::from_slice(&out).unwrap())
+    }
+
+    #[test]
+    fn f1c1_v1_checkpoint_falls_back_and_rewrites_v2() {
+        let home = configured_home("cli-f1c1-v1-fallback", 2);
+        home.telar().args(["host", "--once"]).assert().success();
+        let ckpt_path = checkpoint_path(&home);
+        assert_eq!(read_ckpt(&home).format_version(), 2);
+        let warm = case_json(&home, "c-000001");
+
+        let mut v1 = read_ckpt_json(&home);
+        v1["format_version"] = json!(1);
+        fs::write(&ckpt_path, v1.to_string()).unwrap();
+        assert_eq!(case_json(&home, "c-000001"), warm);
+        home.telar().args(["host", "--once"]).assert().success();
+        assert_eq!(read_ckpt(&home).format_version(), 2);
+
+        let mut legacy = read_ckpt_json(&home);
+        legacy["format_version"] = json!(1);
+        let tbl = legacy["body"]["table"].as_object_mut().unwrap();
+        tbl.remove("seat_acts");
+        tbl.remove("recorded_work");
+        fs::write(&ckpt_path, legacy.to_string()).unwrap();
+        assert_eq!(case_json(&home, "c-000001"), warm);
+        home.telar().args(["host", "--once"]).assert().success();
+        assert_eq!(read_ckpt(&home).format_version(), 2);
     }
 }

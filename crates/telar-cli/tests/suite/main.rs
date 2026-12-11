@@ -2,6 +2,7 @@ mod acp_runtime;
 mod adopt_cli;
 mod advisory_checks;
 mod build_cli;
+mod case_checkpoint_proof;
 mod case_view_proof;
 mod cases_view_proof;
 mod checkpoint_cli;

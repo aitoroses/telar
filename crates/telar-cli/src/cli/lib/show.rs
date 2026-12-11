@@ -39,7 +39,7 @@ use telar_core::seat::{Principal, SeatId, SeatKey, SeatPhase, SeatRecord};
 use telar_core::trail::StoredSpecArtifact;
 use telar_core::world::{CheckEvaluator, ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
-use telar_scenario::explore::{ProjectedStranded, StrandedSource, stranded_cases};
+use telar_scenario::explore::{ProjectedStranded, StrandedSource, stranded_case, stranded_cases};
 use telar_scenario::runner::debt_value;
 use telar_store::sqlite::SqliteTrailStore;
 use telar_view::build::{self, ShowInputs, ShowMode};
@@ -928,6 +928,7 @@ pub(super) struct HomeGateState {
     pub transient: BTreeMap<CaseId, String>,
 }
 
+#[derive(Default)]
 pub(super) struct CaseGateStatus {
     pub stranded: Option<String>,
     pub waiting: Option<String>,
@@ -1103,15 +1104,41 @@ fn collect_transient_notes<T: StrandedSource>(
     notes
 }
 
-pub(super) fn case_gate_status(
+pub(super) fn case_gate_status_on_engine(
+    eng: &Engine<SqliteTrailStore, ManualClock>,
     home: &InstallationHome,
     cid: &CaseId,
     detail: StuckDetail,
 ) -> CaseGateStatus {
-    let mut state = home_gate_state(home, detail);
-    CaseGateStatus {
-        stranded: state.stranded.remove(cid),
-        waiting: state.waiting.remove(cid),
-        transient: state.transient.remove(cid),
+    let (mut out, mut sink) = (CaseGateStatus::default(), io::sink());
+    let Some(snap) = eng.snapshot(cid) else {
+        return out;
+    };
+    let faults = home.read_gate_faults(&mut sink);
+    let get = |c: &AwaitedCheck| faults.get(&awaited_check_key(c)).filter(|_| !c.advisory());
+    if let Some(spent) = stranded_case(eng, cid, |c| get(c).is_some()) {
+        let mut ws = Vec::new();
+        for c in eng.case_awaited_checks(cid) {
+            if let Some(f) = get(&c) {
+                let (k, a) = (c.check().as_str(), data_map_to_value(c.args()));
+                ws.push(match detail {
+                    StuckDetail::Host => format!("gate broken ({k} {a}): {}", f.host_reason()),
+                    StuckDetail::Scoped => format!("gate broken ({k}): {}", f.scoped_reason()),
+                });
+            }
+        }
+        let st = snap.state();
+        for (s, r) in spent {
+            let m = format!("step {s} by {r} already ran from {st} and left the case there");
+            ws.push(m);
+        }
+        if ws.is_empty() {
+            ws.push("deadlock".into());
+        }
+        out.stranded = Some(ws.join("; "));
+    } else if snap.phase() == CasePhase::Open {
+        out.waiting = waiting_check_note(eng, cid, &home.read_waiting_checks(&mut sink));
+        out.transient = transient_retry_note(eng, cid, &home.read_transient_gate_errors(&mut sink));
     }
+    out
 }

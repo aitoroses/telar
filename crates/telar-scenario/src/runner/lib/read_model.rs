@@ -5,7 +5,7 @@ use telar_core::protocol::{CaseId, LabelValue, data_map_to_value};
 use telar_core::seat::Principal;
 use telar_core::trail::StoreError;
 use telar_store::sqlite::{
-    ReadTable, SelectError, SelectedRow, SqliteTrailStore, TableRows, ViewFilter,
+    ReadTable, SelectError, SelectedRow, SqliteTrailStore, TableRows, ViewFilter, select_in_view,
 };
 
 const CASE_COLUMNS: [(&str, &str); 6] = [
@@ -169,8 +169,22 @@ pub fn select_in_principal_view(
     (principal, snapshot): (&Principal, &ReadSnapshot),
     now_ms: i64,
 ) -> Result<Vec<SelectedRow>, SelectError> {
-    let view = build_view_store(store, snapshot, principal).map_err(SelectError::Store)?;
-    select_on_view_store(&view, sql, params, snapshot, now_ms)
+    let seat = match principal {
+        Principal::Installation => {
+            return select_on_view_store(store, sql, params, snapshot, now_ms);
+        }
+        Principal::Seat(s) => Some(s.as_str()),
+        Principal::Case(_) => None,
+    };
+    let (cases, seats) = view_ids(snapshot, principal);
+    let filter = ViewFilter {
+        cases: &cases,
+        seats: &seats,
+        seat,
+        upto: snapshot.upto(),
+    };
+    let fill = &mut |r: &BTreeSet<String>| Ok(read_model_tables(r, snapshot, now_ms, Vec::new()));
+    select_in_view(store, &filter, (sql, params), &READ_MODEL_TABLES, fill)
 }
 
 fn view_ids(

@@ -1,12 +1,14 @@
 use super::Streams;
 use super::args::Format;
 use super::context::{Context, seat_address};
+use super::draft::{OpenedTrail, TrailMode, open_trail_from};
 use super::home::{CliEnv, InstallationHome, Links, RegisteredEntry, Terminal};
 use super::host::mint_clock_power;
+use super::plugins::InstallationSource;
 use super::query::{SectionTarget, cache_for, evaluate_sections, open_readonly_store};
 use super::refusal::cli_refusal;
 use super::seat_identity::{is_manual_seat, merged_seat_holder};
-use super::show::{StuckDetail, append_missing_note, case_gate_status};
+use super::show::{StuckDetail, append_missing_note, case_gate_status_on_engine};
 use super::watch::{
     StateWatch, WatchEnv, WatchFlow, WatchFrame, WatchMode, WatchSource, case_key,
     open_context_watcher, run_loop, run_loop_with, story_key,
@@ -21,18 +23,24 @@ use telar_core::case::{
     CasePhase, CaseSnapshot, Refusal, ReplayError, ReplayedWorld, replay_from_store_with,
     replay_view_from_store_with,
 };
+use telar_core::case::{CaseProgress, Engine, OpenDebt};
 use telar_core::protocol::{
     CaseId, CasesSpec, RoleName, TypeSchema, TypeSchemaKind, is_valid_instance_name,
 };
 use telar_core::seat::{Principal, SeatId};
-use telar_core::trail::{Fact, TrailStore};
+use telar_core::seat::{SeatKey, SeatPhase, SeatRecord};
+use telar_core::trail::{Entry, Seq, StoreError, StoredEntry, TrailStore};
+use telar_core::world::ManualClock;
 use telar_core::world::{AllowedCommand, Clock, GrantIssuer, PowerKind, TimestampMs};
 use telar_powers::process::{CommandRequest, ExitCode, ProcessPower};
 use telar_std::host::{CaseSeatStatus, CaseStatus, RunnerState, TurnRecord, classify_case_status};
 use telar_store::sqlite::SqliteTrailStore;
 use telar_view::build::{
-    CaseInputs, DataMode, InstanceVocab, StoryMode, case_inputs_scoped, case_title, case_with_data,
-    format_missing_need_scoped, missing_need_reason, story,
+    CaseInputs, DataMode, InstanceVocab, StoryMode, case_with_data, missing_need_reason, story,
+};
+use telar_view::build::{
+    ChildCase, case_cost_from_index, case_title_with_spec, collect_advisory_checks,
+    format_missing_need_with,
 };
 use telar_view::doc::{CaseStatusDoc, SkippedInstance};
 use telar_view::layout::{Layout, Toggle};
@@ -77,10 +85,22 @@ pub(super) struct Loaded {
     pub(super) vocab: InstanceVocab,
 }
 
+type CaseEngine = Engine<SqliteTrailStore, ManualClock>;
+struct CaseCtx {
+    instance: String,
+    home: InstallationHome,
+    opened: OpenedTrail,
+    visible: Option<BTreeSet<CaseId>>,
+    viewer_seat: Option<SeatId>,
+}
+
 type Qualified<'a> = (&'a str, Vec<String>);
 type Hit<'a> = (usize, &'a CaseSnapshot, i64);
-type CaseRef<'a> = (&'a str, &'a ReplayedWorld, &'a CaseSnapshot);
+type CaseRef<'a> = (&'a str, &'a CaseEngine, &'a CaseSnapshot);
 type PickOpts = (TimestampMs, CaseMode, super::release::CachePolicy);
+type SeatDebt = (SeatId, OpenDebt);
+type Seats = BTreeMap<SeatId, SeatRecord>;
+type StrMap<'a, T> = &'a BTreeMap<String, T>;
 
 pub(super) fn qualifier_conflict(query: &[String], flag_instance: &str) -> Result<(), String> {
     match split_qualifier(query) {
@@ -225,7 +245,7 @@ fn resolve_case(
     let cache = cache_for(cli_env);
     match Context::resolve(cli_env) {
         Ok(ctx) => pick(
-            &[load_context(&ctx, cli_env)?],
+            &[open_case_ctx(ctx.home(cli_env)?, Some(cli_env))?],
             query,
             (now, mode, cache),
             ScopeKind::Single,
@@ -235,7 +255,13 @@ fn resolve_case(
                 && cli_env.explicit_instance.is_none()
                 && cli_env.telar_seat.is_none() =>
         {
-            let loaded = load_all(cli_env)?;
+            let reg = InstallationHome::list_registered(cli_env)
+                .map_err(|m| cli_refusal("HOME_ERROR", m, "Check HOME and the XDG directories."))?;
+            let ok = |e| match e {
+                RegisteredEntry::Valid(v) => open_case_ctx(v.home, None).ok(),
+                RegisteredEntry::Invalid { .. } => None,
+            };
+            let loaded: Vec<_> = reg.into_iter().filter_map(ok).collect();
             if loaded.is_empty() {
                 return Err(r);
             }
@@ -243,6 +269,49 @@ fn resolve_case(
         }
         Err(r) => Err(r),
     }
+}
+
+fn open_case_err(m: &str) -> Refusal {
+    if let Some(s) = m.strip_prefix("TRAIL_ERROR: ") {
+        return cli_refusal("TRAIL_ERROR", s, "Run telar host once to create the trail.");
+    }
+    let b = m.strip_prefix("REPLAY_ERROR: ").unwrap_or(m);
+    let fix = "Run telar replay to see where the trail breaks.";
+    cli_refusal("REPLAY_ERROR", b, fix)
+}
+
+fn open_case_ctx(home: InstallationHome, env: Option<&CliEnv>) -> Result<CaseCtx, Refusal> {
+    let viewer_seat = if let Some(cli) = env
+        && let Some(a) = seat_address(cli)?.filter(|a| a.installation == home.name)
+    {
+        let fix = "Set TELAR_SEAT=<instance>/<seat>.";
+        Some(SeatId::new(&a.seat).map_err(|e| cli_refusal("INVALID_SEAT", e.to_string(), fix))?)
+    } else {
+        None
+    };
+    let err = |e: String| open_case_err(&e);
+    if !home.probe_trail().map_err(err)? {
+        let p = home.trail_path_str().map_err(err)?;
+        let msg = format!("{p} does not exist; run telar host first");
+        let fix = "Run telar host once to create the trail.";
+        return Err(cli_refusal("NO_TRAIL", msg, fix));
+    }
+    let opened =
+        open_trail_from(&home, TrailMode::Inspect, InstallationSource::None).map_err(err)?;
+    let vis = |s| {
+        opened
+            .engine
+            .seat_view(s)
+            .map_or_default(|v| v.visible_cases().clone())
+    };
+    let (instance, visible) = (home.name.clone(), viewer_seat.as_ref().map(vis));
+    Ok(CaseCtx {
+        instance,
+        home,
+        opened,
+        visible,
+        viewer_seat,
+    })
 }
 
 pub(super) fn load_context(context: &Context, cli_env: &CliEnv) -> Result<Loaded, Refusal> {
@@ -332,10 +401,6 @@ fn read_vocab(store: &SqliteTrailStore) -> InstanceVocab {
 
 pub(super) type AllLoaded = (Vec<Loaded>, Vec<SkippedInstance>);
 
-fn load_all(cli_env: &CliEnv) -> Result<Vec<Loaded>, Refusal> {
-    load_all_with_skipped(cli_env).map(|(loaded, _)| loaded)
-}
-
 pub(super) fn load_all_with_skipped(cli_env: &CliEnv) -> Result<AllLoaded, Refusal> {
     let entries = InstallationHome::list_registered(cli_env)
         .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check HOME and the XDG directories."))?;
@@ -386,7 +451,7 @@ pub(super) fn load_all_with_skipped(cli_env: &CliEnv) -> Result<AllLoaded, Refus
 }
 
 fn pick(
-    loaded: &[Loaded],
+    loaded: &[CaseCtx],
     query: &[String],
     opts: PickOpts,
     scope: ScopeKind,
@@ -420,8 +485,102 @@ fn pick(
     }
 }
 
+fn read_checked(raw: Result<Vec<StoredEntry>, StoreError>) -> Result<Vec<Entry>, Refusal> {
+    let f = |e: StoredEntry| e.check().map_err(|e| open_case_err(&e.to_string()));
+    let xs = raw.map_err(|e| open_case_err(&format!("TRAIL_ERROR: {e}")))?;
+    xs.into_iter().map(f).collect()
+}
+
+fn read_story_trail(eng: &CaseEngine, cid: &CaseId, base: &[Entry]) -> Result<Vec<Entry>, Refusal> {
+    let mut closed = Vec::new();
+    for (s, r) in eng.seats() {
+        if r.phase() == SeatPhase::Closed
+            && matches!(r.binding(), SeatKey::Case { case_id } if case_id == cid)
+        {
+            closed.push(s.as_str().to_owned());
+        }
+    }
+    let mut merged = base.to_vec();
+    if !closed.is_empty() {
+        let raw = eng.store().read_seat_closed_for_seats(&closed);
+        merged.extend(read_checked(raw)?);
+        merged.sort_by_key(|e| e.seq().map_or(0, Seq::as_u64));
+    }
+    Ok(merged)
+}
+
+fn case_inputs(item: &CaseCtx, snap: &CaseSnapshot, opts: PickOpts) -> Result<CaseInputs, Refusal> {
+    let ((now, mode, _), eng, cid) = (opts, &item.opened.engine, snap.id());
+    let vis = item.visible.as_ref();
+    let entries = read_checked(eng.store().read_case(cid))?;
+    #[cfg(test)]
+    super::case_view_test::note_case_rows(entries.len(), eng.facts_replayed());
+    let (trail, cost) = if matches!(mode, CaseMode::Story(_)) {
+        (read_story_trail(eng, cid, &entries)?, None)
+    } else {
+        let known: BTreeSet<_> = eng.case_snapshots().map(CaseSnapshot::id).collect();
+        let c = case_cost_from_index(cid, &known, eng.cost_index(), eng.seats());
+        (Vec::new(), Some(c))
+    };
+    let (progress, debts) = (eng.case_progress(cid), eng.case_seat_answerable(cid));
+    let (mut waiting, mut unread_messages) = (Vec::new(), Vec::new());
+    if let Some(CaseProgress::Actionable {
+        debts: d,
+        unread_messages: u,
+        ..
+    }) = progress.as_ref()
+    {
+        for x in d {
+            let (r, s) = (x.role(), x.shape());
+            let fit = |(_, h): &&SeatDebt| !h.is_optional() && h.role() == r && h.shape() == s;
+            waiting.push((x.clone(), debts.iter().find(fit).map(|(s, _)| s.clone())));
+        }
+        unread_messages.clone_from(u);
+    }
+    let ctx = (snap, progress.as_ref(), debts.as_slice());
+    let refined = refine_case_status(&item.home, eng, ctx, (vis, item.viewer_seat.as_ref()));
+    let (status, running_turn_started_at) = refined.map_or((None, None), |(s, t)| (Some(s), t));
+    Ok(CaseInputs {
+        case: snap.clone(),
+        spec: eng.spec_for_case(cid).cloned(),
+        advisory_checks: collect_advisory_checks(|v| eng.spec(v), &entries, snap.spec_version()),
+        status,
+        sections: Vec::new(),
+        waiting,
+        unread_messages,
+        next_steps: eng.next_steps(cid),
+        children: engine_children(eng, cid, vis),
+        entries,
+        trail,
+        seats: eng.seats().clone(),
+        visible_cases: vis.cloned(),
+        viewer_seat: item.viewer_seat.clone(),
+        cost,
+        last_step_at: eng.case_last_step_at(cid),
+        running_turn_started_at,
+        now,
+    })
+}
+
+fn engine_children(e: &CaseEngine, cid: &CaseId, vis: Option<&BTreeSet<CaseId>>) -> Vec<ChildCase> {
+    let mut out = Vec::new();
+    for id in e.case_children(cid).into_iter().flatten() {
+        if vis.is_none_or(|s| s.contains(id))
+            && let Some(s) = e.snapshot(id)
+        {
+            let role = if let Some(CaseProgress::Actionable { roles, .. }) = e.case_progress(id) {
+                roles.first().map(|r| r.as_str().to_owned())
+            } else {
+                None
+            };
+            out.push((s.clone(), role));
+        }
+    }
+    out
+}
+
 fn build_picked_inputs(
-    loaded: &[Loaded],
+    loaded: &[CaseCtx],
     idx: usize,
     snap: &CaseSnapshot,
     (now, mode, cache): PickOpts,
@@ -430,21 +589,7 @@ fn build_picked_inputs(
     let Some(item) = loaded.get(idx) else {
         return Err(not_found(&[], loaded, scope_kind));
     };
-    let scope = item
-        .visible
-        .as_ref()
-        .map(|v| (v, item.viewer_seat.as_ref()));
-    let mut inputs = case_inputs_scoped(&item.world, snap.id(), scope, now)
-        .ok_or_else(|| not_found(&[], loaded, scope_kind))?;
-    if let Some((status, running_turn_started_at)) = refine_case_status(
-        &item.home,
-        &item.world,
-        snap,
-        (item.visible.as_ref(), item.viewer_seat.as_ref()),
-    ) {
-        inputs.status = Some(status);
-        inputs.running_turn_started_at = running_turn_started_at;
-    }
+    let mut inputs = case_inputs(item, snap, (now, mode, cache))?;
     if !matches!(mode, CaseMode::Story(_))
         && let Some(secs) = inputs
             .spec
@@ -458,11 +603,18 @@ fn build_picked_inputs(
             .viewer_seat
             .as_ref()
             .map_or(Principal::Installation, |s| Principal::Seat(s.clone()));
+        let eng = &item.opened.engine;
+        let snapshot = eng.read_snapshot(&principal);
+        let pre = Some((
+            eng.store(),
+            &snapshot,
+            eng.last_at().map(TimestampMs::as_i64),
+        ));
         let target = [SectionTarget {
             case: snap,
             sections: secs,
         }];
-        let mut evaluated = evaluate_sections(&item.home, None, &principal, (cache, now), &target)?;
+        let mut evaluated = evaluate_sections(&item.home, pre, &principal, (cache, now), &target)?;
         inputs.sections = evaluated.remove(snap.id()).unwrap_or_default();
     }
     Ok(ResolvedCase {
@@ -474,21 +626,21 @@ fn build_picked_inputs(
 
 type ViewerScope<'a> = (Option<&'a BTreeSet<CaseId>>, Option<&'a SeatId>);
 type RefinedStatus = (CaseStatusDoc, Option<TimestampMs>);
+type EngineCaseContext<'a> = (&'a CaseSnapshot, Option<&'a CaseProgress>, &'a [SeatDebt]);
 
 fn refine_case_status(
     home: &InstallationHome,
-    world: &ReplayedWorld,
-    snap: &CaseSnapshot,
+    engine: &CaseEngine,
+    (snap, progress, case_debts): EngineCaseContext<'_>,
     (visible, viewer_seat): ViewerScope<'_>,
 ) -> Option<RefinedStatus> {
-    let cid = snap.id();
-    let progress = world.case_progress(cid)?;
+    let (cid, progress) = (snap.id(), progress?);
     let detail = if visible.is_some() || viewer_seat.is_some() {
         StuckDetail::Scoped
     } else {
         StuckDetail::Host
     };
-    let gate = case_gate_status(home, cid, detail);
+    let gate = case_gate_status_on_engine(engine, home, cid, detail);
     if let Some(why) = gate.stranded {
         return Some((
             CaseStatusDoc {
@@ -504,11 +656,15 @@ fn refine_case_status(
             None,
         ));
     }
-    let scoped_ids = scoped_active_seat_ids(world, viewer_seat);
+    let scoped_ids = scoped_active_seat_ids(engine.seats(), viewer_seat);
     let turns = home.read_turns(&scoped_ids).unwrap_or_default();
     let replies = read_case_replies(home, &scoped_ids);
-    let manual_roles = world_manual_roles(home, world);
-    let seats = build_case_seat_statuses(world, cid, viewer_seat, &turns, &replies);
+    let manual_roles = world_manual_roles(home, engine.seats());
+    let cov = |s: &SeatId| {
+        let u = matches!(progress, CaseProgress::Actionable { unread_messages: u, .. } if u.iter().any(|x| x.unread_seats.contains(s)));
+        u || case_debts.iter().any(|(d, x)| d == s && x.is_waiting())
+    };
+    let seats = build_case_seat_statuses(engine.seats(), cid, viewer_seat, (&turns, &replies), cov);
     let status = classify_case_status(progress, |role| manual_roles.contains(role), &seats);
     let running_turn_started_at = match &status {
         CaseStatus::Running(a) => Some(a.since_ms),
@@ -519,7 +675,7 @@ fn refine_case_status(
     };
     Some((
         case_status_to_doc(
-            (home, world),
+            (home, engine),
             visible,
             &turns,
             status,
@@ -535,12 +691,12 @@ pub(super) fn running_turn_starts(
     viewer_seat: Option<&SeatId>,
     stranded: Option<&BTreeSet<CaseId>>,
 ) -> BTreeMap<CaseId, TimestampMs> {
-    let scoped_ids = scoped_active_seat_ids(world, viewer_seat);
+    let scoped_ids = scoped_active_seat_ids(world.seats(), viewer_seat);
     let turns = home.read_turns(&scoped_ids).unwrap_or_default();
     if turns.is_empty() {
         return BTreeMap::new();
     }
-    let manual_roles = world_manual_roles(home, world);
+    let manual_roles = world_manual_roles(home, world.seats());
     let no_replies = BTreeMap::new();
     let mut out = BTreeMap::new();
     for (cid, snap) in world.cases() {
@@ -550,7 +706,16 @@ pub(super) fn running_turn_starts(
         let Some(progress) = world.case_progress(cid) else {
             continue;
         };
-        let seats = build_case_seat_statuses(world, cid, viewer_seat, &turns, &no_replies);
+        let cov = |s: &SeatId| {
+            let d = |d: &OpenDebt| d.case_id() == cid && d.is_waiting();
+            let (ds, ms) = (world.seat_debts(s), world.seat_messages(s));
+            let m = ms
+                .iter()
+                .any(|m| &m.case_id == cid && m.is_actionable_unread());
+            ds.iter().any(d) || m
+        };
+        let tr = (&turns, &no_replies);
+        let seats = build_case_seat_statuses(world.seats(), cid, viewer_seat, tr, cov);
         if let CaseStatus::Running(a) =
             classify_case_status(progress, |role| manual_roles.contains(role), &seats)
         {
@@ -560,9 +725,8 @@ pub(super) fn running_turn_starts(
     out
 }
 
-fn world_manual_roles(home: &InstallationHome, world: &ReplayedWorld) -> BTreeSet<RoleName> {
-    world
-        .seats()
+fn world_manual_roles(home: &InstallationHome, seats: &Seats) -> BTreeSet<RoleName> {
+    seats
         .iter()
         .filter(|(id, rec)| {
             rec.as_active().is_some() && is_manual_seat(home, id.as_str(), rec.holder())
@@ -571,10 +735,9 @@ fn world_manual_roles(home: &InstallationHome, world: &ReplayedWorld) -> BTreeSe
         .collect()
 }
 
-fn scoped_active_seat_ids(world: &ReplayedWorld, viewer_seat: Option<&SeatId>) -> BTreeSet<String> {
+fn scoped_active_seat_ids(seats: &Seats, viewer_seat: Option<&SeatId>) -> BTreeSet<String> {
     if let Some(viewer) = viewer_seat {
-        if world
-            .seats()
+        if seats
             .get(viewer)
             .is_some_and(|rec| rec.as_active().is_some())
         {
@@ -582,8 +745,7 @@ fn scoped_active_seat_ids(world: &ReplayedWorld, viewer_seat: Option<&SeatId>) -
         }
         return BTreeSet::new();
     }
-    world
-        .seats()
+    seats
         .iter()
         .filter(|(_, rec)| rec.as_active().is_some())
         .map(|(id, _)| id.as_str().to_owned())
@@ -606,26 +768,18 @@ fn read_case_replies(
 }
 
 fn build_case_seat_statuses<'a>(
-    world: &'a ReplayedWorld,
+    seats: &'a Seats,
     cid: &CaseId,
     viewer_seat: Option<&SeatId>,
-    turns: &'a BTreeMap<String, TurnRecord>,
-    replies: &'a BTreeMap<String, String>,
+    (turns, replies): (StrMap<'a, TurnRecord>, StrMap<'a, String>),
+    covers: impl Fn(&SeatId) -> bool,
 ) -> Vec<CaseSeatStatus<'a>> {
     let mut out = Vec::new();
-    for (sid, rec) in world.seats() {
+    for (sid, rec) in seats {
         if viewer_seat.is_some_and(|viewer| viewer != sid) {
             continue;
         }
-        let covers = world
-            .seat_debts(sid)
-            .iter()
-            .any(|d| d.case_id() == cid && d.is_waiting())
-            || world
-                .seat_messages(sid)
-                .iter()
-                .any(|m| &m.case_id == cid && m.is_actionable_unread());
-        if rec.as_active().is_none() || !covers {
+        if rec.as_active().is_none() || !covers(sid) {
             continue;
         }
         let turn = turns
@@ -656,7 +810,7 @@ fn actionable_status_doc(kind: &str, roles: &BTreeSet<RoleName>) -> CaseStatusDo
 }
 
 fn case_status_to_doc(
-    (home, world): (&InstallationHome, &ReplayedWorld),
+    (home, engine): (&InstallationHome, &CaseEngine),
     visible: Option<&BTreeSet<CaseId>>,
     turns: &BTreeMap<String, TurnRecord>,
     status: CaseStatus,
@@ -666,7 +820,7 @@ fn case_status_to_doc(
         CaseStatus::YourTurn(a) => actionable_status_doc("your-turn", &a.roles),
         CaseStatus::Running(a) => actionable_status_doc("running", &a.roles),
         CaseStatus::Waiting { missing, .. } => {
-            let mut text = format_missing_need_scoped(&missing, Some(world), visible);
+            let mut text = format_missing_need_with(&missing, |id| engine.snapshot(id), visible);
             append_missing_note(&mut text, waiting_note);
             append_missing_note(&mut text, transient_note);
             CaseStatusDoc {
@@ -697,7 +851,7 @@ fn case_status_to_doc(
             last_reply,
             ..
         } => {
-            let thread = stuck_seat_thread(home, world, turns, &seat);
+            let thread = stuck_seat_thread(home, engine.seats(), turns, &seat);
             CaseStatusDoc {
                 kind: String::from("stuck"),
                 roles: Vec::new(),
@@ -714,7 +868,7 @@ fn case_status_to_doc(
 
 fn stuck_seat_thread(
     home: &InstallationHome,
-    world: &ReplayedWorld,
+    seats: &BTreeMap<SeatId, SeatRecord>,
     turns: &BTreeMap<String, TurnRecord>,
     seat: &str,
 ) -> Option<String> {
@@ -724,7 +878,7 @@ fn stuck_seat_thread(
         return Some(rec.thread.clone());
     }
     let sid = SeatId::new(seat).ok()?;
-    let rec = world.seats().get(&sid)?;
+    let rec = seats.get(&sid)?;
     merged_seat_holder(Some(home), seat, rec.holder())
         .get("thread")
         .filter(|v| !v.is_empty())
@@ -737,20 +891,17 @@ fn is_case_id_query(token: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
 }
 
-fn match_cases<'a>(loaded: &'a Loaded, query: &[String]) -> Vec<(&'a CaseSnapshot, i64)> {
+fn title_of(e: &CaseEngine, s: &CaseSnapshot) -> String {
+    case_title_with_spec(e.spec_for_case(s.id()), s).0
+}
+fn match_cases<'a>(loaded: &'a CaseCtx, query: &[String]) -> Vec<(&'a CaseSnapshot, i64)> {
+    let engine = &loaded.opened.engine;
     let vis = |id: &CaseId| loaded.visible.as_ref().is_none_or(|s| s.contains(id));
-    let opened = |id: &CaseId| {
-        loaded
-            .world
-            .entries()
-            .iter()
-            .find(|e| matches!(e.fact(), Fact::CaseOpened { case_id, .. } if case_id == id))
-            .map_or(0, |e| e.at().as_i64())
-    };
+    let opened = |id: &CaseId| engine.case_timing(id).map_or(0, |t| t.0.as_i64());
     if let [single] = query
         && let Ok(id) = CaseId::new(single)
     {
-        let exact = loaded.world.cases().get(&id).filter(|_| vis(&id));
+        let exact = engine.snapshot(&id).filter(|_| vis(&id));
         if is_case_id_query(single) || exact.is_some() {
             return exact.map(|snap| (snap, opened(&id))).into_iter().collect();
         }
@@ -763,13 +914,11 @@ fn match_cases<'a>(loaded: &'a Loaded, query: &[String]) -> Vec<(&'a CaseSnapsho
     if words.is_empty() {
         return Vec::new();
     }
-    loaded
-        .world
-        .cases()
-        .values()
+    engine
+        .case_snapshots()
         .filter(|s| {
             vis(s.id()) && {
-                let low = case_title(&loaded.world, s).0.to_lowercase();
+                let low = title_of(engine, s).to_lowercase();
                 words.iter().all(|w| low.contains(w.as_str()))
             }
         })
@@ -777,7 +926,7 @@ fn match_cases<'a>(loaded: &'a Loaded, query: &[String]) -> Vec<(&'a CaseSnapsho
         .collect()
 }
 
-fn ambiguous(query: &[String], loaded: &[Loaded], hits: &[Hit<'_>], scope: ScopeKind) -> Refusal {
+fn ambiguous(query: &[String], loaded: &[CaseCtx], hits: &[Hit<'_>], scope: ScopeKind) -> Refusal {
     let label = |idx: usize, id: &CaseId| match (scope, loaded.get(idx)) {
         (ScopeKind::Multi, Some(l)) => format!("{}/{}", l.instance, id.as_str()),
         _ => id.as_str().to_owned(),
@@ -788,7 +937,7 @@ fn ambiguous(query: &[String], loaded: &[Loaded], hits: &[Hit<'_>], scope: Scope
         .map(|(i, s, _)| {
             let title = loaded.get(*i).map_or_else(
                 || s.protocol().as_str().to_owned(),
-                |l| case_title(&l.world, s).0,
+                |l| title_of(&l.opened.engine, s),
             );
             format!("  {}  {}  {}", label(*i, s.id()), s.state(), title)
         })
@@ -807,7 +956,7 @@ fn ambiguous(query: &[String], loaded: &[Loaded], hits: &[Hit<'_>], scope: Scope
     )
 }
 
-fn not_found(query: &[String], loaded: &[Loaded], scope: ScopeKind) -> Refusal {
+fn not_found(query: &[String], loaded: &[CaseCtx], scope: ScopeKind) -> Refusal {
     let raw = query.join(" ");
     let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
     let wanted = (!digits.is_empty() && raw.starts_with("c-"))
@@ -816,11 +965,10 @@ fn not_found(query: &[String], loaded: &[Loaded], scope: ScopeKind) -> Refusal {
     let cases: Vec<CaseRef<'_>> = loaded
         .iter()
         .flat_map(|l| {
-            l.world
-                .cases()
-                .values()
+            let eng = &l.opened.engine;
+            eng.case_snapshots()
                 .filter(|s| l.visible.as_ref().is_none_or(|v| v.contains(s.id())))
-                .map(move |s| (l.instance.as_str(), &l.world, s))
+                .map(move |s| (l.instance.as_str(), eng, s))
         })
         .collect();
     let fmt_id = |inst: &str, id: &CaseId| match scope {
@@ -838,7 +986,7 @@ fn not_found(query: &[String], loaded: &[Loaded], scope: ScopeKind) -> Refusal {
         .or_else(|| {
             let titles: Vec<_> = cases
                 .iter()
-                .map(|(i, w, s)| (case_title(w, s).0, *i, s.id()))
+                .map(|(i, eng, s)| (title_of(eng, s), *i, s.id()))
                 .collect();
             let best = render::suggest(&raw, titles.iter().map(|(t, _, _)| t.as_str()))?;
             titles

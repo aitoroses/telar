@@ -7,7 +7,9 @@ use self::bank::Bank;
 use self::check::replay_diff;
 use self::report::{Found, ReplayCode};
 use self::world::{Action, Eng, Seams, actions, apply, seatings, shown_debts, stranded};
-pub use self::world::{ProjectedStranded, SpentSteps, StrandedSource, stranded_cases};
+pub use self::world::{
+    ProjectedStranded, SpentSteps, StrandedSource, stranded_case, stranded_cases,
+};
 use crate::loader::LoadedScenario;
 use crate::plugin::{PluginHost, PluginSet};
 use crate::runner::SeedTrail;

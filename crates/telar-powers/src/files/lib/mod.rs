@@ -1,8 +1,11 @@
+use core::cell::Cell;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::{fmt, mem};
 use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, Error as RusqliteError, OpenFlags, Row, ToSql, TransactionBehavior};
+use rusqlite::{Statement, StatementStatus};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, ErrorKind, Write};
@@ -637,6 +640,8 @@ type Reads = Arc<Mutex<StatementAudit>>;
 pub struct GrantedSqlite {
     conn: Connection,
     reads: Reads,
+    deny_main: Arc<AtomicBool>,
+    last_stats: Cell<(i64, i64)>,
 }
 
 impl fmt::Debug for GrantedSqlite {
@@ -654,8 +659,31 @@ impl GrantedSqlite {
     }
 
     fn hardened(mut conn: Connection) -> Result<Self, FilesError> {
-        let reads = harden_connection(&mut conn)?;
-        Ok(Self { conn, reads })
+        let (deny_main, last_stats) = (Arc::new(AtomicBool::new(false)), Cell::new((0, 0)));
+        let reads = harden_connection(&mut conn, &deny_main)?;
+        Ok(Self {
+            conn,
+            reads,
+            deny_main,
+            last_stats,
+        })
+    }
+    pub fn with_main_denied<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.deny_main.store(true, Ordering::Relaxed);
+        let out = f();
+        self.deny_main.store(false, Ordering::Relaxed);
+        out
+    }
+    #[must_use]
+    pub const fn query_stats(&self) -> (i64, i64) {
+        self.last_stats.get()
+    }
+    fn note_stats(&self, stmt: &Statement<'_>) {
+        let (v, f) = self.last_stats.get();
+        let dv = i64::from(stmt.get_status(StatementStatus::VmStep));
+        let df = i64::from(stmt.get_status(StatementStatus::FullscanStep));
+        self.last_stats
+            .set((v.saturating_add(dv), f.saturating_add(df)));
     }
 
     pub fn execute_batch(&self, sql: &str) -> Result<(), FilesError> {
@@ -709,6 +737,7 @@ impl GrantedSqlite {
             for row in rows {
                 out.push(row.map_err(|err| map_err(&sqlite_err(&err)))?);
             }
+            self.note_stats(&stmt);
             Ok(out)
         })();
         let off = self
@@ -761,6 +790,7 @@ impl GrantedSqlite {
         for row in rows {
             out.push(row.map_err(|err| sqlite_err(&err))?);
         }
+        self.note_stats(&stmt);
         Ok(out)
     }
 
@@ -1044,7 +1074,7 @@ fn open_guarded_existing_rw_connection(target: &Path) -> Result<Connection, File
     Ok(conn)
 }
 
-fn harden_connection(conn: &mut Connection) -> Result<Reads, FilesError> {
+fn harden_connection(conn: &mut Connection, deny: &Arc<AtomicBool>) -> Result<Reads, FilesError> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE, false)
         .map_err(|err| sqlite_err(&err))?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE, false)
@@ -1052,8 +1082,16 @@ fn harden_connection(conn: &mut Connection) -> Result<Reads, FilesError> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
         .map_err(|err| sqlite_err(&err))?;
     let reads = Reads::default();
-    let sink = Arc::clone(&reads);
+    let (sink, deny_main) = (Arc::clone(&reads), Arc::clone(deny));
     conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+        if deny_main.load(Ordering::Relaxed)
+            && ctx.accessor.is_none()
+            && let AuthAction::Read { table_name, .. } = ctx.action
+            && !matches!(table_name, "json_each" | "json_tree")
+            && (ctx.database_name == Some("main") || table_name.starts_with("_telar_"))
+        {
+            return Authorization::Deny;
+        }
         if let Ok(mut state) = sink.lock() {
             if let AuthAction::Read { table_name, .. } = ctx.action {
                 state.tables.insert(table_name.to_owned());

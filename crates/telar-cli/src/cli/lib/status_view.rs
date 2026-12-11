@@ -1051,7 +1051,7 @@ fn format_waiting_missing(
     waiting: &WaitingCheckMap,
     transient: &BTreeMap<String, ErrorRecord>,
 ) -> String {
-    let mut text = format_missing_need_with(missing, |id| engine.snapshot(id));
+    let mut text = format_missing_need_with(missing, |id| engine.snapshot(id), None);
     let wait_note = waiting_check_note(engine, cid, waiting);
     append_missing_note(&mut text, wait_note.as_deref());
     let retry_note = transient_retry_note(engine, cid, transient);

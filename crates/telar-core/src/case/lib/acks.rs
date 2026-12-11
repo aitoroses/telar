@@ -378,6 +378,7 @@ pub(super) fn stage_record_read(
         (case_id, message),
         seat_id,
     );
+    record_receipt_activity(&mut staged.table, case_id, seat_id, staged.at);
     Ok(())
 }
 
@@ -468,7 +469,16 @@ pub(super) fn stage_message_ack(
     let entry = writer.entry_for(staged, Provenance::engine("ack"), acked);
     staged.entries.push(entry);
     mark_met(&mut staged.table, case_id, message);
+    record_receipt_activity(&mut staged.table, case_id, seat_id, staged.at);
     Ok(())
+}
+
+fn record_receipt_activity(t: &mut CaseTable, c: &CaseId, s: &SeatId, at: TimestampMs) {
+    if let Some(r) = t.cases.get_mut(c) {
+        r.last_activity_at = at;
+    }
+    let xs = t.seat_acts.entry(s.clone()).or_default();
+    xs.push((at, c.clone()));
 }
 
 pub(super) fn verify_miss_open(
