@@ -1,7 +1,8 @@
+use super::evidence::parse_evidence_refs;
 use super::{
-    AnswerShape, Attempt, BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, FactId,
-    MessageDelivery, MessageOrigin, OpenOrigin, SourceEvent, TrailError, check_allowed_fields,
-    malformed, opt_str, req_data_map, req_str,
+    AnswerShape, Attempt, BoundResolution, BoundResolutionKind, ChildEndOutcome, EvidenceRef, Fact,
+    FactId, MessageDelivery, MessageOrigin, OpenOrigin, SourceEvent, TrailError,
+    check_allowed_fields, malformed, opt_str, req_data_map, req_str,
 };
 use crate::protocol::{
     BoundKey, BoundLimit, BoundName, CaseId, ClassName, DataMap, ExactJson, FieldName, JsonInteger,
@@ -172,16 +173,7 @@ pub(super) fn parse_t5a_fact(
                 payload: o.map("payload")?,
             })
         }
-        "authorization-recorded" => {
-            o.allow(&["case_id", "class", "by_seat", "by_role", "on_behalf_of"])?;
-            Ok(Fact::AuthorizationRecorded {
-                case_id: o.id("case_id", CaseId::new)?,
-                class: o.id("class", ClassName::new)?,
-                by_seat: o.id("by_seat", SeatId::new)?,
-                by_role: o.id("by_role", RoleName::new)?,
-                on_behalf_of: o.opt("on_behalf_of", RoleName::new)?,
-            })
-        }
+        "authorization-recorded" => parse_authorization(o),
         "message-recorded" => parse_message(o),
         "message-delivered" => parse_message_delivered(o),
         "message-withheld" => parse_message_withheld(o),
@@ -193,6 +185,29 @@ pub(super) fn parse_t5a_fact(
             kind: other.to_owned(),
         }),
     }
+}
+
+fn parse_authorization(o: Obj<'_>) -> Result<Fact, TrailError> {
+    o.allow(&[
+        "case_id",
+        "class",
+        "by_seat",
+        "by_role",
+        "on_behalf_of",
+        "evidence",
+    ])?;
+    let evidence = match o.0.get("evidence") {
+        None => Vec::new(),
+        Some(raw) => parse_evidence_refs(raw, o.1, "evidence")?,
+    };
+    Ok(Fact::AuthorizationRecorded {
+        case_id: o.id("case_id", CaseId::new)?,
+        class: o.id("class", ClassName::new)?,
+        by_seat: o.id("by_seat", SeatId::new)?,
+        by_role: o.id("by_role", RoleName::new)?,
+        on_behalf_of: o.opt("on_behalf_of", RoleName::new)?,
+        evidence,
+    })
 }
 
 fn parse_role_availability(o: Obj<'_>) -> Result<Fact, TrailError> {
@@ -552,20 +567,32 @@ pub(super) fn write_t5a_fields(fact: &Fact, map: &mut BTreeMap<String, ExactJson
     write_t5a_more(fact, map);
 }
 
-fn write_t5a_more(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
-    if let Fact::AuthorizationRecorded {
+fn write_authorization(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) -> bool {
+    let Fact::AuthorizationRecorded {
         case_id: c,
         class: cl,
         by_seat: bs,
         by_role: br,
         on_behalf_of: ob,
+        evidence,
     } = fact
-    {
-        map.insert("case_id".to_owned(), s(c.as_str()));
-        map.insert("class".to_owned(), s(cl.as_str()));
-        map.insert("by_seat".to_owned(), s(bs.as_str()));
-        map.insert("by_role".to_owned(), s(br.as_str()));
-        insert_opt(map, "on_behalf_of", ob.as_ref().map(RoleName::as_str));
+    else {
+        return false;
+    };
+    map.insert("case_id".to_owned(), s(c.as_str()));
+    map.insert("class".to_owned(), s(cl.as_str()));
+    map.insert("by_seat".to_owned(), s(bs.as_str()));
+    map.insert("by_role".to_owned(), s(br.as_str()));
+    insert_opt(map, "on_behalf_of", ob.as_ref().map(RoleName::as_str));
+    if !evidence.is_empty() {
+        let items = evidence.iter().map(EvidenceRef::to_exact_json).collect();
+        map.insert("evidence".to_owned(), ExactJson::Array(items));
+    }
+    true
+}
+
+fn write_t5a_more(fact: &Fact, map: &mut BTreeMap<String, ExactJson>) {
+    if write_authorization(fact, map) {
         return;
     }
     if let Fact::MessageRecorded {

@@ -78,9 +78,17 @@ export interface DelegationDecl {
   readonly forRole: string;
 }
 
+export interface EvidenceDelegationDecl {
+  readonly role: string;
+  readonly forRole: string;
+  readonly field: string;
+  readonly kinds: NonEmpty<string>;
+}
+
 export interface ClassDecl {
   readonly authorizedRoles: NonEmpty<string>;
   readonly delegatedWhenAway?: readonly DelegationDecl[];
+  readonly delegatedWithEvidence?: readonly EvidenceDelegationDecl[];
   readonly requires: readonly string[];
   readonly admitsImpossible: boolean;
   readonly guide?: string;

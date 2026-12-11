@@ -338,8 +338,8 @@ fn commit_checked_answer<S: TrailStore, C: Clock>(
         })
     };
     check_step_bound(engine, &case_id, proto, step).map_err(|err| wrap(engine, err))?;
-    let auth_proof =
-        check_step_auth(engine, spec, &case_id, seat_id, step).map_err(|err| wrap(engine, err))?;
+    let auth_proof = check_step_auth(engine, spec, (&case_id, seat_id), step, &payload)
+        .map_err(|err| wrap(engine, err))?;
     let mut memo = Memo::new();
     let evaluated = engine.with_selector(&mut memo, |sel| {
         evaluate_step_computed((spec, engine.reducer().table()), &case_id, step, sel)
@@ -358,7 +358,11 @@ fn commit_checked_answer<S: TrailStore, C: Clock>(
         verify_needs_with_guide(
             (artifacts, spec, proto, step),
             (table, &case_id),
-            (&evidence, auth_proof.as_ref(), computed),
+            (
+                &evidence,
+                auth_proof.as_ref().map(|entry| &entry.proof),
+                computed,
+            ),
             eval,
         )
     })?;

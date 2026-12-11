@@ -17,7 +17,8 @@ use telar_core::protocol::{
 };
 use telar_core::seat::{SeatId, SeatKey, SeatRecord};
 use telar_core::trail::{
-    BatchId, Entry, Fact, MessageOrigin, OpenOrigin, ReadingsScope, WaitTarget, Work, WorkEvidence,
+    BatchId, Entry, EvidenceRef, Fact, MessageOrigin, OpenOrigin, ReadingsScope, WaitTarget, Work,
+    WorkEvidence,
 };
 use telar_core::world::TimestampMs;
 
@@ -930,7 +931,43 @@ fn single_fact_summary(entry: &Entry, advisory: AdvisoryCtx<'_>) -> String {
     if let Some(summary) = wait_withdraw_summary(fact) {
         return summary;
     }
+    if let Some(summary) = authorization_summary(fact) {
+        return summary;
+    }
     fact.kind_str().to_owned()
+}
+
+fn authorization_summary(fact: &Fact) -> Option<String> {
+    let Fact::AuthorizationRecorded {
+        class,
+        by_role,
+        on_behalf_of,
+        evidence,
+        ..
+    } = fact
+    else {
+        return None;
+    };
+    let mut text = on_behalf_of.as_ref().map_or_else(
+        || format!("{by_role} authorized {class}"),
+        |for_role| format!("{by_role} authorized {class} on behalf of {for_role}"),
+    );
+    if !evidence.is_empty() {
+        let cites: Vec<String> = evidence.iter().map(format_evidence_ref).collect();
+        text.push_str(" (citing ");
+        text.push_str(&cites.join(", "));
+        text.push(')');
+    }
+    Some(text)
+}
+
+fn format_evidence_ref(evidence: &EvidenceRef) -> String {
+    match (&evidence.id, &evidence.url) {
+        (Some(id), Some(url)) => format!("{} {id} ({url})", evidence.kind),
+        (Some(id), None) => format!("{} {id}", evidence.kind),
+        (None, Some(url)) => format!("{} {url}", evidence.kind),
+        (None, None) => evidence.kind.as_str().to_owned(),
+    }
 }
 
 fn wait_withdraw_summary(fact: &Fact) -> Option<String> {
@@ -1180,7 +1217,12 @@ fn waiting(inputs: &CaseInputs, since: &str) -> Vec<Waiting> {
 fn links(inputs: &CaseInputs) -> Vec<Link> {
     let advisory = (&inputs.advisory_checks, inputs.spec.as_ref());
     let mut latest = BTreeMap::new();
+<<<<<<< HEAD
     for entry in &inputs.entries {
+=======
+    let mut auth_links = Vec::new();
+    for entry in entries {
+>>>>>>> f629bb27 (feat(core,view,sdk): add evidence-gated class delegation and authorization links)
         if let Fact::CheckObserved {
             check,
             ok,
@@ -1190,12 +1232,22 @@ fn links(inputs: &CaseInputs) -> Vec<Link> {
         {
             let refs = evidence.as_ref().map_or_default(|e| e.refs.clone());
             let result = if *ok { "ok" } else { "fail" };
+<<<<<<< HEAD
             let adv = is_advisory_check(entry.spec_version(), check, advisory);
             latest.insert(check.as_str().to_owned(), (result, adv, refs));
         }
     }
     (latest.into_iter())
         .flat_map(|(check, (result, adv, refs))| {
+=======
+            latest.insert(check.as_str().to_owned(), (result, refs));
+        } else {
+            collect_auth_links(entry.fact(), &mut auth_links);
+        }
+    }
+    let mut out: Vec<Link> = (latest.into_iter())
+        .flat_map(|(check, (result, refs))| {
+>>>>>>> f629bb27 (feat(core,view,sdk): add evidence-gated class delegation and authorization links)
             refs.into_iter().map(move |r| Link {
                 check: check.clone(),
                 kind: r.kind.as_str().to_owned(),
@@ -1205,7 +1257,36 @@ fn links(inputs: &CaseInputs) -> Vec<Link> {
                 advisory: adv,
             })
         })
-        .collect()
+        .collect();
+    out.extend(auth_links);
+    out
+}
+
+fn collect_auth_links(fact: &Fact, out: &mut Vec<Link>) {
+    let Fact::AuthorizationRecorded {
+        class,
+        by_role,
+        on_behalf_of,
+        evidence,
+        ..
+    } = fact
+    else {
+        return;
+    };
+    if evidence.is_empty() {
+        return;
+    }
+    let label = on_behalf_of.as_ref().map_or_else(
+        || format!("authorization {class} ({by_role})"),
+        |for_role| format!("authorization {class} ({by_role} for {for_role})"),
+    );
+    out.extend(evidence.iter().map(|r| Link {
+        check: label.clone(),
+        kind: r.kind.as_str().to_owned(),
+        id: r.id.as_ref().map(|id| id.as_str().to_owned()),
+        url: r.url.as_ref().map(|url| url.as_str().to_owned()),
+        result: Some(String::from("ok")),
+    }));
 }
 
 fn repeated(entries: &[Entry]) -> Vec<Repeat> {

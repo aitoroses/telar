@@ -1,7 +1,7 @@
 use super::acks::{MissActionKind, write_ack_fields};
 use super::actions::write_action_fields;
 use super::codec::{encode_open_origin, parse_bound_resolution, write_t5a_fields};
-use super::evidence::{Evidence, write_evidence};
+use super::evidence::{Evidence, EvidenceRef, write_evidence};
 use super::extension::{ExtensionObservation, write_extension_observed};
 use super::method::{CheckMethod, write_method};
 use super::rules::write_rules_adopted;
@@ -310,6 +310,7 @@ pub enum Fact {
         by_seat: SeatId,
         by_role: RoleName,
         on_behalf_of: Option<RoleName>,
+        evidence: Vec<EvidenceRef>,
     },
     MessageRecorded {
         case_id: CaseId,

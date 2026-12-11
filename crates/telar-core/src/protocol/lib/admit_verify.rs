@@ -2,7 +2,7 @@ use super::grants::{GITHUB_TOKEN_SECRET_REF, NetworkGrantDecl};
 use super::ids::{ClassName, MessageKindName, RoleName, SchemaName, StepName};
 use super::jcs::ExactJson;
 use super::schema::{TypeSchema, TypeSchemaKind, find_schema_ref_issues};
-use super::spec::{CasesSpec, RosterSpec, SpecProblem, SpecProblemKind};
+use super::spec::{CasesSpec, EvidenceDelegationDecl, RosterSpec, SpecProblem, SpecProblemKind};
 use super::spec_protocol::{AuthorizationTarget, MessageDecl, NeedSpec, ProtocolSpec, StepSpec};
 use super::template::ParsedTemplate;
 use std::collections::{BTreeMap, BTreeSet};
@@ -311,6 +311,7 @@ fn verify_classes_and_checks(cases: &CasesSpec, problems: &mut Vec<SpecProblem>)
                 problems,
             );
         }
+        verify_evidence_delegations(cases, cname, &c.delegated_with_evidence, problems);
         for (i, chk) in c.requires.iter().enumerate() {
             if !cases.checks().contains_key(chk) {
                 problems.push(SpecProblem::new(
@@ -321,6 +322,10 @@ fn verify_classes_and_checks(cases: &CasesSpec, problems: &mut Vec<SpecProblem>)
             }
         }
     }
+    verify_checks(cases, problems);
+}
+
+fn verify_checks(cases: &CasesSpec, problems: &mut Vec<SpecProblem>) {
     for (cid, chk) in cases.checks() {
         check_schema_exists(
             cases,
@@ -336,6 +341,40 @@ fn verify_classes_and_checks(cases: &CasesSpec, problems: &mut Vec<SpecProblem>)
                 &format!("checks.{cid}.observe.params"),
                 problems,
             );
+        }
+    }
+}
+
+fn verify_evidence_delegations(
+    cases: &CasesSpec,
+    cname: &ClassName,
+    decls: &[EvidenceDelegationDecl],
+    problems: &mut Vec<SpecProblem>,
+) {
+    for (i, d) in decls.iter().enumerate() {
+        let base = format!("classes.{cname}.delegatedWithEvidence[{i}]");
+        check_role_exists(cases, &d.role, &format!("{base}.role"), problems);
+        check_role_exists(cases, &d.for_role, &format!("{base}.forRole"), problems);
+        if d.role == d.for_role {
+            problems.push(SpecProblem::new(
+                &format!("{base}.forRole"),
+                "delegation role and forRole must differ",
+                SpecProblemKind::SchemaViolation,
+            ));
+        }
+        if d.field.as_str().split(['.', '/']).any(str::is_empty) {
+            problems.push(SpecProblem::new(
+                &format!("{base}.field"),
+                format!("invalid evidence field path {:?}", d.field.as_str()),
+                SpecProblemKind::SchemaViolation,
+            ));
+        }
+        if d.kinds.is_empty() {
+            problems.push(SpecProblem::new(
+                &format!("{base}.kinds"),
+                "delegatedWithEvidence.kinds must not be empty",
+                SpecProblemKind::SchemaViolation,
+            ));
         }
     }
 }

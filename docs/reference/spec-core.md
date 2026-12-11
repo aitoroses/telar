@@ -102,15 +102,15 @@ Returns a frozen `RoleViewOverride` overriding `target`'s [view](../learn/03-rol
 ### `defineClass`
 
 ```ts
-import { defineClass, type AnyCheck, type AnyRole, type AuthClass, type DelegationInput, type Guide, type NonEmpty } from "telar/spec";
+import { defineClass, type AnyCheck, type AnyRole, type AuthClass, type DelegationInput, type EvidenceDelegationInput, type Guide, type NonEmpty } from "telar/spec";
 
 defineClass satisfies <const Name extends string>(
   name: Name,
-  def: { readonly authorized: NonEmpty<AnyRole>; readonly delegatedWhenAway?: readonly DelegationInput[]; readonly requires?: readonly AnyCheck[]; readonly admitsImpossible?: boolean; readonly guide?: Guide },
+  def: { readonly authorized: NonEmpty<AnyRole>; readonly delegatedWhenAway?: readonly DelegationInput[]; readonly delegatedWithEvidence?: readonly EvidenceDelegationInput[]; readonly requires?: readonly AnyCheck[]; readonly admitsImpossible?: boolean; readonly guide?: Guide },
 ) => AuthClass<Name>;
 ```
 
-Declares a frozen authorization `AuthClass<Name>` naming non-empty `authorized` [roles](../learn/02-protocols-and-needs.md#role), optional `delegatedWhenAway` entries, optional `requires` [checks](../learn/02-protocols-and-needs.md#check) (default `[]`), `admitsImpossible` (default `false`), and optional `guide`. Unknown roles or invalid checks fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Class](../learn/02-protocols-and-needs.md#class) and [Authorization](../learn/02-protocols-and-needs.md#authorization).
+Declares a frozen authorization `AuthClass<Name>` naming non-empty `authorized` [roles](../learn/02-protocols-and-needs.md#role), optional `delegatedWhenAway` entries, optional `delegatedWithEvidence` entries (requiring a cited reference of a declared kind at the declared answer payload path whenever `role` acts on behalf of `for`), optional `requires` [checks](../learn/02-protocols-and-needs.md#check) (default `[]`), `admitsImpossible` (default `false`), and optional `guide`. Unknown roles or invalid checks fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Class](../learn/02-protocols-and-needs.md#class) and [Authorization](../learn/02-protocols-and-needs.md#authorization).
 
 ### `check`
 

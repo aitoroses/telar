@@ -10,6 +10,7 @@ mod child_completion_unread;
 mod children_ended_in;
 mod compile_fail;
 mod engine;
+mod evidence_delegation;
 mod extension_trail;
 mod fixture;
 mod grants;

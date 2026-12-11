@@ -45,8 +45,8 @@ pub use self::checkpoint::{CHECKPOINT_FORMAT_VERSION, EngineCheckpoint};
 pub use self::delivery::AckStatus;
 pub use self::engine::Engine;
 pub use self::engine_errors::{
-    BoundSeat, EngineError, OpenCaseRequest, OpenedCase, RecordNoticeRequest, RoleAvailability,
-    SendMessageRequest,
+    BoundSeat, EngineError, MissingEvidenceDetail, OpenCaseRequest, OpenedCase,
+    RecordNoticeRequest, RoleAvailability, SendMessageRequest,
 };
 pub use self::inbox::{SeatDelivery, SeatMessage, seat_is_actionable};
 pub use self::moves::{CaseMove, MovePlan, MoveProblem, PinnedCase, UpcastProblem};

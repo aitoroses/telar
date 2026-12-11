@@ -130,7 +130,7 @@
       }
     },
     "links": {
-      "description": "The evidence.refs of each check's latest check-observed fact, ordered by check, with optional pass/fail result.",
+      "description": "The evidence.refs of each check's latest check-observed fact (ordered by check) and any evidence references recorded on authorization-recorded facts, with optional pass/fail result.",
       "type": "array",
       "items": {
         "type": "object",

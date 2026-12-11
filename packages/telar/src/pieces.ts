@@ -71,11 +71,19 @@ export interface DelegationInput {
   readonly for: AnyRole;
 }
 
+export interface EvidenceDelegationInput {
+  readonly role: AnyRole;
+  readonly for: AnyRole;
+  readonly field: string;
+  readonly kinds: NonEmpty<string>;
+}
+
 export interface AuthClass<Name extends string = string> {
   readonly kind: "class";
   readonly name: Name;
   readonly authorized: NonEmpty<AnyRole>;
   readonly delegatedWhenAway?: readonly DelegationInput[];
+  readonly delegatedWithEvidence?: readonly EvidenceDelegationInput[];
   readonly requires: readonly AnyCheck[];
   readonly admitsImpossible: boolean;
   readonly guide?: string;
@@ -296,6 +304,7 @@ export function defineClass<const Name extends string>(
   def: {
     readonly authorized: NonEmpty<AnyRole>;
     readonly delegatedWhenAway?: readonly DelegationInput[] | undefined;
+    readonly delegatedWithEvidence?: readonly EvidenceDelegationInput[] | undefined;
     readonly requires?: readonly AnyCheck[] | undefined;
     readonly admitsImpossible?: boolean | undefined;
     readonly guide?: Guide | undefined;
@@ -307,6 +316,15 @@ export function defineClass<const Name extends string>(
     authorized: freezeNonEmpty(def.authorized),
     ...(def.delegatedWhenAway !== undefined
       ? { delegatedWhenAway: Object.freeze([...def.delegatedWhenAway]) }
+      : {}),
+    ...(def.delegatedWithEvidence !== undefined
+      ? {
+          delegatedWithEvidence: Object.freeze(
+            def.delegatedWithEvidence.map((d) =>
+              Object.freeze({ ...d, kinds: freezeNonEmpty(d.kinds) }),
+            ),
+          ),
+        }
       : {}),
     requires: Object.freeze([...(def.requires ?? [])]),
     admitsImpossible: def.admitsImpossible ?? false,

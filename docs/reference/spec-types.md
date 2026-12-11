@@ -226,11 +226,11 @@ Mapped type turning a [`StructContract`](#structcontract) into the step argument
 ### `AuthClass`
 
 ```ts
-import type { AnyCheck, AnyRole, AuthClass, DelegationInput, NonEmpty } from "telar/spec";
-type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AuthClass<"ops">, { readonly kind: "class"; readonly name: "ops"; readonly authorized: NonEmpty<AnyRole>; readonly delegatedWhenAway?: readonly DelegationInput[]; readonly requires: readonly AnyCheck[]; readonly admitsImpossible: boolean; readonly guide?: string }> = true;
+import type { AnyCheck, AnyRole, AuthClass, DelegationInput, EvidenceDelegationInput, NonEmpty } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AuthClass<"ops">, { readonly kind: "class"; readonly name: "ops"; readonly authorized: NonEmpty<AnyRole>; readonly delegatedWhenAway?: readonly DelegationInput[]; readonly delegatedWithEvidence?: readonly EvidenceDelegationInput[]; readonly requires: readonly AnyCheck[]; readonly admitsImpossible: boolean; readonly guide?: string }> = true;
 ```
 
-Frozen authorization class AST returned by [`defineClass`](spec-core.md#defineclass), naming `authorized` roles, optional `delegatedWhenAway` delegations, required `requires` checks, `admitsImpossible`, and optional `guide`. See [Class](../learn/02-protocols-and-needs.md#class) and [Authorization](../learn/02-protocols-and-needs.md#authorization).
+Frozen authorization class AST returned by [`defineClass`](spec-core.md#defineclass), naming `authorized` roles, optional `delegatedWhenAway` and `delegatedWithEvidence` delegations, required `requires` checks, `admitsImpossible`, and optional `guide`. See [Class](../learn/02-protocols-and-needs.md#class) and [Authorization](../learn/02-protocols-and-needs.md#authorization).
 
 ### `BoundByFieldInput`
 
@@ -276,6 +276,15 @@ type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 
 ```
 
 Away-delegation entry inside [`defineClass`](spec-core.md#defineclass) (`delegatedWhenAway`), allowing `role` to act on behalf of `for` when `for` is away. See [Class](../learn/02-protocols-and-needs.md#class) and [Authorization](../learn/02-protocols-and-needs.md#authorization).
+
+### `EvidenceDelegationInput`
+
+```ts
+import type { AnyRole, EvidenceDelegationInput, NonEmpty } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<EvidenceDelegationInput, { readonly role: AnyRole; readonly for: AnyRole; readonly field: string; readonly kinds: NonEmpty<string> }> = true;
+```
+
+Evidence-gated delegation entry inside [`defineClass`](spec-core.md#defineclass) (`delegatedWithEvidence`), allowing `role` to act on behalf of `for` only when the answer payload carries a reference whose `kind` is in `kinds` (with a non-empty `id` or `url`) at `field`. See [Class](../learn/02-protocols-and-needs.md#class) and [Authorization](../learn/02-protocols-and-needs.md#authorization).
 
 ### `InlineBound`
 

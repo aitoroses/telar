@@ -167,15 +167,25 @@ export const check: Eq<DelegationDecl, { readonly role: string; readonly forRole
 
 Away-delegation entry `{ role, forRole }` inside [`ClassDecl`](#classdecl)`.delegatedWhenAway`, lowered from [`defineClass`](spec-core.md#defineclass). See [Class](../learn/02-protocols-and-needs.md#class).
 
+### `EvidenceDelegationDecl`
+
+```ts
+import type { EvidenceDelegationDecl, NonEmpty } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
+export const check: Eq<EvidenceDelegationDecl, { readonly role: string; readonly forRole: string; readonly field: string; readonly kinds: NonEmpty<string> }> = true;
+```
+
+Evidence-gated delegation entry `{ role, forRole, field, kinds }` inside [`ClassDecl`](#classdecl)`.delegatedWithEvidence`, lowered from [`defineClass`](spec-core.md#defineclass). See [Class](../learn/02-protocols-and-needs.md#class).
+
 ### `ClassDecl`
 
 ```ts
-import type { ClassDecl, DelegationDecl, NonEmpty } from "telar/spec";
+import type { ClassDecl, DelegationDecl, EvidenceDelegationDecl, NonEmpty } from "telar/spec";
 type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
-export const check: Eq<ClassDecl, { readonly authorizedRoles: NonEmpty<string>; readonly delegatedWhenAway?: readonly DelegationDecl[]; readonly requires: readonly string[]; readonly admitsImpossible: boolean; readonly guide?: string }> = true;
+export const check: Eq<ClassDecl, { readonly authorizedRoles: NonEmpty<string>; readonly delegatedWhenAway?: readonly DelegationDecl[]; readonly delegatedWithEvidence?: readonly EvidenceDelegationDecl[]; readonly requires: readonly string[]; readonly admitsImpossible: boolean; readonly guide?: string }> = true;
 ```
 
-Compiled authorization class in [`TelarSpecV1`](#telarspecv1)`.classes`, lowered from [`defineClass`](spec-core.md#defineclass) with `authorizedRoles`, optional `delegatedWhenAway`, `requires`, `admitsImpossible`, and optional `guide`. See [Class](../learn/02-protocols-and-needs.md#class).
+Compiled authorization class in [`TelarSpecV1`](#telarspecv1)`.classes`, lowered from [`defineClass`](spec-core.md#defineclass) with `authorizedRoles`, optional `delegatedWhenAway`, optional `delegatedWithEvidence`, `requires`, `admitsImpossible`, and optional `guide`. See [Class](../learn/02-protocols-and-needs.md#class).
 
 ### `ViewPolicyDecl`
 

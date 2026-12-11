@@ -43,6 +43,7 @@ import type {
   DisplaySectionDecl,
   EffectDecl,
   EngineManagedFieldPolicy,
+  EvidenceDelegationDecl,
   FilesGrantDecl,
   GitGrantDecl,
   GranteeGrantsDecl,
@@ -2032,6 +2033,47 @@ export function compile(inst: Installation): TelarSpecV1 {
       }
       return { role: d.role.name, forRole: d.for.name };
     });
+    const delegatedWithEvidence =
+      cls.delegatedWithEvidence !== undefined && cls.delegatedWithEvidence.length > 0
+        ? cls.delegatedWithEvidence.map((d, idx): EvidenceDelegationDecl => {
+            const base = `classes.${cls.name}.delegatedWithEvidence[${String(idx)}]`;
+            if (!roleNames.has(d.role.name)) {
+              fail(`${base}.role`, `unknown role ${JSON.stringify(d.role.name)}`);
+            }
+            if (!roleNames.has(d.for.name)) {
+              fail(`${base}.forRole`, `unknown role ${JSON.stringify(d.for.name)}`);
+            }
+            if (d.role.name === d.for.name) {
+              fail(`${base}.forRole`, "delegation role and forRole must differ");
+            }
+            if (
+              d.field.trim().length === 0 ||
+              d.field.split(/[./]/).some((seg) => seg.length === 0)
+            ) {
+              fail(`${base}.field`, `invalid evidence field path ${JSON.stringify(d.field)}`);
+            }
+            const [firstKind, ...restKinds] = d.kinds;
+            const seenKinds = new Set<string>();
+            for (const [kIdx, kind] of d.kinds.entries()) {
+              if (kind.trim().length === 0) {
+                fail(`${base}.kinds[${String(kIdx)}]`, "evidence kind must not be empty");
+              }
+              if (seenKinds.has(kind)) {
+                fail(
+                  `${base}.kinds[${String(kIdx)}]`,
+                  `duplicate evidence kind ${JSON.stringify(kind)}`,
+                );
+              }
+              seenKinds.add(kind);
+            }
+            return {
+              role: d.role.name,
+              forRole: d.for.name,
+              field: d.field,
+              kinds: [firstKind, ...restKinds],
+            };
+          })
+        : undefined;
     const requires = cls.requires.map((c, idx) =>
       registerCheck(ctx, c, `classes.${cls.name}.requires[${String(idx)}]`),
     );
@@ -2041,6 +2083,7 @@ export function compile(inst: Installation): TelarSpecV1 {
     classes[cls.name] = {
       authorizedRoles: [firstAuth.name, ...restAuth.map((r) => r.name)],
       ...(delegated !== undefined ? { delegatedWhenAway: delegated } : {}),
+      ...(delegatedWithEvidence !== undefined ? { delegatedWithEvidence } : {}),
       requires,
       admitsImpossible: cls.admitsImpossible,
       ...(cls.guide !== undefined ? { guide: cls.guide } : {}),

@@ -11,6 +11,7 @@ use crate::protocol::{
     validate_data_map, validate_value,
 };
 use crate::seat::{EligibleSeat, SeatId};
+use crate::trail::EvidenceRef;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,6 +204,22 @@ pub(super) struct AuthorizationProof {
     pub on_behalf_of: Option<RoleName>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct AuthorizationWithEvidence {
+    pub proof: AuthorizationProof,
+    pub evidence: Vec<EvidenceRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum AuthorizationFailure {
+    Unauthorized,
+    MissingEvidence {
+        for_role: RoleName,
+        field: NonEmptyString,
+        kinds: Vec<NonEmptyString>,
+    },
+}
+
 pub(super) fn authorize_seat(
     seat: EligibleSeat<'_>,
     class: &ClassName,
@@ -222,9 +239,211 @@ pub(super) fn authorize_seat(
         by_role: seat.role().clone(),
         on_behalf_of: match authority {
             ClassAuthority::Own => None,
-            ClassAuthority::OnBehalfOf(role) => Some(role.clone()),
+            ClassAuthority::OnBehalfOf(role)
+            | ClassAuthority::OnBehalfOfWithEvidence { for_role: role, .. } => Some(role.clone()),
         },
     })
+}
+
+pub(super) fn authorize_seat_with_evidence(
+    seat: EligibleSeat<'_>,
+    class: &ClassName,
+    table: &CaseTable,
+    spec: &CasesSpec,
+    payload: &DataMap,
+) -> Result<AuthorizationWithEvidence, AuthorizationFailure> {
+    let decl = spec
+        .classes()
+        .get(class)
+        .ok_or(AuthorizationFailure::Unauthorized)?;
+    let authority = decl
+        .role_authority(seat.role(), |role| table.role_available(role))
+        .ok_or(AuthorizationFailure::Unauthorized)?;
+    let (on_behalf_of, evidence) = match authority {
+        ClassAuthority::Own => (None, Vec::new()),
+        ClassAuthority::OnBehalfOf(role) => (Some(role.clone()), Vec::new()),
+        ClassAuthority::OnBehalfOfWithEvidence {
+            for_role,
+            field,
+            kinds,
+        } => {
+            let refs = extract_authorization_evidence(payload, field, kinds);
+            if refs.is_empty() {
+                return Err(AuthorizationFailure::MissingEvidence {
+                    for_role: for_role.clone(),
+                    field: field.clone(),
+                    kinds: kinds.to_vec(),
+                });
+            }
+            (Some(for_role.clone()), refs)
+        }
+    };
+    Ok(AuthorizationWithEvidence {
+        proof: AuthorizationProof {
+            class: class.clone(),
+            by_seat: seat.id().clone(),
+            by_role: seat.role().clone(),
+            on_behalf_of,
+        },
+        evidence,
+    })
+}
+
+pub(super) fn verify_recorded_authorization(
+    seat: EligibleSeat<'_>,
+    class: &ClassName,
+    (on_behalf_of, evidence): (&Option<RoleName>, &[EvidenceRef]),
+    answer_payload: Option<&DataMap>,
+    (table, spec): (&CaseTable, &CasesSpec),
+) -> Result<AuthorizationProof, String> {
+    let decl = spec
+        .classes()
+        .get(class)
+        .ok_or_else(|| format!("unknown class {class}"))?;
+    let authority = decl
+        .role_authority(seat.role(), |role| table.role_available(role))
+        .ok_or_else(|| format!("role {} is not authorized for class {class}", seat.role()))?;
+    let expected_for = match authority {
+        ClassAuthority::Own => {
+            if !evidence.is_empty() {
+                return Err(String::from("unexpected authorization evidence"));
+            }
+            None
+        }
+        ClassAuthority::OnBehalfOf(role) => {
+            if !evidence.is_empty() {
+                return Err(String::from("unexpected authorization evidence"));
+            }
+            Some(role.clone())
+        }
+        ClassAuthority::OnBehalfOfWithEvidence {
+            for_role,
+            field,
+            kinds,
+        } => {
+            verify_evidence_refs(evidence, answer_payload, field, kinds)?;
+            Some(for_role.clone())
+        }
+    };
+    if expected_for != *on_behalf_of {
+        return Err(String::from("on_behalf_of mismatch"));
+    }
+    Ok(AuthorizationProof {
+        class: class.clone(),
+        by_seat: seat.id().clone(),
+        by_role: seat.role().clone(),
+        on_behalf_of: expected_for,
+    })
+}
+
+fn verify_evidence_refs(
+    evidence: &[EvidenceRef],
+    answer_payload: Option<&DataMap>,
+    field: &NonEmptyString,
+    kinds: &[NonEmptyString],
+) -> Result<(), String> {
+    if evidence.is_empty() {
+        return Err(format!("missing authorization evidence at {field}"));
+    }
+    let valid = evidence
+        .iter()
+        .all(|r| kinds.contains(&r.kind) && (r.id.is_some() || r.url.is_some()));
+    if !valid {
+        return Err(String::from(
+            "authorization evidence carries disallowed kind or empty reference",
+        ));
+    }
+    if let Some(payload) = answer_payload {
+        let expected = extract_authorization_evidence(payload, field, kinds);
+        if evidence != expected.as_slice() {
+            return Err(String::from(
+                "authorization evidence does not match answer payload",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn extract_authorization_evidence(
+    payload: &DataMap,
+    field: &NonEmptyString,
+    kinds: &[NonEmptyString],
+) -> Vec<EvidenceRef> {
+    let segments: Vec<&str> = field.as_str().split(['.', '/']).collect();
+    let Some((&first, rest)) = segments.split_first() else {
+        return Vec::new();
+    };
+    let Some(root) = payload.get(first) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    collect_at_path(root, rest, kinds, &mut out);
+    out
+}
+
+fn collect_at_path(
+    value: &ExactJson,
+    segments: &[&str],
+    kinds: &[NonEmptyString],
+    out: &mut Vec<EvidenceRef>,
+) {
+    let Some((&seg, rest)) = segments.split_first() else {
+        collect_evidence_refs(value, kinds, out);
+        return;
+    };
+    if seg == "*" {
+        if let ExactJson::Array(items) = value {
+            for item in items {
+                collect_at_path(item, rest, kinds, out);
+            }
+        }
+        return;
+    }
+    if let ExactJson::Object(map) = value
+        && let Some(next) = map.get(seg)
+    {
+        collect_at_path(next, rest, kinds, out);
+    }
+}
+
+fn collect_evidence_refs(value: &ExactJson, kinds: &[NonEmptyString], out: &mut Vec<EvidenceRef>) {
+    match value {
+        ExactJson::Array(items) => {
+            for item in items {
+                push_candidate_ref(item, kinds, out);
+            }
+        }
+        ExactJson::Object(_) => push_candidate_ref(value, kinds, out),
+        ExactJson::Null | ExactJson::Bool(_) | ExactJson::Number(_) | ExactJson::String(_) => {}
+    }
+}
+
+fn push_candidate_ref(value: &ExactJson, kinds: &[NonEmptyString], out: &mut Vec<EvidenceRef>) {
+    if let Some(evidence) = candidate_evidence_ref(value, kinds)
+        && !out.contains(&evidence)
+    {
+        out.push(evidence);
+    }
+}
+
+fn candidate_evidence_ref(value: &ExactJson, kinds: &[NonEmptyString]) -> Option<EvidenceRef> {
+    let obj = value.as_object()?;
+    let kind = NonEmptyString::new(obj.get("kind")?.as_str()?).ok()?;
+    if !kinds.iter().any(|allowed| allowed == &kind) {
+        return None;
+    }
+    let id = obj
+        .get("id")
+        .and_then(ExactJson::as_str)
+        .and_then(|s| NonEmptyString::new(s).ok());
+    let url = obj
+        .get("url")
+        .and_then(ExactJson::as_str)
+        .and_then(|s| NonEmptyString::new(s).ok());
+    if id.is_none() && url.is_none() {
+        return None;
+    }
+    Some(EvidenceRef::new(kind, id, url))
 }
 
 fn effective_limit(bspec: &BoundSpec, data: &DataMap) -> BoundLimit {
