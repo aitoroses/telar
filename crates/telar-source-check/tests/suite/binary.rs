@@ -2,6 +2,7 @@
 mod tests {
     use assert_cmd::Command;
     use assert_cmd::assert::Assert;
+    use predicates::prelude::PredicateBooleanExt;
     use predicates::str::contains;
     use std::fs;
     use std::path::Path;
@@ -300,5 +301,51 @@ libc = "0.2"
             .assert()
             .code(1)
             .stdout(contains("in an import cycle of its crate (structural, A4)"));
+    }
+
+    #[test]
+    fn a_planted_watch_recv_timeout_in_a_test_fails_rules_sh_and_names_the_helper() {
+        let old_watch_test = "struct WatchPipe { lines: Receiver<Option<String>> }\nimpl WatchPipe {\n    fn next_json(&self) -> String {\n        self.lines.recv_timeout(Duration::from_secs(10)).unwrap().unwrap()\n    }\n}\nfn completion_fast() {\n    let start = Instant::now();\n    assert!(start.elapsed() < Duration::from_millis(300));\n}\n";
+        let prod_clock = "pub fn wait(&self, timeout: Duration) {\n    let _ = self.rx.recv_timeout(timeout);\n}\n";
+        let ts_test = "setTimeout(() => {}, 10);\n";
+        let dir = repository(
+            "wall-clock-test",
+            &[
+                ("crates/demo/src/lib.rs", prod_clock),
+                ("crates/demo/tests/suite/watch.rs", old_watch_test),
+                ("packages/telar/tests/watch.test.ts", ts_test),
+            ],
+            &[
+                "crates/demo/src/lib.rs",
+                "crates/demo/tests/suite/watch.rs",
+                "packages/telar/tests/watch.test.ts",
+            ],
+        );
+        let root = Path::new(ROOT);
+        for sub in ["scripts", "rules", "utils"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        for file in [
+            "sgconfig.yml",
+            "scripts/rules.sh",
+            "rules/no-wall-clock-tests.yml",
+            "utils/in-test.yml",
+        ] {
+            fs::copy(root.join(file), dir.join(file)).unwrap();
+        }
+        Command::new("bash")
+            .arg(dir.join("scripts/rules.sh"))
+            .arg("check")
+            .current_dir(&dir)
+            .assert()
+            .code(1)
+            .stdout(contains("crates/demo/src/lib.rs").not())
+            .stdout(contains("crates/demo/tests/suite/watch.rs:4:"))
+            .stdout(contains("WatchSource"))
+            .stdout(contains("watch_case_with_source"))
+            .stdout(contains("crates/demo/tests/suite/watch.rs:9:"))
+            .stdout(contains("complete_cases_with_stats_in"))
+            .stdout(contains("packages/telar/tests/watch.test.ts:1:"))
+            .stdout(contains("fake clock"));
     }
 }

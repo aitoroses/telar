@@ -1,0 +1,527 @@
+id: no-wall-clock-tests-rust-sleep
+language: rust
+severity: warning
+message: wall-clock sleep in a Rust test; drive time with telar_core::world::ManualClock or events with WatchSource (watch_*_with_source)
+note: |
+  Pressure: wall-clock sleeps make tests slow and flaky under CPU load.
+  Question: can this test advance telar_core::world::ManualClock or drive events through WatchSource (watch_case_with_source, watch_show_with_source, watch_status_with_source)?
+  Ideal: deterministic tests with no wall-clock sleeps
+files:
+  - crates/**/tests/**/*.rs
+rule:
+  any:
+    - all:
+        - kind: call_expression
+        - has:
+            field: function
+            any:
+              - all:
+                  - kind: scoped_identifier
+                  - regex: (^|::)thread::(sleep|park_timeout)$
+              - all:
+                  - kind: identifier
+                  - regex: ^(sleep|park_timeout)$
+    - all:
+        - kind: identifier
+        - regex: ^(sleep|park_timeout)$
+        - inside:
+            kind: token_tree
+            inside:
+              stopBy: end
+              kind: macro_invocation
+        - not:
+            follows:
+              regex: ^\.$
+        - precedes:
+            kind: token_tree
+---
+id: no-wall-clock-tests-rust-unit-sleep
+language: rust
+severity: warning
+message: wall-clock sleep in a Rust test; drive time with telar_core::world::ManualClock or events with WatchSource (watch_*_with_source)
+note: |
+  Pressure: wall-clock sleeps make tests slow and flaky under CPU load.
+  Question: can this test advance telar_core::world::ManualClock or drive events through WatchSource (watch_case_with_source, watch_show_with_source, watch_status_with_source)?
+  Ideal: deterministic tests with no wall-clock sleeps
+files:
+  - crates/**/src/**/*.rs
+ignores:
+  - crates/telar-scratch/src/lib.rs
+rule:
+  all:
+    - any:
+        - matches: in-test
+        - inside:
+            stopBy: end
+            kind: function_item
+            follows:
+              stopBy:
+                not:
+                  kind: attribute_item
+              kind: attribute_item
+              regex: (cfg\(test\)|^#\[test\]$)
+    - any:
+        - all:
+            - kind: call_expression
+            - has:
+                field: function
+                any:
+                  - all:
+                      - kind: scoped_identifier
+                      - regex: (^|::)thread::(sleep|park_timeout)$
+                  - all:
+                      - kind: identifier
+                      - regex: ^(sleep|park_timeout)$
+        - all:
+            - kind: identifier
+            - regex: ^(sleep|park_timeout)$
+            - inside:
+                kind: token_tree
+                inside:
+                  stopBy: end
+                  kind: macro_invocation
+            - not:
+                follows:
+                  regex: ^\.$
+            - precedes:
+                kind: token_tree
+---
+id: no-wall-clock-tests-rust-elapsed
+language: rust
+severity: warning
+message: elapsed wall-clock timing in a Rust test; assert bounded work counts (complete_cases_with_stats_in, entries read / calls), ManualClock, or expire_at_check
+note: |
+  Pressure: elapsed-time assertions fail spuriously on busy machines instead of checking algorithmic work.
+  Question: can this test assert work counts (complete_cases_with_stats_in, entries_read, or call counts), advance telar_core::world::ManualClock, or expire deterministically with expire_at_check?
+  Ideal: deterministic work-count or fake-clock assertions instead of wall-clock durations
+files:
+  - crates/**/tests/**/*.rs
+rule:
+  any:
+    - all:
+        - kind: call_expression
+        - has:
+            field: function
+            any:
+              - all:
+                  - kind: scoped_identifier
+                  - regex: (^|::)Instant::now$
+              - all:
+                  - kind: field_expression
+                  - has:
+                      field: field
+                      regex: ^elapsed$
+    - all:
+        - kind: identifier
+        - regex: ^elapsed$
+        - inside:
+            kind: token_tree
+            inside:
+              stopBy: end
+              kind: macro_invocation
+        - follows:
+            regex: ^\.$
+        - precedes:
+            kind: token_tree
+    - all:
+        - kind: identifier
+        - regex: ^now$
+        - inside:
+            kind: token_tree
+            inside:
+              stopBy: end
+              kind: macro_invocation
+        - follows:
+            regex: ^::$
+            follows:
+              kind: identifier
+              regex: ^Instant$
+        - precedes:
+            kind: token_tree
+---
+id: no-wall-clock-tests-rust-unit-elapsed
+language: rust
+severity: warning
+message: elapsed wall-clock timing in a Rust test; assert bounded work counts (complete_cases_with_stats_in, entries read / calls), ManualClock, or expire_at_check
+note: |
+  Pressure: elapsed-time assertions fail spuriously on busy machines instead of checking algorithmic work.
+  Question: can this test assert work counts (complete_cases_with_stats_in, entries_read, or call counts), advance telar_core::world::ManualClock, or expire deterministically with expire_at_check?
+  Ideal: deterministic work-count or fake-clock assertions instead of wall-clock durations
+files:
+  - crates/**/src/**/*.rs
+ignores:
+  - crates/telar-scratch/src/lib.rs
+rule:
+  all:
+    - any:
+        - matches: in-test
+        - inside:
+            stopBy: end
+            kind: function_item
+            follows:
+              stopBy:
+                not:
+                  kind: attribute_item
+              kind: attribute_item
+              regex: (cfg\(test\)|^#\[test\]$)
+    - any:
+        - all:
+            - kind: call_expression
+            - has:
+                field: function
+                any:
+                  - all:
+                      - kind: scoped_identifier
+                      - regex: (^|::)Instant::now$
+                  - all:
+                      - kind: field_expression
+                      - has:
+                          field: field
+                          regex: ^elapsed$
+        - all:
+            - kind: identifier
+            - regex: ^elapsed$
+            - inside:
+                kind: token_tree
+                inside:
+                  stopBy: end
+                  kind: macro_invocation
+            - follows:
+                regex: ^\.$
+            - precedes:
+                kind: token_tree
+        - all:
+            - kind: identifier
+            - regex: ^now$
+            - inside:
+                kind: token_tree
+                inside:
+                  stopBy: end
+                  kind: macro_invocation
+            - follows:
+                regex: ^::$
+                follows:
+                  kind: identifier
+                  regex: ^Instant$
+            - precedes:
+                kind: token_tree
+---
+id: no-wall-clock-tests-rust-system-time
+language: rust
+severity: warning
+message: SystemTime::now() in a Rust test; inject telar_core::world::ManualClock instead
+note: |
+  Pressure: reading the host wall clock makes timestamps and expiry behavior non-deterministic.
+  Question: can this test supply a fixed or advancing telar_core::world::ManualClock with TimestampMs?
+  Ideal: all test timestamps come from telar_core::world::ManualClock
+files:
+  - crates/**/tests/**/*.rs
+rule:
+  any:
+    - all:
+        - kind: call_expression
+        - has:
+            field: function
+            all:
+              - kind: scoped_identifier
+              - regex: (^|::)SystemTime::now$
+    - all:
+        - kind: identifier
+        - regex: ^now$
+        - inside:
+            kind: token_tree
+            inside:
+              stopBy: end
+              kind: macro_invocation
+        - follows:
+            regex: ^::$
+            follows:
+              kind: identifier
+              regex: ^SystemTime$
+        - precedes:
+            kind: token_tree
+---
+id: no-wall-clock-tests-rust-unit-system-time
+language: rust
+severity: warning
+message: SystemTime::now() in a Rust test; inject telar_core::world::ManualClock instead
+note: |
+  Pressure: reading the host wall clock makes timestamps and expiry behavior non-deterministic.
+  Question: can this test supply a fixed or advancing telar_core::world::ManualClock with TimestampMs?
+  Ideal: all test timestamps come from telar_core::world::ManualClock
+files:
+  - crates/**/src/**/*.rs
+ignores:
+  - crates/telar-scratch/src/lib.rs
+rule:
+  all:
+    - any:
+        - matches: in-test
+        - inside:
+            stopBy: end
+            kind: function_item
+            follows:
+              stopBy:
+                not:
+                  kind: attribute_item
+              kind: attribute_item
+              regex: (cfg\(test\)|^#\[test\]$)
+    - any:
+        - all:
+            - kind: call_expression
+            - has:
+                field: function
+                all:
+                  - kind: scoped_identifier
+                  - regex: (^|::)SystemTime::now$
+        - all:
+            - kind: identifier
+            - regex: ^now$
+            - inside:
+                kind: token_tree
+                inside:
+                  stopBy: end
+                  kind: macro_invocation
+            - follows:
+                regex: ^::$
+                follows:
+                  kind: identifier
+                  regex: ^SystemTime$
+            - precedes:
+                kind: token_tree
+---
+id: no-wall-clock-tests-rust-recv-timeout
+language: rust
+severity: warning
+message: recv_timeout wait in a Rust test; drive events through WatchSource (watch_case_with_source, watch_show_with_source, watch_status_with_source)
+note: |
+  Pressure: channel receive timeouts hide races behind multi-second wall-clock waits.
+  Question: can this test run in process with a scripted WatchSource via watch_case_with_source, watch_show_with_source, or watch_status_with_source?
+  Ideal: event-driven WatchSource or blocking in-process synchronization instead of recv_timeout
+files:
+  - crates/**/tests/**/*.rs
+rule:
+  any:
+    - all:
+        - kind: call_expression
+        - has:
+            field: function
+            kind: field_expression
+            has:
+              field: field
+              regex: ^(recv_timeout|recv_deadline)$
+    - all:
+        - kind: identifier
+        - regex: ^(recv_timeout|recv_deadline)$
+        - inside:
+            kind: token_tree
+            inside:
+              stopBy: end
+              kind: macro_invocation
+        - follows:
+            regex: ^\.$
+        - precedes:
+            kind: token_tree
+---
+id: no-wall-clock-tests-rust-unit-recv-timeout
+language: rust
+severity: warning
+message: recv_timeout wait in a Rust test; drive events through WatchSource (watch_case_with_source, watch_show_with_source, watch_status_with_source)
+note: |
+  Pressure: channel receive timeouts hide races behind multi-second wall-clock waits.
+  Question: can this test run in process with a scripted WatchSource via watch_case_with_source, watch_show_with_source, or watch_status_with_source?
+  Ideal: event-driven WatchSource or blocking in-process synchronization instead of recv_timeout
+files:
+  - crates/**/src/**/*.rs
+ignores:
+  - crates/telar-scratch/src/lib.rs
+rule:
+  all:
+    - any:
+        - matches: in-test
+        - inside:
+            stopBy: end
+            kind: function_item
+            follows:
+              stopBy:
+                not:
+                  kind: attribute_item
+              kind: attribute_item
+              regex: (cfg\(test\)|^#\[test\]$)
+    - any:
+        - all:
+            - kind: call_expression
+            - has:
+                field: function
+                kind: field_expression
+                has:
+                  field: field
+                  regex: ^(recv_timeout|recv_deadline)$
+        - all:
+            - kind: identifier
+            - regex: ^(recv_timeout|recv_deadline)$
+            - inside:
+                kind: token_tree
+                inside:
+                  stopBy: end
+                  kind: macro_invocation
+            - follows:
+                regex: ^\.$
+            - precedes:
+                kind: token_tree
+---
+id: no-wall-clock-tests-rust-wait-until
+language: rust
+severity: warning
+message: wall-clock polling wait (wait_until / wait_interval) in a Rust test; use ManualClock, WatchSource, or a synchronous in-process test driver
+note: |
+  Pressure: polling loops with wall-clock timeouts slow down the suite and race under load.
+  Question: can this test drive ticks directly with telar_core::world::ManualClock, WatchSource, or a synchronous in-process driver?
+  Ideal: explicit ticks or event synchronization without wait_until or wait_interval
+files:
+  - crates/**/tests/**/*.rs
+rule:
+  any:
+    - all:
+        - kind: call_expression
+        - has:
+            field: function
+            any:
+              - all:
+                  - any:
+                      - kind: identifier
+                      - kind: scoped_identifier
+                  - regex: (^|::)wait_until$
+              - all:
+                  - kind: field_expression
+                  - has:
+                      field: field
+                      regex: ^wait_interval$
+    - all:
+        - kind: identifier
+        - regex: ^wait_until$
+        - inside:
+            kind: token_tree
+            inside:
+              stopBy: end
+              kind: macro_invocation
+        - not:
+            follows:
+              regex: ^\.$
+        - precedes:
+            kind: token_tree
+    - all:
+        - kind: identifier
+        - regex: ^wait_interval$
+        - inside:
+            kind: token_tree
+            inside:
+              stopBy: end
+              kind: macro_invocation
+        - follows:
+            regex: ^\.$
+        - precedes:
+            kind: token_tree
+---
+id: no-wall-clock-tests-rust-unit-wait-until
+language: rust
+severity: warning
+message: wall-clock polling wait (wait_until / wait_interval) in a Rust test; use ManualClock, WatchSource, or a synchronous in-process test driver
+note: |
+  Pressure: polling loops with wall-clock timeouts slow down the suite and race under load.
+  Question: can this test drive ticks directly with telar_core::world::ManualClock, WatchSource, or a synchronous in-process driver?
+  Ideal: explicit ticks or event synchronization without wait_until or wait_interval
+files:
+  - crates/**/src/**/*.rs
+ignores:
+  - crates/telar-scratch/src/lib.rs
+rule:
+  all:
+    - any:
+        - matches: in-test
+        - inside:
+            stopBy: end
+            kind: function_item
+            follows:
+              stopBy:
+                not:
+                  kind: attribute_item
+              kind: attribute_item
+              regex: (cfg\(test\)|^#\[test\]$)
+    - any:
+        - all:
+            - kind: call_expression
+            - has:
+                field: function
+                any:
+                  - all:
+                      - any:
+                          - kind: identifier
+                          - kind: scoped_identifier
+                      - regex: (^|::)wait_until$
+                  - all:
+                      - kind: field_expression
+                      - has:
+                          field: field
+                          regex: ^wait_interval$
+        - all:
+            - kind: identifier
+            - regex: ^wait_until$
+            - inside:
+                kind: token_tree
+                inside:
+                  stopBy: end
+                  kind: macro_invocation
+            - not:
+                follows:
+                  regex: ^\.$
+            - precedes:
+                kind: token_tree
+        - all:
+            - kind: identifier
+            - regex: ^wait_interval$
+            - inside:
+                kind: token_tree
+                inside:
+                  stopBy: end
+                  kind: macro_invocation
+            - follows:
+                regex: ^\.$
+            - precedes:
+                kind: token_tree
+---
+id: no-wall-clock-tests-ts-timers
+language: typescript
+severity: warning
+message: wall-clock timer (setTimeout / setInterval) in a TypeScript test; use an injectable fake clock or synchronous hooks
+note: |
+  Pressure: wall-clock timers make TypeScript tests slow and timing-sensitive.
+  Question: can this test inject a fake clock or invoke synchronous hooks directly?
+  Ideal: deterministic tests driven by an injectable fake clock or synchronous callbacks
+files:
+  - packages/telar/tests/**/*.ts
+rule:
+  any:
+    - pattern: setTimeout($$$)
+    - pattern: setInterval($$$)
+    - pattern: globalThis.setTimeout($$$)
+    - pattern: globalThis.setInterval($$$)
+---
+id: no-wall-clock-tests-ts-clock
+language: typescript
+severity: warning
+message: wall-clock read (Date.now / new Date() / performance.now) in a TypeScript test; use fixed ISO UTC timestamp constants or an injectable clock
+note: |
+  Pressure: reading real wall-clock time makes TypeScript tests non-deterministic and sensitive to machine speed.
+  Question: can this test pass a fixed ISO UTC timestamp constant or an injectable clock?
+  Ideal: fixed ISO UTC timestamp constants or injectable clocks in all TypeScript tests
+files:
+  - packages/telar/tests/**/*.ts
+rule:
+  any:
+    - pattern: Date.now()
+    - pattern: globalThis.Date.now()
+    - pattern: new Date()
+    - pattern: new globalThis.Date()
+    - pattern: performance.now()
+    - pattern: globalThis.performance.now()

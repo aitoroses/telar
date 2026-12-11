@@ -1,0 +1,108 @@
+id: no-wall-clock-tests-rust-sleep
+valid:
+  - "fn t() { let mut clock = ManualClock::new(TimestampMs::new(1_000)); clock.advance_ms(500); }"
+  - "fn t() { watch_case_with_source(env, &query, source, &mut out, &mut err); }"
+invalid:
+  - "fn t() { std::thread::sleep(Duration::from_millis(50)); }"
+  - "fn t() { thread::sleep(Duration::from_secs(1)); }"
+  - "fn t() { sleep(Duration::from_millis(10)); }"
+  - "fn t() { std::thread::park_timeout(Duration::from_millis(50)); }"
+  - "fn t() { dbg!(std::thread::sleep(Duration::from_millis(5))); }"
+---
+id: no-wall-clock-tests-rust-unit-sleep
+valid:
+  - "fn wait_prod() { std::thread::sleep(Duration::from_millis(10)); }"
+  - "#[cfg(test)]\nmod tests { fn t() { let mut clock = ManualClock::new(TimestampMs::new(1_000)); clock.advance_ms(500); } }"
+invalid:
+  - "#[cfg(test)]\nmod tests { fn t() { thread::sleep(Duration::from_millis(50)); } }"
+  - "#[test]\nfn t() { std::thread::sleep(Duration::from_millis(50)); }"
+---
+id: no-wall-clock-tests-rust-elapsed
+valid:
+  - "fn t() { let report = complete_cases_with_stats_in(&cfg, &xdg_cfg, &data, &state, \"\"); assert!(report.stats.entries_read < 100); }"
+  - "fn t() { let (checks, pred) = expire_at_check(2); assert_eq!(checks.load(Ordering::SeqCst), 2); }"
+  - "fn t() { let mut clock = ManualClock::new(TimestampMs::new(0)); clock.advance_ms(300); }"
+invalid:
+  - "fn completion_over_500_cases() { let start = Instant::now(); let all = complete_cases_in(&cfg, &xdg, &data, &state, \"\"); let elapsed = start.elapsed(); assert!(elapsed < Duration::from_millis(300)); }"
+  - "fn t() { assert!(start.elapsed() < Duration::from_millis(300)); }"
+  - "fn t() { let s = std::time::Instant::now(); }"
+  - "fn t() { assert!(Instant::now() <= deadline); }"
+---
+id: no-wall-clock-tests-rust-unit-elapsed
+valid:
+  - "fn prod() { let start = Instant::now(); let _ = start.elapsed(); }"
+  - "#[cfg(test)]\nmod tests { fn t() { let (checks, _) = expire_at_check(2); let _ = checks; } }"
+invalid:
+  - "#[cfg(test)]\nmod tests { fn t() { let start = Instant::now(); assert!(start.elapsed() < Duration::from_millis(300)); } }"
+  - "#[test]\nfn t() { assert!(start.elapsed() < Duration::from_millis(300)); }"
+---
+id: no-wall-clock-tests-rust-system-time
+valid:
+  - "fn t() { let clock = ManualClock::new(TimestampMs::new(1_700_000_000_000)); }"
+invalid:
+  - "fn t() { let now = SystemTime::now(); }"
+  - "fn t() { let now = std::time::SystemTime::now(); }"
+  - "fn t() { dbg!(SystemTime::now()); }"
+---
+id: no-wall-clock-tests-rust-unit-system-time
+valid:
+  - "fn prod_now() -> SystemTime { SystemTime::now() }"
+  - "#[cfg(test)]\nmod tests { fn t() { let _ = ManualClock::new(TimestampMs::new(0)); } }"
+invalid:
+  - "#[cfg(test)]\nmod tests { fn t() { let _ = SystemTime::now(); } }"
+---
+id: no-wall-clock-tests-rust-recv-timeout
+valid:
+  - "fn t() { watch_case_with_source(env, &query, scripted_source, &mut out, &mut err); }"
+  - "fn t() { watch_show_with_source(env, scripted_source, &mut out, &mut err); }"
+  - "fn t() { watch_status_with_source(env, scripted_source, &mut out, &mut err); }"
+  - "fn t() { let line = reader.read_line(&mut buf).unwrap(); }"
+invalid:
+  - "impl WatchPipe { fn next_json(&self) -> Value { let line = self.lines.recv_timeout(Duration::from_secs(10)).expect(\"timed out waiting for watch line\").expect(\"watch stdout closed unexpectedly\"); serde_json::from_str(&line).unwrap() } }"
+  - "fn t() { let item = rx.recv_timeout(Duration::from_secs(10)); }"
+  - "fn t() { assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok()); }"
+---
+id: no-wall-clock-tests-rust-unit-recv-timeout
+valid:
+  - "fn prod_wait(&self, timeout: Duration) { let _ = self.rx.recv_timeout(timeout); }"
+  - "#[cfg(test)]\nmod tests { fn t() { watch_case_with_source(env, &query, source, &mut out, &mut err); } }"
+invalid:
+  - "#[cfg(test)]\nmod tests { fn wait_until_expired(rx: Receiver<()>) { let _ = rx.recv_timeout(Duration::from_millis(1)); } }"
+---
+id: no-wall-clock-tests-rust-wait-until
+valid:
+  - "fn t() { let mut clock = ManualClock::new(TimestampMs::new(0)); clock.advance_ms(1_000); }"
+  - "fn t() { watch_status_with_source(env, source, &mut out, &mut err); }"
+invalid:
+  - "fn t() { wait_until(Duration::from_secs(5), \"host loop running\", || ready()).unwrap(); }"
+  - "fn t() { telar_scratch::wait_until(Duration::from_millis(400), \"apply\", || done()); }"
+  - "fn t() { clock.wait_interval(Duration::from_millis(100)); }"
+  - "fn t() { assert!(wait_until(Duration::from_secs(1), \"ready\", || true).is_ok()); }"
+---
+id: no-wall-clock-tests-rust-unit-wait-until
+valid:
+  - "fn prod_loop(clock: &ClockPower) { clock.wait_interval(Duration::from_millis(50)); }"
+  - "#[cfg(test)]\nmod tests { fn t() { let mut clock = ManualClock::new(TimestampMs::new(0)); clock.advance_ms(50); } }"
+invalid:
+  - "#[cfg(test)]\nmod tests { fn t() { wait_until(Duration::from_secs(1), \"ready\", || true).unwrap(); } }"
+  - "#[cfg(test)]\nmod tests { fn t(clock: &ClockPower) { clock.wait_interval(Duration::from_millis(10)); } }"
+---
+id: no-wall-clock-tests-ts-timers
+valid:
+  - "const clock = createFakeClock(\"2026-01-01T00:00:00.000Z\"); clock.advanceMs(500);"
+  - "runHookSync(() => done());"
+invalid:
+  - "await new Promise((resolve) => setTimeout(resolve, 100));"
+  - "const id = setInterval(() => tick(), 50);"
+  - "globalThis.setTimeout(() => done(), 10);"
+---
+id: no-wall-clock-tests-ts-clock
+valid:
+  - "const startedAt = \"2026-01-01T00:00:00.000Z\";"
+  - "const fixed = new Date(\"2026-01-01T00:00:00.000Z\").toISOString();"
+  - "const wall = Date.UTC(2026, 0, 1, 0, 0, 0);"
+invalid:
+  - "const startedAt = new Date().toISOString();"
+  - "const stale = new Date(Date.now() - 11 * 60 * 1000).toISOString();"
+  - "const t0 = performance.now();"
+  - "const t1 = globalThis.Date.now();"

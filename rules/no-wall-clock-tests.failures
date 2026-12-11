@@ -1,0 +1,48 @@
+# scripts/rules.sh write at 310377f3
+no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs start.elapsed()
+no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs start.elapsed()
+no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs start.elapsed()
+no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs start.elapsed()
+no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs start.elapsed()
+no-wall-clock-tests-rust-elapsed crates/telar-core/tests/suite/replay_growth.rs Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-core/tests/suite/replay_growth.rs start.elapsed()
+no-wall-clock-tests-rust-elapsed crates/telar-js/tests/suite/quickjs_plugin.rs Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-js/tests/suite/quickjs_plugin.rs start.elapsed()
+no-wall-clock-tests-rust-elapsed crates/telar-powers/tests/suite/process_stdio.rs Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-powers/tests/suite/process_stdio.rs Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-powers/tests/suite/process_stdio.rs Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-powers/tests/suite/process_stdio.rs Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-powers/tests/suite/process_stdio.rs Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-powers/tests/suite/process_stdio.rs elapsed
+no-wall-clock-tests-rust-elapsed crates/telar-powers/tests/suite/process_stdio.rs elapsed
+no-wall-clock-tests-rust-elapsed crates/telar-powers/tests/suite/process_stdio.rs elapsed
+no-wall-clock-tests-rust-elapsed crates/telar-powers/tests/suite/process_stdio.rs elapsed
+no-wall-clock-tests-rust-elapsed crates/telar-powers/tests/suite/process_stdio.rs elapsed
+no-wall-clock-tests-rust-elapsed crates/telar-scenario/tests/suite/plugin_codec.rs Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-scenario/tests/suite/plugin_codec.rs Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-scenario/tests/suite/plugin_codec.rs elapsed
+no-wall-clock-tests-rust-elapsed crates/telar-scenario/tests/suite/plugin_codec.rs elapsed
+no-wall-clock-tests-rust-recv-timeout crates/telar-powers/tests/suite/grants.rs watcher.recv_timeout(Duration::from_secs(5))
+no-wall-clock-tests-rust-recv-timeout crates/telar-powers/tests/suite/grants.rs watcher.recv_timeout(Duration::from_secs(5))
+no-wall-clock-tests-rust-unit-recv-timeout crates/telar-powers/src/process/lib/run.rs rx.recv_timeout(step)
+no-wall-clock-tests-rust-wait-until crates/telar-cli/tests/suite/adopt_cli.rs wait_until(             Duration::from_secs(5),             "host loop pass after update",             || {                 host_liveness(env)                     .and_then(|s| s.last_pass_at)                     .is_some_and(|at| at > pass_before)             },         )
+no-wall-clock-tests-rust-wait-until crates/telar-cli/tests/suite/adopt_cli.rs wait_until(Duration::from_secs(5), "host loop running", || {             host_liveness(&env).is_some_and(|s| s.host_ok)         })
+no-wall-clock-tests-rust-wait-until crates/telar-cli/tests/suite/adopt_cli.rs wait_until(Duration::from_secs(5), "host loop running", || {             host_liveness(env)                 .is_some_and(|s| s.host_ok && s.last_pass_at.is_some_and(|at| at > initial_pass))         })
+no-wall-clock-tests-rust-wait-until crates/telar-cli/tests/suite/adopt_cli.rs wait_until(Duration::from_secs(5), "parent import live reload", || {             rules_adopted(&env.trail)                 .last()                 .is_some_and(|r| r["rules"] == json!(next_hash))         })
+no-wall-clock-tests-rust-wait-until crates/telar-cli/tests/suite/cli_apply.rs wait_until(Duration::from_millis(400), "apply", || {                 applied.load(Ordering::SeqCst)             })
+no-wall-clock-tests-rust-wait-until crates/telar-cli/tests/suite/multi_instance_cli.rs wait_until(             Duration::from_secs(5),             "beta lock released on pause",             || {                 lock_is_free(&beta_lock)                     && instance_host_status(&fleet, "beta").as_deref() == Some("paused")             },         )
+no-wall-clock-tests-rust-wait-until crates/telar-cli/tests/suite/multi_instance_cli.rs wait_until(Duration::from_secs(5), "alpha supervised", || {             instance_host_status(&fleet, "alpha").as_deref() == Some("ok")                 && fleet.state_dir("alpha").join("last-pass.json").is_file()         })
+no-wall-clock-tests-rust-wait-until crates/telar-cli/tests/suite/multi_instance_cli.rs wait_until(Duration::from_secs(5), "beta discovered", || {             instance_host_status(&fleet, "beta").as_deref() == Some("ok")                 && fleet.state_dir("beta").join("last-pass.json").is_file()         })
+no-wall-clock-tests-rust-wait-until crates/telar-cli/tests/suite/multi_instance_cli.rs wait_until(Duration::from_secs(5), "beta resumed", || {             instance_host_status(&fleet, "beta").as_deref() == Some("ok")         })
+no-wall-clock-tests-rust-wait-until crates/telar-cli/tests/suite/upgrade_cli.rs wait_until(Duration::from_secs(20), "a host pass", || {             last_pass.exists()         })
+no-wall-clock-tests-rust-wait-until crates/telar-cli/tests/suite/upgrade_cli.rs wait_until(Duration::from_secs(20), "a host pass", || {             last_pass.exists()         })
+no-wall-clock-tests-rust-wait-until crates/telar-cli/tests/suite/upgrade_cli.rs wait_until(Duration::from_secs(20), "the re-exec", || {             fs::read_to_string(&recorded).is_ok_and(|text| text.ends_with('\n'))         })
+no-wall-clock-tests-ts-clock packages/telar/tests/git-workspace.test.ts Date.now()
+no-wall-clock-tests-ts-clock packages/telar/tests/git-workspace.test.ts new Date()
+no-wall-clock-tests-ts-clock packages/telar/tests/git-workspace.test.ts new Date()
+no-wall-clock-tests-ts-clock packages/telar/tests/git-workspace.test.ts new Date()
