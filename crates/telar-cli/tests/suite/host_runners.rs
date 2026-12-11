@@ -2974,19 +2974,52 @@ pub(crate) mod tests {
                 .is_some()
         );
 
-        fs::remove_file(&err_path).unwrap();
-        fs::write(w.xdg[2].join("telar/acme/stuck-notices.json"), "{}").unwrap();
+        fs::remove_file(&w.fail).unwrap();
         assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(35_000)), "");
-        assert_empty_thread_phase(&w, "stuck", 4, 1);
+        assert_recovered_initial_wake(&w, 4);
+    }
+
+    #[test]
+    fn legacy_record_without_outage_cursor_does_not_suppress_new_outage_notice() {
+        let w = init_backoff_world("legacy-cursor-new-outage", 5_000);
+        let t0 = real_now_ms();
+        let mut clock = ManualClock::new(TimestampMs::new(t0));
+        fs::write(&w.fail, HTTP_503_INITIAL_FAIL).unwrap();
+        assert!(host_pass_at(&w, &mut clock, t0).contains("HTTP 503"));
+        assert!(host_pass_at(&w, &mut clock, t0.saturating_add(5_000)).contains("STUCK_NOTICE "));
+        assert_empty_thread_phase(&w, "stuck", 2, 1);
+
+        fs::write(
+            &w.fail,
+            "wake-new:s-000001=RUNNER_ERROR==runner:wake: upstream returned HTTP 502 Bad Gateway\n",
+        )
+        .unwrap();
+        assert!(host_pass_at(&w, &mut clock, t0.saturating_add(15_000)).contains("HTTP 502"));
+        assert_eq!(stuck_notices_json(&w), json!({}));
+
+        fs::write(&w.fail, HTTP_503_INITIAL_FAIL).unwrap();
+        assert!(host_pass_at(&w, &mut clock, t0.saturating_add(20_000)).contains("HTTP 503"));
+        let err_path = w.xdg[2].join("telar/acme/runner-errors.json");
+        let mut errs = runner_errors_json(&w);
+        errs["s-000001"]
+            .as_object_mut()
+            .unwrap()
+            .remove("firstFailedSeq");
+        fs::write(&err_path, serde_json::to_string_pretty(&errs).unwrap()).unwrap();
+
+        let p5 = host_pass_at(&w, &mut clock, t0.saturating_add(25_000));
+        assert!(
+            p5.contains("STUCK_NOTICE ") && p5.contains("HTTP 503"),
+            "{p5}"
+        );
+        assert_empty_thread_phase(&w, "stuck", 5, 2);
         assert!(
             runner_errors_json(&w)["s-000001"]
                 .get("notifiedEpisode")
                 .is_some()
         );
-
-        fs::remove_file(&w.fail).unwrap();
-        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(40_000)), "");
-        assert_recovered_initial_wake(&w, 5);
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(35_000)), "");
+        assert_empty_thread_phase(&w, "stuck", 6, 2);
     }
 
     #[test]

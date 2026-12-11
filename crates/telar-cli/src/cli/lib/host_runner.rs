@@ -396,7 +396,7 @@ fn resolved_runner_notified_episode(
     if existing.as_deref() == Some(episode) {
         return Ok(existing);
     }
-    let after_seq = same.map(|p| p.first_failed_seq.unwrap_or(0));
+    let after_seq = same.and_then(|p| p.first_failed_seq);
     if is_outage_notice_delivered((home, engine), (seat, episode), same, after_seq)? {
         return Ok(Some(episode.to_owned()));
     }
@@ -1282,10 +1282,7 @@ fn handle_wake_failure(
     let same_rec = err_map
         .get(&ctx.seat.id)
         .filter(|rec| rec.fingerprint == norm.fingerprint);
-    let already_stuck = phase == TurnPhase::Stuck && notice.is_none();
-    let after_seq = same_rec
-        .map(|rec| rec.first_failed_seq.unwrap_or(0))
-        .or_else(|| already_stuck.then_some(0));
+    let after_seq = same_rec.and_then(|rec| rec.first_failed_seq);
     let already_delivered = is_outage_notice_delivered(
         (ctx.home, &ctx.trail.engine),
         (&ctx.seat.id, &ep),
