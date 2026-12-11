@@ -32,7 +32,7 @@ use telar_powers::process::{
 };
 use telar_scenario::plugin::{DeclaredPlugin, PluginError, PluginTransport, StdioFrame};
 use telar_std::host::{
-    ARTIFACTS_ROOT, GRANTED_ROOTS_DIR, GrantedProcess, GrantedRequest, NamedBridge,
+    ARTIFACTS_ROOT, GRANTED_ROOTS_DIR, Granted, GrantedProcess, GrantedRequest, NamedBridge,
     ProcessExecutor, ProcessFailure, ProcessRequest, ProcessRun, RunnerReport, Turn, WorldProcess,
     WorldRoots, exchange_granted, format_utc_iso, grant_refused, parse_runner_report,
 };
@@ -717,11 +717,21 @@ impl InstallationWorld {
 
     fn end_id(&mut self, id: &str, req: &EndRequest<'_>) -> Result<(), String> {
         let args = json!({ "runner": id, "seat": req.seat, "ref": req.runner_ref, "options": data_map_to_value(req.options) });
-        drop(self.exchange("runner:end", args)?);
-        Ok(())
+        match self.exchange_frame("runner:end", args)? {
+            ExchangeReply::Answer(_) => Ok(()),
+            ExchangeReply::Error { code, .. } if code == RUNNER_ALREADY_ENDED => Ok(()),
+            ExchangeReply::Error { rendered, .. } => Err(rendered),
+        }
     }
 
     pub(super) fn exchange(&mut self, point: &str, args: Value) -> Result<Value, String> {
+        match self.exchange_frame(point, args)? {
+            ExchangeReply::Answer(value) => Ok(value),
+            ExchangeReply::Error { rendered, .. } => Err(rendered),
+        }
+    }
+
+    fn exchange_frame(&mut self, point: &str, args: Value) -> Result<ExchangeReply, String> {
         let code = error_code(point);
         self.call_seq = self.call_seq.saturating_add(1);
         let id = format!("r-{}", self.call_seq);
@@ -753,20 +763,7 @@ impl InstallationWorld {
             .reply
             .as_ref()
             .map_err(|e| self.call_error(code, point, e, deadline_ms))?;
-        match reply {
-            StdioFrame::Answer { id: rid, value } if *rid == id => Ok(value.clone()),
-            StdioFrame::Error {
-                id: rid,
-                code,
-                message,
-            } if *rid == id => Err(granted
-                .refusal_for(code, message)
-                .map_or_else(|| map_js_err(code, message), |(_, r)| render_refusal(r))),
-            StdioFrame::Answer { .. }
-            | StdioFrame::Error { .. }
-            | StdioFrame::Call { .. }
-            | StdioFrame::Declare { .. } => Err(format!("{code}: {point}: unexpected reply frame")),
-        }
+        decode_exchange_reply(point, code, &id, &granted, reply)
     }
 
     fn call_error(
@@ -783,6 +780,46 @@ impl InstallationWorld {
             return format!("{base}; {}", ran_summary(&runs, at));
         }
         base
+    }
+}
+
+const RUNNER_ALREADY_ENDED: &str = "RUNNER_ALREADY_ENDED";
+
+enum ExchangeReply {
+    Answer(Value),
+    Error { code: String, rendered: String },
+}
+
+fn decode_exchange_reply(
+    point: &str,
+    call_code: &str,
+    id: &str,
+    granted: &Granted<Result<StdioFrame, PluginError>>,
+    reply: &StdioFrame,
+) -> Result<ExchangeReply, String> {
+    match reply {
+        StdioFrame::Answer { id: rid, value } if rid == id => {
+            Ok(ExchangeReply::Answer(value.clone()))
+        }
+        StdioFrame::Error {
+            id: rid,
+            code,
+            message,
+        } if rid == id => granted.refusal_for(code, message).map_or_else(
+            || {
+                Ok(ExchangeReply::Error {
+                    code: code.clone(),
+                    rendered: map_js_err(code, message),
+                })
+            },
+            |(_, refusal)| Err(render_refusal(refusal)),
+        ),
+        StdioFrame::Answer { .. }
+        | StdioFrame::Error { .. }
+        | StdioFrame::Call { .. }
+        | StdioFrame::Declare { .. } => {
+            Err(format!("{call_code}: {point}: unexpected reply frame"))
+        }
     }
 }
 

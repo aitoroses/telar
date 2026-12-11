@@ -58,7 +58,7 @@ Every `wake` is gated by a `Turn` token built only from `CaseProgress::Actionabl
 
 Every `wake` also carries `debts`: the seat's waiting [debts](../learn/03-roles-seats-and-views.md#debt) at this pass, the same set the prompt names, standing debts included, and `[]` when there are none. Each is a [`RunnerDebt`](#runnerdebt). A runner reads them here and never parses the prompt, `telar show` or `telar status`. The SDK refuses a `runner:wake` whose `debts` is not an array of objects with string `case`, `role` and `shape` with `INVALID_INPUT`.
 
-**One seat's failure stays with that seat.** When `wake`, `poll` or `end` throws (including `GRANT_REFUSED` and `RUNNER_NOT_FOUND`), the host logs the failure to stderr and goes on with the other seats, and `telar host --once` still exits 0. Failed `poll` and `end` calls save nothing and try again on the next pass; a failed `wake` marks the seat stuck immediately with a single stuck notice and no retry loop ([Case status and stuck notices](host.md#stuck-seats)). A seat whose cases have all ended (or that a compatible binding change displaced) is settled per seat: `end` runs first, and only then are its `ref` cleared (`hold_ref(None)`) and the seat closed (`close_seat`) in one SQLite commit. Because `end` runs before that commit, `end` has **at-least-once** delivery: if the host dies or the SQLite commit fails in that window after `end` returns, the next pass invokes `end` again with the same `ref`. Every runner's `end` must therefore be idempotent on an already-ended `ref` (verified by `checkRunner` below). If `end` fails, the seat stays open with its `ref`, `end` runs again on the next pass, and for a non-displaced seat new work that reaches it meanwhile wakes it on the same `ref`.
+**One seat's failure stays with that seat.** When `wake`, `poll` or `end` throws (including `GRANT_REFUSED` and `RUNNER_NOT_FOUND`), the host logs the failure to stderr and goes on with the other seats, and `telar host --once` still exits 0. Failed `poll` and `end` calls save nothing and try again on the next pass; a failed `wake` marks the seat stuck immediately with a single stuck notice and no retry loop ([Case status and stuck notices](host.md#stuck-seats)). A seat whose cases have all ended (or that a compatible binding change displaced) is settled per seat: `end` runs first, and only then are its `ref` cleared (`hold_ref(None)`) and the seat closed (`close_seat`) in one SQLite commit. Because `end` runs before that commit, `end` has **at-least-once** delivery: if the host dies or the SQLite commit fails in that window after `end` returns, the next pass invokes `end` again with the same `ref`. Every runner's `end` must therefore treat an already-ended or vanished `ref` as already ended, either by returning `void` idempotently or by throwing `new RunnerError(RUNNER_ALREADY_ENDED, ...)` (verified by `checkRunner` below). Both outcomes settle the seat cleanly in `telar host` and `telar retire`; any other `end` failure keeps the seat open with its `ref`, retries on the next pass, refuses `telar retire` with `RETIRE_SEATS_OPEN`, and lets a non-displaced seat take new work on the same `ref`.
 
 ## Reading the trail: `powers.read`
 
@@ -111,6 +111,7 @@ Declare `runners: [...]` (any mix of `telar/std` runners such as `claudeCodeRunn
 | `UNKNOWN_RUNNER` | `seating.runner` / `seating.roles.<role>.runner` is unknown, or any role that owes debts in the spec is not `manual: true` and has no effective runner (naming each uncovered `seating.roles.<role>.runner` path, sorted) | Tells you to seat it with a runner or set `manual: true`, lists declared runner ids, and shows `runners: [claudeCodeRunner]` from `telar/std` with the `process` grant |
 | `INVALID_SEATING` | An option fails the runner's schema or seating shape is invalid | Names the failing option path (e.g. `seating.roles.reviewer.options.model`) |
 | `RUNNER_NOT_FOUND` | The runner executable is missing from `PATH` | Install the executable on `PATH` or pick another runner |
+| `RUNNER_ALREADY_ENDED` | Thrown by `Runner.end` as `new RunnerError(RUNNER_ALREADY_ENDED, ...)` when the external session for `ref` is already ended or gone | None on `runner:end`: the host and `telar retire` treat it as already ended and settle the seat cleanly. On `runner:wake` or `runner:poll` it fails the call as an ordinary runner error |
 | `INVALID_RUNNER_OUTPUT` (the seat's error line) | A report's `answers[].payload` is not a JSON object, an `answers[].case` is empty, or `holder` carries `ref` or `relayRefused`. Nothing in the report is admitted | Report a JSON object payload and a non-empty `case`, and leave the reserved holder keys to the host |
 | A relayed answer's own code, such as `DEBT_NOT_OPEN`, `SEND_DENIED` or `INVALID_ANSWER_SHAPE` | `telar answer` would refuse that answer. The host writes `seat <seat> relayed answer on <target> refused: <CODE>: <message>` to stderr, admits the rest, and sets the seat's `holder.relayRefused` to the space-joined `<target>:<CODE>` of the report's refusals. A report with answers and no refusal removes the key, and a report without answers leaves it | Fix the answer as for `telar answer` ([skill](../../skills/telar/SKILL.md#refusals)) and report it again |
 | `GRANT_REFUSED` | Binary not granted in `roster.grants[<runner-namespace>].process` or `"process"` not declared, or `read` used without `roster.grants[<runner-namespace>].read` | Add the binary to `roster.grants[<grantee>].process` and declare `"process"`, or set `.read` to true and declare `"read"` |
@@ -123,18 +124,24 @@ Declare `runners: [...]` (any mix of `telar/std` runners such as `claudeCodeRunn
 - `report`, `holder`, and `work`: unknown report or work keys (such as legacy `labels`) are refused, `holder` maps non-empty strings to non-empty strings, and `work` items carry non-empty `id`/`startedAt`/`endedAt` and finite `readings`.
 - `wake` and `resume`: initial `wake` returns a non-empty `ref`; follow-up `wake` with that `ref` resumes it.
 - `poll` and `work`: `poll` returns a valid `RunnerReport` and repeated `work.id` values record once.
-- `ended` and `end`: `checkRunner` polls `ended`, then calls `end({ seat, ref, options })` twice on that `ref`, with the same `seat` that `wake` received, to prove `end` is idempotent. The host relies on that when it settles a closed or displaced seat, because it calls `end` again if it stops between a successful `end` and recording it.
+- `ended` and `end`: `checkRunner` polls `ended`, then calls `end({ seat, ref, options })` twice on that `ref`, with the same `seat` that `wake` received, to prove `end` treats an already-ended or vanished `ref` as settled (either returning cleanly or throwing [`RunnerError`](#runnererror) with code [`RUNNER_ALREADY_ENDED`](#runner_already_ended)). The host relies on that when it settles a closed or displaced seat, because it calls `end` again if it stops between a successful `end` and recording it.
 - `grant`: an ungranted `powers.process` call fails with `GRANT_REFUSED`.
 
 Run `checkRunner` directly against `claudeCodeRunner` and against any installation runner built with `defineRunner`.
 
 ## API entries
 
+### `RUNNER_ALREADY_ENDED`
+```ts
+import { RUNNER_ALREADY_ENDED } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof RUNNER_ALREADY_ENDED, "RUNNER_ALREADY_ENDED"> = true;
+```
+Constant [`RunnerError`](#runnererror) code `"RUNNER_ALREADY_ENDED"` that `Runner.end` may throw when the external session for `ref` is already ended or gone so host seat close and `telar retire` settle the seat cleanly. See [Runner](../learn/04-world-and-powers.md#runner).
+
 ### `RunnerError`
 ```ts
 import { RunnerError } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: [Eq<ConstructorParameters<typeof RunnerError>, [code: string, message: string]>, Eq<Flat<RunnerError>, Flat<Omit<Error, "name"> & { readonly name: string; readonly code: string }>>] = [true, true];
 ```
-Typed refusal (`name: "RunnerError"`) thrown by a runner or [`defineRunner`](#definerunner) with `code` (such as `INVALID_RUNNER`, `INVALID_SEATING`, or `RUNNER_ERROR`) and `message`. See [Runner](../learn/04-world-and-powers.md#runner).
+Typed refusal (`name: "RunnerError"`) thrown by a runner or [`defineRunner`](#definerunner) with `code` (such as `INVALID_RUNNER`, `INVALID_SEATING`, [`RUNNER_ALREADY_ENDED`](#runner_already_ended), or `RUNNER_ERROR`) and `message`. See [Runner](../learn/04-world-and-powers.md#runner).
 
 ### `defineRunner`
 ```ts
@@ -248,7 +255,7 @@ One waiting debt of the seat in [`RunnerWakeInput`](#runnerwakeinput)`.debts`: i
 ```ts
 import type { RunnerEndInput, RunnerSeatRef } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RunnerEndInput<{ readonly m: string }>, { readonly seat: RunnerSeatRef; readonly ref: string; readonly options: { readonly m: string } }> = true;
 ```
-Input passed to `Runner.end` (`seat`, `ref`, `options`); `end` has at-least-once delivery and must be idempotent on `ref`. See [Runner](../learn/04-world-and-powers.md#runner).
+Input passed to `Runner.end` (`seat`, `ref`, `options`); `end` has at-least-once delivery and must treat an already-ended or vanished `ref` as settled by returning `void` or throwing [`RunnerError`](#runnererror) with [`RUNNER_ALREADY_ENDED`](#runner_already_ended). See [Runner](../learn/04-world-and-powers.md#runner).
 
 ### `RunnerId`
 ```ts

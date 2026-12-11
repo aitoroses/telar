@@ -54,12 +54,12 @@ checkRunner satisfies <Options>(
 ) => ContractViolation[];
 ```
 
-Exercises a seat runner through option admission, `wake`, two `poll` calls, resume `wake` with the same `ref`, end `poll`, two idempotent `end` calls, and ungranted `wake`.
+Exercises a seat runner through option admission, `wake`, two `poll` calls, resume `wake` with the same `ref`, end `poll`, two `end` calls (accepting clean `void` return or [`RunnerError`](runners.md#runnererror) with [`RUNNER_ALREADY_ENDED`](runners.md#runner_already_ended)), and ungranted `wake`.
 
 - **Parameters**: `runner` — [`RunnerSubject`](#runnersubject) implementing `admitOptions`, `wake`, `poll`, and `end`; `fixture` — [`RunnerFixture`](#runnerfixture) supplying options, seat, powers, and phase hooks.
 - **Returns**: `ContractViolation[]` (empty on pass).
 - **Errors**: only `end` and the ungranted `wake` probe catch thrown errors into [`ContractViolation`](#contractviolation) entries; exceptions thrown by the initial `wake`, `poll`, or resume `wake` calls propagate uncaught instead of returning a [`ContractViolation`](#contractviolation).
-- **Rules checked**: `id` (valid runner id), `options` (admits `fixture.options` and refuses `invalidOptions`), `report` (allowed keys, non-empty `ref`, valid `state`), `holder` (non-empty strings, `ref` reserved), `identity` (`{ env, value }` shape), `work` (unique work ids matching `expectedWork` default `1`, valid `WorkEvidence`), `resume` (keeps `ref`), `end` (reaches `"ended"` when `onPhase` is set and tolerates two `end` calls), and `grant` (ungranted `wake` throws `GRANT_REFUSED`).
+- **Rules checked**: `id` (valid runner id), `options` (admits `fixture.options` and refuses `invalidOptions`), `report` (allowed keys, non-empty `ref`, valid `state`), `holder` (non-empty strings, `ref` reserved), `identity` (`{ env, value }` shape), `work` (unique work ids matching `expectedWork` default `1`, valid `WorkEvidence`), `resume` (keeps `ref`), `end` (reaches `"ended"` when `onPhase` is set and returns cleanly or throws [`RunnerError`](runners.md#runnererror) with code [`RUNNER_ALREADY_ENDED`](runners.md#runner_already_ended) on both `end` calls), and `grant` (ungranted `wake` throws `GRANT_REFUSED`).
 
 See [Seat runners](runners.md) and [Seat](../learn/03-roles-seats-and-views.md#seat).
 

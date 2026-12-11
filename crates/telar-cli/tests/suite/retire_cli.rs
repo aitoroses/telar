@@ -148,6 +148,90 @@ mod tests {
         assert_eq!(archived(&w).len(), 1);
     }
 
+    #[test]
+    fn retire_settles_seats_whose_runner_reports_already_ended_or_succeeds_idempotently() {
+        let w = hosted("retire-already-ended");
+        fs::write(&w.fail, "poll:thread-1\nend-gone:thread-1\npoll:thread-2\n").unwrap();
+        let (code, out, err) = retire(&w, "acme");
+        assert_eq!((code, err.as_str()), (0, ""), "{out}");
+        assert!(
+            out.starts_with("PAUSED acme\nCLOSED s-000001\nCLOSED s-000002\nRETIRED acme "),
+            "{out}"
+        );
+        assert!(w.log_text().contains("END_GONE ref=thread-1 seat=s-000001"));
+        assert!(w.log_text().contains("END ref=thread-2 seat=s-000002"));
+        assert_eq!(w.seat_trail_ref("s-000001"), Value::Null);
+        assert_eq!(w.seat_trail_ref("s-000002"), Value::Null);
+        assert_eq!(w.payloads("seat-closed").len(), 2);
+        assert!(!w.xdg[2].join("telar/acme/turns/s-000001.json").exists());
+        assert!(!w.xdg[2].join("telar/acme/turns/s-000002.json").exists());
+        assert!(host_json(&w).is_none());
+        assert_eq!(archived(&w).len(), 1);
+        let replay = w.telar().args(["-i", "acme", "replay"]).output().unwrap();
+        let replay = String::from_utf8_lossy(&replay.stdout).into_owned();
+        assert!(replay.starts_with("REPLAY_OK acme"), "{replay}");
+    }
+
+    #[test]
+    fn host_seat_end_settles_seats_whose_runner_reports_already_ended_or_succeeds_idempotently() {
+        let w = hosted("host-already-ended");
+        w.finish("s-000001", "c-000001");
+        w.finish("s-000002", "c-000002");
+        fs::write(&w.fail, "end-gone:thread-1\n").unwrap();
+        let stderr = w.host_once_stderr();
+        assert_eq!(stderr, "");
+        assert!(w.log_text().contains("END_GONE ref=thread-1 seat=s-000001"));
+        assert!(w.log_text().contains("END ref=thread-2 seat=s-000002"));
+        assert_eq!(w.seat_trail_ref("s-000001"), Value::Null);
+        assert_eq!(w.seat_trail_ref("s-000002"), Value::Null);
+        assert_eq!(w.payloads("seat-closed").len(), 2);
+        assert!(!w.xdg[2].join("telar/acme/turns/s-000001.json").exists());
+        assert!(!w.xdg[2].join("telar/acme/turns/s-000002.json").exists());
+        assert_eq!(w.host_once_stderr(), "");
+        let replay = w.telar().args(["replay"]).output().unwrap();
+        let replay = String::from_utf8_lossy(&replay.stdout).into_owned();
+        assert!(replay.starts_with("REPLAY_OK acme"), "{replay}");
+    }
+
+    #[test]
+    fn retire_still_refuses_with_retire_seats_open_when_runner_end_returns_runner_error() {
+        let w = hosted("retire-runner-error");
+        fs::write(&w.fail, "end-err:thread-1\nend-gone:thread-2\n").unwrap();
+        let (code, out, err) = retire(&w, "acme");
+        assert_eq!(code, 1, "{out}{err}");
+        assert!(
+            out.starts_with("PAUSED acme\nCLOSED s-000002\nerror: "),
+            "{out}"
+        );
+        assert!(
+            err.contains("seat s-000001") && err.contains("RUNNER_ERROR"),
+            "{err}"
+        );
+        assert!(
+            out.contains("RETIRE_SEATS_OPEN") && out.contains("seats s-000001 of acme"),
+            "{out}"
+        );
+        assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
+        assert_eq!(w.seat_trail_ref("s-000002"), Value::Null);
+        assert_eq!(host_json(&w).unwrap()["paused"], json!(true));
+        assert_eq!(archived(&w), Vec::<String>::new());
+    }
+
+    #[test]
+    fn runner_already_ended_is_not_swallowed_on_wake() {
+        let w = World::new("wake-already-ended");
+        write_agent(&w);
+        init(&w, TWO_CASES, " as never");
+        fs::write(&w.fail, "wake-new-gone:s-000001\n").unwrap();
+        let stderr = w.host_once_stderr();
+        assert!(
+            stderr.contains("seat s-000001") && stderr.contains("RUNNER_ALREADY_ENDED"),
+            "{stderr}"
+        );
+        assert_eq!(w.seat_trail_ref("s-000001"), Value::Null);
+        assert_eq!(w.seat_trail_ref("s-000002"), json!("thread-2"));
+    }
+
     fn host_from(w: &World) {
         write_agent(w);
         init(w, TWO_CASES, " as never");

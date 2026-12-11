@@ -92,7 +92,8 @@ export interface RunnerPollInput<Options = Readonly<Record<string, unknown>>> {
  * At-least-once delivery: the host commits clearing the seat's `holder.ref` (`hold_ref(None)`)
  * and closing the seat (`close_seat`) per seat right after `end` returns. If the host dies or
  * that SQLite commit fails in that window, the next host pass retries `end` with the same `ref`.
- * Implementations MUST be idempotent on an already-ended `ref`.
+ * Implementations MUST treat an already-ended or vanished `ref` as already ended, either by
+ * returning `void` idempotently or by throwing `new RunnerError(RUNNER_ALREADY_ENDED, ...)`.
  */
 export interface RunnerEndInput<Options = Readonly<Record<string, unknown>>> {
   readonly seat: RunnerSeatRef;
@@ -113,8 +114,9 @@ export interface DefineRunnerInput<
    *
    * At-least-once delivery: the host commits `hold_ref(None)` and `close_seat` per seat right
    * after `end` returns. If the host process dies or the SQLite commit fails in that window,
-   * the next pass retries `end` with the same `ref`, so `end` MUST be idempotent on an
-   * already-ended `ref` (enforced by `checkRunner` in `telar/contract`).
+   * the next pass retries `end` with the same `ref`, so `end` MUST treat an already-ended or
+   * vanished `ref` as already ended — either returning `void` idempotently or throwing
+   * `new RunnerError(RUNNER_ALREADY_ENDED, ...)` (enforced by `checkRunner` in `telar/contract`).
    */
   readonly end: (input: RunnerEndInput<Options>, powers: WorldPowers) => void;
 }
@@ -156,11 +158,19 @@ export interface Runner<
    *
    * At-least-once delivery: the host commits `hold_ref(None)` and `close_seat` per seat right
    * after `end` returns. If the host process dies or the SQLite commit fails in that window,
-   * the next pass retries `end` with the same `ref`, so `end` MUST be idempotent on an
-   * already-ended `ref` (enforced by `checkRunner` in `telar/contract`).
+   * the next pass retries `end` with the same `ref`, so `end` MUST treat an already-ended or
+   * vanished `ref` as already ended — either returning `void` idempotently or throwing
+   * `new RunnerError(RUNNER_ALREADY_ENDED, ...)` (enforced by `checkRunner` in `telar/contract`).
    */
   readonly end: (input: RunnerEndInput<Options>, powers: WorldPowers) => void;
 }
+
+/**
+ * Typed `RunnerError` code a runner's `end` handler may throw when the external session for `ref`
+ * is already ended or gone. Both returning `void` idempotently and throwing
+ * `new RunnerError(RUNNER_ALREADY_ENDED, ...)` settle the seat cleanly.
+ */
+export const RUNNER_ALREADY_ENDED = "RUNNER_ALREADY_ENDED";
 
 export class RunnerError extends Error {
   override readonly name: string = "RunnerError";

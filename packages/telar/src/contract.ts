@@ -28,6 +28,8 @@ import {
   type ViewParam,
 } from "./view.js";
 import {
+  RUNNER_ALREADY_ENDED,
+  RunnerError,
   isValidRunnerId,
   type RunnerEndInput,
   type RunnerOptionValidation,
@@ -367,7 +369,7 @@ function checkRunnerReport(
     out.push({ rule: "lastReply", message: `${rule} lastReply must be a string` });
 }
 
-/** Runner contract (interfaces.md §4.1): wake/ref, resume, poll work once by id, ended -> end (twice, idempotent), GRANT_REFUSED. */
+/** Runner contract (interfaces.md §4.1): wake/ref, resume, poll work once by id, ended -> end (twice, void or RUNNER_ALREADY_ENDED), GRANT_REFUSED. */
 export function checkRunner<Options>(
   runner: RunnerSubject<Options>,
   fixture: RunnerFixture<Options>,
@@ -412,7 +414,9 @@ export function checkRunner<Options>(
       try {
         runner.end({ seat, ref, options: fixture.options }, powers);
       } catch (err) {
-        add("end", `${call} threw: ${String(err)}`);
+        if (!(err instanceof RunnerError && err.code === RUNNER_ALREADY_ENDED)) {
+          add("end", `${call} threw: ${String(err)}`);
+        }
       }
     }
   }
