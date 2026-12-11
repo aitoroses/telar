@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.14.0](https://github.com/aitoroses/telar/compare/v6.13.0...v6.14.0) (2026-12-11)
+
+
+### Features
+
+* **lint:** refuse wall-clock waits and elapsed-time asserts in tests ([#554](https://github.com/aitoroses/telar/issues/554)) ([7eac13d](https://github.com/aitoroses/telar/commit/7eac13debd2b3057710229f90fb645216fea2a37))
+
 ## [6.13.0](https://github.com/aitoroses/telar/compare/v6.12.0...v6.13.0) (2026-12-11)
 
 
