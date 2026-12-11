@@ -15,7 +15,7 @@ mod tests {
     use telar_core::trail::StoredRulesArtifact;
     use telar_core::trail::{
         Entry, MemoryTrailStore, Seq, StoreError, StoredEntry, StoredProvenance,
-        StoredSpecArtifact, TrailStore,
+        StoredSpecArtifact, TrailHeadMeta, TrailStore,
     };
     use telar_core::world::{ManualClock, NoEvaluators, TimestampMs};
 
@@ -70,6 +70,14 @@ mod tests {
 
         fn read_since(&self, after: Seq) -> Result<Vec<StoredEntry>, StoreError> {
             self.0.borrow().read_since(after)
+        }
+
+        fn head_meta(&self) -> Result<Option<TrailHeadMeta>, StoreError> {
+            self.0.borrow().head_meta()
+        }
+
+        fn fact_digest_at(&self, seq: Seq) -> Result<Option<String>, StoreError> {
+            self.0.borrow().fact_digest_at(seq)
         }
     }
 

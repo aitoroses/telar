@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use telar_core::case::{AwaitedCheck, Refusal};
+use telar_core::case::{AwaitedCheck, EngineCheckpoint, Refusal};
 use telar_core::protocol::{
     DataMap, ExactJson, canonicalize_json, data_map_to_value, is_valid_instance_name,
     parse_exact_json,
@@ -360,6 +360,7 @@ pub(super) const CHECK_UNOBSERVABLE: &str = "check-unobservable.json";
 pub(super) const SEAT_KEY_ERRORS: &str = "seat-key-errors.json";
 pub(super) const RUNNER_ERRORS: &str = "runner-errors.json";
 pub(super) const CASE_PINS: &str = "case-pins.json";
+pub(super) const ENGINE_CHECKPOINT: &str = "engine-checkpoint.json";
 const HOST_META: &str = "host.json";
 const HOST_META_LOCK: &str = "host.json.lock";
 const HOST_META_LOCK_RETRIES: u32 = 200;
@@ -1155,6 +1156,29 @@ impl InstallationHome {
             .map_err(|e| format!("STATE_ERROR: {e}"))?;
         state
             .append_string(HOST_LOG, text)
+            .map_err(|e| format!("STATE_ERROR: {e}"))
+    }
+
+    pub(super) fn read_engine_checkpoint(&self) -> Option<EngineCheckpoint> {
+        let state = self.state_files().ok()?;
+        if !state.probe_exists(ENGINE_CHECKPOINT).ok()? {
+            return None;
+        }
+        let raw = state.read_to_string(ENGINE_CHECKPOINT).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub(super) fn write_engine_checkpoint(
+        &self,
+        checkpoint: &EngineCheckpoint,
+    ) -> Result<(), String> {
+        let state = self.state_files()?;
+        state
+            .ensure_root()
+            .map_err(|e| format!("STATE_ERROR: {e}"))?;
+        let text = serde_json::to_string(checkpoint).map_err(|e| e.to_string())?;
+        state
+            .replace_string(ENGINE_CHECKPOINT, &text)
             .map_err(|e| format!("STATE_ERROR: {e}"))
     }
 

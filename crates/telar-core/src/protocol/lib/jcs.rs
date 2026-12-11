@@ -1,5 +1,6 @@
 use core::cmp::Ordering;
 use core::fmt::{self, Write as _};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -183,8 +184,15 @@ impl From<JsonInteger> for JsonNumber {
 const MAX_SAFE_INT_U64: u64 = 9_007_199_254_740_991;
 const MAX_SAFE_INT_I64: i64 = 9_007_199_254_740_991;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct JsonInteger(i64);
+
+impl<'de> Deserialize<'de> for JsonInteger {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::from_i64(i64::deserialize(deserializer)?)
+            .ok_or_else(|| D::Error::custom("integer outside safe JSON range"))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ParsedInt {

@@ -1,9 +1,10 @@
 use super::{BoundRule, DeliveryRule, ReplayError, TrackedRule};
 use crate::protocol::{CaseId, CasesHash, CasesSpec, ProtocolName, ProtocolSpec, RoleName};
 use crate::trail::{Entry, Fact, OpenOrigin};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(in crate::case) enum RuleVersion {
     Unmarked,
     LinkedBounds,
@@ -24,7 +25,7 @@ pub(super) enum Marker {
 
 pub(super) type OpenMarkers = BTreeSet<Marker>;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(in crate::case) struct OpenRules {
     pub version: RuleVersion,
     pub bound_rule: BoundRule,

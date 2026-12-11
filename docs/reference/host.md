@@ -56,6 +56,15 @@ On the first transition into `Stuck` for an episode, the host raises at most one
 
 At the end of each pass, `telar host` records the UTC millisecond timestamp and its own version in `$XDG_STATE_HOME/telar/<name>/last-pass.json` and clears `last-error.json`. [`telar status`](cli.md#telar-status) and `telar status --all` inspect trails read-only (never loading installation JS, never creating locks or trails) and probe `host.lock`, `last-pass.json`, `last-error.json`, `host.json`, and `trail.sqlite` to populate each `instances[]` entry of `telar.status/2` (see [`telar status`](cli.md#telar-status) for the full field schema). Genuine `NotFound` on `host.lock` reports `stopped`, while real I/O or permission errors on any of those files surface as `host: "error"` with `error`.
 
+## Engine checkpoint
+
+To avoid replaying the entire [trail](../learn/01-why-telar.md#trail) from sequence 1 on every open, write-mode verbs persist a versioned, regenerable JSON checkpoint at `$XDG_STATE_HOME/telar/<name>/engine-checkpoint.json` ([ADR 0051](../adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)). The checkpoint stores only content-hash references for specs and rules while `trail.sqlite` remains strictly append-only and owns all artifacts.
+
+- **Incremental open:** opening an installation trail checks `format_version`, verifies the SHA-256 `body_digest` over the serialized checkpoint body, and validates `last_seq` together with full-row SHA-256 digests of the boundary facts at sequence 1 and `last_seq` via primary-key lookups against `trail.sqlite`, then restores engine state at `last_seq` and replays only facts strictly after `last_seq`. Read-write commits atomically replace `engine-checkpoint.json` whenever the trail head advances; read-only inspection verbs (such as [`telar status`](cli.md#telar-status)) read it if valid and never write it.
+- **Silent fallback:** any missing, unreadable, malformed, digest-mismatched (including parseable but damaged checkpoint bodies), format-mismatched, or trail-mismatched checkpoint falls back cleanly to full replay from sequence 1 without failing the command.
+- **Boundary-identity contract:** checkpoint acceptance trusts a checkpoint when `last_seq` and the full-row SHA-256 digests of the facts at sequence 1 and `last_seq` match (boundary identity, not a full prefix commitment), so open performs no full-table fact scan and `trail.sqlite` keeps its existing schema. A checkpoint must stay paired with the trail it was written from: delete `engine-checkpoint.json` if you replace `trail.sqlite` with another snapshot or copy state between installations. Two histories with matching boundary rows at sequence 1 and `last_seq` that diverge only at an interior sequence (`1 < seq < last_seq`) are not distinguished by boundary digests alone.
+- **Full verification:** [`telar replay`](cli.md#telar-replay) never reads or writes `engine-checkpoint.json` and always verifies every fact from sequence 1.
+
 ## Running outside a terminal
 
 `telar` installs no background service. Run `telar host` in a terminal, or supervise it with your host OS.

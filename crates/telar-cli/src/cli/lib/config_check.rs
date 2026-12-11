@@ -600,9 +600,8 @@ fn check_trail_compatibility(
         Ok(true) => {}
         Err(msg) => return Err(ConfigFailure::Failed(msg)),
     }
-    let trail = home.trail_path_str()?;
     let plugins = Rc::new(RefCell::new(PluginHost::new(Some(plugin_set))));
-    let opened = open_trail_with(&trail, TrailMode::ReadOnly, plugins, Some(spec))
+    let opened = open_trail_with(&home, TrailMode::ReadOnly, plugins, Some(spec))
         .map_err(trail_open_failure)?;
     let plan = opened.engine.plan_adoption(spec);
     let preflight = if plan.as_ref().is_ok_and(AdoptionPlan::has_changes) {

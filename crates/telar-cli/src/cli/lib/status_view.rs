@@ -576,11 +576,7 @@ fn inspect_trail(
     if !has_trail {
         return Ok(empty_trail_inspect());
     }
-    let path = reg
-        .home
-        .trail_path_str()
-        .map_err(|msg| status_err("TRAIL_ERROR", msg))?;
-    let opened = open_trail_from(&path, TrailMode::Inspect, InstallationSource::None)
+    let opened = open_trail_from(&reg.home, TrailMode::Inspect, InstallationSource::None)
         .map_err(|raw| split_error_code(&raw))?;
     let res = inspect_engine(&opened.engine, &reg.home, cutoff, counts, err);
     close_plugins(&opened.plugins, err).map_err(|e| status_err("TRAIL_ERROR", e.to_string()))?;

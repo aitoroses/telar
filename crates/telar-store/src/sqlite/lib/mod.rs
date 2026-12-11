@@ -18,7 +18,7 @@ use telar_core::protocol::{
 };
 use telar_core::trail::{
     Entry, Seq, StoreError, StoredEntry, StoredProvenance, StoredRulesArtifact, StoredSpecArtifact,
-    TrailStore,
+    TrailHeadMeta, TrailStore,
 };
 use telar_core::world::TimestampMs;
 use telar_powers::files::{FilesError, GrantedSqlite};
@@ -128,6 +128,7 @@ const FACT_COLUMNS: &str =
 const SELECT_ALL_SQL: &str = "SELECT seq, batch_id, id, at_ms, spec_version, case_id, source, ref, method, kind, payload FROM facts ORDER BY seq ASC";
 const SELECT_CASE_SQL: &str = "SELECT seq, batch_id, id, at_ms, spec_version, case_id, source, ref, method, kind, payload FROM facts WHERE case_id = ?1 ORDER BY seq ASC";
 const SELECT_SINCE_SQL: &str = "SELECT seq, batch_id, id, at_ms, spec_version, case_id, source, ref, method, kind, payload FROM facts WHERE seq > ?1 ORDER BY seq ASC";
+const SELECT_ROOT_OPENINGS_SQL: &str = "SELECT seq, batch_id, id, at_ms, spec_version, case_id, source, ref, method, kind, payload FROM facts WHERE kind = 'case-opened' AND json_extract(payload, '$.parent') IS NULL ORDER BY seq ASC";
 const INSERT_FACT_SQL: &str = "INSERT INTO facts (batch_id, id, at_ms, spec_version, case_id, source, ref, method, kind, payload) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
 
 #[derive(Debug)]
@@ -161,6 +162,24 @@ impl SqliteTrailStore {
         let raw_rows = self
             .db
             .query_rows(SELECT_CASE_SQL, &[&case.as_str()], map_raw_entry_row)
+            .map_err(|err| map_files_err(&err))?;
+        decode_raw_rows(raw_rows)
+    }
+
+    pub fn has_spec_artifacts(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .db
+            .query_rows("SELECT 1 FROM spec_artifacts LIMIT 1", &[], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(|err| map_files_err(&err))?;
+        Ok(!rows.is_empty())
+    }
+
+    pub fn read_root_openings(&self) -> Result<Vec<StoredEntry>, StoreError> {
+        let raw_rows = self
+            .db
+            .query_rows(SELECT_ROOT_OPENINGS_SQL, &[], map_raw_entry_row)
             .map_err(|err| map_files_err(&err))?;
         decode_raw_rows(raw_rows)
     }
@@ -553,6 +572,31 @@ impl TrailStore for SqliteTrailStore {
             .query_rows(SELECT_SINCE_SQL, &[&after_i64], map_raw_entry_row)
             .map_err(|err| map_files_err(&err))?;
         decode_raw_rows(raw_rows)
+    }
+
+    fn head_meta(&self) -> Result<Option<TrailHeadMeta>, StoreError> {
+        const SQL: &str = "SELECT seq, batch_id, id, at_ms, spec_version, case_id, source, ref, method, kind, payload FROM (SELECT * FROM facts ORDER BY seq ASC LIMIT 1) UNION ALL SELECT seq, batch_id, id, at_ms, spec_version, case_id, source, ref, method, kind, payload FROM (SELECT * FROM facts ORDER BY seq DESC LIMIT 1)";
+        let raw_rows = self
+            .db
+            .query_rows(SQL, &[], map_raw_entry_row)
+            .map_err(|err| map_files_err(&err))?;
+        let entries = decode_raw_rows(raw_rows)?;
+        let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
+            return Ok(None);
+        };
+        TrailHeadMeta::from_boundary(first, last).map(Some)
+    }
+
+    fn fact_digest_at(&self, seq: Seq) -> Result<Option<String>, StoreError> {
+        const SQL: &str = "SELECT seq, batch_id, id, at_ms, spec_version, case_id, source, ref, method, kind, payload FROM facts WHERE seq = ?1";
+        let seq_i64 = seq.as_json_integer().as_i64();
+        let raw_rows = self
+            .db
+            .query_rows(SQL, &[&seq_i64], map_raw_entry_row)
+            .map_err(|err| map_files_err(&err))?;
+        Ok(decode_raw_rows(raw_rows)?
+            .pop()
+            .map(|entry| entry.row_digest()))
     }
 }
 
