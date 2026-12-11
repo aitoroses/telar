@@ -1087,7 +1087,7 @@ pub(super) fn is_waiter_advance_fact(fact: &Fact, waiters: &[CaseId]) -> bool {
     let (Fact::StepTaken { case_id, .. }
     | Fact::CheckObserved {
         case_id,
-        method: CheckMethod::Computed { .. },
+        method: CheckMethod::Computed { .. } | CheckMethod::ComputedInvalidArgs { .. },
         ..
     }) = fact
     else {

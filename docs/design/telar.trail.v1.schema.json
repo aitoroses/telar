@@ -312,7 +312,8 @@
               {"type": "string", "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)*/[a-z][a-z0-9-]*/[1-9][0-9]*$"},
               {"type": "string", "pattern": "^[a-z][a-z0-9-]*/evaluator/[a-z][a-z0-9-]*/[1-9][0-9]*$"},
               {"type": "string", "pattern": "^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$"}
-            ]}
+            ]},
+            "invalid_args": {"const": true}
           }
         }
       }

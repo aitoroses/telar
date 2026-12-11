@@ -360,10 +360,12 @@ mod tests {
     }
 
     #[test]
-    fn computed_advisory_evaluator_error_and_invalid_args_record_and_never_block() {
-        let err_spec = computed_spec(Mode::Advisory, NeedsShape::CheckOnly);
-        let mut eng = engine(err_spec, Box::new(FailingEval));
+    fn computed_advisory_evaluator_error_records_and_never_blocks() {
         let proto = ProtocolName::new("work").unwrap();
+        let mut eng = engine(
+            computed_spec(Mode::Advisory, NeedsShape::CheckOnly),
+            Box::new(FailingEval),
+        );
         let res = eng
             .open_case(&proto, text(&[("left", "a"), ("right", "b")]))
             .unwrap();
@@ -379,7 +381,11 @@ mod tests {
         let rep = replay_from_store_with(eng.store(), &ValidatorRegistry::new(), &mut FailingEval)
             .unwrap();
         assert_eq!(rep.cases()[&res.case_id].phase(), CasePhase::Closed);
+    }
 
+    #[test]
+    fn computed_advisory_invalid_args_records_and_never_blocks() {
+        let proto = ProtocolName::new("work").unwrap();
         let req_str = json!({"schema": {"kind": "string", "nonEmpty": true}});
         let req_num = json!({"schema": {"kind": "number"}});
         let schemas = json!({
@@ -390,26 +396,25 @@ mod tests {
         let needs = [
             json!({"kind": "check", "check": "cmp.eq", "args": {"left": {"$field": "left"}, "right": {"$field": "right"}}}),
         ];
-        let bad_args_spec = wrap_spec("advisory-bad-args", &schemas, &checks, &needs);
-        let mut eng2 = engine(bad_args_spec, Box::new(EqEval));
-        let res2 = eng2
+        let mut eng = engine(
+            wrap_spec("advisory-bad-args", &schemas, &checks, &needs),
+            Box::new(EqEval),
+        );
+        let res = eng
             .open_case(&proto, text(&[("left", "a"), ("right", "b")]))
             .unwrap();
         assert_eq!(
-            eng2.snapshot(&res2.case_id).unwrap().phase(),
+            eng.snapshot(&res.case_id).unwrap().phase(),
             CasePhase::Closed
         );
-        assert!(res2.entries.iter().any(|e| matches!(
+        assert!(res.entries.iter().any(|e| matches!(
             e.fact(),
-            Fact::CheckObserved { ok: false, hint: Some(h), method: CheckMethod::Computed { .. }, .. }
+            Fact::CheckObserved { ok: false, hint: Some(h), method: CheckMethod::ComputedInvalidArgs { .. }, .. }
                 if h.contains("invalid args")
         )));
-        let replayed_bad =
-            replay_from_store_with(eng2.store(), &ValidatorRegistry::new(), &mut EqEval).unwrap();
-        assert_eq!(
-            replayed_bad.cases()[&res2.case_id].phase(),
-            CasePhase::Closed
-        );
+        let rep =
+            replay_from_store_with(eng.store(), &ValidatorRegistry::new(), &mut EqEval).unwrap();
+        assert_eq!(rep.cases()[&res.case_id].phase(), CasePhase::Closed);
     }
 
     fn advisory_select_spec() -> InstallationSpec {
@@ -467,5 +472,175 @@ mod tests {
         let rep =
             replay_from_store_with(eng.store(), &ValidatorRegistry::new(), &mut EqEval).unwrap();
         assert_eq!(rep.cases()[&cid].state().as_str(), "first");
+    }
+
+    #[derive(Debug)]
+    struct AlwaysPassEval;
+
+    impl CheckEvaluator for AlwaysPassEval {
+        fn evaluate(&mut self, _: &EvaluatorId, _: &DataMap) -> Result<Evaluation, EvaluatorError> {
+            Ok(Evaluation::pass(None))
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum NeedOrder {
+        BadFirst,
+        GoodFirst,
+    }
+
+    fn mixed_plugin_spec(order: NeedOrder) -> InstallationSpec {
+        let req_str = json!({"schema": {"kind": "string", "nonEmpty": true}});
+        let req_num = json!({"schema": {"kind": "number"}});
+        let schemas = json!({
+            "case-data": {"kind": "struct", "fields": {"version": req_str}},
+            "num-args": {"kind": "struct", "fields": {"version": req_num}},
+            "str-args": {"kind": "struct", "fields": {"version": req_str}}
+        });
+        let checks = json!({
+            "release.bad": {"input": "num-args", "evaluator": "acme/evaluator/check/1", "advisory": true},
+            "release.good": {"input": "str-args", "evaluator": "acme/evaluator/check/1"}
+        });
+        let bad = json!({"kind": "check", "check": "release.bad", "args": {"version": {"$field": "version"}}});
+        let good = json!({"kind": "check", "check": "release.good", "args": {"version": {"$field": "version"}}});
+        let needs = match order {
+            NeedOrder::BadFirst => [bad, good],
+            NeedOrder::GoodFirst => [good, bad],
+        };
+        wrap_spec("mixed-plugin-advisory", &schemas, &checks, &needs)
+    }
+
+    #[test]
+    fn mixed_plugin_advisory_invalid_args_and_gating_pass_replays() {
+        for order in [NeedOrder::BadFirst, NeedOrder::GoodFirst] {
+            let mut eng = engine(mixed_plugin_spec(order), Box::new(AlwaysPassEval));
+            let proto = ProtocolName::new("work").unwrap();
+            let res = eng
+                .open_case(&proto, text(&[("version", "1.0.0")]))
+                .unwrap();
+            assert_eq!(
+                eng.snapshot(&res.case_id).unwrap().phase(),
+                CasePhase::Closed
+            );
+            assert!(res.entries.iter().any(|e| matches!(
+                e.fact(),
+                Fact::CheckObserved {
+                    check,
+                    ok: false,
+                    method: CheckMethod::ComputedInvalidArgs { .. },
+                    ..
+                } if check.as_str() == "release.bad"
+            )));
+            assert!(res.entries.iter().any(|e| matches!(
+                e.fact(),
+                Fact::CheckObserved {
+                    check,
+                    ok: true,
+                    method: CheckMethod::Computed { .. },
+                    ..
+                } if check.as_str() == "release.good"
+            )));
+            let rep =
+                replay_from_store_with(eng.store(), &ValidatorRegistry::new(), &mut AlwaysPassEval)
+                    .unwrap();
+            assert_eq!(rep.cases()[&res.case_id].phase(), CasePhase::Closed);
+        }
+    }
+
+    fn late_verdict_mutating_spec() -> InstallationSpec {
+        let req = json!({"schema": {"kind": "string", "nonEmpty": true}});
+        let spec_json = json!({
+            "format": "telar.spec/1",
+            "name": "late-advisory-mutate",
+            "schemas": {
+                "release-data": {"kind": "struct", "fields": {"version": req}},
+                "ci-input": {"kind": "struct", "fields": {"version": req}},
+                "health-input": {"kind": "struct", "fields": {"version": req}}
+            },
+            "classes": {},
+            "roles": {"owner": {"view": "all"}},
+            "checks": {
+                "release.ci-green": {"input": "ci-input", "advisory": true},
+                "release.health-ok": {"input": "health-input"}
+            },
+            "actions": {},
+            "messages": {},
+            "root": "release",
+            "protocols": {
+                "release": {
+                    "states": ["boarded", "verified", "released"],
+                    "start": "boarded",
+                    "final": ["released"],
+                    "data": "release-data",
+                    "children": [],
+                    "steps": [
+                        {
+                            "name": "verify-ci",
+                            "from": "boarded",
+                            "to": "verified",
+                            "needs": [{"kind": "check", "check": "release.ci-green", "args": {"version": {"$field": "version"}}}],
+                            "then": [{"kind": "record-data", "targetField": "version", "mode": "set", "value": {"$literal": "2.0.0"}}]
+                        },
+                        {
+                            "name": "verify-health",
+                            "from": "verified",
+                            "to": "released",
+                            "needs": [{"kind": "check", "check": "release.health-ok", "args": {"version": {"$field": "version"}}}],
+                            "then": []
+                        }
+                    ]
+                }
+            },
+            "roster": {"seating": {}, "bindings": {"owner": {"by": "all"}}, "caps": {}, "grants": {}}
+        });
+        InstallationSpec::from_json(&spec_json.to_string()).unwrap()
+    }
+
+    #[test]
+    fn late_advisory_verdict_matches_guarded_step_args_after_record_data() {
+        let mut eng = engine(late_verdict_mutating_spec(), Box::new(NoEvaluators));
+        let proto = ProtocolName::new("release").unwrap();
+        let cid = eng
+            .open_case(&proto, text(&[("version", "1.0.0")]))
+            .unwrap()
+            .case_id;
+        assert_eq!(eng.snapshot(&cid).unwrap().state().as_str(), "verified");
+        let ci = CheckId::new("release.ci-green").unwrap();
+        let health = CheckId::new("release.health-ok").unwrap();
+        assert_eq!(eng.awaited_checks().len(), 2);
+        let ignored = eng
+            .observe_check(
+                &ci,
+                &text(&[("version", "2.0.0")]),
+                CheckOutcome::Failed,
+                None,
+            )
+            .unwrap();
+        assert_eq!(ignored.len(), 0);
+        let recorded = eng
+            .observe_check(
+                &ci,
+                &text(&[("version", "1.0.0")]),
+                CheckOutcome::Failed,
+                None,
+            )
+            .unwrap();
+        assert!(recorded.iter().any(|e| matches!(
+            e.fact(),
+            Fact::CheckObserved { check, ok: false, method: CheckMethod::Observed, .. }
+                if check == &ci
+        )));
+        assert_eq!(eng.awaited_checks().len(), 1);
+        assert_eq!(eng.awaited_checks()[0].check(), &health);
+        eng.observe_check(
+            &health,
+            &text(&[("version", "2.0.0")]),
+            CheckOutcome::Passed,
+            None,
+        )
+        .unwrap();
+        assert_eq!(eng.snapshot(&cid).unwrap().phase(), CasePhase::Closed);
+        let rep = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(rep.cases()[&cid].phase(), CasePhase::Closed);
     }
 }

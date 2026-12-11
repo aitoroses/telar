@@ -568,11 +568,19 @@ impl PartialEq for ExactCheckArgs {
 
 impl Eq for ExactCheckArgs {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum LateAdvisory {
+    Pending,
+    Observed,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct CaseRecord {
     pub snapshot: CaseSnapshot,
     #[serde(with = "checkpoint::entries_serde")]
     pub observations: ComputedHolds,
+    #[serde(default, with = "checkpoint::entries_serde")]
+    pub late_advisory_checks: BTreeMap<(CheckId, ExactCheckArgs), LateAdvisory>,
     #[serde(with = "checkpoint::entries_serde")]
     pub effective_bounds: BTreeMap<BoundKey, BoundLimit>,
     #[serde(with = "checkpoint::entries_serde")]
@@ -637,6 +645,7 @@ impl CaseRecord {
         Self {
             snapshot,
             observations: BTreeMap::new(),
+            late_advisory_checks: BTreeMap::new(),
             effective_bounds,
             bound_counts: BTreeMap::new(),
             pending_bound: None,

@@ -18,7 +18,7 @@ use super::wait_withdraw::{
 };
 use super::{
     AwaitedCheck, CasePhase, CaseRecord, CaseSnapshot, CaseTable, CheckArgProblem, ComputedHolds,
-    ExactCheckArgs, ReplayError, Seams, StepMove, WaitClearMode, WorldReducer,
+    ExactCheckArgs, LateAdvisory, ReplayError, Seams, StepMove, WaitClearMode, WorldReducer,
 };
 use crate::protocol::{
     ArgValue, CaseField, CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, EvaluatorId,
@@ -597,12 +597,12 @@ fn verify_observed_args(
     method: &CheckMethod,
     validators: &ValidatorRegistry,
 ) -> Result<(), ReplayError> {
-    let advisory_computed_fail = matches!(method, CheckMethod::Computed { .. })
+    let advisory_computed_invalid = matches!(method, CheckMethod::ComputedInvalidArgs { .. })
         && !ok
         && spec.checks().get(check).is_some_and(|d| d.advisory);
     match validate_check_observation(spec, check, args, validators) {
         Ok(()) => Ok(()),
-        Err(CheckArgProblem::InvalidArgs(_)) if advisory_computed_fail => Ok(()),
+        Err(CheckArgProblem::InvalidArgs(_)) if advisory_computed_invalid => Ok(()),
         Err(CheckArgProblem::UnknownCheck) => Err(ReplayError::UnknownCheck {
             case_id: case_id.as_str().to_owned(),
             check: check.as_str().to_owned(),
@@ -635,7 +635,7 @@ fn apply_check_observed(
         method,
         (validators, evaluators),
     )?;
-    if let CheckMethod::Computed { .. } = method {
+    if method.is_computed() {
         table
             .batch_checks
             .entry(case_id.clone())
@@ -644,10 +644,12 @@ fn apply_check_observed(
         return Ok(());
     }
     let proto = proto_for(spec, &record.snapshot.protocol)?;
-    if case_listens_for_check(spec, proto, record, check, args) {
-        record
-            .observations
-            .insert((check.clone(), ExactCheckArgs(args.clone())), ok);
+    if case_listens_for_check(proto, record, check, args) {
+        let key = (check.clone(), ExactCheckArgs(args.clone()));
+        record.observations.insert(key.clone(), ok);
+        if let Some(slot) = record.late_advisory_checks.get_mut(&key) {
+            *slot = LateAdvisory::Observed;
+        }
         if ok {
             queue_settled_waits(table);
         }
@@ -1049,8 +1051,35 @@ pub(super) fn awaited_checks_for_record(
             &mut eval,
         );
     }
+    collect_awaited_late_advisory_checks(spec, rec, (&mut seen, &mut out));
     collect_awaited_wait_checks(spec, rec, (&mut seen, &mut out));
     out
+}
+
+fn collect_awaited_late_advisory_checks(
+    spec: &CasesSpec,
+    rec: &CaseRecord,
+    (seen, out): AwaitedAcc<'_>,
+) {
+    for ((check, args), state) in &rec.late_advisory_checks {
+        if *state != LateAdvisory::Pending {
+            continue;
+        }
+        let Some(decl) = spec
+            .checks()
+            .get(check)
+            .filter(|decl| decl.advisory && decl.kind == CheckKind::Observed)
+        else {
+            continue;
+        };
+        let key = (check.clone(), args.clone());
+        if seen.insert(key) {
+            out.push(
+                AwaitedCheck::new(check.clone(), args.0.clone(), decl.observe.clone())
+                    .with_advisory(),
+            );
+        }
+    }
 }
 
 fn collect_awaited_wait_checks(spec: &CasesSpec, rec: &CaseRecord, (seen, out): AwaitedAcc<'_>) {
@@ -1201,18 +1230,12 @@ struct ResolvedCheck {
     args: DataMap,
 }
 
-fn resolved_step_checks(
-    spec: &CasesSpec,
-    proto: &ProtocolSpec,
-    record: &CaseRecord,
-    check: &CheckId,
-) -> Vec<ResolvedCheck> {
-    let any_step = spec.checks().get(check).is_some_and(|d| d.advisory);
+fn resolved_step_checks(proto: &ProtocolSpec, record: &CaseRecord) -> Vec<ResolvedCheck> {
     let mut out = Vec::new();
     for step in proto
         .steps
         .iter()
-        .filter(|s| any_step || s.from == record.snapshot.state)
+        .filter(|s| s.from == record.snapshot.state)
     {
         collect_resolved_checks(
             &step.needs,
@@ -1252,15 +1275,17 @@ fn collect_resolved_checks(
 }
 
 pub(super) fn case_listens_for_check(
-    spec: &CasesSpec,
     proto: &ProtocolSpec,
     record: &CaseRecord,
     check: &CheckId,
     args: &DataMap,
 ) -> bool {
-    let step_listens = resolved_step_checks(spec, proto, record, check)
+    let step_listens = resolved_step_checks(proto, record)
         .iter()
         .any(|rc| &rc.check == check && cmp_data_map(&rc.args, args) == Ordering::Equal);
+    let late_listens = record
+        .late_advisory_checks
+        .contains_key(&(check.clone(), ExactCheckArgs(args.clone())));
     let wait_listens = record.active_wait.as_ref().is_some_and(|wait| {
         wait.targets.iter().any(|target| {
             matches!(
@@ -1270,5 +1295,5 @@ pub(super) fn case_listens_for_check(
             )
         })
     });
-    step_listens || wait_listens
+    step_listens || late_listens || wait_listens
 }

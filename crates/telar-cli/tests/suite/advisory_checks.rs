@@ -345,4 +345,183 @@ export const { declare, call } = acme;
         );
         assert_promotion_blocks_until_pass(&w, &runner_bin);
     }
+
+    fn run_cli_scenario(tag: &str, module_src: &str) {
+        let w = HostWorld::new(tag);
+        fs::write(w.dir.join("installation.mjs"), module_src).unwrap();
+        w.telar()
+            .args(["init", "./installation.mjs"])
+            .assert()
+            .code(0);
+        w.telar()
+            .arg("test")
+            .assert()
+            .code(0)
+            .stdout(contains("PASSED test 0"));
+    }
+
+    const MIXED_PLUGIN_MODULE: &str = r#"
+const spec = {
+  format: "telar.spec/1",
+  name: "mixed-plugin-cli",
+  schemas: {
+    "case-data": { kind: "struct", fields: { version: { schema: { kind: "string", nonEmpty: true } } } },
+    "num-input": { kind: "struct", fields: { version: { schema: { kind: "number" } } } },
+    "str-input": { kind: "struct", fields: { version: { schema: { kind: "string", nonEmpty: true } } } },
+  },
+  classes: {},
+  roles: { owner: { view: "all" } },
+  checks: {
+    "release.bad": { input: "num-input", evaluator: "acme/evaluator/pass/1", advisory: true },
+    "release.good": { input: "str-input", evaluator: "acme/evaluator/pass/1" },
+  },
+  actions: {},
+  messages: {},
+  root: "release",
+  protocols: {
+    release: {
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      data: "case-data",
+      children: [],
+      steps: [{
+        name: "finish",
+        from: "open",
+        to: "done",
+        needs: [
+          { kind: "check", check: "release.bad", args: { version: { $field: "version" } } },
+          { kind: "check", check: "release.good", args: { version: { $field: "version" } } },
+        ],
+        then: [],
+      }],
+    },
+  },
+  roster: { seating: {}, bindings: { owner: { by: "all" } }, caps: {}, grants: {} },
+};
+const scenario = {
+  format: "telar.scenario/1",
+  id: "mixed-plugin-invalid-args",
+  title: "advisory invalid args and gating pass share plugin evaluator",
+  spec,
+  world: { clockStart: "2026-01-01T00:00:00Z" },
+  steps: [{
+    input: { kind: "open", protocol: "release", data: { version: "1.0.0" }, as: "r1" },
+    expect: {
+      result: { ok: true },
+      states: { $r1: "done" },
+      phases: { $r1: "closed" },
+      trail: {
+        contains: [
+          { kind: "check-observed", case: "$r1", check: "release.bad", ok: false },
+          { kind: "check-observed", case: "$r1", check: "release.good", ok: true },
+        ],
+      },
+    },
+  }],
+};
+export const acme = { config: (s) => s };
+export const declare = { type: "declare", v: 1, name: "acme", capabilities: [], opens: [], fills: ["evaluator:acme/evaluator/pass/1"], wraps: [] };
+export function call(frame) {
+  const answer = (value) => ({ type: "answer", id: frame.id, value });
+  if (frame.point === "install:admit") return answer([]);
+  if (frame.point === "install:spec") return answer(spec);
+  if (frame.point === "install:pack") return answer([]);
+  if (frame.point === "install:test") return answer([{ scenario }]);
+  if (frame.point === "evaluator:acme/evaluator/pass/1") return answer({ holds: true });
+  return { type: "error", id: frame.id, code: "UNKNOWN_POINT", message: frame.point };
+}
+"#;
+
+    const LATE_MUTATED_MODULE: &str = r#"
+const spec = {
+  format: "telar.spec/1",
+  name: "late-advisory-cli",
+  schemas: {
+    "release-data": { kind: "struct", fields: { version: { schema: { kind: "string", nonEmpty: true } } } },
+    "ci-input": { kind: "struct", fields: { version: { schema: { kind: "string", nonEmpty: true } } } },
+    "health-input": { kind: "struct", fields: { version: { schema: { kind: "string", nonEmpty: true } } } },
+  },
+  classes: {},
+  roles: { owner: { view: "all" } },
+  checks: {
+    "release.ci-green": { input: "ci-input", advisory: true },
+    "release.health-ok": { input: "health-input" },
+  },
+  actions: {},
+  messages: {},
+  root: "release",
+  protocols: {
+    release: {
+      states: ["boarded", "verified", "released"],
+      start: "boarded",
+      final: ["released"],
+      data: "release-data",
+      children: [],
+      steps: [
+        {
+          name: "verify-ci",
+          from: "boarded",
+          to: "verified",
+          needs: [{ kind: "check", check: "release.ci-green", args: { version: { $field: "version" } } }],
+          then: [{ kind: "record-data", targetField: "version", mode: "set", value: { $literal: "2.0.0" } }],
+        },
+        {
+          name: "verify-health",
+          from: "verified",
+          to: "released",
+          needs: [{ kind: "check", check: "release.health-ok", args: { version: { $field: "version" } } }],
+          then: [],
+        },
+      ],
+    },
+  },
+  roster: { seating: {}, bindings: { owner: { by: "all" } }, caps: {}, grants: {} },
+};
+const scenario = {
+  format: "telar.scenario/1",
+  id: "late-advisory-mutated-arg",
+  title: "late advisory verdict matches guarded step arg not mutated data",
+  spec,
+  world: { clockStart: "2026-01-01T00:00:00Z" },
+  steps: [
+    {
+      input: { kind: "open", protocol: "release", data: { version: "1.0.0" }, as: "r1" },
+      expect: { result: { ok: true }, states: { $r1: "verified" } },
+    },
+    {
+      input: { kind: "world-event", event: { kind: "check", check: "release.ci-green", args: { version: "2.0.0" }, ok: false } },
+      expect: { trail: { scope: "step", absent: [{ kind: "check-observed", case: "$r1", check: "release.ci-green" }] } },
+    },
+    {
+      input: { kind: "world-event", event: { kind: "check", check: "release.ci-green", args: { version: "1.0.0" }, ok: false } },
+      expect: { trail: { scope: "step", contains: [{ kind: "check-observed", case: "$r1", check: "release.ci-green", ok: false }] } },
+    },
+    {
+      input: { kind: "world-event", event: { kind: "check", check: "release.health-ok", args: { version: "2.0.0" }, ok: true } },
+      expect: { states: { $r1: "released" }, phases: { $r1: "closed" } },
+    },
+  ],
+};
+export const fixture = { config: (s) => s };
+export const declare = { type: "declare", v: 1, name: "fixture", capabilities: [], opens: [], fills: [], wraps: [] };
+export function call(frame) {
+  const answer = (value) => ({ type: "answer", id: frame.id, value });
+  if (frame.point === "install:admit") return answer([]);
+  if (frame.point === "install:spec") return answer(spec);
+  if (frame.point === "install:pack") return answer([]);
+  if (frame.point === "install:test") return answer([{ scenario }]);
+  return { type: "error", id: frame.id, code: "UNKNOWN_POINT", message: frame.point };
+}
+"#;
+
+    #[test]
+    fn mixed_plugin_advisory_invalid_args_and_gating_pass_replays_in_telar_test() {
+        run_cli_scenario("advisory-mixed-plugin-cli", MIXED_PLUGIN_MODULE);
+    }
+
+    #[test]
+    fn late_advisory_verdict_after_record_data_replays_in_telar_test() {
+        run_cli_scenario("advisory-late-mutated-cli", LATE_MUTATED_MODULE);
+    }
 }

@@ -17,8 +17,7 @@ use telar_core::protocol::{
 };
 use telar_core::seat::{SeatId, SeatKey, SeatRecord};
 use telar_core::trail::{
-    BatchId, CheckMethod, Entry, Fact, MessageOrigin, OpenOrigin, ReadingsScope, WaitTarget, Work,
-    WorkEvidence,
+    BatchId, Entry, Fact, MessageOrigin, OpenOrigin, ReadingsScope, WaitTarget, Work, WorkEvidence,
 };
 use telar_core::world::TimestampMs;
 
@@ -852,19 +851,8 @@ fn summarize_batch(batch: &[&Entry], advisory: AdvisoryCtx<'_>) -> (String, Vec<
             ended.push(format!("{child_case_id} {}", outcome.as_str()));
         } else if let Fact::StepTaken { to, .. } = fact {
             steps.push(to.as_str());
-        } else if let Fact::CheckObserved {
-            check,
-            ok,
-            hint,
-            method: CheckMethod::Computed { .. },
-            ..
-        } = fact
-        {
-            if let Some(label) =
-                computed_guard_label(entry, (check, *ok, hint.as_deref()), advisory)
-            {
-                guards.push(label);
-            }
+        } else if matches!(fact, Fact::CheckObserved { method, .. } if method.is_computed()) {
+            guards.extend(computed_guard_label(entry, advisory));
         } else if matches!(fact, Fact::SeatBound { .. } | Fact::SeatClosed { .. })
             || matches!(fact, Fact::CaseClosed { state, .. } if steps.last() == Some(&state.as_str()))
         {
@@ -889,17 +877,19 @@ fn summarize_batch(batch: &[&Entry], advisory: AdvisoryCtx<'_>) -> (String, Vec<
     (line, guards)
 }
 
-fn computed_guard_label(
-    entry: &Entry,
-    (check, ok, hint): (&CheckId, bool, Option<&str>),
-    advisory: AdvisoryCtx<'_>,
-) -> Option<String> {
+fn computed_guard_label(entry: &Entry, advisory: AdvisoryCtx<'_>) -> Option<String> {
+    let Fact::CheckObserved {
+        check, ok, hint, ..
+    } = entry.fact()
+    else {
+        return None;
+    };
     let adv = is_advisory_check(entry.spec_version(), check, advisory);
-    if !ok && !adv {
+    if !*ok && !adv {
         return None;
     }
-    let mut label = hint.map_or_else(
-        || format!("{check} {}", if ok { "ok" } else { "failed" }),
+    let mut label = hint.as_deref().map_or_else(
+        || format!("{check} {}", if *ok { "ok" } else { "failed" }),
         ToOwned::to_owned,
     );
     if adv {

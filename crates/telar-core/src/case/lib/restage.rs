@@ -95,10 +95,7 @@ struct RecordedAnswer<'a> {
 const fn is_computed(fact: &Fact) -> bool {
     matches!(
         fact,
-        Fact::CheckObserved {
-            method: CheckMethod::Computed { .. },
-            ..
-        }
+        Fact::CheckObserved { method, .. } if method.is_computed()
     )
 }
 

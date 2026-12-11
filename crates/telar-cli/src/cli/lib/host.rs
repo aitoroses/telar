@@ -436,7 +436,9 @@ fn observe_awaited_checks(
                 {
                     let since = previous.get(&key).map_or(now, |p| p.since);
                     unobservable.insert(key, Unobservable { why, since });
-                } else if let Some(why) = answer.waiting.clone() {
+                } else if let Some(why) = answer.waiting.clone()
+                    && !item.advisory()
+                {
                     let since = previous_waiting.get(&key).map_or(now, |p| p.since);
                     waiting.insert(key, WaitingCheck { why, since });
                 }

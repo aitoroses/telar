@@ -11,16 +11,16 @@ use super::needs::{
 use super::queries::bound_opens_owner_step;
 use super::reducer::map_open_data_problem;
 use super::table_apply::{
-    UNDECIDED_CHECKS, impossible_step, join_display, proto_for, require_pinned_case,
+    UNDECIDED_CHECKS, impossible_step, join_display, proto_for, require_pinned_case, resolve_args,
 };
 use super::{
-    BatchAnswer, BatchMessage, BoundRule, CasePhase, CaseRecord, CaseTable, PendingAction,
-    PendingBound, ReplayError, StepMove,
+    BatchAnswer, BatchMessage, BoundRule, CasePhase, CaseRecord, CaseTable, ExactCheckArgs,
+    LateAdvisory, PendingAction, PendingBound, ReplayError, StepMove,
 };
 use crate::protocol::{
-    BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, DataMap, EffectSpec, ExactJson, FactId,
-    JsonInteger, NonEmptyString, ProtocolName, ProtocolSpec, RecordMode, RoleName, StateName,
-    StepName, StepSpec, ValidatorRegistry, validate_data_map,
+    BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, CheckKind, DataMap, EffectSpec, ExactJson,
+    FactId, JsonInteger, NeedSpec, NonEmptyString, ProtocolName, ProtocolSpec, RecordMode,
+    RoleName, StateName, StepName, StepSpec, ValidatorRegistry, validate_data_map,
 };
 use crate::trail::{
     BoundResolution, BoundResolutionKind, ChildEndOutcome, Fact, MessageOrigin, OpenOrigin,
@@ -574,15 +574,51 @@ pub(super) fn apply_step_taken_t5a(
         EffectProblem::ChildOpen(err) => map_open_data_problem(case_id, err),
         EffectProblem::Unjustified(reason) => unj_eff(case_id, reason),
     })?;
-    record_state_entry(table, case_id, (proto, step_spec, mv), at)?;
+    record_state_entry(table, case_id, (spec, proto, step_spec, mv), at)?;
     table.pending_effects.extend(effects);
     Ok(())
+}
+
+fn retain_step_advisory_checks(spec: &CasesSpec, rec: &mut CaseRecord, needs: &[NeedSpec]) {
+    for need in needs {
+        match need {
+            NeedSpec::Check { check, args, .. } => {
+                if !spec
+                    .checks()
+                    .get(check)
+                    .is_some_and(|d| d.advisory && d.kind == CheckKind::Observed)
+                {
+                    continue;
+                }
+                let Some(resolved) = resolve_args(args, &rec.snapshot.id, &rec.snapshot.data)
+                else {
+                    continue;
+                };
+                let key = (check.clone(), ExactCheckArgs(resolved));
+                let state = if rec.observations.contains_key(&key) {
+                    LateAdvisory::Observed
+                } else {
+                    LateAdvisory::Pending
+                };
+                rec.late_advisory_checks.insert(key, state);
+            }
+            NeedSpec::Any { of } => retain_step_advisory_checks(spec, rec, of),
+            NeedSpec::Answer { .. }
+            | NeedSpec::Authorization(_)
+            | NeedSpec::Children { .. }
+            | NeedSpec::CasesEnded { .. }
+            | NeedSpec::Parent(_)
+            | NeedSpec::Slot { .. }
+            | NeedSpec::Message { .. }
+            | NeedSpec::BoundReached { .. } => {}
+        }
+    }
 }
 
 pub(super) fn record_state_entry(
     table: &mut CaseTable,
     case_id: &CaseId,
-    (proto, step_spec, mv): (&ProtocolSpec, &StepSpec, &StepMove<'_>),
+    (spec, proto, step_spec, mv): (&CasesSpec, &ProtocolSpec, &StepSpec, &StepMove<'_>),
     at: TimestampMs,
 ) -> Result<(), ReplayError> {
     let entered = (mv.from != mv.to).then(|| {
@@ -592,6 +628,7 @@ pub(super) fn record_state_entry(
     let Some(rec) = table.cases.get_mut(case_id) else {
         return Ok(());
     };
+    retain_step_advisory_checks(spec, rec, &step_spec.needs);
     count_step(rec, step_spec, mv);
     rec.snapshot.state = mv.to.clone();
     rec.snapshot.visit = next_visit(rec.snapshot.visit())?;
@@ -609,6 +646,7 @@ pub(super) fn record_state_entry(
     }
     let had_wait = rec.active_wait.is_some();
     if proto.is_final(mv.to) {
+        rec.late_advisory_checks.clear();
         rec.snapshot.phase = CasePhase::FinalPendingEffects;
     }
     if had_wait {

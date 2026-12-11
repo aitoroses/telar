@@ -940,6 +940,9 @@ pub(super) fn waiting_check_note<T: StrandedSource>(
     }
     let mut reasons = Vec::new();
     for item in engine.case_awaited_checks(cid) {
+        if item.advisory() {
+            continue;
+        }
         if let Some(rec) = waiting.get(&awaited_check_key(&item)) {
             let why = rec.why.trim();
             if !why.is_empty() && !reasons.iter().any(|r| r == why) {

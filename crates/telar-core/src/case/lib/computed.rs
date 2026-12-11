@@ -52,7 +52,7 @@ impl<'a> Decision<'a> {
     }
 }
 
-pub(super) type Memo = BTreeMap<(EvaluatorId, ExactCheckArgs), Evaluation>;
+pub(super) type Memo = BTreeMap<(EvaluatorId, ExactCheckArgs), Result<Evaluation, EvaluatorError>>;
 
 pub(super) type CaseSeams<'a> = (&'a ValidatorRegistry, &'a mut dyn CaseEvaluator);
 
@@ -95,13 +95,19 @@ impl CaseEvaluator for BatchEvaluator<'_> {
     ) -> Result<Option<Evaluation>, EvaluatorError> {
         let key = (id.clone(), ExactCheckArgs(args.clone()));
         if let Some(found) = self.memo.get(&key) {
-            return Ok(Some(found.clone()));
+            return found.clone().map(Some);
         }
-        let Some(found) = self.inner.evaluate_case(id, args)? else {
-            return Ok(None);
-        };
-        self.memo.insert(key, found.clone());
-        Ok(Some(found))
+        match self.inner.evaluate_case(id, args) {
+            Ok(Some(found)) => {
+                self.memo.insert(key, Ok(found.clone()));
+                Ok(Some(found))
+            }
+            Ok(None) => Ok(None),
+            Err(err) => {
+                self.memo.insert(key, Err(err.clone()));
+                Err(err)
+            }
+        }
     }
 }
 
@@ -139,11 +145,11 @@ pub(super) fn recorded_answers(batch: &[Entry]) -> Result<Memo, ReplayError> {
             continue;
         };
         let evidence = hint.clone().and_then(|h| NonEmptyString::new(h).ok());
-        let answer = if *ok {
+        let answer = Ok(if *ok {
             Evaluation::pass(evidence)
         } else {
             Evaluation::fail(evidence)
-        };
+        });
         let key = (evaluator.clone(), ExactCheckArgs(args.clone()));
         if memo.get(&key).is_some_and(|known| known != &answer) {
             return Err(ReplayError::ConflictingCheckAnswer {
@@ -333,7 +339,7 @@ pub(super) fn evaluate_step_computed(
 fn record_computed_fact(
     case_id: &CaseId,
     rc: ResolvedComputed<'_>,
-    (ok, hint): (bool, Option<String>),
+    (ok, hint, method): (bool, Option<String>, CheckMethod),
     out: &mut Evaluated,
 ) {
     out.holds.insert(holds_key(&rc), ok);
@@ -347,9 +353,7 @@ fn record_computed_fact(
         ok,
         hint,
         evidence: None,
-        method: CheckMethod::Computed {
-            evaluator: rc.evaluator.clone(),
-        },
+        method,
     });
 }
 
@@ -366,7 +370,10 @@ fn evaluate_resolved(
             let message = join_display(errs);
             if rc.advisory {
                 let hint = Some(format!("invalid args: {message}"));
-                record_computed_fact(case_id, rc, (false, hint), &mut out);
+                let method = CheckMethod::ComputedInvalidArgs {
+                    evaluator: rc.evaluator.clone(),
+                };
+                record_computed_fact(case_id, rc, (false, hint, method), &mut out);
                 continue;
             }
             return Err(SelectError::InvalidCheckArgs {
@@ -378,7 +385,10 @@ fn evaluate_resolved(
             Ok(eval) => eval,
             Err(err) if rc.advisory => {
                 let hint = Some(format!("evaluator failed: {err}"));
-                record_computed_fact(case_id, rc, (false, hint), &mut out);
+                let method = CheckMethod::Computed {
+                    evaluator: rc.evaluator.clone(),
+                };
+                record_computed_fact(case_id, rc, (false, hint, method), &mut out);
                 continue;
             }
             Err(err) => {
@@ -393,7 +403,10 @@ fn evaluate_resolved(
             continue;
         };
         let hint = evaluation.evidence().map(|e| e.as_str().to_owned());
-        record_computed_fact(case_id, rc, (evaluation.holds(), hint), &mut out);
+        let method = CheckMethod::Computed {
+            evaluator: rc.evaluator.clone(),
+        };
+        record_computed_fact(case_id, rc, (evaluation.holds(), hint, method), &mut out);
     }
     Ok(out)
 }
@@ -495,42 +508,51 @@ pub(super) fn verify_check_method(
         check: check.as_str().to_owned(),
         reason: reason.to_owned(),
     };
-    let decl = spec.checks().get(check);
-    let (Some(decl), CheckMethod::Computed { evaluator }) = (decl, method) else {
-        return match (decl.map(|d| &d.kind), method) {
-            (Some(CheckKind::Observed), CheckMethod::Observed) => Ok(()),
-            _ => Err(bad("method disagrees with the declared check kind")),
-        };
-    };
-    let CheckKind::Computed(declared) = &decl.kind else {
+    let Some(decl) = spec.checks().get(check) else {
         return Err(bad("method disagrees with the declared check kind"));
     };
-    if declared != evaluator {
-        return Err(bad("evaluator disagrees with the check"));
+    match (&decl.kind, method) {
+        (CheckKind::Observed, CheckMethod::Observed) => Ok(()),
+        (CheckKind::Computed(declared), CheckMethod::Computed { evaluator }) => {
+            if declared != evaluator {
+                return Err(bad("evaluator disagrees with the check"));
+            }
+            if let EvaluatorId::Std(_) = evaluator {
+                verify_std_computed_method(decl, (evaluator, args, ok), evaluators, &bad)?;
+            }
+            Ok(())
+        }
+        (CheckKind::Computed(declared), CheckMethod::ComputedInvalidArgs { evaluator }) => {
+            if declared != evaluator {
+                return Err(bad("evaluator disagrees with the check"));
+            }
+            if !decl.advisory
+                || ok
+                || validate_data_map(&decl.input_schema, args, spec.schemas(), validators)
+                    .is_empty()
+            {
+                return Err(bad(
+                    "invalid_args requires a failing advisory check with invalid args",
+                ));
+            }
+            Ok(())
+        }
+        (
+            CheckKind::Observed,
+            CheckMethod::Computed { .. } | CheckMethod::ComputedInvalidArgs { .. },
+        )
+        | (CheckKind::Computed(_), CheckMethod::Observed) => {
+            Err(bad("method disagrees with the declared check kind"))
+        }
     }
-    if let EvaluatorId::Std(_) = evaluator {
-        verify_std_computed_method(
-            (spec, decl),
-            (evaluator, args, ok),
-            (validators, evaluators),
-            &bad,
-        )?;
-    }
-    Ok(())
 }
 
 fn verify_std_computed_method(
-    (spec, decl): (&CasesSpec, &CheckDecl),
+    decl: &CheckDecl,
     (evaluator, args, ok): (&EvaluatorId, &DataMap, bool),
-    (validators, evaluators): CaseSeams<'_>,
+    evaluators: &mut dyn CaseEvaluator,
     bad: &impl Fn(&str) -> ReplayError,
 ) -> Result<(), ReplayError> {
-    if decl.advisory
-        && !ok
-        && !validate_data_map(&decl.input_schema, args, spec.schemas(), validators).is_empty()
-    {
-        return Ok(());
-    }
     let again = match evaluators.evaluate_case(evaluator, args) {
         Ok(Some(eval)) => eval,
         Ok(None) => return Err(bad("std evaluator returned no answer")),
