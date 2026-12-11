@@ -3,6 +3,7 @@ mod admission;
 mod adoption;
 mod answer;
 mod brief;
+mod checkpoint;
 mod computed;
 mod delivery;
 mod digest;
@@ -40,6 +41,7 @@ pub use self::brief::{
     BriefContractGuide, BriefDebt, BriefFileRef, BriefGuideSet, BriefParentOrder, BriefStep,
     BriefStepGuide, BriefYou, SeatBrief,
 };
+pub use self::checkpoint::{CHECKPOINT_FORMAT_VERSION, EngineCheckpoint};
 pub use self::delivery::AckStatus;
 pub use self::engine::Engine;
 pub use self::engine_errors::{
@@ -82,6 +84,7 @@ use crate::trail::{
 use crate::world::{CheckEvaluator, TimestampMs};
 use core::cmp::Ordering;
 use core::ops::Deref;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
@@ -98,7 +101,7 @@ impl CheckOutcome {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CasePhase {
     Open,
     FinalPendingEffects,
@@ -118,7 +121,7 @@ impl CasePhase {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaseSnapshot {
     id: CaseId,
     protocol: ProtocolName,
@@ -128,7 +131,9 @@ pub struct CaseSnapshot {
     scope: Option<NonEmptyString>,
     state: StateName,
     phase: CasePhase,
+    #[serde(deserialize_with = "checkpoint::positive_visit")]
     visit: JsonInteger,
+    #[serde(with = "checkpoint::exact_data")]
     data: DataMap,
     cancel_reason: Option<String>,
 }
@@ -207,12 +212,13 @@ pub enum ActionOutcome {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingAction {
     case_id: CaseId,
     request: FactId,
     step: StepName,
     action: ActionId,
+    #[serde(with = "checkpoint::exact_data")]
     args: DataMap,
 }
 
@@ -474,7 +480,7 @@ pub(super) enum CheckArgProblem {
     InvalidArgs(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct PendingBound {
     pub bound: BoundKey,
     pub step: StepName,
@@ -518,8 +524,8 @@ pub(super) struct BatchMessage {
     pub message_kind: MessageKindName,
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct ExactCheckArgs(pub DataMap);
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct ExactCheckArgs(#[serde(with = "checkpoint::exact_data")] pub DataMap);
 
 pub(super) type Seams<'a> = (&'a ValidatorRegistry, &'a mut dyn CheckEvaluator);
 
@@ -545,11 +551,14 @@ impl PartialEq for ExactCheckArgs {
 
 impl Eq for ExactCheckArgs {}
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct CaseRecord {
     pub snapshot: CaseSnapshot,
+    #[serde(with = "checkpoint::entries_serde")]
     pub observations: ComputedHolds,
+    #[serde(with = "checkpoint::entries_serde")]
     pub effective_bounds: BTreeMap<BoundKey, BoundLimit>,
+    #[serde(with = "checkpoint::entries_serde")]
     pub bound_counts: BTreeMap<BoundKey, u64>,
     pub pending_bound: Option<PendingBound>,
     pub locked_bounds: BTreeSet<BoundKey>,
@@ -566,7 +575,7 @@ pub(super) struct CaseRecord {
     pub slot_visits: BTreeMap<SlotName, u64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum BoundRule {
     Linked,
     PreT8a,
@@ -649,28 +658,45 @@ pub(super) enum WaitClearMode {
     LegacyStepTaken,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct CaseTable {
     pub cases: BTreeMap<CaseId, CaseRecord>,
     pub seats: BTreeMap<SeatId, SeatRecord>,
     pub role_availability: BTreeMap<RoleName, bool>,
+    #[serde(skip)]
     pub batch_answers: BTreeMap<CaseId, BatchAnswer>,
+    #[serde(skip)]
     pub batch_authorizations: BTreeMap<CaseId, BatchAuthorization>,
+    #[serde(skip)]
     pub batch_messages: BTreeMap<CaseId, BatchMessage>,
+    #[serde(skip)]
     pub pending_effects: VecDeque<PendingEffect>,
     pub pending_actions: BTreeMap<FactId, PendingAction>,
+    #[serde(skip)]
     pub pending_aborts: BTreeMap<CaseId, NonEmptyString>,
+    #[serde(skip)]
     pub pending_withdraws: BTreeMap<CaseId, NonEmptyString>,
+    #[serde(skip)]
     pub pending_wait_clears: BTreeMap<CaseId, WaitClearCause>,
+    #[serde(skip)]
     pub pending_wait_replace: BTreeMap<CaseId, SeatId>,
+    #[serde(skip)]
     pub batch_moved_with_wait: BTreeSet<CaseId>,
+    #[serde(skip)]
     pub batch_bound_with_wait: BTreeSet<CaseId>,
+    #[serde(skip)]
     pub wait_clear_mode: WaitClearMode,
+    #[serde(skip)]
     pub pending_child_ended: BTreeMap<CaseId, PendingChildEnd>,
+    #[serde(skip)]
     pub pending_deliveries: VecDeque<PendingDelivery>,
+    #[serde(skip)]
     pub pending_hook_observation: Option<ExtensionObservation>,
+    #[serde(skip)]
     pub batch_entered: BTreeSet<CaseId>,
+    #[serde(skip)]
     pub batch_touched: BTreeSet<CaseId>,
+    #[serde(skip)]
     pub batch_checks: BTreeMap<CaseId, Vec<Fact>>,
     pub open_acks: BTreeSet<CaseId>,
     pub sources: BTreeMap<NonEmptyString, SourceRecord>,
@@ -679,9 +705,10 @@ pub(super) struct CaseTable {
     pub adopted_spec: Option<CasesHash>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct SourceRecord {
     pub keys: BTreeSet<NonEmptyString>,
+    #[serde(with = "checkpoint::source_event_serde")]
     pub last: SourceEvent,
 }
 

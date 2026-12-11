@@ -148,7 +148,7 @@ pub(super) fn open_as_sender(
     let role = manual_sender(sender_role, verb, &loaded.config)?;
     let plugins = Rc::new(RefCell::new(PluginHost::new(Some(&loaded.plugins))));
     let opened = open_trail_with(
-        &home.trail_path_str()?,
+        &home,
         TrailMode::ReadWrite,
         plugins,
         Some(&loaded.config.spec),

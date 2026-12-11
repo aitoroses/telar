@@ -296,10 +296,9 @@ fn execute_pass_with_clock(
     clock: &dyn Clock,
     (reports, err): (&mut SourceReports, &mut impl Write),
 ) -> Result<(), String> {
-    let trail = home.trail_path_str()?;
     let plugins = Rc::new(RefCell::new(PluginHost::new(Some(&loaded.plugins))));
     let mut opened = open_trail_with(
-        &trail,
+        home,
         TrailMode::ReadWrite,
         plugins,
         Some(&loaded.config.spec),

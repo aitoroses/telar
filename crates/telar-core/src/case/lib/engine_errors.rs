@@ -185,6 +185,8 @@ pub enum EngineError {
         state: String,
         guide: Option<String>,
     },
+    #[error("invalid engine checkpoint: {reason}")]
+    CheckpointInvalid { reason: String },
 }
 
 impl EngineError {
@@ -273,6 +275,7 @@ impl EngineError {
             Self::InvalidWait { .. } => "INVALID_WAIT",
             Self::WithdrawNotAllowed { .. } => "WITHDRAW_NOT_ALLOWED",
             Self::WithdrawNotAllowedInState { .. } => "WITHDRAW_NOT_ALLOWED_IN_STATE",
+            Self::CheckpointInvalid { .. } => "CHECKPOINT_INVALID",
         }
     }
 
@@ -325,7 +328,8 @@ impl EngineError {
             | Self::InvalidEvidence { .. }
             | Self::WaitCycle { .. }
             | Self::InvalidWait { .. }
-            | Self::WithdrawNotAllowed { .. } => None,
+            | Self::WithdrawNotAllowed { .. }
+            | Self::CheckpointInvalid { .. } => None,
         }
     }
 

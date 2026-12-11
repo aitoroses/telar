@@ -266,6 +266,26 @@ pub struct Entry {
 }
 
 impl StoredEntry {
+    #[must_use]
+    pub fn row_digest(&self) -> String {
+        let p = &self.provenance;
+        let payload = self.payload.to_json_string();
+        let row = (
+            self.seq,
+            &self.batch_id,
+            &self.id,
+            self.at_ms,
+            &self.spec_version,
+            &self.case_id,
+            &p.source,
+            &p.r#ref,
+            &p.method,
+            &self.kind,
+            payload,
+        );
+        sha256_hex(&serde_json::json!(row).to_string())
+    }
+
     pub fn check(self) -> Result<Entry, TrailError> {
         let id = FactId::new(self.id).map_err(|_err| TrailError::EmptyId)?;
         let batch_id = BatchId::new(self.batch_id)?;
@@ -372,6 +392,31 @@ impl Entry {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrailHeadMeta {
+    pub first_fact_digest: String,
+    pub last_seq: Seq,
+    pub last_fact_digest: String,
+    pub last_at_ms: TimestampMs,
+}
+
+impl TrailHeadMeta {
+    pub fn from_boundary(first: &StoredEntry, last: &StoredEntry) -> Result<Self, StoreError> {
+        let last_seq = last
+            .seq
+            .and_then(Seq::new)
+            .ok_or_else(|| StoreError::Constraint {
+                message: format!("invalid seq {:?}", last.seq),
+            })?;
+        Ok(Self {
+            first_fact_digest: first.row_digest(),
+            last_seq,
+            last_fact_digest: last.row_digest(),
+            last_at_ms: TimestampMs::new(last.at_ms),
+        })
+    }
+}
+
 pub trait TrailStore {
     fn put_spec_artifact(
         &mut self,
@@ -386,4 +431,6 @@ pub trait TrailStore {
     fn append_batch(&mut self, entries: &[Entry]) -> Result<Vec<Seq>, StoreError>;
     fn read_all(&self) -> Result<Vec<StoredEntry>, StoreError>;
     fn read_since(&self, after: Seq) -> Result<Vec<StoredEntry>, StoreError>;
+    fn head_meta(&self) -> Result<Option<TrailHeadMeta>, StoreError>;
+    fn fact_digest_at(&self, seq: Seq) -> Result<Option<String>, StoreError>;
 }

@@ -15,6 +15,6 @@ pub use self::lib::{
     replay_view_from_store_with, seat_is_actionable,
 };
 pub use self::lib::{
-    ActiveProjectionHead, ActiveProjectionInputs, CaseGateContext, ProjectionHead, SeatProjection,
-    WorldReducer,
+    ActiveProjectionHead, ActiveProjectionInputs, CHECKPOINT_FORMAT_VERSION, CaseGateContext,
+    EngineCheckpoint, ProjectionHead, SeatProjection, WorldReducer,
 };

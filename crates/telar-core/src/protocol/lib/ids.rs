@@ -1,7 +1,7 @@
 use super::jcs::{ExactJson, JsonInteger, sha256_hex};
 use core::fmt;
 use core::num::NonZeroU32;
-use serde::{Deserialize, Deserializer, de::Error as _};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -127,7 +127,7 @@ fn is_sha256_hex(value: &str) -> bool {
 
 macro_rules! branded_id {
     ($name:ident, $check:path, $reason:literal) => {
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
         pub struct $name(String);
 
         impl $name {
@@ -164,7 +164,7 @@ macro_rules! branded_id {
 
 macro_rules! branded_hash {
     ($name:ident) => {
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
         pub struct $name(String);
 
         impl $name {
@@ -185,6 +185,12 @@ macro_rules! branded_hash {
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str(&self.0)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                Self::new(String::deserialize(deserializer)?).map_err(D::Error::custom)
             }
         }
     };
@@ -219,7 +225,7 @@ impl FactId {
         Self(format!("f-{counter:06}"))
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Attempt(NonZeroU32);
 
 impl Attempt {
@@ -288,7 +294,7 @@ branded_id!(ClassName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(BoundName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 branded_id!(SlotName, is_identifier, "must match ^[a-z][a-z0-9-]*$");
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct SlotLimit(JsonInteger);
 
 impl SlotLimit {
@@ -315,6 +321,13 @@ impl SlotLimit {
     #[must_use]
     pub const fn get(self) -> u64 {
         self.0.as_i64().unsigned_abs()
+    }
+}
+
+impl<'de> Deserialize<'de> for SlotLimit {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::from_json_integer(JsonInteger::deserialize(deserializer)?)
+            .ok_or_else(|| D::Error::custom("slot limit must be positive"))
     }
 }
 

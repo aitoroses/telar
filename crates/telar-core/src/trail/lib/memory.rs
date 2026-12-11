@@ -1,5 +1,6 @@
 use super::{
-    Entry, Seq, StoreError, StoredEntry, StoredRulesArtifact, StoredSpecArtifact, TrailStore,
+    Entry, Seq, StoreError, StoredEntry, StoredRulesArtifact, StoredSpecArtifact, TrailHeadMeta,
+    TrailStore,
 };
 use crate::protocol::{CasesHash, RulesSpec, sha256_hex};
 use crate::world::TimestampMs;
@@ -129,5 +130,24 @@ impl TrailStore for MemoryTrailStore {
             .iter()
             .filter(|e| e.seq.is_some_and(|s| s > after));
         Ok(later.cloned().collect())
+    }
+
+    fn head_meta(&self) -> Result<Option<TrailHeadMeta>, StoreError> {
+        let by_seq = || self.entries.iter().filter_map(|e| e.seq.map(|s| (s, e)));
+        let (Some((_, first)), Some((_, last))) = (
+            by_seq().min_by_key(|(s, _)| *s),
+            by_seq().max_by_key(|(s, _)| *s),
+        ) else {
+            return Ok(None);
+        };
+        TrailHeadMeta::from_boundary(first, last).map(Some)
+    }
+
+    fn fact_digest_at(&self, seq: Seq) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .entries
+            .iter()
+            .find(|e| e.seq == Some(seq.as_u64()))
+            .map(StoredEntry::row_digest))
     }
 }

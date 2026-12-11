@@ -334,8 +334,7 @@ fn compute_stuck<E: Write>(
     if mode == StuckLoad::FaultsOnly && faults.is_empty() {
         return None;
     }
-    let path = home.trail_path_str().ok()?;
-    let opened = open_trail_from(&path, TrailMode::Inspect, InstallationSource::None).ok()?;
+    let opened = open_trail_from(home, TrailMode::Inspect, InstallationSource::None).ok()?;
     let stuck = stuck_cases(&opened.engine, &faults);
     let mut ids = BTreeSet::new();
     let mut gate_broken = BTreeSet::new();

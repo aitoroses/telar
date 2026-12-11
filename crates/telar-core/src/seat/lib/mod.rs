@@ -5,6 +5,7 @@ use crate::protocol::{
 pub use crate::protocol::{ViewKind, ViewPolicy};
 use core::fmt;
 use core::ops::Deref;
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
@@ -27,13 +28,13 @@ pub enum SeatError {
 pub type SeatLabels = BTreeMap<LabelKey, LabelValue>;
 pub type SeatHolder = BTreeMap<NonEmptyString, NonEmptyString>;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SeatIdentity {
     pub env: NonEmptyString,
     pub value: NonEmptyString,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct SeatId(String);
 
 impl SeatId {
@@ -60,7 +61,13 @@ impl fmt::Display for SeatId {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl<'de> Deserialize<'de> for SeatId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::new(String::deserialize(deserializer)?).map_err(D::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SeatKey {
     Case {
         case_id: CaseId,
@@ -152,13 +159,13 @@ impl ValidatedSeatKey {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SeatPhase {
     Active,
     Closed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeatRecord {
     id: SeatId,
     role: RoleName,

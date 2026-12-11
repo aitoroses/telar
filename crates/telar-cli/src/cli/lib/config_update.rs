@@ -268,9 +268,8 @@ fn update_with_trail(
         admitted.module.clone(),
         admitted.transport,
     )?;
-    let trail = home.trail_path_str()?;
     let host = Rc::new(RefCell::new(PluginHost::new(Some(&plugins))));
-    let mut opened = open_trail_with(&trail, TrailMode::ReadWrite, host, Some(&admitted.spec))
+    let mut opened = open_trail_with(home, TrailMode::ReadWrite, host, Some(&admitted.spec))
         .map_err(trail_open_failure)?;
     let outcome = apply_update_on_trail(
         &mut opened,

@@ -79,10 +79,9 @@ fn end_every_seat<O: Write, E: Write>(
     streams: &mut Streams<'_, O, E>,
 ) -> Result<(), String> {
     let loaded = load_host_state(config_dir)?;
-    let trail = home.trail_path_str()?;
     let plugins = Rc::new(RefCell::new(PluginHost::new(Some(&loaded.plugins))));
     let mut opened = open_trail_with(
-        &trail,
+        home,
         TrailMode::ReadWrite,
         plugins,
         Some(&loaded.config.spec),

@@ -126,9 +126,15 @@ pub(super) fn apply_synced_state<S: TrailStore, C: Clock>(
     for entry in &entries {
         engine.seen_batches.insert(entry.batch_id().clone());
     }
-    if let Some(last) = entries.last().and_then(Entry::seq) {
-        engine.last_seq = engine.last_seq.max(last.as_u64());
+    if let Some(last) = entries.last() {
+        if let Some(seq) = last.seq() {
+            engine.last_seq = engine.last_seq.max(seq.as_u64());
+        }
+        engine.last_at = Some(last.at());
     }
+    engine.facts_replayed = engine
+        .facts_replayed
+        .saturating_add(u64::try_from(entries.len()).unwrap_or(u64::MAX));
 }
 
 pub(super) type InitialAdoption = (RosterHash, BTreeMap<SlotName, SlotLimit>, RulesSpec);
@@ -291,6 +297,7 @@ pub(super) fn append_adoption<S: TrailStore, C: Clock>(
         engine.next_fact = engine.next_fact.saturating_add(1);
     }
     engine.last_seq = engine.last_seq.max(last.as_u64());
+    engine.last_at = Some(at);
     engine.seen_batches.insert(batch);
     Ok(entries
         .into_iter()

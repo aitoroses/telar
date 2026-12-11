@@ -14,7 +14,7 @@ mod work;
 pub use self::acks::MissActionKind;
 pub use self::entry::{
     BatchId, Entry, Provenance, Seq, SpecArtifact, StoreError, StoredEntry, StoredProvenance,
-    StoredSpecArtifact, TrailError, TrailStore,
+    StoredSpecArtifact, TrailError, TrailHeadMeta, TrailStore,
 };
 pub use self::evidence::{CanonicalUtc, Evidence, EvidenceRef, ReadingsScope, WorkEvidence};
 pub use self::extension::{

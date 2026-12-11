@@ -5,7 +5,7 @@ use super::seat_identity::{resolve_manual_seat_for_answer, resolve_seat_context}
 use super::{Streams, default_evaluators, default_validators, grant_for_path};
 use core::slice;
 use serde_json::{Map, Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{self, Read, Write};
 use std::rc::Rc;
 use telar_core::case::{
@@ -64,6 +64,9 @@ fn mode_send_gate(
 pub(super) struct OpenedTrail {
     pub engine: Engine<SqliteTrailStore, ManualClock>,
     pub plugins: Rc<RefCell<PluginHost>>,
+    pub facts_replayed: u64,
+    pub checkpoint_home: Option<InstallationHome>,
+    pub persisted_checkpoint_seq: Cell<Option<u64>>,
 }
 
 impl OpenedTrail {
@@ -76,7 +79,24 @@ impl OpenedTrail {
             .store()
             .handle()
             .commit_write()
-            .map_err(|err| format!("TRAIL_ERROR: {err}"))
+            .map_err(|err| format!("TRAIL_ERROR: {err}"))?;
+        self.persist_checkpoint_if_needed();
+        Ok(())
+    }
+
+    fn persist_checkpoint_if_needed(&self) {
+        let Some(home) = &self.checkpoint_home else {
+            return;
+        };
+        let head_seq = self.engine.last_seq();
+        if head_seq == 0 || self.persisted_checkpoint_seq.get() == Some(head_seq) {
+            return;
+        }
+        if let Ok(Some(checkpoint)) = self.engine.export_checkpoint()
+            && home.write_engine_checkpoint(&checkpoint).is_ok()
+        {
+            self.persisted_checkpoint_seq.set(Some(head_seq));
+        }
     }
 
     pub(super) fn sync_from_store(&mut self, known_specs: &[CasesSpec]) -> Result<(), String> {
@@ -87,6 +107,7 @@ impl OpenedTrail {
                 build_send_gate(hook, &plugins)
             })
             .map_err(|err| open_engine_err(&err))?;
+        self.facts_replayed = self.engine.facts_replayed();
         if let Some(last_at) = latest {
             let next = live_clock(Some(last_at.as_i64()))?.now_utc_ms();
             let current = self.engine.clock_mut().now_utc_ms();
@@ -152,12 +173,11 @@ pub(super) fn open_home_trail(
             "Run `telar host --once` in the configuration's directory, or set TELAR_SEAT=<instance>/<seat>.",
         )));
     }
-    let trail = home.trail_path_str()?;
     let config_dir = home.read_config_dir()?;
     let source = config_dir
         .as_deref()
         .map_or(InstallationSource::None, InstallationSource::Dir);
-    open_trail_from(&trail, mode, source)
+    open_trail_from(home, mode, source)
 }
 
 pub(super) fn open_seat_trail(
@@ -176,29 +196,89 @@ pub(super) fn open_seat_trail(
             "Use the TELAR_SEAT the host gave this seat, or run `telar host` once in the configuration's directory to create the installation's home.",
         )));
     }
-    let trail = home.trail_path_str()?;
     let config_dir = home.read_config_dir()?;
     let source = config_dir
         .as_deref()
         .map_or(InstallationSource::None, InstallationSource::Dir);
-    open_trail_from(&trail, mode, source)
+    open_trail_from(home, mode, source)
 }
 
 pub(super) fn open_trail_from(
-    trail_path: &str,
+    home: &InstallationHome,
     mode: TrailMode,
     source: InstallationSource<'_>,
 ) -> Result<OpenedTrail, String> {
     let plugins = plugin_host_from(source)?;
-    open_trail_with(trail_path, mode, plugins, None)
+    open_trail_with(home, mode, plugins, None)
 }
 
 pub(super) fn open_trail_with(
-    trail_path: &str,
+    home: &InstallationHome,
     mode: TrailMode,
     plugins: Rc<RefCell<PluginHost>>,
     live: Option<&InstallationSpec>,
 ) -> Result<OpenedTrail, String> {
+    let checkpoint_home = matches!(mode, TrailMode::ReadWrite).then(|| home.clone());
+    let (engine, persisted_checkpoint_seq) =
+        open_engine_with_checkpoint(home, mode, &plugins, live)?;
+    let engine =
+        engine.with_role_bindings(live.map_or_default(|spec| spec.roster().bindings.clone()));
+    let facts_replayed = engine.facts_replayed();
+    Ok(OpenedTrail {
+        engine,
+        plugins,
+        facts_replayed,
+        checkpoint_home,
+        persisted_checkpoint_seq: Cell::new(persisted_checkpoint_seq),
+    })
+}
+
+type OpenedEngine = (Engine<SqliteTrailStore, ManualClock>, Option<u64>);
+
+fn open_engine_with_checkpoint(
+    home: &InstallationHome,
+    mode: TrailMode,
+    plugins: &Rc<RefCell<PluginHost>>,
+    live: Option<&InstallationSpec>,
+) -> Result<OpenedEngine, String> {
+    let trail_path = home.trail_path_str()?;
+    let open_store = || open_trail_store(&trail_path, mode, live);
+    let evaluators = || Box::new(RunEvaluators::new(default_evaluators(), Rc::clone(plugins)));
+    let gate = |hook: Option<&NamespacedName>| mode_send_gate(mode, hook, plugins);
+    if let Some(ckpt) = home.read_engine_checkpoint() {
+        let (store, clock, known) = open_store()?;
+        let opened = Engine::open_from_checkpoint(
+            store,
+            clock,
+            default_validators(),
+            (known, &ckpt),
+            (evaluators(), gate),
+        );
+        match opened {
+            Ok((engine, _)) => return Ok((engine, Some(ckpt.last_seq()))),
+            Err(EngineError::CheckpointInvalid { .. } | EngineError::Replay(_)) => {}
+            Err(err) => return Err(open_engine_err(&err)),
+        }
+    }
+    let (store, clock, known) = open_store()?;
+    let engine = Engine::open_existing_with_specs(
+        store,
+        clock,
+        default_validators(),
+        known,
+        (evaluators(), gate),
+    )
+    .map_err(|err| open_engine_err(&err))?;
+    Ok((engine, None))
+}
+
+type TrailStoreParts<'a> = (SqliteTrailStore, ManualClock, &'a [CasesSpec]);
+
+fn open_trail_store<'a>(
+    trail_path: &str,
+    mode: TrailMode,
+    live: Option<&'a InstallationSpec>,
+) -> Result<TrailStoreParts<'a>, String> {
     let (files, rel) = grant_for_path(trail_path)?;
     let db = match mode {
         TrailMode::ReadOnly | TrailMode::Inspect => files.open_existing_sqlite(&rel),
@@ -210,33 +290,20 @@ pub(super) fn open_trail_with(
     }
     let store =
         SqliteTrailStore::open_existing_granted(db).map_err(|err| format!("TRAIL_ERROR: {err}"))?;
-    let stored_specs = store
-        .read_spec_artifacts()
-        .map_err(|err| format!("TRAIL_ERROR: {err}"))?;
-    let fallback = if stored_specs.is_empty() {
+    let known = if store
+        .has_spec_artifacts()
+        .map_err(|err| format!("TRAIL_ERROR: {err}"))?
+    {
         live.map_or_default(|spec| slice::from_ref(spec.cases()))
     } else {
         &[]
     };
     let last_at_ms = store
-        .read_all()
+        .head_meta()
         .map_err(|err| format!("TRAIL_ERROR: {err}"))?
-        .last()
-        .map(|e| e.at_ms);
+        .map(|meta| meta.last_at_ms.as_i64());
     let clock = live_clock(last_at_ms)?;
-    let evaluators = RunEvaluators::new(default_evaluators(), Rc::clone(&plugins));
-    let engine = Engine::open_existing_with_specs(
-        store,
-        clock,
-        default_validators(),
-        fallback,
-        (Box::new(evaluators), |hook: Option<&NamespacedName>| {
-            mode_send_gate(mode, hook, &plugins)
-        }),
-    )
-    .map_err(|err| open_engine_err(&err))?
-    .with_role_bindings(live.map_or_default(|spec| spec.roster().bindings.clone()));
-    Ok(OpenedTrail { engine, plugins })
+    Ok((store, clock, known))
 }
 
 fn open_engine_err(err: &EngineError) -> String {

@@ -7,5 +7,6 @@ pub use self::lib::{
     ExtensionOutcome, ExtensionOutput, ExtensionPoint, Fact, FactId, InputDigest, MemoryTrailStore,
     MessageDelivery, MessageOrigin, MissActionKind, OpenOrigin, Provenance, ReadingsScope, Seq,
     SourceEvent, SpecArtifact, StepIndex, StoreError, StoredEntry, StoredProvenance,
-    StoredSpecArtifact, TrailError, TrailStore, WaitClearCause, WaitTarget, Work, WorkEvidence,
+    StoredSpecArtifact, TrailError, TrailHeadMeta, TrailStore, WaitClearCause, WaitTarget, Work,
+    WorkEvidence,
 };

@@ -4,6 +4,7 @@ mod case_arg_value;
 mod case_moves;
 mod cases_ended;
 mod check_expect;
+mod checkpoint;
 mod child_completion_unread;
 mod children_ended_in;
 mod compile_fail;

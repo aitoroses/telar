@@ -3,6 +3,7 @@ use super::admission::{Admission, Candidate, admit_seated};
 use super::adoption::{AdoptionPlan, plan};
 use super::answer::AdmittedAnswer;
 use super::brief::{SeatBrief, compute_seat_brief};
+use super::checkpoint::{self, EngineCheckpoint};
 use super::computed::{BatchEvaluator, LiveEvaluator, Memo, Selector};
 use super::engine_commands;
 use super::engine_commit::{run_record_notice, run_send_message};
@@ -65,6 +66,8 @@ pub struct Engine<S: TrailStore, C: Clock> {
     pub(super) next_fact: u64,
     pub(super) next_hook_step: u64,
     pub(super) last_seq: u64,
+    pub(super) last_at: Option<TimestampMs>,
+    pub(super) facts_replayed: u64,
     pub(super) seen_batches: BTreeSet<BatchId>,
     pub(super) rehearsing: bool,
 }
@@ -121,6 +124,8 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             next_fact: 1,
             next_hook_step: 0,
             last_seq: 0,
+            last_at: None,
+            facts_replayed: 0,
             seen_batches: BTreeSet::new(),
             rehearsing: false,
         };
@@ -167,6 +172,8 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         let send_gate = pair_send_gate(&cases, gate)?;
         let counters = compute_next_counters(&entries);
         let last_seq = entries.last().and_then(Entry::seq).map_or(0, Seq::as_u64);
+        let last_at = entries.last().map(Entry::at);
+        let facts_replayed = u64::try_from(entries.len()).unwrap_or(u64::MAX);
         let seen_batches = entries.iter().map(|e| e.batch_id().clone()).collect();
         Ok(Self {
             cases,
@@ -183,9 +190,38 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             next_fact: counters.fact,
             next_hook_step: counters.hook_step,
             last_seq,
+            last_at,
+            facts_replayed,
             seen_batches,
             rehearsing: false,
         })
+    }
+
+    #[must_use]
+    pub const fn last_seq(&self) -> u64 {
+        self.last_seq
+    }
+
+    #[must_use]
+    pub const fn facts_replayed(&self) -> u64 {
+        self.facts_replayed
+    }
+
+    pub fn export_checkpoint(&self) -> Result<Option<EngineCheckpoint>, EngineError> {
+        checkpoint::export_checkpoint(self)
+    }
+
+    pub fn open_from_checkpoint(
+        store: S,
+        clock: C,
+        validators: ValidatorRegistry,
+        (known_specs, checkpoint): (&[CasesSpec], &EngineCheckpoint),
+        seams: (
+            Box<dyn CheckEvaluator>,
+            impl FnOnce(Option<&NamespacedName>) -> Result<Option<Box<dyn SendGate>>, GateError>,
+        ),
+    ) -> Result<(Self, u64), EngineError> {
+        checkpoint::open_from_checkpoint(store, clock, validators, (known_specs, checkpoint), seams)
     }
 
     pub fn sync_from_store(
@@ -918,6 +954,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         let seqs = self.store.append_batch(&staged.entries)?;
         if let Some(last) = seqs.last() {
             self.last_seq = self.last_seq.max(last.as_u64());
+            self.last_at = Some(staged.at);
         }
         self.seen_batches.insert(staged.batch_id);
         let committed = staged
@@ -961,6 +998,8 @@ impl<C: Clock> Engine<MemoryTrailStore, C> {
             next_fact: self.next_fact,
             next_hook_step: self.next_hook_step,
             last_seq: self.last_seq,
+            last_at: self.last_at,
+            facts_replayed: 0,
             seen_batches: self.seen_batches.clone(),
             rehearsing: false,
         };

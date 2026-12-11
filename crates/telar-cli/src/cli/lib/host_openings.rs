@@ -1,7 +1,7 @@
 use super::draft::OpenedTrail;
 use std::collections::BTreeSet;
 use telar_core::protocol::{DataMap, NonEmptyString, ProtocolName};
-use telar_core::trail::{Fact, TrailStore};
+use telar_core::trail::Fact;
 use telar_scenario::loader::{LiveInput, ScenarioInput};
 use telar_scenario::runner::{LiveOutcome, apply_live_input};
 
@@ -9,6 +9,9 @@ pub(super) fn open_initial_cases(
     opened: &mut OpenedTrail,
     initial_cases: &[LiveInput],
 ) -> Result<BTreeSet<usize>, String> {
+    if initial_cases.is_empty() {
+        return Ok(BTreeSet::new());
+    }
     let roots = opened_roots(opened)?;
     let mut applied = BTreeSet::new();
     for (idx, input) in initial_cases.iter().enumerate() {
@@ -66,7 +69,7 @@ fn opened_roots(opened: &OpenedTrail) -> Result<Vec<OpenedRoot>, String> {
     let stored = opened
         .engine
         .store()
-        .read_all()
+        .read_root_openings()
         .map_err(|err| format!("TRAIL_ERROR: {err}"))?;
     Ok(stored
         .into_iter()

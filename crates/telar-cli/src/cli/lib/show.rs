@@ -501,10 +501,7 @@ fn attach_show_unobservable_reasons(
     if unobs.is_empty() {
         return;
     }
-    let Ok(path) = home.trail_path_str() else {
-        return;
-    };
-    let Ok(opened) = open_trail_from(&path, TrailMode::Inspect, InstallationSource::None) else {
+    let Ok(opened) = open_trail_from(home, TrailMode::Inspect, InstallationSource::None) else {
         return;
     };
     let is_all = opened
@@ -981,10 +978,7 @@ pub(super) fn home_gate_state(home: &InstallationHome, detail: StuckDetail) -> H
     let Ok(true) = home.probe_trail() else {
         return empty;
     };
-    let Ok(path) = home.trail_path_str() else {
-        return empty;
-    };
-    let Ok(opened) = open_trail_from(&path, TrailMode::Inspect, InstallationSource::None) else {
+    let Ok(opened) = open_trail_from(home, TrailMode::Inspect, InstallationSource::None) else {
         return empty;
     };
     let faults = home.read_gate_faults(&mut io::sink());

@@ -8,9 +8,10 @@ use crate::trail::{Attempt, ExtensionObservation, ExtensionPoint, Fact, InputDig
 use crate::world::{
     CaseSummary, SeatSummary, SendInput, SendOrigin, SendSubject, SendVerdict, TimestampMs,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AckStatus {
     None,
     Open,
@@ -32,7 +33,7 @@ impl AckStatus {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(in crate::case) struct RecordedMessage {
     pub fact_id: FactId,
     pub to_role: RoleName,
