@@ -4,228 +4,658 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 dir="${1:-$repo_root/.github/workflows}"
 config="${2:-$repo_root/release-please-config.json}"
-main_by_sha="github.ref == 'refs/heads/main' && github.sha"
-failed=0
-fail() {
-  echo "$1: $2" >&2
-  failed=1
-}
 
-check_triggers() {
-  local file="$1" name="$2" triggers
-  triggers="$(yq -r '.on | ((select(tag == "!!map") | keys | .[]), (select(tag == "!!seq") | .[]), select(tag == "!!str"))' "$file")"
-  if grep -qx push <<<"$triggers" &&
-    [ "$(yq -o=json -I=0 '.on.push // {} | with_entries(select(.key != "paths" and .key != "paths-ignore"))' "$file" 2>/dev/null)" != '{"branches":["main"]}' ]; then
-    fail "$name" "push triggers only on main (on.push.branches: [main]); a branch is checked by its pull_request run"
-  fi
-  grep -qxE 'push|pull_request' <<<"$triggers" || return 0
-  local group cancel
-  group="$(yq -r '.concurrency | (select(tag == "!!map") | .group // ""), (select(tag == "!!str"))' "$file")"
-  cancel="$(yq -r '.concurrency | select(tag == "!!map") | .["cancel-in-progress"] // ""' "$file")"
-  if [ -z "$group" ]; then
-    fail "$name" "add concurrency, so a superseded branch run is cancelled"
-  elif [ "$cancel" = true ] && [[ "$group" != *"$main_by_sha"* ]]; then
-    fail "$name" "concurrency cancels main runs: key main by commit, group: ci-\${{ $main_by_sha || github.ref }}"
-  fi
-}
+shopt -s nullglob
+wf_files=("$dir"/*.yml "$dir"/*.yaml)
+shopt -u nullglob
 
-every_pull_request() {
-  [ "$(yq '.on | (tag == "!!map" and has("pull_request") and ((.pull_request // {}) | (has("paths") or has("paths-ignore") or has("branches") or has("branches-ignore")) | not)) or (tag == "!!seq" and any_c(. == "pull_request")) or (tag == "!!str" and . == "pull_request")' "$1")" = true ]
-}
-
-check_jobs() {
-  local file="$1" name="$2" job timeout step_name step_timeout
-  while IFS=$'\t' read -r job timeout; do
-    if ! [[ "$timeout" =~ ^[0-9]+$ ]]; then
-      fail "$name" "job $job: set timeout-minutes, so a hung job cannot run for hours (now: $timeout)"
-    elif every_pull_request "$file" && [ "$timeout" -gt 10 ]; then
-      fail "$name" "job $job: runs on every pull request, so set timeout-minutes to at most 10 (now: $timeout)"
-    fi
-  done < <(yq -r '.jobs | to_entries[] | select(.value | has("uses") | not) | [.key, (.value["timeout-minutes"] // "none")] | @tsv' "$file")
-  if every_pull_request "$file"; then
-    while IFS=$'\t' read -r job timeout step_name step_timeout; do
-      if ! [[ "$timeout" =~ ^[0-9]+$ ]]; then
-        continue
-      fi
-      if ! [[ "$step_timeout" =~ ^[0-9]+$ ]] || [ "$step_timeout" -lt 1 ] || [ "$step_timeout" -ge "$timeout" ]; then
-        fail "$name" "job $job: step '$step_name' runs a per-PR compat/integration check, so set step timeout-minutes strictly below job timeout-minutes $timeout (now: $step_timeout)"
-      fi
-    done < <(yq -o=json -I=0 '.' "$file" | jq -r '.jobs | to_entries[] | select(.value | has("uses") | not) | select(((.key | test("compat|integration|check-guild"; "i")) or ((.value.name // "") | test("compat|integration|check-guild"; "i")) or ([.value.steps[]? | select((.id == "compat") or ((.run // "") | test("check-installation-compat\\.sh")))] | length > 0))) | .key as $job | (.value["timeout-minutes"] // "none") as $jt | [.value.steps[]? | select((.run // "") != "")] as $runs | if ($runs | length) > 0 then $runs[] | [$job, ($jt | tostring), (.name // .id // "unnamed"), ((.["timeout-minutes"] // "none") | tostring)] else [$job, ($jt | tostring), "<no timed execution step>", "none"] end | @tsv')
-  fi
-  while IFS=$'\t' read -r job; do
-    fail "$name" "job $job: give jdx/mise-action install_args with only the tools its recipe uses"
-  done < <(yq -r '.jobs | to_entries[] | select([.value.steps[]? | select((.uses // "") | test("^jdx/mise-action@")) | select((.with.install_args // "") == "")] | length > 0) | .key' "$file")
-}
-
-check_docs_skip() {
-  local file="$1" name="$2" job
-  while IFS= read -r job; do
-    fail "$name" "job $job: builds Rust, so add a step id: affected and a step named 'docs only', so a docs-only change skips it"
-  done < <(yq -r '.jobs | to_entries[] | select([.value.steps[]? | select(((.uses // "") | test("^dtolnay/rust-toolchain@")) or ((.run // "") | test("\\b(cargo|rustup)\\b")))] | length > 0) | select(([.value.steps[]? | select(.id == "affected")] | length == 0) or ([.value.steps[]? | select(.name == "docs only")] | length == 0)) | .key' "$file")
-}
-
-shared="the shared release workflow aitoroses/telar/.github/workflows/release-pr.yml (./.github/workflows/release-pr.yml in telar)"
-release_group='release-${{ github.ref }}'
-release_pr_steps=()
-release_callers=()
-pr_openers=()
-merge_step_if="github.event_name == 'push' || github.event_name == 'schedule'"
-release_pr_if="\${{ !steps.pending.outputs.commit && (steps.gate.outputs.go == 'true' || github.event_name == 'schedule') }}"
-
-group_of() {
-  yq -r '.concurrency | (select(tag == "!!map") | .group // ""), (select(tag == "!!str"))' "$1"
-}
-
-check_release_group() {
-  local file="$1" name="$2" group
-  group="$(group_of "$file")"
-  if [ "$group" != "$release_group" ]; then
-    fail "$name" "release-please opens release PRs, so serialize every run on main that can open or merge one: concurrency.group: release-\${{ github.ref }} exactly (now: $group)"
-  fi
-}
-
-check_release_step() {
-  local file="$1" name="$2" cond keys key
-  while IFS=$'\t' read -r cond keys; do
-    release_pr_steps+=("$name")
-    if [ "$(yq '.on | (tag == "!!map" and has("workflow_call"))' "$file")" != true ]; then
-      check_release_group "$file" "$name"
-    fi
-    if [ "$cond" != "$release_pr_if" ]; then
-      fail "$name" "release-please must not open a release PR while a merged one is untagged: its if is exactly $release_pr_if (now: $cond)"
-    fi
-    for key in target-branch config-file manifest-file release-as; do
-      if grep -qxF "$key" <<<"${keys//,/$'\n'}"; then
-        fail "$name" "drop $key from the release-please step that opens release PRs, so it uses the one canonical branch and the manifest's version"
-      fi
-    done
-  done < <(yq -o=json -I=0 '[.jobs[].steps[]?]' "$file" | jq -r '.[] | select((.uses // "") | startswith("googleapis/release-please-action@")) | select((.with // {})["skip-github-pull-request"] | tostring != "true") | [(.if // ""), ((.with // {}) | keys | join(","))] | @tsv')
-}
-
-check_shared_release() {
-  local file="$1" name="$2" json found
-  json="$(yq -o=json -I=0 '.' "$file")"
-  if [ "${name##*/}" != release-pr.yml ] &&
-    jq -e '[.jobs[].steps[]? | select((.uses // "") | startswith("googleapis/release-please-action@"))] | length > 0' <<<"$json" >/dev/null; then
-    fail "$name" "runs release-please itself; releases go through $shared, called from release.yml"
-  fi
-  if jq -e '[.jobs[] | select((.uses // "") | test("(^|/)\\.github/workflows/release-pr\\.yml(@|$)"))] | length > 0' <<<"$json" >/dev/null; then
-    release_callers+=("$name")
-    check_release_group "$file" "$name"
-  fi
-  if jq -e '[.jobs[].steps[]? | select((.run // "") | test("gh pr create"))] | length > 0' <<<"$json" >/dev/null; then
-    pr_openers+=("$name")
-  fi
-  if jq -e '[.jobs[].steps[]? | select((.uses // "") | test("create-github-app-token"))] | length > 0' <<<"$json" >/dev/null; then
-    fail "$name" "uses a GitHub App token; workflows use only GITHUB_TOKEN, as $shared does"
-  fi
-  found="$(grep -oE 'secrets(\.[A-Za-z_][A-Za-z0-9_-]*|\[)' "$file" | grep -vx 'secrets\.GITHUB_TOKEN' | sort -u | paste -sd, - || true)"
-  if [ -n "$found" ] || jq -e '[.jobs[] | select(has("secrets"))] | length > 0' <<<"$json" >/dev/null; then
-    fail "$name" "reads a secret other than GITHUB_TOKEN (${found:-secrets:}); workflows use only GITHUB_TOKEN, as $shared does"
-  fi
-  while IFS= read -r found; do
-    fail "$name" "step '$found' opens a PR, so push it to a branch under auto/ and dispatch gh workflow run ci.yml on it; $shared merges it on that green run"
-  done < <(jq -r '.jobs[].steps[]? | select((.run // "") | test("gh pr create")) | select(((.run | test("auto/")) and (.run | test("gh workflow run ci\\.yml"))) | not) | .name // .id // "unnamed"' <<<"$json")
-  if [ "${name##*/}" = release-pr.yml ] || [ "${name##*/}" = release.yml ]; then
-    while IFS= read -r found; do
-      fail "$name" "step '$found' uses Search-backed gh pr list (--state merged or --label); query strongly-consistent REST repos/\$GITHUB_REPOSITORY/pulls instead (as $shared does)"
-    done < <(jq -r '.jobs[].steps[]? | select(((.run // "") | gsub("\\\\\\n"; " ")) | test("gh[[:space:]]+pr[[:space:]]+(list|ls)[^\\n;]*[[:space:]](((--state|-s)(=|[[:space:]]+)['\''\"]?merged\\b)|((--label|-l)(=|[[:space:]]+)))")) | .name // .id // "unnamed"' <<<"$json")
-  fi
-}
-
-check_workflow_prs() {
-  local ci="$dir/ci.yml" shared_file="$dir/release-pr.yml" release_file="$dir/release.yml" wf
-  if [ -e "$shared_file" ] && ! yq -o=json -I=0 '.' "$shared_file" |
-    jq -e --arg cond "$merge_step_if" '[.jobs[] | select(has("if") | not) | .steps[]? | select(.name == "Merge green workflow-opened PRs" and .if == $cond) | (.run // "") | select(test("gh pr merge") and test("auto/") and test("--event workflow_dispatch") and test("gh workflow run ci\\.yml --repo \"\\$GITHUB_REPOSITORY\" --ref main"))] | length == 1' >/dev/null; then
-    fail "${shared_file#"$repo_root"/}" "keep one step 'Merge green workflow-opened PRs', in a job with no if, with its if exactly $merge_step_if, that merges auto/ PRs on a green workflow_dispatch ci.yml run of their head and then dispatches ci.yml on main; workflow-opened PRs have no other merge path"
-  fi
-  if [ -e "$shared_file" ] && ! yq -o=json -I=0 '.' "$shared_file" |
-    jq -e '.on.workflow_call.inputs.major_compat.type == "boolean" and .on.workflow_call.inputs.major_compat.default == true and .on.workflow_call.inputs.major_compat_sha.type == "string" and ([.jobs[].steps[]? | select(.id == "merge") | select((.env.MAJOR_COMPAT // "") == "${{ inputs.major_compat }}" and (.env.MAJOR_COMPAT_SHA // "") == "${{ inputs.major_compat_sha }}") | (.run // "") | select(test("\\.release-please-manifest\\.json") and test("MAJOR_COMPAT") and test("MAJOR_COMPAT_SHA") and test("parents\\[0\\]\\.sha"))] | length == 1) and ([.jobs[].steps[]? | select(.id == "dispatch" or .id == "head") | select((.env.MAJOR_COMPAT // "") == "${{ inputs.major_compat }}" and (.env.MAJOR_COMPAT_SHA // "") == "${{ inputs.major_compat_sha }}") | (.run // "") | select(test("\\.release-please-manifest\\.json") and test("MAJOR_COMPAT") and test("MAJOR_COMPAT_SHA"))] | length == 2)' >/dev/null; then
-    fail "${shared_file#"$repo_root"/}" "guard major release PRs and cuts in steps.merge, steps.dispatch, and steps.head with workflow_call inputs major_compat (default true) and major_compat_sha, pinning MAJOR_COMPAT_SHA to the cut commit"
-  fi
-  if [ -e "$shared_file" ] && ! yq -o=json -I=0 '.' "$shared_file" |
-    jq -e '[.jobs[] | select((.permissions.statuses // "") == "write") | .steps[]? | select(.id == "merge") | select((.env.RUN_URL // "") != "") | (.run // "") | select(test("--json headRefOid,title") and test("repos/\\$GITHUB_REPOSITORY/statuses/\\$head") and test("context=\"?pr-title\"?") and test("state=success") and test("state=failure"))] | length == 1' >/dev/null; then
-    fail "${shared_file#"$repo_root"/}" "re-read headRefOid and title in steps.merge with statuses: write and post fail-closed pr-title commit status (state=success and state=failure) on head before merging"
-  fi
-  if [ -e "$shared_file" ] && [ -e "$release_file" ] && yq -o=json -I=0 '.' "$release_file" |
-    jq -e '[.jobs[] | select((.uses // "") | test("(^|/)\\.github/workflows/release-pr\\.yml(@|$)")) | select(((.with // {}) | (has("major_compat") and has("major_compat_sha") and (.major_compat | tostring | test("needs\\.check-guild\\.result == '\''success'\''")) and (.major_compat_sha | tostring | test("needs\\.check-guild\\.outputs\\.sha")))) | not)] | length > 0' >/dev/null; then
-    fail "${release_file#"$repo_root"/}" "pass major_compat (requiring needs.check-guild.result == 'success') and major_compat_sha to $shared so major releases pin the assessed commit"
-  fi
-  if [ -e "$shared_file" ] && [ -e "$release_file" ] && yq -o=json -I=0 '.' "$release_file" |
-    jq -e '[.jobs[] | select((.uses // "") | test("(^|/)\\.github/workflows/release-pr\\.yml(@|$)")) | select(((.if // "") | (test("always\\(\\)") and test("needs\\.check-guild\\.result != '\''cancelled'\''") and (test("needs\\.check-guild\\.result == '\''success'\''") | not))) | not)] | length > 0' >/dev/null; then
-    fail "${release_file#"$repo_root"/}" "keep jobs.release running when check-guild fails (always() and needs.check-guild.result != 'cancelled') so a failed compat check never stalls minor/patch or auto/ merges"
-  fi
-  if [ -e "$repo_root/scripts/check-installation-compat.sh" ] && [ -e "$shared_file" ]; then
-    if [ ! -e "$ci" ] || ! yq -o=json -I=0 '.' "$ci" |
-      jq -e '(.jobs["check-guild"] // null) as $job | $job != null and (($job.name // "check-guild") == "check-guild") and (($job | has("if")) | not) and (($job | has("continue-on-error")) | not) and ([$job.steps[]? | select(((.run // "") | test("scripts/check-installation-compat\\.sh")) and ((.run // "") | test("--github[[:space:]]+aitoroses/telar-guild")) and ((.if // "") == "steps.affected.outputs.code == '\''true'\''") and (has("continue-on-error") | not))] | length > 0)' >/dev/null; then
-      fail "${ci#"$repo_root"/}" "keep job check-guild in ci.yml named check-guild running scripts/check-installation-compat.sh against --github aitoroses/telar-guild with if steps.affected.outputs.code == 'true' and no continue-on-error"
-    fi
-    if [ -e "$ci" ] && ! yq -o=json -I=0 '.' "$ci" |
-      jq -e '(.jobs["check-guild"] // null) as $job | ((.permissions // {}) | has("statuses") | not) and $job != null and (($job.permissions.statuses // "") == "write") and ([.jobs | to_entries[] | select(.key != "check-guild" and ((.value.permissions // {}) | has("statuses")))] | length == 0) and ([$job.steps[]? | select(.id == "compat" and ((.run // "") | test("scripts/check-installation-compat\\.sh")))] | length == 1) and ([$job.steps[]? | select(((.if // "") | (test("always\\(\\)") and test("github\\.event_name == '\''workflow_dispatch'\''") and test("!cancelled\\(\\)"))) and (has("continue-on-error") | not) and ((.env.GH_TOKEN // "") == "${{ github.token }}") and ((.env.SHA // "") == "${{ github.sha }}") and ((.env.COMPAT // "") == "${{ steps.compat.outcome }}") and ((.run // "") | (test("repos/\\$GITHUB_REPOSITORY/statuses/\\$SHA") and test("context=\"?check-guild\"?") and test("state=failure"))))] | length == 1)' >/dev/null; then
-      fail "${ci#"$repo_root"/}" "give only job check-guild permissions.statuses: write and report fail-closed commit status context check-guild on workflow_dispatch"
-    fi
-    if ! yq -o=json -I=0 '.' "$shared_file" |
-      jq -e '[.jobs[].steps[]? | select(.id == "merge") | (.run // "") | select((test("gh run list[^\\n]*--workflow ci\\.yml[^\\n]*--event workflow_dispatch") or test("gh run list[^\\n]*--event workflow_dispatch[^\\n]*--workflow ci\\.yml")) and test("repos/\\$GITHUB_REPOSITORY/commits/\\$head/status") and test("context == \"check-guild\""))] | length == 1' >/dev/null; then
-      fail "${shared_file#"$repo_root"/}" "filter ci.yml runs in steps.merge with --event workflow_dispatch and require check-guild commit status on head before merging"
-    fi
-    for wf in "$dir"/*.yml "$dir"/*.yaml; do
-      [ -e "$wf" ] || continue
-      [ "$wf" = "$ci" ] && continue
-      if yq -o=json -I=0 '.' "$wf" |
-        jq -e '[.jobs | to_entries[] | select((.value.name // .key) == "check-guild")] | length > 0' >/dev/null; then
-        fail "${wf#"$repo_root"/}" "only ci.yml may publish check name check-guild; give this job a distinct name (such as release-check-guild)"
-      fi
-    done
-  fi
-  if [ "${#pr_openers[@]}" -gt 0 ] && [ "${#release_callers[@]}" -eq 0 ]; then
-    fail "${pr_openers[*]}" "opens a PR, but no workflow calls $shared, which merges it; call it from release.yml"
-  fi
-  if [ "${#pr_openers[@]}" -gt 0 ] || [ "${#release_callers[@]}" -gt 0 ]; then
-    if [ ! -e "$ci" ] || [ "$(yq '.on | (tag == "!!map" and has("workflow_dispatch")) or (tag == "!!seq" and any_c(. == "workflow_dispatch")) or (tag == "!!str" and . == "workflow_dispatch")' "$ci")" != true ]; then
-      fail "${ci#"$repo_root"/}" "add on.workflow_dispatch: workflow-opened PRs and main after their merge get CI only by gh workflow run ci.yml, which $shared and the PR opener run"
-    fi
-  fi
-  local callee="$shared_file" needed_perms missing_rows job missing
-  [ -e "$callee" ] || callee="$repo_root/.github/workflows/release-pr.yml"
-  if [ "${#release_callers[@]}" -gt 0 ] && [ -e "$callee" ]; then
-    needed_perms="$(yq -o=json -I=0 '.' "$callee" | jq -c 'def rank: if . == "write" then 2 elif . == "read" then 1 else 0 end; (.permissions // {}) as $top | reduce ([.jobs[] | (.permissions // $top) | select(type == "object") | to_entries[]] | .[]) as $e ({}; .[$e.key] = ([.[$e.key] // 0, ($e.value | rank)] | max)) | with_entries(select(.value > 0))')"
-    for wf in "${release_callers[@]}"; do
-      missing_rows="$(yq -o=json -I=0 '.' "$dir/${wf##*/}" | jq -r --argjson need "$needed_perms" 'def rank: if . == "write" then 2 elif . == "read" then 1 else 0 end; def perm_name: if . == 2 then "write" else "read" end; def grant($p; $k): if $p == "write-all" then 2 elif $p == "read-all" then 1 elif ($p | type) == "object" then (($p[$k] // "none") | rank) else 0 end; .permissions as $top | .jobs | to_entries[] | select((.value.uses // "") | test("(^|/)\\.github/workflows/release-pr\\.yml(@|$)")) | (.value.permissions // $top // {}) as $p | [($need | to_entries[]) | select(grant($p; .key) < .value) | "\(.key): \(.value | perm_name)"] as $miss | select(($miss | length) > 0) | [.key, ($miss | join(", "))] | @tsv')"
-      while IFS=$'\t' read -r job missing; do
-        [ -n "$job" ] || continue
-        fail "$wf" "job $job calls $shared without granting required permissions ($missing); reusable workflows cannot elevate caller permissions"
-      done <<<"$missing_rows"
-    done
-  fi
-}
-
-check_release_config() {
-  if [ "${#release_pr_steps[@]}" -gt 1 ]; then
-    fail "${release_pr_steps[*]}" "release-please opens release PRs in ${#release_pr_steps[@]} steps; keep one and give the others skip-github-pull-request: true"
-  fi
-  if ! jq -e '(.packages | keys) == ["."] and .packages["."]["package-name"] == "telar" and ([., .packages["."]] | all(has("component") or has("release-as") or has("separate-pull-requests") or has("group-pull-request-title-pattern") | not))' "$config" >/dev/null; then
-    fail "release-please-config.json" "keep one package \".\" named telar with no component, release-as, separate-pull-requests or group-pull-request-title-pattern, so release PRs use one branch and never force a version"
-  fi
-  if [ "$(jq '."bump-minor-pre-major"' "$config")" != true ]; then
-    fail "release-please-config.json" "set \"bump-minor-pre-major\": true, so a breaking commit on 0.x proposes a minor"
-  fi
-}
-
-for file in "$dir"/*.yml "$dir"/*.yaml; do
-  [ -e "$file" ] || continue
-  name="${file#"$repo_root"/}"
-  check_triggers "$file" "$name"
-  check_jobs "$file" "$name"
-  check_release_step "$file" "$name"
-  check_shared_release "$file" "$name"
-  if every_pull_request "$file"; then
-    check_docs_skip "$file" "$name"
-  fi
-done
-check_workflow_prs
-check_release_config
-
-if [ "$failed" -ne 0 ]; then
-  exit 1
+callee="$dir/release-pr.yml"
+if [ ! -e "$callee" ] && [ -e "$repo_root/.github/workflows/release-pr.yml" ]; then
+  callee="$repo_root/.github/workflows/release-pr.yml"
 fi
-echo "ci-lint: $(find "$dir" -maxdepth 1 -name '*.y*ml' | wc -l | tr -d ' ') workflows hold the CI shape"
+
+parse_files=("${wf_files[@]}")
+if [ -e "$callee" ]; then
+  found_callee=0
+  for f in "${wf_files[@]}"; do
+    if [ "$f" = "$callee" ]; then found_callee=1; break; fi
+  done
+  if [ "$found_callee" -eq 0 ]; then
+    parse_files+=("$callee")
+  fi
+fi
+
+if [ "${#parse_files[@]}" -gt 0 ]; then
+  wf_ndjson="$(yq -o=json -I=0 '{"file": filename, "doc": .}' "${parse_files[@]}")"
+else
+  wf_ndjson=""
+fi
+
+WF_NDJSON="$wf_ndjson" REPO_ROOT="$repo_root" WF_DIR="$dir" CONFIG_PATH="$config" CALLEE_PATH="$callee" node --input-type=module <<'NODE'
+import fs from "node:fs";
+import path from "node:path";
+
+const repoRoot = process.env.REPO_ROOT;
+const wfDir = process.env.WF_DIR;
+const configPath = process.env.CONFIG_PATH;
+const calleePath = process.env.CALLEE_PATH;
+const parsed = {};
+for (const line of (process.env.WF_NDJSON || "").split("\n")) {
+  const trimmed = line.trim();
+  if (!trimmed) continue;
+  const row = JSON.parse(trimmed);
+  parsed[row.file] = row.doc;
+}
+
+const mainBySha = "github.ref == 'refs/heads/main' && github.sha";
+const shared =
+  "the shared release workflow aitoroses/telar/.github/workflows/release-pr.yml (./.github/workflows/release-pr.yml in telar)";
+const releaseGroup = "release-${{ github.ref }}";
+const mergeStepIf = "github.event_name == 'push' || github.event_name == 'schedule'";
+const releasePrIf =
+  "${{ !steps.pending.outputs.commit && (steps.gate.outputs.go == 'true' || github.event_name == 'schedule') }}";
+
+let failed = 0;
+function fail(who, msg) {
+  process.stderr.write(`${who}: ${msg}\n`);
+  failed = 1;
+}
+
+function relName(file) {
+  const prefix = repoRoot.endsWith("/") ? repoRoot : `${repoRoot}/`;
+  return file.startsWith(prefix) ? file.slice(prefix.length) : file;
+}
+
+function isPlainObj(v) {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+function triggersOf(doc) {
+  const on = doc?.on;
+  if (typeof on === "string") return [on];
+  if (Array.isArray(on)) return on.map(String);
+  if (isPlainObj(on)) return Object.keys(on);
+  return [];
+}
+
+function everyPullRequest(doc) {
+  const on = doc?.on;
+  if (typeof on === "string") return on === "pull_request";
+  if (Array.isArray(on)) return on.includes("pull_request");
+  if (isPlainObj(on) && Object.prototype.hasOwnProperty.call(on, "pull_request")) {
+    const pr = on.pull_request;
+    if (!isPlainObj(pr)) return true;
+    return !["paths", "paths-ignore", "branches", "branches-ignore"].some((k) =>
+      Object.prototype.hasOwnProperty.call(pr, k),
+    );
+  }
+  return false;
+}
+
+function groupOf(doc) {
+  const c = doc?.concurrency;
+  if (typeof c === "string") return c;
+  if (isPlainObj(c) && typeof c.group === "string") return c.group;
+  return "";
+}
+
+function checkReleaseGroup(doc, name) {
+  const group = groupOf(doc);
+  if (group !== releaseGroup) {
+    fail(
+      name,
+      `release-please opens release PRs, so serialize every run on main that can open or merge one: concurrency.group: ${releaseGroup} exactly (now: ${group})`,
+    );
+  }
+}
+
+const wfFiles = Object.keys(parsed)
+  .filter((f) => path.dirname(f) === wfDir && /\.(yml|yaml)$/.test(f))
+  .sort();
+
+const releasePrSteps = [];
+const releaseCallers = [];
+const prOpeners = [];
+
+for (const file of wfFiles) {
+  const doc = parsed[file] || {};
+  const name = relName(file);
+  const raw = fs.readFileSync(file, "utf8");
+  const baseName = path.basename(name);
+  const triggers = triggersOf(doc);
+  const isEveryPr = everyPullRequest(doc);
+  const jobs = isPlainObj(doc.jobs) ? doc.jobs : {};
+
+  if (triggers.includes("push")) {
+    const pushObj = isPlainObj(doc.on?.push) ? doc.on.push : {};
+    const filtered = {};
+    for (const [k, v] of Object.entries(pushObj)) {
+      if (k !== "paths" && k !== "paths-ignore") filtered[k] = v;
+    }
+    if (JSON.stringify(filtered) !== '{"branches":["main"]}') {
+      fail(
+        name,
+        "push triggers only on main (on.push.branches: [main]); a branch is checked by its pull_request run",
+      );
+    }
+  }
+  if (triggers.includes("push") || triggers.includes("pull_request")) {
+    const group = groupOf(doc);
+    const cancel = isPlainObj(doc.concurrency) ? doc.concurrency["cancel-in-progress"] : undefined;
+    if (!group) {
+      fail(name, "add concurrency, so a superseded branch run is cancelled");
+    } else if (cancel === true && !group.includes(mainBySha)) {
+      fail(
+        name,
+        `concurrency cancels main runs: key main by commit, group: ci-\${{ ${mainBySha} || github.ref }}`,
+      );
+    }
+  }
+
+  for (const [jobKey, jobVal] of Object.entries(jobs)) {
+    if (!isPlainObj(jobVal)) continue;
+    const steps = Array.isArray(jobVal.steps) ? jobVal.steps : [];
+
+    if (!Object.prototype.hasOwnProperty.call(jobVal, "uses")) {
+      const jt = jobVal["timeout-minutes"];
+      const jtValid = typeof jt === "number" && Number.isInteger(jt) && jt >= 0;
+      if (!jtValid) {
+        fail(
+          name,
+          `job ${jobKey}: set timeout-minutes, so a hung job cannot run for hours (now: ${jt ?? "none"})`,
+        );
+      } else if (isEveryPr && jt > 10) {
+        fail(
+          name,
+          `job ${jobKey}: runs on every pull request, so set timeout-minutes to at most 10 (now: ${jt})`,
+        );
+      }
+
+      if (isEveryPr && jtValid) {
+        const isCompatJob =
+          /compat|integration|check-guild/i.test(jobKey) ||
+          /compat|integration|check-guild/i.test(String(jobVal.name ?? "")) ||
+          steps.some(
+            (s) =>
+              isPlainObj(s) &&
+              (s.id === "compat" || /check-installation-compat\.sh/.test(String(s.run ?? ""))),
+          );
+        if (isCompatJob) {
+          const runSteps = steps.filter((s) => isPlainObj(s) && String(s.run ?? "") !== "");
+          const entries =
+            runSteps.length > 0
+              ? runSteps.map((s) => [s.name ?? s.id ?? "unnamed", s["timeout-minutes"]])
+              : [["<no timed execution step>", undefined]];
+          for (const [stepName, st] of entries) {
+            const stValid = typeof st === "number" && Number.isInteger(st);
+            if (!stValid || st < 1 || st >= jt) {
+              fail(
+                name,
+                `job ${jobKey}: step '${stepName}' runs a per-PR compat/integration check, so set step timeout-minutes strictly below job timeout-minutes ${jt} (now: ${st ?? "none"})`,
+              );
+            }
+          }
+        }
+      }
+    }
+
+    if (
+      steps.some(
+        (s) =>
+          isPlainObj(s) &&
+          /^jdx\/mise-action@/.test(String(s.uses ?? "")) &&
+          String(s.with?.install_args ?? "") === "",
+      )
+    ) {
+      fail(name, `job ${jobKey}: give jdx/mise-action install_args with only the tools its recipe uses`);
+    }
+
+    if (isEveryPr) {
+      const buildsRust = steps.some(
+        (s) =>
+          isPlainObj(s) &&
+          (/^dtolnay\/rust-toolchain@/.test(String(s.uses ?? "")) ||
+            /\b(cargo|rustup)\b/.test(String(s.run ?? ""))),
+      );
+      if (buildsRust) {
+        const hasAffected = steps.some((s) => isPlainObj(s) && s.id === "affected");
+        const hasDocsOnly = steps.some((s) => isPlainObj(s) && s.name === "docs only");
+        if (!hasAffected || !hasDocsOnly) {
+          fail(
+            name,
+            `job ${jobKey}: builds Rust, so add a step id: affected and a step named 'docs only', so a docs-only change skips it`,
+          );
+        }
+      }
+    }
+  }
+
+  const allSteps = Object.values(jobs).flatMap((j) =>
+    isPlainObj(j) && Array.isArray(j.steps) ? j.steps.filter(isPlainObj) : [],
+  );
+
+  for (const s of allSteps) {
+    if (
+      String(s.uses ?? "").startsWith("googleapis/release-please-action@") &&
+      String(s.with?.["skip-github-pull-request"] ?? "") !== "true"
+    ) {
+      releasePrSteps.push(name);
+      const hasWfCall =
+        isPlainObj(doc.on) && Object.prototype.hasOwnProperty.call(doc.on, "workflow_call");
+      if (!hasWfCall) checkReleaseGroup(doc, name);
+      const cond = String(s.if ?? "");
+      if (cond !== releasePrIf) {
+        fail(
+          name,
+          `release-please must not open a release PR while a merged one is untagged: its if is exactly ${releasePrIf} (now: ${cond})`,
+        );
+      }
+      const withKeys = isPlainObj(s.with) ? Object.keys(s.with) : [];
+      for (const k of ["target-branch", "config-file", "manifest-file", "release-as"]) {
+        if (withKeys.includes(k)) {
+          fail(
+            name,
+            `drop ${k} from the release-please step that opens release PRs, so it uses the one canonical branch and the manifest's version`,
+          );
+        }
+      }
+    }
+  }
+
+  if (
+    baseName !== "release-pr.yml" &&
+    allSteps.some((s) => String(s.uses ?? "").startsWith("googleapis/release-please-action@"))
+  ) {
+    fail(name, `runs release-please itself; releases go through ${shared}, called from release.yml`);
+  }
+  if (
+    Object.values(jobs).some(
+      (j) => isPlainObj(j) && /(^|\/)\.github\/workflows\/release-pr\.yml(@|$)/.test(String(j.uses ?? "")),
+    )
+  ) {
+    releaseCallers.push(name);
+    checkReleaseGroup(doc, name);
+  }
+  if (allSteps.some((s) => /gh pr create/.test(String(s.run ?? "")))) {
+    prOpeners.push(name);
+  }
+  if (allSteps.some((s) => /create-github-app-token/.test(String(s.uses ?? "")))) {
+    fail(name, `uses a GitHub App token; workflows use only GITHUB_TOKEN, as ${shared} does`);
+  }
+
+  const secretMatches = [...new Set(raw.match(/secrets(\.[A-Za-z_][A-Za-z0-9_-]*|\[)/g) || [])]
+    .filter((m) => m !== "secrets.GITHUB_TOKEN")
+    .sort();
+  const hasJobSecrets = Object.values(jobs).some(
+    (j) => isPlainObj(j) && Object.prototype.hasOwnProperty.call(j, "secrets"),
+  );
+  if (secretMatches.length > 0 || hasJobSecrets) {
+    fail(
+      name,
+      `reads a secret other than GITHUB_TOKEN (${secretMatches.join(",") || "secrets:"}); workflows use only GITHUB_TOKEN, as ${shared} does`,
+    );
+  }
+
+  for (const s of allSteps) {
+    const run = String(s.run ?? "");
+    if (/gh pr create/.test(run) && !(/auto\//.test(run) && /gh workflow run ci\.yml/.test(run))) {
+      fail(
+        name,
+        `step '${s.name ?? s.id ?? "unnamed"}' opens a PR, so push it to a branch under auto/ and dispatch gh workflow run ci.yml on it; ${shared} merges it on that green run`,
+      );
+    }
+  }
+
+  if (baseName === "release-pr.yml" || baseName === "release.yml") {
+    const searchRe =
+      /gh[ \t]+pr[ \t]+(list|ls)[^\n;]*[ \t](((--state|-s)(=|[ \t]+)['"]?merged\b)|((--label|-l)(=|[ \t]+)))/;
+    for (const s of allSteps) {
+      const normalized = String(s.run ?? "").replace(/\\\n/g, " ");
+      if (searchRe.test(normalized)) {
+        fail(
+          name,
+          `step '${s.name ?? s.id ?? "unnamed"}' uses Search-backed gh pr list (--state merged or --label); query strongly-consistent REST repos/$GITHUB_REPOSITORY/pulls instead (as ${shared} does)`,
+        );
+      }
+    }
+  }
+}
+
+const ciFile = path.join(wfDir, "ci.yml");
+const sharedFile = path.join(wfDir, "release-pr.yml");
+const releaseFile = path.join(wfDir, "release.yml");
+const hasCi = Object.prototype.hasOwnProperty.call(parsed, ciFile);
+const hasShared = Object.prototype.hasOwnProperty.call(parsed, sharedFile);
+const hasRelease = Object.prototype.hasOwnProperty.call(parsed, releaseFile);
+
+if (hasShared) {
+  const sDoc = parsed[sharedFile] || {};
+  const sJobs = isPlainObj(sDoc.jobs) ? sDoc.jobs : {};
+  const sAllSteps = Object.values(sJobs).flatMap((j) =>
+    isPlainObj(j) && Array.isArray(j.steps) ? j.steps.filter(isPlainObj) : [],
+  );
+
+  const okMergeStep = Object.values(sJobs).flatMap((j) =>
+    isPlainObj(j) && !Object.prototype.hasOwnProperty.call(j, "if") && Array.isArray(j.steps)
+      ? j.steps.filter(
+          (s) =>
+            isPlainObj(s) &&
+            s.name === "Merge green workflow-opened PRs" &&
+            s.if === mergeStepIf &&
+            /gh pr merge/.test(String(s.run ?? "")) &&
+            /auto\//.test(String(s.run ?? "")) &&
+            /--event workflow_dispatch/.test(String(s.run ?? "")) &&
+            /gh workflow run ci\.yml --repo "\$GITHUB_REPOSITORY" --ref main/.test(String(s.run ?? "")),
+        )
+      : [],
+  );
+  if (okMergeStep.length !== 1) {
+    fail(
+      relName(sharedFile),
+      `keep one step 'Merge green workflow-opened PRs', in a job with no if, with its if exactly ${mergeStepIf}, that merges auto/ PRs on a green workflow_dispatch ci.yml run of their head and then dispatches ci.yml on main; workflow-opened PRs have no other merge path`,
+    );
+  }
+
+  const inputs = sDoc.on?.workflow_call?.inputs;
+  const mergeGuard = sAllSteps.filter(
+    (s) =>
+      s.id === "merge" &&
+      String(s.env?.MAJOR_COMPAT ?? "") === "${{ inputs.major_compat }}" &&
+      String(s.env?.MAJOR_COMPAT_SHA ?? "") === "${{ inputs.major_compat_sha }}" &&
+      /\.release-please-manifest\.json/.test(String(s.run ?? "")) &&
+      /MAJOR_COMPAT/.test(String(s.run ?? "")) &&
+      /MAJOR_COMPAT_SHA/.test(String(s.run ?? "")) &&
+      /parents\[0\]\.sha/.test(String(s.run ?? "")),
+  );
+  const dispatchHeadGuard = sAllSteps.filter(
+    (s) =>
+      (s.id === "dispatch" || s.id === "head") &&
+      String(s.env?.MAJOR_COMPAT ?? "") === "${{ inputs.major_compat }}" &&
+      String(s.env?.MAJOR_COMPAT_SHA ?? "") === "${{ inputs.major_compat_sha }}" &&
+      /\.release-please-manifest\.json/.test(String(s.run ?? "")) &&
+      /MAJOR_COMPAT/.test(String(s.run ?? "")) &&
+      /MAJOR_COMPAT_SHA/.test(String(s.run ?? "")),
+  );
+  if (
+    !(
+      inputs?.major_compat?.type === "boolean" &&
+      inputs?.major_compat?.default === true &&
+      inputs?.major_compat_sha?.type === "string" &&
+      mergeGuard.length === 1 &&
+      dispatchHeadGuard.length === 2
+    )
+  ) {
+    fail(
+      relName(sharedFile),
+      "guard major release PRs and cuts in steps.merge, steps.dispatch, and steps.head with workflow_call inputs major_compat (default true) and major_compat_sha, pinning MAJOR_COMPAT_SHA to the cut commit",
+    );
+  }
+
+  const titleStatusOk = Object.values(sJobs).flatMap((j) =>
+    isPlainObj(j) && String(j.permissions?.statuses ?? "") === "write" && Array.isArray(j.steps)
+      ? j.steps.filter(
+          (s) =>
+            isPlainObj(s) &&
+            s.id === "merge" &&
+            String(s.env?.RUN_URL ?? "") !== "" &&
+            /--json headRefOid,title/.test(String(s.run ?? "")) &&
+            /repos\/\$GITHUB_REPOSITORY\/statuses\/\$head/.test(String(s.run ?? "")) &&
+            /context="?pr-title"?/.test(String(s.run ?? "")) &&
+            /state=success/.test(String(s.run ?? "")) &&
+            /state=failure/.test(String(s.run ?? "")),
+        )
+      : [],
+  );
+  if (titleStatusOk.length !== 1) {
+    fail(
+      relName(sharedFile),
+      "re-read headRefOid and title in steps.merge with statuses: write and post fail-closed pr-title commit status (state=success and state=failure) on head before merging",
+    );
+  }
+}
+
+if (hasShared && hasRelease) {
+  const rDoc = parsed[releaseFile] || {};
+  const rJobs = isPlainObj(rDoc.jobs) ? Object.values(rDoc.jobs).filter(isPlainObj) : [];
+  const callers = rJobs.filter((j) =>
+    /(^|\/)\.github\/workflows\/release-pr\.yml(@|$)/.test(String(j.uses ?? "")),
+  );
+  const badWith = callers.some((j) => {
+    const w = isPlainObj(j.with) ? j.with : {};
+    return !(
+      Object.prototype.hasOwnProperty.call(w, "major_compat") &&
+      Object.prototype.hasOwnProperty.call(w, "major_compat_sha") &&
+      /needs\.check-guild\.result == 'success'/.test(String(w.major_compat)) &&
+      /needs\.check-guild\.outputs\.sha/.test(String(w.major_compat_sha))
+    );
+  });
+  if (badWith) {
+    fail(
+      relName(releaseFile),
+      `pass major_compat (requiring needs.check-guild.result == 'success') and major_compat_sha to ${shared} so major releases pin the assessed commit`,
+    );
+  }
+  const badIf = callers.some((j) => {
+    const cond = String(j.if ?? "");
+    return !(
+      /always\(\)/.test(cond) &&
+      /needs\.check-guild\.result != 'cancelled'/.test(cond) &&
+      !/needs\.check-guild\.result == 'success'/.test(cond)
+    );
+  });
+  if (badIf) {
+    fail(
+      relName(releaseFile),
+      "keep jobs.release running when check-guild fails (always() and needs.check-guild.result != 'cancelled') so a failed compat check never stalls minor/patch or auto/ merges",
+    );
+  }
+}
+
+if (fs.existsSync(path.join(repoRoot, "scripts/check-installation-compat.sh")) && hasShared) {
+  const cDoc = hasCi ? parsed[ciFile] || {} : null;
+  const cg = cDoc && isPlainObj(cDoc.jobs) ? cDoc.jobs["check-guild"] : null;
+  const cgSteps = isPlainObj(cg) && Array.isArray(cg.steps) ? cg.steps.filter(isPlainObj) : [];
+  const okCg =
+    isPlainObj(cg) &&
+    String(cg.name ?? "check-guild") === "check-guild" &&
+    !Object.prototype.hasOwnProperty.call(cg, "if") &&
+    !Object.prototype.hasOwnProperty.call(cg, "continue-on-error") &&
+    cgSteps.some(
+      (s) =>
+        /scripts\/check-installation-compat\.sh/.test(String(s.run ?? "")) &&
+        /--github[ \t]+aitoroses\/telar-guild/.test(String(s.run ?? "")) &&
+        String(s.if ?? "") === "steps.affected.outputs.code == 'true'" &&
+        !Object.prototype.hasOwnProperty.call(s, "continue-on-error"),
+    );
+  if (!hasCi || !okCg) {
+    fail(
+      relName(ciFile),
+      "keep job check-guild in ci.yml named check-guild running scripts/check-installation-compat.sh against --github aitoroses/telar-guild with if steps.affected.outputs.code == 'true' and no continue-on-error",
+    );
+  }
+
+  if (hasCi) {
+    const topPerms = isPlainObj(cDoc.permissions) ? cDoc.permissions : {};
+    const otherStatusPerms = Object.entries(isPlainObj(cDoc.jobs) ? cDoc.jobs : {}).some(
+      ([k, v]) =>
+        k !== "check-guild" &&
+        isPlainObj(v) &&
+        isPlainObj(v.permissions) &&
+        Object.prototype.hasOwnProperty.call(v.permissions, "statuses"),
+    );
+    const compatSteps = cgSteps.filter(
+      (s) => s.id === "compat" && /scripts\/check-installation-compat\.sh/.test(String(s.run ?? "")),
+    );
+    const statusSteps = cgSteps.filter(
+      (s) =>
+        /always\(\)/.test(String(s.if ?? "")) &&
+        /github\.event_name == 'workflow_dispatch'/.test(String(s.if ?? "")) &&
+        /!cancelled\(\)/.test(String(s.if ?? "")) &&
+        !Object.prototype.hasOwnProperty.call(s, "continue-on-error") &&
+        String(s.env?.GH_TOKEN ?? "") === "${{ github.token }}" &&
+        String(s.env?.SHA ?? "") === "${{ github.sha }}" &&
+        String(s.env?.COMPAT ?? "") === "${{ steps.compat.outcome }}" &&
+        /repos\/\$GITHUB_REPOSITORY\/statuses\/\$SHA/.test(String(s.run ?? "")) &&
+        /context="?check-guild"?/.test(String(s.run ?? "")) &&
+        /state=failure/.test(String(s.run ?? "")),
+    );
+    if (
+      !(
+        !Object.prototype.hasOwnProperty.call(topPerms, "statuses") &&
+        isPlainObj(cg) &&
+        String(cg.permissions?.statuses ?? "") === "write" &&
+        !otherStatusPerms &&
+        compatSteps.length === 1 &&
+        statusSteps.length === 1
+      )
+    ) {
+      fail(
+        relName(ciFile),
+        "give only job check-guild permissions.statuses: write and report fail-closed commit status context check-guild on workflow_dispatch",
+      );
+    }
+  }
+
+  const sDoc = parsed[sharedFile] || {};
+  const sAllSteps = Object.values(isPlainObj(sDoc.jobs) ? sDoc.jobs : {}).flatMap((j) =>
+    isPlainObj(j) && Array.isArray(j.steps) ? j.steps.filter(isPlainObj) : [],
+  );
+  const okMergeCg = sAllSteps.filter((s) => {
+    const r = String(s.run ?? "");
+    return (
+      s.id === "merge" &&
+      (/gh run list[^\n]*--workflow ci\.yml[^\n]*--event workflow_dispatch/.test(r) ||
+        /gh run list[^\n]*--event workflow_dispatch[^\n]*--workflow ci\.yml/.test(r)) &&
+      /repos\/\$GITHUB_REPOSITORY\/commits\/\$head\/status/.test(r) &&
+      /context == "check-guild"/.test(r)
+    );
+  });
+  if (okMergeCg.length !== 1) {
+    fail(
+      relName(sharedFile),
+      "filter ci.yml runs in steps.merge with --event workflow_dispatch and require check-guild commit status on head before merging",
+    );
+  }
+
+  for (const wf of wfFiles) {
+    if (wf === ciFile) continue;
+    const wJobs = isPlainObj(parsed[wf]?.jobs) ? parsed[wf].jobs : {};
+    if (
+      Object.entries(wJobs).some(
+        ([k, v]) => isPlainObj(v) && String(v.name ?? k) === "check-guild",
+      )
+    ) {
+      fail(
+        relName(wf),
+        "only ci.yml may publish check name check-guild; give this job a distinct name (such as release-check-guild)",
+      );
+    }
+  }
+}
+
+if (prOpeners.length > 0 && releaseCallers.length === 0) {
+  fail(
+    prOpeners.join(" "),
+    `opens a PR, but no workflow calls ${shared}, which merges it; call it from release.yml`,
+  );
+}
+
+if (prOpeners.length > 0 || releaseCallers.length > 0) {
+  const cOn = hasCi ? parsed[ciFile]?.on : undefined;
+  const hasDispatch =
+    cOn === "workflow_dispatch" ||
+    (Array.isArray(cOn) && cOn.includes("workflow_dispatch")) ||
+    (isPlainObj(cOn) && Object.prototype.hasOwnProperty.call(cOn, "workflow_dispatch"));
+  if (!hasCi || !hasDispatch) {
+    fail(
+      relName(ciFile),
+      `add on.workflow_dispatch: workflow-opened PRs and main after their merge get CI only by gh workflow run ci.yml, which ${shared} and the PR opener run`,
+    );
+  }
+}
+
+const rank = (v) => (v === "write" ? 2 : v === "read" ? 1 : 0);
+const permName = (r) => (r === 2 ? "write" : "read");
+const grant = (p, k) => {
+  if (p === "write-all") return 2;
+  if (p === "read-all") return 1;
+  if (isPlainObj(p)) return rank(p[k] ?? "none");
+  return 0;
+};
+
+if (releaseCallers.length > 0 && calleePath && Object.prototype.hasOwnProperty.call(parsed, calleePath)) {
+  const calleeDoc = parsed[calleePath] || {};
+  const top = isPlainObj(calleeDoc.permissions) ? calleeDoc.permissions : {};
+  const needed = {};
+  for (const j of Object.values(isPlainObj(calleeDoc.jobs) ? calleeDoc.jobs : {})) {
+    if (!isPlainObj(j)) continue;
+    const p = isPlainObj(j.permissions) ? j.permissions : top;
+    for (const [k, v] of Object.entries(p)) {
+      const r = rank(v);
+      if (r > (needed[k] ?? 0)) needed[k] = r;
+    }
+  }
+  for (const callerName of releaseCallers) {
+    const callerFile = path.join(wfDir, path.basename(callerName));
+    const callerDoc = parsed[callerFile] || {};
+    const cTop = callerDoc.permissions;
+    for (const [jk, jv] of Object.entries(isPlainObj(callerDoc.jobs) ? callerDoc.jobs : {})) {
+      if (!isPlainObj(jv)) continue;
+      if (!/(^|\/)\.github\/workflows\/release-pr\.yml(@|$)/.test(String(jv.uses ?? ""))) continue;
+      const p = jv.permissions ?? cTop ?? {};
+      const miss = Object.entries(needed)
+        .filter(([k, r]) => grant(p, k) < r)
+        .map(([k, r]) => `${k}: ${permName(r)}`);
+      if (miss.length > 0) {
+        fail(
+          callerName,
+          `job ${jk} calls ${shared} without granting required permissions (${miss.join(", ")}); reusable workflows cannot elevate caller permissions`,
+        );
+      }
+    }
+  }
+}
+
+if (releasePrSteps.length > 1) {
+  fail(
+    releasePrSteps.join(" "),
+    `release-please opens release PRs in ${releasePrSteps.length} steps; keep one and give the others skip-github-pull-request: true`,
+  );
+}
+
+const cfg = JSON.parse(fs.readFileSync(configPath, "utf8"));
+const pkgKeys = isPlainObj(cfg.packages) ? Object.keys(cfg.packages) : [];
+const dotPkg = isPlainObj(cfg.packages?.["."]) ? cfg.packages["."] : {};
+const forbiddenCfgKeys = [
+  "component",
+  "release-as",
+  "separate-pull-requests",
+  "group-pull-request-title-pattern",
+];
+if (
+  !(
+    pkgKeys.length === 1 &&
+    pkgKeys[0] === "." &&
+    dotPkg["package-name"] === "telar" &&
+    !forbiddenCfgKeys.some(
+      (k) =>
+        Object.prototype.hasOwnProperty.call(cfg, k) ||
+        Object.prototype.hasOwnProperty.call(dotPkg, k),
+    )
+  )
+) {
+  fail(
+    "release-please-config.json",
+    'keep one package "." named telar with no component, release-as, separate-pull-requests or group-pull-request-title-pattern, so release PRs use one branch and never force a version',
+  );
+}
+if (cfg["bump-minor-pre-major"] !== true) {
+  fail(
+    "release-please-config.json",
+    'set "bump-minor-pre-major": true, so a breaking commit on 0.x proposes a minor',
+  );
+}
+
+if (failed !== 0) process.exit(1);
+console.log(`ci-lint: ${wfFiles.length} workflows hold the CI shape`);
+NODE

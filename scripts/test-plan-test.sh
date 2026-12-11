@@ -17,11 +17,21 @@ expect "crates/telar-source-check/src/main.rs" "affected telar-source-check"
 expect "crates/telar-store/src/lib.rs" "affected telar-cli telar-scenario telar-store telar-view"
 expect "crates/telar-core/src/lib.rs" "affected telar-cli telar-core telar-js telar-powers telar-scenario telar-std telar-store telar-view"
 expect "crates/telar-scratch/src/lib.rs" "affected telar-cli telar-js telar-powers telar-scenario telar-scratch telar-source-check telar-std telar-store telar-view"
+expect "scripts/ci-lint.sh" "scripts scripts/ci-lint-test.sh"
+expect ".github/workflows/ci.yml" "scripts scripts/check-installation-compat-test.sh scripts/ci-lint-test.sh scripts/release-cut-test.sh"
+expect ".github/workflows/release.yml" "scripts scripts/ci-lint-test.sh scripts/release-cut-test.sh"
+expect "scripts/check-installation-compat.sh" "scripts scripts/check-installation-compat-test.sh"
 expect "packages/telar/src/index.ts" "all"
 expect "README.md" "all"
 expect "Cargo.lock" "all"
 expect $'crates/telar-cli/src/main.rs\njustfile' "all"
 expect "" "none"
 
-[ "$failed" -eq 0 ] && echo "test plan: a change under crates/<x>/ runs x and its dependents; any other change runs everything"
+test_recipe="$(awk '/^test /{found=1; next} found && /^    /{sub(/^    /, ""); print; next} found{exit}' justfile)"
+if [ "$test_recipe" != "scripts/test.sh {{args}}" ]; then
+  echo "test plan failed: justfile test recipe must delegate solely to scripts/test.sh {{args}}, got: $test_recipe" >&2
+  failed=1
+fi
+
+[ "$failed" -eq 0 ] && echo "test plan: a change under crates/<x>/ runs x and its dependents; script/workflow edits run only their self-tests; any other change runs everything; just test delegates solely to scripts/test.sh"
 exit "$failed"
