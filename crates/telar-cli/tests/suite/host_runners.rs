@@ -66,7 +66,7 @@ pub(crate) mod tests {
             self.telar().args(["host", "--once"]).assert().code(0);
         }
 
-        fn host_once_stderr(&self) -> String {
+        pub(crate) fn host_once_stderr(&self) -> String {
             let out = self.telar().args(["host", "--once"]).assert().code(0);
             String::from_utf8(out.get_output().stderr.clone()).unwrap()
         }
@@ -86,7 +86,7 @@ pub(crate) mod tests {
             serde_json::from_str(&self.seat_failure(seat)).unwrap()
         }
 
-        fn finish(&self, seat: &str, case: &str) {
+        pub(crate) fn finish(&self, seat: &str, case: &str) {
             let payload = self.dir.join("empty.json");
             fs::write(&payload, "{}").unwrap();
             self.telar()
@@ -96,7 +96,7 @@ pub(crate) mod tests {
                 .code(0);
         }
 
-        fn payloads(&self, kind: &str) -> Vec<Value> {
+        pub(crate) fn payloads(&self, kind: &str) -> Vec<Value> {
             let db =
                 rusqlite::Connection::open(self.xdg[1].join("telar/acme/trail.sqlite")).unwrap();
             let mut stmt = db
@@ -118,7 +118,7 @@ pub(crate) mod tests {
             serde_json::from_str::<Value>(&fs::read_to_string(p).unwrap()).unwrap()["phase"].clone()
         }
 
-        fn seat_trail_ref(&self, seat: &str) -> Value {
+        pub(crate) fn seat_trail_ref(&self, seat: &str) -> Value {
             self.payloads("seat-bound")
                 .iter()
                 .rfind(|p| p["seat_id"] == json!(seat))
@@ -156,7 +156,7 @@ pub(crate) mod tests {
     }
 
     const INST: &str = concat!(
-        "import { answer, contract, defineClass, defineInstallation, defineRunner, defineSource, defineView, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
+        "import { RUNNER_ALREADY_ENDED, RunnerError, answer, contract, defineClass, defineInstallation, defineRunner, defineSource, defineView, fields, installation, protocol, role, step, t, type StandardSchema } from \"telar/spec\";\n",
         "import { claudeCodeRunner } from \"telar/std\";\n",
         "const w = role(\"worker\", { view: \"all\" });\n",
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
@@ -178,10 +178,15 @@ pub(crate) mod tests {
         "  wake({ seat, prompt, ref, options }, p) {\n",
         "    const args = ref ? [\"wake-resume\", ref, JSON.stringify(seat.binding)] : [\"wake-new\", seat.seat, JSON.stringify(seat.binding)];\n",
         "    const out = p.process({ executable: options.bin ?? \"fake-agent\", args, stdin: prompt, env: { TELAR_SEAT: `${seat.installation}/${seat.seat}` } });\n",
+        "    if (out.exitCode === 44) throw new RunnerError(RUNNER_ALREADY_ENDED, `wake ${seat.seat} already ended`);\n",
         "    const j = JSON.parse(out.stdout);\n",
         "    return { ref: j.ref, state: j.state, holder: { runner: \"fake\", ...(options.model ? { model: options.model } : {}), thread: j.ref } };\n  },\n",
         "  poll({ ref, options }, p) { return JSON.parse(p.process({ executable: options.bin ?? \"fake-agent\", args: [\"poll\", ref] }).stdout); },\n",
-        "  end({ seat, ref, options }, p) { if (p.process({ executable: options.bin ?? \"fake-agent\", args: [\"end\", ref, seat.seat] }).exitCode !== 0) throw new Error(`end ${ref} failed`); },\n});\n",
+        "  end({ seat, ref, options }, p) {\n",
+        "    const out = p.process({ executable: options.bin ?? \"fake-agent\", args: [\"end\", ref, seat.seat] });\n",
+        "    if (out.exitCode === 44) throw new RunnerError(RUNNER_ALREADY_ENDED, `${ref} already ended`);\n",
+        "    if (out.exitCode === 42) throw new RunnerError(\"RUNNER_ERROR\", `end ${ref} failed`);\n",
+        "    if (out.exitCode !== 0) throw new Error(`end ${ref} failed`);\n  },\n});\n",
         "const rows: StandardSchema<Record<string, unknown>> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => ({ value: raw as Record<string, unknown> }) } };\n",
         "const seatDims = defineView({ name: \"seat-dims\", summary: \"Seat dimensions\", row: rows, columns: { seat: \"id\", model: \"enum\", account: \"enum\", runtime: \"enum\" }, show: [\"seat\", \"model\", \"account\", \"runtime\"], sql: \"SELECT seat_id AS seat, model, account, runtime FROM (SELECT json_extract(payload, '$.seat_id') AS seat_id, json_extract(payload, '$.holder.model') AS model, json_extract(payload, '$.holder.account') AS account, json_extract(payload, '$.holder.runtime') AS runtime, ROW_NUMBER() OVER (PARTITION BY json_extract(payload, '$.seat_id') ORDER BY seq DESC) AS rn FROM facts WHERE kind = 'seat-bound') WHERE rn = 1\" });\n",
         "const text: StandardSchema<string> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => typeof raw === \"string\" ? { value: raw } : { issues: [{ message: \"must be a string\" }] } } };\n",
@@ -212,6 +217,8 @@ pub(crate) mod tests {
         let agent = format!(
             concat!(
                 "#!/bin/sh\nset -eu\nLOG='{}'\nMODE='{}'\nFAIL='{}'\nEVENTS='{}'\n",
+                "if grep -qx \"$1-gone:$2\" \"$FAIL\" 2>/dev/null; then if [ \"$1\" = \"end\" ]; then printf 'END_GONE ref=%s seat=%s\\n' \"$2\" \"$3\" >> \"$LOG\"; rm -rf \"$LOG.ws/$3\"; fi; exit 44; fi\n",
+                "if grep -qx \"$1-err:$2\" \"$FAIL\" 2>/dev/null; then exit 42; fi\n",
                 "if grep -qx \"$1:$2\" \"$FAIL\" 2>/dev/null; then exit 1; fi\ncase \"$1\" in\n",
                 "  wake-new) cat > \"$LOG.prompt.$2\"; mkdir -p \"$LOG.ws/$2\"; printf 'WAKE_NEW seat=%s env=%s binding=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" \"$3\" >> \"$LOG\"; printf '{{\"ref\":\"thread-%s\",\"state\":\"working\"}}\\n' \"${{2#s-00000}}\" ;;\n",
                 "  wake-resume) cat >/dev/null; printf 'WAKE_RESUME ref=%s env=%s binding=%s\\n' \"$2\" \"${{TELAR_SEAT:-}}\" \"$3\" >> \"$LOG\"; printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\n",
@@ -1476,6 +1483,8 @@ pub(crate) mod tests {
         let agent = format!(
             concat!(
                 "#!/bin/sh\nset -eu\nLOG='{}'\nMODE='{}'\nFAIL='{}'\n",
+                "if grep -qx \"$1-gone:$2\" \"$FAIL\" 2>/dev/null; then if [ \"$1\" = \"end\" ]; then printf 'END_GONE ref=%s seat=%s\\n' \"$2\" \"$3\" >> \"$LOG\"; rm -rf \"$LOG.ws/$3\"; fi; exit 44; fi\n",
+                "if grep -qx \"$1-err:$2\" \"$FAIL\" 2>/dev/null; then exit 42; fi\n",
                 "if grep -qx \"$1:$2\" \"$FAIL\" 2>/dev/null; then exit 1; fi\ncase \"$1\" in\n",
                 "  wake-new) cat >/dev/null; printf 'WAKE_NEW seat=%s\\n' \"$2\" >> \"$LOG\"; printf '{{\"ref\":\"thread-%s\",\"state\":\"working\"}}\\n' \"${{2#s-00000}}\" ;;\n",
                 "  poll) m=\"$(cat \"$MODE\")\"; printf 'POLL ref=%s mode=%s\\n' \"$2\" \"$m\" >> \"$LOG\"\n",

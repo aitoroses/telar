@@ -92,7 +92,9 @@ export interface RunnerPollInput<Options = Readonly<Record<string, unknown>>> {
  * At-least-once delivery: the host commits clearing the seat's `holder.ref` (`hold_ref(None)`)
  * and closing the seat (`close_seat`) per seat right after `end` returns. If the host dies or
  * that SQLite commit fails in that window, the next host pass retries `end` with the same `ref`.
- * Implementations MUST be idempotent on an already-ended `ref`.
+ * Implementations MUST complete all remaining runner-owned teardown (such as removing workspaces)
+ * before settling an already-ended or vanished `ref` by returning `void` idempotently or throwing
+ * `new RunnerError(RUNNER_ALREADY_ENDED, ...)`, and MUST let any cleanup failure propagate normally.
  */
 export interface RunnerEndInput<Options = Readonly<Record<string, unknown>>> {
   readonly seat: RunnerSeatRef;
@@ -109,12 +111,16 @@ export interface DefineRunnerInput<
   readonly wake: (input: RunnerWakeInput<Options>, powers: WorldPowers) => RunnerReport;
   readonly poll: (input: RunnerPollInput<Options>, powers: WorldPowers) => RunnerReport;
   /**
-   * End the external session for `input.ref`.
+   * End the external session for `input.ref` and tear down runner-owned seat resources.
    *
    * At-least-once delivery: the host commits `hold_ref(None)` and `close_seat` per seat right
    * after `end` returns. If the host process dies or the SQLite commit fails in that window,
-   * the next pass retries `end` with the same `ref`, so `end` MUST be idempotent on an
-   * already-ended `ref` (enforced by `checkRunner` in `telar/contract`).
+   * the next pass retries `end` with the same `ref`. When `ref` is already ended or gone, `end`
+   * MUST still finish all remaining runner-owned teardown (propagating any cleanup failure
+   * normally) before returning `void` idempotently or throwing
+   * `new RunnerError(RUNNER_ALREADY_ENDED, ...)`. `checkRunner` in `telar/contract` checks only
+   * that repeated `end` calls produce one of those accepted outcomes, not that runner-owned
+   * cleanup completed.
    */
   readonly end: (input: RunnerEndInput<Options>, powers: WorldPowers) => void;
 }
@@ -152,15 +158,29 @@ export interface Runner<
   readonly wake: (input: RunnerWakeInput<Options>, powers: WorldPowers) => RunnerReport;
   readonly poll: (input: RunnerPollInput<Options>, powers: WorldPowers) => RunnerReport;
   /**
-   * End the external session for `input.ref`.
+   * End the external session for `input.ref` and tear down runner-owned seat resources.
    *
    * At-least-once delivery: the host commits `hold_ref(None)` and `close_seat` per seat right
    * after `end` returns. If the host process dies or the SQLite commit fails in that window,
-   * the next pass retries `end` with the same `ref`, so `end` MUST be idempotent on an
-   * already-ended `ref` (enforced by `checkRunner` in `telar/contract`).
+   * the next pass retries `end` with the same `ref`. When `ref` is already ended or gone, `end`
+   * MUST still finish all remaining runner-owned teardown (propagating any cleanup failure
+   * normally) before returning `void` idempotently or throwing
+   * `new RunnerError(RUNNER_ALREADY_ENDED, ...)`. `checkRunner` in `telar/contract` checks only
+   * that repeated `end` calls produce one of those accepted outcomes, not that runner-owned
+   * cleanup completed.
    */
   readonly end: (input: RunnerEndInput<Options>, powers: WorldPowers) => void;
 }
+
+/**
+ * Typed `RunnerError` code a runner's `end` handler may throw when the external session for `ref`
+ * is already ended or gone, ONLY after all remaining runner-owned teardown (such as removing
+ * workspaces) has completed. Any cleanup failure MUST propagate normally rather than throwing
+ * `RUNNER_ALREADY_ENDED`, because the host and `telar retire` treat both returning `void` and
+ * throwing `new RunnerError(RUNNER_ALREADY_ENDED, ...)` as settled teardown and close the seat
+ * with no further `end` retry.
+ */
+export const RUNNER_ALREADY_ENDED = "RUNNER_ALREADY_ENDED";
 
 export class RunnerError extends Error {
   override readonly name: string = "RunnerError";

@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { checkRunner } from "../src/contract.js";
 import {
+  RUNNER_ALREADY_ENDED,
+  RunnerError,
   defineRunner,
   evidenceProblems,
   fakeFiles,
@@ -107,6 +109,18 @@ const brokenWith = (report: RunnerReport) =>
     end: () => {},
   });
 
+const withEnd = (end: (ref: string) => void) =>
+  defineRunner({
+    id: "acme/runner/end-contract/1",
+    options: fakeOptions,
+    wake: ({ ref }, p) => (
+      p.process({ executable: "fake-agent", args: ["wake"] }),
+      { ref: ref ?? "r-1", state: "working" }
+    ),
+    poll: ({ ref }) => ({ ref, state: "idle", work: WORK }),
+    end: ({ ref }) => end(ref),
+  });
+
 const CLAUDE_INSTALL = `import { answer, contract, defineClass, defineInstallation, fields, installation, protocol, role, step, t } from "telar/spec";
 import { claudeCodeRunner } from "telar/std";
 const w = role("worker", { view: "all" });
@@ -151,6 +165,36 @@ describe("checkRunner (telar/contract)", () => {
       rule: "end",
       message: "a second end on the same ref threw: Error: r-1 already ended",
     });
+  });
+
+  it("accepts RUNNER_ALREADY_ENDED on vanished or repeated end and rejects other end errors", () => {
+    const ended = new Set<string>();
+    const throwsOnSecond = withEnd((ref) => {
+      if (ended.has(ref)) throw new RunnerError(RUNNER_ALREADY_ENDED, `${ref} already ended`);
+      ended.add(ref);
+    });
+    expect(checkRunner(throwsOnSecond, { options: {}, powers: OK_POWERS })).toEqual([]);
+
+    const vanished = withEnd((ref) => {
+      throw new RunnerError(RUNNER_ALREADY_ENDED, `${ref} not found`);
+    });
+    expect(checkRunner(vanished, { options: {}, powers: OK_POWERS })).toEqual([]);
+
+    const runnerErr = withEnd((ref) => {
+      throw new RunnerError("RUNNER_ERROR", `${ref} failed`);
+    });
+    expect(checkRunner(runnerErr, { options: {}, powers: OK_POWERS })).toEqual([
+      { rule: "end", message: "end threw: RunnerError: r-1 failed" },
+      { rule: "end", message: "a second end on the same ref threw: RunnerError: r-1 failed" },
+    ]);
+
+    const untypedCode = withEnd((ref) => {
+      throw Object.assign(new Error(`${ref} not found`), { code: RUNNER_ALREADY_ENDED });
+    });
+    expect(checkRunner(untypedCode, { options: {}, powers: OK_POWERS })).toEqual([
+      { rule: "end", message: "end threw: Error: r-1 not found" },
+      { rule: "end", message: "a second end on the same ref threw: Error: r-1 not found" },
+    ]);
   });
 
   it("refuses empty ref, missing grant, unknown report keys, invalid holder or identity, and invalid work", () => {

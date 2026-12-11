@@ -34,6 +34,7 @@ export {
   type Seating,
 } from "./seating.js";
 export {
+  RUNNER_ALREADY_ENDED,
   RunnerError,
   defineRunner,
   isValidRunnerId,
