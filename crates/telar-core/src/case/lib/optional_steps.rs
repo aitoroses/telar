@@ -38,7 +38,7 @@ pub(super) fn compute_seat_optional_steps(
     let answerable = compute_seat_debts(
         artifacts,
         table,
-        (seat_id, Listing::Answerable),
+        (seat_id, Listing::OptionalOnly),
         (validators, &mut *evaluators),
     );
     for debt in answerable.iter().filter(|d| d.is_optional()) {

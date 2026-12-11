@@ -20,10 +20,12 @@ pub(super) const TS_CONFIG: &str = r#"{
     "strict": true,
     "noEmit": true,
     "target": "ES2023",
+    "lib": ["ES2023"],
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "allowJs": true,
-    "allowImportingTsExtensions": true
+    "allowImportingTsExtensions": true,
+    "skipDefaultLibCheck": true
   },
   "files": ["telar.config.ts"]
 }

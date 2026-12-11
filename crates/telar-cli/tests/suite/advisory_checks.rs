@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::shared_cache_dir;
     use assert_cmd::Command;
     use assert_cmd::assert::Assert;
     use predicates::str::contains;
@@ -89,6 +90,10 @@ export const { declare, call } = acme;
             cmd.current_dir(&self.dir)
                 .env_clear()
                 .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
+                .env(
+                    "XDG_CACHE_HOME",
+                    shared_cache_dir(self.root.join("xdg-cache")),
+                )
                 .env("XDG_CONFIG_HOME", &self.xdg[0])
                 .env("XDG_DATA_HOME", &self.xdg[1])
                 .env("XDG_STATE_HOME", &self.xdg[2]);

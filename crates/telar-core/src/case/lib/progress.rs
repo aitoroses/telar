@@ -112,15 +112,27 @@ pub(super) fn compute_case_progress(
     if rec.snapshot.phase != CasePhase::Open {
         return None;
     }
-    let debts: Vec<OpenDebt> = compute_case_debts(
+    let owed = compute_case_debts(
         artifacts,
         table,
         (case_id, None, Listing::Owed),
         (validators, &mut *evaluators),
-    )
-    .into_iter()
-    .filter(OpenDebt::is_waiting)
-    .collect();
+    );
+    compute_case_progress_with_debts(artifacts, table, case_id, &owed, (validators, evaluators))
+}
+
+pub(super) fn compute_case_progress_with_debts(
+    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    table: &CaseTable,
+    case_id: &CaseId,
+    owed: &[OpenDebt],
+    (validators, evaluators): Seams<'_>,
+) -> Option<CaseProgress> {
+    let rec = table.cases.get(case_id)?;
+    if rec.snapshot.phase != CasePhase::Open {
+        return None;
+    }
+    let debts: Vec<OpenDebt> = owed.iter().filter(|d| d.is_waiting()).cloned().collect();
     let unread_messages = unread_case_messages(table, rec);
     if !debts.is_empty() || !unread_messages.is_empty() {
         let mut roles = BTreeSet::new();
