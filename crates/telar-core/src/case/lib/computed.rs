@@ -497,6 +497,24 @@ pub(super) fn select_step<'a>(
         .map_or_else(|| Decision::stay(Vec::new()), Decision::take))
 }
 
+fn verify_invalid_args_method(
+    spec: &CasesSpec,
+    decl: &CheckDecl,
+    (args, ok): (&DataMap, bool),
+    validators: &ValidatorRegistry,
+    bad: &impl Fn(&str) -> ReplayError,
+) -> Result<(), ReplayError> {
+    if !decl.advisory
+        || ok
+        || validate_data_map(&decl.input_schema, args, spec.schemas(), validators).is_empty()
+    {
+        return Err(bad(
+            "invalid_args requires a failing advisory check with invalid args",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn verify_check_method(
     spec: &CasesSpec,
     (case_id, check, args, ok): (&CaseId, &CheckId, &DataMap, bool),
@@ -513,6 +531,9 @@ pub(super) fn verify_check_method(
     };
     match (&decl.kind, method) {
         (CheckKind::Observed, CheckMethod::Observed) => Ok(()),
+        (CheckKind::Observed, CheckMethod::ObservedInvalidArgs) => {
+            verify_invalid_args_method(spec, decl, (args, ok), validators, &bad)
+        }
         (CheckKind::Computed(declared), CheckMethod::Computed { evaluator }) => {
             if declared != evaluator {
                 return Err(bad("evaluator disagrees with the check"));
@@ -526,22 +547,13 @@ pub(super) fn verify_check_method(
             if declared != evaluator {
                 return Err(bad("evaluator disagrees with the check"));
             }
-            if !decl.advisory
-                || ok
-                || validate_data_map(&decl.input_schema, args, spec.schemas(), validators)
-                    .is_empty()
-            {
-                return Err(bad(
-                    "invalid_args requires a failing advisory check with invalid args",
-                ));
-            }
-            Ok(())
+            verify_invalid_args_method(spec, decl, (args, ok), validators, &bad)
         }
         (
             CheckKind::Observed,
             CheckMethod::Computed { .. } | CheckMethod::ComputedInvalidArgs { .. },
         )
-        | (CheckKind::Computed(_), CheckMethod::Observed) => {
+        | (CheckKind::Computed(_), CheckMethod::Observed | CheckMethod::ObservedInvalidArgs) => {
             Err(bad("method disagrees with the declared check kind"))
         }
     }

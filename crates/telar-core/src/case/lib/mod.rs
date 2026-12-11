@@ -272,6 +272,7 @@ pub struct AwaitedCheck {
     args: DataMap,
     observe: Option<CheckObserveDecl>,
     advisory: bool,
+    invalid_args: Option<String>,
 }
 
 impl AwaitedCheck {
@@ -282,12 +283,19 @@ impl AwaitedCheck {
             args,
             observe,
             advisory: false,
+            invalid_args: None,
         }
     }
 
     #[must_use]
     pub const fn with_advisory(mut self) -> Self {
         self.advisory = true;
+        self
+    }
+
+    #[must_use]
+    pub fn with_invalid_args(mut self, reason: String) -> Self {
+        self.invalid_args = Some(reason);
         self
     }
 
@@ -309,6 +317,11 @@ impl AwaitedCheck {
     #[must_use]
     pub const fn advisory(&self) -> bool {
         self.advisory
+    }
+
+    #[must_use]
+    pub fn invalid_args(&self) -> Option<&str> {
+        self.invalid_args.as_deref()
     }
 
     pub(super) const fn clear_advisory(&mut self) {

@@ -597,12 +597,14 @@ fn verify_observed_args(
     method: &CheckMethod,
     validators: &ValidatorRegistry,
 ) -> Result<(), ReplayError> {
-    let advisory_computed_invalid = matches!(method, CheckMethod::ComputedInvalidArgs { .. })
-        && !ok
+    let advisory_invalid = matches!(
+        method,
+        CheckMethod::ComputedInvalidArgs { .. } | CheckMethod::ObservedInvalidArgs
+    ) && !ok
         && spec.checks().get(check).is_some_and(|d| d.advisory);
     match validate_check_observation(spec, check, args, validators) {
         Ok(()) => Ok(()),
-        Err(CheckArgProblem::InvalidArgs(_)) if advisory_computed_invalid => Ok(()),
+        Err(CheckArgProblem::InvalidArgs(_)) if advisory_invalid => Ok(()),
         Err(CheckArgProblem::UnknownCheck) => Err(ReplayError::UnknownCheck {
             case_id: case_id.as_str().to_owned(),
             check: check.as_str().to_owned(),
@@ -1077,15 +1079,16 @@ fn collect_awaited_late_advisory_checks(
         else {
             continue;
         };
-        if !validate_data_map(&decl.input_schema, &args.0, spec.schemas(), validators).is_empty() {
-            continue;
-        }
+        let errs = validate_data_map(&decl.input_schema, &args.0, spec.schemas(), validators);
         let key = (check.clone(), args.clone());
         if seen.insert(key) {
-            out.push(
-                AwaitedCheck::new(check.clone(), args.0.clone(), decl.observe.clone())
-                    .with_advisory(),
-            );
+            let item = AwaitedCheck::new(check.clone(), args.0.clone(), decl.observe.clone())
+                .with_advisory();
+            out.push(if errs.is_empty() {
+                item
+            } else {
+                item.with_invalid_args(join_display(errs))
+            });
         }
     }
 }
@@ -1165,6 +1168,7 @@ type AwaitedKey = (
     CheckId,
     ExactCheckArgs,
     Option<(ObserverId, ExactCheckArgs)>,
+    bool,
 );
 
 fn merge_awaited_check(
@@ -1193,6 +1197,7 @@ fn awaited_key(item: &AwaitedCheck) -> AwaitedKey {
         item.check.clone(),
         ExactCheckArgs(item.args.clone()),
         observe,
+        item.invalid_args.is_some(),
     )
 }
 
@@ -1214,11 +1219,6 @@ fn push_awaited_check(
     let Some(resolved) = resolve_args(args, &rec.snapshot.id, &rec.snapshot.data) else {
         return;
     };
-    if decl.advisory
-        && !validate_data_map(&decl.input_schema, &resolved, spec.schemas(), validators).is_empty()
-    {
-        return;
-    }
     let key = (check.clone(), ExactCheckArgs(resolved.clone()));
     let obs = rec.observations.get(&key);
     let awaited = if decl.advisory {
@@ -1229,12 +1229,19 @@ fn push_awaited_check(
         obs.is_none()
     };
     if awaited && seen.insert(key) {
-        let item = AwaitedCheck::new(check.clone(), resolved, decl.observe.clone());
-        out.push(if decl.advisory {
-            item.with_advisory()
+        let item = AwaitedCheck::new(check.clone(), resolved.clone(), decl.observe.clone());
+        let item = if decl.advisory {
+            let errs = validate_data_map(&decl.input_schema, &resolved, spec.schemas(), validators);
+            let adv = item.with_advisory();
+            if errs.is_empty() {
+                adv
+            } else {
+                adv.with_invalid_args(join_display(errs))
+            }
         } else {
             item
-        });
+        };
+        out.push(item);
     }
 }
 
@@ -1309,4 +1316,22 @@ pub(super) fn case_listens_for_check(
         })
     });
     step_listens || late_listens || wait_listens
+}
+
+pub(super) fn case_awaits_invalid_advisory(
+    proto: &ProtocolSpec,
+    record: &CaseRecord,
+    check: &CheckId,
+    args: &DataMap,
+) -> bool {
+    let key = (check.clone(), ExactCheckArgs(args.clone()));
+    if record.late_advisory_checks.get(&key) == Some(&LateAdvisory::Pending) {
+        return true;
+    }
+    if record.observations.contains_key(&key) {
+        return false;
+    }
+    resolved_step_checks(proto, record)
+        .iter()
+        .any(|rc| &rc.check == check && cmp_data_map(&rc.args, args) == Ordering::Equal)
 }

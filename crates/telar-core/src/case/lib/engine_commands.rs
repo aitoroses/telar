@@ -4,7 +4,10 @@ use super::delivery::build_send_input;
 use super::effects::{OpenDataProblem, admit_external_open_data};
 use super::engine::{Engine, NextCounters};
 use super::engine_errors::{BoundSeat, EngineError, OpenCaseRequest, OpenedCase, RoleAvailability};
-use super::engine_stager::{HookGate, WorldCheck, check_recipients, opened_fact, pair_send_gate};
+use super::engine_stager::{
+    HookGate, WorldCheck, check_recipients, invalid_advisory_recipients, opened_fact,
+    pair_send_gate,
+};
 use super::moves::{CaseMove, stage_move};
 use super::needs::{is_waiter_advance_fact, open_slot_waiters};
 use super::replay::{
@@ -21,8 +24,8 @@ use crate::seat::{
     ValidatedSeatKey,
 };
 use crate::trail::{
-    BatchId, Entry, Evidence, ExtensionObservation, Fact, OpenOrigin, Provenance, Seq, SourceEvent,
-    StoreError, StoredEntry, TrailStore, Work, WorkEvidence,
+    BatchId, CheckMethod, Entry, Evidence, ExtensionObservation, Fact, OpenOrigin, Provenance, Seq,
+    SourceEvent, StoreError, StoredEntry, TrailStore, Work, WorkEvidence,
 };
 use crate::world::{Clock, GateError, SendGate, SendInput, SendSubject, SendVerdict, TimestampMs};
 use std::collections::BTreeMap;
@@ -783,6 +786,33 @@ pub(super) fn observe_check_inner<S: TrailStore, C: Clock>(
         ok: outcome.is_ok(),
         hint,
         evidence: evidence.filter(|ev| !ev.is_empty()),
+        method: CheckMethod::Observed,
+    };
+    engine
+        .stager()
+        .stage_world_check(&mut staged, recipients, &observed)?;
+    engine.commit_batch(staged)
+}
+
+pub(super) fn observe_invalid_advisory_check<S: TrailStore, C: Clock>(
+    engine: &mut Engine<S, C>,
+    (check, args): (&CheckId, &DataMap),
+    reason: &str,
+) -> Result<Vec<Entry>, EngineError> {
+    let world = (engine.reducer.artifacts(), engine.reducer.table());
+    let recipients = invalid_advisory_recipients(&engine.validators, world, (check, args));
+    if recipients.is_empty() {
+        return Ok(Vec::new());
+    }
+    let hint = format!("invalid args: {reason}");
+    let mut staged = engine.begin_batch()?;
+    let observed = WorldCheck {
+        check,
+        args,
+        ok: false,
+        hint: Some(hint.as_str()),
+        evidence: None,
+        method: CheckMethod::ObservedInvalidArgs,
     };
     engine
         .stager()

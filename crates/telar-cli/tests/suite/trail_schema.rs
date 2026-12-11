@@ -449,4 +449,46 @@ export function call(frame) {{
             "work-recorded cases rejected: {errors:?}"
         );
     }
+
+    #[test]
+    fn observed_invalid_args_method_validates_against_telar_trail_v1() {
+        let mut trail = build_system_notice_trail();
+        let spec_version = trail["spec_artifacts"][0]["cases_hash"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        trail["facts"].as_array_mut().unwrap().push(json!({
+            "seq": 99,
+            "batch_id": "b-000099",
+            "id": "f-000099",
+            "at_ms": 1_700_000_000_100_i64,
+            "kind": "check-observed",
+            "case_id": "c-000001",
+            "spec_version": spec_version,
+            "source": "engine",
+            "ref": null,
+            "method": "world-event:check",
+            "payload": {
+                "case_id": "c-000001",
+                "check": "release.ci-green",
+                "args": { "version": "1.0.0" },
+                "ok": false,
+                "hint": "invalid args: version: expected number",
+                "method": { "kind": "observed", "invalid_args": true }
+            }
+        }));
+        let errors = validate(&trail);
+        assert!(
+            errors.is_empty(),
+            "observed invalid_args rejected: {errors:?}"
+        );
+        for bad in [
+            json!({ "kind": "observed" }),
+            json!({ "kind": "observed", "invalid_args": true, "evaluator": "telar.std/eq/1" }),
+        ] {
+            let mut invalid = trail.clone();
+            invalid["facts"].as_array_mut().unwrap().last_mut().unwrap()["payload"]["method"] = bad;
+            assert_ne!(validate(&invalid), Vec::<String>::new());
+        }
+    }
 }
