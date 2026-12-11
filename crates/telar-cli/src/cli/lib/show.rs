@@ -14,7 +14,7 @@ use super::plugins::InstallationSource;
 use super::query::{SectionTarget, cache_for, evaluate_sections, open_readonly_store};
 use super::refusal::{cli_refusal, render_refusal};
 use super::seat_identity::{
-    is_manual_holder, resolve_manual_seat_for_read, resolve_manual_seat_for_show_world,
+    is_manual_seat, resolve_manual_seat_for_read, resolve_manual_seat_for_show_world,
     resolve_seat_context,
 };
 use super::watch::{
@@ -232,10 +232,10 @@ fn write_show_bytes<O: Write>(
 fn resolve_show_seat_id(
     context: &Context,
     world: &ReplayedWorld,
-    instance: &str,
+    home: &InstallationHome,
 ) -> Result<SeatId, Refusal> {
     context.seat().map_or_else(
-        || resolve_manual_seat_for_show_world(world, instance),
+        || resolve_manual_seat_for_show_world(home, world),
         |address| {
             SeatId::new(&address.seat).map_err(|e| {
                 cli_refusal(
@@ -287,7 +287,7 @@ fn build_show_doc(
         return build_compact_show_doc(&home, context, cli_env, err);
     }
     let (world, store) = replay_show_world(&home, context.seat().map(|a| a.seat.as_str()))?;
-    let seat_id = resolve_show_seat_id(context, &world, &home.name)?;
+    let seat_id = resolve_show_seat_id(context, &world, &home)?;
     let Some(seat) = world.seats().get(&seat_id) else {
         return Err(cli_refusal(
             "UNKNOWN_SEAT",
@@ -353,9 +353,9 @@ fn build_compact_show_doc(
     let store = open_show_store(home, target_seat)?;
     let (vals, mut evals) = (default_validators(), default_evaluators());
     let proj = load_show_projection(&store, target_seat, (&vals, &mut evals))?;
-    let seats = compact_target_seats(context, &proj)?;
+    let seats = compact_target_seats(home, context, &proj)?;
     let world = proj.build_world_for_seats(&seats, (&vals, &mut evals));
-    let seat_id = resolve_show_seat_id(context, &world, &home.name)?;
+    let seat_id = resolve_show_seat_id(context, &world, home)?;
     let no_seat = || {
         let msg = format!("the trail has no seat {seat_id}");
         cli_refusal(
@@ -412,7 +412,11 @@ fn finish_compact_show<T: StrandedSource>(
     attach_unobservable_from(home, (source, spec, role), doc, err);
 }
 
-fn compact_target_seats(context: &Context, proj: &SeatProjection) -> Result<Vec<SeatId>, Refusal> {
+fn compact_target_seats(
+    home: &InstallationHome,
+    context: &Context,
+    proj: &SeatProjection,
+) -> Result<Vec<SeatId>, Refusal> {
     if let Some(a) = context.seat() {
         let fix = "Use the TELAR_SEAT the host gave this seat.";
         return SeatId::new(&a.seat)
@@ -422,7 +426,7 @@ fn compact_target_seats(context: &Context, proj: &SeatProjection) -> Result<Vec<
     Ok(proj
         .seats()
         .iter()
-        .filter(|(_, r)| r.as_active().is_some() && is_manual_holder(r.holder()))
+        .filter(|(id, r)| r.as_active().is_some() && is_manual_seat(home, id.as_str(), r.holder()))
         .map(|(id, _)| id.clone())
         .collect())
 }
@@ -709,7 +713,7 @@ fn read_command(
     };
     let seat_id = match context.seat() {
         Some(address) => SeatId::new(&address.seat).map_err(|e| format!("INVALID_SEAT: {e}")),
-        None => resolve_manual_seat_for_read(&opened.engine, &home.name, message),
+        None => resolve_manual_seat_for_read(&home, &opened.engine, message),
     };
     let res = seat_id.and_then(|sid| record_read(&mut opened, &home, &sid, message, err));
     close_plugins(&opened.plugins, err).map_err(|e| e.to_string())?;

@@ -5,7 +5,7 @@ use super::home::{CliEnv, InstallationHome, Links, RegisteredEntry, Terminal};
 use super::host::mint_clock_power;
 use super::query::{SectionTarget, cache_for, evaluate_sections, open_readonly_store};
 use super::refusal::cli_refusal;
-use super::seat_identity::is_manual_holder;
+use super::seat_identity::{is_manual_seat, merged_seat_holder};
 use super::show::{StuckDetail, append_missing_note, case_gate_status};
 use super::watch::{
     StateWatch, WatchEnv, WatchFlow, WatchFrame, WatchMode, WatchSource, case_key,
@@ -22,7 +22,7 @@ use telar_core::case::{
     replay_view_from_store_with,
 };
 use telar_core::protocol::{
-    CaseId, CasesSpec, NonEmptyString, RoleName, TypeSchema, TypeSchemaKind, is_valid_instance_name,
+    CaseId, CasesSpec, RoleName, TypeSchema, TypeSchemaKind, is_valid_instance_name,
 };
 use telar_core::seat::{Principal, SeatId};
 use telar_core::trail::{Fact, TrailStore};
@@ -507,7 +507,7 @@ fn refine_case_status(
     let scoped_ids = scoped_active_seat_ids(world, viewer_seat);
     let turns = home.read_turns(&scoped_ids).unwrap_or_default();
     let replies = read_case_replies(home, &scoped_ids);
-    let manual_roles = world_manual_roles(world);
+    let manual_roles = world_manual_roles(home, world);
     let seats = build_case_seat_statuses(world, cid, viewer_seat, &turns, &replies);
     let status = classify_case_status(progress, |role| manual_roles.contains(role), &seats);
     let running_turn_started_at = match &status {
@@ -519,7 +519,7 @@ fn refine_case_status(
     };
     Some((
         case_status_to_doc(
-            world,
+            (home, world),
             visible,
             &turns,
             status,
@@ -540,7 +540,7 @@ pub(super) fn running_turn_starts(
     if turns.is_empty() {
         return BTreeMap::new();
     }
-    let manual_roles = world_manual_roles(world);
+    let manual_roles = world_manual_roles(home, world);
     let no_replies = BTreeMap::new();
     let mut out = BTreeMap::new();
     for (cid, snap) in world.cases() {
@@ -560,12 +560,14 @@ pub(super) fn running_turn_starts(
     out
 }
 
-fn world_manual_roles(world: &ReplayedWorld) -> BTreeSet<RoleName> {
+fn world_manual_roles(home: &InstallationHome, world: &ReplayedWorld) -> BTreeSet<RoleName> {
     world
         .seats()
-        .values()
-        .filter(|rec| rec.as_active().is_some() && is_manual_holder(rec.holder()))
-        .map(|rec| rec.role().clone())
+        .iter()
+        .filter(|(id, rec)| {
+            rec.as_active().is_some() && is_manual_seat(home, id.as_str(), rec.holder())
+        })
+        .map(|(_, rec)| rec.role().clone())
         .collect()
 }
 
@@ -654,7 +656,7 @@ fn actionable_status_doc(kind: &str, roles: &BTreeSet<RoleName>) -> CaseStatusDo
 }
 
 fn case_status_to_doc(
-    world: &ReplayedWorld,
+    (home, world): (&InstallationHome, &ReplayedWorld),
     visible: Option<&BTreeSet<CaseId>>,
     turns: &BTreeMap<String, TurnRecord>,
     status: CaseStatus,
@@ -695,7 +697,7 @@ fn case_status_to_doc(
             last_reply,
             ..
         } => {
-            let thread = stuck_seat_thread(world, turns, &seat);
+            let thread = stuck_seat_thread(home, world, turns, &seat);
             CaseStatusDoc {
                 kind: String::from("stuck"),
                 roles: Vec::new(),
@@ -711,6 +713,7 @@ fn case_status_to_doc(
 }
 
 fn stuck_seat_thread(
+    home: &InstallationHome,
     world: &ReplayedWorld,
     turns: &BTreeMap<String, TurnRecord>,
     seat: &str,
@@ -721,9 +724,11 @@ fn stuck_seat_thread(
         return Some(rec.thread.clone());
     }
     let sid = SeatId::new(seat).ok()?;
-    let holder = world.seats().get(&sid)?.holder();
-    let key = NonEmptyString::new("thread").ok()?;
-    holder.get(&key).map(|v| v.as_str().to_owned())
+    let rec = world.seats().get(&sid)?;
+    merged_seat_holder(Some(home), seat, rec.holder())
+        .get("thread")
+        .filter(|v| !v.is_empty())
+        .cloned()
 }
 
 fn is_case_id_query(token: &str) -> bool {

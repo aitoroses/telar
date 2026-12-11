@@ -16,6 +16,7 @@ export type RunnerState = "working" | "idle" | "ended";
 
 export interface RunnerHolder {
   readonly runner?: string | undefined;
+  readonly provider?: string | undefined;
   readonly model?: string | undefined;
   readonly effort?: string | undefined;
   readonly account?: string | undefined;

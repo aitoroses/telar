@@ -62,16 +62,9 @@ mod tests {
         }
 
         fn last_holder(&self) -> Value {
-            let db =
-                rusqlite::Connection::open(self.xdg[1].join("telar/acme/trail.sqlite")).unwrap();
-            let raw: String = db
-                .query_row(
-                    "SELECT payload FROM facts WHERE kind = 'seat-bound' ORDER BY seq DESC LIMIT 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            serde_json::from_str::<Value>(&raw).unwrap()["holder"].clone()
+            let p = self.xdg[2].join("telar/acme/seats/s-000001.json");
+            serde_json::from_str::<Value>(&fs::read_to_string(p).unwrap()).unwrap()["runtimeState"]
+                .clone()
         }
     }
 

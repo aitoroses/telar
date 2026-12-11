@@ -2,6 +2,7 @@ use super::home::InstallationHome;
 use super::query::open_readonly_store;
 use super::read_model::{Now, Viewed, select_in_view};
 use super::refusal::cli_refusal;
+use super::seat_identity::merged_seat_holder;
 use super::show::seat_doc_value;
 use super::{default_evaluators, default_validators};
 use serde::Deserialize;
@@ -294,8 +295,19 @@ impl GrantedReadBridge {
                     role: role.and_then(|r| RoleName::new(&r).ok()),
                     eligible_for: eligible_for.and_then(|c| case_id(&c)),
                 };
+                let home = match (&self.backing, &view.source) {
+                    (ReadBacking::Home(home), ViewSource::Home) => Some(home),
+                    (ReadBacking::Home(_), ViewSource::Scenario { .. })
+                    | (ReadBacking::Scenario, ViewSource::Home | ViewSource::Scenario { .. }) => {
+                        None
+                    }
+                };
                 Ok(Value::Array(
-                    scope.seats(&filter).iter().map(read_seat_value).collect(),
+                    scope
+                        .seats(&filter)
+                        .iter()
+                        .map(|seat| read_seat_value(seat, home))
+                        .collect(),
                 ))
             }),
             ReadRequest::Query { sql, params } => {
@@ -458,12 +470,11 @@ fn case_id(raw: &str) -> Option<CaseId> {
     CaseId::new(raw).ok()
 }
 
-fn read_seat_value(seat: &SeatDoc) -> Value {
+fn read_seat_value(seat: &SeatDoc, home: Option<&InstallationHome>) -> Value {
     let mut value = seat_doc_value(seat);
-    let holder: Map<String, Value> = seat
-        .holder
-        .iter()
-        .map(|(k, v)| (k.as_str().to_owned(), json!(v.as_str())))
+    let holder: Map<String, Value> = merged_seat_holder(home, seat.id.as_str(), &seat.holder)
+        .into_iter()
+        .map(|(k, v)| (k, json!(v)))
         .collect();
     if let Value::Object(obj) = &mut value {
         obj.insert(String::from("holder"), Value::Object(holder));
