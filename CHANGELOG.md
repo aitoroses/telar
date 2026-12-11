@@ -1,5 +1,24 @@
 # Changelog
 
+## [6.15.0](https://github.com/aitoroses/telar/compare/v6.14.1...v6.15.0) (2026-12-11)
+
+
+### Features
+
+* **core,scenario,view,cli,sdk:** add advisory checks without gating ([#552](https://github.com/aitoroses/telar/issues/552)) ([0c405f1](https://github.com/aitoroses/telar/commit/0c405f13614b9ad92aedf396d99536b432e71859))
+* **core,view,cli:** show awaiting-user items as one plain line ([#555](https://github.com/aitoroses/telar/issues/555)) ([84bcb5a](https://github.com/aitoroses/telar/commit/84bcb5a17c14b93f1ea896ef3bd6291a95b7f711)), closes [#532](https://github.com/aitoroses/telar/issues/532)
+
+
+### Bug Fixes
+
+* **host:** deduplicate pre-existing wake-failed notices and test 503 recovery ([#558](https://github.com/aitoroses/telar/issues/558)) ([959d4df](https://github.com/aitoroses/telar/commit/959d4df5403fffc93e5bb2f4ecbe4c3eadc7b975))
+
+
+### Performance Improvements
+
+* **ci,test:** drop zero-doctest rebuild, parallelize lint/hygiene/outside, share CLI test cache ([#569](https://github.com/aitoroses/telar/issues/569)) ([3d109f0](https://github.com/aitoroses/telar/commit/3d109f0206d49c93d445aad2fd75e1cc4427b709))
+* **core,scenario,cli:** eliminate replay, JCS, debt, and host-admit waste (iter 2) ([#567](https://github.com/aitoroses/telar/issues/567)) ([f8dd32e](https://github.com/aitoroses/telar/commit/f8dd32e7fb7aa107f1c41942671f27b2ca8c3c7a))
+
 ## [6.14.1](https://github.com/aitoroses/telar/compare/v6.14.0...v6.14.1) (2026-12-11)
 
 
