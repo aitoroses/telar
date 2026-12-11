@@ -7,12 +7,15 @@ Never patch around missing engine ergonomics with ad-hoc external CLIs or wrappe
 ## The truth
 
 Decisions decide, and everything else derives from them: designs, issues, PR text and briefs. Before you design, write a ticket, or call a question open, search these, newest first:
-- [telar-proto#1](https://github.com/aitoroses/telar-proto/issues/1), the map: destination, north star, and the 16 decisions it links.
-- [telar-proto#29](https://github.com/aitoroses/telar-proto/issues/29): decisions 1–84.
 - [docs/adr/](docs/adr/) here and [guild's docs/adr/](https://github.com/aitoroses/telar-guild/tree/main/docs/adr).
-- [telar-guild#1](https://github.com/aitoroses/telar-guild/issues/1): the spec and its stories.
+- The open spec issues in this repo and in telar-guild: what is being built and its done-when.
+- History: [telar-proto#1](https://github.com/aitoroses/telar-proto/issues/1), the map, and [telar-proto#29](https://github.com/aitoroses/telar-proto/issues/29), decisions 1–84, both closed; the ADRs that cite them still bind.
 
-A User decision that lives anywhere else is written into an ADR before work relies on it. Issues hold work ([ADR 0039](docs/adr/0039-decisions-live-in-adrs-and-work-lives-in-issues.md)).
+A User decision that lives anywhere else is written into an ADR before work relies on it ([ADR 0039](docs/adr/0039-decisions-live-in-adrs-and-work-lives-in-issues.md)).
+
+## How work arrives
+
+A spec issue, written with `to-spec` and approved by the User, is the input. Its tickets are outcomes in the installation's trail, not issues; PRs write `Refs #N`, and the chief of staff closes the spec when its last outcome closes. GitHub text names no machine (guild ADR 0115, linked from ADR 0039). Where the skills publish: [docs/agents/](docs/agents/).
 
 ## When to read what
 

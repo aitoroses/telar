@@ -1,8 +1,12 @@
 # ADR 0039: Decisions live in ADRs and work lives in issues
 
+## Amended
+
+[guild ADR 0115](https://github.com/aitoroses/telar-guild/blob/c573fdb88adde9e13e7a375fd87591072fe376a1/docs/adr/0115-work-arrives-as-a-spec-issue-and-outcomes-are-its-tickets.md) moves open work out of issues: a spec issue is the input and outcomes in the installation's trail are the tickets. An ADR stays the single source for each decision.
+
 ## Status
 
-Accepted. User, 2026-11-29.
+Amended. User, 2026-11-29; amended 2026-12-11.
 
 ## Decision
 
