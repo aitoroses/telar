@@ -57,8 +57,9 @@ pub use self::schema::{
 };
 pub use self::spec::{
     ActionDecl, CasesSpec, CheckDecl, CheckObserveDecl, ClassAuthority, ClassDecl, DelegationDecl,
-    EffortLevel, FallbackSeatBinding, HooksDecl, InstallationSpec, RoleBinding, RosterSpec,
-    SeatBinding, SpecProblem, SpecProblemKind, SpecVersion, StoredInstallationSpec,
+    EffortLevel, EvidenceDelegationDecl, FallbackSeatBinding, HooksDecl, InstallationSpec,
+    RoleBinding, RosterSpec, SeatBinding, SpecProblem, SpecProblemKind, SpecVersion,
+    StoredInstallationSpec, is_blank,
 };
 pub use self::spec_protocol::{
     AckDecl, AdmittedRoleAnswerShape, ArgValue, AuthorizationTarget, BoundByField, BoundKey,

@@ -359,7 +359,7 @@ Targets a case id (`c-...`) for a state debt or a message fact id (`f-...`) for 
 - With `[file]` (or `-` for stdin) and `--dry-run`: checks the payload against the debt contract and any declared send hook without writing, printing `{"ok":true,"fields":[]}` or `{"ok":false,"fields":[...]}` (exit `1` on field problems).
 - With `[file]` and no `--dry-run`: checks and commits the answer, printing `ANSWER_RECORDED <case> <seat> (<n> entries)`.
 
-Refuses with `DEBT_NOT_OPEN`, `INVALID_DRAFT`, `INVALID_CASE`, `INVALID_MESSAGE`, `SEND_DENIED`, `PLUGIN_REQUIRED`, `BOUND_REACHED` (records `bound-limit-reached` on first live submission), `WRONG_ROLE`, `WRONG_SEAT_LABEL`, `SEAT_NOT_ELIGIBLE`, `SEAT_CLOSED`, `CASE_NOT_OPEN`, `UNSATISFIED_NEED`, `OPEN_CHILDREN_REMAIN`, `UNAUTHORIZED_CLASS`, `READ_ERROR`, or `TRAIL_ERROR`. See [Answer](../learn/02-protocols-and-needs.md#answer), [Debt](../learn/03-roles-seats-and-views.md#debt), and [Send hook](../learn/03-roles-seats-and-views.md#send-hook).
+Refuses with `DEBT_NOT_OPEN`, `INVALID_DRAFT`, `INVALID_CASE`, `INVALID_MESSAGE`, `SEND_DENIED`, `PLUGIN_REQUIRED`, `BOUND_REACHED` (records `bound-limit-reached` on first live submission), `WRONG_ROLE`, `WRONG_SEAT_LABEL`, `SEAT_NOT_ELIGIBLE`, `SEAT_CLOSED`, `CASE_NOT_OPEN`, `UNSATISFIED_NEED`, `OPEN_CHILDREN_REMAIN`, `UNAUTHORIZED_CLASS`, `MISSING_AUTHORIZATION_EVIDENCE`, `READ_ERROR`, or `TRAIL_ERROR`. See [Answer](../learn/02-protocols-and-needs.md#answer), [Debt](../learn/03-roles-seats-and-views.md#debt), and [Send hook](../learn/03-roles-seats-and-views.md#send-hook).
 
 ### `telar send`
 

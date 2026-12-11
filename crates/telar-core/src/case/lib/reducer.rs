@@ -4,7 +4,8 @@ use super::delivery::{
     MessageMeta, queue_seat_bound_deliveries, record_message_and_queue_deliveries,
 };
 use super::effects::{
-    OpenDataProblem, admit_external_open_data, authorize_seat, resolve_effective_bounds,
+    OpenDataProblem, admit_external_open_data, resolve_effective_bounds,
+    verify_recorded_authorization,
 };
 use super::needs::{NeedInputs, PeerEval};
 use super::rule_version::{OpenRules, RuleVersion, recorded_open};
@@ -620,6 +621,7 @@ fn apply_auth_recorded(
         by_seat,
         by_role,
         on_behalf_of,
+        evidence,
     } = fact
     else {
         return Ok(());
@@ -632,12 +634,21 @@ fn apply_auth_recorded(
             format!("by_role {by_role} != {}", seat.role()),
         ));
     }
-    let proof = authorize_seat(seat, class, table, spec).map_err(|r| unj_auth(case_id, r))?;
-    if proof.on_behalf_of != *on_behalf_of || table.batch_authorizations.contains_key(case_id) {
-        return Err(unj_auth(
-            case_id,
-            "on_behalf_of mismatch or duplicate authorization",
-        ));
+    let answer_payload = table
+        .batch_answers
+        .get(case_id)
+        .filter(|b| b.evidence.seat_id == *seat.id() && b.evidence.role == *seat.role())
+        .map(|b| &b.evidence.payload);
+    let proof = verify_recorded_authorization(
+        seat,
+        class,
+        (on_behalf_of, evidence),
+        answer_payload,
+        (table, spec),
+    )
+    .map_err(|r| unj_auth(case_id, r))?;
+    if table.batch_authorizations.contains_key(case_id) {
+        return Err(unj_auth(case_id, "duplicate authorization"));
     }
     table.batch_authorizations.insert(
         case_id.clone(),

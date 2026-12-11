@@ -1,10 +1,11 @@
 use super::computed::Memo;
 use super::effects::{
-    AuthorizationProof, EffectProblem, OpenChildInput, OpenDataProblem, authorize_seat,
+    AuthorizationFailure, AuthorizationProof, AuthorizationWithEvidence, EffectProblem,
+    OpenChildInput, OpenDataProblem, authorize_seat, authorize_seat_with_evidence,
     step_open_child_problem,
 };
 use super::engine::Engine;
-use super::engine_errors::EngineError;
+use super::engine_errors::{EngineError, MissingEvidenceDetail};
 use super::engine_ops::{attach_case_guide, check_case_and_seat, pinned_spec};
 use super::engine_stager::{StagedBatch, Stager};
 use super::needs::{
@@ -104,16 +105,51 @@ pub(super) fn check_step_bound<S: TrailStore, C: Clock>(
 pub(super) fn check_step_auth<S: TrailStore, C: Clock>(
     engine: &Engine<S, C>,
     spec: &CasesSpec,
-    case_id: &CaseId,
-    seat_id: &SeatId,
+    (case_id, seat_id): (&CaseId, &SeatId),
     step: &StepSpec,
-) -> Result<Option<AuthorizationProof>, EngineError> {
+    payload: &DataMap,
+) -> Result<Option<AuthorizationWithEvidence>, EngineError> {
     let Some(target) = step.authorization() else {
         return Ok(None);
     };
     let table = engine.reducer().table();
     let seat = check_case_and_seat(table, case_id, seat_id)?;
-    step_authorization((spec, table), seat, target).map(Some)
+    step_authorization_with_evidence((spec, table), seat, target, payload).map(Some)
+}
+
+fn step_authorization_with_evidence(
+    (spec, table): (&CasesSpec, &CaseTable),
+    (rec, eligible): (&CaseRecord, EligibleSeat<'_>),
+    target: &AuthorizationTarget,
+    payload: &DataMap,
+) -> Result<AuthorizationWithEvidence, EngineError> {
+    let class = target
+        .resolve_class(rec.snapshot.data())
+        .map_err(|reason| EngineError::UnsatisfiedNeed {
+            reason,
+            guide: None,
+        })?;
+    authorize_seat_with_evidence(eligible, &class, table, spec, payload).map_err(|err| match err {
+        AuthorizationFailure::Unauthorized => EngineError::UnauthorizedClass {
+            class: class.as_str().to_owned(),
+            role: eligible.role().as_str().to_owned(),
+            guide: None,
+        },
+        AuthorizationFailure::MissingEvidence {
+            for_role,
+            field,
+            kinds,
+        } => EngineError::MissingAuthorizationEvidence {
+            detail: Box::new(MissingEvidenceDetail {
+                class: class.as_str().to_owned(),
+                role: eligible.role().as_str().to_owned(),
+                for_role: for_role.as_str().to_owned(),
+                field: field.as_str().to_owned(),
+                kinds: kinds.into_iter().map(|k| k.as_str().to_owned()).collect(),
+            }),
+            guide: None,
+        },
+    })
 }
 
 pub(super) fn step_authorization(
@@ -291,7 +327,7 @@ pub(super) fn commit_answer_step<S: TrailStore, C: Clock>(
     engine: &mut Engine<S, C>,
     (case_id, seat_id, role): (&CaseId, &SeatId, &RoleName),
     (proto, step, shape): (&ProtocolSpec, &StepSpec, AnswerShape),
-    (payload, auth_proof): (DataMap, Option<AuthorizationProof>),
+    (payload, auth): (DataMap, Option<AuthorizationWithEvidence>),
     (computed, memo): (Vec<Fact>, Memo),
 ) -> Result<Vec<Entry>, EngineError> {
     let mut staged = engine.begin_batch()?;
@@ -303,12 +339,13 @@ pub(super) fn commit_answer_step<S: TrailStore, C: Clock>(
         shape,
         payload,
     };
-    let authorization = auth_proof.map(|proof| Fact::AuthorizationRecorded {
+    let authorization = auth.map(|entry| Fact::AuthorizationRecorded {
         case_id: case_id.clone(),
-        class: proof.class,
-        by_seat: proof.by_seat,
-        by_role: proof.by_role,
-        on_behalf_of: proof.on_behalf_of,
+        class: entry.proof.class,
+        by_seat: entry.proof.by_seat,
+        by_role: entry.proof.by_role,
+        on_behalf_of: entry.proof.on_behalf_of,
+        evidence: entry.evidence,
     });
     let facts = AnswerFacts {
         computed,

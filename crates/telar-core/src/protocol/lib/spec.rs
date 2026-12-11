@@ -4,7 +4,8 @@ use super::computed::{CheckKind, RoleSeatLabels};
 use super::grants::GranteeGrants;
 use super::ids::{
     ActionId, CasesHash, CheckId, ClassName, FieldName, MessageKindName, NamespacedName,
-    ObserverId, ProtocolName, RoleName, RosterHash, SchemaName, SlotLimit, SlotName, SpecHash,
+    NonEmptyString, ObserverId, ProtocolName, RoleName, RosterHash, SchemaName, SlotLimit,
+    SlotName, SpecHash,
 };
 use super::jcs::{ExactJson, parse_exact_json};
 use super::rules::RulesSpec;
@@ -118,10 +119,46 @@ pub struct DelegationDecl {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvidenceDelegationDecl {
+    pub role: RoleName,
+    pub for_role: RoleName,
+    pub field: NonEmptyString,
+    pub kinds: Vec<NonEmptyString>,
+}
+
+const fn is_blank_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0009}'..='\u{000D}'
+            | '\u{0020}'
+            | '\u{0085}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+    )
+}
+
+pub(super) fn trim_blank(s: &str) -> &str {
+    s.trim_matches(is_blank_char)
+}
+
+#[must_use]
+pub fn is_blank(s: &str) -> bool {
+    trim_blank(s).is_empty()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(from = "RawClassDecl")]
 pub struct ClassDecl {
     pub authorized_roles: Vec<RoleName>,
     pub delegated_when_away: Vec<DelegationDecl>,
+    pub delegated_with_evidence: Vec<EvidenceDelegationDecl>,
     pub requires: Vec<CheckId>,
     pub admits_impossible: bool,
     pub guide: Option<GuideTemplate>,
@@ -133,6 +170,8 @@ struct RawClassDecl {
     authorized_roles: Vec<RoleName>,
     #[serde(default)]
     delegated_when_away: Vec<DelegationDecl>,
+    #[serde(default)]
+    delegated_with_evidence: Vec<EvidenceDelegationDecl>,
     requires: Vec<CheckId>,
     admits_impossible: bool,
     guide: Option<String>,
@@ -143,6 +182,7 @@ impl From<RawClassDecl> for ClassDecl {
         Self {
             authorized_roles: raw.authorized_roles,
             delegated_when_away: raw.delegated_when_away,
+            delegated_with_evidence: raw.delegated_with_evidence,
             requires: raw.requires,
             admits_impossible: raw.admits_impossible,
             guide: raw.guide.map(GuideTemplate::unparsed),
@@ -154,6 +194,11 @@ impl From<RawClassDecl> for ClassDecl {
 pub enum ClassAuthority<'a> {
     Own,
     OnBehalfOf(&'a RoleName),
+    OnBehalfOfWithEvidence {
+        for_role: &'a RoleName,
+        field: &'a NonEmptyString,
+        kinds: &'a [NonEmptyString],
+    },
 }
 
 impl ClassDecl {
@@ -166,10 +211,21 @@ impl ClassDecl {
         if self.authorized_roles.contains(role) {
             return Some(ClassAuthority::Own);
         }
-        self.delegated_when_away
+        if let Some(d) = self
+            .delegated_when_away
             .iter()
             .find(|d| &d.role == role && !available(&d.for_role))
-            .map(|d| ClassAuthority::OnBehalfOf(&d.for_role))
+        {
+            return Some(ClassAuthority::OnBehalfOf(&d.for_role));
+        }
+        self.delegated_with_evidence
+            .iter()
+            .find(|d| &d.role == role)
+            .map(|d| ClassAuthority::OnBehalfOfWithEvidence {
+                for_role: &d.for_role,
+                field: &d.field,
+                kinds: &d.kinds,
+            })
     }
 }
 

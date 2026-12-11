@@ -390,35 +390,50 @@ fn parse_refs(obj: &BTreeMap<String, ExactJson>) -> Result<Vec<EvidenceRef>, Tra
     let Some(raw) = obj.get("refs") else {
         return Ok(Vec::new());
     };
-    let arr = raw
-        .as_array()
-        .ok_or_else(|| malformed(KIND, "evidence.refs must be an array"))?;
-    arr.iter().map(parse_one_ref).collect()
+    parse_evidence_refs(raw, KIND, "evidence.refs")
 }
 
-fn parse_one_ref(raw: &ExactJson) -> Result<EvidenceRef, TrailError> {
+pub(super) fn parse_evidence_refs(
+    raw: &ExactJson,
+    kind: &str,
+    label: &str,
+) -> Result<Vec<EvidenceRef>, TrailError> {
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| malformed(kind, format!("{label} must be an array")))?;
+    arr.iter()
+        .map(|item| parse_one_ref(item, kind, label))
+        .collect()
+}
+
+fn parse_one_ref(raw: &ExactJson, kind: &str, label: &str) -> Result<EvidenceRef, TrailError> {
     let obj = raw
         .as_object()
-        .ok_or_else(|| malformed(KIND, "evidence.refs item must be an object"))?;
-    check_allowed_fields(obj, &["kind", "id", "url"], KIND)?;
-    let kind = NonEmptyString::new(req_str(obj, "kind", KIND)?)
-        .map_err(|err| malformed(KIND, err.to_string()))?;
-    let id = parse_opt_non_empty(obj, "id", "evidence.refs[].id")?;
-    let url = parse_opt_non_empty(obj, "url", "evidence.refs[].url")?;
-    Ok(EvidenceRef { kind, id, url })
+        .ok_or_else(|| malformed(kind, format!("{label} item must be an object")))?;
+    check_allowed_fields(obj, &["kind", "id", "url"], kind)?;
+    let ref_kind = NonEmptyString::new(req_str(obj, "kind", kind)?)
+        .map_err(|err| malformed(kind, err.to_string()))?;
+    let id = parse_opt_non_empty(obj, "id", kind, &format!("{label}[].id"))?;
+    let url = parse_opt_non_empty(obj, "url", kind, &format!("{label}[].url"))?;
+    Ok(EvidenceRef {
+        kind: ref_kind,
+        id,
+        url,
+    })
 }
 
 fn parse_opt_non_empty(
     obj: &BTreeMap<String, ExactJson>,
     key: &str,
+    kind: &str,
     label: &str,
 ) -> Result<Option<NonEmptyString>, TrailError> {
     match obj.get(key) {
         None | Some(ExactJson::Null) => Ok(None),
         Some(ExactJson::String(s)) => NonEmptyString::new(s.as_str())
             .map(Some)
-            .map_err(|err| malformed(KIND, err.to_string())),
-        Some(_) => Err(malformed(KIND, format!("{label} must be a string"))),
+            .map_err(|err| malformed(kind, err.to_string())),
+        Some(_) => Err(malformed(kind, format!("{label} must be a string"))),
     }
 }
 

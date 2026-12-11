@@ -5,8 +5,8 @@ diff --git a/crates/telar-core/src/case/lib/admission.rs b/crates/telar-core/src
 --- a/crates/telar-core/src/case/lib/admission.rs
 +++ b/crates/telar-core/src/case/lib/admission.rs
 @@ -159,7 +159,15 @@ fn admit_answer(
-         BoundOutcome::FirstHit { .. } => return Ok(Admission::BoundLimit(step.name)),
-         BoundOutcome::Spent { limit } => return Err(bound_reached(&step, limit, Vec::new())),
+         BoundOutcome::FirstHit { .. } => return Ok(Admission::BoundLimit(step.name.clone())),
+         BoundOutcome::Spent { limit } => return Err(bound_reached(step, limit, Vec::new())),
      }
 -    let target = step.authorization();
 +    let target = step.authorization().or_else(|| {

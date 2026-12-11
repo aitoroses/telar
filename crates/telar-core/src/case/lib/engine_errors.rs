@@ -55,6 +55,15 @@ pub struct RecordNoticeRequest {
     pub rendered: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingEvidenceDetail {
+    pub class: String,
+    pub role: String,
+    pub for_role: String,
+    pub field: String,
+    pub kinds: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum EngineError {
     #[error("spec adoption refused: {reason}")]
@@ -131,6 +140,18 @@ pub enum EngineError {
     UnauthorizedClass {
         class: String,
         role: String,
+        guide: Option<String>,
+    },
+    #[error(
+        "role {} acting on behalf of {} for class {} requires evidence at {} with reference kind {}",
+        .detail.role,
+        .detail.for_role,
+        .detail.class,
+        .detail.field,
+        .detail.kinds.join(", ")
+    )]
+    MissingAuthorizationEvidence {
+        detail: Box<MissingEvidenceDetail>,
         guide: Option<String>,
     },
     #[error("open children remain on case {case_id}")]
@@ -255,6 +276,7 @@ impl EngineError {
             Self::WrongSeatLabel { .. } => "WRONG_SEAT_LABEL",
             Self::BoundReached { .. } => "BOUND_REACHED",
             Self::UnauthorizedClass { .. } => "UNAUTHORIZED_CLASS",
+            Self::MissingAuthorizationEvidence { .. } => "MISSING_AUTHORIZATION_EVIDENCE",
             Self::OpenChildrenRemain { .. } => "OPEN_CHILDREN_REMAIN",
             Self::UnsatisfiedNeed { .. } => "UNSATISFIED_NEED",
             Self::InvalidMessage { .. } => "INVALID_MESSAGE",
@@ -281,56 +303,19 @@ impl EngineError {
 
     #[must_use]
     pub fn guide(&self) -> Option<&str> {
-        match self {
-            Self::InvalidAnswerShape { guide, .. }
-            | Self::WrongRole { guide, .. }
-            | Self::WrongSeatLabel { guide, .. }
-            | Self::BoundReached { guide, .. }
-            | Self::UnauthorizedClass { guide, .. }
-            | Self::OpenChildrenRemain { guide, .. }
-            | Self::UnsatisfiedNeed { guide, .. }
-            | Self::WithdrawNotAllowedInState { guide, .. } => guide.as_deref(),
-            Self::AdoptionRefused { .. }
-            | Self::CaseMoveRefused { .. }
-            | Self::Store(_)
-            | Self::Replay(_)
-            | Self::UnknownProtocol { .. }
-            | Self::ForbiddenInitialField { .. }
-            | Self::PredecessorNotClosed { .. }
-            | Self::PredecessorProtocolMismatch { .. }
-            | Self::PredecessorFieldMissing { .. }
-            | Self::InvalidCaseData { .. }
-            | Self::UnknownCheck { .. }
-            | Self::InvalidCheckArgs { .. }
-            | Self::UnknownCase { .. }
-            | Self::CaseNotOpen { .. }
-            | Self::UnknownSeat { .. }
-            | Self::SeatClosed { .. }
-            | Self::InvalidSeatBinding { .. }
-            | Self::SeatNotEligible { .. }
-            | Self::BindingKindMismatch { .. }
-            | Self::SeatKeyUnresolved { .. }
-            | Self::UnknownRole { .. }
-            | Self::InvalidMessage { .. }
-            | Self::InvalidCancel { .. }
-            | Self::StepLoopLimit { .. }
-            | Self::SendGate { .. }
-            | Self::Gate(_)
-            | Self::SendGateRequired { .. }
-            | Self::SendGateUndeclared
-            | Self::ComputedCheckNotObservable { .. }
-            | Self::EvaluatorFailed { .. }
-            | Self::AmbiguousStep { .. }
-            | Self::NoDecision { .. }
-            | Self::DebtNotOpen { .. }
-            | Self::MessageNotDelivered { .. }
-            | Self::UnknownPendingAction { .. }
-            | Self::InvalidEvidence { .. }
-            | Self::WaitCycle { .. }
-            | Self::InvalidWait { .. }
-            | Self::WithdrawNotAllowed { .. }
-            | Self::CheckpointInvalid { .. } => None,
+        if let Self::InvalidAnswerShape { guide, .. }
+        | Self::WrongRole { guide, .. }
+        | Self::WrongSeatLabel { guide, .. }
+        | Self::BoundReached { guide, .. }
+        | Self::UnauthorizedClass { guide, .. }
+        | Self::MissingAuthorizationEvidence { guide, .. }
+        | Self::OpenChildrenRemain { guide, .. }
+        | Self::UnsatisfiedNeed { guide, .. }
+        | Self::WithdrawNotAllowedInState { guide, .. } = self
+        {
+            return guide.as_deref();
         }
+        None
     }
 
     #[must_use]

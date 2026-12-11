@@ -219,7 +219,8 @@
         "class": {"$ref": "#/$defs/name"},
         "by_seat": {"$ref": "#/$defs/seat_id"},
         "by_role": {"$ref": "#/$defs/name"},
-        "on_behalf_of": {"$ref": "#/$defs/name"}
+        "on_behalf_of": {"$ref": "#/$defs/name"},
+        "evidence": {"$ref": "#/$defs/evidenceRefs"}
       }
     },
     "message-recorded": {

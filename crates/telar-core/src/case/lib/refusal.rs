@@ -68,6 +68,15 @@ pub(super) fn error_fix(err: &EngineError) -> String {
     if let EngineError::UnauthorizedClass { class, .. } = err {
         return format!("submit from a seat authorized for class {class}");
     }
+    if let EngineError::MissingAuthorizationEvidence { detail, .. } = err {
+        return format!(
+            "cite a reference with kind {} at {} to exercise class {} on behalf of {}",
+            detail.kinds.join(", "),
+            detail.field,
+            detail.class,
+            detail.for_role,
+        );
+    }
     if let EngineError::BindingKindMismatch { role, binding } = err {
         return format!("bind {role} by {binding}");
     }
@@ -414,6 +423,11 @@ pub(super) fn attach_step_guide(
             role,
             guide: g,
         };
+    }
+    if let EngineError::MissingAuthorizationEvidence { detail, guide } = err {
+        let resolved = ClassName::new(&detail.class).ok();
+        let g = guide.or_else(|| auth_guide(spec, step, resolved.as_ref(), data));
+        return EngineError::MissingAuthorizationEvidence { detail, guide: g };
     }
     if let EngineError::OpenChildrenRemain { case_id, guide } = err {
         return EngineError::OpenChildrenRemain {

@@ -226,11 +226,11 @@ Mapped type turning a [`StructContract`](#structcontract) into the step argument
 ### `AuthClass`
 
 ```ts
-import type { AnyCheck, AnyRole, AuthClass, DelegationInput, NonEmpty } from "telar/spec";
-type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AuthClass<"ops">, { readonly kind: "class"; readonly name: "ops"; readonly authorized: NonEmpty<AnyRole>; readonly delegatedWhenAway?: readonly DelegationInput[]; readonly requires: readonly AnyCheck[]; readonly admitsImpossible: boolean; readonly guide?: string }> = true;
+import type { AnyCheck, AnyRole, AuthClass, DelegationInput, EvidenceDelegationInput, NonEmpty } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AuthClass<"ops">, { readonly kind: "class"; readonly name: "ops"; readonly authorized: NonEmpty<AnyRole>; readonly delegatedWhenAway?: readonly DelegationInput[]; readonly delegatedWithEvidence?: readonly EvidenceDelegationInput[]; readonly requires: readonly AnyCheck[]; readonly admitsImpossible: boolean; readonly guide?: string }> = true;
 ```
 
-Frozen authorization class AST returned by [`defineClass`](spec-core.md#defineclass), naming `authorized` roles, optional `delegatedWhenAway` delegations, required `requires` checks, `admitsImpossible`, and optional `guide`. See [Class](../learn/02-protocols-and-needs.md#class) and [Authorization](../learn/02-protocols-and-needs.md#authorization).
+Frozen authorization class AST returned by [`defineClass`](spec-core.md#defineclass), naming `authorized` roles, optional `delegatedWhenAway` and `delegatedWithEvidence` delegations, required `requires` checks, `admitsImpossible`, and optional `guide`. See [Class](../learn/02-protocols-and-needs.md#class) and [Authorization](../learn/02-protocols-and-needs.md#authorization).
 
 ### `BoundByFieldInput`
 
@@ -276,6 +276,33 @@ type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 
 ```
 
 Away-delegation entry inside [`defineClass`](spec-core.md#defineclass) (`delegatedWhenAway`), allowing `role` to act on behalf of `for` when `for` is away. See [Class](../learn/02-protocols-and-needs.md#class) and [Authorization](../learn/02-protocols-and-needs.md#authorization).
+
+### `EvidenceDelegationInput`
+
+```ts
+import type { AnyRole, EvidenceDelegationInput, NonEmpty } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<EvidenceDelegationInput, { readonly role: AnyRole; readonly for: AnyRole; readonly field: string; readonly kinds: NonEmpty<string> }> = true;
+```
+
+Evidence-gated delegation entry inside [`defineClass`](spec-core.md#defineclass) (`delegatedWithEvidence`), allowing `role` to act on behalf of `for` (`for` must be listed in `authorized`, `role !== for`, and at most one entry per `role`) when the answer payload carries a matching reference at `field`.
+
+`field` traverses the answer payload with `.` or `/` segment separators (trimmed, non-blank segments) and `*` wildcards over arrays; at the leaf it reads either a single reference object or an array of objects, keeping items whose `kind` is in `kinds` and that carry a non-blank `id` or `url`. Authority resolves in precedence order: direct `authorized` membership first, then an applicable `delegatedWhenAway` entry while `for` is away, and `delegatedWithEvidence` only when neither earlier rule applies. This gate validates the presence and shape of a citation in the answer payload and records it on `authorization-recorded`; it does not verify the external message or its author ([ADR 0051](../adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)).
+
+```ts
+import { defineClass, role } from "telar/spec";
+
+const owner = role("owner", { view: "all" });
+const proxy = role("proxy", { view: "all" });
+
+export const money = defineClass("money", {
+  authorized: [owner],
+  delegatedWithEvidence: [
+    { role: proxy, for: owner, field: "decisions/*/evidence", kinds: ["user-message"] },
+  ],
+});
+```
+
+See [Class](../learn/02-protocols-and-needs.md#class) and [Authorization](../learn/02-protocols-and-needs.md#authorization).
 
 ### `InlineBound`
 

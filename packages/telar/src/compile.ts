@@ -43,6 +43,7 @@ import type {
   DisplaySectionDecl,
   EffectDecl,
   EngineManagedFieldPolicy,
+  EvidenceDelegationDecl,
   FilesGrantDecl,
   GitGrantDecl,
   GranteeGrantsDecl,
@@ -1628,6 +1629,34 @@ function lowerRoleBriefMap(
   return out;
 }
 
+function isEvidenceBlankCode(code: number): boolean {
+  return (
+    (code >= 0x0009 && code <= 0x000d) ||
+    code === 0x0020 ||
+    code === 0x0085 ||
+    code === 0x00a0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000
+  );
+}
+
+function trimEvidenceBlank(s: string): string {
+  let start = 0;
+  let end = s.length;
+  while (start < end && isEvidenceBlankCode(s.charCodeAt(start))) start += 1;
+  while (end > start && isEvidenceBlankCode(s.charCodeAt(end - 1))) end -= 1;
+  return s.slice(start, end);
+}
+
+function isEvidenceBlank(s: string): boolean {
+  return trimEvidenceBlank(s).length === 0;
+}
+
 function checkUpcasterId(id: string, path: string): string {
   if (!isValidUpcasterId(id)) {
     fail(path, `upcaster id ${JSON.stringify(id)} must be <installation>/upcaster/<name>/<v>`);
@@ -2032,6 +2061,64 @@ export function compile(inst: Installation): TelarSpecV1 {
       }
       return { role: d.role.name, forRole: d.for.name };
     });
+    const authorizedRoleNames = new Set(cls.authorized.map((r) => r.name));
+    const seenEvidenceRoles = new Set<string>();
+    const delegatedWithEvidence =
+      cls.delegatedWithEvidence !== undefined && cls.delegatedWithEvidence.length > 0
+        ? cls.delegatedWithEvidence.map((d, idx): EvidenceDelegationDecl => {
+            const base = `classes.${cls.name}.delegatedWithEvidence[${String(idx)}]`;
+            if (!roleNames.has(d.role.name)) {
+              fail(`${base}.role`, `unknown role ${JSON.stringify(d.role.name)}`);
+            }
+            if (!roleNames.has(d.for.name)) {
+              fail(`${base}.forRole`, `unknown role ${JSON.stringify(d.for.name)}`);
+            }
+            if (seenEvidenceRoles.has(d.role.name)) {
+              fail(
+                `${base}.role`,
+                `duplicate delegatedWithEvidence entry for role ${JSON.stringify(d.role.name)}`,
+              );
+            }
+            seenEvidenceRoles.add(d.role.name);
+            if (d.role.name === d.for.name) {
+              fail(`${base}.forRole`, "delegation role and forRole must differ");
+            }
+            if (!authorizedRoleNames.has(d.for.name)) {
+              fail(
+                `${base}.forRole`,
+                `forRole ${JSON.stringify(d.for.name)} must be listed in authorizedRoles`,
+              );
+            }
+            if (
+              isEvidenceBlank(d.field) ||
+              d.field
+                .split(/[./]/)
+                .some((seg) => isEvidenceBlank(seg) || trimEvidenceBlank(seg) !== seg)
+            ) {
+              fail(`${base}.field`, `invalid evidence field path ${JSON.stringify(d.field)}`);
+            }
+            const [firstKind, ...restKinds] = d.kinds;
+            const seenKinds = new Set<string>();
+            for (const [kIdx, kind] of d.kinds.entries()) {
+              if (isEvidenceBlank(kind)) {
+                fail(`${base}.kinds[${String(kIdx)}]`, "evidence kind must not be empty");
+              }
+              if (seenKinds.has(kind)) {
+                fail(
+                  `${base}.kinds[${String(kIdx)}]`,
+                  `duplicate evidence kind ${JSON.stringify(kind)}`,
+                );
+              }
+              seenKinds.add(kind);
+            }
+            return {
+              role: d.role.name,
+              forRole: d.for.name,
+              field: d.field,
+              kinds: [firstKind, ...restKinds],
+            };
+          })
+        : undefined;
     const requires = cls.requires.map((c, idx) =>
       registerCheck(ctx, c, `classes.${cls.name}.requires[${String(idx)}]`),
     );
@@ -2041,6 +2128,7 @@ export function compile(inst: Installation): TelarSpecV1 {
     classes[cls.name] = {
       authorizedRoles: [firstAuth.name, ...restAuth.map((r) => r.name)],
       ...(delegated !== undefined ? { delegatedWhenAway: delegated } : {}),
+      ...(delegatedWithEvidence !== undefined ? { delegatedWithEvidence } : {}),
       requires,
       admitsImpossible: cls.admitsImpossible,
       ...(cls.guide !== undefined ? { guide: cls.guide } : {}),
