@@ -159,7 +159,11 @@ impl JsTransport {
                 message,
             })
         };
-        let sdk = sdk_js_modules().map_err(|message| PluginError::BadDeclare { message })?;
+        let sdk = if module.source().contains("telar/") {
+            sdk_js_modules().map_err(|message| PluginError::BadDeclare { message })?
+        } else {
+            &[]
+        };
         let host = JsHostPowers {
             allowed_capabilities: installation_capabilities(),
             process_bridge: bridges.process,

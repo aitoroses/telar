@@ -6,7 +6,7 @@ use super::js_transport::{JsFactory, JsTransport, installation_capabilities};
 use super::lock_schema::validate_lock_document;
 use super::refusal::cli_refusal;
 use super::release::{CachePolicy, GitHubRelease};
-use super::sdk::{is_sdk_module_key, is_sdk_specifier, sdk_js_modules};
+use super::sdk::{is_sdk_module_key, is_sdk_specifier, sdk_js_modules_with};
 use super::typescript::strip_types;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -47,7 +47,6 @@ struct LockedImport {
 struct LockedModule {
     source: String,
     verified: VerifiedModule,
-    prepared: VerifiedModule,
 }
 
 type InstallationPlugin = (Namespace, Arc<JsFactory>);
@@ -91,7 +90,8 @@ pub(super) fn verified_installation_in_with(
             "configuration imports more than one installation",
         )));
     }
-    Ok(Some((first.source, first.prepared)))
+    let prepared = prepare_module(&first.source, first.verified).map_err(installation_error)?;
+    Ok(Some((first.source, prepared)))
 }
 
 pub(super) fn verified_locked_installation_in_with(
@@ -166,16 +166,25 @@ fn eval_and_cache_locked_config(
     cache: CachePolicy,
 ) -> Result<EvaluatedConfig, Refusal> {
     let compiled = strip_types(CONFIG, config).map_err(installation_error)?;
+    let mut needs_sdk = compiled.contains("telar/");
     let mut sources = vec![ModuleSource {
         path: CONFIG.to_owned(),
         source: compiled,
     }];
-    sources.extend_from_slice(sdk_js_modules().map_err(installation_error)?);
     for module in loaded {
+        let prepared =
+            prepare_module(&module.source, module.verified).map_err(installation_error)?;
+        let prepared_source = prepared.source().to_owned();
+        if prepared_source.contains("telar/") {
+            needs_sdk = true;
+        }
         sources.push(ModuleSource {
             path: module.source,
-            source: module.prepared.source().to_owned(),
+            source: prepared_source,
         });
+    }
+    if needs_sdk {
+        sources.extend_from_slice(sdk_js_modules_with(cache).map_err(installation_error)?);
     }
     let deadline = CallDeadline::default_call();
     let evaluated = eval_config_module(CONFIG, &sources, Limits::standard(), move || {
@@ -199,15 +208,10 @@ fn load_locked_modules(
     while let Some(source) = queue.pop_front() {
         let bytes = read_module_in_with(dir, &source, cache).map_err(installation_error)?;
         let verified = pinned_module(lock, &source, &bytes)?;
-        let prepared = prepare_module(&source, verified.clone()).map_err(installation_error)?;
         if !source.starts_with("github:") {
             enqueue_runtime_imports(&source, verified.source(), &mut seen, &mut queue)?;
         }
-        modules.push(LockedModule {
-            source,
-            verified,
-            prepared,
-        });
+        modules.push(LockedModule { source, verified });
     }
     Ok(modules)
 }

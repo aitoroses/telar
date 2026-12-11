@@ -1,5 +1,8 @@
+use super::release::{CachePolicy, telar_cache};
 use super::typescript::strip_types;
+use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
+use telar_core::protocol::sha256_hex;
 use telar_js::ModuleSource;
 use telar_powers::files::FilesPower;
 
@@ -236,11 +239,68 @@ pub(super) fn is_sdk_module_key(key: &str) -> bool {
     is_sdk_specifier(key) || key.starts_with("telar/")
 }
 
+#[derive(Serialize, Deserialize)]
+struct CachedModule {
+    path: String,
+    source: String,
+}
+
 pub(super) fn sdk_js_modules() -> Result<&'static [ModuleSource], String> {
+    sdk_js_modules_with(CachePolicy::ReadOnly)
+}
+
+pub(super) fn sdk_js_modules_with(policy: CachePolicy) -> Result<&'static [ModuleSource], String> {
     COMPILED_SDK
-        .get_or_init(build_sdk_js_modules)
+        .get_or_init(|| load_or_build_sdk_js_modules(policy))
         .as_deref()
         .map_err(Clone::clone)
+}
+
+fn sdk_cache_key() -> String {
+    let mut inputs = String::from(env!("CARGO_PKG_VERSION"));
+    for (specifier, entry) in SDK_ENTRYPOINTS {
+        inputs.extend(["\0", *specifier, "\0", *entry]);
+    }
+    for (rel, source) in SDK_FILES {
+        inputs.extend(["\0", *rel, "\0", *source]);
+    }
+    sha256_hex(&inputs)
+}
+
+fn load_or_build_sdk_js_modules(policy: CachePolicy) -> Result<Vec<ModuleSource>, String> {
+    let key = sdk_cache_key();
+    if let Ok((cache, entry)) = telar_cache(&["sdk-js", &key])
+        && let Ok(raw) = cache.read_to_string(&entry)
+        && let Ok(cached) = serde_json::from_str::<Vec<CachedModule>>(&raw)
+    {
+        return Ok(cached
+            .into_iter()
+            .map(|item| ModuleSource {
+                path: item.path,
+                source: item.source,
+            })
+            .collect());
+    }
+    let built = build_sdk_js_modules()?;
+    if policy == CachePolicy::ReadWrite
+        && let Ok((cache, entry)) = telar_cache(&["sdk-js", &key])
+    {
+        let payload: Vec<CachedModule> = built
+            .iter()
+            .map(|item| CachedModule {
+                path: item.path.clone(),
+                source: item.source.clone(),
+            })
+            .collect();
+        if let Ok(encoded) = serde_json::to_string(&payload) {
+            drop(
+                cache
+                    .ensure_root()
+                    .and_then(|()| cache.write_new_string(&entry, &encoded)),
+            );
+        }
+    }
+    Ok(built)
 }
 
 fn build_sdk_js_modules() -> Result<Vec<ModuleSource>, String> {
