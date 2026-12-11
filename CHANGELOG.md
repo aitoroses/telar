@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.14.1](https://github.com/aitoroses/telar/compare/v6.14.0...v6.14.1) (2026-12-11)
+
+
+### Performance Improvements
+
+* **ci:** diff-scope and parallelize script checks and test harness ([#560](https://github.com/aitoroses/telar/issues/560)) ([0e74c1f](https://github.com/aitoroses/telar/commit/0e74c1f87a96693b825be50954312dd91450cc46))
+
 ## [6.14.0](https://github.com/aitoroses/telar/compare/v6.13.0...v6.14.0) (2026-12-11)
 
 
