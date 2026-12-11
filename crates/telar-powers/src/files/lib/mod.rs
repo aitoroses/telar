@@ -14,7 +14,10 @@ use telar_core::world::{Grant, GrantError, PowerKind};
 use thiserror::Error;
 
 mod identity;
+mod wal_snapshot;
 mod watch;
+
+use self::wal_snapshot::open_guarded_ro_snapshot_connection;
 
 pub use self::identity::FileIdentity;
 pub use self::watch::{FileWatcher, WatchChange};
@@ -539,6 +542,14 @@ impl FilesPower {
     pub fn open_existing_sqlite(&self, relative_path: &str) -> Result<GrantedSqlite, FilesError> {
         let candidate = self.validate_existing_sqlite_target(relative_path)?;
         GrantedSqlite::hardened(open_guarded_ro_connection(&candidate)?)
+    }
+
+    pub fn open_existing_sqlite_snapshot(
+        &self,
+        relative_path: &str,
+    ) -> Result<GrantedSqlite, FilesError> {
+        let candidate = self.validate_existing_sqlite_target(relative_path)?;
+        GrantedSqlite::hardened(open_guarded_ro_snapshot_connection(&candidate)?)
     }
 
     pub fn open_existing_sqlite_rw(

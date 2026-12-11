@@ -1,0 +1,32 @@
+{
+  "format": "telar.scenario/1",
+  "id": "t2/advisory-pending-does-not-gate",
+  "title": "an advisory check that has no verdict yet does not hold the guarded step",
+  "spec": "./t2-advisory-check.spec.json",
+  "world": {
+    "clockStart": "2026-01-01T00:00:00Z"
+  },
+  "steps": [
+    {
+      "input": {
+        "kind": "open",
+        "protocol": "release",
+        "data": {
+          "version": "1.0.0"
+        },
+        "as": "r1"
+      },
+      "expect": {
+        "result": {
+          "ok": true
+        },
+        "states": {
+          "$r1": "verified"
+        },
+        "phases": {
+          "$r1": "open"
+        }
+      }
+    }
+  ]
+}

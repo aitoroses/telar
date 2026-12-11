@@ -164,7 +164,6 @@ telar status
 my-team · host paused · 5.0.0 · my-team · 0s ago
   imports  ./installation.ts
 
-your turn   nothing
 stuck       nothing
 running     nothing
 waiting     nothing

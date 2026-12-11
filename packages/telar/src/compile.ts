@@ -577,6 +577,7 @@ function registerCheck(ctx: CompileCtx, c: AnyCheck, path: string): string {
     input,
     ...(c.evaluator !== undefined ? { evaluator: c.evaluator } : {}),
     ...(observe !== undefined ? { observe } : {}),
+    ...(c.advisory === true ? { advisory: true } : {}),
     ...(c.guide !== undefined ? { guide: c.guide } : {}),
   };
   const existing = ctx.checks[c.id];
@@ -804,6 +805,7 @@ function lowerNeed(
   caseFields: ReadonlySet<string>,
   slotNames: ReadonlySet<string>,
   path: string,
+  inAny = false,
 ): NeedDecl {
   const guideProp = (extraFields?: ReadonlySet<string>): { readonly guide?: string } => {
     if (need.guide === undefined) return {};
@@ -815,6 +817,9 @@ function lowerNeed(
   switch (need.kind) {
     case "check-need": {
       const id = registerCheck(ctx, need.check, `${path}.check`);
+      if (inAny && need.check.advisory === true) {
+        fail(`${path}.check`, `advisory check ${JSON.stringify(id)} cannot appear inside any`);
+      }
       const checkInput = ctx.checks[id]?.input;
       const extra = checkInput !== undefined ? schemaFieldSet(ctx, checkInput) : undefined;
       return {
@@ -830,10 +835,10 @@ function lowerNeed(
       return {
         kind: "any",
         of: [
-          lowerNeed(ctx, first, caseFields, slotNames, `${path}.of[0]`),
-          lowerNeed(ctx, second, caseFields, slotNames, `${path}.of[1]`),
+          lowerNeed(ctx, first, caseFields, slotNames, `${path}.of[0]`, true),
+          lowerNeed(ctx, second, caseFields, slotNames, `${path}.of[1]`, true),
           ...rest.map((item, idx) =>
-            lowerNeed(ctx, item, caseFields, slotNames, `${path}.of[${String(idx + 2)}]`),
+            lowerNeed(ctx, item, caseFields, slotNames, `${path}.of[${String(idx + 2)}]`, true),
           ),
         ],
         ...guideProp(),
@@ -1564,6 +1569,12 @@ function lowerDisplay(
   if (display.title !== undefined) {
     validateTemplate(display.title, caseFields, `${path}.title`);
   }
+  if (display.prompt !== undefined) {
+    validateTemplate(display.prompt, caseFields, `${path}.prompt`);
+  }
+  if (display.link !== undefined) {
+    validateTemplate(display.link, caseFields, `${path}.link`);
+  }
   const fields =
     display.fields !== undefined
       ? lowerDisplayFields(display.fields, caseFields, `${path}.fields`)
@@ -1574,6 +1585,8 @@ function lowerDisplay(
       : undefined;
   return {
     ...(display.title !== undefined ? { title: display.title } : {}),
+    ...(display.prompt !== undefined ? { prompt: display.prompt } : {}),
+    ...(display.link !== undefined ? { link: display.link } : {}),
     ...(fields !== undefined ? { fields } : {}),
     ...(sections !== undefined ? { sections } : {}),
   };

@@ -1922,7 +1922,7 @@ pub(crate) mod tests {
                 "case \"$1\" in\n",
                 "  wake-new) cat >/dev/null; printf '{{\"ref\":\"thread-%s\",\"state\":\"working\"}}\\n' \"${{2#s-00000}}\" ;;\n",
                 "  wake-resume) cat >/dev/null; printf '{{\"ref\":\"%s\",\"state\":\"working\"}}\\n' \"$2\" ;;\n",
-                "  poll) m=\"$(cat \"$MODE\" 2>/dev/null || printf 'working')\"; printf '{{\"ref\":\"%s\",\"state\":\"%s\"}}\\n' \"$2\" \"$m\" ;;\n",
+                "  poll) if [ -f \"$MODE.$2\" ]; then cat \"$MODE.$2\"; exit 0; fi; m=\"$(cat \"$MODE\" 2>/dev/null || printf 'working')\"; printf '{{\"ref\":\"%s\",\"state\":\"%s\"}}\\n' \"$2\" \"$m\" ;;\n",
                 "  end) printf 'END ref=%s seat=%s\\n' \"$2\" \"$3\" >> \"$LOG\" ;;\n",
                 "esac\n"
             ),
@@ -2737,5 +2737,426 @@ pub(crate) mod tests {
         let c1 = case_cost_json(&w, "c-000001");
         assert_eq!((&c1["known"], &c1["usd"]), (&json!(true), &json!(2.0)));
         w.telar().args(["-i", "acme", "replay"]).assert().code(0);
+    }
+
+    fn turn_json(w: &World, seat: &str) -> Value {
+        let path = w.xdg[2].join(format!("telar/acme/turns/{seat}.json"));
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn stuck_notice_count(w: &World) -> usize {
+        w.payloads("message-recorded")
+            .into_iter()
+            .filter(|p| p["message_kind"] == json!("stuck-notice"))
+            .count()
+    }
+
+    const HTTP_503_INITIAL_FAIL: &str = "wake-new:s-000001=RUNNER_ERROR==runner:wake: upstream returned HTTP 503 Service Unavailable\n";
+
+    fn assert_empty_thread_phase(w: &World, phase: &str, wakes: usize, notices: usize) {
+        let turn = turn_json(w, "s-000001");
+        assert_eq!(count_calls(w, "wake-new"), wakes);
+        assert_eq!(turn["phase"], json!(phase));
+        assert_eq!(turn["thread"], json!(""));
+        assert_eq!(turn["reason"]["kind"], json!("wake-failed"));
+        assert_eq!(stuck_notice_count(w), notices);
+    }
+
+    fn assert_recovered_initial_wake(w: &World, wakes: usize) {
+        let turn = turn_json(w, "s-000001");
+        assert_eq!(count_calls(w, "wake-new"), wakes);
+        assert_eq!(turn["phase"], json!("woken"));
+        assert_eq!(turn["thread"], json!("thread-1"));
+        assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
+        assert_eq!(runner_errors_json(w), json!({}));
+        assert_eq!(stuck_notices_json(w), json!({}));
+        w.telar().args(["status", "--check"]).assert().code(0);
+    }
+
+    #[test]
+    fn transient_http_503_initial_wake_recovers_with_backoff_and_no_empty_thread() {
+        let w = init_backoff_world("http-503-initial-wake-recovery", 5_000);
+        let t0 = real_now_ms();
+        let mut clock = ManualClock::new(TimestampMs::new(t0));
+        fs::write(&w.fail, HTTP_503_INITIAL_FAIL).unwrap();
+
+        let p1 = host_pass_at(&w, &mut clock, t0);
+        assert!(
+            p1.contains("HTTP 503") && !p1.contains("STUCK_NOTICE "),
+            "{p1}"
+        );
+        assert_empty_thread_phase(&w, "wake-failed", 1, 0);
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(4_999)), "");
+        assert_eq!(count_calls(&w, "wake-new"), 1);
+
+        let p2 = host_pass_at(&w, &mut clock, t0.saturating_add(5_000));
+        assert!(
+            p2.contains("STUCK_NOTICE ") && p2.contains("HTTP 503"),
+            "{p2}"
+        );
+        assert_empty_thread_phase(&w, "stuck", 2, 1);
+        w.telar().args(["status", "--check"]).assert().code(1);
+
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(6_000)), "");
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(14_999)), "");
+        assert_eq!(count_calls(&w, "wake-new"), 2);
+
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(15_000)), "");
+        assert_empty_thread_phase(&w, "stuck", 3, 1);
+
+        fs::remove_file(&w.fail).unwrap();
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(34_999)), "");
+        assert_eq!(count_calls(&w, "wake-new"), 3);
+
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(35_000)), "");
+        assert_recovered_initial_wake(&w, 4);
+    }
+
+    fn seed_preexisting_empty_thread_stuck(tag: &str, t0: i64) -> (World, ManualClock) {
+        let w = init_backoff_world(tag, 5_000);
+        let mut clock = ManualClock::new(TimestampMs::new(t0));
+        fs::write(&w.fail, HTTP_503_INITIAL_FAIL).unwrap();
+        assert!(host_pass_at(&w, &mut clock, t0).contains("HTTP 503"));
+        assert!(host_pass_at(&w, &mut clock, t0.saturating_add(5_000)).contains("STUCK_NOTICE "));
+        assert_eq!(turn_json(&w, "s-000001")["phase"], json!("stuck"));
+        assert_eq!(turn_json(&w, "s-000001")["thread"], json!(""));
+        fs::remove_file(w.xdg[2].join("telar/acme/runner-errors.json")).unwrap();
+        (w, clock)
+    }
+
+    #[test]
+    fn preexisting_stuck_empty_thread_wake_failed_recovers_without_duplicate_notice() {
+        let t0 = real_now_ms();
+        let (w, mut clock) = seed_preexisting_empty_thread_stuck("preexisting-503-outage", t0);
+
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(10_000)), "");
+        assert_eq!(
+            (count_calls(&w, "wake-new"), stuck_notice_count(&w)),
+            (3, 1)
+        );
+        assert!(stuck_notices_json(&w).get("s-000001").is_some());
+        w.telar().args(["status", "--check"]).assert().code(1);
+
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(14_999)), "");
+        assert_eq!(count_calls(&w, "wake-new"), 3);
+
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(15_000)), "");
+        assert_eq!(
+            (count_calls(&w, "wake-new"), stuck_notice_count(&w)),
+            (4, 1)
+        );
+        w.telar().args(["status", "--check"]).assert().code(1);
+
+        fs::remove_file(&w.fail).unwrap();
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(25_000)), "");
+        assert_eq!(
+            (
+                count_calls(&w, "wake-new"),
+                turn_json(&w, "s-000001")["phase"].clone(),
+                turn_json(&w, "s-000001")["thread"].clone()
+            ),
+            (5, json!("woken"), json!("thread-1"))
+        );
+        assert_eq!(
+            (runner_errors_json(&w), stuck_notices_json(&w)),
+            (json!({}), json!({}))
+        );
+        w.telar().args(["status", "--check"]).assert().code(0);
+
+        let (w2, mut clock2) = seed_preexisting_empty_thread_stuck("preexisting-503-ready", t0);
+        fs::remove_file(&w2.fail).unwrap();
+        assert_eq!(host_pass_at(&w2, &mut clock2, t0.saturating_add(6_000)), "");
+        assert_eq!(
+            (
+                turn_json(&w2, "s-000001")["phase"].clone(),
+                turn_json(&w2, "s-000001")["thread"].clone(),
+                stuck_notices_json(&w2)
+            ),
+            (json!("woken"), json!("thread-1"), json!({}))
+        );
+        w2.telar().args(["status", "--check"]).assert().code(0);
+    }
+
+    fn seed_followup_http_503_stuck(tag: &str, t0: i64) -> (World, ManualClock) {
+        let w = init_backoff_world_with(tag, 5_000, "bindings: { worker: { by: \"all\" } }, ");
+        let mut clock = ManualClock::new(TimestampMs::new(t0));
+        assert_eq!(host_pass_at(&w, &mut clock, t0), "");
+        fs::write(&w.mode, "idle").unwrap();
+        fs::write(
+            &w.events,
+            r#"[{"key":"e2","at":"2026-01-01T00:00:00.000Z","data":{"title":"Second"}}]"#,
+        )
+        .unwrap();
+        fs::write(
+            &w.fail,
+            "wake-resume:thread-1=RUNNER_ERROR==runner:wake: upstream returned HTTP 503 Service Unavailable\n",
+        )
+        .unwrap();
+        assert!(host_pass_at(&w, &mut clock, t0.saturating_add(1_000)).contains("HTTP 503"));
+        assert!(host_pass_at(&w, &mut clock, t0.saturating_add(6_000)).contains("STUCK_NOTICE "));
+        assert_eq!(
+            (
+                turn_json(&w, "s-000001")["phase"].clone(),
+                stuck_notice_count(&w)
+            ),
+            (json!("stuck"), 1)
+        );
+        (w, clock)
+    }
+
+    #[test]
+    fn interrupted_stuck_notice_delivery_emits_one_notice_on_later_retry() {
+        let w = init_backoff_world("interrupted-notice-delivery", 5_000);
+        let t0 = real_now_ms();
+        let mut clock = ManualClock::new(TimestampMs::new(t0));
+        fs::write(&w.fail, HTTP_503_INITIAL_FAIL).unwrap();
+        assert!(host_pass_at(&w, &mut clock, t0).contains("HTTP 503"));
+
+        let db = rusqlite::Connection::open(w.xdg[1].join("telar/acme/trail.sqlite")).unwrap();
+        db.execute_batch("CREATE TRIGGER block_notice BEFORE INSERT ON facts WHEN NEW.kind = 'message-recorded' BEGIN SELECT RAISE(ABORT, 'interrupted'); END;")
+            .unwrap();
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(5_000)), "");
+        assert_empty_thread_phase(&w, "stuck", 2, 0);
+        assert!(turn_json(&w, "s-000001").get("notifiedEpisode").is_some());
+        assert!(
+            runner_errors_json(&w)["s-000001"]
+                .get("notifiedEpisode")
+                .is_none()
+        );
+        assert_eq!(stuck_notices_json(&w), json!({}));
+
+        db.execute_batch("DROP TRIGGER block_notice;").unwrap();
+        let p3 = host_pass_at(&w, &mut clock, t0.saturating_add(15_000));
+        assert!(p3.contains("STUCK_NOTICE "), "{p3}");
+        assert_empty_thread_phase(&w, "stuck", 3, 1);
+        assert!(
+            runner_errors_json(&w)["s-000001"]
+                .get("notifiedEpisode")
+                .is_some()
+        );
+        assert!(stuck_notices_json(&w).get("runner:s-000001").is_some());
+
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(35_000)), "");
+        assert_empty_thread_phase(&w, "stuck", 4, 1);
+
+        fs::remove_file(&w.fail).unwrap();
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(75_000)), "");
+        assert_recovered_initial_wake(&w, 5);
+    }
+
+    #[test]
+    fn interrupted_after_notice_commit_emits_no_second_notice_on_retry() {
+        let w = init_backoff_world("interrupted-after-commit", 5_000);
+        let t0 = real_now_ms();
+        let mut clock = ManualClock::new(TimestampMs::new(t0));
+        fs::write(&w.fail, HTTP_503_INITIAL_FAIL).unwrap();
+        assert!(host_pass_at(&w, &mut clock, t0).contains("HTTP 503"));
+        assert!(host_pass_at(&w, &mut clock, t0.saturating_add(5_000)).contains("STUCK_NOTICE "));
+        assert_empty_thread_phase(&w, "stuck", 2, 1);
+
+        let err_path = w.xdg[2].join("telar/acme/runner-errors.json");
+        let mut errs = runner_errors_json(&w);
+        errs["s-000001"]
+            .as_object_mut()
+            .unwrap()
+            .remove("notifiedEpisode");
+        fs::write(&err_path, serde_json::to_string_pretty(&errs).unwrap()).unwrap();
+        fs::write(w.xdg[2].join("telar/acme/stuck-notices.json"), "{}").unwrap();
+
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(15_000)), "");
+        assert_empty_thread_phase(&w, "stuck", 3, 1);
+        assert_eq!(
+            runner_errors_json(&w)["s-000001"]["consecutiveFailures"],
+            json!(3)
+        );
+        assert!(
+            runner_errors_json(&w)["s-000001"]
+                .get("notifiedEpisode")
+                .is_some()
+        );
+
+        fs::remove_file(&w.fail).unwrap();
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(35_000)), "");
+        assert_recovered_initial_wake(&w, 4);
+    }
+
+    #[test]
+    fn legacy_record_without_outage_cursor_does_not_suppress_new_outage_notice() {
+        let w = init_backoff_world("legacy-cursor-new-outage", 5_000);
+        let t0 = real_now_ms();
+        let mut clock = ManualClock::new(TimestampMs::new(t0));
+        fs::write(&w.fail, HTTP_503_INITIAL_FAIL).unwrap();
+        assert!(host_pass_at(&w, &mut clock, t0).contains("HTTP 503"));
+        assert!(host_pass_at(&w, &mut clock, t0.saturating_add(5_000)).contains("STUCK_NOTICE "));
+        assert_empty_thread_phase(&w, "stuck", 2, 1);
+
+        fs::write(
+            &w.fail,
+            "wake-new:s-000001=RUNNER_ERROR==runner:wake: upstream returned HTTP 502 Bad Gateway\n",
+        )
+        .unwrap();
+        assert!(host_pass_at(&w, &mut clock, t0.saturating_add(15_000)).contains("HTTP 502"));
+        assert_eq!(stuck_notices_json(&w), json!({}));
+
+        fs::write(&w.fail, HTTP_503_INITIAL_FAIL).unwrap();
+        assert!(host_pass_at(&w, &mut clock, t0.saturating_add(20_000)).contains("HTTP 503"));
+        let err_path = w.xdg[2].join("telar/acme/runner-errors.json");
+        let mut errs = runner_errors_json(&w);
+        errs["s-000001"]
+            .as_object_mut()
+            .unwrap()
+            .remove("firstFailedSeq");
+        fs::write(&err_path, serde_json::to_string_pretty(&errs).unwrap()).unwrap();
+
+        let p5 = host_pass_at(&w, &mut clock, t0.saturating_add(25_000));
+        assert!(
+            p5.contains("STUCK_NOTICE ") && p5.contains("HTTP 503"),
+            "{p5}"
+        );
+        assert_empty_thread_phase(&w, "stuck", 5, 2);
+        assert!(
+            runner_errors_json(&w)["s-000001"]
+                .get("notifiedEpisode")
+                .is_some()
+        );
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(35_000)), "");
+        assert_empty_thread_phase(&w, "stuck", 6, 2);
+    }
+
+    #[test]
+    fn idle_poll_at_backoff_deadline_clears_old_wake_failure() {
+        let t0 = real_now_ms();
+        let (w, mut clock) = seed_followup_http_503_stuck("idle-poll-deadline-clears", t0);
+        let report = json!({
+            "ref": "thread-1",
+            "state": "idle",
+            "answers": [
+                {"case": "c-000001", "payload": {}},
+                {"case": "c-000002", "payload": {}}
+            ]
+        });
+        fs::write(w.mode.with_extension("txt.thread-1"), report.to_string()).unwrap();
+
+        let (polls, resumes) = (count_calls(&w, "poll"), count_calls(&w, "wake-resume"));
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(15_999)), "");
+        assert_eq!(
+            (count_calls(&w, "poll"), count_calls(&w, "wake-resume")),
+            (polls, resumes)
+        );
+        w.telar().args(["status", "--check"]).assert().code(1);
+
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(16_000)), "");
+        assert_eq!(
+            (
+                count_calls(&w, "poll"),
+                count_calls(&w, "wake-resume"),
+                turn_json(&w, "s-000001")["phase"].clone()
+            ),
+            (polls.saturating_add(1), resumes, json!("clear"))
+        );
+        assert_eq!(
+            (runner_errors_json(&w), stuck_notices_json(&w)),
+            (json!({}), json!({}))
+        );
+        w.telar().args(["status", "--check"]).assert().code(0);
+    }
+
+    #[test]
+    fn poll_returning_work_for_same_backed_off_digest_still_waits_out_backoff() {
+        let t0 = real_now_ms();
+        let (w, mut clock) = seed_followup_http_503_stuck("poll-work-same-digest-backoff", t0);
+        let report = r#"{"ref":"thread-1","state":"idle","work":[{"id":"w-1","startedAt":"2026-11-30T10:00:00.000Z","endedAt":"2026-11-30T10:00:05.000Z"}]}"#;
+        fs::write(w.mode.with_extension("txt.thread-1"), report).unwrap();
+
+        let (polls, resumes) = (count_calls(&w, "poll"), count_calls(&w, "wake-resume"));
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(7_000)), "");
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(15_999)), "");
+        assert_eq!(
+            (count_calls(&w, "poll"), count_calls(&w, "wake-resume")),
+            (polls, resumes)
+        );
+        assert_eq!(w.payloads("work-recorded").len(), 0);
+
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(16_000)), "");
+        assert_eq!(
+            (count_calls(&w, "poll"), count_calls(&w, "wake-resume")),
+            (polls.saturating_add(1), resumes.saturating_add(1))
+        );
+        assert_eq!(w.payloads("work-recorded").len(), 1);
+        assert_eq!(
+            turn_json(&w, "s-000001")["reason"]["kind"],
+            json!("wake-failed")
+        );
+        assert_eq!(
+            runner_errors_json(&w)["s-000001"]["nextRetryAtMs"],
+            json!(t0.saturating_add(36_000))
+        );
+
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(35_999)), "");
+        assert_eq!(
+            (count_calls(&w, "poll"), count_calls(&w, "wake-resume")),
+            (polls.saturating_add(1), resumes.saturating_add(1))
+        );
+
+        fs::remove_file(&w.fail).unwrap();
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(36_000)), "");
+        assert_eq!(turn_json(&w, "s-000001")["phase"], json!("woken"));
+        assert_eq!(
+            (runner_errors_json(&w), stuck_notices_json(&w)),
+            (json!({}), json!({}))
+        );
+        w.telar().args(["status", "--check"]).assert().code(0);
+    }
+
+    #[test]
+    fn followup_wake_http_503_recovers_after_backoff() {
+        let t0 = real_now_ms();
+        let (w, mut clock) = seed_followup_http_503_stuck("followup-http-503-recovery", t0);
+
+        let resumes = count_calls(&w, "wake-resume");
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(15_999)), "");
+        assert_eq!(count_calls(&w, "wake-resume"), resumes);
+
+        fs::remove_file(&w.fail).unwrap();
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(16_000)), "");
+        assert_eq!(
+            (
+                count_calls(&w, "wake-resume"),
+                turn_json(&w, "s-000001")["phase"].clone(),
+                turn_json(&w, "s-000001")["thread"].clone()
+            ),
+            (resumes.saturating_add(1), json!("woken"), json!("thread-1"))
+        );
+        assert_eq!(
+            (runner_errors_json(&w), stuck_notices_json(&w)),
+            (json!({}), json!({}))
+        );
+        w.telar().args(["status", "--check"]).assert().code(0);
+    }
+
+    #[test]
+    fn ended_idle_without_acting_stays_stopped_past_backoff() {
+        let w = init_backoff_world("ended-idle-stays-stopped", 5_000);
+        let t0 = real_now_ms();
+        let mut clock = ManualClock::new(TimestampMs::new(t0));
+        assert_eq!(host_pass_at(&w, &mut clock, t0), "");
+        fs::write(&w.mode, "idle").unwrap();
+        assert!(host_pass_at(&w, &mut clock, t0.saturating_add(1_000)).contains("STUCK_NOTICE "));
+        assert_eq!(
+            (
+                turn_json(&w, "s-000001")["phase"].clone(),
+                turn_json(&w, "s-000001")["reason"]["kind"].clone()
+            ),
+            (json!("stuck"), json!("ended-idle-without-acting"))
+        );
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(600_000)), "");
+        assert_eq!(
+            (
+                count_calls(&w, "wake-resume"),
+                turn_json(&w, "s-000001")["phase"].clone(),
+                stuck_notice_count(&w)
+            ),
+            (0, json!("stuck"), 1)
+        );
     }
 }

@@ -121,7 +121,7 @@ pub(super) fn evaluate_locked_config_in(dir: &Path) -> Result<EvaluatedConfig, R
     evaluate_locked_config_in_with(dir, CachePolicy::ReadWrite)
 }
 
-pub(super) fn evaluate_locked_config_in_with(
+fn evaluate_locked_config_in_with(
     dir: &Path,
     cache: CachePolicy,
 ) -> Result<EvaluatedConfig, Refusal> {

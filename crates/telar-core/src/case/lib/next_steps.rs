@@ -35,6 +35,7 @@ pub struct NextNeed {
     pub kind: &'static str,
     pub detail: String,
     pub status: NeedStatus,
+    pub advisory: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +114,7 @@ fn next_need(ctx: &StepCtx<'_>, need: &NeedSpec, eval: &mut PeerEval<'_>) -> Nex
         kind,
         detail,
         status,
+        advisory: false,
     };
     match need {
         NeedSpec::Check {
@@ -236,6 +238,7 @@ fn next_state_need(ctx: &StepCtx<'_>, need: &NeedSpec, eval: &mut PeerEval<'_>) 
         kind,
         detail,
         status,
+        advisory: false,
     }
 }
 
@@ -247,7 +250,10 @@ fn next_check_need(
     (check, args, expect): NextCheckSpec<'_>,
     eval: &mut PeerEval<'_>,
 ) -> NextNeed {
-    let status = if any_need_already_met(
+    let advisory = ctx.spec.checks().get(check).is_some_and(|d| d.advisory);
+    let status = if advisory {
+        advisory_check_status(ctx, (check, args, expect))
+    } else if any_need_already_met(
         (ctx.artifacts, ctx.table),
         (ctx.proto, ctx.from),
         need,
@@ -265,6 +271,37 @@ fn next_check_need(
         kind: "check",
         detail: format!("{} {want}", check.as_str()),
         status,
+        advisory,
+    }
+}
+
+fn advisory_check_status(
+    ctx: &StepCtx<'_>,
+    (check, args, expect): NextCheckSpec<'_>,
+) -> NeedStatus {
+    let Some(resolved) = resolve_args(args, &ctx.rec.snapshot.id, &ctx.rec.snapshot.data) else {
+        let waits_on_event = args.values().any(|v| {
+            matches!(
+                v,
+                ArgValue::Answer(_) | ArgValue::Seat(_) | ArgValue::Cause(_)
+            )
+        });
+        return if waits_on_event {
+            NeedStatus::Pending
+        } else {
+            NeedStatus::Blocked
+        };
+    };
+    let key = (check.clone(), ExactCheckArgs(resolved));
+    match ctx
+        .rec
+        .observations
+        .get(&key)
+        .or_else(|| ctx.computed.get(&key))
+    {
+        Some(obs) if *obs != expect => NeedStatus::Failed,
+        Some(_) => NeedStatus::Met,
+        None => NeedStatus::Pending,
     }
 }
 
@@ -307,6 +344,7 @@ fn next_any_need(ctx: &StepCtx<'_>, of: &[NeedSpec], eval: &mut PeerEval<'_>) ->
         kind: "any",
         detail,
         status,
+        advisory: false,
     }
 }
 
@@ -332,6 +370,7 @@ mod tests {
             kind: "check",
             detail: String::from("c ok"),
             status,
+            advisory: false,
         };
         assert_eq!(
             aggregate_any_status(&[mk(NeedStatus::Failed), mk(NeedStatus::Blocked)]),

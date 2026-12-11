@@ -3125,6 +3125,9 @@ mod tests {
                 ago(120_000),
                 StatusCaseKind::YourTurn {
                     roles: vec![String::from("user")],
+                    question: String::from("Approve release for production?"),
+                    link: Some(String::from("https://chat.example/t/release")),
+                    link_label: Some(String::from("Release thread")),
                 },
             ),
             sample_case(
@@ -3268,6 +3271,55 @@ mod tests {
         }
     }
 
+    fn assert_your_turn_rendering(
+        doc: &StatusDoc,
+        rendered: &[Line],
+        text: &str,
+        now: TimestampMs,
+    ) {
+        assert!(
+            text.lines().any(|l| {
+                l == "  Approve release for production?  https://chat.example/t/release"
+            }),
+            "your turn line mismatch:\n{text}"
+        );
+        let your_turn_line = text
+            .lines()
+            .skip_while(|l| *l != "your turn")
+            .nth(1)
+            .unwrap();
+        for forbidden in ["c-000001", "s-0", "f-0", "open", "user", "2m", "brief"] {
+            assert!(
+                !your_turn_line.contains(forbidden),
+                "unexpected {forbidden:?} in {your_turn_line:?}"
+            );
+        }
+        for ptr in ["/yourTurn/0/question", "/yourTurn/0/link"] {
+            let mut mutated = rendered.to_vec();
+            for line in &mut mutated {
+                line.retain(|s| s.source.as_deref() != Some(ptr));
+            }
+            assert!(
+                both_ways_status(doc, &mutated, now)
+                    .unwrap_err()
+                    .starts_with(&format!("(b) {ptr}"))
+            );
+        }
+        let tty_lay = Layout {
+            width: Some(80),
+            color: Toggle::Off,
+            links: Toggle::On,
+            now,
+        };
+        let tty_lines = render::status(doc, &tty_lay);
+        let link_span = tty_lines
+            .iter()
+            .flatten()
+            .find(|s| s.link.as_deref() == Some("https://chat.example/t/release"))
+            .unwrap();
+        assert_eq!(link_span.text, "Release thread");
+    }
+
     #[test]
     fn status_doc_v2_holds_both_ways_and_schema() {
         let now = TimestampMs::new(1_796_800_000_000);
@@ -3302,17 +3354,25 @@ mod tests {
         );
         assert!(!text.contains("[over budget]"), "{text}");
         assert!(text.contains("next: telar case <id>"), "{text}");
+        assert_your_turn_rendering(&doc, &rendered, &text, now);
+        assert_empty_status_doc(&lay, now);
+    }
 
+    fn assert_empty_status_doc(lay: &Layout, now: TimestampMs) {
         let empty = status(&StatusInputs {
             multi_instance: false,
             instances: Vec::new(),
             since: None,
             now,
         });
-        let empty_lines = render::status(&empty, &lay);
+        let empty_lines = render::status(&empty, lay);
         both_ways_status(&empty, &empty_lines, now).unwrap();
         let empty_text = render::plain(&empty_lines);
-        for heading in ["your turn", "stuck", "running", "waiting"] {
+        assert!(
+            !empty_text.contains("your turn"),
+            "empty your turn should be omitted:\n{empty_text}"
+        );
+        for heading in ["stuck", "running", "waiting"] {
             assert!(
                 empty_text
                     .lines()
@@ -3582,6 +3642,7 @@ mod tests {
                 id: Some(String::from("#491")),
                 url: Some(String::from("https://github.com/aitoroses/telar/pull/491")),
                 result: Some(String::from("ok")),
+                advisory: false,
             },
             Link {
                 check: String::from("ci.run"),
@@ -3589,6 +3650,7 @@ mod tests {
                 id: None,
                 url: Some(String::from("https://example.com/runs/7")),
                 result: None,
+                advisory: false,
             },
             Link {
                 check: String::from("local"),
@@ -3596,6 +3658,7 @@ mod tests {
                 id: Some(String::from("n-1")),
                 url: Some(String::from("file:///tmp/not-http")),
                 result: None,
+                advisory: false,
             },
         ]
     }
@@ -4187,6 +4250,9 @@ mod tests {
                 None,
                 StatusCaseKind::YourTurn {
                     roles: vec![String::from("owner")],
+                    question: String::from("Approve parity case?"),
+                    link: Some(String::from("https://chat.example/t/parity")),
+                    link_label: Some(String::from("answer")),
                 },
             ),
             parity_status_input(
@@ -4642,5 +4708,188 @@ mod tests {
             .text = String::from("10m");
         let err = both_ways(&doc, &rendered, now).unwrap_err();
         assert!(err.starts_with("(a) /time/2/durationMs"), "{err}");
+    }
+
+    mod advisory_view {
+        use super::{
+            Layout, StoryMode, Toggle, both_ways, both_ways_story, case, inputs, lines, render,
+            story,
+        };
+        use serde_json::json;
+        use std::collections::BTreeMap;
+        use telar_core::case::{CheckOutcome, DebtSubject, Engine, replay_from_store_with};
+        use telar_core::protocol::{
+            CaseId, CheckId, DataMap, EvaluatorId, ExactJson, InstallationSpec, NonEmptyString,
+            ProtocolName, RoleName, ValidatorRegistry,
+        };
+        use telar_core::seat::{SeatId, SeatKey};
+        use telar_core::trail::{Evidence, EvidenceRef, MemoryTrailStore};
+        use telar_core::world::{
+            CheckEvaluator, Evaluation, EvaluatorError, ManualClock, TimestampMs,
+        };
+
+        #[derive(Debug)]
+        struct FixedFalseEval;
+
+        impl CheckEvaluator for FixedFalseEval {
+            fn evaluate(
+                &mut self,
+                _: &EvaluatorId,
+                _: &DataMap,
+            ) -> Result<Evaluation, EvaluatorError> {
+                Ok(Evaluation::fail(None))
+            }
+        }
+
+        fn advisory_view_spec() -> InstallationSpec {
+            let req = json!({"schema": {"kind": "string", "nonEmpty": true}});
+            let spec = json!({
+                "format": "telar.spec/1",
+                "name": "advisory-view",
+                "schemas": {
+                    "empty": {"kind": "struct", "fields": {}},
+                    "case-data": {"kind": "struct", "fields": {"version": req}},
+                    "ver-args": {"kind": "struct", "fields": {"version": req}}
+                },
+                "classes": {},
+                "roles": {"lead": {"view": "all"}},
+                "checks": {
+                    "ci.green": {"input": "ver-args", "advisory": true},
+                    "cmp.eq": {"input": "ver-args", "evaluator": "telar.std/eq/1", "advisory": true}
+                },
+                "actions": {},
+                "messages": {},
+                "root": "work",
+                "protocols": {
+                    "work": {
+                        "states": ["open", "done"],
+                        "start": "open",
+                        "final": ["done"],
+                        "data": "case-data",
+                        "children": [],
+                        "steps": [{
+                            "name": "finish",
+                            "from": "open",
+                            "to": "done",
+                            "needs": [
+                                {"kind": "answer", "roles": ["lead"], "shape": "empty"},
+                                {"kind": "check", "check": "ci.green", "args": {"version": {"$field": "version"}}},
+                                {"kind": "check", "check": "cmp.eq", "args": {"version": {"$field": "version"}}}
+                            ],
+                            "then": []
+                        }]
+                    }
+                },
+                "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": {}}
+            });
+            InstallationSpec::from_json(&spec.to_string()).unwrap()
+        }
+
+        type AdvEng = Engine<MemoryTrailStore, ManualClock>;
+
+        fn open_failed_advisory_case() -> (AdvEng, CaseId, SeatId) {
+            let mut eng = Engine::new(
+                advisory_view_spec(),
+                MemoryTrailStore::new(),
+                ManualClock::new(TimestampMs::new(1_000)),
+                ValidatorRegistry::new(),
+                (Box::new(FixedFalseEval), None),
+            )
+            .unwrap();
+            let seat = eng
+                .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
+                .unwrap()
+                .seat_id;
+            let data = DataMap::from([(
+                String::from("version"),
+                ExactJson::String(String::from("1.0")),
+            )]);
+            let cid = eng
+                .open_case(&ProtocolName::new("work").unwrap(), data.clone())
+                .unwrap()
+                .case_id;
+            let ci = CheckId::new("ci.green").unwrap();
+            let ev = Evidence {
+                refs: vec![EvidenceRef {
+                    kind: NonEmptyString::new("ci").unwrap(),
+                    id: Some(NonEmptyString::new("run-7").unwrap()),
+                    url: Some(NonEmptyString::new("https://example.com/runs/7").unwrap()),
+                }],
+                status: None,
+                duration_ms: None,
+                at: None,
+                readings: BTreeMap::new(),
+            };
+            eng.observe_check_with_evidence(&ci, &data, CheckOutcome::Failed, Some(&ev))
+                .unwrap();
+            (eng, cid, seat)
+        }
+
+        #[test]
+        fn advisory_checks_mark_next_steps_and_links() {
+            let now = TimestampMs::new(5_000);
+            let (eng, cid, _) = open_failed_advisory_case();
+            let replayed =
+                replay_from_store_with(eng.store(), &ValidatorRegistry::new(), &mut FixedFalseEval)
+                    .unwrap();
+            let doc = case(&inputs(&replayed, cid.as_str(), now));
+            let rendered = lines(&doc, now);
+            both_ways(&doc, &rendered, now).unwrap();
+            let text = render::plain(&rendered);
+            assert!(doc.next_steps[0].needs[1].advisory);
+            assert_eq!(doc.next_steps[0].needs[1].status, "failed");
+            assert!(doc.next_steps[0].needs[2].advisory);
+            assert!(doc.links[0].advisory);
+            assert!(
+                text.contains("needs check ci.green ok failed [advisory]"),
+                "{text}"
+            );
+            assert!(text.contains("ci.green fail [advisory]"), "{text}");
+        }
+
+        #[test]
+        fn advisory_checks_preserve_failed_computed_and_mark_story() {
+            let now = TimestampMs::new(5_000);
+            let (mut eng, cid, seat) = open_failed_advisory_case();
+            let admitted = eng
+                .admit_answer(&cid, &seat, DebtSubject::State, &DataMap::new())
+                .unwrap();
+            eng.submit_answer(&seat, admitted).unwrap();
+            let closed =
+                replay_from_store_with(eng.store(), &ValidatorRegistry::new(), &mut FixedFalseEval)
+                    .unwrap();
+            let closed_inp = inputs(&closed, cid.as_str(), now);
+            let lay = Layout {
+                width: Some(120),
+                color: Toggle::Off,
+                links: Toggle::Off,
+                now,
+            };
+            let folded = story(&closed_inp, StoryMode::Folded);
+            let folded_lines = render::story(&folded, &lay).unwrap();
+            both_ways_story(&folded, &folded_lines, now).unwrap();
+            let folded_text = render::plain(&folded_lines);
+            assert!(
+                folded_text.contains("ci.green failed (advisory)"),
+                "{folded_text}"
+            );
+            assert!(
+                folded_text.contains("[cmp.eq failed (advisory)]"),
+                "{folded_text}"
+            );
+
+            let full = story(&closed_inp, StoryMode::All);
+            let full_lines = render::story(&full, &lay).unwrap();
+            both_ways_story(&full, &full_lines, now).unwrap();
+            let full_text = render::plain(&full_lines);
+            assert!(
+                full_text.contains("ci.green failed (advisory)"),
+                "{full_text}"
+            );
+            assert!(
+                full_text.contains("cmp.eq failed (advisory)"),
+                "{full_text}"
+            );
+        }
     }
 }

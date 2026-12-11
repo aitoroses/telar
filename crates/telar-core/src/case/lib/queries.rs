@@ -495,7 +495,9 @@ fn check_can_move(
     rec: &CaseRecord,
     seams: Seams<'_>,
 ) -> bool {
-    !awaited_checks_for_record(artifacts, (spec, proto), table, rec, seams).is_empty()
+    awaited_checks_for_record(artifacts, (spec, proto), table, rec, seams)
+        .iter()
+        .any(|c| !c.advisory())
 }
 
 fn child_can_move(

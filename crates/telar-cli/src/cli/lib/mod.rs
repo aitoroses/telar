@@ -51,6 +51,7 @@ mod typescript;
 mod upgrade;
 mod wait_withdraw;
 mod watch;
+mod your_turn;
 
 use self::args::{Cli, CompletionShell, Format, Verb};
 use self::build::{BuildArgs, cmd_build};

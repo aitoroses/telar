@@ -107,7 +107,8 @@
               "properties": {
                 "kind": { "$ref": "#/$defs/nonEmptyString" },
                 "detail": { "type": "string" },
-                "status": { "enum": ["met", "pending", "failed", "blocked"] }
+                "status": { "enum": ["met", "pending", "failed", "blocked"] },
+                "advisory": { "type": "boolean" }
               }
             }
           }
@@ -140,7 +141,8 @@
           "kind": { "$ref": "#/$defs/nonEmptyString" },
           "id": { "oneOf": [{ "$ref": "#/$defs/nonEmptyString" }, { "type": "null" }] },
           "url": { "oneOf": [{ "$ref": "#/$defs/nonEmptyString" }, { "type": "null" }] },
-          "result": { "enum": ["ok", "fail"] }
+          "result": { "enum": ["ok", "fail"] },
+          "advisory": { "type": "boolean" }
         }
       }
     },

@@ -14,7 +14,7 @@ const DEFAULT_WAKE_TIMEOUT_MS: u64 = 60_000;
 const DEFAULT_POLL_TIMEOUT_MS: u64 = 30_000;
 const MIN_RUNNER_TIMEOUT_MS: u64 = 1_000;
 const MAX_RUNNER_TIMEOUT_MS: u64 = 300_000;
-const DEFAULT_DISK_BUDGET_BYTES: u64 = 53_687_091_200;
+pub(super) const DEFAULT_DISK_BUDGET_BYTES: u64 = 53_687_091_200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum SeatingMode {
@@ -82,10 +82,6 @@ pub(super) struct HostConfig {
     pub sources: Vec<SourceInstance>,
     pub check_command: Option<Vec<String>>,
     pub poll_interval_ms: u64,
-    #[expect(
-        dead_code,
-        reason = "parsed on HostConfig; status reads diskBudgetBytes directly from config"
-    )]
     pub disk_budget_bytes: u64,
     pub js_pool: Option<Arc<JsPool>>,
 }

@@ -1,0 +1,72 @@
+{
+  "format": "telar.scenario/1",
+  "id": "t2/advisory-failed-does-not-gate",
+  "title": "an advisory check observed as failed is recorded and the guarded step still proceeds",
+  "spec": "./t2-advisory-check.spec.json",
+  "world": {
+    "clockStart": "2026-01-01T00:00:00Z"
+  },
+  "steps": [
+    {
+      "input": {
+        "kind": "open",
+        "protocol": "release",
+        "data": {
+          "version": "1.0.0"
+        },
+        "as": "r1"
+      },
+      "expect": {
+        "result": {
+          "ok": true
+        }
+      }
+    },
+    {
+      "input": {
+        "kind": "world-event",
+        "event": {
+          "kind": "check",
+          "check": "release.ci-green",
+          "args": {
+            "version": "1.0.0"
+          },
+          "ok": false
+        }
+      },
+      "expect": {
+        "trail": {
+          "contains": [
+            {
+              "kind": "check-observed",
+              "case": "$r1",
+              "check": "release.ci-green",
+              "ok": false
+            }
+          ]
+        }
+      }
+    },
+    {
+      "input": {
+        "kind": "world-event",
+        "event": {
+          "kind": "check",
+          "check": "release.health-ok",
+          "args": {
+            "version": "1.0.0"
+          },
+          "ok": true
+        }
+      },
+      "expect": {
+        "states": {
+          "$r1": "released"
+        },
+        "phases": {
+          "$r1": "closed"
+        }
+      }
+    }
+  ]
+}

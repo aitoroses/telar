@@ -522,11 +522,10 @@ pub(super) fn status_key(doc: &StatusDoc) -> io::Result<String> {
             }
         }
     }
-    for row in normalized
-        .your_turn
-        .iter_mut()
-        .chain(normalized.running.iter_mut())
-    {
+    for row in &mut normalized.your_turn {
+        row.age_ms = 0;
+    }
+    for row in &mut normalized.running {
         row.age_ms = 0;
     }
     for row in &mut normalized.stuck {

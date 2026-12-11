@@ -48,6 +48,7 @@ struct CheckWarning {
 
 struct CheckedInstallation {
     pub name: Namespace,
+    pub disk_budget_bytes: u64,
     pub spec: InstallationSpec,
     pub scenario_count: usize,
     pub delta_lines: Vec<String>,
@@ -86,9 +87,14 @@ pub(super) fn cmd_check_config(
     match check_config(dir, cli_env, options, streams.err) {
         Ok(checked) => {
             if cli_env.telar_seat.is_none() {
-                let notice = register_home(checked.name.as_str(), dir, cli_env)
-                    .map_err(|error| check_refusal(ConfigFailure::Failed(error)))
-                    .and_then(|registration| registration.notice(checked.name.as_str(), dir));
+                let notice = register_home(
+                    checked.name.as_str(),
+                    dir,
+                    Some(checked.disk_budget_bytes),
+                    cli_env,
+                )
+                .map_err(|error| check_refusal(ConfigFailure::Failed(error)))
+                .and_then(|registration| registration.notice(checked.name.as_str(), dir));
                 match notice {
                     Ok(Some(line)) => writeln!(streams.err, "{line}")?,
                     Ok(None) => {}
@@ -349,6 +355,7 @@ fn check_config(
     );
     Ok(CheckedInstallation {
         name: admitted.name,
+        disk_budget_bytes: admitted.disk_budget_bytes,
         spec: admitted.spec,
         scenario_count,
         delta_lines,

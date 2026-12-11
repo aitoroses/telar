@@ -174,7 +174,7 @@
     },
     "yourTurn": {
       "type": "array",
-      "items": { "$ref": "#/$defs/actionableCase" }
+      "items": { "$ref": "#/$defs/yourTurnCase" }
     },
     "stuck": {
       "type": "array",
@@ -258,6 +258,27 @@
       "type": "string",
       "format": "date-time",
       "pattern": "Z$"
+    },
+    "yourTurnCase": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["case", "protocol", "state", "title", "question", "roles", "sinceMs", "ageMs"],
+      "properties": {
+        "case": { "$ref": "#/$defs/nonEmptyString" },
+        "instance": { "$ref": "#/$defs/nonEmptyString" },
+        "protocol": { "$ref": "#/$defs/nonEmptyString" },
+        "state": { "$ref": "#/$defs/nonEmptyString" },
+        "title": { "$ref": "#/$defs/nonEmptyString" },
+        "question": { "$ref": "#/$defs/nonEmptyString" },
+        "link": { "$ref": "#/$defs/nonEmptyString" },
+        "linkLabel": { "$ref": "#/$defs/nonEmptyString" },
+        "roles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/nonEmptyString" }
+        },
+        "sinceMs": { "type": "integer" },
+        "ageMs": { "type": "integer", "minimum": 0 }
+      }
     },
     "actionableCase": {
       "type": "object",

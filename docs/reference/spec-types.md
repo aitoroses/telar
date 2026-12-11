@@ -254,7 +254,7 @@ Definition object passed to [`bound`](spec-core.md#bound), setting the default p
 
 ```ts
 import type { ArgsForContract, Check, CheckNeedNode, CheckObserveDecl, FieldHandlesOf, Guide, StructContract, TypeDef } from "telar/spec";
-type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type In = StructContract<"c", { readonly a: TypeDef<string> }>; export const check: Eq<Check<"chk", In>, { readonly kind: "check"; readonly id: "chk"; readonly input: In; readonly evaluator?: string; readonly observe?: CheckObserveDecl; readonly guide?: string; (args: ArgsForContract<In>, opts?: { readonly guide?: Guide | ((input: FieldHandlesOf<{ readonly a: TypeDef<string> }>) => Guide) | undefined }): CheckNeedNode }> = true;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type In = StructContract<"c", { readonly a: TypeDef<string> }>; export const check: Eq<Check<"chk", In>, { readonly kind: "check"; readonly id: "chk"; readonly input: In; readonly evaluator?: string; readonly observe?: CheckObserveDecl; readonly advisory?: boolean; readonly guide?: string; (args: ArgsForContract<In>, opts?: { readonly guide?: Guide | ((input: FieldHandlesOf<{ readonly a: TypeDef<string> }>) => Guide) | undefined }): CheckNeedNode }> = true;
 ```
 
 Frozen callable check handle returned by [`check`](spec-core.md#check); invoking it with typed [`ArgsForContract`](#argsforcontract) arguments produces a [`CheckNeedNode`](#checkneednode). See [Check](../learn/02-protocols-and-needs.md#check).
@@ -499,10 +499,10 @@ Discriminated union of all step-need ASTs (`"check-need"`, `"answer-need"`, `"au
 
 ```ts
 import type { DisplaySectionInput, ProtocolDisplay } from "telar/spec";
-type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ProtocolDisplay, { readonly title?: string; readonly fields?: readonly string[]; readonly sections?: readonly DisplaySectionInput[] }> = true;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ProtocolDisplay, { readonly title?: string; readonly prompt?: string; readonly link?: string; readonly fields?: readonly string[]; readonly sections?: readonly DisplaySectionInput[] }> = true;
 ```
 
-Protocol-level display AST stored on [`Protocol`](#protocol)`.display`, declaring an optional `title` template, ordered `fields`, and embedded `sections`. See [Protocol](../learn/01-why-telar.md#protocol), [`telar case`](cli.md#telar-case), and [`telar cases`](cli.md#telar-cases).
+Protocol-level display AST stored on [`Protocol`](#protocol)`.display`, declaring optional `title`, `prompt`, and `link` templates, ordered `fields`, and embedded `sections`. See [Protocol](../learn/01-why-telar.md#protocol), [`telar status`](cli.md#telar-status), [`telar case`](cli.md#telar-case), and [`telar cases`](cli.md#telar-cases).
 
 ### `Protocol`
 

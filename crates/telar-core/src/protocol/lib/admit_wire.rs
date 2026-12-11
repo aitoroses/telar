@@ -97,6 +97,8 @@ fn convert_display(raw: RawDisplayDecl, path: &str) -> Result<DisplaySpec, SpecP
     let sections = convert_display_sections(raw.sections, &format!("{path}.sections"))?;
     Ok(DisplaySpec {
         title: raw.title.map(GuideTemplate::unparsed),
+        prompt: raw.prompt.map(GuideTemplate::unparsed),
+        link: raw.link.map(GuideTemplate::unparsed),
         fields: raw.fields,
         sections,
     })
@@ -212,6 +214,8 @@ struct RawCheckDecl {
     evaluator: Option<EvaluatorId>,
     #[serde(rename = "observe")]
     _observe: Option<IgnoredAny>,
+    #[serde(default)]
+    advisory: bool,
     guide: Option<String>,
 }
 
@@ -256,6 +260,8 @@ struct RawDisplaySectionDecl {
 #[serde(deny_unknown_fields)]
 struct RawDisplayDecl {
     title: Option<String>,
+    prompt: Option<String>,
+    link: Option<String>,
     #[serde(default)]
     fields: Vec<FieldName>,
     #[serde(default)]
@@ -656,6 +662,7 @@ fn convert_check(
         input_schema: raw.input,
         kind: CheckKind::from_evaluator(raw.evaluator),
         observe,
+        advisory: raw.advisory,
         guide: raw.guide.map(GuideTemplate::unparsed),
     })
 }

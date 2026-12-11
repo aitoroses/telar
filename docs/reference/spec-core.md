@@ -119,11 +119,11 @@ import { check, type Check, type CheckObserveDecl, type EvaluatorId, type FieldH
 
 check satisfies <const Id extends string, InName extends string, F extends FieldSchemaMap>(
   id: Id,
-  def: { readonly input: StructContract<InName, F>; readonly evaluator?: EvaluatorId | StdEvaluatorId; readonly observe?: CheckObserveDecl; readonly guide?: Guide | ((input: FieldHandlesOf<F>) => Guide) },
+  def: { readonly input: StructContract<InName, F>; readonly evaluator?: EvaluatorId | StdEvaluatorId; readonly observe?: CheckObserveDecl; readonly advisory?: boolean; readonly guide?: Guide | ((input: FieldHandlesOf<F>) => Guide) },
 ) => Check<Id, StructContract<InName, F>>;
 ```
 
-Declares a [check](../learn/02-protocols-and-needs.md#check) (`<name>` or `<namespace>.<name>`) with struct `input` [contract](../learn/02-protocols-and-needs.md#contract) and optional `evaluator`, `observe` (`{ observer, params }`), or `guide`. Returns a frozen callable `Check` handle whose invocation `myCheck(args, opts?)` yields a `CheckNeedNode`. Declaring both `evaluator` and `observe`, invalid ids, or unknown `$check` param references fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Check](../learn/02-protocols-and-needs.md#check), [Evaluators](evaluators.md), and [Observers](observers.md).
+Declares a [check](../learn/02-protocols-and-needs.md#check) (`<name>` or `<namespace>.<name>`) with struct `input` [contract](../learn/02-protocols-and-needs.md#contract) and optional `evaluator`, `observe` (`{ observer, params }`), `advisory` (default `false`), or `guide`. When `advisory: true`, `telar` observes and records the check's verdict and marks it advisory in views (`[advisory]` / `(advisory)`) without gating the step or raising broken-gate notices; advisory checks belong at a step's top-level `needs` and cannot appear inside [`anyOf`](#anyof), and promoting `advisory` from `true` to `false` (omitted in compiled JSON) changes the spec hash and appears in [`telar case`](cli.md#telar-case) spec history. Returns a frozen callable `Check` handle whose invocation `myCheck(args, opts?)` yields a `CheckNeedNode`. Declaring both `evaluator` and `observe`, invalid ids, or unknown `$check` param references fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Check](../learn/02-protocols-and-needs.md#check), [Evaluators](evaluators.md), and [Observers](observers.md).
 
 ### `bound`
 
@@ -233,6 +233,8 @@ protocol satisfies <const Name extends string, const S extends string, const F e
     readonly roleViews?: readonly RoleViewOverride[]; readonly brief?: readonly BriefPiece[]; readonly roleBriefs?: readonly RoleBriefOverride[];
     readonly display?: {
       readonly title?: Guide | ((data: FieldHandlesOfProtocolData<D>) => Guide);
+      readonly prompt?: Guide | ((data: FieldHandlesOfProtocolData<D>) => Guide);
+      readonly link?: Guide | ((data: FieldHandlesOfProtocolData<D>) => Guide);
       readonly fields?: readonly (string | FieldRef)[];
       readonly sections?: readonly DisplaySectionInput[];
     };
@@ -250,7 +252,7 @@ protocol satisfies <const Name extends string, const S extends string, const F e
 ) => Protocol<Name, S, F, D>;
 ```
 
-Declares a frozen `Protocol<Name, S, F, D>` with at least two `states`, `start`, non-empty `final`, optional `standing`, optional `slots` (mapping each named [slot](../learn/02-protocols-and-needs.md#slot) to the non-empty list of non-final states that occupy it), `data` ([`fields`](spec-schema.md#fields), a [contract](../learn/02-protocols-and-needs.md#contract), or a plain field map), optional `dataName`, `openDataName`, `predecessor`, `roleViews`, `brief`, `roleBriefs`, optional `display` (`title` template over case data, ordered `fields` list, and `sections` referencing declared views), `guide`, `children`, `acks`, an [`upcaster`](upcasters.md) id, an optional `withdraw` rule (`roles`, optional `states`, optional cleanup `then` effects, and optional `guide`), and non-empty `steps`. Duplicate states/steps, states outside `states`, standing or slot states also marked final, unknown display/section field references, or invalid references fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Protocol](../learn/01-why-telar.md#protocol).
+Declares a frozen `Protocol<Name, S, F, D>` with at least two `states`, `start`, non-empty `final`, optional `standing`, optional `slots` (mapping each named [slot](../learn/02-protocols-and-needs.md#slot) to the non-empty list of non-final states that occupy it), `data` ([`fields`](spec-schema.md#fields), a [contract](../learn/02-protocols-and-needs.md#contract), or a plain field map), optional `dataName`, `openDataName`, `predecessor`, `roleViews`, `brief`, `roleBriefs`, optional `display` (`title`, `prompt`, and `link` templates over case data, ordered `fields` list, and `sections` referencing declared views), `guide`, `children`, `acks`, an [`upcaster`](upcasters.md) id, an optional `withdraw` rule (`roles`, optional `states`, optional cleanup `then` effects, and optional `guide`), and non-empty `steps`. Duplicate states/steps, states outside `states`, standing or slot states also marked final, unknown display/section field references, or invalid references fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Protocol](../learn/01-why-telar.md#protocol).
 
 ### `protocolRef`
 

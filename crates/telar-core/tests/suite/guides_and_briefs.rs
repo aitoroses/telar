@@ -612,4 +612,54 @@ mod tests {
         assert_eq!(parents.len(), 1);
         assert_eq!(parents[0].parent_id, parent);
     }
+
+    #[test]
+    fn display_prompt_and_link_validate_case_fields_and_preserve_cases_hash_when_omitted() {
+        let mut base = refusal_spec();
+        base["protocols"]["p"]["display"] = json!({"title": "Ship {{item}}"});
+        let admitted_base = admit_val(&base).unwrap();
+        let mut with_both = base.clone();
+        with_both["protocols"]["p"]["display"] = json!({
+            "title": "Ship {{item}}",
+            "prompt": "Approve {{item}}?",
+            "link": "https://chat.example/t/{{item}}"
+        });
+        let admitted_both = admit_val(&with_both).unwrap();
+        let display = admitted_both.cases().protocols()[&ProtocolName::new("p").unwrap()]
+            .display
+            .as_ref()
+            .unwrap();
+        let sample = data(&json!({"item": "box-7"}));
+        assert_eq!(
+            display.prompt.as_ref().unwrap().render(&sample).unwrap(),
+            "Approve box-7?"
+        );
+        assert_eq!(
+            display.link.as_ref().unwrap().render(&sample).unwrap(),
+            "https://chat.example/t/box-7"
+        );
+        assert_ne!(
+            admitted_base.cases().cases_hash(),
+            admitted_both.cases().cases_hash()
+        );
+        assert_eq!(
+            admitted_base.cases().cases_hash(),
+            admit_val(&base).unwrap().cases().cases_hash()
+        );
+        for (field, template) in [
+            ("prompt", "Approve {{ghost}}?"),
+            ("link", "https://chat.example/t/{{ghost}}"),
+        ] {
+            let mut bad = base.clone();
+            bad["protocols"]["p"]["display"] = json!({ "title": "Ship {{item}}", field: template });
+            let problems = admit_val(&bad).unwrap_err();
+            let path = format!("protocols.p.display.{field}");
+            assert!(
+                problems.iter().any(
+                    |p| p.path == path && p.message.contains("unknown payload field \"ghost\"")
+                ),
+                "{field}: {problems:?}"
+            );
+        }
+    }
 }
