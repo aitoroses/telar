@@ -38,6 +38,8 @@ pub enum ProcessError {
         format_stderr_suffix(stderr)
     )]
     TimedOut { timeout_ms: u64, stderr: String },
+    #[error("process deadline expired before spawn ({timeout_ms}ms)")]
+    DeadlineExpiredBeforeSpawn { timeout_ms: u64 },
     #[error("process crashed (exit={exit_code:?}){}", format_stderr_suffix(stderr))]
     Crashed {
         exit_code: Option<i32>,
@@ -47,7 +49,7 @@ pub enum ProcessError {
     Io { message: String, stderr: String },
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CallDeadline {
     deadline: Option<Instant>,
     timeout: Duration,
@@ -73,8 +75,17 @@ impl CallDeadline {
     }
 
     #[must_use]
+    pub fn remaining(&self) -> Duration {
+        remaining_until(self.deadline)
+    }
+
+    #[must_use]
     pub fn timeout_ms(&self) -> u64 {
         timeout_ms(self.timeout)
+    }
+
+    pub(super) const fn instant(&self) -> Option<Instant> {
+        self.deadline
     }
 }
 

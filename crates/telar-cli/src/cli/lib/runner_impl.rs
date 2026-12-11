@@ -28,7 +28,7 @@ use telar_core::world::{Clock, GrantIssuer, PowerKind};
 use telar_js::{JsFilesBridge, JsNetworkBridge, JsReadBridge};
 use telar_powers::clock::ClockPower;
 use telar_powers::process::{
-    CallDeadline, CommandRequest, DEFAULT_CALL_TIMEOUT, ProcessError, ProcessPower,
+    CallDeadline, CommandOutput, CommandRequest, DEFAULT_CALL_TIMEOUT, ProcessError, ProcessPower,
 };
 use telar_scenario::plugin::{DeclaredPlugin, PluginError, PluginTransport, StdioFrame};
 use telar_std::host::{
@@ -440,15 +440,48 @@ struct ChildRun {
     command: String,
     started_ms: i64,
     ended_ms: i64,
+    at_deadline: bool,
 }
 
 #[derive(Debug, Default)]
 struct HostProcess {
     ran: Mutex<Vec<ChildRun>>,
+    active_deadline: Mutex<Option<CallDeadline>>,
+}
+
+struct DeadlineGuard<'a> {
+    host: &'a HostProcess,
+}
+
+impl Drop for DeadlineGuard<'_> {
+    fn drop(&mut self) {
+        self.host.set_deadline(None);
+    }
 }
 
 impl HostProcess {
+    fn set_deadline(&self, deadline: Option<CallDeadline>) {
+        if let Ok(mut slot) = self.active_deadline.lock() {
+            *slot = deadline;
+        }
+    }
+
+    fn enter_deadline(&self, deadline: CallDeadline) -> DeadlineGuard<'_> {
+        self.set_deadline(Some(deadline));
+        DeadlineGuard { host: self }
+    }
+
+    fn active_deadline(&self) -> Option<CallDeadline> {
+        self.active_deadline.lock().ok().and_then(|slot| *slot)
+    }
+
+    fn is_deadline_expired(&self) -> bool {
+        self.active_deadline()
+            .is_some_and(|deadline| deadline.is_expired())
+    }
+
     fn record(&self, request: &ProcessRequest, started_ms: i64, ended_ms: i64) {
+        let at_deadline = self.is_deadline_expired();
         let command = once(request.executable.clone())
             .chain(
                 request
@@ -464,7 +497,20 @@ impl HostProcess {
                 command,
                 started_ms,
                 ended_ms,
+                at_deadline,
             });
+        }
+    }
+
+    fn record_outcome(
+        &self,
+        request: &ProcessRequest,
+        started_ms: i64,
+        ended_ms: i64,
+        result: &Result<CommandOutput, ProcessError>,
+    ) {
+        if !matches!(result, Err(ProcessError::DeadlineExpiredBeforeSpawn { .. })) {
+            self.record(request, started_ms, ended_ms);
         }
     }
 
@@ -484,7 +530,7 @@ fn ran_summary(runs: &[ChildRun], deadline_ms: i64) -> String {
         .map(|run| {
             let ms = run.ended_ms.saturating_sub(run.started_ms).max(0);
             let (secs, tenths) = (ms.div_euclid(1_000), ms.rem_euclid(1_000).div_euclid(100));
-            let late = if run.ended_ms > deadline_ms {
+            let late = if run.at_deadline || run.ended_ms > deadline_ms {
                 " (running at deadline)"
             } else {
                 ""
@@ -495,14 +541,21 @@ fn ran_summary(runs: &[ChildRun], deadline_ms: i64) -> String {
     format!("ran: {}", parts.join(", "))
 }
 
-fn resolve_process_timeout(timeout_ms: Option<u64>) -> Result<Duration, ProcessFailure> {
-    match timeout_ms {
-        None => Ok(DEFAULT_CALL_TIMEOUT),
-        Some(0) => Err(ProcessFailure::Failed(String::from(
+fn resolve_process_timeout(
+    timeout_ms: Option<u64>,
+    remaining: Duration,
+) -> Result<Duration, ProcessFailure> {
+    if timeout_ms == Some(0) {
+        return Err(ProcessFailure::Failed(String::from(
             "process request timeoutMs must be at least 1",
-        ))),
-        Some(ms) => Ok(Duration::from_millis(ms).min(DEFAULT_CALL_TIMEOUT)),
+        )));
     }
+    if remaining.is_zero() {
+        return Err(ProcessFailure::Failed(String::from(
+            "process timed out: call deadline expired",
+        )));
+    }
+    Ok(timeout_ms.map_or(remaining, |ms| Duration::from_millis(ms).min(remaining)))
 }
 
 impl ProcessExecutor for HostProcess {
@@ -513,7 +566,9 @@ impl ProcessExecutor for HostProcess {
             cwd,
             request,
         } = call;
-        let timeout = resolve_process_timeout(request.timeout_ms)?;
+        let active_deadline = self.active_deadline();
+        let remaining = active_deadline.map_or(DEFAULT_CALL_TIMEOUT, |d| d.remaining());
+        let timeout = resolve_process_timeout(request.timeout_ms, remaining)?;
         let refused = || ProcessFailure::Refused(grant_refused(&grantee, &request.executable));
         let Ok(power) = ProcessPower::from_grant(grant) else {
             return Err(refused());
@@ -522,6 +577,9 @@ impl ProcessExecutor for HostProcess {
             .with_cwd(cwd)
             .with_env(request.env.clone().into_iter().collect())
             .with_timeout(timeout);
+        if let Some(deadline) = active_deadline {
+            cmd = cmd.with_deadline(deadline);
+        }
         if let Some(stdin) = request.stdin.clone() {
             cmd = cmd.with_stdin(stdin);
         }
@@ -530,7 +588,7 @@ impl ProcessExecutor for HostProcess {
         else {
             return Err(ProcessFailure::Failed(String::from("failed to read clock")));
         };
-        self.record(&request, started, ended);
+        self.record_outcome(&request, started, ended, &result);
         match result {
             Ok(o) => Ok(ProcessRun {
                 exit_code: o.exit_code(),
@@ -597,6 +655,8 @@ pub(super) struct InstallationWorld {
     files_bridge: Arc<GrantedJsFilesBridge>,
     network_bridge: Arc<GrantedJsNetworkBridge>,
     reader: Option<Arc<GrantedReadBridge>>,
+    wake_timeout: Duration,
+    poll_timeout: Duration,
     call_seq: u64,
 }
 
@@ -641,6 +701,8 @@ impl InstallationWorld {
             files_bridge,
             network_bridge,
             reader,
+            wake_timeout: Duration::from_millis(config.seating.wake_timeout_ms),
+            poll_timeout: Duration::from_millis(config.seating.poll_timeout_ms),
             call_seq: 0,
         })
     }
@@ -724,6 +786,14 @@ impl InstallationWorld {
         }
     }
 
+    fn call_deadline(&self, point: &str) -> CallDeadline {
+        match point {
+            "runner:wake" | "runner:end" => CallDeadline::start(self.wake_timeout),
+            "runner:poll" => CallDeadline::start(self.poll_timeout),
+            _ => CallDeadline::default_call(),
+        }
+    }
+
     pub(super) fn exchange(&mut self, point: &str, args: Value) -> Result<Value, String> {
         match self.exchange_frame(point, args)? {
             ExchangeReply::Answer(value) => Ok(value),
@@ -743,9 +813,10 @@ impl InstallationWorld {
         if let Some(reader) = &self.reader {
             bridges.push(("read", reader.as_ref()));
         }
-        let deadline = CallDeadline::default_call();
+        let deadline = self.call_deadline(point);
         let deadline_ms = deadline_utc_ms(deadline);
         drop(self.bridge.executor().take_runs());
+        let deadline_guard = self.bridge.executor().enter_deadline(deadline);
         let transport = &mut self.transport;
         let granted = exchange_granted(&bridges, point, args, |args| {
             let frame = StdioFrame::Call {
@@ -756,6 +827,7 @@ impl InstallationWorld {
             };
             transport.exchange(&frame, deadline)
         });
+        drop(deadline_guard);
         if let Some(reader) = &self.reader {
             reader.clear_call();
         }
@@ -923,7 +995,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
-    use telar_powers::process::DEFAULT_CALL_TIMEOUT;
+    use telar_powers::process::{CallDeadline, ProcessError};
     use telar_std::host::{GrantedRequest, ProcessExecutor, ProcessFailure, ProcessRequest};
 
     fn run(command: &str, started_ms: i64, ended_ms: i64) -> ChildRun {
@@ -931,6 +1003,7 @@ mod tests {
             command: command.to_owned(),
             started_ms,
             ended_ms,
+            at_deadline: false,
         }
     }
 
@@ -992,37 +1065,41 @@ mod tests {
 
     #[test]
     fn resolve_process_timeout_defaults_clamps_and_rejects_zero() {
-        assert_eq!(resolve_process_timeout(None), Ok(DEFAULT_CALL_TIMEOUT));
+        let sixty = Duration::from_secs(60);
+        let fifteen = Duration::from_secs(15);
+        assert_eq!(resolve_process_timeout(None, sixty), Ok(sixty));
         assert_eq!(
-            resolve_process_timeout(Some(0)),
+            resolve_process_timeout(Some(0), sixty),
             Err(ProcessFailure::Failed(String::from(
                 "process request timeoutMs must be at least 1"
             )))
         );
         assert_eq!(
-            resolve_process_timeout(Some(1)),
+            resolve_process_timeout(None, Duration::ZERO),
+            Err(ProcessFailure::Failed(String::from(
+                "process timed out: call deadline expired"
+            )))
+        );
+        assert_eq!(
+            resolve_process_timeout(Some(500), Duration::ZERO),
+            Err(ProcessFailure::Failed(String::from(
+                "process timed out: call deadline expired"
+            )))
+        );
+        assert_eq!(
+            resolve_process_timeout(Some(1), sixty),
             Ok(Duration::from_millis(1))
         );
         assert_eq!(
-            resolve_process_timeout(Some(2_000)),
-            Ok(Duration::from_millis(2_000))
+            resolve_process_timeout(Some(25_000), sixty),
+            Ok(Duration::from_secs(25))
         );
-        assert_eq!(
-            resolve_process_timeout(Some(10_000)),
-            Ok(DEFAULT_CALL_TIMEOUT)
-        );
-        assert_eq!(
-            resolve_process_timeout(Some(60_000)),
-            Ok(DEFAULT_CALL_TIMEOUT)
-        );
-        assert_eq!(
-            resolve_process_timeout(Some(u64::MAX)),
-            Ok(DEFAULT_CALL_TIMEOUT)
-        );
+        assert_eq!(resolve_process_timeout(Some(60_000), fifteen), Ok(fifteen));
+        assert_eq!(resolve_process_timeout(Some(u64::MAX), sixty), Ok(sixty));
     }
 
     #[test]
-    fn host_process_rejects_zero_timeout_without_spawning() {
+    fn host_process_rejects_zero_timeout_and_expired_deadline_without_spawning() {
         let host = HostProcess::default();
         let mut req = granted("true", Vec::new());
         req.request.timeout_ms = Some(0);
@@ -1033,5 +1110,49 @@ mod tests {
             )))
         );
         assert_eq!(host.take_runs(), Vec::<ChildRun>::new());
+
+        let guard = host.enter_deadline(CallDeadline::start(Duration::ZERO));
+        assert_eq!(
+            host.execute(granted("true", Vec::new())),
+            Err(ProcessFailure::Failed(String::from(
+                "process timed out: call deadline expired"
+            )))
+        );
+        assert_eq!(host.take_runs(), Vec::<ChildRun>::new());
+        drop(guard);
+        assert!(host.active_deadline().is_none());
+        assert!(host.execute(granted("true", Vec::new())).is_ok());
+    }
+
+    #[test]
+    fn host_process_skips_recording_pre_spawn_deadline_refusal() {
+        let host = HostProcess::default();
+        let req = granted("sleep-probe", vec![String::from("5")]).request;
+        let _guard = host.enter_deadline(CallDeadline::start(Duration::ZERO));
+        host.record_outcome(
+            &req,
+            100,
+            105,
+            &Err(ProcessError::DeadlineExpiredBeforeSpawn { timeout_ms: 1_000 }),
+        );
+        let skipped = host.take_runs();
+        assert_eq!(skipped, Vec::<ChildRun>::new());
+        assert_eq!(ran_summary(&skipped, 1_000), "ran: nothing");
+
+        host.record_outcome(
+            &req,
+            100,
+            1_050,
+            &Err(ProcessError::TimedOut {
+                timeout_ms: 1_000,
+                stderr: String::new(),
+            }),
+        );
+        let recorded = host.take_runs();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            ran_summary(&recorded, 1_000),
+            "ran: sleep-probe 5 0.9s (running at deadline)"
+        );
     }
 }

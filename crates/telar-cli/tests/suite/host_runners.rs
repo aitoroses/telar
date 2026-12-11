@@ -1562,15 +1562,21 @@ pub(crate) mod tests {
         "const ops = defineClass(\"ops\", { authorized: [w] });\n",
         "const empty = contract(\"empty\", {});\n",
         "const work = protocol(\"work\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(w, empty)] })] });\n",
-        "interface Opts { readonly timeoutMs?: number; readonly nonFinite?: boolean; readonly sleepSec?: string; }\n",
+        "interface Opts { readonly timeoutMs?: number; readonly nonFinite?: boolean; readonly sleepSec?: string; readonly sleeps?: readonly string[]; readonly pollSleepSec?: string; }\n",
         "const schema: StandardSchema<Opts> = { \"~standard\": { version: 1, vendor: \"acme\", validate: (raw) => ({ value: (raw ?? {}) as Opts }) } };\n",
         "const slow = defineRunner({ id: \"acme/runner/slow/1\", options: schema,\n",
         "  wake({ options }, p) {\n",
         "    const timeoutMs = options.nonFinite ? Number.POSITIVE_INFINITY : options.timeoutMs;\n",
-        "    const req = { executable: \"sleep-probe\", args: [options.sleepSec ?? \"10\"], ...(timeoutMs !== undefined ? { timeoutMs } : {}) };\n",
-        "    p.process(req);\n",
+        "    const list = options.sleeps ?? [options.sleepSec ?? \"10\"];\n",
+        "    for (const sec of list) {\n",
+        "      p.process({ executable: \"sleep-probe\", args: [sec], ...(timeoutMs !== undefined ? { timeoutMs } : {}) });\n",
+        "    }\n",
         "    return { ref: \"thread-1\", state: \"working\" };\n  },\n",
-        "  poll({ ref }) { return { ref, state: \"working\" }; },\n",
+        "  poll({ ref, options }, p) {\n",
+        "    if (options.pollSleepSec !== undefined) {\n",
+        "      p.process({ executable: \"sleep-probe\", args: [options.pollSleepSec] });\n",
+        "    }\n",
+        "    return { ref, state: \"working\" };\n  },\n",
         "  end() {},\n});\n",
         "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [slow],\n",
         "  spec: ({ name }: { readonly name: string }) => installation({\n",
@@ -1579,7 +1585,11 @@ pub(crate) mod tests {
         "  }) });\nexport const { declare, call } = acme;\n",
     );
 
-    fn init_timeout_world(tag: &str, options: &str) -> (World, PathBuf) {
+    fn init_timeout_world_with_seating(
+        tag: &str,
+        seating_extra: &str,
+        options: &str,
+    ) -> (World, PathBuf) {
         let w = World::new(tag);
         let spawned = w.dir.join("spawned.marker");
         let probe = format!(
@@ -1593,10 +1603,14 @@ pub(crate) mod tests {
             .assert()
             .code(0);
         let cfg = format!(
-            "import {{ acme as installation }} from \"./installation.ts\";\nexport default installation.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"work\", data: {{ title: \"Timeout\" }} }}], seating: {{ runner: \"acme/runner/slow/1\", options: {options}, roles: {{ worker: {{ manual: false }} }} }} }} as never);\n"
+            "import {{ acme as installation }} from \"./installation.ts\";\nexport default installation.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"work\", data: {{ title: \"Timeout\" }} }}], seating: {{ runner: \"acme/runner/slow/1\", {seating_extra}options: {options}, roles: {{ worker: {{ manual: false }} }} }} }} as never);\n"
         );
         fs::write(w.dir.join("telar.config.ts"), cfg).unwrap();
         (w, spawned)
+    }
+
+    fn init_timeout_world(tag: &str, options: &str) -> (World, PathBuf) {
+        init_timeout_world_with_seating(tag, "", options)
     }
 
     #[test]
@@ -1670,5 +1684,183 @@ pub(crate) mod tests {
             failure.contains("invalid process request"),
             "unexpected failure: {failure}"
         );
+    }
+
+    #[test]
+    fn wake_timeout_ms_bounds_multi_child_wake_and_allows_raised_budget() {
+        let (w_tight, _) = init_timeout_world_with_seating(
+            "host-wake-timeout-tight",
+            "wakeTimeoutMs: 1000, ",
+            r#"{sleeps:["0.2","5"]}"#,
+        );
+        let start = Instant::now();
+        let failure = w_tight.seat_failure("s-000001");
+        let elapsed = start.elapsed();
+        assert!(
+            failure.contains("process timed out after 1000ms"),
+            "unexpected failure: {failure}"
+        );
+        assert!(failure.contains("ran: sleep-probe 0.2"), "{failure}");
+        assert!(failure.contains("(running at deadline)"), "{failure}");
+        assert!(
+            elapsed >= Duration::from_millis(800) && elapsed < Duration::from_secs(5),
+            "expected ~1s tight wake timeout, elapsed={elapsed:?}"
+        );
+
+        let (w_raised, _) = init_timeout_world_with_seating(
+            "host-wake-timeout-raised",
+            "wakeTimeoutMs: 5000, ",
+            r#"{sleeps:["0.6","0.6"],timeoutMs:15000}"#,
+        );
+        let stderr = w_raised.host_once_stderr();
+        assert!(stderr.is_empty(), "expected raised wake to pass: {stderr}");
+        assert_eq!(w_raised.seat_trail_ref("s-000001"), json!("thread-1"));
+    }
+
+    #[test]
+    fn child_process_cannot_outlive_remaining_wake_deadline() {
+        let (w, _) = init_timeout_world_with_seating(
+            "host-wake-remaining-clamp",
+            "wakeTimeoutMs: 1200, ",
+            r#"{sleeps:["0.9","5"],timeoutMs:5000}"#,
+        );
+        let start = Instant::now();
+        let failure = w.seat_failure("s-000001");
+        let elapsed = start.elapsed();
+        assert!(
+            failure.contains("process timed out after 1200ms"),
+            "unexpected failure: {failure}"
+        );
+        assert!(failure.contains("ran: sleep-probe 0.9"), "{failure}");
+        assert!(failure.contains("sleep-probe 5"), "{failure}");
+        assert!(failure.contains("(running at deadline)"), "{failure}");
+        let second_dur = failure
+            .split_once("sleep-probe 5 ")
+            .and_then(|(_, rest)| rest.split_once("s (running at deadline)"))
+            .and_then(|(num, _)| num.parse::<f64>().ok())
+            .unwrap_or_else(|| panic!("missing second child duration in: {failure}"));
+        assert!(
+            second_dur <= 0.6,
+            "second child must only get remaining ~0.3s, not a fresh budget; got {second_dur}s in {failure}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(1_000) && elapsed < Duration::from_millis(2_000),
+            "child must be bounded by remaining ~0.3s, not a fresh 1.2s or 5s budget; elapsed={elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn poll_timeout_ms_bounds_runner_poll() {
+        let (w, _) = init_timeout_world_with_seating(
+            "host-poll-timeout",
+            "wakeTimeoutMs: 5000, pollTimeoutMs: 1000, ",
+            r#"{sleeps:[],pollSleepSec:"5"}"#,
+        );
+        let wake_stderr = w.host_once_stderr();
+        assert!(wake_stderr.is_empty(), "{wake_stderr}");
+        assert_eq!(w.seat_trail_ref("s-000001"), json!("thread-1"));
+
+        let start = Instant::now();
+        let failure = w.seat_failure("s-000001");
+        let elapsed = start.elapsed();
+        assert!(
+            failure.contains(
+                "RUNNER_ERROR: runner:poll: process_error: process timed out after 1000ms"
+            ),
+            "unexpected poll failure: {failure}"
+        );
+        assert!(failure.contains("ran: sleep-probe 5"), "{failure}");
+        assert!(failure.contains("(running at deadline)"), "{failure}");
+        assert!(
+            elapsed >= Duration::from_millis(800) && elapsed < Duration::from_secs(5),
+            "expected ~1s poll timeout, elapsed={elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn telar_check_validates_wake_and_poll_timeout_ms() {
+        let (w, _) = init_timeout_world_with_seating(
+            "host-check-timeouts",
+            "wakeTimeoutMs: 1000, pollTimeoutMs: 300000, ",
+            "{sleeps:[]}",
+        );
+        w.telar().arg("check").assert().code(0);
+        let write_cfg = |seating_extra: &str| {
+            let cfg = format!(
+                "import {{ acme as installation }} from \"./installation.ts\";\nexport default installation.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"work\", data: {{ title: \"Timeout\" }} }}], seating: {{ runner: \"acme/runner/slow/1\", {seating_extra}roles: {{ worker: {{ manual: false }} }} }} }} as never);\n"
+            );
+            fs::write(w.dir.join("telar.config.ts"), cfg).unwrap();
+        };
+        write_cfg("wakeTimeoutMs: 300000, pollTimeoutMs: 1000, ");
+        w.telar().arg("check").assert().code(0);
+
+        for field in ["wakeTimeoutMs", "pollTimeoutMs"] {
+            for bad in [
+                "0",
+                "-1",
+                "999",
+                "300001",
+                "1000.5",
+                "\"60000\"",
+                "null",
+                "Number.NaN",
+                "Number.POSITIVE_INFINITY",
+            ] {
+                write_cfg(&format!("{field}: {bad}, "));
+                let out = w.telar().arg("check").assert().code(1);
+                let refusal = parse_refusal(&out.get_output().stdout);
+                assert_eq!(
+                    refusal["code"],
+                    json!("INVALID_SEATING"),
+                    "{field}={bad}: {refusal}"
+                );
+                let msg = refusal["message"].as_str().unwrap();
+                assert!(
+                    msg.contains(&format!("seating.{field}")),
+                    "{field}={bad}: {msg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn telar_check_refuses_explicit_null_timeout_when_installation_sets_defaults() {
+        let w = World::new("host-check-default-timeout-null");
+        let inst = TIMEOUT_INST.replace(
+            "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [slow],",
+            "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [slow], seating: { wakeTimeoutMs: 2000, pollTimeoutMs: 3000 },",
+        );
+        fs::write(w.dir.join("installation.ts"), inst).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let write_cfg = |seating_extra: &str| {
+            let cfg = format!(
+                "import {{ acme as installation }} from \"./installation.ts\";\nexport default installation.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"work\", data: {{ title: \"Defaults\" }} }}], seating: {{ runner: \"acme/runner/slow/1\", {seating_extra}roles: {{ worker: {{ manual: false }} }} }} }} as never);\n"
+            );
+            fs::write(w.dir.join("telar.config.ts"), cfg).unwrap();
+        };
+
+        write_cfg("");
+        w.telar().arg("check").assert().code(0);
+        write_cfg("wakeTimeoutMs: undefined, pollTimeoutMs: undefined, ");
+        w.telar().arg("check").assert().code(0);
+
+        for field in ["wakeTimeoutMs", "pollTimeoutMs"] {
+            write_cfg(&format!("{field}: null, "));
+            let out = w.telar().arg("check").assert().code(1);
+            let refusal = parse_refusal(&out.get_output().stdout);
+            assert_eq!(
+                refusal["code"],
+                json!("INVALID_SEATING"),
+                "{field}=null: {refusal}"
+            );
+            let msg = refusal["message"].as_str().unwrap();
+            assert!(
+                msg.contains(&format!("seating.{field}")),
+                "{field}=null: {msg}"
+            );
+        }
     }
 }

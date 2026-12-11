@@ -3,11 +3,15 @@ use super::refusal::render_refusal;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use telar_core::protocol::{ExactJson, InstallationSpec, parse_exact_json};
+use telar_core::protocol::{ExactJson, InstallationSpec, JsonInteger, parse_exact_json};
 use telar_scenario::loader::{LiveInput, ScenarioInput};
 use telar_std::host::{SourceInstance, parse_sources};
 
 const DEFAULT_POLL_MS: u64 = 5_000;
+const DEFAULT_WAKE_TIMEOUT_MS: u64 = 60_000;
+const DEFAULT_POLL_TIMEOUT_MS: u64 = 30_000;
+const MIN_RUNNER_TIMEOUT_MS: u64 = 1_000;
+const MAX_RUNNER_TIMEOUT_MS: u64 = 300_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum SeatingMode {
@@ -23,12 +27,27 @@ pub(super) struct RoleSeatingConfig {
     pub options: BTreeMap<String, ExactJson>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SeatingConfig {
     pub runner: Option<String>,
     pub options: BTreeMap<String, ExactJson>,
     pub roles: BTreeMap<String, RoleSeatingConfig>,
     pub on_stuck_role: Option<String>,
+    pub wake_timeout_ms: u64,
+    pub poll_timeout_ms: u64,
+}
+
+impl Default for SeatingConfig {
+    fn default() -> Self {
+        Self {
+            runner: None,
+            options: BTreeMap::new(),
+            roles: BTreeMap::new(),
+            on_stuck_role: None,
+            wake_timeout_ms: DEFAULT_WAKE_TIMEOUT_MS,
+            poll_timeout_ms: DEFAULT_POLL_TIMEOUT_MS,
+        }
+    }
 }
 
 impl SeatingConfig {
@@ -134,6 +153,16 @@ pub(super) fn parse_seating(raw: Option<&ExactJson>) -> Result<SeatingConfig, St
     };
     cfg.runner = opt_str(val, "runner");
     cfg.on_stuck_role = parse_opt_non_empty_str(val, "onStuckRole", "seating.onStuckRole")?;
+    cfg.wake_timeout_ms = parse_runner_timeout_ms(
+        val.get("wakeTimeoutMs"),
+        "seating.wakeTimeoutMs",
+        DEFAULT_WAKE_TIMEOUT_MS,
+    )?;
+    cfg.poll_timeout_ms = parse_runner_timeout_ms(
+        val.get("pollTimeoutMs"),
+        "seating.pollTimeoutMs",
+        DEFAULT_POLL_TIMEOUT_MS,
+    )?;
     cfg.options = parse_options_map("seating.options", val.get("options"))?;
     if let Some(roles_obj) = val.get("roles").and_then(ExactJson::as_object) {
         for (role, entry) in roles_obj {
@@ -190,6 +219,27 @@ fn parse_check_command(raw: Option<&ExactJson>) -> Result<Option<Vec<String>>, S
         ));
     }
     Ok(Some(list))
+}
+
+fn parse_runner_timeout_ms(
+    raw: Option<&ExactJson>,
+    path: &str,
+    default_ms: u64,
+) -> Result<u64, String> {
+    let Some(val) = raw else {
+        return Ok(default_ms);
+    };
+    let Some(parsed) = JsonInteger::from_exact(val).and_then(JsonInteger::to_u64) else {
+        return Err(format!(
+            "INVALID_CONFIG: {path} must be an integer between {MIN_RUNNER_TIMEOUT_MS} and {MAX_RUNNER_TIMEOUT_MS} ms"
+        ));
+    };
+    if !(MIN_RUNNER_TIMEOUT_MS..=MAX_RUNNER_TIMEOUT_MS).contains(&parsed) {
+        return Err(format!(
+            "INVALID_CONFIG: {path} must be between {MIN_RUNNER_TIMEOUT_MS} and {MAX_RUNNER_TIMEOUT_MS} ms (got {parsed})"
+        ));
+    }
+    Ok(parsed)
 }
 
 fn parse_poll_ms(raw: Option<&ExactJson>) -> Result<u64, String> {
