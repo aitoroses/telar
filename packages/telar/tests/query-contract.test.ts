@@ -13,11 +13,12 @@ import {
   type View,
   type ViewArg,
 } from "../src/spec.js";
-import { judgmentAccuracy } from "../src/std.js";
+import { judgmentAccuracy, waivedFindings } from "../src/std.js";
 
 interface Fact {
   readonly kind: string;
   readonly case: string;
+  readonly batch?: string;
   readonly payload: unknown;
 }
 
@@ -28,10 +29,16 @@ function trail(facts: readonly Fact[]): ViewFixture["select"] {
     spec_version TEXT NOT NULL, source TEXT NOT NULL, ref TEXT, method TEXT NOT NULL,
     payload TEXT NOT NULL)`);
   const insert = db.prepare(`INSERT INTO facts (batch_id, id, at_ms, kind, case_id, spec_version,
-    source, method, payload) VALUES ('b-000001', :id, 0, :kind, :case, 'v', 'engine', 'test', :payload)`);
+    source, method, payload) VALUES (:batch, :id, 0, :kind, :case, 'v', 'engine', 'test', :payload)`);
   facts.forEach((fact, i) => {
     const id = `f-${String(i + 1).padStart(6, "0")}`;
-    insert.run({ id, kind: fact.kind, case: fact.case, payload: JSON.stringify(fact.payload) });
+    insert.run({
+      batch: fact.batch ?? "b-000001",
+      id,
+      kind: fact.kind,
+      case: fact.case,
+      payload: JSON.stringify(fact.payload),
+    });
   });
   return (sql, params) => db.prepare(sql).all(params);
 }
@@ -123,6 +130,88 @@ describe("checkView", () => {
     const row = { question: "release-ready", questionVersion: "1", rung: 0 };
     const rows = [{ ...row, labelled: 1, correct: 1, unlabelled: 0, accuracy: 1 }];
     expect(checkView(judgmentAccuracy, { select: trail(judged), args: {}, rows })).toEqual([]);
+  });
+
+  it("passes std waivedFindings and isolates the waived round and out-of-scope items", () => {
+    const waivedTrail: readonly Fact[] = [
+      {
+        kind: "case-opened",
+        case: "c-000001",
+        batch: "b-1",
+        payload: { protocol: "outcome", data: {} },
+      },
+      {
+        kind: "case-opened",
+        case: "c-000002",
+        batch: "b-2",
+        payload: { protocol: "reading", parent: "c-000001", data: { round: "r1" } },
+      },
+      {
+        kind: "case-data-recorded",
+        case: "c-000002",
+        batch: "b-3",
+        payload: {
+          field: "findings",
+          mode: "set",
+          value: [{ title: "Fixed in round 1", detail: "reopened, not waived" }],
+        },
+      },
+      {
+        kind: "case-opened",
+        case: "c-000003",
+        batch: "b-4",
+        payload: { protocol: "reading", parent: "c-000001", data: { round: "r2" } },
+      },
+      {
+        kind: "case-data-recorded",
+        case: "c-000003",
+        batch: "b-5",
+        payload: {
+          field: "findings",
+          mode: "set",
+          value: [
+            { title: "Unrelated cleanup", detail: "This cleanup is out of scope for this PR" },
+            { title: "Minor naming nit", detail: "Prefer shorter helper name" },
+          ],
+        },
+      },
+      {
+        kind: "answer-recorded",
+        case: "c-000001",
+        batch: "b-6",
+        payload: {
+          _tag: "AcceptWithWaiver",
+          payload: { _tag: "AcceptWithWaiver", reason: "Acceptable risk for this release" },
+        },
+      },
+      {
+        kind: "case-data-recorded",
+        case: "c-000001",
+        batch: "b-6",
+        payload: { field: "waivedRound", mode: "set", value: "r2" },
+      },
+    ];
+    const rows = [
+      {
+        case: "c-000001",
+        child: "c-000003",
+        waiverFact: "f-000006",
+        title: "Unrelated cleanup",
+        scope: "out-of-scope",
+        reason: "Acceptable risk for this release",
+        detail: "This cleanup is out of scope for this PR",
+      },
+      {
+        case: "c-000001",
+        child: "c-000003",
+        waiverFact: "f-000006",
+        title: "Minor naming nit",
+        scope: "in-scope",
+        reason: "Acceptable risk for this release",
+        detail: "Prefer shorter helper name",
+      },
+    ];
+    expect(checkView(waivedFindings, { select: trail(waivedTrail), args: {}, rows })).toEqual([]);
   });
 
   it("passes a JS fake that takes one argument", () => {

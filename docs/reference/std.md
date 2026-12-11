@@ -10,6 +10,12 @@ import type { NoViewArgs, View } from "telar/spec"; import { judgmentAccuracy, t
 ```
 Standard `"judgment-accuracy"` [view](../learn/05-versions-and-queries.md#query) returning [`JudgmentAccuracyRow`](std-types.md#judgmentaccuracyrow) rows from judgment and override facts; see [Judgment](../learn/06-std-patterns.md#judgment).
 
+### `waivedFindings`
+```ts
+import type { NoViewArgs, View } from "telar/spec"; import { waivedFindings, type WaivedFindingRow } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof waivedFindings, View<WaivedFindingRow, NoViewArgs>> = true;
+```
+Standard `"waived-findings"` [view](../learn/05-versions-and-queries.md#query) returning [`WaivedFindingRow`](std-types.md#waivedfindingrow) rows for child findings on waived rounds, classifying each as `"out-of-scope"` or `"in-scope"`; see [Reading](../learn/06-std-patterns.md#reading).
+
 ## Acknowledgments and missed-ack
 
 ### `HOUR_MS`

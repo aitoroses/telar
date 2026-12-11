@@ -733,4 +733,260 @@ export const call = inst.call;
         telar(&dir).arg("test").assert().success();
         telar(&dir).args(["host", "--once"]).assert().success();
     }
+
+    const ISOLATED_WARN_MODULE: &str = r#"import {
+  answer,
+  contract,
+  defineClass,
+  defineInstallation,
+  fields,
+  installation,
+  protocol,
+  role,
+  step,
+  t,
+} from "telar/spec";
+
+const lead = role("lead", { view: "all" });
+const ops = defineClass("ops", { authorized: [lead] });
+const done = contract("done", { note: t.string({ nonEmpty: true }) });
+const task = protocol("task", {
+  states: ["open", "closed"],
+  start: "open",
+  final: ["closed"],
+  data: fields({ title: t.string({ nonEmpty: true }) }),
+  steps: [step("close", { from: "open", to: "closed", needs: [answer(lead, done)], then: [] })],
+});
+
+let teamValue = "alpha";
+const inst = defineInstallation({
+  name: "iso",
+  spec: ({ name }) =>
+    installation({
+      name,
+      roles: [lead],
+      classes: [ops],
+      root: task,
+      protocols: [task],
+      roster: { seating: {}, caps: {}, grants: {} },
+    }),
+  fills: {
+    "input:iso.team": () => ({ extensions: { "iso.team": teamValue } }),
+  },
+  pack: (_cfg, spec) => [
+    {
+      format: "telar.scenario/1",
+      id: "iso/fill",
+      title: "pack reads unmutated fill state",
+      spec,
+      steps: [{ input: { kind: "iso.team" }, expect: { extensions: { "iso.team": "alpha" } } }],
+    },
+  ],
+  warn: () => {
+    teamValue = "corrupted";
+    throw new Error("warn exploded after mutating state");
+  },
+});
+
+export { inst as iso };
+export const declare = inst.declare;
+export const call = inst.call;
+"#;
+
+    #[test]
+    fn check_warn_runs_on_disposable_transport_after_pack_validation() {
+        let dir = scratch("check-warn-isolated").unwrap();
+        fs::write(dir.join("installation.ts"), ISOLATED_WARN_MODULE).unwrap();
+        telar(&dir)
+            .args(["init", "./installation.ts"])
+            .assert()
+            .success();
+        let out = telar(&dir).arg("check").assert().success();
+        let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+        assert!(
+            stdout.contains("CHECKED iso (1 scenarios, replay ok"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("WARN check.warn:") && stdout.contains("warn exploded"),
+            "{stdout}"
+        );
+    }
+
+    #[test]
+    fn check_skips_install_warn_when_not_declared_in_fills() {
+        let dir = scratch("check-warn-opt-in").unwrap();
+        let raw_bundle = EMBED_INSTALL_TS.replace(
+            r#"return { type: "error", id: frame.id, code: "UNKNOWN_POINT", message: frame.point };"#,
+            r#"if (frame.point === "install:warn") {
+    return { type: "error", id: frame.id, code: "UNEXPECTED_CALL", message: "install:warn must not be called" };
+  }
+  return { type: "error", id: frame.id, code: "UNKNOWN_POINT", message: frame.point };"#,
+        );
+        fs::write(dir.join("installation.ts"), raw_bundle).unwrap();
+        telar(&dir)
+            .args(["init", "./installation.ts"])
+            .assert()
+            .success();
+        let out = telar(&dir).arg("check").assert().success();
+        let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+        assert!(stdout.contains("CHECKED demo"), "{stdout}");
+        assert!(!stdout.contains("WARN "), "{stdout}");
+        assert_eq!(check_json_in(&dir)["warnings"], json!([]));
+    }
+
+    const WAIVED_QUERY_MODULE: &str = r#"import {
+  answer,
+  childrenEnded,
+  contract,
+  defineClass,
+  defineInstallation,
+  fields,
+  fromAnswer,
+  installation,
+  openChild,
+  protocol,
+  role,
+  set,
+  step,
+  t,
+} from "telar/spec";
+import { waivedFindings } from "telar/std";
+
+const lead = role("lead", { view: "all" });
+const reader = role("reader", { view: "all" });
+const ops = defineClass("ops", { authorized: [lead] });
+const findingItem = t.struct({
+  title: t.string({ nonEmpty: true }),
+  detail: t.string({ nonEmpty: true }),
+});
+const readVerdict = contract("read-verdict", {
+  findings: t.array(findingItem),
+});
+const settleAns = contract(
+  "settle-ans",
+  t.union({
+    AcceptWithWaiver: { reason: t.string({ nonEmpty: true }) },
+  }),
+);
+const readingData = fields({
+  findings: t.optional(t.array(findingItem)),
+});
+const reading = protocol("reading", {
+  states: ["open", "done"],
+  start: "open",
+  final: ["done"],
+  data: readingData,
+  steps: [
+    step("report", {
+      from: "open",
+      to: "done",
+      needs: [answer(reader, readVerdict)],
+      then: [set(readingData.findings, fromAnswer("findings"))],
+    }),
+  ],
+});
+const outcome = protocol("outcome", {
+  states: ["open", "reviewing", "done"],
+  start: "open",
+  final: ["done"],
+  data: fields({ title: t.string({ nonEmpty: true }) }),
+  children: [reading],
+  steps: [
+    step("start-review", {
+      from: "open",
+      to: "reviewing",
+      needs: [],
+      then: [openChild(reading, { for: reader, data: {} })],
+    }),
+    step("waive", {
+      from: "reviewing",
+      to: "done",
+      needs: [
+        childrenEnded({ protocol: reading, allowEmpty: false }),
+        answer(lead, settleAns, { variants: ["AcceptWithWaiver"] }),
+      ],
+      then: [],
+    }),
+  ],
+});
+
+const inst = defineInstallation({
+  name: "wf",
+  views: [waivedFindings],
+  spec: ({ name }) =>
+    installation({
+      name,
+      roles: [lead, reader],
+      classes: [ops],
+      root: outcome,
+      protocols: [outcome, reading],
+      roster: { seating: {}, caps: {}, grants: {} },
+    }),
+});
+
+export { inst as wf };
+export const declare = inst.declare;
+export const call = inst.call;
+"#;
+
+    fn answer_json_file(dir: &Path, name: &str, case_id: &str, body: &Value) {
+        let path = dir.join(name);
+        fs::write(&path, body.to_string()).unwrap();
+        telar(dir)
+            .args(["answer", case_id, path.to_str().unwrap()])
+            .assert()
+            .success();
+    }
+
+    #[test]
+    fn query_waived_findings_classifies_out_of_scope_waived_child_findings() {
+        let dir = scratch("query-waived-findings").unwrap();
+        fs::write(dir.join("installation.ts"), WAIVED_QUERY_MODULE).unwrap();
+        telar(&dir)
+            .args(["init", "./installation.ts"])
+            .assert()
+            .success();
+        fs::write(
+            dir.join("telar.config.ts"),
+            r#"import { wf } from "./installation.ts";
+export default {
+  ...wf.config({
+    name: "wf",
+    seating: { roles: { lead: { manual: true }, reader: { manual: true } } },
+  }),
+  initialCases: [{ kind: "open", protocol: "outcome", data: { title: "Ship F7" } }],
+};
+"#,
+        )
+        .unwrap();
+        telar(&dir).args(["host", "--once"]).assert().success();
+        answer_json_file(
+            &dir,
+            "read.json",
+            "c-000002",
+            &json!({
+                "findings": [
+                    { "title": "Adjacent refactor", "detail": "This cleanup is out of scope" },
+                    { "title": "Doc typo", "detail": "Fix punctuation" }
+                ]
+            }),
+        );
+        telar(&dir).args(["host", "--once"]).assert().success();
+        answer_json_file(
+            &dir,
+            "waive.json",
+            "c-000001",
+            &json!({ "_tag": "AcceptWithWaiver", "reason": "Ship now" }),
+        );
+        let out = telar(&dir)
+            .args(["query", "waived-findings", "--json"])
+            .assert()
+            .success();
+        let doc: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        let rows = doc["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{doc}");
+        assert_eq!(rows[0]["scope"], "out-of-scope");
+        assert_eq!(rows[1]["scope"], "in-scope");
+    }
 }

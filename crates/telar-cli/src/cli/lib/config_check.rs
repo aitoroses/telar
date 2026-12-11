@@ -3,8 +3,7 @@ use super::case_moves::{
     format_adoption_delta, move_lines, trail_open_failure, verify_displaced_with_module,
 };
 use super::configuration::{
-    AdmittedConfig, ConfigFailure, ScenarioPlugins, admitted_config_with, check_refusal,
-    installation_call,
+    ConfigFailure, ScenarioPlugins, admitted_config_with, check_refusal, installation_call,
 };
 use super::context::authorize_cross_instance;
 use super::draft::{TrailMode, close_plugins, open_trail_with};
@@ -27,7 +26,9 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use telar_core::case::{AdoptionPlan, Refusal};
-use telar_core::protocol::{CasesSpec, DisplaySectionSpec, InstallationSpec, Namespace};
+use telar_core::protocol::{
+    CasesSpec, DisplaySectionSpec, InstallationSpec, Namespace, RosterSpec,
+};
 use telar_js::{JsNetworkBridge, VerifiedModule};
 use telar_powers::process::{CallDeadline, ExitCode};
 use telar_scenario::loader::load_scenario_from_str;
@@ -325,7 +326,7 @@ fn check_config(
     let views = admit_views_for_check(&mut admitted.transport).map_err(ConfigFailure::Refused)?;
     validate_declared_sections(admitted.spec.cases(), &views).map_err(ConfigFailure::Refused)?;
     let pack = installation_call(&mut admitted.transport, "install:pack", &admitted.config)?;
-    let warnings = collect_check_warnings(&mut admitted);
+    let warn_mode = warn_mode_of(admitted.transport.declaration());
     let plugins = ScenarioPlugins::from_transport(
         &admitted.source,
         admitted.module.clone(),
@@ -339,6 +340,15 @@ fn check_config(
         cli_env,
         err,
     )?;
+    let warnings = collect_check_warnings(
+        WarnContext {
+            module: &admitted.module,
+            config: &admitted.config,
+            declared: &admitted.declared,
+            roster: admitted.spec.roster(),
+        },
+        warn_mode,
+    );
     Ok(CheckedInstallation {
         name: admitted.name,
         spec: admitted.spec,
@@ -349,51 +359,80 @@ fn check_config(
     })
 }
 
-fn declares_network(declaration: &StdioFrame) -> bool {
-    match declaration {
-        StdioFrame::Declare { capabilities, .. } => capabilities.iter().any(|c| c == "network"),
-        StdioFrame::Call { .. } | StdioFrame::Answer { .. } | StdioFrame::Error { .. } => false,
+#[derive(Clone, Copy)]
+enum WarnMode {
+    Disabled,
+    Isolated,
+    WithNetwork,
+}
+
+#[derive(Clone, Copy)]
+struct WarnContext<'a> {
+    module: &'a VerifiedModule,
+    config: &'a Value,
+    declared: &'a Namespace,
+    roster: &'a RosterSpec,
+}
+
+fn warn_mode_of(declaration: &StdioFrame) -> WarnMode {
+    let StdioFrame::Declare {
+        capabilities,
+        fills,
+        ..
+    } = declaration
+    else {
+        return WarnMode::Disabled;
+    };
+    if !fills.iter().any(|f| f == "install:warn") {
+        return WarnMode::Disabled;
+    }
+    if capabilities.iter().any(|c| c == "network") {
+        WarnMode::WithNetwork
+    } else {
+        WarnMode::Isolated
     }
 }
 
-fn collect_check_warnings(admitted: &mut AdmittedConfig) -> Vec<CheckWarning> {
+fn collect_check_warnings(ctx: WarnContext<'_>, mode: WarnMode) -> Vec<CheckWarning> {
+    if matches!(mode, WarnMode::Disabled) {
+        return Vec::new();
+    }
     let call = StdioFrame::Call {
         id: String::from("install:warn"),
         point: String::from("install:warn"),
-        args: Some(json!({ "config": admitted.config })),
+        args: Some(json!({ "config": ctx.config })),
         wrap: None,
     };
-    let reply = if declares_network(admitted.transport.declaration()) {
-        call_warn_with_network(admitted, &call)
-    } else {
-        admitted
-            .transport
-            .exchange(&call, CallDeadline::default_call())
-            .map_err(|err| err.to_string())
+    let reply = match mode {
+        WarnMode::Disabled => return Vec::new(),
+        WarnMode::Isolated => call_warn_isolated(ctx.module, &call),
+        WarnMode::WithNetwork => call_warn_with_network(ctx, &call),
     };
     decode_warn_reply(reply)
+}
+
+fn call_warn_isolated(module: &VerifiedModule, call: &StdioFrame) -> Result<StdioFrame, String> {
+    let mut transport =
+        JsTransport::open(module, CallDeadline::default_call()).map_err(|err| err.to_string())?;
+    transport
+        .exchange(call, CallDeadline::default_call())
+        .map_err(|err| err.to_string())
 }
 
 fn dyn_network(bridge: Arc<GrantedJsNetworkBridge>) -> Arc<dyn JsNetworkBridge> {
     bridge
 }
 
-fn call_warn_with_network(
-    admitted: &AdmittedConfig,
-    call: &StdioFrame,
-) -> Result<StdioFrame, String> {
-    let bridge = Arc::new(GrantedJsNetworkBridge::new_read_only(
-        admitted.spec.roster().clone(),
-    ));
+fn call_warn_with_network(ctx: WarnContext<'_>, call: &StdioFrame) -> Result<StdioFrame, String> {
+    let bridge = Arc::new(GrantedJsNetworkBridge::new_read_only(ctx.roster.clone()));
     let bridges = HostBridges {
         network: Some(dyn_network(Arc::clone(&bridge))),
         ..HostBridges::default()
     };
     let mut transport =
-        JsTransport::open_with_powers(&admitted.module, bridges, CallDeadline::default_call())
+        JsTransport::open_with_powers(ctx.module, bridges, CallDeadline::default_call())
             .map_err(|err| err.to_string())?;
-    let piece = PieceId::parse(&format!("{}/install/warn/1", admitted.declared));
-    bridge.call_as(piece);
+    bridge.call_as(Some(PieceId::install_warn(ctx.declared.as_str())));
     let reply = transport
         .exchange(call, CallDeadline::default_call())
         .map_err(|err| err.to_string());

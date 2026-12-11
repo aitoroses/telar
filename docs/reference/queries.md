@@ -32,6 +32,10 @@ export const acme = defineInstallation({ name: "acme", views: [judgmentAccuracy]
 
 [`judgmentAccuracy`](std.md#judgmentaccuracy) (`name: "judgment-accuracy"`) queries judgment accuracy as [`JudgmentAccuracyRow`](std-types.md#judgmentaccuracyrow) rows.
 
+### waived-findings
+
+[`waivedFindings`](std.md#waivedfindings) (`name: "waived-findings"`) queries child findings on waived rounds as [`WaivedFindingRow`](std-types.md#waivedfindingrow) rows, classifying each finding as `"out-of-scope"` or `"in-scope"`.
+
 <a id="declaring-installation-queries"></a>
 ## Declaring installation views
 
