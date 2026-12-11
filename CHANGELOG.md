@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.10.0](https://github.com/aitoroses/telar/compare/v6.9.1...v6.10.0) (2026-12-11)
+
+
+### Features
+
+* **runner:** treat RUNNER_ALREADY_ENDED as settled on runner:end ([#539](https://github.com/aitoroses/telar/issues/539)) ([76e400a](https://github.com/aitoroses/telar/commit/76e400aa0a357b23d5f001facf39b6f8fde5fd83))
+
 ## [6.9.1](https://github.com/aitoroses/telar/compare/v6.9.0...v6.9.1) (2026-12-10)
 
 
