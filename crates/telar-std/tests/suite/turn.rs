@@ -818,4 +818,40 @@ mod tests {
         );
         assert_ne!(refusal.fingerprint, poll_refusal.fingerprint);
     }
+
+    #[test]
+    fn persisted_empty_thread_wake_failed_stuck_record_retries_unlike_ended_idle() {
+        let work = work_with_debt("d1");
+        let digest = work.digest().unwrap();
+        let cases = vec![String::from("c-000001")];
+        let wake_stuck: TurnRecord = serde_json::from_str(&format!(
+            r#"{{"seat":"s-000001","thread":"","digest":"{digest}","toldTurn":"turn:0","phase":"stuck","cases":["c-000001"],"reason":{{"kind":"wake-failed","error":"RUNNER_ERROR: HTTP 503"}},"notifiedEpisode":"legacy-ep"}}"#
+        ))
+        .unwrap();
+        assert!(wake_stuck.is_wake_failure());
+        assert!(matches!(
+            decide_turn(
+                Some(&wake_stuck),
+                &work,
+                cases.clone(),
+                &idle("turn:0"),
+                t(10_000)
+            )
+            .unwrap(),
+            TurnOutcome::Wake {
+                kind: WakeKind::Work,
+                ..
+            }
+        ));
+
+        let idle_stuck: TurnRecord = serde_json::from_str(&format!(
+            r#"{{"seat":"s-000001","thread":"thread-1","digest":"{digest}","toldTurn":"turn:1","phase":"stuck","cases":["c-000001"],"reason":{{"kind":"ended-idle-without-acting"}},"notifiedEpisode":"ep-idle"}}"#
+        ))
+        .unwrap();
+        assert!(!idle_stuck.is_wake_failure());
+        assert_eq!(
+            decide_turn(Some(&idle_stuck), &work, cases, &idle("turn:1"), t(10_000)).unwrap(),
+            TurnOutcome::NoOp
+        );
+    }
 }

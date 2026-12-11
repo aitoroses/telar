@@ -78,6 +78,8 @@ pub(super) struct RunnerErrorRecord {
     pub fingerprint: String,
     pub consecutive_failures: u32,
     pub first_failed_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_failed_seq: Option<u64>,
     pub last_failed_at_ms: i64,
     pub next_retry_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
