@@ -1,11 +1,11 @@
 use super::adoption;
-use super::brief::{SeatBrief, compute_seat_brief};
+use super::brief::{SeatBrief, compute_seat_brief_with_computed};
 use super::computed::{BatchEvaluator, RecordedPlugins, recorded_answers};
 use super::engine::NextCounters;
 use super::inbox::{SeatMessage, compute_seat_messages};
 use super::next_steps::{NextStep, compute_next_steps};
 use super::optional_steps::{OptionalStep, compute_seat_optional_steps};
-use super::progress::{CaseProgress, compute_case_progress};
+use super::progress::{CaseProgress, compute_case_progress_with_debts};
 use super::queries::{
     Listing, OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view,
 };
@@ -344,39 +344,66 @@ fn verify_batch_timestamp(batch: &[Entry]) -> Result<(), ReplayError> {
     Ok(())
 }
 
+type CaseDebtsAndSteps = (
+    BTreeMap<CaseId, Vec<OpenDebt>>,
+    BTreeMap<CaseId, Vec<NextStep>>,
+);
+
+type SeatComputed<'a> = (
+    &'a BTreeMap<SeatId, SeatView>,
+    &'a BTreeMap<SeatId, Vec<OpenDebt>>,
+);
+
+fn collect_case_debts_and_next_steps(
+    reducer: &WorldReducer,
+    (validators, evaluators): Seams<'_>,
+) -> CaseDebtsAndSteps {
+    let mut debts = BTreeMap::new();
+    let mut next_steps = BTreeMap::new();
+    for (cid, rec) in &reducer.table.cases {
+        if rec.snapshot.phase == CasePhase::Open || !rec.messages.is_empty() {
+            debts.insert(
+                cid.clone(),
+                compute_case_debts(
+                    &reducer.artifacts,
+                    &reducer.table,
+                    (cid, None, Listing::Owed),
+                    (validators, &mut *evaluators),
+                ),
+            );
+        }
+        if rec.snapshot.phase == CasePhase::Open {
+            next_steps.insert(
+                cid.clone(),
+                compute_next_steps(
+                    &reducer.artifacts,
+                    &reducer.table,
+                    cid,
+                    (validators, &mut *evaluators),
+                ),
+            );
+        }
+    }
+    (debts, next_steps)
+}
+
 pub(super) fn build_replayed_world(
     reducer: &WorldReducer,
     entries: Vec<Entry>,
     (validators, evaluators): Seams<'_>,
 ) -> ReplayedWorld {
-    let mut debts = BTreeMap::new();
-    let mut next_steps = BTreeMap::new();
-    for cid in reducer.table.cases.keys() {
-        debts.insert(
-            cid.clone(),
-            compute_case_debts(
-                &reducer.artifacts,
-                &reducer.table,
-                (cid, None, Listing::Owed),
-                (validators, &mut *evaluators),
-            ),
-        );
-        next_steps.insert(
-            cid.clone(),
-            compute_next_steps(
-                &reducer.artifacts,
-                &reducer.table,
-                cid,
-                (validators, &mut *evaluators),
-            ),
-        );
-    }
-    let case_progress = collect_case_progress(reducer, (validators, &mut *evaluators));
+    let (debts, next_steps) =
+        collect_case_debts_and_next_steps(reducer, (validators, &mut *evaluators));
+    let case_progress = collect_case_progress(reducer, &debts, (validators, &mut *evaluators));
     let seat_debts = collect_seat_debts(reducer, (validators, &mut *evaluators));
     let seat_optional_steps = collect_seat_optional_steps(reducer, (validators, &mut *evaluators));
     let seat_messages = collect_seat_messages(reducer);
     let seat_views = collect_seat_views(reducer);
-    let seat_briefs = collect_seat_briefs(reducer, (validators, &mut *evaluators));
+    let seat_briefs = collect_seat_briefs(
+        reducer,
+        (&seat_views, &seat_debts),
+        (validators, &mut *evaluators),
+    );
     ReplayedWorld {
         specs: reducer.artifacts.clone(),
         cases: reducer.snapshots(),
@@ -420,26 +447,28 @@ pub(super) fn build_replayed_world_for_seats(
     for (cid, rec) in &t.cases {
         if rec.snapshot.phase == CasePhase::Open {
             let d = compute_case_debts(a, t, (cid, None, Listing::Owed), (vals, &mut *evals));
-            world.debts.insert(cid.clone(), d);
-            if let Some(p) = compute_case_progress(a, t, cid, (vals, &mut *evals)) {
+            if let Some(p) = compute_case_progress_with_debts(a, t, cid, &d, (vals, &mut *evals)) {
                 world.case_progress.insert(cid.clone(), p);
             }
+            world.debts.insert(cid.clone(), d);
         }
     }
     for sid in seat_ids.iter().filter(|s| t.seats.contains_key(*s)) {
         let d = compute_seat_debts(a, t, (sid, Listing::Owed), (vals, &mut *evals));
         let opt = compute_seat_optional_steps(a, t, sid, (vals, &mut *evals));
-        world.seat_debts.insert(sid.clone(), d);
-        world.seat_optional_steps.insert(sid.clone(), opt);
         world
             .seat_messages
             .insert(sid.clone(), compute_seat_messages(t, sid));
         if let Some(v) = compute_table_seat_view(a, t, sid) {
+            if let Some(b) =
+                compute_seat_brief_with_computed(a, t, (sid, &v, &d), (vals, &mut *evals))
+            {
+                world.seat_briefs.insert(sid.clone(), b);
+            }
             world.seat_views.insert(sid.clone(), v);
         }
-        if let Some(b) = compute_seat_brief(a, t, sid, (vals, &mut *evals)) {
-            world.seat_briefs.insert(sid.clone(), b);
-        }
+        world.seat_debts.insert(sid.clone(), d);
+        world.seat_optional_steps.insert(sid.clone(), opt);
     }
     world
 }
@@ -456,17 +485,21 @@ fn last_step_at(r: &WorldReducer) -> BTreeMap<CaseId, TimestampMs> {
 
 fn collect_case_progress(
     reducer: &WorldReducer,
+    debts: &BTreeMap<CaseId, Vec<OpenDebt>>,
     (validators, evaluators): Seams<'_>,
 ) -> BTreeMap<CaseId, CaseProgress> {
     reducer
         .table
         .cases
-        .keys()
-        .filter_map(|cid| {
-            let p = compute_case_progress(
+        .iter()
+        .filter(|(_, rec)| rec.snapshot.phase == CasePhase::Open)
+        .filter_map(|(cid, _)| {
+            let owed = debts.get(cid).map_or(&[][..], Vec::as_slice);
+            let p = compute_case_progress_with_debts(
                 &reducer.artifacts,
                 &reducer.table,
                 cid,
+                owed,
                 (validators, &mut *evaluators),
             )?;
             Some((cid.clone(), p))
@@ -546,14 +579,19 @@ fn collect_seat_views(reducer: &WorldReducer) -> BTreeMap<SeatId, SeatView> {
 
 fn collect_seat_briefs(
     reducer: &WorldReducer,
+    (views, seat_debts): SeatComputed<'_>,
     (validators, evaluators): Seams<'_>,
 ) -> BTreeMap<SeatId, SeatBrief> {
     let mut out = BTreeMap::new();
     for sid in reducer.table.seats.keys() {
-        if let Some(brief) = compute_seat_brief(
+        let Some(view) = views.get(sid) else {
+            continue;
+        };
+        let debts = seat_debts.get(sid).map_or(&[][..], Vec::as_slice);
+        if let Some(brief) = compute_seat_brief_with_computed(
             &reducer.artifacts,
             &reducer.table,
-            sid,
+            (sid, view, debts),
             (validators, &mut *evaluators),
         ) {
             out.insert(sid.clone(), brief);

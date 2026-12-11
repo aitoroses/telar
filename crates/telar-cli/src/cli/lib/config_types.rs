@@ -109,7 +109,6 @@ fn add_local_types(
     source: &str,
     module_text: &str,
 ) -> Result<(), String> {
-    files.push((virtual_path(source), module_text.to_owned()));
     if let Some((stem, extension @ ("mjs" | "js"))) = source.rsplit_once('.') {
         let extension = if extension == "mjs" { "d.mts" } else { "d.ts" };
         let declarations = format!("{stem}.{extension}");
@@ -119,10 +118,59 @@ fn add_local_types(
         match power.read_to_string(&relative) {
             Ok(text) => {
                 files.push((virtual_path(&declarations), text));
+                return Ok(());
             }
             Err(FilesError::NotFound { .. }) => {}
             Err(err) => return Err(err.to_string()),
         }
     }
+    files.push((virtual_path(source), module_text.to_owned()));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use telar_scratch::scratch;
+
+    #[test]
+    fn local_declarations_omit_js_body_from_typecheck_inputs() {
+        let dir = scratch("config-types-dmts").unwrap();
+        let dts = "export declare const guild: { config(o: { name: string }): unknown };\n";
+        fs::write(dir.join("installation.d.mts"), dts).unwrap();
+
+        let mut first = Vec::new();
+        add_local_types(
+            &dir,
+            &mut first,
+            "./installation.mjs",
+            "export const a = 1;",
+        )
+        .unwrap();
+        let mut second = Vec::new();
+        add_local_types(
+            &dir,
+            &mut second,
+            "./installation.mjs",
+            "export const b = 2;",
+        )
+        .unwrap();
+
+        assert_eq!(
+            first,
+            vec![(String::from("/team/installation.d.mts"), dts.to_owned())]
+        );
+        assert_eq!(first, second);
+
+        let mut fallback = Vec::new();
+        add_local_types(&dir, &mut fallback, "./plain.mjs", "export const x = 1;").unwrap();
+        assert_eq!(
+            fallback,
+            vec![(
+                String::from("/team/plain.mjs"),
+                String::from("export const x = 1;")
+            )]
+        );
+    }
 }

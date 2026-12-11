@@ -62,6 +62,7 @@ pub struct OpenDebt {
 pub(in crate::case) enum Listing {
     Owed,
     Answerable,
+    OptionalOnly,
 }
 
 impl OpenDebt {
@@ -278,11 +279,13 @@ pub(super) fn compute_case_debts(
         return Vec::new();
     };
     let mut debts = compute_state_debts(artifacts, table, rec, (viewer, listing), seams);
-    debts.extend(compute_ack_debts(
-        artifacts,
-        rec,
-        viewer.map(EligibleSeat::record),
-    ));
+    if listing != Listing::OptionalOnly && !rec.messages.is_empty() {
+        debts.extend(compute_ack_debts(
+            artifacts,
+            rec,
+            viewer.map(EligibleSeat::record),
+        ));
+    }
     debts
 }
 
@@ -340,7 +343,8 @@ fn debt_variant_moves(
     (viewer, listing, variant): DebtChoice<'_>,
     seams: Seams<'_>,
 ) -> bool {
-    if listing == Listing::Owed && step_is_optional(spec, rec, debt, variant) {
+    let optional = step_is_optional(spec, rec, debt, variant);
+    if (listing == Listing::Owed && optional) || (listing == Listing::OptionalOnly && !optional) {
         return false;
     }
     let candidate = Candidate::Answer {
@@ -395,10 +399,12 @@ fn compute_state_debts(
                 )
             })
             .collect();
-        let (optional, required): (Vec<_>, Vec<_>) = if listing == Listing::Owed {
-            (Vec::new(), kept)
-        } else {
-            (kept.into_iter()).partition(|v| step_is_optional(spec, rec, &debt, *v))
+        let (optional, required): (Vec<_>, Vec<_>) = match listing {
+            Listing::Owed => (Vec::new(), kept),
+            Listing::OptionalOnly => (kept, Vec::new()),
+            Listing::Answerable => {
+                (kept.into_iter()).partition(|v| step_is_optional(spec, rec, &debt, *v))
+            }
         };
         if !required.is_empty() {
             let seams: Seams<'_> = (validators, &mut *evaluators);
@@ -870,6 +876,11 @@ pub(super) fn compute_seat_debts(
     };
     let mut out = Vec::new();
     for (case_id, rec) in &table.cases {
+        if rec.snapshot.phase != CasePhase::Open
+            && (listing == Listing::OptionalOnly || rec.messages.is_empty())
+        {
+            continue;
+        }
         let Some(seat) = seat_eligible_for_case(active, rec.seating()) else {
             continue;
         };

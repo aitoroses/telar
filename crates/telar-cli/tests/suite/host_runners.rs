@@ -1734,9 +1734,7 @@ pub(crate) mod tests {
             "wakeTimeoutMs: 1200, ",
             r#"{sleeps:["0.9","5"],timeoutMs:5000}"#,
         );
-        let start = Instant::now();
         let failure = w.seat_failure("s-000001");
-        let elapsed = start.elapsed();
         assert!(
             failure.contains("process timed out after 1200ms"),
             "unexpected failure: {failure}"
@@ -1752,10 +1750,6 @@ pub(crate) mod tests {
         assert!(
             second_dur <= 0.6,
             "second child must only get remaining ~0.3s, not a fresh budget; got {second_dur}s in {failure}"
-        );
-        assert!(
-            elapsed >= Duration::from_millis(1_000) && elapsed < Duration::from_millis(2_000),
-            "child must be bounded by remaining ~0.3s, not a fresh 1.2s or 5s budget; elapsed={elapsed:?}"
         );
     }
 

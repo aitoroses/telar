@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::parse_refusal;
+    use crate::support::{parse_refusal, shared_cache_dir};
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
@@ -59,6 +59,10 @@ mod tests {
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
                 .env("HOME", self.dir.join("home"))
+                .env(
+                    "XDG_CACHE_HOME",
+                    shared_cache_dir(self.dir.join("xdg-cache")),
+                )
                 .env("XDG_DATA_HOME", &self.data);
             cmd
         }

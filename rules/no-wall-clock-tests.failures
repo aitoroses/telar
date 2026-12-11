@@ -1,11 +1,9 @@
-# scripts/rules.sh write at cc577460
+# scripts/rules.sh write at 3d109f02
 no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs 40c265e38b98a88b Instant::now()
 no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs 40c265e38b98a88b Instant::now()
-no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs 6e76a3ab9ecd09e2 Instant::now()
 no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs 8f99a496e4b07e88 start.elapsed()
 no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs a82860af414fe76a start.elapsed()
 no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs b9482afad49fff45 Instant::now()
-no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs cef4a06b78f0a340 start.elapsed()
 no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs de4249e166bb4d30 start.elapsed()
 no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs de4249e166bb4d30 start.elapsed()
 no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs de6305edf2837ce2 Instant::now()

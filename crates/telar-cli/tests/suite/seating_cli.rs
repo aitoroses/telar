@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::parse_refusal;
+    use crate::support::{parse_refusal, shared_cache_dir};
     use assert_cmd::Command;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -149,6 +149,10 @@ export default installation.config({{
                 .env_clear()
                 .env("PATH", format!("{}:/usr/bin:/bin", self.bin_dir.display()))
                 .env("HOME", self.root.join("home"))
+                .env(
+                    "XDG_CACHE_HOME",
+                    shared_cache_dir(self.root.join("xdg-cache")),
+                )
                 .env("XDG_CONFIG_HOME", self.root.join("xdg-config"))
                 .env("XDG_DATA_HOME", self.root.join("xdg-data"))
                 .env("XDG_STATE_HOME", self.root.join("xdg-state"));
