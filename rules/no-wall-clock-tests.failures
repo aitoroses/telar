@@ -1,0 +1,53 @@
+# scripts/rules.sh write at cc577460
+no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs 40c265e38b98a88b Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs 40c265e38b98a88b Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs 6e76a3ab9ecd09e2 Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs 8f99a496e4b07e88 start.elapsed()
+no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs a82860af414fe76a start.elapsed()
+no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs b9482afad49fff45 Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs cef4a06b78f0a340 start.elapsed()
+no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs de4249e166bb4d30 start.elapsed()
+no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs de4249e166bb4d30 start.elapsed()
+no-wall-clock-tests-rust-elapsed crates/telar-cli/tests/suite/host_runners.rs de6305edf2837ce2 Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-core/tests/suite/replay_growth.rs d83d35a7864da0b9 Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-core/tests/suite/replay_growth.rs fdd67fa758bf1319 start.elapsed()
+no-wall-clock-tests-rust-elapsed crates/telar-js/tests/suite/quickjs_plugin.rs 0675bc85dce1fcfb Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-js/tests/suite/quickjs_plugin.rs 1dd3372433942c97 start.elapsed()
+no-wall-clock-tests-rust-elapsed crates/telar-powers/tests/suite/process_stdio.rs 20e6a68de6606a66 Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-powers/tests/suite/process_stdio.rs 63dc70f07d792966 elapsed
+no-wall-clock-tests-rust-elapsed crates/telar-powers/tests/suite/process_stdio.rs 6c72e8b6cbbb87c8 elapsed
+no-wall-clock-tests-rust-elapsed crates/telar-powers/tests/suite/process_stdio.rs 6e489315ff336037 elapsed
+no-wall-clock-tests-rust-elapsed crates/telar-powers/tests/suite/process_stdio.rs 6f27641abf8c2dcb Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-powers/tests/suite/process_stdio.rs 77d84550336610ec Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-powers/tests/suite/process_stdio.rs a06eab6721d6d628 elapsed
+no-wall-clock-tests-rust-elapsed crates/telar-powers/tests/suite/process_stdio.rs eaa55bb9ae470526 elapsed
+no-wall-clock-tests-rust-elapsed crates/telar-powers/tests/suite/process_stdio.rs eab191b1ca9fd05f Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-powers/tests/suite/process_stdio.rs f6c226258cb92366 Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-scenario/tests/suite/plugin_codec.rs 451fb458a63be3ce elapsed
+no-wall-clock-tests-rust-elapsed crates/telar-scenario/tests/suite/plugin_codec.rs 63c8eab6b0fbadcc Instant::now()
+no-wall-clock-tests-rust-elapsed crates/telar-scenario/tests/suite/plugin_codec.rs b88943edcadcd467 elapsed
+no-wall-clock-tests-rust-elapsed crates/telar-scenario/tests/suite/plugin_codec.rs fc511da47bcc3aef Instant::now()
+no-wall-clock-tests-rust-recv-timeout crates/telar-powers/tests/suite/grants.rs 31f1785de8cab112 recv_timeout
+no-wall-clock-tests-rust-recv-timeout crates/telar-powers/tests/suite/grants.rs 3278a280c247d245 watcher.recv_timeout(Duration::from_secs(5))
+no-wall-clock-tests-rust-recv-timeout crates/telar-powers/tests/suite/grants.rs 9043a6348767080d recv_timeout
+no-wall-clock-tests-rust-recv-timeout crates/telar-powers/tests/suite/grants.rs e9265ad7e880a7f1 recv_timeout
+no-wall-clock-tests-rust-recv-timeout crates/telar-powers/tests/suite/grants.rs e9265ad7e880a7f1 recv_timeout
+no-wall-clock-tests-rust-recv-timeout crates/telar-powers/tests/suite/grants.rs e9265ad7e880a7f1 recv_timeout
+no-wall-clock-tests-rust-recv-timeout crates/telar-powers/tests/suite/grants.rs f36e006cd2114027 watcher.recv_timeout(Duration::from_secs(5))
+no-wall-clock-tests-rust-unit-recv-timeout crates/telar-powers/src/process/lib/run.rs 38b811a13d472e5e rx.recv_timeout(step)
+no-wall-clock-tests-rust-wait-until crates/telar-cli/tests/suite/adopt_cli.rs 77512117e3bbdf42 wait_until(Duration::from_secs(5), "host loop running", || {             host_liveness(env)                 .is_some_and(|s| s.host_ok && s.last_pass_at.is_some_and(|at| at > initial_pass))         })
+no-wall-clock-tests-rust-wait-until crates/telar-cli/tests/suite/adopt_cli.rs aae6f8f7531ce161 wait_until(Duration::from_secs(5), "parent import live reload", || {             rules_adopted(&env.trail)                 .last()                 .is_some_and(|r| r["rules"] == json!(next_hash))         })
+no-wall-clock-tests-rust-wait-until crates/telar-cli/tests/suite/adopt_cli.rs b9576bcd4bac9af9 wait_until(Duration::from_secs(5), "host loop running", || {             host_liveness(&env).is_some_and(|s| s.host_ok)         })
+no-wall-clock-tests-rust-wait-until crates/telar-cli/tests/suite/adopt_cli.rs fa2eaff440e80faf wait_until(             Duration::from_secs(5),             "host loop pass after update",             || {                 host_liveness(env)                     .and_then(|s| s.last_pass_at)                     .is_some_and(|at| at > pass_before)             },         )
+no-wall-clock-tests-rust-wait-until crates/telar-cli/tests/suite/cli_apply.rs 62b4bb9b6d3d74e5 wait_until(Duration::from_millis(400), "apply", || {                 applied.load(Ordering::SeqCst)             })
+no-wall-clock-tests-rust-wait-until crates/telar-cli/tests/suite/multi_instance_cli.rs 1cb0430de9c0dd28 wait_until(             Duration::from_secs(5),             "beta lock released on pause",             || {                 lock_is_free(&beta_lock)                     && instance_host_status(&fleet, "beta").as_deref() == Some("paused")             },         )
+no-wall-clock-tests-rust-wait-until crates/telar-cli/tests/suite/multi_instance_cli.rs e08653bae65fab0e wait_until(Duration::from_secs(5), "beta resumed", || {             instance_host_status(&fleet, "beta").as_deref() == Some("ok")         })
+no-wall-clock-tests-rust-wait-until crates/telar-cli/tests/suite/multi_instance_cli.rs e2a0a70eede97b2f wait_until(Duration::from_secs(5), "beta discovered", || {             instance_host_status(&fleet, "beta").as_deref() == Some("ok")                 && fleet.state_dir("beta").join("last-pass.json").is_file()         })
+no-wall-clock-tests-rust-wait-until crates/telar-cli/tests/suite/multi_instance_cli.rs e78878f99dc1a0a0 wait_until(Duration::from_secs(5), "alpha supervised", || {             instance_host_status(&fleet, "alpha").as_deref() == Some("ok")                 && fleet.state_dir("alpha").join("last-pass.json").is_file()         })
+no-wall-clock-tests-rust-wait-until crates/telar-cli/tests/suite/upgrade_cli.rs 3ca4794c7a438019 wait_until(Duration::from_secs(20), "a host pass", || {             last_pass.exists()         })
+no-wall-clock-tests-rust-wait-until crates/telar-cli/tests/suite/upgrade_cli.rs 7083cc460e0fd647 wait_until(Duration::from_secs(20), "the re-exec", || {             fs::read_to_string(&recorded).is_ok_and(|text| text.ends_with('\n'))         })
+no-wall-clock-tests-rust-wait-until crates/telar-cli/tests/suite/upgrade_cli.rs acb7f51a87af2d1a wait_until(Duration::from_secs(20), "a host pass", || {             last_pass.exists()         })
+no-wall-clock-tests-ts-clock packages/telar/tests/git-workspace.test.ts 045d8666d63b1a79 new Date()
+no-wall-clock-tests-ts-clock packages/telar/tests/git-workspace.test.ts 179fdddc42b48c8a new Date()
+no-wall-clock-tests-ts-clock packages/telar/tests/git-workspace.test.ts 9e4aa844b3a44e35 Date.now()
+no-wall-clock-tests-ts-clock packages/telar/tests/git-workspace.test.ts a5e2008fc1c4814c new Date()

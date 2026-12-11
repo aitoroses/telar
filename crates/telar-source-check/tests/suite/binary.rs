@@ -2,6 +2,7 @@
 mod tests {
     use assert_cmd::Command;
     use assert_cmd::assert::Assert;
+    use predicates::prelude::PredicateBooleanExt;
     use predicates::str::contains;
     use std::fs;
     use std::path::Path;
@@ -300,5 +301,146 @@ libc = "0.2"
             .assert()
             .code(1)
             .stdout(contains("in an import cycle of its crate (structural, A4)"));
+    }
+
+    fn install_wall_clock_rules(dir: &Path) {
+        let root = Path::new(ROOT);
+        for sub in ["scripts", "rules", "utils"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        for file in [
+            "sgconfig.yml",
+            "scripts/rules.sh",
+            "rules/no-wall-clock-tests.yml",
+        ] {
+            fs::copy(root.join(file), dir.join(file)).unwrap();
+        }
+        for entry in fs::read_dir(root.join("utils")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|s| s.to_str()) == Some("yml") {
+                fs::copy(&path, dir.join("utils").join(path.file_name().unwrap())).unwrap();
+            }
+        }
+    }
+
+    fn rules_sh(dir: &Path, args: &[&str]) -> Assert {
+        Command::new("bash")
+            .arg(dir.join("scripts/rules.sh"))
+            .args(args)
+            .current_dir(dir)
+            .assert()
+    }
+
+    #[test]
+    fn a_planted_watch_recv_timeout_in_a_test_fails_rules_sh_and_names_the_helper() {
+        let old_watch_test = "struct WatchPipe { lines: Receiver<Option<String>> }\nimpl WatchPipe {\n    fn next_json(&self) -> String {\n        self.lines.recv_timeout(Duration::from_secs(10)).unwrap().unwrap()\n    }\n}\nfn completion_fast() {\n    let start = Instant::now();\n    assert!(start.elapsed() < Duration::from_millis(300));\n}\n";
+        let prod_with_test = "pub fn wait(&self, timeout: Duration) {\n    let _ = self.rx.recv_timeout(timeout);\n}\n#[test]\nfn unrelated_unit_test() {\n    assert_eq!(1, 1);\n}\n";
+        let explore_mod = "#[cfg(test)]\nmod tests;\n#[cfg(test)]\nmod unit_checks;\n";
+        let out_of_line_mod = "fn helper_wait(rx: &Receiver<()>) {\n    assert!(rx.recv_timeout(std::time::Duration::from_secs(1)).is_ok());\n}\n#[test]\nfn calls_helper() {\n    let (_tx, rx) = channel();\n    helper_wait(&rx);\n}\n";
+        let ts_test =
+            "import { setTimeout as delay } from \"node:timers/promises\";\nawait delay(50);\n";
+        let ts_fake_clock = "const clock = { setTimeout: (cb: () => void, _ms: number) => cb(), setInterval: (cb: () => void, _ms: number) => cb() };\nclock.setTimeout(() => {}, 50);\nclock.setInterval(() => {}, 50);\n";
+        let files = [
+            ("crates/demo/src/lib.rs", prod_with_test),
+            ("crates/demo/src/explore/mod.rs", explore_mod),
+            ("crates/demo/src/explore/tests.rs", out_of_line_mod),
+            ("crates/demo/src/explore/unit_checks.rs", out_of_line_mod),
+            ("crates/demo/tests/suite/watch.rs", old_watch_test),
+            ("packages/telar/tests/watch.test.ts", ts_test),
+            ("packages/telar/tests/fake_clock.test.ts", ts_fake_clock),
+        ];
+        let dir = repository("wall-clock-test", &files, &files.map(|(p, _)| p));
+        install_wall_clock_rules(&dir);
+        rules_sh(&dir, &["check"])
+            .code(1)
+            .stdout(contains("crates/demo/src/lib.rs").not())
+            .stdout(contains("packages/telar/tests/fake_clock.test.ts").not())
+            .stdout(contains("crates/demo/src/explore/tests.rs:2:"))
+            .stdout(contains("crates/demo/src/explore/unit_checks.rs:2:"))
+            .stdout(contains("crates/demo/tests/suite/watch.rs:4:"))
+            .stdout(contains("WatchSource"))
+            .stdout(contains("watch_case_with_source"))
+            .stdout(contains("crates/demo/tests/suite/watch.rs:9:"))
+            .stdout(contains("complete_cases_with_stats_in"))
+            .stdout(contains("packages/telar/tests/watch.test.ts:1:"))
+            .stdout(contains("fake clock"));
+    }
+
+    fn commit_baseline(dir: &Path) {
+        install_wall_clock_rules(dir);
+        rules_sh(dir, &["write"]).success();
+        git(dir, &["add", "."]);
+        git(
+            dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "base",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_touched_grandfathered_offender_loses_its_waiver_while_untouched_passes() {
+        let base_grants = "#[test]\nfn old_wait() {\n    let ready = true;\n    let got = watcher.recv_timeout(Duration::from_secs(5)).unwrap();\n    assert!(ready && got.is_ok());\n}\n#[test]\nfn other_test() {\n    assert_eq!(1, 1);\n}\n";
+        let files = [
+            ("crates/demo/src/lib.rs", "pub fn ok() {}\n"),
+            ("crates/demo/tests/suite/grants.rs", base_grants),
+        ];
+        let dir = repository("wall-clock-touched", &files, &files.map(|(p, _)| p));
+        commit_baseline(&dir);
+        let grants = dir.join("crates/demo/tests/suite/grants.rs");
+        rules_sh(&dir, &["check", "HEAD"]).success();
+        let untouched = base_grants.replace("assert_eq!(1, 1)", "assert_eq!(2, 2)");
+        fs::write(&grants, untouched).unwrap();
+        rules_sh(&dir, &["check", "HEAD"]).success();
+        let line_edit = base_grants.replace(".unwrap()", ".expect(\"expected file event\")");
+        fs::write(&grants, line_edit).unwrap();
+        rules_sh(&dir, &["check", "HEAD"])
+            .code(1)
+            .stdout(contains("crates/demo/tests/suite/grants.rs:4:"))
+            .stdout(contains("WatchSource"));
+        rules_sh(&dir, &["write"]).success();
+        rules_sh(&dir, &["check", "HEAD"])
+            .code(1)
+            .stdout(contains("a list only shrinks"));
+        git(
+            &dir,
+            &["checkout", "--", "rules/no-wall-clock-tests.failures"],
+        );
+        let test_edit = base_grants.replace("let ready = true;", "let ready = !false;");
+        fs::write(&grants, test_edit).unwrap();
+        rules_sh(&dir, &["check", "HEAD"])
+            .code(1)
+            .stdout(contains("crates/demo/tests/suite/grants.rs:4:"))
+            .stdout(contains("WatchSource"));
+    }
+
+    #[test]
+    fn out_of_line_cfg_module_tree_distinguishes_prod_and_nested_test_modules() {
+        let lib_rs = "#[cfg(not(test))]\nmod prod;\n#[cfg(any(test, feature = \"bench\"))]\nmod dual;\n#[cfg(test)]\nmod unit {\n    mod inner;\n}\n#[cfg(all(test, unix))]\nmod unix_unit {\n    mod leaf;\n}\n";
+        let prod_wait = "pub fn wait(rx: &Receiver<()>) {\n    let _ = rx.recv_timeout(Duration::from_secs(1));\n}\n";
+        let test_helper = "fn wait_helper(rx: &Receiver<()>) {\n    assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok());\n}\n#[test]\nfn exercises_helper() {\n    let (_tx, rx) = channel();\n    wait_helper(&rx);\n}\n";
+        let files = [
+            ("crates/demo/src/lib.rs", lib_rs),
+            ("crates/demo/src/prod.rs", prod_wait),
+            ("crates/demo/src/dual.rs", prod_wait),
+            ("crates/demo/src/unit/inner.rs", test_helper),
+            ("crates/demo/src/unix_unit/leaf.rs", test_helper),
+        ];
+        let dir = repository("wall-clock-cfg-tree", &files, &files.map(|(p, _)| p));
+        install_wall_clock_rules(&dir);
+        rules_sh(&dir, &["check"])
+            .code(1)
+            .stdout(contains("crates/demo/src/prod.rs").not())
+            .stdout(contains("crates/demo/src/dual.rs").not())
+            .stdout(contains("crates/demo/src/unit/inner.rs:2:"))
+            .stdout(contains("crates/demo/src/unix_unit/leaf.rs:2:"))
+            .stdout(contains("WatchSource"));
     }
 }

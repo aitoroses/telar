@@ -1,0 +1,17 @@
+id: rust-wall-sleep
+language: rust
+rule:
+  any:
+    - all:
+        - kind: call_expression
+        - has:
+            field: function
+            any:
+              - { kind: scoped_identifier, regex: "(^|::)thread::(sleep|park_timeout)$" }
+              - { kind: identifier, regex: "^(sleep|park_timeout)$" }
+    - all:
+        - kind: identifier
+        - regex: ^(sleep|park_timeout)$
+        - inside: { kind: token_tree, inside: { stopBy: end, kind: macro_invocation } }
+        - not: { follows: { regex: ^\.$ } }
+        - precedes: { kind: token_tree }

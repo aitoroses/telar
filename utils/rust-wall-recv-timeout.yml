@@ -1,0 +1,16 @@
+id: rust-wall-recv-timeout
+language: rust
+rule:
+  any:
+    - all:
+        - kind: call_expression
+        - has:
+            field: function
+            kind: field_expression
+            has: { field: field, regex: "^(recv_timeout|recv_deadline)$" }
+    - all:
+        - kind: identifier
+        - regex: ^(recv_timeout|recv_deadline)$
+        - inside: { kind: token_tree, inside: { stopBy: end, kind: macro_invocation } }
+        - follows: { regex: ^\.$ }
+        - precedes: { kind: token_tree }

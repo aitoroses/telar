@@ -1,0 +1,23 @@
+id: rust-wall-elapsed
+language: rust
+rule:
+  any:
+    - all:
+        - kind: call_expression
+        - has:
+            field: function
+            any:
+              - { kind: scoped_identifier, regex: "(^|::)Instant::now$" }
+              - { kind: field_expression, has: { field: field, regex: ^elapsed$ } }
+    - all:
+        - kind: identifier
+        - regex: ^elapsed$
+        - inside: { kind: token_tree, inside: { stopBy: end, kind: macro_invocation } }
+        - follows: { regex: ^\.$ }
+        - precedes: { kind: token_tree }
+    - all:
+        - kind: identifier
+        - regex: ^now$
+        - inside: { kind: token_tree, inside: { stopBy: end, kind: macro_invocation } }
+        - follows: { regex: ^::$, follows: { kind: identifier, regex: ^Instant$ } }
+        - precedes: { kind: token_tree }
