@@ -4,7 +4,7 @@
 
 Accepted. The Superseded section covers the prototype.
 
-2026-11-27 · [telar-proto#5](https://github.com/aitoroses/telar-proto/issues/5).
+2026-11-27 · the User's design record.
 
 On 2026-11-27 the User (Aitor) chose, on a prototype, how telar is extended:
 

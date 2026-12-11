@@ -622,7 +622,7 @@ export function conversationProtocol(opts: {
 }
 ```
 
-For contrast, a small installation (`telar-proto/catalog/04-gated-train`) needs ~30 lines:
+For contrast, a small installation (the prototype's `catalog/04-gated-train`) needs ~30 lines:
 
 ```ts
 const version = contract("version-input", { version: t.string({ nonEmpty: true }) });
@@ -676,7 +676,7 @@ const release = protocol("release", {
 
 ## 7. Step 2 Verification Plan
 
-1. **Catalog port:** port `telar-proto/catalog/04-gated-train` (checks, impossible action, governing class) to `telar/spec`, compile to `telar.spec/1`, and admit via the `telar` binary.
+1. **Catalog port:** port the prototype's `catalog/04-gated-train` (checks, impossible action, governing class) to `telar/spec`, compile to `telar.spec/1`, and admit via the `telar` binary.
 2. **Guild `conversation` parity fixture:** port guild's `conversation` protocol (17 steps, 20 schemas, messages, `exchanges` bound with `byField`, classes, roles) as a test fixture in `telar`, compile to `telar.spec/1` (with T1 `$answer` normalization), and admit via the `telar` binary.
 3. **Interim outside check (telar#123, T5):** pack `packages/telar` into a tarball, install into a fresh scratch directory with no `telar` source checkout, run `tsrs --noEmit` (positive + `@ts-expect-error` negative checks), execute the consumer to emit `telar.spec/1` JSON, and admit it with the `telar` binary.
 4. **Repo gates:** `just check` green with no new `just` recipes (TS checks wired inside existing recipes per `scripts/just-recipes.sh` / ADR 0040).

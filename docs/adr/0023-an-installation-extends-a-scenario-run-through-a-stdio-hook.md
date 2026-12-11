@@ -8,7 +8,7 @@ Amended.
 
 guild's configuration scenarios must run guild's real configuration code, while the first milestone runs no embedded JavaScript. One proposal resolved the configuration at compile time into spec data and checked only that data. It was rejected because it could not prove an invalid configuration's errors without faking them.
 
-On 2026-11-27 the maintainer, running the build on the User's (Aitor) handover, chose a stdio extension hook on the protocol already decided for stdio plugins ([telar-proto#5](https://github.com/aitoroses/telar-proto/issues/5)):
+On 2026-11-27 the maintainer, running the build on the User's (Aitor) handover, chose a stdio extension hook on the protocol already decided for stdio plugins (the User's design record):
 
 - each call and its answer or error is correlated by id, and the answer's id must match the active call; guild's configuration validator, being pure, declares no capabilities (`capabilities: []`);
 - the runner launches it through the process power with an explicit executable and argument list, never a shell string;

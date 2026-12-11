@@ -9,7 +9,6 @@ Never patch around missing engine ergonomics with ad-hoc external CLIs or wrappe
 Decisions decide, and everything else derives from them: designs, issues, PR text and briefs. Before you design, write a ticket, or call a question open, search these, newest first:
 - [docs/adr/](docs/adr/) here and [guild's docs/adr/](https://github.com/aitoroses/telar-guild/tree/main/docs/adr).
 - The open spec issues in this repo and in telar-guild: what is being built and its done-when.
-- History: [telar-proto#1](https://github.com/aitoroses/telar-proto/issues/1), the map, and [telar-proto#29](https://github.com/aitoroses/telar-proto/issues/29), decisions 1–84, both closed; the ADRs that cite them still bind.
 
 A User decision that lives anywhere else is written into an ADR before work relies on it ([ADR 0039](docs/adr/0039-decisions-live-in-adrs-and-work-lives-in-issues.md)).
 

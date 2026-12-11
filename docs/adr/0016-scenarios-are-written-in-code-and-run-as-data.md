@@ -4,7 +4,7 @@
 
 Accepted.
 
-2026-11-27 · [telar-proto#16](https://github.com/aitoroses/telar-proto/issues/16); [telar-proto#29](https://github.com/aitoroses/telar-proto/issues/29), decision 81.
+2026-11-27 · the User's design record, decision 81.
 
 On 2026-11-27 the User (Aitor) chose the form of the conformance suite: `telar.scenario/1`. Two prototype runners, in TypeScript and Rust, were run on the same scenarios and never gave a false pass.
 

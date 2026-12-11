@@ -4,7 +4,7 @@
 
 Accepted.
 
-2026-11-27 · [telar-proto#18](https://github.com/aitoroses/telar-proto/issues/18).
+2026-11-27 · the User's design record.
 
 On 2026-11-27 the User (Aitor) chose how an installation changes while it runs. The trail is never rewritten, so a version change only decides how open cases go on.
 

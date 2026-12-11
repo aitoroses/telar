@@ -8,7 +8,7 @@ Accepted. User, 2026-11-29 (Q8); amended 2026-11-30 ([telar#205](https://github.
 
 An installation declares named queries. Each declaration supplies SQL and an
 Effect schema for the returned rows, following
-[telar-proto#30](https://github.com/aitoroses/telar-proto/issues/30). Telar runs
+the User's design record. Telar runs
 the SQL read-only through the files power
 ([ADR 0017](0017-the-trail-store-is-its-own-crate-reached-through-the-files-power.md)).
 The installation's query module decodes the returned rows with its Effect

@@ -4,7 +4,7 @@
 
 Amended.
 
-2026-11-27 · [telar-proto#14](https://github.com/aitoroses/telar-proto/issues/14).
+2026-11-27 · the User's design record.
 
 On 2026-11-27 the User (Aitor) chose that what several installations on one machine share is held by the machine, and that the machine is itself an installation of std, not a new concept.
 
