@@ -813,6 +813,122 @@ impl InstallationHome {
         Ok(())
     }
 
+    pub(super) fn remove_seat_state(&self, seat: &str) -> Result<(), String> {
+        let state = self.state_files()?;
+        let _ = state
+            .remove_file(&format!("seats/{seat}.json"))
+            .map_err(|e| format!("STATE_ERROR: {e}"))?;
+        Ok(())
+    }
+
+    pub(super) fn clean_seat_private_state(&self, seat: &str) -> Result<(), String> {
+        let stuck_keys = [seat.to_owned(), runner_notice_key(seat)];
+        first_err([
+            self.remove_seat_state(seat),
+            self.remove_turn(seat),
+            self.clear_stuck_notices(&stuck_keys),
+            self.remove_runner_error(seat),
+            self.remove_seat_runner(seat),
+        ])
+    }
+
+    pub(super) fn sweep_closed_seat_state<F>(&self, is_closed: F) -> Result<(), String>
+    where
+        F: Fn(&str) -> bool,
+    {
+        first_err([
+            self.sweep_seat_dir("seats", &is_closed),
+            self.sweep_seat_dir("turns", &is_closed),
+            self.sweep_stuck_notices(&is_closed),
+            self.sweep_runner_errors(&is_closed),
+            self.sweep_seat_runners(&is_closed),
+        ])
+    }
+
+    fn sweep_seat_dir(
+        &self,
+        subdir: &str,
+        is_closed: &impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
+        let state = self.state_files()?;
+        if !state
+            .probe_exists(subdir)
+            .map_err(|e| format!("STATE_ERROR: {e}"))?
+        {
+            return Ok(());
+        }
+        let files = state
+            .list_files(subdir)
+            .map_err(|e| format!("STATE_ERROR: {e}"))?;
+        let mut err = None;
+        for name in files {
+            if let Some(seat) = name.strip_suffix(".json")
+                && is_closed(seat)
+                && let Err(rm_err) = state
+                    .remove_file(&format!("{subdir}/{name}"))
+                    .map_err(|e| format!("STATE_ERROR: {e}"))
+                && err.is_none()
+            {
+                err = Some(rm_err);
+            }
+        }
+        err.map_or(Ok(()), Err)
+    }
+
+    fn sweep_stuck_notices(&self, is_closed: &impl Fn(&str) -> bool) -> Result<(), String> {
+        let state = self.state_files()?;
+        if !state
+            .probe_exists(STUCK_NOTICES)
+            .map_err(|e| format!("STATE_ERROR: {e}"))?
+        {
+            return Ok(());
+        }
+        let mut loaded = self.load_stuck_notices()?;
+        let before = loaded.raw.len();
+        loaded.raw.retain(|key, _| {
+            let seat = key.strip_prefix("runner:").unwrap_or(key.as_str());
+            !is_closed(seat)
+        });
+        if loaded.raw.len() != before || loaded.dropped_invalid {
+            self.write_state_map(STUCK_NOTICES, &loaded.raw)?;
+        }
+        Ok(())
+    }
+
+    fn sweep_runner_errors(&self, is_closed: &impl Fn(&str) -> bool) -> Result<(), String> {
+        let state = self.state_files()?;
+        if !state
+            .probe_exists(RUNNER_ERRORS)
+            .map_err(|e| format!("STATE_ERROR: {e}"))?
+        {
+            return Ok(());
+        }
+        let mut map: BTreeMap<String, RunnerErrorRecord> = self.read_state_map(RUNNER_ERRORS)?;
+        let before = map.len();
+        map.retain(|seat, _| !is_closed(seat));
+        if map.len() != before {
+            self.write_state_map(RUNNER_ERRORS, &map)?;
+        }
+        Ok(())
+    }
+
+    fn sweep_seat_runners(&self, is_closed: &impl Fn(&str) -> bool) -> Result<(), String> {
+        let share = self.share_files()?;
+        if !share
+            .probe_exists(SEAT_RUNNERS)
+            .map_err(|e| format!("HOME_ERROR: {e}"))?
+        {
+            return Ok(());
+        }
+        let mut routes = self.read_seat_runners()?;
+        let before = routes.len();
+        routes.retain(|seat, _| !is_closed(seat));
+        if routes.len() != before {
+            self.write_seat_runners(&routes)?;
+        }
+        Ok(())
+    }
+
     fn load_stuck_notices(&self) -> Result<LoadedStuckNotices, String> {
         let map: BTreeMap<String, Value> = self.read_state_map(STUCK_NOTICES)?;
         let mut raw = BTreeMap::new();
@@ -1095,11 +1211,16 @@ impl InstallationHome {
         })
     }
 
-    pub(super) fn clear_runner_failure(&self, seat: &str) -> Result<(), String> {
+    fn remove_runner_error(&self, seat: &str) -> Result<(), String> {
         let mut map: BTreeMap<String, RunnerErrorRecord> = self.read_state_map(RUNNER_ERRORS)?;
         if map.remove(seat).is_some() {
             self.write_state_map(RUNNER_ERRORS, &map)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn clear_runner_failure(&self, seat: &str) -> Result<(), String> {
+        self.remove_runner_error(seat)?;
         self.clear_stuck_notice(&runner_notice_key(seat))
     }
 
@@ -1263,7 +1384,7 @@ impl InstallationHome {
     fn read_seat_runners(&self) -> Result<BTreeMap<String, SeatRunnerRoute>, String> {
         let share = self.share_files()?;
         if !share
-            .exists(SEAT_RUNNERS)
+            .probe_exists(SEAT_RUNNERS)
             .map_err(|e| format!("HOME_ERROR: {e}"))?
         {
             return Ok(BTreeMap::new());
@@ -1294,6 +1415,18 @@ impl InstallationHome {
             .replace_string(SEAT_RUNNERS, &text)
             .map_err(|e| format!("HOME_ERROR: {e}"))
     }
+}
+
+fn first_err<const N: usize>(results: [Result<(), String>; N]) -> Result<(), String> {
+    let mut err = None;
+    for res in results {
+        if let Err(e) = res
+            && err.is_none()
+        {
+            err = Some(e);
+        }
+    }
+    err.map_or(Ok(()), Err)
 }
 
 fn is_archive_suffix(suffix: &str) -> bool {
@@ -1484,8 +1617,9 @@ fn resolve_xdg(
 #[cfg(test)]
 mod tests {
     use super::{
-        CliEnv, ErrorRecord, GateFault, InstallationHome, LAST_PASS, PauseState, RegisteredEntry,
-        Registration, Terminal, Unobservable, combine_gate_faults, transient_gate_errors,
+        CliEnv, ErrorRecord, GateFault, InstallationHome, LAST_PASS, PauseState, RUNNER_ERRORS,
+        RegisteredEntry, Registration, RunnerErrorRecord, SeatRunnerRoute, Terminal, Unobservable,
+        combine_gate_faults, runner_notice_key, transient_gate_errors,
     };
     use std::collections::BTreeMap;
     use std::fs;
@@ -1494,6 +1628,7 @@ mod tests {
     use std::path::Path;
     use telar_core::world::TimestampMs;
     use telar_scratch::scratch;
+    use telar_std::host::{RunnerOp, StuckNotice, StuckReason, StuckTarget, TurnPhase, TurnRecord};
 
     fn test_env(root: &Path) -> CliEnv {
         CliEnv {
@@ -1662,5 +1797,125 @@ mod tests {
         assert!(matches!(faults.get("p2"), Some(GateFault::Error(_))));
         let transient = transient_gate_errors(&errs);
         assert_eq!(transient.keys().collect::<Vec<_>>(), vec!["p1"]);
+    }
+
+    fn sample_runner_error() -> RunnerErrorRecord {
+        RunnerErrorRecord {
+            role: String::from("worker"),
+            operation: RunnerOp::End,
+            code: String::from("RUNNER_ERROR"),
+            message: String::from("boom"),
+            fingerprint: String::from("fp"),
+            consecutive_failures: 1,
+            first_failed_at_ms: 1,
+            last_failed_at_ms: 1,
+            next_retry_at_ms: 2,
+            notified_episode: None,
+            work_digest: None,
+        }
+    }
+
+    fn seed_seat_private_state(home: &InstallationHome, seat: &str) {
+        home.state_files()
+            .unwrap()
+            .replace_string(&format!("seats/{seat}.json"), "{}\n")
+            .unwrap();
+        home.write_turn(&TurnRecord {
+            seat: seat.to_owned(),
+            thread: String::from("t-1"),
+            digest: String::from("d1"),
+            told_turn: String::from("1"),
+            phase: TurnPhase::Woken,
+            cases: vec![String::from("c-000001")],
+            debt_digests: Vec::new(),
+            standing_only: false,
+            standing_digests: Vec::new(),
+            reason: None,
+            notified_episode: None,
+            started_at_ms: None,
+        })
+        .unwrap();
+        let notice = |ep: &str| StuckNotice {
+            episode: ep.to_owned(),
+            seat: seat.to_owned(),
+            role: String::from("worker"),
+            cases: vec![String::from("c-000001")],
+            reason: StuckReason::EndedIdleWithoutActing,
+            last_reply: None,
+            target: StuckTarget::Role {
+                role: String::from("lead"),
+            },
+        };
+        home.record_stuck_notice(&notice("ep-seat")).unwrap();
+        home.record_stuck_notice_at(&runner_notice_key(seat), &notice("ep-run"))
+            .unwrap();
+        let mut errs: BTreeMap<String, RunnerErrorRecord> =
+            home.read_state_map(RUNNER_ERRORS).unwrap();
+        errs.insert(seat.to_owned(), sample_runner_error());
+        home.write_state_map(RUNNER_ERRORS, &errs).unwrap();
+        let route = SeatRunnerRoute {
+            runner: String::from("acme/runner/r/1"),
+            options: BTreeMap::new(),
+        };
+        home.write_seat_runner(seat, &route).unwrap();
+    }
+
+    #[test]
+    fn clean_and_sweep_remove_all_five_private_state_stores_and_keep_active_seats() {
+        let root = scratch("home-clean-sweep").unwrap();
+        let home = InstallationHome::resolve("alpha", &test_env(&root)).unwrap();
+        home.ensure_created(&root.join("checkout")).unwrap();
+        seed_seat_private_state(&home, "s-000001");
+        seed_seat_private_state(&home, "s-000002");
+
+        home.clean_seat_private_state("s-000001").unwrap();
+        assert!(!home.state_dir.join("seats/s-000001.json").exists());
+        assert!(!home.state_dir.join("turns/s-000001.json").exists());
+        assert!(home.read_seat_runner("s-000001").unwrap().is_none());
+        let notices = home.read_stuck_notices().unwrap();
+        assert!(!notices.contains_key("s-000001"));
+        assert!(!notices.contains_key(&runner_notice_key("s-000001")));
+        assert!(notices.contains_key("s-000002"));
+        assert!(notices.contains_key(&runner_notice_key("s-000002")));
+        let errs: BTreeMap<String, RunnerErrorRecord> = home.read_state_map(RUNNER_ERRORS).unwrap();
+        assert!(!errs.contains_key("s-000001"));
+        assert!(errs.contains_key("s-000002"));
+
+        seed_seat_private_state(&home, "s-000001");
+        home.sweep_closed_seat_state(|seat| seat == "s-000001")
+            .unwrap();
+        assert!(!home.state_dir.join("seats/s-000001.json").exists());
+        assert!(!home.state_dir.join("turns/s-000001.json").exists());
+        assert!(home.read_seat_runner("s-000001").unwrap().is_none());
+        assert!(home.state_dir.join("seats/s-000002.json").exists());
+        assert!(home.state_dir.join("turns/s-000002.json").exists());
+        assert!(home.read_seat_runner("s-000002").unwrap().is_some());
+    }
+
+    #[test]
+    fn clean_seat_private_state_attempts_all_five_removals_before_returning_first_error() {
+        let root = scratch("home-clean-partial").unwrap();
+        let outside = scratch("home-clean-partial-out").unwrap();
+        let home = InstallationHome::resolve("alpha", &test_env(&root)).unwrap();
+        home.ensure_created(&root.join("checkout")).unwrap();
+        seed_seat_private_state(&home, "s-000001");
+        fs::remove_file(home.state_dir.join("seats/s-000001.json")).unwrap();
+        fs::write(outside.join("target.json"), "{}").unwrap();
+        symlink(
+            outside.join("target.json"),
+            home.state_dir.join("seats/s-000001.json"),
+        )
+        .unwrap();
+
+        let err = home.clean_seat_private_state("s-000001").unwrap_err();
+        assert!(err.contains("symlink rejected"), "{err}");
+        assert!(!home.state_dir.join("turns/s-000001.json").exists());
+        assert!(home.read_stuck_notices().unwrap().is_empty());
+        assert!(
+            home.read_state_map::<RunnerErrorRecord>(RUNNER_ERRORS)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(home.read_seat_runner("s-000001").unwrap().is_none());
     }
 }

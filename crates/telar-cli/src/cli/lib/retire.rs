@@ -4,7 +4,9 @@ use super::context::{forget_active, refuse_seat_host};
 use super::draft::{OpenedTrail, TrailMode, close_plugins, open_trail_with};
 use super::home::{CliEnv, ConfigHome, InstallationHome, PauseState};
 use super::host::{hold_host_lock, load_host_state, mint_clock_power};
-use super::host_runner::{BackoffPolicy, RoutePolicy, end_and_settle_seats};
+use super::host_runner::{
+    BackoffPolicy, RoutePolicy, end_and_settle_seats, sweep_engine_closed_seats,
+};
 use super::refusal::{cli_refusal, render_refusal};
 use core::slice;
 use std::cell::RefCell;
@@ -121,6 +123,7 @@ fn settle_every_seat(
     opened.sync_from_store(slice::from_ref(config.spec.cases()))?;
     let open = active_seat_ids(&opened.engine);
     opened.commit()?;
+    sweep_engine_closed_seats(home, &opened.engine)?;
     let closed = active
         .into_iter()
         .filter(|seat| !open.contains(seat))

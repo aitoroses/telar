@@ -2018,6 +2018,7 @@ version = "6.15.1"
 dependencies = [
  "notify",
  "rusqlite",
+ "rustix",
  "telar-core",
  "telar-scratch",
  "tempfile",

@@ -32,6 +32,10 @@ enum JsFilesReq {
         root: String,
         path: String,
     },
+    RemoveDir {
+        root: String,
+        path: String,
+    },
 }
 
 pub(super) struct GrantedJsFilesBridge {
@@ -134,6 +138,14 @@ impl GrantedJsFilesBridge {
                 let power =
                     self.resolve_power(root, FilesGrantMode::ReadWrite, RootAccess::ReadExisting)?;
                 let removed = power.remove_file(path).map_err(|err| map_files_err(&err))?;
+                Ok(json!({ "ok": true, "removed": removed }).to_string())
+            }
+            JsFilesReq::RemoveDir { root, path } => {
+                let power =
+                    self.resolve_power(root, FilesGrantMode::ReadWrite, RootAccess::ReadExisting)?;
+                let removed = power
+                    .remove_dir_all(path)
+                    .map_err(|err| map_files_err(&err))?;
                 Ok(json!({ "ok": true, "removed": removed }).to_string())
             }
         }
@@ -436,5 +448,52 @@ mod tests {
         }
         assert!(outside.join("secret.txt").exists());
         assert!(!outside.join("pwn.txt").exists());
+    }
+
+    #[test]
+    fn granted_files_bridge_remove_dir_cleans_trees_and_refuses_root_escapes_and_symlinks() {
+        let (dir, outside, bridge) = make_bridge("files-bridge-rmdir", SAMPLE_GRANTS);
+        bridge.call_as(PieceId::parse("acme/runner/r/1"));
+        let rm = |root: &str, path: &str| {
+            call(&bridge, &json!({"op":"removeDir","root":root,"path":path}))
+        };
+        assert_eq!(
+            rm("workspaces", "absent"),
+            json!({"ok": true, "removed": false})
+        );
+        let ws = dir.join("roots/workspaces");
+        fs::create_dir_all(ws.join("seat-a/deep")).unwrap();
+        fs::write(ws.join("seat-a/deep/f.txt"), "x").unwrap();
+        symlink(&outside, ws.join("seat-a/link-out")).unwrap();
+        symlink(&outside, ws.join("sym-dir")).unwrap();
+        fs::write(ws.join("plain.txt"), "p").unwrap();
+
+        assert_eq!(
+            rm("workspaces", "seat-a"),
+            json!({"ok": true, "removed": true})
+        );
+        assert!(!ws.join("seat-a").exists());
+        assert!(outside.join("secret.txt").exists());
+        assert_eq!(
+            rm("workspaces", "seat-a"),
+            json!({"ok": true, "removed": false})
+        );
+        for (root, path) in [
+            ("workspaces", ""),
+            ("workspaces", "."),
+            ("workspaces", "../out"),
+            ("workspaces", "sym-dir"),
+            ("config", "sub"),
+            ("ro", "sub"),
+            ("other", "sub"),
+        ] {
+            assert_eq!(
+                rm(root, path)["code"],
+                json!("GRANT_REFUSED"),
+                "{root}/{path}"
+            );
+        }
+        assert_eq!(rm("workspaces", "plain.txt")["code"], json!("FILES_ERROR"));
+        assert!(ws.is_dir() && outside.join("secret.txt").exists());
     }
 }

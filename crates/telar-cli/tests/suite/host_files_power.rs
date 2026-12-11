@@ -251,4 +251,54 @@ export const {{ declare, call }} = acme;
         let stdout = String::from_utf8_lossy(&out.get_output().stdout);
         assert!(stdout.contains("must name a subdirectory"), "{stdout}");
     }
+
+    #[test]
+    fn host_files_power_remove_dir_cleans_tree_and_refuses_root_escapes_and_symlinks() {
+        let outside = scratch("host-files-rmdir-out").unwrap();
+        fs::write(outside.join("precious.txt"), "keep").unwrap();
+        let body = r#"
+            const results: string[] = [];
+            const check = (label: string, path: string) => {
+              try {
+                const removed = powers.files.removeDir("workspaces", path);
+                results.push(`${label}:${String(removed)}`);
+              } catch (err) {
+                const code = typeof err === "object" && err !== null && "code" in err ? String(err.code) : "ERR";
+                results.push(`${label}:${code}`);
+              }
+            };
+            check("tree", "seat-a");
+            check("again", "seat-a");
+            check("root", "");
+            check("dot", ".");
+            check("up", "../outside");
+            check("sym", "linkout");
+            return { ref: "r-rm", state: "working", holder: { summary: results.join(",") } };
+        "#;
+        let inst = installation(
+            r#""files""#,
+            r#"roots: [{ root: "workspaces" }], files: [{ root: "workspaces" }]"#,
+            body,
+        );
+        let w = World::new("host-files-rmdir", &inst, CONFIG);
+        let ws = w.xdg[2].join("telar/acme/roots/workspaces");
+        fs::create_dir_all(ws.join("seat-a/nested")).unwrap();
+        fs::write(ws.join("seat-a/nested/f.txt"), "x").unwrap();
+        symlink(&outside, ws.join("seat-a/inner-link")).unwrap();
+        symlink(&outside, ws.join("linkout")).unwrap();
+        w.telar().arg("check").assert().code(0);
+        w.telar().args(["host", "--once"]).assert().code(0);
+        assert_eq!(
+            w.last_holder()["summary"],
+            json!(
+                "tree:true,again:false,root:GRANT_REFUSED,dot:GRANT_REFUSED,up:GRANT_REFUSED,sym:GRANT_REFUSED"
+            )
+        );
+        assert!(!ws.join("seat-a").exists());
+        assert!(ws.is_dir());
+        assert_eq!(
+            fs::read_to_string(outside.join("precious.txt")).unwrap(),
+            "keep"
+        );
+    }
 }

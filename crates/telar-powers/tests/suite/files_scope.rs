@@ -458,4 +458,113 @@ mod tests {
             FilesError::PathEscape { .. }
         ));
     }
+
+    #[test]
+    fn remove_dir_all_cleans_nested_readonly_and_inner_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch("files-remove-dir-all").unwrap();
+        let outside = scratch("files-remove-dir-all-outside").unwrap();
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        fs::write(outside.join("precious.txt"), "keep").unwrap();
+        fs::write(outside.join("sub/inner.txt"), "keep-inner").unwrap();
+
+        fs::create_dir_all(dir.join("seat-a/deep/readonly")).unwrap();
+        fs::create_dir_all(dir.join("seat-a/empty")).unwrap();
+        fs::write(dir.join("seat-a/top.txt"), "a").unwrap();
+        fs::write(dir.join("seat-a/deep/readonly/ro.txt"), "ro").unwrap();
+        symlink(&outside, dir.join("seat-a/to-outside")).unwrap();
+        symlink(outside.join("sub"), dir.join("seat-a/deep/to-sub")).unwrap();
+        symlink(outside.join("missing"), dir.join("seat-a/dangling")).unwrap();
+        let ro_file = fs::Permissions::from_mode(0o444);
+        let ro_dir = fs::Permissions::from_mode(0o555);
+        fs::set_permissions(dir.join("seat-a/deep/readonly/ro.txt"), ro_file).unwrap();
+        fs::set_permissions(dir.join("seat-a/deep/readonly"), ro_dir.clone()).unwrap();
+        fs::set_permissions(dir.join("seat-a/deep"), ro_dir).unwrap();
+
+        let root_mode_before = fs::metadata(&dir).unwrap().permissions().mode();
+        let power = files_power_for(&dir);
+        assert!(power.remove_dir_all("seat-a").unwrap());
+        assert!(!dir.join("seat-a").exists());
+        assert!(!power.remove_dir_all("seat-a").unwrap());
+        assert!(!power.remove_dir_all("missing/sub").unwrap());
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode(),
+            root_mode_before
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("precious.txt")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("sub/inner.txt")).unwrap(),
+            "keep-inner"
+        );
+    }
+
+    #[test]
+    fn remove_dir_all_refuses_root_escapes_symlinks_and_non_dirs() {
+        let dir = scratch("files-remove-dir-deny").unwrap();
+        let outside = scratch("files-remove-dir-deny-outside").unwrap();
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        fs::write(outside.join("sub/inner.txt"), "keep").unwrap();
+        fs::create_dir_all(dir.join("seat-b")).unwrap();
+        fs::write(dir.join("seat-b/keep.txt"), "stay").unwrap();
+        fs::write(dir.join("file.txt"), "not-a-dir").unwrap();
+        symlink(&outside, dir.join("linkout")).unwrap();
+        symlink(&outside, dir.join("seat-b/inner-link")).unwrap();
+
+        let power = files_power_for(&dir);
+        let escapes = [
+            "",
+            ".",
+            "./",
+            "..",
+            "seat-b/..",
+            "../outside",
+            outside.to_str().unwrap(),
+        ];
+        for escape in escapes {
+            assert!(matches!(
+                power.remove_dir_all(escape).unwrap_err(),
+                FilesError::PathEscape { .. }
+            ));
+        }
+        for sym in ["linkout", "linkout/sub", "seat-b/inner-link"] {
+            assert!(matches!(
+                power.remove_dir_all(sym).unwrap_err(),
+                FilesError::SymlinkRejected { .. }
+            ));
+        }
+        assert!(matches!(
+            power.remove_dir_all("file.txt").unwrap_err(),
+            FilesError::Io { .. }
+        ));
+        assert!(dir.is_dir() && outside.join("sub/inner.txt").exists());
+        assert_eq!(
+            fs::read_to_string(dir.join("seat-b/keep.txt")).unwrap(),
+            "stay"
+        );
+    }
+
+    #[test]
+    fn remove_dir_all_rejects_symlinked_root_and_handles_absent_root() {
+        let dir = scratch("files-remove-dir-root").unwrap();
+        let outside = scratch("files-remove-dir-root-outside").unwrap();
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        let sym_root = dir.join("sym-root");
+        symlink(&outside, &sym_root).unwrap();
+        assert!(matches!(
+            files_power_for(&sym_root)
+                .remove_dir_all("sub")
+                .unwrap_err(),
+            FilesError::SymlinkRejected { .. }
+        ));
+        let absent_root = files_power_for(&dir.join("no-such-root"));
+        assert!(!absent_root.remove_dir_all("seat-a").unwrap());
+        assert!(matches!(
+            absent_root.remove_dir_all(".").unwrap_err(),
+            FilesError::PathEscape { .. }
+        ));
+    }
 }

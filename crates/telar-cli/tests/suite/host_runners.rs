@@ -438,7 +438,7 @@ pub(crate) mod tests {
         assert!(!workspace.exists());
         w.host_once();
         assert_eq!(lost_ends(&w), 1, "{}", w.log_text());
-        assert_eq!(w.seat_state("s-000001").get("lostRef"), None);
+        assert!(!w.xdg[2].join("telar/acme/seats/s-000001.json").exists());
     }
 
     #[test]
@@ -459,7 +459,7 @@ pub(crate) mod tests {
                 .iter()
                 .any(|p| p["seat_id"] == json!("s-000001"))
         );
-        assert_eq!(w.seat_state("s-000001").get("lostRef"), None);
+        assert!(!w.xdg[2].join("telar/acme/seats/s-000001.json").exists());
         w.telar().arg("replay").assert().code(0);
     }
 
@@ -3156,5 +3156,56 @@ pub(crate) mod tests {
             ),
             (0, json!("stuck"), 1)
         );
+    }
+
+    #[test]
+    fn settled_seat_cleans_all_private_state_and_subsequent_pass_sweeps_leftovers() {
+        let w = World::new("host-clean-and-sweep");
+        write_agent(&w);
+        init(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"One"}},{kind:"open",protocol:"work",data:{title:"Two"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
+            " as never",
+        );
+        w.host_once();
+        let (st, sh) = (w.xdg[2].join("telar/acme"), w.xdg[1].join("telar/acme"));
+        let (s1, t1) = (
+            st.join("seats/s-000001.json"),
+            st.join("turns/s-000001.json"),
+        );
+        let (s1_bak, t1_bak) = (
+            fs::read_to_string(&s1).unwrap(),
+            fs::read_to_string(&t1).unwrap(),
+        );
+
+        w.finish("s-000001", "c-000001");
+        w.host_once();
+        assert!(!s1.exists() && !t1.exists());
+        assert!(st.join("seats/s-000002.json").exists() && st.join("turns/s-000002.json").exists());
+        let read_runners = || -> Value {
+            serde_json::from_str(&fs::read_to_string(sh.join("seat-runners.json")).unwrap())
+                .unwrap()
+        };
+        let runners = read_runners();
+        assert!(runners.get("s-000001").is_none() && runners.get("s-000002").is_some());
+
+        fs::write(&s1, &s1_bak).unwrap();
+        fs::write(&t1, &t1_bak).unwrap();
+        let mut stale = runners.as_object().unwrap().clone();
+        stale.insert(
+            String::from("s-000001"),
+            json!({"runner": "acme/runner/fake/1", "options": {}}),
+        );
+        fs::write(
+            sh.join("seat-runners.json"),
+            serde_json::to_string(&stale).unwrap(),
+        )
+        .unwrap();
+
+        w.host_once();
+        assert!(!s1.exists() && !t1.exists());
+        let after = read_runners();
+        assert!(after.get("s-000001").is_none() && after.get("s-000002").is_some());
+        assert!(st.join("seats/s-000002.json").exists());
     }
 }

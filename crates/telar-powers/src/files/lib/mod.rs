@@ -14,6 +14,7 @@ use telar_core::world::{Grant, GrantError, PowerKind};
 use thiserror::Error;
 
 mod identity;
+mod remove;
 mod wal_snapshot;
 mod watch;
 
@@ -423,6 +424,10 @@ impl FilesPower {
                 message: err.to_string(),
             }),
         }
+    }
+
+    pub fn remove_dir_all(&self, relative_path: &str) -> Result<bool, FilesError> {
+        remove::remove_dir_all(&self.root, relative_path)
     }
 
     pub fn rename_dir(&self, from: &str, to: &str) -> Result<(), FilesError> {

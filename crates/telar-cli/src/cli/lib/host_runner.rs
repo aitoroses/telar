@@ -696,13 +696,7 @@ fn ending_ref(
     }
     Ok(read_seat_state(home, sid.as_str())?
         .lost_ref
-        .map(|lost| (lost, RefCleanup::Lost)))
-}
-
-fn forget_lost_ref(home: &InstallationHome, seat: &str) -> Result<(), String> {
-    let mut state = read_seat_state(home, seat)?;
-    state.lost_ref = None;
-    write_seat_state(home, seat, &state)
+        .map(|lost| (lost, RefCleanup::Keep)))
 }
 
 struct CleanupCtx<'a> {
@@ -718,7 +712,6 @@ struct CleanupCtx<'a> {
 enum RefCleanup {
     Keep,
     Clear,
-    Lost,
 }
 
 #[derive(Clone, Copy)]
@@ -986,13 +979,21 @@ where
     let still = still_closable(&trail.engine);
     settle_ended_seat(trail, sid, cleanup, &still)?;
     trail.commit()?;
-    if matches!(cleanup, RefCleanup::Lost) {
-        forget_lost_ref(ctx.home, sid.as_str())?;
-    }
-    ctx.home.remove_turn(sid.as_str())?;
-    ctx.home.clear_stuck_notice(sid.as_str())?;
-    ctx.home.clear_runner_failure(sid.as_str())?;
-    ctx.home.remove_seat_runner(sid.as_str())
+    ctx.home.clean_seat_private_state(sid.as_str())
+}
+
+pub(super) fn sweep_engine_closed_seats(
+    home: &InstallationHome,
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+) -> Result<(), String> {
+    home.sweep_closed_seat_state(|seat| {
+        SeatId::new(seat).is_ok_and(|sid| {
+            engine
+                .seats()
+                .get(&sid)
+                .is_some_and(|rec| rec.as_active().is_none())
+        })
+    })
 }
 
 fn settle_ended_seat(

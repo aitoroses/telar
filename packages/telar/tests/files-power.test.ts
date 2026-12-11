@@ -37,6 +37,10 @@ describe("hostWorldPowers().files", () => {
       "GRANT_REFUSED",
     );
     expectPowerCode(() => hostWorldPowers().files.remove("workspaces", "a.txt"), "GRANT_REFUSED");
+    expectPowerCode(
+      () => hostWorldPowers().files.removeDir("workspaces", "seat-a"),
+      "GRANT_REFUSED",
+    );
 
     const seen: unknown[] = [];
     setBridge((raw) => {
@@ -53,6 +57,7 @@ describe("hostWorldPowers().files", () => {
         });
       }
       if (op === "write") return JSON.stringify({ ok: true });
+      if (op === "removeDir") return JSON.stringify({ ok: true, removed: path === "seat-a" });
       return JSON.stringify({ ok: true, removed: path === "a.txt" });
     });
 
@@ -61,12 +66,16 @@ describe("hostWorldPowers().files", () => {
     hostWorldPowers().files.write("workspaces", "a.txt", "next");
     expect(hostWorldPowers().files.remove("workspaces", "a.txt")).toBe(true);
     expect(hostWorldPowers().files.remove("workspaces", "missing.txt")).toBe(false);
+    expect(hostWorldPowers().files.removeDir("workspaces", "seat-a")).toBe(true);
+    expect(hostWorldPowers().files.removeDir("workspaces", "missing")).toBe(false);
     expect(seen).toEqual([
       { op: "read", root: "workspaces", path: "a.txt" },
       { op: "read", root: "workspaces", path: "missing.txt" },
       { op: "write", root: "workspaces", path: "a.txt", content: "next" },
       { op: "remove", root: "workspaces", path: "a.txt" },
       { op: "remove", root: "workspaces", path: "missing.txt" },
+      { op: "removeDir", root: "workspaces", path: "seat-a" },
+      { op: "removeDir", root: "workspaces", path: "missing" },
     ]);
 
     setBridge(() => JSON.stringify({ ok: false, code: "FILES_ERROR", message: "boom" }));
@@ -77,17 +86,33 @@ describe("hostWorldPowers().files", () => {
 
     setBridge(() => JSON.stringify({ ok: true, removed: "yes" }));
     expectPowerCode(() => hostWorldPowers().files.remove("workspaces", "a.txt"), "POWER_ERROR");
+    expectPowerCode(() => hostWorldPowers().files.removeDir("workspaces", "seat-a"), "POWER_ERROR");
   });
 });
 
 describe("fakeFiles", () => {
-  it("supports in-memory read/write/remove, enforces read-only config and root jail", () => {
+  it("supports in-memory read/write/remove/removeDir, enforces read-only config and root jail", () => {
     const open = fakeFiles();
     expect(open.read("workspaces", "a.txt")).toBeUndefined();
     open.write("workspaces", "./nested/a.txt", "v1");
     expect(open.read("workspaces", "nested/a.txt")).toBe("v1");
     expect(open.remove("workspaces", "nested/a.txt")).toBe(true);
     expect(open.remove("workspaces", "nested/a.txt")).toBe(false);
+    open.write("workspaces", "seat-1/a/b.txt", "one");
+    open.write("workspaces", "seat-1/top.txt", "top");
+    open.write("workspaces", "seat-10/keep.txt", "ten");
+    open.write("workspaces", "plain.txt", "file");
+    expect(open.removeDir("workspaces", "seat-1")).toBe(true);
+    expect(open.removeDir("workspaces", "seat-1")).toBe(false);
+    expect(open.read("workspaces", "seat-1/a/b.txt")).toBeUndefined();
+    expect(open.read("workspaces", "seat-1/top.txt")).toBeUndefined();
+    expect(open.read("workspaces", "seat-10/keep.txt")).toBe("ten");
+    expectPowerCode(() => open.removeDir("workspaces", "plain.txt"), "FILES_ERROR");
+    expectPowerCode(() => open.removeDir("workspaces", ""), "GRANT_REFUSED");
+    expectPowerCode(() => open.removeDir("workspaces", "."), "GRANT_REFUSED");
+    expectPowerCode(() => open.removeDir("workspaces", "seat-10/.."), "GRANT_REFUSED");
+    expectPowerCode(() => open.removeDir("workspaces", "../escape"), "GRANT_REFUSED");
+    expectPowerCode(() => open.removeDir("config", "sub"), "GRANT_REFUSED");
     expectPowerCode(() => open.write("config", "x.txt", "no"), "GRANT_REFUSED");
     expectPowerCode(() => open.read("workspaces", "../secret.txt"), "GRANT_REFUSED");
     expectPowerCode(() => open.read("workspaces", "/etc/passwd"), "GRANT_REFUSED");
@@ -100,6 +125,8 @@ describe("fakeFiles", () => {
     expect(scoped.read("ro", "r.txt")).toBe("ro");
     expectPowerCode(() => scoped.write("ro", "r.txt", "x"), "GRANT_REFUSED");
     expectPowerCode(() => scoped.remove("ro", "r.txt"), "GRANT_REFUSED");
+    expectPowerCode(() => scoped.removeDir("ro", "sub"), "GRANT_REFUSED");
+    expectPowerCode(() => scoped.removeDir("ungranted", "sub"), "GRANT_REFUSED");
     expectPowerCode(() => scoped.read("ungranted", "a.txt"), "GRANT_REFUSED");
   });
 });

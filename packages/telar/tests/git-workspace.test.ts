@@ -1,16 +1,24 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { fakeFiles, fakeRead, type WorldPowers, type WorldProcessRequest } from "../src/spec.js";
+import {
+  PowerError,
+  fakeFiles,
+  fakeRead,
+  type WorldPowers,
+  type WorldProcessRequest,
+} from "../src/spec.js";
 import {
   GIT_WORKSPACE_GRANT,
   GIT_WORKSPACE_LOCK_REF,
@@ -19,6 +27,9 @@ import {
   type GitWorkspaceRoots,
 } from "../src/std.js";
 import { withScratchDir } from "./telar-bin.js";
+
+const TEST_NOW = "2026-12-06T10:15:00.000Z";
+const TEST_STALE = "2026-12-06T10:04:00.000Z";
 
 const GIT_ENV = {
   ...process.env,
@@ -38,16 +49,19 @@ interface Box {
   readonly roots: GitWorkspaceRoots;
   readonly origin: (name: string) => string;
   readonly calls: WorldProcessRequest[];
+  readonly removeDirCalls: { readonly root: string; readonly path: string }[];
   readonly powers: WorldPowers;
 }
 
-/** A process power that runs real git and refuses a cwd outside the granted roots, as contained_cwd does. */
+/** A process + files power that runs real git and real root-contained removeDir under granted roots. */
 function box(dir: string): Box {
   const root = realpathSync(dir);
   const roots = { repos: join(root, "repos"), workspaces: join(root, "workspaces") };
   mkdirSync(roots.repos);
   mkdirSync(roots.workspaces);
   const calls: WorldProcessRequest[] = [];
+  const removeDirCalls: { readonly root: string; readonly path: string }[] = [];
+  const memFiles = fakeFiles();
   const origin = (name: string) => {
     const path = join(root, "origins", name);
     if (!existsSync(path)) {
@@ -59,7 +73,25 @@ function box(dir: string): Box {
   };
   const powers: WorldPowers = {
     roots: {},
-    files: fakeFiles(),
+    files: {
+      read: (r, p) => memFiles.read(r, p),
+      write: (r, p, c) => memFiles.write(r, p, c),
+      remove: (r, p) => memFiles.remove(r, p),
+      removeDir: (r, p) => {
+        removeDirCalls.push({ root: r, path: p });
+        if (r !== "workspaces") throw new PowerError("GRANT_REFUSED", `root ${r} not granted`);
+        if (p.length === 0 || p === "." || p.startsWith("/") || p.split("/").includes("..")) {
+          throw new PowerError("GRANT_REFUSED", `path escapes granted root: ${p}`);
+        }
+        const target = join(roots.workspaces, p);
+        if (!existsSync(target)) return false;
+        if (lstatSync(target).isSymbolicLink()) {
+          throw new PowerError("GRANT_REFUSED", `symlink rejected: ${p}`);
+        }
+        rmSync(target, { recursive: true, force: true });
+        return true;
+      },
+    },
     read: fakeRead(),
     network: () => {
       throw new Error("unexpected network call");
@@ -71,7 +103,6 @@ function box(dir: string): Box {
         (r) => cwd === r || cwd.startsWith(`${r}/`),
       );
       if (!inside) throw new Error(`CWD_OUTSIDE_ROOTS ${cwd}`);
-      const startedAt = new Date().toISOString();
       const out = spawnSync(req.executable, [...(req.args ?? [])], {
         cwd,
         env: GIT_ENV,
@@ -82,12 +113,12 @@ function box(dir: string): Box {
         exitCode: out.status ?? 1,
         stdout: out.stdout,
         stderr: out.stderr,
-        startedAt,
-        endedAt: new Date().toISOString(),
+        startedAt: TEST_NOW,
+        endedAt: TEST_NOW,
       };
     },
   };
-  return { roots, origin, calls, powers };
+  return { roots, origin, calls, removeDirCalls, powers };
 }
 
 function codeOf(fn: () => unknown): string {
@@ -196,12 +227,12 @@ describe("gitWorkspace", () => {
       const bare = join(b.roots.repos, "app.git");
       sh(b.origin("app"), "commit", "-q", "--allow-empty", "-m", "second");
 
-      plantLock(bare, "other", new Date().toISOString());
+      plantLock(bare, "other", TEST_NOW);
       expect(codeOf(() => ws.prepare({ seat: "a", branch: "a", repos }))).toBe("WORKSPACE_BUSY");
       expect(head(bare, "refs/remotes/origin/main")).not.toBe(head(b.origin("app")));
       sh(bare, "update-ref", "-d", GIT_WORKSPACE_LOCK_REF);
 
-      plantLock(bare, "crashed", new Date(Date.now() - 11 * 60 * 1000).toISOString());
+      plantLock(bare, "crashed", TEST_STALE);
       ws.prepare({ seat: "a", branch: "a", repos });
       expect(head(bare, "refs/remotes/origin/main")).toBe(head(b.origin("app")));
       expect(
@@ -229,44 +260,132 @@ describe("gitWorkspace", () => {
     });
   });
 
-  it("removes the worktrees and keeps the branch; a second remove is a no-op; prepare reattaches", () => {
+  it("removes worktrees, assigned branch, and seat directory; a second remove is a no-op", () => {
     withScratchDir("git-ws-", (dir) => {
       const b = box(dir);
       const ws = gitWorkspace(b.powers, b.roots);
       const repos = [{ id: "app", url: b.origin("app"), base: "main" }];
-      const wt = only(ws.prepare({ seat: "a", branch: "a", repos }).repos);
+      const wt = only(ws.prepare({ seat: "a", branch: "seat/a", repos }).repos);
+      const bare = join(b.roots.repos, "app.git");
       writeFileSync(join(wt.dir, "f.txt"), "x");
       sh(wt.dir, "add", "f.txt");
       sh(wt.dir, "commit", "-q", "-m", "seat work");
-      const committed = head(wt.dir);
       ws.remove({ seat: "a", repos: ["app", "never-prepared"] });
       expect(existsSync(wt.dir)).toBe(false);
       expect(existsSync(join(b.roots.workspaces, "a"))).toBe(false);
-      expect(head(join(b.roots.repos, "app.git"), "refs/heads/a")).toBe(committed);
+      expect(
+        spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/seat/a"], { cwd: bare })
+          .status,
+      ).not.toBe(0);
+      expect(
+        spawnSync("git", ["config", "--get", "telar-workspace.a.branch"], { cwd: bare }).status,
+      ).not.toBe(0);
       ws.remove({ seat: "a", repos: ["app"] });
       expect(existsSync(join(b.roots.workspaces, "a"))).toBe(false);
-      ws.prepare({ seat: "a", branch: "a", repos });
-      expect(head(wt.dir)).toBe(committed);
     });
   });
 
-  it("keeps the seat directory until its last repo worktree is removed", () => {
+  it("removes locked dirty worktrees, +adding leftovers, +orphan dirs, untracked files, and symlinks without touching targets", () => {
     withScratchDir("git-ws-", (dir) => {
       const b = box(dir);
       const ws = gitWorkspace(b.powers, b.roots);
-      const repos = [
-        { id: "app", url: b.origin("app"), base: "main" },
-        { id: "lib", url: b.origin("lib"), base: "main" },
-      ];
-      const prepared = ws.prepare({ seat: "s2", branch: "s2", repos });
+      const repos = [{ id: "app", url: b.origin("app"), base: "main" }];
+      const outside = join(dir, "outside");
+      mkdirSync(outside);
+      writeFileSync(join(outside, "precious.txt"), "keep");
+      const wt = only(ws.prepare({ seat: "s1", branch: "seat/s1", repos }).repos);
+      const bare = join(b.roots.repos, "app.git");
+      const seatDir = join(b.roots.workspaces, "s1");
+      writeFileSync(join(wt.dir, "dirty.txt"), "dirty");
+      sh(bare, "worktree", "lock", "--reason", "held", wt.dir);
+      sh(
+        bare,
+        "worktree",
+        "add",
+        "--lock",
+        "--reason",
+        "init",
+        "--detach",
+        join(seatDir, "+adding-app"),
+        "origin/main",
+      );
+      mkdirSync(join(seatDir, "app+orphan-20261206T101500Z", "nested"), { recursive: true });
+      writeFileSync(join(seatDir, "app+orphan-20261206T101500Z", "nested", "o.txt"), "orphan");
+      writeFileSync(join(seatDir, "notes.txt"), "stray");
+      symlinkSync(outside, join(seatDir, "to-outside"));
+      ws.remove({ seat: "s1", repos: ["app"] });
+      expect(existsSync(seatDir)).toBe(false);
+      expect(entry(bare, wt.dir)).toBeUndefined();
+      expect(entry(bare, join(seatDir, "+adding-app"))).toBeUndefined();
+      expect(
+        spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/seat/s1"], { cwd: bare })
+          .status,
+      ).not.toBe(0);
+      expect(readFileSync(join(outside, "precious.txt"), "utf8")).toBe("keep");
+    });
+  });
+
+  it("deletes only the assigned branch when a seat switched branches or detached HEAD", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const b = box(dir);
+      const ws = gitWorkspace(b.powers, b.roots);
+      const repos = [{ id: "app", url: b.origin("app"), base: "main" }];
+      const bare = join(b.roots.repos, "app.git");
+
+      const wt1 = only(ws.prepare({ seat: "s1", branch: "seat/s1", repos }).repos);
+      sh(wt1.dir, "checkout", "-q", "-b", "other-keep");
+      ws.remove({ seat: "s1", repos: ["app"] });
+      expect(
+        spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/seat/s1"], { cwd: bare })
+          .status,
+      ).not.toBe(0);
+      expect(
+        spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/other-keep"], {
+          cwd: bare,
+        }).status,
+      ).toBe(0);
+
+      const wt2 = only(ws.prepare({ seat: "s2", branch: "seat/s2", repos }).repos);
+      sh(wt2.dir, "checkout", "-q", "--detach", "HEAD");
       ws.remove({ seat: "s2", repos: ["app"] });
-      expect(existsSync(join(prepared.dir, "app"))).toBe(false);
-      expect(existsSync(join(prepared.dir, "lib"))).toBe(true);
-      expect(existsSync(prepared.dir)).toBe(true);
-      ws.remove({ seat: "s2", repos: ["lib"] });
-      expect(existsSync(prepared.dir)).toBe(false);
-      ws.remove({ seat: "s2", repos: ["lib"] });
-      expect(existsSync(prepared.dir)).toBe(false);
+      expect(
+        spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/seat/s2"], { cwd: bare })
+          .status,
+      ).not.toBe(0);
+      expect(
+        spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/other-keep"], {
+          cwd: bare,
+        }).status,
+      ).toBe(0);
+
+      const wt3 = only(ws.prepare({ seat: "s3", branch: "seat/s3", repos }).repos);
+      sh(bare, "config", "--unset-all", "telar-workspace.s3.branch");
+      sh(wt3.dir, "checkout", "-q", "--detach", "HEAD");
+      ws.remove({ seat: "s3", repos: ["app"], branch: "seat/s3" });
+      expect(
+        spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/seat/s3"], { cwd: bare })
+          .status,
+      ).not.toBe(0);
+    });
+  });
+
+  it("keeps the assigned branch when it is checked out in another worktree", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const b = box(dir);
+      const ws = gitWorkspace(b.powers, b.roots);
+      const repos = [{ id: "app", url: b.origin("app"), base: "main" }];
+      const wt = only(ws.prepare({ seat: "s2", branch: "seat/s2", repos }).repos);
+      const bare = join(b.roots.repos, "app.git");
+      const elsewhere = join(dir, "elsewhere");
+      sh(bare, "worktree", "add", "-q", "-f", elsewhere, "seat/s2");
+      ws.remove({ seat: "s2", repos: ["app"] });
+      expect(existsSync(wt.dir)).toBe(false);
+      expect(existsSync(join(b.roots.workspaces, "s2"))).toBe(false);
+      expect(
+        spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/seat/s2"], { cwd: bare })
+          .status,
+      ).toBe(0);
+      expect(existsSync(elsewhere)).toBe(true);
     });
   });
 
@@ -282,6 +401,9 @@ describe("gitWorkspace", () => {
       expect(codeOf(prepare("a", "..", url, "a", "main"))).toBe("INVALID_SEGMENT");
       expect(codeOf(prepare("-a", "app", url, "a", "main"))).toBe("INVALID_SEGMENT");
       expect(codeOf(() => ws.remove({ seat: "a", repos: ["../x"] }))).toBe("INVALID_SEGMENT");
+      expect(codeOf(() => ws.remove({ seat: "a", repos: ["app"], branch: "-bad" }))).toBe(
+        "INVALID_REF",
+      );
       expect(codeOf(prepare("a", "+adding-app", url, "a", "main"))).toBe("INVALID_SEGMENT");
       expect(codeOf(prepare("a", "app+orphan-20261206T101500Z", url, "a", "main"))).toBe(
         "INVALID_SEGMENT",
@@ -366,7 +488,7 @@ describe("gitWorkspace", () => {
       mkdirSync(final, { recursive: true });
       writeFileSync(join(final, "first.txt"), "1\n");
       ws.prepare({ seat: "a", branch: "a", repos });
-      ws.remove({ seat: "a", repos: ["app"] });
+      sh(join(b.roots.repos, "app.git"), "worktree", "remove", "--force", final);
       mkdirSync(final);
       writeFileSync(join(final, "second.txt"), "2\n");
       const out = ws.prepare({ seat: "a", branch: "a", repos });
@@ -501,8 +623,10 @@ describe("gitWorkspace", () => {
       ws.prepare({ seat: "a", branch: "a", repos });
       ws.remove({ seat: "a", repos: ["app"] });
       expect(b.calls.length).toBeGreaterThan(0);
-      expect(b.calls.some((c) => c.executable === "rmdir")).toBe(true);
+      expect(b.calls.some((c) => c.executable === "rmdir")).toBe(false);
+      expect(b.calls.some((c) => c.executable === "git" && c.args?.[0] === "branch")).toBe(true);
       expect(b.calls.some((c) => c.executable === "mv")).toBe(true);
+      expect(b.removeDirCalls).toEqual([{ root: "workspaces", path: "a" }]);
       expect(b.calls.filter((c) => !allowed(c))).toEqual([]);
     });
   });

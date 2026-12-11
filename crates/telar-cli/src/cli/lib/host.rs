@@ -17,6 +17,7 @@ use super::host_openings::open_initial_cases;
 use super::host_runner::{
     ActiveSeatInfo, BackoffPolicy, RoutePolicy, build_seat_work, end_and_settle_seats,
     observe_check_command, reconcile_gate_stuck_notices, run_seat_turn_pass,
+    sweep_engine_closed_seats,
 };
 use super::installation::{CONFIG, LOCK, read_module_in, verify_locked_imports};
 use super::observers::observe_in_installation;
@@ -692,7 +693,8 @@ fn close_ended_seats(
             BackoffPolicy::Honor,
         ),
         ended_seat_ids,
-    )
+    )?;
+    sweep_engine_closed_seats(home, &opened.engine)
 }
 
 #[cfg(test)]

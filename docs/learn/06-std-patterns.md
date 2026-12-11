@@ -134,7 +134,7 @@ export const escalation = protocol("escalation", {
 
 ## Git workspace
 
-`telar`'s engine knows nothing about Git ([ADR 0051](../adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)). Instead, [`gitWorkspace`](../reference/git-workspace.md#gitworkspace) from `telar/std` runs in user land over the `process` [power](04-world-and-powers.md#powers-and-grants) inside [granted roots](05-versions-and-queries.md#granted-root).
+`telar`'s engine knows nothing about Git ([ADR 0051](../adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)). Instead, [`gitWorkspace`](../reference/git-workspace.md#gitworkspace) from `telar/std` runs in user land over the `process` and `files` [powers](04-world-and-powers.md#powers-and-grants) inside [granted roots](05-versions-and-queries.md#granted-root).
 
 It keeps one shared bare repository per repo id, serializes `git fetch` with a per-repo ref lock, and prepares or removes an isolated worktree per [seat](03-roles-seats-and-views.md#seat) inside a [runner](04-world-and-powers.md#runner).
 

@@ -49,18 +49,18 @@ export interface WorldNetworkResponse {
 }
 
 /**
- * Root-scoped pathname containment over granted directories.
+ * Root-scoped filesystem containment over granted directories.
  *
  * Enforces lexical traversal rejection (`..`, absolute paths, control characters) and
- * pre-operation symlink checks across the root base, root path components, and descendant
- * path components via `std::fs` pathname operations. Intended for trusted local single-host
- * state directories; not an fd-anchored (`openat`/`O_NOFOLLOW`) kernel sandbox against
- * concurrent adversarial local filesystem mutations (TOCTOU).
+ * symlink rejection across the root base, root path components, and descendant paths.
+ * `removeDir` uses handle-relative `openat`/`O_NOFOLLOW`/`unlinkat` traversal throughout,
+ * refuses to delete the granted root itself, and unlinks inner symlinks without following them.
  */
 export interface WorldFilesPower {
   readonly read: (root: string, path: string) => string | undefined;
   readonly write: (root: string, path: string, content: string) => void;
   readonly remove: (root: string, path: string) => boolean;
+  readonly removeDir: (root: string, path: string) => boolean;
 }
 
 export interface FakeFilesInput {
@@ -254,6 +254,12 @@ const HOST_FILES: WorldFilesPower = Object.freeze({
     if (typeof removed === "boolean") return removed;
     throw new PowerError("POWER_ERROR", "host files bridge returned a non-boolean removed");
   },
+  removeDir(root: string, path: string): boolean {
+    const parsed = callBridge("__telar_files", FILES_UNGRANTED, { op: "removeDir", root, path });
+    const removed = parsed["removed"];
+    if (typeof removed === "boolean") return removed;
+    throw new PowerError("POWER_ERROR", "host files bridge returned a non-boolean removed");
+  },
 });
 
 function hasControlChar(text: string): boolean {
@@ -318,6 +324,22 @@ export function fakeFiles(input: FakeFilesInput = {}): WorldFilesPower {
     },
     remove(root: string, path: string): boolean {
       return rootMap(root, true).delete(normalizeFakeRelPath(path));
+    },
+    removeDir(root: string, path: string): boolean {
+      const entries = rootMap(root, true);
+      const prefix = normalizeFakeRelPath(path);
+      if (entries.has(prefix)) {
+        throw new PowerError("FILES_ERROR", `not a directory under granted root: ${path}`);
+      }
+      const dirPrefix = `${prefix}/`;
+      let removed = false;
+      for (const key of entries.keys()) {
+        if (key.startsWith(dirPrefix)) {
+          entries.delete(key);
+          removed = true;
+        }
+      }
+      return removed;
     },
   });
 }
