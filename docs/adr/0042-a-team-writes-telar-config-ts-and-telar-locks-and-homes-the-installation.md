@@ -6,14 +6,14 @@ Amended. User, 2026-11-29. Amends [ADR 0037](0037-telar-loads-and-runs-installat
 
 ## Context
 
-ADR 0037 had a team write `telar.json` and its configuration. Each part of `telar.json` belongs to someone else. The installation and its version are a dependency of the configuration. The trail's location depends on the machine (telar-proto#29 decision 77). A seat works inside the code repository, so a file found by walking up from the working directory never reaches it.
+ADR 0037 had a team write `telar.json` and its configuration. Each part of `telar.json` belongs to someone else. The installation and its version are a dependency of the configuration. The trail's location depends on the machine (the User's design record, decision 77). A seat works inside the code repository, so a file found by walking up from the working directory never reaches it.
 
 ## Decision
 
 1. **A team writes one file, `telar.config.ts`.** Its default export comes from the installation, for example `guild.config({ name, … })`. It may import the team's own modules, such as its projects and queries (decisions 2 and 14).
 2. **The configuration imports the installation from a GitHub Release,** for example `import { guild } from "github:aitoroses/telar-guild@v1.4.0"` (guild ADR 0063, C8). A relative import names a local installation, which is how an installation's author tests it.
 3. **telar writes `telar.lock`** (`telar.lock/1`) with each import's source and sha256. No person writes a hash. A module whose hash does not match never runs.
-4. **TypeScript runs with no toolchain.** telar type-checks the configuration and the installation with tsrs as a Rust library, strips the types with oxc and runs the result in QuickJS (`telar-js`). This is the map's "specs are TypeScript checked by tsrs" (telar-proto#1). `telar init <installation>` writes a `tsconfig.json` that points at the types in telar's cache, so an editor type-checks the file.
+4. **TypeScript runs with no toolchain.** telar type-checks the configuration and the installation with tsrs as a Rust library, strips the types with oxc and runs the result in QuickJS (`telar-js`). This is the map's "specs are TypeScript checked by tsrs" (the User's design record). `telar init <installation>` writes a `tsconfig.json` that points at the types in telar's cache, so an editor type-checks the file.
 5. **Each installation has a home on the machine** (decision 77), named by the configuration's `name`. It follows XDG:
    - config holds which configuration checkout, references to secrets, and the machine id;
    - data holds `trail.sqlite` and the blobs;

@@ -4,7 +4,7 @@
 
 Accepted.
 
-2026-11-27 · [telar-proto#22](https://github.com/aitoroses/telar-proto/issues/22); [telar-proto#29](https://github.com/aitoroses/telar-proto/issues/29), decision 53.
+2026-11-27 · the User's design record, decision 53.
 
 On 2026-11-27 the User (Aitor) chose that what a seat sees of the trail is declared by its role in the protocol, and that the installation sets it, not the core. The core enforces the view it is given.
 

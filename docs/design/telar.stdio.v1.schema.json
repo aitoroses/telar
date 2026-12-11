@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://telar.dev/schemas/telar.stdio.v1.schema.json",
   "title": "telar.stdio/1",
-  "description": "Line-delimited JSON wire contract for stdio v1 plugins (telar-proto#5 op/ext/PROTOCOL.md).",
+  "description": "Line-delimited JSON wire contract for stdio v1 plugins (the prototype's op/ext/PROTOCOL.md).",
   "oneOf": [
     { "$ref": "#/$defs/declareFrame" },
     { "$ref": "#/$defs/callFrame" },

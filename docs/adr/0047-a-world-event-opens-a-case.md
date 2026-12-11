@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. 2026-11-30, from [guild ADR 0017](https://github.com/aitoroses/telar-guild/blob/main/docs/adr/0017-alerts-and-automations-are-reactions.md) ([telar-proto#29](https://github.com/aitoroses/telar-proto/issues/29) decisions 16 and 30–32), the seam rule of [ADR 0007](0007-the-core-fixes-each-interfaces-shape-and-the-installation-fills-it.md) and [ADR 0046](0046-seat-runners-are-world.md) §3, and the User's decision of 2026-11-30 that std is an example of extending, not a privilege (register W67).
+Accepted. 2026-11-30, from [guild ADR 0017](https://github.com/aitoroses/telar-guild/blob/main/docs/adr/0017-alerts-and-automations-are-reactions.md) (the User's design record, decisions 16 and 30–32), the seam rule of [ADR 0007](0007-the-core-fixes-each-interfaces-shape-and-the-installation-fills-it.md) and [ADR 0046](0046-seat-runners-are-world.md) §3, and the User's decision of 2026-11-30 that std is an example of extending, not a privilege (register W67).
 
 ## Context
 

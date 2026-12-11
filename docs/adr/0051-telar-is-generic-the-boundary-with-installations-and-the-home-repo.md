@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. The User, 2026-11-30 (W71, UX v3 items A to K, with the architect's notes N1 to N3). Amends [ADR 0012](0012-std-is-user-land-and-that-is-checked.md), [ADR 0037](0037-telar-loads-and-runs-installations.md), [ADR 0042](0042-a-team-writes-telar-config-ts-and-telar-locks-and-homes-the-installation.md) §1, §2, §3, §5 and §6, [ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md) and [ADR 0046](0046-seat-runners-are-world.md). Revises W70 (references, not blobs) by item H. Amends decision 77 of [telar-proto#29](https://github.com/aitoroses/telar-proto/issues/29).
+Accepted. The User, 2026-11-30 (W71, UX v3 items A to K, with the architect's notes N1 to N3). Amends [ADR 0012](0012-std-is-user-land-and-that-is-checked.md), [ADR 0037](0037-telar-loads-and-runs-installations.md), [ADR 0042](0042-a-team-writes-telar-config-ts-and-telar-locks-and-homes-the-installation.md) §1, §2, §3, §5 and §6, [ADR 0043](0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md) and [ADR 0046](0046-seat-runners-are-world.md). Revises W70 (references, not blobs) by item H. Amends decision 77 of the User's design record.
 
 Decided, not yet built. Each part is built by its own W71 order, which cites this ADR.
 

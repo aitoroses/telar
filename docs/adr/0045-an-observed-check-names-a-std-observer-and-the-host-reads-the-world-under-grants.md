@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. 2026-11-30, from [telar-proto#29](https://github.com/aitoroses/telar-proto/issues/29) decisions 2 and 23, [ADR 0010](0010-the-spec-is-data-with-no-expression-language.md), and [ADR 0013](0013-plugins-get-the-four-powers-only-through-grants.md). Amended 2026-11-30 for F3 observer evidence ([telar#205](https://github.com/aitoroses/telar/issues/205)), and 2026-11-30 for W67 (an installation fills the observer seam).
+Accepted. 2026-11-30, from the User's design record, decisions 2 and 23, [ADR 0010](0010-the-spec-is-data-with-no-expression-language.md), and [ADR 0013](0013-plugins-get-the-four-powers-only-through-grants.md). Amended 2026-11-30 for F3 observer evidence ([telar#205](https://github.com/aitoroses/telar/issues/205)), and 2026-11-30 for W67 (an installation fills the observer seam).
 
 ## Context
 

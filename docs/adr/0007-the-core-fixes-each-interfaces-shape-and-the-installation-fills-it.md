@@ -4,7 +4,7 @@
 
 Amended.
 
-2026-11-27 · [telar-proto#4](https://github.com/aitoroses/telar-proto/issues/4).
+2026-11-27 · the User's design record.
 
 On 2026-11-27 the User (Aitor) drew the line at each interface. The core fixes the shape, the installation fills it, and std ships the defaults named below:
 

@@ -1,4 +1,5 @@
 BEGIN {
+    external_adrs["https://github.com/aitoroses/telar-guild/blob/c573fdb88adde9e13e7a375fd87591072fe376a1/docs/adr/0115-work-arrives-as-a-spec-issue-and-outcomes-are-its-tickets.md"] = 1
     external_adrs["https://github.com/aitoroses/telar-guild/blob/f841aaa22f41917b9b58dd793bd6a0a5ff8c1b43/docs/adr/0004-seven-roles-and-the-hubs-four-jobs-go-to-four-places.md"] = 1
     for (arg = 1; arg < ARGC; arg++) {
         name = ARGV[arg]
