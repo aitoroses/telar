@@ -118,7 +118,9 @@ export interface DefineRunnerInput<
    * the next pass retries `end` with the same `ref`. When `ref` is already ended or gone, `end`
    * MUST still finish all remaining runner-owned teardown (propagating any cleanup failure
    * normally) before returning `void` idempotently or throwing
-   * `new RunnerError(RUNNER_ALREADY_ENDED, ...)` (enforced by `checkRunner` in `telar/contract`).
+   * `new RunnerError(RUNNER_ALREADY_ENDED, ...)`. `checkRunner` in `telar/contract` checks only
+   * that repeated `end` calls produce one of those accepted outcomes, not that runner-owned
+   * cleanup completed.
    */
   readonly end: (input: RunnerEndInput<Options>, powers: WorldPowers) => void;
 }
@@ -163,7 +165,9 @@ export interface Runner<
    * the next pass retries `end` with the same `ref`. When `ref` is already ended or gone, `end`
    * MUST still finish all remaining runner-owned teardown (propagating any cleanup failure
    * normally) before returning `void` idempotently or throwing
-   * `new RunnerError(RUNNER_ALREADY_ENDED, ...)` (enforced by `checkRunner` in `telar/contract`).
+   * `new RunnerError(RUNNER_ALREADY_ENDED, ...)`. `checkRunner` in `telar/contract` checks only
+   * that repeated `end` calls produce one of those accepted outcomes, not that runner-owned
+   * cleanup completed.
    */
   readonly end: (input: RunnerEndInput<Options>, powers: WorldPowers) => void;
 }
