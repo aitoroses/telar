@@ -173,12 +173,12 @@ impl WorldReducer {
     }
 
     pub(super) fn awaited_checks(&self, (validators, evaluators): Seams<'_>) -> Vec<AwaitedCheck> {
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
+        let mut seen: BTreeMap<AwaitedKey, usize> = BTreeMap::new();
+        let mut out: Vec<AwaitedCheck> = Vec::new();
         for rec in self.table.cases.values() {
-            let checks = self.awaited_by(rec, (validators, &mut *evaluators));
-            let fresh = checks.into_iter().filter(|c| seen.insert(awaited_key(c)));
-            out.extend(fresh);
+            for item in self.awaited_by(rec, (validators, &mut *evaluators)) {
+                merge_awaited_check(&mut seen, &mut out, item);
+            }
         }
         out
     }
@@ -925,10 +925,9 @@ pub(super) fn need_ruled_out(
             args,
             expect,
         } => {
-            let is_std = spec
-                .checks()
-                .get(check)
-                .is_some_and(|decl| matches!(decl.kind, CheckKind::Computed(EvaluatorId::Std(_))));
+            let is_std = spec.checks().get(check).is_some_and(|decl| {
+                !decl.advisory && matches!(decl.kind, CheckKind::Computed(EvaluatorId::Std(_)))
+            });
             is_std
                 && resolve_args(args, &rec.snapshot.id, &rec.snapshot.data).is_some_and(
                     |resolved| {
@@ -1051,12 +1050,18 @@ fn collect_awaited_wait_checks(spec: &CasesSpec, rec: &CaseRecord, (seen, out): 
             continue;
         };
         let key = (check.clone(), ExactCheckArgs(args.clone()));
-        if rec.observations.get(&key) != Some(&true) && seen.insert(key) {
-            out.push(AwaitedCheck::new(
-                check.clone(),
-                args.clone(),
-                decl.observe.clone(),
-            ));
+        if rec.observations.get(&key) != Some(&true) {
+            if seen.insert(key) {
+                out.push(AwaitedCheck::new(
+                    check.clone(),
+                    args.clone(),
+                    decl.observe.clone(),
+                ));
+            } else if let Some(existing) = out.iter_mut().find(|item| {
+                item.check() == check && cmp_data_map(item.args(), args) == Ordering::Equal
+            }) {
+                existing.clear_advisory();
+            }
         }
     }
 }
@@ -1106,6 +1111,24 @@ type AwaitedKey = (
     Option<(ObserverId, ExactCheckArgs)>,
 );
 
+fn merge_awaited_check(
+    seen: &mut BTreeMap<AwaitedKey, usize>,
+    out: &mut Vec<AwaitedCheck>,
+    item: AwaitedCheck,
+) {
+    let key = awaited_key(&item);
+    let Some(&idx) = seen.get(&key) else {
+        seen.insert(key, out.len());
+        out.push(item);
+        return;
+    };
+    if !item.advisory()
+        && let Some(existing) = out.get_mut(idx)
+    {
+        existing.clear_advisory();
+    }
+}
+
 fn awaited_key(item: &AwaitedCheck) -> AwaitedKey {
     let observe = item
         .observe()
@@ -1137,17 +1160,20 @@ fn push_awaited_check(
     };
     let key = (check.clone(), ExactCheckArgs(resolved.clone()));
     let obs = rec.observations.get(&key);
-    let awaited = if expect {
+    let awaited = if decl.advisory {
+        obs.is_none()
+    } else if expect {
         obs != Some(&true)
     } else {
         obs.is_none()
     };
     if awaited && seen.insert(key) {
-        out.push(AwaitedCheck::new(
-            check.clone(),
-            resolved,
-            decl.observe.clone(),
-        ));
+        let item = AwaitedCheck::new(check.clone(), resolved, decl.observe.clone());
+        out.push(if decl.advisory {
+            item.with_advisory()
+        } else {
+            item
+        });
     }
 }
 

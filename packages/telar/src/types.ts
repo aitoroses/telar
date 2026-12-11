@@ -130,6 +130,7 @@ export interface CheckDecl {
   readonly input: string;
   readonly evaluator?: string;
   readonly observe?: CheckObserveDecl;
+  readonly advisory?: boolean;
   readonly guide?: string;
 }
 

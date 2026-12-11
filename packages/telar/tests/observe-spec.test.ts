@@ -231,4 +231,46 @@ describe("check observe declarations", () => {
     const { showJson } = admitWithTelar(spec);
     expect(showJson.length).toBeGreaterThan(0);
   });
+
+  it("emits advisory: true on CheckDecl and omits advisory when false or absent", () => {
+    const data = fields({
+      repo: t.string({ nonEmpty: true }),
+      head: t.string({ nonEmpty: true }),
+    });
+    const makeSpec = (advisory?: boolean) => {
+      const ci = check("ci.green", { input: repoHead, advisory });
+      const ship = protocol("ship", {
+        states: ["open", "done"],
+        start: "open",
+        final: ["done"],
+        data,
+        steps: [
+          step("go", {
+            from: "open",
+            to: "done",
+            needs: [answer(lead, empty), ci({ repo: data.repo, head: data.head })],
+          }),
+        ],
+      });
+      return compile(
+        installation({
+          name: "adv-demo",
+          roles: [lead],
+          classes: [ops],
+          root: ship,
+          protocols: [ship],
+          roster: { seating: {}, caps: {} },
+        }),
+      );
+    };
+    const absent = makeSpec(undefined);
+    const explicitFalse = makeSpec(false);
+    const explicitTrue = makeSpec(true);
+    expect("advisory" in (absent.checks["ci.green"] ?? {})).toBe(false);
+    expect("advisory" in (explicitFalse.checks["ci.green"] ?? {})).toBe(false);
+    expect(JSON.stringify(absent)).toBe(JSON.stringify(explicitFalse));
+    expect(explicitTrue.checks["ci.green"]?.advisory).toBe(true);
+    const { showJson } = admitWithTelar(explicitTrue);
+    expect(showJson.length).toBeGreaterThan(0);
+  });
 });

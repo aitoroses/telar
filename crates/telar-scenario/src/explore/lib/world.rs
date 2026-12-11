@@ -433,7 +433,10 @@ pub(super) fn stranded<T: StrandedSource>(
     let alone = |id: &&CaseId| {
         !eng.message_moves(id).is_empty()
             || (!broken.contains(*id)
-                && eng.case_awaited_checks(id).iter().any(|c| !unobservable(c)))
+                && eng
+                    .case_awaited_checks(id)
+                    .iter()
+                    .any(|c| !c.advisory() && !unobservable(c)))
     };
     let mut live: BTreeSet<&CaseId> = held.chain(ids().filter(alone)).collect();
     let awaiting: Awaiting<'_> = open
@@ -494,12 +497,15 @@ enum BranchState {
 type CheckRef<'a> = (&'a CheckId, &'a BTreeMap<String, ArgValue>, bool);
 
 fn check_branch_state<T: StrandedSource>(
-    eng: &T,
+    (eng, spec): (&T, Option<&CasesSpec>),
     (case_id, data): (&CaseId, &DataMap),
     (check, args, expect): CheckRef<'_>,
     awaited: &[AwaitedCheck],
     fault: &impl Fn(&AwaitedCheck) -> bool,
 ) -> BranchState {
+    if spec.is_some_and(|s| s.checks().get(check).is_some_and(|d| d.advisory)) {
+        return BranchState::Viable;
+    }
     let Some(resolved) = resolve_check_args(args, case_id, data) else {
         let waits_on_event = args.values().any(|v| {
             matches!(
@@ -517,6 +523,7 @@ fn check_branch_state<T: StrandedSource>(
         return BranchState::Dead;
     }
     match find_awaited(awaited, check, &resolved) {
+        Some(item) if item.advisory() => BranchState::Viable,
         Some(item) if fault(item) => BranchState::Broken,
         Some(_) => BranchState::Viable,
         None => BranchState::Dead,
@@ -524,7 +531,7 @@ fn check_branch_state<T: StrandedSource>(
 }
 
 fn need_branch_state<T: StrandedSource>(
-    eng: &T,
+    world @ (eng, spec): (&T, Option<&CasesSpec>),
     need: &NeedSpec,
     case_data @ (case_id, data): (&CaseId, &DataMap),
     awaited: &[AwaitedCheck],
@@ -535,11 +542,17 @@ fn need_branch_state<T: StrandedSource>(
             check,
             args,
             expect,
-        } => check_branch_state(eng, (case_id, data), (check, args, *expect), awaited, fault),
+        } => check_branch_state(
+            (eng, spec),
+            (case_id, data),
+            (check, args, *expect),
+            awaited,
+            fault,
+        ),
         NeedSpec::Any { of } => {
             let states: Vec<BranchState> = of
                 .iter()
-                .map(|sub| need_branch_state(eng, sub, case_data, awaited, fault))
+                .map(|sub| need_branch_state(world, sub, case_data, awaited, fault))
                 .collect();
             if states.contains(&BranchState::Viable) {
                 BranchState::Viable
@@ -575,7 +588,9 @@ fn active_wait_broken(
         return false;
     };
     wait.targets.iter().any(|target| match target {
-        WaitTarget::Check { check, args } => find_awaited(awaited, check, args).is_some_and(fault),
+        WaitTarget::Check { check, args } => {
+            find_awaited(awaited, check, args).is_some_and(|c| !c.advisory() && fault(c))
+        }
         WaitTarget::Case { .. } => false,
     })
 }
@@ -587,7 +602,7 @@ fn case_has_broken_gate<T: StrandedSource>(
 ) -> bool {
     let case_id = snap.id();
     let awaited = eng.case_awaited_checks(case_id);
-    if !awaited.iter().any(fault) {
+    if !awaited.iter().any(|c| !c.advisory() && fault(c)) {
         return false;
     }
     let (wait, spec, next_steps) = eng.case_gate_context(case_id);
@@ -599,10 +614,9 @@ fn case_has_broken_gate<T: StrandedSource>(
     };
     next_steps.iter().any(|ns| {
         let ruled_out = ns.blocked_by_bound
-            || ns
-                .needs
-                .iter()
-                .any(|n| matches!(n.status, NeedStatus::Failed | NeedStatus::Blocked));
+            || ns.needs.iter().any(|n| {
+                !n.advisory && matches!(n.status, NeedStatus::Failed | NeedStatus::Blocked)
+            });
         if ruled_out {
             return false;
         }
@@ -615,8 +629,9 @@ fn case_has_broken_gate<T: StrandedSource>(
         };
         !step.optional
             && step.needs.iter().zip(ns.needs.iter()).any(|(need, next)| {
-                next.status != NeedStatus::Met
-                    && need_branch_state(eng, need, (case_id, snap.data()), &awaited, fault)
+                !next.advisory
+                    && next.status != NeedStatus::Met
+                    && need_branch_state((eng, spec), need, (case_id, snap.data()), &awaited, fault)
                         == BranchState::Broken
             })
     })

@@ -490,6 +490,10 @@
           "$ref": "#/$defs/checkObserveDecl",
           "description": "Optional observer for an observed check. Mutually exclusive with evaluator."
         },
+        "advisory": {
+          "type": "boolean",
+          "description": "Optional. When true, telar observes and records the check's verdict without gating the step or raising broken-gate notices."
+        },
         "guide": { "$ref": "#/$defs/guideText" }
       }
     },

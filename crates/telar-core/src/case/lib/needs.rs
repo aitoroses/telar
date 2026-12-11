@@ -136,7 +136,7 @@ pub(super) fn eval_step_needs(
 }
 
 pub(super) fn eval_need(
-    world @ (_, table): NeedWorld<'_>,
+    world @ (artifacts, table): NeedWorld<'_>,
     ctx @ (proto, _): (&ProtocolSpec, &StateName),
     need: &NeedSpec,
     target @ (case_id, inputs): (&CaseId, NeedInputs<'_>),
@@ -150,7 +150,12 @@ pub(super) fn eval_need(
             check,
             args,
             expect,
-        } => Ok(eval_check_need(rec, inputs, (check, args, *expect))),
+        } => Ok(eval_check_need(
+            artifacts.get(&rec.snapshot.spec_version),
+            rec,
+            inputs,
+            (check, args, *expect),
+        )),
         NeedSpec::Any { of } => eval_any_with_bound(world, ctx, of, target, (used, eval)),
         NeedSpec::Answer {
             roles,
@@ -192,10 +197,17 @@ pub(super) fn eval_need(
 type CheckNeed<'a> = (&'a CheckId, &'a BTreeMap<String, ArgValue>, bool);
 
 fn eval_check_need(
+    spec: Option<&CasesSpec>,
     rec: &CaseRecord,
     inputs: NeedInputs<'_>,
     (check, args, expect): CheckNeed<'_>,
 ) -> bool {
+    if spec
+        .and_then(|s| s.checks().get(check))
+        .is_some_and(|decl| decl.advisory)
+    {
+        return true;
+    }
     resolve_args(args, &rec.snapshot.id, &rec.snapshot.data).is_some_and(|r| {
         let key = (check.clone(), ExactCheckArgs(r));
         rec.observations.get(&key) == Some(&expect)
@@ -1027,8 +1039,16 @@ fn peer_check_met(
     let Some(decl) = spec.checks().get(check) else {
         return false;
     };
+    if decl.advisory {
+        return true;
+    }
     let CheckKind::Computed(evaluator) = &decl.kind else {
-        return eval_check_need(peer, NeedInputs::default(), (check, args, expect));
+        return eval_check_need(
+            Some(spec),
+            peer,
+            NeedInputs::default(),
+            (check, args, expect),
+        );
     };
     let Some(resolved) = resolve_args(args, &peer.snapshot.id, &peer.snapshot.data) else {
         return false;

@@ -431,7 +431,9 @@ fn observe_awaited_checks(
         let key = awaited_check_key(&item);
         match observers.observe(&item) {
             Ok(answer) => {
-                if let Some(why) = answer.unobservable.clone() {
+                if let Some(why) = answer.unobservable.clone()
+                    && !item.advisory()
+                {
                     let since = previous.get(&key).map_or(now, |p| p.since);
                     unobservable.insert(key, Unobservable { why, since });
                 } else if let Some(why) = answer.waiting.clone() {
@@ -443,11 +445,13 @@ fn observe_awaited_checks(
             Err(mut rec) => {
                 let code = super::home::safe_fault_code(&rec.code);
                 code.clone_into(&mut rec.code);
-                rec.consecutive_failures = previous_errors
-                    .get(&key)
-                    .map_or(1, |prev| prev.consecutive_failures.max(1).saturating_add(1));
                 drop(writeln!(err, "{code}: check {} failed", item.check()));
-                errors.insert(key, rec);
+                if !item.advisory() {
+                    rec.consecutive_failures = previous_errors
+                        .get(&key)
+                        .map_or(1, |prev| prev.consecutive_failures.max(1).saturating_add(1));
+                    errors.insert(key, rec);
+                }
             }
         }
     }

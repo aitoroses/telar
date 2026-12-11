@@ -184,6 +184,7 @@ pub struct CheckDecl {
     pub input_schema: SchemaName,
     pub kind: CheckKind,
     pub observe: Option<CheckObserveDecl>,
+    pub advisory: bool,
     pub guide: Option<GuideTemplate>,
 }
 

@@ -577,6 +577,7 @@ function registerCheck(ctx: CompileCtx, c: AnyCheck, path: string): string {
     input,
     ...(c.evaluator !== undefined ? { evaluator: c.evaluator } : {}),
     ...(observe !== undefined ? { observe } : {}),
+    ...(c.advisory === true ? { advisory: true } : {}),
     ...(c.guide !== undefined ? { guide: c.guide } : {}),
   };
   const existing = ctx.checks[c.id];

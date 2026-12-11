@@ -271,6 +271,7 @@ pub struct AwaitedCheck {
     check: CheckId,
     args: DataMap,
     observe: Option<CheckObserveDecl>,
+    advisory: bool,
 }
 
 impl AwaitedCheck {
@@ -280,7 +281,14 @@ impl AwaitedCheck {
             check,
             args,
             observe,
+            advisory: false,
         }
+    }
+
+    #[must_use]
+    pub const fn with_advisory(mut self) -> Self {
+        self.advisory = true;
+        self
     }
 
     #[must_use]
@@ -296,6 +304,15 @@ impl AwaitedCheck {
     #[must_use]
     pub const fn observe(&self) -> Option<&CheckObserveDecl> {
         self.observe.as_ref()
+    }
+
+    #[must_use]
+    pub const fn advisory(&self) -> bool {
+        self.advisory
+    }
+
+    pub(super) const fn clear_advisory(&mut self) {
+        self.advisory = false;
     }
 }
 

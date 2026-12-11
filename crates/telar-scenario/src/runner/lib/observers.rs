@@ -1,6 +1,7 @@
 use super::exec::ScenarioFailure;
 use crate::loader::LoadedScenario;
 use crate::plugin::{PluginError, PluginHost};
+use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -8,7 +9,7 @@ use telar_core::case::{AwaitedCheck, CheckOutcome, Engine};
 use telar_core::protocol::{CheckId, DataMap, canonicalize_json, data_map_to_value};
 use telar_core::trail::Entry;
 use telar_core::world::ManualClock;
-use telar_std::observe::{observe_request, parse_observer_answer};
+use telar_std::observe::{ObserverAnswer, observe_request, parse_observer_answer};
 use telar_store::sqlite::SqliteTrailStore;
 
 pub(super) type ObservedFailed = BTreeSet<(CheckId, String)>;
@@ -31,6 +32,29 @@ pub(super) fn drain_world_observers(
     Ok(emitted)
 }
 
+fn call_observer(
+    idx: usize,
+    item: &AwaitedCheck,
+    request: Value,
+    plugins: &Rc<RefCell<PluginHost>>,
+) -> Result<Option<ObserverAnswer>, ScenarioFailure> {
+    let path = format!("world.{}", item.check());
+    let reply = match plugins.borrow_mut().call_world("observer:observe", request) {
+        Ok(reply) => reply,
+        Err(_) if item.advisory() => return Ok(None),
+        Err(err) => return Err(world_failure(idx, item.check(), &path, err)),
+    };
+    match parse_observer_answer(&reply) {
+        Ok(answer) => Ok(Some(answer)),
+        Err(_) if item.advisory() => Ok(None),
+        Err(detail) => Err(ScenarioFailure::new(
+            idx,
+            &path,
+            format!("INVALID_OBSERVER_RESPONSE: {detail}"),
+        )),
+    }
+}
+
 fn observe_one(
     idx: usize,
     item: &AwaitedCheck,
@@ -48,13 +72,10 @@ fn observe_one(
     let path = format!("world.{}", item.check());
     let request = observe_request(observe, item.check().as_str(), item.args())
         .map_err(|err| ScenarioFailure::new(idx, &path, format!("{}: {err}", err.code())))?;
-    let reply = plugins
-        .borrow_mut()
-        .call_world("observer:observe", request)
-        .map_err(|err| world_failure(idx, item.check(), &path, err))?;
-    let answer = parse_observer_answer(&reply).map_err(|detail| {
-        ScenarioFailure::new(idx, &path, format!("INVALID_OBSERVER_RESPONSE: {detail}"))
-    })?;
+    let Some(answer) = call_observer(idx, item, request, plugins)? else {
+        observed_failed.insert(key);
+        return Ok(Vec::new());
+    };
     let Some(ok) = answer.ok else {
         return Ok(Vec::new());
     };
