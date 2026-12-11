@@ -93,6 +93,8 @@ export interface RunnerPollInput<Options = Readonly<Record<string, unknown>>> {
  * At-least-once delivery: the host commits clearing the seat's `holder.ref` (`hold_ref(None)`)
  * and closing the seat (`close_seat`) per seat right after `end` returns. If the host dies or
  * that SQLite commit fails in that window, the next host pass retries `end` with the same `ref`.
+ * When the initial `wake` failed before producing a session ref, the host still calls `end` with
+ * `ref: ""` so the runner cleans up seat-owned resources such as workspaces.
  * Implementations MUST complete all remaining runner-owned teardown (such as removing workspaces)
  * before settling an already-ended or vanished `ref` by returning `void` idempotently or throwing
  * `new RunnerError(RUNNER_ALREADY_ENDED, ...)`, and MUST let any cleanup failure propagate normally.
@@ -377,14 +379,17 @@ export function defineRunner<const Id extends RunnerId, Options>(
         powers,
       );
     }
-    if (!isRec(args) || typeof args["ref"] !== "string" || args["ref"].length === 0) {
-      throw new RunnerError("INVALID_INPUT", `${point} requires a non-empty string ref`);
-    }
     if (point === "runner:poll") {
+      if (!isRec(args) || typeof args["ref"] !== "string" || args["ref"].length === 0) {
+        throw new RunnerError("INVALID_INPUT", "runner:poll requires a non-empty string ref");
+      }
       return input.poll({ ref: args["ref"], options: validated.value }, powers);
     }
+    if (!isRec(args) || (args["ref"] !== undefined && typeof args["ref"] !== "string")) {
+      throw new RunnerError("INVALID_INPUT", "runner:end ref must be a string when given");
+    }
     input.end(
-      { seat: readSeatRef(args["seat"]), ref: args["ref"], options: validated.value },
+      { seat: readSeatRef(args["seat"]), ref: args["ref"] ?? "", options: validated.value },
       powers,
     );
     return {};

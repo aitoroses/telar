@@ -54,11 +54,16 @@ interface Box {
 }
 
 /** A process + files power that runs real git and real root-contained removeDir under granted roots. */
-function box(dir: string): Box {
+function box(dir: string, extraRoots: Readonly<Record<string, string>> = {}): Box {
   const root = realpathSync(dir);
   const roots = { repos: join(root, "repos"), workspaces: join(root, "workspaces") };
   mkdirSync(roots.repos);
   mkdirSync(roots.workspaces);
+  const grantedRoots: Readonly<Record<string, string>> = {
+    repos: roots.repos,
+    workspaces: roots.workspaces,
+    ...extraRoots,
+  };
   const calls: WorldProcessRequest[] = [];
   const removeDirCalls: { readonly root: string; readonly path: string }[] = [];
   const memFiles = fakeFiles();
@@ -72,18 +77,19 @@ function box(dir: string): Box {
     return path;
   };
   const powers: WorldPowers = {
-    roots: {},
+    roots: grantedRoots,
     files: {
       read: (r, p) => memFiles.read(r, p),
       write: (r, p, c) => memFiles.write(r, p, c),
       remove: (r, p) => memFiles.remove(r, p),
       removeDir: (r, p) => {
         removeDirCalls.push({ root: r, path: p });
-        if (r !== "workspaces") throw new PowerError("GRANT_REFUSED", `root ${r} not granted`);
+        const rootDir = r === "config" || r === "artifacts" ? undefined : grantedRoots[r];
+        if (rootDir === undefined) throw new PowerError("GRANT_REFUSED", `root ${r} not granted`);
         if (p.length === 0 || p === "." || p.startsWith("/") || p.split("/").includes("..")) {
           throw new PowerError("GRANT_REFUSED", `path escapes granted root: ${p}`);
         }
-        const target = join(roots.workspaces, p);
+        const target = join(rootDir, p);
         if (!existsSync(target)) return false;
         if (lstatSync(target).isSymbolicLink()) {
           throw new PowerError("GRANT_REFUSED", `symlink rejected: ${p}`);
@@ -99,8 +105,8 @@ function box(dir: string): Box {
     process: (req) => {
       calls.push(req);
       const cwd = req.cwd ?? "";
-      const inside = [roots.repos, roots.workspaces].some(
-        (r) => cwd === r || cwd.startsWith(`${r}/`),
+      const inside = Object.entries(grantedRoots).some(
+        ([name, r]) => name !== "artifacts" && (cwd === r || cwd.startsWith(`${r}/`)),
       );
       if (!inside) throw new Error(`CWD_OUTSIDE_ROOTS ${cwd}`);
       const out = spawnSync(req.executable, [...(req.args ?? [])], {
@@ -628,6 +634,78 @@ describe("gitWorkspace", () => {
       expect(b.calls.some((c) => c.executable === "mv")).toBe(true);
       expect(b.removeDirCalls).toEqual([{ root: "workspaces", path: "a" }]);
       expect(b.calls.filter((c) => !allowed(c))).toEqual([]);
+    });
+  });
+
+  it("prepares and removes a workspace subdirectory under a granted root including seat-private files", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const b = box(dir);
+      const teamDir = join(b.roots.workspaces, "team");
+      const ws = gitWorkspace(b.powers, { repos: b.roots.repos, workspaces: `${teamDir}/` });
+      const repos = [{ id: "app", url: b.origin("app"), base: "main" }];
+      const out = ws.prepare({ seat: "s-000001", branch: "seat/s-000001", repos });
+      expect(out.dir).toBe(join(teamDir, "s-000001"));
+      writeFileSync(join(out.dir, "notes.txt"), "private\n");
+      mkdirSync(join(teamDir, "s-000002"), { recursive: true });
+      writeFileSync(join(teamDir, "s-000002", "keep.txt"), "keep\n");
+
+      ws.remove({ seat: "s-000001", repos: ["app"] });
+      expect(b.removeDirCalls).toEqual([{ root: "workspaces", path: "team/s-000001" }]);
+      expect(existsSync(out.dir)).toBe(false);
+      expect(existsSync(join(teamDir, "s-000002", "keep.txt"))).toBe(true);
+      expect(entry(join(b.roots.repos, "app.git"), join(out.dir, "app"))).toBeUndefined();
+      expect(sh(join(b.roots.repos, "app.git"), "branch", "--list", "seat/s-000001")).toBe("");
+    });
+  });
+
+  it("binds prepare and remove to a custom writable granted root name", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const workRoot = join(realpathSync(dir), "work");
+      mkdirSync(workRoot);
+      const b = box(dir, { work: workRoot });
+      const ws = gitWorkspace(b.powers, { repos: b.roots.repos, workspaces: workRoot });
+      const repos = [{ id: "app", url: b.origin("app"), base: "main" }];
+      const out = ws.prepare({ seat: "s-000009", branch: "seat/s-000009", repos });
+      expect(out.dir).toBe(join(workRoot, "s-000009"));
+      writeFileSync(join(out.dir, "scratch.txt"), "temp\n");
+
+      ws.remove({ seat: "s-000009", repos: ["app"] });
+      expect(b.removeDirCalls).toEqual([{ root: "work", path: "s-000009" }]);
+      expect(existsSync(out.dir)).toBe(false);
+    });
+  });
+
+  it("refuses unsupported workspace roots in both prepare and remove before modifying anything", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const root = realpathSync(dir);
+      const cfgDir = join(root, "cfg");
+      const artDir = join(root, "art");
+      const outside = join(root, "outside");
+      mkdirSync(cfgDir);
+      mkdirSync(artDir);
+      mkdirSync(join(outside, "s-000001"), { recursive: true });
+      writeFileSync(join(outside, "s-000001", "keep.txt"), "untouched\n");
+      const b = box(dir, { config: cfgDir, artifacts: artDir });
+      const repos = [{ id: "app", url: b.origin("app"), base: "main" }];
+      const badRoots = [
+        outside,
+        cfgDir,
+        join(cfgDir, "sub"),
+        artDir,
+        join(artDir, "sub"),
+        "relative/workspaces",
+        `${b.roots.workspaces}/../outside`,
+      ];
+      for (const bad of badRoots) {
+        const ws = gitWorkspace(b.powers, { repos: b.roots.repos, workspaces: bad });
+        expect(codeOf(() => ws.prepare({ seat: "s-000001", branch: "seat/s-1", repos }))).toBe(
+          "INVALID_ROOT",
+        );
+        expect(codeOf(() => ws.remove({ seat: "s-000001", repos: ["app"] }))).toBe("INVALID_ROOT");
+      }
+      expect(b.calls).toEqual([]);
+      expect(b.removeDirCalls).toEqual([]);
+      expect(readFileSync(join(outside, "s-000001", "keep.txt"), "utf8")).toBe("untouched\n");
     });
   });
 });

@@ -38,6 +38,8 @@ The bare repo is made with `git init --bare` and `remote.origin.fetch = +refs/he
 
 ## prepare
 
+Before any `git` call or directory write, both `prepare` and `remove` resolve `roots.workspaces` against writable entries in `powers.roots` (every granted root except read-only `config` and path-only `artifacts`), binding both operations to the same granted root name and relative prefix (empty when `roots.workspaces` equals the granted root, or `<subpath>` when inside it). An unsupported `roots.workspaces` throws `INVALID_ROOT` before either operation changes anything.
+
 For each repo, in order, and safe to call again after any crash:
 
 1. Creates or reuses `<id>.git`, and sets its `origin` URL.
@@ -59,7 +61,7 @@ The lock is the ref `refs/telar-workspace/lock` in the bare repo. It points at a
 
 ## remove
 
-For each repo, unlocks and removes the seat's worktrees at `<id>` and any leftover `+adding-<id>` with `git worktree remove --force --force` (even when locked or dirty), runs `git worktree prune`, resolves the seat's assigned branch solely from `input.branch` or the persisted `telar-workspace.<seat>.branch` config (never from mutable worktree metadata), deletes only that assigned branch with `git branch -D -- <branch>` when it is not checked out in another worktree, and unsets `telar-workspace.<seat>.branch`. After all repos are processed, wipes the entire `<workspaces>/<seat>` directory (including `+orphan-*` and untracked files) via `powers.files.removeDir("workspaces", seat)`. Uncommitted work is lost: a workspace holds temporary work, and what must last goes to a commit, a PR or a URL. A repo or worktree that does not exist is skipped.
+For each repo, resolves `roots.workspaces` through the same granted-root resolver as `prepare`, unlocks and removes the seat's worktrees at `<id>` and any leftover `+adding-<id>` with `git worktree remove --force --force` (even when locked or dirty), runs `git worktree prune`, resolves the seat's assigned branch solely from `input.branch` or the persisted `telar-workspace.<seat>.branch` config (never from mutable worktree metadata), deletes only that assigned branch with `git branch -D -- <branch>` when it is not checked out in another worktree, and unsets `telar-workspace.<seat>.branch`. After all repos are processed, wipes the entire `<workspaces>/<seat>` directory (including `+orphan-*` and untracked files) via `powers.files.removeDir(<root>, <relPrefix>/<seat>)` (or `<seat>` when `roots.workspaces` equals the granted root). Uncommitted work is lost: a workspace holds temporary work, and what must last goes to a commit, a PR or a URL. A repo or worktree that does not exist is skipped.
 
 ## Refusals
 
@@ -67,6 +69,7 @@ For each repo, unlocks and removes the seat's worktrees at `<id>` and any leftov
 |---|---|
 | `INVALID_SEGMENT` | `seat` or a repo `id` is not `[A-Za-z0-9._-]+`, starts with `-`, or is `.` or `..`. Checked before any `git` call |
 | `INVALID_REF` | `url`, `branch` or `base` is empty or starts with `-`, checked before any `git` call; or `branch` or `base` fails `git check-ref-format --branch` |
+| `INVALID_ROOT` | `roots.workspaces` is not a clean absolute path equal to or inside a writable granted root in `powers.roots` (excluding `config` and `artifacts`). Checked by both `prepare` and `remove` before modifying anything |
 | `WORKSPACE_BUSY` | the repo's lock is held by a fetch younger than 10 minutes |
 | `GIT_COMMAND_FAILED` | a `git` call failed; the message holds its exit code and stderr |
 
@@ -74,7 +77,7 @@ Each is a `GitWorkspaceError` with that `code`.
 
 ## Grant
 
-See [`GIT_WORKSPACE_GRANT`](#git_workspace_grant) for the process grants required by [`gitWorkspace`](#gitworkspace). `remove` also requires `capabilities: ["files"]` and `{ root: "workspaces" }` in `roster.grants[<namespace>].files` for `powers.files.removeDir`.
+See [`GIT_WORKSPACE_GRANT`](#git_workspace_grant) for the process grants required by [`gitWorkspace`](#gitworkspace). `remove` also requires `capabilities: ["files"]` and the granted root that contains `roots.workspaces` (for example `{ root: "workspaces" }`) in `roster.grants[<namespace>].files` for `powers.files.removeDir`.
 
 ## API entries
 
@@ -116,7 +119,7 @@ Repository specification passed to `prepare` (`id` bare-repo segment, `origin` `
 
 ### `GitWorkspaceErrorCode`
 ```ts
-import type { GitWorkspaceErrorCode } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<GitWorkspaceErrorCode, "INVALID_SEGMENT" | "INVALID_REF" | "WORKSPACE_BUSY" | "GIT_COMMAND_FAILED"> = true;
+import type { GitWorkspaceErrorCode } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<GitWorkspaceErrorCode, "INVALID_SEGMENT" | "INVALID_REF" | "INVALID_ROOT" | "WORKSPACE_BUSY" | "GIT_COMMAND_FAILED"> = true;
 ```
 Union of refusal codes carried by [`GitWorkspaceError`](#gitworkspaceerror). See [Git workspace](../learn/06-std-patterns.md#git-workspace).
 

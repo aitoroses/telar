@@ -5,7 +5,7 @@ mod tests {
     use serde_json::{Value, json};
     use std::fs;
     use std::os::unix::fs::symlink;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use telar_scratch::{Scratch, scratch};
 
     struct World {
@@ -300,5 +300,136 @@ export const {{ declare, call }} = acme;
             fs::read_to_string(outside.join("precious.txt")).unwrap(),
             "keep"
         );
+    }
+
+    fn run_git(cwd: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn failed_wake_workspace_inst(origin: &Path) -> String {
+        let url = serde_json::to_string(&origin.display().to_string()).unwrap();
+        format!(
+            r#"import {{ answer, contract, defineClass, defineInstallation, defineRunner, fields, installation, protocol, role, RunnerError, step, type StandardSchema }} from "telar/spec";
+import {{ GIT_WORKSPACE_GRANT, gitWorkspace }} from "telar/std";
+const w = role("worker", {{ view: "all" }});
+const ops = defineClass("ops", {{ authorized: [w] }});
+const work = protocol("work", {{ data: fields({{}}), states: ["open", "done"], start: "open", final: ["done"], steps: [step("go", {{ from: "open", to: "done", needs: [answer(w, contract("e", {{}}))] }})] }});
+const opts: StandardSchema<Record<string, never>> = {{ "~standard": {{ version: 1, vendor: "acme", validate: () => ({{ value: {{}} }}) }} }};
+const rootsOf = (p: {{ readonly roots: Readonly<Record<string, string>> }}) => ({{ repos: p.roots["repos"] ?? "", workspaces: p.roots["workspaces"] ?? "" }});
+const r = defineRunner({{ id: "acme/runner/wsfail/1", options: opts,
+  wake({{ seat }}, powers) {{
+    gitWorkspace(powers, rootsOf(powers)).prepare({{ seat: seat.seat, branch: `acme/${{seat.seat}}`, repos: [{{ id: "app", url: {url}, base: "main" }}] }});
+    powers.files.write("workspaces", `${{seat.seat}}/notes.txt`, "private");
+    throw new RunnerError("SPAWN_FAILED", "agent spawn failed after prepare");
+  }},
+  poll() {{ throw new RunnerError("UNEXPECTED_POLL", "poll must not run without ref"); }},
+  end({{ seat, ref }}, powers) {{
+    if (ref !== "") throw new RunnerError("UNEXPECTED_REF", `expected empty ref, got ${{ref}}`);
+    gitWorkspace(powers, rootsOf(powers)).remove({{ seat: seat.seat, repos: ["app"] }});
+  }},
+}});
+export const acme = defineInstallation({{ name: "acme", capabilities: ["process", "files"], runners: [r],
+  spec: ({{ name }}) => installation({{ name, roles: [w], classes: [ops], root: work, protocols: [work],
+    roster: {{ seating: {{}}, caps: {{}}, grants: {{ acme: {{ roots: [{{ root: "repos" }}, {{ root: "workspaces" }}], files: [{{ root: "workspaces" }}], process: [...GIT_WORKSPACE_GRANT] }} }} }} }}),
+}});
+export const {{ declare, call }} = acme;
+"#
+        )
+    }
+
+    fn setup_failed_first_wake_world(tag: &str) -> World {
+        let origin_scratch = scratch(&format!("{tag}-origin")).unwrap();
+        let origin = origin_scratch.join("app");
+        fs::create_dir_all(&origin).unwrap();
+        run_git(&origin, &["init", "-q", "-b", "main"]);
+        run_git(&origin, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let inst = failed_wake_workspace_inst(&origin);
+        let cfg = r#"name: "acme", initialCases: [{ kind: "open", protocol: "work", data: {} }], seating: { runner: "acme/runner/wsfail/1" }"#;
+        let w = World::new(tag, &inst, cfg);
+        w.telar().arg("check").assert().code(0);
+        let out = w.telar().args(["host", "--once"]).assert().code(0);
+        let stderr = String::from_utf8_lossy(&out.get_output().stderr);
+        assert!(stderr.contains("SPAWN_FAILED"), "{stderr}");
+        let state = w.xdg[2].join("telar/acme");
+        assert!(state.join("roots/workspaces/s-000001/app").is_dir());
+        assert!(state.join("roots/workspaces/s-000001/notes.txt").is_file());
+        let bare = state.join("roots/repos/app.git");
+        assert_ne!(run_git(&bare, &["branch", "--list", "acme/s-000001"]), "");
+        let share = w.xdg[1].join("telar/acme");
+        assert!(
+            fs::read_to_string(share.join("seat-runners.json"))
+                .unwrap()
+                .contains("s-000001")
+        );
+        drop(origin_scratch);
+        w
+    }
+
+    fn assert_failed_wake_cleaned(w: &World) {
+        let state = w.xdg[2].join("telar/acme");
+        let bare = state.join("roots/repos/app.git");
+        assert!(!state.join("roots/workspaces/s-000001").exists());
+        assert!(state.join("roots/workspaces").is_dir());
+        assert!(!run_git(&bare, &["worktree", "list", "--porcelain"]).contains("s-000001"));
+        assert_eq!(run_git(&bare, &["branch", "--list", "acme/s-000001"]), "");
+        assert!(!state.join("seats/s-000001.json").exists());
+        assert!(!state.join("turns/s-000001.json").exists());
+        let share = w.xdg[1].join("telar/acme");
+        for p in [
+            share.join("seat-runners.json"),
+            state.join("runner-errors.json"),
+            state.join("stuck-notices.json"),
+        ] {
+            if p.exists() {
+                assert!(
+                    !fs::read_to_string(&p).unwrap().contains("s-000001"),
+                    "{} still references s-000001",
+                    p.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn failed_first_wake_cleans_workspace_worktree_branch_and_state_on_cancel() {
+        let w = setup_failed_first_wake_world("failed-wake-cancel");
+        let answer_path = w.dir.join("done.json");
+        fs::write(&answer_path, "{}").unwrap();
+        w.telar()
+            .env("TELAR_SEAT", "acme/s-000001")
+            .args(["answer", "c-000001", answer_path.to_str().unwrap()])
+            .assert()
+            .code(0);
+        let out = w.telar().args(["host", "--once"]).assert().code(0);
+        let stderr = String::from_utf8_lossy(&out.get_output().stderr);
+        assert!(stderr.is_empty(), "{stderr}");
+        assert_failed_wake_cleaned(&w);
+    }
+
+    #[test]
+    fn failed_first_wake_cleans_workspace_worktree_branch_and_state_on_retire() {
+        let w = setup_failed_first_wake_world("failed-wake-retire");
+        let out = w.telar().args(["retire", "acme"]).assert().code(0);
+        let stdout = String::from_utf8_lossy(&out.get_output().stdout);
+        let stderr = String::from_utf8_lossy(&out.get_output().stderr);
+        assert!(stdout.contains("CLOSED s-000001"), "{stdout}{stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
+        assert_failed_wake_cleaned(&w);
     }
 }

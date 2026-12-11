@@ -772,19 +772,19 @@ where
         let Some(record) = trail.engine.seats().get(sid) else {
             continue;
         };
-        let Some((ref_id, _)) = ending_ref(home, trail, sid)? else {
-            continue;
-        };
-        let Some(route) = home.read_seat_runner(sid.as_str())? else {
-            return Ok(Some(missing_stored_route_refusal(sid, &ref_id)));
+        let ref_id = ending_ref(home, trail, sid)?.map(|(r, _)| r);
+        let route = home.read_seat_runner(sid.as_str())?;
+        let (route, label) = match (ref_id, route) {
+            (Some(r), None) => return Ok(Some(missing_stored_route_refusal(sid, &r))),
+            (None, None) => continue,
+            (Some(r), Some(rt)) => (rt, format!("holds live runner ref {r}")),
+            (None, Some(rt)) => (rt, String::from("has pending runner teardown")),
         };
         let path = format!("seating.roles.{}.runner", record.role());
         if let Err(err) = verify_route(&path, &route) {
             return Ok(Some(cli_refusal(
                 "ADOPTION_REFUSED",
-                format!(
-                    "displaced seat {sid} holds live runner ref {ref_id} whose cleanup runner is unavailable: {err}"
-                ),
+                format!("displaced seat {sid} {label} whose cleanup runner is unavailable: {err}"),
                 "Keep the displaced seat's runner declared with compatible options until it closes, then adopt again.",
             )));
         }
@@ -855,11 +855,32 @@ fn record_cleanup_report(
     trail.commit()
 }
 
+fn poll_for_cleanup(
+    ctx: &CleanupCtx<'_>,
+    trail: &mut OpenedTrail,
+    sid: &SeatId,
+    route: &SeatRunnerRoute,
+    ref_id: &str,
+) -> Result<Option<RunnerReport>, String> {
+    let poll_req = PollRequest {
+        runner_ref: ref_id,
+        options: &route.options,
+    };
+    let report = ctx
+        .registry
+        .poll(&trail.engine, sid.as_str(), &route.runner, &poll_req)
+        .ok();
+    if let Some(found) = &report {
+        record_cleanup_report(ctx, trail, sid, found)?;
+    }
+    Ok(report)
+}
+
 fn end_live_seat(
     ctx: &mut CleanupCtx<'_>,
     (trail, err): (&mut OpenedTrail, &mut impl Write),
     (sid, role, binding): (&SeatId, String, SeatKey),
-    (ref_id, policy): (&str, RoutePolicy),
+    (ref_id, policy): (Option<&str>, RoutePolicy),
 ) -> Result<bool, String> {
     let now_ms = ctx.clock.now_utc_ms().as_i64();
     if ctx.backoff == BackoffPolicy::Honor
@@ -867,18 +888,12 @@ fn end_live_seat(
     {
         return Ok(false);
     }
-    let route = resolve_cleanup_route(ctx, (sid, &role, ref_id), policy)?;
-    let poll_req = PollRequest {
-        runner_ref: ref_id,
-        options: &route.options,
+    let ref_str = ref_id.unwrap_or("");
+    let route = resolve_cleanup_route(ctx, (sid, &role, ref_str), policy)?;
+    let pre = match ref_id {
+        Some(r) => poll_for_cleanup(ctx, trail, sid, &route, r)?,
+        None => None,
     };
-    let pre = ctx
-        .registry
-        .poll(&trail.engine, sid.as_str(), &route.runner, &poll_req)
-        .ok();
-    if let Some(report) = &pre {
-        record_cleanup_report(ctx, trail, sid, report)?;
-    }
     let req = EndRequest {
         seat: SeatRef {
             installation: ctx.config.name.clone(),
@@ -886,7 +901,7 @@ fn end_live_seat(
             role: role.clone(),
             binding,
         },
-        runner_ref: ref_id,
+        runner_ref: ref_str,
         options: &route.options,
     };
     if let Err(e) = ctx.registry.end(&trail.engine, &route.runner, &req) {
@@ -894,14 +909,10 @@ fn end_live_seat(
         return Ok(false);
     }
     ctx.home.clear_runner_failure(sid.as_str())?;
-    if pre
-        .as_ref()
-        .is_some_and(|report| report.state == RunnerState::Working)
-        && let Ok(post) = ctx
-            .registry
-            .poll(&trail.engine, sid.as_str(), &route.runner, &poll_req)
+    if let Some(r) = ref_id
+        && pre.is_some_and(|report| report.state == RunnerState::Working)
     {
-        record_cleanup_report(ctx, trail, sid, &post)?;
+        drop(poll_for_cleanup(ctx, trail, sid, &route, r)?);
     }
     Ok(true)
 }
@@ -954,8 +965,20 @@ where
     }
     let role = record.role().as_str().to_owned();
     let binding = record.binding().clone();
-    let cleanup = if let Some((ref_id, cleanup)) = ending_ref(ctx.home, trail, sid)? {
-        if !end_live_seat(ctx, (trail, err), (sid, role, binding), (&ref_id, policy))? {
+    let target = if let Some((ref_id, cleanup)) = ending_ref(ctx.home, trail, sid)? {
+        Some((Some(ref_id), cleanup))
+    } else if ctx.home.read_seat_runner(sid.as_str())?.is_some() {
+        Some((None, RefCleanup::Keep))
+    } else {
+        None
+    };
+    let cleanup = if let Some((ref_id, cleanup)) = target {
+        if !end_live_seat(
+            ctx,
+            (trail, err),
+            (sid, role, binding),
+            (ref_id.as_deref(), policy),
+        )? {
             return Ok(());
         }
         cleanup
@@ -1387,6 +1410,7 @@ fn execute_followup_wake(
         continuing: prev.is_some_and(|p| p.phase != TurnPhase::Clear),
         options: ctx.options,
     };
+    persist_ctx_route(ctx)?;
     let report = match ctx
         .registry
         .wake(&ctx.trail.engine, ctx.runner_id, &turn, &req)
@@ -1403,7 +1427,6 @@ fn execute_followup_wake(
         }
     };
     ctx.home.clear_runner_failure(&ctx.seat.id)?;
-    persist_ctx_route(ctx)?;
     let woken = normalize_case_ids(&ctx.seat.cases);
     record_on_trail(ctx, &report, &woken)?;
     record.thread.clone_from(&report.runner_ref);
@@ -1422,7 +1445,6 @@ fn record_initial_wake(
     turn_before: u64,
 ) -> Result<(), SeatPassError> {
     ctx.home.clear_runner_failure(&ctx.seat.id)?;
-    persist_ctx_route(ctx)?;
     let woken = normalize_case_ids(&ctx.seat.cases);
     record_on_trail(ctx, report, &woken)?;
     let ref_id = report.runner_ref.clone();
@@ -1501,6 +1523,7 @@ fn wake_initial_seat(
         continuing: false,
         options: ctx.options,
     };
+    persist_ctx_route(ctx)?;
     let report = match ctx
         .registry
         .wake(&ctx.trail.engine, ctx.runner_id, &turn, &req)

@@ -14,7 +14,7 @@ Give each [seat](../learn/03-roles-seats-and-views.md#seat) an isolated [Git wor
 <a id="1-prepare-the-workspace-on-wake"></a><a id="2-let-a-busy-repo-wait"></a><a id="4-remove-it-when-the-seat-is-done"></a>
 ## 1. Prepare the workspace in wake and remove it in end
 
-Read the granted `repos` and `workspaces` paths from `powers.roots` ([Powers](../reference/runners.md#powers)), call [`gitWorkspace`](../reference/git-workspace.md#gitworkspace)'s [`prepare`](../reference/git-workspace.md#prepare) in `wake`, start the agent inside the worktree directory, and call [`remove`](../reference/git-workspace.md#remove) in `end`. Let `WORKSPACE_BUSY` ([`GitWorkspaceError`](../reference/git-workspace.md#gitworkspaceerror)) propagate from `wake` so the host retries on the next pass ([The lock](../reference/git-workspace.md#the-lock)).
+Read the granted `repos` and `workspaces` paths from `powers.roots` ([Powers](../reference/runners.md#powers)), call [`gitWorkspace`](../reference/git-workspace.md#gitworkspace)'s [`prepare`](../reference/git-workspace.md#prepare) in `wake`, start the agent inside the worktree directory, and call [`remove`](../reference/git-workspace.md#remove) in `end`. Guard the agent `end` call on `ref.length > 0` because the host also calls `end` with `ref: ""` when a seat closes after a failed initial `wake` that ran `prepare` before producing a session ref. Let `WORKSPACE_BUSY` ([`GitWorkspaceError`](../reference/git-workspace.md#gitworkspaceerror)) propagate from `wake` so the host retries on the next pass ([The lock](../reference/git-workspace.md#the-lock)).
 
 ```ts
 // fold-start
@@ -51,8 +51,10 @@ export const codeRunner = defineRunner({
     return { ref, state: (JSON.parse(out.stdout) as { readonly state: "working" | "idle" | "ended" }).state };
   },
   end({ seat, ref }, powers) {
-    const out = powers.process({ executable: "agent", args: ["end", ref, seat.seat] });
-    if (out.exitCode !== 0) throw new RunnerError("RUNNER_FAILED", out.stderr.trim());
+    if (ref.length > 0) {
+      const out = powers.process({ executable: "agent", args: ["end", ref, seat.seat] });
+      if (out.exitCode !== 0) throw new RunnerError("RUNNER_FAILED", out.stderr.trim());
+    }
     gitWorkspace(powers, rootsFrom(powers)).remove({ seat: seat.seat, repos: ["app"] });
   },
 });
@@ -131,8 +133,10 @@ export const codeRunner = defineRunner({
     return { ref, state: (JSON.parse(out.stdout) as { readonly state: "working" | "idle" | "ended" }).state };
   },
   end({ seat, ref }, powers) {
-    const out = powers.process({ executable: "agent", args: ["end", ref, seat.seat] });
-    if (out.exitCode !== 0) throw new RunnerError("RUNNER_FAILED", out.stderr.trim());
+    if (ref.length > 0) {
+      const out = powers.process({ executable: "agent", args: ["end", ref, seat.seat] });
+      if (out.exitCode !== 0) throw new RunnerError("RUNNER_FAILED", out.stderr.trim());
+    }
     gitWorkspace(powers, rootsFrom(powers)).remove({ seat: seat.seat, repos: ["app"] });
   },
 });

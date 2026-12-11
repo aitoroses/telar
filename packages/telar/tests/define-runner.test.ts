@@ -499,4 +499,80 @@ describe("defineRunner", () => {
       });
     }
   });
+
+  it("allows empty or omitted ref on runner:end while runner:poll still requires non-empty ref", () => {
+    const ended: string[] = [];
+    const fake = defineRunner({
+      id: "acme/runner/fake/1",
+      options: fakeOptsSchema,
+      wake: () => ({ ref: "r-1", state: "idle" }),
+      poll: ({ ref }) => ({ ref, state: "idle" }),
+      end({ seat, ref }) {
+        ended.push(`${seat.seat}:${ref}`);
+      },
+    });
+    const acme = defineInstallation({
+      name: "acme",
+      capabilities: ["process"],
+      runners: [fake],
+      spec: ({ name }) =>
+        installation({
+          name,
+          roles: [worker],
+          classes: [ops],
+          root: work,
+          protocols: [work],
+          roster: { seating: {}, caps: {}, grants: {} },
+        }),
+    });
+    const seat = {
+      installation: "acme",
+      seat: "s-000001",
+      role: "worker",
+      binding: { kind: "case", case_id: "c-000001" },
+    };
+    expect(
+      acme.call({
+        type: "call",
+        id: "e1",
+        point: "runner:end",
+        args: { runner: "acme/runner/fake/1", seat, ref: "", options: {} },
+      }),
+    ).toEqual({ type: "answer", id: "e1", value: {} });
+    expect(
+      acme.call({
+        type: "call",
+        id: "e2",
+        point: "runner:end",
+        args: { runner: "acme/runner/fake/1", seat, options: {} },
+      }),
+    ).toEqual({ type: "answer", id: "e2", value: {} });
+    expect(
+      acme.call({
+        type: "call",
+        id: "e3",
+        point: "runner:end",
+        args: { runner: "acme/runner/fake/1", seat, ref: 42, options: {} },
+      }),
+    ).toMatchObject({
+      type: "error",
+      id: "e3",
+      code: "INVALID_INPUT",
+      message: "runner:end ref must be a string when given",
+    });
+    expect(
+      acme.call({
+        type: "call",
+        id: "p1",
+        point: "runner:poll",
+        args: { runner: "acme/runner/fake/1", ref: "", options: {} },
+      }),
+    ).toMatchObject({
+      type: "error",
+      id: "p1",
+      code: "INVALID_INPUT",
+      message: "runner:poll requires a non-empty string ref",
+    });
+    expect(ended).toEqual(["s-000001:", "s-000001:"]);
+  });
 });

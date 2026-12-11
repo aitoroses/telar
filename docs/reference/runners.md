@@ -48,7 +48,7 @@ Only `telar host` calls these, once per pass, for each active seat:
 | Seat has new work (digest changed) and no `ref` | `wake` without `ref` | Creates the thread or session from `seat` context and `options`, sends `prompt` |
 | Seat has new work, has a `ref`, and is not `working` | `wake` with `ref` | Tells the same thread or resumes the session |
 | Seat is `working` (or has an active `ref`) | `poll` | Reports `state` (`working` / `idle` / `ended`) and completed `work` |
-| Seat is closed (case ended) or displaced | `end` | Archives or tears down the thread and whatever it set up for `seat`, and clears `ref` |
+| Seat is closed (case ended) or displaced | `end` | Archives or tears down the thread and whatever it set up for `seat`, and clears `ref`. If the initial `wake` failed before producing a `ref`, the host still persists the seat's cleanup route before calling `wake` and invokes `end` with `ref: ""` (skipping `poll`) so seat-owned resources such as workspaces are still cleaned up |
 
 When debts are paid and none is added, the smaller set is not new work if every debt left is a standing debt now (its case is in one of its [protocol's `standing`](spec-core.md#protocol) states), every debt left was also standing when the host last woke the seat with it, and the seat has no unread message. The digest changes, but the host makes no `wake`. A seat woken with one real debt and four standing debts that pays the real debt is not woken for the four left. A debt left that is not standing now or was not standing when the seat was woken with it, a new debt, or an unread message is still new work.
 
