@@ -58,7 +58,8 @@ pub(crate) mod tests {
                 .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
                 .env("XDG_CONFIG_HOME", &self.xdg[0])
                 .env("XDG_DATA_HOME", &self.xdg[1])
-                .env("XDG_STATE_HOME", &self.xdg[2]);
+                .env("XDG_STATE_HOME", &self.xdg[2])
+                .env("XDG_CACHE_HOME", self.xdg[2].with_file_name("xdg-cache"));
             c
         }
 

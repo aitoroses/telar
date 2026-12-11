@@ -6,28 +6,32 @@ use super::config_modules::{
 };
 use super::config_types::check_config_types;
 use super::home::files_for_dir;
-use super::installation::{CONFIG, LoadedImport, plugin_factory, plugin_factory_with_transport};
+use super::installation::{
+    CONFIG, LoadedImport, plugin_factory_with_declaration, plugin_factory_with_transport,
+};
 use super::js_transport::{JsFactory, JsPool, JsTransport, WorldStubs, installation_capabilities};
 use super::observers::validate_observers_with_installation;
 use super::refusal::cli_refusal;
-use super::release::CachePolicy;
+use super::release::{CachePolicy, telar_cache};
 use super::runner_impl::validate_seating_with_installation;
 use super::seam_ids::{admit_installation_actions, admit_installation_upcasters, admit_seam_ids};
 use super::sources::validate_sources_with_installation;
 use core::str;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use telar_core::case::Refusal;
 use telar_core::protocol::{
-    InstallationSpec, Namespace, StoredInstallationSpec, parse_exact_json, sha256_bytes_hex,
+    ExactJson, InstallationSpec, Namespace, StoredInstallationSpec, sha256_bytes_hex, sha256_hex,
 };
 use telar_js::VerifiedModule;
 use telar_powers::process::CallDeadline;
 use telar_scenario::loader::LoadedScenario;
-use telar_scenario::plugin::{DeclaredPlugin, PluginSet, PluginTransport, StdioFrame};
+use telar_scenario::plugin::{
+    DeclaredPlugin, PluginSet, PluginTransport, StdioFrame, decode_wire_frame, encode_wire_frame,
+};
 
 pub(super) enum ConfigFailure {
     Failed(String),
@@ -65,9 +69,13 @@ pub(super) struct HostAdmitted {
 pub(super) fn admit_config_for_host(dir: &Path) -> Result<HostAdmitted, Refusal> {
     let admitted = admitted_config(dir).map_err(check_refusal)?;
     let module = admitted.module.clone();
-    let (plugins, js_pool) =
-        configured_plugins_and_pool(&admitted.source, admitted.module, admitted.transport)
-            .map_err(|err| check_refusal(ConfigFailure::Failed(err)))?;
+    let (plugins, js_pool) = configured_plugins_and_pool(
+        &admitted.source,
+        admitted.module,
+        &admitted.declaration,
+        admitted.transport,
+    )
+    .map_err(|err| check_refusal(ConfigFailure::Failed(err)))?;
     Ok(HostAdmitted {
         config: admitted.config,
         spec: admitted.spec,
@@ -105,13 +113,111 @@ pub(super) struct AdmittedConfig {
     pub(super) config: Value,
     pub(super) source: String,
     pub(super) module: VerifiedModule,
-    pub(super) transport: JsTransport,
+    pub(super) declaration: StdioFrame,
+    pub(super) transport: Option<JsTransport>,
     pub(super) raw_spec: Value,
     pub(super) spec: InstallationSpec,
     pub(super) lock: String,
     loaded_imports: Vec<LoadedImport>,
     local_imports: BTreeMap<String, String>,
     config_hash: String,
+}
+
+impl AdmittedConfig {
+    pub(super) fn take_or_open_transport(&mut self) -> Result<JsTransport, String> {
+        match self.transport.take() {
+            Some(transport) => Ok(transport),
+            None => JsTransport::open(&self.module, CallDeadline::default_call())
+                .map_err(|err| err.to_string()),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedHostAdmit {
+    declare_line: String,
+    raw_spec: Value,
+}
+
+fn host_admit_key(module: &VerifiedModule, config: &Value) -> String {
+    let input = format!(
+        "{}\0{}\0{config}",
+        env!("CARGO_PKG_VERSION"),
+        module.sha256().as_str()
+    );
+    sha256_hex(&input)
+}
+
+fn read_cached_host_admit(key: &str) -> Option<(StdioFrame, Value)> {
+    let (cache, entry) = telar_cache(&["host-admit", key]).ok()?;
+    let raw = cache.read_to_string(&entry).ok()?;
+    let cached: CachedHostAdmit = serde_json::from_str(&raw).ok()?;
+    let declaration = decode_wire_frame(&cached.declare_line).ok()?;
+    Some((declaration, cached.raw_spec))
+}
+
+fn write_cached_host_admit(
+    key: &str,
+    declaration: &StdioFrame,
+    raw_spec: &Value,
+    policy: CachePolicy,
+) {
+    if policy != CachePolicy::ReadWrite {
+        return;
+    }
+    let Ok((cache, entry)) = telar_cache(&["host-admit", key]) else {
+        return;
+    };
+    let Ok(declare_line) = encode_wire_frame(declaration) else {
+        return;
+    };
+    let payload = CachedHostAdmit {
+        declare_line,
+        raw_spec: raw_spec.clone(),
+    };
+    if let Ok(encoded) = serde_json::to_string(&payload) {
+        drop(
+            cache
+                .ensure_root()
+                .and_then(|()| cache.write_new_string(&entry, &encoded)),
+        );
+    }
+}
+
+type AdmittedRuntime = (
+    Namespace,
+    StdioFrame,
+    Option<JsTransport>,
+    Value,
+    InstallationSpec,
+);
+
+fn admit_runtime_with_cache(
+    (source, text, module): (&str, &str, &VerifiedModule),
+    config: &Value,
+    cache: CachePolicy,
+) -> Result<AdmittedRuntime, ConfigFailure> {
+    let key = host_admit_key(module, config);
+    if let Some((declaration, raw_spec)) = read_cached_host_admit(&key)
+        && let Ok(declared) = DeclaredPlugin::installation_namespace(&declaration)
+        && require_named_export(source, text, declared.as_str()).is_ok()
+        && let Ok(spec) = admit_spec(&raw_spec)
+    {
+        return Ok((declared, declaration, None, raw_spec, spec));
+    }
+    let mut transport =
+        JsTransport::open(module, CallDeadline::default_call()).map_err(|err| err.to_string())?;
+    let declaration = transport.declaration().clone();
+    let declared = DeclaredPlugin::installation_namespace(&declaration)
+        .map_err(|err| format!("INSTALLATION_PLUGIN: {source}: {err}"))?;
+    require_named_export(source, text, declared.as_str())?;
+    admit_configuration(&mut transport, config)?;
+    let mut raw_spec = installation_call(&mut transport, "install:spec", config)?;
+    merge_config_slots(config, &mut raw_spec)?;
+    let spec = admit_spec(&raw_spec)?;
+    admit_world(&mut transport, config, &spec).map_err(ConfigFailure::Refused)?;
+    write_cached_host_admit(&key, &declaration, &raw_spec, cache);
+    Ok((declared, declaration, Some(transport), raw_spec, spec))
 }
 
 fn admit_world(
@@ -158,16 +264,8 @@ pub(super) fn admitted_config_with(
     let config = evaluated.config;
     let name = config_name(&config)?;
     let disk_budget_bytes = validate_disk_budget(&config)?;
-    let mut transport =
-        JsTransport::open(&module, CallDeadline::default_call()).map_err(|err| err.to_string())?;
-    let declared = DeclaredPlugin::installation_namespace(transport.declaration())
-        .map_err(|err| format!("INSTALLATION_PLUGIN: {source}: {err}"))?;
-    require_named_export(&source, text, declared.as_str())?;
-    admit_configuration(&mut transport, &config)?;
-    let mut raw_spec = installation_call(&mut transport, "install:spec", &config)?;
-    merge_config_slots(&config, &mut raw_spec)?;
-    let spec = admit_spec(&raw_spec)?;
-    admit_world(&mut transport, &config, &spec).map_err(ConfigFailure::Refused)?;
+    let (declared, declaration, transport, raw_spec, spec) =
+        admit_runtime_with_cache((&source, text, &module), &config, cache)?;
     Ok(AdmittedConfig {
         name,
         disk_budget_bytes,
@@ -175,6 +273,7 @@ pub(super) fn admitted_config_with(
         config,
         source,
         module,
+        declaration,
         transport,
         raw_spec,
         spec,
@@ -267,8 +366,8 @@ pub(super) fn installation_call_with(
 }
 
 pub(super) fn admit_spec(spec: &Value) -> Result<InstallationSpec, String> {
-    let spec = parse_exact_json(&spec.to_string()).map_err(|err| err.to_string())?;
-    StoredInstallationSpec::from_exact(spec)
+    let exact = ExactJson::from_value(spec).map_err(|err| err.to_string())?;
+    StoredInstallationSpec::from_exact(exact)
         .admit()
         .map_err(|problems| {
             problems
@@ -332,11 +431,6 @@ impl ScenarioPlugins {
         &self.pool
     }
 
-    pub(super) fn from_module(source: &str, module: VerifiedModule) -> Result<Self, String> {
-        let (ns, factory) = plugin_factory(source, module)?;
-        Ok(Self::build(ns, factory))
-    }
-
     pub(super) fn from_transport(
         source: &str,
         module: VerifiedModule,
@@ -376,17 +470,20 @@ pub(super) type ConfiguredPlugins = (PluginSet, Arc<JsPool>);
 pub(super) fn configured_plugins_and_pool(
     source: &str,
     module: VerifiedModule,
-    transport: JsTransport,
+    declared: &StdioFrame,
+    transport: Option<JsTransport>,
 ) -> Result<ConfiguredPlugins, String> {
-    let (namespace, factory) = plugin_factory_with_transport(source, module, transport)?;
+    let (namespace, factory) =
+        plugin_factory_with_declaration(source, module, declared, transport)?;
     let pool = factory.pool();
     Ok((plugin_set(namespace, factory), pool))
 }
 
-pub(super) fn configured_plugins_with_transport(
+pub(super) fn configured_plugins_with_declaration(
     source: &str,
     module: VerifiedModule,
-    transport: JsTransport,
+    declared: &StdioFrame,
+    transport: Option<JsTransport>,
 ) -> Result<PluginSet, String> {
-    configured_plugins_and_pool(source, module, transport).map(|(plugins, _)| plugins)
+    configured_plugins_and_pool(source, module, declared, transport).map(|(plugins, _)| plugins)
 }

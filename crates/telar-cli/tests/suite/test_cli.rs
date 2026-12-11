@@ -65,7 +65,11 @@ export function call(frame) {
             .env("PATH", "")
             .env("XDG_CONFIG_HOME", path.join(".xdg-config"))
             .env("XDG_DATA_HOME", path.join(".xdg-data"))
-            .env("XDG_STATE_HOME", path.join(".xdg-state"));
+            .env("XDG_STATE_HOME", path.join(".xdg-state"))
+            .env(
+                "XDG_CACHE_HOME",
+                path.join(".xdg-state").with_file_name("xdg-cache"),
+            );
         cmd
     }
 

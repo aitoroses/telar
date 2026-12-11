@@ -19,7 +19,7 @@ use telar_js::{
 };
 use telar_powers::files::{FilesError, FilesPower};
 use telar_powers::process::CallDeadline;
-use telar_scenario::plugin::DeclaredPlugin;
+use telar_scenario::plugin::{DeclaredPlugin, StdioFrame};
 
 pub(super) const CONFIG: &str = "telar.config.ts";
 pub(super) const LOCK: &str = "telar.lock";
@@ -271,12 +271,25 @@ pub(super) fn plugin_factory_with_transport(
     module: VerifiedModule,
     transport: JsTransport,
 ) -> Result<InstallationPlugin, String> {
+    let declared = transport.declaration().clone();
+    plugin_factory_with_declaration(source, module, &declared, Some(transport))
+}
+
+pub(super) fn plugin_factory_with_declaration(
+    source: &str,
+    module: VerifiedModule,
+    declared: &StdioFrame,
+    first: Option<JsTransport>,
+) -> Result<InstallationPlugin, String> {
     let failed = |err| format!("INSTALLATION_PLUGIN: {source}: {err}");
-    let declared = transport.declaration();
     let namespace = DeclaredPlugin::installation_namespace(declared).map_err(failed)?;
     DeclaredPlugin::from_declare(&namespace, &installation_capabilities(), declared.clone())
         .map_err(failed)?;
-    Ok((namespace, Arc::new(JsFactory::new(module, transport))))
+    let factory = match first {
+        Some(transport) => JsFactory::new(module, transport),
+        None => JsFactory::lazy(module),
+    };
+    Ok((namespace, Arc::new(factory)))
 }
 
 pub(super) struct LoadedImport {

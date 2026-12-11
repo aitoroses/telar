@@ -3,7 +3,7 @@ use super::configuration::{
     ScenarioPlugins, admit_configuration, config_name, installation_call_with,
 };
 use super::installation::{evaluate_locked_config_in, verified_installation_in};
-use super::js_transport::JsTransport;
+use super::js_transport::{HostBridges, JsPool, JsTransport};
 use super::query::{RowMaps, admit_views_for_check, decode_row_maps, parse_view_example};
 use super::read_model::{Now, select_many_installation};
 use super::refusal::cli_refusal;
@@ -93,7 +93,6 @@ pub(super) struct LoadedTests {
     pub(super) tests: Vec<InstallationTest>,
     pub(super) plugins: ScenarioPlugins,
     views: Vec<RunnableView>,
-    transport: JsTransport,
 }
 
 type Selected = Result<Vec<Value>, String>;
@@ -103,17 +102,13 @@ pub(super) struct TestReport {
     pub(super) out: Vec<u8>,
     pub(super) err: Vec<u8>,
     pub(super) code: u8,
-    label: String,
-    selected: Vec<Selected>,
-    view_rows: Vec<Selected>,
-    last_fact_ms: i64,
 }
 
 pub(super) fn cmd_test<O: Write, E: Write>(
     dir: &Path,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    let mut loaded = match load_tests(dir) {
+    let loaded = match load_tests(dir) {
         Ok(loaded) => loaded,
         Err(refusal) => {
             return streams.refused(&refusal);
@@ -121,7 +116,12 @@ pub(super) fn cmd_test<O: Write, E: Write>(
     };
     let spec_cache = SpecAdmissionCache::new();
     let run = |index, test: &InstallationTest| {
-        run_test(index, test, &loaded.plugins, &loaded.views, &spec_cache)
+        run_test(
+            index,
+            test,
+            (&loaded.name, &loaded.plugins, &loaded.views),
+            &spec_cache,
+        )
     };
     let reports = run_in_order(&loaded.tests, default_jobs(), run);
     let mut code = 0;
@@ -129,22 +129,9 @@ pub(super) fn cmd_test<O: Write, E: Write>(
     for (report, test) in reports.iter().zip(&loaded.tests) {
         streams.out.write_all(&report.out)?;
         streams.err.write_all(&report.err)?;
-        let proved = prove_all(
-            &mut loaded.transport,
-            (&loaded.name, &loaded.views),
-            (report, test),
-            streams,
-        )?;
-        let verified = verify_views_all(
-            &mut loaded.transport,
-            (&loaded.name, &loaded.views),
-            (report, test),
-            streams,
-        )?;
         proofs = proofs.saturating_add(test.proofs.len());
-        let report_code = report.code.max(proved).max(verified);
-        if report_code == 1 || code == 0 {
-            code = code.max(report_code);
+        if report.code == 1 || code == 0 {
+            code = code.max(report.code);
         }
     }
     let verdict = if code == 0 { "TESTED" } else { "FAILED" };
@@ -157,20 +144,21 @@ pub(super) fn cmd_test<O: Write, E: Write>(
     Ok(ExitCode::from(code))
 }
 
+type ProofBatch<'a> = (&'a str, &'a InstallationTest, &'a [Selected], i64);
+
 fn prove_all<O: Write, E: Write>(
     transport: &mut JsTransport,
     (inst_name, views): (&str, &[RunnableView]),
-    (report, test): (&TestReport, &InstallationTest),
+    (label, test, selected, last_fact_ms): ProofBatch<'_>,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<u8> {
     let mut code = 0;
-    for (proof, selected) in test.proofs.iter().zip(&report.selected) {
-        let label = &report.label;
+    for (proof, selected) in test.proofs.iter().zip(selected) {
         let name = &proof.view;
         match prove(
             transport,
             (inst_name, views),
-            (proof, selected, report.last_fact_ms),
+            (proof, selected, last_fact_ms),
         ) {
             Ok(()) => writeln!(streams.out, "PROVED {label}: {name}")?,
             Err(detail) => {
@@ -185,22 +173,17 @@ fn prove_all<O: Write, E: Write>(
 fn verify_views_all<O: Write, E: Write>(
     transport: &mut JsTransport,
     (inst_name, views): (&str, &[RunnableView]),
-    (report, test): (&TestReport, &InstallationTest),
+    (label, view_rows, last_fact_ms): (&str, &[Selected], i64),
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<u8> {
-    if test.fails_with.is_some() || report.code != 0 {
-        return Ok(0);
-    }
     let mut code = 0;
-    for (rv, selected) in views.iter().zip(&report.view_rows) {
-        if let Err(detail) =
-            verify_one_view(transport, inst_name, rv, selected, report.last_fact_ms)
-        {
+    for (rv, selected) in views.iter().zip(view_rows) {
+        if let Err(detail) = verify_one_view(transport, inst_name, rv, selected, last_fact_ms) {
             code = 1;
             writeln!(
                 streams.err,
-                "FAILED {}: view {}: {detail}",
-                report.label, rv.meta.name
+                "FAILED {label}: view {}: {detail}",
+                rv.meta.name
             )?;
         }
     }
@@ -351,13 +334,13 @@ pub(super) fn load_tests(dir: &Path) -> Result<LoadedTests, Refusal> {
             "return the installation's scenarios from defineInstallation's test",
         ));
     }
-    let plugins = ScenarioPlugins::from_module(&source, module).map_err(test_refusal)?;
+    let plugins =
+        ScenarioPlugins::from_transport(&source, module, transport).map_err(test_refusal)?;
     Ok(LoadedTests {
         name,
         tests,
         plugins,
         views,
-        transport,
     })
 }
 
@@ -382,6 +365,7 @@ fn load_test_items(
 }
 
 const STREAM_GC_THRESHOLD_BYTES: usize = 24 * 1024 * 1024;
+const STREAM_GC_CHECK_INTERVAL: usize = 16;
 
 fn pull_test_stream(
     transport: &mut JsTransport,
@@ -399,7 +383,9 @@ fn pull_test_stream(
             }
             (false, Some(test)) => {
                 tests.push(test);
-                if transport.memory_usage_bytes() > STREAM_GC_THRESHOLD_BYTES {
+                if tests.len().is_multiple_of(STREAM_GC_CHECK_INTERVAL)
+                    && transport.memory_usage_bytes() > STREAM_GC_THRESHOLD_BYTES
+                {
                     transport.run_gc();
                 }
                 reply = installation_call_with(transport, "install:test", json!({ "next": true }))
@@ -480,13 +466,18 @@ pub(super) fn run_in_order(
 fn run_test(
     index: usize,
     test: &InstallationTest,
-    plugins: &ScenarioPlugins,
-    views: &[RunnableView],
+    (inst_name, plugins, views): (&str, &ScenarioPlugins, &[RunnableView]),
     spec_cache: &SpecAdmissionCache,
 ) -> TestReport {
     let mut report = TestReport::default();
     let display = format!("test {index}");
-    if let Err(error) = play_test(&display, test, (plugins, spec_cache), views, &mut report) {
+    if let Err(error) = play_test(
+        &display,
+        test,
+        (inst_name, plugins, spec_cache),
+        views,
+        &mut report,
+    ) {
         report.code = 1;
         report
             .err
@@ -581,7 +572,7 @@ fn select_test_queries(
 fn play_test(
     display: &str,
     test: &InstallationTest,
-    (plugins, spec_cache): (&ScenarioPlugins, &SpecAdmissionCache),
+    (inst_name, plugins, spec_cache): (&str, &ScenarioPlugins, &SpecAdmissionCache),
     views: &[RunnableView],
     report: &mut TestReport,
 ) -> io::Result<()> {
@@ -607,13 +598,60 @@ fn play_test(
         select_test_queries(store, test, views)
     });
     report.code = report_outcome(display, &loaded.id, outcome, &mut streams)?;
-    report.label = format!("{display} ({})", loaded.id);
-    if let Some((proof_rows, view_rows, last_ms)) = selected {
-        report.selected = proof_rows;
-        report.view_rows = view_rows;
-        report.last_fact_ms = last_ms;
+    if test.fails_with.is_some() || report.code != 0 {
+        return Ok(());
     }
+    let Some((proof_rows, view_rows, last_ms)) = selected else {
+        return Ok(());
+    };
+    if test.proofs.is_empty() && views.is_empty() {
+        return Ok(());
+    }
+    let label = format!("{display} ({})", loaded.id);
+    let extra = prove_and_verify_in_pool(
+        (plugins.pool(), inst_name, views),
+        (&label, test, &proof_rows, &view_rows, last_ms),
+        &mut streams,
+    )?;
+    report.code = report.code.max(extra);
     Ok(())
+}
+
+type ProofInputs<'a> = (
+    &'a str,
+    &'a InstallationTest,
+    &'a [Selected],
+    &'a [Selected],
+    i64,
+);
+
+fn prove_and_verify_in_pool<O: Write, E: Write>(
+    (pool, inst_name, views): (&JsPool, &str, &[RunnableView]),
+    (label, test, proof_rows, view_rows, last_ms): ProofInputs<'_>,
+    streams: &mut Streams<'_, O, E>,
+) -> io::Result<u8> {
+    let mut transport =
+        match pool.acquire_powers(HostBridges::default(), CallDeadline::default_call()) {
+            Ok(transport) => transport,
+            Err(err) => {
+                writeln!(streams.err, "FAILED {label}: {err}")?;
+                return Ok(1);
+            }
+        };
+    let proved = prove_all(
+        &mut transport,
+        (inst_name, views),
+        (label, test, proof_rows, last_ms),
+        streams,
+    )?;
+    let verified = verify_views_all(
+        &mut transport,
+        (inst_name, views),
+        (label, view_rows, last_ms),
+        streams,
+    )?;
+    pool.release(transport);
+    Ok(proved.max(verified))
 }
 
 fn prove(

@@ -1,5 +1,6 @@
 mod lib;
 
+pub use self::lib::canonicalize_exact;
 pub use self::lib::{
     AckDecl, ActionDecl, ActionId, AdmittedRoleAnswerShape, ArgValue, Attempt, Audience,
     AuthorizationTarget, BoundByField, BoundKey, BoundLimit, BoundName, BoundSpec, BriefPiece,
@@ -25,7 +26,7 @@ pub use self::lib::{
     data_map_to_value, is_action_id, is_identifier, is_valid_instance_grant,
     is_valid_instance_name, parse_exact_json, parse_secret_ref, parse_strict_json,
     render_guide_str, sha256_bytes_hex, sha256_hex, spec_schema_value, validate_data_map,
-    validate_json_schema, validate_json_schema_with_patterns, validate_value,
+    validate_json_schema, validate_json_schema_with_patterns, validate_value, value_content_hash,
 };
 pub use self::lib::{RulesHash, RulesSpec};
 pub use self::lib::{verify_bindings, verify_bindings_for_protocols};

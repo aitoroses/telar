@@ -51,7 +51,11 @@ mod tests {
                 .env("PATH", "")
                 .env("XDG_CONFIG_HOME", dir.join(".xdg-config"))
                 .env("XDG_DATA_HOME", dir.join(".xdg-data"))
-                .env("XDG_STATE_HOME", dir.join(".xdg-state"));
+                .env("XDG_STATE_HOME", dir.join(".xdg-state"))
+                .env(
+                    "XDG_CACHE_HOME",
+                    dir.join(".xdg-state").with_file_name("xdg-cache"),
+                );
             cmd
         };
         telar()

@@ -575,7 +575,7 @@ fn matches_object(
     let props = s.get("properties").and_then(ExactJson::as_object);
     let (pnames, addl) = (s.get("propertyNames"), s.get("additionalProperties"));
     map.iter().all(|(k, v)| {
-        let name_ok = pnames.is_none_or(|ns| matches_node(ctx, ns, &ExactJson::String(k.clone())));
+        let name_ok = pnames.is_none_or(|ns| matches_string_node(ctx, ns, k));
         let val_ok = props.and_then(|p| p.get(k)).map_or_else(
             || {
                 !matches!(addl, Some(ExactJson::Bool(false)))
@@ -587,6 +587,47 @@ fn matches_object(
         );
         name_ok && val_ok
     })
+}
+
+fn matches_string_node(ctx: SchemaCtx<'_>, schema: &ExactJson, value: &str) -> bool {
+    let Some(s) = schema.as_object() else {
+        return true;
+    };
+    if let Some(r) = s.get("$ref").and_then(ExactJson::as_str) {
+        return resolve_ref(ctx, r).is_some_and(|(n, t)| matches_string_node(n, t, value));
+    }
+    let ty_ok = match s.get("type") {
+        Some(ExactJson::String(e)) => e == "string",
+        Some(ExactJson::Array(a)) => a
+            .iter()
+            .filter_map(ExactJson::as_str)
+            .any(|e| e == "string"),
+        Some(
+            ExactJson::Null | ExactJson::Bool(_) | ExactJson::Number(_) | ExactJson::Object(_),
+        )
+        | None => true,
+    };
+    if !ty_ok
+        || s.get("const").is_some_and(|c| c.as_str() != Some(value))
+        || s.get("enum")
+            .and_then(ExactJson::as_array)
+            .is_some_and(|a| !a.iter().any(|c| c.as_str() == Some(value)))
+    {
+        return false;
+    }
+    let str_ok = schema_usize(s, "minLength").is_none_or(|m| value.chars().count() >= m)
+        && s.get("pattern")
+            .and_then(ExactJson::as_str)
+            .is_none_or(|p| matches_known_pattern(ctx, p, value));
+    str_ok
+        && s.get("oneOf")
+            .and_then(ExactJson::as_array)
+            .is_none_or(|bs| {
+                bs.iter()
+                    .filter(|b| matches_string_node(ctx, b, value))
+                    .count()
+                    == 1
+            })
 }
 
 fn pick_best_branch(

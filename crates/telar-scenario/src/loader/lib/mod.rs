@@ -17,7 +17,7 @@ use std::sync::{OnceLock, RwLock};
 use telar_core::protocol::{
     ActionId, ExactJson, InstallationSpec, JsonInteger, PatternMatcher, RoleName, SchemaName,
     StoredInstallationSpec, is_identifier, parse_exact_json, spec_schema_value,
-    validate_json_schema_with_patterns,
+    validate_json_schema_with_patterns, value_content_hash,
 };
 use telar_core::world::{HttpMethod, NetworkScheme, TimestampMs};
 use telar_powers::files::FilesPower;
@@ -142,8 +142,69 @@ pub fn load_scenario_from_value_cached(
     raw: &Value,
     cache: &SpecAdmissionCache,
 ) -> Result<LoadedScenario, Vec<ValidationIssue>> {
+    if let Some(obj) = raw.as_object()
+        && let Some(spec_val @ Value::Object(_)) = obj.get("spec")
+    {
+        let key = value_content_hash(spec_val);
+        let cached_spec = cache.get(&key);
+        let shallow = exact_without_inline_spec(obj)?;
+        if let Some(spec) = cached_spec {
+            validate_scenario_shape(&shallow)?;
+            return finish_loaded_scenario(
+                &shallow,
+                Some(spec),
+                (None, ""),
+                Some(cache),
+                Vec::new(),
+            );
+        }
+        let spec_exact = ExactJson::from_value(spec_val)
+            .map_err(|e| err_one(&join_prefix("spec", e.path()), e.detail()))?;
+        validate_scenario_shape(&shallow)?;
+        let mut issues = Vec::new();
+        let spec = admit_spec_exact(spec_exact, "spec", Some((cache, key)), &mut issues);
+        return finish_loaded_scenario(&shallow, spec, (None, ""), Some(cache), issues);
+    }
     let value = ExactJson::from_value(raw).map_err(|e| err_one(e.path(), e.detail()))?;
     load_scenario_exact(&value, None, "", Some(cache))
+}
+
+fn exact_without_inline_spec(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<ExactJson, Vec<ValidationIssue>> {
+    let mut out = BTreeMap::new();
+    for (k, v) in obj {
+        let exact = if k == "spec" {
+            ExactJson::String(String::from("cached.json"))
+        } else {
+            ExactJson::from_value(v).map_err(|e| err_one(&join_prefix(k, e.path()), e.detail()))?
+        };
+        out.insert(k.clone(), exact);
+    }
+    Ok(ExactJson::Object(out))
+}
+
+type CacheEntry<'a> = (&'a SpecAdmissionCache, [u8; 32]);
+
+fn admit_spec_exact(
+    spec_exact: ExactJson,
+    path: &str,
+    cache_entry: Option<CacheEntry<'_>>,
+    issues: &mut Vec<ValidationIssue>,
+) -> Option<InstallationSpec> {
+    let admitted =
+        StoredInstallationSpec::from_exact(spec_exact)
+            .admit()
+            .map_err(|ps| {
+                issues.extend(ps.into_iter().map(|p| {
+                    ValidationIssue::coded(&join(path, &p.path), p.kind.code(), p.message)
+                }));
+            })
+            .ok()?;
+    if let Some((spec_cache, key)) = cache_entry {
+        spec_cache.insert(key, admitted.clone());
+    }
+    Some(admitted)
 }
 
 fn load_scenario_exact(
@@ -170,6 +231,19 @@ fn load_scenario_exact(
     };
     let mut issues = Vec::new();
     let spec = cached_spec.or_else(|| load_spec_field(obj, files, base_dir, cache, &mut issues));
+    finish_loaded_scenario(value, spec, (files, base_dir), cache, issues)
+}
+
+fn finish_loaded_scenario(
+    value: &ExactJson,
+    spec: Option<InstallationSpec>,
+    (files, base_dir): (Option<&FilesPower>, &str),
+    cache: Option<&SpecAdmissionCache>,
+    mut issues: Vec<ValidationIssue>,
+) -> Result<LoadedScenario, Vec<ValidationIssue>> {
+    let Some(obj) = value.as_object() else {
+        return Err(err_one("", "expected scenario JSON object"));
+    };
     let config = load_config_field(obj, files, base_dir, &mut issues);
     let (steps, case_aliases) = obj.get("steps").map_or_else(
         || (Vec::new(), BTreeSet::new()),

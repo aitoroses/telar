@@ -143,7 +143,8 @@ export function call(frame) {{
                 .env("PATH", "")
                 .env("XDG_CONFIG_HOME", &self.xdg_config)
                 .env("XDG_DATA_HOME", &self.xdg_data)
-                .env("XDG_STATE_HOME", &self.xdg_state);
+                .env("XDG_STATE_HOME", &self.xdg_state)
+                .env("XDG_CACHE_HOME", self.xdg_state.with_file_name("xdg-cache"));
             cmd
         }
 
@@ -160,6 +161,7 @@ export function call(frame) {{
                 .env("XDG_CONFIG_HOME", &self.xdg_config)
                 .env("XDG_DATA_HOME", &self.xdg_data)
                 .env("XDG_STATE_HOME", &self.xdg_state)
+                .env("XDG_CACHE_HOME", self.xdg_state.with_file_name("xdg-cache"))
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -179,6 +181,7 @@ export function call(frame) {{
                 .env("XDG_CONFIG_HOME", &self.xdg_config)
                 .env("XDG_DATA_HOME", &self.xdg_data)
                 .env("XDG_STATE_HOME", &self.xdg_state)
+                .env("XDG_CACHE_HOME", self.xdg_state.with_file_name("xdg-cache"))
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()

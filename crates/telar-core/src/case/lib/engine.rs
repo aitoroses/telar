@@ -24,7 +24,7 @@ use super::queries::{
     compute_case_debts, compute_message_moves, compute_open_receipts, compute_seat_debts,
     compute_spent_steps, compute_table_seat_view,
 };
-use super::replay::{ReplayedWorld, replay_entries_with, replay_from_store_with};
+use super::replay::{ReplayedWorld, replay_entries_with, replay_from_store_with_specs};
 use super::rule_version::RuleVersion;
 use super::table_apply::awaited_checks_for_record;
 use super::wait_withdraw::{ActiveWait, run_record_wait, run_withdraw_case};
@@ -283,7 +283,13 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     pub fn replay_store(&self, store: &dyn TrailStore) -> Result<ReplayedWorld, ReplayError> {
-        replay_from_store_with(store, &self.validators, &mut **self.evaluators.borrow_mut())
+        let known: Vec<CasesSpec> = self.reducer.artifacts().values().cloned().collect();
+        replay_from_store_with_specs(
+            store,
+            &self.validators,
+            &mut **self.evaluators.borrow_mut(),
+            &known,
+        )
     }
 
     pub(super) fn with_selector<R>(

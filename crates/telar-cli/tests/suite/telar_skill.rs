@@ -60,6 +60,7 @@ mod tests {
                 .env("XDG_CONFIG_HOME", home.root.join("xdg-config"))
                 .env("XDG_DATA_HOME", home.root.join("xdg-data"))
                 .env("XDG_STATE_HOME", home.root.join("xdg-state"))
+                .env("XDG_CACHE_HOME", home.root.join("xdg-cache"))
                 .env("CASE", READING_1)
                 .env("MESSAGE", BRIEF_1);
             if let Some(seat) = seat {

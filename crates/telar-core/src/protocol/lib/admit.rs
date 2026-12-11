@@ -1,10 +1,15 @@
 use super::admit_wire::{RawSpec, convert_raw_spec};
 use super::ids::{CasesHash, RosterHash, SpecHash};
-use super::jcs::{ExactJson, canonicalize_json, parse_exact_json, sha256_hex};
+use super::jcs::{
+    ExactJson, canonicalize_exact, canonicalize_exact_object_excluding, parse_exact_json,
+    sha256_hex,
+};
 use super::json_schema::validate_json_schema;
 use super::rules::RulesSpec;
 use super::spec::{CasesSpec, InstallationSpec, SpecProblem, SpecProblemKind, SpecVersion};
-use serde_json::{Map, Value};
+use serde::Deserialize as _;
+use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -96,7 +101,7 @@ pub(super) fn admit_installation_exact(
     let (checked_exact, checked_value) = if admit == Admit::PinnedArtifact {
         (strip_legacy_exact(exact), strip_legacy_value(value))
     } else {
-        (exact.clone(), value.clone())
+        (Cow::Borrowed(exact), Cow::Borrowed(value))
     };
     let shape_errs = validate_json_schema(schema, &[], &checked_exact);
     if !shape_errs.is_empty() {
@@ -105,13 +110,13 @@ pub(super) fn admit_installation_exact(
             .map(|e| SpecProblem::new(&e.path, e.message, SpecProblemKind::SchemaViolation))
             .collect());
     }
-    let raw: RawSpec =
-        serde_json::from_value(checked_value).map_err(|err| decode_err(err.to_string()))?;
-    let Some(root_obj) = value.as_object() else {
+    let raw =
+        RawSpec::deserialize(checked_value.as_ref()).map_err(|err| decode_err(err.to_string()))?;
+    let Some(root_obj) = exact.as_object() else {
         return Err(decode_err(String::from("expected spec object")));
     };
     let (canon_cases, cases_hash, canon_roster, roster_hash, spec) =
-        compute_hashes(root_obj, value)?;
+        compute_hashes(root_obj, exact)?;
     let hashes = (
         canon_cases,
         cases_hash.clone(),
@@ -136,28 +141,28 @@ pub(super) fn admit_installation_exact(
     Ok(InstallationSpec::new(ver, (cases, roster, rules)))
 }
 
-fn strip_legacy_exact(exact: &ExactJson) -> ExactJson {
+fn strip_legacy_exact(exact: &ExactJson) -> Cow<'_, ExactJson> {
     let Some(obj) = exact.as_object() else {
-        return exact.clone();
+        return Cow::Borrowed(exact);
     };
     if !obj.contains_key("governedBy") {
-        return exact.clone();
+        return Cow::Borrowed(exact);
     }
     let mut cleaned = obj.clone();
     cleaned.remove("governedBy");
-    ExactJson::Object(cleaned)
+    Cow::Owned(ExactJson::Object(cleaned))
 }
 
-fn strip_legacy_value(value: &Value) -> Value {
+fn strip_legacy_value(value: &Value) -> Cow<'_, Value> {
     let Some(obj) = value.as_object() else {
-        return value.clone();
+        return Cow::Borrowed(value);
     };
     if !obj.contains_key("governedBy") {
-        return value.clone();
+        return Cow::Borrowed(value);
     }
     let mut cleaned = obj.clone();
     cleaned.remove("governedBy");
-    Value::Object(cleaned)
+    Cow::Owned(Value::Object(cleaned))
 }
 
 fn admit_rules(exact: &ExactJson) -> Result<RulesSpec, Vec<SpecProblem>> {
@@ -177,31 +182,32 @@ fn admit_rules(exact: &ExactJson) -> Result<RulesSpec, Vec<SpecProblem>> {
 type HashBundle = (String, CasesHash, String, RosterHash, SpecHash);
 type CanonRes<T> = Result<(String, T), Vec<SpecProblem>>;
 
-fn canon_hash<T, E: ToString>(
-    val: &Value,
+fn canon_hash_str<T, E: ToString>(
+    canon: String,
     wrap: impl FnOnce(String) -> Result<T, E>,
 ) -> CanonRes<T> {
-    let canon = canonicalize_json(val).map_err(|e| json_err(e.to_string()))?;
     let hash = wrap(sha256_hex(&canon)).map_err(|e| json_err(e.to_string()))?;
     Ok((canon, hash))
 }
 
 fn compute_hashes(
-    root_obj: &Map<String, Value>,
-    full: &Value,
+    root_obj: &BTreeMap<String, ExactJson>,
+    full: &ExactJson,
 ) -> Result<HashBundle, Vec<SpecProblem>> {
-    let mut cases_map = root_obj.clone();
-    cases_map.remove("rules");
-    let roster_val = cases_map.remove("roster").ok_or_else(|| {
+    let roster_val = root_obj.get("roster").ok_or_else(|| {
         vec![SpecProblem::new(
             "roster",
             "missing roster",
             SpecProblemKind::SchemaViolation,
         )]
     })?;
-    let (canon_cases, cases_hash) = canon_hash(&Value::Object(cases_map), CasesHash::new)?;
-    let (canon_roster, roster_hash) = canon_hash(&roster_val, RosterHash::new)?;
-    let (_, spec_hash) = canon_hash(full, SpecHash::new)?;
+    let cases_canon = canonicalize_exact_object_excluding(root_obj, &["rules", "roster"])
+        .map_err(|e| json_err(e.to_string()))?;
+    let (canon_cases, cases_hash) = canon_hash_str(cases_canon, CasesHash::new)?;
+    let roster_canon = canonicalize_exact(roster_val).map_err(|e| json_err(e.to_string()))?;
+    let (canon_roster, roster_hash) = canon_hash_str(roster_canon, RosterHash::new)?;
+    let full_canon = canonicalize_exact(full).map_err(|e| json_err(e.to_string()))?;
+    let (_, spec_hash) = canon_hash_str(full_canon, SpecHash::new)?;
     Ok((
         canon_cases,
         cases_hash,

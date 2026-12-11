@@ -303,7 +303,8 @@ sys.exit(p.wait())
             .env("TERM", "xterm")
             .env("XDG_CONFIG_HOME", home.root.join("xdg-config"))
             .env("XDG_DATA_HOME", home.root.join("xdg-data"))
-            .env("XDG_STATE_HOME", home.root.join("xdg-state"));
+            .env("XDG_STATE_HOME", home.root.join("xdg-state"))
+            .env("XDG_CACHE_HOME", home.root.join("xdg-cache"));
         let out = cmd.output().unwrap();
         assert!(out.status.success(), "{out:?}");
         String::from_utf8(out.stdout).unwrap().replace('\r', "")
@@ -318,6 +319,7 @@ sys.exit(p.wait())
             .env("XDG_CONFIG_HOME", home.root.join("xdg-config"))
             .env("XDG_DATA_HOME", home.root.join("xdg-data"))
             .env("XDG_STATE_HOME", home.root.join("xdg-state"))
+            .env("XDG_CACHE_HOME", home.root.join("xdg-cache"))
             .output()
             .unwrap();
         assert!(

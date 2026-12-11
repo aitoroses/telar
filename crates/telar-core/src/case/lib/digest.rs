@@ -1,11 +1,11 @@
 use super::effects::PendingEffect;
 use crate::protocol::{
     CanonicalError, CaseId, DataMap, ExactJson, ManagedFieldSource, ProtocolSpec, RecordMode,
-    canonicalize_json, sha256_hex,
+    canonicalize_exact, sha256_hex,
 };
 
 pub(super) fn digest_of(source: &ExactJson) -> Result<ExactJson, CanonicalError> {
-    canonicalize_json(&source.to_value()).map(|jcs| ExactJson::String(sha256_hex(&jcs)))
+    canonicalize_exact(source).map(|jcs| ExactJson::String(sha256_hex(&jcs)))
 }
 
 pub(super) fn digest_fields(proto: &ProtocolSpec) -> impl Iterator<Item = (&str, &str)> {

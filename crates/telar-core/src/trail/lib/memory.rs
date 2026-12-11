@@ -11,7 +11,7 @@ use std::sync::Arc;
 pub struct MemoryTrailStore {
     artifacts: Arc<BTreeMap<String, StoredSpecArtifact>>,
     rules: Arc<BTreeMap<String, StoredRulesArtifact>>,
-    entries: Vec<StoredEntry>,
+    entries: Arc<[StoredEntry]>,
 }
 
 impl MemoryTrailStore {
@@ -29,7 +29,7 @@ impl MemoryTrailStore {
         Self {
             artifacts: Arc::new(artifacts),
             rules: Arc::new(BTreeMap::new()),
-            entries,
+            entries: Arc::from(entries),
         }
     }
 
@@ -124,12 +124,15 @@ impl TrailStore for MemoryTrailStore {
             stored.push(row);
             seqs.push(seq);
         }
-        self.entries.extend(stored);
+        let mut next = Vec::with_capacity(self.entries.len().saturating_add(stored.len()));
+        next.extend_from_slice(&self.entries);
+        next.extend(stored);
+        self.entries = Arc::from(next);
         Ok(seqs)
     }
 
     fn read_all(&self) -> Result<Vec<StoredEntry>, StoreError> {
-        Ok(self.entries.clone())
+        Ok(self.entries.to_vec())
     }
 
     fn read_since(&self, after: Seq) -> Result<Vec<StoredEntry>, StoreError> {

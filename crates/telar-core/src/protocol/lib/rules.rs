@@ -1,5 +1,5 @@
 use super::ids::RulesHash;
-use super::jcs::{CanonicalError, ExactJson, canonicalize_json, parse_exact_json};
+use super::jcs::{CanonicalError, ExactJson, canonicalize_exact, parse_exact_json};
 use super::schema::DataMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,7 +22,11 @@ impl Default for RulesSpec {
 
 impl RulesSpec {
     pub fn from_data(data: DataMap) -> Result<Self, CanonicalError> {
-        let canonical_json = canonicalize_json(&ExactJson::Object(data.clone()).to_value())?;
+        let exact = ExactJson::Object(data);
+        let canonical_json = canonicalize_exact(&exact)?;
+        let ExactJson::Object(data) = exact else {
+            return Ok(Self::default());
+        };
         Ok(Self {
             data,
             hash: RulesHash::of_canonical(&canonical_json),

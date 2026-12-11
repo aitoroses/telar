@@ -50,7 +50,8 @@ mod tests {
                 .env("PATH", "/usr/bin:/bin")
                 .env("XDG_CONFIG_HOME", &self.xdg_config)
                 .env("XDG_DATA_HOME", &self.xdg_data)
-                .env("XDG_STATE_HOME", &self.xdg_state);
+                .env("XDG_STATE_HOME", &self.xdg_state)
+                .env("XDG_CACHE_HOME", self.xdg_state.with_file_name("xdg-cache"));
             cmd
         }
     }

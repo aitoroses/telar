@@ -277,8 +277,7 @@ pub(super) fn compute_case_debts(
     let Some(rec) = table.cases.get(case_id) else {
         return Vec::new();
     };
-    let mut debts = compute_state_debts(artifacts, table, rec, viewer, seams);
-    debts.retain(|d| listing == Listing::Answerable || d.listing == Listing::Owed);
+    let mut debts = compute_state_debts(artifacts, table, rec, (viewer, listing), seams);
     debts.extend(compute_ack_debts(
         artifacts,
         rec,
@@ -328,11 +327,50 @@ fn compute_ack_debts(
     debts.flatten().map(|(_, debt)| debt).collect()
 }
 
+type DebtTables<'a> = (
+    &'a BTreeMap<CasesHash, CasesSpec>,
+    &'a CasesSpec,
+    &'a CaseTable,
+);
+type DebtChoice<'a> = (Option<EligibleSeat<'a>>, Listing, Option<&'a str>);
+
+fn debt_variant_moves(
+    (artifacts, spec, table): DebtTables<'_>,
+    (rec, debt): (&CaseRecord, &OpenDebt),
+    (viewer, listing, variant): DebtChoice<'_>,
+    seams: Seams<'_>,
+) -> bool {
+    if listing == Listing::Owed && step_is_optional(spec, rec, debt, variant) {
+        return false;
+    }
+    let candidate = Candidate::Answer {
+        variant: variant.map(str::to_owned),
+    };
+    let admitted = if let Some(seat) = viewer {
+        admit_seated(
+            (artifacts, spec, table),
+            (&rec.snapshot.id, seat.id()),
+            &candidate,
+            seams,
+        )
+    } else {
+        let labels = role_labels(spec, rec, (debt.role(), variant));
+        admit_unseated(
+            (artifacts, spec, table),
+            rec,
+            (debt.role(), labels),
+            &candidate,
+            seams,
+        )
+    };
+    admitted.is_ok_and(|a| a.moves())
+}
+
 fn compute_state_debts(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
     rec: &CaseRecord,
-    viewer: Option<EligibleSeat<'_>>,
+    (viewer, listing): (Option<EligibleSeat<'_>>, Listing),
     (validators, evaluators): Seams<'_>,
 ) -> Vec<OpenDebt> {
     let Some(spec) = artifacts.get(&rec.snapshot.spec_version) else {
@@ -346,38 +384,35 @@ fn compute_state_debts(
         if viewer.is_some_and(|seat| seat.role() != debt.role()) {
             continue;
         }
-        let mut admits = |variant: Option<&str>| {
-            let candidate = Candidate::Answer {
-                variant: variant.map(str::to_owned),
-            };
-            let seams: Seams<'_> = (validators, &mut *evaluators);
-            let admitted = if let Some(seat) = viewer {
-                let ids = (&rec.snapshot.id, seat.id());
-                admit_seated((artifacts, spec, table), ids, &candidate, seams)
-            } else {
-                let labels = role_labels(spec, rec, (debt.role(), variant));
-                let role = (debt.role(), labels);
-                admit_unseated((artifacts, spec, table), rec, role, &candidate, seams)
-            };
-            admitted.is_ok_and(|a| a.moves())
-        };
         let kept: Vec<Option<&str>> = candidates(debt.variants.as_deref())
             .into_iter()
-            .filter(|v| admits(*v))
+            .filter(|v| {
+                debt_variant_moves(
+                    (artifacts, spec, table),
+                    (rec, &debt),
+                    (viewer, listing, *v),
+                    (validators, &mut *evaluators),
+                )
+            })
             .collect();
-        let (optional, required): (Vec<_>, Vec<_>) =
-            (kept.into_iter()).partition(|v| step_is_optional(spec, rec, &debt, *v));
+        let (optional, required): (Vec<_>, Vec<_>) = if listing == Listing::Owed {
+            (Vec::new(), kept)
+        } else {
+            (kept.into_iter()).partition(|v| step_is_optional(spec, rec, &debt, *v))
+        };
         if !required.is_empty() {
             let seams: Seams<'_> = (validators, &mut *evaluators);
             debt.waiting = case_waits_on(spec, (artifacts, table), rec, &debt.role, seams);
             push_grouped_debts(&mut out, spec, rec, &debt, &required);
         }
-        let optional_debt = OpenDebt {
-            listing: Listing::Answerable,
-            waiting: false,
-            ..debt.clone()
-        };
-        push_grouped_debts(&mut out, spec, rec, &optional_debt, &optional);
+        if !optional.is_empty() {
+            let opt = OpenDebt {
+                listing: Listing::Answerable,
+                waiting: false,
+                ..debt.clone()
+            };
+            push_grouped_debts(&mut out, spec, rec, &opt, &optional);
+        }
     }
     out
 }
