@@ -8,32 +8,48 @@ note: |
   Ideal: deterministic tests with no wall-clock sleeps
 files:
   - crates/**/tests/**/*.rs
+  - crates/**/tests.rs
+  - crates/**/*_test.rs
+  - crates/**/*_tests.rs
 rule:
-  any:
-    - all:
-        - kind: call_expression
-        - has:
-            field: function
-            any:
-              - all:
-                  - kind: scoped_identifier
-                  - regex: (^|::)thread::(sleep|park_timeout)$
-              - all:
-                  - kind: identifier
-                  - regex: ^(sleep|park_timeout)$
-    - all:
-        - kind: identifier
-        - regex: ^(sleep|park_timeout)$
+  all:
+    - any:
         - inside:
-            kind: token_tree
-            inside:
-              stopBy: end
-              kind: macro_invocation
-        - not:
-            follows:
-              regex: ^\.$
-        - precedes:
-            kind: token_tree
+            stopBy: end
+            kind: function_item
+            not:
+              inside:
+                stopBy: end
+                kind: function_item
+            pattern: $ENCLOSING
+        - inside:
+            stopBy: end
+            kind: source_file
+    - any:
+        - all:
+            - kind: call_expression
+            - has:
+                field: function
+                any:
+                  - all:
+                      - kind: scoped_identifier
+                      - regex: (^|::)thread::(sleep|park_timeout)$
+                  - all:
+                      - kind: identifier
+                      - regex: ^(sleep|park_timeout)$
+        - all:
+            - kind: identifier
+            - regex: ^(sleep|park_timeout)$
+            - inside:
+                kind: token_tree
+                inside:
+                  stopBy: end
+                  kind: macro_invocation
+            - not:
+                follows:
+                  regex: ^\.$
+            - precedes:
+                kind: token_tree
 ---
 id: no-wall-clock-tests-rust-unit-sleep
 language: rust
@@ -47,19 +63,25 @@ files:
   - crates/**/src/**/*.rs
 ignores:
   - crates/telar-scratch/src/lib.rs
+  - crates/**/tests.rs
+  - crates/**/tests/**/*.rs
+  - crates/**/*_test.rs
+  - crates/**/*_tests.rs
 rule:
   all:
+    - matches: in-rust-unit-test
     - any:
-        - matches: in-test
         - inside:
             stopBy: end
             kind: function_item
-            follows:
-              stopBy:
-                not:
-                  kind: attribute_item
-              kind: attribute_item
-              regex: (cfg\(test\)|^#\[test\]$)
+            not:
+              inside:
+                stopBy: end
+                kind: function_item
+            pattern: $ENCLOSING
+        - inside:
+            stopBy: end
+            kind: source_file
     - any:
         - all:
             - kind: call_expression
@@ -96,48 +118,64 @@ note: |
   Ideal: deterministic work-count or fake-clock assertions instead of wall-clock durations
 files:
   - crates/**/tests/**/*.rs
+  - crates/**/tests.rs
+  - crates/**/*_test.rs
+  - crates/**/*_tests.rs
 rule:
-  any:
-    - all:
-        - kind: call_expression
-        - has:
-            field: function
-            any:
-              - all:
-                  - kind: scoped_identifier
-                  - regex: (^|::)Instant::now$
-              - all:
-                  - kind: field_expression
-                  - has:
-                      field: field
-                      regex: ^elapsed$
-    - all:
-        - kind: identifier
-        - regex: ^elapsed$
+  all:
+    - any:
         - inside:
-            kind: token_tree
-            inside:
-              stopBy: end
-              kind: macro_invocation
-        - follows:
-            regex: ^\.$
-        - precedes:
-            kind: token_tree
-    - all:
-        - kind: identifier
-        - regex: ^now$
+            stopBy: end
+            kind: function_item
+            not:
+              inside:
+                stopBy: end
+                kind: function_item
+            pattern: $ENCLOSING
         - inside:
-            kind: token_tree
-            inside:
-              stopBy: end
-              kind: macro_invocation
-        - follows:
-            regex: ^::$
-            follows:
-              kind: identifier
-              regex: ^Instant$
-        - precedes:
-            kind: token_tree
+            stopBy: end
+            kind: source_file
+    - any:
+        - all:
+            - kind: call_expression
+            - has:
+                field: function
+                any:
+                  - all:
+                      - kind: scoped_identifier
+                      - regex: (^|::)Instant::now$
+                  - all:
+                      - kind: field_expression
+                      - has:
+                          field: field
+                          regex: ^elapsed$
+        - all:
+            - kind: identifier
+            - regex: ^elapsed$
+            - inside:
+                kind: token_tree
+                inside:
+                  stopBy: end
+                  kind: macro_invocation
+            - follows:
+                regex: ^\.$
+            - precedes:
+                kind: token_tree
+        - all:
+            - kind: identifier
+            - regex: ^now$
+            - inside:
+                kind: token_tree
+                inside:
+                  stopBy: end
+                  kind: macro_invocation
+            - follows:
+                regex: ^::$
+                follows:
+                  kind: identifier
+                  regex: ^Instant$
+            - precedes:
+                kind: token_tree
 ---
 id: no-wall-clock-tests-rust-unit-elapsed
 language: rust
@@ -151,19 +189,25 @@ files:
   - crates/**/src/**/*.rs
 ignores:
   - crates/telar-scratch/src/lib.rs
+  - crates/**/tests.rs
+  - crates/**/tests/**/*.rs
+  - crates/**/*_test.rs
+  - crates/**/*_tests.rs
 rule:
   all:
+    - matches: in-rust-unit-test
     - any:
-        - matches: in-test
         - inside:
             stopBy: end
             kind: function_item
-            follows:
-              stopBy:
-                not:
-                  kind: attribute_item
-              kind: attribute_item
-              regex: (cfg\(test\)|^#\[test\]$)
+            not:
+              inside:
+                stopBy: end
+                kind: function_item
+            pattern: $ENCLOSING
+        - inside:
+            stopBy: end
+            kind: source_file
     - any:
         - all:
             - kind: call_expression
@@ -216,30 +260,46 @@ note: |
   Ideal: all test timestamps come from telar_core::world::ManualClock
 files:
   - crates/**/tests/**/*.rs
+  - crates/**/tests.rs
+  - crates/**/*_test.rs
+  - crates/**/*_tests.rs
 rule:
-  any:
-    - all:
-        - kind: call_expression
-        - has:
-            field: function
-            all:
-              - kind: scoped_identifier
-              - regex: (^|::)SystemTime::now$
-    - all:
-        - kind: identifier
-        - regex: ^now$
+  all:
+    - any:
         - inside:
-            kind: token_tree
-            inside:
-              stopBy: end
-              kind: macro_invocation
-        - follows:
-            regex: ^::$
-            follows:
-              kind: identifier
-              regex: ^SystemTime$
-        - precedes:
-            kind: token_tree
+            stopBy: end
+            kind: function_item
+            not:
+              inside:
+                stopBy: end
+                kind: function_item
+            pattern: $ENCLOSING
+        - inside:
+            stopBy: end
+            kind: source_file
+    - any:
+        - all:
+            - kind: call_expression
+            - has:
+                field: function
+                all:
+                  - kind: scoped_identifier
+                  - regex: (^|::)SystemTime::now$
+        - all:
+            - kind: identifier
+            - regex: ^now$
+            - inside:
+                kind: token_tree
+                inside:
+                  stopBy: end
+                  kind: macro_invocation
+            - follows:
+                regex: ^::$
+                follows:
+                  kind: identifier
+                  regex: ^SystemTime$
+            - precedes:
+                kind: token_tree
 ---
 id: no-wall-clock-tests-rust-unit-system-time
 language: rust
@@ -253,19 +313,25 @@ files:
   - crates/**/src/**/*.rs
 ignores:
   - crates/telar-scratch/src/lib.rs
+  - crates/**/tests.rs
+  - crates/**/tests/**/*.rs
+  - crates/**/*_test.rs
+  - crates/**/*_tests.rs
 rule:
   all:
+    - matches: in-rust-unit-test
     - any:
-        - matches: in-test
         - inside:
             stopBy: end
             kind: function_item
-            follows:
-              stopBy:
-                not:
-                  kind: attribute_item
-              kind: attribute_item
-              regex: (cfg\(test\)|^#\[test\]$)
+            not:
+              inside:
+                stopBy: end
+                kind: function_item
+            pattern: $ENCLOSING
+        - inside:
+            stopBy: end
+            kind: source_file
     - any:
         - all:
             - kind: call_expression
@@ -300,28 +366,44 @@ note: |
   Ideal: event-driven WatchSource or blocking in-process synchronization instead of recv_timeout
 files:
   - crates/**/tests/**/*.rs
+  - crates/**/tests.rs
+  - crates/**/*_test.rs
+  - crates/**/*_tests.rs
 rule:
-  any:
-    - all:
-        - kind: call_expression
-        - has:
-            field: function
-            kind: field_expression
-            has:
-              field: field
-              regex: ^(recv_timeout|recv_deadline)$
-    - all:
-        - kind: identifier
-        - regex: ^(recv_timeout|recv_deadline)$
+  all:
+    - any:
         - inside:
-            kind: token_tree
-            inside:
-              stopBy: end
-              kind: macro_invocation
-        - follows:
-            regex: ^\.$
-        - precedes:
-            kind: token_tree
+            stopBy: end
+            kind: function_item
+            not:
+              inside:
+                stopBy: end
+                kind: function_item
+            pattern: $ENCLOSING
+        - inside:
+            stopBy: end
+            kind: source_file
+    - any:
+        - all:
+            - kind: call_expression
+            - has:
+                field: function
+                kind: field_expression
+                has:
+                  field: field
+                  regex: ^(recv_timeout|recv_deadline)$
+        - all:
+            - kind: identifier
+            - regex: ^(recv_timeout|recv_deadline)$
+            - inside:
+                kind: token_tree
+                inside:
+                  stopBy: end
+                  kind: macro_invocation
+            - follows:
+                regex: ^\.$
+            - precedes:
+                kind: token_tree
 ---
 id: no-wall-clock-tests-rust-unit-recv-timeout
 language: rust
@@ -335,19 +417,25 @@ files:
   - crates/**/src/**/*.rs
 ignores:
   - crates/telar-scratch/src/lib.rs
+  - crates/**/tests.rs
+  - crates/**/tests/**/*.rs
+  - crates/**/*_test.rs
+  - crates/**/*_tests.rs
 rule:
   all:
+    - matches: in-rust-unit-test
     - any:
-        - matches: in-test
         - inside:
             stopBy: end
             kind: function_item
-            follows:
-              stopBy:
-                not:
-                  kind: attribute_item
-              kind: attribute_item
-              regex: (cfg\(test\)|^#\[test\]$)
+            not:
+              inside:
+                stopBy: end
+                kind: function_item
+            pattern: $ENCLOSING
+        - inside:
+            stopBy: end
+            kind: source_file
     - any:
         - all:
             - kind: call_expression
@@ -380,48 +468,64 @@ note: |
   Ideal: explicit ticks or event synchronization without wait_until or wait_interval
 files:
   - crates/**/tests/**/*.rs
+  - crates/**/tests.rs
+  - crates/**/*_test.rs
+  - crates/**/*_tests.rs
 rule:
-  any:
-    - all:
-        - kind: call_expression
-        - has:
-            field: function
-            any:
-              - all:
-                  - any:
-                      - kind: identifier
-                      - kind: scoped_identifier
-                  - regex: (^|::)wait_until$
-              - all:
-                  - kind: field_expression
-                  - has:
-                      field: field
-                      regex: ^wait_interval$
-    - all:
-        - kind: identifier
-        - regex: ^wait_until$
+  all:
+    - any:
         - inside:
-            kind: token_tree
-            inside:
-              stopBy: end
-              kind: macro_invocation
-        - not:
-            follows:
-              regex: ^\.$
-        - precedes:
-            kind: token_tree
-    - all:
-        - kind: identifier
-        - regex: ^wait_interval$
+            stopBy: end
+            kind: function_item
+            not:
+              inside:
+                stopBy: end
+                kind: function_item
+            pattern: $ENCLOSING
         - inside:
-            kind: token_tree
-            inside:
-              stopBy: end
-              kind: macro_invocation
-        - follows:
-            regex: ^\.$
-        - precedes:
-            kind: token_tree
+            stopBy: end
+            kind: source_file
+    - any:
+        - all:
+            - kind: call_expression
+            - has:
+                field: function
+                any:
+                  - all:
+                      - any:
+                          - kind: identifier
+                          - kind: scoped_identifier
+                      - regex: (^|::)wait_until$
+                  - all:
+                      - kind: field_expression
+                      - has:
+                          field: field
+                          regex: ^wait_interval$
+        - all:
+            - kind: identifier
+            - regex: ^wait_until$
+            - inside:
+                kind: token_tree
+                inside:
+                  stopBy: end
+                  kind: macro_invocation
+            - not:
+                follows:
+                  regex: ^\.$
+            - precedes:
+                kind: token_tree
+        - all:
+            - kind: identifier
+            - regex: ^wait_interval$
+            - inside:
+                kind: token_tree
+                inside:
+                  stopBy: end
+                  kind: macro_invocation
+            - follows:
+                regex: ^\.$
+            - precedes:
+                kind: token_tree
 ---
 id: no-wall-clock-tests-rust-unit-wait-until
 language: rust
@@ -435,19 +539,25 @@ files:
   - crates/**/src/**/*.rs
 ignores:
   - crates/telar-scratch/src/lib.rs
+  - crates/**/tests.rs
+  - crates/**/tests/**/*.rs
+  - crates/**/*_test.rs
+  - crates/**/*_tests.rs
 rule:
   all:
+    - matches: in-rust-unit-test
     - any:
-        - matches: in-test
         - inside:
             stopBy: end
             kind: function_item
-            follows:
-              stopBy:
-                not:
-                  kind: attribute_item
-              kind: attribute_item
-              regex: (cfg\(test\)|^#\[test\]$)
+            not:
+              inside:
+                stopBy: end
+                kind: function_item
+            pattern: $ENCLOSING
+        - inside:
+            stopBy: end
+            kind: source_file
     - any:
         - all:
             - kind: call_expression
@@ -493,7 +603,7 @@ rule:
 id: no-wall-clock-tests-ts-timers
 language: typescript
 severity: warning
-message: wall-clock timer (setTimeout / setInterval) in a TypeScript test; use an injectable fake clock or synchronous hooks
+message: wall-clock timer (setTimeout / setInterval / node:timers) in a TypeScript test; use an injectable fake clock or synchronous hooks
 note: |
   Pressure: wall-clock timers make TypeScript tests slow and timing-sensitive.
   Question: can this test inject a fake clock or invoke synchronous hooks directly?
@@ -501,11 +611,49 @@ note: |
 files:
   - packages/telar/tests/**/*.ts
 rule:
-  any:
-    - pattern: setTimeout($$$)
-    - pattern: setInterval($$$)
-    - pattern: globalThis.setTimeout($$$)
-    - pattern: globalThis.setInterval($$$)
+  all:
+    - any:
+        - inside:
+            stopBy: end
+            kind: call_expression
+            has:
+              field: function
+              regex: ^(it|test)(\.(only|skip|concurrent|sequential|todo|fails|each))?$
+            pattern: $ENCLOSING
+        - inside:
+            stopBy: end
+            kind: function_declaration
+            not:
+              inside:
+                stopBy: end
+                kind: function_declaration
+            pattern: $ENCLOSING
+        - inside:
+            stopBy: end
+            kind: program
+    - any:
+        - pattern: setTimeout($$$)
+        - pattern: setInterval($$$)
+        - pattern: $X.setTimeout($$$)
+        - pattern: $X.setInterval($$$)
+        - kind: import_statement
+          has:
+            field: source
+            regex: ^["'](node:)?timers(/promises)?["']$
+        - kind: call_expression
+          all:
+            - has:
+                field: function
+                any:
+                  - kind: import
+                  - all:
+                      - kind: identifier
+                      - regex: ^require$
+            - has:
+                field: arguments
+                has:
+                  kind: string
+                  regex: ^["'](node:)?timers(/promises)?["']$
 ---
 id: no-wall-clock-tests-ts-clock
 language: typescript
@@ -518,10 +666,30 @@ note: |
 files:
   - packages/telar/tests/**/*.ts
 rule:
-  any:
-    - pattern: Date.now()
-    - pattern: globalThis.Date.now()
-    - pattern: new Date()
-    - pattern: new globalThis.Date()
-    - pattern: performance.now()
-    - pattern: globalThis.performance.now()
+  all:
+    - any:
+        - inside:
+            stopBy: end
+            kind: call_expression
+            has:
+              field: function
+              regex: ^(it|test)(\.(only|skip|concurrent|sequential|todo|fails|each))?$
+            pattern: $ENCLOSING
+        - inside:
+            stopBy: end
+            kind: function_declaration
+            not:
+              inside:
+                stopBy: end
+                kind: function_declaration
+            pattern: $ENCLOSING
+        - inside:
+            stopBy: end
+            kind: program
+    - any:
+        - pattern: Date.now()
+        - pattern: globalThis.Date.now()
+        - pattern: new Date()
+        - pattern: new globalThis.Date()
+        - pattern: performance.now()
+        - pattern: globalThis.performance.now()

@@ -17,7 +17,22 @@ trap 'rm -rf "$work"' EXIT
 hits() {
   case $1 in
     cycles) { ast-bro cycles --json crates || [ $? -eq 3 ]; } | jq -r '.cycles[].members[] | "\(.)\t\(.): in an import cycle of its crate (structural, A4). Pressure: these files reach each other through their imports. Question: which type or module would let one of them stop knowing the others? Ideal: docs/structure.md#a4"' ;;
-    *) ast-grep scan --filter "^$1-" --json=stream | jq -r '"\(.ruleId) \(.file) \(.text | gsub("\n"; " "))\t\(.file):\(.range.start.line + 1): \(.message). \(.note | gsub("\n"; " "))"' ;;
+    *) ast-grep scan --filter "^$1-" --json=stream | node -e '
+      const crypto = require("node:crypto");
+      const fs = require("node:fs");
+      for (const line of fs.readFileSync(0, "utf8").split("\n")) {
+        if (!line) continue;
+        const m = JSON.parse(line);
+        const enclosing = m.metaVariables?.single?.ENCLOSING?.text ?? "";
+        const lines = m.lines ?? "";
+        const digest = crypto.createHash("sha256").update(`${enclosing}\n---\n${lines}`).digest("hex").slice(0, 16);
+        const text = (m.text ?? "").replace(/\n/g, " ");
+        const note = (m.note ?? "").replace(/\n/g, " ");
+        const key = `${m.ruleId} ${m.file} ${digest} ${text}`;
+        const msg = `${m.file}:${m.range.start.line + 1}: ${m.message}. ${note}`;
+        process.stdout.write(`${key}\t${msg}\n`);
+      }
+    ' ;;
   esac
 }
 names() {

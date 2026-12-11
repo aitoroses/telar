@@ -16,6 +16,7 @@ valid:
 invalid:
   - "#[cfg(test)]\nmod tests { fn t() { thread::sleep(Duration::from_millis(50)); } }"
   - "#[test]\nfn t() { std::thread::sleep(Duration::from_millis(50)); }"
+  - "fn helper() { thread::sleep(Duration::from_millis(50)); }\n#[test]\nfn t() { helper(); }"
 ---
 id: no-wall-clock-tests-rust-elapsed
 valid:
@@ -35,6 +36,7 @@ valid:
 invalid:
   - "#[cfg(test)]\nmod tests { fn t() { let start = Instant::now(); assert!(start.elapsed() < Duration::from_millis(300)); } }"
   - "#[test]\nfn t() { assert!(start.elapsed() < Duration::from_millis(300)); }"
+  - "fn measure() { let start = Instant::now(); assert!(start.elapsed() < Duration::from_millis(300)); }\n#[test]\nfn t() { measure(); }"
 ---
 id: no-wall-clock-tests-rust-system-time
 valid:
@@ -50,6 +52,7 @@ valid:
   - "#[cfg(test)]\nmod tests { fn t() { let _ = ManualClock::new(TimestampMs::new(0)); } }"
 invalid:
   - "#[cfg(test)]\nmod tests { fn t() { let _ = SystemTime::now(); } }"
+  - "fn now_helper() -> SystemTime { SystemTime::now() }\n#[test]\nfn t() { let _ = now_helper(); }"
 ---
 id: no-wall-clock-tests-rust-recv-timeout
 valid:
@@ -68,6 +71,7 @@ valid:
   - "#[cfg(test)]\nmod tests { fn t() { watch_case_with_source(env, &query, source, &mut out, &mut err); } }"
 invalid:
   - "#[cfg(test)]\nmod tests { fn wait_until_expired(rx: Receiver<()>) { let _ = rx.recv_timeout(Duration::from_millis(1)); } }"
+  - "fn wait_helper(rx: &Receiver<()>) { assert!(rx.recv_timeout(std::time::Duration::from_secs(1)).is_ok()); }\n#[test]\nfn t() { let (_tx, rx) = channel(); wait_helper(&rx); }"
 ---
 id: no-wall-clock-tests-rust-wait-until
 valid:
@@ -86,15 +90,23 @@ valid:
 invalid:
   - "#[cfg(test)]\nmod tests { fn t() { wait_until(Duration::from_secs(1), \"ready\", || true).unwrap(); } }"
   - "#[cfg(test)]\nmod tests { fn t(clock: &ClockPower) { clock.wait_interval(Duration::from_millis(10)); } }"
+  - "fn poll() { wait_until(Duration::from_secs(1), \"ready\", || true).unwrap(); }\n#[test]\nfn t() { poll(); }"
 ---
 id: no-wall-clock-tests-ts-timers
 valid:
   - "const clock = createFakeClock(\"2026-01-01T00:00:00.000Z\"); clock.advanceMs(500);"
   - "runHookSync(() => done());"
+  - "import { readFileSync } from \"node:fs\";"
 invalid:
   - "await new Promise((resolve) => setTimeout(resolve, 100));"
   - "const id = setInterval(() => tick(), 50);"
   - "globalThis.setTimeout(() => done(), 10);"
+  - "import { setTimeout as delay } from \"node:timers/promises\";\nawait delay(50);"
+  - "import { setTimeout } from \"node:timers/promises\";"
+  - "import { setInterval as every } from \"timers/promises\";"
+  - "import * as timers from \"node:timers\";"
+  - "const { setTimeout: delay } = await import(\"node:timers/promises\");"
+  - "timers.setTimeout(50);"
 ---
 id: no-wall-clock-tests-ts-clock
 valid:

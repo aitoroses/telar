@@ -303,24 +303,7 @@ libc = "0.2"
             .stdout(contains("in an import cycle of its crate (structural, A4)"));
     }
 
-    #[test]
-    fn a_planted_watch_recv_timeout_in_a_test_fails_rules_sh_and_names_the_helper() {
-        let old_watch_test = "struct WatchPipe { lines: Receiver<Option<String>> }\nimpl WatchPipe {\n    fn next_json(&self) -> String {\n        self.lines.recv_timeout(Duration::from_secs(10)).unwrap().unwrap()\n    }\n}\nfn completion_fast() {\n    let start = Instant::now();\n    assert!(start.elapsed() < Duration::from_millis(300));\n}\n";
-        let prod_clock = "pub fn wait(&self, timeout: Duration) {\n    let _ = self.rx.recv_timeout(timeout);\n}\n";
-        let ts_test = "setTimeout(() => {}, 10);\n";
-        let dir = repository(
-            "wall-clock-test",
-            &[
-                ("crates/demo/src/lib.rs", prod_clock),
-                ("crates/demo/tests/suite/watch.rs", old_watch_test),
-                ("packages/telar/tests/watch.test.ts", ts_test),
-            ],
-            &[
-                "crates/demo/src/lib.rs",
-                "crates/demo/tests/suite/watch.rs",
-                "packages/telar/tests/watch.test.ts",
-            ],
-        );
+    fn install_wall_clock_rules(dir: &Path) {
         let root = Path::new(ROOT);
         for sub in ["scripts", "rules", "utils"] {
             fs::create_dir_all(dir.join(sub)).unwrap();
@@ -330,16 +313,42 @@ libc = "0.2"
             "scripts/rules.sh",
             "rules/no-wall-clock-tests.yml",
             "utils/in-test.yml",
+            "utils/in-rust-unit-test.yml",
         ] {
             fs::copy(root.join(file), dir.join(file)).unwrap();
         }
+    }
+
+    fn rules_sh(dir: &Path, args: &[&str]) -> Assert {
         Command::new("bash")
             .arg(dir.join("scripts/rules.sh"))
-            .arg("check")
-            .current_dir(&dir)
+            .args(args)
+            .current_dir(dir)
             .assert()
+    }
+
+    #[test]
+    fn a_planted_watch_recv_timeout_in_a_test_fails_rules_sh_and_names_the_helper() {
+        let old_watch_test = "struct WatchPipe { lines: Receiver<Option<String>> }\nimpl WatchPipe {\n    fn next_json(&self) -> String {\n        self.lines.recv_timeout(Duration::from_secs(10)).unwrap().unwrap()\n    }\n}\nfn completion_fast() {\n    let start = Instant::now();\n    assert!(start.elapsed() < Duration::from_millis(300));\n}\n";
+        let prod_clock = "pub fn wait(&self, timeout: Duration) {\n    let _ = self.rx.recv_timeout(timeout);\n}\n";
+        let out_of_line_mod = "fn helper_wait(rx: &Receiver<()>) {\n    assert!(rx.recv_timeout(std::time::Duration::from_secs(1)).is_ok());\n}\n#[test]\nfn calls_helper() {\n    let (_tx, rx) = channel();\n    helper_wait(&rx);\n}\n";
+        let ts_test =
+            "import { setTimeout as delay } from \"node:timers/promises\";\nawait delay(50);\n";
+        let files = [
+            ("crates/demo/src/lib.rs", prod_clock),
+            ("crates/demo/src/explore/tests.rs", out_of_line_mod),
+            ("crates/demo/src/explore/unit_checks.rs", out_of_line_mod),
+            ("crates/demo/tests/suite/watch.rs", old_watch_test),
+            ("packages/telar/tests/watch.test.ts", ts_test),
+        ];
+        let tracked = files.map(|(path, _)| path);
+        let dir = repository("wall-clock-test", &files, &tracked);
+        install_wall_clock_rules(&dir);
+        rules_sh(&dir, &["check"])
             .code(1)
             .stdout(contains("crates/demo/src/lib.rs").not())
+            .stdout(contains("crates/demo/src/explore/tests.rs:2:"))
+            .stdout(contains("crates/demo/src/explore/unit_checks.rs:2:"))
             .stdout(contains("crates/demo/tests/suite/watch.rs:4:"))
             .stdout(contains("WatchSource"))
             .stdout(contains("watch_case_with_source"))
@@ -347,5 +356,60 @@ libc = "0.2"
             .stdout(contains("complete_cases_with_stats_in"))
             .stdout(contains("packages/telar/tests/watch.test.ts:1:"))
             .stdout(contains("fake clock"));
+    }
+
+    fn commit_baseline(dir: &Path) {
+        install_wall_clock_rules(dir);
+        rules_sh(dir, &["write"]).success();
+        git(dir, &["add", "."]);
+        git(
+            dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "base",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_touched_grandfathered_offender_loses_its_waiver_while_untouched_passes() {
+        let base_grants = "#[test]\nfn old_wait() {\n    let ready = true;\n    let got = watcher.recv_timeout(Duration::from_secs(5)).unwrap();\n    assert!(ready && got.is_ok());\n}\n#[test]\nfn other_test() {\n    assert_eq!(1, 1);\n}\n";
+        let files = [
+            ("crates/demo/src/lib.rs", "pub fn ok() {}\n"),
+            ("crates/demo/tests/suite/grants.rs", base_grants),
+        ];
+        let dir = repository("wall-clock-touched", &files, &files.map(|(p, _)| p));
+        commit_baseline(&dir);
+        let grants = dir.join("crates/demo/tests/suite/grants.rs");
+        rules_sh(&dir, &["check", "HEAD"]).success();
+        let untouched = base_grants.replace("assert_eq!(1, 1)", "assert_eq!(2, 2)");
+        fs::write(&grants, untouched).unwrap();
+        rules_sh(&dir, &["check", "HEAD"]).success();
+        let line_edit = base_grants.replace(".unwrap()", ".expect(\"expected file event\")");
+        fs::write(&grants, line_edit).unwrap();
+        rules_sh(&dir, &["check", "HEAD"])
+            .code(1)
+            .stdout(contains("crates/demo/tests/suite/grants.rs:4:"))
+            .stdout(contains("WatchSource"));
+        rules_sh(&dir, &["write"]).success();
+        rules_sh(&dir, &["check", "HEAD"])
+            .code(1)
+            .stdout(contains("a list only shrinks"));
+        git(
+            &dir,
+            &["checkout", "--", "rules/no-wall-clock-tests.failures"],
+        );
+        let test_edit = base_grants.replace("let ready = true;", "let ready = !false;");
+        fs::write(&grants, test_edit).unwrap();
+        rules_sh(&dir, &["check", "HEAD"])
+            .code(1)
+            .stdout(contains("crates/demo/tests/suite/grants.rs:4:"))
+            .stdout(contains("WatchSource"));
     }
 }
