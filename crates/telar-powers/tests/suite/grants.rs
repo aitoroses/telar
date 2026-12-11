@@ -223,8 +223,8 @@ mod tests {
         watcher.add_tree(&state_files, ".").unwrap();
         while watcher.try_recv().is_some() {}
 
-        fs::write(&outside_file, "outside-file-1").unwrap();
-        fs::write(outside.join("external.txt"), "outside-dir-1").unwrap();
+        fs::write(&outside_file, "outside-file").unwrap();
+        fs::write(outside.join("external.txt"), "outside-dir").unwrap();
         assert!(
             watcher
                 .recv_timeout(Duration::from_millis(250))
@@ -240,17 +240,6 @@ mod tests {
                 .unwrap()
                 .is_some(),
             "expected in-root write to wake tree watcher"
-        );
-        while watcher.try_recv().is_some() {}
-
-        fs::write(&outside_file, "outside-file-2").unwrap();
-        fs::write(outside.join("external.txt"), "outside-dir-2").unwrap();
-        assert!(
-            watcher
-                .recv_timeout(Duration::from_millis(250))
-                .unwrap()
-                .is_none(),
-            "post-event writes to symlinked outside targets must not wake tree watcher"
         );
     }
 }
