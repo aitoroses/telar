@@ -264,7 +264,15 @@ mod tests {
             bare.stdout
         );
         assert!(!bare.stdout.contains('\u{1b}'));
-        for section in ["your turn", "stuck", "running", "waiting"] {
+        assert!(
+            !bare
+                .stdout
+                .lines()
+                .any(|line| line.starts_with("your turn")),
+            "empty your turn should be hidden:\n{}",
+            bare.stdout
+        );
+        for section in ["stuck", "running", "waiting"] {
             assert!(
                 bare.stdout.lines().any(|line| line.starts_with(section)),
                 "bare telar lacks {section}:\n{}",

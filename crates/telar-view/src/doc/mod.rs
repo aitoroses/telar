@@ -16,7 +16,7 @@ pub use self::status::{
     DiskUsageDoc, StatusActionableDoc, StatusCheckDoc, StatusCheckErrorDoc, StatusDoc,
     StatusErrorDoc, StatusIdleDoc, StatusInstanceDoc, StatusPinnedDoc, StatusRotatedDoc,
     StatusRunnerErrorDoc, StatusSeatKeyErrorDoc, StatusSinceDoc, StatusStuckDoc,
-    StatusUnobservableDoc, StatusWaitingDoc,
+    StatusUnobservableDoc, StatusWaitingDoc, StatusYourTurnDoc,
 };
 pub use self::view::{
     ColumnRole, ScalarColumnRole, ViewArgMeta, ViewCompletes, ViewDoc, ViewMeta, format_view_cmd,

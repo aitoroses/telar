@@ -499,10 +499,10 @@ Discriminated union of all step-need ASTs (`"check-need"`, `"answer-need"`, `"au
 
 ```ts
 import type { DisplaySectionInput, ProtocolDisplay } from "telar/spec";
-type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ProtocolDisplay, { readonly title?: string; readonly fields?: readonly string[]; readonly sections?: readonly DisplaySectionInput[] }> = true;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ProtocolDisplay, { readonly title?: string; readonly prompt?: string; readonly link?: string; readonly fields?: readonly string[]; readonly sections?: readonly DisplaySectionInput[] }> = true;
 ```
 
-Protocol-level display AST stored on [`Protocol`](#protocol)`.display`, declaring an optional `title` template, ordered `fields`, and embedded `sections`. See [Protocol](../learn/01-why-telar.md#protocol), [`telar case`](cli.md#telar-case), and [`telar cases`](cli.md#telar-cases).
+Protocol-level display AST stored on [`Protocol`](#protocol)`.display`, declaring optional `title`, `prompt`, and `link` templates, ordered `fields`, and embedded `sections`. See [Protocol](../learn/01-why-telar.md#protocol), [`telar status`](cli.md#telar-status), [`telar case`](cli.md#telar-case), and [`telar cases`](cli.md#telar-cases).
 
 ### `Protocol`
 

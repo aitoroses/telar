@@ -1,14 +1,14 @@
-use super::lib::{Line, Span, Style, duration, format_bytes};
+use super::lib::{Line, Span, Style, duration, format_bytes, is_http_url};
 use crate::doc::{
     StatusActionableDoc, StatusDoc, StatusIdleDoc, StatusInstanceDoc, StatusSinceDoc,
-    StatusStuckDoc, StatusWaitingDoc,
+    StatusStuckDoc, StatusWaitingDoc, StatusYourTurnDoc,
 };
-use crate::layout::Layout;
+use crate::layout::{Layout, Toggle};
 
 const GROUP_LABEL_WIDTH: usize = 12;
 
 #[must_use]
-pub fn status(doc: &StatusDoc, _layout: &Layout) -> Vec<Line> {
+pub fn status(doc: &StatusDoc, layout: &Layout) -> Vec<Line> {
     let mut lines = Vec::new();
     for (idx, inst) in doc.instances.iter().enumerate() {
         if idx > 0 {
@@ -19,7 +19,9 @@ pub fn status(doc: &StatusDoc, _layout: &Layout) -> Vec<Line> {
     if !doc.instances.is_empty() {
         lines.push(Vec::new());
     }
-    render_actionable_group("your turn", "/yourTurn", &doc.your_turn, &mut lines);
+    if !doc.your_turn.is_empty() {
+        render_your_turn_group(&doc.your_turn, layout, &mut lines);
+    }
     render_stuck_group(&doc.stuck, &mut lines);
     render_actionable_group("running", "/running", &doc.running, &mut lines);
     render_waiting_group(&doc.waiting, &mut lines);
@@ -501,6 +503,44 @@ fn push_case_id_spans(instance: Option<&str>, case: &str, ptr_base: &str, spans:
         Style::Id,
         format!("{ptr_base}/case"),
     ));
+}
+
+fn render_your_turn_group(items: &[StatusYourTurnDoc], layout: &Layout, lines: &mut Vec<Line>) {
+    lines.push(vec![Span::label("your turn")]);
+    for (idx, item) in items.iter().enumerate() {
+        let base = format!("/yourTurn/{idx}");
+        let mut spans = vec![
+            Span::gap(2),
+            sourced(
+                item.question.clone(),
+                Style::Plain,
+                format!("{base}/question"),
+            ),
+        ];
+        if let Some(url) = &item.link {
+            spans.push(Span::gap(2));
+            spans.push(your_turn_link_span(
+                url,
+                item.link_label.as_deref(),
+                &base,
+                layout,
+            ));
+        }
+        lines.push(spans);
+    }
+}
+
+fn your_turn_link_span(url: &str, link_label: Option<&str>, base: &str, layout: &Layout) -> Span {
+    if layout.links == Toggle::On && is_http_url(url) {
+        let (text, field) = link_label.map_or((url, "link"), |label| (label, "linkLabel"));
+        return Span {
+            text: text.to_owned(),
+            style: Style::Id,
+            link: Some(url.to_owned()),
+            source: Some(format!("{base}/{field}")),
+        };
+    }
+    sourced(url.to_owned(), Style::Id, format!("{base}/link"))
 }
 
 fn render_actionable_group(

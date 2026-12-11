@@ -7,7 +7,7 @@ pub struct StatusDoc {
     pub format: &'static str,
     pub multi_instance: bool,
     pub instances: Vec<StatusInstanceDoc>,
-    pub your_turn: Vec<StatusActionableDoc>,
+    pub your_turn: Vec<StatusYourTurnDoc>,
     pub stuck: Vec<StatusStuckDoc>,
     pub running: Vec<StatusActionableDoc>,
     pub waiting: Vec<StatusWaitingDoc>,
@@ -31,8 +31,15 @@ impl StatusDoc {
         "/instances/*/runnerErrors/*/nextRetryAtMs",
         "/instances/*/checks/*/ok",
         "/instances/*/disk/overBudget",
+        "/yourTurn/*/case",
+        "/yourTurn/*/instance",
         "/yourTurn/*/protocol",
+        "/yourTurn/*/state",
+        "/yourTurn/*/title",
+        "/yourTurn/*/linkLabel",
+        "/yourTurn/*/roles/*",
         "/yourTurn/*/sinceMs",
+        "/yourTurn/*/ageMs",
         "/stuck/*/protocol",
         "/stuck/*/sinceMs",
         "/running/*/protocol",
@@ -214,6 +221,25 @@ pub struct StatusCheckDoc {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusYourTurnDoc {
+    pub case: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    pub protocol: String,
+    pub state: String,
+    pub title: String,
+    pub question: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_label: Option<String>,
+    pub roles: Vec<String>,
+    pub since_ms: i64,
+    pub age_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

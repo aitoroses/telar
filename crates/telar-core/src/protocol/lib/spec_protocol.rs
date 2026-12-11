@@ -747,6 +747,8 @@ pub struct DisplaySectionSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplaySpec {
     pub title: Option<GuideTemplate>,
+    pub prompt: Option<GuideTemplate>,
+    pub link: Option<GuideTemplate>,
     pub fields: Vec<FieldName>,
     pub sections: Vec<DisplaySectionSpec>,
 }

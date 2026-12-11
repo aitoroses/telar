@@ -3125,6 +3125,9 @@ mod tests {
                 ago(120_000),
                 StatusCaseKind::YourTurn {
                     roles: vec![String::from("user")],
+                    question: String::from("Approve release for production?"),
+                    link: Some(String::from("https://chat.example/t/release")),
+                    link_label: Some(String::from("Release thread")),
                 },
             ),
             sample_case(
@@ -3268,6 +3271,55 @@ mod tests {
         }
     }
 
+    fn assert_your_turn_rendering(
+        doc: &StatusDoc,
+        rendered: &[Line],
+        text: &str,
+        now: TimestampMs,
+    ) {
+        assert!(
+            text.lines().any(|l| {
+                l == "  Approve release for production?  https://chat.example/t/release"
+            }),
+            "your turn line mismatch:\n{text}"
+        );
+        let your_turn_line = text
+            .lines()
+            .skip_while(|l| *l != "your turn")
+            .nth(1)
+            .unwrap();
+        for forbidden in ["c-000001", "s-0", "f-0", "open", "user", "2m", "brief"] {
+            assert!(
+                !your_turn_line.contains(forbidden),
+                "unexpected {forbidden:?} in {your_turn_line:?}"
+            );
+        }
+        for ptr in ["/yourTurn/0/question", "/yourTurn/0/link"] {
+            let mut mutated = rendered.to_vec();
+            for line in &mut mutated {
+                line.retain(|s| s.source.as_deref() != Some(ptr));
+            }
+            assert!(
+                both_ways_status(doc, &mutated, now)
+                    .unwrap_err()
+                    .starts_with(&format!("(b) {ptr}"))
+            );
+        }
+        let tty_lay = Layout {
+            width: Some(80),
+            color: Toggle::Off,
+            links: Toggle::On,
+            now,
+        };
+        let tty_lines = render::status(doc, &tty_lay);
+        let link_span = tty_lines
+            .iter()
+            .flatten()
+            .find(|s| s.link.as_deref() == Some("https://chat.example/t/release"))
+            .unwrap();
+        assert_eq!(link_span.text, "Release thread");
+    }
+
     #[test]
     fn status_doc_v2_holds_both_ways_and_schema() {
         let now = TimestampMs::new(1_796_800_000_000);
@@ -3302,17 +3354,25 @@ mod tests {
         );
         assert!(!text.contains("[over budget]"), "{text}");
         assert!(text.contains("next: telar case <id>"), "{text}");
+        assert_your_turn_rendering(&doc, &rendered, &text, now);
+        assert_empty_status_doc(&lay, now);
+    }
 
+    fn assert_empty_status_doc(lay: &Layout, now: TimestampMs) {
         let empty = status(&StatusInputs {
             multi_instance: false,
             instances: Vec::new(),
             since: None,
             now,
         });
-        let empty_lines = render::status(&empty, &lay);
+        let empty_lines = render::status(&empty, lay);
         both_ways_status(&empty, &empty_lines, now).unwrap();
         let empty_text = render::plain(&empty_lines);
-        for heading in ["your turn", "stuck", "running", "waiting"] {
+        assert!(
+            !empty_text.contains("your turn"),
+            "empty your turn should be omitted:\n{empty_text}"
+        );
+        for heading in ["stuck", "running", "waiting"] {
             assert!(
                 empty_text
                     .lines()
@@ -4190,6 +4250,9 @@ mod tests {
                 None,
                 StatusCaseKind::YourTurn {
                     roles: vec![String::from("owner")],
+                    question: String::from("Approve parity case?"),
+                    link: Some(String::from("https://chat.example/t/parity")),
+                    link_label: Some(String::from("answer")),
                 },
             ),
             parity_status_input(

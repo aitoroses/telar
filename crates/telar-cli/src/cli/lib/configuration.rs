@@ -100,6 +100,7 @@ pub(super) fn require_named_export(
 
 pub(super) struct AdmittedConfig {
     pub(super) name: Namespace,
+    pub(super) disk_budget_bytes: u64,
     pub(super) declared: Namespace,
     pub(super) config: Value,
     pub(super) source: String,
@@ -156,7 +157,7 @@ pub(super) fn admitted_config_with(
         .map_or("", |collected_module| collected_module.text.as_str());
     let config = evaluated.config;
     let name = config_name(&config)?;
-    validate_disk_budget(&config)?;
+    let disk_budget_bytes = validate_disk_budget(&config)?;
     let mut transport =
         JsTransport::open(&module, CallDeadline::default_call()).map_err(|err| err.to_string())?;
     let declared = DeclaredPlugin::installation_namespace(transport.declaration())
@@ -169,6 +170,7 @@ pub(super) fn admitted_config_with(
     admit_world(&mut transport, &config, &spec).map_err(ConfigFailure::Refused)?;
     Ok(AdmittedConfig {
         name,
+        disk_budget_bytes,
         declared,
         config,
         source,
@@ -193,17 +195,15 @@ pub(super) fn config_name(config: &Value) -> Result<Namespace, String> {
         })
 }
 
-fn validate_disk_budget(config: &Value) -> Result<(), ConfigFailure> {
-    parse_disk_budget_bytes_from_value(config)
-        .map(drop)
-        .map_err(|msg| {
-            let clean = msg.strip_prefix("INVALID_CONFIG: ").unwrap_or(&msg);
-            ConfigFailure::Refused(cli_refusal(
-                "INVALID_CONFIG",
-                clean.to_owned(),
-                "Set diskBudgetBytes to a positive integer in telar.config.ts.",
-            ))
-        })
+fn validate_disk_budget(config: &Value) -> Result<u64, ConfigFailure> {
+    parse_disk_budget_bytes_from_value(config).map_err(|msg| {
+        let clean = msg.strip_prefix("INVALID_CONFIG: ").unwrap_or(&msg);
+        ConfigFailure::Refused(cli_refusal(
+            "INVALID_CONFIG",
+            clean.to_owned(),
+            "Set diskBudgetBytes to a positive integer in telar.config.ts.",
+        ))
+    })
 }
 
 #[derive(Debug, Deserialize)]

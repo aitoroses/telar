@@ -1569,6 +1569,12 @@ function lowerDisplay(
   if (display.title !== undefined) {
     validateTemplate(display.title, caseFields, `${path}.title`);
   }
+  if (display.prompt !== undefined) {
+    validateTemplate(display.prompt, caseFields, `${path}.prompt`);
+  }
+  if (display.link !== undefined) {
+    validateTemplate(display.link, caseFields, `${path}.link`);
+  }
   const fields =
     display.fields !== undefined
       ? lowerDisplayFields(display.fields, caseFields, `${path}.fields`)
@@ -1579,6 +1585,8 @@ function lowerDisplay(
       : undefined;
   return {
     ...(display.title !== undefined ? { title: display.title } : {}),
+    ...(display.prompt !== undefined ? { prompt: display.prompt } : {}),
+    ...(display.link !== undefined ? { link: display.link } : {}),
     ...(fields !== undefined ? { fields } : {}),
     ...(sections !== undefined ? { sections } : {}),
   };

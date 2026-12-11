@@ -181,6 +181,8 @@
       "additionalProperties": false,
       "properties": {
         "title": { "$ref": "#/$defs/guideText" },
+        "prompt": { "$ref": "#/$defs/guideText" },
+        "link": { "$ref": "#/$defs/guideText" },
         "fields": {
           "type": "array",
           "uniqueItems": true,

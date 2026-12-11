@@ -2,19 +2,17 @@ use super::Streams;
 use super::args::Format;
 use super::case_moves::pinned_rows;
 use super::case_view::{emit, layout, now};
-use super::config::parse_disk_budget_bytes;
 use super::context::{Context, authorize_cross_instance};
 use super::draft::{TrailMode, close_plugins, open_trail_from};
 use super::home::{
     CliEnv, ErrorRecord, GateFaultMap, HostLastError, InstallationHome, LastPassRecord, PauseState,
     RUNNER_FAILURE_STUCK_PASSES, RegisteredEntry, RegisteredInstance, RunnerErrorRecord,
-    SEAT_KEY_ERRORS, WaitingCheckMap, awaited_check_key, combine_gate_faults, seat_key_error_key,
-    transient_gate_errors,
+    SEAT_KEY_ERRORS, WaitingCheckMap, awaited_check_key, combine_gate_faults, same_dir,
+    seat_key_error_key, transient_gate_errors,
 };
-use super::installation::{evaluate_locked_config_in_with, locked_hashes};
+use super::installation::locked_hashes;
 use super::plugins::InstallationSource;
 use super::refusal::cli_refusal;
-use super::release::CachePolicy;
 use super::seat_identity::is_manual_holder;
 use super::show::{
     StuckDetail, append_missing_note, stranded_map_with_detail, transient_retry_note,
@@ -24,6 +22,7 @@ use super::watch::{
     StateWatch, WatchEnv, WatchFlow, WatchFrame, WatchMode, WatchSource, WatchTarget, open_watcher,
     run_loop, run_loop_with, status_key,
 };
+use super::your_turn::your_turn_case_kind;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::Path;
@@ -277,7 +276,6 @@ fn parse_since_opt(raw: Option<&str>, now: TimestampMs) -> Result<Option<ParsedS
 
 #[derive(Clone, Copy)]
 struct InspectOpts {
-    scope: StatusScope,
     cutoff: Option<TimestampMs>,
     check_mode: CheckMode,
     now: TimestampMs,
@@ -291,7 +289,6 @@ fn build_status_doc(
     err: &mut impl Write,
 ) -> Result<StatusDoc, Refusal> {
     let opts = InspectOpts {
-        scope,
         cutoff: since_opt.as_ref().map(|(_, ts)| *ts),
         check_mode,
         now,
@@ -300,7 +297,7 @@ fn build_status_doc(
     let entries = resolve_entries(scope, cli_env)?;
     let mut instances = Vec::with_capacity(entries.len());
     for entry in &entries {
-        instances.push(inspect_entry(entry, opts, &mut counts, err)?);
+        instances.push(inspect_entry(entry, opts, &mut counts, err));
     }
     let since = since_opt.map(|(raw, cutoff)| StatusSinceInput {
         raw,
@@ -331,17 +328,89 @@ fn resolve_entries(scope: StatusScope, cli_env: &CliEnv) -> Result<Vec<Registere
             "Run telar show for this seat's view, or telar status without TELAR_SEAT.",
         ));
     }
+    if let Context::Config(dir) = &context {
+        return resolve_status_config_dir(dir, cli_env);
+    }
     let home = context.home(cli_env)?;
     let config_dir = context.require_config_dir(cli_env)?;
-    let paused = home
+    let meta = home
         .read_host_meta()
-        .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check host.json for this instance."))?
-        .map_or(PauseState::Active, |meta| meta.paused);
+        .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check host.json for this instance."))?;
+    let (paused, disk_budget_bytes) = meta.map_or((PauseState::Active, None), |m| {
+        (m.paused, m.disk_budget_bytes)
+    });
     Ok(vec![RegisteredEntry::Valid(RegisteredInstance {
         home,
         config_dir,
         paused,
+        disk_budget_bytes,
     })])
+}
+
+fn resolve_status_config_dir(
+    dir: &Path,
+    cli_env: &CliEnv,
+) -> Result<Vec<RegisteredEntry>, Refusal> {
+    let entries = InstallationHome::list_registered(cli_env)
+        .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check HOME and the XDG directories."))?;
+    let (mut matched, mut names, mut invalid_err) = (Vec::new(), Vec::new(), None);
+    for entry in entries {
+        match entry {
+            RegisteredEntry::Valid(reg) => {
+                names.push(reg.home.name.clone());
+                if reg.config_dir == dir || same_dir(&reg.config_dir, dir) {
+                    matched.push(reg);
+                }
+            }
+            RegisteredEntry::Invalid { home, error } => {
+                names.push(home.name);
+                invalid_err.get_or_insert(error);
+            }
+        }
+    }
+    if matched.len() == 1 {
+        return Ok(matched.into_iter().map(RegisteredEntry::Valid).collect());
+    }
+    if matched.is_empty() {
+        return Err(invalid_err.map_or_else(
+            || unregistered_dir_refusal(dir, &names),
+            |e| cli_refusal("HOME_ERROR", e, "Check host.json for this instance."),
+        ));
+    }
+    let live: Vec<_> = matched
+        .iter()
+        .filter(|r| r.home.has_trail())
+        .cloned()
+        .collect();
+    if live.len() == 1 {
+        return Ok(live.into_iter().map(RegisteredEntry::Valid).collect());
+    }
+    let list: Vec<_> = matched.iter().map(|r| r.home.name.as_str()).collect();
+    Err(cli_refusal(
+        "NO_INSTANCE",
+        format!(
+            "multiple registered instances match configuration directory {}: {}",
+            dir.display(),
+            list.join(", ")
+        ),
+        "Pass -i <instance> or run telar status --all.",
+    ))
+}
+
+fn unregistered_dir_refusal(dir: &Path, names: &[String]) -> Refusal {
+    let suffix = if names.is_empty() {
+        String::new()
+    } else {
+        format!("; registered: {}", names.join(", "))
+    };
+    cli_refusal(
+        "NO_INSTANCE",
+        format!(
+            "no registered instance matches configuration directory {}{suffix}",
+            dir.display()
+        ),
+        "Run telar check or telar host --once here to register it, or pass -i <instance> or --all.",
+    )
 }
 
 fn inspect_entry(
@@ -349,12 +418,10 @@ fn inspect_entry(
     opts: InspectOpts,
     counts: &mut SinceCounts,
     err: &mut impl Write,
-) -> Result<StatusInstanceInput, Refusal> {
+) -> StatusInstanceInput {
     match entry {
         RegisteredEntry::Valid(reg) => inspect_instance(reg, opts, counts, err),
-        RegisteredEntry::Invalid { home, error } => {
-            Ok(inspect_invalid(home, error, opts.check_mode))
-        }
+        RegisteredEntry::Invalid { home, error } => inspect_invalid(home, error, opts.check_mode),
     }
 }
 
@@ -405,8 +472,8 @@ fn inspect_instance(
     opts: InspectOpts,
     counts: &mut SinceCounts,
     err: &mut impl Write,
-) -> Result<StatusInstanceInput, Refusal> {
-    let budget = resolve_disk_budget(&reg.config_dir, opts.scope)?;
+) -> StatusInstanceInput {
+    let budget = resolve_disk_budget(reg.disk_budget_bytes);
     let imports: Vec<String> = locked_hashes(&reg.config_dir)
         .into_keys()
         .map(|s| s.strip_prefix("github:").unwrap_or(&s).to_owned())
@@ -429,7 +496,7 @@ fn inspect_instance(
         (probe.host == "stopped" && data.has_waiting_work).then(|| STOPPED_HOST_HINT.to_owned());
     let checks = (opts.check_mode == CheckMode::Check)
         .then(|| build_instance_checks(probe.host, trail_health, &data, &disk_inspect));
-    Ok(StatusInstanceInput {
+    StatusInstanceInput {
         name: reg.home.name.clone(),
         host: probe.host.to_owned(),
         telar_version,
@@ -449,15 +516,12 @@ fn inspect_instance(
         checks,
         disk: disk_inspect.into_usage(),
         cases: data.cases,
-    })
+    }
 }
 
 enum DiskBudgetState {
     Configured(u64),
-    Unverified {
-        reason: String,
-        instance_error: Option<StatusErrorDoc>,
-    },
+    Unverified(String),
 }
 
 enum DiskInspect {
@@ -475,34 +539,11 @@ impl DiskInspect {
     }
 }
 
-fn resolve_disk_budget(config_dir: &Path, scope: StatusScope) -> Result<DiskBudgetState, Refusal> {
-    let evaluated = match evaluate_locked_config_in_with(config_dir, CachePolicy::ReadOnly) {
-        Ok(evaluated) => evaluated,
-        Err(refusal) => {
-            return Ok(DiskBudgetState::Unverified {
-                reason: format!("{}: {}", refusal.code(), refusal.message()),
-                instance_error: None,
-            });
-        }
-    };
-    match parse_disk_budget_bytes(evaluated.value.get("diskBudgetBytes")) {
-        Ok(budget_bytes) => Ok(DiskBudgetState::Configured(budget_bytes)),
-        Err(msg) => {
-            let clean = msg.strip_prefix("INVALID_CONFIG: ").unwrap_or(&msg);
-            if scope == StatusScope::Single {
-                Err(cli_refusal(
-                    "INVALID_CONFIG",
-                    clean.to_owned(),
-                    "Set diskBudgetBytes to a positive integer in telar.config.ts.",
-                ))
-            } else {
-                Ok(DiskBudgetState::Unverified {
-                    reason: clean.to_owned(),
-                    instance_error: Some(status_err("INVALID_CONFIG", clean.to_owned())),
-                })
-            }
-        }
-    }
+fn resolve_disk_budget(disk_budget_bytes: Option<u64>) -> DiskBudgetState {
+    disk_budget_bytes.map_or_else(
+        || DiskBudgetState::Unverified(String::from("host.json has no recorded diskBudgetBytes")),
+        DiskBudgetState::Configured,
+    )
 }
 
 fn inspect_disk(
@@ -517,10 +558,7 @@ fn inspect_disk(
                 Some(status_err("STATE_ERROR", msg)),
             ),
         },
-        DiskBudgetState::Unverified {
-            reason,
-            instance_error,
-        } => (DiskInspect::Unverified(reason), instance_error),
+        DiskBudgetState::Unverified(reason) => (DiskInspect::Unverified(reason), None),
     }
 }
 
@@ -981,9 +1019,7 @@ fn classify_for_status(
         | CaseStatus::Stuck { .. } => None,
     };
     let kind = match status {
-        CaseStatus::YourTurn(a) => StatusCaseKind::YourTurn {
-            roles: a.roles.iter().map(|r| r.as_str().to_owned()).collect(),
-        },
+        CaseStatus::YourTurn(a) => your_turn_case_kind(engine, cid, &a.roles),
         CaseStatus::Running(a) => StatusCaseKind::Running {
             roles: a.roles.iter().map(|r| r.as_str().to_owned()).collect(),
         },
@@ -1045,7 +1081,7 @@ fn case_seat_statuses<'a>(
     out
 }
 
-fn seat_covers_case(engine: &TrailEngine, sid: &SeatId, cid: &CaseId) -> bool {
+pub(super) fn seat_covers_case(engine: &TrailEngine, sid: &SeatId, cid: &CaseId) -> bool {
     engine
         .seat_debts(sid)
         .iter()
