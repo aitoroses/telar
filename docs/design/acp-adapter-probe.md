@@ -376,9 +376,10 @@ Observed Process 1 responses (abridged to key fields):
 Process 2 command:
 
 ```sh
+CLAUDE_SESSION_ID=$(jq -er '.summary.sessionId' "$SCRATCH/claude-p1.json")
 node "$SCRATCH/acp-probe.mjs" \
   --mode load \
-  --session-id "7371b94b-b853-4265-9548-38ca8943f3ed" \
+  --session-id "$CLAUDE_SESSION_ID" \
   --cwd "$SCRATCH/ws" \
   --prompt "What exact canary token did I ask you to remember? Reply with only the token." \
   --log "$SCRATCH/claude-p2.json" \
@@ -524,7 +525,8 @@ Observed final `usage_update` notifications (cumulative all-model USD session co
 Native transcript check:
 
 ```sh
-TRANSCRIPT=$(find ~/.claude/projects -name "7371b94b-b853-4265-9548-38ca8943f3ed.jsonl" | head -n 1)
+CLAUDE_SESSION_ID=$(jq -er '.summary.sessionId' "$SCRATCH/claude-p1.json")
+TRANSCRIPT=$(find ~/.claude/projects -name "${CLAUDE_SESSION_ID}.jsonl" | head -n 1)
 grep -m 1 '"usage"' "$TRANSCRIPT"
 ```
 
@@ -555,9 +557,10 @@ Observed path pattern and usage snippet:
 Demonstrated non-interactive resume command:
 
 ```sh
-cd "$SCRATCH/ws" && claude --resume 7371b94b-b853-4265-9548-38ca8943f3ed \
+CLAUDE_SESSION_ID=$(jq -er '.summary.sessionId' "$SCRATCH/claude-p1.json")
+(cd "$SCRATCH/ws" && claude --resume "$CLAUDE_SESSION_ID" \
   -p "Repeat the exact canary token from earlier. Reply with only the token." \
-  --output-format json
+  --output-format json)
 ```
 
 Observed output (key fields from the single JSON result line, including cumulative `modelUsage`):
@@ -648,9 +651,10 @@ Observed Process 1 responses (abridged to key fields):
 Process 2 command:
 
 ```sh
+CODEX_SESSION_ID=$(jq -er '.summary.sessionId' "$SCRATCH/codex-p1.json")
 node "$SCRATCH/acp-probe.mjs" \
   --mode load \
-  --session-id "01a26662-c757-78b2-9520-b344bbe1be1a" \
+  --session-id "$CODEX_SESSION_ID" \
   --cwd "$SCRATCH/ws" \
   --prompt "What exact canary token did I ask you to remember? Reply with only the token." \
   --log "$SCRATCH/codex-p2.json" \
@@ -776,7 +780,8 @@ Observed `usage_update` notifications contain context window fill only (`used`, 
 Native transcript check:
 
 ```sh
-TRANSCRIPT=$(find ~/.codex/sessions -name "*01a26662-c757-78b2-9520-b344bbe1be1a*" | head -n 1)
+CODEX_SESSION_ID=$(jq -er '.summary.sessionId' "$SCRATCH/codex-p1.json")
+TRANSCRIPT=$(find ~/.codex/sessions -name "*${CODEX_SESSION_ID}*" | head -n 1)
 grep -m 2 '"token_count"' "$TRANSCRIPT"
 ```
 
@@ -819,8 +824,9 @@ Observed path pattern and `token_count` events:
 Demonstrated non-interactive resume command:
 
 ```sh
-cd "$SCRATCH/ws" && codex exec resume 01a26662-c757-78b2-9520-b344bbe1be1a \
-  --json "Repeat the exact canary token from earlier. Reply with only the token."
+CODEX_SESSION_ID=$(jq -er '.summary.sessionId' "$SCRATCH/codex-p1.json")
+(cd "$SCRATCH/ws" && codex exec resume "$CODEX_SESSION_ID" \
+  --json "Repeat the exact canary token from earlier. Reply with only the token.")
 ```
 
 Observed output:
@@ -886,9 +892,10 @@ Observed Process 1 responses (abridged to key fields):
 Process 2 command:
 
 ```sh
+AGY_SESSION_ID=$(jq -er '.summary.sessionId' "$SCRATCH/agy-p1.json")
 node "$SCRATCH/acp-probe.mjs" \
   --mode load \
-  --session-id "88a5e065-7361-4449-8e32-df2b6898ca93" \
+  --session-id "$AGY_SESSION_ID" \
   --cwd "$SCRATCH/ws" \
   --prompt "What exact canary token did I ask you to remember? Reply with only the token." \
   --log "$SCRATCH/agy-p2.json" \
@@ -957,8 +964,9 @@ Observed `usage_update` notifications contain context window fill only (`used`, 
 Native transcript check:
 
 ```sh
-ls -la ~/.gemini/antigravity-cli/brain/88a5e065-7361-4449-8e32-df2b6898ca93/.system_generated/logs/
-cat ~/.gemini/antigravity-cli/brain/88a5e065-7361-4449-8e32-df2b6898ca93/.system_generated/logs/transcript.jsonl
+AGY_SESSION_ID=$(jq -er '.summary.sessionId' "$SCRATCH/agy-p1.json")
+ls -la ~/.gemini/antigravity-cli/brain/"$AGY_SESSION_ID"/.system_generated/logs/
+cat ~/.gemini/antigravity-cli/brain/"$AGY_SESSION_ID"/.system_generated/logs/transcript.jsonl
 ```
 
 Observed path pattern and model response lines:
@@ -975,9 +983,10 @@ Observed path pattern and model response lines:
 Demonstrated non-interactive resume command:
 
 ```sh
-cd "$SCRATCH/ws" && agy --resume 88a5e065-7361-4449-8e32-df2b6898ca93 \
+AGY_SESSION_ID=$(jq -er '.summary.sessionId' "$SCRATCH/agy-p1.json")
+(cd "$SCRATCH/ws" && agy --resume "$AGY_SESSION_ID" \
   -p "Repeat the exact canary token from earlier. Reply with only the token." \
-  --output-format json
+  --output-format json)
 ```
 
 Observed output:
