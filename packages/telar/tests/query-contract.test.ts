@@ -206,12 +206,236 @@ describe("checkView", () => {
         child: "c-000003",
         waiverFact: "f-000006",
         title: "Minor naming nit",
-        scope: "in-scope",
+        scope: "unclassified",
         reason: "Acceptable risk for this release",
         detail: "Prefer shorter helper name",
       },
     ];
     expect(checkView(waivedFindings, { select: trail(waivedTrail), args: {}, rows })).toEqual([]);
+  });
+
+  it("detects guild-style accept waivers, skips non-waived accepts, and avoids mixed-waiver inflation", () => {
+    const guildTrail: readonly Fact[] = [
+      {
+        kind: "case-opened",
+        case: "c-000001",
+        batch: "b-1",
+        payload: { protocol: "outcome", data: {} },
+      },
+      {
+        kind: "case-opened",
+        case: "c-000002",
+        batch: "b-2",
+        payload: { protocol: "reading", parent: "c-000001", data: { round: "r1" } },
+      },
+      {
+        kind: "case-data-recorded",
+        case: "c-000002",
+        batch: "b-3",
+        payload: {
+          field: "findings",
+          mode: "set",
+          value: [
+            { title: "Unrelated refactor", detail: "Cleanup outside scope of this PR" },
+            { title: "API response bug", detail: "Wrong status code, explicitly in scope" },
+            { title: "Logging wording", detail: "Could phrase message more clearly" },
+          ],
+        },
+      },
+      {
+        kind: "answer-recorded",
+        case: "c-000001",
+        batch: "b-4",
+        payload: {
+          payload: {
+            _tag: "Accept",
+            waiver:
+              "The refactor is out of scope. The API response bug is in scope, but we are deferring it.",
+          },
+        },
+      },
+      { kind: "step-taken", case: "c-000001", batch: "b-4", payload: { step: "accept" } },
+      {
+        kind: "case-data-recorded",
+        case: "c-000001",
+        batch: "b-4",
+        payload: { field: "waiverUsed", mode: "set", value: true },
+      },
+      {
+        kind: "case-data-recorded",
+        case: "c-000001",
+        batch: "b-4",
+        payload: { field: "waivedRound", mode: "set", value: "r1" },
+      },
+      {
+        kind: "case-opened",
+        case: "c-000010",
+        batch: "b-5",
+        payload: { protocol: "outcome", data: {} },
+      },
+      {
+        kind: "case-opened",
+        case: "c-000011",
+        batch: "b-6",
+        payload: { protocol: "reading", parent: "c-000010", data: { round: "r1" } },
+      },
+      {
+        kind: "case-data-recorded",
+        case: "c-000011",
+        batch: "b-7",
+        payload: {
+          field: "findings",
+          mode: "set",
+          value: [{ title: "Clean", detail: "No waiver" }],
+        },
+      },
+      {
+        kind: "answer-recorded",
+        case: "c-000010",
+        batch: "b-8",
+        payload: { payload: { _tag: "Accept" } },
+      },
+      { kind: "step-taken", case: "c-000010", batch: "b-8", payload: { step: "accept" } },
+      {
+        kind: "case-data-recorded",
+        case: "c-000010",
+        batch: "b-8",
+        payload: { field: "waiverUsed", mode: "set", value: false },
+      },
+    ];
+    const reason =
+      "The refactor is out of scope. The API response bug is in scope, but we are deferring it.";
+    const rows = [
+      {
+        case: "c-000001",
+        child: "c-000002",
+        waiverFact: "f-000004",
+        title: "Unrelated refactor",
+        scope: "out-of-scope",
+        reason,
+        detail: "Cleanup outside scope of this PR",
+      },
+      {
+        case: "c-000001",
+        child: "c-000002",
+        waiverFact: "f-000004",
+        title: "API response bug",
+        scope: "in-scope",
+        reason,
+        detail: "Wrong status code, explicitly in scope",
+      },
+      {
+        case: "c-000001",
+        child: "c-000002",
+        waiverFact: "f-000004",
+        title: "Logging wording",
+        scope: "unclassified",
+        reason,
+        detail: "Could phrase message more clearly",
+      },
+    ];
+    expect(checkView(waivedFindings, { select: trail(guildTrail), args: {}, rows })).toEqual([]);
+  });
+
+  it("handles string finding elements, non-array sibling findings, and single-finding waiver reason", () => {
+    const mixedTypesTrail: readonly Fact[] = [
+      {
+        kind: "case-opened",
+        case: "c-000001",
+        batch: "b-1",
+        payload: { protocol: "outcome", data: {} },
+      },
+      {
+        kind: "case-opened",
+        case: "c-000002",
+        batch: "b-2",
+        payload: { protocol: "reading", parent: "c-000001", data: {} },
+      },
+      {
+        kind: "case-data-recorded",
+        case: "c-000002",
+        batch: "b-3",
+        payload: { field: "findings", mode: "set", value: "none" },
+      },
+      {
+        kind: "case-opened",
+        case: "c-000003",
+        batch: "b-4",
+        payload: { protocol: "reading", parent: "c-000001", data: {} },
+      },
+      {
+        kind: "case-data-recorded",
+        case: "c-000003",
+        batch: "b-5",
+        payload: { field: "findings", mode: "set", value: ["Adjacent cleanup", ""] },
+      },
+      {
+        kind: "answer-recorded",
+        case: "c-000001",
+        batch: "b-6",
+        payload: { payload: { _tag: "Accept", waiver: "Follow up later" } },
+      },
+      {
+        kind: "case-opened",
+        case: "c-000020",
+        batch: "b-7",
+        payload: { protocol: "outcome", data: {} },
+      },
+      {
+        kind: "case-opened",
+        case: "c-000021",
+        batch: "b-8",
+        payload: { protocol: "reading", parent: "c-000020", data: {} },
+      },
+      {
+        kind: "case-data-recorded",
+        case: "c-000021",
+        batch: "b-9",
+        payload: {
+          field: "findings",
+          mode: "set",
+          value: [{ title: "Extra chore", detail: "Deferred" }],
+        },
+      },
+      {
+        kind: "answer-recorded",
+        case: "c-000020",
+        batch: "b-10",
+        payload: { payload: { _tag: "Accept", waiver: "This single finding is out of scope" } },
+      },
+    ];
+    const rows = [
+      {
+        case: "c-000001",
+        child: "c-000003",
+        waiverFact: "f-000006",
+        title: "Adjacent cleanup",
+        scope: "unclassified",
+        reason: "Follow up later",
+        detail: "",
+      },
+      {
+        case: "c-000001",
+        child: "c-000003",
+        waiverFact: "f-000006",
+        title: "(untitled finding)",
+        scope: "unclassified",
+        reason: "Follow up later",
+        detail: "",
+      },
+      {
+        case: "c-000020",
+        child: "c-000021",
+        waiverFact: "f-000010",
+        title: "Extra chore",
+        scope: "out-of-scope",
+        reason: "This single finding is out of scope",
+        detail: "Deferred",
+      },
+    ];
+    expect(checkView(waivedFindings, { select: trail(mixedTypesTrail), args: {}, rows })).toEqual(
+      [],
+    );
   });
 
   it("passes a JS fake that takes one argument", () => {

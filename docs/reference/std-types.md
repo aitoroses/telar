@@ -13,12 +13,12 @@ Decoded row returned by [`judgmentAccuracy`](std.md#judgmentaccuracy) grouped by
 ```ts
 import type { WaivedFindingRow, WaivedFindingScope } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<WaivedFindingRow, { readonly case: string; readonly child: string; readonly waiverFact: string; readonly title: string; readonly scope: WaivedFindingScope; readonly reason: string; readonly detail: string }> = true;
 ```
-Decoded row returned by [`waivedFindings`](std.md#waivedfindings) pairing each waived child finding (`case`, `child`, `waiverFact`, `title`, `detail`) with its waiver `reason` and [`WaivedFindingScope`](#waivedfindingscope) classification (`"out-of-scope"` or `"in-scope"`); see [Reading](../learn/06-std-patterns.md#reading).
+Decoded row returned by [`waivedFindings`](std.md#waivedfindings) pairing each waived child finding (`case`, `child`, `waiverFact`, `title`, `detail`) with its waiver `reason` and [`WaivedFindingScope`](#waivedfindingscope) classification (`"out-of-scope"`, `"in-scope"`, or `"unclassified"`); see [Reading](../learn/06-std-patterns.md#reading).
 ### `WaivedFindingScope`
 ```ts
-import type { WaivedFindingScope } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<WaivedFindingScope, "out-of-scope" | "in-scope"> = true;
+import type { WaivedFindingScope } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<WaivedFindingScope, "out-of-scope" | "in-scope" | "unclassified"> = true;
 ```
-Scope classification (`"out-of-scope" | "in-scope"`) returned by [`waivedFindings`](std.md#waivedfindings) in [`WaivedFindingRow`](#waivedfindingrow); see [Reading](../learn/06-std-patterns.md#reading).
+Scope classification (`"out-of-scope" | "in-scope" | "unclassified"`) returned by [`waivedFindings`](std.md#waivedfindings) in [`WaivedFindingRow`](#waivedfindingrow); see [Reading](../learn/06-std-patterns.md#reading).
 ### `StdBrief`
 ```ts
 import type { StdBrief, StdBriefOption, StdBriefRecommendation, StdBriefUrgency, StdTypedRef } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: Eq<Flat<StdBrief>, { readonly headline: string; readonly context: string; readonly ask: string; readonly options: readonly [StdBriefOption, ...StdBriefOption[]]; readonly recommendation: StdBriefRecommendation; readonly evidence: readonly StdTypedRef[]; readonly urgency: StdBriefUrgency }> = true;

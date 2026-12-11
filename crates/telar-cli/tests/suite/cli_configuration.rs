@@ -939,6 +939,16 @@ export const call = inst.call;
             .success();
     }
 
+    const WAIVED_QUERY_CONFIG: &str = r#"import { wf } from "./installation.ts";
+export default {
+  ...wf.config({
+    name: "wf",
+    seating: { roles: { lead: { manual: true }, reader: { manual: true } } },
+  }),
+  initialCases: [{ kind: "open", protocol: "outcome", data: { title: "Ship F7" } }],
+};
+"#;
+
     #[test]
     fn query_waived_findings_classifies_out_of_scope_waived_child_findings() {
         let dir = scratch("query-waived-findings").unwrap();
@@ -947,19 +957,7 @@ export const call = inst.call;
             .args(["init", "./installation.ts"])
             .assert()
             .success();
-        fs::write(
-            dir.join("telar.config.ts"),
-            r#"import { wf } from "./installation.ts";
-export default {
-  ...wf.config({
-    name: "wf",
-    seating: { roles: { lead: { manual: true }, reader: { manual: true } } },
-  }),
-  initialCases: [{ kind: "open", protocol: "outcome", data: { title: "Ship F7" } }],
-};
-"#,
-        )
-        .unwrap();
+        fs::write(dir.join("telar.config.ts"), WAIVED_QUERY_CONFIG).unwrap();
         telar(&dir).args(["host", "--once"]).assert().success();
         answer_json_file(
             &dir,
@@ -968,6 +966,7 @@ export default {
             &json!({
                 "findings": [
                     { "title": "Adjacent refactor", "detail": "This cleanup is out of scope" },
+                    { "title": "API response bug", "detail": "Wrong status code, explicitly in scope" },
                     { "title": "Doc typo", "detail": "Fix punctuation" }
                 ]
             }),
@@ -977,7 +976,10 @@ export default {
             &dir,
             "waive.json",
             "c-000001",
-            &json!({ "_tag": "AcceptWithWaiver", "reason": "Ship now" }),
+            &json!({
+                "_tag": "AcceptWithWaiver",
+                "reason": "The refactor is out of scope. The API response bug is in scope, but we are deferring it."
+            }),
         );
         let out = telar(&dir)
             .args(["query", "waived-findings", "--json"])
@@ -985,8 +987,9 @@ export default {
             .success();
         let doc: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
         let rows = doc["rows"].as_array().unwrap();
-        assert_eq!(rows.len(), 2, "{doc}");
+        assert_eq!(rows.len(), 3, "{doc}");
         assert_eq!(rows[0]["scope"], "out-of-scope");
         assert_eq!(rows[1]["scope"], "in-scope");
+        assert_eq!(rows[2]["scope"], "unclassified");
     }
 }
