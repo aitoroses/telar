@@ -348,9 +348,9 @@ fn record_runner_failure(
     let below_threshold = !rec.is_stuck();
     map.insert(input.seat.to_owned(), rec);
     home.write_state_map(RUNNER_ERRORS, &map)?;
-    if below_threshold {
+    if below_threshold && !input.suppress_notice {
         home.clear_stuck_notice(&runner_notice_key(input.seat))?;
-        if input.op == RunnerOp::Wake && !input.suppress_notice {
+        if input.op == RunnerOp::Wake {
             home.clear_stuck_notice(input.seat)?;
         }
     }
@@ -1153,6 +1153,20 @@ fn handle_poll_failure(
     Err(SeatPassError::StuckWake)
 }
 
+fn has_delivered_stuck_notice(
+    home: &InstallationHome,
+    seat: &str,
+    episode: &str,
+) -> Result<bool, String> {
+    let notices = home.read_stuck_notices()?;
+    let runner_key = runner_notice_key(seat);
+    Ok([seat, runner_key.as_str()].into_iter().any(|key| {
+        notices
+            .get(key)
+            .is_some_and(|n| n.seat == seat && n.episode == episode)
+    }))
+}
+
 fn handle_wake_failure(
     ctx: &mut SeatPassCtx<'_>,
     prev: Option<&TurnRecord>,
@@ -1171,12 +1185,11 @@ fn handle_wake_failure(
         &normalize_runner_failure(RunnerOp::Wake, error).fingerprint,
     );
     let err_map: BTreeMap<String, RunnerErrorRecord> = ctx.home.read_state_map(RUNNER_ERRORS)?;
-    let suppressed = err_map
+    let already_delivered = err_map
         .get(&ctx.seat.id)
-        .is_some_and(|rec| rec.notified_episode.as_deref() == Some(ep.as_str()));
-    let already_notified =
-        phase == TurnPhase::Stuck && notice.is_none() && record.notified_episode.is_some();
-    let turn_notice = if let Some(token) = notice.filter(|_| !suppressed) {
+        .is_some_and(|rec| rec.notified_episode.as_deref() == Some(ep.as_str()))
+        || has_delivered_stuck_notice(ctx.home, &ctx.seat.id, &ep)?;
+    let turn_notice = if let Some(token) = notice.filter(|_| !already_delivered) {
         let mut pending =
             PendingStuckNotice::from_token(ctx.seat.role.clone(), &token, last_reply.clone());
         pending.runner_episode = Some(ep.clone());
@@ -1191,9 +1204,9 @@ fn handle_wake_failure(
         RunnerOp::Wake,
         Some(digest),
         (error, last_reply),
-        (now_ms, turn_notice || already_notified),
+        (now_ms, turn_notice || already_delivered),
     )?;
-    if already_notified {
+    if already_delivered {
         mark_runner_episode_notified(ctx.home, &ctx.seat.id, &ep)?;
     }
     if phase == TurnPhase::WakeFailed && should_log {
