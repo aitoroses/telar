@@ -6,7 +6,7 @@ use super::host::mint_clock_power;
 use super::query::{SectionTarget, cache_for, evaluate_sections, open_readonly_store};
 use super::refusal::cli_refusal;
 use super::seat_identity::is_manual_holder;
-use super::show::{StuckDetail, append_transient_retry, case_gate_status};
+use super::show::{StuckDetail, append_missing_note, case_gate_status};
 use super::watch::{
     StateWatch, WatchEnv, WatchFlow, WatchFrame, WatchMode, WatchSource, case_key,
     open_context_watcher, run_loop, run_loop_with, story_key,
@@ -488,8 +488,8 @@ fn refine_case_status(
     } else {
         StuckDetail::Host
     };
-    let (stranded, transient_note) = case_gate_status(home, cid, detail);
-    if let Some(why) = stranded {
+    let gate = case_gate_status(home, cid, detail);
+    if let Some(why) = gate.stranded {
         return Some((
             CaseStatusDoc {
                 kind: String::from("stuck"),
@@ -518,7 +518,13 @@ fn refine_case_status(
         | CaseStatus::Stuck { .. } => None,
     };
     Some((
-        case_status_to_doc(world, visible, &turns, status, transient_note.as_deref()),
+        case_status_to_doc(
+            world,
+            visible,
+            &turns,
+            status,
+            (gate.waiting.as_deref(), gate.transient.as_deref()),
+        ),
         running_turn_started_at,
     ))
 }
@@ -652,14 +658,15 @@ fn case_status_to_doc(
     visible: Option<&BTreeSet<CaseId>>,
     turns: &BTreeMap<String, TurnRecord>,
     status: CaseStatus,
-    transient_note: Option<&str>,
+    (waiting_note, transient_note): (Option<&str>, Option<&str>),
 ) -> CaseStatusDoc {
     match status {
         CaseStatus::YourTurn(a) => actionable_status_doc("your-turn", &a.roles),
         CaseStatus::Running(a) => actionable_status_doc("running", &a.roles),
         CaseStatus::Waiting { missing, .. } => {
             let mut text = format_missing_need_scoped(&missing, Some(world), visible);
-            append_transient_retry(&mut text, transient_note);
+            append_missing_note(&mut text, waiting_note);
+            append_missing_note(&mut text, transient_note);
             CaseStatusDoc {
                 kind: String::from("waiting"),
                 roles: Vec::new(),

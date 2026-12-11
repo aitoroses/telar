@@ -8,7 +8,7 @@ use super::draft::{TrailMode, close_plugins, open_trail_from};
 use super::home::{
     CliEnv, ErrorRecord, GateFaultMap, HostLastError, InstallationHome, LastPassRecord, PauseState,
     RUNNER_FAILURE_STUCK_PASSES, RegisteredEntry, RegisteredInstance, RunnerErrorRecord,
-    SEAT_KEY_ERRORS, awaited_check_key, combine_gate_faults, seat_key_error_key,
+    SEAT_KEY_ERRORS, WaitingCheckMap, awaited_check_key, combine_gate_faults, seat_key_error_key,
     transient_gate_errors,
 };
 use super::installation::{evaluate_locked_config_in_with, locked_hashes};
@@ -17,7 +17,8 @@ use super::refusal::cli_refusal;
 use super::release::CachePolicy;
 use super::seat_identity::is_manual_holder;
 use super::show::{
-    StuckDetail, append_transient_retry, stranded_map_with_detail, transient_retry_note,
+    StuckDetail, append_missing_note, stranded_map_with_detail, transient_retry_note,
+    waiting_check_note,
 };
 use super::watch::{
     StateWatch, WatchEnv, WatchFlow, WatchFrame, WatchMode, WatchSource, WatchTarget, open_watcher,
@@ -740,18 +741,14 @@ fn inspect_engine(
         accumulate_since(engine, cut, counts)?;
     }
     let unobs_map = home.read_unobservable(err);
+    let waiting_map = home.read_waiting_checks(err);
     let pins = home.read_case_pins(err);
     let check_err_map = home.read_check_errors(err);
     let runner_err_map = home.read_runner_errors(err);
     let seat_err_map: BTreeMap<String, ErrorRecord> = home
         .read_state_map(SEAT_KEY_ERRORS)
         .map_err(|msg| status_err("STATE_ERROR", msg))?;
-    let active_ids: BTreeSet<String> = engine
-        .seats()
-        .iter()
-        .filter(|(_, r)| r.as_active().is_some())
-        .map(|(id, _)| id.as_str().to_owned())
-        .collect();
+    let active_ids = active_seat_ids(engine);
     let turns = home
         .read_turns(&active_ids)
         .map_err(|msg| status_err("STATE_ERROR", msg))?;
@@ -760,11 +757,15 @@ fn inspect_engine(
     let transient = transient_gate_errors(&check_err_map);
     let mut stranded = stranded_map(engine, &faults);
     merge_active_gate_notices(engine, home, &mut stranded);
-    let cases = collect_cases(
-        engine,
-        &home.name,
-        (&turns, &replies, &stranded, &transient, &runner_err_map),
-    );
+    let maps = StatusCaseMaps {
+        turns: &turns,
+        replies: &replies,
+        stranded: &stranded,
+        waiting: &waiting_map,
+        transient: &transient,
+        runner_errors: &runner_err_map,
+    };
+    let cases = collect_cases(engine, &home.name, &maps);
     let has_waiting_work = cases
         .iter()
         .any(|c| !matches!(c.kind, StatusCaseKind::Idle))
@@ -782,6 +783,15 @@ fn inspect_engine(
         rotated_seats: build_rotated_docs(engine),
         has_waiting_work,
     })
+}
+
+fn active_seat_ids(engine: &TrailEngine) -> BTreeSet<String> {
+    engine
+        .seats()
+        .iter()
+        .filter(|(_, r)| r.as_active().is_some())
+        .map(|(id, _)| id.as_str().to_owned())
+        .collect()
 }
 
 fn merge_active_gate_notices(
@@ -856,18 +866,19 @@ fn stranded_map(engine: &TrailEngine, faults: &GateFaultMap) -> BTreeMap<CaseId,
     stranded_map_with_detail(engine, faults, StuckDetail::Host)
 }
 
-type CaseMaps<'a> = (
-    &'a BTreeMap<String, TurnRecord>,
-    &'a BTreeMap<String, String>,
-    &'a BTreeMap<CaseId, String>,
-    &'a BTreeMap<String, ErrorRecord>,
-    &'a BTreeMap<String, RunnerErrorRecord>,
-);
+struct StatusCaseMaps<'a> {
+    turns: &'a BTreeMap<String, TurnRecord>,
+    replies: &'a BTreeMap<String, String>,
+    stranded: &'a BTreeMap<CaseId, String>,
+    waiting: &'a WaitingCheckMap,
+    transient: &'a BTreeMap<String, ErrorRecord>,
+    runner_errors: &'a BTreeMap<String, RunnerErrorRecord>,
+}
 
 fn collect_cases(
     engine: &TrailEngine,
     instance: &str,
-    (turns, replies, stranded, transient, runner_errors): CaseMaps<'_>,
+    maps: &StatusCaseMaps<'_>,
 ) -> Vec<StatusCaseInput> {
     let manual_roles = collect_manual_roles(engine);
     let mut out = Vec::new();
@@ -881,19 +892,8 @@ fn collect_cases(
         let last_step_at = engine
             .case_last_step_at(&cid)
             .unwrap_or_else(|| progress_since(&progress));
-        let (kind, running_turn_started_at) = classify_for_status(
-            engine,
-            &cid,
-            &progress,
-            (
-                &manual_roles,
-                turns,
-                replies,
-                stranded,
-                transient,
-                runner_errors,
-            ),
-        );
+        let (kind, running_turn_started_at) =
+            classify_for_status(engine, &cid, &progress, &manual_roles, maps);
         let (title, _) = case_title_with_spec(engine.spec_for_case(&cid), &snap);
         out.push(StatusCaseInput {
             case: cid.as_str().to_owned(),
@@ -916,15 +916,6 @@ const fn progress_since(progress: &CaseProgress) -> TimestampMs {
         | CaseProgress::Idle { since_ms } => *since_ms,
     }
 }
-
-type ClassifyCtx<'a> = (
-    &'a BTreeSet<RoleName>,
-    &'a BTreeMap<String, TurnRecord>,
-    &'a BTreeMap<String, String>,
-    &'a BTreeMap<CaseId, String>,
-    &'a BTreeMap<String, ErrorRecord>,
-    &'a BTreeMap<String, RunnerErrorRecord>,
-);
 
 fn find_runner_failed_status(
     engine: &TrailEngine,
@@ -962,9 +953,10 @@ fn classify_for_status(
     engine: &TrailEngine,
     cid: &CaseId,
     progress: &CaseProgress,
-    (manual_roles, turns, replies, stranded, transient, runner_errors): ClassifyCtx<'_>,
+    manual_roles: &BTreeSet<RoleName>,
+    maps: &StatusCaseMaps<'_>,
 ) -> (StatusCaseKind, Option<TimestampMs>) {
-    if let Some(why) = stranded.get(cid) {
+    if let Some(why) = maps.stranded.get(cid) {
         return (
             StatusCaseKind::Stuck {
                 role: None,
@@ -974,10 +966,12 @@ fn classify_for_status(
             None,
         );
     }
-    if let Some(stuck) = find_runner_failed_status(engine, cid, progress, runner_errors, replies) {
+    if let Some(stuck) =
+        find_runner_failed_status(engine, cid, progress, maps.runner_errors, maps.replies)
+    {
         return (stuck, None);
     }
-    let seats = case_seat_statuses(engine, cid, turns, replies);
+    let seats = case_seat_statuses(engine, cid, maps.turns, maps.replies);
     let status = classify_case_status(progress, |role| manual_roles.contains(role), &seats);
     let running_turn_started_at = match &status {
         CaseStatus::Running(a) => Some(a.since_ms),
@@ -994,7 +988,7 @@ fn classify_for_status(
             roles: a.roles.iter().map(|r| r.as_str().to_owned()).collect(),
         },
         CaseStatus::Waiting { missing, .. } => StatusCaseKind::Waiting {
-            missing: format_waiting_missing(engine, cid, &missing, transient),
+            missing: format_waiting_missing(engine, cid, &missing, maps.waiting, maps.transient),
         },
         CaseStatus::Idle { .. } => StatusCaseKind::Idle,
         CaseStatus::Stuck {
@@ -1015,11 +1009,14 @@ fn format_waiting_missing(
     engine: &TrailEngine,
     cid: &CaseId,
     missing: &MissingNeed,
+    waiting: &WaitingCheckMap,
     transient: &BTreeMap<String, ErrorRecord>,
 ) -> String {
     let mut text = format_missing_need_with(missing, |id| engine.snapshot(id));
-    let note = transient_retry_note(engine, cid, transient);
-    append_transient_retry(&mut text, note.as_deref());
+    let wait_note = waiting_check_note(engine, cid, waiting);
+    append_missing_note(&mut text, wait_note.as_deref());
+    let retry_note = transient_retry_note(engine, cid, transient);
+    append_missing_note(&mut text, retry_note.as_deref());
     text
 }
 

@@ -216,7 +216,7 @@ pub(super) fn observe_in_installation(
         code: String::from("INVALID_OBSERVER_RESPONSE"),
         message: format!("{}: {detail}", observe.observer.as_str()),
         fix: String::from(
-            "Return { ok: true | false | null, evidence? } or { ok: null, unobservable: \"<why>\" } with canonical UTC evidence.at (YYYY-MM-DDTHH:MM:SS.sssZ) and use evidence.durationMs (observers).",
+            "Return { ok: true | false | null, evidence? }, { ok: null, waiting: \"<why>\" }, or { ok: null, unobservable: \"<why>\" } with canonical UTC evidence.at (YYYY-MM-DDTHH:MM:SS.sssZ) and use evidence.durationMs (observers).",
         ),
         consecutive_failures: 0,
     })

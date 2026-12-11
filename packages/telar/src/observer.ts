@@ -8,12 +8,14 @@ export type ObserverId = `${string}/observe/${string}/${number}`;
 
 /**
  * What the world says about a check: `ok: null` means "not yet" and writes nothing.
+ * `waiting`, only beside `ok: null`, says why the check is not ready yet (kept as waiting).
  * `unobservable`, only beside `ok: null`, says why the check has nothing to observe.
  */
 export interface Observed {
   readonly ok: boolean | null;
   readonly evidence?: Evidence;
   readonly unobservable?: string;
+  readonly waiting?: string;
 }
 
 export interface ObserveInput<Params> {

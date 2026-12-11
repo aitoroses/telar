@@ -11,6 +11,7 @@ pub struct ObserverAnswer {
     pub ok: Option<bool>,
     pub evidence: Option<Evidence>,
     pub unobservable: Option<String>,
+    pub waiting: Option<String>,
 }
 
 impl ObserverAnswer {
@@ -20,7 +21,16 @@ impl ObserverAnswer {
             ok: None,
             evidence: None,
             unobservable: None,
+            waiting: None,
         }
+    }
+}
+
+fn parse_pending_reason(exact: &ExactJson, field: &str) -> Result<Option<String>, String> {
+    match exact.get(field) {
+        None => Ok(None),
+        Some(ExactJson::String(why)) if !why.trim().is_empty() => Ok(Some(why.clone())),
+        Some(_) => Err(format!("{field} must be a non-empty string")),
     }
 }
 
@@ -31,28 +41,33 @@ pub fn parse_observer_answer(reply: &Value) -> Result<ObserverAnswer, String> {
         .map(Evidence::from_observer_wire_json)
         .transpose()
         .map_err(|e| e.to_string())?;
-    let unobservable = match exact.get("unobservable") {
-        None => None,
-        Some(ExactJson::String(why)) if !why.trim().is_empty() => Some(why.clone()),
-        Some(_) => return Err(String::from("unobservable must be a non-empty string")),
-    };
-    match (exact.get("ok"), evidence, unobservable) {
-        (Some(ExactJson::Bool(ok)), evidence, None) => Ok(ObserverAnswer {
+    let unobservable = parse_pending_reason(&exact, "unobservable")?;
+    let waiting = parse_pending_reason(&exact, "waiting")?;
+    match (exact.get("ok"), evidence, unobservable, waiting) {
+        (Some(ExactJson::Bool(ok)), evidence, None, None) => Ok(ObserverAnswer {
             ok: Some(*ok),
             evidence: evidence.and_then(Evidence::into_non_empty),
             unobservable: None,
+            waiting: None,
         }),
-        (Some(ExactJson::Bool(_)), _, Some(_)) => Err(String::from(
+        (Some(ExactJson::Bool(_)), _, Some(_), _) => Err(String::from(
             "unobservable goes only with a pending answer (ok: null)",
         )),
-        (Some(ExactJson::Null), None, unobservable) => Ok(ObserverAnswer {
+        (Some(ExactJson::Bool(_)), _, None, Some(_)) => Err(String::from(
+            "waiting goes only with a pending answer (ok: null)",
+        )),
+        (Some(ExactJson::Null), None, Some(_), Some(_)) => Err(String::from(
+            "waiting and unobservable are mutually exclusive",
+        )),
+        (Some(ExactJson::Null), None, unobservable, waiting) => Ok(ObserverAnswer {
             unobservable,
+            waiting,
             ..ObserverAnswer::pending()
         }),
-        (Some(ExactJson::Null), Some(_), _) => Err(String::from(
+        (Some(ExactJson::Null), Some(_), _, _) => Err(String::from(
             "a pending answer (ok: null) carries no evidence",
         )),
-        (Some(_) | None, _, _) => Err(String::from("ok must be true, false or null")),
+        (Some(_) | None, _, _, _) => Err(String::from("ok must be true, false or null")),
     }
 }
 
@@ -197,6 +212,35 @@ mod tests {
             json!({"ok": null, "unobservable": ""}),
             json!({"ok": null, "unobservable": 7}),
             json!({"ok": null, "unobservable": why, "evidence": {"refs": [{"kind": "pr", "id": "7"}]}}),
+        ] {
+            assert!(parse_observer_answer(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn parse_observer_answer_admits_waiting_only_beside_ok_null() {
+        let why = "release v6.3.2 is not published yet";
+        let answer = parse_observer_answer(&json!({"ok": null, "waiting": why})).unwrap();
+        assert_eq!(
+            (
+                answer.ok,
+                answer.waiting.as_deref(),
+                answer.unobservable.as_deref()
+            ),
+            (None, Some(why), None)
+        );
+        assert_eq!(
+            parse_observer_answer(&json!({"ok": null})).unwrap().waiting,
+            None
+        );
+        for bad in [
+            json!({"ok": true, "waiting": why}),
+            json!({"ok": false, "waiting": why}),
+            json!({"ok": null, "waiting": ""}),
+            json!({"ok": null, "waiting": "   "}),
+            json!({"ok": null, "waiting": 7}),
+            json!({"ok": null, "waiting": why, "unobservable": "no pull request"}),
+            json!({"ok": null, "waiting": why, "evidence": {"refs": [{"kind": "pr", "id": "7"}]}}),
         ] {
             assert!(parse_observer_answer(&bad).is_err(), "{bad}");
         }
