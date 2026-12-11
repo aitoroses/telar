@@ -1,10 +1,11 @@
 use super::config::{HostConfig, SeatingMode};
 use super::draft::{OpenedTrail, engine_err};
 use super::home::{
-    GateFault, GateFaultMap, InstallationHome, LegacyStuckNotice, SeatRunnerRoute,
-    awaited_check_key,
+    GateFault, GateFaultMap, InstallationHome, LegacyStuckNotice, RUNNER_ERRORS,
+    RUNNER_FAILURE_STUCK_PASSES, RunnerErrorRecord, SeatRunnerRoute, awaited_check_key,
+    runner_notice_key,
 };
-use super::host::{bind_configured_seat, is_manual_role, mint_clock_power};
+use super::host::{bind_configured_seat, is_manual_role};
 use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::RunnerRegistry;
 use super::seat_identity::is_manual_holder;
@@ -24,16 +25,16 @@ use telar_core::protocol::{
 };
 use telar_core::seat::{SeatId, SeatKey, SeatLabels, SeatRecord};
 use telar_core::trail::{Entry, Fact};
-use telar_core::world::{AllowedCommand, Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
+use telar_core::world::{AllowedCommand, Clock, GrantIssuer, ManualClock, PowerKind};
 use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
 use telar_scenario::explore::stranded_cases;
 use telar_std::host::{
-    RelayRefusal, RunnerReport, RunnerState, SeatAddress, SeatCli, SeatRef, SeatRunnerState,
-    SeatWork, StuckNotice, StuckNoticeToken, StuckReason, StuckTarget, ThreadSnapshot,
-    ThreadStatus, Turn, TurnOutcome, TurnPhase, TurnRecord, WakeFailure, WakeKind, decide_turn,
-    hold_ref, initial_turn_record, initial_wake_kind, record_report, record_turn_wake_failure,
-    recorded_ref, resolve_stuck_role, short_digest, start_prompt, stuck_notice_rendered,
-    turn_prompt,
+    RelayRefusal, RunnerOp, RunnerReport, RunnerState, SeatAddress, SeatCli, SeatRef,
+    SeatRunnerState, SeatWork, StuckNotice, StuckNoticeToken, StuckReason, StuckTarget,
+    ThreadSnapshot, ThreadStatus, Turn, TurnOutcome, TurnPhase, TurnRecord, WakeFailure, WakeKind,
+    decide_turn, hold_ref, initial_turn_record, initial_wake_kind, normalize_runner_failure,
+    record_report, record_turn_wake_failure, recorded_ref, resolve_stuck_role, runner_backoff_ms,
+    runner_failure_episode, short_digest, start_prompt, stuck_notice_rendered, turn_prompt,
 };
 use telar_std::observe::{ObserverAnswer, parse_observer_answer};
 use telar_store::sqlite::SqliteTrailStore;
@@ -192,34 +193,40 @@ fn report_seat_notes(err: &mut impl Write, notes: &[String]) -> Result<(), Strin
 }
 
 struct PendingStuckNotice {
+    storage_key: String,
     episode: String,
     seat: String,
     seat_role: String,
     cases: Vec<String>,
     reason: StuckReason,
     last_reply: Option<String>,
+    runner_episode: Option<String>,
 }
 
 impl PendingStuckNotice {
     fn from_token(seat_role: String, token: &StuckNoticeToken, last_reply: Option<String>) -> Self {
         Self {
+            storage_key: token.seat().to_owned(),
             episode: token.episode().to_owned(),
             seat: token.seat().to_owned(),
             seat_role,
             cases: token.cases().to_vec(),
             reason: token.reason().clone(),
             last_reply,
+            runner_episode: None,
         }
     }
 
     fn from_legacy(legacy: LegacyStuckNotice) -> Self {
         Self {
+            storage_key: legacy.seat.clone(),
             episode: legacy.episode,
             seat: legacy.seat,
             seat_role: legacy.role,
             cases: legacy.cases,
             reason: legacy.reason,
             last_reply: legacy.last_reply,
+            runner_episode: None,
         }
     }
 
@@ -236,9 +243,135 @@ impl PendingStuckNotice {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BackoffPolicy {
+    Honor,
+    Bypass,
+}
+
+struct RunnerFailureInput<'a> {
+    seat: &'a str,
+    role: &'a str,
+    op: RunnerOp,
+    work_digest: Option<&'a str>,
+    raw_err: &'a str,
+    cases: Vec<String>,
+    last_reply: Option<String>,
+    now_ms: i64,
+    poll_interval_ms: u64,
+    suppress_notice: bool,
+}
+
+fn is_runner_backed_off(
+    home: &InstallationHome,
+    seat: &str,
+    op: RunnerOp,
+    work_digest: Option<&str>,
+    now_ms: i64,
+) -> Result<bool, String> {
+    let map: BTreeMap<String, RunnerErrorRecord> = home.read_state_map(RUNNER_ERRORS)?;
+    let Some(rec) = map
+        .get(seat)
+        .filter(|r| now_ms < r.next_retry_at_ms && r.operation == op)
+    else {
+        return Ok(false);
+    };
+    Ok(
+        op != RunnerOp::Wake
+            || (work_digest.is_some() && rec.work_digest.as_deref() == work_digest),
+    )
+}
+
+fn mark_runner_episode_notified(
+    home: &InstallationHome,
+    seat: &str,
+    episode: &str,
+) -> Result<(), String> {
+    let mut map: BTreeMap<String, RunnerErrorRecord> = home.read_state_map(RUNNER_ERRORS)?;
+    if let Some(rec) = map.get_mut(seat)
+        && runner_failure_episode(seat, &rec.fingerprint) == episode
+        && rec.notified_episode.as_deref() != Some(episode)
+    {
+        rec.notified_episode = Some(episode.to_owned());
+        home.write_state_map(RUNNER_ERRORS, &map)?;
+    }
+    Ok(())
+}
+
+type RecordedFailure = (bool, Option<PendingStuckNotice>);
+
+fn record_runner_failure(
+    home: &InstallationHome,
+    input: &RunnerFailureInput<'_>,
+) -> Result<RecordedFailure, String> {
+    let norm = normalize_runner_failure(input.op, input.raw_err);
+    let mut map: BTreeMap<String, RunnerErrorRecord> = home.read_state_map(RUNNER_ERRORS)?;
+    let same = map
+        .get(input.seat)
+        .filter(|p| p.fingerprint == norm.fingerprint);
+    let should_log = same.is_none();
+    let consecutive_failures = same.map_or(1, |p| p.consecutive_failures.saturating_add(1));
+    let first_failed_at_ms = same.map_or(input.now_ms, |p| p.first_failed_at_ms);
+    let notified_episode = same.and_then(|p| p.notified_episode.clone());
+    let backoff = runner_backoff_ms(consecutive_failures, input.poll_interval_ms);
+    let episode = runner_failure_episode(input.seat, &norm.fingerprint);
+    let notice = (!input.suppress_notice
+        && consecutive_failures >= RUNNER_FAILURE_STUCK_PASSES
+        && notified_episode.as_deref() != Some(episode.as_str()))
+    .then(|| PendingStuckNotice {
+        storage_key: runner_notice_key(input.seat),
+        episode: episode.clone(),
+        seat: input.seat.to_owned(),
+        seat_role: input.role.to_owned(),
+        cases: input.cases.clone(),
+        reason: StuckReason::RunnerFailed {
+            operation: input.op.as_str().to_owned(),
+            detail: norm.message.clone(),
+        },
+        last_reply: input.last_reply.clone(),
+        runner_episode: Some(episode),
+    });
+    let rec = RunnerErrorRecord {
+        role: input.role.to_owned(),
+        operation: input.op,
+        code: norm.code,
+        message: norm.message,
+        fingerprint: norm.fingerprint,
+        consecutive_failures,
+        first_failed_at_ms,
+        last_failed_at_ms: input.now_ms,
+        next_retry_at_ms: input.now_ms.saturating_add(backoff),
+        notified_episode,
+        work_digest: input.work_digest.map(ToOwned::to_owned),
+    };
+    let below_threshold = !rec.is_stuck();
+    map.insert(input.seat.to_owned(), rec);
+    home.write_state_map(RUNNER_ERRORS, &map)?;
+    if below_threshold {
+        home.clear_stuck_notice(&runner_notice_key(input.seat))?;
+        if input.op == RunnerOp::Wake {
+            home.clear_stuck_notice(input.seat)?;
+        }
+    }
+    Ok((should_log, notice))
+}
+
+fn clear_runner_failure_if(
+    home: &InstallationHome,
+    seat: &str,
+    pred: impl FnOnce(&RunnerErrorRecord) -> bool,
+) -> Result<(), String> {
+    let map: BTreeMap<String, RunnerErrorRecord> = home.read_state_map(RUNNER_ERRORS)?;
+    if map.get(seat).is_some_and(pred) {
+        home.clear_runner_failure(seat)?;
+    }
+    Ok(())
+}
+
 pub(super) fn run_seat_turn_pass(
     config: &HostConfig,
     home: &InstallationHome,
+    clock: &dyn Clock,
     (trail, err): (&mut OpenedTrail, &mut impl Write),
     seats: &[ActiveSeatInfo],
 ) -> Result<(), String> {
@@ -255,6 +388,7 @@ pub(super) fn run_seat_turn_pass(
         let mut ctx = SeatPassCtx {
             config,
             home,
+            clock,
             trail: &mut *trail,
             registry: &registry,
             seat: seat.clone(),
@@ -381,7 +515,10 @@ fn forget_lost_ref(home: &InstallationHome, seat: &str) -> Result<(), String> {
 struct CleanupCtx<'a> {
     config: &'a HostConfig,
     home: &'a InstallationHome,
+    clock: &'a dyn Clock,
+    backoff: BackoffPolicy,
     registry: &'a RunnerRegistry<'a>,
+    pending_notices: Vec<PendingStuckNotice>,
 }
 
 #[derive(Clone, Copy)]
@@ -470,10 +607,9 @@ where
 }
 
 pub(super) fn end_and_settle_seats<F>(
-    config: &HostConfig,
-    home: &InstallationHome,
+    (config, home, clock): (&HostConfig, &InstallationHome, &dyn Clock),
     (trail, err): (&mut OpenedTrail, &mut impl Write),
-    (ended, policy): (&[SeatId], RoutePolicy),
+    (ended, policy, backoff): (&[SeatId], RoutePolicy, BackoffPolicy),
     still_closable: F,
 ) -> Result<(), String>
 where
@@ -483,20 +619,23 @@ where
         return Ok(());
     }
     let registry = RunnerRegistry::new(config, home);
-    let ctx = CleanupCtx {
+    let mut ctx = CleanupCtx {
         config,
         home,
+        clock,
+        backoff,
         registry: &registry,
+        pending_notices: Vec::new(),
     };
     for sid in ended {
         end_and_settle_one_seat(
-            &ctx,
+            &mut ctx,
             (&mut *trail, &mut *err),
             (sid, policy),
             &still_closable,
         )?;
     }
-    Ok(())
+    flush_pending_stuck_notices(config, home, (trail, err), &ctx.pending_notices)
 }
 
 fn record_cleanup_report(
@@ -527,11 +666,17 @@ fn record_cleanup_report(
 }
 
 fn end_live_seat(
-    ctx: &CleanupCtx<'_>,
+    ctx: &mut CleanupCtx<'_>,
     (trail, err): (&mut OpenedTrail, &mut impl Write),
     (sid, role, binding): (&SeatId, String, SeatKey),
     (ref_id, policy): (&str, RoutePolicy),
 ) -> Result<bool, String> {
+    let now_ms = ctx.clock.now_utc_ms().as_i64();
+    if ctx.backoff == BackoffPolicy::Honor
+        && is_runner_backed_off(ctx.home, sid.as_str(), RunnerOp::End, None, now_ms)?
+    {
+        return Ok(false);
+    }
     let route = resolve_cleanup_route(ctx, (sid, &role, ref_id), policy)?;
     let poll_req = PollRequest {
         runner_ref: ref_id,
@@ -548,16 +693,17 @@ fn end_live_seat(
         seat: SeatRef {
             installation: ctx.config.name.clone(),
             seat: sid.as_str().to_owned(),
-            role,
+            role: role.clone(),
             binding,
         },
         runner_ref: ref_id,
         options: &route.options,
     };
     if let Err(e) = ctx.registry.end(&trail.engine, &route.runner, &req) {
-        report_seat_failure(err, sid.as_str(), &e)?;
+        record_end_failure(ctx, (trail, err), (sid, &role), (&e, now_ms))?;
         return Ok(false);
     }
+    ctx.home.clear_runner_failure(sid.as_str())?;
     if pre
         .as_ref()
         .is_some_and(|report| report.state == RunnerState::Working)
@@ -570,8 +716,39 @@ fn end_live_seat(
     Ok(true)
 }
 
+fn record_end_failure(
+    ctx: &mut CleanupCtx<'_>,
+    (trail, err): (&OpenedTrail, &mut impl Write),
+    (sid, role): (&SeatId, &str),
+    (raw_err, now_ms): (&str, i64),
+) -> Result<(), String> {
+    let cases = seat_case_strings(&trail.engine.seat_cases(sid));
+    let (should_log, notice) = record_runner_failure(
+        ctx.home,
+        &RunnerFailureInput {
+            seat: sid.as_str(),
+            role,
+            op: RunnerOp::End,
+            work_digest: None,
+            raw_err,
+            cases,
+            last_reply: read_seat_state(ctx.home, sid.as_str())
+                .ok()
+                .and_then(|s| s.last_reply),
+            now_ms,
+            poll_interval_ms: ctx.config.poll_interval_ms,
+            suppress_notice: ctx.backoff == BackoffPolicy::Bypass,
+        },
+    )?;
+    if ctx.backoff == BackoffPolicy::Bypass || should_log {
+        report_seat_failure(err, sid.as_str(), raw_err)?;
+    }
+    ctx.pending_notices.extend(notice);
+    Ok(())
+}
+
 fn end_and_settle_one_seat<F>(
-    ctx: &CleanupCtx<'_>,
+    ctx: &mut CleanupCtx<'_>,
     (trail, err): (&mut OpenedTrail, &mut impl Write),
     (sid, policy): (&SeatId, RoutePolicy),
     still_closable: &F,
@@ -617,6 +794,7 @@ where
     }
     ctx.home.remove_turn(sid.as_str())?;
     ctx.home.clear_stuck_notice(sid.as_str())?;
+    ctx.home.clear_runner_failure(sid.as_str())?;
     ctx.home.remove_seat_runner(sid.as_str())
 }
 
@@ -652,6 +830,7 @@ fn settle_ended_seat(
 struct SeatPassCtx<'a> {
     config: &'a HostConfig,
     home: &'a InstallationHome,
+    clock: &'a dyn Clock,
     trail: &'a mut OpenedTrail,
     registry: &'a RunnerRegistry<'a>,
     seat: ActiveSeatInfo,
@@ -713,6 +892,7 @@ fn end_polled_seat(
 ) -> Result<(), SeatPassError> {
     ctx.home.remove_turn(&ctx.seat.id)?;
     ctx.home.clear_stuck_notice(&ctx.seat.id)?;
+    ctx.home.clear_runner_failure(&ctx.seat.id)?;
     state.mark_lost(ref_id);
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
     hold_ref_on_trail(ctx, None)?;
@@ -737,11 +917,48 @@ fn sync_and_refresh_seat(ctx: &mut SeatPassCtx<'_>) -> Result<bool, String> {
 fn reset_wake_failed_turn(home: &InstallationHome, seat: &str) -> Result<(), String> {
     if home
         .read_turn(seat)?
-        .is_some_and(|rec| rec.phase == TurnPhase::WakeFailed)
+        .is_some_and(|rec| rec.is_wake_failure())
     {
         home.remove_turn(seat)?;
+        home.clear_stuck_notice(seat)?;
     }
     Ok(())
+}
+
+fn clear_poll_failure(
+    home: &InstallationHome,
+    seat: &str,
+    state: RunnerState,
+) -> Result<(), String> {
+    clear_runner_failure_if(home, seat, |r| {
+        r.operation == RunnerOp::Poll
+            || (r.operation == RunnerOp::Wake && state == RunnerState::Working)
+    })
+}
+
+fn is_pass_backed_off(ctx: &mut SeatPassCtx<'_>, now_ms: i64) -> Result<bool, SeatPassError> {
+    let map: BTreeMap<String, RunnerErrorRecord> = ctx.home.read_state_map(RUNNER_ERRORS)?;
+    let Some(rec) = map
+        .get(&ctx.seat.id)
+        .filter(|r| now_ms < r.next_retry_at_ms)
+    else {
+        return Ok(false);
+    };
+    match rec.operation {
+        RunnerOp::Poll => Ok(true),
+        RunnerOp::Wake => {
+            if !sync_and_refresh_seat(ctx)? {
+                return Ok(true);
+            }
+            let digest = ctx
+                .seat
+                .work
+                .digest()
+                .map_err(|e| format!("HOST_ERROR: {e}"))?;
+            Ok(rec.work_digest.as_deref() == Some(digest.as_str()))
+        }
+        RunnerOp::End => Ok(false),
+    }
 }
 
 fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
@@ -750,6 +967,10 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
     let Some(ref_id) = seat_ref(ctx, &mut state)? else {
         return wake_initial_seat(ctx, &mut state);
     };
+    let now_ms = ctx.clock.now_utc_ms().as_i64();
+    if is_pass_backed_off(ctx, now_ms)? {
+        return Ok(());
+    }
     let polled = match ctx.registry.poll(
         &ctx.trail.engine,
         &ctx.seat.id,
@@ -762,9 +983,10 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
         Ok(polled) => polled,
         Err(err) => {
             reset_wake_failed_turn(home, &ctx.seat.id)?;
-            return Err(SeatPassError::Runner(err));
+            return handle_poll_failure(ctx, state.last_reply.clone(), &err, now_ms);
         }
     };
+    clear_poll_failure(home, &ctx.seat.id, polled.state)?;
     record_on_trail(ctx, &polled)?;
     if state.apply_poll(&polled) {
         return end_polled_seat(ctx, &ref_id, &mut state);
@@ -774,10 +996,10 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
         return Ok(());
     }
     let seat = &ctx.seat;
-    let turn_marker = match polled.work.last() {
-        Some(w) => format!("turn:{}:{}", state.completed_turns, w.id.as_str()),
-        None => format!("turn:{}", state.completed_turns),
-    };
+    let turn_marker = polled.work.last().map_or_else(
+        || format!("turn:{}", state.completed_turns),
+        |w| format!("turn:{}:{}", state.completed_turns, w.id.as_str()),
+    );
     let snapshot = ThreadSnapshot {
         id: ref_id.clone(),
         title: format!("telar {} {} · {}", config.name, seat.id, seat.role),
@@ -791,12 +1013,51 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
     apply_pass_outcome(ctx, &ref_id, &mut state, prev.as_ref(), &snapshot)
 }
 
+fn record_seat_pass_failure(
+    ctx: &mut SeatPassCtx<'_>,
+    op: RunnerOp,
+    work_digest: Option<&str>,
+    (error, last_reply): (&str, Option<String>),
+    (now_ms, suppress_notice): (i64, bool),
+) -> Result<bool, String> {
+    let (should_log, notice) = record_runner_failure(
+        ctx.home,
+        &RunnerFailureInput {
+            seat: &ctx.seat.id,
+            role: &ctx.seat.role,
+            op,
+            work_digest,
+            raw_err: error,
+            cases: seat_case_strings(&ctx.seat.cases),
+            last_reply,
+            now_ms,
+            poll_interval_ms: ctx.config.poll_interval_ms,
+            suppress_notice,
+        },
+    )?;
+    ctx.pending_notices.extend(notice);
+    Ok(should_log)
+}
+
+fn handle_poll_failure(
+    ctx: &mut SeatPassCtx<'_>,
+    last_reply: Option<String>,
+    error: &str,
+    now_ms: i64,
+) -> Result<(), SeatPassError> {
+    let args = (error, last_reply);
+    if record_seat_pass_failure(ctx, RunnerOp::Poll, None, args, (now_ms, false))? {
+        return Err(SeatPassError::Runner(error.to_owned()));
+    }
+    Err(SeatPassError::StuckWake)
+}
+
 fn handle_wake_failure(
     ctx: &mut SeatPassCtx<'_>,
     prev: Option<&TurnRecord>,
     (thread, told_turn): (String, String),
     last_reply: Option<String>,
-    error: &str,
+    (digest, error): (&str, &str),
 ) -> Result<(), SeatPassError> {
     let cases = seat_case_strings(&ctx.seat.cases);
     let WakeFailure { record, notice } =
@@ -804,23 +1065,35 @@ fn handle_wake_failure(
             .map_err(|e| SeatPassError::Host(format!("HOST_ERROR: {e}")))?;
     let phase = record.phase;
     ctx.home.write_turn(&record)?;
-    if phase == TurnPhase::WakeFailed {
+    let ep = runner_failure_episode(
+        &ctx.seat.id,
+        &normalize_runner_failure(RunnerOp::Wake, error).fingerprint,
+    );
+    let err_map: BTreeMap<String, RunnerErrorRecord> = ctx.home.read_state_map(RUNNER_ERRORS)?;
+    let suppressed = err_map
+        .get(&ctx.seat.id)
+        .is_some_and(|rec| rec.notified_episode.as_deref() == Some(ep.as_str()));
+    let turn_notice = if let Some(token) = notice.filter(|_| !suppressed) {
+        let mut pending =
+            PendingStuckNotice::from_token(ctx.seat.role.clone(), &token, last_reply.clone());
+        pending.runner_episode = Some(ep);
+        ctx.pending_notices.push(pending);
+        true
+    } else {
+        false
+    };
+    let now_ms = ctx.clock.now_utc_ms().as_i64();
+    let should_log = record_seat_pass_failure(
+        ctx,
+        RunnerOp::Wake,
+        Some(digest),
+        (error, last_reply),
+        (now_ms, turn_notice),
+    )?;
+    if phase == TurnPhase::WakeFailed && should_log {
         return Err(SeatPassError::Runner(error.to_owned()));
     }
-    if let Some(token) = notice {
-        ctx.pending_notices.push(PendingStuckNotice::from_token(
-            ctx.seat.role.clone(),
-            &token,
-            last_reply,
-        ));
-    }
     Err(SeatPassError::StuckWake)
-}
-
-fn host_now() -> Result<TimestampMs, String> {
-    mint_clock_power()
-        .map(|clock| clock.now_utc_ms())
-        .map_err(|e| format!("HOST_ERROR: {e}"))
 }
 
 fn apply_pass_outcome(
@@ -831,14 +1104,20 @@ fn apply_pass_outcome(
     snapshot: &ThreadSnapshot,
 ) -> Result<(), SeatPassError> {
     let cases = seat_case_strings(&ctx.seat.cases);
-    let now_ms = host_now()?;
+    let now_ms = ctx.clock.now_utc_ms();
     let outcome = decide_turn(prev, &ctx.seat.work, cases, snapshot, now_ms)
         .map_err(|e| format!("HOST_ERROR: {e}"))?;
     match outcome {
-        TurnOutcome::SkipBusy | TurnOutcome::NoOp => Ok(()),
+        TurnOutcome::SkipBusy | TurnOutcome::NoOp => {
+            clear_runner_failure_if(ctx.home, &ctx.seat.id, |rec| rec.operation != RunnerOp::End)?;
+            Ok(())
+        }
         TurnOutcome::RecordOnly { record } => {
             if record.phase != TurnPhase::Stuck {
                 ctx.home.clear_stuck_notice(&ctx.seat.id)?;
+                clear_runner_failure_if(ctx.home, &ctx.seat.id, |rec| {
+                    rec.operation != RunnerOp::End
+                })?;
             }
             Ok(ctx.home.write_turn(&record)?)
         }
@@ -874,6 +1153,9 @@ fn execute_followup_wake(
 ) -> Result<(), SeatPassError> {
     let Some(turn) = build_seat_turn(ctx, digest.clone())? else {
         reset_wake_failed_turn(ctx.home, &ctx.seat.id)?;
+        clear_runner_failure_if(ctx.home, &ctx.seat.id, |rec| {
+            rec.operation == RunnerOp::Wake
+        })?;
         return Ok(());
     };
     let prompt = build_followup_prompt(ctx, kind, &digest)?;
@@ -896,14 +1178,15 @@ fn execute_followup_wake(
                 prev,
                 (ref_id.to_owned(), snapshot.turn_marker.clone()),
                 state.last_reply.clone(),
-                &err,
+                (&digest, &err),
             );
         }
     };
+    ctx.home.clear_runner_failure(&ctx.seat.id)?;
     persist_ctx_route(ctx)?;
     record_on_trail(ctx, &report)?;
     record.thread.clone_from(&report.runner_ref);
-    record.started_at_ms = Some(host_now()?.as_i64());
+    record.started_at_ms = Some(ctx.clock.now_utc_ms().as_i64());
     state.apply_wake(&report);
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
     ctx.home.clear_stuck_notice(&ctx.seat.id)?;
@@ -917,6 +1200,7 @@ fn record_initial_wake(
     digest: String,
     turn_before: u64,
 ) -> Result<(), SeatPassError> {
+    ctx.home.clear_runner_failure(&ctx.seat.id)?;
     persist_ctx_route(ctx)?;
     record_on_trail(ctx, report)?;
     let ref_id = report.runner_ref.clone();
@@ -927,7 +1211,7 @@ fn record_initial_wake(
         seat_case_strings(&ctx.seat.cases),
         (ref_id, format!("turn:{turn_before}")),
         digest,
-        host_now()?,
+        ctx.clock.now_utc_ms(),
     )
     .map_err(|e| format!("HOST_ERROR: {e}"))?;
     ctx.home.clear_stuck_notice(&ctx.seat.id)?;
@@ -941,7 +1225,22 @@ fn clear_initial_empty_work(
     if prev.is_some() {
         ctx.home.remove_turn(&ctx.seat.id)?;
     }
+    ctx.home.clear_runner_failure(&ctx.seat.id)?;
     ctx.home.clear_stuck_notice(&ctx.seat.id)
+}
+
+fn initial_wake_skipped(
+    ctx: &SeatPassCtx<'_>,
+    prev: Option<&TurnRecord>,
+    digest: &str,
+) -> Result<bool, String> {
+    if prev
+        .is_some_and(|p| p.phase == TurnPhase::Stuck && !p.is_wake_failure() && p.digest == digest)
+    {
+        return Ok(true);
+    }
+    let now_ms = ctx.clock.now_utc_ms().as_i64();
+    is_runner_backed_off(ctx.home, &ctx.seat.id, RunnerOp::Wake, Some(digest), now_ms)
 }
 
 fn wake_initial_seat(
@@ -960,14 +1259,14 @@ fn wake_initial_seat(
         .work
         .digest()
         .map_err(|e| format!("HOST_ERROR: {e}"))?;
-    if prev
-        .as_ref()
-        .is_some_and(|p| p.phase == TurnPhase::Stuck && p.digest == digest)
-    {
+    if initial_wake_skipped(ctx, prev.as_ref(), &digest)? {
         return Ok(());
     }
     let Some(turn) = build_seat_turn(ctx, digest.clone())? else {
         reset_wake_failed_turn(ctx.home, &ctx.seat.id)?;
+        clear_runner_failure_if(ctx.home, &ctx.seat.id, |rec| {
+            rec.operation == RunnerOp::Wake
+        })?;
         return Ok(());
     };
     let prompt = build_initial_prompt(ctx, &digest)?;
@@ -991,7 +1290,7 @@ fn wake_initial_seat(
                 prev.as_ref(),
                 (String::new(), format!("turn:{turn_before}")),
                 state.last_reply.clone(),
-                &err,
+                (&digest, &err),
             );
         }
     };
@@ -1202,6 +1501,7 @@ fn active_gate_notices(
             let episode = gate_fault_episode(case.id(), case.state().as_str(), check, fault);
             out.entry(key.clone())
                 .or_insert_with(|| PendingStuckNotice {
+                    storage_key: key.clone(),
                     episode,
                     seat: key,
                     seat_role: String::from("gate"),
@@ -1211,6 +1511,7 @@ fn active_gate_notices(
                         detail: fault.scoped_reason().to_owned(),
                     },
                     last_reply: None,
+                    runner_episode: None,
                 });
         }
     }
@@ -1277,6 +1578,9 @@ fn flush_pending_stuck_notices(
     trail.sync_from_store(slice::from_ref(config.spec.cases()))?;
     for item in pending {
         if let Some(notice) = deliver_stuck_notice(config, home, (trail, err), item)? {
+            if let Some(ep) = &item.runner_episode {
+                mark_runner_episode_notified(home, &item.seat, ep)?;
+            }
             writeln!(err, "{}", format_stuck_notice_line(&notice)).map_err(|e| e.to_string())?;
         }
     }
@@ -1304,7 +1608,7 @@ fn try_deliver_notice_to_role(
         (&case_id, &role_name),
         &notice,
     )? {
-        home.record_stuck_notice(&notice)?;
+        home.record_stuck_notice_at(&item.storage_key, &notice)?;
         return Ok(Some(notice));
     }
     Ok(None)

@@ -91,6 +91,31 @@
               }
             }
           },
+          "runnerErrors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "role",
+                "operation",
+                "code",
+                "message",
+                "consecutiveFailures",
+                "sinceMs",
+                "nextRetryAtMs"
+              ],
+              "properties": {
+                "role": { "$ref": "#/$defs/nonEmptyString" },
+                "operation": { "enum": ["wake", "poll", "end"] },
+                "code": { "$ref": "#/$defs/nonEmptyString" },
+                "message": { "type": "string" },
+                "consecutiveFailures": { "type": "integer", "minimum": 1 },
+                "sinceMs": { "type": "integer" },
+                "nextRetryAtMs": { "type": "integer" }
+              }
+            }
+          },
           "pinned": {
             "type": "array",
             "items": {

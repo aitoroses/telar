@@ -4,7 +4,7 @@ use super::context::{forget_active, refuse_seat_host};
 use super::draft::{OpenedTrail, TrailMode, close_plugins, open_trail_with};
 use super::home::{CliEnv, ConfigHome, InstallationHome, PauseState};
 use super::host::{hold_host_lock, load_host_state, mint_clock_power};
-use super::host_runner::{RoutePolicy, end_and_settle_seats};
+use super::host_runner::{BackoffPolicy, RoutePolicy, end_and_settle_seats};
 use super::refusal::{cli_refusal, render_refusal};
 use core::slice;
 use std::cell::RefCell;
@@ -107,11 +107,15 @@ fn settle_every_seat(
 ) -> Result<Settled, String> {
     let active = active_seat_ids(&opened.engine);
     opened.commit()?;
+    let clock = mint_clock_power()?;
     end_and_settle_seats(
-        config,
-        home,
+        (config, home, &clock),
         (&mut *opened, err),
-        (&active, RoutePolicy::AllowCurrentSeating),
+        (
+            &active,
+            RoutePolicy::AllowCurrentSeating,
+            BackoffPolicy::Bypass,
+        ),
         active_seat_ids,
     )?;
     opened.begin_write()?;

@@ -484,6 +484,12 @@ mod tests {
         assert!(!p3.contains("STUCK_NOTICE"), "{p3}");
         assert_eq!(world.turn_state("s-000001")["phase"], json!("wake-failed"));
 
+        let err_path = world.xdg[2].join("telar/acme/runner-errors.json");
+        let mut errs: Value =
+            serde_json::from_str(&fs::read_to_string(&err_path).unwrap()).unwrap();
+        errs["s-000001"]["nextRetryAtMs"] = json!(0);
+        fs::write(&err_path, serde_json::to_string_pretty(&errs).unwrap()).unwrap();
+
         let p4 = world.host_once_stderr();
         assert!(
             p4.contains("STUCK_NOTICE target=role:user seat=s-000001 role=chief cases=c-000002"),

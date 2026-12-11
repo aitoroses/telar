@@ -230,6 +230,7 @@ fn render_instance_extras(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<
     render_unobservable(idx, inst, lines);
     render_check_errors(idx, inst, lines);
     render_seat_key_errors(idx, inst, lines);
+    render_runner_errors(idx, inst, lines);
     render_pinned(idx, inst, lines);
     render_rotated(idx, inst, lines);
 }
@@ -314,6 +315,36 @@ fn render_seat_key_errors(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<
                 Style::Dim,
                 format!("/instances/{idx}/seatKeyErrors/{s_idx}/message"),
             ),
+        ]);
+    }
+}
+
+fn render_runner_errors(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<Line>) {
+    for (r_idx, item) in inst.runner_errors.iter().enumerate() {
+        let base = format!("/instances/{idx}/runnerErrors/{r_idx}");
+        let sp = |t: String, s, f| sourced(t, s, format!("{base}/{f}"));
+        lines.push(vec![
+            Span::gap(2),
+            Span::label("runner error"),
+            Span::gap(2),
+            sp(item.role.clone(), Style::Plain, "role"),
+            Span::gap(1),
+            sp(item.operation.clone(), Style::Dim, "operation"),
+            Span::gap(1),
+            sp(item.code.clone(), Style::State, "code"),
+            Span::label(":"),
+            Span::gap(1),
+            sp(item.message.clone(), Style::Dim, "message"),
+            Span::gap(1),
+            Span::label("("),
+            sp(
+                item.consecutive_failures.to_string(),
+                Style::Dim,
+                "consecutiveFailures",
+            ),
+            Span::gap(1),
+            Span::label("failures"),
+            Span::label(")"),
         ]);
     }
 }

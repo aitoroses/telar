@@ -5,11 +5,12 @@ mod tests {
     use telar_core::protocol::{CaseId, CheckId, RoleName, parse_exact_json};
     use telar_core::world::TimestampMs;
     use telar_std::host::{
-        CaseSeatStatus, CaseStatus, LAST_REPLY_MAX_CHARS, RunnerReport, RunnerState,
-        SeatRunnerState, SeatWork, StuckReason, ThreadSnapshot, ThreadStatus, Turn, TurnOutcome,
-        TurnPhase, TurnRecord, WakeFailure, WakeKind, cap_last_reply, classify_case_status,
-        decide_turn, initial_turn_record, parse_runner_report, record_turn_wake_failure,
-        resolve_stuck_role,
+        CaseSeatStatus, CaseStatus, LAST_REPLY_MAX_CHARS, MAX_RUNNER_BACKOFF_MS, RunnerOp,
+        RunnerReport, RunnerState, SeatRunnerState, SeatWork, StuckNotice, StuckReason,
+        StuckTarget, ThreadSnapshot, ThreadStatus, Turn, TurnOutcome, TurnPhase, TurnRecord,
+        WakeFailure, WakeKind, cap_last_reply, classify_case_status, decide_turn,
+        initial_turn_record, normalize_runner_failure, parse_runner_report,
+        record_turn_wake_failure, resolve_stuck_role, runner_backoff_ms, stuck_notice_rendered,
     };
 
     fn idle(turn: &str) -> ThreadSnapshot {
@@ -393,54 +394,85 @@ mod tests {
     fn stuck_second_pass_same_episode_raises_no_second_notice() {
         let work = work_with_debt("d1");
         let cases = vec![String::from("c-000001")];
-        let WakeFailure {
-            record: failed_once,
-            notice: n0,
-        } = record_turn_wake_failure(
-            None,
-            &work,
-            cases.clone(),
-            (String::from("thread-1"), String::from("turn:0")),
-            "boom",
-        )
-        .unwrap();
-        assert!(n0.is_none());
-        let WakeFailure {
-            record: stuck,
-            notice: first_notice,
-        } = record_turn_wake_failure(
-            Some(&failed_once),
-            &work,
-            cases.clone(),
-            (String::from("thread-1"), String::from("turn:0")),
-            "boom",
-        )
-        .unwrap();
-        assert!(first_notice.is_some());
-        assert_eq!(
+        let failed_once = fail_wake(None, &work, "boom");
+        assert!(failed_once.notice.is_none());
+        let stuck = fail_wake(Some(&failed_once.record), &work, "boom");
+        assert!(stuck.notice.is_some());
+        assert!(matches!(
             decide_turn(
-                Some(&stuck),
+                Some(&stuck.record),
                 &work,
                 cases.clone(),
                 &idle("turn:0"),
                 t(1_000)
             )
             .unwrap(),
-            TurnOutcome::NoOp
+            TurnOutcome::Wake {
+                kind: WakeKind::Work,
+                ..
+            }
+        ));
+        assert!(matches!(
+            decide_turn(Some(&stuck.record), &work, cases, &busy("turn:0"), t(1_500)).unwrap(),
+            TurnOutcome::RecordOnly { record } if record.phase == TurnPhase::Clear
+        ));
+        let still_stuck = fail_wake(Some(&stuck.record), &work, "boom");
+        assert_eq!(still_stuck.record.phase, TurnPhase::Stuck);
+        assert!(still_stuck.notice.is_none());
+
+        let changed = fail_wake(Some(&still_stuck.record), &work, "different failure");
+        assert_eq!(changed.record.phase, TurnPhase::WakeFailed);
+        assert!(changed.notice.is_none());
+        assert!(changed.record.notified_episode.is_none());
+        let changed_twice = fail_wake(Some(&changed.record), &work, "different failure");
+        assert_eq!(changed_twice.record.phase, TurnPhase::Stuck);
+        assert!(changed_twice.notice.is_some());
+        assert_ne!(
+            changed_twice.record.notified_episode,
+            stuck.record.notified_episode
         );
-        let WakeFailure {
-            record: still_stuck,
-            notice: second_notice,
-        } = record_turn_wake_failure(
-            Some(&stuck),
+    }
+
+    #[test]
+    fn ended_idle_without_acting_stays_stopped_on_idle_and_busy() {
+        let work = work_with_debt("d1");
+        let cases = vec![String::from("c-000001")];
+        let woken = initial_turn_record(
             &work,
-            cases,
+            cases.clone(),
             (String::from("thread-1"), String::from("turn:0")),
-            "boom",
+            work.digest().unwrap(),
+            t(2_000),
         )
         .unwrap();
-        assert_eq!(still_stuck.phase, TurnPhase::Stuck);
-        assert!(second_notice.is_none());
+        let TurnOutcome::MarkStuck {
+            record: idle_stuck, ..
+        } = decide_turn(
+            Some(&woken),
+            &work,
+            cases.clone(),
+            &idle("turn:1"),
+            t(3_000),
+        )
+        .unwrap()
+        else {
+            panic!("expected EndedIdleWithoutActing");
+        };
+        assert_eq!(
+            decide_turn(
+                Some(&idle_stuck),
+                &work,
+                cases.clone(),
+                &idle("turn:1"),
+                t(4_000)
+            )
+            .unwrap(),
+            TurnOutcome::NoOp
+        );
+        assert_eq!(
+            decide_turn(Some(&idle_stuck), &work, cases, &busy("turn:1"), t(5_000)).unwrap(),
+            TurnOutcome::SkipBusy
+        );
     }
 
     #[test]
@@ -693,5 +725,97 @@ mod tests {
         state.apply_wake(&report(RunnerState::Idle, Some("")));
         assert_eq!(state.completed_turns, 4);
         assert_eq!(state.last_reply, None);
+    }
+
+    #[test]
+    fn wake_failure_normalizes_volatile_timing_suffixes_and_runner_failed_renders() {
+        let work = work_with_debt("d1");
+        let first = fail_wake(
+            None,
+            &work,
+            "RUNNER_ERROR: runner:wake: process timed out after 10000ms; ran: bb show 0.3s, bb turns 9.7s (running at deadline)",
+        );
+        assert_eq!(first.record.phase, TurnPhase::WakeFailed);
+        assert!(first.notice.is_none());
+
+        let second = fail_wake(
+            Some(&first.record),
+            &work,
+            "RUNNER_ERROR: runner:wake: process timed out after 10000ms; ran: bb show 1.2s, bb turns 8.8s (running at deadline)",
+        );
+        assert_eq!(second.record.phase, TurnPhase::Stuck);
+        assert!(second.notice.is_some());
+
+        let notice = StuckNotice {
+            episode: String::from("runner:s-000001:abcdef012345"),
+            seat: String::from("s-000001"),
+            role: String::from("worker"),
+            cases: vec![String::from("c-000001")],
+            reason: StuckReason::RunnerFailed {
+                operation: String::from("poll"),
+                detail: String::from("connection refused"),
+            },
+            last_reply: None,
+            target: StuckTarget::Role {
+                role: String::from("lead"),
+            },
+        };
+        assert_eq!(
+            notice.reason.summary(),
+            "runner failed (poll): connection refused"
+        );
+        assert_eq!(
+            stuck_notice_rendered(&notice),
+            "telar stuck notice: case c-000001 (worker on s-000001) is stuck: runner failed (poll): connection refused."
+        );
+    }
+
+    #[test]
+    fn runner_backoff_doubles_and_caps_at_five_minutes() {
+        assert_eq!(runner_backoff_ms(0, 5_000), 0);
+        assert_eq!(runner_backoff_ms(1, 0), 0);
+        assert_eq!(runner_backoff_ms(1, 5_000), 5_000);
+        assert_eq!(runner_backoff_ms(2, 5_000), 10_000);
+        assert_eq!(runner_backoff_ms(3, 5_000), 20_000);
+        assert_eq!(runner_backoff_ms(4, 5_000), 40_000);
+        assert_eq!(runner_backoff_ms(5, 5_000), 80_000);
+        assert_eq!(runner_backoff_ms(6, 5_000), 160_000);
+        assert_eq!(runner_backoff_ms(7, 5_000), MAX_RUNNER_BACKOFF_MS);
+        assert_eq!(runner_backoff_ms(6, 10_000), MAX_RUNNER_BACKOFF_MS);
+        assert_eq!(runner_backoff_ms(100, 60_000), MAX_RUNNER_BACKOFF_MS);
+        assert_eq!(runner_backoff_ms(u32::MAX, 5_000), MAX_RUNNER_BACKOFF_MS);
+        assert_eq!(runner_backoff_ms(1, u64::MAX), MAX_RUNNER_BACKOFF_MS);
+    }
+
+    #[test]
+    fn normalize_runner_failure_strips_ran_suffix_durations_and_whitespace() {
+        let a = normalize_runner_failure(
+            RunnerOp::Poll,
+            "RUNNER_ERROR: runner:poll: process_error: process timed out after 10000ms; ran: bb thread show 0.3s, bb thread turns 9.7s (running at deadline)",
+        );
+        let b = normalize_runner_failure(
+            RunnerOp::Poll,
+            "RUNNER_ERROR: runner:poll: process_error:   process timed out\n after 10042ms; ran: bb thread show 1.1s",
+        );
+        assert_eq!(a.code, "RUNNER_ERROR");
+        assert_eq!(a.message, "process_error: process timed out after 10000ms");
+        assert_eq!(a.fingerprint, b.fingerprint);
+
+        let c = normalize_runner_failure(RunnerOp::Wake, "timeout 1");
+        let d = normalize_runner_failure(RunnerOp::Wake, "timeout 2");
+        assert_ne!(c.fingerprint, d.fingerprint);
+
+        let refusal = normalize_runner_failure(
+            RunnerOp::Wake,
+            r#"{"code":"RUNNER_NOT_FOUND","message":"runner executable \"foo\" was not found","fix":"install it"}"#,
+        );
+        assert_eq!(refusal.code, "RUNNER_NOT_FOUND");
+        assert_eq!(refusal.message, r#"runner executable "foo" was not found"#);
+
+        let poll_refusal = normalize_runner_failure(
+            RunnerOp::Poll,
+            r#"{"code":"RUNNER_NOT_FOUND","message":"runner executable \"foo\" was not found","fix":"install it"}"#,
+        );
+        assert_ne!(refusal.fingerprint, poll_refusal.fingerprint);
     }
 }

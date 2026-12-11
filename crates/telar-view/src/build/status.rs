@@ -2,7 +2,8 @@ use super::lib::{CaseAgeInput, case_age, iso};
 use crate::doc::{
     CasesScope, StatusActionableDoc, StatusCheckDoc, StatusCheckErrorDoc, StatusDoc,
     StatusErrorDoc, StatusIdleDoc, StatusInstanceDoc, StatusPinnedDoc, StatusRotatedDoc,
-    StatusSeatKeyErrorDoc, StatusSinceDoc, StatusStuckDoc, StatusUnobservableDoc, StatusWaitingDoc,
+    StatusRunnerErrorDoc, StatusSeatKeyErrorDoc, StatusSinceDoc, StatusStuckDoc,
+    StatusUnobservableDoc, StatusWaitingDoc,
 };
 use std::collections::BTreeSet;
 use telar_core::case::{CasePhase, CaseSnapshot, MissingNeed, ReplayedWorld};
@@ -56,6 +57,7 @@ pub struct StatusInstanceInput {
     pub unobservable: Vec<StatusUnobservableDoc>,
     pub check_errors: Vec<StatusCheckErrorDoc>,
     pub seat_key_errors: Vec<StatusSeatKeyErrorDoc>,
+    pub runner_errors: Vec<StatusRunnerErrorDoc>,
     pub pinned: Vec<StatusPinnedDoc>,
     pub rotated_seats: Vec<StatusRotatedDoc>,
     pub checks: Option<Vec<StatusCheckDoc>>,
@@ -324,6 +326,7 @@ fn build_instance_doc(inst: &StatusInstanceInput, now: TimestampMs) -> StatusIns
         unobservable: inst.unobservable.clone(),
         check_errors: inst.check_errors.clone(),
         seat_key_errors: inst.seat_key_errors.clone(),
+        runner_errors: inst.runner_errors.clone(),
         pinned: inst.pinned.clone(),
         rotated_seats: inst.rotated_seats.clone(),
         checks: inst.checks.clone(),

@@ -15,8 +15,8 @@ use super::home::{
 };
 use super::host_openings::open_initial_cases;
 use super::host_runner::{
-    ActiveSeatInfo, RoutePolicy, build_seat_work, end_and_settle_seats, observe_check_command,
-    reconcile_gate_stuck_notices, run_seat_turn_pass,
+    ActiveSeatInfo, BackoffPolicy, RoutePolicy, build_seat_work, end_and_settle_seats,
+    observe_check_command, reconcile_gate_stuck_notices, run_seat_turn_pass,
 };
 use super::installation::{CONFIG, LOCK, read_module_in, verify_locked_imports};
 use super::observers::observe_in_installation;
@@ -25,6 +25,7 @@ use super::runner_impl::InstallationWorld;
 use super::seat_identity::{is_manual_holder, manual_holder};
 use super::show::{ended_seat_ids, uncovered_debts};
 use super::sources::{SourceReports, poll_sources};
+use super::watch::WatchEnv;
 use super::{Streams, default_evaluators, default_validators};
 use core::slice;
 use core::time::Duration;
@@ -256,9 +257,43 @@ pub(super) fn ensure_trail_initialized(
     commit
 }
 
+pub fn host_once_with_clock<O: Write, E: Write>(
+    env: WatchEnv,
+    clock: &dyn Clock,
+    out: &mut O,
+    err: &mut E,
+) -> io::Result<ExitCode> {
+    let dir = env.cwd.clone();
+    let cli_env = env.into_cli_env();
+    let mut streams = Streams::new(out, err, super::args::Format::Text);
+    let mut run = || -> Result<(), String> {
+        let loaded = load_host_state(&dir)?;
+        let home = InstallationHome::resolve(&loaded.config.name, &cli_env)?;
+        drop(home.ensure_created(&loaded.config.checkout_dir)?);
+        let _held = hold_host_lock(&home).map_err(|r| render_refusal(&r))?;
+        ensure_trail_initialized(&loaded.config, &loaded.plugins, &home)?;
+        let mut reports = SourceReports::default();
+        execute_pass_with_clock(&loaded, &home, clock, (&mut reports, streams.err))
+    };
+    match run() {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(msg) => streams.failed(&msg),
+    }
+}
+
 pub(super) fn execute_pass(
     loaded: &LoadedHost,
     home: &InstallationHome,
+    (reports, err): (&mut SourceReports, &mut impl Write),
+) -> Result<(), String> {
+    let clock = mint_clock_power()?;
+    execute_pass_with_clock(loaded, home, &clock, (reports, err))
+}
+
+fn execute_pass_with_clock(
+    loaded: &LoadedHost,
+    home: &InstallationHome,
+    clock: &dyn Clock,
     (reports, err): (&mut SourceReports, &mut impl Write),
 ) -> Result<(), String> {
     let trail = home.trail_path_str()?;
@@ -272,7 +307,7 @@ pub(super) fn execute_pass(
     let outcome = if read_config_fingerprint(&loaded.config.checkout_dir, &loaded.watched_locals)
         == loaded.fingerprint
     {
-        execute_opened_pass(&mut opened, loaded, home, (reports, &mut *err))
+        execute_opened_pass(&mut opened, loaded, home, clock, (reports, &mut *err))
     } else {
         Ok(())
     };
@@ -284,15 +319,21 @@ fn execute_opened_pass(
     opened: &mut OpenedTrail,
     loaded: &LoadedHost,
     home: &InstallationHome,
+    clock: &dyn Clock,
     (reports, err): (&mut SourceReports, &mut impl Write),
 ) -> Result<(), String> {
     let config = &loaded.config;
     adopt_and_move_for_host(opened, (&config.spec, &loaded.module, home))?;
-    let attempted_displaced = close_displaced_seats(opened, config, home, &mut *err)?;
-    let seats = prepare_pass_state(opened, config, home, (reports, &mut *err))?;
-    run_seat_turn_pass(config, home, (opened, &mut *err), &seats)?;
-    close_ended_seats(opened, config, home, &mut *err, &attempted_displaced)?;
-    home.write_last_pass(mint_clock_power()?.now_utc_ms())?;
+    let attempted_displaced = close_displaced_seats(opened, config, home, clock, &mut *err)?;
+    let seats = prepare_pass_state(opened, config, home, clock, (reports, &mut *err))?;
+    run_seat_turn_pass(config, home, clock, (opened, &mut *err), &seats)?;
+    close_ended_seats(
+        opened,
+        (config, home, clock),
+        &mut *err,
+        &attempted_displaced,
+    )?;
+    home.write_last_pass(clock.now_utc_ms())?;
     home.clear_last_error()
 }
 
@@ -300,6 +341,7 @@ fn close_displaced_seats(
     opened: &mut OpenedTrail,
     config: &HostConfig,
     home: &InstallationHome,
+    clock: &dyn Clock,
     err: &mut impl Write,
 ) -> Result<BTreeSet<SeatId>, String> {
     let displaced = opened.engine.mismatched_seat_ids();
@@ -309,10 +351,9 @@ fn close_displaced_seats(
     let attempted: BTreeSet<SeatId> = displaced.iter().cloned().collect();
     opened.commit()?;
     end_and_settle_seats(
-        config,
-        home,
+        (config, home, clock),
         (&mut *opened, err),
-        (&displaced, RoutePolicy::RequireStored),
+        (&displaced, RoutePolicy::RequireStored, BackoffPolicy::Honor),
         Engine::mismatched_seat_ids,
     )?;
     opened.begin_write()?;
@@ -341,9 +382,10 @@ fn prepare_pass_state(
     opened: &mut OpenedTrail,
     config: &HostConfig,
     home: &InstallationHome,
+    clock: &dyn Clock,
     (reports, err): (&mut SourceReports, &mut impl Write),
 ) -> Result<Vec<ActiveSeatInfo>, String> {
-    advance_live_clock(opened)?;
+    advance_live_clock(opened, clock)?;
     open_initial_cases(opened, &config.initial_cases)?;
     poll_sources(opened, config, home, reports, err)?;
     let faults = observe_awaited_checks(opened, config, home, err)?;
@@ -355,8 +397,8 @@ fn prepare_pass_state(
     Ok(seats)
 }
 
-fn advance_live_clock(opened: &mut OpenedTrail) -> Result<(), String> {
-    let wall = mint_clock_power()?.now_utc_ms();
+fn advance_live_clock(opened: &mut OpenedTrail, clock: &dyn Clock) -> Result<(), String> {
+    let wall = clock.now_utc_ms();
     let current = opened.engine.clock_mut().now_utc_ms();
     let next = TimestampMs::new(wall.as_i64().max(current.as_i64()));
     opened.engine.clock_mut().set(next);
@@ -574,10 +616,12 @@ fn seat_dedup_key(role: &RoleName, binding: &SeatKey, labels: &SeatLabels) -> St
 }
 
 fn collect_active_seat_info(engine: &TrailEngine, config: &HostConfig) -> Vec<ActiveSeatInfo> {
+    let ended: BTreeSet<SeatId> = ended_seat_ids(engine).into_iter().collect();
     let mut out = Vec::new();
     for (seat_id, record) in engine.seats() {
         if record.as_active().is_none()
             || !engine.seat_matches_binding(seat_id)
+            || ended.contains(seat_id)
             || is_manual_role(config, record.role().as_str())
             || is_manual_holder(record.holder())
         {
@@ -602,8 +646,7 @@ fn collect_active_seat_info(engine: &TrailEngine, config: &HostConfig) -> Vec<Ac
 
 fn close_ended_seats(
     opened: &mut OpenedTrail,
-    config: &HostConfig,
-    home: &InstallationHome,
+    (config, home, clock): (&HostConfig, &InstallationHome, &dyn Clock),
     err: &mut impl Write,
     skip: &BTreeSet<SeatId>,
 ) -> Result<(), String> {
@@ -616,10 +659,13 @@ fn close_ended_seats(
         .collect();
     opened.commit()?;
     end_and_settle_seats(
-        config,
-        home,
+        (config, home, clock),
         (&mut *opened, err),
-        (&ended, RoutePolicy::AllowCurrentSeating),
+        (
+            &ended,
+            RoutePolicy::AllowCurrentSeating,
+            BackoffPolicy::Honor,
+        ),
         ended_seat_ids,
     )
 }
