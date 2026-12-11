@@ -161,12 +161,12 @@ pub(super) enum Verb {
     Update,
     #[command(
         about = "Check telar.config.ts, or check all non-paused registered instances",
-        after_help = "Examples:\n  telar check\n  telar check --all\n  telar check --all --json"
+        after_help = "Examples:\n  telar check\n  telar check --json\n  telar check --all\n  telar check --all --json"
     )]
     Check {
         #[arg(long, help = "Check every non-paused registered instance")]
         all: bool,
-        #[arg(long, requires = "all", help = "Print JSON (with --all)")]
+        #[arg(long, help = "Print JSON")]
         json: bool,
     },
     #[command(

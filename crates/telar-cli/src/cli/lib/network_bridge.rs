@@ -67,10 +67,17 @@ struct ParsedTarget {
     timeout: Duration,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NetworkAccess {
+    Full,
+    ReadOnly,
+}
+
 pub(super) struct GrantedJsNetworkBridge {
     roster: RosterSpec,
     piece: Mutex<Option<PieceId>>,
     backend: NetworkBackend,
+    access: NetworkAccess,
     last_refusal: Mutex<Option<Refusal>>,
 }
 
@@ -88,10 +95,19 @@ impl GrantedBridge for GrantedJsNetworkBridge {
 
 impl GrantedJsNetworkBridge {
     pub(super) fn new(config: &HostConfig) -> Self {
+        Self::live(config.spec.roster().clone(), NetworkAccess::Full)
+    }
+
+    pub(super) const fn new_read_only(roster: RosterSpec) -> Self {
+        Self::live(roster, NetworkAccess::ReadOnly)
+    }
+
+    const fn live(roster: RosterSpec, access: NetworkAccess) -> Self {
         Self {
-            roster: config.spec.roster().clone(),
+            roster,
             piece: Mutex::new(None),
             backend: NetworkBackend::Live,
+            access,
             last_refusal: Mutex::new(None),
         }
     }
@@ -101,6 +117,7 @@ impl GrantedJsNetworkBridge {
             roster,
             piece: Mutex::new(None),
             backend: NetworkBackend::Stub(stubs),
+            access: NetworkAccess::Full,
             last_refusal: Mutex::new(None),
         }
     }
@@ -115,6 +132,11 @@ impl GrantedJsNetworkBridge {
     }
 
     fn issue_power(&self, target: &ParsedTarget, prefix: &str) -> Result<GrantedNetwork, Refusal> {
+        if self.access == NetworkAccess::ReadOnly
+            && !matches!(target.method, HttpMethod::Get | HttpMethod::Head)
+        {
+            return Err(read_only_refused(target, prefix));
+        }
         let origin = AllowedOrigin::new(
             target.scheme,
             target.authority.clone(),
@@ -273,7 +295,10 @@ fn resolve_explicit_secret(
         return Err(invalid_secret_ref(secret_ref));
     };
     if matches!(parsed, SecretRef::GithubToken)
-        && !matches!(ctx.piece.kind(), PieceKind::Observer | PieceKind::Action)
+        && !matches!(
+            ctx.piece.kind(),
+            PieceKind::Observer | PieceKind::Action | PieceKind::InstallWarn
+        )
     {
         return Err(github_secret_piece_refused(ctx.piece));
     }
@@ -485,6 +510,17 @@ fn split_authority_and_path(rest: &str) -> (&str, String) {
     }
 }
 
+fn read_only_refused(t: &ParsedTarget, prefix: &str) -> Refusal {
+    cli_refusal(
+        "GRANT_REFUSED",
+        format!(
+            "read-only network access refuses {} {}://{}{prefix}",
+            t.method, t.scheme, t.authority
+        ),
+        "Use GET or HEAD inside read-only network hooks such as install:warn.",
+    )
+}
+
 fn grant_refused(grantee: &str, t: &ParsedTarget, prefix: &str) -> Refusal {
     cli_refusal(
         "GRANT_REFUSED",
@@ -505,12 +541,12 @@ fn github_secret_piece_refused(piece: &PieceId) -> Refusal {
     cli_refusal(
         "GRANT_REFUSED",
         format!(
-            "secret {GITHUB_TOKEN_SECRET_REF:?} is only allowed for observers and actions, not {} {}",
+            "secret {GITHUB_TOKEN_SECRET_REF:?} is only allowed for observers, actions, and install:warn, not {} {}",
             piece.kind().as_str(),
             piece.as_str()
         ),
         format!(
-            "Use bearerSecret {GITHUB_TOKEN_SECRET_REF:?} only from a granted observer or action."
+            "Use bearerSecret {GITHUB_TOKEN_SECRET_REF:?} only from a granted observer or action, or install:warn."
         ),
     )
 }
@@ -909,6 +945,52 @@ mod tests {
                 .unwrap_err()
                 .code(),
             "INVALID_NETWORK_REQUEST"
+        );
+    }
+
+    #[test]
+    fn github_token_secret_allows_install_warn_under_read_only_grant() {
+        let roster = roster_from_checks_and_grants(
+            r#"{"ci":{"input":"empty","observe":{"observer":"acme/observe/ci/1","params":{}}}}"#,
+            r#"{"acme":{"network":[{"scheme":"https","authority":"api.github.com","methods":["GET"],"pathPrefixes":["/repos/"],"secrets":["github:token"]},{"scheme":"https","authority":"api.github.com","methods":["POST"],"pathPrefixes":["/repos/"]}]}}"#,
+        );
+        let get_repo = target_for(
+            NetworkScheme::Https,
+            "api.github.com",
+            HttpMethod::Get,
+            "/repos/o/r/releases",
+        );
+        let req = req_for(
+            "https://api.github.com/repos/o/r/releases",
+            Some("github:token"),
+        );
+        let run = |piece: &PieceId, tok: Option<&str>| {
+            resolve_auth_with(
+                AuthContext {
+                    roster: &roster,
+                    backend: &NetworkBackend::Live,
+                    piece,
+                    origin: &get_repo.1,
+                    target: &get_repo.0,
+                    req: &req,
+                },
+                |_| Ok(String::new()),
+                || tok.map(str::to_owned),
+            )
+        };
+        let piece = PieceId::install_warn("acme");
+        assert_eq!(
+            run(&piece, Some("ghp_warn_tok")).unwrap().headers,
+            vec![(
+                String::from("Authorization"),
+                String::from("Bearer ghp_warn_tok")
+            )]
+        );
+        assert_eq!(run(&piece, None).unwrap_err().code(), "SECRET_NOT_FOUND");
+        let parsed = PieceId::parse("acme/install/warn/1").unwrap();
+        assert_eq!(
+            run(&parsed, Some("ghp_warn_tok")).unwrap_err().code(),
+            "GRANT_REFUSED"
         );
     }
 }

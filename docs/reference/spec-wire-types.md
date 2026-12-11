@@ -677,7 +677,7 @@ type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 
 export const check: Eq<WorldNetworkRequest, { readonly url: string; readonly method?: WorldHttpMethod; readonly headers?: Readonly<Record<string, string>>; readonly body?: string; readonly bearerSecret?: string; readonly timeoutMs?: number }> = true;
 ```
 
-Request passed to [`WorldPowers`](#worldpowers)`.network`, carrying `url` plus optional `method`, `headers`, `body`, `bearerSecret` (`"env:NAME"` or `"github:token"` for `https://api.github.com` from observers and actions, resolved in Rust after grant checks), and `timeoutMs`. See [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants) and [Grants and secrets](actions.md#grants-and-secrets).
+Request passed to [`WorldPowers`](#worldpowers)`.network`, carrying `url` plus optional `method`, `headers`, `body`, `bearerSecret` (`"env:NAME"` or `"github:token"` for `https://api.github.com` from observers, actions, and `install:warn`, resolved in Rust after grant checks), and `timeoutMs`. See [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants) and [Grants and secrets](actions.md#grants-and-secrets).
 
 ### `WorldNetworkResponse`
 

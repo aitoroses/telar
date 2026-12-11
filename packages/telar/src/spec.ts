@@ -2,6 +2,8 @@ export {
   PluginCallError,
   defineInstallation,
   type AdmissionProblem,
+  type CheckWarnPowers,
+  type CheckWarning,
   type ConfiguredInstallation,
   type DeclareFrame,
   type DefineInstallationInput,

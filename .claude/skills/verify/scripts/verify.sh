@@ -50,7 +50,7 @@ cmd_build() {
 
 cmd_doctor() {
     local problems=0 pkgid want got stale
-    for tool in cargo jq sqlite3; do
+    for tool in cargo jq; do
         command -v "$tool" >/dev/null || { echo "MISSING tool $tool"; problems=1; }
     done
     [ "$problems" -eq 0 ] || exit 1
@@ -196,6 +196,7 @@ home_trail() {
 
 cmd_trail() {
     local run_dir="${1:?run-dir}" installation="${2:?installation}" scratch trail
+    command -v sqlite3 >/dev/null || { echo "MISSING tool sqlite3" >&2; exit 1; }
     scratch="$(scratch_of "$run_dir")"
     trail="$(home_trail "$scratch" "$installation")"
     [ -f "$trail" ] || { echo "no trail at $trail" >&2; exit 1; }
@@ -206,6 +207,7 @@ cmd_trail() {
 
 cmd_tamper() {
     local run_dir="${1:?run-dir}" installation="${2:?installation}" name="${3:?name}" sql="${4:-}" scratch trail clean
+    command -v sqlite3 >/dev/null || { echo "MISSING tool sqlite3" >&2; exit 1; }
     scratch="$(scratch_of "$run_dir")"
     trail="$(home_trail "$scratch" "$installation")"
     clean="$scratch/$installation.clean.sqlite"

@@ -34,7 +34,7 @@ export interface WorldNetworkRequest {
   readonly method?: WorldHttpMethod;
   readonly headers?: Readonly<Record<string, string>>;
   readonly body?: string;
-  /** Secret reference ("env:NAME" for HTTPS or loopback HTTP, or "github:token" for https://api.github.com from observers and actions), resolved in Rust after grant checks. */
+  /** Secret reference ("env:NAME" for HTTPS or loopback HTTP, or "github:token" for https://api.github.com from observers, actions, and install:warn), resolved in Rust after grant checks. */
   readonly bearerSecret?: string;
   readonly timeoutMs?: number;
 }

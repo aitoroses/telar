@@ -38,7 +38,12 @@ import {
 } from "./view.js";
 import { ObserverError, type AnyObserver } from "./observer.js";
 import { ActionError, type RunnableAction } from "./pieces.js";
-import { PowerError, hostWorldPowers } from "./powers.js";
+import {
+  PowerError,
+  hostWorldPowers,
+  type WorldNetworkRequest,
+  type WorldNetworkResponse,
+} from "./powers.js";
 import { RunnerError, type AnyRunner, type RunnerPoint } from "./runner.js";
 import { SourceError, type AnySource, type SourcesConfig } from "./source.js";
 import type { TelarScenarioV1 } from "./scenario/types.js";
@@ -51,6 +56,16 @@ export interface AdmissionProblem {
   readonly path: string;
   readonly message: string;
   readonly fix: string;
+}
+
+export interface CheckWarning {
+  readonly path: string;
+  readonly message: string;
+  readonly fix: string;
+}
+
+export interface CheckWarnPowers {
+  readonly network?: (req: WorldNetworkRequest) => WorldNetworkResponse;
 }
 
 export interface InstallationConfigBase<
@@ -142,6 +157,7 @@ export interface DefineInstallationInput<
   readonly pack?: (config: OutputConfig, spec: TelarSpecV1) => readonly unknown[];
   readonly test?: (config: OutputConfig, spec: TelarSpecV1) => Iterable<InstallationTest>;
   readonly admit?: (config: OutputConfig) => readonly AdmissionProblem[];
+  readonly warn?: (config: OutputConfig, powers: CheckWarnPowers) => readonly CheckWarning[];
   readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>;
   readonly views?: readonly View[];
   /** @deprecated Use `views` with `defineView` instead. */
@@ -245,6 +261,7 @@ interface RuntimeInstallInput {
   pack?(config: RuntimeConfigBase, spec: TelarSpecV1): readonly unknown[];
   test?(config: RuntimeConfigBase, spec: TelarSpecV1): Iterable<InstallationTest>;
   admit?(config: RuntimeConfigBase): readonly AdmissionProblem[];
+  warn?(config: RuntimeConfigBase, powers: CheckWarnPowers): readonly CheckWarning[];
   readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>;
   readonly views?: readonly View[];
   readonly queries?: readonly Query[];
@@ -258,6 +275,25 @@ interface RuntimeInstallInput {
   readonly capabilities?: readonly string[];
   readonly opens?: readonly string[];
   readonly wraps?: readonly string[];
+}
+
+function checkWarnPowers(hasNetworkCapability: boolean): CheckWarnPowers {
+  if (!hasNetworkCapability || typeof Reflect.get(globalThis, "__telar_network") !== "function") {
+    return Object.freeze({});
+  }
+  const world = hostWorldPowers();
+  return Object.freeze({
+    network(req: WorldNetworkRequest): WorldNetworkResponse {
+      const method = (req.method ?? "GET").toUpperCase();
+      if (method !== "GET" && method !== "HEAD") {
+        throw new PowerError(
+          "GRANT_REFUSED",
+          `install:warn network power is read-only (GET and HEAD only, got ${method})`,
+        );
+      }
+      return world.network(req);
+    },
+  });
 }
 
 function viewTable(views: readonly View[]): ReadonlyMap<string, View> {
@@ -723,6 +759,7 @@ export function defineInstallation(
     ...[...upcasters.keys()].map((id) => `${UPCASTER_POINT}${id}`),
     ...(observers.size > 0 ? ["observer:observe"] : []),
     ...(actions.size > 0 ? ["action:run"] : []),
+    ...(input.warn !== undefined ? ["install:warn"] : []),
   ];
   const declare: DeclareFrame = Object.freeze({
     type: "declare",
@@ -807,6 +844,14 @@ export function defineInstallation(
         const cfg = readConfigArg(args, input);
         const problems = input.admit !== undefined ? [...input.admit(cfg)] : [];
         return { type: "answer", id, value: problems };
+      }
+      if (point === "install:warn") {
+        const cfg = readConfigArg(args, input);
+        const warnings =
+          input.warn !== undefined
+            ? [...input.warn(cfg, checkWarnPowers(declare.capabilities.includes("network")))]
+            : [];
+        return { type: "answer", id, value: warnings };
       }
       if (point === "install:spec") {
         const cfg = readConfigArg(args, input);

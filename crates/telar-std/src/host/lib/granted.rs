@@ -8,6 +8,7 @@ pub enum PieceKind {
     Runner,
     Source,
     Hook,
+    InstallWarn,
     Other,
 }
 
@@ -20,6 +21,7 @@ impl PieceKind {
             Self::Runner => "runner",
             Self::Source => "source",
             Self::Hook => "hook",
+            Self::InstallWarn => "install-warn",
             Self::Other => "piece",
         }
     }
@@ -64,6 +66,15 @@ impl PieceId {
             grantee: grantee.to_owned(),
             kind: PieceKind::from_segment(segment),
         })
+    }
+
+    #[must_use]
+    pub fn install_warn(grantee: &str) -> Self {
+        Self {
+            id: format!("{grantee}/install/warn/1"),
+            grantee: grantee.to_owned(),
+            kind: PieceKind::InstallWarn,
+        }
     }
 
     fn of_call(point: &str, args: &Value) -> Option<Self> {
@@ -261,5 +272,18 @@ mod tests {
             .unwrap();
             assert_eq!(got.kind(), expected, "{point}");
         }
+    }
+
+    #[test]
+    fn install_warn_piece_has_dedicated_kind_distinct_from_parse() {
+        let piece = PieceId::install_warn("acme");
+        assert_eq!(
+            (piece.as_str(), piece.grantee(), piece.kind()),
+            ("acme/install/warn/1", "acme", PieceKind::InstallWarn)
+        );
+        assert_eq!(
+            PieceId::parse("acme/install/warn/1").unwrap().kind(),
+            PieceKind::Other
+        );
     }
 }

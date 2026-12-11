@@ -29,7 +29,7 @@ $S doctor
 
 Read only. It checks its tools first, so a missing tool is reported before anything uses it. It prints `doctor: ok telar <version> <binary> head <sha>` and exits 0, or names each problem and exits 1:
 
-- `MISSING tool cargo|jq|sqlite3`: install it. The plugin stub needs `jq` and trail evidence needs `sqlite3`.
+- `MISSING tool cargo|jq`: install it. The plugin stub needs `jq`; `trail` and `tamper` also check for `sqlite3` when invoked.
 - `MISSING binary`: run `$S build`.
 - `VERSION`: the binary's `--version` differs from `telar-cli`'s `Cargo.toml` version.
 - `STALE <file>`: a source file under `crates/`, `Cargo.toml` or `Cargo.lock` is newer than the binary. Rebuild before you trust any result.

@@ -9,6 +9,11 @@ TypeScript types exported by `telar/std` for [verdicts](../learn/06-std-patterns
 import type { JudgmentAccuracyRow } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<JudgmentAccuracyRow, { readonly question: string; readonly questionVersion: string; readonly rung: number; readonly labelled: number; readonly correct: number; readonly unlabelled: number; readonly accuracy: number | null }> = true;
 ```
 Decoded row returned by [`judgmentAccuracy`](std.md#judgmentaccuracy) grouped by `question`, `questionVersion`, and `rung`, reporting `labelled` (confident predictions with an override truth), `correct` (labelled predictions matching that truth), and `unlabelled` (confident predictions without one) counts plus `accuracy` (`correct / labelled`, or `null` when `labelled === 0`); see [Judgment](../learn/06-std-patterns.md#judgment).
+### `WaivedFindingRow`
+```ts
+import type { WaivedFindingRow } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<WaivedFindingRow, { readonly case: string; readonly child: string; readonly waiverFact: string; readonly title: string; readonly reason: string; readonly detail: string }> = true;
+```
+Decoded row returned by [`waivedFindings`](std.md#waivedfindings) listing each waived child finding (`case`, `child`, `waiverFact`, `title`, `detail`) with its waiver `reason`; see [Reading](../learn/06-std-patterns.md#reading).
 ### `StdBrief`
 ```ts
 import type { StdBrief, StdBriefOption, StdBriefRecommendation, StdBriefUrgency, StdTypedRef } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: Eq<Flat<StdBrief>, { readonly headline: string; readonly context: string; readonly ask: string; readonly options: readonly [StdBriefOption, ...StdBriefOption[]]; readonly recommendation: StdBriefRecommendation; readonly evidence: readonly StdTypedRef[]; readonly urgency: StdBriefUrgency }> = true;
