@@ -5,7 +5,7 @@ diff --git a/crates/telar-core/src/case/lib/admission.rs b/crates/telar-core/src
 --- a/crates/telar-core/src/case/lib/admission.rs
 +++ b/crates/telar-core/src/case/lib/admission.rs
 @@ -160,9 +160,19 @@ fn admit_answer(
-         BoundOutcome::Spent { limit } => return Err(bound_reached(&step, limit, Vec::new())),
+         BoundOutcome::Spent { limit } => return Err(bound_reached(step, limit, Vec::new())),
      }
      let target = step.authorization();
 -    let proof = target
@@ -24,6 +24,6 @@ diff --git a/crates/telar-core/src/case/lib/admission.rs b/crates/telar-core/src
 +                .or_else(|e| class.map(proof).map_err(|_| e))
 +        })
 +        .transpose()?;
-     let computed = possible_computed(spec, rec, &step);
+     let computed = possible_computed(spec, rec, step);
      let tag = (proto
          .role_answer_shapes
