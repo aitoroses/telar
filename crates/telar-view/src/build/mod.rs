@@ -15,8 +15,8 @@ pub use self::lib::{
 };
 pub use self::show::{ShowInputs, ShowMode, show};
 pub use self::status::{
-    StatusCaseInput, StatusCaseKind, StatusInputs, StatusInstanceInput, StatusSinceInput,
-    format_missing_need, format_missing_need_scoped, format_missing_need_with, missing_need_reason,
-    status,
+    DiskUsageInput, StatusCaseInput, StatusCaseKind, StatusInputs, StatusInstanceInput,
+    StatusSinceInput, format_missing_need, format_missing_need_scoped, format_missing_need_with,
+    missing_need_reason, status,
 };
 pub use self::view::{InstanceViewRows, ViewBuildError, ViewFilter, ViewInputs, view};

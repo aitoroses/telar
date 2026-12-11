@@ -202,6 +202,7 @@ Reads the trail read-only (loading no installation JS and writing no files) and 
 ```text
 acme · host ok · 5.0.0 · team-kit v0.24.0 · 12s ago
   imports  acme/team-kit@v0.24.0
+  disk  12.4 MiB / 50.0 GiB (share 2.1 MiB, state 10.3 MiB)
 
 your turn
   c-000002  Approve release  open · owner · 4m
@@ -217,7 +218,7 @@ next: telar case <id>
 
 Each status document carries:
 
-- `instances`: one entry per inspected instance with `name`, `host` (`ok`, `stale`, `stopped`, `paused`, or `error`), `telarVersion`, `cliVersion` (when the binary version differs), `installName`, `installVersion`, `imports`, `lastPassAt`, `lastPassAgeMs`, optional `hint` (when stopped with waiting work), optional `error`, and non-empty `unobservable`, `checkErrors`, `seatKeyErrors`, `runnerErrors` (`role`, `operation`, `code`, `message`, `consecutiveFailures`, `sinceMs`, `nextRetryAtMs`; no seat or thread IDs), `pinned`, `rotatedSeats` (`role`, optional `case`, `rotations`), and `checks` (under `--check`).
+- `instances`: one entry per inspected instance with `name`, `host` (`ok`, `stale`, `stopped`, `paused`, or `error`), `telarVersion`, `cliVersion` (when the binary version differs), `installName`, `installVersion`, `imports`, `lastPassAt`, `lastPassAgeMs`, optional `hint` (when stopped with waiting work), optional `error`, optional `disk` (`totalBytes`, `shareBytes`, `stateBytes`, `budgetBytes`, `overBudget`; rendered with `[over budget]` when exceeded, see [Disk budget](host.md#disk-budget)), and non-empty `unobservable`, `checkErrors`, `seatKeyErrors`, `runnerErrors` (`role`, `operation`, `code`, `message`, `consecutiveFailures`, `sinceMs`, `nextRetryAtMs`; no seat or thread IDs), `pinned`, `rotatedSeats` (`role`, optional `case`, `rotations`), and `checks` (under `--check`).
 - Open-case groups rendered in order (`your turn`, `stuck`, `running`, `waiting` show `nothing` when empty; `idle` renders when non-empty):
   - `your turn` (`yourTurn`): open cases actionable by a manual role (a waiting debt or an unread message on an open case).
   - `stuck`: open cases whose actionable seat ended idle without acting, failed wake, or hit repeated runner failures (`runner failed (<op>): <message>`, see [Stuck seats](host.md#stuck-seats); with optional `lastReply`), or cases stranded on a [broken gate](observers.md#contract) (rendered with `[gate broken]`) or deadlock.
@@ -225,11 +226,11 @@ Each status document carries:
   - `waiting`: open cases where no role can act yet, each stating its exact missing need (`waiting on <case> (<state>)`, `waiting for slot <name> (<used>/<limit>)`, `waiting on check <id>`, `waiting on child <protocol>`, etc.), annotated with `(retrying after <SAFE_CODE>)` after a first-pass observer error ([Contract](observers.md#contract)).
   - `idle`: open cases with no waiting debt, open unread message, active wait, or open receipt deadline (such as optional-only, reserved-authorization, exhausted-bound, or standing-only cases), rendered as `idle · last step <age> ago` using the last step time (reset by same-state steps).
 - `--since <dur|date>`: adds a `since` block counting cases `opened`, `closed`, and `cancelled` at or after the duration (`1h`, `7d`) or ISO-8601 date.
-- `--check`: populates per-instance health `checks` (`trail`, `host`, `stuck`, `unobservable`, `runner`) and exits `1` when any case is stuck or any check fails (`0` when healthy).
+- `--check`: populates per-instance health `checks` (`trail`, `host`, `stuck`, `unobservable`, `runner`, `disk`) and exits `1` when any case is stuck or any check fails, including when an installation exceeds its [disk budget](host.md#disk-budget) (`0` when healthy). Nothing is pruned automatically.
 - `--watch`: watches each inspected instance's trail (including SQLite WAL updates) and local state directory with no polling loop, redrawing on a TTY or emitting one NDJSON line per change with `--json` (quiet when idle).
 - `next`: follow-up command (`telar case <id>`).
 
-Refuses with `STATUS_NEEDS_HOST` (single-instance under `TELAR_SEAT`), `SEAT_VIEW_REFUSED`, `INVALID_SINCE`, `NO_INSTANCE`, `NO_CONFIG`, or `HOME_ERROR`. See [Debt](../learn/03-roles-seats-and-views.md#debt), [Seat](../learn/03-roles-seats-and-views.md#seat), and [View](../learn/03-roles-seats-and-views.md#view).
+Refuses with `STATUS_NEEDS_HOST` (single-instance under `TELAR_SEAT`), `SEAT_VIEW_REFUSED`, `INVALID_SINCE`, `INVALID_CONFIG`, `NO_INSTANCE`, `NO_CONFIG`, or `HOME_ERROR`. See [Debt](../learn/03-roles-seats-and-views.md#debt), [Seat](../learn/03-roles-seats-and-views.md#seat), and [View](../learn/03-roles-seats-and-views.md#view).
 
 ### `telar cases`
 

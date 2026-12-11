@@ -1,4 +1,4 @@
-use super::lib::{Line, Span, Style, duration};
+use super::lib::{Line, Span, Style, duration, format_bytes};
 use crate::doc::{
     StatusActionableDoc, StatusDoc, StatusIdleDoc, StatusInstanceDoc, StatusSinceDoc,
     StatusStuckDoc, StatusWaitingDoc,
@@ -227,12 +227,66 @@ fn render_instance_checks(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<
 }
 
 fn render_instance_extras(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<Line>) {
+    render_disk(idx, inst, lines);
     render_unobservable(idx, inst, lines);
     render_check_errors(idx, inst, lines);
     render_seat_key_errors(idx, inst, lines);
     render_runner_errors(idx, inst, lines);
     render_pinned(idx, inst, lines);
     render_rotated(idx, inst, lines);
+}
+
+fn render_disk(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<Line>) {
+    let Some(disk) = &inst.disk else {
+        return;
+    };
+    let total_style = if disk.over_budget {
+        Style::State
+    } else {
+        Style::Plain
+    };
+    let ptr = |field: &str| format!("/instances/{idx}/disk/{field}");
+    let mut spans = vec![
+        Span::gap(2),
+        Span::label("disk"),
+        Span::gap(2),
+        sourced(
+            format_bytes(disk.total_bytes),
+            total_style,
+            ptr("totalBytes"),
+        ),
+        Span::gap(1),
+        Span::label("/"),
+        Span::gap(1),
+        sourced(
+            format_bytes(disk.budget_bytes),
+            Style::Dim,
+            ptr("budgetBytes"),
+        ),
+        Span::gap(1),
+        Span::label("("),
+        Span::label("share"),
+        Span::gap(1),
+        sourced(
+            format_bytes(disk.share_bytes),
+            Style::Dim,
+            ptr("shareBytes"),
+        ),
+        Span::label(","),
+        Span::gap(1),
+        Span::label("state"),
+        Span::gap(1),
+        sourced(
+            format_bytes(disk.state_bytes),
+            Style::Dim,
+            ptr("stateBytes"),
+        ),
+        Span::label(")"),
+    ];
+    if disk.over_budget {
+        spans.extend([Span::gap(1), Span::label("[over budget]")]);
+    }
+    lines.push(spans);
 }
 
 fn render_unobservable(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<Line>) {

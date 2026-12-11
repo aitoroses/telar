@@ -6,6 +6,7 @@ mod tests {
     use serde_json::Value;
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs::{self, OpenOptions};
+    use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
     use telar_core::protocol::{parse_exact_json, validate_json_schema};
     use telar_core::world::TimestampMs;
@@ -13,6 +14,8 @@ mod tests {
 
     const CASES_V1_SCHEMA: &str =
         include_str!("../../../../docs/design/telar.cases.v1.schema.json");
+    const STATUS_V2_SCHEMA: &str =
+        include_str!("../../../../docs/design/telar.status.v2.schema.json");
     const PUBLISHED_V670_CASES_ROW_KEYS: &[&str] = &[
         "instance",
         "case",
@@ -642,5 +645,147 @@ export const { declare, call } = acme;
         assert_running_turn_start_age(&home);
         assert_idle_self_loop_resets_age_across_three_views(&home);
         home.telar().arg("replay").assert().success();
+    }
+
+    fn json_u64(v: &Value) -> u64 {
+        serde_json::from_value(v.clone()).unwrap()
+    }
+
+    fn set_disk_budget(home: &Home, budget_expr: &str) {
+        let path = home.config.join("telar.config.ts");
+        let cfg = fs::read_to_string(&path).unwrap();
+        let updated = cfg.split_once("diskBudgetBytes:").map_or_else(
+            || {
+                cfg.replace(
+                    "name: \"fixture\",",
+                    &format!("name: \"fixture\", diskBudgetBytes: {budget_expr},"),
+                )
+            },
+            |(head, tail)| {
+                let (_, rest) = tail.split_once(',').unwrap();
+                format!("{head}diskBudgetBytes: {budget_expr},{rest}")
+            },
+        );
+        fs::write(&path, updated).unwrap();
+    }
+
+    fn assert_status_matches_v2_schema(doc: &Value) {
+        let schema = parse_exact_json(STATUS_V2_SCHEMA).unwrap();
+        let raw = serde_json::to_string(doc).unwrap();
+        let errs = validate_json_schema(&schema, &[], &parse_exact_json(&raw).unwrap());
+        assert!(errs.is_empty(), "{raw}: {errs:?}");
+    }
+
+    fn collect_real_files(dir: &Path, found: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let name = path.to_string_lossy().into_owned();
+            if meta.is_dir() {
+                collect_real_files(&path, found);
+            } else if !name.ends_with("-wal") && !name.ends_with("-shm") {
+                found.insert(path.clone(), fs::read(&path).unwrap());
+            }
+        }
+    }
+
+    fn real_files_under(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut found = BTreeMap::new();
+        collect_real_files(root, &mut found);
+        found
+    }
+
+    fn assert_disk_budget_under_and_over(home: &Home) {
+        set_disk_budget(home, "1");
+        let before_over = real_files_under(&home.root);
+        let over_doc = status_json(home);
+        assert_status_matches_v2_schema(&over_doc);
+        assert_eq!(
+            json_u64(&over_doc["instances"][0]["disk"]["budgetBytes"]),
+            1
+        );
+        assert_eq!(
+            over_doc["instances"][0]["disk"]["overBudget"],
+            serde_json::json!(true)
+        );
+        let over_text = run_stdout(home.telar().arg("status"));
+        assert!(over_text.contains("[over budget]"), "{over_text}");
+        let chk_fail = home.telar().args(["status", "--check"]).assert().code(1);
+        let chk_stdout = String::from_utf8(chk_fail.get_output().stdout.clone()).unwrap();
+        assert!(chk_stdout.contains("disk budget exceeded"), "{chk_stdout}");
+        assert_eq!(real_files_under(&home.root), before_over);
+
+        set_disk_budget(home, "1099511627776");
+        let chk_ok = home
+            .telar()
+            .args(["status", "--check", "--json"])
+            .assert()
+            .code(0);
+        let ok_doc: Value = serde_json::from_slice(&chk_ok.get_output().stdout).unwrap();
+        assert_status_matches_v2_schema(&ok_doc);
+        assert_eq!(
+            ok_doc["instances"][0]["disk"]["overBudget"],
+            serde_json::json!(false)
+        );
+        let disk_chk = ok_doc["instances"][0]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "disk")
+            .unwrap();
+        assert_eq!(disk_chk["ok"], serde_json::json!(true), "{disk_chk}");
+    }
+
+    #[test]
+    fn status_reports_disk_usage_and_check_gates_over_budget_without_pruning() {
+        let home = Home::checkable("status-disk-budget");
+        home.telar().args(["host", "--once"]).assert().success();
+        let text = run_stdout(home.telar().arg("status"));
+        assert!(
+            text.contains("  disk  ") && text.contains("/ 50.0 GiB"),
+            "{text}"
+        );
+        assert!(
+            !text.to_lowercase().contains("cargo") && !text.to_lowercase().contains("git"),
+            "{text}"
+        );
+
+        symlink(Path::new("/"), home.state_dir().join("loop")).unwrap();
+        let before = real_files_under(&home.root);
+        let default_doc = status_json(&home);
+        assert_status_matches_v2_schema(&default_doc);
+        let disk = &default_doc["instances"][0]["disk"];
+        let share = json_u64(&disk["shareBytes"]);
+        let state = json_u64(&disk["stateBytes"]);
+        let total = json_u64(&disk["totalBytes"]);
+        assert_eq!(total, share.saturating_add(state));
+        assert!(total > 0 && total < 10_000_000, "{disk}");
+        assert_eq!(json_u64(&disk["budgetBytes"]), 53_687_091_200);
+        assert_eq!(disk["overBudget"], serde_json::json!(false));
+        assert_eq!(real_files_under(&home.root), before);
+
+        assert_disk_budget_under_and_over(&home);
+    }
+
+    #[test]
+    fn invalid_disk_budget_bytes_is_refused_by_check_and_status() {
+        let home = Home::checkable("status-disk-invalid");
+        home.telar().args(["host", "--once"]).assert().success();
+        for bad in ["0", "-5", "1.5"] {
+            set_disk_budget(&home, bad);
+            for verb in ["check", "status"] {
+                let out = home.telar().arg(verb).assert().code(1).get_output().clone();
+                let stdout = String::from_utf8(out.stdout).unwrap();
+                assert!(
+                    stdout.starts_with("error: ")
+                        && stdout.contains("diskBudgetBytes")
+                        && stdout.contains("(INVALID_CONFIG)"),
+                    "{verb} with {bad}: {stdout}"
+                );
+            }
+        }
     }
 }

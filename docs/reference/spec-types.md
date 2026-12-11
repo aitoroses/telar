@@ -80,10 +80,10 @@ Tagged reply returned by `DefinedInstallation.call(frame)` from [`defineInstalla
 
 ```ts
 import type { AnyRunner, AnySource, InstallationConfigBase, Seating, SourcesConfig } from "telar/spec";
-type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<InstallationConfigBase<readonly AnyRunner[], readonly AnySource[]>, { readonly name: string; readonly seating?: Seating<readonly AnyRunner[]> | undefined; readonly sources?: SourcesConfig<readonly AnySource[]> | undefined; readonly slots?: Readonly<Record<string, number>> | undefined }> = true;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<InstallationConfigBase<readonly AnyRunner[], readonly AnySource[]>, { readonly name: string; readonly seating?: Seating<readonly AnyRunner[]> | undefined; readonly sources?: SourcesConfig<readonly AnySource[]> | undefined; readonly slots?: Readonly<Record<string, number>> | undefined; readonly diskBudgetBytes?: number | undefined }> = true;
 ```
 
-Base shape for installation configuration settings accepted by [`defineInstallation`](spec-core.md#defineinstallation), carrying required `name` plus optional `seating`, `sources`, and named [slot](../learn/02-protocols-and-needs.md#slot) capacity `slots`. See [Instance](../learn/05-versions-and-queries.md#instance).
+Base shape for installation configuration settings accepted by [`defineInstallation`](spec-core.md#defineinstallation), carrying required `name` plus optional `seating`, `sources`, named [slot](../learn/02-protocols-and-needs.md#slot) capacity `slots`, and `diskBudgetBytes` ([Disk budget](host.md#disk-budget)). See [Instance](../learn/05-versions-and-queries.md#instance).
 
 ### `InstallationTest`
 

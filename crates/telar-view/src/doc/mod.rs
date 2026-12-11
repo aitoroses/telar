@@ -13,8 +13,9 @@ pub use self::show::{
     ShowOptionalStepDoc, ShowSeatDoc, ShowSeatLabelDoc, ShowWaitingDoc,
 };
 pub use self::status::{
-    StatusActionableDoc, StatusCheckDoc, StatusCheckErrorDoc, StatusDoc, StatusErrorDoc,
-    StatusIdleDoc, StatusInstanceDoc, StatusPinnedDoc, StatusRotatedDoc, StatusRunnerErrorDoc,
+    DiskUsageDoc, StatusActionableDoc, StatusCheckDoc, StatusCheckErrorDoc, StatusDoc,
+    StatusErrorDoc, StatusIdleDoc, StatusInstanceDoc, StatusPinnedDoc, StatusRotatedDoc,
+    StatusRunnerErrorDoc,
     StatusSeatKeyErrorDoc, StatusSinceDoc, StatusStuckDoc, StatusUnobservableDoc, StatusWaitingDoc,
 };
 pub use self::view::{

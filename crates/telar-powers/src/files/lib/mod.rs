@@ -370,6 +370,22 @@ impl FilesPower {
         Ok(names)
     }
 
+    pub fn dir_size_bytes(&self, relative_path: &str) -> Result<u64, FilesError> {
+        let rel = if relative_path.is_empty() || relative_path == "." {
+            None
+        } else {
+            Some(parse_relative_path(relative_path)?)
+        };
+        let Some(canonical_root) = canonical_root_if_present(&self.root)? else {
+            return Ok(0);
+        };
+        let target = match rel {
+            None => canonical_root,
+            Some(ref path) => walk_existing_without_symlinks(&canonical_root, path)?,
+        };
+        sum_path_bytes(target)
+    }
+
     pub fn remove_file(&self, relative_path: &str) -> Result<bool, FilesError> {
         let rel = parse_relative_path(relative_path)?;
         let Some(canonical_root) = canonical_root_if_present(&self.root)? else {
@@ -1027,4 +1043,57 @@ fn collect_scenario_files(
         }
     }
     Ok(())
+}
+
+fn sum_path_bytes(target: PathBuf) -> Result<u64, FilesError> {
+    let meta = match fs::symlink_metadata(&target) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(err) => {
+            return Err(FilesError::Io {
+                message: err.to_string(),
+            });
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(0);
+    }
+    if !meta.is_dir() {
+        return Ok(meta.len());
+    }
+    let mut total: u64 = 0;
+    let mut stack = vec![target];
+    while let Some(dir) = stack.pop() {
+        total = total.saturating_add(sum_dir_entries(&dir, &mut stack)?);
+    }
+    Ok(total)
+}
+
+fn sum_dir_entries(dir: &Path, stack: &mut Vec<PathBuf>) -> Result<u64, FilesError> {
+    let io = |err: io::Error| FilesError::Io {
+        message: err.to_string(),
+    };
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(io(err)),
+    };
+    let mut subtotal: u64 = 0;
+    for entry in entries {
+        let path = entry.map_err(io)?.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => return Err(io(err)),
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            stack.push(path);
+        } else {
+            subtotal = subtotal.saturating_add(meta.len());
+        }
+    }
+    Ok(subtotal)
 }

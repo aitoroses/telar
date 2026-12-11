@@ -12,6 +12,7 @@ const DEFAULT_WAKE_TIMEOUT_MS: u64 = 60_000;
 const DEFAULT_POLL_TIMEOUT_MS: u64 = 30_000;
 const MIN_RUNNER_TIMEOUT_MS: u64 = 1_000;
 const MAX_RUNNER_TIMEOUT_MS: u64 = 300_000;
+pub(super) const DEFAULT_DISK_BUDGET_BYTES: u64 = 53_687_091_200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum SeatingMode {
@@ -79,6 +80,11 @@ pub(super) struct HostConfig {
     pub sources: Vec<SourceInstance>,
     pub check_command: Option<Vec<String>>,
     pub poll_interval_ms: u64,
+    #[expect(
+        dead_code,
+        reason = "parsed on HostConfig; status reads diskBudgetBytes directly from config"
+    )]
+    pub disk_budget_bytes: u64,
 }
 
 pub(super) fn parse_host_config_from_value(
@@ -107,6 +113,7 @@ fn parse_host_config(
     let sources = parse_sources(raw.get("sources")).map_err(|m| format!("INVALID_SOURCE: {m}"))?;
     let check_command = parse_check_command(raw.get("checks"))?;
     let poll_interval_ms = parse_poll_ms(raw.get("pollIntervalMs"))?;
+    let disk_budget_bytes = parse_disk_budget_bytes(raw.get("diskBudgetBytes"))?;
     Ok(HostConfig {
         name,
         checkout_dir,
@@ -116,6 +123,7 @@ fn parse_host_config(
         sources,
         check_command,
         poll_interval_ms,
+        disk_budget_bytes,
     })
 }
 
@@ -243,22 +251,39 @@ fn parse_runner_timeout_ms(
 }
 
 fn parse_poll_ms(raw: Option<&ExactJson>) -> Result<u64, String> {
+    parse_positive_u64(raw, "pollIntervalMs", DEFAULT_POLL_MS)
+}
+
+pub(super) fn parse_disk_budget_bytes(raw: Option<&ExactJson>) -> Result<u64, String> {
+    parse_positive_u64(raw, "diskBudgetBytes", DEFAULT_DISK_BUDGET_BYTES)
+}
+
+pub(super) fn parse_disk_budget_bytes_from_value(raw: &Value) -> Result<u64, String> {
+    let Some(field) = raw.get("diskBudgetBytes") else {
+        return Ok(DEFAULT_DISK_BUDGET_BYTES);
+    };
+    let exact =
+        parse_exact_json(&field.to_string()).map_err(|err| format!("INVALID_CONFIG: {err}"))?;
+    parse_disk_budget_bytes(Some(&exact))
+}
+
+fn parse_positive_u64(raw: Option<&ExactJson>, field: &str, default: u64) -> Result<u64, String> {
     let Some(val) = raw else {
-        return Ok(DEFAULT_POLL_MS);
+        return Ok(default);
     };
     let Some(num) = val.as_number() else {
-        return Err(String::from(
-            "INVALID_CONFIG: pollIntervalMs must be a positive integer",
+        return Err(format!(
+            "INVALID_CONFIG: {field} must be a positive integer"
         ));
     };
-    let parsed: u64 = val
-        .to_json_string()
-        .parse()
-        .map_err(|_parse| format!("INVALID_CONFIG: invalid pollIntervalMs {}", num.as_f64()))?;
+    let parsed: u64 = val.to_json_string().parse().map_err(|_parse| {
+        format!(
+            "INVALID_CONFIG: {field} must be a positive integer, got {}",
+            num.as_str()
+        )
+    })?;
     if parsed == 0 {
-        return Err(String::from(
-            "INVALID_CONFIG: pollIntervalMs must be greater than zero",
-        ));
+        return Err(format!("INVALID_CONFIG: {field} must be greater than zero"));
     }
     Ok(parsed)
 }

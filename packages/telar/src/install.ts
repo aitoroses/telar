@@ -76,6 +76,7 @@ export interface InstallationConfigBase<
   readonly seating?: Seating<Runners> | undefined;
   readonly sources?: SourcesConfig<Sources> | undefined;
   readonly slots?: Readonly<Record<string, number>> | undefined;
+  readonly diskBudgetBytes?: number | undefined;
 }
 
 interface ViewTrailProof<Row = unknown, A extends QueryArgs = QueryArgs> {
@@ -221,6 +222,7 @@ interface RuntimeConfigBase {
   readonly seating?: Seating<readonly AnyRunner[]> | undefined;
   readonly sources?: SourcesConfig<readonly AnySource[]> | undefined;
   readonly slots?: Readonly<Record<string, number>> | undefined;
+  readonly diskBudgetBytes?: number | undefined;
 }
 
 function isConfigBase(value: unknown): value is RuntimeConfigBase {

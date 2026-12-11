@@ -446,6 +446,11 @@ pub(super) fn status_key(doc: &StatusDoc) -> io::Result<String> {
     for inst in &mut normalized.instances {
         inst.last_pass_at = None;
         inst.last_pass_age_ms = None;
+        if let Some(disk) = &mut inst.disk {
+            disk.total_bytes = 0;
+            disk.share_bytes = 0;
+            disk.state_bytes = 0;
+        }
     }
     for row in normalized
         .your_turn

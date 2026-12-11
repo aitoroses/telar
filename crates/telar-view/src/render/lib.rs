@@ -12,6 +12,11 @@ const LABEL_WIDTH: usize = 13;
 const HASH_LENS: [usize; 2] = [40, 64];
 const SHORT_HASH: usize = 12;
 const SUFFIXES: [&str; 6] = ["+", "×", "]", ")", ",", ":"];
+const KIB: u64 = 1_024;
+const MIB: u64 = 1_048_576;
+const GIB: u64 = 1_073_741_824;
+const TIB: u64 = 1_099_511_627_776;
+const BYTE_UNITS: &[(u64, &str)] = &[(TIB, "TiB"), (GIB, "GiB"), (MIB, "MiB"), (KIB, "KiB")];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldError {
@@ -196,6 +201,14 @@ pub fn shown(pointer: &str, value: &Value, now: TimestampMs) -> String {
         {
             i64::deserialize(value).map_or_else(|_| value.to_string(), duration)
         }
+        Value::Number(_)
+            if pointer.ends_with("/totalBytes")
+                || pointer.ends_with("/shareBytes")
+                || pointer.ends_with("/stateBytes")
+                || pointer.ends_with("/budgetBytes") =>
+        {
+            u64::deserialize(value).map_or_else(|_| value.to_string(), format_bytes)
+        }
         Value::Number(num) if pointer.ends_with("/cost/usd") => num
             .as_f64()
             .map_or_else(|| value.to_string(), |v| format!("${v:.2}")),
@@ -263,6 +276,35 @@ pub fn duration(ms: i64) -> String {
         (0, _, _) => format!("{h}h{m:02}m"),
         _ => format!("{days}d{h}h"),
     }
+}
+
+#[must_use]
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < KIB {
+        return format!("{bytes} B");
+    }
+    let val = u128::from(bytes);
+    for (idx, &(unit, suffix)) in BYTE_UNITS.iter().enumerate() {
+        if bytes >= unit {
+            let u = u128::from(unit);
+            let half = u.checked_div(2).unwrap_or(0);
+            let scaled = val
+                .saturating_mul(10)
+                .saturating_add(half)
+                .checked_div(u)
+                .unwrap_or(0);
+            if scaled >= 10_240
+                && let Some(prev_idx) = idx.checked_sub(1)
+                && let Some(&(_, next_suffix)) = BYTE_UNITS.get(prev_idx)
+            {
+                return format!("1.0 {next_suffix}");
+            }
+            let whole = scaled / 10;
+            let tenth = scaled % 10;
+            return format!("{whole}.{tenth} {suffix}");
+        }
+    }
+    format!("{bytes} B")
 }
 
 #[must_use]

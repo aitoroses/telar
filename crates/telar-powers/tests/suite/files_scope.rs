@@ -325,4 +325,42 @@ mod tests {
         files.append_string("host.log", "line2\n").unwrap();
         assert_eq!(files.read_to_string("host.log").unwrap(), "line1\nline2\n");
     }
+
+    #[test]
+    fn dir_size_bytes_sums_nested_files_and_ignores_symlinks_and_missing_paths() {
+        let dir = scratch("files-dir-size").unwrap();
+        let outside = scratch("files-dir-size-outside").unwrap();
+        fs::create_dir_all(dir.join("a/b")).unwrap();
+        fs::write(dir.join("top.bin"), vec![0_u8; 11]).unwrap();
+        fs::write(dir.join("a/mid.bin"), vec![1_u8; 29]).unwrap();
+        fs::write(dir.join("a/b/deep.bin"), vec![2_u8; 43]).unwrap();
+        fs::write(outside.join("huge.bin"), vec![3_u8; 10_000]).unwrap();
+        symlink(&outside, dir.join("escape-dir")).unwrap();
+        symlink(outside.join("huge.bin"), dir.join("a/escape-file")).unwrap();
+        symlink(Path::new("/"), dir.join("loop")).unwrap();
+        symlink(outside.join("missing.bin"), dir.join("dangling")).unwrap();
+
+        let files = files_power_for(&dir);
+        assert_eq!(files.dir_size_bytes("").unwrap(), 83);
+        assert_eq!(files.dir_size_bytes(".").unwrap(), 83);
+        assert_eq!(files.dir_size_bytes("a").unwrap(), 72);
+        assert_eq!(files.dir_size_bytes("a/b/deep.bin").unwrap(), 43);
+        assert_eq!(files.dir_size_bytes("missing/dir").unwrap(), 0);
+        assert!(matches!(
+            files.dir_size_bytes("../outside").unwrap_err(),
+            FilesError::PathEscape { .. }
+        ));
+        assert!(matches!(
+            files.dir_size_bytes("escape-dir").unwrap_err(),
+            FilesError::SymlinkRejected { .. }
+        ));
+
+        let absent = files_power_for(&dir.join("absent-root"));
+        assert_eq!(absent.dir_size_bytes(".").unwrap(), 0);
+        assert_eq!(absent.dir_size_bytes("").unwrap(), 0);
+        assert!(matches!(
+            absent.dir_size_bytes("../escape").unwrap_err(),
+            FilesError::PathEscape { .. }
+        ));
+    }
 }

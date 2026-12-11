@@ -16,11 +16,11 @@ mod tests {
     use telar_scenario::fixture::write_trail;
     use telar_store::sqlite::SqliteTrailStore;
     use telar_view::build::{
-        CaseInputs, CasesFilter, CasesInputs, DataMode, InstanceCases, InstanceViewRows,
-        InstanceVocab, ListLayout, PhaseFilter, ShowInputs, ShowMode, StatusCaseInput,
-        StatusCaseKind, StatusInputs, StatusInstanceInput, StatusSinceInput, StoryMode, ViewFilter,
-        ViewInputs, case, case_inputs, case_inputs_scoped, case_with_data, cases,
-        format_missing_need_scoped, iso, missing_need_reason, show, status, story, view,
+        CaseInputs, CasesFilter, CasesInputs, DataMode, DiskUsageInput, InstanceCases,
+        InstanceViewRows, InstanceVocab, ListLayout, PhaseFilter, ShowInputs, ShowMode,
+        StatusCaseInput, StatusCaseKind, StatusInputs, StatusInstanceInput, StatusSinceInput,
+        StoryMode, ViewFilter, ViewInputs, case, case_inputs, case_inputs_scoped, case_with_data,
+        cases, format_missing_need_scoped, iso, missing_need_reason, show, status, story, view,
     };
     use telar_view::doc::{
         CaseDoc, CaseStatusDoc, CasesDoc, CasesScope, ColumnRole, CostDoc, Link, ScalarColumnRole,
@@ -2900,6 +2900,16 @@ mod tests {
         }]
     }
 
+    fn sample_disk_usage() -> DiskUsageInput {
+        DiskUsageInput {
+            total_bytes: 13_002_342,
+            share_bytes: 2_202_009,
+            state_bytes: 10_800_333,
+            budget_bytes: 53_687_091_200,
+            over_budget: false,
+        }
+    }
+
     fn sample_status_instance(now: TimestampMs) -> StatusInstanceInput {
         StatusInstanceInput {
             name: String::from("telar"),
@@ -2949,6 +2959,7 @@ mod tests {
                 rotations: 3,
             }],
             checks: Some(sample_status_checks()),
+            disk: Some(sample_disk_usage()),
             cases: sample_status_cases(now),
         }
     }
@@ -2996,6 +3007,11 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("waiting for slot build (2/2)"), "{text}");
+        assert!(
+            text.contains("  disk  12.4 MiB / 50.0 GiB (share 2.1 MiB, state 10.3 MiB)"),
+            "{text}"
+        );
+        assert!(!text.contains("[over budget]"), "{text}");
         assert!(text.contains("next: telar case <id>"), "{text}");
 
         let empty = status(&StatusInputs {
@@ -3015,6 +3031,34 @@ mod tests {
                 "empty group {heading} missing in:\n{empty_text}"
             );
         }
+    }
+
+    #[test]
+    fn status_doc_v2_over_budget_disk_holds_both_ways_and_schema() {
+        let now = TimestampMs::new(1_796_800_000_000);
+        let lay = Layout {
+            width: Some(80),
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        };
+        let mut over_inputs = sample_status_inputs(now);
+        over_inputs.instances[0].disk = Some(DiskUsageInput {
+            total_bytes: 60_000_000_000,
+            share_bytes: 10_000_000_000,
+            state_bytes: 50_000_000_000,
+            budget_bytes: 53_687_091_200,
+            over_budget: true,
+        });
+        let over_doc = status(&over_inputs);
+        let schema = parse_exact_json(STATUS_V2_SCHEMA).unwrap();
+        let over_json = render::json(&over_doc).unwrap();
+        let over_errs = validate_json_schema(&schema, &[], &parse_exact_json(&over_json).unwrap());
+        assert!(over_errs.is_empty(), "{over_json}: {over_errs:?}");
+        let over_lines = render::status(&over_doc, &lay);
+        both_ways_status(&over_doc, &over_lines, now).unwrap();
+        let over_text = render::plain(&over_lines);
+        assert!(over_text.contains("[over budget]"), "{over_text}");
     }
 
     #[test]
@@ -3902,6 +3946,7 @@ mod tests {
                 pinned: Vec::new(),
                 rotated_seats: Vec::new(),
                 checks: None,
+                disk: None,
                 cases: parity_status_cases(w, turn_start),
             }],
             since: None,

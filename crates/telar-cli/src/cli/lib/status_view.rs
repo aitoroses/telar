@@ -2,6 +2,7 @@ use super::Streams;
 use super::args::Format;
 use super::case_moves::pinned_rows;
 use super::case_view::{emit, layout, now};
+use super::config::{DEFAULT_DISK_BUDGET_BYTES, parse_disk_budget_bytes};
 use super::context::{Context, authorize_cross_instance};
 use super::draft::{TrailMode, close_plugins, open_trail_from};
 use super::home::{
@@ -10,9 +11,10 @@ use super::home::{
     SEAT_KEY_ERRORS, awaited_check_key, combine_gate_faults, seat_key_error_key,
     transient_gate_errors,
 };
-use super::installation::locked_hashes;
+use super::installation::{evaluate_locked_config_in_with, locked_hashes};
 use super::plugins::InstallationSource;
 use super::refusal::cli_refusal;
+use super::release::CachePolicy;
 use super::seat_identity::is_manual_holder;
 use super::show::{
     StuckDetail, append_transient_retry, stranded_map_with_detail, transient_retry_note,
@@ -23,6 +25,7 @@ use super::watch::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
+use std::path::Path;
 use telar_core::case::{CasePhase, CaseProgress, Engine, MissingNeed, Refusal};
 use telar_core::protocol::{CaseId, RoleName, data_map_to_value};
 use telar_core::seat::{SeatId, SeatKey, SeatRecord};
@@ -35,14 +38,14 @@ use telar_std::host::{
 };
 use telar_store::sqlite::SqliteTrailStore;
 use telar_view::build::{
-    StatusCaseInput, StatusCaseKind, StatusInputs, StatusInstanceInput, StatusSinceInput,
-    case_title_with_spec, format_missing_need_with, parse_since, status,
+    DiskUsageInput, StatusCaseInput, StatusCaseKind, StatusInputs, StatusInstanceInput,
+    StatusSinceInput, case_title_with_spec, format_missing_need_with, parse_since, status,
 };
 use telar_view::doc::{
     StatusCheckDoc, StatusCheckErrorDoc, StatusDoc, StatusErrorDoc, StatusPinnedDoc,
     StatusRotatedDoc, StatusRunnerErrorDoc, StatusSeatKeyErrorDoc, StatusUnobservableDoc,
 };
-use telar_view::render;
+use telar_view::render::{self, format_bytes};
 
 type TrailEngine = Engine<SqliteTrailStore, ManualClock>;
 
@@ -271,6 +274,14 @@ fn parse_since_opt(raw: Option<&str>, now: TimestampMs) -> Result<Option<ParsedS
         })
 }
 
+#[derive(Clone, Copy)]
+struct InspectOpts {
+    scope: StatusScope,
+    cutoff: Option<TimestampMs>,
+    check_mode: CheckMode,
+    now: TimestampMs,
+}
+
 fn build_status_doc(
     (scope, check_mode): (StatusScope, CheckMode),
     since_opt: Option<ParsedSince>,
@@ -278,17 +289,17 @@ fn build_status_doc(
     cli_env: &CliEnv,
     err: &mut impl Write,
 ) -> Result<StatusDoc, Refusal> {
-    let cutoff = since_opt.as_ref().map(|(_, ts)| *ts);
+    let opts = InspectOpts {
+        scope,
+        cutoff: since_opt.as_ref().map(|(_, ts)| *ts),
+        check_mode,
+        now,
+    };
     let mut counts = SinceCounts::default();
     let entries = resolve_entries(scope, cli_env)?;
     let mut instances = Vec::with_capacity(entries.len());
     for entry in &entries {
-        instances.push(inspect_entry(
-            entry,
-            (cutoff, check_mode, now),
-            &mut counts,
-            err,
-        ));
+        instances.push(inspect_entry(entry, opts, &mut counts, err)?);
     }
     let since = since_opt.map(|(raw, cutoff)| StatusSinceInput {
         raw,
@@ -334,13 +345,15 @@ fn resolve_entries(scope: StatusScope, cli_env: &CliEnv) -> Result<Vec<Registere
 
 fn inspect_entry(
     entry: &RegisteredEntry,
-    opts: (Option<TimestampMs>, CheckMode, TimestampMs),
+    opts: InspectOpts,
     counts: &mut SinceCounts,
     err: &mut impl Write,
-) -> StatusInstanceInput {
+) -> Result<StatusInstanceInput, Refusal> {
     match entry {
         RegisteredEntry::Valid(reg) => inspect_instance(reg, opts, counts, err),
-        RegisteredEntry::Invalid { home, error } => inspect_invalid(home, error, opts.1),
+        RegisteredEntry::Invalid { home, error } => {
+            Ok(inspect_invalid(home, error, opts.check_mode))
+        }
     }
 }
 
@@ -381,24 +394,30 @@ fn inspect_invalid(
         pinned: Vec::new(),
         rotated_seats: Vec::new(),
         checks,
+        disk: None,
         cases: Vec::new(),
     }
 }
 
 fn inspect_instance(
     reg: &RegisteredInstance,
-    (cutoff, check_mode, now): (Option<TimestampMs>, CheckMode, TimestampMs),
+    opts: InspectOpts,
     counts: &mut SinceCounts,
     err: &mut impl Write,
-) -> StatusInstanceInput {
+) -> Result<StatusInstanceInput, Refusal> {
+    let resolved = resolve_disk_budget(&reg.config_dir, opts.scope)?;
     let imports: Vec<String> = locked_hashes(&reg.config_dir)
         .into_keys()
         .map(|s| s.strip_prefix("github:").unwrap_or(&s).to_owned())
         .collect();
     let install_version = first_install_version(&imports);
-    let trail = inspect_trail(reg, cutoff, counts, err);
-    let trail_err = trail.as_ref().err().cloned();
-    let probe = probe_host(reg, trail_err, now);
+    let trail = inspect_trail(reg, opts.cutoff, counts, err);
+    let (disk, disk_err) = measure_instance_disk(&reg.home, resolved.budget_bytes);
+    let live_err = resolved
+        .error
+        .or_else(|| trail.as_ref().err().cloned())
+        .or(disk_err);
+    let probe = probe_host(reg, live_err, opts.now);
     let telar_version = probe.last_pass.as_ref().and_then(|p| p.version.clone());
     let cli_version = mismatched_cli_version(telar_version.as_deref());
     let last_pass_at = probe.last_pass.map(|p| p.last_pass_at);
@@ -410,9 +429,9 @@ fn inspect_instance(
     let data = trail.unwrap_or_else(|_| empty_trail_inspect());
     let hint =
         (probe.host == "stopped" && data.has_waiting_work).then(|| STOPPED_HOST_HINT.to_owned());
-    let checks = (check_mode == CheckMode::Check)
-        .then(|| build_instance_checks(probe.host, trail_health, &data));
-    StatusInstanceInput {
+    let checks = (opts.check_mode == CheckMode::Check)
+        .then(|| build_instance_checks(probe.host, trail_health, &data, disk.as_ref()));
+    Ok(StatusInstanceInput {
         name: reg.home.name.clone(),
         host: probe.host.to_owned(),
         telar_version,
@@ -430,14 +449,86 @@ fn inspect_instance(
         pinned: data.pinned,
         rotated_seats: data.rotated_seats,
         checks,
+        disk,
         cases: data.cases,
+    })
+}
+
+struct ResolvedDiskBudget {
+    budget_bytes: u64,
+    error: Option<StatusErrorDoc>,
+}
+
+fn resolve_disk_budget(
+    config_dir: &Path,
+    scope: StatusScope,
+) -> Result<ResolvedDiskBudget, Refusal> {
+    let Ok(evaluated) = evaluate_locked_config_in_with(config_dir, CachePolicy::ReadOnly) else {
+        return Ok(ResolvedDiskBudget {
+            budget_bytes: DEFAULT_DISK_BUDGET_BYTES,
+            error: None,
+        });
+    };
+    match parse_disk_budget_bytes(evaluated.value.get("diskBudgetBytes")) {
+        Ok(budget_bytes) => Ok(ResolvedDiskBudget {
+            budget_bytes,
+            error: None,
+        }),
+        Err(msg) => {
+            let clean = msg.strip_prefix("INVALID_CONFIG: ").unwrap_or(&msg);
+            if scope == StatusScope::Single {
+                Err(cli_refusal(
+                    "INVALID_CONFIG",
+                    clean.to_owned(),
+                    "Set diskBudgetBytes to a positive integer in telar.config.ts.",
+                ))
+            } else {
+                Ok(ResolvedDiskBudget {
+                    budget_bytes: DEFAULT_DISK_BUDGET_BYTES,
+                    error: Some(status_err("INVALID_CONFIG", clean.to_owned())),
+                })
+            }
+        }
     }
+}
+
+fn measure_instance_disk(
+    home: &InstallationHome,
+    budget_bytes: u64,
+) -> (Option<DiskUsageInput>, Option<StatusErrorDoc>) {
+    match measure_disk_usage(home, budget_bytes) {
+        Ok(usage) => (Some(usage), None),
+        Err(msg) => (None, Some(status_err("STATE_ERROR", msg))),
+    }
+}
+
+fn measure_disk_usage(
+    home: &InstallationHome,
+    budget_bytes: u64,
+) -> Result<DiskUsageInput, String> {
+    let share_bytes = home
+        .share_files()?
+        .dir_size_bytes(".")
+        .map_err(|e| format!("share directory: {e}"))?;
+    let state_bytes = home
+        .state_files()?
+        .dir_size_bytes(".")
+        .map_err(|e| format!("state directory: {e}"))?;
+    let total_bytes = share_bytes.saturating_add(state_bytes);
+    Ok(DiskUsageInput {
+        total_bytes,
+        share_bytes,
+        state_bytes,
+        budget_bytes,
+        over_budget: total_bytes > budget_bytes,
+    })
 }
 
 fn build_instance_checks(
     host: &str,
     trail_health: TrailHealth,
     data: &TrailInspect,
+    disk: Option<&DiskUsageInput>,
 ) -> Vec<StatusCheckDoc> {
     let trail_ok = trail_health == TrailHealth::Ok;
     let stuck_count = data
@@ -477,7 +568,36 @@ fn build_instance_checks(
             ok: failing_runners == 0,
             detail: (failing_runners > 0).then(|| format!("{failing_runners} failing")),
         },
+        disk_check(disk),
     ]
+}
+
+fn disk_check(disk: Option<&DiskUsageInput>) -> StatusCheckDoc {
+    match disk {
+        Some(d) if d.over_budget => StatusCheckDoc {
+            name: String::from("disk"),
+            ok: false,
+            detail: Some(format!(
+                "disk budget exceeded: {} / {}",
+                format_bytes(d.total_bytes),
+                format_bytes(d.budget_bytes)
+            )),
+        },
+        Some(d) => StatusCheckDoc {
+            name: String::from("disk"),
+            ok: true,
+            detail: Some(format!(
+                "{} / {}",
+                format_bytes(d.total_bytes),
+                format_bytes(d.budget_bytes)
+            )),
+        },
+        None => StatusCheckDoc {
+            name: String::from("disk"),
+            ok: false,
+            detail: Some(String::from("disk usage unreadable")),
+        },
+    }
 }
 
 const fn empty_trail_inspect() -> TrailInspect {

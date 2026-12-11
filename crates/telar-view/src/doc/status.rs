@@ -30,6 +30,7 @@ impl StatusDoc {
         "/instances/*/runnerErrors/*/sinceMs",
         "/instances/*/runnerErrors/*/nextRetryAtMs",
         "/instances/*/checks/*/ok",
+        "/instances/*/disk/overBudget",
         "/yourTurn/*/protocol",
         "/yourTurn/*/sinceMs",
         "/stuck/*/protocol",
@@ -60,6 +61,10 @@ impl StatusDoc {
         "check",
         "ok",
         "fail",
+        "disk",
+        "share",
+        "state",
+        "[over budget]",
         "unobservable",
         "check error",
         "seat error",
@@ -121,6 +126,18 @@ pub struct StatusInstanceDoc {
     pub rotated_seats: Vec<StatusRotatedDoc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checks: Option<Vec<StatusCheckDoc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk: Option<DiskUsageDoc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskUsageDoc {
+    pub total_bytes: u64,
+    pub share_bytes: u64,
+    pub state_bytes: u64,
+    pub budget_bytes: u64,
+    pub over_budget: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
