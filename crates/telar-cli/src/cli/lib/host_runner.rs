@@ -350,7 +350,7 @@ fn record_runner_failure(
     home.write_state_map(RUNNER_ERRORS, &map)?;
     if below_threshold {
         home.clear_stuck_notice(&runner_notice_key(input.seat))?;
-        if input.op == RunnerOp::Wake {
+        if input.op == RunnerOp::Wake && !input.suppress_notice {
             home.clear_stuck_notice(input.seat)?;
         }
     }
@@ -1174,10 +1174,12 @@ fn handle_wake_failure(
     let suppressed = err_map
         .get(&ctx.seat.id)
         .is_some_and(|rec| rec.notified_episode.as_deref() == Some(ep.as_str()));
+    let already_notified =
+        phase == TurnPhase::Stuck && notice.is_none() && record.notified_episode.is_some();
     let turn_notice = if let Some(token) = notice.filter(|_| !suppressed) {
         let mut pending =
             PendingStuckNotice::from_token(ctx.seat.role.clone(), &token, last_reply.clone());
-        pending.runner_episode = Some(ep);
+        pending.runner_episode = Some(ep.clone());
         ctx.pending_notices.push(pending);
         true
     } else {
@@ -1189,8 +1191,11 @@ fn handle_wake_failure(
         RunnerOp::Wake,
         Some(digest),
         (error, last_reply),
-        (now_ms, turn_notice),
+        (now_ms, turn_notice || already_notified),
     )?;
+    if already_notified {
+        mark_runner_episode_notified(ctx.home, &ctx.seat.id, &ep)?;
+    }
     if phase == TurnPhase::WakeFailed && should_log {
         return Err(SeatPassError::Runner(error.to_owned()));
     }
