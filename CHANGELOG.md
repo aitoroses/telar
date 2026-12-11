@@ -1,5 +1,14 @@
 # Changelog
 
+## [6.11.0](https://github.com/aitoroses/telar/compare/v6.10.0...v6.11.0) (2026-12-11)
+
+
+### Features
+
+* **cli,sdk,std:** add install:warn hook and waived-findings std view ([#541](https://github.com/aitoroses/telar/issues/541)) ([113d7db](https://github.com/aitoroses/telar/commit/113d7dbc52f33c5387ed133eb490b964533bfdfc))
+* **host,spec:** add configurable runner wake and poll call budgets ([#542](https://github.com/aitoroses/telar/issues/542)) ([7e082ab](https://github.com/aitoroses/telar/commit/7e082abec63fefb021059f1307087a00fa2baf6d))
+* **host,view:** back off failing runners and surface once in status ([#540](https://github.com/aitoroses/telar/issues/540)) ([c5abe72](https://github.com/aitoroses/telar/commit/c5abe7204915c45f4e34f02d1b69a6b98ab0da08))
+
 ## [6.10.0](https://github.com/aitoroses/telar/compare/v6.9.1...v6.10.0) (2026-12-11)
 
 
