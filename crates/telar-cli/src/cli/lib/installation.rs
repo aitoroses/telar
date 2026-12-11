@@ -117,6 +117,13 @@ pub(super) fn verified_locked_installation_in_with(
 }
 
 pub(super) fn evaluate_locked_config_in(dir: &Path) -> Result<EvaluatedConfig, Refusal> {
+    evaluate_locked_config_in_with(dir, CachePolicy::ReadWrite)
+}
+
+pub(super) fn evaluate_locked_config_in_with(
+    dir: &Path,
+    cache: CachePolicy,
+) -> Result<EvaluatedConfig, Refusal> {
     let files = files_for_dir(dir).map_err(installation_error)?;
     let config = match files.read_to_string(CONFIG) {
         Ok(config) => config,
@@ -130,7 +137,7 @@ pub(super) fn evaluate_locked_config_in(dir: &Path) -> Result<EvaluatedConfig, R
         Err(err) => return Err(installation_error(format!("{CONFIG}: {err}"))),
     };
     let lock = read_lock(&files)?;
-    let loaded = load_locked_modules(dir, &config, &lock, CachePolicy::ReadWrite)?;
+    let loaded = load_locked_modules(dir, &config, &lock, cache)?;
     let compiled = strip_types(CONFIG, &config).map_err(installation_error)?;
     let mut sources = vec![ModuleSource {
         path: CONFIG.to_owned(),

@@ -7,8 +7,8 @@ mod view;
 
 pub use self::cases::{cases, cases_json_fields};
 pub use self::lib::{
-    FieldError, Line, Span, Style, ago, case, duration, filter_lines, json, json_fields, plain,
-    shown, story, suggest,
+    FieldError, Line, Span, Style, ago, case, duration, filter_lines, format_bytes, json,
+    json_fields, plain, shown, story, suggest,
 };
 pub use self::show::show;
 pub use self::status::status;

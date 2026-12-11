@@ -1,3 +1,4 @@
+use super::config::parse_disk_budget_bytes_from_value;
 use super::config_imports::exports_value;
 use super::config_modules::{
     collect_modules_with, evaluate_for_check, local_import_hashes, lock_for, pinned_imports,
@@ -153,6 +154,7 @@ pub(super) fn admitted_config_with(
         .map_or("", |collected_module| collected_module.text.as_str());
     let config = evaluated.config;
     let name = config_name(&config)?;
+    validate_disk_budget(&config)?;
     let mut transport =
         JsTransport::open(&module, CallDeadline::default_call()).map_err(|err| err.to_string())?;
     let declared = DeclaredPlugin::installation_namespace(transport.declaration())
@@ -186,6 +188,19 @@ pub(super) fn config_name(config: &Value) -> Result<Namespace, String> {
         .ok_or_else(|| String::from("configuration must have a string name"))
         .and_then(|name| {
             Namespace::new(name).map_err(|err| format!("invalid configuration name: {err}"))
+        })
+}
+
+fn validate_disk_budget(config: &Value) -> Result<(), ConfigFailure> {
+    parse_disk_budget_bytes_from_value(config)
+        .map(drop)
+        .map_err(|msg| {
+            let clean = msg.strip_prefix("INVALID_CONFIG: ").unwrap_or(&msg);
+            ConfigFailure::Refused(cli_refusal(
+                "INVALID_CONFIG",
+                clean.to_owned(),
+                "Set diskBudgetBytes to a positive integer in telar.config.ts.",
+            ))
         })
 }
 

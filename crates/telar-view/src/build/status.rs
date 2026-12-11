@@ -1,6 +1,6 @@
 use super::lib::{CaseAgeInput, case_age, iso};
 use crate::doc::{
-    CasesScope, StatusActionableDoc, StatusCheckDoc, StatusCheckErrorDoc, StatusDoc,
+    CasesScope, DiskUsageDoc, StatusActionableDoc, StatusCheckDoc, StatusCheckErrorDoc, StatusDoc,
     StatusErrorDoc, StatusIdleDoc, StatusInstanceDoc, StatusPinnedDoc, StatusRotatedDoc,
     StatusRunnerErrorDoc, StatusSeatKeyErrorDoc, StatusSinceDoc, StatusStuckDoc,
     StatusUnobservableDoc, StatusWaitingDoc,
@@ -43,6 +43,15 @@ pub struct StatusCaseInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskUsageInput {
+    pub total_bytes: u64,
+    pub share_bytes: u64,
+    pub state_bytes: u64,
+    pub budget_bytes: u64,
+    pub over_budget: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusInstanceInput {
     pub name: String,
     pub host: String,
@@ -61,6 +70,7 @@ pub struct StatusInstanceInput {
     pub pinned: Vec<StatusPinnedDoc>,
     pub rotated_seats: Vec<StatusRotatedDoc>,
     pub checks: Option<Vec<StatusCheckDoc>>,
+    pub disk: Option<DiskUsageInput>,
     pub cases: Vec<StatusCaseInput>,
 }
 
@@ -330,6 +340,13 @@ fn build_instance_doc(inst: &StatusInstanceInput, now: TimestampMs) -> StatusIns
         pinned: inst.pinned.clone(),
         rotated_seats: inst.rotated_seats.clone(),
         checks: inst.checks.clone(),
+        disk: inst.disk.as_ref().map(|d| DiskUsageDoc {
+            total_bytes: d.total_bytes,
+            share_bytes: d.share_bytes,
+            state_bytes: d.state_bytes,
+            budget_bytes: d.budget_bytes,
+            over_budget: d.over_budget,
+        }),
     }
 }
 

@@ -13,9 +13,10 @@ pub use self::show::{
     ShowOptionalStepDoc, ShowSeatDoc, ShowSeatLabelDoc, ShowWaitingDoc,
 };
 pub use self::status::{
-    StatusActionableDoc, StatusCheckDoc, StatusCheckErrorDoc, StatusDoc, StatusErrorDoc,
-    StatusIdleDoc, StatusInstanceDoc, StatusPinnedDoc, StatusRotatedDoc, StatusRunnerErrorDoc,
-    StatusSeatKeyErrorDoc, StatusSinceDoc, StatusStuckDoc, StatusUnobservableDoc, StatusWaitingDoc,
+    DiskUsageDoc, StatusActionableDoc, StatusCheckDoc, StatusCheckErrorDoc, StatusDoc,
+    StatusErrorDoc, StatusIdleDoc, StatusInstanceDoc, StatusPinnedDoc, StatusRotatedDoc,
+    StatusRunnerErrorDoc, StatusSeatKeyErrorDoc, StatusSinceDoc, StatusStuckDoc,
+    StatusUnobservableDoc, StatusWaitingDoc,
 };
 pub use self::view::{
     ColumnRole, ScalarColumnRole, ViewArgMeta, ViewCompletes, ViewDoc, ViewMeta, format_view_cmd,

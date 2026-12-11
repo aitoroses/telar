@@ -29,7 +29,7 @@ ra-ap-rustc_lexer = "0.185.0"
 relative-path = "2.0.4"
 jiff = { version = "1.0.3", default-features = false, features = ["std", "tzdb-bundle-always"] }
 mimalloc = { version = "0.1.52", default-features = false }
-notify = { version = "8", default-features = false, features = ["macos_kqueue"] }
+notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 rquickjs = { version = "0.15.0", features = ["loader", "parallel"] }
 rusqlite = { version = "0.43.0", features = ["bundled", "hooks"] }
 serde = { version = "1.0.229", features = ["derive"] }

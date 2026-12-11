@@ -54,7 +54,13 @@ On the first transition into `Stuck` for an episode, the host raises at most one
 
 ## Liveness in telar status
 
-At the end of each pass, `telar host` records the UTC millisecond timestamp and its own version in `$XDG_STATE_HOME/telar/<name>/last-pass.json` and clears `last-error.json`. [`telar status`](cli.md#telar-status) and `telar status --all` inspect trails read-only (never loading installation JS, never creating locks or trails) and probe `host.lock`, `last-pass.json`, `last-error.json`, `host.json`, and `trail.sqlite` to populate each `instances[]` entry of `telar.status/2` (see [`telar status`](cli.md#telar-status) for the full field schema). Genuine `NotFound` on `host.lock` reports `stopped`, while real I/O or permission errors on any of those files surface as `host: "error"` with `error`.
+At the end of each pass, `telar host` records the UTC millisecond timestamp and its own version in `$XDG_STATE_HOME/telar/<name>/last-pass.json` and clears `last-error.json`. [`telar status`](cli.md#telar-status) and `telar status --all` inspect trails read-only (never creating locks, cache files, or trails) and probe `host.lock`, `last-pass.json`, `last-error.json`, `host.json`, and `trail.sqlite` to populate each `instances[]` entry of `telar.status/2` (see [`telar status`](cli.md#telar-status) for the full field schema). Genuine `NotFound` on `host.lock` reports `stopped`, while real I/O or permission errors on any of those files surface as `host: "error"` with `error`.
+
+## Disk budget
+
+An installation may set `diskBudgetBytes` in `telar.config.ts` ([`InstallationConfigBase`](spec-types.md#installationconfigbase)) to a positive integer number of bytes; when `diskBudgetBytes` is absent, the default budget is 50 GiB (`53687091200` bytes). Zero, negative, or non-integer values are refused with `INVALID_CONFIG` by [`telar check`](cli.md#telar-check), [`telar host`](cli.md#telar-host), and single-instance [`telar status`](cli.md#telar-status).
+
+[`telar status`](cli.md#telar-status) evaluates the installation's locked configuration read-only (never writing cache files, locks, or trails) to read `diskBudgetBytes` and measures its share directory (`$XDG_DATA_HOME/telar/<name>`) and state directory (`$XDG_STATE_HOME/telar/<name>`) read-only without following symlinks and without modifying or pruning any file. When the locked configuration cannot be evaluated (for example missing or uncached imports, or a `telar.lock` hash mismatch) or `diskBudgetBytes` is invalid under `--all`, `telar status` never substitutes the 50 GiB default: it omits `disk` and `telar status --check` fails its `disk` check (`ok: false`, `disk budget unverified: ...`) with exit code `1`. When total usage exceeds `diskBudgetBytes`, `telar status` marks the instance `overBudget: true` (text `[over budget]`) and `telar status --check` fails its `disk` check with exit code `1`.
 
 ## Engine checkpoint
 
