@@ -311,7 +311,13 @@ fn verify_classes_and_checks(cases: &CasesSpec, problems: &mut Vec<SpecProblem>)
                 problems,
             );
         }
-        verify_evidence_delegations(cases, cname, &c.delegated_with_evidence, problems);
+        verify_evidence_delegations(
+            cases,
+            cname,
+            &c.authorized_roles,
+            &c.delegated_with_evidence,
+            problems,
+        );
         for (i, chk) in c.requires.iter().enumerate() {
             if !cases.checks().contains_key(chk) {
                 problems.push(SpecProblem::new(
@@ -348,31 +354,68 @@ fn verify_checks(cases: &CasesSpec, problems: &mut Vec<SpecProblem>) {
 fn verify_evidence_delegations(
     cases: &CasesSpec,
     cname: &ClassName,
+    authorized_roles: &[RoleName],
     decls: &[EvidenceDelegationDecl],
     problems: &mut Vec<SpecProblem>,
 ) {
+    let mut seen_roles = BTreeSet::new();
     for (i, d) in decls.iter().enumerate() {
         let base = format!("classes.{cname}.delegatedWithEvidence[{i}]");
         check_role_exists(cases, &d.role, &format!("{base}.role"), problems);
         check_role_exists(cases, &d.for_role, &format!("{base}.forRole"), problems);
+        if !seen_roles.insert(&d.role) {
+            problems.push(SpecProblem::new(
+                &format!("{base}.role"),
+                format!("duplicate delegatedWithEvidence entry for role {}", d.role),
+                SpecProblemKind::SchemaViolation,
+            ));
+        }
         if d.role == d.for_role {
             problems.push(SpecProblem::new(
                 &format!("{base}.forRole"),
                 "delegation role and forRole must differ",
                 SpecProblemKind::SchemaViolation,
             ));
-        }
-        if d.field.as_str().split(['.', '/']).any(str::is_empty) {
+        } else if !authorized_roles.contains(&d.for_role) {
             problems.push(SpecProblem::new(
-                &format!("{base}.field"),
-                format!("invalid evidence field path {:?}", d.field.as_str()),
+                &format!("{base}.forRole"),
+                format!("forRole {} must be listed in authorizedRoles", d.for_role),
                 SpecProblemKind::SchemaViolation,
             ));
         }
-        if d.kinds.is_empty() {
+        verify_evidence_path_and_kinds(&base, d, problems);
+    }
+}
+
+fn verify_evidence_path_and_kinds(
+    base: &str,
+    d: &EvidenceDelegationDecl,
+    problems: &mut Vec<SpecProblem>,
+) {
+    let invalid_field = d
+        .field
+        .as_str()
+        .split(['.', '/'])
+        .any(|seg| seg.trim().is_empty() || seg != seg.trim());
+    if invalid_field {
+        problems.push(SpecProblem::new(
+            &format!("{base}.field"),
+            format!("invalid evidence field path {:?}", d.field.as_str()),
+            SpecProblemKind::SchemaViolation,
+        ));
+    }
+    if d.kinds.is_empty() {
+        problems.push(SpecProblem::new(
+            &format!("{base}.kinds"),
+            "delegatedWithEvidence.kinds must not be empty",
+            SpecProblemKind::SchemaViolation,
+        ));
+    }
+    for (ki, kind) in d.kinds.iter().enumerate() {
+        if kind.as_str().trim().is_empty() {
             problems.push(SpecProblem::new(
-                &format!("{base}.kinds"),
-                "delegatedWithEvidence.kinds must not be empty",
+                &format!("{base}.kinds[{ki}]"),
+                "delegatedWithEvidence kind must not be blank",
                 SpecProblemKind::SchemaViolation,
             ));
         }

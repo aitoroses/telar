@@ -8,7 +8,7 @@ mod tests {
     };
     use telar_core::protocol::{
         CaseId, DataMap, ExactJson, InstallationSpec, NonEmptyString, ProtocolName, RoleName,
-        ValidatorRegistry, parse_exact_json,
+        SpecProblemKind, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::{
@@ -240,6 +240,16 @@ mod tests {
         assert_eq!(wrong_kind.code(), "MISSING_AUTHORIZATION_EVIDENCE");
         assert_eq!(trail_len(&w.eng), before);
 
+        let blank_ref = submit(
+            &mut w.eng,
+            &w.case,
+            &w.proxy,
+            &json!({"_tag": "Spend", "decisions": [{"decision": "approve", "evidence": [{"kind": "user-message", "id": "   "}]}]}),
+        )
+        .unwrap_err();
+        assert_eq!(blank_ref.code(), "MISSING_AUTHORIZATION_EVIDENCE");
+        assert_eq!(trail_len(&w.eng), before);
+
         let entries = submit(
             &mut w.eng,
             &w.case,
@@ -413,44 +423,102 @@ mod tests {
     }
 
     #[test]
+    fn forged_authorization_before_answer_fails_replay() {
+        let mut w = boot(EvidenceRule::With);
+        submit(
+            &mut w.eng,
+            &w.case,
+            &w.proxy,
+            &json!({"_tag": "Spend", "decisions": [{"decision": "approve", "evidence": [{"kind": "user-message", "id": "msg-42"}]}]}),
+        )
+        .unwrap();
+        let artifact = StoredSpecArtifact {
+            cases_hash: w.eng.cases_spec().cases_hash().as_str().to_owned(),
+            canonical_json: w.eng.cases_spec().canonical_cases_json().to_owned(),
+            stored_at_ms: 1_000,
+        };
+        let mut entries: Vec<StoredEntry> = w.eng.store().read_all().unwrap();
+        let ans_idx = entries
+            .iter()
+            .position(|e| e.kind == "answer-recorded")
+            .unwrap();
+        let auth_idx = entries
+            .iter()
+            .position(|e| e.kind == "authorization-recorded")
+            .unwrap();
+        entries[ans_idx].payload = parse_exact_json(
+            r#"{"case_id":"c-000001","payload":{"_tag":"Spend","decisions":[{"decision":"approve","evidence":[]}]},"role":"proxy","seat_id":"s-000002","shape":"ans"}"#,
+        )
+        .unwrap();
+        entries.swap(ans_idx, auth_idx);
+        let (first_seq, second_seq) = (entries[ans_idx].seq, entries[auth_idx].seq);
+        entries[ans_idx].seq = second_seq;
+        entries[auth_idx].seq = first_seq;
+        let forged = MemoryTrailStore::from_parts(vec![artifact], entries);
+        assert!(replay_from_store(&forged, &ValidatorRegistry::new()).is_err());
+    }
+
+    fn assert_invalid_delegation(entries: Value) {
+        let mut raw = spec_value(EvidenceRule::With);
+        raw["classes"]["money"]["delegatedWithEvidence"] = entries;
+        let errs = InstallationSpec::from_json(&raw.to_string()).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.path.contains("delegatedWithEvidence")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
     fn spec_rejects_invalid_evidence_delegation() {
-        let mut self_delegate = spec_value(EvidenceRule::With);
-        self_delegate["classes"]["money"]["delegatedWithEvidence"] = json!([{
-            "role": "owner",
-            "forRole": "owner",
-            "field": "decisions/*/evidence",
-            "kinds": ["user-message"]
-        }]);
-        let errs = InstallationSpec::from_json(&self_delegate.to_string()).unwrap_err();
-        assert!(
-            errs.iter()
-                .any(|e| e.path.contains("delegatedWithEvidence"))
+        assert_invalid_delegation(
+            json!([{"role": "owner", "forRole": "owner", "field": "decisions/*/evidence", "kinds": ["user-message"]}]),
         );
-
-        let mut bad_field = spec_value(EvidenceRule::With);
-        bad_field["classes"]["money"]["delegatedWithEvidence"] = json!([{
-            "role": "proxy",
-            "forRole": "owner",
-            "field": "decisions..evidence",
-            "kinds": ["user-message"]
-        }]);
-        let errs = InstallationSpec::from_json(&bad_field.to_string()).unwrap_err();
-        assert!(
-            errs.iter()
-                .any(|e| e.path.contains("delegatedWithEvidence"))
+        assert_invalid_delegation(
+            json!([{"role": "owner", "forRole": "proxy", "field": "decisions/*/evidence", "kinds": ["user-message"]}]),
         );
+        assert_invalid_delegation(json!([
+            {"role": "proxy", "forRole": "owner", "field": "decisions/*/evidence", "kinds": ["user-message"]},
+            {"role": "proxy", "forRole": "owner", "field": "source", "kinds": ["user-message"]}
+        ]));
+        assert_invalid_delegation(
+            json!([{"role": "proxy", "forRole": "owner", "field": "decisions..evidence", "kinds": ["user-message"]}]),
+        );
+        assert_invalid_delegation(
+            json!([{"role": "proxy", "forRole": "owner", "field": "decisions/ /evidence", "kinds": ["user-message"]}]),
+        );
+        assert_invalid_delegation(
+            json!([{"role": "proxy", "forRole": "owner", "field": "decisions/ evidence", "kinds": ["user-message"]}]),
+        );
+        assert_invalid_delegation(
+            json!([{"role": "proxy", "forRole": "owner", "field": "decisions/*/evidence", "kinds": []}]),
+        );
+        assert_invalid_delegation(
+            json!([{"role": "proxy", "forRole": "owner", "field": "decisions/*/evidence", "kinds": ["   "]}]),
+        );
+    }
 
-        let mut empty_kinds = spec_value(EvidenceRule::With);
-        empty_kinds["classes"]["money"]["delegatedWithEvidence"] = json!([{
-            "role": "proxy",
-            "forRole": "owner",
-            "field": "decisions/*/evidence",
-            "kinds": []
+    #[test]
+    fn binding_check_covers_evidence_delegated_role() {
+        let mut raw = spec_value(EvidenceRule::With);
+        raw["protocols"]["work"]["steps"] = json!([{
+            "name": "spend",
+            "from": "open",
+            "to": "done",
+            "needs": [
+                {"kind": "answer", "roles": ["owner"], "shape": "ans", "variants": ["Spend"]},
+                {"kind": "authorization", "class": "money"}
+            ],
+            "then": []
         }]);
-        let errs = InstallationSpec::from_json(&empty_kinds.to_string()).unwrap_err();
+        raw["roster"]["bindings"]["proxy"] = json!({"by": "field", "field": "missingField"});
+        let errs = InstallationSpec::from_json(&raw.to_string()).unwrap_err();
         assert!(
-            errs.iter()
-                .any(|e| e.path.contains("delegatedWithEvidence"))
+            errs.iter().any(|e| {
+                e.path == "roster.bindings.proxy.field"
+                    && e.kind == SpecProblemKind::BindingFieldNotRequiredString
+            }),
+            "{errs:?}"
         );
     }
 }

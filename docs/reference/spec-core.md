@@ -110,7 +110,7 @@ defineClass satisfies <const Name extends string>(
 ) => AuthClass<Name>;
 ```
 
-Declares a frozen authorization `AuthClass<Name>` naming non-empty `authorized` [roles](../learn/02-protocols-and-needs.md#role), optional `delegatedWhenAway` entries, optional `delegatedWithEvidence` entries (requiring a cited reference of a declared kind at the declared answer payload path whenever `role` acts on behalf of `for`), optional `requires` [checks](../learn/02-protocols-and-needs.md#check) (default `[]`), `admitsImpossible` (default `false`), and optional `guide`. Unknown roles or invalid checks fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Class](../learn/02-protocols-and-needs.md#class) and [Authorization](../learn/02-protocols-and-needs.md#authorization).
+Declares a frozen authorization `AuthClass<Name>` naming non-empty `authorized` [roles](../learn/02-protocols-and-needs.md#role), optional `delegatedWhenAway` entries, optional `delegatedWithEvidence` entries (see [`EvidenceDelegationInput`](spec-types.md#evidencedelegationinput) for path syntax, authority precedence, and citation scope), optional `requires` [checks](../learn/02-protocols-and-needs.md#check) (default `[]`), `admitsImpossible` (default `false`), and optional `guide`. Unknown roles, invalid delegations, or invalid checks fail in [`compile`](#compile) with [`SpecCompileError`](#speccompileerror). See [Class](../learn/02-protocols-and-needs.md#class) and [Authorization](../learn/02-protocols-and-needs.md#authorization).
 
 ### `check`
 

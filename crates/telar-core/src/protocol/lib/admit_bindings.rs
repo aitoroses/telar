@@ -73,10 +73,7 @@ fn owing_protocols(
     let authorizing: BTreeSet<&ClassName> = cases
         .classes()
         .iter()
-        .filter(|(_, decl)| {
-            decl.authorized_roles.contains(role)
-                || decl.delegated_when_away.iter().any(|d| &d.role == role)
-        })
+        .filter(|(_, decl)| decl.role_authority(role, |_| false).is_some())
         .map(|(name, _)| name)
         .collect();
     cases

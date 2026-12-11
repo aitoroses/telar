@@ -336,6 +336,10 @@ pub(super) fn verify_recorded_authorization(
     })
 }
 
+fn non_blank(val: Option<&NonEmptyString>) -> bool {
+    val.is_some_and(|s| !s.as_str().trim().is_empty())
+}
+
 fn verify_evidence_refs(
     evidence: &[EvidenceRef],
     answer_payload: Option<&DataMap>,
@@ -345,21 +349,24 @@ fn verify_evidence_refs(
     if evidence.is_empty() {
         return Err(format!("missing authorization evidence at {field}"));
     }
-    let valid = evidence
-        .iter()
-        .all(|r| kinds.contains(&r.kind) && (r.id.is_some() || r.url.is_some()));
+    let valid = evidence.iter().all(|r| {
+        kinds.contains(&r.kind) && (non_blank(r.id.as_ref()) || non_blank(r.url.as_ref()))
+    });
     if !valid {
         return Err(String::from(
             "authorization evidence carries disallowed kind or empty reference",
         ));
     }
-    if let Some(payload) = answer_payload {
-        let expected = extract_authorization_evidence(payload, field, kinds);
-        if evidence != expected.as_slice() {
-            return Err(String::from(
-                "authorization evidence does not match answer payload",
-            ));
-        }
+    let Some(payload) = answer_payload else {
+        return Err(String::from(
+            "authorization evidence requires a preceding answer in the same batch",
+        ));
+    };
+    let expected = extract_authorization_evidence(payload, field, kinds);
+    if evidence != expected.as_slice() {
+        return Err(String::from(
+            "authorization evidence does not match answer payload",
+        ));
     }
     Ok(())
 }
@@ -435,10 +442,12 @@ fn candidate_evidence_ref(value: &ExactJson, kinds: &[NonEmptyString]) -> Option
     let id = obj
         .get("id")
         .and_then(ExactJson::as_str)
+        .filter(|s| !s.trim().is_empty())
         .and_then(|s| NonEmptyString::new(s).ok());
     let url = obj
         .get("url")
         .and_then(ExactJson::as_str)
+        .filter(|s| !s.trim().is_empty())
         .and_then(|s| NonEmptyString::new(s).ok());
     if id.is_none() && url.is_none() {
         return None;

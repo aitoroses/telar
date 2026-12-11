@@ -637,6 +637,7 @@ fn apply_auth_recorded(
     let answer_payload = table
         .batch_answers
         .get(case_id)
+        .filter(|b| b.evidence.seat_id == *seat.id() && b.evidence.role == *seat.role())
         .map(|b| &b.evidence.payload);
     let proof = verify_recorded_authorization(
         seat,

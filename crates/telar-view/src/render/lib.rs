@@ -644,7 +644,9 @@ fn group_link_indices(w: &Writer<'_>) -> Vec<Vec<usize>> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        if let Some((_, list)) = groups.iter_mut().find(|(c, _)| *c == check) {
+        if !check.starts_with("authorization ")
+            && let Some((_, list)) = groups.iter_mut().find(|(c, _)| *c == check)
+        {
             list.push(index);
         } else {
             groups.push((check, vec![index]));

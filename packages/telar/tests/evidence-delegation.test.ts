@@ -121,8 +121,62 @@ describe("defineClass delegatedWithEvidence", () => {
         defineClass("money", {
           authorized: [owner],
           delegatedWithEvidence: [
+            { role: owner, for: proxy, field: "evidence", kinds: ["user-message"] },
+          ],
+        }),
+      ),
+    ).toThrow(SpecCompileError);
+
+    expect(() =>
+      buildSpec(
+        defineClass("money", {
+          authorized: [owner],
+          delegatedWithEvidence: [
+            { role: proxy, for: owner, field: "evidence", kinds: ["user-message"] },
+            { role: proxy, for: owner, field: "decisions/*/evidence", kinds: ["user-message"] },
+          ],
+        }),
+      ),
+    ).toThrow(SpecCompileError);
+
+    expect(() =>
+      buildSpec(
+        defineClass("money", {
+          authorized: [owner],
+          delegatedWithEvidence: [
             { role: proxy, for: owner, field: "decisions..evidence", kinds: ["user-message"] },
           ],
+        }),
+      ),
+    ).toThrow(SpecCompileError);
+
+    expect(() =>
+      buildSpec(
+        defineClass("money", {
+          authorized: [owner],
+          delegatedWithEvidence: [
+            { role: proxy, for: owner, field: "decisions/ /evidence", kinds: ["user-message"] },
+          ],
+        }),
+      ),
+    ).toThrow(SpecCompileError);
+
+    expect(() =>
+      buildSpec(
+        defineClass("money", {
+          authorized: [owner],
+          delegatedWithEvidence: [
+            { role: proxy, for: owner, field: "decisions/ evidence", kinds: ["user-message"] },
+          ],
+        }),
+      ),
+    ).toThrow(SpecCompileError);
+
+    expect(() =>
+      buildSpec(
+        defineClass("money", {
+          authorized: [owner],
+          delegatedWithEvidence: [{ role: proxy, for: owner, field: "evidence", kinds: ["   "] }],
         }),
       ),
     ).toThrow(SpecCompileError);

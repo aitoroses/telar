@@ -2033,6 +2033,8 @@ export function compile(inst: Installation): TelarSpecV1 {
       }
       return { role: d.role.name, forRole: d.for.name };
     });
+    const authorizedRoleNames = new Set(cls.authorized.map((r) => r.name));
+    const seenEvidenceRoles = new Set<string>();
     const delegatedWithEvidence =
       cls.delegatedWithEvidence !== undefined && cls.delegatedWithEvidence.length > 0
         ? cls.delegatedWithEvidence.map((d, idx): EvidenceDelegationDecl => {
@@ -2043,12 +2045,25 @@ export function compile(inst: Installation): TelarSpecV1 {
             if (!roleNames.has(d.for.name)) {
               fail(`${base}.forRole`, `unknown role ${JSON.stringify(d.for.name)}`);
             }
+            if (seenEvidenceRoles.has(d.role.name)) {
+              fail(
+                `${base}.role`,
+                `duplicate delegatedWithEvidence entry for role ${JSON.stringify(d.role.name)}`,
+              );
+            }
+            seenEvidenceRoles.add(d.role.name);
             if (d.role.name === d.for.name) {
               fail(`${base}.forRole`, "delegation role and forRole must differ");
             }
+            if (!authorizedRoleNames.has(d.for.name)) {
+              fail(
+                `${base}.forRole`,
+                `forRole ${JSON.stringify(d.for.name)} must be listed in authorizedRoles`,
+              );
+            }
             if (
               d.field.trim().length === 0 ||
-              d.field.split(/[./]/).some((seg) => seg.length === 0)
+              d.field.split(/[./]/).some((seg) => seg.trim().length === 0 || seg !== seg.trim())
             ) {
               fail(`${base}.field`, `invalid evidence field path ${JSON.stringify(d.field)}`);
             }
