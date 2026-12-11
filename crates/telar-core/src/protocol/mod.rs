@@ -1,6 +1,5 @@
 mod lib;
 
-pub use self::lib::{canonicalize_exact, is_blank};
 pub use self::lib::{
     AckDecl, ActionDecl, ActionId, AdmittedRoleAnswerShape, ArgValue, Attempt, Audience,
     AuthorizationTarget, BoundByField, BoundKey, BoundLimit, BoundName, BoundSpec, BriefPiece,
@@ -30,4 +29,5 @@ pub use self::lib::{
     value_content_hash,
 };
 pub use self::lib::{RulesHash, RulesSpec};
+pub use self::lib::{canonicalize_exact, is_blank};
 pub use self::lib::{verify_bindings, verify_bindings_for_protocols};

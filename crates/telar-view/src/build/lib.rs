@@ -1217,12 +1217,8 @@ fn waiting(inputs: &CaseInputs, since: &str) -> Vec<Waiting> {
 fn links(inputs: &CaseInputs) -> Vec<Link> {
     let advisory = (&inputs.advisory_checks, inputs.spec.as_ref());
     let mut latest = BTreeMap::new();
-<<<<<<< HEAD
-    for entry in &inputs.entries {
-=======
     let mut auth_links = Vec::new();
-    for entry in entries {
->>>>>>> f629bb27 (feat(core,view,sdk): add evidence-gated class delegation and authorization links)
+    for entry in &inputs.entries {
         if let Fact::CheckObserved {
             check,
             ok,
@@ -1232,22 +1228,14 @@ fn links(inputs: &CaseInputs) -> Vec<Link> {
         {
             let refs = evidence.as_ref().map_or_default(|e| e.refs.clone());
             let result = if *ok { "ok" } else { "fail" };
-<<<<<<< HEAD
             let adv = is_advisory_check(entry.spec_version(), check, advisory);
             latest.insert(check.as_str().to_owned(), (result, adv, refs));
-        }
-    }
-    (latest.into_iter())
-        .flat_map(|(check, (result, adv, refs))| {
-=======
-            latest.insert(check.as_str().to_owned(), (result, refs));
         } else {
             collect_auth_links(entry.fact(), &mut auth_links);
         }
     }
     let mut out: Vec<Link> = (latest.into_iter())
-        .flat_map(|(check, (result, refs))| {
->>>>>>> f629bb27 (feat(core,view,sdk): add evidence-gated class delegation and authorization links)
+        .flat_map(|(check, (result, adv, refs))| {
             refs.into_iter().map(move |r| Link {
                 check: check.clone(),
                 kind: r.kind.as_str().to_owned(),
@@ -1286,6 +1274,7 @@ fn collect_auth_links(fact: &Fact, out: &mut Vec<Link>) {
         id: r.id.as_ref().map(|id| id.as_str().to_owned()),
         url: r.url.as_ref().map(|url| url.as_str().to_owned()),
         result: Some(String::from("ok")),
+        advisory: false,
     }));
 }
 
