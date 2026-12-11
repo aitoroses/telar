@@ -4,9 +4,13 @@ mod tests {
     use assert_cmd::Command;
     use predicates::prelude::PredicateBooleanExt;
     use predicates::str::contains;
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use std::fs;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::path::Path;
+    use std::process::Output;
+    use std::thread::{self, JoinHandle};
     use telar_scratch::scratch;
 
     const BUNDLE: &str = include_str!("../fixtures/score-module.mjs");
@@ -487,5 +491,246 @@ export default cfg;
             String::from_utf8_lossy(&bad_out.stderr)
         );
         assert!(combined.contains("removedExport"), "{combined}");
+    }
+
+    fn warn_installation_ts(name: &str, warn_body: &str, caps: &str, grants: &str) -> String {
+        format!(
+            r#"import {{
+  answer,
+  contract,
+  defineClass,
+  defineInstallation,
+  fields,
+  installation,
+  protocol,
+  role,
+  step,
+  t,
+}} from "telar/spec";
+import {{ scenario }} from "telar/scenario";
+
+const lead = role("lead", {{ view: "all" }});
+const ops = defineClass("ops", {{ authorized: [lead] }});
+const done = contract("done", {{ note: t.string({{ nonEmpty: true }}) }});
+const task = protocol("task", {{
+  states: ["open", "closed"],
+  start: "open",
+  final: ["closed"],
+  data: fields({{ title: t.string({{ nonEmpty: true }}) }}),
+  steps: [step("close", {{ from: "open", to: "closed", needs: [answer(lead, done)], then: [] }})],
+}});
+
+const inst = defineInstallation({{
+  name: "{name}",
+  capabilities: [{caps}],
+  spec: ({{ name: instName }}) =>
+    installation({{
+      name: instName,
+      roles: [lead],
+      classes: [ops],
+      root: task,
+      protocols: [task],
+      roster: {{ seating: {{}}, caps: {{}}, grants: {grants} }},
+    }}),
+  test: (_cfg, spec) => [
+    {{
+      scenario: scenario({{ id: "{name}/open", title: "opens a task", spec }})
+        .open("$t", {{ protocol: task, data: {{ title: "Ship" }} }})
+        .build(),
+    }},
+  ],
+  {warn_body}
+}});
+
+export {{ inst as {name} }};
+export const declare = inst.declare;
+export const call = inst.call;
+"#
+        )
+    }
+
+    fn handle_release_stream(mut stream: TcpStream) {
+        let mut buf = [0_u8; 4096];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let body = if req.contains("/repos/org/released/releases") {
+            r#"[{"tag_name":"v1.0.0"}]"#
+        } else {
+            "[]"
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        drop(stream.write_all(resp.as_bytes()));
+        drop(stream.flush());
+    }
+
+    fn spawn_releases_server(max: usize) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let authority = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let handle = thread::spawn(move || {
+            for stream in (0..max).filter_map(|_| listener.accept().ok().map(|(s, _)| s)) {
+                handle_release_stream(stream);
+            }
+        });
+        (authority, handle)
+    }
+
+    fn run_in_shared_xdg(root: &Path, cwd: &Path, args: &[&str]) -> Output {
+        let mut cmd = Command::cargo_bin("telar").unwrap();
+        cmd.current_dir(cwd)
+            .env("PATH", "")
+            .env("XDG_CONFIG_HOME", root.join("xdg-config"))
+            .env("XDG_DATA_HOME", root.join("xdg-data"))
+            .env("XDG_STATE_HOME", root.join("xdg-state"))
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn run_json_shared(root: &Path, cwd: &Path, args: &[&str]) -> Value {
+        let out = run_in_shared_xdg(root, cwd, args);
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn assert_warn_check_all(dir: &Path, warn_dir: &Path, quiet_dir: &Path) {
+        assert!(
+            run_in_shared_xdg(dir, warn_dir, &["resume", "alpha"])
+                .status
+                .success()
+        );
+        assert!(
+            run_in_shared_xdg(dir, quiet_dir, &["resume", "beta"])
+                .status
+                .success()
+        );
+        let all_text =
+            String::from_utf8(run_in_shared_xdg(dir, dir, &["check", "--all"]).stdout).unwrap();
+        assert!(all_text.contains("ok (1 warning)"), "{all_text}");
+        assert!(
+            all_text.contains("alpha: WARN cfg.flag: flag has no target"),
+            "{all_text}"
+        );
+        let all_json = run_json_shared(dir, dir, &["check", "--all", "--json"]);
+        let alpha = all_json["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["instance"] == "alpha")
+            .unwrap();
+        assert_eq!(alpha["ok"], json!(true));
+        assert_eq!(alpha["warnings"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn check_emits_non_blocking_warnings_in_text_json_and_check_all() {
+        let dir = scratch("check-warn-basic").unwrap();
+        let (warn_dir, quiet_dir) = (dir.join("warn-inst"), dir.join("quiet-inst"));
+        fs::create_dir_all(&warn_dir).unwrap();
+        fs::create_dir_all(&quiet_dir).unwrap();
+        let warn_mod = warn_installation_ts(
+            "alpha",
+            r#"warn: () => [{ path: "cfg.flag", message: "flag has no target", fix: "set a target or turn flag off" }],"#,
+            "",
+            "{}",
+        );
+        fs::write(warn_dir.join("installation.ts"), warn_mod).unwrap();
+        fs::write(
+            quiet_dir.join("installation.ts"),
+            warn_installation_ts("beta", "", "", "{}"),
+        )
+        .unwrap();
+        assert!(
+            run_in_shared_xdg(&dir, &warn_dir, &["init", "./installation.ts"])
+                .status
+                .success()
+        );
+        assert!(
+            run_in_shared_xdg(&dir, &quiet_dir, &["init", "./installation.ts"])
+                .status
+                .success()
+        );
+
+        let warn_stdout =
+            String::from_utf8(run_in_shared_xdg(&dir, &warn_dir, &["check"]).stdout).unwrap();
+        assert!(warn_stdout.contains("CHECKED alpha"), "{warn_stdout}");
+        assert!(
+            warn_stdout
+                .contains("WARN cfg.flag: flag has no target (fix: set a target or turn flag off)"),
+            "{warn_stdout}"
+        );
+        let warn_json = run_json_shared(&dir, &warn_dir, &["check", "--json"]);
+        assert_eq!(warn_json["ok"], json!(true));
+        assert_eq!(warn_json["warnings"][0]["path"], "cfg.flag");
+
+        let quiet_stdout =
+            String::from_utf8(run_in_shared_xdg(&dir, &quiet_dir, &["check"]).stdout).unwrap();
+        assert!(quiet_stdout.contains("CHECKED beta") && !quiet_stdout.contains("WARN "));
+        assert_eq!(
+            run_json_shared(&dir, &quiet_dir, &["check", "--json"])["warnings"],
+            json!([])
+        );
+        assert_warn_check_all(&dir, &warn_dir, &quiet_dir);
+    }
+
+    fn probe_warn_module(authority: &str) -> String {
+        let grants = format!(
+            r#"{{ probe: {{ network: [{{ scheme: "http", authority: "{authority}", methods: ["GET"], pathPrefixes: ["/repos/"] }}] }} }}"#
+        );
+        let warn_body = format!(
+            r#"warn: (_cfg, powers) => {{
+    const out = [];
+    for (const repo of ["org/unreleased", "org/released"]) {{
+      const resp = powers.network!({{ url: `http://{authority}/repos/${{repo}}/releases` }});
+      if (JSON.parse(resp.body).length === 0) {{
+        out.push({{ path: `repos.${{repo}}`, message: `${{repo}} has no published releases`, fix: "publish a release" }});
+      }}
+    }}
+    return out;
+  }},"#
+        );
+        warn_installation_ts("probe", &warn_body, r#""network""#, &grants)
+    }
+
+    fn check_json_in(dir: &Path) -> Value {
+        let out = telar(dir).args(["check", "--json"]).assert().success();
+        serde_json::from_slice(&out.get_output().stdout).unwrap()
+    }
+
+    #[test]
+    fn check_warn_uses_granted_read_only_network_and_degrades_on_probe_error() {
+        let dir = scratch("check-warn-net").unwrap();
+        let (authority, handle) = spawn_releases_server(4);
+        fs::write(dir.join("installation.ts"), probe_warn_module(&authority)).unwrap();
+        telar(&dir)
+            .args(["init", "./installation.ts"])
+            .assert()
+            .success();
+
+        let text = telar(&dir).arg("check").assert().success();
+        let stdout = String::from_utf8(text.get_output().stdout.clone()).unwrap();
+        assert!(stdout.contains("CHECKED probe") && !stdout.contains("org/released"));
+        assert!(
+            stdout.contains(
+                "WARN repos.org/unreleased: org/unreleased has no published releases (fix: publish a release)"
+            ),
+            "{stdout}"
+        );
+        let doc = check_json_in(&dir);
+        assert_eq!(doc["warnings"].as_array().unwrap().len(), 1);
+        assert_eq!(doc["warnings"][0]["path"], "repos.org/unreleased");
+        handle.join().unwrap();
+
+        let deg = telar(&dir).arg("check").assert().success();
+        let deg_out = String::from_utf8(deg.get_output().stdout.clone()).unwrap();
+        assert!(deg_out.contains("CHECKED probe") && deg_out.contains("WARN check.warn:"));
+        let deg_json = check_json_in(&dir);
+        assert_eq!(deg_json["ok"], json!(true));
+        assert_eq!(deg_json["warnings"][0]["path"], "check.warn");
+
+        telar(&dir).arg("test").assert().success();
+        telar(&dir).args(["host", "--once"]).assert().success();
     }
 }

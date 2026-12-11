@@ -146,7 +146,10 @@ impl Fill {
         if let Some(op) = RunnerOp::parse(raw) {
             return Ok(Self::Runner(op));
         }
-        if raw == "source:poll" || raw == "observer:observe" || raw == "action:run" {
+        if matches!(
+            raw,
+            "source:poll" | "observer:observe" | "action:run" | "install:warn"
+        ) {
             return Ok(Self::WorldPoint(raw.to_owned()));
         }
         if let Some(retired) = raw.strip_prefix("check:") {

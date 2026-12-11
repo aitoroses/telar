@@ -67,10 +67,17 @@ struct ParsedTarget {
     timeout: Duration,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NetworkAccess {
+    Full,
+    ReadOnly,
+}
+
 pub(super) struct GrantedJsNetworkBridge {
     roster: RosterSpec,
     piece: Mutex<Option<PieceId>>,
     backend: NetworkBackend,
+    access: NetworkAccess,
     last_refusal: Mutex<Option<Refusal>>,
 }
 
@@ -88,10 +95,19 @@ impl GrantedBridge for GrantedJsNetworkBridge {
 
 impl GrantedJsNetworkBridge {
     pub(super) fn new(config: &HostConfig) -> Self {
+        Self::live(config.spec.roster().clone(), NetworkAccess::Full)
+    }
+
+    pub(super) const fn new_read_only(roster: RosterSpec) -> Self {
+        Self::live(roster, NetworkAccess::ReadOnly)
+    }
+
+    const fn live(roster: RosterSpec, access: NetworkAccess) -> Self {
         Self {
-            roster: config.spec.roster().clone(),
+            roster,
             piece: Mutex::new(None),
             backend: NetworkBackend::Live,
+            access,
             last_refusal: Mutex::new(None),
         }
     }
@@ -101,6 +117,7 @@ impl GrantedJsNetworkBridge {
             roster,
             piece: Mutex::new(None),
             backend: NetworkBackend::Stub(stubs),
+            access: NetworkAccess::Full,
             last_refusal: Mutex::new(None),
         }
     }
@@ -115,6 +132,11 @@ impl GrantedJsNetworkBridge {
     }
 
     fn issue_power(&self, target: &ParsedTarget, prefix: &str) -> Result<GrantedNetwork, Refusal> {
+        if self.access == NetworkAccess::ReadOnly
+            && !matches!(target.method, HttpMethod::Get | HttpMethod::Head)
+        {
+            return Err(read_only_refused(target, prefix));
+        }
         let origin = AllowedOrigin::new(
             target.scheme,
             target.authority.clone(),
@@ -483,6 +505,17 @@ fn split_authority_and_path(rest: &str) -> (&str, String) {
         (None, Some(_)) => split('?', "/?"),
         (None, None) => (rest, String::from("/")),
     }
+}
+
+fn read_only_refused(t: &ParsedTarget, prefix: &str) -> Refusal {
+    cli_refusal(
+        "GRANT_REFUSED",
+        format!(
+            "read-only network access refuses {} {}://{}{prefix}",
+            t.method, t.scheme, t.authority
+        ),
+        "Use GET or HEAD inside read-only network hooks such as install:warn.",
+    )
 }
 
 fn grant_refused(grantee: &str, t: &ParsedTarget, prefix: &str) -> Refusal {

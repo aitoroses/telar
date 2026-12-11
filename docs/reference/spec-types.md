@@ -13,6 +13,24 @@ type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 
 
 Configuration validation problem returned by `admit` in [`defineInstallation`](spec-core.md#defineinstallation), carrying `path`, `message`, and `fix`. See [Installation](../learn/01-why-telar.md#installation).
 
+### `CheckWarnPowers`
+
+```ts
+import type { CheckWarnPowers, WorldNetworkRequest, WorldNetworkResponse } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<CheckWarnPowers, { readonly network?: (req: WorldNetworkRequest) => WorldNetworkResponse }> = true;
+```
+
+Powers passed to `warn` in [`defineInstallation`](spec-core.md#defineinstallation): exposes optional read-only (`GET`/`HEAD`) `network` when the installation declares `capabilities: ["network"]` and the host attaches the granted network bridge during [`telar check`](cli.md#telar-check). See [Installation](../learn/01-why-telar.md#installation) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
+
+### `CheckWarning`
+
+```ts
+import type { CheckWarning } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<CheckWarning, { readonly path: string; readonly message: string; readonly fix: string }> = true;
+```
+
+Non-blocking configuration warning returned by `warn` in [`defineInstallation`](spec-core.md#defineinstallation) and printed by [`telar check`](cli.md#telar-check), carrying `path`, `message`, and `fix`. See [Installation](../learn/01-why-telar.md#installation).
+
 ### `ConfiguredInstallation`
 
 ```ts
@@ -34,11 +52,11 @@ Frozen plugin declaration frame exposed as `DefinedInstallation.declare` by [`de
 ### `DefineInstallationInput`
 
 ```ts
-import type { AdmissionProblem, AnyEvaluator, AnyObserver, AnyUpcaster, DefineInstallationInput, Installation, InstallationConfigBase, InstallationTest, Query, RunnableAction, Seating, TelarSpecV1, View } from "telar/spec";
-type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<DefineInstallationInput<"acme", InstallationConfigBase>, { readonly name: "acme"; readonly config?: (settings: InstallationConfigBase) => InstallationConfigBase; readonly spec: (config: InstallationConfigBase) => Installation | TelarSpecV1; readonly pack?: (config: InstallationConfigBase, spec: TelarSpecV1) => readonly unknown[]; readonly test?: (config: InstallationConfigBase, spec: TelarSpecV1) => Iterable<InstallationTest>; readonly admit?: (config: InstallationConfigBase) => readonly AdmissionProblem[]; readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>; readonly views?: readonly View[]; readonly queries?: readonly Query[]; readonly runners?: readonly []; readonly sources?: readonly []; readonly evaluators?: readonly AnyEvaluator[]; readonly upcasters?: readonly AnyUpcaster[]; readonly observers?: readonly AnyObserver[]; readonly actions?: readonly RunnableAction[]; readonly seating?: Seating<readonly []>; readonly capabilities?: readonly string[]; readonly opens?: readonly string[]; readonly wraps?: readonly string[] }> = true;
+import type { AdmissionProblem, AnyEvaluator, AnyObserver, AnyUpcaster, CheckWarnPowers, CheckWarning, DefineInstallationInput, Installation, InstallationConfigBase, InstallationTest, Query, RunnableAction, Seating, TelarSpecV1, View } from "telar/spec";
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<DefineInstallationInput<"acme", InstallationConfigBase>, { readonly name: "acme"; readonly config?: (settings: InstallationConfigBase) => InstallationConfigBase; readonly spec: (config: InstallationConfigBase) => Installation | TelarSpecV1; readonly pack?: (config: InstallationConfigBase, spec: TelarSpecV1) => readonly unknown[]; readonly test?: (config: InstallationConfigBase, spec: TelarSpecV1) => Iterable<InstallationTest>; readonly admit?: (config: InstallationConfigBase) => readonly AdmissionProblem[]; readonly warn?: (config: InstallationConfigBase, powers: CheckWarnPowers) => readonly CheckWarning[]; readonly fills?: Readonly<Record<string, (args: unknown) => unknown>>; readonly views?: readonly View[]; readonly queries?: readonly Query[]; readonly runners?: readonly []; readonly sources?: readonly []; readonly evaluators?: readonly AnyEvaluator[]; readonly upcasters?: readonly AnyUpcaster[]; readonly observers?: readonly AnyObserver[]; readonly actions?: readonly RunnableAction[]; readonly seating?: Seating<readonly []>; readonly capabilities?: readonly string[]; readonly opens?: readonly string[]; readonly wraps?: readonly string[] }> = true;
 ```
 
-Input object accepted by [`defineInstallation`](spec-core.md#defineinstallation), binding `name` and `spec` with optional `config`, `pack`, `test`, `admit`, `fills`, `views`, deprecated `queries`, `runners`, `sources`, `evaluators`, [`upcasters`](upcasters.md), `observers`, `actions`, `seating`, `capabilities`, `opens`, and `wraps`. See [Installation](../learn/01-why-telar.md#installation).
+Input object accepted by [`defineInstallation`](spec-core.md#defineinstallation), binding `name` and `spec` with optional `config`, `pack`, `test`, `admit`, `warn`, `fills`, `views`, deprecated `queries`, `runners`, `sources`, `evaluators`, [`upcasters`](upcasters.md), `observers`, `actions`, `seating`, `capabilities`, `opens`, and `wraps`. See [Installation](../learn/01-why-telar.md#installation).
 
 ### `DefinedInstallation`
 

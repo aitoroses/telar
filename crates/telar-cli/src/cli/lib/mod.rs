@@ -148,7 +148,7 @@ enum Command {
 
 enum ConfigVerb {
     Update,
-    Check,
+    Check { format: Format },
     Test,
     Explore(ExploreArgs),
     Query(QueryArgs),
@@ -232,7 +232,9 @@ fn print_styled(styled: &StyledStr, terminal: &Terminal, out: &mut impl Write) -
 
 const fn format_of(command: &Command) -> Format {
     match command {
-        Command::CheckAll { format } | Command::Show(ShowArgs::Show { format, .. }) => *format,
+        Command::CheckAll { format }
+        | Command::InConfig(ConfigVerb::Check { format })
+        | Command::Show(ShowArgs::Show { format, .. }) => *format,
         Command::Status(cmd) => cmd.format,
         Command::Case(cmd) => cmd.format,
         Command::Cases(cmd) => cmd.format,
@@ -255,11 +257,7 @@ const fn format_of(command: &Command) -> Format {
         | Command::Show(ShowArgs::Read { .. })
         | Command::HostAll(_)
         | Command::InConfig(
-            ConfigVerb::Update
-            | ConfigVerb::Check
-            | ConfigVerb::Test
-            | ConfigVerb::Explore(_)
-            | ConfigVerb::Host(_),
+            ConfigVerb::Update | ConfigVerb::Test | ConfigVerb::Explore(_) | ConfigVerb::Host(_),
         ) => Format::Text,
     }
 }
@@ -274,7 +272,9 @@ fn into_command(verb: Option<Verb>) -> Command {
         Verb::Check { all: true, json } => Command::CheckAll {
             format: format(json),
         },
-        Verb::Check { all: false, .. } => Command::InConfig(ConfigVerb::Check),
+        Verb::Check { all: false, json } => Command::InConfig(ConfigVerb::Check {
+            format: format(json),
+        }),
         Verb::Host { all: true, once } => Command::HostAll(host_mode(once)),
         Verb::Host { all: false, once } => Command::InConfig(ConfigVerb::Host(host_mode(once))),
         Verb::Status { .. } => status_cmd(verb),
@@ -510,7 +510,7 @@ fn fall_back_to_all<E: Write>(
         Command::Status(StatusCmd {
             scope: StatusScope::Single,
             ..
-        }) | Command::InConfig(ConfigVerb::Query(_) | ConfigVerb::Check)
+        }) | Command::InConfig(ConfigVerb::Query(_) | ConfigVerb::Check { .. })
     );
     if !has_all || cli_env.explicit_instance.is_some() {
         return Ok(command);
@@ -530,6 +530,9 @@ fn fall_back_to_all<E: Write>(
     }
     if let Command::InConfig(ConfigVerb::Query(args)) = command {
         return Ok(Command::QueryAll(args));
+    }
+    if let Command::InConfig(ConfigVerb::Check { format }) = command {
+        return Ok(Command::CheckAll { format });
     }
     Ok(Command::CheckAll {
         format: Format::Text,
@@ -552,7 +555,7 @@ fn authorize_seat_command(command: &Command, cli_env: &CliEnv) -> Result<(), Ref
         command,
         Command::Home
             | Command::Status(_)
-            | Command::InConfig(ConfigVerb::Query(_) | ConfigVerb::Check)
+            | Command::InConfig(ConfigVerb::Query(_) | ConfigVerb::Check { .. })
             | Command::Pause(_)
             | Command::Resume(_)
     );
@@ -592,7 +595,7 @@ fn in_config_dir<O: Write, E: Write>(
     };
     match verb {
         ConfigVerb::Update => cmd_update(&dir, cli_env, streams),
-        ConfigVerb::Check => cmd_check_config(&dir, cli_env, streams),
+        ConfigVerb::Check { format } => cmd_check_config(&dir, format, cli_env, streams),
         ConfigVerb::Test => cmd_test(&dir, streams),
         ConfigVerb::Explore(explore_args) => cmd_explore(&dir, &explore_args, streams),
         ConfigVerb::Query(query_args) => cmd_query(&query_args, (&context, &dir), cli_env, streams),

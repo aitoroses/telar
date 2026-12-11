@@ -3,12 +3,15 @@ use super::case_moves::{
     format_adoption_delta, move_lines, trail_open_failure, verify_displaced_with_module,
 };
 use super::configuration::{
-    ConfigFailure, ScenarioPlugins, admitted_config_with, check_refusal, installation_call,
+    AdmittedConfig, ConfigFailure, ScenarioPlugins, admitted_config_with, check_refusal,
+    installation_call,
 };
 use super::context::authorize_cross_instance;
 use super::draft::{TrailMode, close_plugins, open_trail_with};
 use super::home::{CliEnv, InstallationHome, PauseState, RegisteredEntry, register_home};
 use super::installation::require_current_lock;
+use super::js_transport::{HostBridges, JsTransport};
+use super::network_bridge::GrantedJsNetworkBridge;
 use super::observers::{moved_check_refusals, verify_open_case_observers};
 use super::query::admit_views_for_check;
 use super::refusal::cli_refusal;
@@ -16,21 +19,31 @@ use super::release::CachePolicy;
 use super::show::stuck_cases;
 use super::{Streams, default_evaluators, default_validators, outcome_lines};
 use core::str;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::io::{self, Write};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 use telar_core::case::{AdoptionPlan, Refusal};
 use telar_core::protocol::{CasesSpec, DisplaySectionSpec, InstallationSpec, Namespace};
-use telar_js::VerifiedModule;
-use telar_powers::process::ExitCode;
+use telar_js::{JsNetworkBridge, VerifiedModule};
+use telar_powers::process::{CallDeadline, ExitCode};
 use telar_scenario::loader::load_scenario_from_str;
-use telar_scenario::plugin::{PluginHost, PluginSet};
+use telar_scenario::plugin::{PluginHost, PluginSet, PluginTransport, StdioFrame};
 use telar_scenario::runner::prepare_moves;
 use telar_scenario::runner::{RunOptions, ScenarioOutcome, run_loaded_scenario};
+use telar_std::host::{GrantedBridge, PieceId};
 use telar_view::doc::{ColumnRole, ViewMeta};
 use telar_view::render::{render_table, truncate_cell};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CheckWarning {
+    path: String,
+    message: String,
+    fix: String,
+}
 
 struct CheckedInstallation {
     pub name: Namespace,
@@ -38,6 +51,7 @@ struct CheckedInstallation {
     pub scenario_count: usize,
     pub delta_lines: Vec<String>,
     pub stuck_lines: Vec<String>,
+    pub warnings: Vec<CheckWarning>,
 }
 
 type DeltaAndStuckLines = (Vec<String>, Vec<String>);
@@ -51,6 +65,7 @@ struct CheckOptions<'a> {
 
 pub(super) fn cmd_check_config(
     dir: &Path,
+    format: Format,
     cli_env: &CliEnv,
     streams: &mut Streams<'_, impl Write, impl Write>,
 ) -> io::Result<ExitCode> {
@@ -79,27 +94,60 @@ pub(super) fn cmd_check_config(
                     Err(refusal) => return streams.refused(&refusal),
                 }
             }
-            for line in checked.delta_lines {
-                writeln!(streams.out, "{line}")?;
-            }
-            writeln!(
-                streams.out,
-                "CHECKED {} ({} scenarios, replay ok, cases {})",
-                checked.name,
-                checked.scenario_count,
-                checked.spec.version().cases_hash()
-            )?;
-            for line in checked.stuck_lines {
-                writeln!(streams.out, "{line}")?;
-            }
+            write_checked_output(&checked, format, streams.out)?;
             Ok(ExitCode::SUCCESS)
         }
         Err(failure) => streams.refused(&check_refusal(failure)),
     }
 }
 
+fn format_warning(warning: &CheckWarning) -> String {
+    if warning.fix.trim().is_empty() {
+        format!("WARN {}: {}", warning.path, warning.message)
+    } else {
+        format!(
+            "WARN {}: {} (fix: {})",
+            warning.path, warning.message, warning.fix
+        )
+    }
+}
+
+fn write_checked_output(
+    checked: &CheckedInstallation,
+    format: Format,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    if format == Format::Json {
+        let doc = json!({
+            "instance": checked.name.as_str(),
+            "ok": true,
+            "scenarios": checked.scenario_count,
+            "cases": checked.spec.version().cases_hash().to_string(),
+            "warnings": checked.warnings,
+        });
+        return writeln!(out, "{doc}");
+    }
+    for line in &checked.delta_lines {
+        writeln!(out, "{line}")?;
+    }
+    writeln!(
+        out,
+        "CHECKED {} ({} scenarios, replay ok, cases {})",
+        checked.name,
+        checked.scenario_count,
+        checked.spec.version().cases_hash()
+    )?;
+    for warning in &checked.warnings {
+        writeln!(out, "{}", format_warning(warning))?;
+    }
+    for line in &checked.stuck_lines {
+        writeln!(out, "{line}")?;
+    }
+    Ok(())
+}
+
 enum InstanceCheckOutcome {
-    Ok,
+    Ok(Vec<CheckWarning>),
     Paused,
     Error(String),
 }
@@ -166,7 +214,7 @@ fn check_registered_entry(entry: &RegisteredEntry, cli_env: &CliEnv) -> Instance
                 registered_home: Some(&reg.home),
             };
             let outcome = match check_config(&reg.config_dir, cli_env, options, &mut scratch_err) {
-                Ok(_) => InstanceCheckOutcome::Ok,
+                Ok(checked) => InstanceCheckOutcome::Ok(checked.warnings),
                 Err(failure) => {
                     let refusal = check_refusal(failure);
                     InstanceCheckOutcome::Error(format!(
@@ -188,8 +236,9 @@ fn instance_check_json(item: &InstanceCheck) -> Value {
     let mut map = Map::new();
     map.insert(String::from("instance"), json!(item.instance));
     match &item.outcome {
-        InstanceCheckOutcome::Ok => {
+        InstanceCheckOutcome::Ok(warnings) => {
             map.insert(String::from("ok"), json!(true));
+            map.insert(String::from("warnings"), json!(warnings));
         }
         InstanceCheckOutcome::Paused => {
             map.insert(String::from("ok"), json!(true));
@@ -203,6 +252,26 @@ fn instance_check_json(item: &InstanceCheck) -> Value {
     Value::Object(map)
 }
 
+fn format_warn_status(count: usize) -> String {
+    if count == 1 {
+        String::from("ok (1 warning)")
+    } else {
+        format!("ok ({count} warnings)")
+    }
+}
+
+fn check_all_warning_lines(items: &[InstanceCheck]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for item in items {
+        if let InstanceCheckOutcome::Ok(warnings) = &item.outcome {
+            for warning in warnings {
+                lines.push(format!("{}: {}", item.instance, format_warning(warning)));
+            }
+        }
+    }
+    lines
+}
+
 fn render_check_all_table(items: &[InstanceCheck]) -> String {
     if items.is_empty() {
         return String::from("No registered instances.");
@@ -212,14 +281,25 @@ fn render_check_all_table(items: &[InstanceCheck]) -> String {
         .iter()
         .map(|item| {
             let (status, error) = match &item.outcome {
-                InstanceCheckOutcome::Ok => ("ok", String::from("-")),
-                InstanceCheckOutcome::Paused => ("paused", String::from("-")),
-                InstanceCheckOutcome::Error(e) => ("error", truncate_cell(e, 60)),
+                InstanceCheckOutcome::Ok(warnings) if warnings.is_empty() => {
+                    (String::from("ok"), String::from("-"))
+                }
+                InstanceCheckOutcome::Ok(warnings) => {
+                    (format_warn_status(warnings.len()), String::from("-"))
+                }
+                InstanceCheckOutcome::Paused => (String::from("paused"), String::from("-")),
+                InstanceCheckOutcome::Error(e) => (String::from("error"), truncate_cell(e, 60)),
             };
-            vec![item.instance.clone(), status.to_owned(), error]
+            vec![item.instance.clone(), status, error]
         })
         .collect();
-    render_table(&headers, &rows)
+    let mut out = render_table(&headers, &rows);
+    let warn_lines = check_all_warning_lines(items);
+    if !warn_lines.is_empty() {
+        out.push('\n');
+        out.push_str(&warn_lines.join("\n"));
+    }
+    out
 }
 
 fn check_config(
@@ -245,6 +325,7 @@ fn check_config(
     let views = admit_views_for_check(&mut admitted.transport).map_err(ConfigFailure::Refused)?;
     validate_declared_sections(admitted.spec.cases(), &views).map_err(ConfigFailure::Refused)?;
     let pack = installation_call(&mut admitted.transport, "install:pack", &admitted.config)?;
+    let warnings = collect_check_warnings(&mut admitted);
     let plugins = ScenarioPlugins::from_transport(
         &admitted.source,
         admitted.module.clone(),
@@ -264,7 +345,103 @@ fn check_config(
         scenario_count,
         delta_lines,
         stuck_lines,
+        warnings,
     })
+}
+
+fn declares_network(declaration: &StdioFrame) -> bool {
+    match declaration {
+        StdioFrame::Declare { capabilities, .. } => capabilities.iter().any(|c| c == "network"),
+        StdioFrame::Call { .. } | StdioFrame::Answer { .. } | StdioFrame::Error { .. } => false,
+    }
+}
+
+fn collect_check_warnings(admitted: &mut AdmittedConfig) -> Vec<CheckWarning> {
+    let call = StdioFrame::Call {
+        id: String::from("install:warn"),
+        point: String::from("install:warn"),
+        args: Some(json!({ "config": admitted.config })),
+        wrap: None,
+    };
+    let reply = if declares_network(admitted.transport.declaration()) {
+        call_warn_with_network(admitted, &call)
+    } else {
+        admitted
+            .transport
+            .exchange(&call, CallDeadline::default_call())
+            .map_err(|err| err.to_string())
+    };
+    decode_warn_reply(reply)
+}
+
+fn dyn_network(bridge: Arc<GrantedJsNetworkBridge>) -> Arc<dyn JsNetworkBridge> {
+    bridge
+}
+
+fn call_warn_with_network(
+    admitted: &AdmittedConfig,
+    call: &StdioFrame,
+) -> Result<StdioFrame, String> {
+    let bridge = Arc::new(GrantedJsNetworkBridge::new_read_only(
+        admitted.spec.roster().clone(),
+    ));
+    let bridges = HostBridges {
+        network: Some(dyn_network(Arc::clone(&bridge))),
+        ..HostBridges::default()
+    };
+    let mut transport =
+        JsTransport::open_with_powers(&admitted.module, bridges, CallDeadline::default_call())
+            .map_err(|err| err.to_string())?;
+    let piece = PieceId::parse(&format!("{}/install/warn/1", admitted.declared));
+    bridge.call_as(piece);
+    let reply = transport
+        .exchange(call, CallDeadline::default_call())
+        .map_err(|err| err.to_string());
+    bridge.call_as(None);
+    reply
+}
+
+fn is_unhandled_point(code: &str) -> bool {
+    matches!(
+        code,
+        "UNKNOWN_POINT" | "UNHANDLED_POINT" | "UNSUPPORTED_POINT"
+    )
+}
+
+fn warn_probe_degraded(message: String) -> Vec<CheckWarning> {
+    vec![CheckWarning {
+        path: String::from("check.warn"),
+        message,
+        fix: String::from(
+            "Retry when the warning probe or network is available, or fix the installation's warn hook.",
+        ),
+    }]
+}
+
+fn decode_warn_reply(reply: Result<StdioFrame, String>) -> Vec<CheckWarning> {
+    match reply {
+        Ok(StdioFrame::Answer { id, value }) if id == "install:warn" => {
+            match serde_json::from_value::<Vec<CheckWarning>>(value) {
+                Ok(warnings) => warnings,
+                Err(err) => warn_probe_degraded(format!("invalid install:warn reply: {err}")),
+            }
+        }
+        Ok(StdioFrame::Error { id, code, .. })
+            if id == "install:warn" && is_unhandled_point(&code) =>
+        {
+            Vec::new()
+        }
+        Ok(StdioFrame::Error { id, code, message }) if id == "install:warn" => {
+            warn_probe_degraded(format!("{code}: {message}"))
+        }
+        Ok(
+            StdioFrame::Answer { .. }
+            | StdioFrame::Error { .. }
+            | StdioFrame::Call { .. }
+            | StdioFrame::Declare { .. },
+        ) => warn_probe_degraded(String::from("install:warn returned an unexpected frame")),
+        Err(err) => warn_probe_degraded(format!("warning probe failed: {err}")),
+    }
 }
 
 fn validate_declared_sections(cases: &CasesSpec, views: &[ViewMeta]) -> Result<(), Refusal> {

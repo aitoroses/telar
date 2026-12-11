@@ -97,6 +97,7 @@ pub(super) fn require_named_export(
 
 pub(super) struct AdmittedConfig {
     pub(super) name: Namespace,
+    pub(super) declared: Namespace,
     pub(super) config: Value,
     pub(super) source: String,
     pub(super) module: VerifiedModule,
@@ -164,6 +165,7 @@ pub(super) fn admitted_config_with(
     admit_world(&mut transport, &config, &spec).map_err(ConfigFailure::Refused)?;
     Ok(AdmittedConfig {
         name,
+        declared,
         config,
         source,
         module,

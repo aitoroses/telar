@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { scenario } from "../src/scenario.js";
 import {
+  type CheckWarnPowers,
+  type CheckWarning,
   type InstallationTest,
   EvaluatorError,
+  PluginCallError,
   QueryError,
   answer,
   contract,
@@ -565,5 +568,117 @@ describe("defineInstallation", () => {
         queries: [defineQuery({ name: "modern-view", sql: "SELECT 1 AS n", row: rowSchema })],
       }),
     ).toThrow(QueryError);
+  });
+
+  it("handles install:warn with optional read-only network power and empty default", () => {
+    const plain = defineInstallation({
+      name: "plain",
+      spec: ({ name }) => buildSpec(name),
+    });
+    expect(plain.call({ type: "call", id: "w0", point: "install:warn", args: {} })).toEqual({
+      type: "answer",
+      id: "w0",
+      value: [],
+    });
+
+    let seenPowers: CheckWarnPowers | undefined;
+    const noNet = defineInstallation({
+      name: "nonet",
+      config: (settings: { readonly name: string; readonly flag?: boolean }) => ({
+        name: settings.name,
+        flag: settings.flag ?? false,
+      }),
+      spec: ({ name }) => buildSpec(name),
+      warn: (cfg, powers): readonly CheckWarning[] => {
+        seenPowers = powers;
+        return cfg.flag ? [{ path: "flag", message: "flag is on", fix: "turn flag off" }] : [];
+      },
+    });
+    expect(
+      noNet.call({
+        type: "call",
+        id: "w1",
+        point: "install:warn",
+        args: { config: { name: "nonet", flag: true } },
+      }),
+    ).toEqual({
+      type: "answer",
+      id: "w1",
+      value: [{ path: "flag", message: "flag is on", fix: "turn flag off" }],
+    });
+    expect(seenPowers?.network).toBeUndefined();
+
+    const g = globalThis as Record<string, unknown>;
+    const requests: unknown[] = [];
+    const withNet = defineInstallation({
+      name: "withnet",
+      capabilities: ["network"],
+      spec: ({ name }) => buildSpec(name),
+      warn: (cfg, powers) => {
+        if (powers.network === undefined) {
+          return [{ path: "net", message: "missing", fix: "grant" }];
+        }
+        if (cfg.name === "write-try") {
+          powers.network({ url: "http://127.0.0.1:9/x", method: "POST" });
+          return [];
+        }
+        if (cfg.name === "fail-try") {
+          throw new PluginCallError("PROBE_DOWN", "network probe failed");
+        }
+        const resp = powers.network({ url: "http://127.0.0.1:9/releases" });
+        return resp.body === "[]"
+          ? [{ path: "releases", message: "no releases", fix: "publish one" }]
+          : [];
+      },
+    });
+    try {
+      g["__telar_network"] = (raw: string) => {
+        requests.push(JSON.parse(raw));
+        return JSON.stringify({
+          ok: true,
+          status: 200,
+          headers: {},
+          body: "[]",
+          startedAt: "2026-01-01T00:00:00Z",
+          endedAt: "2026-01-01T00:00:00Z",
+        });
+      };
+      expect(
+        withNet.call({
+          type: "call",
+          id: "w2",
+          point: "install:warn",
+          args: { config: { name: "withnet" } },
+        }),
+      ).toEqual({
+        type: "answer",
+        id: "w2",
+        value: [{ path: "releases", message: "no releases", fix: "publish one" }],
+      });
+      expect(requests).toEqual([{ url: "http://127.0.0.1:9/releases" }]);
+      expect(
+        withNet.call({
+          type: "call",
+          id: "w3",
+          point: "install:warn",
+          args: { config: { name: "write-try" } },
+        }),
+      ).toMatchObject({ type: "error", id: "w3", code: "GRANT_REFUSED" });
+      expect(
+        withNet.call({
+          type: "call",
+          id: "w4",
+          point: "install:warn",
+          args: { config: { name: "fail-try" } },
+        }),
+      ).toEqual({
+        type: "error",
+        id: "w4",
+        code: "PROBE_DOWN",
+        message: "network probe failed",
+      });
+    } finally {
+      delete g["__telar_network"];
+    }
   });
 });
