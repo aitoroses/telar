@@ -14,7 +14,7 @@ Standard `"judgment-accuracy"` [view](../learn/05-versions-and-queries.md#query)
 ```ts
 import type { NoViewArgs, View } from "telar/spec"; import { waivedFindings, type WaivedFindingRow } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof waivedFindings, View<WaivedFindingRow, NoViewArgs>> = true;
 ```
-Standard `"waived-findings"` [view](../learn/05-versions-and-queries.md#query) returning [`WaivedFindingRow`](std-types.md#waivedfindingrow) rows for child findings on waived rounds, classifying each per finding as `"out-of-scope"`, `"in-scope"`, or `"unclassified"`; see [Reading](../learn/06-std-patterns.md#reading).
+Standard `"waived-findings"` [view](../learn/05-versions-and-queries.md#query) returning [`WaivedFindingRow`](std-types.md#waivedfindingrow) rows listing each waived child finding with its case, finding text, and waiver reason; see [Reading](../learn/06-std-patterns.md#reading).
 
 ## Acknowledgments and missed-ack
 

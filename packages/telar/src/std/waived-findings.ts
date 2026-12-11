@@ -6,21 +6,18 @@ import {
   type ViewRowSchema,
 } from "../view.js";
 
-export type WaivedFindingScope = "out-of-scope" | "in-scope" | "unclassified";
-
 export interface WaivedFindingRow {
   readonly case: string;
   readonly child: string;
   readonly waiverFact: string;
   readonly title: string;
-  readonly scope: WaivedFindingScope;
   readonly reason: string;
   readonly detail: string;
 }
 
 type Rec = Readonly<Record<string, unknown>>;
 
-const COLUMNS = new Set(["case", "child", "waiverFact", "title", "scope", "reason", "detail"]);
+const COLUMNS = new Set(["case", "child", "waiverFact", "title", "reason", "detail"]);
 
 function isRec(value: unknown): value is Rec {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -40,16 +37,6 @@ function text(row: Rec, key: string, issues: ViewRowIssue[]): string {
   return "";
 }
 
-function scopeValue(row: Rec, issues: ViewRowIssue[]): WaivedFindingScope {
-  const value = row["scope"];
-  if (value === "out-of-scope" || value === "in-scope" || value === "unclassified") return value;
-  issues.push({
-    message: 'expected "out-of-scope", "in-scope", or "unclassified"',
-    path: ["scope"],
-  });
-  return "unclassified";
-}
-
 const rowSchema: ViewRowSchema<WaivedFindingRow> = {
   "~standard": {
     version: 1,
@@ -64,7 +51,6 @@ const rowSchema: ViewRowSchema<WaivedFindingRow> = {
         child: nonEmpty(value, "child", issues),
         waiverFact: nonEmpty(value, "waiverFact", issues),
         title: nonEmpty(value, "title", issues),
-        scope: scopeValue(value, issues),
         reason: text(value, "reason", issues),
         detail: text(value, "detail", issues),
       };
@@ -225,63 +211,21 @@ items AS (
          CAST(je.key AS INTEGER) AS idx
   FROM children c, json_each(c.findingsJson) je
   WHERE c.findingsJson IS NOT NULL
-),
-counted AS (
-  SELECT i.*,
-         (SELECT COUNT(*) FROM items x WHERE x.waiverFact = i.waiverFact) AS waiverCount,
-         LOWER(i.title || ' ' || i.detail) AS findingText,
-         LOWER(i.reason) AS waiverText
-  FROM items i
-),
-signals AS (
-  SELECT c.*,
-         (c.findingText LIKE '%out of scope%'
-           OR c.findingText LIKE '%out-of-scope%'
-           OR c.findingText LIKE '%out_of_scope%'
-           OR c.findingText LIKE '%outside scope%'
-           OR c.findingText LIKE '%outside the scope%'
-           OR c.findingText LIKE '%beyond scope%'
-           OR c.findingText LIKE '%not in scope%') AS findingOos,
-         (' ' || REPLACE(REPLACE(c.findingText, 'not in scope', ''), '(', ' ') LIKE '% in scope%'
-           OR c.findingText LIKE '%in-scope%'
-           OR c.findingText LIKE '%in_scope%'
-           OR c.findingText LIKE '%within scope%') AS findingIns,
-         (c.waiverText LIKE '%out of scope%'
-           OR c.waiverText LIKE '%out-of-scope%'
-           OR c.waiverText LIKE '%out_of_scope%'
-           OR c.waiverText LIKE '%outside scope%'
-           OR c.waiverText LIKE '%outside the scope%'
-           OR c.waiverText LIKE '%beyond scope%'
-           OR c.waiverText LIKE '%not in scope%') AS waiverOos,
-         (' ' || REPLACE(REPLACE(c.waiverText, 'not in scope', ''), '(', ' ') LIKE '% in scope%'
-           OR c.waiverText LIKE '%in-scope%'
-           OR c.waiverText LIKE '%in_scope%'
-           OR c.waiverText LIKE '%within scope%') AS waiverIns
-  FROM counted c
 )
 SELECT "case",
        child,
        waiverFact,
        title,
-       CASE
-         WHEN findingOos AND NOT findingIns THEN 'out-of-scope'
-         WHEN findingIns AND NOT findingOos THEN 'in-scope'
-         WHEN findingOos AND findingIns THEN 'unclassified'
-         WHEN waiverCount = 1 AND waiverOos AND NOT waiverIns THEN 'out-of-scope'
-         WHEN waiverCount = 1 AND waiverIns AND NOT waiverOos THEN 'in-scope'
-         ELSE 'unclassified'
-       END AS scope,
        reason,
        detail
-FROM signals
+FROM items
 ORDER BY waiverSeq, child, idx
 `;
 
-/** Child findings present on a waived round, classified per finding as out-of-scope, in-scope, or unclassified. */
+/** Child findings present on a waived round, listed with their case, finding text, and waiver reason. */
 export const waivedFindings: View<WaivedFindingRow, NoViewArgs> = defineView({
   name: "waived-findings",
-  summary:
-    "Waived child findings classified per finding as out-of-scope, in-scope, or unclassified",
+  summary: "Waived child findings with their case, finding text, and waiver reason",
   sql: SQL,
   row: rowSchema,
   columns: {
@@ -289,16 +233,15 @@ export const waivedFindings: View<WaivedFindingRow, NoViewArgs> = defineView({
     child: "case",
     waiverFact: "fact",
     title: "title",
-    scope: "enum",
     reason: "text",
     detail: "text",
   },
-  show: ["case", "title", "scope", "waiverFact"],
+  show: ["case", "title", "waiverFact"],
   match: ["title", "reason", "detail"],
   empty: "no waived findings recorded yet",
   next: ["telar cases --all"],
   examples: [
     "telar query waived-findings",
-    "telar query waived-findings --fields case,child,title,scope,reason",
+    "telar query waived-findings --fields case,child,title,reason,detail",
   ],
 });

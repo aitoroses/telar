@@ -132,7 +132,7 @@ describe("checkView", () => {
     expect(checkView(judgmentAccuracy, { select: trail(judged), args: {}, rows })).toEqual([]);
   });
 
-  it("passes std waivedFindings and isolates the waived round and out-of-scope items", () => {
+  it("passes std waivedFindings and isolates the waived round", () => {
     const waivedTrail: readonly Fact[] = [
       {
         kind: "case-opened",
@@ -197,7 +197,6 @@ describe("checkView", () => {
         child: "c-000003",
         waiverFact: "f-000006",
         title: "Unrelated cleanup",
-        scope: "out-of-scope",
         reason: "Acceptable risk for this release",
         detail: "This cleanup is out of scope for this PR",
       },
@@ -206,7 +205,6 @@ describe("checkView", () => {
         child: "c-000003",
         waiverFact: "f-000006",
         title: "Minor naming nit",
-        scope: "unclassified",
         reason: "Acceptable risk for this release",
         detail: "Prefer shorter helper name",
       },
@@ -214,7 +212,7 @@ describe("checkView", () => {
     expect(checkView(waivedFindings, { select: trail(waivedTrail), args: {}, rows })).toEqual([]);
   });
 
-  it("detects guild-style accept waivers, skips non-waived accepts, and avoids mixed-waiver inflation", () => {
+  it("detects guild-style accept waivers and skips non-waived accepts without derived scope", () => {
     const guildTrail: readonly Fact[] = [
       {
         kind: "case-opened",
@@ -311,7 +309,6 @@ describe("checkView", () => {
         child: "c-000002",
         waiverFact: "f-000004",
         title: "Unrelated refactor",
-        scope: "out-of-scope",
         reason,
         detail: "Cleanup outside scope of this PR",
       },
@@ -320,7 +317,6 @@ describe("checkView", () => {
         child: "c-000002",
         waiverFact: "f-000004",
         title: "API response bug",
-        scope: "in-scope",
         reason,
         detail: "Wrong status code, explicitly in scope",
       },
@@ -329,7 +325,6 @@ describe("checkView", () => {
         child: "c-000002",
         waiverFact: "f-000004",
         title: "Logging wording",
-        scope: "unclassified",
         reason,
         detail: "Could phrase message more clearly",
       },
@@ -337,7 +332,7 @@ describe("checkView", () => {
     expect(checkView(waivedFindings, { select: trail(guildTrail), args: {}, rows })).toEqual([]);
   });
 
-  it("handles string finding elements, non-array sibling findings, and single-finding waiver reason", () => {
+  it("handles string finding elements and non-array sibling findings without crashing", () => {
     const mixedTypesTrail: readonly Fact[] = [
       {
         kind: "case-opened",
@@ -410,7 +405,6 @@ describe("checkView", () => {
         child: "c-000003",
         waiverFact: "f-000006",
         title: "Adjacent cleanup",
-        scope: "unclassified",
         reason: "Follow up later",
         detail: "",
       },
@@ -419,7 +413,6 @@ describe("checkView", () => {
         child: "c-000003",
         waiverFact: "f-000006",
         title: "(untitled finding)",
-        scope: "unclassified",
         reason: "Follow up later",
         detail: "",
       },
@@ -428,7 +421,6 @@ describe("checkView", () => {
         child: "c-000021",
         waiverFact: "f-000010",
         title: "Extra chore",
-        scope: "out-of-scope",
         reason: "This single finding is out of scope",
         detail: "Deferred",
       },

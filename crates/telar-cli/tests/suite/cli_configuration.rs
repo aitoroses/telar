@@ -950,7 +950,7 @@ export default {
 "#;
 
     #[test]
-    fn query_waived_findings_classifies_out_of_scope_waived_child_findings() {
+    fn query_waived_findings_lists_waived_child_findings_with_text_and_reason() {
         let dir = scratch("query-waived-findings").unwrap();
         fs::write(dir.join("installation.ts"), WAIVED_QUERY_MODULE).unwrap();
         telar(&dir)
@@ -966,20 +966,18 @@ export default {
             &json!({
                 "findings": [
                     { "title": "Adjacent refactor", "detail": "This cleanup is out of scope" },
-                    { "title": "API response bug", "detail": "Wrong status code, explicitly in scope" },
+                    { "title": "API response bug", "detail": "This is not out of scope" },
                     { "title": "Doc typo", "detail": "Fix punctuation" }
                 ]
             }),
         );
         telar(&dir).args(["host", "--once"]).assert().success();
+        let reason = "The refactor is out of scope. The API response bug is in scope, but we are deferring it.";
         answer_json_file(
             &dir,
             "waive.json",
             "c-000001",
-            &json!({
-                "_tag": "AcceptWithWaiver",
-                "reason": "The refactor is out of scope. The API response bug is in scope, but we are deferring it."
-            }),
+            &json!({ "_tag": "AcceptWithWaiver", "reason": reason }),
         );
         let out = telar(&dir)
             .args(["query", "waived-findings", "--json"])
@@ -988,8 +986,11 @@ export default {
         let doc: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
         let rows = doc["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 3, "{doc}");
-        assert_eq!(rows[0]["scope"], "out-of-scope");
-        assert_eq!(rows[1]["scope"], "in-scope");
-        assert_eq!(rows[2]["scope"], "unclassified");
+        assert_eq!(rows[0]["title"], "Adjacent refactor");
+        assert_eq!(rows[1]["detail"], "This is not out of scope");
+        assert_eq!(rows[2]["reason"], reason);
+        for row in rows {
+            assert!(row.get("scope").is_none(), "unexpected scope field: {row}");
+        }
     }
 }

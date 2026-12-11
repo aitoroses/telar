@@ -34,7 +34,7 @@ export const acme = defineInstallation({ name: "acme", views: [judgmentAccuracy]
 
 ### waived-findings
 
-[`waivedFindings`](std.md#waivedfindings) (`name: "waived-findings"`) queries child findings on waived rounds as [`WaivedFindingRow`](std-types.md#waivedfindingrow) rows, classifying each finding as `"out-of-scope"`, `"in-scope"`, or `"unclassified"`.
+[`waivedFindings`](std.md#waivedfindings) (`name: "waived-findings"`) lists child findings on waived rounds as [`WaivedFindingRow`](std-types.md#waivedfindingrow) rows with each finding's case, text, and waiver reason.
 
 <a id="declaring-installation-queries"></a>
 ## Declaring installation views
