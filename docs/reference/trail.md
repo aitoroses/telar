@@ -82,7 +82,7 @@ Each row in `facts` uses one of the `Fact::KINDS` values below.
 | `ack-miss-open-refused` | case | `case_id`, `message` (fact id), `attempt`, `code`, `problems` |
 | `action-requested` | case | `case_id`, `step`, `action`, `args` |
 | `action-completed` | case | `case_id`, `request` (fact id), `action`, `ok`, `output`. Optional: `code`, `evidence` |
-| `work-recorded` | `NULL` | `seat_id`, `work_id`, `started_at`, `ended_at`. Optional: `evidence` (no `at` or `durationMs`) |
+| `work-recorded` | `NULL` | `seat_id`, `work_id`, `started_at`, `ended_at`. Optional: `evidence` (no `at` or `durationMs`), `cases` (attributed case ids; omitted when empty) |
 | `case-wait-recorded` | case | `case_id`, `by_seat`, `by_role`, `targets` (non-empty array of `{ kind: "case", case_id }` or `{ kind: "check", check, args }`). Optional: `reason` |
 | `case-wait-cleared` | case | `case_id`, `cause` (`settled`, `replaced`, `step-taken`, `spec-moved`, or `bound-limit`) |
 | `case-withdrawn` | case | `case_id`, `by_seat`, `by_role`, `reason` |
@@ -115,7 +115,9 @@ FROM facts a WHERE a.kind = 'answer-recorded';
 
 `telar host` writes one `work-recorded` fact for each entry of a runner report's `work` ([ADR 0048](../adr/0048-the-trail-records-who-worked-what-it-cost-and-only-what-changed.md)). `evidence.readings` holds the named numbers the runner reported, such as `usd` and `tokens.input` (unknown values are absent, never `0`). `work-recorded` carries `WorkEvidence` (no `at` or `durationMs`; `started_at` and `ended_at` hold the work's times).
 
-`(seat_id, work_id)` appears at most once on a trail. The host checks the trail, not a list of its own, so the same work reported twice is recorded once, and replay refuses a second `work-recorded` for the same pair. Work belongs to its seat and goes to what the seat is bound to: a case, a field value, an ancestor, or the whole installation. Only a seat bound to a case gives usd per case. For example, the usd of each case and model, from case-bound seats:
+`(seat_id, work_id)` appears at most once on a trail. The host checks the trail, not a list of its own, so the same work reported twice is recorded once, and replay refuses a second `work-recorded` for the same pair. Every case id recorded in `cases` must exist on the trail (replay and live `record_work` refuse unknown case ids); when a runner report supplies an unknown case id, the host drops it before recording so turn telemetry is preserved. For seats not bound to a single case (`all`, `field`, or `ancestor`), `telar host` keeps the woken cases of an in-flight turn until that turn's work is recorded and fills empty `work.cases` from them (leaving `cases` empty when no in-flight woken cases exist so views fall back rather than stamping unrelated cases); `cases` is omitted on the wire when empty (including for case-bound seats), keeping legacy trails byte-identical.
+
+When computing case cost, turns attribute to cases in order: (1) a case-bound seat (`binding.kind = "case"`) attributes every turn to its bound case; (2) otherwise, explicit non-empty `cases` on `work-recorded` wins; (3) otherwise, legacy and unset turns infer target cases from seat-authored case facts (`answer-recorded`, seat-sent `message-recorded`, `message-read`, `message-acked`, `case-wait-recorded`, `case-withdrawn`, and seat-provenanced `case-opened`) inside `[started_at, ended_at + 60s]`; (4) if still empty, an `ancestor`-bound seat falls back to its `binding.case_id`. When a turn attributes to multiple cases, its per-turn `usd` (`readingsScope: "turn"`) splits evenly across those cases so per-case shares sum to the turn cost without rewriting any trail fact. For example, the usd of each case and model, from case-bound seats:
 
 ```sql
 SELECT json_extract(s.payload, '$.binding.case_id') AS "case",

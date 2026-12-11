@@ -425,7 +425,102 @@ pub(super) fn run_seat_turn_pass(
     pass_err.map_or_else(|| migrated.and(flushed), Err)
 }
 
-fn record_on_trail(ctx: &mut SeatPassCtx<'_>, report: &RunnerReport) -> Result<(), String> {
+fn normalize_case_ids(cases: &[CaseId]) -> Vec<CaseId> {
+    cases
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn parse_case_id_set(raw: &[String]) -> Vec<CaseId> {
+    let unique: BTreeSet<CaseId> = raw
+        .iter()
+        .filter_map(|item| CaseId::new(item.as_str()).ok())
+        .collect();
+    unique.into_iter().collect()
+}
+
+fn turn_case_ids(home: &InstallationHome, seat: &str) -> Result<Vec<CaseId>, String> {
+    let Some(turn) = home.read_turn(seat)? else {
+        return Ok(Vec::new());
+    };
+    Ok(parse_case_id_set(&turn.cases))
+}
+
+fn in_flight_work_cases(
+    home: &InstallationHome,
+    seat: &str,
+    state: &SeatRunnerState,
+) -> Result<Vec<CaseId>, String> {
+    let persisted = parse_case_id_set(&state.in_flight_cases);
+    if !persisted.is_empty() {
+        return Ok(persisted);
+    }
+    if state.last_state == RunnerState::Working {
+        return turn_case_ids(home, seat);
+    }
+    Ok(Vec::new())
+}
+
+fn attribute_report_work(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    report: &RunnerReport,
+    binding: &SeatKey,
+    in_flight: &[CaseId],
+) -> RunnerReport {
+    let mut out = report.clone();
+    let valid_in_flight: Vec<CaseId> = in_flight
+        .iter()
+        .filter(|cid| engine.snapshot(cid).is_some())
+        .cloned()
+        .collect();
+    for work in &mut out.work {
+        work.cases.retain(|cid| engine.snapshot(cid).is_some());
+        if work.cases.is_empty()
+            && !matches!(binding, SeatKey::Case { .. })
+            && !valid_in_flight.is_empty()
+        {
+            work.cases.clone_from(&valid_in_flight);
+        }
+    }
+    out
+}
+
+fn seed_in_flight_cases(
+    home: &InstallationHome,
+    seat: &str,
+    state: &mut SeatRunnerState,
+) -> Result<(), String> {
+    if state.in_flight_cases.is_empty() && state.last_state == RunnerState::Working {
+        let seeded = turn_case_ids(home, seat)?;
+        if !seeded.is_empty() {
+            state.in_flight_cases = seat_case_strings(&seeded);
+        }
+    }
+    Ok(())
+}
+
+fn record_polled_report(
+    ctx: &mut SeatPassCtx<'_>,
+    polled: &RunnerReport,
+    state: &mut SeatRunnerState,
+) -> Result<(), String> {
+    seed_in_flight_cases(ctx.home, &ctx.seat.id, state)?;
+    let in_flight = if polled.work.is_empty() || matches!(ctx.seat.binding, SeatKey::Case { .. }) {
+        Vec::new()
+    } else {
+        in_flight_work_cases(ctx.home, &ctx.seat.id, state)?
+    };
+    record_on_trail(ctx, polled, &in_flight)
+}
+
+fn record_on_trail(
+    ctx: &mut SeatPassCtx<'_>,
+    report: &RunnerReport,
+    in_flight: &[CaseId],
+) -> Result<(), String> {
     let seat_id = SeatId::new(ctx.seat.id.as_str()).map_err(|e| format!("HOST_ERROR: {e}"))?;
     if report.holder.is_empty()
         && report.identity.is_none()
@@ -438,8 +533,9 @@ fn record_on_trail(ctx: &mut SeatPassCtx<'_>, report: &RunnerReport) -> Result<(
     let trail = &mut *ctx.trail;
     trail.begin_write()?;
     trail.sync_from_store(slice::from_ref(ctx.config.spec.cases()))?;
+    let attributed = attribute_report_work(&trail.engine, report, &ctx.seat.binding, in_flight);
     let recorded =
-        record_report(&mut trail.engine, &seat_id, report).map_err(|e| engine_err(&e))?;
+        record_report(&mut trail.engine, &seat_id, &attributed).map_err(|e| engine_err(&e))?;
     trail.commit()?;
     ctx.refused.extend(recorded.refused);
     Ok(())
@@ -649,17 +745,21 @@ fn record_cleanup_report(
     }
     trail.begin_write()?;
     trail.sync_from_store(slice::from_ref(ctx.config.spec.cases()))?;
-    if trail
+    if let Some(binding) = trail
         .engine
         .seats()
         .get(sid)
-        .and_then(SeatRecord::as_active)
-        .is_some()
+        .filter(|rec| rec.as_active().is_some())
+        .map(|rec| rec.binding().clone())
     {
-        let ending = RunnerReport {
-            answers: Vec::new(),
-            ..report.clone()
+        let in_flight = if report.work.is_empty() || matches!(binding, SeatKey::Case { .. }) {
+            Vec::new()
+        } else {
+            let state = read_seat_state(ctx.home, sid.as_str())?;
+            in_flight_work_cases(ctx.home, sid.as_str(), &state)?
         };
+        let mut ending = attribute_report_work(&trail.engine, report, &binding, &in_flight);
+        ending.answers.clear();
         drop(record_report(&mut trail.engine, sid, &ending).map_err(|e| engine_err(&e))?);
     }
     trail.commit()
@@ -987,7 +1087,7 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
         }
     };
     clear_poll_failure(home, &ctx.seat.id, polled.state)?;
-    record_on_trail(ctx, &polled)?;
+    record_polled_report(ctx, &polled, &mut state)?;
     if state.apply_poll(&polled) {
         return end_polled_seat(ctx, &ref_id, &mut state);
     }
@@ -1184,10 +1284,11 @@ fn execute_followup_wake(
     };
     ctx.home.clear_runner_failure(&ctx.seat.id)?;
     persist_ctx_route(ctx)?;
-    record_on_trail(ctx, &report)?;
+    let woken = normalize_case_ids(&ctx.seat.cases);
+    record_on_trail(ctx, &report, &woken)?;
     record.thread.clone_from(&report.runner_ref);
     record.started_at_ms = Some(ctx.clock.now_utc_ms().as_i64());
-    state.apply_wake(&report);
+    state.apply_wake_for_cases(&report, seat_case_strings(&woken));
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
     ctx.home.clear_stuck_notice(&ctx.seat.id)?;
     Ok(ctx.home.write_turn(&record)?)
@@ -1202,9 +1303,10 @@ fn record_initial_wake(
 ) -> Result<(), SeatPassError> {
     ctx.home.clear_runner_failure(&ctx.seat.id)?;
     persist_ctx_route(ctx)?;
-    record_on_trail(ctx, report)?;
+    let woken = normalize_case_ids(&ctx.seat.cases);
+    record_on_trail(ctx, report, &woken)?;
     let ref_id = report.runner_ref.clone();
-    state.apply_wake(report);
+    state.apply_wake_for_cases(report, seat_case_strings(&woken));
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
     let record = initial_turn_record(
         &ctx.seat.work,

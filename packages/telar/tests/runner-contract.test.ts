@@ -336,7 +336,8 @@ describe("checkRunner (telar/contract)", () => {
     const badAt: RunnerWork = { ...base, evidence: { at: "2026-11-30T10:00:01.000Z" } };
     // @ts-expect-error WorkEvidence omits durationMs
     const badDur: RunnerWork = { ...base, evidence: { durationMs: 1000 } };
-    expect([badAt.id, badDur.id]).toEqual(["w", "w"]);
+    const withCases: RunnerWork = { ...base, cases: ["c-000001", "c-000002"] };
+    expect([badAt.id, badDur.id, withCases.cases]).toEqual(["w", "w", ["c-000001", "c-000002"]]);
   });
 
   it("accepts readingsScope turn on work evidence only, and only beside readings", () => {

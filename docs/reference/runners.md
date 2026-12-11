@@ -18,7 +18,7 @@ interface RunnerReport {
   readonly ref: string; readonly state: "working" | "idle" | "ended";
   readonly holder?: RunnerHolder;
   readonly identity?: { readonly env: string; readonly value: string };
-  readonly work?: readonly { id: string; startedAt: string; endedAt: string; evidence?: WorkEvidence }[];
+  readonly work?: readonly { id: string; startedAt: string; endedAt: string; evidence?: WorkEvidence; cases?: readonly string[] }[];
   readonly answers?: readonly { case: string; payload: Readonly<Record<string, unknown>> }[];
   readonly lastReply?: string | undefined;
 }
@@ -339,9 +339,9 @@ Input passed to `Runner.wake` carrying `seat`, `prompt`, the seat's waiting [`Ru
 
 ### `RunnerWork`
 ```ts
-import type { RunnerWork, WorkEvidence } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RunnerWork, { readonly id: string; readonly startedAt: string; readonly endedAt: string; readonly evidence?: WorkEvidence | undefined }> = true;
+import type { RunnerWork, WorkEvidence } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RunnerWork, { readonly id: string; readonly startedAt: string; readonly endedAt: string; readonly evidence?: WorkEvidence | undefined; readonly cases?: readonly string[] | undefined }> = true;
 ```
-Completed turn item (`id`, ISO-UTC `startedAt`/`endedAt`, optional `WorkEvidence`) recorded once per unique `id` as a `work-recorded` fact. See [Runner](../learn/04-world-and-powers.md#runner) and [Trail](../learn/01-why-telar.md#trail).
+Completed turn item (`id`, ISO-UTC `startedAt`/`endedAt`, optional `WorkEvidence`, optional attributed `cases`) recorded once per unique `id` as a `work-recorded` fact. See [Runner](../learn/04-world-and-powers.md#runner) and [Trail](../learn/01-why-telar.md#trail).
 
 ### `StandardValidation`
 ```ts

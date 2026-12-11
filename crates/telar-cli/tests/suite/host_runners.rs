@@ -2599,4 +2599,142 @@ pub(crate) mod tests {
         );
         w.telar().args(["status", "--check"]).assert().code(1);
     }
+
+    #[test]
+    fn host_records_woken_cases_on_work_for_unbound_seats() {
+        let unbound = World::new("host-work-cases-unbound");
+        write_agent(&unbound);
+        init(
+            &unbound,
+            r#"name:"acme",bindings:{worker:{by:"all"}},initialCases:[{kind:"open",protocol:"work",data:{title:"One"}},{kind:"open",protocol:"work",data:{title:"Two"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
+            " as never",
+        );
+        unbound.host_once();
+        fs::write(&unbound.mode, "work").unwrap();
+        unbound.host_once();
+        let unbound_work = unbound.payloads("work-recorded");
+        assert_eq!(unbound_work.len(), 1);
+        assert_eq!(
+            unbound_work[0]["cases"],
+            json!(["c-000001", "c-000002"]),
+            "{unbound_work:?}"
+        );
+        unbound.telar().arg("replay").assert().code(0);
+
+        let bound = World::new("host-work-cases-bound");
+        write_agent(&bound);
+        init(
+            &bound,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Solo"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
+            " as never",
+        );
+        bound.host_once();
+        fs::write(&bound.mode, "work").unwrap();
+        bound.host_once();
+        let bound_work = bound.payloads("work-recorded");
+        assert_eq!(bound_work.len(), 1);
+        assert!(bound_work[0].get("cases").is_none(), "{bound_work:?}");
+        bound.telar().arg("replay").assert().code(0);
+    }
+
+    fn case_cost_json(w: &World, case_id: &str) -> Value {
+        let out = w
+            .telar()
+            .args(["-i", "acme", "case", case_id, "--json"])
+            .assert()
+            .code(0)
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice::<Value>(&out).unwrap()["cost"].clone()
+    }
+
+    fn drop_in_flight_cases(w: &World, seat: &str) {
+        let path = w.xdg[2].join(format!("telar/acme/seats/{seat}.json"));
+        let mut state: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        state.as_object_mut().unwrap().remove("inFlightCases");
+        fs::write(&path, serde_json::to_string(&state).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn async_busy_poll_preserves_woken_cases_across_debt_clearance_and_new_case() {
+        let w = World::new("host-busy-poll-woken-cases");
+        write_agent(&w);
+        init(
+            &w,
+            r#"name:"acme",bindings:{worker:{by:"all"}},initialCases:[{kind:"open",protocol:"work",data:{title:"A"}},{kind:"open",protocol:"work",data:{title:"B"}}],sources:{more:{source:"acme/source/more/1",options:{},opens:{protocol:"work",data:{}}}},seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
+            " as never",
+        );
+        w.host_once();
+        drop_in_flight_cases(&w, "s-000001");
+        w.finish("s-000001", "c-000001");
+        w.finish("s-000001", "c-000002");
+        fs::write(&w.mode, "working").unwrap();
+        w.host_once();
+        assert_eq!(w.turn_phase("s-000001"), json!("clear"));
+        assert_eq!(
+            w.seat_state("s-000001")["inFlightCases"],
+            json!(["c-000001", "c-000002"])
+        );
+
+        fs::write(
+            &w.events,
+            r#"[{"key":"gamma","at":"2026-01-01T00:00:00Z","data":{"title":"C"}}]"#,
+        )
+        .unwrap();
+        let poll_path = format!("{}.thread-1", w.mode.display());
+        fs::write(
+            &poll_path,
+            r#"{"ref":"thread-1","state":"idle","work":[{"id":"w-busy","startedAt":"2026-11-30T10:00:00.000Z","endedAt":"2026-11-30T10:00:05.000Z","evidence":{"readingsScope":"turn","readings":{"usd":2.0}}}]}"#,
+        )
+        .unwrap();
+        w.host_once();
+        let works = w.payloads("work-recorded");
+        assert_eq!(works.len(), 1);
+        assert_eq!(works[0]["cases"], json!(["c-000001", "c-000002"]));
+        let (c1, c2, c3) = (
+            case_cost_json(&w, "c-000001"),
+            case_cost_json(&w, "c-000002"),
+            case_cost_json(&w, "c-000003"),
+        );
+        assert_eq!((&c1["known"], &c1["usd"]), (&json!(true), &json!(1.0)));
+        assert_eq!((&c2["known"], &c2["usd"]), (&json!(true), &json!(1.0)));
+        assert_eq!((&c3["known"], &c3["turns"]), (&json!(false), &json!(0)));
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn host_runner_drops_unknown_work_cases_and_cleanup_skips_historical_cases() {
+        let w = World::new("host-unknown-cases-and-cleanup");
+        write_agent(&w);
+        init(
+            &w,
+            r#"name:"acme",bindings:{worker:{by:"all"}},initialCases:[{kind:"open",protocol:"work",data:{title:"A"}},{kind:"open",protocol:"work",data:{title:"B"}}],seating:{runner:"acme/runner/fake/1",roles:{worker:{manual:false}}}"#,
+            " as never",
+        );
+        w.host_once();
+        let poll_path = format!("{}.thread-1", w.mode.display());
+        fs::write(
+            &poll_path,
+            r#"{"ref":"thread-1","state":"idle","work":[{"id":"w-bad","startedAt":"2026-11-30T10:00:00.000Z","endedAt":"2026-11-30T10:00:05.000Z","cases":["c-000001","c-999999"],"evidence":{"readingsScope":"turn","readings":{"usd":2.0}}}]}"#,
+        )
+        .unwrap();
+        w.host_once();
+        w.finish("s-000001", "c-000001");
+        w.finish("s-000001", "c-000002");
+        fs::write(
+            &poll_path,
+            r#"{"ref":"thread-1","state":"idle","work":[{"id":"w-clean","startedAt":"2026-11-30T10:05:00.000Z","endedAt":"2026-11-30T10:05:05.000Z","evidence":{"readingsScope":"turn","readings":{"usd":0.5}}}]}"#,
+        )
+        .unwrap();
+        w.telar().args(["retire", "acme"]).assert().code(0);
+
+        let works = w.payloads("work-recorded");
+        assert_eq!(works.len(), 2, "{works:?}");
+        assert_eq!(works[0]["cases"], json!(["c-000001"]));
+        assert!(works[1].get("cases").is_none(), "{works:?}");
+        let c1 = case_cost_json(&w, "c-000001");
+        assert_eq!((&c1["known"], &c1["usd"]), (&json!(true), &json!(2.0)));
+        w.telar().args(["-i", "acme", "replay"]).assert().code(0);
+    }
 }

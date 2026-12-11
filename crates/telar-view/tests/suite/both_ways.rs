@@ -6,10 +6,10 @@ mod tests {
     use std::path::Path;
     use telar_core::case::{MissingNeed, ReplayedWorld, replay_from_store};
     use telar_core::protocol::{
-        CaseId, FieldName, NonEmptyString, ProtocolName, SlotLimit, SlotName, ValidatorRegistry,
-        parse_exact_json, validate_json_schema,
+        CaseId, CasesSpec, FieldName, NonEmptyString, ProtocolName, RoleName, SlotLimit, SlotName,
+        ValidatorRegistry, parse_exact_json, validate_json_schema,
     };
-    use telar_core::seat::SeatId;
+    use telar_core::seat::{SeatId, SeatKey, SeatLabels, SeatRecord, ValidatedSeatKey};
     use telar_core::trail::{Entry, Fact, StoredEntry, StoredProvenance, WaitTarget};
     use telar_core::world::{GrantIssuer, PowerKind, TimestampMs};
     use telar_powers::files::FilesPower;
@@ -784,6 +784,17 @@ mod tests {
         .unwrap()
     }
 
+    fn assert_case_cost_view(inp: &CaseInputs, now: TimestampMs, want_usd: f64, want_text: &str) {
+        let doc = case(inp);
+        assert!(doc.cost.known && doc.cost.usd.as_ref().and_then(Number::as_f64) == Some(want_usd));
+        let text = render::plain(&lines(&doc, now));
+        assert!(
+            text.contains(want_text) && !text.contains("c-000003"),
+            "{text}"
+        );
+        both_ways(&doc, &lines(&doc, now), now).unwrap();
+    }
+
     #[test]
     fn shared_turns_show_in_text_and_respect_invisible_answers() {
         let (world, now) = world("base");
@@ -792,50 +803,324 @@ mod tests {
         let mut inp = case_inputs_scoped(&world, &cid, Some((&vis, None)), now).unwrap();
         assert_eq!(inp.trail.len(), world.entries().len());
         let at_ms = 1_767_225_610_000_i64;
+        let turn_usd = |v: f64| json!({ "readingsScope": "turn", "readings": { "usd": v } });
+        let work = |seq, s, a, b, ev| work_entry(seq, s, a, b, &ev);
         inp.trail.extend([
             answer_entry(910, "c-000002", "s-000001", at_ms),
             answer_entry(911, "c-000003", "s-000001", at_ms),
-            work_entry(
+            work(
                 912,
                 "s-000001",
                 "2026-01-01T00:00:00Z",
                 "2026-01-01T00:01:00Z",
-                &json!({ "readingsScope": "turn", "readings": { "usd": 4.5 } }),
+                turn_usd(4.5),
             ),
         ]);
-        let shared = case(&inp);
-        assert!(!shared.cost.known && shared.cost.shared_turns == 1);
-        let shared_text = render::plain(&lines(&shared, now));
-        assert!(shared_text.contains("1 turns shared with other cases, not split"));
-        assert!(!shared_text.contains("c-000003"));
-        both_ways(&shared, &lines(&shared, now), now).unwrap();
-
-        inp.trail.push(work_entry(
+        let split_note = "1 shared turns split across cases";
+        assert_case_cost_view(&inp, now, 2.25, split_note);
+        inp.trail.push(work(
             913,
             "s-000002",
             "2026-01-01T00:02:00Z",
             "2026-01-01T00:03:00Z",
-            &json!({ "readingsScope": "turn", "readings": { "usd": 1.25 } }),
+            turn_usd(1.25),
         ));
-        let owned = case(&inp);
-        assert!(owned.cost.known && owned.cost.reason.is_some());
-        let owned_text = render::plain(&lines(&owned, now));
-        assert!(owned_text.contains("$1.25") && owned_text.contains("1 turns shared"));
-        both_ways(&owned, &lines(&owned, now), now).unwrap();
-
-        inp.trail.push(work_entry(
+        assert_case_cost_view(&inp, now, 3.5, "$3.50");
+        inp.trail.push(work(
             914,
             "s-000002",
             "2026-01-01T00:04:00Z",
             "2026-01-01T00:05:00Z",
-            &json!({ "readings": { "usd": 9.0 } }),
+            json!({ "readings": { "usd": 9.0 } }),
         ));
         let mixed = case(&inp);
         assert_eq!(
             mixed.cost.reason.as_deref(),
-            Some("1 turns without per-turn readings; 1 turns shared with other cases, not split")
+            Some("1 turns without per-turn readings; 1 shared turns split across cases")
         );
         both_ways(&mixed, &lines(&mixed, now), now).unwrap();
+    }
+
+    fn work_entry_with_cases(
+        seq: u64,
+        seat: &str,
+        (start, end): (&str, &str),
+        evidence: &Value,
+        cases: &[&str],
+    ) -> Entry {
+        let mut payload = json!({
+            "seat_id": seat,
+            "work_id": format!("w-{seq}"),
+            "started_at": start,
+            "ended_at": end,
+            "evidence": evidence,
+        });
+        if !cases.is_empty() {
+            payload["cases"] = json!(cases);
+        }
+        let offset = i64::try_from(seq).unwrap().saturating_mul(1000);
+        StoredEntry {
+            seq: Some(seq),
+            batch_id: format!("b-{seq:06}"),
+            id: format!("f-{seq:06}"),
+            at_ms: 1_700_000_000_000_i64.saturating_add(offset),
+            spec_version: "a".repeat(64),
+            case_id: None,
+            provenance: StoredProvenance {
+                source: String::from("runner"),
+                r#ref: None,
+                method: String::from("work"),
+            },
+            kind: String::from("work-recorded"),
+            payload: parse_exact_json(&payload.to_string()).unwrap(),
+        }
+        .check()
+        .unwrap()
+    }
+
+    fn seat_fact_entry(
+        (seq, at_ms): (u64, i64),
+        case_id: &str,
+        kind: &str,
+        provenance: StoredProvenance,
+        payload: &Value,
+    ) -> Entry {
+        StoredEntry {
+            seq: Some(seq),
+            batch_id: format!("b-{seq:06}"),
+            id: format!("f-{seq:06}"),
+            at_ms,
+            spec_version: "a".repeat(64),
+            case_id: Some(case_id.to_owned()),
+            provenance,
+            kind: kind.to_owned(),
+            payload: parse_exact_json(&payload.to_string()).unwrap(),
+        }
+        .check()
+        .unwrap()
+    }
+
+    #[test]
+    fn shared_turn_usd_splits_evenly_and_conserves_total() {
+        let (world, now) = world("base");
+        let turn = work_entry_with_cases(
+            930,
+            "s-000001",
+            ("2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
+            &json!({ "readingsScope": "turn", "readings": { "usd": 3.0 } }),
+            &["c-000001", "c-000002", "c-000003"],
+        );
+        let mut sum = 0.0_f64;
+        for cid in ["c-000001", "c-000002", "c-000003"] {
+            let mut inp = inputs(&world, cid, now);
+            inp.trail.push(turn.clone());
+            let doc = case(&inp);
+            assert!(doc.cost.known, "{cid}: {:?}", doc.cost);
+            assert_eq!(
+                (
+                    doc.cost.turns,
+                    doc.cost.shared_turns,
+                    doc.cost.unknown_turns
+                ),
+                (1, 1, 0)
+            );
+            let share = doc.cost.usd.as_ref().and_then(Number::as_f64).unwrap();
+            assert!((share - 1.0).abs() < 1e-9, "{cid}: {share}");
+            assert_eq!(
+                doc.cost.reason.as_deref(),
+                Some("1 shared turns split across cases")
+            );
+            both_ways(&doc, &lines(&doc, now), now).unwrap();
+            sum += share;
+        }
+        assert!((sum - 3.0).abs() < 1e-9, "sum={sum}");
+    }
+
+    fn add_seat(
+        seats: &mut BTreeMap<SeatId, SeatRecord>,
+        spec: &CasesSpec,
+        id: &str,
+        role: &str,
+        key: SeatKey,
+    ) {
+        let role_name = RoleName::new(role).unwrap();
+        let validated = ValidatedSeatKey::new(&role_name, key, SeatLabels::new(), spec).unwrap();
+        let sid = SeatId::new(id).unwrap();
+        seats.insert(sid.clone(), SeatRecord::new(sid, role_name, validated));
+    }
+
+    fn legacy_prov(src: &str, rf: Option<&str>, m: &str) -> StoredProvenance {
+        StoredProvenance {
+            source: src.to_owned(),
+            r#ref: rf.map(ToOwned::to_owned),
+            method: m.to_owned(),
+        }
+    }
+
+    fn legacy_act_entries() -> Vec<Entry> {
+        let eng = legacy_prov("engine", None, "act");
+        let seat = legacy_prov("seat", Some("s-000001"), "open");
+        let at = |m: i64| 1_767_225_610_000_i64.saturating_add(m.saturating_mul(60_000));
+        let mut out = vec![
+            seat_fact_entry(
+                (940, at(0)),
+                "c-000002",
+                "message-recorded",
+                eng.clone(),
+                &json!({ "case_id": "c-000002", "origin": { "kind": "direct-seat", "from_seat": "s-000001" }, "from_role": "lead", "to_role": "reader", "message_kind": "brief", "payload": { "text": "hi" }, "rendered": "hi" }),
+            ),
+            seat_fact_entry(
+                (942, at(5)),
+                "c-000003",
+                "case-wait-recorded",
+                eng.clone(),
+                &json!({ "case_id": "c-000003", "by_seat": "s-000001", "by_role": "lead", "targets": [{ "kind": "case", "case_id": "c-000002" }] }),
+            ),
+            seat_fact_entry(
+                (944, at(10)),
+                "c-000002",
+                "case-withdrawn",
+                eng.clone(),
+                &json!({ "case_id": "c-000002", "by_seat": "s-000001", "by_role": "lead", "reason": "superseded" }),
+            ),
+        ];
+        out.extend(legacy_receipt_and_open_entries(&eng, &seat, at));
+        out
+    }
+
+    fn legacy_receipt_and_open_entries(
+        eng: &StoredProvenance,
+        seat: &StoredProvenance,
+        at: impl Fn(i64) -> i64,
+    ) -> Vec<Entry> {
+        vec![
+            seat_fact_entry(
+                (946, at(15)),
+                "c-000003",
+                "message-read",
+                eng.clone(),
+                &json!({ "case_id": "c-000003", "message": "f-000940", "seat_id": "s-000001" }),
+            ),
+            seat_fact_entry(
+                (948, at(20)),
+                "c-000003",
+                "message-acked",
+                eng.clone(),
+                &json!({ "case_id": "c-000003", "message": "f-000940", "seat_id": "s-000001", "role": "lead", "payload": {} }),
+            ),
+            seat_fact_entry(
+                (950, at(25)),
+                "c-000001",
+                "case-opened",
+                seat.clone(),
+                &json!({ "case_id": "c-000001", "protocol": "outcome", "origin": { "kind": "external" }, "data": {} }),
+            ),
+        ]
+    }
+
+    fn legacy_work_entries() -> Vec<Entry> {
+        let usd = |v: f64| json!({ "readingsScope": "turn", "readings": { "usd": v } });
+        let w = |seq: u64, seat: &str, m: u8, v: f64| {
+            let a = format!("2026-01-01T00:{m:02}:00Z");
+            let b = format!("2026-01-01T00:{:02}:00Z", m.saturating_add(1));
+            work_entry(seq, seat, &a, &b, &usd(v))
+        };
+        vec![
+            w(941, "s-000001", 0, 0.5),
+            w(943, "s-000001", 5, 0.75),
+            w(945, "s-000001", 10, 1.25),
+            w(947, "s-000001", 15, 0.25),
+            w(949, "s-000001", 20, 0.5),
+            w(951, "s-000001", 25, 0.5),
+            w(952, "s-000010", 30, 2.0),
+        ]
+    }
+
+    #[test]
+    fn legacy_unbound_turns_attribute_from_seat_acts_and_ancestor() {
+        let (world, now) = world("base");
+        let base_inp = inputs(&world, "c-000001", now);
+        let spec = base_inp.spec.as_ref().unwrap().clone();
+        let mut seats = base_inp.seats;
+        add_seat(
+            &mut seats,
+            &spec,
+            "s-000010",
+            "lead",
+            SeatKey::Ancestor {
+                protocol: ProtocolName::new("outcome").unwrap(),
+                case_id: CaseId::new("c-000001").unwrap(),
+            },
+        );
+        let mut trail = base_inp.trail;
+        trail.extend(legacy_act_entries());
+        trail.extend(legacy_work_entries());
+        let snapshot_before = trail.clone();
+        let cost_of = |cid: &str| {
+            let mut inp = inputs(&world, cid, now);
+            inp.seats = seats.clone();
+            inp.trail = trail.clone();
+            case(&inp).cost
+        };
+        let c1 = cost_of("c-000001");
+        let c2 = cost_of("c-000002");
+        let c3 = cost_of("c-000003");
+        assert!(c1.known && c1.usd.as_ref().and_then(Number::as_f64) == Some(2.5));
+        assert!(c2.known && c2.usd.as_ref().and_then(Number::as_f64) == Some(1.75));
+        assert!(c3.known && c3.usd.as_ref().and_then(Number::as_f64) == Some(1.5));
+        assert_eq!(trail, snapshot_before);
+    }
+
+    #[test]
+    fn explicit_cases_win_and_case_bound_seat_owns_every_turn() {
+        let (world, now) = world("base");
+        let at_ms = 1_767_225_610_000_i64;
+        let extra = vec![
+            answer_entry(950, "c-000002", "s-000001", at_ms),
+            work_entry_with_cases(
+                951,
+                "s-000001",
+                ("2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
+                &json!({ "readingsScope": "turn", "readings": { "usd": 1.5 } }),
+                &["c-000001"],
+            ),
+            work_entry_with_cases(
+                952,
+                "s-000002",
+                ("2026-01-01T00:02:00Z", "2026-01-01T00:03:00Z"),
+                &json!({ "readingsScope": "turn", "readings": { "usd": 2.5 } }),
+                &["c-000003"],
+            ),
+        ];
+        let cost_of = |cid: &str| {
+            let mut inp = inputs(&world, cid, now);
+            inp.trail.extend(extra.clone());
+            case(&inp).cost
+        };
+        let c1 = cost_of("c-000001");
+        let c2 = cost_of("c-000002");
+        let c3 = cost_of("c-000003");
+        assert!(c1.known && c1.usd.as_ref().and_then(Number::as_f64) == Some(1.5));
+        assert!(c2.known && c2.usd.as_ref().and_then(Number::as_f64) == Some(2.5));
+        assert!(!c3.known && c3.turns == 0 && c3.usd.is_none());
+    }
+
+    #[test]
+    fn nonexistent_work_cases_do_not_absorb_shared_usd() {
+        let (world, now) = world("base");
+        let turn = work_entry_with_cases(
+            960,
+            "s-000001",
+            ("2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
+            &json!({ "readingsScope": "turn", "readings": { "usd": 2.0 } }),
+            &["c-000001", "c-999999"],
+        );
+        let mut inp = inputs(&world, "c-000001", now);
+        inp.trail.push(turn);
+        let doc = case(&inp);
+        assert!(doc.cost.known && doc.cost.shared_turns == 0 && doc.cost.turns == 1);
+        assert_eq!(doc.cost.usd.as_ref().and_then(Number::as_f64), Some(2.0));
+        both_ways(&doc, &lines(&doc, now), now).unwrap();
     }
 
     #[test]

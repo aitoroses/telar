@@ -657,6 +657,13 @@ pub(super) fn record_work<S: TrailStore, C: Clock>(
             message: String::from(problem),
         });
     }
+    for cid in &work.cases {
+        if !engine.reducer.table().cases.contains_key(cid) {
+            return Err(EngineError::UnknownCase {
+                case_id: cid.as_str().to_owned(),
+            });
+        }
+    }
     let fact = Fact::WorkRecorded {
         seat_id: seat_id.clone(),
         work,

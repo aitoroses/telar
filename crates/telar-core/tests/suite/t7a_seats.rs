@@ -12,7 +12,8 @@ mod tests {
     use telar_core::seat::{SeatHolder, SeatId, SeatIdentity, SeatKey, SeatLabels};
     use telar_core::trail::MemoryTrailStore;
     use telar_core::trail::{
-        CanonicalUtc, Fact, ReadingsScope, StoredEntry, TrailStore, Work, WorkEvidence,
+        CanonicalUtc, Fact, ReadingsScope, StoredEntry, StoredProvenance, TrailError, TrailStore,
+        Work, WorkEvidence,
     };
     use telar_core::world::TimestampMs;
     use telar_core::world::{ManualClock, NoEvaluators};
@@ -474,6 +475,7 @@ mod tests {
                 readings: [(text("usd"), usd)].into(),
                 ..WorkEvidence::default()
             }),
+            cases: Vec::new(),
         }
     }
 
@@ -655,6 +657,133 @@ mod tests {
         });
         let err = replay_from_store(&repeated, &ValidatorRegistry::new()).unwrap_err();
         assert!(matches!(err, ReplayError::DuplicateWork { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn work_recorded_without_cases_round_trips_byte_identical() {
+        let raw = r#"{"ended_at":"2026-11-30T10:00:05.000Z","evidence":{"readings":{"usd":0.25},"readingsScope":"turn"},"seat_id":"s-000001","started_at":"2026-11-30T10:00:00.000Z","work_id":"w-legacy"}"#;
+        let stored = StoredEntry {
+            seq: Some(1),
+            batch_id: String::from("b-000001"),
+            id: String::from("f-000001"),
+            at_ms: 100,
+            spec_version: "a".repeat(64),
+            case_id: None,
+            provenance: StoredProvenance {
+                source: String::from("engine"),
+                r#ref: None,
+                method: String::from("record-work"),
+            },
+            kind: String::from("work-recorded"),
+            payload: parse_exact_json(raw).unwrap(),
+        };
+        let entry = stored.check().unwrap();
+        let Fact::WorkRecorded { work, .. } = entry.fact() else {
+            panic!("expected work-recorded");
+        };
+        assert_eq!(work.cases, Vec::new());
+        let reencoded = canonicalize_json(&entry.fact().to_payload_exact().to_value()).unwrap();
+        assert_eq!(reencoded.as_bytes(), raw.as_bytes());
+        let rep = replay_from_store(&fixture_store(PRE_W60), &ValidatorRegistry::new()).unwrap();
+        for e in rep.entries() {
+            if let Fact::WorkRecorded { work, .. } = e.fact() {
+                assert_eq!(work.cases, Vec::new());
+            }
+        }
+    }
+
+    fn open_p_case(eng: &mut Engine<MemoryTrailStore, ManualClock>, input: &str) -> CaseId {
+        let proto = ProtocolName::new("p").unwrap();
+        let val = format!("\"{input}\"");
+        eng.open_case(&proto, dm(&[("input", &val)]))
+            .unwrap()
+            .case_id
+    }
+
+    #[test]
+    fn work_recorded_cases_omitted_when_empty_and_kept_when_set() {
+        let mut eng = engine();
+        let (c1, c2) = (open_p_case(&mut eng, "one"), open_p_case(&mut eng, "two"));
+        let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
+        eng.record_work(&cheap, work("w-empty-cases")).unwrap();
+        let mut two = work("w-two-cases");
+        let want = vec![c2, c1];
+        two.cases = want.clone();
+        eng.record_work(&cheap, two).unwrap();
+        let stored = eng.store().read_all().unwrap();
+        let find_work = |wid: &str| {
+            stored
+                .iter()
+                .find(|e| e.payload.get("work_id").and_then(ExactJson::as_str) == Some(wid))
+                .unwrap()
+        };
+        assert!(find_work("w-empty-cases").payload.get("cases").is_none());
+        let two_raw = find_work("w-two-cases");
+        assert_eq!(
+            two_raw.payload.get("cases"),
+            Some(&parse_exact_json(r#"["c-000002","c-000001"]"#).unwrap())
+        );
+        let replayed = replay_from_store(eng.store(), eng.validators()).unwrap();
+        let cases_by_id: Vec<_> = replayed
+            .entries()
+            .iter()
+            .filter_map(|e| {
+                let Fact::WorkRecorded { work, .. } = e.fact() else {
+                    return None;
+                };
+                Some((work.id.as_str(), work.cases.as_slice()))
+            })
+            .collect();
+        assert_eq!(
+            cases_by_id,
+            vec![
+                ("w-empty-cases", [].as_slice()),
+                ("w-two-cases", want.as_slice())
+            ]
+        );
+        for bad_cases in [r#""c-000001""#, r#"[""]"#, "[123]"] {
+            let mut bad = two_raw.clone();
+            set_value(&mut bad, "cases", parse_exact_json(bad_cases).unwrap());
+            assert!(matches!(
+                bad.check().unwrap_err(),
+                TrailError::MalformedPayload { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn work_recorded_refuses_unknown_cases_live_and_on_replay() {
+        let mut eng = engine();
+        let proto = ProtocolName::new("p").unwrap();
+        let c1 = eng
+            .open_case(&proto, dm(&[("input", "\"one\"")]))
+            .unwrap()
+            .case_id;
+        let cheap = seat(&mut eng, "lead", rung("cheap")).unwrap();
+        let mut bad = work("w-unknown");
+        bad.cases = vec![c1.clone(), CaseId::new("c-999999").unwrap()];
+        let err = eng.record_work(&cheap, bad).unwrap_err();
+        assert!(
+            matches!(err, EngineError::UnknownCase { ref case_id } if case_id == "c-999999"),
+            "{err:?}"
+        );
+        let mut good = work("w-good");
+        good.cases = vec![c1];
+        eng.record_work(&cheap, good).unwrap();
+        let forged_store = forged(&eng, |entry| {
+            if entry.kind == "work-recorded" {
+                set_value(
+                    entry,
+                    "cases",
+                    parse_exact_json(r#"["c-000001","c-999999"]"#).unwrap(),
+                );
+            }
+        });
+        let rerr = replay_from_store(&forged_store, &ValidatorRegistry::new()).unwrap_err();
+        assert!(
+            matches!(rerr, ReplayError::UnknownCase { ref case_id } if case_id == "c-999999"),
+            "{rerr:?}"
+        );
     }
 
     const OUTER: &str = r#""outer":{"states":["start","waiting","closed"],"start":"start","final":["closed"],"data":"open","openData":"open","children":["p"],"steps":[{"name":"spawn","from":"start","to":"waiting","needs":[],"then":[{"kind":"open-child","protocol":"p","forRole":"lead","dataMap":{"input":{"$field":"input"}HASH}}]},{"name":"finish","from":"waiting","to":"closed","needs":[{"kind":"answer","roles":["lead"],"shape":"answer"}],"then":[]}]},"#;

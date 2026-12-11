@@ -478,7 +478,11 @@
         "work_id": {"$ref": "#/$defs/text"},
         "started_at": {"$ref": "#/$defs/text"},
         "ended_at": {"$ref": "#/$defs/text"},
-        "evidence": {"$ref": "#/$defs/workEvidence"}
+        "evidence": {"$ref": "#/$defs/workEvidence"},
+        "cases": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/case_id"}
+        }
       }
     },
     "waitTarget": {

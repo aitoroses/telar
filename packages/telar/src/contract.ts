@@ -263,7 +263,7 @@ const REPORT_KEYS: ReadonlySet<string> = new Set([
   "lastReply",
 ]);
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const WORK_KEYS: ReadonlySet<string> = new Set(["id", "startedAt", "endedAt", "evidence"]);
+const WORK_KEYS: ReadonlySet<string> = new Set(["id", "startedAt", "endedAt", "evidence", "cases"]);
 const refuseRead = (): never => {
   throw new PowerError("GRANT_REFUSED", "read is not granted");
 };
@@ -310,7 +310,7 @@ function checkKeys(
 function checkWorkItem(item: unknown, seen: Set<string>, out: ContractViolation[]): void {
   if (!isRec(item)) return void out.push({ rule: "work", message: "work item must be an object" });
   checkKeys(item, WORK_KEYS, "work", out);
-  const { id, startedAt, endedAt, evidence } = item;
+  const { id, startedAt, endedAt, evidence, cases } = item;
   if (typeof id !== "string" || !id)
     return void out.push({ rule: "work", message: "work item requires non-empty id" });
   if (typeof startedAt !== "string" || !startedAt || typeof endedAt !== "string" || !endedAt)
@@ -319,6 +319,12 @@ function checkWorkItem(item: unknown, seen: Set<string>, out: ContractViolation[
     for (const problem of workEvidenceProblems(evidence)) {
       out.push({ rule: "work", message: `${id}: ${problem}` });
     }
+  }
+  if (
+    cases !== undefined &&
+    (!Array.isArray(cases) || cases.some((c) => typeof c !== "string" || !c))
+  ) {
+    out.push({ rule: "work", message: `${id}: cases must be an array of non-empty strings` });
   }
   seen.add(id);
 }
