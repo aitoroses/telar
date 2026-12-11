@@ -27,16 +27,18 @@ use super::show::{ended_seat_ids, uncovered_debts};
 use super::sources::{SourceReports, poll_sources};
 use super::watch::WatchEnv;
 use super::{Streams, default_evaluators, default_validators};
+use core::fmt;
 use core::slice;
 use core::time::Duration;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use telar_core::case::{AwaitedCheck, CheckOutcome, Engine, EngineError, OpenDebt, Refusal};
 use telar_core::protocol::{LabelKey, LabelValue, RoleName, data_map_to_value, sha256_bytes_hex};
 use telar_core::seat::{SeatId, SeatKey, SeatLabels};
+use telar_core::trail::Evidence;
 use telar_core::world::{Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
 use telar_js::VerifiedModule;
 use telar_powers::clock::ClockPower;
@@ -113,6 +115,193 @@ pub(super) fn load_host_state(dir: &Path) -> Result<LoadedHost, String> {
     })
 }
 
+type WatchState = (i64, u64);
+type DisplacedSeats = (BTreeSet<SeatId>, u64);
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PassStats {
+    pub facts_replayed: u64,
+    pub runner_spawns: u64,
+}
+
+pub struct HostSession {
+    dir: PathBuf,
+    loaded: LoadedHost,
+    home: InstallationHome,
+    opened: Option<OpenedTrail>,
+    reports: SourceReports,
+    last_watch: Option<WatchState>,
+    _lock: Option<HeldLock>,
+}
+
+impl fmt::Debug for HostSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostSession")
+            .field("dir", &self.dir)
+            .field("last_watch", &self.last_watch)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for HostSession {
+    fn drop(&mut self) {
+        if let Some(opened) = self.opened.take() {
+            drop(opened.plugins.borrow_mut().shutdown());
+        }
+    }
+}
+
+impl HostSession {
+    pub fn open(env: WatchEnv) -> Result<Self, String> {
+        let dir = env.cwd.clone();
+        let cli_env = env.into_cli_env();
+        let loaded = load_host_state(&dir)?;
+        let home = InstallationHome::resolve(&loaded.config.name, &cli_env)?;
+        drop(home.ensure_created_with_budget(
+            &loaded.config.checkout_dir,
+            Some(loaded.config.disk_budget_bytes),
+        )?);
+        let held = hold_host_lock(&home).map_err(|r| render_refusal(&r))?;
+        ensure_trail_initialized(&loaded.config, &loaded.plugins, &home)?;
+        Ok(Self::from_loaded(dir, loaded, home, Some(held)))
+    }
+
+    pub(super) fn from_loaded(
+        dir: PathBuf,
+        loaded: LoadedHost,
+        home: InstallationHome,
+        lock: Option<HeldLock>,
+    ) -> Self {
+        Self {
+            dir,
+            loaded,
+            home,
+            opened: None,
+            reports: SourceReports::default(),
+            last_watch: None,
+            _lock: lock,
+        }
+    }
+
+    pub(super) const fn poll_interval_ms(&self) -> u64 {
+        self.loaded.config.poll_interval_ms
+    }
+
+    pub fn close(&mut self, err: &mut impl Write) -> io::Result<()> {
+        self.last_watch = None;
+        if let Some(opened) = self.opened.take() {
+            close_plugins(&opened.plugins, err)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn reload_if_changed(&mut self, err: &mut impl Write) -> Result<bool, String> {
+        let reloaded = reload_if_changed(&self.dir, &self.home, &mut self.loaded)?;
+        if reloaded {
+            self.close(err).map_err(|e| e.to_string())?;
+            ensure_trail_initialized(&self.loaded.config, &self.loaded.plugins, &self.home)?;
+        }
+        Ok(reloaded)
+    }
+
+    pub(super) fn run_pass(&mut self, err: &mut impl Write) -> Result<PassStats, String> {
+        let clock = mint_clock_power()?;
+        self.run_pass_with_clock(&clock, err)
+    }
+
+    pub fn run_pass_with_clock(
+        &mut self,
+        clock: &dyn Clock,
+        err: &mut impl Write,
+    ) -> Result<PassStats, String> {
+        let _ = self.reload_if_changed(err)?;
+        self.run_loaded_pass_with_clock(clock, err)
+    }
+
+    fn run_loaded_pass_with_clock(
+        &mut self,
+        clock: &dyn Clock,
+        err: &mut impl Write,
+    ) -> Result<PassStats, String> {
+        if read_config_fingerprint(
+            &self.loaded.config.checkout_dir,
+            &self.loaded.watched_locals,
+        ) != self.loaded.fingerprint
+        {
+            return Ok(PassStats::default());
+        }
+        let replayed_before = match self.sync_or_open(err) {
+            Ok(before) => before,
+            Err(msg) => {
+                drop(self.close(err));
+                return Err(msg);
+            }
+        };
+        let Some(opened) = self.opened.as_mut() else {
+            return Err(String::from("HOST_ERROR: host trail session is not open"));
+        };
+        let result = execute_opened_pass(
+            opened,
+            (&self.loaded, &self.home, clock),
+            (&mut self.reports, err),
+            self.last_watch,
+        );
+        let runner_spawns = match result {
+            Ok(spawns) => spawns,
+            Err(msg) => {
+                drop(self.close(err));
+                return Err(msg);
+            }
+        };
+        let Some(opened) = self.opened.as_ref() else {
+            return Err(String::from("HOST_ERROR: host trail session is not open"));
+        };
+        let facts_replayed = opened
+            .engine
+            .facts_replayed()
+            .saturating_sub(replayed_before);
+        self.last_watch = Some(opened.watch_state()?);
+        Ok(PassStats {
+            facts_replayed,
+            runner_spawns,
+        })
+    }
+
+    fn sync_or_open(&mut self, err: &mut impl Write) -> Result<u64, String> {
+        if let Some(before) = self.try_sync_live(err)? {
+            return Ok(before);
+        }
+        let plugins = Rc::new(RefCell::new(PluginHost::new(Some(&self.loaded.plugins))));
+        let opened = open_trail_with(
+            &self.home,
+            TrailMode::ReadWriteLazy,
+            plugins,
+            Some(&self.loaded.config.spec),
+        )?;
+        self.last_watch = Some(opened.watch_state()?);
+        self.opened = Some(opened);
+        Ok(0)
+    }
+
+    fn try_sync_live(&mut self, err: &mut impl Write) -> Result<Option<u64>, String> {
+        let Some(opened) = self.opened.as_mut() else {
+            return Ok(None);
+        };
+        let replayed_before = opened.engine.facts_replayed();
+        let watch = opened.watch_state()?;
+        if watch.1 < opened.engine.last_seq() {
+            self.close(err).map_err(|e| e.to_string())?;
+            return Ok(None);
+        }
+        if Some(watch) != self.last_watch || watch.1 != opened.engine.last_seq() {
+            let known = slice::from_ref(self.loaded.config.spec.cases());
+            opened.sync_from_store(known)?;
+            self.last_watch = Some(opened.watch_state()?);
+        }
+        Ok(Some(replayed_before))
+    }
+}
+
 pub(super) fn cmd_host<O: Write, E: Write>(
     mode: HostMode,
     dir: &Path,
@@ -143,26 +332,29 @@ pub(super) fn cmd_host<O: Write, E: Write>(
         Ok(None) => {}
         Err(refusal) => return streams.refused(&refusal),
     }
-    let _held = match hold_host_lock(&home) {
+    let held = match hold_host_lock(&home) {
         Ok(held) => held,
         Err(refusal) => return streams.refused(&refusal),
     };
     if let Err(msg) = ensure_trail_initialized(&loaded.config, &loaded.plugins, &home) {
         return streams.failed(&msg);
     }
+    let session = HostSession::from_loaded(dir.to_path_buf(), loaded, home, Some(held));
     match mode {
-        HostMode::Once => run_once(&loaded, &home, streams),
-        HostMode::Loop => run_loop(dir, loaded, (&home, cli_env), streams),
+        HostMode::Once => run_once(session, streams),
+        HostMode::Loop => run_loop(session, cli_env, streams),
     }
 }
 
 fn run_once<O: Write, E: Write>(
-    loaded: &LoadedHost,
-    home: &InstallationHome,
+    mut session: HostSession,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
-    match execute_pass(loaded, home, (&mut SourceReports::default(), streams.err)) {
-        Ok(()) => Ok(ExitCode::SUCCESS),
+    let outcome = mint_clock_power()
+        .and_then(|clock| session.run_loaded_pass_with_clock(&clock, streams.err));
+    session.close(streams.err)?;
+    match outcome {
+        Ok(_) => Ok(ExitCode::SUCCESS),
         Err(msg) => streams.failed(&msg),
     }
 }
@@ -171,9 +363,9 @@ pub(super) fn reload_if_changed(
     dir: &Path,
     home: &InstallationHome,
     loaded: &mut LoadedHost,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if read_config_fingerprint(dir, &loaded.watched_locals) == loaded.fingerprint {
-        return Ok(());
+        return Ok(false);
     }
     let next = load_host_state(dir)?;
     if next.config.name != home.name {
@@ -188,32 +380,28 @@ pub(super) fn reload_if_changed(
     }
     home.record_disk_budget(next.config.disk_budget_bytes)?;
     *loaded = next;
-    Ok(())
+    Ok(true)
 }
 
 fn run_loop<O: Write, E: Write>(
-    dir: &Path,
-    mut loaded: LoadedHost,
-    (home, cli_env): (&InstallationHome, &CliEnv),
+    mut session: HostSession,
+    cli_env: &CliEnv,
     streams: &mut Streams<'_, O, E>,
 ) -> io::Result<ExitCode> {
     let clock = match mint_clock_power() {
         Ok(c) => c,
         Err(msg) => return streams.failed(&msg),
     };
-    let mut reports = SourceReports::default();
     let mut watch = ExeWatch::start(&cli_env.argv);
     loop {
         if let Some(watch) = watch.as_mut() {
             watch.reexec_if_replaced(streams.err)?;
         }
-        if let Err(msg) = reload_if_changed(dir, home, &mut loaded) {
+        if let Err(msg) = session.run_pass_with_clock(&clock, streams.err) {
+            session.close(streams.err)?;
             return streams.failed(&msg);
         }
-        if let Err(msg) = execute_pass(&loaded, home, (&mut reports, streams.err)) {
-            return streams.failed(&msg);
-        }
-        clock.wait_interval(Duration::from_millis(loaded.config.poll_interval_ms));
+        clock.wait_interval(Duration::from_millis(session.poll_interval_ms()));
     }
 }
 
@@ -267,20 +455,12 @@ pub fn host_once_with_clock<O: Write, E: Write>(
     out: &mut O,
     err: &mut E,
 ) -> io::Result<ExitCode> {
-    let dir = env.cwd.clone();
-    let cli_env = env.into_cli_env();
     let mut streams = Streams::new(out, err, super::args::Format::Text);
-    let mut run = || -> Result<(), String> {
-        let loaded = load_host_state(&dir)?;
-        let home = InstallationHome::resolve(&loaded.config.name, &cli_env)?;
-        drop(home.ensure_created_with_budget(
-            &loaded.config.checkout_dir,
-            Some(loaded.config.disk_budget_bytes),
-        )?);
-        let _held = hold_host_lock(&home).map_err(|r| render_refusal(&r))?;
-        ensure_trail_initialized(&loaded.config, &loaded.plugins, &home)?;
-        let mut reports = SourceReports::default();
-        execute_pass_with_clock(&loaded, &home, clock, (&mut reports, streams.err))
+    let run = || -> Result<(), String> {
+        let mut session = HostSession::open(env)?;
+        let outcome = session.run_loaded_pass_with_clock(clock, streams.err);
+        drop(session.close(streams.err));
+        outcome.map(|_| ())
     };
     match run() {
         Ok(()) => Ok(ExitCode::SUCCESS),
@@ -288,59 +468,36 @@ pub fn host_once_with_clock<O: Write, E: Write>(
     }
 }
 
-pub(super) fn execute_pass(
-    loaded: &LoadedHost,
-    home: &InstallationHome,
-    (reports, err): (&mut SourceReports, &mut impl Write),
-) -> Result<(), String> {
-    let clock = mint_clock_power()?;
-    execute_pass_with_clock(loaded, home, &clock, (reports, err))
-}
-
-fn execute_pass_with_clock(
-    loaded: &LoadedHost,
-    home: &InstallationHome,
-    clock: &dyn Clock,
-    (reports, err): (&mut SourceReports, &mut impl Write),
-) -> Result<(), String> {
-    let plugins = Rc::new(RefCell::new(PluginHost::new(Some(&loaded.plugins))));
-    let mut opened = open_trail_with(
-        home,
-        TrailMode::ReadWrite,
-        plugins,
-        Some(&loaded.config.spec),
-    )?;
-    let outcome = if read_config_fingerprint(&loaded.config.checkout_dir, &loaded.watched_locals)
-        == loaded.fingerprint
-    {
-        execute_opened_pass(&mut opened, loaded, home, clock, (reports, &mut *err))
-    } else {
-        Ok(())
-    };
-    drop(close_plugins(&opened.plugins, err));
-    outcome
-}
-
 fn execute_opened_pass(
     opened: &mut OpenedTrail,
-    loaded: &LoadedHost,
-    home: &InstallationHome,
-    clock: &dyn Clock,
+    (loaded, home, clock): (&LoadedHost, &InstallationHome, &dyn Clock),
     (reports, err): (&mut SourceReports, &mut impl Write),
-) -> Result<(), String> {
+    last_watch: Option<WatchState>,
+) -> Result<u64, String> {
     let config = &loaded.config;
-    adopt_and_move_for_host(opened, (&config.spec, &loaded.module, home))?;
-    let attempted_displaced = close_displaced_seats(opened, config, home, clock, &mut *err)?;
+    let keep_going = adopt_and_move_for_host(opened, (&config.spec, &loaded.module, home), || {
+        read_config_fingerprint(&config.checkout_dir, &loaded.watched_locals) == loaded.fingerprint
+    })?;
+    if !keep_going {
+        return Ok(0);
+    }
+    let (attempted_displaced, displaced_spawns) =
+        close_displaced_seats(opened, config, home, clock, &mut *err)?;
     let seats = prepare_pass_state(opened, config, home, clock, (reports, &mut *err))?;
-    run_seat_turn_pass(config, home, clock, (opened, &mut *err), &seats)?;
-    close_ended_seats(
+    let turn_spawns = run_seat_turn_pass(config, home, clock, (opened, &mut *err), &seats)?;
+    let ended_spawns = close_ended_seats(
         opened,
         (config, home, clock),
         &mut *err,
         &attempted_displaced,
+        last_watch,
     )?;
+    opened.persist_checkpoint_if_needed();
     home.write_last_pass(clock.now_utc_ms())?;
-    home.clear_last_error()
+    home.clear_last_error()?;
+    Ok(displaced_spawns
+        .saturating_add(turn_spawns)
+        .saturating_add(ended_spawns))
 }
 
 fn close_displaced_seats(
@@ -349,22 +506,19 @@ fn close_displaced_seats(
     home: &InstallationHome,
     clock: &dyn Clock,
     err: &mut impl Write,
-) -> Result<BTreeSet<SeatId>, String> {
+) -> Result<DisplacedSeats, String> {
     let displaced = opened.engine.mismatched_seat_ids();
     if displaced.is_empty() {
-        return Ok(BTreeSet::new());
+        return Ok((BTreeSet::new(), 0));
     }
     let attempted: BTreeSet<SeatId> = displaced.iter().cloned().collect();
-    opened.commit()?;
-    end_and_settle_seats(
+    let spawns = end_and_settle_seats(
         (config, home, clock),
         (&mut *opened, err),
         (&displaced, RoutePolicy::RequireStored, BackoffPolicy::Honor),
         Engine::mismatched_seat_ids,
     )?;
-    opened.begin_write()?;
-    opened.sync_from_store(slice::from_ref(config.spec.cases()))?;
-    Ok(attempted)
+    Ok((attempted, spawns))
 }
 
 pub(super) fn hold_host_lock(home: &InstallationHome) -> Result<HeldLock, Refusal> {
@@ -391,28 +545,45 @@ fn prepare_pass_state(
     clock: &dyn Clock,
     (reports, err): (&mut SourceReports, &mut impl Write),
 ) -> Result<Vec<ActiveSeatInfo>, String> {
-    advance_live_clock(opened, clock)?;
-    open_initial_cases(opened, &config.initial_cases)?;
+    advance_live_clock(opened, config, clock)?;
+    open_initial_cases(
+        opened,
+        &config.initial_cases,
+        slice::from_ref(config.spec.cases()),
+    )?;
     poll_sources(opened, config, home, reports, err)?;
     let faults = observe_awaited_checks(opened, config, home, err)?;
     let _ = execute_pending_actions(opened, config, home)?;
     bind_unseated_debts(opened, config, home, err)?;
-    opened.commit()?;
+    opened.commit_if_writing()?;
     reconcile_gate_stuck_notices(config, home, (opened, err), &faults)?;
     let seats = collect_active_seat_info(home, &opened.engine, config);
     Ok(seats)
 }
 
-fn advance_live_clock(opened: &mut OpenedTrail, clock: &dyn Clock) -> Result<(), String> {
+fn advance_live_clock(
+    opened: &mut OpenedTrail,
+    config: &HostConfig,
+    clock: &dyn Clock,
+) -> Result<(), String> {
     let wall = clock.now_utc_ms();
     let current = opened.engine.clock_mut().now_utc_ms();
     let next = TimestampMs::new(wall.as_i64().max(current.as_i64()));
+    opened.engine.clock_mut().set(next);
+    if opened.engine.next_deadline().is_none_or(|due| due >= next) {
+        return Ok(());
+    }
+    opened.ensure_write(slice::from_ref(config.spec.cases()))?;
+    let synced = opened.engine.clock_mut().now_utc_ms();
+    let next = TimestampMs::new(next.as_i64().max(synced.as_i64()));
     opened.engine.clock_mut().set(next);
     if opened.engine.next_deadline().is_some_and(|due| due < next) {
         drop(opened.engine.advance_clock().map_err(|e| engine_err(&e))?);
     }
     Ok(())
 }
+
+type PendingObservation = (AwaitedCheck, bool, Option<Evidence>);
 
 fn observe_awaited_checks(
     opened: &mut OpenedTrail,
@@ -421,12 +592,18 @@ fn observe_awaited_checks(
     err: &mut impl Write,
 ) -> Result<GateFaultMap, String> {
     let awaited = opened.engine.awaited_checks();
+    if !awaited.is_empty() {
+        opened.commit_if_writing()?;
+    }
     let now = opened.engine.clock_mut().now_utc_ms().as_i64();
-    let previous = home.read_unobservable(err);
-    let previous_waiting = home.read_waiting_checks(err);
-    let previous_errors = home.read_check_errors(err);
+    let (previous, previous_waiting, previous_errors) = (
+        home.read_unobservable(err),
+        home.read_waiting_checks(err),
+        home.read_check_errors(err),
+    );
     let (mut errors, mut unobservable, mut waiting) =
         (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let mut observed = Vec::new();
     let mut observers = CheckObservers {
         config,
         home,
@@ -447,7 +624,9 @@ fn observe_awaited_checks(
                     let since = previous_waiting.get(&key).map_or(now, |p| p.since);
                     waiting.insert(key, WaitingCheck { why, since });
                 }
-                write_observed(opened, &item, &answer, err)?;
+                if let Some(ok) = answer.ok {
+                    observed.push((item, ok, answer.evidence));
+                }
             }
             Err(mut rec) => {
                 let code = super::home::safe_fault_code(&rec.code);
@@ -462,39 +641,46 @@ fn observe_awaited_checks(
             }
         }
     }
-    home.write_state_map(CHECK_UNOBSERVABLE, &unobservable)?;
-    home.write_state_map(CHECK_WAITING, &waiting)?;
-    home.write_state_map(CHECK_ERRORS, &errors)?;
+    write_observed_batch(opened, config, observed, err)?;
+    home.write_state_map_if_changed(CHECK_UNOBSERVABLE, &unobservable)?;
+    home.write_state_map_if_changed(CHECK_WAITING, &waiting)?;
+    home.write_state_map_if_changed(CHECK_ERRORS, &errors)?;
     Ok(combine_gate_faults(&unobservable, &errors))
 }
 
-fn write_observed(
+fn write_observed_batch(
     opened: &mut OpenedTrail,
-    item: &AwaitedCheck,
-    answer: &ObserverAnswer,
+    config: &HostConfig,
+    observed: Vec<PendingObservation>,
     err: &mut impl Write,
 ) -> Result<(), String> {
-    let outcome = match answer.ok {
-        Some(true) => CheckOutcome::Passed,
-        Some(false) => CheckOutcome::Failed,
-        None => return Ok(()),
-    };
-    if let Err(e) = opened.engine.observe_check_with_evidence(
-        item.check(),
-        item.args(),
-        outcome,
-        answer.evidence.as_ref(),
-    ) {
-        let msg = engine_err(&e);
-        if item.advisory() {
-            drop(writeln!(
-                err,
-                "advisory check {} skipped: {msg}",
-                item.check()
-            ));
-            return Ok(());
+    if observed.is_empty() {
+        return Ok(());
+    }
+    opened.ensure_write(slice::from_ref(config.spec.cases()))?;
+    for (item, ok, evidence) in observed {
+        let outcome = if ok {
+            CheckOutcome::Passed
+        } else {
+            CheckOutcome::Failed
+        };
+        if let Err(e) = opened.engine.observe_check_with_evidence(
+            item.check(),
+            item.args(),
+            outcome,
+            evidence.as_ref(),
+        ) {
+            let msg = engine_err(&e);
+            if item.advisory() {
+                drop(writeln!(
+                    err,
+                    "advisory check {} skipped: {msg}",
+                    item.check()
+                ));
+                continue;
+            }
+            return Err(msg);
         }
-        return Err(msg);
     }
     Ok(())
 }
@@ -546,7 +732,12 @@ fn bind_unseated_debts(
     for rec in errors.values() {
         drop(writeln!(err, "{}: {} ({})", rec.code, rec.message, rec.fix));
     }
-    home.write_state_map(SEAT_KEY_ERRORS, &errors)?;
+    home.write_state_map_if_changed(SEAT_KEY_ERRORS, &errors)?;
+    if to_bind.is_empty() {
+        return Ok(());
+    }
+    opened.ensure_write(slice::from_ref(config.spec.cases()))?;
+    let (to_bind, _) = resolve_seat_keys(&opened.engine);
     for request in to_bind {
         drop(
             bind_configured_seat(&mut opened.engine, config, request)
@@ -678,15 +869,20 @@ fn close_ended_seats(
     (config, home, clock): (&HostConfig, &InstallationHome, &dyn Clock),
     err: &mut impl Write,
     skip: &BTreeSet<SeatId>,
-) -> Result<(), String> {
-    opened.begin_write()?;
-    opened.sync_from_store(slice::from_ref(config.spec.cases()))?;
+    last_watch: Option<WatchState>,
+) -> Result<u64, String> {
+    let watch = opened.watch_state()?;
+    if Some(watch) != last_watch || watch.1 != opened.engine.last_seq() {
+        opened.sync_from_store(slice::from_ref(config.spec.cases()))?;
+    }
     let _ = execute_pending_actions(opened, config, home)?;
     let ended: Vec<SeatId> = ended_seat_ids(&opened.engine)
         .into_iter()
         .filter(|sid| !skip.contains(sid))
         .collect();
-    opened.commit()?;
+    if ended.is_empty() {
+        return Ok(0);
+    }
     end_and_settle_seats(
         (config, home, clock),
         (&mut *opened, err),
@@ -701,13 +897,12 @@ fn close_ended_seats(
 
 #[cfg(test)]
 mod tests {
-    use super::{ensure_trail_initialized, execute_pass, load_host_state};
+    use super::{HostSession, ensure_trail_initialized, load_host_state, mint_clock_power};
     use crate::cli::lib::Streams;
     use crate::cli::lib::args::Format;
     use crate::cli::lib::config_update::cmd_update;
     use crate::cli::lib::draft::{TrailMode, open_home_trail};
     use crate::cli::lib::home::{CliEnv, InstallationHome, Terminal};
-    use crate::cli::lib::sources::SourceReports;
     use serde_json::json;
     use std::fs;
     use std::path::Path;
@@ -775,8 +970,11 @@ mod tests {
         home.ensure_created(&team).unwrap();
         let stale = load_host_state(&team).unwrap();
         ensure_trail_initialized(&stale.config, &stale.plugins, &home).unwrap();
-        let mut reports = SourceReports::default();
-        execute_pass(&stale, &home, (&mut reports, &mut err)).unwrap();
+        let clock = mint_clock_power().unwrap();
+        let mut session = HostSession::from_loaded(team.clone(), stale, home.clone(), None);
+        session
+            .run_loaded_pass_with_clock(&clock, &mut err)
+            .unwrap();
 
         fs::write(team.join("installation.mjs"), race_module("finish-v2")).unwrap();
         let mut streams = Streams {
@@ -791,7 +989,10 @@ mod tests {
         let v2 = load_host_state(&team).unwrap();
         let v2_hash = v2.config.spec.cases().cases_hash().clone();
 
-        execute_pass(&stale, &home, (&mut reports, &mut err)).unwrap();
+        session
+            .run_loaded_pass_with_clock(&clock, &mut err)
+            .unwrap();
+        session.close(&mut err).unwrap();
         let opened = open_home_trail(&home, TrailMode::ReadOnly).unwrap();
         assert_eq!(opened.engine.cases_spec().cases_hash(), &v2_hash);
         let c1 = CaseId::new("c-000001").unwrap();

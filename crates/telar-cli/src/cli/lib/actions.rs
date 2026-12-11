@@ -52,7 +52,7 @@ pub(super) fn execute_pending_actions(
     if pending.is_empty() {
         return Ok(false);
     }
-    opened.commit()?;
+    opened.commit_if_writing()?;
     let mut world: Option<Result<InstallationWorld, String>> = None;
     let known = slice::from_ref(config.spec.cases());
     for item in pending {
@@ -63,8 +63,6 @@ pub(super) fn execute_pending_actions(
         record_outcome(opened, &item, outcome)?;
         opened.commit()?;
     }
-    opened.begin_write()?;
-    opened.sync_from_store(known)?;
     Ok(true)
 }
 

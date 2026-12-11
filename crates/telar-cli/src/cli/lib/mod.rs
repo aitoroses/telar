@@ -73,8 +73,8 @@ use self::context::{
 use self::draft::{SeatAnswerArgs, cmd_answer};
 use self::explore::{ExploreArgs, cmd_explore};
 use self::home::{CliEnv, Terminal};
-pub use self::host::host_once_with_clock;
 use self::host::{HostMode, cmd_host};
+pub use self::host::{HostSession, PassStats, host_once_with_clock};
 use self::multi_host::cmd_host_all;
 use self::query::{QueryArgs, cmd_query, cmd_query_all};
 use self::refusal::{cli_refusal, write_failure, write_refusal};

@@ -18,6 +18,7 @@ mod host_actions;
 mod host_cli;
 mod host_files_power;
 mod host_grants;
+mod host_idle_budget;
 mod host_js_observers;
 mod host_network_power;
 mod host_observers;

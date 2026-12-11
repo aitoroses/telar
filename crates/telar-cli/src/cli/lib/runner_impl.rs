@@ -12,7 +12,7 @@ use core::iter::once;
 use core::mem::take;
 use core::time::Duration;
 use serde_json::{Map, Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::path::Path;
@@ -41,6 +41,7 @@ pub(super) struct RunnerRegistry<'a> {
     config: &'a HostConfig,
     home: &'a InstallationHome,
     js: RefCell<Option<InstallationWorld>>,
+    spawns: Cell<u64>,
 }
 
 impl<'a> RunnerRegistry<'a> {
@@ -49,7 +50,16 @@ impl<'a> RunnerRegistry<'a> {
             config,
             home,
             js: RefCell::new(None),
+            spawns: Cell::new(0),
         }
+    }
+
+    pub(super) const fn runner_spawns(&self) -> u64 {
+        self.spawns.get()
+    }
+
+    fn record_spawn(&self) {
+        self.spawns.set(self.spawns.get().saturating_add(1));
     }
 
     pub(super) fn wake<S: TrailStore, C: Clock>(
@@ -59,6 +69,7 @@ impl<'a> RunnerRegistry<'a> {
         turn: &Turn,
         req: &WakeRequest<'_>,
     ) -> Result<RunnerReport, String> {
+        self.record_spawn();
         self.with_seat_view(engine, turn.seat(), |js| js.wake_id(id, req))
     }
 
@@ -69,6 +80,7 @@ impl<'a> RunnerRegistry<'a> {
         id: &str,
         req: &PollRequest<'_>,
     ) -> Result<RunnerReport, String> {
+        self.record_spawn();
         self.with_seat_view(engine, seat, |js| js.poll_id(id, req))
     }
 
@@ -78,6 +90,7 @@ impl<'a> RunnerRegistry<'a> {
         id: &str,
         req: &EndRequest<'_>,
     ) -> Result<(), String> {
+        self.record_spawn();
         self.with_seat_view(engine, &req.seat.seat, |js| js.end_id(id, req))
     }
 

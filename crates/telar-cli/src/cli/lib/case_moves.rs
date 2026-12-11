@@ -169,19 +169,38 @@ pub(super) fn adopt_and_move_in_tx(
 
 pub(super) fn adopt_and_move_for_host(
     opened: &mut OpenedTrail,
-    target @ (spec, _, _): AdoptTarget<'_>,
-) -> Result<(), String> {
+    target @ (spec, module, home): AdoptTarget<'_>,
+    fingerprint_matches: impl FnOnce() -> bool,
+) -> Result<bool, String> {
+    let plan = opened
+        .engine
+        .plan_adoption(spec)
+        .map_err(|err| render_refusal(&err.to_refusal()))?;
+    let move_plan = opened.engine.plan_moves(opened.engine.cases_spec());
+    if !plan.has_changes() && move_plan.moves.is_empty() {
+        if move_plan.pinned.is_empty() {
+            let previous: CasePins = home.read_state_map(CASE_PINS).unwrap_or_default();
+            if !previous.is_empty() {
+                home.write_state_map(CASE_PINS, &CasePins::new())?;
+            }
+        } else {
+            drop(move_open_cases_in_tx(opened, module, home)?);
+        }
+        return Ok(true);
+    }
+    opened.begin_write()?;
+    opened.sync_from_store(slice::from_ref(spec.cases()))?;
+    if !fingerprint_matches() {
+        opened.commit()?;
+        return Ok(false);
+    }
     let preflight = check_adopt_preflight(opened, target).map_err(|failure| match failure {
         ConfigFailure::Refused(refusal) => render_refusal(&refusal),
         ConfigFailure::Failed(msg) => msg,
     })?;
-    let outcome = adopt_and_move_in_tx(opened, target, preflight)?;
-    if !outcome.changed {
-        return Ok(());
-    }
+    drop(adopt_and_move_in_tx(opened, target, preflight)?);
     opened.commit()?;
-    opened.begin_write()?;
-    opened.sync_from_store(slice::from_ref(spec.cases()))
+    Ok(true)
 }
 
 fn move_open_cases_in_tx(

@@ -33,6 +33,7 @@ use telar_store::sqlite::SqliteTrailStore;
 pub(super) enum TrailMode {
     ReadOnly,
     ReadWrite,
+    ReadWriteLazy,
     Inspect,
 }
 
@@ -57,7 +58,9 @@ fn mode_send_gate(
 ) -> Result<MaybeSendGate, GateError> {
     match mode {
         TrailMode::Inspect => Ok(hook.map(|_| -> Box<dyn SendGate> { Box::new(InspectGate) })),
-        TrailMode::ReadOnly | TrailMode::ReadWrite => build_send_gate(hook, plugins),
+        TrailMode::ReadOnly | TrailMode::ReadWrite | TrailMode::ReadWriteLazy => {
+            build_send_gate(hook, plugins)
+        }
     }
 }
 
@@ -67,11 +70,29 @@ pub(super) struct OpenedTrail {
     pub facts_replayed: u64,
     pub checkpoint_home: Option<InstallationHome>,
     pub persisted_checkpoint_seq: Cell<Option<u64>>,
+    pub in_write: Cell<bool>,
 }
 
 impl OpenedTrail {
     pub(super) fn begin_write(&self) -> Result<(), String> {
-        lock_for_write(self.engine.store().handle())
+        lock_for_write(self.engine.store().handle())?;
+        self.in_write.set(true);
+        Ok(())
+    }
+
+    pub(super) fn ensure_write(&mut self, known_specs: &[CasesSpec]) -> Result<(), String> {
+        if self.in_write.get() {
+            return Ok(());
+        }
+        self.begin_write()?;
+        self.sync_from_store(known_specs)
+    }
+
+    pub(super) fn commit_if_writing(&self) -> Result<(), String> {
+        if !self.in_write.get() {
+            return Ok(());
+        }
+        self.commit()
     }
 
     pub(super) fn commit(&self) -> Result<(), String> {
@@ -80,15 +101,17 @@ impl OpenedTrail {
             .handle()
             .commit_write()
             .map_err(|err| format!("TRAIL_ERROR: {err}"))?;
+        self.in_write.set(false);
         self.persist_checkpoint_if_needed();
         Ok(())
     }
 
     pub(super) fn rollback(&self) {
         drop(self.engine.store().handle().rollback_write());
+        self.in_write.set(false);
     }
 
-    fn persist_checkpoint_if_needed(&self) {
+    pub(super) fn persist_checkpoint_if_needed(&self) {
         let Some(home) = &self.checkpoint_home else {
             return;
         };
@@ -101,6 +124,13 @@ impl OpenedTrail {
         {
             self.persisted_checkpoint_seq.set(Some(head_seq));
         }
+    }
+
+    pub(super) fn watch_state(&self) -> Result<(i64, u64), String> {
+        self.engine
+            .store()
+            .watch_state()
+            .map_err(|err| format!("TRAIL_ERROR: {err}"))
     }
 
     pub(super) fn sync_from_store(&mut self, known_specs: &[CasesSpec]) -> Result<(), String> {
@@ -222,7 +252,8 @@ pub(super) fn open_trail_with(
     plugins: Rc<RefCell<PluginHost>>,
     live: Option<&InstallationSpec>,
 ) -> Result<OpenedTrail, String> {
-    let checkpoint_home = matches!(mode, TrailMode::ReadWrite).then(|| home.clone());
+    let checkpoint_home =
+        matches!(mode, TrailMode::ReadWrite | TrailMode::ReadWriteLazy).then(|| home.clone());
     let (engine, persisted_checkpoint_seq) =
         open_engine_with_checkpoint(home, mode, &plugins, live)?;
     let engine =
@@ -234,6 +265,7 @@ pub(super) fn open_trail_with(
         facts_replayed,
         checkpoint_home,
         persisted_checkpoint_seq: Cell::new(persisted_checkpoint_seq),
+        in_write: Cell::new(matches!(mode, TrailMode::ReadWrite)),
     })
 }
 
@@ -287,7 +319,7 @@ fn open_trail_store<'a>(
     let db = match mode {
         TrailMode::Inspect => files.open_existing_sqlite_snapshot(&rel),
         TrailMode::ReadOnly => files.open_existing_sqlite(&rel),
-        TrailMode::ReadWrite => files.open_existing_sqlite_rw(&rel),
+        TrailMode::ReadWrite | TrailMode::ReadWriteLazy => files.open_existing_sqlite_rw(&rel),
     }
     .map_err(|err| format!("TRAIL_ERROR: {err}"))?;
     if matches!(mode, TrailMode::ReadWrite) {
