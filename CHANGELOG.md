@@ -1,5 +1,13 @@
 # Changelog
 
+## [6.15.1](https://github.com/aitoroses/telar/compare/v6.15.0...v6.15.1) (2026-12-11)
+
+
+### Performance Improvements
+
+* **cli:** scope tsrs diagnostics to /team/, cache stripped SDK JS, defer module strip ([#572](https://github.com/aitoroses/telar/issues/572)) ([f244aad](https://github.com/aitoroses/telar/commit/f244aada718bb04c3d8b4c8f4b789a20059376b0))
+* **core,cli:** narrow tsrs lib to ES2023, deduplicate replay passes, share CLI test cache ([#570](https://github.com/aitoroses/telar/issues/570)) ([31a1f0a](https://github.com/aitoroses/telar/commit/31a1f0a7314a237a70a8dd79aa902afbfb51b7b1))
+
 ## [6.15.0](https://github.com/aitoroses/telar/compare/v6.14.1...v6.15.0) (2026-12-11)
 
 
