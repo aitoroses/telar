@@ -547,14 +547,14 @@ mod tests {
         }
     }
 
-    fn late_verdict_mutating_spec() -> InstallationSpec {
+    fn late_verdict_mutating_spec(ci_version: &Value) -> InstallationSpec {
         let req = json!({"schema": {"kind": "string", "nonEmpty": true}});
         let spec_json = json!({
             "format": "telar.spec/1",
             "name": "late-advisory-mutate",
             "schemas": {
                 "release-data": {"kind": "struct", "fields": {"version": req}},
-                "ci-input": {"kind": "struct", "fields": {"version": req}},
+                "ci-input": {"kind": "struct", "fields": {"version": ci_version}},
                 "health-input": {"kind": "struct", "fields": {"version": req}}
             },
             "classes": {},
@@ -598,7 +598,8 @@ mod tests {
 
     #[test]
     fn late_advisory_verdict_matches_guarded_step_args_after_record_data() {
-        let mut eng = engine(late_verdict_mutating_spec(), Box::new(NoEvaluators));
+        let req = json!({"schema": {"kind": "string", "nonEmpty": true}});
+        let mut eng = engine(late_verdict_mutating_spec(&req), Box::new(NoEvaluators));
         let proto = ProtocolName::new("release").unwrap();
         let cid = eng
             .open_case(&proto, text(&[("version", "1.0.0")]))
@@ -630,6 +631,30 @@ mod tests {
             Fact::CheckObserved { check, ok: false, method: CheckMethod::Observed, .. }
                 if check == &ci
         )));
+        assert_eq!(eng.awaited_checks().len(), 1);
+        assert_eq!(eng.awaited_checks()[0].check(), &health);
+        eng.observe_check(
+            &health,
+            &text(&[("version", "2.0.0")]),
+            CheckOutcome::Passed,
+            None,
+        )
+        .unwrap();
+        assert_eq!(eng.snapshot(&cid).unwrap().phase(), CasePhase::Closed);
+        let rep = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(rep.cases()[&cid].phase(), CasePhase::Closed);
+    }
+
+    #[test]
+    fn invalid_late_advisory_args_are_not_queued_for_polling() {
+        let req_num = json!({"schema": {"kind": "number"}});
+        let mut eng = engine(late_verdict_mutating_spec(&req_num), Box::new(NoEvaluators));
+        let proto = ProtocolName::new("release").unwrap();
+        let cid = eng
+            .open_case(&proto, text(&[("version", "1.0.0")]))
+            .unwrap()
+            .case_id;
+        let health = CheckId::new("release.health-ok").unwrap();
         assert_eq!(eng.awaited_checks().len(), 1);
         assert_eq!(eng.awaited_checks()[0].check(), &health);
         eng.observe_check(

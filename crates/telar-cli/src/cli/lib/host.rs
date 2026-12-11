@@ -442,7 +442,7 @@ fn observe_awaited_checks(
                     let since = previous_waiting.get(&key).map_or(now, |p| p.since);
                     waiting.insert(key, WaitingCheck { why, since });
                 }
-                write_observed(opened, &item, &answer)?;
+                write_observed(opened, &item, &answer, err)?;
             }
             Err(mut rec) => {
                 let code = super::home::safe_fault_code(&rec.code);
@@ -467,23 +467,30 @@ fn write_observed(
     opened: &mut OpenedTrail,
     item: &AwaitedCheck,
     answer: &ObserverAnswer,
+    err: &mut impl Write,
 ) -> Result<(), String> {
     let outcome = match answer.ok {
         Some(true) => CheckOutcome::Passed,
         Some(false) => CheckOutcome::Failed,
         None => return Ok(()),
     };
-    drop(
-        opened
-            .engine
-            .observe_check_with_evidence(
-                item.check(),
-                item.args(),
-                outcome,
-                answer.evidence.as_ref(),
-            )
-            .map_err(|e| engine_err(&e))?,
-    );
+    if let Err(e) = opened.engine.observe_check_with_evidence(
+        item.check(),
+        item.args(),
+        outcome,
+        answer.evidence.as_ref(),
+    ) {
+        let msg = engine_err(&e);
+        if item.advisory() {
+            drop(writeln!(
+                err,
+                "advisory check {} skipped: {msg}",
+                item.check()
+            ));
+            return Ok(());
+        }
+        return Err(msg);
+    }
     Ok(())
 }
 

@@ -524,4 +524,65 @@ export function call(frame) {
     fn late_advisory_verdict_after_record_data_replays_in_telar_test() {
         run_cli_scenario("advisory-late-mutated-cli", LATE_MUTATED_MODULE);
     }
+
+    fn build_invalid_late_host_inst(check_script: &Path) -> String {
+        format!(
+            concat!(
+                "import {{ check, contract, defineInstallation, fields, installation, protocol, role, set, step, t }} from \"telar/spec\";\n",
+                "import {{ commandObserver }} from \"telar/std\";\n",
+                "const owner = role(\"owner\", {{ view: \"all\" }});\n",
+                "const ciIn = contract(\"ci-input\", {{ version: t.number() }});\n",
+                "const healthIn = contract(\"health-input\", {{ version: t.string({{ nonEmpty: true }}) }});\n",
+                "const obs = {{ observer: \"telar.std/observe/command/1\", params: {{ executable: \"{chk}\", args: [] }} }};\n",
+                "const ci = check(\"release.ci-green\", {{ input: ciIn, advisory: true, observe: obs }});\n",
+                "const health = check(\"release.health-ok\", {{ input: healthIn, observe: obs }});\n",
+                "const data = fields({{ version: t.string({{ nonEmpty: true }}) }});\n",
+                "const rel = protocol(\"release\", {{ data, states: [\"boarded\", \"verified\", \"released\"], start: \"boarded\", final: [\"released\"], steps: [\n",
+                "  step(\"verify-ci\", {{ from: \"boarded\", to: \"verified\", needs: [ci({{ version: data.version as never }})], then: [set(data.version, \"2.0.0\")] }}),\n",
+                "  step(\"verify-health\", {{ from: \"verified\", to: \"released\", needs: [health({{ version: data.version }})] }}),\n",
+                "] }});\n",
+                "export const acme = defineInstallation({{ name: \"acme\", observers: [commandObserver], capabilities: [\"process\"],\n",
+                "  spec: ({{ name }}: {{ readonly name: string }}) => installation({{ name, roles: [owner], classes: [], root: rel, protocols: [rel],\n",
+                "    roster: {{ seating: {{}}, bindings: {{ owner: {{ by: \"all\" }} }}, caps: {{}}, grants: {{ \"telar.std\": {{ process: [{{ executable: \"{chk}\", args: [] }}] }} }} }} }}) }});\n",
+                "export const {{ declare, call }} = acme;\n",
+            ),
+            chk = check_script.display(),
+        )
+    }
+
+    #[test]
+    fn invalid_late_advisory_args_never_abort_host_pass_and_allow_gating_release() {
+        let w = HostWorld::new("advisory-invalid-late-host");
+        w.set_check_script("#!/bin/sh\ncat >/dev/null\nprintf '{\"ok\":null}'\n");
+        fs::write(
+            w.dir.join("installation.ts"),
+            build_invalid_late_host_inst(&w.check_script),
+        )
+        .unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        fs::write(
+            w.dir.join("telar.config.ts"),
+            concat!(
+                "import { acme } from \"./installation.ts\";\n",
+                "export default acme.config({\n",
+                "  name: \"acme\",\n",
+                "  initialCases: [{ kind: \"open\", protocol: \"release\", data: { version: \"1.0.0\" } }],\n",
+                "} as never);\n",
+            ),
+        )
+        .unwrap();
+        w.host_once();
+        assert_eq!(w.case_json("c-000001")["state"], "verified");
+        w.set_check_script("#!/bin/sh\ncat >/dev/null\nprintf '{\"ok\":true}'\n");
+        w.host_once();
+        assert_eq!(w.case_json("c-000001")["state"], "released");
+        assert_eq!(w.case_json("c-000001")["nextSteps"], json!([]));
+        assert!(w.trail_payloads().contains("release.health-ok"));
+        assert!(!w.trail_payloads().contains("release.ci-green"));
+        assert_eq!(w.status_json()["stuck"], json!([]));
+        w.telar().arg("replay").assert().code(0);
+    }
 }

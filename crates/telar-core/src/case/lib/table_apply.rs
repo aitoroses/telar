@@ -1015,7 +1015,12 @@ type AwaitedCtx<'a> = (
     &'a ProtocolSpec,
     &'a StateName,
 );
-type AwaitedTarget<'a> = (&'a CaseTable, &'a CaseRecord, &'a ComputedHolds);
+type AwaitedTarget<'a> = (
+    &'a CaseTable,
+    &'a CaseRecord,
+    &'a ComputedHolds,
+    &'a ValidatorRegistry,
+);
 type AwaitedAcc<'a> = (
     &'a mut BTreeSet<(CheckId, ExactCheckArgs)>,
     &'a mut Vec<AwaitedCheck>,
@@ -1045,19 +1050,19 @@ pub(super) fn awaited_checks_for_record(
         let mut eval = PeerEval::Check(validators, &mut *evaluators);
         collect_awaited_in_needs(
             (artifacts, spec, proto, &step.from),
-            (table, rec, &computed),
+            (table, rec, &computed, validators),
             &step.needs,
             (&mut seen, &mut out),
             &mut eval,
         );
     }
-    collect_awaited_late_advisory_checks(spec, rec, (&mut seen, &mut out));
+    collect_awaited_late_advisory_checks((spec, validators), rec, (&mut seen, &mut out));
     collect_awaited_wait_checks(spec, rec, (&mut seen, &mut out));
     out
 }
 
 fn collect_awaited_late_advisory_checks(
-    spec: &CasesSpec,
+    (spec, validators): (&CasesSpec, &ValidatorRegistry),
     rec: &CaseRecord,
     (seen, out): AwaitedAcc<'_>,
 ) {
@@ -1072,6 +1077,9 @@ fn collect_awaited_late_advisory_checks(
         else {
             continue;
         };
+        if !validate_data_map(&decl.input_schema, &args.0, spec.schemas(), validators).is_empty() {
+            continue;
+        }
         let key = (check.clone(), args.clone());
         if seen.insert(key) {
             out.push(
@@ -1116,7 +1124,7 @@ fn collect_awaited_wait_checks(spec: &CasesSpec, rec: &CaseRecord, (seen, out): 
 
 fn collect_awaited_in_needs(
     ctx @ (artifacts, spec, proto, step_from): AwaitedCtx<'_>,
-    target @ (table, rec, computed): AwaitedTarget<'_>,
+    target @ (table, rec, computed, validators): AwaitedTarget<'_>,
     needs: &[NeedSpec],
     (seen, out): AwaitedAcc<'_>,
     eval: &mut PeerEval<'_>,
@@ -1128,7 +1136,7 @@ fn collect_awaited_in_needs(
                 args,
                 expect,
             } => {
-                push_awaited_check(spec, rec, (check, args, *expect), (seen, out));
+                push_awaited_check((spec, validators), rec, (check, args, *expect), (seen, out));
             }
             NeedSpec::Any { of } => {
                 if !any_need_already_met(
@@ -1191,7 +1199,7 @@ fn awaited_key(item: &AwaitedCheck) -> AwaitedKey {
 type CheckNeedRef<'a> = (&'a CheckId, &'a BTreeMap<String, ArgValue>, bool);
 
 fn push_awaited_check(
-    spec: &CasesSpec,
+    (spec, validators): (&CasesSpec, &ValidatorRegistry),
     rec: &CaseRecord,
     (check, args, expect): CheckNeedRef<'_>,
     (seen, out): AwaitedAcc<'_>,
@@ -1206,6 +1214,11 @@ fn push_awaited_check(
     let Some(resolved) = resolve_args(args, &rec.snapshot.id, &rec.snapshot.data) else {
         return;
     };
+    if decl.advisory
+        && !validate_data_map(&decl.input_schema, &resolved, spec.schemas(), validators).is_empty()
+    {
+        return;
+    }
     let key = (check.clone(), ExactCheckArgs(resolved.clone()));
     let obs = rec.observations.get(&key);
     let awaited = if decl.advisory {

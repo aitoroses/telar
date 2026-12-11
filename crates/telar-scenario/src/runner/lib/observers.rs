@@ -80,16 +80,26 @@ fn observe_one(
         return Ok(Vec::new());
     };
     if !ok {
-        observed_failed.insert(key);
+        observed_failed.insert(key.clone());
     }
     let outcome = if ok {
         CheckOutcome::Passed
     } else {
         CheckOutcome::Failed
     };
-    engine
-        .observe_check_with_evidence(item.check(), item.args(), outcome, answer.evidence.as_ref())
-        .map_err(|err| ScenarioFailure::new(idx, &path, err.to_string()))
+    match engine.observe_check_with_evidence(
+        item.check(),
+        item.args(),
+        outcome,
+        answer.evidence.as_ref(),
+    ) {
+        Ok(entries) => Ok(entries),
+        Err(_) if item.advisory() => {
+            observed_failed.insert(key);
+            Ok(Vec::new())
+        }
+        Err(err) => Err(ScenarioFailure::new(idx, &path, err.to_string())),
+    }
 }
 
 fn world_failure(idx: usize, check: &CheckId, path: &str, err: PluginError) -> ScenarioFailure {
