@@ -51,10 +51,16 @@ pub(super) fn check_types(
         .get_resolved_project_reference(config_path, TsPath::new(config_path))
         .ok_or_else(|| String::from("could not read the TypeScript configuration"))?;
     let program = new_program(ProgramOptions::new(options, host));
+    let checked: Vec<_> = program
+        .source_files()
+        .iter()
+        .copied()
+        .filter(|file| file.file_name().starts_with("/team/"))
+        .collect();
     let errors = get_diagnostics_of_any_program(
         &Context::default(),
         program,
-        None,
+        Some(&checked),
         false,
         &mut |ctx, file| program.get_bind_diagnostics(ctx, file),
         &mut |ctx, file| program.get_semantic_diagnostics(ctx, file),

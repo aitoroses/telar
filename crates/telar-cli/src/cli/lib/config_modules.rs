@@ -3,7 +3,7 @@ use super::installation::{
     CONFIG, LoadedImport, candidate_lock, prepare_module, read_module_in_with, verify_source,
 };
 use super::release::{CachePolicy, telar_cache};
-use super::sdk::{is_sdk_module_key, is_sdk_specifier, sdk_js_modules};
+use super::sdk::{is_sdk_module_key, is_sdk_specifier, sdk_js_modules_with};
 use super::typescript::strip_types;
 use core::str;
 use serde::{Deserialize, Serialize};
@@ -178,30 +178,7 @@ pub(super) fn evaluate_for_check(
     let evaluated = if let Some(cached) = read_cached_config_eval(&eval_key) {
         cached
     } else {
-        let compiled = strip_types(CONFIG, text)?;
-        let mut sources = vec![ModuleSource {
-            path: CONFIG.to_owned(),
-            source: compiled,
-        }];
-        sources.extend_from_slice(sdk_js_modules()?);
-        for (source, module) in collected {
-            if !module.runtime {
-                continue;
-            }
-            let verified = verify_source(source, &module.bytes)?;
-            let prepared = prepare_module(source, verified)?;
-            sources.push(ModuleSource {
-                path: source.clone(),
-                source: prepared.source().to_owned(),
-            });
-        }
-        let deadline = CallDeadline::default_call();
-        let evaluated = eval_config_module(CONFIG, &sources, Limits::standard(), move || {
-            deadline.is_expired()
-        })
-        .map_err(|err| format!("CONFIG_EVALUATION: {err}"))?;
-        write_cached_config_eval(&eval_key, &evaluated, cache);
-        evaluated
+        eval_uncached_check(text, collected, &eval_key, cache)?
     };
     let config = evaluated.value.to_value();
     let loaded_imports = evaluated
@@ -213,6 +190,45 @@ pub(super) fn evaluate_for_check(
         config,
         loaded_imports,
     })
+}
+
+fn eval_uncached_check(
+    text: &str,
+    collected: &BTreeMap<String, CollectedModule>,
+    eval_key: &str,
+    cache: CachePolicy,
+) -> Result<EvaluatedConfig, String> {
+    let compiled = strip_types(CONFIG, text)?;
+    let mut needs_sdk = compiled.contains("telar/");
+    let mut sources = vec![ModuleSource {
+        path: CONFIG.to_owned(),
+        source: compiled,
+    }];
+    for (source, module) in collected {
+        if !module.runtime {
+            continue;
+        }
+        let verified = verify_source(source, &module.bytes)?;
+        let prepared = prepare_module(source, verified)?;
+        let prepared_source = prepared.source().to_owned();
+        if prepared_source.contains("telar/") {
+            needs_sdk = true;
+        }
+        sources.push(ModuleSource {
+            path: source.clone(),
+            source: prepared_source,
+        });
+    }
+    if needs_sdk {
+        sources.extend_from_slice(sdk_js_modules_with(cache)?);
+    }
+    let deadline = CallDeadline::default_call();
+    let evaluated = eval_config_module(CONFIG, &sources, Limits::standard(), move || {
+        deadline.is_expired()
+    })
+    .map_err(|err| format!("CONFIG_EVALUATION: {err}"))?;
+    write_cached_config_eval(eval_key, &evaluated, cache);
+    Ok(evaluated)
 }
 
 pub(super) fn select_installation(
