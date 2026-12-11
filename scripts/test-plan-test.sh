@@ -33,5 +33,10 @@ if [ "$test_recipe" != "scripts/test.sh {{args}}" ]; then
   failed=1
 fi
 
+if grep -qE '(^|[[:space:]])cargo[[:space:]]+test[[:space:]]+--doc([[:space:]]|$)' scripts/test.sh; then
+  echo "test plan failed: scripts/test.sh must not run cargo test --doc (telar-source-check forbids comments, so 0 doctests exist)" >&2
+  failed=1
+fi
+
 [ "$failed" -eq 0 ] && echo "test plan: a change under crates/<x>/ runs x and its dependents; script/workflow edits run only their self-tests; any other change runs everything; just test delegates solely to scripts/test.sh"
 exit "$failed"

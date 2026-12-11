@@ -181,29 +181,55 @@ if [ "${#selected_scripts[@]}" -gt 0 ]; then
 fi
 
 filter=()
-doc_args=(--workspace)
 if [ -n "$packages" ]; then
   expr=""
-  doc_args=()
   for pkg in $packages; do
     expr="${expr:+$expr | }package($pkg)"
-    doc_args+=(-p "$pkg")
   done
   filter=(-E "$expr")
 fi
+
+test_cache="$(mktemp -d)"
+cleanup_dirs=("$test_cache")
+cleanup() {
+  rm -rf "${cleanup_dirs[@]}"
+}
+trap cleanup EXIT
+export TELAR_TEST_CACHE_DIR="$test_cache"
 
 lock=()
 if [ -z "$packages" ] || [[ " $packages " == *" telar-core "* ]]; then
   lock=(scripts/explore-lock.sh)
 fi
 ${lock[@]+"${lock[@]}"} cargo nextest run --workspace --locked ${filter[@]+"${filter[@]}"}
-cargo test --doc "${doc_args[@]}" --locked
 
 if [ -z "$packages" ] || [[ " $packages " == *" telar-cli "* ]]; then
-  pnpm --dir packages/telar test
   load_metadata
   TELAR="$(jq -r .target_directory <<<"$metadata")/debug/telar"
   export TELAR
-  examples/score/check.sh
-  scripts/outside.sh
+  tmp="$(mktemp -d)"
+  cleanup_dirs+=("$tmp")
+  pnpm --dir packages/telar test >"$tmp/ts.out" 2>"$tmp/ts.err" &
+  ts_pid=$!
+  (
+    examples/score/check.sh
+    scripts/outside.sh
+  ) >"$tmp/cli.out" 2>"$tmp/cli.err" &
+  cli_pid=$!
+  failed=0
+  if ! wait "$ts_pid"; then
+    cat "$tmp/ts.out" >&2
+    cat "$tmp/ts.err" >&2
+    failed=1
+  else
+    cat "$tmp/ts.out"
+  fi
+  if ! wait "$cli_pid"; then
+    cat "$tmp/cli.out" >&2
+    cat "$tmp/cli.err" >&2
+    failed=1
+  else
+    cat "$tmp/cli.out"
+  fi
+  exit "$failed"
 fi
