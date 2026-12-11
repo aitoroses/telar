@@ -24,7 +24,7 @@ use telar_core::protocol::{
     data_map_to_value, parse_exact_json, sha256_hex,
 };
 use telar_core::seat::{SeatId, SeatKey, SeatLabels, SeatRecord};
-use telar_core::trail::{Entry, Fact};
+use telar_core::trail::{Entry, Fact, Seq, TrailStore};
 use telar_core::world::{AllowedCommand, Clock, GrantIssuer, ManualClock, PowerKind};
 use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
 use telar_scenario::explore::stranded_cases;
@@ -301,8 +301,110 @@ fn mark_runner_episode_notified(
 
 type RecordedFailure = (bool, Option<PendingStuckNotice>);
 
+fn trail_head_seq(engine: &Engine<SqliteTrailStore, ManualClock>) -> Result<u64, String> {
+    engine
+        .store()
+        .head_meta()
+        .map(|meta| meta.map_or(0, |m| m.last_seq.as_u64()))
+        .map_err(|e| format!("TRAIL_ERROR: {e}"))
+}
+
+fn has_committed_stuck_notice(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    seat: &str,
+    episode: &str,
+    after_seq: u64,
+) -> Result<bool, String> {
+    let Some(after) = Seq::new(after_seq) else {
+        return Ok(false);
+    };
+    let entries = engine
+        .store()
+        .read_since(after)
+        .map_err(|e| format!("TRAIL_ERROR: {e}"))?;
+    let mut recorded = BTreeSet::new();
+    for stored in entries {
+        if stored.kind != "message-recorded" && stored.kind != "message-delivered" {
+            continue;
+        }
+        let Ok(entry) = stored.check() else {
+            continue;
+        };
+        if let Fact::MessageRecorded {
+            message_kind,
+            payload,
+            ..
+        } = entry.fact()
+        {
+            if message_kind.as_str() == "stuck-notice"
+                && payload.get("seat") == Some(&ExactJson::String(seat.to_owned()))
+                && payload.get("episode") == Some(&ExactJson::String(episode.to_owned()))
+            {
+                recorded.insert(entry.id().clone());
+            }
+        } else if let Fact::MessageDelivered(delivery) = entry.fact()
+            && recorded.contains(delivery.message())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_outage_notice_delivered(
+    (home, engine): (&InstallationHome, &Engine<SqliteTrailStore, ManualClock>),
+    (seat, episode): (&str, &str),
+    same_rec: Option<&RunnerErrorRecord>,
+    after_seq: Option<u64>,
+) -> Result<bool, String> {
+    if same_rec.is_some_and(|rec| rec.notified_episode.as_deref() == Some(episode))
+        || has_delivered_stuck_notice(home, seat, episode)?
+    {
+        return Ok(true);
+    }
+    after_seq.map_or(Ok(false), |seq| {
+        has_committed_stuck_notice(engine, seat, episode, seq)
+    })
+}
+
+fn build_runner_stuck_notice(
+    input: &RunnerFailureInput<'_>,
+    episode: String,
+    detail: String,
+) -> PendingStuckNotice {
+    PendingStuckNotice {
+        storage_key: runner_notice_key(input.seat),
+        episode: episode.clone(),
+        seat: input.seat.to_owned(),
+        seat_role: input.role.to_owned(),
+        cases: input.cases.clone(),
+        reason: StuckReason::RunnerFailed {
+            operation: input.op.as_str().to_owned(),
+            detail,
+        },
+        last_reply: input.last_reply.clone(),
+        runner_episode: Some(episode),
+    }
+}
+
+fn resolved_runner_notified_episode(
+    (home, engine): (&InstallationHome, &Engine<SqliteTrailStore, ManualClock>),
+    (seat, episode): (&str, &str),
+    same: Option<&RunnerErrorRecord>,
+) -> Result<Option<String>, String> {
+    let existing = same.and_then(|p| p.notified_episode.clone());
+    if existing.as_deref() == Some(episode) {
+        return Ok(existing);
+    }
+    let after_seq = same.map(|p| p.first_failed_seq.unwrap_or(0));
+    if is_outage_notice_delivered((home, engine), (seat, episode), same, after_seq)? {
+        return Ok(Some(episode.to_owned()));
+    }
+    Ok(existing)
+}
+
 fn record_runner_failure(
-    home: &InstallationHome,
+    (home, engine): (&InstallationHome, &Engine<SqliteTrailStore, ManualClock>),
     input: &RunnerFailureInput<'_>,
 ) -> Result<RecordedFailure, String> {
     let norm = normalize_runner_failure(input.op, input.raw_err);
@@ -313,25 +415,18 @@ fn record_runner_failure(
     let should_log = same.is_none();
     let consecutive_failures = same.map_or(1, |p| p.consecutive_failures.saturating_add(1));
     let first_failed_at_ms = same.map_or(input.now_ms, |p| p.first_failed_at_ms);
-    let notified_episode = same.and_then(|p| p.notified_episode.clone());
-    let backoff = runner_backoff_ms(consecutive_failures, input.poll_interval_ms);
+    let first_failed_seq = match same {
+        Some(p) => p.first_failed_seq,
+        None => Some(trail_head_seq(engine)?),
+    };
     let episode = runner_failure_episode(input.seat, &norm.fingerprint);
+    let notified_episode =
+        resolved_runner_notified_episode((home, engine), (input.seat, &episode), same)?;
+    let backoff = runner_backoff_ms(consecutive_failures, input.poll_interval_ms);
     let notice = (!input.suppress_notice
         && consecutive_failures >= RUNNER_FAILURE_STUCK_PASSES
         && notified_episode.as_deref() != Some(episode.as_str()))
-    .then(|| PendingStuckNotice {
-        storage_key: runner_notice_key(input.seat),
-        episode: episode.clone(),
-        seat: input.seat.to_owned(),
-        seat_role: input.role.to_owned(),
-        cases: input.cases.clone(),
-        reason: StuckReason::RunnerFailed {
-            operation: input.op.as_str().to_owned(),
-            detail: norm.message.clone(),
-        },
-        last_reply: input.last_reply.clone(),
-        runner_episode: Some(episode),
-    });
+    .then(|| build_runner_stuck_notice(input, episode, norm.message.clone()));
     let rec = RunnerErrorRecord {
         role: input.role.to_owned(),
         operation: input.op,
@@ -340,6 +435,7 @@ fn record_runner_failure(
         fingerprint: norm.fingerprint,
         consecutive_failures,
         first_failed_at_ms,
+        first_failed_seq,
         last_failed_at_ms: input.now_ms,
         next_retry_at_ms: input.now_ms.saturating_add(backoff),
         notified_episode,
@@ -825,7 +921,7 @@ fn record_end_failure(
 ) -> Result<(), String> {
     let cases = seat_case_strings(&trail.engine.seat_cases(sid));
     let (should_log, notice) = record_runner_failure(
-        ctx.home,
+        (ctx.home, &trail.engine),
         &RunnerFailureInput {
             seat: sid.as_str(),
             role,
@@ -1122,7 +1218,7 @@ fn record_seat_pass_failure(
     (now_ms, suppress_notice): (i64, bool),
 ) -> Result<bool, String> {
     let (should_log, notice) = record_runner_failure(
-        ctx.home,
+        (ctx.home, &ctx.trail.engine),
         &RunnerFailureInput {
             seat: &ctx.seat.id,
             role: &ctx.seat.role,
@@ -1180,15 +1276,22 @@ fn handle_wake_failure(
             .map_err(|e| SeatPassError::Host(format!("HOST_ERROR: {e}")))?;
     let phase = record.phase;
     ctx.home.write_turn(&record)?;
-    let ep = runner_failure_episode(
-        &ctx.seat.id,
-        &normalize_runner_failure(RunnerOp::Wake, error).fingerprint,
-    );
+    let norm = normalize_runner_failure(RunnerOp::Wake, error);
+    let ep = runner_failure_episode(&ctx.seat.id, &norm.fingerprint);
     let err_map: BTreeMap<String, RunnerErrorRecord> = ctx.home.read_state_map(RUNNER_ERRORS)?;
-    let already_delivered = err_map
+    let same_rec = err_map
         .get(&ctx.seat.id)
-        .is_some_and(|rec| rec.notified_episode.as_deref() == Some(ep.as_str()))
-        || has_delivered_stuck_notice(ctx.home, &ctx.seat.id, &ep)?;
+        .filter(|rec| rec.fingerprint == norm.fingerprint);
+    let already_stuck = phase == TurnPhase::Stuck && notice.is_none();
+    let after_seq = same_rec
+        .map(|rec| rec.first_failed_seq.unwrap_or(0))
+        .or_else(|| already_stuck.then_some(0));
+    let already_delivered = is_outage_notice_delivered(
+        (ctx.home, &ctx.trail.engine),
+        (&ctx.seat.id, &ep),
+        same_rec,
+        after_seq,
+    )?;
     let turn_notice = if let Some(token) = notice.filter(|_| !already_delivered) {
         let mut pending =
             PendingStuckNotice::from_token(ctx.seat.role.clone(), &token, last_reply.clone());

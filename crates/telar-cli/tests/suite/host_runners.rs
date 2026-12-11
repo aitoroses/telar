@@ -2944,6 +2944,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn interrupted_after_notice_commit_emits_no_second_notice_on_retry() {
+        let w = init_backoff_world("interrupted-after-commit", 5_000);
+        let t0 = real_now_ms();
+        let mut clock = ManualClock::new(TimestampMs::new(t0));
+        fs::write(&w.fail, HTTP_503_INITIAL_FAIL).unwrap();
+        assert!(host_pass_at(&w, &mut clock, t0).contains("HTTP 503"));
+        assert!(host_pass_at(&w, &mut clock, t0.saturating_add(5_000)).contains("STUCK_NOTICE "));
+        assert_empty_thread_phase(&w, "stuck", 2, 1);
+
+        let err_path = w.xdg[2].join("telar/acme/runner-errors.json");
+        let mut errs = runner_errors_json(&w);
+        errs["s-000001"]
+            .as_object_mut()
+            .unwrap()
+            .remove("notifiedEpisode");
+        fs::write(&err_path, serde_json::to_string_pretty(&errs).unwrap()).unwrap();
+        fs::write(w.xdg[2].join("telar/acme/stuck-notices.json"), "{}").unwrap();
+
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(15_000)), "");
+        assert_empty_thread_phase(&w, "stuck", 3, 1);
+        assert_eq!(
+            runner_errors_json(&w)["s-000001"]["consecutiveFailures"],
+            json!(3)
+        );
+        assert!(
+            runner_errors_json(&w)["s-000001"]
+                .get("notifiedEpisode")
+                .is_some()
+        );
+
+        fs::remove_file(&err_path).unwrap();
+        fs::write(w.xdg[2].join("telar/acme/stuck-notices.json"), "{}").unwrap();
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(35_000)), "");
+        assert_empty_thread_phase(&w, "stuck", 4, 1);
+        assert!(
+            runner_errors_json(&w)["s-000001"]
+                .get("notifiedEpisode")
+                .is_some()
+        );
+
+        fs::remove_file(&w.fail).unwrap();
+        assert_eq!(host_pass_at(&w, &mut clock, t0.saturating_add(40_000)), "");
+        assert_recovered_initial_wake(&w, 5);
+    }
+
+    #[test]
     fn idle_poll_at_backoff_deadline_clears_old_wake_failure() {
         let t0 = real_now_ms();
         let (w, mut clock) = seed_followup_http_503_stuck("idle-poll-deadline-clears", t0);
