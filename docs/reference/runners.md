@@ -118,7 +118,7 @@ Declare `runners: [...]` (any mix of `telar/std` runners such as `claudeCodeRunn
 
 ## Contract suite (`telar/contract`)
 
-`checkRunner(runner, fixture)` verifies every rule of the runner contract and returns `ContractViolation[]` (`[]` on pass):
+`checkRunner(runner, fixture)` checks the runner contract rules listed below and returns `ContractViolation[]` (`[]` on pass):
 
 - `id` and `options`: runner id matches `<installation>/runner/<name>/<v>`, valid options are admitted, and each `invalidOptions` case fails at its path.
 - `report`, `holder`, and `work`: unknown report or work keys (such as legacy `labels`) are refused, `holder` maps non-empty strings to non-empty strings, and `work` items carry non-empty `id`/`startedAt`/`endedAt` and finite `readings`.
