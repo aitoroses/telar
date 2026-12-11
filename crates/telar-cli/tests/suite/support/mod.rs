@@ -6,6 +6,7 @@
 
 use assert_cmd::Command;
 use serde_json::{Value, json};
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use telar_scenario::fixture::{Applied, Stdio, apply, installation, write_trail};
@@ -15,6 +16,10 @@ const EXPLORE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../telar-scenario/tests/fixtures/explore"
 );
+
+pub(super) fn shared_cache_dir(fallback: PathBuf) -> PathBuf {
+    env::var_os("TELAR_TEST_CACHE_DIR").map_or(fallback, PathBuf::from)
+}
 
 pub(super) struct Home {
     pub(super) root: Scratch,
@@ -114,7 +119,10 @@ impl Home {
         cmd.current_dir(&self.config)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("XDG_CACHE_HOME", self.cache.join("xdg-cache"))
+            .env(
+                "XDG_CACHE_HOME",
+                shared_cache_dir(self.cache.join("xdg-cache")),
+            )
             .env("XDG_CONFIG_HOME", self.root.join("xdg-config"))
             .env("XDG_DATA_HOME", self.root.join("xdg-data"))
             .env("XDG_STATE_HOME", self.root.join("xdg-state"));

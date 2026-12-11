@@ -5,6 +5,7 @@
 )]
 pub(crate) mod tests {
     use crate::support::parse_refusal;
+    use crate::support::shared_cache_dir;
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
@@ -59,7 +60,10 @@ pub(crate) mod tests {
                 .env("XDG_CONFIG_HOME", &self.xdg[0])
                 .env("XDG_DATA_HOME", &self.xdg[1])
                 .env("XDG_STATE_HOME", &self.xdg[2])
-                .env("XDG_CACHE_HOME", self.xdg[2].with_file_name("xdg-cache"));
+                .env(
+                    "XDG_CACHE_HOME",
+                    shared_cache_dir(self.xdg[2].with_file_name("xdg-cache")),
+                );
             c
         }
 

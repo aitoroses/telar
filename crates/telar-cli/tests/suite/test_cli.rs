@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::shared_cache_dir;
     use assert_cmd::Command;
     use predicates::str::contains;
     use std::fs;
@@ -68,7 +69,7 @@ export function call(frame) {
             .env("XDG_STATE_HOME", path.join(".xdg-state"))
             .env(
                 "XDG_CACHE_HOME",
-                path.join(".xdg-state").with_file_name("xdg-cache"),
+                shared_cache_dir(path.join(".xdg-state")).with_file_name("xdg-cache"),
             );
         cmd
     }

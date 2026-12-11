@@ -11,21 +11,44 @@ fmt-check:
 lint:
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo clippy --workspace --all-targets --locked -- -D warnings
-    cargo check -p telar-core --all-targets --locked
-    cargo run --quiet --locked -p telar-source-check -- .
-    ast-grep test --skip-snapshot-tests
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
     base=""
     if git rev-parse --verify --quiet "${TELAR_MAIN:-origin/main}" >/dev/null 2>&1; then
         base="$(git merge-base HEAD "${TELAR_MAIN:-origin/main}")"
     fi
+    pids=()
+    labels=()
+    run_bg() {
+        local idx="$(( ${#pids[@]} + 1 ))"
+        labels+=("$1")
+        shift
+        "$@" >"$tmp/$idx.out" 2>"$tmp/$idx.err" &
+        pids+=("$!")
+    }
+    run_bg "cargo" bash -euo pipefail -c 'cargo clippy --workspace --all-targets --locked -- -D warnings && cargo check -p telar-core --all-targets --locked && cargo run --quiet --locked -p telar-source-check -- .'
+    run_bg "ast-grep" ast-grep test --skip-snapshot-tests
     if [ -n "$base" ]; then
-        scripts/rules.sh check "$base"
+        run_bg "rules" scripts/rules.sh check "$base"
     else
-        scripts/rules.sh check
+        run_bg "rules" scripts/rules.sh check
     fi
-    pnpm --dir packages/telar typecheck
-    pnpm --dir packages/telar lint
+    run_bg "ts-typecheck" pnpm --dir packages/telar typecheck
+    run_bg "ts-lint" pnpm --dir packages/telar lint
+    failed=0
+    for idx in "${!pids[@]}"; do
+        n=$((idx + 1))
+        if ! wait "${pids[$idx]}"; then
+            echo "lint: ${labels[$idx]} failed:" >&2
+            cat "$tmp/$n.out" >&2
+            cat "$tmp/$n.err" >&2
+            failed=1
+        else
+            cat "$tmp/$n.out"
+            cat "$tmp/$n.err" >&2
+        fi
+    done
+    exit "$failed"
 
 # Explore uses TELAR_EXPLORE_WORKERS (default min(4, cores)) and one of TELAR_EXPLORE_SLOTS (default 2) locks ${TMPDIR:-/tmp}/telar-explore.lock.N.
 # Runs the crates changed against origin/main and their dependents; a change outside crates/ runs everything, and so does --all.
@@ -62,14 +85,41 @@ watch:
     bacon test
 
 hygiene:
-    typos
-    taplo check
-    actionlint
-    zizmor .github/workflows
-    scripts/ci-lint.sh
-    awk -f scripts/adr-status.awk docs/adr/*.md
-    scripts/just-recipes.sh "{{justfile()}}"
-    pnpm --dir packages/telar docs:check
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    pids=()
+    labels=()
+    run_bg() {
+        local idx="$(( ${#pids[@]} + 1 ))"
+        labels+=("$1")
+        shift
+        "$@" >"$tmp/$idx.out" 2>"$tmp/$idx.err" &
+        pids+=("$!")
+    }
+    run_bg "typos" typos
+    run_bg "taplo" taplo check
+    run_bg "actionlint" actionlint
+    run_bg "zizmor" zizmor .github/workflows
+    run_bg "ci-lint" scripts/ci-lint.sh
+    run_bg "adr-status" awk -f scripts/adr-status.awk docs/adr/*.md
+    run_bg "just-recipes" scripts/just-recipes.sh "{{justfile()}}"
+    run_bg "docs-check" pnpm --dir packages/telar docs:check
+    failed=0
+    for idx in "${!pids[@]}"; do
+        n=$((idx + 1))
+        if ! wait "${pids[$idx]}"; then
+            echo "hygiene: ${labels[$idx]} failed:" >&2
+            cat "$tmp/$n.out" >&2
+            cat "$tmp/$n.err" >&2
+            failed=1
+        else
+            cat "$tmp/$n.out"
+            cat "$tmp/$n.err" >&2
+        fi
+    done
+    exit "$failed"
 
 map:
     #!/usr/bin/env bash

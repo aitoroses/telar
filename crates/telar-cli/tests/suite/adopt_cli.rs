@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use crate::support::parse_refusal;
+    use crate::support::shared_cache_dir;
     use assert_cmd::Command;
     use predicates::str::contains;
     use serde::Deserialize;
@@ -144,7 +145,10 @@ export function call(frame) {{
                 .env("XDG_CONFIG_HOME", &self.xdg_config)
                 .env("XDG_DATA_HOME", &self.xdg_data)
                 .env("XDG_STATE_HOME", &self.xdg_state)
-                .env("XDG_CACHE_HOME", self.xdg_state.with_file_name("xdg-cache"));
+                .env(
+                    "XDG_CACHE_HOME",
+                    shared_cache_dir(self.xdg_state.with_file_name("xdg-cache")),
+                );
             cmd
         }
 
@@ -161,7 +165,10 @@ export function call(frame) {{
                 .env("XDG_CONFIG_HOME", &self.xdg_config)
                 .env("XDG_DATA_HOME", &self.xdg_data)
                 .env("XDG_STATE_HOME", &self.xdg_state)
-                .env("XDG_CACHE_HOME", self.xdg_state.with_file_name("xdg-cache"))
+                .env(
+                    "XDG_CACHE_HOME",
+                    shared_cache_dir(self.xdg_state.with_file_name("xdg-cache")),
+                )
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -181,7 +188,10 @@ export function call(frame) {{
                 .env("XDG_CONFIG_HOME", &self.xdg_config)
                 .env("XDG_DATA_HOME", &self.xdg_data)
                 .env("XDG_STATE_HOME", &self.xdg_state)
-                .env("XDG_CACHE_HOME", self.xdg_state.with_file_name("xdg-cache"))
+                .env(
+                    "XDG_CACHE_HOME",
+                    shared_cache_dir(self.xdg_state.with_file_name("xdg-cache")),
+                )
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
