@@ -1,5 +1,14 @@
 # Changelog
 
+## [6.13.0](https://github.com/aitoroses/telar/compare/v6.12.0...v6.13.0) (2026-12-11)
+
+
+### Features
+
+* **core,host,view:** attribute shared and unbound turns in case cost ([#551](https://github.com/aitoroses/telar/issues/551)) ([43225e7](https://github.com/aitoroses/telar/commit/43225e7db4297d677a5a9f7dca8890e200212014))
+* **observe,cli:** support non-fault waiting reasons on pending checks ([#557](https://github.com/aitoroses/telar/issues/557)) ([034346b](https://github.com/aitoroses/telar/commit/034346be50308d97538dfb4bd2adf2abee8b7b89))
+* **powers,view,cli:** report installation disk usage and budget in telar status ([#547](https://github.com/aitoroses/telar/issues/547)) ([69c46d7](https://github.com/aitoroses/telar/commit/69c46d7d396eacef443bf98442035d9e5c0dd0c5))
+
 ## [6.12.0](https://github.com/aitoroses/telar/compare/v6.11.0...v6.12.0) (2026-12-11)
 
 
