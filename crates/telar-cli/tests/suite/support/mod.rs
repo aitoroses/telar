@@ -6,15 +6,17 @@
 
 use assert_cmd::Command;
 use serde_json::{Value, json};
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use telar_scenario::fixture::{Applied, Stdio, apply, installation, write_trail};
 use telar_scratch::{Scratch, scratch};
 
-const EXPLORE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../telar-scenario/tests/fixtures/explore"
-);
+pub(super) fn manifest_path(rel: &str) -> PathBuf {
+    env::var_os("CARGO_MANIFEST_DIR")
+        .map_or_else(|| env::current_dir().unwrap(), PathBuf::from)
+        .join(rel)
+}
 
 pub(super) struct Home {
     pub(super) root: Scratch,
@@ -54,8 +56,9 @@ impl Home {
     }
 
     pub(super) fn checkable(tag: &str) -> Self {
+        let explore = manifest_path("../telar-scenario/tests/fixtures/explore");
         let read = |file: &str| -> Value {
-            serde_json::from_str(&fs::read_to_string(format!("{EXPLORE}/{file}")).unwrap()).unwrap()
+            serde_json::from_str(&fs::read_to_string(explore.join(file)).unwrap()).unwrap()
         };
         let mut scenario = read("clean.scenario.json");
         scenario["spec"] = read("clean.spec.json");

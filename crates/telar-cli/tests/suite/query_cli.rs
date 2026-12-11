@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::parse_refusal;
+    use crate::support::{manifest_path, parse_refusal};
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
@@ -8,10 +8,9 @@ mod tests {
     use telar_scenario::fixture::write_trail;
     use telar_scratch::{Scratch, scratch};
 
-    const SCENARIO: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/query/judgment-accuracy.scenario.json"
-    );
+    fn query_scenario() -> PathBuf {
+        manifest_path("tests/fixtures/query/judgment-accuracy.scenario.json")
+    }
 
     struct Team {
         _root: Scratch,
@@ -34,7 +33,7 @@ mod tests {
             let data = root.join("xdg-data");
             fs::create_dir_all(dir.join("home")).unwrap();
             let scenario: Value =
-                serde_json::from_str(&fs::read_to_string(SCENARIO).unwrap()).unwrap();
+                serde_json::from_str(&fs::read_to_string(query_scenario()).unwrap()).unwrap();
             let module = INSTALLATION
                 .replace("__SPEC__", &scenario["spec"].to_string())
                 .replace("__SCENARIO__", &scenario.to_string())
@@ -178,7 +177,7 @@ export const call = acme.call;
         assert_eq!(team.refused("judgment-accuracy")["code"], "NO_TRAIL");
 
         fs::create_dir_all(team.trail().parent().unwrap()).unwrap();
-        write_trail(Path::new(SCENARIO), &team.trail(), &[]).unwrap();
+        write_trail(&query_scenario(), &team.trail(), &[]).unwrap();
         let before = bytes(&team.trail());
 
         let (code, out) = team.show("judgment-accuracy");
@@ -227,7 +226,7 @@ export const call = acme.call;
     fn show_binds_typed_arguments_and_names_the_call_when_they_are_wrong() {
         let team = Team::new();
         fs::create_dir_all(team.trail().parent().unwrap()).unwrap();
-        write_trail(Path::new(SCENARIO), &team.trail(), &[]).unwrap();
+        write_trail(&query_scenario(), &team.trail(), &[]).unwrap();
 
         let (code, opened) = team.show_args(&["facts-of", "case-opened"]);
         assert_eq!(code, 0, "{opened}");
@@ -313,7 +312,9 @@ export const call = acme.call;
         );
     }
 
-    const SHOW_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/show");
+    fn show_fixtures() -> PathBuf {
+        manifest_path("tests/fixtures/show")
+    }
 
     const READ_MODEL_QUERIES: &str = r#"const any = { "~standard": { version: 1, vendor: "test", validate: (value) => ({ value }) } };
 const views = [
@@ -330,7 +331,7 @@ const views = [
         let root = scratch(tag).unwrap();
         let (dir, data) = (root.join("team"), root.join("xdg-data"));
         fs::create_dir_all(dir.join("home/.config/telar/acme")).unwrap();
-        let spec = fs::read_to_string(Path::new(SHOW_FIXTURES).join("show.spec.json")).unwrap();
+        let spec = fs::read_to_string(show_fixtures().join("show.spec.json")).unwrap();
         fs::write(
             dir.join("installation.js"),
             format!("import {{ defineInstallation, defineView }} from \"telar/spec\";\n{READ_MODEL_QUERIES}\nexport const acme = defineInstallation({{ name: \"acme\", spec: () => ({spec}), views }});\nexport const declare = acme.declare;\nexport const call = acme.call;\n"),
@@ -348,7 +349,7 @@ const views = [
         assert_eq!(team.show_args(&["model-cases"]).1["code"], "NO_TRAIL");
         fs::create_dir_all(team.trail().parent().unwrap()).unwrap();
         write_trail(
-            &Path::new(SHOW_FIXTURES).join("base.scenario.json"),
+            &show_fixtures().join("base.scenario.json"),
             &team.trail(),
             &[],
         )
@@ -826,7 +827,8 @@ export const call = acme.call;
         let root = scratch("telar-legacy-query").unwrap();
         let (dir, data) = (root.join("team"), root.join("xdg-data"));
         fs::create_dir_all(dir.join("home")).unwrap();
-        let scenario: Value = serde_json::from_str(&fs::read_to_string(SCENARIO).unwrap()).unwrap();
+        let scenario: Value =
+            serde_json::from_str(&fs::read_to_string(query_scenario()).unwrap()).unwrap();
         let module = LEGACY_INSTALLATION
             .replace("__SPEC__", &scenario["spec"].to_string())
             .replace("__SCENARIO__", &scenario.to_string());
@@ -848,7 +850,7 @@ export const call = acme.call;
         assert!(test_stdout.contains("legacy-list"));
 
         fs::create_dir_all(team.trail().parent().unwrap()).unwrap();
-        write_trail(Path::new(SCENARIO), &team.trail(), &[]).unwrap();
+        write_trail(&query_scenario(), &team.trail(), &[]).unwrap();
         let (code, doc) = team.show("legacy-list");
         assert_eq!(code, 0);
         assert_eq!(doc["columns"]["id"], "text");

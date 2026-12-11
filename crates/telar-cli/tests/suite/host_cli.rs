@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::parse_refusal;
+    use crate::support::{manifest_path, parse_refusal};
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
@@ -2043,7 +2043,7 @@ export default {{
     #[test]
     fn host_pass_advances_clock_only_when_a_deadline_is_due_and_replays_exact() {
         let world = FakeWorld::new("host-quiet-clock-due");
-        let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/show");
+        let fixture_dir = manifest_path("tests/fixtures/show");
         let spec_json = fs::read_to_string(fixture_dir.join("show.spec.json")).unwrap();
         let install_js = format!(
             "export const declare = {{ type: \"declare\", v: 1, name: \"show-views\", fills: [], capabilities: [] }};\nexport const showSpec = {spec_json};\nexport const installation = {{ config: (c) => c }};\nexport {{ installation as \"show-views\" }};\nexport function call(req) {{\n  if (req.point === \"install:admit\") return {{ type: \"answer\", id: req.id, value: [] }};\n  if (req.point === \"install:spec\") return {{ type: \"answer\", id: req.id, value: showSpec }};\n  return {{ type: \"error\", id: req.id, code: \"UNKNOWN_POINT\", message: \"none\" }};\n}}\n"

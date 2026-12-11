@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::manifest_path;
     use assert_cmd::Command;
     use assert_cmd::assert::Assert;
     use core::slice;
@@ -8,11 +9,6 @@ mod tests {
     use std::fs;
     use telar_scenario::fixture;
     use telar_scratch::{Scratch, scratch};
-
-    const FIXTURES: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../telar-scenario/tests/fixtures/explore"
-    );
 
     fn deny_secret_installation(scenario: &Value) -> String {
         format!(
@@ -57,9 +53,9 @@ export function call(frame) {{
     }
 
     fn inline(name: &str) -> Value {
+        let fixtures = manifest_path("../telar-scenario/tests/fixtures/explore");
         let read = |file: &str| -> Value {
-            serde_json::from_str(&fs::read_to_string(format!("{FIXTURES}/{file}")).unwrap())
-                .unwrap()
+            serde_json::from_str(&fs::read_to_string(fixtures.join(file)).unwrap()).unwrap()
         };
         let mut scenario = read(&format!("{name}.scenario.json"));
         if let Some(file) = scenario["spec"].as_str().map(ToOwned::to_owned) {

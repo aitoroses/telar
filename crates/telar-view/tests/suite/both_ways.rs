@@ -2,8 +2,9 @@
 mod tests {
     use serde_json::{Number, Value, json};
     use std::collections::{BTreeMap, BTreeSet};
+    use std::env;
     use std::fs;
-    use std::path::Path;
+    use std::path::PathBuf;
     use telar_core::case::{MissingNeed, ReplayedWorld, replay_from_store};
     use telar_core::protocol::{
         CaseId, FieldName, NonEmptyString, ProtocolName, SlotLimit, SlotName, ValidatorRegistry,
@@ -35,11 +36,12 @@ mod tests {
         verify_view_both_ways,
     };
 
-    const SHOW: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../telar-cli/tests/fixtures/show"
-    );
-    const OWN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+    fn manifest_path(rel: &str) -> PathBuf {
+        env::var_os("CARGO_MANIFEST_DIR")
+            .map_or_else(|| env::current_dir().unwrap(), PathBuf::from)
+            .join(rel)
+    }
+
     const SCHEMA: &str = include_str!("../../../../docs/design/telar.case.v1.schema.json");
     const STORY_SCHEMA: &str = include_str!("../../../../docs/design/telar.story.v1.schema.json");
     const CASES_SCHEMA: &str = include_str!("../../../../docs/design/telar.cases.v1.schema.json");
@@ -50,9 +52,13 @@ mod tests {
 
     fn world(name: &str) -> (ReplayedWorld, TimestampMs) {
         let dir = telar_scratch::scratch(name).unwrap();
-        let dir_of = if name == "loop" { OWN } else { SHOW };
-        let scenario = format!("{dir_of}/{name}.scenario.json");
-        write_trail(Path::new(&scenario), &dir.join("trail.sqlite"), &[]).unwrap();
+        let dir_of = if name == "loop" {
+            manifest_path("tests/fixtures")
+        } else {
+            manifest_path("../telar-cli/tests/fixtures/show")
+        };
+        let scenario = dir_of.join(format!("{name}.scenario.json"));
+        write_trail(&scenario, &dir.join("trail.sqlite"), &[]).unwrap();
         let kind = PowerKind::Files {
             root: dir.to_str().unwrap().to_owned(),
         };

@@ -1,7 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::Home;
-    use crate::support::parse_refusal;
+    use crate::support::{Home, manifest_path, parse_refusal};
     use assert_cmd::Command;
     use predicates::str::contains;
     use serde_json::{Value, json};
@@ -9,7 +8,6 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/show");
     const LINE: &str =
         "no instance chosen; showing all 2 (fixture, other). Pick one with telar use <instance>.\n";
 
@@ -21,7 +19,10 @@ mod tests {
 
     fn home(tag: &str) -> Home {
         let home = Home::checkable(tag);
-        home.place(Path::new(&format!("{FIXTURES}/base.scenario.json")), &[]);
+        home.place(
+            &manifest_path("tests/fixtures/show/base.scenario.json"),
+            &[],
+        );
         home
     }
 

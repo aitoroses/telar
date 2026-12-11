@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::parse_refusal;
+    use crate::support::{manifest_path, parse_refusal};
     use serde_json::Value;
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -11,10 +11,6 @@ mod tests {
     use telar_scratch::{Scratch, scratch, wait_until};
 
     const NEXT: &str = "9.9.9";
-    const FIXTURE: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/upgrade/installation.mjs"
-    );
 
     struct Home {
         root: Scratch,
@@ -71,7 +67,11 @@ mod tests {
         }
 
         fn add_instance(&self) {
-            fs::copy(FIXTURE, self.team.join("installation.mjs")).unwrap();
+            fs::copy(
+                manifest_path("tests/fixtures/upgrade/installation.mjs"),
+                self.team.join("installation.mjs"),
+            )
+            .unwrap();
             let init = self
                 .command(&self.team, &["init", "./installation.mjs"])
                 .output()

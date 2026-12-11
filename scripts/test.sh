@@ -2,6 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+CARGO_TARGET_DIR="$(scripts/cargo-target-dir.sh)"
+export CARGO_TARGET_DIR
+
 all=0
 plan_only=0
 for arg in "$@"; do
@@ -69,6 +72,10 @@ case "$selected" in
   affected\ *) packages="${selected#affected }" ;;
 esac
 echo "test: ${selected}"
+
+if [ "${TELAR_CARGO_LOCK_HELD:-0}" != "1" ]; then
+  exec scripts/cargo-target-dir.sh --run "$0" "$@"
+fi
 
 filter=()
 if [ -n "$packages" ]; then

@@ -3,9 +3,20 @@ mod tests {
     use assert_cmd::Command;
     use assert_cmd::assert::Assert;
     use predicates::str::contains;
+    use std::env;
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use telar_scratch::{Scratch, scratch};
+
+    fn workspace_root() -> PathBuf {
+        let manifest = env::var_os("CARGO_MANIFEST_DIR")
+            .map_or_else(|| env::current_dir().unwrap(), PathBuf::from);
+        manifest
+            .parent()
+            .and_then(Path::parent)
+            .unwrap()
+            .to_path_buf()
+    }
 
     fn repository(name: &str, files: &[(&str, &str)], tracked: &[&str]) -> Scratch {
         let dir = scratch(&format!("source-check-{name}")).unwrap();
@@ -165,8 +176,8 @@ libc = "0.2"
                 "tools/stray/Cargo.toml: stray has no entry in [workspace.metadata.dependencies]",
             ))
             .stdout(contains("crates: 3 dependency breaks: 6"));
-        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-        check(Path::new(root))
+        let root = workspace_root();
+        check(&root)
             .code(0)
             .stdout(contains("crates: 10 dependency breaks: 0"));
     }
@@ -199,10 +210,8 @@ libc = "0.2"
             .stdout(contains("stray test binaries: 4"));
     }
 
-    const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-
     fn sample(name: &str, source: &str) -> Scratch {
-        let root = Path::new(ROOT);
+        let root = workspace_root();
         let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
         let lints = manifest
             .find("[workspace.lints.rust]")
@@ -287,7 +296,7 @@ libc = "0.2"
                 "crates/demo/src/b.rs",
             ],
         );
-        let root = Path::new(ROOT);
+        let root = workspace_root();
         fs::create_dir_all(dir.join("scripts")).unwrap();
         fs::create_dir_all(dir.join("rules")).unwrap();
         fs::create_dir_all(dir.join("utils")).unwrap();
@@ -300,5 +309,57 @@ libc = "0.2"
             .assert()
             .code(1)
             .stdout(contains("in an import cycle of its crate (structural, A4)"));
+    }
+
+    #[test]
+    fn shared_cargo_target_across_two_checkouts_uses_runtime_manifest_dir() {
+        let shared = scratch("shared-target-two-checkouts").unwrap();
+        let target_dir = shared.join("target");
+        let make_checkout = |name: &str, marker: &str| {
+            let dir = shared.join(name);
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::create_dir_all(dir.join("tests")).unwrap();
+            fs::write(
+                dir.join("Cargo.toml"),
+                "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n",
+            )
+            .unwrap();
+            fs::write(dir.join("src/lib.rs"), "").unwrap();
+            fs::write(dir.join("marker.txt"), marker).unwrap();
+            fs::write(
+                dir.join("tests/check.rs"),
+                concat!(
+                    "use std::{env, fs, path::PathBuf};\n",
+                    "#[test]\n",
+                    "fn reads_current_checkout_marker() {\n",
+                    "    let dir = env::var_os(\"CARGO_MANIFEST_DIR\").map(PathBuf::from).unwrap();\n",
+                    "    let marker = fs::read_to_string(dir.join(\"marker.txt\")).unwrap();\n",
+                    "    let want = env::var_os(\"WANT_MARKER\").unwrap();\n",
+                    "    assert_eq!(marker.trim(), want.to_str().unwrap());\n",
+                    "}\n",
+                ),
+            )
+            .unwrap();
+            dir
+        };
+        let wt_a = make_checkout("wt-a", "alpha");
+        let wt_b = make_checkout("wt-b", "beta");
+
+        Command::new("cargo")
+            .args(["test", "--offline", "--quiet"])
+            .current_dir(&wt_a)
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .env("WANT_MARKER", "alpha")
+            .assert()
+            .success();
+        fs::remove_dir_all(&wt_a).unwrap();
+        Command::new("cargo")
+            .args(["test", "--offline", "--quiet"])
+            .current_dir(&wt_b)
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .env("WANT_MARKER", "beta")
+            .assert()
+            .success();
+        assert!(!wt_b.join("target").exists());
     }
 }

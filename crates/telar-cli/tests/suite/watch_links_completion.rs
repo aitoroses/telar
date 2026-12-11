@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::Home;
+    use crate::support::{Home, manifest_path};
     use serde_json::{Value, json};
     use std::collections::VecDeque;
     use std::fs;
@@ -26,11 +26,12 @@ mod tests {
     use telar_std::host::{StuckReason, TurnPhase, TurnRecord};
     use telar_store::sqlite::SqliteTrailStore;
 
-    const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/show");
-
     fn base(tag: &str) -> Home {
         let home = Home::fixture(tag);
-        home.place(Path::new(&format!("{FIXTURES}/base.scenario.json")), &[]);
+        home.place(
+            &manifest_path("tests/fixtures/show/base.scenario.json"),
+            &[],
+        );
         home
     }
 
@@ -243,7 +244,7 @@ export function call(frame) {
 "#;
         let home = Home::installed("s5-comp-blind", "fixture", module);
         let mut spec: Value = serde_json::from_str(
-            &fs::read_to_string(format!("{FIXTURES}/show.spec.json")).unwrap(),
+            &fs::read_to_string(manifest_path("tests/fixtures/show/show.spec.json")).unwrap(),
         )
         .unwrap();
         spec["roles"]["secret-auditor"] = json!({"view": "lineage"});

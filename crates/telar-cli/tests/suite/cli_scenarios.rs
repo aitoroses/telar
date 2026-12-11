@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::Home;
+    use crate::support::{Home, manifest_path};
     use assert_cmd::Command;
     use assert_cmd::assert::Assert;
     use core::slice;
@@ -19,10 +19,6 @@ mod tests {
 
     const GATED_SPEC: &str =
         include_str!("../../../../docs/design/examples/t2-gated-check.spec.json");
-    const GATED_SCENARIO: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../docs/design/examples/t2-gated-check.scenario.json"
-    );
     const GATED_SCENARIO_JSON: &str =
         include_str!("../../../../docs/design/examples/t2-gated-check.scenario.json");
     const VECTORS_JSON: &str =
@@ -110,7 +106,8 @@ mod tests {
             .stdout(contains("PASSED test 0 (t2/check-gated-release"));
 
         let home = Home::fixture("cli-gated");
-        home.place(Path::new(GATED_SCENARIO), &[]);
+        let gated = manifest_path("../../docs/design/examples/t2-gated-check.scenario.json");
+        home.place(&gated, &[]);
         replay(&home)
             .code(0)
             .stdout(contains("REPLAY_OK"))
@@ -231,7 +228,10 @@ mod tests {
     #[test]
     fn f3_and_f4_replay_rejects_truncated_close_and_duplicate_payload_key() {
         let home = Home::fixture("cli-f3-f4");
-        let f3_trail = home.place(Path::new(GATED_SCENARIO), &[]);
+        let f3_trail = home.place(
+            &manifest_path("../../docs/design/examples/t2-gated-check.scenario.json"),
+            &[],
+        );
         let conn = Connection::open(&f3_trail).unwrap();
         conn.execute_batch(
             "DROP TRIGGER facts_no_delete; DELETE FROM facts WHERE kind = 'case-closed';",
@@ -240,7 +240,10 @@ mod tests {
         drop(conn);
         replay(&home).code(1).stdout(contains("(REPLAY_FAILED)"));
 
-        let f4_trail = home.place(Path::new(GATED_SCENARIO), &[]);
+        let f4_trail = home.place(
+            &manifest_path("../../docs/design/examples/t2-gated-check.scenario.json"),
+            &[],
+        );
         let conn = Connection::open(&f4_trail).unwrap();
         conn.execute_batch(
             "DROP TRIGGER facts_no_update; \

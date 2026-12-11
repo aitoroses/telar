@@ -242,4 +242,34 @@ export const {{ declare, call }} = acme;
         let stdout = String::from_utf8_lossy(&out.get_output().stdout);
         assert!(stdout.contains("must name a subdirectory"), "{stdout}");
     }
+
+    #[test]
+    fn host_files_power_remove_dir_wipes_tree_safely_and_refuses_root_or_escape() {
+        let outside = scratch("host-files-rmdir-out").unwrap();
+        fs::write(outside.join("secret.txt"), "keep").unwrap();
+        let body = r#"
+            powers.files.write("workspaces", "s-1/sub/file.txt", "bye");
+            const r1 = String(powers.files.removeDir("workspaces", "s-1"));
+            const r2 = String(powers.files.removeDir("workspaces", "s-1"));
+            let rootCode = "none";
+            try { powers.files.removeDir("workspaces", "."); } catch (e) { rootCode = (e as { code?: string }).code ?? "err"; }
+            return { ref: "r-1", state: "working", holder: { summary: `${r1}|${r2}|${rootCode}` } };
+        "#;
+        let inst = installation(
+            r#""files""#,
+            r#"roots: [{ root: "workspaces" }], files: [{ root: "workspaces" }]"#,
+            body,
+        );
+        let w = World::new("host-files-rmdir-ok", &inst, CONFIG);
+        let ws = w.xdg[2].join("telar/acme/roots/workspaces/s-1");
+        fs::create_dir_all(&ws).unwrap();
+        symlink(&outside, ws.join("out-link")).unwrap();
+        w.telar().args(["host", "--once"]).assert().code(0);
+        assert_eq!(
+            w.last_holder()["summary"],
+            json!("true|false|GRANT_REFUSED")
+        );
+        assert!(!ws.exists());
+        assert!(outside.join("secret.txt").exists());
+    }
 }

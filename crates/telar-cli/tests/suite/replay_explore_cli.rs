@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::manifest_path;
     use assert_cmd::Command;
     use predicates::str::contains;
     use serde_json::Value;
@@ -8,10 +9,9 @@ mod tests {
     use telar_scenario::fixture;
     use telar_scratch::{Scratch, scratch};
 
-    const EXPLORE: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../telar-scenario/tests/fixtures/explore"
-    );
+    fn explore_dir() -> PathBuf {
+        manifest_path("../telar-scenario/tests/fixtures/explore")
+    }
 
     struct Team {
         root: Scratch,
@@ -52,15 +52,16 @@ mod tests {
             let data = self.root.join("xdg-data/telar/fixture");
             fs::create_dir_all(&data).unwrap();
             let trail = data.join("trail.sqlite");
-            let path = PathBuf::from(format!("{EXPLORE}/{scenario}.scenario.json"));
+            let path = explore_dir().join(format!("{scenario}.scenario.json"));
             fixture::write_trail(&path, &trail, &[]).unwrap();
             trail
         }
     }
 
     fn inline(name: &str) -> Value {
+        let explore = explore_dir();
         let read = |file: &str| -> Value {
-            serde_json::from_str(&fs::read_to_string(format!("{EXPLORE}/{file}")).unwrap()).unwrap()
+            serde_json::from_str(&fs::read_to_string(explore.join(file)).unwrap()).unwrap()
         };
         let mut scenario = read(&format!("{name}.scenario.json"));
         if let Some(file) = scenario["spec"].as_str().map(ToOwned::to_owned) {

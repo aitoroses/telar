@@ -976,6 +976,14 @@ impl InstallationHome {
             .map_err(|e| format!("STATE_ERROR: invalid seat state {rel}: {e}"))
     }
 
+    pub(super) fn remove_seat_state(&self, seat: &str) -> Result<(), String> {
+        let state = self.state_files()?;
+        let _ = state
+            .remove_file(&format!("seats/{seat}.json"))
+            .map_err(|e| format!("STATE_ERROR: {e}"))?;
+        Ok(())
+    }
+
     pub(super) fn read_state_map<T: DeserializeOwned>(
         &self,
         file: &str,

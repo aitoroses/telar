@@ -61,6 +61,7 @@ export interface WorldFilesPower {
   readonly read: (root: string, path: string) => string | undefined;
   readonly write: (root: string, path: string, content: string) => void;
   readonly remove: (root: string, path: string) => boolean;
+  readonly removeDir: (root: string, path: string) => boolean;
 }
 
 export interface FakeFilesInput {
@@ -254,6 +255,12 @@ const HOST_FILES: WorldFilesPower = Object.freeze({
     if (typeof removed === "boolean") return removed;
     throw new PowerError("POWER_ERROR", "host files bridge returned a non-boolean removed");
   },
+  removeDir(root: string, path: string): boolean {
+    const parsed = callBridge("__telar_files", FILES_UNGRANTED, { op: "removeDir", root, path });
+    const removed = parsed["removed"];
+    if (typeof removed === "boolean") return removed;
+    throw new PowerError("POWER_ERROR", "host files bridge returned a non-boolean removed");
+  },
 });
 
 function hasControlChar(text: string): boolean {
@@ -318,6 +325,22 @@ export function fakeFiles(input: FakeFilesInput = {}): WorldFilesPower {
     },
     remove(root: string, path: string): boolean {
       return rootMap(root, true).delete(normalizeFakeRelPath(path));
+    },
+    removeDir(root: string, path: string): boolean {
+      const entries = rootMap(root, true);
+      const norm = normalizeFakeRelPath(path);
+      if (entries.has(norm)) {
+        throw new PowerError("FILES_ERROR", `not a directory under granted root: ${path}`);
+      }
+      const prefix = `${norm}/`;
+      let removed = false;
+      for (const key of entries.keys()) {
+        if (key.startsWith(prefix)) {
+          entries.delete(key);
+          removed = true;
+        }
+      }
+      return removed;
     },
   });
 }

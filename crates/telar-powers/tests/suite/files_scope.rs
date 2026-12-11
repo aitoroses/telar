@@ -325,4 +325,106 @@ mod tests {
         files.append_string("host.log", "line2\n").unwrap();
         assert_eq!(files.read_to_string("host.log").unwrap(), "line1\nline2\n");
     }
+
+    #[test]
+    fn remove_dir_all_removes_nested_trees_and_handles_missing_and_files() {
+        let dir = scratch("files-remove-dir-nested").unwrap();
+        fs::create_dir_all(dir.join("seat-1/a/b")).unwrap();
+        fs::write(dir.join("seat-1/a/b/file.txt"), "data").unwrap();
+        fs::write(dir.join("seat-1/top.txt"), "top").unwrap();
+        fs::create_dir_all(dir.join("seat-2")).unwrap();
+        fs::write(dir.join("seat-2/keep.txt"), "keep").unwrap();
+        fs::write(dir.join("plain.txt"), "not a dir").unwrap();
+
+        let power = files_power_for(&dir);
+        assert!(power.remove_dir_all("seat-1").unwrap());
+        assert!(!dir.join("seat-1").exists());
+        assert!(!power.remove_dir_all("seat-1").unwrap());
+        assert!(!power.remove_dir_all("no-such-dir/child").unwrap());
+        assert!(dir.join("seat-2/keep.txt").exists());
+        assert!(matches!(
+            power.remove_dir_all("plain.txt").unwrap_err(),
+            FilesError::Io { .. }
+        ));
+        assert!(dir.join("plain.txt").exists());
+
+        let uncreated = dir.join("absent-root");
+        let fresh = files_power_for(&uncreated);
+        assert!(!fresh.remove_dir_all("seat-1").unwrap());
+    }
+
+    #[test]
+    fn remove_dir_all_refuses_root_deletion_and_path_escapes() {
+        let dir = scratch("files-remove-dir-root").unwrap();
+        let outside = scratch("files-remove-dir-root-out").unwrap();
+        fs::create_dir_all(dir.join("keep")).unwrap();
+        fs::write(dir.join("keep/a.txt"), "stay").unwrap();
+        fs::write(outside.join("secret.txt"), "keep").unwrap();
+
+        let power = files_power_for(&dir);
+        for bad in [
+            "",
+            ".",
+            "./",
+            "./.",
+            "..",
+            "../outside",
+            "keep/../../outside",
+            outside.to_str().unwrap(),
+        ] {
+            assert!(
+                matches!(
+                    power.remove_dir_all(bad).unwrap_err(),
+                    FilesError::PathEscape { .. }
+                ),
+                "{bad}"
+            );
+        }
+        assert!(dir.join("keep/a.txt").exists());
+        assert!(outside.join("secret.txt").exists());
+
+        let sym_root = dir.join("sym-root");
+        symlink(&outside, &sym_root).unwrap();
+        let sym_power = files_power_for(&sym_root);
+        assert!(matches!(
+            sym_power.remove_dir_all("sub").unwrap_err(),
+            FilesError::SymlinkRejected { .. }
+        ));
+        assert!(outside.join("secret.txt").exists());
+    }
+
+    #[test]
+    fn remove_dir_all_unlinks_inner_symlinks_without_traversing_outside_targets() {
+        let dir = scratch("files-remove-dir-sym").unwrap();
+        let outside = scratch("files-remove-dir-sym-out").unwrap();
+        fs::create_dir_all(outside.join("nested")).unwrap();
+        fs::write(outside.join("secret.txt"), "keep").unwrap();
+        fs::write(outside.join("nested/deep.txt"), "deep").unwrap();
+
+        fs::create_dir_all(dir.join("seat/sub")).unwrap();
+        fs::write(dir.join("seat/sub/local.txt"), "bye").unwrap();
+        symlink(&outside, dir.join("seat/out-dir-link")).unwrap();
+        symlink(
+            outside.join("secret.txt"),
+            dir.join("seat/sub/out-file-link"),
+        )
+        .unwrap();
+        symlink(outside.join("missing"), dir.join("seat/dangling-link")).unwrap();
+        symlink(&outside, dir.join("top-link")).unwrap();
+
+        let power = files_power_for(&dir);
+        assert!(matches!(
+            power.remove_dir_all("top-link").unwrap_err(),
+            FilesError::SymlinkRejected { .. }
+        ));
+        assert!(matches!(
+            power.remove_dir_all("top-link/nested").unwrap_err(),
+            FilesError::SymlinkRejected { .. }
+        ));
+        assert!(power.remove_dir_all("seat").unwrap());
+        assert!(!dir.join("seat").exists());
+        assert!(outside.join("secret.txt").exists());
+        assert!(outside.join("nested/deep.txt").exists());
+        assert!(fs::symlink_metadata(dir.join("top-link")).is_ok());
+    }
 }

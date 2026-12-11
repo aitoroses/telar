@@ -405,6 +405,20 @@ impl FilesPower {
         }
     }
 
+    pub fn remove_dir_all(&self, relative_path: &str) -> Result<bool, FilesError> {
+        let rel = parse_relative_path(relative_path)?;
+        let Some(canonical_root) = canonical_root_if_present(&self.root)? else {
+            return Ok(false);
+        };
+        let candidate = walk_existing_without_symlinks(&canonical_root, &rel)?;
+        let Some(target) = resolve_removable_dir(&canonical_root, &candidate, relative_path)?
+        else {
+            return Ok(false);
+        };
+        remove_tree_without_symlinks(&target)?;
+        Ok(true)
+    }
+
     pub fn rename_dir(&self, from: &str, to: &str) -> Result<(), FilesError> {
         let io = |err: io::Error| FilesError::Io {
             message: err.to_string(),
@@ -1027,4 +1041,151 @@ fn collect_scenario_files(
         }
     }
     Ok(())
+}
+
+enum WalkDir {
+    Enter(PathBuf),
+    Remove(PathBuf),
+}
+
+fn check_parent_contained(
+    canonical_root: &Path,
+    candidate: &Path,
+    raw_display: &str,
+) -> Result<bool, FilesError> {
+    let Some(parent) = candidate.parent() else {
+        return Err(FilesError::PathEscape {
+            path: raw_display.to_owned(),
+        });
+    };
+    let canonical_parent = match fs::canonicalize(parent) {
+        Ok(p) => p,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(FilesError::Io {
+                message: err.to_string(),
+            });
+        }
+    };
+    if !canonical_parent.starts_with(canonical_root) {
+        return Err(FilesError::PathEscape {
+            path: raw_display.to_owned(),
+        });
+    }
+    Ok(true)
+}
+
+fn resolve_removable_dir(
+    canonical_root: &Path,
+    candidate: &Path,
+    raw_display: &str,
+) -> Result<Option<PathBuf>, FilesError> {
+    if !check_parent_contained(canonical_root, candidate, raw_display)? {
+        return Ok(None);
+    }
+    let meta = match fs::symlink_metadata(candidate) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(FilesError::Io {
+                message: err.to_string(),
+            });
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(FilesError::SymlinkRejected {
+            path: candidate.display().to_string(),
+        });
+    }
+    if !meta.is_dir() {
+        return Err(FilesError::Io {
+            message: format!("not a directory under granted root: {raw_display}"),
+        });
+    }
+    let canonical_target = fs::canonicalize(candidate).map_err(|err| FilesError::Io {
+        message: err.to_string(),
+    })?;
+    if !canonical_target.starts_with(canonical_root) || canonical_target == canonical_root {
+        return Err(FilesError::PathEscape {
+            path: raw_display.to_owned(),
+        });
+    }
+    ensure_dir_writable(&canonical_target, &meta);
+    Ok(Some(canonical_target))
+}
+
+fn remove_tree_without_symlinks(root_dir: &Path) -> Result<(), FilesError> {
+    let mut stack = vec![WalkDir::Enter(root_dir.to_path_buf())];
+    while let Some(step) = stack.pop() {
+        match step {
+            WalkDir::Enter(dir) => expand_removable_dir(&dir, &mut stack)?,
+            WalkDir::Remove(dir) => remove_dir_ignoring_missing(&dir)?,
+        }
+    }
+    Ok(())
+}
+
+fn expand_removable_dir(dir: &Path, stack: &mut Vec<WalkDir>) -> Result<(), FilesError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(FilesError::Io {
+                message: err.to_string(),
+            });
+        }
+    };
+    stack.push(WalkDir::Remove(dir.to_path_buf()));
+    for entry in entries {
+        let entry = entry.map_err(|err| FilesError::Io {
+            message: err.to_string(),
+        })?;
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(FilesError::Io {
+                    message: err.to_string(),
+                });
+            }
+        };
+        if !meta.file_type().is_symlink() && meta.is_dir() {
+            ensure_dir_writable(&path, &meta);
+            stack.push(WalkDir::Enter(path));
+        } else {
+            remove_file_ignoring_missing(&path)?;
+        }
+    }
+    Ok(())
+}
+
+fn ensure_dir_writable(path: &Path, meta: &fs::Metadata) {
+    let mode = meta.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        drop(fs::set_permissions(
+            path,
+            Permissions::from_mode(mode | 0o700),
+        ));
+    }
+}
+
+fn remove_file_ignoring_missing(path: &Path) -> Result<(), FilesError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(FilesError::Io {
+            message: err.to_string(),
+        }),
+    }
+}
+
+fn remove_dir_ignoring_missing(path: &Path) -> Result<(), FilesError> {
+    match fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(FilesError::Io {
+            message: err.to_string(),
+        }),
+    }
 }

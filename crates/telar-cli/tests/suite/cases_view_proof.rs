@@ -1,13 +1,11 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::Home;
+    use crate::support::{Home, manifest_path};
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
-
-    const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/show");
 
     struct Run {
         code: Option<i32>,
@@ -17,7 +15,10 @@ mod tests {
 
     fn base(tag: &str) -> Home {
         let home = Home::fixture(tag);
-        home.place(Path::new(&format!("{FIXTURES}/base.scenario.json")), &[]);
+        home.place(
+            &manifest_path("tests/fixtures/show/base.scenario.json"),
+            &[],
+        );
         home
     }
 

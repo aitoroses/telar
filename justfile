@@ -1,3 +1,5 @@
+export CARGO_TARGET_DIR := shell(justfile_directory() + "/scripts/cargo-target-dir.sh")
+
 check: fmt-check lint test hygiene
 
 fmt:
@@ -11,9 +13,11 @@ fmt-check:
 lint:
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo clippy --workspace --all-targets --locked -- -D warnings
-    cargo check -p telar-core --all-targets --locked
-    cargo run --quiet --locked -p telar-source-check -- .
+    scripts/cargo-target-dir.sh --run bash -euo pipefail -c '
+      cargo clippy --workspace --all-targets --locked -- -D warnings
+      cargo check -p telar-core --all-targets --locked
+      cargo run --quiet --locked -p telar-source-check -- .
+    '
     ast-grep test --skip-snapshot-tests
     base=""
     if git rev-parse --verify --quiet "${TELAR_MAIN:-origin/main}" >/dev/null 2>&1; then
@@ -36,6 +40,7 @@ test *args:
     scripts/test-plan-test.sh
     scripts/release-cut-test.sh
     scripts/ci-lint-test.sh
+    scripts/cargo-target-dir-test.sh
     scripts/check-installation-compat-test.sh
     scripts/test.sh {{args}}
 

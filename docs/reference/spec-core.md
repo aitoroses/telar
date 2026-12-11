@@ -618,7 +618,7 @@ import { fakeFiles, type FakeFilesInput, type WorldFilesPower } from "telar/spec
 fakeFiles satisfies (input?: FakeFilesInput) => WorldFilesPower;
 ```
 
-Returns a frozen in-memory `WorldFilesPower` (`read`, `write`, `remove`) test double enforcing relative-path containment (rejecting leading `/`, `..`, and control characters) and read-only roots (`"config"` is always read-only; providing `roots` restricts access to listed roots). Throws [`PowerError`](#powererror) (`"GRANT_REFUSED"`) on escape, ungranted root, or read-only writes. See [Installation](../learn/01-why-telar.md#installation).
+Returns a frozen in-memory `WorldFilesPower` (`read`, `write`, `remove`, `removeDir`) test double enforcing relative-path containment (rejecting leading `/`, `..`, and control characters) and read-only roots (`"config"` is always read-only; providing `roots` restricts access to listed roots). Throws [`PowerError`](#powererror) (`"GRANT_REFUSED"`) on escape, ungranted root, or read-only writes. See [Installation](../learn/01-why-telar.md#installation).
 
 ### `hostWorldPowers`
 

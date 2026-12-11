@@ -1,11 +1,10 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::Home;
+    use crate::support::{Home, manifest_path};
     use assert_cmd::Command;
     use serde_json::{Value, json};
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
-    const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/show");
     const SKILL: &str = include_str!("../../../../skills/telar/SKILL.md");
     const SOURCES: [&str; 5] = [
         include_str!("../../src/cli/lib/draft.rs"),
@@ -20,7 +19,10 @@ mod tests {
 
     fn base_home() -> Home {
         let home = Home::fixture("telar-skill");
-        home.place(Path::new(&format!("{FIXTURES}/base.scenario.json")), &[]);
+        home.place(
+            &manifest_path("tests/fixtures/show/base.scenario.json"),
+            &[],
+        );
         home
     }
 

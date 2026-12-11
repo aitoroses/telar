@@ -1,5 +1,5 @@
 import { parseIsoUtc } from "../iso.js";
-import type { WorldPowers, WorldProcessResult } from "../powers.js";
+import { PowerError, type WorldPowers, type WorldProcessResult } from "../powers.js";
 import type { ProcessGrantDecl } from "../types.js";
 
 export type GitWorkspaceErrorCode =
@@ -43,8 +43,23 @@ export interface GitWorkspace {
     readonly seat: string;
     readonly branch: string;
     readonly repos: readonly GitRepo[];
+    readonly sharedFiles?: Readonly<Record<string, string>>;
   }): PreparedWorkspace;
   remove(input: { readonly seat: string; readonly repos: readonly string[] }): void;
+}
+
+function escapeTomlBasicString(value: string): string {
+  return JSON.stringify(value).replaceAll(String.fromCharCode(0x7f), "\\u007f");
+}
+
+/** Returns a `sharedFiles` entry configuring Cargo's `build.target-dir` to `targetDir`. */
+export function sharedCargoTargetConfig(targetDir: string): Readonly<Record<string, string>> {
+  if (targetDir.length === 0) {
+    throw new GitWorkspaceError("INVALID_SEGMENT", "targetDir must be non-empty");
+  }
+  return {
+    ".cargo/config.toml": `[build]\ntarget-dir = ${escapeTomlBasicString(targetDir)}\n`,
+  };
 }
 
 const SUBCOMMANDS = [
@@ -58,14 +73,15 @@ const SUBCOMMANDS = [
   "rev-parse",
   "check-ref-format",
 ] as const;
-type Subcommand = (typeof SUBCOMMANDS)[number];
+type Subcommand = (typeof SUBCOMMANDS)[number] | "branch";
 
-/** The process grants `gitWorkspace` needs: each `git` subcommand, `rmdir` for empty seat dirs, and `test -e` and `mv --` to move a leftover directory aside. */
+/** The process grants `gitWorkspace` needs: each `git` subcommand, `git branch -D`, `rmdir` for fallback seat dirs, and `test -e` and `mv --` to move a leftover directory aside. */
 export const GIT_WORKSPACE_GRANT: readonly ProcessGrantDecl[] = [
   ...SUBCOMMANDS.map((sub) => ({
     executable: "git",
     argsPrefix: [sub],
   })),
+  { executable: "git", argsPrefix: ["branch", "-D"] },
   { executable: "rmdir", argsPrefix: [] },
   { executable: "test", argsPrefix: ["-e"] },
   { executable: "mv", argsPrefix: ["--"] },
@@ -151,6 +167,14 @@ function keepFinal(final: WorktreeEntry, branch: Branch): void {
   throw new GitWorkspaceError(
     "GIT_COMMAND_FAILED",
     `${final.path} is a worktree on ${on}, not ${branch}`,
+  );
+}
+
+function isUngrantedFiles(err: unknown): boolean {
+  return (
+    err instanceof PowerError &&
+    err.code === "GRANT_REFUSED" &&
+    !err.message.includes("symlink rejected")
   );
 }
 
@@ -303,8 +327,20 @@ export function gitWorkspace(powers: WorldPowers, roots: GitWorkspaceRoots): Git
   const isRepo = (id: Segment) =>
     run(roots.repos, "rev-parse", ["--resolve-git-dir", `${id}.git`]).exitCode === 0;
 
+  const workspacesRootName =
+    Object.entries(powers.roots).find(([, p]) => p === roots.workspaces)?.[0] ?? "workspaces";
+
+  const ensureSharedFiles = (sharedFiles: Readonly<Record<string, string>> | undefined) => {
+    if (sharedFiles === undefined) return;
+    for (const [relPath, content] of Object.entries(sharedFiles)) {
+      if (powers.files.read(workspacesRootName, relPath) !== content) {
+        powers.files.write(workspacesRootName, relPath, content);
+      }
+    }
+  };
+
   return {
-    prepare({ seat, branch, repos }) {
+    prepare({ seat, branch, repos, sharedFiles }) {
       const s = segment("seat", seat);
       const parsed = repos.map((r) => ({
         id: segment("repo id", r.id),
@@ -313,6 +349,7 @@ export function gitWorkspace(powers: WorldPowers, roots: GitWorkspaceRoots): Git
       }));
       const b = branchName("branch", branch);
       const checked = parsed.map((r) => ({ ...r, base: branchName("base", r.base) }));
+      ensureSharedFiles(sharedFiles);
       const notes: string[] = [];
       const prepared = checked.map((r) => {
         ensureRepo(r.id, r.url);
@@ -324,14 +361,56 @@ export function gitWorkspace(powers: WorldPowers, roots: GitWorkspaceRoots): Git
     },
     remove({ seat, repos }) {
       const s = segment("seat", seat);
-      for (const id of repos.map((r) => segment("repo id", r))) {
+      const repoIds = repos.map((r) => segment("repo id", r));
+      for (const id of repoIds) {
         if (!isRepo(id)) continue;
-        git(repoDir(id), "worktree", ["prune"]);
-        const entry = entryAt(worktrees(id), s, id);
-        if (entry !== undefined)
-          git(repoDir(id), "worktree", ["remove", "--force", "--", entry.path]);
+        const dir = repoDir(id);
+        git(dir, "worktree", ["prune"]);
+        const listed = worktrees(id);
+        const targets = [entryAt(listed, s, id), entryAt(listed, s, `+adding-${id}`)].filter(
+          (w): w is WorktreeEntry => w !== undefined,
+        );
+        const branches = new Set<string>();
+        for (const entry of targets) {
+          if (entry.branch?.startsWith("refs/heads/")) {
+            branches.add(entry.branch.slice("refs/heads/".length));
+          }
+          if (entry.locked) {
+            git(dir, "worktree", ["unlock", "--", entry.path]);
+          }
+          git(dir, "worktree", ["remove", "--force", "--force", "--", entry.path]);
+        }
+        git(dir, "worktree", ["prune"]);
+        if (branches.size > 0) {
+          const remaining = worktrees(id);
+          for (const branch of branches) {
+            const ref = `refs/heads/${branch}`;
+            const inUse = remaining.some((w) => w.branch === ref);
+            if (!inUse && run(dir, "rev-parse", ["--verify", "--quiet", ref]).exitCode === 0) {
+              git(dir, "branch", ["-D", "--", branch]);
+            }
+          }
+        }
       }
-      powers.process({ executable: "rmdir", args: [s], cwd: roots.workspaces });
+      const seatDir = `${roots.workspaces}/${s}`;
+      let usedFilesRemove = false;
+      try {
+        powers.files.removeDir(workspacesRootName, s);
+        usedFilesRemove = true;
+      } catch (err) {
+        if (!isUngrantedFiles(err)) {
+          throw err;
+        }
+      }
+      if (!usedFilesRemove && exists(seatDir)) {
+        powers.process({ executable: "rmdir", args: [s], cwd: roots.workspaces });
+      }
+      if (exists(seatDir)) {
+        throw new GitWorkspaceError(
+          "GIT_COMMAND_FAILED",
+          `failed to remove seat workspace directory ${seatDir}`,
+        );
+      }
     },
   };
 }

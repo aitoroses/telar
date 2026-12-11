@@ -6,6 +6,7 @@
 pub(crate) mod tests {
     use crate::support::parse_refusal;
     use assert_cmd::Command;
+    use assert_cmd::assert::Assert;
     use serde_json::{Value, json};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -112,9 +113,12 @@ pub(crate) mod tests {
                 .collect()
         }
 
+        fn seat_state_path(&self, seat: &str) -> PathBuf {
+            self.xdg[2].join(format!("telar/acme/seats/{seat}.json"))
+        }
+
         fn seat_state(&self, seat: &str) -> Value {
-            let p = self.xdg[2].join(format!("telar/acme/seats/{seat}.json"));
-            serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap()
+            serde_json::from_str(&fs::read_to_string(self.seat_state_path(seat)).unwrap()).unwrap()
         }
 
         fn turn_phase(&self, seat: &str) -> Value {
@@ -433,7 +437,7 @@ pub(crate) mod tests {
         assert!(!workspace.exists());
         w.host_once();
         assert_eq!(lost_ends(&w), 1, "{}", w.log_text());
-        assert_eq!(w.seat_state("s-000001").get("lostRef"), None);
+        assert!(!w.seat_state_path("s-000001").exists());
     }
 
     #[test]
@@ -454,7 +458,7 @@ pub(crate) mod tests {
                 .iter()
                 .any(|p| p["seat_id"] == json!("s-000001"))
         );
-        assert_eq!(w.seat_state("s-000001").get("lostRef"), None);
+        assert!(!w.seat_state_path("s-000001").exists());
         w.telar().arg("replay").assert().code(0);
     }
 
@@ -2598,5 +2602,146 @@ pub(crate) mod tests {
             json!(2)
         );
         w.telar().args(["status", "--check"]).assert().code(1);
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) -> Assert {
+        Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .assert()
+            .success()
+    }
+
+    fn workspace_cleanup_installation(origin: &Path, shared_target: &Path) -> String {
+        format!(
+            r#"import {{ answer, contract, defineClass, defineInstallation, defineRunner, fields, installation, protocol, role, step, t, type StandardSchema }} from "telar/spec";
+import {{ GIT_WORKSPACE_GRANT, gitWorkspace, sharedCargoTargetConfig }} from "telar/std";
+const w = role("worker", {{ view: "all" }});
+const ops = defineClass("ops", {{ authorized: [w] }});
+const empty = contract("empty", {{}});
+const work = protocol("work", {{ data: fields({{ title: t.string({{ nonEmpty: true }}) }}), states: ["open", "done"], start: "open", final: ["done"], steps: [step("finish", {{ from: "open", to: "done", needs: [answer(w, empty)] }})] }});
+const opts: StandardSchema<Record<string, never>> = {{ "~standard": {{ version: 1, vendor: "acme", validate: () => ({{ value: {{}} }}) }} }};
+const ORIGIN = {origin_json};
+const TARGET = {target_json};
+const runner = defineRunner({{ id: "acme/runner/ws/1", options: opts,
+  wake({{ seat }}, powers) {{
+    const ws = gitWorkspace(powers, {{ repos: powers.roots["repos"]!, workspaces: powers.roots["workspaces"]! }});
+    ws.prepare({{ seat: seat.seat, branch: `seat/${{seat.seat}}`, repos: [{{ id: "app", url: ORIGIN, base: "main" }}], sharedFiles: sharedCargoTargetConfig(TARGET) }});
+    return {{ ref: "thread-1", state: "working" }};
+  }},
+  poll({{ ref }}) {{ return {{ ref, state: "idle" }}; }},
+  end({{ seat }}, powers) {{
+    const ws = gitWorkspace(powers, {{ repos: powers.roots["repos"]!, workspaces: powers.roots["workspaces"]! }});
+    ws.remove({{ seat: seat.seat, repos: ["app"] }});
+  }},
+}});
+export const acme = defineInstallation({{ name: "acme", capabilities: ["process", "files"], runners: [runner],
+  spec: ({{ name }}) => installation({{ name, roles: [w], classes: [ops], root: work, protocols: [work],
+    roster: {{ seating: {{}}, caps: {{}}, grants: {{ acme: {{
+      roots: [{{ root: "repos" }}, {{ root: "workspaces" }}],
+      files: [{{ root: "workspaces" }}],
+      process: [...GIT_WORKSPACE_GRANT],
+    }} }} }} }}),
+}});
+export const {{ declare, call }} = acme;
+"#,
+            origin_json = serde_json::to_string(origin.to_str().unwrap()).unwrap(),
+            target_json = serde_json::to_string(shared_target.to_str().unwrap()).unwrap(),
+        )
+    }
+
+    fn init_cleanup_world(tag: &str) -> World {
+        let w = World::new(tag);
+        let origin = w.dir.join("origin-app");
+        fs::create_dir_all(&origin).unwrap();
+        git_in(&origin, &["init", "-q", "-b", "main"]);
+        fs::write(origin.join("tracked.txt"), "v1\n").unwrap();
+        git_in(&origin, &["add", "tracked.txt"]);
+        git_in(&origin, &["commit", "-q", "-m", "init"]);
+        let inst = workspace_cleanup_installation(&origin, &w.dir.join("shared-cargo-target"));
+        fs::write(w.dir.join("installation.ts"), inst).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        write_config(
+            &w,
+            r#"name:"acme",initialCases:[{kind:"open",protocol:"work",data:{title:"Clean"}}],seating:{runner:"acme/runner/ws/1",roles:{worker:{manual:false}}}"#,
+        );
+        w.telar().arg("check").assert().code(0);
+        w
+    }
+
+    fn dirty_and_lock_seat_workspace(seat_ws: &Path, bare: &Path) {
+        let wt = seat_ws.join("app");
+        fs::write(wt.join("tracked.txt"), "dirty\n").unwrap();
+        fs::write(wt.join("untracked.txt"), "loose\n").unwrap();
+        fs::create_dir_all(seat_ws.join("app+orphan-20261211T000000Z")).unwrap();
+        fs::write(
+            seat_ws.join("app+orphan-20261211T000000Z/leftover.txt"),
+            "orphan\n",
+        )
+        .unwrap();
+        fs::write(seat_ws.join("private.txt"), "private\n").unwrap();
+        git_in(
+            bare,
+            &["worktree", "lock", "--reason", "held", wt.to_str().unwrap()],
+        );
+    }
+
+    #[test]
+    fn settled_seat_removes_private_seat_state_and_workspace_completely() {
+        let w = init_cleanup_world("host-settled-seat-cleanup");
+        w.host_once();
+
+        let state_root = w.xdg[2].join("telar/acme");
+        let ws_root = state_root.join("roots/workspaces");
+        let seat_ws = ws_root.join("s-000001");
+        let bare = state_root.join("roots/repos/app.git");
+        assert!(w.seat_state_path("s-000001").exists());
+        assert!(state_root.join("turns/s-000001.json").exists());
+        assert!(ws_root.join(".cargo/config.toml").exists());
+        assert!(seat_ws.join("app").is_dir());
+
+        dirty_and_lock_seat_workspace(&seat_ws, &bare);
+        w.finish("s-000001", "c-000001");
+        let stderr = w.host_once_stderr();
+        assert!(stderr.is_empty(), "{stderr}");
+
+        assert!(!w.seat_state_path("s-000001").exists());
+        assert!(!state_root.join("turns/s-000001.json").exists());
+        let routes_path = w.xdg[1].join("telar/acme/seat-runners.json");
+        let routes: Value =
+            serde_json::from_str(&fs::read_to_string(routes_path).unwrap()).unwrap();
+        assert!(routes.get("s-000001").is_none(), "{routes}");
+        assert!(!seat_ws.exists());
+        assert!(ws_root.join(".cargo/config.toml").exists());
+
+        let wt_list = String::from_utf8_lossy(
+            &git_in(&bare, &["worktree", "list", "--porcelain"])
+                .get_output()
+                .stdout,
+        )
+        .into_owned();
+        assert!(!wt_list.contains("s-000001"), "{wt_list}");
+        Command::new("git")
+            .arg("-C")
+            .arg(&bare)
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/heads/seat/s-000001",
+            ])
+            .assert()
+            .failure();
+        w.telar().arg("replay").assert().code(0);
     }
 }

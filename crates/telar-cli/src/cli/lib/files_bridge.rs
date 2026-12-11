@@ -32,6 +32,10 @@ enum JsFilesReq {
         root: String,
         path: String,
     },
+    RemoveDir {
+        root: String,
+        path: String,
+    },
 }
 
 pub(super) struct GrantedJsFilesBridge {
@@ -134,6 +138,14 @@ impl GrantedJsFilesBridge {
                 let power =
                     self.resolve_power(root, FilesGrantMode::ReadWrite, RootAccess::ReadExisting)?;
                 let removed = power.remove_file(path).map_err(|err| map_files_err(&err))?;
+                Ok(json!({ "ok": true, "removed": removed }).to_string())
+            }
+            JsFilesReq::RemoveDir { root, path } => {
+                let power =
+                    self.resolve_power(root, FilesGrantMode::ReadWrite, RootAccess::ReadExisting)?;
+                let removed = power
+                    .remove_dir_all(path)
+                    .map_err(|err| map_files_err(&err))?;
                 Ok(json!({ "ok": true, "removed": removed }).to_string())
             }
         }
@@ -341,6 +353,33 @@ mod tests {
     }
 
     #[test]
+    fn granted_files_bridge_removes_dir_inside_roots() {
+        let (_dir, _out, bridge) = make_bridge("files-bridge-rmdir", SAMPLE_GRANTS);
+        bridge.call_as(PieceId::parse("acme/runner/r/1"));
+        assert_eq!(
+            call(
+                &bridge,
+                &json!({"op":"write","root":"workspaces","path":"seat-1/sub/b.txt","content":"bye"})
+            ),
+            json!({"ok": true})
+        );
+        assert_eq!(
+            call(
+                &bridge,
+                &json!({"op":"removeDir","root":"workspaces","path":"seat-1"})
+            ),
+            json!({"ok": true, "removed": true})
+        );
+        assert_eq!(
+            call(
+                &bridge,
+                &json!({"op":"removeDir","root":"workspaces","path":"seat-1"})
+            ),
+            json!({"ok": true, "removed": false})
+        );
+    }
+
+    #[test]
     fn granted_files_bridge_refuses_ungranted_readonly_escapes_and_symlinks() {
         let (dir, outside, bridge) = make_bridge("files-bridge-deny", SAMPLE_GRANTS);
         assert_eq!(
@@ -354,9 +393,15 @@ mod tests {
         for req in [
             json!({"op":"write","root":"config","path":"settings.txt","content":"x"}),
             json!({"op":"remove","root":"config","path":"settings.txt"}),
+            json!({"op":"removeDir","root":"config","path":"sub"}),
             json!({"op":"write","root":"ro","path":"x","content":"y"}),
+            json!({"op":"removeDir","root":"ro","path":"sub"}),
             json!({"op":"read","root":"other","path":"x"}),
+            json!({"op":"removeDir","root":"other","path":"sub"}),
             json!({"op":"read","root":"workspaces","path":"../secret.txt"}),
+            json!({"op":"removeDir","root":"workspaces","path":"."}),
+            json!({"op":"removeDir","root":"workspaces","path":""}),
+            json!({"op":"removeDir","root":"workspaces","path":"../secret"}),
         ] {
             assert_eq!(call(&bridge, &req)["code"], json!("GRANT_REFUSED"), "{req}");
         }
@@ -369,6 +414,7 @@ mod tests {
         for req in [
             json!({"op":"read","root":"workspaces","path":"link.txt"}),
             json!({"op":"remove","root":"workspaces","path":"link.txt"}),
+            json!({"op":"removeDir","root":"workspaces","path":"link.txt"}),
         ] {
             assert_eq!(call(&bridge, &req)["code"], json!("GRANT_REFUSED"), "{req}");
         }

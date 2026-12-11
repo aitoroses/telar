@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::parse_refusal;
+    use crate::support::{manifest_path, parse_refusal};
     use assert_cmd::Command;
     use predicates::prelude::PredicateBooleanExt;
     use predicates::str::contains;
@@ -461,8 +461,7 @@ export default cfg;
                 "const gone = removedExport;\nconst reviewerBase",
             );
         fs::write(&bad_file, bad_source).unwrap();
-        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../scripts/check-installation-compat.sh");
+        let script = manifest_path("../../scripts/check-installation-compat.sh");
         let telar_bin = env!("CARGO_BIN_EXE_telar");
 
         Command::new(&script)

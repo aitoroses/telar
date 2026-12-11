@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
     use crate::support::parse_refusal;
-    use crate::support::{Home, send_hook_installation};
+    use crate::support::{Home, manifest_path, send_hook_installation};
     use assert_cmd::assert::Assert;
     use predicates::str::contains;
     use serde_json::{Value, json};
@@ -19,7 +19,6 @@ mod tests {
     use telar_scenario::fixture::Stdio;
     use telar_store::sqlite::SqliteTrailStore;
 
-    const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/show");
     const STATUS_SCHEMA: &str = include_str!("../../../../docs/design/telar.status.v2.schema.json");
     const SCHEMA_V2: &str = include_str!("../../../../docs/design/telar.show.v2.schema.json");
     const OUTCOME: &str = "c-000001";
@@ -38,7 +37,7 @@ mod tests {
 
     fn trail(home: &Home, scenario: &str) -> PathBuf {
         home.place(
-            Path::new(&format!("{FIXTURES}/{scenario}.scenario.json")),
+            &manifest_path(&format!("tests/fixtures/show/{scenario}.scenario.json")),
             &[],
         )
     }
@@ -281,7 +280,11 @@ mod tests {
     #[test]
     fn host_lists_seat_label_on_unseated_debt_until_a_matching_seat_is_bound() {
         let home = Home::fixture("show-label");
-        let spec = spec_file(&format!("{FIXTURES}/label.spec.json"));
+        let spec = spec_file(
+            manifest_path("tests/fixtures/show/label.spec.json")
+                .to_str()
+                .unwrap(),
+        );
         let open = r#"[{"kind":"open","protocol":"judge","data":{}}]"#;
         let plain =
             r#"[{"kind":"bind-seat","role":"reviewer","binding":"case","case":"c-000001"}]"#;
@@ -329,7 +332,7 @@ mod tests {
             exec: "/bin/sh",
             args: &["-c", HOLD_M1],
         };
-        let scenario = PathBuf::from(format!("{FIXTURES}/withheld.scenario.json"));
+        let scenario = manifest_path("tests/fixtures/show/withheld.scenario.json");
         home.place(&scenario, &[hold]);
         let view = show(&home, Some(READER_1));
         assert_eq!(view["seat"]["phase"], json!("closed"));

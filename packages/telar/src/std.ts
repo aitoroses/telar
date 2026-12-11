@@ -43,6 +43,7 @@ export {
   GIT_WORKSPACE_LOCK_STALE_MS,
   GitWorkspaceError,
   gitWorkspace,
+  sharedCargoTargetConfig,
   type GitRepo,
   type GitWorkspace,
   type GitWorkspaceErrorCode,

@@ -1,12 +1,11 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::Home;
+    use crate::support::{Home, manifest_path};
     use predicates::str::contains;
     use rusqlite::Connection;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use telar_scenario::fixture::Stdio;
 
-    const EXAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/design/examples");
     const START_MS: i64 = 1_767_225_600_000;
 
     const DENY_SECRET_SCRIPT: &str = concat!(
@@ -19,7 +18,9 @@ mod tests {
 
     fn run_then_replay(tag: &str, name: &str) -> Home {
         let home = Home::fixture(tag);
-        let scenario = PathBuf::from(format!("{EXAMPLES}/t9a-ack-{name}.scenario.json"));
+        let scenario = manifest_path(&format!(
+            "../../docs/design/examples/t9a-ack-{name}.scenario.json"
+        ));
         let deny = Stdio {
             namespace: "guild",
             exec: "/bin/sh",

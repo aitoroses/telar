@@ -305,8 +305,9 @@ pub(super) fn materialize_sdk_types(files: &FilesPower) -> Result<Vec<PathMappin
 mod tests {
     use super::SDK_FILES;
     use std::collections::BTreeSet;
+    use std::env;
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     fn collect_ts_files(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
         let mut entries: Vec<_> = fs::read_dir(dir)
@@ -332,7 +333,9 @@ mod tests {
 
     #[test]
     fn sdk_files_matches_packages_telar_src_tree() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let manifest = env::var_os("CARGO_MANIFEST_DIR")
+            .map_or_else(|| env::current_dir().unwrap(), PathBuf::from);
+        let root = manifest
             .join("..")
             .join("..")
             .join("packages")

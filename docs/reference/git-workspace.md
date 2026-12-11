@@ -15,7 +15,12 @@ interface PreparedWorkspace {
 }
 
 declare function gitWorkspace(powers: WorldPowers, roots: GitWorkspaceRoots): {
-  prepare(input: { seat: string; branch: string; repos: readonly GitRepo[] }): PreparedWorkspace;
+  prepare(input: {
+    seat: string;
+    branch: string;
+    repos: readonly GitRepo[];
+    sharedFiles?: Readonly<Record<string, string>>;
+  }): PreparedWorkspace;
   remove(input: { seat: string; repos: readonly string[] }): void;
 };
 ```
@@ -47,7 +52,7 @@ For each repo, in order, and safe to call again after any crash:
 5. Moves a directory at `<id>` that git does not list aside with `mv` to `<id>+orphan-<UTC>`.
 6. Adds the worktree at `+adding-<id>`, attaching `branch` if it exists or creating it from `origin/<base>`, then moves it to `<id>` with `git worktree move`.
 
-A kill during step 6 leaves only `+adding-<id>`, which steps 4 and 5 repair on the next call. `prepare` never deletes a directory at `<id>`. It returns one sentence in `notes` for each unlock and each move aside, so the caller can log them.
+A kill during step 6 leaves only `+adding-<id>`, which steps 4 and 5 repair on the next call. `prepare` never deletes a directory at `<id>`. It returns one sentence in `notes` for each unlock and each move aside, so the caller can log them. When `sharedFiles` is provided, `prepare` writes each relative path under the `workspaces` root idempotently through `powers.files` (such as [`sharedCargoTargetConfig`](#sharedcargotargetconfig) for `.cargo/config.toml`) so seat checkouts stay clean.
 
 ## The lock
 
@@ -59,7 +64,7 @@ The lock is the ref `refs/telar-workspace/lock` in the bare repo. It points at a
 
 ## remove
 
-Removes the seat's worktree of each repo with `git worktree remove --force`, then runs `rmdir <seat>` in `roots.workspaces` to remove the empty `<workspaces>/<seat>/` directory (granted by [`GIT_WORKSPACE_GRANT`](#git_workspace_grant)). The branch stays, so committed work is never lost. Uncommitted work is lost: a workspace holds temporary work, and what must last goes to a commit, a PR or a URL. A repo or worktree that does not exist is skipped.
+For each repo, `remove` prunes worktrees, unlocks the seat's worktree (and any leftover `+adding-<id>` staging worktree) if locked, removes it with `git worktree remove --force --force`, prunes again, and deletes the recorded seat branch with `git branch -D` when it is not checked out in another worktree. It then removes `<workspaces>/<seat>/` (including orphan directories and untracked files) via `powers.files.removeDir("workspaces", seat)` when the `files` grant is present, falling back to `rmdir <seat>` only without that grant, and throws [`GitWorkspaceError`](#gitworkspaceerror) (`GIT_COMMAND_FAILED`) if the seat directory still remains. A repo or worktree that does not exist is skipped.
 
 ## Refusals
 
@@ -82,7 +87,7 @@ See [`GIT_WORKSPACE_GRANT`](#git_workspace_grant) for the process grants require
 ```ts
 import { GIT_WORKSPACE_GRANT } from "telar/std"; import type { ProcessGrantDecl } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof GIT_WORKSPACE_GRANT, readonly ProcessGrantDecl[]> = true;
 ```
-Process grant entries required by [`gitWorkspace`](#gitworkspace): one `{ executable: "git", argsPrefix: [<subcommand>] }` for each `git` subcommand (`init`, `config`, `fetch`, `hash-object`, `update-ref`, `cat-file`, `worktree`, `rev-parse`, and `check-ref-format`) plus `{ executable: "rmdir", argsPrefix: [] }` for empty seat directory cleanup in `remove` and `{ executable: "test", argsPrefix: ["-e"] }` and `{ executable: "mv", argsPrefix: ["--"] }` for moving a leftover directory aside to a free name in `prepare`. Spread it into `roster.grants[<namespace>].process` for the namespace of the piece that calls the helper. See [Git workspace](../learn/06-std-patterns.md#git-workspace) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
+Process grant entries required by [`gitWorkspace`](#gitworkspace): one `{ executable: "git", argsPrefix: [<subcommand>] }` for each `git` subcommand (`init`, `config`, `fetch`, `hash-object`, `update-ref`, `cat-file`, `worktree`, `rev-parse`, and `check-ref-format`), `{ executable: "git", argsPrefix: ["branch", "-D"] }` for seat branch deletion in `remove`, `{ executable: "rmdir", argsPrefix: [] }` for fallback empty seat directory cleanup when no `files` grant is present, and `{ executable: "test", argsPrefix: ["-e"] }` and `{ executable: "mv", argsPrefix: ["--"] }` for moving a leftover directory aside to a free name in `prepare`. Spread it into `roster.grants[<namespace>].process` for the namespace of the piece that calls the helper. See [Git workspace](../learn/06-std-patterns.md#git-workspace) and [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
 
 ### `GIT_WORKSPACE_LOCK_REF`
 ```ts
@@ -131,3 +136,9 @@ Absolute `repos` and `workspaces` root directories inside `powers.roots` passed 
 import type { PreparedWorkspace } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<PreparedWorkspace, { readonly dir: string; readonly repos: readonly { readonly id: string; readonly dir: string; readonly branch: string }[]; readonly notes: readonly string[] }> = true;
 ```
 Return shape of `prepare`, giving the seat directory (`<workspaces>/<seat>`), each prepared repo's `id`, `dir`, and `branch`, and `notes`, one sentence per repair ([prepare](#prepare)). See [Git workspace](../learn/06-std-patterns.md#git-workspace).
+
+### `sharedCargoTargetConfig`
+```ts
+import { sharedCargoTargetConfig } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof sharedCargoTargetConfig, (targetDir: string) => Readonly<Record<string, string>>> = true;
+```
+Returns a `sharedFiles` entry `{ ".cargo/config.toml": "[build]\ntarget-dir = ...\n" }` with `targetDir` TOML-escaped so every seat worktree under `workspaces` shares one Cargo target directory; throws [`GitWorkspaceError`](#gitworkspaceerror) (`INVALID_SEGMENT`) on an empty `targetDir`. Pass its result to [`gitWorkspace`](#gitworkspace)'s `prepare({ ..., sharedFiles })`. See [Git workspace](../learn/06-std-patterns.md#git-workspace).
