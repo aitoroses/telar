@@ -647,7 +647,7 @@ type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 
 export const check: Eq<WorldProcessRequest, { readonly executable: string; readonly args?: readonly string[]; readonly stdin?: string; readonly env?: Readonly<Record<string, string>>; readonly cwd?: string; readonly timeoutMs?: number }> = true;
 ```
 
-Request passed to [`WorldPowers`](#worldpowers)`.process`, naming `executable` plus optional `args`, `stdin`, `env`, `cwd`, and `timeoutMs` (positive finite integer milliseconds clamped to the 10 s call timeout; `0`, negative, non-integer, and non-finite values are rejected with `RUNNER_ERROR`). See [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
+Request passed to [`WorldPowers`](#worldpowers)`.process`, naming `executable` plus optional `args`, `stdin`, `env`, `cwd`, and `timeoutMs` (positive finite integer milliseconds clamped to the remaining outer call deadline—[`seating.wakeTimeoutMs`](runners.md#seating) / [`seating.pollTimeoutMs`](runners.md#seating) for runner calls, or 10 s for other points; `0`, negative, non-integer, and non-finite values are rejected with `RUNNER_ERROR`). See [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants).
 
 ### `WorldProcessResult`
 

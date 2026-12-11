@@ -322,10 +322,15 @@ describe("defineRunner", () => {
     });
     expect(
       mergeSeating<readonly [typeof fake, typeof claudeCodeRunner]>(
-        { onStuckRole: "worker" },
-        { onStuckRole: "chief" },
+        { onStuckRole: "worker", wakeTimeoutMs: 45_000, pollTimeoutMs: 20_000 },
+        { onStuckRole: "chief", wakeTimeoutMs: 90_000 },
       ),
-    ).toEqual({ onStuckRole: "chief", roles: {} });
+    ).toEqual({
+      onStuckRole: "chief",
+      wakeTimeoutMs: 90_000,
+      pollTimeoutMs: 20_000,
+      roles: {},
+    });
 
     const negativeCases = (): void => {
       acme.config({

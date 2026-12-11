@@ -21,7 +21,7 @@
 2026-12-06T10:15:00.123Z RUNNER_ERROR: runner:wake: process_error: process timed out after 10000ms; ran: bb thread show 0.3s, bb thread turns 9.7s (running at deadline)
 ```
 
-A call into the installation (a runner point, source, observer or action) has 10 s. When the call times out, its error ends with `ran:` and every child process the call started through its [process power](../learn/04-world-and-powers.md#powers-and-grants), in order. Each child shows its executable, its first two arguments (each cut to 40 characters) and how long it ran. `(running at deadline)` marks a child that ended after the call's deadline. `ran: nothing` means the call started no child. Other errors keep their text.
+Runner calls use the budgets in [`Seating`](runners.md#seating) ([When the host calls `wake`, `poll`, and `end`](runners.md#when-the-host-calls-wake-poll-and-end)); sources, observers, and actions have 10 s. When a call times out, its error ends with `ran:` and every child process the call started through its [process power](../learn/04-world-and-powers.md#powers-and-grants), in order. Each child shows its executable, its first two arguments (each cut to 40 characters) and how long it ran. `(running at deadline)` marks a child that ended after the call's deadline. `ran: nothing` means the call started no child. Other errors keep their text.
 
 ## Live reload and auto-adoption
 

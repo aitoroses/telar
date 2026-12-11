@@ -73,6 +73,11 @@ impl CallDeadline {
     }
 
     #[must_use]
+    pub fn remaining(&self) -> Duration {
+        remaining_until(self.deadline)
+    }
+
+    #[must_use]
     pub fn timeout_ms(&self) -> u64 {
         timeout_ms(self.timeout)
     }

@@ -39,12 +39,18 @@ export type Seating<Runners extends readonly AnyRunner[] = readonly []> = Runner
   readonly roles?: Readonly<Record<string, RoleSeating<Runners>>> | undefined;
   /** Role notified once when a case becomes stuck; promotes to the person when unset or equal to the stuck role. */
   readonly onStuckRole?: string | undefined;
+  /** Outer call deadline in milliseconds for `runner:wake` and `runner:end` (default 60_000, range 1_000..=300_000). */
+  readonly wakeTimeoutMs?: number | undefined;
+  /** Outer call deadline in milliseconds for `runner:poll` (default 30_000, range 1_000..=300_000). */
+  readonly pollTimeoutMs?: number | undefined;
 };
 
 interface RuntimeSeating {
   readonly runner?: string | undefined;
   readonly options?: unknown;
   readonly onStuckRole?: string | undefined;
+  readonly wakeTimeoutMs?: number | undefined;
+  readonly pollTimeoutMs?: number | undefined;
   readonly roles?:
     | Readonly<
         Record<
@@ -96,10 +102,14 @@ export function mergeSeating(
   }
   const options = mergeOptions(defaults.options, team.options);
   const onStuckRole = team.onStuckRole ?? defaults.onStuckRole;
+  const wakeTimeoutMs = team.wakeTimeoutMs ?? defaults.wakeTimeoutMs;
+  const pollTimeoutMs = team.pollTimeoutMs ?? defaults.pollTimeoutMs;
   return {
     ...defaults,
     ...team,
     ...(onStuckRole !== undefined ? { onStuckRole } : {}),
+    ...(wakeTimeoutMs !== undefined ? { wakeTimeoutMs } : {}),
+    ...(pollTimeoutMs !== undefined ? { pollTimeoutMs } : {}),
     ...(options !== undefined ? { options } : {}),
     roles,
   };
