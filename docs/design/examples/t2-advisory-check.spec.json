@@ -1,0 +1,132 @@
+{
+  "format": "telar.spec/1",
+  "name": "advisory-release",
+  "schemas": {
+    "release-data": {
+      "kind": "struct",
+      "fields": {
+        "version": {
+          "schema": {
+            "kind": "string",
+            "brand": "ReleaseVersion",
+            "nonEmpty": true
+          }
+        }
+      }
+    },
+    "ci-input": {
+      "kind": "struct",
+      "fields": {
+        "version": {
+          "schema": {
+            "kind": "string",
+            "brand": "ReleaseVersion",
+            "nonEmpty": true
+          }
+        }
+      }
+    },
+    "health-input": {
+      "kind": "struct",
+      "fields": {
+        "version": {
+          "schema": {
+            "kind": "string",
+            "brand": "ReleaseVersion",
+            "nonEmpty": true
+          }
+        }
+      }
+    }
+  },
+  "classes": {
+    "spec-change": {
+      "authorizedRoles": [
+        "owner"
+      ],
+      "requires": [],
+      "admitsImpossible": false
+    }
+  },
+  "roles": {
+    "owner": {
+      "view": "all"
+    }
+  },
+  "checks": {
+    "release.ci-green": {
+      "input": "ci-input",
+      "advisory": true
+    },
+    "release.health-ok": {
+      "input": "health-input"
+    }
+  },
+  "actions": {},
+  "messages": {},
+  "root": "release",
+  "protocols": {
+    "release": {
+      "states": [
+        "boarded",
+        "verified",
+        "released"
+      ],
+      "start": "boarded",
+      "final": [
+        "released"
+      ],
+      "data": "release-data",
+      "children": [],
+      "steps": [
+        {
+          "name": "verify-ci",
+          "from": "boarded",
+          "to": "verified",
+          "needs": [
+            {
+              "kind": "check",
+              "check": "release.ci-green",
+              "args": {
+                "version": {
+                  "$field": "version"
+                }
+              }
+            }
+          ],
+          "then": []
+        },
+        {
+          "name": "verify-health",
+          "from": "verified",
+          "to": "released",
+          "needs": [
+            {
+              "kind": "check",
+              "check": "release.health-ok",
+              "args": {
+                "version": {
+                  "$field": "version"
+                }
+              }
+            }
+          ],
+          "then": []
+        }
+      ]
+    }
+  },
+  "roster": {
+    "seating": {
+      "owner": {
+        "provider": "provider-a",
+        "model": "model-v1",
+        "effort": "medium"
+      }
+    },
+    "caps": {
+      "account-a": 0.9
+    },
+    "grants": {}
+  }
+}

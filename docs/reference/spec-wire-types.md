@@ -272,10 +272,10 @@ Observer binding `{ observer, params }` attached to [`CheckDecl`](#checkdecl)`.o
 ```ts
 import type { CheckDecl, CheckObserveDecl } from "telar/spec";
 type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
-export const check: Eq<CheckDecl, { readonly input: string; readonly evaluator?: string; readonly observe?: CheckObserveDecl; readonly guide?: string }> = true;
+export const check: Eq<CheckDecl, { readonly input: string; readonly evaluator?: string; readonly observe?: CheckObserveDecl; readonly advisory?: boolean; readonly guide?: string }> = true;
 ```
 
-Compiled check entry in [`TelarSpecV1`](#telarspecv1)`.checks`, pairing its `input` schema name with an optional `evaluator`, [`CheckObserveDecl`](#checkobservedecl), and `guide` from [`check`](spec-core.md#check). See [Check](../learn/02-protocols-and-needs.md#check) and [Evaluator](../learn/04-world-and-powers.md#evaluator).
+Compiled check entry in [`TelarSpecV1`](#telarspecv1)`.checks`, pairing its `input` schema name with an optional `evaluator`, [`CheckObserveDecl`](#checkobservedecl), `advisory` flag (omitted when false), and `guide` from [`check`](spec-core.md#check). See [Check](../learn/02-protocols-and-needs.md#check) and [Evaluator](../learn/04-world-and-powers.md#evaluator).
 
 ### `ActionDecl`
 

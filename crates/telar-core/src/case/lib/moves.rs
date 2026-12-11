@@ -362,6 +362,7 @@ pub(super) fn apply_move(rec: &mut CaseRecord, (next, proto): (&CasesSpec, &Prot
     rec.effective_bounds = resolve_effective_bounds(proto, &rec.snapshot.data);
     rec.rules.bound_rule = rec.rules.version.bound_rule(proto);
     rec.observations.clear();
+    rec.late_advisory_checks.clear();
     rec.spent_loops.clear();
 }
 

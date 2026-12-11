@@ -11,7 +11,7 @@ pub(super) fn deciding_states(
 ) -> BTreeSet<StateName> {
     let computed = |need: &NeedSpec| {
         matches!(need, NeedSpec::Check { check, .. }
-            if checks.get(check).is_some_and(|decl| matches!(decl.kind, CheckKind::Computed(_))))
+            if checks.get(check).is_some_and(|decl| !decl.advisory && matches!(decl.kind, CheckKind::Computed(_))))
     };
     proto
         .states

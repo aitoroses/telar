@@ -769,7 +769,7 @@ fn inspect_engine(
     let has_waiting_work = cases
         .iter()
         .any(|c| !matches!(c.kind, StatusCaseKind::Idle))
-        || !engine.awaited_checks().is_empty()
+        || engine.awaited_checks().iter().any(|c| !c.advisory())
         || !engine.pending_actions().is_empty()
         || engine.next_deadline().is_some();
     Ok(TrailInspect {
@@ -814,7 +814,7 @@ fn merge_active_gate_notices(
                 && engine
                     .case_awaited_checks(&cid)
                     .iter()
-                    .any(|c| c.check().as_str() == check)
+                    .any(|c| !c.advisory() && c.check().as_str() == check)
             {
                 stranded
                     .entry(cid)
@@ -1072,6 +1072,7 @@ fn build_unobservable_docs(
     engine
         .awaited_checks()
         .iter()
+        .filter(|chk| !chk.advisory())
         .filter_map(|chk| {
             let key = awaited_check_key(chk);
             let rec = unobs.get(&key)?;
@@ -1092,6 +1093,7 @@ fn build_check_error_docs(
     engine
         .awaited_checks()
         .iter()
+        .filter(|chk| !chk.advisory())
         .filter_map(|chk| {
             let key = awaited_check_key(chk);
             let err = errors.get(&key)?;

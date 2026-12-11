@@ -111,6 +111,7 @@ export interface Check<
   readonly input: In;
   readonly evaluator?: string;
   readonly observe?: CheckObserveDecl;
+  readonly advisory?: boolean;
   readonly guide?: string;
   (
     args: ArgsForContract<In>,
@@ -319,6 +320,7 @@ export function check<const Id extends string, InName extends string, F extends 
     readonly input: StructContract<InName, F>;
     readonly evaluator?: EvaluatorId | StdEvaluatorId | undefined;
     readonly observe?: CheckObserveDecl | undefined;
+    readonly advisory?: boolean | undefined;
     readonly guide?: Guide | ((input: FieldHandlesOf<F>) => Guide) | undefined;
   },
 ): Check<Id, StructContract<InName, F>> {
@@ -353,6 +355,7 @@ export function check<const Id extends string, InName extends string, F extends 
       input: def.input,
       ...(def.evaluator !== undefined ? { evaluator: def.evaluator } : {}),
       ...(def.observe !== undefined ? { observe: def.observe } : {}),
+      ...(def.advisory !== undefined ? { advisory: def.advisory } : {}),
       ...(declGuide !== undefined ? { guide: declGuide } : {}),
     }),
   );

@@ -20,14 +20,14 @@ use super::table_apply::{
 };
 use super::{
     ActiveWait, AnswerEvidence, AwaitedCheck, BatchAnswer, CasePhase, CaseSnapshot, CaseTable,
-    ExactCheckArgs, PendingAction, ReplayError, Seams, StepMove, WorldReducer,
+    ExactCheckArgs, LateAdvisory, PendingAction, ReplayError, Seams, StepMove, WorldReducer,
 };
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, CheckId, DataMap, FactId, StepName, ValidatorRegistry,
 };
 use crate::seat::{Principal, SeatId, SeatLabels, SeatRecord};
 use crate::trail::{
-    CheckMethod, Entry, Fact, MessageOrigin, StoredEntry, StoredRulesArtifact, StoredSpecArtifact,
+    Entry, Fact, MessageOrigin, StoredEntry, StoredRulesArtifact, StoredSpecArtifact,
 };
 use crate::world::{SendOrigin, TimestampMs};
 use std::collections::{BTreeMap, BTreeSet};
@@ -291,15 +291,18 @@ fn apply_spec_fact(
         method,
         ..
     } = f
-        && !matches!(method, CheckMethod::Computed { .. })
+        && !method.is_computed()
     {
         let sp = spec_for(red, e.spec_version())?;
         if let Some(rec) = red.table.cases.get_mut(case_id)
             && let Ok(proto) = proto_for(&sp, &rec.snapshot.protocol)
             && case_listens_for_check(proto, rec, check, args)
         {
-            rec.observations
-                .insert((check.clone(), ExactCheckArgs(args.clone())), *ok);
+            let key = (check.clone(), ExactCheckArgs(args.clone()));
+            rec.observations.insert(key.clone(), *ok);
+            if let Some(slot) = rec.late_advisory_checks.get_mut(&key) {
+                *slot = LateAdvisory::Observed;
+            }
         }
     } else {
         apply_msg_fact(red, e, vals)?;
@@ -485,7 +488,7 @@ fn apply_step(red: &mut WorldReducer, e: &Entry) -> Result<(), ReplayError> {
         .ok_or(ReplayError::InvalidSequence)?
         .as_u64()
         .saturating_sub(1);
-    record_state_entry(&mut red.table, case_id, (proto, st, &mv), e.at())?;
+    record_state_entry(&mut red.table, case_id, (&sp, proto, st, &mv), e.at())?;
     red.table.batch_answers.remove(case_id);
     Ok(())
 }

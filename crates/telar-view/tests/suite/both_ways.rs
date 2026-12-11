@@ -3582,6 +3582,7 @@ mod tests {
                 id: Some(String::from("#491")),
                 url: Some(String::from("https://github.com/aitoroses/telar/pull/491")),
                 result: Some(String::from("ok")),
+                advisory: false,
             },
             Link {
                 check: String::from("ci.run"),
@@ -3589,6 +3590,7 @@ mod tests {
                 id: None,
                 url: Some(String::from("https://example.com/runs/7")),
                 result: None,
+                advisory: false,
             },
             Link {
                 check: String::from("local"),
@@ -3596,6 +3598,7 @@ mod tests {
                 id: Some(String::from("n-1")),
                 url: Some(String::from("file:///tmp/not-http")),
                 result: None,
+                advisory: false,
             },
         ]
     }
@@ -4642,5 +4645,188 @@ mod tests {
             .text = String::from("10m");
         let err = both_ways(&doc, &rendered, now).unwrap_err();
         assert!(err.starts_with("(a) /time/2/durationMs"), "{err}");
+    }
+
+    mod advisory_view {
+        use super::{
+            Layout, StoryMode, Toggle, both_ways, both_ways_story, case, inputs, lines, render,
+            story,
+        };
+        use serde_json::json;
+        use std::collections::BTreeMap;
+        use telar_core::case::{CheckOutcome, DebtSubject, Engine, replay_from_store_with};
+        use telar_core::protocol::{
+            CaseId, CheckId, DataMap, EvaluatorId, ExactJson, InstallationSpec, NonEmptyString,
+            ProtocolName, RoleName, ValidatorRegistry,
+        };
+        use telar_core::seat::{SeatId, SeatKey};
+        use telar_core::trail::{Evidence, EvidenceRef, MemoryTrailStore};
+        use telar_core::world::{
+            CheckEvaluator, Evaluation, EvaluatorError, ManualClock, TimestampMs,
+        };
+
+        #[derive(Debug)]
+        struct FixedFalseEval;
+
+        impl CheckEvaluator for FixedFalseEval {
+            fn evaluate(
+                &mut self,
+                _: &EvaluatorId,
+                _: &DataMap,
+            ) -> Result<Evaluation, EvaluatorError> {
+                Ok(Evaluation::fail(None))
+            }
+        }
+
+        fn advisory_view_spec() -> InstallationSpec {
+            let req = json!({"schema": {"kind": "string", "nonEmpty": true}});
+            let spec = json!({
+                "format": "telar.spec/1",
+                "name": "advisory-view",
+                "schemas": {
+                    "empty": {"kind": "struct", "fields": {}},
+                    "case-data": {"kind": "struct", "fields": {"version": req}},
+                    "ver-args": {"kind": "struct", "fields": {"version": req}}
+                },
+                "classes": {},
+                "roles": {"lead": {"view": "all"}},
+                "checks": {
+                    "ci.green": {"input": "ver-args", "advisory": true},
+                    "cmp.eq": {"input": "ver-args", "evaluator": "telar.std/eq/1", "advisory": true}
+                },
+                "actions": {},
+                "messages": {},
+                "root": "work",
+                "protocols": {
+                    "work": {
+                        "states": ["open", "done"],
+                        "start": "open",
+                        "final": ["done"],
+                        "data": "case-data",
+                        "children": [],
+                        "steps": [{
+                            "name": "finish",
+                            "from": "open",
+                            "to": "done",
+                            "needs": [
+                                {"kind": "answer", "roles": ["lead"], "shape": "empty"},
+                                {"kind": "check", "check": "ci.green", "args": {"version": {"$field": "version"}}},
+                                {"kind": "check", "check": "cmp.eq", "args": {"version": {"$field": "version"}}}
+                            ],
+                            "then": []
+                        }]
+                    }
+                },
+                "roster": {"seating": {}, "bindings": {"lead": {"by": "all"}}, "caps": {}, "grants": {}}
+            });
+            InstallationSpec::from_json(&spec.to_string()).unwrap()
+        }
+
+        type AdvEng = Engine<MemoryTrailStore, ManualClock>;
+
+        fn open_failed_advisory_case() -> (AdvEng, CaseId, SeatId) {
+            let mut eng = Engine::new(
+                advisory_view_spec(),
+                MemoryTrailStore::new(),
+                ManualClock::new(TimestampMs::new(1_000)),
+                ValidatorRegistry::new(),
+                (Box::new(FixedFalseEval), None),
+            )
+            .unwrap();
+            let seat = eng
+                .bind_seat(RoleName::new("lead").unwrap(), SeatKey::All)
+                .unwrap()
+                .seat_id;
+            let data = DataMap::from([(
+                String::from("version"),
+                ExactJson::String(String::from("1.0")),
+            )]);
+            let cid = eng
+                .open_case(&ProtocolName::new("work").unwrap(), data.clone())
+                .unwrap()
+                .case_id;
+            let ci = CheckId::new("ci.green").unwrap();
+            let ev = Evidence {
+                refs: vec![EvidenceRef {
+                    kind: NonEmptyString::new("ci").unwrap(),
+                    id: Some(NonEmptyString::new("run-7").unwrap()),
+                    url: Some(NonEmptyString::new("https://example.com/runs/7").unwrap()),
+                }],
+                status: None,
+                duration_ms: None,
+                at: None,
+                readings: BTreeMap::new(),
+            };
+            eng.observe_check_with_evidence(&ci, &data, CheckOutcome::Failed, Some(&ev))
+                .unwrap();
+            (eng, cid, seat)
+        }
+
+        #[test]
+        fn advisory_checks_mark_next_steps_and_links() {
+            let now = TimestampMs::new(5_000);
+            let (eng, cid, _) = open_failed_advisory_case();
+            let replayed =
+                replay_from_store_with(eng.store(), &ValidatorRegistry::new(), &mut FixedFalseEval)
+                    .unwrap();
+            let doc = case(&inputs(&replayed, cid.as_str(), now));
+            let rendered = lines(&doc, now);
+            both_ways(&doc, &rendered, now).unwrap();
+            let text = render::plain(&rendered);
+            assert!(doc.next_steps[0].needs[1].advisory);
+            assert_eq!(doc.next_steps[0].needs[1].status, "failed");
+            assert!(doc.next_steps[0].needs[2].advisory);
+            assert!(doc.links[0].advisory);
+            assert!(
+                text.contains("needs check ci.green ok failed [advisory]"),
+                "{text}"
+            );
+            assert!(text.contains("ci.green fail [advisory]"), "{text}");
+        }
+
+        #[test]
+        fn advisory_checks_preserve_failed_computed_and_mark_story() {
+            let now = TimestampMs::new(5_000);
+            let (mut eng, cid, seat) = open_failed_advisory_case();
+            let admitted = eng
+                .admit_answer(&cid, &seat, DebtSubject::State, &DataMap::new())
+                .unwrap();
+            eng.submit_answer(&seat, admitted).unwrap();
+            let closed =
+                replay_from_store_with(eng.store(), &ValidatorRegistry::new(), &mut FixedFalseEval)
+                    .unwrap();
+            let closed_inp = inputs(&closed, cid.as_str(), now);
+            let lay = Layout {
+                width: Some(120),
+                color: Toggle::Off,
+                links: Toggle::Off,
+                now,
+            };
+            let folded = story(&closed_inp, StoryMode::Folded);
+            let folded_lines = render::story(&folded, &lay).unwrap();
+            both_ways_story(&folded, &folded_lines, now).unwrap();
+            let folded_text = render::plain(&folded_lines);
+            assert!(
+                folded_text.contains("ci.green failed (advisory)"),
+                "{folded_text}"
+            );
+            assert!(
+                folded_text.contains("[cmp.eq failed (advisory)]"),
+                "{folded_text}"
+            );
+
+            let full = story(&closed_inp, StoryMode::All);
+            let full_lines = render::story(&full, &lay).unwrap();
+            both_ways_story(&full, &full_lines, now).unwrap();
+            let full_text = render::plain(&full_lines);
+            assert!(
+                full_text.contains("ci.green failed (advisory)"),
+                "{full_text}"
+            );
+            assert!(
+                full_text.contains("cmp.eq failed (advisory)"),
+                "{full_text}"
+            );
+        }
     }
 }

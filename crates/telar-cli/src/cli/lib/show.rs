@@ -538,7 +538,11 @@ fn enrich_unobservable_notice<T: StrandedSource>(
             && is_self_or_descendant(&snaps, s.id(), cid)
             && (s.id() == cid || text.contains(s.id().as_str()))
     }) {
-        for item in engine.case_awaited_checks(snap.id()) {
+        for item in engine
+            .case_awaited_checks(snap.id())
+            .into_iter()
+            .filter(|c| !c.advisory())
+        {
             let Some(rec) = unobs.get(&awaited_check_key(&item)) else {
                 continue;
             };
@@ -861,7 +865,11 @@ pub(super) fn stuck_cases_with_detail<T: StrandedSource>(
     faults: &GateFaultMap,
     detail: StuckDetail,
 ) -> Vec<StuckCase> {
-    let fault = |c: &AwaitedCheck| faults.get(&awaited_check_key(c));
+    let fault = |c: &AwaitedCheck| {
+        (!c.advisory())
+            .then(|| faults.get(&awaited_check_key(c)))
+            .flatten()
+    };
     let stuck = stranded_cases(engine, |c| fault(c).is_some()).into_iter();
     stuck
         .map(|(case, spent)| {
@@ -932,6 +940,9 @@ pub(super) fn waiting_check_note<T: StrandedSource>(
     }
     let mut reasons = Vec::new();
     for item in engine.case_awaited_checks(cid) {
+        if item.advisory() {
+            continue;
+        }
         if let Some(rec) = waiting.get(&awaited_check_key(&item)) {
             let why = rec.why.trim();
             if !why.is_empty() && !reasons.iter().any(|r| r == why) {
@@ -951,7 +962,11 @@ pub(super) fn transient_retry_note<T: StrandedSource>(
         return None;
     }
     let mut codes = Vec::new();
-    for item in engine.case_awaited_checks(cid) {
+    for item in engine
+        .case_awaited_checks(cid)
+        .into_iter()
+        .filter(|c| !c.advisory())
+    {
         if let Some(rec) = transient.get(&awaited_check_key(&item)) {
             let code = safe_fault_code(&rec.code);
             if !codes.contains(&code) {

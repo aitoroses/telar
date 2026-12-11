@@ -212,6 +212,8 @@ struct RawCheckDecl {
     evaluator: Option<EvaluatorId>,
     #[serde(rename = "observe")]
     _observe: Option<IgnoredAny>,
+    #[serde(default)]
+    advisory: bool,
     guide: Option<String>,
 }
 
@@ -656,6 +658,7 @@ fn convert_check(
         input_schema: raw.input,
         kind: CheckKind::from_evaluator(raw.evaluator),
         observe,
+        advisory: raw.advisory,
         guide: raw.guide.map(GuideTemplate::unparsed),
     })
 }

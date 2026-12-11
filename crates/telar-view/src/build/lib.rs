@@ -12,12 +12,12 @@ use telar_core::case::{
     UnreadCaseMessage,
 };
 use telar_core::protocol::{
-    CaseId, CasesHash, CasesSpec, DataMap, ExactJson, FactId, GuideTemplate, render_guide_str,
+    CaseId, CasesHash, CasesSpec, CheckId, DataMap, ExactJson, FactId, GuideTemplate,
+    render_guide_str,
 };
 use telar_core::seat::{SeatId, SeatKey, SeatRecord};
 use telar_core::trail::{
-    BatchId, CheckMethod, Entry, Fact, MessageOrigin, OpenOrigin, ReadingsScope, WaitTarget, Work,
-    WorkEvidence,
+    BatchId, Entry, Fact, MessageOrigin, OpenOrigin, ReadingsScope, WaitTarget, Work, WorkEvidence,
 };
 use telar_core::world::TimestampMs;
 
@@ -78,6 +78,7 @@ pub fn case_age(input: CaseAgeInput) -> CaseAge {
 pub struct CaseInputs {
     pub case: CaseSnapshot,
     pub spec: Option<CasesSpec>,
+    pub advisory_checks: BTreeSet<(CasesHash, CheckId)>,
     pub status: Option<CaseStatusDoc>,
     pub sections: Vec<ViewDoc>,
     pub waiting: Vec<Owed>,
@@ -186,16 +187,18 @@ pub fn case_inputs_scoped(
         })
         .map(|child| (child.clone(), first_actionable_role(world, child.id())))
         .collect();
-    let entries = (world.entries().iter())
+    let entries: Vec<Entry> = (world.entries().iter())
         .filter(|entry| entry.fact().case_id() == Some(id))
         .cloned()
         .collect();
     let trail = world.entries().to_vec();
     let spec = world.spec(case.spec_version()).cloned();
+    let advisory_checks = collect_advisory_checks(world, &entries, case.spec_version());
     let status = default_case_status(world, id, visible);
     Some(CaseInputs {
         case,
         spec,
+        advisory_checks,
         status,
         sections: Vec::new(),
         waiting,
@@ -353,7 +356,7 @@ pub fn case_with_data(inputs: &CaseInputs, mode: DataMode) -> CaseDoc {
         cost: cost_map(&inputs.trail, &inputs.seats)
             .remove(snap.id())
             .unwrap_or_else(empty_cost),
-        links: links(&inputs.entries),
+        links: links(inputs),
         repeated: repeated(&inputs.entries),
         children: children(inputs),
         spec: spec(inputs),
@@ -381,6 +384,7 @@ fn next_steps(steps: &[NextStep]) -> Vec<NextStepDoc> {
                     kind: n.kind.to_owned(),
                     detail: n.detail.clone(),
                     status: n.status.as_str().to_owned(),
+                    advisory: n.advisory,
                 })
                 .collect(),
         })
@@ -639,13 +643,14 @@ pub fn story(inputs: &CaseInputs, mode: StoryMode) -> StoryDoc {
                 && entry_visible_to_viewer(entry, inputs, &msgs)
         })
         .collect();
+    let advisory_ctx = (&inputs.advisory_checks, inputs.spec.as_ref());
     if mode == StoryMode::All {
         let events = case_entries
             .into_iter()
             .map(|e| StoryEvent {
                 batch: e.batch_id().as_str().to_owned(),
                 at: iso(e.at()),
-                summary: single_fact_summary(e.fact()),
+                summary: single_fact_summary(e, advisory_ctx),
                 guards: Vec::new(),
             })
             .collect();
@@ -657,7 +662,7 @@ pub fn story(inputs: &CaseInputs, mode: StoryMode) -> StoryDoc {
             events,
         };
     }
-    fold_story(id, &case_entries)
+    fold_story(id, &case_entries, advisory_ctx)
 }
 
 fn viewer_messages<'a>(trail: &'a [Entry], viewer: Option<&SeatId>) -> BTreeSet<&'a FactId> {
@@ -767,7 +772,40 @@ fn entry_belongs_to_case(entry: &Entry, id: &CaseId, seats: &BTreeMap<SeatId, Se
     )
 }
 
-fn fold_story(id: &CaseId, entries: &[&Entry]) -> StoryDoc {
+type AdvisoryCtx<'a> = (&'a BTreeSet<(CasesHash, CheckId)>, Option<&'a CasesSpec>);
+
+fn collect_advisory_checks(
+    world: &ReplayedWorld,
+    entries: &[Entry],
+    current: &CasesHash,
+) -> BTreeSet<(CasesHash, CheckId)> {
+    let mut versions: BTreeSet<&CasesHash> = entries.iter().map(Entry::spec_version).collect();
+    versions.insert(current);
+    versions
+        .into_iter()
+        .filter_map(|ver| world.spec(ver).map(|spec| (ver, spec)))
+        .flat_map(|(ver, spec)| {
+            spec.checks()
+                .iter()
+                .filter(|(_, decl)| decl.advisory)
+                .map(move |(cid, _)| (ver.clone(), cid.clone()))
+        })
+        .collect()
+}
+
+fn is_advisory_check(
+    spec_version: &CasesHash,
+    check: &CheckId,
+    (advisory, spec): AdvisoryCtx<'_>,
+) -> bool {
+    advisory.contains(&(spec_version.clone(), check.clone()))
+        || spec
+            .filter(|s| s.cases_hash() == spec_version)
+            .and_then(|s| s.checks().get(check))
+            .is_some_and(|decl| decl.advisory)
+}
+
+fn fold_story(id: &CaseId, entries: &[&Entry], advisory: AdvisoryCtx<'_>) -> StoryDoc {
     let mut events = Vec::new();
     let mut hidden_seat_updates = 0_usize;
     for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
@@ -779,7 +817,7 @@ fn fold_story(id: &CaseId, entries: &[&Entry]) -> StoryDoc {
             continue;
         }
         if let Some(first) = batch.first() {
-            let (summary, guards) = summarize_batch(batch);
+            let (summary, guards) = summarize_batch(batch, advisory);
             events.push(StoryEvent {
                 batch: first.batch_id().as_str().to_owned(),
                 at: iso(first.at()),
@@ -797,7 +835,7 @@ fn fold_story(id: &CaseId, entries: &[&Entry]) -> StoryDoc {
     }
 }
 
-fn summarize_batch(batch: &[&Entry]) -> (String, Vec<String>) {
+fn summarize_batch(batch: &[&Entry], advisory: AdvisoryCtx<'_>) -> (String, Vec<String>) {
     let (mut parts, mut steps, mut guards, mut ended, mut fields) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for entry in batch {
@@ -813,22 +851,13 @@ fn summarize_batch(batch: &[&Entry]) -> (String, Vec<String>) {
             ended.push(format!("{child_case_id} {}", outcome.as_str()));
         } else if let Fact::StepTaken { to, .. } = fact {
             steps.push(to.as_str());
-        } else if let Fact::CheckObserved {
-            check,
-            ok,
-            hint,
-            method: CheckMethod::Computed { .. },
-            ..
-        } = fact
-        {
-            if *ok {
-                guards.push(hint.clone().unwrap_or_else(|| format!("{check} ok")));
-            }
+        } else if matches!(fact, Fact::CheckObserved { method, .. } if method.is_computed()) {
+            guards.extend(computed_guard_label(entry, advisory));
         } else if matches!(fact, Fact::SeatBound { .. } | Fact::SeatClosed { .. })
             || matches!(fact, Fact::CaseClosed { state, .. } if steps.last() == Some(&state.as_str()))
         {
         } else {
-            parts.push(single_fact_summary(fact));
+            parts.push(single_fact_summary(entry, advisory));
         }
     }
     if !ended.is_empty() {
@@ -848,10 +877,32 @@ fn summarize_batch(batch: &[&Entry]) -> (String, Vec<String>) {
     (line, guards)
 }
 
-fn single_fact_summary(fact: &Fact) -> String {
-    if let Some(s) = core_fact_summary(fact) {
+fn computed_guard_label(entry: &Entry, advisory: AdvisoryCtx<'_>) -> Option<String> {
+    let Fact::CheckObserved {
+        check, ok, hint, ..
+    } = entry.fact()
+    else {
+        return None;
+    };
+    let adv = is_advisory_check(entry.spec_version(), check, advisory);
+    if !*ok && !adv {
+        return None;
+    }
+    let mut label = hint.as_deref().map_or_else(
+        || format!("{check} {}", if *ok { "ok" } else { "failed" }),
+        ToOwned::to_owned,
+    );
+    if adv {
+        label.push_str(" (advisory)");
+    }
+    Some(label)
+}
+
+fn single_fact_summary(entry: &Entry, advisory: AdvisoryCtx<'_>) -> String {
+    if let Some(s) = core_fact_summary(entry, advisory) {
         return s;
     }
+    let fact = entry.fact();
     if let Fact::CaseDataRecorded { field, .. } = fact {
         return format!("set {field}");
     }
@@ -921,7 +972,8 @@ fn wait_withdraw_summary(fact: &Fact) -> Option<String> {
     None
 }
 
-fn core_fact_summary(fact: &Fact) -> Option<String> {
+fn core_fact_summary(entry: &Entry, advisory: AdvisoryCtx<'_>) -> Option<String> {
+    let fact = entry.fact();
     if let Fact::CaseOpened {
         protocol,
         parent,
@@ -962,7 +1014,7 @@ fn core_fact_summary(fact: &Fact) -> Option<String> {
         ));
     }
     if let Fact::CheckObserved { check, ok, .. } = fact {
-        return Some(format!("{check} {}", if *ok { "ok" } else { "failed" }));
+        return Some(check_observed_summary(entry, (check, *ok), advisory));
     }
     if let Fact::StepTaken { step, from, to, .. } = fact {
         return Some(format!("step {step}: {from} → {to}"));
@@ -971,6 +1023,20 @@ fn core_fact_summary(fact: &Fact) -> Option<String> {
         return Some(format!("closed {state}"));
     }
     None
+}
+
+fn check_observed_summary(
+    entry: &Entry,
+    (check, ok): (&CheckId, bool),
+    advisory: AdvisoryCtx<'_>,
+) -> String {
+    let verdict = if ok { "ok" } else { "failed" };
+    let suffix = if is_advisory_check(entry.spec_version(), check, advisory) {
+        " (advisory)"
+    } else {
+        ""
+    };
+    format!("{check} {verdict}{suffix}")
 }
 
 fn first_decision(payload: &BTreeMap<String, ExactJson>) -> Option<&str> {
@@ -1111,9 +1177,10 @@ fn waiting(inputs: &CaseInputs, since: &str) -> Vec<Waiting> {
     out
 }
 
-fn links(entries: &[Entry]) -> Vec<Link> {
+fn links(inputs: &CaseInputs) -> Vec<Link> {
+    let advisory = (&inputs.advisory_checks, inputs.spec.as_ref());
     let mut latest = BTreeMap::new();
-    for entry in entries {
+    for entry in &inputs.entries {
         if let Fact::CheckObserved {
             check,
             ok,
@@ -1123,17 +1190,19 @@ fn links(entries: &[Entry]) -> Vec<Link> {
         {
             let refs = evidence.as_ref().map_or_default(|e| e.refs.clone());
             let result = if *ok { "ok" } else { "fail" };
-            latest.insert(check.as_str().to_owned(), (result, refs));
+            let adv = is_advisory_check(entry.spec_version(), check, advisory);
+            latest.insert(check.as_str().to_owned(), (result, adv, refs));
         }
     }
     (latest.into_iter())
-        .flat_map(|(check, (result, refs))| {
+        .flat_map(|(check, (result, adv, refs))| {
             refs.into_iter().map(move |r| Link {
                 check: check.clone(),
                 kind: r.kind.as_str().to_owned(),
                 id: r.id.map(|id| id.as_str().to_owned()),
                 url: r.url.map(|url| url.as_str().to_owned()),
                 result: Some(result.to_owned()),
+                advisory: adv,
             })
         })
         .collect()

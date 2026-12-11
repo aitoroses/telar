@@ -254,7 +254,7 @@ Definition object passed to [`bound`](spec-core.md#bound), setting the default p
 
 ```ts
 import type { ArgsForContract, Check, CheckNeedNode, CheckObserveDecl, FieldHandlesOf, Guide, StructContract, TypeDef } from "telar/spec";
-type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type In = StructContract<"c", { readonly a: TypeDef<string> }>; export const check: Eq<Check<"chk", In>, { readonly kind: "check"; readonly id: "chk"; readonly input: In; readonly evaluator?: string; readonly observe?: CheckObserveDecl; readonly guide?: string; (args: ArgsForContract<In>, opts?: { readonly guide?: Guide | ((input: FieldHandlesOf<{ readonly a: TypeDef<string> }>) => Guide) | undefined }): CheckNeedNode }> = true;
+type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type In = StructContract<"c", { readonly a: TypeDef<string> }>; export const check: Eq<Check<"chk", In>, { readonly kind: "check"; readonly id: "chk"; readonly input: In; readonly evaluator?: string; readonly observe?: CheckObserveDecl; readonly advisory?: boolean; readonly guide?: string; (args: ArgsForContract<In>, opts?: { readonly guide?: Guide | ((input: FieldHandlesOf<{ readonly a: TypeDef<string> }>) => Guide) | undefined }): CheckNeedNode }> = true;
 ```
 
 Frozen callable check handle returned by [`check`](spec-core.md#check); invoking it with typed [`ArgsForContract`](#argsforcontract) arguments produces a [`CheckNeedNode`](#checkneednode). See [Check](../learn/02-protocols-and-needs.md#check).

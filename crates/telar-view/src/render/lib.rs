@@ -612,6 +612,9 @@ fn links(w: &mut Writer<'_>) {
         if let Some(res_idx) = latest_link_result_index(w, &indices) {
             spans.push(w.value(&format!("/links/{res_idx}/result"), Style::State));
         }
+        if w.doc.pointer(&format!("/links/{primary}/advisory")) == Some(&Value::Bool(true)) {
+            spans.push(Span::label("[advisory]"));
+        }
         if indices.len() > 1 {
             spans.extend([
                 Span::label("("),
@@ -842,6 +845,11 @@ fn next_steps(w: &mut Writer<'_>) {
                 w.value(&format!("/nextSteps/{i}/needs/{j}/detail"), Style::Plain),
                 w.value(&format!("/nextSteps/{i}/needs/{j}/status"), Style::Dim),
             ]);
+            if w.doc.pointer(&format!("/nextSteps/{i}/needs/{j}/advisory"))
+                == Some(&Value::Bool(true))
+            {
+                spans.push(Span::label("[advisory]"));
+            }
         }
         w.row("next steps", spans);
     }

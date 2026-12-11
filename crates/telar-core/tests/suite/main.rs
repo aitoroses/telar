@@ -1,3 +1,4 @@
+mod advisory_checks;
 mod blind_seats;
 mod cancel_children;
 mod case_arg_value;

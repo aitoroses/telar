@@ -1711,9 +1711,15 @@ fn active_gate_notices(
     if faults.is_empty() {
         return out;
     }
-    let stuck = stranded_cases(engine, |c| faults.contains_key(&awaited_check_key(c)));
+    let stuck = stranded_cases(engine, |c| {
+        !c.advisory() && faults.contains_key(&awaited_check_key(c))
+    });
     for (case, _) in stuck {
-        for item in engine.case_awaited_checks(case.id()) {
+        for item in engine
+            .case_awaited_checks(case.id())
+            .into_iter()
+            .filter(|c| !c.advisory())
+        {
             let Some(fault) = faults.get(&awaited_check_key(&item)) else {
                 continue;
             };

@@ -39,11 +39,13 @@ impl CaseDoc {
         "/status/kind",
         "/status/roles/*",
         "/nextSteps/*/blockedByBound",
+        "/nextSteps/*/needs/*/advisory",
         "/cost/known",
         "/cost/turns",
         "/cost/unknownTurns",
         "/cost/sharedTurns",
         "/links/*/kind",
+        "/links/*/advisory",
         "/time/*/from",
         "/time/*/current",
         "/spec/moves/*/from",
@@ -66,6 +68,7 @@ impl CaseDoc {
         "stuck",
         "stuck on",
         "[gate broken]",
+        "[advisory]",
         "thread",
         "last reply",
         "idle",
@@ -129,6 +132,8 @@ pub struct NextNeedDoc {
     pub kind: String,
     pub detail: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub advisory: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -195,6 +200,8 @@ pub struct Link {
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub advisory: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

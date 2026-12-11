@@ -431,23 +431,29 @@ fn observe_awaited_checks(
         let key = awaited_check_key(&item);
         match observers.observe(&item) {
             Ok(answer) => {
-                if let Some(why) = answer.unobservable.clone() {
+                if let Some(why) = answer.unobservable.clone()
+                    && !item.advisory()
+                {
                     let since = previous.get(&key).map_or(now, |p| p.since);
                     unobservable.insert(key, Unobservable { why, since });
-                } else if let Some(why) = answer.waiting.clone() {
+                } else if let Some(why) = answer.waiting.clone()
+                    && !item.advisory()
+                {
                     let since = previous_waiting.get(&key).map_or(now, |p| p.since);
                     waiting.insert(key, WaitingCheck { why, since });
                 }
-                write_observed(opened, &item, &answer)?;
+                write_observed(opened, &item, &answer, err)?;
             }
             Err(mut rec) => {
                 let code = super::home::safe_fault_code(&rec.code);
                 code.clone_into(&mut rec.code);
-                rec.consecutive_failures = previous_errors
-                    .get(&key)
-                    .map_or(1, |prev| prev.consecutive_failures.max(1).saturating_add(1));
                 drop(writeln!(err, "{code}: check {} failed", item.check()));
-                errors.insert(key, rec);
+                if !item.advisory() {
+                    rec.consecutive_failures = previous_errors
+                        .get(&key)
+                        .map_or(1, |prev| prev.consecutive_failures.max(1).saturating_add(1));
+                    errors.insert(key, rec);
+                }
             }
         }
     }
@@ -461,23 +467,30 @@ fn write_observed(
     opened: &mut OpenedTrail,
     item: &AwaitedCheck,
     answer: &ObserverAnswer,
+    err: &mut impl Write,
 ) -> Result<(), String> {
     let outcome = match answer.ok {
         Some(true) => CheckOutcome::Passed,
         Some(false) => CheckOutcome::Failed,
         None => return Ok(()),
     };
-    drop(
-        opened
-            .engine
-            .observe_check_with_evidence(
-                item.check(),
-                item.args(),
-                outcome,
-                answer.evidence.as_ref(),
-            )
-            .map_err(|e| engine_err(&e))?,
-    );
+    if let Err(e) = opened.engine.observe_check_with_evidence(
+        item.check(),
+        item.args(),
+        outcome,
+        answer.evidence.as_ref(),
+    ) {
+        let msg = engine_err(&e);
+        if item.advisory() {
+            drop(writeln!(
+                err,
+                "advisory check {} skipped: {msg}",
+                item.check()
+            ));
+            return Ok(());
+        }
+        return Err(msg);
+    }
     Ok(())
 }
 

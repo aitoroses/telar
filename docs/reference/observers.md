@@ -22,6 +22,7 @@ type Readings = Record<string, number>
 - When an observer answers `ok: true | false`, `telar` writes `check-observed` with optional `evidence` (omitted when empty).
 - A scenario can also stand in for any observer: a `world-event` check step may carry `evidence` in the same `Evidence` shape, and `telar test` writes it on the `check-observed` fact. The step takes `hint` or `evidence`, not both.
 - Observer failures are isolated per awaited check: the pass continues for other checks, and the failed check carries `{ check, args, code, message, fix }` in `instances[].checkErrors` of `telar.status/2`.
+- Advisory checks (`advisory: true` on [`check`](spec-core.md#check)) are observed once per state visit until a boolean verdict is recorded, then stop polling even on `ok: false`. Their verdict is recorded on the trail and marked advisory in views, but they never gate the step, never suppress actionable debts, and never write observer errors or `unobservable` replies into `check-errors.json`, `check-unobservable.json`, `GateFault`, or `stuck-notice`. In scenarios, an observer error on an advisory check does not fail the scenario. Promoting an advisory check to gating (`advisory: false` or omitted) changes the spec hash and appears in [`telar case`](cli.md#telar-case) spec history.
 
 ## An installation's observers
 

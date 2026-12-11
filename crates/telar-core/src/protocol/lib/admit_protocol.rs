@@ -211,6 +211,12 @@ fn verify_protocol_steps(
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NeedPos {
+    TopLevel,
+    InsideAny,
+}
+
 fn verify_step_clauses(
     v: &mut Verifier<'_, '_>,
     ctx: &StepCtx<'_>,
@@ -219,7 +225,8 @@ fn verify_step_clauses(
     acc: &mut NeedAcc<'_>,
 ) {
     for (ni, need) in step.needs.iter().enumerate() {
-        verify_need(v, ctx, need, &format!("{spath}.needs[{ni}]"), acc);
+        let npath = format!("{spath}.needs[{ni}]");
+        verify_need(v, ctx, need, (&npath, NeedPos::TopLevel), acc);
     }
     for (ei, eff) in step.then.iter().enumerate() {
         verify_effect(v, ctx, ei, eff, &format!("{spath}.then[{ei}]"));
@@ -452,14 +459,17 @@ fn verify_need(
     v: &mut Verifier<'_, '_>,
     ctx: &StepCtx<'_>,
     need: &NeedSpec,
-    path: &str,
+    (path, pos): (&str, NeedPos),
     acc: &mut NeedAcc<'_>,
 ) {
     match need {
-        NeedSpec::Check { check, args, .. } => verify_check_need(v, ctx, (check, args), path),
+        NeedSpec::Check { check, args, .. } => {
+            verify_check_need(v, ctx, (check, args), (path, pos));
+        }
         NeedSpec::Any { of } => {
             for (i, sub) in of.iter().enumerate() {
-                verify_need(v, ctx, sub, &format!("{path}.of[{i}]"), acc);
+                let sp = format!("{path}.of[{i}]");
+                verify_need(v, ctx, sub, (&sp, NeedPos::InsideAny), acc);
             }
         }
         NeedSpec::Answer {
@@ -558,10 +568,15 @@ fn verify_check_need(
     v: &mut Verifier<'_, '_>,
     ctx: &StepCtx<'_>,
     (check, args): (&CheckId, &ArgMap),
-    path: &str,
+    (path, pos): (&str, NeedPos),
 ) {
-    if !v.cases.checks().contains_key(check) {
-        v.unknown(&format!("{path}.check"), format!("unknown check {check}"));
+    match v.cases.checks().get(check) {
+        None => v.unknown(&format!("{path}.check"), format!("unknown check {check}")),
+        Some(decl) if decl.advisory && pos == NeedPos::InsideAny => v.viol(
+            &format!("{path}.check"),
+            format!("advisory check {check} cannot appear inside any"),
+        ),
+        Some(_) => {}
     }
     for (k, a) in args {
         v.verify_check_arg(ctx, a, &format!("{path}.args.{k}"));
