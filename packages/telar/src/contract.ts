@@ -280,6 +280,7 @@ const UNGRANTED_POWERS: WorldPowers = {
     write: refuseFiles,
     remove: refuseFiles,
     removeDir: refuseFiles,
+    mode: refuseFiles,
   },
   network: (req) => {
     throw new PowerError("GRANT_REFUSED", `network ${req.url} is not granted`);
@@ -783,6 +784,7 @@ function ungrantedPowers(): { readonly powers: WorldPowers; readonly touched: ()
       write: refuseFilesCall,
       remove: refuseFilesCall,
       removeDir: refuseFilesCall,
+      mode: refuseFilesCall,
     },
     network: (): never => {
       touched = true;

@@ -9,6 +9,7 @@ import {
 import { bindView, decodeViewRows, isViewDeclaration } from "./view.js";
 import type { InstanceCaseStatus, Read, ReadSeatsFilter } from "./read.js";
 import type { ShowCase, ShowSeat } from "./show.js";
+import type { FilesGrantMode } from "./types.js";
 
 export interface WorldProcessRequest {
   readonly executable: string;
@@ -61,6 +62,7 @@ export interface WorldFilesPower {
   readonly write: (root: string, path: string, content: string) => void;
   readonly remove: (root: string, path: string) => boolean;
   readonly removeDir: (root: string, path: string) => boolean;
+  readonly mode?: (root: string) => FilesGrantMode | undefined;
 }
 
 export interface FakeFilesInput {
@@ -260,6 +262,12 @@ const HOST_FILES: WorldFilesPower = Object.freeze({
     if (typeof removed === "boolean") return removed;
     throw new PowerError("POWER_ERROR", "host files bridge returned a non-boolean removed");
   },
+  mode(root: string): FilesGrantMode | undefined {
+    const mode = callBridge("__telar_files", FILES_UNGRANTED, { op: "mode", root })["mode"];
+    if (mode === null) return undefined;
+    if (mode === "read" || mode === "read-write") return mode;
+    throw new PowerError("POWER_ERROR", "host files bridge returned an invalid mode");
+  },
 });
 
 function hasControlChar(text: string): boolean {
@@ -340,6 +348,10 @@ export function fakeFiles(input: FakeFilesInput = {}): WorldFilesPower {
         }
       }
       return removed;
+    },
+    mode(root: string): FilesGrantMode | undefined {
+      if (restricted && !store.has(root)) return undefined;
+      return readOnly.has(root) ? "read" : "read-write";
     },
   });
 }

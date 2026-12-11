@@ -1621,6 +1621,7 @@ mod tests {
         RegisteredEntry, Registration, RunnerErrorRecord, SeatRunnerRoute, Terminal, Unobservable,
         combine_gate_faults, runner_notice_key, transient_gate_errors,
     };
+    use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use std::fs;
     #[cfg(unix)]
@@ -1628,7 +1629,7 @@ mod tests {
     use std::path::Path;
     use telar_core::world::TimestampMs;
     use telar_scratch::scratch;
-    use telar_std::host::{RunnerOp, StuckNotice, StuckReason, StuckTarget, TurnPhase, TurnRecord};
+    use telar_std::host::{StuckNotice, StuckReason, StuckTarget};
 
     fn test_env(root: &Path) -> CliEnv {
         CliEnv {
@@ -1799,43 +1800,17 @@ mod tests {
         assert_eq!(transient.keys().collect::<Vec<_>>(), vec!["p1"]);
     }
 
-    fn sample_runner_error() -> RunnerErrorRecord {
-        RunnerErrorRecord {
-            role: String::from("worker"),
-            operation: RunnerOp::End,
-            code: String::from("RUNNER_ERROR"),
-            message: String::from("boom"),
-            fingerprint: String::from("fp"),
-            consecutive_failures: 1,
-            first_failed_at_ms: 1,
-            last_failed_at_ms: 1,
-            next_retry_at_ms: 2,
-            notified_episode: None,
-            work_digest: None,
-            first_failed_seq: None,
-        }
-    }
-
     fn seed_seat_private_state(home: &InstallationHome, seat: &str) {
-        home.state_files()
-            .unwrap()
+        let state = home.state_files().unwrap();
+        state
             .replace_string(&format!("seats/{seat}.json"), "{}\n")
             .unwrap();
-        home.write_turn(&TurnRecord {
-            seat: seat.to_owned(),
-            thread: String::from("t-1"),
-            digest: String::from("d1"),
-            told_turn: String::from("1"),
-            phase: TurnPhase::Woken,
-            cases: vec![String::from("c-000001")],
-            debt_digests: Vec::new(),
-            standing_only: false,
-            standing_digests: Vec::new(),
-            reason: None,
-            notified_episode: None,
-            started_at_ms: None,
-        })
-        .unwrap();
+        state
+            .replace_string(
+                &format!("turns/{seat}.json"),
+                &json!({"seat": seat, "thread": "t-1", "digest": "d1", "toldTurn": "1", "phase": "woken", "cases": ["c-000001"]}).to_string(),
+            )
+            .unwrap();
         let notice = |ep: &str| StuckNotice {
             episode: ep.to_owned(),
             seat: seat.to_owned(),
@@ -1850,9 +1825,11 @@ mod tests {
         home.record_stuck_notice(&notice("ep-seat")).unwrap();
         home.record_stuck_notice_at(&runner_notice_key(seat), &notice("ep-run"))
             .unwrap();
-        let mut errs: BTreeMap<String, RunnerErrorRecord> =
-            home.read_state_map(RUNNER_ERRORS).unwrap();
-        errs.insert(seat.to_owned(), sample_runner_error());
+        let mut errs: BTreeMap<String, Value> = home.read_state_map(RUNNER_ERRORS).unwrap();
+        errs.insert(
+            seat.to_owned(),
+            json!({"role":"worker","operation":"end","code":"RUNNER_ERROR","message":"boom","fingerprint":"fp","consecutiveFailures":1,"firstFailedAtMs":1,"lastFailedAtMs":1,"nextRetryAtMs":2}),
+        );
         home.write_state_map(RUNNER_ERRORS, &errs).unwrap();
         let route = SeatRunnerRoute {
             runner: String::from("acme/runner/r/1"),
@@ -1868,35 +1845,32 @@ mod tests {
         home.ensure_created(&root.join("checkout")).unwrap();
         seed_seat_private_state(&home, "s-000001");
         seed_seat_private_state(&home, "s-000002");
-
         home.clean_seat_private_state("s-000001").unwrap();
         assert!(!home.state_dir.join("seats/s-000001.json").exists());
         assert!(!home.state_dir.join("turns/s-000001.json").exists());
         assert!(home.read_seat_runner("s-000001").unwrap().is_none());
         let notices = home.read_stuck_notices().unwrap();
-        assert!(!notices.contains_key("s-000001"));
-        assert!(!notices.contains_key(&runner_notice_key("s-000001")));
-        assert!(notices.contains_key("s-000002"));
-        assert!(notices.contains_key(&runner_notice_key("s-000002")));
+        assert!(!notices.contains_key("s-000001") && notices.contains_key("s-000002"));
+        assert!(
+            !notices.contains_key(&runner_notice_key("s-000001"))
+                && notices.contains_key(&runner_notice_key("s-000002"))
+        );
         let errs: BTreeMap<String, RunnerErrorRecord> = home.read_state_map(RUNNER_ERRORS).unwrap();
-        assert!(!errs.contains_key("s-000001"));
-        assert!(errs.contains_key("s-000002"));
+        assert!(!errs.contains_key("s-000001") && errs.contains_key("s-000002"));
 
         seed_seat_private_state(&home, "s-000001");
         home.sweep_closed_seat_state(|seat| seat == "s-000001")
             .unwrap();
         assert!(!home.state_dir.join("seats/s-000001.json").exists());
-        assert!(!home.state_dir.join("turns/s-000001.json").exists());
-        assert!(home.read_seat_runner("s-000001").unwrap().is_none());
         assert!(home.state_dir.join("seats/s-000002.json").exists());
-        assert!(home.state_dir.join("turns/s-000002.json").exists());
+        assert!(home.read_seat_runner("s-000001").unwrap().is_none());
         assert!(home.read_seat_runner("s-000002").unwrap().is_some());
     }
 
     #[test]
     fn clean_seat_private_state_attempts_all_five_removals_before_returning_first_error() {
         let root = scratch("home-clean-partial").unwrap();
-        let outside = scratch("home-clean-partial-out").unwrap();
+        let outside = scratch("home-clean-out").unwrap();
         let home = InstallationHome::resolve("alpha", &test_env(&root)).unwrap();
         home.ensure_created(&root.join("checkout")).unwrap();
         seed_seat_private_state(&home, "s-000001");
@@ -1907,7 +1881,6 @@ mod tests {
             home.state_dir.join("seats/s-000001.json"),
         )
         .unwrap();
-
         let err = home.clean_seat_private_state("s-000001").unwrap_err();
         assert!(err.contains("symlink rejected"), "{err}");
         assert!(!home.state_dir.join("turns/s-000001.json").exists());

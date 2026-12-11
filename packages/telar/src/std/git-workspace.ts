@@ -1,5 +1,5 @@
 import { parseIsoUtc } from "../iso.js";
-import type { WorldPowers, WorldProcessResult } from "../powers.js";
+import { PowerError, type WorldPowers, type WorldProcessResult } from "../powers.js";
 import type { ProcessGrantDecl } from "../types.js";
 
 export type GitWorkspaceErrorCode =
@@ -202,12 +202,18 @@ function resolveWorkspaceRoot(powers: WorldPowers, workspaces: string): Resolved
       `workspaces root ${JSON.stringify(workspaces)} is not inside a writable granted root in powers.roots`,
     );
   }
-  const probe =
-    best.relPrefix.length > 0
-      ? `${best.relPrefix}/+telar-workspace-write-check/+`
-      : "+telar-workspace-write-check/+";
-  powers.files.remove(best.rootName, probe);
   return best;
+}
+
+function assertFilesWriteGrant(powers: WorldPowers, rootName: string): void {
+  const mode = powers.files.mode?.(rootName);
+  if (mode === "read-write") return;
+  throw new PowerError(
+    "GRANT_REFUSED",
+    mode === "read"
+      ? `root ${JSON.stringify(rootName)} is granted read-only; grant mode "read-write" in roster.grants`
+      : `root ${JSON.stringify(rootName)} is not granted read-write files access in roster.grants`,
+  );
 }
 
 const seatRel = (ws: ResolvedWorkspaceRoot, seat: Segment) =>
@@ -402,6 +408,8 @@ export function gitWorkspace(powers: WorldPowers, roots: GitWorkspaceRoots): Git
         url: noOption("url", r.url),
         base: noOption("base", r.base),
       }));
+      noOption("branch", branch);
+      assertFilesWriteGrant(powers, ws.rootName);
       const b = branchName("branch", branch);
       const checked = parsed.map((r) => ({ ...r, base: branchName("base", r.base) }));
       const notes: string[] = [];
@@ -417,6 +425,8 @@ export function gitWorkspace(powers: WorldPowers, roots: GitWorkspaceRoots): Git
       const ws = resolveWorkspaceRoot(powers, roots.workspaces);
       const s = segment("seat", seat);
       const ids = repos.map((r) => segment("repo id", r));
+      if (branch !== undefined) noOption("branch", branch);
+      assertFilesWriteGrant(powers, ws.rootName);
       const explicitBranch = branch === undefined ? undefined : branchName("branch", branch);
       const rel = seatRel(ws, s);
       const matchPath = seatMatchPath(ws, s);

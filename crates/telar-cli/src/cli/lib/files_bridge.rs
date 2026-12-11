@@ -36,6 +36,9 @@ enum JsFilesReq {
         root: String,
         path: String,
     },
+    Mode {
+        root: String,
+    },
 }
 
 pub(super) struct GrantedJsFilesBridge {
@@ -76,19 +79,27 @@ impl GrantedJsFilesBridge {
         reply
     }
 
+    fn current_grantee(&self) -> Result<String, Refusal> {
+        self.grantee
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| {
+                cli_refusal(
+                    "GRANT_REFUSED",
+                    "a files call outside a piece operation is not granted",
+                    "Call powers.files only from a piece's operation.",
+                )
+            })
+    }
+
     fn resolve_power(
         &self,
         root_name: &str,
         required: FilesGrantMode,
         access: RootAccess,
     ) -> Result<FilesPower, Refusal> {
-        let Some(grantee) = self.grantee.lock().ok().and_then(|g| g.clone()) else {
-            return Err(cli_refusal(
-                "GRANT_REFUSED",
-                "a files call outside a piece operation is not granted",
-                "Call powers.files only from a piece's operation.",
-            ));
-        };
+        let grantee = self.current_grantee()?;
         let decl = self
             .roster
             .grants_for(&grantee)
@@ -107,6 +118,18 @@ impl GrantedJsFilesBridge {
         }
         .map_err(|err| map_files_err(&err))?;
         files_power_for_dir(&resolved)
+    }
+
+    fn root_mode(&self, root: &str) -> Result<Option<&'static str>, Refusal> {
+        let grantee = self.current_grantee()?;
+        Ok(self
+            .roster
+            .grants_for(&grantee)
+            .and_then(|g| g.files.iter().find(|f| f.root == root))
+            .map(|d| match d.mode {
+                FilesGrantMode::Read => "read",
+                FilesGrantMode::ReadWrite => "read-write",
+            }))
     }
 
     fn execute(&self, req: &JsFilesReq) -> Result<String, Refusal> {
@@ -147,6 +170,9 @@ impl GrantedJsFilesBridge {
                     .remove_dir_all(path)
                     .map_err(|err| map_files_err(&err))?;
                 Ok(json!({ "ok": true, "removed": removed }).to_string())
+            }
+            JsFilesReq::Mode { root } => {
+                Ok(json!({ "ok": true, "mode": self.root_mode(root)? }).to_string())
             }
         }
     }
@@ -448,52 +474,5 @@ mod tests {
         }
         assert!(outside.join("secret.txt").exists());
         assert!(!outside.join("pwn.txt").exists());
-    }
-
-    #[test]
-    fn granted_files_bridge_remove_dir_cleans_trees_and_refuses_root_escapes_and_symlinks() {
-        let (dir, outside, bridge) = make_bridge("files-bridge-rmdir", SAMPLE_GRANTS);
-        bridge.call_as(PieceId::parse("acme/runner/r/1"));
-        let rm = |root: &str, path: &str| {
-            call(&bridge, &json!({"op":"removeDir","root":root,"path":path}))
-        };
-        assert_eq!(
-            rm("workspaces", "absent"),
-            json!({"ok": true, "removed": false})
-        );
-        let ws = dir.join("roots/workspaces");
-        fs::create_dir_all(ws.join("seat-a/deep")).unwrap();
-        fs::write(ws.join("seat-a/deep/f.txt"), "x").unwrap();
-        symlink(&outside, ws.join("seat-a/link-out")).unwrap();
-        symlink(&outside, ws.join("sym-dir")).unwrap();
-        fs::write(ws.join("plain.txt"), "p").unwrap();
-
-        assert_eq!(
-            rm("workspaces", "seat-a"),
-            json!({"ok": true, "removed": true})
-        );
-        assert!(!ws.join("seat-a").exists());
-        assert!(outside.join("secret.txt").exists());
-        assert_eq!(
-            rm("workspaces", "seat-a"),
-            json!({"ok": true, "removed": false})
-        );
-        for (root, path) in [
-            ("workspaces", ""),
-            ("workspaces", "."),
-            ("workspaces", "../out"),
-            ("workspaces", "sym-dir"),
-            ("config", "sub"),
-            ("ro", "sub"),
-            ("other", "sub"),
-        ] {
-            assert_eq!(
-                rm(root, path)["code"],
-                json!("GRANT_REFUSED"),
-                "{root}/{path}"
-            );
-        }
-        assert_eq!(rm("workspaces", "plain.txt")["code"], json!("FILES_ERROR"));
-        assert!(ws.is_dir() && outside.join("secret.txt").exists());
     }
 }

@@ -252,38 +252,44 @@ export const {{ declare, call }} = acme;
         assert!(stdout.contains("must name a subdirectory"), "{stdout}");
     }
 
+    const REMOVE_DIR_BODY: &str = r#"
+        const results: string[] = [];
+        const check = (label: string, root: string, path: string) => {
+          try {
+            const removed = powers.files.removeDir(root, path);
+            results.push(`${label}:${String(removed)}`);
+          } catch (err) {
+            const code = typeof err === "object" && err !== null && "code" in err ? String(err.code) : "ERR";
+            results.push(`${label}:${code}`);
+          }
+        };
+        check("tree", "workspaces", "seat-a");
+        check("again", "workspaces", "seat-a");
+        check("file", "workspaces", "plain.txt");
+        check("root", "workspaces", "");
+        check("dot", "workspaces", ".");
+        check("up", "workspaces", "../outside");
+        check("sym", "workspaces", "linkout");
+        check("cfg", "config", "sub");
+        check("other", "other", "sub");
+        results.push(`m:${String(powers.files.mode?.("workspaces"))}/${String(powers.files.mode?.("config"))}/${String(powers.files.mode?.("other"))}`);
+        return { ref: "r-rm", state: "working", holder: { summary: results.join(",") } };
+    "#;
+
     #[test]
     fn host_files_power_remove_dir_cleans_tree_and_refuses_root_escapes_and_symlinks() {
         let outside = scratch("host-files-rmdir-out").unwrap();
         fs::write(outside.join("precious.txt"), "keep").unwrap();
-        let body = r#"
-            const results: string[] = [];
-            const check = (label: string, path: string) => {
-              try {
-                const removed = powers.files.removeDir("workspaces", path);
-                results.push(`${label}:${String(removed)}`);
-              } catch (err) {
-                const code = typeof err === "object" && err !== null && "code" in err ? String(err.code) : "ERR";
-                results.push(`${label}:${code}`);
-              }
-            };
-            check("tree", "seat-a");
-            check("again", "seat-a");
-            check("root", "");
-            check("dot", ".");
-            check("up", "../outside");
-            check("sym", "linkout");
-            return { ref: "r-rm", state: "working", holder: { summary: results.join(",") } };
-        "#;
         let inst = installation(
             r#""files""#,
-            r#"roots: [{ root: "workspaces" }], files: [{ root: "workspaces" }]"#,
-            body,
+            r#"roots: [{ root: "workspaces" }], files: [{ root: "config", mode: "read" }, { root: "workspaces" }]"#,
+            REMOVE_DIR_BODY,
         );
         let w = World::new("host-files-rmdir", &inst, CONFIG);
         let ws = w.xdg[2].join("telar/acme/roots/workspaces");
         fs::create_dir_all(ws.join("seat-a/nested")).unwrap();
         fs::write(ws.join("seat-a/nested/f.txt"), "x").unwrap();
+        fs::write(ws.join("plain.txt"), "p").unwrap();
         symlink(&outside, ws.join("seat-a/inner-link")).unwrap();
         symlink(&outside, ws.join("linkout")).unwrap();
         w.telar().arg("check").assert().code(0);
@@ -291,7 +297,7 @@ export const {{ declare, call }} = acme;
         assert_eq!(
             w.last_holder()["summary"],
             json!(
-                "tree:true,again:false,root:GRANT_REFUSED,dot:GRANT_REFUSED,up:GRANT_REFUSED,sym:GRANT_REFUSED"
+                "tree:true,again:false,file:FILES_ERROR,root:GRANT_REFUSED,dot:GRANT_REFUSED,up:GRANT_REFUSED,sym:GRANT_REFUSED,cfg:GRANT_REFUSED,other:GRANT_REFUSED,m:read-write/read/undefined"
             )
         );
         assert!(!ws.join("seat-a").exists());
@@ -486,17 +492,25 @@ export const {{ declare, call }} = acme;
             assert!(!roots.join("workspaces/team").exists(), "{tag}");
         }
 
-        let rw_inst = nested_workspace_inst(&origin, r#"files: [{ root: "workspaces" }], "#);
+        assert_writable_nested_workspace_preserves_probe_file(&origin, cfg);
+    }
+
+    fn assert_writable_nested_workspace_preserves_probe_file(origin: &Path, cfg: &str) {
+        let rw_inst = nested_workspace_inst(origin, r#"files: [{ root: "workspaces" }], "#);
         let rw = World::new("ws-preflight-rw", &rw_inst, cfg);
         rw.telar().arg("check").assert().code(0);
-        rw.telar().args(["host", "--once"]).assert().code(0);
         let rw_state = rw.xdg[2].join("telar/acme/roots");
+        let probe_file = rw_state.join("workspaces/team/+telar-workspace-write-check/+");
+        fs::create_dir_all(probe_file.parent().unwrap()).unwrap();
+        fs::write(&probe_file, "keep-probe").unwrap();
+        rw.telar().args(["host", "--once"]).assert().code(0);
         assert!(rw_state.join("workspaces/team/s-000001/app").is_dir());
         assert!(
             rw_state
                 .join("workspaces/team/s-000001/notes.txt")
                 .is_file()
         );
+        assert_eq!(fs::read_to_string(&probe_file).unwrap(), "keep-probe");
         let answer_path = rw.dir.join("done.json");
         fs::write(&answer_path, "{}").unwrap();
         rw.telar()
@@ -506,6 +520,7 @@ export const {{ declare, call }} = acme;
             .code(0);
         rw.telar().args(["host", "--once"]).assert().code(0);
         assert!(!rw_state.join("workspaces/team/s-000001").exists());
+        assert_eq!(fs::read_to_string(&probe_file).unwrap(), "keep-probe");
         assert_eq!(
             run_git(
                 &rw_state.join("repos/app.git"),

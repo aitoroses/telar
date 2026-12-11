@@ -41,6 +41,7 @@ describe("hostWorldPowers().files", () => {
       () => hostWorldPowers().files.removeDir("workspaces", "seat-a"),
       "GRANT_REFUSED",
     );
+    expectPowerCode(() => hostWorldPowers().files.mode?.("workspaces"), "GRANT_REFUSED");
 
     const seen: unknown[] = [];
     setBridge((raw) => {
@@ -48,6 +49,8 @@ describe("hostWorldPowers().files", () => {
       seen.push(req);
       const op: unknown =
         typeof req === "object" && req !== null ? Reflect.get(req, "op") : undefined;
+      const root: unknown =
+        typeof req === "object" && req !== null ? Reflect.get(req, "root") : undefined;
       const path: unknown =
         typeof req === "object" && req !== null ? Reflect.get(req, "path") : undefined;
       if (op === "read") {
@@ -58,6 +61,10 @@ describe("hostWorldPowers().files", () => {
       }
       if (op === "write") return JSON.stringify({ ok: true });
       if (op === "removeDir") return JSON.stringify({ ok: true, removed: path === "seat-a" });
+      if (op === "mode") {
+        const mode = root === "workspaces" ? "read-write" : root === "config" ? "read" : null;
+        return JSON.stringify({ ok: true, mode });
+      }
       return JSON.stringify({ ok: true, removed: path === "a.txt" });
     });
 
@@ -68,6 +75,9 @@ describe("hostWorldPowers().files", () => {
     expect(hostWorldPowers().files.remove("workspaces", "missing.txt")).toBe(false);
     expect(hostWorldPowers().files.removeDir("workspaces", "seat-a")).toBe(true);
     expect(hostWorldPowers().files.removeDir("workspaces", "missing")).toBe(false);
+    expect(hostWorldPowers().files.mode?.("workspaces")).toBe("read-write");
+    expect(hostWorldPowers().files.mode?.("config")).toBe("read");
+    expect(hostWorldPowers().files.mode?.("other")).toBeUndefined();
     expect(seen).toEqual([
       { op: "read", root: "workspaces", path: "a.txt" },
       { op: "read", root: "workspaces", path: "missing.txt" },
@@ -76,6 +86,9 @@ describe("hostWorldPowers().files", () => {
       { op: "remove", root: "workspaces", path: "missing.txt" },
       { op: "removeDir", root: "workspaces", path: "seat-a" },
       { op: "removeDir", root: "workspaces", path: "missing" },
+      { op: "mode", root: "workspaces" },
+      { op: "mode", root: "config" },
+      { op: "mode", root: "other" },
     ]);
 
     setBridge(() => JSON.stringify({ ok: false, code: "FILES_ERROR", message: "boom" }));
@@ -87,6 +100,9 @@ describe("hostWorldPowers().files", () => {
     setBridge(() => JSON.stringify({ ok: true, removed: "yes" }));
     expectPowerCode(() => hostWorldPowers().files.remove("workspaces", "a.txt"), "POWER_ERROR");
     expectPowerCode(() => hostWorldPowers().files.removeDir("workspaces", "seat-a"), "POWER_ERROR");
+
+    setBridge(() => JSON.stringify({ ok: true, mode: "admin" }));
+    expectPowerCode(() => hostWorldPowers().files.mode?.("workspaces"), "POWER_ERROR");
   });
 });
 
@@ -127,6 +143,12 @@ describe("fakeFiles", () => {
     expectPowerCode(() => scoped.remove("ro", "r.txt"), "GRANT_REFUSED");
     expectPowerCode(() => scoped.removeDir("ro", "sub"), "GRANT_REFUSED");
     expectPowerCode(() => scoped.removeDir("ungranted", "sub"), "GRANT_REFUSED");
+    expect(open.mode?.("workspaces")).toBe("read-write");
+    expect(open.mode?.("config")).toBe("read");
+    expect(scoped.mode?.("config")).toBe("read");
+    expect(scoped.mode?.("ro")).toBe("read");
+    expect(scoped.mode?.("workspaces")).toBe("read-write");
+    expect(scoped.mode?.("ungranted")).toBeUndefined();
     expectPowerCode(() => scoped.read("ungranted", "a.txt"), "GRANT_REFUSED");
   });
 });

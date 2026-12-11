@@ -38,7 +38,7 @@ The bare repo is made with `git init --bare` and `remote.origin.fetch = +refs/he
 
 ## prepare
 
-Before any `git` call or directory write, both `prepare` and `remove` resolve `roots.workspaces` against writable entries in `powers.roots` (every granted root except read-only `config` and path-only `artifacts`), binding both operations to the same granted root name and relative prefix (empty when `roots.workspaces` equals the granted root, or `<subpath>` when inside it), and verify `powers.files` read-write authority on that root. An unsupported `roots.workspaces` throws `GitWorkspaceError` (`INVALID_ROOT`) and a root without a `read-write` `files` grant throws `PowerError` (`GRANT_REFUSED`), both before either operation changes anything.
+Before any `git` call or directory write, both `prepare` and `remove` resolve `roots.workspaces` against writable entries in `powers.roots` (every granted root except read-only `config` and path-only `artifacts`), validate input segments and ref options, and inspect `powers.files.mode` for the resolved root with no filesystem call. An unsupported `roots.workspaces` throws `GitWorkspaceError` (`INVALID_ROOT`) and a root without `"read-write"` mode in `powers.files` throws `PowerError` (`GRANT_REFUSED`), both before either operation changes anything.
 
 For each repo, in order, and safe to call again after any crash:
 

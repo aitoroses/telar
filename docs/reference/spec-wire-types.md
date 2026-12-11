@@ -692,12 +692,12 @@ Response returned by [`WorldPowers`](#worldpowers)`.network`, with HTTP `status`
 ### `WorldFilesPower`
 
 ```ts
-import type { WorldFilesPower } from "telar/spec";
+import type { FilesGrantMode, WorldFilesPower } from "telar/spec";
 type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
-export const check: Eq<WorldFilesPower, { readonly read: (root: string, path: string) => string | undefined; readonly write: (root: string, path: string, content: string) => void; readonly remove: (root: string, path: string) => boolean; readonly removeDir: (root: string, path: string) => boolean }> = true;
+export const check: Eq<WorldFilesPower, { readonly read: (root: string, path: string) => string | undefined; readonly write: (root: string, path: string, content: string) => void; readonly remove: (root: string, path: string) => boolean; readonly removeDir: (root: string, path: string) => boolean; readonly mode?: (root: string) => FilesGrantMode | undefined }> = true;
 ```
 
-Root-scoped filesystem facade (`read`, `write`, `remove`, `removeDir`) exposed on [`WorldPowers`](#worldpowers)`.files` and constructed in tests by [`fakeFiles`](spec-core.md#fakefiles). `removeDir` removes a directory tree inside `root` via handle-relative no-follow operations, never follows symlinks out of the granted root, and refuses to delete the root itself. See [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants) and [Granted root](../learn/05-versions-and-queries.md#granted-root).
+Root-scoped filesystem facade (`read`, `write`, `remove`, `removeDir`, optional `mode`) exposed on [`WorldPowers`](#worldpowers)`.files` and constructed in tests by [`fakeFiles`](spec-core.md#fakefiles). `mode` reports the granted [`FilesGrantMode`](#filesgrantmode) (`"read"` or `"read-write"`, or `undefined` when ungranted) with no filesystem calls. `removeDir` removes a directory tree inside `root` via handle-relative no-follow operations, never follows symlinks out of the granted root, and refuses to delete the root itself. See [Powers and grants](../learn/04-world-and-powers.md#powers-and-grants) and [Granted root](../learn/05-versions-and-queries.md#granted-root).
 
 ### `FakeFilesInput`
 

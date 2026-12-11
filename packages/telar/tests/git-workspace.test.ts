@@ -82,6 +82,10 @@ function box(dir: string, extraRoots: Readonly<Record<string, string>> = {}): Bo
       read: (r, p) => memFiles.read(r, p),
       write: (r, p, c) => memFiles.write(r, p, c),
       remove: (r, p) => memFiles.remove(r, p),
+      mode: (r) =>
+        r === "config" || r === "artifacts" || grantedRoots[r] === undefined
+          ? undefined
+          : "read-write",
       removeDir: (r, p) => {
         removeDirCalls.push({ root: r, path: p });
         const rootDir = r === "config" || r === "artifacts" ? undefined : grantedRoots[r];
@@ -763,6 +767,43 @@ describe("gitWorkspace", () => {
       expect(entry(bare, join(prepared.dir, "app"))).toBeDefined();
       expect(sh(bare, "branch", "--list", "seat/s-000001")).toContain("seat/s-000001");
       expect(sh(bare, "config", "--get", "telar-workspace.s-000001.branch")).toBe("seat/s-000001");
+    });
+  });
+
+  it("checks files grant mode without filesystem calls so files at the old probe path survive", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const b = box(dir);
+      const repos = [{ id: "app", url: b.origin("app"), base: "main" }];
+      const teamDir = join(b.roots.workspaces, "team");
+      const probePaths = [
+        join(b.roots.workspaces, "+telar-workspace-write-check", "+"),
+        join(teamDir, "+telar-workspace-write-check", "+"),
+      ];
+      for (const p of probePaths) {
+        mkdirSync(join(p, ".."), { recursive: true });
+        writeFileSync(p, "keep-me\n");
+      }
+      const removeCalls: { readonly root: string; readonly path: string }[] = [];
+      const trackedPowers: WorldPowers = {
+        ...b.powers,
+        files: {
+          ...b.powers.files,
+          remove: (r, p) => {
+            removeCalls.push({ root: r, path: p });
+            return b.powers.files.remove(r, p);
+          },
+        },
+      };
+      const ws = gitWorkspace(trackedPowers, { repos: b.roots.repos, workspaces: teamDir });
+      expect(codeOf(() => ws.prepare({ seat: "../bad", branch: "seat/bad", repos }))).toBe(
+        "INVALID_SEGMENT",
+      );
+      ws.prepare({ seat: "s-000001", branch: "seat/s-000001", repos });
+      ws.remove({ seat: "s-000001", repos: ["app"] });
+      expect(removeCalls).toEqual([]);
+      for (const p of probePaths) {
+        expect(readFileSync(p, "utf8")).toBe("keep-me\n");
+      }
     });
   });
 });
