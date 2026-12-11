@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.17.0](https://github.com/aitoroses/telar/compare/v6.16.0...v6.17.0) (2026-12-11)
+
+
+### Features
+
+* **cli,host:** reuse live engine session and skip idle runner polls ([#564](https://github.com/aitoroses/telar/issues/564)) ([459c8d5](https://github.com/aitoroses/telar/commit/459c8d515acaf3e3e16ce15fffd8bc6d7b8b808c))
+
 ## [6.16.0](https://github.com/aitoroses/telar/compare/v6.15.1...v6.16.0) (2026-12-11)
 
 
