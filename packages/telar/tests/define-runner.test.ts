@@ -331,6 +331,25 @@ describe("defineRunner", () => {
       pollTimeoutMs: 20_000,
       roles: {},
     });
+    expect(
+      mergeSeating<readonly [typeof fake, typeof claudeCodeRunner]>(
+        { wakeTimeoutMs: 2_000, pollTimeoutMs: 3_000 },
+        { wakeTimeoutMs: undefined, pollTimeoutMs: undefined },
+      ),
+    ).toEqual({
+      wakeTimeoutMs: 2_000,
+      pollTimeoutMs: 3_000,
+      roles: {},
+    });
+    const mergedNull: unknown = Reflect.apply(mergeSeating, undefined, [
+      { wakeTimeoutMs: 2_000, pollTimeoutMs: 3_000 },
+      { wakeTimeoutMs: null, pollTimeoutMs: null },
+    ]);
+    expect(mergedNull).toEqual({
+      wakeTimeoutMs: null,
+      pollTimeoutMs: null,
+      roles: {},
+    });
 
     const negativeCases = (): void => {
       acme.config({

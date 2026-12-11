@@ -47,7 +47,7 @@ pub enum ProcessError {
     Io { message: String, stderr: String },
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CallDeadline {
     deadline: Option<Instant>,
     timeout: Duration,
@@ -80,6 +80,10 @@ impl CallDeadline {
     #[must_use]
     pub fn timeout_ms(&self) -> u64 {
         timeout_ms(self.timeout)
+    }
+
+    pub(super) const fn instant(&self) -> Option<Instant> {
+        self.deadline
     }
 }
 

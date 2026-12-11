@@ -102,8 +102,10 @@ export function mergeSeating(
   }
   const options = mergeOptions(defaults.options, team.options);
   const onStuckRole = team.onStuckRole ?? defaults.onStuckRole;
-  const wakeTimeoutMs = team.wakeTimeoutMs ?? defaults.wakeTimeoutMs;
-  const pollTimeoutMs = team.pollTimeoutMs ?? defaults.pollTimeoutMs;
+  const wakeTimeoutMs =
+    team.wakeTimeoutMs !== undefined ? team.wakeTimeoutMs : defaults.wakeTimeoutMs;
+  const pollTimeoutMs =
+    team.pollTimeoutMs !== undefined ? team.pollTimeoutMs : defaults.pollTimeoutMs;
   return {
     ...defaults,
     ...team,

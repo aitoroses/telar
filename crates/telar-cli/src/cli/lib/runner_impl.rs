@@ -471,19 +471,12 @@ impl HostProcess {
         DeadlineGuard { host: self }
     }
 
-    fn remaining_timeout(&self) -> Duration {
-        self.active_deadline
-            .lock()
-            .ok()
-            .and_then(|slot| *slot)
-            .map_or(DEFAULT_CALL_TIMEOUT, |deadline| deadline.remaining())
+    fn active_deadline(&self) -> Option<CallDeadline> {
+        self.active_deadline.lock().ok().and_then(|slot| *slot)
     }
 
     fn is_deadline_expired(&self) -> bool {
-        self.active_deadline
-            .lock()
-            .ok()
-            .and_then(|slot| *slot)
+        self.active_deadline()
             .is_some_and(|deadline| deadline.is_expired())
     }
 
@@ -561,7 +554,9 @@ impl ProcessExecutor for HostProcess {
             cwd,
             request,
         } = call;
-        let timeout = resolve_process_timeout(request.timeout_ms, self.remaining_timeout())?;
+        let active_deadline = self.active_deadline();
+        let remaining = active_deadline.map_or(DEFAULT_CALL_TIMEOUT, |d| d.remaining());
+        let timeout = resolve_process_timeout(request.timeout_ms, remaining)?;
         let refused = || ProcessFailure::Refused(grant_refused(&grantee, &request.executable));
         let Ok(power) = ProcessPower::from_grant(grant) else {
             return Err(refused());
@@ -570,6 +565,9 @@ impl ProcessExecutor for HostProcess {
             .with_cwd(cwd)
             .with_env(request.env.clone().into_iter().collect())
             .with_timeout(timeout);
+        if let Some(deadline) = active_deadline {
+            cmd = cmd.with_deadline(deadline);
+        }
         if let Some(stdin) = request.stdin.clone() {
             cmd = cmd.with_stdin(stdin);
         }
@@ -985,7 +983,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
-    use telar_powers::process::{CallDeadline, DEFAULT_CALL_TIMEOUT};
+    use telar_powers::process::CallDeadline;
     use telar_std::host::{GrantedRequest, ProcessExecutor, ProcessFailure, ProcessRequest};
 
     fn run(command: &str, started_ms: i64, ended_ms: i64) -> ChildRun {
@@ -1110,7 +1108,7 @@ mod tests {
         );
         assert_eq!(host.take_runs(), Vec::<ChildRun>::new());
         drop(guard);
-        assert_eq!(host.remaining_timeout(), DEFAULT_CALL_TIMEOUT);
+        assert!(host.active_deadline().is_none());
         assert!(host.execute(granted("true", Vec::new())).is_ok());
     }
 }

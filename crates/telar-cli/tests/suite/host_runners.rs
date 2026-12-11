@@ -1721,22 +1721,31 @@ pub(crate) mod tests {
     fn child_process_cannot_outlive_remaining_wake_deadline() {
         let (w, _) = init_timeout_world_with_seating(
             "host-wake-remaining-clamp",
-            "wakeTimeoutMs: 1000, ",
-            r#"{sleeps:["0.4","5"],timeoutMs:5000}"#,
+            "wakeTimeoutMs: 1200, ",
+            r#"{sleeps:["0.9","5"],timeoutMs:5000}"#,
         );
         let start = Instant::now();
         let failure = w.seat_failure("s-000001");
         let elapsed = start.elapsed();
         assert!(
-            failure.contains("process timed out after 1000ms"),
+            failure.contains("process timed out after 1200ms"),
             "unexpected failure: {failure}"
         );
-        assert!(failure.contains("ran: sleep-probe 0.4"), "{failure}");
+        assert!(failure.contains("ran: sleep-probe 0.9"), "{failure}");
         assert!(failure.contains("sleep-probe 5"), "{failure}");
         assert!(failure.contains("(running at deadline)"), "{failure}");
+        let second_dur = failure
+            .split_once("sleep-probe 5 ")
+            .and_then(|(_, rest)| rest.split_once("s (running at deadline)"))
+            .and_then(|(num, _)| num.parse::<f64>().ok())
+            .unwrap_or_else(|| panic!("missing second child duration in: {failure}"));
         assert!(
-            elapsed >= Duration::from_millis(800) && elapsed < Duration::from_secs(4),
-            "child must be bounded by remaining ~0.6s, not its 5s request; elapsed={elapsed:?}"
+            second_dur <= 0.6,
+            "second child must only get remaining ~0.3s, not a fresh budget; got {second_dur}s in {failure}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(1_000) && elapsed < Duration::from_millis(2_000),
+            "child must be bounded by remaining ~0.3s, not a fresh 1.2s or 5s budget; elapsed={elapsed:?}"
         );
     }
 
@@ -1811,6 +1820,47 @@ pub(crate) mod tests {
                     "{field}={bad}: {msg}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn telar_check_refuses_explicit_null_timeout_when_installation_sets_defaults() {
+        let w = World::new("host-check-default-timeout-null");
+        let inst = TIMEOUT_INST.replace(
+            "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [slow],",
+            "export const acme = defineInstallation({ name: \"acme\", capabilities: [\"process\"], runners: [slow], seating: { wakeTimeoutMs: 2000, pollTimeoutMs: 3000 },",
+        );
+        fs::write(w.dir.join("installation.ts"), inst).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let write_cfg = |seating_extra: &str| {
+            let cfg = format!(
+                "import {{ acme as installation }} from \"./installation.ts\";\nexport default installation.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"work\", data: {{ title: \"Defaults\" }} }}], seating: {{ runner: \"acme/runner/slow/1\", {seating_extra}roles: {{ worker: {{ manual: false }} }} }} }} as never);\n"
+            );
+            fs::write(w.dir.join("telar.config.ts"), cfg).unwrap();
+        };
+
+        write_cfg("");
+        w.telar().arg("check").assert().code(0);
+        write_cfg("wakeTimeoutMs: undefined, pollTimeoutMs: undefined, ");
+        w.telar().arg("check").assert().code(0);
+
+        for field in ["wakeTimeoutMs", "pollTimeoutMs"] {
+            write_cfg(&format!("{field}: null, "));
+            let out = w.telar().arg("check").assert().code(1);
+            let refusal = parse_refusal(&out.get_output().stdout);
+            assert_eq!(
+                refusal["code"],
+                json!("INVALID_SEATING"),
+                "{field}=null: {refusal}"
+            );
+            let msg = refusal["message"].as_str().unwrap();
+            assert!(
+                msg.contains(&format!("seating.{field}")),
+                "{field}=null: {msg}"
+            );
         }
     }
 }

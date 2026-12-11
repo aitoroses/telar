@@ -1,6 +1,6 @@
 use super::{
-    DEFAULT_CALL_TIMEOUT, ExitCode, ProcessError, WAIT_POLL_STEP, read_bounded_stderr,
-    remaining_until, spawn_error, timeout_ms,
+    CallDeadline, DEFAULT_CALL_TIMEOUT, ExitCode, ProcessError, WAIT_POLL_STEP,
+    read_bounded_stderr, remaining_until, spawn_error, timeout_ms,
 };
 use core::time::Duration;
 use std::io::{Read, Write};
@@ -22,6 +22,7 @@ pub struct CommandRequest {
     cwd: Option<PathBuf>,
     stdin: Option<String>,
     timeout: Duration,
+    deadline: Option<CallDeadline>,
 }
 
 impl CommandRequest {
@@ -34,6 +35,7 @@ impl CommandRequest {
             cwd: None,
             stdin: None,
             timeout: DEFAULT_CALL_TIMEOUT,
+            deadline: None,
         }
     }
 
@@ -58,6 +60,12 @@ impl CommandRequest {
     #[must_use]
     pub const fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_deadline(mut self, deadline: CallDeadline) -> Self {
+        self.deadline = Some(deadline);
         self
     }
 
@@ -96,9 +104,30 @@ impl CommandOutput {
     }
 }
 
+fn effective_wait_deadline(req: &CommandRequest) -> (Option<Instant>, u64) {
+    let relative = Instant::now().checked_add(req.timeout);
+    match (req.deadline, relative) {
+        (Some(outer), Some(rel)) => match outer.instant() {
+            Some(abs) if abs <= rel => (Some(abs), outer.timeout_ms()),
+            Some(_) => (Some(rel), timeout_ms(req.timeout)),
+            None => (None, outer.timeout_ms()),
+        },
+        (Some(outer), None) => (outer.instant(), outer.timeout_ms()),
+        (None, rel) => (rel, timeout_ms(req.timeout)),
+    }
+}
+
 pub(super) fn run_verified(req: &CommandRequest) -> Result<CommandOutput, ProcessError> {
+    if let Some(outer) = req.deadline
+        && outer.is_expired()
+    {
+        return Err(ProcessError::TimedOut {
+            timeout_ms: outer.timeout_ms(),
+            stderr: String::new(),
+        });
+    }
     let mut child = spawn_one_shot(req)?;
-    let deadline = Instant::now().checked_add(req.timeout);
+    let (deadline, timeout_ms_for_err) = effective_wait_deadline(req);
     if let Some(input) = req.stdin.as_deref()
         && let Some(mut pipe) = child.stdin.take()
     {
@@ -116,7 +145,7 @@ pub(super) fn run_verified(req: &CommandRequest) -> Result<CommandOutput, Proces
         drop(child.wait());
         let stderr = take_utf8(&stderr_buf);
         return Err(ProcessError::TimedOut {
-            timeout_ms: timeout_ms(req.timeout),
+            timeout_ms: timeout_ms_for_err,
             stderr,
         });
     };

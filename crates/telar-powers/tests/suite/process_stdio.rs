@@ -3,7 +3,7 @@ mod tests {
     use core::time::Duration;
     use std::time::Instant;
     use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
-    use telar_powers::process::{CallDeadline, ProcessError, ProcessPower};
+    use telar_powers::process::{CallDeadline, CommandRequest, ProcessError, ProcessPower};
     use telar_scratch::scratch;
 
     fn process_power(allowed: Vec<AllowedCommand>) -> ProcessPower {
@@ -186,5 +186,55 @@ mod tests {
             matches!(err_exp, ProcessError::TimedOut { .. }),
             "{err_exp:?}"
         );
+    }
+
+    #[test]
+    fn run_command_with_deadline_refuses_expired_launch_and_caps_wait() {
+        let dir = scratch("powers-cmd-deadline").unwrap();
+        let marker = dir.join("spawned");
+        let touch_args = sh_args(&format!("touch '{}' && sleep 10", marker.display()));
+        let sleep_args = sh_args("sleep 10");
+        let power = process_power(vec![
+            AllowedCommand::new("/bin/sh", touch_args.clone()).unwrap(),
+            AllowedCommand::new("/bin/sh", sleep_args.clone()).unwrap(),
+        ]);
+
+        let err_expired = power
+            .run_command(
+                &CommandRequest::new("/bin/sh", touch_args)
+                    .with_timeout(Duration::from_secs(5))
+                    .with_deadline(CallDeadline::start(Duration::ZERO)),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err_expired, ProcessError::TimedOut { timeout_ms: 0, .. }),
+            "{err_expired:?}"
+        );
+        assert!(!marker.exists(), "expired outer deadline must not spawn");
+
+        for (timeout, deadline) in [
+            (Duration::from_secs(5), Duration::from_millis(150)),
+            (Duration::from_millis(150), Duration::from_secs(5)),
+        ] {
+            let start = Instant::now();
+            let err = power
+                .run_command(
+                    &CommandRequest::new("/bin/sh", sleep_args.clone())
+                        .with_timeout(timeout)
+                        .with_deadline(CallDeadline::start(deadline)),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ProcessError::TimedOut {
+                        timeout_ms: 150,
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+            assert!(start.elapsed() < Duration::from_secs(1));
+        }
     }
 }
