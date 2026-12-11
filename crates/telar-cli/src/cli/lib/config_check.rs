@@ -9,7 +9,7 @@ use super::context::authorize_cross_instance;
 use super::draft::{TrailMode, close_plugins, open_trail_with};
 use super::home::{CliEnv, InstallationHome, PauseState, RegisteredEntry, register_home};
 use super::installation::require_current_lock;
-use super::js_transport::{HostBridges, JsTransport};
+use super::js_transport::{HostBridges, JsPool};
 use super::network_bridge::GrantedJsNetworkBridge;
 use super::observers::{moved_check_refusals, verify_open_case_observers};
 use super::query::admit_views_for_check;
@@ -342,7 +342,7 @@ fn check_config(
     )?;
     let warnings = collect_check_warnings(
         WarnContext {
-            module: &admitted.module,
+            pool: plugins.pool(),
             config: &admitted.config,
             declared: &admitted.declared,
             roster: admitted.spec.roster(),
@@ -368,7 +368,7 @@ enum WarnMode {
 
 #[derive(Clone, Copy)]
 struct WarnContext<'a> {
-    module: &'a VerifiedModule,
+    pool: &'a Arc<JsPool>,
     config: &'a Value,
     declared: &'a Namespace,
     roster: &'a RosterSpec,
@@ -405,18 +405,21 @@ fn collect_check_warnings(ctx: WarnContext<'_>, mode: WarnMode) -> Vec<CheckWarn
     };
     let reply = match mode {
         WarnMode::Disabled => return Vec::new(),
-        WarnMode::Isolated => call_warn_isolated(ctx.module, &call),
+        WarnMode::Isolated => call_warn_isolated(ctx.pool, &call),
         WarnMode::WithNetwork => call_warn_with_network(ctx, &call),
     };
     decode_warn_reply(reply)
 }
 
-fn call_warn_isolated(module: &VerifiedModule, call: &StdioFrame) -> Result<StdioFrame, String> {
-    let mut transport =
-        JsTransport::open(module, CallDeadline::default_call()).map_err(|err| err.to_string())?;
-    transport
+fn call_warn_isolated(pool: &Arc<JsPool>, call: &StdioFrame) -> Result<StdioFrame, String> {
+    let mut transport = pool
+        .acquire_powers(HostBridges::default(), CallDeadline::default_call())
+        .map_err(|err| err.to_string())?;
+    let reply = transport
         .exchange(call, CallDeadline::default_call())
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string());
+    pool.release(transport);
+    reply
 }
 
 fn dyn_network(bridge: Arc<GrantedJsNetworkBridge>) -> Arc<dyn JsNetworkBridge> {
@@ -429,14 +432,16 @@ fn call_warn_with_network(ctx: WarnContext<'_>, call: &StdioFrame) -> Result<Std
         network: Some(dyn_network(Arc::clone(&bridge))),
         ..HostBridges::default()
     };
-    let mut transport =
-        JsTransport::open_with_powers(ctx.module, bridges, CallDeadline::default_call())
-            .map_err(|err| err.to_string())?;
+    let mut transport = ctx
+        .pool
+        .acquire_powers(bridges, CallDeadline::default_call())
+        .map_err(|err| err.to_string())?;
     bridge.call_as(Some(PieceId::install_warn(ctx.declared.as_str())));
     let reply = transport
         .exchange(call, CallDeadline::default_call())
         .map_err(|err| err.to_string());
     bridge.call_as(None);
+    ctx.pool.release(transport);
     reply
 }
 

@@ -11,9 +11,9 @@ pub use self::types::{
 
 use self::steps::{extract_data_map, join, parse_live_input, parse_steps};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 use telar_core::protocol::{
     ActionId, ExactJson, InstallationSpec, JsonInteger, PatternMatcher, RoleName, SchemaName,
     StoredInstallationSpec, is_identifier, parse_exact_json, spec_schema_value,
@@ -90,18 +90,86 @@ fn join_prefix(prefix: &str, path: &str) -> String {
     }
 }
 
+type SpecCacheMap = HashMap<[u8; 32], InstallationSpec>;
+
+#[derive(Debug, Default)]
+pub struct SpecAdmissionCache {
+    by_hash: RwLock<SpecCacheMap>,
+}
+
+impl SpecAdmissionCache {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn get(&self, key: &[u8; 32]) -> Option<InstallationSpec> {
+        self.by_hash.read().ok()?.get(key).cloned()
+    }
+
+    fn insert(&self, key: [u8; 32], spec: InstallationSpec) {
+        if let Ok(mut guard) = self.by_hash.write() {
+            guard.insert(key, spec);
+        }
+    }
+}
+
+fn validate_with_cached_spec(
+    obj: &BTreeMap<String, ExactJson>,
+) -> Result<(), Vec<ValidationIssue>> {
+    let mut shallow = BTreeMap::new();
+    for (k, v) in obj {
+        let entry = if k == "spec" {
+            ExactJson::String(String::from("cached.json"))
+        } else {
+            v.clone()
+        };
+        shallow.insert(k.clone(), entry);
+    }
+    validate_scenario_shape(&ExactJson::Object(shallow))
+}
+
 pub fn load_scenario_from_str(
     raw: &str,
     files: Option<&FilesPower>,
     base_dir: &str,
 ) -> Result<LoadedScenario, Vec<ValidationIssue>> {
     let value = parse_exact_json(raw).map_err(|e| err_one(e.path(), e.detail()))?;
-    validate_scenario_shape(&value)?;
+    load_scenario_exact(&value, files, base_dir, None)
+}
+
+pub fn load_scenario_from_value_cached(
+    raw: &Value,
+    cache: &SpecAdmissionCache,
+) -> Result<LoadedScenario, Vec<ValidationIssue>> {
+    let value = ExactJson::from_value(raw).map_err(|e| err_one(e.path(), e.detail()))?;
+    load_scenario_exact(&value, None, "", Some(cache))
+}
+
+fn load_scenario_exact(
+    value: &ExactJson,
+    files: Option<&FilesPower>,
+    base_dir: &str,
+    cache: Option<&SpecAdmissionCache>,
+) -> Result<LoadedScenario, Vec<ValidationIssue>> {
+    let cached_spec = cache.and_then(|spec_cache| {
+        let spec_obj = value.as_object()?.get("spec")?;
+        matches!(spec_obj, ExactJson::Object(_))
+            .then(|| spec_cache.get(&spec_obj.content_hash()))
+            .flatten()
+    });
+    if cached_spec.is_some()
+        && let Some(obj) = value.as_object()
+    {
+        validate_with_cached_spec(obj)?;
+    } else {
+        validate_scenario_shape(value)?;
+    }
     let Some(obj) = value.as_object() else {
         return Err(err_one("", "expected scenario JSON object"));
     };
     let mut issues = Vec::new();
-    let spec = load_spec_field(obj, files, base_dir, &mut issues);
+    let spec = cached_spec.or_else(|| load_spec_field(obj, files, base_dir, cache, &mut issues));
     let config = load_config_field(obj, files, base_dir, &mut issues);
     let (steps, case_aliases) = obj.get("steps").map_or_else(
         || (Vec::new(), BTreeSet::new()),
@@ -109,6 +177,7 @@ pub fn load_scenario_from_str(
             parse_steps(
                 s,
                 (spec.as_ref(), (files, base_dir), config.as_ref()),
+                cache,
                 &mut issues,
             )
         },
@@ -120,6 +189,16 @@ pub fn load_scenario_from_str(
     let Some(spec) = spec else {
         return Err(err_one("spec", "spec admission failed"));
     };
+    Ok(build_loaded_scenario(obj, spec, config, world, steps))
+}
+
+fn build_loaded_scenario(
+    obj: &BTreeMap<String, ExactJson>,
+    spec: InstallationSpec,
+    config: Option<Value>,
+    world: ScenarioWorld,
+    steps: Vec<ScenarioStep>,
+) -> LoadedScenario {
     let stories = obj
         .get("stories")
         .and_then(ExactJson::as_array)
@@ -135,7 +214,7 @@ pub fn load_scenario_from_str(
             .unwrap_or("")
             .to_owned()
     };
-    Ok(LoadedScenario {
+    LoadedScenario {
         id: str_at("id"),
         title: str_at("title"),
         stories,
@@ -143,7 +222,7 @@ pub fn load_scenario_from_str(
         config,
         world,
         steps,
-    })
+    }
 }
 
 fn scenario_schema() -> Result<&'static ExactJson, Vec<ValidationIssue>> {
@@ -275,54 +354,72 @@ fn load_spec_field(
     obj: &BTreeMap<String, ExactJson>,
     files: Option<&FilesPower>,
     base_dir: &str,
+    cache: Option<&SpecAdmissionCache>,
     issues: &mut Vec<ValidationIssue>,
 ) -> Option<InstallationSpec> {
-    admit_spec_value((obj.get("spec")?, "spec"), (files, base_dir), issues)
+    admit_spec_value((obj.get("spec")?, "spec"), (files, base_dir), cache, issues)
+}
+
+fn load_relative_spec(
+    rel: &str,
+    path: &str,
+    (files, base_dir): (Option<&FilesPower>, &str),
+    issues: &mut Vec<ValidationIssue>,
+) -> Option<ExactJson> {
+    let loaded = match (files, join_relative_path(base_dir, rel)) {
+        (None, _) => Err((
+            String::new(),
+            String::from("cannot resolve relative spec path without FilesPower"),
+        )),
+        (Some(_), None) => Err((String::new(), format!("invalid relative spec path {rel:?}"))),
+        (Some(p), Some(r)) => p
+            .read_to_string(&r)
+            .map_err(|e| (String::new(), e.to_string()))
+            .and_then(|t| parse_exact_json(&t).map_err(|e| (e.path().to_owned(), e.detail()))),
+    };
+    loaded
+        .map_err(|(sub, m)| {
+            issues.push(ValidationIssue::new(&join_prefix(path, &sub), m));
+        })
+        .ok()
 }
 
 pub(super) fn admit_spec_value(
     (raw, path): (&ExactJson, &str),
-    (files, base_dir): (Option<&FilesPower>, &str),
+    source: (Option<&FilesPower>, &str),
+    cache: Option<&SpecAdmissionCache>,
     issues: &mut Vec<ValidationIssue>,
 ) -> Option<InstallationSpec> {
-    let spec_exact = match raw {
-        ExactJson::String(rel) => {
-            let loaded = match (files, join_relative_path(base_dir, rel)) {
-                (None, _) => Err((
-                    String::new(),
-                    String::from("cannot resolve relative spec path without FilesPower"),
-                )),
-                (Some(_), None) => {
-                    Err((String::new(), format!("invalid relative spec path {rel:?}")))
+    let (spec_exact, cache_key) = match raw {
+        ExactJson::String(rel) => (load_relative_spec(rel, path, source, issues)?, None),
+        v @ ExactJson::Object(_) => {
+            if let Some(spec_cache) = cache {
+                let key = v.content_hash();
+                if let Some(cached) = spec_cache.get(&key) {
+                    return Some(cached);
                 }
-                (Some(p), Some(r)) => p
-                    .read_to_string(&r)
-                    .map_err(|e| (String::new(), e.to_string()))
-                    .and_then(|t| {
-                        parse_exact_json(&t).map_err(|e| (e.path().to_owned(), e.detail()))
-                    }),
-            };
-            loaded
-                .map_err(|(sub, m)| {
-                    issues.push(ValidationIssue::new(&join_prefix(path, &sub), m));
-                })
-                .ok()?
+                (v.clone(), Some(key))
+            } else {
+                (v.clone(), None)
+            }
         }
-        v @ ExactJson::Object(_) => v.clone(),
         ExactJson::Null | ExactJson::Bool(_) | ExactJson::Number(_) | ExactJson::Array(_) => {
             return None;
         }
     };
-    StoredInstallationSpec::from_exact(spec_exact)
-        .admit()
-        .map_err(|ps| {
-            issues.extend(
-                ps.into_iter().map(|p| {
+    let admitted =
+        StoredInstallationSpec::from_exact(spec_exact)
+            .admit()
+            .map_err(|ps| {
+                issues.extend(ps.into_iter().map(|p| {
                     ValidationIssue::coded(&join(path, &p.path), p.kind.code(), p.message)
-                }),
-            );
-        })
-        .ok()
+                }));
+            })
+            .ok()?;
+    if let (Some(spec_cache), Some(key)) = (cache, cache_key) {
+        spec_cache.insert(key, admitted.clone());
+    }
+    Some(admitted)
 }
 
 fn join_relative_path(base_dir: &str, rel: &str) -> Option<String> {

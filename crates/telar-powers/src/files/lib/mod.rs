@@ -1,6 +1,7 @@
 use core::{fmt, mem};
 use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, Error as RusqliteError, OpenFlags, Row, ToSql, TransactionBehavior};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
@@ -622,6 +623,58 @@ impl GrantedSqlite {
         self.conn
             .execute(sql, params)
             .map_err(|err| sqlite_err(&err))
+    }
+
+    pub fn execute_rows(&self, sql: &str, rows: &[Vec<SqlValue>]) -> Result<(), FilesError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = self.conn.prepare(sql).map_err(|err| sqlite_err(&err))?;
+        for cells in rows {
+            let refs: Vec<&dyn ToSql> = cells.iter().map(|value| -> &dyn ToSql { value }).collect();
+            stmt.execute(refs.as_slice())
+                .map_err(|err| sqlite_err(&err))?;
+        }
+        Ok(())
+    }
+
+    pub fn select_prepared<T, E>(
+        &self,
+        sql: &str,
+        on_prepared: impl FnOnce(&BTreeSet<String>, &[Option<String>]) -> Result<Vec<SqlValue>, E>,
+        map_err: impl Fn(&FilesError) -> E,
+        mut map: impl FnMut(&Row<'_>) -> Result<T, RusqliteError>,
+    ) -> Result<Vec<T>, E> {
+        drop(self.take_reads());
+        self.execute_batch("PRAGMA query_only = ON")
+            .map_err(|err| map_err(&err))?;
+        let outcome = (|| {
+            let mut stmt = self
+                .conn
+                .prepare(sql)
+                .map_err(|err| map_err(&sqlite_err(&err)))?;
+            let reads = self.take_reads();
+            let names: Vec<Option<String>> = (1..=stmt.parameter_count())
+                .map(|index| stmt.parameter_name(index).map(str::to_owned))
+                .collect();
+            let bound = on_prepared(&reads, &names)?;
+            let refs: Vec<&dyn ToSql> = bound.iter().map(|value| -> &dyn ToSql { value }).collect();
+            let rows = stmt
+                .query_map(refs.as_slice(), |row| map(row))
+                .map_err(|err| map_err(&sqlite_err(&err)))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|err| map_err(&sqlite_err(&err)))?);
+            }
+            Ok(out)
+        })();
+        let off = self
+            .execute_batch("PRAGMA query_only = OFF")
+            .map_err(|err| map_err(&err));
+        match (outcome, off) {
+            (Ok(rows), Ok(())) => Ok(rows),
+            (Err(err), _) | (Ok(_), Err(err)) => Err(err),
+        }
     }
 
     pub fn tables_read(&self, sql: &str) -> Result<BTreeSet<String>, FilesError> {

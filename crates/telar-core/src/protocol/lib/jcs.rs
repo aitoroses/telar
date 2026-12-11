@@ -385,6 +385,83 @@ impl ExactJson {
             ),
         }
     }
+
+    pub fn from_value(value: &Value) -> Result<Self, StrictJsonError> {
+        from_value_depth(value, 0)
+    }
+
+    #[must_use]
+    pub fn content_hash(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        self.hash_into(&mut hasher);
+        hasher.finalize().into()
+    }
+
+    fn hash_into(&self, hasher: &mut Sha256) {
+        match self {
+            Self::Null => hasher.update([0u8]),
+            Self::Bool(false) => hasher.update([1u8, 0u8]),
+            Self::Bool(true) => hasher.update([1u8, 1u8]),
+            Self::Number(n) => {
+                hasher.update([2u8]);
+                hash_str(n.as_str(), hasher);
+            }
+            Self::String(s) => {
+                hasher.update([3u8]);
+                hash_str(s, hasher);
+            }
+            Self::Array(items) => {
+                hasher.update([4u8]);
+                hasher.update(u64::try_from(items.len()).unwrap_or(u64::MAX).to_le_bytes());
+                for item in items {
+                    item.hash_into(hasher);
+                }
+            }
+            Self::Object(map) => {
+                hasher.update([5u8]);
+                hasher.update(u64::try_from(map.len()).unwrap_or(u64::MAX).to_le_bytes());
+                for (key, val) in map {
+                    hash_str(key, hasher);
+                    val.hash_into(hasher);
+                }
+            }
+        }
+    }
+}
+
+fn hash_str(s: &str, hasher: &mut Sha256) {
+    hasher.update(u64::try_from(s.len()).unwrap_or(u64::MAX).to_le_bytes());
+    hasher.update(s.as_bytes());
+}
+
+fn from_value_depth(value: &Value, depth: usize) -> Result<ExactJson, StrictJsonError> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(StrictJsonError::Invalid {
+            path: String::new(),
+            message: format!("nesting depth exceeds {MAX_JSON_DEPTH}"),
+        });
+    }
+    let next = depth.saturating_add(1);
+    match value {
+        Value::Null => Ok(ExactJson::Null),
+        Value::Bool(b) => Ok(ExactJson::Bool(*b)),
+        Value::Number(n) => parse_exact_json(&n.to_string()),
+        Value::String(s) => Ok(ExactJson::String(s.clone())),
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(from_value_depth(item, next)?);
+            }
+            Ok(ExactJson::Array(out))
+        }
+        Value::Object(map) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                out.insert(k.clone(), from_value_depth(v, next)?);
+            }
+            Ok(ExactJson::Object(out))
+        }
+    }
 }
 
 fn write_json_str(s: &str, out: &mut String) {

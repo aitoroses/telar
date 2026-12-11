@@ -101,7 +101,9 @@ pub(super) fn load_host_state(dir: &Path) -> Result<LoadedHost, String> {
     for (source, hash) in admitted.local_imports {
         fingerprint.insert(source, Some(hash));
     }
-    let config = parse_host_config_from_value(&admitted.config, admitted.spec, dir.to_path_buf())?;
+    let mut config =
+        parse_host_config_from_value(&admitted.config, admitted.spec, dir.to_path_buf())?;
+    config.js_pool = Some(admitted.js_pool);
     Ok(LoadedHost {
         config,
         module: admitted.module,

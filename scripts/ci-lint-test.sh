@@ -5,29 +5,42 @@ repo="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 failed=0
+case_idx=0
+max_jobs="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+pids=()
 
-fixture() {
-  local file="${1%%:*}" edit="${1#*:}"
-  rm -rf "$work/workflows"
-  cp -R "$repo/.github/workflows" "$work/workflows"
-  cp "$repo/release-please-config.json" "$work/release-please-config.json"
+run_case() {
+  local id="$1" want="$2" label="$3" edit="$4" message="${5:-}"
+  local cdir="$work/c$id" out status=0
+  mkdir -p "$cdir"
+  cp -R "$repo/.github/workflows" "$cdir/workflows"
+  cp "$repo/release-please-config.json" "$cdir/release-please-config.json"
+  local file="${edit%%:*}" expr="${edit#*:}"
   if [ "$file" = release-please-config.json ]; then
-    yq -i -o=json "$edit" "$work/$file"
-  elif [ -n "$1" ]; then
-    yq -i "$edit" "$work/workflows/$file"
+    yq -i -o=json "$expr" "$cdir/$file"
+  elif [ -n "$edit" ]; then
+    yq -i "$expr" "$cdir/workflows/$file"
   fi
+  out="$("$repo/scripts/ci-lint.sh" "$cdir/workflows" "$cdir/release-please-config.json" 2>&1)" || status=$?
+  if [ "$want" = pass ] && [ "$status" -ne 0 ]; then
+    echo "ci-lint-test: $label: want pass, got exit $status: $out" >&2
+    return 1
+  elif [ "$want" = fail ] && { [ "$status" -eq 0 ] || [[ "$out" != *"$message"* ]]; }; then
+    echo "ci-lint-test: $label: want a failure naming '$message', got exit $status: $out" >&2
+    return 1
+  fi
+  return 0
 }
 
 expect() {
-  local want="$1" label="$2" edit="$3" message="${4:-}" out status=0
-  fixture "$edit"
-  out="$("$repo/scripts/ci-lint.sh" "$work/workflows" "$work/release-please-config.json" 2>&1)" || status=$?
-  if [ "$want" = pass ] && [ "$status" -ne 0 ]; then
-    echo "ci-lint-test: $label: want pass, got exit $status: $out" >&2
-    failed=1
-  elif [ "$want" = fail ] && { [ "$status" -eq 0 ] || [[ "$out" != *"$message"* ]]; }; then
-    echo "ci-lint-test: $label: want a failure naming '$message', got exit $status: $out" >&2
-    failed=1
+  case_idx=$((case_idx + 1))
+  run_case "$case_idx" "$@" &
+  pids+=("$!")
+  if [ "${#pids[@]}" -ge "$max_jobs" ]; then
+    for pid in "${pids[@]}"; do
+      wait "$pid" || failed=1
+    done
+    pids=()
   fi
 }
 
@@ -128,6 +141,10 @@ if [ "$status" -ne 0 ]; then
   echo "ci-lint-test: guild caller without release-pr.yml: want pass, got exit $status: $out" >&2
   failed=1
 fi
+
+for pid in "${pids[@]}"; do
+  wait "$pid" || failed=1
+done
 
 if [ "$failed" -ne 0 ]; then
   exit 1

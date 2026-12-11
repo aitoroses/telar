@@ -15,7 +15,12 @@ for arg in "$@"; do
   esac
 done
 
-metadata="$(cargo metadata --locked --format-version 1 --no-deps)"
+metadata=""
+load_metadata() {
+  if [ -z "$metadata" ]; then
+    metadata="$(cargo metadata --locked --format-version 1 --no-deps)"
+  fi
+}
 
 changed_files() {
   if [ -n "${TELAR_TEST_CHANGED+set}" ]; then
@@ -31,14 +36,71 @@ changed_files() {
   { git diff --name-only "$base"; git ls-files --others --exclude-standard; } | sort -u
 }
 
+plan_scripts() {
+  local files="$1" out=() f
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    case "$f" in
+      scripts/explore-lock.sh|scripts/explore-lock-test.sh)
+        out+=(scripts/explore-lock-test.sh) ;;
+      scripts/test.sh|scripts/test-plan-test.sh)
+        out+=(scripts/test-plan-test.sh) ;;
+      scripts/ci-lint.sh|scripts/ci-lint-test.sh|release-please-config.json)
+        out+=(scripts/ci-lint-test.sh) ;;
+      scripts/release-cut-test.sh)
+        out+=(scripts/release-cut-test.sh) ;;
+      .github/workflows/ci.yml)
+        out+=(scripts/ci-lint-test.sh scripts/release-cut-test.sh scripts/check-installation-compat-test.sh) ;;
+      .github/workflows/release*.yml)
+        out+=(scripts/ci-lint-test.sh scripts/release-cut-test.sh) ;;
+      .github/workflows/*)
+        out+=(scripts/ci-lint-test.sh) ;;
+      scripts/check-installation-compat.sh|scripts/check-installation-compat-test.sh)
+        out+=(scripts/check-installation-compat-test.sh) ;;
+      justfile|.)
+        out=(
+          scripts/explore-lock-test.sh
+          scripts/test-plan-test.sh
+          scripts/release-cut-test.sh
+          scripts/ci-lint-test.sh
+          scripts/check-installation-compat-test.sh
+        ) ;;
+    esac
+  done <<<"$files"
+  if [ "${#out[@]}" -gt 0 ]; then
+    printf '%s\n' "${out[@]}" | LC_ALL=C sort -u
+  fi
+}
+
+is_script_only_file() {
+  case "$1" in
+    scripts/ci-lint.sh|scripts/ci-lint-test.sh|scripts/release-cut-test.sh|scripts/check-installation-compat.sh|scripts/check-installation-compat-test.sh|scripts/explore-lock-test.sh|scripts/test-plan-test.sh|.github/workflows/*|release-please-config.json)
+      return 0 ;;
+    *)
+      return 1 ;;
+  esac
+}
+
 plan() {
-  local files
-  files="$(changed_files | sed '/^$/d')"
+  local files="$1" rust_files="" f
   if [ -z "$files" ]; then
     echo none
     return
   fi
-  jq -r --arg files "$files" '
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if ! is_script_only_file "$f"; then
+      rust_files="${rust_files:+${rust_files}$'\n'}${f}"
+    fi
+  done <<<"$files"
+  if [ -z "$rust_files" ]; then
+    local scripts
+    scripts="$(plan_scripts "$files" | paste -sd' ' -)"
+    echo "scripts ${scripts}"
+    return
+  fi
+  load_metadata
+  jq -r --arg files "$rust_files" '
     .workspace_root as $root
     | [.packages[] | {name, dir: (.manifest_path | ltrimstr($root + "/") | rtrimstr("/Cargo.toml")), deps: [.dependencies[] | select(.path != null) | .name]}] as $pkgs
     | [$files | split("\n")[] | . as $f | ([$pkgs[] | select(.dir as $d | $f | startswith($d + "/")) | .name] | first) // "ALL"] as $seeds
@@ -50,11 +112,50 @@ plan() {
       end' <<<"$metadata"
 }
 
+run_scripts_parallel() {
+  local scripts=("$@")
+  [ "${#scripts[@]}" -gt 0 ] || return 0
+  local tmp pids=() s i=0 failed=0
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' RETURN
+  for s in "${scripts[@]}"; do
+    i=$((i + 1))
+    "$s" >"$tmp/$i.out" 2>"$tmp/$i.err" &
+    pids+=("$!:$i:$s")
+  done
+  for entry in "${pids[@]}"; do
+    local pid="${entry%%:*}" rest="${entry#*:}"
+    local idx="${rest%%:*}" name="${rest#*:}"
+    if ! wait "$pid"; then
+      echo "test: $name failed:" >&2
+      cat "$tmp/$idx.out" >&2
+      cat "$tmp/$idx.err" >&2
+      failed=1
+    else
+      cat "$tmp/$idx.out"
+    fi
+  done
+  return "$failed"
+}
+
+files="$(changed_files | sed '/^$/d')"
 if [ "$all" -eq 1 ]; then
   selected=all
+  selected_scripts=(
+    scripts/explore-lock-test.sh
+    scripts/test-plan-test.sh
+    scripts/release-cut-test.sh
+    scripts/ci-lint-test.sh
+    scripts/check-installation-compat-test.sh
+  )
 else
-  selected="$(plan)"
+  selected="$(plan "$files")"
+  selected_scripts=()
+  while IFS= read -r s; do
+    [ -n "$s" ] && selected_scripts+=("$s")
+  done < <(plan_scripts "$files")
 fi
+
 if [ "$plan_only" -eq 1 ]; then
   echo "$selected"
   exit 0
@@ -65,16 +166,28 @@ case "$selected" in
     echo "test: nothing changed against ${TELAR_MAIN:-origin/main}; just test --all runs everything"
     exit 0
     ;;
+  scripts\ *)
+    echo "test: ${selected}"
+    run_scripts_parallel "${selected_scripts[@]}"
+    exit 0
+    ;;
   all) packages="" ;;
   affected\ *) packages="${selected#affected }" ;;
 esac
 echo "test: ${selected}"
 
+if [ "${#selected_scripts[@]}" -gt 0 ]; then
+  run_scripts_parallel "${selected_scripts[@]}"
+fi
+
 filter=()
+doc_args=(--workspace)
 if [ -n "$packages" ]; then
   expr=""
+  doc_args=()
   for pkg in $packages; do
     expr="${expr:+$expr | }package($pkg)"
+    doc_args+=(-p "$pkg")
   done
   filter=(-E "$expr")
 fi
@@ -84,10 +197,11 @@ if [ -z "$packages" ] || [[ " $packages " == *" telar-core "* ]]; then
   lock=(scripts/explore-lock.sh)
 fi
 ${lock[@]+"${lock[@]}"} cargo nextest run --workspace --locked ${filter[@]+"${filter[@]}"}
-cargo test --doc --workspace --locked
+cargo test --doc "${doc_args[@]}" --locked
 
 if [ -z "$packages" ] || [[ " $packages " == *" telar-cli "* ]]; then
   pnpm --dir packages/telar test
+  load_metadata
   TELAR="$(jq -r .target_directory <<<"$metadata")/debug/telar"
   export TELAR
   examples/score/check.sh

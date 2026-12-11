@@ -30,13 +30,6 @@ lint:
 # Explore uses TELAR_EXPLORE_WORKERS (default min(4, cores)) and one of TELAR_EXPLORE_SLOTS (default 2) locks ${TMPDIR:-/tmp}/telar-explore.lock.N.
 # Runs the crates changed against origin/main and their dependents; a change outside crates/ runs everything, and so does --all.
 test *args:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    scripts/explore-lock-test.sh
-    scripts/test-plan-test.sh
-    scripts/release-cut-test.sh
-    scripts/ci-lint-test.sh
-    scripts/check-installation-compat-test.sh
     scripts/test.sh {{args}}
 
 # Deep explore uses TELAR_EXPLORE_WORKERS and one of the TELAR_EXPLORE_SLOTS locks.

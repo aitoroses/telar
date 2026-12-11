@@ -5,7 +5,7 @@ use telar_core::case::{ReadSnapshot, replay_view_from_store_with};
 use telar_core::seat::Principal;
 use telar_core::world::Clock;
 use telar_scenario::runner::{READ_MODEL_TABLES, read_model_tables, select_in_principal_view};
-use telar_store::sqlite::{SelectError, SelectedRow, SqliteTrailStore};
+use telar_store::sqlite::{SelectError, SelectOutcome, SelectQuery, SelectedRow, SqliteTrailStore};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Now {
@@ -31,6 +31,18 @@ pub(super) fn select_with_read_model(
             select_in_view(store, (sql, params), now, (principal, &viewed))
         }
     }
+}
+
+pub(super) fn select_many_installation(
+    store: &SqliteTrailStore,
+    queries: &[SelectQuery<'_>],
+    now: Now,
+) -> Result<Vec<SelectOutcome>, SelectError> {
+    store.select_many(queries, &READ_MODEL_TABLES, &mut || {
+        let viewed = Viewed::replay(store, &Principal::Installation)?;
+        let now_ms = resolve_now(viewed.last_at, now)?;
+        Ok(read_model_tables(&viewed.snapshot, now_ms))
+    })
 }
 
 pub(super) fn select_in_view(

@@ -1,7 +1,10 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use telar_scenario::loader::{LoadedScenario, ScenarioInput, load_scenario_from_str};
+    use telar_scenario::loader::{
+        LoadedScenario, ScenarioInput, SpecAdmissionCache, load_scenario_from_str,
+        load_scenario_from_value_cached,
+    };
 
     const SPEC: &str = include_str!("../../../../docs/design/examples/t2-gated-check.spec.json");
     const SCEN: &str =
@@ -193,5 +196,32 @@ mod tests {
         let errs = load_scenario_from_str(&shape_and_semantic.to_string(), None, "").unwrap_err();
         let paths: Vec<&str> = errs.iter().map(|i| i.path.as_str()).collect();
         assert_eq!(paths, vec!["spec.profile"]);
+    }
+
+    #[test]
+    fn spec_admission_cache_deduplicates_valid_specs_and_still_refuses_invalid() {
+        let cache = SpecAdmissionCache::new();
+        let first_val = gated();
+        let mut second_val = gated();
+        second_val["id"] = json!("second-scenario");
+        let first = load_scenario_from_value_cached(&first_val, &cache).unwrap();
+        let second = load_scenario_from_value_cached(&second_val, &cache).unwrap();
+        let uncached = load(&second_val.to_string());
+        assert_eq!(
+            first.spec.cases().cases_hash(),
+            second.spec.cases().cases_hash()
+        );
+        assert_eq!(second.id, uncached.id);
+        assert_eq!(second.steps, uncached.steps);
+
+        let mut bad_title = gated();
+        bad_title["title"] = json!(99);
+        let errs = load_scenario_from_value_cached(&bad_title, &cache).unwrap_err();
+        assert_eq!(errs[0].path, "title");
+
+        let mut bad_spec = gated();
+        bad_spec["spec"]["profile"] = json!("bogus");
+        let errs = load_scenario_from_value_cached(&bad_spec, &cache).unwrap_err();
+        assert_eq!(errs[0].path, "spec.profile");
     }
 }

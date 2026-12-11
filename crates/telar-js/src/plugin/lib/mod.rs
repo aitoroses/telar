@@ -292,6 +292,7 @@ pub struct JsPlugin {
     runtime: InterruptSlot,
     startup_expired: AssertUnwindSafe<StartupCheck>,
     allowed_capabilities: BTreeSet<String>,
+    declared_capabilities: BTreeSet<String>,
     process_bridge: AssertUnwindSafe<SharedProcessBridge>,
     files_bridge: AssertUnwindSafe<SharedFilesBridge>,
     network_bridge: AssertUnwindSafe<SharedNetworkBridge>,
@@ -438,6 +439,7 @@ impl JsPlugin {
             runtime: slot,
             startup_expired: AssertUnwindSafe(startup_expired),
             allowed_capabilities: host.allowed_capabilities,
+            declared_capabilities: BTreeSet::new(),
             process_bridge: AssertUnwindSafe(host.process_bridge),
             files_bridge: AssertUnwindSafe(host.files_bridge),
             network_bridge: AssertUnwindSafe(host.network_bridge),
@@ -458,30 +460,66 @@ impl JsPlugin {
             },
         )?;
         let declared_caps = validate_declare_capabilities(&line, &self.allowed_capabilities)?;
-        if declared_caps.contains("process")
-            && let Some(bridge) = self.process_bridge.0.take()
-        {
-            self.context
-                .with(|ctx| install_process_bridge(&ctx, bridge))?;
-        }
-        if declared_caps.contains("files")
-            && let Some(bridge) = self.files_bridge.0.take()
-        {
-            self.context
-                .with(|ctx| install_files_bridge(&ctx, bridge))?;
-        }
-        if declared_caps.contains("network")
-            && let Some(bridge) = self.network_bridge.0.take()
-        {
-            self.context
-                .with(|ctx| install_network_bridge(&ctx, bridge))?;
-        }
-        if declared_caps.contains("read")
-            && let Some(bridge) = self.read_bridge.0.take()
-        {
-            self.context.with(|ctx| install_read_bridge(&ctx, bridge))?;
-        }
+        self.declared_capabilities = declared_caps;
+        let host = JsHostPowers {
+            allowed_capabilities: self.allowed_capabilities.clone(),
+            process_bridge: self.process_bridge.0.take(),
+            files_bridge: self.files_bridge.0.take(),
+            network_bridge: self.network_bridge.0.take(),
+            read_bridge: self.read_bridge.0.take(),
+        };
+        self.rebind_host(host)?;
         Ok(line)
+    }
+
+    pub fn rebind_host(&mut self, host: JsHostPowers) -> Result<(), JsError> {
+        for cap in &self.declared_capabilities {
+            if !host.allowed_capabilities.contains(cap) {
+                return Err(JsError::InvalidDeclare {
+                    message: format!("declare.capabilities entry {cap:?} is not granted"),
+                });
+            }
+        }
+        self.allowed_capabilities = host.allowed_capabilities;
+        let declared = &self.declared_capabilities;
+        self.context.with(|ctx| {
+            apply_bridge_global(
+                &ctx,
+                declared
+                    .contains("process")
+                    .then_some(())
+                    .and(host.process_bridge),
+                install_process_bridge,
+                &["__telar_process", "__telar_roots"],
+            )?;
+            apply_bridge_global(
+                &ctx,
+                declared
+                    .contains("files")
+                    .then_some(())
+                    .and(host.files_bridge),
+                install_files_bridge,
+                &["__telar_files"],
+            )?;
+            apply_bridge_global(
+                &ctx,
+                declared
+                    .contains("network")
+                    .then_some(())
+                    .and(host.network_bridge),
+                install_network_bridge,
+                &["__telar_network"],
+            )?;
+            apply_bridge_global(
+                &ctx,
+                declared
+                    .contains("read")
+                    .then_some(())
+                    .and(host.read_bridge),
+                install_read_bridge,
+                &["__telar_read"],
+            )
+        })
     }
 
     pub fn call_line(
@@ -573,6 +611,22 @@ fn evaluate_module(
     }
     let ns = evaluated.namespace().catch(ctx).map_err(map_caught)?;
     Ok(Persistent::save(ctx, ns))
+}
+
+fn apply_bridge_global<T>(
+    ctx: &Ctx<'_>,
+    bridge: Option<T>,
+    install: impl FnOnce(&Ctx<'_>, T) -> Result<(), JsError>,
+    names: &[&str],
+) -> Result<(), JsError> {
+    if let Some(bridge) = bridge {
+        return install(ctx, bridge);
+    }
+    let globals = ctx.globals();
+    for name in names {
+        globals.remove(*name).catch(ctx).map_err(map_caught)?;
+    }
+    Ok(())
 }
 
 fn install_process_bridge(ctx: &Ctx<'_>, bridge: Arc<dyn JsProcessBridge>) -> Result<(), JsError> {

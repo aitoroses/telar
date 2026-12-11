@@ -650,7 +650,8 @@ fn create_granted_roots(config: &HostConfig, granted: &Path) -> Result<(), Strin
 }
 
 pub(super) struct InstallationWorld {
-    transport: JsTransport,
+    transport: Option<JsTransport>,
+    pool: Option<Arc<super::js_transport::JsPool>>,
     bridge: Arc<GrantedProcess<HostProcess>>,
     files_bridge: Arc<GrantedJsFilesBridge>,
     network_bridge: Arc<GrantedJsNetworkBridge>,
@@ -660,15 +661,40 @@ pub(super) struct InstallationWorld {
     call_seq: u64,
 }
 
+impl Drop for InstallationWorld {
+    fn drop(&mut self) {
+        if let (Some(pool), Some(transport)) = (&self.pool, self.transport.take()) {
+            pool.release(transport);
+        }
+    }
+}
+
+type WorldTransport = (JsTransport, Option<Arc<super::js_transport::JsPool>>);
+
+fn acquire_world_transport(
+    config: &HostConfig,
+    bridges: HostBridges,
+) -> Result<WorldTransport, String> {
+    if let Some(pool) = &config.js_pool {
+        let transport = pool
+            .acquire_powers(bridges, CallDeadline::default_call())
+            .map_err(|e| format!("RUNNER_ERROR: {e}"))?;
+        return Ok((transport, Some(Arc::clone(pool))));
+    }
+    let Some((_source, module)) =
+        verified_installation_in(&config.checkout_dir).map_err(|r| render_refusal(&r))?
+    else {
+        return Err(String::from(
+            "RUNNER_ERROR: no installation module found to fill runner points",
+        ));
+    };
+    let transport = JsTransport::open_with_powers(&module, bridges, CallDeadline::default_call())
+        .map_err(|e| format!("RUNNER_ERROR: {e}"))?;
+    Ok((transport, None))
+}
+
 impl InstallationWorld {
     pub(super) fn open(config: &HostConfig, home: &InstallationHome) -> Result<Self, String> {
-        let Some((_source, module)) =
-            verified_installation_in(&config.checkout_dir).map_err(|r| render_refusal(&r))?
-        else {
-            return Err(String::from(
-                "RUNNER_ERROR: no installation module found to fill runner points",
-            ));
-        };
         let granted = home.state_dir.join(GRANTED_ROOTS_DIR);
         create_granted_roots(config, &granted)?;
         let roots = WorldRoots {
@@ -691,12 +717,11 @@ impl InstallationWorld {
             network: Some(dyn_network(Arc::clone(&network_bridge))),
             read: Some(dyn_read(Arc::clone(&reader))),
         };
-        let transport =
-            JsTransport::open_with_powers(&module, bridges, CallDeadline::default_call())
-                .map_err(|e| format!("RUNNER_ERROR: {e}"))?;
+        let (transport, pool) = acquire_world_transport(config, bridges)?;
         let reader = declares_read(transport.declaration()).then_some(reader);
         Ok(Self {
-            transport,
+            transport: Some(transport),
+            pool,
             bridge,
             files_bridge,
             network_bridge,
@@ -739,7 +764,9 @@ impl InstallationWorld {
     }
 
     fn declared_runners(&mut self) -> Vec<String> {
-        query_runner_ids(&mut self.transport)
+        self.transport
+            .as_mut()
+            .map_or_else(Vec::new, query_runner_ids)
     }
 
     fn verify_runner_route(
@@ -748,7 +775,10 @@ impl InstallationWorld {
         id: &str,
         options: &BTreeMap<String, ExactJson>,
     ) -> Result<(), String> {
-        verify_runner_route_on_transport(&mut self.transport, path, id, options)
+        let Some(transport) = self.transport.as_mut() else {
+            return Err(String::from("RUNNER_ERROR: runner transport closed"));
+        };
+        verify_runner_route_on_transport(transport, path, id, options)
             .map_err(|r| render_refusal(&r))
     }
 
@@ -817,7 +847,9 @@ impl InstallationWorld {
         let deadline_ms = deadline_utc_ms(deadline);
         drop(self.bridge.executor().take_runs());
         let deadline_guard = self.bridge.executor().enter_deadline(deadline);
-        let transport = &mut self.transport;
+        let Some(transport) = self.transport.as_mut() else {
+            return Err(String::from("RUNNER_ERROR: runner transport closed"));
+        };
         let granted = exchange_granted(&bridges, point, args, |args| {
             let frame = StdioFrame::Call {
                 id: id.clone(),

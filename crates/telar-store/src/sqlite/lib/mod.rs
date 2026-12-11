@@ -136,6 +136,9 @@ pub struct SqliteTrailStore {
     db: GrantedSqlite,
 }
 
+pub type SelectQuery<'a> = (&'a str, &'a Map<String, Value>);
+pub type SelectOutcome = Result<Vec<SelectedRow>, SelectError>;
+
 impl SqliteTrailStore {
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let db = GrantedSqlite::open_in_memory().map_err(|err| map_files_err(&err))?;
@@ -302,48 +305,108 @@ impl SqliteTrailStore {
         tables: &[ReadTable],
         fill: &mut FillReadModel<'_>,
     ) -> Result<Vec<SelectedRow>, SelectError> {
+        let mut results = self.select_many(&[(sql, params)], tables, fill)?;
+        results.pop().unwrap_or_else(|| Ok(Vec::new()))
+    }
+
+    pub fn select_many(
+        &self,
+        queries: &[SelectQuery<'_>],
+        tables: &[ReadTable],
+        fill: &mut FillReadModel<'_>,
+    ) -> Result<Vec<SelectOutcome>, SelectError> {
         let store_err = |err: &FilesError| SelectError::Store(map_files_err(err));
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.reset_temp_tables(tables)?;
+        let mut filled = false;
+        let mut results = Vec::with_capacity(queries.len());
+        for (sql, params) in queries {
+            let outcome = self.db.select_prepared(
+                sql,
+                |read, names| {
+                    self.ensure_temp_tables_filled(&mut filled, tables, read, fill)?;
+                    bind_by_name(names, params).map_err(SelectError::Params)
+                },
+                store_err,
+                row_object,
+            );
+            results.push(outcome);
+        }
+        Ok(results)
+    }
+
+    fn ensure_temp_tables_filled(
+        &self,
+        filled: &mut bool,
+        tables: &[ReadTable],
+        read: &BTreeSet<String>,
+        fill: &mut FillReadModel<'_>,
+    ) -> Result<(), SelectError> {
+        if *filled || !tables.iter().any(|table| read.contains(table.name)) {
+            return Ok(());
+        }
+        self.populate_temp_tables(tables, fill)?;
+        *filled = true;
+        Ok(())
+    }
+
+    fn reset_temp_tables(&self, tables: &[ReadTable]) -> Result<(), SelectError> {
+        if tables.is_empty() {
+            return Ok(());
+        }
+        let mut ddl = String::new();
         for table in tables {
-            self.db
-                .execute_batch(&format!(
-                    "DROP TABLE IF EXISTS temp.{0}; CREATE TEMP TABLE {0} ({1})",
-                    table.name,
-                    table.columns.join(", ")
-                ))
-                .map_err(|e| store_err(&e))?;
+            ddl.push_str("DROP TABLE IF EXISTS temp.");
+            ddl.push_str(table.name);
+            ddl.push_str("; CREATE TEMP TABLE ");
+            ddl.push_str(table.name);
+            ddl.push_str(" (");
+            ddl.push_str(&table.columns.join(", "));
+            ddl.push_str(");");
         }
-        let read = self.db.tables_read(sql).map_err(|e| store_err(&e))?;
-        if tables.iter().any(|table| read.contains(table.name)) {
-            let rows = fill().map_err(SelectError::ReadModel)?;
-            for (table, rows) in tables.iter().zip(&rows) {
-                self.insert_rows(table, rows).map_err(|e| store_err(&e))?;
-            }
-        }
-        let names = self.db.parameter_names(sql).map_err(|e| store_err(&e))?;
-        let bound = bind_by_name(&names, params).map_err(SelectError::Params)?;
-        let refs: Vec<&dyn ToSql> = bound.iter().map(|value| -> &dyn ToSql { value }).collect();
         self.db
-            .execute_batch("PRAGMA query_only = ON")
-            .map_err(|e| store_err(&e))?;
-        let rows = self
-            .db
-            .query_rows(sql, &refs, row_object)
-            .map_err(|e| store_err(&e));
+            .execute_batch(&ddl)
+            .map_err(|e| SelectError::Store(map_files_err(&e)))
+    }
+
+    fn populate_temp_tables(
+        &self,
+        tables: &[ReadTable],
+        fill: &mut FillReadModel<'_>,
+    ) -> Result<(), SelectError> {
+        let store_err = |err: &FilesError| SelectError::Store(map_files_err(err));
+        let rows = fill().map_err(SelectError::ReadModel)?;
         self.db
             .execute_batch("PRAGMA query_only = OFF")
             .map_err(|e| store_err(&e))?;
-        rows
+        let inserted = (|| {
+            self.db.execute_batch("BEGIN")?;
+            for (table, table_rows) in tables.iter().zip(&rows) {
+                self.insert_rows(table, table_rows)?;
+            }
+            self.db.execute_batch("COMMIT")
+        })();
+        if inserted.is_err() {
+            drop(self.db.execute_batch("ROLLBACK"));
+        }
+        let on = self.db.execute_batch("PRAGMA query_only = ON");
+        inserted.map_err(|e| store_err(&e))?;
+        on.map_err(|e| store_err(&e))
     }
 
     fn insert_rows(&self, table: &ReadTable, rows: &TableRows) -> Result<(), FilesError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
         let marks = vec!["?"; table.columns.len()].join(", ");
         let sql = format!("INSERT INTO temp.{} VALUES ({marks})", table.name);
-        for row in rows {
-            let cells: Vec<SqlValue> = row.iter().map(cell).collect();
-            let refs: Vec<&dyn ToSql> = cells.iter().map(|value| -> &dyn ToSql { value }).collect();
-            self.db.execute(&sql, &refs)?;
-        }
-        Ok(())
+        let prepared_rows: Vec<Vec<SqlValue>> = rows
+            .iter()
+            .map(|row| row.iter().map(cell).collect())
+            .collect();
+        self.db.execute_rows(&sql, &prepared_rows)
     }
 }
 
