@@ -330,23 +330,27 @@ libc = "0.2"
     #[test]
     fn a_planted_watch_recv_timeout_in_a_test_fails_rules_sh_and_names_the_helper() {
         let old_watch_test = "struct WatchPipe { lines: Receiver<Option<String>> }\nimpl WatchPipe {\n    fn next_json(&self) -> String {\n        self.lines.recv_timeout(Duration::from_secs(10)).unwrap().unwrap()\n    }\n}\nfn completion_fast() {\n    let start = Instant::now();\n    assert!(start.elapsed() < Duration::from_millis(300));\n}\n";
-        let prod_clock = "pub fn wait(&self, timeout: Duration) {\n    let _ = self.rx.recv_timeout(timeout);\n}\n";
+        let prod_with_test = "pub fn wait(&self, timeout: Duration) {\n    let _ = self.rx.recv_timeout(timeout);\n}\n#[test]\nfn unrelated_unit_test() {\n    assert_eq!(1, 1);\n}\n";
+        let explore_mod = "#[cfg(test)]\nmod tests;\n#[cfg(test)]\nmod unit_checks;\n";
         let out_of_line_mod = "fn helper_wait(rx: &Receiver<()>) {\n    assert!(rx.recv_timeout(std::time::Duration::from_secs(1)).is_ok());\n}\n#[test]\nfn calls_helper() {\n    let (_tx, rx) = channel();\n    helper_wait(&rx);\n}\n";
         let ts_test =
             "import { setTimeout as delay } from \"node:timers/promises\";\nawait delay(50);\n";
+        let ts_fake_clock = "const clock = { setTimeout: (cb: () => void, _ms: number) => cb(), setInterval: (cb: () => void, _ms: number) => cb() };\nclock.setTimeout(() => {}, 50);\nclock.setInterval(() => {}, 50);\n";
         let files = [
-            ("crates/demo/src/lib.rs", prod_clock),
+            ("crates/demo/src/lib.rs", prod_with_test),
+            ("crates/demo/src/explore/mod.rs", explore_mod),
             ("crates/demo/src/explore/tests.rs", out_of_line_mod),
             ("crates/demo/src/explore/unit_checks.rs", out_of_line_mod),
             ("crates/demo/tests/suite/watch.rs", old_watch_test),
             ("packages/telar/tests/watch.test.ts", ts_test),
+            ("packages/telar/tests/fake_clock.test.ts", ts_fake_clock),
         ];
-        let tracked = files.map(|(path, _)| path);
-        let dir = repository("wall-clock-test", &files, &tracked);
+        let dir = repository("wall-clock-test", &files, &files.map(|(p, _)| p));
         install_wall_clock_rules(&dir);
         rules_sh(&dir, &["check"])
             .code(1)
             .stdout(contains("crates/demo/src/lib.rs").not())
+            .stdout(contains("packages/telar/tests/fake_clock.test.ts").not())
             .stdout(contains("crates/demo/src/explore/tests.rs:2:"))
             .stdout(contains("crates/demo/src/explore/unit_checks.rs:2:"))
             .stdout(contains("crates/demo/tests/suite/watch.rs:4:"))

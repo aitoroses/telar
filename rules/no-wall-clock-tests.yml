@@ -634,8 +634,14 @@ rule:
     - any:
         - pattern: setTimeout($$$)
         - pattern: setInterval($$$)
-        - pattern: $X.setTimeout($$$)
-        - pattern: $X.setInterval($$$)
+        - pattern: globalThis.setTimeout($$$)
+        - pattern: globalThis.setInterval($$$)
+        - pattern: window.setTimeout($$$)
+        - pattern: window.setInterval($$$)
+        - pattern: global.setTimeout($$$)
+        - pattern: global.setInterval($$$)
+        - pattern: self.setTimeout($$$)
+        - pattern: self.setInterval($$$)
         - kind: import_statement
           has:
             field: source

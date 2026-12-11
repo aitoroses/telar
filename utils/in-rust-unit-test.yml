@@ -14,12 +14,16 @@ rule:
           regex: (cfg\(test\)|^#\[test\]$)
     - inside:
         stopBy: end
+        kind: impl_item
+        follows:
+          stopBy:
+            not:
+              kind: attribute_item
+          kind: attribute_item
+          regex: cfg\(test\)
+    - inside:
+        stopBy: end
         kind: source_file
         has:
-          kind: function_item
-          follows:
-            stopBy:
-              not:
-                kind: attribute_item
-            kind: attribute_item
-            regex: ^#\[test\]$
+          kind: inner_attribute_item
+          regex: cfg\(test\)

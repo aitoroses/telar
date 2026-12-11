@@ -12,11 +12,13 @@ invalid:
 id: no-wall-clock-tests-rust-unit-sleep
 valid:
   - "fn wait_prod() { std::thread::sleep(Duration::from_millis(10)); }"
+  - "pub fn wait_prod() { std::thread::sleep(Duration::from_millis(10)); }\n#[test]\nfn unrelated_test() { assert_eq!(1, 1); }"
   - "#[cfg(test)]\nmod tests { fn t() { let mut clock = ManualClock::new(TimestampMs::new(1_000)); clock.advance_ms(500); } }"
 invalid:
   - "#[cfg(test)]\nmod tests { fn t() { thread::sleep(Duration::from_millis(50)); } }"
   - "#[test]\nfn t() { std::thread::sleep(Duration::from_millis(50)); }"
-  - "fn helper() { thread::sleep(Duration::from_millis(50)); }\n#[test]\nfn t() { helper(); }"
+  - "#[cfg(test)]\nfn helper() { thread::sleep(Duration::from_millis(50)); }"
+  - "#![cfg(test)]\nfn helper() { thread::sleep(Duration::from_millis(50)); }"
 ---
 id: no-wall-clock-tests-rust-elapsed
 valid:
@@ -32,11 +34,12 @@ invalid:
 id: no-wall-clock-tests-rust-unit-elapsed
 valid:
   - "fn prod() { let start = Instant::now(); let _ = start.elapsed(); }"
+  - "pub fn prod() { let start = Instant::now(); let _ = start.elapsed(); }\n#[test]\nfn unrelated_test() { assert_eq!(1, 1); }"
   - "#[cfg(test)]\nmod tests { fn t() { let (checks, _) = expire_at_check(2); let _ = checks; } }"
 invalid:
   - "#[cfg(test)]\nmod tests { fn t() { let start = Instant::now(); assert!(start.elapsed() < Duration::from_millis(300)); } }"
   - "#[test]\nfn t() { assert!(start.elapsed() < Duration::from_millis(300)); }"
-  - "fn measure() { let start = Instant::now(); assert!(start.elapsed() < Duration::from_millis(300)); }\n#[test]\nfn t() { measure(); }"
+  - "#[cfg(test)]\nfn measure() { let start = Instant::now(); assert!(start.elapsed() < Duration::from_millis(300)); }"
 ---
 id: no-wall-clock-tests-rust-system-time
 valid:
@@ -49,10 +52,11 @@ invalid:
 id: no-wall-clock-tests-rust-unit-system-time
 valid:
   - "fn prod_now() -> SystemTime { SystemTime::now() }"
+  - "pub fn prod_now() -> SystemTime { SystemTime::now() }\n#[test]\nfn unrelated_test() { assert_eq!(1, 1); }"
   - "#[cfg(test)]\nmod tests { fn t() { let _ = ManualClock::new(TimestampMs::new(0)); } }"
 invalid:
   - "#[cfg(test)]\nmod tests { fn t() { let _ = SystemTime::now(); } }"
-  - "fn now_helper() -> SystemTime { SystemTime::now() }\n#[test]\nfn t() { let _ = now_helper(); }"
+  - "#[cfg(test)]\nfn now_helper() -> SystemTime { SystemTime::now() }"
 ---
 id: no-wall-clock-tests-rust-recv-timeout
 valid:
@@ -68,10 +72,12 @@ invalid:
 id: no-wall-clock-tests-rust-unit-recv-timeout
 valid:
   - "fn prod_wait(&self, timeout: Duration) { let _ = self.rx.recv_timeout(timeout); }"
+  - "pub fn prod_wait(rx: &Receiver<()>) { let _ = rx.recv_timeout(Duration::from_secs(1)); }\n#[test]\nfn unrelated_test() { assert_eq!(1, 1); }"
   - "#[cfg(test)]\nmod tests { fn t() { watch_case_with_source(env, &query, source, &mut out, &mut err); } }"
 invalid:
   - "#[cfg(test)]\nmod tests { fn wait_until_expired(rx: Receiver<()>) { let _ = rx.recv_timeout(Duration::from_millis(1)); } }"
-  - "fn wait_helper(rx: &Receiver<()>) { assert!(rx.recv_timeout(std::time::Duration::from_secs(1)).is_ok()); }\n#[test]\nfn t() { let (_tx, rx) = channel(); wait_helper(&rx); }"
+  - "#[cfg(test)]\nfn wait_helper(rx: &Receiver<()>) { assert!(rx.recv_timeout(std::time::Duration::from_secs(1)).is_ok()); }"
+  - "#![cfg(test)]\nfn wait_helper(rx: &Receiver<()>) { assert!(rx.recv_timeout(std::time::Duration::from_secs(1)).is_ok()); }"
 ---
 id: no-wall-clock-tests-rust-wait-until
 valid:
@@ -86,27 +92,33 @@ invalid:
 id: no-wall-clock-tests-rust-unit-wait-until
 valid:
   - "fn prod_loop(clock: &ClockPower) { clock.wait_interval(Duration::from_millis(50)); }"
+  - "pub fn prod_loop(clock: &ClockPower) { clock.wait_interval(Duration::from_millis(50)); }\n#[test]\nfn unrelated_test() { assert_eq!(1, 1); }"
   - "#[cfg(test)]\nmod tests { fn t() { let mut clock = ManualClock::new(TimestampMs::new(0)); clock.advance_ms(50); } }"
 invalid:
   - "#[cfg(test)]\nmod tests { fn t() { wait_until(Duration::from_secs(1), \"ready\", || true).unwrap(); } }"
   - "#[cfg(test)]\nmod tests { fn t(clock: &ClockPower) { clock.wait_interval(Duration::from_millis(10)); } }"
-  - "fn poll() { wait_until(Duration::from_secs(1), \"ready\", || true).unwrap(); }\n#[test]\nfn t() { poll(); }"
+  - "#[cfg(test)]\nfn poll() { wait_until(Duration::from_secs(1), \"ready\", || true).unwrap(); }"
 ---
 id: no-wall-clock-tests-ts-timers
 valid:
   - "const clock = createFakeClock(\"2026-01-01T00:00:00.000Z\"); clock.advanceMs(500);"
+  - "const clock = { setTimeout: (cb: () => void, _ms: number) => cb(), setInterval: (cb: () => void, _ms: number) => cb() }; clock.setTimeout(() => {}, 50); clock.setInterval(() => {}, 50);"
+  - "fakeClock.setTimeout(() => done(), 100);"
   - "runHookSync(() => done());"
   - "import { readFileSync } from \"node:fs\";"
 invalid:
   - "await new Promise((resolve) => setTimeout(resolve, 100));"
   - "const id = setInterval(() => tick(), 50);"
   - "globalThis.setTimeout(() => done(), 10);"
+  - "window.setTimeout(() => done(), 10);"
+  - "global.setInterval(() => tick(), 50);"
+  - "self.setTimeout(() => done(), 10);"
   - "import { setTimeout as delay } from \"node:timers/promises\";\nawait delay(50);"
   - "import { setTimeout } from \"node:timers/promises\";"
   - "import { setInterval as every } from \"timers/promises\";"
   - "import * as timers from \"node:timers\";"
   - "const { setTimeout: delay } = await import(\"node:timers/promises\");"
-  - "timers.setTimeout(50);"
+  - "const timers = require(\"node:timers/promises\");"
 ---
 id: no-wall-clock-tests-ts-clock
 valid:
