@@ -68,7 +68,6 @@ telar status
 my-team · host paused · 5.0.0 · guild v0.15.0 · 0s ago
   imports  aitoroses/telar-guild@v0.15.0
 
-your turn   nothing
 stuck       nothing
 running     nothing
 waiting     nothing

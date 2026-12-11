@@ -3,7 +3,7 @@ use crate::doc::{
     CasesScope, DiskUsageDoc, StatusActionableDoc, StatusCheckDoc, StatusCheckErrorDoc, StatusDoc,
     StatusErrorDoc, StatusIdleDoc, StatusInstanceDoc, StatusPinnedDoc, StatusRotatedDoc,
     StatusRunnerErrorDoc, StatusSeatKeyErrorDoc, StatusSinceDoc, StatusStuckDoc,
-    StatusUnobservableDoc, StatusWaitingDoc,
+    StatusUnobservableDoc, StatusWaitingDoc, StatusYourTurnDoc,
 };
 use std::collections::BTreeSet;
 use telar_core::case::{CasePhase, CaseSnapshot, MissingNeed, ReplayedWorld};
@@ -15,6 +15,9 @@ use telar_core::world::TimestampMs;
 pub enum StatusCaseKind {
     YourTurn {
         roles: Vec<String>,
+        question: String,
+        link: Option<String>,
+        link_label: Option<String>,
     },
     Running {
         roles: Vec<String>,
@@ -352,11 +355,56 @@ fn build_instance_doc(inst: &StatusInstanceInput, now: TimestampMs) -> StatusIns
 
 #[derive(Default)]
 struct StatusBuckets {
-    your_turn: Vec<StatusActionableDoc>,
+    your_turn: Vec<StatusYourTurnDoc>,
     stuck: Vec<StatusStuckDoc>,
     running: Vec<StatusActionableDoc>,
     waiting: Vec<StatusWaitingDoc>,
     idle: Vec<StatusIdleDoc>,
+}
+
+type YourTurnFields<'a> = (&'a [String], &'a str, Option<&'a str>, Option<&'a str>);
+
+fn your_turn_doc(
+    item: &StatusCaseInput,
+    instance: Option<String>,
+    (roles, question, link, link_label): YourTurnFields<'_>,
+    (since_ms, age_ms): (i64, i64),
+) -> StatusYourTurnDoc {
+    StatusYourTurnDoc {
+        case: item.case.clone(),
+        instance,
+        protocol: item.protocol.clone(),
+        state: item.state.clone(),
+        title: item.title.clone(),
+        question: question.to_owned(),
+        link: link.map(str::to_owned),
+        link_label: link_label.map(str::to_owned),
+        roles: roles.to_vec(),
+        since_ms,
+        age_ms,
+    }
+}
+
+type StuckFields<'a> = (Option<&'a str>, &'a str, Option<&'a str>);
+
+fn stuck_doc(
+    item: &StatusCaseInput,
+    instance: Option<String>,
+    (role, reason, last_reply): StuckFields<'_>,
+    (since_ms, age_ms): (i64, i64),
+) -> StatusStuckDoc {
+    StatusStuckDoc {
+        case: item.case.clone(),
+        instance,
+        protocol: item.protocol.clone(),
+        state: item.state.clone(),
+        title: item.title.clone(),
+        role: role.map(str::to_owned),
+        reason: reason.to_owned(),
+        last_reply: last_reply.map(str::to_owned),
+        since_ms,
+        age_ms,
+    }
 }
 
 fn actionable_doc(
@@ -399,17 +447,23 @@ fn push_case(
     buckets: &mut StatusBuckets,
 ) {
     let instance = scope.is_multi().then(|| item.instance.clone());
-    let (since_ms, age_ms) = status_case_age(item, now);
+    let age = status_case_age(item, now);
     match &item.kind {
-        StatusCaseKind::YourTurn { roles } => {
-            buckets
-                .your_turn
-                .push(actionable_doc(item, instance, roles, (since_ms, age_ms)));
-        }
+        StatusCaseKind::YourTurn {
+            roles,
+            question,
+            link,
+            link_label,
+        } => buckets.your_turn.push(your_turn_doc(
+            item,
+            instance,
+            (roles, question, link.as_deref(), link_label.as_deref()),
+            age,
+        )),
         StatusCaseKind::Running { roles } => {
             buckets
                 .running
-                .push(actionable_doc(item, instance, roles, (since_ms, age_ms)));
+                .push(actionable_doc(item, instance, roles, age));
         }
         StatusCaseKind::Waiting { missing } => buckets.waiting.push(StatusWaitingDoc {
             case: item.case.clone(),
@@ -418,8 +472,8 @@ fn push_case(
             state: item.state.clone(),
             title: item.title.clone(),
             missing: missing.clone(),
-            since_ms,
-            age_ms,
+            since_ms: age.0,
+            age_ms: age.1,
         }),
         StatusCaseKind::Idle => buckets.idle.push(StatusIdleDoc {
             case: item.case.clone(),
@@ -427,25 +481,19 @@ fn push_case(
             protocol: item.protocol.clone(),
             state: item.state.clone(),
             title: item.title.clone(),
-            since_ms,
-            age_ms,
+            since_ms: age.0,
+            age_ms: age.1,
         }),
         StatusCaseKind::Stuck {
             role,
             reason,
             last_reply,
-        } => buckets.stuck.push(StatusStuckDoc {
-            case: item.case.clone(),
+        } => buckets.stuck.push(stuck_doc(
+            item,
             instance,
-            protocol: item.protocol.clone(),
-            state: item.state.clone(),
-            title: item.title.clone(),
-            role: role.clone(),
-            reason: reason.clone(),
-            last_reply: last_reply.clone(),
-            since_ms,
-            age_ms,
-        }),
+            (role.as_deref(), reason, last_reply.as_deref()),
+            age,
+        )),
     }
 }
 

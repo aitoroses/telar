@@ -281,7 +281,8 @@ fn open_trail_store<'a>(
 ) -> Result<TrailStoreParts<'a>, String> {
     let (files, rel) = grant_for_path(trail_path)?;
     let db = match mode {
-        TrailMode::ReadOnly | TrailMode::Inspect => files.open_existing_sqlite(&rel),
+        TrailMode::Inspect => files.open_existing_sqlite_snapshot(&rel),
+        TrailMode::ReadOnly => files.open_existing_sqlite(&rel),
         TrailMode::ReadWrite => files.open_existing_sqlite_rw(&rel),
     }
     .map_err(|err| format!("TRAIL_ERROR: {err}"))?;

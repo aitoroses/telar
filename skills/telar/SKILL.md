@@ -31,7 +31,7 @@ Run these with no `TELAR_SEAT` (or from an active `view: "all"` seat for cross-i
    ```
 
    - `instances`: each inspected instance's `name`, `host` state, `telarVersion`, `installName`/`installVersion`, `lastPassAt`/`lastPassAgeMs`, optional `hint`, `error`, `unobservable`, `checkErrors`, `seatKeyErrors`, `pinned`, `rotatedSeats`, and `--check` `checks`.
-   - `yourTurn`: open cases actionable by a manual role.
+   - `yourTurn`: open cases actionable by a manual role, each with `question` and optional `link`/`linkLabel` (rendered as one plain line in text and omitted when empty).
    - `stuck`: open cases stuck on a seat/role (with `reason` and optional `lastReply`) or on a broken gate (`[gate broken]`, `gate broken (<check> <args>): <reason>`, covering explicit `unobservable` verdicts immediately and observer errors that repeat on two consecutive passes).
    - `running`: open cases actionable by an automated role.
    - `waiting`: open cases waiting on another case, check ("not yet", or `(retrying after <SAFE_CODE>)` after a single first-pass observer error before the next pass retries), slot, child, or deadline, each with its exact `missing` reason.

@@ -225,6 +225,8 @@ export type BindingFieldOf<P extends AnyProtocol> = BindingFieldOfData<P["data"]
 
 export interface ProtocolDisplay {
   readonly title?: string;
+  readonly prompt?: string;
+  readonly link?: string;
   readonly fields?: readonly string[];
   readonly sections?: readonly DisplaySectionInput[];
 }
@@ -669,6 +671,8 @@ export function protocol<
     readonly display?:
       | {
           readonly title?: Guide | ((data: FieldHandlesOfProtocolData<D>) => Guide) | undefined;
+          readonly prompt?: Guide | ((data: FieldHandlesOfProtocolData<D>) => Guide) | undefined;
+          readonly link?: Guide | ((data: FieldHandlesOfProtocolData<D>) => Guide) | undefined;
           readonly fields?: readonly (string | FieldRef)[] | undefined;
           readonly sections?: readonly DisplaySectionInput[] | undefined;
         }
@@ -700,10 +704,14 @@ export function protocol<
         : g.template;
   const resolvedGuide = resolveGuide(def.guide);
   const displayTitle = resolveGuide(def.display?.title);
+  const displayPrompt = resolveGuide(def.display?.prompt);
+  const displayLink = resolveGuide(def.display?.link);
   const resolvedDisplay: ProtocolDisplay | undefined =
     def.display !== undefined
       ? Object.freeze({
           ...(displayTitle !== undefined ? { title: displayTitle } : {}),
+          ...(displayPrompt !== undefined ? { prompt: displayPrompt } : {}),
+          ...(displayLink !== undefined ? { link: displayLink } : {}),
           ...(def.display.fields !== undefined
             ? { fields: Object.freeze(def.display.fields.map(fieldRefName)) }
             : {}),

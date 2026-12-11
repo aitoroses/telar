@@ -1,7 +1,7 @@
 use super::ids::{ProtocolName, SchemaName};
 use super::schema::{FieldSchema, TypeSchema, TypeSchemaKind};
 use super::spec::{CasesSpec, SpecProblem, SpecProblemKind};
-use super::spec_protocol::{NeedSpec, ProtocolSpec, StepBound, StepSpec};
+use super::spec_protocol::{DisplaySpec, NeedSpec, ProtocolSpec, StepBound, StepSpec};
 use super::template::{GuideTemplate, ParsedTemplate, TemplateErrorKind};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -80,11 +80,8 @@ fn verify_protocol_guides(
         }
     }
     let case_fields = struct_fields(&proto.data_schema, schemas);
-    if let Some(display) = proto.display.as_mut()
-        && let Some(title) = display.title.as_mut()
-    {
-        let path = format!("{ppath}.display.title");
-        compile_guide(title, &case_fields, &path, problems);
+    if let Some(display) = proto.display.as_mut() {
+        verify_display_guides(display, &case_fields, &ppath, problems);
     }
     if let Some(guide) = proto.guide.as_mut() {
         let path = format!("{ppath}.guide");
@@ -108,6 +105,38 @@ fn verify_protocol_guides(
             step,
             &spath,
             (&case_fields, schemas, checks, messages),
+            problems,
+        );
+    }
+}
+
+fn verify_display_guides(
+    display: &mut DisplaySpec,
+    case_fields: &FieldMap,
+    ppath: &str,
+    problems: &mut Vec<SpecProblem>,
+) {
+    if let Some(title) = display.title.as_mut() {
+        compile_guide(
+            title,
+            case_fields,
+            &format!("{ppath}.display.title"),
+            problems,
+        );
+    }
+    if let Some(prompt) = display.prompt.as_mut() {
+        compile_guide(
+            prompt,
+            case_fields,
+            &format!("{ppath}.display.prompt"),
+            problems,
+        );
+    }
+    if let Some(link) = display.link.as_mut() {
+        compile_guide(
+            link,
+            case_fields,
+            &format!("{ppath}.display.link"),
             problems,
         );
     }

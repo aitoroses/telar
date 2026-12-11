@@ -104,6 +104,8 @@ export interface DisplaySectionDecl {
 
 export interface DisplayDecl {
   readonly title?: string;
+  readonly prompt?: string;
+  readonly link?: string;
   readonly fields?: readonly string[];
   readonly sections?: readonly DisplaySectionDecl[];
 }

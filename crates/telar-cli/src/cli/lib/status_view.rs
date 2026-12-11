@@ -8,8 +8,8 @@ use super::draft::{TrailMode, close_plugins, open_trail_from};
 use super::home::{
     CliEnv, ErrorRecord, GateFaultMap, HostLastError, InstallationHome, LastPassRecord, PauseState,
     RUNNER_FAILURE_STUCK_PASSES, RegisteredEntry, RegisteredInstance, RunnerErrorRecord,
-    SEAT_KEY_ERRORS, WaitingCheckMap, awaited_check_key, combine_gate_faults, seat_key_error_key,
-    transient_gate_errors,
+    SEAT_KEY_ERRORS, WaitingCheckMap, awaited_check_key, combine_gate_faults, same_dir,
+    seat_key_error_key, transient_gate_errors,
 };
 use super::installation::{evaluate_locked_config_in_with, locked_hashes};
 use super::plugins::InstallationSource;
@@ -24,6 +24,7 @@ use super::watch::{
     StateWatch, WatchEnv, WatchFlow, WatchFrame, WatchMode, WatchSource, WatchTarget, open_watcher,
     run_loop, run_loop_with, status_key,
 };
+use super::your_turn::your_turn_case_kind;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::Path;
@@ -331,6 +332,9 @@ fn resolve_entries(scope: StatusScope, cli_env: &CliEnv) -> Result<Vec<Registere
             "Run telar show for this seat's view, or telar status without TELAR_SEAT.",
         ));
     }
+    if let Context::Config(dir) = &context {
+        return resolve_status_config_dir(dir, cli_env);
+    }
     let home = context.home(cli_env)?;
     let config_dir = context.require_config_dir(cli_env)?;
     let paused = home
@@ -342,6 +346,81 @@ fn resolve_entries(scope: StatusScope, cli_env: &CliEnv) -> Result<Vec<Registere
         config_dir,
         paused,
     })])
+}
+
+fn resolve_status_config_dir(
+    dir: &Path,
+    cli_env: &CliEnv,
+) -> Result<Vec<RegisteredEntry>, Refusal> {
+    let entries = InstallationHome::list_registered(cli_env)
+        .map_err(|msg| cli_refusal("HOME_ERROR", msg, "Check HOME and the XDG directories."))?;
+    let mut matched = Vec::new();
+    let mut all_names = Vec::new();
+    let mut invalid_err = None;
+    for entry in entries {
+        match entry {
+            RegisteredEntry::Valid(reg) => {
+                all_names.push(reg.home.name.clone());
+                if reg.config_dir == dir || same_dir(&reg.config_dir, dir) {
+                    matched.push(reg);
+                }
+            }
+            RegisteredEntry::Invalid { home, error } => {
+                all_names.push(home.name);
+                if invalid_err.is_none() {
+                    invalid_err = Some(error);
+                }
+            }
+        }
+    }
+    match matched.as_slice() {
+        [_] => Ok(matched.into_iter().map(RegisteredEntry::Valid).collect()),
+        [] => Err(invalid_err.map_or_else(
+            || unregistered_config_dir_refusal(dir, &all_names),
+            |error| cli_refusal("HOME_ERROR", error, "Check host.json for this instance."),
+        )),
+        _ => disambiguate_config_dir_matches(dir, &matched),
+    }
+}
+
+fn disambiguate_config_dir_matches(
+    dir: &Path,
+    matched: &[RegisteredInstance],
+) -> Result<Vec<RegisteredEntry>, Refusal> {
+    let with_trail: Vec<RegisteredInstance> = matched
+        .iter()
+        .filter(|reg| reg.home.has_trail())
+        .cloned()
+        .collect();
+    if with_trail.len() == 1 {
+        return Ok(with_trail.into_iter().map(RegisteredEntry::Valid).collect());
+    }
+    let names: Vec<&str> = matched.iter().map(|r| r.home.name.as_str()).collect();
+    Err(cli_refusal(
+        "NO_INSTANCE",
+        format!(
+            "multiple registered instances match configuration directory {}: {}",
+            dir.display(),
+            names.join(", ")
+        ),
+        "Pass -i <instance> or run telar status --all.",
+    ))
+}
+
+fn unregistered_config_dir_refusal(dir: &Path, registered: &[String]) -> Refusal {
+    let suffix = if registered.is_empty() {
+        String::new()
+    } else {
+        format!("; registered: {}", registered.join(", "))
+    };
+    cli_refusal(
+        "NO_INSTANCE",
+        format!(
+            "no registered instance matches configuration directory {}{suffix}",
+            dir.display()
+        ),
+        "Run telar check or telar host --once here to register it, or pass -i <instance> or --all.",
+    )
 }
 
 fn inspect_entry(
@@ -981,9 +1060,7 @@ fn classify_for_status(
         | CaseStatus::Stuck { .. } => None,
     };
     let kind = match status {
-        CaseStatus::YourTurn(a) => StatusCaseKind::YourTurn {
-            roles: a.roles.iter().map(|r| r.as_str().to_owned()).collect(),
-        },
+        CaseStatus::YourTurn(a) => your_turn_case_kind(engine, cid, &a.roles),
         CaseStatus::Running(a) => StatusCaseKind::Running {
             roles: a.roles.iter().map(|r| r.as_str().to_owned()).collect(),
         },
@@ -1045,7 +1122,7 @@ fn case_seat_statuses<'a>(
     out
 }
 
-fn seat_covers_case(engine: &TrailEngine, sid: &SeatId, cid: &CaseId) -> bool {
+pub(super) fn seat_covers_case(engine: &TrailEngine, sid: &SeatId, cid: &CaseId) -> bool {
     engine
         .seat_debts(sid)
         .iter()

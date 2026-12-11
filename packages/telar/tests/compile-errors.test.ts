@@ -251,6 +251,8 @@ describe("compile() structural validation", () => {
       fields: ["project", "doneWhen"],
       sections: [{ view: "decisions", args: { case: "$case", project: { $field: "project" } } }],
     });
+    expect("prompt" in (compiled.protocols["root"]?.display ?? {})).toBe(false);
+    expect("link" in (compiled.protocols["root"]?.display ?? {})).toBe(false);
     expect(compiled.roles["lead"]?.brief).toEqual({
       root: {
         fields: ["doneWhen"],
@@ -258,26 +260,60 @@ describe("compile() structural validation", () => {
       },
     });
 
-    const badTitle = protocol("root", {
+    const withPromptAndLink = protocol("root", {
       states: ["open", "done"],
       start: "open",
       final: ["done"],
       data: dataFields,
-      display: { title: guide`Ship ${"ghost"}` },
+      display: {
+        title: (d) => guide`Ship ${d.project}`,
+        prompt: (d) => guide`Approve ${d.project} for release?`,
+        link: (d) => guide`https://chat.example/t/${d.project}`,
+      },
       steps: [step("close", { from: "open", to: "done" })],
     });
-    expect(() =>
-      compile(
-        installation({
-          name: "bad-title",
-          roles: [lead],
-          classes: [defineClass("ops", { authorized: [lead] })],
-          root: badTitle,
-          protocols: [badTitle],
-          roster: { seating: {}, caps: {}, grants: {} },
-        }),
-      ),
-    ).toThrow(/unknown template placeholder "ghost"/);
+    const compiledPrompt = compile(
+      installation({
+        name: "display-prompt-ok",
+        roles: [lead],
+        classes: [defineClass("ops", { authorized: [lead] })],
+        root: withPromptAndLink,
+        protocols: [withPromptAndLink],
+        roster: { seating: {}, caps: {}, grants: {} },
+      }),
+    );
+    expect(compiledPrompt.protocols["root"]?.display).toEqual({
+      title: "Ship {{project}}",
+      prompt: "Approve {{project}} for release?",
+      link: "https://chat.example/t/{{project}}",
+    });
+
+    for (const badDisplay of [
+      { title: guide`Ship ${"ghost"}` },
+      { prompt: guide`Approve ${"ghost"}?` },
+      { link: guide`https://chat.example/t/${"ghost"}` },
+    ]) {
+      const badProto = protocol("root", {
+        states: ["open", "done"],
+        start: "open",
+        final: ["done"],
+        data: dataFields,
+        display: badDisplay,
+        steps: [step("close", { from: "open", to: "done" })],
+      });
+      expect(() =>
+        compile(
+          installation({
+            name: "bad-display",
+            roles: [lead],
+            classes: [defineClass("ops", { authorized: [lead] })],
+            root: badProto,
+            protocols: [badProto],
+            roster: { seating: {}, caps: {}, grants: {} },
+          }),
+        ),
+      ).toThrow(/unknown template placeholder "ghost"/);
+    }
   });
 
   it("restricts github:token network grant secret to https://api.github.com and observer/action owners", () => {

@@ -165,7 +165,11 @@ mod tests {
         let first = raw.lines().next().unwrap_or_default();
         let prefix = format!("{name} · host paused · {}", env!("CARGO_PKG_VERSION"));
         assert!(first.starts_with(&prefix), "{raw}");
-        for heading in ["your turn", "stuck", "running", "waiting"] {
+        assert!(
+            !raw.lines().any(|line| line.starts_with("your turn")),
+            "empty your turn should be hidden:\n{raw}"
+        );
+        for heading in ["stuck", "running", "waiting"] {
             assert!(
                 raw.lines().any(|line| line.starts_with(heading)),
                 "missing {heading}:\n{raw}"

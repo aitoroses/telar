@@ -222,7 +222,7 @@ Compiled embedded view section on [`DisplayDecl`](#displaydecl)`.sections` or [`
 ```ts
 import type { DisplayDecl, DisplaySectionDecl } from "telar/spec";
 type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
-export const check: Eq<DisplayDecl, { readonly title?: string; readonly fields?: readonly string[]; readonly sections?: readonly DisplaySectionDecl[] }> = true;
+export const check: Eq<DisplayDecl, { readonly title?: string; readonly prompt?: string; readonly link?: string; readonly fields?: readonly string[]; readonly sections?: readonly DisplaySectionDecl[] }> = true;
 ```
 
 Compiled protocol display configuration on [`ProtocolDecl`](#protocoldecl)`.display`, lowered from [`protocol`](spec-core.md#protocol). See [Protocol](../learn/01-why-telar.md#protocol).

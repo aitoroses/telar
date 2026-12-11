@@ -16,7 +16,6 @@ Bare `telar` prints the case-centred [`telar status`](#telar-status) text view (
 ```text
 acme · host ok · 5.0.0 · team-kit v0.24.0 · 12s ago
 
-your turn   nothing
 stuck       nothing
 running
   c-000003  Ship P4  building · builder · 4m
@@ -205,7 +204,7 @@ acme · host ok · 5.0.0 · team-kit v0.24.0 · 12s ago
   disk  12.4 MiB / 50.0 GiB (share 2.1 MiB, state 10.3 MiB)
 
 your turn
-  c-000002  Approve release  open · owner · 4m
+  Approve release?  https://chat.example/t/release
 stuck
   c-000005  Ship release  merge-requested · waits on github.merged {"repo":"api"}: no pull request · 4m
 running
@@ -219,8 +218,8 @@ next: telar case <id>
 Each status document carries:
 
 - `instances`: one entry per inspected instance with `name`, `host` (`ok`, `stale`, `stopped`, `paused`, or `error`), `telarVersion`, `cliVersion` (when the binary version differs), `installName`, `installVersion`, `imports`, `lastPassAt`, `lastPassAgeMs`, optional `hint` (when stopped with waiting work), optional `error`, optional `disk` (`totalBytes`, `shareBytes`, `stateBytes`, `budgetBytes`, `overBudget`; rendered with `[over budget]` when exceeded, see [Disk budget](host.md#disk-budget)), and non-empty `unobservable`, `checkErrors`, `seatKeyErrors`, `runnerErrors` (`role`, `operation`, `code`, `message`, `consecutiveFailures`, `sinceMs`, `nextRetryAtMs`; no seat or thread IDs), `pinned`, `rotatedSeats` (`role`, optional `case`, `rotations`), and `checks` (under `--check`).
-- Open-case groups rendered in order (`your turn`, `stuck`, `running`, `waiting` show `nothing` when empty; `idle` renders when non-empty):
-  - `your turn` (`yourTurn`): open cases actionable by a manual role (a waiting debt or an unread message on an open case).
+- Open-case groups rendered in order (`stuck`, `running`, `waiting` show `nothing` when empty; `your turn` and `idle` render only when non-empty):
+  - `your turn` (`yourTurn`): open cases actionable by a manual role (a waiting debt or an unread message on an open case), rendered as one plain line showing `question` and `link` (clickable OSC 8 anchor using `linkLabel` on a TTY, raw URL in plain text; no case/seat/message IDs, state names, role names, or debt kinds) and omitted completely when empty. `question` resolves purely from the trail via `display.prompt`, else the first non-empty line of an unread delivered message for the manual seat, else `display.title`; `link` resolves via `display.link`, else an active manual seat's `holder["url"]` or a case-data `url` ref (absolute `http://` or `https://` URLs with a host). `--json` includes `question`, optional `link`/`linkLabel`, and machine fields (`case`, `instance`, `protocol`, `state`, `title`, `roles`, `sinceMs`, `ageMs`).
   - `stuck`: open cases whose actionable seat ended idle without acting, failed wake, or hit repeated runner failures (`runner failed (<op>): <message>`, see [Stuck seats](host.md#stuck-seats); with optional `lastReply`), or cases stranded on a [broken gate](observers.md#contract) (rendered with `[gate broken]`) or deadlock.
   - `running`: open cases actionable by an automated role, with age counted from the woken turn start when recorded (falling back to last step time).
   - `waiting`: open cases where no role can act yet, each stating its exact missing need (`waiting on <case> (<state>)`, `waiting for slot <name> (<used>/<limit>)`, `waiting on check <id>`, `waiting on child <protocol>`, etc.), annotated with `(retrying after <SAFE_CODE>)` after a first-pass observer error ([Contract](observers.md#contract)).
