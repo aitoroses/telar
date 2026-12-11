@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.12.0](https://github.com/aitoroses/telar/compare/v6.11.0...v6.12.0) (2026-12-11)
+
+
+### Features
+
+* **core,store,cli:** add versioned engine checkpoint and incremental open ([#545](https://github.com/aitoroses/telar/issues/545)) ([58cabd7](https://github.com/aitoroses/telar/commit/58cabd76a8ec3e272984c2b6c8ed5388b9c49e01))
+
 ## [6.11.0](https://github.com/aitoroses/telar/compare/v6.10.0...v6.11.0) (2026-12-11)
 
 
