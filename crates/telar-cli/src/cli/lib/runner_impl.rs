@@ -28,7 +28,7 @@ use telar_core::world::{Clock, GrantIssuer, PowerKind};
 use telar_js::{JsFilesBridge, JsNetworkBridge, JsReadBridge};
 use telar_powers::clock::ClockPower;
 use telar_powers::process::{
-    CallDeadline, CommandRequest, DEFAULT_CALL_TIMEOUT, ProcessError, ProcessPower,
+    CallDeadline, CommandOutput, CommandRequest, DEFAULT_CALL_TIMEOUT, ProcessError, ProcessPower,
 };
 use telar_scenario::plugin::{DeclaredPlugin, PluginError, PluginTransport, StdioFrame};
 use telar_std::host::{
@@ -502,6 +502,18 @@ impl HostProcess {
         }
     }
 
+    fn record_outcome(
+        &self,
+        request: &ProcessRequest,
+        started_ms: i64,
+        ended_ms: i64,
+        result: &Result<CommandOutput, ProcessError>,
+    ) {
+        if !matches!(result, Err(ProcessError::DeadlineExpiredBeforeSpawn { .. })) {
+            self.record(request, started_ms, ended_ms);
+        }
+    }
+
     fn take_runs(&self) -> Vec<ChildRun> {
         self.ran
             .lock()
@@ -576,7 +588,7 @@ impl ProcessExecutor for HostProcess {
         else {
             return Err(ProcessFailure::Failed(String::from("failed to read clock")));
         };
-        self.record(&request, started, ended);
+        self.record_outcome(&request, started, ended, &result);
         match result {
             Ok(o) => Ok(ProcessRun {
                 exit_code: o.exit_code(),
@@ -983,7 +995,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
-    use telar_powers::process::CallDeadline;
+    use telar_powers::process::{CallDeadline, ProcessError};
     use telar_std::host::{GrantedRequest, ProcessExecutor, ProcessFailure, ProcessRequest};
 
     fn run(command: &str, started_ms: i64, ended_ms: i64) -> ChildRun {
@@ -1110,5 +1122,37 @@ mod tests {
         drop(guard);
         assert!(host.active_deadline().is_none());
         assert!(host.execute(granted("true", Vec::new())).is_ok());
+    }
+
+    #[test]
+    fn host_process_skips_recording_pre_spawn_deadline_refusal() {
+        let host = HostProcess::default();
+        let req = granted("sleep-probe", vec![String::from("5")]).request;
+        let _guard = host.enter_deadline(CallDeadline::start(Duration::ZERO));
+        host.record_outcome(
+            &req,
+            100,
+            105,
+            &Err(ProcessError::DeadlineExpiredBeforeSpawn { timeout_ms: 1_000 }),
+        );
+        let skipped = host.take_runs();
+        assert_eq!(skipped, Vec::<ChildRun>::new());
+        assert_eq!(ran_summary(&skipped, 1_000), "ran: nothing");
+
+        host.record_outcome(
+            &req,
+            100,
+            1_050,
+            &Err(ProcessError::TimedOut {
+                timeout_ms: 1_000,
+                stderr: String::new(),
+            }),
+        );
+        let recorded = host.take_runs();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            ran_summary(&recorded, 1_000),
+            "ran: sleep-probe 5 0.9s (running at deadline)"
+        );
     }
 }

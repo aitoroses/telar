@@ -207,7 +207,10 @@ mod tests {
             )
             .unwrap_err();
         assert!(
-            matches!(err_expired, ProcessError::TimedOut { timeout_ms: 0, .. }),
+            matches!(
+                err_expired,
+                ProcessError::DeadlineExpiredBeforeSpawn { timeout_ms: 0 }
+            ),
             "{err_expired:?}"
         );
         assert!(!marker.exists(), "expired outer deadline must not spawn");

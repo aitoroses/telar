@@ -38,6 +38,8 @@ pub enum ProcessError {
         format_stderr_suffix(stderr)
     )]
     TimedOut { timeout_ms: u64, stderr: String },
+    #[error("process deadline expired before spawn ({timeout_ms}ms)")]
+    DeadlineExpiredBeforeSpawn { timeout_ms: u64 },
     #[error("process crashed (exit={exit_code:?}){}", format_stderr_suffix(stderr))]
     Crashed {
         exit_code: Option<i32>,

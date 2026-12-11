@@ -118,15 +118,25 @@ fn effective_wait_deadline(req: &CommandRequest) -> (Option<Instant>, u64) {
 }
 
 pub(super) fn run_verified(req: &CommandRequest) -> Result<CommandOutput, ProcessError> {
+    run_verified_with(req, || {})
+}
+
+fn run_verified_with(
+    req: &CommandRequest,
+    after_prepare: impl FnOnce(),
+) -> Result<CommandOutput, ProcessError> {
+    let mut cmd = prepare_one_shot(req);
+    after_prepare();
     if let Some(outer) = req.deadline
         && outer.is_expired()
     {
-        return Err(ProcessError::TimedOut {
+        return Err(ProcessError::DeadlineExpiredBeforeSpawn {
             timeout_ms: outer.timeout_ms(),
-            stderr: String::new(),
         });
     }
-    let mut child = spawn_one_shot(req)?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| spawn_error(&req.executable, &err))?;
     let (deadline, timeout_ms_for_err) = effective_wait_deadline(req);
     if let Some(input) = req.stdin.as_deref()
         && let Some(mut pipe) = child.stdin.take()
@@ -193,7 +203,7 @@ pub(super) fn pipe_inherited_verified(req: &CommandRequest) -> Result<ExitCode, 
     })
 }
 
-fn spawn_one_shot(req: &CommandRequest) -> Result<Child, ProcessError> {
+fn prepare_one_shot(req: &CommandRequest) -> Command {
     #[expect(
         clippy::disallowed_methods,
         reason = "ProcessPower is the sole A3 process execution boundary"
@@ -209,8 +219,7 @@ fn spawn_one_shot(req: &CommandRequest) -> Result<Child, ProcessError> {
     if let Some(cwd) = &req.cwd {
         cmd.current_dir(cwd);
     }
-    cmd.spawn()
-        .map_err(|err| spawn_error(&req.executable, &err))
+    cmd
 }
 
 fn start_reader<R: Read + Send + 'static>(pipe: Option<R>, limit: usize) -> PipeCapture {
@@ -297,4 +306,46 @@ fn take_utf8(shared: &Mutex<Vec<u8>>) -> String {
         |_| String::new(),
         |g| String::from_utf8_lossy(&g).into_owned(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CallDeadline, CommandRequest, ProcessError, run_verified_with};
+    use core::time::Duration;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use telar_scratch::scratch;
+
+    fn wait_until_expired(deadline: CallDeadline) {
+        let (_tx, rx) = mpsc::channel::<()>();
+        while !deadline.is_expired() {
+            let step = deadline.remaining().max(Duration::from_millis(1));
+            match rx.recv_timeout(step) {
+                Ok(()) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+            }
+        }
+    }
+
+    #[test]
+    fn run_verified_refuses_spawn_when_deadline_expires_during_preparation() {
+        let dir = scratch("powers-prep-expiry").unwrap();
+        let marker = dir.join("spawned");
+        let args = vec![
+            String::from("-c"),
+            format!("touch '{}' && sleep 10", marker.display()),
+        ];
+        let deadline = CallDeadline::start(Duration::from_millis(50));
+        assert!(!deadline.is_expired());
+        let req = CommandRequest::new("/bin/sh", args)
+            .with_timeout(Duration::from_secs(5))
+            .with_deadline(deadline);
+        let err = run_verified_with(&req, || wait_until_expired(deadline)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ProcessError::DeadlineExpiredBeforeSpawn { timeout_ms: 50 }
+            ),
+            "{err:?}"
+        );
+        assert!(!marker.exists(), "must not spawn after preparation expiry");
+    }
 }
