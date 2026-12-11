@@ -1002,6 +1002,10 @@ mod tests {
         let note = String::from_utf8(out.get_output().stderr.clone()).unwrap();
         assert!(note.contains("check-waiting.json is unreadable"), "{note}");
         h.telar().arg("status").assert().code(0);
+
+        let checked = h.telar().arg("check").assert().code(0);
+        let check_err = String::from_utf8(checked.get_output().stderr.clone()).unwrap();
+        assert!(!check_err.contains("check-waiting.json"), "{check_err}");
     }
 
     #[test]
