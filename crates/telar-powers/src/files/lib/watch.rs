@@ -65,6 +65,12 @@ impl FileWatcher {
         Ok(())
     }
 
+    pub fn add_tree(&mut self, files: &FilesPower, relative_path: &str) -> Result<(), FilesError> {
+        let watcher = build_tree_watcher(files.root(), relative_path, self.tx.clone())?;
+        self.watchers.push(watcher);
+        Ok(())
+    }
+
     pub fn recv(&self) -> Result<WatchChange, FilesError> {
         self.rx.recv().map_err(|err| FilesError::Io {
             message: err.to_string(),
@@ -283,6 +289,51 @@ fn matches_json_dir_event(event: &Event, dir: &Path, subdirs: &[OsString]) -> bo
     })
 }
 
+fn build_tree_watcher(
+    root: &Path,
+    relative_path: &str,
+    tx: Sender<WatchChange>,
+) -> Result<RecommendedWatcher, FilesError> {
+    let Some(canonical_root) = canonical_root_if_present(root)? else {
+        return Err(FilesError::NotFound {
+            path: relative_path.to_owned(),
+        });
+    };
+    let (target, _) = resolve_entry_under_root(&canonical_root, relative_path)?;
+    if !target.is_dir() {
+        return Err(FilesError::InvalidRoot {
+            message: format!("{} is not a directory", target.display()),
+        });
+    }
+    let mut watcher = recommended_watcher(move |res: notify::Result<Event>| {
+        if let Ok(event) = res
+            && matches_tree_event(&event)
+            && tx.send(WatchChange::Dir).is_err()
+        {}
+    })
+    .map_err(|err| watch_err(&err))?;
+    watcher
+        .watch(&target, RecursiveMode::Recursive)
+        .map_err(|err| watch_err(&err))?;
+    Ok(watcher)
+}
+
+fn matches_tree_event(event: &Event) -> bool {
+    if is_ignored_access(event.kind) {
+        return false;
+    }
+    if event.need_rescan() {
+        return true;
+    }
+    event.paths.iter().any(|path| !is_sqlite_shm(path))
+}
+
+fn is_sqlite_shm(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with("-shm"))
+}
+
 fn watch_err(err: &notify::Error) -> FilesError {
     FilesError::Io {
         message: err.to_string(),
@@ -291,7 +342,10 @@ fn watch_err(err: &notify::Error) -> FilesError {
 
 #[cfg(test)]
 mod tests {
-    use super::{WatchChange, dispatch_file_event, matches_file_event, matches_json_dir_event};
+    use super::{
+        WatchChange, dispatch_file_event, matches_file_event, matches_json_dir_event,
+        matches_tree_event,
+    };
     use notify::event::{AccessKind, AccessMode, DataChange, ModifyKind};
     use notify::{Event, EventKind};
     use std::ffi::OsString;
@@ -339,5 +393,22 @@ mod tests {
             .add_path(dir.join("last-pass.json"));
         assert!(matches_json_dir_event(&json_close_write, &dir, &[]));
         assert!(!matches_json_dir_event(&json_close_read, &dir, &[]));
+    }
+
+    #[test]
+    fn tree_event_wakes_on_log_and_nested_files_and_ignores_shm_and_reads() {
+        let dir = PathBuf::from("state");
+        let log_write = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+            .add_path(dir.join("host.log"));
+        let nested_write = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+            .add_path(dir.join("roots/work/blob.bin"));
+        let shm_modify = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+            .add_path(PathBuf::from("data/trail.sqlite-shm"));
+        let log_read = Event::new(EventKind::Access(AccessKind::Close(AccessMode::Read)))
+            .add_path(dir.join("host.log"));
+        assert!(matches_tree_event(&log_write));
+        assert!(matches_tree_event(&nested_write));
+        assert!(!matches_tree_event(&shm_modify));
+        assert!(!matches_tree_event(&log_read));
     }
 }

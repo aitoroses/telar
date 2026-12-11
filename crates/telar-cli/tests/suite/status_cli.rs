@@ -788,4 +788,68 @@ export const { declare, call } = acme;
             }
         }
     }
+
+    fn assert_disk_check_unverified(inst: &Value) {
+        assert!(inst.get("disk").is_none(), "{inst}");
+        let disk_chk = inst["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "disk")
+            .unwrap();
+        assert_eq!(disk_chk["ok"], false, "{disk_chk}");
+        assert!(
+            disk_chk["detail"]
+                .as_str()
+                .unwrap()
+                .contains("disk budget unverified:"),
+            "{disk_chk}"
+        );
+    }
+
+    #[test]
+    fn lock_mismatch_reports_unverified_disk_check_without_default_fallback() {
+        let home = Home::checkable("status-disk-lock-mismatch");
+        set_disk_budget(&home, "1");
+        home.telar().args(["host", "--once"]).assert().success();
+        let over = home
+            .telar()
+            .current_dir(&home.root)
+            .args(["-i", "fixture", "status", "--check", "--json"])
+            .assert()
+            .code(1);
+        let over_doc: Value = serde_json::from_slice(&over.get_output().stdout).unwrap();
+        assert_eq!(over_doc["instances"][0]["disk"]["overBudget"], true);
+
+        let mod_path = home.config.join("installation.mjs");
+        let original = fs::read_to_string(&mod_path).unwrap();
+        fs::write(&mod_path, format!("{original}\n// mutated\n")).unwrap();
+        let locked = home
+            .telar()
+            .current_dir(&home.root)
+            .args(["-i", "fixture", "status", "--check", "--json"])
+            .assert()
+            .code(1);
+        let locked_doc: Value = serde_json::from_slice(&locked.get_output().stdout).unwrap();
+        assert_status_matches_v2_schema(&locked_doc);
+        assert_disk_check_unverified(&locked_doc["instances"][0]);
+    }
+
+    #[test]
+    fn status_all_invalid_disk_budget_omits_disk_and_fails_disk_check() {
+        let home = Home::checkable("status-disk-all-invalid");
+        home.telar().args(["host", "--once"]).assert().success();
+        set_disk_budget(&home, "0");
+        let all = home
+            .telar()
+            .current_dir(&home.root)
+            .args(["status", "--all", "--check", "--json"])
+            .assert()
+            .code(1);
+        let all_doc: Value = serde_json::from_slice(&all.get_output().stdout).unwrap();
+        assert_status_matches_v2_schema(&all_doc);
+        let inst = &all_doc["instances"][0];
+        assert_eq!(inst["error"]["code"], "INVALID_CONFIG", "{inst}");
+        assert_disk_check_unverified(inst);
+    }
 }

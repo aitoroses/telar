@@ -2,7 +2,7 @@ use super::Streams;
 use super::args::Format;
 use super::case_moves::pinned_rows;
 use super::case_view::{emit, layout, now};
-use super::config::{DEFAULT_DISK_BUDGET_BYTES, parse_disk_budget_bytes};
+use super::config::parse_disk_budget_bytes;
 use super::context::{Context, authorize_cross_instance};
 use super::draft::{TrailMode, close_plugins, open_trail_from};
 use super::home::{
@@ -197,7 +197,7 @@ fn watch_status<O: Write, E: Write>(
         .filter_map(|entry| match entry {
             RegisteredEntry::Valid(reg) => Some(WatchTarget {
                 home: &reg.home,
-                state: StateWatch::TrailAndState,
+                state: StateWatch::FullTrees,
             }),
             RegisteredEntry::Invalid { .. } => None,
         })
@@ -405,18 +405,15 @@ fn inspect_instance(
     counts: &mut SinceCounts,
     err: &mut impl Write,
 ) -> Result<StatusInstanceInput, Refusal> {
-    let resolved = resolve_disk_budget(&reg.config_dir, opts.scope)?;
+    let budget = resolve_disk_budget(&reg.config_dir, opts.scope)?;
     let imports: Vec<String> = locked_hashes(&reg.config_dir)
         .into_keys()
         .map(|s| s.strip_prefix("github:").unwrap_or(&s).to_owned())
         .collect();
     let install_version = first_install_version(&imports);
     let trail = inspect_trail(reg, opts.cutoff, counts, err);
-    let (disk, disk_err) = measure_instance_disk(&reg.home, resolved.budget_bytes);
-    let live_err = resolved
-        .error
-        .or_else(|| trail.as_ref().err().cloned())
-        .or(disk_err);
+    let (disk_inspect, disk_err) = inspect_disk(&reg.home, budget);
+    let live_err = trail.as_ref().err().cloned().or(disk_err);
     let probe = probe_host(reg, live_err, opts.now);
     let telar_version = probe.last_pass.as_ref().and_then(|p| p.version.clone());
     let cli_version = mismatched_cli_version(telar_version.as_deref());
@@ -430,7 +427,7 @@ fn inspect_instance(
     let hint =
         (probe.host == "stopped" && data.has_waiting_work).then(|| STOPPED_HOST_HINT.to_owned());
     let checks = (opts.check_mode == CheckMode::Check)
-        .then(|| build_instance_checks(probe.host, trail_health, &data, disk.as_ref()));
+        .then(|| build_instance_checks(probe.host, trail_health, &data, &disk_inspect));
     Ok(StatusInstanceInput {
         name: reg.home.name.clone(),
         host: probe.host.to_owned(),
@@ -449,31 +446,46 @@ fn inspect_instance(
         pinned: data.pinned,
         rotated_seats: data.rotated_seats,
         checks,
-        disk,
+        disk: disk_inspect.into_usage(),
         cases: data.cases,
     })
 }
 
-struct ResolvedDiskBudget {
-    budget_bytes: u64,
-    error: Option<StatusErrorDoc>,
+enum DiskBudgetState {
+    Configured(u64),
+    Unverified {
+        reason: String,
+        instance_error: Option<StatusErrorDoc>,
+    },
 }
 
-fn resolve_disk_budget(
-    config_dir: &Path,
-    scope: StatusScope,
-) -> Result<ResolvedDiskBudget, Refusal> {
-    let Ok(evaluated) = evaluate_locked_config_in_with(config_dir, CachePolicy::ReadOnly) else {
-        return Ok(ResolvedDiskBudget {
-            budget_bytes: DEFAULT_DISK_BUDGET_BYTES,
-            error: None,
-        });
+enum DiskInspect {
+    Measured(DiskUsageInput),
+    Unverified(String),
+    Unreadable(String),
+}
+
+impl DiskInspect {
+    fn into_usage(self) -> Option<DiskUsageInput> {
+        match self {
+            Self::Measured(usage) => Some(usage),
+            Self::Unverified(_) | Self::Unreadable(_) => None,
+        }
+    }
+}
+
+fn resolve_disk_budget(config_dir: &Path, scope: StatusScope) -> Result<DiskBudgetState, Refusal> {
+    let evaluated = match evaluate_locked_config_in_with(config_dir, CachePolicy::ReadOnly) {
+        Ok(evaluated) => evaluated,
+        Err(refusal) => {
+            return Ok(DiskBudgetState::Unverified {
+                reason: format!("{}: {}", refusal.code(), refusal.message()),
+                instance_error: None,
+            });
+        }
     };
     match parse_disk_budget_bytes(evaluated.value.get("diskBudgetBytes")) {
-        Ok(budget_bytes) => Ok(ResolvedDiskBudget {
-            budget_bytes,
-            error: None,
-        }),
+        Ok(budget_bytes) => Ok(DiskBudgetState::Configured(budget_bytes)),
         Err(msg) => {
             let clean = msg.strip_prefix("INVALID_CONFIG: ").unwrap_or(&msg);
             if scope == StatusScope::Single {
@@ -483,22 +495,31 @@ fn resolve_disk_budget(
                     "Set diskBudgetBytes to a positive integer in telar.config.ts.",
                 ))
             } else {
-                Ok(ResolvedDiskBudget {
-                    budget_bytes: DEFAULT_DISK_BUDGET_BYTES,
-                    error: Some(status_err("INVALID_CONFIG", clean.to_owned())),
+                Ok(DiskBudgetState::Unverified {
+                    reason: clean.to_owned(),
+                    instance_error: Some(status_err("INVALID_CONFIG", clean.to_owned())),
                 })
             }
         }
     }
 }
 
-fn measure_instance_disk(
+fn inspect_disk(
     home: &InstallationHome,
-    budget_bytes: u64,
-) -> (Option<DiskUsageInput>, Option<StatusErrorDoc>) {
-    match measure_disk_usage(home, budget_bytes) {
-        Ok(usage) => (Some(usage), None),
-        Err(msg) => (None, Some(status_err("STATE_ERROR", msg))),
+    budget: DiskBudgetState,
+) -> (DiskInspect, Option<StatusErrorDoc>) {
+    match budget {
+        DiskBudgetState::Configured(budget_bytes) => match measure_disk_usage(home, budget_bytes) {
+            Ok(usage) => (DiskInspect::Measured(usage), None),
+            Err(msg) => (
+                DiskInspect::Unreadable(msg.clone()),
+                Some(status_err("STATE_ERROR", msg)),
+            ),
+        },
+        DiskBudgetState::Unverified {
+            reason,
+            instance_error,
+        } => (DiskInspect::Unverified(reason), instance_error),
     }
 }
 
@@ -528,7 +549,7 @@ fn build_instance_checks(
     host: &str,
     trail_health: TrailHealth,
     data: &TrailInspect,
-    disk: Option<&DiskUsageInput>,
+    disk: &DiskInspect,
 ) -> Vec<StatusCheckDoc> {
     let trail_ok = trail_health == TrailHealth::Ok;
     let stuck_count = data
@@ -572,9 +593,9 @@ fn build_instance_checks(
     ]
 }
 
-fn disk_check(disk: Option<&DiskUsageInput>) -> StatusCheckDoc {
+fn disk_check(disk: &DiskInspect) -> StatusCheckDoc {
     match disk {
-        Some(d) if d.over_budget => StatusCheckDoc {
+        DiskInspect::Measured(d) if d.over_budget => StatusCheckDoc {
             name: String::from("disk"),
             ok: false,
             detail: Some(format!(
@@ -583,7 +604,7 @@ fn disk_check(disk: Option<&DiskUsageInput>) -> StatusCheckDoc {
                 format_bytes(d.budget_bytes)
             )),
         },
-        Some(d) => StatusCheckDoc {
+        DiskInspect::Measured(d) => StatusCheckDoc {
             name: String::from("disk"),
             ok: true,
             detail: Some(format!(
@@ -592,10 +613,15 @@ fn disk_check(disk: Option<&DiskUsageInput>) -> StatusCheckDoc {
                 format_bytes(d.budget_bytes)
             )),
         },
-        None => StatusCheckDoc {
+        DiskInspect::Unverified(reason) => StatusCheckDoc {
             name: String::from("disk"),
             ok: false,
-            detail: Some(String::from("disk usage unreadable")),
+            detail: Some(format!("disk budget unverified: {reason}")),
+        },
+        DiskInspect::Unreadable(reason) => StatusCheckDoc {
+            name: String::from("disk"),
+            ok: false,
+            detail: Some(format!("disk usage unreadable: {reason}")),
         },
     }
 }

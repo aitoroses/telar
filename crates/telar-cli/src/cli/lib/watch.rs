@@ -24,6 +24,7 @@ pub(super) enum WatchMode {
 pub(super) enum StateWatch {
     TrailOnly,
     TrailAndState,
+    FullTrees,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -178,9 +179,16 @@ impl WatchSource for WatchHandle {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingKind {
+    StateJson,
+    StateTree,
+}
+
 struct PendingState {
     home: InstallationHome,
     rel: &'static str,
+    kind: PendingKind,
 }
 
 const STATE_WATCH_SUBDIRS: &[&str] = &["turns", "seats"];
@@ -234,10 +242,17 @@ pub(super) fn open_watcher(targets: &[WatchTarget<'_>]) -> Result<Option<WatchHa
             Err(_) if targets.len() > 1 => continue,
             Err(refusal) => return Err(refusal),
         }
-        if target.state == StateWatch::TrailAndState
-            && let Some(existing) = &mut watcher
+        if matches!(
+            target.state,
+            StateWatch::TrailAndState | StateWatch::FullTrees
+        ) && let Some(existing) = &mut watcher
         {
             attach_state_watches(existing, target.home, &mut pending_state)?;
+        }
+        if target.state == StateWatch::FullTrees
+            && let Some(existing) = &mut watcher
+        {
+            attach_disk_watches(existing, &share, target.home, &mut pending_state)?;
         }
     }
     Ok(watcher.map(|w| WatchHandle {
@@ -271,6 +286,50 @@ fn watch_state_rel(
     }
 }
 
+fn attach_disk_watches(
+    watcher: &mut FileWatcher,
+    share: &FilesPower,
+    home: &InstallationHome,
+    pending: &mut Vec<PendingState>,
+) -> Result<(), Refusal> {
+    if let Err(err) = watcher.add_tree(share, ".")
+        && !matches!(err, FilesError::NotFound { .. })
+    {
+        return Err(cli_refusal(
+            "TRAIL_ERROR",
+            format!("cannot watch share directory for {}: {err}", home.name),
+            "Check permissions and watcher limits on the share directory.",
+        ));
+    }
+    if !watch_state_tree(watcher, home)? {
+        pending.push(PendingState {
+            home: home.clone(),
+            rel: ".",
+            kind: PendingKind::StateTree,
+        });
+    }
+    Ok(())
+}
+
+fn watch_state_tree(watcher: &mut FileWatcher, home: &InstallationHome) -> Result<bool, Refusal> {
+    let state_files = home.state_files().map_err(|msg| {
+        cli_refusal(
+            "TRAIL_ERROR",
+            msg,
+            "Check the installation state directory.",
+        )
+    })?;
+    match watcher.add_tree(&state_files, ".") {
+        Ok(()) => Ok(true),
+        Err(FilesError::NotFound { .. }) => Ok(false),
+        Err(err) => Err(cli_refusal(
+            "TRAIL_ERROR",
+            format!("cannot watch state tree for {}: {err}", home.name),
+            "Check permissions and watcher limits on the state directory.",
+        )),
+    }
+}
+
 fn attach_state_watches(
     watcher: &mut FileWatcher,
     home: &InstallationHome,
@@ -285,6 +344,7 @@ fn attach_state_watches(
             pending.push(PendingState {
                 home: home.clone(),
                 rel,
+                kind: PendingKind::StateJson,
             });
         }
     }
@@ -313,7 +373,11 @@ fn attach_pending_state(handle: &mut WatchHandle) -> Result<(), Refusal> {
     }
     let mut still_pending = Vec::new();
     for item in handle.pending_state.drain(..) {
-        if !watch_state_rel(&mut handle.watcher, &item.home, item.rel)? {
+        let attached = match item.kind {
+            PendingKind::StateJson => watch_state_rel(&mut handle.watcher, &item.home, item.rel)?,
+            PendingKind::StateTree => watch_state_tree(&mut handle.watcher, &item.home)?,
+        };
+        if !attached {
             still_pending.push(item);
         }
     }

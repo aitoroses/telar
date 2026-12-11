@@ -1183,6 +1183,54 @@ export function call(frame) {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "spawns one real telar status --watch binary to verify disk budget crossing wakes"
+    )]
+    fn watch_status_wakes_when_host_log_crosses_disk_budget() {
+        let home = Home::checkable("s5-watch-disk-crossing");
+        let cfg_path = home.config.join("telar.config.ts");
+        let cfg = fs::read_to_string(&cfg_path).unwrap().replace(
+            "name: \"fixture\",",
+            "name: \"fixture\", diskBudgetBytes: 200000,",
+        );
+        fs::write(&cfg_path, cfg).unwrap();
+        home.telar().args(["host", "--once"]).assert().success();
+        let log_path = home.state_dir().join("host.log");
+        fs::write(&log_path, "start\n").unwrap();
+
+        let mut child = Command::new(bin())
+            .current_dir(&home.root)
+            .env_clear()
+            .env("XDG_CONFIG_HOME", home.root.join("xdg-config"))
+            .env("XDG_DATA_HOME", home.root.join("xdg-data"))
+            .env("XDG_STATE_HOME", home.root.join("xdg-state"))
+            .args(["-i", "fixture", "status", "--watch", "--json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let _guard = ChildGuard { child };
+        let mut reader = BufReader::new(stdout);
+
+        let first = read_json_line(&mut reader);
+        assert_eq!(
+            first["instances"][0]["disk"]["overBudget"], false,
+            "{first}"
+        );
+
+        fs::write(&log_path, vec![b'a'; 128]).unwrap();
+        fs::write(&log_path, vec![b'x'; 250_000]).unwrap();
+
+        let second = read_json_line(&mut reader);
+        assert_eq!(
+            second["instances"][0]["disk"]["overBudget"], true,
+            "{second}"
+        );
+    }
+
+    #[test]
     fn pipe_case_never_emits_osc8_even_when_telar_hyperlinks_is_1() {
         let home = base("s5-pipe-osc8");
         let out = home
