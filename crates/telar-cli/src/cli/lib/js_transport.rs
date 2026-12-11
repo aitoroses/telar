@@ -128,6 +128,7 @@ pub(super) struct JsTransport {
     world: AssertUnwindSafe<WorldBridges>,
     refused_by: Option<&'static str>,
     reuses: u32,
+    tainted: bool,
 }
 
 impl JsTransport {
@@ -178,6 +179,7 @@ impl JsTransport {
             world: AssertUnwindSafe(WorldBridges::default()),
             refused_by: None,
             reuses: 0,
+            tainted: false,
         })
     }
 
@@ -227,12 +229,21 @@ impl JsTransport {
             .plugin
             .call_line(&line, move || deadline.is_expired())
             .map_err(|err| {
+                self.tainted = true;
                 js_error(&err, deadline, |message| PluginError::InvalidAnswer {
                     message,
                 })
             })?;
         decode_wire_frame(&reply)
     }
+}
+
+fn taints_transport(call: &StdioFrame) -> bool {
+    matches!(
+        call,
+        StdioFrame::Call { point, .. }
+            if point.starts_with("input:") || point.starts_with("action:")
+    )
 }
 
 impl PluginTransport for JsTransport {
@@ -249,6 +260,9 @@ impl PluginTransport for JsTransport {
         deadline: CallDeadline,
     ) -> Result<StdioFrame, PluginError> {
         self.refused_by = None;
+        if taints_transport(call) {
+            self.tainted = true;
+        }
         let world = self.world.0.clone();
         let named = world.named();
         let (
@@ -403,7 +417,7 @@ impl JsPool {
     }
 
     pub(super) fn release(&self, mut transport: JsTransport) {
-        if transport.rebind_powers(HostBridges::default()).is_err() {
+        if transport.tainted || transport.rebind_powers(HostBridges::default()).is_err() {
             return;
         }
         transport.reuses = transport.reuses.wrapping_add(1);
@@ -650,5 +664,95 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn js_pool_discards_vm_tainted_by_input_extension() {
+        let module = module(
+            r#"let mode = "clean";
+            export const declare = { type: "declare", v: 1, name: "probe", capabilities: [], opens: [], fills: ["input:probe.set", "hook:probe.read"], wraps: [] };
+            export function call(f) {
+              if (f.point === "input:probe.set") { mode = "dirty"; return { type: "answer", id: f.id, value: { mode } }; }
+              return { type: "answer", id: f.id, value: { mode } };
+            }"#,
+        );
+        let factory = JsFactory::lazy(module);
+        let set_call =
+            decode_wire_frame(r#"{"type":"call","id":"s1","point":"input:probe.set"}"#).unwrap();
+        let read_call =
+            decode_wire_frame(r#"{"type":"call","id":"r1","point":"hook:probe.read"}"#).unwrap();
+
+        let mut first = factory.open(CallDeadline::default_call()).unwrap();
+        assert_eq!(
+            first
+                .exchange(&set_call, CallDeadline::default_call())
+                .unwrap(),
+            StdioFrame::Answer {
+                id: String::from("s1"),
+                value: serde_json::json!({ "mode": "dirty" }),
+            }
+        );
+        assert_eq!(
+            first
+                .exchange(&read_call, CallDeadline::default_call())
+                .unwrap(),
+            StdioFrame::Answer {
+                id: String::from("r1"),
+                value: serde_json::json!({ "mode": "dirty" }),
+            }
+        );
+        first.shutdown().unwrap();
+        assert!(factory.pool().idle.lock().unwrap().is_empty());
+
+        let mut second = factory.open(CallDeadline::default_call()).unwrap();
+        assert_eq!(
+            second
+                .exchange(&read_call, CallDeadline::default_call())
+                .unwrap(),
+            StdioFrame::Answer {
+                id: String::from("r1"),
+                value: serde_json::json!({ "mode": "clean" }),
+            }
+        );
+        second.shutdown().unwrap();
+        assert_eq!(factory.pool().idle.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn js_pool_discards_vm_after_call_error() {
+        let module = module(
+            r#"let mode = "clean";
+            export const declare = { type: "declare", v: 1, name: "probe", capabilities: [], opens: [], fills: ["hook:probe.fail", "hook:probe.read"], wraps: [] };
+            export function call(f) {
+              if (f.point === "hook:probe.fail") { mode = "half-mutated"; throw new Error("boom"); }
+              return { type: "answer", id: f.id, value: { mode } };
+            }"#,
+        );
+        let factory = JsFactory::lazy(module);
+        let fail_call =
+            decode_wire_frame(r#"{"type":"call","id":"f1","point":"hook:probe.fail"}"#).unwrap();
+        let read_call =
+            decode_wire_frame(r#"{"type":"call","id":"r1","point":"hook:probe.read"}"#).unwrap();
+
+        let mut first = factory.open(CallDeadline::default_call()).unwrap();
+        assert!(
+            first
+                .exchange(&fail_call, CallDeadline::default_call())
+                .is_err()
+        );
+        first.shutdown().unwrap();
+        assert!(factory.pool().idle.lock().unwrap().is_empty());
+
+        let mut second = factory.open(CallDeadline::default_call()).unwrap();
+        assert_eq!(
+            second
+                .exchange(&read_call, CallDeadline::default_call())
+                .unwrap(),
+            StdioFrame::Answer {
+                id: String::from("r1"),
+                value: serde_json::json!({ "mode": "clean" }),
+            }
+        );
+        second.shutdown().unwrap();
     }
 }
