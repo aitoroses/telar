@@ -3543,7 +3543,7 @@ for raw in sys.stdin:
         );
     }
 
-    fn mkfifo_via_power(path: &Path) {
+    pub(crate) fn mkfifo_via_power(path: &Path) {
         let args = vec![path.display().to_string()];
         let kind = PowerKind::Process {
             allowed_execs: vec![AllowedCommand::new("mkfifo", args.clone()).unwrap()],
@@ -3557,7 +3557,7 @@ for raw in sys.stdin:
         assert_eq!(out.exit_code(), 0);
     }
 
-    struct ZombieFifoGuard {
+    pub(crate) struct ZombieFifoGuard {
         ready: PathBuf,
         release: PathBuf,
         reaped: PathBuf,
@@ -3565,7 +3565,7 @@ for raw in sys.stdin:
     }
 
     impl ZombieFifoGuard {
-        fn new(dir: &Path) -> Self {
+        pub(crate) fn new(dir: &Path) -> Self {
             let ready = dir.join("zombie-ready.fifo");
             let release = dir.join("zombie-release.fifo");
             let reaped = dir.join("zombie-reaped.fifo");
@@ -3580,7 +3580,7 @@ for raw in sys.stdin:
             }
         }
 
-        fn config_json(&self) -> Value {
+        pub(crate) fn config_json(&self) -> Value {
             json!({
                 "ready": self.ready.display().to_string(),
                 "release": self.release.display().to_string(),
@@ -3588,7 +3588,7 @@ for raw in sys.stdin:
             })
         }
 
-        fn release_and_wait(&mut self) {
+        pub(crate) fn release_and_wait(&mut self) {
             if self.released {
                 return;
             }

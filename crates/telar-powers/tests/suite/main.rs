@@ -1,4 +1,5 @@
 mod files_scope;
 mod grants;
+mod live_group;
 mod network;
 mod process_stdio;

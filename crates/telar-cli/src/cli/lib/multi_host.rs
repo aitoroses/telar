@@ -85,6 +85,16 @@ impl Supervisor {
         self.instances.values().any(SupervisedInstance::has_turns)
     }
 
+    fn enforce_turns(&mut self) {
+        for session in self
+            .instances
+            .values_mut()
+            .filter_map(|i| i.session.as_mut())
+        {
+            session.enforce_turns();
+        }
+    }
+
     fn sync_registered(&mut self, cli_env: &CliEnv, clock: &ClockPower) -> Result<(), String> {
         let entries = InstallationHome::list_registered(cli_env)?;
         let mut active = BTreeMap::new();
@@ -182,10 +192,15 @@ impl Supervisor {
 
     fn next_wait_ms(&self, now: i64) -> u64 {
         let cap = now.saturating_add(DISCOVERY_POLL_MS);
+        let turns = self.instances.values().filter_map(|inst| {
+            let due = inst.session.as_ref()?.turns_due()?;
+            Some(now.saturating_add(i64::try_from(due.as_millis()).unwrap_or(i64::MAX)))
+        });
         let earliest = self
             .instances
             .values()
             .map(|inst| inst.next_due_ms)
+            .chain(turns)
             .min()
             .map_or(cap, |due| due.min(cap));
         let wait = earliest.saturating_sub(now).max(MIN_WAIT_MS);
@@ -219,6 +234,7 @@ pub(super) fn cmd_host_all<O: Write, E: Write>(
                     supervisor.policy.1 =
                         watch.reexec_if_replaced(streams.err, || supervisor.has_turns())?;
                 }
+                supervisor.enforce_turns();
                 if let Err(msg) = supervisor.tick(cli_env, &clock) {
                     writeln!(streams.err, "{msg}")?;
                 }

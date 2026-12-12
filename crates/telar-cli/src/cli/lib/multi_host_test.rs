@@ -7,7 +7,7 @@ mod supervisor {
     use crate::cli::lib::config_update::cmd_update;
     use crate::cli::lib::home::{CliEnv, InstallationHome, PauseState};
     use crate::cli::lib::host::{HostMode, mint_clock_power};
-    use crate::cli::lib::host_runner_test::crash_seam::{GroupGoneGate, set_gate};
+    use crate::cli::lib::host_runner_test::crash_seam::{GateAt, GroupGoneGate, set_gate};
     use crate::cli::lib::host_runner_test::unresolved_launch_crash::{
         work_recorded, write_named_team,
     };
@@ -56,6 +56,7 @@ mod supervisor {
         let (reached, gone) = mpsc::channel();
         let (release, held) = mpsc::channel();
         set_gate(GroupGoneGate {
+            at: GateAt::GroupGone,
             reached,
             release: held,
         });
@@ -92,6 +93,7 @@ mod supervisor {
         let (reached, gone) = mpsc::channel();
         let (release, held) = mpsc::channel();
         set_gate(GroupGoneGate {
+            at: GateAt::GroupGone,
             reached,
             release: held,
         });

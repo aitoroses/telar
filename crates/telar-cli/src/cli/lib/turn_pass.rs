@@ -1,8 +1,10 @@
+use super::super::turn_pool::{POLL_STEP, TurnEnd};
 use super::{
-    ActiveSeatInfo, BTreeSet, Clock, Duration, HostConfig, InstallationHome, OpenedTrail,
-    PendingStuckNotice, RunnerRegistry, SeatPassCtx, TurnMeta, TurnPool, WorkerDone, Write,
-    collect_runtime_turn, find_seat_ask_since, finish_seat_pass, host_lease, pass_seat,
-    render_refusal, report_seat_failure, seat_runner_id,
+    ActiveLaunchGuard, ActiveSeatInfo, BTreeSet, Clock, HostConfig, InstallationHome, OpenedTrail,
+    PendingStuckNotice, RunnerRegistry, SeatPassCtx, SeatPassError, TurnMeta, TurnPool, Write,
+    collect_runtime_turn, find_seat_ask_since, finish_seat_pass, host_lease,
+    mark_turn_exit_unproven, pass_seat, read_seat_state, render_refusal, report_seat_failure,
+    seat_runner_id,
 };
 
 pub(super) struct PassEnv<'a> {
@@ -12,7 +14,7 @@ pub(super) struct PassEnv<'a> {
     pub(super) registry: &'a RunnerRegistry<'a>,
 }
 
-type SeatJob = (ActiveSeatInfo, Option<(TurnMeta, WorkerDone)>);
+type SeatJob = (ActiveSeatInfo, Option<(TurnMeta, TurnEnd)>);
 
 pub(super) fn run_one_seat(
     env: &PassEnv<'_>,
@@ -45,7 +47,8 @@ pub(super) fn run_one_seat(
         pending_notices: Vec::new(),
     };
     let passed = match collected {
-        Some((meta, done)) => collect_runtime_turn(&mut ctx, meta, done),
+        Some((meta, TurnEnd::Done(done))) => collect_runtime_turn(&mut ctx, meta, *done),
+        Some((_, TurnEnd::Detached(pgid))) => mark_detached(&mut ctx, pgid),
         None => pass_seat(&mut ctx),
     };
     finish_seat_pass(err, &id, &mut ctx, passed, pending_notices)
@@ -86,11 +89,15 @@ pub(super) fn join_turns(
 ) -> Result<Option<String>, String> {
     let (mut pass_err, mut collected) = (None, BTreeSet::new());
     while !turns.is_empty() {
-        turns.wait(JOIN_POLL_STEP);
+        turns.wait(POLL_STEP);
         let (pool, io) = ((&mut *turns, &mut collected), (&mut *trail, &mut *err));
         pass_err = pass_err.or(collect_turns(env, io, pool, pending_notices)?);
     }
     Ok(pass_err)
 }
 
-const JOIN_POLL_STEP: Duration = Duration::from_millis(25);
+fn mark_detached(ctx: &mut SeatPassCtx<'_>, pgid: Option<u32>) -> Result<(), SeatPassError> {
+    let state = read_seat_state(ctx.home, &ctx.seat.id)?;
+    let guard = pgid.map_or(ActiveLaunchGuard::Unresolved, ActiveLaunchGuard::LivePgid);
+    mark_turn_exit_unproven(ctx, &state, guard)
+}

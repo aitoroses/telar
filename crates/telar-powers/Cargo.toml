@@ -16,6 +16,9 @@ tempfile.workspace = true
 thiserror.workspace = true
 ureq.workspace = true
 
+[features]
+fixture = []
+
 [dev-dependencies]
 telar-scratch.workspace = true
 trybuild.workspace = true

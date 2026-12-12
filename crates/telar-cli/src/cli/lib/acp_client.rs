@@ -15,10 +15,11 @@ use telar_core::protocol::{
 };
 use telar_core::trail::{ReadingsScope, TrailStore, Work, WorkEvidence, WorkOutcome};
 use telar_core::world::{Clock, TimestampMs};
-use telar_powers::process::{CallDeadline, GrantedStdioProcess, LinePoll, StdioRequest};
+use telar_powers::process::{GrantedStdioProcess, GroupExit, LinePoll, LiveGroup, StdioRequest};
 use telar_std::host::{RunnerReport, RunnerState, SeatRef, format_utc_iso};
 
 const CANCEL_POLL_STEP: Duration = Duration::from_millis(25);
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AcpTurnOutcome {
@@ -36,10 +37,10 @@ pub(super) enum AcpTurnOutcome {
 pub(super) trait AcpTurnHooks {
     fn on_before_spawn(&mut self) -> Result<(), String>;
     fn on_spawn_failed(&mut self) -> Result<(), String>;
-    fn on_spawn(&mut self, pgid: u32) -> Result<(), String>;
+    fn on_spawn(&mut self, group: &LiveGroup) -> Result<(), String>;
     fn on_group_gone(&mut self) -> Result<(), String>;
     fn on_session(&mut self, sid: &str) -> Result<(), String>;
-    fn cancel_requested(&mut self) -> Result<bool, String>;
+    fn cancel_requested(&self) -> bool;
 }
 
 struct AcpState {
@@ -193,7 +194,7 @@ fn resolve_declared_shared_cache<'a>(
 }
 
 pub(super) fn run_acp_turn(
-    (pv, req, timeout): (&Value, &StdioRequest, Duration),
+    (pv, req): (&Value, &StdioRequest),
     (sref, prompt): (Option<&str>, &str),
     hooks: &mut dyn AcpTurnHooks,
 ) -> Result<AcpRunOut, String> {
@@ -203,7 +204,7 @@ pub(super) fn run_acp_turn(
         model: None,
         text: String::new(),
     };
-    let res = drive_acp(req, timeout, prompt, &mut st, hooks);
+    let res = drive_acp(req, prompt, &mut st, hooks);
     let ended_at = format_utc_iso(now_utc_ms()?);
     let err_msg = res.as_ref().err().map(|e| e.message.as_str());
     let rpc_err = res.as_ref().err().and_then(|e| e.rpc_error.as_ref());
@@ -222,7 +223,6 @@ pub(super) fn run_acp_turn(
 
 fn drive_acp(
     req: &StdioRequest,
-    timeout: Duration,
     prompt: &str,
     st: &mut AcpState,
     hooks: &mut dyn AcpTurnHooks,
@@ -236,40 +236,35 @@ fn drive_acp(
             return Err(AcpFailure::msg(format!("ACP_SPAWN_ERROR: {e}")));
         }
     };
-    let spawn_err = p.pgid().map_or_else(
-        || Some(String::from("ACP_SPAWN_ERROR: missing child group id")),
-        |pgid| hooks.on_spawn(pgid).err(),
-    );
-    let res = spawn_err.map_or_else(
-        || drive_acp_session(&mut p, (req, timeout, prompt), st, hooks),
-        |err| Err(AcpFailure::msg(err)),
-    );
-    let group_gone = p.shutdown_group(Duration::from_secs(5));
-    if group_gone {
-        if let Err(err) = hooks.on_group_gone() {
-            return Err(AcpFailure::msg(err));
-        }
-        return res;
+    let live = p.group_handle();
+    let res = match hooks.on_spawn(&live) {
+        Ok(()) => drive_acp_session(&mut p, (req, prompt), st, hooks),
+        Err(err) => Err(AcpFailure::msg(err)),
+    };
+    if live.exit().is_none() {
+        drop(p.close_stdin_and_wait_timeout(CLOSE_WAIT));
     }
-    Err(AcpFailure::msg(String::from(
-        "ACP_GROUP_ALIVE: live shutdown did not confirm group exit",
-    )))
+    match live.exit() {
+        Some(GroupExit::Gone) => hooks.on_group_gone().map_err(AcpFailure::msg).and(res),
+        Some(GroupExit::Unproven) | None => Err(AcpFailure::msg(String::from(
+            "ACP_GROUP_ALIVE: live shutdown did not confirm group exit",
+        ))),
+    }
 }
 
 fn drive_acp_session(
     p: &mut GrantedStdioProcess,
-    (req, timeout, prompt): (&StdioRequest, Duration, &str),
+    (req, prompt): (&StdioRequest, &str),
     st: &mut AcpState,
     hooks: &mut dyn AcpTurnHooks,
 ) -> Result<Value, AcpFailure> {
-    let dl = CallDeadline::start(timeout);
     let mut w = PromptWatch {
         session_id: None,
         text: &mut st.text,
         hooks,
     };
     let init = json!({ "protocolVersion": 1, "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false }, "clientInfo": { "name": "telar", "version": env!("CARGO_PKG_VERSION") } });
-    drop(rpc(p, dl, (1, "initialize", &init), &mut w)?);
+    drop(rpc(p, (1, "initialize", &init), &mut w)?);
     let cwd = req
         .cwd
         .as_deref()
@@ -283,7 +278,7 @@ fn drive_acp_session(
             )
         },
     );
-    let sr = rpc(p, dl, (2, m, &sp), &mut w)?;
+    let sr = rpc(p, (2, m, &sp), &mut w)?;
     st.model = jstr(&sr, "/models/currentModelId").map(ToOwned::to_owned);
     if st.session.is_none() {
         let id = jstr(&sr, "/sessionId").ok_or_else(|| {
@@ -295,7 +290,7 @@ fn drive_acp_session(
     let sid = st.session.as_deref().unwrap_or_default();
     let pq = json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": prompt }] });
     (w.session_id, *w.text) = (Some(sid), String::new());
-    rpc(p, dl, (3, "session/prompt", &pq), &mut w)
+    rpc(p, (3, "session/prompt", &pq), &mut w)
 }
 
 struct PromptWatch<'a> {
@@ -304,12 +299,8 @@ struct PromptWatch<'a> {
     hooks: &'a mut dyn AcpTurnHooks,
 }
 
-fn maybe_cancel(
-    p: &mut GrantedStdioProcess,
-    dl: CallDeadline,
-    watch: &mut PromptWatch<'_>,
-) -> Result<(), String> {
-    if watch.hooks.cancel_requested()?
+fn maybe_cancel(p: &mut GrantedStdioProcess, watch: &mut PromptWatch<'_>) -> Result<(), String> {
+    if watch.hooks.cancel_requested()
         && let Some(sid) = watch.session_id.take()
     {
         let note = json!({
@@ -318,7 +309,7 @@ fn maybe_cancel(
             "params": { "sessionId": sid },
         })
         .to_string();
-        p.write_line_before(&note, dl)
+        p.write_line_until_teardown(&note)
             .map_err(|e| format!("ACP_IO_ERROR: {e}"))?;
     }
     Ok(())
@@ -326,13 +317,12 @@ fn maybe_cancel(
 
 fn next_rpc_line(
     p: &mut GrantedStdioProcess,
-    dl: CallDeadline,
     w: &mut PromptWatch<'_>,
 ) -> Result<Option<String>, String> {
     let io = |e| format!("ACP_IO_ERROR: {e}");
     loop {
-        maybe_cancel(p, dl, w)?;
-        match p.poll_line_before(CANCEL_POLL_STEP, dl).map_err(io)? {
+        maybe_cancel(p, w)?;
+        match p.poll_line_until_teardown(CANCEL_POLL_STEP).map_err(io)? {
             LinePoll::Line(line) => return Ok(Some(line)),
             LinePoll::Eof => return Ok(None),
             LinePoll::Pending => {}
@@ -366,21 +356,20 @@ fn format_rpc_failure(e: &Value) -> AcpFailure {
 
 fn rpc(
     p: &mut GrantedStdioProcess,
-    dl: CallDeadline,
     (id, m, params): (u64, &str, &Value),
     w: &mut PromptWatch<'_>,
 ) -> Result<Value, AcpFailure> {
     let io = |e| AcpFailure::msg(format!("ACP_IO_ERROR: {e}"));
     let f = json!({ "jsonrpc": "2.0", "id": id, "method": m, "params": params }).to_string();
-    p.write_line_before(&f, dl).map_err(io)?;
+    p.write_line_until_teardown(&f).map_err(io)?;
     let want = json!(id);
-    while let Some(line) = next_rpc_line(p, dl, w).map_err(AcpFailure::msg)? {
+    while let Some(line) = next_rpc_line(p, w).map_err(AcpFailure::msg)? {
         let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
             continue;
         };
         if let (Some(rid), Some(rm)) = (msg.get("id"), jstr(&msg, "/method")) {
             let reply = server_reply(rid, rm, msg.get("params")).to_string();
-            p.write_line_before(&reply, dl).map_err(io)?;
+            p.write_line_until_teardown(&reply).map_err(io)?;
         } else if msg.get("id") == Some(&want) {
             if let Some(e) = msg.get("error") {
                 return Err(format_rpc_failure(e));

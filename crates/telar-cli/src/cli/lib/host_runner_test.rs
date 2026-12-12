@@ -8,14 +8,13 @@ use telar_std::host::{RunnerState, SeatRunnerState, SeatWork, StuckReason, TurnP
 pub(super) mod crash_seam {
     use super::super::acp_client::{AcpRunOut, AcpTurnHooks, run_acp_turn};
     use core::mem;
-    use core::time::Duration;
     use serde_json::Value;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::mpsc::{Receiver, Sender};
     use std::sync::{Mutex, PoisonError};
-    use telar_powers::process::StdioRequest;
+    use telar_powers::process::{LiveGroup, StdioRequest};
 
     pub(super) struct CrashPlan {
         pub(super) adapter: Option<PathBuf>,
@@ -30,9 +29,23 @@ pub(super) mod crash_seam {
         mem::replace(&mut *slot, plan)
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(in super::super) enum GateAt {
+        GroupGone,
+        Reap,
+    }
+
     pub(in super::super) struct GroupGoneGate {
+        pub(in super::super) at: GateAt,
         pub(in super::super) reached: Sender<()>,
         pub(in super::super) release: Receiver<()>,
+    }
+
+    impl GroupGoneGate {
+        fn hold(&self) -> Result<(), String> {
+            self.reached.send(()).map_err(|e| e.to_string())?;
+            self.release.recv().map_err(|e| e.to_string())
+        }
     }
 
     static GATE: Mutex<Option<GroupGoneGate>> = Mutex::new(None);
@@ -55,21 +68,27 @@ pub(super) mod crash_seam {
             self.real.on_spawn_failed()
         }
 
-        fn on_spawn(&mut self, pgid: u32) -> Result<(), String> {
-            self.real.on_spawn(pgid)
+        fn on_spawn(&mut self, group: &LiveGroup) -> Result<(), String> {
+            self.real.on_spawn(group)?;
+            if self.gate.at == GateAt::Reap {
+                group.while_reaping(|| self.gate.hold())?;
+                return Err(String::from("HELD_IN_REAP"));
+            }
+            Ok(())
         }
 
         fn on_group_gone(&mut self) -> Result<(), String> {
-            self.real.on_group_gone()?;
-            self.gate.reached.send(()).map_err(|e| e.to_string())?;
-            self.gate.release.recv().map_err(|e| e.to_string())
+            if self.gate.at == GateAt::GroupGone {
+                self.gate.hold()?;
+            }
+            self.real.on_group_gone()
         }
 
         fn on_session(&mut self, sid: &str) -> Result<(), String> {
             self.real.on_session(sid)
         }
 
-        fn cancel_requested(&mut self) -> Result<bool, String> {
+        fn cancel_requested(&self) -> bool {
             self.real.cancel_requested()
         }
     }
@@ -105,7 +124,7 @@ pub(super) mod crash_seam {
             self.real.on_spawn_failed()
         }
 
-        fn on_spawn(&mut self, _pgid: u32) -> Result<(), String> {
+        fn on_spawn(&mut self, _group: &LiveGroup) -> Result<(), String> {
             self.snapshot_seat_file()?;
             self.crashed = true;
             Err(String::from("SIMULATED_HOST_CRASH"))
@@ -122,7 +141,7 @@ pub(super) mod crash_seam {
             self.real.on_session(sid)
         }
 
-        fn cancel_requested(&mut self) -> Result<bool, String> {
+        fn cancel_requested(&self) -> bool {
             self.real.cancel_requested()
         }
     }
@@ -134,13 +153,18 @@ pub(super) mod crash_seam {
         reason = "the panic stands in for the host process dying at the crash point"
     )]
     pub(in super::super) fn drive_with_crash_plan(
-        call: (&Value, &StdioRequest, Duration),
+        call: (&Value, &StdioRequest),
         prompt: (Option<&str>, &str),
         real: &mut dyn AcpTurnHooks,
     ) -> Result<AcpRunOut, String> {
         let gate = GATE.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(gate) = gate {
-            return run_acp_turn(call, prompt, &mut HoldAfterGroupGone { real, gate });
+            let ended = (gate.at == GateAt::Reap).then(|| gate.reached.clone());
+            let out = run_acp_turn(call, prompt, &mut HoldAfterGroupGone { real, gate });
+            if let Some(tx) = ended {
+                tx.send(()).unwrap_or_default();
+            }
+            return out;
         }
         let Some(plan) = set_plan(None) else {
             return run_acp_turn(call, prompt, real);
@@ -451,7 +475,7 @@ pub(super) mod unresolved_launch_crash {
     use super::super::home::{CliEnv, InstallationHome, Terminal};
     use super::super::host::{HostSession, ensure_trail_initialized, load_host_state};
     use super::super::host_lease::{self, Admission, Request};
-    use super::crash_seam::{CrashPlan, GroupGoneGate, set_gate, set_plan};
+    use super::crash_seam::{CrashPlan, GateAt, GroupGoneGate, set_gate, set_plan};
     use core::panic::AssertUnwindSafe;
     use serde_json::{Value, json};
     use std::fs;
@@ -502,6 +526,8 @@ for raw in sys.stdin:
     mid, m = msg.get("id"), msg.get("method")
     if m == "initialize" and not cfg.get("stallInit"):
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}}) + "\n")
+        if cfg.get("closeStdout"):
+            sys.stdout.flush(); os.close(1); sys.stdin.read(); os._exit(0)
     elif m == "session/new":
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-u1"}}) + "\n")
     elif m == "session/load":
@@ -824,9 +850,14 @@ export default machine.config({
     }
 
     pub(in super::super) fn hold_after_group_gone() -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        hold_turn_at(GateAt::GroupGone)
+    }
+
+    pub(in super::super) fn hold_turn_at(at: GateAt) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
         let (reached, gone) = mpsc::channel();
         let (release, held) = mpsc::channel();
         set_gate(GroupGoneGate {
+            at,
             reached,
             release: held,
         });

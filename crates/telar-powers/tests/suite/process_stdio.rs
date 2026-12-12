@@ -266,20 +266,21 @@ mod tests {
     }
 
     #[test]
-    fn poll_line_before_returns_pending_without_killing_child_then_reads_line() {
+    fn poll_line_returns_pending_without_killing_child_then_reads_line() {
         let args = sh_args("while IFS= read -r line; do printf 'got:%s\\n' \"$line\"; done");
         let power = process_power(vec![AllowedCommand::new("/bin/sh", args.clone()).unwrap()]);
         let mut child = power.spawn_stdio("/bin/sh", &args).unwrap();
-        let dl = CallDeadline::start(Duration::from_secs(5));
         assert_eq!(
             child
-                .poll_line_before(Duration::from_millis(10), dl)
+                .poll_line_until_teardown(Duration::from_millis(10))
                 .unwrap(),
             LinePoll::Pending
         );
-        child.write_line_before("hello", dl).unwrap();
+        child.write_line_until_teardown("hello").unwrap();
         assert_eq!(
-            child.poll_line_before(Duration::from_secs(2), dl).unwrap(),
+            child
+                .poll_line_until_teardown(Duration::from_secs(2))
+                .unwrap(),
             LinePoll::Line(String::from("got:hello"))
         );
         let shutdown = child.close_stdin_and_wait().unwrap();
