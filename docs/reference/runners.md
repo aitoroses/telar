@@ -151,7 +151,7 @@ A surface plugin sits behind the [`SurfacePlugin`](#surfaceplugin) port ([ADR 00
 - **Terminal surface (`telar.std/surface/terminal/1`):** [`terminalSurface`](#terminalsurface) from `telar/std`. Every installation has it, even one that declares no surfaces, and a `surface:inbox` or `surface:attach` call with no `surface` argument resolves to it. Its `cfg` is the empty object. It projects `yourTurn` and `stuck` and returns `{ mode: "inherited-tty", command }`, with `command.cwd` defaulting to the seat's workspace.
 - **Declaring:** `defineInstallation({ surfaces: [...] })` takes surfaces whose id starts with `<installation>/surface/` or `telar.std/surface/`. Another namespace or a duplicate id throws [`SurfaceError`](#surfaceerror) (`INVALID_SURFACE`).
 - **Configuring:** `telar.config.ts` takes optional `surfaces: { [<surface id>]: cfg }`.
-- **Refusals:** a `surfaces` key the installation does not declare fails [`telar check`](cli.md#telar-check) with `UNKNOWN_SURFACE`, and a `cfg` the surface's schema refuses fails with `INVALID_SURFACE`. At run time a `surface` argument naming no declared surface answers `UNKNOWN_SURFACE`.
+- **Refusals:** a `surfaces` key the installation does not declare fails [`telar check`](cli.md#telar-check) with `UNKNOWN_SURFACE`, and a `surfaces` value or entry that is not an object (`null` included), or a `cfg` the surface's schema refuses, fails with `INVALID_SURFACE`. Only an omitted `surfaces` or `cfg` defaults to `{}`. At run time a `surface` argument naming no declared surface answers `UNKNOWN_SURFACE`.
 
 ## API entries
 

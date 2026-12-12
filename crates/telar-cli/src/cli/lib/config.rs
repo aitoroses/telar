@@ -164,7 +164,7 @@ fn parse_host_config(
 type SurfaceConfigs = BTreeMap<String, BTreeMap<String, ExactJson>>;
 
 pub(super) fn parse_surfaces(raw: Option<&ExactJson>) -> Result<SurfaceConfigs, String> {
-    let Some(val) = raw.filter(|v| !matches!(v, ExactJson::Null)) else {
+    let Some(val) = raw else {
         return Ok(BTreeMap::new());
     };
     let obj = val
@@ -172,9 +172,9 @@ pub(super) fn parse_surfaces(raw: Option<&ExactJson>) -> Result<SurfaceConfigs, 
         .ok_or("INVALID_SURFACE: surfaces must be an object")?;
     obj.iter()
         .map(|(id, e)| {
-            parse_options_map(&format!("surfaces.{id}"), Some(e))
-                .map(|cfg| (id.clone(), cfg))
-                .map_err(|m| m.replacen("INVALID_CONFIG:", "INVALID_SURFACE:", 1))
+            e.as_object()
+                .map(|cfg| (id.clone(), cfg.clone()))
+                .ok_or_else(|| format!("INVALID_SURFACE: surfaces.{id} must be an object"))
         })
         .collect()
 }

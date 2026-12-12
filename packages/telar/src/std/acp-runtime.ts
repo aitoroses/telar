@@ -268,7 +268,9 @@ export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = d
     cfg.transcriptDir ? `${cfg.transcriptDir.replace(/\/+$/, "")}/${session}.jsonl` : undefined,
   resumeCmd({ cfg }, session, workspace) {
     if (!cfg.resumeCmd?.length) return undefined;
-    const [executable, ...args] = cfg.resumeCmd.map((p) => p.replaceAll("{session}", session));
+    const [executable, ...args] = cfg.resumeCmd.map((p) =>
+      p.replaceAll("{session}", () => session),
+    );
     return executable ? { executable, args, env: cfg.env, cwd: workspace } : undefined;
   },
 });

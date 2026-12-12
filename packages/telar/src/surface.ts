@@ -58,7 +58,7 @@ export function defineSurface<const Id extends SurfaceId, C>(
 ): SurfacePlugin<Id, C> {
   if (!isValidSurfaceId(input.id)) throw new SurfaceError("INVALID_SURFACE", `invalid ${input.id}`);
   const admitCfg = (raw: unknown): RunnerOptionValidation<C> => {
-    const res = validateStandard(input.cfg, raw ?? {});
+    const res = validateStandard(input.cfg, raw === undefined ? {} : raw);
     if (res.ok === "async") throw new SurfaceError("INVALID_SURFACE", `${input.id} cfg async`);
     return res;
   };

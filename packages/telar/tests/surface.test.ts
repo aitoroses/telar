@@ -70,6 +70,8 @@ describe("SurfacePlugin SDK and terminalSurface", () => {
     expect(isValidSurfaceId("acme/runtime/acp/1")).toBe(false);
     expect(terminalSurface.admitCfg({}).ok).toBe(true);
     expect(terminalSurface.admitCfg({ extra: 1 }).ok).toBe(false);
+    expect(terminalSurface.admitCfg(undefined).ok).toBe(true);
+    expect(terminalSurface.admitCfg(null).ok).toBe(false);
     const schema: StandardSchema<Record<string, never>> = {
       "~standard": { version: 1, vendor: "x", validate: () => ({ value: {} }) },
     };
@@ -176,10 +178,10 @@ describe("RuntimePlugin resumeCmd", () => {
   it("answers runtime:resume-cmd through defineInstallation", () => {
     const inst = acme({ runtimes: true });
     expect(inst.declare.fills).toContain("runtime:resume-cmd");
-    const args = { runtime: ACP_RUNTIME_ID, profile, session: "sess-9", workspace: "/ws" };
+    const args = { runtime: ACP_RUNTIME_ID, profile, session: "id$&tail$1", workspace: "/ws" };
     expect(call(inst, "runtime:resume-cmd", args)).toMatchObject({
       type: "answer",
-      value: { executable: "cli", args: ["--resume", "sess-9"], cwd: "/ws" },
+      value: { executable: "cli", args: ["--resume", "id$&tail$1"], cwd: "/ws" },
     });
   });
 });

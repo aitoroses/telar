@@ -1957,6 +1957,11 @@ for raw in sys.stdin:
                 r#"{ "telar.std/surface/terminal/1": { bad: true } }"#,
                 "INVALID_SURFACE",
             ),
+            ("null", "INVALID_SURFACE"),
+            (
+                r#"{ "telar.std/surface/terminal/1": null }"#,
+                "INVALID_SURFACE",
+            ),
         ] {
             let config = format!(
                 "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", surfaces: {surfaces}, seating: {{ roles: {{ reviewer: {{ mode: \"turn\", profile: {{ runtime: \"telar.std/runtime/acp/1\", account: \"acct-rev\", cfg: {{ executable: \"/bin/true\" }} }} }} }} }} }} as never);\n"
