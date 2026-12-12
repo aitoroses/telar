@@ -1,7 +1,7 @@
 pub(super) use self::turn_pass::run_seat_turn_pass;
 use self::turn_pass::{
-    adopt_collected_turn, keep_read_inbox_idle, launch_runtime_turn, mark_turn_exit_unproven,
-    pin_lease_account, prepare_fresh_turn, reopen_live_seat, settle_orphan_working,
+    adopt_collected_turn, launch_runtime_turn, mark_turn_exit_unproven, pin_lease_account,
+    prepare_fresh_turn, reopen_live_seat, settle_orphan_working,
 };
 use super::acp_client::{AcpRunOut, AcpTurnOutcome, PreparedSharedCaches, finish_acp_turn};
 use super::ask::find_seat_ask_since;
@@ -1937,7 +1937,7 @@ fn pass_runtime_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
         return Ok(());
     }
     let prev = ctx.home.read_turn(&ctx.seat.id)?;
-    let interrupted = settle_orphan_working(ctx.home, &ctx.seat.id, &mut state, prev.as_ref())?;
+    let interrupted = settle_orphan_working(ctx, &mut state, prev.as_ref())?;
     let has_work = ctx.seat.work.has_work();
     if !has_work && sref.is_none() {
         return Ok(clear_initial_empty_work(ctx, prev.as_ref())?);
@@ -2476,7 +2476,6 @@ fn finish_profile_turn(
             } else {
                 WorkOutcome::Done
             };
-            keep_read_inbox_idle(ctx, &mut rec, &turn_outcome)?;
             let done = (rep.runner_ref, state.completed_turns);
             save_completed_runtime_turn(ctx, &mut rec, done, outcome)?;
             Ok(ProfileTurnStep::Done)

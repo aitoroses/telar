@@ -160,6 +160,35 @@ mod tests {
     }
 
     #[test]
+    fn a_completed_turn_that_only_read_its_inbox_stops_but_new_work_wakes() {
+        let cases = vec![String::from("c-000001")];
+        let mut launched = work_with_debt("d1");
+        launched.unread = vec![parse_exact_json(r#"{"message":"m-1"}"#).unwrap()];
+        let TurnOutcome::Wake { record: woken, .. } =
+            decide_turn(None, &launched, cases.clone(), &idle("t0"), t(1_000)).unwrap()
+        else {
+            panic!("expected Wake on unread evidence");
+        };
+        let read = work_with_debt("d1");
+        let TurnOutcome::MarkStuck { record, .. } =
+            decide_turn(Some(&woken), &read, cases.clone(), &idle("t1"), t(3_000)).unwrap()
+        else {
+            panic!("expected the idle stop after a read-only turn");
+        };
+        assert_eq!(record.reason, Some(StuckReason::EndedIdleWithoutActing));
+        assert_eq!(
+            decide_turn(Some(&record), &read, cases.clone(), &idle("t1"), t(4_000)).unwrap(),
+            TurnOutcome::NoOp
+        );
+        let mut fresh = work_with_debt("d1");
+        fresh.unread = vec![parse_exact_json(r#"{"message":"m-2"}"#).unwrap()];
+        for next in [fresh, work_with_debt("d2")] {
+            let outcome = decide_turn(Some(&woken), &next, cases.clone(), &idle("t1"), t(5_000));
+            assert!(matches!(outcome.unwrap(), TurnOutcome::Wake { .. }));
+        }
+    }
+
+    #[test]
     fn turn_standing_only_wakes_once_and_never_marks_stuck() {
         let work = standing_work();
         let cases = vec![String::from("c-000001")];

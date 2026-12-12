@@ -1,4 +1,4 @@
-use super::super::acp_client::{AcpTurnOutcome, PreparedTurn, StartInputs, prepare_acp_turn};
+use super::super::acp_client::{PreparedTurn, StartInputs, prepare_acp_turn};
 use super::super::config::ProfileConfig;
 use super::super::host::HostMode;
 use super::super::seat_hold::{is_seat_held, sweep_seat_holds};
@@ -14,6 +14,7 @@ use super::{
     record_unproven_exit_stuck, render_refusal, report_seat_failure, runtime_route,
     seat_case_strings, seat_context, seat_runner_id, sync_and_refresh_seat,
 };
+use telar_core::protocol::NonEmptyString;
 use telar_powers::process::StdioRequest;
 use telar_std::host::{RunnerState, StuckReason, TurnPhase};
 
@@ -327,39 +328,42 @@ pub(super) fn reopen_live_seat(
 }
 
 pub(super) fn settle_orphan_working(
-    home: &InstallationHome,
-    seat: &str,
+    ctx: &SeatPassCtx<'_>,
     state: &mut SeatRunnerState,
     prev: Option<&TurnRecord>,
 ) -> Result<bool, String> {
     if state.last_state != RunnerState::Working {
         return Ok(false);
     }
+    let recorded = launch_work_recorded(ctx, state);
+    if recorded {
+        state.completed_turns = state.completed_turns.saturating_add(1);
+    }
     (state.last_state, state.in_flight_cases) = (RunnerState::Idle, Vec::new());
-    write_seat_state(home, seat, state)?;
+    write_seat_state(ctx.home, &ctx.seat.id, state)?;
     let launched = format!("turn:{}", state.completed_turns);
-    Ok(prev.is_some_and(|p| {
-        let unproven = matches!(p.reason, Some(StuckReason::TurnExitUnproven { .. }));
-        unproven || (p.phase == TurnPhase::Woken && p.told_turn == launched)
-    }))
+    Ok(!recorded
+        && prev.is_some_and(|p| {
+            let unproven = matches!(p.reason, Some(StuckReason::TurnExitUnproven { .. }));
+            unproven || (p.phase == TurnPhase::Woken && p.told_turn == launched)
+        }))
 }
 
-pub(super) fn keep_read_inbox_idle(
-    ctx: &mut SeatPassCtx<'_>,
-    rec: &mut TurnRecord,
-    outcome: &AcpTurnOutcome,
-) -> Result<(), String> {
-    if *outcome != AcpTurnOutcome::Done || rec.standing_only || !sync_and_refresh_seat(ctx)? {
-        return Ok(());
-    }
-    let work = &ctx.seat.work;
-    let host_err = |e| format!("HOST_ERROR: {e}");
-    if work.has_work()
-        && work.unread.is_empty()
-        && !work.standing_only
-        && work.debt_digests().map_err(host_err)? == rec.debt_digests
-    {
-        rec.digest = work.digest().map_err(host_err)?;
-    }
-    Ok(())
+fn launch_work_recorded(ctx: &SeatPassCtx<'_>, state: &SeatRunnerState) -> bool {
+    let Some(seat) = SeatId::new(ctx.seat.id.as_str())
+        .ok()
+        .and_then(|sid| ctx.trail.engine.seats().get(&sid))
+    else {
+        return false;
+    };
+    let session = ctx
+        .profiles
+        .get(state.active_profile_index)
+        .and_then(|profile| state.profile_sessions.get(&profile.key()));
+    let turn = state.completed_turns.saturating_add(1);
+    [session.map(String::as_str), Some(ctx.seat.id.as_str())]
+        .into_iter()
+        .flatten()
+        .filter_map(|owner| NonEmptyString::new(format!("{owner}:turn-{turn}")).ok())
+        .any(|id| seat.has_work(&id))
 }

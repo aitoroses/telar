@@ -442,12 +442,12 @@ mod tests {
         session.close(&mut Vec::new()).unwrap();
     }
 
-    fn idle_builder_world(tag: &str) -> (World, PathBuf) {
+    fn idle_builder_world(tag: &str, hold: &Path) -> (World, PathBuf) {
         let w = World::new(tag);
         let usage = json!({ "inputTokens": 500, "outputTokens": 100 });
         let turns = json!([
             { "sessionId": "sess-build", "currentModelId": "model-a", "promptChunks": ["looked, did nothing"], "usage": usage },
-            { "currentModelId": "model-a", "promptChunks": ["read it"], "readUnread": true, "usage": usage },
+            { "currentModelId": "model-a", "promptChunks": ["read it"], "holdSocket": hold.display().to_string(), "readUnread": true, "usage": usage },
             { "currentModelId": "model-a", "promptChunks": ["built"], "readUnread": true, "answerCase": "c-000001", "usage": usage }
         ]);
         let (log_path, _, prof) = make_persistent_profile(&w, "acct-build", &turns);
@@ -465,6 +465,48 @@ mod tests {
             .sum();
         session.close(&mut Vec::new()).unwrap();
         spawns
+    }
+
+    fn seat_files(w: &World) -> [PathBuf; 2] {
+        let dir = w.xdg[2].join("telar/acme");
+        [
+            dir.join("turns/s-000001.json"),
+            dir.join("seats/s-000001.json"),
+        ]
+    }
+
+    fn held_read_only_turn(w: &World, clock: &mut ManualClock, hold: &UnixListener) -> [String; 2] {
+        let mut session = HostSession::open(world_watch_env(w)).unwrap();
+        assert_eq!(
+            run_session_pass(&mut session, clock, 10_000)
+                .0
+                .runner_spawns,
+            1
+        );
+        let (prompted, _) = hold.accept().unwrap();
+        let launch = seat_files(w).map(|f| fs::read_to_string(f).unwrap());
+        release(prompted);
+        let mut session = session.join_turns();
+        run_session_pass(&mut session, clock, 10_500);
+        session.close(&mut Vec::new()).unwrap();
+        assert_eq!(w.payloads("work-recorded").len(), 2);
+        launch
+    }
+
+    fn restart_after_crash(
+        w: &World,
+        clock: &mut ManualClock,
+        at_ms: [i64; 2],
+        restored: &[String],
+    ) {
+        for (file, launch) in seat_files(w).iter().zip(restored) {
+            fs::write(file, launch).unwrap();
+        }
+        assert_eq!(host_passes(w, clock, &at_ms), 0);
+        assert_eq!(
+            read_seat_state_json(w, "s-000001")["completedTurns"],
+            json!(2)
+        );
     }
 
     fn assert_stays_idle(w: &World, clock: &mut ManualClock, at_ms: [i64; 4], prompts: usize) {
@@ -489,7 +531,10 @@ mod tests {
 
     #[test]
     fn an_idle_builder_is_prompted_again_only_when_its_work_changes() {
-        let (w, log) = idle_builder_world("acp-idle-builder");
+        let sockets = socket_dir("hold").unwrap();
+        let hold = sockets.join("read.sock");
+        let (w, log) = idle_builder_world("acp-idle-builder", &hold);
+        let listener = UnixListener::bind(&hold).unwrap();
         let mut clock = ManualClock::new(TimestampMs::new(1_000));
         assert_eq!(host_passes(&w, &mut clock, &[1_000]), 1);
         assert_stays_idle(&w, &mut clock, [2_000, 3_000, 4_000, 5_000], 1);
@@ -500,8 +545,10 @@ mod tests {
         );
 
         send_worker_note(&w, "c-000001", "fresh evidence");
-        assert_eq!(host_passes(&w, &mut clock, &[10_000]), 1);
-        assert_stays_idle(&w, &mut clock, [11_000, 12_000, 13_000, 14_000], 2);
+        let launch = held_read_only_turn(&w, &mut clock, &listener);
+        restart_after_crash(&w, &mut clock, [11_000, 11_500], &launch);
+        restart_after_crash(&w, &mut clock, [12_000, 12_500], &launch[..1]);
+        assert_stays_idle(&w, &mut clock, [13_000, 14_000, 15_000, 16_000], 2);
 
         send_worker_note(&w, "c-000001", "go build it");
         assert_eq!(host_passes(&w, &mut clock, &[20_000, 21_000, 22_000]), 1);

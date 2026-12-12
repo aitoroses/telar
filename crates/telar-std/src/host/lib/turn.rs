@@ -613,6 +613,25 @@ pub fn decide_turn(
             now_ms,
         ));
     }
+    Ok(decide_changed_digest(
+        prev,
+        (work, cases),
+        thread,
+        (digest, digests),
+        now_ms,
+    ))
+}
+
+fn decide_changed_digest(
+    prev: Option<&TurnRecord>,
+    (work, cases): (&SeatWork, Vec<String>),
+    thread: &ThreadSnapshot,
+    (digest, digests): (String, DebtDigests),
+    now_ms: TimestampMs,
+) -> TurnOutcome {
+    if prev.is_some_and(|prior| only_read_its_inbox(prior, work, thread, &digests.all)) {
+        return mark_ended_idle_stuck((work, cases), thread, digest, digests);
+    }
     if let Some(prior) = prev.filter(|prior| is_known_standing_shrink(prior, work, &digests.all)) {
         let record = make_record(
             (work, cases),
@@ -621,7 +640,7 @@ pub fn decide_turn(
             TurnPhase::Woken,
             (digests, prior.started_at_ms),
         );
-        return Ok(TurnOutcome::RecordOnly { record });
+        return TurnOutcome::RecordOnly { record };
     }
     let kind = if prev.is_none() {
         initial_wake_kind(work)
@@ -635,11 +654,11 @@ pub fn decide_turn(
         TurnPhase::Woken,
         (digests, Some(now_ms.as_i64())),
     );
-    Ok(TurnOutcome::Wake {
+    TurnOutcome::Wake {
         kind,
         digest,
         record,
-    })
+    }
 }
 
 #[derive(Default)]
@@ -650,6 +669,20 @@ struct DebtDigests {
 
 fn episode_id(digest: &str, told_turn: &str) -> String {
     format!("{}:{told_turn}", short_digest(digest))
+}
+
+fn only_read_its_inbox(
+    prior: &TurnRecord,
+    work: &SeatWork,
+    thread: &ThreadSnapshot,
+    current_debts: &[String],
+) -> bool {
+    prior.phase == TurnPhase::Woken
+        && thread.turn_marker != prior.told_turn
+        && !prior.standing_only
+        && !work.standing_only
+        && work.unread.is_empty()
+        && prior.debt_digests == current_debts
 }
 
 fn is_known_standing_shrink(prior: &TurnRecord, work: &SeatWork, current_debts: &[String]) -> bool {
