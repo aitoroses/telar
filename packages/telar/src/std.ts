@@ -125,3 +125,5 @@ export {
 } from "./std/schedule.js";
 export { stdActions, type StdActions } from "./std/actions.js";
 export { waivedFindings, type WaivedFindingRow } from "./std/waived-findings.js";
+
+export { machine, type MachineConfig, type QuotaReading, type QuotaReader } from "./std/machine.js";

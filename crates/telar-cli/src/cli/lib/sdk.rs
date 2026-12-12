@@ -214,6 +214,10 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../packages/telar/src/std/observe-instance-case.ts"),
     ),
     (
+        "std/machine.ts",
+        include_str!("../../../../../packages/telar/src/std/machine.ts"),
+    ),
+    (
         "std/plan.ts",
         include_str!("../../../../../packages/telar/src/std/plan.ts"),
     ),
