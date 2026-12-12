@@ -1,4 +1,4 @@
-# ADR 0074: `telar attach` and `SurfacePlugin` amend the verb set
+# ADR 0074: Surface plugins and interactive seats amend the verb set
 
 ## Status
 

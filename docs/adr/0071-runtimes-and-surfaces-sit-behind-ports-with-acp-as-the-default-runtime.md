@@ -73,4 +73,4 @@ The [Part 0 ACP adapter probe](../design/acp-adapter-probe.md) proved that the m
 
 ## Amended
 
-2026-12-12, [ADR 0074](0074-telar-attach-and-surface-plugin-amend-the-verb-set.md): adds the `SurfacePlugin` port and default `terminalSurface`, the optional `RuntimePlugin` `resumeCmd` and `since` hooks, trail-recorded held state with dead-holder recovery, the `cancelled` work outcome, and `telar attach <seat> [--now] [--surface <id>]` with automatic release on exit.
+2026-12-12, [ADR 0074](0074-surface-plugins-and-interactive-seats-amend-the-verb-set.md): adds the `SurfacePlugin` port and default `terminalSurface`, the optional `RuntimePlugin` `resumeCmd` and `since` hooks, trail-recorded held state with dead-holder recovery, the `cancelled` work outcome, and `telar attach <seat> [--now] [--surface <id>]` with automatic release on exit.

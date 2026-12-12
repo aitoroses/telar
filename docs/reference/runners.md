@@ -146,7 +146,7 @@ An installation can also declare runtime plugins (`runtimes: [...]`) behind the 
 
 ## Surface plugins
 
-A surface plugin sits behind the [`SurfacePlugin`](#surfaceplugin) port ([ADR 0074](../adr/0074-telar-attach-and-surface-plugin-amend-the-verb-set.md)). It describes and the host executes: `inbox` projects a `telar.status/2` JSON document into [`SurfaceInboxItem`](#surfaceinboxitem) entries, and `attach` turns a runtime's [`RuntimeResumeCommand`](#runtimeresumecommand) into a [`SurfaceAttachSpec`](#surfaceattachspec). A surface plugin holds no power.
+A surface plugin sits behind the [`SurfacePlugin`](#surfaceplugin) port ([ADR 0074](../adr/0074-surface-plugins-and-interactive-seats-amend-the-verb-set.md)). It describes and the host executes: `inbox` projects a `telar.status/2` JSON document into [`SurfaceInboxItem`](#surfaceinboxitem) entries, and `attach` turns a runtime's [`RuntimeResumeCommand`](#runtimeresumecommand) into a [`SurfaceAttachSpec`](#surfaceattachspec). A surface plugin holds no power.
 
 - **Terminal surface (`telar.std/surface/terminal/1`):** [`terminalSurface`](#terminalsurface) from `telar/std`. Every installation has it, even one that declares no surfaces, and a `surface:inbox` or `surface:attach` call with no `surface` argument resolves to it. Its `cfg` is the empty object. It projects `yourTurn` and `stuck` and returns `{ mode: "inherited-tty", command }`, with `command.cwd` defaulting to the seat's workspace.
 - **Declaring:** `defineInstallation({ surfaces: [...] })` takes surfaces whose id starts with `<installation>/surface/` or `telar.std/surface/`. Another namespace or a duplicate id throws [`SurfaceError`](#surfaceerror) (`INVALID_SURFACE`).
