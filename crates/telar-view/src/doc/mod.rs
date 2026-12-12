@@ -12,6 +12,7 @@ pub use self::show::{
     ShowBindingDoc, ShowBriefFieldDoc, ShowCaseDoc, ShowDebtDoc, ShowDoc, ShowMessageDoc,
     ShowOptionalStepDoc, ShowSeatDoc, ShowSeatLabelDoc, ShowWaitingDoc,
 };
+pub use self::status::StatusHeldDoc;
 pub use self::status::{
     DiskUsageDoc, StatusActionableDoc, StatusCheckDoc, StatusCheckErrorDoc, StatusDoc,
     StatusErrorDoc, StatusIdleDoc, StatusInboxItemDoc, StatusInstanceDoc, StatusPinnedDoc,

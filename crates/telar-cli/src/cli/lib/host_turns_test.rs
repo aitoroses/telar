@@ -2,6 +2,7 @@
 mod pool {
     use crate::cli::lib::Streams;
     use crate::cli::lib::args::Format;
+    use crate::cli::lib::draft::{TrailMode, open_home_trail};
     use crate::cli::lib::home::InstallationHome;
     use crate::cli::lib::host::{
         HostMode, HostSession, cmd_host, ensure_trail_initialized, hold_host_lock, load_host_state,
@@ -10,6 +11,7 @@ mod pool {
     use crate::cli::lib::host_runner_test::unresolved_launch_crash::{
         gated_team, hold_after_group_gone, hold_turn_at, session_pass, test_cli_env, work_recorded,
     };
+    use crate::cli::lib::seat_hold::{SeatHoldFile, claim_seat_hold};
     use crate::cli::lib::turn_pool::DETACH_WAIT;
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use core::time::Duration;
@@ -18,8 +20,10 @@ mod pool {
     use std::path::Path;
     use std::sync::{Arc, mpsc};
     use std::thread;
+    use telar_core::seat::SeatId;
+    use telar_core::trail::{Fact, TrailStore as _, WorkOutcome};
     use telar_core::world::{ManualClock, TimestampMs};
-    use telar_powers::process::{ExitCode, Monotonic, is_pgid_gone};
+    use telar_powers::process::{ExitCode, Monotonic, current_pid, is_pgid_gone};
     use telar_scratch::scratch;
 
     fn pass(session: &mut HostSession, now_ms: i64) {
@@ -249,5 +253,51 @@ mod pool {
         assert!(state.active_pgid.is_none() && !state.launch_unresolved);
         assert_eq!(work_recorded(&home), 1);
         assert!(hold_host_lock(&home).is_ok());
+    }
+
+    fn work_outcomes(home: &InstallationHome) -> Vec<Option<WorkOutcome>> {
+        let opened = open_home_trail(home, TrailMode::ReadOnly).unwrap();
+        let entries = opened.engine.store().read_all().unwrap();
+        entries
+            .into_iter()
+            .filter_map(|raw| {
+                let entry = raw.check().ok()?;
+                let Fact::WorkRecorded { work, .. } = entry.fact() else {
+                    return None;
+                };
+                Some(work.outcome)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_force_hold_after_the_final_response_keeps_the_turn_outcome() {
+        let root = scratch("host-force-after-final").unwrap();
+        let env = test_cli_env(&root);
+        let (team, home, _cnt) = gated_team(&root, &env);
+        let (gone, release) = hold_after_group_gone();
+        let mut session = open_session(&team, &home);
+        session_pass(&mut session, 1_797_069_600_000);
+        gone.recv().unwrap();
+        let mut trail = open_home_trail(&home, TrailMode::ReadWriteLazy).unwrap();
+        let sid = SeatId::new("s-000001").unwrap();
+        let hold = SeatHoldFile {
+            pid: current_pid(),
+            force: true,
+            requested_at_ms: 1,
+            attached_at_ms: None,
+            child_pid: None,
+        };
+        let key = (session.loaded.config.spec.cases(), &home, &sid);
+        claim_seat_hold(&mut trail, key, (&hold, "telar.std/surface/terminal/1")).unwrap();
+        pass(&mut session, 1_797_069_605_000);
+        release.send(()).unwrap();
+        let mut session = session.join_turns();
+        pass(&mut session, 1_797_069_610_000);
+        let outcomes = work_outcomes(&home);
+        assert_eq!(outcomes.len(), 1);
+        assert_ne!(outcomes[0], Some(WorkOutcome::Cancelled));
+        let ready = home.read_hold_ready("s-000001").unwrap();
+        assert_eq!(ready, Some(current_pid()));
     }
 }

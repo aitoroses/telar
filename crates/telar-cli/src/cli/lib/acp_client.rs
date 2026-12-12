@@ -25,6 +25,7 @@ const CLOSE_WAIT: Duration = Duration::from_secs(5);
 pub(super) enum AcpTurnOutcome {
     Done,
     Asked,
+    Cancelled,
     Limited {
         retry_after_ms: Option<i64>,
         reason: String,
@@ -41,6 +42,7 @@ pub(super) trait AcpTurnHooks {
     fn on_group_gone(&mut self) -> Result<(), String>;
     fn on_session(&mut self, sid: &str) -> Result<(), String>;
     fn cancel_requested(&self) -> bool;
+    fn on_cancel_sent(&mut self) {}
 }
 
 struct AcpState {
@@ -311,6 +313,7 @@ fn maybe_cancel(p: &mut GrantedStdioProcess, watch: &mut PromptWatch<'_>) -> Res
         .to_string();
         p.write_line_until_teardown(&note)
             .map_err(|e| format!("ACP_IO_ERROR: {e}"))?;
+        watch.hooks.on_cancel_sent();
     }
     Ok(())
 }
@@ -416,13 +419,16 @@ fn resolve_acp_outcome<'a, S: TrailStore, C: Clock>(
     payload: &'a Value,
 ) -> Result<ResolvedOutcome<'a>, String> {
     let asked = jstr(payload, "/asked");
+    let cancelled = payload.get("cancelled") == Some(&Value::Bool(true));
     let val = match reg.call_runtime(eng, seat, "runtime:outcome", payload.clone()) {
         Ok(v) => v,
-        Err(_) if asked.is_some() => Value::Null,
+        Err(_) if asked.is_some() || cancelled => Value::Null,
         Err(e) => return Err(e),
     };
     let outcome = if asked.is_some() {
         WorkOutcome::Asked
+    } else if cancelled {
+        WorkOutcome::Cancelled
     } else {
         jstr(&val, "/kind")
             .and_then(WorkOutcome::parse)
@@ -439,6 +445,7 @@ fn parse_turn_outcome(val: &Value, outcome: WorkOutcome) -> AcpTurnOutcome {
     match outcome {
         WorkOutcome::Done => AcpTurnOutcome::Done,
         WorkOutcome::Asked => AcpTurnOutcome::Asked,
+        WorkOutcome::Cancelled => AcpTurnOutcome::Cancelled,
         WorkOutcome::Limited => AcpTurnOutcome::Limited {
             retry_after_ms: jstr(val, "/retryAfter")
                 .and_then(|raw| TimestampMs::parse_iso_utc(raw).ok())
@@ -500,7 +507,7 @@ pub(super) fn finish_acp_turn<S: TrailStore, C: Clock>(
     Ok((rep, turn_outcome))
 }
 
-fn build_evidence(val: &Value) -> Option<WorkEvidence> {
+pub(super) fn build_evidence(val: &Value) -> Option<WorkEvidence> {
     let ex = parse_exact_json(&val.to_string()).ok()?;
     let mut readings = BTreeMap::new();
     let u = ex.get("usage");

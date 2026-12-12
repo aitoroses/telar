@@ -2,6 +2,8 @@
 mod tests {
     use core::time::Duration;
     use std::fs;
+    use std::process::ExitCode;
+    use std::thread;
     use std::time::Instant;
     use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
     use telar_powers::process::{
@@ -332,5 +334,28 @@ mod tests {
             is_pgid_gone(pgid),
             "cleared-env child group {pgid} must reach ESRCH"
         );
+    }
+
+    #[test]
+    fn attach_runs_the_native_command_only_after_its_pid_is_published() {
+        let dir = scratch("proc-attach-gate").unwrap();
+        let marker = dir.join("ran");
+        let args = sh_args(&format!("echo ran > '{}'", marker.display()));
+        let power = process_power(vec![AllowedCommand::new("/bin/sh", args.clone()).unwrap()]);
+        let req = CommandRequest::new("/bin/sh", args);
+        let mut early = false;
+        let mut refuse = |_pid: u32| {
+            early = (0..1_000_000).any(|_| {
+                thread::yield_now();
+                marker.exists()
+            });
+            Err(String::from("not published"))
+        };
+        assert!(power.attach_to_inherited(&req, &mut refuse).is_err());
+        assert!(!early && !marker.exists());
+        let mut publish = |_pid: u32| Ok(());
+        let code = power.attach_to_inherited(&req, &mut publish).unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(marker.exists());
     }
 }

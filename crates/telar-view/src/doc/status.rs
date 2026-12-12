@@ -84,6 +84,7 @@ impl StatusDoc {
         "rotated",
         "rotations",
         "inbox",
+        "held",
         "your turn",
         "stuck",
         "running",
@@ -135,6 +136,8 @@ pub struct StatusInstanceDoc {
     pub pinned: Vec<StatusPinnedDoc>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rotated_seats: Vec<StatusRotatedDoc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_seats: Vec<StatusHeldDoc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checks: Option<Vec<StatusCheckDoc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -230,6 +233,15 @@ pub struct StatusRotatedDoc {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub case: Option<String>,
     pub rotations: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusHeldDoc {
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub case: Option<String>,
+    pub surface: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

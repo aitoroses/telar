@@ -37,6 +37,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 serde_json_canonicalizer = "0.4.1"
 sha2 = "0.10.9"
+signal-hook = { version = "0.4.6", default-features = false }
 supports-hyperlinks = "3.1.0"
 telar-core = { path = "crates/telar-core" }
 telar-js = { path = "crates/telar-js" }
@@ -66,7 +67,7 @@ normal = [
 dev = ["proptest", "serde_json", "telar-scratch", "trybuild"]
 
 [workspace.metadata.dependencies.telar-powers]
-normal = ["notify", "rusqlite", "rustix", "telar-core", "tempfile", "thiserror", "ureq"]
+normal = ["notify", "rusqlite", "rustix", "signal-hook", "telar-core", "tempfile", "thiserror", "ureq"]
 dev = ["telar-scratch", "trybuild"]
 
 [workspace.metadata.dependencies.telar-js]

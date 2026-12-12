@@ -502,6 +502,8 @@ function viewRows(
 }
 
 const RUNNER_FILL_POINTS = ["runner:wake", "runner:poll", "runner:end"] as const;
+const isRuntimePoint = (p: string): p is Parameters<AnyRuntime["dispatch"]>[0] =>
+  p.startsWith("runtime:");
 
 function runnerTable(
   installationName: string,
@@ -813,6 +815,7 @@ export function defineInstallation(
           "runtime:outcome",
           "runtime:transcript-path",
           "runtime:resume-cmd",
+          "runtime:since",
           "runtime:end",
         ]
       : []),
@@ -995,8 +998,9 @@ export function defineInstallation(
       }
       if (point === "install:surfaces") return { type: "answer", id, value: [...surfaces.keys()] };
       if (point === "install:surface-admit") {
-        const res = getSurface(surfaces, args).admitCfg(isRec(args) ? args["cfg"] : undefined);
-        const value = res.ok ? { ok: true } : { ok: false, issues: res.issues };
+        const s = getSurface(surfaces, args);
+        const res = s.admitCfg(isRec(args) ? args["cfg"] : undefined);
+        const value = res.ok ? { ok: true, surface: s.id } : { ok: false, issues: res.issues };
         return { type: "answer", id, value };
       }
       if (point === "install:sources") {
@@ -1049,14 +1053,7 @@ export function defineInstallation(
       ) {
         return { type: "answer", id, value: callRunnerPoint(runners, point, args) };
       }
-      if (
-        runtimes.size > 0 &&
-        (point === "runtime:start" ||
-          point === "runtime:outcome" ||
-          point === "runtime:transcript-path" ||
-          point === "runtime:resume-cmd" ||
-          point === "runtime:end")
-      )
+      if (runtimes.size > 0 && isRuntimePoint(point))
         return {
           type: "answer",
           id,

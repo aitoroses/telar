@@ -1,4 +1,5 @@
 use super::ask::AskArgs;
+use super::attach::AttachArgs;
 use super::build::BuildArgs;
 use super::completion::{self, CaseCompleter};
 use super::draft::{SeatAnswerArgs, SeatAnswerMode};
@@ -170,6 +171,12 @@ pub(super) enum Verb {
         #[arg(long, help = "Print JSON")]
         json: bool,
     },
+    #[command(
+        about = "Attach interactively to a seat through a surface and release on exit",
+        override_usage = "telar attach <seat> [--now] [--surface <id>]",
+        after_help = "Examples:\n  telar attach s-000001\n  telar attach s-000001 --now\n  telar attach acme/s-000001 --surface telar.std/surface/terminal/1"
+    )]
+    Attach(AttachArgs),
     #[command(
         about = "Run one installation, or supervise all non-paused registered instances",
         after_help = "Examples:\n  telar host\n  telar host --once\n  telar host --all"

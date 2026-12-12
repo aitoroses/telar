@@ -21,13 +21,14 @@ const cfgSchema: StandardSchema<TerminalSurfaceCfg> = {
   },
 };
 
-const toItem = (kind: "yourTurn" | "stuck", r: Rec): SurfaceInboxItem => ({
+const toItem = (kind: "yourTurn" | "stuck" | "held", r: Rec, inst?: string): SurfaceInboxItem => ({
   kind,
   case: str(r, "case"),
-  instance: str(r, "instance"),
+  instance: inst ?? str(r, "instance"),
   state: str(r, "state"),
   title: str(r, "title"),
   question: str(r, "question"),
+  surface: str(r, "surface"),
   roles: Array.isArray(r["roles"]) ? r["roles"].filter(isStr) : [str(r, "role")].filter(isStr),
 });
 
@@ -40,6 +41,9 @@ export const terminalSurface: SurfacePlugin<typeof TERMINAL_SURFACE_ID, Terminal
         ? [
             ...arr(status["yourTurn"]).map((r) => toItem("yourTurn", r)),
             ...arr(status["stuck"]).map((r) => toItem("stuck", r)),
+            ...arr(status["instances"]).flatMap((i) =>
+              arr(i["heldSeats"]).map((h) => toItem("held", h, str(i, "name"))),
+            ),
           ]
         : [],
     attach: ({ workspace, resumeCmd }) => ({

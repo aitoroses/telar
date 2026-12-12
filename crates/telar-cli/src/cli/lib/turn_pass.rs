@@ -1,3 +1,4 @@
+use super::super::seat_hold::sweep_seat_holds;
 use super::super::turn_pool::{POLL_STEP, TurnEnd};
 use super::{
     ActiveLaunchGuard, ActiveSeatInfo, BTreeSet, Clock, HostConfig, InstallationHome, OpenedTrail,
@@ -67,6 +68,8 @@ pub(super) fn collect_turns(
         let failed = run_one_seat(env, (&mut *trail, &mut *err), turns, job, pending_notices)?;
         pass_err = pass_err.or(failed);
     }
+    let settled = pending_notices.is_empty();
+    sweep_seat_holds(trail, (env.config.spec.cases(), env.home, settled), turns)?;
     for (seat, start_seq) in turns.running() {
         if find_seat_ask_since(trail.engine.store(), &seat, start_seq)?.is_some() {
             turns.cancel(&seat);

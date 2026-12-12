@@ -1,0 +1,311 @@
+use super::acp_client::build_evidence;
+use super::config::{HostConfig, ProfileConfig};
+use super::context::{Context, seat_address};
+use super::draft::{OpenedTrail, TrailMode, close_plugins, engine_err, open_trail_from};
+use super::home::{CliEnv, InstallationHome, files_for_dir};
+use super::runner_impl::{RunnerRegistry, now_utc_ms};
+use super::seat_hold::{SeatHoldFile, claim_seat_hold, release_seat_hold, with_trail};
+use super::{Streams, completion, host::load_host_state, host_runner::granted_process};
+use super::{plugins::InstallationSource, refusal::render_refusal};
+use clap::Args;
+use clap_complete::engine::ArgValueCandidates;
+use core::{slice, time::Duration};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use telar_core::protocol::{CaseId, NonEmptyString, data_map_to_value};
+use telar_core::seat::{SeatId, SeatKey, SeatPhase, SeatRecord};
+use telar_core::trail::{Work, WorkOutcome};
+use telar_powers::files::FilesError;
+use telar_powers::process::{CommandRequest, ExitCode, current_pid, is_pgid_gone};
+use telar_std::host::{SeatRef, format_utc_iso, recorded_ref};
+
+#[derive(Args)]
+pub(super) struct AttachArgs {
+    #[arg(value_name = "SEAT", add = ArgValueCandidates::new(completion::seats), help = "The seat (<seat> or <instance>/<seat>)")]
+    pub seat: String,
+    #[arg(long, help = "Cancel the seat's running turn instead of waiting")]
+    pub now: bool,
+    #[arg(long, value_name = "SURFACE", help = "Surface plugin id")]
+    pub surface: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct AttachCmd {
+    executable: String,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    cwd: Option<String>,
+}
+
+struct AttachCtx<'a> {
+    reg: &'a RunnerRegistry<'a>,
+    cfg: &'a HostConfig,
+    home: &'a InstallationHome,
+    sid: &'a SeatId,
+}
+
+impl AttachCtx<'_> {
+    fn call(&self, t: &OpenedTrail, point: &str, args: Value) -> Result<Value, String> {
+        self.reg
+            .call_runtime(&t.engine, self.sid.as_str(), point, args)
+    }
+
+    fn surface_cfg(&self, id: Option<&str>) -> Value {
+        let cfg = id.and_then(|id| self.cfg.surfaces.get(id));
+        cfg.map_or_else(|| json!({}), data_map_to_value)
+    }
+}
+
+pub(super) fn cmd_attach<O: Write, E: Write>(
+    a: &AttachArgs,
+    e: &CliEnv,
+    s: &mut Streams<'_, O, E>,
+) -> io::Result<ExitCode> {
+    run_attach(a, e, s.err).or_else(|m| s.failed(&m))
+}
+
+type Target = (InstallationHome, PathBuf, SeatId);
+
+fn resolve_target(raw: &str, cli: &CliEnv) -> Result<Target, String> {
+    let rr = |r| render_refusal(&r);
+    if seat_address(cli).map_err(rr)?.is_some() {
+        return Err("SEAT_VIEW_REFUSED: unset TELAR_SEAT to attach".into());
+    }
+    let mut env = cli.clone();
+    let seat = raw.split_once('/').map_or(raw, |(i, s)| {
+        env.explicit_instance = Some(i.to_owned());
+        s
+    });
+    let sid = SeatId::new(seat).map_err(|e| format!("INVALID_SEAT: {e}"))?;
+    let ctx = Context::resolve(&env).map_err(rr)?;
+    let home = ctx.home(&env).map_err(rr)?;
+    Ok((home, ctx.require_config_dir(&env).map_err(rr)?, sid))
+}
+
+fn prepare_attach(
+    ac: &AttachCtx<'_>,
+    t: &OpenedTrail,
+    surface: Option<&str>,
+) -> Result<(SeatRef, String), String> {
+    let sid = ac.sid;
+    let Some(r) = t.engine.seats().get(sid) else {
+        return Err(format!("UNKNOWN_SEAT: {sid}"));
+    };
+    if r.phase() != SeatPhase::Active {
+        return Err(format!("SEAT_CLOSED: {sid}"));
+    }
+    let role = r.role().as_str().to_owned();
+    if ac.cfg.seating.effective_profiles(&role).is_empty() {
+        return Err(format!("ATTACH_UNSUPPORTED: {role} has no runtime profile"));
+    }
+    let sref = SeatRef {
+        installation: ac.cfg.name.clone(),
+        seat: sid.as_str().to_owned(),
+        role,
+        binding: r.binding().clone(),
+    };
+    let args = json!({ "surface": surface, "cfg": ac.surface_cfg(surface) });
+    let res = ac.call(t, "install:surface-admit", args)?;
+    let issues = res.get("issues").unwrap_or(&res);
+    match res.get("surface").and_then(Value::as_str) {
+        Some(id) if res.get("ok") == Some(&Value::Bool(true)) => Ok((sref, id.to_owned())),
+        _ => Err(format!("INVALID_SURFACE: {issues}")),
+    }
+}
+
+fn pick_session(
+    ac: &AttachCtx<'_>,
+    t: &OpenedTrail,
+    role: &str,
+) -> Result<(ProfileConfig, String), String> {
+    let state = ac.home.read_seat_state(ac.sid.as_str())?;
+    let profiles = ac.cfg.seating.effective_profiles(role);
+    let idx = state.active_profile_index.checked_rem(profiles.len());
+    let p = profiles
+        .get(idx.unwrap_or(0))
+        .ok_or("ATTACH_UNSUPPORTED: no runtime profile")?;
+    let legacy = (profiles.len() == 1 && state.profile_sessions.is_empty())
+        .then(|| recorded_ref(&t.engine, ac.sid))
+        .flatten();
+    let sess = state.profile_sessions.get(&p.key()).cloned().or(legacy);
+    let sess = sess.ok_or_else(|| format!("NO_SESSION: {} has no session", ac.sid))?;
+    Ok((p.clone(), sess))
+}
+
+fn hold_ready(h: &InstallationHome, sid: &SeatId, pid: u32) -> Result<bool, String> {
+    match h.read_seat_hold(sid.as_str())? {
+        Some(f) if f.pid == pid => {
+            Ok(h.read_hold_ready(sid.as_str())? == Some(pid) || !h.is_host_running()?)
+        }
+        _ => Err(format!("SEAT_HELD: the hold on {sid} was cleared")),
+    }
+}
+
+fn wait_until_ready(h: &InstallationHome, sid: &SeatId, pid: u32) -> Result<(), String> {
+    let state_err = |e| format!("STATE_ERROR: {e}");
+    let sf = h.state_files()?;
+    let w = sf.watch(&format!("holds/{sid}.ready")).map_err(state_err)?;
+    while !hold_ready(h, sid, pid)? {
+        w.recv_timeout(Duration::from_millis(250))
+            .map_err(state_err)?;
+    }
+    let st = h.read_seat_state(sid.as_str())?;
+    let unproven = st.launch_unresolved || st.active_pgid.is_some_and(|g| !is_pgid_gone(g));
+    let err = format!("ATTACH_BLOCKED: the last turn of {sid} has not proven its exit");
+    if unproven { Err(err) } else { Ok(()) }
+}
+
+fn run_attach<E: Write>(args: &AttachArgs, env: &CliEnv, err: &mut E) -> Result<ExitCode, String> {
+    let (home, dir, sid) = resolve_target(&args.seat, env)?;
+    let loaded = load_host_state(&dir)?;
+    let mut trail = open_trail_from(&home, TrailMode::ReadWriteLazy, InstallationSource::None)?;
+    let reg = RunnerRegistry::new(&loaded.config, &home);
+    let ac = AttachCtx {
+        reg: &reg,
+        cfg: &loaded.config,
+        home: &home,
+        sid: &sid,
+    };
+    let res = attach_held(&ac, &mut trail, args);
+    close_plugins(&trail.plugins, err).map_err(|e| e.to_string())?;
+    res
+}
+
+fn attach_held(
+    ac: &AttachCtx<'_>,
+    trail: &mut OpenedTrail,
+    args: &AttachArgs,
+) -> Result<ExitCode, String> {
+    let (sref, surface) = prepare_attach(ac, trail, args.surface.as_deref())?;
+    let hold_key = (ac.cfg.spec.cases(), ac.home, ac.sid);
+    let pid = current_pid();
+    let mut hold = SeatHoldFile {
+        pid,
+        force: args.now,
+        requested_at_ms: now_utc_ms()?,
+        attached_at_ms: None,
+        child_pid: None,
+    };
+    claim_seat_hold(trail, hold_key, (&hold, &surface))?;
+    let res = run_held(ac, trail, (&sref, &surface), &mut hold);
+    let rel = release_seat_hold(trail, hold_key, pid);
+    res.and_then(|()| rel.map(|()| ExitCode::SUCCESS))
+}
+
+fn run_held(
+    ac: &AttachCtx<'_>,
+    t: &mut OpenedTrail,
+    at: (&SeatRef, &str),
+    hold: &mut SeatHoldFile,
+) -> Result<(), String> {
+    wait_until_ready(ac.home, ac.sid, hold.pid)?;
+    t.sync_from_store(slice::from_ref(ac.cfg.spec.cases()))?;
+    let (p, sess) = pick_session(ac, t, &at.0.role)?;
+    let after = now_utc_ms()?;
+    hold.attached_at_ms = Some(after);
+    let pv =
+        json!({ "runtime": p.runtime, "account": p.account, "cfg": data_map_to_value(&p.cfg) });
+    let ws = ac.home.ensure_seat_root(ac.sid.as_str())?.work;
+    let ws = ws.display().to_string();
+    let base = json!({ "runtime": p.runtime, "profile": pv, "session": sess, "workspace": ws });
+    exec_attach(ac, t, at, (&base, hold))?;
+    record_attach_work(ac, t, (&p, &sess), (&base, after, now_utc_ms()?))
+}
+
+fn exec_attach(
+    ac: &AttachCtx<'_>,
+    t: &mut OpenedTrail,
+    (sref, surface): (&SeatRef, &str),
+    (base, hold): (&Value, &mut SeatHoldFile),
+) -> Result<(), String> {
+    let res = ac.call(t, "runtime:resume-cmd", base.clone())?;
+    if res.is_null() {
+        return Err("ATTACH_UNSUPPORTED: the runtime has no resume command".into());
+    }
+    let (cfg, ws) = (ac.surface_cfg(Some(surface)), base.get("workspace"));
+    let sa = json!({ "surface": surface, "cfg": cfg, "seat": sref, "session": base.get("session"), "workspace": ws, "resumeCmd": res });
+    let raw = ac.call(t, "surface:attach", sa)?;
+    let cmd: AttachCmd = serde_json::from_value(raw.get("command").cloned().unwrap_or(Value::Null))
+        .map_err(|e| format!("INVALID_SURFACE: {e}"))?;
+    if raw.get("mode").and_then(Value::as_str) != Some("inherited-tty") || cmd.executable.is_empty()
+    {
+        return Err(String::from("INVALID_SURFACE: needs inherited-tty mode"));
+    }
+    let seat_env = (
+        String::from("TELAR_SEAT"),
+        format!("{}/{}", ac.cfg.name, ac.sid),
+    );
+    let cwd = cmd.cwd.as_deref().or_else(|| ws.and_then(Value::as_str));
+    let req = CommandRequest::new(&cmd.executable, cmd.args.clone())
+        .with_env(cmd.env.into_iter().chain([seat_env]).collect())
+        .with_cwd(PathBuf::from(cwd.unwrap_or(".")));
+    let power = granted_process(&cmd.executable, &cmd.args)?;
+    let mut on_spawn = |child| {
+        hold.child_pid = Some(child);
+        with_trail(t, ac.cfg.spec.cases(), |_| {
+            ac.home.write_seat_hold(ac.sid.as_str(), hold)
+        })
+    };
+    let ran = power.attach_to_inherited(&req, &mut on_spawn);
+    ran.map(drop).map_err(|e| format!("ATTACH_FAILED: {e}"))
+}
+
+fn read_transcript(
+    ac: &AttachCtx<'_>,
+    t: &OpenedTrail,
+    base: &Value,
+) -> Result<Option<String>, String> {
+    let tv = ac.call(t, "runtime:transcript-path", base.clone())?;
+    let tp = tv.get("path").and_then(Value::as_str).map(Path::new);
+    let Some((dir, name)) = tp.and_then(|p| Some((p.parent()?, p.file_name()?.to_str()?))) else {
+        return Ok(None);
+    };
+    match files_for_dir(dir)?.read_to_string(name) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(FilesError::NotFound { .. }) => Ok(None),
+        Err(err) => Err(format!("TRANSCRIPT_ERROR: {err}")),
+    }
+}
+
+fn attach_cases(t: &OpenedTrail, sid: &SeatId) -> Vec<CaseId> {
+    let debts = t.engine.seat_debts(sid);
+    let mut cs: BTreeSet<CaseId> = debts.iter().map(|d| d.case_id().clone()).collect();
+    if let Some(SeatKey::Case { case_id }) = t.engine.seats().get(sid).map(SeatRecord::binding) {
+        cs.insert(case_id.clone());
+    }
+    cs.into_iter().collect()
+}
+
+fn record_attach_work(
+    ac: &AttachCtx<'_>,
+    trail: &mut OpenedTrail,
+    (prof, sess): (&ProfileConfig, &str),
+    (base, after, ended): (&Value, i64, i64),
+) -> Result<(), String> {
+    let tr = read_transcript(ac, trail, base)?;
+    let args = json!({ "runtime": prof.runtime, "profile": base.get("profile"), "session": sess, "workspace": base.get("workspace"), "afterMs": after, "transcript": tr });
+    let sv = ac.call(trail, "runtime:since", args)?;
+    let ne = |s: &str| NonEmptyString::new(s).map_err(|err| format!("ATTACH_FAILED: {err}"));
+    with_trail(trail, ac.cfg.spec.cases(), |tr| {
+        let work = Work {
+            id: ne(&format!("{sess}:attach-{after}"))?,
+            started_at: ne(&format_utc_iso(after))?,
+            ended_at: ne(&format_utc_iso(ended.max(after)))?,
+            evidence: build_evidence(&sv),
+            cases: attach_cases(tr, ac.sid),
+            outcome: Some(WorkOutcome::Done),
+            profile: Some(ne(&prof.key())?),
+            session: Some(ne(sess)?),
+        };
+        let recorded = tr.engine.record_work(ac.sid, work);
+        recorded.map_err(|e| engine_err(&e))
+    })?;
+    let seat = ac.sid.as_str();
+    ac.home.remove_turn(seat)?;
+    ac.home.clear_runner_failure(seat)?;
+    ac.home.clear_stuck_notice(seat)
+}

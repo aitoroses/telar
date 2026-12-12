@@ -2,8 +2,11 @@ use super::{
     CallDeadline, DEFAULT_CALL_TIMEOUT, ExitCode, ProcessError, WAIT_POLL_STEP,
     read_bounded_stderr, remaining_until, spawn_error, timeout_ms,
 };
+use core::sync::atomic::AtomicBool;
 use core::time::Duration;
-use std::io::{Read, Write};
+use signal_hook::consts::{SIGINT, SIGQUIT};
+use signal_hook::flag;
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -168,30 +171,44 @@ fn run_verified_with(
     })
 }
 
-pub(super) fn pipe_inherited_verified(req: &CommandRequest) -> Result<ExitCode, ProcessError> {
+fn spawn_inherited(
+    req: &CommandRequest,
+    (stdin, err): (Stdio, Stdio),
+) -> Result<Child, ProcessError> {
     #[expect(
         clippy::disallowed_methods,
         reason = "ProcessPower is the sole A3 process execution boundary"
     )]
     let mut cmd = Command::new(&req.executable);
     cmd.args(&req.args)
-        .stdin(Stdio::piped())
+        .stdin(stdin)
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+        .stderr(err);
     cmd.envs(req.env.iter().map(|(k, v)| (k, v)));
     if let Some(cwd) = &req.cwd {
         cmd.current_dir(cwd);
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| spawn_error(&req.executable, &err))?;
+    cmd.spawn()
+        .map_err(|err| spawn_error(&req.executable, &err))
+}
+
+pub(super) fn pipe_inherited_verified(req: &CommandRequest) -> Result<ExitCode, ProcessError> {
+    let mut child = spawn_inherited(req, (Stdio::piped(), Stdio::inherit()))?;
     if let (Some(input), Some(mut pipe)) = (req.stdin.as_deref(), child.stdin.take()) {
         drop(pipe.write_all(input.as_bytes()));
     }
-    let status = child.wait().map_err(|err| ProcessError::Io {
-        message: err.to_string(),
+    wait_exit_code(&mut child)
+}
+
+const fn io_error(message: String) -> ProcessError {
+    ProcessError::Io {
+        message,
         stderr: String::new(),
-    })?;
+    }
+}
+
+fn wait_exit_code(child: &mut Child) -> Result<ExitCode, ProcessError> {
+    let status = child.wait().map_err(|err| io_error(err.to_string()))?;
     let code = status
         .code()
         .and_then(|c| u8::try_from(c).ok())
@@ -201,6 +218,35 @@ pub(super) fn pipe_inherited_verified(req: &CommandRequest) -> Result<ExitCode, 
     } else {
         ExitCode::from(code)
     })
+}
+
+const GATE_SH: &str = "read -r go <&2 && exec \"$@\" 2>&1";
+
+pub(super) fn attach_inherited_verified(
+    req: &CommandRequest,
+    on_spawn: &mut dyn FnMut(u32) -> Result<(), String>,
+) -> Result<ExitCode, ProcessError> {
+    for sig in [SIGINT, SIGQUIT] {
+        flag::register(sig, Arc::new(AtomicBool::new(false)))
+            .map_err(|err| io_error(err.to_string()))?;
+    }
+    let (gate, mut release) = io::pipe().map_err(|err| io_error(err.to_string()))?;
+    let head = ["-c", GATE_SH, "telar-attach-gate", &req.executable].map(String::from);
+    let gated = CommandRequest {
+        executable: String::from("/bin/sh"),
+        args: head.into_iter().chain(req.args.iter().cloned()).collect(),
+        ..req.clone()
+    };
+    let mut child = spawn_inherited(&gated, (Stdio::inherit(), Stdio::from(gate)))?;
+    let go =
+        on_spawn(child.id()).and_then(|()| release.write_all(b"go\n").map_err(|e| e.to_string()));
+    drop(release);
+    if let Err(message) = go {
+        drop(child.kill());
+        drop(child.wait());
+        return Err(io_error(message));
+    }
+    wait_exit_code(&mut child)
 }
 
 fn prepare_one_shot(req: &CommandRequest) -> Command {

@@ -769,6 +769,7 @@ mod tests {
                 runner_errors: Vec::new(),
                 pinned: Vec::new(),
                 rotated_seats: Vec::new(),
+                held_seats: Vec::new(),
                 checks: Some(vec![disk_check]),
                 disk,
                 inbox: Vec::new(),

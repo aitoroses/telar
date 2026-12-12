@@ -144,6 +144,19 @@
               }
             }
           },
+          "heldSeats": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["role", "surface"],
+              "properties": {
+                "role": { "$ref": "#/$defs/nonEmptyString" },
+                "case": { "$ref": "#/$defs/nonEmptyString" },
+                "surface": { "$ref": "#/$defs/nonEmptyString" }
+              }
+            }
+          },
           "checks": {
             "type": "array",
             "items": {
