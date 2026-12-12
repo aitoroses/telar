@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.21.0](https://github.com/aitoroses/telar/compare/v6.20.0...v6.21.0) (2026-12-12)
+
+
+### Features
+
+* **powers,std,view,cli,sdk:** add telar ask verb, ACP ask cancellation, and User inbox ([#584](https://github.com/aitoroses/telar/issues/584)) ([2d7d811](https://github.com/aitoroses/telar/commit/2d7d811e6e5332598d4870329f1bdb0e55e523a2))
+
 ## [6.20.0](https://github.com/aitoroses/telar/compare/v6.19.0...v6.20.0) (2026-12-12)
 
 
