@@ -14,14 +14,13 @@ use super::host::{HostMode, bind_configured_seat, is_manual_role};
 use super::host_lease::{self, Admission};
 use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::RunnerRegistry;
+use super::seat_hold::mark_working_unless_held;
 use super::seat_identity::is_manual_seat;
 use super::turn_pool::{TurnMeta, TurnPool, WorkerDone, WorkerTurn};
 use core::{mem, slice};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::env;
-use std::io::Write;
-use std::path::Path;
+use std::{env, io::Write, path::Path};
 use telar_core::case::{
     CasePhase, CaseProgress, DebtSubject, Engine, EngineError, OpenDebt, RecordNoticeRequest,
     Refusal, SeatDelivery, SeatMessage,
@@ -2436,7 +2435,10 @@ fn execute_one_profile_turn(
             .push(("TELAR_ACCOUNT".to_owned(), profile.account.clone()));
     }
     let start_seq = trail_head_seq(&ctx.trail.engine)?;
-    let rec = begin_runtime_turn(ctx, state, (sref.as_deref(), digest, tb), (&woken, rec_opt))?;
+    let begun = begin_runtime_turn(ctx, state, (sref.as_deref(), digest, tb), (&woken, rec_opt));
+    let Some(rec) = begun? else {
+        return Ok(());
+    };
     ctx.registry.record_spawn();
     let worker = WorkerTurn {
         home: ctx.home.clone(),
@@ -2556,7 +2558,7 @@ fn finish_profile_turn(
     state.apply_wake_for_cases_with_delta(&rep, seat_case_strings(&served), &delta);
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
     match turn_outcome {
-        AcpTurnOutcome::Done | AcpTurnOutcome::Asked => {
+        AcpTurnOutcome::Done | AcpTurnOutcome::Asked | AcpTurnOutcome::Cancelled => {
             let outcome = if turn_outcome == AcpTurnOutcome::Asked {
                 WorkOutcome::Asked
             } else {
@@ -2665,11 +2667,11 @@ fn fail_runtime_turn(
 }
 
 fn begin_runtime_turn(
-    ctx: &SeatPassCtx<'_>,
+    ctx: &mut SeatPassCtx<'_>,
     state: &mut SeatRunnerState,
     (sref, digest, tb): (Option<&str>, &str, u64),
     (woken, rec_opt): (&[CaseId], Option<TurnRecord>),
-) -> Result<TurnRecord, SeatPassError> {
+) -> Result<Option<TurnRecord>, SeatPassError> {
     let mk = || {
         let pair = (sref.unwrap_or_default().to_owned(), format!("turn:{tb}"));
         let (cs, now) = (seat_case_strings(&ctx.seat.cases), ctx.clock.now_utc_ms());
@@ -2678,11 +2680,9 @@ fn begin_runtime_turn(
     let rec = rec_opt
         .map_or_else(mk, Ok)
         .map_err(|e| format!("HOST_ERROR: {e}"))?;
-    state.last_state = RunnerState::Working;
-    state.in_flight_cases = seat_case_strings(woken);
-    write_seat_state(ctx.home, &ctx.seat.id, state)?;
-    ctx.home.write_turn(&rec)?;
-    Ok(rec)
+    let hold = (ctx.config.spec.cases(), ctx.home, ctx.seat.id.as_str());
+    let free = mark_working_unless_held(ctx.trail, hold, (state, seat_case_strings(woken), &rec))?;
+    Ok(free.then_some(rec))
 }
 
 fn record_seat_pass_failure(

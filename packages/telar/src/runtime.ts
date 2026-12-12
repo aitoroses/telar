@@ -57,11 +57,16 @@ export interface RuntimeResumeCommand {
   readonly env?: Readonly<Record<string, string>> | undefined;
   readonly cwd?: string | undefined;
 }
+export interface RuntimeSinceResult {
+  readonly usage?: TokenUsage | undefined;
+  readonly costUsd?: number | undefined;
+}
 type RtPt =
   | "runtime:start"
   | "runtime:outcome"
   | "runtime:transcript-path"
   | "runtime:resume-cmd"
+  | "runtime:since"
   | "runtime:end";
 export type AnyRuntime = Pick<
   RuntimePlugin<RuntimeId, unknown>,
@@ -90,6 +95,7 @@ export interface RuntimePlugin<
     readonly text: string;
     readonly currentModel?: string | undefined;
     readonly asked?: string | undefined;
+    readonly cancelled?: boolean | undefined;
     readonly promptResult?: unknown;
     readonly error?: string | undefined;
     readonly rpcError?:
@@ -119,6 +125,13 @@ export interface RuntimePlugin<
     s: SessionRef,
     ws: string,
   ) => RuntimeResumeCommand | undefined;
+  readonly since?: (
+    p: Profile<C>,
+    s: SessionRef,
+    ws: string,
+    afterMs: number,
+    transcript?: string,
+  ) => RuntimeSinceResult | undefined;
   readonly admitCfg: (raw: unknown) => RunnerOptionValidation<C>;
   readonly dispatch: (point: RtPt, args: unknown, powers?: WorldPowers) => unknown;
 }
@@ -193,6 +206,7 @@ export function defineRuntime<const Id extends RuntimeId, C>(
         text,
         currentModel: cm,
         asked,
+        cancelled: a["cancelled"] === true ? true : undefined,
         promptResult: pr,
         error: err,
         rpcError,
@@ -200,7 +214,13 @@ export function defineRuntime<const Id extends RuntimeId, C>(
     }
     if (!session) throw new RuntimeError("INVALID_INPUT", "session required");
     if (pt === "runtime:resume-cmd") return input.resumeCmd?.(profile, session, ws) ?? null;
-    return { path: input.transcriptPath?.(profile, session, ws) ?? null };
+    if (pt === "runtime:transcript-path")
+      return { path: input.transcriptPath?.(profile, session, ws) ?? null };
+    const afterMs = Number(a["afterMs"]);
+    if (!Number.isFinite(afterMs))
+      throw new RuntimeError("INVALID_INPUT", "afterMs must be a finite number");
+    const tr = typeof a["transcript"] === "string" ? a["transcript"] : undefined;
+    return input.since?.(profile, session, ws, afterMs, tr) ?? null;
   };
   return Object.freeze({ ...input, admitCfg, dispatch });
 }

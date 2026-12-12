@@ -1,0 +1,669 @@
+#[cfg(test)]
+mod tests {
+    use crate::acp_runtime::tests::{
+        Steps, assert_case_usd, install_acp_reviewer, read_acp_log, status_json, telar_bin_str,
+        write_exec, write_fake_acp,
+    };
+    use crate::host_runners::tests::World;
+    use serde_json::{Value, json};
+    use std::fs::{self, OpenOptions};
+    use std::io::Read as _;
+    use std::os::unix::net::UnixListener;
+    use std::path::{Path, PathBuf};
+    use std::process::{self, Output};
+    use std::thread;
+    use telar_core::world::{GrantIssuer, PowerKind};
+    use telar_powers::files::FilesPower;
+    use telar_powers::process::is_pid_alive;
+
+    const TERMINAL: &str = "telar.std/surface/terminal/1";
+
+    const FAKE_RESUME_PY: &str = r#"#!/usr/bin/env python3
+import json, os, signal, sys
+
+cfg_path, session_id = sys.argv[1], sys.argv[2]
+with open(cfg_path, "r", encoding="utf-8") as f:
+    cfg = json.load(f)
+
+def log(entry):
+    with open(cfg["log"], "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+
+log({
+    "session": session_id,
+    "seat": os.environ.get("TELAR_SEAT", ""),
+    "cwd": os.getcwd(),
+    "pid": os.getpid(),
+    "sigintIgnored": signal.getsignal(signal.SIGINT) == signal.SIG_IGN,
+    "sigquitIgnored": signal.getsignal(signal.SIGQUIT) == signal.SIG_IGN,
+})
+
+if cfg.get("killParent"):
+    os.kill(os.getppid(), signal.SIGKILL)
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, 1)
+    os.dup2(devnull, 2)
+
+if cfg.get("enterFifo"):
+    with open(cfg["enterFifo"], "w", encoding="utf-8") as ef:
+        ef.write("attached\n")
+
+if cfg.get("releaseFifo"):
+    with open(cfg["releaseFifo"], "r", encoding="utf-8") as rf:
+        rf.read()
+
+entry = cfg.get("transcriptEntry")
+if entry and cfg.get("transcriptDir"):
+    os.makedirs(cfg["transcriptDir"], exist_ok=True)
+    with open(cfg["holdFile"], "r", encoding="utf-8") as hf:
+        hold = json.load(hf)
+    line = dict(entry)
+    line["atMs"] = int(hold["attachedAtMs"]) + 1
+    tpath = os.path.join(cfg["transcriptDir"], f"{session_id}.jsonl")
+    with open(tpath, "a", encoding="utf-8") as tf:
+        tf.write(json.dumps(line) + "\n")
+
+if cfg.get("interruptGroup"):
+    try:
+        os.killpg(os.getpgrp(), signal.SIGINT)
+        signal.pause()
+    except KeyboardInterrupt:
+        log({"got": "SIGINT"})
+    os.killpg(os.getpgrp(), signal.SIGQUIT)
+    signal.pause()
+"#;
+
+    const PGRUN_PY: &str = "#!/usr/bin/env python3\nimport os, sys\nos.setpgid(0, 0)\nos.execv(sys.argv[1], sys.argv[1:])\n";
+
+    fn mkfifo(path: &Path) {
+        assert_cmd::Command::new("mkfifo")
+            .arg(path)
+            .assert()
+            .success();
+    }
+
+    fn read_fifo_signal(path: &Path) {
+        let mut buf = String::new();
+        fs::File::open(path)
+            .unwrap()
+            .read_to_string(&mut buf)
+            .unwrap();
+    }
+
+    struct FifoGuard(PathBuf);
+    impl Drop for FifoGuard {
+        fn drop(&mut self) {
+            drop(OpenOptions::new().write(true).open(&self.0).unwrap());
+        }
+    }
+
+    fn write_fake_resume(w: &World, cfg: &Value) -> (String, String) {
+        let exe = w.bin.join("fake-resume");
+        write_exec(&exe, FAKE_RESUME_PY);
+        let cfg_path = w.dir.join("fake-resume-cfg.json");
+        fs::write(&cfg_path, serde_json::to_string_pretty(cfg).unwrap()).unwrap();
+        (exe.display().to_string(), cfg_path.display().to_string())
+    }
+
+    fn set_resume_flag(w: &World, key: &str) {
+        let cfg_path = w.dir.join("fake-resume-cfg.json");
+        let mut rcfg: Value =
+            serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        rcfg[key] = json!(true);
+        fs::write(&cfg_path, rcfg.to_string()).unwrap();
+    }
+
+    fn install(w: &World, steps: Steps, cfg: &Value) {
+        install_acp_reviewer(w, steps, &cfg.to_string());
+    }
+
+    fn hold_file_path(w: &World) -> PathBuf {
+        w.xdg[2].join("telar/acme/holds/s-000001.json")
+    }
+
+    fn latest_seat_held(w: &World) -> Option<String> {
+        w.payloads("seat-bound")
+            .last()
+            .and_then(|s| s["holder"]["held"].as_str())
+            .map(ToOwned::to_owned)
+    }
+
+    fn files_at(dir: &Path) -> FilesPower {
+        let kind = PowerKind::Files {
+            root: dir.display().to_string(),
+        };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        FilesPower::from_grant(grant).unwrap()
+    }
+
+    fn wait_for_trail_hold(w: &World) {
+        let files = files_at(&w.xdg[1].join("telar/acme"));
+        let mut watcher = files.watch("trail.sqlite").unwrap();
+        drop(watcher.add_dir_json(&files, ".", &[]));
+        while latest_seat_held(w).is_none() || !hold_file_path(w).exists() {
+            watcher.recv().unwrap();
+        }
+    }
+
+    fn combined_out(out: &Output) -> String {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+
+    fn attach_cfg(acp: &(String, String), res: &(String, String), tdir: Option<&Path>) -> Value {
+        let mut cfg = json!({
+            "executable": acp.0, "args": [acp.1],
+            "resumeCmd": [res.0, res.1, "{session}"],
+            "pricing": { "model-a": { "input": 2, "output": 10 } }
+        });
+        if let Some(d) = tdir {
+            cfg["transcriptDir"] = json!(d.display().to_string());
+        }
+        cfg
+    }
+
+    fn priced_resume(w: &World, tdir: &Path, tokens: (u64, u64)) -> (String, String) {
+        write_fake_resume(
+            w,
+            &json!({
+                "log": w.dir.join("resume.jsonl").display().to_string(),
+                "transcriptDir": tdir.display().to_string(),
+                "holdFile": hold_file_path(w).display().to_string(),
+                "transcriptEntry": { "model": "model-a", "usage": { "input_tokens": tokens.0, "output_tokens": tokens.1 } }
+            }),
+        )
+    }
+
+    fn acp_turns(w: &World, turns: &Value) -> Value {
+        json!({
+            "log": w.dir.join("acp.jsonl").display().to_string(),
+            "counterFile": w.dir.join("turn.cnt").display().to_string(),
+            "telarBin": telar_bin_str(),
+            "answerFile": w.dir.join("ans.json").display().to_string(),
+            "turns": turns
+        })
+    }
+
+    fn two_answering_turns(w: &World, session_id: &str) -> Value {
+        let turn = json!({ "sessionId": session_id, "answerCase": "c-000001", "usage": { "inputTokens": 10, "outputTokens": 5 } });
+        acp_turns(w, &json!([turn, turn]))
+    }
+
+    fn assert_replay_ok(w: &World) {
+        let replay = w.telar().arg("replay").output().unwrap();
+        assert!(
+            replay.status.success()
+                && String::from_utf8_lossy(&replay.stdout).contains("REPLAY_OK")
+        );
+    }
+
+    fn loaded_session(w: &World, sid: &str) -> bool {
+        read_acp_log(&w.dir.join("acp.jsonl"))
+            .iter()
+            .any(|e| e["method"] == "session/load" && e["params"]["sessionId"] == sid)
+    }
+
+    fn blocking_resume_world(name: &str, session_id: &str) -> (World, PathBuf, PathBuf) {
+        let w = World::new(name);
+        let (enter_r, rel_r) = (w.dir.join("enter-r.fifo"), w.dir.join("rel-r.fifo"));
+        mkfifo(&enter_r);
+        mkfifo(&rel_r);
+        let acp = write_fake_acp(&w, &two_answering_turns(&w, session_id));
+        let res = write_fake_resume(
+            &w,
+            &json!({
+                "log": w.dir.join("resume.jsonl").display().to_string(),
+                "enterFifo": enter_r.display().to_string(),
+                "releaseFifo": rel_r.display().to_string()
+            }),
+        );
+        install(&w, Steps::Two, &attach_cfg(&acp, &res, None));
+        w.host_once();
+        (w, enter_r, rel_r)
+    }
+
+    #[test]
+    fn attach_waits_for_running_turn() {
+        let w = World::new("attach-waits");
+        let (hold, resume_log) = (w.dir.join("acp.sock"), w.dir.join("resume.jsonl"));
+        let turn = json!({ "sessionId": "sess-wait-1", "currentModelId": "model-a", "holdSocket": hold.display().to_string(), "usage": { "inputTokens": 100, "outputTokens": 50 } });
+        let acp = write_fake_acp(&w, &acp_turns(&w, &json!([turn])));
+        let res = write_fake_resume(&w, &json!({ "log": resume_log.display().to_string() }));
+        install(&w, Steps::Two, &attach_cfg(&acp, &res, None));
+        let listener = UnixListener::bind(&hold).unwrap();
+        thread::scope(|s| {
+            let host = s.spawn(|| w.host_once());
+            let (prompted, _) = listener.accept().unwrap();
+            let attach = s.spawn(|| w.telar().args(["attach", "s-000001"]).output().unwrap());
+            wait_for_trail_hold(&w);
+            assert!(!resume_log.exists());
+            drop(prompted);
+            host.join().unwrap();
+            let out = attach.join().unwrap();
+            assert!(out.status.success(), "{}", combined_out(&out));
+        });
+        let rlog = read_acp_log(&resume_log);
+        assert_eq!(rlog.len(), 1);
+        assert_eq!(rlog[0]["session"], json!("sess-wait-1"));
+        assert_eq!(rlog[0]["seat"], json!("acme/s-000001"));
+        let workspace = w.xdg[2].join("telar/acme/seat-roots/s-000001/work");
+        assert_eq!(rlog[0]["cwd"], json!(workspace.display().to_string()));
+        assert_eq!(
+            read_acp_log(&w.dir.join("acp.jsonl"))[0]["cwd"],
+            rlog[0]["cwd"]
+        );
+        let works = w.payloads("work-recorded");
+        assert_eq!(works[0]["outcome"], json!("done"));
+        assert!(!hold_file_path(&w).exists());
+        assert_eq!(latest_seat_held(&w), None);
+        assert_replay_ok(&w);
+    }
+
+    #[test]
+    fn attach_now_records_cancelled_turn_without_backoff() {
+        let w = World::new("attach-now");
+        let (tdir, hold) = (w.dir.join("transcripts"), w.dir.join("acp.sock"));
+        let acp = write_fake_acp(
+            &w,
+            &acp_turns(
+                &w,
+                &json!([
+                    { "sessionId": "sess-now-1", "currentModelId": "model-a", "holdSocket": hold.display().to_string(), "waitForCancel": true, "usage": { "inputTokens": 200, "outputTokens": 40 } },
+                    { "sessionId": "sess-now-1", "currentModelId": "model-a", "answerCase": "c-000001", "usage": { "inputTokens": 100, "outputTokens": 20 } }
+                ]),
+            ),
+        );
+        let res = priced_resume(&w, &tdir, (500, 100));
+        install(&w, Steps::One, &attach_cfg(&acp, &res, Some(&tdir)));
+        let listener = UnixListener::bind(&hold).unwrap();
+        thread::scope(|s| {
+            let host = s.spawn(|| w.host_once());
+            drop(listener.accept().unwrap());
+            let out = w
+                .telar()
+                .args(["attach", "s-000001", "--now"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", combined_out(&out));
+            host.join().unwrap();
+        });
+        assert!(
+            read_acp_log(&w.dir.join("acp.jsonl")).iter().any(
+                |e| e["method"] == "session/cancel" && e["params"]["sessionId"] == "sess-now-1"
+            )
+        );
+        let works = w.payloads("work-recorded");
+        assert_eq!(works.len(), 2);
+        assert_eq!(works[0]["outcome"], json!("cancelled"));
+        assert_eq!(works[0]["session"], json!("sess-now-1"));
+        assert_eq!(works[0]["evidence"]["readings"]["tokens.input"], json!(200));
+        assert_eq!(works[1]["outcome"], json!("done"));
+        assert_eq!(works[1]["evidence"]["readings"]["tokens.input"], json!(500));
+        assert!(!w.xdg[2].join("telar/acme/runner-errors.json").exists());
+        assert_eq!(status_json(&w)["stuck"], json!([]));
+        w.host_once();
+        assert!(loaded_session(&w, "sess-now-1"));
+        assert_replay_ok(&w);
+    }
+
+    #[test]
+    fn attach_records_cost_and_resumes_same_session() {
+        let w = World::new("attach-cost");
+        let tdir = w.dir.join("transcripts");
+        let acp = write_fake_acp(
+            &w,
+            &acp_turns(
+                &w,
+                &json!([
+                    { "sessionId": "sess-cost-1", "currentModelId": "model-a", "answerCase": "c-000001", "usage": { "inputTokens": 1000, "outputTokens": 200 } },
+                    { "sessionId": "sess-cost-1", "currentModelId": "model-a", "answerCase": "c-000001", "usage": { "inputTokens": 500, "outputTokens": 100 } }
+                ]),
+            ),
+        );
+        let res = priced_resume(&w, &tdir, (2000, 300));
+        install(&w, Steps::Two, &attach_cfg(&acp, &res, Some(&tdir)));
+        w.host_once();
+        fs::create_dir_all(&tdir).unwrap();
+        fs::write(tdir.join("sess-cost-1.jsonl"), "{\"atMs\":1000,\"model\":\"model-a\",\"usage\":{\"input_tokens\":9999,\"output_tokens\":9999}}\n").unwrap();
+        w.telar().args(["attach", "s-000001"]).assert().code(0);
+        let works = w.payloads("work-recorded");
+        assert_eq!(works.len(), 2);
+        assert_eq!(works[1]["session"], json!("sess-cost-1"));
+        assert_eq!(works[1]["outcome"], json!("done"));
+        assert_eq!(
+            works[1]["profile"],
+            json!("telar.std/runtime/acp/1@acct-rev")
+        );
+        assert_eq!(
+            works[1]["evidence"]["readings"]["tokens.input"],
+            json!(2000)
+        );
+        assert!((works[1]["evidence"]["readings"]["usd"].as_f64().unwrap() - 0.007).abs() < 1e-9);
+        assert_case_usd(&w, 0.011);
+        w.host_once();
+        let new_sessions = read_acp_log(&w.dir.join("acp.jsonl"))
+            .iter()
+            .filter(|e| e["method"] == "session/new")
+            .count();
+        assert_eq!(new_sessions, 1);
+        assert!(loaded_session(&w, "sess-cost-1"));
+        assert_case_usd(&w, 0.013);
+    }
+
+    #[test]
+    fn held_seat_gets_no_turn_and_refuses_a_second_attach() {
+        let (w, enter_r, rel_r) = blocking_resume_world("held-no-bg", "sess-held-1");
+        let acp_log = w.dir.join("acp.jsonl");
+        let before = read_acp_log(&acp_log).len();
+        thread::scope(|s| {
+            let attach = s.spawn(|| w.telar().args(["attach", "s-000001"]).output().unwrap());
+            let rel = FifoGuard(rel_r);
+            read_fifo_signal(&enter_r);
+            w.host_once();
+            assert_eq!(read_acp_log(&acp_log).len(), before);
+            let second = w.telar().args(["attach", "s-000001"]).output().unwrap();
+            assert!(!second.status.success());
+            assert!(combined_out(&second).contains("SEAT_HELD"));
+            drop(rel);
+            assert!(attach.join().unwrap().status.success());
+        });
+        w.host_once();
+        assert!(read_acp_log(&acp_log).len() > before);
+        assert!(loaded_session(&w, "sess-held-1"));
+    }
+
+    #[test]
+    fn attach_hold_is_on_the_trail_and_a_stray_hold_file_holds_nothing() {
+        let (w, enter_r, rel_r) = blocking_resume_world("hold-on-trail", "sess-trail-1");
+        let acp_log = w.dir.join("acp.jsonl");
+        let before = read_acp_log(&acp_log).len();
+        thread::scope(|s| {
+            let attach = s.spawn(|| w.telar().args(["attach", "s-000001"]).output().unwrap());
+            let rel = FifoGuard(rel_r);
+            read_fifo_signal(&enter_r);
+            assert_eq!(latest_seat_held(&w).as_deref(), Some(TERMINAL));
+            let want = json!([{ "role": "reviewer", "case": "c-000001", "surface": TERMINAL }]);
+            assert_eq!(status_json(&w)["instances"][0]["heldSeats"], want);
+            let st_txt =
+                String::from_utf8(w.telar().arg("status").output().unwrap().stdout).unwrap();
+            assert!(st_txt.contains("held") && st_txt.contains(TERMINAL));
+            drop(rel);
+            assert!(attach.join().unwrap().status.success());
+        });
+        assert_eq!(latest_seat_held(&w), None);
+        let stray = hold_file_path(&w);
+        fs::create_dir_all(stray.parent().unwrap()).unwrap();
+        let body = format!(
+            "{{\"pid\":{},\"force\":true,\"requestedAtMs\":1}}\n",
+            process::id()
+        );
+        fs::write(&stray, body).unwrap();
+        assert!(status_json(&w)["instances"][0].get("heldSeats").is_none());
+        w.host_once();
+        assert!(read_acp_log(&acp_log).len() > before);
+        let works = w.payloads("work-recorded");
+        assert_eq!(works.last().unwrap()["outcome"], json!("done"));
+        assert_replay_ok(&w);
+    }
+
+    #[test]
+    fn dead_holder_with_a_live_child_keeps_the_hold_until_the_child_exits() {
+        let (w, enter_r, rel_r) = blocking_resume_world("dead-holder", "sess-dead-1");
+        let acp_log = w.dir.join("acp.jsonl");
+        let before = read_acp_log(&acp_log).len();
+        set_resume_flag(&w, "killParent");
+        thread::scope(|s| {
+            let attach = s.spawn(|| w.telar().args(["attach", "s-000001"]).output().unwrap());
+            let rel = FifoGuard(rel_r);
+            read_fifo_signal(&enter_r);
+            assert!(!attach.join().unwrap().status.success());
+            w.host_once();
+            assert_eq!(latest_seat_held(&w).as_deref(), Some(TERMINAL));
+            assert_eq!(read_acp_log(&acp_log).len(), before);
+            let refused = w.telar().args(["attach", "s-000001"]).output().unwrap();
+            assert!(combined_out(&refused).contains("SEAT_HELD"));
+            drop(rel);
+        });
+        let resumes = read_acp_log(&w.dir.join("resume.jsonl"));
+        let child: u32 = resumes[0]["pid"].to_string().parse().unwrap();
+        assert!(
+            (0..50_000_000).any(|_| {
+                thread::yield_now();
+                !is_pid_alive(child)
+            }),
+            "the attached child never exited"
+        );
+        w.host_once();
+        assert_eq!(latest_seat_held(&w), None);
+        assert!(!hold_file_path(&w).exists());
+        assert!(read_acp_log(&acp_log).len() > before);
+        assert!(loaded_session(&w, "sess-dead-1"));
+        assert_replay_ok(&w);
+    }
+
+    #[test]
+    fn trail_hold_without_hold_file_is_released() {
+        let w = World::new("hold-no-file");
+        let acp_log = w.dir.join("acp.jsonl");
+        let acp = write_fake_acp(&w, &two_answering_turns(&w, "sess-nofile-1"));
+        let res = write_fake_resume(
+            &w,
+            &json!({ "log": w.dir.join("resume.jsonl").display().to_string(), "killParent": true }),
+        );
+        install(&w, Steps::Two, &attach_cfg(&acp, &res, None));
+        w.host_once();
+        let before = read_acp_log(&acp_log).len();
+        let out = w.telar().args(["attach", "s-000001"]).output().unwrap();
+        assert!(!out.status.success());
+        assert_eq!(latest_seat_held(&w).as_deref(), Some(TERMINAL));
+        fs::remove_file(hold_file_path(&w)).unwrap();
+        w.host_once();
+        assert_eq!(latest_seat_held(&w), None);
+        assert!(read_acp_log(&acp_log).len() > before);
+        assert_replay_ok(&w);
+    }
+
+    #[test]
+    fn interrupt_in_attached_session_still_records_and_releases() {
+        let w = World::new("attach-sigint");
+        let tdir = w.dir.join("transcripts");
+        let acp = write_fake_acp(&w, &two_answering_turns(&w, "sess-int-1"));
+        let res = priced_resume(&w, &tdir, (700, 70));
+        install(&w, Steps::Two, &attach_cfg(&acp, &res, Some(&tdir)));
+        set_resume_flag(&w, "interruptGroup");
+        w.host_once();
+        let pgrun = w.bin.join("pgrun");
+        write_exec(&pgrun, PGRUN_PY);
+        let out = assert_cmd::Command::new(&pgrun)
+            .current_dir(&w.dir)
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", w.bin.display()))
+            .env("XDG_CONFIG_HOME", &w.xdg[0])
+            .env("XDG_DATA_HOME", &w.xdg[1])
+            .env("XDG_STATE_HOME", &w.xdg[2])
+            .args([telar_bin_str().as_str(), "attach", "s-000001"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", combined_out(&out));
+        let rlog = read_acp_log(&w.dir.join("resume.jsonl"));
+        assert_eq!(rlog[0]["sigintIgnored"], json!(false));
+        assert_eq!(rlog[0]["sigquitIgnored"], json!(false));
+        assert_eq!(rlog[1]["got"], json!("SIGINT"));
+        assert_eq!(rlog.len(), 2);
+        let works = w.payloads("work-recorded");
+        assert_eq!(works.len(), 2);
+        assert_eq!(works[1]["evidence"]["readings"]["tokens.input"], json!(700));
+        assert_eq!(latest_seat_held(&w), None);
+        assert!(!hold_file_path(&w).exists());
+    }
+
+    #[test]
+    fn attach_defaults_to_terminal_without_declared_surfaces() {
+        let w = World::new("attach-default-surface");
+        let acp = write_fake_acp(&w, &two_answering_turns(&w, "sess-def-1"));
+        let res = write_fake_resume(
+            &w,
+            &json!({ "log": w.dir.join("resume.jsonl").display().to_string() }),
+        );
+        install(&w, Steps::Two, &attach_cfg(&acp, &res, None));
+        w.telar().arg("check").assert().code(0);
+        w.host_once();
+        w.telar().args(["attach", "s-000001"]).assert().code(0);
+        let rlog = read_acp_log(&w.dir.join("resume.jsonl"));
+        assert_eq!(rlog[0]["session"], json!("sess-def-1"));
+        let unknown = w
+            .telar()
+            .args(["attach", "s-000001", "--surface", "acme/surface/none/1"])
+            .output()
+            .unwrap();
+        assert!(combined_out(&unknown).contains("UNKNOWN_SURFACE"));
+        assert_eq!(latest_seat_held(&w), None);
+    }
+
+    #[test]
+    fn attach_now_records_cancelled_when_the_agent_ignores_cancel() {
+        let w = World::new("attach-now-grace");
+        let hold = w.dir.join("acp.sock");
+        let turns = json!([
+            { "sessionId": "sess-grace-1", "currentModelId": "model-a", "holdSocket": hold.display().to_string() },
+            { "sessionId": "sess-grace-1", "currentModelId": "model-a", "answerCase": "c-000001" }
+        ]);
+        let acp = write_fake_acp(&w, &acp_turns(&w, &turns));
+        let res = write_fake_resume(
+            &w,
+            &json!({ "log": w.dir.join("resume.jsonl").display().to_string() }),
+        );
+        install(&w, Steps::One, &attach_cfg(&acp, &res, None));
+        let listener = UnixListener::bind(&hold).unwrap();
+        thread::scope(|s| {
+            let host = s.spawn(|| w.host_once());
+            let (prompted, _) = listener.accept().unwrap();
+            let out = w
+                .telar()
+                .args(["attach", "s-000001", "--now"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", combined_out(&out));
+            host.join().unwrap();
+            drop(prompted);
+        });
+        let works = w.payloads("work-recorded");
+        assert_eq!(works[0]["outcome"], json!("cancelled"));
+        assert_eq!(works[1]["outcome"], json!("done"));
+        assert!(!w.xdg[2].join("telar/acme/runner-errors.json").exists());
+        assert_eq!(status_json(&w)["stuck"], json!([]));
+        assert_replay_ok(&w);
+    }
+
+    #[test]
+    fn attach_stops_waiting_when_the_host_is_gone() {
+        let w = World::new("attach-host-gone");
+        let resume_log = w.dir.join("resume.jsonl");
+        let acp = write_fake_acp(&w, &two_answering_turns(&w, "sess-gone-1"));
+        let res = write_fake_resume(&w, &json!({ "log": resume_log.display().to_string() }));
+        install(&w, Steps::Two, &attach_cfg(&acp, &res, None));
+        w.host_once();
+        let state = files_at(&w.xdg[2].join("telar/acme"));
+        let host_lock = state.try_lock("host.lock").unwrap().unwrap();
+        thread::scope(|s| {
+            let attach = s.spawn(|| w.telar().args(["attach", "s-000001"]).output().unwrap());
+            wait_for_trail_hold(&w);
+            assert!(!resume_log.exists());
+            drop(host_lock);
+            let out = attach.join().unwrap();
+            assert!(out.status.success(), "{}", combined_out(&out));
+        });
+        assert_eq!(
+            read_acp_log(&resume_log)[0]["session"],
+            json!("sess-gone-1")
+        );
+        assert_eq!(latest_seat_held(&w), None);
+    }
+
+    #[test]
+    fn attach_refuses_a_seat_whose_last_turn_exit_is_unproven() {
+        let w = World::new("attach-unproven");
+        let resume_log = w.dir.join("resume.jsonl");
+        let acp = write_fake_acp(&w, &two_answering_turns(&w, "sess-unp-1"));
+        let res = write_fake_resume(&w, &json!({ "log": resume_log.display().to_string() }));
+        install(&w, Steps::Two, &attach_cfg(&acp, &res, None));
+        w.host_once();
+        let seat_file = w.xdg[2].join("telar/acme/seats/s-000001.json");
+        let mut seat: Value =
+            serde_json::from_str(&fs::read_to_string(&seat_file).unwrap()).unwrap();
+        seat["launchUnresolved"] = json!(true);
+        fs::write(&seat_file, seat.to_string()).unwrap();
+        let out = w.telar().args(["attach", "s-000001"]).output().unwrap();
+        assert!(
+            combined_out(&out).contains("ATTACH_BLOCKED"),
+            "{}",
+            combined_out(&out)
+        );
+        assert!(!resume_log.exists());
+        assert_eq!(latest_seat_held(&w), None);
+        assert!(!hold_file_path(&w).exists());
+    }
+
+    #[test]
+    fn dead_attach_without_a_child_releases_the_hold() {
+        let w = World::new("dead-attach-no-child");
+        let acp_log = w.dir.join("acp.jsonl");
+        let acp = write_fake_acp(&w, &two_answering_turns(&w, "sess-nochild-1"));
+        let res = write_fake_resume(
+            &w,
+            &json!({ "log": w.dir.join("resume.jsonl").display().to_string(), "killParent": true }),
+        );
+        install(&w, Steps::Two, &attach_cfg(&acp, &res, None));
+        w.host_once();
+        let before = read_acp_log(&acp_log).len();
+        let out = w.telar().args(["attach", "s-000001"]).output().unwrap();
+        assert!(!out.status.success());
+        let mut hold: Value =
+            serde_json::from_str(&fs::read_to_string(hold_file_path(&w)).unwrap()).unwrap();
+        hold.as_object_mut().unwrap().remove("childPid");
+        fs::write(hold_file_path(&w), hold.to_string()).unwrap();
+        w.host_once();
+        assert_eq!(latest_seat_held(&w), None);
+        assert!(!hold_file_path(&w).exists());
+        assert!(read_acp_log(&acp_log).len() > before);
+    }
+
+    #[test]
+    fn attach_after_a_failed_turn_starts_only_once_its_stuck_notice_is_settled() {
+        let w = World::new("attach-after-stuck");
+        let (hold, resume_log) = (w.dir.join("acp.sock"), w.dir.join("resume.jsonl"));
+        let fail = json!({ "sessionId": "sess-stuck-1", "failReason": "adapter exploded" });
+        let mut held_fail = fail.clone();
+        held_fail["holdSocket"] = json!(hold.display().to_string());
+        let acp = write_fake_acp(&w, &acp_turns(&w, &json!([fail, held_fail])));
+        let res = write_fake_resume(&w, &json!({ "log": resume_log.display().to_string() }));
+        install(&w, Steps::Two, &attach_cfg(&acp, &res, None));
+        w.host_once();
+        let errors = w.xdg[2].join("telar/acme/runner-errors.json");
+        let mut map: Value = serde_json::from_str(&fs::read_to_string(&errors).unwrap()).unwrap();
+        map["s-000001"]["nextRetryAtMs"] = json!(0);
+        fs::write(&errors, map.to_string()).unwrap();
+        let listener = UnixListener::bind(&hold).unwrap();
+        thread::scope(|s| {
+            let host = s.spawn(|| w.host_once_stderr());
+            let (prompted, _) = listener.accept().unwrap();
+            let attach = s.spawn(|| w.telar().args(["attach", "s-000001"]).output().unwrap());
+            wait_for_trail_hold(&w);
+            drop(prompted);
+            assert!(host.join().unwrap().contains("STUCK_NOTICE"));
+            let out = attach.join().unwrap();
+            assert!(out.status.success(), "{}", combined_out(&out));
+        });
+        assert_eq!(read_acp_log(&resume_log).len(), 1);
+        assert_eq!(status_json(&w)["stuck"], json!([]));
+        let notices = w.xdg[2].join("telar/acme/stuck-notices.json");
+        assert!(
+            !fs::read_to_string(notices)
+                .unwrap_or_default()
+                .contains("s-000001")
+        );
+    }
+}

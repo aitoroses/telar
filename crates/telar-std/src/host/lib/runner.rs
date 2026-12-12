@@ -1,5 +1,6 @@
 use super::HostStdError;
 use super::answer::{SeatAnswerError, admit_as_seat};
+use super::held::{HELD_KEY, set_reserved_key};
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 use telar_core::case::{Engine, EngineError};
@@ -558,12 +559,14 @@ fn is_trail_holder_entry(key: &str, value: &str) -> bool {
     is_trail_holder_key(key) && !value.is_empty() && value.len() <= TRAIL_HOLDER_VALUE_MAX_BYTES
 }
 
+const RESERVED_KEYS: [&str; 3] = [RUNNER_REF_KEY, RELAY_REFUSED_KEY, HELD_KEY];
+
 fn is_retained_trail_key(key: &str) -> bool {
-    key == RUNNER_REF_KEY || key == RELAY_REFUSED_KEY || is_trail_holder_key(key)
+    RESERVED_KEYS.contains(&key) || is_trail_holder_key(key)
 }
 
-fn is_retained_trail_entry(key: &str, value: &str) -> bool {
-    key == RUNNER_REF_KEY || key == RELAY_REFUSED_KEY || is_trail_holder_entry(key, value)
+pub(super) fn is_retained_trail_entry(key: &str, value: &str) -> bool {
+    RESERVED_KEYS.contains(&key) || is_trail_holder_entry(key, value)
 }
 
 #[must_use]
@@ -654,7 +657,7 @@ fn encoded_seat_bound_len(
     .len()
 }
 
-fn fit_holder_to_budget(
+pub(super) fn fit_holder_to_budget(
     seat: &SeatRecord,
     mut holder: SeatHolder,
     identity: Option<SeatIdentity>,
@@ -708,32 +711,7 @@ pub fn hold_ref<S: TrailStore, C: Clock>(
     seat_id: &SeatId,
     runner_ref: Option<&str>,
 ) -> Result<HeldRef, EngineError> {
-    let Some(seat) = engine.seats().get(seat_id) else {
-        return Err(EngineError::UnknownSeat {
-            seat_id: seat_id.as_str().to_owned(),
-        });
-    };
-    let mut holder: SeatHolder = seat
-        .holder()
-        .iter()
-        .filter(|(k, v)| is_retained_trail_entry(k.as_str(), v.as_str()))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let identity = seat.identity().cloned();
-    let Ok(key) = NonEmptyString::new(RUNNER_REF_KEY) else {
-        return Ok(HeldRef::default());
-    };
-    match runner_ref.and_then(|r| NonEmptyString::new(r).ok()) {
-        Some(value) => holder.insert(key, value),
-        None => holder.remove(&key),
-    };
-    let fitted = fit_holder_to_budget(seat, holder, identity)
-        .map_err(|reason| EngineError::InvalidSeatBinding { reason })?;
-    let entries = engine.hold_seat(seat_id, fitted.holder, fitted.identity)?;
-    Ok(HeldRef {
-        entries,
-        spilled: fitted.delta.spilled,
-    })
+    set_reserved_key(engine, seat_id, RUNNER_REF_KEY, runner_ref)
 }
 
 #[must_use]
@@ -887,6 +865,11 @@ fn check_holder(holder: &BTreeMap<String, String>) -> Result<(), String> {
     if holder.contains_key(RELAY_REFUSED_KEY) {
         return Err(format!(
             "report.holder.{RELAY_REFUSED_KEY} is reserved: telar records refused report.answers there"
+        ));
+    }
+    if holder.contains_key(HELD_KEY) {
+        return Err(format!(
+            "report.holder.{HELD_KEY} is reserved: telar records surface holds there"
         ));
     }
     match holder.get(ROTATIONS_KEY) {

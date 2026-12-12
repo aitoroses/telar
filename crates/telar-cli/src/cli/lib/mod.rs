@@ -2,6 +2,7 @@ mod acp_client;
 mod actions;
 mod args;
 mod ask;
+mod attach;
 mod build;
 mod case_moves;
 mod case_view;
@@ -52,6 +53,7 @@ mod retire;
 mod runner_impl;
 mod sdk;
 mod seam_ids;
+mod seat_hold;
 mod seat_identity;
 mod secrets;
 mod send;
@@ -69,6 +71,7 @@ mod your_turn;
 
 use self::args::{Cli, CompletionShell, Format, Verb};
 use self::ask::{AskArgs, cmd_ask};
+use self::attach::{AttachArgs, cmd_attach};
 use self::build::{BuildArgs, cmd_build};
 pub use self::case_view::watch_case_with_source;
 use self::case_view::{CaseCmd, CaseMode, PagerMode, cmd_case, qualifier_conflict};
@@ -147,6 +150,7 @@ enum Command {
     Resume(Option<String>),
     Retire(String),
     Upgrade(String),
+    Attach(AttachArgs),
     Completion(CompletionShell),
     Build(BuildArgs),
     Context,
@@ -265,6 +269,7 @@ const fn format_of(command: &Command) -> Format {
         | Command::Resume(_)
         | Command::Retire(_)
         | Command::Upgrade(_)
+        | Command::Attach(_)
         | Command::Completion(_)
         | Command::Build(_)
         | Command::Context
@@ -320,6 +325,7 @@ fn into_command(verb: Option<Verb>) -> Command {
         | Verb::Replay
         | Verb::Explore(_)
         | Verb::Upgrade { .. }
+        | Verb::Attach(_)
         | Verb::Completion { .. }) => into_act_command(verb),
     }
 }
@@ -347,6 +353,7 @@ fn into_act_command(verb: Verb) -> Command {
         Verb::Replay => Command::Replay,
         Verb::Explore(args) => Command::InConfig(ConfigVerb::Explore(args)),
         Verb::Upgrade { version } => Command::Upgrade(version),
+        Verb::Attach(args) => Command::Attach(args),
         Verb::Completion { shell } => Command::Completion(shell),
         Verb::Check { .. } | Verb::Host { .. } | Verb::Status { .. } | Verb::Query { .. } => {
             Command::Home
@@ -506,6 +513,7 @@ fn dispatch<O: Write, E: Write>(
         Command::Resume(target) => print_line(resume_instance(target.as_deref(), cli_env), streams),
         Command::Retire(instance) => cmd_retire(&instance, cli_env, streams),
         Command::Upgrade(version) => cmd_upgrade(&version, cli_env, streams),
+        Command::Attach(attach_args) => cmd_attach(&attach_args, cli_env, streams),
         Command::Completion(shell) => cmd_completion(shell, streams.out),
         Command::Context => print_line(describe(cli_env), streams),
         Command::Answer(answer_cmd) => cmd_answer(&answer_cmd, cli_env, streams),
@@ -660,6 +668,7 @@ fn validate_instance_flag_target(command: &Command, instance: &str) -> Result<()
             "-i/--instance is not supported with this verb",
         )),
         Command::Case(cmd) => qualifier_conflict(&cmd.query, instance),
+        Command::Attach(cmd) => qualifier_conflict(slice::from_ref(&cmd.seat), instance),
         Command::Cases(cmd) => cmd
             .filter
             .under

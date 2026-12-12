@@ -1,5 +1,6 @@
 mod answer;
 mod granted;
+mod held;
 mod process;
 mod runner;
 mod seat;
@@ -10,6 +11,7 @@ pub use self::answer::{SeatAnswerError, admit_as_seat, gate_draft, resolve_seat_
 pub use self::granted::{
     Granted, GrantedBridge, NamedBridge, PieceId, PieceKind, exchange_granted,
 };
+pub use self::held::{seat_held_surface, set_seat_held};
 pub use self::process::{
     ARTIFACTS_ROOT, GRANTED_ROOTS_DIR, GrantedProcess, GrantedRequest, ProcessExecutor,
     ProcessFailure, ProcessRequest, ProcessRun, WorldProcess, WorldRoots, grant_refused,

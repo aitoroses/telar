@@ -51,6 +51,7 @@ pub(super) struct WorkerDone {
     pub state: SeatRunnerState,
     pub rec: TurnRecord,
     pub out: Result<AcpRunOut, String>,
+    pub cancel_sent: bool,
 }
 
 pub(super) enum TurnEnd {
@@ -120,6 +121,7 @@ pub(super) enum NewTurns {
 pub(super) struct TurnPool {
     turns: BTreeMap<String, InFlight>,
     detached: BTreeSet<String>,
+    for_attach: BTreeSet<String>,
     done_tx: Sender<()>,
     done_rx: Receiver<()>,
     new_turns: NewTurns,
@@ -133,6 +135,7 @@ impl Default for TurnPool {
         Self {
             turns: BTreeMap::new(),
             detached: BTreeSet::new(),
+            for_attach: BTreeSet::new(),
             done_tx,
             done_rx,
             new_turns: NewTurns::Start,
@@ -157,6 +160,7 @@ impl TurnPool {
             cancel: Arc::clone(&cancel),
             group: Arc::clone(&group),
             abandoned: Arc::clone(&abandoned),
+            sent: false,
         };
         let handle = thread::Builder::new()
             .name(format!("telar-turn-{seat}"))
@@ -164,8 +168,13 @@ impl TurnPool {
                 let call = ((&pv, &req), (sref.as_deref(), prompt.as_str()));
                 let out = drive_runtime_turn(call.0, call.1, &mut hooks);
                 done.send(()).unwrap_or_default();
-                let WorkerTurn { state, rec, .. } = hooks.turn;
-                WorkerDone { state, rec, out }
+                let (WorkerTurn { state, rec, .. }, cancel_sent) = (hooks.turn, hooks.sent);
+                WorkerDone {
+                    state,
+                    rec,
+                    out,
+                    cancel_sent,
+                }
             })
             .map_err(|e| format!("HOST_ERROR: cannot start the turn of {seat}: {e}"))?;
         let entry = InFlight {
@@ -216,6 +225,14 @@ impl TurnPool {
     #[cfg(test)]
     pub(super) fn set_time(&mut self, time: Arc<dyn Monotonic>) {
         self.time = time;
+    }
+
+    pub(super) fn cancel_for_attach(&mut self, seat: &str) {
+        if let Some(turn) = self.turns.get(seat) {
+            turn.cancel
+                .get_or_init(|| CallDeadline::start(CANCEL_GRACE));
+            self.for_attach.insert(seat.to_owned());
+        }
     }
 
     pub(super) fn join_all(&mut self) {
@@ -276,16 +293,19 @@ impl TurnPool {
             .into_iter()
             .filter_map(|(s, detach)| Some((detach, self.turns.remove_entry(&s)?)))
         {
+            let for_attach = self.for_attach.remove(&seat);
             if detach {
                 let pgid = turn.abandon();
                 self.detached.insert(seat);
                 out.push((turn.meta, TurnEnd::Detached(pgid)));
-            } else {
-                match turn.handle.join() {
-                    Ok(done) => out.push((turn.meta, TurnEnd::Done(Box::new(done)))),
-                    Err(payload) => panic::resume_unwind(payload),
-                }
+                continue;
             }
+            let done = match turn.handle.join() {
+                Ok(done) if for_attach && done.cancel_sent => mark_cancelled(done),
+                Ok(done) => done,
+                Err(payload) => panic::resume_unwind(payload),
+            };
+            out.push((turn.meta, TurnEnd::Done(Box::new(done))));
         }
         out
     }
@@ -295,11 +315,19 @@ impl TurnPool {
     }
 }
 
+fn mark_cancelled(mut done: WorkerDone) -> WorkerDone {
+    if let Ok((_, _, Value::Object(payload))) = &mut done.out {
+        payload.insert(String::from("cancelled"), Value::Bool(true));
+    }
+    done
+}
+
 struct WorkerHooks {
     turn: WorkerTurn,
     cancel: Arc<OnceLock<CallDeadline>>,
     group: Arc<OnceLock<LiveGroup>>,
     abandoned: Arc<Mutex<bool>>,
+    sent: bool,
 }
 
 impl WorkerHooks {
@@ -366,5 +394,9 @@ impl AcpTurnHooks for WorkerHooks {
 
     fn cancel_requested(&self) -> bool {
         self.cancel.get().is_some()
+    }
+
+    fn on_cancel_sent(&mut self) {
+        self.sent = true;
     }
 }

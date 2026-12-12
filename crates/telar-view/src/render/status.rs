@@ -237,6 +237,7 @@ fn render_instance_extras(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<
     render_pinned(idx, inst, lines);
     render_rotated(idx, inst, lines);
     render_inbox(idx, inst, lines);
+    render_held(idx, inst, lines);
 }
 
 fn render_disk(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<Line>) {
@@ -519,6 +520,22 @@ fn render_inbox(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<Line>) {
             ),
         ]);
         lines.push(spans);
+    }
+}
+
+fn render_held(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<Line>) {
+    for (hi, item) in inst.held_seats.iter().enumerate() {
+        let p = |f| format!("/instances/{idx}/heldSeats/{hi}/{f}");
+        let mut s = vec![Span::gap(2), Span::label("held"), Span::gap(2)];
+        s.push(sourced(item.role.clone(), Style::Plain, p("role")));
+        if let Some(c) = &item.case {
+            s.extend([Span::gap(1), sourced(c.clone(), Style::Id, p("case"))]);
+        }
+        s.extend([
+            Span::gap(1),
+            sourced(item.surface.clone(), Style::Dim, p("surface")),
+        ]);
+        lines.push(s);
     }
 }
 

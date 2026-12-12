@@ -441,7 +441,7 @@ fn validate_state_segment(kind: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn state_err(err: impl Display) -> String {
+pub(super) fn state_err(err: impl Display) -> String {
     format!("STATE_ERROR: {err}")
 }
 
@@ -1179,14 +1179,12 @@ impl InstallationHome {
     }
 
     pub(super) fn clean_seat_private_state(&self, seat: &str) -> Result<(), String> {
-        let rm = self
-            .state_files()?
-            .remove_file(&format!("seats/{seat}.json"))
-            .map(drop)
-            .map_err(state_err);
+        let seat_file = format!("seats/{seat}.json");
+        let rm = self.state_files()?.remove_file(&seat_file);
         [
-            rm,
+            rm.map(drop).map_err(state_err),
             self.remove_turn(seat),
+            self.remove_seat_hold(seat),
             self.clear_stuck_notice(seat),
             self.clear_runner_failure(seat),
             self.remove_seat_runner(seat),
@@ -1200,7 +1198,7 @@ impl InstallationHome {
     pub(super) fn tracked_seat_state_ids(&self) -> Result<BTreeSet<String>, String> {
         let mut ids = BTreeSet::new();
         let state = self.state_files()?;
-        for dir in ["seats", "turns"] {
+        for dir in ["seats", "turns", "holds"] {
             if state.probe_exists(dir).map_err(state_err)? {
                 let files = state.list_files(dir).map_err(state_err)?;
                 ids.extend(

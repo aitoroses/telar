@@ -156,6 +156,7 @@ impl Fill {
                 | "runtime:outcome"
                 | "runtime:transcript-path"
                 | "runtime:resume-cmd"
+                | "runtime:since"
                 | "runtime:end"
                 | "surface:inbox"
                 | "surface:attach"

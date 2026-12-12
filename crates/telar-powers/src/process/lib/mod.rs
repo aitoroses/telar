@@ -7,12 +7,12 @@ pub use self::run::{CommandOutput, CommandRequest};
 use core::fmt;
 use core::time::Duration;
 use rustix::io::Errno;
-use rustix::process::{Pid, test_kill_process_group};
+use rustix::process::{Pid, test_kill_process, test_kill_process_group};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 pub use std::process::ExitCode;
-use std::process::{ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{self, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -239,6 +239,19 @@ fn timeout_ms(timeout: Duration) -> u64 {
     u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
 }
 
+#[must_use]
+pub fn current_pid() -> u32 {
+    process::id()
+}
+
+#[must_use]
+pub fn is_pid_alive(pid: u32) -> bool {
+    i32::try_from(pid)
+        .ok()
+        .and_then(Pid::from_raw)
+        .is_some_and(|p| matches!(test_kill_process(p), Ok(()) | Err(Errno::PERM)))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StdioRequest {
     pub executable: String,
@@ -360,6 +373,24 @@ impl ProcessPower {
             });
         }
         run::pipe_inherited_verified(req)
+    }
+
+    pub fn attach_to_inherited(
+        &self,
+        req: &CommandRequest,
+        on_spawn: &mut dyn FnMut(u32) -> Result<(), String>,
+    ) -> Result<ExitCode, ProcessError> {
+        if !self
+            .allowed_execs
+            .iter()
+            .any(|c| c.matches(req.executable(), req.args()))
+        {
+            return Err(ProcessError::CommandNotGranted {
+                executable: req.executable().to_owned(),
+                args: req.args().to_vec(),
+            });
+        }
+        run::attach_inherited_verified(req, on_spawn)
     }
 }
 

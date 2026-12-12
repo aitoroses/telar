@@ -3,6 +3,7 @@ mod acp_stalls;
 mod acp_turns;
 mod adopt_cli;
 mod advisory_checks;
+mod attach;
 mod build_cli;
 mod case_checkpoint_proof;
 mod case_view_proof;

@@ -16,6 +16,6 @@ pub use self::lib::{
     is_trail_holder_key, merge_seat_holder, normalize_runner_failure, parse_runner_report,
     parse_sources, partition_holder, poll_source, record_report, record_turn_wake_failure,
     recorded_ref, report_changes_trail_seat, resolve_seat_answer_target, resolve_stuck_role,
-    runner_backoff_ms, runner_failure_episode, short_digest, start_prompt, stuck_notice_rendered,
-    turn_prompt,
+    runner_backoff_ms, runner_failure_episode, seat_held_surface, set_seat_held, short_digest,
+    start_prompt, stuck_notice_rendered, turn_prompt,
 };

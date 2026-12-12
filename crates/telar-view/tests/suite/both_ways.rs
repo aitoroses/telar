@@ -1,5 +1,8 @@
 #[cfg(test)]
 mod tests {
+    use crate::status_samples::{
+        sample_disk_usage, sample_held, sample_pinned, sample_runner_errors, sample_status_checks,
+    };
     use serde_json::{Number, Value, json};
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
@@ -26,10 +29,9 @@ mod tests {
     };
     use telar_view::doc::{
         CaseDoc, CaseStatusDoc, CasesDoc, CasesScope, ColumnRole, CostDoc, Link, ScalarColumnRole,
-        ShowBriefFieldDoc, ShowDoc, ShowOptionalStepDoc, ShowWaitingDoc, StateTime, StatusCheckDoc,
-        StatusCheckErrorDoc, StatusDoc, StatusErrorDoc, StatusInboxItemDoc, StatusPinnedDoc,
-        StatusRotatedDoc, StatusRunnerErrorDoc, StatusSeatKeyErrorDoc, StatusUnobservableDoc,
-        StoryDoc, ViewArgMeta, ViewDoc, ViewMeta,
+        ShowBriefFieldDoc, ShowDoc, ShowOptionalStepDoc, ShowWaitingDoc, StateTime,
+        StatusCheckErrorDoc, StatusDoc, StatusErrorDoc, StatusInboxItemDoc, StatusRotatedDoc,
+        StatusSeatKeyErrorDoc, StatusUnobservableDoc, StoryDoc, ViewArgMeta, ViewDoc, ViewMeta,
     };
     use telar_view::layout::{Layout, Toggle};
     use telar_view::render::{
@@ -3172,53 +3174,6 @@ mod tests {
         ]
     }
 
-    fn sample_status_checks() -> Vec<StatusCheckDoc> {
-        vec![
-            StatusCheckDoc {
-                name: String::from("trail"),
-                ok: true,
-                detail: None,
-            },
-            StatusCheckDoc {
-                name: String::from("stuck"),
-                ok: false,
-                detail: Some(String::from("1 stuck")),
-            },
-        ]
-    }
-
-    fn sample_runner_errors(now: TimestampMs) -> Vec<StatusRunnerErrorDoc> {
-        vec![StatusRunnerErrorDoc {
-            role: String::from("worker"),
-            operation: String::from("poll"),
-            code: String::from("RUNNER_ERROR"),
-            message: String::from("runner unreachable"),
-            consecutive_failures: 3,
-            since_ms: now.as_i64().saturating_sub(120_000),
-            next_retry_at_ms: now.as_i64().saturating_add(20_000),
-        }]
-    }
-
-    fn sample_disk_usage() -> DiskUsageInput {
-        DiskUsageInput {
-            total_bytes: 13_002_342,
-            share_bytes: 2_202_009,
-            state_bytes: 10_800_333,
-            budget_bytes: 53_687_091_200,
-            over_budget: false,
-        }
-    }
-
-    fn sample_pinned() -> Vec<StatusPinnedDoc> {
-        vec![StatusPinnedDoc {
-            case: String::from("c-000005"),
-            protocol: String::from("outcome"),
-            state: String::from("open"),
-            version: "a".repeat(64),
-            why: String::from("not moved yet"),
-        }]
-    }
-
     fn sample_status_instance(now: TimestampMs) -> StatusInstanceInput {
         StatusInstanceInput {
             name: String::from("telar"),
@@ -3261,6 +3216,7 @@ mod tests {
                 case: Some(String::from("c-000002")),
                 rotations: 3,
             }],
+            held_seats: sample_held(),
             checks: Some(sample_status_checks()),
             disk: Some(sample_disk_usage()),
             inbox: Vec::new(),
@@ -4344,6 +4300,7 @@ mod tests {
                 runner_errors: Vec::new(),
                 pinned: Vec::new(),
                 rotated_seats: Vec::new(),
+                held_seats: Vec::new(),
                 checks: None,
                 disk: None,
                 inbox: Vec::new(),

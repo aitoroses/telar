@@ -5,13 +5,14 @@ import type { StandardSchema } from "./standard-schema.js";
 
 export type SurfaceId = `${string}/surface/${string}/${number}`;
 export interface SurfaceInboxItem {
-  readonly kind: "yourTurn" | "stuck";
+  readonly kind: "yourTurn" | "stuck" | "held";
   readonly case?: string | undefined;
   readonly instance?: string | undefined;
   readonly state?: string | undefined;
   readonly title?: string | undefined;
   readonly roles: readonly string[];
   readonly question?: string | undefined;
+  readonly surface?: string | undefined;
 }
 export interface SurfaceAttachSpec {
   readonly mode: "inherited-tty";

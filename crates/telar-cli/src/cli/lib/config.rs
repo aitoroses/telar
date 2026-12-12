@@ -116,6 +116,7 @@ pub(super) struct HostConfig {
     pub spec: InstallationSpec,
     pub initial_cases: Vec<LiveInput>,
     pub seating: SeatingConfig,
+    pub surfaces: SurfaceConfigs,
     pub sources: Vec<SourceInstance>,
     pub check_command: Option<Vec<String>>,
     pub poll_interval_ms: u64,
@@ -147,6 +148,7 @@ fn parse_host_config(
     let name = req_str(raw, "name")?;
     let initial_cases = parse_initial_cases(raw.get("initialCases"))?;
     let seating = parse_seating(raw.get("seating"))?;
+    let surfaces = parse_surfaces(raw.get("surfaces"))?;
     let sources = parse_sources(raw.get("sources")).map_err(|m| format!("INVALID_SOURCE: {m}"))?;
     let check_command = parse_check_command(raw.get("checks"))?;
     let poll_interval_ms = parse_poll_ms(raw.get("pollIntervalMs"))?;
@@ -163,6 +165,7 @@ fn parse_host_config(
         spec,
         initial_cases,
         seating,
+        surfaces,
         sources,
         check_command,
         poll_interval_ms,
@@ -172,7 +175,7 @@ fn parse_host_config(
     })
 }
 
-type SurfaceConfigs = BTreeMap<String, BTreeMap<String, ExactJson>>;
+pub(super) type SurfaceConfigs = BTreeMap<String, BTreeMap<String, ExactJson>>;
 
 pub(super) fn parse_surfaces(raw: Option<&ExactJson>) -> Result<SurfaceConfigs, String> {
     let Some(val) = raw else {

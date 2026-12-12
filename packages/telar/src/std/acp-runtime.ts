@@ -1,3 +1,4 @@
+import { parseIsoUtc } from "../iso.js";
 import { defineRuntime, type RuntimePlugin, type TokenUsage } from "../runtime.js";
 import type { StandardSchema } from "../standard-schema.js";
 
@@ -130,10 +131,10 @@ function priceTurn(raw: unknown, currentModel: string | undefined, cfg: AcpRunti
   const t = [0, 0, 0, 0, 0];
   let [cost, ok] = [0, rows.length > 0];
   for (const [model, r] of rows) {
-    const [i, o] = [num(r, "inputTokens"), num(r, "outputTokens")];
-    const cr = num(r, "cachedReadTokens", "cachedInputTokens");
-    const cw = num(r, "cachedWriteTokens", "cacheWriteInputTokens");
-    const th = num(r, "thoughtTokens", "reasoningOutputTokens");
+    const [i, o] = [num(r, "inputTokens", "input_tokens"), num(r, "outputTokens", "output_tokens")];
+    const cr = num(r, "cachedReadTokens", "cachedInputTokens", "cache_read_input_tokens");
+    const cw = num(r, "cachedWriteTokens", "cacheWriteInputTokens", "cache_creation_input_tokens");
+    const th = num(r, "thoughtTokens", "reasoningOutputTokens", "thinking_tokens");
     [i, o, cr, cw, th].forEach((n, k) => (t[k] = (t[k] ?? 0) + n));
     const b = model?.split("[")[0] ?? "";
     const p = model && cfg.pricing ? (cfg.pricing[model] ?? cfg.pricing[b]) : undefined;
@@ -220,6 +221,29 @@ function readErrorRetryAfter(
   );
 }
 
+function parseSince(tr: string | undefined, afterMs: number, cfg: AcpRuntimeCfg) {
+  if (!tr) return undefined;
+  const rows: { model: string; token_count: Rec }[] = [];
+  for (const line of tr.split(/\r?\n/)) {
+    let e: unknown;
+    try {
+      e = line.trim() ? JSON.parse(line) : undefined;
+    } catch {
+      continue;
+    }
+    if (!isRec(e)) continue;
+    const rawAt = e["atMs"] ?? e["timestamp"] ?? e["ts"] ?? e["at"];
+    const at = isNum(rawAt) ? rawAt : typeof rawAt === "string" ? parseIsoUtc(rawAt) : undefined;
+    if (at === undefined || at < afterMs) continue;
+    const msg = isRec(e["message"]) ? e["message"] : e;
+    const m = (isStr(msg["model"]) && msg["model"]) || cfg.model || "";
+    if (isRec(msg["usage"])) rows.push({ model: m, token_count: msg["usage"] });
+  }
+  if (!rows.length) return undefined;
+  const p = priceTurn({ _meta: { quota: { model_usage: rows } } }, undefined, cfg);
+  return { usage: p.hasUsage ? p.usage : undefined, costUsd: p.costUsd };
+}
+
 export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = defineRuntime({
   id: ACP_RUNTIME_ID,
   modes: ["turn"],
@@ -284,4 +308,5 @@ export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = d
     );
     return executable ? { executable, args, env: cfg.env, cwd: workspace } : undefined;
   },
+  since: ({ cfg }, _s, _w, afterMs, transcript) => parseSince(transcript, afterMs, cfg),
 });

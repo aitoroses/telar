@@ -213,16 +213,16 @@ for raw in sys.stdin:
                 text=True,
             )
             log({"askStdout": ask_out.stdout.strip()})
-            if script.get("waitForCancel"):
-                while True:
-                    cancel_raw = sys.stdin.readline()
-                    if not cancel_raw:
-                        break
-                    cancel_msg = json.loads(cancel_raw.strip())
-                    log({"method": cancel_msg.get("method"), "params": cancel_msg.get("params", {})})
-                    if cancel_msg.get("method") == "session/cancel":
-                        stop_reason = "cancelled"
-                        break
+        if script.get("waitForCancel"):
+            while True:
+                cancel_raw = sys.stdin.readline()
+                if not cancel_raw:
+                    break
+                cancel_msg = json.loads(cancel_raw.strip())
+                log({"method": cancel_msg.get("method"), "params": cancel_msg.get("params", {})})
+                if cancel_msg.get("method") == "session/cancel":
+                    stop_reason = "cancelled"
+                    break
         res = {"stopReason": stop_reason}
         if "usage" in script:
             res["usage"] = script["usage"]
@@ -235,7 +235,7 @@ for raw in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": res})
 "#;
 
-    fn write_exec(path: &Path, body: &str) {
+    pub(crate) fn write_exec(path: &Path, body: &str) {
         fs::write(path, body).unwrap();
         let mut perms = fs::metadata(path).unwrap().permissions();
         perms.set_mode(0o755);
@@ -279,7 +279,7 @@ for raw in sys.stdin:
         fs::write(w.dir.join("telar.config.ts"), config).unwrap();
     }
 
-    fn read_acp_log(path: &Path) -> Vec<Value> {
+    pub(crate) fn read_acp_log(path: &Path) -> Vec<Value> {
         fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
@@ -297,7 +297,7 @@ for raw in sys.stdin:
         assert_cmd::cargo::cargo_bin!("telar").display().to_string()
     }
 
-    fn assert_case_usd(w: &World, expected: f64) {
+    pub(crate) fn assert_case_usd(w: &World, expected: f64) {
         let out = w
             .telar()
             .args(["case", "c-000001", "--json"])
@@ -1203,7 +1203,7 @@ for raw in sys.stdin:
     const STATUS_V2_SCHEMA: &str =
         include_str!("../../../../docs/design/telar.status.v2.schema.json");
 
-    fn status_json(w: &World) -> Value {
+    pub(crate) fn status_json(w: &World) -> Value {
         let out = w.telar().args(["status", "--json"]).output().unwrap();
         assert!(
             out.status.success(),

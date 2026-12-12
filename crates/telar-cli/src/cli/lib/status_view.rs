@@ -14,6 +14,7 @@ use super::home::{
 use super::installation::locked_hashes;
 use super::plugins::InstallationSource;
 use super::refusal::cli_refusal;
+use super::seat_hold::{held_seat_docs, seat_case_id};
 use super::seat_identity::{is_manual_seat, merged_seat_holder};
 use super::show::{
     StuckDetail, append_missing_note, stranded_map_with_detail, transient_retry_note,
@@ -29,7 +30,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use telar_core::case::{CasePhase, CaseProgress, Engine, MissingNeed, Refusal};
 use telar_core::protocol::{CaseId, RoleName, data_map_to_value};
-use telar_core::seat::{SeatId, SeatKey, SeatRecord};
+use telar_core::seat::SeatId;
 use telar_core::world::{ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
 use telar_std::host::{
@@ -41,6 +42,7 @@ use telar_view::build::{
     DiskUsageInput, StatusCaseInput, StatusCaseKind, StatusInputs, StatusInstanceInput,
     StatusSinceInput, case_title_with_spec, format_missing_need_with, parse_since, status,
 };
+use telar_view::doc::StatusHeldDoc;
 use telar_view::doc::{
     StatusCheckDoc, StatusCheckErrorDoc, StatusDoc, StatusErrorDoc, StatusInboxItemDoc,
     StatusPinnedDoc, StatusRotatedDoc, StatusRunnerErrorDoc, StatusSeatKeyErrorDoc,
@@ -111,6 +113,7 @@ struct TrailInspect {
     runner_errors: Vec<StatusRunnerErrorDoc>,
     pinned: Vec<StatusPinnedDoc>,
     rotated_seats: Vec<StatusRotatedDoc>,
+    held_seats: Vec<StatusHeldDoc>,
     inbox: Vec<StatusInboxItemDoc>,
     has_waiting_work: bool,
 }
@@ -463,6 +466,7 @@ fn inspect_invalid(
         runner_errors: Vec::new(),
         pinned: Vec::new(),
         rotated_seats: Vec::new(),
+        held_seats: Vec::new(),
         checks,
         disk: None,
         inbox: Vec::new(),
@@ -516,6 +520,7 @@ fn inspect_instance(
         runner_errors: data.runner_errors,
         pinned: data.pinned,
         rotated_seats: data.rotated_seats,
+        held_seats: data.held_seats,
         checks,
         disk: disk_inspect.into_usage(),
         inbox: data.inbox,
@@ -679,6 +684,7 @@ const fn empty_trail_inspect() -> TrailInspect {
         runner_errors: Vec::new(),
         pinned: Vec::new(),
         rotated_seats: Vec::new(),
+        held_seats: Vec::new(),
         inbox: Vec::new(),
         has_waiting_work: false,
     }
@@ -826,6 +832,7 @@ fn inspect_engine(
         runner_errors: build_runner_error_docs(&active_ids, &runner_err_map),
         pinned: build_pinned_docs(engine, &pins),
         rotated_seats: build_rotated_docs(home, engine),
+        held_seats: held_seat_docs(engine.seats().values()),
         inbox,
         has_waiting_work,
     })
@@ -1290,15 +1297,6 @@ fn build_rotated_docs(home: &InstallationHome, engine: &TrailEngine) -> Vec<Stat
             })
         })
         .collect()
-}
-
-fn seat_case_id(rec: &SeatRecord) -> Option<String> {
-    match rec.binding() {
-        SeatKey::Case { case_id } | SeatKey::Ancestor { case_id, .. } => {
-            Some(case_id.as_str().to_owned())
-        }
-        SeatKey::All | SeatKey::Field { .. } => None,
-    }
 }
 
 fn first_install_version(imports: &[String]) -> Option<String> {
