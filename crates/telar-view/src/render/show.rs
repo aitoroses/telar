@@ -77,7 +77,7 @@ impl DebtLimits {
 #[must_use]
 pub fn show(doc: &ShowDoc, layout: &Layout, mode: ShowMode) -> Vec<Line> {
     let mut lines = Vec::new();
-    let is_empty = doc.debts.is_empty() && doc.unread.is_empty();
+    let is_empty = doc.debts.is_empty() && doc.unread.is_empty() && doc.replies.is_empty();
     if is_empty && mode == ShowMode::Compact {
         lines.push(empty_line(doc, mode));
         if !doc.waiting.is_empty() {
@@ -108,6 +108,7 @@ pub fn show(doc: &ShowDoc, layout: &Layout, mode: ShowMode) -> Vec<Line> {
             }
             render_unread(&doc.unread, mode, &mut lines);
         }
+        render_replies(doc, mode, &mut lines);
     }
     if !doc.waiting.is_empty() {
         lines.push(Vec::new());
@@ -957,47 +958,28 @@ fn optional_steps_overflow_line(omitted: usize) -> Line {
 }
 
 fn optional_step_line(lbl: &str, idx: usize, step: &ShowOptionalStepDoc, mode: ShowMode) -> Line {
+    let src = |text, style, field| sourced(text, style, format!("/optionalSteps/{idx}/{field}"));
+    let meta = |raw: &str| format_compact_meta(raw, mode);
     labeled_row(
         lbl,
         vec![
-            sourced(
-                format_compact_meta(&step.role, mode),
-                Style::Plain,
-                format!("/optionalSteps/{idx}/role"),
-            ),
+            src(meta(&step.role), Style::Plain, "role"),
             Span::gap(1),
-            sourced(
-                step.case.clone(),
-                Style::Id,
-                format!("/optionalSteps/{idx}/case"),
-            ),
+            src(step.case.clone(), Style::Id, "case"),
             Span::gap(1),
-            sourced(
-                format_compact_meta(&step.step, mode),
-                Style::State,
-                format!("/optionalSteps/{idx}/step"),
-            ),
+            src(meta(&step.step), Style::State, "step"),
             Span::gap(2),
-            sourced(
-                format_compact_meta(&step.what, mode),
-                Style::Dim,
-                format!("/optionalSteps/{idx}/what"),
-            ),
+            src(meta(&step.what), Style::Dim, "what"),
             Span::gap(2),
-            sourced(
-                step.command.clone(),
-                Style::Id,
-                format!("/optionalSteps/{idx}/command"),
-            ),
+            src(step.command.clone(), Style::Id, "command"),
         ],
     )
 }
 
 fn render_unread(unread: &[ShowMessageDoc], mode: ShowMode, lines: &mut Vec<Line>) {
     for (idx, msg) in unread.iter().enumerate() {
-        let lbl = if idx == 0 { "unread" } else { "" };
         lines.push(labeled_row(
-            lbl,
+            if idx == 0 { "unread" } else { "" },
             vec![
                 sourced(
                     msg.message.clone(),
@@ -1030,6 +1012,24 @@ fn render_unread(unread: &[ShowMessageDoc], mode: ShowMode, lines: &mut Vec<Line
                     format!("/unread/{idx}/text"),
                 )],
             ));
+        }
+    }
+}
+
+fn render_replies(doc: &ShowDoc, mode: ShowMode, lines: &mut Vec<Line>) {
+    let gap_before = !doc.replies.is_empty() && (!doc.debts.is_empty() || !doc.unread.is_empty());
+    lines.extend(gap_before.then(Vec::new));
+    for (idx, reply) in doc.replies.iter().enumerate() {
+        let src = |text, style, field| sourced(text, style, format!("/replies/{idx}/{field}"));
+        let id = || src(reply.id.clone(), Style::Id, "id");
+        let (to, read, gap) = (Span::label("to"), Span::label("telar read"), Span::gap);
+        let ask = src(reply.ask_id.clone(), Style::Id, "askId");
+        let head = vec![id(), gap(1), to, gap(1), ask, gap(2), read, gap(1), id()];
+        lines.push(labeled_row(if idx == 0 { "reply" } else { "" }, head));
+        for (label, text) in [("question", &reply.question), ("answer", &reply.answer)] {
+            let shown = src(format_message_text(text, mode), Style::Plain, label);
+            let row = vec![Span::label(label), Span::gap(1), shown];
+            lines.push(labeled_row("", row));
         }
     }
 }

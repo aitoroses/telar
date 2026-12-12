@@ -11,6 +11,7 @@ use super::needs::{
     eval_need,
 };
 use super::reducer::{apply_open_t5a, apply_t5a_fact, has_open_children};
+use super::reply::{apply_seat_input, check_seat_input};
 use super::rule_version::RuleVersion;
 use super::steps::{apply_step_taken_t5a, step_bound_blocked};
 use super::wait_withdraw::{
@@ -127,15 +128,8 @@ impl WorldReducer {
         obs: ExtensionObservation,
     ) -> Result<(), ReplayError> {
         self.check_extension_observation(entry.spec_version(), &obs)?;
-        if let ExtensionPoint::Input(n) = obs.point()
-            && n.as_str() == "telar.ask"
-            && let Some(ext) = obs.extensions().and_then(|e| e.exact_entries().get(n))
-            && let Some(s) = ext.get("seat").and_then(ExactJson::as_str)
-        {
-            let (id, at) = (entry.id().as_str().to_owned(), entry.at().as_i64());
-            let (ix, map) = (obs.step_index().as_u64(), &mut self.table.open_asks);
-            map.entry(s.to_owned()).or_default().push((id, at, ix));
-        }
+        let input = check_seat_input(&self.table, &obs, entry.provenance().reference())?;
+        apply_seat_input(&mut self.table, entry, obs.step_index().as_u64(), input);
         self.extension_observations.insert(obs.step_index(), obs);
         Ok(())
     }

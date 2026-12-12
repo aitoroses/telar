@@ -4,7 +4,7 @@ use super::{
 };
 use rusqlite::{Error as SqlErr, Row, ToSql};
 use std::collections::BTreeSet;
-use telar_core::case::{ActiveProjectionHead, ActiveProjectionInputs};
+use telar_core::case::{ActiveProjectionHead, ActiveProjectionInputs, SeatInput};
 use telar_core::protocol::{CaseId, ExactJson, RulesSpec};
 use telar_core::trail::{StoreError, StoredEntry, TrailStore};
 
@@ -19,6 +19,11 @@ const UNACKED_MSGS: &str = "SELECT DISTINCT m.case_id, json_extract(m.payload, '
 const SPEC_JSONS: &str = "SELECT canonical_json FROM spec_artifacts";
 const ACK_KINDS: &str = "SELECT DISTINCT j.key FROM spec_artifacts, json_each(canonical_json, '$.messages') j WHERE canonical_json LIKE '%\"kind\":\"answer\"%' AND json_extract(j.value, '$.ack.kind') = 'answer' UNION SELECT DISTINCT a.key FROM spec_artifacts, json_each(canonical_json, '$.protocols') p, json_each(COALESCE(json_extract(p.value, '$.acks'), '{}')) a WHERE canonical_json LIKE '%\"kind\":\"answer\"%' AND json_extract(a.value, '$.kind') = 'answer'";
 const ACTIVE_SEATS: &str = "seq IN (SELECT MAX(seq) FROM facts WHERE kind = 'seat-bound' AND json_extract(payload, '$.seat_id') NOT IN (SELECT json_extract(payload, '$.seat_id') FROM facts WHERE kind = 'seat-closed') GROUP BY json_extract(payload, '$.seat_id')) ORDER BY seq ASC";
+const CLOSED_SEATS: &str =
+    "SELECT json_extract(payload, '$.seat_id') FROM facts WHERE kind = 'seat-closed'";
+const SEAT_INPUTS: &str = "kind = 'extension-observed' AND json_extract(payload, '$.point') IN ('input:telar.ask', 'input:telar.reply', 'input:telar.reply-read') ORDER BY seq ASC";
+const SEAT_BINDS: &str =
+    "kind = 'seat-bound' AND json_extract(payload, '$.seat_id') IN ({}) ORDER BY seq ASC";
 const PARENT_SQL: &str = "SELECT DISTINCT json_extract(payload, '$.parent') FROM facts WHERE kind = 'case-opened' AND case_id IN ({})";
 const KIDS_SQL: &str = "SELECT DISTINCT case_id FROM facts WHERE kind = 'case-opened' AND json_extract(payload, '$.parent') IN ({})";
 const SUMMARY_WHERE: &str = "case_id IN ({}) AND kind IN ('case-opened', 'case-moved', 'case-closed', 'case-cancelled') ORDER BY seq ASC";
@@ -126,6 +131,22 @@ impl Reader<'_> {
         ))
     }
 
+    fn active_seats(&self) -> Result<Vec<StoredEntry>, StoreError> {
+        let closed = self.str_set(CLOSED_SEATS, &[], None)?;
+        let (mut rows, mut askers) = (self.entries(ACTIVE_SEATS, &[], None)?, BTreeSet::new());
+        for raw in self.entries(SEAT_INPUTS, &[], None)? {
+            let input = raw.clone().check().ok().map(|e| SeatInput::from_entry(&e));
+            let seat = input.and_then(|i| Some(i.ok()??.seat().as_str().to_owned()));
+            if seat.as_ref().is_some_and(|s| closed.contains(s)) {
+                continue;
+            }
+            askers.extend(seat);
+            rows.push(raw);
+        }
+        rows.extend(self.entries(SEAT_BINDS, &[], Some(&askers))?);
+        Ok(rows)
+    }
+
     fn scan_seats(
         &self,
         rows: &[StoredEntry],
@@ -226,7 +247,7 @@ impl Reader<'_> {
                 self.entries("kind = 'seat-bound' AND json_extract(payload, '$.seat_id') = ?1 ORDER BY seq DESC LIMIT 1", &[&s], None)?,
                 self.entries("kind = 'seat-closed' AND json_extract(payload, '$.seat_id') = ?1 ORDER BY seq DESC LIMIT 1", &[&s], None)?,
             ].concat(),
-            None => self.entries(ACTIVE_SEATS, &[], None)?,
+            None => self.active_seats()?,
         };
         let mut bound = BTreeSet::new();
         let ct = self.scan_seats(&seats, target, &mut bound)?;
@@ -241,7 +262,7 @@ impl Reader<'_> {
             return Ok((seats, full, sum));
         }
         if target.is_some() {
-            seats.extend(self.entries(ACTIVE_SEATS, &[], None)?);
+            seats.extend(self.active_seats()?);
         }
         let mut full = self.str_set(OPEN_SQL, &[], None)?;
         let ack_cases = self.unacked_answer_cases(&full)?;

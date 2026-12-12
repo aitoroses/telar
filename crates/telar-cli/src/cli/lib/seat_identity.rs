@@ -233,10 +233,12 @@ pub(super) fn resolve_manual_seat_for_read(
     let matches: Vec<(&SeatId, &SeatRecord)> = active_manual_seats(home, engine)
         .into_iter()
         .filter(|(sid, _)| {
-            engine
+            let replies = engine.seat_replies(sid);
+            (engine
                 .seat_messages(sid)
                 .iter()
-                .any(|m| &m.message == message)
+                .any(|m| &m.message == message))
+                || replies.iter().any(|r| &r.id == message)
         })
         .collect();
     pick_manual_seat(

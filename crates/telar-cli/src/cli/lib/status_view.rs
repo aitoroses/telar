@@ -1,6 +1,5 @@
 use super::Streams;
 use super::args::Format;
-use super::ask::open_inbox_from_trail;
 use super::case_moves::pinned_rows;
 use super::case_view::{emit, layout, now};
 use super::context::{Context, authorize_cross_instance};
@@ -839,14 +838,14 @@ fn inspect_engine(
 }
 
 fn build_inbox_docs(engine: &TrailEngine) -> Vec<StatusInboxItemDoc> {
-    let asks = open_inbox_from_trail(engine);
+    let asks = engine.open_questions();
     #[cfg(test)]
     super::case_view_test::note_status_sql(engine.store().handle().query_count());
     asks.into_iter()
         .map(|ask| StatusInboxItemDoc {
-            id: ask.id,
-            seat: ask.seat,
-            role: ask.role,
+            id: ask.id.to_string(),
+            seat: ask.seat.to_string(),
+            role: ask.role.to_string(),
             cases: ask.cases,
             question: ask.question,
             asked_at_ms: ask.asked_at_ms,

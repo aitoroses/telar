@@ -938,7 +938,7 @@ fn prepare<T: Serialize>(
         return Ok(if fields.is_empty() {
             Ok(Prepared::Json(render::json(doc)?))
         } else {
-            render::json_fields(doc, fields).map(Prepared::Json)
+            render::json_fields(doc, fields, &[]).map(Prepared::Json)
         });
     }
     let raw = render_fn()?;
@@ -946,7 +946,7 @@ fn prepare<T: Serialize>(
         return Ok(Ok(Prepared::Text(raw)));
     }
     let value = serde_json::to_value(doc)?;
-    Ok(render::filter_lines(&value, raw, fields).map(Prepared::Text))
+    Ok(render::filter_lines(&value, raw, (fields, &[])).map(Prepared::Text))
 }
 
 fn field_refusal(cmd: &CaseCmd, err: &FieldError) -> Refusal {

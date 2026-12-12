@@ -1218,13 +1218,13 @@ for raw in sys.stdin:
         serde_json::from_str(&text).unwrap()
     }
 
-    fn status_text(w: &World) -> String {
+    pub(crate) fn status_text(w: &World) -> String {
         let out = w.telar().arg("status").output().unwrap();
         assert!(out.status.success());
         String::from_utf8(out.stdout).unwrap()
     }
 
-    fn install_acp_with_withdraw(w: &World, cfg_json: &str) {
+    pub(crate) fn install_acp_with_withdraw(w: &World, cfg_json: &str) {
         let inst = concat!(
             "import { ack, answer, contract, defineClass, defineInstallation, fields, guide, installation, message, protocol, role, step, t } from \"telar/spec\";\n",
             "import { acpRuntime } from \"telar/std\";\n",

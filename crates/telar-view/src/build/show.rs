@@ -2,7 +2,7 @@ use super::lib::{case_title, iso};
 use super::status::format_missing_need_scoped;
 use crate::doc::{
     Child, ShowBindingDoc, ShowBriefFieldDoc, ShowCaseDoc, ShowDebtDoc, ShowDoc, ShowMessageDoc,
-    ShowOptionalStepDoc, ShowSeatDoc, ShowSeatLabelDoc, ShowWaitingDoc, ViewDoc,
+    ShowOptionalStepDoc, ShowReplyDoc, ShowSeatDoc, ShowSeatLabelDoc, ShowWaitingDoc, ViewDoc,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,7 +60,15 @@ pub fn show(inputs: &ShowInputs<'_>) -> Option<ShowDoc> {
         .filter(|m| m.is_actionable_unread())
         .map(build_unread_message)
         .collect();
-    let digest = compute_show_digest(inputs.seat_id, raw_debts, &unread);
+    let replies: Vec<ShowReplyDoc> = (inputs.world.seat_replies(inputs.seat_id).iter())
+        .map(|r| ShowReplyDoc {
+            id: r.id.as_str().to_owned(),
+            ask_id: r.ask_id.as_str().to_owned(),
+            question: r.question.clone(),
+            answer: r.answer.clone(),
+        })
+        .collect();
+    let digest = compute_show_digest(inputs.seat_id, raw_debts, (&unread, &replies));
     let debt_cases: BTreeSet<&CaseId> = raw_debts.iter().map(OpenDebt::case_id).collect();
     let waiting = build_waiting_cases(inputs, seat, &debt_cases);
     let cases = full.then(|| build_visible_cases(inputs.world, inputs.seat_id));
@@ -73,6 +81,7 @@ pub fn show(inputs: &ShowInputs<'_>) -> Option<ShowDoc> {
         waiting,
         optional_steps,
         unread,
+        replies,
         guide: full.then_some(role_guide).flatten(),
         cases,
     })
@@ -515,8 +524,13 @@ fn join_case_guide(g: &BriefCaseGuide) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
-fn compute_show_digest(seat_id: &SeatId, debts: &[OpenDebt], unread: &[ShowMessageDoc]) -> String {
+fn compute_show_digest(
+    seat_id: &SeatId,
+    debts: &[OpenDebt],
+    (unread, replies): (&[ShowMessageDoc], &[ShowReplyDoc]),
+) -> String {
     let debt_items: Vec<Value> = debts.iter().map(digest_debt_value).collect();
+    let reply_items = replies.iter().map(|r| json!({"reply": r.id}));
     let msg_items: Vec<Value> = unread
         .iter()
         .map(|m| {
@@ -527,6 +541,7 @@ fn compute_show_digest(seat_id: &SeatId, debts: &[OpenDebt], unread: &[ShowMessa
                 "ack": m.ack,
             })
         })
+        .chain(reply_items)
         .collect();
     let payload = json!({
         "seat": seat_id.as_str(),

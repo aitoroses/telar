@@ -5,6 +5,7 @@ use super::completion::{self, CaseCompleter};
 use super::draft::{SeatAnswerArgs, SeatAnswerMode};
 use super::explore::ExploreArgs;
 use super::query::QueryArgs;
+use super::reply::ReplyArgs;
 use super::send::SendArgs;
 use super::wait_withdraw::{WaitArgs, WithdrawArgs};
 use anstream::ColorChoice;
@@ -401,6 +402,11 @@ pub(super) enum Verb {
         after_help = "Examples:\n  telar ask 'Which target branch?'\n  telar ask --file question.txt\n  telar ask --json 'Which target branch?'"
     )]
     Ask(AskArgs),
+    #[command(
+        about = "Answer a question that a seat asked with telar ask",
+        after_help = "Examples:\n  telar reply f-000012 'Target main.'\n  telar reply f-000012 --file answer.txt\n  telar -i guild reply f-000012 --json 'Target main.'"
+    )]
+    Reply(ReplyArgs),
     #[command(
         about = "Pack and verify the installation into <name>.telar.json",
         after_help = "Examples:\n  telar build dist/index.mjs dist/index.d.mts\n  telar build dist/index.mjs dist/index.d.mts --out release"

@@ -72,6 +72,7 @@ const SHOW_FIELDS: &[&str] = &[
     "waiting",
     "optionalSteps",
     "unread",
+    "replies",
     "cases",
     "guide",
 ];

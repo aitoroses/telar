@@ -19,7 +19,7 @@
     "format": { "const": "telar.show/2" },
     "instance": { "$ref": "#/$defs/nonEmptyString" },
     "digest": {
-      "description": "SHA-256 hex digest over the seat's owed debts and open-case unread messages. Excludes optionalSteps so optional transitions do not trigger seat wakeups.",
+      "description": "SHA-256 hex digest over the seat's owed debts, open-case unread messages and unread reply ids. Excludes optionalSteps so optional transitions do not trigger seat wakeups.",
       "$ref": "#/$defs/hash"
     },
     "seat": {
@@ -189,6 +189,22 @@
           "text": { "type": "string" },
           "read": { "type": "boolean" },
           "command": { "$ref": "#/$defs/nonEmptyString" }
+        }
+      }
+    },
+    "replies": {
+      "description": "Present only when the seat has unread answers that the User gave with telar reply to its telar ask questions, in trail order. telar read <id> consumes one.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "askId", "question", "answer"],
+        "properties": {
+          "id": { "$ref": "#/$defs/nonEmptyString" },
+          "askId": { "$ref": "#/$defs/nonEmptyString" },
+          "question": { "$ref": "#/$defs/nonEmptyString" },
+          "answer": { "$ref": "#/$defs/nonEmptyString" }
         }
       }
     },

@@ -13,6 +13,7 @@ use super::host_runner::verified_stuck_notice_replies;
 use super::plugins::InstallationSource;
 use super::query::{SectionTarget, cache_for, evaluate_sections, open_readonly_store};
 use super::refusal::{cli_refusal, render_refusal};
+use super::reply::read_reply;
 use super::seat_identity::{
     is_manual_seat, resolve_manual_seat_for_read, resolve_manual_seat_for_show_world,
     resolve_seat_context,
@@ -29,7 +30,7 @@ use std::num::NonZeroUsize;
 use std::thread;
 use telar_core::case::{
     AwaitedCheck, CasePhase, CaseSnapshot, Engine, OpenDebt, Refusal, ReplayedWorld, SeatDoc,
-    SeatProjection, replay_from_store_with,
+    SeatMessage, SeatProjection, replay_from_store_with,
 };
 use telar_core::protocol::{
     CaseId, CasesSpec, DisplaySectionSpec, FactId, RoleName, ValidatorRegistry, ViewKind,
@@ -206,7 +207,7 @@ fn write_show_bytes<O: Write>(
         let text = if fields.is_empty() {
             render::json(doc).map_err(io::Error::other)?
         } else {
-            match render::json_fields(doc, fields) {
+            match render::json_fields(doc, fields, ShowDoc::EMPTY_OMITTED) {
                 Ok(text) => text,
                 Err(err) => return Ok(Err(show_field_refusal(&err))),
             }
@@ -220,7 +221,7 @@ fn write_show_bytes<O: Write>(
         raw
     } else {
         let value = serde_json::to_value(doc).map_err(io::Error::other)?;
-        match render::filter_lines(&value, raw, fields) {
+        match render::filter_lines(&value, raw, (fields, ShowDoc::EMPTY_OMITTED)) {
             Ok(filtered) => filtered,
             Err(err) => return Ok(Err(show_field_refusal(&err))),
         }
@@ -661,7 +662,7 @@ fn emit_show_doc<O: Write, E: Write>(
         let out = if fields.is_empty() {
             render::json(doc).map_err(io::Error::other)?
         } else {
-            match render::json_fields(doc, fields) {
+            match render::json_fields(doc, fields, ShowDoc::EMPTY_OMITTED) {
                 Ok(text) => text,
                 Err(err) => return streams.refused(&show_field_refusal(&err)),
             }
@@ -675,7 +676,7 @@ fn emit_show_doc<O: Write, E: Write>(
         raw
     } else {
         let value = serde_json::to_value(doc).map_err(io::Error::other)?;
-        match render::filter_lines(&value, raw, fields) {
+        match render::filter_lines(&value, raw, (fields, ShowDoc::EMPTY_OMITTED)) {
             Ok(filtered) => filtered,
             Err(err) => return streams.refused(&show_field_refusal(&err)),
         }
@@ -715,18 +716,17 @@ fn read_command(
         Some(address) => SeatId::new(&address.seat).map_err(|e| format!("INVALID_SEAT: {e}")),
         None => resolve_manual_seat_for_read(&home, &opened.engine, message),
     };
-    let res = seat_id.and_then(|sid| record_read(&mut opened, &home, &sid, message, err));
+    let res = seat_id.and_then(|sid| {
+        read_reply(&mut opened, &sid, message)
+            .unwrap_or_else(|| record_read(&mut opened, &home, &sid, message, err))
+    });
     close_plugins(&opened.plugins, err).map_err(|e| e.to_string())?;
     res
 }
 
 fn any_seat_unread(engine: &TrailEngine, message: &FactId) -> bool {
-    active_seats(engine).any(|sid| {
-        engine
-            .seat_messages(sid)
-            .iter()
-            .any(|msg| &msg.message == message && msg.is_unread())
-    })
+    let unread = |msg: &SeatMessage| &msg.message == message && msg.is_unread();
+    active_seats(engine).any(|sid| engine.seat_messages(sid).iter().any(unread))
 }
 
 fn record_read(

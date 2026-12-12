@@ -507,6 +507,8 @@ fn render_inbox(idx: usize, inst: &StatusInstanceDoc, lines: &mut Vec<Line>) {
             Span::gap(2),
             Span::label("inbox"),
             Span::gap(2),
+            sourced(item.id.clone(), Style::Id, format!("{base}/id")),
+            Span::gap(1),
             sourced(item.role.clone(), Style::Plain, format!("{base}/role")),
         ];
         push_inbox_cases(&item.cases, &base, &mut spans);

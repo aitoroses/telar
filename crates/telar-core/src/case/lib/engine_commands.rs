@@ -13,6 +13,7 @@ use super::needs::{is_waiter_advance_fact, open_slot_waiters};
 use super::replay::{
     apply_replay_batches, check_and_verify_batches_since, load_replay_artifacts_with,
 };
+use super::reply::check_seat_input;
 use super::{ActionOutcome, CasePhase, CheckOutcome, ReadScope, ReplayError, WorldReducer};
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, CheckId, DataMap, FactId, InstallationSpec, NamespacedName,
@@ -385,6 +386,7 @@ pub(super) fn record_extension_observation<S: TrailStore, C: Clock>(
     engine
         .reducer
         .check_extension_observation(&spec_hash, &observation)?;
+    check_seat_input(engine.reducer.table(), &observation, provenance.reference())?;
     let mut staged = engine.begin_batch()?;
     engine.stager().stage_with(
         &mut staged,

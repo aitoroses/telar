@@ -30,6 +30,7 @@ mod read;
 mod reducer;
 mod refusal;
 mod replay;
+mod reply;
 mod restage;
 mod rule_version;
 mod steps;
@@ -68,10 +69,14 @@ pub use self::refusal::Refusal;
 pub use self::replay::{
     ReplayedWorld, replay_from_store, replay_from_store_with, replay_view_from_store_with,
 };
+pub use self::reply::{
+    ASK_INPUT, REPLY_INPUT, REPLY_READ_INPUT, SeatInput, SeatQuestion, SeatReply,
+};
 pub use self::wait_withdraw::ActiveWait;
 
 use self::delivery::{PendingDelivery, RecordedMessage};
 use self::effects::{ChildOpenPolicy, PendingEffect};
+use self::reply::UnreadReply;
 use self::rule_version::{OpenRules, RuleVersion};
 use crate::protocol::{
     ActionId, BoundKey, BoundLimit, CaseId, CasesHash, CasesSpec, CheckId, CheckObserveDecl,
@@ -452,6 +457,8 @@ pub enum ReplayError {
         "seat {seat_id} is already bound; a later seat-bound may only change an active seat's holder"
     )]
     DuplicateSeat { seat_id: String },
+    #[error("invalid reply: {reason}")]
+    InvalidReply { reason: String },
     #[error("invalid seat {seat_id}: {reason}")]
     InvalidSeat { seat_id: String, reason: String },
     #[error("work {work_id} of seat {seat_id} is already recorded")]
@@ -762,6 +769,7 @@ pub(super) struct CaseTable {
     pub seat_acts: SeatActs,
     pub recorded_work: Vec<RecordedWork>,
     pub open_asks: BTreeMap<String, Vec<OpenAsk>>,
+    pub unread_replies: BTreeMap<SeatId, Vec<UnreadReply>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

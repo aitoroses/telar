@@ -409,6 +409,7 @@ mod tests {
                 "wait",
                 "withdraw",
                 "ask",
+                "reply",
                 "build",
                 "test",
                 "replay",

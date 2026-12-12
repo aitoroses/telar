@@ -10,7 +10,7 @@ pub use self::lib::{
 };
 pub use self::show::{
     ShowBindingDoc, ShowBriefFieldDoc, ShowCaseDoc, ShowDebtDoc, ShowDoc, ShowMessageDoc,
-    ShowOptionalStepDoc, ShowSeatDoc, ShowSeatLabelDoc, ShowWaitingDoc,
+    ShowOptionalStepDoc, ShowReplyDoc, ShowSeatDoc, ShowSeatLabelDoc, ShowWaitingDoc,
 };
 pub use self::status::StatusHeldDoc;
 pub use self::status::{

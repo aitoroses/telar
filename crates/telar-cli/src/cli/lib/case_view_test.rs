@@ -76,14 +76,13 @@ pub(super) fn note_section_delta(before: (i64, i64), after: (i64, i64)) {
 mod tests {
     use super::super::Streams;
     use super::super::args::Format;
-    use super::super::ask::open_inbox_from_trail;
     use super::super::case_view::{CaseCmd, CaseMode, PagerMode, cmd_case};
     use super::super::cases_view::{CasesCmd, cmd_cases};
     use super::super::completion::{
         CompletionStats, cases_with_prefix_env_stats, completion_vocab_in, seats_in, waiting_on_in,
     };
     use super::super::config_update::cmd_update;
-    use super::super::draft::{TrailMode, open_trail_from};
+    use super::super::draft::{OpenedTrail, TrailMode, open_trail_from};
     use super::super::home::{CliEnv, ENGINE_CHECKPOINT, InstallationHome, Terminal};
     use super::super::host::{HostSession, ensure_trail_initialized, load_host_state};
     use super::super::plugins::InstallationSource;
@@ -97,7 +96,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::Path;
-    use telar_core::case::DebtSubject;
+    use telar_core::case::{ASK_INPUT, DebtSubject, REPLY_INPUT};
     use telar_core::protocol::{
         CaseId, DataMap, NamespacedName, NonEmptyString, ProtocolName, RoleName, sha256_hex,
     };
@@ -809,32 +808,37 @@ export const call = demo.call;
         }
     }
 
-    fn push_ask_fact(
-        opened: &mut super::super::draft::OpenedTrail,
+    fn push_input(
+        opened: &mut OpenedTrail,
         step: u64,
-        seat: &SeatId,
-        question: &str,
-        at: i64,
-    ) {
-        let name = NamespacedName::new("telar.ask").unwrap();
-        let val = json!({
-            "seat": seat.as_str(),
-            "role": "lead",
-            "cases": ["c-000001"],
-            "question": question,
-            "askedAtMs": at,
-        });
-        let obs = ExtensionObservation::new(
+        input: &str,
+        val: Value,
+        by: String,
+    ) -> String {
+        let name = NamespacedName::new(input).unwrap();
+        let digest = InputDigest::from_call(&val, None).unwrap();
+        let (step, point) = (
             StepIndex::new(step).unwrap(),
             ExtensionPoint::Input(name.clone()),
-            InputDigest::from_call(&val, None).unwrap(),
-            BTreeMap::from([(name, val)]),
-        )
-        .unwrap();
-        opened
+        );
+        let obs = ExtensionObservation::new(step, point, digest, BTreeMap::from([(name, val)]));
+        let entry = opened
             .engine
-            .record_extension_observation(obs, Some(seat.as_str().to_owned()))
-            .unwrap();
+            .record_extension_observation(obs.unwrap(), Some(by));
+        entry.unwrap().id().as_str().to_owned()
+    }
+
+    fn push_ask_fact(
+        opened: &mut OpenedTrail,
+        step: u64,
+        seat: &SeatId,
+        q: &str,
+        at: i64,
+    ) -> String {
+        let (s, cases) = (seat.as_str(), ["c-000001"]);
+        let val =
+            json!({"seat": s, "role": "lead", "cases": cases, "question": q, "askedAtMs": at});
+        push_input(opened, step, ASK_INPUT, val, s.to_owned())
     }
 
     fn seed_cleared_and_open_asks(home: &InstallationHome, cleared_seats: usize) {
@@ -843,33 +847,27 @@ export const call = demo.call;
         let key = SeatKey::Case {
             case_id: CaseId::new("c-000001").unwrap(),
         };
+        let bind = |rw: &mut OpenedTrail| rw.engine.bind_seat(role.clone(), key.clone());
         let mut step = 0_u64;
         for idx in 0..cleared_seats {
-            let sid = rw
-                .engine
-                .bind_seat(role.clone(), key.clone())
-                .unwrap()
-                .seat_id;
-            push_ask_fact(&mut rw, step, &sid, &format!("cleared-{idx}"), 1_000);
-            step = step.saturating_add(1);
-            rw.engine
-                .record_work(
-                    &sid,
-                    make_work(&format!("w-clr-{idx}"), Some(WorkOutcome::Done)),
-                )
-                .unwrap();
+            let sid = bind(&mut rw).unwrap().seat_id;
+            let ask = push_ask_fact(&mut rw, step, &sid, &format!("cleared-{idx}"), 1_000);
+            let reply = json!({"askId": ask, "seat": sid.as_str(), "answer": "go"});
+            let by = format!("{REPLY_INPUT}:{ask}");
+            push_input(&mut rw, step.saturating_add(1), REPLY_INPUT, reply, by);
+            step = step.saturating_add(2);
         }
-        let open_sid = rw
-            .engine
-            .bind_seat(role.clone(), key.clone())
-            .unwrap()
-            .seat_id;
+        let open_sid = bind(&mut rw).unwrap().seat_id;
         push_ask_fact(&mut rw, step, &open_sid, "open-survives-asked", 2_000);
         step = step.saturating_add(1);
-        rw.engine
-            .record_work(&open_sid, make_work("w-asked", Some(WorkOutcome::Asked)))
-            .unwrap();
-        let closed_sid = rw.engine.bind_seat(role, key).unwrap().seat_id;
+        for (id, outcome) in [
+            ("w-asked", WorkOutcome::Asked),
+            ("w-done", WorkOutcome::Done),
+        ] {
+            let work = make_work(id, Some(outcome));
+            rw.engine.record_work(&open_sid, work).unwrap();
+        }
+        let closed_sid = bind(&mut rw).unwrap().seat_id;
         push_ask_fact(&mut rw, step, &closed_sid, "closed-seat-ask", 3_000);
         rw.engine.close_seat(&closed_sid).unwrap();
         rw.commit().unwrap();
@@ -877,10 +875,9 @@ export const call = demo.call;
 
     fn strip_open_asks_from_checkpoint(ckpt_path: &Path) {
         let mut doc: Value = serde_json::from_str(&fs::read_to_string(ckpt_path).unwrap()).unwrap();
-        doc["body"]["table"]
-            .as_object_mut()
-            .unwrap()
-            .remove("open_asks");
+        let table = doc["body"]["table"].as_object_mut().unwrap();
+        table.remove("unread_replies");
+        table.insert(String::from("open_asks"), json!({}));
         let canonical = serde_json::to_string(&doc["body"]).unwrap();
         doc["body_digest"] = Value::String(sha256_hex(&canonical));
         fs::write(ckpt_path, serde_json::to_string(&doc).unwrap()).unwrap();
@@ -952,7 +949,7 @@ export const call = demo.call;
         let inspected =
             open_trail_from(&large_home, TrailMode::Inspect, InstallationSource::None).unwrap();
         let before = inspected.engine.store().handle().query_count();
-        let asks = open_inbox_from_trail(&inspected.engine);
+        let asks = inspected.engine.open_questions();
         assert_eq!(inspected.engine.store().handle().query_count(), before);
         assert_eq!(asks.len(), 1);
         drop(inspected);

@@ -15,6 +15,8 @@ pub struct ShowDoc {
     pub waiting: Vec<ShowWaitingDoc>,
     pub optional_steps: Vec<ShowOptionalStepDoc>,
     pub unread: Vec<ShowMessageDoc>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub replies: Vec<ShowReplyDoc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guide: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -23,6 +25,7 @@ pub struct ShowDoc {
 
 impl ShowDoc {
     pub const FORMAT: &'static str = "telar.show/2";
+    pub const EMPTY_OMITTED: &'static [&'static str] = &["replies"];
     pub const JSON_ONLY: &'static [&'static str] = &[
         "/format",
         "/digest",
@@ -55,6 +58,10 @@ impl ShowDoc {
         "owe",
         "optional",
         "unread",
+        "reply",
+        "to",
+        "question",
+        "telar read",
         "children",
         "answer",
         "guide",
@@ -197,6 +204,15 @@ pub struct ShowMessageDoc {
     pub text: Option<String>,
     pub read: bool,
     pub command: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShowReplyDoc {
+    pub id: String,
+    pub ask_id: String,
+    pub question: String,
+    pub answer: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

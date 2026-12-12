@@ -27,7 +27,8 @@ use crate::protocol::{
 };
 use crate::seat::{Principal, SeatId, SeatLabels, SeatRecord};
 use crate::trail::{
-    Entry, Fact, MessageOrigin, StoredEntry, StoredRulesArtifact, StoredSpecArtifact,
+    Entry, ExtensionPoint, Fact, MessageOrigin, StoredEntry, StoredRulesArtifact,
+    StoredSpecArtifact,
 };
 use crate::world::{SendOrigin, TimestampMs};
 use std::collections::{BTreeMap, BTreeSet};
@@ -248,6 +249,11 @@ fn spec_for(red: &WorldReducer, h: &CasesHash) -> Result<CasesSpec, ReplayError>
 
 fn apply_entry(red: &mut WorldReducer, e: &Entry, seams: CaseSeams<'_>) -> Result<(), ReplayError> {
     let f = e.fact();
+    if let Fact::ExtensionObserved(obs) = f
+        && matches!(obs.point(), ExtensionPoint::Input(_))
+    {
+        return red.apply_extension_observation(e, obs.clone());
+    }
     if matches!(
         f,
         Fact::SeatBound { .. }
