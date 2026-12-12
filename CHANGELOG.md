@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.22.0](https://github.com/aitoroses/telar/compare/v6.21.0...v6.22.0) (2026-12-12)
+
+
+### Features
+
+* **std,cli,sdk:** add ordered profile failover on limited turns ([#583](https://github.com/aitoroses/telar/issues/583)) ([bee5a95](https://github.com/aitoroses/telar/commit/bee5a9514d3eb59df7a7a68fc7a515865b9af207)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.21.0](https://github.com/aitoroses/telar/compare/v6.20.0...v6.21.0) (2026-12-12)
 
 
