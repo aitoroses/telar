@@ -212,7 +212,12 @@ Without `timeoutMs`, a turn is still bounded by `seating.wakeTimeoutMs` (60 s). 
  export const acpProfiles = {
 ```
 
-`telar check` on the host: pending.
+Applied on the host by the conductor session:
+
+```text
+patching file accounts.ts
+CHECKED telar (3 scenarios, replay ok)
+```
 
 ### Change 2, again: reviewer on the runtime
 
@@ -261,7 +266,14 @@ No matching cases.
 No matching cases.
 ```
 
-`telar check` on the host after change 2: pending.
+The conductor session repeated the check right before applying. At 14:59:49 UTC no reviewer case was open, and the only open builder cases were the Part 7b follow-up, the hook-mutex follow-up and this cutover. No verifier or lead case was open. Change 2 was applied at 14:59:50 UTC:
+
+```text
+patching file installations/telar/telar.config.ts
+CHECKED telar (3 scenarios, replay ok)
+```
+
+From 14:59:50 UTC the reviewer runs on `guild/runtime/acp/1`, and the bb runner serves every other role.
 
 ## Part 2: reviewer turn on the runtime
 
