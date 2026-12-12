@@ -1,7 +1,8 @@
-use super::super::acp_client::{PreparedTurn, StartInputs, prepare_acp_turn};
+use super::super::acp_client::{AcpTurnOutcome, PreparedTurn, StartInputs, prepare_acp_turn};
 use super::super::config::ProfileConfig;
 use super::super::host::HostMode;
 use super::super::seat_hold::{is_seat_held, sweep_seat_holds};
+use super::super::seat_state::write_seat_state;
 use super::super::turn_pool::{CancelReason, POLL_STEP, TurnEnd, TurnLaunch, WorkerTurn};
 use super::{
     AcpRunOut, ActiveLaunchGuard, ActiveSeatInfo, BTreeSet, Clock, Fact, HostConfig,
@@ -10,10 +11,15 @@ use super::{
     Value, Write, collect_runtime_turn, fail_runtime_turn, find_seat_ask_since, finish_seat_pass,
     flush_pending_stuck_notices, hold_ref_on_trail, host_lease, migrate_legacy_stuck_notices,
     pass_seat, prepare_runtime_seat_dirs, profile_session_ref, read_seat_state,
-    record_unproven_exit_stuck, render_refusal, report_seat_failure, runtime_route,
-    seat_case_strings, seat_context, seat_runner_id, sync_and_refresh_seat,
+    record_profile_cooldown, record_unproven_exit_stuck, render_refusal, report_seat_failure,
+    runtime_route, seat_case_strings, seat_context, seat_runner_id, sync_and_refresh_seat,
 };
+use telar_core::protocol::NonEmptyString;
 use telar_powers::process::StdioRequest;
+use telar_std::host::{
+    RunnerState, StuckReason, ThreadSnapshot, TurnOutcome, TurnPhase, decide_runtime_turn,
+    decide_turn, record_turn_wake_failure,
+};
 
 pub(super) struct PassEnv<'a> {
     pub(super) config: &'a HostConfig,
@@ -322,4 +328,80 @@ pub(super) fn reopen_live_seat(
     let launch = (pv, req, deadline, Some(sref), None);
     ctx.turns.start_open(ctx.seat.clone(), worker, launch)?;
     Ok(true)
+}
+
+pub(super) fn settle_orphan_working(
+    ctx: &SeatPassCtx<'_>,
+    state: &mut SeatRunnerState,
+    prev: Option<&TurnRecord>,
+) -> Result<bool, String> {
+    if state.last_state != RunnerState::Working {
+        return Ok(false);
+    }
+    let recorded = launch_work_recorded(ctx, state);
+    if recorded {
+        state.completed_turns = state.completed_turns.saturating_add(1);
+    }
+    (state.last_state, state.in_flight_cases) = (RunnerState::Idle, Vec::new());
+    write_seat_state(ctx.home, &ctx.seat.id, state)?;
+    let launched = format!("turn:{}", state.completed_turns);
+    Ok(!recorded
+        && prev.is_some_and(|p| {
+            let unproven = matches!(p.reason, Some(StuckReason::TurnExitUnproven { .. }));
+            unproven || (p.phase == TurnPhase::Woken && p.told_turn == launched)
+        }))
+}
+
+fn launch_work_recorded(ctx: &SeatPassCtx<'_>, state: &SeatRunnerState) -> bool {
+    let Some(seat) = SeatId::new(ctx.seat.id.as_str())
+        .ok()
+        .and_then(|sid| ctx.trail.engine.seats().get(&sid))
+    else {
+        return false;
+    };
+    let session = ctx
+        .profiles
+        .get(state.active_profile_index)
+        .and_then(|profile| state.profile_sessions.get(&profile.key()));
+    let turn = state.completed_turns.saturating_add(1);
+    [session.map(String::as_str), Some(ctx.seat.id.as_str())]
+        .into_iter()
+        .flatten()
+        .filter_map(|owner| NonEmptyString::new(format!("{owner}:turn-{turn}")).ok())
+        .any(|id| seat.has_work(&id))
+}
+
+pub(super) fn fail_before_recording(
+    ctx: &SeatPassCtx<'_>,
+    (state, profile): (&mut SeatRunnerState, &ProfileConfig),
+    launched: &TurnRecord,
+    outcome: &AcpTurnOutcome,
+) -> Result<(), String> {
+    let (AcpTurnOutcome::Failed { reason } | AcpTurnOutcome::Limited { reason, .. }) = outcome
+    else {
+        return Ok(());
+    };
+    if let AcpTurnOutcome::Limited { retry_after_ms, .. } = outcome {
+        let idx = state.active_profile_index;
+        record_profile_cooldown(ctx, state, profile, idx, *retry_after_ms)?;
+    }
+    let mark = (launched.thread.clone(), launched.told_turn.clone());
+    let cases = seat_case_strings(&ctx.seat.cases);
+    let failed = record_turn_wake_failure(None, &ctx.seat.work, cases, mark, reason)
+        .map_err(|e| format!("HOST_ERROR: {e}"))?;
+    ctx.home.write_turn(&failed.record)
+}
+
+pub(super) fn decide_for_seat(
+    ctx: &SeatPassCtx<'_>,
+    prev: Option<&TurnRecord>,
+    snapshot: &ThreadSnapshot,
+) -> Result<TurnOutcome, String> {
+    let decide = if ctx.profiles.is_empty() {
+        decide_turn
+    } else {
+        decide_runtime_turn
+    };
+    let (cases, now_ms) = (seat_case_strings(&ctx.seat.cases), ctx.clock.now_utc_ms());
+    decide(prev, &ctx.seat.work, cases, snapshot, now_ms).map_err(|e| format!("HOST_ERROR: {e}"))
 }

@@ -642,6 +642,37 @@ pub fn decide_turn(
     })
 }
 
+pub fn decide_runtime_turn(
+    prev: Option<&TurnRecord>,
+    work: &SeatWork,
+    cases: Vec<String>,
+    thread: &ThreadSnapshot,
+    now_ms: TimestampMs,
+) -> Result<TurnOutcome, HostStdError> {
+    let completed = prev.filter(|p| {
+        p.phase == TurnPhase::Woken
+            && thread.status == ThreadStatus::Idle
+            && thread.turn_marker != p.told_turn
+    });
+    if let Some(prior) = completed.filter(|p| !p.standing_only && work.has_work()) {
+        let (digest, all) = (work.digest()?, work.debt_digests()?);
+        let read_only = work.unread.is_empty() && !work.standing_only && prior.debt_digests == all;
+        if read_only && prior.digest != digest {
+            let digests = DebtDigests {
+                all,
+                standing: work.standing_digests()?,
+            };
+            return Ok(mark_ended_idle_stuck(
+                (work, cases),
+                thread,
+                digest,
+                digests,
+            ));
+        }
+    }
+    decide_turn(prev, work, cases, thread, now_ms)
+}
+
 #[derive(Default)]
 struct DebtDigests {
     all: Vec<String>,

@@ -2718,7 +2718,7 @@ for raw in sys.stdin:
         serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap()
     }
 
-    fn read_case_cost(w: &World, case_id: &str) -> Value {
+    pub(crate) fn read_case_cost(w: &World, case_id: &str) -> Value {
         let out = w
             .telar()
             .args(["case", case_id, "--json"])
@@ -2737,7 +2737,7 @@ for raw in sys.stdin:
             .code(0);
     }
 
-    fn send_worker_note(w: &World, case_id: &str, text: &str) {
+    pub(crate) fn send_worker_note(w: &World, case_id: &str, text: &str) {
         let msg = w.dir.join("worker-msg.json");
         fs::write(
             &msg,
@@ -2750,7 +2750,7 @@ for raw in sys.stdin:
             .code(0);
     }
 
-    fn install_persistent_lead(w: &World, binding_expr: &str, cfg_expr: &str, initial_cases: &str) {
+    pub(crate) fn install_persistent_lead(w: &World, bind: &str, cfg: &str, cases: &str) {
         let inst = format!(
             concat!(
                 "import {{ ack, answer, contract, defineClass, defineInstallation, fields, guide, installation, message, openChild, protocol, role, step, t }} from \"telar/spec\";\n",
@@ -2784,7 +2784,7 @@ for raw in sys.stdin:
                 "export const acme = defineInstallation({{ name: \"acme\", runtimes: [acpRuntime], spec: () => installation({{ name: \"acme\", roles: [lead, worker], classes: [ops], protocols: [work, subwork], messages: [note], root: work, roster: {{ seating: {{}}, caps: {{}}, bindings: {{ lead: {binding_expr} }} }} }}) }});\n",
                 "export const {{ declare, call }} = acme;\n",
             ),
-            binding_expr = binding_expr,
+            binding_expr = bind,
         );
         fs::write(w.dir.join("installation.ts"), inst).unwrap();
         w.telar()
@@ -2792,13 +2792,13 @@ for raw in sys.stdin:
             .assert()
             .code(0);
         let config = format!(
-            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: {initial_cases}, seating: {{ roles: {{ worker: {{ manual: true }}, lead: {{ mode: \"turn\", profiles: [{cfg_expr}] }} }} }} }} as never);\n"
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: {cases}, seating: {{ roles: {{ worker: {{ manual: true }}, lead: {{ mode: \"turn\", profiles: [{cfg}] }} }} }} }} as never);\n"
         );
         fs::write(w.dir.join("telar.config.ts"), config).unwrap();
         w.telar().arg("check").assert().code(0);
     }
 
-    fn make_persistent_profile(
+    pub(crate) fn make_persistent_profile(
         w: &World,
         account: &str,
         turns: &Value,
@@ -2937,7 +2937,7 @@ for raw in sys.stdin:
         assert_persistent_lead_costs_and_rpc(&w, &log_path);
     }
 
-    fn simulate_crashed_idle_relaunch(w: &World, seat: &str) {
+    pub(crate) fn simulate_crashed_idle_relaunch(w: &World, seat: &str) {
         let path = w.xdg[2].join(format!("telar/acme/seats/{seat}.json"));
         let mut st: SeatRunnerState =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -3181,7 +3181,7 @@ for raw in sys.stdin:
         serde_json::from_slice(&out.stdout).unwrap()
     }
 
-    fn stuck_notice_count(w: &World) -> usize {
+    pub(crate) fn stuck_notice_count(w: &World) -> usize {
         w.payloads("message-recorded")
             .iter()
             .filter(|m| m["message_kind"] == json!("stuck-notice"))
