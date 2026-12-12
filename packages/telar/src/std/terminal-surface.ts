@@ -32,6 +32,17 @@ const toItem = (kind: "yourTurn" | "stuck" | "held", r: Rec, inst?: string): Sur
   roles: Array.isArray(r["roles"]) ? r["roles"].filter(isStr) : [str(r, "role")].filter(isStr),
 });
 
+const toAsk = (r: Rec, instance: string): SurfaceInboxItem => ({
+  kind: "ask",
+  instance,
+  id: str(r, "id") ?? "",
+  seat: str(r, "seat") ?? "",
+  roles: [str(r, "role")].filter(isStr),
+  question: str(r, "question") ?? "",
+  askedAtMs: typeof r["askedAtMs"] === "number" ? r["askedAtMs"] : Number.NaN,
+  ...(Array.isArray(r["cases"]) ? { cases: r["cases"].filter(isStr) } : {}),
+});
+
 export const terminalSurface: SurfacePlugin<typeof TERMINAL_SURFACE_ID, TerminalSurfaceCfg> =
   defineSurface({
     id: TERMINAL_SURFACE_ID,
@@ -43,6 +54,9 @@ export const terminalSurface: SurfacePlugin<typeof TERMINAL_SURFACE_ID, Terminal
             ...arr(status["stuck"]).map((r) => toItem("stuck", r)),
             ...arr(status["instances"]).flatMap((i) =>
               arr(i["heldSeats"]).map((h) => toItem("held", h, str(i, "name"))),
+            ),
+            ...arr(status["instances"]).flatMap((i) =>
+              arr(i["inbox"]).map((q) => toAsk(q, str(i, "name") ?? "")),
             ),
           ]
         : [],

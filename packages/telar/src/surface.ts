@@ -4,7 +4,7 @@ import type { RuntimeResumeCommand, SessionRef } from "./runtime.js";
 import type { StandardSchema } from "./standard-schema.js";
 
 export type SurfaceId = `${string}/surface/${string}/${number}`;
-export interface SurfaceInboxItem {
+interface SurfaceCaseItem {
   readonly kind: "yourTurn" | "stuck" | "held";
   readonly case?: string | undefined;
   readonly instance?: string | undefined;
@@ -14,6 +14,17 @@ export interface SurfaceInboxItem {
   readonly question?: string | undefined;
   readonly surface?: string | undefined;
 }
+interface SurfaceAskItem {
+  readonly kind: "ask";
+  readonly instance: string;
+  readonly id: string;
+  readonly seat: string;
+  readonly roles: readonly string[];
+  readonly question: string;
+  readonly askedAtMs: number;
+  readonly cases?: readonly string[] | undefined;
+}
+export type SurfaceInboxItem = SurfaceCaseItem | SurfaceAskItem;
 export interface SurfaceAttachSpec {
   readonly mode: "inherited-tty";
   readonly command: RuntimeResumeCommand;

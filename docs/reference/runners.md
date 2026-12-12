@@ -512,9 +512,9 @@ Template literal type `<namespace>/surface/<name>/<v>` naming a [`SurfacePlugin`
 
 ### `SurfaceInboxItem`
 ```ts
-import type { SurfaceInboxItem } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<SurfaceInboxItem, { readonly kind: "yourTurn" | "stuck" | "held"; readonly case?: string | undefined; readonly instance?: string | undefined; readonly state?: string | undefined; readonly title?: string | undefined; readonly roles: readonly string[]; readonly question?: string | undefined; readonly surface?: string | undefined }> = true;
+import type { SurfaceInboxItem } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<SurfaceInboxItem, { readonly kind: "yourTurn" | "stuck" | "held"; readonly case?: string | undefined; readonly instance?: string | undefined; readonly state?: string | undefined; readonly title?: string | undefined; readonly roles: readonly string[]; readonly question?: string | undefined; readonly surface?: string | undefined } | { readonly kind: "ask"; readonly instance: string; readonly id: string; readonly seat: string; readonly roles: readonly string[]; readonly question: string; readonly askedAtMs: number; readonly cases?: readonly string[] | undefined }> = true;
 ```
-One inbox entry projected by [`SurfacePlugin`](#surfaceplugin)`.inbox` from a `telar.status/2` `yourTurn` or `stuck` row, or a `heldSeats` row (`kind: "held"`, with its `surface`). See [Runner](../learn/04-world-and-powers.md#runner) and [Surface plugins](#surface-plugins).
+One inbox entry projected by [`SurfacePlugin`](#surfaceplugin)`.inbox` from a `telar.status/2` document: a `yourTurn` or `stuck` row, a `heldSeats` row (`kind: "held"`, with its `surface`), or an open question from `instances[].inbox` (`kind: 'ask'`, with its fact `id`, asking `seat`, `question`, `askedAtMs` and any `cases`). `terminalSurface` lists asks after the other rows, in instance and inbox order. [`telar status --surface`](cli.md#telar-status) prints these entries in the order the surface returns them. See [Runner](../learn/04-world-and-powers.md#runner) and [Surface plugins](#surface-plugins).
 
 ### `SurfaceAttachSpec`
 ```ts
