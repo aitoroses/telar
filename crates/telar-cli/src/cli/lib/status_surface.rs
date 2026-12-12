@@ -15,7 +15,7 @@ use super::watch::{
     StateWatch, WatchEnv, WatchFlow, WatchFrame, WatchMode, WatchSource, WatchTarget, open_watcher,
     run_loop, run_loop_with,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::io::{self, Write};
 use telar_core::case::Refusal;
@@ -36,18 +36,42 @@ enum InboxItem {
 
 #[derive(Debug, Deserialize, Serialize)]
 struct CaseRow {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     case: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     instance: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     state: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     title: Option<String>,
     roles: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     question: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     surface: Option<String>,
 }
 
@@ -60,8 +84,16 @@ struct AskRow {
     roles: Vec<String>,
     question: String,
     asked_at_ms: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     cases: Option<Vec<String>>,
+}
+
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 pub(super) struct SurfaceCmd {
@@ -85,7 +117,7 @@ pub(super) fn cmd_status_surface<O: Write, E: Write>(
     let surface = cmd.surface.as_str();
     let reg = match resolve_one(cli_env) {
         Ok(reg) => reg,
-        Err(refusal) => return streams.refused(&refusal),
+        Err(refusal) => return streams.refused(&escaped(&refusal)),
     };
     if cmd.watch == WatchMode::Once {
         return match inbox_frame(&reg, surface, streams.err) {
@@ -102,7 +134,7 @@ pub(super) fn cmd_status_surface<O: Write, E: Write>(
     };
     let watcher = match open_watcher(&[target]) {
         Ok(watcher) => watcher,
-        Err(refusal) => return streams.refused(&refusal),
+        Err(refusal) => return streams.refused(&escaped(&refusal)),
     };
     run_loop(watcher, Format::Text, &cli_env.terminal, streams, |err| {
         Ok(inbox_frame(&reg, surface, err))
@@ -119,7 +151,7 @@ pub fn watch_status_surface_with_source<S: WatchSource, O: Write, E: Write>(
     let mut streams = Streams::new(out, err, Format::Text);
     let reg = match resolve_one(&cli_env) {
         Ok(reg) => reg,
-        Err(refusal) => return streams.refused(&refusal),
+        Err(refusal) => return streams.refused(&escaped(&refusal)),
     };
     run_loop_with(
         Some(source),
@@ -136,7 +168,7 @@ fn resolve_one(cli_env: &CliEnv) -> Result<RegisteredInstance, Refusal> {
         (Some(RegisteredEntry::Valid(reg)), true) => Ok(reg),
         (Some(RegisteredEntry::Invalid { home, error }), true) => Err(cli_refusal(
             "INVALID_REGISTRATION",
-            visible(&format!("{}: {error}", home.name)),
+            format!("{}: {error}", home.name),
             "Fix host.json for this instance, or run telar check in its configuration directory.",
         )),
         (Some(_) | None, _) => Err(cli_refusal(
@@ -152,7 +184,7 @@ fn inbox_frame(
     surface: &str,
     err: &mut impl Write,
 ) -> Result<WatchFrame, Refusal> {
-    let items = read_inbox(reg, surface, err)?;
+    let items = read_inbox(reg, surface, err).map_err(|r| escaped(&r))?;
     let key = serde_json::to_string(&items).map_err(|e| invalid_surface(&e.to_string()))?;
     let output = render(&reg.home.name, surface, &items).into_bytes();
     Ok(WatchFrame {
@@ -168,24 +200,11 @@ fn read_inbox(
     err: &mut impl Write,
 ) -> Result<Vec<InboxItem>, Refusal> {
     let name = reg.home.name.as_str();
-    let has_trail = reg.home.probe_trail().map_err(|msg| {
-        cli_refusal(
-            "TRAIL_ERROR",
-            visible(&msg),
-            "Check the instance's data directory.",
-        )
-    })?;
-    if !has_trail {
-        return Err(cli_refusal(
-            "NO_TRAIL",
-            format!("instance {name} has no trail on this machine"),
-            "Run telar host first to create the installation trail.",
-        ));
-    }
     let opts = InspectOpts {
         cutoff: None,
         check_mode: CheckMode::Normal,
         now: now(),
+        require_trail: true,
     };
     let instance = inspect_instance(reg, opts, &mut SinceCounts::default(), err);
     let doc = status(&StatusInputs {
@@ -195,9 +214,16 @@ fn read_inbox(
         now: opts.now,
     });
     if let Some(error) = doc.instances.iter().find_map(|i| i.error.as_ref()) {
+        if error.code == "NO_TRAIL" {
+            return Err(cli_refusal(
+                "NO_TRAIL",
+                format!("instance {name} has no trail on this machine"),
+                "Run telar host first to create the installation trail.",
+            ));
+        }
         return Err(cli_refusal(
             "INSTANCE_ERROR",
-            visible(&format!("{name}: {}: {}", error.code, error.message)),
+            format!("{name}: {}: {}", error.code, error.message),
             "Run telar status for this instance and fix the error it shows.",
         ));
     }
@@ -213,7 +239,7 @@ fn call_inbox(reg: &RegisteredInstance, surface: &str, status: &Value) -> Result
     if config_name != Some(reg.home.name.as_str()) {
         return Err(installation_error(format!(
             "telar.config.ts names {}, not instance {}",
-            visible(config_name.unwrap_or_default()),
+            config_name.unwrap_or_default(),
             reg.home.name
         )));
     }
@@ -223,14 +249,14 @@ fn call_inbox(reg: &RegisteredInstance, surface: &str, status: &Value) -> Result
         .get(surface)
         .map_or_else(|| json!({}), data_map_to_value);
     let mut transport = JsTransport::open(&module, CallDeadline::default_call())
-        .map_err(|e| installation_error(visible(&e.to_string())))?;
+        .map_err(|e| installation_error(e.to_string()))?;
     admit_surface(&mut transport, surface, &cfg)?;
     let args = json!({ "surface": surface, "cfg": cfg, "status": status });
     plugin_call(&mut transport, "surface:inbox", args)
 }
 
 fn plugin_call(transport: &mut JsTransport, point: &str, args: Value) -> Result<Value, Refusal> {
-    installation_call_with(transport, point, args).map_err(|m| installation_error(visible(&m)))
+    installation_call_with(transport, point, args).map_err(installation_error)
 }
 
 fn admit_surface(transport: &mut JsTransport, surface: &str, cfg: &Value) -> Result<(), Refusal> {
@@ -240,11 +266,8 @@ fn admit_surface(transport: &mut JsTransport, surface: &str, cfg: &Value) -> Res
     if !ids.iter().any(|id| id == surface) {
         return Err(cli_refusal(
             "UNKNOWN_SURFACE",
-            format!(
-                "the installation declares no surface {:?}",
-                visible(surface)
-            ),
-            format!("Pass one of: {}.", visible(&ids.join(", "))),
+            format!("the installation declares no surface {surface:?}"),
+            format!("Pass one of: {}.", ids.join(", ")),
         ));
     }
     let admit_args = json!({ "surface": surface, "cfg": cfg });
@@ -370,10 +393,19 @@ fn visible(raw: &str) -> String {
     out
 }
 
+fn escaped(refusal: &Refusal) -> Refusal {
+    Refusal::new(
+        refusal.code(),
+        visible(refusal.message()),
+        visible(refusal.fix()),
+        refusal.guide().map(visible),
+    )
+}
+
 fn invalid_surface(message: &str) -> Refusal {
     cli_refusal(
         "INVALID_SURFACE",
-        visible(message),
+        message,
         "Fix the surface in the installation or its cfg in telar.config.ts, then run telar check.",
     )
 }

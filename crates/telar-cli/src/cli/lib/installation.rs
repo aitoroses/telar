@@ -51,7 +51,7 @@ struct LockedModule {
 
 type InstallationPlugin = (Namespace, Arc<JsFactory>);
 type VerifiedInstallation = (String, VerifiedModule);
-type LoadedConfig = (String, Vec<LockedModule>);
+type LoadedConfig = (String, LockFile, Vec<LockedModule>);
 
 pub(super) fn load_installation_in(dir: &Path) -> Result<Option<InstallationPlugin>, Refusal> {
     let Some((source, module)) = verified_installation_in(dir)? else {
@@ -131,7 +131,7 @@ fn evaluate_locked_config_in_with(
     dir: &Path,
     cache: CachePolicy,
 ) -> Result<EvaluatedConfig, Refusal> {
-    let (config, loaded) = load_locked_config(dir, cache)?;
+    let (config, _, loaded) = load_locked_config(dir, cache)?;
     evaluate_loaded(&config, loaded, cache)
 }
 
@@ -139,16 +139,23 @@ pub(super) fn evaluate_locked_installation_in(
     dir: &Path,
     cache: CachePolicy,
 ) -> Result<(EvaluatedConfig, VerifiedInstallation), Refusal> {
-    let (config, loaded) = load_locked_config(dir, cache)?;
+    let (config, lock, loaded) = load_locked_config(dir, cache)?;
     let installation = select_installation(&loaded)?
         .ok_or_else(|| installation_error(format!("{CONFIG} imports no installation")))?;
+    let pins: BTreeMap<String, String> = loaded
+        .iter()
+        .filter(|module| exports_declare(module.verified.source()))
+        .map(|m| (m.source.clone(), m.verified.sha256().as_str().to_owned()))
+        .collect();
     let evaluated = evaluate_loaded(&config, loaded, cache)?;
-    if !evaluated.loaded_imports.contains(&installation.0) {
-        return Err(installation_error(format!(
-            "{CONFIG} does not import {:?}",
-            installation.0
-        )));
-    }
+    let wanted = evaluated.loaded_imports.iter().filter_map(|source| {
+        let sha256 = pins.get(source)?.clone();
+        Some(LockedImport {
+            source: source.clone(),
+            sha256,
+        })
+    });
+    require_lock_pins(&lock, &wanted.collect::<Vec<_>>())?;
     Ok((evaluated, installation))
 }
 
@@ -167,7 +174,7 @@ fn load_locked_config(dir: &Path, cache: CachePolicy) -> Result<LoadedConfig, Re
     };
     let lock = read_lock(&files)?;
     let loaded = load_locked_modules(dir, &config, &lock, cache)?;
-    Ok((config, loaded))
+    Ok((config, lock, loaded))
 }
 
 fn evaluate_loaded(
@@ -394,7 +401,11 @@ pub(super) fn require_current_lock(dir: &Path, candidate: &str) -> Result<(), Re
     let current = read_lock(&files)?;
     let wanted: LockFile =
         serde_json::from_str(candidate).map_err(|err| invalid_lock(err.to_string()))?;
-    if current.imports == wanted.imports {
+    require_lock_pins(&current, &wanted.imports)
+}
+
+fn require_lock_pins(current: &LockFile, wanted: &[LockedImport]) -> Result<(), Refusal> {
+    if current.imports == wanted {
         return Ok(());
     }
     Err(cli_refusal(

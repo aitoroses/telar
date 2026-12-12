@@ -45,6 +45,7 @@ const label = defineSurface({ id: "NAME/surface/label/1", cfg,
     if (cfg.mode === "throw") throw new Error("label surface broke\u001b[2J");
     const doc = status as Doc;
     if (cfg.mode === "kind") return [{ kind: "mystery", roles: [] }] as never;
+    if (cfg.mode === "null") return [{ kind: "yourTurn", roles: ["worker"] }, { kind: "yourTurn", roles: ["worker"], case: null }] as never;
     const name = cfg.mode === "foreign" ? "elsewhere" : doc.instances[0]?.name ?? "";
     const asks = (doc.instances[0]?.inbox ?? []).map((q) => ({ kind: "ask" as const, instance: name, id: q.id, seat: q.seat, roles: [q.role], question: cfg.label + " " + q.question, askedAtMs: q.askedAtMs, ...(q.cases ? { cases: q.cases } : {}) }));
     const row = (kind: "yourTurn" | "stuck") => (r: Row) => ({ kind, case: r.case, state: r.state, title: cfg.label + " " + r.title, roles: r.roles ?? (r.role ? [r.role] : []) });
@@ -315,10 +316,10 @@ export const { declare, call } = NAME;
         assert_eq!(out.status.code(), Some(1), "{text}");
         assert!(text.starts_with("error: "), "{text}");
         assert!(text.contains(&format!("({code})")), "{code}: {text}");
-        assert!(
-            !text.contains("Inbox empty") && !text.contains("inbox ·"),
-            "{text}"
-        );
+        let false_frame = text
+            .lines()
+            .any(|l| l.trim_start() == "Inbox empty" || l.contains(" inbox · "));
+        assert!(!false_frame && !text.contains('\u{1b}'), "{text:?}");
         text
     }
 
@@ -399,6 +400,44 @@ export const { declare, call } = NAME;
             home.telar().args(["status", "--surface", TERMINAL]),
             "INSTANCE_ERROR",
         );
+    }
+
+    #[test]
+    fn surface_status_refuses_a_stale_lock_null_fields_and_escapes_loader_failures() {
+        let home = acme("surface-lock");
+        with_cfg(
+            &home,
+            &json!({ "label": "x", "mode": "null" }),
+            "INVALID_SURFACE",
+        );
+        write_config(&home.config, "acme", &json!({ "label": "x" }));
+        let lock_path = home.config.join("telar.lock");
+        let lock = fs::read_to_string(&lock_path).unwrap();
+        let mut stale: Value = serde_json::from_str(&lock).unwrap();
+        let mut extra = stale["imports"][0].clone();
+        extra["source"] = json!("./removed.ts");
+        stale["imports"].as_array_mut().unwrap().push(extra);
+        let stale = format!("{}\n", serde_json::to_string_pretty(&stale).unwrap());
+        fs::write(&lock_path, &stale).unwrap();
+        refused(
+            home.telar().args(["status", "--surface", LABEL]),
+            "LOCK_STALE",
+        );
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), stale);
+        fs::write(&lock_path, lock).unwrap();
+        let config = home.config.join("telar.config.ts");
+        let mut text = fs::read_to_string(&config).unwrap();
+        text.push_str(r#"throw new Error("config failure\u001b[2J\nInbox empty");"#);
+        fs::write(&config, text).unwrap();
+        for watch in [&[][..], &["--watch"]] {
+            let mut cmd = home.telar();
+            cmd.args(["status", "--surface", LABEL]).args(watch);
+            let shown = refused(&mut cmd, "INSTALLATION_ERROR");
+            assert!(
+                shown.contains("config failure\\u{1b}[2J\\nInbox empty"),
+                "{shown}"
+            );
+        }
     }
 
     #[test]

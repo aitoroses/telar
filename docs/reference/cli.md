@@ -247,7 +247,7 @@ Each status document carries:
 
 - It resolves exactly one instance by the normal rules and keeps it for the whole command. It never falls back to `--all`: with no instance chosen it refuses with `NO_INSTANCE`. It cannot be combined with `--all`, `--json`, `--since` or `--check` (a usage error, exit `2`), and any `TELAR_SEAT` refuses with `STATUS_NEEDS_HOST`, even with `-i` or a `view: "all"` seat.
 - It builds the instance's `telar.status/2` document, loads the locked installation read-only (no lock, cache, release download or trail write), admits the surface with its `surfaces` cfg from `telar.config.ts` (or `{}`), and calls `surface:inbox` once with `{ surface, cfg, status }`. The surface gets no seat, no powers and no other instance's data. Every installation has `telar.std/surface/terminal/1`.
-- It prints a heading line, then one row per item in the order the surface returns them, or `Inbox empty`. An open question row starts with its fact id, which [`telar reply`](#telar-reply) takes. Control characters (CR, LF, ESC, DEL, C1) in any field print as visible escapes such as `\u{1b}`.
+- It prints a heading line, then one row per item in the order the surface returns them, or `Inbox empty`. An open question row starts with its fact id, which [`telar reply`](#telar-reply) takes. Control characters (CR, LF, ESC, DEL, C1) in any field, and in any refusal this mode prints, appear as visible escapes such as `\u{1b}`.
 - `--watch` redraws on the same trail and state changes as `telar status --watch`, only when the projected items change. A refresh that fails prints the refusal and exits `1`.
 
 ```text
@@ -257,7 +257,7 @@ acme inbox · telar.std/surface/terminal/1
   f-000015  ask  bot  acme/s-000001  Which branch?  asked 2026-12-13T09:00:00Z  cases c-000001
 ```
 
-It refuses rather than print an empty inbox when anything fails: `NO_TRAIL` (the instance has no trail yet), `INSTANCE_ERROR` (the instance's status carries an error, such as an unreadable trail), `UNKNOWN_SURFACE` (the installation declares no such surface), `INVALID_SURFACE` (a cfg the surface refuses, or an item that is not a valid `SurfaceInboxItem` for this instance), or `INSTALLATION_ERROR` (the installation cannot load, its configuration names another instance, or the surface throws).
+It refuses rather than print an empty inbox when anything fails: `NO_TRAIL` (the instance has no trail yet), `INSTANCE_ERROR` (the instance's status carries an error, such as an unreadable trail), `UNKNOWN_SURFACE` (the installation declares no such surface), `INVALID_SURFACE` (a cfg the surface refuses, or an item that is not a valid `SurfaceInboxItem` for this instance, including an explicit `null` in an optional field), `LOCK_STALE` (`telar.lock` does not pin the installation imports as [`telar check`](#telar-check) requires), or `INSTALLATION_ERROR` (the installation cannot load, its configuration names another instance, or the surface throws).
 
 Refuses with `STATUS_NEEDS_HOST` (single-instance under `TELAR_SEAT`), `SEAT_VIEW_REFUSED`, `INVALID_SINCE`, `INVALID_CONFIG`, `NO_INSTANCE`, `NO_CONFIG`, or `HOME_ERROR`. See [Debt](../learn/03-roles-seats-and-views.md#debt), [Seat](../learn/03-roles-seats-and-views.md#seat), and [View](../learn/03-roles-seats-and-views.md#view).
 
