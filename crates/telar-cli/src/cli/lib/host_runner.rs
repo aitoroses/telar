@@ -1,4 +1,4 @@
-use super::acp_client::{finish_acp_turn, prepare_acp_turn, run_acp_turn};
+use super::acp_client::{PreparedSharedCaches, finish_acp_turn, prepare_acp_turn, run_acp_turn};
 use super::config::{HostConfig, ProfileConfig, SeatingMode};
 use super::draft::{OpenedTrail, engine_err};
 use super::home::{
@@ -1602,12 +1602,14 @@ fn prepare_runtime_seat_dirs(
     home: &InstallationHome,
     seat: &str,
     cfg: &HostConfig,
-) -> Result<SeatRootPaths, String> {
+) -> Result<(SeatRootPaths, PreparedSharedCaches), String> {
     let seat_root = home.ensure_seat_root(seat)?;
+    let mut shared_caches = PreparedSharedCaches::new();
     for (name, cache) in &cfg.shared_caches {
-        drop(home.prepare_shared_cache(name, cache.max_bytes)?);
+        let dir = home.prepare_shared_cache(name, cache.max_bytes)?;
+        shared_caches.insert(name.clone(), dir);
     }
-    Ok(seat_root)
+    Ok((seat_root, shared_caches))
 }
 
 fn run_runtime_turn(
@@ -1623,11 +1625,12 @@ fn run_runtime_turn(
     let tb = state.completed_turns;
     let woken = normalize_case_ids(&ctx.seat.cases);
     let (seat, cfg) = (seat_context(ctx), ctx.config);
-    let seat_root = prepare_runtime_seat_dirs(ctx.home, &ctx.seat.id, cfg)?;
+    let (root, caches) = prepare_runtime_seat_dirs(ctx.home, &ctx.seat.id, cfg)?;
     let inp = (
         sref,
         prompt.as_str(),
-        &seat_root,
+        &root,
+        &caches,
         cfg.seating.wake_timeout_ms,
     );
     let (pv, req, dl) =

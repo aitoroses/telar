@@ -1010,50 +1010,69 @@ for raw in sys.stdin:
         );
     }
 
-    #[test]
-    fn over_cap_shared_cache_is_reset_before_reuse() {
-        let w = World::new("acp-shared-cache-cap");
-        let log_path = w.dir.join("acp.jsonl");
-        let over_dir = w.xdg[2].join("telar/acme/shared-caches/over");
-        let under_dir = w.xdg[2].join("telar/acme/shared-caches/under");
-        fs::create_dir_all(&over_dir).unwrap();
-        fs::create_dir_all(&under_dir).unwrap();
-        fs::write(over_dir.join("stale.bin"), vec![b'x'; 64]).unwrap();
-        fs::write(under_dir.join("keep.bin"), b"within-cap").unwrap();
+    fn prompt_env_for(rpc: &[Value], seat: &str) -> Value {
+        rpc.iter()
+            .find(|e| e["method"] == "session/prompt" && e["seat"] == format!("acme/{seat}"))
+            .unwrap()["env"]
+            .clone()
+    }
 
+    fn install_shared_cache_turn(
+        w: &World,
+        turn: &Value,
+        env: &Value,
+        shared_caches_expr: &str,
+    ) -> PathBuf {
+        let log_path = w.dir.join("acp.jsonl");
         let (exe, cfg_path) = write_fake_acp(
-            &w,
-            &json!({
-                "log": log_path.display().to_string(),
-                "turns": [{
-                    "sessionId": "sess-cache-1",
-                    "checkCacheFile": "stale.bin",
-                    "writeCacheFile": "fresh.bin"
-                }]
-            }),
+            w,
+            &json!({ "log": log_path.display().to_string(), "turns": [turn] }),
         );
-        let cfg = json!({
-            "executable": exe,
-            "args": [cfg_path],
-            "env": { "XDG_CACHE_HOME": over_dir.display().to_string() }
-        });
+        let cfg = json!({ "executable": exe, "args": [cfg_path], "env": env });
         let cases = json!([{ "kind": "open", "protocol": "review", "data": { "title": "Cache" } }]);
         install_acp_with_extras(
-            &w,
+            w,
             Steps::One,
             &cfg.to_string(),
             &cases.to_string(),
+            shared_caches_expr,
+        );
+        log_path
+    }
+
+    #[test]
+    fn over_cap_shared_cache_is_reset_before_reuse() {
+        let w = World::new("acp-shared-cache-cap");
+        let outside_tmp = w.dir.join("outside-tmp");
+        let over_dir = w.xdg[2].join("telar/acme/shared-caches/over");
+        let under_dir = w.xdg[2].join("telar/acme/shared-caches/under");
+        for dir in [&outside_tmp, &over_dir, &under_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(over_dir.join("stale.bin"), vec![b'x'; 64]).unwrap();
+        fs::write(under_dir.join("keep.bin"), b"within-cap").unwrap();
+        let log_path = install_shared_cache_turn(
+            &w,
+            &json!({ "sessionId": "sess-cache-1", "checkCacheFile": "stale.bin", "writeCacheFile": "fresh.bin" }),
+            &json!({ "TMPDIR": outside_tmp.display().to_string(), "XDG_CACHE_HOME": over_dir.display().to_string() }),
             "sharedCaches: { over: { maxBytes: 16 }, under: { maxBytes: 1024 } },",
         );
         w.telar().arg("check").assert().code(0);
         w.host_once();
 
         let rpc = read_acp_log(&log_path);
+        let seat_tmp = fs::canonicalize(&w.xdg[2])
+            .unwrap()
+            .join("telar/acme/seat-roots/s-000001/tmp");
+        assert_eq!(
+            prompt_env_for(&rpc, "s-000001")["TMPDIR"],
+            json!(seat_tmp.display().to_string())
+        );
         let check = rpc.iter().find(|e| e.get("cacheCheck").is_some()).unwrap();
         assert_eq!(check["cacheCheck"]["existedBeforeTurn"], json!(false));
         assert_eq!(
             check["cacheCheck"]["dir"],
-            json!(over_dir.display().to_string())
+            json!(fs::canonicalize(&over_dir).unwrap().display().to_string())
         );
         assert!(!over_dir.join("stale.bin").exists());
         assert_eq!(
@@ -1064,5 +1083,38 @@ for raw in sys.stdin:
             fs::read_to_string(under_dir.join("keep.bin")).unwrap(),
             "within-cap"
         );
+    }
+
+    #[test]
+    fn undeclared_temp_and_cache_env_overrides_are_normalized_to_seat_root() {
+        let w = World::new("acp-env-normalize");
+        let outside_tmp = w.dir.join("outside-tmp");
+        let undeclared_cache = w.xdg[2].join("telar/acme/shared-caches/undeclared");
+        fs::create_dir_all(&outside_tmp).unwrap();
+        fs::create_dir_all(&undeclared_cache).unwrap();
+        let tmp_str = outside_tmp.display().to_string();
+        let log_path = install_shared_cache_turn(
+            &w,
+            &json!({ "sessionId": "sess-norm-1", "writeArtifacts": true }),
+            &json!({ "TMPDIR": tmp_str, "TEMP": tmp_str, "TMP": tmp_str, "XDG_CACHE_HOME": undeclared_cache.display().to_string() }),
+            "sharedCaches: { declared: { maxBytes: 1024 } },",
+        );
+        w.host_once();
+
+        let env = prompt_env_for(&read_acp_log(&log_path), "s-000001");
+        let root = fs::canonicalize(&w.xdg[2])
+            .unwrap()
+            .join("telar/acme/seat-roots/s-000001");
+        for key in ["TMPDIR", "TEMP", "TMP"] {
+            assert_eq!(env[key], json!(root.join("tmp").display().to_string()));
+        }
+        assert_eq!(
+            env["XDG_CACHE_HOME"],
+            json!(root.join("cache").display().to_string())
+        );
+        assert!(!outside_tmp.join("tmp-file.txt").exists());
+        assert!(!undeclared_cache.join("cache-file.txt").exists());
+        assert!(root.join("tmp/tmp-file.txt").is_file());
+        assert!(root.join("cache/cache-file.txt").is_file());
     }
 }

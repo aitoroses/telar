@@ -1107,9 +1107,8 @@ impl InstallationHome {
         if !state.probe_exists(&rel).map_err(state_err)? {
             return Ok(());
         }
-        let base = state.resolve_subroot(SEAT_ROOTS_DIR).map_err(state_err)?;
-        let _ = files_for_dir(&base)?
-            .remove_dir_all(seat)
+        let _ = state
+            .remove_dir_all_in_subroot(SEAT_ROOTS_DIR, seat)
             .map_err(state_err)?;
         Ok(())
     }
@@ -1142,11 +1141,8 @@ impl InstallationHome {
         let state = self.state_files()?;
         let rel = format!("{SHARED_CACHES_DIR}/{name}");
         if state.dir_size_bytes(&rel).map_err(state_err)? > max_bytes {
-            let base = state
-                .resolve_subroot(SHARED_CACHES_DIR)
-                .map_err(state_err)?;
-            let _ = files_for_dir(&base)?
-                .remove_dir_all(name)
+            let _ = state
+                .remove_dir_all_in_subroot(SHARED_CACHES_DIR, name)
                 .map_err(state_err)?;
         }
         state.ensure_subroot(&rel).map_err(state_err)
