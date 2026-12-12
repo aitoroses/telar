@@ -49,6 +49,8 @@ done
 
 The inlined cargo target cache entry (`workspaceCacheFiles` `.cargo/config.toml`) stays, because builder and verifier seats on `guild/runtime/acp/1` still compile Rust in guild worktrees that the runtime prepares with `workspaceCacheFiles`.
 
+The shared target has a cost, seen while building this record: every seat worktree builds into `roots/cache/telar/cargo-target` (from `roots/workspaces/.cargo/config.toml`), and `telar-source-check` tests read files under `env!("CARGO_MANIFEST_DIR")`. While other builder seats compiled, two full `just check` runs in this worktree failed 2 and 4 of those tests with `NotFound`. The same 11 tests passed alone (`cargo nextest run -p telar-source-check binary::`). This record does not change the entry.
+
 ## Config-change log
 
 Paths are relative to the telar config directory (`~/.config/telar`). Each change is followed by `telar check` on the host.
