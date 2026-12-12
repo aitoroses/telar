@@ -155,6 +155,8 @@ pub(super) mod crash_seam {
         AfterCommit,
         AfterState,
         BeforeRemove,
+        Stage,
+        Orphan,
     }
 
     type Stops = Vec<(PathBuf, CompletionStop)>;

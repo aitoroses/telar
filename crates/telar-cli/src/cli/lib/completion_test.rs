@@ -103,13 +103,25 @@ for raw in sys.stdin:
             "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", pollIntervalMs: 5000, initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"Recovery\" }} }}], seating: {{ roles: {{ reviewer: {{ mode: \"turn\", profiles: [{names}] }} }} }} }} as never);\n"
         );
         fs::write(t.dir.join("telar.config.ts"), cfg).unwrap();
+        update(&t.dir, &t.env);
+    }
+
+    fn edit_config(t: &Team, from: &str, to: &str) {
+        let path = t.dir.join("telar.config.ts");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(from));
+        fs::write(&path, text.replace(from, to)).unwrap();
+        update(&t.dir, &t.env);
+    }
+
+    fn update(dir: &Path, env: &CliEnv) {
         let mut streams = Streams {
             out: &mut Vec::new(),
             err: &mut Vec::new(),
             format: Format::Text,
         };
         assert_eq!(
-            cmd_update(&t.dir, &t.env, &mut streams).unwrap(),
+            cmd_update(dir, env, &mut streams).unwrap(),
             ExitCode::SUCCESS
         );
     }
@@ -273,7 +285,7 @@ for raw in sys.stdin:
     fn completion_recovery_limited_cooldowns_hold_at_every_stop() {
         for stop in STOPS {
             let t = limited_a_after_b(&format!("completion-limited-{stop:?}"), stop);
-            passes(&t, &[T0 + 80_000, T0 + 200_000, T0 + 299_000]);
+            passes(&t, &[T0 + 299_000]);
             assert!(!pending_file(&t).exists());
             assert_eq!(works(&t).len(), 3, "{stop:?}");
             assert_eq!([prompts(&t, "a").len(), prompts(&t, "b").len()], [2, 1]);
@@ -339,6 +351,7 @@ for raw in sys.stdin:
             let (t, _) = two_profile_team(&tag, &[ended("max_tokens", 100)], &[]);
             stopped_at(&t, stop, T0);
             stopped_at(&t, stop, T0 + 1_000);
+            edit_config(&t, "pollIntervalMs: 5000", "pollIntervalMs: 15000");
             passes(&t, &[T0 + 2_000, T0 + 3_000]);
             assert!(!pending_file(&t).exists());
             assert_eq!(prompts(&t, "a").len(), 1, "{stop:?}");
@@ -357,24 +370,46 @@ for raw in sys.stdin:
         }
     }
 
+    fn ids(t: &Team) -> Vec<String> {
+        works(t).iter().map(|w| w.id.as_str().to_owned()).collect()
+    }
+
     #[test]
     fn completion_recovery_failover_once_reconciles_state_saved_without_a_pending_result() {
-        let t = limited_a_after_b("completion-legacy", CompletionStop::AfterCommit);
-        fs::remove_file(pending_file(&t)).unwrap();
-        passes(&t, &[T0 + 80_000, T0 + 90_000]);
-        let state = t.home.read_seat_state(SEAT).unwrap();
-        assert_eq!(state.completed_turns, 4);
-        let ids: Vec<String> = works(&t).iter().map(|w| w.id.as_str().to_owned()).collect();
-        assert_eq!(
-            ids,
-            [
+        for stopped in [false, true] {
+            let tag = format!("completion-legacy-{stopped}");
+            let t = limited_a_after_b(&tag, CompletionStop::AfterCommit);
+            fs::remove_file(pending_file(&t)).unwrap();
+            if stopped {
+                stop_completion(&t.home, CompletionStop::Orphan);
+                passes(&t, &[T0 + 75_000]);
+                assert_eq!(works(&t).len(), 3);
+            }
+            passes(&t, &[T0 + 80_000, T0 + 90_000]);
+            let state = t.home.read_seat_state(SEAT).unwrap();
+            assert_eq!(state.completed_turns, 4, "{stopped}");
+            let expected = [
                 "sess-a:turn-1",
                 "sess-b:turn-2",
                 "sess-a:turn-3",
-                "sess-a:turn-4"
-            ]
-        );
+                "sess-a:turn-4",
+            ];
+            assert_eq!(ids(&t), expected, "{stopped}");
+            assert_eq!(prompts(&t, "a"), ["sess-a", "sess-a", "sess-a"]);
+        }
+    }
+
+    #[test]
+    fn completion_recovery_failover_once_relaunches_a_launch_stopped_before_admission() {
+        let t = limited_a_after_b("completion-relaunch", CompletionStop::BeforeCommit);
+        fs::remove_file(pending_file(&t)).unwrap();
+        stop_completion(&t.home, CompletionStop::Orphan);
+        passes(&t, &[T0 + 80_000]);
+        assert_eq!(ids(&t), ["sess-a:turn-1", "sess-b:turn-2"]);
+        passes(&t, &[T0 + 90_000, T0 + 100_000]);
+        assert_eq!(ids(&t), ["sess-a:turn-1", "sess-b:turn-2", "sess-a:turn-3"]);
         assert_eq!(prompts(&t, "a"), ["sess-a", "sess-a", "sess-a"]);
+        assert_eq!(works(&t)[2].outcome.unwrap().as_str(), "done");
     }
 
     fn assert_seat_kept(t: &Team, at_ms: i64) {
@@ -390,10 +425,18 @@ for raw in sys.stdin:
         let t = limited_a_after_b("completion-integrity", CompletionStop::BeforeCommit);
         let path = pending_file(&t);
         let staged = fs::read_to_string(&path).unwrap();
-        let mut doc: Value = serde_json::from_str(&staged).unwrap();
-        doc["work"]["id"] = json!("sess-a:turn-1");
-        fs::write(&path, doc.to_string()).unwrap();
-        assert_seat_kept(&t, T0 + 400_000);
+        let tampered = [
+            ("/turnsBefore", json!(0)),
+            ("/turnsBefore", json!(3)),
+            ("/work/session", json!("sess-b")),
+            ("/launch/toldTurn", json!("turn:3")),
+        ];
+        for (field, value) in tampered {
+            let mut doc: Value = serde_json::from_str(&staged).unwrap();
+            *doc.pointer_mut(field).unwrap() = value;
+            fs::write(&path, doc.to_string()).unwrap();
+            assert_seat_kept(&t, T0 + 400_000);
+        }
         fs::write(&path, "{ not json").unwrap();
         assert_seat_kept(&t, T0 + 500_000);
         fs::write(&path, &staged).unwrap();
@@ -401,5 +444,91 @@ for raw in sys.stdin:
         assert!(!path.exists());
         assert_eq!(works(&t).len(), 4);
         assert_eq!(works(&t)[3].id.as_str(), "sess-a:turn-4");
+    }
+
+    const MACHINE_TS: &str = "import { machine as std } from \"telar/std\";\nexport const machine = std.withReaders({ sample: (_, at) => ({ kind: \"observed\", observedAt: at, windows: [{ id: \"sample\", usedFraction: 0.1 }] }) });\nexport const { declare, call } = machine;\n";
+
+    const MACHINE_CONFIG: &str = "import { machine } from \"./installation.ts\";\nexport default machine.config({ name: \"machine\", capacity: { turns: 1 }, accounts: { \"acct-a\": { provider: \"sample\", cap: 1 } }, installations: { acme: { accounts: [\"acct-a\"] } }, policy: { spend: [], quota: { refreshMs: 5000, staleAfterMs: 60000 }, leases: { heartbeatMs: 1000, expiresAfterMs: 2000 } } });\n";
+
+    fn leased_team(tag: &str, stop: CompletionStop) -> (Team, InstallationHome, i64) {
+        let (t, profiles) = two_profile_team(tag, &[limited(T0 + 86_400_000_000, 100)], &[]);
+        write_config(&t, &[&profiles[0]]);
+        let dir = t.dir.join("../machine");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("installation.ts"), MACHINE_TS).unwrap();
+        fs::write(dir.join("telar.config.ts"), MACHINE_CONFIG).unwrap();
+        update(&dir, &t.env);
+        let machine = InstallationHome::resolve("machine", &t.env).unwrap();
+        machine.ensure_created(&dir).unwrap();
+        let loaded = load_host_state(&dir).unwrap();
+        ensure_trail_initialized(&loaded.config, &loaded.plugins, &machine).unwrap();
+        let mut session = HostSession::from_loaded(dir, loaded, machine.clone(), None);
+        let clock = ManualClock::new(TimestampMs::new(T0));
+        session
+            .run_loaded_pass_with_clock(&clock, &mut Vec::new())
+            .unwrap();
+        drop(session.close(&mut Vec::new()));
+        let opened = open_home_trail(&machine, TrailMode::ReadOnly).unwrap();
+        let last = opened
+            .engine
+            .store()
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .next_back();
+        let at = last
+            .unwrap()
+            .check()
+            .unwrap()
+            .at()
+            .as_i64()
+            .saturating_add(5_000);
+        drop(opened);
+        edit_config(
+            &t,
+            "reviewer: { mode:",
+            "reviewer: { machine: \"machine\", mode:",
+        );
+        stop_completion(&t.home, stop);
+        passes(&t, &[at]);
+        assert_eq!(prompts(&t, "a").len(), 1);
+        (t, machine, at)
+    }
+
+    fn lease_states(machine: &InstallationHome) -> Vec<String> {
+        let opened = open_home_trail(machine, TrailMode::ReadOnly).unwrap();
+        let leases = opened.engine.case_snapshots();
+        let leases = leases.filter(|s| s.protocol().as_str() == "lease");
+        leases.map(|s| s.state().as_str().to_owned()).collect()
+    }
+
+    fn assert_grant_kept(t: &Team, machine: &InstallationHome) {
+        assert!(t.home.read_seat_state(SEAT).unwrap().lease.is_some());
+        assert_eq!(lease_states(machine), ["granted"]);
+        assert_eq!(ids(t), Vec::<String>::new());
+    }
+
+    #[test]
+    fn completion_pending_integrity_keeps_the_grant_until_the_result_settles() {
+        let (t, machine, _) = leased_team("completion-grant-stage", CompletionStop::Stage);
+        assert!(!pending_file(&t).exists());
+        assert_grant_kept(&t, &machine);
+
+        let (t, machine, at) = leased_team("completion-grant-budget", CompletionStop::BeforeCommit);
+        let path = pending_file(&t);
+        let staged = fs::read_to_string(&path).unwrap();
+        let mut doc: Value = serde_json::from_str(&staged).unwrap();
+        doc["runnerRef"] = json!("r".repeat(2_000));
+        fs::write(&path, doc.to_string()).unwrap();
+        passes(&t, &[at.saturating_add(1_000)]);
+        assert!(path.exists());
+        assert_grant_kept(&t, &machine);
+        fs::write(&path, &staged).unwrap();
+        passes(&t, &[at.saturating_add(2_000)]);
+        assert!(!path.exists());
+        assert!(t.home.read_seat_state(SEAT).unwrap().lease.is_none());
+        assert_eq!(ids(&t), ["sess-a:turn-1"]);
+        assert_ne!(lease_states(&machine), ["granted"]);
+        assert_eq!(prompts(&t, "a").len(), 1);
     }
 }

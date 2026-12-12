@@ -4,7 +4,7 @@ use super::host_runner::{current_telar_bin, granted_process};
 use super::release::{RELEASE_CACHE_ENV, release_cache_dir};
 use super::runner_impl::{RunnerRegistry, now_utc_ms};
 use core::time::Duration;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::env;
@@ -22,7 +22,8 @@ use telar_std::host::{RunnerReport, RunnerState, SeatRef, format_utc_iso};
 const CANCEL_POLL_STEP: Duration = Duration::from_millis(25);
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub(super) enum AcpTurnOutcome {
     Done,
     Asked,
