@@ -872,4 +872,91 @@ mod tests {
             Err(ReplayError::InvalidCheckMethod { .. })
         ));
     }
+
+    fn gating_ci_string_spec() -> InstallationSpec {
+        let req = json!({"schema": {"kind": "string", "nonEmpty": true}});
+        let spec_json = json!({
+            "format": "telar.spec/1",
+            "name": "late-advisory-mutate",
+            "schemas": {
+                "release-data": {"kind": "struct", "fields": {"version": req}},
+                "ci-input": {"kind": "struct", "fields": {"version": req}}
+            },
+            "classes": {},
+            "roles": {"owner": {"view": "all"}},
+            "checks": {"release.ci-green": {"input": "ci-input"}},
+            "actions": {},
+            "messages": {},
+            "root": "release",
+            "protocols": {
+                "release": {
+                    "states": ["boarded", "released"],
+                    "start": "boarded",
+                    "final": ["released"],
+                    "data": "release-data",
+                    "children": [],
+                    "steps": [{
+                        "name": "verify-ci",
+                        "from": "boarded",
+                        "to": "released",
+                        "needs": [{"kind": "check", "check": "release.ci-green", "args": {"version": {"$field": "version"}}}],
+                        "then": []
+                    }]
+                }
+            },
+            "roster": {"seating": {}, "bindings": {"owner": {"by": "all"}}, "caps": {}, "grants": {}}
+        });
+        InstallationSpec::from_json(&spec_json.to_string()).unwrap()
+    }
+
+    #[test]
+    fn mixed_pinned_specs_invalid_advisory_never_blocks_valid_gating_peer() {
+        let req_num = json!({"schema": {"kind": "number"}});
+        let mut eng = engine(late_verdict_mutating_spec(&req_num), Box::new(NoEvaluators));
+        let proto = ProtocolName::new("release").unwrap();
+        let ci = CheckId::new("release.ci-green").unwrap();
+        let health = CheckId::new("release.health-ok").unwrap();
+        let v1_args = text(&[("version", "1.0.0")]);
+        let c1 = eng.open_case(&proto, v1_args.clone()).unwrap().case_id;
+        eng.adopt_spec(gating_ci_string_spec(), None).unwrap();
+        let c2 = eng.open_case(&proto, v1_args.clone()).unwrap().case_id;
+        let ci_awaited: Vec<_> = eng
+            .awaited_checks()
+            .into_iter()
+            .filter(|a| a.check() == &ci)
+            .collect();
+        assert_eq!(ci_awaited.len(), 2);
+        assert!(
+            ci_awaited
+                .iter()
+                .any(|a| a.advisory() && a.invalid_args().is_some())
+        );
+        assert!(
+            ci_awaited
+                .iter()
+                .any(|a| !a.advisory() && a.invalid_args().is_none())
+        );
+        eng.observe_check(&ci, &v1_args, CheckOutcome::Passed, None)
+            .unwrap();
+        assert_eq!(eng.snapshot(&c2).unwrap().phase(), CasePhase::Closed);
+        assert_eq!(eng.snapshot(&c1).unwrap().phase(), CasePhase::Open);
+        eng.observe_invalid_advisory_check(&ci, &v1_args, "expected number")
+            .unwrap();
+        let c3 = eng.open_case(&proto, v1_args.clone()).unwrap().case_id;
+        eng.observe_check(&ci, &v1_args, CheckOutcome::Passed, None)
+            .unwrap();
+        assert_eq!(eng.snapshot(&c3).unwrap().phase(), CasePhase::Closed);
+        eng.observe_check(
+            &health,
+            &text(&[("version", "2.0.0")]),
+            CheckOutcome::Passed,
+            None,
+        )
+        .unwrap();
+        assert_eq!(eng.snapshot(&c1).unwrap().phase(), CasePhase::Closed);
+        let rep = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(rep.cases()[&c1].phase(), CasePhase::Closed);
+        assert_eq!(rep.cases()[&c2].phase(), CasePhase::Closed);
+        assert_eq!(rep.cases()[&c3].phase(), CasePhase::Closed);
+    }
 }

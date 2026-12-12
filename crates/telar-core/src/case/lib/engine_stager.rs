@@ -99,6 +99,20 @@ fn validate_observed_check(
     })
 }
 
+fn is_invalid_advisory_check(
+    spec: &CasesSpec,
+    check: &CheckId,
+    args: &DataMap,
+    validators: &ValidatorRegistry,
+) -> bool {
+    spec.checks()
+        .get(check)
+        .filter(|d| d.advisory && d.kind == CheckKind::Observed)
+        .is_some_and(|decl| {
+            !validate_data_map(&decl.input_schema, args, spec.schemas(), validators).is_empty()
+        })
+}
+
 pub(super) fn check_recipients(
     (cases, validators): (&CasesSpec, &ValidatorRegistry),
     (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
@@ -117,6 +131,9 @@ pub(super) fn check_recipients(
             .get(rec.snapshot.protocol())
             .is_some_and(|proto| case_listens_for_check(proto, rec, check, args))
         {
+            if is_invalid_advisory_check(spec, check, args, validators) {
+                continue;
+            }
             validate_observed_check(spec, check, args, validators)?;
             recipients.push(id.clone());
         }
@@ -140,14 +157,7 @@ pub(super) fn invalid_advisory_recipients(
         let Some(spec) = artifacts.get(rec.snapshot.spec_version()) else {
             continue;
         };
-        let Some(decl) = spec
-            .checks()
-            .get(check)
-            .filter(|d| d.advisory && d.kind == CheckKind::Observed)
-        else {
-            continue;
-        };
-        if validate_data_map(&decl.input_schema, args, spec.schemas(), validators).is_empty() {
+        if !is_invalid_advisory_check(spec, check, args, validators) {
             continue;
         }
         if spec

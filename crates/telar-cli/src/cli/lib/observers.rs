@@ -107,6 +107,9 @@ pub(super) fn verify_open_case_observers(
         .filter(|case| case.phase() == CasePhase::Open);
     for case in open_cases {
         for item in opened.engine.case_awaited_checks(case.id()) {
+            if item.invalid_args().is_some() {
+                continue;
+            }
             let Some(observe) = item.observe() else {
                 continue;
             };
@@ -139,6 +142,9 @@ pub(super) fn moved_check_refusals(
     for mv in cases {
         let case = &mv.case;
         for item in opened.engine.moved_awaited_checks(mv, next) {
+            if item.invalid_args().is_some() {
+                continue;
+            }
             let Some(observe) = item.observe() else {
                 continue;
             };
