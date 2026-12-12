@@ -83,7 +83,7 @@ impl HostSession {
     }
 
     pub(in super::super) fn park_for_exec(&mut self) -> bool {
-        self.has_turns() || self.turns.park_where(|_| true).is_err()
+        self.has_turns() || self.turns.park_where(|_| true).is_err() || self.turns.parks_unproven()
     }
 
     pub(in super::super) const fn hold_turns(&mut self, new_turns: NewTurns) {

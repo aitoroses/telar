@@ -24,7 +24,7 @@ use telar_core::protocol::CaseId;
 use telar_core::seat::SeatId;
 use telar_core::world::ManualClock;
 use telar_powers::process::{
-    CallDeadline, GroupExit, LiveGroup, Monotonic, StdioRequest, Stopwatch,
+    CallDeadline, GroupExit, LiveGroup, Monotonic, StdioRequest, Stopwatch, is_pgid_gone,
 };
 use telar_std::host::{ActiveLease, SeatRunnerState, TurnRecord};
 use telar_store::sqlite::SqliteTrailStore;
@@ -127,17 +127,17 @@ pub(super) struct IdleAdapter {
 }
 
 impl IdleAdapter {
-    fn park(self) -> Result<(), String> {
+    fn park(self) -> Result<Option<u32>, String> {
         let pgid = self.open.group().pgid();
         if self.open.close() != Some(GroupExit::Gone) {
-            return Ok(());
+            return Ok(Some(pgid));
         }
         let mut state = self.home.read_seat_state(&self.seat)?;
         if state.active_pgid != Some(pgid) {
-            return Ok(());
+            return Ok(None);
         }
         state.active_pgid = None;
-        write_seat_state(&self.home, &self.seat, &state)
+        write_seat_state(&self.home, &self.seat, &state).map(|()| None)
     }
 }
 
@@ -197,6 +197,7 @@ pub(super) struct TurnPool {
     turns: BTreeMap<String, InFlight>,
     idle: BTreeMap<String, IdleAdapter>,
     open_failed: BTreeSet<String>,
+    unproven: BTreeMap<String, u32>,
     detached: BTreeSet<String>,
     done_tx: Sender<()>,
     done_rx: Receiver<()>,
@@ -212,6 +213,7 @@ impl Default for TurnPool {
             turns: BTreeMap::new(),
             idle: BTreeMap::new(),
             open_failed: BTreeSet::new(),
+            unproven: BTreeMap::new(),
             detached: BTreeSet::new(),
             done_tx,
             done_rx,
@@ -285,9 +287,11 @@ impl TurnPool {
     }
 
     fn take_idle(&mut self, seat: &str, profile_key: &str) -> Result<Option<OpenAdapter>, String> {
-        match self.idle.remove(seat) {
-            Some(idle) if idle.profile_key == profile_key => Ok(Some(idle.open)),
-            Some(idle) => idle.park().map(|()| None),
+        match self.idle.get(seat) {
+            Some(idle) if idle.profile_key == profile_key => {
+                Ok(self.idle.remove(seat).map(|idle| idle.open))
+            }
+            Some(_) => self.park(seat).map(|()| None),
             None => Ok(None),
         }
     }
@@ -301,7 +305,18 @@ impl TurnPool {
     }
 
     pub(super) fn park(&mut self, seat: &str) -> Result<(), String> {
-        self.idle.remove(seat).map_or(Ok(()), IdleAdapter::park)
+        let Some(idle) = self.idle.remove(seat) else {
+            return Ok(());
+        };
+        if let Some(pgid) = idle.park()? {
+            self.unproven.insert(seat.to_owned(), pgid);
+        }
+        Ok(())
+    }
+
+    pub(super) fn parks_unproven(&mut self) -> bool {
+        self.unproven.retain(|_, pgid| !is_pgid_gone(*pgid));
+        !self.unproven.is_empty()
     }
 
     pub(super) fn park_unbound(

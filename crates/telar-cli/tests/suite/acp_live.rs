@@ -32,11 +32,12 @@ def log(entry):
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
+fresh = not os.path.exists(cfg["log"])
 open(cfg["pidFile"], "w").write(str(os.getpid()))
 log({"spawn": os.getpid()})
 if cfg.get("spawnFifo"):
     open(cfg["spawnFifo"], "w").close()
-if cfg.get("zombieKeeper"):
+if fresh and cfg.get("zombieKeeper"):
     zk = cfg["zombieKeeper"]
     keeper = subprocess.Popen([sys.executable, "-c", KEEPER_PY, str(os.getpgid(0)), zk["release"], zk["reaped"]], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, process_group=0)
     keeper.stdout.readline()
@@ -52,6 +53,8 @@ for raw in sys.stdin:
     elif method in ("session/new", "session/load"):
         session = params.get("sessionId", session)
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": session, "models": {"currentModelId": "model-a"}}})
+        if method == "session/load" and cfg.get("loadFifo"):
+            open(cfg["loadFifo"], "w").close()
     elif method == "session/prompt":
         steps = cfg["prompts"]
         step = steps[min(prompts, len(steps) - 1)]
@@ -73,6 +76,15 @@ for raw in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 1000, "outputTokens": 100}}})
 if cfg.get("linger"):
     open(cfg["linger"]).read()
+"#;
+
+    const GROUP_PY: &str = r#"#!/usr/bin/env python3
+import os, sys
+try:
+    os.killpg(int(sys.argv[1]), 0)
+    print("alive")
+except ProcessLookupError:
+    print("gone")
 "#;
 
     const RESUME_PY: &str = r#"#!/usr/bin/env python3
@@ -534,20 +546,38 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
         drop(OpenOptions::new().write(true).open(&linger).unwrap());
     }
 
+    fn after_passes(w: &World, passes: usize, act: impl FnOnce()) {
+        let files = files_at(&w.xdg[2].join("telar/acme"));
+        let mut watcher = files.watch("last-pass.json").unwrap();
+        drop(watcher.add_dir_json(&files, ".", &[]));
+        let read = || fs::read_to_string(w.xdg[2].join("telar/acme/last-pass.json")).ok();
+        let mut last = read();
+        act();
+        let mut seen = 0;
+        while seen < passes {
+            watcher.recv().unwrap();
+            let now = read();
+            if now != last {
+                (seen, last) = (seen.saturating_add(1), now);
+            }
+        }
+    }
+
     #[test]
-    fn live_mode_host_all_parks_the_adapter_before_it_reexecs_a_replaced_binary() {
+    fn live_mode_host_all_reexecs_only_once_an_unproven_park_is_gone_and_reloads_the_session() {
         let probe = World::new("live-reexec-fifo");
         let fifo = |name: &str| {
             let path = probe.dir.join(name);
             mkfifo_via_power(&path);
             path
         };
-        let (spawned, reexec, linger) =
-            (fifo("spawn.fifo"), fifo("reexec.fifo"), fifo("linger.fifo"));
+        let (spawned, loaded) = (fifo("spawn.fifo"), fifo("load.fifo"));
+        let (release, reaped) = (fifo("release.fifo"), fifo("reaped.fifo"));
         let script = json!({
             "prompts": [{ "answer": "c-000001" }],
             "spawnFifo": spawned.display().to_string(),
-            "linger": linger.display().to_string(),
+            "loadFifo": loaded.display().to_string(),
+            "zombieKeeper": { "release": release.display().to_string(), "reaped": reaped.display().to_string() },
         });
         let l = live_world("live-reexec", &["note"], &script, &json!({}));
         l.w.telar().args(["resume", "acme"]).assert().code(0);
@@ -557,21 +587,33 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
         assert_eq!(fs::read(&spawned).unwrap(), b"");
         wait_for_trail(&l.w, |w| !w.payloads("work-recorded").is_empty());
         let adapter = l.adapter();
-        assert!(!is_pgid_gone(adapter));
 
+        let (group, seen) = (l.w.bin.join("group-probe"), probe.dir.join("group-at-exec"));
+        write_exec(&group, GROUP_PY);
         let next = l.w.bin.join("telar-next");
-        let probe_group = format!(
-            "#!/bin/sh\nif kill -0 -- -{adapter} 2>/dev/null; then echo alive; else echo gone; fi >{}\n",
-            reexec.display()
+        let (group, seen_at, real) = (group.display(), seen.display(), telar_bin().display());
+        write_exec(
+            &next,
+            &format!("#!/bin/sh\n{group} {adapter} >{seen_at}\nexec {real} \"$@\"\n"),
         );
-        write_exec(&next, &probe_group);
-        fs::rename(&next, &exe).unwrap();
-        assert_eq!(fs::read_to_string(&reexec).unwrap(), "gone\n");
+        after_passes(&l.w, 2, || fs::rename(&next, &exe).unwrap());
         assert!(
-            read_seat_state_json(&l.w, "s-000001")
-                .get("activePgid")
-                .is_none()
+            !seen.exists(),
+            "the host re-executed beside unproven group {adapter}"
         );
+        assert_eq!(
+            read_seat_state_json(&l.w, "s-000001")["activePgid"],
+            json!(adapter)
+        );
+
+        drop(OpenOptions::new().write(true).open(&release).unwrap());
+        assert_eq!(fs::read(&reaped).unwrap(), b"");
+        assert_eq!(fs::read(&spawned).unwrap(), b"");
+        assert_eq!(fs::read(&loaded).unwrap(), b"");
+        assert_eq!(fs::read_to_string(&seen).unwrap(), "gone\n");
+        assert!(l.loaded("sess-live"));
+        assert_eq!(l.spawns(), 2);
+        assert_ne!(l.adapter(), adapter);
     }
 
     #[test]
