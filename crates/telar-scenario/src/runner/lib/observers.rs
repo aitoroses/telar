@@ -25,7 +25,19 @@ pub(super) fn drain_world_observers(
         return Ok(Vec::new());
     }
     let mut emitted = Vec::new();
+    let mut pollable = Vec::new();
     for item in engine.awaited_checks() {
+        if let Some(reason) = item.invalid_args() {
+            if let Ok(entries) =
+                engine.observe_invalid_advisory_check(item.check(), item.args(), reason)
+            {
+                emitted.extend(entries);
+            }
+        } else {
+            pollable.push(item);
+        }
+    }
+    for item in pollable {
         let entries = observe_one(idx, &item, engine, plugins, observed_failed)?;
         emitted.extend(entries);
     }

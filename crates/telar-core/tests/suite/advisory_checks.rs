@@ -3,14 +3,14 @@ mod tests {
     use serde_json::{Value, json};
     use telar_core::case::{
         CaseMove, CasePhase, CheckOutcome, DebtSubject, Engine, EngineError, NeedStatus,
-        replay_from_store, replay_from_store_with,
+        ReplayError, replay_from_store, replay_from_store_with,
     };
     use telar_core::protocol::{
-        CaseId, CheckId, DataMap, EvaluatorId, ExactJson, InstallationSpec, ProtocolName, RoleName,
-        ValidatorRegistry,
+        CaseId, CasesHash, CheckId, DataMap, EvaluatorId, ExactJson, InstallationSpec,
+        ProtocolName, RoleName, ValidatorRegistry, parse_exact_json,
     };
     use telar_core::seat::{SeatId, SeatKey};
-    use telar_core::trail::{CheckMethod, Entry, Fact, MemoryTrailStore};
+    use telar_core::trail::{CheckMethod, Entry, Fact, MemoryTrailStore, TrailStore};
     use telar_core::world::{
         CheckEvaluator, Evaluation, EvaluatorError, ManualClock, NoEvaluators, TimestampMs,
     };
@@ -645,8 +645,89 @@ mod tests {
         assert_eq!(rep.cases()[&cid].phase(), CasePhase::Closed);
     }
 
+    fn tamper_observed_fact(
+        store: &MemoryTrailStore,
+        mutate: impl FnOnce(&mut Value),
+    ) -> MemoryTrailStore {
+        let mut tampered = MemoryTrailStore::new();
+        for art in store.read_spec_artifacts().unwrap() {
+            let hash = CasesHash::new(&art.cases_hash).unwrap();
+            tampered
+                .put_spec_artifact(
+                    &hash,
+                    &art.canonical_json,
+                    TimestampMs::new(art.stored_at_ms),
+                )
+                .unwrap();
+        }
+        let mut mutate = Some(mutate);
+        let entries: Vec<Entry> = store
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .map(|mut row| {
+                if row.kind == "check-observed"
+                    && let Some(f) = mutate.take()
+                {
+                    let mut val = row.payload.to_value();
+                    f(&mut val);
+                    row.payload = parse_exact_json(&val.to_string()).unwrap();
+                }
+                row.check().unwrap()
+            })
+            .collect();
+        for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
+            tampered.append_batch(batch).unwrap();
+        }
+        tampered
+    }
+
     #[test]
-    fn invalid_late_advisory_args_are_not_queued_for_polling() {
+    fn observed_invalid_args_method_round_trips_and_rejects_malformed_wire_shapes() {
+        let req_num = json!({"schema": {"kind": "number"}});
+        let mut eng = engine(late_verdict_mutating_spec(&req_num), Box::new(NoEvaluators));
+        let proto = ProtocolName::new("release").unwrap();
+        eng.open_case(&proto, text(&[("version", "1.0.0")]))
+            .unwrap();
+        let ci = CheckId::new("release.ci-green").unwrap();
+        let args = text(&[("version", "1.0.0")]);
+        eng.observe_invalid_advisory_check(&ci, &args, "bad type")
+            .unwrap();
+        let stored = eng
+            .store()
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.kind == "check-observed")
+            .unwrap();
+        let val = stored.payload.to_value();
+        assert_eq!(
+            val["method"],
+            json!({"kind": "observed", "invalid_args": true})
+        );
+        let parsed = stored.clone().check().unwrap();
+        assert!(matches!(
+            parsed.fact(),
+            Fact::CheckObserved {
+                method: CheckMethod::ObservedInvalidArgs,
+                ..
+            }
+        ));
+        for bad in [
+            json!({"kind": "observed"}),
+            json!({"kind": "observed", "invalid_args": false}),
+            json!({"kind": "observed", "invalid_args": true, "evaluator": "telar.std/eq/1"}),
+        ] {
+            let mut row = stored.clone();
+            let mut payload = row.payload.to_value();
+            payload["method"] = bad;
+            row.payload = parse_exact_json(&payload.to_string()).unwrap();
+            assert!(row.check().is_err());
+        }
+    }
+
+    #[test]
+    fn invalid_late_advisory_args_record_once_and_replay_cleanly() {
         let req_num = json!({"schema": {"kind": "number"}});
         let mut eng = engine(late_verdict_mutating_spec(&req_num), Box::new(NoEvaluators));
         let proto = ProtocolName::new("release").unwrap();
@@ -654,9 +735,34 @@ mod tests {
             .open_case(&proto, text(&[("version", "1.0.0")]))
             .unwrap()
             .case_id;
+        let ci = CheckId::new("release.ci-green").unwrap();
         let health = CheckId::new("release.health-ok").unwrap();
+        let awaited = eng.awaited_checks();
+        assert_eq!(awaited.len(), 2);
+        let ci_item = awaited.iter().find(|c| c.check() == &ci).unwrap();
+        assert!(ci_item.advisory());
+        assert_eq!(ci_item.args(), &text(&[("version", "1.0.0")]));
+        let reason = ci_item.invalid_args().unwrap().to_owned();
+        let recorded = eng
+            .observe_invalid_advisory_check(&ci, ci_item.args(), &reason)
+            .unwrap();
+        assert!(recorded.iter().any(|e| matches!(
+            e.fact(),
+            Fact::CheckObserved {
+                check,
+                args,
+                ok: false,
+                hint: Some(h),
+                method: CheckMethod::ObservedInvalidArgs,
+                ..
+            } if check == &ci && args == &text(&[("version", "1.0.0")]) && h.starts_with("invalid args: ")
+        )));
         assert_eq!(eng.awaited_checks().len(), 1);
         assert_eq!(eng.awaited_checks()[0].check(), &health);
+        let again = eng
+            .observe_invalid_advisory_check(&ci, &text(&[("version", "1.0.0")]), &reason)
+            .unwrap();
+        assert_eq!(again, Vec::new());
         eng.observe_check(
             &health,
             &text(&[("version", "2.0.0")]),
@@ -667,5 +773,190 @@ mod tests {
         assert_eq!(eng.snapshot(&cid).unwrap().phase(), CasePhase::Closed);
         let rep = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
         assert_eq!(rep.cases()[&cid].phase(), CasePhase::Closed);
+    }
+
+    #[test]
+    fn current_step_invalid_advisory_args_record_once_and_replay_cleanly() {
+        let schemas = json!({
+            "case-data": {"kind": "struct", "fields": {"version": {"schema": {"kind": "string", "nonEmpty": true}}}},
+            "empty": {"kind": "struct", "fields": {}},
+            "num-args": {"kind": "struct", "fields": {"version": {"schema": {"kind": "number"}}}}
+        });
+        let checks = json!({"adv.ci": {"input": "num-args", "advisory": true}});
+        let needs = [
+            json!({"kind": "answer", "roles": ["lead"], "shape": "empty"}),
+            json!({"kind": "check", "check": "adv.ci", "args": {"version": {"$field": "version"}}}),
+        ];
+        let mut eng = engine(
+            wrap_spec("current-step-invalid-advisory", &schemas, &checks, &needs),
+            Box::new(NoEvaluators),
+        );
+        let cid = eng
+            .open_case(
+                &ProtocolName::new("work").unwrap(),
+                text(&[("version", "1.0.0")]),
+            )
+            .unwrap()
+            .case_id;
+        let awaited = eng.awaited_checks();
+        assert_eq!(awaited.len(), 1);
+        let reason = awaited[0].invalid_args().unwrap().to_owned();
+        let recorded = eng
+            .observe_invalid_advisory_check(awaited[0].check(), awaited[0].args(), &reason)
+            .unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(eng.awaited_checks(), Vec::new());
+        assert_eq!(eng.snapshot(&cid).unwrap().phase(), CasePhase::Open);
+        let rep = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(rep.cases()[&cid].phase(), CasePhase::Open);
+    }
+
+    #[test]
+    fn replay_rejects_observed_invalid_args_when_ok_valid_or_non_advisory() {
+        let req_num = json!({"schema": {"kind": "number"}});
+        let mut eng = engine(late_verdict_mutating_spec(&req_num), Box::new(NoEvaluators));
+        eng.open_case(
+            &ProtocolName::new("release").unwrap(),
+            text(&[("version", "1.0.0")]),
+        )
+        .unwrap();
+        let ci = CheckId::new("release.ci-green").unwrap();
+        eng.observe_invalid_advisory_check(&ci, &text(&[("version", "1.0.0")]), "bad type")
+            .unwrap();
+        let ok_true = tamper_observed_fact(eng.store(), |v| v["ok"] = json!(true));
+        assert!(matches!(
+            replay_from_store(&ok_true, &ValidatorRegistry::new()),
+            Err(ReplayError::InvalidCheckArgs { .. })
+        ));
+        let valid_args = tamper_observed_fact(eng.store(), |v| v["args"] = json!({"version": 1}));
+        assert!(matches!(
+            replay_from_store(&valid_args, &ValidatorRegistry::new()),
+            Err(ReplayError::InvalidCheckMethod { .. })
+        ));
+        let non_advisory = tamper_observed_fact(eng.store(), |v| {
+            v["check"] = json!("release.health-ok");
+            v["args"] = json!({"version": 1});
+        });
+        assert!(matches!(
+            replay_from_store(&non_advisory, &ValidatorRegistry::new()),
+            Err(ReplayError::InvalidCheckArgs { .. })
+        ));
+    }
+
+    #[test]
+    fn replay_rejects_observed_invalid_args_on_computed_check() {
+        let schemas = json!({
+            "case-data": {"kind": "struct", "fields": {"version": {"schema": {"kind": "string", "nonEmpty": true}}}},
+            "num-args": {"kind": "struct", "fields": {"version": {"schema": {"kind": "number"}}}}
+        });
+        let checks = json!({
+            "adv.cmp": {"input": "num-args", "evaluator": "telar.std/eq/1", "advisory": true}
+        });
+        let needs = [
+            json!({"kind": "check", "check": "adv.cmp", "args": {"version": {"$field": "version"}}}),
+        ];
+        let mut eng = engine(
+            wrap_spec("computed-mismatch", &schemas, &checks, &needs),
+            Box::new(EqEval),
+        );
+        eng.open_case(
+            &ProtocolName::new("work").unwrap(),
+            text(&[("version", "1.0.0")]),
+        )
+        .unwrap();
+        let forged = tamper_observed_fact(eng.store(), |v| {
+            v["method"] = json!({"kind": "observed", "invalid_args": true});
+        });
+        assert!(matches!(
+            replay_from_store_with(&forged, &ValidatorRegistry::new(), &mut EqEval),
+            Err(ReplayError::InvalidCheckMethod { .. })
+        ));
+    }
+
+    fn gating_ci_string_spec() -> InstallationSpec {
+        let req = json!({"schema": {"kind": "string", "nonEmpty": true}});
+        let spec_json = json!({
+            "format": "telar.spec/1",
+            "name": "late-advisory-mutate",
+            "schemas": {
+                "release-data": {"kind": "struct", "fields": {"version": req}},
+                "ci-input": {"kind": "struct", "fields": {"version": req}}
+            },
+            "classes": {},
+            "roles": {"owner": {"view": "all"}},
+            "checks": {"release.ci-green": {"input": "ci-input"}},
+            "actions": {},
+            "messages": {},
+            "root": "release",
+            "protocols": {
+                "release": {
+                    "states": ["boarded", "released"],
+                    "start": "boarded",
+                    "final": ["released"],
+                    "data": "release-data",
+                    "children": [],
+                    "steps": [{
+                        "name": "verify-ci",
+                        "from": "boarded",
+                        "to": "released",
+                        "needs": [{"kind": "check", "check": "release.ci-green", "args": {"version": {"$field": "version"}}}],
+                        "then": []
+                    }]
+                }
+            },
+            "roster": {"seating": {}, "bindings": {"owner": {"by": "all"}}, "caps": {}, "grants": {}}
+        });
+        InstallationSpec::from_json(&spec_json.to_string()).unwrap()
+    }
+
+    #[test]
+    fn mixed_pinned_specs_invalid_advisory_never_blocks_valid_gating_peer() {
+        let req_num = json!({"schema": {"kind": "number"}});
+        let mut eng = engine(late_verdict_mutating_spec(&req_num), Box::new(NoEvaluators));
+        let proto = ProtocolName::new("release").unwrap();
+        let ci = CheckId::new("release.ci-green").unwrap();
+        let health = CheckId::new("release.health-ok").unwrap();
+        let v1_args = text(&[("version", "1.0.0")]);
+        let c1 = eng.open_case(&proto, v1_args.clone()).unwrap().case_id;
+        eng.adopt_spec(gating_ci_string_spec(), None).unwrap();
+        let c2 = eng.open_case(&proto, v1_args.clone()).unwrap().case_id;
+        let ci_awaited: Vec<_> = eng
+            .awaited_checks()
+            .into_iter()
+            .filter(|a| a.check() == &ci)
+            .collect();
+        assert_eq!(ci_awaited.len(), 2);
+        assert!(
+            ci_awaited
+                .iter()
+                .any(|a| a.advisory() && a.invalid_args().is_some())
+        );
+        assert!(
+            ci_awaited
+                .iter()
+                .any(|a| !a.advisory() && a.invalid_args().is_none())
+        );
+        eng.observe_check(&ci, &v1_args, CheckOutcome::Passed, None)
+            .unwrap();
+        assert_eq!(eng.snapshot(&c2).unwrap().phase(), CasePhase::Closed);
+        assert_eq!(eng.snapshot(&c1).unwrap().phase(), CasePhase::Open);
+        eng.observe_invalid_advisory_check(&ci, &v1_args, "expected number")
+            .unwrap();
+        let c3 = eng.open_case(&proto, v1_args.clone()).unwrap().case_id;
+        eng.observe_check(&ci, &v1_args, CheckOutcome::Passed, None)
+            .unwrap();
+        assert_eq!(eng.snapshot(&c3).unwrap().phase(), CasePhase::Closed);
+        eng.observe_check(
+            &health,
+            &text(&[("version", "2.0.0")]),
+            CheckOutcome::Passed,
+            None,
+        )
+        .unwrap();
+        assert_eq!(eng.snapshot(&c1).unwrap().phase(), CasePhase::Closed);
+        let rep = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        assert_eq!(rep.cases()[&c1].phase(), CasePhase::Closed);
+        assert_eq!(rep.cases()[&c2].phase(), CasePhase::Closed);
+        assert_eq!(rep.cases()[&c3].phase(), CasePhase::Closed);
     }
 }

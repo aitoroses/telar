@@ -69,7 +69,7 @@ Each row in `facts` uses one of the `Fact::KINDS` values below.
 | `case-data-recorded` | case | `case_id`, `field`, `mode` (`set` or `append`), `value` |
 | `bound-limit-reached` | case | `case_id`, `bound` (`inline` or `shared`), `step`, `limit`, `owner_role` |
 | `bound-resolved` | case | `case_id`, `bound`, `step`, `resolution` (`hold` or `abort`), `note` |
-| `check-observed` | case | `case_id`, `check`, `args`, `ok`. Optional: `hint`, `evidence` (`{ refs?, status?, durationMs?, readings? }`), `method` (`{ kind: "computed", evaluator, invalid_args? }`) |
+| `check-observed` | case | `case_id`, `check`, `args`, `ok`. Optional: `hint`, `evidence` (`{ refs?, status?, durationMs?, readings? }`), `method` (`{ kind: "computed", evaluator, invalid_args? }` or `{ kind: "observed", invalid_args: true }`) |
 | `step-taken` | case | `case_id`, `step`, `from`, `to`, `visit` |
 | `case-closed` | case | `case_id`, `state` |
 | `case-cancelled` | case | `case_id`, `reason` |

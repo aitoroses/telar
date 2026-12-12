@@ -304,18 +304,30 @@
         "hint": {"type": "string"},
         "evidence": {"$ref": "#/$defs/evidence"},
         "method": {
-          "description": "Present when an evaluator computed the check. Absent means the host observed it.",
-          "type": "object", "additionalProperties": false,
-          "required": ["kind", "evaluator"],
-          "properties": {
-            "kind": {"const": "computed"},
-            "evaluator": {"oneOf": [
-              {"type": "string", "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)*/[a-z][a-z0-9-]*/[1-9][0-9]*$"},
-              {"type": "string", "pattern": "^[a-z][a-z0-9-]*/evaluator/[a-z][a-z0-9-]*/[1-9][0-9]*$"},
-              {"type": "string", "pattern": "^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$"}
-            ]},
-            "invalid_args": {"const": true}
-          }
+          "description": "Present when an evaluator computed the check, or when an observed advisory check failed input validation. Absent means the host observed it.",
+          "oneOf": [
+            {
+              "type": "object", "additionalProperties": false,
+              "required": ["kind", "evaluator"],
+              "properties": {
+                "kind": {"const": "computed"},
+                "evaluator": {"oneOf": [
+                  {"type": "string", "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)*/[a-z][a-z0-9-]*/[1-9][0-9]*$"},
+                  {"type": "string", "pattern": "^[a-z][a-z0-9-]*/evaluator/[a-z][a-z0-9-]*/[1-9][0-9]*$"},
+                  {"type": "string", "pattern": "^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$"}
+                ]},
+                "invalid_args": {"const": true}
+              }
+            },
+            {
+              "type": "object", "additionalProperties": false,
+              "required": ["kind", "invalid_args"],
+              "properties": {
+                "kind": {"const": "observed"},
+                "invalid_args": {"const": true}
+              }
+            }
+          ]
         }
       }
     },

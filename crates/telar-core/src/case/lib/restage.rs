@@ -8,7 +8,8 @@ use super::engine_commit::{AnswerFacts, stage_answer_step, stage_direct_message}
 use super::engine_errors::EngineError;
 use super::engine_ops::{admitted_step, parse_bound_resolution, stage_bound_answer};
 use super::engine_stager::{
-    HookGate, StagedBatch, Stager, StagerEval, WorldCheck, check_recipients, opened_fact,
+    HookGate, StagedBatch, Stager, StagerEval, WorldCheck, check_recipients,
+    invalid_advisory_recipients, opened_fact,
 };
 use super::moves::{CaseMove, stage_move};
 use super::needs::{is_waiter_advance_fact, open_slot_waiters};
@@ -205,7 +206,7 @@ fn world_check(fact: &Fact) -> Option<WorldCheck<'_>> {
         ok,
         hint,
         evidence,
-        method: CheckMethod::Observed,
+        method: method @ (CheckMethod::Observed | CheckMethod::ObservedInvalidArgs),
         ..
     } = fact
     else {
@@ -217,6 +218,7 @@ fn world_check(fact: &Fact) -> Option<WorldCheck<'_>> {
         ok: *ok,
         hint: hint.as_deref(),
         evidence: evidence.as_ref(),
+        method: method.clone(),
     })
 }
 
@@ -461,7 +463,19 @@ fn stage_input(
         Input::World(observed) => {
             let seams = (writer.cases, writer.validators);
             let world = (writer.artifacts, before.table);
-            let recipients = check_recipients(seams, world, (observed.check, observed.args))?;
+            let recipients = match observed.method {
+                CheckMethod::Observed => {
+                    check_recipients(seams, world, (observed.check, observed.args))?
+                }
+                CheckMethod::ObservedInvalidArgs => invalid_advisory_recipients(
+                    writer.validators,
+                    world,
+                    (observed.check, observed.args),
+                ),
+                CheckMethod::Computed { .. } | CheckMethod::ComputedInvalidArgs { .. } => {
+                    Vec::new()
+                }
+            };
             writer.stage_world_check(staged, recipients, &observed)
         }
         Input::Read(fact) => stage_record_read(writer, staged, fact),

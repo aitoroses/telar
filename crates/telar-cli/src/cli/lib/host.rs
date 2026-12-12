@@ -601,12 +601,14 @@ fn advance_live_clock(
 }
 
 type PendingObservation = (AwaitedCheck, bool, Option<Evidence>);
+type PendingInvalidAdvisory = (AwaitedCheck, String);
 
 #[derive(Default)]
 struct ObservedCheckState {
     unobservable: BTreeMap<String, Unobservable>,
     waiting: BTreeMap<String, WaitingCheck>,
     errors: BTreeMap<String, ErrorRecord>,
+    invalid_advisory: Vec<PendingInvalidAdvisory>,
     observed: Vec<PendingObservation>,
 }
 
@@ -678,14 +680,24 @@ fn observe_awaited_checks(
         world: None,
     };
     for item in awaited {
+        if let Some(reason) = item.invalid_args().map(ToOwned::to_owned) {
+            state.invalid_advisory.push((item, reason));
+            continue;
+        }
         let key = awaited_check_key(&item);
         match observers.observe(&item) {
             Ok(answer) => state.record_answer((item, key, now), answer, &prev_unobs, &prev_wait),
             Err(rec) => state.record_error((&item, key), rec, &prev_errors, err),
         }
     }
-    if (had_awaited && state.observed.is_empty() && !loaded.fingerprint_matches())
-        || !write_observed_batch(opened, loaded, state.observed, err)?
+    let no_writes = state.invalid_advisory.is_empty() && state.observed.is_empty();
+    if (had_awaited && no_writes && !loaded.fingerprint_matches())
+        || !write_observed_batch(
+            opened,
+            loaded,
+            (state.invalid_advisory, state.observed),
+            err,
+        )?
     {
         return Ok(None);
     }
@@ -701,16 +713,30 @@ fn observe_awaited_checks(
 fn write_observed_batch(
     opened: &mut OpenedTrail,
     loaded: &LoadedHost,
-    observed: Vec<PendingObservation>,
+    (invalid_advisory, observed): (Vec<PendingInvalidAdvisory>, Vec<PendingObservation>),
     err: &mut impl Write,
 ) -> Result<bool, String> {
-    if observed.is_empty() {
+    if invalid_advisory.is_empty() && observed.is_empty() {
         return Ok(true);
     }
     opened.ensure_write(slice::from_ref(loaded.config.spec.cases()))?;
     if !loaded.fingerprint_matches() {
         opened.commit_if_writing()?;
         return Ok(false);
+    }
+    for (item, reason) in invalid_advisory {
+        if let Err(e) =
+            opened
+                .engine
+                .observe_invalid_advisory_check(item.check(), item.args(), &reason)
+        {
+            drop(writeln!(
+                err,
+                "advisory check {} skipped: {}",
+                item.check(),
+                engine_err(&e)
+            ));
+        }
     }
     for (item, ok, evidence) in observed {
         let outcome = if ok {

@@ -9,13 +9,14 @@ use super::needs::{PeerEval, case_slot_sort_key};
 use super::reducer::has_open_children;
 use super::rule_version::{Marker, RuleVersion};
 use super::table_apply::{
-    apply_entry_to_table, case_listens_for_check, validate_check_observation,
-    verify_table_batch_complete,
+    apply_entry_to_table, case_awaits_invalid_advisory, case_listens_for_check,
+    validate_check_observation, verify_table_batch_complete,
 };
 use super::{CasePhase, CaseTable, CheckArgProblem, ReadScope};
 use crate::protocol::{
     CaseId, CasesHash, CasesSpec, CheckId, CheckKind, DataMap, FactId, JsonInteger, NamespacedName,
     NonEmptyString, ProtocolName, ProtocolSpec, RoleName, StateName, ValidatorRegistry,
+    validate_data_map,
 };
 use crate::seat::{Principal, SeatKey};
 use crate::trail::{
@@ -70,6 +71,7 @@ pub(super) struct WorldCheck<'a> {
     pub(super) ok: bool,
     pub(super) hint: Option<&'a str>,
     pub(super) evidence: Option<&'a Evidence>,
+    pub(super) method: CheckMethod,
 }
 
 fn validate_observed_check(
@@ -97,6 +99,20 @@ fn validate_observed_check(
     })
 }
 
+fn is_invalid_advisory_check(
+    spec: &CasesSpec,
+    check: &CheckId,
+    args: &DataMap,
+    validators: &ValidatorRegistry,
+) -> bool {
+    spec.checks()
+        .get(check)
+        .filter(|d| d.advisory && d.kind == CheckKind::Observed)
+        .is_some_and(|decl| {
+            !validate_data_map(&decl.input_schema, args, spec.schemas(), validators).is_empty()
+        })
+}
+
 pub(super) fn check_recipients(
     (cases, validators): (&CasesSpec, &ValidatorRegistry),
     (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
@@ -115,6 +131,9 @@ pub(super) fn check_recipients(
             .get(rec.snapshot.protocol())
             .is_some_and(|proto| case_listens_for_check(proto, rec, check, args))
         {
+            if is_invalid_advisory_check(spec, check, args, validators) {
+                continue;
+            }
             validate_observed_check(spec, check, args, validators)?;
             recipients.push(id.clone());
         }
@@ -123,6 +142,33 @@ pub(super) fn check_recipients(
         validate_observed_check(cases, check, args, validators)?;
     }
     Ok(recipients)
+}
+
+pub(super) fn invalid_advisory_recipients(
+    validators: &ValidatorRegistry,
+    (artifacts, table): (&BTreeMap<CasesHash, CasesSpec>, &CaseTable),
+    (check, args): (&CheckId, &DataMap),
+) -> Vec<CaseId> {
+    let mut recipients = Vec::new();
+    for (id, rec) in &table.cases {
+        if rec.snapshot.phase() != CasePhase::Open {
+            continue;
+        }
+        let Some(spec) = artifacts.get(rec.snapshot.spec_version()) else {
+            continue;
+        };
+        if !is_invalid_advisory_check(spec, check, args, validators) {
+            continue;
+        }
+        if spec
+            .protocols()
+            .get(rec.snapshot.protocol())
+            .is_some_and(|proto| case_awaits_invalid_advisory(proto, rec, check, args))
+        {
+            recipients.push(id.clone());
+        }
+    }
+    recipients
 }
 
 pub(super) enum StagerEval<'a> {
@@ -461,7 +507,7 @@ impl<'a> Stager<'a> {
                 ok: observed.ok,
                 hint: observed.hint.map(ToOwned::to_owned),
                 evidence: observed.evidence.cloned(),
-                method: CheckMethod::Observed,
+                method: observed.method.clone(),
             };
             self.stage(staged, "world-event:check", fact)
         })

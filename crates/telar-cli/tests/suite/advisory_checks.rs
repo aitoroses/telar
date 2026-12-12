@@ -133,6 +133,18 @@ export const { declare, call } = acme;
             rows.join("\n")
         }
 
+        fn check_observed_payloads(&self, check: &str) -> Vec<Value> {
+            let conn = Connection::open(self.xdg[1].join("telar/acme/trail.sqlite")).unwrap();
+            let mut stmt = conn
+                .prepare("SELECT payload FROM facts WHERE kind = 'check-observed'")
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(|r| serde_json::from_str::<Value>(&r.unwrap()).unwrap())
+                .filter(|v| v["check"] == check)
+                .collect()
+        }
+
         fn set_check_script(&self, body: &str) {
             write_exec(&self.check_script, body);
         }
@@ -530,7 +542,7 @@ export function call(frame) {
         run_cli_scenario("advisory-late-mutated-cli", LATE_MUTATED_MODULE);
     }
 
-    fn build_invalid_late_host_inst(check_script: &Path) -> String {
+    fn build_invalid_late_host_inst(ci_script: &Path, health_script: &Path) -> String {
         format!(
             concat!(
                 "import {{ check, contract, defineInstallation, fields, installation, protocol, role, set, step, t }} from \"telar/spec\";\n",
@@ -538,9 +550,10 @@ export function call(frame) {
                 "const owner = role(\"owner\", {{ view: \"all\" }});\n",
                 "const ciIn = contract(\"ci-input\", {{ version: t.number() }});\n",
                 "const healthIn = contract(\"health-input\", {{ version: t.string({{ nonEmpty: true }}) }});\n",
-                "const obs = {{ observer: \"telar.std/observe/command/1\", params: {{ executable: \"{chk}\", args: [] }} }};\n",
-                "const ci = check(\"release.ci-green\", {{ input: ciIn, advisory: true, observe: obs }});\n",
-                "const health = check(\"release.health-ok\", {{ input: healthIn, observe: obs }});\n",
+                "const ciObs = {{ observer: \"telar.std/observe/command/1\", params: {{ executable: \"{ci}\", args: [] }} }};\n",
+                "const healthObs = {{ observer: \"telar.std/observe/command/1\", params: {{ executable: \"{health}\", args: [] }} }};\n",
+                "const ci = check(\"release.ci-green\", {{ input: ciIn, advisory: true, observe: ciObs }});\n",
+                "const health = check(\"release.health-ok\", {{ input: healthIn, observe: healthObs }});\n",
                 "const data = fields({{ version: t.string({{ nonEmpty: true }}) }});\n",
                 "const rel = protocol(\"release\", {{ data, states: [\"boarded\", \"verified\", \"released\"], start: \"boarded\", final: [\"released\"], steps: [\n",
                 "  step(\"verify-ci\", {{ from: \"boarded\", to: \"verified\", needs: [ci({{ version: data.version as never }})], then: [set(data.version, \"2.0.0\")] }}),\n",
@@ -548,20 +561,27 @@ export function call(frame) {
                 "] }});\n",
                 "export const acme = defineInstallation({{ name: \"acme\", observers: [commandObserver], capabilities: [\"process\"],\n",
                 "  spec: ({{ name }}: {{ readonly name: string }}) => installation({{ name, roles: [owner], classes: [], root: rel, protocols: [rel],\n",
-                "    roster: {{ seating: {{}}, bindings: {{ owner: {{ by: \"all\" }} }}, caps: {{}}, grants: {{ \"telar.std\": {{ process: [{{ executable: \"{chk}\", args: [] }}] }} }} }} }}) }});\n",
+                "    roster: {{ seating: {{}}, bindings: {{ owner: {{ by: \"all\" }} }}, caps: {{}}, grants: {{ \"telar.std\": {{ process: [{{ executable: \"{ci}\", args: [] }}, {{ executable: \"{health}\", args: [] }}] }} }} }} }}) }});\n",
                 "export const {{ declare, call }} = acme;\n",
             ),
-            chk = check_script.display(),
+            ci = ci_script.display(),
+            health = health_script.display(),
         )
     }
 
     #[test]
     fn invalid_late_advisory_args_never_abort_host_pass_and_allow_gating_release() {
         let w = HostWorld::new("advisory-invalid-late-host");
+        let ci_script = w.root.join("ci-check.sh");
+        let ci_called = w.root.join("ci-called");
+        write_exec(
+            &ci_script,
+            &format!("#!/bin/sh\ntouch {}\nexit 1\n", ci_called.display()),
+        );
         w.set_check_script("#!/bin/sh\ncat >/dev/null\nprintf '{\"ok\":null}'\n");
         fs::write(
             w.dir.join("installation.ts"),
-            build_invalid_late_host_inst(&w.check_script),
+            build_invalid_late_host_inst(&ci_script, &w.check_script),
         )
         .unwrap();
         w.telar()
@@ -585,8 +605,289 @@ export function call(frame) {
         w.host_once();
         assert_eq!(w.case_json("c-000001")["state"], "released");
         assert_eq!(w.case_json("c-000001")["nextSteps"], json!([]));
+        assert!(!ci_called.exists());
+        let ci_facts = w.check_observed_payloads("release.ci-green");
+        assert_eq!(ci_facts.len(), 1);
+        assert_eq!(ci_facts[0]["args"], json!({"version": "1.0.0"}));
+        assert_eq!(ci_facts[0]["ok"], json!(false));
+        assert_eq!(
+            ci_facts[0]["method"],
+            json!({"kind": "observed", "invalid_args": true})
+        );
         assert!(w.trail_payloads().contains("release.health-ok"));
-        assert!(!w.trail_payloads().contains("release.ci-green"));
+        assert!(
+            w.case_text("c-000001", &["--story"])
+                .contains("release.ci-green failed (advisory)")
+        );
+        assert_eq!(w.status_json()["stuck"], json!([]));
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn invalid_late_advisory_args_recorded_before_same_pass_gating_close() {
+        let w = HostWorld::new("advisory-invalid-late-same-pass");
+        let ci_script = w.root.join("ci-check.sh");
+        let ci_called = w.root.join("ci-called");
+        write_exec(
+            &ci_script,
+            &format!("#!/bin/sh\ntouch {}\nexit 1\n", ci_called.display()),
+        );
+        w.set_check_script("#!/bin/sh\ncat >/dev/null\nprintf '{\"ok\":true}'\n");
+        fs::write(
+            w.dir.join("installation.ts"),
+            build_invalid_late_host_inst(&ci_script, &w.check_script),
+        )
+        .unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        fs::write(
+            w.dir.join("telar.config.ts"),
+            concat!(
+                "import { acme } from \"./installation.ts\";\n",
+                "export default acme.config({\n",
+                "  name: \"acme\",\n",
+                "  initialCases: [{ kind: \"open\", protocol: \"release\", data: { version: \"1.0.0\" } }],\n",
+                "} as never);\n",
+            ),
+        )
+        .unwrap();
+        w.host_once();
+        w.host_once();
+        assert_eq!(w.case_json("c-000001")["state"], "released");
+        assert!(!ci_called.exists());
+        let ci_facts = w.check_observed_payloads("release.ci-green");
+        assert_eq!(ci_facts.len(), 1);
+        assert_eq!(ci_facts[0]["args"], json!({"version": "1.0.0"}));
+        assert_eq!(
+            ci_facts[0]["method"],
+            json!({"kind": "observed", "invalid_args": true})
+        );
+        assert!(
+            w.case_text("c-000001", &["--story"])
+                .contains("release.ci-green failed (advisory)")
+        );
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    fn build_adoption_invalid_adv_inst(
+        ci_script: &Path,
+        health_script: &Path,
+        mode: CheckMode,
+    ) -> String {
+        let (states, steps) = match mode {
+            CheckMode::Advisory => (
+                "[\"boarded\", \"verified\", \"staged\", \"released\"]",
+                concat!(
+                    "  step(\"enter\", { from: \"boarded\", to: \"verified\", needs: [answer(owner, empty)] }),\n",
+                    "  step(\"verify-ci\", { from: \"verified\", to: \"staged\", needs: [ci({ version: data.version as never })], then: [set(data.label, \"v2\")] }),\n",
+                    "  step(\"verify-health\", { from: \"staged\", to: \"released\", needs: [health({ label: data.label })] }),",
+                ),
+            ),
+            CheckMode::Gating => (
+                "[\"boarded\", \"verified\", \"released\"]",
+                concat!(
+                    "  step(\"enter\", { from: \"boarded\", to: \"verified\", needs: [answer(owner, empty)] }),\n",
+                    "  step(\"verify-health\", { from: \"verified\", to: \"released\", needs: [health({ label: data.label })] }),",
+                ),
+            ),
+        };
+        format!(
+            concat!(
+                "import {{ answer, check, contract, defineInstallation, defineObserver, fields, installation, protocol, role, set, step, t, type StandardSchema }} from \"telar/spec\";\n",
+                "import {{ commandObserver }} from \"telar/std\";\n",
+                "const owner = role(\"owner\", {{ view: \"all\" }});\n",
+                "const empty = contract(\"empty\", {{}});\n",
+                "const ciIn = contract(\"ci-input\", {{ version: t.string({{ nonEmpty: true }}) }});\n",
+                "const healthIn = contract(\"health-input\", {{ label: t.string({{ nonEmpty: true }}) }});\n",
+                "const strParams: StandardSchema<{{ readonly tag: string }}> = {{ \"~standard\": {{ version: 1, vendor: \"acme\", validate: (raw) => {{\n",
+                "  const tag = typeof raw === \"object\" && raw !== null ? Reflect.get(raw, \"tag\") : undefined;\n",
+                "  return typeof tag === \"string\" ? {{ value: {{ tag }} }} : {{ issues: [{{ path: [\"tag\"], message: \"tag must be a string\" }}] }};\n",
+                "}} }} }};\n",
+                "const strictObs = defineObserver({{ id: \"acme/observe/strict/1\", params: strParams,\n",
+                "  observe: (_req, p) => {{ p.process({{ executable: \"{ci}\", args: [] }}); return {{ ok: false }}; }} }});\n",
+                "const ci = check(\"release.ci-green\", {{ input: ciIn, advisory: true, observe: {{ observer: strictObs.id, params: {{ tag: {{ $check: \"version\" }} }} }} }});\n",
+                "const health = check(\"release.health-ok\", {{ input: healthIn, observe: {{ observer: \"telar.std/observe/command/1\", params: {{ executable: \"{health}\", args: [] }} }} }});\n",
+                "const data = fields({{ version: t.number(), label: t.string({{ nonEmpty: true }}) }});\n",
+                "const rel = protocol(\"release\", {{ data, states: {states}, start: \"boarded\", final: [\"released\"], steps: [\n",
+                "{steps}\n",
+                "] }});\n",
+                "export const acme = defineInstallation({{ name: \"acme\", observers: [strictObs, commandObserver], capabilities: [\"process\"],\n",
+                "  spec: ({{ name }}: {{ readonly name: string }}) => installation({{ name, roles: [owner], classes: [], root: rel, protocols: [rel],\n",
+                "    roster: {{ seating: {{}}, bindings: {{ owner: {{ by: \"all\" }} }}, caps: {{}}, grants: {{ acme: {{ process: [{{ executable: \"{ci}\", args: [] }}] }}, \"telar.std\": {{ process: [{{ executable: \"{health}\", args: [] }}] }} }} }} }}) }});\n",
+                "export const {{ declare, call }} = acme;\n",
+            ),
+            ci = ci_script.display(),
+            health = health_script.display(),
+            states = states,
+            steps = steps,
+        )
+    }
+
+    #[test]
+    fn host_adoption_with_pending_invalid_advisory_and_check_arg_observer_param_succeeds() {
+        let w = HostWorld::new("advisory-adopt-pending-invalid");
+        let (ci_script, ci_called) = (w.root.join("ci-check.sh"), w.root.join("ci-called"));
+        write_exec(
+            &ci_script,
+            &format!("#!/bin/sh\ntouch {}\nexit 1\n", ci_called.display()),
+        );
+        w.set_check_script("#!/bin/sh\ncat >/dev/null\nprintf '{\"ok\":true}'\n");
+        init_manual_owner_world(
+            &w,
+            build_adoption_invalid_adv_inst(&ci_script, &w.check_script, CheckMode::Advisory),
+            "{ kind: \"open\", protocol: \"release\", data: { version: 1, label: \"v1\" } }",
+        );
+        w.host_once();
+        answer_case(&w, "s-000001", "c-000001").code(0);
+        assert_eq!(w.case_json("c-000001")["state"], "staged");
+        fs::write(
+            w.dir.join("installation.ts"),
+            build_adoption_invalid_adv_inst(&ci_script, &w.check_script, CheckMode::Gating),
+        )
+        .unwrap();
+        w.telar()
+            .env("XDG_DATA_HOME", w.root.join("lock-only-data"))
+            .arg("update")
+            .assert()
+            .code(0);
+        w.telar().arg("check").assert().code(0);
+        w.host_once();
+        assert_eq!(w.case_json("c-000001")["state"], "released");
+        assert!(!ci_called.exists());
+        let ci_facts = w.check_observed_payloads("release.ci-green");
+        assert_eq!(ci_facts.len(), 1);
+        assert_eq!(ci_facts[0]["args"], json!({"version": 1}));
+        assert_eq!(
+            ci_facts[0]["method"],
+            json!({"kind": "observed", "invalid_args": true})
+        );
+        assert_eq!(w.status_json()["stuck"], json!([]));
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    fn init_manual_owner_world(w: &HostWorld, inst_src: String, initial_case: &str) {
+        fs::write(w.dir.join("installation.ts"), inst_src).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        fs::write(
+            w.dir.join("telar.config.ts"),
+            format!(
+                concat!(
+                    "import {{ acme }} from \"./installation.ts\";\n",
+                    "export default acme.config({{\n",
+                    "  name: \"acme\",\n",
+                    "  seating: {{ roles: {{ owner: {{ manual: true }} }} }},\n",
+                    "  initialCases: [{initial}],\n",
+                    "}} as never);\n",
+                ),
+                initial = initial_case,
+            ),
+        )
+        .unwrap();
+    }
+
+    fn build_mixed_pinned_inst(ci_script: &Path, health_script: &Path, mode: CheckMode) -> String {
+        let (ci_decl, rel_states, rel_steps) = match mode {
+            CheckMode::Gating => (
+                format!(
+                    "const ciIn = contract(\"ci-input\", {{ version: t.string({{ nonEmpty: true }}) }});\nconst ci = check(\"release.ci-green\", {{ input: ciIn, observe: {{ observer: \"telar.std/observe/command/1\", params: {{ executable: \"{}\", args: [] }} }} }});",
+                    ci_script.display()
+                ),
+                "[\"boarded\", \"released\"]",
+                "step(\"verify-ci\", { from: \"boarded\", to: \"released\", needs: [ci({ version: data.version })] })",
+            ),
+            CheckMode::Advisory => (
+                format!(
+                    "const ciIn = contract(\"ci-input\", {{ version: t.number() }});\nconst ci = check(\"release.ci-green\", {{ input: ciIn, advisory: true, observe: {{ observer: \"telar.std/observe/command/1\", params: {{ executable: \"{}\", args: [] }} }} }});",
+                    ci_script.display()
+                ),
+                "[\"boarded\", \"verified\", \"released\"]",
+                "step(\"verify-ci\", { from: \"boarded\", to: \"verified\", needs: [ci({ version: data.version as never })], then: [set(data.version, \"2.0.0\")] }),\n  step(\"verify-health\", { from: \"verified\", to: \"released\", needs: [health({ version: data.version })] })",
+            ),
+        };
+        format!(
+            concat!(
+                "import {{ answer, check, contract, defineInstallation, fields, installation, openChild, protocol, role, set, step, t }} from \"telar/spec\";\n",
+                "import {{ commandObserver }} from \"telar/std\";\n",
+                "const owner = role(\"owner\", {{ view: \"all\" }});\n",
+                "const empty = contract(\"empty\", {{}});\n",
+                "{ci_decl}\n",
+                "const healthIn = contract(\"health-input\", {{ version: t.string({{ nonEmpty: true }}) }});\n",
+                "const health = check(\"release.health-ok\", {{ input: healthIn, observe: {{ observer: \"telar.std/observe/command/1\", params: {{ executable: \"{health}\", args: [] }} }} }});\n",
+                "const data = fields({{ version: t.string({{ nonEmpty: true }}) }});\n",
+                "const rel = protocol(\"release\", {{ data, states: {rel_states}, start: \"boarded\", final: [\"released\"], steps: [\n",
+                "  {rel_steps},\n",
+                "] }});\n",
+                "const batch = protocol(\"batch\", {{ data: fields({{}}), states: [\"open\", \"second\", \"third\", \"done\"], start: \"open\", final: [\"done\"], children: [rel], steps: [\n",
+                "  step(\"spawn1\", {{ from: \"open\", to: \"second\", needs: [answer(owner, empty)], then: [openChild(rel, {{ for: owner, data: {{ version: \"1.0.0\" }} }})] }}),\n",
+                "  step(\"spawn2\", {{ from: \"second\", to: \"third\", needs: [answer(owner, empty)], then: [openChild(rel, {{ for: owner, data: {{ version: \"1.0.0\" }} }})] }}),\n",
+                "  step(\"finish\", {{ from: \"third\", to: \"done\", needs: [answer(owner, empty)] }}),\n",
+                "] }});\n",
+                "export const acme = defineInstallation({{ name: \"acme\", observers: [commandObserver], capabilities: [\"process\"],\n",
+                "  spec: ({{ name }}: {{ readonly name: string }}) => installation({{ name, roles: [owner], classes: [], root: batch, protocols: [batch, rel],\n",
+                "    roster: {{ seating: {{}}, bindings: {{ owner: {{ by: \"all\" }} }}, caps: {{}}, grants: {{ \"telar.std\": {{ process: [{{ executable: \"{ci}\", args: [] }}, {{ executable: \"{health}\", args: [] }}] }} }} }} }}) }});\n",
+                "export const {{ declare, call }} = acme;\n",
+            ),
+            ci_decl = ci_decl,
+            rel_states = rel_states,
+            rel_steps = rel_steps,
+            ci = ci_script.display(),
+            health = health_script.display(),
+        )
+    }
+
+    #[test]
+    fn mixed_pinned_specs_host_pass_records_invalid_advisory_and_valid_gating_peer() {
+        let w = HostWorld::new("advisory-mixed-pinned-host");
+        let (v1_ci, v1_called, v2_ci) = (
+            w.root.join("v1-ci.sh"),
+            w.root.join("v1-ci-called"),
+            w.root.join("v2-ci.sh"),
+        );
+        write_exec(
+            &v1_ci,
+            &format!("#!/bin/sh\ntouch {}\nexit 1\n", v1_called.display()),
+        );
+        write_exec(
+            &v2_ci,
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"ok\":true}'\n",
+        );
+        w.set_check_script("#!/bin/sh\ncat >/dev/null\nprintf '{\"ok\":null}'\n");
+        init_manual_owner_world(
+            &w,
+            build_mixed_pinned_inst(&v1_ci, &w.check_script, CheckMode::Advisory),
+            "{ kind: \"open\", protocol: \"batch\", data: {} }",
+        );
+        w.host_once();
+        answer_case(&w, "s-000001", "c-000001").code(0);
+        w.host_once();
+        assert_eq!(w.case_json("c-000002")["state"], "verified");
+        fs::write(
+            w.dir.join("installation.ts"),
+            build_mixed_pinned_inst(&v2_ci, &w.check_script, CheckMode::Gating),
+        )
+        .unwrap();
+        w.telar().arg("update").assert().code(0);
+        w.host_once();
+        answer_case(&w, "s-000001", "c-000001").code(0);
+        w.host_once();
+        assert_eq!(w.case_json("c-000003")["state"], "released");
+        assert_eq!(w.case_json("c-000002")["state"], "verified");
+        assert!(!v1_called.exists());
+        let ci_facts = w.check_observed_payloads("release.ci-green");
+        assert_eq!(ci_facts.len(), 2);
+        assert!(ci_facts.iter().any(|f| f["case_id"] == "c-000002"
+            && f["ok"] == false
+            && f["method"] == json!({"kind": "observed", "invalid_args": true})));
+        assert!(
+            ci_facts
+                .iter()
+                .any(|f| f["case_id"] == "c-000003" && f["ok"] == true)
+        );
         assert_eq!(w.status_json()["stuck"], json!([]));
         w.telar().arg("replay").assert().code(0);
     }

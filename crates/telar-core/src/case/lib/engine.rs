@@ -766,6 +766,15 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         engine_commands::observe_check_inner(self, (check, args), outcome, (None, evidence))
     }
 
+    pub fn observe_invalid_advisory_check(
+        &mut self,
+        check: &CheckId,
+        args: &DataMap,
+        reason: &str,
+    ) -> Result<Vec<Entry>, EngineError> {
+        engine_commands::observe_invalid_advisory_check(self, (check, args), reason)
+    }
+
     pub fn advance_clock(&mut self) -> Result<Vec<Entry>, EngineError> {
         engine_commands::advance_clock(self)
     }
