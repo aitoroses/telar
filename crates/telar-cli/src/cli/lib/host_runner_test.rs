@@ -4,6 +4,107 @@ use telar_core::seat::SeatKey;
 use telar_core::world::TimestampMs;
 use telar_std::host::{RunnerState, SeatRunnerState, SeatWork, StuckReason, TurnPhase, TurnRecord};
 
+#[cfg(test)]
+pub(super) mod crash_seam {
+    use super::super::acp_client::{AcpRunOut, AcpTurnHooks, run_acp_turn};
+    use core::cell::RefCell;
+    use core::time::Duration;
+    use serde_json::Value;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use telar_powers::process::StdioRequest;
+
+    pub(super) struct CrashPlan {
+        pub(super) adapter: Option<PathBuf>,
+        pub(super) seat_file: PathBuf,
+        pub(super) snapshot: Option<Value>,
+    }
+
+    thread_local! {
+        pub(super) static CRASH_PLAN: RefCell<Option<CrashPlan>> = const { RefCell::new(None) };
+    }
+
+    struct CrashBeforePgid<'a> {
+        real: &'a mut dyn AcpTurnHooks,
+        plan: CrashPlan,
+        crashed: bool,
+    }
+
+    impl CrashBeforePgid<'_> {
+        fn snapshot_seat_file(&mut self) -> Result<(), String> {
+            let raw = fs::read_to_string(&self.plan.seat_file).map_err(|e| e.to_string())?;
+            self.plan.snapshot = Some(serde_json::from_str(&raw).map_err(|e| e.to_string())?);
+            Ok(())
+        }
+    }
+
+    impl AcpTurnHooks for CrashBeforePgid<'_> {
+        fn on_before_spawn(&mut self) -> Result<(), String> {
+            self.real.on_before_spawn()?;
+            let Some(adapter) = &self.plan.adapter else {
+                return Ok(());
+            };
+            let mode = fs::Permissions::from_mode(0o755);
+            fs::write(adapter, CRASH_ACP_PY)
+                .and_then(|()| fs::set_permissions(adapter, mode))
+                .map_err(|e| e.to_string())
+        }
+
+        fn on_spawn_failed(&mut self) -> Result<(), String> {
+            self.snapshot_seat_file()?;
+            self.real.on_spawn_failed()
+        }
+
+        fn on_spawn(&mut self, _pgid: u32) -> Result<(), String> {
+            self.snapshot_seat_file()?;
+            self.crashed = true;
+            Err(String::from("SIMULATED_HOST_CRASH"))
+        }
+
+        fn on_group_gone(&mut self) -> Result<(), String> {
+            if self.crashed {
+                return Err(String::from("SIMULATED_HOST_CRASH"));
+            }
+            self.real.on_group_gone()
+        }
+
+        fn on_session(&mut self, sid: &str) -> Result<(), String> {
+            self.real.on_session(sid)
+        }
+
+        fn poll_ask(&mut self) -> Result<Option<String>, String> {
+            self.real.poll_ask()
+        }
+    }
+
+    const CRASH_ACP_PY: &str = "#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\n";
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "the panic stands in for the host process dying at the crash point"
+    )]
+    pub(in super::super) fn drive_with_crash_plan(
+        call: (&Value, &StdioRequest, Duration),
+        prompt: (Option<&str>, &str),
+        real: &mut dyn AcpTurnHooks,
+    ) -> Result<AcpRunOut, String> {
+        let Some(plan) = CRASH_PLAN.with(|c| c.borrow_mut().take()) else {
+            return run_acp_turn(call, prompt, real);
+        };
+        let mut hooks = CrashBeforePgid {
+            real,
+            plan,
+            crashed: false,
+        };
+        let out = run_acp_turn(call, prompt, &mut hooks);
+        let crashed = hooks.crashed;
+        CRASH_PLAN.with(|c| *c.borrow_mut() = Some(hooks.plan));
+        assert!(!crashed, "SIMULATED_HOST_CRASH");
+        out
+    }
+}
+
 fn seat_info(debts: Vec<ExactJson>) -> ActiveSeatInfo {
     ActiveSeatInfo {
         id: String::from("s-000001"),
@@ -249,7 +350,6 @@ for raw in sys.stdin:
 #[cfg(test)]
 mod unresolved_launch_crash {
     use super::super::Streams;
-    use super::super::acp_client::{AcpTurnHooks, run_acp_turn};
     use super::super::args::Format;
     use super::super::config_update::cmd_update;
     use super::super::draft::{
@@ -257,16 +357,18 @@ mod unresolved_launch_crash {
     };
     use super::super::home::{CliEnv, InstallationHome, Terminal};
     use super::super::host::{HostSession, ensure_trail_initialized, load_host_state};
-    use core::time::Duration;
+    use super::crash_seam::{CRASH_PLAN, CrashPlan};
+    use core::panic::AssertUnwindSafe;
     use serde_json::{Value, json};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::panic;
     use std::path::{Path, PathBuf};
     use telar_core::trail::{Fact, TrailStore};
-    use telar_core::world::{AllowedCommand, GrantIssuer, ManualClock, PowerKind, TimestampMs};
-    use telar_powers::process::{ExitCode, ProcessPower, StdioRequest};
+    use telar_core::world::{ManualClock, TimestampMs};
+    use telar_powers::process::ExitCode;
     use telar_scratch::scratch;
-    use telar_std::host::{RunnerState, SeatRunnerState, StuckReason, TurnPhase};
+    use telar_std::host::{StuckReason, TurnPhase};
 
     fn test_cli_env(root: &Path) -> CliEnv {
         CliEnv {
@@ -282,99 +384,11 @@ mod unresolved_launch_crash {
         }
     }
 
-    fn mkfifo_via_power(path: &Path) {
-        let args = vec![path.display().to_string()];
-        let kind = PowerKind::Process {
-            allowed_execs: vec![AllowedCommand::new("mkfifo", args.clone()).unwrap()],
-        };
-        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
-        let power = ProcessPower::from_grant(grant).unwrap();
-        let proc_handle = power.spawn_stdio("mkfifo", &args).unwrap();
-        let out = proc_handle
-            .close_stdin_and_wait_timeout(Duration::from_secs(5))
-            .unwrap();
-        assert_eq!(out.exit_code(), 0);
-    }
-
     fn make_executable(path: &Path, content: &str) {
         fs::write(path, content).unwrap();
         let mut perms = fs::metadata(path).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(path, perms).unwrap();
-    }
-
-    fn write_seat_state_file(home: &InstallationHome, seat: &str, st: &SeatRunnerState) {
-        let text = format!("{}\n", serde_json::to_string_pretty(st).unwrap());
-        home.state_files()
-            .unwrap()
-            .replace_string(&format!("seats/{seat}.json"), &text)
-            .unwrap();
-    }
-
-    fn read_seat_state_json(home: &InstallationHome, seat: &str) -> Value {
-        let raw = home
-            .state_files()
-            .unwrap()
-            .read_to_string(&format!("seats/{seat}.json"))
-            .unwrap();
-        serde_json::from_str(&raw).unwrap()
-    }
-
-    enum LaunchMode {
-        SpawnError,
-        CrashBeforePgid(PathBuf),
-    }
-
-    struct PreSpawnBoundaryHooks {
-        home: InstallationHome,
-        seat: String,
-        state: SeatRunnerState,
-        mode: LaunchMode,
-        before_spawn_called: bool,
-        disk_at_spawn_failed: Option<Value>,
-    }
-
-    impl AcpTurnHooks for PreSpawnBoundaryHooks {
-        fn on_before_spawn(&mut self) -> Result<(), String> {
-            self.before_spawn_called = true;
-            self.state.last_state = RunnerState::Working;
-            self.state.launch_unresolved = true;
-            write_seat_state_file(&self.home, &self.seat, &self.state);
-            Ok(())
-        }
-
-        fn on_spawn_failed(&mut self) -> Result<(), String> {
-            self.disk_at_spawn_failed = Some(read_seat_state_json(&self.home, &self.seat));
-            self.state.launch_unresolved = false;
-            write_seat_state_file(&self.home, &self.seat, &self.state);
-            Ok(())
-        }
-
-        fn on_spawn(&mut self, _pgid: u32) -> Result<(), String> {
-            if let LaunchMode::CrashBeforePgid(fifo) = &self.mode {
-                drop(fs::read(fifo));
-                return Err(String::from("SIMULATED_CRASH_BEFORE_PGID"));
-            }
-            Ok(())
-        }
-
-        fn on_group_gone(&mut self) -> Result<(), String> {
-            if matches!(self.mode, LaunchMode::CrashBeforePgid(_)) {
-                return Err(String::from("SIMULATED_CRASH_BEFORE_SHUTDOWN"));
-            }
-            self.state.active_pgid = None;
-            self.state.launch_unresolved = false;
-            write_seat_state_file(&self.home, &self.seat, &self.state);
-            Ok(())
-        }
-
-        fn on_session(&mut self, _sid: &str) -> Result<(), String> {
-            Ok(())
-        }
-
-        fn poll_ask(&mut self) -> Result<Option<String>, String> {
-            Ok(None)
-        }
     }
 
     const TURN_ONE_ACP_PY: &str = r#"#!/usr/bin/env python3
@@ -485,77 +499,6 @@ export const { declare, call } = acme;
         );
     }
 
-    fn prove_spawn_error_pre_spawn_boundary(root: &Path, home: &InstallationHome) {
-        let pv = json!({ "runtime": "acme/runtime/custom/1", "account": "acct-u" });
-        let missing = StdioRequest {
-            executable: root.join("missing-acp").display().to_string(),
-            args: Vec::new(),
-            env: Vec::new(),
-            cwd: None,
-        };
-        let mut err_hooks = PreSpawnBoundaryHooks {
-            home: home.clone(),
-            seat: String::from("s-000001"),
-            state: home.read_seat_state("s-000001").unwrap(),
-            mode: LaunchMode::SpawnError,
-            before_spawn_called: false,
-            disk_at_spawn_failed: None,
-        };
-        drop(run_acp_turn(
-            (&pv, &missing, Duration::from_secs(5)),
-            (None, "probe"),
-            &mut err_hooks,
-        ));
-        assert!(err_hooks.before_spawn_called);
-        let at_fail = err_hooks
-            .disk_at_spawn_failed
-            .expect("spawn_failed snapshot");
-        assert_eq!(at_fail["launchUnresolved"], json!(true));
-        assert!(at_fail.get("activePgid").is_none());
-        assert!(!home.read_seat_state("s-000001").unwrap().launch_unresolved);
-    }
-
-    fn prove_crash_before_pgid_boundary(root: &Path, home: &InstallationHome) {
-        let pv = json!({ "runtime": "acme/runtime/custom/1", "account": "acct-u" });
-        let fifo = root.join("child-observed.fifo");
-        mkfifo_via_power(&fifo);
-        let observed_path = root.join("child-observed.json");
-        let seat_json = root.join("state/telar/acme/seats/s-000001.json");
-        let probe_exe = root.join("probe-child");
-        make_executable(
-            &probe_exe,
-            &format!(
-                "#!/usr/bin/env python3\nimport shutil\nshutil.copyfile({src:?}, {dst:?})\nopen({fifo:?}, 'w').write('done')\n",
-                src = seat_json.display().to_string(),
-                dst = observed_path.display().to_string(),
-                fifo = fifo.display().to_string(),
-            ),
-        );
-        let req = StdioRequest {
-            executable: probe_exe.display().to_string(),
-            args: Vec::new(),
-            env: Vec::new(),
-            cwd: None,
-        };
-        let mut crash_hooks = PreSpawnBoundaryHooks {
-            home: home.clone(),
-            seat: String::from("s-000001"),
-            state: home.read_seat_state("s-000001").unwrap(),
-            mode: LaunchMode::CrashBeforePgid(fifo),
-            before_spawn_called: false,
-            disk_at_spawn_failed: None,
-        };
-        drop(run_acp_turn(
-            (&pv, &req, Duration::from_secs(5)),
-            (None, "probe"),
-            &mut crash_hooks,
-        ));
-        let observed: Value =
-            serde_json::from_str(&fs::read_to_string(&observed_path).unwrap()).unwrap();
-        assert_eq!(observed["launchUnresolved"], json!(true));
-        assert!(observed.get("activePgid").is_none());
-    }
-
     fn setup_unresolved_team(root: &Path, env: &CliEnv) -> (PathBuf, PathBuf, InstallationHome) {
         let team = root.join("team");
         fs::create_dir_all(&team).unwrap();
@@ -580,8 +523,46 @@ export const { declare, call } = acme;
         (team, cnt, home)
     }
 
+    fn run_pass_under_crash_plan(
+        team: &Path,
+        home: &InstallationHome,
+        (adapter, seat_file): (Option<&Path>, &Path),
+    ) -> (bool, Option<Value>) {
+        let plan = CrashPlan {
+            adapter: adapter.map(Path::to_path_buf),
+            seat_file: seat_file.to_path_buf(),
+            snapshot: None,
+        };
+        CRASH_PLAN.with(|c| *c.borrow_mut() = Some(plan));
+        let crashed = panic::catch_unwind(AssertUnwindSafe(|| {
+            run_pass(team, home, 1_797_069_605_000);
+        }))
+        .is_err();
+        let snapshot = CRASH_PLAN
+            .with(|c| c.borrow_mut().take())
+            .and_then(|p| p.snapshot);
+        (crashed, snapshot)
+    }
+
     #[test]
-    fn post_restart_unresolved_launch_marker_fails_closed_for_relaunch_and_cleanup() {
+    fn spawn_error_clears_marker_written_before_spawn() {
+        let root = scratch("host-unresolved-launch-spawn-error").unwrap();
+        let env = test_cli_env(&root);
+        let (team, _cnt, home) = setup_unresolved_team(&root, &env);
+        fs::remove_file(team.join("fake-acp")).unwrap();
+        let seat_file = root.join("state/telar/acme/seats/s-000001.json");
+        let (crashed, snapshot) = run_pass_under_crash_plan(&team, &home, (None, &seat_file));
+        assert!(!crashed);
+        let at_fail = snapshot.expect("the spawn error did not reach the real hooks");
+        assert_eq!(at_fail["launchUnresolved"], json!(true));
+        assert!(at_fail.get("activePgid").is_none());
+        let state = home.read_seat_state("s-000001").unwrap();
+        assert!(!state.launch_unresolved);
+        assert!(state.active_pgid.is_none());
+    }
+
+    #[test]
+    fn host_crash_before_pgid_leaves_marker_and_restart_fails_closed() {
         let root = scratch("host-unresolved-launch-crash").unwrap();
         let env = test_cli_env(&root);
         let (team, cnt, home) = setup_unresolved_team(&root, &env);
@@ -591,16 +572,15 @@ export const { declare, call } = acme;
             .work
             .join("keep.txt");
         fs::write(&keep, "keep").unwrap();
-
-        prove_spawn_error_pre_spawn_boundary(&root, &home);
-        prove_crash_before_pgid_boundary(&root, &home);
-        assert!(home.read_seat_state("s-000001").unwrap().launch_unresolved);
-        assert!(
-            home.read_seat_state("s-000001")
-                .unwrap()
-                .active_pgid
-                .is_none()
-        );
+        let exe = team.join("fake-acp");
+        fs::remove_file(&exe).unwrap();
+        let seat_file = root.join("state/telar/acme/seats/s-000001.json");
+        let (crashed, snapshot) = run_pass_under_crash_plan(&team, &home, (Some(&exe), &seat_file));
+        assert!(crashed, "the pass did not reach the crash point");
+        let at_crash = snapshot.expect("the host spawned before the real hooks ran");
+        assert_eq!(at_crash["launchUnresolved"], json!(true));
+        assert!(at_crash.get("activePgid").is_none());
+        make_executable(&exe, TURN_ONE_ACP_PY);
 
         run_pass(&team, &home, 1_797_069_610_000);
         run_pass(&team, &home, 1_797_069_620_000);
@@ -618,6 +598,7 @@ export const { declare, call } = acme;
         submit_empty_answer(&root, &env);
         run_pass(&team, &home, 1_797_069_630_000);
         run_pass(&team, &home, 1_797_069_640_000);
+        assert_eq!(fs::read_to_string(&cnt).unwrap().trim(), "1");
         assert!(keep.exists());
         assert!(
             !root
