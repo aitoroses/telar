@@ -1,5 +1,6 @@
 use super::acp_client::{
-    AcpTurnHooks, PreparedSharedCaches, finish_acp_turn, prepare_acp_turn, run_acp_turn,
+    AcpRunOut, AcpTurnHooks, AcpTurnOutcome, PreparedSharedCaches, finish_acp_turn,
+    prepare_acp_turn, run_acp_turn,
 };
 use super::ask::find_seat_ask_since;
 use super::config::{HostConfig, ProfileConfig, SeatingMode};
@@ -265,6 +266,7 @@ struct RunnerFailureInput<'a> {
     last_reply: Option<String>,
     now_ms: i64,
     poll_interval_ms: u64,
+    min_retry_at_ms: Option<i64>,
     suppress_notice: bool,
 }
 
@@ -442,7 +444,10 @@ fn record_runner_failure(
         first_failed_at_ms,
         first_failed_seq,
         last_failed_at_ms: input.now_ms,
-        next_retry_at_ms: input.now_ms.saturating_add(backoff),
+        next_retry_at_ms: input
+            .now_ms
+            .saturating_add(backoff)
+            .max(input.min_retry_at_ms.unwrap_or(i64::MIN)),
         notified_episode,
         work_digest: input.work_digest.map(ToOwned::to_owned),
     };
@@ -505,7 +510,7 @@ pub(super) fn run_seat_turn_pass(
     let mut pending_notices = Vec::new();
     let mut pass_err = None;
     for seat in seats {
-        let profile = config.seating.effective_profile(&seat.role);
+        let profiles = config.seating.effective_profiles(&seat.role);
         let Some(runner_id) = seat_runner_id(config, &seat.role) else {
             pass_err = Some(render_refusal(
                 &registry.missing_runner(&format!("seating.roles.{}.runner", seat.role)),
@@ -520,7 +525,7 @@ pub(super) fn run_seat_turn_pass(
             registry: &registry,
             seat: seat.clone(),
             runner_id,
-            profile,
+            profiles,
             options: &config.seating.effective_options(&seat.role),
             refused: Vec::new(),
             notes: Vec::new(),
@@ -1195,6 +1200,7 @@ fn record_end_failure(
                 .and_then(|s| s.last_reply),
             now_ms,
             poll_interval_ms: ctx.config.poll_interval_ms,
+            min_retry_at_ms: None,
             suppress_notice: ctx.backoff == BackoffPolicy::Bypass,
         },
     )?;
@@ -1302,7 +1308,7 @@ struct SeatPassCtx<'a> {
     registry: &'a RunnerRegistry<'a>,
     seat: ActiveSeatInfo,
     runner_id: &'a str,
-    profile: Option<&'a ProfileConfig>,
+    profiles: &'a [ProfileConfig],
     options: &'a BTreeMap<String, ExactJson>,
     refused: Vec<RelayRefusal>,
     notes: Vec<String>,
@@ -1501,8 +1507,8 @@ fn apply_polled_report(
 }
 
 fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
-    if let Some(profile) = ctx.profile {
-        return pass_runtime_seat(ctx, profile);
+    if !ctx.profiles.is_empty() {
+        return pass_runtime_seat(ctx);
     }
     let (config, home) = (ctx.config, ctx.home);
     let mut state = read_seat_state(home, &ctx.seat.id)?;
@@ -1554,12 +1560,13 @@ fn pass_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
 
 fn seat_runner_id<'a>(c: &'a HostConfig, role: &str) -> Option<&'a str> {
     c.seating
-        .effective_profile(role)
+        .effective_profiles(role)
+        .first()
         .map(|p| p.runtime.as_str())
         .or_else(|| c.seating.effective_runner(role))
 }
 
-fn pass_runtime_seat(ctx: &mut SeatPassCtx<'_>, p: &ProfileConfig) -> Result<(), SeatPassError> {
+fn pass_runtime_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
     let mut state = read_seat_state(ctx.home, &ctx.seat.id)?;
     let sref = seat_ref(ctx, &mut state)?;
     if seat_backoff_status(ctx, ctx.clock.now_utc_ms().as_i64())?.0 || !sync_and_refresh_seat(ctx)?
@@ -1585,21 +1592,96 @@ fn pass_runtime_seat(ctx: &mut SeatPassCtx<'_>, p: &ProfileConfig) -> Result<(),
         }
         return Ok(clear_initial_empty_work(ctx, prev.as_ref())?);
     }
-    let w = &ctx.seat.work;
-    let digest = w.digest().map_err(|e| format!("HOST_ERROR: {e}"))?;
+    let digest = ctx
+        .seat
+        .work
+        .digest()
+        .map_err(|e| format!("HOST_ERROR: {e}"))?;
     if !relaunch && initial_wake_skipped(ctx, prev.as_ref(), &digest)? {
         return Ok(());
     }
-    let prompt = if sref.is_some() {
-        build_followup_prompt(ctx, WakeKind::Work, &digest)?
-    } else {
-        build_initial_prompt(ctx, &digest)?
-    };
-    let m = (prev.as_ref(), sref.as_deref(), digest.as_str());
-    run_runtime_turn(ctx, p, &mut state, m, (prompt, None))
+    let kind = initial_wake_kind(&ctx.seat.work);
+    run_runtime_turn(ctx, &mut state, (prev.as_ref(), kind, &digest), None)
 }
 
 type WakeMeta<'a> = (Option<&'a TurnRecord>, Option<&'a str>, &'a str);
+type RuntimeWakeMeta<'a> = (Option<&'a TurnRecord>, WakeKind, &'a str);
+type RefreshedWake = (WakeKind, String);
+type FinishTurnInputs<'a> = (u64, &'a [CaseId], TurnRecord, &'a AcpRunOut);
+
+enum ProfileTurnStep {
+    Done,
+    Limited {
+        retry_after_ms: Option<i64>,
+        reason: String,
+        runner_ref: String,
+    },
+}
+
+fn profile_session_ref(
+    ctx: &SeatPassCtx<'_>,
+    state: &SeatRunnerState,
+    profile: &ProfileConfig,
+) -> Option<String> {
+    if let Some(found) = state.profile_sessions.get(&profile.key()) {
+        return Some(found.clone());
+    }
+    if !state.profile_sessions.is_empty() {
+        return None;
+    }
+    let seat_id = SeatId::new(ctx.seat.id.as_str()).ok()?;
+    let holder = ctx.trail.engine.seats().get(&seat_id)?.holder();
+    let get = |k: &str| NonEmptyString::new(k).ok().and_then(|key| holder.get(&key));
+    let ref_val = get("ref")?.as_str();
+    let rt = get("runtime").map(NonEmptyString::as_str);
+    let acct = get("account").map(NonEmptyString::as_str);
+    let matches = (rt == Some(profile.runtime.as_str()) && acct == Some(profile.account.as_str()))
+        || (rt.is_none() && acct.is_none() && ctx.profiles.len() == 1);
+    matches.then(|| ref_val.to_owned())
+}
+
+fn is_profile_cooled_down(state: &SeatRunnerState, profile: &ProfileConfig, now_ms: i64) -> bool {
+    state
+        .profile_retry_after_ms
+        .get(&profile.key())
+        .is_some_and(|&until| now_ms < until)
+}
+
+fn next_profile_after_exhaustion(
+    profiles: &[ProfileConfig],
+    state: &SeatRunnerState,
+    now_ms: i64,
+) -> (Option<usize>, Option<i64>) {
+    if let Some((idx, _)) = profiles
+        .iter()
+        .enumerate()
+        .find(|(_, prof)| !is_profile_cooled_down(state, prof, now_ms))
+    {
+        return (Some(idx), None);
+    }
+    profiles
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, prof)| {
+            let ts = *state.profile_retry_after_ms.get(&prof.key())?;
+            Some((idx, ts))
+        })
+        .min_by_key(|&(_, ts)| ts)
+        .map_or((None, None), |(idx, ts)| (Some(idx), Some(ts)))
+}
+
+fn runtime_turn_prompt(
+    ctx: &mut SeatPassCtx<'_>,
+    sref: Option<&str>,
+    kind: WakeKind,
+    digest: &str,
+) -> Result<String, String> {
+    if sref.is_some() {
+        build_followup_prompt(ctx, kind, digest)
+    } else {
+        build_initial_prompt(ctx, digest)
+    }
+}
 
 fn prepare_runtime_seat_dirs(
     home: &InstallationHome,
@@ -1619,11 +1701,16 @@ struct RuntimeTurnHooks<'a, 'b> {
     ctx: &'a mut SeatPassCtx<'b>,
     state: &'a mut SeatRunnerState,
     rec: &'a mut TurnRecord,
+    profile_key: String,
     start_seq: u64,
 }
 
 impl AcpTurnHooks for RuntimeTurnHooks<'_, '_> {
     fn on_session(&mut self, sid: &str) -> Result<(), String> {
+        self.state
+            .profile_sessions
+            .insert(self.profile_key.clone(), sid.to_owned());
+        write_seat_state(self.ctx.home, &self.ctx.seat.id, self.state)?;
         sid.clone_into(&mut self.rec.thread);
         self.ctx.home.write_turn(self.rec)?;
         hold_ref_on_trail(self.ctx, Some(sid), self.state)
@@ -1638,8 +1725,7 @@ impl AcpTurnHooks for RuntimeTurnHooks<'_, '_> {
 fn save_completed_runtime_turn(
     ctx: &SeatPassCtx<'_>,
     rec: &mut TurnRecord,
-    runner_ref: String,
-    completed_turns: u64,
+    (runner_ref, completed_turns): (String, u64),
     outcome: WorkOutcome,
 ) -> Result<(), String> {
     ctx.home.clear_runner_failure(&ctx.seat.id)?;
@@ -1655,58 +1741,226 @@ fn save_completed_runtime_turn(
     ctx.home.write_turn(rec)
 }
 
+fn refresh_after_limited_turn(
+    ctx: &mut SeatPassCtx<'_>,
+) -> Result<Option<RefreshedWake>, SeatPassError> {
+    if !sync_and_refresh_seat(ctx)? || !ctx.seat.work.has_work() {
+        ctx.home.clear_runner_failure(&ctx.seat.id)?;
+        ctx.home.clear_stuck_notice(&ctx.seat.id)?;
+        return Ok(None);
+    }
+    let next_digest = ctx
+        .seat
+        .work
+        .digest()
+        .map_err(|e| format!("HOST_ERROR: {e}"))?;
+    if build_seat_turn(ctx, next_digest.clone())?.is_none() {
+        ctx.home.clear_runner_failure(&ctx.seat.id)?;
+        ctx.home.clear_stuck_notice(&ctx.seat.id)?;
+        return Ok(None);
+    }
+    Ok(Some((initial_wake_kind(&ctx.seat.work), next_digest)))
+}
+
 fn run_runtime_turn(
+    ctx: &mut SeatPassCtx<'_>,
+    state: &mut SeatRunnerState,
+    (prev, kind, digest): RuntimeWakeMeta<'_>,
+    mut rec_opt: Option<TurnRecord>,
+) -> Result<(), SeatPassError> {
+    if build_seat_turn(ctx, digest.to_owned())?.is_none() || ctx.profiles.is_empty() {
+        return Ok(());
+    }
+    let len = ctx.profiles.len();
+    let start = state.active_profile_index.checked_rem(len).unwrap_or(0);
+    let mut last_limited: Option<(String, String)> = None;
+    let mut cur_kind = kind;
+    let mut cur_digest = digest.to_owned();
+    for offset in 0..len {
+        let idx = start.saturating_add(offset).checked_rem(len).unwrap_or(0);
+        let Some(profile) = ctx.profiles.get(idx) else {
+            break;
+        };
+        let now_ms = ctx.clock.now_utc_ms().as_i64();
+        if is_profile_cooled_down(state, profile, now_ms) {
+            continue;
+        }
+        state.profile_retry_after_ms.remove(&profile.key());
+        state.active_profile_index = idx;
+        let meta = (prev, cur_kind, cur_digest.as_str());
+        match execute_one_profile_turn(ctx, profile, state, meta, rec_opt.take())? {
+            ProfileTurnStep::Done => return Ok(()),
+            ProfileTurnStep::Limited {
+                retry_after_ms,
+                reason,
+                runner_ref,
+            } => {
+                record_profile_cooldown(ctx, state, profile, idx, retry_after_ms)?;
+                last_limited = Some((reason, runner_ref));
+                let Some((next_kind, next_digest)) = refresh_after_limited_turn(ctx)? else {
+                    return Ok(());
+                };
+                cur_kind = next_kind;
+                cur_digest = next_digest;
+            }
+        }
+    }
+    fail_all_profiles_limited(ctx, state, (prev, cur_digest.as_str()), last_limited)
+}
+
+fn execute_one_profile_turn(
     ctx: &mut SeatPassCtx<'_>,
     profile: &ProfileConfig,
     state: &mut SeatRunnerState,
-    (prev, sref, digest): WakeMeta<'_>,
-    (prompt, rec_opt): (String, Option<TurnRecord>),
-) -> Result<(), SeatPassError> {
-    if build_seat_turn(ctx, digest.to_owned())?.is_none() {
-        return Ok(());
-    }
+    (prev, kind, digest): RuntimeWakeMeta<'_>,
+    rec_opt: Option<TurnRecord>,
+) -> Result<ProfileTurnStep, SeatPassError> {
     let tb = state.completed_turns;
     let woken = normalize_case_ids(&ctx.seat.cases);
+    let sref = profile_session_ref(ctx, state, profile);
+    let prompt = runtime_turn_prompt(ctx, sref.as_deref(), kind, digest)?;
     let (seat, timeout) = (seat_context(ctx), ctx.config.seating.wake_timeout_ms);
     let (root, caches) = prepare_runtime_seat_dirs(ctx.home, &ctx.seat.id, ctx.config)?;
-    let inp = (sref, prompt.as_str(), &root, &caches, timeout);
+    let inp = (sref.as_deref(), prompt.as_str(), &root, &caches, timeout);
     let (pv, req, dl) =
         match prepare_acp_turn((ctx.registry, &ctx.trail.engine), (&seat, profile), inp) {
             Ok(p) => p,
-            Err(e) => return fail_runtime_turn(ctx, state, (prev, sref, digest), tb, &e),
+            Err(e) => {
+                return fail_runtime_turn(ctx, state, (prev, sref.as_deref(), digest), tb, &e);
+            }
         };
     let start_seq = trail_head_seq(&ctx.trail.engine)?;
-    let mut rec = begin_runtime_turn(ctx, state, (sref, digest, tb), (&woken, rec_opt))?;
+    let mut rec = begin_runtime_turn(
+        ctx,
+        profile,
+        state,
+        (sref.as_deref(), digest, tb),
+        (&woken, rec_opt),
+    )?;
     let mut hooks = RuntimeTurnHooks {
         ctx,
         state,
         rec: &mut rec,
+        profile_key: profile.key(),
         start_seq,
     };
-    let out = run_acp_turn((&pv, &req, dl), (sref, &prompt), &mut hooks)?;
-    let next = (&woken[..], tb.saturating_add(1));
+    let out = run_acp_turn((&pv, &req, dl), (sref.as_deref(), &prompt), &mut hooks)?;
+    finish_profile_turn(
+        ctx,
+        profile,
+        state,
+        (prev, sref.as_deref(), digest),
+        (tb, &woken, rec, &out),
+    )
+}
+
+fn finish_profile_turn(
+    ctx: &mut SeatPassCtx<'_>,
+    profile: &ProfileConfig,
+    state: &mut SeatRunnerState,
+    (prev, sref, digest): WakeMeta<'_>,
+    (tb, woken, mut rec, out): FinishTurnInputs<'_>,
+) -> Result<ProfileTurnStep, SeatPassError> {
+    let next = (woken, tb.saturating_add(1));
     let pair = (ctx.registry, &ctx.trail.engine);
-    let (rep, outcome, failed) = match finish_acp_turn(pair, (&ctx.seat.id, profile), next, &out) {
+    let (rep, turn_outcome) = match finish_acp_turn(pair, (&ctx.seat.id, profile), next, out) {
         Ok(r) => r,
         Err(e) => {
             let cur = out.2.get("session").and_then(Value::as_str).or(sref);
             return fail_runtime_turn(ctx, state, (prev, cur, digest), tb, &e);
         }
     };
-    let delta = record_on_trail(ctx, &rep, &woken, state)?;
-    state.apply_wake_for_cases_with_delta(&rep, seat_case_strings(&woken), &delta);
-    write_seat_state(ctx.home, &ctx.seat.id, state)?;
-    if let Some(reason) = failed {
-        let mark = (rep.runner_ref, format!("turn:{tb}"));
-        return handle_wake_failure(ctx, prev, mark, state.last_reply.clone(), (digest, &reason));
+    if !rep.runner_ref.is_empty() {
+        state
+            .profile_sessions
+            .insert(profile.key(), rep.runner_ref.clone());
     }
-    Ok(save_completed_runtime_turn(
+    let delta = record_on_trail(ctx, &rep, woken, state)?;
+    state.apply_wake_for_cases_with_delta(&rep, seat_case_strings(woken), &delta);
+    write_seat_state(ctx.home, &ctx.seat.id, state)?;
+    match turn_outcome {
+        AcpTurnOutcome::Done | AcpTurnOutcome::Asked => {
+            let outcome = if turn_outcome == AcpTurnOutcome::Asked {
+                WorkOutcome::Asked
+            } else {
+                WorkOutcome::Done
+            };
+            let done = (rep.runner_ref, state.completed_turns);
+            save_completed_runtime_turn(ctx, &mut rec, done, outcome)?;
+            Ok(ProfileTurnStep::Done)
+        }
+        AcpTurnOutcome::Limited {
+            retry_after_ms,
+            reason,
+        } => Ok(ProfileTurnStep::Limited {
+            retry_after_ms,
+            reason,
+            runner_ref: rep.runner_ref,
+        }),
+        AcpTurnOutcome::Failed { reason } => {
+            let mark = (rep.runner_ref, format!("turn:{tb}"));
+            handle_wake_failure(
+                ctx,
+                prev,
+                mark,
+                state.last_reply.clone(),
+                (digest, &reason, None),
+            )
+            .map(|()| ProfileTurnStep::Done)
+        }
+    }
+}
+
+fn record_profile_cooldown(
+    ctx: &SeatPassCtx<'_>,
+    state: &mut SeatRunnerState,
+    profile: &ProfileConfig,
+    idx: usize,
+    retry_after_ms: Option<i64>,
+) -> Result<(), String> {
+    let now_ms = ctx.clock.now_utc_ms().as_i64();
+    let fallback_delay = i64::try_from(ctx.config.poll_interval_ms)
+        .unwrap_or(5_000)
+        .max(1_000);
+    let until = retry_after_ms
+        .filter(|&ts| ts > now_ms)
+        .unwrap_or_else(|| now_ms.saturating_add(fallback_delay));
+    state.profile_retry_after_ms.insert(profile.key(), until);
+    let len = ctx.profiles.len();
+    if len > 0 {
+        state.active_profile_index = idx.saturating_add(1).checked_rem(len).unwrap_or(0);
+    }
+    write_seat_state(ctx.home, &ctx.seat.id, state)
+}
+
+fn fail_all_profiles_limited(
+    ctx: &mut SeatPassCtx<'_>,
+    state: &mut SeatRunnerState,
+    (prev, digest): (Option<&TurnRecord>, &str),
+    last_limited: Option<(String, String)>,
+) -> Result<(), SeatPassError> {
+    let now_ms = ctx.clock.now_utc_ms().as_i64();
+    let (next_idx, min_retry_at_ms) = next_profile_after_exhaustion(ctx.profiles, state, now_ms);
+    if let Some(idx) = next_idx {
+        state.active_profile_index = idx;
+    }
+    state.last_state = RunnerState::Idle;
+    state.in_flight_cases.clear();
+    write_seat_state(ctx.home, &ctx.seat.id, state)?;
+    let (reason, runner_ref) = last_limited.unwrap_or_else(|| {
+        (
+            String::from("ACP_RATE_LIMITED: all profiles cooling down"),
+            String::new(),
+        )
+    });
+    let mark = (runner_ref, format!("turn:{}", state.completed_turns));
+    handle_wake_failure(
         ctx,
-        &mut rec,
-        rep.runner_ref,
-        state.completed_turns,
-        outcome,
-    )?)
+        prev,
+        mark,
+        state.last_reply.clone(),
+        (digest, &reason, min_retry_at_ms),
+    )
 }
 
 fn fail_runtime_turn(
@@ -1715,16 +1969,24 @@ fn fail_runtime_turn(
     (prev, sref, digest): WakeMeta<'_>,
     tb: u64,
     err: &str,
-) -> Result<(), SeatPassError> {
+) -> Result<ProfileTurnStep, SeatPassError> {
     state.last_state = RunnerState::Idle;
     state.in_flight_cases.clear();
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
     let mark = (sref.unwrap_or_default().to_owned(), format!("turn:{tb}"));
-    handle_wake_failure(ctx, prev, mark, state.last_reply.clone(), (digest, err))
+    handle_wake_failure(
+        ctx,
+        prev,
+        mark,
+        state.last_reply.clone(),
+        (digest, err, None),
+    )
+    .map(|()| ProfileTurnStep::Done)
 }
 
 fn begin_runtime_turn(
     ctx: &SeatPassCtx<'_>,
+    profile: &ProfileConfig,
     state: &mut SeatRunnerState,
     (sref, digest, tb): (Option<&str>, &str, u64),
     (woken, rec_opt): (&[CaseId], Option<TurnRecord>),
@@ -1741,7 +2003,13 @@ fn begin_runtime_turn(
     state.in_flight_cases = seat_case_strings(woken);
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
     ctx.home.write_turn(&rec)?;
-    persist_ctx_route(ctx)?;
+    ctx.home.write_seat_runner(
+        &ctx.seat.id,
+        &SeatRunnerRoute {
+            runner: profile.runtime.clone(),
+            options: ctx.options.clone(),
+        },
+    )?;
     Ok(rec)
 }
 
@@ -1750,7 +2018,7 @@ fn record_seat_pass_failure(
     op: RunnerOp,
     work_digest: Option<&str>,
     (error, last_reply): (&str, Option<String>),
-    (now_ms, suppress_notice): (i64, bool),
+    (now_ms, suppress_notice, min_retry_at_ms): (i64, bool, Option<i64>),
 ) -> Result<bool, String> {
     let (should_log, notice) = record_runner_failure(
         (ctx.home, &ctx.trail.engine),
@@ -1764,6 +2032,7 @@ fn record_seat_pass_failure(
             last_reply,
             now_ms,
             poll_interval_ms: ctx.config.poll_interval_ms,
+            min_retry_at_ms,
             suppress_notice,
         },
     )?;
@@ -1778,7 +2047,7 @@ fn handle_poll_failure(
     now_ms: i64,
 ) -> Result<(), SeatPassError> {
     let args = (error, last_reply);
-    if record_seat_pass_failure(ctx, RunnerOp::Poll, None, args, (now_ms, false))? {
+    if record_seat_pass_failure(ctx, RunnerOp::Poll, None, args, (now_ms, false, None))? {
         return Err(SeatPassError::Runner(error.to_owned()));
     }
     Err(SeatPassError::StuckWake)
@@ -1803,7 +2072,7 @@ fn handle_wake_failure(
     prev: Option<&TurnRecord>,
     (thread, told_turn): (String, String),
     last_reply: Option<String>,
-    (digest, error): (&str, &str),
+    (digest, error, min_retry_at_ms): (&str, &str, Option<i64>),
 ) -> Result<(), SeatPassError> {
     let cases = seat_case_strings(&ctx.seat.cases);
     let WakeFailure { record, notice } =
@@ -1839,7 +2108,7 @@ fn handle_wake_failure(
         RunnerOp::Wake,
         Some(digest),
         (error, last_reply),
-        (now_ms, turn_notice || already_delivered),
+        (now_ms, turn_notice || already_delivered, min_retry_at_ms),
     )?;
     if already_delivered {
         mark_runner_episode_notified(ctx.home, &ctx.seat.id, &ep)?;
@@ -1912,11 +2181,10 @@ fn execute_followup_wake(
         })?;
         return Ok(());
     };
-    let prompt = build_followup_prompt(ctx, kind, &digest)?;
-    if let Some(p) = ctx.profile {
-        let meta = (prev, Some(ref_id), digest.as_str());
-        return run_runtime_turn(ctx, p, state, meta, (prompt, Some(record)));
+    if !ctx.profiles.is_empty() {
+        return run_runtime_turn(ctx, state, (prev, kind, digest.as_str()), Some(record));
     }
+    let prompt = build_followup_prompt(ctx, kind, &digest)?;
     let req = WakeRequest {
         seat: seat_context(ctx),
         prompt,
@@ -1936,7 +2204,7 @@ fn execute_followup_wake(
                 prev,
                 (ref_id.to_owned(), snapshot.turn_marker.clone()),
                 state.last_reply.clone(),
-                (&digest, &err),
+                (&digest, &err, None),
             );
         }
     };
@@ -2068,7 +2336,7 @@ fn wake_initial_seat(
                 prev.as_ref(),
                 (String::new(), format!("turn:{turn_before}")),
                 state.last_reply.clone(),
-                (&digest, &err),
+                (&digest, &err, None),
             );
         }
     };

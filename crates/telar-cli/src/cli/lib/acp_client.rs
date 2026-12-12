@@ -12,11 +12,24 @@ use telar_core::protocol::{
     CaseId, ExactJson, NonEmptyString, data_map_to_value, parse_exact_json,
 };
 use telar_core::trail::{ReadingsScope, TrailStore, Work, WorkEvidence, WorkOutcome};
-use telar_core::world::Clock;
+use telar_core::world::{Clock, TimestampMs};
 use telar_powers::process::{CallDeadline, GrantedStdioProcess, LinePoll, StdioRequest};
 use telar_std::host::{RunnerReport, RunnerState, SeatRef, format_utc_iso};
 
 const ASK_POLL_STEP: Duration = Duration::from_millis(25);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum AcpTurnOutcome {
+    Done,
+    Asked,
+    Limited {
+        retry_after_ms: Option<i64>,
+        reason: String,
+    },
+    Failed {
+        reason: String,
+    },
+}
 
 pub(super) trait AcpTurnHooks {
     fn on_session(&mut self, sid: &str) -> Result<(), String>;
@@ -30,8 +43,21 @@ struct AcpState {
     asked: Option<String>,
 }
 
+struct AcpFailure {
+    message: String,
+    rpc_error: Option<Value>,
+}
+
+impl AcpFailure {
+    const fn msg(message: String) -> Self {
+        Self {
+            message,
+            rpc_error: None,
+        }
+    }
+}
 pub(super) type PreparedTurn = (Value, StdioRequest, Duration);
-pub(super) type TurnResult = (RunnerReport, WorkOutcome, Option<String>);
+pub(super) type TurnResult = (RunnerReport, AcpTurnOutcome);
 pub(super) type PreparedSharedCaches = BTreeMap<String, PathBuf>;
 pub(super) type StartInputs<'a> = (
     Option<&'a str>,
@@ -135,6 +161,8 @@ pub(super) fn run_acp_turn(
         st.asked = Some(q);
     }
     let ended_at = format_utc_iso(now_utc_ms()?);
+    let err_msg = res.as_ref().err().map(|e| e.message.as_str());
+    let rpc_err = res.as_ref().err().and_then(|e| e.rpc_error.as_ref());
     let payload = json!({
         "runtime": pv.get("runtime"),
         "profile": pv,
@@ -143,7 +171,8 @@ pub(super) fn run_acp_turn(
         "currentModel": st.model,
         "asked": st.asked,
         "promptResult": res.as_ref().ok(),
-        "error": res.as_ref().err(),
+        "error": err_msg,
+        "rpcError": rpc_err,
     });
     Ok((started_at, ended_at, payload))
 }
@@ -154,11 +183,11 @@ fn drive_acp(
     prompt: &str,
     st: &mut AcpState,
     hooks: &mut dyn AcpTurnHooks,
-) -> Result<Value, String> {
-    let pw = granted_process(&req.executable, &req.args)?;
+) -> Result<Value, AcpFailure> {
+    let pw = granted_process(&req.executable, &req.args).map_err(AcpFailure::msg)?;
     let mut p = pw
         .spawn_stdio_with(req)
-        .map_err(|e| format!("ACP_SPAWN_ERROR: {e}"))?;
+        .map_err(|e| AcpFailure::msg(format!("ACP_SPAWN_ERROR: {e}")))?;
     let dl = CallDeadline::start(timeout);
     let init = json!({ "protocolVersion": 1, "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false }, "clientInfo": { "name": "telar", "version": env!("CARGO_PKG_VERSION") } });
     drop(rpc(&mut p, dl, (1, "initialize", &init), None)?);
@@ -178,9 +207,11 @@ fn drive_acp(
     let sr = rpc(&mut p, dl, (2, m, &sp), None)?;
     st.model = jstr(&sr, "/models/currentModelId").map(ToOwned::to_owned);
     if st.session.is_none() {
-        let id = jstr(&sr, "/sessionId").ok_or("ACP_PROTOCOL_ERROR: missing sessionId")?;
+        let id = jstr(&sr, "/sessionId").ok_or_else(|| {
+            AcpFailure::msg(String::from("ACP_PROTOCOL_ERROR: missing sessionId"))
+        })?;
         st.session = Some(id.to_owned());
-        hooks.on_session(id)?;
+        hooks.on_session(id).map_err(AcpFailure::msg)?;
     }
     let sid = st.session.as_deref().unwrap_or_default();
     let pq = json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": prompt }] });
@@ -251,17 +282,41 @@ fn next_rpc_line(
     }
 }
 
+fn format_rpc_failure(e: &Value) -> AcpFailure {
+    let code = e
+        .get("code")
+        .and_then(Value::as_number)
+        .map(ToString::to_string);
+    let msg_text = jstr(e, "/message").unwrap_or("rpc");
+    let retry = jstr(e, "/data/retryAfter")
+        .or_else(|| jstr(e, "/data/retry_after"))
+        .or_else(|| jstr(e, "/retryAfter"))
+        .or_else(|| jstr(e, "/retry_after"));
+    let prefix = code.map_or_else(
+        || String::from("ACP_RPC_ERROR"),
+        |c| format!("ACP_RPC_ERROR[{c}]"),
+    );
+    let message = retry.map_or_else(
+        || format!("{prefix}: {msg_text}"),
+        |ra| format!("{prefix}: {msg_text} (retryAfter: {ra})"),
+    );
+    AcpFailure {
+        message,
+        rpc_error: Some(e.clone()),
+    }
+}
+
 fn rpc(
     p: &mut GrantedStdioProcess,
     dl: CallDeadline,
     (id, m, params): (u64, &str, &Value),
     mut watch: Option<&mut PromptWatch<'_>>,
-) -> Result<Value, String> {
-    let io = |e| format!("ACP_IO_ERROR: {e}");
+) -> Result<Value, AcpFailure> {
+    let io = |e| AcpFailure::msg(format!("ACP_IO_ERROR: {e}"));
     let f = json!({ "jsonrpc": "2.0", "id": id, "method": m, "params": params }).to_string();
     p.write_line_before(&f, dl).map_err(io)?;
     let want = json!(id);
-    while let Some(line) = next_rpc_line(p, dl, watch.as_deref_mut())? {
+    while let Some(line) = next_rpc_line(p, dl, watch.as_deref_mut()).map_err(AcpFailure::msg)? {
         let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
             continue;
         };
@@ -270,10 +325,7 @@ fn rpc(
             p.write_line_before(&reply, dl).map_err(io)?;
         } else if msg.get("id") == Some(&want) {
             if let Some(e) = msg.get("error") {
-                return Err(format!(
-                    "ACP_RPC_ERROR: {}",
-                    jstr(e, "/message").unwrap_or("rpc")
-                ));
+                return Err(format_rpc_failure(e));
             }
             return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
         } else if let Some(w) = watch.as_deref_mut()
@@ -284,7 +336,9 @@ fn rpc(
             w.text.push_str(chunk);
         }
     }
-    Err(format!("ACP_EOF: child exited waiting for {m}"))
+    Err(AcpFailure::msg(format!(
+        "ACP_EOF: child exited waiting for {m}"
+    )))
 }
 
 fn server_reply(rid: &Value, method: &str, params: Option<&Value>) -> Value {
@@ -335,6 +389,22 @@ fn resolve_acp_outcome<'a, S: TrailStore, C: Clock>(
     })
 }
 
+fn parse_turn_outcome(val: &Value, outcome: WorkOutcome) -> AcpTurnOutcome {
+    match outcome {
+        WorkOutcome::Done => AcpTurnOutcome::Done,
+        WorkOutcome::Asked => AcpTurnOutcome::Asked,
+        WorkOutcome::Limited => AcpTurnOutcome::Limited {
+            retry_after_ms: jstr(val, "/retryAfter")
+                .and_then(|raw| TimestampMs::parse_iso_utc(raw).ok())
+                .map(TimestampMs::as_i64),
+            reason: jstr(val, "/reason").unwrap_or("limited").to_owned(),
+        },
+        WorkOutcome::Failed => AcpTurnOutcome::Failed {
+            reason: jstr(val, "/reason").unwrap_or("failed").to_owned(),
+        },
+    }
+}
+
 pub(super) fn finish_acp_turn<S: TrailStore, C: Clock>(
     (reg, eng): (&RunnerRegistry<'_>, &Engine<S, C>),
     (seat, prof): (&str, &ProfileConfig),
@@ -355,7 +425,7 @@ pub(super) fn finish_acp_turn<S: TrailStore, C: Clock>(
         evidence: build_evidence(&val),
         cases: woken.to_vec(),
         outcome: Some(outcome),
-        profile: Some(ne(&format!("{}@{}", prof.runtime, prof.account))?),
+        profile: Some(ne(&prof.key())?),
         session: sess.and_then(|s| NonEmptyString::new(s).ok()),
     };
     let last_reply = jstr(&val, "/text")
@@ -363,8 +433,7 @@ pub(super) fn finish_acp_turn<S: TrailStore, C: Clock>(
         .or(asked)
         .or_else(|| jstr(payload, "/text"))
         .map(ToOwned::to_owned);
-    let failed = (outcome == WorkOutcome::Failed)
-        .then(|| jstr(&val, "/reason").unwrap_or("failed").to_owned());
+    let turn_outcome = parse_turn_outcome(&val, outcome);
     let mut holder = BTreeMap::from([
         (String::from("runtime"), prof.runtime.clone()),
         (String::from("account"), prof.account.clone()),
@@ -382,7 +451,7 @@ pub(super) fn finish_acp_turn<S: TrailStore, C: Clock>(
         answers: Vec::new(),
         last_reply,
     };
-    Ok((rep, outcome, failed))
+    Ok((rep, turn_outcome))
 }
 
 fn build_evidence(val: &Value) -> Option<WorkEvidence> {

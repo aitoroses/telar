@@ -105,6 +105,74 @@ function priceTurn(raw: unknown, currentModel: string | undefined, cfg: AcpRunti
   return { usage, costUsd: ok ? cost : undefined, hasUsage: rows.length > 0 };
 }
 
+const LIMITED_STOPS = new Set([
+  "limited",
+  "rate_limited",
+  "rate_limit",
+  "quota_exceeded",
+  "resource_exhausted",
+]);
+const RATE_LIMIT_RE =
+  /rate[\s_-]?limit|too many requests|\b429\b|quota[\s_-]?exceeded|resource[\s_-]?exhausted|usage[\s_-]?limit/i;
+const RETRY_AFTER_RE = /retry[\s_-]?after[:=\s]+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)/i;
+
+function pickStr(rec: Rec | undefined, ...keys: string[]): string | undefined {
+  if (!rec) return undefined;
+  for (const k of keys) {
+    const v = rec[k];
+    if (isStr(v)) return v;
+  }
+  return undefined;
+}
+
+function readRetryAfter(raw: Rec): string | undefined {
+  const meta = isRec(raw["_meta"]) ? raw["_meta"] : undefined;
+  const quota = meta && isRec(meta["quota"]) ? meta["quota"] : undefined;
+  return (
+    pickStr(raw, "retryAfter", "retry_after") ??
+    pickStr(meta, "retryAfter", "retry_after") ??
+    pickStr(quota, "retryAfter", "retry_after")
+  );
+}
+
+function isStructuredRateLimit(
+  rpcError:
+    | {
+        readonly code?: number | undefined;
+        readonly message?: string | undefined;
+        readonly data?: unknown;
+      }
+    | undefined,
+): boolean {
+  if (!rpcError) return false;
+  if (rpcError.code === 429) return true;
+  if (rpcError.message !== undefined && RATE_LIMIT_RE.test(rpcError.message)) return true;
+  const data = isRec(rpcError.data) ? rpcError.data : undefined;
+  if (!data) return false;
+  if (data["code"] === 429 || data["status"] === 429 || data["httpStatus"] === 429) return true;
+  const code = pickStr(data, "code");
+  if (code !== undefined && LIMITED_STOPS.has(code.toLowerCase())) return true;
+  const tag = pickStr(data, "type", "reason", "error");
+  return tag !== undefined && RATE_LIMIT_RE.test(tag);
+}
+
+function readErrorRetryAfter(
+  error: string | undefined,
+  rpcError:
+    | {
+        readonly code?: number | undefined;
+        readonly message?: string | undefined;
+        readonly data?: unknown;
+      }
+    | undefined,
+): string | undefined {
+  const data = rpcError && isRec(rpcError.data) ? rpcError.data : undefined;
+  return (
+    pickStr(data, "retryAfter", "retry_after") ??
+    (error !== undefined ? RETRY_AFTER_RE.exec(error)?.[1] : undefined)
+  );
+}
+
 export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = defineRuntime({
   id: ACP_RUNTIME_ID,
   modes: ["turn"],
@@ -112,13 +180,27 @@ export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = d
   start({ profile: { cfg: c }, workspace: cwd }) {
     return { transport: "acp", executable: c.executable, args: c.args, env: c.env, cwd };
   },
-  outcome({ profile, session, text, currentModel, asked, promptResult, error }) {
+  outcome({ profile, session, text, currentModel, asked, promptResult, error, rpcError }) {
     const { usage, costUsd, hasUsage } = priceTurn(promptResult, currentModel, profile.cfg);
     if (asked !== undefined) {
       return { kind: "asked", session: session ?? "", question: asked, usage, costUsd };
     }
-    if (error !== undefined) return { kind: "failed", session, reason: error };
+    if (error !== undefined || rpcError !== undefined) {
+      const reason = error ?? rpcError?.message ?? "ACP RPC error";
+      if (isStructuredRateLimit(rpcError) || (error !== undefined && RATE_LIMIT_RE.test(error))) {
+        const retryAfter = readErrorRetryAfter(error, rpcError);
+        return { kind: "limited", session, ...(retryAfter ? { retryAfter } : {}), reason };
+      }
+      return { kind: "failed", session, reason };
+    }
     const sr = isRec(promptResult) ? promptResult["stopReason"] : undefined;
+    if (typeof sr === "string" && LIMITED_STOPS.has(sr.toLowerCase())) {
+      const rec = isRec(promptResult) ? promptResult : {};
+      const meta = isRec(rec["_meta"]) ? rec["_meta"] : undefined;
+      const retryAfter = readRetryAfter(rec);
+      const reason = pickStr(rec, "reason") ?? pickStr(meta, "reason") ?? `ACP stopReason: ${sr}`;
+      return { kind: "limited", session, ...(retryAfter ? { retryAfter } : {}), reason };
+    }
     if (typeof sr === "string" && sr !== "end_turn") {
       const reason = `ACP stopReason: ${sr}`;
       return hasUsage

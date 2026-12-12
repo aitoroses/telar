@@ -15,6 +15,7 @@ import {
   step,
   t,
   type Profile,
+  type Seating,
   type StandardSchema,
 } from "../src/spec.js";
 import { ACP_RUNTIME_ID, acpRuntime, type AcpRuntimeCfg } from "../src/std.js";
@@ -225,6 +226,136 @@ describe("RuntimePlugin SDK and acpRuntime", () => {
     expect(toRunner?.roles?.["reviewer"]).toEqual({
       runner: "acme/runner/legacy/1",
       options: { model: "new" },
+    });
+  });
+
+  it("types and builds seating.roles.<role>.profiles and refuses setting both profile and profiles", () => {
+    const p1: Profile = {
+      runtime: ACP_RUNTIME_ID,
+      account: "acct-1",
+      cfg: { executable: "agy", args: ["acp"] },
+    };
+    const p2: Profile = {
+      runtime: ACP_RUNTIME_ID,
+      account: "acct-2",
+      cfg: { executable: "agy", args: ["acp"] },
+    };
+    const seating: Seating = {
+      roles: {
+        reviewer: { mode: "turn", profiles: [p1, p2] },
+      },
+    };
+    const reviewer = role("reviewer", { view: "all" });
+    const ops = defineClass("ops", { authorized: [reviewer] });
+    const verdict = contract("verdict", {});
+    const review = protocol("review", {
+      data: fields({ title: t.string({ nonEmpty: true }) }),
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      steps: [step("finish", { from: "open", to: "done", needs: [answer(reviewer, verdict)] })],
+    });
+    const inst = defineInstallation({
+      name: "acme",
+      runtimes: [acpRuntime],
+      spec: () =>
+        installation({
+          name: "acme",
+          roles: [reviewer],
+          classes: [ops],
+          protocols: [review],
+          root: review,
+          roster: { seating: {}, caps: {} },
+        }),
+    });
+
+    const configured = inst.config({ name: "acme", seating });
+    expect(configured.seating?.roles?.["reviewer"]?.profiles).toEqual([p1, p2]);
+
+    const overridden = mergeSeating(
+      { roles: { reviewer: { mode: "turn", profile: p1 } } },
+      { roles: { reviewer: { profiles: [p1, p2] } } },
+    );
+    expect(overridden?.roles?.["reviewer"]).toEqual({ mode: "turn", profiles: [p1, p2] });
+
+    const backToSingle = mergeSeating(
+      { roles: { reviewer: { mode: "turn", profiles: [p1, p2] } } },
+      { roles: { reviewer: { profile: p2 } } },
+    );
+    expect(backToSingle?.roles?.["reviewer"]).toEqual({ mode: "turn", profile: p2 });
+
+    const bothTyped: Seating = {
+      roles: {
+        // @ts-expect-error cannot set both profile and profiles on one role
+        reviewer: { mode: "turn", profile: p1, profiles: [p1, p2] },
+      },
+    };
+    expect(() => inst.config({ name: "acme", seating: bothTyped })).toThrow(RuntimeError);
+    expect(() =>
+      mergeSeating(undefined, {
+        roles: { reviewer: { profile: p1, profiles: [p1, p2] } },
+      }),
+    ).toThrow(/cannot set both profile and profiles/);
+    expect(() => {
+      Reflect.apply(mergeSeating, undefined, [
+        undefined,
+        { roles: { reviewer: { profiles: [] } } },
+      ]);
+    }).toThrow(/must be a non-empty array/);
+  });
+
+  it("classifies explicit rate-limit stopReasons and errors into limited with retryAfter", () => {
+    const profile: Profile<AcpRuntimeCfg> = {
+      runtime: ACP_RUNTIME_ID,
+      account: "acct-1",
+      cfg: { executable: "agy" },
+    };
+    const fromStop = acpRuntime.outcome({
+      profile,
+      session: "sess-lim",
+      text: "",
+      promptResult: {
+        stopReason: "rate_limited",
+        retryAfter: "2026-12-12T04:00:00Z",
+        reason: "account quota reached",
+      },
+    });
+    expect(fromStop).toEqual({
+      kind: "limited",
+      session: "sess-lim",
+      retryAfter: "2026-12-12T04:00:00Z",
+      reason: "account quota reached",
+    });
+
+    const fromErr = acpRuntime.outcome({
+      profile,
+      session: "sess-lim-2",
+      text: "",
+      error: "ACP_RPC_ERROR: 429 Too Many Requests (retryAfter: 2026-12-12T04:05:00Z)",
+    });
+    expect(fromErr).toEqual({
+      kind: "limited",
+      session: "sess-lim-2",
+      retryAfter: "2026-12-12T04:05:00Z",
+      reason: "ACP_RPC_ERROR: 429 Too Many Requests (retryAfter: 2026-12-12T04:05:00Z)",
+    });
+
+    const fromStructured = acpRuntime.dispatch("runtime:outcome", {
+      profile,
+      session: "sess-lim-3",
+      text: "",
+      error: "Request failed",
+      rpcError: {
+        code: 429,
+        message: "Request failed",
+        data: { retryAfter: "2026-12-12T04:10:00Z" },
+      },
+    });
+    expect(fromStructured).toEqual({
+      kind: "limited",
+      session: "sess-lim-3",
+      retryAfter: "2026-12-12T04:10:00Z",
+      reason: "Request failed",
     });
   });
 

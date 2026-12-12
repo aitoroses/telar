@@ -225,7 +225,7 @@ impl HostSession {
         self.run_loaded_pass_with_clock(clock, err)
     }
 
-    fn run_loaded_pass_with_clock(
+    pub(super) fn run_loaded_pass_with_clock(
         &mut self,
         clock: &dyn Clock,
         err: &mut impl Write,
