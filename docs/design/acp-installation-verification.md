@@ -10,7 +10,7 @@ The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the tabl
 
 | Part | Role | Done-when | State |
 | --- | --- | --- | --- |
-| 2 | reviewer | A real reading completes; its `work-recorded` carries outcome, profile, session and usd; no adapter process and no `activePgid` between turns | pending |
+| 2 | reviewer | A real reading completes; its `work-recorded` carries outcome, profile, session and usd; no adapter process and no `activePgid` between turns | blocked: first turn timed out after 60 s (see [Failures](#failures)) |
 | 3 | reviewer | A limited turn advances to the next profile in the same pass; telar-core names no adapter or account | pending |
 | 4 | reviewer | An ended seat's `seat-roots/<seat>` and worktree are gone; a host restart sweeps the roots of ended seats | pending |
 | 5 | any moved role | A seat asked through `telar send` runs `telar ask`; its turn records outcome `asked`; the question reaches the User's inbox | pending |
@@ -55,7 +55,7 @@ Paths are relative to the telar config directory (`~/.config/telar`). Each chang
 
 ### Change 1: profiles in `accounts.ts`
 
-Adds `acpProfiles`; no role uses it yet.
+Adds `acpProfiles`; no role uses it yet. Applied on the host at 09:31 UTC with one fix: `CLAUDE_CONFIG_DIR` holds the absolute path, because env values do not expand `~` (shown as `~` below).
 
 ```diff
 --- a/accounts.ts
@@ -109,7 +109,11 @@ Adds `acpProfiles`; no role uses it yet.
 +} as const;
 ```
 
-`telar check` on the host: pending.
+`telar check` on the host:
+
+```text
+CHECKED telar (3 scenarios, replay ok)
+```
 
 ### Change 2: reviewer on the runtime
 
@@ -157,7 +161,7 @@ No matching cases.
  });
 ```
 
-`telar check` on the host: pending.
+`telar check` on the host passed with the same output. The first reviewer turn on the runtime failed (see [Failures](#failures)), and the conductor session reverted change 2 the same day, so the reviewer is back on `guild/runner/bb/1`. Change 1 stays.
 
 ## Part 2: reviewer turn on the runtime
 
@@ -199,4 +203,16 @@ Pending.
 
 ## Failures
 
-None yet.
+### Reviewer turn timed out after 60 s (change 2 reverted)
+
+Reading c-000317 (the reviewer reading of c-000315) opened at 09:30:25 UTC on the bb runner as seat s-000303. Change 2 settled that seat at 09:31:29 and bound s-000304 on `guild/runtime/acp/1` at 09:31:37. Its first turn ended at 09:32:41 in the host log:
+
+```text
+2026-12-12T09:32:41.213Z seat s-000304: ACP_IO_ERROR: process timed out after 60000ms
+```
+
+After the revert, s-000304 closed at 09:32:44 and s-000305 bound on the bb runner (`telar case c-000317 --story --all`).
+
+Cause: the host bounds the whole ACP turn by `seating.wakeTimeoutMs` (default 60 s, at most 300 s). `execute_one_profile_turn` passes `ctx.config.seating.wake_timeout_ms` to `prepare_acp_turn`, which uses it unless `runtime:start` returns `timeoutMs` (`crates/telar-cli/src/cli/lib/host_runner.rs`, `acp_client.rs`). `acpRuntime.start` never returns `timeoutMs`, and `AcpRuntimeCfg` has no field for it, so no installation can give a reading or a build more than 300 s. The turn also runs inline in the host pass (`run_acp_turn` drives the adapter synchronously, and the host spawns no thread for it), so a longer limit alone would stall every other seat, gate and merge on the host for the length of each turn. This needs a larger engine change than the small fix this outcome may carry, so it is escalated.
+
+The pre-move check ran at about 09:20 UTC, when no reviewer case was open. c-000317 opened between that check and the move, so the move settled a reviewer seat that had just bound. Each later move repeats the check right before the config change.
