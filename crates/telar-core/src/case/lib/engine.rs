@@ -347,8 +347,11 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     #[must_use]
     pub fn active_wait(&self, case_id: &CaseId) -> Option<&ActiveWait> {
-        let rec = self.reducer.table().cases.get(case_id)?;
-        rec.active_wait.as_ref()
+        self.reducer
+            .table()
+            .cases
+            .get(case_id)
+            .and_then(|rec| rec.active_wait.as_ref())
     }
 
     #[must_use]
@@ -659,8 +662,12 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     #[must_use]
     pub fn pending_actions(&self) -> Vec<PendingAction> {
-        let pending = &self.reducer.table().pending_actions;
-        pending.values().cloned().collect()
+        self.reducer
+            .table()
+            .pending_actions
+            .values()
+            .cloned()
+            .collect()
     }
 
     pub fn record_action_result(

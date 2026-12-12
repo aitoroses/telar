@@ -301,12 +301,12 @@ mod tests {
             (1, vec![String::from("asked")])
         );
         let ask_id = rows(&inbox(&w))[0].0.clone();
-        let out = w
-            .telar()
-            .args(["reply", &ask_id, "Keep it.", "--json"])
-            .output();
-        let reply: Value = serde_json::from_slice(&out.unwrap().stdout).unwrap();
-        let id = reply["id"].as_str().unwrap().to_owned();
+        let out = w.telar().args(["reply", &ask_id, "Keep it."]).output();
+        let text = String::from_utf8(out.unwrap().stdout).unwrap();
+        let recorded = text
+            .trim()
+            .strip_prefix(&format!("REPLY_RECORDED {ask_id} "));
+        let id = recorded.unwrap().to_owned();
         w.host_once();
         assert_eq!(agent.turns(), 2, "the reply wakes the standing-only seat");
         let with_id = |e: &&Value| e["method"] == "session/prompt" && e.to_string().contains(&id);

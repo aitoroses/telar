@@ -7,11 +7,10 @@ use super::draft::{
 };
 use super::home::CliEnv;
 use super::refusal::{cli_refusal, render_refusal};
-use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::path::PathBuf;
-use telar_core::case::{REPLY_INPUT, REPLY_READ_INPUT, Refusal, SeatReply};
+use telar_core::case::{REPLY_INPUT, REPLY_READ_INPUT};
 use telar_core::protocol::FactId;
 use telar_core::seat::SeatId;
 use telar_powers::process::ExitCode;
@@ -50,15 +49,6 @@ impl ReplyArgs {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TrailReply {
-    id: String,
-    ask_id: String,
-    seat: String,
-    answer: String,
-}
-
 pub(super) fn cmd_reply<O: Write, E: Write>(
     args: &ReplyArgs,
     cli_env: &CliEnv,
@@ -91,18 +81,18 @@ pub(super) fn cmd_reply<O: Write, E: Write>(
     };
     let recorded = append_reply(&mut opened, &ask_id, &answer);
     close_plugins(&opened.plugins, streams.err)?;
-    match (recorded, args.format()) {
-        (Ok(reply), Format::Json) => {
-            let encoded = serde_json::to_string(&reply).map_err(io::Error::other)?;
-            writeln!(streams.out, "{encoded}")?;
-            Ok(ExitCode::SUCCESS)
+    let (id, seat) = match recorded {
+        Ok(pair) => pair,
+        Err(msg) => return streams.failed(&msg),
+    };
+    match args.format() {
+        Format::Json => {
+            let doc = json!({"id": id, "askId": ask_id.as_str(), "seat": seat, "answer": answer});
+            writeln!(streams.out, "{doc}")?;
         }
-        (Ok(reply), Format::Text) => {
-            writeln!(streams.out, "REPLY_RECORDED {} {}", reply.ask_id, reply.id)?;
-            Ok(ExitCode::SUCCESS)
-        }
-        (Err(msg), _) => streams.failed(&msg),
+        Format::Text => writeln!(streams.out, "REPLY_RECORDED {ask_id} {id}")?,
     }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn read_answer(args: &ReplyArgs) -> Result<String, String> {
@@ -140,41 +130,43 @@ fn parse_ask_id(raw: &str) -> Result<FactId, String> {
         })
 }
 
-fn not_open(ask_id: &FactId) -> Refusal {
-    cli_refusal(
-        "QUESTION_NOT_OPEN",
-        format!("no active seat has an open question {ask_id} on this trail"),
-        "Run telar status and reply to an id listed under inbox in the same instance.",
-    )
-}
-
 fn append_reply(
     opened: &mut OpenedTrail,
     ask_id: &FactId,
     answer: &str,
-) -> Result<TrailReply, String> {
-    let engine = &opened.engine;
-    let asker = engine
+) -> Result<(String, String), String> {
+    let asker = (opened.engine)
         .open_questions()
         .into_iter()
         .find(|q| &q.id == ask_id);
-    let seat = asker
-        .map(|q| q.seat)
-        .ok_or_else(|| render_refusal(&not_open(ask_id)))?;
+    let seat = asker.map(|q| q.seat).ok_or_else(|| {
+        render_refusal(&cli_refusal(
+            "QUESTION_NOT_OPEN",
+            format!("no active seat has an open question {ask_id} on this trail"),
+            "Run telar status and reply to an id listed under inbox in the same instance.",
+        ))
+    })?;
     let record = json!({"askId": ask_id.as_str(), "seat": seat.as_str(), "answer": answer});
-    let obs = build_input_observation(engine, REPLY_INPUT, record)?;
-    let provenance = format!("{REPLY_INPUT}:{ask_id}");
-    let entry = (opened
-        .engine
-        .record_extension_observation(obs, Some(provenance)))
-    .map_err(|e| engine_err(&e))?;
+    let id = record_input(
+        opened,
+        REPLY_INPUT,
+        record,
+        format!("{REPLY_INPUT}:{ask_id}"),
+    )?;
+    Ok((id, seat.to_string()))
+}
+
+fn record_input(
+    opened: &mut OpenedTrail,
+    input: &str,
+    record: Value,
+    by: String,
+) -> Result<String, String> {
+    let obs = build_input_observation(&opened.engine, input, record)?;
+    let recorded = opened.engine.record_extension_observation(obs, Some(by));
+    let id = recorded.map_err(|e| engine_err(&e))?.id().to_string();
     opened.commit()?;
-    Ok(TrailReply {
-        id: entry.id().as_str().to_owned(),
-        ask_id: ask_id.as_str().to_owned(),
-        seat: seat.as_str().to_owned(),
-        answer: answer.to_owned(),
-    })
+    Ok(id)
 }
 
 pub(super) fn read_reply(
@@ -183,22 +175,8 @@ pub(super) fn read_reply(
     id: &FactId,
 ) -> Option<Result<String, String>> {
     let replies = opened.engine.seat_replies(seat);
-    let reply = replies.into_iter().find(|r| &r.id == id)?;
-    Some(record_reply_read(opened, seat, &reply))
-}
-
-fn record_reply_read(
-    opened: &mut OpenedTrail,
-    seat: &SeatId,
-    reply: &SeatReply,
-) -> Result<String, String> {
-    let record = json!({"seat": seat.as_str(), "replyId": reply.id.as_str()});
-    let obs = build_input_observation(&opened.engine, REPLY_READ_INPUT, record)?;
-    (opened
-        .engine
-        .record_extension_observation(obs, Some(seat.as_str().to_owned())))
-    .map_err(|e| engine_err(&e))?;
-    opened.commit()?;
-    let (ask, id) = (&reply.ask_id, &reply.id);
-    Ok(format!("READ_RECORDED {ask} {seat} {id} (1 entries)"))
+    let ask = replies.into_iter().find(|r| &r.id == id)?.ask_id;
+    let record = json!({"seat": seat.as_str(), "replyId": id.as_str()});
+    let recorded = record_input(opened, REPLY_READ_INPUT, record, seat.to_string());
+    Some(recorded.map(|_| format!("READ_RECORDED {ask} {seat} {id} (1 entries)")))
 }

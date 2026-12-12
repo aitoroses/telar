@@ -978,31 +978,47 @@ fn optional_step_line(lbl: &str, idx: usize, step: &ShowOptionalStepDoc, mode: S
 
 fn render_unread(unread: &[ShowMessageDoc], mode: ShowMode, lines: &mut Vec<Line>) {
     for (idx, msg) in unread.iter().enumerate() {
-        let src = |text, style, field| sourced(text, style, format!("/unread/{idx}/{field}"));
-        let kind = format_compact_meta(&msg.kind, mode);
         lines.push(labeled_row(
             if idx == 0 { "unread" } else { "" },
             vec![
-                src(msg.message.clone(), Style::Id, "message"),
+                sourced(
+                    msg.message.clone(),
+                    Style::Id,
+                    format!("/unread/{idx}/message"),
+                ),
                 Span::gap(1),
-                src(msg.case.clone(), Style::Id, "case"),
+                sourced(msg.case.clone(), Style::Id, format!("/unread/{idx}/case")),
                 Span::gap(1),
-                src(kind, Style::Plain, "kind"),
+                sourced(
+                    format_compact_meta(&msg.kind, mode),
+                    Style::Plain,
+                    format!("/unread/{idx}/kind"),
+                ),
                 Span::gap(2),
-                src(msg.command.clone(), Style::Id, "command"),
+                sourced(
+                    msg.command.clone(),
+                    Style::Id,
+                    format!("/unread/{idx}/command"),
+                ),
             ],
         ));
         if let Some(text) = &msg.text {
-            let shown = format_message_text(text, mode);
-            lines.push(labeled_row("", vec![src(shown, Style::Plain, "text")]));
+            let shown_text = format_message_text(text, mode);
+            lines.push(labeled_row(
+                "",
+                vec![sourced(
+                    shown_text,
+                    Style::Plain,
+                    format!("/unread/{idx}/text"),
+                )],
+            ));
         }
     }
 }
 
 fn render_replies(doc: &ShowDoc, mode: ShowMode, lines: &mut Vec<Line>) {
-    if !doc.replies.is_empty() && (!doc.debts.is_empty() || !doc.unread.is_empty()) {
-        lines.push(Vec::new());
-    }
+    let gap_before = !doc.replies.is_empty() && (!doc.debts.is_empty() || !doc.unread.is_empty());
+    lines.extend(gap_before.then(Vec::new));
     for (idx, reply) in doc.replies.iter().enumerate() {
         let src = |text, style, field| sourced(text, style, format!("/replies/{idx}/{field}"));
         let id = || src(reply.id.clone(), Style::Id, "id");
@@ -1012,10 +1028,8 @@ fn render_replies(doc: &ShowDoc, mode: ShowMode, lines: &mut Vec<Line>) {
         lines.push(labeled_row(if idx == 0 { "reply" } else { "" }, head));
         for (label, text) in [("question", &reply.question), ("answer", &reply.answer)] {
             let shown = src(format_message_text(text, mode), Style::Plain, label);
-            lines.push(labeled_row(
-                "",
-                vec![Span::label(label), Span::gap(1), shown],
-            ));
+            let row = vec![Span::label(label), Span::gap(1), shown];
+            lines.push(labeled_row("", row));
         }
     }
 }
