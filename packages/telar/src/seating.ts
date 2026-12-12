@@ -34,6 +34,8 @@ export interface RoleSeatingBase {
   readonly profile?: Profile | undefined;
   readonly profiles?: readonly [Profile, ...Profile[]] | undefined;
   readonly mode?: RuntimeMode | undefined;
+  /** Surface plugin id where `telar attach` opens this role's seat when no `--surface` is given. */
+  readonly surface?: string | undefined;
 }
 
 type RoleProfileChoice =
@@ -151,6 +153,7 @@ export function mergeSeating(
       machine: _machine,
       profileHook: _profileHook,
       mode: _m,
+      surface: _sf,
       ...noProfile
     } = prev;
     const base = hasRuntime ? restForRuntime : entry.runner !== undefined ? noProfile : prev;

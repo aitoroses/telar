@@ -73,7 +73,7 @@ mod pool {
         pass(&mut session, 1_797_069_605_000);
         assert!(session.has_turns());
         session
-            .fail_pass(
+            .stop(
                 &ManualClock::new(TimestampMs::new(1_797_069_610_000)),
                 &mut Vec::new(),
             )
@@ -137,7 +137,7 @@ mod pool {
             assert_eq!(state.in_flight_cases, Vec::<String>::new());
         }
         session
-            .fail_pass(
+            .stop(
                 &ManualClock::new(TimestampMs::new(1_797_069_605_000)),
                 &mut Vec::new(),
             )
@@ -160,7 +160,7 @@ mod pool {
 
         let clock = ManualClock::new(TimestampMs::new(1_797_069_605_000));
         let mut err = Vec::new();
-        session.fail_pass(&clock, &mut err).unwrap();
+        session.stop(&clock, &mut err).unwrap();
         assert!(!session.has_turns());
         assert!(String::from_utf8(err).unwrap().contains("ERROR"));
         assert_eq!(fs::read_to_string(&cnt).unwrap().trim(), "1");
@@ -231,7 +231,7 @@ mod pool {
         });
 
         let utc = ManualClock::new(TimestampMs::new(1_797_069_600_000));
-        session.fail_pass(&utc, &mut Vec::new()).unwrap();
+        session.stop(&utc, &mut Vec::new()).unwrap();
         assert!(
             advanced.load(Ordering::SeqCst),
             "the host detached before its monotonic time advanced"
@@ -327,7 +327,7 @@ mod pool {
         assert!(hold_host_lock(&home).is_err());
 
         let utc = ManualClock::new(TimestampMs::new(1_797_069_605_000));
-        session.fail_pass(&utc, &mut Vec::new()).unwrap();
+        session.stop(&utc, &mut Vec::new()).unwrap();
         if after_teardown {
             held.recv().unwrap();
         }

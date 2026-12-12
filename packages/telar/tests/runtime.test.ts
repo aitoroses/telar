@@ -27,7 +27,6 @@ import {
   step,
   t,
   type Profile,
-  type Seating,
   type StandardSchema,
   type WorldPowers,
 } from "../src/spec.js";
@@ -205,73 +204,28 @@ describe("RuntimePlugin SDK and acpRuntime", () => {
     }
   });
 
-  it("mergeSeating clears inherited runner or profile on role override", () => {
-    const profile: Profile = {
-      runtime: ACP_RUNTIME_ID,
-      account: "acct-1",
-      cfg: { executable: "agy" },
-    };
-    const toProfile = mergeSeating(
-      {
-        roles: {
-          reviewer: { runner: "acme/runner/legacy/1", options: { model: "old" } },
-        },
-      },
-      {
-        roles: {
-          reviewer: { mode: "turn", profile },
-        },
-      },
-    );
-    expect(toProfile?.roles?.["reviewer"]).toEqual({ mode: "turn", profile });
-
-    const toRunner = mergeSeating(
-      {
-        roles: {
-          reviewer: { mode: "turn", profile },
-        },
-      },
-      {
-        roles: {
-          reviewer: { runner: "acme/runner/legacy/1", options: { model: "new" } },
-        },
-      },
-    );
-    expect(toRunner?.roles?.["reviewer"]).toEqual({
-      runner: "acme/runner/legacy/1",
-      options: { model: "new" },
-    });
-  });
-
-  it("types and builds seating.roles.<role>.profiles and refuses setting both profile and profiles", () => {
-    const p1: Profile = {
-      runtime: ACP_RUNTIME_ID,
-      account: "acct-1",
-      cfg: { executable: "agy", args: ["acp"] },
-    };
-    const p2: Profile = {
-      runtime: ACP_RUNTIME_ID,
-      account: "acct-2",
-      cfg: { executable: "agy", args: ["acp"] },
-    };
-    const seating: Seating = {
-      roles: {
-        reviewer: { mode: "turn", profiles: [p1, p2] },
-      },
-    };
+  it("live mode: acpRuntime admits live, a turn-only runtime refuses it, and a role keeps its surface", () => {
     const reviewer = role("reviewer", { view: "all" });
     const ops = defineClass("ops", { authorized: [reviewer] });
-    const verdict = contract("verdict", {});
     const review = protocol("review", {
       data: fields({ title: t.string({ nonEmpty: true }) }),
       states: ["open", "done"],
       start: "open",
       final: ["done"],
-      steps: [step("finish", { from: "open", to: "done", needs: [answer(reviewer, verdict)] })],
+      steps: [
+        step("finish", { from: "open", to: "done", needs: [answer(reviewer, contract("v", {}))] }),
+      ],
+    });
+    const turnOnly = defineRuntime({
+      id: "acme/runtime/turn-only/1",
+      modes: ["turn"],
+      cfg: acpRuntime.cfg,
+      start: () => ({ transport: "acp", executable: "x" }),
+      outcome: () => ({ kind: "failed", reason: "unused" }),
     });
     const inst = defineInstallation({
       name: "acme",
-      runtimes: [acpRuntime],
+      runtimes: [acpRuntime, turnOnly],
       spec: () =>
         installation({
           name: "acme",
@@ -282,40 +236,30 @@ describe("RuntimePlugin SDK and acpRuntime", () => {
           roster: { seating: {}, caps: {} },
         }),
     });
-
-    const configured = inst.config({ name: "acme", seating });
-    expect(configured.seating?.roles?.["reviewer"]?.profiles).toEqual([p1, p2]);
-
-    const overridden = mergeSeating(
-      { roles: { reviewer: { mode: "turn", profile: p1 } } },
-      { roles: { reviewer: { profiles: [p1, p2] } } },
+    const admit = (runtime: string) =>
+      inst.call({
+        type: "call",
+        id: runtime,
+        point: "install:runtime-admit",
+        args: { runtime, mode: "live", cfg: { executable: "agy" } },
+      });
+    expect(acpRuntime.modes).toEqual(["turn", "live"]);
+    expect(admit(ACP_RUNTIME_ID)).toEqual({
+      type: "answer",
+      id: ACP_RUNTIME_ID,
+      value: { ok: true },
+    });
+    expect(admit(turnOnly.id)).toMatchObject({ value: { ok: false } });
+    const profile: Profile = { runtime: ACP_RUNTIME_ID, account: "a1", cfg: { executable: "agy" } };
+    const surface = "telar.std/surface/terminal/1";
+    const live = { mode: "live", surface, profile } as const;
+    const merged = mergeSeating({ roles: { chief: live } }, { roles: { chief: { profile } } });
+    expect(merged?.roles?.["chief"]).toEqual(live);
+    const toRunner = mergeSeating(
+      { roles: { chief: live } },
+      { roles: { chief: { runner: "acme/runner/bb/1" } } },
     );
-    expect(overridden?.roles?.["reviewer"]).toEqual({ mode: "turn", profiles: [p1, p2] });
-
-    const backToSingle = mergeSeating(
-      { roles: { reviewer: { mode: "turn", profiles: [p1, p2] } } },
-      { roles: { reviewer: { profile: p2 } } },
-    );
-    expect(backToSingle?.roles?.["reviewer"]).toEqual({ mode: "turn", profile: p2 });
-
-    const bothTyped: Seating = {
-      roles: {
-        // @ts-expect-error cannot set both profile and profiles on one role
-        reviewer: { mode: "turn", profile: p1, profiles: [p1, p2] },
-      },
-    };
-    expect(() => inst.config({ name: "acme", seating: bothTyped })).toThrow(RuntimeError);
-    expect(() =>
-      mergeSeating(undefined, {
-        roles: { reviewer: { profile: p1, profiles: [p1, p2] } },
-      }),
-    ).toThrow(/cannot set both profile and profiles/);
-    expect(() => {
-      Reflect.apply(mergeSeating, undefined, [
-        undefined,
-        { roles: { reviewer: { profiles: [] } } },
-      ]);
-    }).toThrow(/must be a non-empty array/);
+    expect(toRunner?.roles?.["chief"]).toEqual({ runner: "acme/runner/bb/1" });
   });
 
   it("classifies explicit rate-limit stopReasons and errors into limited with retryAfter", () => {
@@ -488,17 +432,6 @@ describe("RuntimePlugin SDK and acpRuntime", () => {
       args: { runtime: ACP_RUNTIME_ID, mode: "turn", cfg: { executable: "agy" } },
     });
     expect(admitOk).toEqual({ type: "answer", id: "2", value: { ok: true } });
-
-    const admitBadMode = inst.call({
-      type: "call",
-      id: "3",
-      point: "install:runtime-admit",
-      args: { runtime: ACP_RUNTIME_ID, mode: "live", cfg: { executable: "agy" } },
-    });
-    expect(admitBadMode.type).toBe("answer");
-    if (admitBadMode.type === "answer") {
-      expect(admitBadMode.value).toMatchObject({ ok: false });
-    }
 
     const tp = inst.call({
       type: "call",

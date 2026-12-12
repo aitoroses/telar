@@ -246,7 +246,7 @@ function parseSince(tr: string | undefined, afterMs: number, cfg: AcpRuntimeCfg)
 
 export const acpRuntime: RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg> = defineRuntime({
   id: ACP_RUNTIME_ID,
-  modes: ["turn"],
+  modes: ["turn", "live"],
   cfg: acpCfgSchema,
   start({ profile: { cfg: c }, workspace: cwd }) {
     const { executable, args, env, timeoutMs } = c;

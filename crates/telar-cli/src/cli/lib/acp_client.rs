@@ -44,6 +44,39 @@ pub(super) trait AcpTurnHooks {
     fn on_session(&mut self, sid: &str) -> Result<(), String>;
     fn cancel_requested(&self) -> bool;
     fn on_cancel_sent(&mut self) {}
+    fn take_open(&mut self) -> Option<OpenAdapter> {
+        None
+    }
+    fn keep_open(&mut self, open: OpenAdapter) -> Option<OpenAdapter> {
+        Some(open)
+    }
+}
+
+pub(super) struct OpenAdapter {
+    process: GrantedStdioProcess,
+    group: LiveGroup,
+    session: String,
+    model: Option<String>,
+    next_id: u64,
+}
+
+impl OpenAdapter {
+    pub(super) const fn group(&self) -> &LiveGroup {
+        &self.group
+    }
+
+    pub(super) fn close(self) -> Option<GroupExit> {
+        if self.group.exit().is_none() {
+            drop(self.process.close_stdin_and_wait_timeout(CLOSE_WAIT));
+        }
+        self.group.exit()
+    }
+
+    const fn next_rpc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = id.saturating_add(1);
+        id
+    }
 }
 
 struct AcpState {
@@ -204,7 +237,7 @@ fn resolve_declared_shared_cache<'a>(
 
 pub(super) fn run_acp_turn(
     (pv, req): (&Value, &StdioRequest),
-    (sref, prompt): (Option<&str>, &str),
+    (sref, prompt): (Option<&str>, Option<&str>),
     hooks: &mut dyn AcpTurnHooks,
 ) -> Result<AcpRunOut, String> {
     let started_at = format_utc_iso(now_utc_ms()?);
@@ -232,48 +265,84 @@ pub(super) fn run_acp_turn(
 
 fn drive_acp(
     req: &StdioRequest,
-    prompt: &str,
+    prompt: Option<&str>,
     st: &mut AcpState,
     hooks: &mut dyn AcpTurnHooks,
 ) -> Result<Value, AcpFailure> {
+    let mut open = match hooks.take_open() {
+        Some(open) => open,
+        None => open_acp(req, st, hooks)?,
+    };
+    (st.session, st.model) = (Some(open.session.clone()), open.model.clone());
+    let res = prompt.map_or(Ok(Value::Null), |text| {
+        prompt_acp(&mut open, text, st, hooks)
+    });
+    let unkept = if res.is_ok() && !hooks.cancel_requested() {
+        hooks.keep_open(open)
+    } else {
+        Some(open)
+    };
+    match unkept {
+        Some(open) => close_acp(open, hooks).and(res),
+        None => res,
+    }
+}
+
+fn open_acp(
+    req: &StdioRequest,
+    st: &mut AcpState,
+    hooks: &mut dyn AcpTurnHooks,
+) -> Result<OpenAdapter, AcpFailure> {
     let pw = granted_process(&req.executable, &req.args).map_err(AcpFailure::msg)?;
     hooks.on_before_spawn().map_err(AcpFailure::msg)?;
-    let mut p = match pw.spawn_stdio_with(req) {
+    let process = match pw.spawn_stdio_with(req) {
         Ok(p) => p,
         Err(e) => {
             drop(hooks.on_spawn_failed());
             return Err(AcpFailure::msg(format!("ACP_SPAWN_ERROR: {e}")));
         }
     };
-    let live = p.group_handle();
-    let res = match hooks.on_spawn(&live) {
-        Ok(()) => drive_acp_session(&mut p, (req, prompt), st, hooks),
-        Err(err) => Err(AcpFailure::msg(err)),
+    let group = process.group_handle();
+    let mut open = OpenAdapter {
+        process,
+        group,
+        session: String::new(),
+        model: None,
+        next_id: 1,
     };
-    if live.exit().is_none() {
-        drop(p.close_stdin_and_wait_timeout(CLOSE_WAIT));
+    let started = hooks
+        .on_spawn(&open.group)
+        .map_err(AcpFailure::msg)
+        .and_then(|()| start_session(&mut open, req, st, hooks));
+    match started {
+        Ok(()) => Ok(open),
+        Err(e) => Err(close_acp(open, hooks).err().unwrap_or(e)),
     }
-    match live.exit() {
-        Some(GroupExit::Gone) => hooks.on_group_gone().map_err(AcpFailure::msg).and(res),
+}
+
+fn close_acp(open: OpenAdapter, hooks: &mut dyn AcpTurnHooks) -> Result<(), AcpFailure> {
+    match open.close() {
+        Some(GroupExit::Gone) => hooks.on_group_gone().map_err(AcpFailure::msg),
         Some(GroupExit::Unproven) | None => Err(AcpFailure::msg(String::from(
             "ACP_GROUP_ALIVE: live shutdown did not confirm group exit",
         ))),
     }
 }
 
-fn drive_acp_session(
-    p: &mut GrantedStdioProcess,
-    (req, prompt): (&StdioRequest, &str),
+fn start_session(
+    open: &mut OpenAdapter,
+    req: &StdioRequest,
     st: &mut AcpState,
     hooks: &mut dyn AcpTurnHooks,
-) -> Result<Value, AcpFailure> {
+) -> Result<(), AcpFailure> {
     let mut w = PromptWatch {
         session_id: None,
         text: &mut st.text,
         hooks,
     };
     let init = json!({ "protocolVersion": 1, "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false }, "clientInfo": { "name": "telar", "version": env!("CARGO_PKG_VERSION") } });
-    drop(rpc(p, (1, "initialize", &init), &mut w)?);
+    let id = open.next_rpc_id();
+    drop(rpc(&mut open.process, (id, "initialize", &init), &mut w)?);
     let cwd = req
         .cwd
         .as_deref()
@@ -287,8 +356,9 @@ fn drive_acp_session(
             )
         },
     );
-    let sr = rpc(p, (2, m, &sp), &mut w)?;
-    st.model = jstr(&sr, "/models/currentModelId").map(ToOwned::to_owned);
+    let id = open.next_rpc_id();
+    let sr = rpc(&mut open.process, (id, m, &sp), &mut w)?;
+    open.model = jstr(&sr, "/models/currentModelId").map(ToOwned::to_owned);
     if st.session.is_none() {
         let id = jstr(&sr, "/sessionId").ok_or_else(|| {
             AcpFailure::msg(String::from("ACP_PROTOCOL_ERROR: missing sessionId"))
@@ -296,10 +366,25 @@ fn drive_acp_session(
         st.session = Some(id.to_owned());
         w.hooks.on_session(id).map_err(AcpFailure::msg)?;
     }
-    let sid = st.session.as_deref().unwrap_or_default();
-    let pq = json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": prompt }] });
-    (w.session_id, *w.text) = (Some(sid), String::new());
-    rpc(p, (3, "session/prompt", &pq), &mut w)
+    open.session = st.session.clone().unwrap_or_default();
+    Ok(())
+}
+
+fn prompt_acp(
+    open: &mut OpenAdapter,
+    prompt: &str,
+    st: &mut AcpState,
+    hooks: &mut dyn AcpTurnHooks,
+) -> Result<Value, AcpFailure> {
+    let pq = json!({ "sessionId": open.session, "prompt": [{ "type": "text", "text": prompt }] });
+    let id = open.next_rpc_id();
+    st.text.clear();
+    let mut w = PromptWatch {
+        session_id: Some(&open.session),
+        text: &mut st.text,
+        hooks,
+    };
+    rpc(&mut open.process, (id, "session/prompt", &pq), &mut w)
 }
 
 struct PromptWatch<'a> {

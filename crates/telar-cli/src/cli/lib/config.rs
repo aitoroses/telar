@@ -50,6 +50,7 @@ pub(super) struct RoleSeatingConfig {
     pub machine: Option<String>,
     pub profile_hook: Option<String>,
     pub run_mode: Option<String>,
+    pub surface: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +85,16 @@ impl SeatingConfig {
             .get(role)
             .and_then(|r| r.runner.as_deref())
             .or(self.runner.as_deref())
+    }
+
+    pub(super) fn is_live(&self, role: &str) -> bool {
+        self.roles
+            .get(role)
+            .is_some_and(|r| r.run_mode.as_deref() == Some("live"))
+    }
+
+    pub(super) fn role_surface(&self, role: &str) -> Option<&str> {
+        self.roles.get(role).and_then(|r| r.surface.as_deref())
     }
 
     pub(super) fn effective_profiles(&self, role: &str) -> &[ProfileConfig] {
@@ -262,15 +273,7 @@ fn parse_role_seating(role: &str, val: &ExactJson) -> Result<RoleSeatingConfig, 
     let options = parse_options_map(&format!("seating.roles.{role}.options"), val.get("options"))?;
     let runner = opt_str(val, "runner");
     let (profiles, profile_list) = parse_role_profiles(role, val)?;
-    let run_mode = match val.get("mode") {
-        None | Some(ExactJson::Null) => None,
-        Some(ExactJson::String(s)) if s == "turn" || s == "live" => Some(s.clone()),
-        _ => {
-            return Err(format!(
-                "INVALID_CONFIG: seating.roles.{role}.mode must be \"turn\" or \"live\""
-            ));
-        }
-    };
+    let run_mode = parse_run_mode(role, val.get("mode"), &profiles)?;
     if runner.is_some() && !profiles.is_empty() {
         return Err(format!(
             "INVALID_CONFIG: seating.roles.{role}: cannot set both runner and profile"
@@ -303,7 +306,26 @@ fn parse_role_seating(role: &str, val: &ExactJson) -> Result<RoleSeatingConfig, 
         machine,
         profile_hook,
         run_mode,
+        surface: parse_opt_non_empty_str(val, "surface", &format!("seating.roles.{role}.surface"))?,
     })
+}
+
+fn parse_run_mode(
+    role: &str,
+    raw: Option<&ExactJson>,
+    profiles: &[ProfileConfig],
+) -> Result<Option<String>, String> {
+    let path = format!("seating.roles.{role}.mode");
+    match raw {
+        None | Some(ExactJson::Null) => Ok(None),
+        Some(ExactJson::String(s)) if s == "live" && profiles.is_empty() => Err(format!(
+            "INVALID_CONFIG: {path} \"live\" needs a runtime profile"
+        )),
+        Some(ExactJson::String(s)) if s == "turn" || s == "live" => Ok(Some(s.clone())),
+        _ => Err(format!(
+            "INVALID_CONFIG: {path} must be \"turn\" or \"live\""
+        )),
+    }
 }
 
 fn validate_machine_role(role: &str, name: &str, profiles: &[ProfileConfig]) -> Result<(), String> {

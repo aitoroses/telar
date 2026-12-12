@@ -102,6 +102,7 @@ fn prepare_attach(
     if ac.cfg.seating.effective_profiles(&role).is_empty() {
         return Err(format!("ATTACH_UNSUPPORTED: {role} has no runtime profile"));
     }
+    let surface = surface.or_else(|| ac.cfg.seating.role_surface(&role));
     let sref = SeatRef {
         installation: ac.cfg.name.clone(),
         seat: sid.as_str().to_owned(),

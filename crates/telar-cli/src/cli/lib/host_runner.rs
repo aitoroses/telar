@@ -1,7 +1,7 @@
 pub(super) use self::turn_pass::run_seat_turn_pass;
 use self::turn_pass::{
     adopt_collected_turn, launch_runtime_turn, mark_turn_exit_unproven, pin_lease_account,
-    prepare_fresh_turn,
+    prepare_fresh_turn, reopen_live_seat,
 };
 use super::acp_client::{AcpRunOut, AcpTurnOutcome, PreparedSharedCaches, finish_acp_turn};
 use super::ask::find_seat_ask_since;
@@ -842,10 +842,7 @@ pub(super) fn sweep_ended_seat_roots_for_engine(
 
 fn cleanup_safe(home: &InstallationHome, seat: &str) -> Result<bool, String> {
     let mut state = read_seat_state(home, seat)?;
-    if state.lease.is_some() {
-        return Ok(reconcile_active_launch(home, seat, &mut state)?.is_none());
-    }
-    Ok(true)
+    Ok(state.lease.is_none() || reconcile_active_launch(home, (seat, None), &mut state)?.is_none())
 }
 
 pub(super) fn sweep_closed_seat_state(
@@ -1436,13 +1433,13 @@ impl ActiveLaunchGuard {
     }
 }
 
-const fn current_unproven_launch(state: &SeatRunnerState) -> Option<ActiveLaunchGuard> {
-    if state.launch_unresolved {
+fn current_unproven_launch(st: &SeatRunnerState, owned: Option<u32>) -> Option<ActiveLaunchGuard> {
+    if st.launch_unresolved {
         Some(ActiveLaunchGuard::Unresolved)
-    } else if let Some(pgid) = state.active_pgid {
-        Some(ActiveLaunchGuard::LivePgid(pgid))
-    } else {
+    } else if st.active_pgid == owned {
         None
+    } else {
+        st.active_pgid.map(ActiveLaunchGuard::LivePgid)
     }
 }
 
@@ -1466,13 +1463,13 @@ fn clear_unproven_exit_turn(home: &InstallationHome, seat: &str) -> Result<(), S
 
 fn reconcile_active_launch(
     home: &InstallationHome,
-    seat: &str,
+    (seat, owned): (&str, Option<u32>),
     state: &mut SeatRunnerState,
 ) -> Result<Option<ActiveLaunchGuard>, String> {
     if state.launch_unresolved {
         return Ok(Some(ActiveLaunchGuard::Unresolved));
     }
-    let Some(pgid) = state.active_pgid else {
+    let Some(pgid) = state.active_pgid.filter(|pgid| owned != Some(*pgid)) else {
         host_lease::release(home, seat, state)?;
         return Ok(None);
     };
@@ -1561,7 +1558,7 @@ where
     let role = record.role().as_str().to_owned();
     let binding = record.binding().clone();
     let mut state = read_seat_state(ctx.home, sid.as_str())?;
-    if let Some(guard) = reconcile_active_launch(ctx.home, sid.as_str(), &mut state)? {
+    if let Some(guard) = reconcile_active_launch(ctx.home, (sid.as_str(), None), &mut state)? {
         let cases = seat_case_strings(&trail.engine.seat_cases(sid));
         let notice = record_unproven_exit_stuck(
             ctx.home,
@@ -1929,13 +1926,14 @@ fn runtime_idle_snapshot(ctx: &SeatPassCtx<'_>, id: &str, completed_turns: u64) 
 
 fn pass_runtime_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
     let mut state = read_seat_state(ctx.home, &ctx.seat.id)?;
-    if let Some(guard) = reconcile_active_launch(ctx.home, &ctx.seat.id, &mut state)? {
+    let seat = (ctx.seat.id.as_str(), ctx.turns.idle_pgid(&ctx.seat.id));
+    if let Some(guard) = reconcile_active_launch(ctx.home, seat, &mut state)? {
         return mark_turn_exit_unproven(ctx, &state, guard);
     }
     let sref = seat_ref(ctx, &mut state)?;
     let now = ctx.clock.now_utc_ms();
     let (backed_off, has_error) = seat_backoff_status(ctx, now.as_i64())?;
-    if backed_off || !sync_and_refresh_seat(ctx)? {
+    if backed_off || !sync_and_refresh_seat(ctx)? || reopen_live_seat(ctx, &state)? {
         return Ok(());
     }
     let prev = ctx.home.read_turn(&ctx.seat.id)?;
@@ -1955,8 +1953,7 @@ fn pass_runtime_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
         return apply_pass_outcome(ctx, &id, &mut state, prev.as_ref(), &snap);
     }
     if relaunch {
-        state.last_state = RunnerState::Idle;
-        state.in_flight_cases.clear();
+        (state.last_state, state.in_flight_cases) = (RunnerState::Idle, Vec::new());
         write_seat_state(ctx.home, &ctx.seat.id, &state)?;
     }
     if !ctx.seat.work.has_work() {
@@ -2246,7 +2243,7 @@ fn start_next_profile(
     let len = ctx.profiles.len();
     let start = state.active_profile_index.checked_rem(len).unwrap_or(0);
     for offset in 0..len {
-        if let Some(guard) = current_unproven_launch(state) {
+        if let Some(guard) = current_unproven_launch(state, ctx.turns.idle_pgid(&ctx.seat.id)) {
             return mark_turn_exit_unproven(ctx, state, guard);
         }
         let idx = start.saturating_add(offset).checked_rem(len).unwrap_or(0);
@@ -2387,7 +2384,7 @@ fn execute_one_profile_turn(
         seat: ctx.seat.id.clone(),
         profile_key: profile.key(),
         state: state.clone(),
-        rec,
+        live: ctx.config.seating.is_live(&ctx.seat.role),
     };
     let meta = TurnMeta {
         seat: ctx.seat.clone(),
@@ -2400,8 +2397,9 @@ fn execute_one_profile_turn(
         start_seq,
         woken,
         lease: state.lease.clone(),
+        rec,
     };
-    let launch = (pv, req, dl, sref, eff_prompt);
+    let launch = (pv, req, dl, sref, Some(eff_prompt));
     launch_runtime_turn(ctx, state, (prev, digest, tb), (meta, worker, launch))
 }
 
@@ -2423,14 +2421,15 @@ fn collect_runtime_turn(
     mut meta: TurnMeta,
     done: WorkerDone,
 ) -> Result<(), SeatPassError> {
-    let mut state = done.state;
-    state.lease = meta.lease.take();
-    if let Some(guard) = current_unproven_launch(&state) {
+    let (mut state, owned) = (done.state, ctx.turns.idle_pgid(&ctx.seat.id));
+    (state.lease, meta.rec.thread) = (meta.lease.take(), done.created.unwrap_or(meta.rec.thread));
+    if let Some(guard) = current_unproven_launch(&state, owned) {
         return mark_turn_exit_unproven(ctx, &state, guard);
     }
     let held = (&mut state, done.cancelled);
-    let step = finish_collected_turn(ctx, &meta, held, (done.rec, done.out));
+    let step = finish_collected_turn(ctx, &meta, held, (meta.rec.clone(), done.out));
     if let Ok(ProfileTurnStep::Limited { retry_after_ms, .. }) = &step {
+        ctx.turns.park(&ctx.seat.id)?;
         let idx = state.active_profile_index;
         record_profile_cooldown(ctx, &mut state, &meta.profile, idx, *retry_after_ms)?;
     }

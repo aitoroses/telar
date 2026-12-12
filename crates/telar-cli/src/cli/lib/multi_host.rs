@@ -81,8 +81,15 @@ impl Supervisor {
         }
     }
 
-    fn has_turns(&self) -> bool {
-        self.instances.values().any(SupervisedInstance::has_turns)
+    fn park_for_exec(&mut self) -> bool {
+        let held = self.instances.values().any(SupervisedInstance::has_turns);
+        let sessions = self
+            .instances
+            .values_mut()
+            .filter_map(|i| i.session.as_mut());
+        held || sessions
+            .map(HostSession::park_for_exec)
+            .fold(false, |a, b| a | b)
     }
 
     fn enforce_turns(&mut self) {
@@ -232,7 +239,7 @@ pub(super) fn cmd_host_all<O: Write, E: Write>(
             loop {
                 if let Some(watch) = watch.as_mut() {
                     supervisor.policy.1 =
-                        watch.reexec_if_replaced(streams.err, || supervisor.has_turns())?;
+                        watch.reexec_if_replaced(streams.err, || supervisor.park_for_exec())?;
                 }
                 supervisor.enforce_turns();
                 if let Err(msg) = supervisor.tick(cli_env, &clock) {

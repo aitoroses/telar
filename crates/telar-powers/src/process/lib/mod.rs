@@ -1,8 +1,10 @@
 mod group;
 mod run;
+mod stop;
 
 pub use self::group::{GroupExit, LiveGroup};
 pub use self::run::{CommandOutput, CommandRequest};
+pub use self::stop::StopRequest;
 
 use core::fmt;
 use core::time::Duration;
@@ -205,7 +207,8 @@ fn wait_step(step: Duration) {
     }
 }
 
-fn poll_pgid_gone(pgid: u32, limit: Duration) -> bool {
+#[must_use]
+pub fn wait_pgid_gone(pgid: u32, limit: Duration) -> bool {
     if is_pgid_gone(pgid) {
         return true;
     }
