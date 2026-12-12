@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.32.2](https://github.com/aitoroses/telar/compare/v6.32.1...v6.32.2) (2026-12-12)
+
+
+### Bug Fixes
+
+* **host:** stop paid ACP wakes after an idle turn on unchanged work ([#636](https://github.com/aitoroses/telar/issues/636)) ([d8f7eac](https://github.com/aitoroses/telar/commit/d8f7eac6cbe9924657932cbb36c227781c769ef3)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.32.1](https://github.com/aitoroses/telar/compare/v6.32.0...v6.32.1) (2026-12-12)
 
 
