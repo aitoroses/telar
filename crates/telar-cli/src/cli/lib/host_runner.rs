@@ -3700,12 +3700,12 @@ pub(super) fn build_seat_work(
     }
     let (mut unread_items, mut unread_lines) =
         collect_unread_work(engine, seat, messages, (&mut cases, &mut active_cases));
-    if !debt_items.is_empty() || !unread_items.is_empty() {
-        push_reply_work(engine, seat, (&mut unread_items, &mut unread_lines));
-    }
     let standing_only = !debt_items.is_empty()
         && unread_items.is_empty()
         && standing_debts.len() == debt_items.len();
+    if !debt_items.is_empty() || !unread_items.is_empty() {
+        push_reply_work(engine, seat, (&mut unread_items, &mut unread_lines));
+    }
     let work_cases = if active_cases.is_empty() {
         cases.iter().cloned().collect()
     } else {

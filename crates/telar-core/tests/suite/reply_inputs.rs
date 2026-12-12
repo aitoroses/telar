@@ -9,6 +9,7 @@ mod tests {
     };
     use telar_core::protocol::{
         ExactJson, InstallationSpec, NamespacedName, ProtocolName, RoleName, ValidatorRegistry,
+        parse_exact_json,
     };
     use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::{
@@ -60,19 +61,75 @@ mod tests {
         result.as_ref().is_err_and(invalid)
     }
 
-    fn seated() -> (TestEngine, SeatId) {
-        let mut e = engine();
+    fn seat(e: &mut TestEngine) -> SeatId {
         let version = ExactJson::String(String::from("1.0.0"));
         let data = iter::once((String::from("version"), version)).collect();
         let opened = e.open_case(&ProtocolName::new("release").unwrap(), data);
         let binding = SeatKey::Case {
             case_id: opened.unwrap().case_id,
         };
-        let seat = e
-            .bind_seat(RoleName::new("owner").unwrap(), binding)
-            .unwrap()
-            .seat_id;
+        let bound = e.bind_seat(RoleName::new("owner").unwrap(), binding);
+        bound.unwrap().seat_id
+    }
+
+    fn seated() -> (TestEngine, SeatId) {
+        let mut e = engine();
+        let seat = seat(&mut e);
         (e, seat)
+    }
+
+    fn replay_tampered(e: &TestEngine, from: &str, to: &str) -> Result<(), ReplayError> {
+        replay_from_store(&tampered(e, from, to), e.validators()).map(|_| ())
+    }
+
+    fn tampered(e: &TestEngine, from: &str, to: &str) -> MemoryTrailStore {
+        let mut entries = e.store().read_all().unwrap();
+        for x in entries
+            .iter_mut()
+            .filter(|x| x.kind == "extension-observed")
+        {
+            let raw = x.payload.to_json_string().replace(from, to);
+            x.payload = parse_exact_json(&raw).unwrap();
+        }
+        let artifacts = e.store().read_spec_artifacts().unwrap();
+        MemoryTrailStore::from_parts(artifacts, entries)
+    }
+
+    #[test]
+    fn an_ask_needs_question_text_and_an_active_seat_live_and_on_replay() {
+        let (mut e, seat) = seated();
+        let closed = self::seat(&mut e);
+        e.close_seat(&closed).unwrap();
+        let before = e.store().read_all().unwrap().len();
+        let asked =
+            |s: &SeatId, q: Value| json!({"seat": s.as_str(), "role": "owner", "question": q});
+        let unknown = SeatId::new("s-999999").unwrap();
+        let bad = [
+            (json!({"seat": seat.as_str(), "role": "owner"}), &seat),
+            (asked(&seat, json!(" ")), &seat),
+            (asked(&unknown, json!("Which branch?")), &unknown),
+            (asked(&closed, json!("Which branch?")), &closed),
+        ];
+        for (val, by) in bad {
+            assert!(refused(&input(&mut e, ASK_INPUT, val, by.as_str())));
+        }
+        assert_eq!(e.store().read_all().unwrap().len(), before);
+        let q = ask(&mut e, &seat, "Which branch?");
+        reply(&mut e, &seat, &q).unwrap();
+        assert_eq!(replay_tampered(&e, "", ""), Ok(()));
+        let (s, c) = (format!("\"{seat}\""), format!("\"{closed}\""));
+        for (from, to) in [
+            ("\"question\"", "\"note\""),
+            ("\"Which branch?\"", "\" \""),
+            (s.as_str(), "\"s-999999\""),
+            (s.as_str(), c.as_str()),
+        ] {
+            let replayed = replay_tampered(&e, from, to);
+            assert!(
+                matches!(replayed, Err(ReplayError::InvalidReply { .. })),
+                "{from}: {replayed:?}"
+            );
+        }
     }
 
     #[test]

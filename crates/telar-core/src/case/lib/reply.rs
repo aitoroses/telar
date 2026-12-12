@@ -1,6 +1,6 @@
 use super::{CaseTable, ReplayError};
 use crate::protocol::{ExactJson, FactId};
-use crate::seat::SeatId;
+use crate::seat::{SeatId, SeatPhase};
 use crate::trail::{Entry, ExtensionObservation, ExtensionPoint, StepIndex};
 use std::collections::BTreeMap;
 
@@ -19,7 +19,7 @@ pub struct SeatReply {
 }
 
 pub(super) enum SeatInput {
-    Ask(String),
+    Ask(SeatId),
     Reply(SeatId, usize),
     ReplyRead(SeatId, usize),
     Other,
@@ -48,6 +48,24 @@ fn seat_of(obs: &ExtensionObservation) -> Result<SeatId, ReplayError> {
     SeatId::new(text(obs, "seat")?).map_err(|e| refused(e.to_string()))
 }
 
+fn active_seat(table: &CaseTable, obs: &ExtensionObservation) -> Result<SeatId, ReplayError> {
+    let seat = seat_of(obs)?;
+    let active = table
+        .seats
+        .get(&seat)
+        .is_some_and(|s| s.phase() == SeatPhase::Active);
+    active
+        .then_some(seat)
+        .ok_or_else(|| refused("the asking seat is not bound and active"))
+}
+
+fn filled<'a>(obs: &'a ExtensionObservation, key: &str) -> Result<&'a str, ReplayError> {
+    let value = text(obs, key)?;
+    (!value.trim().is_empty())
+        .then_some(value)
+        .ok_or_else(|| refused(format!("{key} must not be blank")))
+}
+
 pub(super) fn check_seat_input(
     table: &CaseTable,
     obs: &ExtensionObservation,
@@ -57,13 +75,14 @@ pub(super) fn check_seat_input(
         return Ok(SeatInput::Other);
     };
     match name.as_str() {
-        ASK_INPUT => Ok(text(obs, "seat").map_or(SeatInput::Other, |s| SeatInput::Ask(s.into()))),
+        ASK_INPUT => {
+            filled(obs, "question")?;
+            Ok(SeatInput::Ask(active_seat(table, obs)?))
+        }
         REPLY_INPUT => {
-            let (seat, ask) = (seat_of(obs)?, text(obs, "askId")?);
+            let (seat, ask) = (active_seat(table, obs)?, text(obs, "askId")?);
             FactId::new(ask).map_err(|e| refused(e.to_string()))?;
-            if text(obs, "answer")?.trim().is_empty() {
-                return Err(refused("answer must not be blank"));
-            }
+            filled(obs, "answer")?;
             if provenance != Some(format!("{REPLY_INPUT}:{ask}").as_str()) {
                 return Err(refused(format!("reply to {ask} has a foreign provenance")));
             }
@@ -91,7 +110,11 @@ pub(super) fn apply_seat_input(table: &mut CaseTable, entry: &Entry, step: u64, 
     match input {
         SeatInput::Ask(seat) => {
             let ask = (id, entry.at().as_i64(), step);
-            table.open_asks.entry(seat).or_default().push(ask);
+            table
+                .open_asks
+                .entry(seat.as_str().to_owned())
+                .or_default()
+                .push(ask);
         }
         SeatInput::Reply(seat, pos) => {
             let asks = table.open_asks.get_mut(seat.as_str());

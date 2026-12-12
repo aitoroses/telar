@@ -1,13 +1,27 @@
 #[cfg(test)]
 mod tests {
     use crate::acp_runtime::tests::{
-        install_acp_with_withdraw, prompt_count, read_acp_log, send_owner_note, status_json,
-        status_text, telar_bin_str, write_fake_acp,
+        install_acp_with_withdraw, prompt_count, read_acp_log, read_turn_json, send_owner_note,
+        status_json, status_text, telar_bin_str, write_fake_acp,
     };
     use crate::host_runners::tests::World;
+    use core::slice;
     use serde_json::{Value, json};
+    use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use telar_core::case::{ASK_INPUT, Engine, REPLY_INPUT, SeatProjection, replay_from_store};
+    use telar_core::protocol::{
+        InstallationSpec, NamespacedName, NonEmptyString, RoleName, ValidatorRegistry,
+    };
+    use telar_core::seat::{SeatId, SeatKey};
+    use telar_core::trail::{ExtensionObservation, ExtensionPoint, InputDigest, StepIndex};
+    use telar_core::world::{
+        EvaluatorRegistry, GrantIssuer, ManualClock, NoEvaluators, PowerKind, TimestampMs,
+    };
+    use telar_powers::files::FilesPower;
+    use telar_scratch::scratch;
+    use telar_store::sqlite::SqliteTrailStore;
 
     const SEAT: &str = "acme/s-000001";
 
@@ -18,6 +32,10 @@ mod tests {
 
     impl Agent {
         fn script(&self, w: &World, turns: &Value) {
+            self.script_with(w, turns, install_acp_with_withdraw);
+        }
+
+        fn script_with(&self, w: &World, turns: &Value, install: fn(&World, &str)) {
             let (exe, cfg_path) = write_fake_acp(
                 w,
                 &json!({
@@ -30,7 +48,7 @@ mod tests {
             let pricing = json!({ "model-a": { "input": 2, "output": 10 } });
             let cfg = json!({ "executable": exe, "args": [cfg_path], "pricing": pricing });
             if !w.dir.join("telar.config.ts").exists() {
-                install_acp_with_withdraw(w, &cfg.to_string());
+                install(w, &cfg.to_string());
                 w.telar().arg("check").assert().code(0);
             }
         }
@@ -55,6 +73,28 @@ mod tests {
 
     fn ask(question: &str) -> Value {
         turn(&json!({ "askQuestion": question, "waitForCancel": true }))
+    }
+
+    fn install_standing(w: &World, cfg: &str) {
+        let inst = concat!(
+            "import { answer, contract, defineClass, defineInstallation, fields, installation, protocol, role, step, t } from \"telar/spec\";\n",
+            "import { acpRuntime } from \"telar/std\";\n",
+            "const lead = role(\"lead\", { view: \"all\" });\n",
+            "const ops = defineClass(\"ops\", { authorized: [lead] });\n",
+            "const area = protocol(\"area\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"closed\"], start: \"open\", final: [\"closed\"], standing: [\"open\"],\n",
+            "  steps: [step(\"retire\", { from: \"open\", to: \"closed\", needs: [answer(lead, contract(\"empty\", {}))] })] });\n",
+            "export const acme = defineInstallation({ name: \"acme\", runtimes: [acpRuntime], spec: () => installation({ name: \"acme\", roles: [lead], classes: [ops], protocols: [area], messages: [], root: area, roster: { seating: {}, caps: {}, bindings: { lead: { by: \"all\" } } } }) });\n",
+            "export const { declare, call } = acme;\n",
+        );
+        fs::write(w.dir.join("installation.ts"), inst).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let config = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"area\", data: {{ title: \"Area\" }} }}], seating: {{ roles: {{ lead: {{ mode: \"turn\", profile: {{ runtime: \"telar.std/runtime/acp/1\", account: \"acct-lead\", cfg: {cfg} }} }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
     }
 
     fn inbox(w: &World) -> Vec<Value> {
@@ -237,5 +277,110 @@ mod tests {
         );
         w.telar().arg("replay").assert().code(0);
         assert!(Path::new(&agent.log).exists());
+    }
+
+    #[test]
+    fn a_reply_wakes_a_standing_only_seat_without_making_its_idle_turn_stuck() {
+        let w = World::new("ask-reply-standing");
+        let agent = Agent {
+            log: w.dir.join("acp.jsonl"),
+            counter: w.dir.join("turn.count"),
+        };
+        let idle = turn(&json!({ "promptChunks": ["idle"] }));
+        agent.script_with(
+            &w,
+            &json!([ask("Retire the area?"), idle]),
+            install_standing,
+        );
+        w.host_once();
+        w.host_once();
+        assert_eq!(
+            (agent.turns(), outcomes(&w)),
+            (1, vec![String::from("asked")])
+        );
+        let ask_id = rows(&inbox(&w))[0].0.clone();
+        let out = w
+            .telar()
+            .args(["reply", &ask_id, "Keep it.", "--json"])
+            .output();
+        let reply: Value = serde_json::from_slice(&out.unwrap().stdout).unwrap();
+        let id = reply["id"].as_str().unwrap().to_owned();
+        w.host_once();
+        assert_eq!(agent.turns(), 2, "the reply wakes the standing-only seat");
+        let with_id = |e: &&Value| e["method"] == "session/prompt" && e.to_string().contains(&id);
+        assert_eq!(read_acp_log(&agent.log).iter().filter(with_id).count(), 1);
+        w.host_once();
+        w.host_once();
+        assert_eq!(agent.turns(), 2);
+        assert_ne!(read_turn_json(&w, "s-000001")["phase"], json!("stuck"));
+        assert_eq!(status_json(&w)["stuck"], json!([]));
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    type SqlEngine = Engine<SqliteTrailStore, ManualClock>;
+
+    fn input(e: &mut SqlEngine, name: &str, val: Value, by: String) -> String {
+        let next = e.extension_observations().keys().next_back();
+        let step = StepIndex::new(next.map_or(0, |s| s.as_u64().saturating_add(1))).unwrap();
+        let (name, digest) = (
+            NamespacedName::new(name).unwrap(),
+            InputDigest::from_call(&val, None),
+        );
+        let point = ExtensionPoint::Input(name.clone());
+        let obs =
+            ExtensionObservation::new(step, point, digest.unwrap(), BTreeMap::from([(name, val)]));
+        let entry = e
+            .record_extension_observation(obs.unwrap(), Some(by))
+            .unwrap();
+        entry.id().as_str().to_owned()
+    }
+
+    fn rehold(e: &mut SqlEngine, seat: &SeatId, model: &str) {
+        let key = NonEmptyString::new("model").unwrap();
+        let holder = BTreeMap::from([(key, NonEmptyString::new(model).unwrap())]);
+        assert_eq!(e.hold_seat(seat, holder, None).unwrap().len(), 1);
+    }
+
+    fn sql_engine(dir: &Path) -> (SqlEngine, SeatId) {
+        let kind = PowerKind::Files {
+            root: dir.to_str().unwrap().to_owned(),
+        };
+        let power =
+            FilesPower::from_grant(GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap());
+        let db = power.unwrap().open_sqlite("trail.sqlite").unwrap();
+        let spec = include_str!("../../../../docs/design/examples/t7a-plugin-check.spec.json");
+        let clock = ManualClock::new(TimestampMs::new(100));
+        let (store, vals) = (
+            SqliteTrailStore::open_granted(db).unwrap(),
+            ValidatorRegistry::new(),
+        );
+        let spec = InstallationSpec::from_json(spec).unwrap();
+        let mut e = Engine::new(spec, store, clock, vals, (Box::new(NoEvaluators), None)).unwrap();
+        let bound = e.bind_seat(RoleName::new("lead").unwrap(), SeatKey::All);
+        (e, bound.unwrap().seat_id)
+    }
+
+    #[test]
+    fn compact_show_keeps_questions_asked_before_the_seat_was_held_again() {
+        let dir = scratch("ask-reply-projection").unwrap();
+        let (mut e, seat) = sql_engine(&dir);
+        let asked = |q: &str| json!({"seat": seat.as_str(), "role": "lead", "question": q});
+        let q1 = input(&mut e, ASK_INPUT, asked("Which branch?"), seat.to_string());
+        rehold(&mut e, &seat, "model-b");
+        input(&mut e, ASK_INPUT, asked("Which tag?"), seat.to_string());
+        rehold(&mut e, &seat, "model-a");
+        let val = json!({"askId": q1, "seat": seat.as_str(), "answer": "main"});
+        input(&mut e, REPLY_INPUT, val, format!("{REPLY_INPUT}:{q1}"));
+        let (vals, mut evals) = (ValidatorRegistry::new(), EvaluatorRegistry::new());
+        let full = replay_from_store(e.store(), &vals).unwrap();
+        assert_eq!(full.seat_replies(&seat).len(), 1);
+        for target in [Some(seat.as_str()), None] {
+            let inputs = e.store().read_active_projection(target).unwrap();
+            let proj = SeatProjection::from_active_inputs(inputs, &[], (&vals, &mut evals));
+            let world = proj
+                .unwrap()
+                .build_world_for_seats(slice::from_ref(&seat), (&vals, &mut evals));
+            assert_eq!(world.seat_replies(&seat), full.seat_replies(&seat));
+        }
     }
 }

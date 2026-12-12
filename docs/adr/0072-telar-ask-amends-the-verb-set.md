@@ -20,7 +20,7 @@ Recording questions through a side signal file outside the trail would introduce
 
 1. **Seat context.** `telar ask` requires a valid `TELAR_SEAT` seat context pointing to an active seat on an existing trail. Missing `TELAR_SEAT` is refused with `NO_SEAT`; malformed seat addresses refuse with `INVALID_SEAT`; unknown or closed seats refuse with `UNKNOWN_SEAT` or `SEAT_CLOSED`; a foreign `-i`/`--instance` refuses with `SEAT_VIEW_REFUSED`.
 2. **Question validation.** Question text comes from the positional `<question>` argument or `--file <path>` (mutually exclusive). Trimmed question text must be non-empty; blank or missing text is refused with `EMPTY_QUESTION` without writing to the trail.
-3. **Trail recording.** `telar ask` appends an `extension-observed` fact on the trail at point `input:telar.ask` carrying the seat id, role, active case ids, trimmed question text, and timestamp, with no side signal file. On success it prints `ASK_RECORDED <seat> <id>` (or the question JSON object with `--json`).
+3. **Trail recording.** `telar ask` appends an `extension-observed` fact on the trail at point `input:telar.ask` carrying the seat id, role, active case ids, trimmed question text, and timestamp, with no side signal file. The engine indexes the fact as an open question only when its question text is non-blank and its seat is bound and not closed; otherwise it refuses the input before it is appended, and replay refuses a trail that holds one. On success it prints `ASK_RECORDED <seat> <id>` (or the question JSON object with `--json`).
 
 ### 2. Active ACP turn cancellation and `asked` outcome
 
@@ -45,7 +45,7 @@ The User's inbox is projected directly from the trail: every `input:telar.ask` e
 
 1. **Show.** `telar show` lists the seat's unread replies under `replies` in `telar.show/2` (`id`, `askId`, `question`, `answer`; omitted when empty), and the text brief prints each one with `telar read <reply>`. Only the asking seat sees its replies. A replacement seat in the same role never inherits them. Show stays read-only.
 2. **Read.** `telar read <reply>` appends one `input:telar.reply-read` fact with `seat` and `replyId` and the seat's provenance. It prints `READ_RECORDED <question> <seat> <reply> (1 entries)`. Any other id goes through the existing message handling, so a question id is never a receipt. A second read, or a read from another seat, refuses without revealing the text and writes nothing.
-3. **Waking.** The host adds each unread reply to the seat's work digest and turn prompt as the reply id. A reply therefore breaks the `asked` suppression of a seat that still owes work, and that seat resumes through the existing actionable turn gate. A seat with no other work gets no turn for a reply: the reply waits in `telar show` until the seat reads it.
+3. **Waking.** The host adds each unread reply to the seat's work digest and turn prompt as the reply id. A reply therefore breaks the `asked` suppression of a seat that still owes work, and that seat resumes through the existing actionable turn gate. A reply does not count as non-standing work, so a seat that owes only standing debts keeps the standing idle rule after the turn the reply woke. A seat with no other work gets no turn for a reply: the reply waits in `telar show` until the seat reads it.
 
 ### 6. Three lifetimes
 
