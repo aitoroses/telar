@@ -658,7 +658,34 @@ The conductor session ran these steps:
    The stub reports no usage, so the limited row carries no usd reading; that is absent, not zero. The next profile's turn started about 3 seconds after the limited turn ended, within the pass cadence above.
 4. Change 9, the reverse of change 8, went in at 19:44:43 UTC. The conductor session checked `accounts.ts` against its checksum from before change 8, and `telar check` passed (`CHECKED`). The first pass after it ran at 19:44:49 UTC, and the stub file was deleted.
 
-The chief of staff checked the checksum, that the stub is gone, `telar check`, and that the reading has one reviewer seat with two turns. A limited turn on the runtime fails over to the next profile on the same seat, so Part 3 holds; the limit came from the labelled stub, not from a real provider.
+The chief of staff checked the checksum, that the stub is gone, `telar check`, and that the reading has one reviewer seat with two turns.
+
+**Same pass.** The host writes one row per pass to `~/.local/state/telar/telar/host-passes.sqlite`: the pass's end time (`at_ms`), its duration, the processes it spawned, and the trail head it reached (`run_loaded_pass_with_clock` in `crates/telar-cli/src/cli/lib/host.rs`). Launching an ACP turn counts as a spawn (`launch_runtime_turn` in `crates/telar-cli/src/cli/lib/turn_pass.rs`). This is host state, not the trail. Read read-only:
+
+```sh
+python3 -c "
+import sqlite3, datetime as d
+c = sqlite3.connect('file:' + __import__('os').path.expanduser('~/.local/state/telar/telar/host-passes.sqlite') + '?mode=ro', uri=True)
+t = int(d.datetime(2026, 12, 12, 19, 43, 30, tzinfo=d.timezone.utc).timestamp() * 1000)
+for seq, end, dur, _, spawns, head in c.execute('select * from host_passes where at_ms between ? and ? order by seq', (t, t + 30000)):
+    e = d.datetime.fromtimestamp(end / 1000, d.timezone.utc); s = e - d.timedelta(milliseconds=dur)
+    print(seq, s.strftime('%H:%M:%S.%f')[:-3], e.strftime('%H:%M:%S.%f')[:-3], f'spawns={spawns}', f'head={head}')
+"
+```
+
+```text
+6348 19:43:30.709 19:43:30.747 spawns=0 head=16627
+6349 19:43:33.758 19:43:33.787 spawns=0 head=16627
+6350 19:43:36.799 19:43:44.864 spawns=3 head=16660
+6351 19:43:47.894 19:43:50.569 spawns=2 head=16664
+6352 19:43:53.590 19:43:56.281 spawns=1 head=16664
+```
+
+Pass 6350 launched the stub turn at its end, at 19:43:44.862. The turn ran off the pass and ended at 19:43:44.969, after pass 6350 had finished at 19:43:44.864 with the trail head at 16660. The next pass, 6351, ran from 19:43:47.894 to 19:43:50.569. It moved the head from 16660 to 16664, so it wrote the `limited` row 16664. The `claude-primary` turn (row 16676) started at 19:43:48, inside that same pass, which spawned two processes. The pass that collected the limited turn launched the next profile.
+
+**usd on the limited row.** The invariant asks every recorded ACP turn for a usd reading. `acpRuntime` prices a turn from the usage the adapter reports, and it keeps that reading on a `limited` turn whenever the JSON-RPC error carries usage in its `data` ([Runners](../reference/runners.md#runtime-plugins), Pricing). The stub's 429 carries only `retryAfter`, so row 16664 has no usage and no usd. That is absent, not zero, and it comes from the stub: no model ran in that turn. A real provider limit that reports usage keeps its usd.
+
+A limited turn on the runtime fails over to the next profile in the same host pass and on the same seat, so Part 3 holds. The limit came from the labelled stub, not from a real provider.
 
 ## Part 4: seat roots swept
 
