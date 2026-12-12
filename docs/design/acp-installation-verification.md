@@ -14,7 +14,7 @@ The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the tabl
 | 3 | reviewer | A limited turn advances to the next profile in the same pass; telar-core names no adapter or account | pending |
 | 4 | reviewer | An ended seat's `seat-roots/<seat>` and worktree are gone; a host restart sweeps the roots of ended seats | pending |
 | 5 | any moved role | A seat asked through `telar send` runs `telar ask`; its turn records outcome `asked`; the question reaches the User's inbox | pending |
-| 6a | builder | The builder seat rebound on the runtime continues this outcome; its turns carry outcome and usd | pending |
+| 6a | builder | The builder seat rebound on the runtime continues this outcome; its turns carry outcome and usd | the rebound seat continues this outcome; its first turn's `work-recorded` row is pending |
 | 6b | verifier | Verifier turns carry outcome and usd | pending |
 | 6c | lead | Lead turns carry outcome and usd | pending |
 
@@ -299,6 +299,52 @@ The diff dry-applied to the host config and passed `telar check` on a scratch co
 
 Builder check at 15:18 UTC: three builder seats were open, one for the Part 7b follow-up (mid-turn), one for the hook-mutex follow-up and one for this cutover. All three worktrees were clean and pushed (`status=0 unpushed=0`).
 
+`telar check` on the host: pending, to be relayed by the conductor session.
+
+The trail shows the move (`telar case c-000312 --story --all`): the bb builder seat of this outcome settled and a fresh builder seat bound to it a minute later.
+
+```text
+15:34  seat s-000299 bound as builder
+15:34  seat s-000299 closed
+15:35  seat s-000354 bound as builder
+```
+
+At 15:37 UTC this was the only open builder case, and no reviewer, verifier or lead case was open:
+
+```text
+== reviewer
+No matching cases.
+== builder
+CASE      STATE          WAITS ON  TITLE
+c-000312  building 1m49  builder   #544 Parts 2-6 live cutover on the installation
+== verifier
+No matching cases.
+== lead
+No matching cases.
+```
+
+From 15:34 UTC the builder runs on `guild/runtime/acp/1`. The bb runner serves the verifier, the lead, the chief of staff and the architect.
+
+### Change 5: verifier on the runtime
+
+Derived from the host config at 15:37 UTC; it dry-applies cleanly (`patch --dry-run -p1` in `~/.config/telar`). The conductor session applies it when no verifier case is open, then runs `telar check`.
+
+```diff
+--- a/installations/telar/telar.config.ts
++++ b/installations/telar/telar.config.ts
+@@ -75,9 +75,7 @@
+     roles: {
+       user: { manual: true },
+       builder: { mode: "turn", profiles: acpProfiles.builder },
+-      verifier: {
+-        runner: "guild/runner/bb/1",
+-      },
++      verifier: { mode: "turn", profiles: acpProfiles.verifier },
+       reviewer: { mode: "turn", profiles: acpProfiles.reviewer },
+     },
+   },
+```
+
 `telar check` on the host: pending.
 
 ## Part 2: reviewer turn on the runtime
@@ -367,7 +413,28 @@ Pending.
 
 ## Part 6a: builder
 
-Pending.
+The builder seat rebound on the runtime, s-000354, bound to this outcome at 15:35 UTC and continued it from this PR's branch: it read the ten words the old seat left unread, rebased this branch on `main` and pushed this section. Its profile is `claude-primary` (`claude-agent-acp`, `CLAUDE_CODE_ENTRYPOINT=sdk-ts` in the seat's environment).
+
+Its first telar verb was refused, because the seat's release cache was empty:
+
+```sh
+TELAR_SEAT=telar/s-000354 telar show
+```
+
+```text
+error: INSTALLATION_RELEASE_UNCACHED: github:aitoroses/telar-guild@v0.57.1 (installation.mjs) is not in the local cache; run telar check or telar update directly first (INSTALLATION_ERROR)
+  try: Check the installation and run telar check.
+```
+
+The seat followed the refusal's fix. It ran `telar check` from the config directory without `TELAR_SEAT`, which downloaded the release into the seat's own cache, and every verb worked after that:
+
+```text
+CHECKED telar (3 scenarios, replay ok, cases 0b06328357d4cdddad8e6261e914651057a16cc2ae75fcc92f50f6e6f7649fac)
+```
+
+See [A fresh runtime seat starts with an empty release cache](#a-fresh-runtime-seat-starts-with-an-empty-release-cache) for the cause.
+
+The turn's `work-recorded` row (outcome, profile, session, usd) exists only after the turn ends, so the conductor session reads it then.
 
 ## Part 6b: verifier
 
@@ -403,3 +470,28 @@ Two points differ from the conductor's account:
 Cause: the host bounds the whole ACP turn by `seating.wakeTimeoutMs` (default 60 s, at most 300 s). `execute_one_profile_turn` passes `ctx.config.seating.wake_timeout_ms` to `prepare_acp_turn`, which uses it unless `runtime:start` returns `timeoutMs` (`crates/telar-cli/src/cli/lib/host_runner.rs`, `acp_client.rs`). `acpRuntime.start` never returns `timeoutMs`, and `AcpRuntimeCfg` has no field for it, so no installation can give a reading or a build more than 300 s. The turn also runs inline in the host pass (`run_acp_turn` drives the adapter synchronously, and the host spawns no thread for it), so a longer limit alone would stall every other seat, gate and merge on the host for the length of each turn. This needs a larger engine change than the small fix this outcome may carry, so it is escalated.
 
 The builder's pre-move check ran at about 09:20 UTC. c-000317 opened between that check and the apply. From now on, each change is applied only right after a fresh check, and the word that sends it includes that check.
+
+### A fresh runtime seat starts with an empty release cache
+
+This affects every role on the runtime. A turn sets `XDG_CACHE_HOME` to `seat-roots/<seat>/cache` ([Seat workspace roots and shared caches](../reference/host.md#seat-workspace-roots-and-shared-caches); `apply_seat_root_env` in `crates/telar-cli/src/cli/lib/acp_client.rs`). The telar CLI finds installation releases under `$XDG_CACHE_HOME/telar/releases` (`telar_cache` in `crates/telar-cli/src/cli/lib/release.rs`), and seat verbs read that cache read-only. The host's release cache sits under `~/.cache/telar/releases`, which a seat does not see. On a seat's first turn, `telar show`, `read` and `answer` therefore refuse with `INSTALLATION_RELEASE_UNCACHED` until the seat runs `telar check`, which downloads the release again into the seat's own cache.
+
+The builder seat recovered because it followed the refusal's `try` line. A seat that does not, or that cannot reach the network, ends its turn without seeing its debts. This needs an engine change: telar's own release cache should not follow the seat's isolated `XDG_CACHE_HOME`. That decides where telar keeps its caches, so it is escalated rather than fixed in this record.
+
+### `just check` fails inside a runtime seat's environment
+
+A runtime turn's environment differs from a bb seat's in two ways that the telar test suite does not tolerate. Run from the builder seat's worktree with the turn's environment, `just check` failed on tests this record does not touch:
+
+- `TMPDIR` is `seat-roots/<seat>/tmp`, 60 bytes on the installation. Tests take their directories from `tempfile`, which reads `TMPDIR`, so a test that binds a Unix socket there fails: `acp_turns::tests::a_reload_to_manual_mid_turn_still_collects_the_running_turn` panicked with `path must be shorter than SUN_LEN`.
+- The host spawns the adapter with `TELAR_SEAT` set, and tests that run the `telar` binary inherit it. With `TMPDIR=/tmp`, `cli_configuration::tests::check_skips_install_warn_when_not_declared_in_fills` and two others failed with `TELAR_SEAT names instance telar, but the telar.config.ts found at /tmp/telar-check-warn-opt-in-… is instance demo (CONFIG_MISMATCH)`.
+
+With both cleared, the whole suite passed:
+
+```sh
+env -u TELAR_SEAT -u TELAR_BIN TMPDIR=/tmp TMP=/tmp TEMP=/tmp just check; echo exit=$?
+```
+
+```text
+exit=0
+```
+
+Every builder and verifier seat on the runtime hits this. A test that runs `telar` should clear `TELAR_SEAT`, and socket paths should not depend on the length of `TMPDIR`. Both are test fixes in telar, and they are escalated with the release-cache finding.
