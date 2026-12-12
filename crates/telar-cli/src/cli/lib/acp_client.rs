@@ -1,6 +1,7 @@
 use super::config::ProfileConfig;
 use super::home::{SeatRootPaths, same_dir};
 use super::host_runner::{current_telar_bin, granted_process};
+use super::release::{RELEASE_CACHE_ENV, release_cache_dir};
 use super::runner_impl::{RunnerRegistry, now_utc_ms};
 use core::time::Duration;
 use serde::Deserialize;
@@ -137,6 +138,12 @@ fn apply_telar_env(env: &mut BTreeMap<String, String>, seat: &SeatRef) -> Result
     let sid = format!("{}/{}", seat.installation, seat.seat);
     env.insert(String::from("TELAR_SEAT"), sid);
     env.insert(String::from("TELAR_BIN"), telar_bin.clone());
+    if let Ok(releases) = release_cache_dir() {
+        env.insert(
+            String::from(RELEASE_CACHE_ENV),
+            releases.display().to_string(),
+        );
+    }
     ensure_telar_on_path(env, Path::new(&telar_bin));
     Ok(())
 }

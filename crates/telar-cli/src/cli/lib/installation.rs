@@ -5,7 +5,7 @@ use super::home::files_for_dir;
 use super::js_transport::{JsFactory, JsTransport, installation_capabilities};
 use super::lock_schema::validate_lock_document;
 use super::refusal::cli_refusal;
-use super::release::{CachePolicy, GitHubRelease};
+use super::release::{CachePolicy, GitHubRelease, uncached_refusal};
 use super::sdk::{is_sdk_module_key, is_sdk_specifier, sdk_js_modules_with};
 use super::typescript::strip_types;
 use serde::{Deserialize, Serialize};
@@ -241,11 +241,13 @@ fn enqueue_runtime_imports(
 }
 
 fn installation_error(message: String) -> Refusal {
-    cli_refusal(
-        "INSTALLATION_ERROR",
-        message,
-        "Check the installation and run telar check.",
-    )
+    uncached_refusal(&message).unwrap_or_else(|| {
+        cli_refusal(
+            "INSTALLATION_ERROR",
+            message,
+            "Check the installation and run telar check.",
+        )
+    })
 }
 
 fn js_refusal(source: &str, err: &JsError) -> Refusal {

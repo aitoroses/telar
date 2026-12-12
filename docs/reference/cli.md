@@ -54,6 +54,8 @@ Every context-aware verb resolves its instance by the first match of:
 4. the active instance written by `telar use`;
 5. the only registered instance, when exactly one instance is registered and its `host.json` is valid.
 
+Resolving by `telar.config.ts` (rule 3, and the check that a `TELAR_SEAT` instance matches the nearest one) evaluates the configuration. A configuration without a `name` refuses with `INVALID_CONFIG`; any other evaluation failure refuses with its own code, such as `INSTALLATION_RELEASE_UNCACHED` for a seat whose host has not cached the installation's release.
+
 When nothing resolves and at least one instance is registered, `status`, `query <name>` and `check` run as their `--all` form. Stdout and the exit code are those of `--all`, and stderr gets one line:
 
 ```text
@@ -91,12 +93,13 @@ telar resume alpha
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `TELAR_SEAT` | Unset (host view) | Acts as `<instance>/<seat>`. Limits cross-instance `status`, `check`, `query`, `pause`, and `resume` to active seats with `view: "all"` ([Multi-instance supervision, pause and resume](host.md#multi-instance-supervision-pause-and-resume)). |
+| `TELAR_RELEASE_CACHE` | Set by the host for runtime seats | Under `TELAR_SEAT`, the absolute directory the release lookup reads `github:` release assets from, read-only, instead of `XDG_CACHE_HOME/telar/releases/` ([Seat workspace roots and shared caches](host.md#seat-workspace-roots-and-shared-caches)). Ignored without `TELAR_SEAT`. |
 | `TELAR_HYPERLINKS` | Terminal detection | Controls OSC 8 clickable links on a TTY: `1` enables them, `0` disables them, and unset uses terminal hyperlink detection. Pipes never emit OSC 8 links regardless of `TELAR_HYPERLINKS` and always print full raw URLs; `NO_COLOR=1` strips color while keeping OSC 8 links on a TTY. |
 | `TELAR_PAGER`, `PAGER` | `less -FRX` | Pager command used by [`telar case`](#telar-case) `--story` and `--data`, [`telar show`](#telar-show) `--full`, and [`telar query`](#telar-query) when `--fields` includes a `text` column, when stdout is a TTY taller than the screen height (`--no-pager` or `--watch` bypasses it). |
 | `XDG_CONFIG_HOME` | `$HOME/.config` | Stores `telar/context.json` and per-instance `telar/<instance>/host.json`. |
 | `XDG_DATA_HOME` | `$HOME/.local/share` | Stores each instance's `telar/<instance>/trail.sqlite` ([Trail](trail.md)). |
 | `XDG_STATE_HOME` | `$HOME/.local/state` | Stores `telar/<instance>/host.lock`, `host.log`, `last-pass.json`, `last-error.json`, `check-errors.json`, `check-unobservable.json`, `seat-key-errors.json`, `runner-errors.json`, `seat-runners.json`, `holds/<seat>.json` ([Holds and `telar attach`](host.md#holds-and-telar-attach)), and granted roots. |
-| `XDG_CACHE_HOME` | `$HOME/.cache` | Caches downloaded `github:<owner>/<repo>@<tag>` release assets under `telar/releases/`, and telar's own release assets under `telar/releases/telar/v<version>/`. |
+| `XDG_CACHE_HOME` | `$HOME/.cache` | Caches downloaded `github:<owner>/<repo>@<tag>` release assets under `telar/releases/`, and telar's own release assets under `telar/releases/telar/v<version>/`. A verb under `TELAR_SEAT` never downloads a release: when it is not cached it refuses with `INSTALLATION_RELEASE_UNCACHED`, whose fix is `telar check` run as the host. |
 
 ## Instance setup and supervision
 
