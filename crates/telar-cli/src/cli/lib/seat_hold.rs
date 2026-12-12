@@ -177,6 +177,7 @@ pub(super) fn sweep_seat_holds(
         match holder {
             Some(f) if busy && f.force => drop(turns.cancel(seat, CancelReason::Attach)),
             Some(f) if busy || !settled || h.read_hold_ready(seat)? == Some(f.pid) => {}
+            Some(_) if launch_unproven(h, seat)? => {}
             _ => with_trail(t, cs, |tr| match live_seat_hold(tr, h, &sid)? {
                 Some(_) => mark_hold_ready(h, seat),
                 None => Ok(()),
@@ -184,6 +185,11 @@ pub(super) fn sweep_seat_holds(
         }
     }
     Ok(())
+}
+
+fn launch_unproven(h: &InstallationHome, seat: &str) -> Result<bool, String> {
+    let state = h.read_seat_state(seat)?;
+    Ok(state.launch_unresolved || state.active_pgid.is_some())
 }
 
 fn mark_hold_ready(h: &InstallationHome, seat: &str) -> Result<(), String> {

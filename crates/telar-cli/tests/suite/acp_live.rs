@@ -22,6 +22,7 @@ mod tests {
 
     const LIVE_ACP_PY: &str = r#"#!/usr/bin/env python3
 import json, os, socket, subprocess, sys
+KEEPER_PY = "import os, signal, sys\nc = os.fork()\nif c == 0:\n    signal.pause()\n    os._exit(0)\nos.setpgid(c, int(sys.argv[1]))\nprint('joined', flush=True)\nopen(sys.argv[2]).read()\nos.waitpid(c, 0)\nopen(sys.argv[3], 'w').close()\n"
 cfg = json.load(open(sys.argv[1], encoding="utf-8"))
 def log(entry):
     with open(cfg["log"], "a", encoding="utf-8") as f:
@@ -33,6 +34,10 @@ open(cfg["pidFile"], "w").write(str(os.getpid()))
 log({"spawn": os.getpid()})
 if cfg.get("spawnFifo"):
     open(cfg["spawnFifo"], "w").close()
+if cfg.get("zombieKeeper"):
+    zk = cfg["zombieKeeper"]
+    keeper = subprocess.Popen([sys.executable, "-c", KEEPER_PY, str(os.getpgid(0)), zk["release"], zk["reaped"]], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, process_group=0)
+    keeper.stdout.readline()
 session, prompts = cfg.get("sessionId", "sess-live"), 0
 for raw in sys.stdin:
     msg = json.loads(raw)
@@ -356,24 +361,28 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
         assert!(is_pgid_gone(second));
     }
 
-    #[test]
-    fn live_mode_attach_parks_the_adapter_before_the_ready_mark() {
-        let script = json!({ "prompts": [{ "answer": "c-000001" }] });
-        let l = live_world("live-attach", &["note"], &script, &json!({}));
+    fn attach_world(tag: &str, script: &Value) -> (Live, PathBuf) {
+        let l = live_world(tag, &["note"], script, &json!({}));
         let resume = l.w.bin.join("resume");
         write_exec(&resume, RESUME_PY);
         let resume_log = l.w.dir.join("resume.jsonl");
         let rcfg = l.w.dir.join("resume.json");
         let rjson = json!({ "pidFile": l.pid.display().to_string(), "log": resume_log.display().to_string() });
         fs::write(&rcfg, rjson.to_string()).unwrap();
-        let (mut profile, _, _) = acp_profile(&l.w, "chief", &script);
+        let (mut profile, _, _) = acp_profile(&l.w, "chief", script);
         profile["resumeCmd"] = json!([
             resume.display().to_string(),
             rcfg.display().to_string(),
             SESSION_SLOT
         ]);
         write_config(&l.w, &["note"], &profile, MANUAL_OTHERS);
+        (l, resume_log)
+    }
 
+    #[test]
+    fn live_mode_attach_parks_the_adapter_before_the_ready_mark() {
+        let script = json!({ "prompts": [{ "answer": "c-000001" }] });
+        let (l, resume_log) = attach_world("live-attach", &script);
         let (mut session, mut clock) = joined(&l.w);
         run_session_pass(&mut session, &mut clock, 1_000);
         let first = l.adapter();
@@ -402,6 +411,56 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
         stop(session, &clock);
     }
 
+    #[test]
+    fn live_mode_attach_after_an_unproven_park_writes_no_ready_mark_and_leaves_the_seat_stuck() {
+        let probe = World::new("live-attach-zombie-fifo");
+        let (release, reaped) = (
+            probe.dir.join("release.fifo"),
+            probe.dir.join("reaped.fifo"),
+        );
+        mkfifo_via_power(&release);
+        mkfifo_via_power(&reaped);
+        let keeper = json!({ "release": release.display().to_string(), "reaped": reaped.display().to_string() });
+        let script = json!({ "prompts": [{ "answer": "c-000001" }], "zombieKeeper": keeper });
+        let (l, resume_log) = attach_world("live-attach-unproven", &script);
+        let (mut session, mut clock) = joined(&l.w);
+        run_session_pass(&mut session, &mut clock, 1_000);
+        let adapter = l.adapter();
+        thread::scope(|s| {
+            let attach = s.spawn(|| l.w.telar().args(["attach", "s-000001"]).output().unwrap());
+            wait_for_trail(&l.w, |w| held_surface(w).is_some());
+            run_session_pass(&mut session, &mut clock, 2_000);
+            run_session_pass(&mut session, &mut clock, 3_000);
+            assert!(
+                !resume_log.exists(),
+                "attach resumed beside group {adapter}"
+            );
+            let turn = read_turn_json(&l.w, "s-000001");
+            assert_eq!(turn["phase"], json!("stuck"));
+            assert_eq!(turn["reason"]["kind"], json!("turn-exit-unproven"));
+            assert_eq!(
+                read_seat_state_json(&l.w, "s-000001")["activePgid"],
+                json!(adapter)
+            );
+
+            drop(OpenOptions::new().write(true).open(&release).unwrap());
+            assert_eq!(fs::read(&reaped).unwrap(), b"");
+            run_session_pass(&mut session, &mut clock, 4_000);
+            run_session_pass(&mut session, &mut clock, 5_000);
+            let out = attach.join().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        });
+        assert_eq!(
+            read_acp_log(&resume_log),
+            [json!({ "session": "sess-live", "adapterAlive": false })]
+        );
+        stop(session, &clock);
+    }
+
     fn held_surface(w: &World) -> Option<String> {
         w.payloads("seat-bound")
             .last()
@@ -418,13 +477,13 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
         }
     }
 
-    fn spawn_host(w: &World) -> HostGuard {
+    fn spawn_host(w: &World, exe: &Path, args: &[&str]) -> HostGuard {
         #[expect(
             clippy::disallowed_methods,
             reason = "runs the compiled telar host loop in an integration test"
         )]
-        let child = Command::new(env!("CARGO_BIN_EXE_telar"))
-            .arg("host")
+        let child = Command::new(exe)
+            .args(args)
             .current_dir(&w.dir)
             .env_clear()
             .env("PATH", format!("{}:/usr/bin:/bin", w.bin.display()))
@@ -450,7 +509,7 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
             "spawnFifo": spawned.display().to_string(),
         });
         let l = live_world("live-crash", &["note"], &script, &json!({}));
-        let host = spawn_host(&l.w);
+        let host = spawn_host(&l.w, Path::new(env!("CARGO_BIN_EXE_telar")), &["host"]);
         assert_eq!(fs::read(&spawned).unwrap(), b"");
         wait_for_trail(&l.w, |w| !w.payloads("work-recorded").is_empty());
         drop(host);
@@ -474,13 +533,53 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
     }
 
     #[test]
+    fn live_mode_host_all_parks_the_adapter_before_it_reexecs_a_replaced_binary() {
+        let probe = World::new("live-reexec-fifo");
+        let fifo = |name: &str| {
+            let path = probe.dir.join(name);
+            mkfifo_via_power(&path);
+            path
+        };
+        let (spawned, reexec, linger) =
+            (fifo("spawn.fifo"), fifo("reexec.fifo"), fifo("linger.fifo"));
+        let script = json!({
+            "prompts": [{ "answer": "c-000001" }],
+            "spawnFifo": spawned.display().to_string(),
+            "linger": linger.display().to_string(),
+        });
+        let l = live_world("live-reexec", &["note"], &script, &json!({}));
+        l.w.telar().args(["resume", "acme"]).assert().code(0);
+        let exe = l.w.bin.join("telar-host");
+        fs::copy(env!("CARGO_BIN_EXE_telar"), &exe).unwrap();
+        let _host = spawn_host(&l.w, &exe, &["host", "--all"]);
+        assert_eq!(fs::read(&spawned).unwrap(), b"");
+        wait_for_trail(&l.w, |w| !w.payloads("work-recorded").is_empty());
+        let adapter = l.adapter();
+        assert!(!is_pgid_gone(adapter));
+
+        let next = l.w.bin.join("telar-next");
+        let probe_group = format!(
+            "#!/bin/sh\nif kill -0 -- -{adapter} 2>/dev/null; then echo alive; else echo gone; fi >{}\n",
+            reexec.display()
+        );
+        write_exec(&next, &probe_group);
+        fs::rename(&next, &exe).unwrap();
+        assert_eq!(fs::read_to_string(&reexec).unwrap(), "gone\n");
+        assert!(
+            read_seat_state_json(&l.w, "s-000001")
+                .get("activePgid")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn live_mode_sigterm_to_the_host_loop_parks_the_adapter_and_exits_cleanly() {
         let probe = World::new("live-sigterm-fifo");
         let spawned = probe.dir.join("spawn.fifo");
         mkfifo_via_power(&spawned);
         let script = json!({ "prompts": [{ "answer": "c-000001" }], "spawnFifo": spawned.display().to_string() });
         let l = live_world("live-sigterm", &["note"], &script, &json!({}));
-        let mut host = spawn_host(&l.w);
+        let mut host = spawn_host(&l.w, Path::new(env!("CARGO_BIN_EXE_telar")), &["host"]);
         assert_eq!(fs::read(&spawned).unwrap(), b"");
         wait_for_trail(&l.w, |w| !w.payloads("work-recorded").is_empty());
         let adapter = l.adapter();

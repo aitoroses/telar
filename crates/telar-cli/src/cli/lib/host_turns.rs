@@ -82,7 +82,7 @@ impl HostSession {
         }
     }
 
-    fn park_for_exec(&mut self) -> bool {
+    pub(in super::super) fn park_for_exec(&mut self) -> bool {
         self.has_turns() || self.turns.park_where(|_| true).is_err()
     }
 
