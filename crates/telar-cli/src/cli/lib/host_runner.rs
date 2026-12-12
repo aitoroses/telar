@@ -2282,13 +2282,14 @@ fn select_runtime_profile(
 fn run_runtime_turn(
     ctx: &mut SeatPassCtx<'_>,
     state: &mut SeatRunnerState,
-    meta: RuntimeWakeMeta<'_>,
+    (prev, kind, digest): RuntimeWakeMeta<'_>,
     rec_opt: Option<TurnRecord>,
 ) -> Result<(), SeatPassError> {
-    if build_seat_turn(ctx, meta.2.to_owned())?.is_none() || ctx.profiles.is_empty() {
+    if build_seat_turn(ctx, digest.to_owned())?.is_none() || ctx.profiles.is_empty() {
         return Ok(());
     }
-    start_next_profile(ctx, state, meta, (BTreeSet::new(), None), rec_opt)
+    let wake = (prev, kind, digest);
+    start_next_profile(ctx, state, wake, (BTreeSet::new(), None), rec_opt)
 }
 
 type Attempts = (BTreeSet<String>, Option<(String, String)>);
@@ -2457,9 +2458,8 @@ fn execute_one_profile_turn(
         woken,
         lease: state.lease.clone(),
     };
-    Ok(ctx
-        .turns
-        .start(meta, worker, (pv, req, dl, sref, eff_prompt))?)
+    let launch = (pv, req, dl, sref, eff_prompt);
+    Ok(ctx.turns.start(meta, worker, launch)?)
 }
 
 fn adopt_turn_session_and_ask(
@@ -2484,25 +2484,15 @@ fn adopt_turn_session_and_ask(
 
 fn finish_collected_turn(
     ctx: &mut SeatPassCtx<'_>,
-    meta: &TurnMeta,
+    m: &TurnMeta,
     state: &mut SeatRunnerState,
     (rec, out): (TurnRecord, Result<AcpRunOut, String>),
 ) -> Result<ProfileTurnStep, SeatPassError> {
     let mut out = out?;
-    adopt_turn_session_and_ask(ctx, meta, state, &mut out)?;
-    let wake = (
-        meta.prev.as_ref(),
-        meta.sref.as_deref(),
-        meta.digest.as_str(),
-    );
-    let turn = (
-        meta.turns_before,
-        meta.start_seq,
-        meta.woken.as_slice(),
-        rec,
-        &out,
-    );
-    finish_profile_turn(ctx, &meta.profile, state, wake, turn)
+    adopt_turn_session_and_ask(ctx, m, state, &mut out)?;
+    let wake = (m.prev.as_ref(), m.sref.as_deref(), m.digest.as_str());
+    let turn = (m.turns_before, m.start_seq, m.woken.as_slice(), rec, &out);
+    finish_profile_turn(ctx, &m.profile, state, wake, turn)
 }
 
 fn collect_runtime_turn(

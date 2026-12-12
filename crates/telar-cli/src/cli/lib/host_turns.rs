@@ -62,17 +62,12 @@ impl HostSession {
         let (held, mode) = (self.turns.hold(NewTurns::Hold), self.turns.set_mode(mode));
         let collected = self.collect_held(clock, err);
         let _restored = (self.turns.hold(held), self.turns.set_mode(mode));
-        if collected.is_err() {
-            drop(self.close(err));
-        }
-        collected
+        collected.inspect_err(|_| drop(self.close(err)))
     }
 
     fn collect_held(&mut self, clock: &dyn Clock, err: &mut impl Write) -> Result<(), String> {
         let _ = self.sync_or_open(err)?;
-        let Some(opened) = self.opened.as_mut() else {
-            return Err(String::from("HOST_ERROR: host trail session is not open"));
-        };
+        let opened = self.opened.as_mut().ok_or("HOST_ERROR: trail not open")?;
         let pass = (&[][..], &mut self.turns);
         run_seat_turn_pass(&self.loaded.config, &self.home, clock, (opened, err), pass).map(drop)
     }

@@ -73,11 +73,11 @@ struct Supervisor {
 }
 
 impl Supervisor {
-    const fn new(mode: HostMode) -> Self {
+    const fn new() -> Self {
         Self {
             instances: BTreeMap::new(),
             reported_invalid: BTreeMap::new(),
-            policy: (mode, NewTurns::Start),
+            policy: (HostMode::Loop, NewTurns::Start),
         }
     }
 
@@ -205,7 +205,8 @@ pub(super) fn cmd_host_all<O: Write, E: Write>(
         Ok(clock) => clock,
         Err(msg) => return streams.failed(&msg),
     };
-    let mut supervisor = Supervisor::new(mode);
+    let mut supervisor = Supervisor::new();
+    supervisor.policy.0 = mode;
     match mode {
         HostMode::Once => match supervisor.tick(cli_env, &clock) {
             Ok(()) => Ok(ExitCode::SUCCESS),
@@ -230,10 +231,8 @@ pub(super) fn cmd_host_all<O: Write, E: Write>(
 
 fn drain_instance(inst: &mut SupervisedInstance, clock: &ClockPower) {
     let mut log = StampedLines::new(clock);
-    let result = inst
-        .session
-        .as_mut()
-        .map_or(Ok(()), |s| s.collect_turns(clock, &mut log, HostMode::Loop));
+    let collect = |s: &mut HostSession| s.collect_turns(clock, &mut log, HostMode::Loop);
+    let result = inst.session.as_mut().map_or(Ok(()), collect);
     if !log.buf.is_empty() {
         let text = String::from_utf8_lossy(&log.buf);
         drop(inst.home.append_host_log(&text));
@@ -245,8 +244,10 @@ fn drain_instance(inst: &mut SupervisedInstance, clock: &ClockPower) {
     if inst.draining && !inst.has_turns() {
         inst.drop_session();
     }
-    let now = clock.now_utc_ms().as_i64();
-    inst.next_due_ms = now.saturating_add(inst.last_poll_ms);
+    inst.next_due_ms = clock
+        .now_utc_ms()
+        .as_i64()
+        .saturating_add(inst.last_poll_ms);
 }
 
 fn tick_instance(inst: &mut SupervisedInstance, clock: &ClockPower, policy: StartPolicy) {
@@ -437,7 +438,7 @@ mod pause_test;
 mod tests {
     use super::{StampedLines, Supervisor};
     use crate::cli::lib::home::{CliEnv, InstallationHome, PauseState, Terminal};
-    use crate::cli::lib::host::{HostMode, mint_clock_power};
+    use crate::cli::lib::host::mint_clock_power;
     use std::fs;
     use std::io::Write;
     use std::path::Path;
@@ -490,7 +491,7 @@ mod tests {
         home.ensure_created(&root.join("missing-checkout")).unwrap();
         home.set_paused(PauseState::Active).unwrap();
         let clock = mint_clock_power().unwrap();
-        let mut sup = Supervisor::new(HostMode::Loop);
+        let mut sup = Supervisor::new();
         sup.sync_registered(&env, &clock).unwrap();
         assert!(sup.instances.contains_key("alpha"));
 
@@ -509,7 +510,7 @@ mod tests {
         home.ensure_created(&root.join("missing-checkout")).unwrap();
         home.set_paused(PauseState::Active).unwrap();
         let clock = mint_clock_power().unwrap();
-        let mut sup = Supervisor::new(HostMode::Loop);
+        let mut sup = Supervisor::new();
         sup.sync_registered(&env, &clock).unwrap();
         assert!(sup.instances.contains_key("alpha"));
 

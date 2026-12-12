@@ -13,15 +13,16 @@ use core::time::Duration;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use telar_core::protocol::CaseId;
-use telar_powers::process::StdioRequest;
+use telar_powers::process::{CallDeadline, StdioRequest};
 use telar_std::host::{ActiveLease, SeatRunnerState, TurnRecord};
 
 pub(super) type TurnLaunch = (Value, StdioRequest, Duration, Option<String>, String);
+
+const CANCEL_GRACE: Duration = Duration::from_secs(2);
 
 pub(super) struct WorkerTurn {
     pub home: InstallationHome,
@@ -52,7 +53,7 @@ pub(super) struct WorkerDone {
 
 struct InFlight {
     meta: TurnMeta,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<OnceLock<CallDeadline>>,
     handle: JoinHandle<WorkerDone>,
 }
 
@@ -90,7 +91,7 @@ impl TurnPool {
         turn: WorkerTurn,
         (pv, req, deadline, sref, prompt): TurnLaunch,
     ) -> Result<(), String> {
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(OnceLock::new());
         let (seat, done) = (turn.seat.clone(), self.done_tx.clone());
         let mut hooks = WorkerHooks {
             turn,
@@ -141,7 +142,7 @@ impl TurnPool {
 
     pub(super) fn cancel(&self, seat: &str) -> bool {
         let turn = self.turns.get(seat);
-        turn.inspect(|t| t.cancel.store(true, Ordering::SeqCst))
+        turn.map(|t| t.cancel.get_or_init(|| CallDeadline::start(CANCEL_GRACE)))
             .is_some()
     }
 
@@ -187,64 +188,51 @@ impl TurnPool {
 
 struct WorkerHooks {
     turn: WorkerTurn,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<OnceLock<CallDeadline>>,
 }
 
 impl WorkerHooks {
-    fn save(&self) -> Result<(), String> {
-        write_seat_state(&self.turn.home, &self.turn.seat, &self.turn.state)
+    fn save(&mut self, change: impl FnOnce(&mut SeatRunnerState)) -> Result<(), String> {
+        let prev = self.turn.state.clone();
+        change(&mut self.turn.state);
+        let saved = write_seat_state(&self.turn.home, &self.turn.seat, &self.turn.state);
+        saved.inspect_err(|_| self.turn.state = prev)
     }
 }
 
 impl AcpTurnHooks for WorkerHooks {
     fn on_before_spawn(&mut self) -> Result<(), String> {
-        let state = &mut self.turn.state;
+        let state = &self.turn.state;
         if state.launch_unresolved || state.active_pgid.is_some() {
-            return Err(String::from(
-                "ACP_LAUNCH_BLOCKED: previous turn exit is unproven",
-            ));
+            return Err("ACP_LAUNCH_BLOCKED: previous turn exit is unproven".into());
         }
-        state.launch_unresolved = true;
-        self.save()
-            .inspect_err(|_| self.turn.state.launch_unresolved = false)
+        self.save(|s| s.launch_unresolved = true)
     }
 
     fn on_spawn_failed(&mut self) -> Result<(), String> {
-        self.turn.state.launch_unresolved = false;
-        self.save()
-            .inspect_err(|_| self.turn.state.launch_unresolved = true)
+        self.save(|s| s.launch_unresolved = false)
     }
 
     fn on_spawn(&mut self, pgid: u32) -> Result<(), String> {
         self.turn.state.active_pgid = Some(pgid);
-        self.turn.state.launch_unresolved = false;
-        self.save()
-            .inspect_err(|_| self.turn.state.launch_unresolved = true)
+        self.save(|s| s.launch_unresolved = false)
     }
 
     fn on_group_gone(&mut self) -> Result<(), String> {
-        let state = &mut self.turn.state;
-        let prev = (state.active_pgid.take(), state.launch_unresolved);
-        state.launch_unresolved = false;
-        self.save().inspect_err(|_| {
-            (
-                self.turn.state.active_pgid,
-                self.turn.state.launch_unresolved,
-            ) = prev;
-        })
+        self.save(|s| (s.active_pgid, s.launch_unresolved) = (None, false))
     }
 
     fn on_session(&mut self, sid: &str) -> Result<(), String> {
-        let turn = &mut self.turn;
-        turn.state
-            .profile_sessions
-            .insert(turn.profile_key.clone(), sid.to_owned());
-        self.save()?;
+        let key = self.turn.profile_key.clone();
+        self.save(|s| drop(s.profile_sessions.insert(key, sid.to_owned())))?;
         sid.clone_into(&mut self.turn.rec.thread);
         self.turn.home.write_turn(&self.turn.rec)
     }
 
-    fn cancel_requested(&mut self) -> bool {
-        self.cancel.load(Ordering::SeqCst)
+    fn cancel_requested(&mut self) -> Result<bool, String> {
+        match self.cancel.get() {
+            Some(grace) if grace.is_expired() => Err("ACP_CANCELLED: cancel grace expired".into()),
+            cancel => Ok(cancel.is_some()),
+        }
     }
 }

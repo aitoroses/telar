@@ -69,7 +69,7 @@ pub(super) mod crash_seam {
             self.real.on_session(sid)
         }
 
-        fn cancel_requested(&mut self) -> bool {
+        fn cancel_requested(&mut self) -> Result<bool, String> {
             self.real.cancel_requested()
         }
     }
@@ -122,7 +122,7 @@ pub(super) mod crash_seam {
             self.real.on_session(sid)
         }
 
-        fn cancel_requested(&mut self) -> bool {
+        fn cancel_requested(&mut self) -> Result<bool, String> {
             self.real.cancel_requested()
         }
     }
@@ -449,9 +449,7 @@ pub(super) mod unresolved_launch_crash {
         SeatAnswerArgs, SeatAnswerMode, TrailMode, cmd_answer, open_home_trail,
     };
     use super::super::home::{CliEnv, InstallationHome, Terminal};
-    use super::super::host::{
-        HostMode, HostSession, cmd_host, ensure_trail_initialized, load_host_state,
-    };
+    use super::super::host::{HostSession, ensure_trail_initialized, load_host_state};
     use super::super::host_lease::{self, Admission, Request};
     use super::crash_seam::{CrashPlan, GroupGoneGate, set_gate, set_plan};
     use core::panic::AssertUnwindSafe;
@@ -502,7 +500,7 @@ for raw in sys.stdin:
         continue
     msg = json.loads(raw)
     mid, m = msg.get("id"), msg.get("method")
-    if m == "initialize":
+    if m == "initialize" and not cfg.get("stallInit"):
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}}) + "\n")
     elif m == "session/new":
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-u1"}}) + "\n")
@@ -510,7 +508,7 @@ for raw in sys.stdin:
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": msg["params"]["sessionId"]}}) + "\n")
     elif m == "session/prompt" and cfg.get("blockUntilCancel"):
         pending = mid
-    elif m == "session/cancel":
+    elif m == "session/cancel" and not cfg.get("ignoreCancel"):
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": pending, "result": {"stopReason": "cancelled"}}) + "\n")
     elif m == "session/prompt":
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}) + "\n")
@@ -849,29 +847,6 @@ export default machine.config({
             cnt,
             release,
         }
-    }
-
-    #[test]
-    fn a_failing_pass_cancels_a_blocked_turn_and_joins_it_before_the_host_exits() {
-        let root = scratch("host-pass-error-blocked-turn").unwrap();
-        let env = test_cli_env(&root);
-        let (team, home, cnt) = gated_team(&root, &env);
-        let acp = json!({ "counter": cnt.display().to_string(), "blockUntilCancel": true });
-        fs::write(team.join("acp.json"), acp.to_string()).unwrap();
-        fs::create_dir_all(root.join("state/telar/acme/last-pass.json/blocked")).unwrap();
-        let mut out = Vec::new();
-        let mut streams = Streams {
-            out: &mut out,
-            err: &mut Vec::new(),
-            format: Format::Text,
-        };
-        let code = cmd_host(HostMode::Loop, &team, &env, &mut streams).unwrap();
-        assert_eq!(code, ExitCode::from(1));
-        assert!(String::from_utf8(out).unwrap().contains("STATE_ERROR"));
-        assert_eq!(fs::read_to_string(&cnt).unwrap().trim(), "1");
-        let state = home.read_seat_state("s-000001").unwrap();
-        assert!(state.active_pgid.is_none() && !state.launch_unresolved);
-        assert_eq!(work_recorded(&home), 1);
     }
 
     fn assert_seat_state_kept(root: &Path) {

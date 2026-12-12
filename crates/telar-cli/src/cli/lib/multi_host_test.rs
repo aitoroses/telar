@@ -6,7 +6,7 @@ mod supervisor {
     use crate::cli::lib::args::Format;
     use crate::cli::lib::config_update::cmd_update;
     use crate::cli::lib::home::{CliEnv, InstallationHome, PauseState};
-    use crate::cli::lib::host::{HostMode, HostSession, mint_clock_power};
+    use crate::cli::lib::host::{HostMode, mint_clock_power};
     use crate::cli::lib::host_runner_test::crash_seam::{GroupGoneGate, set_gate};
     use crate::cli::lib::host_runner_test::unresolved_launch_crash::{
         work_recorded, write_named_team,
@@ -59,7 +59,7 @@ mod supervisor {
             reached,
             release: held,
         });
-        let mut sup = Supervisor::new(HostMode::Loop);
+        let mut sup = Supervisor::new();
         sup.sync_registered(&env, &mint_clock_power().unwrap())
             .unwrap();
         tick_due(&mut sup, "acme");
@@ -76,8 +76,7 @@ mod supervisor {
         assert_eq!(work_recorded(&home), 0);
 
         release.send(()).unwrap();
-        let inst = sup.instances.get_mut("acme").unwrap();
-        inst.session = inst.session.take().map(HostSession::join_turns);
+        sup.policy.0 = HostMode::Once;
         tick_due(&mut sup, "acme");
         assert_eq!(work_recorded(&home), 1);
         assert_eq!(fs::read_to_string(&cnt).unwrap().trim(), "1");
@@ -96,7 +95,7 @@ mod supervisor {
             reached,
             release: held,
         });
-        let mut sup = Supervisor::new(HostMode::Loop);
+        let mut sup = Supervisor::new();
         sup.sync_registered(&env, &mint_clock_power().unwrap())
             .unwrap();
         tick_due(&mut sup, "acme");

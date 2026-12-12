@@ -26,10 +26,8 @@ pub(super) fn run_one_seat(
         let field = format!("seating.roles.{}.runner", seat.role);
         return Ok(Some(render_refusal(&env.registry.missing_runner(&field))));
     };
-    let (id, options) = (
-        seat.id.clone(),
-        config.seating.effective_options(&seat.role),
-    );
+    let id = seat.id.clone();
+    let options = config.seating.effective_options(&seat.role);
     let mut ctx = SeatPassCtx {
         config,
         home: env.home,
