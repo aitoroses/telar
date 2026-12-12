@@ -2,6 +2,7 @@
 mod pool {
     use crate::cli::lib::Streams;
     use crate::cli::lib::args::Format;
+    use crate::cli::lib::config_update::cmd_update;
     use crate::cli::lib::crash_seam_test::crash_seam::GateAt;
     use crate::cli::lib::draft::{TrailMode, open_home_trail};
     use crate::cli::lib::home::InstallationHome;
@@ -74,6 +75,65 @@ mod pool {
         session
             .fail_pass(
                 &ManualClock::new(TimestampMs::new(1_797_069_610_000)),
+                &mut Vec::new(),
+            )
+            .unwrap();
+    }
+
+    fn three_seat_team_saving_on_the_second_start(root: &Path) -> (PathBuf, InstallationHome) {
+        let env = test_cli_env(root);
+        let (team, home, _cnt) = gated_team(root, &env);
+        let inst = fs::read_to_string(team.join("installation.ts")).unwrap();
+        let save = "start(input, powers) { if (input.seat.seat === \"s-000002\") powers.files.write(\"logs\", \"telar.config.ts\", \"saved mid-pass\\n\"); return {";
+        fs::write(
+            team.join("installation.ts"),
+            inst.replacen("start(input) { return {", save, 1),
+        )
+        .unwrap();
+        let cfg = fs::read_to_string(team.join("telar.config.ts")).unwrap();
+        let one = "{ kind: \"open\", protocol: \"review\", data: { title: \"Unresolved crash\" } }";
+        let three = ["A", "B", "C"]
+            .map(|t| one.replace("Unresolved crash", t))
+            .join(", ");
+        fs::write(team.join("telar.config.ts"), cfg.replacen(one, &three, 1)).unwrap();
+        let mut streams = Streams {
+            out: &mut Vec::new(),
+            err: &mut Vec::new(),
+            format: Format::Text,
+        };
+        assert_eq!(
+            cmd_update(&team, &env, &mut streams).unwrap(),
+            ExitCode::SUCCESS
+        );
+        (team, home)
+    }
+
+    #[test]
+    fn a_config_saved_between_two_seat_starts_stops_the_later_start() {
+        let root = scratch("host-save-between-seats").unwrap();
+        let (team, home) = three_seat_team_saving_on_the_second_start(&root);
+        let mut session = open_session(&team, &home);
+        session.hold_turns(NewTurns::Hold);
+        pass(&mut session, 1_797_069_595_000);
+        session.hold_turns(NewTurns::Start);
+        let logs = root.join("state/telar/acme/roots/logs");
+        fs::create_dir_all(&logs).unwrap();
+        for entry in fs::read_dir(&team).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                fs::copy(&path, logs.join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        session.loaded.config.checkout_dir = logs;
+
+        pass(&mut session, 1_797_069_600_000);
+        let started: Vec<bool> = ["s-000001", "s-000002", "s-000003"]
+            .map(|seat| home.read_turn(seat).unwrap().is_some())
+            .to_vec();
+        assert_eq!(started, vec![true, true, false]);
+        session
+            .fail_pass(
+                &ManualClock::new(TimestampMs::new(1_797_069_605_000)),
                 &mut Vec::new(),
             )
             .unwrap();

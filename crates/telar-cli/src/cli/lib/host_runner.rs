@@ -1,6 +1,6 @@
+pub(super) use self::turn_pass::run_seat_turn_pass;
 use self::turn_pass::{
-    PassEnv, adopt_collected_turn, collect_turns, join_turns, launch_runtime_turn,
-    mark_turn_exit_unproven, pin_lease_account, run_one_seat,
+    adopt_collected_turn, launch_runtime_turn, mark_turn_exit_unproven, pin_lease_account,
 };
 use super::acp_client::{
     AcpRunOut, AcpTurnOutcome, PreparedSharedCaches, finish_acp_turn, prepare_acp_turn,
@@ -13,7 +13,7 @@ use super::home::{
     RUNNER_FAILURE_STUCK_PASSES, RunnerErrorRecord, SeatRootPaths, SeatRunnerEntry,
     SeatRunnerRoute, awaited_check_key, runner_notice_key,
 };
-use super::host::{HostMode, bind_configured_seat, is_manual_role};
+use super::host::{bind_configured_seat, is_manual_role};
 use super::host_lease::{self, Admission};
 use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::RunnerRegistry;
@@ -508,47 +508,6 @@ fn finish_seat_pass(
         Err(SeatPassError::Host(e)) if is_seat_busy(&e) => deferred(err, seat, &e).map(|()| None),
         Err(SeatPassError::Host(e)) => Ok(Some(e)),
     }
-}
-
-pub(super) fn run_seat_turn_pass(
-    config: &HostConfig,
-    home: &InstallationHome,
-    clock: &dyn Clock,
-    (trail, err): (&mut OpenedTrail, &mut impl Write),
-    (seats, turns): (&[ActiveSeatInfo], &mut TurnPool),
-) -> Result<u64, String> {
-    let registry = RunnerRegistry::new(config, home);
-    let env = PassEnv {
-        config,
-        home,
-        clock,
-        registry: &registry,
-    };
-    let mut pending_notices = Vec::new();
-    let mut collected = BTreeSet::new();
-    let pool = (&mut *turns, &mut collected);
-    let mut pass_err = collect_turns(&env, (&mut *trail, &mut *err), pool, &mut pending_notices);
-    for seat in seats {
-        if !matches!(pass_err, Ok(None)) {
-            break;
-        }
-        let held = turns.is_holding() && !config.seating.effective_profiles(&seat.role).is_empty();
-        if held || turns.contains(&seat.id) || collected.contains(&seat.id) {
-            continue;
-        }
-        let (job, io) = ((seat.clone(), None), (&mut *trail, &mut *err));
-        pass_err = run_one_seat(&env, io, turns, job, &mut pending_notices);
-    }
-    if turns.mode() == HostMode::Once {
-        let joined = join_turns(&env, (&mut *trail, &mut *err), turns, &mut pending_notices);
-        pass_err = pass_err.and_then(|first| joined.map(|later| first.or(later)));
-    }
-    let migrated = migrate_legacy_stuck_notices(config, home, (trail, err));
-    let flushed = flush_pending_stuck_notices(config, home, (trail, err), &pending_notices);
-    if let Some(err) = pass_err? {
-        return Err(err);
-    }
-    migrated.and(flushed).map(|()| registry.runner_spawns())
 }
 
 fn normalize_case_ids(cases: &[CaseId]) -> Vec<CaseId> {
@@ -1699,6 +1658,7 @@ struct SeatPassCtx<'a> {
     profiles: &'a [ProfileConfig],
     options: &'a BTreeMap<String, ExactJson>,
     turns: &'a mut TurnPool,
+    current: &'a dyn Fn() -> bool,
     refused: Vec<RelayRefusal>,
     notes: Vec<String>,
     ended_under: bool,
@@ -2486,6 +2446,9 @@ fn collect_runtime_turn(
     if ctx.turns.is_holding() {
         let wake = (meta.prev.as_ref(), meta.digest.as_str());
         return fail_all_profiles_limited(ctx, &mut state, wake, limited);
+    }
+    if !(ctx.current)() {
+        return Ok(());
     }
     let Some((kind, digest)) = refresh_after_limited_turn(ctx)? else {
         return Ok(());

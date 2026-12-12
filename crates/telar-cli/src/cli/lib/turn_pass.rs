@@ -1,4 +1,5 @@
 use super::super::config::ProfileConfig;
+use super::super::host::HostMode;
 use super::super::seat_hold::sweep_seat_holds;
 use super::super::turn_pool::{CancelReason, POLL_STEP, TurnEnd, TurnLaunch, WorkerTurn};
 use super::{
@@ -6,8 +7,9 @@ use super::{
     InstallationHome, OpenedTrail, PendingStuckNotice, RunnerRegistry, SeatId, SeatPassCtx,
     SeatPassError, SeatRunnerState, Seq, TrailStore, TurnMeta, TurnPool, TurnRecord, Value, Write,
     collect_runtime_turn, fail_runtime_turn, find_seat_ask_since, finish_seat_pass,
-    hold_ref_on_trail, host_lease, pass_seat, read_seat_state, record_unproven_exit_stuck,
-    render_refusal, report_seat_failure, seat_case_strings, seat_runner_id, sync_and_refresh_seat,
+    flush_pending_stuck_notices, hold_ref_on_trail, host_lease, migrate_legacy_stuck_notices,
+    pass_seat, read_seat_state, record_unproven_exit_stuck, render_refusal, report_seat_failure,
+    seat_case_strings, seat_runner_id, sync_and_refresh_seat,
 };
 use telar_powers::process::StdioRequest;
 
@@ -16,9 +18,11 @@ pub(super) struct PassEnv<'a> {
     pub(super) home: &'a InstallationHome,
     pub(super) clock: &'a dyn Clock,
     pub(super) registry: &'a RunnerRegistry<'a>,
+    pub(super) current: &'a dyn Fn() -> bool,
 }
 
 type SeatJob = (ActiveSeatInfo, Option<(TurnMeta, TurnEnd)>);
+type SeatTurns<'a> = (&'a [ActiveSeatInfo], &'a mut TurnPool, &'a dyn Fn() -> bool);
 
 pub(super) fn run_one_seat(
     env: &PassEnv<'_>,
@@ -49,6 +53,7 @@ pub(super) fn run_one_seat(
         runner_id,
         options: &options,
         turns,
+        current: env.current,
         refused: Vec::new(),
         notes: Vec::new(),
         ended_under: false,
@@ -213,4 +218,49 @@ pub(super) fn launch_runtime_turn(
     }
     ctx.registry.record_spawn();
     Ok(())
+}
+
+pub(in super::super) fn run_seat_turn_pass(
+    config: &HostConfig,
+    home: &InstallationHome,
+    clock: &dyn Clock,
+    (trail, err): (&mut OpenedTrail, &mut impl Write),
+    (seats, turns, current): SeatTurns<'_>,
+) -> Result<u64, String> {
+    let registry = RunnerRegistry::new(config, home);
+    let env = PassEnv {
+        config,
+        home,
+        clock,
+        registry: &registry,
+        current,
+    };
+    let mut pending_notices = Vec::new();
+    let mut collected = BTreeSet::new();
+    let pool = (&mut *turns, &mut collected);
+    let mut pass_err = collect_turns(&env, (&mut *trail, &mut *err), pool, &mut pending_notices);
+    for seat in seats {
+        if !matches!(pass_err, Ok(None)) {
+            break;
+        }
+        let held = turns.is_holding() && !config.seating.effective_profiles(&seat.role).is_empty();
+        if held || turns.contains(&seat.id) || collected.contains(&seat.id) {
+            continue;
+        }
+        if !current() {
+            break;
+        }
+        let (job, io) = ((seat.clone(), None), (&mut *trail, &mut *err));
+        pass_err = run_one_seat(&env, io, turns, job, &mut pending_notices);
+    }
+    if turns.mode() == HostMode::Once {
+        let joined = join_turns(&env, (&mut *trail, &mut *err), turns, &mut pending_notices);
+        pass_err = pass_err.and_then(|first| joined.map(|later| first.or(later)));
+    }
+    let migrated = migrate_legacy_stuck_notices(config, home, (trail, err));
+    let flushed = flush_pending_stuck_notices(config, home, (trail, err), &pending_notices);
+    if let Some(err) = pass_err? {
+        return Err(err);
+    }
+    migrated.and(flushed).map(|()| registry.runner_spawns())
 }

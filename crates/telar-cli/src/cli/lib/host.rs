@@ -501,7 +501,8 @@ fn execute_opened_pass(
     else {
         return Ok(displaced_spawns);
     };
-    let pass_turns = (seats.as_slice(), &mut *turns);
+    let current: &dyn Fn() -> bool = &|| loaded.fingerprint_matches();
+    let pass_turns = (seats.as_slice(), &mut *turns, current);
     let turn_spawns = run_seat_turn_pass(config, home, clock, (opened, &mut *err), pass_turns)?;
     let ended_spawns = close_ended_seats(
         opened,
@@ -580,8 +581,8 @@ fn prepare_pass_state(
     bind_unseated_debts(opened, config, home, err)?;
     opened.commit_if_writing()?;
     reconcile_gate_stuck_notices(config, home, (opened, err), &faults)?;
-    let current = loaded.fingerprint_matches();
-    Ok(current.then(|| collect_active_seat_info(home, &opened.engine, config, skip_seats)))
+    let seats = collect_active_seat_info(home, &opened.engine, config, skip_seats);
+    Ok(Some(seats))
 }
 
 fn advance_live_clock(
