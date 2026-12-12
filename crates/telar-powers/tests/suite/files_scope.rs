@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::os::unix::fs::symlink;
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::Path;
     use telar_core::world::{Clock, GrantIssuer, PowerKind};
     use telar_powers::clock::ClockPower;
@@ -457,5 +457,271 @@ mod tests {
             absent.dir_size_bytes("../escape").unwrap_err(),
             FilesError::PathEscape { .. }
         ));
+    }
+
+    #[test]
+    fn remove_dir_all_removes_nested_tree_with_readonly_subdir() {
+        let dir = scratch("files-rmdir-ro").unwrap();
+        let power = files_power_for(&dir);
+        fs::create_dir_all(dir.join("seat/sub/ro")).unwrap();
+        fs::create_dir_all(dir.join("seat/ro-top")).unwrap();
+        fs::write(dir.join("seat/sub/ro/deep.txt"), "deep").unwrap();
+        fs::write(dir.join("seat/ro-top/top.txt"), "top").unwrap();
+        fs::set_permissions(
+            dir.join("seat/sub/ro/deep.txt"),
+            Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        fs::set_permissions(dir.join("seat/sub/ro"), Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(dir.join("seat/ro-top"), Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(dir.join("seat"), Permissions::from_mode(0o555)).unwrap();
+
+        assert!(power.remove_dir_all("seat").unwrap());
+        assert!(!dir.join("seat").exists());
+        assert!(dir.exists());
+        assert!(!power.remove_dir_all("seat").unwrap());
+    }
+
+    #[test]
+    fn remove_dir_all_unlinks_inner_symlinks_without_touching_outside_target() {
+        let dir = scratch("files-rmdir-inner-sym").unwrap();
+        let outside = scratch("files-rmdir-inner-sym-out").unwrap();
+        fs::create_dir_all(outside.join("nested")).unwrap();
+        fs::write(outside.join("secret.txt"), "keep-root").unwrap();
+        fs::write(outside.join("nested/keep.txt"), "keep-nested").unwrap();
+        fs::create_dir_all(dir.join("seat/sub")).unwrap();
+        symlink(&outside, dir.join("seat/dir-link")).unwrap();
+        symlink(outside.join("secret.txt"), dir.join("seat/sub/file-link")).unwrap();
+        symlink(outside.join("missing.txt"), dir.join("seat/dangling")).unwrap();
+
+        let power = files_power_for(&dir);
+        assert!(power.remove_dir_all("seat").unwrap());
+        assert!(!dir.join("seat").exists());
+        assert_eq!(
+            fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "keep-root"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("nested/keep.txt")).unwrap(),
+            "keep-nested"
+        );
+    }
+
+    #[test]
+    fn remove_dir_all_refuses_symlinked_leaf_ancestor_and_root() {
+        let dir = scratch("files-rmdir-sym-refuse").unwrap();
+        let outside = scratch("files-rmdir-sym-refuse-out").unwrap();
+        fs::create_dir_all(outside.join("child")).unwrap();
+        fs::write(outside.join("keep.txt"), "intact").unwrap();
+        fs::write(outside.join("child/inner.txt"), "intact-child").unwrap();
+        symlink(&outside, dir.join("sym-leaf")).unwrap();
+        symlink(&outside, dir.join("sym-parent")).unwrap();
+
+        let power = files_power_for(&dir);
+        assert!(matches!(
+            power.remove_dir_all("sym-leaf").unwrap_err(),
+            FilesError::SymlinkRejected { .. }
+        ));
+        assert!(matches!(
+            power.remove_dir_all("sym-parent/child").unwrap_err(),
+            FilesError::SymlinkRejected { .. }
+        ));
+        let sym_root = dir.join("sym-root");
+        symlink(&outside, &sym_root).unwrap();
+        assert!(matches!(
+            files_power_for(&sym_root)
+                .remove_dir_all("child")
+                .unwrap_err(),
+            FilesError::SymlinkRejected { .. }
+        ));
+        assert!(fs::symlink_metadata(dir.join("sym-leaf")).is_ok());
+        assert_eq!(
+            fs::read_to_string(outside.join("keep.txt")).unwrap(),
+            "intact"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("child/inner.txt")).unwrap(),
+            "intact-child"
+        );
+    }
+
+    #[test]
+    fn remove_dir_all_refuses_empty_dot_dotdot_absolute_and_root_itself() {
+        let dir = scratch("files-rmdir-root-refuse").unwrap();
+        let outside = scratch("files-rmdir-root-refuse-out").unwrap();
+        fs::write(dir.join("sentinel.txt"), "stay").unwrap();
+        let power = files_power_for(&dir);
+        for bad in [
+            "",
+            ".",
+            "./.",
+            "..",
+            "a/../b",
+            "a\nb",
+            outside.to_str().unwrap(),
+            dir.to_str().unwrap(),
+        ] {
+            assert!(
+                matches!(
+                    power.remove_dir_all(bad),
+                    Err(FilesError::PathEscape { .. })
+                ),
+                "expected PathEscape for {bad:?}"
+            );
+        }
+        assert!(dir.exists());
+        assert_eq!(
+            fs::read_to_string(dir.join("sentinel.txt")).unwrap(),
+            "stay"
+        );
+    }
+
+    #[test]
+    fn check_contained_prefix_refuses_symlink_component_leaving_outside_unchanged() {
+        let dir = scratch("files-prefix-sym").unwrap();
+        let outside = scratch("files-prefix-sym-out").unwrap();
+        let keep = outside.join("keep.txt");
+        fs::write(&keep, "unchanged").unwrap();
+        let dir_mtime_before = fs::metadata(&outside).unwrap().modified().unwrap();
+        let file_mtime_before = fs::metadata(&keep).unwrap().modified().unwrap();
+        let listing_before: Vec<_> = fs::read_dir(&outside)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+
+        fs::create_dir_all(dir.join("nested")).unwrap();
+        symlink(&outside, dir.join("nested/ws")).unwrap();
+        let power = files_power_for(&dir);
+        for prefix in ["nested/ws", "nested/ws/s-000001"] {
+            assert!(matches!(
+                power.check_contained_prefix(prefix).unwrap_err(),
+                FilesError::SymlinkRejected { .. }
+            ));
+        }
+
+        let listing_after: Vec<_> = fs::read_dir(&outside)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(listing_after, listing_before);
+        assert_eq!(
+            fs::metadata(&outside).unwrap().modified().unwrap(),
+            dir_mtime_before
+        );
+        assert_eq!(
+            fs::metadata(&keep).unwrap().modified().unwrap(),
+            file_mtime_before
+        );
+    }
+
+    #[test]
+    fn check_contained_prefix_allows_absent_and_clean_prefixes_without_writing() {
+        let dir = scratch("files-prefix-ok").unwrap();
+        fs::create_dir_all(dir.join("existing")).unwrap();
+        fs::write(dir.join("existing/file.txt"), "ok").unwrap();
+        let power = files_power_for(&dir);
+        for ok in ["", ".", "existing", "absent/sub/seat"] {
+            power.check_contained_prefix(ok).unwrap();
+        }
+        assert!(!dir.join("absent").exists());
+        assert!(dir.join("existing/file.txt").exists());
+        assert!(matches!(
+            power
+                .check_contained_prefix("existing/file.txt")
+                .unwrap_err(),
+            FilesError::Io { .. }
+        ));
+
+        let uncreated = dir.join("missing-root");
+        files_power_for(&uncreated)
+            .check_contained_prefix("nested/seat")
+            .unwrap();
+        assert!(!uncreated.exists());
+    }
+
+    #[test]
+    fn check_contained_prefix_refuses_escapes_control_chars_and_symlinked_root() {
+        let dir = scratch("files-prefix-bad").unwrap();
+        let outside = scratch("files-prefix-bad-out").unwrap();
+        let power = files_power_for(&dir);
+        for bad in ["..", "a/../b", "/tmp/escape", "a\nb", "a\0b"] {
+            assert!(
+                matches!(
+                    power.check_contained_prefix(bad),
+                    Err(FilesError::PathEscape { .. })
+                ),
+                "expected PathEscape for {bad:?}"
+            );
+        }
+        let absent = dir.join("missing-root");
+        assert!(matches!(
+            files_power_for(&absent)
+                .check_contained_prefix("../escape")
+                .unwrap_err(),
+            FilesError::PathEscape { .. }
+        ));
+
+        let sym_root = dir.join("sym-root");
+        symlink(&outside, &sym_root).unwrap();
+        for prefix in ["", "child"] {
+            assert!(matches!(
+                files_power_for(&sym_root)
+                    .check_contained_prefix(prefix)
+                    .unwrap_err(),
+                FilesError::SymlinkRejected { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn remove_dir_all_and_check_prefix_reject_symlinked_root_ancestor_and_subroot() {
+        let dir = scratch("files-rmdir-ancestor").unwrap();
+        let outside = scratch("files-rmdir-ancestor-out").unwrap();
+        fs::create_dir_all(outside.join("inner/target")).unwrap();
+        fs::write(outside.join("inner/target/keep.txt"), "safe").unwrap();
+        let sym_ancestor = dir.join("sym-ancestor");
+        symlink(&outside, &sym_ancestor).unwrap();
+        let anchored = files_power_for(&sym_ancestor.join("inner"));
+        assert!(matches!(
+            anchored.check_contained_prefix("target").unwrap_err(),
+            FilesError::SymlinkRejected { .. }
+        ));
+        assert!(matches!(
+            anchored.remove_dir_all("target").unwrap_err(),
+            FilesError::SymlinkRejected { .. }
+        ));
+        assert_eq!(
+            fs::read_to_string(outside.join("inner/target/keep.txt")).unwrap(),
+            "safe"
+        );
+
+        let base = files_power_for(&dir);
+        fs::create_dir_all(dir.join("real-sub/seat/nested")).unwrap();
+        fs::write(dir.join("real-sub/seat/nested/a.txt"), "gone").unwrap();
+        symlink(&outside, dir.join("linked-sub")).unwrap();
+        assert!(matches!(
+            base.check_contained_subroot_prefix("linked-sub", Some("inner"))
+                .unwrap_err(),
+            FilesError::SymlinkRejected { .. }
+        ));
+        assert!(matches!(
+            base.remove_dir_all_in_subroot("linked-sub", "inner")
+                .unwrap_err(),
+            FilesError::SymlinkRejected { .. }
+        ));
+        for root_target in ["", "."] {
+            assert!(matches!(
+                base.remove_dir_all_in_subroot("real-sub", root_target)
+                    .unwrap_err(),
+                FilesError::PathEscape { .. }
+            ));
+        }
+        assert!(base.remove_dir_all_in_subroot("real-sub", "seat").unwrap());
+        assert!(!dir.join("real-sub/seat").exists());
+        assert!(dir.join("real-sub").exists());
+        assert_eq!(
+            fs::read_to_string(outside.join("inner/target/keep.txt")).unwrap(),
+            "safe"
+        );
     }
 }

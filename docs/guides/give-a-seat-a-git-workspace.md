@@ -51,8 +51,10 @@ export const codeRunner = defineRunner({
     return { ref, state: (JSON.parse(out.stdout) as { readonly state: "working" | "idle" | "ended" }).state };
   },
   end({ seat, ref }, powers) {
-    const out = powers.process({ executable: "agent", args: ["end", ref, seat.seat] });
-    if (out.exitCode !== 0) throw new RunnerError("RUNNER_FAILED", out.stderr.trim());
+    if (ref !== "") {
+      const out = powers.process({ executable: "agent", args: ["end", ref, seat.seat] });
+      if (out.exitCode !== 0) throw new RunnerError("RUNNER_FAILED", out.stderr.trim());
+    }
     gitWorkspace(powers, rootsFrom(powers)).remove({ seat: seat.seat, repos: ["app"] });
   },
 });
@@ -61,7 +63,7 @@ export const codeRunner = defineRunner({
 <a id="3-grant-git"></a>
 ## 2. Grant git commands and roots
 
-Declare `capabilities: ["process"]`, spread [`GIT_WORKSPACE_GRANT`](../reference/git-workspace.md#git_workspace_grant) into `roster.grants.acme.process` alongside the agent executable, and grant `repos` and `workspaces` under `roster.grants.acme.roots` ([Grant](../reference/git-workspace.md#grant), [Powers](../reference/runners.md#powers)).
+Declare `capabilities: ["process", "files"]`, spread [`GIT_WORKSPACE_GRANT`](../reference/git-workspace.md#git_workspace_grant) into `roster.grants.acme.process` alongside the agent executable, grant `repos` and `workspaces` under `roster.grants.acme.roots`, and grant `workspaces` under `roster.grants.acme.files` ([Grant](../reference/git-workspace.md#grant), [Powers](../reference/runners.md#powers)).
 
 ```ts
 // fold-start
@@ -73,11 +75,11 @@ const done = contract("done", { note: t.string({ nonEmpty: true }) });
 const task = protocol("task", { data: {}, states: ["open", "done"], start: "open", final: ["done"], steps: [step("close", { from: "open", to: "done", needs: [answer(builder, done)] })] });
 // fold-end
 export const wireAcme = (runner: AnyRunner) => defineInstallation({
-  name: "acme", capabilities: ["process"], runners: [runner],
+  name: "acme", capabilities: ["process", "files"], runners: [runner],
   spec: ({ name }) => installation({
     name, roles: [builder], classes: [ops], root: task, protocols: [task],
     roster: { seating: {}, caps: {}, grants: {
-      acme: { roots: [{ root: "repos" }, { root: "workspaces" }], process: [...GIT_WORKSPACE_GRANT, { executable: "agent", argsPrefix: [] }] },
+      acme: { roots: [{ root: "repos" }, { root: "workspaces" }], files: [{ root: "workspaces" }], process: [...GIT_WORKSPACE_GRANT, { executable: "agent", argsPrefix: [] }] },
     } },
   }),
 });
@@ -131,17 +133,19 @@ export const codeRunner = defineRunner({
     return { ref, state: (JSON.parse(out.stdout) as { readonly state: "working" | "idle" | "ended" }).state };
   },
   end({ seat, ref }, powers) {
-    const out = powers.process({ executable: "agent", args: ["end", ref, seat.seat] });
-    if (out.exitCode !== 0) throw new RunnerError("RUNNER_FAILED", out.stderr.trim());
+    if (ref !== "") {
+      const out = powers.process({ executable: "agent", args: ["end", ref, seat.seat] });
+      if (out.exitCode !== 0) throw new RunnerError("RUNNER_FAILED", out.stderr.trim());
+    }
     gitWorkspace(powers, rootsFrom(powers)).remove({ seat: seat.seat, repos: ["app"] });
   },
 });
 export const acme = defineInstallation({
-  name: "acme", capabilities: ["process"], runners: [codeRunner],
+  name: "acme", capabilities: ["process", "files"], runners: [codeRunner],
   spec: ({ name }) => installation({
     name, roles: [builder], classes: [ops], root: task, protocols: [task],
     roster: { seating: {}, caps: {}, grants: {
-      acme: { roots: [{ root: "repos" }, { root: "workspaces" }], process: [...GIT_WORKSPACE_GRANT, { executable: "agent", argsPrefix: [] }] },
+      acme: { roots: [{ root: "repos" }, { root: "workspaces" }], files: [{ root: "workspaces" }], process: [...GIT_WORKSPACE_GRANT, { executable: "agent", argsPrefix: [] }] },
     } },
   }),
 });

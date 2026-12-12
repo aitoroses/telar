@@ -49,18 +49,19 @@ export interface WorldNetworkResponse {
 }
 
 /**
- * Root-scoped pathname containment over granted directories.
+ * Root-scoped containment over granted directories.
  *
  * Enforces lexical traversal rejection (`..`, absolute paths, control characters) and
- * pre-operation symlink checks across the root base, root path components, and descendant
- * path components via `std::fs` pathname operations. Intended for trusted local single-host
- * state directories; not an fd-anchored (`openat`/`O_NOFOLLOW`) kernel sandbox against
- * concurrent adversarial local filesystem mutations (TOCTOU).
+ * no-follow symlink checks across the root base, root path components, and descendant
+ * path components; `removeDir` and `checkWritable` use handle-relative `openat`/`O_NOFOLLOW`
+ * traversal and never follow symlinks outside the granted root or delete the root itself.
  */
 export interface WorldFilesPower {
   readonly read: (root: string, path: string) => string | undefined;
   readonly write: (root: string, path: string, content: string) => void;
   readonly remove: (root: string, path: string) => boolean;
+  readonly removeDir: (root: string, path: string) => boolean;
+  readonly checkWritable: (root: string, path?: string) => void;
 }
 
 export interface FakeFilesInput {
@@ -254,6 +255,17 @@ const HOST_FILES: WorldFilesPower = Object.freeze({
     if (typeof removed === "boolean") return removed;
     throw new PowerError("POWER_ERROR", "host files bridge returned a non-boolean removed");
   },
+  removeDir(root: string, path: string): boolean {
+    const parsed = callBridge("__telar_files", FILES_UNGRANTED, { op: "removeDir", root, path });
+    const removed = parsed["removed"];
+    if (typeof removed === "boolean") return removed;
+    throw new PowerError("POWER_ERROR", "host files bridge returned a non-boolean removed");
+  },
+  checkWritable(root: string, path?: string): void {
+    const req =
+      path === undefined ? { op: "checkWritable", root } : { op: "checkWritable", root, path };
+    callBridge("__telar_files", FILES_UNGRANTED, req);
+  },
 });
 
 function hasControlChar(text: string): boolean {
@@ -264,8 +276,8 @@ function hasControlChar(text: string): boolean {
   return false;
 }
 
-function normalizeFakeRelPath(path: string): string {
-  if (path.length === 0 || path.startsWith("/") || hasControlChar(path)) {
+function normalizeFakeRelPath(path: string, allowEmpty = false): string {
+  if (path.startsWith("/") || hasControlChar(path)) {
     throw new PowerError("GRANT_REFUSED", `path escapes granted root: ${path}`);
   }
   const parts: string[] = [];
@@ -276,7 +288,7 @@ function normalizeFakeRelPath(path: string): string {
     }
     parts.push(seg);
   }
-  if (parts.length === 0) {
+  if (!allowEmpty && parts.length === 0) {
     throw new PowerError("GRANT_REFUSED", `path escapes granted root: ${path}`);
   }
   return parts.join("/");
@@ -318,6 +330,17 @@ export function fakeFiles(input: FakeFilesInput = {}): WorldFilesPower {
     },
     remove(root: string, path: string): boolean {
       return rootMap(root, true).delete(normalizeFakeRelPath(path));
+    },
+    removeDir(root: string, path: string): boolean {
+      const entries = rootMap(root, true);
+      const target = normalizeFakeRelPath(path);
+      const matches = [...entries.keys()].filter((k) => k === target || k.startsWith(`${target}/`));
+      for (const k of matches) entries.delete(k);
+      return matches.length > 0;
+    },
+    checkWritable(root: string, path?: string): void {
+      rootMap(root, true);
+      if (path !== undefined) normalizeFakeRelPath(path, true);
     },
   });
 }

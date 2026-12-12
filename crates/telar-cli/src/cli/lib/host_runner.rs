@@ -2,14 +2,14 @@ use super::config::{HostConfig, SeatingMode};
 use super::draft::{OpenedTrail, engine_err};
 use super::home::{
     GateFault, GateFaultMap, InstallationHome, LegacyStuckNotice, RUNNER_ERRORS,
-    RUNNER_FAILURE_STUCK_PASSES, RunnerErrorRecord, SeatRunnerRoute, awaited_check_key,
-    runner_notice_key,
+    RUNNER_FAILURE_STUCK_PASSES, RunnerErrorRecord, SeatRunnerEntry, SeatRunnerRoute,
+    awaited_check_key, runner_notice_key,
 };
 use super::host::{bind_configured_seat, is_manual_role};
 use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::RunnerRegistry;
 use super::seat_identity::is_manual_seat;
-use core::slice;
+use core::{mem, slice};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -831,15 +831,30 @@ fn ending_ref(
     if let Some(found) = live_seat_ref(home, trail, sid)? {
         return Ok(Some((found, RefCleanup::Clear)));
     }
-    Ok(read_seat_state(home, sid.as_str())?
-        .lost_ref
-        .map(|lost| (lost, RefCleanup::Lost)))
+    if let Some(lost) = read_seat_state(home, sid.as_str())?.lost_ref {
+        return Ok(Some((lost, RefCleanup::Lost)));
+    }
+    if home.read_seat_runner(sid.as_str())?.is_some() {
+        return Ok(Some((String::new(), RefCleanup::Keep)));
+    }
+    Ok(None)
 }
 
-fn forget_lost_ref(home: &InstallationHome, seat: &str) -> Result<(), String> {
-    let mut state = read_seat_state(home, seat)?;
-    state.lost_ref = None;
-    write_seat_state(home, seat, &state)
+pub(super) fn sweep_closed_seat_state(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    home: &InstallationHome,
+) -> Result<(), String> {
+    let mut first_err = None;
+    for seat in home.tracked_seat_state_ids()? {
+        let closed = SeatId::new(seat.as_str())
+            .ok()
+            .and_then(|sid| engine.seats().get(&sid))
+            .is_some_and(|rec| rec.as_active().is_none());
+        if closed && let Err(err) = home.clean_seat_private_state(&seat) {
+            first_err.get_or_insert(err);
+        }
+    }
+    first_err.map_or(Ok(()), Err)
 }
 
 struct CleanupCtx<'a> {
@@ -878,11 +893,12 @@ fn resolve_cleanup_route(
     ctx: &CleanupCtx<'_>,
     (sid, role, ref_id): (&SeatId, &str, &str),
     policy: RoutePolicy,
-) -> Result<SeatRunnerRoute, String> {
+) -> Result<SeatRunnerEntry, String> {
+    if let Some(stored) = ctx.home.read_seat_runner(sid.as_str())? {
+        return Ok(stored);
+    }
     let path = format!("seating.roles.{role}.runner");
-    let route = if let Some(stored) = ctx.home.read_seat_runner(sid.as_str())? {
-        stored
-    } else if matches!(policy, RoutePolicy::AllowCurrentSeating)
+    let route = if matches!(policy, RoutePolicy::AllowCurrentSeating)
         && !is_manual_role(ctx.config, role)
         && let Some(runner) = ctx.config.seating.effective_runner(role)
     {
@@ -895,9 +911,7 @@ fn resolve_cleanup_route(
     } else {
         return Err(render_refusal(&ctx.registry.missing_runner(&path)));
     };
-    ctx.registry
-        .verify_runner_route(&path, &route.runner, &route.options)?;
-    Ok(route)
+    Ok(SeatRunnerEntry::new(route))
 }
 
 pub(super) fn check_displaced_cleanup_routes<V>(
@@ -919,11 +933,14 @@ where
         let Some((ref_id, _)) = ending_ref(home, trail, sid)? else {
             continue;
         };
-        let Some(route) = home.read_seat_runner(sid.as_str())? else {
+        let Some(entry) = home.read_seat_runner(sid.as_str())? else {
             return Ok(Some(missing_stored_route_refusal(sid, &ref_id)));
         };
         let path = format!("seating.roles.{}.runner", record.role());
-        if let Err(err) = verify_route(&path, &route) {
+        let check = entry
+            .remaining_routes()
+            .try_for_each(|route| verify_route(&path, route));
+        if let Err(err) = check {
             return Ok(Some(cli_refusal(
                 "ADOPTION_REFUSED",
                 format!(
@@ -1047,6 +1064,55 @@ fn commit_cleanup_report(
     Ok(())
 }
 
+fn end_one_route(
+    ctx: &CleanupCtx<'_>,
+    trail: &mut OpenedTrail,
+    (sid, role, binding): (&SeatId, &str, &SeatKey),
+    (route, ref_id): (&SeatRunnerRoute, &str),
+) -> Result<Result<(), String>, String> {
+    let path = format!("seating.roles.{role}.runner");
+    if let Err(e) = ctx
+        .registry
+        .verify_runner_route(&path, &route.runner, &route.options)
+    {
+        return Ok(Err(e));
+    }
+    let poll_req = PollRequest {
+        runner_ref: ref_id,
+        options: &route.options,
+    };
+    let mut pre_working = false;
+    if !ref_id.is_empty()
+        && let Ok(report) = ctx
+            .registry
+            .poll(&trail.engine, sid.as_str(), &route.runner, &poll_req)
+    {
+        pre_working = report.state == RunnerState::Working;
+        record_cleanup_report(ctx, trail, sid, &report)?;
+    }
+    let req = EndRequest {
+        seat: SeatRef {
+            installation: ctx.config.name.clone(),
+            seat: sid.as_str().to_owned(),
+            role: role.to_owned(),
+            binding: binding.clone(),
+        },
+        runner_ref: ref_id,
+        options: &route.options,
+    };
+    if let Err(e) = ctx.registry.end(&trail.engine, &route.runner, &req) {
+        return Ok(Err(e));
+    }
+    if pre_working
+        && let Ok(post) = ctx
+            .registry
+            .poll(&trail.engine, sid.as_str(), &route.runner, &poll_req)
+    {
+        record_cleanup_report(ctx, trail, sid, &post)?;
+    }
+    Ok(Ok(()))
+}
+
 fn end_live_seat(
     ctx: &mut CleanupCtx<'_>,
     (trail, err): (&mut OpenedTrail, &mut impl Write),
@@ -1059,43 +1125,29 @@ fn end_live_seat(
     {
         return Ok(false);
     }
-    let route = resolve_cleanup_route(ctx, (sid, &role, ref_id), policy)?;
-    let poll_req = PollRequest {
-        runner_ref: ref_id,
-        options: &route.options,
-    };
-    let pre = ctx
-        .registry
-        .poll(&trail.engine, sid.as_str(), &route.runner, &poll_req)
-        .ok();
-    if let Some(report) = &pre {
-        record_cleanup_report(ctx, trail, sid, report)?;
+    let mut entry = resolve_cleanup_route(ctx, (sid, &role, ref_id), policy)?;
+    let target = (sid, role.as_str(), &binding);
+    let mut failures = Vec::new();
+    for route in mem::take(&mut entry.pending_cleanup) {
+        if let Err(e) = end_one_route(ctx, trail, target, (&route, ""))? {
+            entry.pending_cleanup.push(route);
+            failures.push(e);
+        }
     }
-    let req = EndRequest {
-        seat: SeatRef {
-            installation: ctx.config.name.clone(),
-            seat: sid.as_str().to_owned(),
-            role: role.clone(),
-            binding,
-        },
-        runner_ref: ref_id,
-        options: &route.options,
-    };
-    if let Err(e) = ctx.registry.end(&trail.engine, &route.runner, &req) {
-        record_end_failure(ctx, (trail, err), (sid, &role), (&e, now_ms))?;
-        return Ok(false);
+    if !entry.primary_done {
+        match end_one_route(ctx, trail, target, (&entry.primary, ref_id))? {
+            Ok(()) => entry.primary_done = true,
+            Err(e) => failures.push(e),
+        }
     }
-    ctx.home.clear_runner_failure(sid.as_str())?;
-    if pre
-        .as_ref()
-        .is_some_and(|report| report.state == RunnerState::Working)
-        && let Ok(post) = ctx
-            .registry
-            .poll(&trail.engine, sid.as_str(), &route.runner, &poll_req)
-    {
-        record_cleanup_report(ctx, trail, sid, &post)?;
+    if failures.is_empty() {
+        ctx.home.clear_runner_failure(sid.as_str())?;
+        return Ok(true);
     }
-    Ok(true)
+    ctx.home.save_seat_runner(sid.as_str(), &entry)?;
+    let combined = failures.join("; ");
+    record_end_failure(ctx, (trail, err), (sid, &role), (&combined, now_ms))?;
+    Ok(false)
 }
 
 fn record_end_failure(
@@ -1177,13 +1229,7 @@ where
         trail.rollback();
         return Err(err);
     }
-    if matches!(cleanup, RefCleanup::Lost) {
-        forget_lost_ref(ctx.home, sid.as_str())?;
-    }
-    ctx.home.remove_turn(sid.as_str())?;
-    ctx.home.clear_stuck_notice(sid.as_str())?;
-    ctx.home.clear_runner_failure(sid.as_str())?;
-    ctx.home.remove_seat_runner(sid.as_str())
+    ctx.home.clean_seat_private_state(sid.as_str())
 }
 
 fn settle_ended_seat(
@@ -1732,6 +1778,22 @@ fn initial_wake_skipped(
     is_runner_backed_off(ctx.home, &ctx.seat.id, RunnerOp::Wake, Some(digest), now_ms)
 }
 
+fn persist_initial_wake_route(
+    ctx: &SeatPassCtx<'_>,
+    state: &SeatRunnerState,
+) -> Result<(), String> {
+    if state.lost_ref.is_some() {
+        return ctx.home.add_pending_cleanup_route(
+            &ctx.seat.id,
+            &SeatRunnerRoute {
+                runner: ctx.runner_id.to_owned(),
+                options: ctx.options.clone(),
+            },
+        );
+    }
+    persist_ctx_route(ctx)
+}
+
 fn wake_initial_seat(
     ctx: &mut SeatPassCtx<'_>,
     state: &mut SeatRunnerState,
@@ -1768,6 +1830,7 @@ fn wake_initial_seat(
         continuing: false,
         options: ctx.options,
     };
+    persist_initial_wake_route(ctx, state)?;
     let report = match ctx
         .registry
         .wake(&ctx.trail.engine, ctx.runner_id, &turn, &req)

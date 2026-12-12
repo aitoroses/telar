@@ -18,6 +18,8 @@ mod draft;
 mod exe_watch;
 mod explore;
 mod files_bridge;
+#[cfg(test)]
+mod files_bridge_test;
 mod home;
 mod host;
 mod host_openings;
