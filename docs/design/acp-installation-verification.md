@@ -16,7 +16,7 @@ The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the tabl
 | 5 | any moved role | A seat asked through `telar send` runs `telar ask`; its turn records outcome `asked`; the question reaches the User's inbox | pending |
 | 6a | builder | The builder seat rebound on the runtime continues this outcome; its turns carry outcome and usd | proven: the rebound seat's first turn is recorded `done` with profile, session and usd |
 | 6b | verifier | Verifier turns carry outcome and usd | proven: the first verifier turn is recorded `done` with profile, session and usd |
-| 6c | lead | Lead turns carry outcome and usd | change 6 prepared; it waits on c-000376 and c-000377 |
+| 6c | lead | Lead turns carry outcome and usd | change 6 prepared; its fixes are in telar 6.31.3, so it waits on the upgrade |
 
 ## Profiles
 
@@ -415,7 +415,7 @@ The installation config has no `lead` entry, so the lead takes the default `seat
 
 Steps:
 
-1. Wait until both fixes are released, guild pins that telar, and the installation runs it (`telar status` shows the version).
+1. Wait until both fixes are released, guild pins that telar, and the installation runs it (`telar status` shows the version). Both are released in telar 6.31.3 (17:27 UTC), with the stall fix; see [Engine fixes released in 6.31.3](#engine-fixes-released-in-6313).
 2. Pre-move check, run right before applying: no lead case is open and no lead seat runs a turn. Until the stall fix runs on the installation, also apply only when no runtime turn of any role is in flight, or apply together with a host restart (see [Failures](#the-host-stopped-completing-passes-during-an-acp-turn)).
 
    ```sh
@@ -425,6 +425,36 @@ Steps:
 3. Apply the diff, then run `telar check`. If it does not pass, restore the file and record the output.
 4. Read the first lead turn's `work-recorded` row (outcome, profile, session, usd) after it ends; that is the Part 6c proof.
 5. If a lead turn fails, restore the lead to `guild/runner/bb/1` at once (remove the `lead` line), run `telar check`, and record the failure, so merges keep working.
+
+### Engine fixes released in 6.31.3
+
+telar 6.31.3, published at 17:27 UTC, holds every fix this cutover waited on after change 5:
+
+- A runtime seat reads the installation release from the host's cache (#625), so a fresh seat's first `telar show` no longer refuses `INSTALLATION_RELEASE_UNCACHED`.
+- Tests run the `telar` binary with a cleared environment and bind sockets outside `TMPDIR` (#626), so `just check` passes inside a runtime seat.
+- A host pass never blocks on a running ACP turn (#627), the fix for both host stalls.
+
+telar 6.31.1 already holds the fix that records a turn cancelled after its seat answered as `done` (#623), so Part 2's outcome check is repeated on the first reviewer turn after the upgrade.
+
+The installation runs telar 6.30.0 until guild pins 6.31.3 and the conductor session upgrades it with `telar upgrade`, with no runtime turn in flight. The host re-executes on the upgrade, so change 6 and change 7 are applied with it, and every host change after it needs no special timing.
+
+### Change 7: the turn deadline back to 2 hours
+
+With the stall fix running, change 3b's stopgap is undone. Derived from the host `accounts.ts` at 17:35 UTC, it dry-applies cleanly, and it is applied together with the upgrade:
+
+```diff
+--- a/accounts.ts
++++ b/accounts.ts
+@@ -126,7 +126,7 @@
+ const claudeAcp = ["-y", "@agentclientprotocol/claude-agent-acp@0.117.1"];
+ const codexAcp = ["-y", "@agentclientprotocol/codex-acp@2.14.0"];
+ /** Turn deadline: a whole reading or build must fit; the host tears down a stalled turn after its cancel grace. */
+-const turnTimeoutMs = 1_800_000;
++const turnTimeoutMs = 7_200_000;
+ const claudeConfigDir: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+   "claude-primary": {},
+   "claude-seedtag": { CLAUDE_CONFIG_DIR: "~/.cc-subscription-switch/accounts/seedtag" },
+```
 
 ## Part 2: reviewer turn on the runtime
 
