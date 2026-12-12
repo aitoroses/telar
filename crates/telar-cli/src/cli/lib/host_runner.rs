@@ -1938,23 +1938,21 @@ fn pass_runtime_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
         return Ok(());
     }
     let prev = ctx.home.read_turn(&ctx.seat.id)?;
-    let relaunch = state.last_state == RunnerState::Working;
-    if relaunch {
-        (state.last_state, state.in_flight_cases) = (RunnerState::Idle, Vec::new());
-        write_seat_state(ctx.home, &ctx.seat.id, &state)?;
-    }
     let has_work = ctx.seat.work.has_work();
-    if !has_work && sref.is_none() {
-        return Ok(clear_initial_empty_work(ctx, prev.as_ref())?);
-    }
-    if relaunch && has_work && is_interrupted_launch(prev.as_ref(), state.completed_turns) {
+    if has_work && is_interrupted_launch(&state, prev.as_ref()) {
         let work = &ctx.seat.work;
         let digest = work.digest().map_err(|e| format!("HOST_ERROR: {e}"))?;
         let kind = initial_wake_kind(work);
         return run_runtime_turn(ctx, &mut state, (prev.as_ref(), kind, &digest), None);
     }
-    let id = sref.or_else(|| prev.as_ref().map(|p| p.thread.clone()));
-    let id = id.unwrap_or_default();
+    if state.last_state == RunnerState::Working {
+        (state.last_state, state.in_flight_cases) = (RunnerState::Idle, Vec::new());
+        write_seat_state(ctx.home, &ctx.seat.id, &state)?;
+    }
+    if !has_work && sref.is_none() {
+        return Ok(clear_initial_empty_work(ctx, prev.as_ref())?);
+    }
+    let id = sref.unwrap_or_else(|| prev.as_ref().map_or_else(String::new, |p| p.thread.clone()));
     let named = (id.as_str(), ctx.config.name.as_str(), now);
     if !has_error && can_skip_idle_poll(&state, prev.as_ref(), &ctx.seat, named)? {
         return Ok(());

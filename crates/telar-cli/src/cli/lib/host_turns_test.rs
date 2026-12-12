@@ -10,8 +10,8 @@ mod pool {
         HostMode, HostSession, cmd_host, ensure_trail_initialized, hold_host_lock, load_host_state,
     };
     use crate::cli::lib::host_runner_test::unresolved_launch_crash::{
-        gated_team, hold_after_group_gone, hold_turn_at, session_pass, submit_empty_answer,
-        test_cli_env, work_recorded,
+        add_machine, gated_team, hold_after_group_gone, hold_turn_at, run_pass, session_pass,
+        submit_empty_answer, test_cli_env, work_recorded,
     };
     use crate::cli::lib::seat_hold::{SeatHoldFile, claim_seat_hold};
     use crate::cli::lib::turn_pool::{CancelReason, DETACH_WAIT, NewTurns};
@@ -28,7 +28,7 @@ mod pool {
     use telar_core::world::{ManualClock, TimestampMs};
     use telar_powers::process::{ExitCode, Monotonic, current_pid, is_pgid_gone};
     use telar_scratch::{Scratch, scratch};
-    use telar_std::host::{StuckReason, TurnPhase, TurnRecord};
+    use telar_std::host::{RunnerState, StuckReason, TurnPhase, TurnRecord};
 
     fn pass(session: &mut HostSession, now_ms: i64) {
         let clock = ManualClock::new(TimestampMs::new(now_ms));
@@ -273,6 +273,55 @@ mod pool {
         assert_eq!(work_recorded(&stalled.home), 1);
         let state = stalled.home.read_seat_state("s-000001").unwrap();
         assert!(state.active_pgid.is_none() && !state.launch_unresolved);
+    }
+
+    #[test]
+    fn an_interrupted_launch_deferred_for_capacity_relaunches_once_capacity_returns() {
+        let stalled =
+            assert_stalled_write_detaches("host-interrupted-capacity", SeatWrite::GroupGone);
+        let Stalled {
+            _root: root,
+            team,
+            cnt,
+            home,
+            turn,
+            next,
+            ..
+        } = stalled;
+        drop(next);
+        let launch = TurnRecord {
+            thread: String::new(),
+            phase: TurnPhase::Woken,
+            reason: None,
+            notified_episode: None,
+            started_at_ms: Some(1_797_069_600_000),
+            ..turn
+        };
+        assert_eq!(launch.told_turn, "turn:0");
+        home.write_turn(&launch).unwrap();
+        let acp = json!({ "counter": cnt.display().to_string() });
+        fs::write(team.join("acp.json"), acp.to_string()).unwrap();
+        let env = test_cli_env(&root);
+        let (machine, fresh_at) = add_machine(&root, &env, &team);
+        let prompts = || fs::read_to_string(&cnt).unwrap().trim().to_owned();
+        let state = home.read_seat_state("s-000001").unwrap();
+        assert_eq!(
+            (state.last_state, state.completed_turns),
+            (RunnerState::Working, 0)
+        );
+        assert_eq!(prompts(), "1");
+
+        let stale_at = fresh_at.saturating_add(120_000);
+        run_pass(&team, &home, stale_at);
+        assert_eq!(home.read_turn("s-000001").unwrap(), Some(launch));
+        assert_eq!((prompts().as_str(), work_recorded(&home)), ("1", 0));
+
+        run_pass(&root.join("machine"), &machine, stale_at);
+        run_pass(&team, &home, stale_at.saturating_add(5_000));
+        assert_eq!((prompts().as_str(), work_recorded(&home)), ("2", 1));
+        run_pass(&team, &home, stale_at.saturating_add(10_000));
+        run_pass(&team, &home, stale_at.saturating_add(15_000));
+        assert_eq!((prompts().as_str(), work_recorded(&home)), ("2", 1));
     }
 
     struct Stalled {

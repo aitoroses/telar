@@ -5,9 +5,9 @@ use super::super::seat_hold::{is_seat_held, sweep_seat_holds};
 use super::super::turn_pool::{CancelReason, POLL_STEP, TurnEnd, TurnLaunch, WorkerTurn};
 use super::{
     AcpRunOut, ActiveLaunchGuard, ActiveSeatInfo, BTreeSet, Clock, Fact, HostConfig,
-    InstallationHome, OpenedTrail, PendingStuckNotice, RunnerOp, RunnerRegistry, SeatId,
-    SeatPassCtx, SeatPassError, SeatRef, SeatRunnerState, SeatWork, Seq, StuckReason, TrailStore,
-    TurnMeta, TurnPhase, TurnPool, TurnRecord, Value, Write, collect_runtime_turn,
+    InstallationHome, OpenedTrail, PendingStuckNotice, RunnerOp, RunnerRegistry, RunnerState,
+    SeatId, SeatPassCtx, SeatPassError, SeatRef, SeatRunnerState, SeatWork, Seq, StuckReason,
+    TrailStore, TurnMeta, TurnPhase, TurnPool, TurnRecord, Value, Write, collect_runtime_turn,
     fail_runtime_turn, find_seat_ask_since, finish_seat_pass, flush_pending_stuck_notices,
     hold_ref_on_trail, host_lease, is_runner_backed_off, migrate_legacy_stuck_notices, pass_seat,
     prepare_runtime_seat_dirs, profile_session_ref, read_seat_state, record_unproven_exit_stuck,
@@ -325,11 +325,13 @@ pub(super) fn reopen_live_seat(
     Ok(true)
 }
 
-pub(super) fn is_interrupted_launch(prev: Option<&TurnRecord>, completed_turns: u64) -> bool {
-    prev.is_none_or(|p| match p.reason {
-        Some(StuckReason::TurnExitUnproven { .. }) => true,
-        _ => p.phase == TurnPhase::Woken && p.told_turn == format!("turn:{completed_turns}"),
-    })
+pub(super) fn is_interrupted_launch(state: &SeatRunnerState, prev: Option<&TurnRecord>) -> bool {
+    let launch = format!("turn:{}", state.completed_turns);
+    state.last_state == RunnerState::Working
+        && prev.is_none_or(|p| match p.reason {
+            Some(StuckReason::TurnExitUnproven { .. }) => true,
+            _ => p.phase == TurnPhase::Woken && p.told_turn == launch,
+        })
 }
 
 fn is_drained_inbox(prior: &TurnRecord, work: &SeatWork) -> Result<bool, String> {
