@@ -1,8 +1,12 @@
 mod local;
 mod projection;
+mod state;
 mod view;
 
 pub use self::local::{StoredNoticeReply, StuckNoticeReplyStore};
+pub use self::state::{
+    HostPassRecord, HostPassRow, HostPassStore, QueryCacheEntry, QueryCacheStore,
+};
 pub use self::view::ViewFilter;
 use self::view::copy_view;
 
@@ -21,6 +25,7 @@ use telar_core::trail::{
     TrailHeadMeta, TrailStore,
 };
 use telar_core::world::TimestampMs;
+pub use telar_powers::files::StatementAudit;
 use telar_powers::files::{FilesError, GrantedSqlite};
 
 pub type SelectedRow = Map<String, Value>;
@@ -39,7 +44,9 @@ pub struct ReadTable {
 }
 
 pub type TableRows = Vec<Vec<Value>>;
-pub type FillReadModel<'a> = dyn FnMut() -> Result<Vec<TableRows>, String> + 'a;
+pub type FillReadModel<'a> = dyn FnMut(&BTreeSet<String>) -> Result<Vec<TableRows>, String> + 'a;
+
+const INSERT_BATCH_SIZE: usize = 50;
 
 impl fmt::Display for SelectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -286,16 +293,18 @@ impl SqliteTrailStore {
         tables: &[ReadTable],
     ) -> Result<Vec<String>, SelectError> {
         let store_err = |err: &FilesError| SelectError::Store(map_files_err(err));
-        for table in tables {
-            self.db
-                .execute_batch(&format!(
-                    "DROP TABLE IF EXISTS temp.{0}; CREATE TEMP TABLE {0} ({1})",
-                    table.name,
-                    table.columns.join(", ")
-                ))
-                .map_err(|e| store_err(&e))?;
-        }
+        self.reset_temp_tables(tables)?;
         self.db.column_names(sql).map_err(|e| store_err(&e))
+    }
+
+    pub fn statement_audit(
+        &self,
+        sql: &str,
+        tables: &[ReadTable],
+    ) -> Result<StatementAudit, SelectError> {
+        let store_err = |err: &FilesError| SelectError::Store(map_files_err(err));
+        self.reset_temp_tables(tables)?;
+        self.db.statement_audit(sql).map_err(|e| store_err(&e))
     }
 
     pub fn select_rows(
@@ -320,7 +329,7 @@ impl SqliteTrailStore {
             return Ok(Vec::new());
         }
         self.reset_temp_tables(tables)?;
-        let mut filled = false;
+        let mut filled = BTreeSet::new();
         let mut results = Vec::with_capacity(queries.len());
         for (sql, params) in queries {
             let outcome = self.db.select_prepared(
@@ -339,16 +348,21 @@ impl SqliteTrailStore {
 
     fn ensure_temp_tables_filled(
         &self,
-        filled: &mut bool,
+        filled: &mut BTreeSet<String>,
         tables: &[ReadTable],
         read: &BTreeSet<String>,
         fill: &mut FillReadModel<'_>,
     ) -> Result<(), SelectError> {
-        if *filled || !tables.iter().any(|table| read.contains(table.name)) {
+        let missing: BTreeSet<String> = tables
+            .iter()
+            .filter(|table| read.contains(table.name) && !filled.contains(table.name))
+            .map(|table| table.name.to_owned())
+            .collect();
+        if missing.is_empty() {
             return Ok(());
         }
-        self.populate_temp_tables(tables, fill)?;
-        *filled = true;
+        self.populate_temp_tables(tables, &missing, fill)?;
+        filled.extend(missing);
         Ok(())
     }
 
@@ -374,22 +388,32 @@ impl SqliteTrailStore {
     fn populate_temp_tables(
         &self,
         tables: &[ReadTable],
+        missing: &BTreeSet<String>,
         fill: &mut FillReadModel<'_>,
     ) -> Result<(), SelectError> {
         let store_err = |err: &FilesError| SelectError::Store(map_files_err(err));
-        let rows = fill().map_err(SelectError::ReadModel)?;
+        let rows = fill(missing).map_err(SelectError::ReadModel)?;
+        if rows.iter().all(Vec::is_empty) {
+            return Ok(());
+        }
         self.db
             .execute_batch("PRAGMA query_only = OFF")
             .map_err(|e| store_err(&e))?;
         let inserted = (|| {
-            self.db.execute_batch("BEGIN")?;
-            for (table, table_rows) in tables.iter().zip(&rows) {
+            self.db.execute_batch("SAVEPOINT telar_read_model")?;
+            for (table, table_rows) in tables
+                .iter()
+                .zip(&rows)
+                .filter(|(table, _)| missing.contains(table.name))
+            {
                 self.insert_rows(table, table_rows)?;
             }
-            self.db.execute_batch("COMMIT")
+            self.db.execute_batch("RELEASE SAVEPOINT telar_read_model")
         })();
         if inserted.is_err() {
-            drop(self.db.execute_batch("ROLLBACK"));
+            drop(self.db.execute_batch(
+                "ROLLBACK TO SAVEPOINT telar_read_model; RELEASE SAVEPOINT telar_read_model",
+            ));
         }
         let on = self.db.execute_batch("PRAGMA query_only = ON");
         inserted.map_err(|e| store_err(&e))?;
@@ -400,13 +424,18 @@ impl SqliteTrailStore {
         if rows.is_empty() {
             return Ok(());
         }
-        let marks = vec!["?"; table.columns.len()].join(", ");
-        let sql = format!("INSERT INTO temp.{} VALUES ({marks})", table.name);
-        let prepared_rows: Vec<Vec<SqlValue>> = rows
-            .iter()
-            .map(|row| row.iter().map(cell).collect())
-            .collect();
-        self.db.execute_rows(&sql, &prepared_rows)
+        let row_marks = format!("({})", vec!["?"; table.columns.len()].join(", "));
+        let prefix = format!("INSERT INTO temp.{} VALUES ", table.name);
+        for chunk in rows.chunks(INSERT_BATCH_SIZE) {
+            let sql = format!(
+                "{prefix}{}",
+                vec![row_marks.as_str(); chunk.len()].join(", ")
+            );
+            let cells: Vec<SqlValue> = chunk.iter().flatten().map(cell).collect();
+            let refs: Vec<&dyn ToSql> = cells.iter().map(|value| -> &dyn ToSql { value }).collect();
+            self.db.execute(&sql, &refs)?;
+        }
+        Ok(())
     }
 }
 

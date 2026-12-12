@@ -16,6 +16,12 @@ import type { NoViewArgs, View } from "telar/spec"; import { waivedFindings, typ
 ```
 Standard `"waived-findings"` [view](../learn/05-versions-and-queries.md#query) returning [`WaivedFindingRow`](std-types.md#waivedfindingrow) rows listing each waived child finding with its case, finding text, and waiver reason; see [Reading](../learn/06-std-patterns.md#reading).
 
+### `hostCost`
+```ts
+import type { NoViewArgs, View } from "telar/spec"; import { hostCost, type HostCostRow } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof hostCost, View<HostCostRow, NoViewArgs>> = true;
+```
+Standard `"host-cost"` [view](../learn/05-versions-and-queries.md#query) returning [`HostCostRow`](std-types.md#hostcostrow) rows summarizing [host pass telemetry](host.md#host-pass-telemetry) by UTC hour; see [Query](../learn/05-versions-and-queries.md#query).
+
 ## Acknowledgments and missed-ack
 
 ### `HOUR_MS`

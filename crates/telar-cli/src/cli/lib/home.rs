@@ -1,6 +1,7 @@
 use super::config::parse_disk_budget_bytes;
 use super::refusal::cli_refusal;
 use anstream::ColorChoice;
+use core::fmt::Display;
 use core::time::Duration;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -20,7 +21,9 @@ use telar_powers::files::{FileIdentity, FilesError, FilesPower, HeldLock};
 use telar_std::host::{
     RunnerOp, SeatAddress, SeatRunnerState, StuckNotice, StuckReason, TELAR_SEAT_ENV, TurnRecord,
 };
-use telar_store::sqlite::{StoredNoticeReply, StuckNoticeReplyStore};
+use telar_store::sqlite::{
+    HostPassRecord, HostPassRow, HostPassStore, StoredNoticeReply, StuckNoticeReplyStore,
+};
 
 const STUCK_NOTICES: &str = "stuck-notices.json";
 
@@ -385,8 +388,15 @@ const LAST_ERROR: &str = "last-error.json";
 const HOST_LOG: &str = "host.log";
 const SEAT_RUNNERS: &str = "seat-runners.json";
 const STUCK_NOTICE_REPLIES: &str = "stuck-notice-replies.sqlite";
+pub(super) const QUERY_CACHE: &str = "query-cache.sqlite";
+const HOST_PASSES: &str = "host-passes.sqlite";
+const HOST_PASSES_LIMIT: i64 = 5_000;
 const ARCHIVE_DIR: &str = "_archive";
 const ARCHIVE_SLOTS: u32 = 1_000;
+
+fn state_err(err: impl Display) -> String {
+    format!("STATE_ERROR: {err}")
+}
 
 pub(super) fn seat_key_error_key(role: &str, case_id: &str) -> String {
     format!("{role}|{case_id}")
@@ -1257,6 +1267,30 @@ impl InstallationHome {
         state
             .replace_string(ENGINE_CHECKPOINT, &text)
             .map_err(|e| format!("STATE_ERROR: {e}"))
+    }
+
+    pub(super) fn record_host_pass(&self, record: &HostPassRecord) -> Result<(), String> {
+        let state = self.state_files()?;
+        state.ensure_root().map_err(state_err)?;
+        let db = state.open_sqlite(HOST_PASSES).map_err(state_err)?;
+        HostPassStore::open(db)
+            .and_then(|mut s| s.record(record, HOST_PASSES_LIMIT))
+            .map_err(state_err)
+    }
+
+    pub(super) fn read_host_passes(&self) -> Result<Vec<HostPassRow>, String> {
+        let state = self.state_files()?;
+        if !state.probe_exists(HOST_PASSES).map_err(state_err)? {
+            return Ok(Vec::new());
+        }
+        let db = match state.open_existing_sqlite(HOST_PASSES) {
+            Ok(db) => db,
+            Err(FilesError::NotFound { .. }) => return Ok(Vec::new()),
+            Err(e) => return Err(state_err(e)),
+        };
+        HostPassStore::open_existing(db)
+            .and_then(|store| store.read_all())
+            .map_err(state_err)
     }
 
     pub(super) fn read_seat_runner(&self, seat: &str) -> Result<Option<SeatRunnerRoute>, String> {

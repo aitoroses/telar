@@ -946,7 +946,7 @@ mod tests {
             ("SELECT val FROM items WHERE id = 'b'", &empty),
         ];
         let mut fill_calls = 0usize;
-        let mut fill = || {
+        let mut fill = |_: &BTreeSet<String>| {
             fill_calls = fill_calls.saturating_add(1);
             Ok(vec![vec![
                 vec![json!("a"), json!(1)],

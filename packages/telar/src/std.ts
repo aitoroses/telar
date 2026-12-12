@@ -49,6 +49,7 @@ export {
   type GitWorkspaceRoots,
   type PreparedWorkspace,
 } from "./std/git-workspace.js";
+export { hostCost, type HostCostRow } from "./std/host-cost.js";
 export { ISO_UTC_VALIDATOR_ID, isoUtcTimestamp, type IsoUtcTimestamp } from "./std/iso-utc.js";
 export {
   LADDER_EVALUATOR_ID,

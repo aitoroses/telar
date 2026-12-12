@@ -600,7 +600,14 @@ pub struct HeldLock {
     _file: File,
 }
 
-type Reads = Arc<Mutex<BTreeSet<String>>>;
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StatementAudit {
+    pub tables: BTreeSet<String>,
+    pub functions: BTreeSet<String>,
+    pub non_read: bool,
+}
+
+type Reads = Arc<Mutex<StatementAudit>>;
 
 pub struct GrantedSqlite {
     conn: Connection,
@@ -664,7 +671,7 @@ impl GrantedSqlite {
                 .conn
                 .prepare(sql)
                 .map_err(|err| map_err(&sqlite_err(&err)))?;
-            let reads = self.take_reads();
+            let reads = self.take_reads().tables;
             let names: Vec<Option<String>> = (1..=stmt.parameter_count())
                 .map(|index| stmt.parameter_name(index).map(str::to_owned))
                 .collect();
@@ -688,7 +695,7 @@ impl GrantedSqlite {
         }
     }
 
-    pub fn tables_read(&self, sql: &str) -> Result<BTreeSet<String>, FilesError> {
+    pub fn statement_audit(&self, sql: &str) -> Result<StatementAudit, FilesError> {
         drop(self.take_reads());
         self.conn
             .prepare(sql)
@@ -697,7 +704,7 @@ impl GrantedSqlite {
         Ok(self.take_reads())
     }
 
-    fn take_reads(&self) -> BTreeSet<String> {
+    fn take_reads(&self) -> StatementAudit {
         self.reads
             .lock()
             .map_or_default(|mut tables| mem::take(&mut *tables))
@@ -1022,10 +1029,14 @@ fn harden_connection(conn: &mut Connection) -> Result<Reads, FilesError> {
     let reads = Reads::default();
     let sink = Arc::clone(&reads);
     conn.authorizer(Some(move |ctx: AuthContext<'_>| {
-        if let AuthAction::Read { table_name, .. } = ctx.action
-            && let Ok(mut tables) = sink.lock()
-        {
-            tables.insert(table_name.to_owned());
+        if let Ok(mut state) = sink.lock() {
+            if let AuthAction::Read { table_name, .. } = ctx.action {
+                state.tables.insert(table_name.to_owned());
+            } else if let AuthAction::Function { function_name } = ctx.action {
+                state.functions.insert(function_name.to_ascii_lowercase());
+            } else if !matches!(ctx.action, AuthAction::Select | AuthAction::Recursive) {
+                state.non_read = true;
+            }
         }
         if matches!(
             ctx.action,

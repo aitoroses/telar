@@ -11,7 +11,8 @@ use super::installation::{
     CONFIG, verified_installation_in_with, verified_locked_installation_in_with,
 };
 use super::js_transport::JsTransport;
-use super::read_model::{Now, Viewed, resolve_now, select_with_read_model};
+use super::query_cache::{prepare_cache_slot, read_cached_rows, write_cached_rows};
+use super::read_model::{Now, Viewed, resolve_now, select_with_read_model_for_home};
 use super::refusal::{cli_refusal, render_refusal};
 use super::release::CachePolicy;
 use clap::Parser;
@@ -837,7 +838,7 @@ pub(super) fn evaluate_sections(
         .is_none()
         .then(|| {
             let store = open_readonly_store(home).map_err(failure)?;
-            let viewed = Viewed::replay(&store, principal).map_err(failed)?;
+            let viewed = Viewed::open_for_home(home, &store, principal).map_err(failed)?;
             Ok::<_, Refusal>((store, viewed))
         })
         .transpose()?;
@@ -1043,7 +1044,7 @@ fn run_query_with_transport(
     context: &QueryContext,
 ) -> Result<QueryResult, Refusal> {
     run_query_with_select(transport, name, args, |sql, params| {
-        select(context, sql, params)
+        select(context, name, sql, params)
     })
 }
 
@@ -1129,16 +1130,36 @@ fn refusal_code(code: &str) -> &'static str {
 
 fn select(
     context: &QueryContext,
+    view: &str,
     sql: &str,
     params: &Map<String, Value>,
 ) -> Result<Vec<Value>, Refusal> {
     let store = open_readonly_store(&context.home).map_err(failure)?;
-    let rows = select_with_read_model(&store, sql, params, Now::Live, &context.principal);
-    map_selected_rows(rows)
+    let audit = store
+        .statement_audit(sql, &READ_MODEL_TABLES)
+        .map_err(select_err_to_refusal)?;
+    let slot = prepare_cache_slot(&store, &audit, &context.principal, (view, sql, params));
+    if let Some((ref key, _)) = slot
+        && let Some(cached) = read_cached_rows(&context.home, key)
+    {
+        return Ok(cached.into_iter().map(Value::Object).collect());
+    }
+    let rows = select_with_read_model_for_home(
+        &context.home,
+        &store,
+        (sql, params),
+        Now::Live,
+        &context.principal,
+    )
+    .map_err(select_err_to_refusal)?;
+    if let Some((ref key, head_seq)) = slot {
+        write_cached_rows(&context.home, key, head_seq, &rows);
+    }
+    Ok(rows.into_iter().map(Value::Object).collect())
 }
 
-fn map_selected_rows(rows: Result<RowMaps, SelectError>) -> Result<Vec<Value>, Refusal> {
-    let rows = rows.map_err(|err| match err {
+fn select_err_to_refusal(err: SelectError) -> Refusal {
+    match err {
         SelectError::Params(message) => cli_refusal(
             "INVALID_QUERY",
             message,
@@ -1146,8 +1167,15 @@ fn map_selected_rows(rows: Result<RowMaps, SelectError>) -> Result<Vec<Value>, R
         ),
         SelectError::ReadModel(message) => failure(("QUERY_FAILED", message)),
         SelectError::Store(err) => failure(("QUERY_FAILED", err.to_string())),
-    })?;
-    Ok(rows.into_iter().map(Value::Object).collect())
+    }
+}
+
+fn map_selected_rows(rows: Result<RowMaps, SelectError>) -> Result<Vec<Value>, Refusal> {
+    Ok(rows
+        .map_err(select_err_to_refusal)?
+        .into_iter()
+        .map(Value::Object)
+        .collect())
 }
 
 pub(super) fn open_readonly_store(

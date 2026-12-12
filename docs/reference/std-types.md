@@ -14,6 +14,11 @@ Decoded row returned by [`judgmentAccuracy`](std.md#judgmentaccuracy) grouped by
 import type { WaivedFindingRow } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<WaivedFindingRow, { readonly case: string; readonly child: string; readonly waiverFact: string; readonly title: string; readonly reason: string; readonly detail: string }> = true;
 ```
 Decoded row returned by [`waivedFindings`](std.md#waivedfindings) listing each waived child finding (`case`, `child`, `waiverFact`, `title`, `detail`) with its waiver `reason`; see [Reading](../learn/06-std-patterns.md#reading).
+### `HostCostRow`
+```ts
+import type { HostCostRow } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<HostCostRow, { readonly window: string; readonly at: number; readonly passes: number; readonly idlePasses: number; readonly factsReplayed: number; readonly runnerSpawns: number; readonly totalDurationMs: number; readonly avgDurationMs: number; readonly maxDurationMs: number }> = true;
+```
+Decoded row returned by [`hostCost`](std.md#hostcost) grouped by UTC hour `window` with latest timestamp `at`, `passes`, `idlePasses`, `factsReplayed`, `runnerSpawns`, and pass duration stats (`totalDurationMs`, `avgDurationMs`, `maxDurationMs`); see [Query](../learn/05-versions-and-queries.md#query).
 ### `StdBrief`
 ```ts
 import type { StdBrief, StdBriefOption, StdBriefRecommendation, StdBriefUrgency, StdTypedRef } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: Eq<Flat<StdBrief>, { readonly headline: string; readonly context: string; readonly ask: string; readonly options: readonly [StdBriefOption, ...StdBriefOption[]]; readonly recommendation: StdBriefRecommendation; readonly evidence: readonly StdTypedRef[]; readonly urgency: StdBriefUrgency }> = true;

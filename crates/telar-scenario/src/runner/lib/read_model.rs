@@ -28,7 +28,7 @@ const DEBT_COLUMNS: [(&str, &str); 8] = [
     ("bound_reached", "boundReached"),
 ];
 
-pub const READ_MODEL_TABLES: [ReadTable; 3] = [
+pub const READ_MODEL_TABLES: [ReadTable; 4] = [
     ReadTable {
         name: "cases",
         columns: &["id", "protocol", "parent", "state", "phase", "data"],
@@ -49,6 +49,17 @@ pub const READ_MODEL_TABLES: [ReadTable; 3] = [
     ReadTable {
         name: "clock",
         columns: &["now_ms"],
+    },
+    ReadTable {
+        name: "host_passes",
+        columns: &[
+            "seq",
+            "at_ms",
+            "duration_ms",
+            "facts_replayed",
+            "runner_spawns",
+            "trail_head_seq",
+        ],
     },
 ];
 
@@ -99,12 +110,26 @@ pub fn debt_value(debt: &OpenDebt) -> Value {
     value
 }
 
+fn pick(read: &BTreeSet<String>, name: &str, make: impl FnOnce() -> TableRows) -> TableRows {
+    if read.contains(name) {
+        make()
+    } else {
+        Vec::new()
+    }
+}
+
 #[must_use]
-pub fn read_model_tables(snapshot: &ReadSnapshot, now_ms: i64) -> Vec<TableRows> {
+pub fn read_model_tables(
+    read: &BTreeSet<String>,
+    snapshot: &ReadSnapshot,
+    now_ms: i64,
+    host_passes: TableRows,
+) -> Vec<TableRows> {
     vec![
-        case_rows(snapshot),
-        debt_rows(snapshot),
-        vec![vec![json!(now_ms)]],
+        pick(read, "cases", || case_rows(snapshot)),
+        pick(read, "debts", || debt_rows(snapshot)),
+        pick(read, "clock", || vec![vec![json!(now_ms)]]),
+        pick(read, "host_passes", || host_passes),
     ]
 }
 
@@ -133,8 +158,8 @@ pub fn select_on_view_store(
     snapshot: &ReadSnapshot,
     now_ms: i64,
 ) -> Result<Vec<SelectedRow>, SelectError> {
-    view_store.select_rows(sql, params, &READ_MODEL_TABLES, &mut || {
-        Ok(read_model_tables(snapshot, now_ms))
+    view_store.select_rows(sql, params, &READ_MODEL_TABLES, &mut |read| {
+        Ok(read_model_tables(read, snapshot, now_ms, Vec::new()))
     })
 }
 

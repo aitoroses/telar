@@ -5,4 +5,5 @@ extend-exclude = ["CHANGELOG.md", "crates/telar-cli/tests/fixtures/score-module.
 extend-ignore-re = ["3-check-the-querys-contract-in-a-unit-test"]
 
 [default.extend-words]
+iif = "iif"
 stauts = "stauts"
