@@ -12,7 +12,7 @@ use super::installation::{
 use super::js_transport::{JsFactory, JsPool, JsTransport, WorldStubs, installation_capabilities};
 use super::observers::validate_observers_with_installation;
 use super::refusal::cli_refusal;
-use super::release::{CachePolicy, telar_cache};
+use super::release::{CachePolicy, telar_cache, uncached_refusal};
 use super::runner_impl::validate_seating_with_installation;
 use super::seam_ids::{admit_installation_actions, admit_installation_upcasters, admit_seam_ids};
 use super::sources::validate_sources_with_installation;
@@ -47,11 +47,13 @@ impl From<String> for ConfigFailure {
 pub(super) fn check_refusal(failure: ConfigFailure) -> Refusal {
     match failure {
         ConfigFailure::Refused(refusal) => refusal,
-        ConfigFailure::Failed(error) => cli_refusal(
-            "CHECK_FAILED",
-            error,
-            "Fix the configuration or the installation and run telar check.",
-        ),
+        ConfigFailure::Failed(error) => uncached_refusal(&error).unwrap_or_else(|| {
+            cli_refusal(
+                "CHECK_FAILED",
+                error,
+                "Fix the configuration or the installation and run telar check.",
+            )
+        }),
     }
 }
 

@@ -79,13 +79,7 @@ impl Context {
                 Ok(instance.clone())
             }
             Self::Seat(address) => Ok(address.installation.clone()),
-            Self::Config(dir) => config_instance_name(dir).map_err(|msg| {
-                cli_refusal(
-                    "INVALID_CONFIG",
-                    msg,
-                    "Fix telar.config.ts and run telar check.",
-                )
-            }),
+            Self::Config(dir) => config_instance_name(dir),
         }
     }
 
@@ -177,13 +171,7 @@ pub(super) fn unresolved_names(cli_env: &CliEnv) -> Option<Vec<String>> {
 }
 
 fn same_instance(instance: &str, dir: PathBuf) -> Result<PathBuf, Refusal> {
-    let found = config_instance_name(&dir).map_err(|msg| {
-        cli_refusal(
-            "INVALID_CONFIG",
-            msg,
-            "Fix telar.config.ts and run telar check.",
-        )
-    })?;
+    let found = config_instance_name(&dir)?;
     if found == instance {
         return Ok(dir);
     }

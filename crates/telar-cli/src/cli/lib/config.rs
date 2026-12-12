@@ -1,10 +1,11 @@
 use super::installation::evaluate_locked_config_in;
 use super::js_transport::JsPool;
-use super::refusal::render_refusal;
+use super::refusal::cli_refusal;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use telar_core::case::Refusal;
 use telar_core::protocol::{
     ExactJson, InstallationSpec, JsonInteger, is_valid_instance_name, parse_exact_json,
 };
@@ -135,9 +136,15 @@ pub(super) fn parse_host_config_from_value(
     parse_host_config(&exact, spec, checkout_dir)
 }
 
-pub(super) fn config_instance_name(dir: &Path) -> Result<String, String> {
-    let evaluated = evaluate_locked_config_in(dir).map_err(|err| render_refusal(&err))?;
-    req_str(&evaluated.value, "name")
+pub(super) fn config_instance_name(dir: &Path) -> Result<String, Refusal> {
+    let evaluated = evaluate_locked_config_in(dir)?;
+    req_str(&evaluated.value, "name").map_err(|msg| {
+        cli_refusal(
+            "INVALID_CONFIG",
+            msg,
+            "Fix telar.config.ts and run telar check.",
+        )
+    })
 }
 
 fn parse_host_config(

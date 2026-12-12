@@ -54,6 +54,8 @@ Every context-aware verb resolves its instance by the first match of:
 4. the active instance written by `telar use`;
 5. the only registered instance, when exactly one instance is registered and its `host.json` is valid.
 
+Resolving by `telar.config.ts` (rule 3, and the check that a `TELAR_SEAT` instance matches the nearest one) evaluates the configuration. A configuration without a `name` refuses with `INVALID_CONFIG`; any other evaluation failure refuses with its own code, such as `INSTALLATION_RELEASE_UNCACHED` for a seat whose host has not cached the installation's release.
+
 When nothing resolves and at least one instance is registered, `status`, `query <name>` and `check` run as their `--all` form. Stdout and the exit code are those of `--all`, and stderr gets one line:
 
 ```text

@@ -76,7 +76,7 @@ mod tests {
         release_dir
     }
 
-    fn seat_answer_without_host_release(w: &World) -> String {
+    fn seat_verb_without_host_release(w: &World, verb: &[&str]) -> String {
         let empty = w.dir.join("empty-release-cache");
         let seat_cache = w.dir.join("seat-cache");
         fs::create_dir_all(&empty).unwrap();
@@ -86,7 +86,7 @@ mod tests {
             .env("TELAR_SEAT", "acme/s-000001")
             .env("TELAR_RELEASE_CACHE", &empty)
             .env("XDG_CACHE_HOME", &seat_cache)
-            .args(["answer", "c-000001"])
+            .args(verb)
             .output()
             .unwrap();
         assert_eq!(
@@ -130,15 +130,18 @@ mod tests {
                 .any(|e| e["checkCmd"] == json!(["telar", "show"]))
         );
 
-        let refused = seat_answer_without_host_release(&w);
-        assert!(
-            refused.contains("is not in the host's release cache (INSTALLATION_RELEASE_UNCACHED)"),
-            "{refused}"
-        );
-        assert!(
-            refused.contains("try: Run telar check as the host, without TELAR_SEAT"),
-            "{refused}"
-        );
+        for verb in [&["answer", "c-000001"][..], &["check"][..]] {
+            let refused = seat_verb_without_host_release(&w, verb);
+            assert!(
+                refused
+                    .contains("is not in the host's release cache (INSTALLATION_RELEASE_UNCACHED)"),
+                "{verb:?}: {refused}"
+            );
+            assert!(
+                refused.contains("try: Run telar check as the host, without TELAR_SEAT"),
+                "{verb:?}: {refused}"
+            );
+        }
 
         send_owner_note(&w, "second turn");
         w.host_once();

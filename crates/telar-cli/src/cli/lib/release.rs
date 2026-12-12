@@ -1,8 +1,10 @@
 use super::grant_for_path;
 use super::home::read_env;
+use super::refusal::cli_refusal;
 use core::time::Duration;
 use std::env;
 use std::path::{Path, PathBuf};
+use telar_core::case::Refusal;
 use telar_core::protocol::sha256_hex;
 use telar_core::world::{AllowedOrigin, GrantIssuer, HttpMethod, NetworkScheme, PowerKind};
 use telar_powers::files::{FilesError, FilesPower};
@@ -14,6 +16,7 @@ const TYPES: &str = "installation.d.mts";
 const TEXT_BODY_BYTES: usize = 4 * 1024 * 1024;
 const TEXT_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const RELEASE_CACHE_ENV: &str = "TELAR_RELEASE_CACHE";
+const UNCACHED: &str = "INSTALLATION_RELEASE_UNCACHED";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CachePolicy {
@@ -85,13 +88,13 @@ impl<'a> GitHubRelease<'a> {
         }
         if seat {
             return Err(format!(
-                "INSTALLATION_RELEASE_UNCACHED: {} ({asset}) is not in the host's release cache",
+                "{UNCACHED}: {} ({asset}) is not in the host's release cache",
                 self.source
             ));
         }
         if policy == CachePolicy::ReadOnly {
             return Err(format!(
-                "INSTALLATION_RELEASE_UNCACHED: {} ({asset}) is not in the local cache",
+                "{UNCACHED}: {} ({asset}) is not in the local cache",
                 self.source
             ));
         }
@@ -123,6 +126,15 @@ impl<'a> GitHubRelease<'a> {
             None => telar_cache(&["releases", &entry[0], &entry[1]]),
         }
     }
+}
+
+pub(super) fn uncached_refusal(message: &str) -> Option<Refusal> {
+    let uncached = message.strip_prefix(UNCACHED)?.strip_prefix(": ")?;
+    Some(cli_refusal(
+        UNCACHED,
+        uncached,
+        "Run telar check as the host, without TELAR_SEAT, to fetch the release; a seat never fetches one.",
+    ))
 }
 
 pub(super) fn release_cache_dir() -> Result<PathBuf, String> {
