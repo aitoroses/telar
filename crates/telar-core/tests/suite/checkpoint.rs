@@ -198,6 +198,9 @@ mod tests {
                     ended_at: NonEmptyString::new("2026-12-11T00:00:01Z").unwrap(),
                     evidence: None,
                     cases: Vec::new(),
+                    outcome: None,
+                    profile: None,
+                    session: None,
                 },
             )
             .unwrap();

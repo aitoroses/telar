@@ -8,5 +8,5 @@ pub use self::lib::{
     MessageDelivery, MessageOrigin, MissActionKind, OpenOrigin, Provenance, ReadingsScope, Seq,
     SourceEvent, SpecArtifact, StepIndex, StoreError, StoredEntry, StoredProvenance,
     StoredSpecArtifact, TrailError, TrailHeadMeta, TrailStore, WaitClearCause, WaitTarget, Work,
-    WorkEvidence,
+    WorkEvidence, WorkOutcome,
 };

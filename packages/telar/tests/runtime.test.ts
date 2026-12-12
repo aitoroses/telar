@@ -1,0 +1,325 @@
+import { describe, expect, it } from "vitest";
+import {
+  answer,
+  contract,
+  defineClass,
+  defineInstallation,
+  defineRuntime,
+  fields,
+  installation,
+  isValidRuntimeId,
+  mergeSeating,
+  protocol,
+  role,
+  RuntimeError,
+  step,
+  t,
+  type Profile,
+  type StandardSchema,
+} from "../src/spec.js";
+import { ACP_RUNTIME_ID, acpRuntime, type AcpRuntimeCfg } from "../src/std.js";
+
+describe("RuntimePlugin SDK and acpRuntime", () => {
+  it("validates runtime ids and cfg schemas", () => {
+    expect(isValidRuntimeId(ACP_RUNTIME_ID)).toBe(true);
+    expect(isValidRuntimeId("acme/runtime/custom/1")).toBe(true);
+    expect(isValidRuntimeId("acme/runner/fake/1")).toBe(false);
+
+    const bad = acpRuntime.admitCfg({ executable: "" });
+    expect(bad.ok).toBe(false);
+
+    const unknown = acpRuntime.admitCfg({ executable: "agy", bogus: true });
+    expect(unknown.ok).toBe(false);
+
+    const ok = acpRuntime.admitCfg({
+      executable: "agy",
+      args: ["acp"],
+      pricing: { "model-a": { input: 2, output: 10, cacheRead: 0.5, cacheWrite: 3 } },
+      transcriptDir: "/tmp/transcripts",
+    });
+    expect(ok.ok).toBe(true);
+  });
+
+  it("prices _meta.quota.model_usage across every model entry and ignores top-level usage", () => {
+    const profile: Profile<AcpRuntimeCfg> = {
+      runtime: ACP_RUNTIME_ID,
+      account: "acct-1",
+      cfg: {
+        executable: "fake-acp",
+        pricing: {
+          "model-primary": { input: 10, output: 30, cacheRead: 1, cacheWrite: 12.5 },
+          "model-aux": { input: 1, output: 5 },
+        },
+      },
+    };
+    const out = acpRuntime.outcome({
+      profile,
+      session: "sess-1",
+      text: "done",
+      currentModel: "model-primary",
+      promptResult: {
+        stopReason: "end_turn",
+        usage: { inputTokens: 999999, outputTokens: 999999 },
+        _meta: {
+          quota: {
+            model_usage: [
+              {
+                model: "model-primary",
+                token_count: {
+                  inputTokens: 1000,
+                  outputTokens: 500,
+                  cachedInputTokens: 2000,
+                  cachedWriteTokens: 400,
+                },
+              },
+              {
+                model: "model-aux",
+                token_count: {
+                  inputTokens: 2000,
+                  outputTokens: 100,
+                  cachedInputTokens: 0,
+                  cachedWriteTokens: 0,
+                },
+              },
+            ],
+          },
+        },
+      },
+    });
+    expect(out.kind).toBe("done");
+    if (out.kind !== "done") return;
+    expect(out.session).toBe("sess-1");
+    expect(out.usage).toEqual({
+      input: 3000,
+      output: 600,
+      cacheRead: 2000,
+      cacheWrite: 400,
+    });
+    expect(out.costUsd).toBeCloseTo(0.0345, 10);
+  });
+
+  it("prices top-level usage at currentModelId when _meta.quota.model_usage is absent", () => {
+    const profile: Profile<AcpRuntimeCfg> = {
+      runtime: ACP_RUNTIME_ID,
+      account: "acct-2",
+      cfg: {
+        executable: "agy",
+        args: ["acp"],
+        pricing: {
+          "model-x": { input: 3, output: 15, cacheRead: 0.5 },
+        },
+      },
+    };
+    const out = acpRuntime.outcome({
+      profile,
+      session: "sess-2",
+      text: "ok",
+      currentModel: "model-x[high]",
+      promptResult: {
+        stopReason: "end_turn",
+        usage: {
+          inputTokens: 10000,
+          cachedReadTokens: 20000,
+          outputTokens: 1000,
+          thoughtTokens: 400,
+        },
+      },
+    });
+    expect(out.kind).toBe("done");
+    if (out.kind !== "done") return;
+    expect(out.usage).toEqual({
+      input: 10000,
+      output: 1000,
+      cacheRead: 20000,
+      thought: 400,
+    });
+    expect(out.costUsd).toBeCloseTo(0.055, 10);
+  });
+
+  it("returns failed outcome on error and supports optional transcriptPath", () => {
+    const profile: Profile<AcpRuntimeCfg> = {
+      runtime: ACP_RUNTIME_ID,
+      account: "acct-1",
+      cfg: { executable: "agy", transcriptDir: "/var/transcripts/" },
+    };
+    const failed = acpRuntime.outcome({
+      profile,
+      session: "sess-err",
+      text: "",
+      error: "adapter crashed",
+    });
+    expect(failed).toEqual({ kind: "failed", session: "sess-err", reason: "adapter crashed" });
+    expect(acpRuntime.transcriptPath?.(profile, "sess-err", "/ws")).toBe(
+      "/var/transcripts/sess-err.jsonl",
+    );
+  });
+
+  it("classifies non-success ACP stopReason values as failed while retaining usage and cost", () => {
+    const profile: Profile<AcpRuntimeCfg> = {
+      runtime: ACP_RUNTIME_ID,
+      account: "acct-1",
+      cfg: { executable: "agy", pricing: { "model-a": { input: 2, output: 10 } } },
+    };
+    for (const stopReason of ["cancelled", "refusal", "max_tokens"] as const) {
+      const bare = acpRuntime.dispatch("runtime:outcome", {
+        profile,
+        session: "sess-stop",
+        text: "partial",
+        promptResult: { stopReason },
+      });
+      expect(bare).toEqual({
+        kind: "failed",
+        session: "sess-stop",
+        reason: `ACP stopReason: ${stopReason}`,
+      });
+
+      const billed = acpRuntime.dispatch("runtime:outcome", {
+        profile,
+        session: "sess-stop",
+        text: "partial",
+        currentModel: "model-a",
+        promptResult: { stopReason, usage: { inputTokens: 500, outputTokens: 200 } },
+      });
+      expect(billed).toEqual({
+        kind: "failed",
+        session: "sess-stop",
+        reason: `ACP stopReason: ${stopReason}`,
+        usage: { input: 500, output: 200 },
+        costUsd: 0.003,
+      });
+    }
+  });
+
+  it("mergeSeating clears inherited runner or profile on role override", () => {
+    const profile: Profile = {
+      runtime: ACP_RUNTIME_ID,
+      account: "acct-1",
+      cfg: { executable: "agy" },
+    };
+    const toProfile = mergeSeating(
+      {
+        roles: {
+          reviewer: { runner: "acme/runner/legacy/1", options: { model: "old" } },
+        },
+      },
+      {
+        roles: {
+          reviewer: { mode: "turn", profile },
+        },
+      },
+    );
+    expect(toProfile?.roles?.["reviewer"]).toEqual({ mode: "turn", profile });
+
+    const toRunner = mergeSeating(
+      {
+        roles: {
+          reviewer: { mode: "turn", profile },
+        },
+      },
+      {
+        roles: {
+          reviewer: { runner: "acme/runner/legacy/1", options: { model: "new" } },
+        },
+      },
+    );
+    expect(toRunner?.roles?.["reviewer"]).toEqual({
+      runner: "acme/runner/legacy/1",
+      options: { model: "new" },
+    });
+  });
+
+  it("wires runtimes into defineInstallation call dispatch", () => {
+    const reviewer = role("reviewer", { view: "all" });
+    const ops = defineClass("ops", { authorized: [reviewer] });
+    const verdict = contract("verdict", {});
+    const review = protocol("review", {
+      data: fields({ title: t.string({ nonEmpty: true }) }),
+      states: ["open", "done"],
+      start: "open",
+      final: ["done"],
+      steps: [step("finish", { from: "open", to: "done", needs: [answer(reviewer, verdict)] })],
+    });
+    const inst = defineInstallation({
+      name: "acme",
+      runtimes: [acpRuntime],
+      spec: () =>
+        installation({
+          name: "acme",
+          roles: [reviewer],
+          classes: [ops],
+          protocols: [review],
+          root: review,
+          roster: { seating: {}, caps: {} },
+        }),
+    });
+
+    expect(inst.declare.fills).toContain("runtime:start");
+    expect(inst.declare.fills).toContain("runtime:outcome");
+    expect(inst.declare.fills).toContain("runtime:transcript-path");
+
+    const listed = inst.call({ type: "call", id: "1", point: "install:runtimes", args: {} });
+    expect(listed).toEqual({ type: "answer", id: "1", value: [ACP_RUNTIME_ID] });
+
+    const admitOk = inst.call({
+      type: "call",
+      id: "2",
+      point: "install:runtime-admit",
+      args: { runtime: ACP_RUNTIME_ID, mode: "turn", cfg: { executable: "agy" } },
+    });
+    expect(admitOk).toEqual({ type: "answer", id: "2", value: { ok: true } });
+
+    const admitBadMode = inst.call({
+      type: "call",
+      id: "3",
+      point: "install:runtime-admit",
+      args: { runtime: ACP_RUNTIME_ID, mode: "live", cfg: { executable: "agy" } },
+    });
+    expect(admitBadMode.type).toBe("answer");
+    if (admitBadMode.type === "answer") {
+      expect(admitBadMode.value).toMatchObject({ ok: false });
+    }
+
+    const tp = inst.call({
+      type: "call",
+      id: "4",
+      point: "runtime:transcript-path",
+      args: {
+        runtime: ACP_RUNTIME_ID,
+        profile: {
+          runtime: ACP_RUNTIME_ID,
+          account: "a1",
+          cfg: { executable: "agy", transcriptDir: "/t" },
+        },
+        session: "s-1",
+        workspace: "/ws",
+      },
+    });
+    expect(tp).toEqual({ type: "answer", id: "4", value: { path: "/t/s-1.jsonl" } });
+
+    const schema: StandardSchema<Record<string, never>> = {
+      "~standard": { version: 1, vendor: "other", validate: () => ({ value: {} }) },
+    };
+    const foreign = defineRuntime({
+      id: "other/runtime/bad/1",
+      modes: ["turn"],
+      cfg: schema,
+      start: () => ({ transport: "acp", executable: "x" }),
+      outcome: () => ({ kind: "failed", reason: "no" }),
+    });
+    expect(() =>
+      defineInstallation({
+        name: "acme",
+        runtimes: [foreign],
+        spec: () =>
+          installation({
+            name: "acme",
+            roles: [reviewer],
+            classes: [ops],
+            protocols: [review],
+            root: review,
+            roster: { seating: {}, caps: {} },
+          }),
+      }),
+    ).toThrow(RuntimeError);
+  });
+});

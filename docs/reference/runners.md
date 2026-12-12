@@ -132,6 +132,15 @@ Declare `runners: [...]` (any mix of `telar/std` runners such as `claudeCodeRunn
 
 Run `checkRunner` directly against `claudeCodeRunner` and against any installation runner built with `defineRunner`.
 
+## Runtime plugins
+
+An installation can also declare runtime plugins (`runtimes: [...]`) behind the `RuntimePlugin` port ([ADR 0071](../adr/0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-default-runtime.md)), running alongside legacy `Runner` plugins during migration. A `RuntimePlugin` describes how to spawn a transport (`start`), interprets a finished turn (`outcome`), and optionally resolves a read-only transcript path (`transcriptPath`); the host owns the ACP JSON-RPC 2.0 stdio transport, session lifecycle, and trail writes (`work-recorded` with `outcome`, `profile`, and `session`).
+
+- **Standard ACP runtime (`telar.std/runtime/acp/1`):** exported as [`acpRuntime`](#acpruntime) from `telar/std`. Configure a role with `mode: "turn"` and `profile: { runtime: ACP_RUNTIME_ID, account, cfg }`. Process execution authority comes directly from the host-configured adapter in `telar.config.ts`; runtime plugins run in QuickJS without `capabilities: ["process"]` or any `roster.grants["telar.std"].process` entry ([ADR 0071](../adr/0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-default-runtime.md)).
+- **Turn lifecycle:** each turn spawns the ACP adapter with `cwd` and `env`, runs `initialize`, opens a fresh `session/new` (or resumes the seat's stored session with `session/load`, discarding `session/update` replay notifications emitted before `session/load` resolves), runs `session/prompt`, records `work-recorded`, and shuts down the child so zero agent processes stay alive between turns. If the host restarts mid-turn, the next pass relaunches on the seat's stored session reference.
+- **Pricing:** [`acpRuntime`](#acpruntime) reads `_meta.quota.model_usage` when present and otherwise falls back to `usage` priced at `models.currentModelId` (or `cfg.model`) against `cfg.pricing` (USD per million tokens).
+- **Refusal:** an undeclared `profile.runtime` fails at [`telar check`](cli.md#telar-check) with `UNKNOWN_RUNTIME`.
+
 ## API entries
 
 ### `RUNNER_ALREADY_ENDED`
@@ -190,9 +199,9 @@ Per-role seating entry combining `manual?` with a [`RunnerChoice`](#runnerchoice
 
 ### `RoleSeatingBase`
 ```ts
-import type { RoleSeatingBase } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RoleSeatingBase, { readonly manual?: boolean | undefined }> = true;
+import type { Profile, RoleSeatingBase, RuntimeMode } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RoleSeatingBase, { readonly manual?: boolean | undefined; readonly profile?: Profile | undefined; readonly mode?: RuntimeMode | undefined }> = true;
 ```
-Base interface for [`RoleSeating`](#roleseating) declaring optional `manual?: boolean` to opt a role out of automatic runner waking. See [Seat](../learn/03-roles-seats-and-views.md#seat).
+Base interface for [`RoleSeating`](#roleseating) declaring optional `manual?: boolean` to opt a role out of automatic waking, plus optional [`Profile`](#profile) (`profile`) and [`RuntimeMode`](#runtimemode) (`mode`) for runtime-backed roles. See [Seat](../learn/03-roles-seats-and-views.md#seat).
 
 ### `RunnerChoice`
 ```ts
@@ -373,3 +382,99 @@ Literal string type `"telar.std/runner/claude-code/1"` (`typeof CLAUDE_CODE_RUNN
 import type { ClaudeCodeRunnerOptions } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<ClaudeCodeRunnerOptions, { readonly model?: string | undefined; readonly effort?: string | undefined }> = true;
 ```
 Options interface (`model?`, `effort?`, non-empty strings) accepted by [`claudeCodeRunner`](#claudecoderunner). See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `RuntimeId`
+```ts
+import type { RuntimeId } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RuntimeId, `${string}/runtime/${string}/${number}`> = true;
+```
+Template literal string type `<namespace>/runtime/<name>/<v>` identifying a declared [`RuntimePlugin`](#runtimeplugin). See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `SessionRef`
+```ts
+import type { SessionRef } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<SessionRef, string> = true;
+```
+Opaque session identifier owned by the host and recorded per turn on `work-recorded` and `seat-bound`. See [Seat](../learn/03-roles-seats-and-views.md#seat).
+
+### `RuntimeMode`
+```ts
+import type { RuntimeMode } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RuntimeMode, "turn" | "live"> = true;
+```
+Execution mode supported by a [`RuntimePlugin`](#runtimeplugin): `"turn"` spawns one process per turn and exits cleanly between turns; `"live"` reserves persistent sessions for interactive roles. See [Runner](../learn/04-world-and-powers.md#runner).
+
+### `Profile`
+```ts
+import type { Profile, RuntimeId } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<Profile<{ readonly executable: string }>, { readonly runtime: RuntimeId; readonly account: string; readonly cfg: { readonly executable: string } }> = true;
+```
+Runtime seating profile binding a declared [`RuntimeId`](#runtimeid), an `account` label recorded on each turn, and runtime-specific `cfg`. See [Seat](../learn/03-roles-seats-and-views.md#seat).
+
+### `TokenUsage`
+```ts
+import type { TokenUsage } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<TokenUsage, { readonly input: number; readonly output: number; readonly cacheRead?: number | undefined; readonly cacheWrite?: number | undefined; readonly thought?: number | undefined }> = true;
+```
+Per-turn token counts (`input`, `output`, optional `cacheRead`, `cacheWrite`, `thought`) returned inside [`TurnOutcome`](#turnoutcome) and recorded into `work-recorded` readings. See [Trail](../learn/01-why-telar.md#trail) and [Work and its cost](trail.md#work-and-its-cost).
+
+### `TurnOutcome`
+```ts
+import type { SessionRef, TokenUsage, TurnOutcome } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type DoneBase = { readonly session: SessionRef; readonly usage: TokenUsage; readonly costUsd?: number | undefined }; export const check: Eq<TurnOutcome, (DoneBase & { readonly kind: "done"; readonly text: string }) | (DoneBase & { readonly kind: "asked"; readonly question: string }) | { readonly kind: "limited"; readonly session?: SessionRef | undefined; readonly retryAfter?: string | undefined; readonly reason?: string | undefined } | { readonly kind: "failed"; readonly session?: SessionRef | undefined; readonly reason: string; readonly usage?: TokenUsage | undefined; readonly costUsd?: number | undefined }> = true;
+```
+Discriminated outcome (`"done" | "asked" | "limited" | "failed"`) returned by [`RuntimePlugin`](#runtimeplugin)`.outcome` and recorded on `work-recorded`. See [Runner](../learn/04-world-and-powers.md#runner) and [Runtime plugins](#runtime-plugins).
+
+### `RuntimeStartSpec`
+```ts
+import type { RuntimeStartSpec } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<RuntimeStartSpec, { readonly transport: "acp"; readonly executable: string; readonly args?: readonly string[] | undefined; readonly env?: Readonly<Record<string, string>> | undefined; readonly cwd?: string | undefined; readonly timeoutMs?: number | undefined }> = true;
+```
+Declarative process specification returned by [`RuntimePlugin`](#runtimeplugin)`.start` describing the ACP executable, arguments, environment, working directory, and timeout for the host to spawn. See [Runner](../learn/04-world-and-powers.md#runner) and [Runtime plugins](#runtime-plugins).
+
+### `AnyRuntime`
+```ts
+import type { AnyRuntime, RuntimeId, RuntimePlugin } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AnyRuntime, Pick<RuntimePlugin<RuntimeId, unknown>, "id" | "modes" | "admitCfg" | "dispatch">> = true;
+```
+Type-erased runtime plugin contract accepted by `defineInstallation({ runtimes })`. See [Runner](../learn/04-world-and-powers.md#runner) and [Runtime plugins](#runtime-plugins).
+
+### `RuntimePlugin`
+```ts
+import type { Profile, RunnerOptionValidation, RunnerSeatRef, RuntimeId, RuntimeMode, RuntimePlugin, RuntimeStartSpec, SessionRef, StandardSchema, TurnOutcome } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type C = { readonly executable: string }; export const check: Eq<RuntimePlugin<"a/runtime/r/1", C>, { readonly id: "a/runtime/r/1"; readonly modes: readonly [RuntimeMode, ...RuntimeMode[]]; readonly cfg: StandardSchema<C>; readonly start: (input: { readonly session: SessionRef; readonly profile: Profile<C>; readonly workspace: string; readonly prompt: string; readonly seat: RunnerSeatRef }) => RuntimeStartSpec; readonly outcome: (input: { readonly profile: Profile<C>; readonly session?: SessionRef | undefined; readonly text: string; readonly currentModel?: string | undefined; readonly promptResult?: unknown; readonly error?: string | undefined }) => TurnOutcome; readonly transcriptPath?: (profile: Profile<C>, session: SessionRef, workspace: string) => string | undefined; readonly admitCfg: (raw: unknown) => RunnerOptionValidation<C>; readonly dispatch: (point: "runtime:start" | "runtime:outcome" | "runtime:transcript-path", args: unknown) => unknown }> = true;
+```
+Typed runtime plugin returned by [`defineRuntime`](#defineruntime) describing ACP process startup (`start`), per-turn outcome and pricing (`outcome`), optional read-only `transcriptPath`, synchronous config admission (`admitCfg`), and host dispatch. See [Runner](../learn/04-world-and-powers.md#runner) and [Runtime plugins](#runtime-plugins).
+
+### `RuntimeError`
+```ts
+import { RuntimeError } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; type Flat<T> = { [K in keyof T]: T[K] }; export const check: [Eq<ConstructorParameters<typeof RuntimeError>, [code: string, message: string]>, Eq<Flat<RuntimeError>, Flat<Omit<Error, "name"> & { readonly name: "RuntimeError"; readonly code: string }>>] = [true, true];
+```
+Typed refusal (`name: "RuntimeError"`) thrown by [`defineRuntime`](#defineruntime) or a runtime plugin with `code` (such as `INVALID_RUNTIME`, `INVALID_SEATING`, or `INVALID_INPUT`) and `message`. See [Runner](../learn/04-world-and-powers.md#runner) and [Runtime plugins](#runtime-plugins).
+
+### `isValidRuntimeId`
+```ts
+import { isValidRuntimeId } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof isValidRuntimeId, (id: string) => boolean> = true;
+```
+Returns `true` when `id` matches `<namespace>/runtime/<name>/<v>` (lowercase alphanumeric/hyphens, dotted namespace, positive integer version). See [Runner](../learn/04-world-and-powers.md#runner) and [Runtime plugins](#runtime-plugins).
+
+### `defineRuntime`
+```ts
+import { defineRuntime, type RuntimeId, type RuntimePlugin } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof defineRuntime, <const Id extends RuntimeId, C>(input: Omit<RuntimePlugin<Id, C>, "admitCfg" | "dispatch">) => RuntimePlugin<Id, C>> = true;
+```
+Declares a frozen [`RuntimePlugin`](#runtimeplugin) with synchronous `cfg` validation and dispatch for `runtime:start`, `runtime:outcome`, and `runtime:transcript-path`; throws [`RuntimeError`](#runtimeerror) (`INVALID_RUNTIME`) on a bad id or async schema. See [Runner](../learn/04-world-and-powers.md#runner) and [Runtime plugins](#runtime-plugins).
+
+### `ACP_RUNTIME_ID`
+```ts
+import { ACP_RUNTIME_ID } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof ACP_RUNTIME_ID, "telar.std/runtime/acp/1"> = true;
+```
+Constant runtime identifier `"telar.std/runtime/acp/1"` for [`acpRuntime`](#acpruntime). See [Runner](../learn/04-world-and-powers.md#runner) and [Runtime plugins](#runtime-plugins).
+
+### `acpRuntime`
+```ts
+import { acpRuntime, type ACP_RUNTIME_ID, type AcpRuntimeCfg } from "telar/std"; import type { RuntimePlugin } from "telar/spec"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof acpRuntime, RuntimePlugin<typeof ACP_RUNTIME_ID, AcpRuntimeCfg>> = true;
+```
+Standard ACP [`RuntimePlugin`](#runtimeplugin) exported by `telar/std`; supports `"turn"` mode with table-priced token/cost accounting and optional `transcriptDir`. See [Runner](../learn/04-world-and-powers.md#runner) and [Runtime plugins](#runtime-plugins).
+
+### `AcpModelPrice`
+```ts
+import type { AcpModelPrice } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AcpModelPrice, { readonly input: number; readonly output: number; readonly cacheRead?: number | undefined; readonly cacheWrite?: number | undefined }> = true;
+```
+Per-model USD-per-million-tokens pricing entry (`input`, `output`, optional `cacheRead`, `cacheWrite`) inside [`AcpRuntimeCfg`](#acpruntimecfg)`.pricing`. See [Runner](../learn/04-world-and-powers.md#runner) and [Runtime plugins](#runtime-plugins).
+
+### `AcpRuntimeCfg`
+```ts
+import type { AcpModelPrice, AcpRuntimeCfg } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AcpRuntimeCfg, { readonly executable: string; readonly args?: readonly string[] | undefined; readonly env?: Readonly<Record<string, string>> | undefined; readonly model?: string | undefined; readonly pricing?: Readonly<Record<string, AcpModelPrice>> | undefined; readonly transcriptDir?: string | undefined }> = true;
+```
+Configuration schema accepted by [`acpRuntime`](#acpruntime): adapter `executable`, optional `args`, `env`, fallback `model`, per-model `pricing` table, and optional `transcriptDir`. See [Runner](../learn/04-world-and-powers.md#runner) and [Runtime plugins](#runtime-plugins).

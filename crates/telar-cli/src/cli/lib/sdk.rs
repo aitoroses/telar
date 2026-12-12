@@ -74,6 +74,10 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../packages/telar/src/runner.ts"),
     ),
     (
+        "runtime.ts",
+        include_str!("../../../../../packages/telar/src/runtime.ts"),
+    ),
+    (
         "scenario.ts",
         include_str!("../../../../../packages/telar/src/scenario.ts"),
     ),
@@ -136,6 +140,10 @@ const SDK_FILES: &[(&str, &str)] = &[
     (
         "std/ack.ts",
         include_str!("../../../../../packages/telar/src/std/ack.ts"),
+    ),
+    (
+        "std/acp-runtime.ts",
+        include_str!("../../../../../packages/telar/src/std/acp-runtime.ts"),
     ),
     (
         "std/brief.ts",

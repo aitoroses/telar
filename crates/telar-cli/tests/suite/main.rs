@@ -1,3 +1,4 @@
+mod acp_runtime;
 mod adopt_cli;
 mod advisory_checks;
 mod build_cli;

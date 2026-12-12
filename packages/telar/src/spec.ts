@@ -64,6 +64,9 @@ export {
   type StandardValidation,
   validateStandard,
 } from "./runner.js";
+export { RuntimeError, defineRuntime, isValidRuntimeId } from "./runtime.js";
+export type { AnyRuntime, Profile, RuntimeId, RuntimeMode, RuntimePlugin } from "./runtime.js";
+export type { RuntimeStartSpec, SessionRef, TokenUsage, TurnOutcome } from "./runtime.js";
 export type {
   StandardSchema,
   StandardSchemaIssue,

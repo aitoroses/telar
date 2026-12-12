@@ -1,0 +1,247 @@
+use super::config::ProfileConfig;
+use super::host_runner::granted_process;
+use super::runner_impl::{RunnerRegistry, now_utc_ms};
+use core::time::Duration;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use telar_core::case::Engine;
+use telar_core::protocol::{
+    CaseId, ExactJson, NonEmptyString, data_map_to_value, parse_exact_json,
+};
+use telar_core::trail::{ReadingsScope, TrailStore, Work, WorkEvidence, WorkOutcome};
+use telar_core::world::Clock;
+use telar_powers::process::{CallDeadline, GrantedStdioProcess, StdioRequest};
+use telar_std::host::{RunnerReport, RunnerState, SeatRef, format_utc_iso};
+
+type SessionHook<'a> = &'a mut dyn FnMut(&str) -> Result<(), String>;
+type AcpState = (Option<String>, Option<String>, String);
+pub(super) type PreparedTurn = (Value, StdioRequest, Duration);
+pub(super) type TurnResult = (RunnerReport, Option<String>);
+pub(super) type StartInputs<'a> = (Option<&'a str>, &'a str, &'a Path, u64);
+pub(super) type AcpRunOut = (String, String, Value);
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct StartSpec {
+    executable: String,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    cwd: Option<String>,
+    timeout_ms: Option<u64>,
+}
+
+fn jstr<'a>(v: &'a Value, p: &str) -> Option<&'a str> {
+    v.pointer(p)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+pub(super) fn prepare_acp_turn<S: TrailStore, C: Clock>(
+    (reg, eng): (&RunnerRegistry<'_>, &Engine<S, C>),
+    (seat, prof): (&SeatRef, &ProfileConfig),
+    (sref, prompt, ws, timeout_ms): StartInputs<'_>,
+) -> Result<PreparedTurn, String> {
+    let pv = json!({ "runtime": prof.runtime, "account": prof.account, "cfg": data_map_to_value(&prof.cfg) });
+    let args = json!({ "runtime": prof.runtime, "session": sref.unwrap_or("new"), "profile": pv, "workspace": ws.display().to_string(), "prompt": prompt, "seat": seat });
+    let raw = reg.call_runtime(eng, &seat.seat, "runtime:start", args)?;
+    let mut s: StartSpec = serde_json::from_value(raw).map_err(|e| format!("start: {e}"))?;
+    if s.executable.is_empty() {
+        return Err(String::from("runtime:start missing executable"));
+    }
+    let sid = format!("{}/{}", seat.installation, seat.seat);
+    s.env.insert(String::from("TELAR_SEAT"), sid);
+    let cwd = s
+        .cwd
+        .filter(|x| !x.is_empty())
+        .map_or_else(|| ws.to_path_buf(), PathBuf::from);
+    let dl = Duration::from_millis(s.timeout_ms.unwrap_or(timeout_ms));
+    let env = s.env.into_iter().collect();
+    let req = StdioRequest {
+        executable: s.executable,
+        args: s.args,
+        env,
+        cwd: Some(cwd),
+    };
+    Ok((pv, req, dl))
+}
+
+pub(super) fn run_acp_turn(
+    (pv, req, timeout): (&Value, &StdioRequest, Duration),
+    (sref, prompt): (Option<&str>, &str),
+    on_session: SessionHook<'_>,
+) -> Result<AcpRunOut, String> {
+    let started_at = format_utc_iso(now_utc_ms()?);
+    let mut st = (sref.map(ToOwned::to_owned), None, String::new());
+    let res = drive_acp(req, timeout, prompt, &mut st, on_session);
+    let ended_at = format_utc_iso(now_utc_ms()?);
+    let payload = json!({ "runtime": pv.get("runtime"), "profile": pv, "session": st.0, "text": st.2, "currentModel": st.1, "promptResult": res.as_ref().ok(), "error": res.as_ref().err() });
+    Ok((started_at, ended_at, payload))
+}
+
+fn drive_acp(
+    req: &StdioRequest,
+    timeout: Duration,
+    prompt: &str,
+    (sid_out, model_out, text): &mut AcpState,
+    on_session: SessionHook<'_>,
+) -> Result<Value, String> {
+    let pw = granted_process(&req.executable, &req.args)?;
+    let mut p = pw
+        .spawn_stdio_with(req)
+        .map_err(|e| format!("ACP_SPAWN_ERROR: {e}"))?;
+    let dl = CallDeadline::start(timeout);
+    let init = json!({ "protocolVersion": 1, "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false }, "clientInfo": { "name": "telar", "version": env!("CARGO_PKG_VERSION") } });
+    drop(rpc(&mut p, dl, (1, "initialize", &init), None)?);
+    let cwd = req
+        .cwd
+        .as_deref()
+        .map_or_else(String::new, |d| d.display().to_string());
+    let (m, sp) = sid_out.as_ref().map_or_else(
+        || ("session/new", json!({ "cwd": cwd, "mcpServers": [] })),
+        |id| {
+            (
+                "session/load",
+                json!({ "sessionId": id, "cwd": cwd, "mcpServers": [] }),
+            )
+        },
+    );
+    let sr = rpc(&mut p, dl, (2, m, &sp), None)?;
+    *model_out = jstr(&sr, "/models/currentModelId").map(ToOwned::to_owned);
+    if sid_out.is_none() {
+        let id = jstr(&sr, "/sessionId").ok_or("ACP_PROTOCOL_ERROR: missing sessionId")?;
+        *sid_out = Some(id.to_owned());
+        on_session(id)?;
+    }
+    let pq = json!({ "sessionId": sid_out, "prompt": [{ "type": "text", "text": prompt }] });
+    let res = rpc(&mut p, dl, (3, "session/prompt", &pq), Some(text));
+    drop(p.close_stdin_and_wait_timeout(Duration::from_secs(5)));
+    res
+}
+
+fn rpc(
+    p: &mut GrantedStdioProcess,
+    dl: CallDeadline,
+    (id, m, params): (u64, &str, &Value),
+    mut text: Option<&mut String>,
+) -> Result<Value, String> {
+    let io = |e| format!("ACP_IO_ERROR: {e}");
+    let f = json!({ "jsonrpc": "2.0", "id": id, "method": m, "params": params }).to_string();
+    p.write_line_before(&f, dl).map_err(io)?;
+    let want = json!(id);
+    while let Some(line) = p.read_line_before(dl).map_err(io)? {
+        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        if let (Some(rid), Some(rm)) = (msg.get("id"), jstr(&msg, "/method")) {
+            let reply = server_reply(rid, rm, msg.get("params")).to_string();
+            p.write_line_before(&reply, dl).map_err(io)?;
+        } else if msg.get("id") == Some(&want) {
+            if let Some(e) = msg.get("error") {
+                return Err(format!(
+                    "ACP_RPC_ERROR: {}",
+                    jstr(e, "/message").unwrap_or("rpc")
+                ));
+            }
+            return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+        } else if let Some(buf) = text.as_deref_mut()
+            && jstr(&msg, "/method") == Some("session/update")
+            && jstr(&msg, "/params/update/sessionUpdate") == Some("agent_message_chunk")
+            && let Some(chunk) = jstr(&msg, "/params/update/content/text")
+        {
+            buf.push_str(chunk);
+        }
+    }
+    Err(format!("ACP_EOF: child exited waiting for {m}"))
+}
+
+fn server_reply(rid: &Value, method: &str, params: Option<&Value>) -> Value {
+    if method != "session/request_permission" {
+        return json!({ "jsonrpc": "2.0", "id": rid, "error": { "code": -32601, "message": method } });
+    }
+    let opts = params.and_then(|p| p.get("options")?.as_array());
+    let pick = opts.and_then(|l| {
+        l.iter()
+            .find(|o| jstr(o, "/kind") == Some("allow_once"))
+            .or_else(|| l.first())
+    });
+    let out = pick.and_then(|o| jstr(o, "/optionId")).map_or_else(
+        || json!({ "outcome": "cancelled" }),
+        |x| json!({ "outcome": "selected", "optionId": x }),
+    );
+    json!({ "jsonrpc": "2.0", "id": rid, "result": { "outcome": out } })
+}
+
+pub(super) fn finish_acp_turn<S: TrailStore, C: Clock>(
+    (reg, eng): (&RunnerRegistry<'_>, &Engine<S, C>),
+    (seat, prof): (&str, &ProfileConfig),
+    (woken, next_turn): (&[CaseId], u64),
+    (started_at, ended_at, payload): &AcpRunOut,
+) -> Result<TurnResult, String> {
+    let val = reg.call_runtime(eng, seat, "runtime:outcome", payload.clone())?;
+    let outcome = jstr(&val, "/kind")
+        .and_then(WorkOutcome::parse)
+        .unwrap_or(WorkOutcome::Failed);
+    let sess = jstr(&val, "/session").or_else(|| jstr(payload, "/session"));
+    let ne = |s: &str| NonEmptyString::new(s).map_err(|e| format!("HOST_ERROR: {e}"));
+    let work = Work {
+        id: ne(&format!("{}:turn-{next_turn}", sess.unwrap_or(seat)))?,
+        started_at: ne(started_at)?,
+        ended_at: ne(ended_at)?,
+        evidence: build_evidence(&val),
+        cases: woken.to_vec(),
+        outcome: Some(outcome),
+        profile: Some(ne(&format!("{}@{}", prof.runtime, prof.account))?),
+        session: sess.and_then(|s| NonEmptyString::new(s).ok()),
+    };
+    let last_reply = jstr(&val, "/text")
+        .or_else(|| jstr(payload, "/text"))
+        .map(ToOwned::to_owned);
+    let failed = (outcome == WorkOutcome::Failed)
+        .then(|| jstr(&val, "/reason").unwrap_or("failed").to_owned());
+    let mut holder = BTreeMap::from([
+        (String::from("runtime"), prof.runtime.clone()),
+        (String::from("account"), prof.account.clone()),
+    ]);
+    let cfg_m = prof.cfg.get("model").and_then(ExactJson::as_str);
+    if let Some(m) = jstr(payload, "/currentModel").or(cfg_m) {
+        holder.insert(String::from("model"), m.to_owned());
+    }
+    let rep = RunnerReport {
+        runner_ref: sess.unwrap_or_default().to_owned(),
+        state: RunnerState::Idle,
+        holder,
+        identity: None,
+        work: vec![work],
+        answers: Vec::new(),
+        last_reply,
+    };
+    Ok((rep, failed))
+}
+
+fn build_evidence(val: &Value) -> Option<WorkEvidence> {
+    let ex = parse_exact_json(&val.to_string()).ok()?;
+    let mut readings = BTreeMap::new();
+    let u = ex.get("usage");
+    for (k, v) in [
+        ("tokens.input", u.and_then(|m| m.get("input"))),
+        ("tokens.output", u.and_then(|m| m.get("output"))),
+        ("tokens.cacheRead", u.and_then(|m| m.get("cacheRead"))),
+        ("tokens.cacheWrite", u.and_then(|m| m.get("cacheWrite"))),
+        ("tokens.thought", u.and_then(|m| m.get("thought"))),
+        ("usd", ex.get("costUsd")),
+    ] {
+        if let Some(ExactJson::Number(n)) = v
+            && let Ok(key) = NonEmptyString::new(k)
+        {
+            readings.insert(key, n.clone());
+        }
+    }
+    WorkEvidence {
+        readings,
+        readings_scope: Some(ReadingsScope::Work),
+        ..WorkEvidence::default()
+    }
+    .into_non_empty()
+}

@@ -28,7 +28,7 @@ pub use self::memory::MemoryTrailStore;
 pub use self::method::CheckMethod;
 pub use self::rules::StoredRulesArtifact;
 pub use self::wait::{WaitClearCause, WaitTarget};
-pub use self::work::Work;
+pub use self::work::{Work, WorkOutcome};
 pub use crate::protocol::{Attempt, FactId};
 
 use self::acks::parse_ack_fact;

@@ -1,4 +1,5 @@
 import type { AnyRunner, RunnerIdOf, RunnerOptionsOf } from "./runner.js";
+import type { Profile, RuntimeMode } from "./runtime.js";
 
 /** The key a seat is bound by, as `seat-bound.binding` records it in `telar.trail/1`. */
 export type SeatKey =
@@ -28,6 +29,8 @@ export type SeatRunner<Runners extends readonly AnyRunner[] = readonly []> = Run
 
 export interface RoleSeatingBase {
   readonly manual?: boolean | undefined;
+  readonly profile?: Profile | undefined;
+  readonly mode?: RuntimeMode | undefined;
 }
 
 /** How `telar host` seats one role. Unset fields fall back to the seating's own. */
@@ -97,8 +100,14 @@ export function mergeSeating(
     ...defaults.roles,
   };
   for (const [role, entry] of Object.entries(team.roles ?? {})) {
-    const options = mergeOptions(roles[role]?.options, entry.options);
-    roles[role] = { ...roles[role], ...entry, ...(options !== undefined ? { options } : {}) };
+    const prev = roles[role] ?? {};
+    const { runner: _r, options: _o, ...noRunner } = prev;
+    const { profile: _p, mode: _m, ...noProfile } = prev;
+    const base =
+      entry.profile !== undefined ? noRunner : entry.runner !== undefined ? noProfile : prev;
+    const options =
+      entry.profile !== undefined ? entry.options : mergeOptions(prev.options, entry.options);
+    roles[role] = { ...base, ...entry, ...(options !== undefined ? { options } : {}) };
   }
   const options = mergeOptions(defaults.options, team.options);
   const onStuckRole = team.onStuckRole ?? defaults.onStuckRole;

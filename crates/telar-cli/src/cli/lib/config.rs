@@ -23,11 +23,20 @@ pub(super) enum SeatingMode {
     Manual,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ProfileConfig {
+    pub runtime: String,
+    pub account: String,
+    pub cfg: BTreeMap<String, ExactJson>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct RoleSeatingConfig {
     pub mode: SeatingMode,
     pub runner: Option<String>,
     pub options: BTreeMap<String, ExactJson>,
+    pub profile: Option<ProfileConfig>,
+    pub run_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +68,10 @@ impl SeatingConfig {
             .get(role)
             .and_then(|r| r.runner.as_deref())
             .or(self.runner.as_deref())
+    }
+
+    pub(super) fn effective_profile(&self, role: &str) -> Option<&ProfileConfig> {
+        self.roles.get(role).and_then(|r| r.profile.as_ref())
     }
 
     pub(super) fn effective_options(&self, role: &str) -> BTreeMap<String, ExactJson> {
@@ -187,15 +200,49 @@ fn parse_role_seating(role: &str, val: &ExactJson) -> Result<RoleSeatingConfig, 
         .and_then(ExactJson::as_bool)
         .unwrap_or(false);
     let options = parse_options_map(&format!("seating.roles.{role}.options"), val.get("options"))?;
+    let runner = opt_str(val, "runner");
+    let profile = parse_profile(&format!("seating.roles.{role}.profile"), val.get("profile"))?;
+    let run_mode = match val.get("mode") {
+        None | Some(ExactJson::Null) => None,
+        Some(ExactJson::String(s)) if s == "turn" || s == "live" => Some(s.clone()),
+        _ => {
+            return Err(format!(
+                "INVALID_CONFIG: seating.roles.{role}.mode must be \"turn\" or \"live\""
+            ));
+        }
+    };
+    if runner.is_some() && profile.is_some() {
+        return Err(format!(
+            "INVALID_CONFIG: seating.roles.{role}: cannot set both runner and profile"
+        ));
+    }
     Ok(RoleSeatingConfig {
         mode: if manual {
             SeatingMode::Manual
         } else {
             SeatingMode::Auto
         },
-        runner: opt_str(val, "runner"),
+        runner,
         options,
+        profile,
+        run_mode,
     })
+}
+
+fn parse_profile(path: &str, raw: Option<&ExactJson>) -> Result<Option<ProfileConfig>, String> {
+    let Some(v) = raw.filter(|x| !matches!(x, ExactJson::Null)) else {
+        return Ok(None);
+    };
+    if v.as_object().is_none() {
+        return Err(format!("INVALID_CONFIG: {path}: must be an object"));
+    }
+    let req = |k| opt_str(v, k).ok_or_else(|| format!("INVALID_CONFIG: {path}.{k} required"));
+    let cfg = parse_options_map(&format!("{path}.cfg"), v.get("cfg"))?;
+    Ok(Some(ProfileConfig {
+        runtime: req("runtime")?,
+        account: req("account")?,
+        cfg,
+    }))
 }
 
 fn parse_options_map(

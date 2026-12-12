@@ -1,4 +1,4 @@
-use super::config::{HostConfig, SeatingConfig, SeatingMode, parse_seating};
+use super::config::{HostConfig, ProfileConfig, SeatingConfig, SeatingMode, parse_seating};
 use super::files_bridge::GrantedJsFilesBridge;
 use super::home::{InstallationHome, files_for_dir};
 use super::host_runner::{EndRequest, PollRequest, WakeRequest};
@@ -92,6 +92,16 @@ impl<'a> RunnerRegistry<'a> {
     ) -> Result<(), String> {
         self.record_spawn();
         self.with_seat_view(engine, &req.seat.seat, |js| js.end_id(id, req))
+    }
+
+    pub(super) fn call_runtime<S: TrailStore, C: Clock>(
+        &self,
+        engine: &Engine<S, C>,
+        seat: &str,
+        point: &str,
+        args: Value,
+    ) -> Result<Value, String> {
+        self.with_seat_view(engine, seat, |js| js.exchange(point, args))
     }
 
     fn with_seat_view<S: TrailStore, C: Clock, T>(
@@ -233,7 +243,9 @@ pub(super) fn uncovered_owing_roles(
                 .roles
                 .get(role)
                 .is_some_and(|rc| rc.mode == SeatingMode::Manual);
-            !manual && seating.effective_runner(role).is_none()
+            !manual
+                && seating.effective_runner(role).is_none()
+                && seating.effective_profile(role).is_none()
         })
         .collect()
 }
@@ -260,6 +272,7 @@ pub(super) fn validate_seating_with_installation(
         }
     }
     let declared = inspect_runners(transport)?;
+    let runtimes = query_ids(transport, "install:runtimes");
     if let Some(runner) = seating.runner.as_deref() {
         check_runner_id("seating.runner", runner, &declared)?;
         if seating.roles.is_empty() || !seating.options.is_empty() {
@@ -274,7 +287,7 @@ pub(super) fn validate_seating_with_installation(
     } else if !seating.options.is_empty() {
         return Err(missing_runner_refusal("seating.runner", &declared.ids));
     }
-    check_role_seating(transport, &seating, spec, &declared)
+    check_role_seating(transport, &seating, spec, &declared, &runtimes)
 }
 
 fn inspect_runners(transport: &mut JsTransport) -> Result<DeclaredRunners, Refusal> {
@@ -292,9 +305,13 @@ fn inspect_runners(transport: &mut JsTransport) -> Result<DeclaredRunners, Refus
 }
 
 fn query_runner_ids(transport: &mut JsTransport) -> Vec<String> {
+    query_ids(transport, "install:runners")
+}
+
+fn query_ids(transport: &mut JsTransport, point: &str) -> Vec<String> {
     let call = StdioFrame::Call {
-        id: String::from("install:runners"),
-        point: String::from("install:runners"),
+        id: point.to_owned(),
+        point: point.to_owned(),
         args: Some(json!({})),
         wrap: None,
     };
@@ -316,9 +333,14 @@ fn check_role_seating(
     seating: &SeatingConfig,
     spec: &InstallationSpec,
     declared: &DeclaredRunners,
+    runtimes: &[String],
 ) -> Result<(), Refusal> {
     let mut uncovered = BTreeSet::new();
     for (role, rc) in &seating.roles {
+        if let Some(profile) = rc.profile.as_ref() {
+            check_role_profile(transport, (role, profile, rc.run_mode.as_deref()), runtimes)?;
+            continue;
+        }
         if let Some(runner) = rc.runner.as_deref() {
             check_runner_id(&format!("seating.roles.{role}.runner"), runner, declared)?;
         }
@@ -370,12 +392,44 @@ fn check_runner_id(path: &str, id: &str, declared: &DeclaredRunners) -> Result<(
     ))
 }
 
+fn check_runtime_id(runtimes: &[String], path: &str, id: &str) -> Result<(), Refusal> {
+    if runtimes.iter().any(|r| r == id) {
+        return Ok(());
+    }
+    let fix = format!("Declare {id:?} in defineInstallation({{ runtimes }}).");
+    Err(cli_refusal(
+        "UNKNOWN_RUNTIME",
+        format!("{path}: unknown runtime {id:?}"),
+        fix,
+    ))
+}
+
+fn check_role_profile(
+    transport: &mut JsTransport,
+    (role, p, mode): (&str, &ProfileConfig, Option<&str>),
+    runtimes: &[String],
+) -> Result<(), Refusal> {
+    let path = format!("seating.roles.{role}.profile");
+    check_runtime_id(runtimes, &format!("{path}.runtime"), &p.runtime)?;
+    let args = json!({ "runtime": p.runtime, "mode": mode.unwrap_or("turn"), "cfg": data_map_to_value(&p.cfg) });
+    admit_js_call(
+        transport,
+        "install:runtime-admit",
+        args,
+        &format!("{path}.cfg"),
+        &p.runtime,
+    )
+}
+
 pub(super) fn verify_runner_route_on_transport(
     transport: &mut JsTransport,
     path: &str,
     id: &str,
     options: &BTreeMap<String, ExactJson>,
 ) -> Result<(), Refusal> {
+    if id.contains("/runtime/") {
+        return check_runtime_id(&query_ids(transport, "install:runtimes"), path, id);
+    }
     let declared = inspect_runners(transport)?;
     check_runner_id(path, id, &declared)?;
     check_options_for(transport, id, path, options, &declared)
@@ -391,19 +445,21 @@ fn check_options_for(
     if !declared.ids.iter().any(|id| id == runner_id) {
         return Ok(());
     }
-    admit_js_options(transport, runner_id, prefix, options)
+    let args = json!({ "runner": runner_id, "options": data_map_to_value(options) });
+    admit_js_call(transport, "install:runner-admit", args, prefix, runner_id)
 }
 
-fn admit_js_options(
+fn admit_js_call(
     transport: &mut JsTransport,
-    runner_id: &str,
+    point: &str,
+    args: Value,
     prefix: &str,
-    options: &BTreeMap<String, ExactJson>,
+    runner_id: &str,
 ) -> Result<(), Refusal> {
     let call = StdioFrame::Call {
-        id: String::from("install:runner-admit"),
-        point: String::from("install:runner-admit"),
-        args: Some(json!({ "runner": runner_id, "options": data_map_to_value(options) })),
+        id: point.to_owned(),
+        point: point.to_owned(),
+        args: Some(args),
         wrap: None,
     };
     let reply = transport

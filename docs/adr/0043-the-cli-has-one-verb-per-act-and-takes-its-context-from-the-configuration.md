@@ -48,3 +48,5 @@ A terminal gets a rendered view, and a pipe gets JSON (replaced 2026-12-07, [ADR
 2026-12-07, [ADR 0066](0066-each-noun-has-a-list-a-describe-and-a-story-rendered-from-one-versioned-document.md): context resolution stays as decided here. The rule "a terminal gets a rendered view, and a pipe gets JSON" is replaced: text is the default everywhere and `--json` picks the document. The verbs gain `telar cases` and `telar case`, `telar show` prints `telar.show/2`, and a refusal goes to stdout in the command's format with exit codes 0, 1 and 2.
 
 2026-12-09, [ADR 0068](0068-telar-wait-and-telar-withdraw-amend-the-verb-set.md): adds Seat verbs `telar wait` (engine-native wait-for with cycle rejection and auto-clear) and `telar withdraw` (protocol-level withdraw with cleanup effects and descendant cancellation).
+
+2026-12-12, [ADR 0071](0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-default-runtime.md): extends `telar.config.ts` seating with per-role `profile` and `mode` (`turn` default) validated by `telar check` against declared `RuntimePlugin` runtimes alongside legacy runners.

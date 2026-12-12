@@ -13,7 +13,7 @@ mod tests {
     use telar_core::trail::MemoryTrailStore;
     use telar_core::trail::{
         CanonicalUtc, Fact, ReadingsScope, StoredEntry, StoredProvenance, TrailError, TrailStore,
-        Work, WorkEvidence,
+        Work, WorkEvidence, WorkOutcome,
     };
     use telar_core::world::TimestampMs;
     use telar_core::world::{ManualClock, NoEvaluators};
@@ -476,6 +476,9 @@ mod tests {
                 ..WorkEvidence::default()
             }),
             cases: Vec::new(),
+            outcome: None,
+            profile: None,
+            session: None,
         }
     }
 
@@ -682,14 +685,67 @@ mod tests {
             panic!("expected work-recorded");
         };
         assert_eq!(work.cases, Vec::new());
+        assert_eq!(work.outcome, None);
+        assert_eq!(work.profile, None);
+        assert_eq!(work.session, None);
         let reencoded = canonicalize_json(&entry.fact().to_payload_exact().to_value()).unwrap();
         assert_eq!(reencoded.as_bytes(), raw.as_bytes());
         let rep = replay_from_store(&fixture_store(PRE_W60), &ValidatorRegistry::new()).unwrap();
         for e in rep.entries() {
             if let Fact::WorkRecorded { work, .. } = e.fact() {
                 assert_eq!(work.cases, Vec::new());
+                assert_eq!(work.outcome, None);
+                assert_eq!(work.profile, None);
+                assert_eq!(work.session, None);
             }
         }
+    }
+
+    #[test]
+    fn work_recorded_without_outcome_profile_session_replays() {
+        let rep = replay_from_store(&fixture_store(PRE_W60), &ValidatorRegistry::new()).unwrap();
+        let works: Vec<&Work> = rep
+            .entries()
+            .iter()
+            .filter_map(|e| {
+                if let Fact::WorkRecorded { work, .. } = e.fact() {
+                    Some(work)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            !works.is_empty(),
+            "expected work-recorded entries in fixture"
+        );
+        for w in works {
+            assert_eq!(w.outcome, None);
+            assert_eq!(w.profile, None);
+            assert_eq!(w.session, None);
+        }
+        let mut eng = engine();
+        let s = seat(&mut eng, "lead", rung("cheap")).unwrap();
+        let mut turn = work("w-with-meta");
+        turn.outcome = Some(WorkOutcome::Done);
+        turn.profile = Some(NonEmptyString::new("telar.std/runtime/acp/1@primary").unwrap());
+        turn.session = Some(NonEmptyString::new("sess-abc-123").unwrap());
+        eng.record_work(&s, turn.clone()).unwrap();
+        let replayed = replay_from_store(eng.store(), &ValidatorRegistry::new()).unwrap();
+        let recorded = replayed
+            .entries()
+            .iter()
+            .find_map(|e| {
+                if let Fact::WorkRecorded { work, .. } = e.fact()
+                    && work.id.as_str() == "w-with-meta"
+                {
+                    Some(work)
+                } else {
+                    None
+                }
+            })
+            .expect("recorded turn");
+        assert_eq!(recorded, &turn);
     }
 
     fn open_p_case(eng: &mut Engine<MemoryTrailStore, ManualClock>, input: &str) -> CaseId {

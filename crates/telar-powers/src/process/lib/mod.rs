@@ -6,6 +6,7 @@ use core::fmt;
 use core::time::Duration;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 pub use std::process::ExitCode;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -127,6 +128,14 @@ fn timeout_ms(timeout: Duration) -> u64 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StdioRequest {
+    pub executable: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub cwd: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessPower {
     grant: Grant,
     allowed_execs: Vec<AllowedCommand>,
@@ -168,17 +177,29 @@ impl ProcessPower {
         executable: &str,
         args: &[String],
     ) -> Result<GrantedStdioProcess, ProcessError> {
+        self.spawn_stdio_with(&StdioRequest {
+            executable: executable.to_owned(),
+            args: args.to_vec(),
+            env: Vec::new(),
+            cwd: None,
+        })
+    }
+
+    pub fn spawn_stdio_with(
+        &self,
+        req: &StdioRequest,
+    ) -> Result<GrantedStdioProcess, ProcessError> {
         if !self
             .allowed_execs
             .iter()
-            .any(|cmd| cmd.matches(executable, args))
+            .any(|cmd| cmd.matches(&req.executable, &req.args))
         {
             return Err(ProcessError::CommandNotGranted {
-                executable: executable.to_owned(),
-                args: args.to_vec(),
+                executable: req.executable.clone(),
+                args: req.args.clone(),
             });
         }
-        spawn_verified(executable, args)
+        spawn_verified(&req.executable, &req.args, &req.env, req.cwd.as_deref())
     }
 
     #[must_use]
@@ -514,12 +535,21 @@ pub(super) fn spawn_error(executable: &str, err: &io::Error) -> ProcessError {
     }
 }
 
-fn spawn_verified(executable: &str, args: &[String]) -> Result<GrantedStdioProcess, ProcessError> {
+fn spawn_verified(
+    executable: &str,
+    args: &[String],
+    env: &[(String, String)],
+    cwd: Option<&Path>,
+) -> Result<GrantedStdioProcess, ProcessError> {
     #[expect(
         clippy::disallowed_methods,
         reason = "ProcessPower is the sole A3 process execution boundary"
     )]
     let mut cmd = Command::new(executable);
+    cmd.envs(env.iter().map(|(k, v)| (k, v)));
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
     let mut child = cmd
         .args(args)
         .stdin(Stdio::piped())
