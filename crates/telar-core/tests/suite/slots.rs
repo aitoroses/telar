@@ -11,7 +11,7 @@ mod tests {
         NonEmptyString, ProtocolName, RoleName, SlotLimit, SlotName, StoredInstallationSpec,
         ValidatorRegistry, parse_exact_json,
     };
-    use telar_core::seat::{SeatId, SeatKey};
+    use telar_core::seat::{Principal, SeatId, SeatKey};
     use telar_core::trail::{
         Fact, MemoryTrailStore, StoredEntry, StoredProvenance, TrailStore, WaitTarget,
     };
@@ -229,6 +229,7 @@ mod tests {
         let mut spec = auto_slot_spec(Some(1));
         spec["protocols"]["work"]["orderBy"] = json!("title");
         spec["schemas"]["work-ans"]["variants"]["Order"] = json!({"kind":"struct","fields":{
+            "expiresAtMs":{"schema":{"kind":"number","integer":true},"optional":true},
             "before":{"schema":{"kind":"ref","schema":"str"},"optional":true},
             "target":{"schema":{"kind":"ref","schema":"str"}},
             "position":{"schema":{"kind":"ref","schema":"str"}},
@@ -242,6 +243,49 @@ mod tests {
                 "needs":[ans("worker","Order")],"then":[],"bound":{"max":10,"onLimit":"worker"}
             }));
         spec
+    }
+
+    #[test]
+    fn expiring_case_override_wakes_waiters_and_restores_group_order() {
+        for advance in [false, true] {
+            let mut eng = new_engine(admit(&ordered_spec()));
+            let worker = bind_worker(&mut eng);
+            let holder = open_work(&mut eng, "holder");
+            let first = open_work(&mut eng, "ordinary");
+            let group = open_work(&mut eng, "urgent");
+            for (target, expires) in [
+                ("group:urgent".to_owned(), None),
+                (format!("case:{}", first.as_str()), Some(1_200)),
+            ] {
+                let mut payload = data(&[
+                    ("_tag", json!("Order")),
+                    ("target", json!(target)),
+                    ("position", json!("first")),
+                    ("reason", json!("deadline")),
+                ]);
+                payload.extend(
+                    expires
+                        .into_iter()
+                        .flat_map(|at| data(&[("expiresAtMs", json!(at))])),
+                );
+                let admitted = eng
+                    .admit_answer(&holder, &worker, DebtSubject::State, &payload)
+                    .unwrap();
+                eng.submit_answer(&worker, admitted).unwrap();
+            }
+            assert_eq!(eng.next_deadline(), Some(TimestampMs::new(1_200)));
+            assert!(!eng.clock_due(TimestampMs::new(1_199)));
+            assert!(eng.clock_due(TimestampMs::new(1_200)));
+            eng.clock_mut().set(TimestampMs::new(1_200));
+            if advance {
+                eng.advance_clock().unwrap();
+            }
+            submit_tag(&mut eng, &holder, &worker, "Done");
+            assert_eq!(eng.next_deadline(), None);
+            assert_eq!(eng.snapshot(&group).unwrap().state().as_str(), "building");
+            assert_eq!(eng.snapshot(&first).unwrap().state().as_str(), "queued");
+            assert_replays(&eng);
+        }
     }
 
     #[test]
@@ -273,6 +317,52 @@ mod tests {
         assert_replays(&eng);
         spec["roster"]["slots"]["build"]["reserved"] = json!(3);
         assert!(admit_err(&spec).iter().any(|e| e.contains("reserved")));
+    }
+
+    #[test]
+    fn queue_visible_order_and_reservations_follow_admission() {
+        let mut spec = ordered_spec();
+        spec["roster"]["slots"]["build"] = json!({"limit":2,"reserved":1});
+        let mut eng = new_engine(admit(&spec));
+        let worker = bind_worker(&mut eng);
+        let holder = open_work(&mut eng, "holder");
+        let waiting = open_work(&mut eng, "ordinary");
+        let focus = open_work(&mut eng, "urgent");
+        let snap = eng.read_snapshot(&Principal::Seat(worker.clone()));
+        let rows = snap.slot_queue();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].reason.as_str(), "holding");
+        assert_eq!(rows[1].reason.as_str(), "reserved");
+        assert_eq!(rows[1].used, Some(1));
+        assert_eq!(rows[1].idle_reserved, Some(1));
+        assert_eq!(rows[1].position, Some(1));
+        let scoped = eng.read_snapshot(&Principal::Case(waiting.clone()));
+        assert_eq!(scoped.slot_queue().len(), 1);
+        assert_eq!(scoped.slot_queue()[0].case_id, waiting);
+        assert_eq!(scoped.slot_queue()[0].used, None);
+        assert_eq!(scoped.slot_queue()[0].idle_reserved, None);
+        let payload = data(&[
+            ("_tag", json!("Order")),
+            ("target", json!("group:urgent")),
+            ("position", json!("first")),
+            ("reason", json!("deadline")),
+            ("expiresAtMs", json!(1200)),
+        ]);
+        let order = eng
+            .admit_answer(&holder, &worker, DebtSubject::State, &payload)
+            .unwrap();
+        eng.submit_answer(&worker, order).unwrap();
+        let later = open_work(&mut eng, "urgent");
+        let snap = eng.read_snapshot(&Principal::Installation);
+        let rows = snap.slot_queue();
+        assert_eq!(rows[0].case_id, focus);
+        assert_eq!(rows[2].case_id, later);
+        assert_eq!(rows[2].reason.as_str(), "full");
+        assert_eq!(rows[2].expires_at, Some(TimestampMs::new(1200)));
+        assert_eq!(rows[2].idle_reserved, Some(0));
+        submit_tag(&mut eng, &holder, &worker, "Done");
+        assert_eq!(eng.snapshot(&later).unwrap().state().as_str(), "building");
+        assert_replays(&eng);
     }
 
     #[test]

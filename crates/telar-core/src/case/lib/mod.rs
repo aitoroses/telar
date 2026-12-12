@@ -25,6 +25,7 @@ mod ordering;
 mod progress;
 mod projection;
 mod queries;
+mod queue;
 mod read;
 mod reducer;
 mod refusal;
@@ -61,6 +62,7 @@ pub use self::projection::{
 pub use self::queries::{
     AnswerNeed, DebtReason, DebtSubject, MessageMove, OpenDebt, OpenReceipt, ReceiptKind,
 };
+pub use self::queue::{SlotEntry, SlotReason};
 pub use self::read::{AwaitedCase, CaseDoc, ReadScope, ReadSnapshot, SeatDoc, SeatFilter};
 pub use self::refusal::Refusal;
 pub use self::replay::{
@@ -712,7 +714,7 @@ pub(super) enum WaitClearMode {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct CaseTable {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub order: Vec<String>,
+    pub order: Vec<ordering::Position>,
     pub cases: BTreeMap<CaseId, CaseRecord>,
     pub seats: BTreeMap<SeatId, SeatRecord>,
     pub role_availability: BTreeMap<RoleName, bool>,

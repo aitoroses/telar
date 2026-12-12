@@ -62,8 +62,8 @@ pub(super) fn select_with_read_model_for_home(
     if matches!(principal, Principal::Installation) {
         return store.select_rows(sql, params, &READ_MODEL_TABLES, &mut |read| {
             let hp = passes(true, read)?;
-            if !read.contains("cases") && !read.contains("debts") && !read.contains("clock") {
-                return Ok(vec![Vec::new(), Vec::new(), Vec::new(), hp]);
+            if read.iter().all(|table| table == "host_passes") {
+                return Ok(vec![Vec::new(), Vec::new(), Vec::new(), hp, Vec::new()]);
             }
             let viewed = Viewed::open_for_home(home, store, principal)?;
             Ok(read_model_tables(

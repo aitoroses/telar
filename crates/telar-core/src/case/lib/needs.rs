@@ -912,7 +912,10 @@ pub(super) fn case_slot_sort_key<'a>(
     }
 }
 
-fn ordinary_occupancy(world @ (artifacts, table): NeedWorld<'_>, slot: &SlotName) -> u64 {
+pub(super) fn ordinary_occupancy(
+    world @ (artifacts, table): NeedWorld<'_>,
+    slot: &SlotName,
+) -> u64 {
     slot_candidates(table, slot)
         .filter(|rec| {
             case_occupies_slot(artifacts, rec, slot)
@@ -972,7 +975,7 @@ fn is_higher_priority_ready_peer(
         && peer_ready_for_slot(world, peer, slot, eval)
 }
 
-fn peer_ready_for_slot(
+pub(super) fn peer_ready_for_slot(
     world @ (artifacts, table): NeedWorld<'_>,
     peer: &CaseRecord,
     slot: &SlotName,

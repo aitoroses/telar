@@ -14,6 +14,10 @@ The order is installation-wide. A case position takes precedence over its group'
 
 The roster may reserve openings within a slot limit. Total occupancy stays bounded by the limit and unranked occupancy by the difference. A ranked occupant can fill an otherwise idle ordinary opening. Changes to order or adopted limits drain existing excess without evicting an occupant. The adoption fact carries the effective limit and reserve. Numeric limits keep their historical encoding and imply a zero reserve.
 
+An order can carry an absolute UTC deadline in `expiresAtMs`. The first engine input at or after the deadline removes the position and reconsiders slot waiters. The host records a clock advance when otherwise idle. Replay and projection use the batch time. Moving a position replaces its deadline.
+
+The read model exposes slot holders and candidates in admission order. A query may report the position among visible peers. It omits total occupancy and idle reserved openings when the principal cannot see every candidate. A blocked candidate keeps its priority without taking a place ahead of an eligible waiter.
+
 ## Consequences
 
 The core has no issue tracker or role vocabulary. A protocol chooses its stable grouping field and who can order work. An installation with no ordering steps keeps its existing behavior. The order lives in the case table and changes through the same reducer as other state transitions.

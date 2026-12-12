@@ -79,9 +79,15 @@ pub struct ReadSnapshot {
     awaits: Awaits,
     debts: BTreeMap<CaseId, Vec<OpenDebt>>,
     upto: u64,
+    slot_queue: Vec<super::SlotEntry>,
 }
 
 impl ReadSnapshot {
+    #[must_use]
+    pub fn slot_queue(&self) -> &[super::SlotEntry] {
+        &self.slot_queue
+    }
+
     #[must_use]
     pub fn scope(&self) -> ReadScope<'_> {
         ReadScope {
@@ -152,6 +158,11 @@ impl<'a> ReadScope<'a> {
             visible: self.visible.clone(),
             awaits: self.awaits.clone(),
             debts,
+            slot_queue: super::queue::compute(
+                (artifacts, self.table),
+                &self.visible,
+                &mut super::needs::PeerEval::Check(validators, evaluators),
+            ),
             upto,
         }
     }

@@ -1,9 +1,10 @@
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use telar_core::case::{CaseDoc, DebtReason, DebtSubject, OpenDebt, ReadSnapshot, SeatFilter};
-use telar_core::protocol::{CaseId, LabelValue, data_map_to_value};
+use telar_core::protocol::{CaseId, LabelValue, SlotLimit, data_map_to_value};
 use telar_core::seat::Principal;
 use telar_core::trail::StoreError;
+use telar_core::world::TimestampMs;
 use telar_store::sqlite::{
     ReadTable, SelectError, SelectedRow, SqliteTrailStore, TableRows, ViewFilter, select_in_view,
 };
@@ -28,7 +29,7 @@ const DEBT_COLUMNS: [(&str, &str); 8] = [
     ("bound_reached", "boundReached"),
 ];
 
-pub const READ_MODEL_TABLES: [ReadTable; 4] = [
+pub const READ_MODEL_TABLES: [ReadTable; 5] = [
     ReadTable {
         name: "cases",
         columns: &["id", "protocol", "parent", "state", "phase", "data"],
@@ -61,7 +62,45 @@ pub const READ_MODEL_TABLES: [ReadTable; 4] = [
             "trail_head_seq",
         ],
     },
+    ReadTable {
+        name: "slot_queue",
+        columns: &[
+            "slot",
+            "case_id",
+            "reason",
+            "position",
+            "ranked",
+            "expires_at_ms",
+            "since_ms",
+            "capacity",
+            "reserved",
+            "used",
+            "idle_reserved",
+        ],
+    },
 ];
+
+fn slot_rows(snapshot: &ReadSnapshot) -> TableRows {
+    snapshot
+        .slot_queue()
+        .iter()
+        .map(|row| {
+            vec![
+                json!(row.slot.as_str()),
+                json!(row.case_id.as_str()),
+                json!(row.reason.as_str()),
+                json!(row.position),
+                json!(u8::from(row.ranked)),
+                json!(row.expires_at.map(TimestampMs::as_i64)),
+                json!(row.since.as_i64()),
+                json!(row.limit.map(SlotLimit::get)),
+                json!(row.limit.map_or(0, SlotLimit::reserved)),
+                json!(row.used),
+                json!(row.idle_reserved),
+            ]
+        })
+        .collect()
+}
 
 #[must_use]
 pub fn case_doc_value(case: &CaseDoc) -> Value {
@@ -130,6 +169,7 @@ pub fn read_model_tables(
         pick(read, "debts", || debt_rows(snapshot)),
         pick(read, "clock", || vec![vec![json!(now_ms)]]),
         pick(read, "host_passes", || host_passes),
+        pick(read, "slot_queue", || slot_rows(snapshot)),
     ]
 }
 
