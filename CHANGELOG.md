@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.26.0](https://github.com/aitoroses/telar/compare/v6.25.0...v6.26.0) (2026-12-12)
+
+
+### Features
+
+* **cli:** read shell completion from EngineCheckpoint and delete old case projection ([#596](https://github.com/aitoroses/telar/issues/596)) ([7d7478d](https://github.com/aitoroses/telar/commit/7d7478d51c519c116f87dacade4f6711d692abe5)), closes [#534](https://github.com/aitoroses/telar/issues/534)
+
 ## [6.25.0](https://github.com/aitoroses/telar/compare/v6.24.0...v6.25.0) (2026-12-12)
 
 
