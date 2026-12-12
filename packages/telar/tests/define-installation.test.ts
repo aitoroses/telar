@@ -151,7 +151,7 @@ describe("defineInstallation", () => {
       name: "demo",
       capabilities: [],
       opens: [],
-      fills: ["evaluator:demo/evaluator/ok/1"],
+      fills: ["surface:inbox", "surface:attach", "evaluator:demo/evaluator/ok/1"],
       wraps: [],
     });
 
