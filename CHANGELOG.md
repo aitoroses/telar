@@ -1,5 +1,13 @@
 # Changelog
 
+## [6.31.1](https://github.com/aitoroses/telar/compare/v6.31.0...v6.31.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **acp:** the fatal drain detaches a worker stalled in a hook write ([#619](https://github.com/aitoroses/telar/issues/619)) ([477cc31](https://github.com/aitoroses/telar/commit/477cc31ae1b3a6170a6b62753144ea290c87c6ce)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+* **attach:** fail on a missing resume executable and keep native stderr ([#621](https://github.com/aitoroses/telar/issues/621)) ([7af2f06](https://github.com/aitoroses/telar/commit/7af2f06611fa3c640065c2f17134946534d75b2f)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.31.0](https://github.com/aitoroses/telar/compare/v6.30.0...v6.31.0) (2026-12-12)
 
 
