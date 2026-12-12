@@ -34,6 +34,10 @@ pub(super) enum AcpTurnOutcome {
 }
 
 pub(super) trait AcpTurnHooks {
+    fn on_before_spawn(&mut self) -> Result<(), String>;
+    fn on_spawn_failed(&mut self) -> Result<(), String>;
+    fn on_spawn(&mut self, pgid: u32) -> Result<(), String>;
+    fn on_group_gone(&mut self) -> Result<(), String>;
     fn on_session(&mut self, sid: &str) -> Result<(), String>;
     fn poll_ask(&mut self) -> Result<Option<String>, String>;
 }
@@ -58,7 +62,7 @@ impl AcpFailure {
         }
     }
 }
-pub(super) type PreparedTurn = (Value, StdioRequest, Duration);
+pub(super) type PreparedTurn = (Value, StdioRequest, Duration, String);
 pub(super) type TurnResult = (RunnerReport, AcpTurnOutcome);
 pub(super) type PreparedSharedCaches = BTreeMap<String, PathBuf>;
 pub(super) type StartInputs<'a> = (
@@ -78,6 +82,7 @@ struct StartSpec {
     env: BTreeMap<String, String>,
     cwd: Option<String>,
     timeout_ms: Option<u64>,
+    prompt_prefix: Option<String>,
 }
 
 fn jstr<'a>(v: &'a Value, p: &str) -> Option<&'a str> {
@@ -113,7 +118,16 @@ pub(super) fn prepare_acp_turn<S: TrailStore, C: Clock>(
         env,
         cwd: Some(cwd),
     };
-    Ok((pv, req, dl))
+    let effective_prompt = s
+        .prompt_prefix
+        .as_deref()
+        .map(|p| p.trim_end_matches('\n'))
+        .filter(|p| !p.trim().is_empty())
+        .map_or_else(
+            || prompt.to_owned(),
+            |prefix| format!("{prefix}\n\n{prompt}"),
+        );
+    Ok((pv, req, dl, effective_prompt))
 }
 
 fn apply_telar_env(env: &mut BTreeMap<String, String>, seat: &SeatRef) -> Result<(), String> {
@@ -222,12 +236,43 @@ fn drive_acp(
     hooks: &mut dyn AcpTurnHooks,
 ) -> Result<Value, AcpFailure> {
     let pw = granted_process(&req.executable, &req.args).map_err(AcpFailure::msg)?;
-    let mut p = pw
-        .spawn_stdio_with(req)
-        .map_err(|e| AcpFailure::msg(format!("ACP_SPAWN_ERROR: {e}")))?;
+    hooks.on_before_spawn().map_err(AcpFailure::msg)?;
+    let mut p = match pw.spawn_stdio_with(req) {
+        Ok(p) => p,
+        Err(e) => {
+            drop(hooks.on_spawn_failed());
+            return Err(AcpFailure::msg(format!("ACP_SPAWN_ERROR: {e}")));
+        }
+    };
+    let spawn_err = p.pgid().map_or_else(
+        || Some(String::from("ACP_SPAWN_ERROR: missing child group id")),
+        |pgid| hooks.on_spawn(pgid).err(),
+    );
+    let res = spawn_err.map_or_else(
+        || drive_acp_session(&mut p, (req, timeout, prompt), st, hooks),
+        |err| Err(AcpFailure::msg(err)),
+    );
+    let group_gone = p.shutdown_group(Duration::from_secs(5));
+    if group_gone {
+        if let Err(err) = hooks.on_group_gone() {
+            return Err(AcpFailure::msg(err));
+        }
+        return res;
+    }
+    Err(AcpFailure::msg(String::from(
+        "ACP_GROUP_ALIVE: live shutdown did not confirm group exit",
+    )))
+}
+
+fn drive_acp_session(
+    p: &mut GrantedStdioProcess,
+    (req, timeout, prompt): (&StdioRequest, Duration, &str),
+    st: &mut AcpState,
+    hooks: &mut dyn AcpTurnHooks,
+) -> Result<Value, AcpFailure> {
     let dl = CallDeadline::start(timeout);
     let init = json!({ "protocolVersion": 1, "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false }, "clientInfo": { "name": "telar", "version": env!("CARGO_PKG_VERSION") } });
-    drop(rpc(&mut p, dl, (1, "initialize", &init), None)?);
+    drop(rpc(p, dl, (1, "initialize", &init), None)?);
     let cwd = req
         .cwd
         .as_deref()
@@ -241,7 +286,7 @@ fn drive_acp(
             )
         },
     );
-    let sr = rpc(&mut p, dl, (2, m, &sp), None)?;
+    let sr = rpc(p, dl, (2, m, &sp), None)?;
     st.model = jstr(&sr, "/models/currentModelId").map(ToOwned::to_owned);
     if st.session.is_none() {
         let id = jstr(&sr, "/sessionId").ok_or_else(|| {
@@ -259,14 +304,7 @@ fn drive_acp(
         hooks,
         cancel_sent: false,
     };
-    let res = rpc(
-        &mut p,
-        dl,
-        (3, "session/prompt", &pq),
-        Some(&mut prompt_ctx),
-    );
-    drop(p.close_stdin_and_wait_timeout(Duration::from_secs(5)));
-    res
+    rpc(p, dl, (3, "session/prompt", &pq), Some(&mut prompt_ctx))
 }
 
 struct PromptWatch<'a> {

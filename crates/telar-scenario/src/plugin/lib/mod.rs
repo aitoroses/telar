@@ -155,6 +155,7 @@ impl Fill {
                 | "runtime:start"
                 | "runtime:outcome"
                 | "runtime:transcript-path"
+                | "runtime:end"
         ) {
             return Ok(Self::WorldPoint(raw.to_owned()));
         }

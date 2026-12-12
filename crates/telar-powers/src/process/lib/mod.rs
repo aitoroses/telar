@@ -4,6 +4,10 @@ pub use self::run::{CommandOutput, CommandRequest};
 
 use core::fmt;
 use core::time::Duration;
+use rustix::io::Errno;
+use rustix::process::{
+    Pid, Signal, WaitId, WaitIdOptions, kill_process_group, test_kill_process_group, waitid,
+};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -17,6 +21,9 @@ use telar_core::world::{AllowedCommand, Grant, GrantError, PowerKind};
 use thiserror::Error;
 
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+const ESRCH: Errno = Errno::SRCH;
+const GROUP_TERM_GRACE: Duration = Duration::from_millis(20);
+const GROUP_EXIT_WAIT: Duration = Duration::from_millis(200);
 const MAX_STDERR_BYTES: usize = 65_536;
 const TERMINATE_STDERR_WAIT: Duration = Duration::from_millis(200);
 const WAIT_POLL_STEP: Duration = Duration::from_millis(5);
@@ -101,6 +108,7 @@ pub enum LinePoll {
 pub struct ProcessShutdown {
     exit_code: i32,
     trailing_stdout: Vec<String>,
+    group_gone: bool,
 }
 
 impl ProcessShutdown {
@@ -112,6 +120,44 @@ impl ProcessShutdown {
     #[must_use]
     pub fn trailing_stdout(&self) -> &[String] {
         &self.trailing_stdout
+    }
+
+    #[must_use]
+    pub const fn group_gone(&self) -> bool {
+        self.group_gone
+    }
+}
+
+fn raw_pgid(pgid: u32) -> Option<Pid> {
+    i32::try_from(pgid).ok().and_then(Pid::from_raw)
+}
+
+#[must_use]
+pub fn is_pgid_gone(pgid: u32) -> bool {
+    raw_pgid(pgid).is_some_and(|raw| matches!(test_kill_process_group(raw), Err(ESRCH)))
+}
+
+fn wait_step(step: Duration) {
+    let (_tx, rx) = mpsc::channel::<()>();
+    match rx.recv_timeout(step) {
+        Ok(()) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+    }
+}
+
+fn poll_pgid_gone(pgid: u32, limit: Duration) -> bool {
+    if is_pgid_gone(pgid) {
+        return true;
+    }
+    let deadline = Instant::now().checked_add(limit);
+    loop {
+        let rem = remaining_until(deadline);
+        if rem.is_zero() {
+            return is_pgid_gone(pgid);
+        }
+        wait_step(rem.min(WAIT_POLL_STEP));
+        if is_pgid_gone(pgid) {
+            return true;
+        }
     }
 }
 
@@ -278,6 +324,7 @@ pub struct GrantedStdioProcess {
     stderr_eof_rx: Option<Receiver<()>>,
     stderr_buf: Arc<Mutex<Vec<u8>>>,
     captured_stderr: String,
+    group_gone: bool,
 }
 
 impl fmt::Debug for GrantedStdioProcess {
@@ -294,6 +341,29 @@ impl Drop for GrantedStdioProcess {
 }
 
 impl GrantedStdioProcess {
+    #[must_use]
+    pub fn pgid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
+    #[must_use]
+    pub const fn is_group_gone(&self) -> bool {
+        self.group_gone
+    }
+
+    pub fn terminate_group(&mut self) -> bool {
+        let _ = self.terminate_and_collect();
+        self.group_gone
+    }
+
+    pub fn shutdown_group(&mut self, timeout: Duration) -> bool {
+        if self.child.is_none() {
+            return self.group_gone;
+        }
+        drop(self.close_and_collect_timeout(timeout));
+        self.group_gone
+    }
+
     pub fn write_line(&mut self, line: &str) -> Result<(), ProcessError> {
         self.write_line_before(line, CallDeadline::default_call())
     }
@@ -415,6 +485,13 @@ impl GrantedStdioProcess {
         mut self,
         timeout: Duration,
     ) -> Result<ProcessShutdown, ProcessError> {
+        self.close_and_collect_timeout(timeout)
+    }
+
+    fn close_and_collect_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<ProcessShutdown, ProcessError> {
         self.stdin_tx = None;
         let deadline = Instant::now().checked_add(timeout);
         let trailing_stdout = match self.drain_stdout_until(deadline) {
@@ -428,16 +505,14 @@ impl GrantedStdioProcess {
             }
             DrainStatus::TimedOut => return Err(self.timed_out_error(timeout)),
         };
-        if !self.collect_stderr_until(deadline) {
+        if !self.collect_stderr_until(deadline) || self.wait_leader_unreaped(deadline).is_err() {
             return Err(self.timed_out_error(timeout));
         }
-        let Ok(status) = self.wait_child_until(deadline) else {
-            return Err(self.timed_out_error(timeout));
-        };
-        match status {
+        match self.finish_group_shutdown() {
             Some(st) if st.success() => Ok(ProcessShutdown {
                 exit_code: st.code().unwrap_or(0),
                 trailing_stdout,
+                group_gone: self.group_gone,
             }),
             Some(st) => Err(ProcessError::Crashed {
                 exit_code: st.code(),
@@ -446,6 +521,7 @@ impl GrantedStdioProcess {
             None => Ok(ProcessShutdown {
                 exit_code: 0,
                 trailing_stdout,
+                group_gone: self.group_gone,
             }),
         }
     }
@@ -508,13 +584,10 @@ impl GrantedStdioProcess {
         deadline: Option<Instant>,
         timeout: Duration,
     ) -> Result<Option<String>, ProcessError> {
-        if !self.collect_stderr_until(deadline) {
+        if !self.collect_stderr_until(deadline) || self.wait_leader_unreaped(deadline).is_err() {
             return Err(self.timed_out_error(timeout));
         }
-        let Ok(status) = self.wait_child_until(deadline) else {
-            return Err(self.timed_out_error(timeout));
-        };
-        match status {
+        match self.finish_group_shutdown() {
             Some(st) if !st.success() => Err(ProcessError::Crashed {
                 exit_code: st.code(),
                 stderr: self.captured_stderr.clone(),
@@ -523,39 +596,57 @@ impl GrantedStdioProcess {
         }
     }
 
-    fn wait_child_until(&mut self, deadline: Option<Instant>) -> Result<Option<ExitStatus>, ()> {
-        let Some(child) = self.child.as_mut() else {
-            return Ok(None);
-        };
-        let (_tx, rx) = mpsc::channel::<()>();
+    fn leader_exited_unreaped(&self) -> Option<bool> {
+        let pid = self.child.as_ref().and_then(|c| raw_pgid(c.id()))?;
+        let opts = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        match waitid(WaitId::Pid(pid), opts) {
+            Ok(Some(_)) | Err(_) => Some(true),
+            Ok(None) => Some(false),
+        }
+    }
+
+    fn wait_leader_unreaped(&self, deadline: Option<Instant>) -> Result<(), ()> {
         loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    self.child = None;
-                    return Ok(Some(status));
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    self.child = None;
-                    return Ok(None);
-                }
+            match self.leader_exited_unreaped() {
+                None | Some(true) => return Ok(()),
+                Some(false) => {}
             }
             let rem = remaining_until(deadline);
             if rem.is_zero() {
                 return Err(());
             }
-            match rx.recv_timeout(rem.min(WAIT_POLL_STEP)) {
-                Ok(()) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+            wait_step(rem.min(WAIT_POLL_STEP));
+        }
+    }
+
+    fn send_live_group(&self, sig: Signal) {
+        if let Some(pid) = self.child.as_ref().and_then(|c| raw_pgid(c.id())) {
+            match kill_process_group(pid, sig) {
+                Ok(()) | Err(_) => {}
             }
         }
     }
 
+    fn finish_group_shutdown(&mut self) -> Option<ExitStatus> {
+        let pgid = self.child.as_ref()?.id();
+        self.send_live_group(Signal::TERM);
+        let grace_end = Instant::now().checked_add(GROUP_TERM_GRACE);
+        match self.wait_leader_unreaped(grace_end) {
+            Ok(()) | Err(()) => {}
+        }
+        let rem = remaining_until(grace_end);
+        if !rem.is_zero() {
+            wait_step(rem);
+        }
+        self.send_live_group(Signal::KILL);
+        let status = self.child.take().and_then(|mut child| child.wait().ok());
+        self.group_gone = poll_pgid_gone(pgid, GROUP_EXIT_WAIT);
+        status
+    }
+
     fn terminate_and_collect(&mut self) -> Option<ExitStatus> {
         self.stdin_tx = None;
-        let status = self.child.take().and_then(|mut child| {
-            drop(child.kill());
-            child.wait().ok()
-        });
+        let status = self.finish_group_shutdown();
         let _ = self.collect_stderr_until(Instant::now().checked_add(TERMINATE_STDERR_WAIT));
         status
     }
@@ -589,6 +680,7 @@ fn spawn_verified(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
+    cmd.process_group(0);
     let mut child = cmd
         .args(args)
         .stdin(Stdio::piped())
@@ -625,6 +717,7 @@ fn spawn_verified(
         stderr_eof_rx: Some(stderr_eof_rx),
         stderr_buf,
         captured_stderr: String::new(),
+        group_gone: false,
     })
 }
 

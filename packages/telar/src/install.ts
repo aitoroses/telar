@@ -783,7 +783,9 @@ export function defineInstallation(
   const fillKeys = [
     ...Object.keys(fills),
     ...(runners.size > 0 ? RUNNER_FILL_POINTS : []),
-    ...(runtimes.size > 0 ? ["runtime:start", "runtime:outcome", "runtime:transcript-path"] : []),
+    ...(runtimes.size > 0
+      ? ["runtime:start", "runtime:outcome", "runtime:transcript-path", "runtime:end"]
+      : []),
     ...(sources.size > 0 ? ["source:poll"] : []),
     ...[...evaluators.keys()].map((id) => `${EVALUATOR_POINT}${id}`),
     ...[...upcasters.keys()].map((id) => `${UPCASTER_POINT}${id}`),
@@ -1011,9 +1013,14 @@ export function defineInstallation(
         runtimes.size > 0 &&
         (point === "runtime:start" ||
           point === "runtime:outcome" ||
-          point === "runtime:transcript-path")
+          point === "runtime:transcript-path" ||
+          point === "runtime:end")
       )
-        return { type: "answer", id, value: getRuntime(runtimes, args).dispatch(point, args) };
+        return {
+          type: "answer",
+          id,
+          value: getRuntime(runtimes, args).dispatch(point, args, hostWorldPowers()),
+        };
       if (point.startsWith(EVALUATOR_POINT)) {
         return { type: "answer", id, value: callEvaluator(evaluators, point, args) };
       }

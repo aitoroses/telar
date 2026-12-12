@@ -1077,6 +1077,17 @@ impl InstallationHome {
             .map_err(|e| format!("STATE_ERROR: invalid seat state {rel}: {e}"))
     }
 
+    pub(super) fn seat_root_paths(&self, seat: &str) -> Result<SeatRootPaths, String> {
+        validate_state_segment("seat", seat)?;
+        let root = self.state_dir.join(SEAT_ROOTS_DIR).join(seat);
+        Ok(SeatRootPaths {
+            work: root.join("work"),
+            tmp: root.join("tmp"),
+            cache: root.join("cache"),
+            root,
+        })
+    }
+
     pub(super) fn ensure_seat_root(&self, seat: &str) -> Result<SeatRootPaths, String> {
         validate_state_segment("seat", seat)?;
         let state = self.state_files()?;
