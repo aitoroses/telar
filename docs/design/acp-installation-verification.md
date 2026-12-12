@@ -16,7 +16,7 @@ The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the tabl
 | 5 | any moved role | A seat asked through `telar send` runs `telar ask`; its turn records outcome `asked`; the question reaches the User's inbox | the builder asked at 19:01 UTC; its `asked` row and the inbox entry are pending |
 | 6a | builder | The builder seat rebound on the runtime continues this outcome; its turns carry outcome and usd | proven: the rebound seat's first turn is recorded `done` with profile, session and usd |
 | 6b | verifier | Verifier turns carry outcome and usd | proven: the first verifier turn is recorded `done` with profile, session and usd |
-| 6c | lead | Lead turns carry outcome and usd | lead moved (change 6, 18:30 UTC); the first lead turn's row is pending |
+| 6c | lead | Lead turns carry outcome and usd | proven: five lead turns recorded `done` with one session and usd; no adapter process between turns |
 
 ## Profiles
 
@@ -716,7 +716,19 @@ The verifier turn carries outcome, profile, session and usd, and the host stayed
 
 ## Part 6c: lead
 
-Pending.
+After change 6, the lead seat on the runtime is s-000387. The conductor session read its first five `work-recorded` rows read-only on the host:
+
+| Turn | Outcome | Profile | usd |
+| --- | --- | --- | --- |
+| 1 (seq 16312, 18:30:34 to 18:31:19 UTC) | `done` | `guild/runtime/acp/1@claude-primary` | 0.41 |
+| 2 | `done` | `guild/runtime/acp/1@claude-primary` | 0.20 |
+| 3 | `done` | `guild/runtime/acp/1@claude-primary` | 0.19 |
+| 4 | `done` | `guild/runtime/acp/1@claude-primary` | 0.29 |
+| 5 | `done` | `guild/runtime/acp/1@claude-primary` | 0.19 |
+
+All five turns carry the same session. Between turns, the seat's `seats/<seat>.json` had `activePgid` and `launchUnresolved` null and `lastState` idle, and no adapter process ran.
+
+The chief of staff checked the lead's answers on the trail with `telar case <case> --story --all`: the same lead seat answered on c-000406 at 18:31:12 UTC, and authorized `go` on c-000414 at 19:13:47 UTC. The lead answers on the runtime, and its turns carry outcome, profile, session and usd. Part 6c holds.
 
 ## Failures
 
