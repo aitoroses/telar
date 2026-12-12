@@ -1,4 +1,4 @@
-use super::super::turn_pool::NewTurns;
+use super::super::turn_pool::{CancelReason, NewTurns};
 use super::{
     Clock, ClockPower, Duration, HostMode, HostSession, PassStats, Write, io, run_seat_turn_pass,
 };
@@ -65,7 +65,7 @@ impl HostSession {
 
     pub(super) fn fail_pass(&mut self, clock: &dyn Clock, err: &mut impl Write) -> io::Result<()> {
         for (seat, _) in self.turns.running() {
-            self.turns.cancel(&seat);
+            self.turns.cancel(&seat, CancelReason::FatalDrain);
         }
         let lost = self.collect_turns(clock, err, HostMode::Once).err();
         self.turns.join_all();

@@ -5,9 +5,9 @@ mod supervisor {
     use crate::cli::lib::Streams;
     use crate::cli::lib::args::Format;
     use crate::cli::lib::config_update::cmd_update;
+    use crate::cli::lib::crash_seam_test::crash_seam::{GateAt, GroupGoneGate, set_gate};
     use crate::cli::lib::home::{CliEnv, InstallationHome, PauseState};
     use crate::cli::lib::host::{HostMode, mint_clock_power};
-    use crate::cli::lib::host_runner_test::crash_seam::{GateAt, GroupGoneGate, set_gate};
     use crate::cli::lib::host_runner_test::unresolved_launch_crash::{
         work_recorded, write_named_team,
     };

@@ -1,4 +1,6 @@
-use self::turn_pass::{PassEnv, collect_turns, join_turns, mark_turn_exit_unproven, run_one_seat};
+use self::turn_pass::{
+    PassEnv, adopt_collected_turn, collect_turns, join_turns, mark_turn_exit_unproven, run_one_seat,
+};
 use super::acp_client::{
     AcpRunOut, AcpTurnOutcome, PreparedSharedCaches, finish_acp_turn, prepare_acp_turn,
 };
@@ -17,7 +19,7 @@ use super::runner_impl::RunnerRegistry;
 use super::seat_hold::mark_working_unless_held;
 use super::seat_identity::is_manual_seat;
 use super::seat_state::{deferred, is_seat_busy, write_seat_state};
-use super::turn_pool::{TurnMeta, TurnPool, WorkerDone, WorkerTurn};
+use super::turn_pool::{CancelReason, TurnMeta, TurnPool, WorkerDone, WorkerTurn};
 use core::{mem, slice};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2445,34 +2447,14 @@ fn execute_one_profile_turn(
     Ok(ctx.turns.start(meta, worker, launch)?)
 }
 
-fn adopt_turn_session_and_ask(
-    ctx: &mut SeatPassCtx<'_>,
-    meta: &TurnMeta,
-    state: &mut SeatRunnerState,
-    out: &mut AcpRunOut,
-) -> Result<(), String> {
-    let session = out.2.get("session").and_then(Value::as_str);
-    if let Some(sid) = session.filter(|sid| meta.sref.as_deref() != Some(*sid)) {
-        let sid = sid.to_owned();
-        hold_ref_on_trail(ctx, Some(&sid), state)?;
-    }
-    let store = ctx.trail.engine.store();
-    if let Some(ask) = find_seat_ask_since(store, &ctx.seat.id, meta.start_seq)?
-        && let Some(payload) = out.2.as_object_mut()
-    {
-        payload.insert(String::from("asked"), Value::String(ask.question));
-    }
-    Ok(())
-}
-
 fn finish_collected_turn(
     ctx: &mut SeatPassCtx<'_>,
     m: &TurnMeta,
-    state: &mut SeatRunnerState,
+    (state, cancelled): (&mut SeatRunnerState, Option<CancelReason>),
     (rec, out): (TurnRecord, Result<AcpRunOut, String>),
 ) -> Result<ProfileTurnStep, SeatPassError> {
     let mut out = out?;
-    adopt_turn_session_and_ask(ctx, m, state, &mut out)?;
+    adopt_collected_turn(ctx, m, (state, cancelled), &mut out)?;
     let wake = (m.prev.as_ref(), m.sref.as_deref(), m.digest.as_str());
     let turn = (m.turns_before, m.start_seq, m.woken.as_slice(), rec, &out);
     finish_profile_turn(ctx, &m.profile, state, wake, turn)
@@ -2488,7 +2470,8 @@ fn collect_runtime_turn(
     if let Some(guard) = current_unproven_launch(&state) {
         return mark_turn_exit_unproven(ctx, &state, guard);
     }
-    let step = finish_collected_turn(ctx, &meta, &mut state, (done.rec, done.out));
+    let held = (&mut state, done.cancelled);
+    let step = finish_collected_turn(ctx, &meta, held, (done.rec, done.out));
     if let Ok(ProfileTurnStep::Limited { retry_after_ms, .. }) = &step {
         let idx = state.active_profile_index;
         record_profile_cooldown(ctx, &mut state, &meta.profile, idx, *retry_after_ms)?;

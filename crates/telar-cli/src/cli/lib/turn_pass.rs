@@ -1,11 +1,12 @@
 use super::super::seat_hold::sweep_seat_holds;
-use super::super::turn_pool::{POLL_STEP, TurnEnd};
+use super::super::turn_pool::{CancelReason, POLL_STEP, TurnEnd};
 use super::{
-    ActiveLaunchGuard, ActiveSeatInfo, BTreeSet, Clock, HostConfig, InstallationHome, OpenedTrail,
-    PendingStuckNotice, RunnerRegistry, SeatId, SeatPassCtx, SeatPassError, SeatRunnerState,
-    TurnMeta, TurnPool, Write, collect_runtime_turn, find_seat_ask_since, finish_seat_pass,
-    host_lease, pass_seat, read_seat_state, record_unproven_exit_stuck, render_refusal,
-    report_seat_failure, seat_case_strings, seat_runner_id, sync_and_refresh_seat,
+    AcpRunOut, ActiveLaunchGuard, ActiveSeatInfo, BTreeSet, Clock, Fact, HostConfig,
+    InstallationHome, OpenedTrail, PendingStuckNotice, RunnerRegistry, SeatId, SeatPassCtx,
+    SeatPassError, SeatRunnerState, Seq, TrailStore, TurnMeta, TurnPool, Value, Write,
+    collect_runtime_turn, find_seat_ask_since, finish_seat_pass, hold_ref_on_trail, host_lease,
+    pass_seat, read_seat_state, record_unproven_exit_stuck, render_refusal, report_seat_failure,
+    seat_case_strings, seat_runner_id, sync_and_refresh_seat,
 };
 
 pub(super) struct PassEnv<'a> {
@@ -72,7 +73,7 @@ pub(super) fn collect_turns(
     sweep_seat_holds(trail, (env.config.spec.cases(), env.home, settled), turns)?;
     for (seat, start_seq) in turns.running() {
         if find_seat_ask_since(trail.engine.store(), &seat, start_seq)?.is_some() {
-            turns.cancel(&seat);
+            turns.cancel(&seat, CancelReason::Ask);
         }
     }
     let now = env.clock.now_utc_ms().as_i64();
@@ -133,4 +134,51 @@ pub(super) fn mark_turn_exit_unproven(
     )?;
     ctx.pending_notices.extend(notice);
     Ok(())
+}
+
+pub(super) fn adopt_collected_turn(
+    ctx: &mut SeatPassCtx<'_>,
+    meta: &TurnMeta,
+    (state, cancelled): (&mut SeatRunnerState, Option<CancelReason>),
+    out: &mut AcpRunOut,
+) -> Result<(), String> {
+    let session = out.2.get("session").and_then(Value::as_str);
+    if let Some(sid) = session.filter(|sid| meta.sref.as_deref() != Some(*sid)) {
+        let sid = sid.to_owned();
+        hold_ref_on_trail(ctx, Some(&sid), state)?;
+    }
+    let (store, seat) = (ctx.trail.engine.store(), ctx.seat.id.as_str());
+    let ask = find_seat_ask_since(store, seat, meta.start_seq)?;
+    let flag = match cancelled {
+        Some(CancelReason::Attach) => Some("cancelled"),
+        Some(CancelReason::SeatEnded) if seat_answered_since(ctx, meta.start_seq)? => {
+            Some("settled")
+        }
+        Some(
+            CancelReason::Ask
+            | CancelReason::SeatEnded
+            | CancelReason::Deadline
+            | CancelReason::FatalDrain,
+        )
+        | None => None,
+    };
+    if let Some(payload) = out.2.as_object_mut() {
+        if let Some(ask) = ask {
+            payload.insert(String::from("asked"), Value::String(ask.question));
+        }
+        if let Some(flag) = flag {
+            payload.insert(String::from(flag), Value::Bool(true));
+        }
+    }
+    Ok(())
+}
+
+fn seat_answered_since(ctx: &SeatPassCtx<'_>, start_seq: u64) -> Result<bool, String> {
+    let store = ctx.trail.engine.store();
+    let stored = Seq::new(start_seq)
+        .map_or_else(|| store.read_all(), |after| store.read_since(after))
+        .map_err(|e| format!("TRAIL_ERROR: {e}"))?;
+    Ok(stored.into_iter().filter_map(|raw| raw.check().ok()).any(|entry| {
+        matches!(entry.fact(), Fact::AnswerRecorded { seat_id, .. } if seat_id.as_str() == ctx.seat.id)
+    }))
 }

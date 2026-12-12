@@ -19,6 +19,8 @@ mod config_types;
 mod config_update;
 mod configuration;
 mod context;
+#[cfg(test)]
+mod crash_seam_test;
 mod draft;
 mod exe_watch;
 mod explore;
