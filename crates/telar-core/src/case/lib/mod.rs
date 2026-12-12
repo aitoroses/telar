@@ -592,6 +592,7 @@ pub(super) enum LateAdvisory {
 pub type CaseTiming = (TimestampMs, Option<TimestampMs>, TimestampMs);
 pub type SeatActs = BTreeMap<SeatId, Vec<(TimestampMs, CaseId)>>;
 pub type RecordedWork = (SeatId, [NonEmptyString; 2], Vec<CaseId>, Option<String>);
+pub type OpenAsk = (String, i64, u64);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct CaseRecord {
@@ -757,6 +758,7 @@ pub(super) struct CaseTable {
     pub adopted_spec: Option<CasesHash>,
     pub seat_acts: SeatActs,
     pub recorded_work: Vec<RecordedWork>,
+    pub open_asks: BTreeMap<String, Vec<OpenAsk>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

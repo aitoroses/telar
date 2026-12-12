@@ -30,7 +30,6 @@ use std::path::Path;
 use telar_core::case::{CasePhase, CaseProgress, Engine, MissingNeed, Refusal};
 use telar_core::protocol::{CaseId, RoleName, data_map_to_value};
 use telar_core::seat::{SeatId, SeatKey, SeatRecord};
-use telar_core::trail::TrailStore;
 use telar_core::world::{ManualClock, TimestampMs};
 use telar_powers::process::ExitCode;
 use telar_std::host::{
@@ -782,7 +781,7 @@ fn inspect_engine(
     err: &mut impl Write,
 ) -> Result<TrailInspect, StatusErrorDoc> {
     if let Some(cut) = cutoff {
-        accumulate_since(engine, cut, counts)?;
+        accumulate_since(engine, cut, counts);
     }
     let unobs_map = home.read_unobservable(err);
     let waiting_map = home.read_waiting_checks(err);
@@ -811,7 +810,7 @@ fn inspect_engine(
         runner_errors: &runner_err_map,
     };
     let cases = collect_cases(home, engine, &maps);
-    let inbox = build_inbox_docs(engine)?;
+    let inbox = build_inbox_docs(engine);
     let has_waiting_work = cases
         .iter()
         .any(|c| !matches!(c.kind, StatusCaseKind::Idle))
@@ -832,10 +831,11 @@ fn inspect_engine(
     })
 }
 
-fn build_inbox_docs(engine: &TrailEngine) -> Result<Vec<StatusInboxItemDoc>, StatusErrorDoc> {
-    let asks = open_inbox_from_trail(engine).map_err(|msg| status_err("TRAIL_ERROR", msg))?;
-    Ok(asks
-        .into_iter()
+fn build_inbox_docs(engine: &TrailEngine) -> Vec<StatusInboxItemDoc> {
+    let asks = open_inbox_from_trail(engine);
+    #[cfg(test)]
+    super::case_view_test::note_status_sql(engine.store().handle().query_count());
+    asks.into_iter()
         .map(|ask| StatusInboxItemDoc {
             id: ask.id,
             seat: ask.seat,
@@ -844,7 +844,7 @@ fn build_inbox_docs(engine: &TrailEngine) -> Result<Vec<StatusInboxItemDoc>, Sta
             question: ask.question,
             asked_at_ms: ask.asked_at_ms,
         })
-        .collect())
+        .collect()
 }
 
 fn active_seat_ids(engine: &TrailEngine) -> BTreeSet<String> {
@@ -901,27 +901,17 @@ fn read_active_replies(
     out
 }
 
-fn accumulate_since(
-    engine: &TrailEngine,
-    cutoff: TimestampMs,
-    counts: &mut SinceCounts,
-) -> Result<(), StatusErrorDoc> {
-    let entries = engine
-        .store()
-        .read_all()
-        .map_err(|e| status_err("TRAIL_ERROR", e.to_string()))?;
-    for entry in entries {
-        if entry.at_ms < cutoff.as_i64() {
-            continue;
-        }
-        match entry.kind.as_str() {
-            "case-opened" => counts.opened = counts.opened.saturating_add(1),
-            "case-closed" => counts.closed = counts.closed.saturating_add(1),
-            "case-cancelled" => counts.cancelled = counts.cancelled.saturating_add(1),
-            _ => {}
+fn accumulate_since(engine: &TrailEngine, cutoff: TimestampMs, counts: &mut SinceCounts) {
+    let cut = cutoff.as_i64();
+    let bump = |n: &mut usize, hit: bool| *n = n.saturating_add(usize::from(hit));
+    for snap in engine.case_snapshots() {
+        if let Some((opened, ended, _)) = engine.case_timing(snap.id()) {
+            let (end, ph) = (ended.is_some_and(|e| e.as_i64() >= cut), snap.phase());
+            bump(&mut counts.opened, opened.as_i64() >= cut);
+            bump(&mut counts.closed, end && ph == CasePhase::Closed);
+            bump(&mut counts.cancelled, end && ph == CasePhase::Cancelled);
         }
     }
-    Ok(())
 }
 
 fn stranded_map(engine: &TrailEngine, faults: &GateFaultMap) -> BTreeMap<CaseId, String> {

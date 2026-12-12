@@ -403,7 +403,7 @@ pub(super) fn record_extension_observation<S: TrailStore, C: Clock>(
         })?;
     engine
         .reducer
-        .apply_extension_observation(&spec_hash, observation)?;
+        .apply_extension_observation(&entry, observation)?;
     Ok(entry)
 }
 

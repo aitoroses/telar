@@ -238,24 +238,25 @@ mod tests {
         count == 1
     }
 
+    fn open_ro_store(dir: &telar_scratch::Scratch) -> SqliteTrailStore {
+        let db = files_power(dir)
+            .open_existing_sqlite("trail.sqlite")
+            .unwrap();
+        SqliteTrailStore::open_existing_granted(db).unwrap()
+    }
+
+    fn open_rw_store(dir: &telar_scratch::Scratch) -> SqliteTrailStore {
+        let db = files_power(dir)
+            .open_existing_sqlite_rw("trail.sqlite")
+            .unwrap();
+        SqliteTrailStore::open_existing_granted(db).unwrap()
+    }
+
     #[test]
     fn seat_closed_lookup_uses_partial_index_on_fresh_and_upgraded_trails() {
         let (small_dir, small_seats) = seed_closed_seats("store-seat-closed-small", 10);
         let (large_dir, large_seats) = seed_closed_seats("store-seat-closed-large", 300);
         assert!(has_seat_closed_index(&small_dir) && has_seat_closed_index(&large_dir));
-
-        let open_readonly = |dir: &telar_scratch::Scratch| {
-            let db = files_power(dir)
-                .open_existing_sqlite("trail.sqlite")
-                .unwrap();
-            SqliteTrailStore::open_existing_granted(db).unwrap()
-        };
-        let open_writable = |dir: &telar_scratch::Scratch| {
-            let db = files_power(dir)
-                .open_existing_sqlite_rw("trail.sqlite")
-                .unwrap();
-            SqliteTrailStore::open_existing_granted(db).unwrap()
-        };
 
         let check_const = |small: (i64, i64), large: (i64, i64), label: &str| {
             assert_eq!((small.1, large.1), (0, 0), "{label} fullscan");
@@ -267,8 +268,8 @@ mod tests {
             );
         };
         check_const(
-            measure_prod_seat_closed(&open_readonly(&small_dir), &small_seats),
-            measure_prod_seat_closed(&open_readonly(&large_dir), &large_seats),
+            measure_prod_seat_closed(&open_ro_store(&small_dir), &small_seats),
+            measure_prod_seat_closed(&open_ro_store(&large_dir), &large_seats),
             "fresh",
         );
         for dir in [&small_dir, &large_dir] {
@@ -276,18 +277,24 @@ mod tests {
             conn.execute_batch("DROP INDEX idx_facts_seat_closed_seat_seq;")
                 .unwrap();
             assert!(!has_seat_closed_index(dir));
-            assert!(open_readonly(dir).read_seat_closed_for_seats(&[]).is_ok());
-            assert!(!has_seat_closed_index(dir));
         }
+        let unmigrated_small = measure_prod_seat_closed(&open_ro_store(&small_dir), &small_seats);
+        let unmigrated_large = measure_prod_seat_closed(&open_ro_store(&large_dir), &large_seats);
+        assert_eq!(
+            (unmigrated_small.1, unmigrated_large.1),
+            (0, 0),
+            "unmigrated read-only seat-closed fallback must use idx_facts_kind_seq without fullscan"
+        );
+        assert!(!has_seat_closed_index(&small_dir) && !has_seat_closed_index(&large_dir));
         check_const(
-            measure_prod_seat_closed(&open_writable(&small_dir), &small_seats),
-            measure_prod_seat_closed(&open_writable(&large_dir), &large_seats),
+            measure_prod_seat_closed(&open_rw_store(&small_dir), &small_seats),
+            measure_prod_seat_closed(&open_rw_store(&large_dir), &large_seats),
             "upgraded-rw",
         );
         assert!(has_seat_closed_index(&small_dir) && has_seat_closed_index(&large_dir));
         check_const(
-            measure_prod_seat_closed(&open_readonly(&small_dir), &small_seats),
-            measure_prod_seat_closed(&open_readonly(&large_dir), &large_seats),
+            measure_prod_seat_closed(&open_ro_store(&small_dir), &small_seats),
+            measure_prod_seat_closed(&open_ro_store(&large_dir), &large_seats),
             "upgraded-ro",
         );
     }
@@ -431,6 +438,7 @@ mod tests {
             "SELECT rowid, kind FROM facts WHERE case_id = :c ORDER BY rowid",
             "SELECT rowid AS rowid, kind FROM facts WHERE case_id = :c ORDER BY rowid",
             "SELECT * FROM facts WHERE case_id = :c AND rowid > 0",
+            "SELECT * FROM facts WHERE case_id = :c UNION ALL SELECT 0, 'b', 'i', 0, 'sentinel', 'x', 'v', 's', NULL, 'm', '{}'",
             "SELECT rowid AS rid, * FROM facts WHERE case_id = :c",
             "SELECT _rowid_ AS a, oid AS b, rowid AS c, seq FROM facts WHERE case_id = :c",
             "SELECT f.rowid, c.rowid FROM facts f JOIN cases c ON c.id = f.case_id WHERE f.case_id = :c",

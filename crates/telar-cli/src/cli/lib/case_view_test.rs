@@ -1,15 +1,22 @@
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
+use telar_core::world::TimestampMs;
 
 #[derive(Default, Clone)]
 struct CaseCounters {
     trail_opens: u64,
     case_rows: usize,
+    status_sql_stmts: u64,
     facts_replayed: u64,
     section_stats: Vec<(i64, i64)>,
 }
 
 thread_local! {
     static COUNTERS: RefCell<CaseCounters> = RefCell::new(CaseCounters::default());
+    static FIXED_NOW: Cell<Option<TimestampMs>> = const { Cell::new(None) };
+}
+
+pub(super) fn fixed_now() -> Option<TimestampMs> {
+    FIXED_NOW.with(Cell::get)
 }
 
 pub(super) fn note_trail_open() {
@@ -19,11 +26,24 @@ pub(super) fn note_trail_open() {
     });
 }
 
-pub(super) fn note_case_rows(rows: usize, replayed: u64) {
+pub(super) fn note_engine_replayed(replayed: u64) {
+    COUNTERS.with(|c| {
+        let mut s = c.borrow_mut();
+        s.facts_replayed = s.facts_replayed.saturating_add(replayed);
+    });
+}
+
+pub(super) fn note_case_rows(rows: usize) {
     COUNTERS.with(|c| {
         let mut s = c.borrow_mut();
         s.case_rows = s.case_rows.saturating_add(rows);
-        s.facts_replayed = s.facts_replayed.saturating_add(replayed);
+    });
+}
+
+pub(super) fn note_status_sql(stmts: u64) {
+    COUNTERS.with(|c| {
+        let mut s = c.borrow_mut();
+        s.status_sql_stmts = s.status_sql_stmts.saturating_add(stmts);
     });
 }
 
@@ -40,7 +60,9 @@ pub(super) fn note_section_delta(before: (i64, i64), after: (i64, i64)) {
 mod tests {
     use super::super::Streams;
     use super::super::args::Format;
+    use super::super::ask::open_inbox_from_trail;
     use super::super::case_view::{CaseCmd, CaseMode, PagerMode, cmd_case};
+    use super::super::cases_view::{CasesCmd, cmd_cases};
     use super::super::config_update::cmd_update;
     use super::super::draft::{TrailMode, open_trail_from};
     use super::super::home::{CliEnv, ENGINE_CHECKPOINT, InstallationHome, Terminal};
@@ -48,16 +70,27 @@ mod tests {
     use super::super::plugins::InstallationSource;
     use super::super::query::{SectionTarget, evaluate_sections};
     use super::super::release::CachePolicy;
+    use super::super::status_view::{CheckMode, StatusCmd, StatusScope, cmd_status};
     use super::super::watch::WatchMode;
-    use super::{COUNTERS, CaseCounters};
+    use super::{COUNTERS, CaseCounters, FIXED_NOW};
+    use rusqlite::Connection;
     use serde_json::{Value, json};
+    use std::collections::BTreeMap;
     use std::fs;
     use std::path::Path;
-    use telar_core::protocol::{CaseId, DataMap, ProtocolName};
-    use telar_core::seat::{Principal, SeatId};
-    use telar_core::world::TimestampMs;
+    use telar_core::case::DebtSubject;
+    use telar_core::protocol::{
+        CaseId, DataMap, NamespacedName, NonEmptyString, ProtocolName, RoleName, sha256_hex,
+    };
+    use telar_core::seat::{Principal, SeatId, SeatKey};
+    use telar_core::trail::{
+        ExtensionObservation, ExtensionPoint, InputDigest, StepIndex, WaitTarget, Work, WorkOutcome,
+    };
+    use telar_core::world::{Clock, TimestampMs};
     use telar_powers::process::ExitCode;
     use telar_scratch::scratch;
+    use telar_view::build::{CasesFilter, ListLayout, PhaseFilter, StoryMode};
+    use telar_view::layout::Toggle;
 
     fn test_env(root: &Path, seat: Option<&str>) -> CliEnv {
         CliEnv {
@@ -89,7 +122,8 @@ mod tests {
                         "sections": [
                             {"view": "sec-rm", "args": {"c": "$case"}},
                             {"view": "sec-facts", "args": {"c": "$case"}},
-                            {"view": "sec-rowid", "args": {"c": "$case"}}
+                            {"view": "sec-rowid", "args": {"c": "$case"}},
+                            {"view": "sec-union", "args": {"c": "$case"}}
                         ]
                     },
                     "steps": [{"name": "finish", "from": "open", "to": "done",
@@ -110,6 +144,7 @@ const views = [
   defineView({{ name: "sec-rm", summary: "Read model section", args: {{ c: {{ schema: nonEmpty }} }}, sql: "SELECT :c AS id, COUNT(*) AS total FROM cases", row: any, columns: {{ id: "id", total: "count" }}, show: ["id", "total"] }}),
   defineView({{ name: "sec-facts", summary: "Facts section", args: {{ c: {{ schema: nonEmpty }} }}, sql: "SELECT seq, kind FROM facts WHERE case_id = :c ORDER BY seq ASC", row: any, columns: {{ seq: "id", kind: "text" }}, show: ["seq", "kind"] }}),
   defineView({{ name: "sec-rowid", summary: "Rowid section", args: {{ c: {{ schema: nonEmpty }} }}, sql: "SELECT rowid, kind FROM facts WHERE case_id = :c ORDER BY rowid ASC", row: any, columns: {{ seq: "id", kind: "text" }}, show: ["seq", "kind"] }}),
+  defineView({{ name: "sec-union", summary: "Compound star section", args: {{ c: {{ schema: nonEmpty }} }}, sql: "SELECT * FROM facts WHERE case_id = :c UNION ALL SELECT 0, 'b', 'i', 0, 'sentinel', 'x', 'v', 's', NULL, 'm', '{{}}'", row: any, columns: {{ seq: "id", batch_id: "id", id: "id", at_ms: "count", kind: "text", case_id: "id", spec_version: "text", source: "text", ref: "text", method: "text", payload: "text" }}, show: ["seq", "kind"] }}),
 ];
 export const demo = defineInstallation({{ name: "sec-open", spec: () => ({spec}), views }});
 export {{ demo as "sec-open" }};
@@ -213,7 +248,15 @@ export const call = demo.call;
         assert_eq!((small_c.case_rows, large_c.case_rows), (1, 1));
         assert_eq!(
             (small_c.section_stats.len(), large_c.section_stats.len()),
-            (3, 3)
+            (4, 4)
+        );
+        assert_eq!(
+            small_doc["sections"][3]["rows"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(
+            small_doc["sections"][3]["rows"][1]["kind"],
+            json!("sentinel")
         );
 
         for idx in [1, 2] {
@@ -296,9 +339,605 @@ export const call = demo.call;
         )
         .unwrap();
         let case_docs = docs.remove(&cid).unwrap();
-        assert_eq!(case_docs.len(), 3);
+        assert_eq!(case_docs.len(), 4);
         assert_eq!(case_docs[0].rows[0]["total"], json!(10));
         assert_eq!(case_docs[1].rows[0]["kind"], json!("case-opened"));
         assert_eq!(case_docs[2].rows[0]["seq"], case_docs[1].rows[0]["seq"]);
+        assert_eq!(case_docs[3].rows[1]["kind"], json!("sentinel"));
+    }
+
+    fn run_counted_cases(
+        root: &Path,
+        seat: Option<&str>,
+        cmd: &CasesCmd,
+    ) -> (String, CaseCounters) {
+        COUNTERS.with(|c| *c.borrow_mut() = CaseCounters::default());
+        let env = test_env(root, seat);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut streams = Streams {
+            out: &mut out,
+            err: &mut err,
+            format: cmd.format,
+        };
+        let code = cmd_cases(cmd, &env, &mut streams).unwrap();
+        assert_eq!(
+            code,
+            ExitCode::SUCCESS,
+            "stderr: {}",
+            String::from_utf8_lossy(&err)
+        );
+        let counters = COUNTERS.with(|c| c.borrow().clone());
+        (String::from_utf8(out).unwrap(), counters)
+    }
+
+    fn run_counted_status(
+        root: &Path,
+        seat: Option<&str>,
+        cmd: &StatusCmd,
+    ) -> (String, CaseCounters) {
+        COUNTERS.with(|c| *c.borrow_mut() = CaseCounters::default());
+        let env = test_env(root, seat);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut streams = Streams {
+            out: &mut out,
+            err: &mut err,
+            format: cmd.format,
+        };
+        let code = cmd_status(cmd, &env, &mut streams).unwrap();
+        assert_eq!(
+            code,
+            ExitCode::SUCCESS,
+            "stderr: {}",
+            String::from_utf8_lossy(&err)
+        );
+        let counters = COUNTERS.with(|c| c.borrow().clone());
+        (String::from_utf8(out).unwrap(), counters)
+    }
+
+    fn base_cases_cmd(phase: PhaseFilter, format: Format, waiting_on: Option<&str>) -> CasesCmd {
+        CasesCmd {
+            filter: CasesFilter {
+                phase,
+                since: None,
+                protocol: None,
+                state: None,
+                waiting_on: waiting_on.map(str::to_owned),
+                under: None,
+                stuck: Toggle::Off,
+                limit: None,
+                layout: ListLayout::Tree,
+                match_words: Vec::new(),
+                fields: Vec::new(),
+            },
+            since_raw: None,
+            fields: Vec::new(),
+            wide: Toggle::Off,
+            watch: WatchMode::Once,
+            format,
+        }
+    }
+
+    fn seed_closed_and_ask(home: &InstallationHome) {
+        let mut opened =
+            open_trail_from(home, TrailMode::ReadWrite, InstallationSource::None).unwrap();
+        let lead = SeatId::new("s-000001").unwrap();
+        let c1 = CaseId::new("c-000001").unwrap();
+        let adm = opened
+            .engine
+            .admit_answer(&c1, &lead, DebtSubject::State, &DataMap::new())
+            .unwrap();
+        drop(opened.engine.submit_answer(&lead, adm).unwrap());
+        let name = NamespacedName::new("telar.ask").unwrap();
+        let record_val = json!({
+            "seat": "s-000001",
+            "role": "lead",
+            "cases": ["c-000002"],
+            "question": "Need confirmation?",
+            "askedAtMs": 1_796_947_200_000_i64,
+        });
+        let digest = InputDigest::from_call(&record_val, None).unwrap();
+        let obs = ExtensionObservation::new(
+            StepIndex::new(0).unwrap(),
+            ExtensionPoint::Input(name.clone()),
+            digest,
+            BTreeMap::from([(name, record_val)]),
+        )
+        .unwrap();
+        drop(
+            opened
+                .engine
+                .record_extension_observation(obs, Some(String::from("s-000001")))
+                .unwrap(),
+        );
+        opened.commit().unwrap();
+    }
+
+    fn with_fixed_now<R>(at: TimestampMs, f: impl FnOnce() -> R) -> R {
+        struct Guard(Option<TimestampMs>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                FIXED_NOW.with(|c| c.set(self.0));
+            }
+        }
+        let prev = FIXED_NOW.with(|c| c.replace(Some(at)));
+        let _guard = Guard(prev);
+        f()
+    }
+
+    fn status_specs() -> [StatusCmd; 2] {
+        [
+            StatusCmd {
+                scope: StatusScope::Single,
+                since_raw: Some(String::from("24h")),
+                check: CheckMode::Normal,
+                watch: WatchMode::Once,
+                format: Format::Json,
+            },
+            StatusCmd {
+                scope: StatusScope::Single,
+                since_raw: Some(String::from("24h")),
+                check: CheckMode::Normal,
+                watch: WatchMode::Once,
+                format: Format::Text,
+            },
+        ]
+    }
+
+    fn assert_delta_replay(root: &Path, home: &InstallationHome, saved_ckpt: &[u8]) {
+        let ckpt = home.state_dir.join(ENGINE_CHECKPOINT);
+        fs::write(&ckpt, saved_ckpt).unwrap();
+        let mut rw = open_trail_from(home, TrailMode::ReadWrite, InstallationSource::None).unwrap();
+        rw.engine
+            .open_case(&ProtocolName::new("work").unwrap(), DataMap::new())
+            .unwrap();
+        rw.engine.store().handle().commit_write().unwrap();
+        drop(rw);
+        fs::write(&ckpt, saved_ckpt).unwrap();
+
+        let (delta_out, delta_c) = run_counted_cases(
+            root,
+            None,
+            &base_cases_cmd(PhaseFilter::Open, Format::Json, None),
+        );
+        assert_eq!((delta_c.trail_opens, delta_c.facts_replayed), (1, 1));
+        assert!(delta_out.contains("c-000061"));
+    }
+
+    type CasesSpec = (Option<&'static str>, CasesCmd);
+
+    fn cases_parity_specs() -> [CasesSpec; 4] {
+        [
+            (None, base_cases_cmd(PhaseFilter::Open, Format::Json, None)),
+            (None, base_cases_cmd(PhaseFilter::All, Format::Text, None)),
+            (
+                None,
+                base_cases_cmd(PhaseFilter::Closed, Format::Json, None),
+            ),
+            (
+                Some("sec-open/s-000001"),
+                base_cases_cmd(PhaseFilter::Open, Format::Json, Some("me")),
+            ),
+        ]
+    }
+
+    #[test]
+    fn cases_and_status_warm_zero_replay_delta_and_parity_with_cold_replay() {
+        let (root, home) = setup_section_home("cli-f1c2-parity", 60);
+        seed_closed_and_ask(&home);
+        let ckpt = home.state_dir.join(ENGINE_CHECKPOINT);
+        let saved_ckpt = fs::read(&ckpt).unwrap();
+        let render_at = TimestampMs::new(1_800_000_061_500);
+        let cases_specs = cases_parity_specs();
+        let warm_cases: Vec<String> = with_fixed_now(render_at, || {
+            cases_specs
+                .iter()
+                .map(|(seat, cmd)| {
+                    let (out, c) = run_counted_cases(&root, *seat, cmd);
+                    assert_eq!((c.trail_opens, c.facts_replayed), (1, 0));
+                    out
+                })
+                .collect()
+        });
+        let statuses = status_specs();
+        let warm_status: Vec<String> = with_fixed_now(render_at, || {
+            statuses
+                .iter()
+                .map(|cmd| {
+                    let (out, c) = run_counted_status(&root, None, cmd);
+                    assert_eq!((c.trail_opens, c.facts_replayed), (1, 0));
+                    assert!(cmd.format != Format::Json || out.contains("Need confirmation?"));
+                    out
+                })
+                .collect()
+        });
+        fs::remove_file(&ckpt).unwrap();
+        with_fixed_now(render_at, || {
+            for ((seat, cmd), expected) in cases_specs.iter().zip(&warm_cases) {
+                let (cold_out, c) = run_counted_cases(&root, *seat, cmd);
+                assert_eq!(c.trail_opens, 1);
+                assert!(c.facts_replayed >= 60);
+                assert_eq!(&cold_out, expected);
+            }
+            for (cmd, expected) in statuses.iter().zip(&warm_status) {
+                let (cold_out, c) = run_counted_status(&root, None, cmd);
+                assert_eq!(c.trail_opens, 1);
+                assert!(c.facts_replayed >= 60);
+                assert_eq!(&cold_out, expected);
+            }
+        });
+        assert_delta_replay(&root, &home, &saved_ckpt);
+    }
+
+    fn seed_since_cases(home: &InstallationHome) -> (CaseId, CaseId, TimestampMs) {
+        let mut rw = open_trail_from(home, TrailMode::ReadWrite, InstallationSource::None).unwrap();
+        let now_ms = rw.engine.clock().now_utc_ms().as_i64();
+        rw.engine
+            .clock_mut()
+            .set(TimestampMs::new(now_ms.saturating_sub(48 * 3_600_000)));
+        let c_old = rw
+            .engine
+            .open_case(&ProtocolName::new("work").unwrap(), DataMap::new())
+            .unwrap()
+            .case_id;
+        rw.engine
+            .clock_mut()
+            .set(TimestampMs::new(now_ms.saturating_sub(60_000)));
+        let c_new = rw
+            .engine
+            .open_case(&ProtocolName::new("work").unwrap(), DataMap::new())
+            .unwrap()
+            .case_id;
+        let lead = SeatId::new("s-000001").unwrap();
+        rw.engine
+            .record_wait(
+                &c_old,
+                &lead,
+                vec![WaitTarget::Case {
+                    case_id: c_new.clone(),
+                }],
+                None,
+            )
+            .unwrap();
+        rw.commit().unwrap();
+        (c_old, c_new, TimestampMs::new(now_ms))
+    }
+
+    #[test]
+    fn cases_since_uses_latest_lifecycle_event_ignoring_post_step_activity() {
+        let (root, home) = setup_section_home("cli-f1c2-since-lifecycle", 1);
+        let (c_old, c_new, fixed) = seed_since_cases(&home);
+        let mut cmd = base_cases_cmd(PhaseFilter::Open, Format::Json, None);
+        cmd.since_raw = Some(String::from("24h"));
+        let (warm_out, warm_c) = with_fixed_now(fixed, || run_counted_cases(&root, None, &cmd));
+        assert_eq!((warm_c.trail_opens, warm_c.facts_replayed), (1, 0));
+        let warm_json: Value = serde_json::from_str(&warm_out).unwrap();
+        let rows = warm_json["rows"].as_array().unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r["case"].as_str() == Some(c_new.as_str()))
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r["case"].as_str() == Some(c_old.as_str()))
+        );
+        fs::remove_file(home.state_dir.join(ENGINE_CHECKPOINT)).unwrap();
+        let (cold_out, cold_c) = with_fixed_now(fixed, || run_counted_cases(&root, None, &cmd));
+        assert_eq!(cold_c.trail_opens, 1);
+        assert!(cold_c.facts_replayed > 0);
+        assert_eq!(cold_out, warm_out);
+    }
+
+    #[test]
+    fn orphaned_nonempty_wal_without_shm_stays_readonly_and_reads_new_case() {
+        let (root, home) = setup_section_home("cli-f1c2-orphan-wal", 5);
+        let mut rw =
+            open_trail_from(&home, TrailMode::ReadWrite, InstallationSource::None).unwrap();
+        rw.engine
+            .store()
+            .handle()
+            .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        let opened = rw
+            .engine
+            .open_case(&ProtocolName::new("work").unwrap(), DataMap::new())
+            .unwrap();
+        rw.commit().unwrap();
+        let trail_path = home.share_dir.join("trail.sqlite");
+        let wal_path = home.share_dir.join("trail.sqlite-wal");
+        let (db_bytes, wal_bytes) = (fs::read(&trail_path).unwrap(), fs::read(&wal_path).unwrap());
+        assert_ne!(wal_bytes.len(), 0);
+        drop(rw);
+        fs::write(&trail_path, &db_bytes).unwrap();
+        fs::write(&wal_path, &wal_bytes).unwrap();
+        let shm = home.share_dir.join("trail.sqlite-shm");
+        if shm.exists() {
+            fs::remove_file(&shm).unwrap();
+        }
+        let inspected =
+            open_trail_from(&home, TrailMode::Inspect, InstallationSource::None).unwrap();
+        let db_paths: Vec<String> = inspected
+            .engine
+            .store()
+            .handle()
+            .query_rows("PRAGMA database_list", &[], |row| row.get(2))
+            .unwrap();
+        assert_eq!(db_paths, vec![String::new()]);
+        assert!(inspected.engine.snapshot(&opened.case_id).is_some());
+        drop(inspected);
+        let (cases_out, c) = run_counted_cases(
+            &root,
+            None,
+            &base_cases_cmd(PhaseFilter::Open, Format::Json, None),
+        );
+        assert_eq!((c.trail_opens, c.facts_replayed), (1, 0));
+        assert!(cases_out.contains(opened.case_id.as_str()));
+        assert!(!shm.exists());
+        assert_eq!(fs::read(&trail_path).unwrap(), db_bytes);
+        assert_eq!(fs::read(&wal_path).unwrap(), wal_bytes);
+    }
+
+    #[test]
+    fn live_nonempty_wal_inspect_stays_on_disk_and_reads_new_case() {
+        let (root, home) = setup_section_home("cli-f1c2-live-wal", 20);
+        let mut rw =
+            open_trail_from(&home, TrailMode::ReadWrite, InstallationSource::None).unwrap();
+        rw.engine
+            .store()
+            .handle()
+            .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        let opened = rw
+            .engine
+            .open_case(&ProtocolName::new("work").unwrap(), DataMap::new())
+            .unwrap();
+        rw.commit().unwrap();
+        assert!(home.share_dir.join("trail.sqlite-shm").exists());
+        assert!(
+            fs::metadata(home.share_dir.join("trail.sqlite-wal"))
+                .unwrap()
+                .len()
+                > 0
+        );
+
+        let inspected =
+            open_trail_from(&home, TrailMode::Inspect, InstallationSource::None).unwrap();
+        let db_paths: Vec<String> = inspected
+            .engine
+            .store()
+            .handle()
+            .query_rows("PRAGMA database_list", &[], |row| row.get(2))
+            .unwrap();
+        let expected = home.share_dir.join("trail.sqlite").canonicalize().unwrap();
+        assert_eq!(db_paths, vec![expected.to_string_lossy().into_owned()]);
+        assert!(inspected.engine.snapshot(&opened.case_id).is_some());
+        drop(inspected);
+
+        let (cases_out, c) = run_counted_cases(
+            &root,
+            None,
+            &base_cases_cmd(PhaseFilter::Open, Format::Json, None),
+        );
+        assert_eq!((c.trail_opens, c.facts_replayed), (1, 0));
+        assert!(cases_out.contains(opened.case_id.as_str()));
+        drop(rw);
+    }
+
+    #[test]
+    fn unmigrated_trail_story_stays_readonly_and_rw_restores_seat_closed_index() {
+        let (root, home) = setup_section_home("cli-f1c2-unmigrated-idx", 5);
+        let mut rw =
+            open_trail_from(&home, TrailMode::ReadWrite, InstallationSource::None).unwrap();
+        let sid = SeatId::new("s-000001").unwrap();
+        rw.engine.close_seat(&sid).unwrap();
+        rw.commit().unwrap();
+        drop(rw);
+
+        let trail = home.share_dir.join("trail.sqlite");
+        let conn = Connection::open(&trail).unwrap();
+        conn.execute_batch("DROP INDEX idx_facts_seat_closed_seat_seq;")
+            .unwrap();
+        let has_index = |path: &Path| -> bool {
+            let db = Connection::open(path).unwrap();
+            let n: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_facts_seat_closed_seat_seq'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            n == 1
+        };
+        assert!(!has_index(&trail));
+
+        let env = test_env(&root, None);
+        let cmd = CaseCmd {
+            query: vec![String::from("c-000001")],
+            mode: CaseMode::Story(StoryMode::Folded),
+            fields: Vec::new(),
+            pager: PagerMode::Never,
+            watch: WatchMode::Once,
+            format: Format::Json,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut streams = Streams {
+            out: &mut out,
+            err: &mut err,
+            format: Format::Json,
+        };
+        assert_eq!(
+            cmd_case(&cmd, &env, &mut streams).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(!has_index(&trail));
+
+        let rw2 = open_trail_from(&home, TrailMode::ReadWrite, InstallationSource::None).unwrap();
+        rw2.commit().unwrap();
+        drop(rw2);
+        assert!(has_index(&trail));
+    }
+
+    fn make_work(id: &str, outcome: Option<WorkOutcome>) -> Work {
+        Work {
+            id: NonEmptyString::new(id).unwrap(),
+            started_at: NonEmptyString::new("2026-12-12T00:00:00Z").unwrap(),
+            ended_at: NonEmptyString::new("2026-12-12T00:00:01Z").unwrap(),
+            evidence: None,
+            cases: Vec::new(),
+            outcome,
+            profile: None,
+            session: None,
+        }
+    }
+
+    fn push_ask_fact(
+        opened: &mut super::super::draft::OpenedTrail,
+        step: u64,
+        seat: &SeatId,
+        question: &str,
+        at: i64,
+    ) {
+        let name = NamespacedName::new("telar.ask").unwrap();
+        let val = json!({
+            "seat": seat.as_str(),
+            "role": "lead",
+            "cases": ["c-000001"],
+            "question": question,
+            "askedAtMs": at,
+        });
+        let obs = ExtensionObservation::new(
+            StepIndex::new(step).unwrap(),
+            ExtensionPoint::Input(name.clone()),
+            InputDigest::from_call(&val, None).unwrap(),
+            BTreeMap::from([(name, val)]),
+        )
+        .unwrap();
+        opened
+            .engine
+            .record_extension_observation(obs, Some(seat.as_str().to_owned()))
+            .unwrap();
+    }
+
+    fn seed_cleared_and_open_asks(home: &InstallationHome, cleared_seats: usize) {
+        let mut rw = open_trail_from(home, TrailMode::ReadWrite, InstallationSource::None).unwrap();
+        let role = RoleName::new("lead").unwrap();
+        let key = SeatKey::Case {
+            case_id: CaseId::new("c-000001").unwrap(),
+        };
+        let mut step = 0_u64;
+        for idx in 0..cleared_seats {
+            let sid = rw
+                .engine
+                .bind_seat(role.clone(), key.clone())
+                .unwrap()
+                .seat_id;
+            push_ask_fact(&mut rw, step, &sid, &format!("cleared-{idx}"), 1_000);
+            step = step.saturating_add(1);
+            rw.engine
+                .record_work(
+                    &sid,
+                    make_work(&format!("w-clr-{idx}"), Some(WorkOutcome::Done)),
+                )
+                .unwrap();
+        }
+        let open_sid = rw
+            .engine
+            .bind_seat(role.clone(), key.clone())
+            .unwrap()
+            .seat_id;
+        push_ask_fact(&mut rw, step, &open_sid, "open-survives-asked", 2_000);
+        step = step.saturating_add(1);
+        rw.engine
+            .record_work(&open_sid, make_work("w-asked", Some(WorkOutcome::Asked)))
+            .unwrap();
+        let closed_sid = rw.engine.bind_seat(role, key).unwrap().seat_id;
+        push_ask_fact(&mut rw, step, &closed_sid, "closed-seat-ask", 3_000);
+        rw.engine.close_seat(&closed_sid).unwrap();
+        rw.commit().unwrap();
+    }
+
+    fn strip_open_asks_from_checkpoint(ckpt_path: &Path) {
+        let mut doc: Value = serde_json::from_str(&fs::read_to_string(ckpt_path).unwrap()).unwrap();
+        doc["body"]["table"]
+            .as_object_mut()
+            .unwrap()
+            .remove("open_asks");
+        let canonical = serde_json::to_string(&doc["body"]).unwrap();
+        doc["body_digest"] = Value::String(sha256_hex(&canonical));
+        fs::write(ckpt_path, serde_json::to_string(&doc).unwrap()).unwrap();
+    }
+
+    fn assert_upgraded_trail_inbox(
+        root: &Path,
+        home: &InstallationHome,
+        cmd: &StatusCmd,
+        warm_stmts: u64,
+    ) {
+        let ckpt = home.state_dir.join(ENGINE_CHECKPOINT);
+        strip_open_asks_from_checkpoint(&ckpt);
+        let trail = home.share_dir.join("trail.sqlite");
+        Connection::open(&trail)
+            .unwrap()
+            .execute_batch("DROP INDEX idx_facts_seat_closed_seat_seq;")
+            .unwrap();
+        let (trail_before, ckpt_before) = (fs::read(&trail).unwrap(), fs::read(&ckpt).unwrap());
+
+        let (upg_out, upg_c) = run_counted_status(root, None, cmd);
+        assert_eq!(upg_c.trail_opens, 1);
+        assert!(upg_c.facts_replayed > 25);
+        let upg_doc: Value = serde_json::from_str(&upg_out).unwrap();
+        let upg_inbox = upg_doc["instances"][0]["inbox"].as_array().unwrap();
+        assert_eq!(upg_inbox.len(), 1);
+        assert_eq!(
+            upg_inbox[0]["question"].as_str(),
+            Some("open-survives-asked")
+        );
+        assert_eq!(fs::read(&trail).unwrap(), trail_before);
+        assert_eq!(fs::read(&ckpt).unwrap(), ckpt_before);
+
+        let rw = open_trail_from(home, TrailMode::ReadWrite, InstallationSource::None).unwrap();
+        rw.commit().unwrap();
+        drop(rw);
+        let (after_rw_out, after_rw_c) = run_counted_status(root, None, cmd);
+        assert_eq!(
+            (
+                after_rw_c.trail_opens,
+                after_rw_c.facts_replayed,
+                after_rw_c.status_sql_stmts
+            ),
+            (1, 0, warm_stmts)
+        );
+        assert!(after_rw_out.contains("open-survives-asked"));
+    }
+
+    #[test]
+    fn warm_status_inbox_issues_zero_sql_probes_for_many_cleared_seats_and_handles_upgraded_trail()
+    {
+        let (small_root, small_home) = setup_section_home("cli-f1c2-inbox-small", 2);
+        let (large_root, large_home) = setup_section_home("cli-f1c2-inbox-large", 2);
+        seed_cleared_and_open_asks(&small_home, 2);
+        seed_cleared_and_open_asks(&large_home, 25);
+
+        let cmd = &status_specs()[0];
+        let (small_out, small_c) = run_counted_status(&small_root, None, cmd);
+        let (large_out, large_c) = run_counted_status(&large_root, None, cmd);
+        assert_eq!((small_c.trail_opens, small_c.facts_replayed), (1, 0));
+        assert_eq!((large_c.trail_opens, large_c.facts_replayed), (1, 0));
+        assert_eq!(large_c.status_sql_stmts, small_c.status_sql_stmts);
+        let large_doc: Value = serde_json::from_str(&large_out).unwrap();
+        let inbox = large_doc["instances"][0]["inbox"].as_array().unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0]["question"].as_str(), Some("open-survives-asked"));
+        assert!(!small_out.contains("cleared-0") && !large_out.contains("closed-seat-ask"));
+
+        let inspected =
+            open_trail_from(&large_home, TrailMode::Inspect, InstallationSource::None).unwrap();
+        let before = inspected.engine.store().handle().query_count();
+        let asks = open_inbox_from_trail(&inspected.engine);
+        assert_eq!(inspected.engine.store().handle().query_count(), before);
+        assert_eq!(asks.len(), 1);
+        drop(inspected);
+
+        assert_upgraded_trail_inbox(&large_root, &large_home, cmd, small_c.status_sql_stmts);
     }
 }

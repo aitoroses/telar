@@ -32,6 +32,9 @@ pub(super) fn open_guarded_ro_snapshot_connection(target: &Path) -> Result<Conne
         }
         return open_guarded_ro_connection(target);
     }
+    if sidecar_path(target, "-shm").exists() {
+        return open_guarded_ro_connection(target);
+    }
     let mut last = None;
     for _ in 0..3 {
         let before = read_optional(&wal_path)?;
@@ -48,9 +51,6 @@ pub(super) fn open_guarded_ro_snapshot_connection(target: &Path) -> Result<Conne
             return deserialize_snapshot(db);
         }
         last = Some((db, wal));
-    }
-    if sidecar_path(target, "-shm").exists() {
-        return open_guarded_ro_connection(target);
     }
     let (mut db, wal) = last.unwrap_or_default();
     apply_wal_frames(&mut db, &wal);

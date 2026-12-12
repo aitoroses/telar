@@ -16,7 +16,7 @@ use telar_core::protocol::{ExactJson, JsonInteger, NamespacedName};
 use telar_core::seat::SeatId;
 use telar_core::trail::{
     ExtensionObservation, ExtensionPoint, Fact, InputDigest, Seq, StepIndex, StoredEntry,
-    TrailStore, WorkOutcome,
+    TrailStore,
 };
 use telar_core::world::{Clock, ManualClock};
 use telar_powers::process::ExitCode;
@@ -245,32 +245,19 @@ pub(super) fn find_seat_ask_since(
 
 pub(super) fn open_inbox_from_trail(
     engine: &Engine<SqliteTrailStore, ManualClock>,
-) -> Result<Vec<TrailAsk>, String> {
-    let has_asks = engine.extension_observations().values().any(|obs| {
-        matches!(
-            obs.point(),
-            ExtensionPoint::Input(name) if name.as_str() == ASK_EXTENSION_NAME
-        )
-    });
-    if !has_asks {
-        return Ok(Vec::new());
-    }
-    let stored = engine
-        .store()
-        .read_all()
-        .map_err(|e| format!("TRAIL_ERROR: {e}"))?;
-    let mut by_seat: BTreeMap<String, Vec<TrailAsk>> = BTreeMap::new();
-    for entry in stored {
-        fold_inbox_entry(entry, &mut by_seat);
-    }
+) -> Vec<TrailAsk> {
     let mut out = Vec::new();
-    for (seat, items) in by_seat {
-        let active = SeatId::new(&seat)
+    for (seat, items) in engine.open_asks() {
+        let active = SeatId::new(seat)
             .ok()
             .and_then(|sid| engine.seats().get(&sid))
             .is_some_and(|rec| rec.as_active().is_some());
         if active {
-            out.extend(items);
+            let obs = engine.extension_observations();
+            for (id, at, idx) in items {
+                let o = StepIndex::new(*idx).and_then(|s| obs.get(&s));
+                out.extend(o.and_then(|o| parse_ask_obs(id.clone(), *at, o)));
+            }
         }
     }
     out.sort_by(|a, b| {
@@ -278,29 +265,7 @@ pub(super) fn open_inbox_from_trail(
             .cmp(&b.asked_at_ms)
             .then_with(|| a.id.cmp(&b.id))
     });
-    Ok(out)
-}
-
-fn fold_inbox_entry(stored: StoredEntry, by_seat: &mut BTreeMap<String, Vec<TrailAsk>>) {
-    if stored.kind == "extension-observed" {
-        if let Some(ask) = parse_ask_entry(stored) {
-            by_seat.entry(ask.seat.clone()).or_default().push(ask);
-        }
-        return;
-    }
-    if stored.kind != "work-recorded" && stored.kind != "seat-closed" {
-        return;
-    }
-    let Ok(entry) = stored.check() else {
-        return;
-    };
-    if let Fact::WorkRecorded { seat_id, work } = entry.fact() {
-        if work.outcome != Some(WorkOutcome::Asked) {
-            by_seat.remove(seat_id.as_str());
-        }
-    } else if let Fact::SeatClosed { seat_id } = entry.fact() {
-        by_seat.remove(seat_id.as_str());
-    }
+    out
 }
 
 fn parse_ask_entry(stored: StoredEntry) -> Option<TrailAsk> {
@@ -313,6 +278,10 @@ fn parse_ask_entry(stored: StoredEntry) -> Option<TrailAsk> {
     let Fact::ExtensionObserved(obs) = entry.fact() else {
         return None;
     };
+    parse_ask_obs(id, at_ms, obs)
+}
+
+fn parse_ask_obs(id: String, at_ms: i64, obs: &ExtensionObservation) -> Option<TrailAsk> {
     let ExtensionPoint::Input(point_name) = obs.point() else {
         return None;
     };

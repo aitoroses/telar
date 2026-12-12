@@ -642,6 +642,7 @@ pub struct GrantedSqlite {
     reads: Reads,
     deny_main: Arc<AtomicBool>,
     last_stats: Cell<(i64, i64)>,
+    queries: Cell<u64>,
 }
 
 impl fmt::Debug for GrantedSqlite {
@@ -666,6 +667,7 @@ impl GrantedSqlite {
             reads,
             deny_main,
             last_stats,
+            queries: Cell::new(0),
         })
     }
     pub fn with_main_denied<R>(&self, f: impl FnOnce() -> R) -> R {
@@ -678,12 +680,17 @@ impl GrantedSqlite {
     pub const fn query_stats(&self) -> (i64, i64) {
         self.last_stats.get()
     }
+    #[must_use]
+    pub const fn query_count(&self) -> u64 {
+        self.queries.get()
+    }
     fn note_stats(&self, stmt: &Statement<'_>) {
         let (v, f) = self.last_stats.get();
         let dv = i64::from(stmt.get_status(StatementStatus::VmStep));
         let df = i64::from(stmt.get_status(StatementStatus::FullscanStep));
         self.last_stats
             .set((v.saturating_add(dv), f.saturating_add(df)));
+        self.queries.set(self.queries.get().saturating_add(1));
     }
 
     pub fn execute_batch(&self, sql: &str) -> Result<(), FilesError> {

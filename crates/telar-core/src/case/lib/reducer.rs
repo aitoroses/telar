@@ -28,7 +28,8 @@ use crate::seat::{
     seat_eligible_for_case,
 };
 use crate::trail::{
-    AnswerShape, BoundResolution, Fact, MessageOrigin, OpenOrigin, ReadingsScope, SourceEvent, Work,
+    AnswerShape, BoundResolution, Fact, MessageOrigin, OpenOrigin, ReadingsScope, SourceEvent,
+    Work, WorkOutcome,
 };
 use crate::world::{SendOrigin, TimestampMs};
 use core::iter::once;
@@ -511,6 +512,9 @@ fn apply_work_recorded(
     let span = [work.started_at.clone(), work.ended_at.clone()];
     let row = (seat_id.clone(), span, work.cases.clone(), usd);
     table.recorded_work.push(row);
+    if work.outcome != Some(WorkOutcome::Asked) {
+        table.open_asks.remove(seat_id.as_str());
+    }
     Ok(())
 }
 
@@ -528,6 +532,7 @@ fn apply_seat_closed(table: &mut CaseTable, seat_id: &SeatId) -> Result<(), Repl
         });
     }
     seat.close();
+    table.open_asks.remove(seat_id.as_str());
     Ok(())
 }
 

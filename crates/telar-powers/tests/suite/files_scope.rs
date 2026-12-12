@@ -382,6 +382,40 @@ mod tests {
     }
 
     #[test]
+    fn open_existing_sqlite_snapshot_reads_live_wal_directly_without_in_memory_copy() {
+        let dir = scratch("files-ro-live-wal-direct").unwrap();
+        let files = files_power_for(&dir);
+        let rw = files.open_sqlite("trail.sqlite").unwrap();
+        rw.execute_batch(
+            "CREATE TABLE items (n INTEGER);
+             INSERT INTO items VALUES (42);
+             PRAGMA wal_checkpoint(TRUNCATE);
+             PRAGMA wal_autocheckpoint = 0;
+             INSERT INTO items VALUES (99);",
+        )
+        .unwrap();
+        assert!(dir.join("trail.sqlite-shm").exists());
+        assert!(fs::metadata(dir.join("trail.sqlite-wal")).unwrap().len() > 0);
+
+        let ro = files.open_existing_sqlite_snapshot("trail.sqlite").unwrap();
+        let db_paths: Vec<String> = ro
+            .query_rows("PRAGMA database_list", &[], |row| row.get(2))
+            .unwrap();
+        let expected = dir.join("trail.sqlite").canonicalize().unwrap();
+        assert_eq!(
+            db_paths,
+            vec![expected.to_string_lossy().into_owned()],
+            "live WAL read should stay on-disk, not copy into an in-memory database"
+        );
+        let rows: Vec<i64> = ro
+            .query_rows("SELECT n FROM items ORDER BY n", &[], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, vec![42, 99]);
+        drop(ro);
+        drop(rw);
+    }
+
+    #[test]
     fn clock_power_reads_utc_epoch_ms_through_grant() {
         let grant = GrantIssuer::new(vec![PowerKind::Clock])
             .issue(PowerKind::Clock)

@@ -16,6 +16,6 @@ pub use self::lib::{
 };
 pub use self::lib::{
     ActiveProjectionHead, ActiveProjectionInputs, CHECKPOINT_FORMAT_VERSION, CaseGateContext,
-    CaseTiming, EngineCheckpoint, ProjectionHead, RecordedWork, SeatActs, SeatProjection,
+    CaseTiming, EngineCheckpoint, OpenAsk, ProjectionHead, RecordedWork, SeatActs, SeatProjection,
     WorldReducer,
 };
