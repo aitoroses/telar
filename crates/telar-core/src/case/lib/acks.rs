@@ -326,6 +326,15 @@ pub(super) fn open_batch(
     writer: &mut Stager<'_>,
     staged: &mut StagedBatch,
 ) -> Result<(), EngineError> {
+    if super::ordering::expire(&mut staged.table, staged.at) {
+        staged
+            .table
+            .batch_touched
+            .extend(super::needs::open_slot_waiters(
+                writer.artifacts,
+                &staged.table,
+            ));
+    }
     for miss in due_misses(writer.artifacts, &staged.table, staged.at) {
         writer.stage_with(staged, Provenance::engine("ack-missed"), miss)?;
         writer.drain_pending_effects(staged)?;

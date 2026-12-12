@@ -86,6 +86,14 @@ impl SeatProjection {
         }
         let last_at = entries.iter().map(Entry::at).max();
         for batch in entries.chunk_by(|a, b| a.batch_id() == b.batch_id()) {
+            if let Some(first) = batch.first()
+                && !matches!(
+                    first.fact(),
+                    Fact::SpecAdopted { .. } | Fact::RulesAdopted { .. }
+                )
+            {
+                super::ordering::expire(&mut red.table, first.at());
+            }
             let (mut plugins, mut memo) = (RecordedPlugins(&mut *evals), recorded_answers(batch)?);
             let mut eval = BatchEvaluator::new(&mut plugins, &mut memo);
             for e in batch {
@@ -488,7 +496,7 @@ fn apply_step(red: &mut WorldReducer, e: &Entry) -> Result<(), ReplayError> {
         .ok_or(ReplayError::InvalidSequence)?
         .as_u64()
         .saturating_sub(1);
-    super::ordering::apply_order(&mut red.table, case_id, st)?;
+    super::ordering::apply_order(&mut red.table, case_id, st, e.at())?;
     record_state_entry(&mut red.table, case_id, (&sp, proto, st, &mv), e.at())?;
     red.table.batch_answers.remove(case_id);
     Ok(())

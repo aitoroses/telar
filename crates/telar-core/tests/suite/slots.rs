@@ -229,6 +229,7 @@ mod tests {
         let mut spec = auto_slot_spec(Some(1));
         spec["protocols"]["work"]["orderBy"] = json!("title");
         spec["schemas"]["work-ans"]["variants"]["Order"] = json!({"kind":"struct","fields":{
+            "expiresAtMs":{"schema":{"kind":"number","integer":true},"optional":true},
             "before":{"schema":{"kind":"ref","schema":"str"},"optional":true},
             "target":{"schema":{"kind":"ref","schema":"str"}},
             "position":{"schema":{"kind":"ref","schema":"str"}},
@@ -242,6 +243,49 @@ mod tests {
                 "needs":[ans("worker","Order")],"then":[],"bound":{"max":10,"onLimit":"worker"}
             }));
         spec
+    }
+
+    #[test]
+    fn expiring_case_override_wakes_waiters_and_restores_group_order() {
+        for advance in [false, true] {
+            let mut eng = new_engine(admit(&ordered_spec()));
+            let worker = bind_worker(&mut eng);
+            let holder = open_work(&mut eng, "holder");
+            let first = open_work(&mut eng, "ordinary");
+            let group = open_work(&mut eng, "urgent");
+            for (target, expires) in [
+                ("group:urgent".to_owned(), None),
+                (format!("case:{}", first.as_str()), Some(1_200)),
+            ] {
+                let mut payload = data(&[
+                    ("_tag", json!("Order")),
+                    ("target", json!(target)),
+                    ("position", json!("first")),
+                    ("reason", json!("deadline")),
+                ]);
+                payload.extend(
+                    expires
+                        .into_iter()
+                        .flat_map(|at| data(&[("expiresAtMs", json!(at))])),
+                );
+                let admitted = eng
+                    .admit_answer(&holder, &worker, DebtSubject::State, &payload)
+                    .unwrap();
+                eng.submit_answer(&worker, admitted).unwrap();
+            }
+            assert_eq!(eng.next_deadline(), Some(TimestampMs::new(1_200)));
+            assert!(!eng.clock_due(TimestampMs::new(1_199)));
+            assert!(eng.clock_due(TimestampMs::new(1_200)));
+            eng.clock_mut().set(TimestampMs::new(1_200));
+            if advance {
+                eng.advance_clock().unwrap();
+            }
+            submit_tag(&mut eng, &holder, &worker, "Done");
+            assert_eq!(eng.next_deadline(), None);
+            assert_eq!(eng.snapshot(&group).unwrap().state().as_str(), "building");
+            assert_eq!(eng.snapshot(&first).unwrap().state().as_str(), "queued");
+            assert_replays(&eng);
+        }
     }
 
     #[test]

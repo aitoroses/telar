@@ -271,7 +271,7 @@ Creates a frozen forward reference `ProtocolRef<Name, S, F>` to a [protocol](../
 
 ### `step`
 
-Set `order` to the answer field containing a target (`case:<id>` or `group:<key>`). A direct answer need supplies that field, a nonempty `reason` and a `position` of `first`, `before` or `clear`. For `before`, supply a different ranked target in `before`. A case position overrides its group. Clearing it restores inheritance. Eligible ranked cases come first for slots and seat debts. A promotion never interrupts an occupant.
+Set `order` to the answer field containing a target (`case:<id>` or `group:<key>`). A direct answer need supplies that field, a nonempty `reason` and a `position` of `first`, `before` or `clear`. For `before`, supply a different ranked target in `before`. For `first` and `before`, the optional integer `expiresAtMs` sets a future UTC deadline in milliseconds since the Unix epoch. Omitting it makes the position last until replaced or cleared. A case position overrides its group. Clearing it restores inheritance. Eligible ranked cases come first for slots and seat debts. A promotion never interrupts an occupant.
 
 ```ts
 import { step, type Effect, type Guide, type Need, type Step, type StepBoundInput } from "telar/spec";

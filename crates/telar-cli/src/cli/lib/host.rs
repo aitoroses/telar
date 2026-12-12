@@ -596,14 +596,14 @@ fn advance_live_clock(
     let current = opened.engine.clock_mut().now_utc_ms();
     let next = TimestampMs::new(wall.as_i64().max(current.as_i64()));
     opened.engine.clock_mut().set(next);
-    if opened.engine.next_deadline().is_none_or(|due| due >= next) {
+    if !opened.engine.clock_due(next) {
         return Ok(());
     }
     opened.ensure_write(slice::from_ref(config.spec.cases()))?;
     let synced = opened.engine.clock_mut().now_utc_ms();
     let next = TimestampMs::new(next.as_i64().max(synced.as_i64()));
     opened.engine.clock_mut().set(next);
-    if opened.engine.next_deadline().is_some_and(|due| due < next) {
+    if opened.engine.clock_due(next) {
         drop(opened.engine.advance_clock().map_err(|e| engine_err(&e))?);
     }
     Ok(())
