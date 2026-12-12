@@ -88,3 +88,5 @@ The [Part 0 ACP adapter probe](../design/acp-adapter-probe.md) proved that the m
 2026-12-12, [ADR 0074](0074-surface-plugins-and-interactive-seats-amend-the-verb-set.md): adds the `SurfacePlugin` port and default `terminalSurface`, the optional `RuntimePlugin` `resumeCmd` and `since` hooks, trail-recorded held state with dead-holder recovery, the `cancelled` work outcome, and `telar attach <seat> [--now] [--surface <id>]` with automatic release on exit.
 
 2026-12-12, [ADR 0078](0078-a-host-pass-never-waits-on-a-running-turn.md): the configuration reloads on the next pass even with turns in flight, and only the seats whose own turn is in flight wait for its collection. This replaces §6's reload only on a pass with no turn in flight.
+
+2026-12-13, [ADR 0079](0079-telar-status-surface-prints-one-instance-inbox-through-a-surface-plugin.md): `telar status --surface <id>` is the first CLI caller of the surface port's `inbox`, on one instance's `telar.status/2` document.
