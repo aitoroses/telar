@@ -22,7 +22,7 @@ use telar_core::world::{
     TimestampMs,
 };
 use telar_powers::clock::ClockPower;
-use telar_powers::files::GrantedSqlite;
+use telar_powers::files::{GrantedSqlite, HeldLock};
 use telar_powers::process::ExitCode;
 use telar_scenario::plugin::{PluginHost, StdioSendGate};
 use telar_scenario::runner::RunEvaluators;
@@ -498,7 +498,9 @@ pub(super) fn cmd_answer<O: Write, E: Write>(
         Some(addr) => SeatId::new(&addr.seat).map_err(|e| format!("INVALID_SEAT: {e}")),
         None => resolve_manual_seat_for_answer(&home, &opened.engine, &args.target),
     };
-    let result = seat_id.and_then(|seat| execute_seat_answer(args, &seat, &mut opened));
+    let mut guard = None;
+    let result =
+        seat_id.and_then(|seat| execute_seat_answer(args, &seat, &mut opened, (&home, &mut guard)));
     close_plugins(&opened.plugins, streams.err)?;
     finish_seat_answer(args.mode, &opened, result, streams)
 }
@@ -544,6 +546,7 @@ fn execute_seat_answer(
     args: &SeatAnswerArgs,
     seat_id: &SeatId,
     opened: &mut OpenedTrail,
+    (home, guard): (&InstallationHome, &mut Option<HeldLock>),
 ) -> Result<AnswerOutcome, String> {
     let Some(path) = args.payload_file.as_deref() else {
         let (case_id, debt) = resolve_seat_answer_target(&opened.engine, seat_id, &args.target)
@@ -566,12 +569,15 @@ fn execute_seat_answer(
         raw_text,
         &payload,
     ) {
-        Ok((case_id, admitted)) => Ok(stage_seat_answer(
-            opened,
-            (&case_id, seat_id),
-            admitted,
-            args.mode,
-        )),
+        Ok((case_id, admitted)) => {
+            *guard = super::turn_review::guard(home, &opened.engine, &case_id, &payload)?;
+            Ok(stage_seat_answer(
+                opened,
+                (&case_id, seat_id),
+                admitted,
+                args.mode,
+            ))
+        }
         Err(SeatAnswerError::Shape { problems, guide }) => {
             Ok(AnswerOutcome::Shape((*problems, guide)))
         }

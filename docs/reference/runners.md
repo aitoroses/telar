@@ -486,3 +486,9 @@ Per-model USD-per-million-tokens pricing entry (`input`, `output`, optional `cac
 import type { AcpModelPrice, AcpRuntimeCfg } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<AcpRuntimeCfg, { readonly executable: string; readonly args?: readonly string[] | undefined; readonly env?: Readonly<Record<string, string>> | undefined; readonly model?: string | undefined; readonly pricing?: Readonly<Record<string, AcpModelPrice>> | undefined; readonly transcriptDir?: string | undefined }> = true;
 ```
 Configuration schema accepted by [`acpRuntime`](#acpruntime): adapter `executable`, optional `args`, `env`, fallback `model`, per-model `pricing` table, and optional `transcriptDir`. See [Runner](../learn/04-world-and-powers.md#runner) and [Runtime plugins](#runtime-plugins).
+
+## Reviewing a quiet turn
+
+An installation with a leased role can set `rules.turnReview` on its specification. For example, `{protocol:"task", state:"working", role:"worker", suspendTag:"Suspend", warnAfterMs:900000, reviewAfterMs:1800000}` warns after 15 minutes without a new turn or state transition. The review threshold is 30 minutes. Use `telar status` to check the warning and `telar case` to inspect the work.
+
+Before submitting a suspension answer, confirm the work has stopped and pause supervision. A running host, unknown exit or live lease blocks the change. The installation declares the authorized answering role and the path back through slot admission. See [ADR 0077](../adr/0077-review-inactive-turns-before-suspending-work.md).

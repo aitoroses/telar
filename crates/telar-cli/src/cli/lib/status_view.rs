@@ -1003,6 +1003,22 @@ fn find_runner_failed_status(
     None
 }
 
+fn progress_warning(
+    engine: &TrailEngine,
+    cid: &CaseId,
+    progress: &CaseProgress,
+    maps: &StatusCaseMaps<'_>,
+) -> Option<StatusCaseKind> {
+    if !matches!(progress, CaseProgress::Actionable { .. }) {
+        return None;
+    }
+    let (role, reason) = super::turn_review::warning(engine, cid, maps.turns)?;
+    Some(StatusCaseKind::Stuck {
+        role: Some(role),
+        reason,
+        last_reply: None,
+    })
+}
 fn classify_for_status(
     engine: &TrailEngine,
     cid: &CaseId,
@@ -1023,6 +1039,9 @@ fn classify_for_status(
     if let Some(stuck) =
         find_runner_failed_status(engine, cid, progress, maps.runner_errors, maps.replies)
     {
+        return (stuck, None);
+    }
+    if let Some(stuck) = progress_warning(engine, cid, progress, maps) {
         return (stuck, None);
     }
     let seats = case_seat_statuses(engine, cid, maps.turns, maps.replies);
