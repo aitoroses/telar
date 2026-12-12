@@ -1,5 +1,12 @@
 # Changelog
 
+## [6.32.1](https://github.com/aitoroses/telar/compare/v6.32.0...v6.32.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **host:** one-shot hosts prove parked adapter exit before releasing host.lock ([#631](https://github.com/aitoroses/telar/issues/631)) ([661b1e9](https://github.com/aitoroses/telar/commit/661b1e91941f508d1c90a5bc6ba28a0d4dbb6586)), closes [#544](https://github.com/aitoroses/telar/issues/544)
+
 ## [6.32.0](https://github.com/aitoroses/telar/compare/v6.31.3...v6.32.0) (2026-12-12)
 
 
