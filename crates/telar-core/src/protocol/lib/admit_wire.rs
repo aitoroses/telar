@@ -319,6 +319,7 @@ struct RawEngineManagedFieldPolicy {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawProtocol {
+    order_by: Option<String>,
     states: Vec<StateName>,
     start: StateName,
     #[serde(rename = "final")]
@@ -364,6 +365,8 @@ struct RawWithdraw {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawStep {
+    #[serde(default)]
+    order: Option<FieldName>,
     name: StepName,
     from: StateName,
     to: StateName,
@@ -751,6 +754,7 @@ fn convert_protocol(
         .map(|d| convert_display(d, &format!("{ppath}.display")))
         .transpose()?;
     Ok(ProtocolSpec {
+        order_by: raw.order_by,
         states: raw.states,
         start: raw.start,
         final_states: raw.final_states,
@@ -1097,7 +1101,15 @@ fn convert_step(
         .and_then(|s| s.get("bound"))
         .map(|b| convert_step_bound(b, &format!("{spath}.bound")))
         .transpose()?;
+    if raw.order.is_some()
+        && !needs
+            .iter()
+            .any(|need| matches!(need, NeedSpec::Answer { .. }))
+    {
+        return Err(wire_err(spath, "order requires a direct answer need"));
+    }
     Ok(StepSpec {
+        order: raw.order,
         name: raw.name,
         from: raw.from,
         to: raw.to,

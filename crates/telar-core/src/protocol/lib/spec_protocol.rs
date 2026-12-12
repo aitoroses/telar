@@ -472,6 +472,7 @@ pub enum StepBound {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepSpec {
+    pub order: Option<FieldName>,
     pub name: StepName,
     pub from: StateName,
     pub to: StateName,
@@ -761,6 +762,7 @@ pub struct RoleProtocolBriefSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolSpec {
+    pub order_by: Option<String>,
     pub states: Vec<StateName>,
     pub start: StateName,
     pub final_states: Vec<StateName>,

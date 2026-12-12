@@ -1105,6 +1105,7 @@
             }
           ]
         },
+        "order": { "type": "string", "minLength": 1 },
         "optional": { "type": "boolean" },
         "guide": { "$ref": "#/$defs/guideText" }
       }
@@ -1132,6 +1133,7 @@
           "uniqueItems": true,
           "items": { "$ref": "#/$defs/identifier" }
         },
+        "orderBy": { "type": "string", "minLength": 1 },
         "slots": {
           "type": "object",
           "description": "Named concurrency slots mapping each slot identifier to the non-empty list of non-final states that occupy it.",

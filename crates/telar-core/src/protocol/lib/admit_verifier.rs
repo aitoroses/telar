@@ -187,6 +187,9 @@ impl<'a, 'b> Verifier<'a, 'b> {
             }
             return None;
         };
+        if let Some(field) = &proto.order_by {
+            self.check_str(data, field, &format!("{pp}.orderBy"), StrKind::OrEnum);
+        }
         if let Some(od) = &proto.open_data {
             self.verify_open_data(proto, od, data, &format!("{pp}.openData"));
         }
@@ -874,7 +877,7 @@ impl<'a, 'b> Verifier<'a, 'b> {
             }
         }
     }
-    fn verify_ans_field(&mut self, ctx: &StepCtx<'_>, field: &str, p: &str) {
+    pub(super) fn verify_ans_field(&mut self, ctx: &StepCtx<'_>, field: &str, p: &str) {
         let Some((shape, vars)) = ctx.answer else {
             return self.viol(p, format!("$answer {field:?} requires answer need"));
         };

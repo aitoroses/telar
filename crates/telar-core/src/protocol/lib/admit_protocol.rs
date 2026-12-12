@@ -195,6 +195,11 @@ fn verify_protocol_steps(
         verify_step_endpoints(proto, step, &spath, &mut seen, problems);
         let ctx = StepCtx::new((pname, proto), data, &pinned, step);
         let mut v = Verifier::new(cases, problems);
+        if let Some(target) = &step.order {
+            for field in [target.as_str(), "reason", "position"] {
+                v.verify_ans_field(&ctx, field, &format!("{spath}.order"));
+            }
+        }
         v.verify_step_bound(&ctx, step.bound.as_ref(), &spath);
         let mut acc = NeedAcc {
             protocol: pname,

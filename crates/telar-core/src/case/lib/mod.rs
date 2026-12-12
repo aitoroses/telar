@@ -21,6 +21,7 @@ mod needs;
 mod needs_test;
 mod next_steps;
 mod optional_steps;
+mod ordering;
 mod progress;
 mod projection;
 mod queries;
@@ -710,6 +711,8 @@ pub(super) enum WaitClearMode {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct CaseTable {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
     pub cases: BTreeMap<CaseId, CaseRecord>,
     pub seats: BTreeMap<SeatId, SeatRecord>,
     pub role_availability: BTreeMap<RoleName, bool>,

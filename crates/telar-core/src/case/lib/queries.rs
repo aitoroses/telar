@@ -905,6 +905,13 @@ pub(super) fn compute_seat_debts(
             }
         }
     }
+    if !table.order.is_empty() {
+        out.sort_by_key(|debt| {
+            table.cases.get(&debt.case_id).map_or(usize::MAX, |rec| {
+                super::ordering::rank((artifacts, table), rec)
+            })
+        });
+    }
     out
 }
 

@@ -882,24 +882,33 @@ pub(super) fn slot_occupancy(
         .fold(0_u64, |acc, _| acc.saturating_add(1))
 }
 
-type SlotPriorityKey<'a> = (bool, u64, &'a CaseId);
+type SlotPriorityKey<'a> = (usize, bool, u64, &'a CaseId);
 
-pub(super) fn slot_priority_key<'a>(rec: &'a CaseRecord, slot: &SlotName) -> SlotPriorityKey<'a> {
+pub(super) fn slot_priority_key<'a>(
+    world: NeedWorld<'_>,
+    rec: &'a CaseRecord,
+    slot: &SlotName,
+) -> SlotPriorityKey<'a> {
     let is_new = rec.slot_visits.get(slot).copied().unwrap_or(0) == 0;
-    (is_new, rec.state_entered_order, &rec.snapshot.id)
+    (
+        super::ordering::rank(world, rec),
+        is_new,
+        rec.state_entered_order,
+        &rec.snapshot.id,
+    )
 }
 
 pub(super) fn case_slot_sort_key<'a>(
-    artifacts: &BTreeMap<CasesHash, CasesSpec>,
+    world @ (artifacts, _): NeedWorld<'_>,
     rec: &'a CaseRecord,
-) -> (u8, bool, u64, &'a CaseId) {
+) -> (u8, usize, bool, u64, &'a CaseId) {
     let min_slot = open_steps(artifacts, rec)
         .flat_map(StepSpec::slot_needs)
-        .map(|slot| slot_priority_key(rec, slot))
+        .map(|slot| slot_priority_key(world, rec, slot))
         .min();
     match min_slot {
-        Some((is_new, order, id)) => (0, is_new, order, id),
-        None => (1, false, 0, &rec.snapshot.id),
+        Some((rank, is_new, order, id)) => (0, rank, is_new, order, id),
+        None => (1, usize::MAX, false, 0, &rec.snapshot.id),
     }
 }
 
@@ -919,7 +928,7 @@ pub(super) fn slot_met(
     if used >= limit.get() {
         return false;
     }
-    let my_key = slot_priority_key(rec, slot);
+    let my_key = slot_priority_key(world, rec, slot);
     let mut peers = 0_u64;
     for peer in slot_candidates(table, slot) {
         if is_higher_priority_ready_peer(world, (rec, peer), (slot, my_key), eval) {
@@ -940,7 +949,7 @@ fn is_higher_priority_ready_peer(
         && peer.active_wait.is_none()
         && peer.pending_bound.is_none()
         && !case_occupies_slot(artifacts, peer, slot)
-        && slot_priority_key(peer, slot) < my_key
+        && slot_priority_key(world, peer, slot) < my_key
         && peer_ready_for_slot(world, peer, slot, eval)
 }
 
@@ -1080,7 +1089,7 @@ fn slot_awaited_cases(
     if slot_met(world, rec, slot, eval) {
         return;
     }
-    let my_key = slot_priority_key(rec, slot);
+    let my_key = slot_priority_key(world, rec, slot);
     for peer in slot_candidates(table, slot) {
         if case_occupies_slot(artifacts, peer, slot)
             || is_higher_priority_ready_peer(world, (rec, peer), (slot, my_key), eval)

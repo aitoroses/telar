@@ -351,6 +351,7 @@ export interface BoundRefDecl {
 export type StepBoundDecl = BoundDecl | BoundRefDecl;
 
 export interface StepDecl {
+  readonly order?: string;
   readonly name: string;
   readonly from: string;
   readonly to: string;
@@ -388,6 +389,7 @@ export interface ProtocolDecl {
   readonly start: string;
   readonly final: NonEmpty<string>;
   readonly standing?: readonly string[];
+  readonly orderBy?: string;
   readonly slots?: Rec<NonEmpty<string>>;
   readonly data: string;
   readonly openData?: string;

@@ -346,12 +346,12 @@ impl<'a> Stager<'a> {
         let artifacts = self.artifacts;
         let cases = &staged.table.cases;
         ids.sort_by(|a, b| {
-            let ka = cases
-                .get(a)
-                .map_or((1, false, 0, a), |rec| case_slot_sort_key(artifacts, rec));
-            let kb = cases
-                .get(b)
-                .map_or((1, false, 0, b), |rec| case_slot_sort_key(artifacts, rec));
+            let ka = cases.get(a).map_or((1, usize::MAX, false, 0, a), |rec| {
+                case_slot_sort_key((artifacts, &staged.table), rec)
+            });
+            let kb = cases.get(b).map_or((1, usize::MAX, false, 0, b), |rec| {
+                case_slot_sort_key((artifacts, &staged.table), rec)
+            });
             ka.cmp(&kb)
         });
         for case_id in &ids {
