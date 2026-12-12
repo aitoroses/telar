@@ -207,7 +207,7 @@ fn write_show_bytes<O: Write>(
         let text = if fields.is_empty() {
             render::json(doc).map_err(io::Error::other)?
         } else {
-            match render::json_fields(doc, fields) {
+            match render::json_fields(doc, fields, ShowDoc::EMPTY_OMITTED) {
                 Ok(text) => text,
                 Err(err) => return Ok(Err(show_field_refusal(&err))),
             }
@@ -221,7 +221,7 @@ fn write_show_bytes<O: Write>(
         raw
     } else {
         let value = serde_json::to_value(doc).map_err(io::Error::other)?;
-        match render::filter_lines(&value, raw, fields) {
+        match render::filter_lines(&value, raw, (fields, ShowDoc::EMPTY_OMITTED)) {
             Ok(filtered) => filtered,
             Err(err) => return Ok(Err(show_field_refusal(&err))),
         }
@@ -662,7 +662,7 @@ fn emit_show_doc<O: Write, E: Write>(
         let out = if fields.is_empty() {
             render::json(doc).map_err(io::Error::other)?
         } else {
-            match render::json_fields(doc, fields) {
+            match render::json_fields(doc, fields, ShowDoc::EMPTY_OMITTED) {
                 Ok(text) => text,
                 Err(err) => return streams.refused(&show_field_refusal(&err)),
             }
@@ -676,7 +676,7 @@ fn emit_show_doc<O: Write, E: Write>(
         raw
     } else {
         let value = serde_json::to_value(doc).map_err(io::Error::other)?;
-        match render::filter_lines(&value, raw, fields) {
+        match render::filter_lines(&value, raw, (fields, ShowDoc::EMPTY_OMITTED)) {
             Ok(filtered) => filtered,
             Err(err) => return streams.refused(&show_field_refusal(&err)),
         }

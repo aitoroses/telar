@@ -25,6 +25,7 @@ pub struct ShowDoc {
 
 impl ShowDoc {
     pub const FORMAT: &'static str = "telar.show/2";
+    pub const EMPTY_OMITTED: &'static [&'static str] = &["replies"];
     pub const JSON_ONLY: &'static [&'static str] = &[
         "/format",
         "/digest",

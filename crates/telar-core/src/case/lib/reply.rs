@@ -1,5 +1,5 @@
 use super::{CaseTable, ReplayError};
-use crate::protocol::{ExactJson, FactId, JsonInteger, RoleName};
+use crate::protocol::{CaseId, ExactJson, FactId, JsonInteger, RoleName};
 use crate::seat::{SeatId, SeatPhase};
 use crate::trail::{Entry, ExtensionObservation, ExtensionOutput, ExtensionPoint, Fact, StepIndex};
 use std::collections::BTreeMap;
@@ -146,8 +146,8 @@ impl SeatInput {
 fn cases_of(value: Option<&ExactJson>) -> Result<Vec<String>, ReplayError> {
     let items = value.map_or(Some(&[][..]), ExactJson::as_array);
     let items = items.ok_or_else(|| refused("cases must be an array"))?;
-    let text = |v: &ExactJson| v.as_str().map(ToOwned::to_owned);
-    let cases = items.iter().map(text).collect::<Option<Vec<_>>>();
+    let id = |v: &ExactJson| Some(CaseId::new(v.as_str()?).ok()?.to_string());
+    let cases = items.iter().map(id).collect::<Option<Vec<_>>>();
     cases.ok_or_else(|| refused("cases must hold case ids"))
 }
 

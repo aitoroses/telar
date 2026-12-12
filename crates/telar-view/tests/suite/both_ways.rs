@@ -745,15 +745,15 @@ mod tests {
         let (world, now) = world("checked");
         let doc = case(&inputs(&world, "c-000001", now));
         let picked =
-            render::json_fields(&doc, &[String::from("case"), String::from("state")]).unwrap();
+            render::json_fields(&doc, &[String::from("case"), String::from("state")], &[]).unwrap();
         let val: Value = serde_json::from_str(&picked).unwrap();
         assert_eq!(val, json!({ "case": "c-000001", "state": "checked" }));
-        let err = render::json_fields(&doc, &[String::from("stat")]).unwrap_err();
-        assert_eq!(err.field, "stat");
-        assert_eq!(err.suggestion.as_deref(), Some("state"));
-        let raw_lines = lines(&doc, now);
-        let doc_val = serde_json::to_value(&doc).unwrap();
-        let filtered = render::filter_lines(&doc_val, raw_lines, &[String::from("state")]).unwrap();
+        let err = render::json_fields(&doc, &[String::from("stat")], &[]).unwrap_err();
+        let refused = (err.field.as_str(), err.suggestion.as_deref());
+        assert_eq!(refused, ("stat", Some("state")));
+        let (raw_lines, doc_val) = (lines(&doc, now), serde_json::to_value(&doc).unwrap());
+        let filtered =
+            render::filter_lines(&doc_val, raw_lines, (&[String::from("state")], &[])).unwrap();
         let text = render::plain(&filtered);
         assert!(
             text.contains("checked") && !text.contains("waiting on"),
@@ -1151,7 +1151,7 @@ mod tests {
 
         let doc_val = serde_json::to_value(&doc).unwrap();
         let only_fields =
-            render::filter_lines(&doc_val, rendered, &[String::from("fields")]).unwrap();
+            render::filter_lines(&doc_val, rendered, (&[String::from("fields")], &[])).unwrap();
         let fields_text = render::plain(&only_fields);
         assert!(
             fields_text.contains("fields") && !fields_text.contains("plan.0.title"),

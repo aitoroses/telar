@@ -67,12 +67,16 @@ pub fn json<T: Serialize>(doc: &T) -> serde_json::Result<String> {
     serde_json::to_string(doc)
 }
 
-pub fn json_fields<T: Serialize>(doc: &T, fields: &[String]) -> Result<String, FieldError> {
+pub fn json_fields<T: Serialize>(
+    doc: &T,
+    fields: &[String],
+    empty_omitted: &[&str],
+) -> Result<String, FieldError> {
     let value = serde_json::to_value(doc).unwrap_or(Value::Null);
     let Some(obj) = value.as_object() else {
         return Ok(value.to_string());
     };
-    validate_fields(obj, fields)?;
+    validate_fields(obj, fields, empty_omitted)?;
     let mut picked = Map::new();
     for field in fields {
         if let Some(v) = obj.get(field) {
@@ -85,10 +89,10 @@ pub fn json_fields<T: Serialize>(doc: &T, fields: &[String]) -> Result<String, F
 pub fn filter_lines(
     doc: &Value,
     lines: Vec<Line>,
-    fields: &[String],
+    (fields, empty_omitted): (&[String], &[&str]),
 ) -> Result<Vec<Line>, FieldError> {
     if let Some(obj) = doc.as_object() {
-        validate_fields(obj, fields)?;
+        validate_fields(obj, fields, empty_omitted)?;
     }
     let prefixes: Vec<String> = fields.iter().map(|f| format!("/{f}")).collect();
     let keep = |line: &Line| line.iter().any(|span| span_matches(span, &prefixes));
@@ -106,10 +110,15 @@ fn span_matches(span: &Span, prefixes: &[String]) -> bool {
     })
 }
 
-fn validate_fields(obj: &Map<String, Value>, fields: &[String]) -> Result<(), FieldError> {
+fn validate_fields(
+    obj: &Map<String, Value>,
+    fields: &[String],
+    empty_omitted: &[&str],
+) -> Result<(), FieldError> {
     for field in fields {
-        if !obj.contains_key(field) {
-            let suggestion = suggest(field, obj.keys().map(String::as_str));
+        if !obj.contains_key(field) && !empty_omitted.contains(&field.as_str()) {
+            let known = obj.keys().map(String::as_str);
+            let suggestion = suggest(field, known.chain(empty_omitted.iter().copied()));
             return Err(FieldError {
                 field: field.clone(),
                 suggestion,

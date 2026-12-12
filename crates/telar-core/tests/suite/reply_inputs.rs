@@ -197,6 +197,14 @@ mod tests {
             (asked(&seat, json!(" ")), &seat),
             (asked(&unknown, json!("Which branch?")), &unknown),
             (asked(&closed, json!("Which branch?")), &closed),
+            (
+                json!({"seat": seat.as_str(), "question": "Q?", "cases": [""]}),
+                &seat,
+            ),
+            (
+                json!({"seat": seat.as_str(), "question": "Q?", "cases": "c-1"}),
+                &seat,
+            ),
         ];
         for (val, by) in bad {
             assert!(refused(&input(&mut e, ASK_INPUT, val, by.as_str())));
@@ -209,6 +217,7 @@ mod tests {
         for (from, to) in [
             ("\"question\"", "\"note\""),
             ("\"Which branch?\"", "\" \""),
+            ("\"cases\":[]", "\"cases\":[\"\"]"),
             (s.as_str(), "\"s-999999\""),
             (s.as_str(), c.as_str()),
         ] {

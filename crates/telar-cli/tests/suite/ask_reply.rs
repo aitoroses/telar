@@ -124,6 +124,19 @@ mod tests {
         serde_json::from_slice(&out.unwrap().stdout).unwrap()
     }
 
+    fn picked(w: &World, args: &[&str]) -> String {
+        let mut cmd = w.telar();
+        cmd.env("TELAR_SEAT", SEAT).args(["show", "--fields"]);
+        let out = cmd.args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn picked_replies(w: &World) -> (Value, String) {
+        let doc = serde_json::from_str(&picked(w, &["digest,replies", "--json"])).unwrap();
+        (doc, picked(w, &["replies"]))
+    }
+
     fn outcomes(w: &World) -> Vec<String> {
         let works = w.payloads("work-recorded");
         let outcome = |p: &Value| p["outcome"].as_str().unwrap_or_default().to_owned();
@@ -189,6 +202,19 @@ mod tests {
 
     fn reply_to_first(w: &World, asked: &[(String, String)]) -> (String, String) {
         let ((q1, _), (q2, text2)) = (asked[0].clone(), asked[1].clone());
+        let (empty, _) = picked_replies(w);
+        assert!(
+            empty["digest"].is_string() && empty.get("replies").is_none(),
+            "{empty}"
+        );
+        let mut typo = w.telar();
+        typo.env("TELAR_SEAT", SEAT);
+        let typo = typo
+            .args(["show", "--json", "--fields", "repliez"])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&typo.stdout);
+        assert!(!typo.status.success() && said.contains("replies"), "{said}");
         assert_eq!(refusal(w, &[&q1, "  "], None), "EMPTY_REPLY");
         assert_eq!(refusal(w, &["nope", "main"], None), "INVALID_QUESTION");
         assert_eq!(refusal(w, &["f-999999", "main"], None), "QUESTION_NOT_OPEN");
@@ -211,6 +237,8 @@ mod tests {
         let want = json!([{ "id": id, "askId": q1, "question": "Which branch?", "answer": "Target main." }]);
         assert_eq!(shown, want);
         assert_eq!(seat_show(w)["replies"], want, "show is read-only");
+        let (doc, text) = picked_replies(w);
+        assert!(doc["replies"] == want && text.contains(&id), "{doc} {text}");
         (id, q1)
     }
 
@@ -240,6 +268,11 @@ mod tests {
         let want = format!("READ_RECORDED {q1} s-000001 {id} (1 entries)");
         assert_eq!(read_out, Some(want.as_str()));
         assert!(seat_show(w).get("replies").is_none());
+        let (doc, text) = picked_replies(w);
+        assert!(
+            doc.get("replies").is_none() && !text.contains(id),
+            "{doc} {text}"
+        );
         w.host_once();
         w.host_once();
         assert_eq!(agent.turns(), 6, "reading the reply is new evidence once");
