@@ -85,6 +85,11 @@ impl SeatingConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SharedCacheConfig {
+    pub max_bytes: u64,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct HostConfig {
     pub name: String,
@@ -96,6 +101,7 @@ pub(super) struct HostConfig {
     pub check_command: Option<Vec<String>>,
     pub poll_interval_ms: u64,
     pub disk_budget_bytes: u64,
+    pub shared_caches: BTreeMap<String, SharedCacheConfig>,
     pub js_pool: Option<Arc<JsPool>>,
 }
 
@@ -126,6 +132,7 @@ fn parse_host_config(
     let check_command = parse_check_command(raw.get("checks"))?;
     let poll_interval_ms = parse_poll_ms(raw.get("pollIntervalMs"))?;
     let disk_budget_bytes = parse_disk_budget_bytes(raw.get("diskBudgetBytes"))?;
+    let shared_caches = parse_shared_caches(raw.get("sharedCaches"))?;
     Ok(HostConfig {
         name,
         checkout_dir,
@@ -136,6 +143,7 @@ fn parse_host_config(
         check_command,
         poll_interval_ms,
         disk_budget_bytes,
+        shared_caches,
         js_pool: None,
     })
 }
@@ -299,6 +307,64 @@ fn parse_runner_timeout_ms(
 
 fn parse_poll_ms(raw: Option<&ExactJson>) -> Result<u64, String> {
     parse_positive_u64(raw, "pollIntervalMs", DEFAULT_POLL_MS)
+}
+
+pub(super) fn is_valid_shared_cache_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+pub(super) fn parse_shared_caches(
+    raw: Option<&ExactJson>,
+) -> Result<BTreeMap<String, SharedCacheConfig>, String> {
+    let Some(val) = raw.filter(|v| !matches!(v, ExactJson::Null)) else {
+        return Ok(BTreeMap::new());
+    };
+    let obj = val
+        .as_object()
+        .ok_or_else(|| String::from("INVALID_CONFIG: sharedCaches must be an object"))?;
+    let mut out = BTreeMap::new();
+    for (name, entry) in obj {
+        if !is_valid_shared_cache_name(name) {
+            return Err(format!(
+                "INVALID_CONFIG: sharedCaches.{name:?} has an invalid cache name"
+            ));
+        }
+        let Some(fields) = entry.as_object() else {
+            return Err(format!(
+                "INVALID_CONFIG: sharedCaches.{name} must be an object with a positive integer maxBytes"
+            ));
+        };
+        if let Some(extra) = fields.keys().find(|k| k.as_str() != "maxBytes") {
+            return Err(format!(
+                "INVALID_CONFIG: sharedCaches.{name}.{extra} is not a supported field"
+            ));
+        }
+        let field = format!("sharedCaches.{name}.maxBytes");
+        let Some(max_raw) = fields.get("maxBytes") else {
+            return Err(format!(
+                "INVALID_CONFIG: {field} is required and must be a positive integer"
+            ));
+        };
+        let max_bytes = parse_positive_u64(Some(max_raw), &field, 0)?;
+        out.insert(name.clone(), SharedCacheConfig { max_bytes });
+    }
+    Ok(out)
+}
+
+pub(super) fn parse_shared_caches_from_value(
+    raw: &Value,
+) -> Result<BTreeMap<String, SharedCacheConfig>, String> {
+    let Some(field) = raw.get("sharedCaches") else {
+        return Ok(BTreeMap::new());
+    };
+    let exact =
+        parse_exact_json(&field.to_string()).map_err(|err| format!("INVALID_CONFIG: {err}"))?;
+    parse_shared_caches(Some(&exact))
 }
 
 pub(super) fn parse_disk_budget_bytes(raw: Option<&ExactJson>) -> Result<u64, String> {

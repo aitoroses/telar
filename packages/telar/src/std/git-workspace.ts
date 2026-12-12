@@ -193,9 +193,6 @@ function parseWorktrees(porcelainZ: string): readonly WorktreeEntry[] {
     });
 }
 
-const entryAt = (listed: readonly WorktreeEntry[], path: string) =>
-  listed.find((w) => w.path === path);
-
 function keepFinal(final: WorktreeEntry, branch: Branch): void {
   if (final.branch === `refs/heads/${branch}`) return;
   const on = final.branch?.replace(/^refs\/heads\//, "") ?? "a detached HEAD";
@@ -314,6 +311,57 @@ export function gitWorkspace(powers: WorldPowers, roots: GitWorkspaceRoots): Git
     return parseWorktrees(out.stdout);
   };
 
+  const resolvePath = (bareDir: string, rawPath: string, cache: Map<string, string>): string => {
+    const normalized = normalizeAbsPath(rawPath) ?? rawPath;
+    const hit = cache.get(normalized);
+    if (hit !== undefined) return hit;
+    if (!normalized.startsWith("/")) {
+      cache.set(normalized, normalized);
+      return normalized;
+    }
+    const parts = normalized.split("/").filter((seg) => seg.length > 0);
+    for (let len = parts.length; len >= 0; len -= 1) {
+      const prefix = len === 0 ? "/" : `/${parts.slice(0, len).join("/")}`;
+      let realPrefix = cache.get(prefix);
+      if (realPrefix === undefined) {
+        const out = powers.process({
+          executable: "git",
+          args: ["rev-parse", "--show-toplevel"],
+          cwd: bareDir,
+          env: { GIT_DIR: bareDir, GIT_WORK_TREE: prefix },
+        });
+        lastAt = out.startedAt;
+        if (out.exitCode !== 0) continue;
+        const parsed = normalizeAbsPath(out.stdout.trim());
+        if (parsed === undefined) continue;
+        realPrefix = parsed;
+        cache.set(prefix, realPrefix);
+      }
+      const suffix = parts.slice(len);
+      const joined =
+        suffix.length === 0
+          ? realPrefix
+          : realPrefix === "/"
+            ? `/${suffix.join("/")}`
+            : `${realPrefix}/${suffix.join("/")}`;
+      const resolved = normalizeAbsPath(joined) ?? joined;
+      cache.set(normalized, resolved);
+      return resolved;
+    }
+    cache.set(normalized, normalized);
+    return normalized;
+  };
+
+  const entryAt = (
+    bareDir: string,
+    listed: readonly WorktreeEntry[],
+    path: string,
+    cache: Map<string, string>,
+  ) => {
+    const target = resolvePath(bareDir, path, cache);
+    return listed.find((w) => resolvePath(bareDir, w.path, cache) === target);
+  };
+
   const exists = (path: string) => {
     const out = powers.process({ executable: "test", args: ["-e", path], cwd: workspacesRoot });
     lastAt = out.startedAt;
@@ -352,23 +400,27 @@ export function gitWorkspace(powers: WorldPowers, roots: GitWorkspaceRoots): Git
     const dir = repoDir(id);
     const path = worktreeDir(seat, id);
     const staging = stagingDir(seat, id);
+    const resolvedCache = new Map<string, string>();
+    const resolvedPath = resolvePath(dir, path, resolvedCache);
     git(dir, "worktree", ["prune"]);
     const before = worktrees(id);
-    const listed = unlocked(id, entryAt(before, path), notes) ? worktrees(id) : before;
-    const final = entryAt(listed, path);
+    const listed = unlocked(id, entryAt(dir, before, path, resolvedCache), notes)
+      ? worktrees(id)
+      : before;
+    const final = entryAt(dir, listed, path, resolvedCache);
     if (final !== undefined) {
       keepFinal(final, branch);
-      git(dir, "config", ["--", branchConfigKey(seat, path), branch]);
+      git(dir, "config", ["--", branchConfigKey(seat, resolvedPath), branch]);
       return;
     }
-    const leftover = entryAt(listed, staging);
+    const leftover = entryAt(dir, listed, staging, resolvedCache);
     if (leftover !== undefined) {
       if (leftover.locked) git(dir, "worktree", ["unlock", "--", leftover.path]);
       git(dir, "worktree", ["remove", "--force", "--force", "--", leftover.path]);
     }
     moveAside(staging, notes);
     moveAside(path, notes);
-    git(dir, "config", ["--", branchConfigKey(seat, path), branch]);
+    git(dir, "config", ["--", branchConfigKey(seat, resolvedPath), branch]);
     const branchExists =
       run(dir, "rev-parse", ["--verify", "--quiet", `refs/heads/${branch}`]).exitCode === 0;
     git(
@@ -385,22 +437,33 @@ export function gitWorkspace(powers: WorldPowers, roots: GitWorkspaceRoots): Git
     run(reposRoot, "rev-parse", ["--resolve-git-dir", `${id}.git`]).exitCode === 0;
 
   const readAssignedBranch = (id: Segment, seat: Segment): string | undefined => {
-    const key = branchConfigKey(seat, worktreeDir(seat, id));
-    const out = run(repoDir(id), "config", ["--get", "--", key]);
-    if (out.exitCode === 1) return undefined;
-    if (out.exitCode !== 0) throw configErr(out);
-    const value = out.stdout.trim();
-    return value.length > 0 ? value : undefined;
+    const dir = repoDir(id);
+    const rawPath = worktreeDir(seat, id);
+    const resolvedPath = resolvePath(dir, rawPath, new Map());
+    const keys =
+      resolvedPath === rawPath
+        ? [branchConfigKey(seat, resolvedPath)]
+        : [branchConfigKey(seat, resolvedPath), branchConfigKey(seat, rawPath)];
+    for (const key of keys) {
+      const out = run(dir, "config", ["--get", "--", key]);
+      if (out.exitCode === 1) continue;
+      if (out.exitCode !== 0) throw configErr(out);
+      const value = out.stdout.trim();
+      if (value.length > 0) return value;
+    }
+    return undefined;
   };
 
   const removeRepoSeat = (id: Segment, seat: Segment, assigned: string | undefined) => {
     const dir = repoDir(id);
+    const resolvedCache = new Map<string, string>();
     git(dir, "worktree", ["prune"]);
     let listed = worktrees(id);
-    const targets = [worktreeDir(seat, id), stagingDir(seat, id)] as const;
+    const rawPath = worktreeDir(seat, id);
+    const targets = [rawPath, stagingDir(seat, id)] as const;
     if (
       targets.some((t) => {
-        const entry = entryAt(listed, t);
+        const entry = entryAt(dir, listed, t, resolvedCache);
         if (entry?.locked !== true) return false;
         git(dir, "worktree", ["unlock", "--", entry.path]);
         return true;
@@ -410,7 +473,7 @@ export function gitWorkspace(powers: WorldPowers, roots: GitWorkspaceRoots): Git
       listed = worktrees(id);
     }
     for (const t of targets) {
-      const entry = entryAt(listed, t);
+      const entry = entryAt(dir, listed, t, resolvedCache);
       if (entry !== undefined)
         git(dir, "worktree", ["remove", "--force", "--force", "--", entry.path]);
     }
@@ -421,9 +484,15 @@ export function gitWorkspace(powers: WorldPowers, roots: GitWorkspaceRoots): Git
         run(dir, "rev-parse", ["--verify", "--quiet", `refs/heads/${assigned}`]).exitCode === 0;
       if (!inUse && refExists) git(dir, "branch", ["-D", "--", assigned]);
     }
-    const key = branchConfigKey(seat, worktreeDir(seat, id));
-    const unset = run(dir, "config", ["--unset-all", "--", key]);
-    if (unset.exitCode !== 0 && unset.exitCode !== 5) throw configErr(unset);
+    const resolvedPath = resolvePath(dir, rawPath, resolvedCache);
+    const keys =
+      resolvedPath === rawPath
+        ? [branchConfigKey(seat, resolvedPath)]
+        : [branchConfigKey(seat, resolvedPath), branchConfigKey(seat, rawPath)];
+    for (const key of keys) {
+      const unset = run(dir, "config", ["--unset-all", "--", key]);
+      if (unset.exitCode !== 0 && unset.exitCode !== 5) throw configErr(unset);
+    }
   };
 
   return {

@@ -190,7 +190,7 @@ function box(dir: string, opts: BoxOptions = {}): Box {
       const startedAt = FIXED_NOW_ISO;
       const out = spawnSync(req.executable, [...(req.args ?? [])], {
         cwd,
-        env: GIT_ENV,
+        env: { ...GIT_ENV, ...req.env },
         input: req.stdin ?? "",
         encoding: "utf8",
       });
@@ -950,6 +950,62 @@ describe("gitWorkspace", () => {
       expect(spawnSync("git", ["config", "--get", keySecond], { cwd: bare }).status).toBe(1);
       expect(
         spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/seat/second"], {
+          cwd: bare,
+        }).status,
+      ).toBe(1);
+    });
+  });
+
+  it("matches worktrees through symlinked alias directories by resolving paths on both sides", () => {
+    withScratchDir("git-ws-", (dir) => {
+      const root = realpathSync(dir);
+      const realBase = join(root, "private-root");
+      const aliasBase = join(root, "alias-root");
+      const realWs = join(realBase, "workspaces");
+      const aliasWs = join(aliasBase, "workspaces");
+      mkdirSync(realWs, { recursive: true });
+      symlinkSync(realBase, aliasBase);
+      const b = box(dir, {
+        workspacesPath: realWs,
+        grantedRoots: {
+          repos: join(root, "repos"),
+          workspaces: realWs,
+        },
+      });
+      const remap = (cwd: string): string =>
+        cwd === aliasWs
+          ? realWs
+          : cwd.startsWith(`${aliasWs}/`)
+            ? `${realWs}${cwd.slice(aliasWs.length)}`
+            : cwd;
+      const aliasPowers: WorldPowers = {
+        ...b.powers,
+        roots: { ...b.powers.roots, workspaces: aliasWs },
+        process: (req) =>
+          b.powers.process({
+            ...req,
+            ...(req.cwd !== undefined ? { cwd: remap(req.cwd) } : {}),
+          }),
+      };
+      const repos = [{ id: "app", url: b.origin("app"), base: "main" }];
+      const bare = join(b.roots.repos, "app.git");
+      const ws = gitWorkspace(aliasPowers, { repos: b.roots.repos, workspaces: aliasWs });
+
+      ws.prepare({ seat: "s-alias", branch: "seat/alias", repos });
+      const realWt = join(realWs, "s-alias", "app");
+      writeFileSync(join(realWt, "keep.txt"), "still-here\n");
+      sh(bare, "worktree", "lock", "--reason", "alias-lock", realWt);
+
+      const second = ws.prepare({ seat: "s-alias", branch: "seat/alias", repos });
+      expect(second.notes).toEqual([`unlocked ${realWt}; it was left locked by an earlier add`]);
+      expect(readFileSync(join(realWt, "keep.txt"), "utf8")).toBe("still-here\n");
+      expect(readdirSync(join(realWs, "s-alias"))).toEqual(["app"]);
+
+      ws.remove({ seat: "s-alias", repos: ["app"] });
+      expect(existsSync(join(realWs, "s-alias"))).toBe(false);
+      expect(sh(bare, "worktree", "list", "--porcelain").match(/^worktree /gm)?.length).toBe(1);
+      expect(
+        spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/heads/seat/alias"], {
           cwd: bare,
         }).status,
       ).toBe(1);

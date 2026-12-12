@@ -1,10 +1,13 @@
 #[cfg(test)]
 mod tests {
     use crate::host_runners::tests::World;
+    use core::time::Duration;
     use serde_json::{Value, json};
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
+    use std::fs::{self, File};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::{Path, PathBuf};
+    use std::time::UNIX_EPOCH;
+    use telar_scratch::scratch;
     use telar_std::host::{RunnerState, SeatRunnerState};
 
     const FAKE_ACP_PY: &str = r#"#!/usr/bin/env python3
@@ -52,7 +55,18 @@ for raw in sys.stdin:
     mid = msg.get("id")
     method = msg["method"]
     params = msg.get("params", {})
-    log({"method": method, "params": params, "seat": os.environ.get("TELAR_SEAT", "")})
+    log({
+        "method": method,
+        "params": params,
+        "seat": os.environ.get("TELAR_SEAT", ""),
+        "cwd": os.getcwd(),
+        "env": {
+            "TMPDIR": os.environ.get("TMPDIR", ""),
+            "TEMP": os.environ.get("TEMP", ""),
+            "TMP": os.environ.get("TMP", ""),
+            "XDG_CACHE_HOME": os.environ.get("XDG_CACHE_HOME", ""),
+        },
+    })
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": mid, "result": {
             "protocolVersion": 1,
@@ -99,12 +113,38 @@ for raw in sys.stdin:
                 "sessionId": session_id,
                 "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk}}
             }})
+        if script.get("writeArtifacts"):
+            for target_dir, name in [
+                (os.getcwd(), "work-file.txt"),
+                (os.environ["TMPDIR"], "tmp-file.txt"),
+                (os.environ["XDG_CACHE_HOME"], "cache-file.txt"),
+            ]:
+                with open(os.path.join(target_dir, name), "w", encoding="utf-8") as wf:
+                    wf.write(os.environ.get("TELAR_SEAT", "") + ":" + name)
+        if script.get("checkCacheFile"):
+            cache_file = os.path.join(os.environ["XDG_CACHE_HOME"], script["checkCacheFile"])
+            log({
+                "cacheCheck": {
+                    "seat": os.environ.get("TELAR_SEAT", ""),
+                    "dir": os.environ["XDG_CACHE_HOME"],
+                    "existedBeforeTurn": os.path.exists(cache_file),
+                }
+            })
+        if script.get("writeCacheFile"):
+            with open(os.path.join(os.environ["XDG_CACHE_HOME"], script["writeCacheFile"]), "w", encoding="utf-8") as cf:
+                cf.write("fresh")
         if script.get("answerCase"):
             telar_bin = cfg["telarBin"]
             ans_path = cfg["answerFile"]
             with open(ans_path, "w", encoding="utf-8") as af:
                 json.dump(script.get("answerPayload", {}), af)
             subprocess.run([telar_bin, "answer", script["answerCase"], ans_path], check=True)
+        elif script.get("answerBySeat") and os.environ.get("TELAR_SEAT", "") in script["answerBySeat"]:
+            telar_bin = cfg["telarBin"]
+            ans_path = cfg["answerFile"]
+            with open(ans_path, "w", encoding="utf-8") as af:
+                json.dump({}, af)
+            subprocess.run([telar_bin, "answer", script["answerBySeat"][os.environ["TELAR_SEAT"]], ans_path], check=True)
         res = {"stopReason": script.get("stopReason", "end_turn")}
         if "usage" in script:
             res["usage"] = script["usage"]
@@ -754,5 +794,327 @@ for raw in sys.stdin:
         let usd = works[0]["evidence"]["readings"]["usd"].as_f64().unwrap();
         assert!((usd - 0.003).abs() < 1e-9, "usd={usd}");
         assert_case_usd(&w, 0.003);
+    }
+
+    fn install_acp_with_extras(
+        w: &World,
+        steps_kind: Steps,
+        cfg_json: &str,
+        initial_cases_json: &str,
+        extra_fields: &str,
+    ) {
+        install_acp_reviewer(w, steps_kind, cfg_json);
+        let config = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", {extra_fields} initialCases: {initial_cases_json}, seating: {{ roles: {{ reviewer: {{ mode: \"turn\", profile: {{ runtime: \"telar.std/runtime/acp/1\", account: \"acct-rev\", cfg: {cfg_json} }} }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+    }
+
+    fn seat_root_dir(w: &World, seat: &str) -> PathBuf {
+        w.xdg[2].join(format!("telar/acme/seat-roots/{seat}"))
+    }
+
+    fn set_fixed_mtime(path: &Path, secs_since_epoch: u64) {
+        let file = File::options().write(true).open(path).unwrap();
+        let at = UNIX_EPOCH
+            .checked_add(Duration::from_secs(secs_since_epoch))
+            .unwrap();
+        file.set_modified(at).unwrap();
+    }
+
+    #[test]
+    fn seat_end_leaves_nothing_under_its_seat_root() {
+        let w = World::new("acp-seat-end-clean");
+        let log_path = w.dir.join("acp.jsonl");
+        let (exe, cfg_path) = write_fake_acp(
+            &w,
+            &json!({
+                "log": log_path.display().to_string(),
+                "counterFile": w.dir.join("counter.txt").display().to_string(),
+                "telarBin": telar_bin_str(),
+                "answerFile": w.dir.join("ans.json").display().to_string(),
+                "turns": [
+                    { "sessionId": "sess-clean-1", "writeArtifacts": true, "answerCase": "c-000001" },
+                    { "answerCase": "c-000001" }
+                ]
+            }),
+        );
+        let cfg = json!({ "executable": exe, "args": [cfg_path] });
+        install_acp_reviewer(&w, Steps::Two, &cfg.to_string());
+        w.host_once();
+
+        let root = seat_root_dir(&w, "s-000001");
+        assert!(root.join("work/work-file.txt").is_file());
+        assert!(root.join("tmp/tmp-file.txt").is_file());
+        assert!(root.join("cache/cache-file.txt").is_file());
+
+        w.host_once();
+        assert!(
+            !root.exists(),
+            "seat root still exists at {}",
+            root.display()
+        );
+        assert!(
+            w.payloads("seat-closed")
+                .iter()
+                .any(|s| s["seat_id"] == json!("s-000001"))
+        );
+    }
+
+    #[test]
+    fn seat_env_points_temp_and_cache_inside_its_root() {
+        let w = World::new("acp-seat-env");
+        let log_path = w.dir.join("acp.jsonl");
+        let (exe, cfg_path) = write_fake_acp(
+            &w,
+            &json!({
+                "log": log_path.display().to_string(),
+                "turns": [{ "sessionId": "sess-env-1", "promptChunks": ["ok"] }]
+            }),
+        );
+        let cfg = json!({ "executable": exe, "args": [cfg_path] });
+        let cases = json!([
+            { "kind": "open", "protocol": "review", "data": { "title": "First" } },
+            { "kind": "open", "protocol": "review", "data": { "title": "Second" } }
+        ]);
+        install_acp_with_extras(&w, Steps::One, &cfg.to_string(), &cases.to_string(), "");
+        w.host_once();
+
+        let rpc = read_acp_log(&log_path);
+        let canon_state = fs::canonicalize(&w.xdg[2]).unwrap();
+        let entry_for = |seat: &str| {
+            rpc.iter()
+                .find(|e| e["method"] == "session/prompt" && e["seat"] == format!("acme/{seat}"))
+                .unwrap()
+                .clone()
+        };
+        let (e1, e2) = (entry_for("s-000001"), entry_for("s-000002"));
+        for (seat, entry) in [("s-000001", &e1), ("s-000002", &e2)] {
+            let root = canon_state.join(format!("telar/acme/seat-roots/{seat}"));
+            let prefix = format!("{}/", root.display());
+            assert_eq!(entry["cwd"], json!(root.join("work").display().to_string()));
+            for key in ["TMPDIR", "TEMP", "TMP"] {
+                let val = entry["env"][key].as_str().unwrap();
+                assert!(val.starts_with(&prefix), "{key}={val} prefix={prefix}");
+                assert_eq!(val, root.join("tmp").display().to_string());
+            }
+            let cache = entry["env"]["XDG_CACHE_HOME"].as_str().unwrap();
+            assert!(cache.starts_with(&prefix), "cache={cache} prefix={prefix}");
+            assert_eq!(cache, root.join("cache").display().to_string());
+        }
+        assert_ne!(e1["cwd"], e2["cwd"]);
+        assert_ne!(e1["env"]["TMPDIR"], e2["env"]["TMPDIR"]);
+        assert_ne!(e1["env"]["XDG_CACHE_HOME"], e2["env"]["XDG_CACHE_HOME"]);
+    }
+
+    #[test]
+    fn host_start_removes_roots_of_ended_seats_by_trail_not_age() {
+        let w = World::new("acp-sweep-by-owner");
+        let log_path = w.dir.join("acp.jsonl");
+        let (exe, cfg_path) = write_fake_acp(
+            &w,
+            &json!({
+                "log": log_path.display().to_string(),
+                "telarBin": telar_bin_str(),
+                "answerFile": w.dir.join("ans.json").display().to_string(),
+                "turns": [{
+                    "sessionId": "sess-owner-1",
+                    "answerBySeat": { "acme/s-000001": "c-000001" }
+                }]
+            }),
+        );
+        let cfg = json!({ "executable": exe, "args": [cfg_path] });
+        let cases = json!([
+            { "kind": "open", "protocol": "review", "data": { "title": "Close me" } },
+            { "kind": "open", "protocol": "review", "data": { "title": "Keep me" } }
+        ]);
+        install_acp_with_extras(&w, Steps::One, &cfg.to_string(), &cases.to_string(), "");
+        w.host_once();
+
+        let ended_file = seat_root_dir(&w, "s-000001").join("work/brand-new.txt");
+        fs::create_dir_all(ended_file.parent().unwrap()).unwrap();
+        fs::write(&ended_file, "fresh-closed").unwrap();
+        set_fixed_mtime(&ended_file, 1_893_456_000);
+
+        let active_file = seat_root_dir(&w, "s-000002").join("work/very-old.txt");
+        fs::create_dir_all(active_file.parent().unwrap()).unwrap();
+        fs::write(&active_file, "old-active").unwrap();
+        set_fixed_mtime(&active_file, 946_684_800);
+
+        w.host_once();
+        assert!(!seat_root_dir(&w, "s-000001").exists());
+        assert_eq!(fs::read_to_string(&active_file).unwrap(), "old-active");
+    }
+
+    #[test]
+    fn host_start_sweep_keeps_roots_the_trail_does_not_show_ended() {
+        let w = World::new("acp-sweep-keeps-unknown");
+        let log_path = w.dir.join("acp.jsonl");
+        let (exe, cfg_path) = write_fake_acp(
+            &w,
+            &json!({
+                "log": log_path.display().to_string(),
+                "turns": [{ "sessionId": "sess-keep-1" }]
+            }),
+        );
+        let cfg = json!({ "executable": exe, "args": [cfg_path] });
+        install_acp_reviewer(&w, Steps::One, &cfg.to_string());
+        w.host_once();
+
+        let active = seat_root_dir(&w, "s-000001").join("work/active.txt");
+        let unknown_seat = seat_root_dir(&w, "s-999999").join("work/unknown.txt");
+        let custom_dir = seat_root_dir(&w, "manual-notes").join("keep.txt");
+        for path in [&active, &unknown_seat, &custom_dir] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "keep").unwrap();
+        }
+
+        w.host_once();
+        assert!(active.is_file());
+        assert!(unknown_seat.is_file());
+        assert!(custom_dir.is_file());
+    }
+
+    #[test]
+    fn seat_root_removal_does_not_follow_a_symlink_out_of_the_root() {
+        let w = World::new("acp-seat-root-nofollow");
+        let outside = scratch("acp-seat-root-outside").unwrap();
+        fs::write(outside.join("secret.txt"), "keep-outside").unwrap();
+        let log_path = w.dir.join("acp.jsonl");
+        let (exe, cfg_path) = write_fake_acp(
+            &w,
+            &json!({
+                "log": log_path.display().to_string(),
+                "counterFile": w.dir.join("counter.txt").display().to_string(),
+                "telarBin": telar_bin_str(),
+                "answerFile": w.dir.join("ans.json").display().to_string(),
+                "turns": [
+                    { "sessionId": "sess-sym-1", "answerCase": "c-000001" },
+                    { "answerCase": "c-000001" }
+                ]
+            }),
+        );
+        let cfg = json!({ "executable": exe, "args": [cfg_path] });
+        install_acp_reviewer(&w, Steps::Two, &cfg.to_string());
+        w.host_once();
+
+        let root = seat_root_dir(&w, "s-000001");
+        symlink(&*outside, root.join("work/escape-dir")).unwrap();
+        symlink(outside.join("secret.txt"), root.join("tmp/escape-file")).unwrap();
+
+        w.host_once();
+        assert!(!root.exists());
+        assert_eq!(
+            fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "keep-outside"
+        );
+    }
+
+    fn prompt_env_for(rpc: &[Value], seat: &str) -> Value {
+        rpc.iter()
+            .find(|e| e["method"] == "session/prompt" && e["seat"] == format!("acme/{seat}"))
+            .unwrap()["env"]
+            .clone()
+    }
+
+    fn install_shared_cache_turn(
+        w: &World,
+        turn: &Value,
+        env: &Value,
+        shared_caches_expr: &str,
+    ) -> PathBuf {
+        let log_path = w.dir.join("acp.jsonl");
+        let (exe, cfg_path) = write_fake_acp(
+            w,
+            &json!({ "log": log_path.display().to_string(), "turns": [turn] }),
+        );
+        let cfg = json!({ "executable": exe, "args": [cfg_path], "env": env });
+        let cases = json!([{ "kind": "open", "protocol": "review", "data": { "title": "Cache" } }]);
+        install_acp_with_extras(
+            w,
+            Steps::One,
+            &cfg.to_string(),
+            &cases.to_string(),
+            shared_caches_expr,
+        );
+        log_path
+    }
+
+    #[test]
+    fn over_cap_shared_cache_is_reset_before_reuse() {
+        let w = World::new("acp-shared-cache-cap");
+        let outside_tmp = w.dir.join("outside-tmp");
+        let over_dir = w.xdg[2].join("telar/acme/shared-caches/over");
+        let under_dir = w.xdg[2].join("telar/acme/shared-caches/under");
+        for dir in [&outside_tmp, &over_dir, &under_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(over_dir.join("stale.bin"), vec![b'x'; 64]).unwrap();
+        fs::write(under_dir.join("keep.bin"), b"within-cap").unwrap();
+        let log_path = install_shared_cache_turn(
+            &w,
+            &json!({ "sessionId": "sess-cache-1", "checkCacheFile": "stale.bin", "writeCacheFile": "fresh.bin" }),
+            &json!({ "TMPDIR": outside_tmp.display().to_string(), "XDG_CACHE_HOME": over_dir.display().to_string() }),
+            "sharedCaches: { over: { maxBytes: 16 }, under: { maxBytes: 1024 } },",
+        );
+        w.telar().arg("check").assert().code(0);
+        w.host_once();
+
+        let rpc = read_acp_log(&log_path);
+        let seat_tmp = fs::canonicalize(&w.xdg[2])
+            .unwrap()
+            .join("telar/acme/seat-roots/s-000001/tmp");
+        assert_eq!(
+            prompt_env_for(&rpc, "s-000001")["TMPDIR"],
+            json!(seat_tmp.display().to_string())
+        );
+        let check = rpc.iter().find(|e| e.get("cacheCheck").is_some()).unwrap();
+        assert_eq!(check["cacheCheck"]["existedBeforeTurn"], json!(false));
+        assert_eq!(
+            check["cacheCheck"]["dir"],
+            json!(fs::canonicalize(&over_dir).unwrap().display().to_string())
+        );
+        assert!(!over_dir.join("stale.bin").exists());
+        assert_eq!(
+            fs::read_to_string(over_dir.join("fresh.bin")).unwrap(),
+            "fresh"
+        );
+        assert_eq!(
+            fs::read_to_string(under_dir.join("keep.bin")).unwrap(),
+            "within-cap"
+        );
+    }
+
+    #[test]
+    fn undeclared_temp_and_cache_env_overrides_are_normalized_to_seat_root() {
+        let w = World::new("acp-env-normalize");
+        let outside_tmp = w.dir.join("outside-tmp");
+        let undeclared_cache = w.xdg[2].join("telar/acme/shared-caches/undeclared");
+        fs::create_dir_all(&outside_tmp).unwrap();
+        fs::create_dir_all(&undeclared_cache).unwrap();
+        let tmp_str = outside_tmp.display().to_string();
+        let log_path = install_shared_cache_turn(
+            &w,
+            &json!({ "sessionId": "sess-norm-1", "writeArtifacts": true }),
+            &json!({ "TMPDIR": tmp_str, "TEMP": tmp_str, "TMP": tmp_str, "XDG_CACHE_HOME": undeclared_cache.display().to_string() }),
+            "sharedCaches: { declared: { maxBytes: 1024 } },",
+        );
+        w.host_once();
+
+        let env = prompt_env_for(&read_acp_log(&log_path), "s-000001");
+        let root = fs::canonicalize(&w.xdg[2])
+            .unwrap()
+            .join("telar/acme/seat-roots/s-000001");
+        for key in ["TMPDIR", "TEMP", "TMP"] {
+            assert_eq!(env[key], json!(root.join("tmp").display().to_string()));
+        }
+        assert_eq!(
+            env["XDG_CACHE_HOME"],
+            json!(root.join("cache").display().to_string())
+        );
+        assert!(!outside_tmp.join("tmp-file.txt").exists());
+        assert!(!undeclared_cache.join("cache-file.txt").exists());
+        assert!(root.join("tmp/tmp-file.txt").is_file());
+        assert!(root.join("cache/cache-file.txt").is_file());
     }
 }

@@ -78,6 +78,7 @@ export interface InstallationConfigBase<
   readonly sources?: SourcesConfig<Sources> | undefined;
   readonly slots?: Readonly<Record<string, number>> | undefined;
   readonly diskBudgetBytes?: number | undefined;
+  readonly sharedCaches?: Readonly<Record<string, { readonly maxBytes: number }>> | undefined;
 }
 
 interface ViewTrailProof<Row = unknown, A extends QueryArgs = QueryArgs> {
@@ -225,6 +226,7 @@ interface RuntimeConfigBase {
   readonly sources?: SourcesConfig<readonly AnySource[]> | undefined;
   readonly slots?: Readonly<Record<string, number>> | undefined;
   readonly diskBudgetBytes?: number | undefined;
+  readonly sharedCaches?: Readonly<Record<string, { readonly maxBytes: number }>> | undefined;
 }
 
 function isConfigBase(value: unknown): value is RuntimeConfigBase {

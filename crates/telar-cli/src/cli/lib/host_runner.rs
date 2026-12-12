@@ -1,10 +1,10 @@
-use super::acp_client::{finish_acp_turn, prepare_acp_turn, run_acp_turn};
+use super::acp_client::{PreparedSharedCaches, finish_acp_turn, prepare_acp_turn, run_acp_turn};
 use super::config::{HostConfig, ProfileConfig, SeatingMode};
 use super::draft::{OpenedTrail, engine_err};
 use super::home::{
     GateFault, GateFaultMap, InstallationHome, LegacyStuckNotice, RUNNER_ERRORS,
-    RUNNER_FAILURE_STUCK_PASSES, RunnerErrorRecord, SeatRunnerEntry, SeatRunnerRoute,
-    awaited_check_key, runner_notice_key,
+    RUNNER_FAILURE_STUCK_PASSES, RunnerErrorRecord, SeatRootPaths, SeatRunnerEntry,
+    SeatRunnerRoute, awaited_check_key, runner_notice_key,
 };
 use super::host::{bind_configured_seat, is_manual_role};
 use super::refusal::{cli_refusal, render_refusal};
@@ -843,19 +843,34 @@ fn ending_ref(
     Ok(None)
 }
 
+fn is_seat_ended_in_trail(engine: &Engine<SqliteTrailStore, ManualClock>, seat: &str) -> bool {
+    SeatId::new(seat)
+        .ok()
+        .and_then(|sid| engine.seats().get(&sid))
+        .is_some_and(|rec| rec.as_active().is_none())
+}
+
+pub(super) fn sweep_ended_seat_roots_for_engine(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    home: &InstallationHome,
+) -> Result<(), String> {
+    home.sweep_ended_seat_roots(|seat| is_seat_ended_in_trail(engine, seat))
+}
+
 pub(super) fn sweep_closed_seat_state(
     engine: &Engine<SqliteTrailStore, ManualClock>,
     home: &InstallationHome,
 ) -> Result<(), String> {
     let mut first_err = None;
     for seat in home.tracked_seat_state_ids()? {
-        let closed = SeatId::new(seat.as_str())
-            .ok()
-            .and_then(|sid| engine.seats().get(&sid))
-            .is_some_and(|rec| rec.as_active().is_none());
-        if closed && let Err(err) = home.clean_seat_private_state(&seat) {
+        if is_seat_ended_in_trail(engine, &seat)
+            && let Err(err) = home.clean_seat_private_state(&seat)
+        {
             first_err.get_or_insert(err);
         }
+    }
+    if let Err(err) = sweep_ended_seat_roots_for_engine(engine, home) {
+        first_err.get_or_insert(err);
     }
     first_err.map_or(Ok(()), Err)
 }
@@ -1583,6 +1598,20 @@ fn pass_runtime_seat(ctx: &mut SeatPassCtx<'_>, p: &ProfileConfig) -> Result<(),
 
 type WakeMeta<'a> = (Option<&'a TurnRecord>, Option<&'a str>, &'a str);
 
+fn prepare_runtime_seat_dirs(
+    home: &InstallationHome,
+    seat: &str,
+    cfg: &HostConfig,
+) -> Result<(SeatRootPaths, PreparedSharedCaches), String> {
+    let seat_root = home.ensure_seat_root(seat)?;
+    let mut shared_caches = PreparedSharedCaches::new();
+    for (name, cache) in &cfg.shared_caches {
+        let dir = home.prepare_shared_cache(name, cache.max_bytes)?;
+        shared_caches.insert(name.clone(), dir);
+    }
+    Ok((seat_root, shared_caches))
+}
+
 fn run_runtime_turn(
     ctx: &mut SeatPassCtx<'_>,
     profile: &ProfileConfig,
@@ -1596,8 +1625,14 @@ fn run_runtime_turn(
     let tb = state.completed_turns;
     let woken = normalize_case_ids(&ctx.seat.cases);
     let (seat, cfg) = (seat_context(ctx), ctx.config);
-    let ws = cfg.checkout_dir.as_path();
-    let inp = (sref, prompt.as_str(), ws, cfg.seating.wake_timeout_ms);
+    let (root, caches) = prepare_runtime_seat_dirs(ctx.home, &ctx.seat.id, cfg)?;
+    let inp = (
+        sref,
+        prompt.as_str(),
+        &root,
+        &caches,
+        cfg.seating.wake_timeout_ms,
+    );
     let (pv, req, dl) =
         match prepare_acp_turn((ctx.registry, &ctx.trail.engine), (&seat, profile), inp) {
             Ok(p) => p,
