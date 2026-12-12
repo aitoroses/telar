@@ -12,7 +12,9 @@ mod pool {
         gated_team, hold_after_group_gone, hold_turn_at, session_pass, test_cli_env, work_recorded,
     };
     use crate::cli::lib::seat_hold::{SeatHoldFile, claim_seat_hold};
+    use crate::cli::lib::seat_state::write_seat_state;
     use crate::cli::lib::turn_pool::DETACH_WAIT;
+    use crate::cli::lib::turn_pool_test::write_gate::{SeatWrite, hold_write};
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use core::time::Duration;
     use serde_json::json;
@@ -25,6 +27,7 @@ mod pool {
     use telar_core::world::{ManualClock, TimestampMs};
     use telar_powers::process::{ExitCode, Monotonic, current_pid, is_pgid_gone};
     use telar_scratch::scratch;
+    use telar_std::host::{SeatRunnerState, StuckReason, TurnPhase, TurnRecord};
 
     fn pass(session: &mut HostSession, now_ms: i64) {
         let clock = ManualClock::new(TimestampMs::new(now_ms));
@@ -173,42 +176,80 @@ mod pool {
     }
 
     #[test]
-    fn a_fatal_error_waits_for_a_worker_that_reaped_its_group_until_it_clears_the_seat() {
-        let root = scratch("host-fatal-reaped-worker").unwrap();
+    fn a_fatal_error_detaches_a_worker_stalled_in_its_spawn_write() {
+        assert_stalled_write_detaches("host-fatal-stall-spawn", SeatWrite::Spawn);
+    }
+
+    #[test]
+    fn a_fatal_error_detaches_a_worker_stalled_in_its_session_write() {
+        assert_stalled_write_detaches("host-fatal-stall-session", SeatWrite::Session);
+    }
+
+    #[test]
+    fn a_fatal_error_detaches_a_worker_stalled_in_its_write_after_it_reaped_its_group() {
+        let (state, turn) =
+            assert_stalled_write_detaches("host-fatal-stall-group-gone", SeatWrite::GroupGone);
+        let session = state.profile_sessions.values().next().unwrap();
+        assert_eq!(&turn.thread, session);
+    }
+
+    fn stuck_pgid(turn: &TurnRecord) -> u32 {
+        assert_eq!(turn.phase, TurnPhase::Stuck);
+        let Some(StuckReason::TurnExitUnproven { pgid: Some(pgid) }) = turn.reason else {
+            panic!(
+                "the seat is not stuck on its unproven exit: {:?}",
+                turn.reason
+            );
+        };
+        pgid
+    }
+
+    fn assert_stalled_write_detaches(label: &str, at: SeatWrite) -> (SeatRunnerState, TurnRecord) {
+        let root = scratch(label).unwrap();
         let env = test_cli_env(&root);
         let (team, home, cnt) = gated_team(&root, &env);
         let acp = json!({ "counter": cnt.display().to_string(), "blockUntilCancel": true, "ignoreCancel": true });
         fs::write(team.join("acp.json"), acp.to_string()).unwrap();
-        let (gone, release) = hold_after_group_gone();
-        let mut session = open_session(&team, &home);
+        let (held, release) = hold_write(&home, at);
+        let loaded = load_host_state(&team).unwrap();
+        ensure_trail_initialized(&loaded.config, &loaded.plugins, &home).unwrap();
+        let lock = Some(hold_host_lock(&home).unwrap());
+        let mut session = HostSession::from_loaded(team, loaded, home.clone(), lock);
         session_pass(&mut session, 1_797_069_600_000);
-        let (time, reads) = HeldTime::install(&mut session, 0);
-        let released = Arc::new(AtomicBool::new(false));
-        let (held_flag, held_home) = (Arc::clone(&released), home.clone());
-        let holder = thread::spawn(move || {
-            gone.recv().unwrap();
-            time.step_ms.store(detach_step_ms(), Ordering::SeqCst);
-            while reads.try_recv().is_ok() {}
-            for _ in 0..3 {
-                reads.recv().unwrap();
-            }
-            let pgid = held_home.read_seat_state("s-000001").unwrap().active_pgid;
-            held_flag.store(true, Ordering::SeqCst);
-            release.send(()).unwrap();
-            pgid
-        });
+        let after_teardown = matches!(at, SeatWrite::GroupGone);
+        if !after_teardown {
+            held.recv().unwrap();
+        }
+        assert!(hold_host_lock(&home).is_err());
 
         let utc = ManualClock::new(TimestampMs::new(1_797_069_605_000));
         session.fail_pass(&utc, &mut Vec::new()).unwrap();
-        assert!(
-            released.load(Ordering::SeqCst),
-            "the host gave up on a worker that had reaped its group"
-        );
-        assert!(holder.join().unwrap().is_some());
-        let state = home.read_seat_state("s-000001").unwrap();
-        assert!(state.active_pgid.is_none() && !state.launch_unresolved);
-        assert_eq!(work_recorded(&home), 1);
-        assert!(hold_host_lock(&home).is_ok());
+        if after_teardown {
+            held.recv().unwrap();
+        }
+        assert!(!session.has_turns());
+        drop(session);
+        let _contender = hold_host_lock(&home).unwrap();
+        let turn = home.read_turn("s-000001").unwrap().unwrap();
+        let pgid = stuck_pgid(&turn);
+        let record = home.state_dir.join("turns/s-000001.json");
+        let stuck = fs::read_to_string(&record).unwrap();
+        let next = SeatRunnerState {
+            launch_unresolved: true,
+            active_pgid: None,
+            ..home.read_seat_state("s-000001").unwrap()
+        };
+        let (writer_home, launch) = (home.clone(), next.clone());
+        let writer =
+            thread::spawn(move || write_seat_state(&writer_home, "s-000001", &launch).unwrap());
+
+        release.send(()).unwrap();
+        assert!(held.recv().is_err());
+        writer.join().unwrap();
+        assert_eq!(home.read_seat_state("s-000001").unwrap(), next);
+        assert_eq!(fs::read_to_string(&record).unwrap(), stuck);
+        assert!(is_pgid_gone(pgid));
+        (next, turn)
     }
 
     #[test]

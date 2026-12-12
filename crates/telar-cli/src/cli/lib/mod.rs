@@ -55,6 +55,7 @@ mod sdk;
 mod seam_ids;
 mod seat_hold;
 mod seat_identity;
+mod seat_state;
 mod secrets;
 mod send;
 mod show;
@@ -62,6 +63,8 @@ mod sources;
 mod status_view;
 mod suite;
 mod turn_pool;
+#[cfg(test)]
+mod turn_pool_test;
 mod turn_review;
 mod typescript;
 mod upgrade;

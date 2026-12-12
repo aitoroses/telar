@@ -1,4 +1,4 @@
-use self::turn_pass::{PassEnv, collect_turns, join_turns, run_one_seat};
+use self::turn_pass::{PassEnv, collect_turns, join_turns, mark_turn_exit_unproven, run_one_seat};
 use super::acp_client::{
     AcpRunOut, AcpTurnOutcome, PreparedSharedCaches, finish_acp_turn, prepare_acp_turn,
 };
@@ -8,15 +8,15 @@ use super::draft::{OpenedTrail, engine_err};
 use super::home::{
     GateFault, GateFaultMap, InstallationHome, LegacyStuckNotice, RUNNER_ERRORS,
     RUNNER_FAILURE_STUCK_PASSES, RunnerErrorRecord, SeatRootPaths, SeatRunnerEntry,
-    SeatRunnerRoute, awaited_check_key, runner_notice_key, write_seat_state,
+    SeatRunnerRoute, awaited_check_key, runner_notice_key,
 };
 use super::host::{HostMode, bind_configured_seat, is_manual_role};
 use super::host_lease::{self, Admission};
 use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::RunnerRegistry;
 use super::seat_hold::mark_working_unless_held;
-use super::seat_identity::is_manual_seat;
 use super::turn_pool::{TurnMeta, TurnPool, WorkerDone, WorkerTurn};
+use super::{seat_identity::is_manual_seat, seat_state::write_seat_state};
 use core::{mem, slice};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1523,12 +1523,17 @@ fn reconcile_active_launch(
     Ok(Some(ActiveLaunchGuard::LivePgid(pgid)))
 }
 
-type UnprovenWork<'a> = (Vec<String>, Option<String>, Option<&'a SeatWork>);
+type UnprovenWork<'a> = (
+    Vec<String>,
+    Option<String>,
+    Option<&'a SeatWork>,
+    Option<String>,
+);
 
 fn record_unproven_exit_stuck(
     home: &InstallationHome,
     (seat, role, state, guard): (&str, &str, &SeatRunnerState, ActiveLaunchGuard),
-    (cases, digest, work): UnprovenWork<'_>,
+    (cases, digest, work, session): UnprovenWork<'_>,
 ) -> Result<Option<PendingStuckNotice>, String> {
     let episode = unproven_exit_episode(seat, guard);
     let prev = home.read_turn(seat)?;
@@ -1538,7 +1543,7 @@ fn record_unproven_exit_stuck(
     let reason = StuckReason::TurnExitUnproven { pgid: guard.pgid() };
     let record = TurnRecord {
         seat: seat.to_owned(),
-        thread: prev.as_ref().map_or_default(|p| p.thread.clone()),
+        thread: session.unwrap_or_else(|| prev.as_ref().map_or_default(|p| p.thread.clone())),
         digest: digest.unwrap_or_else(|| prev.as_ref().map_or_default(|p| p.digest.clone())),
         told_turn: prev.as_ref().map_or_else(
             || format!("turn:{}", state.completed_turns),
@@ -1598,7 +1603,7 @@ where
         let notice = record_unproven_exit_stuck(
             ctx.home,
             (sid.as_str(), &role, &state, guard),
-            (cases, None, None),
+            (cases, None, None, None),
         )?;
         if let Some(item) = notice {
             report_seat_failure(err, sid.as_str(), &item.reason.summary())?;
@@ -1956,31 +1961,6 @@ fn runtime_idle_snapshot(ctx: &SeatPassCtx<'_>, id: &str, completed_turns: u64) 
         status: ThreadStatus::Idle,
         turn_marker: format!("turn:{completed_turns}"),
     }
-}
-
-fn mark_turn_exit_unproven(
-    ctx: &mut SeatPassCtx<'_>,
-    state: &SeatRunnerState,
-    guard: ActiveLaunchGuard,
-) -> Result<(), SeatPassError> {
-    let _ = sync_and_refresh_seat(ctx)?;
-    let cases = if ctx.seat.cases.is_empty() {
-        SeatId::new(ctx.seat.id.as_str())
-            .ok()
-            .map_or_else(Vec::new, |sid| {
-                seat_case_strings(&ctx.trail.engine.seat_cases(&sid))
-            })
-    } else {
-        seat_case_strings(&ctx.seat.cases)
-    };
-    let digest = ctx.seat.work.digest().ok();
-    let notice = record_unproven_exit_stuck(
-        ctx.home,
-        (&ctx.seat.id, &ctx.seat.role, state, guard),
-        (cases, digest, Some(&ctx.seat.work)),
-    )?;
-    ctx.pending_notices.extend(notice);
-    Ok(())
 }
 
 fn pass_runtime_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {

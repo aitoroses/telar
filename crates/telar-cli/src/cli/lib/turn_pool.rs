@@ -3,18 +3,21 @@ use super::acp_client::run_acp_turn as drive_runtime_turn;
 use super::acp_client::{AcpRunOut, AcpTurnHooks};
 use super::config::ProfileConfig;
 use super::home::InstallationHome;
-use super::home::write_seat_state;
 use super::host::HostMode;
 use super::host_runner::ActiveSeatInfo;
 #[cfg(test)]
 use super::host_runner_test::crash_seam::drive_with_crash_plan as drive_runtime_turn;
+use super::seat_state::write_seat_state_while;
+#[cfg(test)]
+use super::turn_pool_test::write_gate::stall_write;
 use core::mem;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, TryLockError};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use telar_core::protocol::CaseId;
 use telar_powers::process::{CallDeadline, LiveGroup, Monotonic, StdioRequest, Stopwatch};
@@ -63,7 +66,7 @@ struct InFlight {
     meta: TurnMeta,
     cancel: Arc<OnceLock<CallDeadline>>,
     group: Arc<OnceLock<LiveGroup>>,
-    abandoned: Arc<Mutex<bool>>,
+    abandoned: Arc<AtomicBool>,
     deadline: CallDeadline,
     killed: bool,
     window: Option<Duration>,
@@ -100,15 +103,8 @@ impl InFlight {
         if !waited || self.handle.is_finished() {
             return false;
         }
-        let mut abandoned = match self.abandoned.try_lock() {
-            Ok(held) => held,
-            Err(TryLockError::Poisoned(held)) => held.into_inner(),
-            Err(TryLockError::WouldBlock) => return false,
-        };
-        let unreaped = self.group.get().is_none_or(|group| group.exit().is_none());
-        *abandoned = unreaped;
-        drop(abandoned);
-        unreaped
+        self.abandoned.store(true, Ordering::SeqCst);
+        true
     }
 }
 
@@ -153,7 +149,7 @@ impl TurnPool {
         (pv, req, deadline, sref, prompt): TurnLaunch,
     ) -> Result<(), String> {
         let (cancel, group) = (Arc::new(OnceLock::new()), Arc::new(OnceLock::new()));
-        let abandoned = Arc::new(Mutex::new(false));
+        let abandoned = Arc::new(AtomicBool::new(false));
         let (seat, done) = (turn.seat.clone(), self.done_tx.clone());
         let mut hooks = WorkerHooks {
             turn,
@@ -326,37 +322,26 @@ struct WorkerHooks {
     turn: WorkerTurn,
     cancel: Arc<OnceLock<CallDeadline>>,
     group: Arc<OnceLock<LiveGroup>>,
-    abandoned: Arc<Mutex<bool>>,
+    abandoned: Arc<AtomicBool>,
     sent: bool,
 }
 
 impl WorkerHooks {
-    fn attached<T>(
-        &mut self,
-        act: impl FnOnce(&mut Self) -> Result<T, String>,
-    ) -> Result<T, String> {
-        let abandoned = Arc::clone(&self.abandoned);
-        let held = abandoned.lock().unwrap_or_else(PoisonError::into_inner);
-        let out = if *held {
-            Err(String::from(
-                "ACP_DETACHED: the host stopped waiting for this turn",
-            ))
-        } else {
-            act(self)
-        };
-        drop(held);
-        out
-    }
-
-    fn write_state(&mut self, change: impl FnOnce(&mut SeatRunnerState)) -> Result<(), String> {
+    fn save(&mut self, change: impl FnOnce(&mut SeatRunnerState)) -> Result<(), String> {
         let prev = self.turn.state.clone();
         change(&mut self.turn.state);
-        let saved = write_seat_state(&self.turn.home, &self.turn.seat, &self.turn.state);
+        let turn = &self.turn;
+        let saved = write_seat_state_while(&turn.home, &turn.seat, &turn.state, || {
+            if self.abandoned.load(Ordering::SeqCst) {
+                return Err(String::from(
+                    "ACP_DETACHED: the host stopped waiting for this turn",
+                ));
+            }
+            #[cfg(test)]
+            stall_write(&turn.home, self.group.get());
+            Ok(())
+        });
         saved.inspect_err(|_| self.turn.state = prev)
-    }
-
-    fn save(&mut self, change: impl FnOnce(&mut SeatRunnerState)) -> Result<(), String> {
-        self.attached(|hooks| hooks.write_state(change))
     }
 }
 
@@ -385,11 +370,9 @@ impl AcpTurnHooks for WorkerHooks {
 
     fn on_session(&mut self, sid: &str) -> Result<(), String> {
         let key = self.turn.profile_key.clone();
-        self.attached(|hooks| {
-            hooks.write_state(|s| drop(s.profile_sessions.insert(key, sid.to_owned())))?;
-            sid.clone_into(&mut hooks.turn.rec.thread);
-            hooks.turn.home.write_turn(&hooks.turn.rec)
-        })
+        self.save(|s| drop(s.profile_sessions.insert(key, sid.to_owned())))?;
+        sid.clone_into(&mut self.turn.rec.thread);
+        Ok(())
     }
 
     fn cancel_requested(&self) -> bool {

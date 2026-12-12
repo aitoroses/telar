@@ -2,10 +2,10 @@ use super::super::seat_hold::sweep_seat_holds;
 use super::super::turn_pool::{POLL_STEP, TurnEnd};
 use super::{
     ActiveLaunchGuard, ActiveSeatInfo, BTreeSet, Clock, HostConfig, InstallationHome, OpenedTrail,
-    PendingStuckNotice, RunnerRegistry, SeatPassCtx, SeatPassError, TurnMeta, TurnPool, Write,
-    collect_runtime_turn, find_seat_ask_since, finish_seat_pass, host_lease,
-    mark_turn_exit_unproven, pass_seat, read_seat_state, render_refusal, report_seat_failure,
-    seat_runner_id,
+    PendingStuckNotice, RunnerRegistry, SeatId, SeatPassCtx, SeatPassError, SeatRunnerState,
+    TurnMeta, TurnPool, Write, collect_runtime_turn, find_seat_ask_since, finish_seat_pass,
+    host_lease, pass_seat, read_seat_state, record_unproven_exit_stuck, render_refusal,
+    report_seat_failure, seat_case_strings, seat_runner_id, sync_and_refresh_seat,
 };
 
 pub(super) struct PassEnv<'a> {
@@ -103,4 +103,34 @@ fn mark_detached(ctx: &mut SeatPassCtx<'_>, pgid: Option<u32>) -> Result<(), Sea
     let state = read_seat_state(ctx.home, &ctx.seat.id)?;
     let guard = pgid.map_or(ActiveLaunchGuard::Unresolved, ActiveLaunchGuard::LivePgid);
     mark_turn_exit_unproven(ctx, &state, guard)
+}
+
+pub(super) fn mark_turn_exit_unproven(
+    ctx: &mut SeatPassCtx<'_>,
+    state: &SeatRunnerState,
+    guard: ActiveLaunchGuard,
+) -> Result<(), SeatPassError> {
+    let _ = sync_and_refresh_seat(ctx)?;
+    let cases = if ctx.seat.cases.is_empty() {
+        SeatId::new(ctx.seat.id.as_str())
+            .ok()
+            .map_or_else(Vec::new, |sid| {
+                seat_case_strings(&ctx.trail.engine.seat_cases(&sid))
+            })
+    } else {
+        seat_case_strings(&ctx.seat.cases)
+    };
+    let digest = ctx.seat.work.digest().ok();
+    let session = ctx
+        .profiles
+        .get(state.active_profile_index)
+        .and_then(|profile| state.profile_sessions.get(&profile.key()))
+        .cloned();
+    let notice = record_unproven_exit_stuck(
+        ctx.home,
+        (&ctx.seat.id, &ctx.seat.role, state, guard),
+        (cases, digest, Some(&ctx.seat.work), session),
+    )?;
+    ctx.pending_notices.extend(notice);
+    Ok(())
 }
