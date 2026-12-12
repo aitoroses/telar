@@ -3,7 +3,8 @@ mod lib;
 pub use self::lib::{
     ASK_INPUT, ActiveProjectionHead, ActiveProjectionInputs, CHECKPOINT_FORMAT_VERSION,
     CaseGateContext, CaseTiming, EngineCheckpoint, OpenAsk, ProjectionHead, REPLY_INPUT,
-    REPLY_READ_INPUT, RecordedWork, SeatActs, SeatProjection, SeatReply, WorldReducer,
+    REPLY_READ_INPUT, RecordedWork, SeatActs, SeatInput, SeatProjection, SeatQuestion, SeatReply,
+    WorldReducer,
 };
 pub use self::lib::{
     AckStatus, ActionOutcome, ActiveWait, Admission, AdmittedAnswer, AdoptionPlan, AnswerNeed,

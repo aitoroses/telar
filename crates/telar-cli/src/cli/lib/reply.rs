@@ -154,13 +154,13 @@ fn append_reply(
     answer: &str,
 ) -> Result<TrailReply, String> {
     let engine = &opened.engine;
-    let asker = engine.open_asks().iter().find_map(|(seat, asks)| {
-        let open = asks.iter().any(|(id, _, _)| id == ask_id.as_str());
-        open.then(|| SeatId::new(seat).ok()).flatten()
-    });
-    let active =
-        asker.filter(|sid| (engine.seats().get(sid)).is_some_and(|r| r.as_active().is_some()));
-    let seat = active.ok_or_else(|| render_refusal(&not_open(ask_id)))?;
+    let asker = engine
+        .open_questions()
+        .into_iter()
+        .find(|q| &q.id == ask_id);
+    let seat = asker
+        .map(|q| q.seat)
+        .ok_or_else(|| render_refusal(&not_open(ask_id)))?;
     let record = json!({"askId": ask_id.as_str(), "seat": seat.as_str(), "answer": answer});
     let obs = build_input_observation(engine, REPLY_INPUT, record)?;
     let provenance = format!("{REPLY_INPUT}:{ask_id}");

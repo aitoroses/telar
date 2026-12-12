@@ -180,7 +180,7 @@ pub(super) fn adopt_collected_turn(
     };
     if let Some(payload) = out.2.as_object_mut() {
         if let Some(ask) = ask {
-            payload.insert(String::from("asked"), Value::String(ask.question));
+            payload.insert(String::from("asked"), Value::String(ask));
         }
         if let Some(flag) = flag {
             payload.insert(String::from(flag), Value::Bool(true));

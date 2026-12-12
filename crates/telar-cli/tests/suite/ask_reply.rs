@@ -10,7 +10,9 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use telar_core::case::{ASK_INPUT, Engine, REPLY_INPUT, SeatProjection, replay_from_store};
+    use telar_core::case::{
+        ASK_INPUT, Engine, REPLY_INPUT, REPLY_READ_INPUT, SeatProjection, replay_from_store,
+    };
     use telar_core::protocol::{
         InstallationSpec, NamespacedName, NonEmptyString, RoleName, ValidatorRegistry,
     };
@@ -360,6 +362,25 @@ mod tests {
         (e, bound.unwrap().seat_id)
     }
 
+    fn compact_replies(e: &SqlEngine, seat: &SeatId) -> usize {
+        let (vals, mut evals) = (ValidatorRegistry::new(), EvaluatorRegistry::new());
+        let full = replay_from_store(e.store(), &vals).unwrap();
+        for target in [Some(seat.as_str()), None] {
+            let inputs = e.store().read_active_projection(target).unwrap();
+            let proj = SeatProjection::from_active_inputs(inputs, &[], (&vals, &mut evals));
+            let seats = slice::from_ref(seat);
+            let world = proj
+                .unwrap()
+                .build_world_for_seats(seats, (&vals, &mut evals));
+            assert_eq!(
+                world.seat_replies(seat),
+                full.seat_replies(seat),
+                "{target:?}"
+            );
+        }
+        full.seat_replies(seat).len()
+    }
+
     #[test]
     fn compact_show_keeps_questions_asked_before_the_seat_was_held_again() {
         let dir = scratch("ask-reply-projection").unwrap();
@@ -370,17 +391,10 @@ mod tests {
         input(&mut e, ASK_INPUT, asked("Which tag?"), seat.to_string());
         rehold(&mut e, &seat, "model-a");
         let val = json!({"askId": q1, "seat": seat.as_str(), "answer": "main"});
-        input(&mut e, REPLY_INPUT, val, format!("{REPLY_INPUT}:{q1}"));
-        let (vals, mut evals) = (ValidatorRegistry::new(), EvaluatorRegistry::new());
-        let full = replay_from_store(e.store(), &vals).unwrap();
-        assert_eq!(full.seat_replies(&seat).len(), 1);
-        for target in [Some(seat.as_str()), None] {
-            let inputs = e.store().read_active_projection(target).unwrap();
-            let proj = SeatProjection::from_active_inputs(inputs, &[], (&vals, &mut evals));
-            let world = proj
-                .unwrap()
-                .build_world_for_seats(slice::from_ref(&seat), (&vals, &mut evals));
-            assert_eq!(world.seat_replies(&seat), full.seat_replies(&seat));
-        }
+        let id = input(&mut e, REPLY_INPUT, val, format!("{REPLY_INPUT}:{q1}"));
+        assert_eq!(compact_replies(&e, &seat), 1);
+        let read = json!({"seat": seat.as_str(), "replyId": id});
+        input(&mut e, REPLY_READ_INPUT, read, seat.to_string());
+        assert_eq!(compact_replies(&e, &seat), 0);
     }
 }

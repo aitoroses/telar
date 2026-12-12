@@ -11,12 +11,11 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use telar_core::case::{ASK_INPUT, Engine, Refusal};
-use telar_core::protocol::{ExactJson, JsonInteger, NamespacedName};
+use telar_core::case::{ASK_INPUT, Engine, Refusal, SeatInput};
+use telar_core::protocol::NamespacedName;
 use telar_core::seat::SeatId;
 use telar_core::trail::{
-    ExtensionObservation, ExtensionPoint, Fact, InputDigest, Seq, StepIndex, StoredEntry,
-    TrailStore,
+    ExtensionObservation, ExtensionPoint, InputDigest, Seq, StepIndex, TrailStore,
 };
 use telar_core::world::{Clock, ManualClock};
 use telar_powers::process::ExitCode;
@@ -222,93 +221,22 @@ pub(super) fn find_seat_ask_since(
     store: &SqliteTrailStore,
     seat: &str,
     after_seq: u64,
-) -> Result<Option<TrailAsk>, String> {
+) -> Result<Option<String>, String> {
     let stored = Seq::new(after_seq)
         .map_or_else(|| store.read_all(), |seq| store.read_since(seq))
         .map_err(|e| format!("TRAIL_ERROR: {e}"))?;
-    let mut found = None;
-    for entry in stored {
-        if let Some(ask) = parse_ask_entry(entry)
-            && ask.seat == seat
-        {
-            found = Some(ask);
-        }
-    }
-    Ok(found)
-}
-
-pub(super) fn open_inbox_from_trail(
-    engine: &Engine<SqliteTrailStore, ManualClock>,
-) -> Vec<TrailAsk> {
-    let mut out = Vec::new();
-    for (seat, items) in engine.open_asks() {
-        let active = SeatId::new(seat)
-            .ok()
-            .and_then(|sid| engine.seats().get(&sid))
-            .is_some_and(|rec| rec.as_active().is_some());
-        if active {
-            let obs = engine.extension_observations();
-            for (id, at, idx) in items {
-                let o = StepIndex::new(*idx).and_then(|s| obs.get(&s));
-                out.extend(o.and_then(|o| parse_ask_obs(id.clone(), *at, o)));
-            }
-        }
-    }
-    out.sort_by(|a, b| {
-        a.asked_at_ms
-            .cmp(&b.asked_at_ms)
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    out
-}
-
-fn parse_ask_entry(stored: StoredEntry) -> Option<TrailAsk> {
-    if stored.kind != "extension-observed" {
-        return None;
-    }
-    let id = stored.id.clone();
-    let at_ms = stored.at_ms;
-    let entry = stored.check().ok()?;
-    let Fact::ExtensionObserved(obs) = entry.fact() else {
-        return None;
-    };
-    parse_ask_obs(id, at_ms, obs)
-}
-
-fn parse_ask_obs(id: String, at_ms: i64, obs: &ExtensionObservation) -> Option<TrailAsk> {
-    let ExtensionPoint::Input(point_name) = obs.point() else {
-        return None;
-    };
-    if point_name.as_str() != ASK_INPUT {
-        return None;
-    }
-    let ext = obs.extensions()?;
-    let payload = ext.exact_entries().get(point_name)?;
-    let seat = payload.get("seat").and_then(ExactJson::as_str)?.to_owned();
-    let role = payload.get("role").and_then(ExactJson::as_str)?.to_owned();
-    let question = payload
-        .get("question")
-        .and_then(ExactJson::as_str)?
-        .to_owned();
-    let cases = payload
-        .get("cases")
-        .and_then(ExactJson::as_array)
-        .map_or_default(|arr| {
-            arr.iter()
-                .filter_map(ExactJson::as_str)
-                .map(ToOwned::to_owned)
-                .collect()
-        });
-    let asked_at_ms = payload
-        .get("askedAtMs")
-        .and_then(JsonInteger::from_exact)
-        .map_or(at_ms, JsonInteger::as_i64);
-    Some(TrailAsk {
-        id,
-        seat,
-        role,
-        cases,
-        question,
-        asked_at_ms,
-    })
+    let asks = stored
+        .into_iter()
+        .filter(|e| e.kind == "extension-observed");
+    let inputs = asks.filter_map(|raw| SeatInput::from_entry(&raw.check().ok()?).ok()?);
+    Ok(inputs
+        .filter_map(|input| match input {
+            SeatInput::Ask {
+                seat: asker,
+                question,
+                ..
+            } if asker.as_str() == seat => Some(question),
+            SeatInput::Ask { .. } | SeatInput::Reply { .. } | SeatInput::ReplyRead { .. } => None,
+        })
+        .next_back())
 }

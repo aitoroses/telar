@@ -76,7 +76,6 @@ pub(super) fn note_section_delta(before: (i64, i64), after: (i64, i64)) {
 mod tests {
     use super::super::Streams;
     use super::super::args::Format;
-    use super::super::ask::open_inbox_from_trail;
     use super::super::case_view::{CaseCmd, CaseMode, PagerMode, cmd_case};
     use super::super::cases_view::{CasesCmd, cmd_cases};
     use super::super::completion::{
@@ -950,7 +949,7 @@ export const call = demo.call;
         let inspected =
             open_trail_from(&large_home, TrailMode::Inspect, InstallationSource::None).unwrap();
         let before = inspected.engine.store().handle().query_count();
-        let asks = open_inbox_from_trail(&inspected.engine);
+        let asks = inspected.engine.open_questions();
         assert_eq!(inspected.engine.store().handle().query_count(), before);
         assert_eq!(asks.len(), 1);
         drop(inspected);

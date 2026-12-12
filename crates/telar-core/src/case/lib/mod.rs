@@ -69,7 +69,9 @@ pub use self::refusal::Refusal;
 pub use self::replay::{
     ReplayedWorld, replay_from_store, replay_from_store_with, replay_view_from_store_with,
 };
-pub use self::reply::{ASK_INPUT, REPLY_INPUT, REPLY_READ_INPUT, SeatReply};
+pub use self::reply::{
+    ASK_INPUT, REPLY_INPUT, REPLY_READ_INPUT, SeatInput, SeatQuestion, SeatReply,
+};
 pub use self::wait_withdraw::ActiveWait;
 
 use self::delivery::{PendingDelivery, RecordedMessage};

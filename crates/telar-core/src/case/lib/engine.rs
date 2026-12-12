@@ -26,7 +26,7 @@ use super::queries::{
 };
 use super::queries::{case_debts, compute_case_open_receipts};
 use super::replay::{ReplayedWorld, replay_entries_with, replay_from_store_with_specs};
-use super::reply::{SeatReply, seat_replies};
+use super::reply::{SeatQuestion, SeatReply, open_questions, seat_replies};
 use super::rule_version::RuleVersion;
 use super::table_apply::awaited_checks_for_record;
 use super::wait_withdraw::{ActiveWait, run_record_wait, run_withdraw_case};
@@ -34,7 +34,7 @@ use super::{
     ActionOutcome, AwaitedCheck, CaseSnapshot, CheckOutcome, ExactCheckArgs, PendingAction,
     ReadScope, ReadSnapshot, ReplayError, WorldReducer,
 };
-use super::{CaseTiming, OpenAsk, RecordedWork, SeatActs};
+use super::{CaseTiming, RecordedWork, SeatActs};
 use crate::protocol::CasesHash;
 use crate::protocol::{
     CaseId, CasesSpec, CheckId, DataMap, FactId, InstallationSpec, NamespacedName, NonEmptyString,
@@ -377,16 +377,14 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         self.reducer.table().cases.values().map(|r| &r.snapshot)
     }
     #[must_use]
-    pub const fn open_asks(&self) -> &BTreeMap<String, Vec<OpenAsk>> {
-        &self.reducer.table().open_asks
+    pub fn seat_replies(&self, seat: &SeatId) -> Vec<SeatReply> {
+        let r = &self.reducer;
+        seat_replies(r.table(), r.extension_observations(), seat)
     }
     #[must_use]
-    pub fn seat_replies(&self, seat: &SeatId) -> Vec<SeatReply> {
-        seat_replies(
-            self.reducer.table(),
-            self.reducer.extension_observations(),
-            seat,
-        )
+    pub fn open_questions(&self) -> Vec<SeatQuestion> {
+        let r = &self.reducer;
+        open_questions(r.table(), r.extension_observations())
     }
     #[must_use]
     pub fn cost_index(&self) -> (&SeatActs, &[RecordedWork]) {

@@ -13,7 +13,8 @@ mod tests {
     };
     use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::{
-        ExtensionObservation, ExtensionPoint, InputDigest, MemoryTrailStore, StepIndex, TrailStore,
+        ExtensionObservation, ExtensionPoint, InputDigest, MemoryTrailStore, StepIndex,
+        StoredEntry, TrailStore,
     };
     use telar_core::world::{ManualClock, NoEvaluators, TimestampMs};
 
@@ -29,19 +30,38 @@ mod tests {
         Engine::new(spec, store, clock, vals, (Box::new(NoEvaluators), None)).unwrap()
     }
 
-    fn observation(e: &TestEngine, name: &str, val: Value) -> ExtensionObservation {
+    fn observation(
+        e: &TestEngine,
+        name: &str,
+        val: Value,
+        extra: &[(&str, Value)],
+    ) -> ExtensionObservation {
         let next = e.extension_observations().keys().next_back();
         let step = StepIndex::new(next.map_or(0, |s| s.as_u64().saturating_add(1))).unwrap();
         let name = NamespacedName::new(name).unwrap();
         let digest = InputDigest::from_call(&val, None).unwrap();
         let point = ExtensionPoint::Input(name.clone());
-        ExtensionObservation::new(step, point, digest, BTreeMap::from([(name, val)])).unwrap()
+        let mut entries = BTreeMap::from([(name, val)]);
+        entries.extend(
+            extra
+                .iter()
+                .map(|(k, v)| (NamespacedName::new(*k).unwrap(), v.clone())),
+        );
+        ExtensionObservation::new(step, point, digest, entries).unwrap()
+    }
+
+    fn input_with(
+        e: &mut TestEngine,
+        (name, val, by): (&str, Value, &str),
+        extra: &[(&str, Value)],
+    ) -> Result<String, EngineError> {
+        let obs = observation(e, name, val, extra);
+        let entry = e.record_extension_observation(obs, Some(by.to_owned()))?;
+        Ok(entry.id().as_str().to_owned())
     }
 
     fn input(e: &mut TestEngine, name: &str, val: Value, by: &str) -> Result<String, EngineError> {
-        let obs = observation(e, name, val);
-        let entry = e.record_extension_observation(obs, Some(by.to_owned()))?;
-        Ok(entry.id().as_str().to_owned())
+        input_with(e, (name, val, by), &[])
     }
 
     fn ask(e: &mut TestEngine, seat: &SeatId, question: &str) -> String {
@@ -79,20 +99,88 @@ mod tests {
     }
 
     fn replay_tampered(e: &TestEngine, from: &str, to: &str) -> Result<(), ReplayError> {
-        replay_from_store(&tampered(e, from, to), e.validators()).map(|_| ())
-    }
-
-    fn tampered(e: &TestEngine, from: &str, to: &str) -> MemoryTrailStore {
-        let mut entries = e.store().read_all().unwrap();
-        for x in entries
-            .iter_mut()
-            .filter(|x| x.kind == "extension-observed")
-        {
+        replay_edited(e, |x| {
             let raw = x.payload.to_json_string().replace(from, to);
             x.payload = parse_exact_json(&raw).unwrap();
-        }
+        })
+    }
+
+    fn replay_edited(e: &TestEngine, edit: impl Fn(&mut StoredEntry)) -> Result<(), ReplayError> {
+        replay_from_store(&edited(e, edit), e.validators()).map(|_| ())
+    }
+
+    fn edited(e: &TestEngine, edit: impl Fn(&mut StoredEntry)) -> MemoryTrailStore {
+        let mut entries = e.store().read_all().unwrap();
+        let observed = entries
+            .iter_mut()
+            .filter(|x| x.kind == "extension-observed");
+        observed.for_each(edit);
         let artifacts = e.store().read_spec_artifacts().unwrap();
         MemoryTrailStore::from_parts(artifacts, entries)
+    }
+
+    fn open_roles(e: &TestEngine) -> Vec<(String, String)> {
+        let rows = e.open_questions().into_iter();
+        rows.map(|q| (q.id.to_string(), q.role.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn an_input_reads_only_its_own_payload_and_its_provenance_owns_it() {
+        let (mut e, seat) = seated();
+        let other = self::seat(&mut e);
+        let q = ask(&mut e, &seat, "Which branch?");
+        let before = e.store().read_all().unwrap().len();
+        let foreign = json!({"seat": other.as_str(), "question": "Which tag?"});
+        assert!(refused(&input(&mut e, ASK_INPUT, foreign, seat.as_str())));
+        let answer = json!({"askId": q, "seat": seat.as_str(), "answer": "main"});
+        let by = format!("{REPLY_INPUT}:{q}");
+        let decoy = [(ASK_INPUT, json!({"seat": other.as_str(), "question": "x"}))];
+        assert!(refused(&input_with(
+            &mut e,
+            (REPLY_INPUT, answer, &by),
+            &decoy
+        )));
+        assert_eq!(e.store().read_all().unwrap().len(), before);
+        reply(&mut e, &seat, &q).unwrap();
+        assert_eq!(replay_edited(&e, |_| {}), Ok(()));
+        let (mine, theirs) = (seat.to_string(), other.to_string());
+        let moved = replay_edited(&e, |x| {
+            if x.provenance.r#ref.as_deref() == Some(mine.as_str()) {
+                x.provenance.r#ref = Some(theirs.clone());
+            }
+        });
+        assert!(
+            matches!(moved, Err(ReplayError::InvalidReply { .. })),
+            "{moved:?}"
+        );
+        let extra = format!("{{\"{ASK_INPUT}\":{{\"seat\":\"{other}\"}},\"{REPLY_INPUT}\":");
+        let decoyed = replay_tampered(&e, &format!("{{\"{REPLY_INPUT}\":"), &extra);
+        assert!(
+            matches!(decoyed, Err(ReplayError::InvalidReply { .. })),
+            "{decoyed:?}"
+        );
+    }
+
+    #[test]
+    fn a_question_takes_its_role_from_its_seat_live_and_on_replay() {
+        let (mut e, seat) = seated();
+        let bare = json!({"seat": seat.as_str(), "question": "No role?"});
+        let q1 = input(&mut e, ASK_INPUT, bare, seat.as_str()).unwrap();
+        let wrong = json!({"seat": seat.as_str(), "role": "lead", "question": "Wrong role?"});
+        let q2 = input(&mut e, ASK_INPUT, wrong, seat.as_str()).unwrap();
+        let owner = String::from("owner");
+        assert_eq!(open_roles(&e), [(q1, owner.clone()), (q2, owner)]);
+        let clock = ManualClock::new(TimestampMs::new(100));
+        let (store, vals) = (edited(&e, |_| {}), ValidatorRegistry::new());
+        let reopened: TestEngine = Engine::open_existing(
+            store,
+            clock,
+            vals,
+            (Box::new(NoEvaluators), |_hook| Ok(None)),
+        )
+        .unwrap();
+        assert_eq!(open_roles(&reopened), open_roles(&e));
     }
 
     #[test]
@@ -144,7 +232,7 @@ mod tests {
         let by = format!("{REPLY_INPUT}:{q1}");
         assert!(refused(&input(&mut e, REPLY_INPUT, blank, &by)));
         assert_eq!(e.store().read_all().unwrap().len(), before);
-        assert_eq!(e.open_asks()[seat.as_str()].len(), 1);
+        assert_eq!(e.open_questions().len(), 1);
     }
 
     #[test]
@@ -156,11 +244,12 @@ mod tests {
             refused(&reply(&mut e, &seat, &q1)),
             "a question is answered once"
         );
-        let open: Vec<&str> = e.open_asks()[seat.as_str()]
+        let open: Vec<String> = e
+            .open_questions()
             .iter()
-            .map(|a| a.0.as_str())
+            .map(|q| q.id.to_string())
             .collect();
-        assert_eq!(open, [q2.as_str()], "identical questions stay distinct");
+        assert_eq!(open, [q2], "identical questions stay distinct");
         let replies = e.seat_replies(&seat);
         let rows: Vec<_> = replies
             .iter()
@@ -198,8 +287,8 @@ mod tests {
         reply(&mut e, &seat, &q1).unwrap();
         e.close_seat(&seat).unwrap();
         assert_eq!(
-            (e.open_asks().get(seat.as_str()), e.seat_replies(&seat)),
-            (None, vec![])
+            (e.open_questions(), e.seat_replies(&seat)),
+            (vec![], vec![])
         );
         let replayed = replay_from_store(e.store(), e.validators()).unwrap();
         assert_eq!(replayed.seat_replies(&seat), []);
