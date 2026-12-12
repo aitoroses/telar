@@ -6,6 +6,7 @@ struct CaseCounters {
     trail_opens: u64,
     case_rows: usize,
     status_sql_stmts: u64,
+    completion_sql_stmts: u64,
     facts_replayed: u64,
     section_stats: Vec<(i64, i64)>,
 }
@@ -47,6 +48,13 @@ pub(super) fn note_status_sql(stmts: u64) {
     });
 }
 
+pub(super) fn note_completion_sql(stmts: u64) {
+    COUNTERS.with(|c| {
+        let mut s = c.borrow_mut();
+        s.completion_sql_stmts = s.completion_sql_stmts.saturating_add(stmts);
+    });
+}
+
 pub(super) fn note_section_delta(before: (i64, i64), after: (i64, i64)) {
     COUNTERS.with(|c| {
         c.borrow_mut().section_stats.push((
@@ -63,6 +71,9 @@ mod tests {
     use super::super::ask::open_inbox_from_trail;
     use super::super::case_view::{CaseCmd, CaseMode, PagerMode, cmd_case};
     use super::super::cases_view::{CasesCmd, cmd_cases};
+    use super::super::completion::{
+        CompletionStats, cases_with_prefix_env_stats, completion_vocab_in, seats_in,
+    };
     use super::super::config_update::cmd_update;
     use super::super::draft::{TrailMode, open_trail_from};
     use super::super::home::{CliEnv, ENGINE_CHECKPOINT, InstallationHome, Terminal};
@@ -89,7 +100,7 @@ mod tests {
     use telar_core::world::{Clock, TimestampMs};
     use telar_powers::process::ExitCode;
     use telar_scratch::scratch;
-    use telar_view::build::{CasesFilter, ListLayout, PhaseFilter, StoryMode};
+    use telar_view::build::{CasesFilter, InstanceVocab, ListLayout, PhaseFilter, StoryMode};
     use telar_view::layout::Toggle;
 
     fn test_env(root: &Path, seat: Option<&str>) -> CliEnv {
@@ -939,5 +950,148 @@ export const call = demo.call;
         drop(inspected);
 
         assert_upgraded_trail_inbox(&large_root, &large_home, cmd, small_c.status_sql_stmts);
+    }
+
+    type CompletionItem = (String, Option<String>);
+    type CountedCaseCompletion = (Vec<CompletionItem>, CompletionStats, CaseCounters);
+    type CountedSeatsVocab = (
+        Vec<CompletionItem>,
+        CaseCounters,
+        Option<InstanceVocab>,
+        CaseCounters,
+    );
+
+    fn run_counted_case_completion(
+        root: &Path,
+        seat: Option<&str>,
+        prefix: &str,
+    ) -> CountedCaseCompletion {
+        COUNTERS.with(|c| *c.borrow_mut() = CaseCounters::default());
+        let (cands, stats) = cases_with_prefix_env_stats(&test_env(root, seat), prefix);
+        let entries = cands
+            .into_iter()
+            .map(|c| {
+                (
+                    c.get_value().to_string_lossy().into_owned(),
+                    c.get_help().map(ToString::to_string),
+                )
+            })
+            .collect();
+        let counters = COUNTERS.with(|c| c.borrow().clone());
+        (entries, stats, counters)
+    }
+
+    fn run_counted_seats_and_vocab(root: &Path, seat: Option<&str>) -> CountedSeatsVocab {
+        let env = test_env(root, seat);
+        COUNTERS.with(|c| *c.borrow_mut() = CaseCounters::default());
+        let seats = seats_in(&env)
+            .into_iter()
+            .map(|c| {
+                (
+                    c.get_value().to_string_lossy().into_owned(),
+                    c.get_help().map(ToString::to_string),
+                )
+            })
+            .collect();
+        let seat_c = COUNTERS.with(|c| c.borrow().clone());
+        COUNTERS.with(|c| *c.borrow_mut() = CaseCounters::default());
+        let vocab = completion_vocab_in(&env);
+        let vocab_c = COUNTERS.with(|c| c.borrow().clone());
+        (seats, seat_c, vocab, vocab_c)
+    }
+
+    fn assert_warm_and_cold_seats_vocab(
+        small_root: &Path,
+        large_root: &Path,
+        seat: Option<&str>,
+        ckpt: &Path,
+    ) {
+        let (small_seats, seat_small_c, small_vocab, vocab_small_c) =
+            run_counted_seats_and_vocab(small_root, None);
+        let (large_seats, seat_large_c, large_vocab, vocab_large_c) =
+            run_counted_seats_and_vocab(large_root, None);
+        let (scoped_seats, scoped_seat_c, scoped_vocab, scoped_vocab_c) =
+            run_counted_seats_and_vocab(large_root, seat);
+        for c in [
+            &seat_small_c,
+            &seat_large_c,
+            &vocab_small_c,
+            &vocab_large_c,
+            &scoped_seat_c,
+            &scoped_vocab_c,
+        ] {
+            assert_eq!((c.trail_opens, c.facts_replayed), (1, 0));
+        }
+        assert_eq!(
+            seat_large_c.completion_sql_stmts,
+            seat_small_c.completion_sql_stmts
+        );
+        assert_eq!(
+            vocab_large_c.completion_sql_stmts,
+            vocab_small_c.completion_sql_stmts
+        );
+        assert!(!small_seats.is_empty() && small_vocab.is_some());
+
+        fs::remove_file(ckpt).unwrap();
+        let (cold_seats, _, cold_vocab, _) = run_counted_seats_and_vocab(large_root, None);
+        let (cold_scoped_seats, _, cold_scoped_vocab, _) =
+            run_counted_seats_and_vocab(large_root, seat);
+        assert_eq!((cold_seats, cold_vocab), (large_seats, large_vocab));
+        assert_eq!(
+            (cold_scoped_seats, cold_scoped_vocab),
+            (scoped_seats, scoped_vocab)
+        );
+        assert!(!ckpt.exists());
+    }
+
+    #[test]
+    fn warm_completion_opens_once_replays_zero_keeps_sql_constant_and_matches_cold() {
+        let (small_root, _) = setup_section_home("cli-f1c3-comp-small", 5);
+        let (large_root, large_home) = setup_section_home("cli-f1c3-comp-large", 100);
+        let render_at = TimestampMs::new(1_800_000_061_500);
+        let seat = Some("sec-open/s-000001");
+
+        let (small_inst, large_inst, small_seat, large_seat) = with_fixed_now(render_at, || {
+            (
+                run_counted_case_completion(&small_root, None, ""),
+                run_counted_case_completion(&large_root, None, ""),
+                run_counted_case_completion(&small_root, seat, ""),
+                run_counted_case_completion(&large_root, seat, ""),
+            )
+        });
+        for (_, stats, c) in [&small_inst, &large_inst, &small_seat, &large_seat] {
+            assert!(stats.used_fast_path);
+            assert_eq!(stats.entries_read, 0);
+            assert_eq!((c.trail_opens, c.facts_replayed), (1, 0));
+        }
+        assert_eq!(
+            large_inst.2.completion_sql_stmts,
+            small_inst.2.completion_sql_stmts
+        );
+        assert_eq!(
+            large_seat.2.completion_sql_stmts,
+            small_seat.2.completion_sql_stmts
+        );
+
+        let (unk, _, unk_c) =
+            run_counted_case_completion(&large_root, Some("sec-open/s-999999"), "");
+        assert_eq!(unk, Vec::new());
+        assert_eq!((unk_c.trail_opens, unk_c.facts_replayed), (1, 0));
+
+        let ckpt = large_home.state_dir.join(ENGINE_CHECKPOINT);
+        assert_warm_and_cold_seats_vocab(&small_root, &large_root, seat, &ckpt);
+
+        let (cold_inst, cold_seat) = with_fixed_now(render_at, || {
+            (
+                run_counted_case_completion(&large_root, None, ""),
+                run_counted_case_completion(&large_root, seat, ""),
+            )
+        });
+        assert!(!cold_inst.1.used_fast_path && !cold_seat.1.used_fast_path);
+        assert_eq!((cold_inst.2.trail_opens, cold_seat.2.trail_opens), (1, 1));
+        assert!(cold_inst.2.facts_replayed >= 100 && cold_seat.2.facts_replayed >= 100);
+        assert_eq!(cold_inst.0, large_inst.0);
+        assert_eq!(cold_seat.0, large_seat.0);
+        assert!(!ckpt.exists());
     }
 }

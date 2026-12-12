@@ -473,10 +473,28 @@ export function call(frame) {
         total
     }
 
+    fn persist_warm_checkpoint(home: &Home) -> PathBuf {
+        let store = open_granted_store(home.trail().parent().unwrap());
+        let eng = Engine::open_existing(
+            store,
+            ManualClock::new(TimestampMs::new(1_000)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), |_| Ok(None)),
+        )
+        .unwrap();
+        let ckpt = eng.export_checkpoint().unwrap().unwrap();
+        let state_dir = home.state_dir();
+        fs::create_dir_all(&state_dir).unwrap();
+        let path = state_dir.join("engine-checkpoint.json");
+        write_atomic(&path, &serde_json::to_string(&ckpt).unwrap());
+        path
+    }
+
     #[test]
     fn completion_over_500_cases_returns_open_first_via_bounded_work() {
         let home = Home::fixture("s5-comp-501");
         let total_facts = build_large_trail(&home, 501);
+        let ckpt_path = persist_warm_checkpoint(&home);
         let (cfg, data, state) = (
             home.root.join("xdg-config"),
             home.root.join("xdg-data"),
@@ -486,13 +504,8 @@ export function call(frame) {
         let all_report = complete_cases_with_stats_in(&home.config, &cfg, &data, &state, "");
         assert!(all_report.stats.used_fast_path);
         assert!(all_report.stats.candidate_ids <= 200);
-        assert!(all_report.stats.entries_read > 0);
-        assert!(
-            all_report.stats.entries_read < total_facts,
-            "expected bounded entries_read < {total_facts}, got {}",
-            all_report.stats.entries_read
-        );
-        let all = all_report.entries;
+        assert_eq!(all_report.stats.entries_read, 0);
+        let all = &all_report.entries;
         assert_eq!(all.first().map(|(id, _)| id.as_str()), Some("c-000501"));
         assert_eq!(all.get(1).map(|(id, _)| id.as_str()), Some("c-000001"));
         assert_eq!(all.get(2).map(|(id, _)| id.as_str()), Some("c-000500"));
@@ -506,16 +519,22 @@ export function call(frame) {
         let pref_report = complete_cases_with_stats_in(&home.config, &cfg, &data, &state, "c-000");
         assert!(pref_report.stats.used_fast_path);
         assert!(pref_report.stats.candidate_ids <= 200);
-        assert!(pref_report.stats.entries_read > 0);
-        assert!(
-            pref_report.stats.entries_read < total_facts,
-            "expected bounded entries_read < {total_facts}, got {}",
-            pref_report.stats.entries_read
-        );
-        let pref = pref_report.entries;
+        assert_eq!(pref_report.stats.entries_read, 0);
+        let pref = &pref_report.entries;
         assert_eq!(pref.first().map(|(id, _)| id.as_str()), Some("c-000501"));
         assert_eq!(pref.get(1).map(|(id, _)| id.as_str()), Some("c-000001"));
         assert_eq!(pref.get(2).map(|(id, _)| id.as_str()), Some("c-000500"));
+
+        fs::remove_file(&ckpt_path).unwrap();
+        let cold_all = complete_cases_with_stats_in(&home.config, &cfg, &data, &state, "");
+        assert!(!cold_all.stats.used_fast_path);
+        assert_eq!(cold_all.stats.entries_read, total_facts);
+        assert_eq!(cold_all.entries, all_report.entries);
+        let cold_pref = complete_cases_with_stats_in(&home.config, &cfg, &data, &state, "c-000");
+        assert!(!cold_pref.stats.used_fast_path);
+        assert_eq!(cold_pref.stats.entries_read, total_facts);
+        assert_eq!(cold_pref.entries, pref_report.entries);
+        assert!(!ckpt_path.exists());
     }
 
     fn upcast_spec_v1() -> Value {

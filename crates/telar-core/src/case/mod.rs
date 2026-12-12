@@ -8,11 +8,11 @@ pub use self::lib::{
     CaseMove, CasePhase, CaseProgress, CaseSnapshot, CheckOutcome, DebtReason, DebtSubject, Engine,
     EngineError, MessageMove, MissingEvidenceDetail, MissingNeed, MovePlan, MoveProblem,
     NeedStatus, NextNeed, NextStep, OpenCaseRequest, OpenDebt, OpenReceipt, OpenedCase,
-    OptionalStep, PendingAction, PinnedCase, ProjectedCase, ReadScope, ReadSnapshot, ReceiptKind,
+    OptionalStep, PendingAction, PinnedCase, ReadScope, ReadSnapshot, ReceiptKind,
     RecordNoticeRequest, Refusal, ReplayError, ReplayedWorld, RoleAvailability, SeatBrief,
     SeatDelivery, SeatDoc, SeatFilter, SeatMessage, SendMessageRequest, UnreadCaseMessage,
-    UpcastProblem, answer_instructions, answer_instructions_for_variant, project_cases,
-    replay_from_store, replay_from_store_with, replay_view_from_store_with, seat_is_actionable,
+    UpcastProblem, answer_instructions, answer_instructions_for_variant, replay_from_store,
+    replay_from_store_with, replay_view_from_store_with, seat_is_actionable,
 };
 pub use self::lib::{
     ActiveProjectionHead, ActiveProjectionInputs, CHECKPOINT_FORMAT_VERSION, CaseGateContext,

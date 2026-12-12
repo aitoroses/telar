@@ -130,7 +130,7 @@ Prints one JSON object naming the resolved `instance`, optional `seat`, resoluti
 telar completion <zsh|bash|fish>
 ```
 
-Prints a dynamic shell completion script for `zsh`, `bash`, or `fish` (with no hidden completion subcommand). Source the script in your shell (`source <(telar completion zsh)`, `source <(telar completion bash)`, or `telar completion fish | source`) to complete verbs, flags, live case ids with titles, declared views with summaries, view arguments, comma-separated `--fields`, roles, seats, protocols, states, and registered instances. When no instance resolves, dynamic trail completions silently return empty. Does not accept `-i`/`--instance`. See [Drive telar](../quickstart/drive-telar.md#1-enable-shell-completion) and [Case](../learn/01-why-telar.md#case).
+Prints a dynamic shell completion script for `zsh`, `bash`, or `fish` (with no hidden completion subcommand). Source the script in your shell (`source <(telar completion zsh)`, `source <(telar completion bash)`, or `telar completion fish | source`) to complete verbs, flags, live case ids with titles, declared views with summaries, view arguments, comma-separated `--fields`, roles, seats, protocols, states, and registered instances. Dynamic trail completions open the trail read-only at most once from the [engine checkpoint](host.md#engine-checkpoint) (replaying zero trail facts when warm and never writing locks, trails, or checkpoint files), listing open cases before closed or cancelled cases. When no instance resolves, dynamic trail completions silently return empty. Does not accept `-i`/`--instance`. See [Drive telar](../quickstart/drive-telar.md#1-enable-shell-completion) and [Case](../learn/01-why-telar.md#case).
 
 ### `telar pause`
 
