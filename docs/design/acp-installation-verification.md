@@ -161,7 +161,7 @@ No matching cases.
  });
 ```
 
-`telar check` on the host passed with the same output. The first reviewer turn on the runtime failed (see [Failures](#failures)), and the conductor session reverted change 2 the same day, so the reviewer is back on `guild/runner/bb/1`. Change 1 stays.
+`telar check` on the host passed with the same output. The first reviewer turn on the runtime failed (see [Failures](#failures)), and the conductor session reverted change 2 at 09:35:40 UTC the same day, so the reviewer is back on `guild/runner/bb/1`. Change 1 stays.
 
 ## Part 2: reviewer turn on the runtime
 
@@ -205,14 +205,25 @@ Pending.
 
 ### Reviewer turn timed out after 60 s (change 2 reverted)
 
-Reading c-000317 (the reviewer reading of c-000315) opened at 09:30:25 UTC on the bb runner as seat s-000303. Change 2 settled that seat at 09:31:29 and bound s-000304 on `guild/runtime/acp/1` at 09:31:37. Its first turn ended at 09:32:41 in the host log:
+The conductor session's account: a wait-then-apply loop kept running on the host after the session's connection dropped, and it applied change 2 at about 09:31:40 UTC, when its own check saw no reviewer case open. It reverted change 2 at 09:35:40 UTC, with `telar check` ok, the host ok and no ACP adapter process left over. Change 1 stays, and the host applies nothing more until the next change is sent.
 
-```text
-2026-12-12T09:32:41.213Z seat s-000304: ACP_IO_ERROR: process timed out after 60000ms
-```
+The trail (`telar case c-000317 --story --all`) and the host log show:
 
-After the revert, s-000304 closed at 09:32:44 and s-000305 bound on the bb runner (`telar case c-000317 --story --all`).
+| UTC | Event |
+| --- | --- |
+| 09:30:25 | Reading c-000317 (the reviewer reading of c-000315) opens; seat s-000303 binds on the bb runner |
+| 09:31:29 | s-000303 closes |
+| 09:31:37 | s-000304 binds on `guild/runtime/acp/1` |
+| 09:32:41 | Host log: `seat s-000304: ACP_IO_ERROR: process timed out after 60000ms` |
+| 09:32:44 | s-000304 closes; s-000305 binds as reviewer |
+| 09:35:15 | s-000305 answers `break-reading` |
+| 09:35:36 | Last write to `installations/telar/telar.config.ts` (file mtime), the revert |
+
+Two points differ from the conductor's account:
+
+1. **The reading was already open.** c-000317 was open from 09:30:25, so change 2 settled a reviewer seat (s-000303) that had bound about a minute earlier.
+2. **s-000305 was probably a bb-runner seat.** Its reading took 2 min 24 s, longer than the 60 s deadline that ends every ACP turn, so it ran on the bb runner before the 09:35:36 write. The telar verbs available to a seat do not show which runner a closed seat used.
 
 Cause: the host bounds the whole ACP turn by `seating.wakeTimeoutMs` (default 60 s, at most 300 s). `execute_one_profile_turn` passes `ctx.config.seating.wake_timeout_ms` to `prepare_acp_turn`, which uses it unless `runtime:start` returns `timeoutMs` (`crates/telar-cli/src/cli/lib/host_runner.rs`, `acp_client.rs`). `acpRuntime.start` never returns `timeoutMs`, and `AcpRuntimeCfg` has no field for it, so no installation can give a reading or a build more than 300 s. The turn also runs inline in the host pass (`run_acp_turn` drives the adapter synchronously, and the host spawns no thread for it), so a longer limit alone would stall every other seat, gate and merge on the host for the length of each turn. This needs a larger engine change than the small fix this outcome may carry, so it is escalated.
 
-The pre-move check ran at about 09:20 UTC, when no reviewer case was open. c-000317 opened between that check and the move, so the move settled a reviewer seat that had just bound. Each later move repeats the check right before the config change.
+The builder's pre-move check ran at about 09:20 UTC. c-000317 opened between that check and the apply. From now on, each change is applied only right after a fresh check, and the word that sends it includes that check.
