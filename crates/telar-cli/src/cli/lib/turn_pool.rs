@@ -208,6 +208,7 @@ pub(super) struct TurnPool {
     idle: BTreeMap<String, IdleAdapter>,
     open_failed: BTreeSet<String>,
     detached: BTreeSet<String>,
+    recovery_pending: BTreeSet<String>,
     done_tx: Sender<()>,
     done_rx: Receiver<()>,
     new_turns: NewTurns,
@@ -223,6 +224,7 @@ impl Default for TurnPool {
             idle: BTreeMap::new(),
             open_failed: BTreeSet::new(),
             detached: BTreeSet::new(),
+            recovery_pending: BTreeSet::new(),
             done_tx,
             done_rx,
             new_turns: NewTurns::Start,
@@ -354,6 +356,18 @@ impl TurnPool {
             }
         }
         first_err.map_or(Ok(()), Err)
+    }
+
+    pub(super) fn hold_recovery(&mut self, seat: &str) {
+        self.recovery_pending.insert(seat.to_owned());
+    }
+
+    pub(super) fn is_recovery_pending(&self, seat: &str) -> bool {
+        self.recovery_pending.contains(seat)
+    }
+
+    pub(super) fn settle_recovery(&mut self, seat: &str) {
+        self.recovery_pending.remove(seat);
     }
 
     pub(super) fn contains(&self, seat: &str) -> bool {

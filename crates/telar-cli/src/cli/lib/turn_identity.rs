@@ -3,7 +3,7 @@ use super::{
     BTreeMap, BTreeSet, Engine, Fact, HostConfig, InstallationHome, ManualClock, NonEmptyString,
     ProfileConfig, RunnerState, SeatId, SeatPassCtx, SeatPassError, SeatRecord, SeatRunnerState,
     SqliteTrailStore, StuckReason, TurnPhase, TurnPool, TurnRecord, WorkOutcome, Write,
-    read_seat_state, report_seat_failure, write_seat_state,
+    report_seat_failure, write_seat_state,
 };
 #[cfg(test)]
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -219,16 +219,15 @@ fn apply_repair(
     (state, launch, work): (&mut SeatRunnerState, &TurnRecord, &Work),
 ) -> Result<(), SeatPassError> {
     let projected = project(launch, work, n);
-    let working = state.last_state == RunnerState::Working;
-    if !working && projected == *launch {
-        return Ok(());
-    }
     if matches!(
         work.outcome,
         Some(WorkOutcome::Done | WorkOutcome::Asked | WorkOutcome::Cancelled)
     ) {
         home.clear_runner_failure(seat)?;
         home.clear_stuck_notice(seat)?;
+    }
+    if state.last_state != RunnerState::Working && projected == *launch {
+        return Ok(());
     }
     home.write_turn(&projected)?;
     if let (Some(profile), Some(session)) = (&work.profile, &work.session) {
@@ -295,69 +294,56 @@ fn recover_seat_turn(
     found
 }
 
-fn recover_unsettled_turn(
-    stores: (&SqliteTrailStore, &InstallationHome),
-    seat: (&SeatId, &SeatRecord),
-    state: &mut SeatRunnerState,
-) -> Result<(), SeatPassError> {
-    let settled = state.last_state != RunnerState::Working && state.lease.is_none();
-    if settled && state.completion_conflict.is_none() {
-        return Ok(());
-    }
-    recover_seat_turn(stores, seat, state)
-}
-
 pub(super) fn blocks_settlement(
     stores: (&SqliteTrailStore, &InstallationHome),
     seat: (&SeatId, &SeatRecord),
     (state, err): (&mut SeatRunnerState, &mut impl Write),
 ) -> Result<bool, String> {
     let Err(SeatPassError::Runner(e) | SeatPassError::Host(e)) =
-        recover_unsettled_turn(stores, seat, state)
+        recover_seat_turn(stores, seat, state)
     else {
         return Ok(false);
     };
     report_seat_failure(err, seat.0.as_str(), &e).map(|()| true)
 }
 
-pub(super) fn recover_dispatched_turn(
-    ctx: &SeatPassCtx<'_>,
+pub(super) fn recover_crashed_launch(
+    ctx: &mut SeatPassCtx<'_>,
     state: &mut SeatRunnerState,
 ) -> Result<(), SeatPassError> {
-    let sid = SeatId::new(ctx.seat.id.as_str()).map_err(|e| format!("HOST_ERROR: {e}"))?;
-    let Some(rec) = ctx.trail.engine.seats().get(&sid) else {
+    if !ctx.turns.is_recovery_pending(&ctx.seat.id) {
         return Ok(());
-    };
-    recover_unsettled_turn((ctx.trail.engine.store(), ctx.home), (&sid, rec), state)
+    }
+    recover_dispatched_turn(ctx, state)
 }
 
-pub(in super::super) fn recover_seat_turns(
+pub(super) fn recover_dispatched_turn(
+    ctx: &mut SeatPassCtx<'_>,
+    state: &mut SeatRunnerState,
+) -> Result<(), SeatPassError> {
+    let seat = ctx.seat.id.as_str();
+    let settled = state.last_state != RunnerState::Working && state.lease.is_none();
+    if settled && state.completion_conflict.is_none() && !ctx.turns.is_recovery_pending(seat) {
+        return Ok(());
+    }
+    let sid = SeatId::new(seat).map_err(|e| format!("HOST_ERROR: {e}"))?;
+    if let Some(rec) = ctx.trail.engine.seats().get(&sid) {
+        recover_seat_turn((ctx.trail.engine.store(), ctx.home), (&sid, rec), state)?;
+    }
+    ctx.turns.settle_recovery(sid.as_str());
+    Ok(())
+}
+
+pub(in super::super) fn hold_seat_recovery(
     engine: &Engine<SqliteTrailStore, ManualClock>,
-    (config, home, turns): (&HostConfig, &InstallationHome, &TurnPool),
-    err: &mut impl Write,
-) -> Result<(), String> {
+    (config, turns): (&HostConfig, &mut TurnPool),
+) {
     for (sid, rec) in engine.seats() {
-        let seat = sid.as_str();
-        let acp = !config
-            .seating
-            .effective_profiles(rec.role().as_str())
-            .is_empty();
-        if rec.as_active().is_none() || !acp || turns.contains(seat) {
-            continue;
-        }
-        let recovered = read_seat_state(home, seat)
-            .map_err(SeatPassError::Host)
-            .and_then(|mut state| {
-                if state.launch_unresolved || state.active_pgid.is_some() {
-                    return Ok(());
-                }
-                recover_seat_turn((engine.store(), home), (sid, rec), &mut state)
-            });
-        if let Err(SeatPassError::Runner(e) | SeatPassError::Host(e)) = recovered {
-            report_seat_failure(err, seat, &e)?;
+        let role = rec.role().as_str();
+        if rec.as_active().is_some() && !config.seating.effective_profiles(role).is_empty() {
+            turns.hold_recovery(sid.as_str());
         }
     }
-    Ok(())
 }
 
 pub(super) fn profile_session_ref(

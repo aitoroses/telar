@@ -591,7 +591,7 @@ pub(super) fn finish_acp_turn<S: TrailStore, C: Clock>(
         outcome,
         asked,
     } = resolve_acp_outcome((reg, eng), seat, payload)?;
-    let sess = jstr(payload, "/session").or_else(|| jstr(&val, "/session"));
+    let sess = jstr(payload, "/session");
     let ne = |s: &str| NonEmptyString::new(s).map_err(|e| format!("HOST_ERROR: {e}"));
     let work = Work {
         id: ne(&turn_work_id(sess.unwrap_or(seat), next_turn))?,

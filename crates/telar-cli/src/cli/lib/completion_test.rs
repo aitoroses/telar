@@ -17,7 +17,7 @@ mod tests {
     use telar_core::seat::SeatId;
     use telar_core::trail::{Fact, TrailStore as _, Work, WorkOutcome};
     use telar_core::world::{ManualClock, TimestampMs};
-    use telar_powers::process::ExitCode;
+    use telar_powers::process::{ExitCode, current_pid, is_pgid_gone};
     use telar_scratch::{Scratch, scratch};
     use telar_std::host::{RunnerState, TurnPhase, format_utc_iso};
 
@@ -47,7 +47,7 @@ for raw in sys.stdin:
     if m == "initialize":
         res = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
     elif m == "session/new":
-        res = {"sessionId": sid, "models": models}
+        res = {"models": models} if cfg.get("noSession") else {"sessionId": sid, "models": models}
     elif m == "session/load":
         sid = msg["params"]["sessionId"]
         res = {"sessionId": sid, "models": models}
@@ -761,5 +761,107 @@ for raw in sys.stdin:
         let state = t.home.read_seat_state(SEAT).unwrap();
         assert_eq!(state.completed_turns, 2);
         assert_eq!(state.profile_sessions[PROFILE_A], "sess-a");
+    }
+
+    fn session_pass(session: &mut HostSession, at: i64, err: &mut Vec<u8>) {
+        let clock = ManualClock::new(TimestampMs::new(at));
+        drop(session.run_loaded_pass_with_clock(&clock, err));
+    }
+
+    fn stale_idle_a3(session: &str) -> Team {
+        let t = idle_a3_on(session);
+        edit_json(&state_file(&t, "turns"), |r| {
+            (r["digest"], r["debtDigests"]) = (json!("stale"), json!(["earlier"]));
+        });
+        t
+    }
+
+    fn live_limited_a3(pgid: u32) -> (Team, [Value; 2]) {
+        let t = stale_idle_a3("sess-a");
+        edit_config(&t, "mode: \"turn\"", "mode: \"live\"");
+        edit_json(&state_file(&t, "seats"), |s| {
+            s["activePgid"] = json!(pgid);
+            s["profileRetryAfterMs"][PROFILE_A] = json!(T0 + 60_000);
+        });
+        let before = files(&t);
+        (t, before)
+    }
+
+    #[test]
+    fn a_live_seat_whose_crashed_adapter_is_gone_is_recovered_before_it_launches() {
+        let (t, mut before) = live_limited_a3(2_000_000_000);
+        before[0].as_object_mut().unwrap().remove("activePgid");
+        let err = passes(&t, &[TA, TA + 10_000, TA + 20_000]);
+        let detail = "sess-a:turn-3 was limited and its cooldown was not saved";
+        assert_blocked(&t, &before, &err, detail);
+        assert_eq!([prompts(&t, "a").len(), prompts(&t, "b").len()], [2, 1]);
+    }
+
+    #[test]
+    fn a_crashed_adapter_still_running_is_recovered_before_its_record_is_marked_stuck() {
+        assert!(!is_pgid_gone(current_pid()));
+        let (t, before) = live_limited_a3(current_pid());
+        let err = passes(&t, &[TA, TA + 10_000]);
+        let detail = "sess-a:turn-3 was limited and its cooldown was not saved";
+        assert_blocked(&t, &before, &err, detail);
+        assert_eq!([prompts(&t, "a").len(), prompts(&t, "b").len()], [2, 1]);
+    }
+
+    #[test]
+    fn a_busy_seat_lock_keeps_recovery_pending_into_the_next_pass() {
+        let t = stale_idle_a3("sess-other");
+        let before = files(&t);
+        let loaded = load_host_state(&t.dir).unwrap();
+        let mut session =
+            HostSession::from_loaded(t.dir.clone(), loaded, t.home.clone(), None).join_turns();
+        let mut err = Vec::new();
+        let files_power = t.home.state_files().unwrap();
+        let held = files_power.try_lock(&format!("seats/{SEAT}.lock")).unwrap();
+        assert!(held.is_some());
+        session_pass(&mut session, TA, &mut err);
+        drop(held);
+        session_pass(&mut session, TA + 10_000, &mut err);
+        drop(session.close(&mut err));
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("SEAT_BUSY"), "{err}");
+        let detail = "sess-a:turn-3 ran on another session than sess-other";
+        assert_blocked(&t, &before, &err, detail);
+        assert_eq!([prompts(&t, "a").len(), prompts(&t, "b").len()], [2, 1]);
+    }
+
+    #[test]
+    fn a_turn_with_no_adapter_session_is_recorded_under_the_seat() {
+        let a = [ended("max_tokens", 100), ended("end_turn", 200)];
+        let t = team("sessionless-turn", &a, None, 1);
+        passes(&t, &[T0]);
+        edit_config(&t, "acct-a", "acct-z");
+        let shifted = format!("{SHIFTED}export const acme");
+        edit_installation(&t, "export const acme", &shifted);
+        edit_installation(&t, "runtimes: [acpRuntime]", "runtimes: [shifted]");
+        edit_json(&t.dir.join("a.json"), |c| c["noSession"] = json!(true));
+        record(&t, SEAT, "sess-shift:turn-2", None);
+        passes(&t, &[T0 + 5_000]);
+        let expected = ["sess-a:turn-1", "sess-shift:turn-2", "s-000001:turn-2"];
+        assert_eq!(ids(&t), expected);
+        let state = t.home.read_seat_state(SEAT).unwrap();
+        assert_eq!(state.completed_turns, 2);
+        assert!(!state.profile_sessions.values().any(|s| s == "sess-shift"));
+    }
+
+    #[test]
+    fn a_done_turn_found_at_restart_clears_the_failure_it_ended() {
+        let a = [limited(T0 + 60_000, 100), ended("end_turn", 200)];
+        let t = team("idle-done-cleanup", &a, None, 1);
+        passes(&t, &[T0]);
+        let errors = t.home.state_dir.join("runner-errors.json");
+        let failed = fs::read_to_string(&errors).unwrap();
+        assert!(read_json(&errors).get(SEAT).is_some());
+        passes(&t, &[T0 + 60_000]);
+        assert_eq!(ids(&t), ["sess-a:turn-1", "sess-a:turn-2"]);
+        assert!(read_json(&errors).get(SEAT).is_none());
+        fs::write(&errors, failed).unwrap();
+        passes(&t, &[T0 + 70_000]);
+        assert!(read_json(&errors).get(SEAT).is_none());
+        assert_eq!(ids(&t).len(), 2);
     }
 }

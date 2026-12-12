@@ -1,9 +1,9 @@
 #[cfg(test)]
 pub(super) use self::turn_identity::SEAT_WORK_READS;
-pub(super) use self::turn_identity::{TurnGuard, recover_seat_turns};
+pub(super) use self::turn_identity::{TurnGuard, hold_seat_recovery};
 use self::turn_identity::{
-    blocks_settlement, launch_guard, profile_session_ref, recover_dispatched_turn,
-    seat_has_runtime_provenance,
+    blocks_settlement, launch_guard, profile_session_ref, recover_crashed_launch,
+    recover_dispatched_turn, seat_has_runtime_provenance,
 };
 pub(super) use self::turn_pass::run_seat_turn_pass;
 use self::turn_pass::{
@@ -856,9 +856,7 @@ fn cleanup_safe(home: &InstallationHome, seat: &str) -> Result<bool, String> {
         return Ok(state.completion_conflict.is_none());
     }
     let free = prove_launch_exit(home, (seat, None), &mut state)?.is_none();
-    free.then(|| host_lease::release(home, seat, &mut state))
-        .transpose()?;
-    Ok(free)
+    Ok(free && host_lease::release(home, seat, &mut state).map(|()| true)?)
 }
 
 pub(super) fn sweep_closed_seat_state(
@@ -1930,6 +1928,7 @@ fn pass_runtime_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
     let mut state = read_seat_state(ctx.home, &ctx.seat.id)?;
     let seat = (ctx.seat.id.as_str(), ctx.turns.idle_pgid(&ctx.seat.id));
     if let Some(guard) = prove_launch_exit(ctx.home, seat, &mut state)? {
+        recover_crashed_launch(ctx, &mut state)?;
         return mark_turn_exit_unproven(ctx, &state, guard);
     }
     recover_dispatched_turn(ctx, &mut state)?;
