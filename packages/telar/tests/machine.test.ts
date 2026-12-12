@@ -214,6 +214,14 @@ it("records and replays quota without retaining extra provider fields", () => {
       );
       return run("answer", "c-000001", "answer.json", "--seat", seat);
     };
+    expect(() => answer("s-000001", { kind: "pause", account: "not-declared" })).toThrow();
+    expect(() =>
+      answer("s-000001", {
+        kind: "pause",
+        account: "account-a",
+        expires: { kind: "reset", window: "fake", account: "account-a", at: 300 },
+      }),
+    ).toThrow();
     expect(() => answer("s-000001", { kind: "limit", turns: 1 })).toThrow();
     expect(answer("s-000001", { kind: "pause", account: "account-a" })).toContain(
       "ANSWER_RECORDED",
@@ -251,6 +259,13 @@ function allocate(changes: Record<string, unknown> = {}) {
     },
   });
 }
+const change = (window: string) => ({
+  kind: "pause",
+  at: 110,
+  observation: sample,
+  data: { account: "account-a", expires: { kind: "reset", account: "account-a", window } },
+});
+
 describe("shared allocation", () => {
   it("tracks outstanding reservations until a later reading covers a return", () => {
     expect(allocate()).toMatchObject({ value: { preferred: "account-a" } });
@@ -276,6 +291,29 @@ describe("shared allocation", () => {
         ],
       }),
     ).toMatchObject({ value: { reason: "quarantined" } });
+  });
+  it("binds reset expiry to the named window observed before the answer", () => {
+    expect(allocate({ overrides: [change("near")] })).toMatchObject({ value: { retryAt: 500 } });
+    expect(allocate({ overrides: [change("unknown")] })).toMatchObject({
+      value: { preferred: "account-a" },
+    });
+    expect(
+      allocate({
+        overrides: [change("near")],
+        nowMs: 501,
+        observations: [
+          {
+            account: "account-a",
+            at: 501,
+            reading: JSON.stringify({
+              kind: "observed",
+              observedAt: 501,
+              windows: [{ id: "near", usedFraction: 0, resetsAt: 900 }],
+            }),
+          },
+        ],
+      }),
+    ).toMatchObject({ value: { preferred: "account-a" } });
   });
   it("expires delegated decisions and drains existing grants", () => {
     const pause = {
