@@ -1,5 +1,5 @@
 use self::turn_completion::{
-    FixedFailure, finish_completion, refuse_used_turn_id, settle_orphan_working, stage_completion,
+    FixedFailure, finish_completion, settle_orphan_working, stage_completion,
 };
 pub(super) use self::turn_completion::{
     has_pending_completion, recover_pending_completions, seat_info,
@@ -2349,7 +2349,6 @@ fn execute_one_profile_turn(
     let tb = state.completed_turns;
     let woken = normalize_case_ids(&ctx.seat.work_cases);
     let sref = profile_session_ref(ctx, state, profile);
-    refuse_used_turn_id(ctx, sref.as_deref(), tb)?;
     let prompt = runtime_turn_prompt(ctx, sref.as_deref(), kind, digest)?;
     let (seat, timeout) = (seat_context(ctx), ctx.config.seating.wake_timeout_ms);
     let (root, caches) = prepare_runtime_seat_dirs(ctx.home, &ctx.seat.id, ctx.config)?;
@@ -2470,7 +2469,8 @@ fn finish_profile_turn(
         }
     };
     let staged = (tb, start_seq, served.as_slice());
-    let pending = stage_completion(ctx, (profile, prev, digest), staged, (rec, rep, outcome))?;
+    let held = (&*ctx, &mut *state);
+    let pending = stage_completion(held, (profile, prev, digest), staged, (rec, rep, outcome))?;
     finish_completion(ctx, state, &pending)
 }
 
@@ -2488,6 +2488,11 @@ fn fail_all_profiles_limited(
     state.last_state = RunnerState::Idle;
     state.in_flight_cases.clear();
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
+    let errs: BTreeMap<String, RunnerErrorRecord> = ctx.home.read_state_map(RUNNER_ERRORS)?;
+    let retry = errs.get(&ctx.seat.id).map(|r| r.next_retry_at_ms);
+    if min_retry_at_ms.is_some() && retry > Some(now_ms) {
+        return Err(SeatPassError::StuckWake);
+    }
     let (reason, runner_ref) = last_limited.unwrap_or_else(|| {
         (
             String::from("ACP_RATE_LIMITED: all profiles cooling down"),
@@ -2497,7 +2502,7 @@ fn fail_all_profiles_limited(
     let mark = (runner_ref, format!("turn:{}", state.completed_turns));
     handle_wake_failure(
         ctx,
-        prev,
+        (prev, None),
         mark,
         state.last_reply.clone(),
         (digest, &reason, min_retry_at_ms),
@@ -2517,7 +2522,7 @@ fn fail_runtime_turn(
     let mark = (sref.unwrap_or_default().to_owned(), format!("turn:{tb}"));
     handle_wake_failure(
         ctx,
-        prev,
+        (prev, None),
         mark,
         state.last_reply.clone(),
         (digest, err, None),
@@ -2600,16 +2605,6 @@ fn has_delivered_stuck_notice(
 }
 
 fn handle_wake_failure(
-    ctx: &mut SeatPassCtx<'_>,
-    prev: Option<&TurnRecord>,
-    mark: (String, String),
-    last_reply: Option<String>,
-    failure: (&str, &str, Option<i64>),
-) -> Result<(), SeatPassError> {
-    handle_wake_failure_at(ctx, (prev, None), mark, last_reply, failure)
-}
-
-fn handle_wake_failure_at(
     ctx: &mut SeatPassCtx<'_>,
     (prev, fixed): (Option<&TurnRecord>, Option<FixedFailure<'_>>),
     (thread, told_turn): (String, String),
@@ -2747,7 +2742,7 @@ fn execute_followup_wake(
         Err(err) => {
             return handle_wake_failure(
                 ctx,
-                prev,
+                (prev, None),
                 (ref_id.to_owned(), snapshot.turn_marker.clone()),
                 state.last_reply.clone(),
                 (&digest, &err, None),
@@ -2879,7 +2874,7 @@ fn wake_initial_seat(
         Err(err) => {
             return handle_wake_failure(
                 ctx,
-                prev.as_ref(),
+                (prev.as_ref(), None),
                 (String::new(), format!("turn:{turn_before}")),
                 state.last_reply.clone(),
                 (&digest, &err, None),

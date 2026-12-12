@@ -10,7 +10,7 @@ use super::{
     RunnerErrorRecord, RunnerRegistry, RunnerReport, RunnerState, SeatId, SeatPassCtx,
     SeatPassError, SeatRecord, SeatRunnerState, Seq, SpillDelta, SqliteTrailStore, StuckReason,
     TrailStore, TurnPhase, TurnPool, TurnRecord, WorkOutcome, Write, build_seat_work,
-    fit_trail_seat, flush_pending_stuck_notices, handle_wake_failure_at, host_lease,
+    fit_trail_seat, flush_pending_stuck_notices, handle_wake_failure, host_lease,
     invalid_runner_budget_err, next_profile_after_exhaustion, parse_case_id_set, parse_exact_json,
     read_seat_state, record_on_trail, record_turn_wake_failure, report_seat_failure,
     seat_case_strings, seat_runner_id,
@@ -167,6 +167,8 @@ fn write_pending(
             "an earlier pending completion is unresolved",
         ));
     }
+    #[cfg(test)]
+    completion_stop(home, CompletionStop::Stage)?;
     files.ensure_root().map_err(state_err)?;
     let text = serde_json::to_string_pretty(pending).map_err(state_err)?;
     files
@@ -195,7 +197,7 @@ fn staged_outcome(ctx: &SeatPassCtx<'_>, mut outcome: AcpTurnOutcome, now: i64) 
 }
 
 pub(super) fn stage_completion(
-    ctx: &SeatPassCtx<'_>,
+    (ctx, state): (&SeatPassCtx<'_>, &mut SeatRunnerState),
     (profile, prev, digest): (&ProfileConfig, Option<&TurnRecord>, &str),
     (turns_before, start_seq, served): (u64, u64, &[CaseId]),
     (launch, rep, outcome): (TurnRecord, RunnerReport, AcpTurnOutcome),
@@ -224,10 +226,27 @@ pub(super) fn stage_completion(
         served: seat_case_strings(served),
         outcome: staged_outcome(ctx, outcome, observed_at_ms),
     };
-    #[cfg(test)]
-    completion_stop(ctx.home, CompletionStop::Stage)?;
-    write_pending(ctx.home, seat, &pending)?;
+    if let Err(err) = write_pending(ctx.home, seat, &pending) {
+        state.launch_unresolved = true;
+        hold_limit(state, &pending);
+        write_seat_state(ctx.home, seat, state)?;
+        return Err(err);
+    }
     Ok(pending)
+}
+
+fn hold_limit(state: &mut SeatRunnerState, pending: &PendingCompletion) -> Option<i64> {
+    let AcpTurnOutcome::Limited { retry_after_ms, .. } = &pending.outcome else {
+        return None;
+    };
+    let until = (*retry_after_ms)?;
+    state
+        .profile_retry_after_ms
+        .insert(pending.profile.clone(), until);
+    if let Some(lease) = &mut state.lease {
+        lease.limited_until = Some(until);
+    }
+    Some(until)
 }
 
 pub(super) fn finish_completion(
@@ -260,7 +279,16 @@ pub(super) fn finish_completion(
 
 fn check_pending(seat: &str, state: &SeatRunnerState, p: &PendingCompletion) -> Result<(), String> {
     let turn = p.turn()?;
+    let holder = |key: &str| p.holder.get(key).map_or("", String::as_str);
     let fits = p.work.session.as_deref().unwrap_or_default() == p.runner_ref
+        && p.profile == format!("{}@{}", holder("runtime"), holder("account"))
+        && !matches!(
+            p.outcome,
+            AcpTurnOutcome::Limited {
+                retry_after_ms: None,
+                ..
+            }
+        )
         && p.launch.seat == seat
         && p.launch.told_turn == format!("turn:{}", p.turns_before)
         && [p.turns_before, turn].contains(&state.completed_turns);
@@ -285,6 +313,9 @@ fn commit_or_verify(
     };
     let seats = ctx.trail.engine.seats();
     let Some(seat) = seats.get(&seat_id).filter(|s| s.has_work(&work.id)) else {
+        if state.completed_turns != pending.turns_before {
+            return Err(conflict(&ctx.seat.id, "its state counts a turn the trail lacks").into());
+        }
         let served = parse_case_id_set(&pending.served);
         return record_on_trail(ctx, report, &served, state);
     };
@@ -352,15 +383,7 @@ fn settle_state(
             .profile_sessions
             .insert(pending.profile.clone(), pending.runner_ref.clone());
     }
-    if let AcpTurnOutcome::Limited { retry_after_ms, .. } = &pending.outcome
-        && let Some(until) = retry_after_ms
-    {
-        state
-            .profile_retry_after_ms
-            .insert(pending.profile.clone(), *until);
-        if let Some(lease) = &mut state.lease {
-            lease.limited_until = Some(*until);
-        }
+    if hold_limit(state, pending).is_some() {
         let len = ctx.profiles.len();
         let at = ctx.profiles.iter().position(|p| p.key() == pending.profile);
         let after = at.map(|idx| idx.saturating_add(1).checked_rem(len).unwrap_or(0));
@@ -397,6 +420,7 @@ fn apply_outcome(
             };
         }
         AcpTurnOutcome::Limited { reason, .. } => {
+            ctx.home.clear_runner_failure(&ctx.seat.id)?;
             write_retryable_turn(ctx, (runner_ref, pending.turns_before), reason)?;
             let (reason, runner_ref) = (reason.clone(), runner_ref.to_owned());
             return Ok(ProfileTurnStep::Limited { reason, runner_ref });
@@ -420,7 +444,7 @@ fn replay_failure(
     let mark = (pending.runner_ref.clone(), format!("turn:{told}"));
     let failure = (pending.digest.as_str(), reason, retry_at);
     let prior = (pending.prev.as_ref(), Some(fixed));
-    handle_wake_failure_at(ctx, prior, mark, pending.last_reply.clone(), failure)
+    handle_wake_failure(ctx, prior, mark, pending.last_reply.clone(), failure)
 }
 
 fn write_retryable_turn(
@@ -452,28 +476,6 @@ fn save_completed(
         rec.started_at_ms = Some(at_ms);
     }
     ctx.home.write_turn(&rec)
-}
-
-pub(super) fn refuse_used_turn_id(
-    ctx: &SeatPassCtx<'_>,
-    session: Option<&str>,
-    turns_before: u64,
-) -> Result<(), SeatPassError> {
-    let (Some(session), Some(turn)) = (session, turns_before.checked_add(1)) else {
-        return Ok(());
-    };
-    let id = NonEmptyString::new(format!("{session}:turn-{turn}"))
-        .map_err(|e| format!("HOST_ERROR: {e}"))?;
-    let used = SeatId::new(ctx.seat.id.as_str())
-        .ok()
-        .and_then(|sid| ctx.trail.engine.seats().get(&sid))
-        .is_some_and(|seat| seat.has_work(&id));
-    if used {
-        let detail =
-            format!("work {id} is already on the trail, so this launch would lose its cost");
-        return Err(SeatPassError::Runner(conflict(&ctx.seat.id, &detail)));
-    }
-    Ok(())
 }
 
 pub(super) fn settle_orphan_working(

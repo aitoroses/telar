@@ -90,8 +90,9 @@ for raw in sys.stdin:
         });
         fs::write(&cfg, script.to_string()).unwrap();
         let exe = team.join("fake-acp");
+        let (input, output) = if name == "a" { (2, 10) } else { (3, 20) };
         format!(
-            "{{ runtime: \"telar.std/runtime/acp/1\", account: \"acct-{name}\", cfg: {{ executable: {:?}, args: [{:?}], pricing: {{ \"model-a\": {{ input: 2, output: 10 }} }} }} }}",
+            "{{ runtime: \"telar.std/runtime/acp/1\", account: \"acct-{name}\", cfg: {{ executable: {:?}, args: [{:?}], pricing: {{ \"model-a\": {{ input: {input}, output: {output} }} }} }} }}",
             exe.display().to_string(),
             cfg.display().to_string()
         )
@@ -205,7 +206,7 @@ for raw in sys.stdin:
         found.1.as_str().to_owned()
     }
 
-    fn work_rows(t: &Team) -> Vec<[String; 6]> {
+    fn work_rows(t: &Team) -> Vec<[String; 7]> {
         works(t)
             .iter()
             .map(|w| {
@@ -215,13 +216,14 @@ for raw in sys.stdin:
                     w.profile.as_ref().unwrap().as_str().to_owned(),
                     w.outcome.unwrap().as_str().to_owned(),
                     reading(w, "tokens.input"),
+                    reading(w, "tokens.output"),
                     reading(w, "usd"),
                 ]
             })
             .collect()
     }
 
-    fn row(id: &str, outcome: &str, input: u64, usd: &str) -> [String; 6] {
+    fn row(id: &str, outcome: &str, input: u64, usd: &str) -> [String; 7] {
         let session = id.split(':').next().unwrap();
         let account = session.replace("sess-", "acct-");
         [
@@ -230,14 +232,15 @@ for raw in sys.stdin:
             format!("telar.std/runtime/acp/1@{account}"),
             outcome.to_owned(),
             input.to_string(),
+            (input / 10).to_string(),
             usd.to_owned(),
         ]
     }
 
-    fn total_micro_usd(rows: &[[String; 6]]) -> u64 {
+    fn total_micro_usd(rows: &[[String; 7]]) -> u64 {
         rows.iter()
             .map(|r| {
-                let frac = r[5].strip_prefix("0.").unwrap();
+                let frac = r[6].strip_prefix("0.").unwrap();
                 format!("{frac:0<6}").parse::<u64>().unwrap()
             })
             .sum()
@@ -300,12 +303,12 @@ for raw in sys.stdin:
             let rows = work_rows(&t);
             let expected = [
                 row("sess-a:turn-1", "limited", 100, "0.0003"),
-                row("sess-b:turn-2", "limited", 400, "0.0012"),
+                row("sess-b:turn-2", "limited", 400, "0.002"),
                 row("sess-a:turn-3", "limited", 200, "0.0006"),
                 row("sess-a:turn-4", "done", 300, "0.0009"),
             ];
             assert_eq!(rows, expected, "{stop:?}");
-            assert_eq!(total_micro_usd(&rows), 3_000);
+            assert_eq!(total_micro_usd(&rows), 3_800);
         }
     }
 
@@ -334,12 +337,12 @@ for raw in sys.stdin:
                 let rows = work_rows(&t);
                 let expected = [
                     row("sess-a:turn-1", "limited", 100, "0.0003"),
-                    row("sess-b:turn-2", "limited", 400, "0.0012"),
+                    row("sess-b:turn-2", "limited", 400, "0.002"),
                     row("sess-a:turn-3", "limited", 200, "0.0006"),
-                    row("sess-b:turn-4", "done", 500, "0.0015"),
+                    row("sess-b:turn-4", "done", 500, "0.0025"),
                 ];
                 assert_eq!(rows, expected, "{stop:?} {order:?}");
-                assert_eq!(total_micro_usd(&rows), 3_600);
+                assert_eq!(total_micro_usd(&rows), 5_400);
             }
         }
     }
@@ -430,6 +433,9 @@ for raw in sys.stdin:
             ("/turnsBefore", json!(3)),
             ("/work/session", json!("sess-b")),
             ("/launch/toldTurn", json!("turn:3")),
+            ("/profile", json!("wrong-profile")),
+            ("/holder/account", json!("acct-b")),
+            ("/outcome/retry_after_ms", Value::Null),
         ];
         for (field, value) in tampered {
             let mut doc: Value = serde_json::from_str(&staged).unwrap();
@@ -437,6 +443,13 @@ for raw in sys.stdin:
             fs::write(&path, doc.to_string()).unwrap();
             assert_seat_kept(&t, T0 + 400_000);
         }
+        let seat_file = t.home.state_dir.join(format!("seats/{SEAT}.json"));
+        let seat_state = fs::read_to_string(&seat_file).unwrap();
+        let mut advanced: Value = serde_json::from_str(&seat_state).unwrap();
+        advanced["completedTurns"] = json!(3);
+        fs::write(&seat_file, advanced.to_string()).unwrap();
+        assert_seat_kept(&t, T0 + 450_000);
+        fs::write(&seat_file, &seat_state).unwrap();
         fs::write(&path, "{ not json").unwrap();
         assert_seat_kept(&t, T0 + 500_000);
         fs::write(&path, &staged).unwrap();
@@ -510,15 +523,23 @@ for raw in sys.stdin:
 
     #[test]
     fn completion_pending_integrity_keeps_the_grant_until_the_result_settles() {
-        let (t, machine, _) = leased_team("completion-grant-stage", CompletionStop::Stage);
+        let (t, machine, at) = leased_team("completion-grant-stage", CompletionStop::Stage);
         assert!(!pending_file(&t).exists());
         assert_grant_kept(&t, &machine);
+        passes(&t, &[at.saturating_add(1), at.saturating_add(60_000)]);
+        assert!(!pending_file(&t).exists());
+        assert_grant_kept(&t, &machine);
+        assert_eq!(prompts(&t, "a").len(), 1);
+        let state = t.home.read_seat_state(SEAT).unwrap();
+        let cooling: Vec<i64> = state.profile_retry_after_ms.values().copied().collect();
+        assert_eq!(cooling, [T0 + 86_400_000_000]);
 
         let (t, machine, at) = leased_team("completion-grant-budget", CompletionStop::BeforeCommit);
         let path = pending_file(&t);
         let staged = fs::read_to_string(&path).unwrap();
         let mut doc: Value = serde_json::from_str(&staged).unwrap();
         doc["runnerRef"] = json!("r".repeat(2_000));
+        doc["work"]["session"] = json!("r".repeat(2_000));
         fs::write(&path, doc.to_string()).unwrap();
         passes(&t, &[at.saturating_add(1_000)]);
         assert!(path.exists());
@@ -530,5 +551,30 @@ for raw in sys.stdin:
         assert_eq!(ids(&t), ["sess-a:turn-1"]);
         assert_ne!(lease_states(&machine), ["granted"]);
         assert_eq!(prompts(&t, "a").len(), 1);
+    }
+
+    #[test]
+    fn completion_recovery_failover_once_clears_an_exhaustion_when_b_joins_before_recovery() {
+        for stop in STOPS {
+            let a = [limited(T0 + 300_000, 100)];
+            let tag = format!("completion-joined-{stop:?}");
+            let (t, profiles) = two_profile_team(&tag, &a, &[ended("end_turn", 500)]);
+            write_config(&t, &[&profiles[0]]);
+            stopped_at(&t, stop, T0);
+            write_config(&t, &[&profiles[0], &profiles[1]]);
+            passes(&t, &[T0 + 10_000, T0 + 20_000]);
+            assert!(!pending_file(&t).exists(), "{stop:?}");
+            assert_eq!(prompts(&t, "a"), ["sess-a"], "{stop:?}");
+            assert_eq!(prompts(&t, "b"), ["sess-b"], "{stop:?}");
+            let rows = work_rows(&t);
+            let expected = [
+                row("sess-a:turn-1", "limited", 100, "0.0003"),
+                row("sess-b:turn-2", "done", 500, "0.0025"),
+            ];
+            assert_eq!(rows, expected, "{stop:?}");
+            let state = t.home.read_seat_state(SEAT).unwrap();
+            let cooling: Vec<i64> = state.profile_retry_after_ms.values().copied().collect();
+            assert_eq!(cooling, [T0 + 300_000], "{stop:?}");
+        }
     }
 }

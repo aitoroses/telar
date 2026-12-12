@@ -600,6 +600,36 @@ mod tests {
         }
     }
 
+    fn next_retry(w: &World) -> Value {
+        let path = w.xdg[2].join("telar/acme/runner-errors.json");
+        let errs: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        errs["s-000001"]["nextRetryAtMs"].clone()
+    }
+
+    #[test]
+    fn idle_preserved_behaviors_a_read_before_a_limit_keeps_its_retry_after() {
+        let until: i64 = 600_000;
+        let turns = json!([
+            { "sessionId": "sess-build", "currentModelId": "model-a", "usage": usage() },
+            { "currentModelId": "model-a", "readUnread": true, "stopReason": "rate_limited", "retryAfter": "1970-01-01T00:10:00Z", "usage": usage() },
+            { "currentModelId": "model-a", "readUnread": true, "answerCase": "c-000001", "usage": usage() }
+        ]);
+        let (w, log) = builder_world("acp-read-limit-deadline", &turns);
+        let mut clock = ManualClock::new(TimestampMs::new(1_000));
+        assert_eq!(host_passes(&w, &mut clock, &[1_000, 2_000]), 1);
+        send_worker_note(&w, "c-000001", "fresh evidence");
+        assert_eq!(host_passes(&w, &mut clock, &[10_000]), 1);
+        assert_eq!(next_retry(&w), json!(until));
+        assert_eq!(host_passes(&w, &mut clock, &[until - 1]), 0);
+        assert_eq!(next_retry(&w), json!(until));
+        assert_eq!(prompt_count(&log), 2);
+        assert_eq!(host_passes(&w, &mut clock, &[until]), 1);
+        assert_eq!(prompt_count(&log), 3);
+        assert_eq!(host_passes(&w, &mut clock, &[until + 10_000]), 0);
+        assert_eq!(read_turn_json(&w, "s-000001")["phase"], json!("clear"));
+        w.telar().arg("replay").assert().code(0);
+    }
+
     fn fake_profile(w: &World, name: &str, turns: &Value) -> Value {
         let log = w.dir.join(format!("acp-{name}.jsonl"));
         let (exe, cfg) = write_fake_acp(
