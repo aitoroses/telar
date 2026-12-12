@@ -1,5 +1,13 @@
 # Changelog
 
+## [6.19.0](https://github.com/aitoroses/telar/compare/v6.18.0...v6.19.0) (2026-12-12)
+
+
+### Features
+
+* **core,powers,cli,sdk:** add RuntimePlugin port and ACP turn-mode host runtime ([#580](https://github.com/aitoroses/telar/issues/580)) ([891e449](https://github.com/aitoroses/telar/commit/891e449be558deec7dc95722404bd991834196dc))
+* **powers,cli,sdk:** contain seat teardown to files grants and clean closed-seat state ([#578](https://github.com/aitoroses/telar/issues/578)) ([871f488](https://github.com/aitoroses/telar/commit/871f488f88ad3853acd483c6c7a8f4c10f875a5a))
+
 ## [6.18.0](https://github.com/aitoroses/telar/compare/v6.17.0...v6.18.0) (2026-12-12)
 
 
