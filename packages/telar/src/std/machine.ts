@@ -103,6 +103,7 @@ function validate(cfg: MachineConfig) {
   const issue = (path: string, fix: string) =>
     problems.push({ path, message: "Invalid capacity configuration", fix });
   const accounts = cfg.accounts ?? {};
+  if (!Object.keys(accounts).length) issue("accounts", "Declare at least one account");
   if (!positive(cfg.capacity?.turns)) issue("capacity.turns", "Choose a positive integer");
   for (const [id, account] of Object.entries(accounts)) {
     if (!identifier(id) || !identifier(account.provider))
@@ -249,24 +250,24 @@ const accountsView = defineView({
   name: "accounts",
   summary: "Latest quota observation per account visible to this principal",
   sql: `WITH observations AS (
- SELECT json_extract(payload,'$.data.account') AS account, at_ms AS observed,
+ SELECT json_extract(payload,'$.data.account') AS account, at_ms AS recorded,
  json_extract(payload,'$.data.reading') AS reading,
  row_number() OVER (PARTITION BY json_extract(payload,'$.data.account') ORDER BY seq DESC) AS position
  FROM facts WHERE kind='case-opened' AND json_extract(payload,'$.protocol')='observation'
- ) SELECT account,observed,reading FROM observations WHERE position=1 ORDER BY account`,
-  row: schema<{ account: string; observed: number; reading: string }>((raw) => {
+ ) SELECT account,recorded,reading FROM observations WHERE position=1 ORDER BY account`,
+  row: schema<{ account: string; recorded: number; reading: string }>((raw) => {
     if (typeof raw !== "object" || raw === null) return undefined;
     const account: unknown = Reflect.get(raw, "account"),
-      observed: unknown = Reflect.get(raw, "observed"),
+      recorded: unknown = Reflect.get(raw, "recorded"),
       reading: unknown = Reflect.get(raw, "reading");
     return typeof account === "string" &&
-      typeof observed === "number" &&
+      typeof recorded === "number" &&
       typeof reading === "string"
-      ? { account, observed, reading }
+      ? { account, recorded, reading }
       : undefined;
   }),
-  columns: { account: "id", observed: "time", reading: "text" },
-  show: ["account", "observed", "reading"],
+  columns: { account: "id", recorded: "time", reading: "text" },
+  show: ["account", "recorded", "reading"],
 });
 
 const allocator = role("allocator", { view: "lineage" });
@@ -396,6 +397,7 @@ function allocationInput(raw: unknown): raw is Allocation {
   );
 }
 interface Override {
+  readonly observation?: { readonly account: string; readonly reading: string };
   readonly kind: string;
   readonly at: number;
   readonly data: Readonly<Record<string, unknown>>;
@@ -406,17 +408,17 @@ function effectivePolicy(input: Allocation) {
   const paused = new Map<string, number>();
   let turns = cfg.capacity.turns;
   let spend = cfg.policy.spend;
-  for (const { at, kind, data } of input.overrides ?? []) {
+  for (const { at, kind, data, observation } of input.overrides ?? []) {
     const end = data["expires"];
     if (!record(end)) continue;
-    const expiry = end["kind"] === "duration" && positive(end["ms"]) ? at + end["ms"] : end["at"];
-    if (
-      end["kind"] === "reset" &&
-      (typeof end["window"] !== "string" ||
-        typeof end["account"] !== "string" ||
-        !Object.hasOwn(accounts, end["account"]))
-    )
-      continue;
+    let expiry = end["kind"] === "duration" && positive(end["ms"]) ? at + end["ms"] : end["at"];
+    if (end["kind"] === "reset") {
+      if (!observation || observation.account !== end["account"]) continue;
+      const reading = decodeReading(observation.reading, at);
+      if (reading.kind !== "observed" || at - reading.observedAt >= cfg.policy.quota.staleAfterMs)
+        continue;
+      expiry = reading.windows.find((w) => w.id === end["window"])?.resetsAt;
+    }
     if (!positive(expiry) || expiry <= input.nowMs || at > input.nowMs) continue;
     const id = data["account"];
     if (kind === "limit" && positive(data["turns"]))
@@ -425,10 +427,9 @@ function effectivePolicy(input: Allocation) {
       const order: unknown[] = data["order"];
       if (
         order.length &&
-        new Set(order).size === order.length &&
         order.every((key): key is string => typeof key === "string" && Object.hasOwn(accounts, key))
       )
-        spend = order.map((key) => [key]);
+        spend = [...new Set(order)].map((key) => [key]);
     }
     if (typeof id !== "string" || !Object.hasOwn(accounts, id)) continue;
     const base = cfg.accounts[id];
@@ -445,33 +446,36 @@ function effectivePolicy(input: Allocation) {
 const owner = role("owner", { view: "all" });
 const delegate = role("delegate", { view: "lineage" });
 const deadline = t.int({ min: 1 });
-const expiry = {
-  reason: reference,
-  expires: t.union(
-    {
-      duration: { ms: deadline },
-      deadline: { at: deadline },
-      reset: { account: reference, window: reference, at: deadline },
-    },
-    { tag: "kind" },
-  ),
-};
-const decision = contract(
-  "capacity-change",
-  t.union(
-    {
-      pause: { ...expiry, account: reference },
-      reserve: { ...expiry, account: reference, fraction: t.number({ min: 0, max: 1 }) },
-      limit: { ...expiry, turns: t.int({ min: 1 }) },
-      setSpendingOrder: { ...expiry, order: t.array(reference, { nonEmpty: true }) },
-      close: { reason: reference },
-    },
-    { tag: "kind" },
-  ),
-);
 const decisions = ["pause", "reserve", "limit", "setSpendingOrder"] as const;
 type Decision = (typeof decisions)[number];
 function control(cfg: MachineConfig) {
+  const [first, ...rest] = Object.keys(cfg.accounts);
+  const account = first === undefined ? reference : t.enum([first, ...rest]);
+  const expiry = {
+    reason: reference,
+    expires: t.union(
+      {
+        duration: { ms: deadline },
+        deadline: { at: deadline },
+        reset: { account, window: reference },
+      },
+      { tag: "kind" },
+    ),
+  };
+  const decision = contract(
+    "capacity-change",
+    t.union(
+      {
+        pause: { ...expiry, account },
+        reserve: { ...expiry, account, fraction: t.number({ min: 0, max: 1 }) },
+        limit: { ...expiry, turns: t.int({ min: 1 }) },
+        setSpendingOrder: { ...expiry, order: t.array(account, { nonEmpty: true }) },
+        close: { reason: reference },
+      },
+      { tag: "kind" },
+    ),
+  );
+
   const changes = bound("changes", { max: 1000000, onLimit: owner });
   return protocol("capacity", {
     data: fields({}),

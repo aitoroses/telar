@@ -253,6 +253,6 @@ For example, to pause an account for five minutes, submit this answer on the cap
 {"kind":"pause","account":"account-a","reason":"Drain running work","expires":{"kind":"duration","ms":300000}}
 ```
 
-A deadline uses `{kind:"deadline", at}` in UTC milliseconds. For a reset use `{kind:"reset", account, window, at}` with the reset instant from the named window. Later observations cannot extend that deadline. Expired decisions drop out on the next request. The allocator recomputes policy from current configuration and remaining decisions.
+A deadline uses `{kind:"deadline", at}` in UTC milliseconds. For a reset use `{kind:"reset", account, window}`. The last observation before the answer fixes the deadline. Missing or stale windows make the decision ineffective. Later observations cannot extend it. A repeated account in a spending order keeps its first position. Expired decisions drop out on the next request. The allocator recomputes policy from current configuration and remaining decisions.
 
 Use `telar query overrides --json` for decision history and `telar query leases --json` for the grant and latest renewal or return. The shared installation's owner sees the full trail. The delegate sees the capacity case through its seat. Register any reader capabilities as the second argument to `machine.withReaders` and grant only the powers the adapter needs.
