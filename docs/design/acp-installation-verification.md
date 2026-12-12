@@ -818,3 +818,5 @@ The host stalled twice after change 5, each time with ACP turns in flight, and t
 Both stalls began within 3 s of a config reload while runtime turns ran, and reloads with no turn running never stalled. The second restart cut the five turns in flight. During the second stall, `telar status` kept reporting the host `ok` for more than 4 minutes with no pass completed.
 
 Turns already run off the host pass (telar 6.29.0) and a stalled adapter is torn down after the cancel grace (telar 6.30.0), so the config reload path still waits on running turns. A fix is ordered: a host pass never blocks on a running ACP turn. Until it runs on the installation, every host change is applied only with no runtime turn in flight, or together with a host restart, and change 3b caps every turn at 30 minutes.
+
+Fixed by #627 (telar 6.31.3). On 6.31.3, change 8 reloaded the config at 19:26:05 UTC with a builder turn in flight, and the host kept completing passes every 1 to 3 seconds.
