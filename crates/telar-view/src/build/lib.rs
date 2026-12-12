@@ -404,9 +404,18 @@ type SeatActIndex<'a> = BTreeMap<&'a SeatId, Vec<(i64, &'a CaseId)>>;
 pub fn case_cost_from_index<'a>(
     cid: &CaseId,
     known: &BTreeSet<&'a CaseId>,
-    (seat_acts, recorded_work): (&'a SeatActs, &'a [RecordedWork]),
+    index: (&'a SeatActs, &'a [RecordedWork]),
     seats: &'a BTreeMap<SeatId, SeatRecord>,
 ) -> CostDoc {
+    let mut map = cost_map_from_index(known, index, seats);
+    map.remove(cid).unwrap_or_else(empty_cost)
+}
+
+pub(super) fn cost_map_from_index<'a>(
+    known: &BTreeSet<&'a CaseId>,
+    (seat_acts, recorded_work): (&'a SeatActs, &'a [RecordedWork]),
+    seats: &'a BTreeMap<SeatId, SeatRecord>,
+) -> BTreeMap<CaseId, CostDoc> {
     let (mut acts, mut acc) = (SeatActIndex::new(), BTreeMap::new());
     for (s, l) in seat_acts {
         let mut v: Vec<_> = l.iter().map(|(at, c)| (at.as_i64(), c)).collect();
@@ -427,12 +436,10 @@ pub fn case_cost_from_index<'a>(
         };
         let bind = seats.get(sid).map(SeatRecord::binding);
         let targets = work_targets((known, &acts), bind, sid, &w);
-        if targets.contains(cid) {
-            record_work_cost(&mut acc, &targets, usd.as_deref().and_then(parse));
-        }
+        record_work_cost(&mut acc, &targets, usd.as_deref().and_then(parse));
     }
-    let done = |(t, u, s, usd)| finish_cost(t, u, s, usd);
-    acc.remove(cid).map_or_else(empty_cost, done)
+    let done = |(id, (t, u, s, usd))| (id, finish_cost(t, u, s, usd));
+    acc.into_iter().map(done).collect()
 }
 
 pub(super) fn cost_map(

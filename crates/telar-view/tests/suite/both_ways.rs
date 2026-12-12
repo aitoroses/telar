@@ -4,14 +4,16 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::path::Path;
-    use telar_core::case::{MissingNeed, ReplayedWorld, replay_from_store};
+    use telar_core::case::{Engine, MissingNeed, ReplayedWorld, replay_from_store};
     use telar_core::protocol::{
         CaseId, CasesSpec, FieldName, NonEmptyString, ProtocolName, RoleName, SlotLimit, SlotName,
         ValidatorRegistry, parse_exact_json, validate_json_schema,
     };
     use telar_core::seat::{SeatId, SeatKey, SeatLabels, SeatRecord, ValidatedSeatKey};
-    use telar_core::trail::{Entry, Fact, StoredEntry, StoredProvenance, WaitTarget};
-    use telar_core::world::{GrantIssuer, PowerKind, TimestampMs};
+    use telar_core::trail::{
+        Entry, Fact, MemoryTrailStore, StoredEntry, StoredProvenance, TrailStore, WaitTarget,
+    };
+    use telar_core::world::{GrantIssuer, ManualClock, NoEvaluators, PowerKind, TimestampMs};
     use telar_powers::files::FilesPower;
     use telar_scenario::fixture::write_trail;
     use telar_store::sqlite::SqliteTrailStore;
@@ -1359,18 +1361,50 @@ mod tests {
         Ok(())
     }
 
+    fn cases_world_from(
+        w: &ReplayedWorld,
+        _now: TimestampMs,
+    ) -> Engine<MemoryTrailStore, ManualClock> {
+        let mut store = MemoryTrailStore::new();
+        let specs: Vec<_> = w.specs().values().cloned().collect();
+        for (hash, spec) in w.specs() {
+            store
+                .put_spec_artifact(hash, spec.canonical_cases_json(), TimestampMs::new(0))
+                .unwrap();
+        }
+        for batch in w.entries().chunk_by(|a, b| a.batch_id() == b.batch_id()) {
+            store.append_batch(batch).unwrap();
+        }
+        Engine::open_existing_with_specs(
+            store,
+            ManualClock::new(TimestampMs::new(0)),
+            ValidatorRegistry::new(),
+            &specs,
+            (Box::new(NoEvaluators), |_| Ok(None)),
+        )
+        .unwrap()
+    }
+
+    fn instance_cases_for<'a>(
+        instance: &str,
+        world: &'a Engine<MemoryTrailStore, ManualClock>,
+    ) -> InstanceCases<'a> {
+        InstanceCases {
+            instance: instance.to_owned(),
+            world,
+            visible: None,
+            viewer_seat: None,
+            stuck: None,
+            gate_broken: None,
+            running_turns: None,
+            vocab: InstanceVocab::default(),
+        }
+    }
+
     fn cases_doc_for(world: &ReplayedWorld, now: TimestampMs, filter: &CasesFilter) -> CasesDoc {
+        let cw = cases_world_from(world, now);
         let inputs = CasesInputs {
-            instances: vec![InstanceCases {
-                instance: String::from("acme"),
-                world,
-                visible: None,
-                viewer_seat: None,
-                stuck: None,
-                gate_broken: None,
-                running_turns: None,
-                vocab: InstanceVocab::default(),
-            }],
+            instances: vec![instance_cases_for("acme", &cw)],
             scope: CasesScope::Single,
             skipped: Vec::new(),
             now,
@@ -1434,17 +1468,11 @@ mod tests {
         let (w, now) = world("checked");
         let cid = CaseId::new("c-000001").unwrap();
         let broken = BTreeSet::from([cid]);
+        let cw = cases_world_from(&w, now);
+        let mut inst = instance_cases_for("acme", &cw);
+        inst.gate_broken = Some(&broken);
         let inputs = CasesInputs {
-            instances: vec![InstanceCases {
-                instance: String::from("acme"),
-                world: &w,
-                visible: None,
-                viewer_seat: None,
-                stuck: None,
-                gate_broken: Some(&broken),
-                running_turns: None,
-                vocab: InstanceVocab::default(),
-            }],
+            instances: vec![inst],
             scope: CasesScope::Single,
             skipped: Vec::new(),
             now,
@@ -1678,28 +1706,11 @@ mod tests {
     #[test]
     fn cases_doc_multi_instance_holds_both_ways_and_refuses_ambiguous_under() {
         let (w, now) = world("base");
+        let cw = cases_world_from(&w, now);
         let inputs = CasesInputs {
             instances: vec![
-                InstanceCases {
-                    instance: String::from("alpha"),
-                    world: &w,
-                    visible: None,
-                    viewer_seat: None,
-                    stuck: None,
-                    gate_broken: None,
-                    running_turns: None,
-                    vocab: InstanceVocab::default(),
-                },
-                InstanceCases {
-                    instance: String::from("beta"),
-                    world: &w,
-                    visible: None,
-                    viewer_seat: None,
-                    stuck: None,
-                    gate_broken: None,
-                    running_turns: None,
-                    vocab: InstanceVocab::default(),
-                },
+                instance_cases_for("alpha", &cw),
+                instance_cases_for("beta", &cw),
             ],
             scope: CasesScope::Multi,
             skipped: Vec::new(),
@@ -4381,18 +4392,12 @@ mod tests {
         now: TimestampMs,
         running_turns: &BTreeMap<CaseId, TimestampMs>,
     ) -> CasesDoc {
+        let cw = cases_world_from(w, now);
+        let mut inst = instance_cases_for("telar", &cw);
+        inst.running_turns = Some(running_turns);
         cases(
             &CasesInputs {
-                instances: vec![InstanceCases {
-                    instance: String::from("telar"),
-                    world: w,
-                    visible: None,
-                    viewer_seat: None,
-                    stuck: None,
-                    gate_broken: None,
-                    running_turns: Some(running_turns),
-                    vocab: InstanceVocab::default(),
-                }],
+                instances: vec![inst],
                 scope: CasesScope::Single,
                 skipped: Vec::new(),
                 now,

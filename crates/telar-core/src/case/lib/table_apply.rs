@@ -123,10 +123,19 @@ impl WorldReducer {
 
     pub(super) fn apply_extension_observation(
         &mut self,
-        spec_hash: &CasesHash,
+        entry: &Entry,
         obs: ExtensionObservation,
     ) -> Result<(), ReplayError> {
-        self.check_extension_observation(spec_hash, &obs)?;
+        self.check_extension_observation(entry.spec_version(), &obs)?;
+        if let ExtensionPoint::Input(n) = obs.point()
+            && n.as_str() == "telar.ask"
+            && let Some(ext) = obs.extensions().and_then(|e| e.exact_entries().get(n))
+            && let Some(s) = ext.get("seat").and_then(ExactJson::as_str)
+        {
+            let (id, at) = (entry.id().as_str().to_owned(), entry.at().as_i64());
+            let (ix, map) = (obs.step_index().as_u64(), &mut self.table.open_asks);
+            map.entry(s.to_owned()).or_default().push((id, at, ix));
+        }
         self.extension_observations.insert(obs.step_index(), obs);
         Ok(())
     }
@@ -141,7 +150,7 @@ impl WorldReducer {
         if let Fact::ExtensionObserved(obs) = entry.fact()
             && matches!(obs.point(), ExtensionPoint::Input(_))
         {
-            return self.apply_extension_observation(entry.spec_version(), obs.clone());
+            return self.apply_extension_observation(entry, obs.clone());
         }
         apply_entry_to_table(
             &self.artifacts,
@@ -167,7 +176,7 @@ impl WorldReducer {
             if let Fact::ExtensionObserved(obs) = entry.fact()
                 && matches!(obs.point(), ExtensionPoint::Input(_))
             {
-                self.apply_extension_observation(entry.spec_version(), obs.clone())?;
+                self.apply_extension_observation(entry, obs.clone())?;
             }
         }
         Ok(())

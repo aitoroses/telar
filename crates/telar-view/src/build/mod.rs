@@ -5,8 +5,8 @@ mod status;
 mod view;
 
 pub use self::cases::{
-    CasesError, CasesFilter, CasesInputs, DEFAULT_CASES_LIMIT, InstanceCases, InstanceVocab,
-    ListLayout, PhaseFilter, cases, parse_since,
+    CasesError, CasesFilter, CasesInputs, CasesWorld, DEFAULT_CASES_LIMIT, InstanceCases,
+    InstanceVocab, ListLayout, PhaseFilter, cases, parse_since,
 };
 pub use self::lib::{
     CaseAge, CaseAgeInput, CaseInputs, ChildCase, DataMode, Owed, StoryMode, ViewScope, case,

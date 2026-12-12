@@ -7,7 +7,7 @@ index f62d15c..8555c54 100644
 +++ b/crates/telar-core/src/case/lib/table_apply.rs
 @@ -109,6 +109,15 @@ impl WorldReducer {
          {
-             return self.apply_extension_observation(entry.spec_version(), obs.clone());
+             return self.apply_extension_observation(entry, obs.clone());
          }
 +        if let Fact::RoleAvailabilityChanged {
 +            role, available, ..

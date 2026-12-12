@@ -33,7 +33,7 @@ use super::{
     ActionOutcome, AwaitedCheck, CaseSnapshot, CheckOutcome, ExactCheckArgs, PendingAction,
     ReadScope, ReadSnapshot, ReplayError, WorldReducer,
 };
-use super::{CaseTiming, RecordedWork, SeatActs};
+use super::{CaseTiming, OpenAsk, RecordedWork, SeatActs};
 use crate::protocol::CasesHash;
 use crate::protocol::{
     CaseId, CasesSpec, CheckId, DataMap, FactId, InstallationSpec, NamespacedName, NonEmptyString,
@@ -367,6 +367,10 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
         self.reducer.artifacts().get(version)
     }
     #[must_use]
+    pub const fn loaded_specs(&self) -> &BTreeMap<CasesHash, CasesSpec> {
+        self.reducer.artifacts()
+    }
+    #[must_use]
     pub fn case_timing(&self, cid: &CaseId) -> Option<CaseTiming> {
         let r = self.reducer.table().cases.get(cid)?;
         Some((r.opened_at, r.ended_at, r.last_activity_at))
@@ -377,6 +381,10 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
     pub fn case_snapshots(&self) -> impl Iterator<Item = &CaseSnapshot> {
         self.reducer.table().cases.values().map(|r| &r.snapshot)
+    }
+    #[must_use]
+    pub const fn open_asks(&self) -> &BTreeMap<String, Vec<OpenAsk>> {
+        &self.reducer.table().open_asks
     }
     #[must_use]
     pub fn cost_index(&self) -> (&SeatActs, &[RecordedWork]) {

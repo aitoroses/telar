@@ -44,9 +44,9 @@ Stores every engine fact in strict append order.
 | `method` | `TEXT` | `NOT NULL` | How the input reached `telar` |
 | `payload` | `TEXT` | `NOT NULL` | JSON object whose shape depends on `kind` |
 
-Four indexes exist on `facts`: `idx_facts_case_seq (case_id, seq)`, `idx_facts_batch_seq (batch_id, seq)`, `idx_facts_kind_seq (kind, seq)`, and `idx_facts_seat_closed_seat_seq (json_extract(payload, '$.seat_id'), seq) WHERE kind = 'seat-closed'`.
+Four indexes exist on `facts`: `idx_facts_case_seq (case_id, seq)`, `idx_facts_batch_seq (batch_id, seq)`, `idx_facts_kind_seq (kind, seq)`, and the partial index `idx_facts_seat_closed_seat_seq (json_extract(payload, '$.seat_id'), seq) WHERE kind = 'seat-closed'`. On an unmigrated trail created before `idx_facts_seat_closed_seat_seq` existed, read-only closed-seat story lookups stay read-only and fall back to `idx_facts_kind_seq` (zero full-table scans); the first read-write open (such as `telar host` or `telar answer`) creates `idx_facts_seat_closed_seat_seq` automatically so later lookups seek per seat id.
 
-Read-only queries run under `PRAGMA query_only = ON` and read payload fields with `json_extract(payload, '$.field')`.
+Read-only queries run under `PRAGMA query_only = ON` and read payload fields with `json_extract(payload, '$.field')`. When `trail.sqlite` has a live WAL (`trail.sqlite-shm` exists alongside a nonempty `trail.sqlite-wal`), read-only inspection opens the on-disk file directly without copying `trail.sqlite` into memory. Exception: when `trail.sqlite-wal` is nonempty while `trail.sqlite-shm` is absent (an orphaned WAL left without a live shared-memory index), SQLite cannot read the WAL frames read-only without creating `-shm`, so read-only inspection copies `trail.sqlite` and `trail.sqlite-wal` into a private in-memory snapshot to keep the on-disk trail untouched and sidecar-free.
 
 ## Fact kinds
 

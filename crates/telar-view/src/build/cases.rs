@@ -1,5 +1,6 @@
-use super::lib::{CaseAgeInput, case_age, case_title, cost_map, empty_cost, iso};
-use super::status::format_missing_need_scoped;
+use super::lib::cost_map_from_index;
+use super::lib::{CaseAgeInput, case_age, case_title_with_spec, empty_cost, iso};
+use super::status::format_missing_need_with;
 use crate::doc::{
     CasesDoc, CasesRow, CasesScope, CostDoc, FoldedChildren, InstanceCount, OverflowMarker,
     RowIdle, SkippedInstance,
@@ -7,13 +8,14 @@ use crate::doc::{
 use crate::layout::Toggle;
 use crate::render::suggest;
 use core::cmp::Reverse;
+use core::fmt::Debug;
 use jiff::Timestamp;
 use std::collections::{BTreeMap, BTreeSet};
-use telar_core::case::{CasePhase, CaseProgress, CaseSnapshot, OpenDebt, ReplayedWorld};
-use telar_core::protocol::CaseId;
-use telar_core::seat::{SeatId, SeatKey};
-use telar_core::trail::{Entry, Fact};
-use telar_core::world::TimestampMs;
+use telar_core::case::{CasePhase, CaseProgress, CaseSnapshot, Engine, OpenDebt, SeatMessage};
+use telar_core::protocol::{CaseId, CasesHash, CasesSpec, RoleName, TypeSchemaKind};
+use telar_core::seat::{SeatId, SeatKey, SeatRecord};
+use telar_core::trail::TrailStore;
+use telar_core::world::{Clock, TimestampMs};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PhaseFilter {
@@ -73,10 +75,66 @@ pub struct InstanceVocab {
     pub fields: BTreeSet<String>,
 }
 
+pub trait CasesWorld: Debug {
+    fn snapshot(&self, id: &CaseId) -> Option<&CaseSnapshot>;
+    fn case_snapshots(&self) -> Vec<&CaseSnapshot>;
+    fn loaded_specs(&self) -> &BTreeMap<CasesHash, CasesSpec>;
+    fn seats(&self) -> &BTreeMap<SeatId, SeatRecord>;
+    fn role_availability(&self) -> &BTreeMap<RoleName, bool>;
+    fn timings(&self) -> BTreeMap<CaseId, Timing>;
+    fn case_last_step_at(&self, id: &CaseId) -> Option<TimestampMs>;
+    fn case_progress(&self, id: &CaseId) -> Option<CaseProgress>;
+    fn seat_debts(&self, s: &SeatId) -> Vec<OpenDebt>;
+    fn seat_messages(&self, s: &SeatId) -> Vec<SeatMessage>;
+    fn cost_map(&self) -> BTreeMap<CaseId, CostDoc>;
+}
+
+impl<S: TrailStore + Debug, C: Clock + Debug> CasesWorld for Engine<S, C> {
+    fn snapshot(&self, id: &CaseId) -> Option<&CaseSnapshot> {
+        Self::snapshot(self, id)
+    }
+    fn case_snapshots(&self) -> Vec<&CaseSnapshot> {
+        Self::case_snapshots(self).collect()
+    }
+    fn loaded_specs(&self) -> &BTreeMap<CasesHash, CasesSpec> {
+        Self::loaded_specs(self)
+    }
+    fn seats(&self) -> &BTreeMap<SeatId, SeatRecord> {
+        Self::seats(self)
+    }
+    fn role_availability(&self) -> &BTreeMap<RoleName, bool> {
+        Self::role_availability(self)
+    }
+    fn timings(&self) -> BTreeMap<CaseId, Timing> {
+        let mk = |s: &CaseSnapshot| {
+            let (op, end, _) = Self::case_timing(self, s.id())?;
+            let step = end.or_else(|| Self::case_last_step_at(self, s.id()));
+            Some((s.id().clone(), (op, end, step.unwrap_or(op))))
+        };
+        Self::case_snapshots(self).filter_map(mk).collect()
+    }
+    fn case_last_step_at(&self, id: &CaseId) -> Option<TimestampMs> {
+        Self::case_last_step_at(self, id)
+    }
+    fn case_progress(&self, id: &CaseId) -> Option<CaseProgress> {
+        Self::case_progress(self, id)
+    }
+    fn seat_debts(&self, s: &SeatId) -> Vec<OpenDebt> {
+        Self::seat_debts(self, s)
+    }
+    fn seat_messages(&self, s: &SeatId) -> Vec<SeatMessage> {
+        Self::seat_messages(self, s)
+    }
+    fn cost_map(&self) -> BTreeMap<CaseId, CostDoc> {
+        let ids = Self::case_snapshots(self).map(CaseSnapshot::id).collect();
+        cost_map_from_index(&ids, Self::cost_index(self), Self::seats(self))
+    }
+}
+
 #[derive(Debug)]
 pub struct InstanceCases<'a> {
     pub instance: String,
-    pub world: &'a ReplayedWorld,
+    pub world: &'a dyn CasesWorld,
     pub visible: Option<&'a BTreeSet<CaseId>>,
     pub viewer_seat: Option<&'a SeatId>,
     pub stuck: Option<&'a BTreeSet<CaseId>>,
@@ -131,7 +189,7 @@ pub fn cases(inputs: &CasesInputs<'_>, filter: &CasesFilter) -> Result<CasesDoc,
     };
     let (mut slots, mut folded, mut all_timings) = (Vec::new(), Vec::new(), Vec::new());
     for (idx, inst) in inputs.instances.iter().enumerate() {
-        let timings = case_timings(inst.world.entries(), inputs.now);
+        let timings = inst.world.timings();
         build_instance((idx, inst), &timings, &q, &mut slots, &mut folded);
         all_timings.push(timings);
     }
@@ -171,14 +229,14 @@ fn build_rows(
             inputs
                 .instances
                 .get(idx)
-                .map_or_default(|i| cost_map(i.world.entries(), i.world.seats()))
+                .map_or_default(|i| i.world.cost_map())
         });
     }
     slots
         .iter()
         .filter_map(|(idx, id, depth)| {
             let inst = inputs.instances.get(*idx)?;
-            let snap = inst.world.cases().get(id)?;
+            let snap = inst.world.snapshot(id)?;
             let c = costs
                 .get(idx)
                 .and_then(|m| m.get(id))
@@ -322,7 +380,7 @@ fn validate_under(inputs: &CasesInputs<'_>, raw: &str) -> Result<UnderTarget, Ca
             .instances
             .iter()
             .enumerate()
-            .filter(|(_, i)| i.world.cases().contains_key(&id) && vis(i, &id))
+            .filter(|(_, i)| i.world.snapshot(&id).is_some() && vis(i, &id))
             .map(|(idx, _)| idx)
             .collect();
         if let [idx] = hits.as_slice() {
@@ -348,8 +406,9 @@ fn validate_under(inputs: &CasesInputs<'_>, raw: &str) -> Result<UnderTarget, Ca
     }
     let ids = inputs.instances.iter().flat_map(|i| {
         i.world
-            .cases()
-            .keys()
+            .case_snapshots()
+            .into_iter()
+            .map(CaseSnapshot::id)
             .filter(|id| vis(i, id))
             .map(CaseId::as_str)
     });
@@ -404,22 +463,34 @@ fn collect_vocab(inputs: &CasesInputs<'_>) -> (InstanceVocab, BTreeSet<String>) 
             seats.insert(sid.as_str().to_owned());
             v.roles.insert(rec.role().as_str().to_owned());
         }
-        for snap in inst.world.cases().values() {
+        for sp in inst.world.loaded_specs().values() {
+            add_spec_vocab(sp, &mut v);
+        }
+        for snap in inst.world.case_snapshots() {
             if inst.visible.is_some_and(|vis| !vis.contains(snap.id())) {
                 continue;
             }
             v.protocols.insert(snap.protocol().as_str().to_owned());
             v.states.insert(snap.state().as_str().to_owned());
             v.fields.extend(snap.data().keys().cloned());
-            v.roles.extend(
-                inst.world
-                    .debts(snap.id())
-                    .iter()
-                    .map(|d| d.role().as_str().to_owned()),
-            );
         }
     }
     (v, seats)
+}
+
+fn add_spec_vocab(sp: &CasesSpec, v: &mut InstanceVocab) {
+    v.roles
+        .extend(sp.roles().keys().map(|r| r.as_str().to_owned()));
+    for (n, p) in sp.protocols() {
+        v.protocols.insert(n.as_str().to_owned());
+        v.states
+            .extend(p.states.iter().map(|s| s.as_str().to_owned()));
+        if let Some(TypeSchemaKind::Struct { fields, .. }) =
+            sp.schemas().get(&p.data_schema).map(|x| &x.kind)
+        {
+            v.fields.extend(fields.keys().cloned());
+        }
+    }
 }
 
 fn build_instance(
@@ -436,8 +507,8 @@ fn build_instance(
     };
     let matched: BTreeSet<CaseId> = inst
         .world
-        .cases()
-        .values()
+        .case_snapshots()
+        .into_iter()
         .filter(|s| matches_case(inst, s, timings.get(s.id()), q, subtree.as_ref()))
         .map(|s| s.id().clone())
         .collect();
@@ -449,7 +520,7 @@ fn build_instance(
     }
     let (mut children, mut roots): (KidsMap, Vec<&CaseId>) = (BTreeMap::new(), Vec::new());
     for id in &matched {
-        match inst.world.cases().get(id).and_then(CaseSnapshot::parent) {
+        match inst.world.snapshot(id).and_then(CaseSnapshot::parent) {
             Some(p) if matched.contains(p) => {
                 children.entry(p.clone()).or_default().push(id.clone());
             }
@@ -481,7 +552,7 @@ fn emit_node(
     };
     let mut by_proto: BTreeMap<&str, Vec<&CaseId>> = BTreeMap::new();
     for kid in kids {
-        if let Some(s) = inst.world.cases().get(kid) {
+        if let Some(s) = inst.world.snapshot(kid) {
             by_proto.entry(s.protocol().as_str()).or_default().push(kid);
         }
     }
@@ -526,7 +597,7 @@ fn push_folded(
     for (proto, group) in groups {
         let mut states = BTreeMap::new();
         for kid in group {
-            if let Some(s) = inst.world.cases().get(*kid) {
+            if let Some(s) = inst.world.snapshot(kid) {
                 let n = states
                     .entry(s.state().as_str().to_owned())
                     .or_insert(0_usize);
@@ -543,8 +614,8 @@ fn push_folded(
     }
 }
 
-fn all_ended(world: &ReplayedWorld, children: &KidsMap, id: &CaseId) -> bool {
-    world.cases().get(id).is_some_and(|s| !is_open(s.phase()))
+fn all_ended(world: &dyn CasesWorld, children: &KidsMap, id: &CaseId) -> bool {
+    world.snapshot(id).is_some_and(|s| !is_open(s.phase()))
         && children
             .get(id)
             .is_none_or(|kids| kids.iter().all(|k| all_ended(world, children, k)))
@@ -554,9 +625,9 @@ const fn is_open(phase: CasePhase) -> bool {
     matches!(phase, CasePhase::Open | CasePhase::FinalPendingEffects)
 }
 
-fn sort_ids(ids: &mut [&CaseId], world: &ReplayedWorld, timings: &BTreeMap<CaseId, Timing>) {
+fn sort_ids(ids: &mut [&CaseId], world: &dyn CasesWorld, timings: &BTreeMap<CaseId, Timing>) {
     ids.sort_by_key(|id| {
-        let open = world.cases().get(*id).is_some_and(|s| is_open(s.phase()));
+        let open = world.snapshot(id).is_some_and(|s| is_open(s.phase()));
         let opened = timings.get(*id).map_or(0_i64, |t| t.0.as_i64());
         (!open, Reverse(opened), Reverse((*id).clone()))
     });
@@ -599,7 +670,8 @@ fn matches_case(
         return false;
     }
     q.words.is_empty() || {
-        let low = case_title(inst.world, snap).0.to_lowercase();
+        let sp = inst.world.loaded_specs().get(snap.spec_version());
+        let low = case_title_with_spec(sp, snap).0.to_lowercase();
         q.words.iter().all(|w| low.contains(w.as_str()))
     }
 }
@@ -631,14 +703,14 @@ fn matches_waiting_on(inst: &InstanceCases<'_>, id: &CaseId, target: &str) -> bo
 }
 
 fn subtree_ids(
-    world: &ReplayedWorld,
+    world: &dyn CasesWorld,
     visible: Option<&BTreeSet<CaseId>>,
     root: &CaseId,
 ) -> BTreeSet<CaseId> {
     let mut set = BTreeSet::new();
     for snap in world
-        .cases()
-        .values()
+        .case_snapshots()
+        .into_iter()
         .filter(|s| visible.is_none_or(|v| v.contains(s.id())))
     {
         let mut cur = Some(snap.id());
@@ -647,30 +719,10 @@ fn subtree_ids(
                 set.insert(snap.id().clone());
                 break;
             }
-            cur = world.cases().get(cid).and_then(CaseSnapshot::parent);
+            cur = world.snapshot(cid).and_then(CaseSnapshot::parent);
         }
     }
     set
-}
-
-fn case_timings(trail: &[Entry], now: TimestampMs) -> BTreeMap<CaseId, Timing> {
-    let mut map: BTreeMap<CaseId, Timing> = BTreeMap::new();
-    for entry in trail {
-        let at = entry.at();
-        if let Fact::CaseOpened { case_id, .. } = entry.fact() {
-            map.entry(case_id.clone()).or_insert((at, None, at));
-        } else if let Fact::StepTaken { case_id, .. } = entry.fact() {
-            let t = map.entry(case_id.clone()).or_insert((now, None, at));
-            t.2 = at;
-        } else if let Fact::CaseClosed { case_id, .. } | Fact::CaseCancelled { case_id, .. } =
-            entry.fact()
-        {
-            let t = map.entry(case_id.clone()).or_insert((now, Some(at), at));
-            t.1 = Some(at);
-            t.2 = at;
-        }
-    }
-    map
 }
 
 struct RowProgress {
@@ -703,9 +755,9 @@ fn row_progress(inst: &InstanceCases<'_>, id: &CaseId) -> RowProgress {
         }
         Some(CaseProgress::Waiting { missing, .. }) => RowProgress {
             waiting_on: Vec::new(),
-            missing: Some(format_missing_need_scoped(
-                missing,
-                Some(inst.world),
+            missing: Some(format_missing_need_with(
+                &missing,
+                |cid| inst.world.snapshot(cid),
                 inst.visible,
             )),
             idle: RowIdle::Active,
@@ -765,7 +817,7 @@ fn make_row(
         missing: progress.missing,
         gate_broken,
         idle,
-        title: case_title(inst.world, snap).0,
+        title: case_title_with_spec(inst.world.loaded_specs().get(snap.spec_version()), snap).0,
         cost,
         data: snap
             .data()

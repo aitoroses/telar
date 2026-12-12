@@ -153,7 +153,10 @@ pub fn select_in_view(
     let upto = i64::try_from(flt.upto).unwrap_or(i64::MAX).to_string();
     let pred = flt.seat.map(|_| SEAT_MSG_PRED.replace("__UPTO__", &upto));
     let msg = pred.as_deref().unwrap_or("");
-    db.execute_batch(&format!("{DROP_SCOPED}CREATE TEMP TABLE _telar_cases(id TEXT PRIMARY KEY);CREATE TEMP TABLE _telar_seats(id TEXT PRIMARY KEY);CREATE TEMP TABLE _telar_seat(id TEXT PRIMARY KEY);CREATE TEMP TABLE spec_artifacts(cases_hash TEXT PRIMARY KEY NOT NULL,canonical_json TEXT NOT NULL,stored_at_ms INTEGER NOT NULL) STRICT;CREATE TEMP TABLE rules_artifacts(rules_hash TEXT PRIMARY KEY NOT NULL,canonical_json TEXT NOT NULL,stored_at_ms INTEGER NOT NULL) STRICT;CREATE TEMP VIEW facts AS SELECT f.seq AS rowid,f.seq AS _rowid_,f.seq AS oid,f.* FROM main.facts AS f WHERE f.seq<={upto} AND ((f.case_id IN (SELECT id FROM _telar_cases) AND NOT (f.kind='child-ended' AND json_extract(f.payload,'$.child_case_id') NOT IN (SELECT id FROM _telar_cases)) {msg}) OR (f.case_id IS NULL AND f.kind IN ('seat-bound','seat-closed') AND json_extract(f.payload,'$.seat_id') IN (SELECT id FROM _telar_seats)));")).map_err(err)?;
+    let tail = format!(
+        "FROM main.facts AS f WHERE f.seq<={upto} AND ((f.case_id IN (SELECT id FROM _telar_cases) AND NOT (f.kind='child-ended' AND json_extract(f.payload,'$.child_case_id') NOT IN (SELECT id FROM _telar_cases)) {msg}) OR (f.case_id IS NULL AND f.kind IN ('seat-bound','seat-closed') AND json_extract(f.payload,'$.seat_id') IN (SELECT id FROM _telar_seats)));"
+    );
+    db.execute_batch(&format!("{DROP_SCOPED}CREATE TEMP TABLE _telar_cases(id TEXT PRIMARY KEY);CREATE TEMP TABLE _telar_seats(id TEXT PRIMARY KEY);CREATE TEMP TABLE _telar_seat(id TEXT PRIMARY KEY);CREATE TEMP TABLE spec_artifacts(cases_hash TEXT PRIMARY KEY NOT NULL,canonical_json TEXT NOT NULL,stored_at_ms INTEGER NOT NULL) STRICT;CREATE TEMP TABLE rules_artifacts(rules_hash TEXT PRIMARY KEY NOT NULL,canonical_json TEXT NOT NULL,stored_at_ms INTEGER NOT NULL) STRICT;CREATE TEMP VIEW facts AS SELECT f.* {tail}")).map_err(err)?;
     let sset: BTreeSet<String> = flt.seat.into_iter().map(str::to_owned).collect();
     for (tbl, vals) in [("cases", flt.cases), ("seats", flt.seats), ("seat", &sset)] {
         let sql = format!("INSERT INTO temp._telar_{tbl} SELECT value FROM json_each(?1)");
@@ -161,6 +164,10 @@ pub fn select_in_view(
     }
     if audit.tables.contains("spec_artifacts") {
         db.execute_batch("INSERT INTO temp.spec_artifacts(rowid,cases_hash,canonical_json,stored_at_ms) SELECT rowid,cases_hash,canonical_json,stored_at_ms FROM main.spec_artifacts WHERE EXISTS (SELECT 1 FROM facts WHERE spec_version=main.spec_artifacts.cases_hash);").map_err(err)?;
+    }
+    if matches!(db.with_main_denied(|| db.column_names(qry.0)), Err(ref e) if e.to_string().contains("no such column:"))
+    {
+        db.execute_batch(&format!("DROP VIEW temp.facts;CREATE TEMP VIEW facts AS SELECT f.seq AS rowid,f.seq AS _rowid_,f.seq AS oid,f.* {tail}")).map_err(err)?;
     }
     let out = db.with_main_denied(|| {
         let mapped = map_view_cols(&host, &db.column_names(qry.0).map_err(err)?);

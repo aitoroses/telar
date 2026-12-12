@@ -259,6 +259,8 @@ pub(super) fn open_trail_with(
     let engine =
         engine.with_role_bindings(live.map_or_default(|spec| spec.roster().bindings.clone()));
     let facts_replayed = engine.facts_replayed();
+    #[cfg(test)]
+    super::case_view_test::note_engine_replayed(facts_replayed);
     Ok(OpenedTrail {
         engine,
         plugins,

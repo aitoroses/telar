@@ -5,7 +5,7 @@ use super::draft::{OpenedTrail, TrailMode, open_trail_from};
 use super::home::{CliEnv, InstallationHome, Links, RegisteredEntry, Terminal};
 use super::host::mint_clock_power;
 use super::plugins::InstallationSource;
-use super::query::{SectionTarget, cache_for, evaluate_sections, open_readonly_store};
+use super::query::{SectionTarget, cache_for, evaluate_sections};
 use super::refusal::cli_refusal;
 use super::seat_identity::{is_manual_seat, merged_seat_holder};
 use super::show::{StuckDetail, append_missing_note, case_gate_status_on_engine};
@@ -13,30 +13,24 @@ use super::watch::{
     StateWatch, WatchEnv, WatchFlow, WatchFrame, WatchMode, WatchSource, case_key,
     open_context_watcher, run_loop, run_loop_with, story_key,
 };
-use super::{default_evaluators, default_validators};
 use anstream::{AutoStream, ColorChoice};
 use anstyle::{AnsiColor, Style as Ansi};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
-use telar_core::case::{
-    CasePhase, CaseSnapshot, Refusal, ReplayError, ReplayedWorld, replay_from_store_with,
-    replay_view_from_store_with,
-};
+use telar_core::case::{CasePhase, CaseSnapshot, Refusal};
 use telar_core::case::{CaseProgress, Engine, OpenDebt};
-use telar_core::protocol::{
-    CaseId, CasesSpec, RoleName, TypeSchema, TypeSchemaKind, is_valid_instance_name,
-};
+use telar_core::protocol::{CaseId, RoleName, is_valid_instance_name};
 use telar_core::seat::{Principal, SeatId};
 use telar_core::seat::{SeatKey, SeatPhase, SeatRecord};
-use telar_core::trail::{Entry, Seq, StoreError, StoredEntry, TrailStore};
+use telar_core::trail::{Entry, Seq, StoreError, StoredEntry};
 use telar_core::world::ManualClock;
 use telar_core::world::{AllowedCommand, Clock, GrantIssuer, PowerKind, TimestampMs};
 use telar_powers::process::{CommandRequest, ExitCode, ProcessPower};
 use telar_std::host::{CaseSeatStatus, CaseStatus, RunnerState, TurnRecord, classify_case_status};
 use telar_store::sqlite::SqliteTrailStore;
 use telar_view::build::{
-    CaseInputs, DataMode, InstanceVocab, StoryMode, case_with_data, missing_need_reason, story,
+    CaseInputs, DataMode, StoryMode, case_with_data, missing_need_reason, story,
 };
 use telar_view::build::{
     ChildCase, case_cost_from_index, case_title_with_spec, collect_advisory_checks,
@@ -76,22 +70,13 @@ enum ScopeKind {
     Multi,
 }
 
-pub(super) struct Loaded {
+pub(super) type CaseEngine = Engine<SqliteTrailStore, ManualClock>;
+pub(super) struct CaseCtx {
     pub(super) instance: String,
     pub(super) home: InstallationHome,
-    pub(super) world: ReplayedWorld,
+    pub(super) opened: OpenedTrail,
     pub(super) visible: Option<BTreeSet<CaseId>>,
     pub(super) viewer_seat: Option<SeatId>,
-    pub(super) vocab: InstanceVocab,
-}
-
-type CaseEngine = Engine<SqliteTrailStore, ManualClock>;
-struct CaseCtx {
-    instance: String,
-    home: InstallationHome,
-    opened: OpenedTrail,
-    visible: Option<BTreeSet<CaseId>>,
-    viewer_seat: Option<SeatId>,
 }
 
 type Qualified<'a> = (&'a str, Vec<String>);
@@ -233,6 +218,10 @@ fn render_case_frame(cmd: &CaseCmd, cli_env: &CliEnv) -> io::Result<Result<Watch
 }
 
 pub(super) fn now() -> TimestampMs {
+    #[cfg(test)]
+    if let Some(fixed) = super::case_view_test::fixed_now() {
+        return fixed;
+    }
     mint_clock_power().map_or(TimestampMs::new(0), |clock| clock.now_utc_ms())
 }
 
@@ -280,7 +269,10 @@ fn open_case_err(m: &str) -> Refusal {
     cli_refusal("REPLAY_ERROR", b, fix)
 }
 
-fn open_case_ctx(home: InstallationHome, env: Option<&CliEnv>) -> Result<CaseCtx, Refusal> {
+pub(super) fn open_case_ctx(
+    home: InstallationHome,
+    env: Option<&CliEnv>,
+) -> Result<CaseCtx, Refusal> {
     let viewer_seat = if let Some(cli) = env
         && let Some(a) = seat_address(cli)?.filter(|a| a.installation == home.name)
     {
@@ -314,92 +306,7 @@ fn open_case_ctx(home: InstallationHome, env: Option<&CliEnv>) -> Result<CaseCtx
     })
 }
 
-pub(super) fn load_context(context: &Context, cli_env: &CliEnv) -> Result<Loaded, Refusal> {
-    let instance = context.instance()?;
-    let home = context.home(cli_env)?;
-    let store = open_readonly_store(&home).map_err(|(code, message)| {
-        cli_refusal(code, message, "Run telar host once to create the trail.")
-    })?;
-    let vocab = read_vocab(&store);
-    let replay_err = |err: ReplayError| {
-        cli_refusal(
-            "REPLAY_ERROR",
-            err.to_string(),
-            "Run telar replay to see where the trail breaks.",
-        )
-    };
-    if let Some(addr) = seat_address(cli_env)?
-        && addr.installation == instance
-    {
-        let seat = SeatId::new(&addr.seat).map_err(|e| {
-            cli_refusal(
-                "INVALID_SEAT",
-                e.to_string(),
-                "Set TELAR_SEAT=<instance>/<seat>.",
-            )
-        })?;
-        let (world, snap) = replay_view_from_store_with(
-            &store,
-            &default_validators(),
-            &mut default_evaluators(),
-            &Principal::Seat(seat.clone()),
-        )
-        .map_err(replay_err)?;
-        let visible = snap.scope().visible().clone();
-        return Ok(Loaded {
-            instance,
-            home,
-            world,
-            visible: Some(visible),
-            viewer_seat: Some(seat),
-            vocab,
-        });
-    }
-    let world = replay_from_store_with(&store, &default_validators(), &mut default_evaluators())
-        .map_err(replay_err)?;
-    Ok(Loaded {
-        instance,
-        home,
-        world,
-        visible: None,
-        viewer_seat: None,
-        vocab,
-    })
-}
-
-fn read_vocab(store: &SqliteTrailStore) -> InstanceVocab {
-    let mut vocab = InstanceVocab::default();
-    let Ok(artifacts) = store.read_spec_artifacts() else {
-        return vocab;
-    };
-    for raw in artifacts {
-        let Ok(art) = raw.check() else {
-            continue;
-        };
-        let Ok(spec) = CasesSpec::from_canonical_json(art.canonical_json()) else {
-            continue;
-        };
-        for (name, proto) in spec.protocols() {
-            vocab.protocols.insert(name.as_str().to_owned());
-            vocab
-                .states
-                .extend(proto.states.iter().map(|s| s.as_str().to_owned()));
-            if let Some(TypeSchema {
-                kind: TypeSchemaKind::Struct { fields, .. },
-                ..
-            }) = spec.schemas().get(&proto.data_schema)
-            {
-                vocab.fields.extend(fields.keys().cloned());
-            }
-        }
-        vocab
-            .roles
-            .extend(spec.roles().keys().map(|r| r.as_str().to_owned()));
-    }
-    vocab
-}
-
-pub(super) type AllLoaded = (Vec<Loaded>, Vec<SkippedInstance>);
+pub(super) type AllLoaded = (Vec<CaseCtx>, Vec<SkippedInstance>);
 
 pub(super) fn load_all_with_skipped(cli_env: &CliEnv) -> Result<AllLoaded, Refusal> {
     let entries = InstallationHome::list_registered(cli_env)
@@ -417,34 +324,10 @@ pub(super) fn load_all_with_skipped(cli_env: &CliEnv) -> Result<AllLoaded, Refus
             RegisteredEntry::Valid(reg) => reg.home,
         };
         let instance = home.name.clone();
-        let reason = match home.probe_trail() {
-            Ok(true) => match open_readonly_store(&home) {
-                Ok(store) => {
-                    let vocab = read_vocab(&store);
-                    match replay_from_store_with(
-                        &store,
-                        &default_validators(),
-                        &mut default_evaluators(),
-                    ) {
-                        Ok(world) => {
-                            loaded.push(Loaded {
-                                instance,
-                                home,
-                                world,
-                                visible: None,
-                                viewer_seat: None,
-                                vocab,
-                            });
-                            continue;
-                        }
-                        Err(_) => String::from("REPLAY_ERROR"),
-                    }
-                }
-                Err(_) => String::from("TRAIL_ERROR"),
-            },
-            Ok(false) => String::from("NO_TRAIL"),
-            Err(r) => r,
+        let Err(r) = open_case_ctx(home, None).map(|c| loaded.push(c)) else {
+            continue;
         };
+        let reason = r.code().to_owned();
         skipped.push(SkippedInstance { instance, reason });
     }
     Ok((loaded, skipped))
@@ -514,7 +397,7 @@ fn case_inputs(item: &CaseCtx, snap: &CaseSnapshot, opts: PickOpts) -> Result<Ca
     let vis = item.visible.as_ref();
     let entries = read_checked(eng.store().read_case(cid))?;
     #[cfg(test)]
-    super::case_view_test::note_case_rows(entries.len(), eng.facts_replayed());
+    super::case_view_test::note_case_rows(entries.len());
     let (trail, cost) = if matches!(mode, CaseMode::Story(_)) {
         (read_story_trail(eng, cid, &entries)?, None)
     } else {
@@ -687,7 +570,7 @@ fn refine_case_status(
 
 pub(super) fn running_turn_starts(
     home: &InstallationHome,
-    world: &ReplayedWorld,
+    world: &CaseEngine,
     viewer_seat: Option<&SeatId>,
     stranded: Option<&BTreeSet<CaseId>>,
 ) -> BTreeMap<CaseId, TimestampMs> {
@@ -699,7 +582,8 @@ pub(super) fn running_turn_starts(
     let manual_roles = world_manual_roles(home, world.seats());
     let no_replies = BTreeMap::new();
     let mut out = BTreeMap::new();
-    for (cid, snap) in world.cases() {
+    for snap in world.case_snapshots() {
+        let cid = snap.id();
         if snap.phase() != CasePhase::Open || stranded.is_some_and(|set| set.contains(cid)) {
             continue;
         }
@@ -717,7 +601,7 @@ pub(super) fn running_turn_starts(
         let tr = (&turns, &no_replies);
         let seats = build_case_seat_statuses(world.seats(), cid, viewer_seat, tr, cov);
         if let CaseStatus::Running(a) =
-            classify_case_status(progress, |role| manual_roles.contains(role), &seats)
+            classify_case_status(&progress, |role| manual_roles.contains(role), &seats)
         {
             out.insert(cid.clone(), a.since_ms);
         }
