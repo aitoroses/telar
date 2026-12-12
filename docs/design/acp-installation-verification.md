@@ -13,7 +13,7 @@ The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the tabl
 | 2 | reviewer | A real reading completes; its `work-recorded` carries outcome, profile, session and usd; no adapter process and no `activePgid` between turns | proven: after the fix (#623), reviewer turns on the runtime are recorded `done` with usd |
 | 3 | reviewer | A limited turn advances to the next profile in the same pass; telar-core names no adapter or account | proven with the labelled stub: a `limited` turn on `sol` followed by a `done` turn on `claude-primary` on the same seat; telar-core is clean |
 | 4 | reviewer | An ended seat's `seat-roots/<seat>` and worktree are gone; a host restart sweeps the roots of ended seats | proven: an ended seat leaves no root or worktree, and after a restart only open seats keep roots |
-| 5 | any moved role | A seat asked through `telar send` runs `telar ask`; its turn records outcome `asked`; the question reaches the User's inbox | proven: an asked turn is recorded `asked`, and a watched repeat showed the question in the User's inbox |
+| 5 | any moved role | A seat asked through `telar send` runs `telar ask`; its turn records outcome `asked`; the question reaches the User's inbox | proven: a watched turn that asked is recorded `asked`, and its question was in the User's inbox; it then left unanswered (open finding) |
 | 6a | builder | The builder seat rebound on the runtime continues this outcome; its turns carry outcome and usd | proven: the rebound seat's first turn is recorded `done` with profile, session and usd |
 | 6b | verifier | Verifier turns carry outcome and usd | proven: the first verifier turn is recorded `done` with profile, session and usd |
 | 6c | lead | Lead turns carry outcome and usd | proven: five lead turns recorded `done` with one session and usd; no adapter process between turns |
@@ -742,7 +742,14 @@ The watcher's log (`~/.local/state/telar/telar/acp-cutover/inbox-watch.log`), in
 2026-12-12T20:10:48Z []
 ```
 
-The two runs prove different halves. The first shows that a turn on the runtime that runs `telar ask` is recorded `asked` with usage and usd. The watched repeat shows the question in the User's inbox, with its seat, role and case. Part 5 holds.
+The conductor session read the `work-recorded` rows around this question:
+
+| Row (seq) | Turn (UTC) | Outcome | usd |
+| --- | --- | --- | --- |
+| 16754 | the turn that asked at 20:10:17 | `asked` | 0.16 |
+| 16755 | 20:10:30 to 20:10:41, the next turn | `done` | 0.08 |
+
+The watched run proves Part 5 by itself: the turn that ran `telar ask` is recorded `asked` with usd, and its question was in the User's inbox four seconds later, with its seat, role and case. The first run's row (seq 16474, usd 0.20) belongs to the earlier question and is kept apart. Part 5 holds.
 
 ## Part 6a: builder
 
@@ -876,7 +883,7 @@ Fixed by #627 (telar 6.31.3). On 6.31.3, change 8 reloaded the config at 19:26:0
 
 ### An unanswered question leaves the inbox when the seat's next turn ends
 
-Both of the builder's questions in Part 5 left the User's inbox without an answer. The second was in the inbox at 20:10:21 UTC and gone at 20:10:48 UTC, 31 seconds after it was asked. Between the two samples, the host woke the builder seat again with only its build debt and no unread message, and that turn ended. The first question went the same way after the re-wake at 19:02 UTC.
+Both of the builder's questions in Part 5 left the User's inbox without an answer. The second was in the inbox at 20:10:21 UTC and gone at 20:10:48 UTC, 31 seconds after it was asked. Between the two samples, the host woke the builder seat again with only its build debt and no unread message, and that turn (seq 16755, 20:10:30 to 20:10:41 UTC, `done`) ended. The User had not answered. The first question went the same way after the re-wake at 19:02 UTC.
 
 Two things combine:
 
