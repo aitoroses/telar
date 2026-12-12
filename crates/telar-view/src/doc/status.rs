@@ -31,7 +31,6 @@ impl StatusDoc {
         "/instances/*/runnerErrors/*/nextRetryAtMs",
         "/instances/*/checks/*/ok",
         "/instances/*/disk/overBudget",
-        "/instances/*/inbox/*/id",
         "/instances/*/inbox/*/seat",
         "/instances/*/inbox/*/askedAtMs",
         "/yourTurn/*/case",

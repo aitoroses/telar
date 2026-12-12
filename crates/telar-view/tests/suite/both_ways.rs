@@ -29,7 +29,7 @@ mod tests {
     };
     use telar_view::doc::{
         CaseDoc, CaseStatusDoc, CasesDoc, CasesScope, ColumnRole, CostDoc, Link, ScalarColumnRole,
-        ShowBriefFieldDoc, ShowDoc, ShowOptionalStepDoc, ShowWaitingDoc, StateTime,
+        ShowBriefFieldDoc, ShowDoc, ShowOptionalStepDoc, ShowReplyDoc, ShowWaitingDoc, StateTime,
         StatusCheckErrorDoc, StatusDoc, StatusErrorDoc, StatusInboxItemDoc, StatusRotatedDoc,
         StatusSeatKeyErrorDoc, StatusUnobservableDoc, StoryDoc, ViewArgMeta, ViewDoc, ViewMeta,
     };
@@ -2592,21 +2592,37 @@ mod tests {
             && segs.get(5) == Some(&"value")
     }
 
+    fn sample_reply() -> ShowReplyDoc {
+        let (id, ask_id) = (String::from("f-000040"), String::from("f-000031"));
+        let (question, answer) = (String::from("Which branch?"), String::from("main"));
+        ShowReplyDoc {
+            id,
+            ask_id,
+            question,
+            answer,
+        }
+    }
+
+    const fn layout_80(now: TimestampMs) -> Layout {
+        Layout {
+            width: Some(80),
+            color: Toggle::Off,
+            links: Toggle::Off,
+            now,
+        }
+    }
+
     fn is_unread_text(ptr: &str) -> bool {
         let segs: Vec<&str> = ptr.split('/').collect();
-        segs.len() == 4 && segs.get(1) == Some(&"unread") && segs.get(3) == Some(&"text")
+        let text = matches!(segs.get(3), Some(&("text" | "question" | "answer")));
+        segs.len() == 4 && matches!(segs.get(1), Some(&("unread" | "replies"))) && text
     }
 
     #[test]
     fn show_doc_holds_both_ways_schema_and_truncation() {
         let (w, now) = world("base");
         let seat_id = SeatId::new("s-000002").unwrap();
-        let lay = Layout {
-            width: Some(80),
-            color: Toggle::Off,
-            links: Toggle::Off,
-            now,
-        };
+        let lay = layout_80(now);
         let sec = view(&parameterized_view_inputs(now), &ViewFilter::default()).unwrap();
         let mut sections = BTreeMap::new();
         sections.insert(CaseId::new("c-000002").unwrap(), vec![sec]);
@@ -2628,12 +2644,17 @@ mod tests {
                 value: Value::String(big),
                 escape_command: String::from("telar case c-000002 --data"),
             });
+            doc.replies.push(sample_reply());
             let json_text = render::json(&doc).unwrap();
             let errors = validate_json_schema(&schema, &[], &parse_exact_json(&json_text).unwrap());
             assert!(errors.is_empty(), "{json_text}: {errors:?}");
             let lines = render::show(&doc, &lay, mode);
             verify_show_both_ways(&doc, &lines, &lay, mode).unwrap();
             let text = render::plain(&lines);
+            assert!(
+                text.contains("f-000040 to f-000031  telar read f-000040"),
+                "{text}"
+            );
             if mode == ShowMode::Compact {
                 assert!(text.len() <= 8192, "compact show {} bytes", text.len());
                 assert!(!text.contains("ENDMARK"), "{text}");
@@ -2648,12 +2669,7 @@ mod tests {
     fn show_doc_empty_state_and_optional_steps_hold_both_ways() {
         let (w, now) = world("base");
         let seat_id = SeatId::new("s-000002").unwrap();
-        let lay = Layout {
-            width: Some(80),
-            color: Toggle::Off,
-            links: Toggle::Off,
-            now,
-        };
+        let lay = layout_80(now);
         let mut empty_doc = show(&ShowInputs {
             instance: String::from("fixture"),
             world: &w,
@@ -2830,12 +2846,7 @@ mod tests {
     fn show_compact_preserves_answer_and_guide_and_marks_overflow_over_8kb() {
         let (w, now) = world("base");
         let seat_id = SeatId::new("s-000002").unwrap();
-        let lay = Layout {
-            width: Some(80),
-            color: Toggle::Off,
-            links: Toggle::Off,
-            now,
-        };
+        let lay = layout_80(now);
         let mut doc = show(&ShowInputs {
             instance: String::from("fixture"),
             world: &w,
@@ -2868,12 +2879,7 @@ mod tests {
     fn show_compact_caps_long_state_name_below_8kb() {
         let (w, now) = world("base");
         let seat_id = SeatId::new("s-000002").unwrap();
-        let lay = Layout {
-            width: Some(80),
-            color: Toggle::Off,
-            links: Toggle::Off,
-            now,
-        };
+        let lay = layout_80(now);
         let long_state = "s".repeat(9_000);
         for mode in [ShowMode::Compact, ShowMode::Full] {
             let mut doc = show(&ShowInputs {
@@ -2904,12 +2910,7 @@ mod tests {
     fn show_compact_120_brief_fields_marks_exact_overflow() {
         let (w, now) = world("base");
         let seat_id = SeatId::new("s-000002").unwrap();
-        let lay = Layout {
-            width: Some(80),
-            color: Toggle::Off,
-            links: Toggle::Off,
-            now,
-        };
+        let lay = layout_80(now);
         let mut doc = show(&ShowInputs {
             instance: String::from("fixture"),
             world: &w,
@@ -3015,12 +3016,7 @@ mod tests {
     fn show_compact_budgets_24_unicode_variants_and_answer_fields_on_admitted_spec() {
         let (w, now) = unicode_meta_world();
         let seat_id = SeatId::new("s-000001").unwrap();
-        let lay = Layout {
-            width: Some(80),
-            color: Toggle::Off,
-            links: Toggle::Off,
-            now,
-        };
+        let lay = layout_80(now);
         for mode in [ShowMode::Compact, ShowMode::Full] {
             let doc = show(&ShowInputs {
                 instance: String::from("unicode-meta"),
@@ -3405,7 +3401,7 @@ mod tests {
         both_ways_status(&doc, &lines, now).unwrap();
         let text = render::plain(&lines);
         assert!(
-            text.contains("inbox  builder c-000001, c-000002: Which target branch?"),
+            text.contains("inbox  f-000012 builder c-000001, c-000002: Which target branch?"),
             "{text}"
         );
     }

@@ -5,6 +5,7 @@ mod acp_stalls;
 mod acp_turns;
 mod adopt_cli;
 mod advisory_checks;
+mod ask_reply;
 mod attach;
 mod build_cli;
 mod case_checkpoint_proof;

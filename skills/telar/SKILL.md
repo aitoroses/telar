@@ -63,10 +63,11 @@ The host gives your seat `TELAR_SEAT`. Every verb below reads it. If `TELAR_SEAT
    - `waiting`: open cases for this seat that are waiting ("not yet", `stuck: false` — do nothing; you will be woken; a single first-pass observer error stays `waiting` with `(retrying after <SAFE_CODE>)` and retries on the next pass) or stranded on a broken gate (`stuck: true`, rendered under `stuck` with `[gate broken]` and accompanied by an unread `stuck-notice` delivered to the escalation role on an explicit `unobservable` verdict or two consecutive failing passes). For CI checks, distinguish a broken gate (`stuck: true`, `[gate broken]`, repeated observer error or explicit `unobservable`) from a stale PR merge ref (`check-observed` `ok: false`, not `[gate broken]`, where a close/reopen ran an outdated `refs/pull/<n>/merge` predating a workflow fix on `main`; rebase or push to the PR branch to regenerate the merge ref).
    - `optionalSteps`: optional steps and `withdraw` moves you may take now, each with its `command`.
    - `unread`: unread delivered messages, each with `message`, `case`, `kind`, `text`, and `command`. When a check answers `unobservable` or errors on two consecutive passes, the host delivers a deduplicated `stuck-notice` naming the case, check, and safe fault code or category (`gate broken (<check>): <reason>`) in that pass.
-   - `digest`: SHA-256 hash over `debts` and `unread` only (stable across waiting-case and optional-step changes).
+   - `replies` (omitted when empty): answers the User gave with `telar reply` to this seat's `telar ask` questions, each with `id`, `askId`, `question` and `answer`. Only the seat that asked sees them.
+   - `digest`: SHA-256 hash over `debts`, `unread` and unread reply ids only (stable across waiting-case and optional-step changes).
    - `cases` and `guide` (`--full` only): the cases visible under your view (without full `data`) and your seat guide. Use `telar case <id> --data` when you need full case data.
 
-2. Mark each message listed under `unread` as read.
+2. Mark each message listed under `unread`, and each reply listed under `replies`, as read.
 
    ```sh
    telar read "$MESSAGE"

@@ -54,7 +54,7 @@ mod turn_pass;
 
 #[derive(Debug, Clone)]
 pub(super) struct UnreadLine {
-    pub case_id: CaseId,
+    pub case_id: Option<CaseId>,
     pub message: FactId,
     pub kind: String,
     pub text: String,
@@ -3536,10 +3536,9 @@ fn attach_local_stuck_replies(
     unread_lines: &[UnreadLine],
     notes: &mut Vec<String>,
 ) -> Vec<String> {
-    let targets: Vec<(CaseId, String)> = unread_lines
-        .iter()
+    let targets: Vec<(CaseId, String)> = (unread_lines.iter())
         .filter(|l| l.kind == "stuck-notice")
-        .map(|l| (l.case_id.clone(), l.message.as_str().to_owned()))
+        .filter_map(|l| Some((l.case_id.clone()?, l.message.as_str().to_owned())))
         .collect();
     let matched = verified_stuck_notice_replies(home, store, &targets, notes);
     unread_lines
@@ -3699,8 +3698,11 @@ pub(super) fn build_seat_work(
         debt_lines.push(describe_debt(debt));
         wake_debts.push(wake_debt_json(debt));
     }
-    let (unread_items, unread_lines) =
+    let (mut unread_items, mut unread_lines) =
         collect_unread_work(engine, seat, messages, (&mut cases, &mut active_cases));
+    if !debt_items.is_empty() || !unread_items.is_empty() {
+        push_reply_work(engine, seat, (&mut unread_items, &mut unread_lines));
+    }
     let standing_only = !debt_items.is_empty()
         && unread_items.is_empty()
         && standing_debts.len() == debt_items.len();
@@ -3725,6 +3727,22 @@ pub(super) fn build_seat_work(
     }
 }
 
+fn push_reply_work(
+    engine: &Engine<SqliteTrailStore, ManualClock>,
+    seat: &str,
+    (unread_items, unread_lines): (&mut Vec<ExactJson>, &mut Vec<UnreadLine>),
+) {
+    let replies = SeatId::new(seat).map(|sid| engine.seat_replies(&sid));
+    for r in replies.unwrap_or_default() {
+        let (id, ask) = (r.id.to_string(), &r.ask_id);
+        let item = BTreeMap::from([(String::from("reply"), ExactJson::String(id.clone()))]);
+        unread_items.push(ExactJson::Object(item));
+        let text =
+            format!("- reply {id} to your question {ask}: run telar show, then telar read {id}");
+        unread_lines.push(unread_line(None, r.id, "reply", text));
+    }
+}
+
 fn wake_debt_json(debt: &OpenDebt) -> ExactJson {
     let text = |value: &str| ExactJson::String(value.to_owned());
     let mut map = BTreeMap::from([
@@ -3739,87 +3757,60 @@ fn wake_debt_json(debt: &OpenDebt) -> ExactJson {
 }
 
 fn debt_exact_json(engine: &Engine<SqliteTrailStore, ManualClock>, debt: &OpenDebt) -> ExactJson {
-    let mut map = BTreeMap::new();
-    map.insert(
-        String::from("case"),
-        ExactJson::String(debt.case_id().as_str().to_owned()),
-    );
-    if let Some(snap) = engine.snapshot(debt.case_id()) {
-        map.insert(
-            String::from("state"),
-            ExactJson::String(snap.state().as_str().to_owned()),
-        );
-    }
-    map.insert(
-        String::from("role"),
-        ExactJson::String(debt.role().as_str().to_owned()),
-    );
-    map.insert(
-        String::from("shape"),
-        ExactJson::String(debt.shape().as_str().to_owned()),
-    );
+    let text = |value: &str| ExactJson::String(value.to_owned());
     let variants = debt.variants().map_or(ExactJson::Null, |vs| {
         ExactJson::Array(vs.iter().cloned().map(ExactJson::String).collect())
     });
-    map.insert(String::from("variants"), variants);
-    map.insert(String::from("waiting"), ExactJson::Bool(debt.is_waiting()));
+    let mut map = BTreeMap::from([
+        (String::from("case"), text(debt.case_id().as_str())),
+        (String::from("role"), text(debt.role().as_str())),
+        (String::from("shape"), text(debt.shape().as_str())),
+        (String::from("variants"), variants),
+        (String::from("waiting"), ExactJson::Bool(debt.is_waiting())),
+    ]);
+    if let Some(snap) = engine.snapshot(debt.case_id()) {
+        map.insert(String::from("state"), text(snap.state().as_str()));
+    }
     if let DebtSubject::Message(id) = debt.subject() {
-        map.insert(
-            String::from("message"),
-            ExactJson::String(id.as_str().to_owned()),
-        );
+        map.insert(String::from("message"), text(id.as_str()));
     }
     if let Some(label) = debt.seat_label() {
-        let mut lmap = BTreeMap::new();
-        lmap.insert(
-            String::from("key"),
-            ExactJson::String(label.key().as_str().to_owned()),
-        );
-        let vals = label
-            .values()
-            .iter()
-            .map(|v| ExactJson::String(v.as_str().to_owned()))
-            .collect();
-        lmap.insert(String::from("values"), ExactJson::Array(vals));
+        let vals = label.values().iter().map(|v| text(v.as_str())).collect();
+        let lmap = BTreeMap::from([
+            (String::from("key"), text(label.key().as_str())),
+            (String::from("values"), ExactJson::Array(vals)),
+        ]);
         map.insert(String::from("seatLabel"), ExactJson::Object(lmap));
     }
     ExactJson::Object(map)
 }
 
 fn unread_exact_json(msg: &SeatMessage, rendered: &str) -> ExactJson {
-    let mut map = BTreeMap::new();
-    map.insert(
-        String::from("case"),
-        ExactJson::String(msg.case_id.as_str().to_owned()),
-    );
-    map.insert(
-        String::from("kind"),
-        ExactJson::String(msg.message_kind.as_str().to_owned()),
-    );
-    map.insert(
-        String::from("message"),
-        ExactJson::String(msg.message.as_str().to_owned()),
-    );
-    map.insert(String::from("text"), ExactJson::String(rendered.to_owned()));
-    ExactJson::Object(map)
+    let text = |value: &str| ExactJson::String(value.to_owned());
+    ExactJson::Object(BTreeMap::from([
+        (String::from("case"), text(msg.case_id.as_str())),
+        (String::from("kind"), text(msg.message_kind.as_str())),
+        (String::from("message"), text(msg.message.as_str())),
+        (String::from("text"), text(rendered)),
+    ]))
 }
 
 fn format_unread_line(msg: &SeatMessage, rendered: &str) -> UnreadLine {
-    let text = if msg.message_kind.as_str() == "stuck-notice" {
-        format!(
-            "- unread {} {} on case {}: {}",
-            msg.message_kind, msg.message, msg.case_id, rendered
-        )
-    } else {
-        format!(
-            "- unread {} {} on case {}",
-            msg.message_kind, msg.message, msg.case_id
-        )
-    };
+    let (kind, id, case) = (msg.message_kind.as_str(), &msg.message, &msg.case_id);
+    let notice = (kind == "stuck-notice").then(|| format!(": {rendered}"));
+    let text = format!(
+        "- unread {kind} {id} on case {case}{}",
+        notice.unwrap_or_default()
+    );
+    unread_line(Some(case.clone()), id.clone(), kind, text)
+}
+
+fn unread_line(case_id: Option<CaseId>, message: FactId, kind: &str, text: String) -> UnreadLine {
+    let kind = kind.to_owned();
     UnreadLine {
-        case_id: msg.case_id.clone(),
-        message: msg.message.clone(),
-        kind: msg.message_kind.as_str().to_owned(),
+        case_id,
+        message,
+        kind,
         text,
     }
 }
@@ -3829,11 +3820,6 @@ fn describe_debt(debt: &OpenDebt) -> String {
         DebtSubject::Message(id) => format!(" (message {id})"),
         DebtSubject::State => String::new(),
     };
-    format!(
-        "- {} owes `{}` on case {}{}",
-        debt.role(),
-        debt.shape().as_str(),
-        debt.case_id(),
-        msg
-    )
+    let (role, shape, case) = (debt.role(), debt.shape().as_str(), debt.case_id());
+    format!("- {role} owes `{shape}` on case {case}{msg}")
 }

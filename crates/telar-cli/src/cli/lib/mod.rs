@@ -51,6 +51,7 @@ mod read_model_test;
 mod refusal;
 mod release;
 mod replay;
+mod reply;
 mod retire;
 mod runner_impl;
 mod sdk;
@@ -102,6 +103,7 @@ use self::multi_host::cmd_host_all;
 use self::query::{QueryArgs, cmd_query, cmd_query_all};
 use self::refusal::{cli_refusal, write_failure, write_refusal};
 use self::replay::cmd_replay;
+use self::reply::{ReplyArgs, cmd_reply};
 use self::retire::cmd_retire;
 use self::send::{SendArgs, cmd_send};
 pub use self::show::watch_show_with_source;
@@ -165,6 +167,7 @@ enum Command {
     Wait(WaitArgs),
     Withdraw(WithdrawArgs),
     Ask(AskArgs),
+    Reply(ReplyArgs),
     Show(ShowArgs),
     Status(StatusCmd),
     CheckAll { format: Format },
@@ -266,6 +269,7 @@ const fn format_of(command: &Command) -> Format {
         Command::Case(cmd) => cmd.format,
         Command::Cases(cmd) => cmd.format,
         Command::Ask(args) => args.format(),
+        Command::Reply(args) => args.format(),
         Command::QueryAll(args) | Command::InConfig(ConfigVerb::Query(args)) => args.format(),
         Command::Home
         | Command::Init(_)
@@ -325,6 +329,7 @@ fn into_command(verb: Option<Verb>) -> Command {
         | Verb::Wait(_)
         | Verb::Withdraw(_)
         | Verb::Ask(_)
+        | Verb::Reply(_)
         | Verb::Build(_)
         | Verb::Test
         | Verb::Replay
@@ -353,6 +358,7 @@ fn into_act_command(verb: Verb) -> Command {
         Verb::Wait(args) => Command::Wait(args),
         Verb::Withdraw(args) => Command::Withdraw(args),
         Verb::Ask(args) => Command::Ask(args),
+        Verb::Reply(args) => Command::Reply(args),
         Verb::Build(args) => Command::Build(args),
         Verb::Test => Command::InConfig(ConfigVerb::Test),
         Verb::Replay => Command::Replay,
@@ -526,6 +532,7 @@ fn dispatch<O: Write, E: Write>(
         Command::Wait(wait_args) => cmd_wait(&wait_args, cli_env, streams),
         Command::Withdraw(withdraw_args) => cmd_withdraw(&withdraw_args, cli_env, streams),
         Command::Ask(ask_args) => cmd_ask(&ask_args, cli_env, streams),
+        Command::Reply(reply_args) => cmd_reply(&reply_args, cli_env, streams),
         Command::Show(show_args) => cmd_show(&show_args, cli_env, streams),
         Command::Status(status_cmd) => cmd_status(&status_cmd, cli_env, streams),
         Command::CheckAll { format } => cmd_check_all(format, cli_env, streams),
@@ -688,6 +695,7 @@ fn validate_instance_flag_target(command: &Command, instance: &str) -> Result<()
         | Command::Wait(_)
         | Command::Withdraw(_)
         | Command::Ask(_)
+        | Command::Reply(_)
         | Command::Status(StatusCmd {
             scope: StatusScope::Single,
             ..

@@ -1,6 +1,11 @@
 mod lib;
 
 pub use self::lib::{
+    ASK_INPUT, ActiveProjectionHead, ActiveProjectionInputs, CHECKPOINT_FORMAT_VERSION,
+    CaseGateContext, CaseTiming, EngineCheckpoint, OpenAsk, ProjectionHead, REPLY_INPUT,
+    REPLY_READ_INPUT, RecordedWork, SeatActs, SeatProjection, SeatReply, WorldReducer,
+};
+pub use self::lib::{
     AckStatus, ActionOutcome, ActiveWait, Admission, AdmittedAnswer, AdoptionPlan, AnswerNeed,
     AwaitedCase, AwaitedCheck, BoundSeat, BriefCaseGuide, BriefCaseSummary, BriefClassGuide,
     BriefCondition, BriefConditionGuide, BriefContractGuide, BriefDebt, BriefFileRef,
@@ -13,9 +18,4 @@ pub use self::lib::{
     SeatDelivery, SeatDoc, SeatFilter, SeatMessage, SendMessageRequest, SlotEntry, SlotReason,
     UnreadCaseMessage, UpcastProblem, answer_instructions, answer_instructions_for_variant,
     replay_from_store, replay_from_store_with, replay_view_from_store_with, seat_is_actionable,
-};
-pub use self::lib::{
-    ActiveProjectionHead, ActiveProjectionInputs, CHECKPOINT_FORMAT_VERSION, CaseGateContext,
-    CaseTiming, EngineCheckpoint, OpenAsk, ProjectionHead, RecordedWork, SeatActs, SeatProjection,
-    WorldReducer,
 };

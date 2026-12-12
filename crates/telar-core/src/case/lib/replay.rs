@@ -10,6 +10,7 @@ use super::queries::{
     Listing, OpenDebt, compute_case_debts, compute_seat_debts, compute_table_seat_view,
 };
 use super::read::{ReadScope, ReadSnapshot};
+use super::reply::{SeatReply, seat_replies};
 use super::restage::restage_batch;
 use super::rule_version::{RuleVersion, batch_version};
 use super::table_apply::join_display;
@@ -38,6 +39,7 @@ pub struct ReplayedWorld {
     seat_debts: BTreeMap<SeatId, Vec<OpenDebt>>,
     seat_optional_steps: BTreeMap<SeatId, Vec<OptionalStep>>,
     seat_messages: BTreeMap<SeatId, Vec<SeatMessage>>,
+    seat_replies: BTreeMap<SeatId, Vec<SeatReply>>,
     seat_views: BTreeMap<SeatId, SeatView>,
     seat_briefs: BTreeMap<SeatId, SeatBrief>,
     extension_observations: BTreeMap<StepIndex, ExtensionObservation>,
@@ -103,6 +105,10 @@ impl ReplayedWorld {
     #[must_use]
     pub fn seat_messages(&self, seat_id: &SeatId) -> &[SeatMessage] {
         self.seat_messages.get(seat_id).map_or(&[], Vec::as_slice)
+    }
+    #[must_use]
+    pub fn seat_replies(&self, seat_id: &SeatId) -> &[SeatReply] {
+        self.seat_replies.get(seat_id).map_or(&[], Vec::as_slice)
     }
     #[must_use]
     pub fn seat_view(&self, seat_id: &SeatId) -> Option<&SeatView> {
@@ -415,6 +421,7 @@ pub(super) fn build_replayed_world(
         seat_debts,
         seat_optional_steps,
         seat_messages,
+        seat_replies: collect_seat_replies(reducer, reducer.table.unread_replies.keys()),
         seat_views,
         seat_briefs,
         awaited_checks: reducer.awaited_checks((validators, &mut *evaluators)),
@@ -442,6 +449,7 @@ pub(super) fn build_replayed_world_for_seats(
         active_waits: collect_active_waits(reducer),
         extension_observations: reducer.extension_observations.clone(),
         case_state_since: state_since(reducer),
+        seat_replies: collect_seat_replies(reducer, seat_ids),
         ..ReplayedWorld::default()
     };
     for (cid, rec) in &t.cases {
@@ -471,6 +479,17 @@ pub(super) fn build_replayed_world_for_seats(
         world.seat_optional_steps.insert(sid.clone(), opt);
     }
     world
+}
+
+fn collect_seat_replies<'a>(
+    r: &WorldReducer,
+    seats: impl IntoIterator<Item = &'a SeatId>,
+) -> BTreeMap<SeatId, Vec<SeatReply>> {
+    let rows = seats.into_iter().map(|sid| {
+        let replies = seat_replies(&r.table, &r.extension_observations, sid);
+        (sid.clone(), replies)
+    });
+    rows.filter(|(_, replies)| !replies.is_empty()).collect()
 }
 
 fn state_since(r: &WorldReducer) -> BTreeMap<CaseId, TimestampMs> {

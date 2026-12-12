@@ -7,11 +7,11 @@ use super::draft::{
 use super::home::{CliEnv, InstallationHome};
 use super::refusal::{cli_refusal, render_refusal};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use telar_core::case::{Engine, Refusal};
+use telar_core::case::{ASK_INPUT, Engine, Refusal};
 use telar_core::protocol::{ExactJson, JsonInteger, NamespacedName};
 use telar_core::seat::SeatId;
 use telar_core::trail::{
@@ -22,8 +22,6 @@ use telar_core::world::{Clock, ManualClock};
 use telar_powers::process::ExitCode;
 use telar_std::host::SeatAddress;
 use telar_store::sqlite::SqliteTrailStore;
-
-pub(super) const ASK_EXTENSION_NAME: &str = "telar.ask";
 
 #[derive(clap::Args)]
 pub(super) struct AskArgs {
@@ -176,11 +174,14 @@ fn record_seat_ask(
         .collect();
     cases.sort();
     let asked_at_ms = opened.engine.clock().now_utc_ms().as_i64();
-    let obs = build_ask_observation(
-        &opened.engine,
-        (seat_id.as_str(), &role, &cases),
-        (question, asked_at_ms),
-    )?;
+    let record = json!({
+        "seat": seat_id.as_str(),
+        "role": role,
+        "cases": cases,
+        "question": question,
+        "askedAtMs": asked_at_ms,
+    });
+    let obs = build_input_observation(&opened.engine, ASK_INPUT, record)?;
     let entry = opened
         .engine
         .record_extension_observation(obs, Some(seat_id.as_str().to_owned()))
@@ -196,10 +197,10 @@ fn record_seat_ask(
     })
 }
 
-fn build_ask_observation(
+pub(super) fn build_input_observation(
     engine: &Engine<SqliteTrailStore, ManualClock>,
-    (seat, role, cases): (&str, &str, &[String]),
-    (question, asked_at_ms): (&str, i64),
+    input: &str,
+    record_val: Value,
 ) -> Result<ExtensionObservation, String> {
     let next_idx = engine
         .extension_observations()
@@ -208,15 +209,8 @@ fn build_ask_observation(
         .map_or(0, |k| k.as_u64().saturating_add(1));
     let step_index =
         StepIndex::new(next_idx).ok_or_else(|| String::from("TRAIL_ERROR: step index overflow"))?;
-    let name = NamespacedName::new(ASK_EXTENSION_NAME).map_err(|e| format!("TRAIL_ERROR: {e}"))?;
+    let name = NamespacedName::new(input).map_err(|e| format!("TRAIL_ERROR: {e}"))?;
     let point = ExtensionPoint::Input(name.clone());
-    let record_val = json!({
-        "seat": seat,
-        "role": role,
-        "cases": cases,
-        "question": question,
-        "askedAtMs": asked_at_ms,
-    });
     let digest =
         InputDigest::from_call(&record_val, None).map_err(|e| format!("TRAIL_ERROR: {e}"))?;
     let entries = BTreeMap::from([(name, record_val)]);
@@ -285,7 +279,7 @@ fn parse_ask_obs(id: String, at_ms: i64, obs: &ExtensionObservation) -> Option<T
     let ExtensionPoint::Input(point_name) = obs.point() else {
         return None;
     };
-    if point_name.as_str() != ASK_EXTENSION_NAME {
+    if point_name.as_str() != ASK_INPUT {
         return None;
     }
     let ext = obs.extensions()?;

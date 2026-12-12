@@ -26,6 +26,7 @@ use super::queries::{
 };
 use super::queries::{case_debts, compute_case_open_receipts};
 use super::replay::{ReplayedWorld, replay_entries_with, replay_from_store_with_specs};
+use super::reply::{SeatReply, seat_replies};
 use super::rule_version::RuleVersion;
 use super::table_apply::awaited_checks_for_record;
 use super::wait_withdraw::{ActiveWait, run_record_wait, run_withdraw_case};
@@ -346,20 +347,13 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     #[must_use]
     pub fn active_wait(&self, case_id: &CaseId) -> Option<&ActiveWait> {
-        self.reducer
-            .table()
-            .cases
-            .get(case_id)
-            .and_then(|rec| rec.active_wait.as_ref())
+        let rec = self.reducer.table().cases.get(case_id)?;
+        rec.active_wait.as_ref()
     }
 
     #[must_use]
     pub fn case_last_step_at(&self, case_id: &CaseId) -> Option<TimestampMs> {
-        self.reducer
-            .table()
-            .cases
-            .get(case_id)
-            .map(|rec| rec.state_entered_at)
+        Some(self.reducer.table().cases.get(case_id)?.state_entered_at)
     }
 
     #[must_use]
@@ -385,6 +379,14 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     #[must_use]
     pub const fn open_asks(&self) -> &BTreeMap<String, Vec<OpenAsk>> {
         &self.reducer.table().open_asks
+    }
+    #[must_use]
+    pub fn seat_replies(&self, seat: &SeatId) -> Vec<SeatReply> {
+        seat_replies(
+            self.reducer.table(),
+            self.reducer.extension_observations(),
+            seat,
+        )
     }
     #[must_use]
     pub fn cost_index(&self) -> (&SeatActs, &[RecordedWork]) {
@@ -659,12 +661,8 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     #[must_use]
     pub fn pending_actions(&self) -> Vec<PendingAction> {
-        self.reducer
-            .table()
-            .pending_actions
-            .values()
-            .cloned()
-            .collect()
+        let pending = &self.reducer.table().pending_actions;
+        pending.values().cloned().collect()
     }
 
     pub fn record_action_result(
@@ -736,11 +734,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
 
     #[must_use]
     pub fn source_last(&self, instance: &NonEmptyString) -> Option<&SourceEvent> {
-        self.reducer
-            .table()
-            .sources
-            .get(instance)
-            .map(|record| &record.last)
+        Some(&self.reducer.table().sources.get(instance)?.last)
     }
 
     #[must_use]
