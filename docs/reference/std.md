@@ -16,6 +16,12 @@ import type { NoViewArgs, View } from "telar/spec"; import { waivedFindings, typ
 ```
 Standard `"waived-findings"` [view](../learn/05-versions-and-queries.md#query) returning [`WaivedFindingRow`](std-types.md#waivedfindingrow) rows listing each waived child finding with its case, finding text, and waiver reason; see [Reading](../learn/06-std-patterns.md#reading).
 
+### `workViews`
+```ts
+import type { NoViewArgs, View, ViewArg } from "telar/spec"; import { workViews, type WorkQueueRow } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof workViews, readonly [View<WorkQueueRow, NoViewArgs>, View<WorkQueueRow, { readonly caseId: ViewArg<string> }>]> = true;
+```
+Set `views: workViews` on an installation or spread the pair into existing [views](../learn/05-versions-and-queries.md#query). `telar query queue` lists visible slot holders, ready waiters in admission order and blocked work. `telar query explain-work c-000002` selects one case. Both return [WorkQueueRow](std-types.md#workqueuerow) rows from the [read model](queries.md#the-read-model).
+
 ### `hostCost`
 ```ts
 import type { NoViewArgs, View } from "telar/spec"; import { hostCost, type HostCostRow } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof hostCost, View<HostCostRow, NoViewArgs>> = true;

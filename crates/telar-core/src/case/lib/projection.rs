@@ -101,6 +101,15 @@ impl SeatProjection {
             }
             red.table.clear_batch_state();
         }
+        for rec in red.table.cases.values() {
+            for slot in super::table_apply::case_slots(&red.artifacts, Some(rec)) {
+                red.table
+                    .slot_cases
+                    .entry(slot)
+                    .or_default()
+                    .insert(rec.snapshot.id.clone());
+            }
+        }
         red.table.state_seq = head.last_seq;
         Ok(Self {
             reducer: red,

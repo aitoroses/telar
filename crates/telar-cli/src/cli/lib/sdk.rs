@@ -174,6 +174,10 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../packages/telar/src/std/github-runs.ts"),
     ),
     (
+        "std/work-views.ts",
+        include_str!("../../../../../packages/telar/src/std/work-views.ts"),
+    ),
+    (
         "std/host-cost.ts",
         include_str!("../../../../../packages/telar/src/std/host-cost.ts"),
     ),

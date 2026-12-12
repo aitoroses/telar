@@ -137,7 +137,7 @@ assert.deepEqual(checkView(factsOf, {
 
 ## The read model
 
-A view reads the engine's read model as four read-only tables beside the trail's `facts` and `spec_artifacts`. They are not stored facts: telar fills only the tables the SQL names, so a view that does not name them pays nothing for them. Installation queries open the read model through the [engine checkpoint](host.md#engine-checkpoint) (replaying zero facts on a warm checkpoint) and batch temp-table inserts in one transaction. telar fills `cases` and `debts` through the reader's `ReadScope`: every case for the host, and only the cases in the seat's view under `TELAR_SEAT`, so a case out of view stays absent ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md) D2). `cases` and `debts` mirror the `case` and `debt` shapes of `telar.show/1` ([schema](../design/telar.show.v1.schema.json)). `host_passes` is loaded lazily from [host pass telemetry](host.md#host-pass-telemetry) for the host and `view: "all"` seats (empty when no telemetry file exists, in in-memory scenario runs, or for scoped seats).
+A view reads the engine's read model as five read-only tables beside the trail's `facts` and `spec_artifacts`. They are not stored facts: telar fills only the tables the SQL names, so a view that does not name them pays nothing for them. Installation queries open the read model through the [engine checkpoint](host.md#engine-checkpoint) (replaying zero facts on a warm checkpoint) and batch temp-table inserts in one transaction. telar fills `cases`, `debts` and `slot_queue` through the reader's `ReadScope`: every case for the host, and only the cases in the seat's view under `TELAR_SEAT`, so a case out of view stays absent ([ADR 0050](../adr/0050-extensions-read-the-engine-through-their-principals-view.md) D2). `cases` and `debts` mirror the `case` and `debt` shapes of `telar.show/1` ([schema](../design/telar.show.v1.schema.json)). `host_passes` is loaded lazily from [host pass telemetry](host.md#host-pass-telemetry) for the host and `view: "all"` seats (empty when no telemetry file exists, in in-memory scenario runs, or for scoped seats).
 
 | Table | Column | Meaning |
 | --- | --- | --- |
@@ -156,6 +156,13 @@ A view reads the engine's read model as four read-only tables beside the trail's
 | | `message` | The message an ack debt answers, or `NULL` |
 | | `bound_reached` | The step whose bound was reached, or `NULL` |
 | `clock` | `now_ms` | One row. `telar query`: the wall clock, at least one millisecond after the last fact. `telar test`: the time of the scenario's last fact |
+| `slot_queue` | `slot`, `case_id` | One row per visible case occupying or requesting a slot |
+| | `reason` | `holding` occupies a slot. `wait`, `bound` and `prerequisite` block a candidate. Ready work is `eligible`, `full`, `reserved` or `preceded` by another ready case. Restricted readers see `waiting` for unavailable capacity |
+| | `position` | One-based admission order among visible ready cases, otherwise `NULL` |
+| | `ranked`, `expires_at_ms` | Explicit priority (1 or 0) and its optional UTC expiry, evaluated at the last engine input |
+| | `since_ms` | UTC milliseconds when this case entered its current state |
+| | `capacity`, `reserved` | Slot limit (`NULL` for unlimited) and openings reserved within the limit |
+| | `used`, `idle_reserved` | Occupied openings and currently unused reserved openings, both `NULL` when any case is hidden |
 | `host_passes` | `seq` | Monotonic pass sequence number |
 | | `at_ms` | UTC millisecond timestamp when the pass finished |
 | | `duration_ms` | Pass duration in milliseconds |

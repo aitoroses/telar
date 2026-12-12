@@ -11,7 +11,7 @@ mod tests {
         NonEmptyString, ProtocolName, RoleName, SlotLimit, SlotName, StoredInstallationSpec,
         ValidatorRegistry, parse_exact_json,
     };
-    use telar_core::seat::{SeatId, SeatKey};
+    use telar_core::seat::{Principal, SeatId, SeatKey};
     use telar_core::trail::{
         Fact, MemoryTrailStore, StoredEntry, StoredProvenance, TrailStore, WaitTarget,
     };
@@ -317,6 +317,52 @@ mod tests {
         assert_replays(&eng);
         spec["roster"]["slots"]["build"]["reserved"] = json!(3);
         assert!(admit_err(&spec).iter().any(|e| e.contains("reserved")));
+    }
+
+    #[test]
+    fn queue_visible_order_and_reservations_follow_admission() {
+        let mut spec = ordered_spec();
+        spec["roster"]["slots"]["build"] = json!({"limit":2,"reserved":1});
+        let mut eng = new_engine(admit(&spec));
+        let worker = bind_worker(&mut eng);
+        let holder = open_work(&mut eng, "holder");
+        let waiting = open_work(&mut eng, "ordinary");
+        let focus = open_work(&mut eng, "urgent");
+        let snap = eng.read_snapshot(&Principal::Seat(worker.clone()));
+        let rows = snap.slot_queue();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].reason.as_str(), "holding");
+        assert_eq!(rows[1].reason.as_str(), "reserved");
+        assert_eq!(rows[1].used, Some(1));
+        assert_eq!(rows[1].idle_reserved, Some(1));
+        assert_eq!(rows[1].position, Some(1));
+        let scoped = eng.read_snapshot(&Principal::Case(waiting.clone()));
+        assert_eq!(scoped.slot_queue().len(), 1);
+        assert_eq!(scoped.slot_queue()[0].case_id, waiting);
+        assert_eq!(scoped.slot_queue()[0].used, None);
+        assert_eq!(scoped.slot_queue()[0].idle_reserved, None);
+        let payload = data(&[
+            ("_tag", json!("Order")),
+            ("target", json!("group:urgent")),
+            ("position", json!("first")),
+            ("reason", json!("deadline")),
+            ("expiresAtMs", json!(1200)),
+        ]);
+        let order = eng
+            .admit_answer(&holder, &worker, DebtSubject::State, &payload)
+            .unwrap();
+        eng.submit_answer(&worker, order).unwrap();
+        let later = open_work(&mut eng, "urgent");
+        let snap = eng.read_snapshot(&Principal::Installation);
+        let rows = snap.slot_queue();
+        assert_eq!(rows[0].case_id, focus);
+        assert_eq!(rows[2].case_id, later);
+        assert_eq!(rows[2].reason.as_str(), "full");
+        assert_eq!(rows[2].expires_at, Some(TimestampMs::new(1200)));
+        assert_eq!(rows[2].idle_reserved, Some(0));
+        submit_tag(&mut eng, &holder, &worker, "Done");
+        assert_eq!(eng.snapshot(&later).unwrap().state().as_str(), "building");
+        assert_replays(&eng);
     }
 
     #[test]
