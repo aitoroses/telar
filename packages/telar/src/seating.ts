@@ -28,6 +28,8 @@ export type SeatRunner<Runners extends readonly AnyRunner[] = readonly []> = Run
 >;
 
 export interface RoleSeatingBase {
+  readonly machine?: string | undefined;
+  readonly profileHook?: string | undefined;
   readonly manual?: boolean | undefined;
   readonly profile?: Profile | undefined;
   readonly profiles?: readonly [Profile, ...Profile[]] | undefined;
@@ -143,7 +145,14 @@ export function mergeSeating(
     const prev = roles[role] ?? {};
     const hasRuntime = entry.profile !== undefined || entry.profiles !== undefined;
     const { runner: _r, options: _o, profile: _p, profiles: _ps, ...restForRuntime } = prev;
-    const { profile: _p2, profiles: _ps2, mode: _m, ...noProfile } = prev;
+    const {
+      profile: _p2,
+      profiles: _ps2,
+      machine: _machine,
+      profileHook: _profileHook,
+      mode: _m,
+      ...noProfile
+    } = prev;
     const base = hasRuntime ? restForRuntime : entry.runner !== undefined ? noProfile : prev;
     const options = hasRuntime ? entry.options : mergeOptions(prev.options, entry.options);
     roles[role] = { ...base, ...entry, ...(options !== undefined ? { options } : {}) };

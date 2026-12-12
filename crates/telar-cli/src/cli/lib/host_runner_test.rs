@@ -357,6 +357,7 @@ mod unresolved_launch_crash {
     };
     use super::super::home::{CliEnv, InstallationHome, Terminal};
     use super::super::host::{HostSession, ensure_trail_initialized, load_host_state};
+    use super::super::host_lease::{self, Admission, Request};
     use super::crash_seam::{CRASH_PLAN, CrashPlan};
     use core::panic::AssertUnwindSafe;
     use serde_json::{Value, json};
@@ -542,6 +543,115 @@ export const { declare, call } = acme;
             .with(|c| c.borrow_mut().take())
             .and_then(|p| p.snapshot);
         (crashed, snapshot)
+    }
+
+    fn add_machine(root: &Path, env: &CliEnv, team: &Path) -> InstallationHome {
+        let dir = root.join("machine");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("installation.ts"),r#"import {machine as std} from "telar/std"
+export const machine=std.withReaders({sample:(_,at)=>({kind:"observed",observedAt:at,windows:[{id:"sample",usedFraction:0.1}]})})
+export const {declare,call}=machine"#).unwrap();
+        fs::write(dir.join("telar.config.ts"),r#"import { machine } from "./installation.ts"
+export default machine.config({
+  name:"machine",capacity:{ turns: 1 },accounts:{"acct-u":{provider:"sample",cap:1}},
+  installations:{acme:{accounts:["acct-u"]}},policy:{spend:[],quota:{refreshMs:5000,staleAfterMs:60000},leases:{heartbeatMs:1000,expiresAfterMs:2000}}
+})"#).unwrap();
+        let mut streams = Streams {
+            out: &mut Vec::new(),
+            err: &mut Vec::new(),
+            format: Format::Text,
+        };
+        assert_eq!(
+            cmd_update(&dir, env, &mut streams).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let machine = InstallationHome::resolve("machine", env).unwrap();
+        machine.ensure_created(&dir).unwrap();
+        let loaded = load_host_state(&dir).unwrap();
+        ensure_trail_initialized(&loaded.config, &loaded.plugins, &machine).unwrap();
+        run_pass(&dir, &machine, 1_797_069_600_000);
+        let config = team.join("telar.config.ts");
+        let text = fs::read_to_string(&config)
+            .unwrap()
+            .replace("worker: { mode:", r#"worker: { machine:"machine", mode:"#);
+        fs::write(config, text).unwrap();
+        assert_eq!(
+            cmd_update(team, env, &mut streams).unwrap(),
+            ExitCode::SUCCESS
+        );
+        machine
+    }
+
+    #[test]
+    fn only_a_new_attempt_can_run_after_a_confirmed_return() {
+        let root = scratch("host-lease-return").unwrap();
+        let env = test_cli_env(&root);
+        let (team, _, home) = setup_unresolved_team(&root, &env);
+        let machine = add_machine(&root, &env, &team);
+        let loaded = load_host_state(&team).unwrap();
+        let req = Request {
+            home: &home,
+            machine: "machine",
+            seat: "s-000001",
+            now: 1_797_069_605_000,
+            profiles: loaded
+                .config
+                .seating
+                .effective_profiles("worker")
+                .iter()
+                .enumerate()
+                .collect(),
+        };
+        let mut state = home.read_seat_state(req.seat).unwrap();
+        let mut retry = state.clone();
+        assert!(matches!(
+            host_lease::acquire(&req, &mut state),
+            Ok(Admission::Granted(0))
+        ));
+        assert!(host_lease::acquire(&req, &mut retry).is_err());
+        host_lease::heartbeat(&home, req.seat, &mut state, 1_797_069_606_000).unwrap();
+        let mut after_crash = state.clone();
+        host_lease::release(&home, req.seat, &mut state).unwrap();
+        host_lease::release(&home, req.seat, &mut after_crash).unwrap();
+        assert!(host_lease::acquire(&req, &mut retry).is_err());
+        let opened = open_home_trail(&machine, TrailMode::ReadOnly).unwrap();
+        let recorded=opened.engine.store().read_all().unwrap().into_iter()
+           .map(|s|s.check().unwrap())
+           .filter(|e|matches!(e.fact(),Fact::AnswerRecorded{shape,..} if shape.as_str()=="lease-action")).count();
+        assert_eq!(recorded, 2);
+        drop(opened);
+        assert!(matches!(
+            host_lease::acquire(&req, &mut state),
+            Ok(Admission::Granted(0))
+        ));
+    }
+
+    #[test]
+    fn unresolved_runtime_keeps_shared_grant_after_restart_and_deadline() {
+        let root = scratch("host-unresolved-shared-grant").unwrap();
+        let env = test_cli_env(&root);
+        let (team, cnt, home) = setup_unresolved_team(&root, &env);
+        let machine = add_machine(&root, &env, &team);
+        let exe = team.join("fake-acp");
+        fs::remove_file(&exe).unwrap();
+        let seat_file = root.join("state/telar/acme/seats/s-000001.json");
+        let (crashed, snapshot) = run_pass_under_crash_plan(&team, &home, (Some(&exe), &seat_file));
+        assert!(crashed);
+        assert!(snapshot.unwrap()["lease"]["case"].is_string());
+        make_executable(&exe, TURN_ONE_ACP_PY);
+        run_pass(&team, &home, 1_797_069_620_000);
+        assert_eq!(fs::read_to_string(cnt).unwrap().trim(), "1");
+        let opened = open_home_trail(&machine, TrailMode::ReadOnly).unwrap();
+        let leases: Vec<_> = opened
+            .engine
+            .case_snapshots()
+            .filter(|s| s.protocol().as_str() == "lease")
+            .collect();
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].state().as_str(), "granted");
+        let state = home.read_seat_state("s-000001").unwrap();
+        assert!(state.launch_unresolved);
+        assert_eq!(state.lease.unwrap().case, leases[0].id().as_str());
     }
 
     #[test]

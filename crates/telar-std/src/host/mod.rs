@@ -1,7 +1,7 @@
 mod lib;
 
 pub use self::lib::{
-    ARTIFACTS_ROOT, ActionableRoles, CaseSeatStatus, CaseStatus, FittedTrailSeat,
+    ARTIFACTS_ROOT, ActionableRoles, ActiveLease, CaseSeatStatus, CaseStatus, FittedTrailSeat,
     GRANTED_ROOTS_DIR, Granted, GrantedBridge, GrantedProcess, GrantedRequest, HeldRef,
     HostStdError, LAST_REPLY_MAX_CHARS, MAX_RUNNER_BACKOFF_MS, MAX_SEAT_BOUND_PAYLOAD_BYTES,
     NamedBridge, NormalizedRunnerFailure, PartitionedHolder, PieceId, PieceKind, ProcessExecutor,

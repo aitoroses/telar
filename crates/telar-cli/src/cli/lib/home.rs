@@ -530,6 +530,25 @@ pub(super) struct InstallationHome {
     pub state_dir: PathBuf,
 }
 
+pub(super) fn write_seat_state(
+    home: &InstallationHome,
+    seat: &str,
+    local: &SeatRunnerState,
+) -> Result<(), String> {
+    let state = home.state_files()?;
+    state
+        .ensure_root()
+        .map_err(|e| format!("STATE_ERROR: {e}"))?;
+    let rel = format!("seats/{seat}.json");
+    let text = format!(
+        "{}\n",
+        serde_json::to_string_pretty(local).map_err(|e| e.to_string())?
+    );
+    state
+        .replace_string(&rel, &text)
+        .map_err(|e| format!("STATE_ERROR: {e}"))
+}
+
 impl InstallationHome {
     pub(super) fn resolve(name: &str, cli_env: &CliEnv) -> Result<Self, String> {
         validate_installation_name(name)?;

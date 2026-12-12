@@ -330,6 +330,9 @@ fn check_config(
         )));
     }
     require_current_lock(dir, &admitted.lock).map_err(ConfigFailure::Refused)?;
+    if cli_env.telar_seat.is_none() {
+        super::host_lease::check_links(cli_env, admitted.name.as_str(), &admitted.config)?;
+    }
     let mut transport = admitted.take_or_open_transport()?;
     let views = admit_views_for_check(&mut transport).map_err(ConfigFailure::Refused)?;
     validate_declared_sections(admitted.spec.cases(), &views).map_err(ConfigFailure::Refused)?;
