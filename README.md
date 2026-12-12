@@ -1,22 +1,73 @@
-# telar
+<a id="telar"></a>
 
-`telar` is a single binary that runs typed protocols over a trail of facts. Teams write a `telar.config.ts`, installations write their protocols on `telar/spec`, and `telar` type-checks, locks, tests and hosts them with no Node, package manager or telar source required.
+![Telar • Protocol engine](docs/assets/telar.svg)
+
+<p align="center">
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="docs/README.md">Documentation</a> ·
+  <a href="packages/telar/README.md">TypeScript SDK</a> ·
+  <a href="https://github.com/aitoroses/telar/releases">Releases</a> ·
+  <a href="https://github.com/aitoroses/telar-guild">Guild</a>
+</p>
+
+# Who can move this work forward?
+
+**Telar runs workflows shared by people and agents.** Write the rules in TypeScript. One binary checks each move, records the facts in SQLite and shows everyone whose turn it is.
+
+Imagine a release waiting for review. The build is green. The author says it’s ready. Can it ship? That depends on the rule you wrote.
+
+```ts
+step("decide", {
+  from: "open",
+  to: "done",
+  needs: [answer(reviewer, decision)],
+  then: [set(requestData.note, fromAnswer("note"))],
+})
+```
+
+Here, only a reviewer can finish the request. The answer must match the `decision` contract. The trail preserves what the reviewer decided and why, even after the agent session ends.
+
+| What you need | What Telar gives you |
+| --- | --- |
+| Know what’s blocking a case | `telar case <id>` shows the next steps, required answers and checks. |
+| Try a rule before adopting it | Scenarios exercise the same protocol against a simulated world. `telar explore` checks alternative paths. |
+| Understand a decision later | `telar case <id> --story` tells the story. `telar replay` rebuilds state from the trail. |
 
 ## Quickstart
 
-Install `telar` (macOS arm64, Linux x86_64 or arm64). The script downloads the release binary, checks its sha256 and puts it in `~/.local/bin`; set `TELAR_VERSION=vX.Y.Z` to pin a version or `TELAR_INSTALL_DIR` to choose the folder:
+Install the binary on macOS arm64 or Linux x86_64 or arm64. Running a team requires no Node.js, package manager or source checkout.
 
 ```sh
 curl -fsSL https://github.com/aitoroses/telar/releases/latest/download/install.sh | sh
 ```
 
-Every release asset has a build attestation: `gh attestation verify <file> --repo aitoroses/telar`. A merge to `main` whose CI passes releases telar on its own ([ADR 0060](docs/adr/0060-a-green-merge-to-main-releases-telar.md)), so a fix is installable minutes after it merges.
+The installer verifies the SHA-256 digest and writes to `~/.local/bin`. Set `TELAR_VERSION` to pin a release or `TELAR_INSTALL_DIR` to choose a directory. You can also [download a release](https://github.com/aitoroses/telar/releases) and verify its build attestation with `gh attestation verify <file> --repo aitoroses/telar`.
 
-Then start in an empty directory with `telar` on your `PATH`.
+### Using a published installation
+
+An **installation** is a set of protocols, roles and tests that Telar runs. [Guild](https://github.com/aitoroses/telar-guild#getting-started) is one for software teams. It takes a request through design, implementation, review and delivery.
+
+In an empty directory, use the release tag from your chosen installation.
+
+```sh
+telar init github:<owner>/<repo>@<tag>
+telar check
+```
+
+Edit `telar.config.ts` to connect your team. [Run an installation](docs/quickstart/run-an-installation.md) walks through the first host pass.
+
+### Build your own
+
+Try the reviewer example locally. The test opens a request called **Ship v1**, seats a reviewer and checks that the decision closes the case with the note **Ready**.
+
+<details>
+<summary><strong>Run the complete example with just the Telar binary</strong></summary>
+
+Start in a fresh directory with `telar` on your `PATH`.
 
 ### 1. Define a minimal installation
 
-Save `installation.ts` with one protocol on `telar/spec` and one scenario on `telar/scenario`:
+Save the following as `installation.ts`.
 
 <!-- telar-walk:file installation.ts -->
 ```ts
@@ -107,15 +158,11 @@ export const { declare, call } = demo;
 telar init ./installation.ts
 ```
 
-This writes three files:
-
-- `telar.config.ts` — your team's configuration importing the installation;
-- `telar.lock` — the sha256 lock of each imported installation ([The lock](docs/reference/lock.md));
-- `tsconfig.json` — editor type paths pointing at `telar/spec`, `telar/std` and `telar/scenario` in `.telar/types/`, which init writes beside it and every `telar update` rewrites from the binary. Every path is relative, so the team commits both.
+This creates the team configuration, [a lock file](docs/reference/lock.md) and a `tsconfig.json` that points to the bundled editor types in `.telar/types/`.
 
 ### 3. Configure your team
 
-Edit `telar.config.ts` to name your installation:
+Replace `telar.config.ts` with this configuration to give a human the reviewer seat.
 
 <!-- telar-walk:file telar.config.ts -->
 ```ts
@@ -138,11 +185,7 @@ export default installation.config({
 telar check
 ```
 
-`telar check` verifies `telar.lock`, checks types with `tsrs`, admits the compiled spec, runs the installation's scenario pack on a fake world, and replays the trail. It never writes the lock: after you change an installation import, `telar update` pins it again and prints each old and new hash:
-
-```text
-CHECKED my-team (1 scenarios, replay ok, cases <sha256>)
-```
+Telar verifies the lock, checks the types, runs the scenario and replays its trail. Look for `CHECKED my-team` and `replay ok`. Try changing the expected note in the scenario to `Blocked`. Check again to see the mismatch, then restore `Ready`.
 
 ### 5. Run one host pass
 
@@ -151,86 +194,42 @@ CHECKED my-team (1 scenarios, replay ok, cases <sha256>)
 telar host --once
 ```
 
-On the first run, `telar host` creates the installation's home under XDG (`config`, `data/trail.sqlite`, `state`) and runs one pass. It holds `host.lock` in the state directory while it runs, so a second host on the same installation is refused with `HOST_RUNNING`.
-
-Read the host view, read-only on the trail:
-
 <!-- telar-walk:run -->
 ```sh
 telar status
 ```
 
-```text
-my-team · host paused · 5.0.0 · my-team · 0s ago
-  imports  ./installation.ts
+Expect a paused host and no live requests. **Ship v1** ran in the scenario’s simulated world. The host keeps its own trail for real work. [Drive Telar](docs/quickstart/drive-telar.md) shows how to follow a live case.
 
-stuck       nothing
-running     nothing
-waiting     nothing
-
-next: telar case <id>
-```
-
-Set `TELAR_SEAT=<name>/<seat>` to view a seat's debts, cases and messages with `telar show`, read messages with `telar read <message>`, and submit answers with `telar answer <case> [file]`.
-
-## Using a published installation
-
-To adopt a published installation instead of a local file, pass its GitHub Release tag to `telar init`:
-
-```sh
-telar init github:<owner>/<repo>@<tag>
-telar check
-telar host
-```
+</details>
 
 ## Commands
 
-Every verb runs from any directory. It finds its instance from `-i`/`--instance`, then `TELAR_SEAT`, then `telar.config.ts` found by walking up from the working directory, then the instance chosen with `telar use` ([ADR 0043](docs/adr/0043-the-cli-has-one-verb-per-act-and-takes-its-context-from-the-configuration.md), [ADR 0051](docs/adr/0051-telar-is-generic-the-boundary-with-installations-and-the-home-repo.md)):
+Run `telar context` to see which instance and seat a command will use. See the [CLI reference](docs/reference/cli.md) for all commands and flags.
 
 | Who | Command | Purpose |
-|---|---|---|
-| Team | `telar init <installation>` | Writes starting `telar.config.ts`, `telar.lock` and `tsconfig.json`, and registers the instance, paused ([Registration](docs/reference/cli.md#registration)) |
-| Anyone | `telar use <instance>` | Makes an instance the active one, for commands run outside its configuration directory |
-| Anyone | `telar context` | Prints the instance and seat a command resolves to here, and by which rule |
-| Operator | `telar pause [instance]` | Marks an instance paused in `host.json` so `telar host --all` skips it |
-| Operator | `telar resume [instance]` | Clears paused in `host.json`. It is the one way to let `telar host --all` run a newly registered instance |
-| Team | `telar update` | Pins the installation imports again in `telar.lock` and refreshes their editor types |
-| Team, CI | `telar check` | Verifies the lock, checks types, admits the spec, runs scenarios, replays, and checks open-case compatibility against an existing trail. It registers the instance, paused when new, and never writes the lock |
-| Author, CI | `telar build <module.mjs> <types.d.mts> [--out <dir>]` | Packs the installation's module and types into `<name>.telar.json` (`telar.bundle/1`, canonical JSON). It checks that the module loads and exports the installation under its declared name, that both import only `telar/spec`, `telar/std` and `telar/scenario`, and that the types type-check. `telar-module` from the npm package `@aitoroses/telar`, installed as `telar` with `pnpm add -D telar@npm:@aitoroses/telar@<version>`, makes the module |
-| Author, CI | `telar test` | Runs every scenario the installation's `test` returns, concurrently, and checks each trail proof's SQL rows against the trail. A test with `failsWith` must fail, and its failure must contain that text: it prints `HELD`, and it fails the run if it passes or fails another way |
-| Author, debug | `telar explore --depth <n>` | Explores every world the installation's scenarios reach and prints one `telar.explore.v1` report per scenario |
-| Operator | `telar host [--all] [--once]` | Creates the installation home, reloads config changes, auto-adopts compatible `(cases, roster, rules)` versions, and runs one host loop or supervises all non-paused registered instances under `host.lock` |
-| Operator, seat | `telar replay` | Replays the installation's trail from its home |
-| Operator | `telar status [--all]` | Shows, read-only on the trail, host liveness, imports, and open cases grouped into `your turn`, `stuck`, `running`, and `waiting`, for one instance or all registered instances with `--all`. Scripts read [its JSON form (`telar.status/2`)](docs/reference/cli.md#telar-status) |
-| Operator | `telar query [--all] <name> [args]` | Runs a query the installation declares read-only on the trail, as the seat's view under `TELAR_SEAT`, or across all registered instances with `--all` |
-| Seat | `telar show` | Shows the seat's debts, cases and messages |
-| Seat | `telar read <message>` | Prints a message and records the read |
-| Seat | `telar answer <case> [file]` | Prints a draft (no file) or checks and submits an answer (`--dry-run` checks only) |
+| --- | --- | --- |
+| Team | `telar init <installation>` | Create the configuration and register a paused instance. |
+| Anyone | `telar use <instance>` · `telar context` | Choose an instance and confirm which one is active. |
+| Operator | `telar pause` · `telar resume` | Control which instances the shared host runs. |
+| Team | `telar update` · `telar check` | Refresh pinned imports and validate a change. |
+| Author | `telar build` | Package an installation and its types for distribution. |
+| Author | `telar test` · `telar explore` | Run scenarios and explore alternative paths. |
+| Operator | `telar host --once` | Run a single host pass. Omit the flag for a continuous host. |
+| Operator | `telar replay` | Rebuild state from the trail. |
+| Anyone | `telar status` · `telar query` | Inspect open work or read a view defined by the installation. |
+| Seat | `telar show` · `telar read <message>` | See what you owe and read a message. |
+| Seat | `telar answer <case> [file]` | Get a draft or submit a typed answer. Add `--dry-run` to validate it first. |
 
 ## Further reading
 
-- [docs/README.md](docs/README.md) is the documentation index (Quick starts, Learn, Guides, and Reference).
-- [GLOSSARY.md](GLOSSARY.md) defines core concepts and vocabulary.
-- [docs/learn/06-std-patterns.md](docs/learn/06-std-patterns.md) explains standard patterns built on the three needs.
-- [docs/reference/lock.md](docs/reference/lock.md) describes `telar.lock/1`, what it pins, and which verb writes it.
-- [docs/reference/host.md](docs/reference/host.md) describes `telar host` live reload, auto-adoption, liveness reporting, and running the host under launchd, systemd, or cron.
-- [docs/reference/runners.md](docs/reference/runners.md) describes the runner shape, `telar.std/runner/claude-code/1`, typing chain, and refusals.
-- [docs/reference/observers.md](docs/reference/observers.md) describes standard observers, evidence shape, and readings vocabulary.
-- [docs/reference/actions.md](docs/reference/actions.md) describes `defineAction`, admission, grants, and the std actions.
-- [docs/guides/write-an-action.md](docs/guides/write-an-action.md) walks through writing, proving and wiring an installation action.
-- [docs/reference/evaluators.md](docs/reference/evaluators.md) describes installation evaluators, the evaluator contract, and why std evaluators and validators are core vocabulary.
-- [docs/guides/write-an-evaluator.md](docs/guides/write-an-evaluator.md) walks through writing, proving and wiring an installation evaluator.
-- [docs/reference/queries.md](docs/reference/queries.md) describes declared queries and the std queries an installation can list.
-- [docs/guides/declare-a-query.md](docs/guides/declare-a-query.md) walks through declaring and testing a query on a scenario trail.
-- [docs/reference/trail.md](docs/reference/trail.md) describes `telar.trail/1` tables and fact kinds.
-- [docs/guides/write-a-runner.md](docs/guides/write-a-runner.md) walks through writing and testing an installation runner against a fake binary.
-- [docs/reference/git-workspace.md](docs/reference/git-workspace.md) describes `gitWorkspace`: a bare repo per id, a worktree per seat, the fetch lock, and its grant.
-- [docs/guides/give-a-seat-a-git-workspace.md](docs/guides/give-a-seat-a-git-workspace.md) walks through preparing a seat's worktree in a runner and removing it.
-- [docs/structure.md](docs/structure.md) explains structural rules A1 to A7.
-- [docs/adr/](docs/adr/) holds architecture decision records.
-- [packages/telar/README.md](packages/telar/README.md) documents the `telar/spec`, `telar/std`, and `telar/scenario` authoring API.
-- [examples/score/README.md](examples/score/README.md) walks through the bundled installation example.
+- **Learn the model** with [cases and trails](docs/learn/01-why-telar.md), [protocols and needs](docs/learn/02-protocols-and-needs.md) and [roles and seats](docs/learn/03-roles-seats-and-views.md).
+- **Join a team** and [work as a seat](docs/quickstart/work-as-a-seat.md), or learn how to [operate the host](docs/reference/host.md).
+- **Write an installation** with the [authoring guide](docs/quickstart/build-an-installation.md), [TypeScript SDK](packages/telar/README.md) and [score example](examples/score/README.md).
+- **Connect real systems** with [observers](docs/reference/observers.md), [actions](docs/reference/actions.md) and [runners](docs/reference/runners.md). [Grants](docs/learn/04-world-and-powers.md) define what each plugin can access.
 
 ## Contributing
 
-Before you open a PR, read the [Speed](AGENTS.md#speed) rules in AGENTS.md: `just check` runs only what your change affects, and `just test --all` runs everything.
+Start with the [glossary](GLOSSARY.md), [architecture](docs/structure.md) and [decision records](docs/adr/). Read the [speed rules](AGENTS.md#speed) before opening a PR. Run `just check` for the affected work or `just test --all` for the full suite.
+
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
