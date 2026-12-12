@@ -681,6 +681,57 @@ with open(cfg["log"], "a", encoding="utf-8") as f:
         assert!(!host_locked(&l.w));
     }
 
+    fn one_shot_holds_the_lock_until_the_parked_group_is_gone(tag: &str, args: &[&str]) {
+        let probe = World::new(&format!("{tag}-fifo"));
+        let zombie = Zombie::new(&probe);
+        let script = json!({ "prompts": [{ "answer": "c-000001" }], "zombieKeeper": zombie.cfg });
+        let l = live_world(tag, &["note"], &script, &json!({}));
+        if args.contains(&"--all") {
+            l.w.telar().args(["resume", "acme"]).assert().code(0);
+        }
+        let mut host = spawn_host(&l.w, telar_bin(), args);
+        let waiting = host.said(&["HOST_STOP_WAITING"]);
+        let adapter = l.adapter();
+        assert!(waiting.contains(&format!("group {adapter} ")), "{waiting}");
+        assert!(!is_pgid_gone(adapter));
+        assert_eq!(
+            read_seat_state_json(&l.w, "s-000001")["activePgid"],
+            json!(adapter)
+        );
+        assert!(host.0.try_wait().unwrap().is_none());
+        assert!(host_locked(&l.w));
+        zombie.reap();
+        assert!(host.0.wait().unwrap().success());
+        assert!(is_pgid_gone(adapter));
+        assert!(!host_locked(&l.w));
+
+        l.w.telar().args(args).assert().code(0);
+        assert_eq!(l.spawns(), 2);
+        assert!(l.loaded("sess-live"));
+        let methods = l.methods();
+        let count = |name: &str| methods.iter().filter(|m| *m == name).count();
+        assert_eq!((count("session/new"), count("session/prompt")), (1, 1));
+        assert_eq!(l.w.payloads("work-recorded").len(), 1);
+        assert!(is_pgid_gone(l.adapter()));
+        assert!(!host_locked(&l.w));
+    }
+
+    #[test]
+    fn live_mode_host_once_holds_the_lock_until_an_unproven_adapter_group_is_gone() {
+        one_shot_holds_the_lock_until_the_parked_group_is_gone(
+            "live-once-zombie",
+            &["host", "--once"],
+        );
+    }
+
+    #[test]
+    fn live_mode_host_all_once_holds_the_lock_until_an_unproven_adapter_group_is_gone() {
+        one_shot_holds_the_lock_until_the_parked_group_is_gone(
+            "live-all-once-zombie",
+            &["host", "--all", "--once"],
+        );
+    }
+
     fn term(host: &Child) {
         #[expect(
             clippy::disallowed_methods,

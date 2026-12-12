@@ -348,21 +348,8 @@ pub(super) fn cmd_host<O: Write, E: Write>(
     }
     let session = HostSession::from_loaded(dir.to_path_buf(), loaded, home, Some(held));
     match mode {
-        HostMode::Once => run_once(session.join_turns(), streams),
+        HostMode::Once => turns::run_once(session.join_turns(), streams),
         HostMode::Loop => turns::run_loop(session, cli_env, streams),
-    }
-}
-
-fn run_once<O: Write, E: Write>(
-    mut session: HostSession,
-    streams: &mut Streams<'_, O, E>,
-) -> io::Result<ExitCode> {
-    let outcome = mint_clock_power()
-        .and_then(|clock| session.run_loaded_pass_with_clock(&clock, streams.err));
-    session.close(streams.err)?;
-    match outcome {
-        Ok(_) => Ok(ExitCode::SUCCESS),
-        Err(msg) => streams.failed(&msg),
     }
 }
 
