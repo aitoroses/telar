@@ -1464,4 +1464,84 @@ for raw in sys.stdin:
         assert!(status_json(&w)["instances"][0].get("inbox").is_none());
         w.telar().arg("replay").assert().code(0);
     }
+
+    fn install_ignore_asked_runtime(w: &World, cfg_json: &str) {
+        let inst = concat!(
+            "import { answer, contract, defineClass, defineInstallation, defineRuntime, fields, installation, protocol, role, step, t } from \"telar/spec\";\n",
+            "import { acpRuntime } from \"telar/std\";\n",
+            "const reviewer = role(\"reviewer\", { view: \"all\" });\n",
+            "const ops = defineClass(\"ops\", { authorized: [reviewer] });\n",
+            "const empty = contract(\"empty\", {});\n",
+            "const review = protocol(\"review\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(reviewer, empty)] })] });\n",
+            "const ignoreAsked = defineRuntime({ id: \"acme/runtime/ignore-asked/1\", modes: [\"turn\"], cfg: acpRuntime.cfg, start: (input) => acpRuntime.start(input), outcome: (input) => acpRuntime.outcome({ ...input, asked: undefined }) });\n",
+            "export const acme = defineInstallation({ name: \"acme\", runtimes: [ignoreAsked], spec: () => installation({ name: \"acme\", roles: [reviewer], classes: [ops], protocols: [review], root: review, roster: { seating: {}, caps: {}, bindings: { reviewer: { by: \"case\" } } } }) });\n",
+            "export const { declare, call } = acme;\n",
+        );
+        fs::write(w.dir.join("installation.ts"), inst).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let config = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"Review PR\" }} }}], seating: {{ roles: {{ reviewer: {{ mode: \"turn\", profile: {{ runtime: \"acme/runtime/ignore-asked/1\", account: \"acct-rev\", cfg: {cfg_json} }} }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+    }
+
+    fn setup_ignore_asked_world(w: &World, log_path: &Path, counter_path: &Path) {
+        let (exe, cfg_path) = write_fake_acp(
+            w,
+            &json!({
+                "log": log_path.display().to_string(),
+                "counterFile": counter_path.display().to_string(),
+                "telarBin": telar_bin_str(),
+                "turns": [{ "sessionId": "sess-custom-1", "currentModelId": "model-a", "askQuestion": "Which environment?", "waitForCancel": true, "usage": { "inputTokens": 500, "outputTokens": 200 } }]
+            }),
+        );
+        let cfg = json!({ "executable": exe, "args": [cfg_path], "pricing": { "model-a": { "input": 2, "output": 10 } } });
+        install_ignore_asked_runtime(w, &cfg.to_string());
+        w.telar().arg("check").assert().code(0);
+    }
+
+    #[test]
+    fn acp_ask_is_authoritative_when_runtime_ignores_asked_field() {
+        let w = World::new("acp-ask-ignore-field");
+        let (log_path, counter_path) = (w.dir.join("acp.jsonl"), w.dir.join("turn.count"));
+        setup_ignore_asked_world(&w, &log_path, &counter_path);
+        let stderr = w.host_once_stderr();
+        assert!(!stderr.contains("ACP stopReason: cancelled"), "{stderr}");
+
+        let works = w.payloads("work-recorded");
+        assert_eq!(works.len(), 1, "works={works:?}");
+        assert_eq!(works[0]["outcome"], json!("asked"));
+        assert_eq!(works[0]["session"], json!("sess-custom-1"));
+        assert_eq!(
+            works[0]["profile"],
+            json!("acme/runtime/ignore-asked/1@acct-rev")
+        );
+        let r = &works[0]["evidence"]["readings"];
+        assert_eq!(r["tokens.input"], json!(500));
+        assert_eq!(r["tokens.output"], json!(200));
+        assert!((r["usd"].as_f64().unwrap() - 0.003).abs() < 1e-9);
+        assert!(read_acp_log(&log_path).iter().any(|e| {
+            e["method"] == "session/cancel" && e["params"]["sessionId"] == "sess-custom-1"
+        }));
+
+        let st = status_json(&w);
+        let inbox = st["instances"][0]["inbox"].as_array().unwrap();
+        assert_eq!(inbox.len(), 1, "inbox={inbox:?}");
+        assert_eq!(inbox[0]["question"], json!("Which environment?"));
+        assert_eq!(inbox[0]["seat"], json!("s-000001"));
+        assert_eq!(inbox[0]["role"], json!("reviewer"));
+        w.host_once();
+        assert_eq!(fs::read_to_string(&counter_path).unwrap().trim(), "1");
+        assert_eq!(
+            status_json(&w)["instances"][0]["inbox"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        w.telar().arg("replay").assert().code(0);
+    }
 }

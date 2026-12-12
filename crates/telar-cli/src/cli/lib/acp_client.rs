@@ -304,16 +304,48 @@ fn server_reply(rid: &Value, method: &str, params: Option<&Value>) -> Value {
     json!({ "jsonrpc": "2.0", "id": rid, "result": { "outcome": out } })
 }
 
+struct ResolvedOutcome<'a> {
+    val: Value,
+    outcome: WorkOutcome,
+    asked: Option<&'a str>,
+}
+
+fn resolve_acp_outcome<'a, S: TrailStore, C: Clock>(
+    (reg, eng): (&RunnerRegistry<'_>, &Engine<S, C>),
+    seat: &str,
+    payload: &'a Value,
+) -> Result<ResolvedOutcome<'a>, String> {
+    let asked = jstr(payload, "/asked");
+    let val = match reg.call_runtime(eng, seat, "runtime:outcome", payload.clone()) {
+        Ok(v) => v,
+        Err(_) if asked.is_some() => Value::Null,
+        Err(e) => return Err(e),
+    };
+    let outcome = if asked.is_some() {
+        WorkOutcome::Asked
+    } else {
+        jstr(&val, "/kind")
+            .and_then(WorkOutcome::parse)
+            .unwrap_or(WorkOutcome::Failed)
+    };
+    Ok(ResolvedOutcome {
+        val,
+        outcome,
+        asked,
+    })
+}
+
 pub(super) fn finish_acp_turn<S: TrailStore, C: Clock>(
     (reg, eng): (&RunnerRegistry<'_>, &Engine<S, C>),
     (seat, prof): (&str, &ProfileConfig),
     (woken, next_turn): (&[CaseId], u64),
     (started_at, ended_at, payload): &AcpRunOut,
 ) -> Result<TurnResult, String> {
-    let val = reg.call_runtime(eng, seat, "runtime:outcome", payload.clone())?;
-    let outcome = jstr(&val, "/kind")
-        .and_then(WorkOutcome::parse)
-        .unwrap_or(WorkOutcome::Failed);
+    let ResolvedOutcome {
+        val,
+        outcome,
+        asked,
+    } = resolve_acp_outcome((reg, eng), seat, payload)?;
     let sess = jstr(&val, "/session").or_else(|| jstr(payload, "/session"));
     let ne = |s: &str| NonEmptyString::new(s).map_err(|e| format!("HOST_ERROR: {e}"));
     let work = Work {
@@ -328,6 +360,7 @@ pub(super) fn finish_acp_turn<S: TrailStore, C: Clock>(
     };
     let last_reply = jstr(&val, "/text")
         .or_else(|| jstr(&val, "/question"))
+        .or(asked)
         .or_else(|| jstr(payload, "/text"))
         .map(ToOwned::to_owned);
     let failed = (outcome == WorkOutcome::Failed)

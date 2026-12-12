@@ -1667,15 +1667,9 @@ fn run_runtime_turn(
     }
     let tb = state.completed_turns;
     let woken = normalize_case_ids(&ctx.seat.cases);
-    let (seat, cfg) = (seat_context(ctx), ctx.config);
-    let (root, caches) = prepare_runtime_seat_dirs(ctx.home, &ctx.seat.id, cfg)?;
-    let inp = (
-        sref,
-        prompt.as_str(),
-        &root,
-        &caches,
-        cfg.seating.wake_timeout_ms,
-    );
+    let (seat, timeout) = (seat_context(ctx), ctx.config.seating.wake_timeout_ms);
+    let (root, caches) = prepare_runtime_seat_dirs(ctx.home, &ctx.seat.id, ctx.config)?;
+    let inp = (sref, prompt.as_str(), &root, &caches, timeout);
     let (pv, req, dl) =
         match prepare_acp_turn((ctx.registry, &ctx.trail.engine), (&seat, profile), inp) {
             Ok(p) => p,
