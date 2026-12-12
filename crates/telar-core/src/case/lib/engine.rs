@@ -24,6 +24,7 @@ use super::queries::{
     compute_case_debts, compute_message_moves, compute_open_receipts, compute_seat_debts,
     compute_spent_steps, compute_table_seat_view,
 };
+use super::queries::{case_debts, compute_case_open_receipts};
 use super::replay::{ReplayedWorld, replay_entries_with, replay_from_store_with_specs};
 use super::rule_version::RuleVersion;
 use super::table_apply::awaited_checks_for_record;
@@ -32,6 +33,8 @@ use super::{
     ActionOutcome, AwaitedCheck, CaseSnapshot, CheckOutcome, ExactCheckArgs, PendingAction,
     ReadScope, ReadSnapshot, ReplayError, WorldReducer,
 };
+use super::{CaseTiming, RecordedWork, SeatActs};
+use crate::protocol::CasesHash;
 use crate::protocol::{
     CaseId, CasesSpec, CheckId, DataMap, FactId, InstallationSpec, NamespacedName, NonEmptyString,
     ProtocolName, RoleBinding, RoleName, RulesSpec, SchemaName, StepName, ValidatorRegistry,
@@ -203,6 +206,11 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
     }
 
     #[must_use]
+    pub const fn last_at(&self) -> Option<TimestampMs> {
+        self.last_at
+    }
+
+    #[must_use]
     pub const fn facts_replayed(&self) -> u64 {
         self.facts_replayed
     }
@@ -220,7 +228,7 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             Box<dyn CheckEvaluator>,
             impl FnOnce(Option<&NamespacedName>) -> Result<Option<Box<dyn SendGate>>, GateError>,
         ),
-    ) -> Result<(Self, u64), EngineError> {
+    ) -> checkpoint::TryOpen<S, C> {
         checkpoint::open_from_checkpoint(store, clock, validators, (known_specs, checkpoint), seams)
     }
 
@@ -352,6 +360,38 @@ impl<S: TrailStore, C: Clock> Engine<S, C> {
             .cases
             .get(case_id)
             .map(|rec| rec.state_entered_at)
+    }
+
+    #[must_use]
+    pub fn spec(&self, version: &CasesHash) -> Option<&CasesSpec> {
+        self.reducer.artifacts().get(version)
+    }
+    #[must_use]
+    pub fn case_timing(&self, cid: &CaseId) -> Option<CaseTiming> {
+        let r = self.reducer.table().cases.get(cid)?;
+        Some((r.opened_at, r.ended_at, r.last_activity_at))
+    }
+    #[must_use]
+    pub fn case_children(&self, cid: &CaseId) -> Option<&BTreeSet<CaseId>> {
+        self.reducer.table().cases.get(cid).map(|r| &r.children)
+    }
+    pub fn case_snapshots(&self) -> impl Iterator<Item = &CaseSnapshot> {
+        self.reducer.table().cases.values().map(|r| &r.snapshot)
+    }
+    #[must_use]
+    pub fn cost_index(&self) -> (&SeatActs, &[RecordedWork]) {
+        let t = self.reducer.table();
+        (&t.seat_acts, &t.recorded_work)
+    }
+    #[must_use]
+    pub fn case_seat_answerable(&self, cid: &CaseId) -> Vec<(SeatId, OpenDebt)> {
+        let mut ev = self.evaluators.borrow_mut();
+        let (arts, tbl) = (self.reducer.artifacts(), self.reducer.table());
+        case_debts(arts, tbl, cid, (&self.validators, &mut **ev))
+    }
+    #[must_use]
+    pub fn case_open_receipts(&self, cid: &CaseId) -> Vec<OpenReceipt> {
+        compute_case_open_receipts(self.reducer.artifacts(), self.reducer.table(), cid)
     }
 
     #[must_use]

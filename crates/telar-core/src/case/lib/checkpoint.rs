@@ -19,7 +19,7 @@ use serde::de::Error as DeError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const CHECKPOINT_FORMAT_VERSION: u32 = 1;
+pub const CHECKPOINT_FORMAT_VERSION: u32 = 2;
 
 pub(super) type OpenedFromCheckpoint<S, C> = (Engine<S, C>, u64);
 type RestoredReducer = (WorldReducer, CasesSpec, BTreeSet<BatchId>);
@@ -293,6 +293,8 @@ fn resolve_export_tail<S: TrailStore, C: Clock>(
     Ok((digest, at_ms))
 }
 
+pub(super) type TryOpen<S, C> = Result<OpenedFromCheckpoint<S, C>, Box<(EngineError, S)>>;
+
 pub(super) fn open_from_checkpoint<S: TrailStore, C: Clock>(
     store: S,
     clock: C,
@@ -302,11 +304,15 @@ pub(super) fn open_from_checkpoint<S: TrailStore, C: Clock>(
         Box<dyn CheckEvaluator>,
         impl FnOnce(Option<&NamespacedName>) -> Result<Option<Box<dyn SendGate>>, GateError>,
     ),
-) -> Result<OpenedFromCheckpoint<S, C>, EngineError> {
-    let head = validate_checkpoint(&store, checkpoint)?;
+) -> TryOpen<S, C> {
     let b = &checkpoint.body;
+    let restored = validate_checkpoint(&store, checkpoint)
+        .and_then(|head| restore_reducer(&store, known_specs, b).map(|r| (head, r)));
+    let (head, (reducer, cases, seen_batches)) = match restored {
+        Ok(ok) => ok,
+        Err(err) => return Err(Box::new((err, store))),
+    };
     let [next_case, next_seat, next_batch, next_fact, next_hook_step] = b.counters;
-    let (reducer, cases, seen_batches) = restore_reducer(&store, known_specs, b)?;
     let mut engine = Engine {
         cases,
         bindings: BTreeMap::new(),
@@ -328,14 +334,19 @@ pub(super) fn open_from_checkpoint<S: TrailStore, C: Clock>(
         rehearsing: false,
     };
     let mut gate_builder = Some(send_gate);
-    if head.last_seq.as_u64() > b.last_seq {
-        engine.sync_from_store(known_specs, |hook| {
+    if head.last_seq.as_u64() > b.last_seq
+        && let Err(err) = engine.sync_from_store(known_specs, |hook| {
             gate_builder.take().map_or(Ok(None), |build| build(hook))
-        })?;
+        })
+    {
+        return Err(Box::new((err, engine.store)));
     }
     if let Some(build) = gate_builder {
-        let gate = build(engine.cases.hooks().send.as_ref()).map_err(EngineError::Gate)?;
-        engine.send_gate = pair_send_gate(&engine.cases, gate)?;
+        let g = build(engine.cases.hooks().send.as_ref()).map_err(EngineError::Gate);
+        match g.and_then(|g| pair_send_gate(&engine.cases, g)) {
+            Ok(paired) => engine.send_gate = paired,
+            Err(err) => return Err(Box::new((err, engine.store))),
+        }
     }
     let delta = engine.facts_replayed;
     Ok((engine, delta))

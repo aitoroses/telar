@@ -1,7 +1,10 @@
-use super::{SqliteTrailStore, map_files_err};
+use super::{
+    FillReadModel, ReadTable, SelectError, SelectedRow, SqliteTrailStore, bind_by_name,
+    map_files_err, row_object,
+};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Error as RusqliteError, Row, ToSql};
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use telar_core::trail::StoreError;
 use telar_powers::files::{FilesError, GrantedTx};
@@ -73,7 +76,7 @@ pub(super) fn copy_view(
         })
         .transpose()?;
     let mut view = SqliteTrailStore::open_in_memory()?;
-    let drop_idx = "PRAGMA foreign_keys=OFF;DROP INDEX idx_facts_case_seq;DROP INDEX idx_facts_batch_seq;DROP INDEX idx_facts_kind_seq;";
+    let drop_idx = "PRAGMA foreign_keys=OFF;DROP INDEX idx_facts_case_seq;DROP INDEX idx_facts_batch_seq;DROP INDEX idx_facts_kind_seq;DROP INDEX idx_facts_seat_closed_seat_seq;";
     let make_idx = "CREATE INDEX idx_facts_case_seq ON facts(case_id,seq);CREATE INDEX idx_facts_kind_seq ON facts(kind,seq);";
     view.db
         .execute_batch(drop_idx)
@@ -123,6 +126,70 @@ fn raw_row(row: &Row<'_>, count: usize) -> Result<Vec<SqlValue>, RusqliteError> 
     (0..count)
         .map(|index| row.get::<_, SqlValue>(index))
         .collect()
+}
+
+const DROP_SCOPED: &str = "DROP TABLE IF EXISTS temp.spec_artifacts;DROP TABLE IF EXISTS temp.rules_artifacts;DROP VIEW IF EXISTS temp.facts;DROP TABLE IF EXISTS temp._telar_cases;DROP TABLE IF EXISTS temp._telar_seats;DROP TABLE IF EXISTS temp._telar_seat;";
+const SEAT_MSG_PRED: &str = "AND (f.kind NOT IN ('message-recorded','message-delivered','message-withheld','message-read','message-acked','ack-missed','ack-miss-open-refused') OR (f.kind IN ('message-delivered','message-withheld','message-read','message-acked') AND json_extract(f.payload,'$.seat_id') IN (SELECT id FROM _telar_seat)) OR (CASE f.kind WHEN 'message-recorded' THEN f.id WHEN 'ack-missed' THEN json_extract(f.payload,'$.message') WHEN 'ack-miss-open-refused' THEN json_extract(f.payload,'$.message') END) IN (SELECT json_extract(m.payload,'$.message') FROM main.facts AS m WHERE m.case_id=f.case_id AND m.seq<=__UPTO__ AND m.kind IN ('message-delivered','message-withheld') AND json_extract(m.payload,'$.seat_id') IN (SELECT id FROM _telar_seat)))";
+const SYNTH_COLS: &str =
+    "rowid,_rowid_,oid,seq,batch_id,id,at_ms,kind,case_id,spec_version,source,ref,method,payload";
+
+pub fn select_in_view(
+    store: &SqliteTrailStore,
+    flt: &ViewFilter<'_>,
+    qry: (&str, &Map<String, Value>),
+    tables: &[ReadTable],
+    fill: &mut FillReadModel<'_>,
+) -> Result<Vec<SelectedRow>, SelectError> {
+    let audit = store.statement_audit(qry.0, tables)?;
+    let db = &store.db;
+    let rm = audit.tables.iter().all(|t| {
+        tables.iter().any(|r| r.name == t) || matches!(t.as_str(), "json_each" | "json_tree")
+    });
+    if !audit.non_read && rm {
+        return db.with_main_denied(|| store.select_rows(qry.0, qry.1, tables, fill));
+    }
+    let err = |e: FilesError| SelectError::Store(map_files_err(&e));
+    let host = db.column_names(qry.0).map_err(err)?;
+    let upto = i64::try_from(flt.upto).unwrap_or(i64::MAX).to_string();
+    let pred = flt.seat.map(|_| SEAT_MSG_PRED.replace("__UPTO__", &upto));
+    let msg = pred.as_deref().unwrap_or("");
+    db.execute_batch(&format!("{DROP_SCOPED}CREATE TEMP TABLE _telar_cases(id TEXT PRIMARY KEY);CREATE TEMP TABLE _telar_seats(id TEXT PRIMARY KEY);CREATE TEMP TABLE _telar_seat(id TEXT PRIMARY KEY);CREATE TEMP TABLE spec_artifacts(cases_hash TEXT PRIMARY KEY NOT NULL,canonical_json TEXT NOT NULL,stored_at_ms INTEGER NOT NULL) STRICT;CREATE TEMP TABLE rules_artifacts(rules_hash TEXT PRIMARY KEY NOT NULL,canonical_json TEXT NOT NULL,stored_at_ms INTEGER NOT NULL) STRICT;CREATE TEMP VIEW facts AS SELECT f.seq AS rowid,f.seq AS _rowid_,f.seq AS oid,f.* FROM main.facts AS f WHERE f.seq<={upto} AND ((f.case_id IN (SELECT id FROM _telar_cases) AND NOT (f.kind='child-ended' AND json_extract(f.payload,'$.child_case_id') NOT IN (SELECT id FROM _telar_cases)) {msg}) OR (f.case_id IS NULL AND f.kind IN ('seat-bound','seat-closed') AND json_extract(f.payload,'$.seat_id') IN (SELECT id FROM _telar_seats)));")).map_err(err)?;
+    let sset: BTreeSet<String> = flt.seat.into_iter().map(str::to_owned).collect();
+    for (tbl, vals) in [("cases", flt.cases), ("seats", flt.seats), ("seat", &sset)] {
+        let sql = format!("INSERT INTO temp._telar_{tbl} SELECT value FROM json_each(?1)");
+        db.execute(&sql, &[&json!(vals).to_string()]).map_err(err)?;
+    }
+    if audit.tables.contains("spec_artifacts") {
+        db.execute_batch("INSERT INTO temp.spec_artifacts(rowid,cases_hash,canonical_json,stored_at_ms) SELECT rowid,cases_hash,canonical_json,stored_at_ms FROM main.spec_artifacts WHERE EXISTS (SELECT 1 FROM facts WHERE spec_version=main.spec_artifacts.cases_hash);").map_err(err)?;
+    }
+    let out = db.with_main_denied(|| {
+        let mapped = map_view_cols(&host, &db.column_names(qry.0).map_err(err)?);
+        let mut filled = BTreeSet::new();
+        let bind = |read: &BTreeSet<String>, names: &[Option<String>]| {
+            store.ensure_temp_tables_filled(&mut filled, tables, read, fill)?;
+            bind_by_name(names, qry.1).map_err(SelectError::Params)
+        };
+        let se = |e: &FilesError| SelectError::Store(map_files_err(e));
+        db.select_prepared(qry.0, bind, se, |r| row_object(r, mapped.as_deref()))
+    });
+    drop(db.execute_batch(DROP_SCOPED));
+    out
+}
+
+fn map_view_cols<'a>(host: &'a [String], view: &[String]) -> Option<Vec<Option<&'a str>>> {
+    let s: Vec<_> = SYNTH_COLS.split(',').collect();
+    let (mut out, mut h, mut i) = (Vec::with_capacity(view.len()), host.iter(), 0_usize);
+    while i < view.len() {
+        let w = view.get(i..i.saturating_add(s.len()));
+        let hit = w.is_some_and(|w| w.iter().map(String::as_str).eq(s.iter().copied()));
+        if hit {
+            out.extend([None; 3]);
+        } else {
+            out.push(Some(h.next()?.as_str()));
+        }
+        i = i.saturating_add(if hit { 3 } else { 1 });
+    }
+    h.next().is_none().then_some(out)
 }
 
 fn insert_all(tx: &GrantedTx<'_>, copied: &Copied) -> Result<(), FilesError> {

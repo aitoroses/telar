@@ -863,14 +863,21 @@ pub(super) fn case_occupies_slot(
         .is_some_and(|proto| proto.slot_contains(slot, &rec.snapshot.state))
 }
 
+fn slot_candidates<'a>(t: &'a CaseTable, slot: &SlotName) -> impl Iterator<Item = &'a CaseRecord> {
+    let ids = t.slot_cases.get(slot).into_iter().flatten();
+    ids.filter_map(|id| {
+        #[cfg(test)]
+        super::needs_test::note_slot_visit();
+        t.cases.get(id)
+    })
+}
+
 pub(super) fn slot_occupancy(
     artifacts: &BTreeMap<CasesHash, CasesSpec>,
     table: &CaseTable,
     slot: &SlotName,
 ) -> u64 {
-    table
-        .cases
-        .values()
+    slot_candidates(table, slot)
         .filter(|rec| case_occupies_slot(artifacts, rec, slot))
         .fold(0_u64, |acc, _| acc.saturating_add(1))
 }
@@ -914,7 +921,7 @@ pub(super) fn slot_met(
     }
     let my_key = slot_priority_key(rec, slot);
     let mut peers = 0_u64;
-    for peer in table.cases.values() {
+    for peer in slot_candidates(table, slot) {
         if is_higher_priority_ready_peer(world, (rec, peer), (slot, my_key), eval) {
             peers = peers.saturating_add(1);
         }
@@ -1074,7 +1081,7 @@ fn slot_awaited_cases(
         return;
     }
     let my_key = slot_priority_key(rec, slot);
-    for peer in table.cases.values() {
+    for peer in slot_candidates(table, slot) {
         if case_occupies_slot(artifacts, peer, slot)
             || is_higher_priority_ready_peer(world, (rec, peer), (slot, my_key), eval)
         {

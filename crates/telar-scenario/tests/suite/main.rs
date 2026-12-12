@@ -9,6 +9,7 @@ mod runner_exec;
 mod seat_key_scenarios;
 mod slot_scenarios;
 mod stdio_plugin;
+mod stranded_case_parity;
 mod t5a_scenarios;
 mod t6a_scenarios;
 mod t6a_send_hook;

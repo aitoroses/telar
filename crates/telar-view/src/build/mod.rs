@@ -13,6 +13,7 @@ pub use self::lib::{
     case_age, case_inputs, case_inputs_scoped, case_title, case_title_from_parts,
     case_title_with_spec, case_with_data, fallback_title, iso, story,
 };
+pub use self::lib::{case_cost_from_index, collect_advisory_checks};
 pub use self::show::{ShowInputs, ShowMode, show};
 pub use self::status::{
     DiskUsageInput, StatusCaseInput, StatusCaseKind, StatusInputs, StatusInstanceInput,

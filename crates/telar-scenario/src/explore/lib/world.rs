@@ -4,7 +4,7 @@ use crate::runner::RunEvaluators;
 use core::cmp::Ordering;
 use core::fmt;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 use telar_core::case::{
     ActiveWait, AnswerNeed, AwaitedCheck, CaseGateContext, CasePhase, CaseSnapshot, DebtSubject,
@@ -163,9 +163,21 @@ pub(super) const fn is_open(snapshot: &CaseSnapshot) -> bool {
     )
 }
 
+type CaseStrandedParts = (BTreeSet<CaseId>, Vec<(SeatId, OpenDebt)>, Vec<OpenReceipt>);
+
 pub trait StrandedSource {
     fn shown_debts(&self) -> Vec<(SeatId, OpenDebt)>;
     fn snapshots(&self) -> BTreeMap<CaseId, CaseSnapshot>;
+    fn snapshot(&self, cid: &CaseId) -> Option<CaseSnapshot> {
+        self.snapshots().remove(cid)
+    }
+    fn case_stranded_parts(&self, cid: &CaseId) -> CaseStrandedParts {
+        let (mut s, mut d, mut r) = (self.snapshots(), self.shown_debts(), self.open_receipts());
+        s.retain(|_, v| v.parent() == Some(cid));
+        d.retain(|(_, x)| x.case_id() == cid);
+        r.retain(|x| x.case_id() == cid);
+        (s.into_keys().collect(), d, r)
+    }
     fn debt_spent_steps(&self, debt: &OpenDebt) -> Option<Vec<StepName>>;
     fn open_receipts(&self) -> Vec<OpenReceipt>;
     fn message_moves(&self, cid: &CaseId) -> Vec<MessageMove>;
@@ -185,6 +197,14 @@ impl<S: TrailStore, C: Clock> StrandedSource for Engine<S, C> {
     }
     fn snapshots(&self) -> BTreeMap<CaseId, CaseSnapshot> {
         Self::snapshots(self)
+    }
+    fn snapshot(&self, cid: &CaseId) -> Option<CaseSnapshot> {
+        Self::snapshot(self, cid).cloned()
+    }
+    fn case_stranded_parts(&self, cid: &CaseId) -> CaseStrandedParts {
+        let ch = self.case_children(cid).cloned().unwrap_or_default();
+        let (ds, rs) = (self.case_seat_answerable(cid), self.case_open_receipts(cid));
+        (ch, ds, rs)
     }
     fn debt_spent_steps(&self, debt: &OpenDebt) -> Option<Vec<StepName>> {
         Self::debt_spent_steps(self, debt)
@@ -376,6 +396,55 @@ pub(super) fn seatings(eng: &Eng) -> Vec<Action> {
 type Awaiting<'a> = BTreeMap<&'a CaseId, BTreeSet<CaseId>>;
 
 pub type SpentSteps = BTreeSet<(StepName, RoleName)>;
+
+pub fn stranded_case<T: StrandedSource>(
+    eng: &T,
+    cid: &CaseId,
+    unobs: impl Fn(&AwaitedCheck) -> bool,
+) -> Option<SpentSteps> {
+    if !eng.snapshot(cid).is_some_and(|s| is_open(&s)) {
+        return None;
+    }
+    let (mut deps, mut live, mut sp) = (BTreeMap::new(), BTreeSet::new(), SpentSteps::new());
+    let (mut seen, mut q) = (BTreeSet::new(), VecDeque::from([cid.clone()]));
+    while let Some(id) = q.pop_front() {
+        let Some(snap) = seen.insert(id.clone()).then(|| eng.snapshot(&id)).flatten() else {
+            continue;
+        };
+        let open = is_open(&snap);
+        let br = open && case_has_broken_gate(eng, &snap, &unobs);
+        let (children, debts, receipts) = eng.case_stranded_parts(&id);
+        if open && !br {
+            let aw = eng.awaited_cases(&id);
+            let mut ch: Vec<_> = children.into_iter().collect();
+            ch.retain(|c| eng.snapshot(c).is_some_and(|s| is_open(&s)));
+            q.extend(aw.iter().chain(&ch).cloned());
+            deps.insert(id.clone(), (aw, ch));
+        }
+        let rd = |r: &OpenReceipt| r.kind() == ReceiptKind::Read && !r.delivered_seats().is_empty();
+        let rec = receipts.iter().any(|r| r.deadline_at().is_some() || rd(r));
+        let cs = eng.case_awaited_checks(&id);
+        let chk = !br && cs.iter().any(|c| !c.advisory() && !unobs(c));
+        let mut ok = rec || (open && (!eng.message_moves(&id).is_empty() || chk));
+        for (_, d) in debts.into_iter().filter(|(_, d)| !(d.is_optional() && br)) {
+            match eng.debt_spent_steps(&d) {
+                None => ok = true,
+                Some(xs) if &id == cid => sp.extend(xs.into_iter().map(|s| (s, d.role().clone()))),
+                Some(_) => {}
+            }
+        }
+        if ok {
+            live.insert(id);
+        }
+    }
+    while let Some((id, _)) = deps.iter().find(|(id, (aw, ch))| {
+        let ok = |c: &CaseId| deps.get(c).is_none_or(|(a, _)| a.is_empty()) || live.contains(c);
+        !live.contains(*id) && (ch.iter().any(ok) || aw.iter().any(|c| live.contains(c)))
+    }) {
+        live.insert(id.clone());
+    }
+    (!live.contains(cid)).then_some(sp)
+}
 
 pub fn stranded_cases<T: StrandedSource>(
     engine: &T,

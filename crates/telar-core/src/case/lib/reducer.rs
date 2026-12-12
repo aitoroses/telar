@@ -28,7 +28,7 @@ use crate::seat::{
     seat_eligible_for_case,
 };
 use crate::trail::{
-    AnswerShape, BoundResolution, Fact, MessageOrigin, OpenOrigin, SourceEvent, Work,
+    AnswerShape, BoundResolution, Fact, MessageOrigin, OpenOrigin, ReadingsScope, SourceEvent, Work,
 };
 use crate::world::{SendOrigin, TimestampMs};
 use core::iter::once;
@@ -174,6 +174,8 @@ fn insert_open(
     rec.state_entered_order = table.state_seq;
     rec.state_entered_at = at;
     rec.state_since = at;
+    rec.opened_at = at;
+    rec.last_activity_at = at;
     for (slot, states) in &proto.slots {
         if states.contains(&rec.snapshot.state) {
             rec.slot_visits.insert(slot.clone(), 1);
@@ -500,6 +502,15 @@ fn apply_work_recorded(
             work_id: work.id.as_str().to_owned(),
         });
     }
+    let usd = work.evidence.as_ref().and_then(|ev| {
+        let ok = ev.readings_scope == Some(ReadingsScope::Work);
+        ok.then(|| ev.readings.iter().find(|(k, _)| k.as_str() == "usd"))
+            .flatten()
+            .map(|(_, n)| n.as_str().to_owned())
+    });
+    let span = [work.started_at.clone(), work.ended_at.clone()];
+    let row = (seat_id.clone(), span, work.cases.clone(), usd);
+    table.recorded_work.push(row);
     Ok(())
 }
 

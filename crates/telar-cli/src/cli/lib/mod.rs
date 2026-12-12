@@ -4,6 +4,8 @@ mod args;
 mod build;
 mod case_moves;
 mod case_view;
+#[cfg(test)]
+mod case_view_test;
 mod cases_view;
 mod completion;
 mod config;

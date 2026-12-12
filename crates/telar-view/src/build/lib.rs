@@ -11,6 +11,8 @@ use telar_core::case::{
     CasePhase, CaseProgress, CaseSnapshot, DebtSubject, NextStep, OpenDebt, ReplayedWorld,
     UnreadCaseMessage,
 };
+use telar_core::case::{RecordedWork, SeatActs};
+use telar_core::protocol::JsonNumber;
 use telar_core::protocol::{
     CaseId, CasesHash, CasesSpec, CheckId, DataMap, ExactJson, FactId, GuideTemplate,
     render_guide_str,
@@ -91,6 +93,7 @@ pub struct CaseInputs {
     pub seats: BTreeMap<SeatId, SeatRecord>,
     pub visible_cases: Option<BTreeSet<CaseId>>,
     pub viewer_seat: Option<SeatId>,
+    pub cost: Option<CostDoc>,
     pub last_step_at: Option<TimestampMs>,
     pub running_turn_started_at: Option<TimestampMs>,
     pub now: TimestampMs,
@@ -194,7 +197,7 @@ pub fn case_inputs_scoped(
         .collect();
     let trail = world.entries().to_vec();
     let spec = world.spec(case.spec_version()).cloned();
-    let advisory_checks = collect_advisory_checks(world, &entries, case.spec_version());
+    let advisory_checks = collect_advisory_checks(|v| world.spec(v), &entries, case.spec_version());
     let status = default_case_status(world, id, visible);
     Some(CaseInputs {
         case,
@@ -211,6 +214,7 @@ pub fn case_inputs_scoped(
         seats: world.seats().clone(),
         visible_cases: visible.cloned(),
         viewer_seat: scope.and_then(|(_, s)| s.cloned()),
+        cost: None,
         last_step_at: world.case_last_step_at(id),
         running_turn_started_at: None,
         now,
@@ -334,7 +338,6 @@ pub fn case_with_data(inputs: &CaseInputs, mode: DataMode) -> CaseDoc {
         now: inputs.now,
     });
     let state_since = iso(age.since_ms);
-    let protocol = snap.protocol().as_str().to_owned();
     let parent = snap.parent().map(|p| p.as_str().to_owned());
     let data = (mode == DataMode::WithData).then(|| {
         snap.data()
@@ -354,9 +357,11 @@ pub fn case_with_data(inputs: &CaseInputs, mode: DataMode) -> CaseDoc {
         status: inputs.status.clone(),
         waiting_on: waiting(inputs, &state_since),
         next_steps: next_steps(&inputs.next_steps),
-        cost: cost_map(&inputs.trail, &inputs.seats)
-            .remove(snap.id())
-            .unwrap_or_else(empty_cost),
+        cost: inputs.cost.clone().unwrap_or_else(|| {
+            cost_map(&inputs.trail, &inputs.seats)
+                .remove(snap.id())
+                .unwrap_or_else(empty_cost)
+        }),
         links: links(inputs),
         repeated: repeated(&inputs.entries),
         children: children(inputs),
@@ -364,7 +369,7 @@ pub fn case_with_data(inputs: &CaseInputs, mode: DataMode) -> CaseDoc {
         fields,
         sections: inputs.sections.clone(),
         data,
-        protocol,
+        protocol: snap.protocol().as_str().to_owned(),
         parent,
         state_since,
         time,
@@ -394,6 +399,41 @@ fn next_steps(steps: &[NextStep]) -> Vec<NextStepDoc> {
 
 type CostAcc = (usize, usize, usize, f64);
 type SeatActIndex<'a> = BTreeMap<&'a SeatId, Vec<(i64, &'a CaseId)>>;
+
+#[must_use]
+pub fn case_cost_from_index<'a>(
+    cid: &CaseId,
+    known: &BTreeSet<&'a CaseId>,
+    (seat_acts, recorded_work): (&'a SeatActs, &'a [RecordedWork]),
+    seats: &'a BTreeMap<SeatId, SeatRecord>,
+) -> CostDoc {
+    let (mut acts, mut acc) = (SeatActIndex::new(), BTreeMap::new());
+    for (s, l) in seat_acts {
+        let mut v: Vec<_> = l.iter().map(|(at, c)| (at.as_i64(), c)).collect();
+        v.sort_unstable_by_key(|(at, _)| *at);
+        acts.insert(s, v);
+    }
+    let parse = |u: &str| JsonNumber::parse(u).ok().map(|n| n.as_f64());
+    for (sid, [s, e], cs, usd) in recorded_work {
+        let w = Work {
+            id: s.clone(),
+            started_at: s.clone(),
+            ended_at: e.clone(),
+            evidence: None,
+            cases: cs.clone(),
+            outcome: None,
+            profile: None,
+            session: None,
+        };
+        let bind = seats.get(sid).map(SeatRecord::binding);
+        let targets = work_targets((known, &acts), bind, sid, &w);
+        if targets.contains(cid) {
+            record_work_cost(&mut acc, &targets, usd.as_deref().and_then(parse));
+        }
+    }
+    let done = |(t, u, s, usd)| finish_cost(t, u, s, usd);
+    acc.remove(cid).map_or_else(empty_cost, done)
+}
 
 pub(super) fn cost_map(
     trail: &[Entry],
@@ -775,8 +815,9 @@ fn entry_belongs_to_case(entry: &Entry, id: &CaseId, seats: &BTreeMap<SeatId, Se
 
 type AdvisoryCtx<'a> = (&'a BTreeSet<(CasesHash, CheckId)>, Option<&'a CasesSpec>);
 
-fn collect_advisory_checks(
-    world: &ReplayedWorld,
+#[must_use]
+pub fn collect_advisory_checks<'a>(
+    spec_of: impl Fn(&CasesHash) -> Option<&'a CasesSpec>,
     entries: &[Entry],
     current: &CasesHash,
 ) -> BTreeSet<(CasesHash, CheckId)> {
@@ -784,7 +825,7 @@ fn collect_advisory_checks(
     versions.insert(current);
     versions
         .into_iter()
-        .filter_map(|ver| world.spec(ver).map(|spec| (ver, spec)))
+        .filter_map(|ver| spec_of(ver).map(|spec| (ver, spec)))
         .flat_map(|(ver, spec)| {
             spec.checks()
                 .iter()

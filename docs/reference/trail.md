@@ -44,7 +44,7 @@ Stores every engine fact in strict append order.
 | `method` | `TEXT` | `NOT NULL` | How the input reached `telar` |
 | `payload` | `TEXT` | `NOT NULL` | JSON object whose shape depends on `kind` |
 
-Three indexes exist on `facts`: `idx_facts_case_seq (case_id, seq)`, `idx_facts_batch_seq (batch_id, seq)`, and `idx_facts_kind_seq (kind, seq)`.
+Four indexes exist on `facts`: `idx_facts_case_seq (case_id, seq)`, `idx_facts_batch_seq (batch_id, seq)`, `idx_facts_kind_seq (kind, seq)`, and `idx_facts_seat_closed_seat_seq (json_extract(payload, '$.seat_id'), seq) WHERE kind = 'seat-closed'`.
 
 Read-only queries run under `PRAGMA query_only = ON` and read payload fields with `json_extract(payload, '$.field')`.
 

@@ -278,25 +278,30 @@ fn open_engine_with_checkpoint(
     live: Option<&InstallationSpec>,
 ) -> Result<OpenedEngine, String> {
     let trail_path = home.trail_path_str()?;
-    let open_store = || open_trail_store(&trail_path, mode, live);
+    let (mut store, clock, known) = open_trail_store(&trail_path, mode, live)?;
     let evaluators = || Box::new(RunEvaluators::new(default_evaluators(), Rc::clone(plugins)));
     let gate = |hook: Option<&NamespacedName>| mode_send_gate(mode, hook, plugins);
     if let Some(ckpt) = home.read_engine_checkpoint() {
-        let (store, clock, known) = open_store()?;
         let opened = Engine::open_from_checkpoint(
             store,
-            clock,
+            clock.clone(),
             default_validators(),
             (known, &ckpt),
             (evaluators(), gate),
         );
         match opened {
             Ok((engine, _)) => return Ok((engine, Some(ckpt.last_seq()))),
-            Err(EngineError::CheckpointInvalid { .. } | EngineError::Replay(_)) => {}
-            Err(err) => return Err(open_engine_err(&err)),
+            Err(b) => {
+                if !matches!(
+                    b.0,
+                    EngineError::CheckpointInvalid { .. } | EngineError::Replay(_)
+                ) {
+                    return Err(open_engine_err(&b.0));
+                }
+                store = b.1;
+            }
         }
     }
-    let (store, clock, known) = open_store()?;
     let engine = Engine::open_existing_with_specs(
         store,
         clock,
@@ -315,6 +320,8 @@ fn open_trail_store<'a>(
     mode: TrailMode,
     live: Option<&'a InstallationSpec>,
 ) -> Result<TrailStoreParts<'a>, String> {
+    #[cfg(test)]
+    super::case_view_test::note_trail_open();
     let (files, rel) = grant_for_path(trail_path)?;
     let db = match mode {
         TrailMode::Inspect => files.open_existing_sqlite_snapshot(&rel),

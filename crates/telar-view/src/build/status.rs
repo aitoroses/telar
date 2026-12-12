@@ -105,21 +105,22 @@ pub fn format_missing_need_scoped(
     world: Option<&ReplayedWorld>,
     visible: Option<&BTreeSet<CaseId>>,
 ) -> String {
-    let lookup = |id: &CaseId| {
-        if visible.is_some_and(|set| !set.contains(id)) {
-            return None;
-        }
-        world.and_then(|w| w.cases().get(id))
-    };
-    format_missing_need_inner(missing, &lookup, visible)
+    format_missing_need_with(missing, |id| world.and_then(|w| w.cases().get(id)), visible)
 }
 
 #[must_use]
 pub fn format_missing_need_with<'a>(
     missing: &MissingNeed,
     lookup: impl Fn(&CaseId) -> Option<&'a CaseSnapshot>,
+    visible: Option<&BTreeSet<CaseId>>,
 ) -> String {
-    format_missing_need_inner(missing, &lookup, None)
+    let scoped = |id: &CaseId| {
+        if visible.is_some_and(|set| !set.contains(id)) {
+            return None;
+        }
+        lookup(id)
+    };
+    format_missing_need_inner(missing, &scoped, visible)
 }
 
 #[must_use]

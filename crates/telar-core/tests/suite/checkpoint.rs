@@ -2,20 +2,21 @@
 mod tests {
     use core::cell::Cell;
     use serde_json::{Value, json};
+    use std::collections::{BTreeMap, BTreeSet};
     use telar_core::case::{
         CHECKPOINT_FORMAT_VERSION, CaseMove, CaseSnapshot, CheckOutcome, DebtSubject, Engine,
         EngineCheckpoint, EngineError, OpenCaseRequest, RoleAvailability, SendMessageRequest,
     };
     use telar_core::protocol::{
-        CaseId, CasesHash, CheckId, DataMap, InstallationSpec, MessageKindName, NonEmptyString,
-        ProtocolName, RoleName, RulesSpec, StoredInstallationSpec, UpcasterId, ValidatorRegistry,
-        parse_exact_json, sha256_hex,
+        CaseId, CasesHash, CheckId, DataMap, InstallationSpec, JsonNumber, MessageKindName,
+        NonEmptyString, ProtocolName, RoleName, RulesSpec, StoredInstallationSpec, UpcasterId,
+        ValidatorRegistry, parse_exact_json, sha256_hex,
     };
     use telar_core::seat::{SeatId, SeatKey};
     use telar_core::trail::{
-        CaseUpcast, Entry, MemoryTrailStore, Seq, SourceEvent, StoreError, StoredEntry,
-        StoredProvenance, StoredRulesArtifact, StoredSpecArtifact, TrailHeadMeta, TrailStore,
-        WaitTarget, Work,
+        CaseUpcast, Entry, MemoryTrailStore, ReadingsScope, Seq, SourceEvent, StoreError,
+        StoredEntry, StoredProvenance, StoredRulesArtifact, StoredSpecArtifact, TrailHeadMeta,
+        TrailStore, WaitTarget, Work, WorkEvidence,
     };
     use telar_core::world::{ManualClock, NoEvaluators, TimestampMs};
 
@@ -307,13 +308,24 @@ mod tests {
         assert_eq!(a.open_receipts(), b.open_receipts());
         assert_eq!(a.next_deadline(), b.next_deadline());
         assert_eq!(a.extension_observations(), b.extension_observations());
+        assert_eq!(a.last_at(), b.last_at());
+        assert_eq!(a.cost_index(), b.cost_index());
         let src = NonEmptyString::new("src-1").unwrap();
         assert_eq!(a.source_last(&src), b.source_last(&src));
+        let slots = |eng: &Engine<MemoryTrailStore, ManualClock>| {
+            let cp = eng.export_checkpoint().unwrap();
+            serde_json::to_value(cp).unwrap()["body"]["table"]["slot_cases"].clone()
+        };
+        assert_eq!(slots(a), slots(b));
         for cid in a.snapshots().keys() {
             assert_eq!(a.debts(cid), b.debts(cid));
             assert_eq!(a.next_steps(cid), b.next_steps(cid));
             assert_eq!(a.case_progress(cid), b.case_progress(cid));
             assert_eq!(a.active_wait(cid), b.active_wait(cid));
+            assert_eq!(a.case_timing(cid), b.case_timing(cid));
+            assert_eq!(a.case_children(cid), b.case_children(cid));
+            assert_eq!(a.case_seat_answerable(cid), b.case_seat_answerable(cid));
+            assert_eq!(a.case_open_receipts(cid), b.case_open_receipts(cid));
         }
         for sid in a.seats().keys() {
             assert_eq!(a.seat_debts(sid), b.seat_debts(sid));
@@ -580,8 +592,10 @@ mod tests {
             (&[], ckpt),
             (Box::new(NoEvaluators), |_| Ok(None)),
         )
+        .map_err(|b| b.0)
     }
 
+    #[derive(Debug)]
     struct CountingStore {
         inner: MemoryTrailStore,
         read_all_calls: Cell<u64>,
@@ -776,5 +790,272 @@ mod tests {
                 .unwrap()
                 .case_id
         );
+    }
+
+    fn build_v2_timing_work_engine() -> (MemEngine, SeatId, CaseId) {
+        let spec = spec_with_version(SpecMode::V1, "v1");
+        let mut eng = Engine::new(
+            spec,
+            MemoryTrailStore::new(),
+            ManualClock::new(TimestampMs::new(1_000)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
+        )
+        .unwrap();
+        let worker = eng
+            .bind_seat(RoleName::new("worker").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+        let c1 = eng
+            .open_case(
+                &ProtocolName::new("work").unwrap(),
+                obj(&json!({"title": "one", "area": "a"})),
+            )
+            .unwrap()
+            .case_id;
+        eng.clock_mut().set(TimestampMs::new(2_500));
+        pass_gate(&mut eng, "a");
+        submit(
+            &mut eng,
+            &c1,
+            &worker,
+            DebtSubject::State,
+            &json!({"_tag": "Done"}),
+        );
+        eng.clock_mut().set(TimestampMs::new(3_000));
+        let ne = |s: &str| NonEmptyString::new(s).unwrap();
+        let usd = (ne("usd"), JsonNumber::parse("1.25").unwrap());
+        let ev = WorkEvidence {
+            refs: Vec::new(),
+            status: None,
+            readings_scope: Some(ReadingsScope::Work),
+            readings: BTreeMap::from([usd]),
+        };
+        let work = Work {
+            id: ne("w-usd"),
+            started_at: ne("2026-12-11T00:00:00Z"),
+            ended_at: ne("2026-12-11T00:00:05Z"),
+            evidence: Some(ev),
+            cases: vec![c1.clone()],
+            outcome: None,
+            profile: None,
+            session: None,
+        };
+        eng.record_work(&worker, work).unwrap();
+        (eng, worker, c1)
+    }
+
+    #[test]
+    fn checkpoint_v2_preserves_timing_and_cost_index_and_rejects_v1() {
+        assert_eq!(CHECKPOINT_FORMAT_VERSION, 2);
+        let (eng, worker, c1) = build_v2_timing_work_engine();
+        let ckpt = eng.export_checkpoint().unwrap().unwrap();
+        assert_eq!(ckpt.format_version(), 2);
+        let (restored, delta) = open_ckpt(eng.store(), &ckpt).unwrap();
+        assert_eq!(delta, 0);
+        let timing = restored.case_timing(&c1).unwrap();
+        assert_eq!(timing.0, TimestampMs::new(1_000));
+        assert_eq!(timing.1, Some(TimestampMs::new(2_500)));
+        assert_eq!(timing.2, TimestampMs::new(2_500));
+        let (acts, work) = restored.cost_index();
+        assert_eq!(work.len(), 1);
+        assert_eq!(work[0].3.as_deref(), Some("1.25"));
+        assert_ne!(acts.get(&worker).unwrap().len(), 0);
+
+        let mut v1_header = serde_json::to_value(&ckpt).unwrap();
+        v1_header["format_version"] = json!(1);
+        assert_ckpt_invalid(
+            eng.store(),
+            &serde_json::from_value(v1_header).unwrap(),
+            "unsupported checkpoint version 1",
+        );
+
+        let mut legacy_v1 = serde_json::to_value(&ckpt).unwrap();
+        legacy_v1["format_version"] = json!(1);
+        let table = legacy_v1["body"]["table"].as_object_mut().unwrap();
+        table.remove("seat_acts");
+        table.remove("recorded_work");
+        assert!(serde_json::from_value::<EngineCheckpoint>(legacy_v1).is_err());
+    }
+
+    const SLOT_INDEX_SPEC: &str = r#"{
+        "format": "telar.spec/1",
+        "name": "slot-index-proof",
+        "schemas": {"empty": {"kind": "struct", "fields": {}}},
+        "classes": {},
+        "roles": {"worker": {"view": "all"}},
+        "checks": {}, "actions": {}, "messages": {},
+        "root": "plain",
+        "protocols": {
+            "work": {
+                "states": ["queued", "building", "done"],
+                "start": "queued", "final": ["done"], "data": "empty", "children": [],
+                "slots": {"build": ["building"]},
+                "steps": [
+                    {"name": "enter", "from": "queued", "to": "building",
+                     "needs": [{"kind": "slot", "slot": "build"}], "then": []},
+                    {"name": "finish", "from": "building", "to": "done",
+                     "needs": [{"kind": "answer", "roles": ["worker"], "shape": "empty"}], "then": []}
+                ]
+            },
+            "other": {
+                "states": ["queued", "running", "done"],
+                "start": "queued", "final": ["done"], "data": "empty", "children": [],
+                "slots": {"other": ["running"]},
+                "steps": [
+                    {"name": "enter", "from": "queued", "to": "running",
+                     "needs": [{"kind": "slot", "slot": "other"}], "then": []},
+                    {"name": "finish", "from": "running", "to": "done",
+                     "needs": [{"kind": "answer", "roles": ["worker"], "shape": "empty"}], "then": []}
+                ]
+            },
+            "plain": {
+                "states": ["open", "done"], "start": "open", "final": ["done"],
+                "data": "empty", "children": [],
+                "steps": [
+                    {"name": "finish", "from": "open", "to": "done",
+                     "needs": [{"kind": "answer", "roles": ["worker"], "shape": "empty"}], "then": []}
+                ]
+            }
+        },
+        "roster": {"seating": {}, "bindings": {"worker": {"by": "all"}}, "caps": {}, "grants": {}, "slots": {"build": 1, "other": 1}}
+    }"#;
+
+    fn slot_index_spec() -> InstallationSpec {
+        StoredInstallationSpec::from_json_str(SLOT_INDEX_SPEC)
+            .unwrap()
+            .admit()
+            .unwrap()
+    }
+
+    fn seed_slot_world(unrelated_pairs: usize) -> (MemEngine, SeatId, CaseId, CaseId) {
+        let mut eng = Engine::new(
+            slot_index_spec(),
+            MemoryTrailStore::new(),
+            ManualClock::new(TimestampMs::new(1_000)),
+            ValidatorRegistry::new(),
+            (Box::new(NoEvaluators), None),
+        )
+        .unwrap();
+        let worker = eng
+            .bind_seat(RoleName::new("worker").unwrap(), SeatKey::All)
+            .unwrap()
+            .seat_id;
+        let work = ProtocolName::new("work").unwrap();
+        let c1 = eng.open_case(&work, DataMap::new()).unwrap().case_id;
+        let c2 = eng.open_case(&work, DataMap::new()).unwrap().case_id;
+        let other = ProtocolName::new("other").unwrap();
+        let plain = ProtocolName::new("plain").unwrap();
+        for _ in 0..unrelated_pairs {
+            eng.open_case(&other, DataMap::new()).unwrap();
+            eng.open_case(&plain, DataMap::new()).unwrap();
+        }
+        (eng, worker, c1, c2)
+    }
+
+    fn resign_checkpoint_without_slot_occupant(
+        ckpt: &EngineCheckpoint,
+        slot: &str,
+        drop_case: &CaseId,
+    ) -> EngineCheckpoint {
+        let mut val = serde_json::to_value(ckpt).unwrap();
+        let arr = val["body"]["table"]["slot_cases"][slot]
+            .as_array_mut()
+            .unwrap();
+        arr.retain(|v| v.as_str() != Some(drop_case.as_str()));
+        let parsed: EngineCheckpoint = serde_json::from_value(val).unwrap();
+        let raw = serde_json::to_string(&parsed).unwrap();
+        let body_idx = raw.find("\"body\":").unwrap();
+        let body_start = body_idx.saturating_add("\"body\":".len());
+        let body_end = raw.len().saturating_sub(1);
+        let body_json = raw.get(body_start..body_end).unwrap();
+        let digest = sha256_hex(body_json);
+        let patched = raw.replace(parsed.body_digest(), &digest);
+        serde_json::from_str(&patched).unwrap()
+    }
+
+    #[test]
+    fn rejected_checkpoint_returns_same_store_for_single_open_fallback() {
+        let (eng, _, c1) = build_v2_timing_work_engine();
+        let ckpt = eng.export_checkpoint().unwrap().unwrap();
+        for tamper in [true, false] {
+            let mut v = serde_json::to_value(&ckpt).unwrap();
+            if tamper {
+                v["format_version"] = json!(1);
+            } else {
+                v["body_digest"] = json!("0".repeat(64));
+            }
+            let bad: EngineCheckpoint = serde_json::from_value(v).unwrap();
+            let store = CountingStore {
+                inner: eng.store().clone(),
+                read_all_calls: Cell::new(0),
+                read_since_calls: Cell::new(0),
+            };
+            let err = Engine::open_from_checkpoint(
+                store,
+                ManualClock::new(TimestampMs::new(9_000)),
+                ValidatorRegistry::new(),
+                (&[], &bad),
+                (Box::new(NoEvaluators), |_| Ok(None)),
+            )
+            .err()
+            .unwrap();
+            assert!(matches!(err.0, EngineError::CheckpointInvalid { .. }));
+            assert_eq!(err.1.read_all_calls.get(), 0);
+            assert_eq!(err.1.read_since_calls.get(), 0);
+            let recovered = Engine::open_existing_with_specs(
+                err.1,
+                ManualClock::new(TimestampMs::new(9_000)),
+                ValidatorRegistry::new(),
+                &[],
+                (Box::new(NoEvaluators), |_| Ok(None)),
+            )
+            .unwrap();
+            assert_eq!(recovered.store().read_all_calls.get(), 1);
+            assert!(recovered.snapshot(&c1).is_some());
+        }
+    }
+
+    #[test]
+    fn slot_index_tracks_only_slot_members_and_slot_queries_never_scan_unrelated_cases() {
+        let (eng_small, _, s_c1, s_c2) = seed_slot_world(0);
+        let (mut eng, worker, c1, c2) = seed_slot_world(50);
+        let slot_ids = |e: &MemEngine, slot: &str| -> Vec<String> {
+            let cp = e.export_checkpoint().unwrap().unwrap();
+            serde_json::to_value(cp).unwrap()["body"]["table"]["slot_cases"][slot]
+                .as_array()
+                .map_or_default(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+        };
+        assert_eq!(
+            slot_ids(&eng_small, "build"),
+            vec![s_c1.as_str().to_owned(), s_c2.as_str().to_owned()]
+        );
+        assert_eq!(
+            slot_ids(&eng, "build"),
+            vec![c1.as_str().to_owned(), c2.as_str().to_owned()]
+        );
+        assert_eq!(eng.awaited_cases(&c2), BTreeSet::from([c1.clone()]));
+
+        let ckpt = eng.export_checkpoint().unwrap().unwrap();
+        let mutated = resign_checkpoint_without_slot_occupant(&ckpt, "build", &c1);
+        let (eng_mut, delta) = open_ckpt(eng.store(), &mutated).unwrap();
+        assert_eq!(delta, 0);
+        assert_eq!(eng_mut.snapshot(&c1).unwrap().state().as_str(), "building");
+        assert!(eng_mut.awaited_cases(&c2).is_empty());
+
+        submit(&mut eng, &c1, &worker, DebtSubject::State, &json!({}));
+        assert_eq!(eng.snapshot(&c1).unwrap().state().as_str(), "done");
+        assert_eq!(eng.snapshot(&c2).unwrap().state().as_str(), "building");
+        assert_eq!(slot_ids(&eng, "build"), vec![c2.as_str().to_owned()]);
+        let (eng_delta, delta2) = open_ckpt(eng.store(), &ckpt).unwrap();
+        assert!(delta2 > 0);
+        assert_eq!(slot_ids(&eng_delta, "build"), vec![c2.as_str().to_owned()]);
+
+        submit(&mut eng, &c2, &worker, DebtSubject::State, &json!({}));
+        assert_eq!(slot_ids(&eng, "build"), Vec::<String>::new());
     }
 }

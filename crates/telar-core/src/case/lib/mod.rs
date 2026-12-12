@@ -17,6 +17,8 @@ mod engine_stager;
 mod inbox;
 mod moves;
 mod needs;
+#[cfg(test)]
+mod needs_test;
 mod next_steps;
 mod optional_steps;
 mod progress;
@@ -587,6 +589,10 @@ pub(super) enum LateAdvisory {
     Observed,
 }
 
+pub type CaseTiming = (TimestampMs, Option<TimestampMs>, TimestampMs);
+pub type SeatActs = BTreeMap<SeatId, Vec<(TimestampMs, CaseId)>>;
+pub type RecordedWork = (SeatId, [NonEmptyString; 2], Vec<CaseId>, Option<String>);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct CaseRecord {
     pub snapshot: CaseSnapshot,
@@ -610,6 +616,9 @@ pub(super) struct CaseRecord {
     pub state_entered_order: u64,
     pub state_entered_at: TimestampMs,
     pub state_since: TimestampMs,
+    pub opened_at: TimestampMs,
+    pub ended_at: Option<TimestampMs>,
+    pub last_activity_at: TimestampMs,
     pub slot_visits: BTreeMap<SlotName, u64>,
 }
 
@@ -673,6 +682,9 @@ impl CaseRecord {
             state_entered_order: 0,
             state_entered_at: TimestampMs::new(0),
             state_since: TimestampMs::new(0),
+            opened_at: TimestampMs::new(0),
+            ended_at: None,
+            last_activity_at: TimestampMs::new(0),
             slot_visits: BTreeMap::new(),
         }
     }
@@ -740,8 +752,11 @@ pub(super) struct CaseTable {
     pub open_acks: BTreeSet<CaseId>,
     pub sources: BTreeMap<NonEmptyString, SourceRecord>,
     pub slot_limits: BTreeMap<SlotName, SlotLimit>,
+    pub slot_cases: BTreeMap<SlotName, BTreeSet<CaseId>>,
     pub state_seq: u64,
     pub adopted_spec: Option<CasesHash>,
+    pub seat_acts: SeatActs,
+    pub recorded_work: Vec<RecordedWork>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -7,8 +7,8 @@ pub use self::local::{StoredNoticeReply, StuckNoticeReplyStore};
 pub use self::state::{
     HostPassRecord, HostPassRow, HostPassStore, QueryCacheEntry, QueryCacheStore,
 };
-pub use self::view::ViewFilter;
 use self::view::copy_view;
+pub use self::view::{ViewFilter, select_in_view};
 
 use core::fmt;
 use core::str;
@@ -109,6 +109,7 @@ CREATE INDEX IF NOT EXISTS idx_facts_case_seq  ON facts(case_id, seq);
 CREATE INDEX IF NOT EXISTS idx_facts_batch_seq ON facts(batch_id, seq);
 CREATE INDEX IF NOT EXISTS idx_facts_kind_seq  ON facts(kind, seq);
 ";
+const SEAT_CLOSED_IDX_DDL: &str = "CREATE INDEX IF NOT EXISTS idx_facts_seat_closed_seat_seq ON facts(json_extract(payload, '$.seat_id'), seq) WHERE kind = 'seat-closed';";
 
 const RULES_DDL: &str = r"
 CREATE TABLE IF NOT EXISTS rules_artifacts (
@@ -174,6 +175,17 @@ impl SqliteTrailStore {
             .query_rows(SELECT_CASE_SQL, &[&case.as_str()], map_raw_entry_row)
             .map_err(|err| map_files_err(&err))?;
         decode_raw_rows(raw_rows)
+    }
+
+    pub fn read_seat_closed_for_seats(&self, s: &[String]) -> Result<Vec<StoredEntry>, StoreError> {
+        let q = "SELECT seq, batch_id, id, at_ms, spec_version, case_id, source, ref, method, kind, payload FROM facts WHERE kind = 'seat-closed' AND json_extract(payload, '$.seat_id') = ?1 ORDER BY seq ASC";
+        let mut out = Vec::new();
+        for id in s {
+            let r = self.db.query_rows(q, &[&id.as_str()], map_raw_entry_row);
+            out.extend(decode_raw_rows(r.map_err(|e| map_files_err(&e))?)?);
+        }
+        out.sort_by_key(|e| e.seq);
+        Ok(out)
     }
 
     pub fn has_spec_artifacts(&self) -> Result<bool, StoreError> {
@@ -257,6 +269,8 @@ impl SqliteTrailStore {
     pub fn open_granted(db: GrantedSqlite) -> Result<Self, StoreError> {
         db.execute_batch(INIT_DDL)
             .map_err(|err| map_files_err(&err))?;
+        db.execute_batch(SEAT_CLOSED_IDX_DDL)
+            .map_err(|e| map_files_err(&e))?;
         db.execute_batch(RULES_DDL)
             .map_err(|err| map_files_err(&err))?;
         Ok(Self { db })
@@ -265,7 +279,7 @@ impl SqliteTrailStore {
     pub fn open_existing_granted(db: GrantedSqlite) -> Result<Self, StoreError> {
         let tables = db
             .query_rows(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('spec_artifacts', 'facts')",
+                "SELECT name FROM sqlite_master WHERE (type = 'table' AND name IN ('spec_artifacts', 'facts')) OR (type = 'index' AND name = 'idx_facts_seat_closed_seat_seq')",
                 &[],
                 |row| row.get::<_, String>(0),
             )
@@ -278,6 +292,12 @@ impl SqliteTrailStore {
                     "database does not contain telar trail schema (spec_artifacts, facts)",
                 ),
             });
+        }
+        if !tables.iter().any(|t| t == "idx_facts_seat_closed_seat_seq")
+            && let Err(err) = db.execute_batch(SEAT_CLOSED_IDX_DDL)
+            && !err.to_string().to_ascii_lowercase().contains("readonly")
+        {
+            return Err(map_files_err(&err));
         }
         Ok(Self { db })
     }
@@ -339,7 +359,7 @@ impl SqliteTrailStore {
                     bind_by_name(names, params).map_err(SelectError::Params)
                 },
                 store_err,
-                row_object,
+                |row| row_object(row, None),
             );
             results.push(outcome);
         }
@@ -495,11 +515,17 @@ fn sql_value(key: &str, value: &Value) -> Result<SqlValue, String> {
     }
 }
 
-fn row_object(row: &Row<'_>) -> Result<SelectedRow, RusqliteError> {
+fn row_object(row: &Row<'_>, map: Option<&[Option<&str>]>) -> Result<SelectedRow, RusqliteError> {
     let statement = row.as_ref();
     let mut object = Map::new();
     for index in 0..statement.column_count() {
-        let name = statement.column_name(index)?.to_owned();
+        let raw = match map {
+            Some(c) => c.get(index).copied().flatten(),
+            None => Some(statement.column_name(index)?),
+        };
+        let Some(name) = raw.map(str::to_owned) else {
+            continue;
+        };
         let value = match row.get_ref(index)? {
             ValueRef::Null => Value::Null,
             ValueRef::Integer(int) => Value::from(int),

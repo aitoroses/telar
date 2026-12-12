@@ -25,9 +25,10 @@ use crate::protocol::{
     ExactJson, FactId, NeedSpec, ObserverId, ProtocolName, ProtocolSpec, SlotLimit, SlotName,
     StateName, StepSpec, ValidatorRegistry, cmp_data_map, validate_data_map,
 };
+use crate::seat::SeatId;
 use crate::trail::{
     BatchId, CheckMethod, ChildEndOutcome, Entry, ExtensionObservation, ExtensionPoint, Fact,
-    StepIndex, WaitTarget,
+    MessageOrigin::DirectSeat, StepIndex, WaitTarget,
 };
 use crate::world::TimestampMs;
 use core::cmp::Ordering;
@@ -362,7 +363,22 @@ pub(super) fn apply_entry_to_table(
             cases_hash: spec_hash.as_str().to_owned(),
         })?;
     let target = (entry.fact(), entry.id());
+    let cid = entry.fact().case_id();
+    let old = cid.map(|id| (id, case_slots(artifacts, table.cases.get(id))));
     apply_fact_to_table(artifacts, table, (spec, entry.at(), policy), target, seams)?;
+    if let Some((id, prev)) = old {
+        let next = case_slots(artifacts, table.cases.get(id));
+        let sc = &mut table.slot_cases;
+        for s in prev.difference(&next) {
+            if sc.get_mut(s).is_some_and(|x| x.remove(id) && x.is_empty()) {
+                sc.remove(s);
+            }
+        }
+        for s in next.difference(&prev) {
+            sc.entry(s.clone()).or_default().insert(id.clone());
+        }
+    }
+    record_case_activity(table, entry);
     if let Fact::CaseOpened { case_id, .. } | Fact::StepTaken { case_id, .. } = entry.fact() {
         table.batch_entered.insert(case_id.clone());
     }
@@ -377,6 +393,26 @@ pub(super) fn apply_entry_to_table(
         .batch_touched
         .extend(cases_awaiting_slot(artifacts, table, entry.fact()));
     Ok(())
+}
+
+fn case_slots(a: &BTreeMap<CasesHash, CasesSpec>, r: Option<&CaseRecord>) -> BTreeSet<SlotName> {
+    let mut out = BTreeSet::new();
+    let Some(r) = r else { return out };
+    let open = r.snapshot.phase == CasePhase::Open;
+    let live = open || r.snapshot.phase == CasePhase::FinalPendingEffects;
+    let sp = live.then(|| a.get(&r.snapshot.spec_version)).flatten();
+    if let Some(p) = sp.and_then(|s| s.protocols().get(&r.snapshot.protocol)) {
+        let st = &r.snapshot.state;
+        for (n, ss) in &p.slots {
+            if ss.contains(st) {
+                out.insert(n.clone());
+            }
+        }
+        for t in p.steps.iter().filter(|t| open && &t.from == st) {
+            out.extend(t.slot_needs().into_iter().cloned());
+        }
+    }
+    out
 }
 
 fn touched_cases(table: &CaseTable, fact: &Fact) -> Vec<CaseId> {
@@ -1334,4 +1370,32 @@ pub(super) fn case_awaits_invalid_advisory(
     resolved_step_checks(proto, record)
         .iter()
         .any(|rc| &rc.check == check && cmp_data_map(&rc.args, args) == Ordering::Equal)
+}
+
+fn record_case_activity(t: &mut CaseTable, e: &Entry) {
+    let (at, f) = (e.at(), e.fact());
+    let Some(cid) = f.case_id() else { return };
+    if let Some(r) = t.cases.get_mut(cid) {
+        r.last_activity_at = at;
+        if matches!(f, Fact::CaseClosed { .. } | Fact::CaseCancelled { .. }) {
+            r.ended_at = Some(at);
+        }
+    }
+    let mut push = |s: SeatId| t.seat_acts.entry(s).or_default().push((at, cid.clone()));
+    if let Fact::AnswerRecorded { seat_id: s, .. }
+    | Fact::CaseWaitRecorded { by_seat: s, .. }
+    | Fact::CaseWithdrawn { by_seat: s, .. }
+    | Fact::MessageRecorded {
+        origin: DirectSeat { from_seat: s },
+        ..
+    } = f
+    {
+        push(s.clone());
+    } else if matches!(f, Fact::CaseOpened { .. }) {
+        let p = e.provenance();
+        let has = |r: &str| SeatId::new(r).ok().filter(|s| t.seats.contains_key(s));
+        if let Some(s) = p.reference().and_then(has).or_else(|| has(p.source())) {
+            push(s);
+        }
+    }
 }
