@@ -908,7 +908,9 @@ impl InstallationWorld {
 
     fn call_deadline(&self, point: &str) -> CallDeadline {
         match point {
-            "runner:wake" | "runner:end" => CallDeadline::start(self.wake_timeout),
+            "runner:wake" | "runner:end" | "runtime:start" | "runtime:end" => {
+                CallDeadline::start(self.wake_timeout)
+            }
             "runner:poll" => CallDeadline::start(self.poll_timeout),
             _ => CallDeadline::default_call(),
         }

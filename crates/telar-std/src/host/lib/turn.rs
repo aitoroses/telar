@@ -142,6 +142,7 @@ pub enum StuckReason {
     WakeFailed(String),
     GateBroken { check: String, detail: String },
     RunnerFailed { operation: String, detail: String },
+    TurnExitUnproven { pgid: u32 },
 }
 
 impl StuckReason {
@@ -154,6 +155,9 @@ impl StuckReason {
             Self::RunnerFailed { operation, detail } => {
                 format!("runner failed ({operation}): {detail}")
             }
+            Self::TurnExitUnproven { pgid } => format!(
+                "previous turn exit unproven (pgid {pgid} still present); stop any leftover process before resuming"
+            ),
         }
     }
 }

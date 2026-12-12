@@ -1189,7 +1189,9 @@ fn status_stuck_reason(reason: &StuckReason) -> String {
         StuckReason::RunnerFailed { operation, .. } => {
             format!("runner failed ({operation}): inspect host.log or telar case <id>")
         }
-        StuckReason::EndedIdleWithoutActing | StuckReason::GateBroken { .. } => reason.summary(),
+        StuckReason::EndedIdleWithoutActing
+        | StuckReason::GateBroken { .. }
+        | StuckReason::TurnExitUnproven { .. } => reason.summary(),
     }
 }
 

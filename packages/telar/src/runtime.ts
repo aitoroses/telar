@@ -1,3 +1,4 @@
+import { hostWorldPowers, type WorldPowers } from "./powers.js";
 import { readSeatRef, validateStandard } from "./runner.js";
 import type { RunnerOptionValidation, RunnerSeatRef } from "./runner.js";
 import type { StandardSchema } from "./standard-schema.js";
@@ -47,8 +48,9 @@ export interface RuntimeStartSpec {
   readonly env?: Readonly<Record<string, string>> | undefined;
   readonly cwd?: string | undefined;
   readonly timeoutMs?: number | undefined;
+  readonly promptPrefix?: string | undefined;
 }
-type RtPt = "runtime:start" | "runtime:outcome" | "runtime:transcript-path";
+type RtPt = "runtime:start" | "runtime:outcome" | "runtime:transcript-path" | "runtime:end";
 export type AnyRuntime = Pick<
   RuntimePlugin<RuntimeId, unknown>,
   "id" | "modes" | "admitCfg" | "dispatch"
@@ -60,13 +62,16 @@ export interface RuntimePlugin<
   readonly id: Id;
   readonly modes: readonly [RuntimeMode, ...RuntimeMode[]];
   readonly cfg: StandardSchema<C>;
-  readonly start: (input: {
-    readonly session: SessionRef;
-    readonly profile: Profile<C>;
-    readonly workspace: string;
-    readonly prompt: string;
-    readonly seat: RunnerSeatRef;
-  }) => RuntimeStartSpec;
+  readonly start: (
+    input: {
+      readonly session: SessionRef;
+      readonly profile: Profile<C>;
+      readonly workspace: string;
+      readonly prompt: string;
+      readonly seat: RunnerSeatRef;
+    },
+    powers: WorldPowers,
+  ) => RuntimeStartSpec;
   readonly outcome: (input: {
     readonly profile: Profile<C>;
     readonly session?: SessionRef | undefined;
@@ -83,13 +88,22 @@ export interface RuntimePlugin<
         }
       | undefined;
   }) => TurnOutcome;
+  end?: (
+    input: {
+      readonly profile: Profile<C>;
+      readonly session?: SessionRef | undefined;
+      readonly workspace: string;
+      readonly seat: RunnerSeatRef;
+    },
+    powers: WorldPowers,
+  ) => void;
   readonly transcriptPath?: (
     profile: Profile<C>,
     session: SessionRef,
     workspace: string,
   ) => string | undefined;
   readonly admitCfg: (raw: unknown) => RunnerOptionValidation<C>;
-  readonly dispatch: (point: RtPt, args: unknown) => unknown;
+  readonly dispatch: (point: RtPt, args: unknown, powers?: WorldPowers) => unknown;
 }
 export class RuntimeError extends Error {
   override readonly name = "RuntimeError";
@@ -115,7 +129,8 @@ export function defineRuntime<const Id extends RuntimeId, C>(
     if (res.ok === "async") throw new RuntimeError("INVALID_RUNTIME", `${input.id} cfg async`);
     return res;
   };
-  const dispatch: RuntimePlugin<Id, C>["dispatch"] = (pt, a) => {
+  const dispatch: RuntimePlugin<Id, C>["dispatch"] = (pt, a, powers) => {
+    if (pt === "runtime:end" && input.end === undefined) return {};
     const p = isRec(a) && isRec(a["profile"]) ? a["profile"] : undefined;
     const acc = p ? str(p, "account") : undefined;
     if (!isRec(a) || !p || !acc) throw new RuntimeError("INVALID_INPUT", `${pt} needs profile`);
@@ -127,7 +142,17 @@ export function defineRuntime<const Id extends RuntimeId, C>(
     if (pt === "runtime:start") {
       const prompt = a["prompt"];
       if (!session || typeof prompt !== "string") throw new RuntimeError("INVALID_INPUT", "prompt");
-      return input.start({ session, profile, workspace: ws, prompt, seat: readSeatRef(a["seat"]) });
+      return input.start(
+        { session, profile, workspace: ws, prompt, seat: readSeatRef(a["seat"]) },
+        powers ?? hostWorldPowers(),
+      );
+    }
+    if (pt === "runtime:end") {
+      input.end?.(
+        { profile, session, workspace: ws, seat: readSeatRef(a["seat"]) },
+        powers ?? hostWorldPowers(),
+      );
+      return {};
     }
     if (pt === "runtime:outcome") {
       const text = typeof a["text"] === "string" ? a["text"] : "";

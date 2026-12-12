@@ -1,3 +1,13 @@
+import { execFileSync } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   answer,
@@ -5,6 +15,8 @@ import {
   defineClass,
   defineInstallation,
   defineRuntime,
+  fakeFiles,
+  fakeRead,
   fields,
   installation,
   isValidRuntimeId,
@@ -17,8 +29,10 @@ import {
   type Profile,
   type Seating,
   type StandardSchema,
+  type WorldPowers,
 } from "../src/spec.js";
 import { ACP_RUNTIME_ID, acpRuntime, type AcpRuntimeCfg } from "../src/std.js";
+import { PACKAGE_ROOT, telarBinary, withScratchDir } from "./telar-bin.js";
 
 describe("RuntimePlugin SDK and acpRuntime", () => {
   it("validates runtime ids and cfg schemas", () => {
@@ -462,6 +476,7 @@ describe("RuntimePlugin SDK and acpRuntime", () => {
     expect(inst.declare.fills).toContain("runtime:start");
     expect(inst.declare.fills).toContain("runtime:outcome");
     expect(inst.declare.fills).toContain("runtime:transcript-path");
+    expect(inst.declare.fills).toContain("runtime:end");
 
     const listed = inst.call({ type: "call", id: "1", point: "install:runtimes", args: {} });
     expect(listed).toEqual({ type: "answer", id: "1", value: [ACP_RUNTIME_ID] });
@@ -563,5 +578,494 @@ describe("RuntimePlugin SDK and acpRuntime", () => {
           }),
       }),
     ).toThrow(RuntimeError);
+  });
+
+  it("short-circuits absent end before cfg validation on runtime:end", () => {
+    let validations = 0;
+    const strictSchema: StandardSchema<{ readonly executable: string }> = {
+      "~standard": {
+        version: 1,
+        vendor: "acme",
+        validate(raw) {
+          validations += 1;
+          if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+            return { issues: [{ path: [], message: "expected object" }] };
+          }
+          const exe: unknown = Reflect.get(raw, "executable");
+          if (typeof exe !== "string" || "obsolete" in raw) {
+            return { issues: [{ path: ["obsolete"], message: "obsolete cfg field" }] };
+          }
+          return { value: { executable: exe } };
+        },
+      },
+    };
+    const noEnd = defineRuntime({
+      id: "acme/runtime/no-end/1",
+      modes: ["turn"],
+      cfg: strictSchema,
+      start: ({ profile }) => ({ transport: "acp", executable: profile.cfg.executable }),
+      outcome: () => ({ kind: "failed", reason: "unused" }),
+    });
+    const fakePowers: WorldPowers = {
+      roots: {},
+      files: fakeFiles({}),
+      process: () => ({
+        exitCode: 0,
+        stdout: "",
+        stderr: "",
+        startedAt: "2026-12-12T00:00:00.000Z",
+        endedAt: "2026-12-12T00:00:00.000Z",
+      }),
+      network: () => ({
+        status: 200,
+        headers: {},
+        body: "",
+        startedAt: "2026-12-12T00:00:00.000Z",
+        endedAt: "2026-12-12T00:00:00.000Z",
+      }),
+      read: fakeRead({}),
+    };
+
+    const res = noEnd.dispatch(
+      "runtime:end",
+      {
+        runtime: noEnd.id,
+        profile: { runtime: noEnd.id, account: "acct-old", cfg: { obsolete: true } },
+        workspace: "/ws",
+        seat: { installation: "acme", seat: "s-000001", role: "worker", binding: { kind: "all" } },
+      },
+      fakePowers,
+    );
+    expect(res).toEqual({});
+    expect(validations).toBe(0);
+
+    const endCalls: {
+      readonly account: string;
+      readonly session: string | undefined;
+      readonly workspace: string;
+      readonly seat: string;
+      readonly hasPowers: boolean;
+    }[] = [];
+    const withEnd = defineRuntime({
+      id: "acme/runtime/with-end/1",
+      modes: ["turn"],
+      cfg: strictSchema,
+      start: ({ profile }, powers) => ({
+        transport: "acp",
+        executable: profile.cfg.executable,
+        promptPrefix: `roots=${String(Object.keys(powers.roots).length)}`,
+      }),
+      outcome: () => ({ kind: "failed", reason: "unused" }),
+      end: ({ profile, session, workspace, seat }, powers) => {
+        endCalls.push({
+          account: profile.account,
+          session,
+          workspace,
+          seat: seat.seat,
+          hasPowers:
+            typeof powers.process === "function" && typeof powers.files.read === "function",
+        });
+      },
+    });
+
+    const startSpec = withEnd.dispatch(
+      "runtime:start",
+      {
+        runtime: withEnd.id,
+        session: "new",
+        profile: { runtime: withEnd.id, account: "acct-1", cfg: { executable: "agy" } },
+        workspace: "/ws",
+        prompt: "go",
+        seat: { installation: "acme", seat: "s-000001", role: "worker", binding: { kind: "all" } },
+      },
+      fakePowers,
+    );
+    expect(startSpec).toEqual({
+      transport: "acp",
+      executable: "agy",
+      promptPrefix: "roots=0",
+    });
+
+    withEnd.dispatch(
+      "runtime:end",
+      {
+        runtime: withEnd.id,
+        profile: { runtime: withEnd.id, account: "acct-1", cfg: { executable: "agy" } },
+        workspace: "/ws",
+        seat: { installation: "acme", seat: "s-000001", role: "worker", binding: { kind: "all" } },
+      },
+      fakePowers,
+    );
+    expect(endCalls).toEqual([
+      {
+        account: "acct-1",
+        session: undefined,
+        workspace: "/ws",
+        seat: "s-000001",
+        hasPowers: true,
+      },
+    ]);
+  });
+
+  it("tears down failover profiles on runtime:end using each profile's own SessionRef", () => {
+    const bin = telarBinary();
+    withScratchDir("telar-ts-failover-end-", (dir) => {
+      const teamDir = join(dir, "team");
+      mkdirSync(join(teamDir, "node_modules"), { recursive: true });
+      symlinkSync(PACKAGE_ROOT, join(teamDir, "node_modules", "telar"));
+      const env = {
+        ...process.env,
+        XDG_CONFIG_HOME: join(dir, "xdg-cfg"),
+        XDG_DATA_HOME: join(dir, "xdg-data"),
+        XDG_STATE_HOME: join(dir, "xdg-state"),
+      };
+      const fakeAcp = join(dir, "fake-acp.mjs");
+      writeFileSync(
+        fakeAcp,
+        `#!/usr/bin/env node
+import { execFileSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const mode = process.argv[2];
+const ansFile = process.argv[3];
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+for await (const raw of createInterface({ input: process.stdin })) {
+  if (!raw.trim()) continue;
+  const msg = JSON.parse(raw);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  } else if (msg.method === "session/new") {
+    if (mode === "fail-before-session") {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: 429, message: "rate_limited", data: { retryAfter: "2099-01-01T00:00:00Z" } } });
+      continue;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: mode === "limited" ? "sess-p1" : "sess-p2", models: { currentModelId: "m1" } } });
+  } else if (msg.method === "session/prompt") {
+    if (mode === "limited") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "rate_limited", retryAfter: "2099-01-01T00:00:00Z", reason: "quota" } });
+      continue;
+    }
+    writeFileSync(ansFile, "{}", "utf8");
+    execFileSync(process.env.TELAR_BIN, ["answer", "c-000001", ansFile], { stdio: "pipe" });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { inputTokens: 1000, outputTokens: 200 } } });
+  }
+}
+`,
+        "utf8",
+      );
+      chmodSync(fakeAcp, 0o755);
+      writeFileSync(
+        join(teamDir, "installation.ts"),
+        `import { answer, contract, defineClass, defineInstallation, defineRuntime, fields, installation, protocol, role, step, t, type StandardSchema } from "telar/spec";
+import { acpRuntime, type AcpRuntimeCfg } from "telar/std";
+const worker = role("worker", { view: "all" });
+const ops = defineClass("ops", { authorized: [worker] });
+const empty = contract("empty", {});
+const task = protocol("task", { data: fields({ title: t.string({ nonEmpty: true }) }), states: ["open", "done"], start: "open", final: ["done"], steps: [step("done", { from: "open", to: "done", needs: [answer(worker, empty)] })] });
+const schema: StandardSchema<AcpRuntimeCfg> = acpRuntime.cfg;
+const tracked = defineRuntime({
+  id: "acme/runtime/tracked/1",
+  modes: ["turn"],
+  cfg: schema,
+  start: (input, powers) => acpRuntime.start({ ...input, profile: { runtime: acpRuntime.id, account: input.profile.account, cfg: input.profile.cfg } }, powers),
+  outcome: (input) => acpRuntime.outcome({ ...input, profile: { runtime: acpRuntime.id, account: input.profile.account, cfg: input.profile.cfg } }),
+  end({ profile, session, seat }, powers) {
+    const prev = powers.files.read("logs", "end.jsonl") ?? "";
+    powers.files.write("logs", "end.jsonl", prev + JSON.stringify({ account: profile.account, session: session ?? null, seat: seat.seat }) + "\\n");
+  },
+});
+export const acme = defineInstallation({
+  name: "acme",
+  capabilities: ["files"],
+  runtimes: [tracked],
+  spec: () => installation({ name: "acme", roles: [worker], classes: [ops], protocols: [task], root: task, roster: { seating: {}, caps: {}, bindings: { worker: { by: "case" } }, grants: { acme: { roots: [{ root: "logs" }], files: [{ root: "logs", mode: "read-write" }] } } } }),
+});
+export const { declare, call } = acme;
+`,
+        "utf8",
+      );
+      execFileSync(bin, ["init", "./installation.ts"], { cwd: teamDir, env, stdio: "pipe" });
+      const ansFile = join(dir, "ans.json");
+      writeFileSync(
+        join(teamDir, "telar.config.ts"),
+        `import { acme } from "./installation.ts";
+export default acme.config({
+  name: "acme",
+  initialCases: [{ kind: "open", protocol: "task", data: { title: "Failover teardown" } }],
+  seating: {
+    roles: {
+      worker: {
+        mode: "turn",
+        profiles: [
+          { runtime: "acme/runtime/tracked/1", account: "acct-unopened", cfg: { executable: ${JSON.stringify(process.execPath)}, args: [${JSON.stringify(fakeAcp)}, "fail-before-session", ${JSON.stringify(ansFile)}] } },
+          { runtime: "acme/runtime/tracked/1", account: "acct-p1", cfg: { executable: ${JSON.stringify(process.execPath)}, args: [${JSON.stringify(fakeAcp)}, "limited", ${JSON.stringify(ansFile)}] } },
+          { runtime: "acme/runtime/tracked/1", account: "acct-p2", cfg: { executable: ${JSON.stringify(process.execPath)}, args: [${JSON.stringify(fakeAcp)}, "done", ${JSON.stringify(ansFile)}], pricing: { m1: { input: 2, output: 10 } } } },
+        ],
+      },
+    },
+  },
+} as never);
+`,
+        "utf8",
+      );
+      execFileSync(bin, ["check"], { cwd: teamDir, env, stdio: "pipe" });
+      execFileSync(bin, ["host", "--once"], { cwd: teamDir, env, stdio: "pipe" });
+
+      const endLog = join(env.XDG_STATE_HOME, "telar", "acme", "roots", "logs", "end.jsonl");
+      const rows: readonly unknown[] = readFileSync(endLog, "utf8")
+        .trim()
+        .split("\n")
+        .map((line): unknown => JSON.parse(line));
+      expect(rows).toEqual(
+        expect.arrayContaining([
+          { account: "acct-unopened", session: null, seat: "s-000001" },
+          { account: "acct-p1", session: "sess-p1", seat: "s-000001" },
+          { account: "acct-p2", session: "sess-p2", seat: "s-000001" },
+        ]),
+      );
+      expect(rows).toHaveLength(3);
+      expect(existsSync(join(env.XDG_STATE_HOME, "telar", "acme", "seat-roots", "s-000001"))).toBe(
+        false,
+      );
+    });
+  });
+
+  it("runs a worktree-backed builder role across multiple ACP turns with cost recorded in the trail", () => {
+    const bin = telarBinary();
+    withScratchDir("telar-ts-builder-acp-", (dir) => {
+      const originBare = join(dir, "origin.git");
+      const seedDir = join(dir, "seed");
+      const teamDir = join(dir, "team");
+      mkdirSync(seedDir, { recursive: true });
+      mkdirSync(join(teamDir, "node_modules"), { recursive: true });
+      symlinkSync(PACKAGE_ROOT, join(teamDir, "node_modules", "telar"));
+      const gitEnv = {
+        ...process.env,
+        GIT_AUTHOR_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "Test",
+        GIT_COMMITTER_EMAIL: "test@example.com",
+      };
+      execFileSync("git", ["init", "--bare", "--initial-branch=main", originBare], {
+        env: gitEnv,
+        stdio: "pipe",
+      });
+      execFileSync("git", ["init", "--initial-branch=main", seedDir], {
+        env: gitEnv,
+        stdio: "pipe",
+      });
+      writeFileSync(join(seedDir, "README.md"), "hello\n", "utf8");
+      execFileSync("git", ["add", "README.md"], { cwd: seedDir, env: gitEnv, stdio: "pipe" });
+      execFileSync("git", ["commit", "-m", "initial"], {
+        cwd: seedDir,
+        env: gitEnv,
+        stdio: "pipe",
+      });
+      execFileSync("git", ["remote", "add", "origin", originBare], {
+        cwd: seedDir,
+        env: gitEnv,
+        stdio: "pipe",
+      });
+      execFileSync("git", ["push", "-u", "origin", "main"], {
+        cwd: seedDir,
+        env: gitEnv,
+        stdio: "pipe",
+      });
+
+      const env = {
+        ...gitEnv,
+        XDG_CONFIG_HOME: join(dir, "xdg-cfg"),
+        XDG_DATA_HOME: join(dir, "xdg-data"),
+        XDG_STATE_HOME: join(dir, "xdg-state"),
+      };
+      const fakeBuilderAcp = join(dir, "fake-builder-acp.mjs");
+      const turnLog = join(dir, "builder-turns.jsonl");
+      const counterFile = join(dir, "turn-counter.txt");
+      const ansFile = join(dir, "builder-answer.json");
+      writeFileSync(
+        fakeBuilderAcp,
+        `#!/usr/bin/env node
+import { execFileSync } from "node:child_process";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+const [logFile, countFile, answerFile] = process.argv.slice(2);
+const turn = existsSync(countFile) ? Number(readFileSync(countFile, "utf8").trim() || "0") : 0;
+writeFileSync(countFile, String(turn + 1), "utf8");
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+for await (const raw of createInterface({ input: process.stdin })) {
+  if (!raw.trim()) continue;
+  const msg = JSON.parse(raw);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-builder-1", models: { currentModelId: "model-b" } } });
+  } else if (msg.method === "session/load") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: msg.params.sessionId, models: { currentModelId: "model-b" } } });
+  } else if (msg.method === "session/prompt") {
+    const text = msg.params.prompt[0].text;
+    const prevExisted = existsSync(join(process.cwd(), "step1.txt"));
+    if (turn === 0) {
+      writeFileSync(join(process.cwd(), "step1.txt"), "built-step-1\\n", "utf8");
+      writeFileSync(answerFile, JSON.stringify({ note: "step1" }), "utf8");
+    } else {
+      writeFileSync(join(process.cwd(), "step2.txt"), "built-step-2\\n", "utf8");
+      writeFileSync(answerFile, JSON.stringify({ note: "step2" }), "utf8");
+    }
+    execFileSync(process.env.TELAR_BIN, ["answer", "c-000001", answerFile], { stdio: "pipe" });
+    appendFileSync(logFile, JSON.stringify({ turn, cwd: process.cwd(), prevExisted, hasPrefix: text.startsWith("Work directly in this seat worktree.\\n\\n"), method: turn === 0 ? "new" : "load" }) + "\\n");
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { inputTokens: 1000, outputTokens: 500 } } });
+  }
+}
+`,
+        "utf8",
+      );
+      chmodSync(fakeBuilderAcp, 0o755);
+
+      writeFileSync(
+        join(teamDir, "installation.ts"),
+        `import { answer, contract, defineClass, defineInstallation, defineRuntime, fields, installation, protocol, role, step, t, type StandardSchema } from "telar/spec";
+import { acpRuntime, gitWorkspace, GIT_WORKSPACE_GRANT, type AcpRuntimeCfg } from "telar/std";
+const builder = role("builder", { view: "all" });
+const ops = defineClass("ops", { authorized: [builder] });
+const note = contract("note", { note: t.string({ nonEmpty: true }) });
+const build = protocol("build", {
+  data: fields({ title: t.string({ nonEmpty: true }) }),
+  states: ["open", "mid", "done"],
+  start: "open",
+  final: ["done"],
+  steps: [
+    step("phase1", { from: "open", to: "mid", needs: [answer(builder, note)] }),
+    step("phase2", { from: "mid", to: "done", needs: [answer(builder, note)] }),
+  ],
+});
+type WtCfg = AcpRuntimeCfg & { readonly repoUrl: string };
+const wtSchema: StandardSchema<WtCfg> = {
+  "~standard": {
+    version: 1,
+    vendor: "acme",
+    validate: (raw) => ({ value: raw as WtCfg }),
+  },
+};
+const worktreeRuntime = defineRuntime({
+  id: "acme/runtime/worktree/1",
+  modes: ["turn"],
+  cfg: wtSchema,
+  start(input, powers) {
+    const ws = gitWorkspace(powers, { repos: powers.roots["repos"] ?? "", workspaces: powers.roots["workspaces"] ?? "" });
+    const prepared = ws.prepare({ seat: input.seat.seat, branch: \`seat/\${input.seat.seat}\`, repos: [{ id: "app", url: input.profile.cfg.repoUrl, base: "main" }] });
+    return {
+      transport: "acp",
+      executable: input.profile.cfg.executable,
+      args: input.profile.cfg.args,
+      cwd: prepared.repos[0]?.dir,
+      promptPrefix: "Work directly in this seat worktree.",
+    };
+  },
+  outcome: (input) => acpRuntime.outcome({ ...input, profile: { runtime: acpRuntime.id, account: input.profile.account, cfg: input.profile.cfg } }),
+  end(input, powers) {
+    const ws = gitWorkspace(powers, { repos: powers.roots["repos"] ?? "", workspaces: powers.roots["workspaces"] ?? "" });
+    ws.remove({ seat: input.seat.seat, repos: ["app"] });
+  },
+});
+export const acme = defineInstallation({
+  name: "acme",
+  capabilities: ["process", "files"],
+  runtimes: [worktreeRuntime],
+  spec: () => installation({
+    name: "acme",
+    roles: [builder],
+    classes: [ops],
+    protocols: [build],
+    root: build,
+    roster: {
+      seating: {},
+      caps: {},
+      bindings: { builder: { by: "case" } },
+      grants: {
+        acme: {
+          process: [...GIT_WORKSPACE_GRANT],
+          roots: [
+            { root: "repos" },
+            { root: "workspaces" },
+          ],
+          files: [
+            { root: "workspaces", mode: "read-write" },
+          ],
+        },
+      },
+    },
+  }),
+});
+export const { declare, call } = acme;
+`,
+        "utf8",
+      );
+      execFileSync(bin, ["init", "./installation.ts"], { cwd: teamDir, env, stdio: "pipe" });
+      writeFileSync(
+        join(teamDir, "telar.config.ts"),
+        `import { acme } from "./installation.ts";
+export default acme.config({
+  name: "acme",
+  initialCases: [{ kind: "open", protocol: "build", data: { title: "Multi-turn builder" } }],
+  seating: {
+    roles: {
+      builder: {
+        mode: "turn",
+        profile: {
+          runtime: "acme/runtime/worktree/1",
+          account: "acct-builder",
+          cfg: {
+            executable: ${JSON.stringify(process.execPath)},
+            args: [${JSON.stringify(fakeBuilderAcp)}, ${JSON.stringify(turnLog)}, ${JSON.stringify(counterFile)}, ${JSON.stringify(ansFile)}],
+            repoUrl: ${JSON.stringify(originBare)},
+            pricing: { "model-b": { input: 2, output: 10 } },
+          },
+        },
+      },
+    },
+  },
+} as never);
+`,
+        "utf8",
+      );
+      execFileSync(bin, ["check"], { cwd: teamDir, env, stdio: "pipe" });
+      execFileSync(bin, ["host", "--once"], { cwd: teamDir, env, stdio: "pipe" });
+      execFileSync(bin, ["host", "--once"], { cwd: teamDir, env, stdio: "pipe" });
+
+      const turns: readonly unknown[] = readFileSync(turnLog, "utf8")
+        .trim()
+        .split("\n")
+        .map((line): unknown => JSON.parse(line));
+      expect(turns).toHaveLength(2);
+      expect(turns[0]).toMatchObject({ hasPrefix: true, prevExisted: false });
+      expect(turns[1]).toMatchObject({ hasPrefix: true, prevExisted: true });
+
+      const caseDoc: unknown = JSON.parse(
+        execFileSync(bin, ["case", "c-000001", "--json"], { cwd: teamDir, env, encoding: "utf8" }),
+      );
+      expect(caseDoc).toMatchObject({
+        state: "done",
+        cost: { known: true, turns: 2 },
+      });
+      const costObj: unknown =
+        typeof caseDoc === "object" && caseDoc !== null ? Reflect.get(caseDoc, "cost") : undefined;
+      const usd: unknown =
+        typeof costObj === "object" && costObj !== null ? Reflect.get(costObj, "usd") : undefined;
+      expect(typeof usd === "number" ? usd : Number.NaN).toBeCloseTo(0.014, 9);
+
+      const worktreeDir = join(
+        env.XDG_STATE_HOME,
+        "telar",
+        "acme",
+        "roots",
+        "workspaces",
+        "s-000001",
+      );
+      const seatRootDir = join(env.XDG_STATE_HOME, "telar", "acme", "seat-roots", "s-000001");
+      expect(existsSync(worktreeDir)).toBe(false);
+      expect(existsSync(seatRootDir)).toBe(false);
+      execFileSync(bin, ["replay"], { cwd: teamDir, env, stdio: "pipe" });
+    });
   });
 });

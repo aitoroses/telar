@@ -15,7 +15,7 @@ use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::RunnerRegistry;
 use super::seat_identity::is_manual_seat;
 use core::{mem, slice};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::io::Write;
@@ -31,7 +31,7 @@ use telar_core::protocol::{
 use telar_core::seat::{SeatHolder, SeatId, SeatKey, SeatLabels, SeatRecord};
 use telar_core::trail::{Entry, Fact, MessageOrigin, Seq, TrailStore, WorkOutcome};
 use telar_core::world::{AllowedCommand, Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
-use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower};
+use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower, is_pgid_gone};
 use telar_scenario::explore::stranded_cases;
 use telar_std::host::{
     RelayRefusal, RunnerOp, RunnerReport, RunnerState, SeatAddress, SeatCli, SeatRef,
@@ -860,11 +860,17 @@ fn is_seat_ended_in_trail(engine: &Engine<SqliteTrailStore, ManualClock>, seat: 
         .is_some_and(|rec| rec.as_active().is_none())
 }
 
+fn can_delete_seat_root(home: &InstallationHome, seat: &str) -> bool {
+    read_seat_state(home, seat).is_ok_and(|state| state.active_pgid.is_none_or(is_pgid_gone))
+}
+
 pub(super) fn sweep_ended_seat_roots_for_engine(
     engine: &Engine<SqliteTrailStore, ManualClock>,
     home: &InstallationHome,
 ) -> Result<(), String> {
-    home.sweep_ended_seat_roots(|seat| is_seat_ended_in_trail(engine, seat))
+    home.sweep_ended_seat_roots(|seat| {
+        is_seat_ended_in_trail(engine, seat) && can_delete_seat_root(home, seat)
+    })
 }
 
 pub(super) fn sweep_closed_seat_state(
@@ -874,6 +880,7 @@ pub(super) fn sweep_closed_seat_state(
     let mut first_err = None;
     for seat in home.tracked_seat_state_ids()? {
         if is_seat_ended_in_trail(engine, &seat)
+            && can_delete_seat_root(home, &seat)
             && let Err(err) = home.clean_seat_private_state(&seat)
         {
             first_err.get_or_insert(err);
@@ -1200,6 +1207,121 @@ fn commit_cleanup_report(
     Ok(())
 }
 
+fn resolve_runtime_end_profile(
+    ctx: &CleanupCtx<'_>,
+    trail: &OpenedTrail,
+    (sid, role): (&SeatId, &str),
+    route: &SeatRunnerRoute,
+) -> (String, Value) {
+    let opt_account = route
+        .options
+        .get("account")
+        .and_then(ExactJson::as_str)
+        .filter(|s| !s.is_empty());
+    let opt_cfg = route.options.get("cfg").map(ExactJson::to_value);
+    let matched = ctx
+        .config
+        .seating
+        .effective_profiles(role)
+        .iter()
+        .find(|p| p.runtime == route.runner && opt_account.is_none_or(|a| p.account == a));
+    let holder_account = trail.engine.seats().get(sid).and_then(|rec| {
+        NonEmptyString::new("account")
+            .ok()
+            .and_then(|k| rec.holder().get(&k))
+            .map(|v| v.as_str().to_owned())
+    });
+    let account = opt_account
+        .map(ToOwned::to_owned)
+        .or_else(|| matched.map(|p| p.account.clone()))
+        .or(holder_account)
+        .unwrap_or_default();
+    let cfg =
+        opt_cfg.unwrap_or_else(|| matched.map_or_else(|| json!({}), |p| data_map_to_value(&p.cfg)));
+    (account, cfg)
+}
+
+fn resolve_runtime_end_session(
+    home: &InstallationHome,
+    trail: &OpenedTrail,
+    (sid, runtime, account): (&SeatId, &str, &str),
+    ref_id: &str,
+) -> Result<Option<String>, String> {
+    if account.is_empty() {
+        return Ok(None);
+    }
+    let state = read_seat_state(home, sid.as_str())?;
+    let key = format!("{runtime}@{account}");
+    if let Some(found) = state.profile_sessions.get(&key) {
+        return Ok(Some(found.clone()));
+    }
+    if !state.profile_sessions.is_empty() || ref_id.is_empty() {
+        return Ok(None);
+    }
+    let holder_matches = trail.engine.seats().get(sid).is_some_and(|rec| {
+        let get = |k: &str| {
+            NonEmptyString::new(k)
+                .ok()
+                .and_then(|key| rec.holder().get(&key))
+                .map(NonEmptyString::as_str)
+        };
+        get("runner").is_none()
+            && get("runtime") == Some(runtime)
+            && get("account") == Some(account)
+    });
+    Ok(holder_matches.then(|| ref_id.to_owned()))
+}
+
+fn end_runtime_route(
+    ctx: &CleanupCtx<'_>,
+    trail: &OpenedTrail,
+    (sid, role, binding): (&SeatId, &str, &SeatKey),
+    (route, ref_id): (&SeatRunnerRoute, &str),
+) -> Result<Result<(), String>, String> {
+    let path = format!("seating.roles.{role}.runner");
+    if let Err(e) = ctx
+        .registry
+        .verify_runner_route(&path, &route.runner, &route.options)
+    {
+        return Ok(Err(e));
+    }
+    let (account, cfg) = resolve_runtime_end_profile(ctx, trail, (sid, role), route);
+    let session =
+        resolve_runtime_end_session(ctx.home, trail, (sid, &route.runner, &account), ref_id)?;
+    let seat_root = ctx.home.seat_root_paths(sid.as_str())?;
+    let seat = SeatRef {
+        installation: ctx.config.name.clone(),
+        seat: sid.as_str().to_owned(),
+        role: role.to_owned(),
+        binding: binding.clone(),
+    };
+    let mut args = Map::from_iter([
+        (String::from("runtime"), json!(route.runner)),
+        (
+            String::from("profile"),
+            json!({ "runtime": route.runner, "account": account, "cfg": cfg }),
+        ),
+        (
+            String::from("workspace"),
+            json!(seat_root.work.display().to_string()),
+        ),
+        (String::from("seat"), json!(seat)),
+    ]);
+    if let Some(sref) = session {
+        args.insert(String::from("session"), json!(sref));
+    }
+    ctx.registry.record_spawn();
+    match ctx.registry.call_runtime(
+        &trail.engine,
+        sid.as_str(),
+        "runtime:end",
+        Value::Object(args),
+    ) {
+        Ok(_) => Ok(Ok(())),
+        Err(e) => Ok(Err(e)),
+    }
+}
+
 fn end_one_route(
     ctx: &CleanupCtx<'_>,
     trail: &mut OpenedTrail,
@@ -1207,7 +1329,7 @@ fn end_one_route(
     (route, ref_id): (&SeatRunnerRoute, &str),
 ) -> Result<Result<(), String>, String> {
     if route.runner.contains("/runtime/") {
-        return Ok(Ok(()));
+        return end_runtime_route(ctx, trail, (sid, role, binding), (route, ref_id));
     }
     let path = format!("seating.roles.{role}.runner");
     if let Err(e) = ctx
@@ -1321,6 +1443,90 @@ fn record_end_failure(
     Ok(())
 }
 
+fn unproven_exit_episode(seat: &str, pgid: u32) -> String {
+    format!("unproven-exit:{seat}:{pgid}")
+}
+
+fn clear_unproven_exit_turn(home: &InstallationHome, seat: &str) -> Result<(), String> {
+    if home
+        .read_turn(seat)?
+        .is_some_and(|rec| matches!(rec.reason, Some(StuckReason::TurnExitUnproven { .. })))
+    {
+        home.remove_turn(seat)?;
+        home.clear_stuck_notice(seat)?;
+    }
+    Ok(())
+}
+
+fn reconcile_active_pgid(
+    home: &InstallationHome,
+    seat: &str,
+    state: &mut SeatRunnerState,
+) -> Result<Option<u32>, String> {
+    let Some(pgid) = state.active_pgid else {
+        return Ok(None);
+    };
+    if is_pgid_gone(pgid) {
+        state.active_pgid = None;
+        write_seat_state(home, seat, state)?;
+        clear_unproven_exit_turn(home, seat)?;
+        return Ok(None);
+    }
+    Ok(Some(pgid))
+}
+
+type UnprovenWork<'a> = (Vec<String>, Option<String>, Option<&'a SeatWork>);
+
+fn record_unproven_exit_stuck(
+    home: &InstallationHome,
+    (seat, role, state, pgid): (&str, &str, &SeatRunnerState, u32),
+    (cases, digest, work): UnprovenWork<'_>,
+) -> Result<Option<PendingStuckNotice>, String> {
+    let episode = unproven_exit_episode(seat, pgid);
+    let prev = home.read_turn(seat)?;
+    let already = prev.as_ref().is_some_and(|p| {
+        p.phase == TurnPhase::Stuck && p.notified_episode.as_deref() == Some(episode.as_str())
+    }) || has_delivered_stuck_notice(home, seat, &episode)?;
+    let reason = StuckReason::TurnExitUnproven { pgid };
+    let record = TurnRecord {
+        seat: seat.to_owned(),
+        thread: prev.as_ref().map_or_default(|p| p.thread.clone()),
+        digest: digest.unwrap_or_else(|| prev.as_ref().map_or_default(|p| p.digest.clone())),
+        told_turn: prev.as_ref().map_or_else(
+            || format!("turn:{}", state.completed_turns),
+            |p| p.told_turn.clone(),
+        ),
+        phase: TurnPhase::Stuck,
+        cases: cases.clone(),
+        debt_digests: work.map_or_else(
+            || prev.as_ref().map_or_default(|p| p.debt_digests.clone()),
+            |w| w.debt_digests().unwrap_or_default(),
+        ),
+        standing_only: work.map_or_else(
+            || prev.as_ref().is_some_and(|p| p.standing_only),
+            |w| w.standing_only,
+        ),
+        standing_digests: work.map_or_else(
+            || prev.as_ref().map_or_default(|p| p.standing_digests.clone()),
+            |w| w.standing_digests().unwrap_or_default(),
+        ),
+        reason: Some(reason.clone()),
+        notified_episode: Some(episode.clone()),
+        started_at_ms: None,
+    };
+    home.write_turn(&record)?;
+    Ok((!already).then(|| PendingStuckNotice {
+        storage_key: seat.to_owned(),
+        episode,
+        seat: seat.to_owned(),
+        seat_role: role.to_owned(),
+        cases,
+        reason,
+        last_reply: state.last_reply.clone(),
+        runner_episode: None,
+    }))
+}
+
 fn end_and_settle_one_seat<F>(
     ctx: &mut CleanupCtx<'_>,
     (trail, err): (&mut OpenedTrail, &mut impl Write),
@@ -1338,6 +1544,20 @@ where
     }
     let role = record.role().as_str().to_owned();
     let binding = record.binding().clone();
+    let mut state = read_seat_state(ctx.home, sid.as_str())?;
+    if let Some(pgid) = reconcile_active_pgid(ctx.home, sid.as_str(), &mut state)? {
+        let cases = seat_case_strings(&trail.engine.seat_cases(sid));
+        let notice = record_unproven_exit_stuck(
+            ctx.home,
+            (sid.as_str(), &role, &state, pgid),
+            (cases, None, None),
+        )?;
+        if let Some(item) = notice {
+            report_seat_failure(err, sid.as_str(), &item.reason.summary())?;
+            ctx.pending_notices.push(item);
+        }
+        return Ok(());
+    }
     let cleanup = if let Some((ref_id, cleanup)) = ending_ref(ctx.home, trail, sid)? {
         if !end_live_seat(ctx, (trail, err), (sid, role, binding), (&ref_id, policy))? {
             return Ok(());
@@ -1689,8 +1909,36 @@ fn runtime_idle_snapshot(ctx: &SeatPassCtx<'_>, id: &str, completed_turns: u64) 
     }
 }
 
+fn mark_turn_exit_unproven(
+    ctx: &mut SeatPassCtx<'_>,
+    state: &SeatRunnerState,
+    pgid: u32,
+) -> Result<(), SeatPassError> {
+    let _ = sync_and_refresh_seat(ctx)?;
+    let cases = if ctx.seat.cases.is_empty() {
+        SeatId::new(ctx.seat.id.as_str())
+            .ok()
+            .map_or_else(Vec::new, |sid| {
+                seat_case_strings(&ctx.trail.engine.seat_cases(&sid))
+            })
+    } else {
+        seat_case_strings(&ctx.seat.cases)
+    };
+    let digest = ctx.seat.work.digest().ok();
+    let notice = record_unproven_exit_stuck(
+        ctx.home,
+        (&ctx.seat.id, &ctx.seat.role, state, pgid),
+        (cases, digest, Some(&ctx.seat.work)),
+    )?;
+    ctx.pending_notices.extend(notice);
+    Ok(())
+}
+
 fn pass_runtime_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
     let mut state = read_seat_state(ctx.home, &ctx.seat.id)?;
+    if let Some(pgid) = reconcile_active_pgid(ctx.home, &ctx.seat.id, &mut state)? {
+        return mark_turn_exit_unproven(ctx, &state, pgid);
+    }
     let sref = seat_ref(ctx, &mut state)?;
     let now = ctx.clock.now_utc_ms();
     let (backed_off, has_error) = seat_backoff_status(ctx, now.as_i64())?;
@@ -1842,6 +2090,16 @@ struct RuntimeTurnHooks<'a, 'b> {
 }
 
 impl AcpTurnHooks for RuntimeTurnHooks<'_, '_> {
+    fn on_spawn(&mut self, pgid: u32) -> Result<(), String> {
+        self.state.active_pgid = Some(pgid);
+        write_seat_state(self.ctx.home, &self.ctx.seat.id, self.state)
+    }
+
+    fn on_group_gone(&mut self) -> Result<(), String> {
+        self.state.active_pgid = None;
+        write_seat_state(self.ctx.home, &self.ctx.seat.id, self.state)
+    }
+
     fn on_session(&mut self, sid: &str) -> Result<(), String> {
         self.state
             .profile_sessions
@@ -2006,6 +2264,19 @@ fn served_runtime_turn_cases(
     Ok(served.into_iter().collect())
 }
 
+fn runtime_route(profile: &ProfileConfig) -> SeatRunnerRoute {
+    let mut options = BTreeMap::new();
+    options.insert(
+        String::from("account"),
+        ExactJson::String(profile.account.clone()),
+    );
+    options.insert(String::from("cfg"), ExactJson::Object(profile.cfg.clone()));
+    SeatRunnerRoute {
+        runner: profile.runtime.clone(),
+        options,
+    }
+}
+
 fn execute_one_profile_turn(
     ctx: &mut SeatPassCtx<'_>,
     profile: &ProfileConfig,
@@ -2019,8 +2290,10 @@ fn execute_one_profile_turn(
     let prompt = runtime_turn_prompt(ctx, sref.as_deref(), kind, digest)?;
     let (seat, timeout) = (seat_context(ctx), ctx.config.seating.wake_timeout_ms);
     let (root, caches) = prepare_runtime_seat_dirs(ctx.home, &ctx.seat.id, ctx.config)?;
+    ctx.home
+        .write_seat_runner(&ctx.seat.id, &runtime_route(profile))?;
     let inp = (sref.as_deref(), prompt.as_str(), &root, &caches, timeout);
-    let (pv, req, dl) =
+    let (pv, req, dl, eff_prompt) =
         match prepare_acp_turn((ctx.registry, &ctx.trail.engine), (&seat, profile), inp) {
             Ok(p) => p,
             Err(e) => {
@@ -2028,13 +2301,7 @@ fn execute_one_profile_turn(
             }
         };
     let start_seq = trail_head_seq(&ctx.trail.engine)?;
-    let mut rec = begin_runtime_turn(
-        ctx,
-        profile,
-        state,
-        (sref.as_deref(), digest, tb),
-        (&woken, rec_opt),
-    )?;
+    let mut rec = begin_runtime_turn(ctx, state, (sref.as_deref(), digest, tb), (&woken, rec_opt))?;
     ctx.registry.record_spawn();
     let mut hooks = RuntimeTurnHooks {
         ctx,
@@ -2043,7 +2310,7 @@ fn execute_one_profile_turn(
         profile_key: profile.key(),
         start_seq,
     };
-    let out = run_acp_turn((&pv, &req, dl), (sref.as_deref(), &prompt), &mut hooks)?;
+    let out = run_acp_turn((&pv, &req, dl), (sref.as_deref(), &eff_prompt), &mut hooks)?;
     finish_profile_turn(
         ctx,
         profile,
@@ -2186,7 +2453,6 @@ fn fail_runtime_turn(
 
 fn begin_runtime_turn(
     ctx: &SeatPassCtx<'_>,
-    profile: &ProfileConfig,
     state: &mut SeatRunnerState,
     (sref, digest, tb): (Option<&str>, &str, u64),
     (woken, rec_opt): (&[CaseId], Option<TurnRecord>),
@@ -2203,13 +2469,6 @@ fn begin_runtime_turn(
     state.in_flight_cases = seat_case_strings(woken);
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
     ctx.home.write_turn(&rec)?;
-    ctx.home.write_seat_runner(
-        &ctx.seat.id,
-        &SeatRunnerRoute {
-            runner: profile.runtime.clone(),
-            options: BTreeMap::new(),
-        },
-    )?;
     Ok(rec)
 }
 

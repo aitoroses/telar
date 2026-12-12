@@ -6,6 +6,7 @@ mod tests {
     use telar_core::world::{AllowedCommand, GrantIssuer, PowerKind};
     use telar_powers::process::{
         CallDeadline, CommandRequest, LinePoll, ProcessError, ProcessPower, StdioRequest,
+        is_pgid_gone,
     };
     use telar_scratch::scratch;
 
@@ -283,5 +284,52 @@ mod tests {
         );
         let shutdown = child.close_stdin_and_wait().unwrap();
         assert_eq!(shutdown.exit_code(), 0);
+    }
+
+    #[test]
+    fn live_handle_shutdown_kills_owned_live_group_to_esrch() {
+        let args = sh_args("sleep 60 </dev/null >/dev/null 2>&1 & echo ready; exit 0");
+        let power = process_power(vec![AllowedCommand::new("/bin/sh", args.clone()).unwrap()]);
+        let mut child = power.spawn_stdio("/bin/sh", &args).unwrap();
+        assert_eq!(child.read_line().unwrap().as_deref(), Some("ready"));
+        let pgid = child.pgid().expect("live pgid");
+        assert!(!is_pgid_gone(pgid), "owned group {pgid} should be alive");
+        let shutdown = child.close_stdin_and_wait().unwrap();
+        assert_eq!(shutdown.exit_code(), 0);
+        assert!(shutdown.group_gone(), "live shutdown must confirm ESRCH");
+        assert!(is_pgid_gone(pgid), "owned group {pgid} must reach ESRCH");
+
+        let running = sh_args("sleep 60 </dev/null >/dev/null 2>&1 & echo live; sleep 60");
+        let power2 = process_power(vec![
+            AllowedCommand::new("/bin/sh", running.clone()).unwrap(),
+        ]);
+        let mut live = power2.spawn_stdio("/bin/sh", &running).unwrap();
+        assert_eq!(live.read_line().unwrap().as_deref(), Some("live"));
+        let pgid2 = live.pgid().expect("live pgid 2");
+        assert!(!is_pgid_gone(pgid2));
+        assert!(live.terminate_group());
+        assert!(is_pgid_gone(pgid2));
+    }
+
+    #[test]
+    fn live_handle_shutdown_kills_same_group_child_with_cleared_env() {
+        let args = sh_args(
+            "SLEEP=$(command -v sleep); env -i \"$SLEEP\" 60 </dev/null >/dev/null 2>&1 & echo ready; exit 0",
+        );
+        let power = process_power(vec![AllowedCommand::new("/bin/sh", args.clone()).unwrap()]);
+        let mut child = power.spawn_stdio("/bin/sh", &args).unwrap();
+        assert_eq!(child.read_line().unwrap().as_deref(), Some("ready"));
+        let pgid = child.pgid().expect("live pgid");
+        assert!(
+            !is_pgid_gone(pgid),
+            "cleared-env child should keep group alive"
+        );
+        let shutdown = child.close_stdin_and_wait().unwrap();
+        assert_eq!(shutdown.exit_code(), 0);
+        assert!(shutdown.group_gone(), "live shutdown must confirm ESRCH");
+        assert!(
+            is_pgid_gone(pgid),
+            "cleared-env child group {pgid} must reach ESRCH"
+        );
     }
 }

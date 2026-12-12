@@ -10,7 +10,8 @@ mod tests {
     use std::time::UNIX_EPOCH;
     use telar_cli::cli::{HostSession, PassStats, WatchEnv};
     use telar_core::protocol::{parse_exact_json, validate_json_schema};
-    use telar_core::world::{ManualClock, TimestampMs};
+    use telar_core::world::{AllowedCommand, GrantIssuer, ManualClock, PowerKind, TimestampMs};
+    use telar_powers::process::{GrantedStdioProcess, ProcessPower, is_pgid_gone};
     use telar_scratch::scratch;
     use telar_std::host::{RunnerState, SeatRunnerState};
 
@@ -594,8 +595,8 @@ for raw in sys.stdin:
             .parse()
             .unwrap();
         assert!(
-            !Path::new(&format!("/proc/{pid}")).exists(),
-            "agent pid {pid} still exists after turn end"
+            is_pgid_gone(pid),
+            "agent pgid {pid} still alive after turn end"
         );
         assert_eq!(
             read_seat_state_json(&w, "s-000001")["lastState"],
@@ -1268,10 +1269,7 @@ for raw in sys.stdin:
             .trim()
             .parse()
             .unwrap();
-        assert!(
-            !Path::new(&format!("/proc/{pid}")).exists(),
-            "pid {pid} alive"
-        );
+        assert!(is_pgid_gone(pid), "pgid {pid} alive");
         assert_eq!(
             read_seat_state_json(w, "s-000001")["lastState"],
             json!("idle")
@@ -1502,7 +1500,7 @@ for raw in sys.stdin:
             "const ops = defineClass(\"ops\", { authorized: [reviewer] });\n",
             "const empty = contract(\"empty\", {});\n",
             "const review = protocol(\"review\", { data: fields({ title: t.string({ nonEmpty: true }) }), states: [\"open\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"finish\", { from: \"open\", to: \"done\", needs: [answer(reviewer, empty)] })] });\n",
-            "const ignoreAsked = defineRuntime({ id: \"acme/runtime/ignore-asked/1\", modes: [\"turn\"], cfg: acpRuntime.cfg, start: (input) => acpRuntime.start(input), outcome: (input) => acpRuntime.outcome({ ...input, asked: undefined }) });\n",
+            "const ignoreAsked = defineRuntime({ id: \"acme/runtime/ignore-asked/1\", modes: [\"turn\"], cfg: acpRuntime.cfg, start: (input, powers) => acpRuntime.start(input, powers), outcome: (input) => acpRuntime.outcome({ ...input, asked: undefined }) });\n",
             "export const acme = defineInstallation({ name: \"acme\", runtimes: [ignoreAsked], spec: () => installation({ name: \"acme\", roles: [reviewer], classes: [ops], protocols: [review], root: review, roster: { seating: {}, caps: {}, bindings: { reviewer: { by: \"case\" } } } }) });\n",
             "export const { declare, call } = acme;\n",
         );
@@ -1632,10 +1630,7 @@ for raw in sys.stdin:
             .trim()
             .parse()
             .unwrap();
-        assert!(
-            !Path::new(&format!("/proc/{pid}")).exists(),
-            "agent pid {pid} still exists"
-        );
+        assert!(is_pgid_gone(pid), "agent pgid {pid} still alive");
     }
 
     fn prompt_count(log_path: &Path) -> usize {
@@ -2403,7 +2398,8 @@ for raw in sys.stdin:
         let sr_path = w.xdg[1].join("telar/acme/seat-runners.json");
         let sr: Value = serde_json::from_str(&fs::read_to_string(sr_path).unwrap()).unwrap();
         assert_eq!(sr["s-000003"]["runner"], json!("telar.std/runtime/acp/1"));
-        assert_eq!(sr["s-000003"]["options"], json!({}));
+        assert_eq!(sr["s-000003"]["options"]["account"], json!("acct-mig"));
+        assert!(sr["s-000003"]["options"]["cfg"].is_object());
         assert!(sr.get("s-000002").is_none());
         w.telar().arg("replay").assert().code(0);
     }
@@ -3081,5 +3077,410 @@ for raw in sys.stdin:
         assert_eq!(read_case_state(&w, "c-000001"), json!("closed"));
         assert_eq!(read_case_state(&w, "c-000002"), json!("wait"));
         w.telar().arg("replay").assert().code(0);
+    }
+
+    fn spawn_live_group(script: &str) -> (GrantedStdioProcess, u32) {
+        let args = vec![String::from("-c"), script.to_owned()];
+        let kind = PowerKind::Process {
+            allowed_execs: vec![AllowedCommand::new("/bin/sh", args.clone()).unwrap()],
+        };
+        let grant = GrantIssuer::new(vec![kind.clone()]).issue(kind).unwrap();
+        let power = ProcessPower::from_grant(grant).unwrap();
+        let mut proc_handle = power.spawn_stdio("/bin/sh", &args).unwrap();
+        assert_eq!(proc_handle.read_line().unwrap().as_deref(), Some("ready"));
+        let pgid = proc_handle.pgid().expect("live pgid");
+        assert!(!is_pgid_gone(pgid), "group {pgid} should be alive");
+        (proc_handle, pgid)
+    }
+
+    fn install_owner_and_acp_reviewer(w: &World, steps_kind: Steps, cfg_json: &str) {
+        let steps = match steps_kind {
+            Steps::Two => {
+                r#"states: ["open", "mid", "done"], start: "open", final: ["done"], steps: [step("step1", { from: "open", to: "mid", needs: [answer(reviewer, empty)] }), step("step2", { from: "mid", to: "done", needs: [answer(reviewer, empty)] })]"#
+            }
+            Steps::One => {
+                r#"states: ["open", "done"], start: "open", final: ["done"], steps: [step("finish", { from: "open", to: "done", needs: [answer(reviewer, empty)] })]"#
+            }
+        };
+        let inst = format!(
+            "import {{ answer, contract, defineClass, defineInstallation, fields, installation, protocol, role, step, t }} from \"telar/spec\";\nimport {{ acpRuntime }} from \"telar/std\";\nconst owner = role(\"owner\", {{ view: \"all\" }});\nconst reviewer = role(\"reviewer\", {{ view: \"all\" }});\nconst ops = defineClass(\"ops\", {{ authorized: [owner, reviewer] }});\nconst empty = contract(\"empty\", {{}});\nconst review = protocol(\"review\", {{ data: fields({{ title: t.string({{ nonEmpty: true }}) }}), {steps} }});\nexport const acme = defineInstallation({{ name: \"acme\", runtimes: [acpRuntime], spec: () => installation({{ name: \"acme\", roles: [owner, reviewer], classes: [ops], protocols: [review], root: review, roster: {{ seating: {{}}, caps: {{}}, bindings: {{ owner: {{ by: \"all\" }}, reviewer: {{ by: \"case\" }} }} }} }}) }});\nexport const {{ declare, call }} = acme;\n"
+        );
+        fs::write(w.dir.join("installation.ts"), inst).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let config = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"Review PR\" }} }}], seating: {{ roles: {{ owner: {{ manual: true }}, reviewer: {{ mode: \"turn\", profile: {{ runtime: \"telar.std/runtime/acp/1\", account: \"acct-rev\", cfg: {cfg_json} }} }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+    }
+
+    fn read_status_json(w: &World) -> Value {
+        let out = w.telar().args(["status", "--json"]).output().unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn stuck_notice_count(w: &World) -> usize {
+        w.payloads("message-recorded")
+            .iter()
+            .filter(|m| m["message_kind"] == json!("stuck-notice"))
+            .count()
+    }
+
+    #[derive(Clone, Copy)]
+    enum MarkerMode {
+        Working,
+        KeepState,
+    }
+
+    fn write_active_pgid_marker(w: &World, seat: &str, pgid: u32, mode: MarkerMode) {
+        let state_path = w.xdg[2].join(format!("telar/acme/seats/{seat}.json"));
+        let mut st: SeatRunnerState =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        if matches!(mode, MarkerMode::Working) {
+            st.last_state = RunnerState::Working;
+        }
+        st.active_pgid = Some(pgid);
+        fs::write(&state_path, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+    }
+
+    fn setup_owner_reviewer_turn_one(
+        w: &World,
+        session_id: &str,
+        second_turn: Option<Value>,
+    ) -> PathBuf {
+        let log_path = w.dir.join("acp.jsonl");
+        let mut turns = vec![json!({
+            "sessionId": session_id,
+            "currentModelId": "model-a",
+            "promptChunks": ["turn-1"],
+            "answerCase": "c-000001",
+            "usage": { "inputTokens": 100, "outputTokens": 20 }
+        })];
+        if let Some(t2) = second_turn {
+            turns.push(t2);
+        }
+        let (exe, cfg_path) = write_fake_acp(
+            w,
+            &json!({
+                "log": log_path.display().to_string(),
+                "counterFile": w.dir.join("counter.txt").display().to_string(),
+                "telarBin": telar_bin_str(),
+                "answerFile": w.dir.join("ans.json").display().to_string(),
+                "turns": turns
+            }),
+        );
+        let cfg = json!({ "executable": exe, "args": [cfg_path], "pricing": { "model-a": { "input": 1, "output": 2 } } });
+        install_owner_and_acp_reviewer(w, Steps::Two, &cfg.to_string());
+        w.host_once();
+        log_path
+    }
+
+    #[test]
+    fn post_restart_owned_live_group_is_not_signaled_and_leaves_seat_stuck() {
+        let w = World::new("acp-restart-owned-live-group");
+        let log_path = setup_owner_reviewer_turn_one(
+            &w,
+            "sess-live-1",
+            Some(
+                json!({ "currentModelId": "model-a", "promptChunks": ["turn-2"], "answerCase": "c-000001", "usage": { "inputTokens": 100, "outputTokens": 20 } }),
+            ),
+        );
+        assert!(
+            read_seat_state_json(&w, "s-000001")
+                .get("activePgid")
+                .is_none()
+        );
+        let keep = w.xdg[2].join("telar/acme/seat-roots/s-000001/work/keep.txt");
+        fs::write(&keep, "alive").unwrap();
+        let (mut live, live_pgid) = spawn_live_group("echo ready; sleep 60");
+        write_active_pgid_marker(&w, "s-000001", live_pgid, MarkerMode::Working);
+
+        w.host_once();
+        w.host_once();
+        assert!(
+            !is_pgid_gone(live_pgid),
+            "host must never signal persisted pgid"
+        );
+        assert!(keep.exists(), "seat root must be kept while pgid is alive");
+        assert_eq!(
+            prompt_count(&log_path),
+            1,
+            "must not relaunch while pgid is alive"
+        );
+        assert_eq!(
+            read_seat_state_json(&w, "s-000001")["activePgid"],
+            json!(live_pgid)
+        );
+        assert_eq!(read_turn_json(&w, "s-000001")["phase"], json!("stuck"));
+        assert_eq!(stuck_notice_count(&w), 1);
+        let status = read_status_json(&w);
+        assert_eq!(status["stuck"].as_array().unwrap().len(), 1);
+        assert_eq!(status["running"], json!([]));
+
+        assert!(live.terminate_group());
+        assert!(is_pgid_gone(live_pgid));
+        w.host_once();
+        assert_eq!(prompt_count(&log_path), 2);
+        assert!(!w.xdg[2].join("telar/acme/seat-roots/s-000001").exists());
+        assert!(
+            w.payloads("seat-closed")
+                .iter()
+                .any(|s| s["seat_id"] == json!("s-000001"))
+        );
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn post_restart_stale_marker_naming_unrelated_live_group_is_not_signaled_and_leaves_seat_stuck()
+    {
+        let w = World::new("acp-restart-stale-marker");
+        let log_path = setup_owner_reviewer_turn_one(&w, "sess-stale-1", None);
+        let keep = w.xdg[2].join("telar/acme/seat-roots/s-000001/work/keep.txt");
+        fs::write(&keep, "root-present").unwrap();
+        let (mut unrelated, unrelated_pgid) = spawn_live_group("echo ready; sleep 60");
+        write_active_pgid_marker(&w, "s-000001", unrelated_pgid, MarkerMode::Working);
+
+        w.host_once();
+        w.host_once();
+        assert!(
+            !is_pgid_gone(unrelated_pgid),
+            "unrelated live group {unrelated_pgid} must never be signaled"
+        );
+        assert_eq!(
+            prompt_count(&log_path),
+            1,
+            "must not relaunch on stale marker"
+        );
+        assert!(keep.exists(), "seat root must remain intact");
+        assert_eq!(read_turn_json(&w, "s-000001")["phase"], json!("stuck"));
+        assert_eq!(stuck_notice_count(&w), 1);
+        let status = read_status_json(&w);
+        assert_eq!(status["stuck"].as_array().unwrap().len(), 1);
+        assert_eq!(status["running"], json!([]));
+
+        assert!(unrelated.terminate_group());
+        assert!(is_pgid_gone(unrelated_pgid));
+    }
+
+    #[test]
+    fn post_restart_child_with_cleared_env_keeps_seat_stuck_and_blocks_root_deletion() {
+        let w = World::new("acp-restart-cleared-env");
+        drop(setup_owner_reviewer_turn_one(&w, "sess-env-1", None));
+        let keep = w.xdg[2].join("telar/acme/seat-roots/s-000001/work/marker.txt");
+        fs::write(&keep, "do-not-delete").unwrap();
+        let (mut clean_env, pgid) =
+            spawn_live_group("SLEEP=$(command -v sleep); echo ready; exec env -i \"$SLEEP\" 60");
+        write_active_pgid_marker(&w, "s-000001", pgid, MarkerMode::KeepState);
+
+        let ans_path = w.dir.join("close-step2.json");
+        fs::write(&ans_path, "{}").unwrap();
+        w.telar()
+            .env("TELAR_SEAT", "acme/s-000001")
+            .args(["answer", "c-000001", ans_path.to_str().unwrap()])
+            .assert()
+            .code(0);
+
+        w.host_once();
+        w.host_once();
+        assert!(
+            !is_pgid_gone(pgid),
+            "cleared-env child must not be signaled"
+        );
+        assert!(
+            keep.exists(),
+            "seat root must stay while cleared-env child is alive"
+        );
+        assert_eq!(w.payloads("seat-closed"), Vec::<Value>::new());
+        assert_eq!(read_turn_json(&w, "s-000001")["phase"], json!("stuck"));
+
+        assert!(clean_env.terminate_group());
+        assert!(is_pgid_gone(pgid));
+        w.host_once();
+        assert!(!w.xdg[2].join("telar/acme/seat-roots/s-000001").exists());
+        assert!(
+            w.payloads("seat-closed")
+                .iter()
+                .any(|s| s["seat_id"] == json!("s-000001"))
+        );
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[derive(Clone, Copy)]
+    enum CustomEndMode {
+        WithEnd,
+        AbsentEndAllowLegacy,
+        AbsentEndRejectLegacy,
+    }
+
+    fn write_end_and_prefix_runtime_inst(w: &World, mode: CustomEndMode) {
+        let cfg_check = match mode {
+            CustomEndMode::AbsentEndRejectLegacy => {
+                "if (typeof r.legacyField !== \"undefined\") return { issues: [{ path: [\"legacyField\"], message: \"removed\" }] };"
+            }
+            CustomEndMode::WithEnd | CustomEndMode::AbsentEndAllowLegacy => "",
+        };
+        let end_hook = match mode {
+            CustomEndMode::WithEnd => {
+                "end({ profile, session, workspace, seat }, powers) { const prev = powers.files.read(\"logs\", \"runtime-end.jsonl\") ?? \"\"; powers.files.write(\"logs\", \"runtime-end.jsonl\", prev + JSON.stringify({ account: profile.account, session: session ?? null, workspace, seat: seat.seat }) + \"\\n\"); },"
+            }
+            CustomEndMode::AbsentEndAllowLegacy | CustomEndMode::AbsentEndRejectLegacy => "",
+        };
+        let inst = format!(
+            concat!(
+                "import {{ answer, contract, defineClass, defineInstallation, defineRuntime, fields, installation, protocol, role, step, t, type StandardSchema }} from \"telar/spec\";\n",
+                "import {{ acpRuntime, type AcpRuntimeCfg }} from \"telar/std\";\n",
+                "const reviewer = role(\"reviewer\", {{ view: \"all\" }});\n",
+                "const ops = defineClass(\"ops\", {{ authorized: [reviewer] }});\n",
+                "const empty = contract(\"empty\", {{}});\n",
+                "const review = protocol(\"review\", {{ data: fields({{ title: t.string({{ nonEmpty: true }}) }}), states: [\"open\", \"mid\", \"done\"], start: \"open\", final: [\"done\"], steps: [step(\"s1\", {{ from: \"open\", to: \"mid\", needs: [answer(reviewer, empty)] }}), step(\"s2\", {{ from: \"mid\", to: \"done\", needs: [answer(reviewer, empty)] }})] }});\n",
+                "type Cfg = AcpRuntimeCfg & {{ readonly legacyField?: string | undefined; readonly prefix?: string | undefined }};\n",
+                "const schema: StandardSchema<Cfg> = {{ \"~standard\": {{ version: 1, vendor: \"acme\", validate(raw) {{ const r = (raw ?? {{}}) as Record<string, unknown>; {cfg_check} return {{ value: r as unknown as Cfg }}; }} }} }};\n",
+                "const rt = defineRuntime({{\n",
+                "  id: \"acme/runtime/custom/1\",\n",
+                "  modes: [\"turn\"],\n",
+                "  cfg: schema,\n",
+                "  start({{ profile, workspace, seat }}, powers) {{\n",
+                "    const prev = powers.files.read(\"logs\", \"runtime-start.jsonl\") ?? \"\";\n",
+                "    powers.files.write(\"logs\", \"runtime-start.jsonl\", prev + JSON.stringify({{ account: profile.account, seat: seat.seat, workspace }}) + \"\\n\");\n",
+                "    return {{ transport: \"acp\", executable: profile.cfg.executable, args: profile.cfg.args, cwd: workspace, promptPrefix: profile.cfg.prefix }};\n",
+                "  }},\n",
+                "  outcome: (input) => acpRuntime.outcome({{ ...input, profile: {{ runtime: acpRuntime.id, account: input.profile.account, cfg: input.profile.cfg }} }}),\n",
+                "  {end_hook}\n",
+                "}});\n",
+                "export const acme = defineInstallation({{\n",
+                "  name: \"acme\",\n",
+                "  capabilities: [\"files\"],\n",
+                "  runtimes: [rt],\n",
+                "  spec: () => installation({{ name: \"acme\", roles: [reviewer], classes: [ops], protocols: [review], root: review, roster: {{ seating: {{}}, caps: {{}}, bindings: {{ reviewer: {{ by: \"case\" }} }}, grants: {{ acme: {{ roots: [{{ root: \"logs\" }}], files: [{{ root: \"logs\", mode: \"read-write\" }}] }} }} }} }}),\n",
+                "}});\n",
+                "export const {{ declare, call }} = acme;\n",
+            ),
+            cfg_check = cfg_check,
+            end_hook = end_hook,
+        );
+        fs::write(w.dir.join("installation.ts"), inst).unwrap();
+    }
+
+    fn write_failover_end_profiles(w: &World) -> (PathBuf, Value) {
+        let (log1, log2) = (w.dir.join("p1.jsonl"), w.dir.join("p2.jsonl"));
+        let p1 = write_named_fake_acp(
+            w,
+            "p1",
+            &json!({ "log": log1.display().to_string(), "turns": [{ "sessionId": "sess-a", "stopReason": "rate_limited", "retryAfter": "2099-01-01T00:00:00Z", "reason": "quota" }] }),
+        );
+        let p2 = write_named_fake_acp(
+            w,
+            "p2",
+            &json!({
+                "log": log2.display().to_string(),
+                "counterFile": w.dir.join("p2.cnt").display().to_string(),
+                "telarBin": telar_bin_str(),
+                "answerFile": w.dir.join("ans.json").display().to_string(),
+                "turns": [
+                    { "sessionId": "sess-b", "currentModelId": "model-a", "promptChunks": ["p2-1"], "answerCase": "c-000001", "usage": { "inputTokens": 100, "outputTokens": 50 } },
+                    { "currentModelId": "model-a", "promptChunks": ["p2-2"], "answerCase": "c-000001", "usage": { "inputTokens": 100, "outputTokens": 50 } }
+                ]
+            }),
+        );
+        let profiles = json!([
+            { "runtime": "acme/runtime/custom/1", "account": "acct-a", "cfg": { "executable": p1.0, "args": [p1.1], "prefix": "PREFIX-A" } },
+            { "runtime": "acme/runtime/custom/1", "account": "acct-b", "cfg": { "executable": p2.0, "args": [p2.1], "prefix": "PREFIX-B", "pricing": { "model-a": { "input": 2, "output": 10 } } } }
+        ]);
+        (log2, profiles)
+    }
+
+    #[test]
+    fn acp_runtime_end_resolves_failover_own_session_and_prompt_prefix() {
+        let w = World::new("acp-runtime-end-failover");
+        let (log2, profiles) = write_failover_end_profiles(&w);
+        write_end_and_prefix_runtime_inst(&w, CustomEndMode::WithEnd);
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let config = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"Failover\" }} }}], seating: {{ roles: {{ reviewer: {{ mode: \"turn\", profiles: {profiles} }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+        w.host_once();
+        w.host_once();
+
+        let p2_rpc = read_acp_log(&log2);
+        let prompt_text = p2_rpc
+            .iter()
+            .find(|e| e["method"] == "session/prompt")
+            .unwrap()["params"]["prompt"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            prompt_text.starts_with("PREFIX-B\n\n"),
+            "prompt={prompt_text}"
+        );
+
+        let ended = read_acp_log(&w.xdg[2].join("telar/acme/roots/logs/runtime-end.jsonl"));
+        assert_eq!(ended.len(), 2, "ended={ended:?}");
+        assert!(
+            ended
+                .iter()
+                .any(|e| e["account"] == "acct-a" && e["session"] == "sess-a")
+        );
+        assert!(
+            ended
+                .iter()
+                .any(|e| e["account"] == "acct-b" && e["session"] == "sess-b")
+        );
+        assert!(!w.xdg[2].join("telar/acme/seat-roots/s-000001").exists());
+    }
+
+    #[test]
+    fn acp_runtime_absent_end_settles_obsolete_cfg_after_schema_reload() {
+        let w = World::new("acp-runtime-absent-end-obsolete-cfg");
+        let log_obs = w.dir.join("obs.jsonl");
+        let po = write_named_fake_acp(
+            &w,
+            "obs",
+            &json!({
+                "log": log_obs.display().to_string(),
+                "telarBin": telar_bin_str(),
+                "answerFile": w.dir.join("ans.json").display().to_string(),
+                "turns": [{ "sessionId": "sess-obs", "currentModelId": "model-a", "promptChunks": ["t1"], "answerCase": "c-000001", "usage": { "inputTokens": 100, "outputTokens": 50 } }]
+            }),
+        );
+        write_end_and_prefix_runtime_inst(&w, CustomEndMode::AbsentEndAllowLegacy);
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let cfg_v1 = json!({ "executable": po.0, "args": [po.1], "legacyField": "old-v1" });
+        let config_v1 = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"Obsolete\" }} }}], seating: {{ roles: {{ reviewer: {{ mode: \"turn\", profile: {{ runtime: \"acme/runtime/custom/1\", account: \"acct-obs\", cfg: {cfg_v1} }} }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), config_v1).unwrap();
+        w.host_once();
+
+        write_end_and_prefix_runtime_inst(&w, CustomEndMode::AbsentEndRejectLegacy);
+        let cfg_v2 = json!({ "executable": po.0, "args": [po.1] });
+        let config_v2 = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"Obsolete\" }} }}], seating: {{ roles: {{ reviewer: {{ mode: \"turn\", profile: {{ runtime: \"acme/runtime/custom/1\", account: \"acct-obs\", cfg: {cfg_v2} }} }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), &config_v2).unwrap();
+        w.telar().arg("update").assert().code(0);
+        let ans_path = w.dir.join("ans2.json");
+        fs::write(&ans_path, "{}").unwrap();
+        w.telar()
+            .env("TELAR_SEAT", "acme/s-000001")
+            .args(["answer", "c-000001", ans_path.to_str().unwrap()])
+            .assert()
+            .code(0);
+        w.host_once();
+        assert!(!w.xdg[2].join("telar/acme/seat-roots/s-000001").exists());
+        assert!(
+            w.payloads("seat-closed")
+                .iter()
+                .any(|s| s["seat_id"] == json!("s-000001"))
+        );
     }
 }
