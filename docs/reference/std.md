@@ -219,3 +219,26 @@ Builds a blind-view reading protocol routing one or more [`BlindReaderSpec`](std
 import type { Contract, FieldSchemaMap, NonEmpty, UnionType } from "telar/spec"; import { verdictContract } from "telar/std"; type Eq<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never; export const check: Eq<typeof verdictContract, <const Name extends string, const V extends string>(name: Name, verdicts: NonEmpty<V>, fieldsPerVerdict?: FieldSchemaMap) => Contract<Name, UnionType<Readonly<Record<V, FieldSchemaMap>>>, unknown, V>> = true;
 ```
 Builds a tagged union contract with one variant per verdict in `verdicts`, each sharing `fieldsPerVerdict` (default `{}`); see [Verdict](../learn/06-std-patterns.md#verdict).
+
+## Shared capacity
+
+### `machine`
+```ts
+import { machine, type MachineConfig } from "telar/std";
+const settings = {
+  name: "machine",
+  capacity: {turns: 2},
+  accounts: {"account-a": {provider: "sample", cap: 0.8}},
+  installations: {team: {accounts: ["account-a"]}},
+  policy: {
+    spend: [["account-a"]],
+    quota: {refreshMs: 30000, staleAfterMs: 120000},
+    leases: {heartbeatMs: 10000, expiresAfterMs: 60000}
+  }
+} satisfies MachineConfig;
+export const config = machine.config(settings);
+```
+
+A standard [installation](../learn/01-why-telar.md#installation) for observing shared account capacity. Register provider adapters in the installation entry with `machine.withReaders` and export its `declare` and `call`. The host polls one source per enabled account. Missing readers report unavailable. The owner can run `telar query accounts` to see the latest observations.
+
+`machine.explain` takes the [configuration](std-types.md#machineconfig), the requesting installation, ordered groups of compatible accounts, current UTC milliseconds and observed account state. It filters access before returning reasons. Among eligible accounts in a group it prefers earlier spending tiers, then sooner resets, then input order. Its result is advisory. It grants no lease and starts no process.
