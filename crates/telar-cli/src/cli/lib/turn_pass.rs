@@ -8,10 +8,10 @@ use super::{
     InstallationHome, OpenedTrail, PendingStuckNotice, RunnerRegistry, SeatId, SeatPassCtx,
     SeatPassError, SeatRef, SeatRunnerState, Seq, TrailStore, TurnMeta, TurnPool, TurnRecord,
     Value, Write, collect_runtime_turn, fail_runtime_turn, find_seat_ask_since, finish_seat_pass,
-    flush_pending_stuck_notices, hold_ref_on_trail, host_lease, migrate_legacy_stuck_notices,
-    pass_seat, prepare_runtime_seat_dirs, profile_session_ref, read_seat_state,
-    record_unproven_exit_stuck, render_refusal, report_seat_failure, runtime_route,
-    seat_case_strings, seat_context, seat_runner_id, sync_and_refresh_seat,
+    flush_pending_stuck_notices, host_lease, migrate_legacy_stuck_notices, pass_seat,
+    prepare_runtime_seat_dirs, profile_session_ref, read_seat_state, record_unproven_exit_stuck,
+    render_refusal, report_seat_failure, runtime_route, seat_case_strings, seat_context,
+    seat_runner_id, sync_and_refresh_seat,
 };
 use telar_powers::process::StdioRequest;
 
@@ -25,6 +25,11 @@ pub(super) struct PassEnv<'a> {
 
 type FreshTurn = Option<Result<PreparedTurn, String>>;
 type SeatJob = (ActiveSeatInfo, Option<TurnEnd>);
+type SeatIo<'a, W> = (
+    &'a mut OpenedTrail,
+    &'a mut W,
+    &'a mut Vec<PendingStuckNotice>,
+);
 type SeatTurns<'a> = (&'a [ActiveSeatInfo], &'a mut TurnPool, &'a dyn Fn() -> bool);
 
 pub(super) fn run_one_seat(
@@ -44,7 +49,24 @@ pub(super) fn run_one_seat(
         let field = format!("seating.roles.{}.runner", seat.role);
         return Ok(Some(render_refusal(&env.registry.missing_runner(&field))));
     };
-    let id = seat.id.clone();
+    let job = |ctx: &mut SeatPassCtx<'_>| match collected {
+        Some(TurnEnd::Done(turn)) => collect_runtime_turn(ctx, turn.0, turn.1),
+        Some(TurnEnd::Detached(pgid, _)) => mark_detached(ctx, pgid),
+        Some(TurnEnd::OpenFailed(e)) => Err(SeatPassError::Runner(e)),
+        None => pass_seat(ctx),
+    };
+    let io = (trail, err, pending_notices);
+    with_seat_ctx(env, io, turns, (seat, runner_id), job)
+}
+
+pub(super) fn with_seat_ctx(
+    env: &PassEnv<'_>,
+    (trail, err, pending_notices): SeatIo<'_, impl Write>,
+    turns: &mut TurnPool,
+    (seat, runner_id): (ActiveSeatInfo, &str),
+    job: impl FnOnce(&mut SeatPassCtx<'_>) -> Result<(), SeatPassError>,
+) -> Result<Option<String>, String> {
+    let (config, id) = (env.config, seat.id.clone());
     let options = config.seating.effective_options(&seat.role);
     let mut ctx = SeatPassCtx {
         config,
@@ -63,12 +85,7 @@ pub(super) fn run_one_seat(
         ended_under: false,
         pending_notices: Vec::new(),
     };
-    let passed = match collected {
-        Some(TurnEnd::Done(turn)) => collect_runtime_turn(&mut ctx, turn.0, turn.1),
-        Some(TurnEnd::Detached(pgid, _)) => mark_detached(&mut ctx, pgid),
-        Some(TurnEnd::OpenFailed(e)) => Err(SeatPassError::Runner(e)),
-        None => pass_seat(&mut ctx),
-    };
+    let passed = job(&mut ctx);
     finish_seat_pass(err, &id, &mut ctx, passed, pending_notices)
 }
 
@@ -153,16 +170,11 @@ pub(super) fn mark_turn_exit_unproven(
 }
 
 pub(super) fn adopt_collected_turn(
-    ctx: &mut SeatPassCtx<'_>,
+    ctx: &SeatPassCtx<'_>,
     meta: &TurnMeta,
-    (state, cancelled): (&mut SeatRunnerState, Option<CancelReason>),
+    cancelled: Option<CancelReason>,
     out: &mut AcpRunOut,
 ) -> Result<(), String> {
-    let session = out.2.get("session").and_then(Value::as_str);
-    if let Some(sid) = session.filter(|sid| meta.sref.as_deref() != Some(*sid)) {
-        let sid = sid.to_owned();
-        hold_ref_on_trail(ctx, Some(&sid), state)?;
-    }
     let (store, seat) = (ctx.trail.engine.store(), ctx.seat.id.as_str());
     let ask = find_seat_ask_since(store, seat, meta.start_seq)?;
     let flag = match cancelled {

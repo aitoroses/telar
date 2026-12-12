@@ -1,6 +1,7 @@
 #[cfg(test)]
 pub(super) mod crash_seam {
     use super::super::acp_client::{AcpRunOut, AcpTurnHooks, run_acp_turn};
+    use super::super::home::InstallationHome;
     use core::mem;
     use serde_json::Value;
     use std::fs;
@@ -146,6 +147,43 @@ pub(super) mod crash_seam {
         fn cancel_requested(&self) -> bool {
             self.real.cancel_requested()
         }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(in super::super) enum CompletionStop {
+        BeforeCommit,
+        AfterCommit,
+        AfterState,
+        BeforeRemove,
+    }
+
+    type Stops = Vec<(PathBuf, CompletionStop)>;
+
+    static COMPLETION_STOPS: Mutex<Stops> = Mutex::new(Vec::new());
+
+    pub(in super::super) fn stop_completion(home: &InstallationHome, at: CompletionStop) {
+        COMPLETION_STOPS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((home.state_dir.clone(), at));
+    }
+
+    pub(in super::super) fn completion_stop(
+        home: &InstallationHome,
+        at: CompletionStop,
+    ) -> Result<(), String> {
+        let wanted = (home.state_dir.clone(), at);
+        let mut stops = COMPLETION_STOPS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let before = stops.len();
+        stops.retain(|stop| *stop != wanted);
+        let stopped = stops.len() < before;
+        drop(stops);
+        if stopped {
+            return Err(format!("COMPLETION_STOPPED: the host stopped {at:?}"));
+        }
+        Ok(())
     }
 
     const CRASH_ACP_PY: &str = "#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\n";

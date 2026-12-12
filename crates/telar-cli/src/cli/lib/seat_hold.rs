@@ -1,5 +1,6 @@
 use super::draft::{OpenedTrail, engine_err};
 use super::home::{InstallationHome, state_err};
+use super::host_runner::has_pending_completion;
 use super::seat_state::write_seat_state;
 use super::turn_pool::{CancelReason, TurnPool};
 use core::slice;
@@ -189,7 +190,7 @@ pub(super) fn sweep_seat_holds(
 
 fn launch_unproven(h: &InstallationHome, seat: &str) -> Result<bool, String> {
     let state = h.read_seat_state(seat)?;
-    Ok(state.launch_unresolved || state.active_pgid.is_some())
+    Ok(state.launch_unresolved || state.active_pgid.is_some() || has_pending_completion(h, seat)?)
 }
 
 fn mark_hold_ready(h: &InstallationHome, seat: &str) -> Result<(), String> {

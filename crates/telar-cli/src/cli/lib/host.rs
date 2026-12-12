@@ -14,10 +14,11 @@ use super::home::{
 };
 use super::host_openings::open_initial_cases;
 use super::host_runner::{
-    ActiveSeatInfo, BackoffPolicy, RoutePolicy, build_seat_work, displaced_seat_ids,
-    end_and_settle_seats, observe_check_command, reconcile_gate_stuck_notices, run_seat_turn_pass,
+    ActiveSeatInfo, BackoffPolicy, RoutePolicy, displaced_seat_ids, end_and_settle_seats,
+    observe_check_command, reconcile_gate_stuck_notices, run_seat_turn_pass,
     sweep_closed_seat_state, sweep_ended_seat_roots_for_engine,
 };
+use super::host_runner::{recover_pending_completions, seat_info};
 use super::installation::{CONFIG, LOCK, read_module_in, verify_locked_imports};
 use super::observers::observe_in_installation;
 use super::refusal::{cli_refusal, render_refusal};
@@ -454,6 +455,8 @@ fn execute_opened_pass(
     if !keep_going || !loaded.fingerprint_matches() {
         return Ok(0);
     }
+    let current: &dyn Fn() -> bool = &|| loaded.fingerprint_matches();
+    recover_pending_completions((config, home, clock), (opened, &mut *err), (turns, current))?;
     let (attempted_displaced, displaced_spawns) =
         close_displaced_seats(opened, (config, home, clock), &mut *err, turns)?;
     let Some(seats) = prepare_pass_state(
@@ -466,7 +469,6 @@ fn execute_opened_pass(
     else {
         return Ok(displaced_spawns);
     };
-    let current: &dyn Fn() -> bool = &|| loaded.fingerprint_matches();
     let pass_turns = (seats.as_slice(), &mut *turns, current);
     let turn_spawns = run_seat_turn_pass(config, home, clock, (opened, &mut *err), pass_turns)?;
     turns.park_unbound(&opened.engine, &config.seating)?;
@@ -902,20 +904,7 @@ fn collect_active_seat_info(
         {
             continue;
         }
-        let debts = engine.seat_debts(seat_id);
-        let messages = engine.seat_messages(seat_id);
-        let built = build_seat_work(engine, seat_id.as_str(), &debts, &messages);
-        out.push(ActiveSeatInfo {
-            id: seat_id.as_str().to_owned(),
-            role: record.role().as_str().to_owned(),
-            binding: record.binding().clone(),
-            work: built.work,
-            cases: built.cases,
-            work_cases: built.work_cases,
-            debt_lines: built.debt_lines,
-            unread_lines: built.unread_lines,
-            wake_debts: built.wake_debts,
-        });
+        out.push(seat_info(engine, seat_id, record));
     }
     out
 }

@@ -642,6 +642,32 @@ pub fn decide_turn(
     })
 }
 
+pub fn decide_runtime_turn(
+    prev: Option<&TurnRecord>,
+    work: &SeatWork,
+    cases: Vec<String>,
+    thread: &ThreadSnapshot,
+    now_ms: TimestampMs,
+) -> Result<TurnOutcome, HostStdError> {
+    let read_only = prev.filter(|p| {
+        p.phase == TurnPhase::Woken
+            && thread.status == ThreadStatus::Idle
+            && thread.turn_marker != p.told_turn
+            && !p.standing_only
+            && !p.debt_digests.is_empty()
+            && work.unread.is_empty()
+            && !work.standing_only
+    });
+    let normalized = match read_only {
+        Some(prior) if prior.debt_digests == work.debt_digests()? => Some(TurnRecord {
+            digest: work.digest()?,
+            ..prior.clone()
+        }),
+        Some(_) | None => None,
+    };
+    decide_turn(normalized.as_ref().or(prev), work, cases, thread, now_ms)
+}
+
 #[derive(Default)]
 struct DebtDigests {
     all: Vec<String>,

@@ -1,5 +1,6 @@
 mod lib;
 
+pub use self::lib::decide_runtime_turn;
 pub use self::lib::{
     ARTIFACTS_ROOT, ActionableRoles, ActiveLease, CaseSeatStatus, CaseStatus, FittedTrailSeat,
     GRANTED_ROOTS_DIR, Granted, GrantedBridge, GrantedProcess, GrantedRequest, HeldRef,

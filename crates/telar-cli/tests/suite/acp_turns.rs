@@ -1,16 +1,18 @@
 #[cfg(test)]
 mod tests {
     use crate::acp_runtime::tests::{
-        Steps, assert_pid_gone, install_acp_reviewer, install_owner_and_acp_reviewer, prompt_count,
-        read_acp_log, read_seat_state_json, read_turn_json, run_session_pass, telar_bin_str,
-        world_watch_env, world_xdg_env_json, write_fake_acp,
+        Steps, assert_pid_gone, install_acp_reviewer, install_owner_and_acp_reviewer,
+        install_persistent_lead, make_persistent_profile, prompt_count, read_acp_log,
+        read_case_cost, read_seat_state_json, read_turn_json, run_session_pass, send_worker_note,
+        simulate_crashed_idle_relaunch, stuck_notice_count, telar_bin_str, world_watch_env,
+        world_xdg_env_json, write_fake_acp,
     };
     use crate::acp_stalls::tests::spawn_host;
     use crate::host_runners::tests::World;
     use serde_json::{Value, json};
     use std::fs;
     use std::os::unix::net::{UnixListener, UnixStream};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use telar_cli::cli::HostSession;
     use telar_core::world::{GrantIssuer, ManualClock, PowerKind, TimestampMs};
     use telar_powers::files::{FileWatcher, FilesPower};
@@ -438,5 +440,226 @@ mod tests {
                 .contains("RUNTIME_UNDECLARED")
         );
         session.close(&mut Vec::new()).unwrap();
+    }
+
+    fn usage() -> Value {
+        json!({ "inputTokens": 500, "outputTokens": 100 })
+    }
+
+    fn builder_world(tag: &str, turns: &Value) -> (World, PathBuf) {
+        let w = World::new(tag);
+        let (log_path, _, prof) = make_persistent_profile(&w, "acct-build", turns);
+        let cases =
+            r#"[{ kind: "open", protocol: "work", data: { title: "Case 1", area: "core" } }]"#;
+        install_persistent_lead(&w, r#"{ by: "case" }"#, &prof, cases);
+        (w, log_path)
+    }
+
+    fn host_passes(w: &World, clock: &mut ManualClock, at_ms: &[i64]) -> u64 {
+        let mut session = HostSession::open(world_watch_env(w)).unwrap().join_turns();
+        let spawns = at_ms
+            .iter()
+            .map(|at| run_session_pass(&mut session, clock, *at).0.runner_spawns)
+            .sum();
+        session.close(&mut Vec::new()).unwrap();
+        spawns
+    }
+
+    fn delivered_notices(w: &World) -> usize {
+        let db = rusqlite::Connection::open(w.xdg[1].join("telar/acme/trail.sqlite")).unwrap();
+        let sql = "SELECT count(*) FROM facts d JOIN facts r ON json_extract(d.payload, '$.message') = r.id WHERE d.kind = 'message-delivered' AND r.kind = 'message-recorded' AND json_extract(r.payload, '$.message_kind') = 'stuck-notice'";
+        usize::try_from(db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap()).unwrap()
+    }
+
+    fn assert_idle_stop(w: &World, clock: &mut ManualClock, at_ms: [i64; 4], counts: [usize; 2]) {
+        let [prompts, notices] = counts;
+        assert_eq!(host_passes(w, clock, &at_ms[..2]), 0);
+        simulate_crashed_idle_relaunch(w, "s-000001");
+        assert_eq!(host_passes(w, clock, &at_ms[2..]), 0);
+        assert_eq!(prompt_count(&w.dir.join("acp.jsonl")), prompts);
+        assert_eq!(w.payloads("work-recorded").len(), prompts);
+        let cost = read_case_cost(w, "c-000001");
+        assert_eq!(
+            (&cost["known"], &cost["turns"]),
+            (&json!(true), &json!(prompts))
+        );
+        let usd = cost["usd"].as_f64().unwrap();
+        let priced = f64::from(u32::try_from(prompts).unwrap());
+        assert!(priced.mul_add(-0.002, usd).abs() < 1e-9, "{usd}");
+        assert_eq!(read_turn_json(w, "s-000001")["phase"], json!("stuck"));
+        let out = w.telar().args(["status", "--json"]).output().unwrap();
+        let stuck = serde_json::from_slice::<Value>(&out.stdout).unwrap()["stuck"].to_string();
+        assert!(stuck.contains("c-000001") && stuck.contains("ended idle without acting"));
+        assert_eq!([stuck_notice_count(w), delivered_notices(w)], [notices; 2]);
+    }
+
+    #[test]
+    fn idle_completion_stops_after_one_priced_prompt_across_passes_and_restarts() {
+        let turn = json!({ "sessionId": "sess-build", "currentModelId": "model-a", "promptChunks": ["looked, did nothing"], "usage": usage() });
+        let (w, log) = builder_world("acp-idle-completion", &json!([turn]));
+        let mut clock = ManualClock::new(TimestampMs::new(1_000));
+        assert_eq!(host_passes(&w, &mut clock, &[1_000]), 1);
+        assert_idle_stop(&w, &mut clock, [2_000, 3_000, 4_000, 5_000], [1, 1]);
+        let work = &w.payloads("work-recorded")[0];
+        assert_eq!(work["session"], json!("sess-build"));
+        assert_eq!(work["work_id"], json!("sess-build:turn-1"));
+        assert_eq!(prompt_count(&log), 1);
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    fn held_turn_with_arrival(w: &World, clock: &mut ManualClock, hold: &UnixListener) {
+        let mut session = HostSession::open(world_watch_env(w)).unwrap();
+        let spawned = run_session_pass(&mut session, clock, 10_000)
+            .0
+            .runner_spawns;
+        assert_eq!(spawned, 1);
+        let (prompted, _) = hold.accept().unwrap();
+        send_worker_note(w, "c-000001", "arrived mid-turn");
+        release(prompted);
+        let mut session = session.join_turns();
+        assert_eq!(
+            run_session_pass(&mut session, clock, 10_500)
+                .0
+                .runner_spawns,
+            0
+        );
+        session.close(&mut Vec::new()).unwrap();
+    }
+
+    fn set_account(w: &World, from: &str, to: &str) {
+        let path = w.dir.join("telar.config.ts");
+        let cfg = fs::read_to_string(&path).unwrap();
+        fs::write(&path, cfg.replace(from, to)).unwrap();
+        w.telar().arg("check").assert().code(0);
+    }
+
+    #[test]
+    fn idle_wake_once_on_new_evidence_including_a_message_during_the_turn() {
+        let sockets = socket_dir("hold").unwrap();
+        let hold = sockets.join("read.sock");
+        let turns = json!([
+            { "sessionId": "sess-build", "currentModelId": "model-a", "promptChunks": ["looked"], "usage": usage() },
+            { "currentModelId": "model-a", "readUnreadFirst": true, "holdSocket": hold.display().to_string(), "usage": usage() },
+            { "currentModelId": "model-a", "readUnread": true, "promptChunks": ["read again"], "usage": usage() },
+            { "currentModelId": "model-a", "readUnread": true, "answerCase": "c-000001", "usage": usage() }
+        ]);
+        let (w, log) = builder_world("acp-idle-wake-once", &turns);
+        let listener = UnixListener::bind(&hold).unwrap();
+        let mut clock = ManualClock::new(TimestampMs::new(1_000));
+        assert_eq!(host_passes(&w, &mut clock, &[1_000, 2_000]), 1);
+        send_worker_note(&w, "c-000001", "fresh evidence");
+        held_turn_with_arrival(&w, &mut clock, &listener);
+        assert_eq!(prompt_count(&log), 2);
+        assert_eq!(host_passes(&w, &mut clock, &[11_000, 12_000]), 1);
+        assert_idle_stop(&w, &mut clock, [13_000, 14_000, 15_000, 16_000], [3, 2]);
+
+        set_account(&w, "acct-build", "acct-other");
+        assert_eq!(host_passes(&w, &mut clock, &[3_600_000, 7_200_000]), 0);
+        set_account(&w, "acct-other", "acct-build");
+        assert_eq!(host_passes(&w, &mut clock, &[7_300_000]), 0);
+        assert_eq!(prompt_count(&log), 3);
+
+        send_worker_note(&w, "c-000001", "go build it");
+        assert_eq!(host_passes(&w, &mut clock, &[7_400_000, 7_500_000]), 1);
+        assert_eq!(prompt_count(&log), 4);
+        assert_eq!(read_turn_json(&w, "s-000001")["phase"], json!("clear"));
+        let rpc = read_acp_log(&log);
+        let loads: Vec<&Value> = rpc
+            .iter()
+            .filter(|e| e["method"] == "session/load")
+            .collect();
+        assert_eq!(loads.len(), 3);
+        assert!(
+            loads
+                .iter()
+                .all(|e| e["params"]["sessionId"] == json!("sess-build"))
+        );
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn idle_preserved_behaviors_failed_and_limited_read_turns_retry_instead_of_stopping() {
+        for read_stop in ["max_tokens", "rate_limited"] {
+            let turns = json!([
+                { "sessionId": "sess-build", "currentModelId": "model-a", "usage": usage() },
+                { "currentModelId": "model-a", "readUnread": true, "stopReason": read_stop, "usage": usage() },
+                { "currentModelId": "model-a", "readUnread": true, "answerCase": "c-000001", "usage": usage() }
+            ]);
+            let (w, log) = builder_world(&format!("acp-read-retry-{read_stop}"), &turns);
+            let mut clock = ManualClock::new(TimestampMs::new(1_000));
+            assert_eq!(host_passes(&w, &mut clock, &[1_000, 2_000]), 1);
+            send_worker_note(&w, "c-000001", "fresh evidence");
+            assert_eq!(host_passes(&w, &mut clock, &[10_000]), 1);
+            let turn = read_turn_json(&w, "s-000001");
+            assert_eq!(turn["phase"], json!("wake-failed"), "{read_stop}: {turn}");
+            let later = [3_600_000, 7_200_000, 10_800_000];
+            assert_eq!(host_passes(&w, &mut clock, &later), 1, "{read_stop}");
+            assert_eq!(prompt_count(&log), 3);
+            assert_eq!(read_turn_json(&w, "s-000001")["phase"], json!("clear"));
+            w.telar().arg("replay").assert().code(0);
+        }
+    }
+
+    fn fake_profile(w: &World, name: &str, turns: &Value) -> Value {
+        let log = w.dir.join(format!("acp-{name}.jsonl"));
+        let (exe, cfg) = write_fake_acp(
+            w,
+            &json!({
+                "log": log.display().to_string(),
+                "counterFile": w.dir.join(format!("counter-{name}.txt")).display().to_string(),
+                "telarBin": telar_bin_str(),
+                "answerFile": w.dir.join("lead-ans.json").display().to_string(),
+                "turns": turns,
+            }),
+        );
+        let own = w.dir.join(format!("acp-{name}.json"));
+        fs::rename(cfg, &own).unwrap();
+        json!({
+            "runtime": "telar.std/runtime/acp/1",
+            "account": format!("acct-{name}"),
+            "cfg": { "executable": exe, "args": [own], "env": world_xdg_env_json(w), "pricing": { "model-a": { "input": 2, "output": 10 } } }
+        })
+    }
+
+    #[test]
+    fn idle_preserved_behaviors_a_limited_read_turn_fails_over_to_the_next_profile() {
+        let w = World::new("acp-limited-failover");
+        let a = fake_profile(
+            &w,
+            "a",
+            &json!([
+                { "sessionId": "sess-a", "currentModelId": "model-a", "usage": usage() },
+                { "currentModelId": "model-a", "readUnread": true, "stopReason": "rate_limited", "retryAfter": "2030-01-01T00:00:00Z", "usage": usage() }
+            ]),
+        );
+        let b = fake_profile(
+            &w,
+            "b",
+            &json!([{ "sessionId": "sess-b", "currentModelId": "model-a", "answerCase": "c-000001", "usage": usage() }]),
+        );
+        let cases =
+            r#"[{ kind: "open", protocol: "work", data: { title: "Case 1", area: "core" } }]"#;
+        install_persistent_lead(&w, r#"{ by: "case" }"#, &format!("{a}, {b}"), cases);
+        let mut clock = ManualClock::new(TimestampMs::new(1_000));
+        assert_eq!(host_passes(&w, &mut clock, &[1_000, 2_000]), 1);
+        send_worker_note(&w, "c-000001", "fresh evidence");
+        assert_eq!(host_passes(&w, &mut clock, &[11_000, 11_500]), 2);
+        let prompts = ["a", "b"].map(|p| prompt_count(&w.dir.join(format!("acp-{p}.jsonl"))));
+        assert_eq!(prompts, [2, 1]);
+        assert_eq!(read_turn_json(&w, "s-000001")["phase"], json!("clear"));
+        let ids: Vec<Value> = w
+            .payloads("work-recorded")
+            .iter()
+            .map(|p| p["work_id"].clone())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                json!("sess-a:turn-1"),
+                json!("sess-a:turn-2"),
+                json!("sess-b:turn-3")
+            ]
+        );
+        w.telar().arg("replay").assert().code(0);
     }
 }
