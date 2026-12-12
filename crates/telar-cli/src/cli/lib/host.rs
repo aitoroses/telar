@@ -486,7 +486,7 @@ fn execute_opened_pass(
     let keep_going = adopt_and_move_for_host(opened, (&config.spec, &loaded.module, home), || {
         loaded.fingerprint_matches()
     })?;
-    if !keep_going {
+    if !keep_going || !loaded.fingerprint_matches() {
         return Ok(0);
     }
     let (attempted_displaced, displaced_spawns) =
@@ -580,8 +580,8 @@ fn prepare_pass_state(
     bind_unseated_debts(opened, config, home, err)?;
     opened.commit_if_writing()?;
     reconcile_gate_stuck_notices(config, home, (opened, err), &faults)?;
-    let seats = collect_active_seat_info(home, &opened.engine, config, skip_seats);
-    Ok(Some(seats))
+    let current = loaded.fingerprint_matches();
+    Ok(current.then(|| collect_active_seat_info(home, &opened.engine, config, skip_seats)))
 }
 
 fn advance_live_clock(

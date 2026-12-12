@@ -13,7 +13,7 @@ mod pool {
         test_cli_env, work_recorded,
     };
     use crate::cli::lib::seat_hold::{SeatHoldFile, claim_seat_hold};
-    use crate::cli::lib::turn_pool::{CancelReason, DETACH_WAIT};
+    use crate::cli::lib::turn_pool::{CancelReason, DETACH_WAIT, NewTurns};
     use crate::cli::lib::turn_pool_test::write_gate::{SeatWrite, hold_write};
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use core::time::Duration;
@@ -40,6 +40,43 @@ mod pool {
         let loaded = load_host_state(team).unwrap();
         ensure_trail_initialized(&loaded.config, &loaded.plugins, home).unwrap();
         HostSession::from_loaded(team.to_path_buf(), loaded, home.clone(), None)
+    }
+
+    #[test]
+    fn a_config_saved_after_the_reload_check_starts_no_seat_under_the_old_settings() {
+        let root = scratch("host-stale-launch").unwrap();
+        let env = test_cli_env(&root);
+        let (team, home, _cnt) = gated_team(&root, &env);
+        let mut session = open_session(&team, &home);
+        session.hold_turns(NewTurns::Hold);
+        pass(&mut session, 1_797_069_595_000);
+        assert!(!session.has_turns());
+        session.hold_turns(NewTurns::Start);
+        let saved = root.join("saved");
+        fs::create_dir_all(&saved).unwrap();
+        for entry in fs::read_dir(&team).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                fs::copy(&path, saved.join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        let cfg = fs::read_to_string(saved.join("telar.config.ts")).unwrap();
+        let (head, _) = cfg.split_once("worker: {").unwrap();
+        let manual = format!("{head}worker: {{ manual: true }} }} }} }} as never);\n");
+        fs::write(saved.join("telar.config.ts"), manual).unwrap();
+        session.loaded.config.checkout_dir = saved;
+
+        pass(&mut session, 1_797_069_600_000);
+        assert!(!session.has_turns());
+        session.loaded.config.checkout_dir = team;
+        pass(&mut session, 1_797_069_605_000);
+        assert!(session.has_turns());
+        session
+            .fail_pass(
+                &ManualClock::new(TimestampMs::new(1_797_069_610_000)),
+                &mut Vec::new(),
+            )
+            .unwrap();
     }
 
     #[test]

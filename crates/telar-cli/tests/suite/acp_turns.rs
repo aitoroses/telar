@@ -338,38 +338,58 @@ mod tests {
         assert_eq!(prompt_count(&w.dir.join("build.jsonl")), 1);
     }
 
+    fn answered_turn_ended(w: &World, case: &str) -> bool {
+        w.payloads("answer-recorded")
+            .iter()
+            .filter(|answer| answer["case_id"] == json!(case))
+            .any(|answer| {
+                let seat = answer["seat_id"].as_str().unwrap();
+                read_seat_state_json(w, seat).get("activePgid").is_none()
+            })
+    }
+
     #[test]
-    fn a_config_reload_during_a_long_turn_serves_other_seats_on_the_next_pass() {
+    fn the_first_pass_after_a_config_save_starts_an_idle_seat_with_the_new_profile() {
         let t = install_build_then_review("acp-long-turn-reload");
         let w = &t.w;
         let events = home_events(w);
-        let _host = spawn_host(w, &["host"]);
+        let mut session = HostSession::open(world_watch_env(w)).unwrap();
+        let mut clock = ManualClock::new(TimestampMs::new(1_000));
+        run_session_pass(&mut session, &mut clock, 1_000);
         let (build, _) = t.build_hold.accept().unwrap();
-        let (review, _) = t.review_hold.accept().unwrap();
+        let mut at = 1_000;
+        while case_works(w, "c-000002").is_empty() {
+            next_home_change_until(&events, || answered_turn_ended(w, "c-000002"));
+            at += 1_000;
+            run_session_pass(&mut session, &mut clock, at);
+        }
+
         let config = build_then_review_config(&t.build, &t.review, "acct-review-2");
         fs::write(w.dir.join("telar.config.ts"), config).unwrap();
-        let passes_at_reload = passes_completed(w);
-        next_home_change_until(&events, || passes_completed(w) > passes_at_reload + 1);
-        release(review);
-
-        let reloaded = "telar.std/runtime/acp/1@acct-review-2";
-        next_home_change_until(&events, || {
-            case_works(w, "c-000002")
-                .iter()
-                .any(|work| work["profile"] == json!(reloaded))
-        });
+        let (saved, _) = run_session_pass(&mut session, &mut clock, at + 1_000);
+        assert_eq!(saved.runner_spawns, 1);
         assert_eq!(case_works(w, "c-000001"), Vec::<Value>::new());
-        let before = passes_completed(w);
-        next_home_change_until(&events, || passes_completed(w) > before);
+        release(t.review_hold.accept().unwrap().0);
 
         release(build);
-        next_home_change_until(&events, || case_works(w, "c-000001").len() == 1);
+        let mut session = session.join_turns();
+        run_session_pass(&mut session, &mut clock, at + 2_000);
+        let profiles: Vec<Value> = case_works(w, "c-000002")
+            .iter()
+            .map(|work| work["profile"].clone())
+            .collect();
+        let (old, new) = (
+            "telar.std/runtime/acp/1@acct-review",
+            "telar.std/runtime/acp/1@acct-review-2",
+        );
+        assert_eq!(profiles, vec![json!(old), json!(new)]);
         let works = case_works(w, "c-000001");
         let got = (works[0]["outcome"].clone(), works[0]["profile"].clone());
         assert_eq!(
             got,
             (json!("done"), json!("telar.std/runtime/acp/1@acct-build"))
         );
+        session.close(&mut Vec::new()).unwrap();
     }
 
     #[test]
