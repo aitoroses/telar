@@ -1,5 +1,17 @@
 # Changelog
 
+## [6.27.0](https://github.com/aitoroses/telar/compare/v6.26.0...v6.27.0) (2026-12-12)
+
+
+### Features
+
+* **core:** order eligible cases and seat debts through authorized answers ([0c96ae4](https://github.com/aitoroses/telar/commit/0c96ae4fbcc04ffc9518f266de851b8a0718ceb2)), closes [#599](https://github.com/aitoroses/telar/issues/599)
+* **core:** order eligible cases and shared seat debts by authorized answers ([f338ab1](https://github.com/aitoroses/telar/commit/f338ab1f0049f7ba65428a3483f572e182a3dfe3))
+* **core:** reserve openings for ranked cases inside slot limits ([6944ff5](https://github.com/aitoroses/telar/commit/6944ff5bbe720a178940198eab057300d29b42f8))
+* **core:** reserve openings for ranked cases inside slot limits ([66aecdb](https://github.com/aitoroses/telar/commit/66aecdb605d9dd319a3a8e094bc84d3d5829a7ec)), closes [#599](https://github.com/aitoroses/telar/issues/599)
+* **std:** validate qualified issue references and work targets ([e9f3f6f](https://github.com/aitoroses/telar/commit/e9f3f6fcbf2a35ce7716c901e107c4b3ed1f8e7c))
+* **std:** validate qualified issue references and work targets ([3fe997f](https://github.com/aitoroses/telar/commit/3fe997f09a9697372aff44a7a5ebd0924b226b34)), closes [#599](https://github.com/aitoroses/telar/issues/599)
+
 ## [6.26.0](https://github.com/aitoroses/telar/compare/v6.25.0...v6.26.0) (2026-12-12)
 
 
