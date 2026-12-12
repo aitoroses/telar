@@ -9,8 +9,7 @@ use super::host::{
     HostMode, HostSession, ensure_trail_initialized, load_host_state, mint_clock_power,
 };
 use super::refusal::{cli_refusal, render_refusal};
-use super::turn_pool::{NewTurns, TurnPool};
-use core::mem;
+use super::turn_pool::NewTurns;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -32,7 +31,7 @@ struct SupervisedInstance {
     home: InstallationHome,
     config_dir: PathBuf,
     session: Option<HostSession>,
-    turns: TurnPool,
+    draining: bool,
     lock: Option<HeldLock>,
     next_due_ms: i64,
     last_poll_ms: i64,
@@ -45,7 +44,7 @@ impl SupervisedInstance {
             home: reg.home,
             config_dir: reg.config_dir,
             session: None,
-            turns: TurnPool::default(),
+            draining: false,
             lock: None,
             next_due_ms: 0,
             last_poll_ms: DEFAULT_BACKOFF_BASE_MS,
@@ -54,13 +53,14 @@ impl SupervisedInstance {
     }
 
     fn drop_session(&mut self) {
-        if let Some(mut session) = self.session.take() {
-            self.turns = session.take_turns();
+        self.draining = self.has_turns();
+        if !self.draining {
+            self.session = None;
         }
     }
 
     fn has_turns(&self) -> bool {
-        !self.turns.is_empty() || self.session.as_ref().is_some_and(HostSession::has_turns)
+        self.session.as_ref().is_some_and(HostSession::has_turns)
     }
 }
 
@@ -111,7 +111,8 @@ impl Supervisor {
         }
         self.reported_invalid
             .retain(|name, _| invalid.contains_key(name));
-        self.instances.retain(|name, _| active.contains_key(name));
+        self.instances
+            .retain(|name, inst| active.contains_key(name) || inst.has_turns());
         for (name, reg) in active {
             self.upsert_registered(name, reg);
         }
@@ -164,18 +165,20 @@ impl Supervisor {
             return;
         }
         match inst.home.read_host_meta() {
-            Ok(None) => {
-                self.instances.remove(name);
-            }
-            Ok(Some(meta)) if meta.paused == PauseState::Paused => {
-                self.instances.remove(name);
-            }
-            Ok(Some(meta)) => {
+            Ok(Some(meta)) if meta.paused == PauseState::Active => {
                 if inst.config_dir != meta.config_dir {
                     inst.config_dir = meta.config_dir;
                     inst.drop_session();
                 }
-                tick_instance(inst, clock, self.mode);
+                if inst.draining {
+                    drain_instance(inst, clock);
+                } else {
+                    tick_instance(inst, clock, self.mode);
+                }
+            }
+            _ if inst.has_turns() => drain_instance(inst, clock),
+            Ok(_) => {
+                self.instances.remove(name);
             }
             Err(error) => {
                 let home = inst.home.clone();
@@ -232,6 +235,29 @@ pub(super) fn cmd_host_all<O: Write, E: Write>(
             }
         }
     }
+}
+
+fn drain_instance(inst: &mut SupervisedInstance, clock: &ClockPower) {
+    let mut log = StampedLines::new(clock);
+    let result = inst
+        .session
+        .as_mut()
+        .map_or(Ok(()), |s| s.collect_turns(clock, &mut log, HostMode::Loop));
+    if !log.buf.is_empty() {
+        drop(
+            inst.home
+                .append_host_log(&String::from_utf8_lossy(&log.buf)),
+        );
+    }
+    if let Err(msg) = result {
+        record_fault(inst, clock, &msg);
+        return;
+    }
+    if inst.draining && !inst.has_turns() {
+        inst.drop_session();
+    }
+    let now = clock.now_utc_ms().as_i64();
+    inst.next_due_ms = now.saturating_add(inst.last_poll_ms);
 }
 
 fn tick_instance(inst: &mut SupervisedInstance, clock: &ClockPower, mode: HostMode) {
@@ -352,8 +378,7 @@ fn run_instance_pass(
             .record_disk_budget(loaded.config.disk_budget_bytes)?;
         ensure_trail_initialized(&loaded.config, &loaded.plugins, &inst.home)?;
         let dir = inst.config_dir.clone();
-        let mut session = HostSession::from_loaded(dir, loaded, inst.home.clone(), None);
-        session.adopt_turns(mem::take(&mut inst.turns));
+        let session = HostSession::from_loaded(dir, loaded, inst.home.clone(), None);
         inst.session = Some(match mode {
             HostMode::Once => session.join_turns(),
             HostMode::Loop => session,
@@ -417,11 +442,20 @@ fn parse_error_parts(raw: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::{StampedLines, Supervisor};
+    use crate::cli::lib::Streams;
+    use crate::cli::lib::args::Format;
+    use crate::cli::lib::config_update::cmd_update;
     use crate::cli::lib::home::{CliEnv, InstallationHome, PauseState, Terminal};
-    use crate::cli::lib::host::{HostMode, mint_clock_power};
+    use crate::cli::lib::host::{HostMode, HostSession, mint_clock_power};
+    use crate::cli::lib::host_runner_test::crash_seam::{GroupGoneGate, set_gate};
+    use crate::cli::lib::host_runner_test::unresolved_launch_crash::{
+        work_recorded, write_two_step_custom_end_team,
+    };
     use std::fs;
     use std::io::Write;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
+    use telar_powers::process::ExitCode;
     use telar_scratch::scratch;
 
     fn utc_stamped(line: &str) -> bool {
@@ -461,6 +495,67 @@ mod tests {
             terminal: Terminal::default(),
             argv: Vec::new(),
         }
+    }
+
+    fn tick_due(sup: &mut Supervisor, name: &str) {
+        if let Some(inst) = sup.instances.get_mut(name) {
+            inst.next_due_ms = 0;
+        }
+        sup.tick_named(name, &mint_clock_power().unwrap());
+    }
+
+    fn register_gated_team(root: &Path, env: &CliEnv) -> (InstallationHome, PathBuf) {
+        let team = root.join("team");
+        fs::create_dir_all(&team).unwrap();
+        let cnt = write_two_step_custom_end_team(&team);
+        let mut streams = Streams {
+            out: &mut Vec::new(),
+            err: &mut Vec::new(),
+            format: Format::Text,
+        };
+        assert_eq!(
+            cmd_update(&team, env, &mut streams).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let home = InstallationHome::resolve("acme", env).unwrap();
+        home.ensure_created(&team).unwrap();
+        home.set_paused(PauseState::Active).unwrap();
+        (home, cnt)
+    }
+
+    #[test]
+    fn pause_mid_turn_keeps_the_turn_and_lock_and_resume_launches_no_second_turn() {
+        let root = scratch("multi-host-pause-mid-turn").unwrap();
+        let env = test_env(&root);
+        let (home, cnt) = register_gated_team(&root, &env);
+        let (reached, gone) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        set_gate(GroupGoneGate {
+            reached,
+            release: held,
+        });
+        let mut sup = Supervisor::new(HostMode::Loop);
+        sup.sync_registered(&env, &mint_clock_power().unwrap())
+            .unwrap();
+        tick_due(&mut sup, "acme");
+        gone.recv().unwrap();
+
+        home.set_paused(PauseState::Paused).unwrap();
+        tick_due(&mut sup, "acme");
+        assert!(sup.instances.contains_key("acme"));
+        assert!(home.state_dir.join("host.lock").exists());
+
+        home.set_paused(PauseState::Active).unwrap();
+        tick_due(&mut sup, "acme");
+        assert_eq!(fs::read_to_string(&cnt).unwrap().trim(), "1");
+        assert_eq!(work_recorded(&home), 0);
+
+        release.send(()).unwrap();
+        let inst = sup.instances.get_mut("acme").unwrap();
+        inst.session = inst.session.take().map(HostSession::join_turns);
+        tick_due(&mut sup, "acme");
+        assert_eq!(work_recorded(&home), 1);
+        assert_eq!(fs::read_to_string(&cnt).unwrap().trim(), "1");
     }
 
     #[test]

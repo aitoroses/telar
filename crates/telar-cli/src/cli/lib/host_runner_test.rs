@@ -13,6 +13,7 @@ pub(super) mod crash_seam {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+    use std::sync::mpsc::{Receiver, Sender};
     use std::sync::{Mutex, PoisonError};
     use telar_powers::process::StdioRequest;
 
@@ -27,6 +28,50 @@ pub(super) mod crash_seam {
     pub(super) fn set_plan(plan: Option<CrashPlan>) -> Option<CrashPlan> {
         let mut slot = CRASH_PLAN.lock().unwrap_or_else(PoisonError::into_inner);
         mem::replace(&mut *slot, plan)
+    }
+
+    pub(in super::super) struct GroupGoneGate {
+        pub(in super::super) reached: Sender<()>,
+        pub(in super::super) release: Receiver<()>,
+    }
+
+    static GATE: Mutex<Option<GroupGoneGate>> = Mutex::new(None);
+
+    pub(in super::super) fn set_gate(gate: GroupGoneGate) {
+        *GATE.lock().unwrap_or_else(PoisonError::into_inner) = Some(gate);
+    }
+
+    struct HoldAfterGroupGone<'a> {
+        real: &'a mut dyn AcpTurnHooks,
+        gate: GroupGoneGate,
+    }
+
+    impl AcpTurnHooks for HoldAfterGroupGone<'_> {
+        fn on_before_spawn(&mut self) -> Result<(), String> {
+            self.real.on_before_spawn()
+        }
+
+        fn on_spawn_failed(&mut self) -> Result<(), String> {
+            self.real.on_spawn_failed()
+        }
+
+        fn on_spawn(&mut self, pgid: u32) -> Result<(), String> {
+            self.real.on_spawn(pgid)
+        }
+
+        fn on_group_gone(&mut self) -> Result<(), String> {
+            self.real.on_group_gone()?;
+            self.gate.reached.send(()).map_err(|e| e.to_string())?;
+            self.gate.release.recv().map_err(|e| e.to_string())
+        }
+
+        fn on_session(&mut self, sid: &str) -> Result<(), String> {
+            self.real.on_session(sid)
+        }
+
+        fn cancel_requested(&mut self) -> bool {
+            self.real.cancel_requested()
+        }
     }
 
     struct CrashBeforePgid<'a> {
@@ -93,6 +138,10 @@ pub(super) mod crash_seam {
         prompt: (Option<&str>, &str),
         real: &mut dyn AcpTurnHooks,
     ) -> Result<AcpRunOut, String> {
+        let gate = GATE.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(gate) = gate {
+            return run_acp_turn(call, prompt, &mut HoldAfterGroupGone { real, gate });
+        }
         let Some(plan) = set_plan(None) else {
             return run_acp_turn(call, prompt, real);
         };
@@ -196,6 +245,7 @@ mod controlled_clock {
         CliEnv, InstallationHome, RUNNER_ERRORS, RunnerErrorRecord, Terminal,
     };
     use super::super::host::{HostSession, ensure_trail_initialized, load_host_state};
+    use super::super::turn_pool::NewTurns;
     use serde_json::json;
     use std::collections::BTreeMap;
     use std::fs;
@@ -301,6 +351,45 @@ for raw in sys.stdin:
     }
 
     #[test]
+    fn a_limited_turn_collected_while_turns_are_held_starts_no_failover() {
+        let root = scratch("host-limited-held").unwrap();
+        let team = root.join("team");
+        fs::create_dir_all(&team).unwrap();
+        let clock_file = root.join("clock.ms");
+        fs::write(&clock_file, "1797069600000").unwrap();
+        let (cnt_a, cnt_b) = write_controlled_failover_team(&team, &clock_file);
+        let env = test_cli_env(&root);
+        let mut streams = Streams {
+            out: &mut Vec::new(),
+            err: &mut Vec::new(),
+            format: Format::Text,
+        };
+        assert_eq!(
+            cmd_update(&team, &env, &mut streams).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let home = InstallationHome::resolve("acme", &env).unwrap();
+        home.ensure_created(&team).unwrap();
+        let loaded = load_host_state(&team).unwrap();
+        ensure_trail_initialized(&loaded.config, &loaded.plugins, &home).unwrap();
+        let clock = FileClock { path: clock_file };
+        let mut session = HostSession::from_loaded(team, loaded, home.clone(), None);
+        session
+            .run_loaded_pass_with_clock(&clock, &mut Vec::new())
+            .unwrap();
+        session.hold_turns(NewTurns::Hold);
+        let mut session = session.join_turns();
+        session
+            .run_loaded_pass_with_clock(&clock, &mut Vec::new())
+            .unwrap();
+
+        assert_eq!(fs::read_to_string(&cnt_a).unwrap().trim(), "1");
+        assert!(!cnt_b.exists(), "a held host started the failover profile");
+        let errs: BTreeMap<String, RunnerErrorRecord> = home.read_state_map(RUNNER_ERRORS).unwrap();
+        assert!(errs.contains_key("s-000001"));
+    }
+
+    #[test]
     fn acp_exhaustion_uses_normal_backoff_when_earlier_profile_expires_during_pass() {
         let root = scratch("host-expiry-during-pass").unwrap();
         let team = root.join("team");
@@ -352,7 +441,7 @@ for raw in sys.stdin:
 }
 
 #[cfg(test)]
-mod unresolved_launch_crash {
+pub(super) mod unresolved_launch_crash {
     use super::super::Streams;
     use super::super::args::Format;
     use super::super::config_update::cmd_update;
@@ -360,15 +449,20 @@ mod unresolved_launch_crash {
         SeatAnswerArgs, SeatAnswerMode, TrailMode, cmd_answer, open_home_trail,
     };
     use super::super::home::{CliEnv, InstallationHome, Terminal};
-    use super::super::host::{HostSession, ensure_trail_initialized, load_host_state};
+    use super::super::host::{
+        HostMode, HostSession, cmd_host, ensure_trail_initialized, load_host_state,
+    };
     use super::super::host_lease::{self, Admission, Request};
-    use super::crash_seam::{CrashPlan, set_plan};
+    use super::crash_seam::{CrashPlan, GroupGoneGate, set_gate, set_plan};
     use core::panic::AssertUnwindSafe;
     use serde_json::{Value, json};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::panic;
     use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
+    use std::thread;
+    use telar_core::seat::SeatId;
     use telar_core::trail::{Fact, TrailStore};
     use telar_core::world::{ManualClock, TimestampMs};
     use telar_powers::process::ExitCode;
@@ -419,7 +513,7 @@ for raw in sys.stdin:
     sys.stdout.flush()
 "#;
 
-    fn write_two_step_custom_end_team(team: &Path) -> PathBuf {
+    pub(in super::super) fn write_two_step_custom_end_team(team: &Path) -> PathBuf {
         let exe = team.join("fake-acp");
         make_executable(&exe, TURN_ONE_ACP_PY);
         let cnt = team.join("cnt.txt");
@@ -676,6 +770,151 @@ export default machine.config({
         let state = home.read_seat_state("s-000001").unwrap();
         assert!(state.launch_unresolved);
         assert_eq!(state.lease.unwrap().case, leases[0].id().as_str());
+    }
+
+    pub(in super::super) fn work_recorded(home: &InstallationHome) -> usize {
+        let opened = open_home_trail(home, TrailMode::ReadOnly).unwrap();
+        let entries = opened.engine.store().read_all().unwrap();
+        entries
+            .into_iter()
+            .filter_map(|raw| raw.check().ok())
+            .filter(|e| matches!(e.fact(), Fact::WorkRecorded { .. }))
+            .count()
+    }
+
+    fn session_pass(session: &mut HostSession, now_ms: i64) {
+        let clock = ManualClock::new(TimestampMs::new(now_ms));
+        session
+            .run_loaded_pass_with_clock(&clock, &mut Vec::new())
+            .unwrap();
+    }
+
+    struct GatedTurn {
+        home: InstallationHome,
+        session: HostSession,
+        cnt: PathBuf,
+        release: mpsc::Sender<()>,
+    }
+
+    fn gated_team(root: &Path, env: &CliEnv) -> (PathBuf, InstallationHome, PathBuf) {
+        let team = root.join("team");
+        fs::create_dir_all(&team).unwrap();
+        let cnt = write_two_step_custom_end_team(&team);
+        let mut streams = Streams {
+            out: &mut Vec::new(),
+            err: &mut Vec::new(),
+            format: Format::Text,
+        };
+        assert_eq!(
+            cmd_update(&team, env, &mut streams).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let home = InstallationHome::resolve("acme", env).unwrap();
+        home.ensure_created(&team).unwrap();
+        (team, home, cnt)
+    }
+
+    fn hold_after_group_gone() -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (reached, gone) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        set_gate(GroupGoneGate {
+            reached,
+            release: held,
+        });
+        (gone, release)
+    }
+
+    fn start_gated_turn(root: &Path, env: &CliEnv) -> GatedTurn {
+        let (team, home, cnt) = gated_team(root, env);
+        let loaded = load_host_state(&team).unwrap();
+        ensure_trail_initialized(&loaded.config, &loaded.plugins, &home).unwrap();
+        let (gone, release) = hold_after_group_gone();
+        let mut session = HostSession::from_loaded(team, loaded, home.clone(), None);
+        session_pass(&mut session, 1_797_069_600_000);
+        gone.recv().unwrap();
+        GatedTurn {
+            home,
+            session,
+            cnt,
+            release,
+        }
+    }
+
+    #[test]
+    fn a_pass_error_collects_the_running_turn_before_the_host_exits() {
+        let root = scratch("host-pass-error-mid-turn").unwrap();
+        let env = test_cli_env(&root);
+        let (team, home, cnt) = gated_team(&root, &env);
+        fs::create_dir_all(root.join("state/telar/acme/last-pass.json/blocked")).unwrap();
+        let (gone, release) = hold_after_group_gone();
+        let mut out = Vec::new();
+        let code = thread::scope(|scope| {
+            let host = scope.spawn(|| {
+                let mut streams = Streams {
+                    out: &mut out,
+                    err: &mut Vec::new(),
+                    format: Format::Text,
+                };
+                cmd_host(HostMode::Loop, &team, &env, &mut streams).unwrap()
+            });
+            gone.recv().unwrap();
+            release.send(()).unwrap();
+            host.join().unwrap()
+        });
+        assert_eq!(code, ExitCode::from(1));
+        assert!(String::from_utf8(out).unwrap().contains("STATE_ERROR"));
+        assert_eq!(fs::read_to_string(&cnt).unwrap().trim(), "1");
+        assert_eq!(work_recorded(&home), 1);
+    }
+
+    fn assert_seat_state_kept(root: &Path) {
+        let state = root.join("state/telar/acme");
+        for kept in [
+            "seats/s-000001.json",
+            "turns/s-000001.json",
+            "seat-roots/s-000001",
+        ] {
+            assert!(state.join(kept).exists(), "{kept} was swept mid-turn");
+        }
+    }
+
+    #[test]
+    fn a_seat_ended_mid_turn_keeps_its_state_until_its_turn_is_collected() {
+        let root = scratch("host-end-mid-turn").unwrap();
+        let env = test_cli_env(&root);
+        let mut gated = start_gated_turn(&root, &env);
+        submit_empty_answer(&root, &env);
+        submit_empty_answer(&root, &env);
+
+        session_pass(&mut gated.session, 1_797_069_605_000);
+        assert_seat_state_kept(&root);
+        assert_eq!(work_recorded(&gated.home), 0);
+
+        gated.release.send(()).unwrap();
+        let mut session = gated.session.join_turns();
+        session_pass(&mut session, 1_797_069_610_000);
+        assert_eq!(fs::read_to_string(&gated.cnt).unwrap().trim(), "1");
+        assert_eq!(work_recorded(&gated.home), 1);
+        assert_eq!(trail_counts(&gated.home), (0, true));
+        assert!(!root.join("state/telar/acme/seats/s-000001.json").exists());
+    }
+
+    #[test]
+    fn the_sweep_keeps_the_state_of_a_closed_seat_whose_turn_is_pooled() {
+        let root = scratch("host-closed-mid-turn").unwrap();
+        let env = test_cli_env(&root);
+        let mut gated = start_gated_turn(&root, &env);
+        let mut rw = open_home_trail(&gated.home, TrailMode::ReadWrite).unwrap();
+        rw.engine
+            .close_seat(&SeatId::new("s-000001").unwrap())
+            .unwrap();
+        rw.commit().unwrap();
+        drop(rw);
+
+        session_pass(&mut gated.session, 1_797_069_605_000);
+        assert_seat_state_kept(&root);
+        gated.release.send(()).unwrap();
+        drop(gated.session.join_turns());
     }
 
     #[test]

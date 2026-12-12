@@ -3,6 +3,7 @@ use super::config::ProfileConfig;
 use super::home::InstallationHome;
 use super::home::write_seat_state;
 use super::host_runner::ActiveSeatInfo;
+use core::mem;
 use core::time::Duration;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -120,8 +121,8 @@ impl TurnPool {
         self.new_turns == NewTurns::Hold
     }
 
-    pub(super) const fn hold(&mut self, new_turns: NewTurns) {
-        self.new_turns = new_turns;
+    pub(super) const fn hold(&mut self, new_turns: NewTurns) -> NewTurns {
+        mem::replace(&mut self.new_turns, new_turns)
     }
 
     pub(super) fn cancel(&self, seat: &str) {

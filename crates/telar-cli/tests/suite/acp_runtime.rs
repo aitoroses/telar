@@ -2983,6 +2983,43 @@ for raw in sys.stdin:
         session.close(&mut Vec::new()).unwrap();
     }
 
+    #[test]
+    fn a_reload_to_manual_mid_turn_still_collects_the_running_turn() {
+        let w = World::new("acp-turn-reload-manual");
+        let (log_path, hold) = (w.dir.join("acp.jsonl"), w.dir.join("hold.sock"));
+        let (exe, cfg_path) = write_fake_acp(
+            &w,
+            &json!({
+                "log": log_path.display().to_string(),
+                "telarBin": telar_bin_str(),
+                "answerFile": w.dir.join("ans.json").display().to_string(),
+                "turns": [{ "sessionId": "sess-reload", "holdSocket": hold.display().to_string(), "answerCase": "c-000001" }]
+            }),
+        );
+        let cfg = json!({ "executable": exe, "args": [cfg_path], "env": world_xdg_env_json(&w) });
+        install_acp_reviewer(&w, Steps::One, &cfg.to_string());
+        let listener = UnixListener::bind(&hold).unwrap();
+        let mut session = HostSession::open(world_watch_env(&w)).unwrap();
+        let mut clock = ManualClock::new(TimestampMs::new(1_000));
+        run_session_pass(&mut session, &mut clock, 1_000);
+        let (prompted, _) = listener.accept().unwrap();
+        let manual = "import { acme } from \"./installation.ts\";\nexport default acme.config({ name: \"acme\", initialCases: [{ kind: \"open\", protocol: \"review\", data: { title: \"Review PR\" } }], seating: { roles: { reviewer: { manual: true } } } } as never);\n";
+        fs::write(w.dir.join("telar.config.ts"), manual).unwrap();
+
+        let (p2, _) = run_session_pass(&mut session, &mut clock, 2_000);
+        assert_eq!(p2.runner_spawns, 0);
+        assert_eq!(w.payloads("work-recorded").len(), 0);
+
+        drop(prompted);
+        let mut session = session.join_turns();
+        run_session_pass(&mut session, &mut clock, 3_000);
+        let works = w.payloads("work-recorded");
+        let got = (works[0]["outcome"].clone(), works[0]["session"].clone());
+        assert_eq!(got, (json!("done"), json!("sess-reload")));
+        assert_eq!(prompt_count(&log_path), 1);
+        session.close(&mut Vec::new()).unwrap();
+    }
+
     fn simulate_crashed_idle_relaunch(w: &World, seat: &str) {
         let path = w.xdg[2].join(format!("telar/acme/seats/{seat}.json"));
         let mut st: SeatRunnerState =

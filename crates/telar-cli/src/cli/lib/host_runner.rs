@@ -979,9 +979,12 @@ fn can_delete_seat_root(home: &InstallationHome, seat: &str) -> bool {
 pub(super) fn sweep_ended_seat_roots_for_engine(
     engine: &Engine<SqliteTrailStore, ManualClock>,
     home: &InstallationHome,
+    turns: &TurnPool,
 ) -> Result<(), String> {
     home.sweep_ended_seat_roots(|seat| {
-        is_seat_ended_in_trail(engine, seat) && can_delete_seat_root(home, seat)
+        !turns.contains(seat)
+            && is_seat_ended_in_trail(engine, seat)
+            && can_delete_seat_root(home, seat)
     })
 }
 
@@ -996,10 +999,12 @@ fn cleanup_safe(home: &InstallationHome, seat: &str) -> Result<bool, String> {
 pub(super) fn sweep_closed_seat_state(
     engine: &Engine<SqliteTrailStore, ManualClock>,
     home: &InstallationHome,
+    turns: &TurnPool,
 ) -> Result<(), String> {
     let mut first_err = None;
     for seat in home.tracked_seat_state_ids()? {
-        if is_seat_ended_in_trail(engine, &seat)
+        if !turns.contains(&seat)
+            && is_seat_ended_in_trail(engine, &seat)
             && cleanup_safe(home, &seat)?
             && can_delete_seat_root(home, &seat)
             && let Err(err) = home.clean_seat_private_state(&seat)
@@ -1007,7 +1012,7 @@ pub(super) fn sweep_closed_seat_state(
             first_err.get_or_insert(err);
         }
     }
-    if let Err(err) = sweep_ended_seat_roots_for_engine(engine, home) {
+    if let Err(err) = sweep_ended_seat_roots_for_engine(engine, home, turns) {
         first_err.get_or_insert(err);
     }
     first_err.map_or(Ok(()), Err)
@@ -2639,11 +2644,16 @@ fn collect_runtime_turn(
     else {
         return Ok(());
     };
+    let limited = Some((reason, runner_ref));
+    if ctx.turns.is_holding() {
+        let wake = (meta.prev.as_ref(), meta.digest.as_str());
+        return fail_all_profiles_limited(ctx, &mut state, wake, limited);
+    }
     let Some((kind, digest)) = refresh_after_limited_turn(ctx)? else {
         return Ok(());
     };
     meta.attempted.insert(meta.profile.key());
-    let attempts = (meta.attempted, Some((reason, runner_ref)));
+    let attempts = (meta.attempted, limited);
     let wake = (meta.prev.as_ref(), kind, digest.as_str());
     start_next_profile(ctx, &mut state, wake, attempts, None)
 }

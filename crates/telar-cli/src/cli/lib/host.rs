@@ -30,7 +30,7 @@ use super::turn_pool::{NewTurns, TurnPool};
 use super::watch::WatchEnv;
 use super::{Streams, default_evaluators, default_validators};
 use core::time::Duration;
-use core::{fmt, mem, slice};
+use core::{fmt, slice};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
@@ -205,15 +205,41 @@ impl HostSession {
     }
 
     pub(super) const fn hold_turns(&mut self, new_turns: NewTurns) {
-        self.turns.hold(new_turns);
+        let _held = self.turns.hold(new_turns);
     }
 
-    pub(super) fn take_turns(&mut self) -> TurnPool {
-        mem::take(&mut self.turns)
+    pub(super) fn collect_turns(
+        &mut self,
+        clock: &dyn Clock,
+        err: &mut impl Write,
+        mode: HostMode,
+    ) -> Result<(), String> {
+        if self.turns.is_empty() {
+            return Ok(());
+        }
+        let collected = self.collect_held(clock, err, mode);
+        if collected.is_err() {
+            drop(self.close(err));
+        }
+        collected
     }
 
-    pub(super) fn adopt_turns(&mut self, turns: TurnPool) {
-        self.turns = turns;
+    fn collect_held(
+        &mut self,
+        clock: &dyn Clock,
+        err: &mut impl Write,
+        mode: HostMode,
+    ) -> Result<(), String> {
+        let _ = self.sync_or_open(err)?;
+        let Some(opened) = self.opened.as_mut() else {
+            return Err(String::from("HOST_ERROR: host trail session is not open"));
+        };
+        let before = self.turns.hold(NewTurns::Hold);
+        let pass = (&[][..], &mut self.turns, mode);
+        let collected =
+            run_seat_turn_pass(&self.loaded.config, &self.home, clock, (opened, err), pass);
+        let _held = self.turns.hold(before);
+        collected.map(drop)
     }
 
     pub(super) const fn poll_interval_ms(&self) -> u64 {
@@ -247,6 +273,11 @@ impl HostSession {
         clock: &dyn Clock,
         err: &mut impl Write,
     ) -> Result<PassStats, String> {
+        if self.has_turns() && !self.loaded.fingerprint_matches() {
+            return self
+                .collect_turns(clock, err, self.mode)
+                .map(|()| PassStats::default());
+        }
         let _ = self.reload_if_changed(err)?;
         self.run_loaded_pass_with_clock(clock, err)
     }
@@ -316,7 +347,7 @@ impl HostSession {
             plugins,
             Some(&self.loaded.config.spec),
         )?;
-        sweep_ended_seat_roots_for_engine(&opened.engine, &self.home)?;
+        sweep_ended_seat_roots_for_engine(&opened.engine, &self.home, &self.turns)?;
         self.last_watch = Some(opened.watch_state()?);
         self.opened = Some(opened);
         Ok(0)
@@ -438,6 +469,9 @@ fn run_loop<O: Write, E: Write>(
             session.hold_turns(new_turns);
         }
         if let Err(msg) = session.run_pass_with_clock(&clock, streams.err) {
+            if let Err(lost) = session.collect_turns(&clock, streams.err, HostMode::Once) {
+                writeln!(streams.err, "{lost}")?;
+            }
             session.close(streams.err)?;
             return streams.failed(&msg);
         }
@@ -1005,7 +1039,7 @@ fn close_ended_seats(
         .filter(|sid| !turns.contains(sid.as_str()))
         .collect();
     if ended.is_empty() {
-        sweep_closed_seat_state(&opened.engine, home)?;
+        sweep_closed_seat_state(&opened.engine, home, turns)?;
         return Ok(0);
     }
     let spawns = end_and_settle_seats(
@@ -1018,7 +1052,7 @@ fn close_ended_seats(
         ),
         ended_seat_ids,
     )?;
-    sweep_closed_seat_state(&opened.engine, home)?;
+    sweep_closed_seat_state(&opened.engine, home, turns)?;
     Ok(spawns)
 }
 
