@@ -398,12 +398,12 @@ This reload itself stalled the host a second time, with five ACP turns in flight
 
 The lead merges, so it moves last, and only after both seat-environment fixes ship and the installation runs them: a runtime seat finds the installation release without its own cache (c-000376), and telar's tests pass inside a runtime seat's environment (c-000377). See [Failures](#a-fresh-runtime-seat-starts-with-an-empty-release-cache).
 
-The installation config has no `lead` entry, so the lead takes the default `seating.runner`. Change 6 adds one. Derived from the host config at 15:50 UTC, it dry-applies cleanly:
+The installation config has no `lead` entry, so the lead takes the default `seating.runner`. Change 6 adds one. Re-derived from the host config after the upgrade to guild v0.57.3, it applies with `patch --dry-run --fuzz=0 -p1`:
 
 ```diff
 --- a/installations/telar/telar.config.ts
 +++ b/installations/telar/telar.config.ts
-@@ -77,6 +77,7 @@
+@@ -91,6 +91,7 @@
        builder: { mode: "turn", profiles: acpProfiles.builder },
        verifier: { mode: "turn", profiles: acpProfiles.verifier },
        reviewer: { mode: "turn", profiles: acpProfiles.reviewer },
@@ -436,24 +436,33 @@ telar 6.31.3, published at 17:27 UTC, holds every fix this cutover waited on aft
 
 telar 6.31.1 already holds the fix that records a turn cancelled after its seat answered as `done` (#623), so Part 2's outcome check is repeated on the first reviewer turn after the upgrade.
 
-The installation runs telar 6.30.0 until guild pins 6.31.3 and the conductor session upgrades it with `telar upgrade`, with no runtime turn in flight. The host re-executes on the upgrade, so change 6 and change 7 are applied with it, and every host change after it needs no special timing.
+### Intermediate upgrade: telar 6.31.2 and guild v0.57.3
+
+At 17:29 UTC the conductor session stopped the host with no runtime turn in flight, so no turn was cut, and upgraded the installation from telar 6.30.0 and guild v0.57.1 to telar 6.31.2 and guild v0.57.3. Its checks right after the upgrade:
+
+```text
+CHECKED telar (3 scenarios, replay ok)
+REPLAY_OK telar, 401 cases, 15936 entries
+```
+
+A later check by the chief of staff saw `telar --version` print `telar 6.31.2`, `telar check --json` return `ok: true` with 3 scenarios and no warnings, and `telar replay` count 15957 entries, because the trail had grown since the upgrade.
+
+telar 6.31.2 holds the fix that records a turn cancelled after its seat answered as `done` (#623), but none of the three fixes released in 6.31.3. So the lead stays on the bb runner, the turn deadline stays at 30 minutes, and changes 6 and 7 stay pending until guild pins 6.31.3 and the conductor session upgrades again. That upgrade runs with no runtime turn in flight. The host re-executes on it, so changes 6 and 7 go in with it, each followed by `telar check`.
 
 ### Change 7: the turn deadline back to 2 hours
 
-With the stall fix running, change 3b's stopgap is undone. Derived from the host `accounts.ts` at 17:35 UTC, it dry-applies cleanly, and it is applied together with the upgrade:
+With the stall fix running, change 3b's stopgap is undone. Derived from the host `accounts.ts`, it applies with `patch --dry-run --fuzz=0 -p1`. It carries two context lines on each side, so no line holding a home path is part of the patch. It is applied together with the upgrade:
 
 ```diff
 --- a/accounts.ts
 +++ b/accounts.ts
-@@ -126,7 +126,7 @@
- const claudeAcp = ["-y", "@agentclientprotocol/claude-agent-acp@0.117.1"];
+@@ -127,5 +127,5 @@
  const codexAcp = ["-y", "@agentclientprotocol/codex-acp@2.14.0"];
  /** Turn deadline: a whole reading or build must fit; the host tears down a stalled turn after its cancel grace. */
 -const turnTimeoutMs = 1_800_000;
 +const turnTimeoutMs = 7_200_000;
  const claudeConfigDir: Readonly<Record<string, Readonly<Record<string, string>>>> = {
    "claude-primary": {},
-   "claude-seedtag": { CLAUDE_CONFIG_DIR: "~/.cc-subscription-switch/accounts/seedtag" },
 ```
 
 ## Part 2: reviewer turn on the runtime
