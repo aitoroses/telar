@@ -21,13 +21,7 @@ use telar_core::protocol::CaseId;
 use telar_powers::process::StdioRequest;
 use telar_std::host::{ActiveLease, SeatRunnerState, TurnRecord};
 
-pub(super) struct TurnLaunch {
-    pub pv: Value,
-    pub req: StdioRequest,
-    pub deadline: Duration,
-    pub sref: Option<String>,
-    pub prompt: String,
-}
+pub(super) type TurnLaunch = (Value, StdioRequest, Duration, Option<String>, String);
 
 pub(super) struct WorkerTurn {
     pub home: InstallationHome,
@@ -93,18 +87,23 @@ impl TurnPool {
     pub(super) fn start(
         &mut self,
         meta: TurnMeta,
-        worker: WorkerTurn,
-        launch: TurnLaunch,
+        turn: WorkerTurn,
+        (pv, req, deadline, sref, prompt): TurnLaunch,
     ) -> Result<(), String> {
         let cancel = Arc::new(AtomicBool::new(false));
-        let (flag, done) = (Arc::clone(&cancel), self.done_tx.clone());
-        let seat = worker.seat.clone();
+        let (seat, done) = (turn.seat.clone(), self.done_tx.clone());
+        let mut hooks = WorkerHooks {
+            turn,
+            cancel: Arc::clone(&cancel),
+        };
         let handle = thread::Builder::new()
             .name(format!("telar-turn-{seat}"))
             .spawn(move || {
-                let out = run_worker(worker, &launch, &flag);
+                let call = ((&pv, &req, deadline), (sref.as_deref(), prompt.as_str()));
+                let out = drive_runtime_turn(call.0, call.1, &mut hooks);
                 done.send(()).unwrap_or_default();
-                out
+                let WorkerTurn { state, rec, .. } = hooks.turn;
+                WorkerDone { state, rec, out }
             })
             .map_err(|e| format!("HOST_ERROR: cannot start the turn of {seat}: {e}"))?;
         let entry = InFlight {
@@ -180,36 +179,18 @@ impl TurnPool {
     }
 }
 
-fn run_worker(mut turn: WorkerTurn, launch: &TurnLaunch, cancel: &AtomicBool) -> WorkerDone {
-    let call = (&launch.pv, &launch.req, launch.deadline);
-    let prompt = (launch.sref.as_deref(), launch.prompt.as_str());
-    let out = drive_runtime_turn(
-        call,
-        prompt,
-        &mut WorkerHooks {
-            turn: &mut turn,
-            cancel,
-        },
-    );
-    WorkerDone {
-        state: turn.state,
-        rec: turn.rec,
-        out,
-    }
+struct WorkerHooks {
+    turn: WorkerTurn,
+    cancel: Arc<AtomicBool>,
 }
 
-struct WorkerHooks<'a> {
-    turn: &'a mut WorkerTurn,
-    cancel: &'a AtomicBool,
-}
-
-impl WorkerHooks<'_> {
+impl WorkerHooks {
     fn save(&self) -> Result<(), String> {
         write_seat_state(&self.turn.home, &self.turn.seat, &self.turn.state)
     }
 }
 
-impl AcpTurnHooks for WorkerHooks<'_> {
+impl AcpTurnHooks for WorkerHooks {
     fn on_before_spawn(&mut self) -> Result<(), String> {
         let state = &mut self.turn.state;
         if state.launch_unresolved || state.active_pgid.is_some() {
@@ -218,24 +199,21 @@ impl AcpTurnHooks for WorkerHooks<'_> {
             ));
         }
         state.launch_unresolved = true;
-        self.save().inspect_err(|_| {
-            self.turn.state.launch_unresolved = false;
-        })
+        self.save()
+            .inspect_err(|_| self.turn.state.launch_unresolved = false)
     }
 
     fn on_spawn_failed(&mut self) -> Result<(), String> {
         self.turn.state.launch_unresolved = false;
-        self.save().inspect_err(|_| {
-            self.turn.state.launch_unresolved = true;
-        })
+        self.save()
+            .inspect_err(|_| self.turn.state.launch_unresolved = true)
     }
 
     fn on_spawn(&mut self, pgid: u32) -> Result<(), String> {
         self.turn.state.active_pgid = Some(pgid);
         self.turn.state.launch_unresolved = false;
-        self.save().inspect_err(|_| {
-            self.turn.state.launch_unresolved = true;
-        })
+        self.save()
+            .inspect_err(|_| self.turn.state.launch_unresolved = true)
     }
 
     fn on_group_gone(&mut self) -> Result<(), String> {
@@ -251,7 +229,7 @@ impl AcpTurnHooks for WorkerHooks<'_> {
     }
 
     fn on_session(&mut self, sid: &str) -> Result<(), String> {
-        let turn = &mut *self.turn;
+        let turn = &mut self.turn;
         turn.state
             .profile_sessions
             .insert(turn.profile_key.clone(), sid.to_owned());

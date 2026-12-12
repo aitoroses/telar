@@ -86,27 +86,13 @@ pub(super) fn join_turns(
     turns: &mut TurnPool,
     pending_notices: &mut Vec<PendingStuckNotice>,
 ) -> Result<Option<String>, String> {
-    let mut pass_err = None;
-    let mut collected = BTreeSet::new();
-    loop {
-        let pool = (&mut *turns, &mut collected);
-        let failed = collect_turns(env, (&mut *trail, &mut *err), pool, pending_notices)?;
-        pass_err = pass_err.or(failed);
-        if turns.is_empty() {
-            return Ok(pass_err);
-        }
+    let (mut pass_err, mut collected) = (None, BTreeSet::new());
+    while !turns.is_empty() {
         turns.wait(JOIN_POLL_STEP);
+        let (pool, io) = ((&mut *turns, &mut collected), (&mut *trail, &mut *err));
+        pass_err = pass_err.or(collect_turns(env, io, pool, pending_notices)?);
     }
+    Ok(pass_err)
 }
 
 const JOIN_POLL_STEP: Duration = Duration::from_millis(25);
-
-pub(super) fn starts_no_turn(
-    config: &HostConfig,
-    (turns, collected): (&TurnPool, &BTreeSet<String>),
-    seat: &ActiveSeatInfo,
-) -> bool {
-    turns.contains(&seat.id)
-        || collected.contains(&seat.id)
-        || (turns.is_holding() && !config.seating.effective_profiles(&seat.role).is_empty())
-}

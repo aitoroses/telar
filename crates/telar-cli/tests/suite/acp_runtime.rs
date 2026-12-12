@@ -1,4 +1,8 @@
 #[cfg(test)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "unreachable_pub refuses a bare pub in a helper module of the test binary"
+)]
 pub(crate) mod tests {
     use crate::host_runners::tests::World;
     use core::time::Duration;

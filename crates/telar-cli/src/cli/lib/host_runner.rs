@@ -1,4 +1,4 @@
-use self::turn_pass::{PassEnv, collect_turns, join_turns, run_one_seat, starts_no_turn};
+use self::turn_pass::{PassEnv, collect_turns, join_turns, run_one_seat};
 use super::acp_client::{
     AcpRunOut, AcpTurnOutcome, PreparedSharedCaches, finish_acp_turn, prepare_acp_turn,
 };
@@ -15,7 +15,7 @@ use super::host_lease::{self, Admission};
 use super::refusal::{cli_refusal, render_refusal};
 use super::runner_impl::RunnerRegistry;
 use super::seat_identity::is_manual_seat;
-use super::turn_pool::{TurnLaunch, TurnMeta, TurnPool, WorkerDone, WorkerTurn};
+use super::turn_pool::{TurnMeta, TurnPool, WorkerDone, WorkerTurn};
 use core::time::Duration;
 use core::{mem, slice};
 use serde_json::{Map, Value, json};
@@ -34,9 +34,7 @@ use telar_core::protocol::{
 use telar_core::seat::{SeatHolder, SeatId, SeatKey, SeatLabels, SeatRecord};
 use telar_core::trail::{Entry, Fact, MessageOrigin, Seq, TrailStore, WorkOutcome};
 use telar_core::world::{AllowedCommand, Clock, GrantIssuer, ManualClock, PowerKind, TimestampMs};
-use telar_powers::process::{
-    CommandOutput, CommandRequest, ProcessPower, StdioRequest, is_pgid_gone,
-};
+use telar_powers::process::{CommandOutput, CommandRequest, ProcessPower, is_pgid_gone};
 use telar_scenario::explore::stranded_cases;
 use telar_std::host::{
     RelayRefusal, RunnerOp, RunnerReport, RunnerState, SeatAddress, SeatCli, SeatRef,
@@ -531,17 +529,12 @@ pub(super) fn run_seat_turn_pass(
         if !matches!(pass_err, Ok(None)) {
             break;
         }
-        if starts_no_turn(config, (turns, &collected), seat) {
+        let held = turns.is_holding() && !config.seating.effective_profiles(&seat.role).is_empty();
+        if held || turns.contains(&seat.id) || collected.contains(&seat.id) {
             continue;
         }
-        let job = (seat.clone(), None);
-        pass_err = run_one_seat(
-            &env,
-            (&mut *trail, &mut *err),
-            turns,
-            job,
-            &mut pending_notices,
-        );
+        let (job, io) = ((seat.clone(), None), (&mut *trail, &mut *err));
+        pass_err = run_one_seat(&env, io, turns, job, &mut pending_notices);
     }
     if turns.mode() == HostMode::Once {
         let joined = join_turns(&env, (&mut *trail, &mut *err), turns, &mut pending_notices);
@@ -2413,12 +2406,6 @@ fn runtime_route(profile: &ProfileConfig) -> SeatRunnerRoute {
     }
 }
 
-fn pin_leased_account(req: &mut StdioRequest, profile: &ProfileConfig) {
-    req.env.retain(|(key, _)| key != "TELAR_ACCOUNT");
-    req.env
-        .push(("TELAR_ACCOUNT".to_owned(), profile.account.clone()));
-}
-
 fn execute_one_profile_turn(
     ctx: &mut SeatPassCtx<'_>,
     profile: &ProfileConfig,
@@ -2435,15 +2422,18 @@ fn execute_one_profile_turn(
     ctx.home
         .write_seat_runner(&ctx.seat.id, &runtime_route(profile))?;
     let inp = (sref.as_deref(), prompt.as_str(), &root, &caches, timeout);
-    let (pv, mut req, deadline, eff_prompt) =
+    let (pv, mut req, dl, eff_prompt) =
         match prepare_acp_turn((ctx.registry, &ctx.trail.engine), (&seat, profile), inp) {
             Ok(p) => p,
             Err(e) => {
-                return fail_runtime_turn(ctx, state, (prev, sref.as_deref(), digest), tb, &e);
+                return fail_runtime_turn(ctx, state, (prev, sref.as_deref(), digest), tb, &e)
+                    .map(drop);
             }
         };
     if state.lease.is_some() {
-        pin_leased_account(&mut req, profile);
+        req.env.retain(|(key, _)| key != "TELAR_ACCOUNT");
+        req.env
+            .push(("TELAR_ACCOUNT".to_owned(), profile.account.clone()));
     }
     let start_seq = trail_head_seq(&ctx.trail.engine)?;
     let rec = begin_runtime_turn(ctx, state, (sref.as_deref(), digest, tb), (&woken, rec_opt))?;
@@ -2467,14 +2457,9 @@ fn execute_one_profile_turn(
         woken,
         lease: state.lease.clone(),
     };
-    let launch = TurnLaunch {
-        pv,
-        req,
-        deadline,
-        sref,
-        prompt: eff_prompt,
-    };
-    Ok(ctx.turns.start(meta, worker, launch)?)
+    Ok(ctx
+        .turns
+        .start(meta, worker, (pv, req, dl, sref, eff_prompt))?)
 }
 
 fn adopt_turn_session_and_ask(
@@ -2570,8 +2555,7 @@ fn finish_profile_turn(
         Ok(r) => r,
         Err(e) => {
             let cur = out.2.get("session").and_then(Value::as_str).or(sref);
-            return fail_runtime_turn(ctx, state, (prev, cur, digest), tb, &e)
-                .map(|()| ProfileTurnStep::Done);
+            return fail_runtime_turn(ctx, state, (prev, cur, digest), tb, &e);
         }
     };
     if !rep.runner_ref.is_empty() {
@@ -2676,7 +2660,7 @@ fn fail_runtime_turn(
     (prev, sref, digest): WakeMeta<'_>,
     tb: u64,
     err: &str,
-) -> Result<(), SeatPassError> {
+) -> Result<ProfileTurnStep, SeatPassError> {
     state.last_state = RunnerState::Idle;
     state.in_flight_cases.clear();
     write_seat_state(ctx.home, &ctx.seat.id, state)?;
@@ -2688,6 +2672,7 @@ fn fail_runtime_turn(
         state.last_reply.clone(),
         (digest, err, None),
     )
+    .map(|()| ProfileTurnStep::Done)
 }
 
 fn begin_runtime_turn(

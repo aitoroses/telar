@@ -84,13 +84,11 @@ impl Supervisor {
     }
 
     fn hold_turns(&mut self, new_turns: NewTurns) {
-        for session in self
+        let sessions = self
             .instances
             .values_mut()
-            .filter_map(|i| i.session.as_mut())
-        {
-            session.hold_turns(new_turns);
-        }
+            .filter_map(|i| i.session.as_mut());
+        sessions.for_each(|session| session.hold_turns(new_turns));
     }
 
     fn sync_registered(&mut self, cli_env: &CliEnv, clock: &ClockPower) -> Result<(), String> {
@@ -244,10 +242,8 @@ fn drain_instance(inst: &mut SupervisedInstance, clock: &ClockPower) {
         .as_mut()
         .map_or(Ok(()), |s| s.collect_turns(clock, &mut log, HostMode::Loop));
     if !log.buf.is_empty() {
-        drop(
-            inst.home
-                .append_host_log(&String::from_utf8_lossy(&log.buf)),
-        );
+        let text = String::from_utf8_lossy(&log.buf);
+        drop(inst.home.append_host_log(&text));
     }
     if let Err(msg) = result {
         record_fault(inst, clock, &msg);
@@ -377,16 +373,17 @@ fn run_instance_pass(
         inst.home
             .record_disk_budget(loaded.config.disk_budget_bytes)?;
         ensure_trail_initialized(&loaded.config, &loaded.plugins, &inst.home)?;
-        let dir = inst.config_dir.clone();
-        let session = HostSession::from_loaded(dir, loaded, inst.home.clone(), None);
-        inst.session = Some(match mode {
-            HostMode::Once => session.join_turns(),
-            HostMode::Loop => session,
-        });
+        inst.session = Some(HostSession::from_loaded(
+            inst.config_dir.clone(),
+            loaded,
+            inst.home.clone(),
+            None,
+        ));
     }
     let Some(session) = inst.session.as_mut() else {
         return Err(String::from("HOST_ERROR: host state failed to load"));
     };
+    session.set_turn_mode(mode);
     let _ = session.run_pass(log)?;
     Ok(session.poll_interval_ms())
 }

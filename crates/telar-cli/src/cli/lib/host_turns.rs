@@ -34,6 +34,10 @@ impl HostSession {
         let _held = self.turns.hold(new_turns);
     }
 
+    pub(in super::super) const fn set_turn_mode(&mut self, mode: HostMode) {
+        let _mode = self.turns.set_mode(mode);
+    }
+
     pub(super) fn end_after_error(
         &mut self,
         clock: &dyn Clock,
@@ -54,31 +58,22 @@ impl HostSession {
         if self.turns.is_empty() {
             return Ok(());
         }
-        let before = self.turns.hold(NewTurns::Hold);
-        let collected = self.collect_held(clock, err, mode);
-        let _held = self.turns.hold(before);
+        let (held, mode) = (self.turns.hold(NewTurns::Hold), self.turns.set_mode(mode));
+        let collected = self.collect_held(clock, err);
+        let _restored = (self.turns.hold(held), self.turns.set_mode(mode));
         if collected.is_err() {
             drop(self.close(err));
         }
         collected
     }
 
-    fn collect_held(
-        &mut self,
-        clock: &dyn Clock,
-        err: &mut impl Write,
-        mode: HostMode,
-    ) -> Result<(), String> {
+    fn collect_held(&mut self, clock: &dyn Clock, err: &mut impl Write) -> Result<(), String> {
         let _ = self.sync_or_open(err)?;
         let opened = self
             .opened
             .as_mut()
             .ok_or("HOST_ERROR: host trail session is not open")?;
-        let mode = self.turns.set_mode(mode);
         let pass = (&[][..], &mut self.turns);
-        let collected =
-            run_seat_turn_pass(&self.loaded.config, &self.home, clock, (opened, err), pass);
-        let _mode = self.turns.set_mode(mode);
-        collected.map(drop)
+        run_seat_turn_pass(&self.loaded.config, &self.home, clock, (opened, err), pass).map(drop)
     }
 }
