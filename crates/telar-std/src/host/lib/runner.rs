@@ -343,6 +343,14 @@ pub struct HeldRef {
     pub spilled: BTreeMap<String, String>,
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes a field reference"
+)]
+const fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SeatRunnerState {
@@ -360,6 +368,12 @@ pub struct SeatRunnerState {
     pub in_flight_cases: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub runtime_state: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub active_profile_index: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profile_sessions: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profile_retry_after_ms: BTreeMap<String, i64>,
 }
 
 impl SeatRunnerState {
@@ -1145,5 +1159,34 @@ mod tests {
         st.apply_wake_for_cases(&rep(RunnerState::Working), cases);
         st.mark_lost("t-1");
         assert_eq!(st.in_flight_cases, Vec::<String>::new());
+    }
+
+    #[test]
+    fn seat_runner_state_persists_profile_failover_fields_with_backwards_compatible_defaults() {
+        let legacy: SeatRunnerState =
+            serde_json::from_str(r#"{"completedTurns":1,"lastState":"idle"}"#).unwrap();
+        assert_eq!(legacy.active_profile_index, 0);
+        assert!(legacy.profile_sessions.is_empty());
+        assert!(legacy.profile_retry_after_ms.is_empty());
+        let encoded_legacy = serde_json::to_string(&legacy).unwrap();
+        assert!(!encoded_legacy.contains("activeProfileIndex"));
+        assert!(!encoded_legacy.contains("profileSessions"));
+        assert!(!encoded_legacy.contains("profileRetryAfterMs"));
+
+        let mut st = SeatRunnerState {
+            active_profile_index: 1,
+            ..SeatRunnerState::default()
+        };
+        st.profile_sessions.insert(
+            String::from("telar.std/runtime/acp/1@acct-1"),
+            String::from("sess-1"),
+        );
+        st.profile_retry_after_ms.insert(
+            String::from("telar.std/runtime/acp/1@acct-1"),
+            4_070_908_800_000,
+        );
+        let round: SeatRunnerState =
+            serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
+        assert_eq!(round, st);
     }
 }

@@ -3,6 +3,7 @@ mod tests {
     use crate::host_runners::tests::World;
     use core::time::Duration;
     use serde_json::{Value, json};
+    use std::collections::BTreeMap;
     use std::fs::{self, File};
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
@@ -102,7 +103,10 @@ for raw in sys.stdin:
             if perm_line:
                 log({"permReply": json.loads(perm_line)})
         if script.get("failReason"):
-            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": script["failReason"]}})
+            err_obj = {"code": script.get("failCode", -32000), "message": script["failReason"]}
+            if "failData" in script:
+                err_obj["data"] = script["failData"]
+            send({"jsonrpc": "2.0", "id": mid, "error": err_obj})
             continue
         if script.get("bogusUsageUpdateCost"):
             send({"jsonrpc": "2.0", "method": "session/update", "params": {
@@ -171,6 +175,10 @@ for raw in sys.stdin:
             res["usage"] = script["usage"]
         if "meta" in script:
             res["_meta"] = script["meta"]
+        if "retryAfter" in script:
+            res["retryAfter"] = script["retryAfter"]
+        if "reason" in script:
+            res["reason"] = script["reason"]
         send({"jsonrpc": "2.0", "id": mid, "result": res})
 "#;
 
@@ -1541,6 +1549,538 @@ for raw in sys.stdin:
                 .unwrap()
                 .len(),
             1
+        );
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    fn write_named_fake_acp(w: &World, name: &str, script_cfg: &Value) -> (String, String) {
+        let exe = w.bin.join("fake-acp");
+        if !exe.exists() {
+            write_exec(&exe, FAKE_ACP_PY);
+        }
+        let cfg_path = w.dir.join(format!("fake-acp-{name}.json"));
+        fs::write(&cfg_path, serde_json::to_string_pretty(script_cfg).unwrap()).unwrap();
+        (exe.display().to_string(), cfg_path.display().to_string())
+    }
+
+    fn install_acp_reviewer_profiles(w: &World, steps_kind: Steps, profiles_json: &str) {
+        let steps = match steps_kind {
+            Steps::Two => {
+                r#"states: ["open", "mid", "done"], start: "open", final: ["done"], steps: [step("step1", { from: "open", to: "mid", needs: [answer(reviewer, empty)] }), step("step2", { from: "mid", to: "done", needs: [answer(reviewer, empty)] })]"#
+            }
+            Steps::One => {
+                r#"states: ["open", "done"], start: "open", final: ["done"], steps: [step("finish", { from: "open", to: "done", needs: [answer(reviewer, empty)] })]"#
+            }
+        };
+        let inst = format!(
+            "import {{ answer, contract, defineClass, defineInstallation, fields, installation, protocol, role, step, t }} from \"telar/spec\";\nimport {{ acpRuntime }} from \"telar/std\";\nconst reviewer = role(\"reviewer\", {{ view: \"all\" }});\nconst ops = defineClass(\"ops\", {{ authorized: [reviewer] }});\nconst empty = contract(\"empty\", {{}});\nconst review = protocol(\"review\", {{ data: fields({{ title: t.string({{ nonEmpty: true }}) }}), {steps} }});\nexport const acme = defineInstallation({{ name: \"acme\", runtimes: [acpRuntime], spec: () => installation({{ name: \"acme\", roles: [reviewer], classes: [ops], protocols: [review], root: review, roster: {{ seating: {{}}, caps: {{}}, bindings: {{ reviewer: {{ by: \"case\" }} }} }} }}) }});\nexport const {{ declare, call }} = acme;\n"
+        );
+        fs::write(w.dir.join("installation.ts"), inst).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let config = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"Review PR\" }} }}], seating: {{ roles: {{ reviewer: {{ mode: \"turn\", profiles: {profiles_json} }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+    }
+
+    fn two_profile_json(
+        (exe1, cfg1): (&str, &str),
+        (exe2, cfg2): (&str, &str),
+        pricing: &Value,
+    ) -> Value {
+        json!([
+            {
+                "runtime": "telar.std/runtime/acp/1",
+                "account": "acct-1",
+                "cfg": { "executable": exe1, "args": [cfg1], "pricing": pricing }
+            },
+            {
+                "runtime": "telar.std/runtime/acp/1",
+                "account": "acct-2",
+                "cfg": { "executable": exe2, "args": [cfg2], "pricing": pricing }
+            }
+        ])
+    }
+
+    fn assert_pid_gone(pid_path: &Path) {
+        let pid: u32 = fs::read_to_string(pid_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "agent pid {pid} still exists"
+        );
+    }
+
+    fn prompt_count(log_path: &Path) -> usize {
+        read_acp_log(log_path)
+            .iter()
+            .filter(|e| e["method"] == "session/prompt")
+            .count()
+    }
+
+    fn read_next_retry_at_ms(w: &World, seat: &str) -> i64 {
+        let p = w.xdg[2].join("telar/acme/runner-errors.json");
+        let map: BTreeMap<String, Value> =
+            serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap();
+        serde_json::from_value(map[seat]["nextRetryAtMs"].clone()).unwrap()
+    }
+
+    fn setup_two_profiles(w: &World, steps: Steps, cfg1: &Value, cfg2: &Value, pricing: &Value) {
+        let p1 = write_named_fake_acp(w, "p1", cfg1);
+        let p2 = write_named_fake_acp(w, "p2", cfg2);
+        let profiles = two_profile_json((&p1.0, &p1.1), (&p2.0, &p2.1), pricing);
+        install_acp_reviewer_profiles(w, steps, &profiles.to_string());
+    }
+
+    #[test]
+    fn acp_limited_first_profile_fails_over_to_second_profile() {
+        let w = World::new("acp-failover-answer");
+        let (log1, log2) = (w.dir.join("acp-1.jsonl"), w.dir.join("acp-2.jsonl"));
+        let (pid1, pid2) = (w.dir.join("p1.pid"), w.dir.join("p2.pid"));
+        let c1 = json!({
+            "log": log1.display().to_string(),
+            "pidFile": pid1.display().to_string(),
+            "turns": [{ "sessionId": "sess-acct-1", "stopReason": "rate_limited", "retryAfter": "2099-01-01T00:00:00Z", "reason": "quota window exhausted" }]
+        });
+        let c2 = json!({
+            "log": log2.display().to_string(),
+            "pidFile": pid2.display().to_string(),
+            "telarBin": telar_bin_str(),
+            "answerFile": w.dir.join("ans.json").display().to_string(),
+            "turns": [{ "sessionId": "sess-acct-2", "currentModelId": "model-a", "promptChunks": ["approved on acct-2"], "answerCase": "c-000001", "usage": { "inputTokens": 1000, "outputTokens": 200 } }]
+        });
+        setup_two_profiles(
+            &w,
+            Steps::One,
+            &c1,
+            &c2,
+            &json!({ "model-a": { "input": 2, "output": 10 } }),
+        );
+        w.telar().arg("check").assert().code(0);
+        w.host_once();
+
+        assert!(
+            w.payloads("case-closed")
+                .iter()
+                .any(|c| c["state"] == json!("done")),
+            "expected case c-000001 to close as done"
+        );
+        assert_eq!(prompt_count(&log1), 1);
+        assert_eq!(prompt_count(&log2), 1);
+        assert_pid_gone(&pid1);
+        assert_pid_gone(&pid2);
+    }
+
+    fn assert_work_meta(work: &Value, outcome: &str, profile: &str, session: &str) {
+        assert_eq!(work["outcome"], json!(outcome));
+        assert_eq!(work["profile"], json!(profile));
+        assert_eq!(work["session"], json!(session));
+    }
+
+    #[test]
+    fn acp_failover_records_limited_turn_then_second_profile_session_usage_and_cost() {
+        let w = World::new("acp-failover-trail");
+        let (log1, log2) = (w.dir.join("acp-1.jsonl"), w.dir.join("acp-2.jsonl"));
+        let c1 = json!({ "log": log1.display().to_string(), "turns": [{ "sessionId": "sess-lim-1", "stopReason": "rate_limited", "retryAfter": "2099-01-01T00:00:00Z" }] });
+        let c2 = json!({ "log": log2.display().to_string(), "telarBin": telar_bin_str(), "answerFile": w.dir.join("ans.json").display().to_string(), "turns": [{ "sessionId": "sess-ok-2", "currentModelId": "model-a", "promptChunks": ["done on p2"], "answerCase": "c-000001", "usage": { "inputTokens": 2000, "outputTokens": 500, "cachedReadTokens": 1000 } }] });
+        let pricing = json!({ "model-a": { "input": 2, "output": 10, "cacheRead": 0.5 } });
+        setup_two_profiles(&w, Steps::One, &c1, &c2, &pricing);
+        w.host_once();
+
+        let works = w.payloads("work-recorded");
+        assert_eq!(works.len(), 2, "works={works:?}");
+        assert_work_meta(
+            &works[0],
+            "limited",
+            "telar.std/runtime/acp/1@acct-1",
+            "sess-lim-1",
+        );
+        assert_work_meta(
+            &works[1],
+            "done",
+            "telar.std/runtime/acp/1@acct-2",
+            "sess-ok-2",
+        );
+        assert_eq!(works[1]["evidence"]["readingsScope"], json!("turn"));
+        let r = &works[1]["evidence"]["readings"];
+        assert_eq!(r["tokens.input"], json!(2000));
+        assert_eq!(r["tokens.output"], json!(500));
+        assert_eq!(r["tokens.cacheRead"], json!(1000));
+        assert!((r["usd"].as_f64().unwrap() - 0.0095).abs() < 1e-9);
+        let out = w
+            .telar()
+            .args(["case", "c-000001", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["cost"]["turns"], json!(2));
+        assert_eq!(doc["cost"]["unknownTurns"], json!(1));
+        assert!((doc["cost"]["usd"].as_f64().unwrap() - 0.0095).abs() < 1e-9);
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn acp_failover_never_loads_another_profiles_session() {
+        let w = World::new("acp-failover-session-isolation");
+        let (log1, log2) = (w.dir.join("acp-1.jsonl"), w.dir.join("acp-2.jsonl"));
+        let c1 = json!({
+            "log": log1.display().to_string(),
+            "counterFile": w.dir.join("c1.txt").display().to_string(),
+            "turns": [{ "sessionId": "sess-first-only", "stopReason": "rate_limited", "retryAfter": "2099-01-01T00:00:00Z" }]
+        });
+        let c2 = json!({
+            "log": log2.display().to_string(),
+            "counterFile": w.dir.join("c2.txt").display().to_string(),
+            "telarBin": telar_bin_str(),
+            "answerFile": w.dir.join("ans.json").display().to_string(),
+            "turns": [
+                { "sessionId": "sess-second-only", "currentModelId": "model-a", "promptChunks": ["step1"], "answerCase": "c-000001", "usage": { "inputTokens": 100, "outputTokens": 50 } },
+                { "currentModelId": "model-a", "promptChunks": ["step2"], "answerCase": "c-000001", "usage": { "inputTokens": 120, "outputTokens": 60 } }
+            ]
+        });
+        setup_two_profiles(
+            &w,
+            Steps::Two,
+            &c1,
+            &c2,
+            &json!({ "model-a": { "input": 1, "output": 2 } }),
+        );
+        w.host_once();
+        w.host_once();
+
+        let rpc2 = read_acp_log(&log2);
+        let methods2: Vec<&str> = rpc2.iter().filter_map(|e| e["method"].as_str()).collect();
+        assert_eq!(
+            methods2,
+            vec![
+                "initialize",
+                "session/new",
+                "session/prompt",
+                "initialize",
+                "session/load",
+                "session/prompt"
+            ]
+        );
+        let loads2: Vec<&Value> = rpc2
+            .iter()
+            .filter(|e| e["method"] == "session/load")
+            .collect();
+        assert_eq!(loads2.len(), 1);
+        assert_eq!(loads2[0]["params"]["sessionId"], json!("sess-second-only"));
+        assert!(
+            !read_acp_log(&log1)
+                .iter()
+                .any(|e| e["method"] == "session/load")
+        );
+    }
+
+    #[test]
+    fn acp_all_profiles_limited_stops_the_pass_and_backs_off() {
+        let w = World::new("acp-all-limited");
+        let (log1, log2) = (w.dir.join("acp-1.jsonl"), w.dir.join("acp-2.jsonl"));
+        let c1 = json!({
+            "log": log1.display().to_string(),
+            "turns": [{ "sessionId": "sess-a1", "stopReason": "rate_limited", "retryAfter": "2099-01-01T00:00:00Z", "reason": "acct-1 limited" }]
+        });
+        let c2 = json!({
+            "log": log2.display().to_string(),
+            "turns": [{ "sessionId": "sess-a2", "stopReason": "rate_limited", "retryAfter": "2099-01-02T00:00:00Z", "reason": "acct-2 limited" }]
+        });
+        setup_two_profiles(
+            &w,
+            Steps::One,
+            &c1,
+            &c2,
+            &json!({ "model-a": { "input": 1, "output": 2 } }),
+        );
+        let stderr = w.host_once_stderr();
+        assert!(stderr.contains("acct-2 limited"), "stderr={stderr}");
+
+        assert_eq!((prompt_count(&log1), prompt_count(&log2)), (1, 1));
+        let works = w.payloads("work-recorded");
+        assert_eq!(works.len(), 2);
+        assert_eq!(
+            (&works[0]["outcome"], &works[1]["outcome"]),
+            (&json!("limited"), &json!("limited"))
+        );
+        let next_retry = read_next_retry_at_ms(&w, "s-000001");
+        assert!(next_retry >= 4_070_908_800_000, "next_retry={next_retry}");
+
+        w.host_once();
+        assert_eq!(w.payloads("work-recorded").len(), 2);
+        assert_eq!((prompt_count(&log1), prompt_count(&log2)), (1, 1));
+    }
+
+    fn expire_profile_cooldown(w: &World, seat: &str, profile_key: &str) {
+        let st_path = w.xdg[2].join(format!("telar/acme/seats/{seat}.json"));
+        let mut st: Value = serde_json::from_str(&fs::read_to_string(&st_path).unwrap()).unwrap();
+        st["profileRetryAfterMs"][profile_key] = json!(1);
+        fs::write(&st_path, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+        clear_retry_backoff(w, seat);
+    }
+
+    #[test]
+    fn acp_limited_profile_retry_after_expires_and_recovers() {
+        let w = World::new("acp-retry-after-recover");
+        let (log1, log2) = (w.dir.join("acp-1.jsonl"), w.dir.join("acp-2.jsonl"));
+        let c1 = json!({
+            "log": log1.display().to_string(),
+            "counterFile": w.dir.join("c1.txt").display().to_string(),
+            "telarBin": telar_bin_str(),
+            "answerFile": w.dir.join("ans.json").display().to_string(),
+            "turns": [
+                { "sessionId": "sess-rec-1", "stopReason": "rate_limited", "retryAfter": "2099-01-01T00:00:00Z" },
+                { "currentModelId": "model-a", "promptChunks": ["recovered p1"], "answerCase": "c-000001", "usage": { "inputTokens": 300, "outputTokens": 100 } }
+            ]
+        });
+        let c2 = json!({
+            "log": log2.display().to_string(),
+            "counterFile": w.dir.join("c2.txt").display().to_string(),
+            "telarBin": telar_bin_str(),
+            "answerFile": w.dir.join("ans.json").display().to_string(),
+            "turns": [
+                { "sessionId": "sess-rec-2", "currentModelId": "model-a", "promptChunks": ["step1 p2"], "answerCase": "c-000001", "usage": { "inputTokens": 200, "outputTokens": 50 } },
+                { "stopReason": "rate_limited", "retryAfter": "2099-01-02T00:00:00Z" }
+            ]
+        });
+        setup_two_profiles(
+            &w,
+            Steps::Two,
+            &c1,
+            &c2,
+            &json!({ "model-a": { "input": 1, "output": 2 } }),
+        );
+        w.host_once();
+        drop(w.host_once_stderr());
+        assert_eq!(prompt_count(&log1), 1);
+
+        expire_profile_cooldown(&w, "s-000001", "telar.std/runtime/acp/1@acct-1");
+        w.host_once();
+
+        let rpc1 = read_acp_log(&log1);
+        assert_eq!(prompt_count(&log1), 2);
+        let load1 = rpc1.iter().find(|e| e["method"] == "session/load").unwrap();
+        assert_eq!(load1["params"]["sessionId"], json!("sess-rec-1"));
+        let works = w.payloads("work-recorded");
+        assert_eq!(works.len(), 4);
+        assert_work_meta(
+            &works[3],
+            "done",
+            "telar.std/runtime/acp/1@acct-1",
+            "sess-rec-1",
+        );
+    }
+
+    #[test]
+    fn check_rejects_invalid_second_profile() {
+        let w = World::new("acp-check-bad-second");
+        let profiles = json!([
+            { "runtime": "telar.std/runtime/acp/1", "account": "acct-1", "cfg": { "executable": "ok-bin" } },
+            { "runtime": "telar.std/runtime/acp/1", "account": "acct-2", "cfg": { "executable": "" } }
+        ]);
+        install_acp_reviewer_profiles(&w, Steps::One, &profiles.to_string());
+        let out = w.telar().args(["check", "--json"]).output().unwrap();
+        assert!(!out.status.success());
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["error"]["code"], json!("INVALID_SEATING"));
+        let msg = doc["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("profiles[1].cfg"), "msg={msg}");
+
+        let bad_rt = json!([
+            { "runtime": "telar.std/runtime/acp/1", "account": "acct-1", "cfg": { "executable": "ok-bin" } },
+            { "runtime": "acme/runtime/missing/1", "account": "acct-2", "cfg": {} }
+        ]);
+        let config = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"review\", data: {{ title: \"Bad RT\" }} }}], seating: {{ roles: {{ reviewer: {{ mode: \"turn\", profiles: {bad_rt} }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+        let out2 = w.telar().args(["check", "--json"]).output().unwrap();
+        assert!(!out2.status.success());
+        let doc2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+        assert_eq!(doc2["error"]["code"], json!("UNKNOWN_RUNTIME"));
+        let msg2 = doc2["error"]["message"].as_str().unwrap();
+        assert!(msg2.contains("profiles[1].runtime"), "msg2={msg2}");
+    }
+
+    #[test]
+    fn check_rejects_duplicate_profile_identity() {
+        let w = World::new("acp-check-dup-profile");
+        let dup = json!([
+            { "runtime": "telar.std/runtime/acp/1", "account": "acct-1", "cfg": { "executable": "bin-a", "args": ["--one"] } },
+            { "runtime": "telar.std/runtime/acp/1", "account": "acct-1", "cfg": { "executable": "bin-b", "args": ["--two"] } }
+        ]);
+        install_acp_reviewer_profiles(&w, Steps::One, &dup.to_string());
+        let out = w.telar().args(["check", "--json"]).output().unwrap();
+        assert!(!out.status.success());
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["error"]["code"], json!("INVALID_SEATING"));
+        let msg = doc["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("seating.roles.reviewer.profiles[1]"),
+            "msg={msg}"
+        );
+        assert!(msg.contains("duplicate profile"), "msg={msg}");
+    }
+
+    #[test]
+    fn acp_structured_429_rpc_error_fails_over_to_second_profile() {
+        let w = World::new("acp-structured-429-failover");
+        let (log1, log2) = (w.dir.join("acp-1.jsonl"), w.dir.join("acp-2.jsonl"));
+        let c1 = json!({
+            "log": log1.display().to_string(),
+            "turns": [{ "sessionId": "sess-429-1", "failCode": 429, "failReason": "Request failed", "failData": { "retryAfter": "2099-01-01T00:00:00Z" } }]
+        });
+        let c2 = json!({
+            "log": log2.display().to_string(),
+            "telarBin": telar_bin_str(),
+            "answerFile": w.dir.join("ans.json").display().to_string(),
+            "turns": [{ "sessionId": "sess-429-2", "currentModelId": "model-a", "promptChunks": ["step1 ok on acct-2"], "answerCase": "c-000001", "usage": { "inputTokens": 600, "outputTokens": 150 } }]
+        });
+        setup_two_profiles(
+            &w,
+            Steps::Two,
+            &c1,
+            &c2,
+            &json!({ "model-a": { "input": 2, "output": 10 } }),
+        );
+        w.telar().arg("check").assert().code(0);
+        w.host_once();
+
+        let works = w.payloads("work-recorded");
+        assert_eq!(works.len(), 2, "works={works:?}");
+        assert_work_meta(
+            &works[0],
+            "limited",
+            "telar.std/runtime/acp/1@acct-1",
+            "sess-429-1",
+        );
+        assert_work_meta(
+            &works[1],
+            "done",
+            "telar.std/runtime/acp/1@acct-2",
+            "sess-429-2",
+        );
+        assert_eq!((prompt_count(&log1), prompt_count(&log2)), (1, 1));
+        let st = read_seat_state_json(&w, "s-000001");
+        assert_eq!(
+            st["profileRetryAfterMs"]["telar.std/runtime/acp/1@acct-1"],
+            json!(4_070_908_800_000_i64)
+        );
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    fn first_prompt_text(log_path: &Path) -> String {
+        read_acp_log(log_path)
+            .into_iter()
+            .find(|e| e["method"] == "session/prompt")
+            .unwrap()["params"]["prompt"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn acp_limited_turn_paying_debt_does_not_reprompt_fallback_on_next_idle_pass() {
+        let w = World::new("acp-failover-fresh-digest");
+        let (log1, log2) = (w.dir.join("acp-1.jsonl"), w.dir.join("acp-2.jsonl"));
+        let c1 = json!({
+            "log": log1.display().to_string(),
+            "telarBin": telar_bin_str(),
+            "answerFile": w.dir.join("ans.json").display().to_string(),
+            "turns": [{ "sessionId": "sess-step1-lim", "answerCase": "c-000001", "stopReason": "rate_limited", "retryAfter": "2099-01-01T00:00:00Z" }]
+        });
+        let c2 = json!({
+            "log": log2.display().to_string(),
+            "turns": [{ "sessionId": "sess-step2-idle", "currentModelId": "model-a", "promptChunks": ["did not answer step2"], "usage": { "inputTokens": 400, "outputTokens": 100 } }]
+        });
+        setup_two_profiles(
+            &w,
+            Steps::Two,
+            &c1,
+            &c2,
+            &json!({ "model-a": { "input": 2, "output": 10 } }),
+        );
+        w.host_once();
+
+        let works = w.payloads("work-recorded");
+        assert_eq!(works.len(), 2, "works={works:?}");
+        assert_work_meta(
+            &works[0],
+            "limited",
+            "telar.std/runtime/acp/1@acct-1",
+            "sess-step1-lim",
+        );
+        assert_work_meta(
+            &works[1],
+            "done",
+            "telar.std/runtime/acp/1@acct-2",
+            "sess-step2-idle",
+        );
+        assert_eq!((prompt_count(&log1), prompt_count(&log2)), (1, 1));
+
+        w.host_once();
+
+        assert_eq!((prompt_count(&log1), prompt_count(&log2)), (1, 1));
+        assert_eq!(w.payloads("work-recorded").len(), 2);
+        let turn_path = w.xdg[2].join("telar/acme/turns/s-000001.json");
+        let turn: Value = serde_json::from_str(&fs::read_to_string(turn_path).unwrap()).unwrap();
+        assert_eq!(turn["phase"], json!("stuck"));
+        let short: String = turn["digest"].as_str().unwrap().chars().take(12).collect();
+        assert!(first_prompt_text(&log2).contains(&short));
+        assert!(!first_prompt_text(&log1).contains(&short));
+        w.telar().arg("replay").assert().code(0);
+    }
+
+    #[test]
+    fn single_profile_and_legacy_runner_seating_unchanged() {
+        let w = World::new("acp-single-and-legacy");
+        let log_path = w.dir.join("acp.jsonl");
+        let (exe, cfg_path) = write_fake_acp(
+            &w,
+            &json!({
+                "log": log_path.display().to_string(),
+                "telarBin": telar_bin_str(),
+                "answerFile": w.dir.join("ans.json").display().to_string(),
+                "turns": [{
+                    "sessionId": "sess-single-1",
+                    "currentModelId": "model-a",
+                    "promptChunks": ["single-ok"],
+                    "answerCase": "c-000002",
+                    "usage": { "inputTokens": 400, "outputTokens": 100 }
+                }]
+            }),
+        );
+        fs::write(w.dir.join("installation.ts"), LEGACY_AND_ACP_INST).unwrap();
+        w.telar()
+            .args(["init", "./installation.ts"])
+            .assert()
+            .code(0);
+        let cfg = json!({ "executable": exe, "args": [cfg_path], "pricing": { "model-a": { "input": 2, "output": 10 } } });
+        let config = format!(
+            "import {{ acme }} from \"./installation.ts\";\nexport default acme.config({{ name: \"acme\", initialCases: [{{ kind: \"open\", protocol: \"work\", data: {{ title: \"Legacy\" }} }}, {{ kind: \"open\", protocol: \"review\", data: {{ title: \"Single ACP\" }} }}], seating: {{ roles: {{ worker: {{ runner: \"acme/runner/fake/1\" }}, reviewer: {{ mode: \"turn\", profile: {{ runtime: \"telar.std/runtime/acp/1\", account: \"acct-single\", cfg: {cfg} }} }} }} }} }} as never);\n"
+        );
+        fs::write(w.dir.join("telar.config.ts"), config).unwrap();
+        w.telar().arg("check").assert().code(0);
+        w.host_once();
+
+        let works = w.payloads("work-recorded");
+        assert_eq!(works.len(), 2, "works={works:?}");
+        assert!(works.iter().any(|wk| {
+            wk["session"] == json!("sess-single-1")
+                && wk["outcome"] == json!("done")
+                && wk["profile"] == json!("telar.std/runtime/acp/1@acct-single")
+        }));
+        assert!(
+            works
+                .iter()
+                .any(|wk| wk["work_id"].as_str().is_some_and(|s| s.starts_with("lw-")))
         );
         w.telar().arg("replay").assert().code(0);
     }

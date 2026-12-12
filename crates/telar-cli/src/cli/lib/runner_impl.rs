@@ -1,4 +1,6 @@
-use super::config::{HostConfig, ProfileConfig, SeatingConfig, SeatingMode, parse_seating};
+use super::config::{
+    HostConfig, ProfileConfig, RoleSeatingConfig, SeatingConfig, SeatingMode, parse_seating,
+};
 use super::files_bridge::GrantedJsFilesBridge;
 use super::home::{InstallationHome, files_for_dir};
 use super::host_runner::{EndRequest, PollRequest, WakeRequest};
@@ -245,7 +247,7 @@ pub(super) fn uncovered_owing_roles(
                 .is_some_and(|rc| rc.mode == SeatingMode::Manual);
             !manual
                 && seating.effective_runner(role).is_none()
-                && seating.effective_profile(role).is_none()
+                && seating.effective_profiles(role).is_empty()
         })
         .collect()
 }
@@ -337,8 +339,8 @@ fn check_role_seating(
 ) -> Result<(), Refusal> {
     let mut uncovered = BTreeSet::new();
     for (role, rc) in &seating.roles {
-        if let Some(profile) = rc.profile.as_ref() {
-            check_role_profile(transport, (role, profile, rc.run_mode.as_deref()), runtimes)?;
+        if !rc.profiles.is_empty() {
+            check_role_profiles(transport, (role, rc), runtimes)?;
             continue;
         }
         if let Some(runner) = rc.runner.as_deref() {
@@ -404,12 +406,31 @@ fn check_runtime_id(runtimes: &[String], path: &str, id: &str) -> Result<(), Ref
     ))
 }
 
-fn check_role_profile(
+fn check_role_profiles(
     transport: &mut JsTransport,
-    (role, p, mode): (&str, &ProfileConfig, Option<&str>),
+    (role, rc): (&str, &RoleSeatingConfig),
     runtimes: &[String],
 ) -> Result<(), Refusal> {
-    let path = format!("seating.roles.{role}.profile");
+    for (idx, profile) in rc.profiles.iter().enumerate() {
+        let path = if rc.profile_list {
+            format!("seating.roles.{role}.profiles[{idx}]")
+        } else {
+            format!("seating.roles.{role}.profile")
+        };
+        check_role_profile(
+            transport,
+            (&path, profile, rc.run_mode.as_deref()),
+            runtimes,
+        )?;
+    }
+    Ok(())
+}
+
+fn check_role_profile(
+    transport: &mut JsTransport,
+    (path, p, mode): (&str, &ProfileConfig, Option<&str>),
+    runtimes: &[String],
+) -> Result<(), Refusal> {
     check_runtime_id(runtimes, &format!("{path}.runtime"), &p.runtime)?;
     let args = json!({ "runtime": p.runtime, "mode": mode.unwrap_or("turn"), "cfg": data_map_to_value(&p.cfg) });
     admit_js_call(

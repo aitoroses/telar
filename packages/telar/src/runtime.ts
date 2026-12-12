@@ -73,6 +73,13 @@ export interface RuntimePlugin<
     readonly asked?: string | undefined;
     readonly promptResult?: unknown;
     readonly error?: string | undefined;
+    readonly rpcError?:
+      | {
+          readonly code?: number | undefined;
+          readonly message?: string | undefined;
+          readonly data?: unknown;
+        }
+      | undefined;
   }) => TurnOutcome;
   readonly transcriptPath?: (
     profile: Profile<C>,
@@ -128,6 +135,14 @@ export function defineRuntime<const Id extends RuntimeId, C>(
         str(a, "error"),
         a["promptResult"],
       ];
+      const rawRe = isRec(a["rpcError"]) ? a["rpcError"] : undefined;
+      const rpcError = rawRe
+        ? {
+            code: typeof rawRe["code"] === "number" ? rawRe["code"] : undefined,
+            message: str(rawRe, "message"),
+            data: rawRe["data"],
+          }
+        : undefined;
       return input.outcome({
         profile,
         session,
@@ -136,6 +151,7 @@ export function defineRuntime<const Id extends RuntimeId, C>(
         asked,
         promptResult: pr,
         error: err,
+        rpcError,
       });
     }
     if (!session) throw new RuntimeError("INVALID_INPUT", "session required");

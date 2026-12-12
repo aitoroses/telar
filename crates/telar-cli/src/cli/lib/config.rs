@@ -2,7 +2,7 @@ use super::installation::evaluate_locked_config_in;
 use super::js_transport::JsPool;
 use super::refusal::render_refusal;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use telar_core::protocol::{ExactJson, InstallationSpec, JsonInteger, parse_exact_json};
@@ -30,12 +30,19 @@ pub(super) struct ProfileConfig {
     pub cfg: BTreeMap<String, ExactJson>,
 }
 
+impl ProfileConfig {
+    pub(super) fn key(&self) -> String {
+        format!("{}@{}", self.runtime, self.account)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct RoleSeatingConfig {
     pub mode: SeatingMode,
     pub runner: Option<String>,
     pub options: BTreeMap<String, ExactJson>,
-    pub profile: Option<ProfileConfig>,
+    pub profiles: Vec<ProfileConfig>,
+    pub profile_list: bool,
     pub run_mode: Option<String>,
 }
 
@@ -70,8 +77,8 @@ impl SeatingConfig {
             .or(self.runner.as_deref())
     }
 
-    pub(super) fn effective_profile(&self, role: &str) -> Option<&ProfileConfig> {
-        self.roles.get(role).and_then(|r| r.profile.as_ref())
+    pub(super) fn effective_profiles(&self, role: &str) -> &[ProfileConfig] {
+        self.roles.get(role).map_or(&[], |r| r.profiles.as_slice())
     }
 
     pub(super) fn effective_options(&self, role: &str) -> BTreeMap<String, ExactJson> {
@@ -209,7 +216,7 @@ fn parse_role_seating(role: &str, val: &ExactJson) -> Result<RoleSeatingConfig, 
         .unwrap_or(false);
     let options = parse_options_map(&format!("seating.roles.{role}.options"), val.get("options"))?;
     let runner = opt_str(val, "runner");
-    let profile = parse_profile(&format!("seating.roles.{role}.profile"), val.get("profile"))?;
+    let (profiles, profile_list) = parse_role_profiles(role, val)?;
     let run_mode = match val.get("mode") {
         None | Some(ExactJson::Null) => None,
         Some(ExactJson::String(s)) if s == "turn" || s == "live" => Some(s.clone()),
@@ -219,7 +226,7 @@ fn parse_role_seating(role: &str, val: &ExactJson) -> Result<RoleSeatingConfig, 
             ));
         }
     };
-    if runner.is_some() && profile.is_some() {
+    if runner.is_some() && !profiles.is_empty() {
         return Err(format!(
             "INVALID_CONFIG: seating.roles.{role}: cannot set both runner and profile"
         ));
@@ -232,9 +239,60 @@ fn parse_role_seating(role: &str, val: &ExactJson) -> Result<RoleSeatingConfig, 
         },
         runner,
         options,
-        profile,
+        profiles,
+        profile_list,
         run_mode,
     })
+}
+
+type ParsedProfiles = (Vec<ProfileConfig>, bool);
+
+fn parse_role_profiles(role: &str, val: &ExactJson) -> Result<ParsedProfiles, String> {
+    let single = parse_profile(&format!("seating.roles.{role}.profile"), val.get("profile"))?;
+    let list = parse_profiles_list(
+        &format!("seating.roles.{role}.profiles"),
+        val.get("profiles"),
+    )?;
+    if single.is_some() && list.is_some() {
+        return Err(format!(
+            "INVALID_CONFIG: seating.roles.{role}: cannot set both profile and profiles"
+        ));
+    }
+    Ok(match (single, list) {
+        (_, Some(ps)) => (ps, true),
+        (Some(p), None) => (vec![p], false),
+        (None, None) => (Vec::new(), false),
+    })
+}
+
+fn parse_profiles_list(
+    path: &str,
+    raw: Option<&ExactJson>,
+) -> Result<Option<Vec<ProfileConfig>>, String> {
+    let Some(v) = raw.filter(|x| !matches!(x, ExactJson::Null)) else {
+        return Ok(None);
+    };
+    let Some(items) = v.as_array() else {
+        return Err(format!("INVALID_CONFIG: {path}: must be an array"));
+    };
+    if items.is_empty() {
+        return Err(format!("INVALID_CONFIG: {path}: must not be empty"));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    let mut seen = BTreeSet::new();
+    for (idx, item) in items.iter().enumerate() {
+        let item_path = format!("{path}[{idx}]");
+        let parsed = parse_profile(&item_path, Some(item))?
+            .ok_or_else(|| format!("INVALID_CONFIG: {item_path}: must be an object"))?;
+        let key = parsed.key();
+        if !seen.insert(key.clone()) {
+            return Err(format!(
+                "INVALID_CONFIG: {item_path}: duplicate profile {key:?} (each entry in profiles must have a unique runtime and account)"
+            ));
+        }
+        out.push(parsed);
+    }
+    Ok(Some(out))
 }
 
 fn parse_profile(path: &str, raw: Option<&ExactJson>) -> Result<Option<ProfileConfig>, String> {

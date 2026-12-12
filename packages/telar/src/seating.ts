@@ -1,5 +1,5 @@
 import type { AnyRunner, RunnerIdOf, RunnerOptionsOf } from "./runner.js";
-import type { Profile, RuntimeMode } from "./runtime.js";
+import { RuntimeError, type Profile, type RuntimeMode } from "./runtime.js";
 
 /** The key a seat is bound by, as `seat-bound.binding` records it in `telar.trail/1`. */
 export type SeatKey =
@@ -30,11 +30,20 @@ export type SeatRunner<Runners extends readonly AnyRunner[] = readonly []> = Run
 export interface RoleSeatingBase {
   readonly manual?: boolean | undefined;
   readonly profile?: Profile | undefined;
+  readonly profiles?: readonly [Profile, ...Profile[]] | undefined;
   readonly mode?: RuntimeMode | undefined;
 }
 
+type RoleProfileChoice =
+  | { readonly profile?: Profile | undefined; readonly profiles?: never }
+  | { readonly profile?: never; readonly profiles: readonly [Profile, ...Profile[]] };
+
 /** How `telar host` seats one role. Unset fields fall back to the seating's own. */
-export type RoleSeating<Runners extends readonly AnyRunner[] = readonly []> = RoleSeatingBase &
+export type RoleSeating<Runners extends readonly AnyRunner[] = readonly []> = Omit<
+  RoleSeatingBase,
+  "profile" | "profiles"
+> &
+  RoleProfileChoice &
   RunnerChoice<Runners>;
 
 /** Which runner and typed options `telar host` uses for each role. */
@@ -79,6 +88,35 @@ function mergeOptions(defaults: unknown, team: unknown): unknown {
   return team;
 }
 
+function validateRuntimeSeating(seating: RuntimeSeating | undefined): void {
+  for (const [role, entry] of Object.entries(seating?.roles ?? {})) {
+    if (entry.profile !== undefined && entry.profiles !== undefined) {
+      throw new RuntimeError(
+        "INVALID_SEATING",
+        `seating.roles.${role}: cannot set both profile and profiles`,
+      );
+    }
+    if (
+      entry.profiles !== undefined &&
+      (!Array.isArray(entry.profiles) || entry.profiles.length === 0)
+    ) {
+      throw new RuntimeError(
+        "INVALID_SEATING",
+        `seating.roles.${role}.profiles: must be a non-empty array`,
+      );
+    }
+    if (
+      entry.runner !== undefined &&
+      (entry.profile !== undefined || entry.profiles !== undefined)
+    ) {
+      throw new RuntimeError(
+        "INVALID_SEATING",
+        `seating.roles.${role}: cannot set both runner and profile`,
+      );
+    }
+  }
+}
+
 /** The installation's defaults under the team's seating, role by role. */
 export function mergeSeating<const Runners extends readonly AnyRunner[] = readonly []>(
   defaults: Seating<Runners> | undefined,
@@ -92,6 +130,8 @@ export function mergeSeating(
   defaults: RuntimeSeating | undefined,
   team: RuntimeSeating | undefined,
 ): RuntimeSeating | undefined {
+  validateRuntimeSeating(defaults);
+  validateRuntimeSeating(team);
   if (team === undefined || defaults === undefined) return team ?? defaults;
   const roles: Record<
     string,
@@ -101,12 +141,11 @@ export function mergeSeating(
   };
   for (const [role, entry] of Object.entries(team.roles ?? {})) {
     const prev = roles[role] ?? {};
-    const { runner: _r, options: _o, ...noRunner } = prev;
-    const { profile: _p, mode: _m, ...noProfile } = prev;
-    const base =
-      entry.profile !== undefined ? noRunner : entry.runner !== undefined ? noProfile : prev;
-    const options =
-      entry.profile !== undefined ? entry.options : mergeOptions(prev.options, entry.options);
+    const hasRuntime = entry.profile !== undefined || entry.profiles !== undefined;
+    const { runner: _r, options: _o, profile: _p, profiles: _ps, ...restForRuntime } = prev;
+    const { profile: _p2, profiles: _ps2, mode: _m, ...noProfile } = prev;
+    const base = hasRuntime ? restForRuntime : entry.runner !== undefined ? noProfile : prev;
+    const options = hasRuntime ? entry.options : mergeOptions(prev.options, entry.options);
     roles[role] = { ...base, ...entry, ...(options !== undefined ? { options } : {}) };
   }
   const options = mergeOptions(defaults.options, team.options);
