@@ -20,9 +20,10 @@ use telar_core::case::ActiveProjectionInputs;
 use telar_core::protocol::{
     CaseId, CasesHash, JsonInteger, RulesSpec, parse_exact_json, sha256_hex,
 };
+use telar_core::seat::SeatId;
 use telar_core::trail::{
-    Entry, Seq, StoreError, StoredEntry, StoredProvenance, StoredRulesArtifact, StoredSpecArtifact,
-    TrailHeadMeta, TrailStore,
+    Entry, Fact, Seq, StoreError, StoredEntry, StoredProvenance, StoredRulesArtifact,
+    StoredSpecArtifact, TrailHeadMeta, TrailStore,
 };
 use telar_core::world::TimestampMs;
 pub use telar_powers::files::StatementAudit;
@@ -186,6 +187,28 @@ impl SqliteTrailStore {
         }
         out.sort_by_key(|e| e.seq);
         Ok(out)
+    }
+
+    pub fn read_seat_work(&self, seat: &SeatId) -> Result<Vec<Entry>, StoreError> {
+        let q = "SELECT seq, batch_id, id, at_ms, spec_version, case_id, source, ref, method, kind, payload FROM facts WHERE kind = 'work-recorded' AND json_extract(payload, '$.seat_id') = ?1 ORDER BY seq ASC";
+        let rows = self.db.query_rows(q, &[&seat.as_str()], map_raw_entry_row);
+        let stored = decode_raw_rows(rows.map_err(|e| map_files_err(&e))?)?;
+        stored
+            .into_iter()
+            .map(|raw| {
+                let seq = raw.seq.unwrap_or_default();
+                let entry = raw.check().map_err(|e| StoreError::Constraint {
+                    message: format!("invalid work-recorded fact at seq {seq}: {e}"),
+                })?;
+                let owned =
+                    matches!(entry.fact(), Fact::WorkRecorded { seat_id, .. } if seat_id == seat);
+                owned
+                    .then_some(entry)
+                    .ok_or_else(|| StoreError::Constraint {
+                        message: format!("fact at seq {seq} is not work recorded by {seat}"),
+                    })
+            })
+            .collect()
     }
 
     pub fn has_spec_artifacts(&self) -> Result<bool, StoreError> {

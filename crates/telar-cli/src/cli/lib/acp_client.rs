@@ -42,6 +42,7 @@ pub(super) trait AcpTurnHooks {
     fn on_spawn(&mut self, group: &LiveGroup) -> Result<(), String>;
     fn on_group_gone(&mut self) -> Result<(), String>;
     fn on_session(&mut self, sid: &str) -> Result<(), String>;
+    fn before_prompt(&mut self, session: &str) -> Result<(), String>;
     fn cancel_requested(&self) -> bool;
     fn on_cancel_sent(&mut self) {}
     fn take_open(&mut self) -> Option<OpenAdapter> {
@@ -275,6 +276,9 @@ fn drive_acp(
     };
     (st.session, st.model) = (Some(open.session.clone()), open.model.clone());
     let res = prompt.map_or(Ok(Value::Null), |text| {
+        hooks
+            .before_prompt(&open.session)
+            .map_err(AcpFailure::msg)?;
         prompt_acp(&mut open, text, st, hooks)
     });
     let unkept = if res.is_ok() && !hooks.cancel_requested() {
@@ -572,6 +576,10 @@ fn parse_turn_outcome(val: &Value, outcome: WorkOutcome) -> AcpTurnOutcome {
     }
 }
 
+pub(super) fn turn_work_id(owner: &str, n: u64) -> String {
+    format!("{owner}:turn-{n}")
+}
+
 pub(super) fn finish_acp_turn<S: TrailStore, C: Clock>(
     (reg, eng): (&RunnerRegistry<'_>, &Engine<S, C>),
     (seat, prof): (&str, &ProfileConfig),
@@ -586,7 +594,7 @@ pub(super) fn finish_acp_turn<S: TrailStore, C: Clock>(
     let sess = jstr(&val, "/session").or_else(|| jstr(payload, "/session"));
     let ne = |s: &str| NonEmptyString::new(s).map_err(|e| format!("HOST_ERROR: {e}"));
     let work = Work {
-        id: ne(&format!("{}:turn-{next_turn}", sess.unwrap_or(seat)))?,
+        id: ne(&turn_work_id(sess.unwrap_or(seat), next_turn))?,
         started_at: ne(started_at)?,
         ended_at: ne(ended_at)?,
         evidence: build_evidence(&val),

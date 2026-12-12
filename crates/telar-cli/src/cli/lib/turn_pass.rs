@@ -319,6 +319,7 @@ pub(super) fn reopen_live_seat(
         profile_key: profile.key(),
         state: state.clone(),
         live: true,
+        guard: None,
     };
     let launch = (pv, req, deadline, Some(sref), None);
     ctx.turns.start_open(ctx.seat.clone(), worker, launch)?;

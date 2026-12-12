@@ -1,3 +1,9 @@
+#[cfg(test)]
+pub(super) use self::turn_identity::SEAT_WORK_READS;
+pub(super) use self::turn_identity::{TurnGuard, recover_seat_turns};
+use self::turn_identity::{
+    launch_guard, profile_session_ref, recover_dispatched_turn, seat_has_runtime_provenance,
+};
 pub(super) use self::turn_pass::run_seat_turn_pass;
 use self::turn_pass::{
     adopt_collected_turn, drained_inbox_prior, is_interrupted_launch, is_read_retry_held,
@@ -50,6 +56,8 @@ use telar_std::host::{
 use telar_std::observe::{ObserverAnswer, parse_observer_answer};
 use telar_store::sqlite::SqliteTrailStore;
 
+#[path = "turn_identity.rs"]
+mod turn_identity;
 #[path = "turn_pass.rs"]
 mod turn_pass;
 
@@ -914,22 +922,6 @@ fn is_manual_in_seating(seating: &SeatingConfig, role: &str) -> bool {
         .is_some_and(|r| r.mode == SeatingMode::Manual)
 }
 
-fn seat_has_runtime_provenance(rec: &SeatRecord, state: &SeatRunnerState) -> bool {
-    let get = |k: &str| {
-        NonEmptyString::new(k)
-            .ok()
-            .and_then(|key| rec.holder().get(&key))
-            .map(NonEmptyString::as_str)
-    };
-    if get("runner").is_some() {
-        return false;
-    }
-    if !state.profile_sessions.is_empty() {
-        return true;
-    }
-    get("runtime").is_some_and(|rt| rt.contains("/runtime/")) && get("account").is_some()
-}
-
 fn seat_is_runner_runtime_migrated(
     engine: &Engine<SqliteTrailStore, ManualClock>,
     home: &InstallationHome,
@@ -1464,6 +1456,18 @@ fn clear_unproven_exit_turn(home: &InstallationHome, seat: &str) -> Result<(), S
 
 fn reconcile_active_launch(
     home: &InstallationHome,
+    seat: (&str, Option<u32>),
+    state: &mut SeatRunnerState,
+) -> Result<Option<ActiveLaunchGuard>, String> {
+    let guard = prove_launch_exit(home, seat, state)?;
+    if guard.is_none() {
+        host_lease::release(home, seat.0, state)?;
+    }
+    Ok(guard)
+}
+
+fn prove_launch_exit(
+    home: &InstallationHome,
     (seat, owned): (&str, Option<u32>),
     state: &mut SeatRunnerState,
 ) -> Result<Option<ActiveLaunchGuard>, String> {
@@ -1471,17 +1475,14 @@ fn reconcile_active_launch(
         return Ok(Some(ActiveLaunchGuard::Unresolved));
     }
     let Some(pgid) = state.active_pgid.filter(|pgid| owned != Some(*pgid)) else {
-        host_lease::release(home, seat, state)?;
         return Ok(None);
     };
-    if is_pgid_gone(pgid) {
-        state.active_pgid = None;
-        write_seat_state(home, seat, state)?;
-        host_lease::release(home, seat, state)?;
-        clear_unproven_exit_turn(home, seat)?;
-        return Ok(None);
+    if !is_pgid_gone(pgid) {
+        return Ok(Some(ActiveLaunchGuard::LivePgid(pgid)));
     }
-    Ok(Some(ActiveLaunchGuard::LivePgid(pgid)))
+    state.active_pgid = None;
+    write_seat_state(home, seat, state)?;
+    clear_unproven_exit_turn(home, seat).map(|()| None)
 }
 
 type UnprovenWork<'a> = (
@@ -1928,9 +1929,11 @@ fn runtime_idle_snapshot(ctx: &SeatPassCtx<'_>, id: &str, completed_turns: u64) 
 fn pass_runtime_seat(ctx: &mut SeatPassCtx<'_>) -> Result<(), SeatPassError> {
     let mut state = read_seat_state(ctx.home, &ctx.seat.id)?;
     let seat = (ctx.seat.id.as_str(), ctx.turns.idle_pgid(&ctx.seat.id));
-    if let Some(guard) = reconcile_active_launch(ctx.home, seat, &mut state)? {
+    if let Some(guard) = prove_launch_exit(ctx.home, seat, &mut state)? {
         return mark_turn_exit_unproven(ctx, &state, guard);
     }
+    recover_dispatched_turn(ctx, &mut state)?;
+    host_lease::release(ctx.home, &ctx.seat.id, &mut state)?;
     let sref = seat_ref(ctx, &mut state)?;
     let now = ctx.clock.now_utc_ms();
     let (backed_off, has_error) = seat_backoff_status(ctx, now.as_i64())?;
@@ -1978,31 +1981,6 @@ enum ProfileTurnStep {
         reason: String,
         runner_ref: String,
     },
-}
-
-fn profile_session_ref(
-    ctx: &SeatPassCtx<'_>,
-    state: &SeatRunnerState,
-    profile: &ProfileConfig,
-) -> Option<String> {
-    if let Some(found) = state.profile_sessions.get(&profile.key()) {
-        return Some(found.clone());
-    }
-    if !state.profile_sessions.is_empty() {
-        return None;
-    }
-    let seat_id = SeatId::new(ctx.seat.id.as_str()).ok()?;
-    let holder = ctx.trail.engine.seats().get(&seat_id)?.holder();
-    let get = |k: &str| NonEmptyString::new(k).ok().and_then(|key| holder.get(&key));
-    let ref_val = get("ref")?.as_str();
-    if get("runner").is_some() {
-        return None;
-    }
-    let rt = get("runtime").map(NonEmptyString::as_str);
-    let acct = get("account").map(NonEmptyString::as_str);
-    let matches = (rt == Some(profile.runtime.as_str()) && acct == Some(profile.account.as_str()))
-        || (rt.is_none() && acct.is_none() && ctx.profiles.len() == 1);
-    matches.then(|| ref_val.to_owned())
 }
 
 fn is_profile_cooled_down(state: &SeatRunnerState, profile: &ProfileConfig, now_ms: i64) -> bool {
@@ -2233,6 +2211,7 @@ fn start_next_profile(
 ) -> Result<(), SeatPassError> {
     let len = ctx.profiles.len();
     let start = state.active_profile_index.checked_rem(len).unwrap_or(0);
+    launch_guard(ctx, state)?;
     for offset in 0..len {
         if let Some(guard) = current_unproven_launch(state, ctx.turns.idle_pgid(&ctx.seat.id)) {
             return mark_turn_exit_unproven(ctx, state, guard);
@@ -2365,6 +2344,7 @@ fn execute_one_profile_turn(
         }
     };
     pin_lease_account(&mut req, state, profile);
+    let guard = Some(launch_guard(ctx, state)?);
     let start_seq = trail_head_seq(&ctx.trail.engine)?;
     let begun = begin_runtime_turn(ctx, state, (sref.as_deref(), digest, tb), (&woken, rec_opt));
     let Some(rec) = begun? else {
@@ -2376,6 +2356,7 @@ fn execute_one_profile_turn(
         profile_key: profile.key(),
         state: state.clone(),
         live: ctx.config.seating.is_live(&ctx.seat.role),
+        guard,
     };
     let meta = TurnMeta {
         seat: ctx.seat.clone(),
@@ -2416,6 +2397,10 @@ fn collect_runtime_turn(
     (state.lease, meta.rec.thread) = (meta.lease.take(), done.created.unwrap_or(meta.rec.thread));
     if let Some(guard) = current_unproven_launch(&state, owned) {
         return mark_turn_exit_unproven(ctx, &state, guard);
+    }
+    if let Some(refused) = done.refused {
+        host_lease::release(ctx.home, &ctx.seat.id, &mut state)?;
+        return Err(SeatPassError::Runner(refused));
     }
     let held = (&mut state, done.cancelled);
     let step = finish_collected_turn(ctx, &meta, held, (meta.rec.clone(), done.out));

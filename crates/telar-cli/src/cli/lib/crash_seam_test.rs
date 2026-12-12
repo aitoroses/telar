@@ -83,6 +83,10 @@ pub(super) mod crash_seam {
             self.real.on_session(sid)
         }
 
+        fn before_prompt(&mut self, session: &str) -> Result<(), String> {
+            self.real.before_prompt(session)
+        }
+
         fn cancel_requested(&self) -> bool {
             self.real.cancel_requested()
         }
@@ -141,6 +145,10 @@ pub(super) mod crash_seam {
 
         fn on_session(&mut self, sid: &str) -> Result<(), String> {
             self.real.on_session(sid)
+        }
+
+        fn before_prompt(&mut self, session: &str) -> Result<(), String> {
+            self.real.before_prompt(session)
         }
 
         fn cancel_requested(&self) -> bool {

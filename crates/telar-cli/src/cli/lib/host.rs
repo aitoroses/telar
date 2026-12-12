@@ -15,8 +15,8 @@ use super::home::{
 use super::host_openings::open_initial_cases;
 use super::host_runner::{
     ActiveSeatInfo, BackoffPolicy, RoutePolicy, build_seat_work, displaced_seat_ids,
-    end_and_settle_seats, observe_check_command, reconcile_gate_stuck_notices, run_seat_turn_pass,
-    sweep_closed_seat_state, sweep_ended_seat_roots_for_engine,
+    end_and_settle_seats, observe_check_command, reconcile_gate_stuck_notices, recover_seat_turns,
+    run_seat_turn_pass, sweep_closed_seat_state, sweep_ended_seat_roots_for_engine,
 };
 use super::installation::{CONFIG, LOCK, read_module_in, verify_locked_imports};
 use super::observers::observe_in_installation;
@@ -278,12 +278,10 @@ impl HostSession {
             return Ok(before);
         }
         let plugins = Rc::new(RefCell::new(PluginHost::new(Some(&self.loaded.plugins))));
-        let opened = open_trail_with(
-            &self.home,
-            TrailMode::ReadWriteLazy,
-            plugins,
-            Some(&self.loaded.config.spec),
-        )?;
+        let spec = Some(&self.loaded.config.spec);
+        let opened = open_trail_with(&self.home, TrailMode::ReadWriteLazy, plugins, spec)?;
+        let seats = (&self.loaded.config, &self.home, &self.turns);
+        recover_seat_turns(&opened.engine, seats, err)?;
         sweep_ended_seat_roots_for_engine(&opened.engine, &self.home, &self.turns)?;
         self.last_watch = Some(opened.watch_state()?);
         self.opened = Some(opened);

@@ -114,13 +114,9 @@ pub(super) fn mark_working_unless_held(
     let sid = SeatId::new(seat).map_err(|e| format!("HOST_ERROR: {e}"))?;
     with_trail(t, cs, |tr| {
         let free = live_seat_hold(tr, h, &sid)?.is_none();
-        (state.last_state, state.in_flight_cases) = if free {
-            (RunnerState::Working, cases)
-        } else {
-            (RunnerState::Idle, Vec::new())
-        };
-        write_seat_state(h, seat, state)?;
         if free {
+            (state.last_state, state.in_flight_cases) = (RunnerState::Working, cases);
+            write_seat_state(h, seat, state)?;
             h.write_turn(rec)?;
         }
         Ok(free)
