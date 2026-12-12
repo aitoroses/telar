@@ -1,0 +1,27 @@
+id: test-telar-cmd-direct
+language: rust
+severity: warning
+message: a test reaches the telar binary directly instead of through support::telar_cmd()
+note: |
+  Pressure: a test that builds its own telar Command inherits the caller's environment, so TELAR_SEAT from a seat's turn makes it run as that seat.
+  Question: can this test use support::telar_cmd() (or telar_process() to spawn, telar_bin() for a path), which clears the environment?
+  Ideal: every test runs the telar binary through crates/telar-cli/tests/suite/support
+files:
+  - crates/**/*.rs
+ignores:
+  - crates/telar-cli/tests/suite/support/**
+rule:
+  any:
+    - kind: macro_invocation
+      regex: ^(\w+::)*(cargo_bin_cmd|cargo_bin)!\(\s*"telar"\s*\)$
+    - kind: token_tree
+      regex: \bcargo_bin(_cmd)?!\s*\(\s*"telar"\s*\)
+      not:
+        has:
+          kind: token_tree
+          regex: \bcargo_bin(_cmd)?!\s*\(\s*"telar"\s*\)
+          stopBy: end
+    - kind: string_content
+      regex: ^CARGO_BIN_EXE_telar$
+    - kind: call_expression
+      regex: ^(\w+::)*cargo_bin\(\s*"telar"\s*\)$

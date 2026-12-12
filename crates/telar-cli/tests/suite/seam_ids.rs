@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::parse_refusal;
+    use crate::support::{parse_refusal, telar_cmd};
     use assert_cmd::Command;
     use std::fs;
     use telar_scratch::{Scratch, scratch};
@@ -74,10 +74,8 @@ export const call = acme.call;
         }
 
         fn telar(&self) -> Command {
-            let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
+            let mut cmd = telar_cmd();
             cmd.current_dir(self.root.join("team"))
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
                 .env("HOME", self.root.join("home"))
                 .env("XDG_CONFIG_HOME", self.root.join("xdg-config"))
                 .env("XDG_DATA_HOME", self.root.join("xdg-data"));

@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::telar_cmd;
     use assert_cmd::Command;
     use predicates::str::contains;
     use std::fs;
@@ -224,9 +225,8 @@ export const { declare, call } = demo;
 "#;
 
     fn telar(dir: &Path) -> Command {
-        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
+        let mut cmd = telar_cmd();
         cmd.current_dir(dir)
-            .env("PATH", "/usr/bin:/bin")
             .env("XDG_CONFIG_HOME", dir.join(".xdg-config"))
             .env("XDG_DATA_HOME", dir.join(".xdg-data"))
             .env("XDG_STATE_HOME", dir.join(".xdg-state"))

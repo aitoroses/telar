@@ -25,6 +25,7 @@ cp "$build"/installation.{mjs,d.mts} "$build/telar.config.ts" "$team/"
 cp "$telar" "$build"/installation.{mjs,d.mts} "$team/new-team/"
 (
   cd "$team"
+  unset "${!TELAR_@}"
   export PATH=""
   export XDG_CONFIG_HOME="$work/xdg-config"
   export XDG_DATA_HOME="$work/xdg-data"

@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use assert_cmd::Command;
+    use crate::support::telar_cmd;
     use serde_json::{Map, Value, json};
     use std::collections::BTreeSet;
     use std::fs;
@@ -177,7 +177,7 @@ export function call(frame) {{
         )
         .unwrap();
         let telar = || {
-            let mut cmd = Command::cargo_bin("telar").unwrap();
+            let mut cmd = telar_cmd();
             cmd.current_dir(&*dir)
                 .env("PATH", "")
                 .env("XDG_CONFIG_HOME", dir.join(".xdg-config"))

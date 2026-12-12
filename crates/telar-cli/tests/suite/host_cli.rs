@@ -1,7 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::parse_refusal;
-    use crate::support::shared_cache_dir;
+    use crate::support::{parse_refusal, shared_cache_dir, telar_bin, telar_cmd};
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
@@ -53,10 +52,8 @@ mod tests {
         }
 
         fn telar(&self) -> Command {
-            let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
+            let mut cmd = telar_cmd();
             cmd.current_dir(&self.config_dir)
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
                 .env("XDG_CONFIG_HOME", &self.xdg_config)
                 .env("XDG_DATA_HOME", &self.xdg_data)
                 .env("XDG_STATE_HOME", &self.xdg_state)
@@ -97,10 +94,8 @@ mod tests {
         }
 
         fn seat_cmd(&self, addr: &str, cwd: &Path) -> Command {
-            let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
+            let mut cmd = telar_cmd();
             cmd.current_dir(cwd)
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
                 .env("XDG_CONFIG_HOME", &self.xdg_config)
                 .env("XDG_DATA_HOME", &self.xdg_data)
                 .env("XDG_STATE_HOME", &self.xdg_state)
@@ -544,13 +539,9 @@ export default {{
     }
 
     fn assert_spawn_prompt_once(log: &str) {
-        let telar_exe = fs::canonicalize(env!("CARGO_BIN_EXE_telar"))
-            .unwrap_or_else(|_| PathBuf::from(env!("CARGO_BIN_EXE_telar")));
+        let telar_exe = fs::canonicalize(telar_bin()).unwrap_or_else(|_| telar_bin().to_path_buf());
         let expected_show = format!("TELAR_SEAT=acme/s-000001 {} show", telar_exe.display());
-        let raw_show = format!(
-            "TELAR_SEAT=acme/s-000001 {} show",
-            env!("CARGO_BIN_EXE_telar")
-        );
+        let raw_show = format!("TELAR_SEAT=acme/s-000001 {} show", telar_bin().display());
         let spawn_line = log
             .lines()
             .find(|l| l.starts_with("SPAWN seat=acme/s-000001"))
@@ -693,7 +684,7 @@ export const {{ declare, call }} = {name};
 
     fn write_claude_setup(world: &FakeWorld) -> PathBuf {
         write_std_claude_install(world, "beta");
-        let telar_bin = PathBuf::from(env!("CARGO_BIN_EXE_telar"));
+        let telar_bin = telar_bin().to_path_buf();
         let bin_dir = world.root.join("claude-bin");
         fs::create_dir_all(&bin_dir).unwrap();
         let fake_claude = bin_dir.join("claude");
@@ -1237,10 +1228,8 @@ export default {{
         let fake_home = world.root.join("home");
         fs::create_dir_all(&fake_home).unwrap();
         let with_home = |args: &[&str]| {
-            let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
+            let mut cmd = telar_cmd();
             cmd.current_dir(&world.config_dir)
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
                 .env("HOME", &fake_home)
                 .args(args);
             cmd.assert().code(0).get_output().stdout.clone()

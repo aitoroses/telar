@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::{telar_bin, telar_cmd};
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::fs;
@@ -117,9 +118,8 @@ mod tests {
         }
 
         fn telar(&self) -> Command {
-            let mut c = assert_cmd::cargo::cargo_bin_cmd!("telar");
+            let mut c = telar_cmd();
             c.current_dir(&self.dir)
-                .env_clear()
                 .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
                 .env("XDG_CONFIG_HOME", &self.xdg[0])
                 .env("XDG_DATA_HOME", &self.xdg[1])
@@ -553,10 +553,8 @@ mod tests {
     }
 
     fn race_telar(dir: &Path, xdg: &[PathBuf; 3]) -> Command {
-        let mut c = assert_cmd::cargo::cargo_bin_cmd!("telar");
+        let mut c = telar_cmd();
         c.current_dir(dir)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
             .env("XDG_CONFIG_HOME", &xdg[0])
             .env("XDG_DATA_HOME", &xdg[1])
             .env("XDG_STATE_HOME", &xdg[2]);
@@ -581,7 +579,7 @@ mod tests {
         let obs_v2 = root.join("obs-v2.sh");
         let update_log = root.join("update.log");
         let v2_log = root.join("v2.log");
-        let telar_bin = assert_cmd::cargo::cargo_bin!("telar");
+        let telar_bin = telar_bin();
 
         write_exec_script(
             &obs_v2,

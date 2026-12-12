@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::telar_cmd;
     use assert_cmd::Command;
     use predicates::str::contains;
     use std::fs;
@@ -45,10 +46,8 @@ export const { declare, call } = acme;
 "#;
 
     fn telar(dir: &Scratch) -> Command {
-        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
-        cmd.current_dir(dir)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin");
+        let mut cmd = telar_cmd();
+        cmd.current_dir(dir).env("PATH", "/usr/bin:/bin");
         cmd
     }
 

@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::parse_refusal;
+    use crate::support::{parse_refusal, telar_bin};
     use serde_json::Value;
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -41,8 +41,8 @@ mod tests {
             let root = scratch(tag).unwrap();
             let bin = root.join("bin/telar");
             fs::create_dir_all(root.join("bin")).unwrap();
-            if fs::hard_link(env!("CARGO_BIN_EXE_telar"), &bin).is_err() {
-                fs::copy(env!("CARGO_BIN_EXE_telar"), &bin).unwrap();
+            if fs::hard_link(telar_bin(), &bin).is_err() {
+                fs::copy(telar_bin(), &bin).unwrap();
             }
             let team = root.join("team");
             fs::create_dir_all(&team).unwrap();

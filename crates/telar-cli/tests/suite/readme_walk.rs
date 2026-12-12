@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::{telar_bin, telar_process};
     use assert_cmd::Command;
     use serde_json::Value;
     use std::fs;
@@ -48,9 +49,9 @@ mod tests {
             fs::create_dir_all(&bin_dir).unwrap();
             fs::create_dir_all(&home_dir).unwrap();
             fs::create_dir_all(&work_dir).unwrap();
-            let binary = PathBuf::from(env!("CARGO_BIN_EXE_telar"));
+            let binary = telar_bin();
             let name = binary.file_name().unwrap();
-            fs::copy(&binary, bin_dir.join(name)).unwrap();
+            fs::copy(binary, bin_dir.join(name)).unwrap();
             Self {
                 _root: root,
                 bin_dir,
@@ -364,10 +365,7 @@ mod tests {
             &["scenario", "explore", "s.scenario.json", "--depth", "1"],
         ];
         for args in deleted {
-            let out = Command::new(env!("CARGO_BIN_EXE_telar"))
-                .args(args)
-                .output()
-                .unwrap();
+            let out = telar_process().args(args).output().unwrap();
             let stdout = String::from_utf8_lossy(&out.stdout);
             assert_eq!(out.status.code(), Some(2), "{args:?}: {stdout}");
             assert!(stdout.contains("Usage: telar"), "{args:?}: {stdout}");
@@ -376,10 +374,7 @@ mod tests {
 
     #[test]
     fn help_exits_zero_and_lists_only_the_adr_verbs() {
-        let out = Command::new(env!("CARGO_BIN_EXE_telar"))
-            .arg("--help")
-            .output()
-            .unwrap();
+        let out = telar_process().arg("--help").output().unwrap();
         assert!(out.status.success());
         let help = String::from_utf8(out.stdout).unwrap();
         let verbs: Vec<&str> = help

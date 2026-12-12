@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::shared_cache_dir;
+    use crate::support::{shared_cache_dir, telar_cmd};
     use assert_cmd::Command;
     use assert_cmd::assert::Assert;
     use predicates::str::contains;
@@ -86,9 +86,8 @@ export const { declare, call } = acme;
         }
 
         fn telar(&self) -> Command {
-            let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
+            let mut cmd = telar_cmd();
             cmd.current_dir(&self.dir)
-                .env_clear()
                 .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
                 .env(
                     "XDG_CACHE_HOME",
@@ -242,17 +241,13 @@ export const { declare, call } = acme;
     fn scenario_tests_cover_pass_fail_and_observer_error_for_advisory_check() {
         let dir = scratch("advisory-scenarios").unwrap();
         fs::write(dir.join("installation.ts"), SCENARIO_INST).unwrap();
-        let mut init = assert_cmd::cargo::cargo_bin_cmd!("telar");
+        let mut init = telar_cmd();
         init.current_dir(&dir)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
             .args(["init", "./installation.ts"])
             .assert()
             .success();
-        let mut test = assert_cmd::cargo::cargo_bin_cmd!("telar");
+        let mut test = telar_cmd();
         test.current_dir(&dir)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
             .arg("test")
             .assert()
             .success()

@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process;
 use telar_scenario::fixture::{Applied, Stdio, apply, installation, write_trail};
 use telar_scratch::{Scratch, scratch};
 
@@ -16,6 +17,24 @@ const EXPLORE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../telar-scenario/tests/fixtures/explore"
 );
+
+pub(super) fn telar_bin() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_telar"))
+}
+
+pub(super) fn telar_process() -> process::Command {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one builder that runs the compiled telar binary in tests"
+    )]
+    let mut cmd = process::Command::new(telar_bin());
+    cmd.env_clear().env("PATH", "/usr/bin:/bin");
+    cmd
+}
+
+pub(super) fn telar_cmd() -> Command {
+    Command::from_std(telar_process())
+}
 
 pub(super) fn shared_cache_dir(fallback: PathBuf) -> PathBuf {
     env::var_os("TELAR_TEST_CACHE_DIR").map_or(fallback, PathBuf::from)
@@ -115,10 +134,8 @@ impl Home {
     }
 
     pub(super) fn telar(&self) -> Command {
-        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
+        let mut cmd = telar_cmd();
         cmd.current_dir(&self.config)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
             .env(
                 "XDG_CACHE_HOME",
                 shared_cache_dir(self.cache.join("xdg-cache")),

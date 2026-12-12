@@ -1,7 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::parse_refusal;
-    use assert_cmd::Command;
+    use crate::support::{parse_refusal, telar_process};
     use serde_json::Value;
     use std::fs;
     use std::path::Path;
@@ -17,7 +16,7 @@ mod tests {
     fn build(dir: &Path, module: &str, types: &str) -> (Option<i32>, String, String) {
         fs::write(dir.join("installation.mjs"), module).unwrap();
         fs::write(dir.join("installation.d.mts"), types).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_telar"))
+        let out = telar_process()
             .current_dir(dir)
             .args([
                 "build",

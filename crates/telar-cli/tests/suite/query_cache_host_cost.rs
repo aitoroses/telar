@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use crate::support::telar_cmd;
     use assert_cmd::Command;
     use rusqlite::Connection;
     use serde_json::{Value, json};
@@ -46,10 +47,8 @@ mod tests {
         }
 
         fn telar(&self) -> Command {
-            let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
+            let mut cmd = telar_cmd();
             cmd.current_dir(&self.dir)
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
                 .env("HOME", self.root.join("home"))
                 .env("XDG_CONFIG_HOME", &self.config_home)
                 .env("XDG_DATA_HOME", &self.data_home)

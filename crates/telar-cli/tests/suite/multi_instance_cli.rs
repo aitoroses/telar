@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::parse_refusal;
+    use crate::support::{parse_refusal, telar_cmd, telar_process};
     use assert_cmd::Command;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -8,7 +8,7 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command as StdCommand, Stdio};
+    use std::process::{Child, Stdio};
     use std::time::Duration;
     use telar_core::case::Engine;
     use telar_core::protocol::ValidatorRegistry;
@@ -43,10 +43,8 @@ mod tests {
         }
 
         fn telar(&self, cwd: &Path) -> Command {
-            let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
+            let mut cmd = telar_cmd();
             cmd.current_dir(cwd)
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
                 .env("XDG_CONFIG_HOME", &self.xdg_config)
                 .env("XDG_DATA_HOME", &self.xdg_data)
                 .env("XDG_STATE_HOME", &self.xdg_state)
@@ -70,15 +68,9 @@ mod tests {
         }
 
         fn spawn_host_all(&self) -> ChildGuard {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "spawns the compiled telar host --all binary in an integration test"
-            )]
-            let child = StdCommand::new(env!("CARGO_BIN_EXE_telar"))
+            let child = telar_process()
                 .args(["host", "--all"])
                 .current_dir(&self.outside)
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
                 .env("XDG_CONFIG_HOME", &self.xdg_config)
                 .env("XDG_DATA_HOME", &self.xdg_data)
                 .env("XDG_STATE_HOME", &self.xdg_state)

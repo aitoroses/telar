@@ -15,6 +15,7 @@ mod tests {
     use telar_core::world::{GrantIssuer, PowerKind};
     use telar_powers::files::FilesPower;
     use telar_powers::process::is_pid_alive;
+    use telar_scratch::socket_dir;
 
     const TERMINAL: &str = "telar.std/surface/terminal/1";
 
@@ -341,7 +342,8 @@ sys.exit(cfg.get("exitCode", 0))
     #[test]
     fn attach_waits_for_running_turn() {
         let w = World::new("attach-waits");
-        let (hold, resume_log) = (w.dir.join("acp.sock"), w.dir.join("resume.jsonl"));
+        let sockets = socket_dir("hold").unwrap();
+        let (hold, resume_log) = (sockets.join("acp.sock"), w.dir.join("resume.jsonl"));
         let turn = json!({ "sessionId": "sess-wait-1", "currentModelId": "model-a", "holdSocket": hold.display().to_string(), "usage": { "inputTokens": 100, "outputTokens": 50 } });
         let acp = write_fake_acp(&w, &acp_turns(&w, &json!([turn])));
         let res = write_fake_resume(&w, &json!({ "log": resume_log.display().to_string() }));
@@ -378,7 +380,8 @@ sys.exit(cfg.get("exitCode", 0))
     #[test]
     fn attach_now_records_cancelled_turn_without_backoff() {
         let w = World::new("attach-now");
-        let (tdir, hold) = (w.dir.join("transcripts"), w.dir.join("acp.sock"));
+        let sockets = socket_dir("hold").unwrap();
+        let (tdir, hold) = (w.dir.join("transcripts"), sockets.join("acp.sock"));
         let acp = write_fake_acp(
             &w,
             &acp_turns(
@@ -639,7 +642,8 @@ sys.exit(cfg.get("exitCode", 0))
     #[test]
     fn attach_now_records_cancelled_when_the_agent_ignores_cancel() {
         let w = World::new("attach-now-grace");
-        let hold = w.dir.join("acp.sock");
+        let sockets = socket_dir("hold").unwrap();
+        let hold = sockets.join("acp.sock");
         let turns = json!([
             { "sessionId": "sess-grace-1", "currentModelId": "model-a", "holdSocket": hold.display().to_string() },
             { "sessionId": "sess-grace-1", "currentModelId": "model-a", "answerCase": "c-000001" }
@@ -747,7 +751,8 @@ sys.exit(cfg.get("exitCode", 0))
     #[test]
     fn attach_after_a_failed_turn_starts_only_once_its_stuck_notice_is_settled() {
         let w = World::new("attach-after-stuck");
-        let (hold, resume_log) = (w.dir.join("acp.sock"), w.dir.join("resume.jsonl"));
+        let sockets = socket_dir("hold").unwrap();
+        let (hold, resume_log) = (sockets.join("acp.sock"), w.dir.join("resume.jsonl"));
         let fail = json!({ "sessionId": "sess-stuck-1", "failReason": "adapter exploded" });
         let mut held_fail = fail.clone();
         held_fail["holdSocket"] = json!(hold.display().to_string());

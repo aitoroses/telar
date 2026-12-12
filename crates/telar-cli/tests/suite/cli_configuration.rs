@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::parse_refusal;
+    use crate::support::{parse_refusal, telar_bin, telar_cmd};
     use assert_cmd::Command;
     use predicates::prelude::PredicateBooleanExt;
     use predicates::str::contains;
@@ -163,7 +163,7 @@ export function call(frame: CallFrame) {
 "#;
 
     fn telar(path: &Path) -> Command {
-        let mut cmd = Command::cargo_bin("telar").unwrap();
+        let mut cmd = telar_cmd();
         cmd.current_dir(path)
             .env("PATH", "")
             .env("XDG_CONFIG_HOME", path.join(".xdg-config"))
@@ -463,7 +463,7 @@ export default cfg;
         fs::write(&bad_file, bad_source).unwrap();
         let script = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../scripts/check-installation-compat.sh");
-        let telar_bin = env!("CARGO_BIN_EXE_telar");
+        let telar_bin = telar_bin().to_str().unwrap();
 
         Command::new(&script)
             .args([telar_bin, ok_file.to_str().unwrap()])
@@ -578,7 +578,7 @@ export const call = inst.call;
     }
 
     fn run_in_shared_xdg(root: &Path, cwd: &Path, args: &[&str]) -> Output {
-        let mut cmd = Command::cargo_bin("telar").unwrap();
+        let mut cmd = telar_cmd();
         cmd.current_dir(cwd)
             .env("PATH", "")
             .env("XDG_CONFIG_HOME", root.join("xdg-config"))

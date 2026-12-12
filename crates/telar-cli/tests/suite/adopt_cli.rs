@@ -1,7 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::parse_refusal;
-    use crate::support::shared_cache_dir;
+    use crate::support::{parse_refusal, shared_cache_dir, telar_cmd, telar_process};
     use assert_cmd::Command;
     use predicates::str::contains;
     use serde::Deserialize;
@@ -9,7 +8,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command as StdCommand, Output, Stdio};
+    use std::process::{Child, Output, Stdio};
     use std::time::Duration;
     use telar_core::case::{DebtSubject, Engine};
     use telar_core::protocol::{
@@ -138,9 +137,8 @@ export function call(frame) {{
         }
 
         fn telar(&self) -> Command {
-            let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
+            let mut cmd = telar_cmd();
             cmd.current_dir(&self.team)
-                .env_clear()
                 .env("PATH", "")
                 .env("XDG_CONFIG_HOME", &self.xdg_config)
                 .env("XDG_DATA_HOME", &self.xdg_data)
@@ -153,14 +151,9 @@ export function call(frame) {{
         }
 
         fn spawn_host_all_loop(&self) -> Child {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "spawns the compiled telar host --all loop binary in an integration test"
-            )]
-            StdCommand::new(env!("CARGO_BIN_EXE_telar"))
+            telar_process()
                 .args(["host", "--all"])
                 .current_dir(&self.team)
-                .env_clear()
                 .env("PATH", "")
                 .env("XDG_CONFIG_HOME", &self.xdg_config)
                 .env("XDG_DATA_HOME", &self.xdg_data)
@@ -176,14 +169,9 @@ export function call(frame) {{
         }
 
         fn spawn_host_loop(&self) -> Child {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "spawns the compiled telar host loop binary in an integration test"
-            )]
-            StdCommand::new(env!("CARGO_BIN_EXE_telar"))
+            telar_process()
                 .arg("host")
                 .current_dir(&self.team)
-                .env_clear()
                 .env("PATH", "")
                 .env("XDG_CONFIG_HOME", &self.xdg_config)
                 .env("XDG_DATA_HOME", &self.xdg_data)

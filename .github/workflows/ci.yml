@@ -82,9 +82,14 @@ jobs:
         with:
           key: ${{ matrix.recipe }}
       - if: steps.affected.outputs.code == 'true'
-        run: TELAR_EXPLORE_WORKERS="$(nproc)" just ${{ matrix.recipe }} ${ALL:+--all}
+        run: |
+          TMPDIR="$RUNNER_TEMP/telar/telar/seat-roots/s-000000/a-path-deeper-than-a-runtime-seat-root-so-socket-paths-overflow/tmp"
+          mkdir -p "$TMPDIR"
+          export TMPDIR
+          TELAR_EXPLORE_WORKERS="$(nproc)" just ${{ matrix.recipe }} ${ALL:+--all}
         env:
           ALL: ${{ matrix.recipe == 'test' && github.event_name != 'pull_request' && 'true' || '' }}
+          TELAR_SEAT: ci/s-000000
 
   check-guild:
     name: check-guild

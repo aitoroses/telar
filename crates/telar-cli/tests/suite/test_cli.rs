@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::shared_cache_dir;
+    use crate::support::{shared_cache_dir, telar_cmd};
     use assert_cmd::Command;
     use predicates::str::contains;
     use std::fs;
@@ -61,7 +61,7 @@ export function call(frame) {
 "#;
 
     fn telar(path: &Path) -> Command {
-        let mut cmd = Command::cargo_bin("telar").unwrap();
+        let mut cmd = telar_cmd();
         cmd.current_dir(path)
             .env("PATH", "")
             .env("XDG_CONFIG_HOME", path.join(".xdg-config"))

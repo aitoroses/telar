@@ -12,11 +12,13 @@ mod tests {
     use telar_cli::cli::HostSession;
     use telar_core::world::{GrantIssuer, ManualClock, PowerKind, TimestampMs};
     use telar_powers::files::FilesPower;
+    use telar_scratch::socket_dir;
 
     #[test]
     fn acp_turn_runs_off_the_pass_and_a_later_pass_collects_it() {
         let w = World::new("acp-turn-off-pass");
-        let (log_path, hold) = (w.dir.join("acp.jsonl"), w.dir.join("hold.sock"));
+        let sockets = socket_dir("hold").unwrap();
+        let (log_path, hold) = (w.dir.join("acp.jsonl"), sockets.join("hold.sock"));
         let (exe, cfg_path) = write_fake_acp(
             &w,
             &json!({
@@ -64,7 +66,8 @@ mod tests {
     #[test]
     fn a_reload_to_manual_mid_turn_still_collects_the_running_turn() {
         let w = World::new("acp-turn-reload-manual");
-        let (log_path, hold) = (w.dir.join("acp.jsonl"), w.dir.join("hold.sock"));
+        let sockets = socket_dir("hold").unwrap();
+        let (log_path, hold) = (w.dir.join("acp.jsonl"), sockets.join("hold.sock"));
         let (exe, cfg_path) = write_fake_acp(
             &w,
             &json!({
@@ -160,7 +163,8 @@ mod tests {
     #[test]
     fn a_turn_cancelled_because_its_seat_answered_and_ended_records_done() {
         let w = World::new("acp-seat-ended-done");
-        let hold = w.dir.join("hold.sock");
+        let sockets = socket_dir("hold").unwrap();
+        let hold = sockets.join("hold.sock");
         let extra = json!({ "holdSocket": hold.display().to_string(), "answerCase": "c-000001" });
         let cfg = cancel_waiting_turn(&w, &extra, 20_000);
         install_acp_reviewer(&w, Steps::One, &cfg.to_string());

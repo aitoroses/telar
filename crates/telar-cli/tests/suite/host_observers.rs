@@ -1,7 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::support::parse_refusal;
-    use crate::support::shared_cache_dir;
+    use crate::support::{parse_refusal, shared_cache_dir, telar_cmd};
     use assert_cmd::Command;
     use rusqlite::Connection;
     use serde_json::{Value, json};
@@ -45,10 +44,8 @@ mod tests {
         }
 
         fn telar(&self) -> Command {
-            let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("telar");
+            let mut cmd = telar_cmd();
             cmd.current_dir(&self.config_dir)
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
                 .env("XDG_CONFIG_HOME", &self.xdg_config)
                 .env("XDG_DATA_HOME", &self.xdg_data)
                 .env("XDG_STATE_HOME", &self.xdg_state)
