@@ -1,5 +1,17 @@
 # Changelog
 
+## [6.28.0](https://github.com/aitoroses/telar/compare/v6.27.0...v6.28.0) (2026-12-12)
+
+
+### Features
+
+* **cli:** guard reviewed suspension with proof of turn exit ([785647d](https://github.com/aitoroses/telar/commit/785647d2cb49025602d4bf722a032b704af39c87))
+* **cli:** require review and confirmed exit before turn suspension ([5ec209e](https://github.com/aitoroses/telar/commit/5ec209e735d24442c953369349cada2666db92b4))
+* expire work order and explain slot admission by seat ([6b71608](https://github.com/aitoroses/telar/commit/6b7160828b752e0a93fb82a453689abfcf1cea3e))
+* **runtime:** acquire a shared lease before each ACP attempt ([8b18d8c](https://github.com/aitoroses/telar/commit/8b18d8ccacbf85775d1fe9997d68d1bd4e7dd3c0))
+* **sdk,cli:** add SurfacePlugin port and terminal surface ([#544](https://github.com/aitoroses/telar/issues/544) Part 7a) ([#606](https://github.com/aitoroses/telar/issues/606)) ([3424b08](https://github.com/aitoroses/telar/commit/3424b088db123224867cc736e591077c1ff6a531))
+* **std:** observe shared quota and authorize bounded turn reservations ([40b1183](https://github.com/aitoroses/telar/commit/40b118321ce5717ef37cf619f9560fd7d5698138))
+
 ## [6.27.0](https://github.com/aitoroses/telar/compare/v6.26.0...v6.27.0) (2026-12-12)
 
 
