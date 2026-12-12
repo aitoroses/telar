@@ -1,8 +1,8 @@
 # ACP Runtime Cutover on the Installation (#544 Parts 2-6)
 
-This record proves [telar#544](https://github.com/aitoroses/telar/issues/544) Parts 2, 3, 4, 5, 6a, 6b and 6c on the running installation, after its reviewer, builder, verifier and lead roles move from the bb runner (`guild/runner/bb/1`) to the guild ACP runtime (`guild/runtime/acp/1`, guild v0.49.0, telar 6.26.0). Every output below comes from the running installation, never a scratch installation or a scenario. `$HOME` is normalized to `~`, and no machine or account holder is named.
+This record proves [telar#544](https://github.com/aitoroses/telar/issues/544) Parts 2, 3, 4, 5, 6a, 6b and 6c on the running installation, after its reviewer, builder, verifier and lead roles move from the bb runner (`guild/runner/bb/1`) to the guild ACP runtime (`guild/runtime/acp/1`). The cutover started on guild v0.49.0 and telar 6.26.0 and ended on guild v0.57.4 and telar 6.31.3, after the engine fixes it found. Every output below comes from the running installation, never a scratch installation or a scenario. `$HOME` is normalized to `~`, and no machine or account holder is named.
 
-The installation config lives on the host, outside every repository. Seats never edit it: each change below was applied on the host by the User's conductor session, which ran the host-only checks and returned their output. Seats checked everything else with telar verbs (`telar case`, `telar status --json`, `telar replay`).
+The installation config lives on the host, outside every repository. Seats never edit it: each change below was applied on the host by the User's conductor session, which ran the host-only checks and returned their output. Seats checked everything else with telar verbs (`telar case`, `telar status --json`, `telar replay`). Two exceptions are named where they happen: the rebound builder seat ran `telar check` once to fill its empty release cache, and it read two evidence logs the conductor session wrote on the host.
 
 The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the table-priced accounting rule used here. [ADR 0071](../adr/0071-runtimes-and-surfaces-sit-behind-ports-with-acp-as-the-default-runtime.md) defines the runtime port, and [Runners](../reference/runners.md#runtime-plugins) defines turn lifecycle, profile failover and pricing.
 
@@ -13,10 +13,17 @@ The [Part 0 adapter probe](acp-adapter-probe.md) chose the adapters and the tabl
 | 2 | reviewer | A real reading completes; its `work-recorded` carries outcome, profile, session and usd; no adapter process and no `activePgid` between turns | proven: after the fix (#623), reviewer turns on the runtime are recorded `done` with usd |
 | 3 | reviewer | A limited turn advances to the next profile in the same pass; telar-core names no adapter or account | proven with the labelled stub: a `limited` turn on `sol` followed by a `done` turn on `claude-primary` on the same seat; telar-core is clean |
 | 4 | reviewer | An ended seat's `seat-roots/<seat>` and worktree are gone; a host restart sweeps the roots of ended seats | proven: an ended seat leaves no root or worktree, and after a restart only open seats keep roots |
-| 5 | any moved role | A seat asked through `telar send` runs `telar ask`; its turn records outcome `asked`; the question reaches the User's inbox | the builder's turn is recorded `asked`; the inbox entry is pending |
+| 5 | any moved role | A seat asked through `telar send` runs `telar ask`; its turn records outcome `asked`; the question reaches the User's inbox | proven: an asked turn is recorded `asked`, and a watched repeat showed the question in the User's inbox |
 | 6a | builder | The builder seat rebound on the runtime continues this outcome; its turns carry outcome and usd | proven: the rebound seat's first turn is recorded `done` with profile, session and usd |
 | 6b | verifier | Verifier turns carry outcome and usd | proven: the first verifier turn is recorded `done` with profile, session and usd |
 | 6c | lead | Lead turns carry outcome and usd | proven: five lead turns recorded `done` with one session and usd; no adapter process between turns |
+
+Every role this outcome names runs on `guild/runtime/acp/1`; the bb runner serves the chief of staff and the architect. The inlined cargo target cache entry stays (see [Profiles](#profiles)).
+
+Findings the cutover surfaced, each in [Failures](#failures):
+
+- Fixed during the cutover: the 60 s turn bound and turns inside the host pass (#612, #616), a cancelled-after-answer turn recorded as `failed` (#623), a seat's empty release cache (#625), `just check` failing in a runtime seat (#626), and the host stalling on a config reload (#627).
+- Open: an unanswered question leaves the User's inbox when the asking seat's next turn ends.
 
 ## Profiles
 
@@ -564,7 +571,7 @@ exit=1
 
 The check was repeated on `main` at 5d70fba9 with the same result.
 
-Failover: pending. By the architect's decision on this outcome, a real limited turn is used if one occurs. Otherwise a stub profile that answers `session/prompt` with a JSON-RPC 429 runs first on the reviewer for one turn, and is then removed.
+Failover. By the architect's decision on this outcome, a real limited turn is used if one occurs. Otherwise a stub profile that answers `session/prompt` with a JSON-RPC 429 runs first on the reviewer for one turn, and is then removed.
 
 The stub lives on the host at `~/.config/telar/stubs/acp-429-stub.mjs`, outside every repository:
 
@@ -655,7 +662,7 @@ The chief of staff checked the checksum, that the stub is gone, `telar check`, a
 
 ## Part 4: seat roots swept
 
-Pending. The Part 2 host checks at 15:07 UTC already showed one ended reviewer seat's `seats/<seat>.json` and `seat-roots/<seat>` gone. The proof needs both halves on the running installation:
+The Part 2 host checks at 15:07 UTC already showed one ended reviewer seat's `seats/<seat>.json` and `seat-roots/<seat>` gone. The proof has two halves on the running installation:
 
 1. After a runtime seat ends, `ls ~/.local/state/telar/telar/seat-roots/` no longer lists it, and its worktree under `roots/workspaces/<seat>` is gone.
 2. Around a host restart, `ls ~/.local/state/telar/telar/seat-roots/` before the stop and after the first pass shows that every root left is a seat that is still open.
@@ -697,7 +704,7 @@ The stop cut this builder's turn 12 seconds in. The fifth seat, s-000394, a veri
 
 ## Part 5: an asked turn
 
-Pending. The builder of this outcome runs on the runtime, so it can give the proof itself:
+The builder of this outcome runs on the runtime, so it gave the proof itself:
 
 1. The chief of staff sends the builder on this case a word through `telar send`, asking it to run `telar ask` with a stated question.
 2. The builder runs `telar ask '<question>'` in its turn.
@@ -715,7 +722,27 @@ ASK_RECORDED s-000354 f-016473
 
 The host woke this seat again at 19:02 UTC with its build debt and no unread message. Its read of the chief of staff's word, recorded just before the ask, changed the seat's work digest, which may be why.
 
-The conductor session read the asked turn's row: seq 16474, outcome `asked`, 19:01:35 UTC, usd 0.20. The question's arrival in the User's inbox is pending.
+The conductor session read the asked turn's row: seq 16474, outcome `asked`, 19:01:35 UTC, usd 0.20.
+
+Nobody captured the inbox while that first question was in it, and it was gone before anyone looked (see [Failures](#an-unanswered-question-leaves-the-inbox-when-the-seats-next-turn-ends)). So the conductor session started a watcher that samples `telar status --json` every five seconds and logs `instances[].inbox` whenever it changes, and the chief of staff asked the builder for one more question. At 20:10:17 UTC the builder ran:
+
+```sh
+telar ask 'Can you see this Part 5 cutover question in the Telar inbox?'
+```
+
+```text
+ASK_RECORDED s-000354 f-016753
+```
+
+The watcher's log (`~/.local/state/telar/telar/acp-cutover/inbox-watch.log`), in full:
+
+```text
+2026-12-12T20:09:21Z []
+2026-12-12T20:10:21Z [{"id":"f-016753","seat":"s-000354","role":"builder","cases":["c-000312"],"question":"Can you see this Part 5 cutover question in the Telar inbox?","askedAtMs":1797106217431}]
+2026-12-12T20:10:48Z []
+```
+
+The two runs prove different halves. The first shows that a turn on the runtime that runs `telar ask` is recorded `asked` with usage and usd. The watched repeat shows the question in the User's inbox, with its seat, role and case. Part 5 holds.
 
 ## Part 6a: builder
 
@@ -846,3 +873,14 @@ Both stalls began within 3 s of a config reload while runtime turns ran, and rel
 Turns already run off the host pass (telar 6.29.0) and a stalled adapter is torn down after the cancel grace (telar 6.30.0), so the config reload path still waits on running turns. A fix is ordered: a host pass never blocks on a running ACP turn. Until it runs on the installation, every host change is applied only with no runtime turn in flight, or together with a host restart, and change 3b caps every turn at 30 minutes.
 
 Fixed by #627 (telar 6.31.3). On 6.31.3, change 8 reloaded the config at 19:26:05 UTC with a builder turn in flight, and the host kept completing passes every 1 to 3 seconds.
+
+### An unanswered question leaves the inbox when the seat's next turn ends
+
+Both of the builder's questions in Part 5 left the User's inbox without an answer. The second was in the inbox at 20:10:21 UTC and gone at 20:10:48 UTC, 31 seconds after it was asked. Between the two samples, the host woke the builder seat again with only its build debt and no unread message, and that turn ended. The first question went the same way after the re-wake at 19:02 UTC.
+
+Two things combine:
+
+1. The host is meant to stop re-waking an asked seat until its work changes ([ADR 0072](../adr/0072-telar-ask-amends-the-verb-set.md), [Turn-mode runtime seats](../reference/host.md#turn-mode-runtime-seats)). Each time, the seat had marked a word read just before it asked, which changed the work digest the host compares, so the host woke it again.
+2. When that next turn ended, the question left the inbox, although the User had not answered it.
+
+An agent that asks the User after reading the word that prompted it, which is the normal order, therefore loses its question within one turn. This needs an engine change: a question stays in the inbox until it is answered or withdrawn, and a read recorded before the ask does not re-wake the seat. It is escalated, not fixed in this record.
